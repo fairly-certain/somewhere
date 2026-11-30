@@ -95,4 +95,3 @@ Failed restores retain their archive and protected destination for retry.
 Schema 51 adds [explicit cancellation and cleanup](restore-cancellation.md) for unfinished restores.
 It preserves the imported backup and original restore history. Native cancellation remains unqualified.
 No source test authorises source retirement or fleet conversion.
-The installed schema-43 service and its reboot fixtures remain pinned.

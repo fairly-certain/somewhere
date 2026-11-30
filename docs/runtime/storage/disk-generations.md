@@ -3,7 +3,6 @@
 The source `complete-disk-generations` capability checkpoints every member of a
 [published storage layout](storage-layouts.md). It requires schema 46.
 This is a disk-only operation. It does not capture RAM, boot additional disks or provide a portable backup.
-The installed reboot experiment remains on its pinned schema-43 build.
 
 ## Commands
 

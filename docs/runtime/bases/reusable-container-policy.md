@@ -30,4 +30,4 @@ Source tests run the shipped Python checks on actual private directories and fil
 
 Reusable publication still needs complete admission rules for homes, ignored files, private configuration and trusted image inputs. This path policy does not detect arbitrary container data stored through custom command flags or environment paths. Known credential locations remain checked by the existing preparation recipe. This rule does not establish exhaustive credential absence. Conversion must continue to preserve private ticket state, including container stores and configuration.
 
-Expected-head publication, published-generation ticket cloning, native complete-layout qualification, normal Somewhere workflows and all conversion/retirement/Apple gates remain required. The installed schema-43 service and protected reboot fixtures remain pinned. No existing VM is converted by this source change.
+The [publication and cloning workflow](application-publication.md) uses this retained policy evidence. Native complete-layout qualification and fleet conversion require separate evidence.

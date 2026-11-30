@@ -124,5 +124,4 @@ Native complete-volume publication and independent application clones still
 require qualification. A standalone bootstrap image build does not prove guest
 SQL, core/swap handling or real MIS/frontend behavior. The [explicit backend](../../machines/somewhere-firecracker-backend.md) now connects core normal
 creation and lifecycle in source. Complete normal workflows, reporting, conversion, fleet
-retirement and Apple verification remain required. The installed schema-43
-service and original reboot fixtures stay pinned; no fleet VM has been converted.
+retirement and Apple verification remain required.

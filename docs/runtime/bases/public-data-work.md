@@ -41,7 +41,7 @@ Unfinished data work fences storage changes and sealing. Cold stop and restart r
 
 Source tests exercise the actual canonical parsers, captured local Git inputs, Unix HTTP transport, SQLite journals, credential-release gating, cancellation, lost acknowledgement, cold retry and completed replay after destruction. Their native VM/storage, selected executable and guest SQL completions are declared components. A separate isolated process test checks actual Linux dump flags and the guest agent's wire acknowledgement across exec.
 
-These checks do not qualify the root worker inside a real VM, the guest-wide dump handler, SQL child behaviour, a real QA slice, or MIS/frontend workflows. Those require disposable native qualification with the updated guest agent and companion. The source sealing path now resolves retained build/data provenance as described below. The complete reusable content policy remains required before application-head publication. Normal Somewhere integration, conversion, fleet migration and provider retirement remain open. The installed schema-43 runtime and pending reboot fixtures remain pinned.
+These checks do not qualify the root worker inside a real VM, the guest-wide dump handler, SQL child behaviour, a real QA slice, or MIS/frontend workflows. Those require disposable native qualification with the updated guest agent and companion. The source sealing path now resolves retained build/data provenance as described below. The complete reusable content policy remains required before application-head publication. Normal Somewhere integration, conversion, fleet migration and provider retirement remain open.
 
 ## Sealing from retained public work
 

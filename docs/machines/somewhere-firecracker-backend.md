@@ -263,7 +263,7 @@ producer/configuration retention and metadata link rejection. Runtime stages in
 that host recovery test are declared components. The existing Unix/SQLite owners
 supply separate construction and publication evidence. These checks do not
 qualify native application builds, databases, clone isolation or company GitLab
-authentication. The installed schema-43 service and reboot fixtures remain pinned.
+authentication.
 
 ## SSH and editors
 

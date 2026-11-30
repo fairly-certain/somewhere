@@ -5,8 +5,7 @@ an unused disk-only generation while retaining its capture and member records.
 The operation removes only its exact reviewed snapshots. It does not remove the
 machine's writable root, data volumes or other generations.
 
-The installed schema-43 service and held reboot fixtures remain pinned. These
-commands require the new capability. Older services refuse before retirement
+These commands require the new capability. Older services refuse before retirement
 requests or native deletion. Installing a new CLI does not upgrade the service.
 
 ## Review and apply

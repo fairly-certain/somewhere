@@ -4,7 +4,6 @@ Schema 49 adds `portable-disk-generation-exports` to the Linux host runtime.
 It extends the existing portable export owner to copy every disk of a complete stopped generation.
 Source tests use real Unix requests, SQLite, private files and archive operations with doubled native effects.
 Actual ZFS reader creation, native full-disk export, restored guests and application recovery remain unqualified.
-The installed reboot experiment stays pinned to its recorded schema-43 service.
 
 ## Review and export
 

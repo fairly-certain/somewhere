@@ -30,4 +30,4 @@ On 31 October 2026, a local amd64 run exercised checked source `255cd7c`. The ac
 
 Schema 67 adds [atomic application-base publication](application-publication.md) in source. It composes the original admitted image, restricted input channels, actual public build and data work, version-2 sealing, complete capture and clone campaign. Approved source scripts and operator-selected image bytes remain trust inputs. Native complete-volume publication and real application qualification remain required.
 
-The installed schema-43 service and protected reboot fixtures remain pinned. Existing machines are not converted by this change. Conversion must preserve private homes, ignored files, containers and configuration. It must never apply reusable-base cleanup to ticket machines.
+Existing machines are not converted by this change. Conversion must preserve private homes, ignored files, containers and configuration. It must never apply reusable-base cleanup to ticket machines.

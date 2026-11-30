@@ -5,8 +5,7 @@ It publishes an immutable, ordered selection of the root and every staged data v
 The selected head changes in the same transaction as the layout and its member records.
 Schema 46 adds complete stopped snapshots; schema 47 adds the
 [complete disk/RAM lifecycle](multi-disk-lifecycle.md) in source.
-Native additional-volume qualification, cloning and portable recovery remain unfinished.
-The installed reboot experiment stays on its recorded schema-43 build.
+See [generation cloning](../recovery/generation-clones.md) and [complete portable restoration](../recovery/complete-restores.md) for the later workflows and their native qualification limits.
 
 ## Administration commands
 

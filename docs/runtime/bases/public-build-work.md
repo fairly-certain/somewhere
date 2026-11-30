@@ -61,10 +61,9 @@ This command uses passive runtime records. It checks the canonical public source
 
 Source checks cover the real Unix/SQLite owners, cancellation during input, atomic reservation, lost result acknowledgement, cold-boot replay and retained proof after destruction. Native storage, VMs, selected review and guest replies are declared components in those owner tests. Separate private-filesystem tests execute the shipped companion publisher through interrupted rename boundaries, bad bytes and foreign files. These checks do not qualify native guest execution or a real application build.
 
-Dedicated data execution now has its own source owner. Native temporary QA qualification and sealing that resolves actual build/data provenance remain unfinished. The unrestricted build path gains no publication eligibility from these operations. Trusted image and committed source approvals remain explicit trust inputs. This profile does not prove that trusted code contains no credentials.
+The [public data workflow](public-data-work.md) owns live data execution and the associated sealing provenance. Native temporary QA qualification still needs evidence. The unrestricted build path gains no publication eligibility from these operations. Trusted image and committed source approvals remain explicit trust inputs. This profile does not prove that trusted code contains no credentials.
 
-Homes, rootless stores, private configuration, trusted image inputs and the complete source policy still require their original gates. Keep the [system container rule](reusable-container-policy.md) and [campaign certificate](complete-campaigns.md) as additional requirements. Expected-head publication, ticket cloning, native qualification, normal Somewhere workflows and all conversion/retirement/Apple gates remain unfinished. The installed schema-43 runtime and protected reboot fixtures remain pinned.
-
+Homes, rootless stores, private configuration, trusted image inputs and the complete source policy still require their original gates. Keep the [system container rule](reusable-container-policy.md) and [campaign certificate](complete-campaigns.md) as additional requirements. See [application base publication](application-publication.md) for publication and ticket cloning, and its limits on native and fleet qualification.
 
 New reusable builders require [image admission](reusable-images.md) before definition or disk allocation.
 Schema 66 retains the approved manifest and selected policy in the immutable creation request.

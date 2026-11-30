@@ -94,7 +94,6 @@ check exact project selection and absence of provider commands.
 These tests use synthetic block bytes. They do not prove preservation of real
 filesystems, Git worktrees, ACLs, SQL data or containers. Native conversion must
 exercise those cases and real applications after adapting the copied disks.
-The installed schema-43 runtime and held reboot fixtures remain unchanged.
 
 Separate offline component rehearsals on 31 October 2026 exercised actual ext4
 images through the built CLI. Ordinary-user filesystem creation and extraction

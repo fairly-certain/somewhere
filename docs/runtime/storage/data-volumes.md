@@ -3,7 +3,6 @@
 Schema 44 adds `data-volume-staging` to the Linux host runtime.
 It records and prepares independent, unformatted data volumes for stopped runtime machines.
 This is the allocation prerequisite for complete storage. Native additional-volume qualification remains unfinished.
-The installed host reboot experiment remains on its recorded schema-43 build.
 
 Schema 45 adds [immutable layout publication](storage-layouts.md)
 over these allocations. Schema 47 connects selected layouts to the
