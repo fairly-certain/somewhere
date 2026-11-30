@@ -596,7 +596,7 @@ Source Unix/SQLite and private ext4 tests pass with VM, mount and systemd effect
 Actual native qualification and complete application preparation, sealing, verification and publication remain open.
 
 
-Schema 55 adds `complete-builder-preparation` and [complete preparation](../../../docs/runtime/bases/complete-preparation.md).
+Schema 55 adds `complete-builder-preparation` and [complete preparation](../../../docs/runtime/bases/complete-campaigns.md#prepare-the-builder).
 An explicit expected layout freezes the fresh builder and filesystem plan with the held seal.
 The fixed generic/application recipe checks current device serials, ext4 UUIDs and all persistent mounts,
 then repeats its contract after writer exclusion. The selected application verifier binds the full contract into its recipe.
@@ -604,7 +604,7 @@ Prepared replay is observational across upgrades. Complete reservations cannot e
 Complete immutable capture, candidate verification and publication remain unfinished; native KVM/ZFS preparation is unqualified.
 
 
-Schema 56 adds `complete-builder-capture` and [complete immutable capture](../../../docs/runtime/bases/complete-capture.md).
+Schema 56 adds `complete-builder-capture` and [complete immutable capture](../../../docs/runtime/bases/complete-campaigns.md#capture-the-stopped-layout).
 A typed capture retains the prepared layout, exact stopped boot and clean ext4 metadata on every disk.
 One transaction reserves its seal-owned DiskGeneration, all snapshot members and the capture relation.
 The existing per-GUID snapshot owner preserves partial progress; lost final publication reuses the ready generation.
@@ -613,14 +613,14 @@ Passive readers validate the retained graph without native effects. Native compl
 as do complete candidates, verification, publication and all remaining migration gates.
 
 
-Schema 57 adds `complete-base-candidates` and [complete candidates/protected clones](../../../docs/runtime/bases/complete-candidates.md).
+Schema 57 adds `complete-base-candidates` and [complete candidates/protected clones](../../../docs/runtime/bases/complete-campaigns.md#register-a-candidate-and-create-verification-clones).
 Candidates bind the whole captured disk generation and immutable digests. Typed cloning reuses the full allocation/identity owner,
 retains separate candidate and snapshot ancestry, checks every filesystem before boot and preserves independent guest/disk identities.
 Standalone requests cannot replay candidate authority, and ready verification clones remain excluded from ordinary use.
 Destruction cancels its own worker and waits for final acknowledgement. Complete application verification and publication remain open;
 source tests do not qualify real KVM/ZFS/application behavior, conversion or provider retirement.
 
-Schema 58 adds [complete-layout application verification](../../../docs/runtime/bases/complete-verification.md) in source.
+Schema 58 adds [complete-layout application verification](../../../docs/runtime/bases/complete-campaigns.md#verify-the-candidate) in source.
 Plans retain both actual clone disk sets; isolated initial and persistence boots keep ordinary admission excluded.
 Boot storage fingerprints and current native serials bind the fixed selected-verifier mount/UUID checks and application receipts.
 Guest policy tests, Unix/SQLite recovery and declared component inputs do not qualify native KVM/ZFS or actual SQL/Git independence.

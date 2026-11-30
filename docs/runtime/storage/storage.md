@@ -3,8 +3,7 @@
 The host runtime can now prepare a separate ZFS pool for Firecracker storage.
 This source implementation has not passed live ZFS or KVM qualification.
 [Bootstrap root preparation](disks.md) now has its own journal.
-Application base clones and paired RAM/disk snapshots remain pending.
-The active Linux provider and existing machines remain unchanged.
+See [application base clones](../bases/application-publication.md#published-ticket-clones) and the [disk and RAM lifecycle](multi-disk-lifecycle.md) for operations that build on this storage. Each guide describes its qualification scope.
 
 ## Review and apply
 

@@ -106,4 +106,4 @@ before exposing base publication or normal ticket cloning.
 commands and boots for a bound builder. Their native checks passed on schema 18.
 [Bound guest preparation](builder-preparation.md) and
 [checked capture](builder-capture.md) now have native evidence
-on schemas 19 and 20. Application-base publication remains pending.
+on schemas 19 and 20. For the later complete workflow, see [application base publication](application-publication.md).

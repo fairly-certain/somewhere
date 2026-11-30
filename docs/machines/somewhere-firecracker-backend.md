@@ -196,7 +196,7 @@ Source now connects normal base refresh to the public runtime workflow. Configur
 `firecracker.base.image_sha256`, `kernel_sha256` and `vmm_sha256` using exact
 approved imported manifests. Select `root_gib`, `database_gib` and `containers_gib`
 for the complete storage profile. The guest CPU and RAM settings also apply to
-the builder and its two verification clones.
+the builder and each verification clone.
 
 `firecracker.base.companion` selects a checked Linux Somewhere binary. Empty selects
 the running host executable. If the host CLI and management service use different
@@ -217,10 +217,7 @@ not fetch replacement QA data.
 The host captures GitLab defaults, creates a protected builder with independent
 database and container disks, runs the fixed public build and live data operators,
 prepares and checks reusable contents, and captures the complete stopped layout.
-Two protected clones each prove application inspection, challenge writes, cold
-persistence and checked inactive release. Verification runs one guest at a time.
-Only the runtime can certify that campaign and publish against the original
-expected publication head. Existing tickets and the previous base remain intact
+Verification runs one guest at a time using the selected gate. Only the runtime can certify the result and publish against the original expected publication head. Existing tickets and the previous base remain intact
 while preparation or verification fails.
 
 The private host workspace is

@@ -25,9 +25,7 @@ the same candidate again still changes the selected head identity.
 
 The runtime resolves the original reusable builder and its birth-time image
 approval, exact public build and data acknowledgements, version-2 empty-container
-preparation, clean database stop and captured complete disk set. It then resolves
-both verification clones' complete write, cold persistence and inactive-release
-records. The candidate, layout, snapshot-set digest and actor must agree.
+preparation, clean database stop and captured complete disk set. It then resolves the write and inactive-release records for the certified gate. A full campaign also requires cold persistence on both verification clones. The candidate, layout, snapshot-set digest and actor must agree.
 Historical builders without image admission, generic application preparations
 and older container policies retain their original meaning. Publication does not
 upgrade them to the new authority.

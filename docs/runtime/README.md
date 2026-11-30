@@ -1,70 +1,33 @@
-# Linux runtime capability map
+# Linux runtime reference
 
-Start with the [public Firecracker backend](../machines/somewhere-firecracker-backend.md) for machine lifecycle.
-Use [runtime doctor](doctor.md) for diagnosis and [host role](host-role.md) for initial installation.
+For ordinary Firecracker machine and base operations, start with the [Firecracker guide](../machines/somewhere-firecracker-backend.md). The pages below cover the host runtime's administrative operations and on-disk contracts. Check the installed service's capabilities and the qualification scope before changing a host.
 
-The detailed records below describe successive capabilities. An older page's “pending” statement does not override a later implemented workflow.
-Check the public entry point, required capabilities and live qualification before operating a host.
+## Set up or diagnose a host
 
-| Topic | Entry point |
-| --- | --- |
-| Base refresh inputs and publication | [Base inputs](bases/base-inputs.md), [publication](bases/application-publication.md) |
-| Execution and application state | [Execution](execution/execution.md), [observation](execution/observations.md) |
-| Storage and independent volumes | [Storage](storage/storage.md), [layouts](storage/storage-layouts.md), [data volumes](storage/data-volumes.md) |
-| Export and recovery | [Portable exports](recovery/portable-exports.md), [restores](recovery/portable-restores.md) |
-| Networking and access | [Network](network/network.md), [firewall](network/firewall.md) |
+- [Prerequisites and release inspection](prerequisites.md), [host role](host-role.md), [runtime doctor](doctor.md)
+- [Artifact storage](artifacts.md), [bootstrap canary](canary.md), [boot logs](execution/boot-logs.md)
+- [Network topology](network/network.md), [firewall](network/firewall.md), [brokered connections](execution/broker-channels.md)
 
-## Detailed capability records
+## Run and inspect machines
 
-Read only the record needed for the operation or investigation.
+- [Cold machine lifecycle](execution/cold-machines.md), [host identities and launch review](execution/launch.md), [launch history](execution/launch-history.md)
+- [Guest commands](execution/execution.md), [file delivery](execution/files.md), [instance configuration](execution/instance-configuration.md)
+- [Observations](execution/observations.md), [VM exit receipts](execution/exit-status.md)
 
-- [Application base publication](bases/application-publication.md)
-- [Somewhere runtime artifact storage](artifacts.md)
-- [Base candidates and verification clones](bases/base-candidates.md)
-- [Controlled repository inputs for a Firecracker base](bases/base-inputs.md)
-- [Somewhere private boot diagnostics](execution/boot-logs.md)
-- [Checked immutable builder capture](bases/builder-capture.md)
-- [Bound builder guest preparation](bases/builder-preparation.md)
-- [Builder sealing reservations](bases/builder-seals.md)
-- [Fresh builder storage](bases/builder-storage.md)
-- [Somewhere base builder definitions](bases/builders.md)
-- [Somewhere runtime bootstrap canaries](canary.md)
-- [Somewhere root disk checkpoints](recovery/checkpoints.md)
-- [Somewhere runtime cold machine lifecycle](execution/cold-machines.md)
-- [Complete-volume campaign certificates](bases/complete-campaigns.md)
-- [Complete base candidates and verification clones](bases/complete-candidates.md)
-- [Complete builder capture](bases/complete-capture.md)
-- [Complete builder preparation](bases/complete-preparation.md)
-- [Complete portable restoration](recovery/complete-restores.md)
-- [Complete-layout application verification](bases/complete-verification.md)
-- [Owned data-volume staging](storage/data-volumes.md)
-- [Complete stopped disk generations](storage/disk-generations.md)
-- [Bootstrap root disks](storage/disks.md)
-- [Firecracker host diagnostics](doctor.md)
-- [Somewhere runtime guest execution](execution/execution.md)
-- [Somewhere VM exit receipts](execution/exit-status.md)
-- [Somewhere runtime file delivery](execution/files.md)
-- [Somewhere runtime firewall](network/firewall.md)
-- [Cloning a complete disk generation](recovery/generation-clones.md)
-- [Complete disk-generation exports](recovery/generation-exports.md)
-- [Retire unused disk generations](recovery/generation-retirement.md)
-- [Explicit Linux host role](host-role.md)
-- [Public instance configuration after cloning](execution/instance-configuration.md)
-- [Bounded launch-history reads](execution/launch-history.md)
-- [Somewhere runtime host identities and launch review](execution/launch.md)
-- [Complete disk and RAM lifecycle](storage/multi-disk-lifecycle.md)
-- [Somewhere runtime network topology](network/network.md)
-- [Somewhere runtime observations](execution/observations.md)
-- [Portable checkpoint exports](recovery/portable-exports.md)
-- [Retained portable archive imports](recovery/portable-imports.md)
-- [Portable attachment layouts](recovery/portable-layouts.md)
-- [Portable VM restoration](recovery/portable-restores.md)
-- [Linux runtime prerequisites and release inspection](prerequisites.md)
-- [Public build inputs](bases/public-build-work.md)
-- [Public builder data preparation](bases/public-data-work.md)
-- [Cancelling an unfinished portable restore](recovery/restore-cancellation.md)
-- [Reusable base container policy](bases/reusable-container-policy.md)
-- [Reusable builder image admission](bases/reusable-images.md)
-- [Guest disk identity checks](storage/storage-identities.md)
-- [Complete storage layout publication](storage/storage-layouts.md)
-- [Somewhere-owned Linux storage](storage/storage.md)
+## Build and publish application bases
+
+- [Controlled repository inputs](bases/base-inputs.md), [builder definitions](bases/builders.md), [fresh builder storage](bases/builder-storage.md)
+- [Reusable builder images](bases/reusable-images.md), [public build work](bases/public-build-work.md), [public data preparation](bases/public-data-work.md), [container content policy](bases/reusable-container-policy.md)
+- [Complete builder preparation, capture, verification and certification](bases/complete-campaigns.md), [publication and ticket clones](bases/application-publication.md)
+- Root-only operations and retained records: [sealing reservations](bases/builder-seals.md), [guest preparation](bases/builder-preparation.md), [immutable capture](bases/builder-capture.md), [candidates and verification clones](bases/base-candidates.md)
+
+## Manage disks and saved states
+
+- [Owned storage](storage/storage.md), [bootstrap root disks](storage/disks.md), [data volumes](storage/data-volumes.md), [device identities](storage/storage-identities.md), [complete storage layouts](storage/storage-layouts.md)
+- [Disk and RAM lifecycle](storage/multi-disk-lifecycle.md), [stopped disk generations](storage/disk-generations.md), [machine captures](recovery/machine-captures.md), [generation clones](recovery/generation-clones.md), [generation retirement](recovery/generation-retirement.md)
+- [Root disk checkpoints](recovery/checkpoints.md)
+
+## Export or recover machines
+
+- [Root checkpoint exports](recovery/portable-exports.md), [complete generation exports](recovery/generation-exports.md), [archive attachment layouts](recovery/portable-layouts.md)
+- [Retained archive imports](recovery/portable-imports.md), [root-only restore](recovery/portable-restores.md), [complete restore](recovery/complete-restores.md), [cancel an unfinished restore](recovery/restore-cancellation.md)

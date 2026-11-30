@@ -2,10 +2,7 @@
 
 Registry schema 48 adds `portable-storage-layouts`. Archive manifest schema 2 records a complete
 ordered source attachment set separately from the archive's deterministic file order.
-Packing, checking, extraction and retained import support this contract in source.
-The installed service remains pinned to schema 43 for the pending reboot experiment.
-Schema 49 adds [runtime complete-generation export](generation-exports.md) in source.
-Actual native export qualification and restoration of every destination disk remain unfinished.
+Packing, checking, extraction and retained import support this contract. The runtime can [export a complete generation](generation-exports.md) from schema 49 and [restore a complete layout](complete-restores.md) from schema 50. Check each guide for native qualification limits.
 
 ## Source identities and order
 
