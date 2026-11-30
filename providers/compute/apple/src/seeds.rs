@@ -13,6 +13,7 @@ use crate::tools::{ToolError, Tools};
 
 /// The verified Apple `container` CLI version whose bundle layout we replace disks in.
 const RUNTIME_VERSION: &str = "1.4.1";
+const SEED_RECEIPT: &str = "forge-seed.json";
 
 /// One published seed disk manifest (`versions/<version>/manifest.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +60,28 @@ fn seed_directory(seeds_dir: &Path, seed: &str) -> Result<PathBuf, String> {
         return Err(format!("apple: invalid seed name {seed:?}"));
     }
     Ok(seeds_dir.join(seed))
+}
+
+/// Reads the seed copied into this machine's bundle, independent of the current publication.
+pub(crate) fn copied_seed(home: &Path, name: &str) -> Option<DiskSeed> {
+    let dir = machine_directory(home, name).ok()?;
+    let receipt = dir.join(SEED_RECEIPT);
+    if !std::fs::symlink_metadata(&receipt)
+        .ok()?
+        .file_type()
+        .is_file()
+    {
+        return None;
+    }
+    let seed: DiskSeed = serde_json::from_slice(&std::fs::read(receipt).ok()?).ok()?;
+    let config: ConfigFile =
+        serde_json::from_slice(&std::fs::read(dir.join("config.json")).ok()?).ok()?;
+    (valid_component(&seed.seed)
+        && valid_component(&seed.version)
+        && !seed.image_digest.is_empty()
+        && config.configuration.id == name
+        && config.configuration.image.descriptor.digest == seed.image_digest)
+        .then_some(seed)
 }
 
 /// Reads the published seed manifest for `seed` under `seeds_dir` without starting any VM.
@@ -254,7 +277,7 @@ pub(crate) async fn copy_stored_seed(
             sw_store::durable::sync(&stage).map_err(|e| e.to_string())?;
             sw_store::durable::rename(&stage, &target_disk).map_err(|e| e.to_string())?;
             let meta_bytes = serde_json::to_vec(seed).map_err(|e| e.to_string())?;
-            sw_store::durable::replace(&dir.join("forge-seed.json"), &meta_bytes)
+            sw_store::durable::replace(&dir.join(SEED_RECEIPT), &meta_bytes)
                 .map_err(|e| e.to_string())?;
             Ok(())
         })();

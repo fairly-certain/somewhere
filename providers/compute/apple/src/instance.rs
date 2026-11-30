@@ -245,7 +245,18 @@ pub(crate) fn refuse(action: &Action, reason: Reason, name: &str, why: String) -
 
 impl Apple {
     pub(crate) fn resource(&self, machine: &Machine) -> Resource {
-        resource(machine, &self.reserved)
+        let mut resource = resource(machine, &self.reserved);
+        if let Some(seed) = self
+            .home
+            .as_deref()
+            .and_then(|home| crate::seeds::copied_seed(home, &machine.id))
+        {
+            resource.metadata.insert("sw.seed.source".into(), seed.seed);
+            resource
+                .metadata
+                .insert("sw.seed.version".into(), seed.version);
+        }
+        resource
     }
 
     pub(crate) fn key(op: &OperationContext, action: &Action) -> String {

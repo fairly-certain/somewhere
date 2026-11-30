@@ -469,8 +469,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use sw_compute::{
-        Clock, InstanceId, ManualClock, ProcessError, ProcessOutput, ProcessRequest, ProcessRunner,
-        Spec,
+        Clock, InstanceId, Inventory, InventoryQuery, ManualClock, ProcessError, ProcessOutput,
+        ProcessRequest, ProcessRunner, Spec, resource_of,
     };
     use sw_kernel_types::{CapabilityName, DaemonId, DaemonIdentity, OperationId, RestartCount};
 
@@ -674,7 +674,7 @@ mod tests {
     }
 
     #[test]
-    fn allocate_from_stored_seed_clones_disk_sets_memory_and_deletes() {
+    fn allocate_from_stored_seed_retains_copied_origin() {
         let dir = tempfile::tempdir().unwrap();
         let seeds_dir = dir.path().join("seeds");
         let seed_ver = seeds_dir.join("base-seed/versions/20261121t100000-m");
@@ -741,6 +741,35 @@ mod tests {
             b"seed-rootfs-bytes"
         );
         assert!(machine_dir.join("forge-seed.json").exists());
+
+        let origin = std::collections::BTreeMap::from([
+            ("sw.seed.source".into(), "base-seed".into()),
+            ("sw.seed.version".into(), "20261121t100000-m".into()),
+        ]);
+        assert_eq!(receipt.resource.metadata, origin);
+
+        // The copied disk's origin is independent of which seed is published now.
+        std::fs::write(
+            provider
+                .seeds_dir
+                .as_ref()
+                .unwrap()
+                .join("base-seed/current"),
+            "20261122t100000-m\n",
+        )
+        .unwrap();
+        let listed = block(provider.observe(InventoryQuery::default())).unwrap();
+        assert_eq!(listed.resources[0].metadata, origin);
+        let reconciled = block(provider.reconcile(&create_op.lookup(), &create_req)).unwrap();
+        let Disposition::Completed { outcome, .. } = reconciled else {
+            panic!("expected a completed allocation, got {reconciled:?}");
+        };
+        assert_eq!(resource_of(&outcome).unwrap().metadata, origin);
+
+        std::fs::write(machine_dir.join("forge-seed.json"), b"corrupt").unwrap();
+        let listed = block(provider.observe(InventoryQuery::default())).unwrap();
+        assert_eq!(listed.resources[0].name, "int-99");
+        assert!(listed.resources[0].metadata.is_empty());
 
         let del_req = AllocationRequest::Delete {
             id: receipt.resource.id.clone(),
