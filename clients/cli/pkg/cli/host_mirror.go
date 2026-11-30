@@ -140,7 +140,14 @@ func submitSimpleOperation[T any](cmd *cobra.Command, daemon daemonPaths, capNam
 	if op.Result == nil {
 		return zero, nil
 	}
-	raw, err := json.Marshal(*op.Result)
+	fields := *op.Result
+	if ref, _ := fields["output_artifact"].(string); ref != "" {
+		fields, err = access.client.readEvidenceObject(cmd.Context(), ref)
+		if err != nil {
+			return zero, fmt.Errorf("read output of %s: %w", capName, err)
+		}
+	}
+	raw, err := json.Marshal(fields)
 	if err != nil {
 		return zero, err
 	}

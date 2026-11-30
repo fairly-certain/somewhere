@@ -1,12 +1,42 @@
 package cli
 
 import (
+	"encoding/json"
 	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/fairly-certain/somewhere/clients/cli/internal/dashboard"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 )
+
+func TestHostSetupPrintsRetainedReadinessPlan(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host setup runs on Linux")
+	}
+	f := startTwelveVerbFakeDaemon(t)
+	f.registerStrictSchema(t, capability.HostSetupCheckV1, "repeatable_read", map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"properties":           map[string]any{"backend": map[string]any{"type": "string"}},
+	})
+	f.opResult = map[string]any{"output_artifact": "ev_setup"}
+	f.evidenceObjects["ev_setup"] = map[string]any{
+		"backend": "firecracker",
+		"steps":   []any{map[string]any{"id": "artifacts", "title": "Import bootstrap artifacts", "ready": false}},
+	}
+	stdout, _, err := f.run(&recordingRunner{}, "--backend", "firecracker", "admin", "host", "setup", "-o", "json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan dashboard.SetupPlan
+	if err := json.Unmarshal([]byte(stdout), &plan); err != nil {
+		t.Fatal(err)
+	}
+	if plan.Backend != "firecracker" || len(plan.Steps) != 1 || plan.Steps[0].ID != "artifacts" || plan.Steps[0].Ready {
+		t.Fatalf("setup did not return the retained readiness plan: %+v", plan)
+	}
+}
 
 func TestHostSetupRejectsUnknownStepBeforeChecking(t *testing.T) {
 	t.Setenv("SOMEWHERE_ROLE", "host")

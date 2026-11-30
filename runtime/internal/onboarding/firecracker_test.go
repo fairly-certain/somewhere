@@ -194,7 +194,7 @@ func TestFirecrackerChecklistUsesCurrentSelectedReceipts(t *testing.T) {
 				if strings.Contains(step.Detail, "fixture credentials must stay private") {
 					t.Fatal("setup disclosed credential contents")
 				}
-				if !strings.HasPrefix(step.Command, "forge --backend firecracker ") {
+				if !strings.HasPrefix(step.Command, "sw-machined --backend firecracker host setup ") {
 					t.Fatalf("unpinned setup command: %s", step.Command)
 				}
 			}
