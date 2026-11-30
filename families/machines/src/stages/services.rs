@@ -11,11 +11,29 @@ use sw_compute::{Executor, OperationContext, ProviderError, reason};
 use crate::stages::bundle;
 use crate::stages::database::validate_database;
 use crate::stages::guest_io;
-use crate::stages::profile::GuestProfile;
+use crate::stages::profile::{GuestProfile, ProvisionFlow};
 use crate::stages::{LifecycleRequest, Stage, StageLookup, StageReport};
 
 const PROVENANCE_GUEST_PATH: &str = ".config/somewhere/provenance.json";
 const PROVENANCE_SCHEMA: u32 = 2;
+pub(super) const INHERITED_RECIPE: &str = "stack/.forge-base-inputs/provision/guest";
+const RECIPE_ABSENT: i32 = 44;
+
+/// A stock base may contain `provision.sh` too. An external pack installs the worker alongside it.
+/// Check readable ancestors before interpreting a missing worker as absence. Hash the recipe
+/// contents so the guest stamp reconciles against the same source used by the Services stage.
+const INSPECT_INHERITED_RECIPE: &str = r#"set -eu -o pipefail
+for directory in . stack stack/.forge-base-inputs "${1%/guest}" "$1"; do
+  if [ ! -e "$directory" ] && [ ! -L "$directory" ]; then exit 44; fi
+  [ -d "$directory" ] && [ -x "$directory" ] || exit 1
+done
+worker="$1/workload-guest"
+if [ ! -e "$worker" ] && [ ! -L "$worker" ]; then exit 44; fi
+script="$1/provision.sh"
+[ -f "$worker" ] && [ -x "$worker" ] && [ ! -L "$worker" ] || exit 1
+[ -f "$script" ] && [ -r "$script" ] && [ ! -L "$script" ] || exit 1
+cd -- "${1%/guest}"
+find . -type f ! -name '*.md' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum -z | sha256sum || exit 1"#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ProvenanceStamp {
@@ -78,13 +96,14 @@ async fn stamp_provenance(
     op: &OperationContext,
     request: &LifecycleRequest,
     branch: &str,
+    bundle_sha256: String,
 ) -> String {
     let stamp = ProvenanceStamp {
         schema: PROVENANCE_SCHEMA,
         backend: profile.backend_label.clone(),
         image: profile.base_image.clone().unwrap_or_default(),
         seed: request.seed.clone().unwrap_or_default(),
-        bundle_sha256: bundle::bundle_digest(),
+        bundle_sha256,
         branch: branch.to_owned(),
         sw_version: profile.sw_version.clone(),
         sw_commit: profile.sw_commit.clone(),
@@ -101,8 +120,63 @@ async fn stamp_provenance(
     }
 }
 
-/// Runs `Stage::Services`: pushes the provisioning bundle, executes `provision.sh <ticket|repair> <branch>`,
-/// and writes the guest provenance stamp.
+async fn inherited_recipe_digest(
+    executor: &dyn Executor,
+    profile: &GuestProfile,
+    op: &OperationContext,
+    machine: &str,
+) -> Result<Option<String>, ProviderError> {
+    if profile.flow != ProvisionFlow::SingleScript || profile.backend_label != "firecracker" {
+        return Ok(None);
+    }
+    // The executor starts in the actual guest user's home, including on bases whose user is custom.
+    let out = guest_io::run_raw(
+        executor,
+        op,
+        machine,
+        vec![
+            "bash".into(),
+            "-c".into(),
+            INSPECT_INHERITED_RECIPE.into(),
+            "_".into(),
+            INHERITED_RECIPE.into(),
+        ],
+        BTreeMap::new(),
+        None,
+        false,
+        SignedDuration::from_secs(30),
+    )
+    .await?;
+    match out.status {
+        RECIPE_ABSENT if out.stderr.is_empty() => Ok(None),
+        0 => {
+            let digest = String::from_utf8_lossy(&out.stdout);
+            let value = digest.split_ascii_whitespace().next().unwrap_or_default();
+            if value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            {
+                Ok(Some(value.to_owned()))
+            } else {
+                Err(ProviderError::Failed {
+                    reason: reason::SW_PROVIDER_READ_FAILED,
+                    message: format!(
+                        "inherited provisioning recipe in {machine} returned an invalid digest"
+                    ),
+                })
+            }
+        }
+        code => Err(ProviderError::Failed {
+            reason: reason::SW_PROVIDER_READ_FAILED,
+            message: format!(
+                "cannot inspect inherited provisioning recipe in {machine} (exit {code})"
+            ),
+        }),
+    }
+}
+
+/// Runs `Stage::Services` with an inherited recipe when available and writes the guest provenance.
 pub(crate) async fn run_services(
     executor: &dyn Executor,
     profile: &GuestProfile,
@@ -111,8 +185,18 @@ pub(crate) async fn run_services(
 ) -> Result<StageReport, ProviderError> {
     let branch = GuestProfile::branch_of(request);
     let phase = if request.repair { "repair" } else { "ticket" };
-    guest_io::push_bundle(executor, op, &request.machine, &profile.guest_bundle_dir()).await?;
-    let script = format!("{}/guest/provision.sh", profile.guest_bundle_dir());
+    let (script, bundle_sha256) =
+        match inherited_recipe_digest(executor, profile, op, &request.machine).await? {
+            Some(digest) => (format!("{INHERITED_RECIPE}/provision.sh"), digest),
+            None => {
+                let directory = profile.guest_bundle_dir();
+                guest_io::push_bundle(executor, op, &request.machine, &directory).await?;
+                (
+                    format!("{directory}/guest/provision.sh"),
+                    bundle::bundle_digest(),
+                )
+            }
+        };
     let env = provision_environment(profile, request, &branch);
     guest_io::run_checked(
         executor,
@@ -126,7 +210,7 @@ pub(crate) async fn run_services(
         &format!("provision services in {}", request.machine),
     )
     .await?;
-    let provenance = stamp_provenance(executor, profile, op, request, &branch).await;
+    let provenance = stamp_provenance(executor, profile, op, request, &branch, bundle_sha256).await;
     let mut result = Map::new();
     result.insert("machine".into(), json!(request.machine));
     result.insert("branch".into(), json!(branch));
@@ -218,7 +302,15 @@ pub(crate) async fn run_stack(
         &format!("activate service units in {}", request.machine),
     )
     .await?;
-    let provenance = stamp_provenance(executor, profile, op, request, &branch).await;
+    let provenance = stamp_provenance(
+        executor,
+        profile,
+        op,
+        request,
+        &branch,
+        bundle::bundle_digest(),
+    )
+    .await;
     result.insert("branch".into(), json!(branch));
     result.insert("provisioned".into(), json!(true));
     result.insert("provenance".into(), json!(provenance));
@@ -230,7 +322,7 @@ pub(crate) async fn run_stack(
 }
 
 /// Reconcile lookup for `Stage::Services` and `Stage::Stack`: checks whether the guest's
-/// `provenance.json` matches the requested branch and the current embedded bundle digest.
+/// `provenance.json` matches the requested branch and the current recipe digest.
 pub(crate) async fn lookup_provenance(
     executor: &dyn Executor,
     profile: &GuestProfile,
@@ -250,7 +342,13 @@ pub(crate) async fn lookup_provenance(
             reason: reason::SW_PROVIDER_READ_FAILED,
             message: format!("invalid provenance stamp in {}: {e}", request.machine),
         })?;
-    let want_bundle = bundle::bundle_digest();
+    let want_bundle = if stage == Stage::Services {
+        inherited_recipe_digest(executor, profile, op, &request.machine)
+            .await?
+            .unwrap_or_else(bundle::bundle_digest)
+    } else {
+        bundle::bundle_digest()
+    };
     if stamp.branch == branch && stamp.bundle_sha256 == want_bundle {
         let mut result = Map::new();
         result.insert("machine".into(), json!(request.machine));

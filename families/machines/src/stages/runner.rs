@@ -128,11 +128,19 @@ mod tests {
     use crate::stages::LifecycleKind;
     use crate::stages::bundle;
     use crate::stages::profile::ProvisionFlow;
+    use crate::stages::services::INHERITED_RECIPE;
+
+    enum InheritedRecipe {
+        Absent,
+        Present(String),
+        Unavailable,
+    }
 
     struct FakeGuest {
         calls: Mutex<Vec<RunRequest>>,
         files: Mutex<BTreeMap<String, Vec<u8>>>,
         db_not_ready_left: Mutex<usize>,
+        inherited_recipe: Mutex<InheritedRecipe>,
     }
 
     impl FakeGuest {
@@ -141,6 +149,7 @@ mod tests {
                 calls: Mutex::new(Vec::new()),
                 files: Mutex::new(BTreeMap::new()),
                 db_not_ready_left: Mutex::new(1),
+                inherited_recipe: Mutex::new(InheritedRecipe::Absent),
             })
         }
     }
@@ -210,7 +219,26 @@ mod tests {
             self.calls.lock().unwrap().push(request.clone());
             let mut stdout = Vec::new();
             let mut status = 0;
-            if request.argv.first().map(String::as_str) == Some("bash")
+            if request
+                .argv
+                .get(4)
+                .is_some_and(|arg| arg == INHERITED_RECIPE)
+            {
+                match &*self.inherited_recipe.lock().unwrap() {
+                    InheritedRecipe::Absent => status = 44,
+                    InheritedRecipe::Present(digest) => {
+                        stdout = format!("{digest}  -\n").into_bytes();
+                    }
+                    InheritedRecipe::Unavailable => {
+                        return Box::pin(async {
+                            Err(ProviderError::Failed {
+                                reason: reason::SW_PROVIDER_TIMEOUT,
+                                message: "guest transport timed out".into(),
+                            })
+                        });
+                    }
+                }
+            } else if request.argv.first().map(String::as_str) == Some("bash")
                 && request.argv.get(1).map(String::as_str) == Some("-lc")
             {
                 let mut left = self.db_not_ready_left.lock().unwrap();
@@ -273,15 +301,8 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn database_credentials_companion_services_and_provenance_lookup_work_over_verbs() {
-        let dir = tempfile::tempdir().unwrap();
-        let secrets = dir.path().join(".config/somewhere/secrets.env");
-        std::fs::create_dir_all(secrets.parent().unwrap()).unwrap();
-        std::fs::write(&secrets, b"GOOD_KEY=1\nBAD-KEY=secret\nexport OK_2=yes\n").unwrap();
-        let clock = Arc::new(ManualClock::new("2026-11-21T10:00:00Z".parse().unwrap()));
-        let fake = FakeGuest::new();
-        let verbs = Verbs {
+    fn test_verbs(fake: &Arc<FakeGuest>) -> Verbs {
+        Verbs {
             inventory: fake.clone(),
             allocator: None,
             lifecycle: fake.clone(),
@@ -289,13 +310,16 @@ mod tests {
             channels: None,
             executor: Some(fake.clone()),
             profile: None,
-        };
-        let profile = GuestProfile {
+        }
+    }
+
+    fn test_profile(home: PathBuf, clock: Arc<ManualClock>) -> GuestProfile {
+        GuestProfile {
             flow: ProvisionFlow::SingleScript,
-            backend_label: "test-vm".into(),
+            backend_label: "firecracker".into(),
             guest_user: "dev".into(),
-            home_dir: dir.path().to_path_buf(),
-            env_file: dir.path().join("missing.env"),
+            env_file: home.join("missing.env"),
+            home_dir: home,
             gitlab_ssh_base_url: None,
             host_alias: Some("172.31.240.1".into()),
             base_image: None,
@@ -305,11 +329,14 @@ mod tests {
             base_refresh_program: None,
             config_path: None,
             process: None,
-            clock: clock.clone(),
+            clock,
             provision_env: BTreeMap::new(),
             url_domain: Some("somewhere.local".into()),
-        };
-        let req = LifecycleRequest {
+        }
+    }
+
+    fn test_request() -> LifecycleRequest {
+        LifecycleRequest {
             operation: LifecycleKind::Provision,
             machine: "int-42".into(),
             branch: Some("INT-42".into()),
@@ -326,7 +353,20 @@ mod tests {
             lease_until: None,
             reap_action: None,
             metadata: BTreeMap::new(),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn database_credentials_companion_services_and_provenance_lookup_work_over_verbs() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = dir.path().join(".config/somewhere/secrets.env");
+        std::fs::create_dir_all(secrets.parent().unwrap()).unwrap();
+        std::fs::write(&secrets, b"GOOD_KEY=1\nBAD-KEY=secret\nexport OK_2=yes\n").unwrap();
+        let clock = Arc::new(ManualClock::new("2026-11-21T10:00:00Z".parse().unwrap()));
+        let fake = FakeGuest::new();
+        let verbs = test_verbs(&fake);
+        let profile = test_profile(dir.path().to_path_buf(), clock.clone());
+        let req = test_request();
         let op = test_op(&clock);
 
         // 1. Database retries once on not-ready and succeeds on ready.
@@ -377,7 +417,7 @@ mod tests {
             .unwrap();
         assert!(matches!(before, StageLookup::Absent { .. }), "{before:?}");
 
-        // 5. Services pushes bundle, runs provision.sh ticket INT-42 with FORGE_* env, stamps provenance.
+        // 5. Without an inherited recipe, Services pushes and uses the built-in bundle.
         let svc = run_stage(&verbs, &profile, &op, &req, Stage::Services)
             .await
             .unwrap();
@@ -393,6 +433,10 @@ mod tests {
             .expect("provision.sh call");
         assert_eq!(prov_call.argv[2], "ticket");
         assert_eq!(prov_call.argv[3], "INT-42");
+        assert_eq!(
+            prov_call.argv[1],
+            "/home/dev/.cache/somewhere/provision/guest/provision.sh"
+        );
         assert_eq!(prov_call.env["SOMEWHERE_BRANCH"], "INT-42");
         assert_eq!(prov_call.env["SOMEWHERE_SOCKS_PROXY"], "172.31.240.1:1080");
 
@@ -405,6 +449,77 @@ mod tests {
             fake.files.lock().unwrap()["/home/dev/.config/somewhere/provenance.json"].clone();
         let stamp_json: serde_json::Value = serde_json::from_slice(&stamp_raw).unwrap();
         assert_eq!(stamp_json["bundle_sha256"], json!(bundle::bundle_digest()));
-        let _ = PathBuf::from(".");
+    }
+
+    #[tokio::test]
+    async fn firecracker_services_use_and_reconcile_the_inherited_recipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(jiff::Timestamp::UNIX_EPOCH));
+        let fake = FakeGuest::new();
+        let verbs = test_verbs(&fake);
+        let mut profile = test_profile(dir.path().to_path_buf(), clock.clone());
+        profile.guest_user = "custom_guest".into();
+        let mut req = test_request();
+        req.repair = true;
+        let op = test_op(&clock);
+        let recipe_digest = "a".repeat(64);
+        *fake.inherited_recipe.lock().unwrap() = InheritedRecipe::Present(recipe_digest.clone());
+
+        run_stage(&verbs, &profile, &op, &req, Stage::Services)
+            .await
+            .unwrap();
+        {
+            let calls = fake.calls.lock().unwrap();
+            assert!(calls.iter().any(|call| {
+                call.argv
+                    == [
+                        "bash".to_owned(),
+                        format!("{INHERITED_RECIPE}/provision.sh"),
+                        "repair".into(),
+                        "INT-42".into(),
+                    ]
+            }));
+            assert!(
+                calls
+                    .iter()
+                    .all(|call| { !call.argv.iter().any(|arg| arg.contains("tar -xf")) })
+            );
+        }
+        {
+            let files = fake.files.lock().unwrap();
+            let stamp: serde_json::Value = serde_json::from_slice(
+                &files["/home/custom_guest/.config/somewhere/provenance.json"],
+            )
+            .unwrap();
+            assert_eq!(stamp["bundle_sha256"], json!(recipe_digest));
+        }
+        let found = lookup_stage(&verbs, &profile, &op.lookup(), &req, Stage::Services)
+            .await
+            .unwrap();
+        assert!(matches!(found, StageLookup::InPlace { .. }));
+        *fake.inherited_recipe.lock().unwrap() = InheritedRecipe::Present("b".repeat(64));
+        let changed = lookup_stage(&verbs, &profile, &op.lookup(), &req, Stage::Services)
+            .await
+            .unwrap();
+        assert!(matches!(changed, StageLookup::Absent { .. }));
+    }
+
+    #[tokio::test]
+    async fn firecracker_services_propagate_inherited_recipe_transport_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(jiff::Timestamp::UNIX_EPOCH));
+        let fake = FakeGuest::new();
+        let verbs = test_verbs(&fake);
+        let profile = test_profile(dir.path().to_path_buf(), clock.clone());
+        let req = test_request();
+        let op = test_op(&clock);
+        *fake.inherited_recipe.lock().unwrap() = InheritedRecipe::Unavailable;
+
+        let result = run_stage(&verbs, &profile, &op, &req, Stage::Services).await;
+        assert!(matches!(
+            result,
+            Err(ProviderError::Failed { reason, .. }) if reason == reason::SW_PROVIDER_TIMEOUT
+        ));
+        assert_eq!(fake.calls.lock().unwrap().len(), 1);
     }
 }
