@@ -198,13 +198,18 @@ approved imported manifests. Select `root_gib`, `database_gib` and `containers_g
 for the complete storage profile. The guest CPU and RAM settings also apply to
 the builder and each verification clone.
 
-`firecracker.base.companion` selects a checked Linux Somewhere binary. Empty selects
-the running host executable. If the host CLI and management service use different
-builds, select the service's pinned binary so its public producer digest agrees.
+`firecracker.base.companion` selects the pinned Linux runtime executable used by
+the system management service. Its digest must match the service's public
+producer. When running the pinned executable directly, you can leave this field
+empty. An imported code-only refresh uses the Linux Somewhere CLI as its
+guest companion.
 A private checked copy is retained with each operation.
 
+Run the runtime preview to check the required configuration and artifacts before
+starting the refresh.
+
 ```sh
-sw --backend firecracker machine refresh base --refresh-db --dry-run
+sw-machined --backend firecracker host runtime refresh-application-base --refresh-db --dry-run
 sw --backend firecracker machine refresh base --refresh-db
 sw --backend firecracker machine refresh base --refresh-db --resume
 ```

@@ -9,14 +9,12 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/updater"
 	"github.com/fairly-certain/somewhere/runtime/internal/baseinputs"
 	"github.com/fairly-certain/somewhere/runtime/internal/basework"
 	"github.com/fairly-certain/somewhere/runtime/internal/gateway"
@@ -117,7 +115,7 @@ func (o *operator) builder(ctx context.Context) (machined.BuilderStorage, error)
 
 func (o *operator) checkedCompanion() error {
 	s := o.intent.Settings
-	if err := updater.VerifyReleaseBinary(s.Companion, "linux-"+runtime.GOARCH); err != nil {
+	if err := s.verifyCompanion(); err != nil {
 		return err
 	}
 	actual, err := companionDigest(s.Companion)

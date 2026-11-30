@@ -13,7 +13,6 @@ import (
 	"sync"
 
 	"github.com/fairly-certain/somewhere/runtime/internal/gitmirror"
-	"github.com/fairly-certain/somewhere/runtime/internal/repository"
 )
 
 // Capture freezes the tracked default commits before exporting any repository.
@@ -113,11 +112,7 @@ func capture(ctx context.Context, sourceRoot string, mirrors *gitmirror.Store, d
 	var plan Plan
 	data, err := readSmall(root, planName)
 	if errors.Is(err, os.ErrNotExist) {
-		catalogBytes, parseErr := repositoryManifestBytes()
-		if parseErr != nil {
-			return Checked{}, parseErr
-		}
-		catalog, parseErr := repository.ParseManifest(catalogBytes)
+		catalogBytes, catalog, parseErr := loadRepositoryCatalog()
 		if parseErr != nil {
 			return Checked{}, parseErr
 		}

@@ -199,7 +199,7 @@ func validatePlan(plan Plan) ([]repository.Entry, error) {
 		return nil, err
 	}
 	entries := catalog.Entries()
-	if len(entries) != len(plan.Repositories) || len(entries) > 256 {
+	if len(entries) == 0 || len(entries) != len(plan.Repositories) || len(entries) > 256 {
 		return nil, errors.New("input plan does not cover its repository catalog")
 	}
 	for i, entry := range entries {
@@ -440,6 +440,27 @@ func lock(ctx context.Context, root *os.Root, name string) (*os.File, error) {
 
 var repositoryManifestBytes = func() ([]byte, error) {
 	return append([]byte(nil), assets.RepositoryManifest...), nil
+}
+
+// CheckRepositoryCatalog checks the source catalog before reserving a builder.
+func CheckRepositoryCatalog() error {
+	_, _, err := loadRepositoryCatalog()
+	return err
+}
+
+func loadRepositoryCatalog() ([]byte, repository.Manifest, error) {
+	data, err := repositoryManifestBytes()
+	if err != nil {
+		return nil, repository.Manifest{}, err
+	}
+	catalog, err := repository.ParseManifest(data)
+	if err != nil {
+		return nil, repository.Manifest{}, err
+	}
+	if len(catalog.Entries()) == 0 {
+		return nil, repository.Manifest{}, errors.New("the base refresh runtime has no application repository catalog")
+	}
+	return data, catalog, nil
 }
 
 func provisionArchive() ([]byte, error) {

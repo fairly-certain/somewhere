@@ -129,7 +129,7 @@ func newIntent(ctx context.Context, settings Settings, gate machined.BaseVerific
 	}
 	settings.Companion = companion
 	settings.GitLabURL = strings.TrimRight(settings.GitLabURL, "/")
-	if err := updater.VerifyReleaseBinary(companion, "linux-"+runtime.GOARCH); err != nil {
+	if err := settings.verifyCompanion(); err != nil {
 		return intent{}, err
 	}
 	settings.CompanionSHA256, err = companionDigest(companion)
@@ -140,6 +140,9 @@ func newIntent(ctx context.Context, settings Settings, gate machined.BaseVerific
 		return newSeedIntent(ctx, settings)
 	}
 	if err := settings.validate(); err != nil {
+		return intent{}, err
+	}
+	if err := baseinputs.CheckRepositoryCatalog(); err != nil {
 		return intent{}, err
 	}
 	client := machined.NewClient(settings.Socket)
@@ -193,12 +196,38 @@ func newIntent(ctx context.Context, settings Settings, gate machined.BaseVerific
 	return value, nil
 }
 
+func (s Settings) verifyCompanion() error {
+	platform := "linux-" + runtime.GOARCH
+	if s.Retained != nil {
+		return updater.VerifyReleaseBinary(s.Companion, platform)
+	}
+	return updater.VerifyReleaseRuntimeBinary(s.Companion, platform)
+}
+
 func (s Settings) validate() error {
 	if err := baseinputs.ValidateGitLabSource(s.GitLabURL); err != nil {
 		return err
 	}
-	if !filepath.IsAbs(s.Socket) || !filepath.IsAbs(s.Companion) || !digestPattern.MatchString(s.CompanionSHA256) || s.GitLabURL == "" || s.Gateway.BridgeAddress == "" ||
-		!digestPattern.MatchString(s.Builder.ImageSHA256) || !digestPattern.MatchString(s.Builder.KernelSHA256) || !digestPattern.MatchString(s.Builder.VMMSHA256) ||
+	var missing []string
+	for _, field := range []struct {
+		name string
+		sha  string
+	}{
+		{"firecracker.base.image_sha256", s.Builder.ImageSHA256},
+		{"firecracker.base.kernel_sha256", s.Builder.KernelSHA256},
+		{"firecracker.base.vmm_sha256", s.Builder.VMMSHA256},
+	} {
+		if !digestPattern.MatchString(field.sha) {
+			missing = append(missing, field.name)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("application base requires approved manifest digests in %s", strings.Join(missing, ", "))
+	}
+	if s.Gateway.BridgeAddress == "" {
+		return errors.New("set firecracker.host_address to the runtime bridge gateway before refreshing a base")
+	}
+	if !filepath.IsAbs(s.Socket) || !filepath.IsAbs(s.Companion) || !digestPattern.MatchString(s.CompanionSHA256) ||
 		s.Builder.CPUs < 1 || s.Builder.CPUs > 32 || s.Builder.MemoryMiB < 128 || s.Builder.MemoryMiB > 1048576 || s.Builder.DiskGiB < 1 || s.Builder.DiskGiB > 65536 ||
 		s.Builder.GenerationID != "" || s.Builder.GuestIdentity != 0 || s.Builder.Purpose != "" || len(s.Data) != 2 {
 		return errors.New("configure explicit firecracker.base artifacts, companion and complete storage before refreshing a base")

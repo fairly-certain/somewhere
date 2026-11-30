@@ -33,6 +33,21 @@ func testCatalog(t *testing.T) repository.Manifest {
 	return catalog
 }
 
+func TestCaptureRequiresAnApplicationRepositoryCatalog(t *testing.T) {
+	original := repositoryManifestBytes
+	repositoryManifestBytes = func() ([]byte, error) { return nil, nil }
+	t.Cleanup(func() { repositoryManifestBytes = original })
+
+	directory := filepath.Join(t.TempDir(), "inputs")
+	_, err := Capture(t.Context(), t.TempDir(), directory, fixtureBase)
+	if err == nil || !strings.Contains(err.Error(), "no application repository catalog") {
+		t.Fatalf("capture without a catalog returned %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(directory, manifestName)); !os.IsNotExist(err) {
+		t.Fatalf("capture published a manifest without application inputs: %v", err)
+	}
+}
+
 func fixtureGit(t *testing.T, directory string, args ...string) string {
 	t.Helper()
 	output, err := git(t.Context(), directory, args...)
