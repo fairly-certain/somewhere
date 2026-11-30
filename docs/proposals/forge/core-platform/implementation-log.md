@@ -5,3 +5,4 @@ Record public implementation notes here. Keep internal execution history in the 
 
 | Date | Slice | Host | Brief | Outcome | Commit | Not verified |
 | --- | --- | --- | --- | --- | --- | --- |
+| 2026-11-30 | base-onboarding-phase-2 | Linux amd64, local Firecracker. | Run the first external workload pack through fresh-host onboarding and identify the earliest base-construction blockers. | The native preview accepts the split runtime companion and names missing manifest digests. Source capture and fresh base preview refuse a missing repository catalog before a builder can be reserved. | `fix: report missing Firecracker base inputs before allocation (phase 2)` | External pack data execution, application base publication and ticket guest readiness await the integration in [F204](findings/F204.md). |
