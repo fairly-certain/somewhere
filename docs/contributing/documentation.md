@@ -32,8 +32,9 @@ Edit the canonical brief and guide files under `clients/cli/pkg/assets/provision
 `docs/guest` is a repository alias. Do not create competing copies there.
 The guest source directory's `docs` alias lets brief links resolve in the repository. It is not a runtime dependency.
 
-Provisioning installs the guides under `~/stack/docs/` and the brief at `~/stack/AGENTS.md`.
-`CLAUDE.md` is a relative alias. `sw machine sync-docs <machine>` refreshes both guides and brief from the host binary.
+Firecracker provisioning installs the guides under `~/stack/docs/` and the brief at `~/stack/AGENTS.md`.
+Apple seed refresh and explicit sync install the guide set for Apple machines. `CLAUDE.md` is a relative alias.
+`sw machine sync-docs <machine>` refreshes the guides and brief from the host binary.
 Guides must install successfully before the new brief is published. Existing unrelated guest documentation stays intact.
 
 Build and install Somewhere with the edited embedded assets before distribution. Check the target provider and running state.

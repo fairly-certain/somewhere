@@ -1,6 +1,6 @@
 # Somewhere development machine
 
-This disposable Linux machine holds the workspace under `/workspace`.
+This Linux guest keeps its development stack under `~/stack`. Use the selected repository path for your project checkout.
 These rules apply to every coding agent. Read only the guide needed for the task.
 
 ## Where you are running
@@ -18,7 +18,7 @@ Arguments after `--` arrive verbatim. Request a shell explicitly when needed.
 
 ## Task guides
 
-Guides ship under `/workspace/docs/somewhere` (or `~/workspace/docs/somewhere`). Read the matching section rather than every guide.
+Provisioning and `sw machine sync-docs` put these guides under `~/stack/docs/somewhere`. Read the guide for the task at hand.
 
 | Task | Guide |
 | --- | --- |
@@ -32,7 +32,7 @@ Guides ship under `/workspace/docs/somewhere` (or `~/workspace/docs/somewhere`).
 ## Diagnostics and guest control
 
 - `sw-guestd.service` runs the guest control daemon over host vsock.
-- Local email capture is handled by `mailpit.service` when enabled.
+- Local email capture is handled by `forge-mailpit.service` when enabled.
 - Inspect service health with `systemctl status sw-guestd.service` and `journalctl -u sw-guestd.service`.
 
 ## Protect work and credentials

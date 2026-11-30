@@ -1,6 +1,6 @@
 # Local data and sandboxes
 
-Read this guide for this task. Read `/workspace/AGENTS.md` for shared rules.
+Read this guide for this task. Read `~/stack/AGENTS.md` for shared rules.
 
 ## Local databases and prepared base data
 

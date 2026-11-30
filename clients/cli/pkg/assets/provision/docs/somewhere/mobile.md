@@ -1,18 +1,13 @@
 # Mobile devices and forwarding
 
-Read this guide for this task. Read `~/stack/AGENTS.md` for shared rules.
+Read `~/stack/AGENTS.md` for shared rules. Use your project's setup instructions for its application server, device tests, and service ports.
 
-There are no emulators in this machine (no KVM). Devices run on the Mac: ask the user to start an
-emulator and `adb -a nodaemon server` there. `ANDROID_ADB_SERVER_ADDRESS=host.orb.internal` is
-preset, so `adb devices` and `maestro test flow.yaml` here talk to the Mac's devices. Metro for the
-Expo app runs in this machine (`cd ~/stack/frontends/mobile && pnpm start`) and is reachable from the
-Mac and from phones on the LAN at the guest's configured host address on port 8081.
+## Check device access
 
-For mobile clients that expect Mac-local service URLs, use the host repository's
-`docs/development/mobile-vm-forwarding.md` runbook.
-The opt-in Mac tmux session `mobile-vm-forward` uses SSH to forward loopback ports 8080 and 30000 to
-one explicitly selected `<machine>.forge-apple`; its window name records the target. Check port ownership
-before starting, stop that session before switching VMs, and reload/authenticate the mobile app after
-switching. Keep Metro separate unless its forwarding is explicitly needed. Never infer the target
-from a working localhost URL, hard-code a VM IP, or kill unrelated mobile processes to free the ports.
-Android clients expecting device localhost need explicit `adb -s <serial> reverse` mappings on the Mac.
+Run Android emulators on a host that supports them. Provisioned guests set `ANDROID_ADB_SERVER_ADDRESS` from the configured host alias. Run `adb devices` from the guest to confirm that the selected host exposes the intended device before running a test such as `maestro test flow.yaml`. If there is no device, ask the host operator to confirm the intended emulator or physical device and the ADB listener. Keep the listener limited to the intended network.
+
+## Connect to a guest service
+
+Select the exact machine and service port before setting up a forward. From the host, use `sw machine forward --help` for the supported forwarding options. Check who owns the local port before using it. Stop your forward before switching machines, then reload the application so it connects to the selected guest. Forward Metro only if the workflow needs it.
+
+For an Android app that uses device-local service URLs, use `adb -s <serial> reverse` on the host for the required ports. Recheck the device serial and port mapping after switching machines.
