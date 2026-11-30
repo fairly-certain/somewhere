@@ -56,7 +56,7 @@ func currentHostBootID() (string, error) {
 
 func (n nativeLauncher) validate(attempt LaunchAttempt) error {
 	p := attempt.Plan
-	if p.StorageLayout != nil && (!matchesLaunchStorage(p) || !matchesLaunchDevicePolicy(p)) {
+	if !p.PoolName.valid() || p.StorageLayout != nil && (!matchesLaunchStorage(p) || !matchesLaunchDevicePolicy(p)) {
 		return ErrLaunchConflict
 	}
 	jail := filepath.Join(n.directory, "j", "firecracker", attempt.ID, "root")

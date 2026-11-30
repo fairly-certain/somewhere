@@ -11,7 +11,23 @@ import (
 	"time"
 )
 
-const storagePoolName = "forge"
+const legacyStoragePool = "forge"
+const defaultStoragePool = "somewhere"
+
+// A storage record written before pool names were recorded always used forge.
+type zfsPoolName string
+
+func (p zfsPoolName) name() string {
+	if p == "" {
+		return legacyStoragePool
+	}
+	return string(p)
+}
+
+func (p zfsPoolName) valid() bool {
+	return p == "" || p == legacyStoragePool || p == defaultStoragePool
+}
+
 const storageSetupTimeout = 2 * time.Minute
 
 var (
@@ -35,6 +51,7 @@ type BackingIdentity struct {
 // StoragePool is a durable setup journal. Stage records completed setup work,
 // not a current health observation. Its identity never comes from a client.
 type StoragePool struct {
+	PoolName  zfsPoolName       `json:"pool_name,omitempty" yaml:"pool_name,omitempty"`
 	ID        string            `json:"id" yaml:"id"`
 	Request   StorageRequest    `json:"request" yaml:"request"`
 	Stage     string            `json:"stage" yaml:"stage"`
@@ -45,6 +62,11 @@ type StoragePool struct {
 	CreatedAt time.Time         `json:"created_at" yaml:"created_at"`
 	UpdatedAt time.Time         `json:"updated_at" yaml:"updated_at"`
 	ErrorCode string            `json:"error_code,omitempty" yaml:"error_code,omitempty"`
+}
+
+// ZFSName returns the native name this storage record owns.
+func (p StoragePool) ZFSName() string {
+	return p.PoolName.name()
 }
 
 type PoolObservation struct {
@@ -164,7 +186,14 @@ func (r *Registry) InitialiseStorage(ctx context.Context, request StorageRequest
 			return StoragePool{}, err
 		}
 		now := time.Now().UTC()
-		store = &StoragePool{ID: hex.EncodeToString(id), Request: request, Stage: "planned", ActorUID: actor, CreatedAt: now, UpdatedAt: now}
+		pool := zfsPoolName(plan.Pool)
+		if pool != defaultStoragePool && pool != legacyStoragePool {
+			return StoragePool{}, errors.New("invalid planned storage pool name")
+		}
+		if pool == legacyStoragePool {
+			pool = ""
+		}
+		store = &StoragePool{PoolName: pool, ID: hex.EncodeToString(id), Request: request, Stage: "planned", ActorUID: actor, CreatedAt: now, UpdatedAt: now}
 		payload, err := json.Marshal(store)
 		if err != nil {
 			return StoragePool{}, err
@@ -278,7 +307,7 @@ func (r *Registry) storageRecord(ctx context.Context) (*StoragePool, error) {
 	if err := json.Unmarshal(payload, &store); err != nil {
 		return nil, err
 	}
-	if !importIDPattern.MatchString(store.ID) || validateStorageRequest(store.Request) != nil {
+	if !store.PoolName.valid() || !importIDPattern.MatchString(store.ID) || validateStorageRequest(store.Request) != nil {
 		return nil, errors.New("invalid stored storage identity")
 	}
 	switch store.Stage {

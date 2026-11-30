@@ -170,7 +170,7 @@ func cleanupNativeFixture(t *testing.T) (nativeDisks, StorageCleanupPlan, string
 func cleanupNativeReplies(p StorageCleanupPlan, path string, rootPresent, snapshotPresent bool, foreign string) []runner.FakeResult {
 	replies := diskParentFixture(*p.Store, path, "machines")
 	lines := []string{"forge\t101\tfilesystem\t-\t-"}
-	rootName, _ := rootVolumeName(*p.Root)
+	rootName, _ := rootVolumeName("", *p.Root)
 	physicalRoot := *p.Root
 	if physicalRoot.GUID == "" {
 		physicalRoot.GUID = "1001"
@@ -186,7 +186,7 @@ func cleanupNativeReplies(p StorageCleanupPlan, path string, rootPresent, snapsh
 	if len(p.Checkpoints) != 0 {
 		cp = p.Checkpoints[0]
 	}
-	cpName, _ := checkpointName(cp)
+	cpName, _ := checkpointName("", cp)
 	if snapshotPresent {
 		lines = append(lines, fmt.Sprintf("%s\t%s\tsnapshot\t%s\t%s", cpName, cp.SnapshotGUID, p.Machine.ID, cp.ID))
 	}
@@ -236,8 +236,8 @@ func TestNativeStorageCleanupDeletesOnlyReviewedObjectsAndRecoversLostReply(t *t
 			t.Fatal("unexpected native mutation", call)
 		}
 	}
-	rootName, _ := rootVolumeName(*plan.Root)
-	cpName, _ := checkpointName(plan.Checkpoints[0])
+	rootName, _ := rootVolumeName("", *plan.Root)
+	cpName, _ := checkpointName("", plan.Checkpoints[0])
 	if !reflect.DeepEqual(deletes, []string{cpName, rootName}) {
 		t.Fatal("deleted wrong objects or order", deletes)
 	}
@@ -266,7 +266,7 @@ func TestNativeStorageCleanupRefusesUnknownChildrenRenamesAndConsumers(t *testin
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			native, plan, path := cleanupNativeFixture(t)
-			name, _ := rootVolumeName(*plan.Root)
+			name, _ := rootVolumeName("", *plan.Root)
 			foreign := ""
 			switch scenario {
 			case "extra-volume":

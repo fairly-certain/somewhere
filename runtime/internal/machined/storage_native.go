@@ -19,6 +19,7 @@ const storageRoleProperty = "dev.fairlycertain.somewhere:role"
 type nativeStorage struct {
 	directory string
 	runner    runner.Runner
+	pool      zfsPoolName
 }
 
 func (n nativeStorage) directoryPath() (string, error) {
@@ -56,7 +57,7 @@ func (n nativeStorage) Plan(ctx context.Context, request StorageRequest) (Storag
 	if err != nil {
 		return StoragePlan{}, err
 	}
-	return StoragePlan{Request: request, Pool: storagePoolName, Directory: directory, StateDirectory: filepath.Join(directory, "states"), HostAvailableBytes: available, HostReserveBytes: 64 << 30}, nil
+	return StoragePlan{Request: request, Pool: n.pool.name(), Directory: directory, StateDirectory: filepath.Join(directory, "states"), HostAvailableBytes: available, HostReserveBytes: 64 << 30}, nil
 }
 
 func (n nativeStorage) backingPath(store StoragePool) (string, error) {
@@ -200,7 +201,7 @@ func (n nativeStorage) activePool(ctx context.Context) (*PoolObservation, error)
 		if len(fields) != 7 {
 			return nil, errors.New("invalid ZFS pool list")
 		}
-		if fields[0] != storagePoolName {
+		if fields[0] != n.pool.name() {
 			continue
 		}
 		if observation != nil {
@@ -290,7 +291,7 @@ func (n nativeStorage) Observe(ctx context.Context, store StoragePool) (PoolObse
 	if store.GUID != "" && observation.GUID != store.GUID {
 		return PoolObservation{}, errors.New("pool GUID differs from its recorded identity")
 	}
-	properties, err := n.properties(ctx, storagePoolName, storageOwnerProperty, "canmount", "mountpoint", "compression", "sync", "exec", "setuid", "devices", "readonly")
+	properties, err := n.properties(ctx, n.pool.name(), storageOwnerProperty, "canmount", "mountpoint", "compression", "sync", "exec", "setuid", "devices", "readonly")
 	if err != nil {
 		return PoolObservation{}, err
 	}
@@ -305,11 +306,11 @@ func (n nativeStorage) Observe(ctx context.Context, store StoragePool) (PoolObse
 	// Match the exact configured file. The directory and opened inode were
 	// checked above; resolving names again adds no identity proof and older
 	// libzfs truncates successfully resolved paths to 63 bytes.
-	status, err := n.command(ctx, "zpool", "status", "-P", storagePoolName)
+	status, err := n.command(ctx, "zpool", "status", "-P", n.pool.name())
 	if err != nil {
 		return PoolObservation{}, err
 	}
-	if err := singlePoolBacking(status, path); err != nil {
+	if err := singlePoolBacking(n.pool, status, path); err != nil {
 		return PoolObservation{}, err
 	}
 	return *observation, nil
@@ -317,7 +318,7 @@ func (n nativeStorage) Observe(ctx context.Context, store StoragePool) (PoolObse
 
 // A single owned file is the supported pool topology. Refuse extra devices,
 // logs, caches and redirected backing paths rather than silently adopting them.
-func singlePoolBacking(status, path string) error {
+func singlePoolBacking(pool zfsPoolName, status, path string) error {
 	configuration := false
 	var rows [][]string
 	for _, line := range strings.Split(status, "\n") {
@@ -338,7 +339,7 @@ func singlePoolBacking(status, path string) error {
 		}
 		rows = append(rows, fields)
 	}
-	if len(rows) != 2 || len(rows[0]) != 5 || len(rows[1]) != 5 || rows[0][0] != storagePoolName || rows[1][0] != path || rows[0][1] != "ONLINE" || rows[1][1] != "ONLINE" {
+	if len(rows) != 2 || len(rows[0]) != 5 || len(rows[1]) != 5 || rows[0][0] != pool.name() || rows[1][0] != path || rows[0][1] != "ONLINE" || rows[1][1] != "ONLINE" {
 		return fmt.Errorf("pool does not use exactly its registered backing file %q: observed topology rows %q", path, rows)
 	}
 	return nil
@@ -365,11 +366,11 @@ func (n nativeStorage) EnsurePool(ctx context.Context, store StoragePool) (PoolO
 		}
 	} else {
 		_, createErr := n.command(ctx, "zpool", "create", "-m", "none", "-o", "cachefile=none", "-o", "ashift=12", "-o", "autotrim=on",
-			"-O", storageOwnerProperty+"="+store.ID, "-O", "canmount=off", "-O", "compression=lz4", "-O", "sync=standard", "-O", "exec=off", "-O", "setuid=off", "-O", "devices=off", "-O", "readonly=off", storagePoolName, path)
+			"-O", storageOwnerProperty+"="+store.ID, "-O", "canmount=off", "-O", "compression=lz4", "-O", "sync=standard", "-O", "exec=off", "-O", "setuid=off", "-O", "devices=off", "-O", "readonly=off", n.pool.name(), path)
 		if createErr != nil {
 			// A previous create may have committed its labels before the owner
 			// died. Import only this recorded file, without forcing takeover.
-			if _, err := n.command(ctx, "zpool", "import", "-N", "-o", "cachefile=none", "-d", path, storagePoolName); err != nil {
+			if _, err := n.command(ctx, "zpool", "import", "-N", "-o", "cachefile=none", "-d", path, n.pool.name()); err != nil {
 				return PoolObservation{}, errors.Join(createErr, err)
 			}
 		}
@@ -378,7 +379,7 @@ func (n nativeStorage) EnsurePool(ctx context.Context, store StoragePool) (PoolO
 }
 
 func (n nativeStorage) datasetExists(ctx context.Context, name string) (bool, error) {
-	output, err := n.command(ctx, "zfs", "list", "-H", "-o", "name", "-r", storagePoolName)
+	output, err := n.command(ctx, "zfs", "list", "-H", "-o", "name", "-r", n.pool.name())
 	if err != nil {
 		return false, err
 	}
@@ -408,14 +409,14 @@ func (n nativeStorage) EnsureDatasets(ctx context.Context, store StoragePool) (m
 		}
 		datasets[role] = guid
 	}
-	if _, err := n.command(ctx, "zpool", "sync", storagePoolName); err != nil {
+	if _, err := n.command(ctx, "zpool", "sync", n.pool.name()); err != nil {
 		return nil, err
 	}
 	return datasets, nil
 }
 
 func (n nativeStorage) ensureDataset(ctx context.Context, store StoragePool, root *os.Root, directory, role string) (string, error) {
-	name := storagePoolName + "/" + role
+	name := n.pool.name() + "/" + role
 	mountpoint, canmount := "none", "off"
 	if role == "states" {
 		mountpoint, canmount = filepath.Join(directory, "states"), "on"

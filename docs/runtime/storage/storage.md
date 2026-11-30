@@ -20,9 +20,9 @@ sw-machined host runtime storage status --output json
 
 The first command reviews the proposed setup without recording intent or
 creating resources. Add `--apply` to prepare that reviewed configuration.
-The service chooses the pool name `somewhere` (or legacy `forge`) and a private backing directory.
-Requests cannot select a host path, existing device or another pool.
-An unrelated pool with that name causes setup to fail.
+A fresh Somewhere registry provisions a ZFS pool named `somewhere` in a private backing directory. Existing Somewhere storage records created before the pool name was recorded keep their `forge` pool. On a host that also ran the legacy Forge runtime, fresh Somewhere storage can be prepared alongside the legacy pool.
+
+Requests cannot select a host path, existing device or another pool. An unrelated pool with the selected name causes setup to fail.
 
 Capacity defaults to 512 GiB. The saved-state quota defaults to half the capacity.
 The initial space check requires the full backing capacity plus 64 GiB of host
@@ -63,9 +63,9 @@ The pool contains these owned filesystem datasets:
 
 | Dataset | Purpose | Host mount |
 | --- | --- | --- |
-| `sw/images` | Future immutable image volumes | None |
-| `sw/machines` | Future writable VM volumes | None |
-| `sw/states` | Future private saved-state files | Private storage directory |
+| `somewhere/images` | Future immutable image volumes | None |
+| `somewhere/machines` | Future writable VM volumes | None |
+| `somewhere/states` | Future private saved-state files | Private storage directory |
 
 Each dataset has a local role marker and a recorded GUID. The runtime rejects
 a replacement dataset even when it has the same name. It checks the visible

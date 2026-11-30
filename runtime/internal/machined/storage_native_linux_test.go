@@ -104,14 +104,22 @@ func TestNativePoolObservesCompleteConfiguredPathWithResolvingLibZFS(t *testing.
 
 func TestNativePoolCommandBoundaryUsesOnlyRecordedFileAndIdentity(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"create", "known-import", "interrupted-create"} {
+	for _, scenario := range []string{"create", "create-beside-forge", "known-import", "interrupted-create"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			native, store, path := nativeStorageFixture(t)
 			responses := []runner.FakeResult{{}}
+			pool, observationResult, topology := "forge", poolListFixture("101"), poolTopologyFixture(path, false)
+			if scenario == "create-beside-forge" {
+				pool = "somewhere"
+				native.pool, store.PoolName = "somewhere", "somewhere"
+				responses[0] = poolListFixture("102")
+				observationResult.Result.Stdout = append(append([]byte(nil), responses[0].Result.Stdout...), []byte(strings.Replace(string(observationResult.Result.Stdout), "forge\t", "somewhere\t", 1))...)
+				topology.Result.Stdout = []byte(strings.ReplaceAll(string(topology.Result.Stdout), "forge", "somewhere"))
+			}
 			mutation := 1
 			switch scenario {
-			case "create":
+			case "create", "create-beside-forge":
 				responses = append(responses, runner.FakeResult{})
 			case "known-import":
 				store.GUID = "101"
@@ -119,7 +127,7 @@ func TestNativePoolCommandBoundaryUsesOnlyRecordedFileAndIdentity(t *testing.T) 
 			case "interrupted-create":
 				responses = append(responses, runner.FakeResult{Err: errors.New("labels already committed")}, runner.FakeResult{})
 			}
-			responses = append(responses, poolListFixture("101"), poolPropertiesFixture(store.ID, "local"), poolTopologyFixture(path, false))
+			responses = append(responses, observationResult, poolPropertiesFixture(store.ID, "local"), topology)
 			fake := &runner.Fake{Responses: responses}
 			native.runner = fake
 			observation, err := native.EnsurePool(t.Context(), store)
@@ -129,8 +137,8 @@ func TestNativePoolCommandBoundaryUsesOnlyRecordedFileAndIdentity(t *testing.T) 
 			calls, _ := fake.Snapshot()
 			var want []string
 			switch scenario {
-			case "create", "interrupted-create":
-				want = []string{"create", "-m", "none", "-o", "cachefile=none", "-o", "ashift=12", "-o", "autotrim=on", "-O", storageOwnerProperty + "=" + store.ID, "-O", "canmount=off", "-O", "compression=lz4", "-O", "sync=standard", "-O", "exec=off", "-O", "setuid=off", "-O", "devices=off", "-O", "readonly=off", "forge", path}
+			case "create", "create-beside-forge", "interrupted-create":
+				want = []string{"create", "-m", "none", "-o", "cachefile=none", "-o", "ashift=12", "-o", "autotrim=on", "-O", storageOwnerProperty + "=" + store.ID, "-O", "canmount=off", "-O", "compression=lz4", "-O", "sync=standard", "-O", "exec=off", "-O", "setuid=off", "-O", "devices=off", "-O", "readonly=off", pool, path}
 			case "known-import":
 				want = []string{"import", "-N", "-o", "cachefile=none", "-d", path, "101"}
 			}

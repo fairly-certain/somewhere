@@ -42,7 +42,7 @@ func TestNativeTemplateChecksWritableDestinationParentBeforeLookup(t *testing.T)
 			template.Stage = "planned"
 			responses := diskParentFixture(store, path, "images")
 			parentCalls := len(responses)
-			name, _ := templateVolumeName(template)
+			name, _ := templateVolumeName("", template)
 			responses = append(responses, runner.FakeResult{Result: runner.Result{Stdout: []byte("forge\nforge/images\n" + name + "\n")}}, diskVolumeFixture(store, template, RootDisk{}, template.CapacityBytes, false))
 			fake := &runner.Fake{Responses: responses}
 			native.storage.runner = parentReadonlyCLI{Fake: fake, parent: "forge/images", readonly: readonly}

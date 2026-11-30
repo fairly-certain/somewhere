@@ -60,7 +60,7 @@ func (n nativeDisks) InspectCleanRoot(ctx context.Context, store StoragePool, te
 	if _, err := n.InspectRoot(ctx, store, template, root); err != nil {
 		return CleanRoot{}, err
 	}
-	name, err := rootVolumeName(root)
+	name, err := rootVolumeName(n.storage.pool, root)
 	if err != nil {
 		return CleanRoot{}, err
 	}
@@ -86,7 +86,7 @@ func (n nativeDisks) InspectCleanData(ctx context.Context, store StoragePool, vo
 	if _, err := n.InspectDataVolume(ctx, store, volume); err != nil {
 		return CleanRoot{}, err
 	}
-	name, err := dataVolumeName(volume)
+	name, err := dataVolumeName(n.storage.pool, volume)
 	if err != nil {
 		return CleanRoot{}, err
 	}

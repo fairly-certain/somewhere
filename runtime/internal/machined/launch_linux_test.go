@@ -18,7 +18,7 @@ func TestLaunchReviewPreservesResourcesAndJailerProcessContract(t *testing.T) {
 	identity := HostIdentity{MachineID: id, Name: "forge-vm-" + id[:16], UID: 901, GID: 1901, Stage: "ready"}
 	root := RootDisk{ID: strings.Repeat("c", 32), MachineID: id, GUID: "124", Stage: "ready"}
 	vmm := runtimeimage.Description{Kind: runtimeimage.VMMKind, ManifestSHA256: strings.Repeat("d", 64)}
-	review, err := renderLaunchReview("/var/lib/sw-machined", "/usr/local/lib/somewhere/runtime/"+strings.Repeat("f", 64)+"/forge", machine, identity, root, runtimeimage.Description{}, vmm, attempt, nil)
+	review, err := renderLaunchReview("/var/lib/sw-machined", "/usr/local/lib/somewhere/runtime/"+strings.Repeat("f", 64)+"/forge", "", machine, identity, root, runtimeimage.Description{}, vmm, attempt, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,17 +91,20 @@ func TestLaunchReviewPreservesResourcesAndJailerProcessContract(t *testing.T) {
 		t.Fatalf("Firecracker 1.17 boot contract: %s", data)
 	}
 	for _, directory := range []string{"relative", "/var/lib/forge%H", "/var/lib/forge$USER", "/var/lib/forge space", "/var/lib/forge\nExecStart=/bin/true", "/var/lib/../forge", "/" + strings.Repeat("a", 100)} {
-		if _, err := renderLaunchReview(directory, "/usr/local/lib/somewhere/runtime/"+strings.Repeat("f", 64)+"/forge", machine, identity, root, runtimeimage.Description{}, vmm, attempt, nil); err == nil {
+		if _, err := renderLaunchReview(directory, "/usr/local/lib/somewhere/runtime/"+strings.Repeat("f", 64)+"/forge", "", machine, identity, root, runtimeimage.Description{}, vmm, attempt, nil); err == nil {
 			t.Errorf("accepted unsafe unit or socket path %q", directory)
 		}
 	}
 	machinedSupervisor := "/usr/local/lib/somewhere/runtime/" + strings.Repeat("f", 64) + "/sw-machined"
-	machinedReview, err := renderLaunchReview("/var/lib/sw-machined", machinedSupervisor, machine, identity, root, runtimeimage.Description{}, vmm, attempt, nil)
+	machinedReview, err := renderLaunchReview("/var/lib/sw-machined", machinedSupervisor, "somewhere", machine, identity, root, runtimeimage.Description{}, vmm, attempt, nil)
 	if err != nil {
 		t.Fatalf("renderLaunchReview rejected sw-machined supervisor: %v", err)
 	}
 	if !strings.Contains(machinedReview.Unit, "ExecStart="+machinedSupervisor+" internal vmm-launch") {
 		t.Fatalf("unit missing sw-machined ExecStart: %s", machinedReview.Unit)
+	}
+	if !strings.Contains(machinedReview.Unit, "DeviceAllow=/dev/zvol/somewhere/machines/"+root.ID+" rw") || !matchesLaunchDevicePolicy(machinedReview) {
+		t.Fatalf("unit does not grant access to the selected pool: %s", machinedReview.Unit)
 	}
 }
 

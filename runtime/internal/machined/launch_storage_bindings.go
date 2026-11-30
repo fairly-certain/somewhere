@@ -21,7 +21,7 @@ func layoutDigest(layout *StorageLayout) string {
 	return digest(raw)
 }
 func matchesLaunchStorage(plan LaunchReview) bool {
-	mapping, err := mapLaunchStorage(plan.Root, plan.StorageLayout)
+	mapping, err := mapLaunchStorage(plan.PoolName, plan.Root, plan.StorageLayout)
 	if err != nil {
 		return false
 	}
@@ -33,7 +33,7 @@ func matchesLaunchStorage(plan LaunchReview) bool {
 	return err == nil && bytes.Equal(actual, expected)
 }
 func matchesLaunchDevicePolicy(plan LaunchReview) bool {
-	mapping, err := mapLaunchStorage(plan.Root, plan.StorageLayout)
+	mapping, err := mapLaunchStorage(plan.PoolName, plan.Root, plan.StorageLayout)
 	if err != nil {
 		return false
 	}
@@ -47,6 +47,9 @@ func matchesLaunchDevicePolicy(plan LaunchReview) bool {
 	return reflect.DeepEqual(actual, expected)
 }
 func validateFrozenLaunchStorage(plan LaunchReview, id, sha sql.NullString) error {
+	if !plan.PoolName.valid() {
+		return ErrLaunchConflict
+	}
 	if plan.StorageLayout == nil {
 		if id.Valid || sha.Valid {
 			return ErrLaunchConflict

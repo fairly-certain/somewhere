@@ -44,13 +44,13 @@ type GenerationRetirement struct {
 	UpdatedAt       time.Time                   `json:"updated_at" yaml:"updated_at"`
 }
 
-func generationRetirementObjects(g DiskGeneration) ([]StorageCleanupObject, error) {
-	if validateDiskGeneration(g) != nil || g.Stage != "ready" || g.SealID != "" || g.SuspensionID != "" {
+func generationRetirementObjects(pool zfsPoolName, g DiskGeneration) ([]StorageCleanupObject, error) {
+	if !pool.valid() || validateDiskGeneration(g) != nil || g.Stage != "ready" || g.SealID != "" || g.SuspensionID != "" {
 		return nil, ErrGenerationRetirement
 	}
 	objects := make([]StorageCleanupObject, 0, len(g.Snapshots))
 	for i, snapshot := range g.Snapshots {
-		name, err := storageSnapshotName(g, i)
+		name, err := storageSnapshotName(pool, g, i)
 		if err != nil {
 			return nil, err
 		}
@@ -60,7 +60,7 @@ func generationRetirementObjects(g DiskGeneration) ([]StorageCleanupObject, erro
 }
 
 func validateGenerationRetirementPlan(p GenerationRetirementPlan) error {
-	objects, err := generationRetirementObjects(p.Generation)
+	objects, err := generationRetirementObjects(p.Store.PoolName, p.Generation)
 	if err != nil || p.Store.Stage != "ready" || !importIDPattern.MatchString(p.Store.ID) || !validDiskGUID(p.Store.GUID) || !reflect.DeepEqual(objects, p.Objects) {
 		return ErrGenerationRetirement
 	}
@@ -152,10 +152,6 @@ func (r *Registry) generationRetirementPlan(ctx context.Context, id string) (Gen
 	if err != nil {
 		return GenerationRetirementPlan{}, err
 	}
-	objects, err := generationRetirementObjects(g)
-	if err != nil {
-		return GenerationRetirementPlan{}, err
-	}
 	if err := r.generationRetirementAvailable(ctx, id); err != nil {
 		return GenerationRetirementPlan{}, err
 	}
@@ -168,6 +164,10 @@ func (r *Registry) generationRetirementPlan(ctx context.Context, id string) (Gen
 	store, err := r.storageRecord(ctx)
 	if err != nil || store == nil {
 		return GenerationRetirementPlan{}, errors.Join(ErrGenerationRetirement, err)
+	}
+	objects, err := generationRetirementObjects(store.PoolName, g)
+	if err != nil {
+		return GenerationRetirementPlan{}, err
 	}
 	p := GenerationRetirementPlan{Generation: g, Store: *store, Objects: objects}
 	return p, validateGenerationRetirementPlan(p)

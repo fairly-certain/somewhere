@@ -48,7 +48,7 @@ func (n nativeLauncher) StorageSerials(ctx context.Context, attempt LaunchAttemp
 		return nil, err
 	}
 	defer func() { _ = jail.Close() }()
-	mapping, err := mapLaunchStorage(attempt.Plan.Root, attempt.Plan.StorageLayout)
+	mapping, err := mapLaunchStorage(attempt.Plan.PoolName, attempt.Plan.Root, attempt.Plan.StorageLayout)
 	if err != nil {
 		return nil, err
 	}

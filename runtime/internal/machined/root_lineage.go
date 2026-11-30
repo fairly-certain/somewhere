@@ -63,23 +63,23 @@ func (o diskOrigin) capacityBytes() int64 {
 	}
 	return o.Checkpoint.Root.CapacityBytes
 }
-func (o diskOrigin) snapshotName() (string, error) {
+func (o diskOrigin) snapshotName(pool zfsPoolName) (string, error) {
 	if o.CloneSource != (VolumeCloneOrigin{}) {
 		if o.GenerationID != "" && !importIDPattern.MatchString(o.GenerationID) || o.Checkpoint != nil || o.CloneSource.Position != 0 {
 			return "", ErrGenerationClone
 		}
-		return o.CloneSource.snapshotName()
+		return o.CloneSource.snapshotName(pool)
 	}
 	if o.GenerationID != "" {
 		if !importIDPattern.MatchString(o.GenerationID) || o.Checkpoint == nil || o.Checkpoint.Stage != "ready" || o.Checkpoint.Root.TemplateID != o.ID || o.Checkpoint.Machine.Spec.ImageSHA256 != o.ImageSHA256 {
 			return "", ErrBaseGeneration
 		}
-		return checkpointName(*o.Checkpoint)
+		return checkpointName(pool, *o.Checkpoint)
 	}
 	if o.Checkpoint != nil {
 		return "", ErrBaseGeneration
 	}
-	name, err := templateVolumeName(o.ImageTemplate)
+	name, err := templateVolumeName(pool, o.ImageTemplate)
 	return name + "@bootstrap", err
 }
 

@@ -17,6 +17,7 @@ import (
 // The host double models physical effects only. Real SQLite owns all intent,
 // stages, identities and failures. These tests do not certify native ZFS.
 type storageHostDouble struct {
+	pool     string
 	mu       sync.Mutex
 	fail     string
 	hook     func(string, StoragePool)
@@ -28,7 +29,11 @@ type storageHostDouble struct {
 }
 
 func (h *storageHostDouble) Plan(_ context.Context, spec StorageRequest) (StoragePlan, error) {
-	return StoragePlan{Request: spec, Pool: "forge", HostAvailableBytes: 2 << 40, HostReserveBytes: 64 << 30}, nil
+	pool := h.pool
+	if pool == "" {
+		pool = "forge"
+	}
+	return StoragePlan{Request: spec, Pool: pool, HostAvailableBytes: 2 << 40, HostReserveBytes: 64 << 30}, nil
 }
 func (h *storageHostDouble) enter(action string, store StoragePool) error {
 	h.calls = append(h.calls, action)
@@ -131,6 +136,10 @@ func TestStorageSetupJournalsIntentRecoversAndSerialisesRetries(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = registry.Close() }()
+			plan, err := registry.StoragePlan(t.Context(), request)
+			if err != nil || plan.Pool != "forge" {
+				t.Fatalf("older storage record reopened in the wrong pool: %+v, %v", plan, err)
+			}
 			registry.storage = host
 			bind()
 			if err := registry.RecoverStorage(t.Context()); err != nil {
@@ -295,5 +304,36 @@ func TestStorageClientSetup(t *testing.T) {
 	status, err := client.StorageStatus(t.Context())
 	if err != nil || status.Store.ID != store.ID || status.Observation.GUID != store.GUID {
 		t.Fatalf("stored setup differs from acknowledgement: %+v, %v", status, err)
+	}
+}
+
+func TestFreshRegistryPlansSeparateSomewherePool(t *testing.T) {
+	t.Parallel()
+	directory := artifactRuntimeDirectory(t)
+	registry, err := OpenRegistry(t.Context(), directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = registry.Close() })
+	request := StorageRequest{CapacityGiB: 16, StateQuotaGiB: 8}
+	plan, err := registry.StoragePlan(t.Context(), request)
+	if err != nil || plan.Pool != "somewhere" || plan.Configured {
+		t.Fatalf("fresh registry should plan a separate somewhere pool: %+v, %v", plan, err)
+	}
+	registry.storage = &storageHostDouble{pool: plan.Pool}
+	if _, err := registry.InitialiseStorage(t.Context(), request, 123); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenRegistry(t.Context(), directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	plan, err = reopened.StoragePlan(t.Context(), request)
+	if err != nil || plan.Pool != "somewhere" || !plan.Configured {
+		t.Fatalf("reopened registry lost the somewhere pool: %+v, %v", plan, err)
 	}
 }

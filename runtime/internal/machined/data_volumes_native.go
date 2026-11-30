@@ -6,15 +6,15 @@ import (
 	"fmt"
 )
 
-func dataVolumeName(v DataVolume) (string, error) {
+func dataVolumeName(pool zfsPoolName, v DataVolume) (string, error) {
 	if validateDataVolume(v) != nil {
 		return "", ErrDataVolume
 	}
-	return machineVolumeName(v.ID, v.MachineID)
+	return machineVolumeName(pool, v.ID, v.MachineID)
 }
 
 func (n nativeDisks) observeDataVolume(ctx context.Context, store StoragePool, v DataVolume) (diskVolume, error) {
-	name, err := dataVolumeName(v)
+	name, err := dataVolumeName(n.storage.pool, v)
 	if err != nil || v.StoreID != store.ID {
 		return diskVolume{}, errors.Join(ErrDataVolume, err)
 	}
@@ -23,7 +23,7 @@ func (n nativeDisks) observeDataVolume(ctx context.Context, store StoragePool, v
 		if _, err := n.inspectCloneOrigin(ctx, store, v.CloneSource); err != nil {
 			return diskVolume{}, err
 		}
-		expectedOrigin, err = v.CloneSource.snapshotName()
+		expectedOrigin, err = v.CloneSource.snapshotName(n.storage.pool)
 		if err != nil {
 			return diskVolume{}, err
 		}
@@ -46,7 +46,7 @@ func (n nativeDisks) PrepareDataVolume(ctx context.Context, store StoragePool, v
 	if err := n.parent(ctx, store, "machines"); err != nil {
 		return diskVolume{}, err
 	}
-	name, err := dataVolumeName(v)
+	name, err := dataVolumeName(n.storage.pool, v)
 	if err != nil || v.StoreID != store.ID {
 		return diskVolume{}, errors.Join(ErrDataVolume, err)
 	}
@@ -75,7 +75,7 @@ func (n nativeDisks) PrepareDataVolume(ctx context.Context, store StoragePool, v
 		}
 		args = append(args, "-o", storageOwnerProperty+"="+store.ID, "-o", storageRoleProperty+"=data", "-o", diskResourceProperty+"="+v.ID, "-o", diskImageProperty+"=none", "-o", diskMachineProperty+"="+v.MachineID, "-o", "sync=standard", "-o", "volmode=dev", "-o", "snapdev=hidden")
 		if v.CloneSource != (VolumeCloneOrigin{}) {
-			source, err := v.CloneSource.snapshotName()
+			source, err := v.CloneSource.snapshotName(n.storage.pool)
 			if err != nil {
 				return diskVolume{}, err
 			}
@@ -86,7 +86,7 @@ func (n nativeDisks) PrepareDataVolume(ctx context.Context, store StoragePool, v
 			return diskVolume{}, err
 		}
 	}
-	if _, err := n.storage.command(ctx, "zpool", "sync", storagePoolName); err != nil {
+	if _, err := n.storage.command(ctx, "zpool", "sync", n.storage.pool.name()); err != nil {
 		return diskVolume{}, err
 	}
 	return n.observeDataVolume(ctx, store, v)

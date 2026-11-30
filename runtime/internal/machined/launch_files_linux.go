@@ -197,8 +197,8 @@ func (n nativeLauncher) openJail(attempt LaunchAttempt, create bool, phase jailP
 }
 
 func (n nativeLauncher) volumeDevice(ctx context.Context, attempt LaunchAttempt, node launchStorageNode) (*os.File, error) {
-	disk := nativeDisks{storage: nativeStorage(n)}
-	name, err := machineVolumeName(node.volume.ID, attempt.MachineID)
+	disk := nativeDisks{storage: nativeStorage{directory: n.directory, runner: n.runner, pool: attempt.Plan.PoolName}}
+	name, err := machineVolumeName(attempt.Plan.PoolName, node.volume.ID, attempt.MachineID)
 	if err != nil {
 		return nil, err
 	}
@@ -225,7 +225,7 @@ func (n nativeLauncher) volumeDevice(ctx context.Context, attempt LaunchAttempt,
 }
 
 func (n nativeLauncher) checkVolumeNodes(ctx context.Context, jail *os.Root, attempt LaunchAttempt, create bool) error {
-	mapping, err := mapLaunchStorage(attempt.Plan.Root, attempt.Plan.StorageLayout)
+	mapping, err := mapLaunchStorage(attempt.Plan.PoolName, attempt.Plan.Root, attempt.Plan.StorageLayout)
 	if err != nil {
 		return err
 	}

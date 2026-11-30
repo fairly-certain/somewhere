@@ -64,7 +64,7 @@ func TestNativePersistentStorageIncludesAllMachineTaggedVolumes(t *testing.T) {
 			t.Parallel()
 			native, store, _, root, path := diskNativeFixture(t)
 			machine := Machine{ID: root.MachineID}
-			name, _ := rootVolumeName(root)
+			name, _ := rootVolumeName("", root)
 			output := name + "\t" + root.GUID + "\t8589934592\t" + store.ID + "\t" + root.ID + "\troot\t" + machine.ID + "\n"
 			switch change {
 			case "extra":

@@ -115,7 +115,7 @@ func OpenRegistry(ctx context.Context, requestedDirectory string) (*Registry, er
 	if err != nil {
 		return nil, err
 	}
-	r := &Registry{registryState: registryState{lock: lock, directory: directory, storage: nativeStorage{directory: directory, runner: runner.ExecRunner{}}, diskHost: nativeDisks{storage: nativeStorage{directory: directory, runner: runner.ExecRunner{}}}}}
+	r := &Registry{registryState: registryState{lock: lock, directory: directory}}
 	defer func() {
 		if r.db == nil {
 			_ = closeRegistryLock(lock)
@@ -147,6 +147,19 @@ func OpenRegistry(ctx context.Context, requestedDirectory string) (*Registry, er
 		return nil, err
 	}
 	r.db = db
+	pool := zfsPoolName(defaultStoragePool)
+	store, err := r.storageRecord(ctx)
+	if err != nil {
+		_ = db.Close()
+		r.db = nil
+		return nil, err
+	}
+	if store != nil {
+		pool = store.PoolName
+	}
+	storage := nativeStorage{directory: directory, runner: runner.ExecRunner{}, pool: pool}
+	r.storage = storage
+	r.diskHost = nativeDisks{storage: storage}
 	r.exportFiles = nativeExportStorage{directory: directory}
 	r.identities = nativeIdentities{runner: runner.ExecRunner{}, directory: directory}
 	r.launcher = nativeLaunchHost(directory)

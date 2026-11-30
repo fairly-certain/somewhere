@@ -22,14 +22,14 @@ type checkpointReader struct {
 	GUID    string
 }
 
-func (r checkpointReader) name() (string, error) {
+func (r checkpointReader) name(pool zfsPoolName) (string, error) {
 	if !importIDPattern.MatchString(r.ID) || r.Purpose != "restore" && r.Purpose != "backup" || r.GUID != "" && !validDiskGUID(r.GUID) {
 		return "", ErrStorageConflict
 	}
-	if _, err := r.origin(); err != nil {
+	if _, err := r.origin(pool); err != nil {
 		return "", err
 	}
-	return storagePoolName + "/states/" + r.Purpose + "-" + r.ID, nil
+	return pool.name() + "/states/" + r.Purpose + "-" + r.ID, nil
 }
 func (r checkpointReader) snapshotProperty() string {
 	if r.Purpose == "restore" {
@@ -38,14 +38,14 @@ func (r checkpointReader) snapshotProperty() string {
 	return "dev.fairlycertain.somewhere:backup-snapshot"
 }
 func (n nativeDisks) inspectCheckpointReader(ctx context.Context, store StoragePool, reader checkpointReader) (diskVolume, error) {
-	name, err := reader.name()
+	name, err := reader.name(n.storage.pool)
 	if err != nil {
 		return diskVolume{}, err
 	}
 	if err := n.parent(ctx, store, "states"); err != nil {
 		return diskVolume{}, err
 	}
-	origin, err := reader.origin()
+	origin, err := reader.origin(n.storage.pool)
 	if err != nil {
 		return diskVolume{}, err
 	}
@@ -66,11 +66,11 @@ func (n nativeDisks) inspectCheckpointReader(ctx context.Context, store StorageP
 	return volume, nil
 }
 func (n nativeDisks) prepareCheckpointReader(ctx context.Context, store StoragePool, reader checkpointReader) (checkpointReaderState, error) {
-	name, err := reader.name()
+	name, err := reader.name(n.storage.pool)
 	if err != nil {
 		return checkpointReaderState{}, err
 	}
-	origin, err := reader.origin()
+	origin, err := reader.origin(n.storage.pool)
 	if err != nil {
 		return checkpointReaderState{}, err
 	}
@@ -124,14 +124,14 @@ func (n nativeDisks) prepareCheckpointReader(ctx context.Context, store StorageP
 	return result, err
 }
 func (n nativeDisks) openCheckpointReader(ctx context.Context, store StoragePool, reader checkpointReader) (*os.File, error) {
-	name, err := reader.name()
+	name, err := reader.name(n.storage.pool)
 	if err != nil {
 		return nil, err
 	}
 	if _, err := n.inspectCheckpointReader(ctx, store, reader); err != nil {
 		return nil, err
 	}
-	origin, err := reader.origin()
+	origin, err := reader.origin(n.storage.pool)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +146,7 @@ func (n nativeDisks) openCheckpointReader(ctx context.Context, store StoragePool
 	return device, nil
 }
 func (n nativeDisks) cleanupCheckpointReader(ctx context.Context, store StoragePool, reader checkpointReader) error {
-	name, err := reader.name()
+	name, err := reader.name(n.storage.pool)
 	if err != nil {
 		return err
 	}
@@ -165,7 +165,7 @@ func (n nativeDisks) cleanupCheckpointReader(ctx context.Context, store StorageP
 	if _, err := n.storage.command(ctx, "zfs", "destroy", name); err != nil {
 		return err
 	}
-	if _, err := n.storage.command(ctx, "zpool", "sync", storagePoolName); err != nil {
+	if _, err := n.storage.command(ctx, "zpool", "sync", n.storage.pool.name()); err != nil {
 		return err
 	}
 	exists, err = n.storage.datasetExists(ctx, name)

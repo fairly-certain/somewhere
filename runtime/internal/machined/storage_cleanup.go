@@ -57,7 +57,7 @@ func validateStorageCleanupPlan(p StorageCleanupPlan) error {
 	if err := validateMachineDiskGenerations(p.Machine, p.Root, p.DataVolumes, p.DiskGenerations); err != nil {
 		return err
 	}
-	if p.Store != nil && (!importIDPattern.MatchString(p.Store.ID) || !validDiskGUID(p.Store.GUID) || p.Store.Stage != "ready") {
+	if p.Store != nil && (!p.Store.PoolName.valid() || !importIDPattern.MatchString(p.Store.ID) || !validDiskGUID(p.Store.GUID) || p.Store.Stage != "ready") {
 		return ErrMachineDestruction
 	}
 	if p.Root != nil {
@@ -85,24 +85,31 @@ func (p StorageCleanupPlan) origin() diskOrigin {
 	}
 	return diskOrigin{ImageTemplate: *p.Template, GenerationID: p.Root.GenerationID, Checkpoint: p.OriginCheckpoint, CloneSource: p.Root.CloneSource}
 }
+func (p StorageCleanupPlan) poolName() zfsPoolName {
+	if p.Store == nil {
+		return ""
+	}
+	return p.Store.PoolName
+}
+
 func (p StorageCleanupPlan) objectNames() (map[string]string, error) {
 	names := map[string]string{}
 	if p.Root != nil {
-		name, err := rootVolumeName(*p.Root)
+		name, err := rootVolumeName(p.poolName(), *p.Root)
 		if err != nil {
 			return nil, err
 		}
 		names[name] = p.Root.ID
 	}
 	for _, cp := range p.Checkpoints {
-		name, err := checkpointName(cp)
+		name, err := checkpointName(p.poolName(), cp)
 		if err != nil {
 			return nil, err
 		}
 		names[name] = cp.ID
 	}
 	for _, v := range p.DataVolumes {
-		name, err := dataVolumeName(v)
+		name, err := dataVolumeName(p.poolName(), v)
 		if err != nil || names[name] != "" {
 			return nil, errors.Join(ErrMachineDestruction, err)
 		}
@@ -111,7 +118,7 @@ func (p StorageCleanupPlan) objectNames() (map[string]string, error) {
 
 	for _, g := range p.DiskGenerations {
 		for i, s := range g.Snapshots {
-			name, err := storageSnapshotName(g, i)
+			name, err := storageSnapshotName(p.poolName(), g, i)
 			if err != nil || names[name] != "" {
 				return nil, errors.Join(ErrMachineDestruction, err)
 			}

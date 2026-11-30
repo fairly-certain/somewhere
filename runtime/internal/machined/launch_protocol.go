@@ -39,11 +39,11 @@ func (c *Client) ReviewLaunch(ctx context.Context, id string, network bool) (Lau
 		endpoint += "?network=true"
 	}
 	err = client.request(ctx, http.MethodGet, endpoint, nil, &review)
-	if err == nil && (review.MachineID != id || review.Identity.MachineID != id || review.Root.MachineID != id || !importIDPattern.MatchString(review.ReviewID) || len(review.Outstanding) == 0 || (review.Network != nil) != network) {
+	if err == nil && (!review.PoolName.valid() || review.MachineID != id || review.Identity.MachineID != id || review.Root.MachineID != id || !importIDPattern.MatchString(review.ReviewID) || len(review.Outstanding) == 0 || (review.Network != nil) != network) {
 		return LaunchReview{}, errors.New("runtime returned an inconsistent launch review")
 	}
 	if err == nil && review.StorageLayout != nil {
-		mapping, mappingErr := mapLaunchStorage(review.Root, review.StorageLayout)
+		mapping, mappingErr := mapLaunchStorage(review.PoolName, review.Root, review.StorageLayout)
 		actual, actualErr := json.Marshal(review.BootConfig["drives"])
 		expected, expectedErr := json.Marshal(mapping.drives)
 		if !slices.Contains(status.Capabilities, storageLayoutReviewCapability) || mappingErr != nil || actualErr != nil || expectedErr != nil || !bytes.Equal(actual, expected) {

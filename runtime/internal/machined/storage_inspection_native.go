@@ -18,15 +18,15 @@ func compileStorageInspection(store StoragePool, inspection storageInspection) (
 		return graph, err
 	}
 	for _, v := range inspection.Storage.Volumes {
-		name, err := machineVolumeName(v.ID, graph.machine)
+		name, err := machineVolumeName(store.PoolName, v.ID, graph.machine)
 		if err != nil || v.StoreID != store.ID {
 			return graph, errors.Join(ErrPersistentStorage, err)
 		}
 		graph.volumes[name] = v
 	}
 	for _, reader := range inspection.Readers {
-		name, err := reader.name()
-		origin, sourceErr := reader.origin()
+		name, err := reader.name(store.PoolName)
+		origin, sourceErr := reader.origin(store.PoolName)
 		if err != nil || sourceErr != nil || origin.machine.ID != graph.machine || graph.readers[name].ID != "" {
 			return graph, errors.Join(ErrPersistentStorage, err)
 		}
@@ -57,7 +57,7 @@ func (n nativeDisks) inspectStorageReaderRow(ctx context.Context, store StorageP
 	if err != nil {
 		return err
 	}
-	origin, err := reader.origin()
+	origin, err := reader.origin(store.PoolName)
 	if err != nil {
 		return err
 	}
@@ -119,7 +119,7 @@ func (n nativeDisks) InspectStorageLayout(ctx context.Context, store StoragePool
 	}
 	// Search the whole pool so a moved resource or lost machine tag cannot
 	// hide an expected device. Registered readers get their own full inspection.
-	output, err := n.storage.command(ctx, "zfs", "list", "-H", "-p", "-r", "-t", "volume", "-o", "name,guid,volsize,"+storageOwnerProperty+","+diskResourceProperty+","+storageRoleProperty+","+diskMachineProperty, storagePoolName)
+	output, err := n.storage.command(ctx, "zfs", "list", "-H", "-p", "-r", "-t", "volume", "-o", "name,guid,volsize,"+storageOwnerProperty+","+diskResourceProperty+","+storageRoleProperty+","+diskMachineProperty, n.storage.pool.name())
 	if err != nil {
 		return err
 	}

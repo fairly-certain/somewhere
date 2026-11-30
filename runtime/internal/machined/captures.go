@@ -540,7 +540,7 @@ func (r *Registry) RestoreCapture(ctx context.Context, captureID string, q Captu
 		return p, errors.Join(ErrCapture, err)
 	}
 	for i := range g.Snapshots {
-		name, err := storageSnapshotName(g, i)
+		name, err := storageSnapshotName(store.PoolName, g, i)
 		if err != nil {
 			return p, err
 		}

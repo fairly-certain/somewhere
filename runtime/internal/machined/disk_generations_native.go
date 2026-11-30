@@ -11,11 +11,11 @@ const checkpointVolumeProperty = "dev.fairlycertain.somewhere:source-volume"
 const checkpointGenerationProperty = "dev.fairlycertain.somewhere:disk-generation"
 const checkpointLayoutProperty = "dev.fairlycertain.somewhere:storage-layout"
 
-func storageSnapshotName(p DiskGeneration, index int) (string, error) {
+func storageSnapshotName(pool zfsPoolName, p DiskGeneration, index int) (string, error) {
 	if validateDiskGeneration(p) != nil || index < 0 || index >= len(p.Snapshots) {
 		return "", ErrDiskGeneration
 	}
-	source, err := machineVolumeName(p.Layout.Storage.Volumes[index].ID, p.Machine.ID)
+	source, err := machineVolumeName(pool, p.Layout.Storage.Volumes[index].ID, p.Machine.ID)
 	if err != nil {
 		return "", err
 	}
@@ -25,7 +25,7 @@ func storageSnapshotMarkers(store StoragePool, p DiskGeneration, index int) map[
 	return map[string]string{storageOwnerProperty: store.ID, storageRoleProperty: "volume-checkpoint", diskResourceProperty: p.Snapshots[index].ID, diskMachineProperty: p.Machine.ID, checkpointVolumeProperty: p.Layout.Storage.Volumes[index].GUID, checkpointGenerationProperty: p.ID, checkpointLayoutProperty: p.Layout.ID}
 }
 func (n nativeDisks) CreateStorageSnapshot(ctx context.Context, store StoragePool, p DiskGeneration, index int) (string, error) {
-	name, err := storageSnapshotName(p, index)
+	name, err := storageSnapshotName(n.storage.pool, p, index)
 	if err != nil || p.Stage != "planned" || p.Snapshots[index].GUID != "" || p.Layout.Storage.Volumes[index].StoreID != store.ID {
 		return "", errors.Join(ErrDiskGeneration, err)
 	}
@@ -33,7 +33,7 @@ func (n nativeDisks) CreateStorageSnapshot(ctx context.Context, store StoragePoo
 		return "", err
 	}
 	v := p.Layout.Storage.Volumes[index]
-	source, err := machineVolumeName(v.ID, p.Machine.ID)
+	source, err := machineVolumeName(n.storage.pool, v.ID, p.Machine.ID)
 	if err != nil {
 		return "", err
 	}
@@ -73,7 +73,7 @@ func (n nativeDisks) CreateStorageSnapshot(ctx context.Context, store StoragePoo
 			return "", err
 		}
 	}
-	if _, err := n.storage.command(ctx, "zpool", "sync", storagePoolName); err != nil {
+	if _, err := n.storage.command(ctx, "zpool", "sync", n.storage.pool.name()); err != nil {
 		return "", err
 	}
 	return n.InspectStorageSnapshot(ctx, store, p, index)
@@ -85,7 +85,7 @@ func (n nativeDisks) StorageGUIDs(ctx context.Context, store StoragePool) (map[s
 	if err := n.parent(ctx, store, "machines"); err != nil {
 		return nil, err
 	}
-	output, err := n.storage.command(ctx, "zfs", "list", "-H", "-p", "-r", "-t", "volume,snapshot", "-o", "guid", storagePoolName)
+	output, err := n.storage.command(ctx, "zfs", "list", "-H", "-p", "-r", "-t", "volume,snapshot", "-o", "guid", n.storage.pool.name())
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +103,7 @@ func (n nativeDisks) StorageGUIDs(ctx context.Context, store StoragePool) (map[s
 }
 
 func (n nativeDisks) InspectStorageSnapshot(ctx context.Context, store StoragePool, p DiskGeneration, index int) (string, error) {
-	name, err := storageSnapshotName(p, index)
+	name, err := storageSnapshotName(n.storage.pool, p, index)
 	if err != nil || p.Layout.Storage.Volumes[index].StoreID != store.ID {
 		return "", errors.Join(ErrDiskGeneration, err)
 	}

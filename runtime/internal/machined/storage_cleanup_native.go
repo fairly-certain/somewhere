@@ -14,7 +14,7 @@ func (p StorageCleanupPlan) relatedStorage(name, guid, machine, resource string)
 		return true
 	}
 	if p.Root != nil {
-		rootName, err := rootVolumeName(*p.Root)
+		rootName, err := rootVolumeName(p.poolName(), *p.Root)
 		if err != nil {
 			return true
 		}
@@ -35,7 +35,7 @@ func (p StorageCleanupPlan) relatedStorage(name, guid, machine, resource string)
 		}
 	}
 	for _, v := range p.DataVolumes {
-		volumeName, err := dataVolumeName(v)
+		volumeName, err := dataVolumeName(p.poolName(), v)
 		if err != nil || name == volumeName || strings.HasPrefix(name, volumeName+"/") || strings.HasPrefix(name, volumeName+"@") || strings.HasPrefix(name, volumeName+"#") || guid == v.GUID || resource == v.ID {
 			return true
 		}
@@ -56,7 +56,7 @@ func (n nativeDisks) cleanupStorageEntries(ctx context.Context, p StorageCleanup
 	if err := n.parent(ctx, *p.Store, "machines"); err != nil {
 		return nil, err
 	}
-	output, err := n.storage.command(ctx, "zfs", "list", "-H", "-p", "-r", "-t", "filesystem,volume,snapshot,bookmark", "-o", "name,guid,type,"+diskMachineProperty+","+diskResourceProperty, storagePoolName)
+	output, err := n.storage.command(ctx, "zfs", "list", "-H", "-p", "-r", "-t", "filesystem,volume,snapshot,bookmark", "-o", "name,guid,type,"+diskMachineProperty+","+diskResourceProperty, n.storage.pool.name())
 	if err != nil {
 		return nil, err
 	}
@@ -95,7 +95,7 @@ func (n nativeDisks) ReviewStorageCleanup(ctx context.Context, p StorageCleanupP
 	}
 	objects := []StorageCleanupObject{}
 	if p.Root != nil {
-		name, err := rootVolumeName(*p.Root)
+		name, err := rootVolumeName(p.poolName(), *p.Root)
 		if err != nil {
 			return nil, err
 		}
@@ -106,7 +106,7 @@ func (n nativeDisks) ReviewStorageCleanup(ctx context.Context, p StorageCleanupP
 			}
 			// OpenZFS can also destroy the origin when its final clone is removed
 			// and deferred destruction was enabled. Never acquire that authority.
-			source, err := p.origin().snapshotName()
+			source, err := p.origin().snapshotName(p.poolName())
 			if err != nil {
 				return nil, err
 			}
@@ -118,7 +118,7 @@ func (n nativeDisks) ReviewStorageCleanup(ctx context.Context, p StorageCleanupP
 		}
 	}
 	for _, cp := range p.Checkpoints {
-		name, err := checkpointName(cp)
+		name, err := checkpointName(p.poolName(), cp)
 		if err != nil {
 			return nil, err
 		}
@@ -136,7 +136,7 @@ func (n nativeDisks) ReviewStorageCleanup(ctx context.Context, p StorageCleanupP
 		objects = append(objects, StorageCleanupObject{ID: cp.ID, Name: name, Role: "checkpoint", GUID: guid, Bytes: cp.Root.CapacityBytes})
 	}
 	for _, v := range p.DataVolumes {
-		name, err := dataVolumeName(v)
+		name, err := dataVolumeName(p.poolName(), v)
 		if err != nil {
 			return nil, err
 		}
@@ -152,7 +152,7 @@ func (n nativeDisks) ReviewStorageCleanup(ctx context.Context, p StorageCleanupP
 
 	for _, g := range p.DiskGenerations {
 		for i, s := range g.Snapshots {
-			name, err := storageSnapshotName(g, i)
+			name, err := storageSnapshotName(p.poolName(), g, i)
 			if err != nil {
 				return nil, err
 			}
@@ -217,7 +217,7 @@ func (n nativeDisks) RemoveStorageCleanup(ctx context.Context, p StorageCleanupP
 		}
 	}
 	if p.Store != nil {
-		if _, err := n.storage.command(ctx, "zpool", "sync", storagePoolName); err != nil {
+		if _, err := n.storage.command(ctx, "zpool", "sync", n.storage.pool.name()); err != nil {
 			return err
 		}
 	}

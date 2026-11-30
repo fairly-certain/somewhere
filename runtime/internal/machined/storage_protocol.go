@@ -37,7 +37,7 @@ func (c *Client) InitialiseStorage(ctx context.Context, spec StorageRequest) (St
 	streamHTTP.Timeout = 0
 	stream := Client{http: &streamHTTP, trace: c.trace}
 	err = stream.request(ctx, http.MethodPost, "/v1/storage/initialise", spec, &store)
-	if err == nil && (store.Request != spec || store.Stage != "ready" || !importIDPattern.MatchString(store.ID) || store.GUID == "") {
+	if err == nil && (!store.PoolName.valid() || store.Request != spec || store.Stage != "ready" || !importIDPattern.MatchString(store.ID) || store.GUID == "") {
 		return StoragePool{}, errors.New("runtime returned an inconsistent storage receipt")
 	}
 	return store, err

@@ -40,11 +40,11 @@ func validateCloneOrigin(o VolumeCloneOrigin) error {
 	}
 	return nil
 }
-func (o VolumeCloneOrigin) snapshotName() (string, error) {
+func (o VolumeCloneOrigin) snapshotName(pool zfsPoolName) (string, error) {
 	if o == (VolumeCloneOrigin{}) || validateCloneOrigin(o) != nil {
 		return "", ErrGenerationClone
 	}
-	name, err := machineVolumeName(o.VolumeID, o.MachineID)
+	name, err := machineVolumeName(pool, o.VolumeID, o.MachineID)
 	return name + "@forge-" + o.SnapshotID, err
 }
 func (o VolumeCloneOrigin) originGUID() string {
@@ -58,7 +58,7 @@ const cloneGenerationProperty = "dev.fairlycertain.somewhere:clone-generation"
 const cloneSnapshotProperty = "dev.fairlycertain.somewhere:clone-snapshot"
 
 func (n nativeDisks) inspectCloneOrigin(ctx context.Context, store StoragePool, o VolumeCloneOrigin) (string, error) {
-	name, err := o.snapshotName()
+	name, err := o.snapshotName(n.storage.pool)
 	if err != nil {
 		return "", err
 	}

@@ -164,7 +164,7 @@ func (r *Registry) verifyDiskGeneration(ctx context.Context, store StoragePool, 
 	for i, s := range p.Snapshots {
 		guid, err := r.diskHost.InspectStorageSnapshot(ctx, store, p, i)
 		if err != nil || s.GUID == "" || guid != s.GUID {
-			name, _ := storageSnapshotName(p, i)
+			name, _ := storageSnapshotName(store.PoolName, p, i)
 			cause := fmt.Errorf("snapshot %s (GUID %s) of disk generation %s is missing or changed", name, s.GUID, p.ID)
 			if err == nil {
 				cause = fmt.Errorf("snapshot %s of disk generation %s has GUID %s, recorded %s", name, p.ID, guid, s.GUID)

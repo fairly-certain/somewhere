@@ -19,7 +19,10 @@ type launchStorageMapping struct {
 	permissions []string
 }
 
-func mapLaunchStorage(root RootDisk, layout *StorageLayout) (launchStorageMapping, error) {
+func mapLaunchStorage(pool zfsPoolName, root RootDisk, layout *StorageLayout) (launchStorageMapping, error) {
+	if !pool.valid() {
+		return launchStorageMapping{}, ErrStorageLayout
+	}
 	storage := rootStorage(root)
 	if layout != nil {
 		if validateStorageLayout(*layout) != nil || layout.MachineID != root.MachineID || layout.Storage.Volumes[0] != storage.Volumes[0] {
@@ -29,7 +32,7 @@ func mapLaunchStorage(root RootDisk, layout *StorageLayout) (launchStorageMappin
 	}
 	mapping := launchStorageMapping{}
 	for i, volume := range storage.Volumes {
-		name, err := machineVolumeName(volume.ID, storage.MachineID)
+		name, err := machineVolumeName(pool, volume.ID, storage.MachineID)
 		if err != nil {
 			return launchStorageMapping{}, err
 		}
@@ -87,7 +90,7 @@ func (r *Registry) selectedStorageVolumes(ctx context.Context, root RootDisk, la
 	if layout == nil {
 		return PersistentStorage{}, nil, ErrStorageLayout
 	}
-	if _, err := mapLaunchStorage(root, layout); err != nil {
+	if _, err := mapLaunchStorage("", root, layout); err != nil {
 		return PersistentStorage{}, nil, err
 	}
 	q := StorageLayoutRequest{}

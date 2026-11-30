@@ -293,7 +293,7 @@ func checkCleanupJailFile(a LaunchAttempt, item CleanupFileIdentity) error {
 			return ErrMachineDestruction
 		}
 	case "block":
-		mapping, err := mapLaunchStorage(a.Plan.Root, a.Plan.StorageLayout)
+		mapping, err := mapLaunchStorage(a.Plan.PoolName, a.Plan.Root, a.Plan.StorageLayout)
 		if err != nil {
 			return err
 		}

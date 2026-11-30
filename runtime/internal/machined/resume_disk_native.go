@@ -13,11 +13,11 @@ func (n nativeDisks) VerifyCheckpointRoot(ctx context.Context, store StoragePool
 	if _, err := n.InspectCheckpoint(ctx, store, item); err != nil {
 		return err
 	}
-	root, err := rootVolumeName(item.Root)
+	root, err := rootVolumeName(n.storage.pool, item.Root)
 	if err != nil {
 		return err
 	}
-	snapshot, err := checkpointName(item)
+	snapshot, err := checkpointName(n.storage.pool, item)
 	if err != nil {
 		return err
 	}
@@ -38,7 +38,7 @@ func (n nativeDisks) VerifyCheckpointRoot(ctx context.Context, store StoragePool
 const checkpointMetadataWriteTolerance = 16 << 10
 
 func (n nativeDisks) verifySnapshotContents(ctx context.Context, volume, snapshot, snapshotID, volumeGUID, snapshotGUID string) error {
-	if _, err := n.storage.command(ctx, "zpool", "sync", storagePoolName); err != nil {
+	if _, err := n.storage.command(ctx, "zpool", "sync", n.storage.pool.name()); err != nil {
 		return err
 	}
 	written := "written@forge-" + snapshotID
@@ -83,11 +83,11 @@ func (n nativeDisks) VerifyStorageGeneration(ctx context.Context, store StorageP
 		if _, err := n.InspectStorageSnapshot(ctx, store, g, i); err != nil {
 			return err
 		}
-		volume, err := machineVolumeName(g.Layout.Storage.Volumes[i].ID, g.Machine.ID)
+		volume, err := machineVolumeName(n.storage.pool, g.Layout.Storage.Volumes[i].ID, g.Machine.ID)
 		if err != nil {
 			return err
 		}
-		snapshot, err := storageSnapshotName(g, i)
+		snapshot, err := storageSnapshotName(n.storage.pool, g, i)
 		if err != nil {
 			return err
 		}

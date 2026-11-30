@@ -625,7 +625,7 @@ func (h *diskHostDouble) ReviewStorageCleanup(_ context.Context, p StorageCleanu
 	objects := []StorageCleanupObject{}
 	if p.Root != nil {
 		if root, ok := h.roots[p.Root.ID]; ok {
-			name, err := rootVolumeName(*p.Root)
+			name, err := rootVolumeName("", *p.Root)
 			if err != nil {
 				return nil, err
 			}
@@ -637,7 +637,7 @@ func (h *diskHostDouble) ReviewStorageCleanup(_ context.Context, p StorageCleanu
 	}
 	for _, cp := range p.Checkpoints {
 		if guid := h.checkpoints[cp.ID]; guid != "" {
-			name, err := checkpointName(cp)
+			name, err := checkpointName("", cp)
 			if err != nil {
 				return nil, err
 			}
@@ -649,7 +649,7 @@ func (h *diskHostDouble) ReviewStorageCleanup(_ context.Context, p StorageCleanu
 	}
 	for _, v := range p.DataVolumes {
 		if actual, ok := h.data[v.ID]; ok {
-			name, err := dataVolumeName(v)
+			name, err := dataVolumeName("", v)
 			if err != nil || v.GUID != "" && actual.GUID != v.GUID || actual.Bytes != v.CapacityBytes || actual.Readonly || actual.OriginGUID != v.CloneSource.originGUID() {
 				return nil, ErrStorageConflict
 			}
@@ -662,7 +662,7 @@ func (h *diskHostDouble) ReviewStorageCleanup(_ context.Context, p StorageCleanu
 				if cp.GUID != "" && cp.GUID != guid {
 					return nil, ErrDiskGeneration
 				}
-				name, err := storageSnapshotName(g, i)
+				name, err := storageSnapshotName("", g, i)
 				if err != nil {
 					return nil, err
 				}

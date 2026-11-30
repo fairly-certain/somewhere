@@ -90,6 +90,7 @@ func (b Backend) storageCheck(ctx context.Context, r runner.Runner) backend.Host
 	}
 	if status.PoolOnline() {
 		if status.Observation.AutoTrim == "off" {
+			pool := status.Store.ZFSName()
 			reclaimable := ""
 			if status.Observation.ReclaimableBytes >= 1<<30 {
 				reclaimable = fmt.Sprintf(" (~%d GiB reclaimable on host)", status.Observation.ReclaimableBytes>>30)
@@ -97,7 +98,7 @@ func (b Backend) storageCheck(ctx context.Context, r runner.Runner) backend.Host
 			return backend.HostCheck{
 				Name:    "firecracker-storage",
 				Level:   "warn",
-				Message: "Owned pool " + status.Store.GUID + " is ONLINE, but ZFS autotrim is off" + reclaimable + ". Enable it and reclaim dead blocks with: sudo zpool set autotrim=on forge && sudo zpool trim forge",
+				Message: "Owned pool " + status.Store.GUID + " is ONLINE, but ZFS autotrim is off" + reclaimable + ". Enable it and reclaim dead blocks with: sudo zpool set autotrim=on " + pool + " && sudo zpool trim " + pool,
 			}
 		}
 		message = "Owned pool " + status.Store.GUID + " is ONLINE. A safe conversion peak-storage budget remains separate."

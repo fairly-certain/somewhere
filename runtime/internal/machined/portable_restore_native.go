@@ -17,7 +17,7 @@ func (n nativeDisks) CopyPortableRoot(ctx context.Context, store StoragePool, or
 	if err != nil || !info.Mode().IsRegular() || info.Size() != root.CapacityBytes {
 		return RootCopyEvidence{}, errors.Join(ErrPortableRestore, err)
 	}
-	name, err := rootVolumeName(root)
+	name, err := rootVolumeName(n.storage.pool, root)
 	if err != nil {
 		return RootCopyEvidence{}, err
 	}
@@ -36,14 +36,14 @@ func (n nativeDisks) CopyPortableRoot(ctx context.Context, store StoragePool, or
 	if _, err := n.InspectRoot(ctx, store, origin, root); err != nil {
 		return result, err
 	}
-	_, err = n.storage.command(ctx, "zpool", "sync", storagePoolName)
+	_, err = n.storage.command(ctx, "zpool", "sync", n.storage.pool.name())
 	return result, err
 }
 func (n nativeDisks) PortableRootAllocated(ctx context.Context, store StoragePool, origin diskOrigin, root RootDisk) (uint64, error) {
 	if _, err := n.InspectRoot(ctx, store, origin, root); err != nil {
 		return 0, err
 	}
-	name, err := rootVolumeName(root)
+	name, err := rootVolumeName(n.storage.pool, root)
 	if err != nil {
 		return 0, err
 	}
@@ -72,7 +72,7 @@ func (n nativeDisks) CopyPortableData(ctx context.Context, store StoragePool, da
 	if err != nil || !info.Mode().IsRegular() || info.Size() != data.CapacityBytes {
 		return RootCopyEvidence{}, portableRestoreError(err)
 	}
-	name, err := dataVolumeName(data)
+	name, err := dataVolumeName(n.storage.pool, data)
 	if err != nil {
 		return RootCopyEvidence{}, err
 	}
@@ -91,7 +91,7 @@ func (n nativeDisks) CopyPortableData(ctx context.Context, store StoragePool, da
 	if _, err := n.InspectDataVolume(ctx, store, data); err != nil {
 		return result, err
 	}
-	_, err = n.storage.command(ctx, "zpool", "sync", storagePoolName)
+	_, err = n.storage.command(ctx, "zpool", "sync", n.storage.pool.name())
 	return result, err
 }
 
@@ -102,7 +102,7 @@ func (n nativeDisks) PortableDataAllocated(ctx context.Context, store StoragePoo
 	if _, err := n.InspectDataVolume(ctx, store, data); err != nil {
 		return 0, err
 	}
-	name, err := dataVolumeName(data)
+	name, err := dataVolumeName(n.storage.pool, data)
 	if err != nil {
 		return 0, err
 	}

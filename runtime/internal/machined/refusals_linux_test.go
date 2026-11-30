@@ -88,7 +88,7 @@ func TestGenerationCloneRefusalNamesAMissingSourceSnapshot(t *testing.T) {
 	if !errors.As(err, &refusal) || refusal.Code != "generation-clone-incomplete" || refusal.Message != ErrGenerationClone.Error() {
 		t.Fatal("clone refusal lost its compatible code and message", err)
 	}
-	name, _ := storageSnapshotName(g, 1)
+	name, _ := storageSnapshotName("", g, 1)
 	if refusal.Step != "source-storage" || !strings.Contains(refusal.Detail, name) || !strings.Contains(refusal.Detail, "is missing or changed") || strings.Contains(refusal.Detail, ErrGenerationClone.Error()) {
 		t.Fatalf("step %q detail %q", refusal.Step, refusal.Detail)
 	}

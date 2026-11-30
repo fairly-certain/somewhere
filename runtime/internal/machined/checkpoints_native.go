@@ -8,11 +8,11 @@ import (
 
 const checkpointRootProperty = "dev.fairlycertain.somewhere:source-root"
 
-func checkpointName(item RootCheckpoint) (string, error) {
+func checkpointName(pool zfsPoolName, item RootCheckpoint) (string, error) {
 	if err := validateCheckpoint(item); err != nil {
 		return "", err
 	}
-	name, err := rootVolumeName(item.Root)
+	name, err := rootVolumeName(pool, item.Root)
 	if err != nil {
 		return "", err
 	}
@@ -23,7 +23,7 @@ func (n nativeDisks) CreateCheckpoint(ctx context.Context, store StoragePool, te
 	if item.Stage != "planned" || item.Root.StoreID != store.ID || item.Root.TemplateID != template.ID || item.Machine.Spec.ImageSHA256 != template.ImageSHA256 {
 		return "", ErrStorageConflict
 	}
-	name, err := checkpointName(item)
+	name, err := checkpointName(n.storage.pool, item)
 	if err != nil {
 		return "", err
 	}
@@ -51,7 +51,7 @@ func (n nativeDisks) CreateCheckpoint(ctx context.Context, store StoragePool, te
 	}
 	// A lost snapshot reply may have committed the operation. Retry observes
 	// its exact markers; it never overwrites or recreates a ready checkpoint.
-	if _, err := n.storage.command(ctx, "zpool", "sync", storagePoolName); err != nil {
+	if _, err := n.storage.command(ctx, "zpool", "sync", n.storage.pool.name()); err != nil {
 		return "", err
 	}
 	return n.InspectCheckpoint(ctx, store, item)
@@ -61,7 +61,7 @@ func (n nativeDisks) InspectCheckpoint(ctx context.Context, store StoragePool, i
 	if item.Root.StoreID != store.ID {
 		return "", ErrStorageConflict
 	}
-	name, err := checkpointName(item)
+	name, err := checkpointName(n.storage.pool, item)
 	if err != nil {
 		return "", err
 	}

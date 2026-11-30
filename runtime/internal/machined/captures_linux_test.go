@@ -26,7 +26,7 @@ func newCaptureDisks(disks *diskHostDouble) *captureDisks {
 		h.order.Lock()
 		defer h.order.Unlock()
 		volume := p.Layout.Storage.Volumes[index].ID
-		name, _ := storageSnapshotName(p, index)
+		name, _ := storageSnapshotName("", p, index)
 		for _, existing := range h.volumes[volume] {
 			if existing == name {
 				return
@@ -55,7 +55,7 @@ func (h *captureDisks) NewestStorageSnapshot(_ context.Context, _ StoragePool, p
 
 func (h *captureDisks) RollbackStorageSnapshot(ctx context.Context, store StoragePool, p DiskGeneration, index int) error {
 	newest, err := h.NewestStorageSnapshot(ctx, store, p, index)
-	name, _ := storageSnapshotName(p, index)
+	name, _ := storageSnapshotName("", p, index)
 	if err != nil || newest != name {
 		return errors.Join(ErrDiskGeneration, err)
 	}

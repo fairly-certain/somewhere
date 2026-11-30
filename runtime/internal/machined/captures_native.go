@@ -12,7 +12,7 @@ func (n nativeDisks) NewestStorageSnapshot(ctx context.Context, store StoragePoo
 	if validateDiskGeneration(p) != nil || index < 0 || index >= len(p.Snapshots) || p.Layout.Storage.Volumes[index].StoreID != store.ID {
 		return "", ErrDiskGeneration
 	}
-	source, err := machineVolumeName(p.Layout.Storage.Volumes[index].ID, p.Machine.ID)
+	source, err := machineVolumeName(n.storage.pool, p.Layout.Storage.Volumes[index].ID, p.Machine.ID)
 	if err != nil {
 		return "", err
 	}
@@ -40,7 +40,7 @@ func (n nativeDisks) NewestStorageSnapshot(ctx context.Context, store StoragePoo
 // snapshot exists, so no other capture is destroyed. The snapshot's identity is
 // checked before and after.
 func (n nativeDisks) RollbackStorageSnapshot(ctx context.Context, store StoragePool, p DiskGeneration, index int) error {
-	name, err := storageSnapshotName(p, index)
+	name, err := storageSnapshotName(n.storage.pool, p, index)
 	if err != nil {
 		return err
 	}

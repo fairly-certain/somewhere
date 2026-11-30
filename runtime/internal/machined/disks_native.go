@@ -14,28 +14,28 @@ const diskMachineProperty = "dev.fairlycertain.somewhere:machine"
 
 type nativeDisks struct{ storage nativeStorage }
 
-func templateVolumeName(template ImageTemplate) (string, error) {
+func templateVolumeName(pool zfsPoolName, template ImageTemplate) (string, error) {
 	if !importIDPattern.MatchString(template.ID) {
 		return "", errors.New("invalid image template identity")
 	}
-	return storagePoolName + "/images/" + template.ID, nil
+	return pool.name() + "/images/" + template.ID, nil
 }
-func rootVolumeName(root RootDisk) (string, error) {
-	return machineVolumeName(root.ID, root.MachineID)
+func rootVolumeName(pool zfsPoolName, root RootDisk) (string, error) {
+	return machineVolumeName(pool, root.ID, root.MachineID)
 }
 
-func machineVolumeName(id, machine string) (string, error) {
+func machineVolumeName(pool zfsPoolName, id, machine string) (string, error) {
 	if !importIDPattern.MatchString(id) || !importIDPattern.MatchString(machine) {
 		return "", errors.New("invalid machine volume identity")
 	}
-	return storagePoolName + "/machines/" + id, nil
+	return pool.name() + "/machines/" + id, nil
 }
 
 func (n nativeDisks) parent(ctx context.Context, store StoragePool, role string) error {
 	if _, err := n.storage.Observe(ctx, store); err != nil {
 		return err
 	}
-	properties, err := n.storage.properties(ctx, storagePoolName+"/"+role, "guid", storageOwnerProperty, storageRoleProperty, "type", "readonly")
+	properties, err := n.storage.properties(ctx, n.storage.pool.name()+"/"+role, "guid", storageOwnerProperty, storageRoleProperty, "type", "readonly")
 	if err != nil {
 		return err
 	}
@@ -48,7 +48,7 @@ func (n nativeDisks) parent(ctx context.Context, store StoragePool, role string)
 }
 
 func (n nativeDisks) room(ctx context.Context, bytes int64) error {
-	properties, err := n.storage.properties(ctx, storagePoolName, "available")
+	properties, err := n.storage.properties(ctx, n.storage.pool.name(), "available")
 	if err != nil {
 		return err
 	}
@@ -57,7 +57,7 @@ func (n nativeDisks) room(ctx context.Context, bytes int64) error {
 		return err
 	}
 	if bytes < 0 || available < uint64(bytes)+(1<<30) {
-		return fmt.Errorf("%w: volume preparation requires its new data plus 1 GiB pool headroom: pool %s has %s free, the new data is %s", ErrStorageUnavailable, storagePoolName, gib(available), gib(uint64(max(bytes, 0))))
+		return fmt.Errorf("%w: volume preparation requires its new data plus 1 GiB pool headroom: pool %s has %s free, the new data is %s", ErrStorageUnavailable, n.storage.pool.name(), gib(available), gib(uint64(max(bytes, 0))))
 	}
 	host, err := storageAvailable(n.storage.directory)
 	if err != nil {
@@ -101,7 +101,7 @@ func (n nativeDisks) volume(ctx context.Context, name string, store StoragePool,
 }
 
 func (n nativeDisks) snapshot(ctx context.Context, store StoragePool, template ImageTemplate) (string, error) {
-	name, err := templateVolumeName(template)
+	name, err := templateVolumeName(n.storage.pool, template)
 	if err != nil {
 		return "", err
 	}
@@ -115,7 +115,7 @@ func (n nativeDisks) snapshot(ctx context.Context, store StoragePool, template I
 	return properties["guid"].value, nil
 }
 func (n nativeDisks) snapshotExists(ctx context.Context, name string) (bool, error) {
-	output, err := n.storage.command(ctx, "zfs", "list", "-H", "-t", "snapshot", "-o", "name", "-r", storagePoolName)
+	output, err := n.storage.command(ctx, "zfs", "list", "-H", "-t", "snapshot", "-o", "name", "-r", n.storage.pool.name())
 	if err != nil {
 		return false, err
 	}
@@ -134,7 +134,7 @@ func (n nativeDisks) CreateTemplate(ctx context.Context, store StoragePool, temp
 	if err := n.parent(ctx, store, "images"); err != nil {
 		return diskVolume{}, err
 	}
-	name, err := templateVolumeName(template)
+	name, err := templateVolumeName(n.storage.pool, template)
 	if err != nil {
 		return diskVolume{}, err
 	}
@@ -170,7 +170,7 @@ func (n nativeDisks) PopulateTemplate(ctx context.Context, store StoragePool, te
 	if err := n.parent(ctx, store, "images"); err != nil {
 		return err
 	}
-	name, err := templateVolumeName(template)
+	name, err := templateVolumeName(n.storage.pool, template)
 	if err != nil {
 		return err
 	}
@@ -236,7 +236,7 @@ func (n nativeDisks) SealTemplate(ctx context.Context, store StoragePool, templa
 	if err := n.parent(ctx, store, "images"); err != nil {
 		return diskVolume{}, err
 	}
-	name, err := templateVolumeName(template)
+	name, err := templateVolumeName(n.storage.pool, template)
 	if err != nil {
 		return diskVolume{}, err
 	}
@@ -261,7 +261,7 @@ func (n nativeDisks) SealTemplate(ctx context.Context, store StoragePool, templa
 			return diskVolume{}, err
 		}
 	}
-	if _, err := n.storage.command(ctx, "zpool", "sync", storagePoolName); err != nil {
+	if _, err := n.storage.command(ctx, "zpool", "sync", n.storage.pool.name()); err != nil {
 		return diskVolume{}, err
 	}
 	// The pending snapshot GUID is admitted only after observing its complete
@@ -278,7 +278,7 @@ func (n nativeDisks) InspectTemplate(ctx context.Context, store StoragePool, tem
 	if err := n.parent(ctx, store, "images"); err != nil {
 		return diskVolume{}, err
 	}
-	name, err := templateVolumeName(template)
+	name, err := templateVolumeName(n.storage.pool, template)
 	if err != nil {
 		return diskVolume{}, err
 	}
@@ -306,11 +306,11 @@ func (n nativeDisks) CloneRoot(ctx context.Context, store StoragePool, template 
 	if err := n.parent(ctx, store, "machines"); err != nil {
 		return diskVolume{}, err
 	}
-	name, err := rootVolumeName(root)
+	name, err := rootVolumeName(n.storage.pool, root)
 	if err != nil {
 		return diskVolume{}, err
 	}
-	source, err := template.snapshotName()
+	source, err := template.snapshotName(n.storage.pool)
 	if err != nil {
 		return diskVolume{}, err
 	}
@@ -341,11 +341,11 @@ func (n nativeDisks) CloneRoot(ctx context.Context, store StoragePool, template 
 	return n.observeRoot(ctx, store, template, root)
 }
 func (n nativeDisks) observeRoot(ctx context.Context, store StoragePool, template diskOrigin, root RootDisk) (diskVolume, error) {
-	name, err := rootVolumeName(root)
+	name, err := rootVolumeName(n.storage.pool, root)
 	if err != nil {
 		return diskVolume{}, err
 	}
-	source, err := template.snapshotName()
+	source, err := template.snapshotName(n.storage.pool)
 	if err != nil {
 		return diskVolume{}, err
 	}
@@ -392,7 +392,7 @@ func (n nativeDisks) GrowRoot(ctx context.Context, store StoragePool, template d
 		return diskVolume{}, errors.New("refusing a different, read-only or oversized clone")
 	}
 	if observation.Bytes < root.CapacityBytes {
-		name, err := rootVolumeName(root)
+		name, err := rootVolumeName(n.storage.pool, root)
 		if err != nil {
 			return diskVolume{}, err
 		}
@@ -400,7 +400,7 @@ func (n nativeDisks) GrowRoot(ctx context.Context, store StoragePool, template d
 			return diskVolume{}, err
 		}
 	}
-	if _, err := n.storage.command(ctx, "zpool", "sync", storagePoolName); err != nil {
+	if _, err := n.storage.command(ctx, "zpool", "sync", n.storage.pool.name()); err != nil {
 		return diskVolume{}, err
 	}
 	return n.observeRoot(ctx, store, template, root)

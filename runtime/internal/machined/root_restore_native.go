@@ -7,11 +7,11 @@ import (
 
 const restoreSnapshotProperty = "dev.fairlycertain.somewhere:restore-snapshot"
 
-func restoreScratchName(item RootRestore) (string, error) {
+func restoreScratchName(pool zfsPoolName, item RootRestore) (string, error) {
 	if err := validateRootRestore(item); err != nil {
 		return "", err
 	}
-	return storagePoolName + "/states/restore-" + item.ID, nil
+	return pool.name() + "/states/restore-" + item.ID, nil
 }
 
 func restoreReader(item RootRestore) checkpointReader {
@@ -41,7 +41,7 @@ func (n nativeDisks) CopyRestoredRoot(ctx context.Context, store StoragePool, or
 	if err := n.room(ctx, item.Root.CapacityBytes); err != nil {
 		return RootCopyEvidence{}, err
 	}
-	name, err := restoreScratchName(item)
+	name, err := restoreScratchName(n.storage.pool, item)
 	if err != nil {
 		return RootCopyEvidence{}, err
 	}
@@ -56,7 +56,7 @@ func (n nativeDisks) CopyRestoredRoot(ctx context.Context, store StoragePool, or
 		return RootCopyEvidence{}, err
 	}
 	defer func() { _ = source.Close() }()
-	rootName, err := rootVolumeName(item.Root)
+	rootName, err := rootVolumeName(n.storage.pool, item.Root)
 	if err != nil {
 		return RootCopyEvidence{}, err
 	}
@@ -89,7 +89,7 @@ func (n nativeDisks) CopyRestoredRoot(ctx context.Context, store StoragePool, or
 	if _, err := n.InspectRoot(ctx, store, origin, item.Root); err != nil {
 		return result, err
 	}
-	if _, err := n.storage.command(ctx, "zpool", "sync", storagePoolName); err != nil {
+	if _, err := n.storage.command(ctx, "zpool", "sync", n.storage.pool.name()); err != nil {
 		return result, err
 	}
 	return result, nil

@@ -17,7 +17,7 @@ func (n nativeDisks) ReviewGenerationRetirement(ctx context.Context, p Generatio
 		return nil, err
 	}
 	for _, v := range p.Generation.Layout.Storage.Volumes {
-		name, err := machineVolumeName(v.ID, p.Generation.Machine.ID)
+		name, err := machineVolumeName(p.Store.PoolName, v.ID, p.Generation.Machine.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -38,7 +38,7 @@ func (n nativeDisks) ReviewGenerationRetirement(ctx context.Context, p Generatio
 			return nil, ErrGenerationRetirement
 		}
 	}
-	out, err := n.storage.command(ctx, "zfs", "list", "-H", "-p", "-r", "-t", "filesystem,volume,snapshot,bookmark", "-o", "name,guid,type,"+checkpointGenerationProperty+","+diskMachineProperty+","+diskResourceProperty, storagePoolName)
+	out, err := n.storage.command(ctx, "zfs", "list", "-H", "-p", "-r", "-t", "filesystem,volume,snapshot,bookmark", "-o", "name,guid,type,"+checkpointGenerationProperty+","+diskMachineProperty+","+diskResourceProperty, n.storage.pool.name())
 	if err != nil {
 		return nil, err
 	}
@@ -98,11 +98,11 @@ func (n nativeDisks) RemoveGenerationRetirement(ctx context.Context, p Generatio
 		if _, err := n.storage.command(ctx, "zfs", "destroy", o.Name); err != nil {
 			return err
 		}
-		if _, err := n.storage.command(ctx, "zpool", "sync", storagePoolName); err != nil {
+		if _, err := n.storage.command(ctx, "zpool", "sync", n.storage.pool.name()); err != nil {
 			return err
 		}
 	}
-	if _, err := n.storage.command(ctx, "zpool", "sync", storagePoolName); err != nil {
+	if _, err := n.storage.command(ctx, "zpool", "sync", n.storage.pool.name()); err != nil {
 		return err
 	}
 	current, err := n.ReviewGenerationRetirement(ctx, p)

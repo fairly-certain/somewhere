@@ -21,6 +21,7 @@ var launchPathPattern = regexp.MustCompile(`^/[A-Za-z0-9/._-]+$`)
 // receipt. It writes no jail, device, unit or configuration file. A future
 // start must repeat these checks under its durable operation and admission lock.
 type LaunchReview struct {
+	PoolName      zfsPoolName              `json:"pool_name,omitempty" yaml:"pool_name,omitempty"`
 	StorageLayout *StorageLayout           `json:"storage_layout,omitempty" yaml:"storage_layout,omitempty"`
 	Network       *LaunchNetwork           `json:"network,omitempty" yaml:"network,omitempty"`
 	MachineID     string                   `json:"machine_id" yaml:"machine_id"`
@@ -88,7 +89,7 @@ func (r *Registry) reviewLaunchInputs(ctx context.Context, id, reviewID string, 
 	if err != nil || !exists || uid != identity.UID || gid != identity.GID {
 		return LaunchReview{}, ErrHostIdentity
 	}
-	root, err := r.reviewRoot(ctx, machine)
+	root, pool, err := r.reviewRoot(ctx, machine)
 	if err != nil {
 		return LaunchReview{}, fmt.Errorf("%w: %w", ErrLaunchReview, err)
 	}
@@ -132,7 +133,7 @@ func (r *Registry) reviewLaunchInputs(ctx context.Context, id, reviewID string, 
 	if err != nil {
 		return LaunchReview{}, err
 	}
-	plan, err := renderLaunchReview(r.directory, supervisor, machine, *identity, root, kernel, vmm, reviewID, layout)
+	plan, err := renderLaunchReview(r.directory, supervisor, pool, machine, *identity, root, kernel, vmm, reviewID, layout)
 	if err != nil {
 		return plan, err
 	}
@@ -142,23 +143,23 @@ func (r *Registry) reviewLaunchInputs(ctx context.Context, id, reviewID string, 
 	return plan, nil
 }
 
-func (r *Registry) reviewRoot(ctx context.Context, machine Machine) (RootDisk, error) {
+func (r *Registry) reviewRoot(ctx context.Context, machine Machine) (RootDisk, zfsPoolName, error) {
 	store, err := r.storageRecord(ctx)
 	if err != nil {
-		return RootDisk{}, err
+		return RootDisk{}, "", err
 	}
 	root, err := r.rootDisk(ctx, machine.ID)
 	if err != nil {
-		return RootDisk{}, err
+		return RootDisk{}, "", err
 	}
 	if store == nil || store.Stage != "ready" || root == nil || root.Stage != "ready" || root.StoreID != store.ID || root.CapacityBytes != int64(machine.Spec.DiskGiB)<<30 {
-		return RootDisk{}, errors.New("prepare a ready root disk on the owned pool first")
+		return RootDisk{}, "", errors.New("prepare a ready root disk on the owned pool first")
 	}
 	_, err = r.inspectRootLineage(ctx, machine, *store, *root)
-	return *root, err
+	return *root, store.PoolName, err
 }
 
-func renderLaunchReview(directory, supervisor string, machine Machine, identity HostIdentity, root RootDisk, kernel, vmm runtimeimage.Description, reviewID string, layout *StorageLayout) (LaunchReview, error) {
+func renderLaunchReview(directory, supervisor string, pool zfsPoolName, machine Machine, identity HostIdentity, root RootDisk, kernel, vmm runtimeimage.Description, reviewID string, layout *StorageLayout) (LaunchReview, error) {
 	// Avoid systemd's expansion and quoting languages entirely. The service
 	// derives all paths, IDs and numeric arguments. Peers supply no command text.
 	if !filepath.IsAbs(supervisor) || filepath.Clean(supervisor) != supervisor || !launchPathPattern.MatchString(supervisor) || !filepath.IsAbs(directory) || filepath.Clean(directory) != directory || !launchPathPattern.MatchString(directory) || !importIDPattern.MatchString(machine.ID) || !importIDPattern.MatchString(reviewID) || !validIdentityName(identity) || identity.MachineID != machine.ID || identity.UID == 0 || identity.GID == 0 {
@@ -168,7 +169,7 @@ func renderLaunchReview(directory, supervisor string, machine Machine, identity 
 	if err != nil {
 		return LaunchReview{}, err
 	}
-	mapping, err := mapLaunchStorage(root, layout)
+	mapping, err := mapLaunchStorage(pool, root, layout)
 	if err != nil {
 		return LaunchReview{}, err
 	}
@@ -227,7 +228,7 @@ StandardError=null
 		source := boot["boot-source"].(map[string]any)
 		source["boot_args"] = source["boot_args"].(string) + " sw.identity=1 sw.machine=" + machine.ID + " sw.root=" + root.ID + " sw.guid=" + root.GUID + " sw.name=" + machine.Spec.Name
 	}
-	plan := LaunchReview{StorageLayout: layout, MachineID: machine.ID, ReviewID: reviewID, Identity: identity, Spec: machine.Spec, Root: root, Kernel: kernel, VMM: vmm, JailRoot: jail, APISocket: api, VSockSocket: vsock, UnitName: unitName, Unit: unit, BootConfig: boot, Outstanding: []string{"native KVM, ZFS and jailed boot qualification", "owned network lease, TAP and firewall", "full application and source-conversion qualification", "suspension and host reboot recovery qualification", "native private boot capture qualification"}}
+	plan := LaunchReview{PoolName: pool, StorageLayout: layout, MachineID: machine.ID, ReviewID: reviewID, Identity: identity, Spec: machine.Spec, Root: root, Kernel: kernel, VMM: vmm, JailRoot: jail, APISocket: api, VSockSocket: vsock, UnitName: unitName, Unit: unit, BootConfig: boot, Outstanding: []string{"native KVM, ZFS and jailed boot qualification", "owned network lease, TAP and firewall", "full application and source-conversion qualification", "suspension and host reboot recovery qualification", "native private boot capture qualification"}}
 	if layout != nil {
 		plan.Outstanding = append(plan.Outstanding, "native complete-storage lifecycle qualification")
 	}

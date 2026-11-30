@@ -5,7 +5,7 @@ import "context"
 const diskGenerationProperty = "dev.fairlycertain.somewhere:generation"
 
 func (n nativeDisks) originSnapshot(ctx context.Context, store StoragePool, origin diskOrigin) (string, error) {
-	if _, err := origin.snapshotName(); err != nil {
+	if _, err := origin.snapshotName(n.storage.pool); err != nil {
 		return "", err
 	}
 	if origin.CloneSource != (VolumeCloneOrigin{}) {
@@ -18,7 +18,7 @@ func (n nativeDisks) originSnapshot(ctx context.Context, store StoragePool, orig
 }
 
 func (n nativeDisks) inspectOrigin(ctx context.Context, store StoragePool, origin diskOrigin) (diskVolume, error) {
-	if _, err := origin.snapshotName(); err != nil {
+	if _, err := origin.snapshotName(n.storage.pool); err != nil {
 		return diskVolume{}, err
 	}
 	observed, err := n.InspectTemplate(ctx, store, origin.ImageTemplate)
