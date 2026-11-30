@@ -359,7 +359,7 @@ The command does these steps:
 2. It finds the branch's worktree. It refuses `main`, a branch that no worktree has checked out
    and a worktree with changes or untracked files.
 3. In that worktree it drops a tip commit that an earlier land made: one with the trailer
-   `Somewhere-Generated: registers` that changes only the two register indexes,
+   `Sw-Generated: registers` that changes only the two register indexes,
    `findings.md` and `implementation-log.md` in `docs/proposals/forge/core-platform/`. A tip
    with the trailer that changes any other file stops the land. Then it rebases the branch on
    the local `main`.
@@ -1364,7 +1364,7 @@ entries, and each index changed by its marker line only.
   `make log-new SLICE=<slice>` writes a log entry's. Fill in the sections and commit the
   entry. Close a finding by deleting its file.
 - Never edit an index. The merge queue writes it again in a commit with the trailer
-  `Somewhere-Generated: registers`. Without the queue, run `make registers-generate` after the
+  `Sw-Generated: registers`. Without the queue, run `make registers-generate` after the
   entries are committed, then commit `findings.md` and `implementation-log.md` alone with that
   trailer. `registers-lint` refuses any other change to an index, and a trailer commit that
   changes anything else, or whose index is not what its own entries generate.
