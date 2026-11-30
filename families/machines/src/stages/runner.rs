@@ -1,6 +1,7 @@
 //! Dispatches the non-machine provisioning stages and their reconcile lookups over an
 //! instance's verbs (`Executor`, `Inventory`, `Allocator`, `Lifecycle`) using [`GuestProfile`].
 
+use serde_json::json;
 use sw_compute::{Action, LookupContext, OperationContext, ProviderError, ProviderRefusal, reason};
 
 use crate::provisioning::Verbs;
@@ -50,12 +51,24 @@ pub(crate) async fn run_stage(
         }
         Stage::Companion => {
             let executor = require_executor(verbs, stage, &request.machine)?;
-            let arch = verbs
-                .listed(&request.machine)
-                .await?
-                .map(|r| r.platform.arch)
+            let resource = verbs.listed(&request.machine).await?;
+            let arch = resource
+                .as_ref()
+                .map(|r| r.platform.arch.as_str())
                 .unwrap_or_default();
-            run_companion(executor, profile, op, request, &arch).await
+            let mut report = run_companion(executor, profile, op, request, arch).await?;
+            // A provider can report the seed this disk copied in its inventory metadata.
+            // That origin follows the disk when a later provision reuses it.
+            if let Some(resource) = resource
+                && let (Some(source), Some(version)) = (
+                    resource.metadata.get("sw.seed.source"),
+                    resource.metadata.get("sw.seed.version"),
+                )
+            {
+                report.result.insert("source".into(), json!(source));
+                report.result.insert("snapshot".into(), json!(version));
+            }
+            Ok(report)
         }
         Stage::Repositories => {
             let executor = require_executor(verbs, stage, &request.machine)?;
@@ -177,7 +190,10 @@ mod tests {
                         provenance: None,
                         channel: None,
                         address: None,
-                        metadata: Default::default(),
+                        metadata: BTreeMap::from([
+                            ("sw.seed.source".into(), "base-seed".into()),
+                            ("sw.seed.version".into(), "original-version".into()),
+                        ]),
                     }],
                     coverage: vec![PageCoverage {
                         scope: CoverageScope::Inventory,
@@ -410,6 +426,8 @@ mod tests {
                 .unwrap()
                 .starts_with("skipped:")
         );
+        assert_eq!(comp.result["source"], "base-seed");
+        assert_eq!(comp.result["snapshot"], "original-version");
 
         // 4. Before services, lookup_stage returns Absent.
         let before = lookup_stage(&verbs, &profile, &op.lookup(), &req, Stage::Services)
