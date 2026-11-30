@@ -19,9 +19,9 @@ schema-18 encoding. The upgrade adds a separate preparation journal and writes
 a private standalone backup before changing the schema.
 
 ```sh
-sw host runtime reserve-builder-seal "$builder_id" --request-id "$request_id" --output json
-sw host runtime prepare-builder-seal "$reservation_id" --output json
-sw host runtime builder-preparations --output json
+sw-machined host runtime reserve-builder-seal "$builder_id" --request-id "$request_id" --output json
+sw-machined host runtime prepare-builder-seal "$reservation_id" --output json
+sw-machined host runtime builder-preparations --output json
 ```
 
 The preparation request accepts only its reservation ID and an empty body.

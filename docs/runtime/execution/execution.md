@@ -5,20 +5,20 @@ API. The jailed vsock path stays private. The selected machine must already
 have a verified running boot generation. Execution never starts or resumes it.
 
 The installed service must advertise `guest-execution` through
-`sw host runtime status`. Updating the CLI alone does not update that pinned
+`sw-machined host runtime status`. Updating the CLI alone does not update that pinned
 service. A stale `sw-admin` session still requires a fresh login or agent
 session. Do not use another host or privilege changes to bypass it.
 
 ## Run a command
 
-Use the machine ID returned by `sw host runtime machines`.
+Use the machine ID returned by `sw-machined host runtime machines`.
 
 ```sh
-sw host runtime exec "$machine_id" -- /usr/bin/id
-sw host runtime exec "$machine_id" --ping
-sw host runtime exec "$machine_id" --dir /home/developer/stack \
+sw-machined host runtime exec "$machine_id" -- /usr/bin/id
+sw-machined host runtime exec "$machine_id" --ping
+sw-machined host runtime exec "$machine_id" --dir /home/developer/stack \
   --env EXAMPLE=value --unset-env REMOVED -- /usr/bin/env
-sw host runtime exec "$machine_id" --tty -- /bin/bash -l
+sw-machined host runtime exec "$machine_id" --tty -- /bin/bash -l
 ```
 
 Without `--user`, the runtime selects the defined guest account. An explicit
@@ -103,8 +103,4 @@ The chunk writer also has a controlled peer-completion regression, including
 binary payloads, request EOF and transport errors. Repeated Unix API checks
 exercise the original admitted-ping failure alongside duplex and shutdown.
 
-These are unprivileged component checks. Native KVM execution and normal Somewhere
-backend integration remain unqualified or incomplete. Networking, file-copy
-workflows, SSH/editors, application parity and all
-conversion gates remain
-outstanding. Incus remains the current Linux provider until those gates pass.
+These are unprivileged component checks. See the [Firecracker guide](../../machines/somewhere-firecracker-backend.md) for the current host workflow and its native qualification scope.

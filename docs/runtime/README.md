@@ -1,6 +1,6 @@
 # Linux runtime reference
 
-For ordinary Firecracker machine and base operations, start with the [Firecracker guide](../machines/somewhere-firecracker-backend.md). The pages below cover the host runtime's administrative operations and on-disk contracts. Check the installed service's capabilities and the qualification scope before changing a host.
+For ordinary Firecracker machine and base operations, start with the [Firecracker guide](../machines/somewhere-firecracker-backend.md). Use `sw-machined host runtime` for the administrative operations and on-disk contracts below. The `sw` CLI handles workspace and machine workflows through `swd`. Check the installed runtime's capabilities and the qualification scope before changing a host.
 
 ## Set up or diagnose a host
 

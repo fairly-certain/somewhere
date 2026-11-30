@@ -5,7 +5,7 @@ Somewhere name and address before applications start. Otherwise the guest compan
 falls back to an OrbStack hostname, and Vite refuses the Somewhere hostname.
 
 ```sh
-sw host runtime configure-instance MACHINE-ID --output json
+sw-machined host runtime configure-instance MACHINE-ID --output json
 ```
 
 Run this explicit setup after successful clone start and identity activation.

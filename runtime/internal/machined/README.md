@@ -99,7 +99,7 @@ passed on independent application clones, including manager death during a probe
 Publication and complete recovery evidence remain separate requirements.
 
 The system service runs from a pinned Forge binary. Updating the CLI does not
-update that service. Check its capabilities with `forge host runtime status`.
+update that service. Check its capabilities with `sw-machined host runtime status`.
 The service uses Unix peer credentials and the `sw-admin` group. Start a
 fresh login session when that group is absent from the process's active groups.
 
@@ -118,14 +118,14 @@ The definition selects their manifest hashes and explicit resource limits.
 No definition field accepts a host path or executable.
 
 ```sh
-forge host runtime define canary \
+sw-machined host runtime define canary \
   --request-id "$creation_request_id" \
   --cpus 8 --memory-mib 12288 --disk-gib 50 \
   --image-sha256 "$approved_image_sha" \
   --kernel-sha256 "$approved_kernel_sha" \
   --vmm-sha256 "$approved_vmm_manifest_sha"
-forge host runtime machines
-forge host runtime machines "$machine_id" --output json
+sw-machined host runtime machines
+sw-machined host runtime machines "$machine_id" --output json
 ```
 
 Keep one 32-character lowercase hexadecimal request ID for each creation intent.
@@ -430,7 +430,7 @@ No guest was booted, and real application workflows and host reboot were not tes
 
 
 The additive resumable destruction operation
-composes these owners through `forge host runtime destroy ID --request-id ID [--force]`.
+composes these owners through `sw-machined host runtime destroy ID --request-id ID [--force]`.
 It shares the destruction lock with direct phase calls, resumes their journals and returns terminal
 replays before native checks against reused IDs. Stop policy remains bound to the original request.
 The capability is `machine-destruction`; registry schema remains 38.
@@ -475,14 +475,14 @@ capture candidates require whole-graph review, persisted removal intent and posi
 consumer inactivity. Both normal destruction and direct jail cleanup use that owner.
 Historical capture and resume receipts remain unchanged. Passive saved-storage totals
 release only after cleanup publishes ready. Read progress with
-`forge host runtime memory-cleanups`. Installed qualification
+`sw-machined host runtime memory-cleanups`. Installed qualification
 passed manager death after a large RAM unlink, complete resource cleanup and identity reuse.
 Held captures, incomplete restoration and unconsumed saved generations remain protected.
 
 
 [Bounded launch history](../../../docs/runtime/execution/launch-history.md) adds the
 `paged-launch-history` capability without changing schema 42 or protocol 1.
-`forge host runtime launches` and existing client callers collect bounded pages
+`sw-machined host runtime launches` and existing client callers collect bounded pages
 in stable ID order. A captured upper boundary excludes later launches. Passive
 reads do not contact guests. Legacy clients receive an upgrade error for oversized
 history. Source checks and [installed qualification](../../../docs/runtime/execution/launch-history.md#installed-qualification-30-october-2026)

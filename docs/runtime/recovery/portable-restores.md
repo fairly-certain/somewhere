@@ -8,11 +8,11 @@ archive schema 2 through the same owner and commands. Its additional capability 
 `portable-complete-restores`. Actual multi-disk native recovery remains unqualified.
 
 ```text
-sw host runtime review-portable-restore IMPORT --output json
-sw host runtime restore-portable-backup IMPORT \
+sw-machined host runtime review-portable-restore IMPORT --output json
+sw-machined host runtime restore-portable-backup IMPORT \
   --name NEW_NAME --request-id REQUEST_ID --output json
-sw host runtime portable-restores --output json
-sw host runtime stop-portable-restore RESTORE --output json
+sw-machined host runtime portable-restores --output json
+sw-machined host runtime stop-portable-restore RESTORE --output json
 ```
 
 The request ID contains 32 lowercase hexadecimal characters. Retain it and retry
@@ -60,8 +60,8 @@ The archive and extraction remain available for recovery and later checked clean
 Schema 70 adds explicit application admission after the restore reaches `ready`:
 
 ```sh
-sw host runtime admit-application-restore RESTORE_ID
-sw host runtime application-restores --output json
+sw-machined host runtime admit-application-restore RESTORE_ID
+sw-machined host runtime application-restores --output json
 sw --backend firecracker machine list
 ```
 

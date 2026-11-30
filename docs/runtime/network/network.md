@@ -11,7 +11,7 @@ These commands do not convert a source machine or establish application parity.
 
 The installed service must advertise `network-topology` and `network-carrier`
 for the current applied topology setup. Updating the CLI does
-not update the pinned management service. Check `sw host runtime status`.
+not update the pinned management service. Check `sw-machined host runtime status`.
 Use a fresh login session with active `sw-admin` membership. The native driver
 requires iproute2 at `/usr/sbin/ip` and procps at `/usr/sbin/sysctl`.
 Shared services also require the `network-services` capability, dnsmasq at
@@ -23,21 +23,21 @@ The setup does not start or reconfigure an inactive host resolver.
 ## Review and prepare
 
 ```sh
-sw host runtime network init
-sw host runtime network init --output json
+sw-machined host runtime network init
+sw-machined host runtime network init --output json
 # Optional explicit selection after reviewing the host and VPN ranges:
-sw host runtime network init --subnet 172.31.240.0/24 --mtu 1400
-sw host runtime network init --apply
-sw host runtime network status --output json
+sw-machined host runtime network init --subnet 172.31.240.0/24 --mtu 1400
+sw-machined host runtime network init --apply
+sw-machined host runtime network status --output json
 
-sw host runtime prepare-identity "$machine_id"
-sw host runtime prepare-network "$machine_id"
-sw host runtime network services --output json
-sw host runtime network services --apply
-sw host runtime network firewall --output json
-sw host runtime network firewall --apply
-sw host runtime network resolver --output json
-sw host runtime network resolver --apply
+sw-machined host runtime prepare-identity "$machine_id"
+sw-machined host runtime prepare-network "$machine_id"
+sw-machined host runtime network services --output json
+sw-machined host runtime network services --apply
+sw-machined host runtime network firewall --output json
+sw-machined host runtime network firewall --apply
+sw-machined host runtime network resolver --output json
+sw-machined host runtime network resolver --apply
 ```
 
 `init` checks IPv4 interface addresses, every host routing table and the local

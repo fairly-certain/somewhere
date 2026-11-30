@@ -9,10 +9,10 @@ The installed reboot fixtures remain pinned to schema 43.
 Actual ZFS/KVM cloning remains unqualified.
 
 ```sh
-sw host runtime clone-disk-generation "$generation_id" \
+sw-machined host runtime clone-disk-generation "$generation_id" \
   --name "$new_name" --request-id "$request_id" \
   --cpus 2 --memory-mib 512 --output json
-sw host runtime generation-clones --output json
+sw-machined host runtime generation-clones --output json
 ```
 
 Use a stable request ID containing 32 lowercase hexadecimal characters.

@@ -19,7 +19,7 @@ groups lack `sw-admin`. Do not bypass stale groups or use another host.
 
 The installed pinned service must advertise `bootstrap-canary-lifecycle`.
 Updating the CLI alone does not update that service. Review its installer
-through `sw host runtime install` and check `sw host runtime status`.
+through `sw-machined host runtime install` and check `sw-machined host runtime status`.
 
 Import the [approved artifacts](artifacts.md), define a machine,
 prepare the [owned pool](storage/storage.md) and
@@ -27,10 +27,10 @@ prepare the [owned pool](storage/storage.md) and
 [host account](execution/launch.md).
 
 ```sh
-sw host runtime prepare-identity "$machine_id"
-sw host runtime launch-plan "$machine_id" --output json
-sw host runtime canary-start "$machine_id" --request-id "$start_request_id"
-sw host runtime launches --output json
+sw-machined host runtime prepare-identity "$machine_id"
+sw-machined host runtime launch-plan "$machine_id" --output json
+sw-machined host runtime canary-start "$machine_id" --request-id "$start_request_id"
+sw-machined host runtime launches --output json
 ```
 
 Keep one 32-character lowercase hexadecimal request ID for this start intent.
@@ -47,8 +47,8 @@ Prepare its [bridge, lease and DHCP/DNS](network/network.md),
 The service must also advertise `host-dns-routing`. Then review and start it:
 
 ```sh
-sw host runtime launch-plan "$machine_id" --network --output json
-sw host runtime canary-start "$machine_id" --network --request-id "$start_request_id"
+sw-machined host runtime launch-plan "$machine_id" --network --output json
+sw-machined host runtime canary-start "$machine_id" --network --request-id "$start_request_id"
 ```
 
 The start intent retains its network choice. Replaying the same request with a
@@ -124,9 +124,9 @@ restoration after a host reboot still needs implementation and qualification.
 ## Stop and retry
 
 ```sh
-sw host runtime canary-stop "$machine_id"
+sw-machined host runtime canary-stop "$machine_id"
 # Explicit fallback when graceful guest control is unavailable:
-sw host runtime canary-stop "$machine_id" --force
+sw-machined host runtime canary-stop "$machine_id" --force
 ```
 
 A normal stop requests a guest reboot and waits for unit exit. Firecracker
@@ -155,7 +155,4 @@ commitments and exact admission boundaries.
 An optional approved-bundle check keeps real artifact verification while
 simulating account, ZFS and process effects. Native KVM starts, management restart
 with a live guest and host reboot recovery still require separate live evidence.
-The [guest execution transport](execution/execution.md) is now implemented
-in source. It requires a current guest agent and still needs native qualification.
-Networking, suspension, normal Somewhere workflows and all conversion gates remain
-outstanding. Incus remains the current Linux provider until those gates pass.
+For the current operating path and its qualification, see the [Firecracker guide](../machines/somewhere-firecracker-backend.md). [Guest execution](execution/execution.md) requires a current guest agent.

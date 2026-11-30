@@ -13,9 +13,9 @@ Use a session with active `sw-admin` membership and prepare the
 [owned bridge and leases](network.md) first.
 
 ```sh
-sw host runtime network firewall --output json
-sw host runtime network firewall --apply
-sw host runtime network status --output json
+sw-machined host runtime network firewall --output json
+sw-machined host runtime network firewall --apply
+sw-machined host runtime network status --output json
 ```
 
 The default command derives a review from retained reservations without reading

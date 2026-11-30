@@ -13,8 +13,8 @@ Create a [bootstrap definition](../../../runtime/internal/machined/README.md) wi
 CPU, RAM and disk limits. Then prepare its root by machine ID:
 
 ```sh
-sw host runtime prepare-disk "$machine_id"
-sw host runtime disks --output json
+sw-machined host runtime prepare-disk "$machine_id"
+sw-machined host runtime disks --output json
 ```
 
 Preparation does not start a VM. It retains the requested disk capacity and

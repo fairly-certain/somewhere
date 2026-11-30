@@ -12,13 +12,13 @@ Updating the CLI does not update the pinned management service.
 Import the [checked artifacts](../artifacts.md) before defining it.
 
 ```sh
-sw host runtime define-builder base-builder \
+sw-machined host runtime define-builder base-builder \
   --request-id "$builder_request_id" \
   --cpus 2 --memory-mib 2048 --disk-gib 12 \
   --image-sha256 "$approved_image_sha" \
   --kernel-sha256 "$approved_kernel_sha" \
   --vmm-sha256 "$approved_vmm_manifest_sha"
-sw host runtime machines "$builder_id" --output json
+sw-machined host runtime machines "$builder_id" --output json
 ```
 
 Choose resources for the intended build. The example does not change existing
@@ -41,7 +41,7 @@ silently remove credential protection. Unknown purposes fail inspection.
 Credential copies use a distinct operation:
 
 ```sh
-sw host runtime push-credential "$ticket_id" "$private_file" \
+sw-machined host runtime push-credential "$ticket_id" "$private_file" \
   /home/developer/.config/somewhere/secrets.env
 ```
 

@@ -8,14 +8,14 @@ See [application base clones](../bases/application-publication.md#published-tick
 ## Review and apply
 
 Use an installed management service that advertises `owned-storage` in
-`sw host runtime status`. CLI updates do not update that pinned service.
+`sw-machined host runtime status`. CLI updates do not update that pinned service.
 Review the [management installer](../../../runtime/internal/machined/README.md) before an
 upgrade. Activate `sw-admin` through a fresh login session when necessary.
 The service requires the host mount namespace and native OpenZFS tools.
 
 ```sh
-sw host runtime storage init --capacity-gib 512 --state-quota-gib 256
-sw host runtime storage status --output json
+sw-machined host runtime storage init --capacity-gib 512 --state-quota-gib 256
+sw-machined host runtime storage status --output json
 ```
 
 The first command reviews the proposed setup without recording intent or

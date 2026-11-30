@@ -10,14 +10,14 @@ The installed reboot experiment remains pinned to its earlier runtime.
 Select retained image, kernel and VMM manifests with the explicit resource limits:
 
 ```sh
-sw host runtime prepare-builder app-builder \
+sw-machined host runtime prepare-builder app-builder \
   --request-id "$builder_request_id" \
   --cpus 4 --memory-mib 8192 --disk-gib 30 \
   --image-sha256 "$approved_image_sha" \
   --kernel-sha256 "$approved_kernel_sha" \
   --vmm-sha256 "$approved_vmm_manifest_sha" \
   --data database=30 --data containers=30
-sw host runtime builder-storage --output json
+sw-machined host runtime builder-storage --output json
 ```
 
 Omit `--data` for an explicit complete root-only layout.

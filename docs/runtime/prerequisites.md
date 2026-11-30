@@ -9,9 +9,9 @@ commands with `SOMEWHERE_ROLE=host`. The management-service installer establishe
 the [explicit host marker](host-role.md) for later invocations.
 
 ```sh
-sw host runtime prerequisites --check
-sw host runtime prerequisites
-sw host runtime prerequisites --apply
+sw-machined host runtime prerequisites --check
+sw-machined host runtime prerequisites
+sw-machined host runtime prerequisites --apply
 ```
 
 `--check` reads installed package status without resolving or installing packages.
@@ -62,9 +62,9 @@ version mismatch. Preserve the reviewed runtime and reboot fixtures until coordi
 ## Inspect the candidate before installing it
 
 ```sh
-sw host runtime release-info --output json
-sw host runtime install
-sw host runtime status --output json
+sw-machined host runtime release-info --output json
+sw-machined host runtime install
+sw-machined host runtime status --output json
 ```
 
 `release-info` reads this executable's build identity, runtime protocol, registry

@@ -5,7 +5,7 @@ This preserves evidence that systemd can discard when it unloads an inactive
 unit. A missing receipt never means exit zero.
 
 ```sh
-sw host runtime exit-status "$attempt_id" --output json
+sw-machined host runtime exit-status "$attempt_id" --output json
 ```
 
 Install a service advertising `private-exit-status` before using this command.

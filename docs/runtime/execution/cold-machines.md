@@ -8,7 +8,7 @@ Normal ticket provisioning, base cloning, suspension, destruction, fleet and
 dashboard integration remain outstanding. Native KVM and application checks
 still require live qualification.
 
-Check `sw host runtime status` for `cold-machine-lifecycle`. Updating the CLI
+Check `sw-machined host runtime status` for `cold-machine-lifecycle`. Updating the CLI
 does not update the pinned management service. Use a fresh login or agent session
 when its active groups lack `sw-admin`.
 
@@ -24,17 +24,17 @@ It can finish a journalled shared-service refresh while preparing its lease.
 ## Create and start
 
 ```sh
-sw host runtime create cold-example \
+sw-machined host runtime create cold-example \
   --request-id "$creation_request_id" \
   --cpus 8 --memory-mib 12288 --disk-gib 50 \
   --image-sha256 "$approved_image_sha" \
   --kernel-sha256 "$approved_kernel_sha" \
   --vmm-sha256 "$approved_vmm_manifest_sha"
 
-sw host runtime start "$machine_id" --request-id "$boot_request_id"
-sw host runtime stop "$machine_id"
+sw-machined host runtime start "$machine_id" --request-id "$boot_request_id"
+sw-machined host runtime stop "$machine_id"
 # Explicit fallback if graceful guest shutdown cannot finish:
-sw host runtime stop "$machine_id" --force
+sw-machined host runtime stop "$machine_id" --force
 ```
 
 Use the actual preserved resource limits. Both request IDs must be 32-character

@@ -1178,7 +1178,7 @@ of a kill found the whole launch history read twice a kill, 14 pages and 70 MB i
   runtime. A fork row's copy deletes in between act on the copies alone.
 - **A running machine is stopped before its delete.** The delete of a running machine reads it
   through about 160 guest commands, some 150 s; the start scenario's machine ends running. The
-  gate stops it with `sw host runtime stop`, then runs the same analysis and delete, which
+  gate stops it with `sw-machined host runtime stop`, then runs the same analysis and delete, which
   must still leave the machine gone.
 
 Later still on 16 November 2026 (built, not yet installed or run live), the observations read.

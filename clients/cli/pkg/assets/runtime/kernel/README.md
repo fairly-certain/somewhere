@@ -6,8 +6,8 @@ features through the source tree's own Kconfig. It does not install or boot a
 kernel, access KVM or alter an existing VM.
 
 ```sh
-forge host runtime build-kernel --arch amd64 --directory ./private-guest-kernel
-forge host runtime verify-kernel ./private-guest-kernel --output json
+sw-machined host runtime build-kernel --arch amd64 --directory ./private-guest-kernel
+sw-machined host runtime verify-kernel ./private-guest-kernel --output json
 ```
 
 The CLI stages this recipe and the canonical OS pins from its embedded bundle.
@@ -72,7 +72,7 @@ also checks the executable architecture, physical ELF entry point on amd64,
 and embedded Linux version banner. It uses no Docker, network or build scripts.
 Both commands report `boot_tested: false`. A manifest cannot establish
 publisher trust or application compatibility. Use
-`forge host runtime import-kernel DIRECTORY --sha256 DIGEST` with an approved
+`sw-machined host runtime import-kernel DIRECTORY --sha256 DIGEST` with an approved
 digest to copy and check the bytes in private runtime storage. Read the
 [artifact storage runbook](../../../../../../docs/runtime/artifacts.md).
 Live boot evidence remains outstanding.

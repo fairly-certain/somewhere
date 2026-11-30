@@ -18,7 +18,7 @@ SSH agent and trust GitLab's host key through your normal SSH setup first.
 Capture uses batch mode: it does not ask for passwords or host-key approval.
 
 ```sh
-sw host runtime prepare-base-inputs --gitlab \
+sw-machined host runtime prepare-base-inputs --gitlab \
   --directory "$new_private_directory" --output json
 ```
 
@@ -42,7 +42,7 @@ Mirror delivery needs `sw host mirror serve` running. Capture checks that
 every pinned commit is in its mirror and that the service answers for every
 repository. If it does not answer, capture stops and names it. Start the
 service, or choose bundles explicitly with `--input-delivery bundles` (also on
-`sw host runtime refresh-application-base`). Capture from local checkouts
+`sw-machined host runtime refresh-application-base`). Capture from local checkouts
 always uses bundles. A retained plan keeps its delivery; changing it needs a
 new capture directory. Plans captured before the choice existed (schema 1) are
 bundle plans.
@@ -58,9 +58,9 @@ a working checkout's current ticket branch. A branch, dirty file or ignored file
 outside the selected default commit cannot enter the exported graph.
 
 ```sh
-sw host runtime prepare-base-inputs "$source_root" \
+sw-machined host runtime prepare-base-inputs "$source_root" \
   --directory "$new_private_directory" --output json
-sw host runtime verify-base-inputs "$new_private_directory" \
+sw-machined host runtime verify-base-inputs "$new_private_directory" \
   --sha256 "$approved_input_manifest_sha256" --output json
 ```
 
@@ -235,7 +235,7 @@ sw --config "$exact_build_configuration" host runtime prepare-base-build \
   "$input_directory" --inputs-sha256 "$approved_input_manifest_sha256" \
   --machine "$running_protected_builder_id" --directory "$new_plan_directory" \
   --companion "$checked_linux_companion" --output json
-sw host runtime provision-base-build "$new_plan_directory" \
+sw-machined host runtime provision-base-build "$new_plan_directory" \
   --sha256 "$approved_build_plan_sha256" --inputs "$input_directory" \
   --companion "$checked_linux_companion" --output json
 ```
@@ -249,8 +249,8 @@ These commands never start another machine or change its resource limits.
 Check the private package route before preparing the build:
 
 ```sh
-sw host runtime network gateway status --output json
-sw host runtime network gateway start --output json
+sw-machined host runtime network gateway status --output json
+sw-machined host runtime network gateway start --output json
 ```
 
 The runtime gateway uses the retained Somewhere bridge and a separate SSH control
@@ -310,10 +310,10 @@ After a completed build, freeze its data selection without reading QA credential
 or running database commands:
 
 ```sh
-sw host runtime prepare-base-data "$build_plan" \
+sw-machined host runtime prepare-base-data "$build_plan" \
   --build-sha256 "$build_sha256" --companion "$checked_data_companion" \
   --directory "$new_data_plan" --output json
-sw host runtime verify-base-data "$new_data_plan" \
+sw-machined host runtime verify-base-data "$new_data_plan" \
   --sha256 "$data_sha256" --output json
 ```
 

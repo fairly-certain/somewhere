@@ -9,11 +9,11 @@ The service uses registry schema 20. Its upgrade retains existing receipt bytes
 and writes a standalone backup before adding the capture journal.
 
 ```sh
-sw host runtime prepare-builder-seal "$reservation_id" --output json
-sw host runtime stop "$builder_id" --output json
-sw host runtime capture-builder-seal "$reservation_id" --output json
-sw host runtime builder-captures --output json
-sw host runtime root-checkpoints --output json
+sw-machined host runtime prepare-builder-seal "$reservation_id" --output json
+sw-machined host runtime stop "$builder_id" --output json
+sw-machined host runtime capture-builder-seal "$reservation_id" --output json
+sw-machined host runtime builder-captures --output json
+sw-machined host runtime root-checkpoints --output json
 ```
 
 The builder must already have a held reservation and matching guest preparation.

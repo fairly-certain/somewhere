@@ -3,7 +3,7 @@
 The source now supports durable host account reservations and a checked launch
 review. Review creates no VM process. The separate [bootstrap canary lifecycle](../canary.md)
 now provides journalled starts and stops. The installed management service can be older
-than the CLI. Check `sw host runtime status` for `host-identities` and
+than the CLI. Check `sw-machined host runtime status` for `host-identities` and
 `launch-review` before using these commands.
 
 Start a fresh login or agent session if `id -nG` lacks `sw-admin`.
@@ -15,8 +15,8 @@ until the conversion gates pass.
 First [define the machine](../../../runtime/internal/machined/README.md).
 
 ```sh
-sw host runtime prepare-identity "$machine_id"
-sw host runtime identities --output json
+sw-machined host runtime prepare-identity "$machine_id"
+sw-machined host runtime identities --output json
 ```
 
 Preparation creates a locked system account with its own group, no home and
@@ -44,7 +44,7 @@ Prepare the [owned pool](../storage/storage.md) and
 [writable root disk](../storage/disks.md) first.
 
 ```sh
-sw host runtime launch-plan "$machine_id" --output json
+sw-machined host runtime launch-plan "$machine_id" --output json
 ```
 
 Review checks the current host account, root volume GUID, immutable origin and

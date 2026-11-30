@@ -7,9 +7,9 @@ This implementation has source tests. Actual multi-disk native cancellation rema
 The installed reboot experiment stays pinned to schema 43.
 
 ```sh
-sw host runtime cancel-portable-restore "$restore_id" \
+sw-machined host runtime cancel-portable-restore "$restore_id" \
   --request-id "$cancellation_request_id" --output json
-sw host runtime portable-restore-cancellations --output json
+sw-machined host runtime portable-restore-cancellations --output json
 ```
 
 Use a separate stable cancellation request ID containing 32 lowercase hexadecimal characters.

@@ -4,11 +4,11 @@ Registry schema 50 extends the existing [portable restore owner](portable-restor
 to archive schema 2. It requires `portable-complete-restores`. Use the existing commands:
 
 ```sh
-sw host runtime review-portable-restore "$import_id" --output json
-sw host runtime restore-portable-backup "$import_id" \
+sw-machined host runtime review-portable-restore "$import_id" --output json
+sw-machined host runtime restore-portable-backup "$import_id" \
   --name "$new_name" --request-id "$request_id" --output json
-sw host runtime portable-restores --output json
-sw host runtime stop-portable-restore "$restore_id" --output json
+sw-machined host runtime portable-restores --output json
+sw-machined host runtime stop-portable-restore "$restore_id" --output json
 ```
 
 The CLI checks the capability and selects the source archive's layout explicitly.

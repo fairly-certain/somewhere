@@ -16,18 +16,18 @@ List every owned data-volume ID once, in the intended attachment order.
 The runtime places the existing root first.
 
 ```sh
-sw host runtime publish-storage-layout "$machine_id" \
+sw-machined host runtime publish-storage-layout "$machine_id" \
   --request-id "$layout_request_id" \
   --data-volume "$database_volume_id,$containers_volume_id"
-sw host runtime storage-head "$machine_id" --output json
-sw host runtime storage-layouts --output json
+sw-machined host runtime storage-head "$machine_id" --output json
+sw-machined host runtime storage-layouts --output json
 ```
 
 An empty expected head requires that no layout is currently selected.
 For a new selection, provide the recorded predecessor explicitly:
 
 ```sh
-sw host runtime publish-storage-layout "$machine_id" \
+sw-machined host runtime publish-storage-layout "$machine_id" \
   --request-id "$next_layout_request_id" \
   --expected-layout "$previous_layout_id" \
   --data-volume "$database_volume_id,$containers_volume_id"

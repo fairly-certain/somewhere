@@ -1,6 +1,6 @@
 # Independent Incus backup copies
 
-`sw machine conversion copy-backup` prepares copies from an existing approved
+`sw-machined machine conversion copy-backup` prepares copies from an existing approved
 Incus VM export. It retains the complete original archive and extracts independent
 raw root and snapshot disks. It does not contact Incus or the management service.
 It never mounts a source filesystem or executes archive contents on the host.
@@ -18,7 +18,7 @@ must also be an owned mode-0700 directory. Its child workspace can be new or emp
 An existing workspace must retain the identical intent.
 
 ```sh
-sw machine conversion copy-backup "$approved_archive" \
+sw-machined machine conversion copy-backup "$approved_archive" \
   --inventory "$captured_inventory" --project "$source_project" \
   --name "$source_name" --sha256 "$retained_archive_sha256" \
   --directory "$copy_workspace" --budget-bytes "$destination_budget_bytes" \

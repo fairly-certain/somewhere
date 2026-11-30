@@ -17,8 +17,8 @@ Read the runtime-owned gateway and set `firecracker.host_address` in
 `~/.config/somewhere/config.toml` to that address:
 
 ```sh
-sw host runtime status --output json
-sw host runtime network status --output json
+sw-machined host runtime status --output json
+sw-machined host runtime network status --output json
 sw --backend firecracker doctor
 sw --backend firecracker machine list
 ```
@@ -40,7 +40,7 @@ sleep, provision or destroy flows merely because the runtime knows about them.
 A completed portable restore enters normal application workflows only after:
 
 ```sh
-sw host runtime admit-application-restore RESTORE_ID
+sw-machined host runtime admit-application-restore RESTORE_ID
 ```
 
 Schema 70 retains this admission. Completing a recovery experiment alone does not
@@ -77,7 +77,7 @@ restores retain their recorded identity checks.
 
 An existing clean seed can retain its prepared database without a QA refresh.
 Stop the converted seed, publish its complete storage layout, then capture it
-with `sw host runtime checkpoint-storage`. Configure its immutable generation:
+with `sw-machined host runtime checkpoint-storage`. Configure its immutable generation:
 
 ```yaml
 firecracker:
@@ -127,11 +127,11 @@ Cold-start retries continue an active boot's stored request. Saved-state retries
 continue the original suspension or restoration operation. An unknown state is
 refused. Explicit wake resumes a saved application machine. Passive reads and
 completion never wake it or refresh its activity. A refused resume names the step
-that refused and its cause in the wake failure and in `sw host runtime resumes`.
+that refused and its cause in the wake failure and in `sw-machined host runtime resumes`.
 A memory refusal also lists the host headroom, the reserve and each commitment's
 limit and current use. The refusal still blocks a cold start. A refused suspension
 names its step and cause the same way in the sleep failure and in
-`sw host runtime suspensions`.
+`sw-machined host runtime suspensions`.
 
 ### The guest identity gate
 
@@ -242,7 +242,7 @@ The diagnostic entry point uses the same coordinator and can show the full publi
 plan without creating workflow state or native resources:
 
 ```sh
-sw host runtime refresh-application-base --refresh-db --dry-run --output json
+sw-machined host runtime refresh-application-base --refresh-db --dry-run --output json
 ```
 
 A new operation verifies with the local gate: one clone, booted once for the
@@ -372,7 +372,7 @@ explicit. A running compatible manager alone does not prove
 that native guest execution works. Review registry backups and recovery fixtures
 before upgrading an existing manager.
 
-Review pool capacity with `sw host runtime storage init` before applying it.
+Review pool capacity with `sw-machined host runtime storage init` before applying it.
 Specify both capacities explicitly. This example shows the required arguments,
 not a recommendation for a conversion storage budget:
 
@@ -388,7 +388,7 @@ Artifact setup requires all three configured `firecracker.base` manifest digests
 It checks every local directory before the first upload. The runtime independently
 checks each upload and retains completed imports if a later one fails.
 
-Review `sw host runtime network init`, configure `firecracker.host_address`
+Review `sw-machined host runtime network init`, configure `firecracker.host_address`
 to its gateway, then apply the network step. Optional `--subnet` and `--mtu`
 select the reviewed topology. The existing owners prepare the bridge, DHCP/DNS,
 firewall and host resolver. Host forwarding prerequisites still apply.

@@ -14,9 +14,9 @@ Prepare the [owned root](../storage/disks.md) first.
 Then stop its current generation through the appropriate runtime operation.
 
 ```sh
-sw host runtime stop "$machine_id"
-sw host runtime checkpoint-root "$machine_id" --request-id "$checkpoint_request_id"
-sw host runtime root-checkpoints --output json
+sw-machined host runtime stop "$machine_id"
+sw-machined host runtime checkpoint-root "$machine_id" --request-id "$checkpoint_request_id"
+sw-machined host runtime root-checkpoints --output json
 ```
 
 Diagnostic canary generations use `canary-stop` instead of `stop`.

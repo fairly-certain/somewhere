@@ -15,10 +15,10 @@ Use a disposable machine with a prepared root and no active boot.
 Keep the same request ID when retrying an interrupted operation.
 
 ```sh
-sw host runtime prepare-data-volume "$machine_id" \
+sw-machined host runtime prepare-data-volume "$machine_id" \
   --request-id "$volume_request_id" \
   --key database --bytes 33554432
-sw host runtime data-volumes --output json
+sw-machined host runtime data-volumes --output json
 ```
 
 The preparation command allocates storage. The list command reads retained records only.

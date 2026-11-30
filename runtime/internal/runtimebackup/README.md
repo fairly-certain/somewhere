@@ -8,9 +8,9 @@ The runtime must own those operations before Forge can offer complete recovery.
 Use the local commands without a configured machine provider:
 
 ```text
-sw host runtime pack-portable-backup SOURCE ARCHIVE --output json
-sw host runtime verify-portable-backup ARCHIVE --sha256 SHA256 --output json
-sw host runtime unpack-portable-backup ARCHIVE DESTINATION --sha256 SHA256 --output json
+sw-machined host runtime pack-portable-backup SOURCE ARCHIVE --output json
+sw-machined host runtime verify-portable-backup ARCHIVE --sha256 SHA256 --output json
+sw-machined host runtime unpack-portable-backup ARCHIVE DESTINATION --sha256 SHA256 --output json
 ```
 
 All paths must be absolute and clean. Source and output parent directories must

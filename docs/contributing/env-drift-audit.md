@@ -16,7 +16,7 @@ the sweep needs repository changes.
 3. Treat `clients/cli/pkg/assets/default-config.yaml`, the embedded provisioning bundle, and `sw --help` as runtime sources of truth. Compare them with compatibility wrappers, `README.md`, the canonical guest brief, and the generated skills, which `make skills-check` compares with the build. Look especially for stale counts, commands, tool names, paths, ports, defaults, and conflicting guidance.
 4. Never read or print `.env`. Compare only variable names in `.env.example` with the deployment helper.
 5. Identify the selected provider with `sw doctor`. On Firecracker, read
-   `sw --backend firecracker doctor` and `sw host runtime application-base --output json`.
+   `sw --backend firecracker doctor` and `sw-machined host runtime application-base --output json`.
    Report missing capabilities, unavailable observations or a missing publication. `base` is immutable metadata,
    not a guest. Never execute commands in it or use protected builders and recovery fixtures for this audit.
    Retained publication evidence does not prove native recovery or application health.

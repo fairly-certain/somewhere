@@ -16,9 +16,9 @@ Use this workflow for a builder with a complete storage layout, including separa
 Start the ready builder through its ordinary application boot, then reserve its exact current layout:
 
 ```sh
-sw host runtime reserve-builder-seal MACHINE_ID \
+sw-machined host runtime reserve-builder-seal MACHINE_ID \
   --request-id REQUEST_ID --storage-layout-id LAYOUT_ID
-sw host runtime prepare-builder-seal RESERVATION_ID
+sw-machined host runtime prepare-builder-seal RESERVATION_ID
 ```
 
 Use the existing application preparation command with its checked public sealing inputs when preparing application data. Generic preparation does not certify application data. The request cannot select mount paths, filesystem UUIDs or device serials. The runtime derives those from the retained builder plan and the bound running boot.
@@ -38,7 +38,7 @@ The result is a prepared, still-held builder. Use the complete capture below. Th
 After preparation, stop the bound builder gracefully and wait for checked native inactivity. Capture its retained layout explicitly:
 
 ```sh
-sw host runtime capture-builder-seal RESERVATION_ID \
+sw-machined host runtime capture-builder-seal RESERVATION_ID \
   --storage-layout-id LAYOUT_ID
 ```
 
@@ -57,9 +57,9 @@ The certificate contains the full prepared storage contract and ordered filesyst
 Register the captured layout explicitly:
 
 ```sh
-sw host runtime prepare-base-generation CAPTURE_ID \
+sw-machined host runtime prepare-base-generation CAPTURE_ID \
   --request-id REQUEST_ID --storage-layout-id SOURCE_LAYOUT_ID
-sw host runtime create-verification-clone CANDIDATE_ID \
+sw-machined host runtime create-verification-clone CANDIDATE_ID \
   --request-id CLONE_REQUEST_ID --storage-layout-id SOURCE_LAYOUT_ID \
   --name verify-one --cpus 2 --memory-mib 2048 --disk-gib SOURCE_ROOT_GIB
 ```
@@ -81,14 +81,14 @@ Explicit destruction cancels its own in-flight clone worker and waits for the fi
 For a full campaign, register the candidate, two independent ready verification clones and the explicitly expected source layout. Choose [the local gate](#the-local-gate) at this step if one boot of one clone is sufficient.
 
 ```sh
-sw host runtime prepare-base-verification CANDIDATE_ID \
+sw-machined host runtime prepare-base-verification CANDIDATE_ID \
   --request-id PLAN_REQUEST_ID --storage-layout-id SOURCE_LAYOUT_ID \
   --first-machine FIRST_MACHINE_ID --second-machine SECOND_MACHINE_ID
-sw host runtime start-verification-clone PLAN_ID FIRST_MACHINE_ID \
+sw-machined host runtime start-verification-clone PLAN_ID FIRST_MACHINE_ID \
   --storage-layout-id SOURCE_LAYOUT_ID
-sw host runtime reserve-base-verification-boot PLAN_ID FIRST_MACHINE_ID \
+sw-machined host runtime reserve-base-verification-boot PLAN_ID FIRST_MACHINE_ID \
   --request-id BOOT_REQUEST_ID --storage-layout-id SOURCE_LAYOUT_ID
-sw host runtime inspect-base-verification-boot BOOT_ID
+sw-machined host runtime inspect-base-verification-boot BOOT_ID
 ```
 
 Repeat for the second clone. The plan retains the actual complete candidate and both destination layout/filesystem sets. Candidate identity remains separate from the underlying disk generation. Root-only complete layouts follow the same path. Legacy root requests and older capabilities cannot acquire complete verification intent.
@@ -108,23 +108,23 @@ For a new complete plan, run the existing inspection/probe workflow on both veri
 Once all four rounds have checked releases:
 
 ```sh
-sw host runtime certify-base-campaign PLAN_ID \
+sw-machined host runtime certify-base-campaign PLAN_ID \
   --request-id CERTIFICATE_REQUEST_ID --storage-layout-id SOURCE_LAYOUT_ID
-sw host runtime base-campaigns
+sw-machined host runtime base-campaigns
 ```
 
 The request contains no success flag or supplied receipts. The runtime resolves the frozen complete source, both clone layouts, exact write/cold predecessors and releases. Each receipt must cover every native-bound volume. The two clones require independent volume identities and different guest boots; equal numeric PostgreSQL OIDs across copied clusters are allowed. Current source snapshots, storage selections and positive native inactivity are checked before initial acknowledgement. A changed selected layout refuses boot or certification.
 
 The certificate and both member mappings commit atomically. They retain the source snapshot-set digest and hashes of the actual stored probe, boot, release, inspection and challenge records. Lost replies reuse the committed certificate. Completed replay and passive graph reads require no native effects. Source, request and member bindings are immutable; later component changes invalidate the retained graph.
 
-After certification, release the plan's retention with `sw host runtime abandon-base-verification PLAN_ID`. Then destroy its disposable verification machines through the normal checked runtime destruction API. An active plan deliberately retains its volumes. Abandoning the plan and destroying the clones preserve the certificate, original machine/layout records and all component receipts. Completed certification replay and passive reads still work after a registry reopen without the removed native devices. This cleanup does not release the sealed builder or publish an application base.
+After certification, release the plan's retention with `sw-machined host runtime abandon-base-verification PLAN_ID`. Then destroy its disposable verification machines through the normal checked runtime destruction API. An active plan deliberately retains its volumes. Abandoning the plan and destroying the clones preserve the certificate, original machine/layout records and all component receipts. Completed certification replay and passive reads still work after a registry reopen without the removed native devices. This cleanup does not release the sealed builder or publish an application base.
 
 ## The local gate
 
 Registry schema 71 adds `local-base-gate`. A plan, its certificate and a publication made from it record a `gate`: `complete-campaign-v1` for the two-clone campaign above, or `local-gate-v1` for one clone booted once. A record without a gate predates schema 71 and is a complete campaign. Request the local gate with one clone and no second machine:
 
 ```sh
-sw host runtime prepare-base-verification CANDIDATE_ID --gate local-gate-v1 \
+sw-machined host runtime prepare-base-verification CANDIDATE_ID --gate local-gate-v1 \
   --storage-layout-id SOURCE_LAYOUT_ID --first-machine CLONE_ID --request-id PLAN_REQUEST_ID
 ```
 

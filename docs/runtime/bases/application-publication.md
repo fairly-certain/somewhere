@@ -9,11 +9,11 @@ caller-authored application approval alone cannot become a published base.
 Read the current head, then publish against its exact publication identity:
 
 ```sh
-sw host runtime application-base --output json
-sw host runtime publish-application-base CANDIDATE_ID \
+sw-machined host runtime application-base --output json
+sw-machined host runtime publish-application-base CANDIDATE_ID \
   --campaign-id CAMPAIGN_ID --request-id REQUEST_ID \
   --expected-publication-id PREVIOUS_PUBLICATION_ID --output json
-sw host runtime application-bases --output json
+sw-machined host runtime application-bases --output json
 ```
 
 Omit `--expected-publication-id` only for the first publication. A request must
@@ -78,7 +78,7 @@ Schema 68 adds `published-application-clones`. Select an explicit publication
 receipt, stable request and concrete resource limits:
 
 ```sh
-sw host runtime clone-application-base PUBLICATION_ID \
+sw-machined host runtime clone-application-base PUBLICATION_ID \
   --request-id REQUEST_ID --name TICKET_NAME --cpus 4 --memory-mib 8192 \
   --output json
 ```

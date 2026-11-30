@@ -1,8 +1,6 @@
 # Somewhere on a Linux host
 
-Somewhere uses Firecracker microVMs on Linux. Apple container is the Mac default;
-Mac uses Apple container. Use [the Firecracker backend guide](somewhere-firecracker-backend.md)
-for lifecycle, imported machines, immutable bases, SSH and recovery.
+Linux hosts can use Firecracker microVMs, with host administration provided by `sw-machined`, or the local Docker provider. Use the [Firecracker guide](somewhere-firecracker-backend.md) for lifecycle, imported machines, immutable bases, SSH and recovery.
 
 ## Local Docker
 
@@ -42,11 +40,11 @@ sw provider list --refresh
 Install the CLI with the [normal installer](../../README.md), then inspect the host:
 
 ```sh
-SOMEWHERE_ROLE=host sw host runtime prerequisites --check
-SOMEWHERE_ROLE=host sw host runtime prerequisites
-SOMEWHERE_ROLE=host sw host runtime prerequisites --apply
-SOMEWHERE_ROLE=host sw host runtime install
-SOMEWHERE_ROLE=host sw host runtime install --apply
+SOMEWHERE_ROLE=host sw-machined host runtime prerequisites --check
+SOMEWHERE_ROLE=host sw-machined host runtime prerequisites
+SOMEWHERE_ROLE=host sw-machined host runtime prerequisites --apply
+SOMEWHERE_ROLE=host sw-machined host runtime install
+SOMEWHERE_ROLE=host sw-machined host runtime install --apply
 ```
 
 Package preparation and the pinned management-service installation are separate.
@@ -60,8 +58,8 @@ does not create a usable application base. Follow the [runtime capability map](.
 and [base publication](../runtime/bases/application-publication.md) for those owners.
 
 ```sh
-sw host runtime status --output json
-sw host runtime network status --output json
+sw-machined host runtime status --output json
+sw-machined host runtime network status --output json
 sw host setup
 sw doctor
 ```

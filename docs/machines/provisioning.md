@@ -7,7 +7,7 @@ re-provision a base.
 
 | Phase | Who runs it | What it does |
 | --- | --- | --- |
-| `provision.sh base` | The public base builder (`sw host runtime provision-public-base-build`) | A check that the image holds every apt package, pinned JDKs, Maven, Node, pnpm, yarn and bun, agents and tools, the shell, the 54 repositories at default heads, build caches, the frontend dependency install, Playwright Chromium, the MCP servers, PostgreSQL 16, the pinned container images, the slice when the database mode asks for it, and a record of each repository's head in `~/.local/state/somewhere/base-heads` |
+| `provision.sh base` | The public base builder (`sw-machined host runtime provision-public-base-build`) | A check that the image holds every apt package, pinned JDKs, Maven, Node, pnpm, yarn and bun, agents and tools, the shell, the 54 repositories at default heads, build caches, the frontend dependency install, Playwright Chromium, the MCP servers, PostgreSQL 16, the pinned container images, the slice when the database mode asks for it, and a record of each repository's head in `~/.local/state/somewhere/base-heads` |
 | `provision.sh ticket BRANCH` | The `services` stage of `sw machine create` and `sw machine provision` | Machine settings (`machine.env`, shell startup files, network routing), Git identity, agent configuration and skills, GitLab login, the ticket branch in each repository, Docker enabled with its Compose plugin, Mailpit's container, `sw db migrate` only when MIS moved from its base head or the data is refreshed, and the stack boot unit |
 | `provision.sh repair [BRANCH]` | `sw machine provision <machine> --repair` | The base phase's installs, each of which does nothing when its pin is already installed, then the ticket phase. Use it for a ticket whose base lacks something. It does not move default heads or reload data. |
 
@@ -15,7 +15,7 @@ re-provision a base.
 anything. The provisioning log of the last run, its phase, its current step and its failures are under
 `~/.local/state/somewhere/provision/` in the guest.
 
-The Firecracker provider passes the phase to the CLI as `sw host runtime lifecycle run services --phase
+The Firecracker provider passes the phase to the CLI as `sw-machined host runtime lifecycle run services --phase
 ticket` (or `repair`) and `run base --phase base`. The CLI derives the same phase from the request and
 refuses a disagreement before the stage runs.
 

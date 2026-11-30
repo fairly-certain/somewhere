@@ -12,10 +12,10 @@ requests or native deletion. Installing a new CLI does not upgrade the service.
 ## Review and apply
 
 ```sh
-sw host runtime review-generation-retirement GENERATION_ID --output json
-sw host runtime retire-disk-generation GENERATION_ID \
+sw-machined host runtime review-generation-retirement GENERATION_ID --output json
+sw-machined host runtime retire-disk-generation GENERATION_ID \
   --request-id REQUEST_ID --review-sha256 REVIEW_SHA256 --output json
-sw host runtime generation-retirements --output json
+sw-machined host runtime generation-retirements --output json
 ```
 
 Review reads the retained generation and current native graph without recording
@@ -55,7 +55,7 @@ its original snapshot identities. Its stages are:
 Cancellation uses the retirement receipt's ID and its original administration user:
 
 ```sh
-sw host runtime cancel-generation-retirement RETIREMENT_ID \
+sw-machined host runtime cancel-generation-retirement RETIREMENT_ID \
   --request-id CANCELLATION_REQUEST_ID --output json
 ```
 

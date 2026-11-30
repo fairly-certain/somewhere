@@ -24,7 +24,7 @@ After the marker is installed, the role override is unnecessary:
 
 ```sh
 sw --backend firecracker doctor
-sw host runtime status --output json
+sw-machined host runtime status --output json
 ```
 
 The marker declares this machine's host position. Provider selection remains

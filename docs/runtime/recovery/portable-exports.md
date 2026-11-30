@@ -20,11 +20,11 @@ source machine. Exporting an older checkpoint preserves its original resource
 limits and artifact pins. It does not capture later changes in the live root.
 
 ```sh
-sw host runtime persistent-storage "$machine_id" --output json
-sw host runtime review-checkpoint-export "$checkpoint_id" --output json
-sw host runtime export-checkpoint "$checkpoint_id" \
+sw-machined host runtime persistent-storage "$machine_id" --output json
+sw-machined host runtime review-checkpoint-export "$checkpoint_id" --output json
+sw-machined host runtime export-checkpoint "$checkpoint_id" \
   --request-id "$export_request_id" --output json
-sw host runtime portable-exports --output json
+sw-machined host runtime portable-exports --output json
 ```
 
 Use one stable 32-character lowercase hexadecimal request ID for each export.
@@ -55,9 +55,9 @@ that requested the export. The management service accepts no destination path.
 The CLI receives checked bytes and publishes its own local file.
 
 ```sh
-sw host runtime download-portable-export "$export_id" \
+sw-machined host runtime download-portable-export "$export_id" \
   "$private_directory/machine.sw" --output json
-sw host runtime verify-portable-backup "$private_directory/machine.sw" \
+sw-machined host runtime verify-portable-backup "$private_directory/machine.sw" \
   --sha256 "$retained_archive_sha256" --output json
 ```
 

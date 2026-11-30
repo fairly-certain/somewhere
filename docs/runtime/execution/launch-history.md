@@ -9,7 +9,7 @@ The `paged-launch-history` capability adds bounded delivery without changing the
 registry schema or protocol version. Read the complete history as before:
 
 ```sh
-sw host runtime launches --output json
+sw-machined host runtime launches --output json
 ```
 
 The client collects pages automatically and retains stable ID ordering. Callers
@@ -54,7 +54,7 @@ The `machine-launch-history` capability adds an optional `machine` query
 parameter. It does not change the registry schema or the protocol version.
 
 ```sh
-sw host runtime launches --machine <machine-id> --output json
+sw-machined host runtime launches --machine <machine-id> --output json
 ```
 
 `GET /v1/launches/page?machine=<id>` returns only that machine's records. Pages,

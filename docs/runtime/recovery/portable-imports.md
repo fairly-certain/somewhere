@@ -6,9 +6,9 @@ An import marked `ready` proves retained archive bytes. It does not create a VM
 or approve its embedded host executable.
 
 ```text
-sw host runtime import-portable-backup /private/machine.sw \
+sw-machined host runtime import-portable-backup /private/machine.sw \
   --sha256 INDEPENDENT_ARCHIVE_SHA256 --request-id REQUEST_ID --output json
-sw host runtime portable-imports --output json
+sw-machined host runtime portable-imports --output json
 ```
 
 Use a clean absolute path in a private directory owned by the invoking user.

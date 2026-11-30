@@ -1,17 +1,17 @@
 # Linux bootstrap image
 
-`forge host runtime build-image` builds an Ubuntu 24.04 ext4 filesystem with
+`sw-machined host runtime build-image` builds an Ubuntu 24.04 ext4 filesystem with
 systemd, the Forge companion and the separate vsock control agent. This is an
 artifact producer. It does not install a host runtime, allocate VM storage,
 start a VM or change the selected provider.
 
 ```sh
-forge host runtime build-image \
+sw-machined host runtime build-image \
   --forge ./cli/dist/linux-amd64/forge \
   --agent ./cli/dist/linux-amd64/sw-guestd \
   --guest-user developer --arch amd64 \
   --directory ./private-bootstrap-image
-forge host runtime verify-image ./private-bootstrap-image --output json
+sw-machined host runtime verify-image ./private-bootstrap-image --output json
 ```
 
 Use a native Linux Docker builder for the requested architecture and Python
@@ -86,7 +86,7 @@ inspect exactly the executable bytes it hashed.
 
 The manifest is not a signature or evidence of a trusted publisher. Select
 an approved digest from trusted build or release evidence. Import with
-`forge host runtime import-image DIRECTORY --sha256 DIGEST` to copy and check
+`sw-machined host runtime import-image DIRECTORY --sha256 DIGEST` to copy and check
 the bytes in private runtime storage. See the
 [artifact storage runbook](../../../../../../docs/runtime/artifacts.md).
 Receipt claims alone do not prove filesystem contents or boot behaviour.

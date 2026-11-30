@@ -11,12 +11,12 @@ identity records. Existing bootstrap records and embedded receipts keep their en
 Upgrades retain a standalone backup. Older writers must refuse schema 22.
 
 ```sh
-sw host runtime prepare-base-generation "$capture_id" --request-id "$request_id" --output json
-sw host runtime base-generations --output json
-sw host runtime create-verification-clone "$generation_id" \
+sw-machined host runtime prepare-base-generation "$capture_id" --request-id "$request_id" --output json
+sw-machined host runtime base-generations --output json
+sw-machined host runtime create-verification-clone "$generation_id" \
   --request-id "$clone_request_id" --name fc-base-verification-one \
   --cpus 2 --memory-mib 2048 --disk-gib 14 --output json
-sw host runtime start "$machine_id" --request-id "$boot_request_id" --output json
+sw-machined host runtime start "$machine_id" --request-id "$boot_request_id" --output json
 ```
 
 Select concrete resource limits. Disk capacity must cover the complete captured
@@ -84,7 +84,7 @@ Public guest commands and live readiness reporting wait for the matching
 acknowledgement. Each cold boot records a new acknowledgement of the same stable
 identity. Passive listing never runs guest activation. A lost reply or failed
 publication can be retried with `start` and the original boot request ID; retain
-the guest while inspecting `sw host runtime identity-activations --output json`.
+the guest while inspecting `sw-machined host runtime identity-activations --output json`.
 The receipt must agree with both database ownership keys and launch identity.
 Another registered machine cannot reuse its machine ID or Ed25519 key digest.
 

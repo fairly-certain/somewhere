@@ -6,7 +6,7 @@ and credential synchronisation. Normal backend and provisioning integration
 remain outstanding. These commands do not start or resume a machine.
 
 ```sh
-sw host runtime push-file "$machine_id" ./private-file \
+sw-machined host runtime push-file "$machine_id" ./private-file \
   /home/developer/.config/example/settings --mode 0600
 ```
 
@@ -37,7 +37,7 @@ Directory delivery replaces the complete target tree. It does not merge old
 entries into the new tree:
 
 ```sh
-sw host runtime push-directory "$machine_id" ./provision \
+sw-machined host runtime push-directory "$machine_id" ./provision \
   /home/developer/.cache/somewhere/provision
 ```
 

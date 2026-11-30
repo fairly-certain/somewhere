@@ -5,7 +5,7 @@ Schema 61 adds fixed public build operations for fresh reusable builders. The pu
 After capturing source inputs and preparing the public build plan:
 
 ```sh
-sw host runtime review-base-build PLAN_DIRECTORY \
+sw-machined host runtime review-base-build PLAN_DIRECTORY \
   --inputs INPUTS_DIRECTORY --sha256 APPROVED_BUILD_SHA
 ```
 
@@ -17,14 +17,14 @@ Metadata inspection accepts no host paths and runs no Git commands. It checks th
 
 ## Fresh protected builders
 
-Use `sw host runtime prepare-builder --reusable` with the normal image, kernel, VMM, resource and data-volume arguments. This selects `reusable-application-v1` at fresh allocation. It cannot adopt an existing machine or captured generation. Historical builders retain an empty profile and cannot reserve public work.
+Use `sw-machined host runtime prepare-builder --reusable` with the normal image, kernel, VMM, resource and data-volume arguments. This selects `reusable-application-v1` at fresh allocation. It cannot adopt an existing machine or captured generation. Historical builders retain an empty profile and cannot reserve public work.
 
 The profile excludes unrestricted guest streams and credential delivery from birth. Container services remain masked on every boot. After filesystem initialisation, PostgreSQL can run for the later data-preparation owner. The complete original root and selected layout must remain unchanged. A foreign root or layout cannot retain public-build eligibility.
 
 Prepare the build through fixed, boot-bound guest facts:
 
 ```sh
-sw host runtime prepare-public-base-build INPUTS_DIRECTORY \
+sw-machined host runtime prepare-public-base-build INPUTS_DIRECTORY \
   --machine BUILDER_ID --storage-layout-id LAYOUT_ID \
   --directory PLAN_DIRECTORY --inputs-sha256 APPROVED_INPUTS_SHA \
   --companion CHECKED_LINUX_COMPANION
@@ -33,10 +33,10 @@ sw host runtime prepare-public-base-build INPUTS_DIRECTORY \
 The companion must match the runtime's selected executable. Review the resulting plan, then execute its approved digest:
 
 ```sh
-sw host runtime provision-public-base-build PLAN_DIRECTORY \
+sw-machined host runtime provision-public-base-build PLAN_DIRECTORY \
   --inputs INPUTS_DIRECTORY --sha256 APPROVED_BUILD_SHA \
   --storage-layout-id LAYOUT_ID --request-id STABLE_REQUEST_ID
-sw host runtime public-base-builds --output json
+sw-machined host runtime public-base-builds --output json
 ```
 
 Only one public build can use each fresh builder. Reservation atomically freezes the selected review and complete file plan. Upload endpoints accept only file positions and bytes. The manager derives destinations, hashes, sizes and permissions from that plan. It hashes bounded, anonymous host scratch before contacting the guest. Authentication material must never use this upload path.
@@ -54,7 +54,7 @@ Schema 62 retains the exact producer receipt with the build's execution record. 
 Prepare data inputs from a stored build:
 
 ```sh
-sw host runtime prepare-public-base-data BUILD_ID --directory DATA_PLAN_DIRECTORY
+sw-machined host runtime prepare-public-base-data BUILD_ID --directory DATA_PLAN_DIRECTORY
 ```
 
 This command uses passive runtime records. It checks the canonical public source, exact receipt and execution binding before calling the existing data-plan owner. It does not contact a guest, resolve credentials or access QA. A companion path and a caller-provided success receipt cannot select the operation. Database execution uses the separate [dedicated data owner](public-data-work.md) from schema 63.

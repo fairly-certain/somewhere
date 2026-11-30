@@ -28,4 +28,4 @@ Read the guide matching your task. Return to the [documentation index](../README
 
 ## Preparing a migration from Incus
 
-- [Independent backup copies (`sw machine conversion copy-backup`)](somewhere-conversion-backup-copies.md)
+- [Independent backup copies (`sw-machined machine conversion copy-backup`)](somewhere-conversion-backup-copies.md)

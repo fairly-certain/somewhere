@@ -6,10 +6,10 @@ administration socket. Normal observations and lifecycle errors contain no
 console payload. An older installed service can lack this feature.
 
 ```sh
-sw host runtime status
-sw host runtime launches --output json
-sw host runtime boot-log "$attempt_id"
-sw host runtime boot-log "$attempt_id" --output json
+sw-machined host runtime status
+sw-machined host runtime launches --output json
+sw-machined host runtime boot-log "$attempt_id"
+sw-machined host runtime boot-log "$attempt_id" --output json
 ```
 
 The service must advertise `private-boot-log`. Use the boot attempt ID from

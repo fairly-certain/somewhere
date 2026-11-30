@@ -34,7 +34,7 @@ sw host mirror status      # each mirror's state, default head and last fetch; n
 ```
 
 A refresh in which one repository fails reports that repository as `failed` and continues with
-the others. `sw host runtime prepare-base-inputs --gitlab` and a seed base refresh refresh
+the others. `sw-machined host runtime prepare-base-inputs --gitlab` and a seed base refresh refresh
 the mirrors themselves before they freeze commits, so they never pin from a stale mirror.
 
 ## Serve to guests

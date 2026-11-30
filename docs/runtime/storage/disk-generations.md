@@ -8,8 +8,8 @@ The installed reboot experiment remains on its pinned schema-43 build.
 ## Commands
 
 ```sh
-sw host runtime checkpoint-storage MACHINE_ID --layout LAYOUT_ID --request-id REQUEST_ID
-sw host runtime disk-generations --output json
+sw-machined host runtime checkpoint-storage MACHINE_ID --layout LAYOUT_ID --request-id REQUEST_ID
+sw-machined host runtime disk-generations --output json
 ```
 
 All IDs are the runtime's 32-character hexadecimal identities. Keep the request ID across retries.
@@ -53,7 +53,7 @@ The history read is observational and does not inspect native storage.
 ## Liveness
 
 ```sh
-sw host runtime generation-liveness --output json
+sw-machined host runtime generation-liveness --output json
 ```
 
 The `disk-generation-liveness` capability reads, for every generation, its stage, any retirement,

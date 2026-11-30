@@ -4,7 +4,7 @@ Source schema 66 adds `reusable-image-admission`. A new reusable builder must se
 
 ## Image trust and recipe checks
 
-The operator must build the image through `sw host runtime build-image` and approve the resulting manifest digest during [artifact import](../artifacts.md). That approved digest and the imported, frozen artifact bytes are the trust foundation. Recipe metadata alone does not prove that the producer ran or that arbitrary filesystem contents lack credentials.
+The operator must build the image through `sw-machined host runtime build-image` and approve the resulting manifest digest during [artifact import](../artifacts.md). That approved digest and the imported, frozen artifact bytes are the trust foundation. Recipe metadata alone does not prove that the producer ran or that arbitrary filesystem contents lack credentials.
 
 The image producer and runtime share one closed file catalogue. The producer copies only its listed recipe files into the Docker context. The runtime compares their exact hashes, the rendered Containerfile, the canonical guest service unit and the selected Ubuntu and archive pins. Declared Somewhere, guest-agent and certificate hashes must agree with the manifest. Extra context files, omitted recipes, changed scripts, changed units and other pins refuse reusable admission.
 

@@ -5,10 +5,10 @@ Schema 63 adds a dedicated data operation for fresh reusable builders. It uses t
 Prepare a public build first, then freeze its retained producer receipt:
 
 ```sh
-sw host runtime prepare-public-base-data BUILD_ID --directory DATA_PLAN_DIRECTORY
-sw host runtime provision-public-base-data DATA_PLAN_DIRECTORY \
+sw-machined host runtime prepare-public-base-data BUILD_ID --directory DATA_PLAN_DIRECTORY
+sw-machined host runtime provision-public-base-data DATA_PLAN_DIRECTORY \
   --build-id BUILD_ID --sha256 APPROVED_DATA_SHA --request-id STABLE_REQUEST_ID
-sw host runtime public-base-data --output json
+sw-machined host runtime public-base-data --output json
 ```
 
 The passive preparation command requires the exact completed build bytes. Historical build records without those bytes remain readable but cannot authorise data work. Provisioning accepts a public plan and the retained build identity. It accepts no companion path, guest command, destination, environment or success receipt.
@@ -48,7 +48,7 @@ These checks do not qualify the root worker inside a real VM, the guest-wide dum
 Schema 64 binds reusable application sealing to the runtime's completed public build and data records. Prepare the canonical approval without guest or QA access:
 
 ```sh
-sw host runtime prepare-public-base-seal-inputs DATA_ID --directory SEAL_DIRECTORY
+sw-machined host runtime prepare-public-base-seal-inputs DATA_ID --directory SEAL_DIRECTORY
 ```
 
 Use that directory and its approved digest with the existing application builder preparation operation. The runtime resolves the unique public build for the original machine and the unique data intent for that build. It checks their actor, original root, storage layout and retained execution ancestry. It regenerates the entire canonical sealing document from the stored producer bytes and compares the selected verifier's metadata review. A caller's internally consistent replacement receipt cannot substitute for the acknowledged data result.

@@ -12,12 +12,12 @@ Prepare the root and every [data volume](data-volumes.md), then publish their co
 ordered layout on a disposable stopped machine. An unselected or incomplete allocation excludes boot.
 
 ```sh
-sw host runtime storage-head "$machine_id" --output json
-sw host runtime start "$machine_id" --request-id "$start_request_id"
-sw host runtime suspend "$machine_id" --request-id "$suspend_request_id"
-sw host runtime suspensions --output json
-sw host runtime disk-generations --output json
-sw host runtime resume "$machine_id" --request-id "$resume_request_id"
+sw-machined host runtime storage-head "$machine_id" --output json
+sw-machined host runtime start "$machine_id" --request-id "$start_request_id"
+sw-machined host runtime suspend "$machine_id" --request-id "$suspend_request_id"
+sw-machined host runtime suspensions --output json
+sw-machined host runtime disk-generations --output json
+sw-machined host runtime resume "$machine_id" --request-id "$resume_request_id"
 ```
 
 Each operation needs its own stable request ID. Retry an interrupted request unchanged.

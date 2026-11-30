@@ -3,8 +3,8 @@
 Read machine state without waking or repairing guests:
 
 ```sh
-sw host runtime observations
-sw host runtime observations --output json
+sw-machined host runtime observations
+sw-machined host runtime observations --output json
 ```
 
 The installed management service must advertise `machine-observations`.

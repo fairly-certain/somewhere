@@ -13,10 +13,10 @@ Select that generation explicitly. The operation exports its captured disks, res
 It does not include later writes or replace source snapshot history.
 
 ```sh
-sw host runtime review-storage-export "$disk_generation_id" --output json
-sw host runtime export-storage "$disk_generation_id"   --request-id "$export_request_id" --output json
-sw host runtime portable-exports --output json
-sw host runtime download-portable-export "$export_id"   "$private_directory/machine.sw" --output json
+sw-machined host runtime review-storage-export "$disk_generation_id" --output json
+sw-machined host runtime export-storage "$disk_generation_id"   --request-id "$export_request_id" --output json
+sw-machined host runtime portable-exports --output json
+sw-machined host runtime download-portable-export "$export_id"   "$private_directory/machine.sw" --output json
 ```
 
 Use the same lowercase hexadecimal request ID when retrying an interrupted export.

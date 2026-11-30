@@ -5,8 +5,7 @@ independently of the active CLI. Import requires an approved manifest digest.
 It transfers files through the existing group-protected Unix socket and records
 the result in the service's private registry.
 
-Real KVM boot, application and recovery checks still need implementation. The Linux provider remains Incus
-during this phase of the replacement plan.
+These artifact checks establish provenance and integrity. See the [Firecracker guide](../machines/somewhere-firecracker-backend.md) for machine and recovery qualification.
 
 ## Build and import
 
@@ -17,11 +16,11 @@ private output directories and build evidence. Select the approved manifest
 digests from a trusted build or release record.
 
 ```sh
-sw host runtime import-kernel /path/to/kernel --sha256 "$approved_kernel_sha"
-sw host runtime import-image /path/to/image --sha256 "$approved_image_sha"
-sw host runtime import-vmm /path/to/vmm --sha256 "$approved_vmm_manifest_sha"
-sw host runtime artifacts
-sw host runtime imports
+sw-machined host runtime import-kernel /path/to/kernel --sha256 "$approved_kernel_sha"
+sw-machined host runtime import-image /path/to/image --sha256 "$approved_image_sha"
+sw-machined host runtime import-vmm /path/to/vmm --sha256 "$approved_vmm_manifest_sha"
+sw-machined host runtime artifacts
+sw-machined host runtime imports
 ```
 
 All commands accept `--output json` or `--output yaml`. These import and list commands also
@@ -33,10 +32,10 @@ and recovery history. The receipt reports `offline-verified` and
 `boot_tested: false`. These records describe the last completed verification.
 
 The installed service must advertise `artifact-store` in
-`sw host runtime status`. A client rejects older services before uploading.
+`sw-machined host runtime status`. A client rejects older services before uploading.
 Host executable import also requires `trusted-vmm` and approval from the
 service's own catalog. An operator-selected digest cannot replace that catalog.
-Review a management-service upgrade with `sw host runtime install`, then
+Review a management-service upgrade with `sw-machined host runtime install`, then
 apply it with `--apply` from the selected Somewhere build. The installer pins that
 executable separately from the CLI symlink. Activate new administration-group
 membership through a fresh login session before using the system socket.

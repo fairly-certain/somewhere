@@ -6,10 +6,10 @@ arm64. It also retains the upstream licence, notice and checksum files.
 The current selection is 1.17.0.
 
 ```sh
-sw host runtime prepare-vmm --arch amd64 --directory ./private-vmm
-sw host runtime verify-vmm ./private-vmm --output json
-sw host runtime import-vmm ./private-vmm --sha256 "$approved_vmm_manifest_sha"
-sw host runtime vmm-status
+sw-machined host runtime prepare-vmm --arch amd64 --directory ./private-vmm
+sw-machined host runtime verify-vmm ./private-vmm --output json
+sw-machined host runtime import-vmm ./private-vmm --sha256 "$approved_vmm_manifest_sha"
+sw-machined host runtime vmm-status
 ```
 
 `prepare-vmm` downloads the selected public upstream archive. Use `--archive FILE`

@@ -9,10 +9,10 @@ does not update the installed service. These diagnostic commands require the
 local runtime administration socket.
 
 ```sh
-sw host runtime reserve-builder-seal "$builder_id" --request-id "$request_id" --output json
-sw host runtime builder-seals --output json
-sw host runtime stop "$builder_id" --output json
-sw host runtime abandon-builder-seal "$reservation_id" --output json
+sw-machined host runtime reserve-builder-seal "$builder_id" --request-id "$request_id" --output json
+sw-machined host runtime builder-seals --output json
+sw-machined host runtime stop "$builder_id" --output json
+sw-machined host runtime abandon-builder-seal "$reservation_id" --output json
 ```
 
 The request ID is stable lowercase hexadecimal with 32 characters.
