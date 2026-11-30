@@ -32,4 +32,7 @@ The [development reference](somewhere-development-reference.md) gives short answ
 
 ## Maintaining the docs
 
-Follow [documentation maintenance](contributing/documentation.md).
+This index covers the public product, its current workflows, and its engineering reference.
+Maintainers use the private [Somewhere planning repository](https://github.com/fairly-certain/somewhere-internal)
+for proposals, plans, ideas, and internal verification evidence.
+See [documentation maintenance](contributing/documentation.md) for where to make an edit.

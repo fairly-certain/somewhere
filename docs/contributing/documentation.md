@@ -14,7 +14,7 @@ Keep default agent context short. Put task details behind clear links and delete
 | Install and first successful use | Root `README.md` |
 | Current host procedures and references | Topic guides linked from `docs/README.md` |
 | Public checks and verification procedures | `docs/contributing/gates.md` |
-| Internal proposals, execution records and raw measurements | Private Somewhere documentation repository |
+| Internal proposals, plans, ideas, execution records and raw measurements | Private [Somewhere planning repository](https://github.com/fairly-certain/somewhere-internal) |
 | Superseded procedures, completed plans and obsolete workarounds | Delete them. Git retains prior revisions. |
 
 Give each fact one authoritative home. Summaries give a short answer and a precise link.
