@@ -78,6 +78,20 @@ test("a stop which could destroy a Machine is refused before a lease or stop", a
   expect(api.requests).toEqual([`GET /v1/apps/${APP}/machines/${FIRST}`]);
 });
 
+test("refuses lifecycle on a Machine whose root filesystem resets at startup", async () => {
+  const { api, provider } = fixture();
+  const machine = api.machines.get(FIRST)!;
+  machine.config.rootfs.persist = "never";
+  machine.state = "started";
+  const instance = await provider();
+  const page = await instance.list(read, { names: [FIRST] });
+  expect(page.resources[0]?.actions).toEqual([]);
+  await expect(instance.stop(cx, { resource: FIRST })).rejects.toMatchObject({
+    reason: Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
+  });
+  expect(api.requests.every((request) => request.startsWith("GET "))).toBe(true);
+});
+
 test("a process rebuilt after a lost lifecycle reply reconciles without replaying it", async () => {
   const { api, provider, loseNextReply } = fixture();
   const first = await provider();

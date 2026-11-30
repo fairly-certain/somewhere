@@ -48,6 +48,7 @@ interface FlyMachine {
   config: {
     auto_destroy?: boolean;
     restart?: { policy?: string };
+    rootfs?: { persist?: string };
     schedule?: string;
     services?: unknown[] | null;
     guest?: { memory_mb?: number };
@@ -82,7 +83,9 @@ function machineState(state: string): MachineState {
 }
 
 function eligible(machine: FlyMachine): boolean {
-  return machine.config.auto_destroy !== true && machine.config.restart?.policy === "no" &&
+  const keepDisk = machine.config.rootfs?.persist;
+  return (keepDisk === "restart" || keepDisk === "always") &&
+    machine.config.auto_destroy !== true && machine.config.restart?.policy === "no" &&
     !machine.config.schedule &&
     !machine.config.services?.length;
 }
@@ -188,7 +191,7 @@ class FlyMachines implements ComputeInstance {
       const machines = await Promise.all(ids.map((id) => this.read(id)));
       for (const [index, machine] of machines.entries()) {
         if (!machine || !eligible(machine)) {
-          return { holds: false, detail: `Fly Machine ${ids[index]} is missing or has automatic lifecycle configured` };
+          return { holds: false, detail: `Fly Machine ${ids[index]} is missing or lacks manual lifecycle with a persistent root filesystem` };
         }
       }
       return { holds: true, detail: "Configured Fly Machines are reachable" };
@@ -231,8 +234,8 @@ class FlyMachines implements ComputeInstance {
       throw this.changed(action, id);
     }
     if (!eligible(machine)) {
-      throw new Refusal(Reason.SW_PROVIDER_ACTION_UNSUPPORTED, `Fly Machine ${id} has automatic lifecycle configured`)
-        .withAction(action).withResource(id).withConstraint("non-destructive manual lifecycle");
+      throw new Refusal(Reason.SW_PROVIDER_ACTION_UNSUPPORTED, `Fly Machine ${id} needs manual lifecycle and a persistent root filesystem`)
+        .withAction(action).withResource(id).withConstraint("manual lifecycle with persistent root filesystem");
     }
     admitVerb(action, id, { kind: "listed", state: resource.state });
     const desired = action === "start" ? "started" : "stopped";
@@ -374,7 +377,7 @@ export function createFlyMachinesProvider(base = "https://api.machines.dev") {
       },
     },
     describe: {
-      constraints: { architectures: ["amd64"], isolation: "vm", persistence: "ephemeral", allocation: "enroll" },
+      constraints: { architectures: ["amd64"], isolation: "vm", persistence: "persistent", allocation: "enroll" },
       ready: ["api"],
       economics: true,
       destinations: [{

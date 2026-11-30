@@ -9,7 +9,9 @@ export function mockFly() {
   const machines = new Map(IDS.map((id) => [id, {
     id, name: "same-fly-name", version: VERSION, state: "stopped",
     events: [{ timestamp: 1690000000000 }],
-    config: { auto_destroy: false, restart: { policy: "no" }, guest: { memory_mb: 512 } },
+    config: {
+      auto_destroy: false, restart: { policy: "no" }, rootfs: { persist: "restart" }, guest: { memory_mb: 512 },
+    },
   }]));
   const leases = new Map<string, { nonce: string; version: string; expires_at: number }>();
   const requests: string[] = [];

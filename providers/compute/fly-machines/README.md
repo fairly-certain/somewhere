@@ -8,9 +8,10 @@ remain distinct.
 ## Set up an instance
 
 Use an existing dedicated Fly app. Select Machines that use `restart.policy = "no"`,
-have auto-destroy disabled, and have no scheduled starts or services. Keep Fly
-deployments, other automation and operators from updating or transitioning
-these Machines while Somewhere manages them. Use a long-running image process
+have auto-destroy disabled, and have no scheduled starts or services. Require
+`rootfs.persist` to be `restart` or `always` so a stop and wake preserve the
+root filesystem. Keep Fly deployments, other automation and operators from
+updating or transitioning these Machines while Somewhere manages them. Use a long-running image process
 so Fly's observed state can settle after each transition.
 
 Record each Machine's ID and current version from
@@ -25,14 +26,16 @@ bun install --frozen-lockfile
 sw provider install providers/compute/fly-machines --instance fly-demo
 ```
 
-In the instance configuration, replace these example values with the existing
-app, IDs and versions. Up to 16 Machines can be enrolled.
+Fill in the registered instance with the existing app, IDs and versions. The
+installer uses this list format for a fresh configuration. Up to 16 Machines
+can be enrolled.
 
 ```toml
-[instances.fly-demo]
+[[instances]]
+id = "fly-demo"
 kind = "fly-machines"
 
-[instances.fly-demo.config]
+[instances.configuration]
 app = "my-dedicated-app"
 machines = [
   { id = "1857156b526dd8", version = "01HEPA330HZ37A78TK080NAK1M" },
@@ -59,7 +62,6 @@ use `sw machine wake fly-demo/1857156b526dd8` or
 - The provider covers inventory, start and stop. Machine creation and deletion,
   guest exec, workspace access, previews, snapshots and provisioning are
   outside this bundle's scope. Fly bills for Machines and attached storage.
-  Treat the root filesystem as ephemeral.
 - Leave allocation capacity unset. The placement planner can consider an instance
   without checking its enrol-only constraint.
 
