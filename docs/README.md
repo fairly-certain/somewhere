@@ -21,7 +21,7 @@ Start with the [quickstart](../README.md#quickstart) to install Somewhere and ru
 | Configure a remote provider or share a preview | [Remote providers](machines/remote-providers.md) |
 | Refresh a base or troubleshoot provisioning | [Base refresh](machines/base-refresh.md), [provisioning](machines/provisioning.md) |
 | Inspect Firecracker storage, networking, or recovery | [Linux runtime reference](runtime/README.md) |
-| Set up or operate the work VPN | [Work VPN](vpn/work-vpn-gateway.md) |
+| Set up or operate the work VPN | [Work VPN](vpn/README.md) |
 
 ## Build and contribute
 

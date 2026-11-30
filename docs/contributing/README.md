@@ -12,8 +12,7 @@ work. This applies to work in this repository and in ticket VMs. Do not push unl
 
 ## Verification
 
-[Gates](gates.md) lists every gate and check, what each costs, how to configure it and how to
-make it cheaper. [Where each behaviour is proven](test-ownership.md) names the one owner of each
+[Gates](gates.md) describes the verification targets, how to configure them, and when to run them. [Where each behaviour is proven](test-ownership.md) names the one owner of each
 kind of behaviour; read it before you write or delete a test. [Releases](releases.md) covers canary,
 channel promotion, signing, and fleet rollout workflows.
 

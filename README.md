@@ -79,6 +79,8 @@ Somewhere bundles Agent Skills generated from `swd`'s Describe View: `sw-workspa
 
 The [documentation index](docs/README.md) covers the CLI, machine setup, and agent workflows. The [architecture index](docs/architecture/README.md) covers the kernel, client interfaces, and SDKs. Maintainers work on proposals, plans, and ideas in the private [Somewhere planning repository](https://github.com/fairly-certain/somewhere-internal).
 
+See the [contribution terms](CONTRIBUTING.md), [security policy](SECURITY.md), and [trademark guidance](TRADEMARKS.md).
+
 ## Repository development
 
 The root Rust workspace holds the daemon (`daemon/swd`), kernel (`core/`), compute and network providers (`providers/`), domain families (`families/`), client core (`clients/core`), and static musl guest daemon (`guest/sw-guestd`). Go modules live in `clients/cli`, `runtime`, and `tools`.

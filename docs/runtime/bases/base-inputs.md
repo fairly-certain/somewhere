@@ -1,5 +1,7 @@
 # Controlled repository inputs for a Firecracker base
 
+See the [input-set format](../../../runtime/internal/baseinputs/README.md) for the on-disk contract.
+
 Capture freezes default-branch commits from GitLab or a complete local
 repository catalog and packs them with Somewhere's embedded provisioning files. It copies no
 working tree, ignored file, Git hook or local authentication configuration.

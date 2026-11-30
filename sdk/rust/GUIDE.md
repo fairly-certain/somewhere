@@ -220,3 +220,5 @@ not declare what it needs. The run passes when no part failed or was skipped.
 
 `sw_sdk::factory::<Acme>()` is the kind's factory, which runs in your own tests with no
 process.
+
+The repository also includes a provider evaluation task in [`eval/prompt.md`](eval/prompt.md) and its [local test-cloud API](../../tools/cmd/sw-testcloud/API.md).

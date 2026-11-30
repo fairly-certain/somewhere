@@ -1,18 +1,18 @@
-# Forge agent evaluation suite
+# Somewhere agent evaluation suite
 
-This directory holds Forge's agent evaluations: the task packs, the fixture they run on, the
+This directory holds Somewhere's agent evaluations: the task packs, the fixture they run on, the
 graders, the harness adapters, the suites and the committed baseline scorecards. It extends
 `sw-eval` (`tools/cmd/sw-eval`, `tools/internal/eval`) and does not replace it.
 
 The suite answers one question at four costs: does a change make agents faster, cheaper or
-more correct on Forge machines?
+more correct on Somewhere machines?
 
 ## The four tiers
 
 | Tier | What runs | Model | Cost | Time | When |
 | --- | --- | --- | ---: | ---: | --- |
-| **0: micro-bench** | `scripts/tier0-workspace-bench.sh`: timed contract probes of the workspace verbs on one machine | none | $0 | ~7 s | Every change to the workspace family, the guest daemon or `forge fs` |
-| **1: scripted** | `forge-eval run --all --mode scripted`: each task's own scripted agent against a scratch `forged-harness` | none | $0 | ~25 s | Every change to capabilities, Views, the MCP export or skills |
+| **0: micro-bench** | `scripts/tier0-workspace-bench.sh`: timed contract probes of the workspace verbs on one machine | none | $0 | ~7 s | Every change to the workspace family, the guest daemon or `sw fs` |
+| **1: scripted** | `sw-eval run --all --mode scripted`: each task's own scripted agent against a scratch `swd-harness` | none | $0 | ~25 s | Every change to capabilities, Views, the MCP export or skills |
 | **2: live sandbox** | `scripts/run-task.sh`: a real model codes, audits or triages a task pack on one machine | one | ~$1–3 per task | 5–20 min per task | Before a workspace release, or after a change to the agent surface |
 | **3: matrix** | Tier 2 across providers × models × surfaces, three trials per cell | several | ≤ $15 | hours | Release cuts only, with the owner's permission |
 
@@ -50,6 +50,8 @@ evals/
     lib/                         prepare-task.sh, grade-task.sh and grade.mjs (shared graders)
   results/                       local output (ignored by Git)
 ```
+
+See the [harness adapters](harnesses/README.md), [TypeScript desk fixture](fixtures/ts-desk-app/README.md), and [two-branch fixture](fixtures/gwr-two-branch/README.md).
 
 ## Run it
 
@@ -89,8 +91,8 @@ prompt, transcript, answer, metrics and grade under `evals/results/runs/`.
 
 ## Compare
 
-`forge-eval compare` reads two JSONL scorecards. Both kinds of row work: the metric lines
-`forge-eval scorecard` appends, and the live rows Tier 0, 2 and 3 write. It aggregates the
+`sw-eval compare` reads two JSONL scorecards. Both kinds of row work: the metric lines
+`sw-eval scorecard` appends, and the live rows Tier 0, 2 and 3 write. It aggregates the
 trials of each `(task, environment, model)` group (median, minimum, maximum and pass rate) and
 prints the candidate's deltas for `pass_rate`, `wall_ms`, `tool_exec_ms`, `verify_wall_ms`,
 `items`, `spill_count`, `tool_errors` and `estimated_usd`.
@@ -108,7 +110,7 @@ model's own generation was over 92% of wall time, so they vary more than the sur
 `--round` (or `--baseline-round` and `--candidate-round`) picks rows by round, so one file can
 hold a history of rounds.
 
-To score stored Tier 1 runs again under a changed oracle, use `forge-eval rescore --state
+To score stored Tier 1 runs again under a changed oracle, use `sw-eval rescore --state
 <dir>`; `compare` then compares the new scorecard with the old one.
 
 ## Scorecard rows
@@ -126,8 +128,8 @@ A live row is one trial:
 ```
 
 `workspace` is `eval.WorkspaceMetrics` (`cli/internal/eval/workspace.go`). The same struct is
-optional on `forge-eval`'s `record.json` and on a model hook's `hook-report.json`, so a Tier 1
-model run can report it as well; `forge-eval scorecard` then adds `eval.workspace.*` means.
+optional on `sw-eval`'s `record.json` and on a model hook's `hook-report.json`, so a Tier 1
+model run can report it as well; `sw-eval scorecard` then adds `eval.workspace.*` means.
 Every member is optional, and nothing is estimated from bytes: a harness reports what it can
 see.
 
@@ -146,7 +148,7 @@ see.
      there for a new kind of check.
 2. Check it both ways before committing it:
    - the unsolved tree must fail: `run-task.sh --task <dir> --adapter none` (add `--machine` to
-     also prove the round trip through `forge fs`);
+     also prove the round trip through `sw fs`);
    - a solved tree must pass: prepare it with `scripts/lib/prepare-task.sh <dir> <tmp>`, solve
      it by hand and run `grade.sh --work <tmp>`. Do not commit the solution.
 3. Add it to the suites that should run it.
@@ -158,7 +160,7 @@ is the same on every machine.
 
 **Cost.** Tiers 0 and 1 are free. Tier 2 and 3 tasks each carry `max_usd`, and each suite has
 a `budget.max_usd`; the release matrix stops starting cells at $15. Before creating non-local
-compute, read `forge provider list` or `forge placement plan` and prefer `local_free` over
+compute, read `sw provider list` or `sw placement plan` and prefer `local_free` over
 `included_pool` over `payg`. Respect `quota_exhausted` and `SW_BUDGET_EXCEEDED`.
 `run-suite.sh` checks for leaked cloud sandboxes; after any Tier 3 run, confirm `0` with
 `sw provider list --refresh` and stop strays with `sw fleet sleep` and
