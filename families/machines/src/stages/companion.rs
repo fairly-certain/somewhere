@@ -65,11 +65,12 @@ fn active_companion(home: &Path, guest_arch: &str) -> Result<CompanionLookup, St
     let Ok(target) = std::fs::canonicalize(&active) else {
         return Ok(CompanionLookup::NotVersioned);
     };
-    let versions_root = home.join(".local/share/somewhere/versions");
-    let Ok(resolved_root) = std::fs::canonicalize(&versions_root) else {
-        return Ok(CompanionLookup::NotVersioned);
-    };
-    let Ok(relative) = target.strip_prefix(&resolved_root) else {
+    let install_root = home.join(".local/share/somewhere");
+    let Some((resolved_root, relative)) = ["releases", "versions"].into_iter().find_map(|layout| {
+        let root = std::fs::canonicalize(install_root.join(layout)).ok()?;
+        let relative = target.strip_prefix(&root).ok()?;
+        Some((root, relative))
+    }) else {
         return Ok(CompanionLookup::NotVersioned);
     };
     let parts: Vec<&str> = relative
@@ -197,4 +198,71 @@ pub(crate) async fn run_companion(
         ran: true,
         result,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    const RELEASE: &str = "dev-20261130T230609Z-4c9e89a-f6d41d4b1fe8";
+
+    fn write_executable(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"fixture").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn activate(home: &Path, layout: &str) -> PathBuf {
+        let release = home
+            .join(".local/share/somewhere")
+            .join(layout)
+            .join(RELEASE);
+        let cli = release.join(host_platform()).join("somewhere");
+        write_executable(&cli);
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        symlink(cli, bin.join("somewhere")).unwrap();
+        release
+    }
+
+    #[test]
+    fn resolves_the_active_release_and_legacy_version_for_the_guest_architecture() {
+        let (guest_arch, guest_platform) = if host_platform() == "linux-arm64" {
+            ("amd64", "linux-amd64")
+        } else {
+            ("arm64", "linux-arm64")
+        };
+        for (layout, name) in [("releases", "somewhere"), ("versions", "somewhere-guest")] {
+            let home = tempfile::tempdir().unwrap();
+            let release = activate(home.path(), layout);
+            let expected = release
+                .canonicalize()
+                .unwrap()
+                .join(guest_platform)
+                .join(name);
+            write_executable(&expected);
+
+            let companion = active_companion(home.path(), guest_arch).unwrap();
+            assert!(matches!(companion, CompanionLookup::Found { path, version }
+                if path == expected && version == RELEASE));
+        }
+    }
+
+    #[test]
+    fn rejects_a_symlink_in_place_of_the_managed_guest_executable() {
+        let home = tempfile::tempdir().unwrap();
+        let release = activate(home.path(), "releases");
+        let unmanaged = home.path().join("unmanaged");
+        write_executable(&unmanaged);
+        let guest = release.join("linux-arm64");
+        std::fs::create_dir_all(&guest).unwrap();
+        symlink(unmanaged, guest.join("somewhere-guest")).unwrap();
+
+        let result = active_companion(home.path(), "arm64");
+        assert!(
+            matches!(result, Err(message) if message.contains("managed executable regular file"))
+        );
+    }
 }
