@@ -4,6 +4,12 @@ Commit completed, verified work in small, focused commits throughout the task. A
 own finished changes before handing the task back. Stage only your changes and preserve unrelated
 work. This applies to work in this repository and in ticket VMs. Do not push unless requested.
 
+## Maintenance guides
+
+- [Documentation](documentation.md) covers guide ownership and guest delivery.
+- [Host sweep](host-sweep.md) covers installed tools and caches. Use the [environment drift audit](env-drift-audit.md) for inconsistencies in the repository and the [toolchain audit](toolchain-drift-audit.md) for version and support checks.
+- [GitHub Actions runners](github-actions-runner.md) covers self-hosted CI maintenance.
+
 ## Verification
 
 [Gates](gates.md) lists every gate and check, what each costs, how to configure it and how to

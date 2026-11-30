@@ -4,7 +4,7 @@
 
 Every environment is coordinated by **`swd`**, a single local Rust daemon built around six kernel nouns (`Operation`, `Intent`, `Generation`, `Lease`, `Decision`, `View`), durable SQLite WAL state, reactive Views, and typed capabilities shared across the Pure UI CLI (`somewhere` / `sw`), stdio MCP server (`somewhere mcp serve`), Web dashboard, and Desktop client. Compute providers supply local and remote machines (Apple container on Apple silicon, Firecracker on Linux, Docker, and external cloud sandboxes over `@somewhere/provider-sdk`); domain families and optional external Bundle Protocol 2 packs supply project workflows without baking organisation-specific assumptions into the platform.
 
-Read the [documentation index](docs/README.md) for task guides, the [development reference](docs/somewhere-development-reference.md) for recurring commands, [clients/cli/README.md](clients/cli/README.md) for CLI architecture, and [evals/README.md](evals/README.md) for the agent evaluation suite. Agents start with [AGENTS.md](AGENTS.md).
+Find your workflow in the [documentation index](docs/README.md). Agents working in this repository start with [AGENTS.md](AGENTS.md).
 
 ## Quickstart
 
@@ -75,20 +75,9 @@ Coding agents connect over MCP (`somewhere mcp serve --profile coding`) or the C
 
 Somewhere bundles Agent Skills generated from `swd`'s Describe View: `sw-workspace`, `sw-machines`, `sw-claims`, `sw-work`, `sw-compute`, `sw-vpn`, `sw-accounts`, `sw-daemon`, and `sw-agent`. Run `sw skills list` to inspect them. Guest guidance ships inside the CLI (`clients/cli/pkg/assets/provision/guest/guest-AGENTS.md`) and is synced into running guests with `sw machine sync-docs <machine>`.
 
-## Choose a guide
+## Documentation
 
-| Task | Guide |
-| --- | --- |
-| Full documentation index | [Documentation index](docs/README.md) |
-| Short answers & check tiers | [Development reference](docs/somewhere-development-reference.md) |
-| Providers, base disks, and machine access | [Apple container](docs/machines/apple-container.md), [Linux host](docs/machines/linux-host.md), [Firecracker](docs/machines/somewhere-firecracker-backend.md), [Remote providers](docs/machines/remote-providers.md) |
-| Execution, guest files, and scripts | [CLI overview](docs/cli/README.md), [exec & `sw fs`](docs/cli/exec.md), [run](docs/cli/run.md), [open](docs/cli/open.md), [config](docs/cli/config.md) |
-| Fleet, dashboard, and operations | [Dashboard](docs/cli/dashboard.md), [host operations](docs/machines/operations.md) |
-| Work VPN and local email capture | [VPN gateway](docs/vpn/work-vpn-gateway.md), [Mailpit](docs/development/mailpit.md) |
-| Repository architecture and checks | [CLI architecture](clients/cli/README.md), [contributing](docs/contributing/README.md), [gates](docs/contributing/gates.md) |
-| Agent evaluation suite | [Eval suite](evals/README.md) |
-| Core architecture | [Kernel](docs/proposals/forge/core-platform/kernel.md) |
-| Clients and shared API | [Client core](clients/core/README.md), [contract](contract/README.md) |
+The [documentation index](docs/README.md) covers the CLI, machine setup, and agent workflows. The [architecture index](docs/architecture/README.md) covers the kernel, client interfaces, and SDKs. Maintainers work on proposals, plans, and ideas in the private [Somewhere planning repository](https://github.com/fairly-certain/somewhere-internal).
 
 ## Repository development
 

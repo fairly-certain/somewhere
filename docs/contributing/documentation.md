@@ -13,6 +13,7 @@ Keep default agent context short. Put task details behind clear links and delete
 | Host procedures that span several capabilities | `docs/machines`, `docs/contributing`, `docs/vpn`, `docs/runtime`, and `docs/agents` |
 | Install and first successful use | Root `README.md` |
 | Current host procedures and references | Topic guides linked from `docs/README.md` |
+| Public architecture, interfaces and design decisions | [Architecture and interfaces](../architecture/README.md) |
 | Public checks and verification procedures | `docs/contributing/gates.md` |
 | Internal proposals, plans, ideas, execution records and raw measurements | Private [Somewhere planning repository](https://github.com/fairly-certain/somewhere-internal) |
 | Superseded procedures, completed plans and obsolete workarounds | Delete them. Git retains prior revisions. |

@@ -17,6 +17,8 @@ Read the guide matching your task. Return to the [documentation index](../README
 - [Writing a provider kind in TypeScript (`@somewhere/provider-sdk`)](../../sdk/ts/provider-sdk/GUIDE.md)
 - [Writing a provider kind in Rust (`sw-sdk`)](../../sdk/rust/GUIDE.md)
 
+- [Develop Somewhere on remote sandboxes](dogfooding.md)
+
 ## Bases, caches and guest provisioning
 
 - [Guest provisioning phases, pins, slice cache and images](provisioning.md)
@@ -24,6 +26,6 @@ Read the guide matching your task. Return to the [documentation index](../README
 - [Host Git mirrors](git-mirror.md)
 - [Host artefact cache](artifact-cache.md)
 
-## Legacy migration archive
+## Preparing a migration from Incus
 
-- [Independent backup copies (`sw-machined machine conversion copy-backup`)](somewhere-conversion-backup-copies.md)
+- [Independent backup copies (`sw machine conversion copy-backup`)](somewhere-conversion-backup-copies.md)

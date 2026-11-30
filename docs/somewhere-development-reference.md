@@ -8,7 +8,7 @@ The [documentation index](README.md) covers other topics.
 Check `sw version`, `sw doctor`, `sw provider list` and `sw machine list` for binary, role, provider, locality and targets.
 Use a provider-qualified machine (`kind/name` or `instance/name`) when names overlap. Run application work inside the guest with `sw exec` or inspect/edit guest files with `sw fs read|write|patch|ls` and `sw machine cp`.
 Reconcile declarative TypeScript blueprints (`somewhere.env.ts`, `blueprints/*.env.ts`) with `sw env diff|up|down`.
-See [execution and guest files](cli/exec.md), [remote providers](machines/remote-providers.md) and [provider setup](README.md#current-workflows).
+See [execution and guest files](cli/exec.md), [remote providers](machines/remote-providers.md) and [provider setup](machines/README.md#compute-providers-and-sdks).
 
 ## Configuration and host updates
 
@@ -27,7 +27,7 @@ Follow [host operations](machines/operations.md) for provider prerequisites and 
 
 Audit repository state first. Refreshes prepare future machines. Existing machine disks and local data remain independent.
 Linux imported bases support [code-only refresh, freshness and rollback](machines/base-refresh.md).
-Use the selected [provider workflow](README.md#current-workflows).
+Use the selected [provider workflow](machines/README.md#compute-providers-and-sdks).
 
 ## AWS sessions
 
