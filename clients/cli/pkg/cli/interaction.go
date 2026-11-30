@@ -155,40 +155,66 @@ func (c daemonClient) followAnswering(ctx context.Context, id, authority string,
 // followAnsweringEntries is followAnswering that also calls entry, when set, with each
 // journal entry as it arrives, as follow does.
 func (c daemonClient) followAnsweringEntries(ctx context.Context, id, authority string, entry func(kind string, data json.RawMessage) error, ask func(op contract.Operation, attempt string, interaction *contract.Interaction) error) (contract.Operation, error) {
-	handled := map[string]bool{}
+	return c.followAnsweringScope(ctx, id, authority, entry, ask, false)
+}
+
+// followAnsweringPlan also surfaces pending asks on the plan's descendants. The parent's
+// journal only streams entries for the parent itself.
+func (c daemonClient) followAnsweringPlan(ctx context.Context, id, authority string, entry func(kind string, data json.RawMessage) error, ask func(op contract.Operation, attempt string, interaction *contract.Interaction) error) (contract.Operation, error) {
+	return c.followAnsweringScope(ctx, id, authority, entry, ask, true)
+}
+
+type waitingAttempt struct {
+	operation string
+	key       string
+}
+
+func (c daemonClient) followAnsweringScope(ctx context.Context, id, authority string, entry func(kind string, data json.RawMessage) error, ask func(op contract.Operation, attempt string, interaction *contract.Interaction) error, includeChildren bool) (contract.Operation, error) {
+	handled := map[waitingAttempt]bool{}
+	after := ""
 	for {
-		var (
-			attempt     string
-			interaction *contract.Interaction
-		)
-		settled, err := c.follow(ctx, id, authority, func(kind string, data json.RawMessage) error {
+		awaiting := waitingAttempt{operation: id}
+		var interaction *contract.Interaction
+		readEntry := func(kind string, data json.RawMessage) error {
 			if entry != nil {
 				if err := entry(kind, data); err != nil {
 					return err
 				}
 			}
-			var w waitEntry
-			if key, ok := w.read(data); ok && !handled[key] {
-				attempt, interaction = key, w.Interaction
+			var wait waitEntry
+			if key, ok := wait.read(data); ok && !handled[waitingAttempt{id, key}] {
+				awaiting.key, interaction = key, wait.Interaction
 				return errAsked
 			}
 			return nil
-		})
+		}
+		var settled contract.Operation
+		var err error
+		if includeChildren {
+			var child decisionRow
+			settled, child, err = c.followWithChildAsk(ctx, id, authority, &after, handled, readEntry)
+			if child.Operation != "" {
+				awaiting = waitingAttempt{child.Operation, child.AnswerKey}
+				interaction = child.Interaction
+			}
+		} else {
+			settled, err = c.followFrom(ctx, id, authority, &after, readEntry)
+		}
 		if !errors.Is(err, errAsked) {
 			return settled, err
 		}
-		handled[attempt] = true
-		op, err := c.operation(ctx, id)
+		handled[awaiting] = true
+		op, err := c.operation(ctx, awaiting.operation)
 		if err != nil {
 			return contract.Operation{}, err
 		}
-		if terminal(op.State) {
+		if op.ID == id && terminal(op.State) {
 			return op, nil
 		}
 		if op.State != contract.OperationStateWaiting {
 			continue
 		}
-		if err := ask(op, attempt, interaction); err != nil {
+		if err := ask(op, awaiting.key, interaction); err != nil {
 			return op, err
 		}
 	}

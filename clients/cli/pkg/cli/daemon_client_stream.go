@@ -137,11 +137,16 @@ type sseFrame struct {
 // restarted, and another one answering is reconciliation_required.
 func (c daemonClient) follow(ctx context.Context, id, authority string, entry func(kind string, data json.RawMessage) error) (contract.Operation, error) {
 	after := ""
+	return c.followFrom(ctx, id, authority, &after, entry)
+}
+
+// followFrom keeps the last delivered cursor when a caller suspends the stream to answer an ask.
+func (c daemonClient) followFrom(ctx context.Context, id, authority string, after *string, entry func(kind string, data json.RawMessage) error) (contract.Operation, error) {
 	lost := time.Time{}
 	for {
-		cursor, err := c.stream(ctx, id, after, entry)
+		cursor, err := c.stream(ctx, id, *after, entry)
 		if cursor != "" {
-			after = cursor
+			*after = cursor
 		}
 		if err == nil {
 			lost = time.Time{}
