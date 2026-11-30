@@ -186,13 +186,18 @@ func inspectPreparedLocalDataUsing(ctx context.Context, plan SealingPlan, homeDi
 	if err := repositories(); err != nil {
 		return "", err
 	}
-	sealingDataVerifierMu.RLock()
-	verifyData := sealingDataVerifier
-	sealingDataVerifierMu.RUnlock()
-	if verifyData == nil {
-		return "", ErrDataPackUnavailable
+	var version string
+	if plan.Data.Plan.Build.Plan.Spec.Pack != nil {
+		version, err = verifyPackData(ctx, plan, cfg, homeDirectory, guestUser, metadata, lease)
+	} else {
+		sealingDataVerifierMu.RLock()
+		verifyData := sealingDataVerifier
+		sealingDataVerifierMu.RUnlock()
+		if verifyData == nil {
+			return "", ErrDataPackUnavailable
+		}
+		version, err = verifyData(ctx, plan, homeDirectory, guestUser, lease)
 	}
-	version, err := verifyData(ctx, plan, homeDirectory, guestUser, lease)
 	if err != nil {
 		return "", fmt.Errorf("current local data differs from the completed sealing receipt: %w", err)
 	}

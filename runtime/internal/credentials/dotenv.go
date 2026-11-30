@@ -3,6 +3,7 @@ package credentials
 
 import (
 	"bufio"
+	"io"
 	"os"
 	"strings"
 )
@@ -13,7 +14,11 @@ func mergeDotenv(values map[string]string, path string) {
 		return
 	}
 	defer func() { _ = file.Close() }()
-	scanner := bufio.NewScanner(file)
+	_ = mergeDotenvValues(values, file)
+}
+
+func mergeDotenvValues(values map[string]string, input io.Reader) error {
+	scanner := bufio.NewScanner(input)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
@@ -32,4 +37,5 @@ func mergeDotenv(values map[string]string, path string) {
 		}
 		values[name] = value
 	}
+	return scanner.Err()
 }

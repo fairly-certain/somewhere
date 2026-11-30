@@ -36,6 +36,7 @@ type Settings struct {
 	Companion       string                        `json:"companion"`
 	CompanionSHA256 string                        `json:"companion_sha256"`
 	CredentialFile  string                        `json:"credential_file"`
+	Provision       *baseinputs.ProvisionSource   `json:"provision,omitempty"`
 	// InputDelivery is the source capture's delivery: empty for the host
 	// mirror, or bundles, chosen explicitly when the mirror service is down.
 	InputDelivery baseinputs.Delivery `json:"input_delivery,omitempty"`

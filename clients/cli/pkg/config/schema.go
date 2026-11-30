@@ -132,14 +132,16 @@ type Firecracker struct {
 // FirecrackerBase selects explicit imported bootstrap artifacts and complete
 // storage for a new public application base. Empty digests require host setup.
 type FirecrackerBase struct {
-	FreshnessExpiry string `yaml:"freshness_expiry" json:"freshness_expiry"`
-	ImageSHA256     string `yaml:"image_sha256" json:"image_sha256"`
-	KernelSHA256    string `yaml:"kernel_sha256" json:"kernel_sha256"`
-	VMMSHA256       string `yaml:"vmm_sha256" json:"vmm_sha256"`
-	RootGiB         int    `yaml:"root_gib" json:"root_gib"`
-	DatabaseGiB     int    `yaml:"database_gib" json:"database_gib"`
-	ContainersGiB   int    `yaml:"containers_gib" json:"containers_gib"`
-	Companion       string `yaml:"companion" json:"companion"`
+	FreshnessExpiry  string `yaml:"freshness_expiry" json:"freshness_expiry"`
+	ImageSHA256      string `yaml:"image_sha256" json:"image_sha256"`
+	KernelSHA256     string `yaml:"kernel_sha256" json:"kernel_sha256"`
+	VMMSHA256        string `yaml:"vmm_sha256" json:"vmm_sha256"`
+	RootGiB          int    `yaml:"root_gib" json:"root_gib"`
+	DatabaseGiB      int    `yaml:"database_gib" json:"database_gib"`
+	ContainersGiB    int    `yaml:"containers_gib" json:"containers_gib"`
+	Companion        string `yaml:"companion" json:"companion"`
+	ProvisionArchive string `yaml:"provision_archive,omitempty" json:"provision_archive,omitempty"`
+	CredentialFile   string `yaml:"credential_file,omitempty" json:"credential_file,omitempty"`
 }
 
 func (b FirecrackerBase) FreshnessDuration() (time.Duration, error) {

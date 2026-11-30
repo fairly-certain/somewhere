@@ -11,7 +11,7 @@ func TestProvisionBundleContainsCanonicalEntrypoints(t *testing.T) {
 	for path, marker := range map[string][]byte{
 		"provision/guest/provision.sh":       []byte("step_guides"),
 		"provision/guest/zshrc.vm":           []byte("STACK_DIR"),
-		"provision/guest/guest-AGENTS.md":    []byte("disposable Linux machine"),
+		"provision/guest/guest-AGENTS.md":    []byte("Somewhere development machine"),
 		"provision/guest/sw-guestd.service":  []byte("ExecStart=/usr/local/libexec/sw-guestd"),
 		"provision/guest/sw-offload-hook.sh": []byte("compute-brief"),
 	} {

@@ -35,6 +35,8 @@ func environmentCases() []environmentCase {
 		n("SOMEWHERE_FIRECRACKER_BASE_DATABASE_GIB", "24", func(c Config) int { return c.Firecracker.Base.DatabaseGiB }),
 		n("SOMEWHERE_FIRECRACKER_BASE_CONTAINERS_GIB", "32", func(c Config) int { return c.Firecracker.Base.ContainersGiB }),
 		s("SOMEWHERE_FIRECRACKER_BASE_COMPANION", "/tmp/checked-forge", func(c Config) string { return c.Firecracker.Base.Companion }),
+		s("SOMEWHERE_FIRECRACKER_BASE_PROVISION_ARCHIVE", "/tmp/provision.tar", func(c Config) string { return c.Firecracker.Base.ProvisionArchive }),
+		s("SOMEWHERE_FIRECRACKER_BASE_CREDENTIAL_FILE", "/tmp/base-credentials.env", func(c Config) string { return c.Firecracker.Base.CredentialFile }),
 		s("SOMEWHERE_AWS_PROFILE", "qa-test", func(c Config) string { return c.AWS.Profile }),
 		s("SOMEWHERE_AWS_REGION", "eu-west-2", func(c Config) string { return c.AWS.Region }),
 		s("SOMEWHERE_UPDATES_CHANNEL", "beta", func(c Config) string { return c.Updates.Channel }),

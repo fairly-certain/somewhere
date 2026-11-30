@@ -2,10 +2,11 @@ package machined
 
 import (
 	"context"
-	"github.com/fairly-certain/somewhere/runtime/internal/temporaryaccess"
 	"io"
 
+	"github.com/fairly-certain/somewhere/runtime/internal/baseinputs"
 	"github.com/fairly-certain/somewhere/runtime/internal/basework"
+	"github.com/fairly-certain/somewhere/runtime/internal/temporaryaccess"
 )
 
 func (n nativeLauncher) ReviewPublicBuild(ctx context.Context, inputs basework.Inputs, retained string) (basework.Review, error) {
@@ -14,7 +15,14 @@ func (n nativeLauncher) ReviewPublicBuild(ctx context.Context, inputs basework.I
 		return basework.Review{}, err
 	}
 	defer func() { _ = v.file.Close() }()
-	return v.inspectBuildWork(ctx, inputs)
+	review, err := v.inspectBuildWork(ctx, inputs)
+	if err != nil {
+		return basework.Review{}, err
+	}
+	if err := baseinputs.CheckBuildProvisionPin(inputs); err != nil {
+		return basework.Review{}, err
+	}
+	return review, nil
 }
 
 func (n nativeLauncher) OpenPublicBuildCompanion(ctx context.Context, retained string) (io.ReadCloser, int64, error) {

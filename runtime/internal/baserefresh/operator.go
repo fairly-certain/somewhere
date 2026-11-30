@@ -68,7 +68,7 @@ func (o *operator) request(stage string) string { return requestID(o.intent.ID, 
 
 func (o *operator) source(ctx context.Context) error {
 	delivery, mirror := o.intent.Settings.delivery()
-	checked, err := baseinputs.CaptureGitLab(ctx, gitmirror.DefaultStore(o.home, o.intent.Settings.GitLabURL), o.directory("inputs"), delivery, mirror)
+	checked, err := baseinputs.CaptureGitLabWithProvision(ctx, gitmirror.DefaultStore(o.home, o.intent.Settings.GitLabURL), o.directory("inputs"), delivery, mirror, o.intent.Settings.Provision)
 	if err != nil {
 		return err
 	}

@@ -80,6 +80,9 @@ func ProvisionPublicData(ctx context.Context, boot string, leaseFD int, input io
 		return basework.Refused(fmt.Sprintf("published data plan digest %s differs from the approved %s", approved[:12], prepared.SHA256[:12]))
 	}
 	inputs := filepath.Join(home, ".cache", "somewhere", "base-builds", review.BuildSHA256, "inputs")
+	if prepared.Plan.Build.Plan.Spec.Pack != nil {
+		return provisionPackData(ctx, inputs, home, prepared, boot, input, output, lease)
+	}
 	return provisionData(ctx, inputs, directory, approved, boot, input, output, lease)
 }
 

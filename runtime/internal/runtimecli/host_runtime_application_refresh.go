@@ -49,6 +49,9 @@ func applicationBaseRefreshService(cfg config.Config, home string, progress io.W
 		settings.Retained = &baserefresh.RetainedSettings{GenerationID: generation, ExplicitConfig: explicit}
 		settings.Retained.GuestDocument = string(cfg.Guest().Document())
 		settings.CredentialFile = ""
+	} else if base.ProvisionArchive != "" {
+		settings.Provision = &baseinputs.ProvisionSource{Path: base.ProvisionArchive}
+		settings.CredentialFile = base.CredentialFile
 	}
 	return baserefresh.New(home, settings, progress)
 }

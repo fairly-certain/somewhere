@@ -74,13 +74,14 @@ func ParseDelivery(value string) (Delivery, error) {
 // Plan freezes the inputs. Its digest, through the manifest, is a function of
 // the pinned commits, the provisioning recipe's digest and the delivery.
 type Plan struct {
-	Schema             int        `json:"schema" yaml:"schema"`
-	GitLabBaseURL      string     `json:"gitlab_base_url" yaml:"gitlab_base_url"`
-	RepositoryManifest string     `json:"repository_manifest" yaml:"repository_manifest"`
-	ProvisionSHA256    string     `json:"provision_sha256" yaml:"provision_sha256"`
-	Delivery           Delivery   `json:"delivery,omitempty" yaml:"delivery,omitempty"`
-	MirrorURL          string     `json:"mirror_url,omitempty" yaml:"mirror_url,omitempty"`
-	Repositories       []Revision `json:"repositories" yaml:"repositories"`
+	Schema             int            `json:"schema" yaml:"schema"`
+	GitLabBaseURL      string         `json:"gitlab_base_url" yaml:"gitlab_base_url"`
+	RepositoryManifest string         `json:"repository_manifest" yaml:"repository_manifest"`
+	ProvisionSHA256    string         `json:"provision_sha256" yaml:"provision_sha256"`
+	Delivery           Delivery       `json:"delivery,omitempty" yaml:"delivery,omitempty"`
+	MirrorURL          string         `json:"mirror_url,omitempty" yaml:"mirror_url,omitempty"`
+	Repositories       []Revision     `json:"repositories" yaml:"repositories"`
+	Pack               *ProvisionPack `json:"pack,omitempty" yaml:"pack,omitempty"`
 }
 
 // Delivered is the plan's delivery; a schema 1 plan carries bundles.
@@ -184,6 +185,9 @@ func validatePlan(plan Plan) ([]repository.Entry, error) {
 	if plan.Schema != 1 && plan.Schema != 2 || ValidateGitLabSource(plan.GitLabBaseURL) != nil || !digestPattern.MatchString(plan.ProvisionSHA256) {
 		return nil, errors.New("invalid application input plan")
 	}
+	if plan.Pack != nil && (plan.Schema != 2 || !plan.Pack.valid() || plan.Pack.ArchiveSHA256 != plan.ProvisionSHA256) {
+		return nil, errors.New("invalid external provisioning pack in application input plan")
+	}
 	switch {
 	case plan.Schema == 1 && plan.Delivery == "" && plan.MirrorURL == "":
 	case plan.Schema == 2 && plan.Delivery == DeliverBundles && plan.MirrorURL == "":
@@ -194,32 +198,18 @@ func validatePlan(plan Plan) ([]repository.Entry, error) {
 	default:
 		return nil, errors.New("the input plan must name one delivery: mirror with its URL, or bundles")
 	}
-	catalog, err := repository.ParseManifest([]byte(plan.RepositoryManifest))
+	catalog, err := parseRepositoryCatalog([]byte(plan.RepositoryManifest))
 	if err != nil {
 		return nil, err
 	}
 	entries := catalog.Entries()
-	if len(entries) == 0 || len(entries) != len(plan.Repositories) || len(entries) > 256 {
+	if len(entries) != len(plan.Repositories) {
 		return nil, errors.New("input plan does not cover its repository catalog")
 	}
 	for i, entry := range entries {
-		first, _, _ := strings.Cut(entry.Path, "/")
 		revision := plan.Repositories[i]
-		if !repositoryPathPattern.MatchString(entry.GitLabPath) || strings.Contains(entry.Path, "\\") {
-			return nil, errors.New("invalid repository path")
-		}
-		for _, segment := range strings.Split(entry.Path, "/") {
-			if strings.HasPrefix(segment, ".") {
-				return nil, errors.New("repository destination contains a reserved component")
-			}
-		}
-		if !slices.Contains([]string{"backends", "frontends", "infrastructure"}, first) || entry.Path != revision.Path || !branchPattern.MatchString(revision.Branch) || strings.Contains(revision.Branch, "..") || strings.HasSuffix(revision.Branch, "/") || !commitPattern.MatchString(revision.Commit) {
+		if entry.Path != revision.Path || !branchPattern.MatchString(revision.Branch) || strings.Contains(revision.Branch, "..") || strings.HasSuffix(revision.Branch, "/") || !commitPattern.MatchString(revision.Commit) {
 			return nil, errors.New("invalid repository revision or destination")
-		}
-		for j := 0; j < i; j++ {
-			if strings.HasPrefix(entry.Path, entries[j].Path+"/") || strings.HasPrefix(entries[j].Path, entry.Path+"/") {
-				return nil, errors.New("repository destinations overlap")
-			}
 		}
 	}
 	return entries, nil
@@ -453,14 +443,45 @@ func loadRepositoryCatalog() ([]byte, repository.Manifest, error) {
 	if err != nil {
 		return nil, repository.Manifest{}, err
 	}
-	catalog, err := repository.ParseManifest(data)
+	catalog, err := parseRepositoryCatalog(data)
 	if err != nil {
 		return nil, repository.Manifest{}, err
 	}
-	if len(catalog.Entries()) == 0 {
-		return nil, repository.Manifest{}, errors.New("the base refresh runtime has no application repository catalog")
-	}
 	return data, catalog, nil
+}
+
+func parseRepositoryCatalog(data []byte) (repository.Manifest, error) {
+	catalog, err := repository.ParseManifest(data)
+	if err != nil {
+		return repository.Manifest{}, err
+	}
+	if catalog.Len() == 0 {
+		return repository.Manifest{}, errors.New("the base refresh runtime has no application repository catalog")
+	}
+	if catalog.Len() > 256 {
+		return repository.Manifest{}, errors.New("application repository catalog exceeds 256 entries")
+	}
+	entries := catalog.Entries()
+	for i, entry := range entries {
+		first, _, _ := strings.Cut(entry.Path, "/")
+		if !repositoryPathPattern.MatchString(entry.GitLabPath) || strings.Contains(entry.Path, "\\") {
+			return repository.Manifest{}, errors.New("invalid repository path")
+		}
+		for _, segment := range strings.Split(entry.Path, "/") {
+			if strings.HasPrefix(segment, ".") {
+				return repository.Manifest{}, errors.New("repository destination contains a reserved component")
+			}
+		}
+		if !slices.Contains([]string{"backends", "frontends", "infrastructure"}, first) {
+			return repository.Manifest{}, errors.New("invalid repository revision or destination")
+		}
+		for _, previous := range entries[:i] {
+			if strings.HasPrefix(entry.Path, previous.Path+"/") || strings.HasPrefix(previous.Path, entry.Path+"/") {
+				return repository.Manifest{}, errors.New("repository destinations overlap")
+			}
+		}
+	}
+	return catalog, nil
 }
 
 func provisionArchive() ([]byte, error) {
@@ -513,43 +534,84 @@ func checkProvision(root *os.Root, plan Plan) error {
 		return err
 	}
 	defer func() { _ = file.Close() }()
-	reader := tar.NewReader(file)
+	catalog, guest, err := inspectProvision(file, plan.Pack != nil)
+	if err != nil {
+		return err
+	}
+	if string(catalog) != plan.RepositoryManifest {
+		return errors.New("provisioning repository catalog differs from input plan")
+	}
+	if plan.Pack != nil && guest != plan.Pack.GuestSHA256 {
+		return errors.New("workload guest helper differs from input plan")
+	}
+	return nil
+}
+
+func inspectProvision(input io.Reader, external bool) ([]byte, string, error) {
+	reader := tar.NewReader(input)
 	seen := map[string]bool{}
 	var total int64
-	catalog := false
+	var catalog []byte
+	var guest string
 	for {
 		header, err := reader.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return err
+			return nil, "", err
 		}
 		name := header.Name
 		first, _, _ := strings.Cut(name, "/")
-		if header.Typeflag != tar.TypeReg || header.Format != tar.FormatGNU || header.Uid != 0 || header.Gid != 0 || header.Uname != "" || header.Gname != "" || !slices.Contains([]string{"guest", "docs"}, first) || path.Clean(name) != name || strings.Contains(name, "\\") || seen[name] || len(seen) > 4096 || header.Size < 0 || header.Size > 16<<20 || header.Linkname != "" || len(header.PAXRecords) != 0 || header.Mode != 0o644 && header.Mode != 0o755 {
-			return errors.New("unsafe provisioning archive member")
+		if header.Typeflag != tar.TypeReg || header.Format != tar.FormatGNU || header.Uid != 0 || header.Gid != 0 || header.Uname != "" || header.Gname != "" || !slices.Contains([]string{"guest", "docs"}, first) || !fs.ValidPath(name) || path.Clean(name) != name || strings.Contains(name, "\\") || seen[name] || len(seen) > 4096 || header.Size < 0 || header.Size > 16<<20 || header.Linkname != "" || len(header.PAXRecords) != 0 || header.Mode != 0o644 && header.Mode != 0o755 {
+			return nil, "", errors.New("unsafe provisioning archive member")
 		}
 		seen[name] = true
 		total += header.Size
-		if total > 64<<20 {
-			return errors.New("provisioning archive exceeds its limit")
+		if total > provisionArchiveLimit {
+			return nil, "", errors.New("provisioning archive exceeds its limit")
 		}
 		if name == "guest/repos.txt" {
+			if header.Size > 512<<10 {
+				return nil, "", errors.New("provisioning repository catalog exceeds its byte limit")
+			}
+			catalog, err = io.ReadAll(reader)
+			if err != nil {
+				return nil, "", err
+			}
+		}
+		if external && name == guestProgramName {
+			if header.Mode != 0o755 {
+				return nil, "", errors.New("workload guest helper must have mode 0755")
+			}
 			data, err := io.ReadAll(reader)
 			if err != nil {
-				return err
+				return nil, "", err
 			}
-			if string(data) != plan.RepositoryManifest {
-				return errors.New("provisioning repository catalog differs from input plan")
+			if err := checkGuestProgram(data); err != nil {
+				return nil, "", err
 			}
-			catalog = true
+			guest = sum(data)
+		}
+		if external && name == "guest/toolchains.json" {
+			pins, err := assets.ProvisionBundle.ReadFile("provision/guest/toolchains.json")
+			if err != nil {
+				return nil, "", err
+			}
+			data, err := io.ReadAll(reader)
+			if err != nil {
+				return nil, "", err
+			}
+			if !bytes.Equal(data, pins) {
+				return nil, "", errors.New("external provisioning toolchain pins differ from the runtime's version checks")
+			}
 		}
 	}
-	if !catalog || !seen["guest/provision.sh"] {
-		return errors.New("provisioning inputs are incomplete")
+	if !seen["guest/repos.txt"] || !seen["guest/provision.sh"] ||
+		(external && (guest == "" || !seen["guest/toolchains.json"])) {
+		return nil, "", errors.New("provisioning inputs are incomplete")
 	}
-	return nil
+	return catalog, guest, nil
 }
 
 func checkCaptureNames(root *os.Root) error {

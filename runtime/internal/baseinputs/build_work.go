@@ -153,6 +153,9 @@ func InspectBuildWork(inputs basework.Inputs, verifierSHA256 string) (basework.R
 	if _, err := validatePlan(plan); err != nil {
 		return result, err
 	}
+	if !sameProvisionPack(plan.Pack, build.Plan.Spec.Pack) {
+		return result, errors.New("build plan selects a different provisioning pack than its captured source")
+	}
 	if len(manifest.Files) != plan.bundles()+2 {
 		return result, errors.Join(basework.ErrWork, fmt.Errorf("the manifest lists %d files for a plan, a provisioning recipe and %d bundles", len(manifest.Files), plan.bundles()))
 	}
@@ -176,4 +179,20 @@ func InspectBuildWork(inputs basework.Inputs, verifierSHA256 string) (basework.R
 		result.TotalBytes += file.Bytes
 	}
 	return result, result.Validate()
+}
+
+// CheckBuildProvisionPin is called by the native runtime when it reserves a new
+// public build, after verifying the approval with its selected executable.
+// Guest and retained receipt checks never depend on the host's approval files.
+func CheckBuildProvisionPin(inputs basework.Inputs) error {
+	var metadata buildWorkMetadata
+	var plan BuildPlan
+	if inputs.Validate() != nil || decode(inputs.Payload, &metadata) != nil ||
+		decode(metadata.BuildPlan, &plan) != nil {
+		return basework.ErrWork
+	}
+	if plan.Spec.Pack == nil {
+		return nil
+	}
+	return CheckProvisionPin(*plan.Spec.Pack)
 }

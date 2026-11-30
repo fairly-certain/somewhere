@@ -93,6 +93,8 @@ firecracker:
     database_gib: 40
     containers_gib: 40
     companion: ""
+    provision_archive: ""
+    credential_file: ""
 
 apple:
   image: "local/somewhere-dev-base:2026-10-15"

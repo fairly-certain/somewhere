@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/fairly-certain/somewhere/runtime/internal/gitmirror"
+	"github.com/fairly-certain/somewhere/runtime/internal/repository"
 )
 
 // Capture freezes the tracked default commits before exporting any repository.
@@ -22,7 +23,7 @@ func Capture(ctx context.Context, sourceRoot, directory, base string) (Checked, 
 	if !filepath.IsAbs(sourceRoot) || filepath.Clean(sourceRoot) != sourceRoot {
 		return Checked{}, errors.New("capture source must be a clean absolute path")
 	}
-	return capture(ctx, sourceRoot, nil, directory, base, DeliverBundles, "")
+	return capture(ctx, sourceRoot, nil, directory, base, DeliverBundles, "", nil)
 }
 
 // CaptureGitLab refreshes the host's Git mirrors from GitLab and freezes every
@@ -33,10 +34,15 @@ func Capture(ctx context.Context, sourceRoot, directory, base string) (Checked, 
 // inputs. Retry retains the original plan, delivery included; an unavailable
 // pinned commit never selects a newer revision.
 func CaptureGitLab(ctx context.Context, mirrors gitmirror.Store, directory string, delivery Delivery, mirrorURL string) (Checked, error) {
-	return capture(ctx, "", &mirrors, directory, mirrors.Base, delivery, mirrorURL)
+	return CaptureGitLabWithProvision(ctx, mirrors, directory, delivery, mirrorURL, nil)
 }
 
-func capture(ctx context.Context, sourceRoot string, mirrors *gitmirror.Store, directory, base string, delivery Delivery, mirrorURL string) (Checked, error) {
+// CaptureGitLabWithProvision selects the original preflight identity on retries.
+func CaptureGitLabWithProvision(ctx context.Context, mirrors gitmirror.Store, directory string, delivery Delivery, mirrorURL string, source *ProvisionSource) (Checked, error) {
+	return capture(ctx, "", &mirrors, directory, mirrors.Base, delivery, mirrorURL, source)
+}
+
+func capture(ctx context.Context, sourceRoot string, mirrors *gitmirror.Store, directory, base string, delivery Delivery, mirrorURL string, source *ProvisionSource) (Checked, error) {
 	if err := ordinaryUser(); err != nil {
 		return Checked{}, err
 	}
@@ -60,9 +66,16 @@ func capture(ctx context.Context, sourceRoot string, mirrors *gitmirror.Store, d
 		return Checked{}, fmt.Errorf("unknown input delivery %q", delivery)
 	}
 	// A retained plan keeps its delivery; changing it needs a new capture.
-	sameDelivery := func(plan Plan) error {
+	var pack *ProvisionPack
+	if source != nil {
+		pack = &source.Pack
+	}
+	sameSource := func(plan Plan) error {
 		if plan.Delivered() != delivery || plan.MirrorURL != mirrorURL {
 			return fmt.Errorf("the retained input plan delivers by %s; capture into a new directory to deliver by %s", plan.Delivered(), delivery)
+		}
+		if !sameProvisionPack(plan.Pack, pack) {
+			return errors.New("retained input plan names a different provisioning pack")
 		}
 		return nil
 	}
@@ -100,7 +113,7 @@ func capture(ctx context.Context, sourceRoot string, mirrors *gitmirror.Store, d
 			return Checked{}, errors.New("completed input set has another GitLab source")
 		}
 		if err == nil {
-			err = sameDelivery(checked.Plan)
+			err = sameSource(checked.Plan)
 		}
 		return checked, err
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -110,9 +123,13 @@ func capture(ctx context.Context, sourceRoot string, mirrors *gitmirror.Store, d
 		return Checked{}, err
 	}
 	var plan Plan
+	var provision []byte
 	data, err := readSmall(root, planName)
 	if errors.Is(err, os.ErrNotExist) {
-		catalogBytes, catalog, parseErr := loadRepositoryCatalog()
+		var catalogBytes []byte
+		var catalog repository.Manifest
+		var parseErr error
+		provision, catalogBytes, catalog, parseErr = captureRecipe(source)
 		if parseErr != nil {
 			return Checked{}, parseErr
 		}
@@ -120,11 +137,7 @@ func capture(ctx context.Context, sourceRoot string, mirrors *gitmirror.Store, d
 		if resolveErr != nil {
 			return Checked{}, resolveErr
 		}
-		provision, packErr := provisionArchive()
-		if packErr != nil {
-			return Checked{}, packErr
-		}
-		plan = Plan{Schema: 2, GitLabBaseURL: base, RepositoryManifest: string(catalogBytes), ProvisionSHA256: sum(provision), Delivery: delivery, MirrorURL: mirrorURL, Repositories: revisions}
+		plan = Plan{Schema: 2, GitLabBaseURL: base, RepositoryManifest: string(catalogBytes), ProvisionSHA256: sum(provision), Delivery: delivery, MirrorURL: mirrorURL, Repositories: revisions, Pack: pack}
 		if _, err := validatePlan(plan); err != nil {
 			return Checked{}, err
 		}
@@ -143,19 +156,26 @@ func capture(ctx context.Context, sourceRoot string, mirrors *gitmirror.Store, d
 	if plan.GitLabBaseURL != base {
 		return Checked{}, errors.New("pending input set has another GitLab source")
 	}
-	if err := sameDelivery(plan); err != nil {
+	if err := sameSource(plan); err != nil {
 		return Checked{}, err
 	}
 	if err := clearPending(root, provisionName); err != nil {
 		return Checked{}, err
 	}
 	if file, err := hashFile(ctx, root, provisionName); errors.Is(err, os.ErrNotExist) {
-		provision, err := provisionArchive()
-		if err != nil {
-			return Checked{}, err
+		if provision == nil {
+			var readErr error
+			if source != nil {
+				provision, readErr = source.read()
+			} else {
+				provision, readErr = provisionArchive()
+			}
+			if readErr != nil {
+				return Checked{}, readErr
+			}
 		}
 		if sum(provision) != plan.ProvisionSHA256 {
-			return Checked{}, errors.New("pending input plan requires its original Forge provisioning bundle")
+			return Checked{}, errors.New("pending input plan requires its original provisioning bundle")
 		}
 		if err := publishFile(root, provisionName, bytes.NewReader(provision)); err != nil {
 			return Checked{}, err

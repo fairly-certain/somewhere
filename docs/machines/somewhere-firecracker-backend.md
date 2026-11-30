@@ -205,6 +205,23 @@ empty. An imported code-only refresh uses the Linux Somewhere CLI as its
 guest companion.
 A private checked copy is retained with each operation.
 
+For an external workload, export its provisioning archive with the pack's own
+tool and set `firecracker.base.provision_archive` to the absolute archive path.
+The host administrator reviews the archive and approves its exact SHA-256 with
+an empty root-owned mode-0644 file at
+`/etc/somewhere/base-packs/<sha256>`. Keep the approval directory root-owned
+and writable only by root. The archive carries the repository catalog, the
+guest provisioning recipe and the Linux workload helper. Capture retains their
+digests across retries. The management service checks the approval before
+admitting the build. The guest runs the approved database helper under its
+ordinary account and uses the same helper to verify the local slice at sealing
+and clone inspection.
+
+Set `firecracker.base.credential_file` to the absolute path of a dedicated
+operator-owned regular file with mode 0600. Store `SOMEWHERE_DB_PASSWORD` there.
+The runtime opens it after the protected guest proves its identity. The
+shared credential files used for ticket guests are separate.
+
 Run the runtime preview to check the required configuration and artifacts before
 starting the refresh.
 

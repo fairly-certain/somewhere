@@ -94,6 +94,12 @@ func provisionBuild(ctx context.Context, inputs, directory, approved string, pro
 	if err := checkBuildRecipe(checked); err != nil {
 		return BuildResult{}, nil, err
 	}
+	if !sameProvisionPack(checked.Plan.Pack, plan.Spec.Pack) {
+		return BuildResult{}, nil, errors.New("approved build selects another base provisioning pack")
+	}
+	if plan.Spec.Pack != nil && workLease == nil {
+		return BuildResult{}, nil, errors.New("external base provisioning requires reviewed public build work")
+	}
 	if err := CheckMirrorHost(checked.Plan, plan.Spec.Target.HostAlias); err != nil {
 		return BuildResult{}, nil, err
 	}
@@ -256,6 +262,7 @@ func buildEnvironment(cfg config.Config, home, username, inputs, companion strin
 		"HOME": home, "USER": username, "LOGNAME": username, "SHELL": "/bin/bash", "LANG": "C.UTF-8", "PATH": filepath.Join(home, ".local", "bin") + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 		"SOMEWHERE_ROLE": "guest", "SOMEWHERE_BACKEND": "firecracker", "SOMEWHERE_GUEST_USER": username, "SOMEWHERE_HOST_HOME": "", "SOMEWHERE_MAC_HOME": "", "SOMEWHERE_HOST_APPS": "", "SOMEWHERE_CACHE_ROOT": "", "SOMEWHERE_NO_CREDENTIALS": "1", "SOMEWHERE_DB_SETUP_MODE": "defer", "SOMEWHERE_BASE_CONTAINER_IMAGES": buildContainerImages,
 		"SOMEWHERE_BASE_INPUTS_DIRECTORY": inputs, "SOMEWHERE_BASE_INPUTS_SHA256": plan.InputsSHA256, "SOMEWHERE_BASE_INPUTS_COMPANION": companion, "SOMEWHERE_URL_HOST": plan.Spec.Target.URLHost, "SOMEWHERE_HOST_ALIAS": plan.Spec.Target.HostAlias,
+		"SOMEWHERE_BASE_PROVISION_DIRECTORY": filepath.Join(home, "stack", materializedMetadata, "provision", "guest"),
 	} {
 		env[key] = value
 	}

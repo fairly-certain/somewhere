@@ -46,6 +46,7 @@ type BuildRequest struct {
 	CompanionSHA256 string            `json:"companion_sha256" yaml:"companion_sha256"`
 	GuestSettings   map[string]string `json:"guest_settings" yaml:"guest_settings"`
 	Network         *BuildNetwork     `json:"network,omitempty" yaml:"network,omitempty"`
+	Pack            *ProvisionPack    `json:"pack,omitempty" yaml:"pack,omitempty"`
 }
 
 // BuildNetwork freezes the route to private packages. The proxy always binds
@@ -88,6 +89,7 @@ func PrepareBuild(ctx context.Context, inputs, approved, directory string, reque
 	if err := checkBuildRecipe(checked); err != nil {
 		return PreparedBuild{}, err
 	}
+	plan.Spec.Pack = checked.Plan.Pack
 	if err := CheckMirrorHost(checked.Plan, request.Target.HostAlias); err != nil {
 		return PreparedBuild{}, err
 	}
@@ -152,6 +154,9 @@ func buildConfiguration(plan BuildPlan) (config.Config, error) {
 	if plan.Schema != 1 || !digestPattern.MatchString(plan.InputsSHA256) || !digestPattern.MatchString(plan.Spec.CompanionSHA256) || !slices.Contains([]string{"linux-amd64", "linux-arm64"}, plan.Spec.Platform) || !resourcePattern.MatchString(target.MachineID) || !resourcePattern.MatchString(target.RootID) || !resourcePattern.MatchString(target.GuestMachineID) || target.KernelRelease == "" || strings.ContainsAny(target.KernelRelease, "/\\ \t\r\n\x00") || guidErr != nil || guid == 0 || !guestUserPattern.MatchString(target.GuestUser) || !urlHostPattern.MatchString(target.URLHost) || strings.Contains(target.URLHost, "..") || strings.HasSuffix(target.URLHost, ".") || addressErr != nil || !address.Is4() || !address.IsGlobalUnicast() {
 		return config.Config{}, errors.New("invalid base build target, inputs or companion identity")
 	}
+	if plan.Spec.Pack != nil && !plan.Spec.Pack.valid() {
+		return config.Config{}, errors.New("invalid provisioning pack in base build plan")
+	}
 	env := map[string]string{}
 	var keys []string
 	for _, field := range config.Fields() {
@@ -190,6 +195,13 @@ func buildConfiguration(plan BuildPlan) (config.Config, error) {
 }
 
 func checkBuildRecipe(checked Checked) error {
+	if pack := checked.Plan.Pack; pack != nil {
+		if !pack.valid() || checked.Plan.ProvisionSHA256 != pack.ArchiveSHA256 ||
+			len(checked.Files) < 2 || checked.Files[1] != (File{Name: provisionName, SHA256: pack.ArchiveSHA256, Bytes: pack.ArchiveBytes}) {
+			return errors.New("base build requires the exact provisioning pack archive")
+		}
+		return nil
+	}
 	data, err := provisionArchive()
 	if err != nil {
 		return err

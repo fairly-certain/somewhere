@@ -104,6 +104,9 @@ func (o *operator) data(ctx context.Context) error {
 				return "", err
 			}
 		}
+		if plan.Build.Plan.Spec.Pack != nil {
+			return credentials.LoadPrivateDatabasePassword(o.intent.Settings.CredentialFile)
+		}
 		if _, err := (credentials.SecretsService{HomeDir: o.home}).Sync(); err != nil {
 			return "", err
 		}

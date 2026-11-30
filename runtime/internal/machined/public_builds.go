@@ -14,6 +14,9 @@ import (
 
 const ReusableBuilderProfile = basework.BuilderProfile
 const publicBuildCapability = "public-base-builds"
+
+// ExternalBasePackCapability advertises native admission for pinned workload archives.
+const ExternalBasePackCapability = "external-base-packs"
 const publicBuildColumns = "id,builder_id,machine_id,layout_id,actor_uid,request_id,inputs_sha256,stage,record"
 
 var ErrPublicBuild = errors.New("public base work requires its fresh protected builder, exact approved inputs and checked acknowledgements")

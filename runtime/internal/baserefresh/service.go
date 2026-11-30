@@ -16,6 +16,7 @@ import (
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/updater"
 	"github.com/fairly-certain/somewhere/runtime/internal/baseinputs"
+	"github.com/fairly-certain/somewhere/runtime/internal/credentials"
 	"github.com/fairly-certain/somewhere/runtime/internal/machined"
 	"github.com/fairly-certain/somewhere/runtime/internal/runtimeimage"
 )
@@ -142,14 +143,31 @@ func newIntent(ctx context.Context, settings Settings, gate machined.BaseVerific
 	if err := settings.validate(); err != nil {
 		return intent{}, err
 	}
-	if err := baseinputs.CheckRepositoryCatalog(); err != nil {
-		return intent{}, err
+	if settings.Provision == nil {
+		if err := baseinputs.CheckRepositoryCatalog(); err != nil {
+			return intent{}, err
+		}
+	} else {
+		source, err := baseinputs.LoadProvisionSource(settings.Provision.Path)
+		if err != nil {
+			return intent{}, err
+		}
+		if err := baseinputs.CheckProvisionPin(source.Pack); err != nil {
+			return intent{}, err
+		}
+		if err := credentials.CheckPrivateDatabaseFile(settings.CredentialFile); err != nil {
+			return intent{}, fmt.Errorf("firecracker.base.credential_file: %w", err)
+		}
+		settings.Provision = &source
 	}
 	client := machined.NewClient(settings.Socket)
 	defer client.Close()
 	status, err := client.Status(ctx)
 	if err != nil {
 		return intent{}, err
+	}
+	if settings.Provision != nil && !slices.Contains(status.Capabilities, machined.ExternalBasePackCapability) {
+		return intent{}, errors.New("install a runtime with external base pack support before reserving a builder")
 	}
 	for _, required := range []string{"application-base-publication", "complete-base-verification", "public-base-builds", "public-base-data", "reusable-image-admission"} {
 		if !slices.Contains(status.Capabilities, required) {

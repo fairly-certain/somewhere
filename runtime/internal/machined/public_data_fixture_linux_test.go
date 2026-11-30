@@ -12,9 +12,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/assets"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
 	"github.com/fairly-certain/somewhere/runtime/internal/baseinputs"
 	"github.com/fairly-certain/somewhere/runtime/internal/basework"
@@ -39,8 +41,20 @@ func (h *publicDataHostDouble) OpenControl(ctx context.Context, a LaunchAttempt)
 	return client, nil
 }
 
+var publicDataCatalog sync.Mutex
+
 func publicDataFixture(t *testing.T) (*Registry, BuilderStorage, *publicDataHostDouble, PublicBuild, baseinputs.PreparedData, string) {
 	t.Helper()
+	// This fixture exercises legacy embedded recipe verification at capture
+	// and during later data reviews. Keep its temporary catalogue for this
+	// test only, serialising the fixtures which use the shared embed hook.
+	publicDataCatalog.Lock()
+	catalogBefore := assets.RepositoryManifest
+	assets.RepositoryManifest = []byte("backends/api fixture/api api\n")
+	t.Cleanup(func() {
+		assets.RepositoryManifest = catalogBefore
+		publicDataCatalog.Unlock()
+	})
 	r, b, h, _, directory := publicBuildFixture(t, ReusableBuilderProfile)
 	workspace := t.TempDir()
 	source, seed := filepath.Join(workspace, "sources"), filepath.Join(workspace, "seed")
@@ -70,6 +84,9 @@ func publicDataFixture(t *testing.T) (*Registry, BuilderStorage, *publicDataHost
 	const base = "ssh://git@git.example.test:2222"
 	for _, entry := range catalog.Entries() {
 		destination := filepath.Join(source, entry.Path)
+		if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
+			t.Fatal(err)
+		}
 		git(workspace, "clone", "--bare", "--no-hardlinks", seed, destination)
 		git(destination, "remote", "set-url", "origin", base+"/"+entry.GitLabPath+".git")
 	}

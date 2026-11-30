@@ -114,6 +114,8 @@ credential values remain in private AWS files.
 | `firecracker.base.database_gib` | integer | `40` | `SOMEWHERE_FIRECRACKER_BASE_DATABASE_GIB` | host | next invocation | Independent PostgreSQL volume capacity in GiB for application bases. |
 | `firecracker.base.containers_gib` | integer | `40` | `SOMEWHERE_FIRECRACKER_BASE_CONTAINERS_GIB` | host | next invocation | Independent container volume capacity in GiB for application bases. |
 | `firecracker.base.companion` | string | `` | `SOMEWHERE_FIRECRACKER_BASE_COMPANION` | host | next invocation | Checked Linux companion for new application base work; empty uses this host executable. |
+| `firecracker.base.provision_archive` | string | `` | `SOMEWHERE_FIRECRACKER_BASE_PROVISION_ARCHIVE` | host | next invocation | Absolute path to an external application provisioning archive approved by the host administrator. |
+| `firecracker.base.credential_file` | string | `` | `SOMEWHERE_FIRECRACKER_BASE_CREDENTIAL_FILE` | host | next invocation | Absolute path to a private database credential file used only for external application base refresh. |
 | `apple.image` | string | `local/somewhere-dev-base:2026-10-15` | none | host | next invocation | OCI image Apple container machines boot from, with a version tag or digest, never latest. |
 | `apple.cpus` | integer | `6` | none | host | next invocation | CPU count for new Apple container machines. |
 | `fleet.local_name` | string | `` | `SOMEWHERE_FLEET_LOCAL_NAME` | host | next start of the long-running command | Label of this host in sw fleet and dashboard output; empty means the short hostname. |
