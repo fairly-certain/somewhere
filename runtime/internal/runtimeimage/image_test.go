@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/updater"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/version"
 )
 
@@ -21,12 +22,31 @@ import (
 // runs e2fsck and extracts its embedded executables from an actual filesystem.
 func TestVerifyArtifactDirectory(t *testing.T) {
 	binaries := buildCommands(t)
+	for _, name := range []string{"somewhere", "sw-machined"} {
+		t.Run("bootstrap receiver "+name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), name)
+			write(t, path, binaries[name])
+			err := updater.VerifyBootstrapReceiver(path, "linux-amd64")
+			if name == "sw-machined" && err != nil {
+				t.Fatal(err)
+			}
+			if name == "somewhere" && (err == nil || !strings.Contains(err.Error(), "build-image --forge requires the Linux sw-machined binary")) {
+				t.Fatalf("new image accepted the split interactive CLI: %v", err)
+			}
+		})
+	}
 	for _, scenario := range []struct {
 		name string
 		edit func(*testing.T, string, *Manifest)
 		want string
 	}{
 		{name: "intact"},
+		{name: "standalone runtime receiver", edit: func(t *testing.T, dir string, m *Manifest) {
+			t.Helper()
+			write(t, filepath.Join(dir, "somewhere"), binaries["sw-machined"])
+			m.Files["somewhere"] = record("somewhere", binaries["sw-machined"])
+			m.Inputs.Context["somewhere"] = m.Files["somewhere"].SHA256
+		}},
 		{name: "tampered bytes", edit: func(t *testing.T, dir string, _ *Manifest) {
 			t.Helper()
 			write(t, filepath.Join(dir, "packages.txt"), []byte("altered\n"))
@@ -122,24 +142,29 @@ func TestVerifyArtifactDirectory(t *testing.T) {
 func buildCommands(t *testing.T) map[string][]byte {
 	t.Helper()
 	directory := t.TempDir()
-	write(t, filepath.Join(directory, "go.mod"), []byte("module github.com/fairly-certain/somewhere/clients/cli\n\ngo 1.26\n"))
+	const module = "github.com/fairly-certain/somewhere"
+	write(t, filepath.Join(directory, "go.mod"), []byte("module "+module+"\n\ngo 1.26\n"))
 	result := make(map[string][]byte)
-	path := filepath.Join(directory, "cmd", "somewhere")
-	if err := os.MkdirAll(path, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	write(t, filepath.Join(path, "main.go"), []byte("package main\nfunc main() {}\n"))
-	forgeBin := filepath.Join(directory, "somewhere")
-	command := exec.CommandContext(t.Context(), "go", "build", "-o", forgeBin, "./cmd/somewhere")
-	command.Dir = directory
-	command.Env = append(os.Environ(), "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0", "GOWORK=off")
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("build: %v: %s", err, output)
-	}
-	var err error
-	result["somewhere"], err = os.ReadFile(forgeBin)
-	if err != nil {
-		t.Fatal(err)
+	for _, packagePath := range []string{version.CommandPackage, version.MachinedCommandPackage} {
+		relative := strings.TrimPrefix(packagePath, module+"/")
+		path := filepath.Join(directory, filepath.FromSlash(relative))
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(path, "main.go"), []byte("package main\nfunc main() {}\n"))
+		name := filepath.Base(path)
+		binaryPath := filepath.Join(directory, name)
+		command := exec.CommandContext(t.Context(), "go", "build", "-o", binaryPath, "./"+relative)
+		command.Dir = directory
+		command.Env = append(os.Environ(), "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0", "GOWORK=off")
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("build: %v: %s", err, output)
+		}
+		data, err := os.ReadFile(binaryPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result[name] = data
 	}
 	result["sw-guestd"] = buildRustGuestAgentFixture(t, elf.EM_X86_64)
 	return result

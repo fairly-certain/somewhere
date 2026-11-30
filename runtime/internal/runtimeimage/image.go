@@ -234,7 +234,7 @@ func checkFile(ctx context.Context, root *os.Root, declared File, role, staging 
 	platform := "linux-" + m.Architecture
 	switch role {
 	case "somewhere":
-		return updater.VerifyReleaseBinary(destination.Name(), platform)
+		return updater.VerifyReleaseRuntimeBinary(destination.Name(), platform)
 	case "agent":
 		return updater.VerifyReleaseGuestAgent(destination.Name(), platform)
 	case "inspection":

@@ -1,14 +1,14 @@
 # Linux bootstrap image
 
 `sw-machined host runtime build-image` builds an Ubuntu 24.04 ext4 filesystem with
-systemd, the Forge companion and the separate vsock control agent. This is an
+systemd, the Linux `sw-machined` companion and the separate vsock control agent. This is an
 artifact producer. It does not install a host runtime, allocate VM storage,
 start a VM or change the selected provider.
 
 ```sh
 sw-machined host runtime build-image \
-  --forge ./cli/dist/linux-amd64/forge \
-  --agent ./cli/dist/linux-amd64/sw-guestd \
+  --forge ./dist/linux-amd64/sw-machined \
+  --agent ./dist/linux-amd64/sw-guestd \
   --guest-user developer --arch amd64 \
   --directory ./private-bootstrap-image
 sw-machined host runtime verify-image ./private-bootstrap-image --output json
@@ -64,11 +64,11 @@ link-local addressing remain disabled. The host runtime still needs its owned
 TAP, shared DHCP/DNS, forwarding rules and VMM interface wiring before this
 configuration establishes connectivity.
 
-The current companion includes the hidden file and directory receivers used by
-[checked runtime uploads](../../../../../../docs/runtime/execution/files.md). The host
-invokes it at `/usr/local/bin/forge` as the ordinary guest user. Rebuild older
-images before qualifying uploads. A separate user companion update does not
-replace that image-installed path.
+The producer checks the Linux `sw-machined` executable selected by `--forge`
+before contacting Docker or downloading packages. The image installs this
+binary at `/usr/local/bin/somewhere` for the hidden file and directory
+receivers, which [checked runtime uploads](../../../../../../docs/runtime/execution/files.md)
+invoke as the ordinary guest user. Rebuild older images before qualifying uploads.
 
 ## Verification limits
 

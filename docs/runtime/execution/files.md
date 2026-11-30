@@ -70,12 +70,11 @@ staging before deleting anything or retrying. Client interruption can also leave
 a private `.sw-tree-*.tar` in its temporary directory. No transfer retries
 itself automatically.
 
-The installed management service must advertise `guest-execution`. The guest
-needs a companion containing the hidden receiver command at the path above.
-Rebuild the bootstrap image with the current companion before qualifying this
-path. Updating the host CLI or the guest user's separate companion alone does
-not replace an older `/usr/local/bin/somewhere`. Missing receiver support fails the
-operation. There is no shell or host mount fallback.
+The installed management service must advertise `guest-execution`. Build the
+bootstrap image with `build-image --forge ./dist/linux-amd64/sw-machined` on
+amd64, or select the arm64 binary on arm64. The image installs that executable
+at `/usr/local/bin/somewhere` for file and directory transfers. Rebuild older
+images before qualifying uploads. Follow the [bootstrap image build guide](../../../clients/cli/pkg/assets/runtime/image/README.md).
 
 File contents stay in the guest command stream. They do not enter runtime state,
 logs or HTTP headers. The client discards receiver stdout and stderr. It reports

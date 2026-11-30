@@ -75,7 +75,7 @@ func newRuntimeBuildImage(options *globalOptions) *cobra.Command {
 			return reportRuntimeImage(cmd, options, destination)
 		},
 	}
-	command.Flags().StringVar(&forge, "forge", "", "Linux guest Forge companion binary")
+	command.Flags().StringVar(&forge, "forge", "", "Linux sw-machined binary supplying the guest file receivers")
 	command.Flags().StringVar(&agent, "agent", "", "Linux guest control agent binary")
 	command.Flags().StringVar(&username, "guest-user", "", "Non-root guest login name (uid 1000)")
 	command.Flags().StringVar(&architecture, "arch", runtime.GOARCH, "Native Linux builder architecture: amd64 or arm64")

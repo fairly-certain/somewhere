@@ -29,6 +29,16 @@ func newInternalCommand() *cobra.Command {
 	}
 	verify.Flags().StringVar(&platform, "platform", "", "Expected release platform")
 	command.AddCommand(verify)
+	receiverPlatform := ""
+	receiver := &cobra.Command{
+		Use: "verify-bootstrap-receiver <path>", Hidden: true, Args: cobra.ExactArgs(1),
+		Annotations: map[string]string{skipConfigAnnotation: "true"},
+		RunE: func(_ *cobra.Command, args []string) error {
+			return updater.VerifyBootstrapReceiver(args[0], receiverPlatform)
+		},
+	}
+	receiver.Flags().StringVar(&receiverPlatform, "platform", "", "Expected Linux bootstrap platform")
+	command.AddCommand(receiver)
 	command.AddCommand(newInternalHostRole())
 	guestPlatform := ""
 	guest := &cobra.Command{

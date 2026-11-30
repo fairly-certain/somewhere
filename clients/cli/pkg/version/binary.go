@@ -30,16 +30,24 @@ const GuestAgentIdentity = "somewhere:sw-guestd:protocol=1"
 // VerifyMachinedCommandFile checks that path is a Somewhere host runtime binary (or, for
 // bootstrap image verification, the Somewhere CLI binary).
 func VerifyMachinedCommandFile(path string) error {
+	return verifyMachinedCommandFile(path, true)
+}
+
+// VerifyStandaloneMachinedCommandFile requires the separate sw-machined command.
+func VerifyStandaloneMachinedCommandFile(path string) error {
+	return verifyMachinedCommandFile(path, false)
+}
+
+func verifyMachinedCommandFile(path string, allowCLI bool) error {
 	identity, err := buildinfo.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("cannot read Go build identity: %w", err)
 	}
-	switch identity.Path {
-	case MachinedCommandPackage, CommandPackage, SwCommandPackage:
+	if identity.Path == MachinedCommandPackage ||
+		allowCLI && (identity.Path == CommandPackage || identity.Path == SwCommandPackage) {
 		return nil
-	default:
-		return fmt.Errorf("unexpected Go runtime command path %q", identity.Path)
 	}
+	return fmt.Errorf("unexpected Go runtime command path %q", identity.Path)
 }
 
 // VerifyGuestCommandFile checks that path is a Somewhere CLI binary.

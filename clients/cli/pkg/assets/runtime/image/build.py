@@ -71,14 +71,6 @@ def build(args):
         raise ValueError("archive snapshot and source epoch disagree")
     if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", args.guest_user) or args.guest_user == "root":
         raise ValueError("guest user must be a non-root Linux login name")
-    server_arch = subprocess.check_output(
-        ["docker", "info", "--format", "{{.Architecture}} {{.OSType}}"], text=True
-    ).strip().split()
-    if len(server_arch) != 2:
-        raise ValueError("could not identify the Docker builder OS and architecture")
-    architecture = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(server_arch[0])
-    if server_arch[1] != "linux" or architecture != args.arch:
-        raise ValueError("build the image on a native Linux Docker builder for the requested architecture")
     output = pathlib.Path(args.output).expanduser().absolute()
     if output.exists():
         raise ValueError("refusing to overwrite an existing artifact directory")
@@ -95,6 +87,21 @@ def build(args):
         # A closed context prevents private repository files or host homes
         # from entering either a Docker layer or the guest filesystem.
         materialize_context(recipe, context, pins)
+        shutil.copyfile(somewhere, context / "somewhere")
+        shutil.copyfile(agent, context / "sw-guestd")
+        shutil.copyfile(units / "sw-guestd.service", context / "sw-guestd.service")
+        for name in ("somewhere", "sw-guestd"):
+            (context / name).chmod(0o755)
+        run([verifier, "internal", "verify-bootstrap-receiver", str(context / "somewhere"), "--platform", platform])
+        run([verifier, "internal", "verify-release-guest-agent", str(context / "sw-guestd"), "--platform", platform])
+        server_arch = subprocess.check_output(
+            ["docker", "info", "--format", "{{.Architecture}} {{.OSType}}"], text=True
+        ).strip().split()
+        if len(server_arch) != 2:
+            raise ValueError("could not identify the Docker builder OS and architecture")
+        architecture = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(server_arch[0])
+        if server_arch[1] != "linux" or architecture != args.arch:
+            raise ValueError("build the image on a native Linux Docker builder for the requested architecture")
         ca = pins["bootstrap_ca"]
         if not ca["url"].startswith("https://snapshot.ubuntu.com/ubuntu/" + pins["apt_snapshot"] + "/pool/"):
             raise ValueError("certificate bootstrap must come from the pinned archive")
@@ -103,13 +110,6 @@ def build(args):
         if hashlib.sha256(data).hexdigest() != ca["sha256"]:
             raise ValueError("certificate bootstrap checksum mismatch")
         (context / "bootstrap-ca.deb").write_bytes(data)
-        shutil.copyfile(somewhere, context / "somewhere")
-        shutil.copyfile(agent, context / "sw-guestd")
-        shutil.copyfile(units / "sw-guestd.service", context / "sw-guestd.service")
-        for name in ("somewhere", "sw-guestd"):
-            (context / name).chmod(0o755)
-        run([verifier, "internal", "verify-release-binary", str(context / "somewhere"), "--platform", platform])
-        run([verifier, "internal", "verify-release-guest-agent", str(context / "sw-guestd"), "--platform", platform])
         inputs = {
             "schema": 1, "architecture": args.arch, "guest_user": args.guest_user,
             "pins": pins,
@@ -160,7 +160,7 @@ def build(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--somewhere", "--forge", dest="somewhere", required=True, help="Linux guest Somewhere companion")
+    parser.add_argument("--somewhere", "--forge", dest="somewhere", required=True, help="Linux sw-machined binary supplying the guest file receivers")
     parser.add_argument("--agent", required=True, help="Linux guest control agent")
     parser.add_argument("--verifier", required=True, help="Native host Somewhere executable")
     parser.add_argument("--units", required=True, help="Directory containing the canonical guest control unit")

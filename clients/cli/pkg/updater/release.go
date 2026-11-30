@@ -202,6 +202,20 @@ func VerifyReleaseRuntimeBinary(path, platform string) error {
 	return nil
 }
 
+// VerifyBootstrapReceiver checks the executable used for transfers in new images.
+func VerifyBootstrapReceiver(path, platform string) error {
+	if platform != "linux-amd64" && platform != "linux-arm64" {
+		return clierror.New("SW_UPDATE_PLATFORM_UNSUPPORTED", "bootstrap receivers require Linux amd64 or arm64")
+	}
+	if err := verifyArchitecture(path, platform); err != nil {
+		return err
+	}
+	if err := version.VerifyStandaloneMachinedCommandFile(path); err != nil {
+		return clierror.New("SW_UPDATE_BINARY_IDENTITY_MISMATCH", "build-image --forge requires the Linux sw-machined binary for guest file receivers").WithCause(err)
+	}
+	return nil
+}
+
 // VerifyReleaseGuestAgent verifies the Linux control agent independently of
 // the CLI. Keeping their identities distinct prevents replacing either with
 // the other during a runtime or companion update.
