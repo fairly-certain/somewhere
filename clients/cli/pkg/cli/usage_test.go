@@ -1,6 +1,10 @@
 package cli
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
 	"strings"
 	"testing"
 
@@ -70,6 +74,37 @@ func TestUsageErrorsShowTheExpectedForm(t *testing.T) {
 				t.Fatalf("%v: %q does not contain %q", tc.args, err.Error(), want)
 			}
 		}
+	}
+}
+
+func TestEarlyFlagErrorStillEmitsRequestedJSON(t *testing.T) {
+	for _, args := range [][]string{
+		{"machine", "create", "int-1", "--unknown", "-o", "json"},
+		{"machine", "create", "int-1", "--unknown", "--output=JSON"},
+		{"machine", "create", "int-1", "-ojson", "--unknown"},
+		{"machine", "create", "int-1", "--unknown", "-o=json"},
+	} {
+		var stdout bytes.Buffer
+		root := NewRootCommand(Dependencies{Out: &stdout})
+		err := ExecuteContext(t.Context(), root, args)
+		var usage *clierror.Error
+		if !errors.As(err, &usage) || usage.Code != "SW_USAGE" {
+			t.Fatalf("%v: expected SW_USAGE, got %v", args, err)
+		}
+		decoder := json.NewDecoder(&stdout)
+		var result structuredErrorResponse
+		if err := decoder.Decode(&result); err != nil || result.Error.Reason == nil || *result.Error.Reason != "SW_USAGE" {
+			t.Fatalf("%v: expected structured usage error, got %+v (%v)", args, result, err)
+		}
+		if err := decoder.Decode(&result); !errors.Is(err, io.EOF) {
+			t.Fatalf("%v: extra output after the error: %v", args, err)
+		}
+	}
+	var stdout bytes.Buffer
+	root := NewRootCommand(Dependencies{Out: &stdout})
+	err := ExecuteContext(t.Context(), root, []string{"exec", "int-1", "--unknown", "--", "-ojson"})
+	if err == nil || stdout.Len() != 0 {
+		t.Fatalf("guest output flag changed host error format: stdout=%q err=%v", stdout.String(), err)
 	}
 }
 

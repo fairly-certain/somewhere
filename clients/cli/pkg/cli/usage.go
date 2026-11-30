@@ -1,15 +1,43 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 )
+
+// ExecuteContext runs a CLI invocation and preserves structured output when
+// Cobra stops at a flag error before parsing the requested format.
+func ExecuteContext(ctx context.Context, root *cobra.Command, args []string) error {
+	root.SetArgs(args)
+	onFlagError := root.FlagErrorFunc()
+	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
+		err = onFlagError(cmd, err)
+		// Parse only the output flag here. The original error still prevents
+		// dispatch, and pflag stops at -- before inspecting guest arguments.
+		flags := pflag.NewFlagSet("error output", pflag.ContinueOnError)
+		flags.SetOutput(io.Discard)
+		flags.ParseErrorsAllowlist.UnknownFlags = true
+		format := flags.StringP("output", "o", "", "")
+		if flags.Parse(args) == nil {
+			parsed, parseErr := output.Parse(*format)
+			if parseErr == nil {
+				return printRefusal(cmd, parsed, err)
+			}
+		}
+		return err
+	})
+	defer root.SetFlagErrorFunc(onFlagError)
+	return root.ExecuteContext(ctx)
+}
 
 // installUsageErrors turns cobra's bare usage failures into actionable errors.
 //

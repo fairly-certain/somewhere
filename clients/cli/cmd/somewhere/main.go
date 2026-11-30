@@ -28,8 +28,7 @@ func run() int {
 		MountRegistry: true,
 		BinaryName:    cli.ResolveBinaryName(os.Args, "somewhere"),
 	})
-	cmd.SetArgs(cli.RewriteShorthand(os.Args[1:]))
-	if err := cmd.ExecuteContext(ctx); err != nil {
+	if err := cli.ExecuteContext(ctx, cmd, cli.RewriteShorthand(os.Args[1:])); err != nil {
 		if !clierror.IsQuiet(err) {
 			fmt.Fprintln(os.Stderr, err)
 		}
