@@ -74,5 +74,7 @@ The second command requires `sw-conform`, `sw-broker` and OpenSSL. It compiles
 a fixture-specific bundle and uses an HTTPS server bound to loopback with
 test credentials. The conformance runner checks timeout, cancellation,
 duplicate transition and recovery after process restart. The generic
-created-resource and kill-point cases require an allocator and cannot exercise
-this enrol-only bundle. These checks cover the fixture and broker interaction.
+created-resource and kill-point cases require an allocator. The generic runner
+exits 1 for the resource-leak skip when it allocated no machines. The fixture
+requires the declared lifecycle cases to pass and checks that no lease or
+running machine remains. Qualification against a live Fly app is pending.

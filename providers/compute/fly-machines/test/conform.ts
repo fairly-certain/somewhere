@@ -51,7 +51,7 @@ try {
   const result = await Bun.file(report).json() as {
     lines: { line: string; parts: { part: string; outcome: string }[] }[];
   };
-  // The generic runner allows skipped or undeclared parts for a subset. Lifecycle proof is required here.
+  // The generic runner exits 1 for the allocator-only leak skip. Require the lifecycle cases.
   const required = [
     ["inventory_identity", "stable_across_reads"],
     ["timeout", "transition_hang_before"],
@@ -68,8 +68,11 @@ try {
     const outcome = result.lines.find((row) => row.line === line)?.parts.find((row) => row.part === part)?.outcome;
     if (outcome !== "pass") throw new Error(`Required conformance part ${line}/${part} ended ${outcome}`);
   }
-  if (status > 1 || result.lines.some((row) => row.parts.some((part) => part.outcome === "fail"))) {
-    throw new Error(`sw-conform exited ${status} with failures`);
+  const unexpected = result.lines.flatMap((row) => row.parts
+    .filter((part) => part.outcome === "fail" || (part.outcome === "skip" && row.line !== "resource_leaks"))
+    .map((part) => `${row.line}/${part.part}: ${part.outcome}`));
+  if (status > 1 || unexpected.length) {
+    throw new Error(`sw-conform exited ${status}: ${unexpected.join(", ")}`);
   }
   const expected = new Set(IDS.slice(0, 2).flatMap((id) => {
     const path = `/v1/apps/${APP}/machines/${id}`;

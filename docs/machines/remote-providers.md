@@ -130,6 +130,10 @@ Somewhere ships eight `@somewhere/provider-sdk` compute bundles under `providers
 
 > **Code-Mode vs POSIX compute:** `Logfire` / `pydantic-monty` executes sandboxed Python with host callbacks (`~34ms` warm round-trip) rather than a POSIX shell, filesystem, or network stack. It belongs in Somewhere's quasi-codemode programme runtime rather than `providers/compute/`.
 
+### Existing Fly Machines
+
+The [Fly Machines bundle](../../providers/compute/fly-machines/README.md) enrols explicit Machine IDs in one Fly app and supports inventory, wake and stop. Use the bundle guide to configure the app-scoped credential and pin machine versions. Live Fly verification is pending.
+
 ### Building and installing a provider bundle
 
 Each bundle compiles to a standalone native binary and installs into `~/.config/somewhere/bundles/`:
