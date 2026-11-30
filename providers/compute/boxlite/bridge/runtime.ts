@@ -45,7 +45,13 @@ function mapState(info: JsBoxInfo): Resource["state"] {
 type RuntimeBox = NonNullable<Awaited<ReturnType<Boxlite["get"]>>>;
 type JsExecution = Awaited<ReturnType<RuntimeBox["exec"]>>;
 
-type Managed = { id: string; name: string; generation: number; metadata: Record<string, string> };
+type Managed = {
+  id: string;
+  name: string;
+  generation: number;
+  observed_state: string;
+  metadata: Record<string, string>;
+};
 type Apply = Create | TargetChange;
 type AttemptRow = { request: string; previous: string | null; receipt: string | null };
 
@@ -75,7 +81,8 @@ export class Runtime {
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = FULL;
       CREATE TABLE IF NOT EXISTS boxes (
-        id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, generation INTEGER NOT NULL, metadata TEXT NOT NULL
+        id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, generation INTEGER NOT NULL,
+        observed_state TEXT NOT NULL, metadata TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS names (name TEXT PRIMARY KEY, generation INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS effects (
@@ -86,17 +93,33 @@ export class Runtime {
   }
 
   private resource(managed: Managed, info: JsBoxInfo): Resource {
+    const state = mapState(info);
     return {
       id: ID_PREFIX + managed.id,
       external_id: managed.id,
       name: managed.name,
       generation: managed.generation,
-      state: mapState(info),
+      state,
       platform: {os: "linux", arch: "amd64"},
       ...(info.memoryMib === undefined ? {} : {memory_mib: info.memoryMib}),
-      actions: ["start", "stop"],
+      actions: state.kind === "running" || state.kind === "stopped" ? ["start", "stop"] : [],
       metadata: managed.metadata,
     };
+  }
+
+  private observe(managed: Managed, info: JsBoxInfo): Resource {
+    const resource = this.resource(managed, info);
+    const state = JSON.stringify(resource.state);
+    if (state === managed.observed_state) return resource;
+
+    const generation = managed.generation + 1;
+    this.db.transaction(() => {
+      this.db.run("UPDATE boxes SET generation = ?, observed_state = ? WHERE id = ?", [generation, state, managed.id]);
+      this.db.run("UPDATE names SET generation = ? WHERE name = ?", [generation, managed.name]);
+    })();
+    managed.generation = generation;
+    managed.observed_state = state;
+    return {...resource, generation};
   }
 
   private managed(target: string, exact = false): Managed | null {
@@ -113,7 +136,7 @@ export class Runtime {
     const resources: Resource[] = [];
     for (const info of infos) {
       const owned = this.managed(ID_PREFIX + info.id, true);
-      if (owned) resources.push(this.resource(owned, info));
+      if (owned) resources.push(this.observe(owned, info));
     }
     return resources;
   }
@@ -139,8 +162,8 @@ export class Runtime {
   private finish(key: string, receipt: Receipt, managed?: Managed): Receipt {
     this.db.transaction(() => {
       if (managed) {
-        this.db.run("INSERT INTO boxes (id, name, generation, metadata) VALUES (?, ?, ?, ?)",
-          [managed.id, managed.name, managed.generation, JSON.stringify(managed.metadata)]);
+        this.db.run("INSERT INTO boxes (id, name, generation, observed_state, metadata) VALUES (?, ?, ?, ?, ?)",
+          [managed.id, managed.name, managed.generation, managed.observed_state, JSON.stringify(managed.metadata)]);
         this.db.run(`INSERT INTO names (name, generation) VALUES (?, ?)
           ON CONFLICT(name) DO UPDATE SET generation = excluded.generation`, [managed.name, managed.generation]);
       }
@@ -165,7 +188,7 @@ export class Runtime {
     const previous = this.db.query("SELECT generation FROM names WHERE name = ?")
       .get(change.target) as {generation: number} | null;
     const managed = {id: info.id, name: change.target, generation: (previous?.generation ?? 0) + 1,
-      metadata: change.metadata};
+      observed_state: JSON.stringify(mapState(info)), metadata: change.metadata};
     return this.finish(change.key, {
       action: "create", resource: this.resource(managed, info), native: null, repeated: false,
     }, managed);
@@ -185,10 +208,14 @@ export class Runtime {
         action: "delete", resource: before, native: null, repeated: false,
       });
     }
-    if (!info || mapState(info).kind !== (change.verb === "start" ? "running" : "stopped")) return null;
+    if (!info) return null;
+    const managed = this.managed(before.id, true);
+    if (!managed) return null;
+    const current = this.observe(managed, info);
+    if (current.state.kind !== (change.verb === "start" ? "running" : "stopped")) return null;
+    const changed = before.state.kind !== current.state.kind;
     return this.finish(change.key, {
-      action: change.verb, resource: {...before, state: mapState(info)}, native: null,
-      repeated: before.state.kind === mapState(info).kind, changed: before.state.kind !== mapState(info).kind,
+      action: change.verb, resource: current, native: null, repeated: !changed, changed,
     });
   }
 
@@ -252,13 +279,15 @@ export class Runtime {
     if (!managed) return absent(change.target);
     const info = await this.runtime.getInfo(managed.id);
     if (!info) return absent(change.target);
-    if (change.generation !== undefined && change.generation !== managed.generation) {
+    const before = this.observe(managed, info);
+    if (change.generation !== undefined && change.generation !== before.generation) {
       throw new Rejected(409, "SW_PROVIDER_TARGET_CHANGED", "the supplied BoxLite generation is stale");
     }
-    const before = this.resource(managed, info);
     if (change.verb === "delete" && (before.state.kind === "running" || before.state.kind === "paused" ||
         before.state.kind === "moving")) reject(`cannot delete a BoxLite box in the ${before.state.kind} state`);
-    if (change.verb === "start" && before.state.kind === "paused") reject("cannot start a paused BoxLite box");
+    if (change.verb !== "delete" && before.state.kind !== "running" && before.state.kind !== "stopped") {
+      reject(`cannot ${change.verb} a BoxLite box in the ${before.state.kind} state`);
+    }
     this.save(change, managed.name, before);
     if (change.verb === "delete") {
       await this.runtime.remove(managed.id, false);
@@ -275,7 +304,7 @@ export class Runtime {
     const now = await this.runtime.getInfo(managed.id);
     if (!now || mapState(now).kind !== wanted) throw new Error(`BoxLite did not report ${wanted}`);
     return this.finish(change.key, {
-      action: change.verb, resource: this.resource(managed, now), native: null, repeated: !changed, changed,
+      action: change.verb, resource: this.observe(managed, now), native: null, repeated: !changed, changed,
     });
   }
 

@@ -37,20 +37,22 @@ The runner uses a disposable runtime. It checks instance scope and crashes the b
 
    [instances.configuration]
    socket = "/home/your-user/.local/state/sw-boxlite/boxlite.sock"
-
-   [instances.placement]
-   capacity_mib = 8192
-   tags = ["boxlite", "offline"]
    ```
 
    The bundle loads on the daemon's next start. Check the provider and request it explicitly for offline workloads.
 
    ```sh
    sw provider list --refresh
-   sw placement plan --providers boxlite-local --memory-mib 256 --isolation vm
+   sw machine create boxlite-probe --instance boxlite-local --memory-mib 256
+   sw machine wake boxlite-local/boxlite-probe
+   sw exec boxlite-local/boxlite-probe --timeout 30 -- uname -s
+   sw machine stop boxlite-local/boxlite-probe
+   sw machine destroy boxlite-local/boxlite-probe
    ```
 
-The bridge persists the attempt journal and guest disks in the same directory. Keep both when restarting it. Allocation replay uses BoxLite's unique native name and the recorded attempt. Exact deletion requires the current resource ID and generation, and a stopped box. When an interrupted transition cannot be confirmed, lookup reports unknown. A command with an uncertain result never runs again under the same attempt key.
+Use explicit instance selection for offline work. Leave placement capacity unset in mixed fleets, where a general placement request may need networking or guest provisioning.
+
+The bridge persists the attempt journal and guest disks in the same directory. Keep both when restarting it. Allocation replay uses BoxLite's unique native name and the recorded attempt. A change in observed state advances the generation. Exact deletion requires the current resource ID and generation, and a stopped or broken box. When an interrupted transition cannot be confirmed, lookup reports unknown. A command with an uncertain result never runs again under the same attempt key.
 
 ## Limits
 

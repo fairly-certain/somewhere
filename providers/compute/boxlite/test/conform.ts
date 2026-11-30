@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { copyFile, mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { JsBoxlite } from "../bridge/node_modules/@boxlite-ai/boxlite/dist/index.js";
+import type { Resource } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 import type { Receipt } from "../src/protocol.ts";
 
 const directory = await mkdtemp("/tmp/sw-boxlite-conform-");
@@ -80,13 +81,17 @@ try {
   assert.equal(repeated.status, 200);
   assert.equal((await repeated.json() as Receipt).resource.id, receipt.resource.id);
   let attemptNumber = 0;
+  let current = receipt.resource;
   async function lifecycle(verb: "start" | "stop") {
     const key = (++attemptNumber).toString(16).padStart(32, "0");
     const response = await request("/v1/effects", {
       key, fingerprint: "sha256:" + key.repeat(2), verb, target: receipt.resource.id,
-      generation: receipt.resource.generation,
+      generation: current.generation,
     });
     assert.equal(response.status, 200);
+    const next = (await response.json() as Receipt).resource;
+    assert.ok(next.generation > current.generation, `BoxLite ${verb} must advance the generation`);
+    current = next;
   }
   async function execute(script: string) {
     const response = await request("/v1/run", {
@@ -98,6 +103,14 @@ try {
     return response.json();
   }
   await lifecycle("start");
+  const staleKey = (++attemptNumber).toString(16).padStart(32, "0");
+  const staleStop = await request("/v1/effects", {
+    key: staleKey, fingerprint: "sha256:" + staleKey.repeat(2), verb: "stop", target: receipt.resource.id,
+    generation: receipt.resource.generation,
+  });
+  assert.equal(staleStop.status, 409);
+  const rejected = await staleStop.json() as {reason: string};
+  assert.equal(rejected.reason, "SW_PROVIDER_TARGET_CHANGED");
   assert.deepEqual(await execute("test ! -e /sys/class/net/eth0; echo persistent > marker; uname -s; echo error >&2; exit 17"),
     {kind: "exited", status: 17, stdout: "Linux\n", stderr: "error\n", truncated: false});
   await lifecycle("stop");
@@ -115,9 +128,12 @@ try {
     no_partial: "the dedicated BoxLite bridge lists this instance's boxes in one read",
   }));
   await run("sw", "provider", "conform", bundle);
+  const listed = await (await request("/v1/boxes")).json() as Resource[];
+  const seeded = listed.find((resource) => resource.id === receipt.resource.id);
+  assert.ok(seeded, "the seeded BoxLite box remains in inventory until exact deletion");
   const remove = await request("/v1/effects", {
     key: "8".repeat(32), fingerprint: "sha256:" + "2".repeat(64),
-    target: receipt.resource.id, verb: "delete", generation: receipt.resource.generation,
+    target: receipt.resource.id, verb: "delete", generation: seeded.generation,
   });
   assert.equal(remove.status, 200);
 
@@ -134,9 +150,13 @@ try {
     try {
       const remaining = await runtime.listInfo();
       if (remaining.length) {
-        verified = false;
+        const detail = `BoxLite left ${remaining.length} boxes; cleaned up in ${directory}`;
         for (const box of remaining) await runtime.remove(box.id, true);
-        throw new Error(`BoxLite leaked ${remaining.length} boxes; cleaned up in ${directory}`);
+        if (verified) {
+          verified = false;
+          throw new Error(detail);
+        }
+        console.error(detail);
       }
     } finally {
       await runtime.shutdown();

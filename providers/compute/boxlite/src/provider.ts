@@ -70,7 +70,8 @@ class BoxLiteInstance {
         path: `/v1/${path}`,
         headers: {"X-Sw-BoxLite-Instance": this.setup.instance},
         timeoutMs: options.timeoutMs ?? 90_000,
-        limit: 128 * 1024,
+        // JSON escaping can take six bytes for each output byte.
+        limit: 256 * 1024,
       });
       if (response.status === 200) return response.json<T>();
       const error = response.json<{ reason: string; message: string }>();
