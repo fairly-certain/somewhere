@@ -1,0 +1,1204 @@
+/**
+ * Forge compute provider for Daytona (`app.daytona.io`) isolated Linux sandboxes.
+ *
+ * All outbound traffic travels through `forge-broker` over declared HTTPS
+ * destinations (`Authorization: Bearer <DAYTONA_API_KEY>` injected by the broker).
+ * Supports both EU (`proxy.app-eu.daytona.io/toolbox`) and US
+ * (`proxy.app.daytona.io/toolbox`) toolbox data planes automatically based on
+ * the sandbox's `toolboxProxyUrl` / `target` region.
+ */
+import { createHash } from "node:crypto";
+import {
+  admitRestoreInto,
+  admitVerb,
+  buildForgeMetadata,
+  defaultLookupByAttempt,
+  defineComputeProvider,
+  fetchOperationState,
+  fetchWithEtag,
+  SW_META_ATTEMPT,
+  FoundResult,
+  inferResidencyFromRegion,
+  isOwnedMachine,
+  NetError,
+  OutcomeUnknown,
+  Ran,
+  readBenchmarkNote,
+  readForgeMeta,
+  Reason,
+  Refusal,
+  shellQuote,
+  sleepAbortable,
+  State,
+  verbStartsFrom,
+  type AccountIdentity,
+  type AllocateContext,
+  type AllocateRequest,
+  type AllocationReceipt,
+  type Attempted,
+  type CaptureReceipt,
+  type CaptureRef,
+  type ComputeInstance,
+  type ComputeProviderApp,
+  type DeleteRequest,
+  type EffectContext,
+  type Found,
+  type HttpResponse,
+  type InventoryPage,
+  type InventoryQuery,
+  type JsonValue,
+  type LifecycleAction,
+  type LookupContext,
+  type MachineState,
+  type Net,
+  type PreviewAccess,
+  type PriceTier,
+  type ProviderEconomics,
+  type RanResult,
+  type ReadContext,
+  type ReadinessReading,
+  type Resource,
+  type RestoreRequest,
+  type RunOutputWriter,
+  type RunRequest,
+  type Target,
+  type TransitionReceipt,
+} from "../../../../sdk/ts/provider-sdk/src/index.ts";
+
+export const DEFAULT_DAYTONA_API_BASE = "https://app.daytona.io/api";
+export const DEFAULT_DAYTONA_TOOLBOX_EU_BASE = "https://proxy.app-eu.daytona.io/toolbox";
+export const DEFAULT_DAYTONA_TOOLBOX_US_BASE = "https://proxy.app.daytona.io/toolbox";
+
+const DEST_API = "daytona-api";
+const DEST_TOOLBOX_EU = "daytona-toolbox-eu";
+const DEST_TOOLBOX_US = "daytona-toolbox-us";
+
+const NAME_LABEL = "sw.name";
+const LEGACY_ATTEMPT_LABEL = "sw.attempt-key";
+const DEFAULT_AUTO_STOP_MINUTES = 15;
+const DEFAULT_TTL_SECONDS = DEFAULT_AUTO_STOP_MINUTES * 60;
+
+const DEFAULT_POLL_INTERVAL_MS = 350;
+const DEFAULT_DELETE_WAIT_TIMEOUT_MS = 60_000;
+const DEFAULT_DELETE_RETRY_AFTER_POLLS = 10;
+
+export const INLINE_STDIN_MAX_BYTES = 32 * 1024;
+export const STAGE_STDIN_CHUNK_BYTES = 32 * 1024;
+
+export type DaytonaSize = "small" | "medium" | "large";
+
+export interface DaytonaConfig {
+  size?: DaytonaSize;
+  snapshot?: string;
+  region?: "eu" | "us";
+  cpu?: number;
+  memory_gib?: number;
+  disk_gib?: number;
+  auto_stop_minutes?: number;
+  expose_ports?: number[];
+  max_memory_mib?: number;
+  benchmark_history_path?: string;
+}
+
+export interface DaytonaHostedPort {
+  port: number;
+  url: string;
+  token_protected: boolean;
+}
+
+interface DaytonaSandbox {
+  id: string;
+  name?: string;
+  state: string;
+  target?: string;
+  snapshot?: string;
+  cpu?: number;
+  memory?: number; // GiB
+  disk?: number; // GiB
+  labels?: Record<string, string>;
+  toolboxProxyUrl?: string;
+  generation?: number;
+  errorReason?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+interface DaytonaSnapshot {
+  id: string;
+  name: string;
+  state?: string;
+  cpu?: number;
+  mem?: number;
+  disk?: number;
+  general?: boolean;
+  errorReason?: string | null;
+  createdAt?: string;
+}
+
+interface DaytonaOperation {
+  key: string;
+  method: string;
+  path: string;
+  status: number;
+  response: unknown;
+}
+
+interface DaytonaErrorBody {
+  message?: string;
+  error?: string;
+  code?: string;
+  statusCode?: number;
+}
+
+export const DAYTONA_TIERS: Record<DaytonaSize, { snapshot: string; vcpu: number; memory_gib: number; disk_gib: number; rate: number; stopped_day: number }> = {
+  small: { snapshot: "daytona-small", vcpu: 1, memory_gib: 1, disk_gib: 3, rate: Number((1 * 0.0504 + 1 * 0.0162).toFixed(4)), stopped_day: 0 },
+  medium: { snapshot: "daytona-medium", vcpu: 2, memory_gib: 4, disk_gib: 8, rate: Number((2 * 0.0504 + 4 * 0.0162 + 3 * 0.000108).toFixed(4)), stopped_day: Number((3 * 0.000108 * 24).toFixed(4)) },
+  large: { snapshot: "daytona-large", vcpu: 4, memory_gib: 8, disk_gib: 10, rate: Number((4 * 0.0504 + 8 * 0.0162 + 5 * 0.000108).toFixed(4)), stopped_day: Number((5 * 0.000108 * 24).toFixed(4)) },
+};
+
+function slugifyInstance(instanceId: string): string {
+  return (instanceId.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "daytona").slice(0, 20);
+}
+
+export function daytonaSnapshotNameFor(instanceId: string, key: string): string {
+  const digest = createHash("sha256").update(`${instanceId}\0${key}`).digest("hex").slice(0, 20);
+  return `forge-${slugifyInstance(instanceId)}-${digest}`;
+}
+
+export function selectToolboxDestination(sb: DaytonaSandbox, defaultRegion?: "eu" | "us"): string {
+  const url = (sb.toolboxProxyUrl ?? "").toLowerCase();
+  if (url.includes("app-eu.daytona.io")) return DEST_TOOLBOX_EU;
+  if (url.includes("proxy.app.daytona.io")) return DEST_TOOLBOX_US;
+  const target = (sb.target ?? defaultRegion ?? "eu").toLowerCase();
+  return target === "us" || target.startsWith("us-") ? DEST_TOOLBOX_US : DEST_TOOLBOX_EU;
+}
+
+function isDestroyedState(raw?: string): boolean {
+  return (raw ?? "").toLowerCase() === "destroyed";
+}
+
+function mapDaytonaState(raw: string): MachineState {
+  const s = (raw ?? "").toLowerCase();
+  if (s === "started" || s === "running") return State.running();
+  if (s === "stopped" || s === "archived" || s === "paused") return State.stopped();
+  if (s === "error" || s === "build_failed" || s === "destroyed") return State.broken(raw);
+  return State.moving(raw || "pending");
+}
+
+function sandboxForgeName(sb: DaytonaSandbox): string {
+  return sb.labels?.[NAME_LABEL] ?? sb.name ?? sb.id;
+}
+
+function cleanLabels(raw?: Record<string, string>): Record<string, string> | undefined {
+  if (!raw) return undefined;
+  const entries = Object.entries(raw).filter(([k, v]) => k.length > 0 && typeof v === "string" && v.length > 0);
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+function readAttempt(labels?: Record<string, string>): string | undefined {
+  return readForgeMeta(labels, SW_META_ATTEMPT) ?? labels?.[LEGACY_ATTEMPT_LABEL];
+}
+
+function sandboxToResource(sb: DaytonaSandbox, defaultMemMiB: number, address?: string): Resource {
+  const meta = cleanLabels(sb.labels);
+  return {
+    id: sb.id,
+    name: sandboxForgeName(sb),
+    external_id: sb.id,
+    generation: sb.generation ?? 1,
+    state: mapDaytonaState(sb.state),
+    platform: { os: "linux", arch: "amd64" },
+    memory_mib: typeof sb.memory === "number" && sb.memory > 0 ? Math.round(sb.memory * 1024) : defaultMemMiB,
+    actions: ["start", "stop"],
+    ...(address ? { address } : {}),
+    ...(meta ? { metadata: meta } : {}),
+  };
+}
+
+function parseError(res: HttpResponse): DaytonaErrorBody {
+  try {
+    return res.json<DaytonaErrorBody>();
+  } catch {
+    return { message: res.text() || `HTTP ${res.status}` };
+  }
+}
+
+async function orUnknown<T>(action: string, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof Refusal || err instanceof OutcomeUnknown) throw err;
+    throw new OutcomeUnknown(action, err instanceof Error ? err.message : String(err));
+  }
+}
+
+class DaytonaInstance implements ComputeInstance {
+  readonly defaultTtlSeconds: number;
+  private readonly defaultMemMiB: number;
+  private readonly defaultSize: DaytonaSize;
+  private readonly pollIntervalMs: number;
+  private readonly deleteWaitTimeoutMs: number;
+  private readonly deleteRetryAfterPolls: number;
+  private readonly runningCache = new Map<string, { id: string; dest: string }>();
+
+  constructor(
+    private readonly instanceId: string,
+    private readonly config: DaytonaConfig,
+    private readonly net: Net,
+    private readonly apiBase: string,
+    timing?: { pollIntervalMs?: number; deleteWaitTimeoutMs?: number; deleteRetryAfterPolls?: number },
+  ) {
+    this.defaultSize = config.size ?? "small";
+    this.defaultMemMiB = Math.round((config.memory_gib ?? DAYTONA_TIERS[this.defaultSize].memory_gib) * 1024);
+    this.defaultTtlSeconds = (config.auto_stop_minutes ?? DEFAULT_AUTO_STOP_MINUTES) * 60;
+    this.pollIntervalMs = timing?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    this.deleteWaitTimeoutMs = timing?.deleteWaitTimeoutMs ?? DEFAULT_DELETE_WAIT_TIMEOUT_MS;
+    this.deleteRetryAfterPolls = timing?.deleteRetryAfterPolls ?? DEFAULT_DELETE_RETRY_AFTER_POLLS;
+  }
+
+  async accountIdentity(cx: ReadContext): Promise<AccountIdentity | undefined> {
+    try {
+      const res = await this.net.http(DEST_API, { method: "GET", path: "/organizations", timeoutMs: 10_000, signal: cx.signal });
+      if (res.status === 200) {
+        const raw = res.json<Array<{ id?: string }> | { id?: string; items?: Array<{ id?: string }>; organizations?: Array<{ id?: string }> }>();
+        const first = Array.isArray(raw) ? raw[0] : Array.isArray(raw.items) ? raw.items[0] : Array.isArray(raw.organizations) ? raw.organizations[0] : raw;
+        const orgId = first?.id?.trim();
+        if (orgId) return { kind: "daytona", accountId: orgId };
+      }
+    } catch {
+      // Fall back to non-secret endpoint + region identifier.
+    }
+    try {
+      const host = new URL(this.apiBase).host;
+      if (host) return { kind: "daytona", accountId: `${host}:${this.config.region ?? "eu"}` };
+    } catch {
+      // Ignore malformed URL.
+    }
+    return undefined;
+  }
+
+  private fallbackResource(name: string): Resource {
+    return { id: name, name, generation: 0, state: State.stopped(), platform: { os: "linux", arch: "amd64" }, memory_mib: this.defaultMemMiB, actions: ["start", "stop"] };
+  }
+
+  private resolveLabels(cx: AllocateContext | EffectContext, name: string, request?: AllocateRequest): Record<string, string> {
+    const base =
+      cx.metadata && Object.keys(cx.metadata).length > 0
+        ? { ...cx.metadata }
+        : {
+            ...buildForgeMetadata({
+              attemptKey: cx.key,
+              instanceId: this.instanceId,
+              daemon: cx.daemon,
+              leaseUntil: request?.lease_until,
+              reapAction: request?.reap_action,
+              requestMetadata: request?.metadata,
+            }),
+          };
+    base[NAME_LABEL] = name;
+    if (request?.purpose && !base["forge.purpose"]) base["forge.purpose"] = request.purpose;
+    return base;
+  }
+
+  private cacheSandbox(sb: DaytonaSandbox): void {
+    const name = sandboxForgeName(sb);
+    if (mapDaytonaState(sb.state).kind === "running") {
+      this.runningCache.set(name, { id: sb.id, dest: selectToolboxDestination(sb, this.config.region) });
+    } else {
+      this.runningCache.delete(name);
+    }
+  }
+
+  private apiHttp(
+    action: string,
+    reqOpts: { method: string; path: string; json?: unknown; headers?: Record<string, string>; timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<HttpResponse> {
+    return orUnknown(action, async () => {
+      const res = await this.net.http(DEST_API, reqOpts);
+      if (res.status === 401) {
+        throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "Daytona rejected DAYTONA_API_KEY (HTTP 401 unauthorized)").withAction(action);
+      }
+      return res;
+    });
+  }
+
+  private fetchOperation(key: string, signal?: AbortSignal) {
+    return fetchOperationState<DaytonaOperation>(key, {
+      http: {
+        net: this.net,
+        destination: DEST_API,
+        path: `/operations/${encodeURIComponent(key)}`,
+        unauthorizedMessage: "Daytona rejected DAYTONA_API_KEY (HTTP 401 unauthorized)",
+        signal,
+      },
+    });
+  }
+
+  private async listSandboxes(
+    signal?: AbortSignal,
+    ifNoneMatch?: string,
+  ): Promise<{ sandboxes: DaytonaSandbox[]; allCount: number; etag?: string; notModified?: boolean }> {
+    const res = await fetchWithEtag(this.net, DEST_API, { method: "GET", path: "/sandbox", ifNoneMatch, signal });
+    if (res.notModified) return { sandboxes: [], allCount: 0, etag: res.etag, notModified: true };
+    if (res.status === 401) {
+      throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "Daytona rejected DAYTONA_API_KEY (HTTP 401 unauthorized)").withAction("inventory");
+    }
+    if (res.status !== 200) throw new Error(parseError(res.response).message ?? `GET /sandbox failed with HTTP ${res.status}`);
+    const payload = res.response.json<{ items?: DaytonaSandbox[] } | DaytonaSandbox[]>();
+    const all = (Array.isArray(payload) ? payload : (payload.items ?? [])).filter((sb) => !isDestroyedState(sb.state));
+    const owned = all.filter((sb) =>
+      isOwnedMachine(
+        { name: sandboxForgeName(sb), id: sb.id, metadata: sb.labels },
+        { instanceId: this.instanceId, requireManagedLabel: false },
+      ),
+    );
+    return { sandboxes: owned, allCount: all.length, etag: res.etag };
+  }
+
+  private async probeSandbox(
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<{ kind: "absent" } | { kind: "present"; sandbox: DaytonaSandbox } | { kind: "transient"; status: number }> {
+    const res = await this.net.http(DEST_API, { method: "GET", path: `/sandbox/${encodeURIComponent(id)}`, signal });
+    if (res.status === 401) throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "Daytona rejected DAYTONA_API_KEY (401)");
+    if (res.status === 404) return { kind: "absent" };
+    if (res.status === 200) return { kind: "present", sandbox: res.json<DaytonaSandbox>() };
+    return { kind: "transient", status: res.status };
+  }
+
+  private async getSandbox(id: string, signal?: AbortSignal): Promise<DaytonaSandbox | undefined> {
+    const probe = await this.probeSandbox(id, signal);
+    return probe.kind === "present" ? probe.sandbox : undefined;
+  }
+
+  private async waitSettled(sb: DaytonaSandbox, signal?: AbortSignal): Promise<DaytonaSandbox> {
+    let current = sb;
+    const deadline = Date.now() + 120_000;
+    while (mapDaytonaState(current.state).kind === "moving" && Date.now() < deadline) {
+      await sleepAbortable(this.pollIntervalMs, signal);
+      const refreshed = await this.getSandbox(current.id, signal);
+      if (refreshed) current = refreshed;
+    }
+    return current;
+  }
+
+  private async waitState(sb: DaytonaSandbox, want: "running" | "stopped", signal?: AbortSignal): Promise<DaytonaSandbox> {
+    let current = sb;
+    const deadline = Date.now() + 120_000;
+    while (mapDaytonaState(current.state).kind !== want && Date.now() < deadline) {
+      if (mapDaytonaState(current.state).kind === "broken") break;
+      await sleepAbortable(this.pollIntervalMs, signal);
+      const refreshed = await this.getSandbox(current.id, signal);
+      if (refreshed) current = refreshed;
+    }
+    return current;
+  }
+
+  /**
+   * Waits until Daytona finishes asynchronous sandbox teardown: both
+   * `GET /sandbox/{id}` returns 404 (or `destroyed`) and `GET /sandbox` no
+   * longer lists the sandbox.
+   */
+  private async waitDeleted(id: string, key: string, signal?: AbortSignal): Promise<void> {
+    const deadline = Date.now() + this.deleteWaitTimeoutMs;
+    let poll = 0;
+    while (true) {
+      let goneFromGet = false;
+      let presentState: string | undefined;
+      try {
+        const probe = await this.probeSandbox(id, signal);
+        if (probe.kind === "absent") goneFromGet = true;
+        else if (probe.kind === "present") {
+          presentState = (probe.sandbox.state ?? "").toLowerCase();
+          if (isDestroyedState(presentState)) goneFromGet = true;
+        }
+      } catch (err) {
+        if (err instanceof Refusal) throw err;
+      }
+
+      if (goneFromGet) {
+        try {
+          if (!(await this.listSandboxes(signal)).sandboxes.some((sb) => sb.id === id)) return;
+        } catch (err) {
+          if (err instanceof Refusal) throw err;
+        }
+      }
+
+      if (Date.now() >= deadline) {
+        const detail = presentState
+          ? `Daytona sandbox ${id} remained in state ${presentState} after DELETE`
+          : `Daytona sandbox ${id} remained listed after DELETE`;
+        throw new OutcomeUnknown("delete", `${detail} (timed out after ${this.deleteWaitTimeoutMs}ms)`);
+      }
+
+      poll++;
+      if (
+        !goneFromGet &&
+        this.deleteRetryAfterPolls > 0 &&
+        poll % this.deleteRetryAfterPolls === 0 &&
+        (presentState === "stopped" || presentState === "archived" || presentState === "error" || presentState === "build_failed")
+      ) {
+        try {
+          await this.net.http(DEST_API, {
+            method: "DELETE",
+            path: `/sandbox/${encodeURIComponent(id)}`,
+            headers: { "Idempotency-Key": key },
+            timeoutMs: 30_000,
+            signal,
+          });
+        } catch (err) {
+          if (err instanceof Refusal) throw err;
+        }
+      }
+
+      await sleepAbortable(this.pollIntervalMs, signal);
+    }
+  }
+
+  private async exposeConfiguredPorts(sb: DaytonaSandbox, signal?: AbortSignal): Promise<DaytonaHostedPort[]> {
+    const ports = this.config.expose_ports;
+    if (!ports || ports.length === 0 || mapDaytonaState(sb.state).kind !== "running") return [];
+    const out: DaytonaHostedPort[] = [];
+    for (const port of ports) {
+      try {
+        const res = await this.net.http(DEST_API, { method: "GET", path: `/sandbox/${encodeURIComponent(sb.id)}/ports/${port}/preview-url`, signal });
+        if (res.status === 200) {
+          const data = res.json<{ url?: string; token?: string }>();
+          if (typeof data.url === "string" && data.url.length > 0) {
+            out.push({ port, url: data.url.replace(/\/+$/, ""), token_protected: Boolean(data.token) });
+          }
+        }
+      } catch {
+        // Best-effort port preview resolution.
+      }
+    }
+    return out;
+  }
+
+  private enrich(sb: DaytonaSandbox, hosted: DaytonaHostedPort[]): { resource: Resource; native: JsonValue } {
+    const resource = sandboxToResource(sb, this.defaultMemMiB, hosted[0]?.url);
+    const native: Record<string, JsonValue> = { ...(sb as unknown as Record<string, JsonValue>) };
+    if (hosted.length > 0) native.hosted_ports = hosted as unknown as JsonValue;
+    return { resource, native };
+  }
+
+  async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
+    const { sandboxes, etag, notModified } = await this.listSandboxes(cx.signal, query.if_none_match);
+    if (notModified) {
+      return { resources: [], coverage: [{ scope: "inventory", status: "checked", complete: true }], ...(etag ? { etag } : {}), not_modified: true };
+    }
+    const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
+    const filtered = wanted ? sandboxes.filter((sb) => wanted.has(sandboxForgeName(sb))) : sandboxes;
+    return {
+      resources: filtered.map((sb) => sandboxToResource(sb, this.defaultMemMiB)),
+      coverage: [{ scope: "inventory", status: "checked", complete: true }],
+      ...(etag ? { etag } : {}),
+    };
+  }
+
+  async allocate(cx: AllocateContext, request: AllocateRequest): Promise<AllocationReceipt> {
+    const name = request.name ?? `daytona-${cx.key.slice(0, 12)}`;
+    try {
+      const { sandboxes } = await this.listSandboxes(cx.signal);
+      const byKey = sandboxes.find((sb) => readAttempt(sb.labels) === cx.key);
+      if (byKey) {
+        const existingName = sandboxForgeName(byKey);
+        if (existingName !== name) {
+          throw new Refusal(Reason.SW_PROVIDER_KEY_CONFLICT, `idempotency key ${cx.key} already allocated ${existingName}, not ${name}`)
+            .withAction("create")
+            .withResource(name);
+        }
+        const settled = await this.waitSettled(byKey, cx.signal);
+        const { resource, native } = this.enrich(settled, await this.exposeConfiguredPorts(settled, cx.signal));
+        return { action: "create", resource, repeated: true, native };
+      }
+      const existing = sandboxes.find((sb) => sandboxForgeName(sb) === name);
+      if (existing) admitVerb("allocate", name, { kind: "listed", state: mapDaytonaState(existing.state) });
+    } catch (err) {
+      if (err instanceof Refusal) throw err;
+    }
+
+    const tier = DAYTONA_TIERS[this.defaultSize];
+    const labels = this.resolveLabels(cx, name, request);
+    const autoStopMinutes =
+      cx.ttlSeconds !== undefined
+        ? Math.max(1, Math.ceil(cx.ttlSeconds / 60))
+        : (this.config.auto_stop_minutes ?? DEFAULT_AUTO_STOP_MINUTES);
+
+    const payload: Record<string, unknown> = {
+      name,
+      snapshot: this.config.snapshot ?? tier.snapshot,
+      labels,
+      autoStopInterval: autoStopMinutes,
+      ...(this.config.region ? { target: this.config.region } : {}),
+      ...(this.config.cpu !== undefined ? { cpu: this.config.cpu } : {}),
+      ...(this.config.disk_gib !== undefined ? { disk: this.config.disk_gib } : {}),
+    };
+    if (this.config.memory_gib !== undefined) payload.memory = this.config.memory_gib;
+    else if (request.spec.memory_mib !== undefined) payload.memory = Math.max(1, Math.min(8, Math.ceil(request.spec.memory_mib / 1024)));
+
+    const res = await this.apiHttp("create", {
+      method: "POST",
+      path: "/sandbox",
+      json: payload,
+      headers: { "Idempotency-Key": cx.key },
+      timeoutMs: 90_000,
+      signal: cx.signal,
+    });
+    if (res.status === 200 || res.status === 201 || res.status === 202) {
+      const created = res.json<DaytonaSandbox>();
+      created.labels = { ...labels, ...(created.labels ?? {}) };
+      const settled = await this.waitSettled(created, cx.signal);
+      settled.labels = { ...labels, ...(settled.labels ?? {}) };
+      const { resource, native } = this.enrich(settled, await this.exposeConfiguredPorts(settled, cx.signal));
+      return { action: "create", resource, repeated: res.header("idempotent-replayed") === "true", native };
+    }
+    const err = parseError(res);
+    if (res.status === 422) {
+      throw new Refusal(Reason.SW_PROVIDER_KEY_CONFLICT, err.message ?? `idempotency key conflict on ${name}`)
+        .withAction("create")
+        .withResource(name);
+    }
+    if (res.status === 409) {
+      throw new Refusal(Reason.SW_PROVIDER_RESOURCE_EXISTS, err.message ?? `${name} already exists`)
+        .withAction("create")
+        .withResource(name)
+        .withConstraint(verbStartsFrom("allocate"));
+    }
+    throw new Refusal(Reason.SW_PROVIDER_FAILED, err.message ?? `create ${name} failed with HTTP ${res.status}`)
+      .withAction("create")
+      .withResource(name);
+  }
+
+  async delete(cx: EffectContext, request: DeleteRequest): Promise<AllocationReceipt> {
+    const prev = await orUnknown("delete", () => this.fetchOperation(cx.key, cx.signal));
+    if (prev.found && prev.source === "endpoint" && prev.operation.status >= 200 && prev.operation.status < 300) {
+      if (prev.operation.method !== "DELETE" || !prev.operation.path.startsWith("/sandbox/")) {
+        throw new Refusal(Reason.SW_PROVIDER_KEY_CONFLICT, `idempotency key ${cx.key} was used for ${prev.operation.method} ${prev.operation.path}`)
+          .withAction("delete")
+          .withResource(request.id);
+      }
+      const sb = prev.operation.response as DaytonaSandbox;
+      if (sb.id !== request.id) {
+        throw new Refusal(Reason.SW_PROVIDER_KEY_CONFLICT, `idempotency key ${cx.key} deleted ${sb.id}, not ${request.id}`)
+          .withAction("delete")
+          .withResource(request.id);
+      }
+      return { action: "delete", resource: sandboxToResource(sb, this.defaultMemMiB), repeated: true, native: sb as unknown as JsonValue };
+    }
+
+    const sandboxes = await orUnknown("delete", async () => (await this.listSandboxes(cx.signal)).sandboxes);
+    let target = sandboxes.find((sb) => sb.id === request.id);
+    if (!target) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no sandbox with ID ${request.id}`)
+        .withAction("delete")
+        .withResource(request.id);
+    }
+    if (mapDaytonaState(target.state).kind !== "stopped" && mapDaytonaState(target.state).kind !== "broken") {
+      const fresh = await this.getSandbox(target.id, cx.signal);
+      if (fresh) target = fresh;
+    }
+    const targetName = sandboxForgeName(target);
+    admitVerb("delete", targetName, { kind: "listed", state: mapDaytonaState(target.state) });
+    if ((target.generation ?? 1) !== request.generation) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${targetName} is at generation ${target.generation ?? 1}, not ${request.generation}`)
+        .withAction("delete")
+        .withResource(targetName);
+    }
+
+    const res = await this.apiHttp("delete", {
+      method: "DELETE",
+      path: `/sandbox/${encodeURIComponent(target.id)}`,
+      headers: { "Idempotency-Key": cx.key },
+      timeoutMs: 60_000,
+      signal: cx.signal,
+    });
+    if (res.status === 200 || res.status === 202 || res.status === 204) {
+      this.runningCache.delete(targetName);
+      let body: DaytonaSandbox = target;
+      if (res.body.byteLength > 0) {
+        try {
+          const parsed = res.json<DaytonaSandbox>();
+          if (parsed && typeof parsed === "object") body = parsed;
+        } catch {
+          body = target;
+        }
+      }
+      await this.waitDeleted(target.id, cx.key, cx.signal);
+      return {
+        action: "delete",
+        resource: sandboxToResource(body?.id ? body : target, this.defaultMemMiB),
+        repeated: res.header("idempotent-replayed") === "true",
+        native: (body ?? target) as unknown as JsonValue,
+      };
+    }
+    const err = parseError(res);
+    if (res.status === 404) {
+      this.runningCache.delete(targetName);
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, err.message ?? `${targetName} absent`).withAction("delete").withResource(targetName);
+    }
+    throw new Refusal(Reason.SW_PROVIDER_FAILED, err.message ?? `delete ${targetName} failed with HTTP ${res.status}`)
+      .withAction("delete")
+      .withResource(targetName);
+  }
+
+  private async transition(action: LifecycleAction, cx: EffectContext, target: Target): Promise<TransitionReceipt> {
+    const opKey = `${cx.key}:${action}`;
+    const prev = await orUnknown(action, () => this.fetchOperation(opKey, cx.signal));
+    if (prev.found && prev.source === "endpoint" && prev.operation.status >= 200 && prev.operation.status < 300) {
+      if (prev.operation.method !== "POST" || !prev.operation.path.endsWith(`/${action}`)) {
+        throw new Refusal(Reason.SW_PROVIDER_KEY_CONFLICT, `idempotency key ${cx.key} was used for ${prev.operation.method} ${prev.operation.path}`)
+          .withAction(action)
+          .withResource(target.resource);
+      }
+      const payload = prev.operation.response as { sandbox: DaytonaSandbox; changed: boolean };
+      return { action, resource: sandboxToResource(payload.sandbox, this.defaultMemMiB), changed: payload.changed, repeated: true, native: payload as unknown as JsonValue };
+    }
+
+    const sandboxes = await orUnknown(action, async () => (await this.listSandboxes(cx.signal)).sandboxes);
+    let found = sandboxes.find((sb) => sandboxForgeName(sb) === target.resource);
+    if (!found) admitVerb(action, target.resource, { kind: "unlisted" });
+    if (mapDaytonaState(found!.state).kind === "moving") found = await this.waitSettled(found!, cx.signal);
+    const curState = mapDaytonaState(found!.state);
+    admitVerb(action, target.resource, { kind: "listed", state: curState });
+    if (target.generation !== undefined && (found!.generation ?? 1) !== target.generation) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${target.resource} is at generation ${found!.generation ?? 1}, not ${target.generation}`)
+        .withAction(action)
+        .withResource(target.resource);
+    }
+
+    const desired: "running" | "stopped" = action === "start" ? "running" : "stopped";
+    if (curState.kind === desired) {
+      this.cacheSandbox(found!);
+      const { resource, native } = this.enrich(found!, desired === "running" ? await this.exposeConfiguredPorts(found!, cx.signal) : []);
+      return { action, resource, changed: false, repeated: false, native };
+    }
+
+    const res = await this.apiHttp(action, {
+      method: "POST",
+      path: `/sandbox/${encodeURIComponent(found!.id)}/${action}`,
+      headers: { "Idempotency-Key": opKey },
+      timeoutMs: 90_000,
+      signal: cx.signal,
+    });
+    if (res.status === 200 || res.status === 201 || res.status === 202 || res.status === 204) {
+      const raw = res.body.byteLength > 0 ? res.json<{ sandbox?: DaytonaSandbox } & Partial<DaytonaSandbox>>() : found!;
+      const settled = await this.waitState(raw.sandbox ?? (raw.id ? (raw as DaytonaSandbox) : found!), desired, cx.signal);
+      this.cacheSandbox(settled);
+      const { resource, native } = this.enrich(settled, desired === "running" ? await this.exposeConfiguredPorts(settled, cx.signal) : []);
+      return { action, resource, changed: true, repeated: res.header("idempotent-replayed") === "true", native };
+    }
+    throw new Refusal(Reason.SW_PROVIDER_FAILED, parseError(res).message ?? `${action} ${target.resource} failed with HTTP ${res.status}`)
+      .withAction(action)
+      .withResource(target.resource);
+  }
+
+  start(cx: EffectContext, target: Target): Promise<TransitionReceipt> {
+    return this.transition("start", cx, target);
+  }
+
+  stop(cx: EffectContext, target: Target): Promise<TransitionReceipt> {
+    return this.transition("stop", cx, target);
+  }
+
+  private async execToolbox(
+    dest: string,
+    sandboxId: string,
+    command: string,
+    timeoutSec: number,
+    signal?: AbortSignal,
+    machineName?: string,
+  ): Promise<{ exitCode: number; result: string; stdout?: string; stderr?: string }> {
+    let res: HttpResponse;
+    try {
+      res = await this.net.http(dest, {
+        method: "POST",
+        path: `/${encodeURIComponent(sandboxId)}/process/execute`,
+        json: { command, timeout: timeoutSec },
+        timeoutMs: Math.max(30_000, (timeoutSec + 15) * 1000),
+        signal,
+      });
+    } catch (err) {
+      if (err instanceof NetError && err.kind === "timeout") {
+        throw new Refusal(Reason.SW_PROVIDER_TIMEOUT, `command on ${machineName ?? sandboxId} timed out`)
+          .withAction("exec")
+          .withResource(machineName ?? sandboxId);
+      }
+      throw new OutcomeUnknown("exec", err instanceof Error ? err.message : String(err));
+    }
+    if (res.status === 401) {
+      throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "Daytona toolbox rejected DAYTONA_API_KEY (401)")
+        .withAction("exec")
+        .withResource(machineName ?? sandboxId);
+    }
+    if (res.status === 408) {
+      throw new Refusal(Reason.SW_PROVIDER_TIMEOUT, `command on ${machineName ?? sandboxId} timed out (HTTP 408)`)
+        .withAction("exec")
+        .withResource(machineName ?? sandboxId);
+    }
+    if (res.status !== 200 && res.status !== 201) {
+      const msg = parseError(res).message ?? `toolbox execute failed with HTTP ${res.status}`;
+      if (/timeout|timed out/i.test(msg)) {
+        throw new Refusal(Reason.SW_PROVIDER_TIMEOUT, msg).withAction("exec").withResource(machineName ?? sandboxId);
+      }
+      const outErr = new OutcomeUnknown("exec", msg) as OutcomeUnknown & { httpStatus?: number };
+      outErr.httpStatus = res.status;
+      throw outErr;
+    }
+    const body = res.json<{ exitCode?: number; result?: string; stdout?: string; stderr?: string }>();
+    return { exitCode: body.exitCode ?? 0, result: body.result ?? "", stdout: body.stdout, stderr: body.stderr };
+  }
+
+  async run(cx: EffectContext, request: RunRequest, output: RunOutputWriter): Promise<RanResult> {
+    const resolveTarget = async (allowCache: boolean): Promise<{ id: string; dest: string; fromCache: boolean } | RanResult> => {
+      if (allowCache) {
+        const cached = this.runningCache.get(request.machine);
+        if (cached) return { ...cached, fromCache: true };
+      }
+      const sandboxes = await orUnknown("exec", async () => (await this.listSandboxes(cx.signal)).sandboxes);
+      const found = sandboxes.find((sb) => sandboxForgeName(sb) === request.machine);
+      if (!found) {
+        this.runningCache.delete(request.machine);
+        throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no sandbox ${request.machine}`)
+          .withAction("exec")
+          .withResource(request.machine);
+      }
+      this.cacheSandbox(found);
+      const state = mapDaytonaState(found.state);
+      if (state.kind !== "running") return Ran.notRunning(state);
+      return { id: found.id, dest: selectToolboxDestination(found, this.config.region), fromCache: false };
+    };
+
+    const resolved = await resolveTarget(true);
+    if ("kind" in resolved) return resolved;
+    let { id: sandboxId, dest, fromCache } = resolved;
+
+    const envPrefix =
+      request.env && Object.keys(request.env).length > 0
+        ? `env ${Object.entries(request.env).map(([k, v]) => `${k}=${shellQuote(v)}`).join(" ")} `
+        : "";
+    const joined = `${envPrefix}${request.argv.map(shellQuote).join(" ")}`;
+    let cmd =
+      request.dir === "home"
+        ? `cd "\${HOME:-.}" && ${joined}`
+        : `cd "\${HOME:-.}/"${shellQuote(request.dir.under_home)} && ${joined}`;
+
+    if (request.stdin && request.stdin.byteLength > 0) {
+      if (request.stdin.byteLength <= INLINE_STDIN_MAX_BYTES) {
+        const b64 = Buffer.from(request.stdin).toString("base64");
+        cmd = `printf '%s' '${b64}' | base64 -d | { ${cmd}; }`;
+      } else {
+        const keyHash = createHash("sha256").update(`${this.instanceId}\0${cx.key}`).digest("hex").slice(0, 16);
+        const tmpPath = `/tmp/forge-stdin-${keyHash}`;
+        const wantSha = createHash("sha256").update(request.stdin).digest("hex");
+        for (let off = 0, part = 0; off < request.stdin.byteLength; off += STAGE_STDIN_CHUNK_BYTES, part++) {
+          const slice = request.stdin.subarray(off, Math.min(request.stdin.byteLength, off + STAGE_STDIN_CHUNK_BYTES));
+          const b64 = Buffer.from(slice).toString("base64");
+          const stRes = await this.execToolbox(
+            dest,
+            sandboxId,
+            `printf '%s' '${b64}' | base64 -d ${part === 0 ? ">" : ">>"} ${shellQuote(tmpPath)}`,
+            60,
+            cx.signal,
+            request.machine,
+          );
+          if (stRes.exitCode !== 0) throw new OutcomeUnknown("exec", `stdin chunk ${part} failed (exit ${stRes.exitCode})`);
+        }
+        cmd = `t=${shellQuote(tmpPath)}; got=$(sha256sum "$t" | awk '{print $1}'); if [ "$got" != '${wantSha}' ]; then rm -f "$t"; echo "forge-daytona: stdin checksum mismatch" >&2; exit 125; fi; { ${cmd}; } < "$t"; rc=$?; rm -f "$t"; exit $rc`;
+      }
+    }
+
+    const marker = createHash("sha256").update(`${cx.key}\0split`).digest("hex").slice(0, 12);
+    const outFile = `/tmp/sw-out-${marker}`;
+    const errFile = `/tmp/sw-err-${marker}`;
+    const wrapped =
+      `(${cmd}) >${outFile} 2>${errFile}; __rc=$?; ` +
+      `printf '__SW_OUT__=%s\\n__SW_ERR__=%s\\n' "$(base64 < ${outFile} | tr -d '\\n')" "$(base64 < ${errFile} | tr -d '\\n')"; ` +
+      `rm -f ${outFile} ${errFile}; exit $__rc`;
+
+    const timeoutSec = Math.max(1, Math.ceil(request.timeoutMs / 1000));
+    let ran: { exitCode: number; result: string; stdout?: string; stderr?: string };
+    try {
+      ran = await this.execToolbox(dest, sandboxId, wrapped, timeoutSec, cx.signal, request.machine);
+    } catch (err) {
+      if (fromCache && !(err instanceof Refusal)) {
+        this.runningCache.delete(request.machine);
+        const refreshed = await resolveTarget(false);
+        if ("kind" in refreshed) return refreshed;
+        sandboxId = refreshed.id;
+        dest = refreshed.dest;
+        ran = await this.execToolbox(dest, sandboxId, wrapped, timeoutSec, cx.signal, request.machine);
+      } else {
+        throw err;
+      }
+    }
+    if (ran.stdout !== undefined || ran.stderr !== undefined) {
+      if (ran.stdout) await output.stdout(ran.stdout);
+      if (ran.stderr) await output.stderr(ran.stderr);
+      return Ran.exited(ran.exitCode);
+    }
+
+    const outMatch = ran.result.match(/__SW_OUT__=([A-Za-z0-9+/=]*)/);
+    const errMatch = ran.result.match(/__SW_ERR__=([A-Za-z0-9+/=]*)/);
+    if (outMatch || errMatch) {
+      if (outMatch?.[1]) await output.stdout(Buffer.from(outMatch[1], "base64"));
+      if (errMatch?.[1]) await output.stderr(Buffer.from(errMatch[1], "base64"));
+      return Ran.exited(ran.exitCode);
+    }
+    if (ran.result) await output.stdout(ran.result);
+    return Ran.exited(ran.exitCode);
+  }
+
+  async capture(cx: EffectContext, target: Target): Promise<CaptureReceipt> {
+    const prev = await orUnknown("checkpoint", () => this.fetchOperation(cx.key, cx.signal));
+    if (prev.found && prev.source === "endpoint" && prev.operation.status >= 200 && prev.operation.status < 300) {
+      const data = prev.operation.response as { capture: string; sandbox: DaytonaSandbox };
+      return { action: "checkpoint", capture: data.capture, resource: sandboxToResource(data.sandbox, this.defaultMemMiB), repeated: true, native: data as unknown as JsonValue };
+    }
+
+    const sandboxes = await orUnknown("checkpoint", async () => (await this.listSandboxes(cx.signal)).sandboxes);
+    const found = sandboxes.find((sb) => sandboxForgeName(sb) === target.resource);
+    if (!found) admitVerb("capture", target.resource, { kind: "unlisted" });
+    admitVerb("capture", target.resource, { kind: "listed", state: mapDaytonaState(found!.state) });
+    if (target.generation !== undefined && (found!.generation ?? 1) !== target.generation) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${target.resource} is at generation ${found!.generation ?? 1}, not ${target.generation}`)
+        .withAction("checkpoint")
+        .withResource(target.resource);
+    }
+
+    const snapName = daytonaSnapshotNameFor(this.instanceId, cx.key);
+    const res = await this.apiHttp("checkpoint", {
+      method: "POST",
+      path: `/sandbox/${encodeURIComponent(found!.id)}/snapshot`,
+      json: { name: snapName },
+      headers: { "Idempotency-Key": cx.key },
+      timeoutMs: 120_000,
+      signal: cx.signal,
+    });
+    if (res.status === 200 || res.status === 201 || res.status === 202) {
+      return {
+        action: "checkpoint",
+        capture: snapName,
+        resource: sandboxToResource(found!, this.defaultMemMiB),
+        repeated: res.header("idempotent-replayed") === "true",
+        native: { capture: snapName, snapshot: res.json<unknown>(), sandbox: found } as unknown as JsonValue,
+      };
+    }
+    throw new Refusal(Reason.SW_PROVIDER_FAILED, parseError(res).message ?? `snapshot ${target.resource} failed with HTTP ${res.status}`)
+      .withAction("checkpoint")
+      .withResource(target.resource);
+  }
+
+  private ownsSnapshot(name: string): boolean {
+    return !name.startsWith("forge-") || name.startsWith(`forge-${slugifyInstance(this.instanceId)}-`);
+  }
+
+  async restore(cx: EffectContext, request: RestoreRequest): Promise<CaptureReceipt> {
+    const prev = await orUnknown("restore", () => this.fetchOperation(cx.key, cx.signal));
+    if (prev.found && prev.source === "endpoint" && prev.operation.status >= 200 && prev.operation.status < 300) {
+      const sb = prev.operation.response as DaytonaSandbox;
+      return { action: "restore", capture: request.capture, resource: sandboxToResource(sb, this.defaultMemMiB), repeated: true, native: sb as unknown as JsonValue };
+    }
+
+    if (!this.ownsSnapshot(request.capture)) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `Daytona instance ${this.instanceId} holds no snapshot ${request.capture}`)
+        .withAction("restore")
+        .withResource(request.capture);
+    }
+
+    const sandboxes = await orUnknown("restore", async () => (await this.listSandboxes(cx.signal)).sandboxes);
+    let targetName: string;
+    let preserveId: string | undefined;
+
+    if ("in_place" in request.into) {
+      targetName = request.into.in_place.resource;
+      const existing = sandboxes.find((sb) => sandboxForgeName(sb) === targetName);
+      admitRestoreInto(request.into, existing ? { kind: "listed", state: mapDaytonaState(existing.state) } : { kind: "unlisted" });
+      if (existing && (existing.generation ?? 1) !== request.into.in_place.generation) {
+        throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${targetName} is at generation ${existing.generation ?? 1}, not ${request.into.in_place.generation}`)
+          .withAction("restore")
+          .withResource(targetName);
+      }
+      const snapListRes = await this.apiHttp("restore", { method: "GET", path: "/snapshots", signal: cx.signal });
+      if (snapListRes.status === 200) {
+        const sp = snapListRes.json<{ items?: DaytonaSnapshot[] } | DaytonaSnapshot[]>();
+        const items = Array.isArray(sp) ? sp : (sp.items ?? []);
+        if (!items.some((s) => s.name === request.capture || s.id === request.capture)) {
+          throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `snapshot ${request.capture} absent`).withAction("restore").withResource(request.capture);
+        }
+      }
+      const delRes = await this.apiHttp("restore", {
+        method: "DELETE",
+        path: `/sandbox/${encodeURIComponent(existing!.id)}`,
+        headers: { "Idempotency-Key": `${cx.key}-del` },
+        timeoutMs: 60_000,
+        signal: cx.signal,
+      });
+      if (delRes.status === 200 || delRes.status === 202 || delRes.status === 204 || delRes.status === 404) {
+        this.runningCache.delete(targetName);
+        await this.waitDeleted(existing!.id, `${cx.key}-del`, cx.signal);
+      }
+      preserveId = existing!.id;
+    } else {
+      targetName = request.into.new.name;
+      const byKey = sandboxes.find((sb) => readAttempt(sb.labels) === cx.key);
+      if (byKey) {
+        return { action: "restore", capture: request.capture, resource: sandboxToResource(byKey, this.defaultMemMiB), repeated: true, native: byKey as unknown as JsonValue };
+      }
+      const existing = sandboxes.find((sb) => sandboxForgeName(sb) === targetName);
+      admitRestoreInto(request.into, existing ? { kind: "listed", state: mapDaytonaState(existing.state) } : { kind: "unlisted" });
+    }
+
+    const labels = this.resolveLabels(cx, targetName);
+    const res = await this.apiHttp("restore", {
+      method: "POST",
+      path: "/sandbox",
+      json: {
+        name: targetName,
+        snapshot: request.capture,
+        ...(preserveId ? { preserveId } : {}),
+        labels,
+        autoStopInterval: this.config.auto_stop_minutes ?? DEFAULT_AUTO_STOP_MINUTES,
+        ...(this.config.region ? { target: this.config.region } : {}),
+      },
+      headers: { "Idempotency-Key": cx.key },
+      timeoutMs: 90_000,
+      signal: cx.signal,
+    });
+    if (res.status === 200 || res.status === 201 || res.status === 202) {
+      const created = res.json<DaytonaSandbox>();
+      created.labels = { ...labels, ...(created.labels ?? {}) };
+      const settled = await this.waitSettled(created, cx.signal);
+      settled.labels = { ...labels, ...(settled.labels ?? {}) };
+      const { resource, native } = this.enrich(settled, await this.exposeConfiguredPorts(settled, cx.signal));
+      return { action: "restore", capture: request.capture, resource, repeated: res.header("idempotent-replayed") === "true", native };
+    }
+    const err = parseError(res);
+    if (res.status === 404) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, err.message ?? `snapshot ${request.capture} absent`).withAction("restore").withResource(request.capture);
+    }
+    throw new Refusal(Reason.SW_PROVIDER_FAILED, err.message ?? `restore ${request.capture} failed with HTTP ${res.status}`)
+      .withAction("restore")
+      .withResource(targetName);
+  }
+
+  async retire(cx: EffectContext, ref: CaptureRef): Promise<CaptureReceipt> {
+    const resource = this.fallbackResource(ref.resource);
+    const prev = await orUnknown("retire", () => this.fetchOperation(cx.key, cx.signal));
+    if (prev.found && prev.source === "endpoint" && prev.operation.status >= 200 && prev.operation.status < 300) {
+      return { action: "retire", capture: ref.capture, resource, repeated: true, native: prev.operation.response as JsonValue };
+    }
+    if (!this.ownsSnapshot(ref.capture)) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `Daytona instance ${this.instanceId} holds no snapshot ${ref.capture}`)
+        .withAction("retire")
+        .withResource(ref.capture);
+    }
+
+    const listRes = await this.apiHttp("retire", { method: "GET", path: "/snapshots", signal: cx.signal });
+    if (listRes.status !== 200) throw new OutcomeUnknown("retire", `GET /snapshots returned HTTP ${listRes.status}`);
+    const payload = listRes.json<{ items?: DaytonaSnapshot[] } | DaytonaSnapshot[]>();
+    const items = Array.isArray(payload) ? payload : (payload.items ?? []);
+    const snap = items.find((s) => s.name === ref.capture || s.id === ref.capture);
+    if (!snap) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `Daytona holds no snapshot ${ref.capture}`)
+        .withAction("retire")
+        .withResource(ref.capture);
+    }
+
+    const delRes = await this.apiHttp("retire", {
+      method: "DELETE",
+      path: `/snapshots/${encodeURIComponent(snap.id)}`,
+      headers: { "Idempotency-Key": cx.key },
+      signal: cx.signal,
+    });
+    if (delRes.status === 200 || delRes.status === 202 || delRes.status === 204) {
+      return { action: "retire", capture: ref.capture, resource, repeated: delRes.header("idempotent-replayed") === "true", native: snap as unknown as JsonValue };
+    }
+    const err = parseError(delRes);
+    throw new Refusal(
+      Reason.SW_PROVIDER_FAILED,
+      delRes.status === 403
+        ? (err.message ?? `Daytona API key lacks delete:snapshots permission for ${ref.capture} (HTTP 403)`)
+        : (err.message ?? `retire ${ref.capture} failed with HTTP ${delRes.status}`),
+    )
+      .withAction("retire")
+      .withResource(ref.capture);
+  }
+
+  async lookup(cx: LookupContext, attempted: Attempted): Promise<Found> {
+    const opKey = attempted.verb === "start" || attempted.verb === "stop" ? `${cx.key}:${attempted.verb}` : cx.key;
+    let opRes: Awaited<ReturnType<DaytonaInstance["fetchOperation"]>>;
+    try {
+      opRes = await this.fetchOperation(opKey, cx.signal);
+    } catch (err) {
+      return FoundResult.unknown(`could not read Daytona operation ${cx.key}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (!opRes.found || opRes.source !== "endpoint") {
+      if (attempted.verb === "run") return FoundResult.unknown(`Daytona holds no command ledger for key ${cx.key}`);
+      if (opRes.revision !== undefined) return FoundResult.absent(`Daytona at revision ${opRes.revision} holds no write under key ${cx.key}`);
+      return await defaultLookupByAttempt(this, cx, attempted, {
+        instanceId: this.instanceId,
+        matchAttempt: (r, key) => readAttempt(r.metadata) === key,
+      });
+    }
+
+    const op = opRes.operation;
+    if (op.status >= 400) {
+      return attempted.verb === "run"
+        ? FoundResult.unknown(`Daytona refused command under key ${cx.key} with HTTP ${op.status}`)
+        : FoundResult.absent(`Daytona refused ${op.method} ${op.path} with HTTP ${op.status}`);
+    }
+    switch (attempted.verb) {
+      case "allocate":
+      case "delete": {
+        const sb = op.response as DaytonaSandbox;
+        return FoundResult.completedAllocated({ action: attempted.verb === "allocate" ? "create" : "delete", resource: sandboxToResource(sb, this.defaultMemMiB), repeated: true, native: sb as unknown as JsonValue });
+      }
+      case "start":
+      case "stop": {
+        const payload = op.response as { sandbox: DaytonaSandbox; changed: boolean };
+        return FoundResult.completedMoved({ action: attempted.verb, resource: sandboxToResource(payload.sandbox, this.defaultMemMiB), changed: payload.changed, repeated: true, native: payload as unknown as JsonValue });
+      }
+      case "capture": {
+        const payload = op.response as { capture: string; sandbox: DaytonaSandbox };
+        return FoundResult.completedCaptured({ action: "checkpoint", capture: payload.capture, resource: sandboxToResource(payload.sandbox, this.defaultMemMiB), repeated: true, native: payload as unknown as JsonValue });
+      }
+      case "restore": {
+        const sb = op.response as DaytonaSandbox;
+        return FoundResult.completedCaptured({ action: "restore", capture: attempted.request.capture, resource: sandboxToResource(sb, this.defaultMemMiB), repeated: true, native: sb as unknown as JsonValue });
+      }
+      case "retire":
+        return FoundResult.completedCaptured({ action: "retire", capture: attempted.request.capture, resource: this.fallbackResource(attempted.request.resource), repeated: true, native: op.response as JsonValue });
+      case "run":
+        return FoundResult.unknown(`Daytona command under key ${cx.key} is not replayed from lookup`);
+    }
+  }
+
+  async economics(cx: ReadContext): Promise<ProviderEconomics> {
+    let activeCount = 0;
+    try {
+      activeCount = (await this.listSandboxes(cx.signal)).allCount;
+    } catch {
+      // Static rate card fallback.
+    }
+    const allTiers: PriceTier[] = (Object.entries(DAYTONA_TIERS) as Array<[DaytonaSize, (typeof DAYTONA_TIERS)[DaytonaSize]]>).map(
+      ([size, spec]) => ({ size, vcpu: spec.vcpu, memory_mib: spec.memory_gib * 1024, running_usd_per_hour: spec.rate, stopped_usd_per_day: spec.stopped_day, available: true }),
+    );
+    const pinned = this.config.size ? allTiers.filter((t) => t.size === this.config.size) : allTiers;
+    const notesParts: string[] = [];
+    if (this.config.snapshot) notesParts.push(`from ${this.config.snapshot}`);
+    if (this.config.auto_stop_minutes) notesParts.push(`ttl ${this.config.auto_stop_minutes}m`);
+    const bench = readBenchmarkNote(this.instanceId, { overridePath: this.config.benchmark_history_path, kind: "daytona" });
+    if (bench) notesParts.push(bench);
+    notesParts.push("Daytona PAYG ($0.0504/vCPU-h + $0.0162/GiB-h; first 5 GiB disk free; $200 signup credit)");
+
+    const region = this.config.region ?? "eu";
+    return {
+      currency: "USD",
+      billing_model: "payg",
+      source: "provider_default",
+      as_of: "2026-11-25",
+      observed_at: cx.clock.now().toISOString(),
+      tiers: pinned.length > 0 ? pinned : allTiers,
+      data_locality: { region, residency: inferResidencyFromRegion(region) ?? "eu", jurisdiction: "us_entity" },
+      quotas: { active_sandboxes: { used: activeCount, limit: 100, remaining: Math.max(0, 100 - activeCount) }, can_start: true },
+      notes: notesParts.join(" · "),
+    };
+  }
+
+  async preview(cx: ReadContext, machine: string, port: number): Promise<PreviewAccess> {
+    const { sandboxes } = await this.listSandboxes(cx.signal);
+    const found = sandboxes.find((sb) => sandboxForgeName(sb) === machine);
+    if (!found) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no sandbox ${machine}`)
+        .withAction("preview")
+        .withResource(machine);
+    }
+    const res = await this.apiHttp("preview", { method: "GET", path: `/sandbox/${encodeURIComponent(found.id)}/ports/${port}/preview-url`, signal: cx.signal });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Refusal(Reason.SW_PROVIDER_FAILED, `Daytona preview-url returned HTTP ${res.status}`).withAction("preview").withResource(machine);
+    }
+    const parsed = res.json<{ url?: string; token?: string }>();
+    if (!parsed.url) {
+      throw new Refusal(Reason.SW_PROVIDER_FAILED, `Daytona preview-url returned no url`).withAction("preview").withResource(machine);
+    }
+    return {
+      url: parsed.url.replace(/\/+$/, ""),
+      token_protected: Boolean(parsed.token),
+      headers: parsed.token ? { "X-Daytona-Preview-Token": parsed.token } : {},
+    };
+  }
+
+  async checkReady(step: string): Promise<ReadinessReading> {
+    if (step !== "api") {
+      throw new Refusal(Reason.SW_PROVIDER_ACTION_UNSUPPORTED, `daytona has no readiness step ${step}`);
+    }
+    try {
+      const { allCount } = await this.listSandboxes();
+      return { holds: true, detail: `Daytona API reachable (${allCount} sandboxes visible)` };
+    } catch (err) {
+      return {
+        holds: false,
+        detail: err instanceof Error ? err.message : String(err),
+        fix: "Set DAYTONA_API_KEY in ~/.config/somewhere/secrets.env and verify Daytona API reachability.",
+      };
+    }
+  }
+}
+
+export function createDaytonaProvider(options?: {
+  apiBase?: string;
+  toolboxEuBase?: string;
+  toolboxUsBase?: string;
+  pollIntervalMs?: number;
+  deleteWaitTimeoutMs?: number;
+  deleteRetryAfterPolls?: number;
+}): ComputeProviderApp<DaytonaConfig, DaytonaInstance> {
+  const apiBase = (options?.apiBase ?? DEFAULT_DAYTONA_API_BASE).replace(/\/+$/, "");
+  const toolboxEuBase = (options?.toolboxEuBase ?? DEFAULT_DAYTONA_TOOLBOX_EU_BASE).replace(/\/+$/, "");
+  const toolboxUsBase = (options?.toolboxUsBase ?? DEFAULT_DAYTONA_TOOLBOX_US_BASE).replace(/\/+$/, "");
+  const timing = {
+    pollIntervalMs: options?.pollIntervalMs,
+    deleteWaitTimeoutMs: options?.deleteWaitTimeoutMs,
+    deleteRetryAfterPolls: options?.deleteRetryAfterPolls,
+  };
+
+  return defineComputeProvider<DaytonaConfig, DaytonaInstance>({
+    kind: "daytona",
+    package: { bundle: "sw-kind-daytona", version: "0.1.0", publisher: "forge" },
+    verbs: ["inventory", "allocate", "delete", "start", "stop", "run", "capture", "restore"],
+    defaultTtlSeconds: DEFAULT_TTL_SECONDS,
+    configSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        size: { type: "string", enum: ["small", "medium", "large"] },
+        snapshot: { type: "string", minLength: 1 },
+        region: { type: "string", enum: ["eu", "us"] },
+        cpu: { type: "integer", minimum: 1, maximum: 16 },
+        memory_gib: { type: "integer", minimum: 1, maximum: 64 },
+        disk_gib: { type: "integer", minimum: 1, maximum: 100 },
+        auto_stop_minutes: { type: "integer", minimum: 1, maximum: 1440 },
+        expose_ports: { type: "array", items: { type: "integer", minimum: 1, maximum: 65535 } },
+        max_memory_mib: { type: "integer", minimum: 512, maximum: 65536 },
+        benchmark_history_path: { type: "string", minLength: 1 },
+      },
+    },
+    describe: {
+      constraints: { architectures: ["amd64"], isolation: "container", persistence: "persistent", max_memory_mib: 65536, allocation: "allocate" },
+      narrowing: { max_memory_mib: "/max_memory_mib" },
+      destinations: [
+        { kind: "https", name: DEST_API, base: apiBase, account: "DAYTONA_API_KEY", credential: { kind: "bearer" } },
+        { kind: "https", name: DEST_TOOLBOX_EU, base: toolboxEuBase, account: "DAYTONA_API_KEY", credential: { kind: "bearer" } },
+        { kind: "https", name: DEST_TOOLBOX_US, base: toolboxUsBase, account: "DAYTONA_API_KEY", credential: { kind: "bearer" } },
+      ],
+      ready: ["api"],
+      economics: true,
+      sealed: { pointers: ["/capture"], pattern: "^[a-z0-9][a-z0-9-]{0,62}$" },
+      inFlight: 4,
+    },
+    configure(config, setup) {
+      return new DaytonaInstance(setup.instance, config ?? {}, setup.net, apiBase, timing);
+    },
+  });
+}

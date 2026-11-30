@@ -1,0 +1,1505 @@
+{
+  "cases": [
+    {
+      "case": "workspace.edit.v1: arguments that are a sequence",
+      "error": {
+        "code": "failed",
+        "message": "missing field `repository`",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.edit.v1: arguments that are a string",
+      "error": {
+        "code": "failed",
+        "message": "invalid type: string \"local/int-9313\", expected struct Request",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.edit.v1: an unknown member",
+      "error": {
+        "code": "failed",
+        "message": "unknown field `colour`, expected one of `machine`, `instance`, `repository`, `repositories`, `root`, `command`, `step`, `operation`, `from`",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.edit.v1: no repository",
+      "error": {
+        "code": "failed",
+        "message": "missing field `repository`",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.edit.v1: no machine",
+      "error": {
+        "code": "failed",
+        "message": "missing field `machine`",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.edit.v1: a machine that is a number",
+      "error": {
+        "code": "failed",
+        "message": "invalid type: integer `7`, expected a string",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.edit.v1: a blank machine",
+      "error": {
+        "code": "failed",
+        "message": "the arguments need a machine",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.edit.v1: a repository outside the stack",
+      "error": {
+        "code": "failed",
+        "message": "\"../etc\" is not a path under the guest user's home: a relative path such as work/app, with no . or .. part",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.edit.v1: a further repository that is absolute",
+      "error": {
+        "code": "failed",
+        "message": "\"/etc\" is not a path under the guest user's home: a relative path such as work/app, with no . or .. part",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.edit.v1: repositories that are a string",
+      "error": {
+        "code": "failed",
+        "message": "invalid type: string \"web\", expected a sequence",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.edit.v1: run outside the driver",
+      "error": {
+        "code": "failed",
+        "message": "a workspace step runs through interact",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.revert.v1: arguments that are a sequence",
+      "error": {
+        "code": "failed",
+        "message": "missing field `repository`",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.revert.v1: arguments that are a string",
+      "error": {
+        "code": "failed",
+        "message": "invalid type: string \"local/int-9313\", expected struct Request",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.revert.v1: an unknown member",
+      "error": {
+        "code": "failed",
+        "message": "unknown field `colour`, expected one of `machine`, `instance`, `repository`, `repositories`, `root`, `command`, `step`, `operation`, `from`",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.revert.v1: no repository",
+      "error": {
+        "code": "failed",
+        "message": "missing field `repository`",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.revert.v1: no machine",
+      "error": {
+        "code": "failed",
+        "message": "missing field `machine`",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.revert.v1: a machine that is a number",
+      "error": {
+        "code": "failed",
+        "message": "invalid type: integer `7`, expected a string",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.revert.v1: a blank machine",
+      "error": {
+        "code": "failed",
+        "message": "the arguments need a machine",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.revert.v1: a repository outside the stack",
+      "error": {
+        "code": "failed",
+        "message": "\"../etc\" is not a path under the guest user's home: a relative path such as work/app, with no . or .. part",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.revert.v1: a further repository that is absolute",
+      "error": {
+        "code": "failed",
+        "message": "\"/etc\" is not a path under the guest user's home: a relative path such as work/app, with no . or .. part",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.revert.v1: repositories that are a string",
+      "error": {
+        "code": "failed",
+        "message": "invalid type: string \"web\", expected a sequence",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.revert.v1: run outside the driver",
+      "error": {
+        "code": "failed",
+        "message": "a workspace step runs through interact",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.combine.v1: arguments that are a sequence",
+      "error": {
+        "code": "failed",
+        "message": "missing field `repository`",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.combine.v1: arguments that are a string",
+      "error": {
+        "code": "failed",
+        "message": "invalid type: string \"local/int-9313\", expected struct Request",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.combine.v1: an unknown member",
+      "error": {
+        "code": "failed",
+        "message": "unknown field `colour`, expected one of `machine`, `instance`, `repository`, `repositories`, `root`, `command`, `step`, `operation`, `from`",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.combine.v1: no repository",
+      "error": {
+        "code": "failed",
+        "message": "missing field `repository`",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.combine.v1: no machine",
+      "error": {
+        "code": "failed",
+        "message": "missing field `machine`",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.combine.v1: a machine that is a number",
+      "error": {
+        "code": "failed",
+        "message": "invalid type: integer `7`, expected a string",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.combine.v1: a blank machine",
+      "error": {
+        "code": "failed",
+        "message": "the arguments need a machine",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.combine.v1: a repository outside the stack",
+      "error": {
+        "code": "failed",
+        "message": "\"../etc\" is not a path under the guest user's home: a relative path such as work/app, with no . or .. part",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.combine.v1: a further repository that is absolute",
+      "error": {
+        "code": "failed",
+        "message": "\"/etc\" is not a path under the guest user's home: a relative path such as work/app, with no . or .. part",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.combine.v1: repositories that are a string",
+      "error": {
+        "code": "failed",
+        "message": "invalid type: string \"web\", expected a sequence",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.combine.v1: run outside the driver",
+      "error": {
+        "code": "failed",
+        "message": "a workspace step runs through interact",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "edit: no command",
+      "error": {
+        "code": "failed",
+        "message": "an edit step names the command it runs",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "edit: an empty command",
+      "error": {
+        "code": "failed",
+        "message": "an edit step names the command it runs",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "edit: a blank program",
+      "error": {
+        "code": "failed",
+        "message": "an edit step names the command it runs",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "edit: no writer Lease",
+      "error": {
+        "code": "failed",
+        "message": "the step holds no writer Lease",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "edit: a compatible read Lease only",
+      "error": {
+        "code": "failed",
+        "message": "the step holds no writer Lease",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "edit: a resource Lease only",
+      "error": {
+        "code": "failed",
+        "message": "the step holds no writer Lease",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "edit: an instance no checkout",
+      "error": {
+        "code": "failed",
+        "message": "this daemon reaches no checkout of nowhere/int-9313: name the machine as provider/name, as the machines View does",
+        "reason": "SW_WORKSPACE_UNREACHABLE",
+        "retryable": false
+      }
+    },
+    {
+      "case": "edit: an instance argument that names none",
+      "error": {
+        "code": "failed",
+        "message": "this daemon reaches no checkout of int-9313: name the machine as provider/name, as the machines View does",
+        "reason": "SW_WORKSPACE_UNREACHABLE",
+        "retryable": false
+      }
+    },
+    {
+      "case": "edit: the machine at rest",
+      "error": {
+        "code": "failed",
+        "message": "int-9313 is stopped; a workspace step starts nothing. Start it with machine.start.v1, then ask again.",
+        "reason": "SW_WORKSPACE_AT_REST",
+        "retryable": false
+      }
+    },
+    {
+      "case": "edit: the state does not read",
+      "error": {
+        "code": "failed",
+        "message": "SW_PROVIDER_FAILED: the checkout's state failed",
+        "reason": "SW_PROVIDER_FAILED",
+        "retryable": false
+      }
+    },
+    {
+      "case": "edit: the command does not run",
+      "error": {
+        "code": "failed",
+        "message": "SW_PROVIDER_FAILED: the checkout's run failed",
+        "reason": "SW_PROVIDER_FAILED",
+        "retryable": false
+      }
+    },
+    {
+      "case": "edit: a step",
+      "receipt": {
+        "native": {
+          "exit_code": 0,
+          "touched": 1,
+          "workspace": "ws:local/int-9313#app"
+        },
+        "output": {
+          "exit_code": 0,
+          "generation": 1,
+          "step": "agent-a",
+          "touched": [
+            "src/a.txt"
+          ],
+          "workspace": "ws:local/int-9313#app"
+        },
+        "provider": "local",
+        "resource_generation": null,
+        "summary": "Step agent-a touched 1 files in app; the workspace is at Generation 1."
+      },
+      "step": {
+        "generation": 1,
+        "key": "agent-a",
+        "snapshot": {
+          "at": {
+            "standing": "complete"
+          },
+          "files": [
+            {
+              "after": {
+                "digest": "a2",
+                "status": " M"
+              },
+              "content": "YTE=",
+              "path": "src/a.txt"
+            }
+          ],
+          "repository": "app",
+          "revision": "rev1",
+          "workspace": "ws:local/int-9313#app"
+        },
+        "touched": [
+          "src/a.txt"
+        ],
+        "workspace": "ws:local/int-9313#app"
+      }
+    },
+    {
+      "case": "edit: a named step by the instance argument, in a workspace of three",
+      "receipt": {
+        "native": {
+          "exit_code": 0,
+          "touched": 1,
+          "workspace": "ws:local/int-9313#app"
+        },
+        "output": {
+          "exit_code": 0,
+          "generation": 5,
+          "step": "named",
+          "touched": [
+            "src/new.txt"
+          ],
+          "workspace": "ws:local/int-9313#app"
+        },
+        "provider": "local",
+        "resource_generation": null,
+        "summary": "Step named touched 1 files in app; the workspace is at Generation 5."
+      },
+      "step": {
+        "generation": 5,
+        "key": "named",
+        "snapshot": {
+          "at": {
+            "standing": "complete"
+          },
+          "files": [
+            {
+              "after": {
+                "digest": "n",
+                "status": "??"
+              },
+              "path": "src/new.txt"
+            }
+          ],
+          "repository": "app",
+          "revision": "rev1",
+          "workspace": "ws:local/int-9313#app"
+        },
+        "touched": [
+          "src/new.txt"
+        ],
+        "workspace": "ws:local/int-9313#app"
+      }
+    },
+    {
+      "case": "edit: a bare machine on the host's instance",
+      "receipt": {
+        "native": {
+          "exit_code": 0,
+          "touched": 1,
+          "workspace": "ws:local/int-9313#app"
+        },
+        "output": {
+          "exit_code": 0,
+          "generation": 1,
+          "step": "agent-a",
+          "touched": [
+            "src/b.txt"
+          ],
+          "workspace": "ws:local/int-9313#app"
+        },
+        "provider": "local",
+        "resource_generation": null,
+        "summary": "Step agent-a touched 1 files in app; the workspace is at Generation 1."
+      },
+      "step": {
+        "generation": 1,
+        "key": "agent-a",
+        "snapshot": {
+          "at": {
+            "standing": "complete"
+          },
+          "files": [
+            {
+              "after": {
+                "status": " D"
+              },
+              "content": "YjE=",
+              "path": "src/b.txt"
+            }
+          ],
+          "repository": "app",
+          "revision": "rev1",
+          "workspace": "ws:local/int-9313#app"
+        },
+        "touched": [
+          "src/b.txt"
+        ],
+        "workspace": "ws:local/int-9313#app"
+      }
+    },
+    {
+      "case": "edit: the machine qualified by its kind",
+      "receipt": {
+        "native": {
+          "exit_code": 0,
+          "touched": 1,
+          "workspace": "ws:local/int-9313#app"
+        },
+        "output": {
+          "exit_code": 0,
+          "generation": 1,
+          "step": "agent-a",
+          "touched": [
+            "src/b.txt"
+          ],
+          "workspace": "ws:local/int-9313#app"
+        },
+        "provider": "local",
+        "resource_generation": null,
+        "summary": "Step agent-a touched 1 files in app; the workspace is at Generation 1."
+      },
+      "step": {
+        "generation": 1,
+        "key": "agent-a",
+        "snapshot": {
+          "at": {
+            "standing": "complete"
+          },
+          "files": [
+            {
+              "after": {
+                "digest": "b2",
+                "status": " M"
+              },
+              "content": "YjE=",
+              "path": "src/b.txt"
+            }
+          ],
+          "repository": "app",
+          "revision": "rev1",
+          "workspace": "ws:local/int-9313#app"
+        },
+        "touched": [
+          "src/b.txt"
+        ],
+        "workspace": "ws:local/int-9313#app"
+      }
+    },
+    {
+      "case": "edit: a command that exits 3",
+      "receipt": {
+        "native": {
+          "exit_code": 3,
+          "touched": 0,
+          "workspace": "ws:local/int-9313#app"
+        },
+        "output": {
+          "exit_code": 3,
+          "generation": 1,
+          "step": "agent-a",
+          "touched": [],
+          "workspace": "ws:local/int-9313#app"
+        },
+        "provider": "local",
+        "resource_generation": null,
+        "summary": "Step agent-a exited 3 and touched 0 files in app; the workspace is at Generation 1."
+      },
+      "step": {
+        "generation": 1,
+        "key": "agent-a",
+        "snapshot": {
+          "at": {
+            "standing": "complete"
+          },
+          "files": [],
+          "repository": "app",
+          "revision": "rev1",
+          "workspace": "ws:local/int-9313#app"
+        },
+        "touched": [],
+        "workspace": "ws:local/int-9313#app"
+      }
+    },
+    {
+      "case": "edit: a path already changed",
+      "receipt": {
+        "native": {
+          "exit_code": 0,
+          "touched": 1,
+          "workspace": "ws:local/int-9313#app"
+        },
+        "output": {
+          "exit_code": 0,
+          "generation": 1,
+          "step": "agent-a",
+          "touched": [
+            "src/a.txt"
+          ],
+          "workspace": "ws:local/int-9313#app"
+        },
+        "provider": "local",
+        "resource_generation": null,
+        "summary": "Step agent-a touched 1 files in app; the workspace is at Generation 1."
+      },
+      "step": {
+        "generation": 1,
+        "key": "agent-a",
+        "snapshot": {
+          "at": {
+            "standing": "complete"
+          },
+          "files": [
+            {
+              "after": {
+                "digest": "a3",
+                "status": " M"
+              },
+              "before": {
+                "digest": "dirty",
+                "status": " M"
+              },
+              "content": "ZGlydHk=",
+              "path": "src/a.txt"
+            }
+          ],
+          "repository": "app",
+          "revision": "rev1",
+          "workspace": "ws:local/int-9313#app"
+        },
+        "touched": [
+          "src/a.txt"
+        ],
+        "workspace": "ws:local/int-9313#app"
+      }
+    },
+    {
+      "case": "edit: a snapshot over the limit",
+      "receipt": {
+        "native": {
+          "exit_code": 0,
+          "touched": 1,
+          "workspace": "ws:local/int-9313#app"
+        },
+        "output": {
+          "exit_code": 0,
+          "generation": 1,
+          "step": "agent-a",
+          "touched": [
+            "src/a.txt"
+          ],
+          "workspace": "ws:local/int-9313#app"
+        },
+        "provider": "local",
+        "resource_generation": null,
+        "summary": "Step agent-a touched 1 files in app; the workspace is at Generation 1."
+      },
+      "step": {
+        "generation": 1,
+        "key": "agent-a",
+        "snapshot": {
+          "at": {
+            "gap": "over_limit",
+            "limit": 4194304,
+            "standing": "incomplete"
+          },
+          "files": [
+            {
+              "after": {
+                "digest": "a2",
+                "status": " M"
+              },
+              "content": "YTE=",
+              "path": "src/a.txt"
+            }
+          ],
+          "repository": "app",
+          "revision": "rev1",
+          "workspace": "ws:local/int-9313#app"
+        },
+        "touched": [
+          "src/a.txt"
+        ],
+        "workspace": "ws:local/int-9313#app"
+      }
+    },
+    {
+      "case": "edit: a commit that moves the revision",
+      "receipt": {
+        "native": {
+          "exit_code": 0,
+          "touched": 0,
+          "workspace": "ws:local/int-9313#app"
+        },
+        "output": {
+          "exit_code": 0,
+          "generation": 1,
+          "step": "agent-a",
+          "touched": [],
+          "workspace": "ws:local/int-9313#app"
+        },
+        "provider": "local",
+        "resource_generation": null,
+        "summary": "Step agent-a touched 0 files in app; the workspace is at Generation 1."
+      },
+      "step": {
+        "generation": 1,
+        "key": "agent-a",
+        "snapshot": {
+          "at": {
+            "from": "rev1",
+            "gap": "revision_moved",
+            "standing": "incomplete",
+            "to": "rev2"
+          },
+          "files": [],
+          "repository": "app",
+          "revision": "rev1",
+          "workspace": "ws:local/int-9313#app"
+        },
+        "touched": [],
+        "workspace": "ws:local/int-9313#app"
+      }
+    },
+    {
+      "case": "revert: no writer Lease",
+      "error": {
+        "code": "failed",
+        "message": "the step holds no writer Lease",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "revert: an instance no checkout",
+      "error": {
+        "code": "failed",
+        "message": "this daemon reaches no checkout of nowhere/int-9313: name the machine as provider/name, as the machines View does",
+        "reason": "SW_WORKSPACE_UNREACHABLE",
+        "retryable": false
+      }
+    },
+    {
+      "case": "revert: the machine at rest",
+      "error": {
+        "code": "failed",
+        "message": "op_00000000000000000000000001 committed no step to ws:local/int-9313#app",
+        "reason": "SW_WORKSPACE_STEP_UNKNOWN",
+        "retryable": false
+      }
+    },
+    {
+      "case": "revert: no step committed",
+      "error": {
+        "code": "failed",
+        "message": "op_00000000000000000000000001 committed no step to ws:local/int-9313#app",
+        "reason": "SW_WORKSPACE_STEP_UNKNOWN",
+        "retryable": false
+      }
+    },
+    {
+      "case": "revert: no operation named",
+      "error": {
+        "code": "failed",
+        "message": " committed no step to ws:local/int-9313#app",
+        "reason": "SW_WORKSPACE_STEP_UNKNOWN",
+        "retryable": false
+      }
+    },
+    {
+      "case": "revert: the edit it reverts",
+      "receipt": {
+        "native": {
+          "exit_code": 0,
+          "touched": 1,
+          "workspace": "ws:local/int-9313#app"
+        },
+        "output": {
+          "exit_code": 0,
+          "generation": 1,
+          "step": "agent-a",
+          "touched": [
+            "src/a.txt"
+          ],
+          "workspace": "ws:local/int-9313#app"
+        },
+        "provider": "local",
+        "resource_generation": null,
+        "summary": "Step agent-a touched 1 files in app; the workspace is at Generation 1."
+      },
+      "step": {
+        "generation": 1,
+        "key": "agent-a",
+        "snapshot": {
+          "at": {
+            "standing": "complete"
+          },
+          "files": [
+            {
+              "after": {
+                "digest": "a2",
+                "status": " M"
+              },
+              "content": "YTE=",
+              "path": "src/a.txt"
+            }
+          ],
+          "repository": "app",
+          "revision": "rev1",
+          "workspace": "ws:local/int-9313#app"
+        },
+        "touched": [
+          "src/a.txt"
+        ],
+        "workspace": "ws:local/int-9313#app"
+      }
+    },
+    {
+      "case": "revert: a step handed no snapshot",
+      "error": {
+        "code": "failed",
+        "message": "the step of op_00000000000000000000000001 cannot be restored: step agent-a at Generation 1 was handed no snapshot",
+        "reason": "SW_WORKSPACE_NO_SNAPSHOT",
+        "retryable": false
+      }
+    },
+    {
+      "case": "revert: a snapshot that does not read",
+      "error": {
+        "code": "failed",
+        "message": "the step of op_00000000000000000000000001 cannot be restored: missing field `repository`",
+        "reason": "SW_WORKSPACE_NO_SNAPSHOT",
+        "retryable": false
+      }
+    },
+    {
+      "case": "revert: another repository",
+      "error": {
+        "code": "failed",
+        "message": "the step ran in app, not the repository named",
+        "reason": "SW_WORKSPACE_STEP_REPOSITORY",
+        "retryable": false
+      }
+    },
+    {
+      "case": "revert: a step of another workspace",
+      "error": {
+        "code": "failed",
+        "message": "op_00000000000000000000000001 committed no step to ws:local/int-9313#app",
+        "reason": "SW_WORKSPACE_STEP_UNKNOWN",
+        "retryable": false
+      }
+    },
+    {
+      "case": "revert: content that does not decode",
+      "error": {
+        "code": "failed",
+        "message": "the step of op_00000000000000000000000001 cannot be restored: src/a.txt did not decode",
+        "reason": "SW_WORKSPACE_NO_SNAPSHOT",
+        "retryable": false
+      }
+    },
+    {
+      "case": "revert: a later edit of the same path",
+      "receipt": {
+        "native": {
+          "exit_code": 0,
+          "touched": 1,
+          "workspace": "ws:local/int-9313#app"
+        },
+        "output": {
+          "exit_code": 0,
+          "generation": 2,
+          "step": "agent-a",
+          "touched": [
+            "src/a.txt"
+          ],
+          "workspace": "ws:local/int-9313#app"
+        },
+        "provider": "local",
+        "resource_generation": null,
+        "summary": "Step agent-a touched 1 files in app; the workspace is at Generation 2."
+      },
+      "step": {
+        "generation": 2,
+        "key": "agent-a",
+        "snapshot": {
+          "at": {
+            "standing": "complete"
+          },
+          "files": [
+            {
+              "after": {
+                "digest": "a3",
+                "status": " M"
+              },
+              "before": {
+                "digest": "a2",
+                "status": " M"
+              },
+              "content": "YTI=",
+              "path": "src/a.txt"
+            }
+          ],
+          "repository": "app",
+          "revision": "rev1",
+          "workspace": "ws:local/int-9313#app"
+        },
+        "touched": [
+          "src/a.txt"
+        ],
+        "workspace": "ws:local/int-9313#app"
+      }
+    },
+    {
+      "case": "revert: overwritten by a later step",
+      "error": {
+        "code": "failed",
+        "message": "step agent-a (Generation 2) changed src/a.txt after the step; revert it first",
+        "reason": "SW_WORKSPACE_STEP_OVERWRITTEN",
+        "retryable": false
+      }
+    },
+    {
+      "case": "revert: a later step with no snapshot",
+      "error": {
+        "code": "failed",
+        "message": "the workspace moved past the step to Generation 2 without a snapshot to read",
+        "reason": "SW_WORKSPACE_CHAIN_BROKEN",
+        "retryable": false
+      }
+    },
+    {
+      "case": "revert: an edit then changed outside",
+      "receipt": {
+        "native": {
+          "exit_code": 0,
+          "touched": 1,
+          "workspace": "ws:local/int-9313#app"
+        },
+        "output": {
+          "exit_code": 0,
+          "generation": 1,
+          "step": "agent-a",
+          "touched": [
+            "src/a.txt"
+          ],
+          "workspace": "ws:local/int-9313#app"
+        },
+        "provider": "local",
+        "resource_generation": null,
+        "summary": "Step agent-a touched 1 files in app; the workspace is at Generation 1."
+      },
+      "step": {
+        "generation": 1,
+        "key": "agent-a",
+        "snapshot": {
+          "at": {
+            "standing": "complete"
+          },
+          "files": [
+            {
+              "after": {
+                "digest": "a2",
+                "status": " M"
+              },
+              "content": "YTE=",
+              "path": "src/a.txt"
+            }
+          ],
+          "repository": "app",
+          "revision": "rev1",
+          "workspace": "ws:local/int-9313#app"
+        },
+        "touched": [
+          "src/a.txt"
+        ],
+        "workspace": "ws:local/int-9313#app"
+      }
+    },
+    {
+      "case": "revert: changed outside Forge",
+      "error": {
+        "code": "failed",
+        "message": "src/a.txt changed since the step outside Forge; nothing was restored",
+        "reason": "SW_WORKSPACE_CHANGED_OUTSIDE",
+        "retryable": false
+      }
+    },
+    {
+      "case": "revert: a snapshot over the limit: its edit",
+      "receipt": {
+        "native": {
+          "exit_code": 0,
+          "touched": 1,
+          "workspace": "ws:local/int-9313#app"
+        },
+        "output": {
+          "exit_code": 0,
+          "generation": 1,
+          "step": "agent-a",
+          "touched": [
+            "src/a.txt"
+          ],
+          "workspace": "ws:local/int-9313#app"
+        },
+        "provider": "local",
+        "resource_generation": null,
+        "summary": "Step agent-a touched 1 files in app; the workspace is at Generation 1."
+      },
+      "step": {
+        "generation": 1,
+        "key": "agent-a",
+        "snapshot": {
+          "at": {
+            "gap": "over_limit",
+            "limit": 4194304,
+            "standing": "incomplete"
+          },
+          "files": [
+            {
+              "after": {
+                "digest": "a2",
+                "status": " M"
+              },
+              "content": "YTE=",
+              "path": "src/a.txt"
+            }
+          ],
+          "repository": "app",
+          "revision": "rev1",
+          "workspace": "ws:local/int-9313#app"
+        },
+        "touched": [
+          "src/a.txt"
+        ],
+        "workspace": "ws:local/int-9313#app"
+      }
+    },
+    {
+      "case": "revert: a snapshot over the limit",
+      "error": {
+        "code": "failed",
+        "message": "the step of op_00000000000000000000000001 cannot be restored: the changed files' content before the step was over 4194304 bytes",
+        "reason": "SW_WORKSPACE_NO_SNAPSHOT",
+        "retryable": false
+      }
+    },
+    {
+      "case": "revert: a step that moved the revision: its edit",
+      "receipt": {
+        "native": {
+          "exit_code": 0,
+          "touched": 0,
+          "workspace": "ws:local/int-9313#app"
+        },
+        "output": {
+          "exit_code": 0,
+          "generation": 1,
+          "step": "agent-a",
+          "touched": [],
+          "workspace": "ws:local/int-9313#app"
+        },
+        "provider": "local",
+        "resource_generation": null,
+        "summary": "Step agent-a touched 0 files in app; the workspace is at Generation 1."
+      },
+      "step": {
+        "generation": 1,
+        "key": "agent-a",
+        "snapshot": {
+          "at": {
+            "from": "rev1",
+            "gap": "revision_moved",
+            "standing": "incomplete",
+            "to": "rev2"
+          },
+          "files": [],
+          "repository": "app",
+          "revision": "rev1",
+          "workspace": "ws:local/int-9313#app"
+        },
+        "touched": [],
+        "workspace": "ws:local/int-9313#app"
+      }
+    },
+    {
+      "case": "revert: a step that moved the revision",
+      "error": {
+        "code": "failed",
+        "message": "the step of op_00000000000000000000000001 cannot be restored: the step moved the repository from rev1 to rev2; a revert cannot restore a commit",
+        "reason": "SW_WORKSPACE_NO_SNAPSHOT",
+        "retryable": false
+      }
+    },
+    {
+      "case": "revert: an edit to restore",
+      "receipt": {
+        "native": {
+          "exit_code": 0,
+          "touched": 1,
+          "workspace": "ws:local/int-9313#app"
+        },
+        "output": {
+          "exit_code": 0,
+          "generation": 1,
+          "step": "agent-a",
+          "touched": [
+            "src/a.txt"
+          ],
+          "workspace": "ws:local/int-9313#app"
+        },
+        "provider": "local",
+        "resource_generation": null,
+        "summary": "Step agent-a touched 1 files in app; the workspace is at Generation 1."
+      },
+      "step": {
+        "generation": 1,
+        "key": "agent-a",
+        "snapshot": {
+          "at": {
+            "standing": "complete"
+          },
+          "files": [
+            {
+              "after": {
+                "digest": "a2",
+                "status": " M"
+              },
+              "content": "YTE=",
+              "path": "src/a.txt"
+            }
+          ],
+          "repository": "app",
+          "revision": "rev1",
+          "workspace": "ws:local/int-9313#app"
+        },
+        "touched": [
+          "src/a.txt"
+        ],
+        "workspace": "ws:local/int-9313#app"
+      }
+    },
+    {
+      "case": "revert: restored",
+      "receipt": {
+        "native": {
+          "exit_code": 0,
+          "touched": 1,
+          "workspace": "ws:local/int-9313#app"
+        },
+        "output": {
+          "exit_code": 0,
+          "generation": 2,
+          "reverted": "op_00000000000000000000000001",
+          "step": "revert:op_00000000000000000000000001",
+          "touched": [
+            "src/a.txt"
+          ],
+          "workspace": "ws:local/int-9313#app"
+        },
+        "provider": "local",
+        "resource_generation": null,
+        "summary": "Restored 1 files the step of op_00000000000000000000000001 touched; nothing else changed. The workspace is at Generation 2."
+      },
+      "step": {
+        "generation": 2,
+        "key": "revert:op_00000000000000000000000001",
+        "snapshot": {
+          "at": {
+            "standing": "complete"
+          },
+          "files": [
+            {
+              "before": {
+                "digest": "a2",
+                "status": " M"
+              },
+              "content": "YTI=",
+              "path": "src/a.txt"
+            }
+          ],
+          "repository": "app",
+          "revision": "rev1",
+          "workspace": "ws:local/int-9313#app"
+        },
+        "touched": [
+          "src/a.txt"
+        ],
+        "workspace": "ws:local/int-9313#app"
+      }
+    },
+    {
+      "case": "revert: an edit whose restore fails",
+      "receipt": {
+        "native": {
+          "exit_code": 0,
+          "touched": 1,
+          "workspace": "ws:local/int-9313#app"
+        },
+        "output": {
+          "exit_code": 0,
+          "generation": 1,
+          "step": "agent-a",
+          "touched": [
+            "src/a.txt"
+          ],
+          "workspace": "ws:local/int-9313#app"
+        },
+        "provider": "local",
+        "resource_generation": null,
+        "summary": "Step agent-a touched 1 files in app; the workspace is at Generation 1."
+      },
+      "step": {
+        "generation": 1,
+        "key": "agent-a",
+        "snapshot": {
+          "at": {
+            "standing": "complete"
+          },
+          "files": [
+            {
+              "after": {
+                "digest": "a2",
+                "status": " M"
+              },
+              "content": "YTE=",
+              "path": "src/a.txt"
+            }
+          ],
+          "repository": "app",
+          "revision": "rev1",
+          "workspace": "ws:local/int-9313#app"
+        },
+        "touched": [
+          "src/a.txt"
+        ],
+        "workspace": "ws:local/int-9313#app"
+      }
+    },
+    {
+      "case": "revert: the write fails",
+      "error": {
+        "code": "failed",
+        "message": "SW_PROVIDER_FAILED: the checkout's write failed",
+        "reason": "SW_PROVIDER_FAILED",
+        "retryable": false
+      }
+    },
+    {
+      "case": "combine: refused",
+      "error": {
+        "code": "capability-unsupported",
+        "message": "combining web,api into ws:local/int-9313#app needs a three-way merge in a real repository, which this build does not have; nothing changed",
+        "reason": "SW_WORKSPACE_COMBINE_NOT_YET_SUPPORTED",
+        "retryable": false
+      }
+    },
+    {
+      "case": "combine: refused with no Lease",
+      "error": {
+        "code": "capability-unsupported",
+        "message": "combining  into  needs a three-way merge in a real repository, which this build does not have; nothing changed",
+        "reason": "SW_WORKSPACE_COMBINE_NOT_YET_SUPPORTED",
+        "retryable": false
+      }
+    },
+    {
+      "case": "edit: a content read fails",
+      "error": {
+        "code": "failed",
+        "message": "SW_PROVIDER_FAILED: the checkout's read failed",
+        "reason": "SW_PROVIDER_FAILED",
+        "retryable": false
+      }
+    },
+    {
+      "case": "edit: the machine stops before the command",
+      "error": {
+        "code": "failed",
+        "message": "int-9313 is stopping; a workspace step starts nothing. Start it with machine.start.v1, then ask again.",
+        "reason": "SW_WORKSPACE_AT_REST",
+        "retryable": false
+      }
+    },
+    {
+      "case": "revert: a content read fails: its edit",
+      "receipt": {
+        "native": {
+          "exit_code": 0,
+          "touched": 1,
+          "workspace": "ws:local/int-9313#app"
+        },
+        "output": {
+          "exit_code": 0,
+          "generation": 1,
+          "step": "agent-a",
+          "touched": [
+            "src/a.txt"
+          ],
+          "workspace": "ws:local/int-9313#app"
+        },
+        "provider": "local",
+        "resource_generation": null,
+        "summary": "Step agent-a touched 1 files in app; the workspace is at Generation 1."
+      },
+      "step": {
+        "generation": 1,
+        "key": "agent-a",
+        "snapshot": {
+          "at": {
+            "standing": "complete"
+          },
+          "files": [
+            {
+              "after": {
+                "digest": "a2",
+                "status": " M"
+              },
+              "content": "YTE=",
+              "path": "src/a.txt"
+            }
+          ],
+          "repository": "app",
+          "revision": "rev1",
+          "workspace": "ws:local/int-9313#app"
+        },
+        "touched": [
+          "src/a.txt"
+        ],
+        "workspace": "ws:local/int-9313#app"
+      }
+    },
+    {
+      "case": "revert: a content read fails",
+      "error": {
+        "code": "failed",
+        "message": "SW_PROVIDER_FAILED: the checkout's read failed",
+        "reason": "SW_PROVIDER_FAILED",
+        "retryable": false
+      }
+    },
+    {
+      "case": "revert: the machine stops before the write: its edit",
+      "receipt": {
+        "native": {
+          "exit_code": 0,
+          "touched": 1,
+          "workspace": "ws:local/int-9313#app"
+        },
+        "output": {
+          "exit_code": 0,
+          "generation": 1,
+          "step": "agent-a",
+          "touched": [
+            "src/a.txt"
+          ],
+          "workspace": "ws:local/int-9313#app"
+        },
+        "provider": "local",
+        "resource_generation": null,
+        "summary": "Step agent-a touched 1 files in app; the workspace is at Generation 1."
+      },
+      "step": {
+        "generation": 1,
+        "key": "agent-a",
+        "snapshot": {
+          "at": {
+            "standing": "complete"
+          },
+          "files": [
+            {
+              "after": {
+                "digest": "a2",
+                "status": " M"
+              },
+              "content": "YTE=",
+              "path": "src/a.txt"
+            }
+          ],
+          "repository": "app",
+          "revision": "rev1",
+          "workspace": "ws:local/int-9313#app"
+        },
+        "touched": [
+          "src/a.txt"
+        ],
+        "workspace": "ws:local/int-9313#app"
+      }
+    },
+    {
+      "case": "revert: the machine stops before the write",
+      "error": {
+        "code": "failed",
+        "message": "int-9313 is stopping; a workspace step starts nothing. Start it with machine.start.v1, then ask again.",
+        "reason": "SW_WORKSPACE_AT_REST",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.edit.v1: run outside the driver with arguments that do not read",
+      "error": {
+        "code": "failed",
+        "message": "a workspace step runs through interact",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.revert.v1: run outside the driver with arguments that do not read",
+      "error": {
+        "code": "failed",
+        "message": "a workspace step runs through interact",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    },
+    {
+      "case": "workspace.combine.v1: run outside the driver with arguments that do not read",
+      "error": {
+        "code": "failed",
+        "message": "a workspace step runs through interact",
+        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "retryable": false
+      }
+    }
+  ],
+  "leases": [
+    {
+      "capability": "workspace.combine.v1",
+      "names": "the workspace's one writer",
+      "on": [
+        "ws:local/int-9313#app",
+        "ws:local/int-9313#api,app,web",
+        "ws:apple/int-9313#b/c",
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "capability": "workspace.edit.v1",
+      "names": "the workspace's one writer",
+      "on": [
+        "ws:local/int-9313#app",
+        "ws:local/int-9313#api,app,web",
+        "ws:apple/int-9313#b/c",
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "capability": "workspace.revert.v1",
+      "names": "the workspace's one writer",
+      "on": [
+        "ws:local/int-9313#app",
+        "ws:local/int-9313#api,app,web",
+        "ws:apple/int-9313#b/c",
+        null,
+        null,
+        null
+      ]
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "manifest": {
+    "requires": {
+      "bundles": ["org-qa-pack"],
+      "destinations": ["api.github.com", "registry.npmjs.org"],
+      "network": ["corp-vpn"],
+      "providers": ["cloud-pool"],
+      "secrets": ["GITHUB_READ_TOKEN", "NPM_TOKEN"],
+      "vpn": "corp-vpn"
+    },
+    "services": {
+      "api": {
+        "cmd": ["pnpm", "start"],
+        "ports": [3000]
+      }
+    },
+    "workspace": {
+      "name": "requires-trust",
+      "setup": [["pnpm", "install"]]
+    }
+  },
+  "trust_digest": "sha256:e2cab564b9bc7719764a09294aadd655f37ff61fb3b2c9bd3ae828079a68415b"
+}

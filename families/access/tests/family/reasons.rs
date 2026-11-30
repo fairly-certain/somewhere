@@ -1,0 +1,29 @@
+//! The access family's reasons as the composition root takes them: each reason's class from
+//! `CLASSES` and its next action from `HINTS`, by reason. The composer keys both by reason, so
+//! the order of each list is free and its members are not. `SOMEWHERE_SCHEMA_BLESS=1 cargo test -p
+//! forge-family-access --test reasons` rewrites tests/reasons.json; a conversion never does.
+use std::path::PathBuf;
+
+use sw_family_access::{CLASSES, HINTS};
+
+const BLESS: &str = "SOMEWHERE_SCHEMA_BLESS";
+
+#[test]
+fn every_reason_class_and_hint_is_the_snapshot_committed() {
+    // daemon/swd/src/serve.rs registers the family's CLASSES.
+    let by_reason = sw_verb::snapshot::reasons(CLASSES, HINTS).expect("each reason once");
+    let mut text = serde_json::to_string_pretty(&by_reason).expect("the snapshot");
+    text.push('\n');
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/reasons.json");
+    if std::env::var(BLESS).is_ok_and(|v| v == "1") {
+        std::fs::write(&path, &text).expect("the snapshot is written");
+        return;
+    }
+    let committed = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        committed == text,
+        "the access family's reasons differ from tests/reasons.json: a reason's class decides \
+         whether a recurring read reads again, and its hint is what a client is told to do \
+         next. Keep them as they were.\nnow:\n{text}"
+    );
+}

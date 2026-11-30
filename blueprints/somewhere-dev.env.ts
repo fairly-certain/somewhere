@@ -1,0 +1,233 @@
+#!/usr/bin/env bun
+/**
+ * Provider-agnostic Forge self-development environment blueprint (`forge-dev.env.ts`).
+ *
+ * Provisions an isolated sandbox with the exact pinned toolchains required to build,
+ * lint, and test Forge itself (Rust + musl, cargo-nextest, cargo-deny, sccache, Go,
+ * golangci-lint, Bun, ast-grep, typos) so compiles, checks, and tests can be offloaded
+ * to any local or remote provider (`firecracker`, `apple`, `docker`, `boat`, `exe`,
+ * `daytona`, `e2b`, `modal`, `vercel`, `gcp`).
+ *
+ * Usage:
+ *   SOMEWHERE_PROVIDER=boat forge env diff blueprints/somewhere-dev.env.ts
+ *   SOMEWHERE_PROVIDER=boat SOMEWHERE_MACHINE=forge-dev-1 forge env up blueprints/somewhere-dev.env.ts
+ *   SOMEWHERE_PROVIDER=exe  SOMEWHERE_MACHINE=forge-dev-1 forge env up blueprints/somewhere-dev.env.ts
+ */
+import { Somewhere, Stack, type Blueprint } from "../sdk/ts/alchemy/src/index.ts";
+
+export interface ForgeDevOptions {
+  machineName?: string;
+  provider?: string;
+  memoryMiB?: number;
+  arch?: string;
+  repoDir?: string;
+  stateDir?: string;
+}
+
+export const SOMEWHERE_DEV_TOOLCHAINS = {
+  rust: "1.100.0",
+  rustMuslTarget: "x86_64-unknown-linux-musl",
+  nextest: "0.9.152",
+  cargoDeny: "0.20.2",
+  sccache: "0.19.0",
+  go: "1.26.11",
+  golangciLint: "v2.13.2",
+  astGrep: "0.51.1",
+  typos: "1.38.1",
+} as const;
+
+export function createForgeDevBlueprint(opts?: ForgeDevOptions): Blueprint<{
+  machine: string;
+  provider: string;
+  repoDir: string;
+  profilePath: string;
+  toolchains: typeof SOMEWHERE_DEV_TOOLCHAINS;
+}> {
+  const machineName = opts?.machineName ?? process.env.SOMEWHERE_MACHINE ?? "forge-dev";
+  const provider = opts?.provider ?? process.env.SOMEWHERE_PROVIDER ?? "auto";
+  const memoryMiB = opts?.memoryMiB ?? Number(process.env.SOMEWHERE_MEMORY_MIB ?? "8192");
+  const arch = opts?.arch ?? process.env.SOMEWHERE_ARCH ?? "amd64";
+  const repoDir = opts?.repoDir ?? process.env.SOMEWHERE_REPO_DIR ?? "/workspace/somewhere";
+
+  return Stack(
+    `forge-dev-${machineName}`,
+    { state: Somewhere.state({ rootDir: opts?.stateDir }) },
+    async () => {
+      const vm = await Somewhere.Machine("dev", {
+        name: machineName,
+        provider,
+        memoryMiB,
+        arch,
+        offline: true,
+        noCredentials: true,
+        noAgentCredentials: true,
+      });
+
+      const profile = await Somewhere.File("shell-profile", {
+        machine: vm,
+        path: "/etc/profile.d/forge-dev.sh",
+        mode: "0644",
+        content: [
+          "# Managed by @somewhere/alchemy (forge-dev.env.ts)",
+          `export SOMEWHERE_ENV_STACK="forge-dev-${machineName}"`,
+          `export SOMEWHERE_REPO_DIR="${repoDir}"`,
+          'export RUSTUP_HOME="$HOME/.rustup"',
+          'export CARGO_HOME="$HOME/.cargo"',
+          'export PATH="$HOME/.cargo/bin:/usr/local/go/bin:$HOME/go/bin:$HOME/.bun/bin:$HOME/.local/bin:$PATH"',
+          'export CARGO_TERM_COLOR="always"',
+          "export GIT_CONFIG_COUNT=1",
+          'export GIT_CONFIG_KEY_0="safe.directory"',
+          `export GIT_CONFIG_VALUE_0="${repoDir}"`,
+          'if command -v sccache >/dev/null 2>&1; then export RUSTC_WRAPPER="sccache"; fi',
+          "",
+        ].join("\n"),
+      });
+
+      await Somewhere.Exec("workspace-dir", {
+        machine: vm,
+        check: ["test", "-d", repoDir],
+        run: [
+          "sh",
+          "-c",
+          `mkdir -p "${repoDir}" 2>/dev/null || (sudo mkdir -p "${repoDir}" && sudo chown "$(id -un):$(id -gn)" "${repoDir}")`,
+        ],
+      });
+
+      await Somewhere.Exec("system-deps", {
+        machine: vm,
+        check: [
+          "sh",
+          "-lc",
+          "command -v git >/dev/null && command -v cc >/dev/null && command -v mold >/dev/null && command -v make >/dev/null && command -v pkg-config >/dev/null && command -v jq >/dev/null && command -v shellcheck >/dev/null && git config --global user.name >/dev/null 2>&1 && git config --global user.email >/dev/null 2>&1",
+        ],
+        run: [
+          "sh",
+          "-lc",
+          [
+            "if command -v apt-get >/dev/null 2>&1; then",
+            "  SUDO=''; if [ \"$(id -u)\" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO='sudo'; fi;",
+            "  $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -qq &&",
+            "  $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends",
+            "    git curl ca-certificates xz-utils unzip build-essential mold pkg-config libssl-dev jq shellcheck make python3;",
+            "fi;",
+            "git config --global user.name >/dev/null 2>&1 || git config --global user.name forge;",
+            "git config --global user.email >/dev/null 2>&1 || git config --global user.email forge@local",
+          ].join(" "),
+        ],
+      });
+
+      await Somewhere.Exec("rust-toolchain", {
+        machine: vm,
+        check: [
+          "sh",
+          "-lc",
+          `export RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo" PATH="$HOME/.cargo/bin:$PATH"; [ -x "$HOME/.cargo/bin/rustup" ] && rustc --version 2>/dev/null | grep -q "${SOMEWHERE_DEV_TOOLCHAINS.rust}" && rustup target list --installed 2>/dev/null | grep -q "${SOMEWHERE_DEV_TOOLCHAINS.rustMuslTarget}"`,
+        ],
+        run: [
+          "sh",
+          "-lc",
+          [
+            'export RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo" PATH="$HOME/.cargo/bin:$PATH";',
+            'if [ ! -x "$HOME/.cargo/bin/rustup" ]; then',
+            "  curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none;",
+            "fi;",
+            `"$HOME/.cargo/bin/rustup" toolchain install "${SOMEWHERE_DEV_TOOLCHAINS.rust}" --profile minimal --component clippy --component rustfmt &&`,
+            `"$HOME/.cargo/bin/rustup" default "${SOMEWHERE_DEV_TOOLCHAINS.rust}" &&`,
+            `"$HOME/.cargo/bin/rustup" target add "${SOMEWHERE_DEV_TOOLCHAINS.rustMuslTarget}"`,
+          ].join(" "),
+        ],
+      });
+
+      await Somewhere.Exec("rust-tools", {
+        machine: vm,
+        check: [
+          "sh",
+          "-lc",
+          'export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"; command -v cargo-nextest >/dev/null && command -v cargo-deny >/dev/null && command -v sccache >/dev/null',
+        ],
+        run: [
+          "sh",
+          "-lc",
+          [
+            'export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"; mkdir -p "$HOME/.local/bin"; ARCH="$(uname -m)";',
+            `if ! command -v cargo-nextest >/dev/null 2>&1; then`,
+            `  ( [ "$ARCH" = "x86_64" ] && curl -fsSL "https://get.nexte.st/${SOMEWHERE_DEV_TOOLCHAINS.nextest}/linux" | tar -xz -C "$HOME/.local/bin" ) || cargo install --locked cargo-nextest@${SOMEWHERE_DEV_TOOLCHAINS.nextest};`,
+            "fi;",
+            `if ! command -v cargo-deny >/dev/null 2>&1; then`,
+            `  ( [ "$ARCH" = "x86_64" ] && curl -fsSL "https://github.com/EmbarkStudios/cargo-deny/releases/download/${SOMEWHERE_DEV_TOOLCHAINS.cargoDeny}/cargo-deny-${SOMEWHERE_DEV_TOOLCHAINS.cargoDeny}-x86_64-unknown-linux-musl.tar.gz" | tar -xz --strip-components=1 -C "$HOME/.local/bin" "cargo-deny-${SOMEWHERE_DEV_TOOLCHAINS.cargoDeny}-x86_64-unknown-linux-musl/cargo-deny" ) || cargo install --locked cargo-deny@${SOMEWHERE_DEV_TOOLCHAINS.cargoDeny};`,
+            "fi;",
+            `if ! command -v sccache >/dev/null 2>&1; then`,
+            `  ( [ "$ARCH" = "x86_64" ] && curl -fsSL "https://github.com/mozilla/sccache/releases/download/v${SOMEWHERE_DEV_TOOLCHAINS.sccache}/sccache-v${SOMEWHERE_DEV_TOOLCHAINS.sccache}-x86_64-unknown-linux-musl.tar.gz" | tar -xz --strip-components=1 -C "$HOME/.local/bin" "sccache-v${SOMEWHERE_DEV_TOOLCHAINS.sccache}-x86_64-unknown-linux-musl/sccache" ) || cargo install --locked sccache@${SOMEWHERE_DEV_TOOLCHAINS.sccache};`,
+            "fi",
+          ].join(" "),
+        ],
+      });
+
+      await Somewhere.Exec("go-toolchain", {
+        machine: vm,
+        check: [
+          "sh",
+          "-lc",
+          `export PATH="/usr/local/go/bin:$HOME/go/bin:$PATH"; go version 2>/dev/null | grep -q "go${SOMEWHERE_DEV_TOOLCHAINS.go}" && go build crypto/sha256 >/dev/null 2>&1 && command -v golangci-lint >/dev/null`,
+        ],
+        run: [
+          "sh",
+          "-lc",
+          [
+            'export PATH="/usr/local/go/bin:$HOME/go/bin:$PATH";',
+            "ARCH=$(uname -m); case \"$ARCH\" in x86_64) GOARCH=amd64 ;; aarch64|arm64) GOARCH=arm64 ;; *) GOARCH=amd64 ;; esac;",
+            "SUDO=''; if [ \"$(id -u)\" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO='sudo'; fi;",
+            `if ! (go version 2>/dev/null | grep -q "go${SOMEWHERE_DEV_TOOLCHAINS.go}" && go build crypto/sha256 >/dev/null 2>&1); then`,
+            `  curl -fsSL "https://go.dev/dl/go${SOMEWHERE_DEV_TOOLCHAINS.go}.linux-\${GOARCH}.tar.gz" -o /tmp/go.tgz &&`,
+            "  $SUDO rm -rf /usr/local/go && $SUDO tar -C /usr/local -xzf /tmp/go.tgz && rm -f /tmp/go.tgz;",
+            "fi;",
+            "if ! command -v golangci-lint >/dev/null 2>&1; then",
+            `  curl -fsSL https://raw.githubusercontent.com/golangci/golangci-lint/HEAD/install.sh | sh -s -- -b "$HOME/go/bin" "${SOMEWHERE_DEV_TOOLCHAINS.golangciLint}";`,
+            "fi",
+          ].join(" "),
+        ],
+      });
+
+      await Somewhere.Exec("js-and-lint-tools", {
+        machine: vm,
+        check: [
+          "sh",
+          "-lc",
+          'export PATH="$HOME/.bun/bin:$HOME/.cargo/bin:$HOME/.local/bin:$PATH"; command -v bun >/dev/null && command -v ast-grep >/dev/null && command -v typos >/dev/null && command -v uvx >/dev/null',
+        ],
+        run: [
+          "sh",
+          "-lc",
+          [
+            'export PATH="$HOME/.bun/bin:$HOME/.cargo/bin:$HOME/.local/bin:$PATH"; mkdir -p "$HOME/.local/bin"; ARCH="$(uname -m)";',
+            "if ! command -v bun >/dev/null 2>&1; then curl -fsSL https://bun.sh/install | bash; fi;",
+            "if ! command -v ast-grep >/dev/null 2>&1; then",
+            `  ( [ "$ARCH" = "x86_64" ] && curl -fsSL "https://github.com/ast-grep/ast-grep/releases/download/${SOMEWHERE_DEV_TOOLCHAINS.astGrep}/app-x86_64-unknown-linux-gnu.zip" -o /tmp/ast-grep.zip && unzip -qo /tmp/ast-grep.zip -d "$HOME/.local/bin" && rm -f /tmp/ast-grep.zip && chmod +x "$HOME/.local/bin/ast-grep" "$HOME/.local/bin/sg" ) || cargo install --locked ast-grep@${SOMEWHERE_DEV_TOOLCHAINS.astGrep};`,
+            "fi;",
+            "if ! command -v typos >/dev/null 2>&1; then",
+            `  ( [ "$ARCH" = "x86_64" ] && curl -fsSL "https://github.com/crate-ci/typos/releases/download/v${SOMEWHERE_DEV_TOOLCHAINS.typos}/typos-v${SOMEWHERE_DEV_TOOLCHAINS.typos}-x86_64-unknown-linux-musl.tar.gz" | tar -xz -C "$HOME/.local/bin" ./typos ) || cargo install --locked typos-cli@${SOMEWHERE_DEV_TOOLCHAINS.typos};`,
+            "fi;",
+            "if ! command -v uvx >/dev/null 2>&1; then",
+            "  curl -LsSf https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 sh;",
+            "fi",
+          ].join(" "),
+        ],
+      });
+
+      return {
+        machine: vm.qualifiedName,
+        provider: vm.provider,
+        repoDir,
+        profilePath: profile.path,
+        toolchains: SOMEWHERE_DEV_TOOLCHAINS,
+      };
+    },
+  );
+}
+
+const blueprint = createForgeDevBlueprint();
+export default blueprint;
+
+if (import.meta.main) {
+  await blueprint.runCli();
+}

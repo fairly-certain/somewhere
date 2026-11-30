@@ -1,0 +1,266 @@
+{
+ "_note": "Scenario S2 with the child at another authority. A composite at mac (workflow.remote.v1) holds its workflow Lease and dispatches its child, machine.start.v1 for maybe's int-8899, to maybe under a proxy for that one child Intent (journal 37 records the child before it is sent, 41 the Operation maybe accepted, with maybe's authority). The parent waits on operation:<child>:settled with the wait stored (42). The child runs at maybe as example@mac under the proxy, with mac's Operation as its parent. Its settlement replicates to mac, and mac's wake index delivers it as an event (45) found by key in the replica, with no lookup at maybe; the parent then records its result and settles, releasing the Lease. Recorded from cli/internal/core over the in-memory peer transport.",
+ "parent": {
+  "contract_version": 9,
+  "id": "op_01M6JWJQM01S1D9JQ8GS4GHR6B",
+  "authority": {
+   "daemon": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+   "epoch": 1
+  },
+  "intent": {
+   "principal": "example@mac",
+   "key": "remote-8899"
+  },
+  "capability": "workflow.remote.v1",
+  "effect": "idempotent_write",
+  "arguments": {},
+  "pinned": {
+   "registry": 27,
+   "bundle": "sha256:7cc58c8251931ee345e321532ff906b31562eb64968c3bea4c77809eb6b2de74",
+   "schema_in": "sha256:563d85789baa5e319a65c651ea9c5e5f83d7a895c9d5d10661ed2681fa64cd2e",
+   "schema_out": "sha256:e6a88bd05bd663e8466f426126b50271df537a8e7654b799aa6c0a3f7a24070c",
+   "configuration": 0,
+   "daemon_epoch": 1,
+   "contract": 9,
+   "policy": "sha256:a7a264f7b2e225e35afca8de4046a1533b86ff524aab9e620b3938b561292e3e"
+  },
+  "state": "succeeded",
+  "cancel_requested": false,
+  "restarts": 0,
+  "restart_limit": 5,
+  "children": [
+   {
+    "key": "wake",
+    "id": "op_01M6JWJQM0HPXWXZG9EP8N1RDK",
+    "capability": "machine.start.v1",
+    "effect": "reconcilable_write",
+    "state": "succeeded",
+    "authority": {
+     "daemon": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+     "epoch": 1
+    }
+   }
+  ],
+  "decisions": [
+   "dec_01M6JWJQM01S1D9JQ8GS4GHR6A"
+  ],
+  "retention": "full",
+  "result": {
+   "summary": "The remote wake ended succeeded."
+  },
+  "accepted_at": "2026-11-04T09:00:00Z",
+  "cursor": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9:1:48"
+ },
+ "journal": [
+  {
+   "seq": 34,
+   "operation": "op_01M6JWJQM01S1D9JQ8GS4GHR6B",
+   "kind": "accepted",
+   "at": "2026-11-04T09:00:00Z",
+   "decision": "dec_01M6JWJQM01S1D9JQ8GS4GHR6A",
+   "pinned": {
+    "registry": 27,
+    "bundle": "sha256:7cc58c8251931ee345e321532ff906b31562eb64968c3bea4c77809eb6b2de74",
+    "schema_in": "sha256:563d85789baa5e319a65c651ea9c5e5f83d7a895c9d5d10661ed2681fa64cd2e",
+    "schema_out": "sha256:e6a88bd05bd663e8466f426126b50271df537a8e7654b799aa6c0a3f7a24070c",
+    "configuration": 0,
+    "daemon_epoch": 1,
+    "contract": 9,
+    "policy": "sha256:a7a264f7b2e225e35afca8de4046a1533b86ff524aab9e620b3938b561292e3e"
+   },
+   "principal": "example@mac",
+   "key": "remote-8899",
+   "capability": "workflow.remote.v1",
+   "payload_digest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+  },
+  {
+   "seq": 35,
+   "operation": "op_01M6JWJQM01S1D9JQ8GS4GHR6B",
+   "kind": "intent",
+   "at": "2026-11-04T09:00:00Z",
+   "effect": "idempotent_write",
+   "arguments": {},
+   "leases": [
+    "ls_01M6JWJQM01S1D9JQ8GS4GHR6C"
+   ]
+  },
+  {
+   "seq": 36,
+   "operation": "op_01M6JWJQM01S1D9JQ8GS4GHR6B",
+   "kind": "effect_begun",
+   "at": "2026-11-04T09:00:00Z",
+   "provider": "test",
+   "worker": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9/w2",
+   "restart": 0
+  },
+  {
+   "seq": 37,
+   "operation": "op_01M6JWJQM01S1D9JQ8GS4GHR6B",
+   "kind": "admitted",
+   "at": "2026-11-04T09:00:00Z",
+   "intent": "child",
+   "child": {
+    "key": "wake",
+    "id": null,
+    "capability": "machine.start.v1",
+    "effect": "reconcilable_write",
+    "state": null,
+    "authority": {
+     "daemon": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+     "epoch": 0
+    }
+   }
+  },
+  {
+   "seq": 41,
+   "operation": "op_01M6JWJQM01S1D9JQ8GS4GHR6B",
+   "kind": "admitted",
+   "at": "2026-11-04T09:00:00Z",
+   "intent": "child",
+   "child": {
+    "key": "wake",
+    "id": "op_01M6JWJQM0HPXWXZG9EP8N1RDK",
+    "capability": "machine.start.v1",
+    "effect": "reconcilable_write",
+    "state": "accepted",
+    "authority": {
+     "daemon": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+     "epoch": 1
+    }
+   }
+  },
+  {
+   "seq": 42,
+   "operation": "op_01M6JWJQM01S1D9JQ8GS4GHR6B",
+   "kind": "admitted",
+   "at": "2026-11-04T09:00:00Z",
+   "intent": "wait",
+   "subjects": [
+    {
+     "subject": "operation:op_01M6JWJQM0HPXWXZG9EP8N1RDK:settled",
+     "satisfied": false,
+     "purpose": "child wake"
+    }
+   ],
+   "policy": "fail_fast"
+  },
+  {
+   "seq": 45,
+   "operation": "op_01M6JWJQM01S1D9JQ8GS4GHR6B",
+   "kind": "admitted",
+   "at": "2026-11-04T09:00:15Z",
+   "intent": "event",
+   "subject": "operation:op_01M6JWJQM0HPXWXZG9EP8N1RDK:settled"
+  },
+  {
+   "seq": 46,
+   "operation": "op_01M6JWJQM01S1D9JQ8GS4GHR6B",
+   "kind": "result",
+   "at": "2026-11-04T09:00:15Z",
+   "state": "succeeded",
+   "summary": "The remote wake ended succeeded.",
+   "artifacts": []
+  },
+  {
+   "seq": 47,
+   "operation": "op_01M6JWJQM01S1D9JQ8GS4GHR6B",
+   "kind": "published",
+   "at": "2026-11-04T09:00:15Z",
+   "views": [
+    "operation"
+   ]
+  },
+  {
+   "seq": 48,
+   "operation": "op_01M6JWJQM01S1D9JQ8GS4GHR6B",
+   "kind": "settled",
+   "at": "2026-11-04T09:00:15Z",
+   "leases_released": [
+    "ls_01M6JWJQM01S1D9JQ8GS4GHR6C"
+   ]
+  }
+ ],
+ "child": {
+  "contract_version": 9,
+  "id": "op_01M6JWJQM0HPXWXZG9EP8N1RDK",
+  "authority": {
+   "daemon": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+   "epoch": 1
+  },
+  "intent": {
+   "parent": "op_01M6JWJQM01S1D9JQ8GS4GHR6B",
+   "principal": "example@mac",
+   "key": "wake"
+  },
+  "delegation": {
+   "kind": "proxy",
+   "for": "example@mac",
+   "ceiling": "proxy",
+   "expires": "2026-11-04T09:05:00Z",
+   "granted_by": "dec_01M6JWJQM0HPXWXZG9EP8N1RDG",
+   "audience": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+   "via": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+   "proxy": "op_01M6JWJQM01S1D9JQ8GS4GHR6F",
+   "scope": {
+    "action": "machine.start.v1",
+    "parent": "op_01M6JWJQM01S1D9JQ8GS4GHR6B",
+    "key": "wake",
+    "payload_digest": "sha256:adfa535a2f682d577731b9e4f6ac679e21153e97e1e372fad18be1a94a7333df"
+   }
+  },
+  "capability": "machine.start.v1",
+  "effect": "reconcilable_write",
+  "arguments": {
+   "machine": "apple/int-8899"
+  },
+  "pinned": {
+   "registry": 26,
+   "bundle": "sha256:7cc58c8251931ee345e321532ff906b31562eb64968c3bea4c77809eb6b2de74",
+   "schema_in": "sha256:d4d00768108a27fd25b515a61e6991e77d24fb43d13777d4de32a586d764f498",
+   "schema_out": "sha256:853306dd5805a705b24384a064704740daec9a674012f791111a3ad3df515355",
+   "configuration": 0,
+   "resource": 1,
+   "daemon_epoch": 1,
+   "contract": 9,
+   "policy": "sha256:a7a264f7b2e225e35afca8de4046a1533b86ff524aab9e620b3938b561292e3e"
+  },
+  "state": "succeeded",
+  "cancel_requested": false,
+  "restarts": 0,
+  "restart_limit": 5,
+  "children": [],
+  "decisions": [
+   "dec_01M6JWJQM0HPXWXZG9EP8N1RDJ"
+  ],
+  "retention": "full",
+  "result": {
+   "machine": {
+    "changed": true,
+    "state": "running",
+    "row": {
+     "host": "maybe",
+     "machine": "apple/int-8899",
+     "resource": {
+      "id": "res_apple_int-8899",
+      "generation": 0
+     },
+     "provider_instance": "local",
+     "external_id": "fc-8899",
+     "platform": "linux-amd64",
+     "observed": "running",
+     "fleet": {
+      "name": "int-8899",
+      "provider": "apple",
+      "state": "running",
+      "ticket": "INT-8899"
+     },
+     "can_wake": false,
+     "can_sleep": true
+    }
+   },
+   "summary": "int-8899 is running."
+  },
+  "accepted_at": "2026-11-04T09:00:00Z",
+  "cursor": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9:1:45"
+ }
+}

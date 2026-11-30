@@ -1,0 +1,43 @@
+# A capability name written as a string literal in Go (development-loop-plan.md, phase 5, the
+# Names bullet). Name a capability of forged's built-in registry, or a kernel Operation Intent,
+# by its generated constant in clients/cli/pkg/capability/names.gen.go, such as
+# capability.MachineStartV1: `make names` regenerates it from forged --print-registry,
+# so a renamed verb fails the build of every client that names it.
+#
+# The rule matches a whole literal, quoted or raw, that is the contract's Capability pattern
+# (contract/openapi.yaml): a prefix, a pattern, a format string or a capability inside a longer
+# text is not one. A name no registry row gives, such as a provider bundle's capability, which
+# is known only at run time, keeps its literal with a mark on the line above:
+#   // ast-grep-ignore: no-capability-literal-go -- home(names): <why>
+id: no-capability-literal-go
+language: go
+severity: error
+message: a capability name is written as a string literal
+note: Use its generated constant, such as capability.MachineStartV1 (clients/cli/pkg/capability/names.gen.go; make names).
+files:
+  - "clients/cli/**/*.go"
+  - "runtime/**/*.go"
+  - "tools/**/*.go"
+ignores:
+  # Tests, fixtures and generated code.
+  - "clients/cli/**/*_test.go"
+  - "clients/cli/**/testdata/**"
+  - "clients/cli/**/*.gen.go"
+  - "runtime/**/*_test.go"
+  - "runtime/**/testdata/**"
+  - "runtime/**/*.gen.go"
+  - "tools/**/*_test.go"
+  - "tools/**/testdata/**"
+  - "tools/**/*.gen.go"
+  # The generator, which writes the constants.
+  - "clients/cli/pkg/skills/names/**"
+  # The Go kernel's own names: it sits below internal/capability in the import graph, so it
+  # cannot take the constants, and internal/capability's names_test.go holds each name it
+  # shares with the registry to its generated constant.
+  - "clients/cli/pkg/kernel/capability.go"
+rule:
+  any:
+    - kind: interpreted_string_literal
+      regex: '^"[a-z][a-z0-9]*(\.[a-z][a-z0-9-]*)+\.v[0-9]+"$'
+    - kind: raw_string_literal
+      regex: '^`[a-z][a-z0-9]*(\.[a-z][a-z0-9-]*)+\.v[0-9]+`$'

@@ -1,0 +1,75 @@
+id: no-real-time-in-tests
+valid:
+  # Non-test code: clippy holds it.
+  - fn f() { std::thread::sleep(d); let _ = Instant::now(); }
+  - "#[cfg(not(test))] mod live { fn f() { std::thread::sleep(d); } }"
+  # cfg(test_util) is not test code: clippy holds it.
+  - "#[cfg(test_util)] mod util { fn f() { std::thread::sleep(d); } }"
+  # A clock, not real time.
+  - "#[cfg(test)] mod tests { fn f() { let _ = clock.now(); sleep_ms(1); } }"
+  # cfg(any(test, feature)) code that clippy holds under its feature, with clippy's time mark.
+  - |
+    #[cfg(any(test, feature = "fuzz"))]
+    mod fuzz {
+        fn f() {
+            #[expect(clippy::disallowed_methods, reason = "debt(time): held by clippy")]
+            std::thread::sleep(d);
+        }
+    }
+invalid:
+  - "#[cfg(test)] mod tests { fn f() { std::thread::sleep(d); } }"
+  - "#[cfg(test)] mod tests { fn f() { thread::sleep(d); } }"
+  - "#[cfg(test)] mod tests { async fn f() { tokio::time::sleep(d).await; } }"
+  - "#[cfg(test)] mod tests { async fn f() { time::sleep_until(t).await; } }"
+  - "#[cfg(test)] mod tests { fn f() { let _ = std::time::Instant::now(); } }"
+  - "#[cfg(test)] mod tests { fn f() { let _ = tokio::time::Instant::now(); } }"
+  - "#[cfg(test)] mod tests { fn f() { let _ = SystemTime::now(); } }"
+  - "#[cfg(test)] mod tests { fn f() { let _ = jiff::Timestamp::now(); } }"
+  - "#[cfg(test)] mod tests { fn f() { let _ = START.get_or_init(Instant::now); } }"
+  - "#[cfg(test)] mod tests { fn f() { let _ = json!({ \"at\": jiff::Timestamp::now() }); } }"
+  - "#[cfg(test)] mod tests { use tokio::time::{sleep, Duration}; }"
+  - "#[cfg(test)] mod tests { use std::thread::sleep as nap; }"
+  - "#[cfg(test)] mod tests { use std::time::Instant as Moment; }"
+  - "#[cfg(test)] mod tests { use std::time::{Duration, Instant as Moment}; }"
+  - "#[cfg(all(test, feature = \"x\"))] mod gated { fn f() { std::thread::sleep(d); } }"
+  - "#[cfg(any(test, feature = \"fuzz\"))] mod fuzz { fn f() { std::thread::sleep(d); } }"
+  - "#[test] fn bare() { std::thread::sleep(d); }"
+  - "#[tokio::test] async fn bare() { tokio::time::sleep(d).await; }"
+  - |
+    #[cfg(test)]
+    #[allow(dead_code)]
+    mod tests { fn f() { std::thread::sleep(d); } }
+---
+id: no-real-time-in-test-files
+valid:
+  - fn helper() { let _ = clock.now(); }
+  # Support code that clippy holds: its time mark covers the site.
+  - |
+    fn marked() {
+        #[expect(clippy::disallowed_methods, reason = "debt(time): clippy's mark covers it")]
+        std::thread::sleep(d);
+    }
+  - |
+    fn marked() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(time): a clock's own read"
+        )]
+        let _ = Instant::now();
+    }
+  # A cfg(test) module in a support file falls to no-real-time-in-tests.
+  - "#[cfg(test)] mod tests { fn f() { std::thread::sleep(d); } }"
+invalid:
+  - fn helper() { std::thread::sleep(d); }
+  - async fn helper() { tokio::time::sleep(d).await; }
+  - fn helper() { let _ = tokio::time::Instant::now(); }
+  - use std::time::Instant as Moment;
+  # Only a time mark of clippy's skips a site: an allow, or another class's mark, does not.
+  - |
+    #[allow(clippy::disallowed_methods)]
+    fn helper() { std::thread::sleep(d); }
+  - |
+    fn helper() {
+        #[expect(clippy::disallowed_methods, reason = "debt(spawn): the reader task")]
+        std::thread::spawn(|| std::thread::sleep(d));
+    }

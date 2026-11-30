@@ -1,0 +1,164 @@
+{
+  "budget": {
+    "bytes": 16384,
+    "rows": 100
+  },
+  "contract_version": 9,
+  "contradictions": [],
+  "coverage": [
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-09T15:04:05Z",
+      "received_at": "2026-11-09T15:04:05Z",
+      "source": "kernel:dmn_00000000000000000000000001",
+      "status": "checked"
+    }
+  ],
+  "cursor": "dmn_00000000000000000000000001:4:112",
+  "fold": "sha256:6f1b0d1f5e1f0f6a3e0e6d0b6f8a4b5c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a",
+  "omissions": {
+    "rows": 0
+  },
+  "rows": [
+    {
+      "checkpoint": {
+        "state": "none"
+      },
+      "confirmed": {
+        "at": "2026-11-09T14:31:02Z",
+        "capability": "machine.start.v1",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+        "summary": "int-9313 is running."
+      },
+      "in_flight": [],
+      "next_action": {
+        "arguments": {
+          "resolution": "observe_again",
+          "unknown": "op_01M6GZ0NM81S1D9JQ8GS4GHR63"
+        },
+        "capability": "kernel.resource.resolve.v1",
+        "kind": "operation",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR60",
+        "prerequisites": [
+          "evidence: what the resolution rests on, in the Intent's evidence member"
+        ],
+        "title": "Ask the provider about op_01M6GZ0NM81S1D9JQ8GS4GHR63 again"
+      },
+      "observed": {
+        "at": "2026-11-09T15:00:00Z",
+        "live": true,
+        "state": "running"
+      },
+      "owner": {
+        "key": "owner/resource/apple/int-9313",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR60",
+        "since": "2026-11-09T14:31:00Z"
+      },
+      "resource": "apple/int-9313",
+      "standing": "unknown",
+      "unknowns": [
+        {
+          "age_seconds": 1805,
+          "capability": "machine.stop.v1",
+          "message": "the provider cannot say whether the effect happened",
+          "next_action": {
+            "arguments": {
+              "resolution": "observe_again",
+              "unknown": "op_01M6GZ0NM81S1D9JQ8GS4GHR63"
+            },
+            "capability": "kernel.resource.resolve.v1",
+            "kind": "operation",
+            "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR60",
+            "prerequisites": [
+              "evidence: what the resolution rests on, in the Intent's evidence member"
+            ],
+            "title": "Ask the provider about op_01M6GZ0NM81S1D9JQ8GS4GHR63 again"
+          },
+          "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR63",
+          "reason": "SW_OUTCOME_UNKNOWN",
+          "resolutions": [
+            "observe_again",
+            "retry_under_original_attempt",
+            "release_with_absence"
+          ],
+          "since": "2026-11-09T14:34:00Z"
+        }
+      ]
+    },
+    {
+      "checkpoint": {
+        "state": "none"
+      },
+      "confirmed": null,
+      "in_flight": [],
+      "next_action": {
+        "arguments": {
+          "machine": "apple/int-9400"
+        },
+        "capability": "machine.adopt.v1",
+        "kind": "operation",
+        "title": "Adopt apple/int-9400 as it is"
+      },
+      "observed": {
+        "at": "2026-11-09T15:00:00Z",
+        "live": true,
+        "state": "running"
+      },
+      "owner": null,
+      "resource": "apple/int-9400",
+      "standing": "unaccounted",
+      "unknowns": []
+    },
+    {
+      "checkpoint": {
+        "age_seconds": 3600,
+        "at": "2026-11-09T14:04:05Z",
+        "location": "/Users/someone/Backups/forge/int-8153",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR65",
+        "state": "sealed"
+      },
+      "confirmed": {
+        "at": "2026-11-09T14:04:05Z",
+        "capability": "machine.checkpoint.v1",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR65",
+        "summary": "int-8153 is checkpointed."
+      },
+      "in_flight": [
+        {
+          "capability": "machine.start.v1",
+          "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR66",
+          "since": "2026-11-09T15:04:00Z",
+          "state": "running"
+        }
+      ],
+      "next_action": {
+        "kind": "operation",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR66",
+        "title": "Follow op_01M6GZ0NM81S1D9JQ8GS4GHR66"
+      },
+      "observed": {
+        "at": "2026-11-09T15:00:00Z",
+        "live": false,
+        "state": "stopped"
+      },
+      "owner": {
+        "key": "owner/resource/firecracker/int-8153",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR64",
+        "since": "2026-11-08T09:12:00Z"
+      },
+      "resource": "firecracker/int-8153",
+      "standing": "in_flight",
+      "unknowns": []
+    }
+  ],
+  "scope": {
+    "authority": "dmn_00000000000000000000000001",
+    "standings": {
+      "in_flight": 1,
+      "unaccounted": 1,
+      "unknown": 1
+    }
+  },
+  "view": "ownership"
+}

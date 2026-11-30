@@ -1,0 +1,94 @@
+{
+  "SW_CHECKPOINT_EXPORT_DAMAGED": {
+    "class": "Permanent",
+    "hint": "Nothing was activated. Restore an earlier export that verifies, or write the checkpoint again with machine.checkpoint.export.v1 into another directory."
+  },
+  "SW_CHECKPOINT_EXPORT_FAILED": {
+    "class": "Transient",
+    "hint": "Read sw://views/operation?operation=<op_ID> for the file that failed, free space or fix the directory's permissions, then retry the same call with the same key."
+  },
+  "SW_CHECKPOINT_EXPORT_UNSUPPORTED": {
+    "class": "Permanent",
+    "hint": "Read the providers View for an instance whose kind exports captures; this machine's checkpoints stay on its host until its kind fills the capture seam."
+  },
+  "SW_CHECKPOINT_UNSEALED": {
+    "class": "Permanent",
+    "hint": "Read the ownership View for the machine's last sealed checkpoint, or seal one with machine.checkpoint.v1 while the machine is stopped, then name that checkpoint under a new key."
+  },
+  "SW_MACHINE_ALLOWANCE": {
+    "class": "Permanent",
+    "hint": "Choose a provider instance within your delegation's compute_allowance using placement.plan.v1, or ask the person for a grant with sw agent grant."
+  },
+  "SW_MACHINE_CHANNEL": {
+    "class": "Transient",
+    "hint": "Read swd.log for the directory under the daemon's state that could not be made, free space or fix its permissions, then retry the same call with the same key."
+  },
+  "SW_MACHINE_EXISTS": {
+    "class": "unregistered",
+    "hint": "Bring the existing machine up to date with machine.provision.v1 or machine.refresh.v1, or start it with machine.start.v1."
+  },
+  "SW_MACHINE_FORK_UNSERVED": {
+    "class": "Permanent",
+    "hint": "Read the providers View for an instance whose machines take a broker channel or host no managed guest, such as docker, and fork there with machine.fork.v1; this instance waits for brokered access to reach its machines (F181)."
+  },
+  "SW_MACHINE_GUEST_UNREACHABLE": {
+    "class": "Transient",
+    "hint": "Read the machines View for the machine's state, and start it with machine.start.v1 if it is stopped; the readiness View says what the instance lacks."
+  },
+  "SW_MACHINE_INSTANCE_UNKNOWN": {
+    "class": "Permanent",
+    "hint": "Read the providers View for the instances this daemon has, and the machines View for the instance each machine is on."
+  },
+  "SW_MACHINE_MEMORY_INVALID": {
+    "class": "Permanent",
+    "hint": "Choose a memory limit between 512 and 1048576 MiB, then call machine.resize.v1 again."
+  },
+  "SW_MACHINE_NAME_INVALID": {
+    "class": "Permanent",
+    "hint": "Read sw://views/registry?capability=<capability> for the arguments it takes and their values; a machine is named as provider/name, as the machines View shows it."
+  },
+  "SW_MACHINE_NOT_FOUND": {
+    "class": "Permanent",
+    "hint": "Read the machines View for the names each instance lists, and name the machine as provider/name as it shows, such as apple/int-9313."
+  },
+  "SW_MACHINE_NOT_RUNNING": {
+    "class": "Transient",
+    "hint": "Start the machine with machine.start.v1, then retry the same call with the same key."
+  },
+  "SW_MACHINE_RESIZE_UNSUPPORTED": {
+    "class": "Permanent",
+    "hint": "Read the providers View; memory resizing with machine.resize.v1 is supported only on Apple container machines."
+  },
+  "SW_MACHINE_SUBJECT": {
+    "class": "Permanent",
+    "hint": "Read the machines View for the machine's provider/name, then read the View again with ?subject=<provider>/<name>."
+  },
+  "SW_SERVICE_ACTUATOR_FAILED": {
+    "class": "Transient",
+    "hint": "Check the guest service slot with machine.service.inspect.v1, then retry the same call with the same key."
+  },
+  "SW_SERVICE_CAPABILITY_UNSUPPORTED": {
+    "class": "Permanent",
+    "hint": "The guest supervision backend lacks a mandatory capability (such as memory_ceiling); run on a systemd guest or make the ceiling optional before calling machine.service.ensure.v1."
+  },
+  "SW_SERVICE_PORT_CONFLICT": {
+    "class": "Permanent",
+    "hint": "A foreign unowned process holds the service's declared port; stop it manually or choose another port, then retry machine.service.ensure.v1."
+  },
+  "SW_SERVICE_SPEC_INVALID": {
+    "class": "Permanent",
+    "hint": "Fix the invalid service specification (such as force_backend or unhydrated ensure arguments), then send machine.service.ensure.v1 again under a new key."
+  },
+  "SW_SERVICE_STALE_FENCE": {
+    "class": "Permanent",
+    "hint": "A newer fenced service operation owns this slot; inspect the slot with machine.service.inspect.v1 before retrying."
+  },
+  "SW_SERVICE_STOP_FAILED": {
+    "class": "Transient",
+    "hint": "Check the guest service unit or process with machine.service.inspect.v1, then retry machine.service.stop.v1 with the same key."
+  },
+  "SW_STACK_COMPONENT_INVALID": {
+    "class": "Permanent",
+    "hint": "Read the machine's build plan with build.plan.v1 for the components its stack builds, such as api or web."
+  }
+}

@@ -1,0 +1,269 @@
+# The public API of sw-verb: every item a crate outside sw-verb can name, one per line,
+# sorted. testing/boundary/tests/api.rs writes it from the sources with syn, and fails when
+# the sources list differently (rust-workspace.md, "The public API listings").
+# Regenerate: SOMEWHERE_API_BLESS=1 cargo test -p sw-boundary --test api
+# A change to this file is the signal the outer lanes read: it needs the core lane's review.
+#
+# A line is `path: item`. An item is public when it is `pub` and every module on its path is
+# `pub`, or when a `pub use` names it; it is listed once, under its shortest public path, and
+# every other public path to it is a `pub use` line. A struct's `{..}` or `(..)` says it also
+# has private fields. Impls are listed under their type, or their trait when the type is
+# another crate's: a trait impl as its header and associated types, an inherent impl as its
+# `pub` items. A line ends with its cfg gates, its modules' and its own, and its derive,
+# cfg_attr, non_exhaustive, repr and doc(hidden) attributes. Docs, comments and formatting do
+# not change a line. Types print as the source writes them, not resolved: a change to a private
+# `use` that makes a name mean another type changes a signature's meaning and not its line.
+#
+# Macros: an invocation of the crate's own macro_rules! lists the `pub` items its transcriber
+# makes, each marked made by the macro: a fixed name, or one for each identifier the invocation binds to
+# a `$name:ident` (as reasons! in sw-kernel makes a const for each reason, ALL and HINTS).
+# Not listed: an invocation of another crate's macro, or one whose items this reading cannot
+# name, which is one line naming the macro; a macro_rules! with #[macro_export] is listed by
+# name only, not its expansion; derive output is listed as the derive's name only, not the
+# impls it writes. Also not listed: what a `pub use` of another
+# crate's item exports (its line names the path only), the methods a trait impl defines (its
+# trait lists them), auto traits such as Send and Sync, and anything under #[cfg(test)].
+sw_verb: macro_rules! reasons
+sw_verb: macro_rules! variants
+sw_verb::AfterEffect: enum AfterEffect<I>  #[derive(Debug)]
+sw_verb::AfterEffect::CannotPerform: CannotPerform(CannotPerform)
+sw_verb::AfterEffect::Ran: Ran(I)
+sw_verb::Answer: enum Answer<O>  #[derive(Debug)]
+sw_verb::Answer: impl<O> Answer<O> :: fn done(self) -> Option<Ran<O>>
+sw_verb::Answer::Ask: Ask(InteractionRequest)
+sw_verb::Answer::Await: Await(Await)
+sw_verb::Answer::Checked: Checked(Checked)
+sw_verb::Answer::Done: Done(Ran<O>)
+sw_verb::Answer::Stepped: Stepped(Ran<O>, sw_kernel_types::workspace::WorkspaceStep)
+sw_verb::Asks: enum Asks  #[derive(Clone, Copy, Debug)]
+sw_verb::Asks: impl Mode for Asks
+sw_verb::Asks: impl sealed::Sealed for Asks
+sw_verb::Class: trait Class: sealed::Sealed + Send + Sync + 'static
+sw_verb::Class: trait item const CLASS: EffectClass
+sw_verb::Complete: trait Complete
+sw_verb::Complete: trait item fn complete(self) -> Result<CapabilityDecl, Invalid>
+sw_verb::Described: impl Described :: fn arguments(mut self, pairs: &[(&str, &str)]) -> Self
+sw_verb::Described: impl Described :: fn avoid_when(mut self, text: impl Into<String>) -> Self
+sw_verb::Described: impl Described :: fn cli(mut self, hint: CliHint) -> Self
+sw_verb::Described: impl Described :: fn example(mut self, example: Value) -> Self
+sw_verb::Described: impl Described :: fn new(summary: impl Into<String>, use_when: impl Into<String>) -> Self
+sw_verb::Described: impl Described :: fn prerequisite(mut self, name: impl Into<String>, detail: Option<&str>) -> Self
+sw_verb::Described: struct Described {..}  #[derive(Clone, Debug, PartialEq)]
+sw_verb::Draft: impl<V: Reconcile> Complete for Draft<V, Proven> where Typed<V, V::Mode>: Reconcilable
+sw_verb::Draft: impl<V: Reconcile> Draft<V, Unproven> :: fn recovery(self, recovery: Recovery<V>) -> Draft<V, Proven>
+sw_verb::Draft: impl<V: Reconcile> Draft<V, Unproven> where Typed<V, V::Mode>: Reconcilable :: fn earlier_history(&self, semantic: u32, arguments: serde_json::Value, at: Interruption) -> Result<InterruptedHistory, Invalid>
+sw_verb::Draft: impl<V: Verb, S> Draft<V, S> :: fn options(mut self, set: impl FnOnce(&mut Options)) -> Self
+sw_verb::Draft: impl<V: Verb, S> std::fmt::Debug for Draft<V, S>
+sw_verb::Draft: impl<V: Verb> Complete for Draft<V, Unproven> where V::Class: NoHistory, Typed<V, V::Mode>: Execute
+sw_verb::Draft: struct Draft<V, S = Unproven> {..}
+sw_verb::EmptyProvider: struct EmptyProvider;  #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+sw_verb::IdempotentWrite: enum IdempotentWrite  #[derive(Debug)]
+sw_verb::IdempotentWrite: impl Class for IdempotentWrite
+sw_verb::IdempotentWrite: impl NoHistory for IdempotentWrite
+sw_verb::IdempotentWrite: impl sealed::Sealed for IdempotentWrite
+sw_verb::Interactive: trait Interactive: Verb<Mode = Asks>
+sw_verb::Interactive: trait item fn step<'a>(&'a self, input: Self::Input, call: EffectCall<'a>, latest: Option<&'a InteractionReply>) -> impl Future<Output = Result<Answer<Self::Output>, Self::Failure>> + Send + 'a
+sw_verb::Interactive: trait item fn undriven(&self) -> Option<Self::Failure> (provided)
+sw_verb::Invalid: enum Invalid  #[derive(Debug, thiserror::Error)]
+sw_verb::Invalid::Name: Name(InvalidCapability)
+sw_verb::Invalid::Registry: Registry(RegistryError)
+sw_verb::Mode: trait Mode: sealed::Sealed + Send + Sync + 'static
+sw_verb::NoArguments: impl<'de> serde::Deserialize<'de> for NoArguments
+sw_verb::NoArguments: struct NoArguments {}  #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, schemars1::JsonSchema)]
+sw_verb::NoHistory: trait NoHistory: Class
+sw_verb::NoHistory: trait item fn effect(handler: Arc<dyn Execute>) -> Effect
+sw_verb::NonReplayable: enum NonReplayable  #[derive(Debug)]
+sw_verb::NonReplayable: impl Class for NonReplayable
+sw_verb::NonReplayable: impl NoHistory for NonReplayable
+sw_verb::NonReplayable: impl sealed::Sealed for NonReplayable
+sw_verb::NotCompleted: struct NotCompleted(..)  #[derive(Debug)]
+sw_verb::Options.admits: Option<ArgumentsCheck>
+sw_verb::Options.adopts: bool
+sw_verb::Options.bulk: Vec<String>
+sw_verb::Options.bulkhead: Option<QualifiedBulkhead>
+sw_verb::Options.checkpoint: bool
+sw_verb::Options.child_of: Option<ChildOnly>
+sw_verb::Options.compensation: Option<Compensation>
+sw_verb::Options.composite: Option<Composite>
+sw_verb::Options.evidence: bool
+sw_verb::Options.fixed_resources: Vec<String>
+sw_verb::Options.follow_up: Option<FollowUpDecl>
+sw_verb::Options.instance: Option<String>
+sw_verb::Options.interruptible: bool
+sw_verb::Options.leases: Vec<LeaseDecl>
+sw_verb::Options.pins: Option<Pin>
+sw_verb::Options.publishes: Vec<String>
+sw_verb::Options.reads_snapshots: bool
+sw_verb::Options.recovery_budget: SignedDuration
+sw_verb::Options.redact: Option<ArgumentsRedact>
+sw_verb::Options.releases: bool
+sw_verb::Options.resource: Option<ResourceAt>
+sw_verb::Options.restart_limit: RestartLimit
+sw_verb::Options.retention: Retention
+sw_verb::Options.run: Option<Principal>
+sw_verb::Options.schedule: Option<Recurrence>
+sw_verb::Options.secret: bool
+sw_verb::Options.steerable: Vec<String>
+sw_verb::Options.timeout: SignedDuration
+sw_verb::Options.triggered_by: Vec<CapabilityName>
+sw_verb::Options.when_busy: WhenBusy
+sw_verb::Options: impl Default for Options
+sw_verb::Options: impl Options :: fn recurring(&mut self, schedule: Recurrence)
+sw_verb::Options: struct Options {}  #[derive(Clone, Debug)]
+sw_verb::Plain: enum Plain  #[derive(Clone, Copy, Debug)]
+sw_verb::Plain: impl Mode for Plain
+sw_verb::Plain: impl sealed::Sealed for Plain
+sw_verb::Proven: enum Proven  #[derive(Debug)]
+sw_verb::Provider: impl Provider :: fn as_str(&self) -> &str
+sw_verb::Provider: impl Provider :: fn new(name: impl Into<String>) -> Result<Self, EmptyProvider>
+sw_verb::Provider: struct Provider(..)  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_verb::Ran.native: Value
+sw_verb::Ran.output: O
+sw_verb::Ran.provider: Option<Provider>
+sw_verb::Ran.resource_generation: Option<u64>
+sw_verb::Ran.summary: String
+sw_verb::Ran: impl<O: Serialize> Ran<O> :: fn receipt(self, provider: &str, verb: &str) -> Result<Receipt, EffectError>
+sw_verb::Ran: impl<O> Ran<O> :: fn new(output: O, native: Value, summary: impl Into<String>) -> Self
+sw_verb::Ran: impl<O> Ran<O> :: fn provider(mut self, provider: Provider) -> Self
+sw_verb::Ran: impl<O> Ran<O> :: fn provider_as_written(mut self, name: impl Into<String>) -> Self
+sw_verb::Ran: struct Ran<O> {}  #[derive(Clone, Debug, PartialEq)]
+sw_verb::ReconcilableWrite: enum ReconcilableWrite  #[derive(Debug)]
+sw_verb::ReconcilableWrite: impl Class for ReconcilableWrite
+sw_verb::ReconcilableWrite: impl sealed::Sealed for ReconcilableWrite
+sw_verb::Reconcile: trait Reconcile: Verb<Class = ReconcilableWrite>
+sw_verb::Reconcile: trait item fn provider_class(&self, arguments: &Value) -> ProviderClass
+sw_verb::Reconcile: trait item fn reconcile<'a>(&'a self, input: Self::Input, call: EffectCall<'a>) -> impl Future<Output = Result<Reconciled<Self::Output>, Self::Failure>> + Send + 'a
+sw_verb::Reconciled: enum Reconciled<O>  #[derive(Debug)]
+sw_verb::Reconciled: impl<O> Reconciled<O> :: fn absent(observation: Observation, revision: impl Into<String>) -> Self
+sw_verb::Reconciled: impl<O> Reconciled<O> :: fn absent_from_state(observation: Observation, revision: impl Into<String>) -> Self
+sw_verb::Reconciled: impl<O> Reconciled<O> :: fn pending(observation: Observation, retry: SignedDuration) -> Self
+sw_verb::Reconciled: impl<O> Reconciled<O> :: fn unknown(observation: Observation) -> Self
+sw_verb::Reconciled: impl<O> TryFrom<Disposition> for Reconciled<O>
+sw_verb::Reconciled: impl<O> TryFrom<Disposition> for Reconciled<O> :: type Error = Disposition
+sw_verb::Reconciled::Completed: Completed { ran: Ran<O>, observation: Observation }
+sw_verb::Reconciled::NotCompleted: NotCompleted(NotCompleted)
+sw_verb::Recovery: impl<V: Reconcile> Recovery<V> :: fn earlier(mut self, history: InterruptedHistory) -> Self
+sw_verb::Recovery: impl<V: Reconcile> Recovery<V> :: fn from_arguments(semantic: u32, nothing_done: serde_json::Value, answers: DispositionKind, then: AfterEffect<serde_json::Value>) -> Self
+sw_verb::Recovery: impl<V: Reconcile> Recovery<V> where V::Input: Serialize :: fn new(semantic: u32, nothing_done: &V::Input, answers: DispositionKind, then: AfterEffect<V::Input>) -> Self
+sw_verb::Recovery: struct Recovery<V> {..}  #[derive(Debug)]
+sw_verb::RepeatableRead: enum RepeatableRead  #[derive(Debug)]
+sw_verb::RepeatableRead: impl Class for RepeatableRead
+sw_verb::RepeatableRead: impl NoHistory for RepeatableRead
+sw_verb::RepeatableRead: impl sealed::Sealed for RepeatableRead
+sw_verb::Typed: impl<V, M> std::fmt::Debug for Typed<V, M> where V: Verb
+sw_verb::Typed: impl<V: Interactive> Execute for Typed<V, Asks>
+sw_verb::Typed: impl<V: Reconcile<Mode = Asks> + Interactive> Reconcilable for Typed<V, Asks>
+sw_verb::Typed: impl<V: Reconcile<Mode = Plain>> Reconcilable for Typed<V, Plain>
+sw_verb::Typed: impl<V: Verb<Mode = Plain>> Execute for Typed<V, Plain>
+sw_verb::Typed: struct Typed<V, M = Plain> {..}
+sw_verb::Unproven: enum Unproven  #[derive(Debug)]
+sw_verb::Unreadable.0: serde_json::Error
+sw_verb::Unreadable: impl Unreadable :: fn redacted(&self) -> String
+sw_verb::Unreadable: struct Unreadable()  #[derive(Debug, thiserror::Error)]
+sw_verb::Variant: trait Variant: Send + Sync + 'static
+sw_verb::Variant: trait item const NAME: &'static str
+sw_verb::Variant: trait item fn describe() -> Described
+sw_verb::Variant: trait item type Class: Class
+sw_verb::Verb: trait Verb: Send + Sync + Sized + 'static
+sw_verb::Verb: trait item const NAME: &'static str
+sw_verb::Verb: trait item fn describe() -> Described
+sw_verb::Verb: trait item fn run<'a>(&'a self, input: Self::Input, call: EffectCall<'a>) -> impl Future<Output = Result<Ran<Self::Output>, Self::Failure>> + Send + 'a
+sw_verb::Verb: trait item fn unreadable(e: Unreadable) -> Self::Failure (provided)
+sw_verb::Verb: trait item type Class: Class
+sw_verb::Verb: trait item type Failure: From<Unreadable> + Into<EffectError> + Send
+sw_verb::Verb: trait item type Input: DeserializeOwned + schemars1::JsonSchema + Send
+sw_verb::Verb: trait item type Mode: Mode
+sw_verb::Verb: trait item type Output: Serialize + schemars1::JsonSchema + Send
+sw_verb::__private: mod
+sw_verb::__private::Class: pub use sw_kernel_types::reason::Class
+sw_verb::__private::Hint: pub use sw_kernel_types::next::Hint
+sw_verb::__private::Reason: pub use sw_kernel_types::Reason
+sw_verb::__private::hint: pub use sw_kernel_types::next::hint
+sw_verb::__private::permanent: pub use sw_kernel_types::reason::permanent
+sw_verb::__private::transient: pub use sw_kernel_types::reason::transient
+sw_verb::complete: fn complete(draft: impl Complete) -> Result<CapabilityDecl, Invalid>
+sw_verb::declare: fn declare<V: Verb>(verb: V, provider: impl Into<String>) -> Draft<V, Unproven>
+sw_verb::laws: mod
+sw_verb::laws::Breach.law: &'static str
+sw_verb::laws::Breach.verb: String
+sw_verb::laws::Breach.what: String
+sw_verb::laws::Breach: impl std::fmt::Display for Breach
+sw_verb::laws::Breach: struct Breach {}  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_verb::laws::Case: impl Case :: fn arguments(&self) -> &Value
+sw_verb::laws::Case: impl Case :: fn children(mut self, children: Vec<ChildOutcome>) -> Self
+sw_verb::laws::Case: impl Case :: fn in_receipt(mut self, reason: &'static str) -> Self
+sw_verb::laws::Case: impl Case :: fn new(arguments: Value) -> Self
+sw_verb::laws::Case: impl Case :: fn operation(mut self, operation: OperationId) -> Self
+sw_verb::laws::Case: impl Case :: fn refuses(mut self, why: &'static str) -> Self
+sw_verb::laws::Case: impl Case :: fn reply(mut self, reply: InteractionReply) -> Self
+sw_verb::laws::Case: impl Case :: fn restart(&self) -> u32
+sw_verb::laws::Case: impl Case :: fn traceless(mut self, reason: &'static str) -> Self
+sw_verb::laws::Case: impl Case :: fn varies(mut self, pointer: &'static str, reason: &'static str) -> Self
+sw_verb::laws::Case: struct Case {..}  #[derive(Clone, Debug)]
+sw_verb::laws::Driven: trait Driven
+sw_verb::laws::Driven: trait item fn restless(&self) -> impl Future<Output = Vec<String>>
+sw_verb::laws::Driven: trait item fn step(&self) -> impl Future<Output = ()>
+sw_verb::laws::Expect: enum Expect  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_verb::laws::Expect::Answers: Answers
+sw_verb::laws::Expect::Refuses: Refuses(&'static str)
+sw_verb::laws::Row: enum Row  #[derive(Clone, Debug)]
+sw_verb::laws::Row::Known: Known { row: Box<Row>, finding: &'static str }
+sw_verb::laws::Row::NonReplayable: NonReplayable
+sw_verb::laws::Row::Read: Read(Vec<Case>)
+sw_verb::laws::Row::Reconcile: Reconcile
+sw_verb::laws::Row::Write: Write(Vec<Case>)
+sw_verb::laws::Table: impl Table :: async fn check(&mut self, world: &impl World, decl: &CapabilityDecl, row: &Row)
+sw_verb::laws::Table: impl Table :: fn finish(mut self) -> Result<String, String>
+sw_verb::laws::Table: impl Table :: fn new<'a>(family: &'static str, registered: impl IntoIterator<Item = &'a str>, rows: impl IntoIterator<Item = &'a str>) -> Self
+sw_verb::laws::Table: impl Table :: fn note(&mut self, verb: &str, text: &str)
+sw_verb::laws::Table: impl Table :: fn report(&self) -> String
+sw_verb::laws::Table: struct Table {..}  #[derive(Debug)]
+sw_verb::laws::Trace: enum Trace  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_verb::laws::Trace::InReceipt: InReceipt(&'static str)
+sw_verb::laws::Trace::Seen: Seen
+sw_verb::laws::Trace::Traceless: Traceless(&'static str)
+sw_verb::laws::Varies.pointer: &'static str
+sw_verb::laws::Varies.reason: &'static str
+sw_verb::laws::Varies: struct Varies {}  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_verb::laws::Verdict: enum Verdict  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_verb::laws::Verdict::Breach: Breach(Breach)
+sw_verb::laws::Verdict::CompileTime: CompileTime
+sw_verb::laws::Verdict::Holds: Holds { runs: usize, note: Option<String> }
+sw_verb::laws::Verdict::Known: Known { finding: &'static str, saw: String }
+sw_verb::laws::Verdict::Traceless: Traceless { runs: usize, reason: String }
+sw_verb::laws::Verdict::Unfit: Unfit(String)
+sw_verb::laws::World: trait World
+sw_verb::laws::World: trait item fn answer(&self, decl: &CapabilityDecl) -> impl Future<Output = ()> (provided)
+sw_verb::laws::World: trait item fn observe(&self) -> impl Future<Output = Value>
+sw_verb::laws::World: trait item fn run(&self, decl: &CapabilityDecl, case: &Case) -> impl Future<Output = Result<Interacted, EffectError>> where Self: Sized (provided)
+sw_verb::laws::answer: fn answer(answered: &Result<Interacted, EffectError>) -> Value
+sw_verb::laws::check: async fn check(world: &impl World, decl: &CapabilityDecl, row: &Row) -> Verdict
+sw_verb::laws::come_to_rest: async fn come_to_rest(world: &impl Driven)
+sw_verb::laws::difference: fn difference(before: &Value, after: &Value) -> Option<String>
+sw_verb::laws::direct_operation: fn direct_operation() -> OperationId
+sw_verb::laws::drive: async fn drive(world: &impl World, decl: &CapabilityDecl, case: &Case) -> Result<Interacted, EffectError>
+sw_verb::laws::idempotent_write: async fn idempotent_write(world: &impl World, decl: &CapabilityDecl, case: &Case) -> Result<Verdict, Breach>
+sw_verb::laws::reconcilable_write: async fn reconcilable_write(world: &impl World, decl: &CapabilityDecl) -> Result<Verdict, Breach>
+sw_verb::laws::repeatable_read: async fn repeatable_read(world: &impl World, decl: &CapabilityDecl, case: &Case) -> Result<Verdict, Breach>
+sw_verb::laws::step: async fn step(decl: &CapabilityDecl, case: &Case, latest: Option<&InteractionReply>) -> Result<Interacted, EffectError>
+sw_verb::laws::until: async fn until<F, Fut>(world: &impl Driven, what: &str, mut check: F) where F: FnMut() -> Fut, Fut: Future<Output = bool>
+sw_verb::schema: mod
+sw_verb::schema::array: fn array(_: &mut SchemaGenerator) -> Schema
+sw_verb::schema::doc_of: fn doc_of<T: JsonSchema>() -> Result<SchemaDoc, RegistryError>
+sw_verb::schema::integer: fn integer(_: &mut SchemaGenerator) -> Schema
+sw_verb::schema::object: fn object(_: &mut SchemaGenerator) -> Schema
+sw_verb::schema::open: fn open(schema: &mut Schema)
+sw_verb::schema::string: fn string(_: &mut SchemaGenerator) -> Schema
+sw_verb::schema::undefaulted: fn undefaulted(schema: &mut Schema)
+sw_verb::schema::value_of: fn value_of<T: JsonSchema>() -> Value
+sw_verb::schemars: pub use schemars1
+sw_verb::snapshot: mod
+sw_verb::snapshot::DirectCall: impl DirectCall :: fn call(&self) -> EffectCall<'_>
+sw_verb::snapshot::DirectCall: impl DirectCall :: fn new(decl: &CapabilityDecl, operation: OperationId, arguments: Value) -> Result<Self, String>
+sw_verb::snapshot::DirectCall: impl DirectCall :: fn provider(&self) -> &str
+sw_verb::snapshot::DirectCall: impl DirectCall :: fn restart(mut self, restart: u32) -> Self
+sw_verb::snapshot::DirectCall: struct DirectCall {..}  #[derive(Clone, Debug)]
+sw_verb::snapshot::declaration: fn declaration(decl: &CapabilityDecl) -> Value
+sw_verb::snapshot::derivations: fn derivations(decl: &CapabilityDecl, cases: &[(&str, Value)], machines: &dyn MachineNames) -> Option<Value>
+sw_verb::snapshot::reasons: fn reasons(classes: &[Class], hints: &[Hint]) -> Result<Value, String>
+sw_verb::snapshot::schema: fn schema(decl: &CapabilityDecl) -> Result<Value, serde_json::Error>

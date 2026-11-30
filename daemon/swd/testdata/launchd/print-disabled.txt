@@ -1,0 +1,5 @@
+
+	disabled services = {
+		"com.example.helper" => enabled
+		"org.example.agent" => disabled
+	}

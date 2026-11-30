@@ -1,0 +1,301 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
+)
+
+// fakeMCP answers POST /v1/mcp on a Unix socket: tools/call starts a task that tasks/get
+// completes on its second read, a slow method answers only when its request ends, and
+// every request's headers are recorded.
+type fakeMCP struct {
+	socket  string
+	mu      sync.Mutex
+	headers []http.Header
+	bodies  []map[string]any
+	gets    int
+}
+
+func newFakeMCP(t *testing.T) *fakeMCP {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	f := &fakeMCP{socket: filepath.Join(dir, "sw-api.sock")}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/mcp", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		_ = json.Unmarshal(body, &m)
+		f.mu.Lock()
+		f.headers, f.bodies = append(f.headers, r.Header.Clone()), append(f.bodies, m)
+		f.mu.Unlock()
+		id := m["id"]
+		if id == nil {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		var result map[string]any
+		switch m["method"] {
+		case "slow":
+			<-r.Context().Done()
+			return
+		case "tools/call":
+			result = map[string]any{"resultType": "task", "taskId": "op_1", "status": "working", "statusMessage": "op_1 is accepted.", "pollIntervalMs": 1}
+		case "tasks/get":
+			f.mu.Lock()
+			f.gets++
+			gets := f.gets
+			f.mu.Unlock()
+			result = map[string]any{"resultType": "complete", "taskId": "op_1", "status": "working", "pollIntervalMs": 1}
+			if gets > 1 {
+				result = map[string]any{"resultType": "complete", "taskId": "op_1", "status": "completed", "result": map[string]any{
+					"resultType": "complete", "isError": false, "structuredContent": map[string]any{"state": "running"},
+					"content": []any{map[string]any{"type": "text", "text": "int-9313 is running."}},
+				}}
+			}
+		case "resources/read":
+			uri := m["params"].(map[string]any)["uri"]
+			if uri == "sw://views/notes" {
+				refused := map[string]any{"code": "failed", "reason": "SW_VIEW_UNKNOWN", "message": "no View is named notes",
+					"hint": "An Operation's notes are in its operation View: read sw://views/operation?operation=<op_ID>."}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{
+					"code": -32602, "message": "Resource not found: sw://views/notes. SW_VIEW_UNKNOWN: no View is named notes",
+					"data": map[string]any{"error": refused}}})
+				return
+			}
+			view, _ := json.Marshal(map[string]any{"view": "read", "arguments": map[string]any{"uri": uri}})
+			result = map[string]any{"resultType": "complete", "contents": []any{map[string]any{"uri": uri, "mimeType": "application/json", "text": string(view)}}}
+		default:
+			result = map[string]any{"resultType": "complete", "method": m["method"]}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
+	})
+	listener, err := net.Listen("unix", f.socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: time.Second}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+	return f
+}
+
+func rpcLine(id any, method string, params map[string]any) string {
+	params["_meta"] = map[string]any{"io.modelcontextprotocol/protocolVersion": contract.MCPRevision}
+	m := map[string]any{"jsonrpc": "2.0", "method": method, "params": params}
+	if id != nil {
+		m["id"] = id
+	}
+	text, _ := json.Marshal(m)
+	return string(text) + "\n"
+}
+
+// forge mcp serve relays each line to the socket with the Streamable HTTP headers
+// mirrored from it and the delegation, answers each request once on stdout, never a
+// notification, and ends a request the client cancels.
+func TestMCPServeRelaysStdioToTheSocket(t *testing.T) {
+	f := newFakeMCP(t)
+	input := rpcLine(1, "server/discover", map[string]any{}) +
+		rpcLine(2, "tools/call", map[string]any{"name": "machine.start.v1", "arguments": map[string]any{}}) +
+		rpcLine(3, "resources/read", map[string]any{"uri": "sw://views/machine?machine=apple/int-9313 é"}) +
+		rpcLine(4, "slow", map[string]any{}) +
+		rpcLine(nil, "notifications/initialized", map[string]any{}) +
+		rpcLine(nil, "notifications/cancelled", map[string]any{"requestId": 4})
+	var out bytes.Buffer
+	if err := relayMCP(t.Context(), strings.NewReader(input), &out, newDaemonClient(f.socket), mcpRelay{delegation: "dec_01JBQA0Z9Y8X7W6V584T3S2R1Q"}); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("answers:\n%s", out.String())
+	}
+	for _, line := range lines {
+		if strings.Contains(line, `"id":4`) {
+			t.Errorf("the cancelled request was answered: %s", line)
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	names := map[string]string{}
+	for i, h := range f.headers {
+		method, _ := f.bodies[i]["method"].(string)
+		if h.Get(contract.APIHeader) != "1" || h.Get(contract.MCPHeaderMethod) != method || h.Get(contract.MCPHeaderProtocolVersion) != contract.MCPRevision ||
+			h.Get(contract.DelegationHeader) != "dec_01JBQA0Z9Y8X7W6V584T3S2R1Q" || h.Get(mcpProfileHeader) != "" {
+			t.Errorf("%s was sent with %v", method, h)
+		}
+		names[method] = h.Get(contract.MCPHeaderName)
+	}
+	if names["tools/call"] != "machine.start.v1" || !strings.HasPrefix(names["resources/read"], "=?base64?") || names["server/discover"] != "" {
+		t.Errorf("Mcp-Name: %v", names)
+	}
+	if _, ok := names["notifications/cancelled"]; ok {
+		t.Error("the cancellation was forwarded")
+	}
+}
+
+// forge mcp call follows the task tools/call returns until it completes and prints the
+// tool result, with the key in _meta.
+func TestMCPCallFollowsItsTask(t *testing.T) {
+	f := newFakeMCP(t)
+	var stdout, stderr bytes.Buffer
+	command := NewRootCommand(Dependencies{
+		Out: &stdout, ErrOut: &stderr, DaemonSocket: f.socket, IntentDir: t.TempDir(),
+		LoadConfig: func(config.Options) (config.Config, error) { return config.Config{}, nil },
+	})
+	command.SetArgs([]string{"mcp", "call", "machine.start.v1", `{"machine": "apple/int-9313"}`, "--key", "wake-9313"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("%v\n%s", err, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `"state": "running"`) || !strings.Contains(stderr.String(), "op_1 is accepted.") {
+		t.Fatalf("stdout:\n%s\nstderr:\n%s", stdout.String(), stderr.String())
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	meta := f.bodies[0]["params"].(map[string]any)["_meta"].(map[string]any)
+	if meta[contract.MCPMetaKey] != "wake-9313" || f.gets != 2 || meta["io.modelcontextprotocol/clientCapabilities"].(map[string]any)["extensions"] == nil {
+		t.Fatalf("sent %v after %d reads", f.bodies[0], f.gets)
+	}
+	command.SetArgs([]string{"mcp", "call", "machine.start.v1", "[1]"})
+	if err := command.Execute(); errorCode(err) != "SW_MCP_ARGUMENTS" {
+		t.Fatalf("arguments that are not an object: %v", err)
+	}
+}
+
+// forge mcp read and forge mcp evidence are one resources/read each: a View's URI with its
+// arguments as the query, and an evidence reference's with its selector, as the run the
+// delegation names; the View is printed.
+// A refusal prints as the daemon's reason, once, with its next action as the hint and each
+// View it names followed by the forge mcp command that reads it.
+func TestAnMCPRefusalPrintsItsReasonAndNextAction(t *testing.T) {
+	f := newFakeMCP(t)
+	command := NewRootCommand(Dependencies{DaemonSocket: f.socket, IntentDir: t.TempDir(), Out: io.Discard, ErrOut: io.Discard,
+		LoadConfig: func(config.Options) (config.Config, error) { return config.Config{}, nil }})
+	command.SetArgs([]string{"mcp", "read", "notes"})
+	err := command.Execute()
+	if errorCode(err) != "SW_VIEW_UNKNOWN" {
+		t.Fatalf("code %q: %v", errorCode(err), err)
+	}
+	text := err.Error()
+	for _, want := range []string{
+		"SW_VIEW_UNKNOWN: resources/read sw://views/notes: no View is named notes",
+		"Hint: An Operation's notes are in its operation View: read sw://views/operation?operation=<op_ID> (sw mcp read operation --arg operation=<op_ID>).",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("%q does not contain %q", text, want)
+		}
+	}
+	if strings.Count(text, "SW_VIEW_UNKNOWN") != 1 {
+		t.Errorf("the reason is printed more than once: %s", text)
+	}
+
+	failed := toolError(map[string]any{
+		"isError": true,
+		"content": []any{map[string]any{"type": "text", "text": "SW_INTENT_ARGUMENTS: a note's text is 2,433 bytes, over the limit of 2,048 bytes by 385. Shorten it."}},
+		"_meta":   map[string]any{"dev.fairlycertain.somewhere/error": map[string]any{"reason": "SW_INTENT_ARGUMENTS", "hint": "Shorten it."}},
+	})
+	if failed.Code != "SW_INTENT_ARGUMENTS" || failed.Hint != "Shorten it." || strings.Contains(failed.Message, "Shorten") {
+		t.Errorf("tool error %+v", failed)
+	}
+	if got := withCommands("Read sw://evidence/ev_1?selector=/records, then sw://views/facts?subject=apple/int-9313."); got != "Read sw://evidence/ev_1?selector=/records (sw mcp evidence ev_1 --selector /records), then sw://views/facts?subject=apple/int-9313 (sw mcp read facts --arg subject=apple/int-9313)." {
+		t.Errorf("withCommands: %s", got)
+	}
+}
+
+func TestMCPReadAndEvidenceAreResourceReads(t *testing.T) {
+	f := newFakeMCP(t)
+	for _, c := range []struct {
+		args []string
+		uri  string
+	}{
+		{[]string{"mcp", "read", "diagnosis", "--arg", "profile=learner", "--arg", "machine=apple/int-9313", "--delegation", "dec_1"}, "sw://views/diagnosis?machine=apple%2Fint-9313&profile=learner"},
+		{[]string{"mcp", "evidence", "sw://evidence/ev_1", "--selector", "/records/0/log_tail"}, "sw://evidence/ev_1?selector=%2Frecords%2F0%2Flog_tail"},
+	} {
+		var stdout, stderr bytes.Buffer
+		command := NewRootCommand(Dependencies{
+			Out: &stdout, ErrOut: &stderr, DaemonSocket: f.socket, IntentDir: t.TempDir(),
+			LoadConfig: func(config.Options) (config.Config, error) { return config.Config{}, nil },
+		})
+		command.SetArgs(c.args)
+		if err := command.Execute(); err != nil {
+			t.Fatalf("%v: %v\n%s", c.args, err, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), c.uri) {
+			t.Errorf("%v read %s", c.args, stdout.String())
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if got := f.headers[0].Get(contract.DelegationHeader); got != "dec_1" || f.headers[0].Get(contract.MCPHeaderMethod) != "resources/read" {
+		t.Errorf("headers %v", f.headers[0])
+	}
+	command := NewRootCommand(Dependencies{DaemonSocket: f.socket, IntentDir: t.TempDir(), Out: io.Discard, ErrOut: io.Discard,
+		LoadConfig: func(config.Options) (config.Config, error) { return config.Config{}, nil }})
+	command.SetArgs([]string{"mcp", "read", "facts", "--arg", "machine"})
+	if err := command.Execute(); errorCode(err) != "SW_MCP_ARGUMENTS" {
+		t.Fatalf("an argument that is not name=value: %v", err)
+	}
+}
+
+// forge mcp serve --profile coding names the profile on every request it relays, and an
+// unknown profile is refused before anything is sent.
+func TestMCPServeForwardsItsProfile(t *testing.T) {
+	f := newFakeMCP(t)
+	input := rpcLine(1, "server/discover", map[string]any{}) +
+		rpcLine(2, "tools/list", map[string]any{}) +
+		rpcLine(3, "tools/call", map[string]any{"name": "workspace.read.v1", "arguments": map[string]any{}})
+	var stdout, stderr bytes.Buffer
+	command := NewRootCommand(Dependencies{
+		In: strings.NewReader(input), Out: &stdout, ErrOut: &stderr, DaemonSocket: f.socket, IntentDir: t.TempDir(),
+	})
+	command.SetArgs([]string{"mcp", "serve", "--profile", "coding"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("%v: %s", err, stderr.String())
+	}
+	if lines := strings.Split(strings.TrimSpace(stdout.String()), "\n"); len(lines) != 3 {
+		t.Fatalf("answers:\n%s", stdout.String())
+	}
+	f.mu.Lock()
+	if len(f.headers) != 3 {
+		t.Fatalf("%d requests were sent", len(f.headers))
+	}
+	for i, h := range f.headers {
+		if got := h.Get(mcpProfileHeader); got != "coding" {
+			t.Errorf("%v was sent with %s %q", f.bodies[i]["method"], mcpProfileHeader, got)
+		}
+	}
+	f.headers = nil
+	f.mu.Unlock()
+
+	stdout.Reset()
+	command = NewRootCommand(Dependencies{
+		In: strings.NewReader(input), Out: &stdout, ErrOut: &stderr, DaemonSocket: f.socket, IntentDir: t.TempDir(),
+	})
+	command.SetArgs([]string{"mcp", "serve", "--profile", "everything"})
+	err := command.Execute()
+	if err == nil || !strings.Contains(err.Error(), "everything") {
+		t.Fatalf("an unknown profile was not refused: %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.headers) != 0 || stdout.Len() != 0 {
+		t.Errorf("an unknown profile relayed %d requests: %s", len(f.headers), stdout.String())
+	}
+}

@@ -1,0 +1,55 @@
+# A new boolean flag on a kernel state type (development-loop-plan.md, phase 6, item 4 as
+# narrowed: "a rule against a new bool field on a state type"). Two flags on one type make
+# four states where the machine has fewer, and the impossible ones are left to every reader; a
+# state is an enum with one transition function. A rule cannot see which struct is a state, so
+# it holds every visible field, pub or pub(...), of type bool in the non-test code of
+# core/kernel/src, the types the families and forged read. faults.rs is left out: its fields
+# are the switches of planted defects, built only with the faults feature for tests.
+#
+# Mark an existing field on the line above it or at the end of its own line (ast-grep honours
+# no suppression on the line right after a doc comment):
+#   // ast-grep-ignore: no-new-state-flag -- debt(flag): <the enum it should become>
+# or, where a boolean is honestly the type, an independent yes or no that never combines with
+# another field into a state:
+#   // ast-grep-ignore: no-new-state-flag -- ok(flag): <why>
+# make dev-loop-measures counts them as devloop.marked.flag and devloop.exempt.flag.
+#
+# Blind spots: the rule sees a field whose written type is bool. It misses a private field, an
+# Option<bool>, a bool behind a type alias, a tuple struct's field and an enum variant's field,
+# and a flag kept in a set or a bit field.
+id: no-new-state-flag
+language: rust
+severity: error
+message: a new boolean flag on a kernel state type
+note: Make the state an enum whose variants are the states the type can be in; a boolean that never combines with another field takes a mark ok(flag) with the reason.
+files:
+  - "core/kernel/src/**/*.rs"
+  - "core/kernel-types/src/**/*.rs"
+  - "core/policy/src/**/*.rs"
+ignores:
+  - "**/src/**/tests.rs"
+  - "**/src/**/*_tests.rs"
+  - "core/kernel/src/faults.rs"
+rule:
+  kind: field_declaration
+  all:
+    - has:
+        kind: visibility_modifier
+    - has:
+        field: type
+        kind: primitive_type
+        regex: '^bool$'
+  not:
+    # Test code inside a source file: cfg(test), cfg(all(...)) that names test, #[test] or
+    # #[tokio::test]; never cfg(any(test, ...)), which a build without test compiles, nor
+    # cfg(test_util).
+    inside:
+      stopBy: end
+      follows:
+        kind: attribute_item
+        regex: '^#\[(cfg\((test\)|all\((.*, *)?test\b)|(tokio::)?test\b)'
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment

@@ -1,0 +1,267 @@
+[
+  {
+    "adopts": false,
+    "bulk": [],
+    "bulkhead": "None",
+    "checkpoint": false,
+    "compensation": "None",
+    "composite": "None",
+    "derivations": {
+      "lease 0": {
+        "array": null,
+        "both": "access:bundle:acme@ab/cloud",
+        "destination a number": null,
+        "destination empty": "access:machine:docker/a/",
+        "destination only": null,
+        "machine": "access:machine:docker/a/gitlab",
+        "machine a number": null,
+        "machine empty": "access:machine:docker//gitlab",
+        "machine only": null,
+        "machine qualified": "access:machine:docker/a/gitlab",
+        "mixed case": "access:machine:Docker/Int-1/GitLab",
+        "neither": null,
+        "null": null,
+        "odd": "access:machine:a/b c#:%20/x y/z",
+        "principal": "access:bundle:acme@ab/cloud",
+        "principal mixed case and spaced": "access: Bundle:Acme@AB /Cloud",
+        "principal null": "access:machine:docker/a/gitlab",
+        "principal only": null,
+        "spaced": "access:machine:docker/  a\t/ gitlab "
+      },
+      "resource": {
+        "array": null,
+        "both": "access:bundle:acme@ab/cloud",
+        "destination a number": null,
+        "destination empty": "access:machine:docker/a/",
+        "destination only": null,
+        "machine": "access:machine:docker/a/gitlab",
+        "machine a number": null,
+        "machine empty": "access:machine:docker//gitlab",
+        "machine only": null,
+        "machine qualified": "access:machine:docker/a/gitlab",
+        "mixed case": "access:machine:Docker/Int-1/GitLab",
+        "neither": null,
+        "null": null,
+        "odd": "access:machine:a/b c#:%20/x y/z",
+        "principal": "access:bundle:acme@ab/cloud",
+        "principal mixed case and spaced": "access: Bundle:Acme@AB /Cloud",
+        "principal null": "access:machine:docker/a/gitlab",
+        "principal only": null,
+        "spaced": "access:machine:docker/  a\t/ gitlab "
+      }
+    },
+    "derived": {
+      "leases": [
+        [
+          "access:machine:docker/a/gitlab",
+          "access:machine:docker/a/gitlab",
+          "access:bundle:acme@ab/cloud",
+          "access:bundle:acme@ab/cloud",
+          null,
+          null,
+          null
+        ]
+      ],
+      "resource": [
+        "access:machine:docker/a/gitlab",
+        "access:machine:docker/a/gitlab",
+        "access:bundle:acme@ab/cloud",
+        "access:bundle:acme@ab/cloud",
+        null,
+        null,
+        null
+      ]
+    },
+    "describe": "Describe { summary: \"Let a machine reach one configured service, such as GitLab or a model provider, through the broker, with the person's credential added on the host and never written into the machine.\", use_when: Some(\"A machine's git, npm or API call needs the person's credential: the guest calls http://127.0.0.1:7700/<destination>/<path>, or the socket /run/sw/broker.sock on Docker, and the broker adds the credential.\"), avoid_when: Some(\"You would copy a token into the machine: a grant keeps it on the host, and a fork or a capture of the machine holds none.\"), prerequisites: [Prerequisite { name: \"a configured destination\", detail: Some(\"access.yaml beside config.toml names the destination, its https base, its account and its credential; sw://views/access shows each grant.\") }], example: Some(Object {\"destination\": String(\"gitlab\"), \"machine\": String(\"docker/int-9313\"), \"methods\": Array [String(\"GET\")], \"paths\": Array [String(\"/api/v4/\")]}), arguments: {\"context\": \"Optional Context ID override; must match the Operation's Context unless called by daemon-admin in the default Context.\", \"destination\": \"The destination's name in access.yaml, or one the bundle's manifest declares, such as gitlab.\", \"machine\": \"The machine, as the machines View names it, such as docker/int-9313. A grant names a machine or a principal.\", \"methods\": \"The HTTP methods the grant allows, narrower than the destination's; all of the destination's when left out.\", \"paths\": \"The path prefixes the grant allows, each under one of the destination's; all of the destination's when left out.\", \"principal\": \"A bundle's process, bundle:<bundle>@<executable SHA-256>: the module's start grants each destination its manifest declares, and a person never needs to.\"} }",
+    "effect": "idempotent_write",
+    "evidence": false,
+    "fixed_resources": [],
+    "follow_up": false,
+    "input": "sha256:bcb16132dc9e4c0e0a59d68d4c65269c105d7849536d3b6abbbcaef051408aa1",
+    "instance": null,
+    "interruptible": false,
+    "leases": [
+      "LeaseDecl { kind: Workflow, mode: ExclusiveWrite, on: Derived, ttl: 2m, names: \"access:<principal>/<destination>\", waits: true, owned: false, scope: Context }"
+    ],
+    "name": "access.grant.v1",
+    "origin": "None",
+    "output": "sha256:efb555a1d6e01735779fd757c37d4bb84f9829cc7e6abea89013537c9f531398",
+    "pins": "None",
+    "provider": "access",
+    "publishes": [
+      "access",
+      "operation"
+    ],
+    "reads_snapshots": false,
+    "recovery": "RecoveryDecl { semantic: 0, histories: [], cannot_perform: None }",
+    "recovery_budget": "10m",
+    "releases": false,
+    "resource": "Some(Derived)",
+    "restart_limit": 5,
+    "retention": "Full",
+    "run": null,
+    "schedule": "None",
+    "secret": false,
+    "steerable": [],
+    "timeout": "2m",
+    "triggered_by": [],
+    "when_busy": "Reject"
+  },
+  {
+    "adopts": false,
+    "bulk": [],
+    "bulkhead": "None",
+    "checkpoint": false,
+    "compensation": "None",
+    "composite": "None",
+    "derived": {
+      "leases": [],
+      "resource": [
+        "None"
+      ]
+    },
+    "describe": "Describe { summary: \"Read the counts of brokered access into the access View: each grant's requests, refusals by reason, bytes and last use, and each machine's last 20 refusals.\", use_when: Some(\"Never directly: the daemon reads it on its schedule; read sw://views/access.\"), avoid_when: None, prerequisites: [], example: Some(Object {}), arguments: {} }",
+    "effect": "repeatable_read",
+    "evidence": false,
+    "fixed_resources": [],
+    "follow_up": false,
+    "input": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "instance": null,
+    "interruptible": false,
+    "leases": [],
+    "name": "access.observe.v1",
+    "origin": "None",
+    "output": "sha256:90f75155b155de6a5e1720cb9b127e02dc7fc85901dcfac3a3e9625dc1adc32b",
+    "pins": "None",
+    "provider": "access",
+    "publishes": [
+      "access",
+      "operation"
+    ],
+    "reads_snapshots": false,
+    "recovery": "RecoveryDecl { semantic: 0, histories: [], cannot_perform: None }",
+    "recovery_budget": "10m",
+    "releases": false,
+    "resource": "None",
+    "restart_limit": 5,
+    "retention": "LatestOnly",
+    "run": null,
+    "schedule": "Some(Recurrence { interval: 1m, jitter: 5s, while_failing: None, budget: SourceBudget { capacity: 4, refill: Rate { tokens_per_hour: 120.0 } }, .. })",
+    "secret": false,
+    "steerable": [],
+    "timeout": "30s",
+    "triggered_by": [
+      "access.grant.v1",
+      "access.revoke.v1"
+    ],
+    "when_busy": "Reject"
+  },
+  {
+    "adopts": false,
+    "bulk": [],
+    "bulkhead": "None",
+    "checkpoint": false,
+    "compensation": "None",
+    "composite": "None",
+    "derivations": {
+      "lease 0": {
+        "array": null,
+        "both": "access:bundle:acme@ab/cloud",
+        "destination a number": null,
+        "destination empty": "access:machine:docker/a/",
+        "destination only": null,
+        "machine": "access:machine:docker/a/gitlab",
+        "machine a number": null,
+        "machine empty": "access:machine:docker//gitlab",
+        "machine only": null,
+        "machine qualified": "access:machine:docker/a/gitlab",
+        "mixed case": "access:machine:Docker/Int-1/GitLab",
+        "neither": null,
+        "null": null,
+        "odd": "access:machine:a/b c#:%20/x y/z",
+        "principal": "access:bundle:acme@ab/cloud",
+        "principal mixed case and spaced": "access: Bundle:Acme@AB /Cloud",
+        "principal null": "access:machine:docker/a/gitlab",
+        "principal only": null,
+        "spaced": "access:machine:docker/  a\t/ gitlab "
+      },
+      "resource": {
+        "array": null,
+        "both": "access:bundle:acme@ab/cloud",
+        "destination a number": null,
+        "destination empty": "access:machine:docker/a/",
+        "destination only": null,
+        "machine": "access:machine:docker/a/gitlab",
+        "machine a number": null,
+        "machine empty": "access:machine:docker//gitlab",
+        "machine only": null,
+        "machine qualified": "access:machine:docker/a/gitlab",
+        "mixed case": "access:machine:Docker/Int-1/GitLab",
+        "neither": null,
+        "null": null,
+        "odd": "access:machine:a/b c#:%20/x y/z",
+        "principal": "access:bundle:acme@ab/cloud",
+        "principal mixed case and spaced": "access: Bundle:Acme@AB /Cloud",
+        "principal null": "access:machine:docker/a/gitlab",
+        "principal only": null,
+        "spaced": "access:machine:docker/  a\t/ gitlab "
+      }
+    },
+    "derived": {
+      "leases": [
+        [
+          "access:machine:docker/a/gitlab",
+          "access:machine:docker/a/gitlab",
+          "access:bundle:acme@ab/cloud",
+          "access:bundle:acme@ab/cloud",
+          null,
+          null,
+          null
+        ]
+      ],
+      "resource": [
+        "access:machine:docker/a/gitlab",
+        "access:machine:docker/a/gitlab",
+        "access:bundle:acme@ab/cloud",
+        "access:bundle:acme@ab/cloud",
+        null,
+        null,
+        null
+      ]
+    },
+    "describe": "Describe { summary: \"End a machine's grant of one destination: the broker refuses its next request.\", use_when: Some(\"A machine no longer needs a service, or should lose it now.\"), avoid_when: None, prerequisites: [Prerequisite { name: \"a grant in the access View\", detail: Some(\"Read sw://views/access and name the machine or principal and the destination as the grant's row does.\") }], example: Some(Object {\"destination\": String(\"gitlab\"), \"machine\": String(\"docker/int-9313\")}), arguments: {\"context\": \"Optional Context ID override; must match the Operation's Context unless called by daemon-admin in the default Context.\", \"destination\": \"The destination's name, such as gitlab.\", \"machine\": \"The machine the grant is of, such as docker/int-9313; a machine that is gone is found by name. A revoke names a machine or a principal.\", \"principal\": \"A bundle's process, bundle:<bundle>@<executable SHA-256>, whose grant ends.\"} }",
+    "effect": "idempotent_write",
+    "evidence": false,
+    "fixed_resources": [],
+    "follow_up": false,
+    "input": "sha256:dcb34232938667222d9a35ec15a1704ca7d4a67a12e010a0a2655bf26cdbadec",
+    "instance": null,
+    "interruptible": false,
+    "leases": [
+      "LeaseDecl { kind: Workflow, mode: ExclusiveWrite, on: Derived, ttl: 2m, names: \"access:<principal>/<destination>\", waits: true, owned: false, scope: Context }"
+    ],
+    "name": "access.revoke.v1",
+    "origin": "None",
+    "output": "sha256:efb555a1d6e01735779fd757c37d4bb84f9829cc7e6abea89013537c9f531398",
+    "pins": "None",
+    "provider": "access",
+    "publishes": [
+      "access",
+      "operation"
+    ],
+    "reads_snapshots": false,
+    "recovery": "RecoveryDecl { semantic: 0, histories: [], cannot_perform: None }",
+    "recovery_budget": "10m",
+    "releases": false,
+    "resource": "Some(Derived)",
+    "restart_limit": 5,
+    "retention": "Full",
+    "run": null,
+    "schedule": "None",
+    "secret": false,
+    "steerable": [],
+    "timeout": "2m",
+    "triggered_by": [],
+    "when_busy": "Reject"
+  }
+]

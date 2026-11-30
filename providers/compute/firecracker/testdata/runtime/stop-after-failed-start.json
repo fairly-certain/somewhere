@@ -1,0 +1,58 @@
+{
+  "recorded_at": "2026-11-07T16:23:14Z",
+  "request": {
+    "body": {
+      "force": false
+    },
+    "headers": {
+      "Content-Type": "application/json",
+      "X-Sw-Runtime-Protocol": "1"
+    },
+    "method": "POST",
+    "path": "/v1/machines/face0000000000000000000000000078/stop"
+  },
+  "response": {
+    "body": {
+      "launch": {
+        "actor_uid": 1000,
+        "created_at": "2026-11-07T16:22:56.571124892Z",
+        "desired": "stopped",
+        "error_code": "preparation-incomplete",
+        "forced_stop": false,
+        "host_boot_id": "00000000-0000-0000-0000-000000000008",
+        "id": "face0000000000000000000000000046",
+        "machine_id": "face0000000000000000000000000078",
+        "mode": "machine",
+        "plan": {
+          "machine_id": "face0000000000000000000000000078",
+          "review_id": "face0000000000000000000000000046",
+          "spec": {
+            "cpus": 6,
+            "disk_gib": 80,
+            "image_sha256": "6314f595a0f38f99109104c1195f152f0037e65c4c23487f97b5d8a1cfdfb220",
+            "kernel_sha256": "6dadc666358b2ec9a44f87510eeeaff31308c71f7131ca2b4a22eecaec025a98",
+            "memory_mib": 10240,
+            "name": "int-0002",
+            "vmm_sha256": "46f0bc35ad067dddac2c786d27b3fe15744510b42f2841854d79645fe88506ff"
+          }
+        },
+        "process": {
+          "control_ready": false,
+          "inactive": false
+        },
+        "request_id": "face000000000000000000000000005b",
+        "stage": "stopped",
+        "stop_actor_uid": 1000,
+        "updated_at": "2026-11-07T16:23:14.563710387Z"
+      },
+      "machine_id": "face0000000000000000000000000078"
+    },
+    "headers": {
+      "Content-Length": "1568",
+      "Content-Type": "application/json",
+      "X-Sw-Runtime-Protocol": "1"
+    },
+    "status": 200
+  },
+  "took_ms": 106
+}

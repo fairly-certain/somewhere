@@ -1,0 +1,26 @@
+# GNU-only shell, for scripts that may run on a Mac (development-loop-plan.md, phase 2).
+id: shell-base64-wrap
+language: bash
+severity: error
+message: "base64 -w is GNU-only: the Mac's base64 wraps with -b"
+note: "Drop the wrap option and remove the newlines with tr -d '\\n', which both base64s accept."
+rule:
+  kind: command
+  all:
+    - has:
+        kind: command_name
+        regex: ^base64$
+    # An argument (a field has: matches only the first argument, so none is named).
+    - has:
+        kind: word
+        any:
+          - regex: '^-[A-Za-z0-9]*w'
+          - regex: '^--wrap'
+# Scripts that run only on Linux.
+ignores:
+  # The guest provisioning bundle runs inside the Linux ticket VM.
+  - clients/cli/pkg/assets/provision/guest/**
+  # The VPN boat runs on the Linux gateway guest.
+  - runtime/internal/workvpn/boat-guest.sh
+  # The Linux runtime installer runs on the Linux host only.
+  - clients/cli/pkg/assets/host/install-runtime-linux.sh

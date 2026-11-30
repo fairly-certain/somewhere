@@ -1,0 +1,11 @@
+{
+  "recorded": "2026-11-07 on the Mac, container 1.4.1, macOS 27.0.1",
+  "argv": [
+    "/usr/local/bin/container",
+    "system",
+    "status"
+  ],
+  "status": 0,
+  "stdout": "FIELD               VALUE\nstatus              running\nclient.version      1.4.1\nclient.build        release\nclient.commit       9a8917ca2da5cd6ba059b9ba5ca5a74892e9bb7d\nhost.os             Version 27.0.1 (Build 26A434)\nhost.architecture   arm64\nhost.cpus           12\nserver.version      1.4.1\nserver.build        release\nserver.commit       9a8917ca2da5cd6ba059b9ba5ca5a74892e9bb7d\nserver.appName      container-apiserver\npaths.appRoot       /Users/dev/Library/Application Support/com.apple.container/\npaths.installRoot   /usr/local/\npaths.logRoot       \ncontainers.total    0\ncontainers.running  0\nimages.total        5",
+  "stderr": ""
+}

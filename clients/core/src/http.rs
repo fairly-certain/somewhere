@@ -1,0 +1,355 @@
+//! A minimal HTTP/1.1 client over the daemon's Unix socket. One request per connection
+//! with `Connection: close`: a local socket connects in microseconds, and a connection that
+//! carries one request has no idle state to go stale, so a fresh request always proves
+//! liveness. Bodies are read by `Content-Length`, chunked transfer coding (Go's server uses
+//! it for streams and large bodies) or to end of stream.
+
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+
+/// The header every request carries (contract README): the daemon refuses a request
+/// without it, and one with an `Origin`.
+pub const API_HEADER: &str = "X-Sw-API";
+
+/// The largest body the core reads into memory: a View page is at most 1 MiB.
+const MAX_BODY: u64 = 8 << 20;
+
+/// How a request failed.
+#[derive(Debug)]
+pub enum HttpError {
+    /// The connection was never made, so nothing was sent.
+    Connect(io::Error),
+    /// The request may have reached the daemon and its answer did not arrive.
+    Lost(io::Error),
+    /// The answer is not HTTP the core can read.
+    Malformed(String),
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HttpError::Connect(e) => write!(f, "cannot connect: {e}"),
+            HttpError::Lost(e) => write!(f, "the answer was lost: {e}"),
+            HttpError::Malformed(e) => write!(f, "malformed answer: {e}"),
+        }
+    }
+}
+
+/// A complete response.
+#[derive(Debug, Clone)]
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        header(&self.headers, name)
+    }
+}
+
+pub fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+/// A response whose body is read as it arrives, for the event streams.
+pub struct Streaming {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Box<dyn BufRead + Send>,
+    /// The connection, to shut it down from another thread.
+    pub socket: UnixStream,
+}
+
+impl std::fmt::Debug for Streaming {
+    /// The body is a reader still in flight, so only the head is shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Streaming")
+            .field("status", &self.status)
+            .field("headers", &self.headers)
+            .field("socket", &self.socket)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) fn connect(socket: &Path, timeout: Duration) -> Result<UnixStream, HttpError> {
+    let stream = UnixStream::connect(socket).map_err(HttpError::Connect)?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(HttpError::Connect)?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(HttpError::Connect)?;
+    Ok(stream)
+}
+
+pub(crate) fn write_request(
+    stream: &mut UnixStream,
+    method: &str,
+    target: &str,
+    body: Option<&[u8]>,
+    extra: &[(&str, &str)],
+) -> io::Result<()> {
+    let mut head = format!(
+        "{method} {target} HTTP/1.1\r\nHost: forged\r\n{API_HEADER}: 1\r\nConnection: close\r\n"
+    );
+    for (name, value) in extra {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if let Some(body) = body {
+        head.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    if let Some(body) = body {
+        stream.write_all(body)?;
+    }
+    stream.flush()
+}
+
+/// One request and its whole answer.
+pub fn request(
+    socket: &Path,
+    method: &str,
+    target: &str,
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Response, HttpError> {
+    let mut stream = connect(socket, timeout)?;
+    write_request(&mut stream, method, target, body, &[]).map_err(HttpError::Lost)?;
+    let mut reader = BufReader::new(stream);
+    let (status, headers) = read_response_head(&mut reader)?;
+    let mut body = Vec::new();
+    body_reader(reader, &headers)
+        .take(MAX_BODY + 1)
+        .read_to_end(&mut body)
+        .map_err(HttpError::Lost)?;
+    if body.len() as u64 > MAX_BODY {
+        return Err(HttpError::Malformed("the body is larger than 8 MiB".into()));
+    }
+    Ok(Response {
+        status,
+        headers,
+        body,
+    })
+}
+
+/// One request whose body is returned unread. `idle` bounds each read, so a silent stream
+/// returns a timeout the caller answers with a fresh request.
+pub fn stream(
+    socket: &Path,
+    target: &str,
+    timeout: Duration,
+    idle: Duration,
+) -> Result<Streaming, HttpError> {
+    let mut stream = connect(socket, timeout)?;
+    let extra = [("Accept", "text/event-stream")];
+    write_request(&mut stream, "GET", target, None, &extra).map_err(HttpError::Lost)?;
+    let socket = stream.try_clone().map_err(HttpError::Lost)?;
+    let mut reader = BufReader::new(stream);
+    let (status, headers) = read_response_head(&mut reader)?;
+    socket
+        .set_read_timeout(Some(idle))
+        .map_err(HttpError::Lost)?;
+    let body: Box<dyn BufRead + Send> = Box::new(BufReader::new(body_reader(reader, &headers)));
+    Ok(Streaming {
+        status,
+        headers,
+        body,
+        socket,
+    })
+}
+
+fn read_line<R: BufRead>(reader: &mut R) -> Result<String, HttpError> {
+    let mut line = String::new();
+    let n = reader
+        .by_ref()
+        .take(16 << 10)
+        .read_line(&mut line)
+        .map_err(HttpError::Lost)?;
+    if n == 0 {
+        return Err(HttpError::Lost(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "the connection closed before the answer",
+        )));
+    }
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// The status and headers of a response.
+pub fn read_response_head<R: BufRead>(
+    reader: &mut R,
+) -> Result<(u16, Vec<(String, String)>), HttpError> {
+    let status_line = read_line(reader)?;
+    let mut parts = status_line.splitn(3, ' ');
+    let version = parts.next().unwrap_or_default();
+    let status = parts.next().and_then(|s| s.parse::<u16>().ok());
+    let (true, Some(status)) = (version.starts_with("HTTP/1."), status) else {
+        return Err(HttpError::Malformed(format!("status line {status_line:?}")));
+    };
+    Ok((status, read_headers(reader)?))
+}
+
+/// Header lines up to the blank line.
+pub fn read_headers<R: BufRead>(reader: &mut R) -> Result<Vec<(String, String)>, HttpError> {
+    let mut headers = Vec::new();
+    loop {
+        let line = read_line(reader)?;
+        if line.is_empty() {
+            return Ok(headers);
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(HttpError::Malformed(format!("header line {line:?}")));
+        };
+        headers.push((name.trim().to_string(), value.trim().to_string()));
+        if headers.len() > 100 {
+            return Err(HttpError::Malformed("too many headers".into()));
+        }
+    }
+}
+
+/// The body as its framing headers describe it.
+pub fn body_reader<R: BufRead + Send + 'static>(
+    reader: R,
+    headers: &[(String, String)],
+) -> Box<dyn Read + Send> {
+    if header(headers, "Transfer-Encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
+        return Box::new(Chunked {
+            inner: reader,
+            left: 0,
+            done: false,
+        });
+    }
+    if let Some(length) = header(headers, "Content-Length").and_then(|v| v.parse::<u64>().ok()) {
+        return Box::new(reader.take(length));
+    }
+    Box::new(reader)
+}
+
+/// The chunked transfer coding's decoder.
+struct Chunked<R> {
+    inner: R,
+    left: u64,
+    done: bool,
+}
+
+impl<R: BufRead> Chunked<R> {
+    fn size_line(&mut self) -> io::Result<u64> {
+        let mut line = String::new();
+        if self.inner.by_ref().take(1024).read_line(&mut line)? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the chunked body ended early",
+            ));
+        }
+        let size = line.trim_end_matches(['\r', '\n']);
+        let size = size.split(';').next().unwrap_or_default().trim();
+        u64::from_str_radix(size, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("chunk size {size:?}")))
+    }
+
+    fn crlf(&mut self) -> io::Result<()> {
+        let mut line = String::new();
+        self.inner.by_ref().take(16).read_line(&mut line)?;
+        if line.trim_end_matches(['\r', '\n']).is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "no CRLF after a chunk",
+            ))
+        }
+    }
+}
+
+impl<R: BufRead> Read for Chunked<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.done || buf.is_empty() {
+            return Ok(0);
+        }
+        if self.left == 0 {
+            self.left = self.size_line()?;
+            if self.left == 0 {
+                self.done = true;
+                // Trailers, then the blank line.
+                loop {
+                    let mut line = String::new();
+                    if self.inner.read_line(&mut line)? == 0
+                        || line.trim_end_matches(['\r', '\n']).is_empty()
+                    {
+                        return Ok(0);
+                    }
+                }
+            }
+        }
+        let want = buf
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let n = self.inner.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the chunked body ended early",
+            ));
+        }
+        self.left -= n as u64;
+        if self.left == 0 {
+            self.crlf()?;
+        }
+        Ok(n)
+    }
+}
+
+/// Percent-encodes a path segment or query value.
+pub fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(char::from(byte))
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunked_bodies_decode() {
+        let text = b"5\r\nhello\r\n7;ext=1\r\n, world\r\n0\r\nTrailer: x\r\n\r\n".to_vec();
+        let headers = vec![("Transfer-Encoding".to_string(), "chunked".to_string())];
+        let mut out = String::new();
+        body_reader(io::Cursor::new(text), &headers)
+            .read_to_string(&mut out)
+            .unwrap();
+        assert_eq!(out, "hello, world");
+    }
+
+    #[test]
+    fn a_truncated_chunk_is_an_error() {
+        let headers = vec![("Transfer-Encoding".to_string(), "chunked".to_string())];
+        let mut out = String::new();
+        let result =
+            body_reader(io::Cursor::new(b"a\r\nshort".to_vec()), &headers).read_to_string(&mut out);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn escape_keeps_unreserved_characters() {
+        assert_eq!(escape("dmn_01:4:4197+2"), "dmn_01%3A4%3A4197%2B2");
+        assert_eq!(escape("phone-1.start~x"), "phone-1.start~x");
+    }
+}

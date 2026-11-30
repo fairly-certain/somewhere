@@ -1,0 +1,6 @@
+[workspace]
+name = "bad-artifacts"
+
+[workloads.test]
+cmd = ["pnpm", "test"]
+artifacts = ["../outside/secret.txt"]

@@ -1,0 +1,15 @@
+[Unit]
+Description=Forge Mailpit local email capture (inbox :8025, local SMTP :1025)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/podman start --attach forge-mailpit
+ExecStop=/usr/bin/podman stop --time 10 forge-mailpit
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

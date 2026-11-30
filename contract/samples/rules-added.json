@@ -1,0 +1,19 @@
+{
+  "contract_version": 9,
+  "direct_dns_server": "1.1.1.1",
+  "direct_domains": [
+    "secure-access-office.tools.acme.example"
+  ],
+  "dns_address": "100.64.0.1",
+  "dns_domains": [],
+  "next_step": "Check that Tailscale DNS sends example.com to 100.64.0.1 as a restricted nameserver, then run sw vpn client guard.",
+  "proxy_domains": [
+    "example.com",
+    "acme.example",
+    "corp.example.com"
+  ],
+  "routes": [
+    "10.101.134.75/32"
+  ],
+  "synthetic_prefix": "198.18.0.0/16"
+}

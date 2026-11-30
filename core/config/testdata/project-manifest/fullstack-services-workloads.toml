@@ -1,0 +1,67 @@
+[workspace]
+name = "fullstack-demo"
+image = "node:22-bookworm"
+base = "ubuntu-24.04"
+provider = "local_free"
+cpu = 4
+memory_mib = 4096
+workdir = "app"
+toolchains = ["node@22", "pnpm@9"]
+setup = [
+  "pnpm install --frozen-lockfile",
+  ["pnpm", "run", "codegen"],
+]
+
+[workspace.env]
+NODE_ENV = "development"
+LOG_LEVEL = "debug"
+
+[services.db]
+uses = "postgres@16"
+port = 5432
+restart = "on-failure"
+
+[services.db.ready]
+cmd = ["pg_isready", "-h", "127.0.0.1", "-p", "5432"]
+timeout_seconds = 15
+
+[services.api]
+cmd = ["node", "dist/server.js"]
+cwd = "packages/api"
+ports = [8080, 8081]
+needs = ["db"]
+memory_ceiling_mib = 1024
+restart = "always"
+
+[services.api.env]
+PORT = "8080"
+
+[services.api.ready]
+http = "/healthz"
+timeout_seconds = 20
+
+[services.web]
+run = "pnpm --filter web dev"
+port = 5173
+needs = ["api"]
+restart = "never"
+
+[services.web.ready]
+cmd = "node esm-verify.mjs"
+
+[workloads.test]
+cmd = "pnpm test -- --reporter junit"
+cwd = "packages/api"
+where = "auto"
+needs = ["db", "api"]
+memory_mib = 2048
+shards = 4
+timeout_seconds = 600
+artifacts = ["test-results/junit.xml", "coverage/lcov.info"]
+
+[workloads.test.env]
+CI = "true"
+
+[workloads.lint]
+run = ["pnpm", "lint"]
+where = "local"

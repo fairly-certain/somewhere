@@ -1,0 +1,31 @@
+[package]
+name = "sw-family-accounts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The accounts family: the accounts and aws Views, accounts.set.v1 through the login Keychain or 1Password, the AWS session read and login, aws.sync.v1 and gcloud.login.v1."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sw-compose = { path = "../../core/compose" }
+sw-compute = { path = "../../core/compute" }
+sw-kernel-types = { path = "../../core/kernel-types" }
+sw-verb = { path = "../../core/verb" }
+hmac.workspace = true
+jiff.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+sw-core = { path = "../../core/driver" }
+sw-kernel = { path = "../../core/kernel" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "macros", "time"] }
+
+[lints]
+workspace = true

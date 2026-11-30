@@ -1,0 +1,255 @@
+{
+  "actions": [
+    {
+      "capability": "aws.login.v1",
+      "effect": "idempotent_write",
+      "kind": "operation",
+      "reason": "The host's AWS session is not valid; the person signs in where the configured command runs.",
+      "target": "apple/dev-9299",
+      "title": "Sign in to AWS on the host"
+    },
+    {
+      "arguments": {
+        "machine": "apple/dev-9299"
+      },
+      "capability": "aws.sync.v1",
+      "effect": "idempotent_write",
+      "kind": "operation",
+      "prerequisites": [
+        "the host's AWS session is valid"
+      ],
+      "reason": "The configured service signs media URLs with that profile; the guest's copy is missing.",
+      "target": "apple/dev-9299",
+      "title": "Copy the AWS session into apple/dev-9299"
+    }
+  ],
+  "arguments": {
+    "facts_from": "this diagnosis's own read",
+    "machine": "apple/dev-9299",
+    "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+    "profile": "network",
+    "verdict": "fault_found"
+  },
+  "budget": {
+    "bytes": 8192,
+    "rows": 100
+  },
+  "contract_version": 9,
+  "contradictions": [],
+  "coverage": [
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/dev-9299",
+      "status": "checked"
+    },
+    {
+      "complete": false,
+      "detail": "api.authenticated: The authenticated API request needs a user login, which Somewhere does not hold; it never guesses one.",
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "service:api",
+      "status": "unchecked"
+    },
+    {
+      "complete": false,
+      "detail": "storage.host_session: No AWS session is configured on this host.",
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "host:aws",
+      "status": "unchecked"
+    }
+  ],
+  "cursor": "dmn_00000000000000000000000001:1:33",
+  "evidence": [
+    {
+      "content": "sha256:46507f48ce5950273b45876d1be5062a5bc2aef2a9c1c878f4cddabed41c1c96",
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+      "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A"
+    }
+  ],
+  "fold": "sha256:bb375c7a3a42a56115988c622c1776be263e27531d0ce582d90f0414b323bc06",
+  "omissions": {
+    "rows": 0
+  },
+  "rows": [
+    {
+      "detail": "The findings are inferred from the observations they name. Not checked: api.authenticated (unchecked), storage.host_session (unchecked).",
+      "evidence": {
+        "content": "sha256:46507f48ce5950273b45876d1be5062a5bc2aef2a9c1c878f4cddabed41c1c96",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/diagnosis/verdict"
+      },
+      "field": "verdict",
+      "freshness": "current",
+      "interpretation": true,
+      "meaning": "inferred",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "diagnosis:network",
+      "status": "checked",
+      "value": "fault_found"
+    },
+    {
+      "detail": "The authenticated API request needs a user login, which Somewhere does not hold; it never guesses one.",
+      "evidence": {
+        "content": "sha256:46507f48ce5950273b45876d1be5062a5bc2aef2a9c1c878f4cddabed41c1c96",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/diagnosis/checks/6"
+      },
+      "field": "api.authenticated",
+      "freshness": "unknown",
+      "meaning": "observed",
+      "source": "service:api",
+      "status": "unchecked",
+      "value": null
+    },
+    {
+      "detail": "No AWS session is configured on this host.",
+      "evidence": {
+        "content": "sha256:46507f48ce5950273b45876d1be5062a5bc2aef2a9c1c878f4cddabed41c1c96",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/diagnosis/checks/9"
+      },
+      "field": "storage.host_session",
+      "freshness": "unknown",
+      "meaning": "observed",
+      "source": "host:aws",
+      "status": "unchecked",
+      "value": null
+    },
+    {
+      "based_on": [
+        "storage.aws_profile",
+        "storage.profile_present",
+        "storage.host_session"
+      ],
+      "detail": "The API signs object storage URLs with the AWS profile example-dev-mfa, and the guest's credentials file has no such profile: requests fail with \"profile file cannot be null\" whatever the data.",
+      "evidence": {
+        "content": "sha256:46507f48ce5950273b45876d1be5062a5bc2aef2a9c1c878f4cddabed41c1c96",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/diagnosis/findings/0"
+      },
+      "field": "finding.storage_credentials_missing",
+      "freshness": "current",
+      "interpretation": true,
+      "meaning": "inferred",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "diagnosis:network",
+      "status": "checked",
+      "value": "storage_credentials_missing"
+    },
+    {
+      "evidence": {
+        "content": "sha256:46507f48ce5950273b45876d1be5062a5bc2aef2a9c1c878f4cddabed41c1c96",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/facts/database/mode"
+      },
+      "field": "database.target",
+      "freshness": "current",
+      "meaning": "observed",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/dev-9299",
+      "status": "checked",
+      "value": "local"
+    },
+    {
+      "evidence": {
+        "content": "sha256:46507f48ce5950273b45876d1be5062a5bc2aef2a9c1c878f4cddabed41c1c96",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/facts/database/ready"
+      },
+      "field": "database.ready",
+      "freshness": "current",
+      "meaning": "observed",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/dev-9299",
+      "status": "checked",
+      "value": true
+    },
+    {
+      "evidence": {
+        "content": "sha256:46507f48ce5950273b45876d1be5062a5bc2aef2a9c1c878f4cddabed41c1c96",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/facts/components/0"
+      },
+      "field": "api.listening",
+      "freshness": "current",
+      "meaning": "observed",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/dev-9299",
+      "status": "checked",
+      "value": true
+    },
+    {
+      "evidence": {
+        "content": "sha256:46507f48ce5950273b45876d1be5062a5bc2aef2a9c1c878f4cddabed41c1c96",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/facts/readiness/0"
+      },
+      "field": "api.readiness",
+      "freshness": "current",
+      "meaning": "observed",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/dev-9299",
+      "status": "checked",
+      "value": {
+        "ready": true,
+        "status": 200
+      }
+    },
+    {
+      "evidence": {
+        "content": "sha256:46507f48ce5950273b45876d1be5062a5bc2aef2a9c1c878f4cddabed41c1c96",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/facts/configuration/1"
+      },
+      "field": "storage.aws_profile",
+      "freshness": "current",
+      "meaning": "observed",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/dev-9299",
+      "status": "checked",
+      "value": "example-dev-mfa"
+    },
+    {
+      "evidence": {
+        "content": "sha256:46507f48ce5950273b45876d1be5062a5bc2aef2a9c1c878f4cddabed41c1c96",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/facts/configuration/2"
+      },
+      "field": "storage.profile_present",
+      "freshness": "current",
+      "meaning": "observed",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/dev-9299",
+      "status": "checked",
+      "value": "false"
+    }
+  ],
+  "scope": {
+    "principal": "dev@mac"
+  },
+  "view": "diagnosis"
+}

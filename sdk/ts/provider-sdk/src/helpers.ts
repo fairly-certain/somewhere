@@ -1,0 +1,370 @@
+/**
+ * Shared provider utilities eliminating boilerplate across compute providers:
+ * POSIX shell quoting, abortable sleep, instance-scoped capture IDs, benchmark note
+ * formatting/reading, and idempotent pre-flight operation lookup.
+ */
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { HttpResponse, Net } from "./broker.ts";
+import { ProviderFailure, Reason, Refusal } from "./errors.ts";
+import { SW_META_ATTEMPT, readForgeMeta } from "./ownership.ts";
+import type { Clock, ComputeInstance, Resource } from "./types.ts";
+
+/** Quotes one argument safely for POSIX `/bin/sh` using single quotes. */
+export function shellQuote(s: string): string {
+  return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+/** Sleeps for `ms` milliseconds unless `signal` aborts first. */
+export async function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error("aborted");
+  }
+  if (ms <= 0) return;
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason instanceof Error ? signal.reason : new Error("aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** Prefixes a provider-native capture/snapshot ID with its owning Forge instance ID. */
+export function scopeCapture(instance: string, name: string): string {
+  return `${instance}::${name}`;
+}
+
+/**
+ * Unwraps an instance-scoped capture ID (`<instance>::<raw>`).
+ * Returns `undefined` when the capture belongs to a different instance or is empty;
+ * preserves unscoped legacy capture IDs unchanged.
+ */
+export function unscopeCapture(instance: string, raw: string): string | undefined {
+  if (!raw) return undefined;
+  const idx = raw.indexOf("::");
+  if (idx >= 0) {
+    const owner = raw.slice(0, idx);
+    if (owner !== instance) return undefined;
+    const inner = raw.slice(idx + 2);
+    return inner.length > 0 ? inner : undefined;
+  }
+  return raw;
+}
+
+/**
+ * Like `unscopeCapture`, but throws a typed `SW_PROVIDER_TARGET_ABSENT` refusal
+ * when the capture belongs to another instance or is empty.
+ */
+export function unscopeCaptureOrRefuse(
+  instance: string,
+  raw: string,
+  action: "restore" | "retire",
+): string {
+  const unscoped = unscopeCapture(instance, raw);
+  if (unscoped === undefined) {
+    throw new Refusal(
+      Reason.SW_PROVIDER_TARGET_ABSENT,
+      `instance ${instance} holds no capture ${raw}`,
+    )
+      .withAction(action)
+      .withResource(raw);
+  }
+  return unscoped;
+}
+
+export interface BenchmarkSummaryRecord {
+  timestamp?: string;
+  bootP50Ms?: number;
+  execRttP50Ms?: number;
+  coldLoadMs?: number;
+  warmLoadMs?: number;
+  httpProtocol?: string;
+  pass?: boolean;
+}
+
+export interface ReadBenchmarkNoteOptions {
+  /** Explicit JSONL file path overriding default search locations. */
+  overridePath?: string;
+  /** Provider kind fallback filename stem (e.g. `"boat"`, `"exe"`, `"vercel"`). */
+  kind?: string;
+  /** Override base directory containing `<instance>.jsonl` files (defaults to `~/.local/state/somewhere/benchmarks`). */
+  baseDir?: string;
+}
+
+/** Formats one compact observed-performance note from a benchmark JSONL record. */
+export function formatBenchmarkNote(record: unknown): string | undefined {
+  if (!record || typeof record !== "object") return undefined;
+  const r = record as BenchmarkSummaryRecord;
+  const parts: string[] = [];
+  if (typeof r.bootP50Ms === "number" && r.bootP50Ms > 0) {
+    parts.push(`boot ${(r.bootP50Ms / 1000).toFixed(1)}s`);
+  }
+  if (typeof r.execRttP50Ms === "number" && r.execRttP50Ms > 0) {
+    parts.push(`exec ${Math.round(r.execRttP50Ms)}ms`);
+  }
+  if (typeof r.coldLoadMs === "number" && r.coldLoadMs > 0) {
+    const proto = r.httpProtocol ? `${r.httpProtocol} ` : "";
+    const warm =
+      typeof r.warmLoadMs === "number" && r.warmLoadMs > 0
+        ? ` / warm ${(r.warmLoadMs / 1000).toFixed(2)}s`
+        : "";
+    parts.push(`${proto}cold ${(r.coldLoadMs / 1000).toFixed(2)}s${warm}`);
+  }
+  if (parts.length === 0) return undefined;
+  const date = typeof r.timestamp === "string" ? r.timestamp.slice(0, 10) : "recent";
+  return `bench ${date}: ${parts.join(", ")}`;
+}
+
+function slugifyBenchmarkStem(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+/**
+ * Reads the newest formatted benchmark note for a provider instance from local JSONL
+ * telemetry files (best-effort; never throws on missing or malformed files).
+ */
+export function readBenchmarkNote(
+  instanceId: string,
+  overrideOrOptions?: string | ReadBenchmarkNoteOptions,
+): string | undefined {
+  const opts: ReadBenchmarkNoteOptions =
+    typeof overrideOrOptions === "string"
+      ? { overridePath: overrideOrOptions }
+      : (overrideOrOptions ?? {});
+
+  const candidates: string[] = [];
+  if (opts.overridePath) {
+    candidates.push(opts.overridePath);
+  } else {
+    let baseDir = opts.baseDir;
+    if (!baseDir) {
+      try {
+        baseDir = join(homedir(), ".local", "state", "somewhere", "benchmarks");
+      } catch {
+        return undefined;
+      }
+    }
+    const pushUnique = (stem: string | undefined) => {
+      if (!stem) return;
+      const full = join(baseDir!, `${stem}.jsonl`);
+      if (!candidates.includes(full)) candidates.push(full);
+    };
+    pushUnique(instanceId.trim());
+    pushUnique(slugifyBenchmarkStem(instanceId));
+    if (opts.kind) {
+      pushUnique(slugifyBenchmarkStem(opts.kind));
+    }
+  }
+
+  for (const filePath of candidates) {
+    try {
+      const raw = readFileSync(filePath, "utf8").trim();
+      if (!raw) continue;
+      const lines = raw.split("\n").filter((l) => l.trim().length > 0);
+      for (let i = lines.length - 1; i >= 0; i--) {
+        try {
+          const parsed = JSON.parse(lines[i]!) as unknown;
+          const note = formatBenchmarkNote(parsed);
+          if (note) return note;
+        } catch {
+          // Skip malformed lines and keep scanning backward.
+        }
+      }
+    } catch {
+      // Optional local telemetry file.
+    }
+  }
+
+  return undefined;
+}
+
+export type OperationStateResult<TOp = unknown> =
+  | { found: true; source: "endpoint"; operation: TOp }
+  | { found: true; source: "inventory"; resource: Resource }
+  | { found: false; source: "endpoint" | "inventory"; revision?: number };
+
+export interface FetchOperationHttpOptions<TOp = unknown> {
+  net: Pick<Net, "http">;
+  destination: string;
+  /** Relative path to GET (e.g. `/operations/${encodeURIComponent(key)}`). */
+  path: string;
+  headers?: Array<[string, string]> | Record<string, string>;
+  /** Extra HTTP status codes treated as not-found besides 404 (e.g. `[403]`). */
+  notFoundStatuses?: readonly number[];
+  /** Custom refusal message when the upstream responds with HTTP 401. */
+  unauthorizedMessage?: string;
+  /** Optional parser for HTTP 200 bodies (defaults to `res.json<TOp>()`). */
+  parseOperation?: (res: HttpResponse) => TOp;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+export interface FetchOperationInventoryOptions {
+  instance: Pick<ComputeInstance, "list">;
+  instanceId: string;
+  clock?: Clock;
+  /** Optional machine name hint to try a filtered inventory query first. */
+  name?: string;
+  /** Optional custom attempt matcher (defaults to `resource.metadata["sw.attempt"] === key`). */
+  matchAttempt?: (resource: Resource, attemptKey: string) => boolean;
+  signal?: AbortSignal;
+}
+
+export interface FetchOperationStateOptions<TOp = unknown> {
+  /** Native `/operations` HTTP endpoint lookup (used when provided). */
+  http?: FetchOperationHttpOptions<TOp>;
+  /** Inventory fallback lookup matching `forge.attempt` (for providers without `/operations`). */
+  inventory?: FetchOperationInventoryOptions;
+  /** When both `http` and `inventory` are supplied, fall back to inventory on HTTP not-found (default `false`). */
+  fallbackToInventory?: boolean;
+}
+
+const DEFAULT_CLOCK: Clock = {
+  now: () => new Date(),
+  isManual: () => false,
+};
+
+function parseRevisionFromBody(res: HttpResponse): number | undefined {
+  try {
+    const body = res.json<{ revision?: unknown }>();
+    return typeof body.revision === "number" ? body.revision : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Shared idempotent pre-flight lookup helper for both providers with native `/operations`
+ * HTTP endpoints and stateless providers that match `forge.attempt` via `inventory()`.
+ */
+export async function fetchOperationState<TOp = unknown>(
+  key: string,
+  options: FetchOperationStateOptions<TOp>,
+): Promise<OperationStateResult<TOp>> {
+  let httpRevision: number | undefined;
+
+  if (options.http) {
+    const h = options.http;
+    const res = await h.net.http(h.destination, {
+      method: "GET",
+      path: h.path,
+      headers: h.headers,
+      signal: h.signal,
+      timeoutMs: h.timeoutMs,
+    });
+    if (res.status === 401) {
+      throw new Refusal(
+        Reason.SW_PROVIDER_CREDENTIALS_EXPIRED,
+        h.unauthorizedMessage ?? `${h.destination} rejected credentials (HTTP 401)`,
+      );
+    }
+    if (res.status === 200) {
+      const operation = h.parseOperation ? h.parseOperation(res) : res.json<TOp>();
+      return { found: true, source: "endpoint", operation };
+    }
+    const notFound = res.status === 404 || Boolean(h.notFoundStatuses?.includes(res.status));
+    if (notFound) {
+      httpRevision = parseRevisionFromBody(res);
+      if (!options.inventory || !options.fallbackToInventory) {
+        return { found: false, source: "endpoint", revision: httpRevision };
+      }
+    } else {
+      throw new Error(`GET ${h.path} returned HTTP ${res.status}`);
+    }
+  }
+
+  if (options.inventory) {
+    const inv = options.inventory;
+    const readCtx = {
+      instance: inv.instanceId,
+      clock: inv.clock ?? DEFAULT_CLOCK,
+      signal: inv.signal ?? new AbortController().signal,
+    };
+    let page = inv.name
+      ? await inv.instance.list(readCtx, { names: [inv.name] })
+      : await inv.instance.list(readCtx, { names: [] });
+    if (inv.name && page.resources.length === 0) {
+      page = await inv.instance.list(readCtx, { names: [] });
+    }
+    const matched = page.resources.find((r) => {
+      if (readForgeMeta(r.metadata, SW_META_ATTEMPT) === key) return true;
+      return inv.matchAttempt ? inv.matchAttempt(r, key) : false;
+    });
+    if (matched) {
+      return { found: true, source: "inventory", resource: matched };
+    }
+    return { found: false, source: "inventory", revision: httpRevision };
+  }
+
+  throw new Error("fetchOperationState requires either http or inventory options");
+}
+
+export type PollStepResult<T> =
+  | { readonly done: true; readonly value: T }
+  | { readonly done: false };
+
+export interface PollOperationOptions<T> {
+  /** Human-readable operation description used in timeout errors. */
+  readonly label?: string;
+  /** Single poll probe returning `{ done: true, value }` or `{ done: false }`. */
+  readonly check: (attempt: number) => Promise<PollStepResult<T>>;
+  /** Total polling deadline in milliseconds (default 60_000). */
+  readonly timeoutMs?: number;
+  /** Initial sleep between polls in milliseconds (default 250). */
+  readonly intervalMs?: number;
+  /** Maximum sleep between polls when `backoff` is enabled (default 5_000). */
+  readonly maxIntervalMs?: number;
+  /** Enable full-jitter exponential backoff between poll attempts (default `false` -> fixed `intervalMs`). */
+  readonly jitterBackoff?: boolean;
+  /** Injectable RNG for deterministic tests when `jitterBackoff` is enabled. */
+  readonly rng?: () => number;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Shared non-distilled polling helper with deadline enforcement, `AbortSignal` cancellation,
+ * and optional full-jitter exponential backoff.
+ */
+export async function pollOperation<T>(opts: PollOperationOptions<T>): Promise<T> {
+  const timeoutMs = opts.timeoutMs ?? 60_000;
+  const intervalMs = opts.intervalMs ?? 250;
+  const maxIntervalMs = opts.maxIntervalMs ?? 5_000;
+  const deadline = Date.now() + timeoutMs;
+  const rng = opts.rng ?? Math.random;
+
+  for (let attempt = 0; ; attempt++) {
+    if (opts.signal?.aborted) {
+      throw opts.signal.reason instanceof Error
+        ? opts.signal.reason
+        : new ProviderFailure(Reason.SW_PROVIDER_FAILED, "polling was cancelled");
+    }
+    const step = await opts.check(attempt);
+    if (step.done) return step.value;
+
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new ProviderFailure(
+        Reason.SW_PROVIDER_TIMEOUT,
+        `${opts.label ?? "operation"} did not complete within ${timeoutMs}ms after ${attempt + 1} polls`,
+      ).withHint("Check provider inventory or increase the poll timeout.");
+    }
+
+    const baseDelay = opts.jitterBackoff
+      ? Math.floor(
+          Math.min(1, Math.max(0, rng())) *
+            Math.min(maxIntervalMs, intervalMs * 2 ** Math.min(attempt, 20)),
+        )
+      : intervalMs;
+    await sleepAbortable(Math.min(remaining, Math.max(1, baseDelay)), opts.signal);
+  }
+}

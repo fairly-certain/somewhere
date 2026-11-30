@@ -1,0 +1,17 @@
+package plant
+
+import (
+	"os"
+	"os/exec"
+	"testing"
+	clock "time"
+)
+
+func TestPlanted(t *testing.T) {
+	clock.Sleep(clock.Millisecond) // want: time
+	// Tests may write fixtures and drive helper binaries directly.
+	if err := os.WriteFile(t.TempDir()+"/x", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = exec.Command("true").Run()
+}

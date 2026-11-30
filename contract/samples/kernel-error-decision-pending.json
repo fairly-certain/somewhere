@@ -1,0 +1,19 @@
+{
+  "contract_version": 9,
+  "error": {
+    "actions": [
+      {
+        "arguments": {
+          "attempt": "attempt-1"
+        },
+        "kind": "interaction",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "title": "Answer"
+      }
+    ],
+    "code": "decision-pending",
+    "hint": "Answer the request it is waiting on, or cancel it.",
+    "message": "op_01M6GZ0NM81S1D9JQ8GS4GHR68 is waiting for the code entry request for vpn",
+    "reason": "SW_DECISION_PENDING"
+  }
+}

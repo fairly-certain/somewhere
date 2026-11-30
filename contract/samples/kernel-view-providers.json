@@ -1,0 +1,126 @@
+{
+  "budget": {
+    "bytes": 16384,
+    "rows": 100
+  },
+  "contract_version": 9,
+  "contradictions": [],
+  "coverage": [
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:09:20Z",
+      "received_at": "2026-11-03T15:09:20Z",
+      "source": "providers",
+      "status": "checked"
+    }
+  ],
+  "cursor": "dmn_00000000000000000000000001:1:42",
+  "fold": "sha256:bf4007de886ffbb0e356581cd42714733694a76ba46d351bf90c15dd33f24a54",
+  "omissions": {
+    "rows": 0
+  },
+  "rows": [
+    {
+      "changes": 0,
+      "current": {
+        "capabilities": [
+          "inventory.observe.v1",
+          "machine.start.v1",
+          "machine.stop.v1",
+          "facts.observe.v1",
+          "diagnosis.network.v1",
+          "build.plan.v1",
+          "build.records.observe.v1"
+        ],
+        "capacity": {
+          "generation": 0,
+          "known": false,
+          "memory_mib": 0,
+          "reserved_mib": 0
+        },
+        "configuration": "sha256:d49b47ed789390eb3808a0ad97018803116132a3924de1210bfbcf49f98d193e",
+        "constraints": {
+          "allocation": "allocate",
+          "architectures": [
+            "amd64",
+            "arm64"
+          ],
+          "isolation": "vm",
+          "persistence": "persistent"
+        },
+        "cost": null,
+        "health": "ok",
+        "instance": "local",
+        "kind": "host-fake",
+        "primary": true,
+        "resources": 2,
+        "schema": "sha256:aba77efec60ffb3dd95d2432c6f398a8951b7a1d4167aca6cdd7ff1f0b4b6c99"
+      },
+      "freshness": "current",
+      "key": "local",
+      "last_seen": "2026-11-03T15:09:20Z",
+      "observed_at": "2026-11-03T15:09:20Z",
+      "origin": "dmn_00000000000000000000000001",
+      "owner": "dmn_00000000000000000000000001",
+      "owner_freshness": "current",
+      "previous": null,
+      "reachable": true,
+      "received_at": "2026-11-03T15:09:20Z",
+      "runs": 2,
+      "source": "providers"
+    },
+    {
+      "changes": 0,
+      "current": {
+        "capabilities": [
+          "inventory.observe.v1",
+          "machine.create.v1",
+          "machine.delete.v1",
+          "machine.start.v1",
+          "machine.stop.v1"
+        ],
+        "capacity": {
+          "generation": 0,
+          "known": true,
+          "memory_mib": 16384,
+          "reserved_mib": 0
+        },
+        "configuration": "sha256:91852794fa0bb4fc379f4a37693de7f40c2fce5df737eeff2184107bf68956e8",
+        "constraints": {
+          "allocation": "allocate",
+          "architectures": [
+            "amd64"
+          ],
+          "isolation": "microvm",
+          "max_memory_mib": 8192,
+          "persistence": "persistent"
+        },
+        "cost": {
+          "currency": "EUR",
+          "per_hour": 0.12
+        },
+        "health": "ok",
+        "instance": "sandbox",
+        "kind": "fake",
+        "primary": false,
+        "resources": 0,
+        "schema": "sha256:3e85afb260958abe1b9b79ba4990bba543ba1f13307ddde77c57a1c16c22b344"
+      },
+      "freshness": "current",
+      "key": "sandbox",
+      "last_seen": "2026-11-03T15:09:20Z",
+      "observed_at": "2026-11-03T15:09:20Z",
+      "origin": "dmn_00000000000000000000000001",
+      "owner": "dmn_00000000000000000000000001",
+      "owner_freshness": "current",
+      "previous": null,
+      "reachable": true,
+      "received_at": "2026-11-03T15:09:20Z",
+      "runs": 2,
+      "source": "providers"
+    }
+  ],
+  "view": "providers"
+}
+

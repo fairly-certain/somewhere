@@ -1,0 +1,193 @@
+//! ANSI escape stripping and bounded tail-line helpers for clean command output.
+
+/// Removes ANSI CSI (`\x1b[...<final>`) and OSC (`\x1b]...(\x07|\x1b\\)`) escape sequences
+/// and normalises `\r\n` / bare `\r` progress overwrites so test/lint output is compact and
+/// readable for agents without terminal-redraw noise.
+pub(crate) fn strip_ansi(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                // CSI sequence: ESC [ <parameter/intermediate bytes> <final byte 0x40..=0x7e>
+                i += 2;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                // OSC sequence: ESC ] ... BEL or ESC \
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            // Two-byte ESC sequence.
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'\r' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                out.push('\n');
+                i += 2;
+                continue;
+            }
+            // Standalone CR overwrites the current line (progress spinners).
+            if let Some(pos) = out.rfind('\n') {
+                out.truncate(pos + 1);
+            } else {
+                out.clear();
+            }
+            i += 1;
+            continue;
+        }
+        // Advance one UTF-8 char.
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Keeps at most the last `max_lines` lines of `input`, prepending a one-line omission notice
+/// when earlier lines were dropped.
+pub(crate) fn tail_lines(input: &str, max_lines: usize) -> String {
+    if max_lines == 0 {
+        return String::new();
+    }
+    let lines: Vec<&str> = input.lines().collect();
+    if lines.len() <= max_lines {
+        return input.to_owned();
+    }
+    let omitted = lines.len() - max_lines;
+    let mut out = format!("... ({omitted} earlier lines omitted)\n");
+    out.push_str(&lines[omitted..].join("\n"));
+    if input.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// Keeps lines matching any `|`-separated case-insensitive substring in `pattern`, plus up
+/// to `context` neighbouring lines on each side, with 1-based line numbers and `--` between
+/// disjoint hunks. Useful for pulling failures out of noisy test or build output without
+/// flooding the caller's context window.
+pub(crate) fn filter_lines(input: &str, pattern: &str, context: usize) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let terms: Vec<String> = pattern
+        .split('|')
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if terms.is_empty() {
+        return input.to_owned();
+    }
+    let lines: Vec<&str> = input.lines().collect();
+    let total = lines.len();
+    let mut matched = vec![false; total];
+    let mut match_count = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let lower = line.to_ascii_lowercase();
+        if terms.iter().any(|term| lower.contains(term)) {
+            matched[idx] = true;
+            match_count += 1;
+        }
+    }
+    if match_count == 0 {
+        return format!("... (0 of {total} lines matched grep {pattern:?})\n");
+    }
+    let mut keep = vec![false; total];
+    for (idx, is_match) in matched.iter().enumerate() {
+        if *is_match {
+            let lo = idx.saturating_sub(context);
+            let hi = (idx + context).min(total - 1);
+            for slot in &mut keep[lo..=hi] {
+                *slot = true;
+            }
+        }
+    }
+    let kept_count = keep.iter().filter(|k| **k).count();
+    let mut out = String::new();
+    if kept_count < total {
+        out.push_str(&format!(
+            "... (grep {pattern:?}: {match_count} matches, {kept_count}/{total} lines kept)\n"
+        ));
+    }
+    let mut prev_kept: Option<usize> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if !keep[idx] {
+            continue;
+        }
+        if let Some(prev) = prev_kept
+            && idx > prev + 1
+        {
+            out.push_str("--\n");
+        }
+        out.push_str(&format!("{}: {line}\n", idx + 1));
+        prev_kept = Some(idx);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_vitest_csi_and_carriage_return_redraws() {
+        let raw = "\x1b[2K\x1b[1Gprogress 1/3\r\x1b[32m✓\x1b[39m all 3 tests passed\r\n";
+        assert_eq!(strip_ansi(raw), "✓ all 3 tests passed\n");
+    }
+
+    #[test]
+    fn strips_osc_hyperlinks() {
+        let raw = "\x1b]8;;https://example.com\x07link\x1b]8;;\x1b\\ ok\n";
+        assert_eq!(strip_ansi(raw), "link ok\n");
+    }
+
+    #[test]
+    fn tails_lines_with_omission_header() {
+        let text = "a\nb\nc\nd\ne\n";
+        assert_eq!(tail_lines(text, 2), "... (3 earlier lines omitted)\nd\ne\n");
+        assert_eq!(tail_lines(text, 10), text);
+    }
+
+    #[test]
+    fn filters_lines_with_alternation_and_context() {
+        let text =
+            "ok 1\nnoise\nnot ok 2 - boom\ndetail line\nmore noise\nstill noise\nFAIL 3\nend\n";
+        let filtered = filter_lines(text, "not ok|fail", 1);
+        assert!(
+            filtered.contains("2: noise\n3: not ok 2 - boom\n4: detail line\n"),
+            "{filtered}"
+        );
+        assert!(
+            filtered.contains("--\n6: still noise\n7: FAIL 3\n8: end\n"),
+            "{filtered}"
+        );
+        assert!(!filtered.contains("1: ok 1"), "{filtered}");
+        assert!(!filtered.contains("5: more noise"), "{filtered}");
+
+        let none = filter_lines(text, "nonexistent", 2);
+        assert_eq!(none, "... (0 of 8 lines matched grep \"nonexistent\")\n");
+    }
+}

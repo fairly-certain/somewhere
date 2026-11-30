@@ -1,0 +1,26 @@
+{
+  "manifest": {
+    "requires": {
+      "destinations": ["api.github.com"],
+      "providers": ["docker"]
+    },
+    "services": {
+      "api": {
+        "cmd": ["node", "server.js"],
+        "ports": [8080],
+        "ready": {
+          "http": "/health",
+          "timeout_seconds": 15
+        }
+      }
+    },
+    "workspace": {
+      "env": {
+        "NODE_ENV": "production"
+      },
+      "name": "requires-demo",
+      "provider": "docker",
+      "workdir": "app"
+    }
+  }
+}

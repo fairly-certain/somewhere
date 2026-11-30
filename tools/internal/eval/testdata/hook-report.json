@@ -1,0 +1,29 @@
+{
+  "model": "model-x",
+  "harness": "hook-y",
+  "tokens": {"source": "hook usage", "input": 1500, "cached_input": 1000, "output": 200},
+  "friction": {
+    "source": "opencode tool parts",
+    "tool_calls": 21,
+    "failed_tool_calls": 3,
+    "forge_calls": 3,
+    "before_first_forge_call": 12,
+    "refusals": {"SW_DAEMON_BUILD_MISSING": 1, "SW_DAEMON_NOT_INSTALLED": 1},
+    "unknown_attempts": 0,
+    "retries": 1,
+    "gave_up": false,
+    "repository_touched": false,
+    "steps": 9,
+    "session_start_ms": 1794081305000,
+    "wall_ms": 120000,
+    "time_to_first_forge_call_ms": 30000,
+    "first_step_prompt_tokens": 15180,
+    "skill_bytes_before_first_forge_call": 0,
+    "forge_call_steps": [
+      {"step": 1, "ms": 21000, "tool": "machine_delete_v1", "failed": true, "reasons": ["SW_DAEMON_NOT_INSTALLED"]},
+      {"step": 2, "ms": 30000, "tool": "machine_stop_v1"},
+      {"step": 4, "ms": 56000, "tool": "machine_delete_v1"},
+      {"step": 7, "ms": 100000, "tool": "kernel_operation_note_v1"}
+    ]
+  }
+}

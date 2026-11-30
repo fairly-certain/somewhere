@@ -1,0 +1,17 @@
+{
+  "recorded_at": "2026-11-10T16:32:42Z",
+  "request": {
+    "headers": {},
+    "method": "GET",
+    "path": "/v1.56/images/forge-docker-test-rec:capture-0123456789abcdef/get"
+  },
+  "response": {
+    "body_bytes": 2221568,
+    "body_sha256": "afb1ea08bfdb4beddf69697256d0754937691007bd64a2072ab184ba4071e07c",
+    "headers": {
+      "Api-Version": "1.56",
+      "Content-Type": "application/x-tar"
+    },
+    "status": 200
+  }
+}

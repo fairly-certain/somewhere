@@ -1,0 +1,37 @@
+# ast-grep test applies no ast-grep-ignore suppression and no file globs: the marked fields
+# and faults.rs are proved by make ast-grep over the tree.
+id: no-new-state-flag
+valid:
+  # A private field, a field of another type, and an enum.
+  - |
+    struct Row { fenced: bool }
+  - |
+    pub struct State { pub phase: Phase, pub count: u32, pub flags: Vec<bool>, pub maybe: Option<bool> }
+  - |
+    pub enum Phase { Open, Closed { at: u64 } }
+  # A function's argument and a local.
+  - |
+    pub fn f(done: bool) { let closed: bool = done; }
+  # Test code.
+  - |
+    #[cfg(test)] mod tests { pub struct Fixture { pub done: bool } }
+  - |
+    #[cfg(all(test, feature = "x"))] mod tests { pub struct Fixture { pub done: bool } }
+invalid:
+  - |
+    pub struct State { pub done: bool }
+  - |
+    pub(crate) struct State { pub(crate) giving_way: bool }
+  - |
+    pub struct State {
+        /// Whether it is closed.
+        pub closed: bool,
+        pub(super) expired: bool,
+    }
+  - |
+    #[cfg(feature = "faults")] pub struct Seam { pub on: bool }
+  # A build without test compiles these.
+  - |
+    #[cfg(any(test, feature = "x"))] pub struct Seam { pub on: bool }
+  - |
+    #[cfg(test_util)] pub struct Seam { pub on: bool }

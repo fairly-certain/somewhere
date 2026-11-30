@@ -1,0 +1,101 @@
+# Scenario S22 as data: "Checkpoint during a refresh". The acceptance test of the checkpoint
+# boundary against a composite between its stages (durability/checkpoint.md, finding F60). A
+# refresh stops the machine, rebuilds its workspace for thirty minutes and starts it. Each
+# machine stage takes the sub-Lease under the machine's owner in turn, and the refresh holds
+# none while the rebuild runs, so a checkpoint could take the sub-Lease there and capture the
+# machine half-built.
+#
+# The boundary refuses the checkpoint with SW_CHECKPOINT_COMPOSITE, naming the refresh,
+# and captures nothing. A checkpoint after the refresh settles and the machine stops seals.
+#
+# "With the daemon killed at every journal boundary" is the crash sweep, which kills at each
+# distinct boundary of this file and checks the thirteen invariants after every step.
+
+scenario: S22
+noun: [Operation, Lease]
+gate: [M6]
+
+setup:
+  daemons:
+    - id: dmn_A                                 # a remote provider whose build takes 30 minutes
+      epoch: 1
+      provider: fake-remote
+      provider_class: authoritative
+      machines: [{ name: remote/int-9950, state: running, generation: 2 }]
+  principals:
+    - example@mac
+  saved_approvals:
+    - { principal: example@mac, action: "machine.*", resources: [remote/int-9950], scope: user }
+    - { principal: example@mac, action: "build.*", scope: user }
+  capabilities:
+    - { name: machine.stop.v1, effect: reconcilable_write }
+    - { name: machine.checkpoint.v1, effect: reconcilable_write }
+    - { name: machine.refresh.v1, effect: idempotent_write }
+
+steps:
+  - name: a refresh stops the machine and begins thirty minutes of rebuild
+    client: cli
+    submit:
+      principal: example@mac
+      key: refresh-1
+      capability: machine.refresh.v1
+      arguments: { machine: remote/int-9950 }
+    expect:
+      operation_state: { key: refresh-1, state: waiting }
+
+  - name: a checkpoint between the refresh's stages is refused, naming the refresh, and captures nothing
+    client: cli
+    submit:
+      principal: example@mac
+      key: checkpoint-1
+      capability: machine.checkpoint.v1
+      arguments: { machine: remote/int-9950 }
+    expect:
+      operation_state: { key: checkpoint-1, state: failed }
+      checkpoint: { resource: remote/int-9950, sealed: null }
+      truth: { operation: checkpoint-1, effects: 0 }
+
+  - name: the rebuild ends and the refresh starts the machine
+    clock: { advance: 30m }
+    expect:
+      operation_state: { key: refresh-1, state: succeeded }
+
+  - name: stop the machine under the same owner
+    client: cli
+    submit:
+      principal: example@mac
+      key: stop-2
+      capability: machine.stop.v1
+      arguments: { machine: remote/int-9950 }
+    expect:
+      operation_state: { key: stop-2, state: succeeded }
+
+  - name: a checkpoint after the refresh settled seals
+    client: cli
+    submit:
+      principal: example@mac
+      key: checkpoint-2
+      capability: machine.checkpoint.v1
+      arguments: { machine: remote/int-9950 }
+    expect:
+      operation_state: { key: checkpoint-2, state: succeeded }
+      checkpoint: { resource: remote/int-9950, sealed: checkpoint-2 }
+      truth: { operation: checkpoint-2, effects: 1 }
+
+invariants:
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - accepted_work_has_one_owner
+  - no_second_effect_without_absence
+  - unknown_retains_ownership
+
+pass:
+  - owners(resource=remote/int-9950).count == 1
+  - operations.get(key=checkpoint-1).state == failed
+  - operations.get(key=checkpoint-2).state == succeeded
+  - provider.truth.effects(operation=checkpoint-1).count == 0

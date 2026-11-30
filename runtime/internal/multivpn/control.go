@@ -1,0 +1,129 @@
+package multivpn
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+type controlRequest struct {
+	Action string `json:"action"`
+	VPN    string `json:"vpn,omitempty"`
+}
+
+// ServeControl serves the manager's HTTP control API over a Unix domain socket:
+//   - GET  /v1/vpns    -> list all configured VPN profiles and live statuses
+//   - GET  /v1/health  -> overall health + count of connected VPNs
+//   - POST /v1/control -> actions: status, up/start, down/off/stop, switch-default
+func ServeControl(ctx context.Context, socketPath string, manager *Manager) error {
+	if err := os.MkdirAll(filepath.Dir(socketPath), 0o700); err != nil {
+		return err
+	}
+	_ = os.Remove(socketPath)
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "unix", socketPath)
+	if err != nil {
+		return err
+	}
+	if err := os.Chmod(socketPath, 0o600); err != nil {
+		_ = ln.Close()
+		return err
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/vpns", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"default": manager.DefaultID(),
+			"vpns":    manager.List(),
+		})
+	})
+	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, _ *http.Request) {
+		list := manager.List()
+		connected := 0
+		for _, s := range list {
+			if s.State == StateConnected {
+				connected++
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        connected > 0 || len(list) == 0,
+			"connected": connected,
+			"total":     len(list),
+			"default":   manager.DefaultID(),
+		})
+	})
+	mux.HandleFunc("POST /v1/control", func(w http.ResponseWriter, r *http.Request) {
+		var req controlRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		target := req.VPN
+		if target == "" {
+			target = manager.DefaultID()
+		}
+		switch req.Action {
+		case "status":
+			if req.VPN == "" {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"default": manager.DefaultID(),
+					"vpns":    manager.List(),
+				})
+				return
+			}
+			st, err := manager.Status(target)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"status": st})
+		case "up", "start", "on", "connect":
+			st, err := manager.Up(r.Context(), target)
+			if err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"status": st})
+		case "down", "stop", "off", "disconnect":
+			if err := manager.Down(target); err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+				return
+			}
+			st, _ := manager.Status(target)
+			writeJSON(w, http.StatusOK, map[string]any{"status": st})
+		case "switch-default":
+			if err := manager.SwitchDefault(target); err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"default": manager.DefaultID()})
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown action: " + req.Action})
+		}
+	})
+
+	srv := &http.Server{
+		ReadHeaderTimeout: 10 * time.Second,
+		Handler:           mux,
+	}
+	go func() {
+		<-ctx.Done()
+		_ = srv.Close()
+		_ = os.Remove(socketPath)
+	}()
+	err = srv.Serve(ln)
+	if errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}

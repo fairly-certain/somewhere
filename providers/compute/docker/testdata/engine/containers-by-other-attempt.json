@@ -1,0 +1,16 @@
+{
+  "recorded_at": "2026-11-10T16:32:40Z",
+  "request": {
+    "headers": {},
+    "method": "GET",
+    "path": "/v1.56/containers/json?all=true&filters=%7B%22label%22%3A%5B%22dev.fairlycertain.somewhere.instance%3Drecording%22%2C%22dev.fairlycertain.somewhere.attempt%3Dffffffffffffffffffffffffffffffff%22%5D%7D"
+  },
+  "response": {
+    "body": [],
+    "headers": {
+      "Api-Version": "1.56",
+      "Content-Type": "application/json"
+    },
+    "status": 200
+  }
+}

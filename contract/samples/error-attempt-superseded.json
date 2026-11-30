@@ -1,0 +1,13 @@
+{
+  "contract_version": 9,
+  "error": {
+    "code": "attempt-superseded",
+    "message": "The code request has changed; check the status before sending another code.",
+    "vpn": {
+      "attempt_id": "a1b2c3",
+      "contract_version": 9,
+      "desired_connected": true,
+      "state": "needs-code"
+    }
+  }
+}

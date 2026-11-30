@@ -1,0 +1,33 @@
+[package]
+name = "sw-family-work"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The work family: work.plan.v1 and the plans View over typed conditions and offers, with zero kind names."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sw-bundle = { path = "../../daemon/bundle" }
+sw-claims = { path = "../../core/claims" }
+sw-compose = { path = "../../core/compose" }
+sw-conditions = { path = "../../core/conditions" }
+sw-config = { path = "../../core/config" }
+sw-digest = { path = "../../core/digest" }
+sw-kernel-types = { path = "../../core/kernel-types" }
+sw-names = { path = "../../core/names" }
+sw-verb = { path = "../../core/verb" }
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+sw-compute = { path = "../../core/compute" }
+sw-core = { path = "../../core/driver" }
+sw-kernel = { path = "../../core/kernel" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

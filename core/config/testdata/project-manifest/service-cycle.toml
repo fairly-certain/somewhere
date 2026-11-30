@@ -1,0 +1,10 @@
+[workspace]
+name = "cyclic-services"
+
+[services.alpha]
+cmd = ["echo", "alpha"]
+needs = ["beta"]
+
+[services.beta]
+cmd = ["echo", "beta"]
+needs = ["alpha"]

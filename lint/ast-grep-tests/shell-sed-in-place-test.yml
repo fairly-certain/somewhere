@@ -1,0 +1,26 @@
+id: shell-sed-in-place
+valid:
+  - sed -i.bak 's/a/b/' f && rm f.bak
+  - sed -n -e 's/x/y/p' f
+  - sed -iE 's/a/b/' f
+  - gsed -i 's/a/b/' f
+  - echo sed -i
+  - find . -exec sed -i.bak 's/a/b/' {} +
+  - grep -i x f
+invalid:
+  - sed -i 's/a/b/' f
+  - sed -Ei 's/a/b/' f
+  - sed -ni 's/a/b/p' f
+  - sed -e x -i f
+  - sed -i '' 's/a/b/' f
+  - sed -i "" 's/a/b/' f
+  - sed -i'' 's/a/b/' f
+  - sed -i"" 's/a/b/' f
+  - sed --in-place 's/a/b/' f
+  - sed --in-place=.bak 's/a/b/' f
+  - sudo sed -i 's/a/b/' f
+  - sudo -E sed -i 's/a/b/' f
+  - env LC_ALL=C sed -i 's/a/b/' f
+  - LC_ALL=C sed -i 's/a/b/' f
+  - \sed -i 's/a/b/' f
+  - x=$(sed -i 's/a/b/' f)

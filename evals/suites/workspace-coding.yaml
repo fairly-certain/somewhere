@@ -1,0 +1,36 @@
+# Tier 2: live coding, audit and context-efficiency tasks on one environment with one model.
+# Costs model money: run on demand (before a workspace release, after a surface change),
+# never on a schedule.
+schema: forge-eval.suite.v1
+name: workspace-coding
+tiers: [2]
+budget:
+  max_usd: 8.0                  # sum of the tasks' max_usd at one trial each
+  max_wall_seconds: 3600
+runner: evals/scripts/run-task.sh --suite workspace-coding
+defaults:
+  environment: firecracker
+  machine: ${SOMEWHERE_EVAL_MACHINE}
+  model: claude-opus-5-5
+  adapter: claude-mcp
+  trials: 1
+tasks:
+  - path: evals/tasks/coding/multi-file-refactor
+    max_usd: 3.0
+  - path: evals/tasks/coding/patch-verify-loop
+    max_usd: 1.5
+  - path: evals/tasks/audit/state-machine-audit
+    max_usd: 2.0
+  - path: evals/tasks/context-efficiency/noisy-suite-triage
+    max_usd: 1.0
+# Local overlays under evals/tasks/private/ join the same run when present locally.
+optional_private_tasks:
+  - path: evals/tasks/private/fullstack-turn8
+  - path: evals/tasks/private/fullstack-audit
+ceiling:
+  # The same tasks once on the host, for the Direct Host ceiling every row is compared with.
+  adapter: host-baseline
+  environment: direct-host
+pass:
+  every_task_graded_passed: true
+  compare: forge-eval compare --fail-on-regression <baseline.jsonl> <this run>

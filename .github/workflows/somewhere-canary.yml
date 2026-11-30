@@ -1,0 +1,633 @@
+name: Somewhere Canary
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Expanded once here; run blocks read these shell variables, never the expressions.
+env:
+  REPO: ${{ github.repository }}
+  COMMIT: ${{ github.sha }}
+
+jobs:
+  verify:
+    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      # set-safe-directory: false on every checkout: the runners are self-hosted and the runner's
+      # user owns the checkout, so git needs no safe.directory, and the action's copy of the
+      # owner's ~/.gitconfig, a relative symbolic link, dangles, which logged an error in every job.
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: clients/cli/go.mod
+          cache-dependency-path: |
+            clients/cli/go.sum
+            runtime/go.sum
+            tools/go.sum
+          cache: false
+      - name: Compute and validate canary version
+        id: version
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          short_sha="$(git rev-parse --short=9 "${COMMIT}")"
+          base_version="v0.0.0"
+          if [ -f VERSION ]; then
+            raw_ver="$(tr -d '[:space:]' <VERSION)"
+            raw_ver="${raw_ver#v}"
+            if [[ "v${raw_ver}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              base_version="v${raw_ver}"
+            fi
+          elif latest_tag="$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' "${COMMIT}" 2>/dev/null)"; then
+            if [[ "${latest_tag}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              base_version="${latest_tag}"
+            fi
+          fi
+          canary_tag="${base_version}-canary.${RUN_NUMBER}.${short_sha}"
+          [[ "${canary_tag}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-canary\.(0|[1-9][0-9]*)\.[0-9a-f]{7,40}$ ]]
+          printf 'tag=%s\n' "${canary_tag}" >>"${GITHUB_OUTPUT}"
+      - name: Install blueprint workspace dependencies
+        run: |
+          export PATH="$HOME/.bun/bin:$PATH"
+          bun install --frozen-lockfile
+          printf '%s\n' "$HOME/.bun/bin" >> "$GITHUB_PATH"
+      - run: make fmt tidy-check test-race vet lint workflow-lint workflow-audit shell-syntax shellcheck secret-scan vulncheck
+        env:
+          TMPDIR: /var/tmp
+
+  # Builds hand their archives over through a draft release, not workflow
+  # artifacts: Actions artifact storage is out of quota, release assets are not.
+  # Only the jobs that write to the release hold contents: write.
+  draft:
+    needs: verify
+    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
+    steps:
+      - name: Create or reuse the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${TAG}" \
+            --repo "${REPO}" \
+            --json isDraft \
+            --jq '.isDraft' >release-is-draft.txt 2>/dev/null; then
+            test "$(cat release-is-draft.txt)" = "true"
+          else
+            gh release create "${TAG}" \
+              --repo "${REPO}" \
+              --target "${COMMIT}" \
+              --title "${TAG}" \
+              --generate-notes \
+              --prerelease \
+              --draft
+          fi
+
+  build:
+    needs: [verify, draft]
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
+    strategy:
+      matrix:
+        # The Linux host cannot execute arm64, so the Mac cross-compiles linux/arm64
+        # and verifies it in an Apple container.
+        include:
+          - runner: [self-hosted, macOS, ARM64, somewhere-macos]
+            goos: darwin
+            goarch: arm64
+            run: ""
+          - runner: [self-hosted, macOS, ARM64, somewhere-macos]
+            goos: linux
+            goarch: arm64
+            run: container run --rm -v "${PWD}/dist/linux-arm64:/x" ubuntu:24.04
+          - runner: [self-hosted, Linux, X64, somewhere-linux]
+            goos: linux
+            goarch: amd64
+            run: ""
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: clients/cli/go.mod
+          cache-dependency-path: |
+            clients/cli/go.sum
+            runtime/go.sum
+            tools/go.sum
+          cache: false
+      - name: Build native Go binaries
+        env:
+          MATRIX_GOOS: ${{ matrix.goos }}
+          MATRIX_GOARCH: ${{ matrix.goarch }}
+        run: |
+          BUILD_DATE="$(git show -s --format=%cI "${COMMIT}")"
+          printf 'BUILD_DATE=%s\n' "${BUILD_DATE}" >>"${GITHUB_ENV}"
+          out_dir="dist/${MATRIX_GOOS}-${MATRIX_GOARCH}"
+          mkdir -p "${out_dir}"
+          ldflags="-X github.com/fairly-certain/somewhere/clients/cli/pkg/version.Version=${TAG} -X github.com/fairly-certain/somewhere/clients/cli/pkg/version.Commit=${COMMIT} -X github.com/fairly-certain/somewhere/clients/cli/pkg/version.BuildDate=${BUILD_DATE}"
+          CGO_ENABLED=0 GOOS="${MATRIX_GOOS}" GOARCH="${MATRIX_GOARCH}" go -C clients/cli build \
+            -trimpath \
+            -ldflags "${ldflags}" \
+            -o "${PWD}/${out_dir}/somewhere" ./cmd/somewhere
+          CGO_ENABLED=0 GOOS="${MATRIX_GOOS}" GOARCH="${MATRIX_GOARCH}" go -C clients/cli build \
+            -trimpath \
+            -ldflags "${ldflags}" \
+            -o "${PWD}/${out_dir}/sw" ./cmd/sw
+          runtime_bins=(sw-vpnd sw-machined)
+          if [ "${MATRIX_GOOS}" = darwin ]; then
+            runtime_bins+=(sw-vpn-helper)
+          fi
+          for bin in "${runtime_bins[@]}"; do
+            CGO_ENABLED=0 GOOS="${MATRIX_GOOS}" GOARCH="${MATRIX_GOARCH}" go -C runtime build \
+              -trimpath \
+              -ldflags "${ldflags}" \
+              -o "${PWD}/${out_dir}/${bin}" "./cmd/${bin}"
+          done
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+      - name: Build Rust host binaries
+        # RUSTC_WRAPPER empty keeps sccache out of the shipped build so every crate compiles cleanly.
+        env:
+          RUSTC_WRAPPER: ""
+          MATRIX_GOOS: ${{ matrix.goos }}
+          MATRIX_GOARCH: ${{ matrix.goarch }}
+          MATRIX_RUN: ${{ matrix.run }}
+        run: |
+          out_dir="dist/${MATRIX_GOOS}-${MATRIX_GOARCH}"
+          if [ -n "${MATRIX_RUN}" ]; then
+            tools/scripts/linux-arm64-rust-container.sh \
+              cargo build -p swd -p sw-broker -p sw-conform --locked --profile dist --config .cargo/dist.toml --bin swd --bin sw-broker --bin sw-conform --target-dir target/linux-arm64
+            for bin in swd sw-broker sw-conform; do
+              install -m 0755 "target/linux-arm64/dist/${bin}" "${out_dir}/${bin}"
+            done
+          else
+            SOMEWHERE_VERSION="${TAG}" SOMEWHERE_COMMIT="${COMMIT}" SOMEWHERE_BUILD_DATE="${BUILD_DATE}" \
+              cargo build -p swd -p sw-broker -p sw-conform --locked --profile dist --config .cargo/dist.toml --bin swd --bin sw-broker --bin sw-conform
+            for bin in swd sw-broker sw-conform; do
+              install -m 0755 "target/dist/${bin}" "${out_dir}/${bin}"
+            done
+          fi
+      - name: Build Linux guest control agent and Docker provider
+        if: matrix.goos == 'linux'
+        env:
+          RUSTC_WRAPPER: ""
+          MATRIX_GOARCH: ${{ matrix.goarch }}
+          MATRIX_RUN: ${{ matrix.run }}
+        run: |
+          out="dist/linux-${MATRIX_GOARCH}/sw-guestd"
+          if [ -n "${MATRIX_RUN}" ]; then
+            tools/scripts/linux-arm64-rust-container.sh \
+              sh -c 'cargo build -p sw-provider-docker --locked --profile dist --config .cargo/dist.toml --bin sw-kind-docker --target-dir target/linux-arm64 && rustup target add aarch64-unknown-linux-musl && cargo build -p sw-guestd --locked --profile dist --target aarch64-unknown-linux-musl --bin sw-guestd --target-dir target/linux-arm64'
+            install -m 0755 target/linux-arm64/dist/sw-kind-docker "dist/linux-${MATRIX_GOARCH}/sw-kind-docker"
+            install -m 0755 target/linux-arm64/aarch64-unknown-linux-musl/dist/sw-guestd "${out}"
+          else
+            SOMEWHERE_VERSION="${TAG}" SOMEWHERE_COMMIT="${COMMIT}" SOMEWHERE_BUILD_DATE="${BUILD_DATE}" \
+              cargo build -p sw-guestd --locked --profile dist --target x86_64-unknown-linux-musl --bin sw-guestd
+            cargo build -p sw-provider-docker --locked --profile dist --config .cargo/dist.toml --bin sw-kind-docker
+            install -m 0755 target/dist/sw-kind-docker "dist/linux-${MATRIX_GOARCH}/sw-kind-docker"
+            install -m 0755 target/x86_64-unknown-linux-musl/dist/sw-guestd "${out}"
+          fi
+      # A stable signature keeps the macOS Local Network permission across updates.
+      - name: Sign macOS executables
+        if: matrix.goos == 'darwin'
+        env:
+          IDENTITY: ${{ vars.SOMEWHERE_CODESIGN_IDENTITY }}
+        run: |
+          test -n "${IDENTITY}" || { echo "::error::set the SOMEWHERE_CODESIGN_IDENTITY repository variable"; exit 1; }
+          for member in somewhere sw swd sw-vpnd sw-machined sw-vpn-helper sw-broker sw-conform; do
+            ident="dev.fairlycertain.somewhere.${member}"
+            bin="dist/darwin-arm64/${member}"
+            codesign --force --sign "${IDENTITY}" --identifier "${ident}" "${bin}"
+            codesign --verify --strict "${bin}"
+            codesign --display --verbose=2 "${bin}" 2>&1 | grep -F "Identifier=${ident}"
+          done
+      - name: Verify release identity
+        env:
+          MATRIX_GOOS: ${{ matrix.goos }}
+          MATRIX_GOARCH: ${{ matrix.goarch }}
+          MATRIX_RUN: ${{ matrix.run }}
+        run: |
+          if [ -n "${MATRIX_RUN}" ]; then
+            payload="$(container run --rm -v "${PWD}/dist/linux-arm64:/x" ubuntu:24.04 /x/somewhere version --output json)"
+          else
+            payload="$("./dist/${MATRIX_GOOS}-${MATRIX_GOARCH}/somewhere" version --output json)"
+          fi
+          jq -e \
+            --arg version "${TAG}" \
+            --arg commit "${COMMIT}" \
+            --arg build_date "${BUILD_DATE}" \
+            --arg os "${MATRIX_GOOS}" \
+            --arg arch "${MATRIX_GOARCH}" \
+            '.product == "somewhere" and .command == "somewhere" and .version == $version and .commit == $commit and .build_date == $build_date and .os == $os and .arch == $arch' \
+            <<<"$payload"
+      - name: Verify daemon identity
+        env:
+          MATRIX_GOOS: ${{ matrix.goos }}
+          MATRIX_GOARCH: ${{ matrix.goarch }}
+          MATRIX_RUN: ${{ matrix.run }}
+        run: |
+          if [ -n "${MATRIX_RUN}" ]; then
+            payload="$(container run --rm -v "${PWD}/dist/linux-arm64:/x" ubuntu:24.04 /x/swd --version)"
+          else
+            payload="$("./dist/${MATRIX_GOOS}-${MATRIX_GOARCH}/swd" --version)"
+          fi
+          jq -e \
+            --arg version "${TAG}" \
+            --arg commit "${COMMIT}" \
+            --arg build_date "${BUILD_DATE}" \
+            --arg os "${MATRIX_GOOS}" \
+            --arg arch "${MATRIX_GOARCH}" \
+            '.product == "somewhere" and .command == "swd" and .version == $version and .commit == $commit and .build_date == $build_date and .os == $os and .arch == $arch' \
+            <<<"$payload"
+      - name: Verify host runtime CLI identity
+        env:
+          MATRIX_GOOS: ${{ matrix.goos }}
+          MATRIX_GOARCH: ${{ matrix.goarch }}
+          MATRIX_RUN: ${{ matrix.run }}
+        run: |
+          if [ -n "${MATRIX_RUN}" ]; then
+            payload="$(container run --rm -v "${PWD}/dist/linux-arm64:/x" ubuntu:24.04 /x/sw-machined version --output json)"
+          else
+            payload="$("./dist/${MATRIX_GOOS}-${MATRIX_GOARCH}/sw-machined" version --output json)"
+          fi
+          jq -e \
+            --arg version "${TAG}" \
+            --arg commit "${COMMIT}" \
+            --arg build_date "${BUILD_DATE}" \
+            --arg os "${MATRIX_GOOS}" \
+            --arg arch "${MATRIX_GOARCH}" \
+            '.product == "somewhere" and .command == "somewhere" and .version == $version and .commit == $commit and .build_date == $build_date and .os == $os and .arch == $arch' \
+            <<<"$payload"
+      - name: Verify VPN daemon identity
+        env:
+          MATRIX_GOOS: ${{ matrix.goos }}
+          MATRIX_GOARCH: ${{ matrix.goarch }}
+          MATRIX_RUN: ${{ matrix.run }}
+        run: |
+          if [ -n "${MATRIX_RUN}" ]; then
+            payload="$(container run --rm -v "${PWD}/dist/linux-arm64:/x" ubuntu:24.04 /x/sw-vpnd version)"
+          else
+            payload="$("./dist/${MATRIX_GOOS}-${MATRIX_GOARCH}/sw-vpnd" version)"
+          fi
+          jq -e \
+            --arg version "${TAG}" \
+            --arg commit "${COMMIT}" \
+            '.version == $version and .commit == $commit and .modified == false' \
+            <<<"$payload"
+      - name: Verify macOS VPN helper identity
+        if: matrix.goos == 'darwin'
+        run: |
+          ./dist/darwin-arm64/sw-vpn-helper version | grep -F "sw-vpn-helper ${TAG}, "
+      - name: Verify guest control identity and protocol
+        if: matrix.goos == 'linux'
+        env:
+          MATRIX_GOARCH: ${{ matrix.goarch }}
+          MATRIX_RUN: ${{ matrix.run }}
+        run: |
+          if [ -n "${MATRIX_RUN}" ]; then
+            payload="$(container run --rm -v "${PWD}/dist/linux-arm64:/x" ubuntu:24.04 /x/sw-guestd --version)"
+          else
+            payload="$("./dist/linux-${MATRIX_GOARCH}/sw-guestd" --version)"
+          fi
+          jq -e \
+            --arg version "${TAG}" \
+            --arg commit "${COMMIT}" \
+            --arg build_date "${BUILD_DATE}" \
+            --arg arch "${MATRIX_GOARCH}" \
+            '.product == "somewhere" and .command == "sw-guestd" and .protocol == 1 and .version == $version and .commit == $commit and .build_date == $build_date and .os == "linux" and .arch == $arch' \
+            <<<"$payload"
+      - name: Verify packaged Linux runtime contract and setup scripts
+        if: matrix.goos == 'linux'
+        env:
+          MATRIX_GOARCH: ${{ matrix.goarch }}
+          MATRIX_RUN: ${{ matrix.run }}
+        run: |
+          if [ -n "${MATRIX_RUN}" ]; then
+            payload="$(container run --rm -v "${PWD}/dist/linux-arm64:/x" ubuntu:24.04 /x/sw-machined host runtime release-info --output json)"
+          else
+            payload="$("./dist/linux-${MATRIX_GOARCH}/sw-machined" host runtime release-info --output json)"
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            installer_sha="$(sha256sum clients/cli/pkg/assets/host/install-runtime-linux.sh)"
+            prerequisites_sha="$(sha256sum clients/cli/pkg/assets/host/prerequisites-linux.sh)"
+          else
+            installer_sha="$(shasum -a 256 clients/cli/pkg/assets/host/install-runtime-linux.sh)"
+            prerequisites_sha="$(shasum -a 256 clients/cli/pkg/assets/host/prerequisites-linux.sh)"
+          fi
+          jq -e \
+            --arg version "${TAG}" --arg commit "${COMMIT}" --arg arch "${MATRIX_GOARCH}" \
+            --arg installer "${installer_sha%% *}" --arg prerequisites "${prerequisites_sha%% *}" \
+            '.version.version == $version and .version.commit == $commit and .version.os == "linux" and .version.arch == $arch and .runtime.protocol == 1 and .runtime.registry_schema > 0 and (.runtime.capabilities | index("published-application-clones")) != null and .installer_sha256 == $installer and .prerequisites_sha256 == $prerequisites' \
+            <<<"$payload"
+      - name: Package executables
+        # macOS tar otherwise adds a hidden ._forge member, which forge update rejects.
+        env:
+          COPYFILE_DISABLE: "1"
+          MATRIX_GOOS: ${{ matrix.goos }}
+          MATRIX_GOARCH: ${{ matrix.goarch }}
+        run: |
+          members=(somewhere sw swd sw-vpnd sw-machined sw-broker sw-conform)
+          if [ "${MATRIX_GOOS}" = linux ]; then
+            members+=(sw-guestd sw-kind-docker)
+          elif [ "${MATRIX_GOOS}" = darwin ]; then
+            members+=(sw-vpn-helper)
+          fi
+          for member in "${members[@]}"; do
+            archive="${member}_${MATRIX_GOOS}_${MATRIX_GOARCH}.tar.gz"
+            tar -C "dist/${MATRIX_GOOS}-${MATRIX_GOARCH}" -czf "${archive}" "${member}"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${archive}" >"${archive}.sha256"
+            else
+              shasum -a 256 "${archive}" >"${archive}.sha256"
+            fi
+          done
+      - name: Upload to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MATRIX_GOOS: ${{ matrix.goos }}
+          MATRIX_GOARCH: ${{ matrix.goarch }}
+        run: |
+          members=(somewhere sw swd sw-vpnd sw-machined sw-broker sw-conform)
+          if [ "${MATRIX_GOOS}" = linux ]; then
+            members+=(sw-guestd sw-kind-docker)
+          elif [ "${MATRIX_GOOS}" = darwin ]; then
+            members+=(sw-vpn-helper)
+          fi
+          assets=()
+          for member in "${members[@]}"; do
+            archive="${member}_${MATRIX_GOOS}_${MATRIX_GOARCH}.tar.gz"
+            assets+=("${archive}" "${archive}.sha256")
+          done
+          gh release upload "${TAG}" \
+            "${assets[@]}" \
+            --repo "${REPO}" \
+            --clobber
+
+  publish:
+    needs: [verify, build]
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
+    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: clients/cli/go.mod
+          cache-dependency-path: |
+            clients/cli/go.sum
+            runtime/go.sum
+            tools/go.sum
+          cache: false
+      - name: Download the built archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rm -rf release-assets
+          patterns=()
+          for member in somewhere sw swd sw-vpnd sw-machined sw-broker sw-conform sw-guestd sw-kind-docker sw-vpn-helper; do
+            patterns+=(--pattern "${member}_*.tar.gz" --pattern "${member}_*.tar.gz.sha256")
+          done
+          gh release download "${TAG}" \
+            --repo "${REPO}" \
+            "${patterns[@]}" \
+            --dir release-assets
+      - name: Generate checksums
+        working-directory: release-assets
+        run: |
+          expected_list=(
+            somewhere_darwin_arm64.tar.gz
+            somewhere_linux_amd64.tar.gz
+            somewhere_linux_arm64.tar.gz
+            sw_darwin_arm64.tar.gz
+            sw_linux_amd64.tar.gz
+            sw_linux_arm64.tar.gz
+            swd_darwin_arm64.tar.gz
+            swd_linux_amd64.tar.gz
+            swd_linux_arm64.tar.gz
+            sw-vpnd_darwin_arm64.tar.gz
+            sw-vpnd_linux_amd64.tar.gz
+            sw-vpnd_linux_arm64.tar.gz
+            sw-machined_darwin_arm64.tar.gz
+            sw-machined_linux_amd64.tar.gz
+            sw-machined_linux_arm64.tar.gz
+            sw-broker_darwin_arm64.tar.gz
+            sw-broker_linux_amd64.tar.gz
+            sw-broker_linux_arm64.tar.gz
+            sw-conform_darwin_arm64.tar.gz
+            sw-conform_linux_amd64.tar.gz
+            sw-conform_linux_arm64.tar.gz
+            sw-guestd_linux_amd64.tar.gz
+            sw-kind-docker_linux_amd64.tar.gz
+            sw-guestd_linux_arm64.tar.gz
+            sw-kind-docker_linux_arm64.tar.gz
+            sw-vpn-helper_darwin_arm64.tar.gz
+          )
+          expected_with_sums=()
+          for archive in "${expected_list[@]}"; do
+            expected_with_sums+=("${archive}" "${archive}.sha256")
+          done
+          expected_files="$(printf '%s\n' "${expected_with_sums[@]}" | LC_ALL=C sort)"
+          actual_files="$(find . -maxdepth 1 -type f -exec basename {} \; | LC_ALL=C sort)"
+          test "${actual_files}" = "${expected_files}"
+
+          # Verify every component archive checksum before generating manifests.
+          sha256sum --check -- *.tar.gz.sha256
+
+          cat somewhere_*.tar.gz.sha256 | LC_ALL=C sort -k2 >checksums.txt
+          expected_checksums="$(printf '%s\n' somewhere_darwin_arm64.tar.gz somewhere_linux_amd64.tar.gz somewhere_linux_arm64.tar.gz | LC_ALL=C sort)"
+          actual_checksums="$(awk '{print $2}' checksums.txt | sed 's/^\*//' | LC_ALL=C sort)"
+          test "${actual_checksums}" = "${expected_checksums}"
+          sha256sum --check checksums.txt
+
+          cat sw-guestd_*.tar.gz.sha256 | LC_ALL=C sort -k2 >guest-agent-checksums.txt
+          expected_checksums="$(printf '%s\n' sw-guestd_linux_amd64.tar.gz sw-guestd_linux_arm64.tar.gz | LC_ALL=C sort)"
+          actual_checksums="$(awk '{print $2}' guest-agent-checksums.txt | sed 's/^\*//' | LC_ALL=C sort)"
+          test "${actual_checksums}" = "${expected_checksums}"
+          sha256sum --check guest-agent-checksums.txt
+
+          cat swd_*.tar.gz.sha256 | LC_ALL=C sort -k2 >daemon-checksums.txt
+          expected_checksums="$(printf '%s\n' swd_darwin_arm64.tar.gz swd_linux_amd64.tar.gz swd_linux_arm64.tar.gz | LC_ALL=C sort)"
+          actual_checksums="$(awk '{print $2}' daemon-checksums.txt | sed 's/^\*//' | LC_ALL=C sort)"
+          test "${actual_checksums}" = "${expected_checksums}"
+          sha256sum --check daemon-checksums.txt
+      - name: Verify release archive shape
+        run: |
+          verify_dir="$(mktemp -d)"
+          trap 'rm -rf "${verify_dir}"' EXIT
+          for archive in release-assets/*.tar.gz; do
+            base="$(basename "${archive}")"
+            member="${base%%_*}"
+            test "$(tar -tzf "${archive}")" = "${member}"
+            member_details="$(LC_ALL=C tar -tvzf "${archive}")"
+            test "${member_details:0:1}" = "-"
+            target="${verify_dir}/$(basename "${archive}" .tar.gz)"
+            mkdir -p "${target}"
+            tar -xzf "${archive}" -C "${target}"
+            test -f "${target}/${member}"
+            test ! -L "${target}/${member}"
+            test -s "${target}/${member}"
+            test -x "${target}/${member}"
+          done
+          verifier="${verify_dir}/somewhere_linux_amd64/somewhere"
+          for arch in amd64 arm64; do
+            "${verifier}" internal verify-release-guest-agent \
+              "${verify_dir}/sw-guestd_linux_${arch}/sw-guestd" --platform "linux-${arch}"
+          done
+      - name: Scan packaged binaries for secrets
+        run: |
+          scan_dir="$(mktemp -d)"
+          trap 'rm -rf "${scan_dir}"' EXIT
+          for archive in release-assets/*.tar.gz; do
+            target="${scan_dir}/$(basename "${archive}" .tar.gz)"
+            mkdir -p "${target}"
+            tar -xzf "${archive}" -C "${target}"
+          done
+          go run github.com/zricethezav/gitleaks/v8@v8.30.1 detect \
+            --no-git \
+            --source "${scan_dir}" \
+            --redact \
+            --no-banner
+      - name: Generate and sign release manifest
+        env:
+          SOMEWHERE_RELEASE_SIGNING_KEY: ${{ secrets.SOMEWHERE_RELEASE_SIGNING_KEY }}
+        run: |
+          test -n "${SOMEWHERE_RELEASE_SIGNING_KEY}" || { echo "::error::set the SOMEWHERE_RELEASE_SIGNING_KEY repository secret"; exit 1; }
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "${tmp_dir}"' EXIT
+          tar -xzf release-assets/somewhere_linux_amd64.tar.gz -C "${tmp_dir}"
+          verifier="${tmp_dir}/somewhere"
+          BUILD_DATE="$(git show -s --format=%cI "${COMMIT}")"
+          "${verifier}" internal write-release-manifest \
+            --dir release-assets \
+            --layout release-assets \
+            --version "${TAG}" \
+            --channel canary \
+            --commit "${COMMIT}" \
+            --build-date "${BUILD_DATE}" \
+            --out release-assets/release-manifest.json
+          key_file="${tmp_dir}/release-signing-key"
+          umask 077
+          printf '%s\n' "${SOMEWHERE_RELEASE_SIGNING_KEY}" >"${key_file}"
+          chmod 0600 "${key_file}"
+          ssh-keygen -q -Y sign -f "${key_file}" -n sw-release release-assets/release-manifest.json
+          mv release-assets/release-manifest.json.sig release-assets/release-manifest.sig
+          "${verifier}" internal verify-release-manifest \
+            --manifest release-assets/release-manifest.json \
+            --sig release-assets/release-manifest.sig \
+            --signers /dev/null
+          base_url="https://github.com/${REPO}/releases/download/${TAG}"
+          jq -n \
+            --arg channel "canary" \
+            --arg version "${TAG}" \
+            --arg manifest_url "${base_url}/release-manifest.json" \
+            --arg signature_url "${base_url}/release-manifest.sig" \
+            --arg assets_base_url "${base_url}" \
+            '{channel: $channel, version: $version, manifest_url: $manifest_url, signature_url: $signature_url, assets_base_url: $assets_base_url}' \
+            >release-assets/channel-canary.json
+      - name: Stage and verify release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh release view "${TAG}" --repo "${REPO}" --json isDraft --jq '.isDraft')" = "true"
+          gh release upload "${TAG}" \
+            release-assets/checksums.txt \
+            release-assets/guest-agent-checksums.txt \
+            release-assets/daemon-checksums.txt \
+            release-assets/release-manifest.json \
+            release-assets/release-manifest.sig \
+            release-assets/channel-canary.json \
+            --repo "${REPO}" \
+            --clobber
+          # The per-build .sha256 files carried the hashes here; checksums.txt and release-manifest.json replace them.
+          for sum in \
+            somewhere_darwin_arm64 somewhere_linux_amd64 somewhere_linux_arm64 \
+            sw_darwin_arm64 sw_linux_amd64 sw_linux_arm64 \
+            swd_darwin_arm64 swd_linux_amd64 swd_linux_arm64 \
+            sw-vpnd_darwin_arm64 sw-vpnd_linux_amd64 sw-vpnd_linux_arm64 \
+            sw-machined_darwin_arm64 sw-machined_linux_amd64 sw-machined_linux_arm64 \
+            sw-broker_darwin_arm64 sw-broker_linux_amd64 sw-broker_linux_arm64 \
+            sw-conform_darwin_arm64 sw-conform_linux_amd64 sw-conform_linux_arm64 \
+            sw-guestd_linux_amd64 sw-guestd_linux_arm64 \
+            sw-kind-docker_linux_amd64 sw-kind-docker_linux_arm64 \
+            sw-vpn-helper_darwin_arm64; do
+            gh release delete-asset "${TAG}" "${sum}.tar.gz.sha256" \
+              --repo "${REPO}" --yes
+          done
+
+          expected_assets="$(printf '%s\n' \
+            checksums.txt \
+            guest-agent-checksums.txt \
+            daemon-checksums.txt \
+            release-manifest.json \
+            release-manifest.sig \
+            channel-canary.json \
+            somewhere_darwin_arm64.tar.gz \
+            somewhere_linux_amd64.tar.gz \
+            somewhere_linux_arm64.tar.gz \
+            sw_darwin_arm64.tar.gz \
+            sw_linux_amd64.tar.gz \
+            sw_linux_arm64.tar.gz \
+            swd_darwin_arm64.tar.gz \
+            swd_linux_amd64.tar.gz \
+            swd_linux_arm64.tar.gz \
+            sw-vpnd_darwin_arm64.tar.gz \
+            sw-vpnd_linux_amd64.tar.gz \
+            sw-vpnd_linux_arm64.tar.gz \
+            sw-machined_darwin_arm64.tar.gz \
+            sw-machined_linux_amd64.tar.gz \
+            sw-machined_linux_arm64.tar.gz \
+            sw-broker_darwin_arm64.tar.gz \
+            sw-broker_linux_amd64.tar.gz \
+            sw-broker_linux_arm64.tar.gz \
+            sw-conform_darwin_arm64.tar.gz \
+            sw-conform_linux_amd64.tar.gz \
+            sw-conform_linux_arm64.tar.gz \
+            sw-guestd_linux_amd64.tar.gz \
+            sw-kind-docker_linux_amd64.tar.gz \
+            sw-guestd_linux_arm64.tar.gz \
+            sw-kind-docker_linux_arm64.tar.gz \
+            sw-vpn-helper_darwin_arm64.tar.gz | LC_ALL=C sort)"
+          actual_assets="$(gh release view "${TAG}" \
+            --repo "${REPO}" \
+            --json assets,isDraft \
+            --jq 'select(.isDraft == true) | .assets[].name' | LC_ALL=C sort)"
+          test "${actual_assets}" = "${expected_assets}"
+
+      - name: Publish complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release edit "${TAG}" \
+            --repo "${REPO}" \
+            --draft=false \
+            --prerelease

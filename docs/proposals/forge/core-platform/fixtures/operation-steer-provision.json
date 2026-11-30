@@ -1,0 +1,572 @@
+{
+  "_note": "Scenario S12 on machine.provision.v1, which declares when_busy steer over offline. While the companion stage runs (seq 43 waits on it), a steer and a queue to offline are admitted (45, 46) with the members, their digest and the provision's own Decision. The steer applies at once, at the boundary the waiting parent is at (47); the queue applies once the companion has settled and the parent is idle (54), before the repositories stage is dispatched (55), so that stage and every later one run offline. Each applied entry carries the arguments after it and their digest. The companion stage declares no when_busy, so a steer of it is refused. Recorded from TestAProvisionTakesASteerBeforeItsNextStage in cli/internal/core over the fake lifecycle.",
+  "steer_intent": {
+    "contract_version": 9,
+    "key": "steer-offline",
+    "capability": "kernel.operation.steer.v1",
+    "schema": "sha256:03595e718567b5d91ef9655a61759b75117389ff3ccb9627b66b42e404ad8622",
+    "authority": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+    "principal": "example@mac",
+    "arguments": {
+      "arguments": {
+        "offline": true
+      }
+    },
+    "payload_digest": "sha256:682f9798787dcee9f3ea6382375d575e3f802c1ea6ed015d40fdad290272a95b"
+  },
+  "journal": [
+    {
+      "seq": 10,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "accepted",
+      "at": "2026-11-03T15:04:05Z",
+      "decision": "dec_01M6GZ0NM81S1D9JQ8GS4GHR60",
+      "pinned": {
+        "registry": 38,
+        "bundle": "sha256:7cc58c8251931ee345e321532ff906b31562eb64968c3bea4c77809eb6b2de74",
+        "schema_in": "sha256:866eb0c088fd5e51a95d24b3b00799a5d677802694415e2530542434ffdab05c",
+        "schema_out": "sha256:46fd9ab49cfee891d780ca93dedff1f05e4642839ff68bedb07e87aab178b7f8",
+        "configuration": 0,
+        "daemon_epoch": 1,
+        "contract": 9,
+        "policy": "sha256:17d255981f73f346ed424d6afe26380dcd9126d58cc6b2eb3e60fb7e9800002c"
+      },
+      "principal": "example@mac",
+      "key": "cli-provision-int-9299",
+      "capability": "machine.provision.v1",
+      "payload_digest": "sha256:c0f4fcdd453015c6aec0ceceb7fa2ad9e8d193999b787e09dbfb99bb19ea74b4"
+    },
+    {
+      "seq": 11,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "intent",
+      "at": "2026-11-03T15:04:05Z",
+      "effect": "idempotent_write",
+      "arguments": {
+        "branch": "INT-9299",
+        "machine": "apple/int-9299"
+      },
+      "leases": [
+        "ls_01M6GZ0NM81S1D9JQ8GS4GHR62"
+      ]
+    },
+    {
+      "seq": 24,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "effect_begun",
+      "at": "2026-11-03T15:04:05Z",
+      "provider": "local",
+      "worker": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9/w2",
+      "restart": 0
+    },
+    {
+      "seq": 25,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "child",
+      "child": {
+        "key": "credentials",
+        "id": null,
+        "capability": "machine.stage.credentials.v1",
+        "effect": "idempotent_write",
+        "state": null,
+        "authority": {
+          "daemon": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+          "epoch": 0
+        }
+      }
+    },
+    {
+      "seq": 28,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "child",
+      "child": {
+        "key": "credentials",
+        "id": "op_01M6GZ0NM81S1D9JQ8GS4GHR69",
+        "capability": "machine.stage.credentials.v1",
+        "effect": "idempotent_write",
+        "state": "accepted",
+        "authority": {
+          "daemon": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+          "epoch": 1
+        }
+      }
+    },
+    {
+      "seq": 29,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "progress",
+      "stage": "credentials",
+      "completed": 0,
+      "total": 5
+    },
+    {
+      "seq": 30,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "wait",
+      "subjects": [
+        {
+          "subject": "operation:op_01M6GZ0NM81S1D9JQ8GS4GHR69:settled",
+          "satisfied": false,
+          "purpose": "stage credentials"
+        }
+      ],
+      "policy": "fail_fast"
+    },
+    {
+      "seq": 37,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "event",
+      "subject": "operation:op_01M6GZ0NM81S1D9JQ8GS4GHR69:settled"
+    },
+    {
+      "seq": 38,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "child",
+      "child": {
+        "key": "companion",
+        "id": null,
+        "capability": "machine.stage.companion.v1",
+        "effect": "idempotent_write",
+        "state": null,
+        "authority": {
+          "daemon": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+          "epoch": 0
+        }
+      }
+    },
+    {
+      "seq": 41,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "child",
+      "child": {
+        "key": "companion",
+        "id": "op_01M6GZ0NM81S1D9JQ8GS4GHR6C",
+        "capability": "machine.stage.companion.v1",
+        "effect": "idempotent_write",
+        "state": "accepted",
+        "authority": {
+          "daemon": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+          "epoch": 1
+        }
+      }
+    },
+    {
+      "seq": 42,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "progress",
+      "stage": "companion",
+      "completed": 1,
+      "total": 5
+    },
+    {
+      "seq": 43,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "wait",
+      "subjects": [
+        {
+          "subject": "operation:op_01M6GZ0NM81S1D9JQ8GS4GHR6C:settled",
+          "satisfied": false,
+          "purpose": "stage companion"
+        }
+      ],
+      "policy": "fail_fast"
+    },
+    {
+      "seq": 45,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "steer",
+      "key": "steer-offline",
+      "arguments": {
+        "offline": true
+      },
+      "decision": "dec_01M6GZ0NM81S1D9JQ8GS4GHR60",
+      "arguments_digest": "sha256:682f9798787dcee9f3ea6382375d575e3f802c1ea6ed015d40fdad290272a95b"
+    },
+    {
+      "seq": 46,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "queue",
+      "key": "queue-offline",
+      "arguments": {
+        "offline": true
+      },
+      "decision": "dec_01M6GZ0NM81S1D9JQ8GS4GHR60",
+      "arguments_digest": "sha256:682f9798787dcee9f3ea6382375d575e3f802c1ea6ed015d40fdad290272a95b"
+    },
+    {
+      "seq": 47,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "steer",
+      "key": "steer-offline",
+      "arguments": {
+        "branch": "INT-9299",
+        "machine": "apple/int-9299",
+        "offline": true
+      },
+      "applied": "boundary",
+      "arguments_digest": "sha256:723343c26926046cbcdb40c6932e35170839b3c7fa5a29690db7bceb95a6644c"
+    },
+    {
+      "seq": 53,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "event",
+      "subject": "operation:op_01M6GZ0NM81S1D9JQ8GS4GHR6C:settled"
+    },
+    {
+      "seq": 54,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "queue",
+      "key": "queue-offline",
+      "arguments": {
+        "branch": "INT-9299",
+        "machine": "apple/int-9299",
+        "offline": true
+      },
+      "applied": "idle",
+      "arguments_digest": "sha256:723343c26926046cbcdb40c6932e35170839b3c7fa5a29690db7bceb95a6644c"
+    },
+    {
+      "seq": 55,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "child",
+      "child": {
+        "key": "repositories",
+        "id": null,
+        "capability": "machine.stage.repositories.v1",
+        "effect": "reconcilable_write",
+        "state": null,
+        "authority": {
+          "daemon": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+          "epoch": 0
+        }
+      }
+    },
+    {
+      "seq": 58,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "child",
+      "child": {
+        "key": "repositories",
+        "id": "op_01M6GZ0NM81S1D9JQ8GS4GHR6F",
+        "capability": "machine.stage.repositories.v1",
+        "effect": "reconcilable_write",
+        "state": "accepted",
+        "authority": {
+          "daemon": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+          "epoch": 1
+        }
+      }
+    },
+    {
+      "seq": 59,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "progress",
+      "stage": "repositories",
+      "completed": 2,
+      "total": 5
+    },
+    {
+      "seq": 60,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "wait",
+      "subjects": [
+        {
+          "subject": "operation:op_01M6GZ0NM81S1D9JQ8GS4GHR6F:settled",
+          "satisfied": false,
+          "purpose": "stage repositories"
+        }
+      ],
+      "policy": "fail_fast"
+    },
+    {
+      "seq": 67,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "event",
+      "subject": "operation:op_01M6GZ0NM81S1D9JQ8GS4GHR6F:settled"
+    },
+    {
+      "seq": 68,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "child",
+      "child": {
+        "key": "build",
+        "id": null,
+        "capability": "machine.stage.build.v1",
+        "effect": "idempotent_write",
+        "state": null,
+        "authority": {
+          "daemon": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+          "epoch": 0
+        }
+      }
+    },
+    {
+      "seq": 71,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "child",
+      "child": {
+        "key": "build",
+        "id": "op_01M6GZ0NM81S1D9JQ8GS4GHR6J",
+        "capability": "machine.stage.build.v1",
+        "effect": "idempotent_write",
+        "state": "accepted",
+        "authority": {
+          "daemon": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+          "epoch": 1
+        }
+      }
+    },
+    {
+      "seq": 72,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "progress",
+      "stage": "build",
+      "completed": 3,
+      "total": 5
+    },
+    {
+      "seq": 73,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "wait",
+      "subjects": [
+        {
+          "subject": "operation:op_01M6GZ0NM81S1D9JQ8GS4GHR6J:settled",
+          "satisfied": false,
+          "purpose": "stage build"
+        }
+      ],
+      "policy": "fail_fast"
+    },
+    {
+      "seq": 79,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "event",
+      "subject": "operation:op_01M6GZ0NM81S1D9JQ8GS4GHR6J:settled"
+    },
+    {
+      "seq": 80,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "child",
+      "child": {
+        "key": "stack",
+        "id": null,
+        "capability": "machine.stage.stack.v1",
+        "effect": "reconcilable_write",
+        "state": null,
+        "authority": {
+          "daemon": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+          "epoch": 0
+        }
+      }
+    },
+    {
+      "seq": 83,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "child",
+      "child": {
+        "key": "stack",
+        "id": "op_01M6GZ0NM81S1D9JQ8GS4GHR6N",
+        "capability": "machine.stage.stack.v1",
+        "effect": "reconcilable_write",
+        "state": "accepted",
+        "authority": {
+          "daemon": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+          "epoch": 1
+        }
+      }
+    },
+    {
+      "seq": 84,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "progress",
+      "stage": "stack",
+      "completed": 4,
+      "total": 5
+    },
+    {
+      "seq": 85,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "wait",
+      "subjects": [
+        {
+          "subject": "operation:op_01M6GZ0NM81S1D9JQ8GS4GHR6N:settled",
+          "satisfied": false,
+          "purpose": "stage stack"
+        }
+      ],
+      "policy": "fail_fast"
+    },
+    {
+      "seq": 92,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "event",
+      "subject": "operation:op_01M6GZ0NM81S1D9JQ8GS4GHR6N:settled"
+    },
+    {
+      "seq": 93,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "admitted",
+      "at": "2026-11-03T15:04:05Z",
+      "intent": "progress",
+      "stage": "done",
+      "completed": 5,
+      "total": 5
+    },
+    {
+      "seq": 94,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "result",
+      "at": "2026-11-03T15:04:05Z",
+      "state": "succeeded",
+      "machine": {
+        "result": {
+          "machine": "apple/int-9299",
+          "branch": "INT-9299",
+          "action": "provisioned",
+          "provisioned": true,
+          "dry_run": false,
+          "credentials_pushed": [
+            ".config/vsware-env/secrets.env"
+          ],
+          "repositories": [
+            {
+              "path": "frontends/frontend",
+              "requested": "INT-9299",
+              "selected": "INT-9299",
+              "commit": "abc123",
+              "source": "remote"
+            }
+          ],
+          "companion": "synced v0.32.0",
+          "provenance": "recorded",
+          "database": "inherited"
+        },
+        "stages": [
+          {
+            "stage": "credentials",
+            "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR69",
+            "state": "succeeded",
+            "ran": true
+          },
+          {
+            "stage": "companion",
+            "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR6C",
+            "state": "succeeded",
+            "ran": true
+          },
+          {
+            "stage": "repositories",
+            "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR6F",
+            "state": "succeeded",
+            "ran": true
+          },
+          {
+            "stage": "build",
+            "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR6J",
+            "state": "succeeded",
+            "ran": true
+          },
+          {
+            "stage": "stack",
+            "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR6N",
+            "state": "succeeded",
+            "ran": true
+          }
+        ]
+      },
+      "summary": "provisioned apple/int-9299 for branch INT-9299.",
+      "artifacts": []
+    },
+    {
+      "seq": 95,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "published",
+      "at": "2026-11-03T15:04:05Z",
+      "views": [
+        "operation"
+      ]
+    },
+    {
+      "seq": 96,
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "kind": "settled",
+      "at": "2026-11-03T15:04:05Z",
+      "leases_released": [
+        "ls_01M6GZ0NM81S1D9JQ8GS4GHR62"
+      ]
+    }
+  ],
+  "when_busy_refusal": {
+    "contract_version": 9,
+    "error": {
+      "code": "when-busy-rejected",
+      "reason": "SW_WHEN_BUSY_REJECTED",
+      "message": "machine.stage.companion.v1 declares when_busy: reject, so op_01M6GZ0NM81S1D9JQ8GS4GHR6C refuses a steer.",
+      "hint": "Wait for it to settle and start another Operation, or cancel it.",
+      "when_busy": {
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR6C",
+        "capability": "machine.stage.companion.v1",
+        "declared": "reject",
+        "refused": "steer"
+      }
+    }
+  }
+}

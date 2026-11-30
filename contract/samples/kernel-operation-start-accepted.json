@@ -1,0 +1,44 @@
+{
+  "accepted_at": "2026-11-03T15:04:05Z",
+  "arguments": {
+    "machine": "apple/int-9313"
+  },
+  "authority": {
+    "daemon": "dmn_00000000000000000000000001",
+    "epoch": 1
+  },
+  "cancel_requested": false,
+  "capability": "machine.start.v1",
+  "children": [],
+  "contract_version": 9,
+  "cursor": "dmn_00000000000000000000000001:1:29",
+  "decisions": [
+    "dec_01M6GZ0NM81S1D9JQ8GS4GHR67"
+  ],
+  "effect": "reconcilable_write",
+  "id": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+  "intent": {
+    "key": "wake-int-9313",
+    "principal": "example@mac"
+  },
+  "leases": [
+    "ls_01M6GZ0NM81S1D9JQ8GS4GHR69"
+  ],
+  "owner": "op_01M6GZ0NM81S1D9JQ8GS4GHR66",
+  "pinned": {
+    "bundle": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+    "configuration": 0,
+    "contract": 9,
+    "daemon_epoch": 1,
+    "policy": "sha256:f1957a11dda897d947e3abda980c0bab32ae42c42858e00538af523c4eb3c9ef",
+    "registry": 36,
+    "resource": 1,
+    "schema_in": "sha256:d4d00768108a27fd25b515a61e6991e77d24fb43d13777d4de32a586d764f498",
+    "schema_out": "sha256:853306dd5805a705b24384a064704740daec9a674012f791111a3ad3df515355",
+    "recovery": "sha256:0014065a03aca84de3725207c953180af9a75e2ef146f4039b1b6c9e99fbf6ad"
+  },
+  "restart_limit": 5,
+  "restarts": 0,
+  "retention": "full",
+  "state": "accepted"
+}

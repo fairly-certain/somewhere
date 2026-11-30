@@ -1,0 +1,14 @@
+{
+  "contract_version": 9,
+  "error": {
+    "code": "intent-conflict",
+    "intent": {
+      "existing_digest": "sha256:1177b9011d1765e950ada8c51af720da600b708bba5258bb5033216fb234e955",
+      "existing_operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+      "key": "wake-int-9313",
+      "received_digest": "sha256:630cb0bcae58a84e041cf687e3d9d0bb00f72bb42155a5af4fbda844d5a01158"
+    },
+    "message": "key wake-int-9313 was already used for a different request",
+    "reason": "SW_INTENT_PAYLOAD_MISMATCH"
+  }
+}

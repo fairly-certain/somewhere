@@ -1,0 +1,19 @@
+# The Cargo configuration of every build in this checkout (development-loop-plan.md, phase 3;
+# docs/contributing/README.md, "The mold linker").
+#
+# Builds for x86_64-unknown-linux-gnu link with mold: a one-line edit's kernel test build
+# links in about half the time of GNU ld. The flag is here, committed, so that every way a
+# build starts uses the same flags: make targets, a bare cargo, the pre-commit hook's
+# snapshot, the merge queue and its harness build, and nextest. Two flag sets in one target
+# folder would rebuild each other's artefacts. The flag names no path, so sccache serves the
+# same compilations to every worktree. A RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS in the
+# environment replaces it; cargo-mutants sets one, so make mutants-kernel passes the
+# flag itself (MUTANTS_RUSTFLAGS).
+#
+# mold is a requirement on a Linux x86_64 host: `sudo apt install mold`. forge-checks, the
+# pre-commit hook, the merge queue's harness build and the mutants targets say so before a
+# build when no ld.mold is on PATH. macOS, the musl guest agent and every other target are
+# untouched: this table applies to the one target. Every dist build adds .cargo/dist.toml,
+# which keeps the shipped binaries on the default GNU linker.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]

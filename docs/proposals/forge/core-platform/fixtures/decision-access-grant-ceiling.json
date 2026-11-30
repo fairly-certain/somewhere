@@ -1,0 +1,31 @@
+{
+  "contract_version": 9,
+  "id": "dec_01JDQ2B4C6E8G0J2K4N6Q8S0V4",
+  "question": {
+    "principal": "agent:claude/run-77",
+    "action": "access.grant.v1",
+    "resources": [
+      "access:machine:docker/int-9313/model"
+    ],
+    "destination": null,
+    "intent": {
+      "parent": null,
+      "key": "agent-77-grant-model"
+    },
+    "delegation": {
+      "for": "example@mac",
+      "ceiling": "own-gitlab",
+      "expires": "2026-11-14T18:00:00Z",
+      "granted_by": "dec_01JDQ2B1F3H5K7M9P1R3T5V7X9"
+    },
+    "effect_class": "idempotent_write",
+    "facts": {}
+  },
+  "layers": [],
+  "outcome": "deny",
+  "evaluated_at": "2026-11-14T12:05:00Z",
+  "pinned": {
+    "policy": "sha256:6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b"
+  },
+  "_note": "An agent run's grant of the model destination outside its ceiling own-gitlab, which allows access.grant.v1 on access:machine:docker/int-9313/gitlab only. The kernel joins deny before any layer is read, so no layer is in the trace and nobody is asked; the refusal is SW_DECISION_CEILING."
+}

@@ -1,0 +1,6 @@
+# DL3008 asks for exact apt package versions. The image runs apt-get upgrade on
+# ubuntu:24.04 on purpose, to take Ubuntu's security fixes; exact versions would
+# make the build fail whenever Ubuntu replaces a package. The tag of the image
+# (local/somewhere-dev-base:<date>) is the reproducibility pin instead.
+ignored:
+  - DL3008

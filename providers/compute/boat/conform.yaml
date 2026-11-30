@@ -1,0 +1,9 @@
+# Conformance configuration for the boat.dev TypeScript compute provider.
+# Set BOAT_API_KEY in the environment; forge reads it and passes it to forge-broker
+# so the provider process never holds the raw API key.
+configuration:
+  size: default
+  ttl_seconds: 7200
+
+credentials:
+  boat: BOAT_API_KEY

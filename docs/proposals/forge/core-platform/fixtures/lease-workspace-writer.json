@@ -1,0 +1,14 @@
+{
+  "contract_version": 9,
+  "id": "ls_01JBQ9A2B7F9H1K3M5P7R9T1V3",
+  "resource": { "kind": "workspace", "id": "ws_apple_int-9313", "generation": 15 },
+  "holder": "op_01JBQ9A2B4D6F8H0K2M4P6R8T0",
+  "mode": "exclusive_write",
+  "acquired_at": "2026-11-03T15:10:00Z",
+  "expires": "2026-11-03T15:40:00Z",
+  "release_rule": "fence_holder_first",
+  "fenced": false,
+  "waiting": [
+    { "operation": "op_01JBQ9D1F3H5K7M9P1R3T5V7X9", "mode": "exclusive_write", "since": "2026-11-03T15:12:00Z" }
+  ]
+}

@@ -1,0 +1,95 @@
+{
+  "offer": "tailscale-guest.work-access.v1",
+  "instance": "net-tailscale-1",
+  "scope": "default",
+  "uses": [
+    "tailscale"
+  ],
+  "inputs": {
+    "guest": "machine",
+    "services": "service[]"
+  },
+  "requires": [
+    {
+      "type": "exec.v1",
+      "arguments": {
+        "machine": "$guest"
+      }
+    },
+    {
+      "type": "access.v1",
+      "arguments": {
+        "principal": "machine:$guest",
+        "destination": "tailnet:work"
+      }
+    }
+  ],
+  "establishes": [
+    {
+      "type": "reach.v1",
+      "arguments": {
+        "from": "$guest",
+        "service": "$service",
+        "protocol": "https",
+        "dns": "private"
+      }
+    },
+    {
+      "type": "reach.v1",
+      "arguments": {
+        "from": "$guest",
+        "service": "$service",
+        "protocol": "ssh",
+        "dns": "private"
+      }
+    },
+    {
+      "type": "reach.v1",
+      "arguments": {
+        "from": "$guest",
+        "service": "$service",
+        "protocol": "tcp",
+        "dns": "private"
+      }
+    },
+    {
+      "type": "reach.v1",
+      "arguments": {
+        "from": "$guest",
+        "service": "$service",
+        "protocol": "udp",
+        "dns": "private"
+      }
+    },
+    {
+      "type": "reach.v1",
+      "arguments": {
+        "from": "$guest",
+        "service": "$service",
+        "protocol": "ip",
+        "dns": "private"
+      }
+    }
+  ],
+  "carries": {
+    "protocols": [
+      "ip",
+      "tcp",
+      "udp",
+      "https",
+      "ssh"
+    ],
+    "dns": [
+      "private"
+    ]
+  },
+  "owns": [
+    "guest-node"
+  ],
+  "touches_unowned": [],
+  "effects": [
+    "establish",
+    "verify",
+    "release"
+  ]
+}

@@ -1,0 +1,122 @@
+# Scenario S10 as data: "Run two builds at once". Same runner and invariant list as
+# scenario-s1.yaml. The kernel half runs under the fake provider: the installer's give-way
+# reaches the older daemon mid-effect, it finishes the phase and exits, and the newer build
+# resumes from the log; then an entry a newer build wrote reaches the older build, which
+# refuses it and carries on. The real install with an app open is live. The daemon's store
+# is a SQLite file, since the newer build's entry is written into it.
+
+scenario: S10
+noun: Generation
+gate: [P1, P2, slice-2]
+
+setup:
+  daemons:
+    - id: dmn_A
+      epoch: 1
+      provider: fake-apple
+      store: sqlite
+      build: forge 2026.11.1
+      machines:
+        - { name: apple/int-9313, state: stopped, generation: 14 }
+        - { name: apple/int-9299, state: stopped, generation: 3 }
+        - { name: apple/int-9300, state: stopped, generation: 7 }
+  principals:
+    - example@mac
+  policy: fixtures/policy-rules.yaml
+  saved_approvals:                              # the person approved starting these machines
+    - { principal: example@mac, action: "machine.start.*", resources: [apple/int-9313, apple/int-9299, apple/int-9300], scope: user }
+
+steps:
+  - name: the installer repoints the build while the older daemon is mid-effect
+    client: cli
+    submit:
+      principal: example@mac
+      key: wake-int-9313
+      capability: machine.start.v1
+      arguments: { machine: apple/int-9313 }
+    give_way:
+      id: dmn_A
+      build: forge 2026.11.2
+      at: { key: wake-int-9313, after_entry: effect_begun }
+      probe:                                    # a client's Intent while it gives way
+        principal: example@mac
+        key: second-wake
+        capability: machine.start.v1
+        arguments: { machine: apple/int-9299 }
+    expect:
+      refusal: { code: authority-unavailable, reason: SW_DAEMON_GIVING_WAY }
+      lifetimes:
+        - { id: dmn_A, epoch: 1, state: succeeded, build: forge 2026.11.1 }
+        - { id: dmn_A, epoch: 2, state: running, build: forge 2026.11.2 }
+      operations:
+        - { key: wake-int-9313, state: succeeded, restarts: 0 }
+  - name: the newer build serves the next Intent
+    client: cli
+    submit:
+      principal: example@mac
+      key: wake-int-9299
+      capability: machine.start.v1
+      arguments: { machine: apple/int-9299 }
+    expect:
+      operations:
+        - { key: wake-int-9299, state: succeeded }
+      view: { daemon: dmn_A, name: machines, rows: [{ count: 2 }] }
+  - name: an entry of a newer schema reaches the older build
+    write_newer_entry:
+      id: dmn_A
+      key: wake-int-9299
+      kind: steered
+      payload: { note: "from a newer build" }
+      restart_as: forge 2026.11.1
+    expect:
+      operations:
+        - { key: wake-int-9299, refused: SW_ENTRY_UNKNOWN, refused_kind: steered }
+        - { key: wake-int-9313, state: succeeded }
+      view: { daemon: dmn_A, name: machines, rows: [{ count: 1 }], skipped: [wake-int-9299] }
+      lifetimes:
+        - { id: dmn_A, epoch: 3, state: running, build: forge 2026.11.1 }
+  - name: the install check refuses the store the older build cannot read
+    check_install: { id: dmn_A }
+    expect:
+      refusal: { code: stale-generation, reason: SW_ENTRY_UNKNOWN, names: "steered" }
+  - name: unrelated work carries on after the entry
+    client: cli
+    submit:
+      principal: example@mac
+      key: wake-int-9300
+      capability: machine.start.v1
+      arguments: { machine: apple/int-9300 }
+    expect:
+      operations:
+        - { key: wake-int-9300, state: succeeded }
+      view: { daemon: dmn_A, name: machines, rows: [{ count: 2 }], skipped: [wake-int-9299] }
+  - name: install a newer forge on the Mac while forged is mid-Operation and open every app section
+    live:
+      needs: person
+      reason: >-
+        Needs a real install and a person. Install a newer forge whose configuration writes a
+        key the app's bundled build does not know. forge daemon install repoints the build
+        symlink while the older forged runs a wake, and the person opens every section of the
+        Mac app. The older forged finishes its phase, releases its busy claims and exits; the
+        next connection starts the new build, which resumes the wake. No client chooses a
+        build: the CLI and the app read the daemon View. The app's build names the unknown
+        key and the build that wrote it, and every other section keeps working.
+        cli/internal/config/writer_test.go, cli/internal/cli/config_cmd_test.go,
+        cli/internal/cli/daemon_test.go and cli/internal/kernel/lifetime_test.go cover the
+        parts that run in process meanwhile.
+
+invariants:
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - provider_effects_equal_receipts
+
+pass:
+  - provider.effects.start.count == 3
+  - operations.count(key=second-wake) == 0
+  - journal.entries(kind=effect_begun, operation=wake-int-9313).count == 1
+  - operations.get(key=wake-int-9300).state == succeeded

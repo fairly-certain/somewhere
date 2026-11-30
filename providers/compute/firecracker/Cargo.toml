@@ -1,0 +1,25 @@
+[package]
+name = "sw-provider-firecracker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The Firecracker provider kind: a typed client of sw-machined's private socket, the machines an instance's configuration names, and their reconcilable cold start and stop."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sw-compute = { path = "../../../core/compute" }
+sw-guest-protocol = { path = "../../../guest/guest-protocol" }
+sw-kernel-types = { path = "../../../core/kernel-types" }
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# A start's runtime request ID is a digest of its Operation.
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+sw-conformance = { path = "../../../testing/conformance" }
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+{
+  "name": "@somewhere/provider-sdk",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "description": "TypeScript SDK for writing Forge compute and domain provider bundles speaking host protocol 2.",
+  "type": "module",
+  "private": true,
+  "exports": {
+    ".": "./src/index.ts",
+    "./effect": "./src/effect-http.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit"
+  },
+  "dependencies": {
+    "effect": "4.1.7"
+  }
+}

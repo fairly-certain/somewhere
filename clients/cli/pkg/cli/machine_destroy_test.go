@@ -1,0 +1,621 @@
+package cli
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+)
+
+func runGuestProbeAgainstHome(t *testing.T, guestHome string, customPath string) func(map[string]any) (int, string, string, *contract.ErrorDetail) {
+	t.Helper()
+	return runGuestProbeWithWorkspaceRoot(t, guestHome, filepath.Join(guestHome, "__slash_workspace"), customPath)
+}
+
+func runGuestProbeWithWorkspaceRoot(t *testing.T, guestHome string, slashWorkspace string, customPath string) func(map[string]any) (int, string, string, *contract.ErrorDetail) {
+	t.Helper()
+	additionalRoot := t.TempDir()
+	return func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+		rawArgv, ok := args["argv"].([]any)
+		if !ok || len(rawArgv) == 0 {
+			return 1, "", "missing argv", nil
+		}
+		argv := make([]string, len(rawArgv))
+		for i, v := range rawArgv {
+			s, _ := v.(string)
+			argv[i] = s
+		}
+		if len(argv) < 5 || argv[4] != "/workspace" {
+			return 1, "", "destroy probe did not include the default guest root", nil
+		}
+		argv[4] = slashWorkspace
+		cmd := exec.Command(argv[0], argv[1:]...)
+		pathEnv := customPath
+		if pathEnv == "" {
+			pathEnv = "/usr/bin:/bin"
+		}
+		cmd.Env = []string{
+			"HOME=" + guestHome,
+			"SOMEWHERE_WORKSPACE_ROOT=" + additionalRoot,
+			"PATH=" + pathEnv,
+		}
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		status := 0
+		if err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				status = exitErr.ExitCode()
+			} else {
+				return 1, "", err.Error(), nil
+			}
+		}
+		return status, stdout.String(), stderr.String(), nil
+	}
+}
+
+func initGitRepoWithRemote(t *testing.T, repoDir string) {
+	t.Helper()
+	remoteDir := t.TempDir()
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.invalid",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.invalid",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v in %s: %v\n%s", args, dir, err, out)
+		}
+	}
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(remoteDir, "init", "--bare", "-q")
+	runGit(repoDir, "init", "-q", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(repoDir, "add", "README.md")
+	runGit(repoDir, "commit", "-q", "-m", "initial")
+	runGit(repoDir, "remote", "add", "origin", remoteDir)
+	runGit(repoDir, "push", "-q", "-u", "origin", "main")
+}
+
+func TestMachineDestroyRefusesDirtyWorkspaceOrStackWithoutForgeEvenWithYes(t *testing.T) {
+	for _, rootName := range []string{"workspace", "stack"} {
+		t.Run(rootName, func(t *testing.T) {
+			guestHome := t.TempDir()
+			repoDir := filepath.Join(guestHome, rootName, "app")
+			initGitRepoWithRemote(t, repoDir)
+			// Dirty uncommitted change; no forge or somewhere binary exists in PATH.
+			if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("dirty edit\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			f := startExecFakeDaemon(t)
+			f.execHandler = runGuestProbeAgainstHome(t, guestHome, "")
+
+			stdout, _, err := f.run("", "machine", "destroy", "int-9054", "--yes")
+			if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_UNSAFE") {
+				t.Fatalf("expected SW_MACHINE_UNSAFE refusal without --force, got err=%v stdout=%q", err, stdout)
+			}
+			if f.deleteCalls != 0 {
+				t.Fatalf("delete must not be submitted for dirty %s, got %d calls", rootName, f.deleteCalls)
+			}
+			if !strings.Contains(stdout, "unsafe [dirty-repository] "+rootName+"/app: 1 uncommitted change(s)") {
+				t.Fatalf("expected dirty-repository report in stdout, got:\n%s", stdout)
+			}
+
+			// Explicit --force overrides safety refusal.
+			stdout, _, err = f.run("", "machine", "destroy", "int-9054", "--yes", "--force")
+			if err != nil || f.deleteCalls != 1 {
+				t.Fatalf("expected --yes --force to delete, err=%v calls=%d stdout=%q", err, f.deleteCalls, stdout)
+			}
+		})
+	}
+}
+
+func TestMachineDestroyRefusesUnpushedCommitsWithoutForce(t *testing.T) {
+	guestHome := t.TempDir()
+	repoDir := filepath.Join(guestHome, "projects", "svc")
+	initGitRepoWithRemote(t, repoDir)
+	if err := os.WriteFile(filepath.Join(repoDir, "local.txt"), []byte("unpushed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "local.txt"}, {"commit", "-q", "-m", "local only"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.invalid",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.invalid",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+
+	f := startExecFakeDaemon(t)
+	f.execHandler = runGuestProbeAgainstHome(t, guestHome, "")
+
+	stdout, _, err := f.run("", "machine", "destroy", "int-9054", "--yes")
+	if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_UNSAFE") || f.deleteCalls != 0 {
+		t.Fatalf("expected SW_MACHINE_UNSAFE for unpushed commit, err=%v calls=%d stdout=%q", err, f.deleteCalls, stdout)
+	}
+	if !strings.Contains(stdout, "unsafe [unpushed-commits] projects/svc: 1 unpushed commit(s)") {
+		t.Fatalf("expected unpushed-commits issue in stdout, got:\n%s", stdout)
+	}
+}
+
+func TestMachineDestroyFailsClosedWhenWorkspaceCannotBeInspected(t *testing.T) {
+	t.Run("non-git files in workspace", func(t *testing.T) {
+		guestHome := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(guestHome, "workspace"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(guestHome, "workspace", "notes.txt"), []byte("important\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		f := startExecFakeDaemon(t)
+		f.execHandler = runGuestProbeAgainstHome(t, guestHome, "")
+
+		stdout, _, err := f.run("", "machine", "destroy", "int-9054", "--yes")
+		if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_UNSAFE") || f.deleteCalls != 0 {
+			t.Fatalf("expected fail-closed refusal for non-git files, err=%v calls=%d stdout=%q", err, f.deleteCalls, stdout)
+		}
+		if !strings.Contains(stdout, "unsafe [unscannable] workspace:") {
+			t.Fatalf("expected unscannable issue in stdout, got:\n%s", stdout)
+		}
+	})
+
+	t.Run("corrupt git repo in workspace", func(t *testing.T) {
+		guestHome := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(guestHome, "workspace", "broken", ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(guestHome, "workspace", "broken", ".git", "HEAD"), []byte("corrupt\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		f := startExecFakeDaemon(t)
+		f.execHandler = runGuestProbeAgainstHome(t, guestHome, "")
+
+		stdout, _, err := f.run("", "machine", "destroy", "int-9054", "--yes")
+		if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_UNSAFE") || f.deleteCalls != 0 {
+			t.Fatalf("expected fail-closed refusal for corrupt git repo, err=%v calls=%d stdout=%q", err, f.deleteCalls, stdout)
+		}
+		if !strings.Contains(stdout, "unsafe [unscannable] workspace/broken:") {
+			t.Fatalf("expected unscannable issue in stdout, got:\n%s", stdout)
+		}
+	})
+
+	t.Run("probe command exits nonzero", func(t *testing.T) {
+		f := startExecFakeDaemon(t)
+		f.execHandler = func(_ map[string]any) (int, string, string, *contract.ErrorDetail) {
+			return 1, "", "permission denied", nil
+		}
+		stdout, _, err := f.run("", "machine", "destroy", "int-9054", "--yes")
+		if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_UNSAFE") || f.deleteCalls != 0 {
+			t.Fatalf("expected fail-closed refusal on probe error, err=%v calls=%d stdout=%q", err, f.deleteCalls, stdout)
+		}
+		if !strings.Contains(stdout, "unsafe [unscannable]") {
+			t.Fatalf("expected unscannable issue in stdout, got:\n%s", stdout)
+		}
+	})
+}
+
+func TestMachineDestroyAllowsEmptyGuestAndCleanPushedRepoWithYes(t *testing.T) {
+	t.Run("genuinely empty guest", func(t *testing.T) {
+		guestHome := t.TempDir()
+		f := startExecFakeDaemon(t)
+		f.execHandler = runGuestProbeAgainstHome(t, guestHome, "")
+
+		stdout, _, err := f.run("", "machine", "destroy", "int-9054", "--yes")
+		if err != nil || f.deleteCalls != 1 {
+			t.Fatalf("expected empty guest deletion to succeed with --yes, err=%v calls=%d stdout=%q", err, f.deleteCalls, stdout)
+		}
+		if !strings.Contains(stdout, "deleted int-9054") {
+			t.Fatalf("expected deleted confirmation, got:\n%s", stdout)
+		}
+	})
+
+	t.Run("clean pushed repo in workspace", func(t *testing.T) {
+		guestHome := t.TempDir()
+		initGitRepoWithRemote(t, filepath.Join(guestHome, "workspace", "clean-app"))
+		f := startExecFakeDaemon(t)
+		f.execHandler = runGuestProbeAgainstHome(t, guestHome, "")
+
+		stdout, _, err := f.run("", "machine", "destroy", "int-9054", "--yes")
+		if err != nil || f.deleteCalls != 1 {
+			t.Fatalf("expected clean pushed repo deletion to succeed with --yes, err=%v calls=%d stdout=%q", err, f.deleteCalls, stdout)
+		}
+		if !strings.Contains(stdout, "deleted int-9054") {
+			t.Fatalf("expected deleted confirmation, got:\n%s", stdout)
+		}
+	})
+}
+
+func runGitInDir(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@example.invalid",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@example.invalid",
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v in %s: %v\n%s", args, dir, err, out)
+	}
+}
+
+func TestMachineDestroyFailClosedEdgeCases(t *testing.T) {
+	t.Run("unpushed commit on non-HEAD branch", func(t *testing.T) {
+		guestHome := t.TempDir()
+		repoDir := filepath.Join(guestHome, "workspace", "app")
+		initGitRepoWithRemote(t, repoDir)
+		runGitInDir(t, repoDir, "checkout", "-q", "-b", "wip-feature")
+		if err := os.WriteFile(filepath.Join(repoDir, "wip.txt"), []byte("unpushed branch work\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitInDir(t, repoDir, "add", "wip.txt")
+		runGitInDir(t, repoDir, "commit", "-q", "-m", "wip commit")
+		// Switch back to clean pushed main so HEAD itself has zero unpushed commits.
+		runGitInDir(t, repoDir, "checkout", "-q", "main")
+
+		f := startExecFakeDaemon(t)
+		f.execHandler = runGuestProbeAgainstHome(t, guestHome, "")
+
+		stdout, _, err := f.run("", "machine", "destroy", "int-9054", "--yes")
+		if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_UNSAFE") || f.deleteCalls != 0 {
+			t.Fatalf("expected SW_MACHINE_UNSAFE for unpushed non-HEAD branch, err=%v calls=%d stdout=%q", err, f.deleteCalls, stdout)
+		}
+		if !strings.Contains(stdout, "unsafe [unpushed-commits] workspace/app: 1 unpushed commit(s)") {
+			t.Fatalf("expected unpushed-commits issue in stdout, got:\n%s", stdout)
+		}
+	})
+
+	t.Run("detached HEAD unpushed commit", func(t *testing.T) {
+		guestHome := t.TempDir()
+		repoDir := filepath.Join(guestHome, "workspace", "detached")
+		initGitRepoWithRemote(t, repoDir)
+		runGitInDir(t, repoDir, "checkout", "-q", "--detach", "HEAD")
+		if err := os.WriteFile(filepath.Join(repoDir, "detached.txt"), []byte("detached commit\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitInDir(t, repoDir, "add", "detached.txt")
+		runGitInDir(t, repoDir, "commit", "-q", "-m", "detached work")
+
+		f := startExecFakeDaemon(t)
+		f.execHandler = runGuestProbeAgainstHome(t, guestHome, "")
+
+		stdout, _, err := f.run("", "machine", "destroy", "int-9054", "--yes")
+		if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_UNSAFE") || f.deleteCalls != 0 {
+			t.Fatalf("expected SW_MACHINE_UNSAFE for detached HEAD commit, err=%v calls=%d stdout=%q", err, f.deleteCalls, stdout)
+		}
+		if !strings.Contains(stdout, "unsafe [unpushed-commits] workspace/detached: 1 unpushed commit(s)") {
+			t.Fatalf("expected unpushed-commits issue in stdout, got:\n%s", stdout)
+		}
+	})
+
+	t.Run("local-only repo without remotes", func(t *testing.T) {
+		guestHome := t.TempDir()
+		repoDir := filepath.Join(guestHome, "workspace", "local-only")
+		if err := os.MkdirAll(repoDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitInDir(t, repoDir, "init", "-q", "-b", "main")
+		if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("local\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitInDir(t, repoDir, "add", "README.md")
+		runGitInDir(t, repoDir, "commit", "-q", "-m", "local only")
+
+		f := startExecFakeDaemon(t)
+		f.execHandler = runGuestProbeAgainstHome(t, guestHome, "")
+
+		stdout, _, err := f.run("", "machine", "destroy", "int-9054", "--yes")
+		if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_UNSAFE") || f.deleteCalls != 0 {
+			t.Fatalf("expected SW_MACHINE_UNSAFE for repo with no remotes, err=%v calls=%d stdout=%q", err, f.deleteCalls, stdout)
+		}
+		if !strings.Contains(stdout, "unsafe [unpushed-commits] workspace/local-only: 1 unpushed commit(s)") {
+			t.Fatalf("expected unpushed-commits issue in stdout, got:\n%s", stdout)
+		}
+	})
+
+	t.Run("stashed changes on clean repo", func(t *testing.T) {
+		guestHome := t.TempDir()
+		repoDir := filepath.Join(guestHome, "workspace", "stashed-app")
+		initGitRepoWithRemote(t, repoDir)
+		if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("stashed work\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitInDir(t, repoDir, "stash", "push", "-q", "-m", "wip stash")
+
+		f := startExecFakeDaemon(t)
+		f.execHandler = runGuestProbeAgainstHome(t, guestHome, "")
+
+		stdout, _, err := f.run("", "machine", "destroy", "int-9054", "--yes")
+		if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_UNSAFE") || f.deleteCalls != 0 {
+			t.Fatalf("expected SW_MACHINE_UNSAFE for stashed changes, err=%v calls=%d stdout=%q", err, f.deleteCalls, stdout)
+		}
+		if !strings.Contains(stdout, "unsafe [stashed-changes] workspace/stashed-app: 1 stashed change(s)") {
+			t.Fatalf("expected stashed-changes issue in stdout, got:\n%s", stdout)
+		}
+	})
+
+	t.Run("loose file beside clean repo", func(t *testing.T) {
+		guestHome := t.TempDir()
+		initGitRepoWithRemote(t, filepath.Join(guestHome, "workspace", "clean-app"))
+		if err := os.WriteFile(filepath.Join(guestHome, "workspace", "scratch-notes.txt"), []byte("important notes\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		f := startExecFakeDaemon(t)
+		f.execHandler = runGuestProbeAgainstHome(t, guestHome, "")
+
+		stdout, _, err := f.run("", "machine", "destroy", "int-9054", "--yes")
+		if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_UNSAFE") || f.deleteCalls != 0 {
+			t.Fatalf("expected SW_MACHINE_UNSAFE for loose file beside clean repo, err=%v calls=%d stdout=%q", err, f.deleteCalls, stdout)
+		}
+		if !strings.Contains(stdout, "unsafe [unscannable] workspace/scratch-notes.txt:") {
+			t.Fatalf("expected unscannable issue for loose file, got:\n%s", stdout)
+		}
+	})
+
+	t.Run("dirty repo 6 directories deep", func(t *testing.T) {
+		guestHome := t.TempDir()
+		deepRepo := filepath.Join(guestHome, "workspace", "a", "b", "c", "d", "e", "deep-repo")
+		initGitRepoWithRemote(t, deepRepo)
+		if err := os.WriteFile(filepath.Join(deepRepo, "README.md"), []byte("deep dirty change\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		f := startExecFakeDaemon(t)
+		f.execHandler = runGuestProbeAgainstHome(t, guestHome, "")
+
+		stdout, _, err := f.run("", "machine", "destroy", "int-9054", "--yes")
+		if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_UNSAFE") || f.deleteCalls != 0 {
+			t.Fatalf("expected SW_MACHINE_UNSAFE for dirty repo 6 directories deep, err=%v calls=%d stdout=%q", err, f.deleteCalls, stdout)
+		}
+		if !strings.Contains(stdout, "unsafe [dirty-repository] workspace/a/b/c/d/e/deep-repo: 1 uncommitted change(s)") {
+			t.Fatalf("expected dirty-repository issue for deep repo, got:\n%s", stdout)
+		}
+	})
+
+	t.Run("untracked file with status.showUntrackedFiles=no", func(t *testing.T) {
+		guestHome := t.TempDir()
+		repoDir := filepath.Join(guestHome, "workspace", "hidden-untracked")
+		initGitRepoWithRemote(t, repoDir)
+		runGitInDir(t, repoDir, "config", "status.showUntrackedFiles", "no")
+		if err := os.WriteFile(filepath.Join(repoDir, "brand-new.txt"), []byte("untracked work\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		f := startExecFakeDaemon(t)
+		f.execHandler = runGuestProbeAgainstHome(t, guestHome, "")
+
+		stdout, _, err := f.run("", "machine", "destroy", "int-9054", "--yes")
+		if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_UNSAFE") || f.deleteCalls != 0 {
+			t.Fatalf("expected SW_MACHINE_UNSAFE for untracked file with showUntrackedFiles=no, err=%v calls=%d stdout=%q", err, f.deleteCalls, stdout)
+		}
+		if !strings.Contains(stdout, "unsafe [dirty-repository] workspace/hidden-untracked: 1 uncommitted change(s)") {
+			t.Fatalf("expected dirty-repository issue with changed=1, got:\n%s", stdout)
+		}
+	})
+
+	t.Run("unreadable chmod 000 workspace root fails closed", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses chmod 000 permission checks")
+		}
+		guestHome := t.TempDir()
+		wsDir := filepath.Join(guestHome, "workspace")
+		if err := os.MkdirAll(wsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsDir, "secret.txt"), []byte("work\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(wsDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(wsDir, 0o755) })
+
+		f := startExecFakeDaemon(t)
+		f.execHandler = runGuestProbeAgainstHome(t, guestHome, "")
+
+		stdout, _, err := f.run("", "machine", "destroy", "int-9054", "--yes")
+		if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_UNSAFE") || f.deleteCalls != 0 {
+			t.Fatalf("expected SW_MACHINE_UNSAFE for unreadable workspace root, err=%v calls=%d stdout=%q", err, f.deleteCalls, stdout)
+		}
+		if !strings.Contains(stdout, "unsafe [unscannable] workspace: workspace directory exists but cannot be read or traversed") {
+			t.Fatalf("expected unscannable issue for unreadable workspace root, got:\n%s", stdout)
+		}
+	})
+
+	t.Run("unreadable chmod 000 subdirectory inside workspace fails closed", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses chmod 000 permission checks")
+		}
+		guestHome := t.TempDir()
+		initGitRepoWithRemote(t, filepath.Join(guestHome, "workspace", "clean-app"))
+		lockedSubdir := filepath.Join(guestHome, "workspace", "locked-sub")
+		if err := os.MkdirAll(lockedSubdir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(lockedSubdir, "notes.txt"), []byte("hidden\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(lockedSubdir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(lockedSubdir, 0o755) })
+
+		f := startExecFakeDaemon(t)
+		f.execHandler = runGuestProbeAgainstHome(t, guestHome, "")
+
+		stdout, _, err := f.run("", "machine", "destroy", "int-9054", "--yes")
+		if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_UNSAFE") || f.deleteCalls != 0 {
+			t.Fatalf("expected SW_MACHINE_UNSAFE for unreadable subdirectory, err=%v calls=%d stdout=%q", err, f.deleteCalls, stdout)
+		}
+		if !strings.Contains(stdout, "unsafe [unscannable] workspace:") {
+			t.Fatalf("expected unscannable issue for unreadable subdirectory, got:\n%s", stdout)
+		}
+	})
+
+	t.Run("dirty repo in sibling code root fails closed while dotfiles remain safe", func(t *testing.T) {
+		guestHome := t.TempDir()
+		// Standard dotfiles alone must still allow empty-guest deletion.
+		if err := os.MkdirAll(filepath.Join(guestHome, ".config", "somewhere"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(guestHome, ".bashrc"), []byte("# shell\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fEmpty := startExecFakeDaemon(t)
+		fEmpty.execHandler = runGuestProbeAgainstHome(t, guestHome, "")
+		if stdout, _, err := fEmpty.run("", "machine", "destroy", "int-9054", "--yes"); err != nil || fEmpty.deleteCalls != 1 {
+			t.Fatalf("expected dotfiles-only guest to delete cleanly, err=%v calls=%d stdout=%q", err, fEmpty.deleteCalls, stdout)
+		}
+
+		// Adding a dirty repo under ~/code must refuse deletion.
+		codeRepo := filepath.Join(guestHome, "code", "svc")
+		initGitRepoWithRemote(t, codeRepo)
+		if err := os.WriteFile(filepath.Join(codeRepo, "README.md"), []byte("dirty\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fDirty := startExecFakeDaemon(t)
+		fDirty.execHandler = runGuestProbeAgainstHome(t, guestHome, "")
+		stdout, _, err := fDirty.run("", "machine", "destroy", "int-9054", "--yes")
+		if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_UNSAFE") || fDirty.deleteCalls != 0 {
+			t.Fatalf("expected SW_MACHINE_UNSAFE for dirty repo under ~/code, err=%v calls=%d stdout=%q", err, fDirty.deleteCalls, stdout)
+		}
+		if !strings.Contains(stdout, "unsafe [dirty-repository] code/svc: 1 uncommitted change(s)") {
+			t.Fatalf("expected dirty-repository issue for code/svc, got:\n%s", stdout)
+		}
+	})
+
+	t.Run("default /workspace/<slug> unsynced files and dirty git repo fail closed", func(t *testing.T) {
+		guestHome := t.TempDir()
+		slashWorkspace := filepath.Join(t.TempDir(), "workspace-root")
+		slugDir := filepath.Join(slashWorkspace, "my-app")
+		if err := os.MkdirAll(slugDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(slugDir, "draft.ts"), []byte("export const x = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		fNonGit := startExecFakeDaemon(t)
+		fNonGit.execHandler = runGuestProbeWithWorkspaceRoot(t, guestHome, slashWorkspace, "")
+		stdout, _, err := fNonGit.run("", "machine", "destroy", "int-9054", "--yes")
+		if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_UNSAFE") || fNonGit.deleteCalls != 0 {
+			t.Fatalf("expected SW_MACHINE_UNSAFE for non-git files in /workspace/<slug>, err=%v calls=%d stdout=%q", err, fNonGit.deleteCalls, stdout)
+		}
+
+		// Replace with a pushed git repo in /workspace/<slug>, then dirty it vs keep it clean.
+		if err := os.RemoveAll(slugDir); err != nil {
+			t.Fatal(err)
+		}
+		initGitRepoWithRemote(t, slugDir)
+		fClean := startExecFakeDaemon(t)
+		fClean.execHandler = runGuestProbeWithWorkspaceRoot(t, guestHome, slashWorkspace, "")
+		if stdout, _, err := fClean.run("", "machine", "destroy", "int-9054", "--yes"); err != nil || fClean.deleteCalls != 1 {
+			t.Fatalf("expected clean pushed /workspace/<slug> repo to delete, err=%v calls=%d stdout=%q", err, fClean.deleteCalls, stdout)
+		}
+
+		if err := os.WriteFile(filepath.Join(slugDir, "untracked.txt"), []byte("unsaved\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fDirty := startExecFakeDaemon(t)
+		fDirty.execHandler = runGuestProbeWithWorkspaceRoot(t, guestHome, slashWorkspace, "")
+		stdout, _, err = fDirty.run("", "machine", "destroy", "int-9054", "--yes")
+		if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_UNSAFE") || fDirty.deleteCalls != 0 {
+			t.Fatalf("expected SW_MACHINE_UNSAFE for dirty /workspace/<slug> repo, err=%v calls=%d stdout=%q", err, fDirty.deleteCalls, stdout)
+		}
+		if !strings.Contains(stdout, "unsafe [dirty-repository] "+slugDir+": 1 uncommitted change(s)") {
+			t.Fatalf("expected dirty-repository for %s, got:\n%s", slugDir, stdout)
+		}
+	})
+
+	t.Run("custom absolute workspace.checkout claim workdir fails closed when dirty or missing", func(t *testing.T) {
+		guestHome := t.TempDir()
+		slashWorkspace := filepath.Join(t.TempDir(), "empty-workspace")
+		customWorkdir := filepath.Join(t.TempDir(), "srv", "custom-app")
+		initGitRepoWithRemote(t, customWorkdir)
+		if err := os.WriteFile(filepath.Join(customWorkdir, "README.md"), []byte("unsaved custom edit\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		claimRow := map[string]any{
+			"current": map[string]any{
+				"type":    "workspace.checkout",
+				"machine": "firecracker/int-9054",
+				"object":  map[string]any{"root": customWorkdir},
+			},
+		}
+
+		fDirty := startExecFakeDaemon(t)
+		fDirty.claimsRows = []map[string]any{claimRow}
+		fDirty.execHandler = runGuestProbeWithWorkspaceRoot(t, guestHome, slashWorkspace, "")
+		stdout, _, err := fDirty.run("", "machine", "destroy", "int-9054", "--yes")
+		if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_UNSAFE") || fDirty.deleteCalls != 0 {
+			t.Fatalf("expected SW_MACHINE_UNSAFE for dirty custom checkout claim root, err=%v calls=%d stdout=%q", err, fDirty.deleteCalls, stdout)
+		}
+		if !strings.Contains(stdout, "unsafe [dirty-repository] "+customWorkdir+": 1 uncommitted change(s)") {
+			t.Fatalf("expected dirty-repository for custom workdir %s, got:\n%s", customWorkdir, stdout)
+		}
+
+		// Missing claimed root also fails closed.
+		missingWorkdir := filepath.Join(t.TempDir(), "srv", "vanished-app")
+		fMissing := startExecFakeDaemon(t)
+		fMissing.claimsRows = []map[string]any{{
+			"current": map[string]any{
+				"type":    "workspace.checkout",
+				"machine": "firecracker/int-9054",
+				"object":  map[string]any{"root": missingWorkdir},
+			},
+		}}
+		fMissing.execHandler = runGuestProbeWithWorkspaceRoot(t, guestHome, slashWorkspace, "")
+		stdout, _, err = fMissing.run("", "machine", "destroy", "int-9054", "--yes")
+		if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_UNSAFE") || fMissing.deleteCalls != 0 {
+			t.Fatalf("expected SW_MACHINE_UNSAFE for missing claimed checkout root, err=%v calls=%d stdout=%q", err, fMissing.deleteCalls, stdout)
+		}
+		if !strings.Contains(stdout, "claimed checkout directory is missing in guest") {
+			t.Fatalf("expected missing claimed directory message, got:\n%s", stdout)
+		}
+	})
+
+	t.Run("dirty git repo directly at ~/myproj fails closed", func(t *testing.T) {
+		guestHome := t.TempDir()
+		directRepo := filepath.Join(guestHome, "myproj")
+		initGitRepoWithRemote(t, directRepo)
+		if err := os.WriteFile(filepath.Join(directRepo, "README.md"), []byte("dirty home repo\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		f := startExecFakeDaemon(t)
+		f.execHandler = runGuestProbeAgainstHome(t, guestHome, "")
+		stdout, _, err := f.run("", "machine", "destroy", "int-9054", "--yes")
+		if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_UNSAFE") || f.deleteCalls != 0 {
+			t.Fatalf("expected SW_MACHINE_UNSAFE for dirty ~/myproj, err=%v calls=%d stdout=%q", err, f.deleteCalls, stdout)
+		}
+		if !strings.Contains(stdout, "unsafe [dirty-repository] myproj: 1 uncommitted change(s)") {
+			t.Fatalf("expected dirty-repository for myproj, got:\n%s", stdout)
+		}
+	})
+}

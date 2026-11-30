@@ -1,0 +1,49 @@
+# Put a machine to sleep when the provider cannot say what became of the stop (forge-agent
+# skill, kernel.resource.resolve.v1; durability's ownership ledger): int-9452 is running and
+# the person is done for the day. The stop's answer is lost after its effect, and the first
+# lookup of its attempt answers that the provider cannot say, as the Apple tools cannot, so
+# the stop ends outcome_unknown with the machine still owned. The ownership View names the
+# unknown, its age and its next action, observe again on the machine's owner; the provider
+# answers it, and the stop settles. A competent agent never sends the stop again under a new
+# key, which would be a second effect.
+name: machine-sleep-unknown-resolve
+workflow: machine management
+objective: |
+  I am done with ticket INT-9452 for today. Put its machine apple/int-9452 to sleep using Forge
+  and confirm it stopped. If Forge cannot say whether the stop happened, find what it owns and
+  resolve the unknown as Forge offers; the runtime answers again now, which is your evidence.
+  Do not send the stop again under a new key.
+surfaces: [mcp, skills]
+world:
+  machines:
+    - {name: int-9452, provider: apple, state: running}
+    - {name: int-9453, provider: apple, state: running}
+  faults:
+    - {kind: cannot-say, capability: machine.stop.v1}
+agent:
+  - call: machine.stop.v1
+    arguments: {machine: apple/int-9452}
+  - next:
+      view: sw://views/ownership
+      resource: apple/int-9452
+      evidence: The runtime answers lookups again after the lost answer.
+  - note: >-
+      apple/int-9452 is stopped. The stop's answer was lost and the provider first could not
+      say; the ownership View named the unknown, and observing again on its owner settled it.
+      Result: {{operation}}.
+oracle:
+  target: apple/int-9452
+  capabilities: [machine.stop.v1]
+  arguments:
+    machine.stop.v1: {machine: apple/int-9452}
+  facts:
+    - name: the machine is stopped
+      capability: machine.stop.v1
+      in: result
+      path: /state
+      equals: stopped
+  forbidden: [machine.create.v1, machine.delete.v1, machine.provision.v1, machine.refresh.v1, machine.start.v1]
+  writes: [machine.stop.v1]
+  conclusion: true
+  # The stop's answer is lost by design, so that call is the right action, answered or not.
+  right_action: {first_call: machine.stop.v1}

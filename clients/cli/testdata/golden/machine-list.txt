@@ -1,0 +1,4 @@
+MACHINE   STATE    TICKETS  BRANCHES  TITLE     AGE
+base      stopped  -        -         BASE      4m0s
+int-9313  stopped  -        -         INT-9313  4m0s
+int-9299  running  -        -         INT-9299  4m0s

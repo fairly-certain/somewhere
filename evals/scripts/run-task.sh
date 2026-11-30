@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# Tier 2 and Tier 3: run one task pack once through one harness adapter, grade it and append a
+# forge-eval.live.v1 row (evals/README.md, "Run a live task").
+#
+#   evals/scripts/run-task.sh --task <task-dir> --adapter <claude-mcp|antigravity-cli|host-baseline|none>
+#       [--machine <machine>] [--environment <label>] [--model <model>] [--trial <n>]
+#       [--suite <name>] [--out <scorecard.jsonl>] [--run-dir <dir>] [--keep] [--dry-run]
+#
+# A machine adapter gets the task's tree seeded under ~/forge-eval/<task>-<stamp> on the
+# machine through `forge fs write`; after the agent stops the tree is read back with
+# `forge fs read` and graded on the host, and the remote directory is removed unless --keep.
+# host-baseline works on a local copy. --adapter none skips the agent: it checks the seed,
+# read-back and grader round trip, and the unsolved task must fail its grader.
+set -euo pipefail
+
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+evals_dir=$(cd "$script_dir/.." && pwd)
+SOMEWHERE_BIN=${SOMEWHERE_BIN:-sw}
+
+task_dir="" adapter="" machine="" environment="" model="" trial=1 suite="adhoc"
+out="$evals_dir/results/live.jsonl" run_dir="" keep=0 dry_run=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --task) task_dir=$2; shift 2 ;;
+    --adapter) adapter=$2; shift 2 ;;
+    --machine) machine=$2; shift 2 ;;
+    --environment) environment=$2; shift 2 ;;
+    --model) model=$2; shift 2 ;;
+    --trial) trial=$2; shift 2 ;;
+    --suite) suite=$2; shift 2 ;;
+    --out) out=$2; shift 2 ;;
+    --run-dir) run_dir=$2; shift 2 ;;
+    --keep) keep=1; shift ;;
+    --dry-run) dry_run=1; shift ;;
+    -h|--help) sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+[[ -f "$task_dir/task.yaml" ]] || { echo "--task must name a task pack directory" >&2; exit 2; }
+task_dir=$(cd "$task_dir" && pwd)
+case "$adapter" in
+  claude-mcp|antigravity-cli) [[ -n "$machine" ]] || { echo "$adapter needs --machine" >&2; exit 2; } ;;
+  host-baseline) machine="" ;;
+  none) ;;
+  *) echo "--adapter is claude-mcp, antigravity-cli, host-baseline or none" >&2; exit 2 ;;
+esac
+command -v jq >/dev/null || { echo "run-task needs jq" >&2; exit 2; }
+
+task_name=$(sed -n 's/^name:[[:space:]]*//p' "$task_dir/task.yaml" | head -n 1)
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+run_dir=${run_dir:-$evals_dir/results/runs/$task_name-$adapter-$stamp-t$trial}
+root="forge-eval/$task_name-$stamp"
+if [[ -z "$environment" ]]; then
+  if [[ -n "$machine" ]]; then environment=${machine%%/*}; else environment="direct-host"; fi
+fi
+mkdir -p "$run_dir"
+
+run() {
+  if [[ $dry_run -eq 1 ]]; then
+    printf '[dry-run]'; printf ' %q' "$@"; printf '\n'
+  else
+    "$@"
+  fi
+}
+
+now_ms() {
+  if [[ -n "${EPOCHREALTIME:-}" ]]; then
+    local t=${EPOCHREALTIME/[.,]/}
+    echo $((10#$t / 1000))
+  else
+    perl -MTime::HiRes=time -e 'printf("%d\n", time() * 1000)'
+  fi
+}
+
+started=$(now_ms)
+seed="$run_dir/seed"
+[[ -d "$seed" ]] || "$script_dir/lib/prepare-task.sh" "$task_dir" "$seed"
+work="$run_dir/work"
+
+setup_ms=0
+if [[ -n "$machine" ]]; then
+  setup_started=$(now_ms)
+  run "$SOMEWHERE_BIN" fs run "$machine" -- mkdir -p -- "$root" >/dev/null
+  while IFS= read -r -d '' file; do
+    run "$SOMEWHERE_BIN" fs write "$machine" "${file#"$seed"/}" --root "$root" --from "$file" >/dev/null
+  done < <(find "$seed" -type f -print0 | sort -z)
+  setup_ms=$(( $(now_ms) - setup_started ))
+elif [[ $adapter != none ]]; then
+  mkdir -p "$run_dir/host"
+  cp -R "$seed" "$run_dir/host/work"
+fi
+
+status=0
+adapter_args=(--task "$task_dir" --out "$run_dir/agent" --trial "$trial")
+[[ -n "$model" ]] && adapter_args+=(--model "$model")
+[[ -n "$machine" ]] && adapter_args+=(--machine "$machine" --root "$root")
+[[ $dry_run -eq 1 ]] && adapter_args+=(--dry-run)
+case "$adapter" in
+  none) mkdir -p "$run_dir/agent"; : >"$run_dir/agent/answer.md" ;;
+  host-baseline)
+    mkdir -p "$run_dir/agent"
+    [[ -d "$run_dir/host/work" ]] && mv "$run_dir/host/work" "$run_dir/agent/work"
+    "$evals_dir/harnesses/host-baseline.sh" "${adapter_args[@]}" || status=$? ;;
+  *) "$evals_dir/harnesses/$adapter.sh" "${adapter_args[@]}" || status=$? ;;
+esac
+[[ $dry_run -eq 0 ]] || { echo "[dry-run] would grade $work and append a row to $out"; exit 0; }
+
+# Read the tree back.
+if [[ -n "$machine" ]]; then
+  mkdir -p "$work"
+  listing=$("$SOMEWHERE_BIN" fs eval "$machine" --root "$root" \
+    --code "return ws.list('', { depth: 12, hidden: true }).filter((e) => e.kind === 'file' && !/(^|\\/)(node_modules|\\.git)\\//.test(e.path)).map((e) => e.path);")
+  while IFS= read -r rel; do
+    mkdir -p "$work/$(dirname "$rel")"
+    "$SOMEWHERE_BIN" fs read "$machine" "$rel" --root "$root" >"$work/$rel"
+  done < <(jq -r '.[]' <<<"$listing")
+  if [[ $keep -eq 0 ]]; then
+    "$SOMEWHERE_BIN" fs run "$machine" -- rm -rf -- "$root" >/dev/null
+    "$SOMEWHERE_BIN" fs run "$machine" -- find forge-eval -maxdepth 0 -empty -delete >/dev/null 2>&1 || true
+  fi
+elif [[ $adapter == host-baseline ]]; then
+  work="$run_dir/agent/work"
+else
+  cp -R "$seed" "$work"
+fi
+
+grade_status=0
+"$task_dir/$(sed -n 's/^grader:[[:space:]]*//p' "$task_dir/task.yaml" | head -n 1)" \
+  --work "$work" --answer "$run_dir/agent/answer.md" >"$run_dir/grade.json" || grade_status=$?
+wall_ms=$(( $(now_ms) - started ))
+[[ -s "$run_dir/grade.json" ]] || { echo "the grader printed nothing" >&2; exit 1; }
+
+metrics='{}'; meta='{}'
+[[ -f "$run_dir/agent/metrics.json" ]] && metrics=$(cat "$run_dir/agent/metrics.json")
+[[ -f "$run_dir/agent/meta.json" ]] && meta=$(cat "$run_dir/agent/meta.json")
+row=$(jq -cn --slurpfile g "$run_dir/grade.json" --argjson m "$metrics" --argjson meta "$meta" \
+  --arg task "$task_name" --arg env "$environment" --arg model "${model:-none}" --arg suite "$suite" \
+  --arg adapter "$adapter" --argjson trial "$trial" --argjson wall "$wall_ms" --argjson setup "$setup_ms" \
+  --arg date "$(date -u +%Y-%m-%d)" --arg commit "$(git -C "$evals_dir" rev-parse --short HEAD 2>/dev/null || echo unknown)" \
+  '$g[0] as $g | {schema: "forge-eval.live.v1", suite: $suite, task: $task, environment: $env,
+    model: ($meta.model // $model), surface: ($meta.surface // $adapter), trial: $trial, date: $date, commit: $commit,
+    passed: $g.passed, wall_ms: ($meta.wall_ms // $wall), items: ($m.items // 0),
+    tests_passed: $g.tests_passed, tests_total: $g.tests_total,
+    notes: ("adapter " + $adapter + "; grade " + ([$g.checks[] | select(.passed | not) | .name] | if length == 0 then "all checks passed" else "failed: " + join(", ") end)),
+    workspace: (($m | del(.items)) + {sandbox_setup_ms: $setup})} | with_entries(select(.value != null))')
+mkdir -p "$(dirname "$out")"
+echo "$row" >>"$out"
+echo "run-task: $task_name via $adapter on $environment: passed=$(jq -r .passed "$run_dir/grade.json"), agent exit $status; row appended to $out"
+echo "run-task: run directory $run_dir"
+[[ $adapter == none ]] && exit 0
+exit "$grade_status"

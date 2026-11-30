@@ -1,0 +1,72 @@
+{
+  "sha256:739a99a6413aa72fcdaf094b4de995839ffca2c4d9ff2e73dba817f233c499c3": {
+    "additionalProperties": false,
+    "description": "An instance's configuration. Its JSON Schema is the manifest's.",
+    "properties": {
+      "arch": {
+        "default": null,
+        "description": "The guests' architecture, when the instance narrows the kind's.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "command": {
+        "default": null,
+        "description": "The command a machine runs, the image's own when unset.",
+        "items": {
+          "type": "string"
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "image": {
+        "description": "The image every machine is created from, pinned by digest: name@sha256:<digest>.",
+        "type": "string"
+      },
+      "max_memory_mib": {
+        "default": null,
+        "description": "The most memory one machine may have.",
+        "format": "uint32",
+        "minimum": 1.0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "prefix": {
+        "default": null,
+        "description": "The prefix of every container name, forge-<instance>- when unset.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "socket": {
+        "default": null,
+        "description": "The engine's socket.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "stop_grace_seconds": {
+        "default": null,
+        "description": "Seconds a stop waits before the engine kills the container.",
+        "format": "uint32",
+        "minimum": 0.0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "image"
+    ],
+    "title": "Configuration",
+    "type": "object"
+  }
+}

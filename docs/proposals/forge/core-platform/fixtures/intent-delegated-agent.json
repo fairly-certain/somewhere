@@ -1,0 +1,18 @@
+{
+  "contract_version": 9,
+  "key": "agent-77c1-await-pipeline-418223",
+  "capability": "gitlab.pipeline.await.v1",
+  "schema": "sha256:2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7",
+  "authority": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+  "principal": "agent:claude/run-77c1",
+  "delegation": {
+    "for": "example@mac",
+    "ceiling": "machines-own-ticket",
+    "expires": "2026-11-04T09:00:00Z",
+    "granted_by": "dec_01JBQA0Z9Y8X7W6V584T3S2R1Q"
+  },
+  "arguments": { "project": "vsware/mis", "pipeline": 418223 },
+  "payload_digest": "sha256:3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708",
+  "expires": "2026-11-04T09:00:00Z",
+  "_note": "The delegation is a Decision the person made once for this run: one ceiling that no later Decision may widen, an expiry after which the run's Intents are refused, and the person it acts for. Admission charges the budget of 'agent:claude/run-77c1', never the person's. The Intent's own expiry cannot exceed the delegation's."
+}

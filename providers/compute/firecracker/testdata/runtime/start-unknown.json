@@ -1,0 +1,27 @@
+{
+  "recorded_at": "2026-11-07T16:24:18Z",
+  "request": {
+    "body": {
+      "request_id": "00000000000000000000000000000001"
+    },
+    "headers": {
+      "Content-Type": "application/json",
+      "X-Sw-Runtime-Protocol": "1"
+    },
+    "method": "POST",
+    "path": "/v1/machines/00000000000000000000000000000000/start"
+  },
+  "response": {
+    "body": {
+      "code": "machine-not-found",
+      "message": "runtime machine not found"
+    },
+    "headers": {
+      "Content-Length": "67",
+      "Content-Type": "application/json",
+      "X-Sw-Runtime-Protocol": "1"
+    },
+    "status": 404
+  },
+  "took_ms": 1
+}

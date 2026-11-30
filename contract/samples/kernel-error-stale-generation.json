@@ -1,0 +1,14 @@
+{
+  "contract_version": 9,
+  "error": {
+    "code": "stale-generation",
+    "generation": {
+      "current": 1,
+      "expected": 7,
+      "id": "res_apple_int-9299",
+      "subject": "resource"
+    },
+    "message": "resource res_apple_int-9299 changed from 7 to 1",
+    "reason": "SW_PRECONDITION_GENERATION"
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "Node": {
+    "ID": 1000000000000002,
+    "StableID": "nMacosHost02CNTRL",
+    "Name": "host-mac.example.ts.net.",
+    "User": 2000000000000001,
+    "Key": "nodekey:0000000000000000000000000000000000000000000000000000000000000000",
+    "KeyExpiry": "2027-01-22T05:44:24Z",
+    "DiscoKey": "discokey:0000000000000000000000000000000000000000000000000000000000000000",
+    "Addresses": [
+      "100.64.0.4/32",
+      "fd7a:115c:a1e0::1000:4/128"
+    ],
+    "AllowedIPs": [
+      "100.64.0.4/32",
+      "fd7a:115c:a1e0::1000:4/128"
+    ],
+    "Endpoints": [
+      "192.0.2.1:41641",
+      "192.0.2.2:41641"
+    ],
+    "HomeDERP": 22,
+    "Hostinfo": {
+      "OS": "macOS",
+      "Hostname": "host-mac"
+    },
+    "Created": "2025-09-15T18:14:48.313003995Z",
+    "Cap": 148,
+    "Online": true,
+    "CapMap": {
+      "suggest-exit-node": []
+    },
+    "ComputedName": "host-mac",
+    "ComputedNameWithHost": "host-mac"
+  },
+  "UserProfile": {
+    "ID": 2000000000000001,
+    "LoginName": "person@example.com",
+    "DisplayName": "A Person",
+    "ProfilePicURL": ""
+  },
+  "CapMap": null
+}

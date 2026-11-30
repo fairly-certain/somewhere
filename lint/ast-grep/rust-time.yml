@@ -1,0 +1,147 @@
+# Real time in Rust test code (development-loop-plan.md, phase 2). clippy's disallowed-methods
+# holds non-test code to the time ban; each crate root allows it under cfg(test), so these two
+# rules hold test code instead. ast-grep allows one id per rule, and a rule cannot test a
+# file's path, so there are two: one for the test items inside source files, one for the files
+# that are test code throughout.
+#
+# Mark an existing site on the line above it, or on its line:
+#   // ast-grep-ignore: <id> -- debt(<class>): <why>, with the class time
+# A test on tokio's paused clock, where a sleep is virtual, takes "-- ok(time): paused clock".
+#
+# The rules are syntactic. They match the six banned paths by their last two segments, so
+# std::thread::sleep, thread::sleep, tokio::time::sleep, time::sleep_until, Instant::now (std's
+# or tokio's), SystemTime::now and Timestamp::now, a bare path such as get_or_init(Instant::now)
+# included, an import of sleep or sleep_until, after which a call names it alone, and an import
+# of Instant, SystemTime or Timestamp under another name. A test item is one under #[test],
+# #[tokio::test], #[cfg(test)], or a cfg(all(...)) or cfg(any(...)) that names test.
+id: no-real-time-in-tests
+language: rust
+severity: error
+message: a test waits on or reads real time
+note: Take a Clock (sw_compute::deps), such as ManualClock, or run on tokio's paused clock.
+files:
+  - "**/*.rs"
+ignores:
+  - "**/tests/*.rs"
+  - "**/tests/**/*.rs"
+  - "**/benches/*.rs"
+  - "**/benches/**/*.rs"
+  - "**/examples/*.rs"
+  - "**/examples/**/*.rs"
+  - "**/src/**/tests.rs"
+  - "**/src/**/*_tests.rs"
+  - "daemon/swd/src/serve/offered.rs"
+utils:
+  real-time:
+    any:
+      - kind: scoped_identifier
+        regex: '(^|::)(thread::sleep|time::sleep|time::sleep_until|Instant::now|SystemTime::now|Timestamp::now)$'
+      - kind: use_declaration
+        regex: '\b(thread|time)::\{[^}]*\b(sleep|sleep_until)\b'
+      # An alias hides the name from the rules below: use std::time::Instant as Clock;
+      - kind: use_as_clause
+        regex: '^(.*::)?(Instant|SystemTime|Timestamp) as '
+      # Inside a macro's arguments, such as json!, a path is a run of tokens.
+      - kind: identifier
+        regex: '^(now|sleep|sleep_until)$'
+        inside:
+          kind: token_tree
+        follows:
+          regex: '^::$'
+          follows:
+            kind: identifier
+            regex: '^(thread|time|Instant|SystemTime|Timestamp)$'
+rule:
+  matches: real-time
+  inside:
+    stopBy: end
+    follows:
+      kind: attribute_item
+      regex: '^#\[(cfg\((test\b|(all|any)\((.*, *)?test\b)|(tokio::)?test\b)'
+      stopBy:
+        not:
+          any:
+            - kind: attribute_item
+            - kind: line_comment
+  # Code under cfg(any(test, feature = ...)) is also built without test, where clippy holds it
+  # and a time mark of clippy's covers the site.
+  not:
+    inside:
+      stopBy: end
+      follows:
+        kind: attribute_item
+        regex: '^#\[expect\(\s*clippy::disallowed_methods,\s*reason = "(debt|home)\(time\):'
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment
+---
+# The files that are test code throughout: integration tests, test modules kept in their own
+# file, and the feature-gated test support that clippy lints with its feature on. In those
+# support files clippy's own time mark (an #[expect] whose reason begins debt(time) or
+# home(time)) covers a site, and their cfg(test) modules fall to the rule above, so this rule
+# skips both and each site carries exactly one mark. Any other attribute silences nothing.
+id: no-real-time-in-test-files
+language: rust
+severity: error
+message: a test waits on or reads real time
+note: Take a Clock (sw_compute::deps), such as ManualClock, or run on tokio's paused clock.
+files:
+  - "**/tests/*.rs"
+  - "**/tests/**/*.rs"
+  - "**/benches/*.rs"
+  - "**/benches/**/*.rs"
+  - "**/examples/*.rs"
+  - "**/examples/**/*.rs"
+  - "**/src/**/tests.rs"
+  - "**/src/**/*_tests.rs"
+  - "daemon/swd/src/serve/offered.rs"
+  - "clients/core/src/fake.rs"
+  - "core/store/src/faults.rs"
+  - "core/kernel/src/faults.rs"
+  - "daemon/bundle/src/testing.rs"
+  - "daemon/swd/src/harness.rs"
+  - "daemon/swd/src/test_bundles.rs"
+utils:
+  real-time:
+    any:
+      - kind: scoped_identifier
+        regex: '(^|::)(thread::sleep|time::sleep|time::sleep_until|Instant::now|SystemTime::now|Timestamp::now)$'
+      - kind: use_declaration
+        regex: '\b(thread|time)::\{[^}]*\b(sleep|sleep_until)\b'
+      # An alias hides the name from the rules below: use std::time::Instant as Clock;
+      - kind: use_as_clause
+        regex: '^(.*::)?(Instant|SystemTime|Timestamp) as '
+      # Inside a macro's arguments, such as json!, a path is a run of tokens.
+      - kind: identifier
+        regex: '^(now|sleep|sleep_until)$'
+        inside:
+          kind: token_tree
+        follows:
+          regex: '^::$'
+          follows:
+            kind: identifier
+            regex: '^(thread|time|Instant|SystemTime|Timestamp)$'
+rule:
+  matches: real-time
+  not:
+    inside:
+      stopBy: end
+      any:
+        - follows:
+            kind: attribute_item
+            regex: '^#\[cfg\((test\b|(all|any)\((.*, *)?test\b)'
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+        - follows:
+            kind: attribute_item
+            regex: '^#\[expect\(\s*clippy::disallowed_methods,\s*reason = "(debt|home)\(time\):'
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment

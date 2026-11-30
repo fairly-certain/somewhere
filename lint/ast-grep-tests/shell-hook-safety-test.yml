@@ -1,0 +1,66 @@
+id: shell-hook-no-worktree-script
+valid:
+  - bash "$primary_tools/scripts/remote-dev.sh" sync
+  - '[[ -f "$primary_tools/scripts/remote-dev.sh" ]]'
+  - tool="$primary_tools/scripts/lib/check-tool.sh"
+invalid:
+  - bash "$root/tools/scripts/remote-dev.sh" sync
+  - '"${root}/tools/scripts/remote-dev.sh" exec'
+  - '[[ -f "$root/tools/scripts/remote-dev.sh" ]]'
+  - script="$root/tools/scripts/remote-dev.sh"
+  - bash "$root/cli/scripts/remote-dev.sh" sync
+---
+id: shell-hook-no-dynamic-source
+valid:
+  - awk -F= '/^REMOTE_DEV_TARGET=/ { print $2 }' "$remote_env_file"
+  - '# shellcheck disable=SC2034'
+invalid:
+  - '. "$remote_state_file"'
+  - 'source "$remote_env_file"'
+  - '# shellcheck disable=SC1090'
+  - '# shellcheck disable=SC2034,SC1090'
+---
+id: shell-hook-no-plain-xargs
+valid:
+  - xargs -0 dirname
+  - xargs -0 -n 1 dirname
+  - xargs --null dirname
+  - xargs -t0 dirname
+invalid:
+  - xargs -n1 dirname
+  - xargs dirname
+  - xargs -n10 dirname
+  - xargs echo -0
+---
+id: shell-no-negated-if-exit-status
+valid:
+  - |
+    rc=0
+    some_cmd || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      exit "$rc"
+    fi
+  - |
+    if ! some_cmd; then
+      echo "failed"
+      exit 1
+    fi
+  - |
+    if ! some_cmd; then
+      other_cmd || rc=$?
+    fi
+invalid:
+  - |
+    if ! some_cmd; then
+      rc=$?
+      exit "$rc"
+    fi
+  - |
+    if ! (cd "$wt" && foo); then
+      local rc="$?"
+      echo "$rc"
+    fi
+  - |
+    if ! some_cmd; then
+      exit $?
+    fi

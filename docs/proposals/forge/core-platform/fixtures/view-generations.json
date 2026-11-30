@@ -1,0 +1,47 @@
+{
+  "contract_version": 9,
+  "view": "generations",
+  "fold": "sha256:d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7081",
+  "scope": { "principal": "example@mac", "authority": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9" },
+  "cursor": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9:3:4420",
+  "budget": { "rows": 100, "bytes": 16384 },
+  "current": {
+    "registry": 28,
+    "configuration": 9,
+    "daemon_epoch": 3,
+    "contract": 9,
+    "policy": "sha256:7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b",
+    "capabilities": {
+      "machine.provision.v1": { "schema_in": "sha256:866eb0c088fd5e51a95d24b3b00799a5d677802694415e2530542434ffdab05c", "bundle": "builtin@0.32.0" }
+    }
+  },
+  "rows": [
+    {
+      "pinned": { "registry": 27, "configuration": 9, "daemon_epoch": 3, "contract": 9, "policy": "sha256:5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f" },
+      "capability": "machine.provision.v1",
+      "schema_in": "sha256:866eb0c088fd5e51a95d24b3b00799a5d677802694415e2530542434ffdab05c",
+      "prompt": "sha256:6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b",
+      "model": "claude-fable-5-1@cfg:sha256:7b8c",
+      "operations": [
+        { "id": "op_01JBQ9A2B4D6F8H0K2M4P6R8T0", "state": "waiting", "principal": "example@mac", "accepted_at": "2026-11-03T15:10:00Z" },
+        { "id": "op_01JBQ9H1J2K3M4N5P6Q7R8S9T0", "state": "waiting", "principal": "agent:claude/run-77c1", "accepted_at": "2026-11-03T15:55:30Z" }
+      ],
+      "migration": {
+        "to": { "registry": 28, "schema_in": "sha256:866eb0c088fd5e51a95d24b3b00799a5d677802694415e2530542434ffdab05c" },
+        "step": "The input schema is unchanged; migrate pins the current tuple.",
+        "available": true
+      },
+      "handler_retained": true,
+      "actions": [
+        { "intent": "migrate", "capability": "kernel.operation.migrate.v1", "available": true },
+        { "intent": "abandon", "capability": "kernel.operation.abandon.v1", "available": true, "requires": "consequence" }
+      ]
+    }
+  ],
+  "coverage": [
+    { "source": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9", "status": "checked", "freshness": "current", "complete": true }
+  ],
+  "omissions": { "rows": 0, "continuation": null },
+  "contradictions": [],
+  "_note": "Keyed-latest fold with key = pinned tuple plus capability, over Operations not yet terminal. The CI check reads this View from the fixtures and a test daemon, and `forge daemon install` reads the live one: a handler may go only when no row names its schema digest. Migrate appends an admitted entry {intent: migrate, to} and the Operation resumes on the new tuple; abandon appends {intent: abandon, consequence} and settles it as failed."
+}

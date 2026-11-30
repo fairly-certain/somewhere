@@ -1,0 +1,14 @@
+# Drawn on the Mac on 8 November 2026. The kill armed at dmn_A's receipt boundary fires in
+# k-1's start and leaves dmn_A down, so the stale submission of k-6 finds its authority
+# unreachable and stays an unsent draft. After the restart, k-6, never persisted, is drawn
+# again for a fresh submission with the machine's current Generation, which rightly runs.
+# The property world had marked k-6 stale when it was drawn, not when it was sent, and so
+# reported the fresh start as a stale one that began an effect. The kernel never saw the
+# stale Intent; only a submission the client sent is a stale one.
+seed: 0
+steps:
+  - {kind: kill_daemon, daemon: dmn_A, after: receipt}
+  - {kind: submit, client: android, principal: example@mac, key: k-1, what: apple/int-9313}
+  - {kind: submit, client: android, principal: example@mac, key: k-6, what: apple/int-9313, stale: true}
+  - {kind: restart_daemon, daemon: dmn_A}
+  - {kind: submit, client: android, principal: example@mac, key: k-6, what: apple/int-9313}

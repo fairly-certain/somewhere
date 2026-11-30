@@ -1,0 +1,113 @@
+[
+  {
+    "at": "2026-11-03T15:04:05Z",
+    "capability": "machine.start.v1",
+    "decision": "dec_01M6GZ0NM81S1D9JQ8GS4GHR67",
+    "key": "wake-int-9313",
+    "kind": "accepted",
+    "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+    "payload_digest": "sha256:1177b9011d1765e950ada8c51af720da600b708bba5258bb5033216fb234e955",
+    "pinned": {
+      "bundle": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "configuration": 0,
+      "contract": 9,
+      "daemon_epoch": 1,
+      "policy": "sha256:f1957a11dda897d947e3abda980c0bab32ae42c42858e00538af523c4eb3c9ef",
+      "registry": 36,
+      "resource": 1,
+      "schema_in": "sha256:d4d00768108a27fd25b515a61e6991e77d24fb43d13777d4de32a586d764f498",
+      "schema_out": "sha256:853306dd5805a705b24384a064704740daec9a674012f791111a3ad3df515355"
+    },
+    "principal": "example@mac",
+    "seq": 28
+  },
+  {
+    "arguments": {
+      "machine": "apple/int-9313"
+    },
+    "at": "2026-11-03T15:04:05Z",
+    "effect": "reconcilable_write",
+    "kind": "intent",
+    "leases": [
+      "ls_01M6GZ0NM81S1D9JQ8GS4GHR69"
+    ],
+    "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+    "seq": 29
+  },
+  {
+    "at": "2026-11-03T15:04:05Z",
+    "kind": "effect_begun",
+    "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+    "provider": "local",
+    "restart": 0,
+    "seq": 30,
+    "worker": "dmn_00000000000000000000000001/w3/local"
+  },
+  {
+    "at": "2026-11-03T15:04:05Z",
+    "kind": "receipt",
+    "native": {
+      "action": "wake",
+      "changed": true,
+      "host": "mac",
+      "machine": "apple/int-9313",
+      "state": "running"
+    },
+    "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+    "provider": "apple",
+    "seq": 31
+  },
+  {
+    "artifacts": [],
+    "at": "2026-11-03T15:04:05Z",
+    "kind": "result",
+    "machine": {
+      "changed": true,
+      "row": {
+        "can_sleep": true,
+        "can_wake": false,
+        "external_id": "ctr-9313",
+        "fleet": {
+          "name": "int-9313",
+          "provider": "apple",
+          "state": "running",
+          "ticket": "INT-9313"
+        },
+        "host": "mac",
+        "machine": "apple/int-9313",
+        "observed": "running",
+        "platform": "linux-arm64",
+        "provider_instance": "local",
+        "resource": {
+          "generation": 0,
+          "id": "res_apple_int-9313"
+        }
+      },
+      "state": "running"
+    },
+    "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+    "seq": 32,
+    "state": "succeeded",
+    "summary": "int-9313 is running."
+  },
+  {
+    "at": "2026-11-03T15:04:05Z",
+    "kind": "published",
+    "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+    "seq": 33,
+    "views": [
+      "machines",
+      "operation"
+    ]
+  },
+  {
+    "at": "2026-11-03T15:04:05Z",
+    "kind": "settled",
+    "leases_released": [
+      "ls_01M6GZ0NM81S1D9JQ8GS4GHR69"
+    ],
+    "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+    "resource_generation": 2,
+    "seq": 34
+  }
+]

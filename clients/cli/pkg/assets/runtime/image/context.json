@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "files": [
+    "Containerfile",
+    "configure.sh",
+    "pack.sh",
+    "initialize.sh",
+    "grow.sh",
+    "sw-image-initialize.service",
+    "sw-grow-rootfs.service",
+    "build.py",
+    "context.json"
+  ]
+}

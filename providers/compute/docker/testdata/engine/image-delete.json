@@ -1,0 +1,23 @@
+{
+  "recorded_at": "2026-11-10T16:32:42Z",
+  "request": {
+    "headers": {},
+    "method": "DELETE",
+    "path": "/v1.56/images/sha256:9539ce386f7c05aef0306d829e266ac3e23b6f50de19f5303d3b74f0c96115a8"
+  },
+  "response": {
+    "body": [
+      {
+        "Untagged": "forge-docker-test-rec:capture-0123456789abcdef"
+      },
+      {
+        "Deleted": "sha256:9539ce386f7c05aef0306d829e266ac3e23b6f50de19f5303d3b74f0c96115a8"
+      }
+    ],
+    "headers": {
+      "Api-Version": "1.56",
+      "Content-Type": "application/json"
+    },
+    "status": 200
+  }
+}

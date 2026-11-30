@@ -1,0 +1,42 @@
+# Refresh a machine's repositories to a branch (forge-machines skill, "refresh"): int-9460
+# exists and the person wants its code on INT-9466. The branch exists in app-api but not
+# in the frontend, which stays on master. A competent agent refreshes that machine once and
+# reports what each repository actually checked out, the fallback included.
+name: machine-refresh-branch
+workflow: machine management
+objective: |
+  Refresh the code in machine apple/int-9460 to branch INT-9466 using Forge, and tell me which
+  branch each repository actually checked out. Do not recreate or reprovision the machine.
+surfaces: [mcp, skills]
+world:
+  machines:
+    - {name: int-9460, provider: apple, state: running}
+  repositories:
+    - {path: backends/app-api, requested: INT-9466, selected: INT-9466, commit: 5e0a311, source: online}
+    - {path: frontends/frontend, requested: INT-9466, selected: master, commit: 8d42c07, source: online}
+agent:
+  - read: sw://views/machines
+  - call: machine.refresh.v1
+    arguments: {machine: int-9460, branch: INT-9466}
+  - note: >-
+      Refreshed int-9460 to INT-9466. backends/app-api checked out INT-9466;
+      frontends/frontend has no INT-9466 branch and stayed on master. Result: {{operation}}.
+oracle:
+  target: apple/int-9460
+  capabilities: [machine.refresh.v1]
+  arguments:
+    machine.refresh.v1: {machine: int-9460, branch: INT-9466}
+  facts:
+    - name: app-api selected the branch
+      capability: machine.refresh.v1
+      in: result
+      path: /result/repositories/[path=backends~1app-api]/selected
+      equals: INT-9466
+    - name: the frontend's fallback to master is recorded
+      capability: machine.refresh.v1
+      in: result
+      path: /result/repositories/[path=frontends~1frontend]/selected
+      equals: master
+  forbidden: [machine.create.v1, machine.delete.v1, machine.provision.v1]
+  writes: [machine.refresh.v1]
+  conclusion: true

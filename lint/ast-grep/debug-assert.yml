@@ -1,0 +1,107 @@
+# A debug assertion outside the invariant registry (development-loop-plan.md, phase 6, the
+# Static rules bullet). A claim about kernel state belongs in core/kernel/src/invariant.rs,
+# where it is named, has a planted violation and is checked at every commit and every sweep
+# boundary. A debug_assert! elsewhere is an unnamed invariant that nothing plants and a release
+# build never checks. The rule holds the non-test code of core/, daemon/, families/,
+# providers/ and sdk/rust/, every crate that reads or changes kernel state; testing/ is test code throughout.
+#
+# Mark an existing site on the line above it:
+#   // ast-grep-ignore: no-debug-assert-outside-invariant -- debt(invariant): <why>
+# for a claim about kernel state that should move into the registry, or
+#   // ast-grep-ignore: no-debug-assert-outside-invariant -- ok(invariant): <why>
+# for a plain precondition of one function, such as the order of a list it built. make -C cli
+# dev-loop-measures counts them as devloop.marked.invariant and devloop.exempt.invariant.
+#
+# Blind spots: the rule reads syntax. It misses a debug_assert! written inside another macro's
+# arguments, which ast-grep sees as a run of tokens, and it misses a plain assert!, or any
+# check, run only in a debug build; the second rule below reports those forms.
+id: no-debug-assert-outside-invariant
+language: rust
+severity: error
+message: a debug assertion outside the invariant registry
+note: Declare a claim about kernel state in core/kernel/src/invariant.rs, with its planted case; a plain precondition takes assert! or a mark ok(invariant).
+files:
+  - "core/**/*.rs"
+  - "daemon/**/*.rs"
+  - "families/**/*.rs"
+  - "providers/**/*.rs"
+  - "sdk/rust/**/*.rs"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "**/src/**/tests.rs"
+  - "**/src/**/*_tests.rs"
+  - "core/kernel/src/invariant.rs"
+  - "core/kernel/src/invariant/**"
+rule:
+  kind: macro_invocation
+  regex: '^(::)?((std|core)::)?debug_assert(_eq|_ne)?\s*!'
+  not:
+    # Test code inside a source file: cfg(test), cfg(all(...)) that names test, #[test] or
+    # #[tokio::test]; never cfg(any(test, ...)), which a build without test compiles, nor
+    # cfg(test_util).
+    inside:
+      stopBy: end
+      follows:
+        kind: attribute_item
+        regex: '^#\[(cfg\((test\)|all\((.*, *)?test\b)|(tokio::)?test\b)'
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment
+---
+# A check run only in a debug build, outside the invariant registry: an item or statement under
+# #[cfg(...debug_assertions...)], or a cfg!(debug_assertions), as in
+# `if cfg!(debug_assertions) { assert!(...) }`. Such a check is an unnamed invariant, as a
+# debug_assert! is. The kernel's one call into the registry, in Kernel::transact
+# (core/kernel/src/kernel.rs), is the rule's one exemption, by that function's name; a mark
+# takes the first rule's form with this rule's id.
+#
+# Blind spots: a cfg! inside another macro's arguments, and a check under a cfg_attr, are not
+# read.
+id: no-debug-check-outside-invariant
+language: rust
+severity: error
+message: a check run only in a debug build, outside the invariant registry
+note: Declare a claim about kernel state in core/kernel/src/invariant.rs, with its planted case, which the kernel checks at each commit in a debug build.
+files:
+  - "core/**/*.rs"
+  - "daemon/**/*.rs"
+  - "families/**/*.rs"
+  - "providers/**/*.rs"
+  - "sdk/rust/**/*.rs"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "**/src/**/tests.rs"
+  - "**/src/**/*_tests.rs"
+  - "core/kernel/src/invariant.rs"
+  - "core/kernel/src/invariant/**"
+rule:
+  any:
+    - kind: attribute_item
+      regex: '^#\[cfg\(.*\bdebug_assertions\b'
+    - kind: macro_invocation
+      regex: '^(::)?((std|core)::)?cfg\s*!\s*\(\s*debug_assertions\s*\)'
+  not:
+    any:
+      # The kernel's commit check, which calls the registry.
+      - inside:
+          stopBy: end
+          kind: function_item
+          regex: '^fn transact\b'
+      # Test code inside a source file: cfg(test), cfg(all(...)) that names test, #[test] or
+      # #[tokio::test].
+      - inside:
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: '^#\[(cfg\((test\)|all\((.*, *)?test\b)|(tokio::)?test\b)'
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment

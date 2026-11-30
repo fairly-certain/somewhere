@@ -1,0 +1,72 @@
+{
+  "mode": "apply",
+  "plan_id": "project:requires-demo",
+  "steps": [
+    {
+      "after": [],
+      "arguments": {
+        "argv": [
+          "node",
+          "server.js"
+        ],
+        "cwd": "app",
+        "env": {
+          "NODE_ENV": "production"
+        },
+        "machine": "local/dev-1",
+        "port": 8080,
+        "ready_argv": [
+          "curl",
+          "-fsS",
+          "--max-time",
+          "5",
+          "http://127.0.0.1:8080/health"
+        ],
+        "slot": "api"
+      },
+      "capability": "machine.service.ensure.v1",
+      "cleanup": {
+        "arguments": {
+          "machine": "local/dev-1",
+          "slot": "api"
+        },
+        "capability": "machine.service.stop.v1",
+        "effect_class": "reconcilable_write"
+      },
+      "effect_class": "reconcilable_write",
+      "id": "svc-api-ensure"
+    },
+    {
+      "after": [
+        "svc-api-ensure"
+      ],
+      "arguments": {
+        "argv": [
+          "curl",
+          "-fsS",
+          "--max-time",
+          "5",
+          "http://127.0.0.1:8080/health"
+        ],
+        "machine": "local/dev-1",
+        "slot": "api",
+        "timeout_seconds": 15
+      },
+      "capability": "machine.service.ready.v1",
+      "effect_class": "repeatable_read",
+      "id": "svc-api-ready"
+    }
+  ],
+  "trust": {
+    "context": "default",
+    "destinations": [
+      "api.github.com"
+    ],
+    "digest": "sha256:2ab56b421fe165fbebf135a8bf2ea6c2a80ff0164222fcfce4f8eed37687826c",
+    "project_root": "/repo/requires-demo",
+    "providers": [
+      "docker"
+    ]
+  },
+  "version": "sw.plan.v1"
+}

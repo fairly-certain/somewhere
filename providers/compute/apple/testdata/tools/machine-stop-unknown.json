@@ -1,0 +1,12 @@
+{
+  "recorded": "2026-11-07 on the Mac, container 1.4.1, macOS 27.0.1",
+  "argv": [
+    "/usr/local/bin/container",
+    "machine",
+    "stop",
+    "nonexistent-x"
+  ],
+  "status": 1,
+  "stdout": "",
+  "stderr": "Stopping container machine [0s]\nStopping container machine [0s]\nError: failed to stop container machine (cause: \"notFound: \"container machine with ID nonexistent-x not found\"\")"
+}

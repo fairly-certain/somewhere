@@ -1,0 +1,16 @@
+{
+  "contract_version": 9,
+  "error": {
+    "actions": [
+      {
+        "kind": "operation",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "title": "Open the current request"
+      }
+    ],
+    "code": "attempt-superseded",
+    "hint": "Answer the newest request.",
+    "message": "attempt-2 is not the current attempt of op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+    "reason": "SW_INTENT_ATTEMPT_SUPERSEDED"
+  }
+}

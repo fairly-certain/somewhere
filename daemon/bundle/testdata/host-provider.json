@@ -1,0 +1,287 @@
+{
+  "_note": "Host protocol 2's provider frames, one exchange of each kind, as the daemon and a provider bundle's process write them on its pipes (provider-kinds-k2.md, \"The wire protocol\"). daemon/bundle/tests/fixture.rs decodes each frame's parameters and answer as forge-bundle's wire types. The frames are not contract types, so the fixture lives beside the crate.",
+  "frames": [
+    {
+      "from": "daemon",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "hello",
+        "params": {
+          "protocol": {
+            "min": 1,
+            "max": 2
+          }
+        }
+      }
+    },
+    {
+      "from": "process",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "protocol": 2,
+          "bundle": "sha256:6a1f0c3d9e2b4a5f6e7d8c9b0a1f2e3d4c5b6a7f8e9d0c1b2a3f4e5d6c7b8a9f",
+          "capabilities": [],
+          "provider": {
+            "kind": "docker",
+            "verbs": [
+              "inventory",
+              "allocate",
+              "start",
+              "stop",
+              "run",
+              "capture",
+              "restore",
+              "delete"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "from": "daemon",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "instance.configure",
+        "params": {
+          "instance": "local",
+          "configuration": {
+            "image": "busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
+          }
+        }
+      }
+    },
+    {
+      "from": "process",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {}
+      }
+    },
+    {
+      "from": "daemon",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "allocator.apply",
+        "params": {
+          "instance": "local",
+          "clock": {
+            "now": "2026-11-14T09:00:00Z",
+            "manual": false
+          },
+          "op": {
+            "attempt": {
+              "operation": "op_01M7CAZ0HT000000000000000B",
+              "restart": 0,
+              "fence": 1
+            },
+            "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "daemon": {
+              "id": "dmn_01M7CAZ0HT0000000000000001",
+              "earlier": []
+            },
+            "capability": "machine.create.v1",
+            "deadline": "2026-11-14T09:10:00Z"
+          },
+          "request": {
+            "create": {
+              "name": "int-9313",
+              "spec": {}
+            }
+          }
+        }
+      }
+    },
+    {
+      "from": "process",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "deps.http",
+        "params": {
+          "instance": "local",
+          "call": 3,
+          "request": {
+            "socket": "/var/run/docker.sock",
+            "method": "POST",
+            "path": "/v1.56/containers/create?name=forge-local-int-9313",
+            "headers": [],
+            "body": "e30=",
+            "timeout_ms": 600000,
+            "limit": 33554432,
+            "transfer": "in_memory"
+          }
+        }
+      }
+    },
+    {
+      "from": "daemon",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "result": {
+          "answered": {
+            "status": 201,
+            "headers": [
+              [
+                "Api-Version",
+                "1.56"
+              ]
+            ],
+            "body": "eyJJZCI6ImMwIn0="
+          }
+        }
+      }
+    },
+    {
+      "from": "process",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "error": {
+          "code": -32000,
+          "message": "create (create): outcome unknown",
+          "data": {
+            "code": "outcome_unknown",
+            "reason": "SW_OUTCOME_UNKNOWN",
+            "message": "container create: no answer from the Docker engine",
+            "action": "create"
+          }
+        }
+      }
+    },
+    {
+      "from": "daemon",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "lookup",
+        "params": {
+          "instance": "local",
+          "clock": {
+            "now": "2026-11-14T09:00:05Z",
+            "manual": false
+          },
+          "at": {
+            "attempt": {
+              "operation": "op_01M7CAZ0HT000000000000000B",
+              "restart": 0,
+              "fence": 1
+            },
+            "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "daemon": {
+              "id": "dmn_01M7CAZ0HT0000000000000001",
+              "earlier": []
+            },
+            "capability": "machine.create.v1"
+          },
+          "verb": "allocate",
+          "request": {
+            "create": {
+              "name": "int-9313",
+              "spec": {}
+            }
+          }
+        }
+      }
+    },
+    {
+      "from": "process",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "result": {
+          "kind": "absent",
+          "observation": {
+            "machine": "int-9313",
+            "listed": false
+          },
+          "proof": "containers listed at 2026-11-14T09:00:05Z",
+          "basis": "attempt_record"
+        }
+      }
+    },
+    {
+      "from": "daemon",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "executor.run",
+        "params": {
+          "instance": "local",
+          "clock": {
+            "now": "2026-11-14T09:01:00Z",
+            "manual": false
+          },
+          "op": {
+            "attempt": {
+              "operation": "op_01M7CAZ0HT000000000000000C",
+              "restart": 0,
+              "fence": 1
+            },
+            "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "daemon": {
+              "id": "dmn_01M7CAZ0HT0000000000000001",
+              "earlier": []
+            },
+            "capability": "build.run.v1",
+            "deadline": "2026-11-14T09:11:00Z"
+          },
+          "request": {
+            "machine": "int-9313",
+            "argv": [
+              "cat",
+              "/etc/hostname"
+            ],
+            "dir": "home",
+            "timeout": "PT30S"
+          },
+          "stdin": {
+            "inline": "eA=="
+          }
+        }
+      }
+    },
+    {
+      "from": "process",
+      "frame": {
+        "jsonrpc": "2.0",
+        "method": "run.output",
+        "params": {
+          "call": 5,
+          "seq": 0,
+          "out": "stdout",
+          "bytes": "aW50LTkzMTMK"
+        }
+      }
+    },
+    {
+      "from": "process",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "result": {
+          "ran": {
+            "exit": 0,
+            "truncated": false
+          }
+        }
+      }
+    },
+    {
+      "from": "daemon",
+      "frame": {
+        "jsonrpc": "2.0",
+        "method": "cancel",
+        "params": {
+          "call": 6
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,413 @@
+{
+  "arguments": {
+    "environment": "staging",
+    "namespace": "ns-20",
+    "operations": [
+      "op_01M6GZ0NM81S1D9JQ8GS4GHR63",
+      "op_01M6GZ0NM81S1D9JQ8GS4GHR65",
+      "op_01M6GZ0NM81S1D9JQ8GS4GHR67"
+    ],
+    "subject": "staging/ns-20"
+  },
+  "budget": {
+    "bytes": 16384,
+    "rows": 100
+  },
+  "contract_version": 9,
+  "contradictions": [
+    {
+      "cause": "unknown",
+      "detail": "The status service reports UNKNOWN, so the service is either not deployed or not answering its probe.",
+      "field": "services.admissions-service.version",
+      "values": {
+        "intended": "1.0.122-INT-9306-7",
+        "last_deployed": "1.0.122-INT-9306-7",
+        "running": null
+      }
+    },
+    {
+      "cause": "unknown",
+      "field": "services.mis.version",
+      "values": {
+        "intended": "2.2.11-INT-9313-4",
+        "last_deployed": "2.2.11-INT-9313-3",
+        "running": "2.2.11-INT-9313-2"
+      }
+    },
+    {
+      "cause": "unknown",
+      "field": "services.mis.commit",
+      "values": {
+        "intended": "aaaaaaaaaaaa4444",
+        "running": "aaaaaaaaaaaa2222"
+      }
+    }
+  ],
+  "coverage": [
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "envstatus",
+      "status": "checked"
+    },
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "jenkins/jenkins.test",
+      "status": "checked"
+    },
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "gitlab/gitlab.test",
+      "status": "checked"
+    }
+  ],
+  "cursor": "dmn_00000000000000000000000001:1:51",
+  "evidence": [
+    {
+      "content": "sha256:0fad77a13f6c9fb43c82818dd25d77df39e3229c8a05185b6410dcd7ae6f55fa",
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR63",
+      "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6G"
+    },
+    {
+      "content": "sha256:b0e3bcf277d3a870b510d4347f1778f7d01e8c6e2ad58147d0a1f2b20070a411",
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR65",
+      "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6J"
+    },
+    {
+      "content": "sha256:8abc9be72d543cb7bab7f47ef9b332d6adb2084ea58cafdc7a4107b4800e54a0",
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR67",
+      "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6M"
+    }
+  ],
+  "fold": "sha256:28ee481e7721d9712daf7524c4d7a5e7920c503dfbe0f332024614f1fd4822da",
+  "omissions": {
+    "rows": 0
+  },
+  "rows": [
+    {
+      "detail": "The newest version CI published for INT-9306, the branch the last deployment names, by pipeline 300.",
+      "evidence": {
+        "content": "sha256:8abc9be72d543cb7bab7f47ef9b332d6adb2084ea58cafdc7a4107b4800e54a0",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR67",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6M",
+        "selector": "/builds/0/version"
+      },
+      "field": "version",
+      "freshness": "current",
+      "meaning": "intended",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "service": "admissions-service",
+      "source": "gitlab/gitlab.test",
+      "value": "1.0.122-INT-9306-7"
+    },
+    {
+      "detail": "Build 1280 by example at 2026-11-03T13:00:00Z, succeeded.",
+      "evidence": {
+        "content": "sha256:b0e3bcf277d3a870b510d4347f1778f7d01e8c6e2ad58147d0a1f2b20070a411",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR65",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6J",
+        "selector": "/deployments/0/version"
+      },
+      "field": "version",
+      "freshness": "current",
+      "meaning": "last_deployed",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "service": "admissions-service",
+      "source": "jenkins/jenkins.test",
+      "value": "1.0.122-INT-9306-7"
+    },
+    {
+      "ambiguous": [
+        "not_deployed",
+        "not_answering"
+      ],
+      "detail": "Not reported: the service's status is UNKNOWN.",
+      "evidence": {
+        "content": "sha256:0fad77a13f6c9fb43c82818dd25d77df39e3229c8a05185b6410dcd7ae6f55fa",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR63",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6G",
+        "selector": "/services/0/version"
+      },
+      "field": "version",
+      "freshness": "current",
+      "meaning": "running",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "service": "admissions-service",
+      "source": "envstatus",
+      "value": null
+    },
+    {
+      "detail": "The newest version CI published for INT-9313, the branch the last deployment names, by pipeline 4003.",
+      "evidence": {
+        "content": "sha256:8abc9be72d543cb7bab7f47ef9b332d6adb2084ea58cafdc7a4107b4800e54a0",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR67",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6M",
+        "selector": "/builds/1/version"
+      },
+      "field": "version",
+      "freshness": "current",
+      "meaning": "intended",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "service": "mis",
+      "source": "gitlab/gitlab.test",
+      "value": "2.2.11-INT-9313-4"
+    },
+    {
+      "detail": "Build 1287 by example at 2026-11-03T14:50:00Z, succeeded.",
+      "evidence": {
+        "content": "sha256:b0e3bcf277d3a870b510d4347f1778f7d01e8c6e2ad58147d0a1f2b20070a411",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR65",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6J",
+        "selector": "/deployments/1/version"
+      },
+      "field": "version",
+      "freshness": "current",
+      "meaning": "last_deployed",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "service": "mis",
+      "source": "jenkins/jenkins.test",
+      "value": "2.2.11-INT-9313-3"
+    },
+    {
+      "evidence": {
+        "content": "sha256:0fad77a13f6c9fb43c82818dd25d77df39e3229c8a05185b6410dcd7ae6f55fa",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR63",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6G",
+        "selector": "/services/1/version"
+      },
+      "field": "version",
+      "freshness": "current",
+      "meaning": "running",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "service": "mis",
+      "source": "envstatus",
+      "value": "2.2.11-INT-9313-2"
+    },
+    {
+      "evidence": {
+        "content": "sha256:8abc9be72d543cb7bab7f47ef9b332d6adb2084ea58cafdc7a4107b4800e54a0",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR67",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6M",
+        "selector": "/builds/1/revision"
+      },
+      "field": "commit",
+      "freshness": "current",
+      "meaning": "intended",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "service": "mis",
+      "source": "gitlab/gitlab.test",
+      "value": "aaaaaaaaaaaa4444"
+    },
+    {
+      "evidence": {
+        "content": "sha256:0fad77a13f6c9fb43c82818dd25d77df39e3229c8a05185b6410dcd7ae6f55fa",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR63",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6G",
+        "selector": "/services/1/commit"
+      },
+      "field": "commit",
+      "freshness": "current",
+      "meaning": "running",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "service": "mis",
+      "source": "envstatus",
+      "value": "aaaaaaaaaaaa2222"
+    },
+    {
+      "ambiguous": [
+        "not_deployed",
+        "not_answering"
+      ],
+      "detail": "Not reported: the service's status is UNKNOWN.",
+      "evidence": {
+        "content": "sha256:0fad77a13f6c9fb43c82818dd25d77df39e3229c8a05185b6410dcd7ae6f55fa",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR63",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6G",
+        "selector": "/services/0/branch"
+      },
+      "field": "branch",
+      "freshness": "current",
+      "meaning": "running",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "service": "admissions-service",
+      "source": "envstatus",
+      "value": null
+    },
+    {
+      "ambiguous": [
+        "not_deployed",
+        "not_answering"
+      ],
+      "detail": "Not reported: the service's status is UNKNOWN.",
+      "evidence": {
+        "content": "sha256:0fad77a13f6c9fb43c82818dd25d77df39e3229c8a05185b6410dcd7ae6f55fa",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR63",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6G",
+        "selector": "/services/0/commit"
+      },
+      "field": "commit",
+      "freshness": "current",
+      "meaning": "running",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "service": "admissions-service",
+      "source": "envstatus",
+      "value": null
+    },
+    {
+      "ambiguous": [
+        "not_deployed",
+        "not_answering"
+      ],
+      "detail": "The service reported UNKNOWN: not deployed, or deployed and not answering its probe.",
+      "evidence": {
+        "content": "sha256:0fad77a13f6c9fb43c82818dd25d77df39e3229c8a05185b6410dcd7ae6f55fa",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR63",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6G",
+        "selector": "/services/0/status"
+      },
+      "field": "status",
+      "freshness": "current",
+      "meaning": "running",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "service": "admissions-service",
+      "source": "envstatus",
+      "value": null
+    },
+    {
+      "evidence": {
+        "content": "sha256:8abc9be72d543cb7bab7f47ef9b332d6adb2084ea58cafdc7a4107b4800e54a0",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR67",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6M",
+        "selector": "/builds/0/branch"
+      },
+      "field": "branch",
+      "freshness": "current",
+      "meaning": "intended",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "service": "admissions-service",
+      "source": "gitlab/gitlab.test",
+      "value": "INT-9306"
+    },
+    {
+      "evidence": {
+        "content": "sha256:8abc9be72d543cb7bab7f47ef9b332d6adb2084ea58cafdc7a4107b4800e54a0",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR67",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6M",
+        "selector": "/builds/0/revision"
+      },
+      "field": "commit",
+      "freshness": "current",
+      "meaning": "intended",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "service": "admissions-service",
+      "source": "gitlab/gitlab.test",
+      "value": "dddddddddddd7777"
+    },
+    {
+      "evidence": {
+        "content": "sha256:b0e3bcf277d3a870b510d4347f1778f7d01e8c6e2ad58147d0a1f2b20070a411",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR65",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6J",
+        "selector": "/deployments/0/state"
+      },
+      "field": "status",
+      "freshness": "current",
+      "meaning": "last_deployed",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "service": "admissions-service",
+      "source": "jenkins/jenkins.test",
+      "value": "succeeded"
+    },
+    {
+      "evidence": {
+        "content": "sha256:8abc9be72d543cb7bab7f47ef9b332d6adb2084ea58cafdc7a4107b4800e54a0",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR67",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6M",
+        "selector": "/builds/1/branch"
+      },
+      "field": "branch",
+      "freshness": "current",
+      "meaning": "intended",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "service": "mis",
+      "source": "gitlab/gitlab.test",
+      "value": "INT-9313"
+    },
+    {
+      "evidence": {
+        "content": "sha256:0fad77a13f6c9fb43c82818dd25d77df39e3229c8a05185b6410dcd7ae6f55fa",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR63",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6G",
+        "selector": "/services/1/branch"
+      },
+      "field": "branch",
+      "freshness": "current",
+      "meaning": "running",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "service": "mis",
+      "source": "envstatus",
+      "value": "INT-9313"
+    },
+    {
+      "evidence": {
+        "content": "sha256:b0e3bcf277d3a870b510d4347f1778f7d01e8c6e2ad58147d0a1f2b20070a411",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR65",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6J",
+        "selector": "/deployments/1/state"
+      },
+      "field": "status",
+      "freshness": "current",
+      "meaning": "last_deployed",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "service": "mis",
+      "source": "jenkins/jenkins.test",
+      "value": "succeeded"
+    },
+    {
+      "evidence": {
+        "content": "sha256:0fad77a13f6c9fb43c82818dd25d77df39e3229c8a05185b6410dcd7ae6f55fa",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR63",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6G",
+        "selector": "/services/1/status"
+      },
+      "field": "status",
+      "freshness": "current",
+      "meaning": "running",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "service": "mis",
+      "source": "envstatus",
+      "value": "UP"
+    }
+  ],
+  "scope": {
+    "principal": "example@mac"
+  },
+  "view": "namespace"
+}
+

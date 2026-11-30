@@ -1,0 +1,18 @@
+{
+  "name": "sw-kind-browser-unkernel",
+  "version": "0.1.0",
+  "description": "Experimental TypeScript Somewhere compute provider for browser-tab Wasm Linux spaces (unkernel).",
+  "type": "module",
+  "private": true,
+  "main": "src/index.ts",
+  "bin": {
+    "sw-kind-browser-unkernel": "src/index.ts"
+  },
+  "dependencies": {
+    "@somewhere/provider-sdk": "file:../../../sdk/ts/provider-sdk"
+  },
+  "scripts": {
+    "build": "bun build --compile --outfile target/release/sw-kind-browser-unkernel src/index.ts",
+    "test": "bun test"
+  }
+}

@@ -1,0 +1,27 @@
+id: shell-timeout
+valid:
+  - command -v timeout >/dev/null
+  - command -V timeout
+  - env go test -run timeout ./...
+  - nice make timeout
+  - echo timeout
+  - bounded 30 120 env -i "${run_env[@]}" opencode run
+  - go test -timeout 60s ./...
+  - timeout_seconds=900
+invalid:
+  - timeout 5 sleep 10
+  - gtimeout 5 sleep 10
+  - '"timeout" 5 sleep 10'
+  - \timeout 5 sleep 10
+  - FOO=1 timeout 5 foo
+  - env -i A=b timeout 5 foo
+  - env -i "${run_env[@]}" timeout --kill-after=30 900 opencode run
+  - sudo timeout 5 foo
+  - sudo -E timeout 5 foo
+  - nice timeout 5 foo
+  - command timeout 5 foo
+  - exec timeout 5 foo
+  - x=$(timeout 5 foo)
+  - |-
+    env -i "${run_env[@]}" \
+      timeout 5 foo

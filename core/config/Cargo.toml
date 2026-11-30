@@ -1,0 +1,23 @@
+[package]
+name = "sw-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Shared Forge configuration reader and validator for forge.yaml, its writer sidecar and configuration Generation, used by forged and the thin CLI without pulling in core or kernel."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sw-digest = { path = "../digest" }
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

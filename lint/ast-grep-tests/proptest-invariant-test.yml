@@ -1,0 +1,49 @@
+# ast-grep test applies no ast-grep-ignore suppression and no file globs: the marked sites
+# are proved by make ast-grep over the tree.
+id: proptest-names-an-invariant
+valid:
+  - |
+    proptest! {
+        #[test]
+        fn holds(steps in steps()) {
+            let w = run(steps);
+            prop_assert!(sw_kernel::invariant::check_all(&w.read()).is_empty());
+        }
+    }
+  - |
+    proptest::proptest! {
+        #[test]
+        fn step(e in entry()) { prop_assert!(check_step(&before, &e, &after).is_empty()); }
+    }
+  - |
+    proptest! {
+        #[test]
+        fn named(s in steps()) { prop_assert!(w.breaches().iter().all(|b| b.invariant != Invariant::AcceptedWorkHasOneOwner)); }
+    }
+  - |
+    proptest! {
+        #[test]
+        fn world(s in steps()) { prop_assert!(p.w.invariants().is_empty()); }
+    }
+  # Not a proptest!.
+  - |
+    fn f() { let mut runner = TestRunner::default(); prop_assert!(true); }
+invalid:
+  - |
+    proptest! {
+        #[test]
+        fn rows(v in any::<u8>()) { prop_assert_eq!(fold(v), v); }
+    }
+  - |
+    mod tests {
+        proptest::proptest! {
+            #[test]
+            fn tuple(r in 0u64..9) { proptest::prop_assert!(check(r).is_ok()); }
+        }
+    }
+  # A name that only looks like one.
+  - |
+    proptest! {
+        #[test]
+        fn lookalike(v in any::<u8>()) { prop_assert!(my_check_all_rows(v)); let invariants = 1; }
+    }

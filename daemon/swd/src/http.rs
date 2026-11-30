@@ -1,0 +1,532 @@
+//! The HTTP client for Unix sockets a provider receives through `Deps` (rust-r2.md,
+//! "forge-compute"): one HTTP/1 connection per request through `hyper`'s client connection on
+//! a `tokio::net::UnixStream`, under the request's timeout, with the answer's body read up to
+//! the request's limit and never cut. It reaches only the socket the request names, ignores
+//! every proxy setting and never falls back to TCP.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use http_body_util::{BodyExt, Full, Limited, StreamBody};
+use hyper::body::{Bytes, Frame, Incoming};
+use hyper_util::rt::TokioIo;
+use sw_compute::{
+    HttpRequest, HttpResponse, HttpStream, HttpUpgrade, ProcessError, Transfer, UnixHttp,
+};
+use sw_kernel::EffectFuture;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, ReadHalf, WriteHalf};
+use tokio::net::UnixStream;
+use tokio::sync::Mutex;
+
+/// The client. It holds no connection between requests.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnixClient;
+
+/// How much of an uploaded file one frame carries.
+const CHUNK: usize = 1 << 20;
+
+/// Streams an answer's body into a new file at `path`, synced before it answers: a large
+/// download never sits in memory. The file must not exist yet.
+async fn download(mut body: Incoming, path: &std::path::Path) -> std::io::Result<()> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "debt(files): a download's target file"
+    )]
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await?;
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(std::io::Error::other)?;
+        if let Some(data) = frame.data_ref() {
+            file.write_all(data).await?;
+        }
+    }
+    file.flush().await?;
+    file.sync_all().await
+}
+
+fn failed(request: &HttpRequest, message: impl std::fmt::Display) -> ProcessError {
+    ProcessError::Io {
+        program: request.socket.display().to_string(),
+        message: format!("{} {}: {message}", request.method, request.path),
+    }
+}
+
+async fn exchange(request: &HttpRequest) -> Result<HttpResponse, ProcessError> {
+    let stream = tokio::net::UnixStream::connect(&request.socket)
+        .await
+        .map_err(|e| failed(request, e))?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|e| failed(request, e))?;
+    let mut builder = hyper::Request::builder()
+        .method(request.method.as_str())
+        .uri(request.path.as_str())
+        .header(hyper::header::HOST, "localhost");
+    for (name, value) in &request.headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    if request.body.is_some() {
+        builder = builder.header(hyper::header::CONTENT_TYPE, "application/json");
+    }
+    let body = match &request.transfer {
+        // The request's body streams from the file, a chunk at a time.
+        Transfer::Upload(path) => {
+            let file = tokio::fs::File::open(path)
+                .await
+                .map_err(|e| failed(request, format!("{}: {e}", path.display())))?;
+            let size = file
+                .metadata()
+                .await
+                .map_err(|e| failed(request, format!("{}: {e}", path.display())))?
+                .len();
+            builder = builder
+                .header(hyper::header::CONTENT_TYPE, "application/octet-stream")
+                .header(hyper::header::CONTENT_LENGTH, size);
+            let chunks = futures_util::stream::unfold(file, |mut file| async move {
+                let mut chunk = vec![0u8; CHUNK];
+                match file.read(&mut chunk).await {
+                    Ok(0) => None,
+                    Ok(n) => {
+                        chunk.truncate(n);
+                        Some((Ok(Frame::data(Bytes::from(chunk))), file))
+                    }
+                    Err(e) => Some((Err(e), file)),
+                }
+            });
+            BodyExt::boxed(StreamBody::new(chunks))
+        }
+        Transfer::InMemory | Transfer::Download(_) => BodyExt::boxed(
+            Full::new(Bytes::from(request.body.clone().unwrap_or_default()))
+                .map_err(|never| match never {}),
+        ),
+    };
+    let outgoing = builder.body(body).map_err(|e| failed(request, e))?;
+    let round_trip = async {
+        let answered = sender.send_request(outgoing).await;
+        match answered {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                let headers = response
+                    .headers()
+                    .iter()
+                    .filter_map(|(n, v)| Some((n.as_str().to_owned(), v.to_str().ok()?.to_owned())))
+                    .collect();
+                if let Transfer::Download(path) = &request.transfer
+                    && response.status().is_success()
+                {
+                    let written = download(response.into_body(), path).await;
+                    return written
+                        .map(|()| HttpResponse {
+                            status,
+                            headers,
+                            body: Vec::new(),
+                        })
+                        .map_err(|e| failed(request, format!("{}: {e}", path.display())));
+                }
+                Limited::new(response.into_body(), request.limit)
+                    .collect()
+                    .await
+                    .map(|body| HttpResponse {
+                        status,
+                        headers,
+                        body: body.to_bytes().to_vec(),
+                    })
+                    .map_err(|e| failed(request, format!("the answer's body: {e}")))
+            }
+            Err(e) => Err(failed(request, e)),
+        }
+    };
+    tokio::pin!(round_trip);
+    // Drive the socket while the request is live. Dropping the request also drops the socket.
+    tokio::select! {
+        biased;
+        result = &mut round_trip => result,
+        _ = connection => round_trip.await,
+    }
+}
+
+const STREAM_READ_BUF_BYTES: usize = 16 << 10;
+
+type UpgradedIo = TokioIo<hyper::upgrade::Upgraded>;
+
+struct UpgradedUnixStream {
+    socket: String,
+    reader: Mutex<ReadHalf<UpgradedIo>>,
+    writer: Mutex<WriteHalf<UpgradedIo>>,
+}
+
+impl std::fmt::Debug for UpgradedUnixStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpgradedUnixStream")
+            .field("socket", &self.socket)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HttpStream for UpgradedUnixStream {
+    fn read(&self) -> EffectFuture<'_, Result<Vec<u8>, ProcessError>> {
+        Box::pin(async move {
+            let mut r = self.reader.lock().await;
+            let mut buf = vec![0u8; STREAM_READ_BUF_BYTES];
+            let n = r.read(&mut buf).await.map_err(|e| ProcessError::Io {
+                program: self.socket.clone(),
+                message: format!("upgraded stream read: {e}"),
+            })?;
+            buf.truncate(n);
+            Ok(buf)
+        })
+    }
+
+    fn write(&self, bytes: Vec<u8>) -> EffectFuture<'_, Result<(), ProcessError>> {
+        Box::pin(async move {
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            let mut w = self.writer.lock().await;
+            w.write_all(&bytes).await.map_err(|e| ProcessError::Io {
+                program: self.socket.clone(),
+                message: format!("upgraded stream write: {e}"),
+            })?;
+            w.flush().await.map_err(|e| ProcessError::Io {
+                program: self.socket.clone(),
+                message: format!("upgraded stream flush: {e}"),
+            })
+        })
+    }
+
+    fn close_write(&self) -> EffectFuture<'_, Result<(), ProcessError>> {
+        Box::pin(async move {
+            let mut w = self.writer.lock().await;
+            w.shutdown().await.map_err(|e| ProcessError::Io {
+                program: self.socket.clone(),
+                message: format!("upgraded stream shutdown: {e}"),
+            })
+        })
+    }
+}
+
+async fn exchange_upgrade(request: &HttpRequest) -> Result<HttpUpgrade, ProcessError> {
+    let stream = UnixStream::connect(&request.socket)
+        .await
+        .map_err(|e| failed(request, e))?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|e| failed(request, e))?;
+    let mut builder = hyper::Request::builder()
+        .method(request.method.as_str())
+        .uri(request.path.as_str())
+        .header(hyper::header::HOST, "localhost");
+    for (name, value) in &request.headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    if request.body.is_some() {
+        builder = builder.header(hyper::header::CONTENT_TYPE, "application/json");
+    }
+    let message = builder
+        .body(Full::new(Bytes::from(
+            request.body.clone().unwrap_or_default(),
+        )))
+        .map_err(|e| failed(request, e))?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "an HTTP connection's driver task"
+    )]
+    let _driver = tokio::spawn(connection.with_upgrades());
+    let response = sender
+        .send_request(message)
+        .await
+        .map_err(|e| failed(request, e))?;
+    let status = response.status().as_u16();
+    if status != 101 {
+        return Err(failed(
+            request,
+            format!("expected HTTP 101 for terminal upgrade, got {status}"),
+        ));
+    }
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.to_string(),
+                String::from_utf8_lossy(v.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    let upgraded = hyper::upgrade::on(response)
+        .await
+        .map_err(|e| failed(request, e))?;
+    let (read_half, write_half) = tokio::io::split(TokioIo::new(upgraded));
+    Ok(HttpUpgrade {
+        status,
+        headers,
+        stream: Arc::new(UpgradedUnixStream {
+            socket: request.socket.display().to_string(),
+            reader: Mutex::new(read_half),
+            writer: Mutex::new(write_half),
+        }),
+    })
+}
+
+impl UnixHttp for UnixClient {
+    fn request(
+        &self,
+        request: HttpRequest,
+    ) -> EffectFuture<'_, Result<HttpResponse, ProcessError>> {
+        Box::pin(async move {
+            let limit = Duration::try_from(request.timeout).unwrap_or(Duration::ZERO);
+            match tokio::time::timeout(limit, exchange(&request)).await {
+                Ok(answer) => answer,
+                Err(_) => Err(ProcessError::Timeout {
+                    program: request.socket.display().to_string(),
+                    timeout: request.timeout,
+                }),
+            }
+        })
+    }
+
+    fn upgrade(&self, request: HttpRequest) -> EffectFuture<'_, Result<HttpUpgrade, ProcessError>> {
+        Box::pin(async move {
+            let limit = Duration::try_from(request.timeout).unwrap_or(Duration::ZERO);
+            match tokio::time::timeout(limit, exchange_upgrade(&request)).await {
+                Ok(answer) => answer,
+                Err(_) => Err(ProcessError::Timeout {
+                    program: request.socket.display().to_string(),
+                    timeout: request.timeout,
+                }),
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read as _, Write as _};
+
+    use jiff::SignedDuration;
+
+    use super::*;
+
+    fn request(socket: std::path::PathBuf, timeout: SignedDuration) -> HttpRequest {
+        HttpRequest {
+            socket,
+            method: "POST".into(),
+            path: "/v1/machines/m/start".into(),
+            headers: vec![("X-Sw-Runtime-Protocol".into(), "1".into())],
+            body: Some(br#"{"request_id":"r"}"#.to_vec()),
+            timeout,
+            limit: 1024,
+            transfer: sw_compute::Transfer::InMemory,
+        }
+    }
+
+    /// Serves one connection on `socket` with `answer` after reading the request, and hands
+    /// back what it read.
+    fn serve_once(socket: &std::path::Path, answer: Vec<u8>) -> std::thread::JoinHandle<String> {
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut buffer = [0u8; 4096];
+            while !String::from_utf8_lossy(&seen).contains("request_id") {
+                let n = stream.read(&mut buffer).unwrap();
+                if n == 0 {
+                    break;
+                }
+                seen.extend_from_slice(&buffer[..n]);
+            }
+            stream.write_all(&answer).unwrap();
+            String::from_utf8_lossy(&seen).into_owned()
+        })
+    }
+
+    #[tokio::test]
+    async fn a_request_carries_its_headers_and_body_and_reads_the_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("runtime.sock");
+        let server = serve_once(
+            &socket,
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Sw-Runtime-Protocol: 1\r\nContent-Length: 11\r\n\r\n{\"ok\":true}".to_vec(),
+        );
+        let answer = UnixClient
+            .request(request(socket, SignedDuration::from_secs(5)))
+            .await
+            .unwrap();
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.body, br#"{"ok":true}"#);
+        assert_eq!(answer.header("x-sw-runtime-protocol"), Some("1"));
+        let seen = server.join().unwrap();
+        assert!(
+            seen.starts_with("POST /v1/machines/m/start HTTP/1.1"),
+            "{seen}"
+        );
+        assert!(
+            seen.to_ascii_lowercase()
+                .contains("x-sw-runtime-protocol: 1")
+        );
+        assert!(seen.contains(r#"{"request_id":"r"}"#));
+    }
+
+    #[tokio::test]
+    async fn a_silent_runtime_times_out_and_a_long_answer_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let silent = dir.path().join("silent.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&silent).unwrap();
+        let timed_out = UnixClient
+            .request(request(silent, SignedDuration::from_millis(100)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(timed_out, ProcessError::Timeout { .. }),
+            "{timed_out:?}"
+        );
+        let long = dir.path().join("long.sock");
+        let mut answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2048\r\n\r\n".to_vec();
+        answer.extend(std::iter::repeat_n(b'x', 2048));
+        let server = serve_once(&long, answer);
+        let refused = UnixClient
+            .request(request(long, SignedDuration::from_secs(1)))
+            .await;
+        assert!(refused.is_err(), "{refused:?}");
+        let _ = server.join();
+        let absent = UnixClient
+            .request(request(
+                dir.path().join("none.sock"),
+                SignedDuration::from_secs(1),
+            ))
+            .await
+            .unwrap_err();
+        assert!(matches!(absent, ProcessError::Io { .. }), "{absent:?}");
+    }
+
+    /// The capture seam's transfer (F148): a download streams a successful answer into a new
+    /// file past the request's in-memory limit, and an upload sends a file's bytes as the body.
+    #[tokio::test]
+    async fn a_download_streams_into_a_file_and_an_upload_sends_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let payload = vec![b'x'; 4096];
+        let mut answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            payload.len()
+        )
+        .into_bytes();
+        answer.extend_from_slice(&payload);
+        let server = serve_once(&socket, answer);
+        let into = dir.path().join("capture.tar");
+        let downloaded = UnixClient
+            .request(HttpRequest {
+                transfer: Transfer::Download(into.clone()),
+                ..request(socket.clone(), SignedDuration::from_secs(5))
+            })
+            .await
+            .unwrap();
+        assert_eq!(downloaded.status, 200);
+        assert!(downloaded.body.is_empty(), "the body went to the file");
+        assert_eq!(
+            std::fs::read(&into).unwrap(),
+            payload,
+            "past the 1024-byte limit"
+        );
+        let _ = server.join();
+
+        let upload = dir.path().join("upload.bin");
+        std::fs::write(&upload, br#"{"request_id":"from a file"}"#).unwrap();
+        let socket = dir.path().join("load.sock");
+        let server = serve_once(
+            &socket,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec(),
+        );
+        let uploaded = UnixClient
+            .request(HttpRequest {
+                body: None,
+                transfer: Transfer::Upload(upload),
+                ..request(socket, SignedDuration::from_secs(5))
+            })
+            .await
+            .unwrap();
+        assert_eq!(uploaded.body, b"{}");
+        let seen = server.join().unwrap();
+        assert!(seen.contains("from a file"), "{seen}");
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_switches_to_bidirectional_raw_stream_with_preread_and_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("pty.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            while !String::from_utf8_lossy(&req_buf).contains("{\"Detach\":false,\"Tty\":true}") {
+                let n = stream.read(&mut tmp).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\nprompt$ ",
+                )
+                .unwrap();
+            let mut in_buf = Vec::new();
+            loop {
+                let n = stream.read(&mut tmp).unwrap();
+                if n == 0 {
+                    break;
+                }
+                in_buf.extend_from_slice(&tmp[..n]);
+                if in_buf.ends_with(b"exit\n") {
+                    break;
+                }
+            }
+            stream.write_all(b"got:").unwrap();
+            stream.write_all(&in_buf).unwrap();
+            String::from_utf8_lossy(&req_buf).into_owned()
+        });
+
+        let up = UnixClient
+            .upgrade(HttpRequest {
+                socket,
+                method: "POST".into(),
+                path: "/v1.44/exec/e1/start".into(),
+                headers: vec![
+                    ("Connection".into(), "Upgrade".into()),
+                    ("Upgrade".into(), "tcp".into()),
+                ],
+                body: Some(br#"{"Detach":false,"Tty":true}"#.to_vec()),
+                timeout: SignedDuration::from_secs(5),
+                limit: 4096,
+                transfer: Transfer::InMemory,
+            })
+            .await
+            .unwrap();
+        assert_eq!(up.status, 101);
+        let first = up.stream.read().await.unwrap();
+        assert_eq!(first, b"prompt$ ");
+        up.stream
+            .write(b"export A=42\necho $A\nexit\n".to_vec())
+            .await
+            .unwrap();
+        up.stream.close_write().await.unwrap();
+        let mut rest = Vec::new();
+        loop {
+            let chunk = up.stream.read().await.unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            rest.extend_from_slice(&chunk);
+        }
+        assert_eq!(rest, b"got:export A=42\necho $A\nexit\n");
+        let seen_req = server.join().unwrap();
+        assert!(
+            seen_req.to_ascii_lowercase().contains("upgrade: tcp"),
+            "{seen_req}"
+        );
+    }
+}

@@ -1,0 +1,31 @@
+{
+  "recorded_at": "2026-11-10T21:58:29Z",
+  "request": {
+    "headers": {},
+    "method": "GET",
+    "path": "/v1.56/volumes?filters=%7B%22label%22%3A%5B%22dev.fairlycertain.somewhere.instance%3Drecording%22%2C%22dev.fairlycertain.somewhere.revoked%3Ddmn_01m7rec0rd1nga000000000000%22%5D%7D"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Api-Version": "1.56"
+    },
+    "body": {
+      "Volumes": [
+        {
+          "CreatedAt": "2026-11-10T22:58:29+01:00",
+          "Driver": "local",
+          "Labels": {
+            "dev.fairlycertain.somewhere.instance": "recording",
+            "dev.fairlycertain.somewhere.revoked": "dmn_01m7rec0rd1nga000000000000"
+          },
+          "Mountpoint": "/var/lib/docker/volumes/forge-docker-test-revoked.dmn_01m7rec0rd1nga000000000000/_data",
+          "Name": "forge-docker-test-revoked.dmn_01m7rec0rd1nga000000000000",
+          "Options": null,
+          "Scope": "local"
+        }
+      ],
+      "Warnings": null
+    }
+  }
+}

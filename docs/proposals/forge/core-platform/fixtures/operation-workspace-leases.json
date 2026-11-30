@@ -1,0 +1,335 @@
+{
+ "_note": "Scenario S4 on one workspace, ws:int-9299#app, the app checkout of a running machine. Agent B's test.run.v1 takes a compatible read Lease beside the writer and proceeds (test_result binds the commit, dirty inputs, environment and Generation it read, and says how stable they were). Agent A's workspace.edit.v1 holds the exclusive writer Lease (seq 25). Agent B's edit is accepted with no Lease, waiting on lease:<A's Lease>:released (28); A commits its step, moving the workspace to Generation 1 with the touched path and its shadow snapshot (34), and releases the Lease as it settles (37). The release wakes B (38), which takes its own Lease in an acquire entry (39) and commits Generation 2 (41). Recorded from cli/internal/core over the fake machine layer with a temporary git repository as the checkout.",
+ "journal": [
+  {
+   "seq": 24,
+   "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+   "kind": "accepted",
+   "at": "2026-11-03T15:04:05Z",
+   "decision": "dec_01M6GZ0NM81S1D9JQ8GS4GHR67",
+   "pinned": {
+    "registry": 30,
+    "bundle": "sha256:7cc58c8251931ee345e321532ff906b31562eb64968c3bea4c77809eb6b2de74",
+    "schema_in": "sha256:56ee364d0d5f590d83ba16495b4923b6acf2eb652a48155d01a9f5bc0a0647c8",
+    "schema_out": "sha256:3236cacd121197b2771d33bc8cc40e00e57f89f28c9b85515cfc311ad21425b5",
+    "configuration": 0,
+    "daemon_epoch": 1,
+    "contract": 9,
+    "policy": "sha256:abdd5ca5ec58debf9f5d916123dbc322d76731f7256a9f121d3503cd3c7ff7b5"
+   },
+   "principal": "example@mac",
+   "key": "agent-a-step-1",
+   "capability": "workspace.edit.v1",
+   "payload_digest": "sha256:e0a0d4e958bd03d42ea9f0e09e445ac5ae17d523287ece51a8e8a7f550a02a9a"
+  },
+  {
+   "seq": 25,
+   "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+   "kind": "intent",
+   "at": "2026-11-03T15:04:05Z",
+   "effect": "non_replayable",
+   "arguments": {
+    "command": [
+     "sh",
+     "-c",
+     "echo alpha2 > src/a.txt"
+    ],
+    "machine": "apple/int-9299",
+    "repository": "app",
+    "step": "rename alpha"
+   },
+   "leases": [
+    "ls_01M6GZ0NM81S1D9JQ8GS4GHR69"
+   ]
+  },
+  {
+   "seq": 33,
+   "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+   "kind": "effect_begun",
+   "at": "2026-11-03T15:04:05Z",
+   "provider": "local",
+   "worker": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9/w4",
+   "restart": 0
+  },
+  {
+   "seq": 34,
+   "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+   "kind": "admitted",
+   "at": "2026-11-03T15:04:05Z",
+   "intent": "step",
+   "key": "rename alpha",
+   "workspace": "ws:int-9299#app",
+   "generation": 1,
+   "touched": [
+    "src/a.txt"
+   ],
+   "touched_count": 1,
+   "snapshot": {
+    "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6F",
+    "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+    "content": "sha256:c9b31c099014ee40c87b0a14b1c19c554660fed6988731d74710aab3f987f5e0"
+   }
+  },
+  {
+   "seq": 35,
+   "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+   "kind": "result",
+   "at": "2026-11-03T15:04:05Z",
+   "state": "succeeded",
+   "machine": {
+    "workspace": "ws:int-9299#app",
+    "generation": 1,
+    "step": "rename alpha",
+    "touched": [
+     "src/a.txt"
+    ],
+    "snapshot": {
+     "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6F",
+     "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+     "content": "sha256:c9b31c099014ee40c87b0a14b1c19c554660fed6988731d74710aab3f987f5e0"
+    },
+    "exit_code": 0
+   },
+   "summary": "Step rename alpha touched 1 files in app; the workspace is at Generation 1.",
+   "artifacts": [
+    "ev_01M6GZ0NM81S1D9JQ8GS4GHR6F"
+   ]
+  },
+  {
+   "seq": 36,
+   "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+   "kind": "published",
+   "at": "2026-11-03T15:04:05Z",
+   "views": [
+    "operation"
+   ]
+  },
+  {
+   "seq": 37,
+   "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+   "kind": "settled",
+   "at": "2026-11-03T15:04:05Z",
+   "leases_released": [
+    "ls_01M6GZ0NM81S1D9JQ8GS4GHR69"
+   ]
+  },
+  {
+   "seq": 26,
+   "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR6B",
+   "kind": "accepted",
+   "at": "2026-11-03T15:04:05Z",
+   "decision": "dec_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+   "pinned": {
+    "registry": 30,
+    "bundle": "sha256:7cc58c8251931ee345e321532ff906b31562eb64968c3bea4c77809eb6b2de74",
+    "schema_in": "sha256:56ee364d0d5f590d83ba16495b4923b6acf2eb652a48155d01a9f5bc0a0647c8",
+    "schema_out": "sha256:3236cacd121197b2771d33bc8cc40e00e57f89f28c9b85515cfc311ad21425b5",
+    "configuration": 0,
+    "daemon_epoch": 1,
+    "contract": 9,
+    "policy": "sha256:abdd5ca5ec58debf9f5d916123dbc322d76731f7256a9f121d3503cd3c7ff7b5"
+   },
+   "principal": "example@mac",
+   "key": "agent-b-step-1",
+   "capability": "workspace.edit.v1",
+   "payload_digest": "sha256:065099847a19881060f8fcb3937a865cfd4c2aef8684a5d49e914638a1c5bb26"
+  },
+  {
+   "seq": 27,
+   "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR6B",
+   "kind": "intent",
+   "at": "2026-11-03T15:04:05Z",
+   "effect": "non_replayable",
+   "arguments": {
+    "command": [
+     "sh",
+     "-c",
+     "echo delta2 > src/d.txt"
+    ],
+    "machine": "apple/int-9299",
+    "repository": "app",
+    "step": "bump delta"
+   }
+  },
+  {
+   "seq": 28,
+   "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR6B",
+   "kind": "admitted",
+   "at": "2026-11-03T15:04:05Z",
+   "intent": "wait",
+   "subjects": [
+    {
+     "subject": "lease:ls_01M6GZ0NM81S1D9JQ8GS4GHR69:released",
+     "satisfied": false,
+     "purpose": "workspace ws:int-9299#app is held by op_01M6GZ0NM81S1D9JQ8GS4GHR68"
+    }
+   ],
+   "policy": "any"
+  },
+  {
+   "seq": 38,
+   "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR6B",
+   "kind": "admitted",
+   "at": "2026-11-03T15:04:05Z",
+   "intent": "event",
+   "subject": "lease:ls_01M6GZ0NM81S1D9JQ8GS4GHR69:released"
+  },
+  {
+   "seq": 39,
+   "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR6B",
+   "kind": "admitted",
+   "at": "2026-11-03T15:04:05Z",
+   "intent": "acquire",
+   "leases": [
+    "ls_01M6GZ0NM81S1D9JQ8GS4GHR6G"
+   ]
+  },
+  {
+   "seq": 40,
+   "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR6B",
+   "kind": "effect_begun",
+   "at": "2026-11-03T15:04:05Z",
+   "provider": "local",
+   "worker": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9/w4",
+   "restart": 0
+  },
+  {
+   "seq": 41,
+   "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR6B",
+   "kind": "admitted",
+   "at": "2026-11-03T15:04:05Z",
+   "intent": "step",
+   "key": "bump delta",
+   "workspace": "ws:int-9299#app",
+   "generation": 2,
+   "touched": [
+    "src/d.txt"
+   ],
+   "touched_count": 1,
+   "snapshot": {
+    "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6J",
+    "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR6B",
+    "content": "sha256:1dc9f46310f23786c6eb091d2ae5d35b8959d22e5a4cf99add3c39eedbb53422"
+   }
+  },
+  {
+   "seq": 42,
+   "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR6B",
+   "kind": "result",
+   "at": "2026-11-03T15:04:05Z",
+   "state": "succeeded",
+   "machine": {
+    "workspace": "ws:int-9299#app",
+    "generation": 2,
+    "step": "bump delta",
+    "touched": [
+     "src/d.txt"
+    ],
+    "snapshot": {
+     "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6J",
+     "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR6B",
+     "content": "sha256:1dc9f46310f23786c6eb091d2ae5d35b8959d22e5a4cf99add3c39eedbb53422"
+    },
+    "exit_code": 0
+   },
+   "summary": "Step bump delta touched 1 files in app; the workspace is at Generation 2.",
+   "artifacts": [
+    "ev_01M6GZ0NM81S1D9JQ8GS4GHR6J"
+   ]
+  },
+  {
+   "seq": 43,
+   "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR6B",
+   "kind": "published",
+   "at": "2026-11-03T15:04:05Z",
+   "views": [
+    "operation"
+   ]
+  },
+  {
+   "seq": 44,
+   "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR6B",
+   "kind": "settled",
+   "at": "2026-11-03T15:04:05Z",
+   "leases_released": [
+    "ls_01M6GZ0NM81S1D9JQ8GS4GHR6G"
+   ]
+  }
+ ],
+ "test_result": {
+  "workspace": "ws:int-9299#app",
+  "machine": "apple/int-9299",
+  "script": "test",
+  "exit_code": 0,
+  "passed": true,
+  "inputs": {
+   "workspace": "ws:int-9299#app",
+   "generation": 0,
+   "repositories": [
+    {
+     "repository": "app",
+     "revision": "4937729346e9c598c515d74e382664496d4a8d70",
+     "dirty": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+     "dirty_paths": 0,
+     "environment": "sha256:366a7570f23f86f9fa0a62f44717660c2635a77c33e22fe55117c191ae3dc254"
+    }
+   ],
+   "environment": "sha256:266b972ccde7a5f56a146d6bef8ead5363dd0f9fcf535d49eb6737c628e7ef9c",
+   "digest": "sha256:34af8f9a275eaf00b12a703754eeebe7971cf4c4ec536540050161ea7473a0c7",
+   "artifacts": []
+  },
+  "input_stability": "unchanged",
+  "isolation": "none",
+  "stability_reason": "No isolation: the inputs read the same when the run ended, which does not exclude a change that came and went.",
+  "leases": [
+   {
+    "id": "ls_01M6GZ0NM81S1D9JQ8GS4GHR66",
+    "resource": {
+     "kind": "workspace",
+     "id": "ws:int-9299#app",
+     "generation": 0
+    },
+    "mode": "compatible_read",
+    "fence": 1,
+    "state": "held"
+   }
+  ]
+ },
+ "step_result": {
+  "workspace": "ws:int-9299#app",
+  "generation": 2,
+  "step": "bump delta",
+  "touched": [
+   "src/d.txt"
+  ],
+  "snapshot": {
+   "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6J",
+   "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR6B",
+   "content": "sha256:1dc9f46310f23786c6eb091d2ae5d35b8959d22e5a4cf99add3c39eedbb53422"
+  },
+  "exit_code": 0
+ },
+ "lease_declarations": {
+  "workspace.edit.v1": [
+   {
+    "kind": "workspace",
+    "mode": "exclusive_write",
+    "names": "the workspace's one writer",
+    "waits": true
+   }
+  ],
+  "test.run.v1": [
+   {
+    "kind": "workspace",
+    "mode": "compatible_read",
+    "names": "the workspace, read beside its writer"
+   },
+   {
+    "kind": "resource",
+    "mode": "exclusive_write",
+    "names": "the machine's database slice",
+    "waits": true
+   }
+  ]
+ }
+}

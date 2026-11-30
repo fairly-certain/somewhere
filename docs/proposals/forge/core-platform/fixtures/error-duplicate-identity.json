@@ -1,0 +1,20 @@
+{
+  "contract_version": 9,
+  "error": {
+    "code": "duplicate-identity",
+    "reason": "SW_IDENTITY_DUPLICATE",
+    "message": "This machine presented the daemon ID of maybe, which is enrolled to another Tailscale identity.",
+    "hint": "The machine was probably cloned from an image that kept maybe's daemon ID. Its claim is quarantined and maybe keeps the ID. Enroll this machine with a new identity. Nothing ran.",
+    "actions": [
+      { "kind": "operation", "title": "Enroll with a new identity", "capability": "kernel.daemon.enroll.v1", "arguments": { "peer": "tailscale:nR7m4Tz9Hc21CNTRL", "identity": "new" } }
+    ],
+    "identity": {
+      "claimed": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+      "held_by": "tailscale:nK3v8Qp2Lw11CNTRL",
+      "presented": "tailscale:nR7m4Tz9Hc21CNTRL",
+      "quarantined": true,
+      "since": "2026-11-02T10:41:07.218Z"
+    }
+  },
+  "_note": "An enrollment Intent from a Boat sandbox booted from a cloned image of maybe. The image kept maybe's daemon ID, so the sandbox presents dmn_01JBQ6F1A3C5E7G9J173N5P7R9 under its own Tailscale node identity. Enrollment binds an ID to the authenticated Tailscale identity, derived from the connection, never from the request. The claim is quarantined, not merged: maybe keeps the ID, its epoch and its journal, and the sandbox gets nothing until it enrolls with a fresh random ID. Hostnames, IP addresses and display names are mutable attributes, so they are not evidence either way and do not appear here. The action submits an enrollment Intent that asks for a new identity; nothing is renamed or moved."
+}

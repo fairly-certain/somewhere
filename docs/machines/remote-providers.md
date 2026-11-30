@@ -1,0 +1,212 @@
+# Remote compute providers
+
+Somewhere runs machines across both local providers (`firecracker`, `apple`, `docker`) and remote compute providers (such as `boat` and `@somewhere/provider-sdk` plugins) through the same `swd` Views and Intents.
+
+## 1. Check providers, prices, quotas and benchmarks first
+
+Before creating any remote machine, inspect live economics, capacity caps, base snapshots and benchmark telemetry:
+
+```bash
+sw provider list
+```
+
+Each row shows:
+
+- **Instance, owner & kind** (`local*` is the primary local provider; enrolled peers appear with their `OWNER` daemon in fleet mode; named profiles such as `boat-small`, `boat-core`, `boat-full` bind a provider kind to a specific tier, TTL and base snapshot).
+- **Data locality** (`LOCALITY` reports `region`, `residency` such as `eu`/`us`, and legal `jurisdiction`, which `placement.plan.v1` enforces across local and federated peers).
+- **Billing model & tier rate** (`local_free` at `$0.000/h`, `included_pool`, or `payg`, plus the profile's hourly USD rate).
+- **Allowance & live quotas** (remaining included pool, wallet balance, running sandboxes, saved snapshots, daily starts).
+- **Base snapshot & observed benchmark** (`from <snapshot>` and the latest `sw provider bench` boot, exec RTT and HTTP/2 load timings when available).
+
+Prefer `local_free` over `included_pool` over `payg` unless the user asks for a remote or cloud machine. Pick the smallest profile that fits the workload (for example `4096 MiB` / `8192 MiB` for standard app checks; `16384 MiB` when running extra microservices).
+
+To plan placement with explicit memory, locality or cost requirements across local and federated providers (`sw mcp call` takes the JSON payload as a positional argument):
+
+```bash
+sw mcp call placement.plan.v1 '{"memory_mib":8192,"residency":"eu","providers":["boat-small","boat-core","daytona"]}'
+```
+
+## 2. Create, wait, and verify readiness
+
+Create a machine on a chosen provider instance through `swd` using `sw machine create --instance`, then wait for its HTTP endpoints with `sw machine wait`:
+
+```bash
+sw machine create app-check --instance boat-small
+sw machine wait boat-small/app-check --port 30000 --path / --path /api/health --timeout 120
+```
+
+Equivalently, call `machine.create.v1` directly (for example to supply `--key` or `dry_run`):
+
+```bash
+sw mcp call machine.create.v1 '{"instance":"boat-small","machine":"boat-small/app-check"}' --key create-app-check
+```
+
+Or deploy a declarative stack with a provider-agnostic blueprint:
+
+```bash
+SOMEWHERE_PROVIDER=boat-core SOMEWHERE_MACHINE=demo-app sw env up blueprints/starter-vite.env.ts
+```
+
+Remote profiles that boot from a sealed golden snapshot start their enabled systemd services automatically on boot (typically 15–45 seconds for core services, or 60–120 seconds for full microservice profiles). `sw machine wait` replaces ad-hoc shell polling loops across all compute providers.
+
+## 3. Open or inspect the machine URL
+
+Use `sw machine url` across any local or remote provider:
+
+```bash
+# Print the clean URL (strips preview tokens so credentials never leak into logs)
+sw machine url boat-small/app-check
+
+# Open directly in your desktop browser (mints a short-lived token when needed without printing it)
+sw machine url boat-small/app-check --open
+
+# Print a one-click tokenized preview URL locally (never paste the output into chat or git)
+sw machine url boat-small/app-check --token
+
+# Forward a remote guest port (HTTP + WebSockets) onto local loopback with auth handled in memory
+sw machine forward boat-small/app-check 30000 --listen-port 18080
+```
+
+Guest services reached through `sw machine forward` or remote preview URLs must bind `0.0.0.0:<port>` (not `127.0.0.1`); `sw machine wait` warns if a remote service only listens on loopback, and `sw machine forward` prints a bind hint if the edge returns HTTP 502/503.
+
+Every `sw` machine command (`sw machine inspect`, `sw machine url`, `sw machine forward`, `sw machine cp`, `sw machine stop`, `sw machine start`, `sw exec`, `sw fleet sleep`, `sw machine destroy`) accepts bare names (when unique), `kind/name` (such as `boat/app-check`), and `instance/name` (such as `boat-small/app-check`).
+
+## 4. Run commands, copy files, and verify services
+
+Run commands or local scripts inside the guest through `swd` (pass `--timeout <seconds>` for long builds; Boat streams commands beyond 540 seconds detached so builds past 600s never cut off; when launching a background daemon inside the guest, redirect stdio with `</dev/null >/tmp/app.log 2>&1 &` so `sw exec` returns immediately):
+
+```bash
+sw exec --timeout 90 boat-small/app-check -- curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:30000/
+sw exec boat-small/app-check --script ./setup.sh
+
+# Copy files in either direction with SHA-256 verification across any provider
+sw machine cp ./archive.tar.gz boat-small/app-check:/tmp/archive.tar.gz
+sw machine cp boat-small/app-check:/tmp/artifact.apk ./artifact.apk
+```
+
+For multi-service remote sandboxes, a single-port ingress proxy (for example port `30000`) routes frontend and API paths through remote edge HTTPS with HTTP/2 + gzip, avoiding multi-sandbox identity clashes and direct-port firewall blocks.
+
+## 5. Stop and delete temporary machines
+
+Always destroy temporary cloud sandboxes before handover so they stop consuming included pool hours or wallet budget. For a running machine with no uncommitted work, `sw machine destroy --yes` scans the guest, stops it cleanly if the provider requires a stopped state, and deletes it in one step:
+
+```bash
+sw machine destroy boat-small/app-check --yes
+```
+
+If a machine was already stopped (with `sw fleet sleep`), pass `--force` to confirm deletion without a live repository scan:
+
+```bash
+sw machine destroy boat-small/app-check --yes --force
+```
+
+`swd` refreshes the `providers` View automatically after create, stop, delete, and checkpoint operations; check `sw provider list` (or `--refresh` for an immediate synchronous poll) to confirm `0/... running`.
+
+## 6. Benchmark and seal reusable snapshots
+
+Run repeatable provider benchmarks (parallel boot, exec RTT, ingress waterfall, zero-leak teardown) with rolling 7-day regression checks:
+
+```bash
+sw provider bench boat --mode generic
+sw provider bench history boat
+```
+
+Before capturing a reusable golden snapshot on any remote VM, run your workload's guest seal helper so host-unique Tailscale state and temporary SSH keys are stripped, systemd services are stopped cleanly while staying enabled for fresh boots, and no git remote carries embedded credentials.
+
+## 7. Supported remote compute and network providers
+
+Somewhere ships eight `@somewhere/provider-sdk` compute bundles under `providers/compute/` plus two network/VPN gateway bundles under `providers/network/` (`vpn-boat`, `vpn-gcp`). To author a new provider kind, follow the [TypeScript provider SDK guide](../../sdk/ts/provider-sdk/GUIDE.md) or the [Rust `sw-sdk` guide](../../sdk/rust/GUIDE.md).
+
+| Provider | Bundle | Isolation | Stop / start persistence | Preview URL | Billing model | Reference rate |
+| --- | --- | --- | --- | --- | --- | --- |
+| Boat.dev | `providers/compute/boat` | MicroVM | Disk persists; RAM cleared | Edge HTTPS (`H2` + gzip, `_token`) | `included_pool` (`box_20`) / `payg` | `small` `$0.018/h`, `default` `$0.036/h`, `large` `$0.072/h` |
+| Google Compute Engine | `providers/compute/gcp` | KVM VM | Persistent boot disk retained | Tailscale / forwarded port | `payg` | Zone/machine-type dependent (e.g. `e2-standard-4`) |
+| exe.dev | `providers/compute/exe` | Persistent Linux VM | **RAM + disk hibernation** (`pause` / `resume`, `$0` paused CPU/RAM) | Shared HTTPS (`https://<vm>.exe.xyz`) | `included_pool` / `payg` | Plan-included persistent VMs |
+| Daytona | `providers/compute/daytona` | Container (`overlay`) | Disk persists; RAM cleared | Proxy HTTPS (`H2`, `X-Daytona-Preview-Token`) | `payg` (`$200` signup credit) | `small` (1 vCPU / 1 GiB) `$0.067/h`, `medium` (2 / 4) `$0.166/h` |
+| Vercel Sandbox | `providers/compute/vercel` | Firecracker microVM | Auto-snapshot disk on stop; RAM cleared | Edge HTTPS (`H2` + gzip, public route) | `payg` (active CPU + RAM) | `2vcpu-4gb` `$0.341/h` active (`$0.085/h` idle RAM) |
+| E2B | `providers/compute/e2b` | Firecracker microVM | **True RAM + disk hibernation** (`$0/h` paused) | Edge HTTPS (`e2b-traffic-access-token` or public) | `payg` (`$100` Hobby credit) | `base` (2 vCPU / 512 MiB) `$0.109/h` |
+| InstaBox | `providers/compute/instabox` | Linux VM | **RAM + disk pause** (`suspend` / `resume`; idle machines pause after 30 minutes) | Edge HTTPS (`Authorization: Bearer` port token, or public) | `included_pool` on Free (one machine in any state, 4 vCPU / 8 GiB, `$0`) / `payg` | `4vcpu-8gb` `$0.034/h` on paid plans |
+| Modal | `providers/compute/modal` | gVisor container | Snapshot-on-stop via bridge; RAM cleared | Encrypted tunnel (`*.w.modal.host`, `H1.1`) | `payg` (`$30/mo` Starter credit) | `small` (1 core / 1 GiB) `$0.166/h` |
+
+> **Code-Mode vs POSIX compute:** `Logfire` / `pydantic-monty` executes sandboxed Python with host callbacks (`~34ms` warm round-trip) rather than a POSIX shell, filesystem, or network stack. It belongs in Somewhere's quasi-codemode programme runtime rather than `providers/compute/`.
+
+### Building and installing a provider bundle
+
+Each bundle compiles to a standalone native binary and installs into `~/.config/somewhere/bundles/`:
+
+```bash
+# Example: build, test, and install Daytona (repeat for boat, gcp, exe, vercel, e2b, instabox, modal)
+(cd providers/compute/daytona && bun test && bun run build)
+sw provider install providers/compute/daytona
+```
+
+Store credentials in `~/.config/somewhere/secrets.env` (`0600`, never committed or printed):
+
+- **Google Compute Engine (`gcp`):** Authenticated via `sw-broker`'s `gcp_bearer` source (`sw gcloud login`); set `project` and `zone` in `~/.config/somewhere/config.toml`.
+- **exe.dev (`exe`):** `EXE_DEV_API_KEY` (injected by `sw-broker` on `https://exe.dev/exec`).
+- **Daytona:** `DAYTONA_API_KEY` (EU accounts route toolbox traffic through `https://proxy.app-eu.daytona.io/toolbox`; snapshot retirement requires the `delete:snapshots` API key scope).
+- **Vercel Sandbox:** `VERCEL_TOKEN` (set `team_id` and `project_id` in the instance config in `~/.config/somewhere/config.toml`; non-secret identifiers).
+- **E2B:** `E2B_API_KEY` (used by `sw-broker` for both `api.e2b.app` and `sandbox.e2b.app`; per-sandbox `envd` access tokens remain strictly in provider memory and are never written to receipts).
+- **InstaBox:** `INSTABOX_API_KEY` (an `ibk_` key, sent as `X-API-Key` by `sw-broker` to `https://api.instabox.sh`). Give the key `machines:write`, `machines:delete` and `images:write`. A Free workspace holds one machine in any state, so `allocate` refuses while one exists; delete it first. Free also allows 3 starts a minute, and a resume counts as a start. Private preview port tokens stay in provider memory.
+- **Modal:** Deploy the thin HTTPS REST bridge in `providers/compute/modal/bridge/app.py` once (`modal secret create sw-modal-bridge MODAL_BRIDGE_TOKEN=... && modal deploy providers/compute/modal/bridge/app.py`), then set `MODAL_BRIDGE_TOKEN` and `MODAL_BRIDGE_BASE` in `~/.config/somewhere/secrets.env` before building. The bridge scales to zero (`$0` idle cost) and lets `sw-broker` mediate all traffic with a single bearer secret while keeping `MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET` off the bundle process.
+
+### Example `config.toml` instance profiles
+
+```toml
+[instances.daytona]
+kind = "daytona"
+[instances.daytona.config]
+size = "small"
+region = "eu"
+auto_stop_minutes = 15
+expose_ports = [30000]
+max_memory_mib = 8192
+
+[instances.vercel]
+kind = "vercel"
+[instances.vercel.config]
+team_id = "team_..."
+project_id = "prj_..."
+runtime = "node24"
+vcpus = 2
+timeout_seconds = 300
+expose_ports = [30000]
+max_memory_mib = 8192
+
+[instances.e2b]
+kind = "e2b"
+[instances.e2b.config]
+template = "base"
+timeout_seconds = 300
+allow_public_traffic = false
+expose_ports = [30000]
+max_memory_mib = 8192
+
+[instances.instabox]
+kind = "instabox"
+[instances.instabox.config]
+# Free creates from agent-browser (default), android or omarchy only.
+expose_ports = [30000]
+max_machines = 1
+
+[instances.modal]
+kind = "modal"
+[instances.modal.config]
+size = "small"
+timeout_seconds = 300
+expose_ports = [30000]
+max_memory_mib = 16384
+```
+
+### Provider-agnostic benchmarking
+
+`sw provider bench` runs the generic Somewhere CLI benchmark suite against any configured instance and writes results to `~/.local/state/somewhere/benchmarks/<instance>.jsonl` (automatically surfaced by `sw provider list`):
+
+```bash
+sw provider bench daytona --mode generic
+sw provider bench vercel --mode generic
+sw provider bench e2b --mode generic
+sw provider bench instabox --mode generic
+sw provider bench modal --mode generic
+sw provider bench history daytona
+```

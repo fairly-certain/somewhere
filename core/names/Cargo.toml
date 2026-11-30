@@ -1,0 +1,15 @@
+[package]
+name = "sw-names"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The capability names of forged's built-in registry as constants, generated from forged --print-registry (development-loop-plan.md, phase 5): a family names another family's verb through them, since no family may depend on another."
+license.workspace = true
+publish.workspace = true
+
+# No dependencies, by design: any crate may take it, a family included, without a new edge
+# to anything else.
+[dependencies]
+
+[lints]
+workspace = true

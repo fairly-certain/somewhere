@@ -1,0 +1,33 @@
+// Read as poll_test.go by the polls' test. Each line that ends "// poll" is one poll.
+package p
+
+import (
+	"testing"
+	"testing/synctest"
+	clock "time"
+
+	w "github.com/fairly-certain/somewhere/clients/cli/internal/testutil/wait"
+)
+
+func TestPolls(t *testing.T) {
+	w.For(clock.Second, ready) // poll
+	w.ForEvery(clock.Second, clock.Millisecond, ready) // poll
+	w.Until(t, clock.Second, ready, "never") // poll
+	tick := clock.NewTicker(clock.Millisecond) // poll
+	defer tick.Stop()
+	for range clock.Tick(clock.Millisecond) { // poll
+		break
+	}
+	clock.Sleep(clock.Millisecond) // a test file's sleep is the time lint's, marked there
+	_ = clock.After(clock.Second)  // a deadline, not a poll
+	w.Advance(clock.Second)        // the fake clock
+	synctest.Test(t, func(t *testing.T) {
+		w.For(clock.Second, ready) // in the bubble: the fake clock
+		_ = clock.NewTicker(clock.Millisecond)
+	})
+	synctest.Run(func() { w.Until(t, clock.Second, ready, "never") })
+	_ = "w.For(clock.Second, ready)"
+	// w.For(clock.Second, ready)
+}
+
+func ready() bool { return true }

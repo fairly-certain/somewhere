@@ -1,0 +1,455 @@
+{
+  "_note": "Placement across two daemons (core-and-federation.md, \"Placement and composition\"; fixtures decision 41). maybe (dmn_01JBQ6F1A3C5E7G9J173N5P7R9) configures a fake provider instance, sandbox, with 16 GiB of placement capacity at a known price; its local instance states no capacity. The person on mac (dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9) reads the providers catalogue View, plans 12 GiB of amd64, persistent, VM-isolated compute, and applies the plan: mac carries placement.apply.v1 to maybe under a proxy, maybe pins the placement Generation 0 the plan read, takes the exclusive Lease on placement:sandbox, evaluates the requirements again and records the reservation at Generation 1. maybe's own apply of a plan it made at the same Generation is refused while the Lease is held, and again as stale-generation after the admission; a plan applied after its expiry is refused before acceptance. Generated from the Go two-core rig.",
+  "providers": {
+    "contract_version": 9,
+    "view": "providers",
+    "fold": "sha256:bf4007de886ffbb0e356581cd42714733694a76ba46d351bf90c15dd33f24a54",
+    "cursor": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9:1:54",
+    "budget": {
+      "rows": 100,
+      "bytes": 65536
+    },
+    "rows": [
+      {
+        "key": "local",
+        "source": "providers",
+        "current": {
+          "instance": "local",
+          "kind": "host-fake",
+          "primary": true,
+          "configuration": "sha256:d49b47ed789390eb3808a0ad97018803116132a3924de1210bfbcf49f98d193e",
+          "schema": "sha256:aba77efec60ffb3dd95d2432c6f398a8951b7a1d4167aca6cdd7ff1f0b4b6c99",
+          "capabilities": [
+            "inventory.observe.v1",
+            "machine.start.v1",
+            "machine.stop.v1",
+            "facts.observe.v1",
+            "diagnosis.learner.v1",
+            "build.plan.v1",
+            "build.records.observe.v1"
+          ],
+          "constraints": {
+            "architectures": [
+              "amd64",
+              "arm64"
+            ],
+            "isolation": "vm",
+            "persistence": "persistent",
+            "allocation": "allocate"
+          },
+          "health": "ok",
+          "resources": 1,
+          "capacity": {
+            "memory_mib": 0,
+            "known": false,
+            "reserved_mib": 0,
+            "generation": 0
+          },
+          "cost": null
+        },
+        "previous": null,
+        "changes": 0,
+        "runs": 2,
+        "observed_at": "2026-11-04T09:05:15Z",
+        "received_at": "2026-11-04T09:05:15Z",
+        "freshness": "current",
+        "owner": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+        "origin": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+        "last_seen": "2026-11-04T09:05:15Z",
+        "owner_freshness": "current",
+        "reachable": true
+      },
+      {
+        "key": "local",
+        "source": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9/providers",
+        "current": {
+          "instance": "local",
+          "kind": "host-fake",
+          "primary": true,
+          "configuration": "sha256:f4369219b598ff9912fec3922d2190d83a463089ef2570c1ac95c5c713a1482a",
+          "schema": "sha256:aba77efec60ffb3dd95d2432c6f398a8951b7a1d4167aca6cdd7ff1f0b4b6c99",
+          "capabilities": [
+            "inventory.observe.v1",
+            "machine.start.v1",
+            "machine.stop.v1",
+            "facts.observe.v1",
+            "diagnosis.learner.v1",
+            "build.plan.v1",
+            "build.records.observe.v1"
+          ],
+          "constraints": {
+            "architectures": [
+              "amd64",
+              "arm64"
+            ],
+            "isolation": "vm",
+            "persistence": "persistent",
+            "allocation": "allocate"
+          },
+          "health": "ok",
+          "resources": 1,
+          "capacity": {
+            "memory_mib": 0,
+            "known": false,
+            "reserved_mib": 0,
+            "generation": 0
+          },
+          "cost": null
+        },
+        "previous": null,
+        "changes": 0,
+        "runs": 2,
+        "observed_at": "2026-11-04T09:05:15Z",
+        "received_at": "2026-11-04T09:05:15Z",
+        "freshness": "current",
+        "owner": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+        "origin": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+        "last_seen": "2026-11-04T09:05:15Z",
+        "owner_freshness": "current",
+        "reachable": true
+      },
+      {
+        "key": "sandbox",
+        "source": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9/providers",
+        "current": {
+          "instance": "sandbox",
+          "kind": "fake",
+          "primary": false,
+          "configuration": "sha256:3ef429e98bb3a9996ad5385e95269ce4d90c4fbe36b05394ef16b28f67d1719b",
+          "schema": "sha256:3e85afb260958abe1b9b79ba4990bba543ba1f13307ddde77c57a1c16c22b344",
+          "capabilities": [
+            "inventory.observe.v1",
+            "machine.create.v1",
+            "machine.delete.v1",
+            "machine.start.v1",
+            "machine.stop.v1"
+          ],
+          "constraints": {
+            "architectures": [
+              "amd64"
+            ],
+            "isolation": "microvm",
+            "persistence": "persistent",
+            "max_memory_mib": 65536,
+            "allocation": "allocate"
+          },
+          "health": "ok",
+          "resources": 1,
+          "capacity": {
+            "memory_mib": 16384,
+            "known": true,
+            "reserved_mib": 0,
+            "generation": 0
+          },
+          "cost": {
+            "per_hour": 0.12,
+            "currency": "EUR"
+          }
+        },
+        "previous": null,
+        "changes": 0,
+        "runs": 2,
+        "observed_at": "2026-11-04T09:05:15Z",
+        "received_at": "2026-11-04T09:05:15Z",
+        "freshness": "current",
+        "owner": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+        "origin": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+        "last_seen": "2026-11-04T09:05:15Z",
+        "owner_freshness": "current",
+        "reachable": true
+      }
+    ],
+    "coverage": [
+      {
+        "source": "providers",
+        "status": "checked",
+        "freshness": "current",
+        "complete": true,
+        "observed_at": "2026-11-04T09:05:15Z",
+        "received_at": "2026-11-04T09:05:15Z"
+      },
+      {
+        "source": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9/providers",
+        "status": "checked",
+        "freshness": "current",
+        "complete": true,
+        "observed_at": "2026-11-04T09:05:15Z",
+        "received_at": "2026-11-04T09:05:15Z"
+      },
+      {
+        "source": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+        "status": "checked",
+        "freshness": "current",
+        "complete": true,
+        "observed_at": "2026-11-04T09:05:15Z"
+      }
+    ],
+    "contradictions": [],
+    "omissions": {
+      "rows": 0,
+      "continuation": null
+    }
+  },
+  "requirements": {
+    "architecture": "amd64",
+    "memory_mib": 12288,
+    "persistence": "persistent",
+    "isolation": "vm"
+  },
+  "plan": {
+    "contract_version": 9,
+    "requirements": {
+      "architecture": "amd64",
+      "memory_mib": 12288,
+      "persistence": "persistent",
+      "isolation": "vm"
+    },
+    "candidates": [
+      {
+        "owner": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+        "instance": "local",
+        "kind": "host-fake",
+        "accepted": false,
+        "reasons": [
+          {
+            "code": "capacity_unknown",
+            "detail": "its capacity is unknown, so no admission can be atomic; state placement.capacity_mib in providers.yaml"
+          }
+        ],
+        "cost": null,
+        "cost_known": false,
+        "available_mib": 0,
+        "generation": 0,
+        "configuration": "sha256:d49b47ed789390eb3808a0ad97018803116132a3924de1210bfbcf49f98d193e"
+      },
+      {
+        "owner": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+        "instance": "local",
+        "kind": "host-fake",
+        "accepted": false,
+        "reasons": [
+          {
+            "code": "capacity_unknown",
+            "detail": "its capacity is unknown, so no admission can be atomic; state placement.capacity_mib in providers.yaml"
+          }
+        ],
+        "cost": null,
+        "cost_known": false,
+        "available_mib": 0,
+        "generation": 0,
+        "configuration": "sha256:f4369219b598ff9912fec3922d2190d83a463089ef2570c1ac95c5c713a1482a"
+      },
+      {
+        "owner": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+        "instance": "sandbox",
+        "kind": "fake",
+        "accepted": true,
+        "reasons": [],
+        "cost": {
+          "per_hour": 0.12,
+          "currency": "EUR"
+        },
+        "cost_known": true,
+        "available_mib": 16384,
+        "generation": 0,
+        "configuration": "sha256:3ef429e98bb3a9996ad5385e95269ce4d90c4fbe36b05394ef16b28f67d1719b"
+      }
+    ],
+    "selected": {
+      "owner": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+      "instance": "sandbox"
+    },
+    "read": [
+      {
+        "owner": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+        "instance": "local",
+        "generation": 0,
+        "configuration": "sha256:d49b47ed789390eb3808a0ad97018803116132a3924de1210bfbcf49f98d193e"
+      },
+      {
+        "owner": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+        "instance": "local",
+        "generation": 0,
+        "configuration": "sha256:f4369219b598ff9912fec3922d2190d83a463089ef2570c1ac95c5c713a1482a"
+      },
+      {
+        "owner": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+        "instance": "sandbox",
+        "generation": 0,
+        "configuration": "sha256:3ef429e98bb3a9996ad5385e95269ce4d90c4fbe36b05394ef16b28f67d1719b"
+      }
+    ],
+    "read_at": "2026-11-04T09:05:15Z",
+    "expires": "2026-11-04T09:07:15Z",
+    "plan_digest": "sha256:8636bc84ad3ebdc3d3d43ac712f661286684b22c45979eafb58ab370dc9d03e9",
+    "apply": {
+      "owner": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+      "instance": "sandbox",
+      "memory_mib": 12288,
+      "requirements": {
+        "architecture": "amd64",
+        "memory_mib": 12288,
+        "persistence": "persistent",
+        "isolation": "vm"
+      },
+      "configuration": "sha256:3ef429e98bb3a9996ad5385e95269ce4d90c4fbe36b05394ef16b28f67d1719b",
+      "resource_generation": 0,
+      "plan_digest": "sha256:8636bc84ad3ebdc3d3d43ac712f661286684b22c45979eafb58ab370dc9d03e9",
+      "expires": "2026-11-04T09:07:15Z"
+    }
+  },
+  "apply": {
+    "contract_version": 9,
+    "key": "place-sandbox",
+    "capability": "placement.apply.v1",
+    "schema": "sha256:0a2867ac045ab559f04266ec143fde33892a4ef283340637fe44338b863e7a48",
+    "authority": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+    "principal": "example@mac",
+    "arguments": {
+      "owner": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+      "instance": "sandbox",
+      "memory_mib": 12288,
+      "requirements": {
+        "architecture": "amd64",
+        "memory_mib": 12288,
+        "persistence": "persistent",
+        "isolation": "vm"
+      },
+      "configuration": "sha256:3ef429e98bb3a9996ad5385e95269ce4d90c4fbe36b05394ef16b28f67d1719b",
+      "resource_generation": 0,
+      "plan_digest": "sha256:8636bc84ad3ebdc3d3d43ac712f661286684b22c45979eafb58ab370dc9d03e9",
+      "expires": "2026-11-04T09:07:15Z"
+    },
+    "payload_digest": "sha256:b61baef4d72f2ffbef7db2b3b32f0bf5ef5de47aa8151c1af4860753ad6326fc"
+  },
+  "admitted": {
+    "contract_version": 9,
+    "id": "op_01M6JWWB7R9GAED7X4G8SQ0EVR",
+    "authority": {
+      "daemon": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+      "epoch": 1
+    },
+    "intent": {
+      "principal": "example@mac",
+      "key": "place-sandbox"
+    },
+    "delegation": {
+      "kind": "proxy",
+      "for": "example@mac",
+      "ceiling": "proxy",
+      "expires": "2026-11-04T09:10:15Z",
+      "granted_by": "dec_01M6JWWB7R9GAED7X4G8SQ0EVN",
+      "audience": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+      "via": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+      "proxy": "op_01M6JWWB7R9GAED7X4G8SQ0EVP",
+      "scope": {
+        "action": "placement.apply.v1",
+        "key": "place-sandbox",
+        "payload_digest": "sha256:b61baef4d72f2ffbef7db2b3b32f0bf5ef5de47aa8151c1af4860753ad6326fc"
+      },
+      "login": "dev@github"
+    },
+    "capability": "placement.apply.v1",
+    "effect": "idempotent_write",
+    "arguments": {
+      "owner": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+      "instance": "sandbox",
+      "memory_mib": 12288,
+      "requirements": {
+        "architecture": "amd64",
+        "memory_mib": 12288,
+        "persistence": "persistent",
+        "isolation": "vm"
+      },
+      "configuration": "sha256:3ef429e98bb3a9996ad5385e95269ce4d90c4fbe36b05394ef16b28f67d1719b",
+      "resource_generation": 0,
+      "plan_digest": "sha256:8636bc84ad3ebdc3d3d43ac712f661286684b22c45979eafb58ab370dc9d03e9",
+      "expires": "2026-11-04T09:07:15Z"
+    },
+    "pinned": {
+      "registry": 31,
+      "bundle": "sha256:7cc58c8251931ee345e321532ff906b31562eb64968c3bea4c77809eb6b2de74",
+      "schema_in": "sha256:0a2867ac045ab559f04266ec143fde33892a4ef283340637fe44338b863e7a48",
+      "schema_out": "sha256:3e3e9816599ca9893121c1ab9ee02a39f3055dba4a84131f43f20ad17343b172",
+      "configuration": 0,
+      "resource": 0,
+      "daemon_epoch": 1,
+      "contract": 9,
+      "policy": "sha256:646d5323a2500d1fba6589c035c12bf7d130fd7ce939a748f9b1c0f62954d18e"
+    },
+    "state": "succeeded",
+    "cancel_requested": false,
+    "restarts": 0,
+    "restart_limit": 5,
+    "children": [],
+    "decisions": [
+      "dec_01M6JWWB7R9GAED7X4G8SQ0EVQ"
+    ],
+    "retention": "full",
+    "result": {
+      "machine": {
+        "placement": {
+          "operation": "op_01M6JWWB7R9GAED7X4G8SQ0EVR",
+          "memory_mib": 12288
+        },
+        "ledger": {
+          "instance": "sandbox",
+          "generation": 1,
+          "reserved_mib": 12288,
+          "placements": [
+            {
+              "operation": "op_01M6JWWB7R9GAED7X4G8SQ0EVR",
+              "memory_mib": 12288
+            }
+          ]
+        }
+      },
+      "summary": "Admitted 12288 MiB on sandbox; 12288 MiB reserved at placement Generation 1."
+    },
+    "accepted_at": "2026-11-04T09:05:15Z",
+    "cursor": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9:1:65"
+  },
+  "ledger": {
+    "instance": "sandbox",
+    "generation": 1,
+    "reserved_mib": 12288,
+    "placements": [
+      {
+        "operation": "op_01M6JWWB7R9GAED7X4G8SQ0EVR",
+        "memory_mib": 12288
+      }
+    ]
+  },
+  "refusals": {
+    "lease_held": {
+      "contract_version": 9,
+      "error": {
+        "code": "lease-held",
+        "reason": "SW_LEASE_HELD",
+        "message": "resource placement:sandbox is held by op_01M6JWWB7R9GAED7X4G8SQ0EVR"
+      }
+    },
+    "stale": {
+      "contract_version": 9,
+      "error": {
+        "code": "stale-generation",
+        "reason": "SW_PRECONDITION_GENERATION",
+        "message": "resource placement:sandbox changed from 0 to 1",
+        "generation": {
+          "subject": "resource",
+          "id": "placement:sandbox",
+          "expected": 0,
+          "current": 1
+        }
+      }
+    },
+    "expired": {
+      "contract_version": 9,
+      "error": {
+        "code": "failed",
+        "reason": "SW_INTENT_ARGUMENTS",
+        "message": "placement.apply.v1: the plan expired at 2026-11-04T09:07:15Z; plan again"
+      }
+    }
+  }
+}

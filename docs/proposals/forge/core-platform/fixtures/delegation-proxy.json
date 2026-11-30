@@ -1,0 +1,184 @@
+{
+ "_note": "A person on mac (dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9) wakes int-8899, which maybe (dmn_01JBQ6F1A3C5E7G9J173N5P7R9) owns. mac's daemon records the proxy in its own log as its own kernel.delegation.proxy.v1 Operation (issued), and presents the credential on maybe's POST /v1/peers/intents in the Forge-Proxy header with the Intent as maybe receives it: its authority is maybe. maybe resolves the connection to mac's enrolled Tailscale identity, admits the credential only from mac as its issuer, for itself, before it expires, records it as an Operation of the same capability, and admits the wake as example@mac under a delegation of kind proxy whose scope is its ceiling (admitted). The refusals are the same credential presented to far (dmn_01M6FYH37WM416B4G08RYAJBBG), a third daemon that is not its audience; presented to maybe by far, which did not issue it; and presented after its expiry. Recorded from cli/internal/core over the in-memory peer transport.",
+ "credential": {
+  "proxy": "op_01M6JWJQM01S1D9JQ8GS4GHR6B",
+  "issuer": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+  "epoch": 1,
+  "audience": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+  "principal": "example@mac",
+  "scope": {
+   "action": "machine.start.v1",
+   "key": "wake-8899",
+   "payload_digest": "sha256:adfa535a2f682d577731b9e4f6ac679e21153e97e1e372fad18be1a94a7333df"
+  },
+  "expires": "2026-11-04T09:05:00Z",
+  "granted_by": "dec_01M6JWJQM01S1D9JQ8GS4GHR6A"
+ },
+ "intent": {
+  "contract_version": 9,
+  "key": "wake-8899",
+  "capability": "machine.start.v1",
+  "schema": "sha256:d4d00768108a27fd25b515a61e6991e77d24fb43d13777d4de32a586d764f498",
+  "authority": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+  "principal": "example@mac",
+  "arguments": {
+   "machine": "apple/int-8899"
+  },
+  "payload_digest": "sha256:adfa535a2f682d577731b9e4f6ac679e21153e97e1e372fad18be1a94a7333df"
+ },
+ "issued": {
+  "contract_version": 9,
+  "id": "op_01M6JWJQM01S1D9JQ8GS4GHR6B",
+  "authority": {
+   "daemon": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+   "epoch": 1
+  },
+  "intent": {
+   "principal": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+   "key": "proxy-8b3bc81638830370fc66365905f9c63d"
+  },
+  "capability": "kernel.delegation.proxy.v1",
+  "effect": "idempotent_write",
+  "arguments": {
+   "issued": {
+    "audience": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+    "principal": "example@mac",
+    "scope": {
+     "action": "machine.start.v1",
+     "key": "wake-8899",
+     "payload_digest": "sha256:adfa535a2f682d577731b9e4f6ac679e21153e97e1e372fad18be1a94a7333df"
+    },
+    "expires": "2026-11-04T09:05:00Z"
+   }
+  },
+  "pinned": {
+   "registry": 26,
+   "bundle": "sha256:7cc58c8251931ee345e321532ff906b31562eb64968c3bea4c77809eb6b2de74",
+   "schema_in": "sha256:e05468bbba2fa3f5a134b402818b74ddc6557ab2eafe2d4e18b9ca86270e5449",
+   "schema_out": "sha256:8db224c515859c3dafd56b5e2c39b4029f1c3d0f3e0ba4b3b3aebd125defc3bc",
+   "configuration": 0,
+   "daemon_epoch": 1,
+   "contract": 9,
+   "policy": "sha256:94d84eb588b4dae8c047df0be0be59728127c629d5800e091ce137e61ae795d3"
+  },
+  "state": "accepted",
+  "cancel_requested": false,
+  "restarts": 0,
+  "restart_limit": 5,
+  "children": [],
+  "decisions": [
+   "dec_01M6JWJQM01S1D9JQ8GS4GHR6A"
+  ],
+  "retention": "full",
+  "accepted_at": "2026-11-04T09:00:00Z",
+  "cursor": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9:1:36"
+ },
+ "admitted": {
+  "contract_version": 9,
+  "id": "op_01M6JWJQM0HPXWXZG9EP8N1RDP",
+  "authority": {
+   "daemon": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+   "epoch": 1
+  },
+  "intent": {
+   "principal": "example@mac",
+   "key": "wake-8899"
+  },
+  "delegation": {
+   "kind": "proxy",
+   "for": "example@mac",
+   "ceiling": "proxy",
+   "expires": "2026-11-04T09:05:00Z",
+   "granted_by": "dec_01M6JWJQM0HPXWXZG9EP8N1RDK",
+   "audience": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+   "via": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+   "proxy": "op_01M6JWJQM01S1D9JQ8GS4GHR6B",
+   "scope": {
+    "action": "machine.start.v1",
+    "key": "wake-8899",
+    "payload_digest": "sha256:adfa535a2f682d577731b9e4f6ac679e21153e97e1e372fad18be1a94a7333df"
+   }
+  },
+  "capability": "machine.start.v1",
+  "effect": "reconcilable_write",
+  "arguments": {
+   "machine": "apple/int-8899"
+  },
+  "pinned": {
+   "registry": 26,
+   "bundle": "sha256:7cc58c8251931ee345e321532ff906b31562eb64968c3bea4c77809eb6b2de74",
+   "schema_in": "sha256:d4d00768108a27fd25b515a61e6991e77d24fb43d13777d4de32a586d764f498",
+   "schema_out": "sha256:853306dd5805a705b24384a064704740daec9a674012f791111a3ad3df515355",
+   "configuration": 0,
+   "resource": 1,
+   "daemon_epoch": 1,
+   "contract": 9,
+   "policy": "sha256:94d84eb588b4dae8c047df0be0be59728127c629d5800e091ce137e61ae795d3"
+  },
+  "state": "succeeded",
+  "cancel_requested": false,
+  "restarts": 0,
+  "restart_limit": 5,
+  "children": [],
+  "decisions": [
+   "dec_01M6JWJQM0HPXWXZG9EP8N1RDN"
+  ],
+  "retention": "full",
+  "result": {
+   "machine": {
+    "changed": true,
+    "state": "running",
+    "row": {
+     "host": "maybe",
+     "machine": "apple/int-8899",
+     "resource": {
+      "id": "res_apple_int-8899",
+      "generation": 0
+     },
+     "provider_instance": "local",
+     "external_id": "fc-8899",
+     "platform": "linux-amd64",
+     "observed": "running",
+     "fleet": {
+      "name": "int-8899",
+      "provider": "apple",
+      "state": "running",
+      "ticket": "INT-8899"
+     },
+     "can_wake": false,
+     "can_sleep": true
+    }
+   },
+   "summary": "int-8899 is running."
+  },
+  "accepted_at": "2026-11-04T09:00:00Z",
+  "cursor": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9:1:51"
+ },
+ "refusals": {
+  "audience": {
+   "contract_version": 9,
+   "error": {
+    "code": "decision-denied",
+    "reason": "SW_PROXY_AUDIENCE",
+    "message": "the proxy op_01M6JWJQM01S1D9JQ8GS4GHR6B is for dmn_01JBQ6F1A3C5E7G9J173N5P7R9, not dmn_01M6FYH37WM416B4G08RYAJBBG; a proxy is never re-presented to another daemon"
+   }
+  },
+  "issuer": {
+   "contract_version": 9,
+   "error": {
+    "code": "decision-denied",
+    "reason": "SW_PROXY_ISSUER",
+    "message": "the proxy op_01M6JWJQM01S1D9JQ8GS4GHR6B was issued by dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9 and presented by dmn_01M6FYH37WM416B4G08RYAJBBG; only its issuer presents it"
+   }
+  },
+  "expired": {
+   "contract_version": 9,
+   "error": {
+    "code": "delegation-expired",
+    "reason": "SW_PROXY_EXPIRED",
+    "message": "the proxy op_01M6JWJQM01S1D9JQ8GS4GHR6B for example@mac expired at 2026-11-04T09:05:00Z",
+    "hint": "The daemon that carried it issues a new one when the request is sent again with the same key."
+   }
+  }
+ }
+}

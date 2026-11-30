@@ -1,0 +1,4 @@
+# Private task packs: everything here but the README and this file stays local.
+*
+!.gitignore
+!README.md

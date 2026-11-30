@@ -1,0 +1,25 @@
+# GNU-only and BSD-only shell, for scripts that may run on Linux and a Mac
+# (development-loop-plan.md, phase 2). GNU sed takes -i with no suffix, and BSD sed, the
+# Mac's, then reads the next word as the suffix; BSD sed takes sed -i '' for no suffix, which
+# GNU sed reads as the script. Only sed -i.bak, a suffix attached, means the same to both.
+id: shell-sed-in-place
+language: bash
+severity: error
+message: "sed -i with no suffix is GNU-only and sed -i '' is BSD-only: each breaks on the other system"
+note: "Write sed -i.bak, the form both seds read the same way, and remove the .bak file after, or write to a temporary file and mv it into place."
+rule:
+  kind: command
+  # sed in the command position, after assignments and wrappers such as sudo or env, then an
+  # option cluster that ends in i with no suffix attached or with an empty one attached
+  # (-i, -Ei, -i'', -i""), followed by an argument or the end, or the long --in-place, which
+  # BSD sed does not have, with or without =suffix.
+  regex: |-
+    ^(?:[A-Za-z_][A-Za-z0-9_]*=\S*(?:\s|\\\n)+)*(?:(?:sudo|env|nice|nohup|exec|time|command)(?:(?:\s|\\\n)+(?:-\S*|[A-Za-z_][A-Za-z0-9_]*=\S*))*(?:\s|\\\n)+)*["'\\]?sed["']?(?:(?:\s|\\\n)+\S+)*?(?:\s|\\\n)+(?:-[A-Za-z]*i(?:''|"")?|--in-place\S*)(?:\s|$)
+# Scripts that run only on Linux.
+ignores:
+  # The guest provisioning bundle runs inside the Linux ticket VM.
+  - clients/cli/pkg/assets/provision/guest/**
+  # The VPN boat runs on the Linux gateway guest.
+  - runtime/internal/workvpn/boat-guest.sh
+  # The Linux runtime installer runs on the Linux host only.
+  - clients/cli/pkg/assets/host/install-runtime-linux.sh

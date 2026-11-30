@@ -1,0 +1,169 @@
+# The path-ownership map of the development loop (development-loop-plan.md, "Orchestration";
+# phase 4 item 5). The pre-commit hook's lane check refuses a commit from a lane's worktree
+# that stages a path another lane owns. Only the orchestrator or the owner changes this file.
+#
+# A pattern ending in / names a folder and everything under it; any other pattern names one
+# path. A path element may use * and ?, which never match a /. The most specific pattern wins:
+# the one with the most characters that are not * or ?. Every tracked path must have exactly one
+# owner, so two patterns of the same specificity with different owners for one path are an
+# error (the coverage test in lane_test.go walks git ls-files).
+#
+# The format is a strict subset of TOML that tools/internal/lane parses: [lanes.NAME], [shared]
+# and [orchestrator] tables, each with one paths array of strings, and # comments.
+
+[lanes.core]
+paths = [
+    "core/",
+    "daemon/",
+    "testing/",
+    # The wire contract the contract crates generate from, and its samples.
+    "contract/",
+    # The fuzz targets fuzz core/digest, core/kernel and daemon/transport.
+    "fuzz/",
+    # The TLA+ models (spec/), and the statechart review that wrote them.
+    "spec/",
+]
+
+[lanes.checks]
+paths = [
+    "tools/scripts/git-hooks/",
+    "tools/scripts/ast-grep.sh",
+    "tools/scripts/ast-grep_test.sh",
+    # The Rust test runner: the nextest version check, the script and its configuration (phase 3).
+    "tools/scripts/nextest.sh",
+    "tools/scripts/rust-test.sh",
+    ".config/",
+    # The Cargo configuration: the mold linker for Linux builds, and the dist builds' default
+    # linker (phase 3).
+    ".cargo/",
+    "tools/scripts/statecharts.sh",
+    "tools/scripts/fuzz.sh",
+    "tools/scripts/lib/",
+    "Makefile",
+    "tools/mk/",
+    ".golangci.yml",
+    "tools/lint/",
+    "tools/internal/checktier/",
+    "tools/internal/landqueue/",
+    "tools/internal/worktree/",
+    "tools/internal/lane/",
+    "tools/internal/register/",
+    "tools/internal/scorecard/",
+    # The judge's own code: the lane tool, the merge queue and the other check tools build from
+    # these packages too, so no builder lane may change them (closure_test.go in internal/lane
+    # holds every package the check tools build from to checks or the orchestrator).
+    "clients/cli/pkg/runner/",
+    "clients/cli/pkg/atomicfile/",
+    # The development-loop tools only.
+    "tools/cmd/sw-checks/",
+    "tools/cmd/sw-dev-loop/",
+    "tools/cmd/sw-land/",
+    "tools/cmd/sw-lane/",
+    "tools/cmd/sw-register/",
+    "tools/cmd/sw-scorecard/",
+    "tools/cmd/sw-worktree/",
+    # The capability-name generator (phase 5): it writes the shared files below from the registry.
+    "clients/cli/pkg/skills/names/",
+    "tools/testdata/scorecard/",
+    "lint/",
+    "sgconfig.yml",
+    "_typos.toml",
+    "deny.toml",
+    ".github/",
+    "docs/contributing/",
+]
+
+[lanes.families]
+paths = [
+    "families/",
+]
+
+[lanes.providers]
+paths = [
+    "providers/",
+    "sdk/rust/",
+    "sdk/ts/provider-sdk/",
+    # The guest agent and the guest image recipes run inside the machines providers make.
+    "guest/",
+]
+
+[lanes.interfaces]
+paths = [
+    "clients/",
+    "runtime/",
+    # Repo tools outside checks and scenarios (forge-eval, forge-testcloud, forge-testconn, boundary-drill).
+    "tools/",
+    "evals/",
+    "sdk/ts/alchemy/",
+    "blueprints/",
+]
+
+[lanes.scenarios]
+paths = [
+    "testing/scenario/",
+    "tools/internal/gates/",
+    "docs/proposals/forge/core-platform/fixtures/",
+]
+
+# Paths any lane may change. Each is edited by every lane in the normal course of its work.
+[shared]
+paths = [
+    # Every lane that adds or bumps a dependency changes the lock files and go.mod.
+    "Cargo.lock",
+    "bun.lock",
+    "clients/cli/go.mod",
+    "clients/cli/go.sum",
+    "runtime/go.mod",
+    "runtime/go.sum",
+    "tools/go.mod",
+    "tools/go.sum",
+    # The scorecard's ratchets: a lane adds its own lines and tightens limits; forge-lane check
+    # refuses a removed line or a loosened limit from any lane but the orchestrator.
+    "tools/testdata/scorecard/thresholds.json",
+    # The registers: one file for each finding and log entry, any lane adds one, and the
+    # generated indexes change with them.
+    "docs/proposals/forge/core-platform/findings/",
+    "docs/proposals/forge/core-platform/implementation-log/",
+    "docs/proposals/forge/core-platform/findings.md",
+    "docs/proposals/forge/core-platform/implementation-log.md",
+    # Generated from contract/openapi.yaml: the lane that changes the contract regenerates them.
+    "clients/cli/pkg/contract/*.gen.go",
+    # Generated from the capability registry: a family that changes a verb regenerates them.
+    "clients/cli/pkg/assets/skills/",
+    # The capability-name constants, generated from the same registry by make names: a
+    # family that adds or renames a verb regenerates them.
+    "core/names/src/generated.rs",
+    "clients/cli/pkg/capability/names.gen.go",
+    # Documentation travels with the change it describes, whatever lane makes it.
+    "docs/",
+]
+
+# Paths only the orchestrator or the owner changes.
+[orchestrator]
+paths = [
+    "boundary.toml",
+    "Cargo.toml",
+    "package.json",
+    # The workspace's toolchain, which rises with rust-version in Cargo.toml.
+    "rust-toolchain.toml",
+    "clippy.toml",
+    # The root ignore rules: git, ripgrep, typos and ast-grep read them, so a line here can
+    # hide files from the checks that walk the tree. A lane changes them with a grant.
+    ".gitignore",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "CONTRIBUTING.md",
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "SECURITY.md",
+    "TRADEMARKS.md",
+    "VERSION",
+    "docs/contributing/gates.md",
+    "tools/internal/lane/lanes.toml",
+    # The agents' harness: settings and the links to the generated skills.
+    ".claude/",
+    ".agents/",
+    ".somewhere/",
+    "skills",
+]

@@ -1,0 +1,472 @@
+package multivpn
+
+import (
+	"bufio"
+	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func generateWGKeyPair(t *testing.T) (privB64, pubB64 string) {
+	t.Helper()
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(priv.Bytes()),
+		base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes())
+}
+
+// startWireGuardPair spins up a REAL encrypted WireGuard server + client pair
+// completely in userspace over loopback UDP (zero root, zero host TUN device),
+// serving banner on TCP serverIP:8080 inside the tunnel.
+func startWireGuardPair(
+	t *testing.T,
+	profile ProfileConfig,
+	clientIP, serverIP string,
+	banner string,
+) (*WireGuardTunnel, func()) {
+	t.Helper()
+	clientPriv, clientPub := generateWGKeyPair(t)
+	serverPriv, serverPub := generateWGKeyPair(t)
+
+	serverConf := fmt.Sprintf(`[Interface]
+PrivateKey = %s
+Address = %s/24
+
+[Peer]
+PublicKey = %s
+AllowedIPs = %s/32
+`, serverPriv, serverIP, clientPub, clientIP)
+	sCfg, err := ParseWireGuardConfig(serverConf)
+	if err != nil {
+		t.Fatalf("parse server conf: %v", err)
+	}
+	serverProfile := ProfileConfig{ID: profile.ID + "-srv", Driver: DriverWireGuard}
+	serverTun, err := NewWireGuardTunnel(serverProfile, sCfg)
+	if err != nil {
+		t.Fatalf("start server wg: %v", err)
+	}
+	srvPort, err := serverTun.ListenPort()
+	if err != nil {
+		_ = serverTun.Close()
+		t.Fatalf("server listen port: %v", err)
+	}
+	srvAddr := netip.MustParseAddrPort(serverIP + ":8080")
+	ln, err := serverTun.Net().ListenTCPAddrPort(srvAddr)
+	if err != nil {
+		_ = serverTun.Close()
+		t.Fatalf("server netstack listen %s: %v", srvAddr, err)
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				_, _ = io.WriteString(conn, banner+"\n")
+			}(c)
+		}
+	}()
+
+	// Configure client without an endpoint first so it sends no handshake packet
+	// before serverTun knows clientTun's UDP port (tailscale/wireguard-go disables
+	// automatic endpoint roaming, so an early handshake would be dropped and stall
+	// for WireGuard's 5s RekeyTimeout).
+	clientConf := fmt.Sprintf(`[Interface]
+PrivateKey = %s
+Address = %s/24
+
+[Peer]
+PublicKey = %s
+AllowedIPs = %s/24
+`, clientPriv, clientIP, serverPub, serverIP)
+	cCfg, err := ParseWireGuardConfig(clientConf)
+	if err != nil {
+		_ = ln.Close()
+		_ = serverTun.Close()
+		t.Fatalf("parse client conf: %v", err)
+	}
+	clientTun, err := NewWireGuardTunnel(profile, cCfg)
+	if err != nil {
+		_ = ln.Close()
+		_ = serverTun.Close()
+		t.Fatalf("start client wg: %v", err)
+	}
+	clientPort, err := clientTun.ListenPort()
+	if err != nil {
+		_ = clientTun.Close()
+		_ = ln.Close()
+		_ = serverTun.Close()
+		t.Fatalf("client listen port: %v", err)
+	}
+	clientPubHex, err := decodeWGKey(clientPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverPubHex, err := decodeWGKey(serverPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := serverTun.dev.IpcSet(fmt.Sprintf("public_key=%s\nendpoint=127.0.0.1:%d\n", clientPubHex, clientPort)); err != nil {
+		_ = clientTun.Close()
+		_ = ln.Close()
+		_ = serverTun.Close()
+		t.Fatalf("set server peer endpoint: %v", err)
+	}
+	if err := clientTun.dev.IpcSet(fmt.Sprintf("public_key=%s\nendpoint=127.0.0.1:%d\n", serverPubHex, srvPort)); err != nil {
+		_ = clientTun.Close()
+		_ = ln.Close()
+		_ = serverTun.Close()
+		t.Fatalf("set client peer endpoint: %v", err)
+	}
+	cleanup := func() {
+		_ = clientTun.Close()
+		_ = ln.Close()
+		_ = serverTun.Close()
+	}
+	return clientTun, cleanup
+}
+
+// domainAwareTunnel wraps a WireGuardTunnel with static test DNS records so
+// domain-routed HTTP CONNECT and SOCKS5 tests resolve names inside the tunnel.
+type domainAwareTunnel struct {
+	*WireGuardTunnel
+	hosts map[string]string
+}
+
+func (d *domainAwareTunnel) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err == nil {
+		if ip, ok := d.hosts[strings.ToLower(host)]; ok {
+			address = net.JoinHostPort(ip, port)
+		}
+	}
+	return d.WireGuardTunnel.DialContext(ctx, network, address)
+}
+
+func readViaHTTPConnect(t *testing.T, ctx context.Context, proxyAddr, target string) string {
+	t.Helper()
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("dial http proxy %s: %v", proxyAddr, err)
+	}
+	defer func() { _ = conn.Close() }()
+	_, err = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
+	if err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read CONNECT status: %v", err)
+	}
+	if !strings.Contains(statusLine, "200") {
+		t.Fatalf("CONNECT %s failed: %q", target, statusLine)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read header: %v", err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	body, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read tunnel payload from %s: %v", target, err)
+	}
+	return strings.TrimSpace(body)
+}
+
+func readViaSOCKS5(t *testing.T, ctx context.Context, proxyAddr, target string) string {
+	t.Helper()
+	conn, err := dialViaSOCKS5(ctx, proxyAddr, target)
+	if err != nil {
+		t.Fatalf("socks5 dial %s: %v", target, err)
+	}
+	defer func() { _ = conn.Close() }()
+	body, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read socks5 payload from %s: %v", target, err)
+	}
+	return strings.TrimSpace(body)
+}
+
+func TestSimultaneousOverlappingWireGuardVPNsAndSwitching(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	// Both VPN A and VPN B use the EXACT SAME overlapping 10.99.0.0/24 subnet
+	// and identical peer address 10.99.0.1:8080!
+	profA := ProfileConfig{
+		ID:       "corp-a",
+		Driver:   DriverWireGuard,
+		Domains:  []string{"corp-a.internal"},
+		Routes:   []string{"10.99.0.0/24"},
+		Priority: 10,
+		Enabled:  true,
+	}
+	profB := ProfileConfig{
+		ID:       "corp-b",
+		Driver:   DriverWireGuard,
+		Domains:  []string{"corp-b.internal"},
+		Routes:   []string{"10.99.0.0/24"},
+		Priority: 20,
+		Enabled:  true,
+	}
+
+	wgA, stopA := startWireGuardPair(t, profA, "10.99.0.2", "10.99.0.1", "hello-from-corp-a")
+	defer stopA()
+	wgB, stopB := startWireGuardPair(t, profB, "10.99.0.2", "10.99.0.1", "hello-from-corp-b")
+	defer stopB()
+
+	mgr := NewManager()
+	if err := mgr.Add(profA); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Add(profB); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.AttachTunnel("corp-a", &domainAwareTunnel{
+		WireGuardTunnel: wgA,
+		hosts:           map[string]string{"api.corp-a.internal": "10.99.0.1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.AttachTunnel("corp-b", &domainAwareTunnel{
+		WireGuardTunnel: wgB,
+		hosts:           map[string]string{"api.corp-b.internal": "10.99.0.1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var lc net.ListenConfig
+	httpLn, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = ServeHTTPConnect(ctx, httpLn, mgr.DialContext) }()
+
+	socksLn, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = ServeSOCKS5(ctx, socksLn, mgr.DialContext) }()
+
+	// Dedicated per-VPN SOCKS5 listener pinned to corp-a (even for raw overlapping IP 10.99.0.1).
+	pinnedALn, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_ = ServeSOCKS5(ctx, pinnedALn, func(dctx context.Context, network, addr string) (net.Conn, error) {
+			return mgr.DialVia(dctx, "corp-a", network, addr)
+		})
+	}()
+
+	// 1. Simultaneous domain-routed traffic over unified HTTP CONNECT and SOCKS5 proxies.
+	if got := readViaHTTPConnect(t, ctx, httpLn.Addr().String(), "api.corp-a.internal:8080"); got != "hello-from-corp-a" {
+		t.Fatalf("http connect corp-a = %q", got)
+	}
+	if got := readViaHTTPConnect(t, ctx, httpLn.Addr().String(), "api.corp-b.internal:8080"); got != "hello-from-corp-b" {
+		t.Fatalf("http connect corp-b = %q", got)
+	}
+	if got := readViaSOCKS5(t, ctx, socksLn.Addr().String(), "api.corp-a.internal:8080"); got != "hello-from-corp-a" {
+		t.Fatalf("socks5 corp-a = %q", got)
+	}
+	if got := readViaSOCKS5(t, ctx, socksLn.Addr().String(), "api.corp-b.internal:8080"); got != "hello-from-corp-b" {
+		t.Fatalf("socks5 corp-b = %q", got)
+	}
+
+	// 2. Overlapping raw IP 10.99.0.1:8080 routes by priority (corp-b = 20) on unified router,
+	//    while the pinned listener reaches corp-a's 10.99.0.1:8080 simultaneously.
+	if got := readViaSOCKS5(t, ctx, socksLn.Addr().String(), "10.99.0.1:8080"); got != "hello-from-corp-b" {
+		t.Fatalf("unified overlapping IP = %q", got)
+	}
+	if got := readViaSOCKS5(t, ctx, pinnedALn.Addr().String(), "10.99.0.1:8080"); got != "hello-from-corp-a" {
+		t.Fatalf("pinned corp-a overlapping IP = %q", got)
+	}
+
+	// 3. Switch default VPN dynamically and turn corp-a off while corp-b stays live.
+	if err := mgr.SwitchDefault("corp-b"); err != nil {
+		t.Fatal(err)
+	}
+	if mgr.DefaultID() != "corp-b" {
+		t.Fatalf("default = %q", mgr.DefaultID())
+	}
+	if err := mgr.Down("corp-a"); err != nil {
+		t.Fatal(err)
+	}
+	stA, err := mgr.Status("corp-a")
+	if err != nil || stA.State != StateOff {
+		t.Fatalf("corp-a status = %+v err=%v", stA, err)
+	}
+	if got := readViaSOCKS5(t, ctx, socksLn.Addr().String(), "api.corp-b.internal:8080"); got != "hello-from-corp-b" {
+		t.Fatalf("corp-b after corp-a down = %q", got)
+	}
+}
+
+func TestControlSocketListsAndTogglesVPNs(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	mgr := NewManager()
+	if err := mgr.Add(ProfileConfig{ID: "work", Driver: DriverOpenVPN, Domains: []string{"corp.example.com"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Add(ProfileConfig{ID: "client-b", Driver: DriverWireGuard, Domains: []string{"client-b.internal"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	sock := filepath.Join(t.TempDir(), "multi.sock")
+	go func() { _ = ServeControl(ctx, sock, mgr) }()
+
+	client := &http.Client{
+		Timeout: 3 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(dctx, "unix", sock)
+			},
+		},
+	}
+
+	var resp *http.Response
+	var err error
+	for range 50 {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/v1/vpns", http.NoBody)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		resp, err = client.Do(req)
+		if err == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("control socket never came up")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	if err != nil {
+		t.Fatalf("GET /v1/vpns: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var listResp struct {
+		Default string         `json:"default"`
+		VPNs    []TunnelStatus `json:"vpns"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.VPNs) != 2 {
+		t.Fatalf("want 2 vpns, got %d", len(listResp.VPNs))
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/control",
+		strings.NewReader(`{"action":"switch-default","vpn":"client-b"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	swResp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = swResp.Body.Close() }()
+	if swResp.StatusCode != http.StatusOK || mgr.DefaultID() != "client-b" {
+		t.Fatalf("switch-default status=%d default=%q", swResp.StatusCode, mgr.DefaultID())
+	}
+}
+
+type stubTunnel struct {
+	id      string
+	driver  DriverKind
+	dialed  string
+	closed  bool
+	backend string
+}
+
+func (s *stubTunnel) Status() TunnelStatus {
+	return TunnelStatus{ID: s.id, Driver: s.driver, State: StateConnected}
+}
+func (s *stubTunnel) LookupHost(_ context.Context, _ string) ([]string, error) {
+	return []string{"127.0.0.1"}, nil
+}
+func (s *stubTunnel) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	s.dialed = addr
+	var d net.Dialer
+	return d.DialContext(ctx, network, s.backend)
+}
+func (s *stubTunnel) Close() error {
+	s.closed = true
+	return nil
+}
+
+func TestRegisterDriverOverridesFactory(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr == nil {
+			_, _ = conn.Write([]byte("custom-driver-ok"))
+			_ = conn.Close()
+		}
+	}()
+
+	var created *stubTunnel
+	mgr := NewManager()
+	mgr.RegisterDriver(DriverOpenVPN, func(_ context.Context, profile ProfileConfig) (Tunnel, error) {
+		created = &stubTunnel{id: profile.ID, driver: profile.Driver, backend: ln.Addr().String()}
+		return created, nil
+	})
+	if err := mgr.Add(ProfileConfig{ID: "custom", Driver: DriverOpenVPN, Domains: []string{"custom.internal"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Up(ctx, "custom"); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := mgr.DialContext(ctx, "tcp", "svc.custom.internal:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(conn)
+	_ = conn.Close()
+	if err != nil || string(data) != "custom-driver-ok" {
+		t.Fatalf("got %q err=%v", string(data), err)
+	}
+	if created == nil || created.dialed != "svc.custom.internal:443" {
+		t.Fatalf("unexpected stub state: %+v", created)
+	}
+	if err := mgr.Down("custom"); err != nil {
+		t.Fatal(err)
+	}
+	if !created.closed {
+		t.Fatal("expected custom tunnel to close on Down")
+	}
+}

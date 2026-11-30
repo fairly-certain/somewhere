@@ -1,0 +1,44 @@
+[package]
+name = "sw-family-machines"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The machines family: the inventory and machines View, wake and sleep, the lifecycle, readiness, the idle sweep, and facts, diagnosis, builds and tests in a running guest, over any provider instance's consumer traits."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sw-compose = { path = "../../core/compose" }
+sw-compute = { path = "../../core/compute" }
+sw-conditions = { path = "../../core/conditions" }
+sw-digest = { path = "../../core/digest" }
+sw-kernel-types = { path = "../../core/kernel-types" }
+sw-names = { path = "../../core/names" }
+# A checkpoint export writes its files through forge_store::durable, so each sync and rename is
+# the store's own and the power-loss model hears of it (F156).
+sw-store = { path = "../../core/store" }
+# The verb standard (development-loop-plan.md, phase 5); its snapshot helpers serve the
+# golden proofs.
+sw-verb = { path = "../../core/verb" }
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# The SHA-256 of a checkpoint export's files and its manifest.
+sha2.workspace = true
+ssh-key.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+sw-core = { path = "../../core/driver" }
+# The tests' attempt identities, which only the faults feature builds.
+sw-kernel = { path = "../../core/kernel", features = ["faults"] }
+sw-kernel-types = { path = "../../core/kernel-types", features = ["faults"] }
+# The observer of the durable writes, which the export's test reads its syncs from.
+sw-store = { path = "../../core/store", features = ["faults"] }
+rusqlite.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "sync", "macros", "time"] }
+
+[lints]
+workspace = true

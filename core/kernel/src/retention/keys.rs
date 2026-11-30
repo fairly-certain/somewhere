@@ -1,0 +1,463 @@
+//! SQLite `intent_keys` index and on-demand journal/record readers (F202).
+
+use std::cell::OnceCell;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use jiff::Timestamp;
+use rusqlite::{Connection, OptionalExtension};
+use sw_digest::{Digest, Payload};
+use sw_store::{Full, Reader, Store, StoreError, Txn};
+
+use crate::cursor::{Cursor, Seq};
+use crate::entry::{Accepted, Body, Entry, EntryKind, IntentRecorded};
+use crate::error::{Code, KernelError, Refusal};
+use crate::id::{DaemonId, OperationId};
+use crate::intent::Scope;
+use crate::kernel::{Abort, Core};
+use crate::log::LogReader;
+use crate::operation::{Operation, fold};
+use crate::principal::IntentKey;
+use crate::reason;
+
+/// Additive auxiliary SQLite table indexing every admitted `(scope, key)` for O(log N)
+/// Stage 1 `Admit` deduplication and conflict detection after eviction.
+pub(crate) const INTENT_KEYS_TABLE: &str = "intent_keys";
+
+pub(crate) const INTENT_KEYS_DDL: &str = "CREATE TABLE IF NOT EXISTS intent_keys (
+    scope TEXT NOT NULL,
+    key TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    payload_digest TEXT NOT NULL,
+    expires_at TEXT,
+    PRIMARY KEY (scope, key)
+) STRICT;
+CREATE INDEX IF NOT EXISTS intent_keys_operation ON intent_keys (operation);";
+
+/// One row from the SQLite `intent_keys` index.
+#[derive(Debug, Clone)]
+pub(crate) struct StoredIntentKey {
+    pub(crate) operation: OperationId,
+    pub(crate) payload_digest: Digest<Payload>,
+    pub(crate) expires: Option<Timestamp>,
+}
+
+/// Encodes a [`Scope`] canonically for the SQLite `intent_keys.scope` column.
+pub(crate) fn encode_scope(scope: &Scope) -> String {
+    scope.storage_key()
+}
+
+/// Ensures the additive `intent_keys` table exists on `store`, backfilling any existing
+/// Operations from `entries` in one atomic `Txn<Full>`.
+pub(crate) fn ensure_intent_keys(store: &mut Store) -> Result<(), KernelError> {
+    store.ensure_auxiliary(INTENT_KEYS_TABLE, INTENT_KEYS_DDL, backfill_intent_keys)?;
+    Ok(())
+}
+
+/// Additive auxiliary SQLite index eliminating full table scans on `decisions(operation)`
+/// without altering `DECISIONS.ddl` or the record catalogue cut digest.
+pub(crate) const DECISIONS_INDEX_NAME: &str = "decisions_operation_idx";
+pub(crate) const DECISIONS_INDEX_DDL: &str =
+    "CREATE INDEX IF NOT EXISTS decisions_operation ON decisions (operation);";
+
+/// Ensures the runtime `decisions (operation)` index exists on `store`.
+pub(crate) fn ensure_decisions_index(store: &mut Store) -> Result<(), KernelError> {
+    store.ensure_auxiliary(DECISIONS_INDEX_NAME, DECISIONS_INDEX_DDL, |_| Ok(()))?;
+    Ok(())
+}
+
+/// Populates `intent_keys` from existing `accepted` + `intent` rows in `entries`.
+fn backfill_intent_keys(tx: &mut Txn<'_, Full>) -> Result<(), StoreError> {
+    let rows: Vec<(String, String, String)> = {
+        let mut statement = tx.prepare(
+            "SELECT operation, kind, body FROM entries WHERE kind IN ('accepted', 'intent') ORDER BY seq",
+        )?;
+        let mapped = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in mapped {
+            out.push(row?);
+        }
+        out
+    };
+    let mut accepted_by_op: BTreeMap<String, Accepted> = BTreeMap::new();
+    let mut insert = tx.prepare_cached(
+        "INSERT OR IGNORE INTO intent_keys (scope, key, operation, payload_digest, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for (op_str, kind, body) in rows {
+        if kind == EntryKind::Accepted.as_str() {
+            if let Ok(accepted) = serde_json::from_str::<Accepted>(&body) {
+                accepted_by_op.insert(op_str, accepted);
+            }
+        } else if kind == EntryKind::Intent.as_str()
+            && let Some(accepted) = accepted_by_op.remove(&op_str)
+            && let Ok(intent) = serde_json::from_str::<IntentRecorded>(&body)
+        {
+            let scope = crate::intent::accepted_scope(&accepted, intent.parent);
+            let expires = intent.expires.map(crate::entry::print_at);
+            insert.execute((
+                encode_scope(&scope),
+                accepted.key.as_str(),
+                &op_str,
+                accepted.payload_digest.to_string(),
+                expires,
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+/// Inserts `(scope, key, operation, payload_digest, expires_at)` into `intent_keys` for any
+/// newly formed `(Accepted, Intent)` pair in `appended` (matching an `Accepted` in `appended`
+/// or `pending`). Runs in the same `Txn<Full>` as `entries`.
+pub(crate) fn record_intent_keys(
+    tx: &mut Txn<'_, Full>,
+    pending: &[(Cursor, Entry)],
+    appended: &[(Cursor, Entry)],
+) -> Result<(), Abort> {
+    let mut insert = tx.prepare_cached(
+        "INSERT OR IGNORE INTO intent_keys (scope, key, operation, payload_digest, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for (_, entry) in appended {
+        let Body::Intent(intent) = &entry.body else {
+            continue;
+        };
+        let accepted = appended
+            .iter()
+            .chain(pending.iter())
+            .find_map(|(_, candidate)| {
+                if candidate.operation != entry.operation {
+                    return None;
+                }
+                match &candidate.body {
+                    Body::Accepted(a) => Some(a.as_ref()),
+                    Body::Intent(_)
+                    | Body::Admitted(_)
+                    | Body::EffectBegun(_)
+                    | Body::Receipt(_)
+                    | Body::Result(_)
+                    | Body::Published(_)
+                    | Body::Settled(_)
+                    | Body::Note(_)
+                    | Body::Resnapshot(_) => None,
+                }
+            });
+        let Some(accepted) = accepted else {
+            continue;
+        };
+        let scope = crate::intent::accepted_scope(accepted, intent.parent);
+        let expires = intent.expires.map(crate::entry::print_at);
+        insert.execute((
+            encode_scope(&scope),
+            accepted.key.as_str(),
+            entry.operation.to_string(),
+            accepted.payload_digest.to_string(),
+            expires,
+        ))?;
+    }
+    Ok(())
+}
+
+/// Looks up `(scope, key)` in the SQLite `intent_keys` table on `conn`.
+pub(crate) fn lookup_intent_key(
+    conn: &Connection,
+    scope: &Scope,
+    key: &IntentKey,
+) -> Result<Option<StoredIntentKey>, StoreError> {
+    let mut statement = conn.prepare_cached(
+        "SELECT operation, payload_digest, expires_at FROM intent_keys WHERE scope = ?1 AND key = ?2",
+    )?;
+    let row: Option<(String, String, Option<String>)> = statement
+        .query_row((encode_scope(scope), key.as_str()), |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()?;
+    let Some((op_raw, digest_raw, expires_raw)) = row else {
+        return Ok(None);
+    };
+    let Ok(operation) = op_raw.parse::<OperationId>() else {
+        return Ok(None);
+    };
+    let Ok(payload_digest) = digest_raw.parse::<Digest<Payload>>() else {
+        return Ok(None);
+    };
+    let expires = expires_raw.and_then(|s| s.parse::<Timestamp>().ok());
+    Ok(Some(StoredIntentKey {
+        operation,
+        payload_digest,
+        expires,
+    }))
+}
+
+pub(crate) fn lookup_intent_key_readonly(
+    store_path: &Path,
+    scope: &Scope,
+    key: &IntentKey,
+) -> Option<StoredIntentKey> {
+    let reader = Reader::inspect(store_path).ok()?;
+    lookup_intent_key(&reader, scope, key).ok().flatten()
+}
+
+pub(crate) fn operation_exists_conn(
+    conn: &Connection,
+    id: OperationId,
+) -> Result<bool, StoreError> {
+    let mut statement =
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM entries WHERE operation = ?1)")?;
+    let exists: bool = statement.query_row([id.to_string()], |row| row.get(0))?;
+    Ok(exists)
+}
+
+pub(crate) fn load_journal(
+    store_path: &Path,
+    daemon: DaemonId,
+    id: OperationId,
+) -> Option<Vec<Entry>> {
+    let reader = Reader::inspect(store_path).ok()?;
+    let log = LogReader::new(reader, daemon);
+    let logged = log.operation(id).ok()?;
+    if logged.is_empty() {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(logged.len());
+    for item in logged {
+        entries.push(item.entry.ok()?);
+    }
+    Some(entries)
+}
+
+pub(crate) fn load_journal_through(
+    store_path: &Path,
+    daemon: DaemonId,
+    id: OperationId,
+    max_seq: Seq,
+) -> Option<Vec<Entry>> {
+    let entries = load_journal(store_path, daemon, id)?;
+    let filtered: Vec<Entry> = entries.into_iter().filter(|e| e.seq <= max_seq).collect();
+    (!filtered.is_empty()).then_some(filtered)
+}
+
+/// Reads all recorded [`crate::id::DecisionId`]s for `id` in `rowid` order from SQLite
+/// using the `decisions_operation` index (used only when re-hydrating an F202-evicted record).
+pub(crate) fn load_decisions_for(
+    store_path: &Path,
+    id: OperationId,
+) -> Option<Vec<crate::id::DecisionId>> {
+    let reader = Reader::inspect(store_path).ok()?;
+    let mut statement = reader
+        .prepare("SELECT id FROM decisions WHERE operation = ?1 ORDER BY rowid")
+        .ok()?;
+    let rows = statement
+        .query_map([id.to_string()], |row| row.get::<_, String>(0))
+        .ok()?;
+    let mut out = Vec::new();
+    for row in rows {
+        let text = row.ok()?;
+        if let Ok(dec_id) = text.parse() {
+            out.push(dec_id);
+        }
+    }
+    Some(out)
+}
+
+pub(crate) fn load_operation(
+    store_path: &Path,
+    daemon: DaemonId,
+    id: OperationId,
+) -> Option<Operation> {
+    let entries = load_journal(store_path, daemon, id)?;
+    fold(&entries).ok()
+}
+
+pub(crate) fn load_operation_conn(conn: &Connection, id: OperationId) -> Option<Operation> {
+    let entries = LogReader::operation_entries_conn(conn, id)?;
+    fold(&entries).ok()
+}
+
+/// Bounded number of journal entry rows read per durable `operations` View window.
+pub(crate) const DURABLE_ENTRY_WINDOW: usize = 1_024;
+
+/// Bounded journal window returned by [`entry_window_after_seq_conn`].
+pub(crate) struct EntryWindow {
+    pub(crate) entries: Vec<(Seq, OperationId)>,
+    pub(crate) raw_row_count: usize,
+    pub(crate) last_raw_seq: Option<Seq>,
+}
+
+/// Reads up to `limit` journal `(seq, operation)` pairs strictly after `after_seq` in ascending
+/// primary-key order (`SEARCH entries USING INTEGER PRIMARY KEY (rowid>?)`, zero full-table scan
+/// and zero temp B-tree sort). Also returns the raw SQLite row count and highest raw `seq`
+/// observed before `OperationId` parsing so an unparseable `operation` text never shortens
+/// `reached_tip` or `window_end`.
+pub(crate) fn entry_window_after_seq_conn(
+    conn: &Connection,
+    after_seq: Seq,
+    limit: usize,
+) -> Result<EntryWindow, StoreError> {
+    let after = i64::try_from(after_seq.get()).unwrap_or(i64::MAX);
+    let max_rows = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut statement = conn.prepare_cached(
+        "SELECT seq, operation
+         FROM entries
+         WHERE seq > ?1
+         ORDER BY seq ASC
+         LIMIT ?2",
+    )?;
+    let rows = statement.query_map((after, max_rows), |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut entries = Vec::new();
+    let mut raw_row_count = 0usize;
+    let mut last_raw_seq = None;
+    for row in rows {
+        let (seq_raw, op_raw) = row?;
+        raw_row_count += 1;
+        if let Ok(seq_u64) = u64::try_from(seq_raw) {
+            let seq = Seq::new(seq_u64);
+            last_raw_seq = Some(seq);
+            if let Ok(op_id) = op_raw.parse::<OperationId>() {
+                entries.push((seq, op_id));
+            }
+        }
+    }
+    Ok(EntryWindow {
+        entries,
+        raw_row_count,
+        last_raw_seq,
+    })
+}
+
+/// Reads the highest `seq` of `id` from `entries` using the covering `entries_operation` index
+/// (`SEARCH entries USING COVERING INDEX entries_operation (operation=?)`, 1 B-tree leaf, zero
+/// `body` read).
+pub(crate) fn operation_last_seq_conn(
+    conn: &Connection,
+    id: OperationId,
+) -> Result<Option<Seq>, StoreError> {
+    let mut statement = conn
+        .prepare_cached("SELECT seq FROM entries WHERE operation = ?1 ORDER BY seq DESC LIMIT 1")?;
+    let seq_raw: Option<i64> = statement
+        .query_row([id.to_string()], |row| row.get(0))
+        .optional()?;
+    Ok(seq_raw.and_then(|s| u64::try_from(s).ok()).map(Seq::new))
+}
+
+/// Checks Stage 1 `Admit` deduplication and conflict detection against in-memory `keys` first,
+/// falling back to the SQLite `intent_keys` index when the key was evicted.
+pub(crate) fn check_existing_intent(
+    core: &Core,
+    tx: &Txn<'_, Full>,
+    scope: &Scope,
+    key: &IntentKey,
+    digest: Digest<Payload>,
+    now: Timestamp,
+) -> Result<Option<OperationId>, Abort> {
+    let (existing, stored_digest, stored_expires) =
+        if let Some(existing) = core.keys.get(&(scope.clone(), key.clone())).copied() {
+            let Some(record) = core.records.get(&existing) else {
+                return Err(Abort::Refused(Box::new(Refusal::new(
+                    Code::StaleGeneration,
+                    reason::SW_ENTRY_UNKNOWN,
+                    format!("{existing} under key {key} cannot be read by this build"),
+                ))));
+            };
+            (existing, record.payload_digest, record.expires)
+        } else if let Some(stored) = lookup_intent_key(tx, scope, key)? {
+            if core.unreadable.contains_key(&stored.operation) {
+                return Err(Abort::Refused(Box::new(Refusal::new(
+                    Code::StaleGeneration,
+                    reason::SW_ENTRY_UNKNOWN,
+                    format!(
+                        "{} under key {key} cannot be read by this build",
+                        stored.operation
+                    ),
+                ))));
+            }
+            (stored.operation, stored.payload_digest, stored.expires)
+        } else {
+            return Ok(None);
+        };
+    if stored_digest != digest {
+        let mut refusal = Refusal::new(
+            Code::IntentConflict,
+            reason::SW_INTENT_PAYLOAD_MISMATCH,
+            format!("key {key} already names {existing} with another payload; nothing ran"),
+        );
+        refusal.hint = Some(format!("existing {stored_digest}, received {digest}"));
+        return Err(Abort::Refused(Box::new(refusal)));
+    }
+    if stored_expires.is_some_and(|at| at <= now) {
+        return Err(Abort::Refused(Box::new(Refusal::new(
+            Code::OutcomeUnknown,
+            reason::SW_INTENT_EXPIRED,
+            format!(
+                "the receipt of key {key} expired; query the Operation or reconcile, never resend"
+            ),
+        ))));
+    }
+    Ok(Some(existing))
+}
+
+/// Append-only per-borrow cache for `&self` SQLite fallbacks (`Kernel::operation`,
+/// `Kernel::journal`). Safe without `unsafe`, `Send + !Sync` (matching `Kernel`), and cleared
+/// on every committed transaction so transient reads never grow memory unboundedly.
+pub(crate) struct ReadCache<K, V> {
+    head: OnceCell<Box<CacheNode<K, V>>>,
+}
+
+struct CacheNode<K, V> {
+    key: K,
+    value: V,
+    next: OnceCell<Box<CacheNode<K, V>>>,
+}
+
+impl<K, V> Default for ReadCache<K, V> {
+    fn default() -> Self {
+        Self {
+            head: OnceCell::new(),
+        }
+    }
+}
+
+impl<K, V> Drop for ReadCache<K, V> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl<K, V> ReadCache<K, V> {
+    pub(crate) fn clear(&mut self) {
+        let mut cursor = self.head.take();
+        while let Some(mut node) = cursor {
+            cursor = node.next.take();
+        }
+    }
+}
+
+impl<K: Eq, V> ReadCache<K, V> {
+    pub(crate) fn get_or_load(&self, key: K, load: impl FnOnce() -> Option<V>) -> Option<&V> {
+        let mut slot = &self.head;
+        while let Some(node) = slot.get() {
+            if node.key == key {
+                return Some(&node.value);
+            }
+            slot = &node.next;
+        }
+        let value = load()?;
+        let node = slot.get_or_init(|| {
+            Box::new(CacheNode {
+                key,
+                value,
+                next: OnceCell::new(),
+            })
+        });
+        Some(&node.value)
+    }
+}

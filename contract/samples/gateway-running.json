@@ -1,0 +1,51 @@
+{
+  "contract_version": 9,
+  "health": {
+    "daemon": {
+      "commit": "032321de4c2a1b0f6e9d8c7b6a5f4e3d2c1b0a99",
+      "commit_time": "2026-10-30T23:02:00Z",
+      "modified": false,
+      "version": "dev"
+    },
+    "key_expiry": "2027-04-27T21:05:00Z",
+    "ok": true,
+    "problems": [],
+    "proxy": {
+      "failed": 1,
+      "proxied": 78,
+      "recent_failures": [
+        {
+          "host": "demo.app.staging-ns23.corp.example.com",
+          "port": 443,
+          "reason": "work DNS failed",
+          "time": "2026-10-30T12:01:18.307097696Z"
+        }
+      ],
+      "started": "2026-10-30T12:01:00.307097696Z"
+    },
+    "services": {
+      "sw-vpnd": "active",
+      "tailscaled": "active"
+    },
+    "tunnel": "up",
+    "vpn_dns": "ok"
+  },
+  "infrastructure": {
+    "disk": {
+      "id": "7022539709742980486",
+      "name": "forge-work-vpn-boot"
+    },
+    "machine_type": "e2-micro",
+    "project": "forge-work-vpn",
+    "provider": "gcp",
+    "provider_state": "RUNNING",
+    "state": "running",
+    "zone": "europe-west2-a"
+  },
+  "vpn": {
+    "contract_version": 9,
+    "desired_connected": true,
+    "state": "connected"
+  },
+  "vpn_reachable": true
+}

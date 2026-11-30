@@ -1,0 +1,59 @@
+# ast-grep test applies no ast-grep-ignore suppression and no file globs: the marked sites
+# and the path exemptions are proved by make ast-grep over the tree.
+id: no-debug-assert-outside-invariant
+valid:
+  - |
+    fn f(n: usize) { assert!(n > 0); assert_eq!(n, 1); }
+  - "#[cfg(test)] mod tests { fn f() { debug_assert!(true); } }"
+  - "#[test] fn t() { debug_assert_eq!(1, 1); }"
+  - "#[cfg(all(test, feature = \"fuzz\"))] fn f() { debug_assert_ne!(1, 2); }"
+  - "#[tokio::test] async fn t() { debug_assert!(true); }"
+  - |
+    fn f() { if cfg!(debug_assertions) { check(); } }
+  - |
+    fn f() { my_debug_assert!(x); }
+invalid:
+  - |
+    fn f(x: bool) { debug_assert!(x); }
+  - |
+    fn f(a: u8, b: u8) { debug_assert_eq!(a, b, "{a} {b}"); }
+  - |
+    fn f(a: u8, b: u8) { debug_assert_ne!(a, b); }
+  - |
+    fn f(x: bool) { std::debug_assert!(x); }
+  - |
+    fn f(x: bool) { core::debug_assert!(x); }
+  - "#[cfg(feature = \"fake\")] fn f(x: bool) { debug_assert!(x); }"
+  - "#[cfg(not(test))] fn f(x: bool) { debug_assert!(x); }"
+  # A build without test compiles these.
+  - "#[cfg(any(test, feature = \"x\"))] fn f(x: bool) { debug_assert!(x); }"
+  - "#[cfg(test_util)] fn f(x: bool) { debug_assert!(x); }"
+  - "#[cfg(test_util)] mod util { fn f(x: bool) { debug_assert!(x); } }"
+---
+id: no-debug-check-outside-invariant
+valid:
+  - |
+    fn transact() { #[cfg(debug_assertions)] let steps = Steps::new(); }
+  - |
+    impl Kernel { fn transact<T>(&mut self) { #[cfg(debug_assertions)] self.commit_checked(steps); } }
+  - "#[cfg(test)] mod tests { fn t() { if cfg!(debug_assertions) { assert!(x); } } }"
+  - "#[test] fn t() { if !cfg!(debug_assertions) { return; } }"
+  - |
+    fn f() { if cfg!(feature = "faults") { check(); } }
+  - |
+    #[cfg(feature = "x")] fn f() {}
+invalid:
+  - |
+    fn f(x: bool) { if cfg!(debug_assertions) { assert!(x); } }
+  - |
+    fn f(x: bool) { if !std::cfg!(debug_assertions) { return; } }
+  - |
+    #[cfg(debug_assertions)] fn check(x: bool) { assert!(x); }
+  - |
+    fn f(x: bool) { #[cfg(debug_assertions)] assert!(x); }
+  - |
+    #[cfg(all(debug_assertions, feature = "x"))] fn check() {}
+  - |
+    #[cfg(any(test, debug_assertions))] fn check() {}
+  - |
+    fn other_transact() { #[cfg(debug_assertions)] check(); }

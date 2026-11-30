@@ -1,0 +1,24 @@
+{
+  "daemon": {
+    "commit": "032321de4c2a1b0f6e9d8c7b6a5f4e3d2c1b0a99",
+    "commit_time": "2026-10-30T23:02:00Z",
+    "modified": false,
+    "version": "v0.42.0"
+  },
+  "key_expiry": "2027-04-27T21:05:00Z",
+  "ok": true,
+  "problems": [],
+  "proxy": {
+    "failed": 0,
+    "proxied": 78,
+    "recent_failures": [],
+    "started": "2026-10-30T12:01:00Z"
+  },
+  "services": {
+    "sw-vpnd": "active",
+    "tailscaled": "active"
+  },
+  "tunnel": "up",
+  "unapproved_routes": [],
+  "vpn_dns": "ok"
+}

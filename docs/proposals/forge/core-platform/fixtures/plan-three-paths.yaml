@@ -1,0 +1,74 @@
+scope: default
+now: "2026-11-21T12:00:00Z"
+request:
+  subject: res_guest1
+  scope: default
+  requirements:
+    - type: reach.v1
+      arguments:
+        from: res_guest1
+        service: gitlab
+        protocol: https
+        dns: private
+    - type: reach.v1
+      arguments:
+        from: res_guest1
+        service: gitlab
+        protocol: ssh
+        dns: private
+    - type: reach.v1
+      arguments:
+        from: res_guest1
+        service: proget
+        protocol: https
+        dns: private
+cases:
+  - name: routed-only
+    without: []
+    preferences:
+      - routed.work-access.v1
+      - ssh-forward.work-access.v1
+      - tailscale-guest.work-access.v1
+    offers:
+      - routed.work-access.v1
+    expected_status: selected
+    expected_offer: routed.work-access.v1
+    expected_needs_approval: false
+  - name: ssh-forward-only
+    without: []
+    preferences:
+      - routed.work-access.v1
+      - ssh-forward.work-access.v1
+      - tailscale-guest.work-access.v1
+    offers:
+      - ssh-forward.work-access.v1
+    expected_status: selected
+    expected_offer: ssh-forward.work-access.v1
+    expected_needs_approval: true
+  - name: tailscale-guest-only
+    without: []
+    preferences:
+      - routed.work-access.v1
+      - ssh-forward.work-access.v1
+      - tailscale-guest.work-access.v1
+    offers:
+      - tailscale-guest.work-access.v1
+    expected_status: selected
+    expected_offer: tailscale-guest.work-access.v1
+    expected_needs_approval: true
+  - name: all-three-without-tailscale
+    without:
+      - tailscale
+    preferences:
+      - tailscale-guest.work-access.v1
+      - ssh-forward.work-access.v1
+      - routed.work-access.v1
+    offers:
+      - routed.work-access.v1
+      - ssh-forward.work-access.v1
+      - tailscale-guest.work-access.v1
+    expected_status: selected
+    expected_offer: ssh-forward.work-access.v1
+    expected_excluded:
+      - offer: tailscale-guest.work-access.v1
+        reason: excluded_by_constraint

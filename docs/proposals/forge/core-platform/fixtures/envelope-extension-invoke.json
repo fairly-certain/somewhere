@@ -1,0 +1,122 @@
+{
+  "descriptor": {
+    "capability": "testconn.http.probe.v1",
+    "summary": "Fetch one permitted URL and report its status code and timing. Read-only, no credentials.",
+    "bundle": "forge-test-connector@0.1.0",
+    "instance": "testconn/default",
+    "visibility": "shared",
+    "generation": { "registry": 29 },
+    "host": "subprocess",
+    "effect": "repeatable_read",
+    "when_busy": "queue",
+    "restart_limit": 5,
+    "schema_in": "sha256:e70ead13fcf23c8a8658e180e09ea37cfcdf4e0eccd272d02995017b92af2102",
+    "schema_out": "sha256:316ffea6ef0c90c7ca8818a347ab9a58668e4126d952f922d3893ae7d4736912",
+    "max_result_bytes": 4096,
+    "leases": [],
+    "compensates": null,
+    "callers": ["model", "tool"],
+    "presentation": { "renderer": null, "form": "schema" },
+    "selection": { "use_when": "You need to know whether a permitted internal endpoint answers.", "avoid_when": "You need namespace versions; use qa.namespace.inspect.v1." },
+    "prerequisites": [{ "name": "work VPN connected", "holds": true, "detail": "The only permitted destination is inside the VPN." }],
+    "example": { "arguments": { "url": "http://eks-env-status-int.tools.vsware.ie/", "expect_status": 200 }, "result": { "status": 200, "matched": true, "elapsed_ms": 84 } },
+    "availability": { "supported": true, "available": true, "decision": "allow" }
+  },
+  "schema_document": {
+    "_route": "GET /v1/schemas/sha256:e70ead13fcf23c8a8658e180e09ea37cfcdf4e0eccd272d02995017b92af2102",
+    "digest": "sha256:e70ead13fcf23c8a8658e180e09ea37cfcdf4e0eccd272d02995017b92af2102",
+    "dialect": "https://json-schema.org/draft/2020-12/schema",
+    "limits": { "max_bytes": 65536, "max_depth": 16, "max_validate_ms": 50, "remote_refs": false },
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url"],
+      "properties": {
+        "url": { "type": "string", "title": "URL", "enum": ["http://eks-env-status-int.tools.vsware.ie/"], "description": "One of the bundle's permitted destinations." },
+        "expect_status": { "type": "integer", "title": "Expected status", "minimum": 100, "maximum": 599, "default": 200 },
+        "timeout_ms": { "type": "integer", "title": "Timeout (ms)", "minimum": 100, "maximum": 10000, "default": 2000 }
+      }
+    }
+  },
+  "intent": {
+    "contract_version": 9,
+    "key": "android-5b2e9d10-probe-envstatus",
+    "capability": "testconn.http.probe.v1",
+    "schema": "sha256:e70ead13fcf23c8a8658e180e09ea37cfcdf4e0eccd272d02995017b92af2102",
+    "authority": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+    "principal": "example@mac",
+    "arguments": { "url": "http://eks-env-status-int.tools.vsware.ie/", "expect_status": 200 },
+    "payload_digest": "sha256:cc2b303ff2e60881e9c1c97a44bac19a3bc22539a130e95fb4d53caa376bd0c0",
+    "expires": "2026-11-04T16:40:00Z"
+  },
+  "result_view": {
+    "contract_version": 9,
+    "view": "operation",
+    "fold": "sha256:8f934a134c5c23f824531e4ceeb5e3912a949b72cbb483a1ad0296cf2c8b4e09",
+    "arguments": { "operation": "op_01JBQKZDSYCS9ERHJNXCG4VEYK" },
+    "cursor": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9:3:4611",
+    "budget": { "bytes": 16384 },
+    "rows": [
+      {
+        "operation": "op_01JBQKZDSYCS9ERHJNXCG4VEYK",
+        "capability": "testconn.http.probe.v1",
+        "state": "succeeded",
+        "pinned": { "registry": 29, "bundle": "sha256:5f3fd78574b268ee8536af5f7bc4481c9560669c494b3d699ca39cfc243baaee", "schema_in": "sha256:e70ead13fcf23c8a8658e180e09ea37cfcdf4e0eccd272d02995017b92af2102", "schema_out": "sha256:316ffea6ef0c90c7ca8818a347ab9a58668e4126d952f922d3893ae7d4736912", "configuration": 9, "daemon_epoch": 3, "contract": 9 },
+        "decisions": ["dec_01JBQ66XFM25B34SAVHQ56ZYA3"],
+        "presentation": { "renderer": null, "form": "schema", "schema": "sha256:316ffea6ef0c90c7ca8818a347ab9a58668e4126d952f922d3893ae7d4736912" },
+        "result": {
+          "data": {
+            "status": 200,
+            "matched": true,
+            "elapsed_ms": 91,
+            "body": { "head": "<!doctype html><html><head><title>Environment status</title>", "tail": "</script></body></html>", "omitted_bytes": 18211, "artifact": "ev_01JBQ3RXJ6DFNJXTJY4TXG7YPP" }
+          },
+          "summary": "The environment status page answered 200 in 91 ms."
+        },
+        "accepted_at": "2026-11-03T16:40:02Z",
+        "settled_at": "2026-11-03T16:40:02Z"
+      }
+    ],
+    "coverage": [{ "source": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9", "status": "checked", "freshness": "current", "complete": true }],
+    "evidence": [{ "ref": "ev_01JBQ3RXJ6DFNJXTJY4TXG7YPP", "operation": "op_01JBQKZDSYCS9ERHJNXCG4VEYK", "selector": "/data/body", "content": "sha256:09d83c8462e0f7ed41eae2b2795bb0053f4391719540d0e4b52e7b886d1440ff" }],
+    "omissions": { "bytes": 0, "continuation": null },
+    "contradictions": []
+  },
+  "refusals": {
+    "unknown_capability": {
+      "contract_version": 9,
+      "error": {
+        "code": "unknown-capability",
+        "reason": "SW_CAPABILITY_UNKNOWN",
+        "message": "No tool called run.claude-run-77c1.query-logs.v1 is available to you.",
+        "hint": "Search the registry again. A tool an agent registered for its run disappears when the run ends.",
+        "actions": [{ "kind": "view", "title": "Search tools", "view": "registry", "arguments": { "terms": "query logs" } }],
+        "capability": "run.claude-run-77c1.query-logs.v1"
+      }
+    },
+    "capability_unsupported": {
+      "contract_version": 9,
+      "error": {
+        "code": "capability-unsupported",
+        "reason": "SW_CAPABILITY_UNSUPPORTED",
+        "message": "apple/int-9313 cannot take memory snapshots.",
+        "hint": "The apple provider snapshots disks only. A disk snapshot keeps files but not running processes.",
+        "actions": [{ "kind": "operation", "title": "Take a disk snapshot", "capability": "snapshot.disk.v1", "arguments": { "machine": "apple/int-9313" } }],
+        "capability": "snapshot.memory.v1",
+        "binding": "provider:apple"
+      }
+    },
+    "schema_changed": {
+      "contract_version": 9,
+      "error": {
+        "code": "stale-generation",
+        "reason": "SW_PRECONDITION_GENERATION",
+        "message": "This tool changed after your app loaded its form.",
+        "hint": "Load the form again and resubmit. Nothing ran.",
+        "actions": [{ "kind": "view", "title": "Reload the tool", "view": "registry", "arguments": { "capability": "testconn.http.probe.v1" } }],
+        "generation": { "subject": "schema", "id": "testconn.http.probe.v1", "expected": "sha256:e70ead13fcf23c8a8658e180e09ea37cfcdf4e0eccd272d02995017b92af2102", "current": "sha256:cbcc5d41bab22ae0e89a6aaae477db2af347186087e5db2a87e8e1a5496daaac" }
+      }
+    }
+  },
+  "_note": "The dynamic envelope is an ordinary Intent: capability ID, the input schema digest the client validated against, arguments and payload digest. It is admitted, decided, pinned and recorded like machine.start.v1, so an Android build that has never seen testconn.http.probe.v1 sends it through the same /v1/intents path. The client half is generic: Discover gives the descriptor, /v1/schemas/{digest} gives the input schema with its limits, the client renders a form from the schema's titles and types, validates locally, and follows the Operation through the operation View, rendering result.data from schema_out because presentation.renderer is null. Output over max_result_bytes is retained in full as an artifact and shown as head, tail and omitted_bytes. The envelope carries no code and no method name beyond the registered capability; schemas never fetch remote references. The three refusals keep unknown (unregistered or hidden, alike), unsupported (registered, the binding cannot do it) and a changed schema (stale-generation) apart, and nothing runs in any of them."
+}

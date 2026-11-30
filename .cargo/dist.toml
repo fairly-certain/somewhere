@@ -1,0 +1,8 @@
+# Every dist build passes this file with `--config .cargo/dist.toml` (docs/contributing/README.md,
+# "The mold linker"). Cargo appends these rustflags after those of .cargo/config.toml, and gcc
+# takes the last -fuse-ld, so the shipped binaries link with GNU ld, the default linker on the
+# Ubuntu hosts, as they did before mold. Rustflags cannot be set for one profile on stable
+# Rust, so the dist builds name this file. A test of cli/internal/checktier refuses a dist
+# build in cli/Makefile, cli/mk or .github/workflows that leaves it out.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=bfd"]

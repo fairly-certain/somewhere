@@ -1,0 +1,132 @@
+{
+  "contract_version": 9,
+  "view": "registry",
+  "fold": "sha256:6f7bca8df0133508ccd3c799b2070ada10bbcd83e156a66958f91b896e9433f6",
+  "scope": {
+    "principal": "agent:claude/run-77c1",
+    "delegation": { "for": "example@mac", "ceiling": "machines-own-ticket", "expires": "2026-11-04T09:00:00Z", "granted_by": "dec_01JBQA0Z9Y8X7W6V584T3S2R1Q" },
+    "registries": [{ "registry": 28 }, { "run_registry": 3, "run": "agent:claude/run-77c1" }]
+  },
+  "arguments": { "terms": "start int-9313, read its design doc, snapshot it, search its logs", "target": "apple/int-9313" },
+  "cursor": "reg_run-77c1:28:3:0",
+  "budget": { "rows": 4, "bytes": 8192 },
+  "rows": [
+    {
+      "capability": "machine.start.v1",
+      "summary": "Start a stopped machine and wait until its provider reports it running.",
+      "bundle": "builtin@0.32.0",
+      "instance": "provider:apple",
+      "visibility": "shared",
+      "generation": { "registry": 28 },
+      "host": "compiled",
+      "effect": "reconcilable_write",
+      "when_busy": "reject",
+      "restart_limit": 5,
+      "schema_in": "sha256:4b7a0c9e1d2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b",
+      "schema_out": "sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
+      "max_result_bytes": 4096,
+      "leases": ["resource"],
+      "compensates": null,
+      "callers": ["model", "tool"],
+      "presentation": { "renderer": "forge.machine.card", "form": "schema" },
+      "selection": { "use_when": "The machine exists and is stopped.", "avoid_when": "The machine is missing; use machine.create.v1. To restart a running machine use machine.restart.v1." },
+      "prerequisites": [
+        { "name": "machine exists", "holds": true, "detail": "apple/int-9313 at resource generation 15." },
+        { "name": "resource generation sent", "holds": true, "detail": "Send resource_generation 15; a stale value is refused as stale-generation." }
+      ],
+      "example": { "arguments": { "machine": "apple/int-9313", "resource_generation": 15 }, "result": { "machine": { "changed": true, "state": "running" }, "summary": "int-9313 is running." } },
+      "availability": { "supported": true, "available": true, "decision": "allow" }
+    },
+    {
+      "capability": "document.read.v1",
+      "summary": "Read one Google Docs document by ID, keeping its tabs, structure and revision.",
+      "bundle": "google-docs@0.1.0",
+      "instance": "google-docs/example",
+      "visibility": "shared",
+      "generation": { "registry": 28 },
+      "host": "subprocess",
+      "effect": "repeatable_read",
+      "when_busy": "queue",
+      "restart_limit": 5,
+      "schema_in": "sha256:8539436a0f520eccb061b856f2fbeca8a9eb35eb548fae956df50e2ea4d53908",
+      "schema_out": "sha256:a5b65dca53dbc46bd90d61a78a902afa18750f52d1a60b9ef6aa8a9b812fffc5",
+      "max_result_bytes": 65536,
+      "leases": [],
+      "compensates": null,
+      "callers": ["model", "tool"],
+      "presentation": { "renderer": null, "form": "schema" },
+      "selection": { "use_when": "You have a document ID or URL. Pass tab to read one tab.", "avoid_when": "You only have search terms; use document.search.v1 first. A snippet is not the document." },
+      "prerequisites": [
+        { "name": "signed in to Google", "holds": true, "detail": "Per-user OAuth with read-only Docs and Drive metadata scopes." },
+        { "name": "placement to the run's model provider", "holds": false, "detail": "Decided per read. Protected content reaches the model only where the placement Decision allows it." }
+      ],
+      "example": { "arguments": { "document": "1x7Kq-INT-9313-design", "tab": "t.0" }, "result": { "revision": "ALm37BW", "tabs": 3, "summary": "INT-9313 design, tab 'Plan', 2,140 words." } },
+      "availability": { "supported": true, "available": true, "decision": "allow" }
+    },
+    {
+      "capability": "snapshot.memory.v1",
+      "summary": "Save a running machine's memory so it resumes where it was.",
+      "bundle": "builtin@0.32.0",
+      "instance": "provider:apple",
+      "visibility": "shared",
+      "generation": { "registry": 28 },
+      "host": "compiled",
+      "effect": "reconcilable_write",
+      "when_busy": "reject",
+      "restart_limit": 5,
+      "schema_in": "sha256:22071a55ef2044a567abfdb408846775cae456aa0b5b0116133c53041b234832",
+      "schema_out": "sha256:9d123921e6f648095bf04107217566db58c288eb5c38deb63337c3751d523fbc",
+      "max_result_bytes": 4096,
+      "leases": ["resource"],
+      "compensates": null,
+      "callers": ["model", "tool"],
+      "presentation": { "renderer": null, "form": "schema" },
+      "selection": { "use_when": "The machine's provider supports memory snapshots.", "avoid_when": "The target is an apple machine; use snapshot.disk.v1." },
+      "prerequisites": [],
+      "example": null,
+      "availability": {
+        "supported": false,
+        "available": false,
+        "decision": null,
+        "reason": "capability-unsupported",
+        "detail": "The apple provider snapshots disks only. Memory snapshots are registered for firecracker machines.",
+        "alternatives": ["snapshot.disk.v1"]
+      }
+    },
+    {
+      "capability": "run.claude-run-77c1.query-logs.v1",
+      "summary": "Search the MIS, gateway and learner logs on int-9313 for one request ID.",
+      "bundle": null,
+      "instance": "guest:apple/int-9313",
+      "visibility": "run",
+      "generation": { "run_registry": 3 },
+      "host": "subprocess",
+      "effect": "non_replayable",
+      "unknown_effects": true,
+      "when_busy": "reject",
+      "restart_limit": 1,
+      "schema_in": "sha256:70dbbfcb6a87aa1dc988303ff009c698e7cf26a36268426401deefa73eb7f822",
+      "schema_out": "sha256:c301411e45850ebda934cbc93f01b92aec989f284a03e2346dcbf398121d8abd",
+      "max_result_bytes": 16384,
+      "leases": [],
+      "compensates": null,
+      "callers": ["model"],
+      "presentation": { "renderer": null, "form": "schema" },
+      "selection": { "use_when": "You have a request ID from a learner login failure.", "avoid_when": "You need structured build findings; use build.run.v1 results." },
+      "prerequisites": [
+        { "name": "guest extension runtime", "holds": true, "detail": "Runs under this run's grants: read the three log files, no network." }
+      ],
+      "example": { "arguments": { "request_id": "req-5f1c" }, "result": { "matches": 3, "summary": "3 lines in gateway.log, none in mis.log or learner.log." } },
+      "availability": { "supported": true, "available": true, "decision": "allow" },
+      "expires_with": "agent:claude/run-77c1"
+    }
+  ],
+  "coverage": [
+    { "source": "registry", "status": "checked", "freshness": "current", "complete": true },
+    { "source": "run_registry:agent:claude/run-77c1", "status": "checked", "freshness": "current", "complete": true },
+    { "source": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9", "status": "unavailable", "freshness": "stale", "complete": false, "detail": "maybe is unreachable; capabilities bound only there are not listed." }
+  ],
+  "omissions": { "rows": 3, "bytes": 0, "continuation": "reg_run-77c1:28:3:4" },
+  "contradictions": [],
+  "_note": "Discover is the registry View. Rows rank only capabilities the principal's Decision would admit, and availability keeps three facts apart: the driver supports it, this installation can run it now, and the previewed Decision. A preview grants nothing; Invoke evaluates and records its own Decision and must present schema_in. snapshot.memory.v1 is registered and visible but unsupported by the bound provider, which is a different fact from unknown (unregistered or hidden, refused alike as unknown-capability) and from unavailable (supported, not runnable now). The run-scoped row lives in the run's own registry Generation: another principal's registry View omits the row, its count and its cursor positions, and after the run ends an Intent naming it is refused as unknown-capability. Describe is this View with rows: 1 for one capability; schemas are fetched by digest from /v1/schemas/{digest}."
+}

@@ -1,0 +1,25 @@
+# Tier 0 + Tier 1: the free, fast suite for every pull request or land that touches the
+# workspace family, the MCP export or forge-eval. No model runs; no cloud spend.
+schema: forge-eval.suite.v1
+name: pr-fast
+tiers: [0, 1]
+budget:
+  max_usd: 0.0
+  max_wall_seconds: 60          # Tier 0 ~6 s on a warm local Firecracker VM; Tier 1 ~30 s
+runner: evals/scripts/run-suite.sh --tier all --machine ${SOMEWHERE_EVAL_MACHINE}
+tier0:
+  script: evals/scripts/tier0-workspace-bench.sh
+  # Any running local machine; the bench seeds ts-desk-app under ~/forge-eval/ and removes it.
+  machine: ${SOMEWHERE_EVAL_MACHINE}
+  probes: [capsule, outline, read, search, eval_js, eval_python, eval_rollback, run_parallel,
+           patch_verify_revert, patch_verify_ok, verify_suite]
+  pass: zero probe failures (a probe the daemon lacks, such as capsule, is skipped, not failed)
+tier1:
+  command: forge-eval run --all --mode scripted --trials 1
+  scorecard: forge-eval scorecard
+  pass: every scripted rate at 1 (eval.correct, eval.quality and eval.tool_selection)
+gates:
+  leaked_cloud_sandboxes: 0
+compare:
+  baseline: evals/results/<previous pr-fast run>/tier0.jsonl
+  command: forge-eval compare --fail-on-regression --threshold-pct 20

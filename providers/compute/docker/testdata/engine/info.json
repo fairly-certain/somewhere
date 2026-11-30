@@ -1,0 +1,21 @@
+{
+  "recorded_at": "2026-11-10T16:32:40Z",
+  "request": {
+    "headers": {},
+    "method": "GET",
+    "path": "/v1.56/info"
+  },
+  "response": {
+    "body": {
+      "ID": "00000000-0000-0000-0000-000000000010",
+      "ServerVersion": "29.9.2",
+      "SystemTime": "2026-11-10T17:32:40.678646463+01:00"
+    },
+    "headers": {
+      "Api-Version": "1.56",
+      "Content-Type": "application/json"
+    },
+    "status": 200
+  },
+  "trimmed": "the answer kept only the members the kind reads; the rest describes the host"
+}

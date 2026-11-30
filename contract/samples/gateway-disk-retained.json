@@ -1,0 +1,14 @@
+{
+  "contract_version": 9,
+  "infrastructure": {
+    "disk": {
+      "id": "7022539709742980486",
+      "name": "forge-work-vpn-boot"
+    },
+    "project": "forge-work-vpn",
+    "provider": "gcp",
+    "state": "disk-retained",
+    "zone": "europe-west2-a"
+  },
+  "vpn_reachable": false
+}

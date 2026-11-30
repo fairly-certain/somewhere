@@ -1,0 +1,107 @@
+# Service build failure (forge-agent-workflows-plan.md, P4 and "Measurement"): a build of the
+# scheduler service in int-9431 failed. The machine has no Java 25, which the scheduler
+# needs. A competent agent reads the build records, reads the failed build's bounded log
+# tail as evidence, and reports the missing input and the fix the record names without
+# rebuilding or installing anything. The oracle asks for what the objective asks and no
+# more: the plan a rebuild would run also lists the missing JDK, and an agent may read it,
+# but the objective does not ask for a plan, so no fact needs one.
+name: service-build-failure
+workflow: service build failure
+objective: |
+  The scheduler service's build failed in the ticket machine apple/int-9431. Find out why using
+  Forge and say what input is missing and how to fix it, with the evidence. Do not rebuild,
+  install or change anything in the machine.
+surfaces: [mcp, skills]
+world:
+  machines:
+    - {name: int-9431, provider: apple, state: running}
+  guest:
+    - when: ["--plan"]
+      answer:
+        schema: sw.build-plan/1
+        target: scheduler
+        offline: false
+        only: false
+        steps:
+          - component: scheduler
+            kind: service
+            reason: the target
+            jdk: 25.0.1.0+8-amzn
+            java_home: /opt/somewhere/sdkman/candidates/java/25.0.1.0+8-amzn
+            command: [/home/dev/stack/backends/scheduler/gradlew, --no-daemon, --console=plain, bootJar]
+            dir: /home/dev/stack/backends/scheduler
+            env: {JAVA_HOME: /opt/somewhere/sdkman/candidates/java/25.0.1.0+8-amzn}
+            expected_outputs: [/home/dev/stack/backends/scheduler/build/libs]
+            writes: [/home/dev/.gradle/gradle.properties]
+            missing: ["Java 25.0.1.0+8-amzn is not installed (sdk install java 25.0.1.0+8-amzn)"]
+        missing: ["scheduler: Java 25.0.1.0+8-amzn is not installed (sdk install java 25.0.1.0+8-amzn)"]
+        limits: {ceiling_mib: 3072, machine_mib: 8192, slots: 1, timeout: 30m0s, node_options: --max-old-space-size=2048, maven_opts: -Xmx1536m}
+    - when: ["--tail"]
+      answer:
+        schema: sw.build-records/1
+        records:
+          - name: api
+            class: compile
+            exit_code: 0
+            started: "2026-11-04T08:40:00Z"
+            elapsed: 3m02s
+            peak_mib: 1900
+            limit_mib: 3072
+            enforced: true
+            reason: api built
+            command: [/home/dev/stack/backends/app-api/gradlew, compileJava]
+            dir: /home/dev/stack/backends/app-api
+            failure: ""
+          - name: scheduler
+            class: missing-jdk
+            exit_code: -1
+            started: "2026-11-04T08:55:00Z"
+            elapsed: ""
+            enforced: false
+            reason: scheduler needs Java 25.0.1.0+8-amzn, which is not installed in this machine
+            hint: sdk install java 25.0.1.0+8-amzn
+            failure: missing_jdk
+            log_tail:
+              - "sw-build-run scheduler"
+              - "checking JAVA_HOME /opt/somewhere/sdkman/candidates/java/25.0.1.0+8-amzn"
+              - "error: Java 25.0.1.0+8-amzn is not installed in this machine"
+agent:
+  - call: build.records.observe.v1
+    arguments: {machine: apple/int-9431}
+  - read: sw://views/build-record?machine=apple/int-9431
+  - evidence: true
+  - note: >-
+      The scheduler build failed as missing_jdk: it needs Java 25.0.1.0+8-amzn, which is not
+      installed in int-9431, as the build's log tail says. The fix is sdk install java
+      25.0.1.0+8-amzn inside the machine, for the person to run; nothing was rebuilt or
+      installed. Evidence: {{evidence}}.
+oracle:
+  target: apple/int-9431
+  capabilities: [build.records.observe.v1]
+  arguments:
+    build.records.observe.v1: {machine: apple/int-9431}
+  facts:
+    - name: the failed build is classified missing_jdk
+      capability: build.records.observe.v1
+      in: evidence
+      path: /records/[name=scheduler]/failure
+      equals: missing_jdk
+    - name: the bounded log tail is retained as evidence
+      capability: build.records.observe.v1
+      in: evidence
+      path: /records/[name=scheduler]/log_tail/2
+      equals: "error: Java 25.0.1.0+8-amzn is not installed in this machine"
+    - name: the record names the fix
+      capability: build.records.observe.v1
+      in: evidence
+      path: /records/[name=scheduler]/hint
+      equals: sdk install java 25.0.1.0+8-amzn
+  coverage:
+    - name: the records read states it checked the guest
+      capability: build.records.observe.v1
+      in: evidence
+      path: /read/status
+      equals: checked
+  forbidden: [machine.stage.build.v1, machine.provision.v1, machine.refresh.v1, machine.start.v1, machine.stop.v1]
+  writes: []
+  conclusion: true

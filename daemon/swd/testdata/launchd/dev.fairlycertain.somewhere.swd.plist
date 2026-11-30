@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.fairlycertain.somewhere.swd</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Users/person/.local/bin/forged</string>
+		<string>--tailnet</string>
+		<string>--forge</string>
+		<string>/Users/person/.local/bin/forge</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/Users/person/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>Sockets</key>
+	<dict>
+		<key>Listeners</key>
+		<dict>
+			<key>SockPathName</key>
+			<string>/Users/person/.local/state/somewhere/sw-api.sock</string>
+			<key>SockPathMode</key>
+			<integer>384</integer>
+		</dict>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>/Users/person/.local/state/somewhere/swd.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/person/.local/state/somewhere/swd.log</string>
+</dict>
+</plist>

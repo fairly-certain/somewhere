@@ -1,0 +1,149 @@
+# Scenario S16 as data: "Own a machine through a crash". The acceptance test of the
+# ownership design (durability/ownership-and-reconciliation.md), written before its work and
+# run since O4. Each machine write in the fake world acts under the machine's owner through a
+# sub-Lease; a delete releases it.
+#
+# Changed when O4 ran it: the unknown delete and its resolution moved from the authoritative
+# daemon to the evidence-only one. An authoritative provider promises never to answer unknown,
+# so the kernel reads its unknown as pending and faults it SW_PROVIDER_CLASS_BROKEN at the
+# budget's end (O3); a delete that ends unknown can only happen on an evidence-only provider.
+# The authoritative machine's delete now succeeds and releases its owner instead.
+#
+# "With the daemon killed at every journal boundary" is the crash sweep, which kills at each
+# distinct boundary of this file. The planted bugs the design lists must each fail it.
+
+scenario: S16
+noun: [Lease, Operation]
+gate: [O4, O5, O6]
+
+setup:
+  daemons:
+    - id: dmn_A                                 # the runtime daemon answers by request ID
+      epoch: 1
+      provider: fake-apple
+      provider_class: authoritative
+      machines: [{ name: apple/sample-a, state: stopped, generation: 14 }]
+    - id: dmn_B                                 # a provider that can only list what it sees
+      epoch: 1
+      provider: fake-evidence
+      provider_class: evidence_only
+      machines: [{ name: evidence/sample-b, state: stopped, generation: 3 }]
+  principals:
+    - example@mac
+  saved_approvals:
+    - { principal: example@mac, action: "machine.*", resources: [apple/sample-a, evidence/sample-b], scope: user }
+  capabilities:
+    - { name: machine.stop.v1, effect: reconcilable_write }
+    - { name: machine.delete.v1, effect: reconcilable_write }
+
+steps:
+  - name: start the machine while the runtime daemon restarts for thirty seconds
+    fault: { runtime_unreachable: { daemon: dmn_A, for: 30s } }
+    client: cli
+    submit:
+      principal: example@mac
+      key: start-1
+      capability: machine.start.v1
+      arguments: { machine: apple/sample-a }
+    expect:
+      owner: { resource: apple/sample-a, state: waiting, held: true, owns: [start-1] }
+      disposition: { operation: start-1, kind: pending }
+      operation_state: { key: start-1, state: waiting }
+
+  - name: the runtime answers inside the recovery budget and the start completes
+    clock: { advance: 30s }
+    expect:
+      disposition: { operation: start-1, kind: completed }
+      operation_state: { key: start-1, state: succeeded }
+      restarts: 0
+      owner: { resource: apple/sample-a, state: waiting, held: true }
+
+  - name: stop the machine under the same owner
+    client: cli
+    submit:
+      principal: example@mac
+      key: stop-1
+      capability: machine.stop.v1
+      arguments: { machine: apple/sample-a }
+    expect:
+      operation_state: { key: stop-1, state: succeeded }
+      owner: { resource: apple/sample-a, state: waiting, held: true, owns: [start-1, stop-1] }
+
+  - name: the delete succeeds and its owner releases the machine
+    client: cli
+    submit:
+      principal: example@mac
+      key: delete-1
+      capability: machine.delete.v1
+      arguments: { machine: apple/sample-a }
+    expect:
+      operation_state: { key: delete-1, state: succeeded }
+      owner: { resource: apple/sample-a, state: succeeded, held: false, owns: [start-1, stop-1, delete-1] }
+
+  - name: an evidence-only lookup finds an empty listing before the original request commits
+    fault: { empty_listing_before_commit: { key: start-9500, kill_after: effect_begun, commits_after: 2m } }
+    client: cli
+    submit:
+      principal: example@mac
+      key: start-9500
+      capability: machine.start.v1
+      arguments: { machine: evidence/sample-b }
+    expect:
+      disposition: { operation: start-9500, kind: unknown, proof: false }
+      operation_state: { key: start-9500, state: outcome_unknown }
+      owner: { resource: evidence/sample-b, state: waiting, held: true, owns: [start-9500] }
+
+  - name: the original request commits and nothing was launched twice
+    clock: { advance: 2m }
+    expect:
+      truth: { operation: start-9500, effects: 1 }
+      operation_state: { key: start-9500, state: outcome_unknown }
+      owner: { resource: evidence/sample-b, state: waiting, held: true }
+
+  - name: the delete ends unknown on the same empty listing and the owner keeps the machine
+    fault: { empty_listing_before_commit: { key: delete-9500, kill_after: effect_begun, commits_after: 2m } }
+    client: cli
+    submit:
+      principal: example@mac
+      key: delete-9500
+      capability: machine.delete.v1
+      arguments: { machine: evidence/sample-b }
+    expect:
+      operation_state: { key: delete-9500, state: outcome_unknown }
+      disposition: { operation: delete-9500, kind: unknown, proof: false }
+      owner: { resource: evidence/sample-b, state: waiting, held: true, owns: [start-9500, delete-9500] }
+
+  - name: the delete commits later and the owner still holds the machine
+    clock: { advance: 2m }
+    expect:
+      truth: { operation: delete-9500, effects: 1 }
+      owner: { resource: evidence/sample-b, state: waiting, held: true }
+
+  - name: the person resolves the delete with evidence of absence
+    resolve:
+      resource: evidence/sample-b
+      action: release_with_absence
+      evidence: The runtime lists no VM named sample-b and its journal shows the delete finished.
+      author: example@mac
+    expect:
+      owner: { resource: evidence/sample-b, state: succeeded, held: false }
+
+invariants:
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - accepted_work_has_one_owner
+  - no_second_effect_without_absence           # replaces provider_effects_equal_receipts
+  - unknown_retains_ownership
+
+pass:
+  - owners(resource=apple/sample-a).count == 1
+  - owners(resource=evidence/sample-b).count == 1
+  - operations.get(key=start-1).state == succeeded
+  - operations.get(key=delete-9500).state == outcome_unknown
+  - provider.effects.start.count == 2
+  - provider.truth.effects(operation=start-9500).count == 1

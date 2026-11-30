@@ -1,0 +1,195 @@
+---
+source: core/policy/src/tests.rs
+assertion_line: 119
+expression: "serde_json::to_string_pretty(&trace).unwrap()"
+---
+{
+  "ask": {
+    "deadline": "2026-11-03T16:00:10Z",
+    "from_layer": "user",
+    "on_expiry": "deny",
+    "replies": [
+      "once",
+      "always",
+      "reject"
+    ],
+    "save_pattern": "machine.delete.* for agent:claude/* on apple/int-9299",
+    "save_scope": "user",
+    "statement": "agents-ask-before-delete",
+    "to": "example@mac"
+  },
+  "ceiling_check": {
+    "ceiling": "machines-own-ticket",
+    "detail": "apple/int-9299 belongs to the run's ticket",
+    "within": true
+  },
+  "decision": "dec_01JBQ9E4G6J870N2Q4S688W0Y2",
+  "evaluated_at": "2026-11-03T15:40:10Z",
+  "evaluator": {
+    "fold": "sha256:e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708192",
+    "pure": true
+  },
+  "layers": [
+    {
+      "generation": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "layer": "default",
+      "matched": [
+        {
+          "effect": "ask",
+          "id": "writes-ask",
+          "matched_on": {
+            "effect_class": [
+              "idempotent_write",
+              "reconcilable_write",
+              "non_replayable"
+            ],
+            "principal": [
+              "*@*",
+              "agent:*"
+            ]
+          }
+        }
+      ],
+      "not_matched": [
+        {
+          "failed_on": "effect_class",
+          "id": "reads-allow"
+        },
+        {
+          "failed_on": "action",
+          "id": "agents-do-not-raise-a-module-class"
+        },
+        {
+          "failed_on": "principal",
+          "id": "a-person-raises-a-module-class"
+        },
+        {
+          "failed_on": "principal",
+          "id": "daemon-runs-its-own-kernel-operations"
+        },
+        {
+          "failed_on": "action",
+          "id": "people-and-agents-do-not-run-daemon-operations"
+        },
+        {
+          "failed_on": "action",
+          "id": "no-secrets-to-model-providers"
+        },
+        {
+          "failed_on": "principal",
+          "id": "daemon-sleeps-idle-machines"
+        },
+        {
+          "failed_on": "principal",
+          "id": "daemon-resets-pool-members"
+        },
+        {
+          "failed_on": "action",
+          "id": "project-requires-trust-ask"
+        }
+      ],
+      "running_outcome": "ask",
+      "source": "builtin@0.32.0"
+    },
+    {
+      "generation": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "layer": "organisation",
+      "matched": [],
+      "running_outcome": "ask",
+      "source": "managed"
+    },
+    {
+      "generation": "sha256:5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f",
+      "layer": "user",
+      "matched": [
+        {
+          "effect": "ask",
+          "id": "agents-ask-before-delete",
+          "matched_on": {
+            "action": "machine.delete.*",
+            "principal": "agent:*"
+          }
+        }
+      ],
+      "not_matched": [
+        {
+          "failed_on": "resources",
+          "id": "agents-never-touch-base"
+        },
+        {
+          "failed_on": "action",
+          "id": "no-secrets-to-model-providers"
+        },
+        {
+          "failed_on": "effect_class",
+          "id": "reads-are-free"
+        }
+      ],
+      "running_outcome": "ask",
+      "source": "~/.config/somewhere/policy.yaml"
+    },
+    {
+      "generation": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "layer": "workspace",
+      "matched": [
+        {
+          "effect": "allow",
+          "id": "agents-may-delete-ticket-machines",
+          "join_result": "ask",
+          "matched_on": {
+            "action": "machine.delete.*",
+            "principal": "agent:*"
+          },
+          "note": "allow does not lower ask"
+        }
+      ],
+      "running_outcome": "ask",
+      "source": "repo/.somewhere/policy.yaml"
+    },
+    {
+      "facts_supplied": {
+        "retained_snapshots": 2
+      },
+      "layer": "module",
+      "matched": [],
+      "running_outcome": "ask",
+      "source": "provider:apple"
+    },
+    {
+      "candidates": [
+        {
+          "covers": false,
+          "failed_on": "resources",
+          "pattern": "machine.delete.* for agent:claude/* on apple/int-91*"
+        }
+      ],
+      "generation": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+      "layer": "saved",
+      "running_outcome": "ask",
+      "source": "~/.local/state/somewhere/approvals.json"
+    }
+  ],
+  "outcome": "ask",
+  "question": {
+    "action": "machine.delete.v1",
+    "delegation": {
+      "ceiling": "machines-own-ticket",
+      "expires": "2026-11-03T18:00:00Z",
+      "for": "example@mac",
+      "granted_by": "dec_01JBQ9D1F3H5K7M9P1R3T5V7X9"
+    },
+    "destination": null,
+    "effect_class": "reconcilable_write",
+    "facts": {
+      "retained_snapshots": 2
+    },
+    "intent": {
+      "key": "agent-3f9a-delete-int-9299",
+      "parent": null
+    },
+    "principal": "agent:claude/session-3f9a",
+    "resources": [
+      "apple/int-9299"
+    ]
+  }
+}

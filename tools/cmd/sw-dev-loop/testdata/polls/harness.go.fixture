@@ -1,0 +1,11 @@
+// Read as cli/internal/gates/harness.go by the polls' test: the gates' apparatus, where a sleep
+// is a poll the time lint does not see.
+package gates
+
+import "time"
+
+func launch(up func() bool) {
+	for !up() {
+		time.Sleep(20 * time.Millisecond) // poll
+	}
+}

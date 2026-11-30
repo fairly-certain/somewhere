@@ -1,0 +1,676 @@
+//! The agent end to end in local test mode (`--listen-unix`): v1 clients still get exactly
+//! the v1 protocol, and a v2 session runs concurrent workspace calls through the per-user
+//! worker the agent starts by re-executing itself.
+#![allow(
+    clippy::disallowed_methods,
+    clippy::unwrap_used,
+    reason = "tests: real processes, files and waits, and a panic is the failure report"
+)]
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fd::OwnedFd;
+use rustix::fs::inotify;
+use std::mem::MaybeUninit;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use sw_guest_protocol::frame::{self, EXIT, FAILURE, OUTPUT, READY, REQUEST};
+use sw_guest_protocol::mux::{CallError, MuxClient};
+use sw_guest_protocol::request::{Request, decode_ready, encode_request};
+use sw_guest_protocol::sha256;
+use sw_guest_protocol::v2::{self, CALL};
+use sw_guest_protocol::wire::{
+    Edit, EditOp, ExecRequest, ListRequest, PatchRequest, ReadItem, ReadRequest, SearchRequest,
+    StatRequest, Wire,
+};
+
+const WAIT: Option<Duration> = Some(Duration::from_secs(30));
+
+struct Agent {
+    child: Child,
+    socket: PathBuf,
+    base: PathBuf,
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.base);
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "test: the worker refuses root, so the tests skip there"
+)]
+fn is_root() -> bool {
+    // SAFETY: geteuid takes no arguments, cannot fail and touches no memory.
+    unsafe { libc::geteuid() == 0 }
+}
+
+fn watch_listener(path: &Path) -> OwnedFd {
+    let watch = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)
+        .expect("create listener watch");
+    // listen_unix changes the socket mode after bind has started listening.
+    inotify::add_watch(&watch, path.parent().unwrap(), inotify::WatchFlags::ATTRIB)
+        .expect("watch the listener directory");
+    watch
+}
+
+fn wait_for_listener(watch: &OwnedFd, path: &Path) {
+    let mut ready = [PollFd::new(watch, PollFlags::IN)];
+    let timeout = Timespec {
+        tv_sec: 10,
+        tv_nsec: 0,
+    };
+    assert_eq!(
+        poll(&mut ready, Some(&timeout)).unwrap(),
+        1,
+        "no listener at {path:?}"
+    );
+    let mut buffer = [MaybeUninit::uninit(); 512];
+    let mut events = inotify::Reader::new(watch, &mut buffer);
+    let file = path.file_name().unwrap().as_bytes();
+    loop {
+        match events.next() {
+            Ok(event)
+                if event
+                    .file_name()
+                    .is_some_and(|name| name.to_bytes() == file) =>
+            {
+                return;
+            }
+            Ok(_) => {}
+            Err(error) => panic!("no listener event for {path:?}: {error}"),
+        }
+    }
+}
+
+fn start(name: &str) -> Option<Agent> {
+    if is_root() {
+        eprintln!("skipped: the workspace worker never runs as root");
+        return None;
+    }
+    let base = std::env::temp_dir().join(format!("forge-v2-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("work/src")).unwrap();
+    std::fs::write(base.join("work/src/a.rs"), "fn alpha() {}\nfn beta() {}\n").unwrap();
+    std::fs::write(base.join("outside"), "secret\n").unwrap();
+    std::os::unix::fs::symlink("../../outside", base.join("work/src/escape")).unwrap();
+    let socket = base.join("agent.sock");
+    let watch = watch_listener(&socket);
+    let child = Command::new(env!("CARGO_BIN_EXE_sw-guestd"))
+        .arg("--listen-unix")
+        .arg(&socket)
+        .arg("--allow-root")
+        .arg(base.join("work"))
+        .spawn()
+        .unwrap();
+    let agent = Agent {
+        child,
+        socket,
+        base,
+    };
+    wait_for_listener(&watch, &agent.socket);
+    Some(agent)
+}
+
+fn user() -> String {
+    let out = Command::new("id").arg("-un").output().unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// One v1 request; returns the frames the agent sent until it closed.
+fn v1(socket: &Path, request: &Request) -> Vec<(u8, Vec<u8>)> {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    frame::write_frame(&mut stream, REQUEST, &encode_request(request)).unwrap();
+    let mut frames = Vec::new();
+    while let Ok(next) = frame::read_frame(&mut stream) {
+        frames.push(next);
+    }
+    frames
+}
+
+#[test]
+fn v1_clients_see_the_v1_protocol_unchanged() {
+    let Some(agent) = start("v1") else { return };
+    let ping = v1(
+        &agent.socket,
+        &Request {
+            protocol: 1,
+            method: "ping".into(),
+            ..Request::default()
+        },
+    );
+    assert_eq!(ping.len(), 1);
+    assert_eq!(ping[0].0, READY);
+    let text = String::from_utf8(ping[0].1.clone()).unwrap();
+    assert!(text.starts_with(r#"{"protocol":1,"version":"#), "{text}");
+    assert!(
+        !text.contains("fs.read"),
+        "v1 readiness advertises no v2 methods: {text}"
+    );
+    assert_eq!(decode_ready(&ping[0].1).unwrap().protocol, 1);
+    let exec = v1(
+        &agent.socket,
+        &Request {
+            protocol: 1,
+            method: "exec".into(),
+            user: user(),
+            argv: vec!["echo".into(), "hi".into()],
+            ..Request::default()
+        },
+    );
+    let kinds: Vec<u8> = exec.iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(kinds, [READY, OUTPUT, EXIT]);
+    assert_eq!(
+        (exec[1].1.as_slice(), exec[2].1.as_slice()),
+        (&b"hi\n"[..], &b"0"[..])
+    );
+    for (protocol, method) in [(1, "session"), (2, "exec"), (3, "session")] {
+        let refused = v1(
+            &agent.socket,
+            &Request {
+                protocol,
+                method: method.into(),
+                ..Request::default()
+            },
+        );
+        assert_eq!(refused[0].0, FAILURE, "protocol {protocol} {method}");
+    }
+}
+
+#[test]
+fn a_v2_session_runs_concurrent_workspace_calls_in_the_user_worker() {
+    let Some(agent) = start("v2") else { return };
+    let user = user();
+    let client = Arc::new(
+        MuxClient::connect_unix(&agent.socket, &user, "", Duration::from_secs(10)).unwrap(),
+    );
+    assert_eq!(client.ready().protocol, 2);
+    for capability in [
+        "fs.read",
+        "fs.patch",
+        "fs.search",
+        "fs.stat",
+        "fs.list",
+        "exec.warm",
+    ] {
+        assert!(client.supports(capability), "{capability}");
+    }
+    let root = agent.base.join("work").to_str().unwrap().to_owned();
+    // Eight threads at once, each with its own file, over the one connection.
+    let workers: Vec<_> = (0..8)
+        .map(|n| {
+            let client = Arc::clone(&client);
+            let root = root.clone();
+            std::thread::spawn(move || {
+                let path = format!("src/t{n}.txt");
+                let patch = PatchRequest {
+                    root: root.clone(),
+                    edits: vec![Edit {
+                        path: path.clone(),
+                        expected_sha256: None,
+                        op: EditOp::WriteFile {
+                            content: format!("thread {n}\n").into_bytes(),
+                            create_parents: false,
+                            overwrite: false,
+                        },
+                    }],
+                    ..PatchRequest::default()
+                };
+                let patched = client.invoke(&patch, WAIT).unwrap();
+                assert!(patched.applied, "{:?}", patched.error);
+                let read = ReadRequest {
+                    root: root.clone(),
+                    items: vec![ReadItem {
+                        path: path.clone(),
+                        ..ReadItem::default()
+                    }],
+                    ..ReadRequest::default()
+                };
+                let item = client.invoke(&read, WAIT).unwrap().items.remove(0);
+                assert_eq!(item.content, format!("thread {n}\n"));
+                assert_eq!(item.sha256, patched.after_digests[0].sha256);
+                let exec = ExecRequest::from_json(
+                    format!(r#"{{"root":{root:?},"steps":[{{"argv":["cat","{path}"]}},{{"argv":["id","-u"]}}]}}"#)
+                        .as_bytes(),
+                )
+                .unwrap();
+                let ran = client.invoke(&exec, WAIT).unwrap();
+                assert!(ran.ok, "{ran:?}");
+                assert_eq!(ran.steps[0].stdout, format!("thread {n}\n"));
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    let search = SearchRequest {
+        root: root.clone(),
+        pattern: "beta".into(),
+        literal: true,
+        ..SearchRequest::default()
+    };
+    let found = client.invoke(&search, WAIT).unwrap();
+    assert_eq!(found.matches.len(), 1, "{found:?}");
+    assert_eq!(
+        (found.matches[0].path.as_str(), found.matches[0].line),
+        ("src/a.rs", 2)
+    );
+    let listed = client
+        .invoke(
+            &ListRequest {
+                root: root.clone(),
+                path: "src".into(),
+                ..ListRequest::default()
+            },
+            WAIT,
+        )
+        .unwrap();
+    assert_eq!(listed.entries.len(), 10, "{listed:?}");
+    let stat = client
+        .invoke(
+            &StatRequest {
+                root: root.clone(),
+                paths: vec!["src/a.rs".into(), "src/escape".into()],
+                include_sha256: true,
+            },
+            WAIT,
+        )
+        .unwrap();
+    assert_eq!(
+        stat.items[0].sha256,
+        Some(sha256::tagged(b"fn alpha() {}\nfn beta() {}\n"))
+    );
+    assert_eq!(stat.items[1].kind.as_deref(), Some("symlink"));
+    // A link out of the root is refused; a stale digest writes nothing.
+    let escape = client
+        .invoke(
+            &ReadRequest {
+                root: root.clone(),
+                items: vec![ReadItem {
+                    path: "src/escape".into(),
+                    ..ReadItem::default()
+                }],
+                ..ReadRequest::default()
+            },
+            WAIT,
+        )
+        .unwrap();
+    assert_eq!(
+        escape.items[0].error.as_ref().unwrap().code,
+        "escape_refused"
+    );
+    let stale = client
+        .invoke(
+            &PatchRequest {
+                root: root.clone(),
+                edits: vec![Edit {
+                    path: "src/a.rs".into(),
+                    expected_sha256: Some(sha256::tagged(b"old")),
+                    op: EditOp::DeleteFile,
+                }],
+                ..PatchRequest::default()
+            },
+            WAIT,
+        )
+        .unwrap();
+    assert_eq!(stale.error.unwrap().code, "stale_digest");
+    assert!(agent.base.join("work/src/a.rs").exists());
+    // A root outside the user's home and the agent's test roots is refused.
+    let outside = client.invoke(
+        &StatRequest {
+            root: agent.base.to_str().unwrap().to_owned(),
+            paths: vec!["outside".into()],
+            include_sha256: false,
+        },
+        WAIT,
+    );
+    match outside {
+        Err(CallError::Failure(failure)) => assert_eq!(failure.code, "escape_refused"),
+        other => panic!("{other:?}"),
+    }
+    // The session is bound to its user: no call may name another.
+    for other in ["root", "nobody"] {
+        match client.invoke_as(other, &search, WAIT) {
+            Err(CallError::Failure(failure)) => assert_eq!(failure.code, "user_mismatch"),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(client.invoke_as(&user, &search, WAIT).is_ok());
+    match client.call("ping", "", b"{}", WAIT) {
+        Ok(reply) => assert!(
+            String::from_utf8(reply)
+                .unwrap()
+                .contains(r#""protocol":2"#)
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_timed_out_call_is_cancelled_in_the_worker() {
+    let Some(agent) = start("cancel") else { return };
+    let client =
+        MuxClient::connect_unix(&agent.socket, &user(), "", Duration::from_secs(10)).unwrap();
+    let marker = agent.base.join("work/finished");
+    let root = agent.base.join("work");
+    let slow = ExecRequest::from_json(
+        format!(
+            r#"{{"root":{:?},"argv":["sh","-c","sleep 1; touch {}"]}}"#,
+            root.display(),
+            marker.display()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    match client.invoke(&slow, Some(Duration::from_millis(300))) {
+        Err(CallError::Timeout) => {}
+        other => panic!("{other:?}"),
+    }
+    // The cancel killed the step's group, so its marker never appears; the guest waits past
+    // the step's own sleep before looking.
+    let check = ExecRequest::from_json(
+        format!(
+            r#"{{"root":{:?},"argv":["sh","-c","sleep 2; test ! -e {}"]}}"#,
+            root.display(),
+            marker.display()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let checked = client.invoke(&check, WAIT).unwrap();
+    assert!(checked.ok, "the cancelled step kept running: {checked:?}");
+}
+
+/// Waits, within the socket's read timeout, until `stream` has a byte to read, and reads none.
+#[expect(
+    unsafe_code,
+    reason = "test: std's UnixStream::peek is unstable; recv with MSG_PEEK through libc"
+)]
+fn peek(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut byte = 0u8;
+    // SAFETY: the pointer and length describe one live byte, and the socket outlives the call.
+    let n = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            (&mut byte as *mut u8).cast(),
+            1,
+            libc::MSG_PEEK,
+        )
+    };
+    n == 1
+}
+
+/// A v2 session opened by hand, for a client that misbehaves.
+fn raw_session(socket: &Path, user: &str) -> Result<UnixStream, String> {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut reader = stream.try_clone().unwrap();
+    MuxClient::handshake(
+        &mut reader,
+        &mut stream,
+        &MuxClient::session_request(user, ""),
+    )
+    .map(|_| stream)
+    .map_err(|e| e.to_string())
+}
+
+fn exec(root: &Path, script: &str) -> ExecRequest {
+    let json = format!(
+        r#"{{"root":{:?},"argv":["sh","-c",{script:?}]}}"#,
+        root.display()
+    );
+    ExecRequest::from_json(json.as_bytes()).unwrap()
+}
+
+#[test]
+fn a_session_needs_a_user_that_is_not_root() {
+    let Some(agent) = start("users") else { return };
+    let empty = raw_session(&agent.socket, "").unwrap_err();
+    assert!(empty.contains("explicit user"), "{empty}");
+    let root = raw_session(&agent.socket, "root").unwrap_err();
+    assert!(root.contains("root_refused"), "{root}");
+}
+
+#[test]
+fn a_client_that_stops_reading_does_not_hold_up_other_sessions() {
+    let Some(agent) = start("slow") else { return };
+    let user = user();
+    let root = agent.base.join("work");
+    // Each reply is 1 MiB of NUL bytes, escaped to 6 MiB of JSON, that this client never reads.
+    let mut stalled = raw_session(&agent.socket, &user).unwrap();
+    let noisy = format!(
+        r#"{{"root":{:?},"argv":["head","-c","1048576","/dev/zero"],"max_output_bytes":1048576}}"#,
+        root.display()
+    );
+    for stream in 1..=8 {
+        let call = v2::encode_call("exec.warm", "", noisy.as_bytes());
+        v2::write_message(&mut stalled, stream, CALL, &call).unwrap();
+    }
+    // Once its replies have started to arrive, the relay is writing megabytes it will not take.
+    assert!(peek(&stalled), "no reply reached the stalled client");
+    // The other session shares the user's worker and its relay, and still gets every reply.
+    let client =
+        MuxClient::connect_unix(&agent.socket, &user, "", Duration::from_secs(10)).unwrap();
+    for _ in 0..5 {
+        let ran = client.invoke(&exec(&root, "true"), WAIT).unwrap();
+        assert!(ran.ok, "{ran:?}");
+    }
+    drop(stalled);
+}
+
+#[test]
+fn a_closed_session_cancels_its_calls_in_the_worker() {
+    let Some(agent) = start("abandon") else {
+        return;
+    };
+    let root = agent.base.join("work");
+    let marker = root.join("abandoned");
+    let client =
+        MuxClient::connect_unix(&agent.socket, &user(), "", Duration::from_secs(10)).unwrap();
+    let script = format!("sleep 1; touch {}", marker.display());
+    let pending = client
+        .start("exec.warm", "", &exec(&root, &script).encode())
+        .unwrap();
+    // The client goes away without cancelling: the agent cancels the call itself.
+    drop(client);
+    drop(pending);
+    let other =
+        MuxClient::connect_unix(&agent.socket, &user(), "", Duration::from_secs(10)).unwrap();
+    let check = format!("sleep 2; test ! -e {}", marker.display());
+    let checked = other.invoke(&exec(&root, &check), WAIT).unwrap();
+    assert!(checked.ok, "the abandoned call kept running: {checked:?}");
+}
+
+#[test]
+fn reusing_an_active_stream_ends_the_session() {
+    let Some(agent) = start("reuse") else { return };
+    let root = agent.base.join("work");
+    let mut raw = raw_session(&agent.socket, &user()).unwrap();
+    let slow = v2::encode_call("exec.warm", "", &exec(&root, "sleep 2").encode());
+    v2::write_message(&mut raw, 7, CALL, &slow).unwrap();
+    let ping = v2::encode_call("ping", "", b"{}");
+    v2::write_message(&mut raw, 7, CALL, &ping).unwrap();
+    // The agent closes the connection: no reply, not even the first call's, arrives on it.
+    let mut frames = Vec::new();
+    while let Ok((header, _)) = v2::read_frame(&mut raw) {
+        frames.push(header);
+    }
+    assert!(frames.is_empty(), "{frames:?}");
+}
+
+#[test]
+fn warm_exec_reuses_worker_caches_path_honors_clean_env_and_runs_steps() {
+    let Some(agent) = start("warm-tc") else {
+        return;
+    };
+    let client =
+        MuxClient::connect_unix(&agent.socket, &user(), "", Duration::from_secs(10)).unwrap();
+    let root = agent.base.join("work");
+
+    // Two consecutive warm calls share the exact same persistent user worker process.
+    let first = client
+        .invoke(&exec(&root, "printf '%s' \"$PPID\""), WAIT)
+        .unwrap();
+    let second = client
+        .invoke(&exec(&root, "printf '%s' \"$PPID\""), WAIT)
+        .unwrap();
+    assert!(first.ok && second.ok);
+    assert_eq!(first.steps[0].stdout, second.steps[0].stdout);
+    assert!(!first.steps[0].stdout.is_empty());
+
+    // Multi-step execution with per-step directory, per-step env, and clean login defaults.
+    let steps_json = format!(
+        r#"{{
+            "root": {root:?},
+            "env": {{"REQ_VAR": "r1"}},
+            "steps": [
+                {{"argv": ["sh", "-c", "printf '%s|%s' \"$HOME\" \"$PATH\""]}},
+                {{"argv": ["sh", "-c", "printf '%s|%s|%s' \"$(basename \"$PWD\")\" \"$REQ_VAR\" \"$STEP_VAR\""], "directory": "src", "env": {{"STEP_VAR": "s2"}}}},
+                {{"argv": ["sh", "-c", "printf '%s' \"$PATH\""], "env": {{"SOMEWHERE_CLEAN_ENV": "1"}}}},
+                {{"argv": ["sh", "-c", "printf '%s' \"$PATH\""], "env": {{"SOMEWHERE_CLEAN_ENV": "1", "PATH": "/custom/bin:/bin"}}}}
+            ]
+        }}"#,
+        root = root.display()
+    );
+    let ran = client
+        .invoke(
+            &ExecRequest::from_json(steps_json.as_bytes()).unwrap(),
+            WAIT,
+        )
+        .unwrap();
+    assert!(ran.ok, "{ran:?}");
+    assert_eq!(ran.steps.len(), 4);
+    let (home, warm_path) = ran.steps[0].stdout.split_once('|').unwrap();
+    assert!(home.starts_with('/'), "{home:?}");
+    assert!(
+        warm_path.starts_with(&format!("{home}/.local/bin:")),
+        "{warm_path:?}"
+    );
+    assert_eq!(ran.steps[1].stdout, "src|r1|s2");
+    assert_eq!(
+        ran.steps[2].stdout,
+        format!("{home}/.local/bin:/usr/local/bin:/usr/bin:/bin")
+    );
+    assert_eq!(ran.steps[3].stdout, "/custom/bin:/bin");
+}
+
+#[expect(
+    unsafe_code,
+    reason = "test: sends SIGTERM to verify clean forwarder shutdown"
+)]
+fn send_sigterm(pid: u32) {
+    // SAFETY: kill takes integer pid and signal number; pid is a live child owned by this test.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(rc, 0, "SIGTERM failed");
+}
+
+fn open_fd_count(pid: u32) -> usize {
+    std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .count()
+}
+
+#[test]
+fn expose_local_unix_streams_bidirectionally_and_leaks_zero_fds() {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener};
+
+    let base = std::env::temp_dir().join(format!("forge-expose-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let expose_sock = base.join("expose.sock");
+
+    let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+    let local_port = backend.local_addr().unwrap().port();
+    let total_streams = 12usize;
+    let server = std::thread::spawn(move || {
+        let mut handlers = Vec::new();
+        for _ in 0..total_streams {
+            let (mut tcp, peer) = backend.accept().unwrap();
+            assert!(peer.ip().is_loopback());
+            handlers.push(std::thread::spawn(move || {
+                let mut body = String::new();
+                tcp.read_to_string(&mut body).unwrap();
+                tcp.write_all(format!("echo:{body}").as_bytes()).unwrap();
+                tcp.shutdown(Shutdown::Write).unwrap();
+            }));
+        }
+        for h in handlers {
+            h.join().unwrap();
+        }
+        // Drop the TCP listener so a subsequent probe tests backend-refused teardown.
+        drop(backend);
+    });
+
+    let watch = watch_listener(&expose_sock);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sw-guestd"))
+        .arg("--expose-local-unix")
+        .arg(format!("{}:{local_port}", expose_sock.display()))
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+
+    wait_for_listener(&watch, &expose_sock);
+
+    let idle_fds = open_fd_count(pid);
+
+    // Run 12 concurrent bidirectional streams through the reverse forwarder.
+    let clients: Vec<_> = (0..total_streams)
+        .map(|i| {
+            let sock = expose_sock.clone();
+            std::thread::spawn(move || {
+                let mut stream = UnixStream::connect(&sock).unwrap();
+                stream.write_all(format!("msg-{i}").as_bytes()).unwrap();
+                stream.shutdown(Shutdown::Write).unwrap();
+                let mut reply = String::new();
+                stream.read_to_string(&mut reply).unwrap();
+                assert_eq!(reply, format!("echo:msg-{i}"));
+            })
+        })
+        .collect();
+    for client in clients {
+        client.join().unwrap();
+    }
+    server.join().unwrap();
+
+    // Backend is now closed: a new connection must close cleanly without leaking FDs.
+    let mut refused = UnixStream::connect(&expose_sock).unwrap();
+    let mut empty = Vec::new();
+    refused.read_to_end(&mut empty).unwrap();
+    assert!(empty.is_empty());
+    drop(refused);
+
+    // Wait for stream threads to exit and verify zero FD leaks in the forwarder process.
+    // ast-grep-ignore: no-real-time-in-test-files -- debt(time): waits for stream teardown in child process
+    let settle = Instant::now() + Duration::from_secs(5);
+    while open_fd_count(pid) != idle_fds {
+        // ast-grep-ignore: no-real-time-in-test-files -- debt(time): waits for stream teardown in child process
+        let now = Instant::now();
+        assert!(
+            now < settle,
+            "FD leak: idle={idle_fds}, now={}",
+            open_fd_count(pid)
+        );
+        // ast-grep-ignore: no-real-time-in-test-files -- debt(time): waits for stream teardown in child process
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // SIGTERM stops the forwarder cleanly with exit status 0.
+    send_sigterm(pid);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "expected clean exit on SIGTERM: {status}");
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -1,0 +1,185 @@
+# Scenario S12 as data: "Steer a running workflow". Same runner and invariant list as
+# scenario-s1.yaml. The vocabulary beyond S1 and S2 (steer, queue, arm, steers, arguments,
+# refusal, accepted, journal.applied) is listed in README.md, "Scenario file vocabulary".
+#
+# suite.run.v1 is a composite test run that declares when_busy steer over its selection.
+# It runs a compile step, then a test step: each is a suite.step.v1 child that takes one
+# minute and reads the selection its parent held when it dispatched the child.
+# suite.step.v1 declares when_busy reject.
+
+scenario: S12
+noun: Intent
+gate: [P6]
+
+setup:
+  daemons:
+    - id: dmn_A
+      epoch: 1
+      provider: fake-apple
+  principals:
+    - example@mac
+  saved_approvals:                              # the suites are the person's writes
+    - { principal: example@mac, action: "suite.*", scope: user }
+  capabilities:
+    - { name: suite.run.v1, effect: idempotent_write }
+    - { name: suite.step.v1, effect: repeatable_read }
+
+steps:
+  - name: start the suite
+    client: cli
+    submit:
+      principal: example@mac
+      key: suite-1
+      capability: suite.run.v1
+      arguments: { selection: all }
+    expect:
+      operation_state: { key: suite-1, state: waiting }    # on its compile step
+      arguments: { operation: suite-1/compile, are: { selection: all, step: compile } }
+
+  - name: steer the test selection while compile runs
+    steer: { operation: suite-1, key: steer-unit, arguments: { selection: unit } }
+    expect:
+      accepted: { outcome: new }
+      steers:                                   # recorded as admitted before it applied
+        operation: suite-1
+        entries:
+          - { intent: steer, key: steer-unit }
+          - { intent: steer, key: steer-unit, applied: boundary }
+      arguments: { operation: suite-1, are: { selection: unit } }
+
+  - name: queue a smoke selection while compile still runs
+    queue: { operation: suite-1, key: queue-smoke, arguments: { selection: smoke } }
+    expect:
+      accepted: { outcome: new }
+      steers:                                   # a child in flight: not idle, not applied
+        operation: suite-1
+        entries:
+          - { intent: steer, key: steer-unit }
+          - { intent: steer, key: steer-unit, applied: boundary }
+          - { intent: queue, key: queue-smoke }
+      arguments: { operation: suite-1, are: { selection: unit } }
+
+  - name: steer the compile step, which declares when_busy reject
+    steer: { operation: suite-1/compile, key: steer-compile, arguments: { selection: unit } }
+    expect:
+      refusal: { code: when-busy-rejected, reason: SW_WHEN_BUSY_REJECTED, when_busy: reject }
+
+  - name: the same steer again is the same Intent
+    steer: { operation: suite-1, key: steer-unit, arguments: { selection: unit } }
+    expect:
+      accepted: { outcome: existing }
+      steers:
+        operation: suite-1
+        entries:
+          - { intent: steer, key: steer-unit }
+          - { intent: steer, key: steer-unit, applied: boundary }
+          - { intent: queue, key: queue-smoke }
+
+  - name: the same key with other arguments conflicts
+    steer: { operation: suite-1, key: steer-unit, arguments: { selection: smoke } }
+    expect:
+      refusal: { code: intent-conflict, reason: SW_INTENT_PAYLOAD_MISMATCH }
+
+  - name: compile finishes and the queue applies at idle
+    clock: { advance: 1m }
+    expect:
+      steers:                                   # after compile woke it, before test ran
+        operation: suite-1
+        entries:
+          - { intent: steer, key: steer-unit }
+          - { intent: steer, key: steer-unit, applied: boundary }
+          - { intent: queue, key: queue-smoke }
+          - { intent: queue, key: queue-smoke, applied: idle, after_settled: compile, before_child: test }
+      arguments: { operation: suite-1/test, are: { selection: smoke, step: test } }
+
+  - name: the suite finishes
+    clock: { advance: 1m }
+    expect:
+      operation_state: { key: suite-1, state: succeeded }
+      arguments: { operation: suite-1/compile, are: { selection: all, step: compile } }
+
+  - name: a steer after the result is refused
+    steer: { operation: suite-1, key: steer-late, arguments: { selection: unit } }
+    expect:
+      refusal: { code: failed, reason: SW_OPERATION_FINISHED }
+
+  - name: start a second suite
+    client: cli
+    submit:
+      principal: example@mac
+      key: suite-2
+      capability: suite.run.v1
+      arguments: { selection: all }
+    expect:
+      operation_state: { key: suite-2, state: waiting }
+
+  - name: the worker is lost between the steer's admission and its application
+    fault: { arm: { operation: suite-2, after_entry: admitted, action: kill_worker } }
+    steer: { operation: suite-2, key: steer-unit, arguments: { selection: unit } }
+    expect:
+      steers:                                   # admitted; the lost worker applied nothing
+        operation: suite-2
+        entries:
+          - { intent: steer, key: steer-unit }
+
+  - name: the resumed worker applies the steer once and the suite finishes
+    clock: { advance: 2m }
+    expect:
+      steers:
+        operation: suite-2
+        entries:
+          - { intent: steer, key: steer-unit }
+          - { intent: steer, key: steer-unit, applied: boundary, after_resume: true }
+      operation_state: { key: suite-2, state: succeeded }
+      restarts: 1
+      arguments: { operation: suite-2/test, are: { selection: unit, step: test } }
+
+  - name: start a third suite
+    client: cli
+    submit:
+      principal: example@mac
+      key: suite-3
+      capability: suite.run.v1
+      arguments: { selection: all }
+    expect:
+      operation_state: { key: suite-3, state: waiting }
+
+  - name: the daemon is killed between the steer's admission and its application
+    fault: { arm: { operation: suite-3, after_entry: admitted, action: kill_daemon } }
+    steer: { operation: suite-3, key: steer-unit, arguments: { selection: unit } }
+    then: { restart_daemon: { id: dmn_A, new_epoch: 2 } }
+    expect:
+      steers:                                   # admitted and durable; not applied yet
+        operation: suite-3
+        entries:
+          - { intent: steer, key: steer-unit }
+
+  - name: the restarted daemon applies the steer once and the suite finishes
+    clock: { advance: 2m }
+    expect:
+      steers:
+        operation: suite-3
+        entries:
+          - { intent: steer, key: steer-unit }
+          - { intent: steer, key: steer-unit, applied: boundary, after_resume: true }
+      operation_state: { key: suite-3, state: succeeded }
+      restarts: 1
+      arguments: { operation: suite-3/test, are: { selection: unit, step: test } }
+
+invariants:
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - provider_effects_equal_receipts
+
+pass:
+  - operations.get(key=suite-1).state == succeeded
+  - operations.get(key=suite-2).state == succeeded
+  - operations.get(key=suite-3).state == succeeded
+  - journal.applied(operation=suite-1, key=queue-smoke).count == 1
+  - journal.applied(operation=suite-2, key=steer-unit).count == 1
+  - journal.applied(operation=suite-3, key=steer-unit).count == 1

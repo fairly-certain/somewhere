@@ -1,0 +1,26 @@
+{
+  "recorded_at": "2026-11-07T16:24:18Z",
+  "request": {
+    "body": {
+      "force": false
+    },
+    "headers": {
+      "Content-Type": "application/json",
+      "X-Sw-Runtime-Protocol": "1"
+    },
+    "method": "POST",
+    "path": "/v1/machines/face0000000000000000000000000078/stop"
+  },
+  "response": {
+    "body": {
+      "machine_id": "face0000000000000000000000000078"
+    },
+    "headers": {
+      "Content-Length": "50",
+      "Content-Type": "application/json",
+      "X-Sw-Runtime-Protocol": "1"
+    },
+    "status": 200
+  },
+  "took_ms": 204
+}

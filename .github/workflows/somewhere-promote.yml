@@ -1,0 +1,302 @@
+name: Somewhere Promote
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: Source release tag to promote (e.g. v0.42.0-canary.12.abc1234 or v0.42.0-beta.1)
+        required: true
+        type: string
+      target_channel:
+        description: Target release channel
+        required: true
+        type: choice
+        options:
+          - beta
+          - stable
+      target_version:
+        description: Target release version tag (e.g. v0.42.0-beta.1 or v0.42.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.target_channel }}-${{ inputs.target_version }}
+  cancel-in-progress: false
+
+# Zero-rebuild promotion: downloads, verifies, re-signs, and republishes verified digests.
+jobs:
+  promote:
+    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    permissions:
+      contents: write
+    env:
+      REPO: ${{ github.repository }}
+      SOURCE_TAG: ${{ inputs.source_tag }}
+      TARGET_CHANNEL: ${{ inputs.target_channel }}
+      TARGET_VERSION: ${{ inputs.target_version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+          ref: ${{ github.sha }}
+      - name: Validate promotion inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test -n "${SOURCE_TAG}" || { echo "::error::source_tag is required"; exit 1; }
+          if [ "${SOURCE_TAG}" = "${TARGET_VERSION}" ]; then
+            echo "::error::target_version must differ from source_tag"
+            exit 1
+          fi
+          case "${TARGET_CHANNEL}" in
+            beta)
+              if ! [[ "${TARGET_VERSION}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-beta\.(0|[1-9][0-9]*)$ ]]; then
+                echo "::error::target_version ${TARGET_VERSION} does not match beta format vX.Y.Z-beta.<n>"
+                exit 1
+              fi
+              ;;
+            stable)
+              if ! [[ "${TARGET_VERSION}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+                echo "::error::target_version ${TARGET_VERSION} does not match stable format vX.Y.Z"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::unsupported target_channel ${TARGET_CHANNEL}"
+              exit 1
+              ;;
+          esac
+          if existing_draft="$(gh release view "${TARGET_VERSION}" --repo "${REPO}" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            if [ "${existing_draft}" != "true" ]; then
+              echo "::error::target release ${TARGET_VERSION} is already published"
+              exit 1
+            fi
+          fi
+
+      - name: Download source release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf source-assets promote-assets
+          mkdir -p source-assets promote-assets
+          patterns=(
+            --pattern "release-manifest.json"
+            --pattern "release-manifest.sig"
+          )
+          for member in somewhere sw swd sw-vpnd sw-machined sw-broker sw-conform sw-guestd sw-kind-docker sw-vpn-helper; do
+            patterns+=(--pattern "${member}_*.tar.gz")
+          done
+          gh release download "${SOURCE_TAG}" \
+            --repo "${REPO}" \
+            "${patterns[@]}" \
+            --dir source-assets
+
+          expected_archives=(
+            somewhere_darwin_arm64.tar.gz
+            somewhere_linux_amd64.tar.gz
+            somewhere_linux_arm64.tar.gz
+            sw_darwin_arm64.tar.gz
+            sw_linux_amd64.tar.gz
+            sw_linux_arm64.tar.gz
+            swd_darwin_arm64.tar.gz
+            swd_linux_amd64.tar.gz
+            swd_linux_arm64.tar.gz
+            sw-vpnd_darwin_arm64.tar.gz
+            sw-vpnd_linux_amd64.tar.gz
+            sw-vpnd_linux_arm64.tar.gz
+            sw-machined_darwin_arm64.tar.gz
+            sw-machined_linux_amd64.tar.gz
+            sw-machined_linux_arm64.tar.gz
+            sw-broker_darwin_arm64.tar.gz
+            sw-broker_linux_amd64.tar.gz
+            sw-broker_linux_arm64.tar.gz
+            sw-conform_darwin_arm64.tar.gz
+            sw-conform_linux_amd64.tar.gz
+            sw-conform_linux_arm64.tar.gz
+            sw-guestd_linux_amd64.tar.gz
+            sw-guestd_linux_arm64.tar.gz
+            sw-vpn-helper_darwin_arm64.tar.gz
+          )
+          for arch in amd64 arm64; do
+            if jq -e --arg platform "linux-${arch}" '.platforms[$platform].components["sw-kind-docker"] != null' source-assets/release-manifest.json >/dev/null; then
+              expected_archives+=("sw-kind-docker_linux_${arch}.tar.gz")
+            fi
+          done
+          for archive in "${expected_archives[@]}"; do
+            test -f "source-assets/${archive}"
+            cp "source-assets/${archive}" "promote-assets/${archive}"
+          done
+          test -f source-assets/release-manifest.json
+          test -f source-assets/release-manifest.sig
+
+      - name: Verify source manifest, promote digests, and sign
+        env:
+          SOMEWHERE_RELEASE_SIGNING_KEY: ${{ secrets.SOMEWHERE_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "${SOMEWHERE_RELEASE_SIGNING_KEY}" || { echo "::error::set the SOMEWHERE_RELEASE_SIGNING_KEY repository secret"; exit 1; }
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "${tmp_dir}"' EXIT
+
+          key_file="${tmp_dir}/release-signing-key"
+          signers_file="${tmp_dir}/allowed_signers"
+          umask 077
+          printf '%s\n' "${SOMEWHERE_RELEASE_SIGNING_KEY}" >"${key_file}"
+          chmod 0600 "${key_file}"
+          jq -er '
+            .rotation_policy.revoked_key_ids as $revoked
+            | .signers[]
+            | select(.status == "active" and .principal == "release@fairlycertain.dev")
+            | select(.key_id as $id | $revoked | index($id) == null)
+            | select((.valid_from | fromdateiso8601) <= now and now <= (.valid_until | fromdateiso8601))
+            | .allowed_signer
+          ' clients/cli/pkg/updater/official_trust_roots.json >"${signers_file}"
+
+          # Verify source manifest signature and verifier binary digests before executing the extracted binary.
+          ssh-keygen -Y verify -f "${signers_file}" -I release@fairlycertain.dev -n sw-release \
+            -s source-assets/release-manifest.sig <source-assets/release-manifest.json
+          expected_archive_sha="$(jq -r '.platforms["linux-amd64"].components["somewhere"].archive_sha256' source-assets/release-manifest.json)"
+          expected_binary_sha="$(jq -r '.platforms["linux-amd64"].components["somewhere"].binary_sha256' source-assets/release-manifest.json)"
+          test -n "${expected_archive_sha}" && [ "${expected_archive_sha}" != "null" ]
+          test -n "${expected_binary_sha}" && [ "${expected_binary_sha}" != "null" ]
+          printf '%s  %s\n' "${expected_archive_sha}" "source-assets/somewhere_linux_amd64.tar.gz" | sha256sum --check -
+          tar -xzf source-assets/somewhere_linux_amd64.tar.gz -C "${tmp_dir}"
+          verifier="${tmp_dir}/somewhere"
+          printf '%s  %s\n' "${expected_binary_sha}" "${verifier}" | sha256sum --check -
+
+          "${verifier}" internal verify-release-manifest \
+            --manifest source-assets/release-manifest.json \
+            --sig source-assets/release-manifest.sig \
+            --signers /dev/null
+
+          for archive in promote-assets/*.tar.gz; do
+            base="$(basename "${archive}")"
+            member="${base%%_*}"
+            test "$(tar -tzf "${archive}")" = "${member}"
+            member_details="$(LC_ALL=C tar -tvzf "${archive}")"
+            test "${member_details:0:1}" = "-"
+          done
+
+          "${verifier}" internal promote-release-manifest \
+            --in source-assets/release-manifest.json \
+            --dir promote-assets \
+            --version "${TARGET_VERSION}" \
+            --channel "${TARGET_CHANNEL}" \
+            --out promote-assets/release-manifest.json
+
+          jq -e --slurpfile src source-assets/release-manifest.json \
+            '.platforms == $src[0].platforms' \
+            promote-assets/release-manifest.json
+
+          while IFS= read -r client_asset; do
+            [ -n "${client_asset}" ] || continue
+            test -f "promote-assets/${client_asset}"
+          done < <(jq -r '.clients // {} | .[] | (.archive // empty), (.appcast // empty)' promote-assets/release-manifest.json)
+
+          ssh-keygen -q -Y sign -f "${key_file}" -n sw-release promote-assets/release-manifest.json
+          mv promote-assets/release-manifest.json.sig promote-assets/release-manifest.sig
+          "${verifier}" internal verify-release-manifest \
+            --manifest promote-assets/release-manifest.json \
+            --sig promote-assets/release-manifest.sig \
+            --signers /dev/null
+
+      - name: Generate legacy checksums and channel metadata
+        working-directory: promote-assets
+        run: |
+          set -euo pipefail
+          sha256sum somewhere_*.tar.gz | LC_ALL=C sort -k2 >checksums.txt
+          expected_checksums="$(printf '%s\n' somewhere_darwin_arm64.tar.gz somewhere_linux_amd64.tar.gz somewhere_linux_arm64.tar.gz | LC_ALL=C sort)"
+          actual_checksums="$(awk '{print $2}' checksums.txt | sed 's/^\*//' | LC_ALL=C sort)"
+          test "${actual_checksums}" = "${expected_checksums}"
+          sha256sum --check checksums.txt
+
+          sha256sum sw-guestd_*.tar.gz | LC_ALL=C sort -k2 >guest-agent-checksums.txt
+          expected_checksums="$(printf '%s\n' sw-guestd_linux_amd64.tar.gz sw-guestd_linux_arm64.tar.gz | LC_ALL=C sort)"
+          actual_checksums="$(awk '{print $2}' guest-agent-checksums.txt | sed 's/^\*//' | LC_ALL=C sort)"
+          test "${actual_checksums}" = "${expected_checksums}"
+          sha256sum --check guest-agent-checksums.txt
+
+          sha256sum swd_*.tar.gz | LC_ALL=C sort -k2 >daemon-checksums.txt
+          expected_checksums="$(printf '%s\n' swd_darwin_arm64.tar.gz swd_linux_amd64.tar.gz swd_linux_arm64.tar.gz | LC_ALL=C sort)"
+          actual_checksums="$(awk '{print $2}' daemon-checksums.txt | sed 's/^\*//' | LC_ALL=C sort)"
+          test "${actual_checksums}" = "${expected_checksums}"
+          sha256sum --check daemon-checksums.txt
+
+          base_url="https://github.com/${REPO}/releases/download/${TARGET_VERSION}"
+          jq -n \
+            --arg channel "${TARGET_CHANNEL}" \
+            --arg version "${TARGET_VERSION}" \
+            --arg manifest_url "${base_url}/release-manifest.json" \
+            --arg signature_url "${base_url}/release-manifest.sig" \
+            --arg assets_base_url "${base_url}" \
+            '{channel: $channel, version: $version, manifest_url: $manifest_url, signature_url: $signature_url, assets_base_url: $assets_base_url}' \
+            >"channel-${TARGET_CHANNEL}.json"
+
+      - name: Create, upload, verify, and publish target release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          source_commit="$(jq -r '.commit' source-assets/release-manifest.json)"
+          test -n "${source_commit}" && [ "${source_commit}" != "null" ]
+
+          if ! gh release view "${TARGET_VERSION}" --repo "${REPO}" --json isDraft --jq '.isDraft' >/dev/null 2>&1; then
+            gh release create "${TARGET_VERSION}" \
+              --repo "${REPO}" \
+              --target "${source_commit}" \
+              --title "${TARGET_VERSION}" \
+              --generate-notes \
+              --draft
+          fi
+          test "$(gh release view "${TARGET_VERSION}" --repo "${REPO}" --json isDraft --jq '.isDraft')" = "true"
+
+          upload_assets=(
+            promote-assets/*.tar.gz
+            promote-assets/checksums.txt
+            promote-assets/guest-agent-checksums.txt
+            promote-assets/daemon-checksums.txt
+            promote-assets/release-manifest.json
+            promote-assets/release-manifest.sig
+            "promote-assets/channel-${TARGET_CHANNEL}.json"
+          )
+          while IFS= read -r extra; do
+            [ -n "${extra}" ] || continue
+            test -f "promote-assets/${extra}"
+            upload_assets+=("promote-assets/${extra}")
+          done < <(
+            jq -r '.clients // {} | .[] | (.archive // empty), (.appcast // empty)' promote-assets/release-manifest.json | LC_ALL=C sort -u
+          )
+
+          gh release upload "${TARGET_VERSION}" \
+            "${upload_assets[@]}" \
+            --repo "${REPO}" \
+            --clobber
+
+          expected_names=()
+          for path in "${upload_assets[@]}"; do
+            expected_names+=("$(basename "${path}")")
+          done
+          expected_assets="$(printf '%s\n' "${expected_names[@]}" | LC_ALL=C sort)"
+          actual_assets="$(gh release view "${TARGET_VERSION}" \
+            --repo "${REPO}" \
+            --json assets,isDraft \
+            --jq 'select(.isDraft == true) | .assets[].name' | LC_ALL=C sort)"
+          test "${actual_assets}" = "${expected_assets}"
+
+          if [ "${TARGET_CHANNEL}" = "beta" ]; then
+            gh release edit "${TARGET_VERSION}" \
+              --repo "${REPO}" \
+              --draft=false \
+              --prerelease
+          else
+            gh release edit "${TARGET_VERSION}" \
+              --repo "${REPO}" \
+              --draft=false \
+              --latest
+          fi

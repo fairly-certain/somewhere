@@ -1,0 +1,34 @@
+{
+  "SW_ACCOUNT_STORE": {
+    "class": "unregistered",
+    "hint": "Unlock the store the message names, then the person sets the account again with accounts.set.v1."
+  },
+  "SW_AWS_PROFILE_NOT_CONFIGURED": {
+    "class": "unregistered",
+    "hint": "The person sets aws.profile and aws.login_command in config.toml, checks it with sw config validate, and logs in with aws.login.v1."
+  },
+  "SW_AWS_SESSION_INVALID": {
+    "class": "unregistered",
+    "hint": "Read the aws View for the session; the person logs in again with aws.login.v1, as sw aws login does."
+  },
+  "SW_AWS_SYNC_FAILED": {
+    "class": "unregistered",
+    "hint": "Read the aws View for the session and the machines View for the machines it reached; retry the same call with the same key once the session is valid."
+  },
+  "SW_AWS_SYNC_UNAVAILABLE": {
+    "class": "unregistered",
+    "hint": "The person copies the session with sw aws sync, which reaches the guests itself."
+  },
+  "SW_GCLOUD_NOT_INSTALLED": {
+    "class": "unregistered",
+    "hint": "The person installs gcloud on the daemon's host, then logs in with gcloud.login.v1."
+  },
+  "SW_SECRETS_CONFLICT": {
+    "class": "unregistered",
+    "hint": "Keep one value for each secret name across .zshenv, .zprofile, and .zshrc, then run secrets.sync.v1 again."
+  },
+  "SW_SECRETS_SYNC_FAILED": {
+    "class": "unregistered",
+    "hint": "Check filesystem permissions on ~/.config/somewhere/secrets.env, then retry the same call with the same key."
+  }
+}

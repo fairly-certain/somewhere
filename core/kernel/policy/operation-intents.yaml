@@ -1,0 +1,77 @@
+# The kernel's own statements about Operation Intents (rust-r2.md, "The kernel pieces R1 left
+# unbuilt"): every cancel, steer, queue, answer, undo, abandon, give-way and trigger is decided as its
+# own kernel.operation.<kind>.v1 question and recorded. The kernel supplies one fact, who the
+# authenticated deliverer is to the Operation: its principal, the person its delegation acts
+# for, this daemon, the person an escalated ask now asks, another person, or other. These
+# statements are read before the policy's own layers, so a rule file can still deny a
+# delivery and nothing here can be loosened by one. Any other deliverer matches nothing, and
+# a final none is deny. A resolution, delivered to a resource's owner, also carries who the
+# deliverer is to the unknown Operation it resolves (asked: principal, delegator or other) and
+# the resolution it asks for.
+layer: default
+version: 1
+statements:
+  - id: operation-intents-by-their-principal
+    when:
+      action: "kernel.operation.*"
+      facts:
+        deliverer: [principal, delegator]
+    effect: allow
+    reason: "The person or run that asked for an Operation, or the person its delegation acts for, may cancel, steer, queue, answer, undo, abandon or trigger it."
+
+  - id: give-way-by-a-person-or-the-daemon
+    when:
+      action: kernel.operation.give-way.v1
+      facts:
+        deliverer: [person, daemon]
+    effect: allow
+    reason: "A daemon's lifetime gives way to its own shutdown or to the person installing another build on the host; nobody else reaches the local socket."
+
+  - id: answers-by-the-person-asked
+    when:
+      action: kernel.operation.answer.v1
+      facts:
+        deliverer: [addressee]
+    effect: allow
+    reason: "An ask escalated by its expiry policy is answered by the person it now asks; the kernel still takes only the open attempt's answer from them."
+
+  - id: triggers-by-the-daemon-or-its-owner
+    when:
+      action: kernel.operation.trigger.v1
+      facts:
+        deliverer: [person, daemon]
+    effect: allow
+    reason: "A trigger only schedules a recurring read early, and the read decides what changed. The daemon raises one when an Operation that fixes the read settles, and its owner, the only person the local socket admits, may send one for the daemon's own observations."
+
+  - id: resolutions-by-a-person
+    when:
+      action: kernel.resource.resolve.v1
+      facts:
+        deliverer: [person]
+    effect: allow
+    reason: "A resource's owner is the daemon's own Operation, so no principal of its asks; the person, the only one the local socket admits, resolves an owned Operation that ended unknown with the evidence they name."
+
+  - id: establishments-by-a-person
+    when:
+      action: kernel.daemon.establish.v1
+      facts:
+        deliverer: [person]
+    effect: allow
+    reason: "A restored daemon's transfer is its own Operation, so no principal of its asks; the person, the only one the local socket admits, establishes its exclusive ownership with the evidence that the daemon it was copied from is stopped."
+
+  - id: observing-again-by-whoever-asked-for-the-unknown
+    when:
+      action: kernel.resource.resolve.v1
+      facts:
+        asked: [principal, delegator]
+        resolution: [observe_again]
+    effect: allow
+    reason: "Observing again only asks the provider about the unknown Operation's own attempt and can cause no second effect, so the person or run that asked for it may; retrying and releasing stay the person's."
+
+  - id: notes-by-a-person-or-bundle
+    when:
+      action: kernel.operation.note.v1
+      facts:
+        deliverer: [bundle]
+    effect: allow
+    reason: "A note is non-authoritative evidence appended to an Operation's journal; an authorized observer bundle may record one (the Operation's own principal and delegator are already allowed by operation-intents-by-their-principal)."

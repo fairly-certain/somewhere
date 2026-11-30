@@ -1,0 +1,17 @@
+[package]
+name = "sw-harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The daemon-wiring harness: the home, flags and files of a real forged-harness start, and a client over its real socket through forge-client-core. forged's wiring rows (daemon/swd/tests/harness) start the binaries Cargo builds with it."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The client over the real socket (development-loop-plan.md, decision 5): the Intents, the
+# give-way and the plain requests go through the client core, as the Mac app's do.
+sw-client-core = { path = "../../clients/core" }
+serde_json.workspace = true
+
+[lints]
+workspace = true

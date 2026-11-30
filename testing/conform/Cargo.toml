@@ -1,0 +1,39 @@
+[package]
+name = "sw-conform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "forge provider conform's runner: a kind's bundle hosted as forged would host it, with the conformance suite run through it and faults at the pipe and the broker."
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sw-conform"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+# A Basic credential's header, as the access family writes it.
+base64.workspace = true
+# The broker's private protocol: forge-conform runs forge-broker as forged does.
+sw-broker = { path = "../../daemon/broker" }
+# The adapter, the session, the pipe's fault layer and the settled instances the suite polls.
+sw-bundle = { path = "../../daemon/bundle", features = ["testing"] }
+sw-compute = { path = "../../core/compute" }
+sw-conformance = { path = "../conformance" }
+# The module host's spawn and box, so the process under test runs as forged would run it.
+sw-extensions = { path = "../../daemon/extensions" }
+sw-kernel-types = { path = "../../core/kernel-types" }
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+jiff.workspace = true
+rustix = { workspace = true, features = ["process"] }
+serde.workspace = true
+serde_json.workspace = true
+# The executable's SHA-256, which the install record pins.
+sha2.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

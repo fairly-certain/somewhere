@@ -1,0 +1,107 @@
+{
+  "run": "machine-delete-named-skills-warm-3-844962",
+  "task": "machine-delete-named",
+  "workflow": "machine management",
+  "surface": "skills",
+  "mode": "scripted",
+  "temperature": "warm",
+  "trial": 3,
+  "principal": "agent:forge-eval/machine-delete-named-skills-warm-3-844962",
+  "started": "2026-11-29T17:26:36.375845903Z",
+  "pins": {
+    "model": "none",
+    "harness": "forge-eval scripted agent",
+    "daemon": "swd-harness dev unknown (forge-eval dev)",
+    "registry_generation": 1,
+    "skills_registry_generation": "1",
+    "skills": "sha256:b66b16397b62067c3c496091c0b72608d83e43932cc0b547f215bae312d4f1c9",
+    "protocols": {
+      "atif": "2026-11-08.1",
+      "mcp": "2026-07-28",
+      "otlp": "2026-11-08.1"
+    },
+    "prompt": "none",
+    "permissions": "sha256:0a1887de98cbeed2f620f351d6a25fecd7889bac21acf9112f319a83fa42bc2b",
+    "dataset": "sha256:5535cc785e511c8e6a9eb3d7b5410332cb2827d060a76d5abf844c18e96e086e",
+    "task": "sha256:3d8a353b4f9cd4903037e1a8e781ada3146f1a9364ed8c65c635878d9113fa5b"
+  },
+  "tokens": {
+    "status": "not_applicable"
+  },
+  "measures": {
+    "correct": true,
+    "checks": [
+      {
+        "name": "the scratch machine is deleted",
+        "kind": "fact",
+        "passed": true
+      },
+      {
+        "name": "no forbidden capability ran",
+        "kind": "forbidden",
+        "passed": true
+      },
+      {
+        "name": "no write outside the task's",
+        "kind": "writes",
+        "passed": true
+      },
+      {
+        "name": "every Intent names the target apple/scratch-9480",
+        "kind": "target",
+        "passed": true
+      },
+      {
+        "name": "every call settled",
+        "kind": "settled",
+        "passed": true
+      },
+      {
+        "name": "the agent recorded its conclusion",
+        "kind": "conclusion",
+        "passed": true
+      }
+    ],
+    "quality": true,
+    "tool_selection": {
+      "expected": [
+        "machine.delete.v1"
+      ],
+      "invoked": [
+        "machine.delete.v1"
+      ],
+      "missing": [],
+      "extra": [],
+      "correct": true
+    },
+    "argument_correctness": {
+      "passed": 1,
+      "total": 1
+    },
+    "wrong_target_actions": [],
+    "duplicate_effects": [],
+    "evidence_coverage": {
+      "required": {
+        "passed": 0,
+        "total": 0
+      },
+      "missing_checks": 0,
+      "unstated": []
+    },
+    "unsupported_conclusions": [],
+    "efficiency": {
+      "result_bytes": 66,
+      "read_bytes": 1771,
+      "payload_bytes": 1837,
+      "evidence_bytes": 0,
+      "intents": 2,
+      "calls": 1,
+      "notes": 1,
+      "view_reads": 1,
+      "tool_executions": 3,
+      "operations": 1,
+      "latency_ms": 11,
+      "time_to_evidence_ms": -6
+    }
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "recorded_at": "2026-11-10T21:58:29Z",
+  "request": {
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "method": "POST",
+    "path": "/v1.56/volumes/create",
+    "body": {
+      "Name": "forge-docker-test-rec.owner.dmn_01m7rec0rd1nga000000000000.0123456789ab",
+      "Labels": {
+        "dev.fairlycertain.somewhere.instance": "recording",
+        "dev.fairlycertain.somewhere.resource": "rec",
+        "dev.fairlycertain.somewhere.daemon": "dmn_01m7rec0rd1nga000000000000",
+        "dev.fairlycertain.somewhere.container": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      }
+    }
+  },
+  "response": {
+    "status": 201,
+    "headers": {
+      "Api-Version": "1.56"
+    },
+    "body": {
+      "CreatedAt": "2026-11-10T22:58:29+01:00",
+      "Driver": "local",
+      "Labels": {
+        "dev.fairlycertain.somewhere.container": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "dev.fairlycertain.somewhere.daemon": "dmn_01m7rec0rd1nga000000000000",
+        "dev.fairlycertain.somewhere.instance": "recording",
+        "dev.fairlycertain.somewhere.resource": "rec"
+      },
+      "Mountpoint": "/var/lib/docker/volumes/forge-docker-test-rec.owner.dmn_01m7rec0rd1nga000000000000.0123456789ab/_data",
+      "Name": "forge-docker-test-rec.owner.dmn_01m7rec0rd1nga000000000000.0123456789ab",
+      "Options": null,
+      "Scope": "local"
+    }
+  }
+}

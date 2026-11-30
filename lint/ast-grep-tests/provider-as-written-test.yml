@@ -1,0 +1,11 @@
+id: no-provider-as-written
+valid:
+  - fn f() { let ran = Ran::new(out, native, "s").provider(Provider::new(name)?); }
+  - fn f() { let ran = Ran::new(out, native, "s"); }
+  - fn provider_written() {}
+invalid:
+  - fn f() { let ran = Ran::new(out, native, "s").provider_as_written(""); }
+  - fn f() { let ran = Ran::provider_as_written(ran, name); }
+  - fn f() { let ran = sw_verb::Ran::provider_as_written(ran, name); }
+  - fn f() { let make = Ran::<O>::provider_as_written; }
+  - "fn f() { m!(ran.provider_as_written(\"\")); }"

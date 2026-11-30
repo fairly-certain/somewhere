@@ -1,0 +1,551 @@
+{
+  "recorded_at": "2026-11-07T16:24:11Z",
+  "request": {
+    "body": null,
+    "headers": {
+      "X-Sw-Runtime-Protocol": "1"
+    },
+    "method": "GET",
+    "path": "/v1/observations"
+  },
+  "response": {
+    "body": {
+      "completed_at": "2026-11-07T16:24:11.804603043Z",
+      "machines": [
+        {
+          "address": "172.31.240.10",
+          "attempt_id": "face000000000000000000000000008a",
+          "attempt_mode": "machine",
+          "attempt_started_at": "2026-10-28T23:45:13.750833357Z",
+          "control_ready": false,
+          "desired": "stopped",
+          "journal_reservation_bytes": 0,
+          "journal_updated_at": "2026-10-28T23:53:19.950959177Z",
+          "machine": {
+            "architecture": "amd64",
+            "created_at": "2026-10-28T22:30:05.41742774Z",
+            "guest_protocol": 1,
+            "guest_user": "dev-user",
+            "id": "face0000000000000000000000000004",
+            "kernel_release": "6.18.56-forge",
+            "mac": "02:fc:00:00:00:0b",
+            "owner_uid": 1000,
+            "request_id": "face0000000000000000000000000043",
+            "runtime_version": "1.17.0",
+            "spec": {
+              "cpus": 6,
+              "disk_gib": 50,
+              "image_sha256": "3bed14c77d18614647305250421d74fec2ade89789c3cfa03629b377e939260d",
+              "kernel_sha256": "6dadc666358b2ec9a44f87510eeeaff31308c71f7131ca2b4a22eecaec025a98",
+              "memory_mib": 10240,
+              "name": "fc-application-base-builder",
+              "purpose": "base-builder",
+              "vmm_sha256": "46f0bc35ad067dddac2c786d27b3fe15744510b42f2841854d79645fe88506ff"
+            },
+            "state": "defined",
+            "vsock_cid": 11
+          },
+          "memory_limit_bytes": 11274289152,
+          "root_disk": {
+            "actor_uid": 1000,
+            "capacity_bytes": 53687091200,
+            "created_at": "2026-10-28T22:30:05.599464345Z",
+            "guid": "100035",
+            "id": "face0000000000000000000000000097",
+            "machine_id": "face0000000000000000000000000004",
+            "origin_guid": "100034",
+            "stage": "ready",
+            "store_id": "face0000000000000000000000000060",
+            "template_id": "face000000000000000000000000007f",
+            "updated_at": "2026-10-28T22:30:05.732140427Z"
+          },
+          "snapshot_reservation_bytes": 0,
+          "source": "journal",
+          "stage": "stopped",
+          "state": "stopped"
+        },
+        {
+          "account_cleanup": {
+            "id": "face0000000000000000000000000041",
+            "stage": "ready",
+            "updated_at": "2026-11-02T01:47:52.124819719Z"
+          },
+          "control_ready": false,
+          "desired": "destroyed",
+          "destruction_reservation": {
+            "id": "face0000000000000000000000000021",
+            "stage": "held",
+            "updated_at": "2026-11-02T01:47:39.832093586Z"
+          },
+          "file_cleanup": {
+            "completed_launches": 3,
+            "id": "face0000000000000000000000000020",
+            "stage": "ready",
+            "total_launches": 3,
+            "updated_at": "2026-11-02T01:47:47.327246881Z"
+          },
+          "journal_reservation_bytes": 0,
+          "machine": {
+            "architecture": "amd64",
+            "created_at": "2026-11-02T01:47:02.936836077Z",
+            "guest_protocol": 1,
+            "guest_user": "dev",
+            "id": "face00000000000000000000000000a0",
+            "kernel_release": "6.18.56-forge",
+            "mac": "02:fc:00:00:00:3a",
+            "owner_uid": 1000,
+            "request_id": "face0000000000000000000000000071",
+            "runtime_version": "1.17.0",
+            "spec": {
+              "cpus": 2,
+              "disk_gib": 80,
+              "guest_identity": 1,
+              "image_sha256": "6314f595a0f38f99109104c1195f152f0037e65c4c23487f97b5d8a1cfdfb220",
+              "kernel_sha256": "6dadc666358b2ec9a44f87510eeeaff31308c71f7131ca2b4a22eecaec025a98",
+              "memory_mib": 4096,
+              "name": "fc-final-smoke-20261102",
+              "purpose": "generation-clone",
+              "vmm_sha256": "46f0bc35ad067dddac2c786d27b3fe15744510b42f2841854d79645fe88506ff"
+            },
+            "state": "defined",
+            "vsock_cid": 58
+          },
+          "memory_limit_bytes": 4831838208,
+          "network_cleanup": {
+            "id": "face0000000000000000000000000014",
+            "stage": "ready",
+            "updated_at": "2026-11-02T01:47:49.105198298Z"
+          },
+          "physical_state": "stopped",
+          "process_retirement": {
+            "id": "face0000000000000000000000000092",
+            "stage": "inactive",
+            "updated_at": "2026-11-02T01:47:44.090754324Z"
+          },
+          "reason": "machine-retired",
+          "retirement": {
+            "account_cleanup_id": "face0000000000000000000000000041",
+            "actor_uid": 1000,
+            "id": "face0000000000000000000000000037",
+            "machine": {
+              "architecture": "amd64",
+              "created_at": "2026-11-02T01:47:02.936836077Z",
+              "guest_protocol": 1,
+              "guest_user": "dev",
+              "id": "face00000000000000000000000000a0",
+              "kernel_release": "6.18.56-forge",
+              "mac": "02:fc:00:00:00:3a",
+              "owner_uid": 1000,
+              "request_id": "face0000000000000000000000000071",
+              "runtime_version": "1.17.0",
+              "spec": {
+                "cpus": 2,
+                "disk_gib": 80,
+                "guest_identity": 1,
+                "image_sha256": "6314f595a0f38f99109104c1195f152f0037e65c4c23487f97b5d8a1cfdfb220",
+                "kernel_sha256": "6dadc666358b2ec9a44f87510eeeaff31308c71f7131ca2b4a22eecaec025a98",
+                "memory_mib": 4096,
+                "name": "fc-final-smoke-20261102",
+                "purpose": "generation-clone",
+                "vmm_sha256": "46f0bc35ad067dddac2c786d27b3fe15744510b42f2841854d79645fe88506ff"
+              },
+              "state": "defined",
+              "vsock_cid": 58
+            },
+            "request_id": "face000000000000000000000000006c",
+            "reservation_id": "face0000000000000000000000000021",
+            "retired_at": "2026-11-02T01:47:53.226390482Z"
+          },
+          "root_disk": {
+            "actor_uid": 1000,
+            "capacity_bytes": 85899345920,
+            "clone_source": {
+              "bytes": 85899345920,
+              "generation_id": "face000000000000000000000000004a",
+              "layout_id": "face0000000000000000000000000067",
+              "machine_id": "face0000000000000000000000000019",
+              "position": 0,
+              "snapshot_guid": "100032",
+              "snapshot_id": "face0000000000000000000000000053",
+              "volume_guid": "100003",
+              "volume_id": "face000000000000000000000000006b"
+            },
+            "created_at": "2026-11-02T01:47:02.975613014Z",
+            "guid": "100007",
+            "id": "face0000000000000000000000000031",
+            "machine_id": "face00000000000000000000000000a0",
+            "origin_guid": "100032",
+            "stage": "ready",
+            "store_id": "face0000000000000000000000000060",
+            "template_id": "face0000000000000000000000000040",
+            "updated_at": "2026-11-02T01:47:03.210585828Z"
+          },
+          "snapshot_reservation_bytes": 0,
+          "source": "journal",
+          "state": "destroyed",
+          "storage_cleanup": {
+            "id": "face0000000000000000000000000087",
+            "reviewed_objects": 1,
+            "stage": "ready",
+            "updated_at": "2026-11-02T01:47:50.625233833Z"
+          }
+        },
+        {
+          "address": "172.31.240.27",
+          "attempt_id": "face0000000000000000000000000051",
+          "attempt_mode": "machine",
+          "attempt_started_at": "2026-11-01T18:09:23.237588839Z",
+          "control_ready": false,
+          "desired": "running",
+          "error_code": "vmm-exited",
+          "journal_reservation_bytes": 0,
+          "journal_updated_at": "2026-11-07T07:17:13.428071727Z",
+          "machine": {
+            "architecture": "amd64",
+            "created_at": "2026-10-30T16:32:34.306851383Z",
+            "guest_protocol": 1,
+            "guest_user": "dev-user",
+            "id": "face000000000000000000000000007a",
+            "kernel_release": "6.18.56-forge",
+            "mac": "02:fc:00:00:00:2b",
+            "owner_uid": 1000,
+            "request_id": "face000000000000000000000000002c",
+            "runtime_version": "1.17.0",
+            "spec": {
+              "cpus": 2,
+              "disk_gib": 8,
+              "image_sha256": "3bed14c77d18614647305250421d74fec2ade89789c3cfa03629b377e939260d",
+              "kernel_sha256": "6dadc666358b2ec9a44f87510eeeaff31308c71f7131ca2b4a22eecaec025a98",
+              "memory_mib": 512,
+              "name": "fc-reboot-cold-aedf1a",
+              "vmm_sha256": "46f0bc35ad067dddac2c786d27b3fe15744510b42f2841854d79645fe88506ff"
+            },
+            "state": "defined",
+            "vsock_cid": 43
+          },
+          "memory_limit_bytes": 1073741824,
+          "reason": "vmm-exited",
+          "root_disk": {
+            "actor_uid": 1000,
+            "capacity_bytes": 8589934592,
+            "created_at": "2026-10-30T16:32:34.937315155Z",
+            "guid": "100016",
+            "id": "face000000000000000000000000005d",
+            "machine_id": "face000000000000000000000000007a",
+            "origin_guid": "100034",
+            "stage": "ready",
+            "store_id": "face0000000000000000000000000060",
+            "template_id": "face000000000000000000000000007f",
+            "updated_at": "2026-10-30T16:32:35.077546125Z"
+          },
+          "snapshot_reservation_bytes": 0,
+          "source": "journal",
+          "stage": "exited",
+          "state": "failed"
+        },
+        {
+          "address": "172.31.240.30",
+          "attempt_id": "face0000000000000000000000000003",
+          "attempt_mode": "machine",
+          "attempt_started_at": "2026-11-05T21:49:44.343990971Z",
+          "control_ready": false,
+          "desired": "suspended",
+          "journal_reservation_bytes": 0,
+          "journal_updated_at": "2026-11-06T18:54:57.279818029Z",
+          "machine": {
+            "architecture": "amd64",
+            "created_at": "2026-11-01T20:36:18.083781912Z",
+            "guest_protocol": 1,
+            "guest_user": "dev",
+            "id": "face0000000000000000000000000028",
+            "kernel_release": "6.18.56-forge",
+            "mac": "02:fc:00:00:00:2e",
+            "owner_uid": 1000,
+            "request_id": "face0000000000000000000000000059",
+            "runtime_version": "1.17.0",
+            "spec": {
+              "cpus": 6,
+              "disk_gib": 80,
+              "image_sha256": "6314f595a0f38f99109104c1195f152f0037e65c4c23487f97b5d8a1cfdfb220",
+              "kernel_sha256": "6dadc666358b2ec9a44f87510eeeaff31308c71f7131ca2b4a22eecaec025a98",
+              "memory_mib": 10240,
+              "name": "int-0001",
+              "vmm_sha256": "46f0bc35ad067dddac2c786d27b3fe15744510b42f2841854d79645fe88506ff"
+            },
+            "state": "defined",
+            "vsock_cid": 46
+          },
+          "memory_limit_bytes": 11274289152,
+          "physical_state": "stopped",
+          "reason": "suspension-ready",
+          "root_disk": {
+            "actor_uid": 1000,
+            "capacity_bytes": 85899345920,
+            "created_at": "2026-11-01T20:36:31.800504234Z",
+            "guid": "100020",
+            "id": "face0000000000000000000000000010",
+            "machine_id": "face0000000000000000000000000028",
+            "origin_guid": "100008",
+            "stage": "ready",
+            "store_id": "face0000000000000000000000000060",
+            "template_id": "face0000000000000000000000000040",
+            "updated_at": "2026-11-01T20:36:31.951683861Z"
+          },
+          "snapshot_reservation_bytes": 0,
+          "source": "journal",
+          "stage": "stopped",
+          "state": "suspended",
+          "suspension": {
+            "id": "face0000000000000000000000000025",
+            "saved_bytes": 10737478329,
+            "saved_physical_bytes": 10737483776,
+            "stage": "ready",
+            "updated_at": "2026-11-06T18:55:02.885054404Z"
+          }
+        },
+        {
+          "address": "172.31.240.31",
+          "attempt_id": "face0000000000000000000000000035",
+          "attempt_mode": "machine",
+          "attempt_started_at": "2026-11-07T16:23:58.954810634Z",
+          "control_ready": true,
+          "desired": "running",
+          "guest_version": "dev",
+          "journal_reservation_bytes": 11274289152,
+          "journal_updated_at": "2026-11-07T16:24:07.462614879Z",
+          "machine": {
+            "architecture": "amd64",
+            "created_at": "2026-11-01T21:17:03.718221202Z",
+            "guest_protocol": 1,
+            "guest_user": "dev",
+            "id": "face0000000000000000000000000078",
+            "kernel_release": "6.18.56-forge",
+            "mac": "02:fc:00:00:00:2f",
+            "owner_uid": 1000,
+            "request_id": "face0000000000000000000000000074",
+            "runtime_version": "1.17.0",
+            "spec": {
+              "cpus": 6,
+              "disk_gib": 80,
+              "image_sha256": "6314f595a0f38f99109104c1195f152f0037e65c4c23487f97b5d8a1cfdfb220",
+              "kernel_sha256": "6dadc666358b2ec9a44f87510eeeaff31308c71f7131ca2b4a22eecaec025a98",
+              "memory_mib": 10240,
+              "name": "int-0002",
+              "vmm_sha256": "46f0bc35ad067dddac2c786d27b3fe15744510b42f2841854d79645fe88506ff"
+            },
+            "state": "defined",
+            "vsock_cid": 47
+          },
+          "memory_current_bytes": 7607930880,
+          "memory_limit_bytes": 11274289152,
+          "root_disk": {
+            "actor_uid": 1000,
+            "capacity_bytes": 85899345920,
+            "created_at": "2026-11-01T21:17:04.401253378Z",
+            "guid": "100019",
+            "id": "face0000000000000000000000000052",
+            "machine_id": "face0000000000000000000000000078",
+            "origin_guid": "100008",
+            "stage": "ready",
+            "store_id": "face0000000000000000000000000060",
+            "template_id": "face0000000000000000000000000040",
+            "updated_at": "2026-11-01T21:17:04.554273568Z"
+          },
+          "snapshot_reservation_bytes": 0,
+          "source": "live",
+          "stage": "running",
+          "state": "running"
+        },
+        {
+          "address": "172.31.240.29",
+          "attempt_id": "face0000000000000000000000000002",
+          "attempt_mode": "machine",
+          "attempt_started_at": "2026-11-03T21:38:55.604941203Z",
+          "control_ready": false,
+          "desired": "suspended",
+          "journal_reservation_bytes": 0,
+          "journal_updated_at": "2026-11-06T18:47:19.219925264Z",
+          "machine": {
+            "architecture": "amd64",
+            "created_at": "2026-11-01T23:50:20.995929317Z",
+            "guest_protocol": 1,
+            "guest_user": "dev",
+            "id": "face0000000000000000000000000064",
+            "kernel_release": "6.18.56-forge",
+            "mac": "02:fc:00:00:00:34",
+            "owner_uid": 1000,
+            "request_id": "face00000000000000000000000000a6",
+            "runtime_version": "1.17.0",
+            "spec": {
+              "cpus": 6,
+              "disk_gib": 80,
+              "image_sha256": "6314f595a0f38f99109104c1195f152f0037e65c4c23487f97b5d8a1cfdfb220",
+              "kernel_sha256": "6dadc666358b2ec9a44f87510eeeaff31308c71f7131ca2b4a22eecaec025a98",
+              "memory_mib": 10240,
+              "name": "int-0005",
+              "vmm_sha256": "46f0bc35ad067dddac2c786d27b3fe15744510b42f2841854d79645fe88506ff"
+            },
+            "state": "defined",
+            "vsock_cid": 52
+          },
+          "memory_limit_bytes": 11274289152,
+          "physical_state": "stopped",
+          "reason": "suspension-ready",
+          "root_disk": {
+            "actor_uid": 1000,
+            "capacity_bytes": 85899345920,
+            "created_at": "2026-11-01T23:50:21.569489588Z",
+            "guid": "100024",
+            "id": "face000000000000000000000000000e",
+            "machine_id": "face0000000000000000000000000064",
+            "origin_guid": "100008",
+            "stage": "ready",
+            "store_id": "face0000000000000000000000000060",
+            "template_id": "face0000000000000000000000000040",
+            "updated_at": "2026-11-01T23:50:21.732633719Z"
+          },
+          "snapshot_reservation_bytes": 0,
+          "source": "journal",
+          "stage": "stopped",
+          "state": "suspended",
+          "suspension": {
+            "id": "face00000000000000000000000000a2",
+            "saved_bytes": 10737493519,
+            "saved_physical_bytes": 10737504256,
+            "stage": "ready",
+            "updated_at": "2026-11-06T18:47:24.692444665Z"
+          }
+        },
+        {
+          "account_cleanup": {
+            "id": "face0000000000000000000000000016",
+            "stage": "ready",
+            "updated_at": "2026-11-02T18:10:02.447251063Z"
+          },
+          "control_ready": false,
+          "desired": "destroyed",
+          "destruction_reservation": {
+            "id": "face000000000000000000000000002b",
+            "stage": "held",
+            "updated_at": "2026-11-02T18:09:45.209434211Z"
+          },
+          "file_cleanup": {
+            "completed_launches": 6,
+            "id": "face0000000000000000000000000049",
+            "stage": "ready",
+            "total_launches": 6,
+            "updated_at": "2026-11-02T18:09:51.751115958Z"
+          },
+          "journal_reservation_bytes": 0,
+          "machine": {
+            "architecture": "amd64",
+            "created_at": "2026-11-02T00:39:57.333021896Z",
+            "guest_protocol": 1,
+            "guest_user": "dev",
+            "id": "face0000000000000000000000000019",
+            "kernel_release": "6.18.56-forge",
+            "mac": "02:fc:00:00:00:37",
+            "owner_uid": 1000,
+            "request_id": "face000000000000000000000000005e",
+            "runtime_version": "1.17.0",
+            "spec": {
+              "cpus": 8,
+              "disk_gib": 80,
+              "image_sha256": "6314f595a0f38f99109104c1195f152f0037e65c4c23487f97b5d8a1cfdfb220",
+              "kernel_sha256": "6dadc666358b2ec9a44f87510eeeaff31308c71f7131ca2b4a22eecaec025a98",
+              "memory_mib": 12288,
+              "name": "seed",
+              "vmm_sha256": "46f0bc35ad067dddac2c786d27b3fe15744510b42f2841854d79645fe88506ff"
+            },
+            "state": "defined",
+            "vsock_cid": 55
+          },
+          "memory_limit_bytes": 13421772800,
+          "network_cleanup": {
+            "id": "face0000000000000000000000000096",
+            "stage": "ready",
+            "updated_at": "2026-11-02T18:09:54.158047261Z"
+          },
+          "physical_state": "stopped",
+          "process_retirement": {
+            "id": "face0000000000000000000000000012",
+            "stage": "inactive",
+            "updated_at": "2026-11-02T18:09:45.528338418Z"
+          },
+          "reason": "machine-retired",
+          "retirement": {
+            "account_cleanup_id": "face0000000000000000000000000016",
+            "actor_uid": 1000,
+            "id": "face0000000000000000000000000005",
+            "machine": {
+              "architecture": "amd64",
+              "created_at": "2026-11-02T00:39:57.333021896Z",
+              "guest_protocol": 1,
+              "guest_user": "dev",
+              "id": "face0000000000000000000000000019",
+              "kernel_release": "6.18.56-forge",
+              "mac": "02:fc:00:00:00:37",
+              "owner_uid": 1000,
+              "request_id": "face000000000000000000000000005e",
+              "runtime_version": "1.17.0",
+              "spec": {
+                "cpus": 8,
+                "disk_gib": 80,
+                "image_sha256": "6314f595a0f38f99109104c1195f152f0037e65c4c23487f97b5d8a1cfdfb220",
+                "kernel_sha256": "6dadc666358b2ec9a44f87510eeeaff31308c71f7131ca2b4a22eecaec025a98",
+                "memory_mib": 12288,
+                "name": "seed",
+                "vmm_sha256": "46f0bc35ad067dddac2c786d27b3fe15744510b42f2841854d79645fe88506ff"
+              },
+              "state": "defined",
+              "vsock_cid": 55
+            },
+            "request_id": "face000000000000000000000000008e",
+            "reservation_id": "face000000000000000000000000002b",
+            "retired_at": "2026-11-02T18:10:04.273878223Z"
+          },
+          "root_disk": {
+            "actor_uid": 1000,
+            "capacity_bytes": 85899345920,
+            "created_at": "2026-11-02T00:39:57.909622129Z",
+            "guid": "100003",
+            "id": "face000000000000000000000000006b",
+            "machine_id": "face0000000000000000000000000019",
+            "origin_guid": "100008",
+            "stage": "ready",
+            "store_id": "face0000000000000000000000000060",
+            "template_id": "face0000000000000000000000000040",
+            "updated_at": "2026-11-02T00:39:58.068933897Z"
+          },
+          "snapshot_reservation_bytes": 0,
+          "source": "journal",
+          "state": "destroyed",
+          "storage_cleanup": {
+            "id": "face0000000000000000000000000057",
+            "reviewed_objects": 6,
+            "stage": "ready",
+            "updated_at": "2026-11-02T18:10:00.226570655Z"
+          }
+        }
+      ],
+      "started_at": "2026-11-07T16:24:11.64604423Z",
+      "totals": {
+        "configured_cpus": 163,
+        "configured_memory_bytes": 254074159104,
+        "journal_reservation_bytes": 11274289152,
+        "measured_memory_bytes": 7607930880,
+        "saved_state_bytes": 87510560602,
+        "saved_state_physical_bytes": 87510642688,
+        "unknown_memory_count": 37,
+        "unknown_saved_state_count": 4
+      }
+    },
+    "headers": {
+      "Content-Type": "application/json",
+      "Transfer-Encoding": "chunked",
+      "X-Sw-Runtime-Protocol": "1"
+    },
+    "status": 200
+  },
+  "took_ms": 314
+}

@@ -1,0 +1,42 @@
+[package]
+name = "sw-bundle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Both sides of the provider protocol: the framing, the wire types, the daemon's adapter that makes a started provider bundle an Instance, and a provider process's serve loop."
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The planted bug the security tests must catch (K4 phase 1): no bound on what a peer leaves
+# waiting. forge-extensions' planted feature enables it; never in forged's graph.
+planted = []
+# The helpers a kind's tests run its bundle through: its executable as a real process, a
+# loopback in this process, and the settled instance the conformance suite polls.
+testing = ["tokio/process", "tokio/rt-multi-thread"]
+
+[dependencies]
+# Bytes on the wire travel as base64.
+base64.workspace = true
+sw-compute = { path = "../../core/compute" }
+sw-conditions = { path = "../../core/conditions" }
+# The manifest's RFC 8785 digest, which a provider process says hello with.
+sw-digest = { path = "../../core/digest" }
+sw-kernel-types = { path = "../../core/kernel-types" }
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# A streamed input's SHA-256.
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+sw-bundle = { path = ".", features = ["testing"] }
+# The tests' attempts.
+sw-kernel-types = { path = "../../core/kernel-types", features = ["faults"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+
+[lints]
+workspace = true

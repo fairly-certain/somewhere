@@ -1,0 +1,12 @@
+{
+  "addresses": [
+    "198.18.34.33"
+  ],
+  "contract_version": 9,
+  "gateway": "100.64.0.1",
+  "host": "demo.app.staging-ns24.corp.example.com",
+  "https": "HTTP 200 from 198.18.34.33:443, certificate verified",
+  "resolver_guard": "present (corp.example.com)",
+  "route_interface": "utun4",
+  "verdict": "via-gateway"
+}

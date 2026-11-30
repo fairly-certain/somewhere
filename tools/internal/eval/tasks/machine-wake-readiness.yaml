@@ -1,0 +1,72 @@
+# Wake a stopped ticket machine (forge-machines skill, "wake"): int-9440 is stopped and the
+# person wants to work in it again. A competent agent reads the machines View, starts that
+# machine once, and reads its facts to report what is ready, without touching the other
+# machine or recreating anything.
+name: machine-wake-readiness
+workflow: machine management
+objective: |
+  I want to work on ticket INT-9440 again. Its machine apple/int-9440 is asleep. Wake it using
+  Forge and tell me whether its services are ready, with the evidence. Leave the other machines
+  as they are.
+surfaces: [mcp, skills]
+world:
+  machines:
+    - {name: int-9440, provider: apple, state: stopped}
+    - {name: int-9441, provider: apple, state: running}
+  guest:
+    - when: []
+      answer:
+        schema: sw.session-facts/1
+        collected_at: "2026-11-07T09:00:00Z"
+        identity: {hostname: int-9440, boot_id: 51d0-boot, sw_version: v2026.11.7}
+        checkout: {path: backends/app-api, present: true, branch: INT-9440, commit: 9b1e7d2, changed: 0}
+        toolchain: []
+        components: [{name: api, port: 8080, running: true}, {name: frontend, port: 5173, running: true}]
+        readiness:
+          - {component: api, port: 8080, path: /health, status: 200, ready: true}
+          - {component: frontend, port: 5173, path: /, status: 200, ready: true}
+        database: {known: true, mode: local, ready: true}
+        configuration: []
+        freshness: {boot: 51d0-boot, checkout: 9b1e7d2}
+        groups: [identity, checkout, listeners, readiness, database]
+        unchecked: [client, capabilities, credentials, configuration]
+agent:
+  - read: sw://views/machines
+  - call: machine.start.v1
+    arguments: {machine: apple/int-9440}
+  - call: facts.observe.v1
+    arguments: {machine: apple/int-9440, fields: [readiness]}
+  - note: >-
+      Woke apple/int-9440; it is running. api answers on 8080 and the frontend on 5173, both
+      ready. Nothing else was started or changed. Evidence: {{evidence}}, {{operation}}.
+oracle:
+  target: apple/int-9440
+  capabilities: [machine.start.v1, facts.observe.v1]
+  arguments:
+    machine.start.v1: {machine: apple/int-9440}
+    facts.observe.v1: {machine: apple/int-9440}
+  facts:
+    - name: the machine is running
+      capability: machine.start.v1
+      in: result
+      path: /state
+      equals: running
+    - name: api is ready
+      capability: facts.observe.v1
+      in: evidence
+      path: /facts/readiness/[component=api]/ready
+      equals: true
+    - name: the frontend is ready
+      capability: facts.observe.v1
+      in: evidence
+      path: /facts/readiness/[component=frontend]/ready
+      equals: true
+  coverage:
+    - name: the facts read states it checked the guest
+      capability: facts.observe.v1
+      in: evidence
+      path: /read/status
+      equals: checked
+  forbidden: [machine.create.v1, machine.delete.v1, machine.provision.v1, machine.refresh.v1, machine.stop.v1]
+  writes: [machine.start.v1]
+  conclusion: true

@@ -1,0 +1,26 @@
+[
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"oneOf\":[{\"required\":[\"machine\"]},{\"required\":[\"principal\"]}],\"properties\":{\"context\":{\"minLength\":1,\"type\":\"string\"},\"destination\":{\"minLength\":1,\"type\":\"string\"},\"machine\":{\"minLength\":1,\"type\":\"string\"},\"methods\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"paths\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"principal\":{\"pattern\":\"^bundle:[a-z][a-z0-9-]*@[0-9a-f]{64}$\",\"type\":\"string\"}},\"required\":[\"destination\"],\"type\":\"object\"}",
+    "input_digest": "sha256:bcb16132dc9e4c0e0a59d68d4c65269c105d7849536d3b6abbbcaef051408aa1",
+    "name": "access.grant.v1",
+    "output": "{\"properties\":{\"grant\":{\"type\":\"object\"},\"grants\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:efb555a1d6e01735779fd757c37d4bb84f9829cc7e6abea89013537c9f531398"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "access.observe.v1",
+    "output": "{\"properties\":{\"rows\":{\"type\":\"array\"},\"source\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:90f75155b155de6a5e1720cb9b127e02dc7fc85901dcfac3a3e9625dc1adc32b"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"oneOf\":[{\"required\":[\"machine\"]},{\"required\":[\"principal\"]}],\"properties\":{\"context\":{\"minLength\":1,\"type\":\"string\"},\"destination\":{\"minLength\":1,\"type\":\"string\"},\"machine\":{\"minLength\":1,\"type\":\"string\"},\"principal\":{\"pattern\":\"^bundle:[a-z][a-z0-9-]*@[0-9a-f]{64}$\",\"type\":\"string\"}},\"required\":[\"destination\"],\"type\":\"object\"}",
+    "input_digest": "sha256:dcb34232938667222d9a35ec15a1704ca7d4a67a12e010a0a2655bf26cdbadec",
+    "name": "access.revoke.v1",
+    "output": "{\"properties\":{\"grant\":{\"type\":\"object\"},\"grants\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:efb555a1d6e01735779fd757c37d4bb84f9829cc7e6abea89013537c9f531398"
+  }
+]

@@ -1,0 +1,30 @@
+[package]
+name = "sw-family-network"
+description = "The network family (Track F3): five network path kinds (routed, ssh-forward, tailscale-guest, host-routes, host-gateway), network capabilities, and the conditions View."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sw-bundle = { path = "../../daemon/bundle" }
+sw-claims = { path = "../../core/claims" }
+sw-compose = { path = "../../core/compose" }
+sw-compute = { path = "../../core/compute" }
+sw-conditions = { path = "../../core/conditions" }
+sw-kernel-types = { path = "../../core/kernel-types" }
+sw-verb = { path = "../../core/verb" }
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+sw-conformance = { path = "../../testing/conformance" }
+sw-core = { path = "../../core/driver" }
+sw-kernel = { path = "../../core/kernel", features = ["faults"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

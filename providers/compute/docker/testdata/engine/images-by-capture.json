@@ -1,0 +1,42 @@
+{
+  "recorded_at": "2026-11-10T16:32:42Z",
+  "request": {
+    "headers": {},
+    "method": "GET",
+    "path": "/v1.56/images/json?filters=%7B%22label%22%3A%5B%22dev.fairlycertain.somewhere.instance%3Drecording%22%2C%22dev.fairlycertain.somewhere.capture%3D0123456789abcdef0123456789abcdef%22%5D%7D"
+  },
+  "response": {
+    "body": [
+      {
+        "Containers": 0,
+        "Created": 1794328362,
+        "Descriptor": {
+          "digest": "sha256:9539ce386f7c05aef0306d829e266ac3e23b6f50de19f5303d3b74f0c96115a8",
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "size": 744
+        },
+        "Id": "sha256:9539ce386f7c05aef0306d829e266ac3e23b6f50de19f5303d3b74f0c96115a8",
+        "Labels": {
+          "dev.fairlycertain.somewhere.attempt": "0123456789abcdef0123456789abcdef",
+          "dev.fairlycertain.somewhere.capture": "0123456789abcdef0123456789abcdef",
+          "dev.fairlycertain.somewhere.instance": "recording",
+          "dev.fairlycertain.somewhere.resource": "rec"
+        },
+        "ParentId": "sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec",
+        "RepoDigests": [
+          "forge-docker-test-rec@sha256:9539ce386f7c05aef0306d829e266ac3e23b6f50de19f5303d3b74f0c96115a8"
+        ],
+        "RepoTags": [
+          "forge-docker-test-rec:capture-0123456789abcdef"
+        ],
+        "SharedSize": -1,
+        "Size": 6804832
+      }
+    ],
+    "headers": {
+      "Api-Version": "1.56",
+      "Content-Type": "application/json"
+    },
+    "status": 200
+  }
+}

@@ -1,0 +1,15 @@
+[workspace]
+name = "requires-trust"
+setup = "pnpm install"
+
+[services.api]
+cmd = ["pnpm", "start"]
+port = 3000
+
+[requires]
+destinations = ["registry.npmjs.org", "api.github.com", "api.github.com"]
+secrets = ["NPM_TOKEN", "GITHUB_READ_TOKEN"]
+vpn = "corp-vpn"
+network = ["corp-vpn"]
+providers = ["cloud-pool"]
+bundles = ["org-qa-pack"]

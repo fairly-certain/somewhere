@@ -1,0 +1,517 @@
+//! Local Docker Engine Unix socket discovery.
+//!
+//! When an instance's configuration explicitly names `socket`, that path is honored verbatim.
+//! When `socket` is omitted and `DOCKER_HOST` is explicitly set (non-empty), `DOCKER_HOST` is
+//! enforced fail-closed with no fallback to other sockets: a local absolute `unix:///...` path
+//! is returned verbatim (even if missing) and any unsupported scheme (`tcp://`, `ssh://`,
+//! relative path) returns [`SocketError::UnsupportedDockerHost`].
+//!
+//! Otherwise discovery probes the standard rootless and desktop Unix socket locations in
+//! deterministic priority order (verifying symlink/socket ownership against `euid` or `root`
+//! and a live listener) before falling back to [`crate::DEFAULT_SOCKET`]:
+//!
+//! 1. `$XDG_RUNTIME_DIR/docker.sock` (rootless Docker on Linux)
+//! 2. `$HOME/.docker/run/docker.sock` (Docker Desktop on macOS/Linux)
+//! 3. `$HOME/.orbstack/run/docker.sock` (OrbStack on macOS)
+//! 4. `$HOME/.colima/default/docker.sock` (Colima on macOS/Linux)
+//! 5. `/var/run/docker.sock` (system daemon default)
+
+use std::path::{Path, PathBuf};
+
+use crate::DEFAULT_SOCKET;
+
+/// Failure resolving the Docker Engine socket from environment configuration.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SocketError {
+    /// `DOCKER_HOST` was set to a scheme or path this Unix-socket provider does not support.
+    #[error(
+        "unsupported DOCKER_HOST {value:?}: only local absolute unix:///... sockets are supported"
+    )]
+    UnsupportedDockerHost { value: String },
+    /// Auto-discovery found no usable socket and [`DEFAULT_SOCKET`] exists on disk but failed
+    /// ownership, symlink, or liveness checks.
+    #[error(
+        "no usable Docker socket found: {rejected} exists on disk but failed ownership or liveness checks"
+    )]
+    NoUsableSocket { rejected: PathBuf },
+}
+
+/// Environment inputs consulted during default Docker socket discovery.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SocketEnv {
+    pub docker_host: Option<String>,
+    pub xdg_runtime_dir: Option<PathBuf>,
+    pub home: Option<PathBuf>,
+}
+
+impl SocketEnv {
+    /// Reads `DOCKER_HOST`, `XDG_RUNTIME_DIR` and `HOME` from the current process environment.
+    pub fn from_process() -> Self {
+        Self {
+            docker_host: std::env::var("DOCKER_HOST").ok(),
+            xdg_runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            home: std::env::var_os("HOME").map(PathBuf::from),
+        }
+    }
+}
+
+/// Extracts a local absolute Unix socket path from a `DOCKER_HOST` value such as
+/// `unix:///run/user/1000/docker.sock`. Non-Unix schemes (`tcp://`, `ssh://`, etc.), empty
+/// paths, and relative paths return `None`.
+pub fn parse_docker_host_unix(value: &str) -> Option<PathBuf> {
+    let trimmed = value.trim();
+    let rest = trimmed.strip_prefix("unix://")?;
+    if rest.starts_with('/') && rest.len() > 1 {
+        Some(PathBuf::from(rest))
+    } else {
+        None
+    }
+}
+
+/// Ordered, deduplicated Unix socket candidates for default discovery under `env`.
+///
+/// When `DOCKER_HOST` is explicitly set (non-empty), no other candidates are included so
+/// callers never silently fall through to `/var/run/docker.sock`.
+pub fn socket_candidates(env: &SocketEnv) -> Vec<PathBuf> {
+    if let Some(raw) = env
+        .docker_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return parse_docker_host_unix(raw).into_iter().collect();
+    }
+
+    let mut candidates = Vec::new();
+    let mut push = |path: PathBuf| {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    };
+
+    if let Some(runtime_dir) = env
+        .xdg_runtime_dir
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        push(runtime_dir.join("docker.sock"));
+    }
+    if let Some(home) = env.home.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+        push(home.join(".docker/run/docker.sock"));
+        push(home.join(".orbstack/run/docker.sock"));
+        push(home.join(".colima/default/docker.sock"));
+    }
+    push(PathBuf::from(DEFAULT_SOCKET));
+    candidates
+}
+
+/// Resolves the engine Unix socket using injected `env`, a `usable` probe, and a
+/// `present_on_disk` probe, failing closed on unsupported `DOCKER_HOST` values or when
+/// [`DEFAULT_SOCKET`] exists on disk and failed `usable`.
+///
+/// - An explicit `configured` socket is always returned verbatim without consulting `env` or
+///   probes.
+/// - A non-empty `env.docker_host` is honored fail-closed with zero fallback: valid
+///   `unix:///...` paths return `Ok(path)` verbatim even when absent, and unsupported schemes
+///   return `Err(SocketError::UnsupportedDockerHost)`.
+/// - Otherwise the first candidate in [`socket_candidates`] for which `usable` returns `true`
+///   is selected. If none are usable and `present_on_disk(DEFAULT_SOCKET)` is `true`, returns
+///   `Err(SocketError::NoUsableSocket)` so auto-discovery NEVER falls back to a rejected
+///   `/var/run/docker.sock`. Only when `DEFAULT_SOCKET` does not exist on disk at all does it
+///   return `Ok(PathBuf::from(DEFAULT_SOCKET))`.
+pub fn resolve_socket_checked_with_probe<F, P>(
+    configured: Option<&Path>,
+    env: &SocketEnv,
+    usable: F,
+    present_on_disk: P,
+) -> Result<PathBuf, SocketError>
+where
+    F: Fn(&Path) -> bool,
+    P: Fn(&Path) -> bool,
+{
+    if let Some(explicit) = configured {
+        return Ok(explicit.to_path_buf());
+    }
+    if let Some(raw) = env
+        .docker_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return parse_docker_host_unix(raw).ok_or_else(|| SocketError::UnsupportedDockerHost {
+            value: raw.to_owned(),
+        });
+    }
+    if let Some(found) = socket_candidates(env)
+        .into_iter()
+        .find(|candidate| usable(candidate))
+    {
+        return Ok(found);
+    }
+    let default = PathBuf::from(DEFAULT_SOCKET);
+    if present_on_disk(&default) {
+        return Err(SocketError::NoUsableSocket { rejected: default });
+    }
+    Ok(default)
+}
+
+/// Resolves the engine Unix socket using injected `env` and an `exists` probe, failing closed
+/// on unsupported `DOCKER_HOST` values.
+pub fn resolve_socket_checked_with<F>(
+    configured: Option<&Path>,
+    env: &SocketEnv,
+    exists: F,
+) -> Result<PathBuf, SocketError>
+where
+    F: Fn(&Path) -> bool,
+{
+    resolve_socket_checked_with_probe(configured, env, exists, |_| false)
+}
+
+fn error_fallback_path(err: &SocketError) -> PathBuf {
+    match err {
+        SocketError::UnsupportedDockerHost { .. } => {
+            PathBuf::from("/dev/null/unsupported-docker-host")
+        }
+        SocketError::NoUsableSocket { .. } => PathBuf::from("/dev/null/no-usable-docker-socket"),
+    }
+}
+
+/// Resolves the engine Unix socket using injected `env` and an `exists` probe.
+///
+/// Prefer [`resolve_socket_checked_with_probe`] to distinguish unsupported `DOCKER_HOST` values
+/// and rejected `/var/run/docker.sock` paths.
+pub fn resolve_socket_with<F>(configured: Option<&Path>, env: &SocketEnv, exists: F) -> PathBuf
+where
+    F: Fn(&Path) -> bool,
+{
+    resolve_socket_checked_with(configured, env, exists)
+        .unwrap_or_else(|err| error_fallback_path(&err))
+}
+
+fn path_present_on_disk(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+#[cfg(unix)]
+mod euid {
+    #[allow(unsafe_code)]
+    pub(super) fn current_euid() -> u32 {
+        // SAFETY: POSIX geteuid(2) is thread-safe, takes no arguments, never fails, and has no preconditions.
+        unsafe { libc::geteuid() }
+    }
+}
+
+#[cfg(unix)]
+fn current_euid() -> Option<u32> {
+    Some(euid::current_euid())
+}
+
+#[cfg(unix)]
+fn owner_allowed(uid: u32, current_uid: Option<u32>) -> bool {
+    uid == 0 || current_uid == Some(uid)
+}
+
+#[cfg(unix)]
+fn is_trusted_unix_socket_for_uid(path: &Path, current_uid: Option<u32>) -> bool {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    let Ok(link_meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if link_meta.file_type().is_symlink() {
+        if !owner_allowed(link_meta.uid(), current_uid) {
+            return false;
+        }
+        let Ok(target_meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !target_meta.file_type().is_socket() || !owner_allowed(target_meta.uid(), current_uid) {
+            return false;
+        }
+    } else if !link_meta.file_type().is_socket() || !owner_allowed(link_meta.uid(), current_uid) {
+        return false;
+    }
+    std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
+#[cfg(unix)]
+fn is_unix_socket(path: &Path) -> bool {
+    is_trusted_unix_socket_for_uid(path, current_euid())
+}
+
+#[cfg(not(unix))]
+fn is_unix_socket(path: &Path) -> bool {
+    path.exists()
+}
+
+/// Resolves the engine Unix socket against the current process environment and filesystem,
+/// returning an error if `DOCKER_HOST` names an unsupported scheme or if `/var/run/docker.sock`
+/// exists on disk and failed ownership/liveness checks.
+pub fn resolve_socket_checked(configured: Option<&Path>) -> Result<PathBuf, SocketError> {
+    resolve_socket_checked_with_probe(
+        configured,
+        &SocketEnv::from_process(),
+        is_unix_socket,
+        path_present_on_disk,
+    )
+}
+
+/// Resolves the engine Unix socket against the current process environment and filesystem.
+pub fn resolve_socket(configured: Option<&Path>) -> PathBuf {
+    resolve_socket_checked(configured).unwrap_or_else(|err| error_fallback_path(&err))
+}
+
+/// Discovers the default engine Unix socket when configuration omits `socket`.
+pub fn default_socket() -> PathBuf {
+    resolve_socket(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    fn auto_env() -> SocketEnv {
+        SocketEnv {
+            docker_host: None,
+            xdg_runtime_dir: Some(PathBuf::from("/run/user/1000")),
+            home: Some(PathBuf::from("/home/alice")),
+        }
+    }
+
+    #[test]
+    fn parses_only_absolute_unix_docker_host_values() {
+        assert_eq!(
+            parse_docker_host_unix("unix:///run/user/1000/docker.sock"),
+            Some(PathBuf::from("/run/user/1000/docker.sock"))
+        );
+        assert_eq!(
+            parse_docker_host_unix("  unix:///Users/alice/.colima/default/docker.sock  "),
+            Some(PathBuf::from("/Users/alice/.colima/default/docker.sock"))
+        );
+        for ignored in [
+            "",
+            "unix://",
+            "unix:///",
+            "unix://relative/docker.sock",
+            "tcp://127.0.0.1:2375",
+            "ssh://user@host",
+            "/var/run/docker.sock",
+        ] {
+            assert_eq!(parse_docker_host_unix(ignored), None, "{ignored:?}");
+        }
+    }
+
+    #[test]
+    fn candidate_order_is_deterministic_and_includes_orbstack() {
+        assert_eq!(
+            socket_candidates(&auto_env()),
+            vec![
+                PathBuf::from("/run/user/1000/docker.sock"),
+                PathBuf::from("/home/alice/.docker/run/docker.sock"),
+                PathBuf::from("/home/alice/.orbstack/run/docker.sock"),
+                PathBuf::from("/home/alice/.colima/default/docker.sock"),
+                PathBuf::from("/var/run/docker.sock"),
+            ]
+        );
+
+        // Explicit unix DOCKER_HOST yields ONLY that candidate (no fallthrough).
+        let explicit_env = SocketEnv {
+            docker_host: Some("unix:///custom/from-env/docker.sock".into()),
+            xdg_runtime_dir: Some(PathBuf::from("/run/user/1000")),
+            home: Some(PathBuf::from("/home/alice")),
+        };
+        assert_eq!(
+            socket_candidates(&explicit_env),
+            vec![PathBuf::from("/custom/from-env/docker.sock")]
+        );
+
+        // Unsupported non-unix DOCKER_HOST yields no fallback candidates.
+        let tcp_env = SocketEnv {
+            docker_host: Some("tcp://127.0.0.1:2375".into()),
+            xdg_runtime_dir: Some(PathBuf::from("/run/user/1000")),
+            home: Some(PathBuf::from("/home/alice")),
+        };
+        assert!(socket_candidates(&tcp_env).is_empty());
+
+        // Whitespace-only DOCKER_HOST behaves as unset.
+        let blank = SocketEnv {
+            docker_host: Some("   ".into()),
+            xdg_runtime_dir: Some(PathBuf::new()),
+            home: Some(PathBuf::new()),
+        };
+        assert_eq!(
+            socket_candidates(&blank),
+            vec![PathBuf::from("/var/run/docker.sock")]
+        );
+    }
+
+    #[test]
+    fn explicit_config_socket_is_always_honored_verbatim() {
+        let env = SocketEnv {
+            docker_host: Some("tcp://127.0.0.1:2375".into()),
+            xdg_runtime_dir: Some(PathBuf::from("/run/user/1000")),
+            home: Some(PathBuf::from("/home/alice")),
+        };
+        let explicit = Path::new("/explicit/missing/docker.sock");
+        assert_eq!(
+            resolve_socket_checked_with(Some(explicit), &env, |_| true),
+            Ok(PathBuf::from("/explicit/missing/docker.sock"))
+        );
+        assert_eq!(
+            resolve_socket_checked_with(Some(explicit), &env, |_| false),
+            Ok(PathBuf::from("/explicit/missing/docker.sock"))
+        );
+    }
+
+    #[test]
+    fn explicit_docker_host_fails_closed_without_falling_through() {
+        // Missing explicit unix DOCKER_HOST MUST NOT fall through to /var/run/docker.sock.
+        let missing_env = SocketEnv {
+            docker_host: Some("unix:///missing/docker.sock".into()),
+            xdg_runtime_dir: Some(PathBuf::from("/run/user/1000")),
+            home: Some(PathBuf::from("/home/alice")),
+        };
+        assert_eq!(
+            resolve_socket_checked_with(None, &missing_env, |p| p == Path::new(DEFAULT_SOCKET)),
+            Ok(PathBuf::from("/missing/docker.sock"))
+        );
+
+        // Unsupported scheme (tcp://) refuses cleanly instead of falling back.
+        let tcp_env = SocketEnv {
+            docker_host: Some("tcp://127.0.0.1:2375".into()),
+            xdg_runtime_dir: Some(PathBuf::from("/run/user/1000")),
+            home: Some(PathBuf::from("/home/alice")),
+        };
+        let err = resolve_socket_checked_with(None, &tcp_env, |_| true)
+            .expect_err("tcp DOCKER_HOST must fail closed");
+        assert!(err.to_string().contains("DOCKER_HOST"));
+        assert!(err.to_string().contains("tcp://127.0.0.1:2375"));
+    }
+
+    #[test]
+    fn resolution_walks_candidates_in_priority_order_and_falls_back_to_default() {
+        let env = auto_env();
+        let all = [
+            "/run/user/1000/docker.sock",
+            "/home/alice/.docker/run/docker.sock",
+            "/home/alice/.orbstack/run/docker.sock",
+            "/home/alice/.colima/default/docker.sock",
+            "/var/run/docker.sock",
+        ];
+        // Drop candidates from the front one by one and verify each tier wins next.
+        for drop in 0..all.len() {
+            let present: BTreeSet<PathBuf> = all[drop..].iter().map(PathBuf::from).collect();
+            assert_eq!(
+                resolve_socket_checked_with(None, &env, |p| present.contains(p)),
+                Ok(PathBuf::from(all[drop])),
+                "tier {drop}"
+            );
+        }
+        // When no candidate exists, fall back to DEFAULT_SOCKET.
+        assert_eq!(
+            resolve_socket_checked_with(None, &env, |_| false),
+            Ok(PathBuf::from(DEFAULT_SOCKET))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_ownership_symlink_and_liveness_checks() {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("docker.sock");
+        let link_path = dir.path().join("docker-link.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+        std::os::unix::fs::symlink(&sock_path, &link_path).expect("symlink");
+
+        let actual_uid = std::fs::metadata(&sock_path).expect("meta").uid();
+        let foreign_uid = actual_uid.wrapping_add(1).max(1);
+
+        // Current user's own live socket and symlink are trusted.
+        assert!(is_trusted_unix_socket_for_uid(&sock_path, Some(actual_uid)));
+        assert!(is_trusted_unix_socket_for_uid(&link_path, Some(actual_uid)));
+
+        // Owner check admits root (uid 0) and rejects foreign non-root UIDs.
+        assert!(owner_allowed(0, Some(foreign_uid)));
+        assert!(owner_allowed(foreign_uid, Some(foreign_uid)));
+        assert!(!owner_allowed(actual_uid.max(1), Some(foreign_uid)));
+        if actual_uid != 0 {
+            assert!(
+                !is_trusted_unix_socket_for_uid(&sock_path, Some(foreign_uid)),
+                "socket owned by another non-root UID must be rejected"
+            );
+            assert!(
+                !is_trusted_unix_socket_for_uid(&link_path, Some(foreign_uid)),
+                "symlink/target owned by another non-root UID must be rejected"
+            );
+        }
+
+        // Stale socket file with no live listener is rejected.
+        drop(listener);
+        assert!(
+            !is_trusted_unix_socket_for_uid(&sock_path, Some(actual_uid)),
+            "stale socket without a live listener must be skipped"
+        );
+    }
+
+    #[test]
+    fn rejected_default_socket_on_disk_fails_closed_instead_of_falling_back() {
+        let env = auto_env();
+        // When /var/run/docker.sock exists on disk and failed usable (e.g. foreign UID,
+        // dangling symlink, or dead socket), auto-discovery MUST refuse it rather than
+        // falling back to DEFAULT_SOCKET.
+        let err = resolve_socket_checked_with_probe(
+            None,
+            &env,
+            |_| false,
+            |p| p == Path::new(DEFAULT_SOCKET),
+        )
+        .expect_err("rejected /var/run/docker.sock on disk must fail closed");
+        assert_eq!(
+            err,
+            SocketError::NoUsableSocket {
+                rejected: PathBuf::from(DEFAULT_SOCKET),
+            }
+        );
+        assert_eq!(
+            error_fallback_path(&err),
+            PathBuf::from("/dev/null/no-usable-docker-socket")
+        );
+
+        // When /var/run/docker.sock does NOT exist on disk at all, fallback keeps DEFAULT_SOCKET.
+        assert_eq!(
+            resolve_socket_checked_with_probe(None, &env, |_| false, |_| false),
+            Ok(PathBuf::from(DEFAULT_SOCKET))
+        );
+
+        // When an earlier candidate IS usable even though /var/run/docker.sock is rejected on disk,
+        // the earlier usable socket wins cleanly.
+        let orbstack = PathBuf::from("/home/alice/.orbstack/run/docker.sock");
+        assert_eq!(
+            resolve_socket_checked_with_probe(
+                None,
+                &env,
+                |p| p == orbstack,
+                |p| p == Path::new(DEFAULT_SOCKET),
+            ),
+            Ok(orbstack)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn current_euid_reads_process_effective_uid_directly() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let uid = current_euid().expect("unix process euid");
+        if let Ok(self_meta) = std::fs::metadata("/proc/self") {
+            assert_eq!(uid, self_meta.uid());
+        }
+        assert!(owner_allowed(uid, current_euid()));
+        assert!(owner_allowed(0, current_euid()));
+    }
+}

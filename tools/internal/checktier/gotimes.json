@@ -1,0 +1,294 @@
+{
+  "commit": "b6c00537",
+  "load": "start 7.68 11.23 11.17, end 15.23 14.27 12.54",
+  "packages": {
+    "clients/cli/internal/dashboard": {
+      "seconds": 0.3,
+      "commit": "b6c00537"
+    },
+    "clients/cli/internal/dashboard/features/fleet": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "clients/cli/internal/dashboard/features/logs": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "clients/cli/internal/forward": {
+      "seconds": 0.1,
+      "commit": "b6c00537"
+    },
+    "clients/cli/internal/progress": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "clients/cli/internal/reference": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "clients/cli/internal/tui/repositorypicker": {
+      "seconds": 0.1,
+      "commit": "b6c00537"
+    },
+    "clients/cli/internal/tui/scriptpicker": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "clients/cli/pkg/assets": {
+      "seconds": 5.8,
+      "commit": "b6c00537"
+    },
+    "clients/cli/pkg/atomicfile": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "clients/cli/pkg/capability": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "clients/cli/pkg/capacity": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "clients/cli/pkg/cli": {
+      "seconds": 29.9,
+      "commit": "b6c00537"
+    },
+    "clients/cli/pkg/clierror": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "clients/cli/pkg/config": {
+      "seconds": 0.1,
+      "commit": "b6c00537"
+    },
+    "clients/cli/pkg/contract/contracttest": {
+      "seconds": 0.2,
+      "commit": "b6c00537"
+    },
+    "clients/cli/pkg/contract/problems": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "clients/cli/pkg/output": {
+      "seconds": 0.1,
+      "commit": "b6c00537"
+    },
+    "clients/cli/pkg/role": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "clients/cli/pkg/runner": {
+      "seconds": 3.8,
+      "commit": "b6c00537"
+    },
+    "clients/cli/pkg/skills": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "clients/cli/pkg/skills/generate": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "clients/cli/pkg/updater": {
+      "seconds": 2.9,
+      "commit": "b6c00537"
+    },
+    "clients/cli/pkg/version": {
+      "seconds": 0.3,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/agentauth": {
+      "seconds": 4.3,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/backend": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/backend/firecracker": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/baseinputs": {
+      "seconds": 116.5,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/baserefresh": {
+      "seconds": 0.3,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/baseverify": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/build": {
+      "seconds": 3.3,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/conversion": {
+      "seconds": 0.4,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/corpnet": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/credentials": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/gateway": {
+      "seconds": 0.1,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/gitmirror": {
+      "seconds": 0.9,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/guestcontrol": {
+      "seconds": 0.6,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/guestfiles": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/hostprereq": {
+      "seconds": 1.1,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/instanceenv": {
+      "seconds": 1.9,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/job": {
+      "seconds": 2.8,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/machined": {
+      "seconds": 141.9,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/onboarding": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/repository": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/runtimebackup": {
+      "seconds": 0.8,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/runtimeimage": {
+      "seconds": 0.8,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/runtimevmm": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/workvpn": {
+      "seconds": 7.1,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/workvpn/gcp": {
+      "seconds": 0.8,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/workvpn/helper": {
+      "seconds": 0.1,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/workvpn/native": {
+      "seconds": 7,
+      "commit": "b6c00537"
+    },
+    "runtime/internal/workvpn/placement": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "tools/cmd/sw-checks": {
+      "seconds": 0.3,
+      "commit": "b6c00537"
+    },
+    "tools/cmd/sw-dev-loop": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "tools/cmd/sw-eval": {
+      "seconds": 0.2,
+      "commit": "b6c00537"
+    },
+    "tools/cmd/sw-land": {
+      "seconds": 0.1,
+      "commit": "b6c00537"
+    },
+    "tools/cmd/sw-register": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "tools/cmd/sw-scorecard": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "tools/cmd/sw-testcloud": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "tools/cmd/sw-testconn": {
+      "seconds": 0.8,
+      "commit": "b6c00537"
+    },
+    "tools/cmd/sw-worktree": {
+      "seconds": 0.5,
+      "commit": "b6c00537"
+    },
+    "tools/internal/boundary": {
+      "seconds": 0.1,
+      "commit": "b6c00537"
+    },
+    "tools/internal/checktier": {
+      "seconds": 0.2,
+      "commit": "b6c00537"
+    },
+    "tools/internal/drill": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "tools/internal/eval": {
+      "seconds": 0.4,
+      "commit": "b6c00537"
+    },
+    "tools/internal/extensions/protocol": {
+      "seconds": 0.1,
+      "commit": "b6c00537"
+    },
+    "tools/internal/gates": {
+      "seconds": 3,
+      "commit": "b6c00537"
+    },
+    "tools/internal/landqueue": {
+      "seconds": 0.9,
+      "commit": "b6c00537"
+    },
+    "tools/internal/register": {
+      "seconds": 1.5,
+      "commit": "b6c00537"
+    },
+    "tools/internal/scorecard": {
+      "seconds": 0,
+      "commit": "b6c00537"
+    },
+    "tools/internal/worktree": {
+      "seconds": 1.3,
+      "commit": "b6c00537"
+    },
+    "tools/lint": {
+      "seconds": 2.2,
+      "commit": "b6c00537"
+    }
+  }
+}

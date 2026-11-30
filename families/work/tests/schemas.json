@@ -1,0 +1,66 @@
+[
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"mode\":{\"anyOf\":[{\"oneOf\":[{\"const\":\"apply\",\"type\":\"string\"},{\"const\":\"diff\",\"type\":\"string\"}]},{\"type\":\"null\"}]},\"plan_id\":{\"type\":\"string\"},\"steps\":{\"items\":{\"additionalProperties\":false,\"properties\":{\"after\":{\"default\":[],\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"arguments\":{\"default\":{}},\"bindings\":{\"additionalProperties\":{\"additionalProperties\":false,\"properties\":{\"from\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"from\",\"path\"],\"type\":\"object\"},\"type\":[\"object\",\"null\"]},\"capability\":{\"type\":\"string\"},\"cleanup\":{\"additionalProperties\":false,\"properties\":{\"arguments\":{\"default\":{}},\"capability\":{\"type\":\"string\"},\"effect_class\":{\"enum\":[\"repeatable_read\",\"idempotent_write\",\"reconcilable_write\",\"non_replayable\",null],\"type\":[\"string\",\"null\"]}},\"required\":[\"capability\"],\"type\":[\"object\",\"null\"]},\"effect_class\":{\"enum\":[\"repeatable_read\",\"idempotent_write\",\"reconcilable_write\",\"non_replayable\"],\"type\":\"string\"},\"id\":{\"type\":\"string\"}},\"required\":[\"id\",\"capability\",\"effect_class\"],\"type\":\"object\"},\"type\":\"array\"},\"trust\":{\"additionalProperties\":false,\"properties\":{\"blueprint_digest\":{\"type\":[\"string\",\"null\"]},\"bundles\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"context\":{\"type\":\"string\"},\"destinations\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"digest\":{\"type\":\"string\"},\"network\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"project_root\":{\"type\":\"string\"},\"providers\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"secrets\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"vpn\":{\"anyOf\":[{\"anyOf\":[{\"type\":\"boolean\"},{\"type\":\"string\"}]},{\"type\":\"null\"}]}},\"required\":[\"project_root\",\"context\",\"digest\"],\"type\":[\"object\",\"null\"]},\"version\":{\"type\":\"string\"}},\"required\":[\"version\",\"plan_id\",\"steps\"],\"type\":\"object\"}",
+    "input_digest": "sha256:980e2033898558b9736d80e1a5e3161dc87d4af59f2463f3b0254ad4bfb8c36e",
+    "name": "plan.apply.v1",
+    "output": "{\"properties\":{\"applied\":{\"type\":\"boolean\"},\"mode\":{\"oneOf\":[{\"const\":\"apply\",\"type\":\"string\"},{\"const\":\"diff\",\"type\":\"string\"}]},\"order\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"plan_id\":{\"type\":\"string\"},\"steps\":{\"items\":{\"properties\":{\"after\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"capability\":{\"type\":\"string\"},\"effect_class\":{\"enum\":[\"repeatable_read\",\"idempotent_write\",\"reconcilable_write\",\"non_replayable\"],\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"operation\":{\"type\":[\"string\",\"null\"]},\"output\":true,\"state\":{\"type\":\"string\"}},\"required\":[\"id\",\"capability\",\"effect_class\",\"after\",\"state\"],\"type\":\"object\"},\"type\":\"array\"},\"trust_digest\":{\"type\":[\"string\",\"null\"]},\"version\":{\"type\":\"string\"}},\"required\":[\"version\",\"plan_id\",\"mode\",\"applied\",\"order\",\"steps\"],\"type\":\"object\"}",
+    "output_digest": "sha256:aca9e355728611e0263a812e5a5eafb4da4392b693134895d5f655a659294fc5"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"plan_id\":{\"type\":\"string\"},\"steps\":{\"default\":[],\"items\":{\"additionalProperties\":false,\"properties\":{\"arguments\":{\"default\":null},\"capability\":{\"type\":\"string\"},\"effect_class\":{\"enum\":[\"repeatable_read\",\"idempotent_write\",\"reconcilable_write\",\"non_replayable\",null],\"type\":[\"string\",\"null\"]},\"id\":{\"type\":\"string\"}},\"required\":[\"id\",\"capability\"],\"type\":\"object\"},\"type\":\"array\"}},\"required\":[\"plan_id\"],\"type\":\"object\"}",
+    "input_digest": "sha256:e1c0c82094089f8313d1ae821b4b397666e91b8893ecf4ea7ed7ea82d1cad727",
+    "name": "work.cleanup.v1",
+    "output": "{\"properties\":{\"plan_id\":{\"type\":\"string\"},\"steps\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:7b4ed4c9395af939f2fe9e733e269a5d617fb535c84c4cc6b5a3a2053076cef1"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"plan_id\":{\"type\":\"string\"},\"steps\":{\"default\":[],\"items\":{\"additionalProperties\":false,\"properties\":{\"arguments\":{\"default\":null},\"capability\":{\"type\":\"string\"},\"effect_class\":{\"enum\":[\"repeatable_read\",\"idempotent_write\",\"reconcilable_write\",\"non_replayable\",null],\"type\":[\"string\",\"null\"]},\"id\":{\"type\":\"string\"}},\"required\":[\"id\",\"capability\"],\"type\":\"object\"},\"type\":\"array\"}},\"required\":[\"plan_id\"],\"type\":\"object\"}",
+    "input_digest": "sha256:e1c0c82094089f8313d1ae821b4b397666e91b8893ecf4ea7ed7ea82d1cad727",
+    "name": "work.cleanup.verify.v1",
+    "output": "{\"properties\":{\"plan_id\":{\"type\":\"string\"},\"verified\":{\"format\":\"uint\",\"minimum\":0,\"type\":\"integer\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:23f4ac90620ad142779acd364b858179de586413487499cf9ed671cd11517840"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"properties\":{\"conditions\":{\"default\":[],\"items\":true,\"type\":\"array\"},\"ticket\":{\"type\":\"string\"}},\"required\":[\"ticket\"],\"type\":\"object\"}",
+    "input_digest": "sha256:d1f4e0688fcf48f40077448ceb7a4d5c354e83e48d25ec8f2bd7300e83af90e6",
+    "name": "work.continue.v1",
+    "output": "{\"properties\":{\"plan_digest\":{\"type\":\"string\"},\"ready\":{\"type\":\"boolean\"},\"state\":{\"type\":\"string\"},\"subject\":{\"type\":\"string\"},\"ticket\":{\"type\":\"string\"},\"workspaces\":{\"items\":true,\"type\":\"array\"}},\"required\":[\"ticket\",\"subject\",\"state\",\"ready\",\"plan_digest\",\"workspaces\"],\"type\":\"object\"}",
+    "output_digest": "sha256:ccfbcdc46d06ba03b7d48b2fc11cffc5bb49d24e35a91d8cbb2678884af265d6"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"properties\":{\"retention\":{\"type\":[\"string\",\"null\"]},\"ticket\":{\"type\":\"string\"}},\"required\":[\"ticket\"],\"type\":\"object\"}",
+    "input_digest": "sha256:d29bbf0e2ccd644dc128f906473154f42d4be63cd087ce2101505954884941c9",
+    "name": "work.finish.v1",
+    "output": "{\"properties\":{\"plan_digest\":{\"type\":\"string\"},\"ready\":{\"type\":\"boolean\"},\"state\":{\"type\":\"string\"},\"subject\":{\"type\":\"string\"},\"ticket\":{\"type\":\"string\"},\"workspaces\":{\"items\":true,\"type\":\"array\"}},\"required\":[\"ticket\",\"subject\",\"state\",\"ready\",\"plan_digest\",\"workspaces\"],\"type\":\"object\"}",
+    "output_digest": "sha256:ccfbcdc46d06ba03b7d48b2fc11cffc5bb49d24e35a91d8cbb2678884af265d6"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"properties\":{\"allowed_instances\":{\"default\":[],\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"conditions\":{\"default\":[],\"items\":true,\"type\":\"array\"},\"preferences\":{\"default\":[],\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"requirements\":{\"items\":true,\"type\":\"array\"},\"scope\":{\"type\":[\"string\",\"null\"]},\"subject\":{\"type\":\"string\"},\"subject_generations\":{\"default\":null},\"without\":{\"default\":[],\"items\":{\"type\":\"string\"},\"type\":\"array\"}},\"required\":[\"subject\",\"requirements\"],\"type\":\"object\"}",
+    "input_digest": "sha256:c3d534589755a5a8af5d3d8c1407edc6e7c0a43b4318546b5a4eb3d25730d63e",
+    "name": "work.plan.v1",
+    "output": "{\"properties\":{\"digest\":{\"type\":\"string\"},\"plans\":{\"items\":true,\"type\":\"array\"},\"selected\":{\"type\":[\"string\",\"null\"]},\"status\":{\"type\":\"string\"},\"subject\":{\"type\":\"string\"}},\"required\":[\"subject\",\"status\",\"digest\",\"plans\"],\"type\":\"object\"}",
+    "output_digest": "sha256:0ac87f0249787021869a72ae0cf3e24271a30d56cf7d4b615b6b49ee534906d3"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"blueprint_digest\":{\"type\":[\"string\",\"null\"]},\"bundles\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"context\":{\"type\":\"string\"},\"destinations\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"digest\":{\"type\":\"string\"},\"network\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"project_root\":{\"type\":\"string\"},\"providers\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"secrets\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"vpn\":{\"anyOf\":[{\"anyOf\":[{\"type\":\"boolean\"},{\"type\":\"string\"}]},{\"type\":\"null\"}]}},\"required\":[\"project_root\",\"context\",\"digest\"],\"type\":\"object\"}",
+    "input_digest": "sha256:dffb143f05cca6dc47761e25c5fc581abac6c146420a8e45f7014d368ca3f3a9",
+    "name": "work.project.approve.v1",
+    "output": "{\"properties\":{\"approved\":{\"type\":\"boolean\"},\"context\":{\"type\":\"string\"},\"digest\":{\"type\":\"string\"},\"project_root\":{\"type\":\"string\"},\"resource\":{\"type\":\"string\"}},\"required\":[\"approved\",\"context\",\"project_root\",\"digest\",\"resource\"],\"type\":\"object\"}",
+    "output_digest": "sha256:e86c91b608ad56bafa4efc5b9d8925d919e792051ac07e937a0038d53564bc02"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"properties\":{\"conditions\":{\"default\":[],\"items\":true,\"type\":\"array\"},\"on\":{\"type\":[\"string\",\"null\"]},\"owner\":{\"type\":[\"string\",\"null\"]},\"preferences\":{\"default\":[],\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"recipe\":{\"type\":[\"string\",\"null\"]},\"repository\":{\"type\":[\"string\",\"null\"]},\"subject\":{\"type\":[\"string\",\"null\"]},\"ticket\":{\"type\":\"string\"},\"without\":{\"default\":[],\"items\":{\"type\":\"string\"},\"type\":\"array\"}},\"required\":[\"ticket\"],\"type\":\"object\"}",
+    "input_digest": "sha256:bf7575870f48b5a4e37692bcedd060b27afe3d591dcb3a17af60bd806dcb46bf",
+    "name": "work.start.v1",
+    "output": "{\"properties\":{\"plan_digest\":{\"type\":\"string\"},\"ready\":{\"type\":\"boolean\"},\"state\":{\"type\":\"string\"},\"subject\":{\"type\":\"string\"},\"ticket\":{\"type\":\"string\"},\"workspaces\":{\"items\":true,\"type\":\"array\"}},\"required\":[\"ticket\",\"subject\",\"state\",\"ready\",\"plan_digest\",\"workspaces\"],\"type\":\"object\"}",
+    "output_digest": "sha256:ccfbcdc46d06ba03b7d48b2fc11cffc5bb49d24e35a91d8cbb2678884af265d6"
+  }
+]

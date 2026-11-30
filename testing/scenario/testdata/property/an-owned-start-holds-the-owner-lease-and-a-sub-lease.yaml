@@ -1,0 +1,7 @@
+# An owned start holds a sub-Lease under the machine's owner, which holds the machine in
+# owner mode: two Leases on one resource that exclusive_lease_single_holder read as two
+# holders until it told the owner's slot from the sub-Lease's (O4).
+seed: 0
+steps:
+  - {kind: delay_read, key: k-3, for: 1m}
+  - {kind: submit, client: android, principal: example@mac, key: k-3, what: apple/int-9313}

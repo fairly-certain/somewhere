@@ -1,0 +1,46 @@
+[package]
+name = "sw-client-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The Forge client runtime: Intent persistence, retry, probe, cursor resume and negotiation over the forged socket, with a SQLite View cache, for Swift through UniFFI."
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "sw_client_core"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+default = []
+# The uniffi-bindgen binary: `cargo run --features bindgen --bin uniffi-bindgen -- generate ...`.
+bindgen = ["uniffi/cli"]
+# The scripted fake daemon and the client fixture loader, for the Rust and Swift fixture tests.
+fake-daemon = ["dep:serde-saphyr"]
+
+[dependencies]
+sw-contract = { path = "../../core/contract" }
+sw-digest = { path = "../../core/digest" }
+sw-names = { path = "../../core/names" }
+sw-store = { path = "../../core/store" }
+rand.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr = { workspace = true, optional = true }
+thiserror.workspace = true
+tracing.workspace = true
+uniffi.workspace = true
+
+[dev-dependencies]
+# The fixture tests run the fake daemon, so `cargo test` turns the feature on.
+sw-client-core = { path = ".", features = ["fake-daemon"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,131 @@
+{
+  "bundle": "forge-test-connector",
+  "version": "0.4.0",
+  "publisher": "forge",
+  "host_protocol": {
+    "min": 1,
+    "max": 1
+  },
+  "platforms": [
+    "any"
+  ],
+  "host": "subprocess",
+  "provides": [
+    {
+      "capability": "testconn.http.probe.v1",
+      "summary": "Fetch one permitted URL and report its status code, timing and body. Read-only, no credentials.",
+      "schema_in": "sha256:2b88b6211b94e6f8e6ad6f53c2742a0f10ace0f690960f8bb107b8eb29fa7513",
+      "schema_out": "sha256:ffd4fb0d3639d8c2af92cccdd0a7b2369195ae435448aa344a10b465f61f5856",
+      "error_schema": "sha256:4672cd2057cb3260c6e7fdf115ebaaec50c966465ce8c9149ae099f479b03e58",
+      "max_result_bytes": 4096,
+      "effect": "repeatable_read",
+      "when_busy": "reject",
+      "cancellation": [
+        "before_effect",
+        "waiting",
+        "during_effect"
+      ],
+      "concurrency": "none",
+      "timeout_seconds": 10,
+      "leases": [],
+      "callers": [
+        "model",
+        "tool"
+      ],
+      "presentation": {
+        "renderer": null,
+        "form": "schema"
+      },
+      "selection": {
+        "use_when": "You need to know whether a permitted internal endpoint answers, and what it answered.",
+        "avoid_when": "You need namespace versions; use qa.namespace.inspect.v1."
+      },
+      "prerequisites": [
+        {
+          "name": "work VPN connected",
+          "holds": true,
+          "detail": "The only permitted destination is inside the VPN."
+        }
+      ],
+      "examples": [
+        {
+          "arguments": {
+            "expect_status": 200,
+            "url": "http://status.internal.example.com/"
+          },
+          "result": {
+            "body": {
+              "head": "\u003c!doctype html\u003e",
+              "omitted_bytes": 0
+            },
+            "elapsed_ms": 84,
+            "matched": true,
+            "status": 200
+          }
+        }
+      ]
+    },
+    {
+      "capability": "testconn.http.confirm.v1",
+      "summary": "Ask the person to confirm, then fetch one permitted URL and report its status code, timing and body. Read-only, no credentials.",
+      "schema_in": "sha256:2b88b6211b94e6f8e6ad6f53c2742a0f10ace0f690960f8bb107b8eb29fa7513",
+      "schema_out": "sha256:ffd4fb0d3639d8c2af92cccdd0a7b2369195ae435448aa344a10b465f61f5856",
+      "error_schema": "sha256:4672cd2057cb3260c6e7fdf115ebaaec50c966465ce8c9149ae099f479b03e58",
+      "max_result_bytes": 4096,
+      "effect": "repeatable_read",
+      "when_busy": "reject",
+      "cancellation": [
+        "before_effect",
+        "waiting",
+        "during_effect"
+      ],
+      "concurrency": "none",
+      "timeout_seconds": 600,
+      "leases": [],
+      "callers": [
+        "tool"
+      ],
+      "presentation": {
+        "renderer": null,
+        "form": "schema"
+      },
+      "selection": {
+        "use_when": "You are proving the extension host's asks: it waits for the person's confirmation before it fetches.",
+        "avoid_when": "You only need the fetch; use testconn.http.probe.v1, which asks nobody."
+      },
+      "prerequisites": [
+        {
+          "name": "work VPN connected",
+          "holds": true,
+          "detail": "The only permitted destination is inside the VPN."
+        }
+      ],
+      "examples": [
+        {
+          "arguments": {
+            "expect_status": 200,
+            "url": "http://status.internal.example.com/"
+          },
+          "result": {
+            "body": {
+              "head": "\u003c!doctype html\u003e",
+              "omitted_bytes": 0
+            },
+            "elapsed_ms": 84,
+            "matched": true,
+            "status": 200
+          }
+        }
+      ]
+    }
+  ],
+  "requires": [],
+  "optional": [],
+  "configuration": "sha256:7cce9970b1299f7789482edd63b456ed5edd6cb79dd6d9be98e076866db957e5",
+  "permissions": [],
+  "network": [
+    "http://status.internal.example.com/"
+  ],
+  "secrets": [],
+  "devices": []
+}

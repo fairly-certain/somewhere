@@ -1,0 +1,77 @@
+# Scenario S1 as data: "Start from Android and lose the response". The scenario runner
+# executes files of this shape against the deterministic fake provider with an injectable
+# clock, a seeded random source and fault points at journal entry boundaries. Every scenario
+# in scenarios.md becomes one file; the property tests draw random sequences of the same
+# steps and faults and check the invariants below after each one.
+
+scenario: S1
+noun: Intent
+gate: [P0, P2, P4]
+
+setup:
+  daemons:
+    - id: dmn_A
+      epoch: 1
+      provider: fake-apple
+      machines: [{ name: apple/int-9313, state: stopped, generation: 14 }]
+  principals:
+    - example@mac
+  policy: fixtures/policy-rules.yaml
+  saved_approvals:                              # the person approved starting this machine
+    - { principal: example@mac, action: "machine.start.*", resources: [apple/int-9313], scope: user }
+
+steps:
+  - name: start from the phone
+    client: android
+    submit:
+      principal: example@mac
+      key: phone-1-start-int-9313
+      capability: machine.start.v1
+      arguments: { machine: apple/int-9313, resource_generation: 14 }
+    fault: { drop_response_after: accepted }    # the daemon accepted; the phone never heard
+  - name: the app dies and comes back
+    client: android
+    fault: kill_client
+    then: restart_client
+  - name: the client recovers by key
+    client: android
+    expect:
+      client_state: unknown_acceptance          # until it can ask
+      lookup: { key: phone-1-start-int-9313, authority: dmn_A }
+      result: same_operation
+  - name: the authority is unreachable during recovery
+    fault: { partition: [android, dmn_A] }
+    client: android
+    expect:
+      client_state: unknown_acceptance
+      sent_to_other_authority: false
+    then: { heal: [android, dmn_A] }
+  - name: the receipt expires
+    clock: { advance: 8d }                        # policy: any over the subjects                        # past the Intent's expiry
+    client: android
+    submit_same: phone-1-start-int-9313
+    expect:
+      outcome: reconciliation_required
+      new_operation: false
+  - name: the daemon epoch changes
+    fault: { restart_daemon: { id: dmn_A, new_epoch: 2 } }
+    client: android
+    submit_same: phone-1-start-int-9313
+    expect:
+      outcome: reconciliation_required
+      new_operation: false
+
+invariants:                                     # checked after every step, in every scenario
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - provider_effects_equal_receipts                # the fake provider counts real effects
+
+pass:
+  - provider.effects.start.count == 1
+  - operations.count(key=phone-1-start-int-9313) == 1
+  - client.drafts.unsent.count == 0

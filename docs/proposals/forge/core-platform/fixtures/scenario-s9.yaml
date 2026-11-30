@@ -1,0 +1,244 @@
+# Scenario S9 as data: "A person must act outside Forge". Same runner and invariant list as
+# scenario-s1.yaml; the added vocabulary is in README.md, "Scenario file vocabulary".
+#
+# Three fake capabilities stand for the flows in internal/core, which the kernel cannot
+# import: vpn.connect.v1 asks for the work VPN code, vpn.setup.root.v1 is a setup step that
+# needs the local administrator password, and gcloud.login.v1 is a Google Cloud sign-in in
+# the browser. What the person acts on is a consumer the fake provider holds. An `outside`
+# action says what the person or the consumer did where Forge cannot see.
+#
+# The operating system's prompt, the browser page, the Mac's sleep and the Android app are
+# live: the steps that need them are marked and not executed here. They passed live on the
+# Mac on 6 November 2026 (evidence/m2-slice2-2026-11-03.md, "S9 live").
+
+scenario: S9
+noun: [Operation, Intent]
+gate: [P0, P4]
+
+setup:
+  daemons:
+    - id: dmn_A
+      epoch: 1
+      provider: fake-apple
+  principals:
+    - example@mac
+  saved_approvals:                              # the person's own connect, setup and login
+    - { principal: example@mac, action: "vpn.*", resources: [sw-vpnd, resolver-guards], scope: user }
+    - { principal: example@mac, action: "gcloud.*", resources: [gcloud], scope: user }
+  capabilities:
+    - { name: vpn.connect.v1, effect: idempotent_write }
+    - { name: vpn.setup.root.v1, effect: idempotent_write }
+    - { name: gcloud.login.v1, effect: idempotent_write }
+
+steps:
+  - name: the laptop sleeps with the native gateway connected
+    live:
+      needs: provider
+      reason: >-
+        Needs the Mac's native gateway and a real sleep, after which OpenVPN asks for a fresh
+        code. Passed live on 6 November 2026 (op_01M6S435GVXKWB3BEFMVVBS2G0). The next step
+        stands in for it with the gateway's code request.
+
+  - name: the gateway asks for a code and Forge names the account and why
+    fault: { outside: { consumer: sw-vpnd, request: a1b2c3, state: needs-code } }
+    client: cli
+    submit:
+      principal: example@mac
+      key: connect-1
+      capability: vpn.connect.v1
+      arguments: {}
+    expect:
+      interaction:                              # recorded before anything is asked
+        operation: connect-1
+        kind: code_entry
+        account: vpn
+        purpose: GitLab is reached through the work VPN, which asked for a fresh code.
+        place: app
+        consumer: sw-vpnd
+        secret_path: request_body_once
+        attempt: attempt-1
+        request: a1b2c3
+      consumer: { name: sw-vpnd, received: [], stale: 0 }
+
+  - name: an answer for an attempt that was never raised is refused
+    answer: { operation: connect-1, attempt: attempt-2, code: "123456" }
+    expect:
+      refusal: { code: attempt-superseded, reason: SW_INTENT_ATTEMPT_SUPERSEDED }
+
+  - name: an agent run cannot answer the person's request
+    answer: { operation: connect-1, attempt: attempt-1, code: "123456", principal: "agent:claude/run-9" }
+    expect:
+      refusal: { code: decision-denied }
+
+  - name: the gateway replaces its request as the person answers the old one
+    fault: { outside: { consumer: sw-vpnd, request: d4e5f6 } }
+    answer: { operation: connect-1, attempt: attempt-1, code: "111111" }
+    expect:
+      accepted: { outcome: new }
+      consumer: { name: sw-vpnd, received: [], stale: 1 }   # the gateway refused it
+      interaction: { operation: connect-1, attempt: attempt-2, request: d4e5f6 }
+
+  - name: an answer for the replaced attempt is refused
+    answer: { operation: connect-1, attempt: attempt-1, code: "111112" }
+    expect:
+      refusal: { code: attempt-superseded, reason: SW_INTENT_ATTEMPT_SUPERSEDED }
+      consumer: { name: sw-vpnd, received: [], stale: 1 }
+
+  - name: the person answers the current attempt and the code goes once to the gateway
+    answer: { operation: connect-1, attempt: attempt-2, code: "222222" }
+    expect:
+      accepted: { outcome: new }
+      operation_state: { key: connect-1, state: succeeded }
+      consumer: { name: sw-vpnd, state: connected, received: ["222222"], stale: 1 }
+      secret_absent: ["111111", "111112", "123456", "222222"]
+
+  - name: a second answer to the same attempt is refused
+    answer: { operation: connect-1, attempt: attempt-2, code: "333333" }
+    expect:
+      refusal: { code: attempt-superseded }
+      consumer: { name: sw-vpnd, received: ["222222"] }
+
+  - name: the gateway asks again later
+    fault: { outside: { consumer: sw-vpnd, request: g7h8i9, state: needs-code } }
+    client: cli
+    submit:
+      principal: example@mac
+      key: connect-2
+      capability: vpn.connect.v1
+      arguments: {}
+    expect:
+      interaction: { operation: connect-2, attempt: attempt-1, request: g7h8i9 }
+
+  - name: the daemon dies holding the person's code before the step took it
+    answer: { operation: connect-2, attempt: attempt-1, code: "444444", no_run: true }
+    then: { restart_daemon: { id: dmn_A, new_epoch: 2 } }
+    expect:
+      accepted: { outcome: new }
+      consumer: { name: sw-vpnd, received: ["222222"] }   # the code never arrived
+
+  - name: the restarted daemon has lost the code and asks again
+    clock: { advance: 1s }
+    expect:
+      interaction: { operation: connect-2, attempt: attempt-2, request: g7h8i9 }
+      consumer: { name: sw-vpnd, received: ["222222"] }
+      secret_absent: ["444444"]
+
+  - name: the daemon dies just after the step sent the code to the gateway
+    fault: { arm: { operation: connect-2, after_entry: admitted, action: kill_daemon } }
+    answer: { operation: connect-2, attempt: attempt-2, code: "555555" }
+    then: { restart_daemon: { id: dmn_A, new_epoch: 3 } }
+    expect:
+      consumer: { name: sw-vpnd, state: connected, received: ["222222", "555555"] }
+
+  - name: the restarted daemon sees the gateway connected and asks nothing more
+    clock: { advance: 1s }
+    expect:
+      operation_state: { key: connect-2, state: succeeded }
+      consumer: { name: sw-vpnd, state: connected, received: ["222222", "555555"] }
+      secret_absent: ["444444", "555555"]
+
+  - name: first-time setup needs the local administrator password
+    fault: { outside: { consumer: resolver-guards, state: missing } }
+    client: cli
+    submit:
+      principal: example@mac
+      key: setup-1
+      capability: vpn.setup.root.v1
+      arguments: {}
+    expect:
+      interaction:
+        operation: setup-1
+        kind: local_admin_password
+        account: example
+        purpose: Install the resolver guards in /etc/resolver so work names go through the VPN gateway. This needs root once.
+        place: os_prompt
+        secret_path: stays_with_tool
+        attempt: attempt-1
+
+  - name: setup does not fail while the operating system's prompt waits
+    clock: { advance: 2m }                      # twelve checks find nothing changed
+    expect:
+      operation_state: { key: setup-1, state: waiting }
+      interaction: { operation: setup-1, attempt: attempt-1 }
+
+  - name: macOS shows its authorisation dialog and the person types the password
+    live:
+      needs: person
+      reason: >-
+        Needs macOS's authorisation dialog and a person at the Mac. Passed live on
+        6 November 2026: the request named example and the purpose before the dialog, and the
+        step held after its check (df4cc58e, 935dc175).
+
+  - name: a password sent through Forge is refused
+    answer: { operation: setup-1, attempt: attempt-1, code: hunter2 }
+    expect:
+      refusal: { code: failed, reason: SW_INTENT_ARGUMENTS }
+      secret_absent: [hunter2]
+
+  - name: the step completes only when its check sees the guards installed
+    fault: { outside: { consumer: resolver-guards, state: installed } }
+    clock: { advance: 10s }
+    expect:
+      operation_state: { key: setup-1, state: succeeded }
+
+  - name: a Google Cloud login asks for a browser sign-in
+    fault: { outside: { consumer: gcloud, state: signed-out } }
+    client: cli
+    submit:
+      principal: example@mac
+      key: gcloud-1
+      capability: gcloud.login.v1
+      arguments: {}
+    expect:
+      interaction:
+        operation: gcloud-1
+        kind: browser_sign_in
+        account: dev@example.com
+        place: browser
+        secret_path: stays_with_tool
+        attempt: attempt-1
+
+  - name: the browser page asks for the Google password
+    live:
+      needs: person
+      reason: >-
+        Needs a browser and the person's Google account. Passed live on 6 November 2026 on
+        the Mac; the password stayed in the browser.
+
+  - name: an answer before the sign-in finished is not completion
+    answer: { operation: gcloud-1, attempt: attempt-1 }
+    expect:
+      accepted: { outcome: new }
+      operation_state: { key: gcloud-1, state: waiting }
+      interaction: { operation: gcloud-1, attempt: attempt-2 }   # the check found no sign-in
+
+  - name: the person finishes signing in and answers
+    fault: { outside: { consumer: gcloud, state: signed-in } }
+    answer: { operation: gcloud-1, attempt: attempt-2 }
+    expect:
+      operation_state: { key: gcloud-1, state: succeeded }
+
+  - name: the same requests are answered from the Android app
+    live:
+      needs: person
+      reason: >-
+        Needs the Android app, which is gate P4. The app answers through the same answer
+        Intent, so the kernel's part is the steps above.
+
+invariants:
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - provider_effects_equal_receipts
+
+pass:
+  - operations.get(key=connect-1).state == succeeded
+  - operations.get(key=connect-2).state == succeeded
+  - operations.get(key=setup-1).state == succeeded
+  - operations.get(key=gcloud-1).state == succeeded
+  - consumer(sw-vpnd).received.count == 2
+  - consumer(sw-vpnd).stale.count == 1

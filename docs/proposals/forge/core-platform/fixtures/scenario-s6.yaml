@@ -1,0 +1,192 @@
+# Scenario S6 as data: "Add an unfamiliar tool". Same runner and invariant list as
+# scenario-s1.yaml. The kernel half runs under the fake provider: test bundles no client
+# knows are loaded into the registry, found through Discover and invoked as ordinary Intents
+# from their descriptors. The probe's required transport goes during an invocation, and the
+# probe pauses with the reason and finishes on its pinned Generation. A real client build
+# and a real model are live.
+#
+# The bundles stand in for internal/extensions' compiled test bundles, which the kernel may
+# not import. ext-connector provides ext.http.probe.v1 and its next version
+# ext.http.probe.v2 under another input schema with a renderer; ext-lookalike provides the
+# similar ext.http.probes.v1; ext-collider names machine.start.v1, which this build
+# registers. A probe takes two minutes to fetch and polls its requirement every minute.
+
+scenario: S6
+noun: Generation
+gate: [slice-8]
+
+setup:
+  daemons:
+    - id: dmn_A
+      epoch: 1
+      provider: fake-apple
+  principals:
+    - example@mac
+
+steps:
+  - name: no client knows the tool before it loads
+    expect:
+      discover: [{ id: dmn_A, principal: example@mac, domain: ext, capabilities: [] }]
+  - name: load the transport
+    bundle: { id: dmn_A, load: ext-transport@0.1.0 }
+    expect:
+      accepted: {}
+  - name: load a look-alike with a similar name
+    bundle: { id: dmn_A, load: ext-lookalike@0.1.0 }
+    expect:
+      accepted: {}
+  - name: load the connector
+    bundle: { id: dmn_A, load: ext-connector@0.1.0 }
+    expect:
+      accepted: {}
+  - name: a bundle that collides with a built-in fails to load whole
+    bundle: { id: dmn_A, load: ext-collider@0.1.0 }
+    expect:
+      refusal: { code: failed, reason: SW_BUNDLE_COLLISION, names: "machine.start.v1 is registered by this build" }
+  - name: Discover returns useful, distinct descriptors
+    expect:
+      discover:
+        - id: dmn_A
+          principal: example@mac
+          domain: ext
+          capabilities: [ext.http.probe.v1, ext.http.probe.v2, ext.http.probes.v1, ext.transport.fetch.v1]
+          rows:
+            - { capability: ext.http.probe.v1, bundle: ext-connector@0.1.0, example: true }
+            - { capability: ext.http.probe.v2, bundle: ext-connector@0.1.0, renderer: probe-card, schema_differs_from: ext.http.probe.v1 }
+            - { capability: ext.http.probes.v1, bundle: ext-lookalike@0.1.0 }
+  - name: measure wrong-tool choices by a real agent session
+    live:
+      needs: model
+      reason: >-
+        Needs a real model. Give it the registry with the probe, its next version and the
+        look-alike, and a set of tasks that need one of them or none. The evaluation records
+        how often the agent picks the wrong tool, not only that the tool registered, and the
+        agent invokes through the normal Decision and follows the Operation.
+  - name: a client holding the next version's schema is refused
+    intent:
+      principal: example@mac
+      key: android-probe-stale
+      capability: ext.http.probe.v1
+      schema_of: ext.http.probe.v2
+      arguments: { url: "https://envstatus.example/health", expect_status: 200 }
+    expect:
+      refusal: { code: stale-generation, reason: SW_PRECONDITION_GENERATION, names: "input schema is no longer" }
+  - name: a client with no type invokes the probe from its descriptor
+    intent:
+      principal: example@mac
+      key: android-probe-1
+      capability: ext.http.probe.v1
+      arguments: { url: "https://envstatus.example/health", expect_status: 200 }
+    expect:
+      accepted: {}
+      operations:
+        - { key: android-probe-1, state: waiting, own_decision: true, pinned: { bundle: ext-connector@0.1.0, registry: at_submit } }
+  - name: an existing Android build discovers, renders and invokes the new tool
+    live:
+      needs: person
+      reason: >-
+        Needs a real install and a person. On an Android build made before the test bundle
+        existed, open Discover, find ext.http.probe.v1, fill its form from the schema and
+        follow the Operation. The descriptor, its example and the schema render without a
+        generated type, and the rich presentation requirement of ext.http.probe.v2 is shown
+        as a requirement, not dropped. cli/internal/gates/extensions_test.go covers the
+        client half against forged-harness meanwhile.
+  - name: the required transport is unloaded during the invocation
+    bundle: { id: dmn_A, unload: ext-transport@0.1.0 }
+    expect:
+      accepted: {}
+  - name: the probe pauses with an explicit reason
+    clock: { advance: 2m }
+    expect:
+      operations:
+        - key: android-probe-1
+          state: waiting
+          waiting_on: ["capability:ext.transport.fetch.v1:ready", "time:"]
+          purpose_contains: "requires ext.transport.fetch.v1, which is not ready"
+      discover: [{ id: dmn_A, principal: example@mac, domain: ext, capabilities: [ext.http.probe.v1, ext.http.probe.v2, ext.http.probes.v1] }]
+  - name: the transport returns
+    bundle: { id: dmn_A, load: ext-transport@0.1.0 }
+    expect:
+      accepted: {}
+  - name: the probe finishes on the Generation it pinned
+    clock: { advance: 1m }
+    expect:
+      operations:
+        - { key: android-probe-1, state: succeeded, pinned: { bundle: ext-connector@0.1.0, registry: at_submit } }
+  - name: a second invocation starts before an upgrade
+    intent:
+      principal: example@mac
+      key: android-probe-2
+      capability: ext.http.probe.v1
+      arguments: { url: "https://envstatus.example/health", expect_status: 200 }
+    expect:
+      accepted: {}
+  - name: upgrade the connector while it runs
+    bundle: { id: dmn_A, load: ext-connector@0.2.0 }
+    expect:
+      accepted: {}
+  - name: an invocation after the upgrade binds the new bundle
+    intent:
+      principal: example@mac
+      key: android-probe-3
+      capability: ext.http.probe.v1
+      arguments: { url: "https://envstatus.example/health", expect_status: 200 }
+    expect:
+      accepted: {}
+      operations:
+        - { key: android-probe-3, pinned: { bundle: ext-connector@0.2.0 } }
+  - name: both finish, each on its own pinned bundle
+    clock: { advance: 2m }
+    expect:
+      operations:
+        - { key: android-probe-2, state: succeeded, pinned: { bundle: ext-connector@0.1.0, registry: at_submit } }
+        - { key: android-probe-3, state: succeeded, pinned: { bundle: ext-connector@0.2.0, registry: at_submit } }
+  - name: one more invocation is in flight when the connector drains
+    intent:
+      principal: example@mac
+      key: android-probe-4
+      capability: ext.http.probe.v1
+      arguments: { url: "https://envstatus.example/health", expect_status: 200 }
+    expect:
+      accepted: {}
+  - name: the connector drains
+    bundle: { id: dmn_A, withhold: ext-connector@0.2.0 }
+  - name: a new Intent is refused while it drains
+    intent:
+      principal: example@mac
+      key: android-probe-5
+      capability: ext.http.probe.v1
+      arguments: { url: "https://envstatus.example/health", expect_status: 200 }
+    expect:
+      refusal: { code: failed, reason: SW_MODULE_DRAINING }
+  - name: uninstall is refused while an Operation retains the handler
+    bundle: { id: dmn_A, unload: ext-connector@0.2.0 }
+    expect:
+      refusal: { code: failed, reason: SW_MODULE_RETAINED, names: "an Operation in flight needs its handler" }
+  - name: abandon the retained invocation
+    abandon: { key: android-probe-4, principal: example@mac, consequence: "The probe never answered; the module is going." }
+    expect:
+      accepted: {}
+      operations:
+        - { key: android-probe-4, state: failed, reason: SW_OPERATION_ABANDONED }
+  - name: the uninstall goes through
+    bundle: { id: dmn_A, unload: ext-connector@0.2.0 }
+    expect:
+      accepted: {}
+      discover: [{ id: dmn_A, principal: example@mac, domain: ext, capabilities: [ext.http.probes.v1, ext.transport.fetch.v1] }]
+
+invariants:
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - provider_effects_equal_receipts
+
+pass:
+  - operations.get(key=android-probe-1).state == succeeded
+  - operations.get(key=android-probe-4).state == failed
+  - operations.count(key=android-probe-stale) == 0
+  - operations.count(key=android-probe-5) == 0

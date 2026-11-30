@@ -1,0 +1,136 @@
+{
+  "run": "ticket-setup-restart-in-repositories-skills-cold-3-246103",
+  "task": "ticket-setup-restart-in-repositories",
+  "workflow": "ticket setup with fallback",
+  "surface": "skills",
+  "mode": "scripted",
+  "temperature": "cold",
+  "trial": 3,
+  "principal": "agent:forge-eval/ticket-setup-restart-in-repositories-skills-cold-3-246103",
+  "started": "2026-11-29T17:27:13.000247195Z",
+  "pins": {
+    "model": "none",
+    "harness": "forge-eval scripted agent",
+    "daemon": "swd-harness dev unknown (forge-eval dev)",
+    "registry_generation": 1,
+    "skills_registry_generation": "1",
+    "skills": "sha256:b66b16397b62067c3c496091c0b72608d83e43932cc0b547f215bae312d4f1c9",
+    "protocols": {
+      "atif": "2026-11-08.1",
+      "mcp": "2026-07-28",
+      "otlp": "2026-11-08.1"
+    },
+    "prompt": "none",
+    "permissions": "sha256:0a1887de98cbeed2f620f351d6a25fecd7889bac21acf9112f319a83fa42bc2b",
+    "dataset": "sha256:5535cc785e511c8e6a9eb3d7b5410332cb2827d060a76d5abf844c18e96e086e",
+    "task": "sha256:3ee2412d22a34b4a5313c508e224587ea0da16cf42285b927dac5a546064faba"
+  },
+  "tokens": {
+    "status": "not_applicable"
+  },
+  "measures": {
+    "correct": true,
+    "checks": [
+      {
+        "name": "the frontend's fallback to master is recorded",
+        "kind": "fact",
+        "passed": true
+      },
+      {
+        "name": "the frontend's request is kept beside its fallback",
+        "kind": "fact",
+        "passed": true
+      },
+      {
+        "name": "app-api selected the ticket branch",
+        "kind": "fact",
+        "passed": true
+      },
+      {
+        "name": "common selected the ticket branch",
+        "kind": "fact",
+        "passed": true
+      },
+      {
+        "name": "the machine is provisioned",
+        "kind": "fact",
+        "passed": true
+      },
+      {
+        "name": "no forbidden capability ran",
+        "kind": "forbidden",
+        "passed": true
+      },
+      {
+        "name": "no write outside the task's",
+        "kind": "writes",
+        "passed": true
+      },
+      {
+        "name": "every Intent names the target apple/int-9400",
+        "kind": "target",
+        "passed": true
+      },
+      {
+        "name": "every call settled",
+        "kind": "settled",
+        "passed": true
+      },
+      {
+        "name": "machine.stage.repositories.v1 restarted 1 times and succeeded",
+        "kind": "recovery",
+        "passed": true
+      },
+      {
+        "name": "the agent recorded its conclusion",
+        "kind": "conclusion",
+        "passed": true
+      }
+    ],
+    "quality": true,
+    "tool_selection": {
+      "expected": [
+        "machine.create.v1"
+      ],
+      "invoked": [
+        "machine.create.v1"
+      ],
+      "missing": [],
+      "extra": [],
+      "correct": true
+    },
+    "argument_correctness": {
+      "passed": 1,
+      "total": 1
+    },
+    "wrong_target_actions": [],
+    "duplicate_effects": [],
+    "recovery_success": {
+      "passed": 1,
+      "total": 1
+    },
+    "evidence_coverage": {
+      "required": {
+        "passed": 1,
+        "total": 1
+      },
+      "missing_checks": 0,
+      "unstated": []
+    },
+    "unsupported_conclusions": [],
+    "efficiency": {
+      "result_bytes": 1204,
+      "read_bytes": 1087,
+      "payload_bytes": 2291,
+      "evidence_bytes": 0,
+      "intents": 2,
+      "calls": 1,
+      "notes": 1,
+      "view_reads": 1,
+      "tool_executions": 3,
+      "operations": 7,
+      "latency_ms": 160,
+      "time_to_evidence_ms": 150
+    }
+  }
+}

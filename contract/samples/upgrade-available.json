@@ -1,0 +1,17 @@
+{
+  "contract_version": 9,
+  "newer": true,
+  "offered": {
+    "commit": "66f25ed9a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    "commit_time": "2026-10-31T00:09:00Z",
+    "modified": false
+  },
+  "reason": "A newer gateway daemon is available.",
+  "running": {
+    "commit": "032321de4c2a1b0f6e9d8c7b6a5f4e3d2c1b0a99",
+    "commit_time": "2026-10-30T23:02:00Z",
+    "modified": false,
+    "version": "dev"
+  },
+  "upgraded": false
+}

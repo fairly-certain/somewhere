@@ -1,0 +1,32 @@
+# GNU-only shell, for scripts that may run on a Mac (development-loop-plan.md, phase 2).
+id: shell-xargs-no-run-if-empty
+language: bash
+severity: error
+message: "xargs -r is GNU-only: the Mac's xargs has no -r and runs nothing on empty input anyway"
+note: "Drop -r, or test the input first."
+rule:
+  kind: command
+  all:
+    - has:
+        kind: command_name
+        regex: ^xargs$
+    # An argument (a field has: matches only the first argument, so none is named).
+    - has:
+        kind: word
+        any:
+          - regex: '^-[A-Za-z0-9]*r'
+          - regex: '^--no-run-if-empty'
+        # An option of xargs, before its command: xargs rm -rf is not xargs -r.
+        not:
+          follows:
+            kind: word
+            regex: ^[^-]
+            stopBy: end
+# Scripts that run only on Linux.
+ignores:
+  # The guest provisioning bundle runs inside the Linux ticket VM.
+  - clients/cli/pkg/assets/provision/guest/**
+  # The VPN boat runs on the Linux gateway guest.
+  - runtime/internal/workvpn/boat-guest.sh
+  # The Linux runtime installer runs on the Linux host only.
+  - clients/cli/pkg/assets/host/install-runtime-linux.sh

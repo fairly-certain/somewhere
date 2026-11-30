@@ -1,0 +1,5 @@
+# forge-gateway-begin
+https-proxy=socks5h://@SOMEWHERE_SOCKS_PROXY@
+proxy=socks5h://@SOMEWHERE_SOCKS_PROXY@
+noproxy=localhost,127.0.0.1,.localhost.localstack.cloud
+# forge-gateway-end

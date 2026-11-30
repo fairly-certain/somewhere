@@ -1,0 +1,26 @@
+# GNU-only shell, for scripts that may run on a Mac (development-loop-plan.md, phase 2).
+# The Mac has no timeout(1). tools/scripts/lib/portable.sh's bounded is the portable form.
+id: shell-timeout
+language: bash
+severity: error
+message: "timeout is GNU-only: the Mac has no timeout(1)"
+note: "Source tools/scripts/lib/portable.sh and run bounded GRACE SECONDS COMMAND..., or bound the wait as pre-push.sh's bounded does."
+rule:
+  kind: command
+  # timeout in the command position: after VAR=value assignments, and after wrappers that run
+  # the next word, such as env -i A=b "${env[@]}" or sudo -E, quoted or escaped or not. An
+  # argument further on, such as go test -run timeout, is not the command.
+  regex: |-
+    ^(?:[A-Za-z_][A-Za-z0-9_]*=\S*(?:\s|\\\n)+)*(?:(?:sudo|env|nice|nohup|exec|time|command)(?:(?:\s|\\\n)+(?:-\S*|[A-Za-z_][A-Za-z0-9_]*=\S*|"\$\{[A-Za-z_][A-Za-z0-9_]*\[@\]\}"))*(?:\s|\\\n)+)*["'\\]?g?timeout["']?(?:\s|$)
+  # command -v timeout looks it up and runs nothing.
+  not:
+    regex: |-
+      ^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*command\s+-[A-Za-z]*[vV]
+# Scripts that run only on Linux.
+ignores:
+  # The guest provisioning bundle runs inside the Linux ticket VM.
+  - clients/cli/pkg/assets/provision/guest/**
+  # The VPN boat runs on the Linux gateway guest.
+  - runtime/internal/workvpn/boat-guest.sh
+  # The Linux runtime installer runs on the Linux host only.
+  - clients/cli/pkg/assets/host/install-runtime-linux.sh

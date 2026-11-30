@@ -1,0 +1,169 @@
+{
+  "schema_version": 1,
+  "current_contract_version": 9,
+  "fixtures": [
+    {
+      "file": "v8-view-machines.json",
+      "tier": "n_minus_1",
+      "schema": "View",
+      "target": "view:machines",
+      "description": "N-1 machines View omitting optional newer envelope and row fields"
+    },
+    {
+      "file": "v8-view-vpn.json",
+      "tier": "n_minus_1",
+      "schema": "View",
+      "target": "view:vpn",
+      "description": "N-1 vpn View omitting scope and extended health telemetry"
+    },
+    {
+      "file": "v8-view-updates.json",
+      "tier": "n_minus_1",
+      "schema": "View",
+      "target": "view:updates",
+      "description": "N-1 updates View omitting client catalog and api_version fields"
+    },
+    {
+      "file": "v8-view-peers.json",
+      "tier": "n_minus_1",
+      "schema": "View",
+      "target": "view:peers",
+      "description": "N-1 peers View omitting Peer v2 node_role, release, protocols, contexts, bundles, and update_status fields"
+    },
+    {
+      "file": "v8-bundle-manifest.json",
+      "tier": "n_minus_1",
+      "schema": "BundleManifest",
+      "target": "bundle:manifest",
+      "description": "N-1 capability bundle manifest omitting v9 optional fields"
+    },
+    {
+      "file": "v8-operation-settled.json",
+      "tier": "n_minus_1",
+      "schema": "Operation",
+      "target": "operation:settled",
+      "description": "N-1 settled Operation omitting optional delegation, retention, and progress fields"
+    },
+    {
+      "file": "v9-view-daemon.json",
+      "tier": "n",
+      "schema": "View",
+      "target": "view:daemon",
+      "description": "Current v9 daemon View with api range 9..=9"
+    },
+    {
+      "file": "v9-view-updates.json",
+      "tier": "n",
+      "schema": "View",
+      "target": "view:updates",
+      "description": "Current v9 updates View with release and client presence rows"
+    },
+    {
+      "file": "v9-view-peers.json",
+      "tier": "n",
+      "schema": "View",
+      "target": "view:peers",
+      "description": "Current v9 peers View with enrolled authority and catalogue rows"
+    },
+    {
+      "file": "v9-view-peers-v2.json",
+      "tier": "n",
+      "schema": "View",
+      "target": "view:peers",
+      "description": "Current v9 peers View with Stage 7 Peer v2 release, protocol, context, bundle, and update_status fields"
+    },
+    {
+      "file": "v9-health.json",
+      "tier": "n",
+      "schema": "Health",
+      "target": "health",
+      "description": "Current v9 gateway Health object"
+    },
+    {
+      "file": "v9-bundle-manifest.json",
+      "tier": "n",
+      "schema": "BundleManifest",
+      "target": "bundle:manifest",
+      "description": "Current v9 provider bundle manifest"
+    },
+    {
+      "file": "v9-error-response.json",
+      "tier": "n",
+      "schema": "ErrorResponse",
+      "target": "error:response",
+      "description": "Current v9 ErrorResponse with intent conflict detail and actions"
+    },
+    {
+      "file": "v10-view-machines-extra.json",
+      "tier": "n_plus_1",
+      "schema": "View",
+      "target": "view:machines",
+      "description": "N+1 machines View with injected future envelope, row, and nested fields"
+    },
+    {
+      "file": "v10-view-vpn-extra.json",
+      "tier": "n_plus_1",
+      "schema": "View",
+      "target": "view:vpn",
+      "description": "N+1 vpn View with injected future placement and health fields"
+    },
+    {
+      "file": "v10-view-updates-extra.json",
+      "tier": "n_plus_1",
+      "schema": "View",
+      "target": "view:updates",
+      "description": "N+1 updates View with future channel/state enum values, extra fields, and unknown row kind"
+    },
+    {
+      "file": "v10-view-daemon-ahead.json",
+      "tier": "n_plus_1",
+      "schema": "View",
+      "target": "view:daemon",
+      "description": "N+1 daemon View advertising api {min: 9, max: 10} with extra fields"
+    },
+    {
+      "file": "v10-view-peers-extra.json",
+      "tier": "n_plus_1",
+      "schema": "View",
+      "target": "view:peers",
+      "description": "N+1 peers View with injected future peer metadata fields"
+    },
+    {
+      "file": "v10-health-extra.json",
+      "tier": "n_plus_1",
+      "schema": "Health",
+      "target": "health",
+      "description": "N+1 Health object with injected future top-level and nested build fields"
+    },
+    {
+      "file": "v10-operation-extra.json",
+      "tier": "n_plus_1",
+      "schema": "Operation",
+      "target": "operation:settled",
+      "description": "N+1 settled Operation with injected future top-level and nested fields"
+    },
+    {
+      "file": "v10-error-response-extra.json",
+      "tier": "n_plus_1",
+      "schema": "ErrorResponse",
+      "target": "error:response",
+      "description": "N+1 ErrorResponse with injected future top-level, error, and action fields"
+    },
+    {
+      "file": "v10-bundle-manifest-extra.json",
+      "tier": "n_plus_1",
+      "schema": "BundleManifest",
+      "target": "bundle:manifest",
+      "expect_warnings": true,
+      "description": "N+1 provider bundle manifest with unknown optional top-level and nested limits/provider fields"
+    },
+    {
+      "file": "v10-bundle-manifest-unsupported-feature.json",
+      "tier": "n_plus_1",
+      "schema": "BundleManifest",
+      "target": "bundle:manifest",
+      "expect_error_reason": "SW_MANIFEST_FEATURE_UNSUPPORTED",
+      "description": "N+1 bundle manifest requiring unsupported future_feature_v9"
+    }
+  ]
+}

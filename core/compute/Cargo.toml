@@ -1,0 +1,23 @@
+[package]
+name = "sw-compute"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Resource and provider instance identities, constraints, the consumer traits, the factory, the narrow dependencies a factory receives and the instance registry."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sw-kernel-types = { path = "../../core/kernel-types" }
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# The tests build attempt identities, which only the kernel's `faults` feature presents.
+sw-kernel-types = { path = "../../core/kernel-types", features = ["faults"] }
+
+[lints]
+workspace = true

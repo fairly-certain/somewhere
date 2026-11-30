@@ -1,0 +1,35 @@
+# Reference `.somewhere/workloads.yaml` manifest for Android / Gradle mobile repositories.
+# Copy to `.somewhere/workloads.yaml` at your Android repository root.
+version: 1
+repo_dir: /workspace/android-app
+preserve_paths:
+  - .gradle
+  - build
+  - app/build
+workloads:
+  android-apk:
+    description: Build release Android APK with warm Gradle cache and pull back APK artifacts
+    command: ./gradlew assembleRelease
+    memory_mib: 16384
+    tags:
+      - android
+    shape: long_build
+    estimated_duration_secs: 180
+    artifacts:
+      - app/build/outputs/apk/release/*.apk
+    pull_dest: ./dist/
+    prefer_remote: true
+
+  android-test:
+    description: Run Android unit and lint checks with warm Gradle cache
+    command: ./gradlew testDebugUnitTest lintDebug
+    memory_mib: 16384
+    tags:
+      - android
+    shape: burst_cpu
+    estimated_duration_secs: 120
+    artifacts:
+      - app/build/test-results/
+      - app/build/reports/tests/
+    pull_dest: ./tmp/android-tests/
+    prefer_remote: true

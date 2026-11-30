@@ -1,0 +1,6 @@
+// Read as bound.rs by the mark counts' test: line 4 is a bound under a rule that takes none.
+#[test]
+fn waits() {
+    // ast-grep-ignore: no-real-time-in-tests -- bound(time): only a timeout may be a bound
+    std::thread::sleep(d);
+}

@@ -1,0 +1,11 @@
+# Conformance configuration for the exe.dev TypeScript compute provider.
+# Set EXE_DEV_API_KEY in the environment; forge passes it to forge-broker
+# so the provider process never holds the raw API key.
+configuration:
+  cpu: 2
+  memory_gib: 8
+  disk_gib: 25
+  region: fra
+
+credentials:
+  exe: EXE_DEV_API_KEY

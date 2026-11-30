@@ -1,0 +1,125 @@
+# A hand-written rest check in a family's class-law test or the world it runs in
+# (development-loop-plan.md, phase 7, item C). A law observes the world before and after a
+# run, so it must observe a world in which the kernel owes no move. Hand-written checks were
+# wrong three ways: one accepted any waiting Operation, even one whose subject was met or due;
+# pools' (52d025004) required the run's own awaiting flag, false for a recurring read waiting
+# on its next time; and no check on Operation records can see a wake the kernel owes but has
+# not delivered. sw_verb::laws::come_to_rest is the one loop, and laws::restless the one
+# rule: it asks the kernel what it owes (Kernel::owed, read through Daemon::owed_of).
+#
+# The first rule refuses, in families/*/tests/classes.rs and families/*/tests/world/, what a
+# rest check is written from: an Operation's awaiting, waiting, effect_open or runs field,
+# the Live and Waiting names (an alias or a glob import included), a string that says
+# waiting, as a state's text or a Debug rendering would, a string built by concat!, and a
+# View row's "state". A method of the same name, such as a LeaseDecl's .waiting() builder, is
+# not a field read and is left alone.
+#
+# A plain path rule, with no marks: no class-law test needs these once it comes to rest by
+# come_to_rest, so a new site is a reviewed change to this file.
+#
+# Blind spots: the rules read these files only, so a check written in another module or crate
+# and called from them is not seen. A check written from what a rest check legitimately reads,
+# such as settled() or Operation::state compared with a Settled value, reads only settled
+# Operations, and so can only wait longer, never report rest early. Not seen either: a row's
+# state read through .get("state") or a JSON pointer; another field of the record that a
+# check could misread, such as interaction, pending or acquisition; and text assembled at run
+# time, such as format! of two halves.
+id: no-hand-written-rest-check
+language: rust
+severity: error
+message: a class-law test reads an Operation's wait or state by hand to decide whether the world is at rest
+note: Come to rest by sw_verb::laws::come_to_rest, which asks the kernel what it owes (laws::restless).
+files:
+  - "families/*/tests/classes.rs"
+  - "families/*/tests/*/classes.rs"
+  - "families/*/tests/world/**/*.rs"
+rule:
+  any:
+    # A field read, not a method call of the same name.
+    - kind: field_expression
+      has:
+        field: field
+        regex: '^(a?waiting|effect_open|runs)$'
+      not:
+        inside:
+          kind: call_expression
+          field: function
+    # A struct pattern that binds the field.
+    - kind: shorthand_field_identifier
+      regex: '^(a?waiting|effect_open|runs)$'
+    - kind: field_pattern
+      has:
+        field: name
+        regex: '^(a?waiting|effect_open|runs)$'
+    # The names, wherever written: Live::Waiting, an alias L::Waiting, a glob import's bare
+    # Waiting, the Waiting record, an import of Live under another name.
+    - kind: identifier
+      regex: '^(Live|Waiting)$'
+    - kind: type_identifier
+      regex: '^(Live|Waiting)$'
+    # Inside a macro's arguments a field read is the token `.` then the name, not followed by
+    # the parentheses of a call.
+    - kind: identifier
+      regex: '^(a?waiting|effect_open|runs)$'
+      inside:
+        kind: token_tree
+      follows:
+        regex: '^\.$'
+      not:
+        precedes:
+          kind: token_tree
+          regex: '^\('
+    # A state's text or its Debug rendering, and text built in pieces at compile time.
+    - kind: string_content
+      regex: '(?i)\ba?waiting\b'
+    - kind: macro_invocation
+      regex: '^(::)?(std::)?concat\s*!'
+    # A View row's state.
+    - kind: index_expression
+      has:
+        kind: string_literal
+        regex: '^"state"$'
+    - kind: token_tree
+      regex: '\[\s*"state"\s*\]'
+      not:
+        has:
+          stopBy: end
+          kind: token_tree
+          regex: '\[\s*"state"\s*\]'
+---
+# A hand-written loop that steps the driver, in the same files: a tick of the daemon, or a
+# read of what the kernel owes or what keeps it from rest, outside the family's one
+# laws::Driven implementation, called as a method or named as a path such as Daemon::tick
+# (a function value). The loop that steps is laws::come_to_rest's or laws::until's; a family
+# answers only the two calls of Driven, whose step ticks and whose restless reads
+# Daemon::restless.
+#
+# Blind spots: a loop that never ticks, such as one that polls a read until an Operation
+# settles (each read is a driver input, after which the driver steps), is not refused; it
+# waits for what it names, not for rest. A tick inside a macro's arguments, and a method
+# reached through a trait object or a closure built elsewhere, are not seen.
+id: no-hand-written-driver-loop
+language: rust
+severity: error
+message: a class-law test steps the driver, or reads what keeps the kernel from rest, outside its laws::Driven implementation
+note: Implement sw_verb::laws::Driven once, and wait with laws::come_to_rest or laws::until.
+files:
+  - "families/*/tests/classes.rs"
+  - "families/*/tests/*/classes.rs"
+  - "families/*/tests/world/**/*.rs"
+rule:
+  any:
+    - kind: call_expression
+      has:
+        field: function
+        kind: field_expression
+        has:
+          field: field
+          regex: '^(tick|restless|owed)$'
+    - kind: scoped_identifier
+      regex: '::(tick|restless|owed)$'
+  not:
+    inside:
+      stopBy: end
+      kind: impl_item
+      regex: '^impl\b[^{]*\bDriven\s+for\b'

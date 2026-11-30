@@ -1,0 +1,29 @@
+{
+  "recorded_at": "2026-11-10T16:32:40Z",
+  "request": {
+    "body": {
+      "AttachStderr": true,
+      "AttachStdout": true,
+      "Cmd": [
+        "sh",
+        "-c",
+        "echo forge > /forge-marker; echo out; echo err >&2; exit 3"
+      ]
+    },
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "method": "POST",
+    "path": "/v1.56/containers/feed000000030000000000000000000000000000000000000000000000000000/exec"
+  },
+  "response": {
+    "body": {
+      "Id": "feed000000010000000000000000000000000000000000000000000000000000"
+    },
+    "headers": {
+      "Api-Version": "1.56",
+      "Content-Type": "application/json"
+    },
+    "status": 201
+  }
+}

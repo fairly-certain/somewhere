@@ -1,0 +1,18 @@
+{
+  "contract_version": 9,
+  "error": {
+    "actions": [
+      {
+        "args": [
+          "forge config schema"
+        ],
+        "kind": "copy",
+        "title": "Copy forge config schema"
+      }
+    ],
+    "code": "failed",
+    "hint": "This forge does not know the key; a newer forge may have written it.",
+    "message": "Configuration /Users/someone/.config/somewhere/forge.yaml: unknown key vpn (line 10).",
+    "reason": "SW_CONFIG_KEY_UNKNOWN"
+  }
+}

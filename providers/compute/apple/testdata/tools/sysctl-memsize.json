@@ -1,0 +1,11 @@
+{
+  "recorded": "2026-11-07 on the Mac, container 1.4.1, macOS 27.0.1",
+  "argv": [
+    "/usr/sbin/sysctl",
+    "-n",
+    "hw.memsize"
+  ],
+  "status": 0,
+  "stdout": "19327352832",
+  "stderr": ""
+}

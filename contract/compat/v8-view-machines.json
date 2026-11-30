@@ -1,0 +1,54 @@
+{
+  "budget": {
+    "bytes": 16384
+  },
+  "contract_version": 9,
+  "coverage": [
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "local",
+      "status": "checked"
+    }
+  ],
+  "cursor": "dmn_00000000000000000000000001:1:34",
+  "fold": "sha256:ac713f33cf527b58b2f37b6422dc0ce24cda17e449a0b0545eb569b9285475de",
+  "omissions": {
+    "rows": 0
+  },
+  "rows": [
+    {
+      "changes": 0,
+      "current": {
+        "can_sleep": true,
+        "can_wake": false,
+        "external_id": "ctr-9299",
+        "fleet": {
+          "name": "int-9299",
+          "provider": "apple",
+          "state": "running",
+          "ticket": "INT-9299"
+        },
+        "host": "mac",
+        "machine": "apple/int-9299",
+        "observed": "running",
+        "platform": "linux-arm64",
+        "provider_instance": "local",
+        "resource": {
+          "generation": 1,
+          "id": "res_apple_int-9299"
+        }
+      },
+      "freshness": "current",
+      "key": "res_apple_int-9299",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "previous": null,
+      "received_at": "2026-11-03T15:04:05Z",
+      "runs": 1,
+      "source": "local"
+    }
+  ],
+  "view": "machines"
+}

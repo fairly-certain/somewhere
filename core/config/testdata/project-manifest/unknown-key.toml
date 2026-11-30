@@ -1,0 +1,6 @@
+[workspace]
+name = "typo-project"
+
+[services.web]
+cmd = ["pnpm", "dev"]
+bogus_key = true

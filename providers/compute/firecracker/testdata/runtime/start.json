@@ -1,0 +1,59 @@
+{
+  "recorded_at": "2026-11-07T16:23:58Z",
+  "request": {
+    "body": {
+      "request_id": "face0000000000000000000000000098"
+    },
+    "headers": {
+      "Content-Type": "application/json",
+      "X-Sw-Runtime-Protocol": "1"
+    },
+    "method": "POST",
+    "path": "/v1/machines/face0000000000000000000000000078/start"
+  },
+  "response": {
+    "body": {
+      "actor_uid": 1000,
+      "created_at": "2026-11-07T16:23:58.954810634Z",
+      "desired": "running",
+      "forced_stop": false,
+      "host_boot_id": "00000000-0000-0000-0000-000000000008",
+      "id": "face0000000000000000000000000035",
+      "machine_id": "face0000000000000000000000000078",
+      "mode": "machine",
+      "plan": {
+        "machine_id": "face0000000000000000000000000078",
+        "review_id": "face0000000000000000000000000035",
+        "spec": {
+          "cpus": 6,
+          "disk_gib": 80,
+          "image_sha256": "6314f595a0f38f99109104c1195f152f0037e65c4c23487f97b5d8a1cfdfb220",
+          "kernel_sha256": "6dadc666358b2ec9a44f87510eeeaff31308c71f7131ca2b4a22eecaec025a98",
+          "memory_mib": 10240,
+          "name": "int-0002",
+          "vmm_sha256": "46f0bc35ad067dddac2c786d27b3fe15744510b42f2841854d79645fe88506ff"
+        }
+      },
+      "process": {
+        "control_ready": true,
+        "guest_boot_id": "00000000-0000-0000-0000-000000000007",
+        "guest_protocol": 1,
+        "guest_version": "dev",
+        "inactive": false,
+        "invocation_id": "face0000000000000000000000000090",
+        "memory_current_bytes": 1147043840,
+        "pid": 1688061
+      },
+      "request_id": "face0000000000000000000000000098",
+      "stage": "running",
+      "updated_at": "2026-11-07T16:24:03.048337046Z"
+    },
+    "headers": {
+      "Content-Type": "application/json",
+      "Transfer-Encoding": "chunked",
+      "X-Sw-Runtime-Protocol": "1"
+    },
+    "status": 200
+  },
+  "took_ms": 4210
+}

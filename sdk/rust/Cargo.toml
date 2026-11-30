@@ -1,0 +1,33 @@
+[package]
+name = "sw-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The one crate a provider kind's author names: one trait, Kind, which the SDK turns into K1's five traits, K2's process protocol and the bundle's manifest."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The process side of the provider protocol, the provider role and the manifest it writes.
+sw-bundle = { path = "../../daemon/bundle" }
+sw-compute = { path = "../../core/compute" }
+sw-conditions = { path = "../../core/conditions" }
+sw-kernel-types = { path = "../../core/kernel-types" }
+# HTTP/1.1 to the broker's socket in the process's private directory (K3 phase 2).
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+jiff.workspace = true
+# The configuration type's JSON Schema is the manifest's configuration schema.
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "time"] }
+
+[dev-dependencies]
+sw-conformance = { path = "../../testing/conformance" }
+sw-kernel-types = { path = "../../core/kernel-types", features = ["faults"] }
+
+[lints]
+workspace = true

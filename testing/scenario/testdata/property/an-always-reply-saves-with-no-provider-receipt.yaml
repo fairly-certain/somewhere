@@ -1,0 +1,8 @@
+# An always reply's kernel.approval.save.v1 settled with a receipt while no provider
+# performed anything, so provider_effects_equal_receipts failed: the save writes the
+# daemon's own saved approvals, not a provider's state, and now settles with a result and
+# no receipt. Shrunk by the property test on the Mac on 7 November 2026 (R2 commit 8).
+seed: 0
+steps:
+  - {kind: submit, client: android, principal: sarah@mac, key: k-4, what: apple/int-9313}
+  - {kind: answer, client: android, principal: example@mac, key: k-4, what: attempt-1, reply: always}

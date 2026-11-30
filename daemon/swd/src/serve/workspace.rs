@@ -1,0 +1,81 @@
+//! The workspace family in the composition, and its reads served outside any Operation: the
+//! family's [`sw_family_workspace::FastReads`] handed to the transport as its
+//! [`sw_transport::FastReads`], so `workspace.read.v1`, `workspace.search.v1` and
+//! `workspace.list.v1` on `POST /v1/mcp` and `POST /v1/workspace/{verb}` commit nothing to
+//! the log (fast-agent-workspace-plan.md, section 4.4). Each instance's workspace calls are
+//! its kind's own, as Firecracker's warm protocol v2 session pool, else the executor
+//! fallback (`sw_compute::Instance::workspace_fs`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use sw_compute::InstanceId;
+use sw_core::Composer;
+use sw_kernel::{EffectError, EffectFuture};
+use sw_transport::{FastAnswer, FastCall, Transport};
+
+use super::composition_error;
+use crate::SwdError;
+
+/// The family's fast reads as the transport takes them.
+#[derive(Debug)]
+struct Fast(sw_family_workspace::FastReads);
+
+impl sw_transport::FastReads for Fast {
+    fn serves(&self, capability: &str) -> bool {
+        self.0.serves(capability)
+    }
+
+    fn call(&self, call: FastCall) -> EffectFuture<'_, Result<FastAnswer, EffectError>> {
+        Box::pin(async move {
+            let answer = self
+                .0
+                .call(&call.capability, call.arguments, call.daemon, call.now)
+                .await?;
+            Ok(FastAnswer {
+                output: answer.output,
+                summary: answer.summary,
+            })
+        })
+    }
+}
+
+/// What the composition gives the workspace family.
+pub(super) struct Workspaces {
+    pub(super) managed_guests: BTreeSet<InstanceId>,
+    pub(super) checkouts: BTreeMap<InstanceId, Arc<dyn sw_family_workspace::Checkout>>,
+    pub(super) claim_types: sw_claims::ClaimTypeRegistry,
+    pub(super) follow_git: bool,
+}
+
+/// Registers the workspace family, answering the transport's fast reads when it registered
+/// its file verbs.
+pub(super) fn register(
+    composer: &mut Composer,
+    workspaces: Workspaces,
+) -> Result<Option<Arc<dyn sw_transport::FastReads>>, SwdError> {
+    let fast = sw_family_workspace::register_with_fast_reads(
+        composer,
+        &sw_family_workspace::Settings {
+            managed_guests: workspaces.managed_guests,
+            checkouts: workspaces.checkouts,
+            workspace_fs: BTreeMap::new(),
+            claim_types: Some(workspaces.claim_types),
+            workspace_root: Some("$HOME/workspace:$HOME/stack:$HOME/projects".into()),
+            follow_git: workspaces.follow_git,
+        },
+    )
+    .map_err(composition_error)?;
+    Ok(fast.map(|f| Arc::new(Fast(f)) as Arc<dyn sw_transport::FastReads>))
+}
+
+/// `transport` serving `fast`'s reads, when the composition has them.
+pub(super) fn serving(
+    transport: Transport,
+    fast: Option<Arc<dyn sw_transport::FastReads>>,
+) -> Transport {
+    match fast {
+        Some(fast) => transport.with_fast_reads(fast),
+        None => transport,
+    }
+}

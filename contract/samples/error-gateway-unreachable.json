@@ -1,0 +1,7 @@
+{
+  "contract_version": 9,
+  "error": {
+    "code": "gateway-unreachable",
+    "message": "Gateway control unreachable through Tailscale SSH; check tailnet connectivity, SSH policy and authentication."
+  }
+}

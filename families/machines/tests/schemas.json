@@ -1,0 +1,370 @@
+[
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"component\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"offline\":{\"type\":\"boolean\"},\"only\":{\"type\":\"boolean\"}},\"required\":[\"machine\",\"component\"],\"type\":\"object\"}",
+    "input_digest": "sha256:ddfe6eef0f6afbc71ed715bd8725aaf1129f0e6f689aa347120efb49589ff102",
+    "name": "build.plan.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\"},\"state\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"subject\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:f55deed66249edc78b80a25557e0512c7e5c5a788a6a4a61b453ce458eb0a5ae"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"}},\"required\":[\"machine\"],\"type\":\"object\"}",
+    "input_digest": "sha256:478f76234936ef62b7b8690c28816bda894c35f6ea8a0847522bc52b170daf26",
+    "name": "build.records.observe.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\"},\"state\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"subject\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:f55deed66249edc78b80a25557e0512c7e5c5a788a6a4a61b453ce458eb0a5ae"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"component\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"offline\":{\"type\":\"boolean\"},\"only\":{\"type\":\"boolean\"},\"repository\":{\"type\":\"string\"}},\"required\":[\"machine\",\"component\"],\"type\":\"object\"}",
+    "input_digest": "sha256:7d3fb6002ea0ea220a76d20e1693e240a40b3862bcda92fdfc2d953fc3d315db",
+    "name": "build.run.v1",
+    "output": "{\"properties\":{\"exit_code\":{\"type\":\"integer\"},\"findings\":{\"type\":\"array\"},\"input_stability\":{\"type\":\"object\"},\"inputs\":{\"type\":\"object\"},\"machine\":{\"type\":\"string\"},\"passed\":{\"type\":\"boolean\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:82fce428f648cb609e139555de9312bddcfc6dcac854f5d61259d01255f46686"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "input_digest": "sha256:14a20eaf01ca6def2cffa9361310812b9da57311d4d2ccaf5f5862e65115f620",
+    "name": "diagnosis.network.v1",
+    "output": "{\"properties\":{\"findings\":{\"type\":\"integer\"},\"profile\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\"},\"subject\":{\"type\":\"string\"},\"verdict\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:4b42a12bb1d208b69165196b1b7e3e63c69040f9754b1955c3b5b638762d65ab"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"fields\":{\"type\":\"array\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"repo\":{\"type\":\"string\"}},\"required\":[\"machine\"],\"type\":\"object\"}",
+    "input_digest": "sha256:ae971aba28714017fc5bb9b64d0db70b271f59e7507df901d42cb03f185f7b55",
+    "name": "facts.observe.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\"},\"state\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"subject\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:f55deed66249edc78b80a25557e0512c7e5c5a788a6a4a61b453ce458eb0a5ae"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"instance\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "input_digest": "sha256:a69b6531b45d33a73af474783b9599d6e2cae9855b5be36bd5754a3f0daf38c5",
+    "name": "inventory.observe.v1",
+    "output": "{\"properties\":{\"instance\":{\"type\":\"string\"},\"machines\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:78211cbc62758a3ce9835fd76a1bac679f4dbf835ff7aa283ad8b22004152e45"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"instance\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "input_digest": "sha256:a69b6531b45d33a73af474783b9599d6e2cae9855b5be36bd5754a3f0daf38c5",
+    "name": "inventory.poll.v1",
+    "output": "{\"properties\":{\"instance\":{\"type\":\"string\"},\"machines\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:78211cbc62758a3ce9835fd76a1bac679f4dbf835ff7aa283ad8b22004152e45"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"resource_generation\":{\"type\":\"integer\"}},\"required\":[\"machine\"],\"type\":\"object\"}",
+    "input_digest": "sha256:4f21a8ea5569eb1a89f1816234a6a53d7fa54c31fa4111e4c02c00cccf9649e1",
+    "name": "machine.adopt.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"checkpoint\":{\"type\":\"string\"},\"directory\":{\"type\":\"string\"}},\"required\":[\"checkpoint\",\"directory\"],\"type\":\"object\"}",
+    "input_digest": "sha256:fb01b50f08e5ffcaf7dbe72af644d167ebd0e8c63add06fbea176d133601cf0b",
+    "name": "machine.checkpoint.export.v1",
+    "output": "{\"properties\":{\"checkpoint_export\":{\"type\":\"object\"},\"export\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:3b58ed31f271ca5320c8dd750645e0a1543b23a85d3007612944404e8b9d4753"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"export\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"}},\"required\":[\"export\"],\"type\":\"object\"}",
+    "input_digest": "sha256:595dc3c0fd02c2536d8165257a9350019744038aee9491327f921fed08f0982f",
+    "name": "machine.checkpoint.import.v1",
+    "output": "{\"properties\":{\"import\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:ffec9e4f90a0acf1af2fc3587e35a4dc576c3b5c7aab3ca95a2e51db78ef2e35"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"checkpoint\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "input_digest": "sha256:666f0d03494585476c62d9c4fe9528ad561c1996fac90fb0fc83862ceff48eb4",
+    "name": "machine.checkpoint.read.v1",
+    "output": "{\"properties\":{\"checkpoint\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:240cbfd30f3829a12ada3b2d40a0e6323704a2fba183aa164018fade81dc5be0"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"checkpoint\":{\"type\":\"string\"}},\"required\":[\"checkpoint\"],\"type\":\"object\"}",
+    "input_digest": "sha256:7fef0389d3e393b960beac30febacbdd355f5ad698b90219aded6e66cf734ca8",
+    "name": "machine.checkpoint.retire.v1",
+    "output": "{\"properties\":{\"retire\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:614a79f8f623f1016695a8a9e3dba307bab3a1223dd89a44bc78606d73b20e0e"
+  },
+  {
+    "class": "reconcilable_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"resource_generation\":{\"type\":\"integer\"}},\"required\":[\"machine\"],\"type\":\"object\"}",
+    "input_digest": "sha256:4f21a8ea5569eb1a89f1816234a6a53d7fa54c31fa4111e4c02c00cccf9649e1",
+    "name": "machine.checkpoint.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"branch\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"},\"from\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"lease_until\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"memory_mib\":{\"type\":\"integer\"},\"metadata\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"no_agent_credentials\":{\"type\":\"boolean\"},\"no_credentials\":{\"type\":\"boolean\"},\"offline\":{\"type\":\"boolean\"},\"reap_action\":{\"enum\":[\"stop\",\"delete\"],\"type\":\"string\"},\"refresh_db\":{\"type\":\"boolean\"},\"repair\":{\"type\":\"boolean\"},\"resource_profile\":{\"type\":\"string\"},\"resume\":{\"type\":\"boolean\"},\"seed\":{\"type\":\"string\"}},\"required\":[\"machine\"],\"type\":\"object\"}",
+    "input_digest": "sha256:7a7af4318f341a969404cecd64777d3a175839ead6f75877e605c8dfee4f2a1d",
+    "name": "machine.create.v1",
+    "output": "{\"properties\":{\"machine\":{\"properties\":{\"result\":{\"type\":\"object\"},\"stages\":{\"type\":\"array\"}},\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:48d78f0ceee9e591391bea4e1713e0c1a79d7f6e79ff14c3ac16241b9ac5d261"
+  },
+  {
+    "class": "reconcilable_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"compensates\":{\"type\":\"string\"},\"force\":{\"type\":\"boolean\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"resource_generation\":{\"type\":\"integer\"}},\"required\":[\"machine\"],\"type\":\"object\"}",
+    "input_digest": "sha256:81a2cd5e0e0df6293968273f5d38a81da761039b3a24ddb4a221e26cf4d57411",
+    "name": "machine.delete.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "non_replayable",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"argv\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"dir\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"stdin\":{\"type\":\"string\"},\"stream\":{\"type\":\"boolean\"},\"terminal\":{\"additionalProperties\":false,\"properties\":{\"cols\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":\"integer\"},\"rows\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":\"integer\"},\"term\":{\"type\":\"string\"}},\"required\":[\"cols\",\"rows\"],\"type\":\"object\"},\"timeout_seconds\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"}},\"required\":[\"machine\",\"argv\"],\"type\":\"object\"}",
+    "input_digest": "sha256:e466f38fdc180f01c287f06f57bec418a7c8d4d72dd1b0e931aae0cabf47b693",
+    "name": "machine.exec.v1",
+    "output": "{\"properties\":{\"interactive\":{\"type\":\"boolean\"},\"machine\":{\"type\":\"string\"},\"status\":{\"format\":\"int32\",\"type\":\"integer\"},\"stderr\":{\"type\":\"string\"},\"stdout\":{\"type\":\"string\"},\"truncated\":{\"type\":\"boolean\"}},\"required\":[\"machine\",\"status\",\"stdout\",\"stderr\",\"truncated\",\"interactive\"],\"type\":\"object\"}",
+    "output_digest": "sha256:1fd354fe1aff5580456178baa95eb988e71e49054f869c68f04c89c06e866945"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"compensates\":{\"type\":\"string\"},\"copies\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"instance\":{\"type\":\"string\"}},\"required\":[\"copies\"],\"type\":\"object\"}",
+    "input_digest": "sha256:69aea761bd28004581ca70da3c1e977c5f52dc3fc5977e0b3b69cc7a337b55b3",
+    "name": "machine.fork.undo.v1",
+    "output": "{\"properties\":{\"undo\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:3f07ba1d0408f497f951a2b6ed9c5172266009d8fc74ce266fade592d6f8d6e7"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"checkpoint\":{\"type\":\"string\"},\"copies\":{\"items\":{\"type\":\"string\"},\"maxItems\":16,\"minItems\":1,\"type\":\"array\"},\"instance\":{\"type\":\"string\"},\"keep\":{\"type\":\"boolean\"},\"machine\":{\"type\":\"string\"}},\"required\":[\"machine\",\"copies\"],\"type\":\"object\"}",
+    "input_digest": "sha256:73a786f17632cf5bde1c49a2290122907cc189e670682ea14d0f5bf824ea60e9",
+    "name": "machine.fork.v1",
+    "output": "{\"properties\":{\"fork\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:5261e6d765e39ab44f32ebf453cddc1d7d3873edaa4f9740dfaae175a29a535e"
+  },
+  {
+    "class": "non_replayable",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"duration_seconds\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"},\"guest_port\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":\"integer\"},\"instance\":{\"type\":\"string\"},\"listen_host\":{\"type\":\"string\"},\"listen_port\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":\"integer\"},\"machine\":{\"type\":\"string\"}},\"required\":[\"machine\",\"guest_port\"],\"type\":\"object\"}",
+    "input_digest": "sha256:5a40f0638384e6fab4a14acb80a3616c7adf46dfdfe5652354129897e5c52cdd",
+    "name": "machine.forward.v1",
+    "output": "{\"properties\":{\"connections\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"},\"guest_port\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":\"integer\"},\"listen_host\":{\"type\":\"string\"},\"listen_port\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":\"integer\"},\"machine\":{\"type\":\"string\"},\"target_host\":{\"type\":\"string\"}},\"required\":[\"machine\",\"listen_host\",\"listen_port\",\"target_host\",\"guest_port\",\"connections\"],\"type\":\"object\"}",
+    "output_digest": "sha256:363f2426962361f2a9de2b04e2266aa3ab11e2f83576671ccd0a8c36a6b5f685"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"instance\":{\"type\":\"string\"}},\"required\":[\"instance\"],\"type\":\"object\"}",
+    "input_digest": "sha256:3f94c7f24cd5d0d2012dd2b258ad15647fd080606e6eb5fb71584e9a28bbae0e",
+    "name": "machine.idle-sweep.v1",
+    "output": "{\"properties\":{\"considered\":{\"type\":\"array\"},\"idle_timeout_seconds\":{\"type\":\"integer\"},\"instance\":{\"type\":\"string\"},\"stopped\":{\"type\":\"integer\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:f54abdbe598236ac483d1ca828392eedbb8e85c8007f7e1af3491b258814ddc1"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"branch\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"},\"from\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"lease_until\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"memory_mib\":{\"type\":\"integer\"},\"metadata\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"no_agent_credentials\":{\"type\":\"boolean\"},\"no_credentials\":{\"type\":\"boolean\"},\"offline\":{\"type\":\"boolean\"},\"reap_action\":{\"enum\":[\"stop\",\"delete\"],\"type\":\"string\"},\"refresh_db\":{\"type\":\"boolean\"},\"repair\":{\"type\":\"boolean\"},\"resource_profile\":{\"type\":\"string\"},\"resume\":{\"type\":\"boolean\"},\"seed\":{\"type\":\"string\"}},\"required\":[\"machine\"],\"type\":\"object\"}",
+    "input_digest": "sha256:7a7af4318f341a969404cecd64777d3a175839ead6f75877e605c8dfee4f2a1d",
+    "name": "machine.provision.v1",
+    "output": "{\"properties\":{\"machine\":{\"properties\":{\"result\":{\"type\":\"object\"},\"stages\":{\"type\":\"array\"}},\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:48d78f0ceee9e591391bea4e1713e0c1a79d7f6e79ff14c3ac16241b9ac5d261"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"account_scope\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"lease_until\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"owner_daemon\":{\"type\":\"string\"},\"reap_action\":{\"type\":\"string\"},\"reaped_by\":{\"type\":\"string\"}},\"required\":[\"machine\",\"owner_daemon\",\"lease_until\",\"account_scope\"],\"type\":\"object\"}",
+    "input_digest": "sha256:00f6632c0934a5a2300d8c1af5e8a499d016af45bf97c8174ef9ab284c1975aa",
+    "name": "machine.reap.v1",
+    "output": "{\"properties\":{\"account_scope\":{\"type\":\"string\"},\"already_absent\":{\"type\":\"boolean\"},\"changed\":{\"type\":\"boolean\"},\"lease_until\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"owner_daemon\":{\"type\":\"string\"},\"provider_instance\":{\"type\":\"string\"},\"reap_action\":{\"type\":\"string\"},\"reaped_by\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:5405f4091459185b4403510089e487d0db646d52428cebc9883ed45712d06d35"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"branch\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"},\"from\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"lease_until\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"memory_mib\":{\"type\":\"integer\"},\"metadata\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"no_agent_credentials\":{\"type\":\"boolean\"},\"no_credentials\":{\"type\":\"boolean\"},\"offline\":{\"type\":\"boolean\"},\"reap_action\":{\"enum\":[\"stop\",\"delete\"],\"type\":\"string\"},\"refresh_db\":{\"type\":\"boolean\"},\"repair\":{\"type\":\"boolean\"},\"resource_profile\":{\"type\":\"string\"},\"resume\":{\"type\":\"boolean\"},\"seed\":{\"type\":\"string\"}},\"required\":[\"machine\"],\"type\":\"object\"}",
+    "input_digest": "sha256:7a7af4318f341a969404cecd64777d3a175839ead6f75877e605c8dfee4f2a1d",
+    "name": "machine.refresh.v1",
+    "output": "{\"properties\":{\"machine\":{\"properties\":{\"result\":{\"type\":\"object\"},\"stages\":{\"type\":\"array\"}},\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:48d78f0ceee9e591391bea4e1713e0c1a79d7f6e79ff14c3ac16241b9ac5d261"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"memory_mib\":{\"format\":\"uint32\",\"minimum\":0,\"type\":\"integer\"}},\"required\":[\"machine\",\"memory_mib\"],\"type\":\"object\"}",
+    "input_digest": "sha256:2898d876a7db320ab205f0c669a84b253394feaacb70054a0ac7f1c7a96ea2b5",
+    "name": "machine.resize.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"string\"},\"memory_mib\":{\"format\":\"uint32\",\"minimum\":0,\"type\":\"integer\"},\"qualified\":{\"type\":\"string\"},\"restarted\":{\"type\":\"boolean\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:e97041cf55359efd5643a58c60da2623d5e810656b3cd6799388122cb8123b6c"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"checkpoint\":{\"type\":\"string\"},\"compensates\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"start\":{\"type\":\"boolean\"}},\"required\":[\"machine\"],\"type\":\"object\"}",
+    "input_digest": "sha256:a953ebef2ee1871298add828595656d338c0bc9ae1dda6b6374608e4766152ba",
+    "name": "machine.revert.v1",
+    "output": "{\"properties\":{\"revert\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:17c463227daffce62219bcd788f765c740d2f1f0b293b3168097290ffabb852c"
+  },
+  {
+    "class": "reconcilable_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"argv\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"cwd\":{\"type\":\"string\"},\"env\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"fence\":{\"type\":\"integer\"},\"force_backend\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"launch_key\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"memory_max_bytes\":{\"type\":\"integer\"},\"memory_max_mandatory\":{\"type\":\"boolean\"},\"port\":{\"type\":\"integer\"},\"ready_argv\":{\"items\":{\"type\":\"string\"},\"type\":[\"array\",\"null\"]},\"request_id\":{\"type\":\"string\"},\"slot\":{\"type\":\"string\"},\"state_dir\":{\"type\":\"string\"}},\"required\":[\"machine\",\"slot\",\"argv\"],\"type\":\"object\"}",
+    "input_digest": "sha256:8dc1883cd24e5c55e8186edfbd9cf190a450aba177e58b667e061ba4af07429d",
+    "name": "machine.service.ensure.v1",
+    "output": "{\"properties\":{\"action\":{\"type\":\"string\"},\"alive\":{\"type\":\"boolean\"},\"boot_id\":{\"type\":\"string\"},\"capabilities\":{\"properties\":{\"auto_restart\":{\"type\":\"boolean\"},\"memory_ceiling\":{\"type\":\"boolean\"},\"offline_boot\":{\"type\":\"boolean\"}},\"required\":[\"offline_boot\",\"memory_ceiling\",\"auto_restart\"],\"type\":\"object\"},\"claims\":{\"default\":[],\"type\":\"array\"},\"fence\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"},\"invocation_id\":{\"type\":\"string\"},\"launch_key\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"pgid\":{\"format\":\"uint64\",\"minimum\":0,\"type\":[\"integer\",\"null\"]},\"pid\":{\"format\":\"uint64\",\"minimum\":0,\"type\":[\"integer\",\"null\"]},\"replaced_invocation_id\":{\"type\":[\"string\",\"null\"]},\"request_id\":{\"type\":\"string\"},\"slot\":{\"type\":\"string\"},\"start_time\":{\"type\":[\"string\",\"null\"]},\"supervision_backend\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:63824314321feb5fcf1085fd2509cff1fa92b8460ab00ec2bf1d24aa5e181760"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"force_backend\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"slot\":{\"type\":\"string\"},\"state_dir\":{\"type\":\"string\"}},\"required\":[\"machine\",\"slot\"],\"type\":\"object\"}",
+    "input_digest": "sha256:4d4477e3e83c56e67e8394255b9ca1ca4cadd3e698160446a1df7c68d6439abb",
+    "name": "machine.service.inspect.v1",
+    "output": "{\"properties\":{\"alive\":{\"type\":\"boolean\"},\"boot_enabled\":{\"type\":[\"boolean\",\"null\"]},\"boot_id\":{\"type\":[\"string\",\"null\"]},\"capabilities\":{\"properties\":{\"auto_restart\":{\"type\":\"boolean\"},\"memory_ceiling\":{\"type\":\"boolean\"},\"offline_boot\":{\"type\":\"boolean\"}},\"required\":[\"offline_boot\",\"memory_ceiling\",\"auto_restart\"],\"type\":\"object\"},\"exit_receipt\":{\"properties\":{\"detail\":{\"type\":[\"string\",\"null\"]},\"exit_code\":{\"format\":\"int32\",\"type\":[\"integer\",\"null\"]},\"signal\":{\"type\":[\"string\",\"null\"]}},\"type\":[\"object\",\"null\"]},\"fence\":{\"format\":\"uint64\",\"minimum\":0,\"type\":[\"integer\",\"null\"]},\"invocation_id\":{\"type\":[\"string\",\"null\"]},\"launch_key\":{\"type\":[\"string\",\"null\"]},\"machine\":{\"type\":\"string\"},\"pgid\":{\"format\":\"uint64\",\"minimum\":0,\"type\":[\"integer\",\"null\"]},\"pid\":{\"format\":\"uint64\",\"minimum\":0,\"type\":[\"integer\",\"null\"]},\"request_id\":{\"type\":[\"string\",\"null\"]},\"slot\":{\"type\":\"string\"},\"start_time\":{\"type\":[\"string\",\"null\"]},\"state\":{\"type\":\"string\"},\"supervision_backend\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:1e67b6fc68728ae1e4928d502d9e8735ff24f396402a9259fc60cf3b96b98b3b"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"argv\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"slot\":{\"type\":\"string\"},\"timeout_seconds\":{\"type\":\"integer\"}},\"required\":[\"machine\",\"slot\"],\"type\":\"object\"}",
+    "input_digest": "sha256:f24ebbca238d1a9ff8e21014f607af9a819e708ac30e63567db2e58e7d47f41e",
+    "name": "machine.service.ready.v1",
+    "output": "{\"properties\":{\"conditions\":{\"type\":\"array\"},\"evidence\":{\"type\":\"string\"},\"exit_code\":{\"format\":\"int32\",\"type\":\"integer\"},\"holds\":{\"type\":\"boolean\"},\"machine\":{\"type\":\"string\"},\"parsed\":{\"type\":\"object\"},\"slot\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b684dc81318db82f78d60b893e03d37a5fc3aa20ea5bc9bd3ca73e19d5f34287"
+  },
+  {
+    "class": "reconcilable_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"expected_invocation\":{\"type\":\"string\"},\"fence\":{\"type\":\"integer\"},\"force_backend\":{\"type\":\"string\"},\"grace_seconds\":{\"type\":\"integer\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"port\":{\"type\":\"integer\"},\"slot\":{\"type\":\"string\"},\"state_dir\":{\"type\":\"string\"}},\"required\":[\"machine\",\"slot\"],\"type\":\"object\"}",
+    "input_digest": "sha256:5b7d21ba8209a35049b2f442ad62778542b770bd2b22e8795ce9e78c04b803ac",
+    "name": "machine.service.stop.v1",
+    "output": "{\"properties\":{\"boot_disabled\":{\"type\":\"boolean\"},\"capabilities\":{\"properties\":{\"auto_restart\":{\"type\":\"boolean\"},\"memory_ceiling\":{\"type\":\"boolean\"},\"offline_boot\":{\"type\":\"boolean\"}},\"required\":[\"offline_boot\",\"memory_ceiling\",\"auto_restart\"],\"type\":\"object\"},\"claims\":{\"type\":\"array\"},\"current_invocation_id\":{\"type\":[\"string\",\"null\"]},\"fence\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"},\"machine\":{\"type\":\"string\"},\"outcome\":{\"type\":\"string\"},\"slot\":{\"type\":\"string\"},\"stopped\":{\"type\":\"boolean\"},\"stopped_invocation_id\":{\"type\":[\"string\",\"null\"]},\"supervision_backend\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:3398bb45e94753172136ea639d113d2684b1d37a3393367d29108b63de9fd6a6"
+  },
+  {
+    "class": "non_replayable",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"branch\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"lease_until\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"memory_mib\":{\"type\":\"integer\"},\"metadata\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"no_agent_credentials\":{\"type\":\"boolean\"},\"no_credentials\":{\"type\":\"boolean\"},\"offline\":{\"type\":\"boolean\"},\"operation\":{\"enum\":[\"create\",\"provision\",\"refresh\"],\"type\":\"string\"},\"reap_action\":{\"enum\":[\"stop\",\"delete\"],\"type\":\"string\"},\"refresh_db\":{\"type\":\"boolean\"},\"repair\":{\"type\":\"boolean\"},\"resource_profile\":{\"type\":\"string\"},\"resume\":{\"type\":\"boolean\"},\"seed\":{\"type\":\"string\"}},\"required\":[\"machine\",\"operation\"],\"type\":\"object\"}",
+    "input_digest": "sha256:a215e5e8df66ea947487b97a36a1dc81a863dd69dc490eea9df5ada144b09d71",
+    "name": "machine.stage.base.v1",
+    "output": "{\"properties\":{\"stage\":{\"properties\":{\"ran\":{\"type\":\"boolean\"},\"result\":{\"type\":\"object\"},\"stage\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:4d401e29384861c72b6d252ae4c71c97932a3aae119c94b7f8da1f6d036a01db"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"branch\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"lease_until\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"memory_mib\":{\"type\":\"integer\"},\"metadata\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"no_agent_credentials\":{\"type\":\"boolean\"},\"no_credentials\":{\"type\":\"boolean\"},\"offline\":{\"type\":\"boolean\"},\"operation\":{\"enum\":[\"create\",\"provision\",\"refresh\"],\"type\":\"string\"},\"reap_action\":{\"enum\":[\"stop\",\"delete\"],\"type\":\"string\"},\"refresh_db\":{\"type\":\"boolean\"},\"repair\":{\"type\":\"boolean\"},\"resource_profile\":{\"type\":\"string\"},\"resume\":{\"type\":\"boolean\"},\"seed\":{\"type\":\"string\"}},\"required\":[\"machine\",\"operation\"],\"type\":\"object\"}",
+    "input_digest": "sha256:a215e5e8df66ea947487b97a36a1dc81a863dd69dc490eea9df5ada144b09d71",
+    "name": "machine.stage.build.v1",
+    "output": "{\"properties\":{\"stage\":{\"properties\":{\"ran\":{\"type\":\"boolean\"},\"result\":{\"type\":\"object\"},\"stage\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:4d401e29384861c72b6d252ae4c71c97932a3aae119c94b7f8da1f6d036a01db"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"branch\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"lease_until\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"memory_mib\":{\"type\":\"integer\"},\"metadata\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"no_agent_credentials\":{\"type\":\"boolean\"},\"no_credentials\":{\"type\":\"boolean\"},\"offline\":{\"type\":\"boolean\"},\"operation\":{\"enum\":[\"create\",\"provision\",\"refresh\"],\"type\":\"string\"},\"reap_action\":{\"enum\":[\"stop\",\"delete\"],\"type\":\"string\"},\"refresh_db\":{\"type\":\"boolean\"},\"repair\":{\"type\":\"boolean\"},\"resource_profile\":{\"type\":\"string\"},\"resume\":{\"type\":\"boolean\"},\"seed\":{\"type\":\"string\"}},\"required\":[\"machine\",\"operation\"],\"type\":\"object\"}",
+    "input_digest": "sha256:a215e5e8df66ea947487b97a36a1dc81a863dd69dc490eea9df5ada144b09d71",
+    "name": "machine.stage.companion.v1",
+    "output": "{\"properties\":{\"stage\":{\"properties\":{\"ran\":{\"type\":\"boolean\"},\"result\":{\"type\":\"object\"},\"stage\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:4d401e29384861c72b6d252ae4c71c97932a3aae119c94b7f8da1f6d036a01db"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"branch\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"lease_until\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"memory_mib\":{\"type\":\"integer\"},\"metadata\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"no_agent_credentials\":{\"type\":\"boolean\"},\"no_credentials\":{\"type\":\"boolean\"},\"offline\":{\"type\":\"boolean\"},\"operation\":{\"enum\":[\"create\",\"provision\",\"refresh\"],\"type\":\"string\"},\"reap_action\":{\"enum\":[\"stop\",\"delete\"],\"type\":\"string\"},\"refresh_db\":{\"type\":\"boolean\"},\"repair\":{\"type\":\"boolean\"},\"resource_profile\":{\"type\":\"string\"},\"resume\":{\"type\":\"boolean\"},\"seed\":{\"type\":\"string\"}},\"required\":[\"machine\",\"operation\"],\"type\":\"object\"}",
+    "input_digest": "sha256:a215e5e8df66ea947487b97a36a1dc81a863dd69dc490eea9df5ada144b09d71",
+    "name": "machine.stage.credentials.v1",
+    "output": "{\"properties\":{\"stage\":{\"properties\":{\"ran\":{\"type\":\"boolean\"},\"result\":{\"type\":\"object\"},\"stage\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:4d401e29384861c72b6d252ae4c71c97932a3aae119c94b7f8da1f6d036a01db"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"branch\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"lease_until\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"memory_mib\":{\"type\":\"integer\"},\"metadata\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"no_agent_credentials\":{\"type\":\"boolean\"},\"no_credentials\":{\"type\":\"boolean\"},\"offline\":{\"type\":\"boolean\"},\"operation\":{\"enum\":[\"create\",\"provision\",\"refresh\"],\"type\":\"string\"},\"reap_action\":{\"enum\":[\"stop\",\"delete\"],\"type\":\"string\"},\"refresh_db\":{\"type\":\"boolean\"},\"repair\":{\"type\":\"boolean\"},\"resource_profile\":{\"type\":\"string\"},\"resume\":{\"type\":\"boolean\"},\"seed\":{\"type\":\"string\"}},\"required\":[\"machine\",\"operation\"],\"type\":\"object\"}",
+    "input_digest": "sha256:a215e5e8df66ea947487b97a36a1dc81a863dd69dc490eea9df5ada144b09d71",
+    "name": "machine.stage.database.v1",
+    "output": "{\"properties\":{\"stage\":{\"properties\":{\"ran\":{\"type\":\"boolean\"},\"result\":{\"type\":\"object\"},\"stage\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:4d401e29384861c72b6d252ae4c71c97932a3aae119c94b7f8da1f6d036a01db"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"}},\"required\":[\"machine\"],\"type\":\"object\"}",
+    "input_digest": "sha256:478f76234936ef62b7b8690c28816bda894c35f6ea8a0847522bc52b170daf26",
+    "name": "machine.stage.identity.v1",
+    "output": "{\"properties\":{\"identity\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:7d645718ad5b1a43ba67b0ebb9d8897bade97a86b72670c583b0f951c65f60b5"
+  },
+  {
+    "class": "reconcilable_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"branch\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"lease_until\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"memory_mib\":{\"type\":\"integer\"},\"metadata\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"no_agent_credentials\":{\"type\":\"boolean\"},\"no_credentials\":{\"type\":\"boolean\"},\"offline\":{\"type\":\"boolean\"},\"operation\":{\"enum\":[\"create\",\"provision\",\"refresh\"],\"type\":\"string\"},\"reap_action\":{\"enum\":[\"stop\",\"delete\"],\"type\":\"string\"},\"refresh_db\":{\"type\":\"boolean\"},\"repair\":{\"type\":\"boolean\"},\"resource_profile\":{\"type\":\"string\"},\"resume\":{\"type\":\"boolean\"},\"seed\":{\"type\":\"string\"}},\"required\":[\"machine\",\"operation\"],\"type\":\"object\"}",
+    "input_digest": "sha256:a215e5e8df66ea947487b97a36a1dc81a863dd69dc490eea9df5ada144b09d71",
+    "name": "machine.stage.machine.v1",
+    "output": "{\"properties\":{\"stage\":{\"properties\":{\"ran\":{\"type\":\"boolean\"},\"result\":{\"type\":\"object\"},\"stage\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:4d401e29384861c72b6d252ae4c71c97932a3aae119c94b7f8da1f6d036a01db"
+  },
+  {
+    "class": "reconcilable_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"branch\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"lease_until\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"memory_mib\":{\"type\":\"integer\"},\"metadata\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"no_agent_credentials\":{\"type\":\"boolean\"},\"no_credentials\":{\"type\":\"boolean\"},\"offline\":{\"type\":\"boolean\"},\"operation\":{\"enum\":[\"create\",\"provision\",\"refresh\"],\"type\":\"string\"},\"reap_action\":{\"enum\":[\"stop\",\"delete\"],\"type\":\"string\"},\"refresh_db\":{\"type\":\"boolean\"},\"repair\":{\"type\":\"boolean\"},\"resource_profile\":{\"type\":\"string\"},\"resume\":{\"type\":\"boolean\"},\"seed\":{\"type\":\"string\"}},\"required\":[\"machine\",\"operation\"],\"type\":\"object\"}",
+    "input_digest": "sha256:a215e5e8df66ea947487b97a36a1dc81a863dd69dc490eea9df5ada144b09d71",
+    "name": "machine.stage.repositories.v1",
+    "output": "{\"properties\":{\"stage\":{\"properties\":{\"ran\":{\"type\":\"boolean\"},\"result\":{\"type\":\"object\"},\"stage\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:4d401e29384861c72b6d252ae4c71c97932a3aae119c94b7f8da1f6d036a01db"
+  },
+  {
+    "class": "reconcilable_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"capture\":{\"type\":\"string\"},\"checkpoint\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"}},\"required\":[\"checkpoint\",\"machine\",\"capture\"],\"type\":\"object\"}",
+    "input_digest": "sha256:8cdd0df951f8ede5a56ef68eb6e9bce54ae573ffe46b6b95c25885134dbf514e",
+    "name": "machine.stage.retire.v1",
+    "output": "{\"properties\":{\"checkpoint_retired\":{\"type\":\"object\"},\"retire\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:62fbd5e334bd7851428c21f7784549ac32338f9989d55f8ff631758f7bf41b44"
+  },
+  {
+    "class": "reconcilable_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"capture\":{\"type\":\"string\"},\"checkpoint\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"}},\"required\":[\"machine\",\"checkpoint\",\"capture\"],\"type\":\"object\"}",
+    "input_digest": "sha256:b177f231a8dd8e0e02b8d52fc81172bbe7e19118bb072aa3527f713f9d7bf91a",
+    "name": "machine.stage.revert.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"},\"revert\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:f222423b6cab426c2dddc2575eb44ff28c692cac7a4c206c06fe71a215894db3"
+  },
+  {
+    "class": "reconcilable_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"branch\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"lease_until\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"memory_mib\":{\"type\":\"integer\"},\"metadata\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"no_agent_credentials\":{\"type\":\"boolean\"},\"no_credentials\":{\"type\":\"boolean\"},\"offline\":{\"type\":\"boolean\"},\"operation\":{\"enum\":[\"create\",\"provision\",\"refresh\"],\"type\":\"string\"},\"reap_action\":{\"enum\":[\"stop\",\"delete\"],\"type\":\"string\"},\"refresh_db\":{\"type\":\"boolean\"},\"repair\":{\"type\":\"boolean\"},\"resource_profile\":{\"type\":\"string\"},\"resume\":{\"type\":\"boolean\"},\"seed\":{\"type\":\"string\"}},\"required\":[\"machine\",\"operation\"],\"type\":\"object\"}",
+    "input_digest": "sha256:a215e5e8df66ea947487b97a36a1dc81a863dd69dc490eea9df5ada144b09d71",
+    "name": "machine.stage.services.v1",
+    "output": "{\"properties\":{\"stage\":{\"properties\":{\"ran\":{\"type\":\"boolean\"},\"result\":{\"type\":\"object\"},\"stage\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:4d401e29384861c72b6d252ae4c71c97932a3aae119c94b7f8da1f6d036a01db"
+  },
+  {
+    "class": "reconcilable_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"branch\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"lease_until\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"memory_mib\":{\"type\":\"integer\"},\"metadata\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"no_agent_credentials\":{\"type\":\"boolean\"},\"no_credentials\":{\"type\":\"boolean\"},\"offline\":{\"type\":\"boolean\"},\"operation\":{\"enum\":[\"create\",\"provision\",\"refresh\"],\"type\":\"string\"},\"reap_action\":{\"enum\":[\"stop\",\"delete\"],\"type\":\"string\"},\"refresh_db\":{\"type\":\"boolean\"},\"repair\":{\"type\":\"boolean\"},\"resource_profile\":{\"type\":\"string\"},\"resume\":{\"type\":\"boolean\"},\"seed\":{\"type\":\"string\"}},\"required\":[\"machine\",\"operation\"],\"type\":\"object\"}",
+    "input_digest": "sha256:a215e5e8df66ea947487b97a36a1dc81a863dd69dc490eea9df5ada144b09d71",
+    "name": "machine.stage.stack.v1",
+    "output": "{\"properties\":{\"stage\":{\"properties\":{\"ran\":{\"type\":\"boolean\"},\"result\":{\"type\":\"object\"},\"stage\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:4d401e29384861c72b6d252ae4c71c97932a3aae119c94b7f8da1f6d036a01db"
+  },
+  {
+    "class": "reconcilable_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"resource_generation\":{\"type\":\"integer\"}},\"required\":[\"machine\"],\"type\":\"object\"}",
+    "input_digest": "sha256:4f21a8ea5569eb1a89f1816234a6a53d7fa54c31fa4111e4c02c00cccf9649e1",
+    "name": "machine.start.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "reconcilable_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"resource_generation\":{\"type\":\"integer\"}},\"required\":[\"machine\"],\"type\":\"object\"}",
+    "input_digest": "sha256:4f21a8ea5569eb1a89f1816234a6a53d7fa54c31fa4111e4c02c00cccf9649e1",
+    "name": "machine.stop.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"port\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":\"integer\"}},\"required\":[\"machine\",\"port\"],\"type\":\"object\"}",
+    "input_digest": "sha256:14c6a39ff6e223acfe51c607374bce5a90775c2e938f8e28ab2a29f8367018b5",
+    "name": "machine.url.v1",
+    "output": "{\"properties\":{\"access\":{\"type\":\"string\"},\"external_id\":{\"type\":[\"string\",\"null\"]},\"machine\":{\"type\":\"string\"},\"port\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":\"integer\"},\"provider\":{\"type\":\"string\"},\"provider_instance\":{\"type\":\"string\"},\"requires_forward\":{\"type\":\"boolean\"},\"token_protected\":{\"type\":\"boolean\"},\"url\":{\"type\":\"string\"}},\"required\":[\"machine\",\"provider\",\"provider_instance\",\"port\",\"url\",\"token_protected\",\"requires_forward\",\"access\"],\"type\":\"object\"}",
+    "output_digest": "sha256:d0cb67c6b3d7540398082d43a998ef09d5465ba0c398088dcdc5fb3852c4a28d"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"instance\":{\"pattern\":\"^[a-z0-9._-]{1,64}$\",\"type\":\"string\"}},\"required\":[\"instance\"],\"type\":\"object\"}",
+    "input_digest": "sha256:87dc62002e2a9c751a07dbacf886e0585756c26a84b444009f6b4bd85b422aa0",
+    "name": "readiness.check.machine.v1",
+    "output": "{\"properties\":{\"steps\":{\"type\":\"array\"},\"subject\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:e5e703cb729ebb571a36382b3958012d50e209f89d2e78ee5081dec273046ea0"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"args\":{\"type\":\"array\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"script\":{\"type\":\"string\"}},\"required\":[\"machine\",\"repository\",\"script\"],\"type\":\"object\"}",
+    "input_digest": "sha256:91ab037973c777a4541e81fb883d670bf9313ea79f1cf1c98fc336b64bab82df",
+    "name": "test.run.v1",
+    "output": "{\"properties\":{\"exit_code\":{\"type\":\"integer\"},\"findings\":{\"type\":\"array\"},\"input_stability\":{\"type\":\"object\"},\"inputs\":{\"type\":\"object\"},\"machine\":{\"type\":\"string\"},\"passed\":{\"type\":\"boolean\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:82fce428f648cb609e139555de9312bddcfc6dcac854f5d61259d01255f46686"
+  }
+]

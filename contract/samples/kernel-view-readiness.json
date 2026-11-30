@@ -1,0 +1,67 @@
+{
+  "arguments": {
+    "subject": "vpn"
+  },
+  "budget": {
+    "bytes": 16384,
+    "rows": 100
+  },
+  "contract_version": 9,
+  "contradictions": [],
+  "coverage": [
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "vpn/profile",
+      "status": "checked"
+    },
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "vpn/root-helper",
+      "status": "checked"
+    }
+  ],
+  "cursor": "dmn_00000000000000000000000001:1:39",
+  "fold": "sha256:1a81e1b58fd245abc79821862907d93d74a6652c699010bb482de69358344d6a",
+  "omissions": {
+    "rows": 0
+  },
+  "rows": [
+    {
+      "check": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "checked_at": "2026-11-03T15:04:05Z",
+      "detail": "/Users/someone/.local/state/somewhere/vpn-native/profile",
+      "fix": null,
+      "freshness": "current",
+      "holds": true,
+      "step": "profile",
+      "subject": "vpn"
+    },
+    {
+      "check": "op_01M6GZ0NM81S1D9JQ8GS4GHR63",
+      "checked_at": "2026-11-03T15:04:05Z",
+      "detail": "not running",
+      "fix": {
+        "args": [
+          "forge vpn setup"
+        ],
+        "kind": "copy",
+        "title": "Copy forge vpn setup"
+      },
+      "freshness": "current",
+      "holds": false,
+      "step": "root helper",
+      "subject": "vpn"
+    }
+  ],
+  "scope": {
+    "principal": "example@mac"
+  },
+  "view": "readiness"
+}
+

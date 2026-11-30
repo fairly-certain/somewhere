@@ -1,0 +1,67 @@
+# Scenario S20 as data: "Reach the restart limit with the last run done". The acceptance test
+# of the restart limit for a reconcilable write lost during its run (durability/
+# ownership-and-reconciliation.md, "Built: the last run at the restart limit"). The daemon dies
+# during each of a stop's first five runs before they reach the provider, so each lookup finds
+# the stop absent and runs it again. The sixth run, at the restart limit of five, reaches the
+# provider and stops the machine, and the daemon dies before it records the answer.
+#
+# Nobody has asked the provider about that last run. The kernel must ask before it ends the
+# write: here the provider answers that the stop completed, so it settles, once, and its owner
+# keeps the machine.
+#
+# "With the daemon killed at every journal boundary" is the crash sweep, which kills at each
+# distinct boundary of this file and checks the thirteen invariants after every step.
+
+scenario: S20
+noun: [Operation, Lease]
+gate: [M6]
+
+setup:
+  daemons:
+    - id: dmn_A                                 # the runtime daemon answers by request ID
+      epoch: 1
+      provider: fake-apple
+      provider_class: authoritative
+      attempts: forgotten
+      machines: [{ name: apple/int-9800, state: running, generation: 7 }]
+  principals:
+    - example@mac
+  saved_approvals:
+    - { principal: example@mac, action: "machine.*", resources: [apple/int-9800], scope: user }
+  capabilities:
+    - { name: machine.stop.v1, effect: reconcilable_write }
+
+steps:
+  - name: the daemon will die during the stop's next five runs before they reach the provider, and once after the sixth lands
+    fault: { kill_runs: { key: stop-1, lost: 5, landed: 1 } }
+
+  - name: the stop reaches the restart limit with its last run done, and the kernel asks before it ends it
+    client: cli
+    submit:
+      principal: example@mac
+      key: stop-1
+      capability: machine.stop.v1
+      arguments: { machine: apple/int-9800 }
+    expect:
+      operation_state: { key: stop-1, state: succeeded }
+      disposition: { operation: stop-1, kind: completed }
+      restarts: 5
+      truth: { operation: stop-1, effects: 1 }
+      owner: { resource: apple/int-9800, state: waiting, held: true, owns: [stop-1] }
+
+invariants:
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - accepted_work_has_one_owner
+  - no_second_effect_without_absence
+  - unknown_retains_ownership
+
+pass:
+  - owners(resource=apple/int-9800).count == 1
+  - operations.get(key=stop-1).state == succeeded
+  - provider.truth.effects(operation=stop-1).count == 1

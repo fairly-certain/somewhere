@@ -1,0 +1,1044 @@
+/**
+ * Shared typed client for `swd` .
+ *
+ * Enforces Forge's core durable and reactive invariants:
+ * - Context-aware requests (`X-Sw-Context` + `context` scoping, default `"default"`).
+ * - Dual transport: host HTTP-over-Unix-socket (`sw-api.sock`) AND confined
+ *   Bundle Protocol 2 (`host.view` / `host.invoke` / `host.events`).
+ * - Tear-free `Cursor`-aligned multi-View reads (`readAlignedViews`, Law 5).
+ * - Cancel-safe `Effect.Stream` event/View subscriptions + contiguous-prefix watermarks (Law 7).
+ * - `Decision` asks (`listDecisions`, `answerOperation`), `conditions` View reads, and
+ *   `EvidenceRef` fetches (`readEvidence`, `readEvidenceString`).
+ */
+import { randomBytes } from "node:crypto";
+import type * as Stream from "effect/Stream";
+import {
+  canonicalDigest,
+  selectPriceTier,
+  type JsonValue,
+  type ProviderEconomics,
+} from "@somewhere/provider-sdk";
+import {
+  subscribeEvents,
+  subscribeViewFeed,
+  type SomewhereStreamEvent,
+  type SubscribeEventsOptions,
+} from "./stream.ts";
+import {
+  BundleProtocol2Transport,
+  CONTRACT_VERSION,
+  cursorsEqual,
+  DEFAULT_CONTEXT,
+  defaultDaemonSocket,
+  SomewhereClientError,
+  parseCursor,
+  UnixSocketTransport,
+  type BundleHostRpcSender,
+  type SomewhereTransport,
+  type ParsedCursor,
+} from "./transport.ts";
+
+export interface SomewhereOperation {
+  id: string;
+  state: string;
+  capability: string;
+  key?: string;
+  context?: string;
+  result?: Record<string, unknown>;
+  error?: {
+    code?: string;
+    reason?: string;
+    message?: string;
+    hint?: string;
+  };
+  evidence?: Array<{ ref: string; kind?: string; summary?: string }>;
+}
+
+export interface ExecResult {
+  status: number;
+  stdout: string;
+  stderr: string;
+  operationId: string;
+}
+
+export interface MachineRow {
+  machine: string;
+  name?: string;
+  provider?: string;
+  state?: string;
+  [key: string]: unknown;
+}
+
+export interface ProviderViewRow {
+  instance: string;
+  kind: string;
+  primary?: boolean;
+  health?: string;
+  cost?: { per_hour: number; currency: string } | null;
+  economics?: ProviderEconomics;
+  [key: string]: unknown;
+}
+
+export interface JournalSpendEntry {
+  machine: string;
+  provider: string;
+  runningHours: number;
+  hourlyUsd: number;
+  estimatedUsd: number;
+  billingModel: string;
+}
+
+export interface JournalSpendReport {
+  currency: string;
+  totalEstimatedUsd: number;
+  entries: JournalSpendEntry[];
+}
+
+export interface ViewPage<TRow = Record<string, unknown>> {
+  readonly view: string;
+  readonly cursor?: string;
+  readonly parsedCursor?: ParsedCursor;
+  readonly rows: TRow[];
+  readonly omissions?: {
+    readonly continuation?: string;
+    readonly [key: string]: unknown;
+  };
+}
+
+export interface AlignedViewSpec {
+  readonly name: string;
+  readonly args?: Record<string, string>;
+}
+
+export interface AlignedViewsResult {
+  readonly cursor: string;
+  readonly parsedCursor?: ParsedCursor;
+  readonly attempts: number;
+  readonly views: Record<string, ViewPage<Record<string, unknown>>>;
+}
+
+export interface ConditionRow {
+  readonly subject?: string;
+  readonly type?: string;
+  readonly status?: string;
+  readonly reason?: string;
+  readonly message?: string;
+  readonly generation?: number;
+  readonly remaining_repair_budget?: number;
+  readonly permitted_next_actions?: string[];
+  readonly [key: string]: unknown;
+}
+
+export interface DecisionAskRow {
+  readonly id?: string;
+  readonly decision?: string;
+  readonly operation?: string;
+  readonly ask?: string;
+  readonly addressee?: string;
+  readonly prompt?: string;
+  readonly state?: string;
+  readonly deadline?: string;
+  readonly [key: string]: unknown;
+}
+
+export interface EvidenceDocument {
+  readonly ref: string;
+  readonly selector: string;
+  readonly text: string;
+  readonly value?: unknown;
+  readonly cursor?: string;
+  readonly truncated: boolean;
+}
+
+export interface SomewhereClientOptions {
+  /** Path to `sw-api.sock` (host Unix-socket transport). */
+  socketPath?: string;
+  /** Context name (`X-Sw-Context`); defaults to `"default"`. */
+  context?: string;
+  /** Default operation/request timeout in milliseconds (default 600_000). */
+  timeoutMs?: number;
+  /** Explicit transport override (takes precedence over `bundleRpc` and `socketPath`). */
+  transport?: SomewhereTransport;
+  /** Confined Plane-2 Bundle Protocol 2 RPC sender (`host.view` / `host.invoke` / `host.events`). */
+  bundleRpc?: BundleHostRpcSender;
+}
+
+export interface CallOptions {
+  context?: string;
+  signal?: AbortSignal;
+}
+
+function isTerminalState(state: string): boolean {
+  return (
+    state === "succeeded" ||
+    state === "failed" ||
+    state === "cancelled" ||
+    state === "faulted" ||
+    state === "outcome_unknown"
+  );
+}
+
+function makeIntentKey(prefix: string): string {
+  const clean = prefix.replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 40) || "alc";
+  return `alc-${clean}-${Date.now().toString(36)}-${randomBytes(4).toString("hex")}`;
+}
+
+export class SomewhereClient {
+  readonly socketPath: string;
+  readonly context: string;
+  readonly transport: SomewhereTransport;
+  private readonly timeoutMs: number;
+  private cachedAuthority?: string;
+  private registrySchemas?: Map<string, string>;
+
+  constructor(opts?: SomewhereClientOptions) {
+    this.socketPath = opts?.socketPath ?? defaultDaemonSocket();
+    this.context = opts?.context?.trim() || DEFAULT_CONTEXT;
+    if (opts?.transport) {
+      this.transport = opts.transport;
+    } else if (opts?.bundleRpc) {
+      this.transport = new BundleProtocol2Transport({ rpc: opts.bundleRpc });
+    } else {
+      this.transport = new UnixSocketTransport(this.socketPath);
+    }
+    const envTimeout = Number(process.env.SOMEWHERE_ALCHEMY_TIMEOUT_MS ?? "");
+    this.timeoutMs =
+      opts?.timeoutMs ?? (Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : 600_000);
+  }
+
+  private resolveContext(override?: string): string {
+    return override?.trim() || this.context;
+  }
+
+  private async jsonRequest<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    opts?: CallOptions,
+  ): Promise<T> {
+    const ctx = this.resolveContext(opts?.context);
+    const raw = await this.transport.request({
+      method,
+      path,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      context: ctx,
+      timeoutMs: Math.min(this.timeoutMs, 30_000),
+      signal: opts?.signal,
+    });
+    if (raw.status !== 200 && raw.status !== 202) {
+      let detail: { code?: string; reason?: string; message?: string; hint?: string } | undefined;
+      try {
+        const parsed = JSON.parse(raw.body) as { error?: typeof detail };
+        detail = parsed.error;
+      } catch {
+        // plain error
+      }
+      const code = detail?.reason ?? detail?.code ?? `SW_DAEMON_HTTP_${raw.status}`;
+      const message =
+        detail?.message ??
+        `swd answered ${method} ${path} with ${raw.status}: ${raw.body.trim()}`;
+      throw new SomewhereClientError(code, message, { status: raw.status, hint: detail?.hint });
+    }
+    if (!raw.body.trim()) return {} as T;
+    return JSON.parse(raw.body) as T;
+  }
+
+  /** Reads the daemon ID from `GET /v1/daemon`. */
+  async authority(opts?: CallOptions): Promise<string> {
+    if (this.cachedAuthority) return this.cachedAuthority;
+    const view = await this.jsonRequest<{
+      arguments?: Record<string, string>;
+      daemon?: string;
+      rows?: Array<{ daemon?: string }>;
+    }>("GET", "/v1/daemon", undefined, opts);
+    const id = view.arguments?.daemon ?? view.daemon ?? view.rows?.[0]?.daemon;
+    if (!id) {
+      throw new SomewhereClientError("SW_DAEMON_INVALID", "the daemon View names no daemon");
+    }
+    this.cachedAuthority = id;
+    return id;
+  }
+
+  /** Reads one named View completely across cursor continuation pages, returning its `Cursor`. */
+  async viewPage<TRow = Record<string, unknown>>(
+    name: string,
+    args?: Record<string, string>,
+    opts?: CallOptions & { cursor?: string; maxPages?: number },
+  ): Promise<ViewPage<TRow>> {
+    const rows: TRow[] = [];
+    const maxPages = opts?.maxPages ?? 100;
+    let continuation = opts?.cursor ?? "";
+    let pageCursor: string | undefined;
+    let lastOmissions: ViewPage<TRow>["omissions"];
+    const ctx = this.resolveContext(opts?.context);
+
+    for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
+      const qs = new URLSearchParams({ rows: "1000", bytes: "1048576" });
+      for (const [k, v] of Object.entries(args ?? {})) {
+        if (k && v) qs.set(k, v);
+      }
+      if (ctx !== DEFAULT_CONTEXT && !qs.has("context")) {
+        qs.set("context", ctx);
+      }
+      if (continuation) qs.set("cursor", continuation);
+
+      const page = await this.jsonRequest<{
+        cursor?: string;
+        rows?: TRow[];
+        omissions?: { continuation?: string; [key: string]: unknown };
+      }>("GET", `/v1/views/${encodeURIComponent(name)}?${qs.toString()}`, undefined, opts);
+
+      if (pageIdx === 0 && typeof page.cursor === "string" && page.cursor) {
+        pageCursor = page.cursor;
+      } else if (
+        pageCursor &&
+        typeof page.cursor === "string" &&
+        page.cursor &&
+        !cursorsEqual(pageCursor, page.cursor)
+      ) {
+        throw new SomewhereClientError(
+          "SW_VIEW_CURSOR_SKEW",
+          `view ${name} cursor moved mid-pagination from ${pageCursor} to ${page.cursor}`,
+        );
+      }
+
+      const batch = page.rows ?? [];
+      rows.push(...batch);
+      lastOmissions = page.omissions;
+      const next = page.omissions?.continuation ?? "";
+      if (!next || batch.length === 0) break;
+      continuation = next;
+    }
+
+    return {
+      view: name,
+      cursor: pageCursor,
+      parsedCursor: pageCursor ? parseCursor(pageCursor) : undefined,
+      rows,
+      omissions: lastOmissions,
+    };
+  }
+
+  /**
+   * Reads a named View completely across cursor pages.
+   *
+   * When the caller did not pin an explicit `cursor`, retries from page 0 on
+   * `SW_VIEW_CURSOR_SKEW` (up to `maxAttempts`, default 3) so concurrent commits between
+   * pages do not fail high-level View reads. When an explicit `cursor` is provided,
+   * `SW_VIEW_CURSOR_SKEW` propagates immediately.
+   */
+  async view<TRow = Record<string, unknown>>(
+    name: string,
+    args?: Record<string, string>,
+    opts?: CallOptions & { cursor?: string; maxPages?: number; maxAttempts?: number },
+  ): Promise<TRow[]> {
+    const pinnedCursor = Boolean(opts?.cursor);
+    const maxAttempts = pinnedCursor ? 1 : Math.max(1, opts?.maxAttempts ?? 3);
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const page = await this.viewPage<TRow>(name, args, opts);
+        return page.rows;
+      } catch (err) {
+        if (
+          !pinnedCursor &&
+          !opts?.signal?.aborted &&
+          err instanceof SomewhereClientError &&
+          err.code === "SW_VIEW_CURSOR_SKEW" &&
+          attempt < maxAttempts
+        ) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw new SomewhereClientError(
+      "SW_VIEW_CURSOR_SKEW",
+      `view ${name} cursor skewed across ${maxAttempts} attempts`,
+    );
+  }
+
+  /**
+   * Tear-free `Cursor`-aligned multi-View read helper (Core Invariant Law 5).
+   *
+   * Reads every requested View and verifies that ALL returned pages share the exact same
+   * `(authority, epoch, seq)` `Cursor`. If a concurrent commit advances `cursor.seq` between
+   * reads, retries up to `maxAttempts` times; never returns torn cross-`seq` state.
+   */
+  async readAlignedViews(
+    specs: ReadonlyArray<AlignedViewSpec>,
+    opts?: CallOptions & { maxAttempts?: number },
+  ): Promise<AlignedViewsResult> {
+    if (specs.length === 0) {
+      throw new SomewhereClientError(
+        "SW_ALIGNED_VIEWS_EMPTY",
+        "readAlignedViews requires at least one View specification",
+      );
+    }
+    const maxAttempts = Math.max(1, opts?.maxAttempts ?? 5);
+    let lastObserved: string[] = [];
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      let pages: ViewPage<Record<string, unknown>>[];
+      try {
+        pages = await Promise.all(
+          specs.map((spec) => this.viewPage<Record<string, unknown>>(spec.name, spec.args, opts)),
+        );
+      } catch (err) {
+        if (err instanceof SomewhereClientError && err.code === "SW_VIEW_CURSOR_SKEW" && attempt < maxAttempts) {
+          continue;
+        }
+        throw err;
+      }
+
+      const firstCursor = pages[0]?.cursor;
+      if (!firstCursor) {
+        throw new SomewhereClientError(
+          "SW_VIEW_CURSOR_MISSING",
+          `view ${specs[0]!.name} returned no cursor; cannot prove single-seq alignment`,
+        );
+      }
+      const parsedFirst = parseCursor(firstCursor);
+      if (!parsedFirst) {
+        throw new SomewhereClientError(
+          "SW_CURSOR_INVALID",
+          `view ${specs[0]!.name} returned malformed cursor ${JSON.stringify(firstCursor)}`,
+        );
+      }
+
+      let aligned = true;
+      lastObserved = pages.map((p) => `${p.view}@${p.cursor ?? "missing"}`);
+      for (let i = 1; i < pages.length; i++) {
+        const cur = pages[i]?.cursor;
+        if (!cur || !cursorsEqual(parsedFirst, cur)) {
+          aligned = false;
+          break;
+        }
+      }
+
+      if (aligned) {
+        const views: Record<string, ViewPage<Record<string, unknown>>> = {};
+        for (const page of pages) {
+          views[page.view] = page;
+        }
+        return {
+          cursor: firstCursor,
+          parsedCursor: parsedFirst,
+          attempts: attempt,
+          views,
+        };
+      }
+    }
+
+    throw new SomewhereClientError(
+      "SW_VIEW_CURSOR_SKEW",
+      `could not align Views [${specs.map((s) => s.name).join(", ")}] onto one Cursor within ${maxAttempts} attempts (last: ${lastObserved.join(", ")})`,
+      { hint: "Retry the aligned read or read a single kernel-folded composite View / PacketDecl." },
+    );
+  }
+
+  /** Reads the `conditions` View with optional subject/domain filters. */
+  async readConditions(
+    filter?: { subject?: string; domain?: string; activeOnly?: boolean },
+    opts?: CallOptions,
+  ): Promise<{ cursor?: string; conditions: ConditionRow[] }> {
+    const args: Record<string, string> = {};
+    if (filter?.subject) args.subject = filter.subject;
+    if (filter?.domain) args.domain = filter.domain;
+    if (filter?.activeOnly !== undefined) args.active_only = String(filter.activeOnly);
+    const page = await this.viewPage<Record<string, unknown>>("conditions", args, opts);
+    const conditions: ConditionRow[] = page.rows.map((raw) =>
+      (raw.current && typeof raw.current === "object" ? raw.current : raw) as ConditionRow,
+    );
+    return { cursor: page.cursor, conditions };
+  }
+
+  /** Lists pending `Decision` asks from `swd`'s `decisions` View. */
+  async listDecisions(
+    filter?: { subject?: string; operation?: string },
+    opts?: CallOptions,
+  ): Promise<{ cursor?: string; decisions: DecisionAskRow[] }> {
+    const args: Record<string, string> = {};
+    if (filter?.subject) args.subject = filter.subject;
+    if (filter?.operation) args.operation = filter.operation;
+    const page = await this.viewPage<Record<string, unknown>>("decisions", args, opts);
+    const decisions: DecisionAskRow[] = page.rows.map((raw) =>
+      (raw.current && typeof raw.current === "object" ? raw.current : raw) as DecisionAskRow,
+    );
+    return { cursor: page.cursor, decisions };
+  }
+
+  /** Answers a waiting Operation's `Decision` ask via `kernel.operation.answer.v1`. */
+  async answerOperation(
+    operation: string,
+    answer: JsonValue,
+    opts?: CallOptions & { ask?: string; revision?: number; key?: string },
+  ): Promise<SomewhereOperation> {
+    const args: Record<string, JsonValue> = {
+      operation,
+      answer,
+    };
+    if (opts?.ask !== undefined) args.ask = opts.ask;
+    if (opts?.revision !== undefined) args.revision = opts.revision;
+    return await this.submitIntent("kernel.operation.answer.v1", args, {
+      key: opts?.key,
+      context: opts?.context,
+      signal: opts?.signal,
+    });
+  }
+
+  /** Subscribes to `/v1/events?after=<cursor>` as a cancel-safe `Effect.Stream`. */
+  eventsStream(opts?: SubscribeEventsOptions): Stream.Stream<SomewhereStreamEvent, SomewhereClientError> {
+    return subscribeEvents(this.transport, {
+      ...opts,
+      context: this.resolveContext(opts?.context),
+    });
+  }
+
+  /** Subscribes to a named View feed as a cancel-safe `Effect.Stream`. */
+  viewFeedStream(
+    view: string,
+    opts?: Omit<SubscribeEventsOptions, "view">,
+  ): Stream.Stream<SomewhereStreamEvent, SomewhereClientError> {
+    return subscribeViewFeed(this.transport, view, {
+      ...opts,
+      context: this.resolveContext(opts?.context),
+    });
+  }
+
+  /** Reads a capability's input schema digest from the `registry` View (1 filtered page per capability). */
+  async schemaIn(capability: string, opts?: CallOptions): Promise<string> {
+    if (!this.registrySchemas) {
+      this.registrySchemas = new Map<string, string>();
+    }
+    const cached = this.registrySchemas.get(capability);
+    if (cached) return cached;
+    const rows = await this.view<{ capability?: string; schema_in?: string }>(
+      "registry",
+      { capability },
+      opts,
+    );
+    for (const row of rows) {
+      if (row.capability && row.schema_in) {
+        this.registrySchemas.set(row.capability, row.schema_in);
+      }
+    }
+    const digest = this.registrySchemas.get(capability);
+    if (!digest) {
+      throw new SomewhereClientError(
+        "SW_CAPABILITY_UNKNOWN",
+        `the daemon registry lists no ${capability}`,
+      );
+    }
+    return digest;
+  }
+
+  /** Submits a root Intent to `swd` and waits until its Operation settles. */
+  async submitIntent(
+    capability: string,
+    args: Record<string, JsonValue>,
+    opts?: CallOptions & { key?: string; pollMs?: number },
+  ): Promise<SomewhereOperation> {
+    const [authority, schema] = await Promise.all([
+      this.authority(opts),
+      this.schemaIn(capability, opts),
+    ]);
+    const key = opts?.key ?? makeIntentKey(capability);
+    const payloadDigest = canonicalDigest(args);
+    const ctx = this.resolveContext(opts?.context);
+    const intent: Record<string, unknown> = {
+      contract_version: CONTRACT_VERSION,
+      key,
+      capability,
+      authority,
+      schema,
+      arguments: args,
+      payload_digest: payloadDigest,
+    };
+    if (ctx !== DEFAULT_CONTEXT) {
+      intent.context = ctx;
+    }
+
+    let op = await this.jsonRequest<SomewhereOperation>("POST", "/v1/intents", intent, opts);
+    const pollMs = opts?.pollMs ?? 50;
+    const deadline = Date.now() + this.timeoutMs;
+    while (!isTerminalState(op.state)) {
+      if (opts?.signal?.aborted) {
+        throw new SomewhereClientError(
+          "SW_REQUEST_ABORTED",
+          `waiting for operation ${op.id} (${capability}) was cancelled`,
+        );
+      }
+      if (Date.now() > deadline) {
+        throw new SomewhereClientError(
+          "SW_OPERATION_TIMEOUT",
+          `operation ${op.id} (${capability}) did not settle within ${this.timeoutMs}ms (state=${op.state})`,
+        );
+      }
+      await Bun.sleep(pollMs);
+      op = await this.jsonRequest<SomewhereOperation>(
+        "GET",
+        `/v1/operations/${encodeURIComponent(op.id)}`,
+        undefined,
+        opts,
+      );
+    }
+
+    if (op.state !== "succeeded") {
+      const errObj =
+        op.error ??
+        (op.result?.error && typeof op.result.error === "object"
+          ? (op.result.error as { code?: string; reason?: string; message?: string; hint?: string })
+          : undefined);
+      throw new SomewhereClientError(
+        errObj?.reason ?? errObj?.code ?? `SW_OPERATION_${op.state.toUpperCase()}`,
+        errObj?.message ??
+          (typeof op.result?.summary === "string" ? op.result.summary : undefined) ??
+          `operation ${op.id} (${capability}) ended ${op.state}`,
+        { hint: errObj?.hint },
+      );
+    }
+    return op;
+  }
+
+  /** Lists configured provider instances and their economics from `swd`'s `providers` View. */
+  async listProviders(opts?: CallOptions): Promise<ProviderViewRow[]> {
+    const rawRows = await this.view<Record<string, unknown>>("providers", undefined, opts);
+    const out: ProviderViewRow[] = [];
+    for (const raw of rawRows) {
+      const cur = (raw.current && typeof raw.current === "object" ? raw.current : raw) as Record<
+        string,
+        unknown
+      >;
+      const instance = String(cur.instance ?? "");
+      if (!instance) continue;
+      out.push({
+        ...cur,
+        instance,
+        kind: String(cur.kind ?? instance),
+        primary: Boolean(cur.primary),
+        health: typeof cur.health === "string" ? cur.health : undefined,
+        cost: (cur.cost as ProviderViewRow["cost"]) ?? null,
+        economics: cur.economics as ProviderEconomics | undefined,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Estimates cumulative compute spend from `swd`'s `operations` journal (`machine.start.v1` /
+   * `machine.create.v1` paired with `machine.stop.v1` / `machine.delete.v1`) multiplied by each
+   * provider's observed rate card. Works for every provider even without a vendor billing API.
+   */
+  async estimateJournalSpend(now: Date = new Date(), opts?: CallOptions): Promise<JournalSpendReport> {
+    const [providers, ops] = await Promise.all([
+      this.listProviders(opts).catch(() => [] as ProviderViewRow[]),
+      this.view<Record<string, unknown>>("operations", undefined, opts).catch(
+        () => [] as Record<string, unknown>[],
+      ),
+    ]);
+    const byProvider = new Map<string, ProviderViewRow>();
+    for (const p of providers) {
+      byProvider.set(p.instance, p);
+      if (!byProvider.has(p.kind)) byProvider.set(p.kind, p);
+    }
+
+    type SpanEvent = { atMs: number; kind: "start" | "stop"; provider: string; memoryMiB?: number };
+    const perMachine = new Map<string, SpanEvent[]>();
+    for (const raw of ops) {
+      const op = (raw.current && typeof raw.current === "object" ? raw.current : raw) as Record<
+        string,
+        unknown
+      >;
+      if (op.state !== "succeeded") continue;
+      const cap = String(op.capability ?? "");
+      const isStart = cap === "machine.start.v1" || cap === "machine.create.v1";
+      const isStop = cap === "machine.stop.v1" || cap === "machine.delete.v1";
+      if (!isStart && !isStop) continue;
+      const tsRaw = String(op.settled_at ?? op.ended_at ?? op.updated_at ?? op.created_at ?? "");
+      const atMs = Date.parse(tsRaw);
+      if (!Number.isFinite(atMs)) continue;
+      const args = (op.arguments ?? {}) as Record<string, unknown>;
+      const machine = String(args.machine ?? op.resource ?? "");
+      if (!machine) continue;
+      const provider = String(args.instance ?? args.provider ?? machine.split("/")[0] ?? "local");
+      const memoryMiB = typeof args.memory_mib === "number" ? args.memory_mib : undefined;
+      const list = perMachine.get(machine) ?? [];
+      list.push({ atMs, kind: isStart ? "start" : "stop", provider, memoryMiB });
+      perMachine.set(machine, list);
+    }
+
+    const entries: JournalSpendEntry[] = [];
+    let totalEstimatedUsd = 0;
+    const nowMs = now.getTime();
+    for (const [machine, events] of perMachine) {
+      events.sort((a, b) => a.atMs - b.atMs);
+      let runningMs = 0;
+      let openStart: number | undefined;
+      let provider = "local";
+      let memoryMiB: number | undefined;
+      for (const ev of events) {
+        provider = ev.provider;
+        if (ev.memoryMiB !== undefined) memoryMiB = ev.memoryMiB;
+        if (ev.kind === "start" && openStart === undefined) {
+          openStart = ev.atMs;
+        } else if (ev.kind === "stop" && openStart !== undefined) {
+          runningMs += Math.max(0, ev.atMs - openStart);
+          openStart = undefined;
+        }
+      }
+      if (openStart !== undefined) {
+        runningMs += Math.max(0, nowMs - openStart);
+      }
+      const pRow = byProvider.get(provider);
+      const tier = pRow?.economics ? selectPriceTier(pRow.economics, memoryMiB) : undefined;
+      const hourlyUsd = tier?.running_usd_per_hour ?? pRow?.cost?.per_hour ?? 0;
+      const billingModel =
+        pRow?.economics?.billing_model ?? (hourlyUsd === 0 ? "local_free" : "payg");
+      const runningHours = Number((runningMs / 3_600_000).toFixed(4));
+      const estimatedUsd = Number((runningHours * hourlyUsd).toFixed(4));
+      totalEstimatedUsd += estimatedUsd;
+      entries.push({ machine, provider, runningHours, hourlyUsd, estimatedUsd, billingModel });
+    }
+    return {
+      currency: "USD",
+      totalEstimatedUsd: Number(totalEstimatedUsd.toFixed(4)),
+      entries,
+    };
+  }
+
+  /** Lists machines currently observed in `swd`'s `machines` View (handles both live `{ current }` rows and flat rows). */
+  async listMachines(opts?: CallOptions): Promise<MachineRow[]> {
+    const rawRows = await this.view<Record<string, unknown>>("machines", undefined, opts);
+    const out: MachineRow[] = [];
+    for (const raw of rawRows) {
+      const cur = (raw.current && typeof raw.current === "object" ? raw.current : raw) as Record<
+        string,
+        unknown
+      >;
+      const fleet = (cur.fleet && typeof cur.fleet === "object" ? cur.fleet : {}) as Record<
+        string,
+        unknown
+      >;
+      const machine = String(cur.machine ?? "");
+      if (!machine) continue;
+      out.push({
+        ...cur,
+        machine,
+        name: String(fleet.name ?? cur.name ?? machine.split("/").pop() ?? machine),
+        provider: String(
+          fleet.provider ?? cur.provider ?? cur.provider_instance ?? machine.split("/")[0] ?? "auto",
+        ),
+        state: String(cur.observed ?? fleet.state ?? cur.state ?? "unknown"),
+      });
+    }
+    return out;
+  }
+
+  /** Reads a structured `EvidenceRef` document from `swd`'s `evidence` View. */
+  async readEvidence(
+    ref: string,
+    selector = "/",
+    opts?: CallOptions,
+  ): Promise<EvidenceDocument> {
+    const page = await this.viewPage<{
+      selector?: string;
+      value?: unknown;
+      offset?: number;
+      text?: string;
+    }>("evidence", { ref, selector }, opts);
+
+    const chunks = page.rows
+      .filter((r) => typeof r.text === "string")
+      .sort((a, b) => (a.offset ?? 0) - (b.offset ?? 0));
+
+    let text = "";
+    let value: unknown;
+    if (chunks.length > 0) {
+      text = chunks.map((c) => c.text!).join("");
+    }
+    for (const r of page.rows) {
+      if (r.value !== undefined) {
+        value = r.value;
+        if (!text && typeof r.value === "string") {
+          text = r.value;
+        }
+        break;
+      }
+    }
+
+    return {
+      ref,
+      selector,
+      text,
+      value,
+      cursor: page.cursor,
+      truncated: Boolean(page.omissions?.continuation),
+    };
+  }
+
+  /** Reads a string member from a `swd` evidence artifact ref. */
+  async readEvidenceString(ref: string, selector = "/", opts?: CallOptions): Promise<string> {
+    const doc = await this.readEvidence(ref, selector, opts);
+    return doc.text;
+  }
+
+  private async hydrateStream(value: unknown, selector: string, opts?: CallOptions): Promise<string> {
+    if (typeof value === "string") return value;
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      const obj = value as Record<string, unknown>;
+      const ref =
+        typeof obj.ref === "string"
+          ? obj.ref
+          : typeof obj.artifact === "string"
+            ? obj.artifact
+            : undefined;
+      if (ref) {
+        return await this.readEvidenceString(ref, selector, opts);
+      }
+    }
+    return "";
+  }
+
+  /** Ensures a machine exists and is running on `swd` (matches live `machine.create.v1` / `machine.start.v1` schemas). */
+  async ensureMachine(opts: {
+    name: string;
+    provider?: string;
+    memoryMiB?: number;
+    arch?: string;
+    base?: string;
+    offline?: boolean;
+    noCredentials?: boolean;
+    noAgentCredentials?: boolean;
+    context?: string;
+  }): Promise<MachineRow> {
+    const callOpts: CallOptions = { context: opts.context };
+    const requestedProvider = opts.provider && opts.provider !== "auto" ? opts.provider : undefined;
+    const matchesTarget = (m: MachineRow, qualifiedHint?: string): boolean => {
+      if (qualifiedHint && m.machine === qualifiedHint) return true;
+      const nameMatch =
+        m.name === opts.name || m.machine === opts.name || m.machine.endsWith(`/${opts.name}`);
+      if (!nameMatch) return false;
+      if (!requestedProvider) return true;
+      const inst = typeof m.provider_instance === "string" ? m.provider_instance : "";
+      const prefix = m.machine.includes("/") ? m.machine.split("/")[0] : "";
+      return (
+        m.provider === requestedProvider ||
+        inst === requestedProvider ||
+        prefix === requestedProvider
+      );
+    };
+    const existing = (await this.listMachines(callOpts)).find((m) => matchesTarget(m));
+    let qualified = existing?.machine;
+    let state = existing?.state;
+    let resolvedProvider = existing?.provider;
+    let resolvedInstance: string | undefined =
+      typeof existing?.provider_instance === "string" && existing.provider_instance
+        ? existing.provider_instance
+        : undefined;
+
+    if (!existing) {
+      const args: Record<string, JsonValue> = { machine: opts.name };
+      if (opts.provider && opts.provider !== "auto") {
+        let instanceName = opts.provider;
+        try {
+          const providers = await this.view<Record<string, unknown>>("providers", undefined, callOpts);
+          const unwrap = (p: Record<string, unknown>) =>
+            (p.current && typeof p.current === "object" ? p.current : p) as Record<string, unknown>;
+          const exactInstance = providers.find((p) => unwrap(p).instance === opts.provider);
+          const matched = exactInstance ?? providers.find((p) => unwrap(p).kind === opts.provider);
+          if (matched) {
+            const cur = unwrap(matched);
+            if (typeof cur.instance === "string" && cur.instance) {
+              instanceName = cur.instance;
+            }
+          }
+        } catch {
+          // fall back to passing opts.provider directly
+        }
+        args.instance = instanceName;
+        resolvedInstance = instanceName;
+      }
+      if (opts.memoryMiB !== undefined) args.memory_mib = opts.memoryMiB;
+      if (opts.base) args.from = opts.base;
+      if (opts.offline) args.offline = true;
+      if (opts.noCredentials) args.no_credentials = true;
+      if (opts.noAgentCredentials) args.no_agent_credentials = true;
+      const op = await this.submitIntent("machine.create.v1", args, callOpts);
+      qualified = (op.result?.machine as string | undefined) ?? undefined;
+      state = (op.result?.state as string | undefined) ?? undefined;
+
+      const createdRow = (await this.listMachines(callOpts)).find((m) => matchesTarget(m, qualified));
+      if (createdRow) {
+        qualified = createdRow.machine;
+        state = createdRow.state;
+        resolvedProvider = createdRow.provider;
+        if (typeof createdRow.provider_instance === "string" && createdRow.provider_instance) {
+          resolvedInstance = createdRow.provider_instance;
+        }
+      }
+    }
+
+    const qualifyName = (raw?: string): string => {
+      const base = raw && raw.length > 0 ? raw : opts.name;
+      const slashIdx = base.indexOf("/");
+      const bareName = slashIdx >= 0 ? base.slice(slashIdx + 1) : base;
+      if (resolvedInstance && resolvedInstance !== "local") {
+        return `${resolvedInstance}/${bareName}`;
+      }
+      return base;
+    };
+
+    const targetMachine = qualifyName(qualified);
+    if (state !== "running") {
+      const startOp = await this.submitIntent("machine.start.v1", { machine: targetMachine }, callOpts);
+      qualified = qualifyName((startOp.result?.machine as string | undefined) ?? targetMachine);
+      state = "running";
+    }
+
+    return {
+      machine: qualifyName(qualified ?? targetMachine),
+      name: opts.name,
+      provider: resolvedProvider ?? resolvedInstance ?? opts.provider ?? "auto",
+      state: state ?? "running",
+    };
+  }
+
+  async stopMachine(machine: string, opts?: CallOptions): Promise<void> {
+    await this.submitIntent("machine.stop.v1", { machine }, opts);
+  }
+
+  async deleteMachine(machine: string, opts?: CallOptions & { force?: boolean }): Promise<void> {
+    const args: Record<string, JsonValue> = { machine };
+    if (opts?.force) args.force = true;
+    try {
+      await this.submitIntent("machine.delete.v1", args, opts);
+    } catch (err) {
+      if (
+        opts?.force &&
+        err instanceof SomewhereClientError &&
+        err.code === "SW_PROVIDER_ACTION_UNSUPPORTED" &&
+        /running/i.test(err.message)
+      ) {
+        await this.stopMachine(machine, opts);
+        await this.submitIntent("machine.delete.v1", args, opts);
+        return;
+      }
+      throw err;
+    }
+  }
+
+  /** Executes a command inside a running machine via `machine.exec.v1` (live swd schema). */
+  async exec(
+    machine: string,
+    argv: string[],
+    opts?: CallOptions & {
+      cwd?: string;
+      env?: Record<string, string>;
+      stdin?: string;
+      timeoutSeconds?: number;
+    },
+  ): Promise<ExecResult> {
+    let finalArgv = [...argv];
+    if (opts?.env && Object.keys(opts.env).length > 0) {
+      const pairs = Object.entries(opts.env).map(([k, v]) => `${k}=${v}`);
+      finalArgv = ["env", ...pairs, ...finalArgv];
+    }
+    const args: Record<string, JsonValue> = {
+      machine,
+      argv: finalArgv,
+    };
+    if (opts?.cwd) {
+      if (opts.cwd.startsWith("/")) {
+        args.argv = ["/bin/sh", "-c", 'cd "$1" && shift && exec "$@"', "--", opts.cwd, ...finalArgv];
+      } else {
+        args.dir = opts.cwd;
+      }
+    }
+    if (opts?.stdin !== undefined) args.stdin = opts.stdin;
+    if (opts?.timeoutSeconds !== undefined) args.timeout_seconds = opts.timeoutSeconds;
+
+    const op = await this.submitIntent("machine.exec.v1", args, opts);
+    const res = op.result ?? {};
+    const status =
+      typeof res.status === "number" ? res.status : typeof res.exit === "number" ? res.exit : 0;
+    let stdout = await this.hydrateStream(res.stdout, "/stdout", opts);
+    let stderr = await this.hydrateStream(res.stderr, "/stderr", opts);
+    if (!stdout && typeof res.stdout_ref === "string") {
+      stdout = await this.readEvidenceString(res.stdout_ref, "/stdout", opts);
+    }
+    if (!stderr && typeof res.stderr_ref === "string") {
+      stderr = await this.readEvidenceString(res.stderr_ref, "/stderr", opts);
+    }
+    return { status, stdout, stderr, operationId: op.id };
+  }
+
+  /** Atomically writes a file inside `machine` using base64 over `machine.exec.v1`. */
+  async writeFile(
+    machine: string,
+    path: string,
+    content: string,
+    opts?: CallOptions & { mode?: string },
+  ): Promise<void> {
+    const b64 = Buffer.from(content, "utf8").toString("base64");
+    const mode = opts?.mode ?? "0644";
+    const script = [
+      "set -eu",
+      'TARGET="$1"',
+      'MODE="$2"',
+      'DIR="$(dirname "$TARGET")"',
+      'TMP="/tmp/forge-write.$$"',
+      "trap 'rm -f \"$TMP\"' EXIT",
+      'base64 -d > "$TMP"',
+      'chmod "$MODE" "$TMP"',
+      'if mkdir -p "$DIR" 2>/dev/null && mv -f "$TMP" "$TARGET" 2>/dev/null; then exit 0; fi',
+      'if command -v sudo >/dev/null 2>&1; then sudo mkdir -p "$DIR" && sudo mv -f "$TMP" "$TARGET" && exit 0; fi',
+      'mkdir -p "$DIR"',
+      'mv -f "$TMP" "$TARGET"',
+    ].join("\n");
+    const res = await this.exec(machine, ["sh", "-c", script, "--", path, mode], {
+      ...opts,
+      stdin: b64,
+    });
+    if (res.status !== 0) {
+      throw new SomewhereClientError(
+        "SW_FILE_WRITE_FAILED",
+        `writing ${path} in ${machine} failed (exit ${res.status}): ${res.stderr.trim() || res.stdout.trim()}`,
+      );
+    }
+  }
+
+  async vpnOn(
+    profile: string,
+    opts?: CallOptions & { machine?: string; verifyHosts?: string[] },
+  ): Promise<void> {
+    const args: Record<string, JsonValue> = profile ? { vpn: profile } : {};
+    await this.submitIntent("vpn.on.v1", args, opts);
+    if (opts?.machine && opts.verifyHosts && opts.verifyHosts.length > 0) {
+      await this.submitIntent(
+        "network.verify.v1",
+        {
+          guest: opts.machine,
+          services: opts.verifyHosts.map((host) => ({
+            service: host,
+            host,
+            port: 443,
+            protocol: "https",
+            dns: "private",
+          })),
+        },
+        opts,
+      );
+    }
+  }
+
+  async grantAccess(machine: string, service: string, opts?: CallOptions): Promise<void> {
+    await this.submitIntent("access.grant.v1", { machine, destination: service }, opts);
+  }
+
+  async revokeAccess(machine: string, service: string, opts?: CallOptions): Promise<void> {
+    await this.submitIntent("access.revoke.v1", { machine, destination: service }, opts);
+  }
+}
+

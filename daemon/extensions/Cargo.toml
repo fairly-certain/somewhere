@@ -1,0 +1,77 @@
+[package]
+name = "sw-extensions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Bundles and their manifests, module lifecycle as the daemon's own Operations, and the supervised external host over framed JSON-RPC on private pipes."
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The planted bugs the security tests must catch (K2 phase 1): a start that runs an
+# executable whose digest is not the install record's, and a process run without its box.
+# Never enabled in forged's dependency graph.
+planted = ["sw-bundle/planted"]
+
+[dependencies]
+# The contract's BundleManifest, decoded strictly.
+sw-contract = { path = "../../core/contract" }
+# Claim and condition type schemas a bundle manifest declares (edges.md).
+sw-claims = { path = "../../core/claims" }
+# The framing, the call limit and both sides of the provider protocol (K2).
+sw-bundle = { path = "../../daemon/bundle" }
+# A provider bundle's factories and their refusals.
+sw-compute = { path = "../../core/compute" }
+sw-core = { path = "../../core/driver" }
+# A manifest's and a schema document's RFC 8785 digests.
+sw-digest = { path = "../../core/digest" }
+sw-kernel = { path = "../../core/kernel" }
+# The access family's grant capability, by its generated name (development-loop-plan.md, phase 5).
+sw-names = { path = "../../core/names" }
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# The strict manifest decode: a member the generated type does not name refuses the bundle.
+serde_ignored.workspace = true
+# The executable's SHA-256 as each start copies it (F142), and a conformance report's.
+sha2.workspace = true
+# A third party's bundle signature: an OpenSSH signature over its statement (K4).
+ssh-key.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+# The security tests' daemon: its clock.
+sw-compute = { path = "../../core/compute" }
+# The provider test waits for its bundle's process to serve rather than poll for it.
+sw-bundle = { path = "../../daemon/bundle", features = ["testing"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
+
+# The security tests run their own harness: the binary is also the bundle's process, whose
+# standard output carries only protocol frames.
+[[test]]
+name = "security"
+harness = false
+
+# The lookup that waits for a restarted provider process, through a real kernel: its binary
+# is also the bundle's process.
+[[test]]
+name = "provider"
+harness = false
+
+# Durable hot-swap and rollback tests: this binary also acts as v1/v2/faulty provider and
+# network_role subprocesses over real pipes.
+[[test]]
+name = "upgrade"
+harness = false
+
+# Permanent Wave-3 Slice W3-D gates: zero-LLM synthetic slow-path observer & stock-daemon
+# out-of-tree org fixture pack (`acme-pack`). This binary also acts as confined subprocesses.
+[[test]]
+name = "w3_slice_d_gates"
+harness = false
+
+[lints]
+workspace = true

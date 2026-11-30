@@ -1,0 +1,29 @@
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE} AS compiler
+COPY bootstrap-ca.deb /tmp/bootstrap-ca.deb
+RUN dpkg-deb --extract /tmp/bootstrap-ca.deb /tmp/bootstrap-ca && \
+    mkdir -p /etc/ssl/certs && \
+    cat /tmp/bootstrap-ca/usr/share/ca-certificates/mozilla/*.crt >/etc/ssl/certs/ca-certificates.crt && \
+    rm -rf /tmp/bootstrap-ca /tmp/bootstrap-ca.deb
+ARG APT_SNAPSHOT
+ENV DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+# The signed dated Ubuntu archive pins the complete compiler dependency tree.
+# hadolint ignore=DL3008
+RUN printf 'deb [check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/%s noble main universe\n' "$APT_SNAPSHOT" >/etc/apt/sources.list && \
+    printf 'deb [check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/%s noble-updates main universe\n' "$APT_SNAPSHOT" >>/etc/apt/sources.list && \
+    printf 'deb [check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/%s noble-security main universe\n' "$APT_SNAPSHOT" >>/etc/apt/sources.list && \
+    rm -f /etc/apt/sources.list.d/ubuntu.sources && \
+    apt-get -o Acquire::Retries=3 update --error-on=any && \
+    apt-get -o Acquire::Retries=3 install -y --no-install-recommends build-essential bc flex bison libssl-dev libelf-dev pkg-config python3 && \
+    rm -rf /var/lib/apt/lists/*
+ARG SOURCE_COMMIT
+ADD source.tar.gz /src/
+WORKDIR /src/linux-${SOURCE_COMMIT}
+COPY upstream.config features.json features.py compile.sh /inputs/
+ARG KERNEL_ARCH
+ARG SOMEWHERE_ARCH
+ARG BUILD_TIMESTAMP
+ENV KBUILD_BUILD_TIMESTAMP=${BUILD_TIMESTAMP} KBUILD_BUILD_USER=forge KBUILD_BUILD_HOST=forge KBUILD_BUILD_VERSION=1
+RUN bash /inputs/compile.sh "$KERNEL_ARCH" "$SOMEWHERE_ARCH"
+ENTRYPOINT ["/bin/cp", "--no-preserve=ownership", "/artifacts/kernel", "/artifacts/kernel.config", "/artifacts/build-packages.txt", "/artifacts/COPYING", "/artifacts/kernel-release.txt", "/out/"]

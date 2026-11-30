@@ -1,0 +1,83 @@
+# Scenario S2 as data: "Run remotely while the laptop sleeps, and crash-loop a step".
+# Same runner and invariant list as scenario-s1.yaml.
+
+scenario: S2
+noun: [Operation, Lease]
+gate: [P0, P2, P6]
+
+setup:
+  daemons:
+    - id: dmn_A            # the laptop; alias resolved by the runner to a real ULID
+      epoch: 1
+      provider: fake-apple
+    - id: dmn_B            # the persistent workflow owner
+      epoch: 1
+      provider: fake-remote
+      advertises: unattended
+  principals:
+    - example@mac
+  policy: fixtures/policy-rules.yaml
+  saved_approvals:                              # the preview and the writes its children make
+    - { principal: example@mac, action: "workflow.preview.*", resources: [ws_apple_int-9313], scope: user }
+    - { principal: example@mac, action: "compute.allocate.*", scope: user }
+    - { principal: example@mac, action: "workload.start.*", scope: user }
+  capabilities:
+    - name: build.flaky.v1
+      effect: repeatable_read
+      restart_limit: 5
+      fault: kill_worker_before_next_entry      # every run, until the limit
+
+steps:
+  - name: start a remote preview from the laptop
+    client: cli
+    submit:
+      principal: example@mac
+      key: cli-1-preview-int-9313
+      capability: workflow.preview.v1
+      arguments: { workspace: ws_apple_int-9313, owner: dmn_B }
+    expect:
+      lease: { kind: workflow, holder_authority: dmn_B }
+  - name: the laptop sleeps
+    fault: { suspend: dmn_A }
+    clock: { advance: 30m }
+    expect:
+      owner_operation_state: waiting           # on its children; kernel.md: a stored wait is waiting, never running
+      children_started_since_suspend: ">= 1"
+  - name: the owner restarts between a child finishing and recording it
+    fault: { kill_daemon: { id: dmn_B, at: { child: build, after_entry: result, before_parent_entry: admitted } } }
+    then: { restart_daemon: { id: dmn_B, new_epoch: 2 } }
+    expect:
+      child_reattached_by_key: build
+      duplicate_children: 0
+      lease_taken_by_other_daemon: false
+  - name: the child result is temporarily unavailable
+    fault: { delay_read: { operation_key: build, for: 2m } }
+    expect:
+      dependent_children_state: waiting
+      dependent_subjects: ["operation:${child.build}:settled"]
+  - name: a step crash-loops
+    submit_child:
+      parent_key: cli-1-preview-int-9313
+      key: flaky
+      capability: build.flaky.v1
+    clock: { advance: 10m }
+    expect:
+      operation_state: { key: flaky, state: faulted, reason: restart-limit }
+      restarts: 5
+      resumed_step_failed_before_anything_else_ran: true
+
+invariants:
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - provider_effects_equal_receipts
+
+pass:
+  - leases.workflow.holder_authority == dmn_B throughout
+  - operations.count(key=build) == 1
+  - operations.get(key=flaky).state == faulted
+  - journal.entries(kind=effect_begun, operation=flaky).count == 6   # first run plus five resumes

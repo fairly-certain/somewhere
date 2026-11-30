@@ -1,0 +1,25 @@
+# Tier 2 read-only audit: the public stand-in for the fullstack implicit-state-machine audit.
+schema: forge-eval.task-pack.v1
+name: state-machine-audit
+tier: 2
+category: audit
+fixture: evals/fixtures/ts-desk-app
+prompt: prompt.md
+grader: grade.sh
+read_only: true
+timeout_minutes: 15
+max_usd: 2.0
+# The harness saves the agent's final answer here, relative to the run's output directory,
+# and passes it to grade.sh --answer.
+answer_file: answer.md
+capabilities:
+  - workspace.outline.v1
+  - workspace.read.v1
+  - workspace.search.v1
+  - workspace.eval.v1
+metrics:
+  - wall_ms
+  - items
+  - tool_exec_ms
+  - spill_to_disk_count
+  - estimated_usd

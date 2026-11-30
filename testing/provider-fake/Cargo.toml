@@ -1,0 +1,30 @@
+[package]
+name = "sw-provider-fake"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The deterministic fake provider kind: instant and remote profiles, a truth ledger outside every store, fault points behind `faults`, and the broken variants the conformance suite must fail."
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The fault points, the worker kills the scenario world arms, and the four broken variants.
+# Never enabled in forged's default graph; forged-harness enables it through `harness`.
+faults = ["sw-kernel-types/faults"]
+
+[dependencies]
+sw-compute = { path = "../../core/compute" }
+sw-kernel-types = { path = "../../core/kernel-types" }
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+sw-conformance = { path = "../conformance" }
+# The capture seam's test writes and reads its files in a folder of its own.
+tempfile.workspace = true
+
+[lints]
+workspace = true

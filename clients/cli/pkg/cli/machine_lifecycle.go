@@ -1,0 +1,357 @@
+package cli
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+	"text/tabwriter"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
+	"github.com/spf13/cobra"
+)
+
+// The capabilities forge machine create, provision and refresh submit.
+var lifecycleCapabilities = map[string]string{
+	machineOpCreate: capability.MachineCreateV1, machineOpProvision: capability.MachineProvisionV1, machineOpRefresh: capability.MachineRefreshV1,
+}
+
+// lifecycleFlags are the flags the three lifecycle commands share, and the Intent's
+// arguments they set: only the ones given, so the same command gives the same payload.
+type lifecycleFlags struct {
+	key, instance, branch, from, seed, resourceProfile string
+	memoryMiB                                          int
+	metadataRaw                                        []string
+	metadata                                           map[string]any
+	noWait, dryRun, offline, resume, refreshDB         bool
+	noCredentials, noAgentCredentials, repair          bool
+}
+
+func (f lifecycleFlags) arguments(target string) map[string]any {
+	machineArg := target
+	if f.instance != "" && !strings.Contains(machineArg, "/") {
+		machineArg = f.instance + "/" + machineArg
+	}
+	arguments := map[string]any{"machine": machineArg}
+	for name, value := range map[string]string{"instance": f.instance, "branch": f.branch, "from": f.from, "seed": f.seed, "resource_profile": f.resourceProfile} {
+		if value != "" {
+			arguments[name] = value
+		}
+	}
+	if f.memoryMiB != 0 {
+		arguments["memory_mib"] = f.memoryMiB
+	}
+	if len(f.metadata) > 0 {
+		meta := make(map[string]any, len(f.metadata))
+		for k, v := range f.metadata {
+			meta[k] = v
+		}
+		arguments["metadata"] = meta
+	}
+	for name, on := range map[string]bool{
+		"dry_run": f.dryRun, "offline": f.offline, "resume": f.resume, "refresh_db": f.refreshDB,
+		"no_credentials": f.noCredentials, "no_agent_credentials": f.noAgentCredentials, "repair": f.repair,
+	} {
+		if on {
+			arguments[name] = true
+		}
+	}
+	return arguments
+}
+
+func parseMetadataFlags(entries []string) (map[string]any, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]any, len(entries))
+	for _, entry := range entries {
+		k, v, ok := strings.Cut(entry, "=")
+		key := strings.TrimSpace(k)
+		if !ok || key == "" {
+			return nil, clierror.New(
+				"SW_MACHINE_METADATA_INVALID",
+				fmt.Sprintf("invalid --metadata %q: expected key=value with a non-empty key", entry),
+			)
+		}
+		out[key] = v
+	}
+	return out, nil
+}
+
+// waitFlags adds --key and --no-wait, as forge fleet wake has them.
+func (f *lifecycleFlags) waitFlags(command *cobra.Command) {
+	command.Flags().StringVar(&f.key, "key", "", "Intent key; repeat it to follow the Operation it names without submitting twice (default: a fresh cli-<ULID>)")
+	command.Flags().BoolVar(&f.noWait, "no-wait", false, "Return once the daemon accepts the Intent")
+}
+
+// lifecycleLong is the commands' shared help on how they run.
+const lifecycleLong = `Submits %s to swd, prints the Operation at once and follows its journal until it settles. The daemon
+runs one child Operation per stage, so a killed daemon resumes the stage it was in without repeating the ones
+before it. Human output shows each stage as it begins and then the result; -o jsonl prints the journal entries
+as they arrive; -o json prints the composed result. --key names the Intent: the same command run again with the
+same key follows the Operation that key already names and never submits twice.`
+
+func newMachineCreate(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	var f lifecycleFlags
+	command := &cobra.Command{
+		Use: "create <name>", Annotations: map[string]string{streamsAnnotation: "true"}, Short: "Create or clone and provision a development machine", Args: cobra.ExactArgs(1),
+		Long: fmt.Sprintf(lifecycleLong, lifecycleCapabilities[machineOpCreate]),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runLifecycle(cmd, options, daemon, machineOpCreate, f, args[0])
+		},
+	}
+	command.Flags().StringVar(&f.instance, "instance", "", "Provider instance to create the machine on, as listed by sw provider list")
+	command.Flags().StringVar(&f.branch, "branch", "", "Branch to provision (required for local ticket provisioning; optional for pre-baked remote snapshots)")
+	command.Flags().BoolVar(&f.resume, "resume", false, "Skip the Apple provisioning steps a previous run of the same branch completed (credentials and repository branches); database checks, builds and units always run")
+	command.Flags().IntVar(&f.memoryMiB, "memory-mib", 0, "Memory limit for a new machine in MiB, overriding its provider default; existing machines retain their limits")
+	command.Flags().StringArrayVar(&f.metadataRaw, "metadata", nil, "Key-value metadata tag in key=value form attached to the created machine (repeatable)")
+	command.Flags().StringVar(&f.from, "from", "", "Existing machine to clone")
+	command.Flags().StringVar(&f.resourceProfile, "resource-profile", "", "Machine sizing preset: standard (8 CPU/12 GiB) or solver (16 CPU/24 GiB)")
+	command.Flags().StringVar(&f.seed, "seed", "", "Stored Apple base disk to copy (default: base)")
+	command.Flags().BoolVar(&f.offline, "offline", false, "Use the Apple seed's cached Git refs; never claim they are fresh remote refs")
+	command.Flags().BoolVar(&f.dryRun, "dry-run", false, "Resolve and validate the lifecycle plan without mutation")
+	command.Flags().BoolVar(&f.noCredentials, "no-credentials", false, "Push no credential copies into a mount-less guest")
+	command.Flags().BoolVar(&f.noAgentCredentials, "no-agent-credentials", false, "Push Git and Jenkins credentials but no coding-agent logins")
+	command.Flags().BoolVar(&f.refreshDB, "refresh-db", false, "Contact QA and replace the cloned local database contents")
+	f.waitFlags(command)
+	return command
+}
+
+func newMachineProvision(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	f := lifecycleFlags{branch: "master"}
+	command := &cobra.Command{
+		Use: "provision <name>", Annotations: map[string]string{streamsAnnotation: "true"}, Short: "Provision an existing development machine", Args: cobra.ExactArgs(1),
+		Long: fmt.Sprintf(lifecycleLong, lifecycleCapabilities[machineOpProvision]),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runLifecycle(cmd, options, daemon, machineOpProvision, f, args[0])
+		},
+	}
+	command.Flags().StringVar(&f.branch, "branch", "master", "Branch to provision")
+	command.Flags().BoolVar(&f.resume, "resume", false, "Skip the Apple provisioning steps a previous run of the same branch completed; builds and units always run")
+	command.Flags().StringVar(&f.seed, "seed", "", "Stored Apple base disk to copy (default: base)")
+	command.Flags().BoolVar(&f.offline, "offline", false, "Use cached Git refs from the Apple seed instead of GitLab")
+	command.Flags().BoolVar(&f.dryRun, "dry-run", false, "Validate the exact machine and branch without installing or provisioning")
+	command.Flags().BoolVar(&f.noCredentials, "no-credentials", false, "Push no credential copies into a mount-less guest")
+	command.Flags().BoolVar(&f.noAgentCredentials, "no-agent-credentials", false, "Push Git and Jenkins credentials but no coding-agent logins")
+	command.Flags().BoolVar(&f.refreshDB, "refresh-db", false, "Contact QA and destroy and replace local database contents")
+	command.Flags().BoolVar(&f.repair, "repair", false, "Firecracker: reinstall what the machine's base lacks (provision.sh repair) before the ticket phase")
+	f.waitFlags(command)
+	return command
+}
+
+func newMachineRefresh(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	var f lifecycleFlags
+	command := &cobra.Command{
+		Use: "refresh <name>", Annotations: map[string]string{streamsAnnotation: "true"}, Short: "Refresh code; prepare a replacement base for future ticket machines", Args: cobra.ExactArgs(1),
+		Long: fmt.Sprintf(lifecycleLong, lifecycleCapabilities[machineOpRefresh]),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runLifecycle(cmd, options, daemon, machineOpRefresh, f, args[0])
+		},
+	}
+	command.Flags().BoolVar(&f.resume, "resume", false, "Resume the original Firecracker base operation with its frozen code and data policy")
+	command.Flags().BoolVar(&f.offline, "offline", false, "Refresh the Apple base from cached default-branch refs without contacting GitLab")
+	command.Flags().BoolVar(&f.dryRun, "dry-run", false, "Validate the exact machine without changing repositories")
+	command.Flags().BoolVar(&f.refreshDB, "refresh-db", false, "For base only: contact QA and replace the shared local database slice")
+	f.waitFlags(command)
+	return command
+}
+
+// lifecycleEntry is what the human output reads from a journal entry: a progress entry's
+// stage and counts.
+type lifecycleEntry struct {
+	Intent    string `json:"intent"`
+	Stage     string `json:"stage"`
+	Completed int    `json:"completed"`
+	Total     int    `json:"total"`
+}
+
+// runLifecycle submits the lifecycle Intent for target and follows its journal.
+func runLifecycle(cmd *cobra.Command, options *globalOptions, daemon daemonPaths, operation string, f lifecycleFlags, target string) error {
+	key, explicit := f.key, f.key != ""
+	if explicit && !intentKeyPattern.MatchString(key) {
+		return clierror.New("SW_INTENT_KEY", "--key takes 1 to 128 letters, digits, dots, dashes and underscores, starting with a letter or digit")
+	}
+	metadata, err := parseMetadataFlags(f.metadataRaw)
+	if err != nil {
+		return printRefusal(cmd, options.format, err)
+	}
+	f.metadata = metadata
+	if !explicit {
+		var err error
+		if key, err = newIntentKey(); err != nil {
+			return err
+		}
+	}
+	access, err := daemon.open(cmd)
+	if err != nil {
+		return err
+	}
+	ctx, capName := cmd.Context(), lifecycleCapabilities[operation]
+	op, accepted, authority, err := access.submitRoot(ctx, capName, key, explicit, f.arguments(target))
+	if err != nil {
+		return refusedAt(err)
+	}
+	out, errOut := cmd.OutOrStdout(), cmd.ErrOrStderr()
+	verb := "Accepted"
+	if !accepted {
+		verb = "Following"
+	}
+	_, _ = fmt.Fprintf(errOut, "%s %s: %s %s (%s, key %s)\n", verb, op.ID, operation, target, capName, key)
+	if f.noWait {
+		if structured(options.format) || options.format == output.JSONL {
+			return output.Encode(out, jsonForStream(options.format), op)
+		}
+		return nil
+	}
+	entry := func(_ string, data json.RawMessage) error {
+		if options.format == output.JSONL {
+			_, err := fmt.Fprintf(out, "%s\n", data)
+			return err
+		}
+		var e lifecycleEntry
+		if options.format == output.Table && json.Unmarshal(data, &e) == nil && e.Intent == "progress" && e.Stage != "done" {
+			_, _ = fmt.Fprintf(errOut, "sw: %s → %s (%d/%d)\n", target, e.Stage, e.Completed+1, e.Total)
+		}
+		return nil
+	}
+	settled, err := access.client.follow(ctx, op.ID, authority, entry)
+	if err != nil {
+		if options.format != output.JSONL {
+			return printRefusal(cmd, options.format, refusedAt(err))
+		}
+		return refusedAt(err)
+	}
+	result, err := lifecycleResult(settled)
+	if err != nil {
+		if options.format != output.JSONL {
+			return printRefusal(cmd, options.format, err)
+		}
+		return err
+	}
+	if options.format == output.JSONL {
+		return nil
+	}
+	return renderLifecycle(cmd, options.format, result)
+}
+
+func lifecycleResult(op contract.Operation) (cliLifecycleResult, error) {
+	var settled struct {
+		Machine struct {
+			Result cliLifecycleResult `json:"result"`
+		} `json:"machine"`
+		Error *contract.ErrorDetail `json:"error"`
+	}
+	if op.Result != nil {
+		data, err := json.Marshal(*op.Result)
+		if err != nil {
+			return cliLifecycleResult{}, err
+		}
+		if err := json.Unmarshal(data, &settled); err != nil {
+			return cliLifecycleResult{}, err
+		}
+	}
+	if op.State != contract.OperationStateSucceeded {
+		if settled.Error != nil && settled.Error.Message != "" {
+			return settled.Machine.Result, (&daemonRefusal{operation: op.ID, detail: *settled.Error}).asCLIError()
+		}
+		return settled.Machine.Result, clierror.New("SW_OPERATION_"+strings.ToUpper(string(op.State)), fmt.Sprintf("%s ended %s", op.ID, op.State)).
+			WithOperation(op.ID)
+	}
+	return settled.Machine.Result, nil
+}
+
+func renderLifecycle(cmd *cobra.Command, format output.Format, result cliLifecycleResult) error {
+	if structured(format) {
+		return output.Encode(cmd.OutOrStdout(), format, result)
+	}
+	var line strings.Builder
+	if result.Branch != "" {
+		fmt.Fprintf(&line, "%s %s for branch %s", result.Action, result.Machine, result.Branch)
+	} else {
+		action := result.Action
+		if action == "" {
+			action = "created"
+		}
+		fmt.Fprintf(&line, "%s %s", action, result.Machine)
+	}
+	if result.Source != "" {
+		fmt.Fprintf(&line, " from %s", result.Source)
+	}
+	if result.Seed != "" {
+		label := "seed"
+		if result.Offline {
+			label = "offline seed"
+		}
+		fmt.Fprintf(&line, " (%s %s)", label, result.Seed)
+	}
+	if result.MemoryMiB > 0 {
+		fmt.Fprintf(&line, " (capped at %d MiB)", result.MemoryMiB)
+	}
+	if result.Snapshot != "" {
+		fmt.Fprintf(&line, " (snapshot %s", result.Snapshot)
+		if len(result.RemovedSnapshots) > 0 {
+			fmt.Fprintf(&line, ", removed %s", strings.Join(result.RemovedSnapshots, " "))
+		}
+		line.WriteString(")")
+	}
+	if result.Database != "" {
+		fmt.Fprintf(&line, "\ndatabase: %s", result.Database)
+	}
+	if result.Stopped {
+		fmt.Fprintf(&line, "\nmachine stopped after the failure")
+	}
+	if len(result.Resumed) > 0 {
+		fmt.Fprintf(&line, "\nresumed: skipped %s (already done for this branch)", strings.Join(result.Resumed, ", "))
+	}
+	if result.Companion != "" {
+		fmt.Fprintf(&line, "\ncompanion: %s", result.Companion)
+	}
+	if result.AWS != "" {
+		fmt.Fprintf(&line, "\naws: %s", result.AWS)
+	}
+	if _, err := fmt.Fprintln(cmd.OutOrStdout(), line.String()); err != nil {
+		return err
+	}
+	return renderRepoSelections(cmd.OutOrStdout(), selectionsOf(result))
+}
+
+func selectionsOf(result cliLifecycleResult) []cliRepoSelection {
+	if len(result.Repositories) > 0 || len(result.Branches) == 0 {
+		return result.Repositories
+	}
+	var out []cliRepoSelection
+	for _, group := range result.Branches {
+		row := cliRepoSelection{Requested: group.Requested, Selected: group.Selected, Commit: "-", Source: group.Source,
+			RefSource: group.RefSource, FallbackReason: group.FallbackReason}
+		if len(group.Repositories) == 0 {
+			row.Path = fmt.Sprintf("(%d repositories)", group.Count)
+			out = append(out, row)
+			continue
+		}
+		for _, path := range group.Repositories {
+			row.Path = path
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+func renderRepoSelections(out io.Writer, selections []cliRepoSelection) error {
+	if len(selections) == 0 {
+		return nil
+	}
+	table := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(table, "REPOSITORY\tREQUESTED\tSELECTED\tCOMMIT\tSOURCE\tREF\tREASON"); err != nil {
+		return err
+	}
+	for _, item := range selections {
+		if _, err := fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", item.Path, item.Requested, item.Selected, shortCommit(item.Commit), item.Source,
+			orDash(item.RefSource), orDash(item.FallbackReason)); err != nil {
+			return err
+		}
+	}
+	return table.Flush()
+}

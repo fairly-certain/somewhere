@@ -1,0 +1,51 @@
+id: no-real-timeout-in-tests
+valid:
+  # Non-test code: a production deadline is not a test's wait.
+  - async fn f() { tokio::time::timeout(d, fut).await; }
+  - "#[cfg(not(test))] mod live { async fn f() { tokio::time::timeout(d, fut).await; } }"
+  # Another timeout: a method, or a function of another name.
+  - "#[cfg(test)] mod tests { fn f() { rx.recv_timeout(d); let _ = config.timeout(); with_timeout(d); } }"
+  - "#[cfg(test)] mod tests { fn f() { assert_eq!(cfg.timeout(), d); } }"
+  # A test on tokio's paused clock, where a timeout is virtual.
+  - |
+    #[cfg(test)]
+    mod tests {
+        #[tokio::test(start_paused = true)]
+        async fn virtual_deadline() { assert!(tokio::time::timeout(d, fut).await.is_err()); }
+    }
+invalid:
+  - "#[cfg(test)] mod tests { async fn f() { tokio::time::timeout(d, fut).await; } }"
+  - "#[cfg(test)] mod tests { async fn f() { time::timeout_at(t, fut).await; } }"
+  - "#[cfg(test)] mod tests { async fn f() { let mut i = tokio::time::interval(d); } }"
+  - "#[cfg(test)] mod tests { async fn f() { let mut i = tokio::time::interval_at(t, d); } }"
+  - "#[cfg(test)] mod tests { async fn f() { timeout(d, fut).await; } }"
+  - "#[cfg(test)] mod tests { use tokio::time::timeout as within; }"
+  - "#[cfg(test)] mod tests { async fn f() { assert!(tokio::time::timeout(d, fut).await.is_err()); } }"
+  - "#[cfg(test)] mod tests { async fn f() { assert!(timeout(d, fut).await.is_err()); } }"
+  - "#[tokio::test] async fn bare() { tokio::time::timeout(d, fut).await.unwrap(); }"
+  - "#[tokio::test(flavor = \"multi_thread\")] async fn bare() { tokio::time::timeout(d, fut).await.unwrap(); }"
+  - "#[cfg(all(test, feature = \"x\"))] mod gated { async fn f() { tokio::time::timeout(d, fut).await; } }"
+  # A helper beside a paused test is not on the paused clock by its syntax.
+  - |
+    #[cfg(test)]
+    mod tests {
+        async fn helper() { tokio::time::timeout(d, fut).await; }
+        #[tokio::test(start_paused = true)]
+        async fn virtual_deadline() { helper().await; }
+    }
+---
+id: no-real-timeout-in-test-files
+valid:
+  - async fn helper() { rx.recv_timeout(d); }
+  - |
+    #[tokio::test(start_paused = true)]
+    async fn virtual_deadline() { tokio::time::timeout(d, fut).await.unwrap(); }
+  # A cfg(test) module in a support file falls to no-real-timeout-in-tests.
+  - "#[cfg(test)] mod tests { async fn f() { tokio::time::timeout(d, fut).await; } }"
+invalid:
+  - async fn helper() { tokio::time::timeout(d, fut).await; }
+  - async fn helper() { tokio::time::timeout_at(t, fut).await; }
+  - async fn helper() { let _ = tokio::time::interval(d); }
+  - use tokio::time::timeout_at as by;
+  - "async fn helper() { assert!(tokio::time::timeout(d, fut).await.is_err()); }"
+  - "#[tokio::test] async fn bare() { tokio::time::timeout(d, fut).await.unwrap(); }"

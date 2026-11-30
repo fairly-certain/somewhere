@@ -1,0 +1,479 @@
+//! Guest control protocol v2: one persistent connection carrying many concurrent calls.
+//!
+//! A connection opens exactly as v1 does: the client sends one v1 `REQUEST` frame with
+//! `"protocol": 2` and `"method": "session"` (plus `user` and `expected_boot_id`), and the
+//! guest answers with a v1 `READY` frame whose `protocol` is 2 and whose `capabilities` name the
+//! methods it serves. A v1-only guest answers `FAILURE` instead, and the client falls back to
+//! v1 `exec`. A v1 client never sees any of this.
+//!
+//! After `READY` both sides switch to multiplexed frames: a 9-byte header of a big-endian
+//! `u32` stream ID, a kind byte and a big-endian `u32` payload length (at most 64 KiB), then the
+//! payload. A message longer than one frame is sent as frames whose kind carries [`MORE`],
+//! ended by one without it; frames of different streams may interleave. The client picks a
+//! fresh non-zero stream ID per call, sends one [`CALL`] message and receives exactly one
+//! [`RESULT`] or [`FAILURE`] message on that stream. [`CANCEL`] asks the guest to abandon a call.
+
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+
+use crate::json::Value;
+use crate::jsonw::{self, DecodeError, Members, ObjectWriter};
+
+pub const HEADER_LEN: usize = 9;
+pub const MAX_FRAME: usize = 64 << 10;
+/// The largest message, reassembled, either side accepts.
+pub const MAX_MESSAGE: usize = 24 << 20;
+/// The most bytes of partial messages one reader buffers across all streams.
+pub const MAX_BUFFERED: usize = 64 << 20;
+/// The most streams one reader holds a partial message for at once.
+pub const MAX_PARTIAL_STREAMS: usize = 256;
+/// A partial message that no frame has extended within this many frames is dropped.
+pub const PARTIAL_EXPIRY_FRAMES: u64 = 1 << 16;
+/// How often, in frames, the reader looks for expired partial messages.
+const SWEEP_FRAMES: u64 = 1 << 12;
+
+/// Client to guest: a call's JSON envelope ([`Call`]).
+pub const CALL: u8 = 1;
+/// Guest to client: a call failed as a whole; JSON [`Failure`].
+pub const FAILURE: u8 = 8;
+/// Guest to client: a call's JSON result.
+pub const RESULT: u8 = 12;
+/// Client to guest: abandon the call; the payload is empty.
+pub const CANCEL: u8 = 13;
+/// Set on every frame of a message but its last.
+pub const MORE: u8 = 0x80;
+
+/// The v1 request method that opens a v2 session.
+pub const SESSION_METHOD: &str = "session";
+
+/// The capabilities a v2 guest advertises in `READY`. `exec` is v1 streaming exec, still
+/// served on its own connection.
+pub const CAPABILITIES: &[&str] = &[
+    "exec",
+    "ping",
+    "fs.read",
+    "fs.patch",
+    "fs.search",
+    "fs.stat",
+    "fs.list",
+    "exec.warm",
+];
+
+/// One multiplexed frame header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header {
+    pub stream: u32,
+    pub kind: u8,
+    pub len: usize,
+}
+
+impl Header {
+    /// The message kind without the [`MORE`] flag.
+    pub fn base(&self) -> u8 {
+        self.kind & !MORE
+    }
+
+    pub fn more(&self) -> bool {
+        self.kind & MORE != 0
+    }
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.to_owned())
+}
+
+pub fn encode_header(stream: u32, kind: u8, len: usize) -> io::Result<[u8; HEADER_LEN]> {
+    if len > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "guest control v2 frame exceeds the size limit",
+        ));
+    }
+    let mut header = [0u8; HEADER_LEN];
+    header[..4].copy_from_slice(&stream.to_be_bytes());
+    header[4] = kind;
+    header[5..].copy_from_slice(&(len as u32).to_be_bytes());
+    Ok(header)
+}
+
+pub fn decode_header(bytes: [u8; HEADER_LEN]) -> io::Result<Header> {
+    let stream = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let len = u32::from_be_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]) as usize;
+    if len > MAX_FRAME {
+        return Err(invalid("guest control v2 frame exceeds the size limit"));
+    }
+    if stream == 0 {
+        return Err(invalid("guest control v2 stream 0 is reserved"));
+    }
+    Ok(Header {
+        stream,
+        kind: bytes[4],
+        len,
+    })
+}
+
+/// One frame, header and payload, as one buffer for a single locked write.
+pub fn encode_frame(stream: u32, kind: u8, data: &[u8]) -> io::Result<Vec<u8>> {
+    let header = encode_header(stream, kind, data.len())?;
+    let mut wire = Vec::with_capacity(HEADER_LEN + data.len());
+    wire.extend_from_slice(&header);
+    wire.extend_from_slice(data);
+    Ok(wire)
+}
+
+/// Calls `send` with each frame of one message, so a shared writer can lock per frame and
+/// let other streams interleave.
+pub fn for_each_frame(
+    stream: u32,
+    kind: u8,
+    data: &[u8],
+    mut send: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    if data.len() > MAX_MESSAGE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "guest control v2 message exceeds the size limit",
+        ));
+    }
+    let mut chunks = data.chunks(MAX_FRAME).peekable();
+    if chunks.peek().is_none() {
+        return send(&encode_frame(stream, kind, &[])?);
+    }
+    while let Some(chunk) = chunks.next() {
+        let flag = if chunks.peek().is_some() { MORE } else { 0 };
+        send(&encode_frame(stream, kind | flag, chunk)?)?;
+    }
+    Ok(())
+}
+
+/// Writes one whole message to an unshared writer.
+pub fn write_message<W: Write>(
+    writer: &mut W,
+    stream: u32,
+    kind: u8,
+    data: &[u8],
+) -> io::Result<()> {
+    for_each_frame(stream, kind, data, |frame| writer.write_all(frame))
+}
+
+/// Reads one frame. The length is checked before the payload is allocated.
+pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<(Header, Vec<u8>)> {
+    let mut bytes = [0u8; HEADER_LEN];
+    reader.read_exact(&mut bytes)?;
+    let header = decode_header(bytes)?;
+    let mut data = vec![0u8; header.len];
+    reader.read_exact(&mut data)?;
+    Ok((header, data))
+}
+
+/// Joins frames into messages per stream. A final frame of another kind than a stream's
+/// partial message replaces it (a guest may abandon a long result with a failure). At most
+/// [`MAX_PARTIAL_STREAMS`] streams may hold a partial message; an empty continuation frame is a
+/// protocol error; a partial message left untouched for [`PARTIAL_EXPIRY_FRAMES`] is dropped.
+#[derive(Debug, Default)]
+pub struct Assembler {
+    partial: HashMap<u32, Partial>,
+    buffered: usize,
+    frames: u64,
+}
+
+#[derive(Debug)]
+struct Partial {
+    kind: u8,
+    data: Vec<u8>,
+    touched: u64,
+}
+
+impl Assembler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds one frame; returns `(stream, kind, message)` when it completes one.
+    pub fn push(
+        &mut self,
+        header: Header,
+        data: Vec<u8>,
+    ) -> io::Result<Option<(u32, u8, Vec<u8>)>> {
+        self.frames += 1;
+        if self.frames.is_multiple_of(SWEEP_FRAMES) {
+            self.expire();
+        }
+        if header.more() && data.is_empty() {
+            return Err(invalid("guest control v2 continuation frame is empty"));
+        }
+        let kind = header.base();
+        let mut message = match self.partial.remove(&header.stream) {
+            Some(partial) => {
+                self.buffered -= partial.data.len();
+                if partial.kind == kind {
+                    partial.data
+                } else {
+                    Vec::new()
+                }
+            }
+            None => Vec::new(),
+        };
+        if message.len() + data.len() > MAX_MESSAGE {
+            return Err(invalid("guest control v2 message exceeds the size limit"));
+        }
+        message.extend_from_slice(&data);
+        if !header.more() {
+            return Ok(Some((header.stream, kind, message)));
+        }
+        if self.buffered + message.len() > MAX_BUFFERED {
+            return Err(invalid(
+                "guest control v2 partial messages exceed the buffer limit",
+            ));
+        }
+        if self.partial.len() >= MAX_PARTIAL_STREAMS {
+            return Err(invalid(
+                "guest control v2 partial messages exceed the stream limit",
+            ));
+        }
+        self.buffered += message.len();
+        let touched = self.frames;
+        self.partial.insert(
+            header.stream,
+            Partial {
+                kind,
+                data: message,
+                touched,
+            },
+        );
+        Ok(None)
+    }
+
+    /// Drops a stream's partial message.
+    pub fn forget(&mut self, stream: u32) {
+        if let Some(partial) = self.partial.remove(&stream) {
+            self.buffered -= partial.data.len();
+        }
+    }
+
+    /// Drops the partial messages no frame has extended for [`PARTIAL_EXPIRY_FRAMES`].
+    fn expire(&mut self) {
+        let now = self.frames;
+        let buffered = &mut self.buffered;
+        self.partial.retain(|_, partial| {
+            let live = now - partial.touched < PARTIAL_EXPIRY_FRAMES;
+            if !live {
+                *buffered -= partial.data.len();
+            }
+            live
+        });
+    }
+}
+
+/// A call's envelope: the method, the guest user it runs as (empty for the session's user)
+/// and its parameters object.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Call {
+    pub method: String,
+    pub user: String,
+    pub params: Value,
+}
+
+pub fn encode_call(method: &str, user: &str, params: &[u8]) -> Vec<u8> {
+    let params: &[u8] = if params.is_empty() { b"{}" } else { params };
+    let mut object = ObjectWriter::new();
+    object.str("method", method);
+    if !user.is_empty() {
+        object.str("user", user);
+    }
+    object.raw("params", params).finish()
+}
+
+pub fn decode_call(data: &[u8]) -> Result<Call, DecodeError> {
+    let mut members = Members::new(jsonw::parse(data)?, "call")?;
+    let method = members.string("method")?;
+    let user = members.string("user")?;
+    let params = members.take("params").unwrap_or(Value::Null);
+    members.deny_unknown()?;
+    if method.is_empty() {
+        return Err(DecodeError("call.method is required".into()));
+    }
+    Ok(Call {
+        method,
+        user,
+        params,
+    })
+}
+
+/// A whole call's failure: a stable machine code and a human message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub code: String,
+    pub message: String,
+}
+
+impl Failure {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_owned(),
+            message: message.into(),
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        ObjectWriter::new()
+            .str("code", &self.code)
+            .str("message", &self.message)
+            .finish()
+    }
+
+    /// Decodes a failure payload; text that is not a failure object becomes its message.
+    pub fn decode(data: &[u8]) -> Self {
+        let parsed = jsonw::parse(data)
+            .and_then(|value| Members::new(value, "failure"))
+            .and_then(|mut members| Ok((members.string("code")?, members.string("message")?)));
+        match parsed {
+            Ok((code, message)) if !code.is_empty() => Self { code, message },
+            _ => Self::new("failure", String::from_utf8_lossy(data)),
+        }
+    }
+}
+
+/// The v2 `READY` payload, fields in the order the v1 agent writes them.
+pub fn encode_ready(version: &str, boot_id: &[u8], capabilities: &[&str]) -> Vec<u8> {
+    let owned: Vec<String> = capabilities.iter().map(|c| (*c).to_owned()).collect();
+    let mut out = ObjectWriter::new();
+    out.i64("protocol", crate::PROTOCOL_VERSION_V2)
+        .str("version", version)
+        .raw("boot_id", &{
+            let mut text = Vec::new();
+            crate::json::write_string(&mut text, boot_id);
+            text
+        })
+        .strs("capabilities", &owned)
+        .finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headers_round_trip_and_refuse_bad_input() {
+        let header = encode_header(7, CALL | MORE, 300).unwrap();
+        let decoded = decode_header(header).unwrap();
+        assert_eq!(
+            (decoded.stream, decoded.base(), decoded.more(), decoded.len),
+            (7, CALL, true, 300)
+        );
+        assert!(encode_header(1, CALL, MAX_FRAME + 1).is_err());
+        let mut big = header;
+        big[5..].copy_from_slice(&((MAX_FRAME + 1) as u32).to_be_bytes());
+        assert!(decode_header(big).is_err());
+        assert!(decode_header(encode_header(0, CALL, 0).unwrap()).is_err());
+    }
+
+    #[test]
+    fn long_messages_split_and_reassemble_across_interleaved_streams() {
+        let long: Vec<u8> = (0..(MAX_FRAME * 2 + 10)).map(|i| i as u8).collect();
+        let mut wire = Vec::new();
+        write_message(&mut wire, 3, RESULT, &long).unwrap();
+        write_message(&mut wire, 5, FAILURE, b"x").unwrap();
+        write_message(&mut wire, 9, CANCEL, b"").unwrap();
+        // Move stream 5's frame between stream 3's frames.
+        let mut frames = Vec::new();
+        let mut reader = wire.as_slice();
+        while !reader.is_empty() {
+            frames.push(read_frame(&mut reader).unwrap());
+        }
+        assert_eq!(frames.len(), 5);
+        let moved = frames.remove(3);
+        frames.insert(1, moved);
+        let mut assembler = Assembler::new();
+        let done: Vec<_> = frames
+            .into_iter()
+            .filter_map(|(header, data)| assembler.push(header, data).unwrap())
+            .collect();
+        assert_eq!(done.len(), 3);
+        assert_eq!(done[0], (5, FAILURE, b"x".to_vec()));
+        assert!(done.contains(&(3, RESULT, long)));
+        assert!(done.contains(&(9, CANCEL, Vec::new())));
+    }
+
+    #[test]
+    fn a_failure_replaces_a_partial_result() {
+        let mut assembler = Assembler::new();
+        let more = Header {
+            stream: 1,
+            kind: RESULT | MORE,
+            len: 1,
+        };
+        assert!(assembler.push(more, vec![1]).unwrap().is_none());
+        let fail = Header {
+            stream: 1,
+            kind: FAILURE,
+            len: 1,
+        };
+        assert_eq!(
+            assembler.push(fail, vec![2]).unwrap(),
+            Some((1, FAILURE, vec![2]))
+        );
+        assert_eq!(assembler.buffered, 0);
+    }
+
+    #[test]
+    fn partial_messages_are_bounded_in_count_and_age() {
+        let frame = |stream, kind, len| Header { stream, kind, len };
+        let mut assembler = Assembler::new();
+        // An empty continuation frame carries nothing and only holds state: refused.
+        assert!(
+            assembler
+                .push(frame(1, CALL | MORE, 0), Vec::new())
+                .is_err()
+        );
+        let mut assembler = Assembler::new();
+        for stream in 1..=MAX_PARTIAL_STREAMS as u32 {
+            assert!(
+                assembler
+                    .push(frame(stream, CALL | MORE, 1), vec![1])
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let over = MAX_PARTIAL_STREAMS as u32 + 1;
+        assert!(
+            assembler
+                .push(frame(over, CALL | MORE, 1), vec![1])
+                .is_err()
+        );
+        // A stream left behind expires while others keep the reader busy.
+        let mut assembler = Assembler::new();
+        assembler.push(frame(1, CALL | MORE, 1), vec![7]).unwrap();
+        for _ in 0..PARTIAL_EXPIRY_FRAMES + SWEEP_FRAMES {
+            assembler.push(frame(2, CANCEL, 0), Vec::new()).unwrap();
+        }
+        assert!(assembler.partial.is_empty() && assembler.buffered == 0);
+        // Its late final frame starts a new message instead of completing the stale one.
+        assert_eq!(
+            assembler.push(frame(1, CALL, 1), vec![8]).unwrap(),
+            Some((1, CALL, vec![8]))
+        );
+    }
+
+    #[test]
+    fn envelopes_and_failures_round_trip() {
+        let call = decode_call(&encode_call("fs.read", "dev", br#"{"root":"x"}"#)).unwrap();
+        assert_eq!(call.method, "fs.read");
+        assert_eq!(call.user, "dev");
+        assert!(matches!(call.params, Value::Object(_)));
+        assert!(decode_call(br#"{"method":"x","extra":1}"#).is_err());
+        assert!(decode_call(br#"{"params":{}}"#).is_err());
+        let failure = Failure::new("not_found", "missing");
+        assert_eq!(Failure::decode(&failure.encode()), failure);
+        assert_eq!(Failure::decode(b"plain").message, "plain");
+    }
+
+    #[test]
+    fn v2_ready_decodes_with_the_v1_decoder() {
+        let ready =
+            crate::request::decode_ready(&encode_ready("1.2", b"boot", CAPABILITIES)).unwrap();
+        assert_eq!(ready.protocol, 2);
+        assert_eq!(ready.boot_id, "boot");
+        assert!(ready.capabilities.iter().any(|c| c == "fs.patch"));
+    }
+}

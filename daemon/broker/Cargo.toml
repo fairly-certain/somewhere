@@ -1,0 +1,36 @@
+[package]
+name = "sw-broker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "forge-broker (track D's D2): holds a principal's socket, asks forged about each request on it over a private pipe, and sends a granted one over HTTPS with the credential forged answered, for that request only. It holds no store and no grant."
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sw-broker"
+path = "src/main.rs"
+
+[features]
+# The planted bug the broker's tests must catch: a request that carries its own credential
+# header is forwarded instead of refused. Never enabled in forged's dependency graph.
+planted = []
+
+[dependencies]
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+hyper = { workspace = true, features = ["client", "http1", "server"] }
+rustls.workspace = true
+tempfile.workspace = true
+tokio-rustls.workspace = true
+
+[lints]
+workspace = true

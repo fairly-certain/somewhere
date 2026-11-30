@@ -1,0 +1,14 @@
+{
+  "recorded_at": "2026-11-10T21:58:29Z",
+  "request": {
+    "headers": {},
+    "method": "DELETE",
+    "path": "/v1.56/volumes/forge-docker-test-rec.owner.dmn_01m7rec0rd1nga000000000000.0123456789ab"
+  },
+  "response": {
+    "status": 204,
+    "headers": {
+      "Api-Version": "1.56"
+    }
+  }
+}

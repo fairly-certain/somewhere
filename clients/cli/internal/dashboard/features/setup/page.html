@@ -1,0 +1,9 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Linux setup · Somewhere</title><link rel="stylesheet" href="/static/app.css"></head>
+<body><header class="top"><h1>Linux setup</h1><a href="/">Fleet</a></header>
+<main><p>This page checks readiness without starting any machine. Review and approve each modifying step in a terminal on the target host. Rerun the checklist after each step; retries are supported.</p>
+{{if .FreshLogin}}<p class="error" role="alert">Your account has {{if .AdminGroup}}{{.AdminGroup}}{{else}}the required group{{end}} configured, but this process does not. Start a fresh login or agent session. Do not use sudo, sg, newgrp, or a different host to bypass it.</p>{{end}}
+{{range .Steps}}<section class="panel"><h2>{{.Title}}</h2><p>{{if .Ready}}Ready{{else}}Pending / not yet verified{{end}}</p><p>{{.Detail}}</p>{{if .Applied}}<p>Last approved completion: {{.Applied}}. Effective readiness is checked independently.</p>{{end}}<pre>{{.Command}}</pre></section>{{else}}<p>This host is not a supported Linux runtime host. Open the dashboard on the Linux host to check its setup.</p>{{end}}
+<section class="panel"><h2>Effective connectivity</h2>{{if .Guest}}<p>Already running guest: {{.Guest}}</p>{{end}}
+<dl>{{range $name,$ready:=.Connectivity}}<dt>{{$name}}</dt><dd>{{if $ready}}Ready{{else}}Not ready{{end}}</dd>{{end}}</dl>
+<p>No running guest means guest DNS, SSH and agent readiness are unverified—not silently assumed ready.</p></section>
+</main></body></html>

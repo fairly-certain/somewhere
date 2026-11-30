@@ -1,0 +1,146 @@
+# Scenario S15 as data: "Undo after a rewind". Same runner and invariant list as
+# scenario-s1.yaml; the added vocabulary is in README.md, "Scenario file vocabulary".
+#
+# An agent run holds a session, agent.session.v1, and creates a machine under it.
+# machine.create.v1 declares machine.delete.v1 as its compensation. The preview's
+# compute.allocate.v1 declares none. Boat's allocation is live: it needs Boat credentials
+# (finding F24) and delivery slice 7.
+
+scenario: S15
+noun: Operation
+gate: [P0]
+
+setup:
+  daemons:
+    - id: dmn_A
+      epoch: 1
+      provider: fake-apple
+  principals:
+    - example@mac
+    - "agent:claude/run-15"
+  policy: fixtures/policy-rules.yaml           # agents-ask-before-delete asks the person
+  saved_approvals:
+    - { principal: example@mac, action: "kernel.delegation.grant.*", resources: ["agent:claude/run-15"], scope: user }
+    - { principal: "agent:claude/run-15", action: "machine.create.*", resources: [apple/int-9299], scope: user }
+    - { principal: example@mac, action: "workflow.preview.*", resources: [ws_apple_int-9299], scope: user }
+    - { principal: example@mac, action: "compute.allocate.*", scope: user }
+    - { principal: example@mac, action: "workload.start.*", scope: user }
+  capabilities:
+    - { name: agent.session.v1, effect: repeatable_read }
+    - { name: machine.create.v1, effect: idempotent_write }
+    - { name: machine.delete.v1, effect: reconcilable_write }
+  ceilings:
+    own-ticket:
+      layer: ceiling
+      version: 1
+      statements:
+        - { id: the-run-session, when: { action: agent.session.v1 }, effect: allow }
+        - { id: own-ticket-machines, when: { action: "machine.*", resources: [apple/int-9299] }, effect: allow }
+  delegations:
+    - { run: "agent:claude/run-15", for: example@mac, ceiling: own-ticket, lasts: 2h }
+
+steps:
+  - name: the agent run's session starts
+    invoke:
+      principal: "agent:claude/run-15"
+      key: session-15
+      capability: agent.session.v1
+      arguments: {}
+    expect:
+      operation_state: { key: session-15, state: waiting }
+
+  - name: the run creates a machine under its session
+    invoke:
+      principal: "agent:claude/run-15"
+      parent: session-15
+      key: create-int-9299
+      capability: machine.create.v1
+      arguments: { machine: apple/int-9299 }
+    expect:
+      accepted: { outcome: new }
+      operation_state: { key: create-int-9299, state: succeeded }
+
+  - name: the client rewinds the run's conversation and files to before the create
+    rewind: the conversation and the files, to before machine.create.v1
+    expect:
+      appended: 0                               # a rewind sends nothing and changes no log
+      operation_state: { key: create-int-9299, state: succeeded }
+
+  - name: an undo of the create makes its compensation under the same parent
+    undo: { operation: create-int-9299, key: undo-create }
+    expect:
+      accepted: { outcome: new }
+      compensation:                             # its own Decision: the delete asks a person
+        operation: create-int-9299
+        by: undo-create
+        capability: machine.delete.v1
+        decision: ask
+        state: waiting
+
+  - name: a second undo answers the same compensation
+    undo: { operation: create-int-9299, key: undo-again }
+    expect:
+      accepted: { outcome: existing, operation: undo-create }
+
+  - name: an undo of the compensation, which has not settled, is refused
+    undo: { operation: undo-create, key: undo-the-undo }
+    expect:
+      refusal: { code: failed, reason: SW_OPERATION_UNSETTLED }
+
+  - name: the person answers the delete's ask and the machine goes
+    answer: { operation: undo-create, attempt: attempt-1, reply: once }
+    expect:
+      operation_state: { key: undo-create, state: succeeded }
+      compensation: { operation: create-int-9299, by: undo-create, state: succeeded }
+
+  - name: the compensation survives a restart
+    fault: { restart_daemon: { id: dmn_A, new_epoch: 2 } }
+    expect:
+      compensation: { operation: create-int-9299, by: undo-create, capability: machine.delete.v1, state: succeeded }
+
+  - name: the person runs a preview, which allocates compute
+    client: cli
+    submit:
+      principal: example@mac
+      key: preview-1
+      capability: workflow.preview.v1
+      arguments: { workspace: ws_apple_int-9299 }
+    expect:
+      operation_state: { key: preview-1, state: succeeded }
+
+  - name: an undo of the allocation is refused and names the effect that remains
+    undo: { operation: preview-1/allocate, key: undo-allocate }
+    expect:
+      refusal:
+        code: no-compensation
+        reason: SW_UNDO_NO_COMPENSATION
+        undo: { capability: compute.allocate.v1, remaining_effect: The sandbox is allocated. }
+      resume: { operation: preview-1, completed: [allocate, build, start] }
+      operation_state: { key: allocate, state: succeeded }
+
+  - name: an undo of a Boat allocation is refused the same way
+    live:
+      needs: provider
+      reason: >-
+        Needs a Boat allocation, which needs the owner's Boat credentials (finding F24) and
+        delivery slice 7. The kernel's refusal is the step above; what is live is Boat's
+        remaining effect, named by its sandbox.
+
+invariants:
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - provider_effects_equal_receipts
+
+pass:
+  - provider.effects.create.count == 1
+  - provider.effects.delete.count == 1
+  - provider.effects.allocate.count == 1
+  - operations.count(key=undo-create) == 1
+  - operations.count(key=undo-again) == 0
+  - operations.get(key=create-int-9299).state == succeeded
+  - operations.get(key=undo-create).state == succeeded

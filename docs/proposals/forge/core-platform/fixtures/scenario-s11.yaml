@@ -1,0 +1,154 @@
+# Scenario S11 as data: "Hear about a change once, from every client". Same runner and
+# invariant list as scenario-s1.yaml. One recurring Operation reads the person's GitLab
+# pipelines every 60 seconds, charged to the account's source budget; the notifications View
+# folds each read through the pipeline-finished rule. Each following client keeps a ledger
+# of the alerts it was shown, by subject and alert time, so an alert told twice counts twice.
+
+scenario: S11
+noun: [Operation, View]
+gate: [slice-3, P3, P7]
+
+setup:
+  daemons:
+    - id: dmn_A
+      epoch: 1
+      provider: fake-gitlab
+      pipelines:
+        - { project: development/frontend/frontend, pipeline: 418223, ref: INT-9313, status: running }
+  principals:
+    - example@mac
+  policy: fixtures/policy-rules.yaml
+  capabilities:
+    - { name: pipelines.observe.v1, effect: repeatable_read }
+  views: [notifications]
+
+steps:
+  - name: the Mac follows the person's pipelines
+    client: mac
+    submit:
+      principal: example@mac
+      key: pipelines-example
+      capability: pipelines.observe.v1
+      arguments: { account: gitlab/gitlab.test }
+    follow: { view: notifications, clients: [mac] }
+    expect:
+      retained: { key: pipelines-example, runs: 1, changes: 0 }
+      view:
+        name: notifications
+        rows:                                   # the first fold never alerts
+          - where: { subject: "gitlab:development/frontend/frontend:pipeline:418223" }
+            count: 1
+            has: { alert: false, reason: first fold, previous: null, current.status: running }
+      alerts_shown: { mac: 0 }
+  - name: the CLI, an agent and Android follow the same pipelines
+    client: cli
+    submit:                                     # the same Intent is the same Operation
+      principal: example@mac
+      key: pipelines-example
+      capability: pipelines.observe.v1
+      arguments: { account: gitlab/gitlab.test }
+    follow: { view: notifications, clients: [cli, agent, android] }
+    expect:
+      retained: { key: pipelines-example, runs: 1 }
+  - name: a pipeline finishes between two reads
+    fault:
+      set_pipelines:
+        - { project: development/frontend/frontend, pipeline: 418223, ref: INT-9313, status: success }
+        - { project: development/frontend/frontend, pipeline: 418240, ref: INT-9327, status: running }
+    clock: { advance: 70s }
+    follow: { view: notifications, clients: [mac, cli, agent, android] }
+    expect:
+      retained: { key: pipelines-example, runs: 2, changes: 1 }
+      view:
+        name: notifications
+        rows:
+          - where: { subject: "gitlab:development/frontend/frontend:pipeline:418223" }
+            count: 1
+            has: { alert: true, previous.status: running, current.status: success, alerted_at: present, refetch.view: operation }
+          - where: { subject: "gitlab:development/frontend/frontend:pipeline:418240" }
+            count: 1
+            has: { alert: false, reason: first fold }
+      alerts_shown: { mac: 1, cli: 1, agent: 1, android: 1 }
+  - name: a real GitLab pipeline finishes while the daemon follows it
+    live:
+      needs: provider
+      reason: >-
+        The fake source reports the pipelines the file sets; a real finish needs a GitLab
+        token and a running pipeline.
+  - name: each device shows the alert once
+    live:
+      needs: person
+      reason: >-
+        The clients here keep a ledger of what they read; only a person sees the Mac,
+        Android and CLI notifications. cli/internal/gates/schedules_test.go covers it
+        against forged-harness meanwhile.
+  - name: a forged webhook triggers a read that finds no change
+    client: mac
+    trigger: { operation: pipelines-example, key: webhook-forged }
+    follow: { view: notifications, clients: [mac, cli, agent, android] }
+    expect:
+      outcome: new
+      retained: { key: pipelines-example, runs: 3, changes: 1 }
+      alerts_shown: { mac: 1, cli: 1, agent: 1, android: 1 }
+  - name: the same webhook delivered again is the same trigger
+    client: mac
+    trigger: { operation: pipelines-example, key: webhook-forged }
+    expect:
+      outcome: existing
+      retained: { key: pipelines-example, runs: 3 }
+  - name: a second pipeline finishes and its webhook is dropped
+    fault:
+      set_pipelines:
+        - { project: development/frontend/frontend, pipeline: 418223, ref: INT-9313, status: success }
+        - { project: development/frontend/frontend, pipeline: 418240, ref: INT-9327, status: failed }
+    clock: { advance: 10s }                     # no webhook arrives and no read is due yet
+    follow: { view: notifications, clients: [mac, cli, agent, android] }
+    expect:
+      alerts_shown: { mac: 1, cli: 1, agent: 1, android: 1 }
+  - name: the next scheduled read tells it, only later
+    clock: { advance: 60s }
+    follow: { view: notifications, clients: [mac, cli, agent, android] }
+    expect:
+      retained: { key: pipelines-example, changes: 2 }
+      view:
+        name: notifications
+        rows:
+          - where: { subject: "gitlab:development/frontend/frontend:pipeline:418240" }
+            count: 1
+            has: { alert: true, current.status: failed }
+      alerts_shown: { mac: 2, cli: 2, agent: 2, android: 2 }
+  - name: the daemon restarts
+    fault: { restart_daemon: { id: dmn_A, new_epoch: 2 } }
+    follow: { view: notifications, clients: [mac, cli, agent, android] }
+    expect:
+      alerts_shown: { mac: 2, cli: 2, agent: 2, android: 2 }
+  - name: the restart's first fold does not alert again
+    clock: { advance: 70s }
+    follow: { view: notifications, clients: [mac, cli, agent, android] }
+    expect:
+      retained: { key: pipelines-example, changes: 2 }
+      alerts_shown: { mac: 2, cli: 2, agent: 2, android: 2 }
+  - name: another reader empties the source budget just before the next read
+    fault: { exhaust_budget: pipelines-example }
+    expect:
+      schedule: { key: pipelines-example, delayed: true }   # delayed freshness is reported
+  - name: the delayed read runs once the budget refills and tells nothing new
+    clock: { advance: 10s }
+    follow: { view: notifications, clients: [mac, cli, agent, android] }
+    expect:
+      retained: { key: pipelines-example, changes: 2 }
+      alerts_shown: { mac: 2, cli: 2, agent: 2, android: 2 }
+
+invariants:
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - provider_effects_equal_receipts
+
+pass:
+  - operations.count(capability=pipelines.observe.v1) == 1   # one recurring Operation serves every client
+  - operations.count(key=webhook-forged) == 0   # a trigger is an event on the read, never an Operation

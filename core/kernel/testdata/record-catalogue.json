@@ -1,0 +1,38 @@
+[
+  {
+    "digest": "sha256:5cee71d9742e879d634d760739a0f89ee6199da4b459a93cc47218a50d0c92b5",
+    "name": "entries"
+  },
+  {
+    "digest": "sha256:4f5321f2a6e20936de808e44c83d43c8a89039c317e20dd3aa557ceef50dec9a",
+    "name": "outbox"
+  },
+  {
+    "digest": "sha256:d0590e2cb828cd8e59ed69a0fcc18369047ea9877753c97d6afa59c9dc7be245",
+    "name": "artifacts"
+  },
+  {
+    "digest": "sha256:8553da2d96ed1f38ba8a5dd4cefd5b0c0b0cccca3ae4c21928cc1add64571072",
+    "name": "leases"
+  },
+  {
+    "digest": "sha256:a74cf8d555349a7c036fdd301464409d998cb4d58f7e2096580fdcd6fd093cf4",
+    "name": "fences"
+  },
+  {
+    "digest": "sha256:ba951f85a05d79494fd7f5b885b6dcafe7cff674345013733c9d8211467e29ef",
+    "name": "buckets"
+  },
+  {
+    "digest": "sha256:ba8ec2015b4d733982f57ab53bcd918ccefbda1901b675758061eeb3374f0e29",
+    "name": "epochs"
+  },
+  {
+    "digest": "sha256:c659e212195431a3a93fd5b655071a4d1a17fa73cea8f7ddf60be2b27bee8add",
+    "name": "decisions"
+  },
+  {
+    "digest": "sha256:c670a28df6b5c6b379c686456a93b61dbd202e176b794d95141ba593c5c8ecf6",
+    "name": "views"
+  }
+]

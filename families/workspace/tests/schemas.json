@@ -1,0 +1,90 @@
+[
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"max_depth\":{\"type\":\"integer\"},\"repository\":{\"type\":\"string\"},\"root\":{\"type\":\"string\"}},\"required\":[\"machine\"],\"type\":\"object\"}",
+    "input_digest": "sha256:9b054d048fe51900a9d2bd92bcf5dacd8f74289eca65fab259250248c1f8a34a",
+    "name": "workspace.capsule.v1",
+    "output": "{\"properties\":{\"ecosystems\":{\"type\":\"array\"},\"hints\":{\"type\":\"array\"},\"machine\":{\"type\":\"string\"},\"package_name\":{\"type\":[\"string\",\"null\"]},\"recommended_commands\":{\"type\":\"array\"},\"root\":{\"type\":\"string\"},\"scripts\":{\"type\":\"object\"},\"top_entries\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:3d2e7ad81254ecd56b5d1f6e5ff44d147c79c411f8687e61445bcf088a28079f"
+  },
+  {
+    "class": "non_replayable",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"from\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"repositories\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"repository\":{\"type\":\"string\"}},\"required\":[\"machine\",\"repository\",\"from\"],\"type\":\"object\"}",
+    "input_digest": "sha256:54a818980a49ff6584d71d3ae9a9a575defcbc2ad79e5ddb9272048fccfc2536",
+    "name": "workspace.combine.v1",
+    "output": "{\"properties\":{\"generation\":{\"type\":\"integer\"},\"touched\":{\"type\":\"array\"},\"workspace\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:a4c6778ed38a2cf5e8d40cfb070de69469d7947c25c608764468367d43a329d5"
+  },
+  {
+    "class": "non_replayable",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"command\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"repositories\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"repository\":{\"type\":\"string\"},\"step\":{\"type\":\"string\"}},\"required\":[\"machine\",\"repository\",\"command\"],\"type\":\"object\"}",
+    "input_digest": "sha256:afa51e2ed306ab6005eea9d5e4596732b50616e98e4d8c2e41161a3a43feeb68",
+    "name": "workspace.edit.v1",
+    "output": "{\"properties\":{\"generation\":{\"type\":\"integer\"},\"touched\":{\"type\":\"array\"},\"workspace\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:a4c6778ed38a2cf5e8d40cfb070de69469d7947c25c608764468367d43a329d5"
+  },
+  {
+    "class": "non_replayable",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"code\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"language\":{\"enum\":[\"js\",\"python\"],\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"max_output_bytes\":{\"type\":\"integer\"},\"repositories\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"repository\":{\"type\":\"string\"},\"root\":{\"type\":\"string\"},\"timeout_seconds\":{\"type\":\"integer\"},\"write\":{\"type\":\"boolean\"}},\"required\":[\"machine\",\"code\"],\"type\":\"object\"}",
+    "input_digest": "sha256:f60e62bda8d3bcdba1722319549dd5b7a9ab1b8a4b9e395256e8d9be2c00e07b",
+    "name": "workspace.eval.v1",
+    "output": "{\"properties\":{\"after_digests\":{\"type\":\"array\"},\"duration_ms\":{\"type\":\"integer\"},\"error\":{\"type\":[\"string\",\"null\"]},\"machine\":{\"type\":\"string\"},\"ok\":{\"type\":\"boolean\"},\"result\":true,\"rolled_back\":{\"type\":\"boolean\"},\"root\":{\"type\":\"string\"},\"stderr\":{\"type\":\"string\"},\"stdout\":{\"type\":\"string\"},\"touched\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:65e84605c1e9b2f0ebd6aa3e9aaff2f54c0c95cd3da93c498e83767b4d5d4137"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"depth\":{\"type\":\"integer\"},\"include_hidden\":{\"type\":\"boolean\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"max_entries\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"root\":{\"type\":\"string\"},\"skip\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}},\"required\":[\"machine\"],\"type\":\"object\"}",
+    "input_digest": "sha256:127c9378c27f7e40108d0c5f83b20306f749152f8a9ee56a734a97b35ebc88ba",
+    "name": "workspace.list.v1",
+    "output": "{\"properties\":{\"entries\":{\"type\":\"array\"},\"error\":{\"type\":\"object\"},\"machine\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"root\":{\"type\":\"string\"},\"skipped\":{\"type\":\"array\"},\"truncated\":{\"type\":\"boolean\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:c03de3fb6c255fa501801bcc0eb1c8a82fe29a9f7143c786d5d12d33b863954a"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"depth\":{\"type\":\"integer\"},\"exclude_tests\":{\"type\":\"boolean\"},\"exported_only\":{\"type\":\"boolean\"},\"include_imports\":{\"type\":\"boolean\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"max_files\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"},\"paths\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"repository\":{\"type\":\"string\"},\"root\":{\"type\":\"string\"}},\"required\":[\"machine\"],\"type\":\"object\"}",
+    "input_digest": "sha256:95161279738e0ddaa1cf35e8f022598604811ec25ee78bb10ac2c831b423132d",
+    "name": "workspace.outline.v1",
+    "output": "{\"properties\":{\"file_count\":{\"type\":\"integer\"},\"files\":{\"type\":\"array\"},\"machine\":{\"type\":\"string\"},\"root\":{\"type\":\"string\"},\"truncated\":{\"type\":\"boolean\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:d7158094cd684c9500c8489fac335d506fb4a7670d010d7da7b9029b17c5df52"
+  },
+  {
+    "class": "non_replayable",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"best_effort\":{\"type\":\"boolean\"},\"edits\":{\"items\":{\"additionalProperties\":false,\"properties\":{\"content\":{\"type\":\"string\"},\"content_base64\":{\"type\":\"string\"},\"create_parents\":{\"type\":\"boolean\"},\"end_line\":{\"type\":\"integer\"},\"expected_first_line\":{\"type\":\"string\"},\"expected_last_line\":{\"type\":\"string\"},\"expected_matches\":{\"type\":\"integer\"},\"expected_sha256\":{\"type\":\"string\"},\"op\":{\"enum\":[\"replace_exact\",\"replace_range\",\"write_file\",\"delete_file\"],\"type\":\"string\"},\"overwrite\":{\"type\":\"boolean\"},\"path\":{\"type\":\"string\"},\"replace_all\":{\"type\":\"boolean\"},\"replacement\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"target\":{\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"array\"},\"fsync\":{\"type\":\"boolean\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"refresh_digests_after_verify\":{\"type\":\"boolean\"},\"repositories\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"repository\":{\"type\":\"string\"},\"revert_on_verify_failure\":{\"type\":\"boolean\"},\"root\":{\"type\":\"string\"},\"step\":{\"type\":\"string\"},\"verify\":{\"items\":{\"additionalProperties\":false,\"properties\":{\"command\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"directory\":{\"type\":\"string\"},\"env\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"timeout_seconds\":{\"type\":\"integer\"}},\"required\":[\"command\"],\"type\":\"object\"},\"type\":\"array\"}},\"required\":[\"machine\",\"edits\"],\"type\":\"object\"}",
+    "input_digest": "sha256:0faccb2fa8c26705c6b8faa68f9b9e1f3cb59fbb316fe99143ff13fc04a0e56e",
+    "name": "workspace.patch.v1",
+    "output": "{\"properties\":{\"after_digests\":{\"type\":\"array\"},\"applied\":{\"type\":\"boolean\"},\"error\":{\"type\":\"object\"},\"failed_edits\":{\"type\":\"array\"},\"generation\":{\"type\":\"integer\"},\"machine\":{\"type\":\"string\"},\"operation\":{\"type\":\"string\"},\"reverted\":{\"type\":\"boolean\"},\"root\":{\"type\":\"string\"},\"step\":{\"type\":\"string\"},\"touched\":{\"type\":\"array\"},\"verify\":{\"type\":\"object\"},\"workspace\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b481fa40b9be518ddc81a25d1a1cdd0f5c7d0cbf9f7f038ddd3b86443f9f3ee0"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"include_line_numbers\":{\"type\":\"boolean\"},\"instance\":{\"type\":\"string\"},\"items\":{\"items\":{\"additionalProperties\":false,\"properties\":{\"byte_offset\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"},\"max_bytes\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"array\"},\"machine\":{\"type\":\"string\"},\"max_total_bytes\":{\"type\":\"integer\"},\"repository\":{\"type\":\"string\"},\"root\":{\"type\":\"string\"}},\"required\":[\"machine\",\"items\"],\"type\":\"object\"}",
+    "input_digest": "sha256:13733d72aa250d2dc43b771198eddc26361c5c83f57354998d497b4842be9c1a",
+    "name": "workspace.read.v1",
+    "output": "{\"properties\":{\"items\":{\"type\":\"array\"},\"machine\":{\"type\":\"string\"},\"root\":{\"type\":\"string\"},\"total_bytes\":{\"type\":\"integer\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:68b6d4b0df8a39aaf69e35775228195fd051b669600d742d8ac01a9c5f2c462d"
+  },
+  {
+    "class": "non_replayable",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"operation\":{\"type\":\"string\"},\"repositories\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"repository\":{\"type\":\"string\"},\"root\":{\"type\":\"string\"}},\"required\":[\"machine\",\"operation\"],\"type\":\"object\"}",
+    "input_digest": "sha256:a6c2da5ed4243cefc202c00ae7d30f3356cc09c0aa0c6d01301ed1a01cf9f1dd",
+    "name": "workspace.revert.v1",
+    "output": "{\"properties\":{\"generation\":{\"type\":\"integer\"},\"touched\":{\"type\":\"array\"},\"workspace\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:a4c6778ed38a2cf5e8d40cfb070de69469d7947c25c608764468367d43a329d5"
+  },
+  {
+    "class": "non_replayable",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"command\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"context_lines\":{\"type\":\"integer\"},\"env\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"exclusive_write\":{\"type\":\"boolean\"},\"grep\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"max_output_bytes\":{\"type\":\"integer\"},\"omit_stderr_on_success\":{\"type\":\"boolean\"},\"parallel\":{\"type\":\"boolean\"},\"repositories\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"repository\":{\"type\":\"string\"},\"root\":{\"type\":\"string\"},\"stderr_tail_lines\":{\"type\":\"integer\"},\"stdout_tail_lines\":{\"type\":\"integer\"},\"steps\":{\"items\":{\"additionalProperties\":false,\"properties\":{\"command\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"directory\":{\"type\":\"string\"},\"env\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"timeout_seconds\":{\"type\":\"integer\"}},\"required\":[\"command\"],\"type\":\"object\"},\"type\":\"array\"},\"stop_on_error\":{\"type\":\"boolean\"},\"strip_ansi\":{\"type\":\"boolean\"},\"tail_lines\":{\"type\":\"integer\"},\"timeout_seconds\":{\"type\":\"integer\"}},\"required\":[\"machine\"],\"type\":\"object\"}",
+    "input_digest": "sha256:88edacdeafe2bc0b39fbe1b9b58302bd815fcfe50b87f421d314e442f008bd60",
+    "name": "workspace.run.v1",
+    "output": "{\"properties\":{\"duration_ms\":{\"type\":\"integer\"},\"exit_code\":{\"type\":\"integer\"},\"machine\":{\"type\":\"string\"},\"ok\":{\"type\":\"boolean\"},\"root\":{\"type\":\"string\"},\"steps\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:2765a22ae0213b33ad94767593d40a847e4d5aa20b293a47cfc3d3c34188b4b2"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"case_sensitive\":{\"type\":\"boolean\"},\"context_lines\":{\"type\":\"integer\"},\"globs\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"instance\":{\"type\":\"string\"},\"literal\":{\"type\":\"boolean\"},\"machine\":{\"type\":\"string\"},\"max_bytes\":{\"type\":\"integer\"},\"max_matches\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"root\":{\"type\":\"string\"}},\"required\":[\"machine\",\"pattern\"],\"type\":\"object\"}",
+    "input_digest": "sha256:b5fd8fd2635d3378b4be59a9ac779a9c0923ba8bf80a86f37b38e958fdff4ead",
+    "name": "workspace.search.v1",
+    "output": "{\"properties\":{\"engine\":{\"type\":\"string\"},\"error\":{\"type\":\"object\"},\"files_searched\":{\"type\":\"integer\"},\"machine\":{\"type\":\"string\"},\"match_count\":{\"type\":\"integer\"},\"matches\":{\"type\":\"array\"},\"root\":{\"type\":\"string\"},\"truncated\":{\"type\":\"boolean\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:bbe4f534cdc50bfab38c5a8ba5f4c5cc03c2e71a8084e6ab3779fef3749f75e7"
+  }
+]

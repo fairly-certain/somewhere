@@ -1,0 +1,16 @@
+{
+  "contract_version": 9,
+  "error": {
+    "code": "when-busy-rejected",
+    "hint": "Wait for it to settle and start another Operation, or cancel it.",
+    "message": "machine.start.v1 declares when_busy: reject, so op_01M6GZ0NM81S1D9JQ8GS4GHR68 refuses a steer.",
+    "reason": "SW_WHEN_BUSY_REJECTED",
+    "when_busy": {
+      "capability": "machine.start.v1",
+      "declared": "reject",
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+      "refused": "steer"
+    }
+  }
+}
+

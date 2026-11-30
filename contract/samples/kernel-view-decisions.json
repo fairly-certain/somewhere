@@ -1,0 +1,57 @@
+{
+  "budget": {
+    "bytes": 8192,
+    "rows": 100
+  },
+  "contract_version": 9,
+  "contradictions": [],
+  "coverage": [
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "dmn_00000000000000000000000001",
+      "status": "checked"
+    }
+  ],
+  "cursor": "dmn_00000000000000000000000001:1:31",
+  "fold": "sha256:898a71aaa41c55f3ddd71f244389eeeebc6ea5611706fb6b4a103b6fcb443900",
+  "omissions": {
+    "rows": 0
+  },
+  "rows": [
+    {
+      "action": "vpn.connect.v1",
+      "answer_key": "attempt-1",
+      "asked_at": "2026-11-03T15:04:05Z",
+      "asked_by": {
+        "principal": "example@mac"
+      },
+      "deadline": "2026-11-03T15:09:05Z",
+      "interaction": {
+        "account": "vpn",
+        "attempt": "attempt-1",
+        "consumer": "sw-vpnd",
+        "kind": "code_entry",
+        "place": "app",
+        "purpose": "The work VPN asked for a fresh code to connect this computer to the company network.",
+        "request": "a1b2c3",
+        "secret_path": "stdin_once",
+        "subject": "work-vpn"
+      },
+      "on_expiry": "fail",
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+      "replies": [],
+      "save_pattern": null,
+      "subject": "work-vpn",
+      "summary": "The work VPN asked for a fresh code to connect this computer to the company network.",
+      "tree_root": "op_01M6GZ0NM81S1D9JQ8GS4GHR68"
+    }
+  ],
+  "scope": {
+    "includes_delegations": true,
+    "principal": "example@mac"
+  },
+  "view": "decisions"
+}

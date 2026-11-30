@@ -1,0 +1,12 @@
+{
+  "manifest": {
+    "requires": {
+      "destinations": ["api.github.com"],
+      "vpn": true
+    },
+    "workspace": {
+      "name": "vpn-bool-demo"
+    }
+  },
+  "trust_digest": "sha256:021700c8d58251e28f66d359c1d34f5f55b0d907e8269cced0e3c068161e790a"
+}

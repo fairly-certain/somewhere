@@ -1,0 +1,19 @@
+[Unit]
+Description=Somewhere guest control over host vsock
+After=local-fs.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/libexec/sw-guestd
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+# Like an SSH listener, preserve detached sessions on an agent restart.
+# The agent cancels its own foreground process groups during normal shutdown.
+KillMode=process
+# Guest commands retain the user's existing sudo and filesystem behaviour.
+# Do not apply host-service sandbox restrictions to these guest processes.
+
+[Install]
+WantedBy=multi-user.target

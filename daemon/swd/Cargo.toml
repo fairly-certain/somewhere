@@ -1,0 +1,120 @@
+[package]
+name = "swd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The composition root: the runtime, the socket and its activation, the tailnet listener under --tailnet, configuration, the process runner, the log, the build stamp and the daemon's lifetime; forged-harness adds the fake kind, a manual clock, a control socket and a fake tailnet."
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "swd"
+path = "src/main.rs"
+
+[[bin]]
+name = "swd-harness"
+path = "src/bin/swd-harness.rs"
+required-features = ["harness"]
+
+# A provider bundle's process for the daemon-wiring rows, which install it beside
+# forged-harness's configuration (F195): its kind keeps each machine as a file. It is test code,
+# so its source is under tests/.
+[[bin]]
+name = "sw-kind-filed"
+path = "tests/kind/filed.rs"
+required-features = ["harness"]
+
+[features]
+# forged-harness: the fake kind with its fault points, a manual clock and the private
+# control socket. No dist build enables it, and rule 7 keeps faults out of forged's
+# default graph.
+harness = ["dep:sw-provider-fake", "sw-provider-fake/faults", "sw-kernel/faults"]
+
+[dependencies]
+# The provider bundles' sessions and the daemon's own paths no deps.http request reaches (K2).
+sw-bundle = { path = "../../daemon/bundle" }
+# Brokered access (track D's D2): the pipe's protocol to forge-broker, and the access family.
+sw-broker = { path = "../../daemon/broker" }
+sw-claims = { path = "../../core/claims" }
+sw-family-access = { path = "../../families/access" }
+sw-family-claims = { path = "../../families/claims" }
+axum = { workspace = true, features = ["http1", "json", "tokio"] }
+base64.workspace = true
+sw-compute = { path = "../../core/compute" }
+sw-conditions = { path = "../../core/conditions" }
+sw-config = { path = "../../core/config" }
+sw-contract = { path = "../../core/contract" }
+sw-core = { path = "../../core/driver" }
+sw-digest = { path = "../../core/digest" }
+sw-extensions = { path = "../../daemon/extensions" }
+sw-family-accounts = { path = "../../families/accounts" }
+sw-family-compute = { path = "../../families/compute" }
+sw-family-machines = { path = "../../families/machines" }
+sw-family-network = { path = "../../families/network" }
+# Pools of warm machines a delegated agent run borrows (track D's D3), from pools.yaml.
+sw-family-pools = { path = "../../families/pools" }
+sw-family-vpn = { path = "../../families/vpn" }
+sw-family-work = { path = "../../families/work" }
+sw-family-workspace = { path = "../../families/workspace" }
+sw-federation = { path = "../../daemon/federation" }
+sw-kernel = { path = "../../core/kernel" }
+sw-names = { path = "../../core/names" }
+sw-provider-fake = { path = "../../testing/provider-fake", optional = true }
+sw-provider-apple = { path = "../../providers/compute/apple" }
+sw-provider-firecracker = { path = "../../providers/compute/firecracker" }
+sw-store = { path = "../../core/store" }
+sw-verb = { path = "../../core/verb" }
+sw-transport = { path = "../../daemon/transport" }
+# The HTTP client for Unix sockets that providers receive through Deps; futures-util streams
+# an uploaded file as a request body.
+futures-util.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+jiff.workspace = true
+lexopt.workspace = true
+# Socket activation's descriptors and launchd call, and killing a process group.
+libc.workspace = true
+reqwest.workspace = true
+rustix = { workspace = true, features = ["system"] }
+serde.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[[test]]
+# The daemon-wiring rows on the real binaries (phase 7, item G): Cargo builds forged and
+# forged-harness for them and names both in CARGO_BIN_EXE_*.
+name = "harness"
+path = "tests/harness/main.rs"
+required-features = ["harness"]
+
+[dev-dependencies]
+# The home, flags and client of the wiring rows (testing/harness).
+sw-harness = { path = "../../testing/harness" }
+# The Docker kind's bundle the registry tests install records its executable's SHA-256 (K2).
+sha2.workspace = true
+ssh-key.workspace = true
+# The web proxy's timeout tests run on tokio's paused clock.
+tokio = { workspace = true, features = ["test-util"] }
+
+# The workspace's lints with unsafe code denied rather than forbidden: socket activation
+# (activation.rs), the process runner's group kill (process.rs), the free space statvfs
+# reads (space.rs) and glibc's malloc_trim (memory.rs) allow it module by module, each block with its SAFETY comment. boundary.toml
+# records the override.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+print_stdout = "deny"
+undocumented_unsafe_blocks = "deny"

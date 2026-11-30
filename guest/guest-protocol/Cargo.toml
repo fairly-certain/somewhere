@@ -1,0 +1,18 @@
+[package]
+name = "sw-guest-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Shared guest control protocol: v1 framing, request/window JSON codecs and Unix runtime stream client, and v2 multiplexed workspace calls with their typed codecs and client, used by sw-guestd and forge-provider-firecracker without shelling out to Go."
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The v2 decoders' fuzz target as a plain function, for the cargo-fuzz crate in fuzz/. Its seeds
+# replay in this crate's tests without the feature.
+fuzz = []
+
+[dependencies]
+
+[lints]
+workspace = true

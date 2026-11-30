@@ -1,0 +1,66 @@
+[
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "accounts.observe.v1",
+    "output": "{\"properties\":{\"source\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:3bfc53e367d9d0d56ffd131b9da4fdc18b31e58a853c100a7dcb3dd3b61e7f12"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"account\":{\"type\":\"string\"},\"secret\":{\"type\":\"string\"},\"values\":{\"type\":\"object\"}},\"required\":[\"account\"],\"type\":\"object\"}",
+    "input_digest": "sha256:feff6605149b9f299f29c1c059276ef86c638ac51b490ebce6f904335af8424f",
+    "name": "accounts.set.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "aws.login.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "aws.session.observe.v1",
+    "output": "{\"properties\":{\"source\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:3bfc53e367d9d0d56ffd131b9da4fdc18b31e58a853c100a7dcb3dd3b61e7f12"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"all\":{\"type\":\"boolean\"},\"dry_run\":{\"type\":\"boolean\"},\"machine\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "input_digest": "sha256:7bffd817bb474a60fa98ef72e43887b141a7b79c5de709f6359f4b957ed0e8f3",
+    "name": "aws.sync.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "gcloud.login.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "secrets.check.v1",
+    "output": "{\"properties\":{\"exists\":{\"type\":\"boolean\"},\"missing_recommended\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"mode\":{\"type\":\"string\"},\"names\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"path\":{\"type\":\"string\"},\"secure_permissions\":{\"type\":\"boolean\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:84ce935bc8c6975da90ef86350a679f66fec0f9bf2effc391b4e678cfc7f51cd"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "secrets.sync.v1",
+    "output": "{\"properties\":{\"exists\":{\"type\":\"boolean\"},\"missing_recommended\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"mode\":{\"type\":\"string\"},\"names\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"path\":{\"type\":\"string\"},\"secure_permissions\":{\"type\":\"boolean\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:84ce935bc8c6975da90ef86350a679f66fec0f9bf2effc391b4e678cfc7f51cd"
+  }
+]

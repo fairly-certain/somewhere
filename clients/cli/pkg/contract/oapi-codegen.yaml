@@ -1,0 +1,11 @@
+# Generates Go types from contract/openapi.yaml. Run make contract to regenerate.
+package: contract
+output: contract.gen.go
+generate:
+  models: true
+compatibility:
+  always-prefix-enum-values: true
+output-options:
+  skip-prune: true
+  name-normalizer: ToCamelCaseWithInitialisms
+  additional-initialisms: [VPN]

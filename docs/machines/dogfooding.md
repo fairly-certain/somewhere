@@ -1,0 +1,117 @@
+# Dogfooding Somewhere on remote sandboxes
+
+Somewhere can develop, compile, lint, and stress-test itself inside isolated local or remote sandboxes (`boat`, `exe`, `daytona`, `e2b`, `modal`, `vercel`, or local `firecracker`), keeping your host quiet while continuously exercising Somewhere's own lifecycle verbs (`machine.*`, `pool.*`, `placement.*`, `env.*`).
+
+## 1. Provision a dev sandbox with `@somewhere/alchemy`
+
+[blueprints/somewhere-dev.env.ts](../../blueprints/somewhere-dev.env.ts) is a provider-agnostic blueprint that installs the repository's pinned Rust (`1.100.0` + `x86_64-unknown-linux-musl`, `cargo-nextest`, `cargo-deny`, `sccache`), Go (`1.26.11`, `golangci-lint`), Bun, `ast-grep`, and `typos` into any provider:
+
+```bash
+# Preview the plan on boat.dev or exe.dev
+SOMEWHERE_PROVIDER=boat sw env diff blueprints/somewhere-dev.env.ts
+
+# Provision a persistent warm dev sandbox on exe.dev ($0/h paused) or boat.dev
+SOMEWHERE_PROVIDER=exe  SOMEWHERE_MACHINE=sw-dev-1 sw env up blueprints/somewhere-dev.env.ts
+SOMEWHERE_PROVIDER=boat SOMEWHERE_MACHINE=sw-dev-1 sw env up blueprints/somewhere-dev.env.ts
+```
+
+To boot new sandboxes in seconds with warm caches, checkpoint a provisioned sandbox into a golden snapshot (for example `sw-dev`) and bind a named instance profile in `~/.config/somewhere/config.toml` (such as `boat-dev` with `from = "sw-dev"`).
+
+## 2. Optional: back it with a warm `sw pool`
+
+Configure a `sw-dev` pool in `pools.yaml` beside `~/.config/somewhere/config.toml`, then fill it once:
+
+```bash
+sw pool fill sw-dev
+sw pool list
+```
+
+Borrowed members are automatically revoked and reverted to their clean checkpoint on `sw pool return`.
+
+## 3. Fan out builds, checks, and 200x stress runs in parallel
+
+[tools/scripts/remote-fanout.sh](../../tools/scripts/remote-fanout.sh) archives the current `HEAD` plus any working-tree diff once, copies it to N sandboxes in parallel (`sw machine cp`), runs each shard via `sw exec`, prints a summary table, and tears down or returns every sandbox on exit (including `SIGINT`/`SIGTERM`):
+
+```bash
+# Run custom commands in parallel across 3 ephemeral boat.dev sandboxes
+tools/scripts/remote-fanout.sh --provider boat-dev -- \
+  'make rust' \
+  'make vet lint test' \
+  'make shell-syntax shellcheck doc-links spellcheck'
+
+# Built-in sharded presets (smoke | targeted)
+tools/scripts/remote-fanout.sh --provider boat-dev --preset targeted
+
+# 200x flake-stress run fanned out across 10 sandboxes (20 iterations each)
+tools/scripts/remote-fanout.sh --pool sw-dev --preset stress \
+  --runs 200 --shards 10 \
+  --cmd 'cargo nextest run -p sw-kernel my_new_test'
+
+# Inspect the plan without creating any machines
+tools/scripts/remote-fanout.sh --dry-run --provider boat --preset targeted
+```
+
+Always confirm zero leaked cloud sandboxes with `sw provider list` after any manual run with `--keep`.
+
+## 4. Make shortcuts and multi-provider matrix
+
+Use the Make targets in `tools/mk/loop.mk` for common remote dogfooding runs:
+
+```bash
+# 200x flake-stress run across 10 boat-dev sandboxes (20 iterations each)
+make remote-stress PROVIDER=boat-dev CMD='cargo nextest run -p sw-kernel my_test'
+
+# Sharded targeted checks across 4 boat-dev sandboxes
+make remote-targeted PROVIDER=boat-dev
+
+# Parallel generic benchmark (or conformance) across all healthy remote providers
+make provider-matrix
+make provider-matrix MODE=conform PROVIDERS=boat,daytona,e2b
+```
+
+## 5. Persistent per-worktree delta-sync sandboxes (`remote-dev.sh` / `sw dev`)
+
+For iterative authoring loops (edit locally, compile/test remotely with a warm `target/`), bind the current Git worktree to a persistent sandbox with `sw dev` or [tools/scripts/remote-dev.sh](../../tools/scripts/remote-dev.sh):
+
+```bash
+# Bind this worktree to a persistent warm-snapshot sandbox (boat-dev or exe-dev)
+make remote-dev-up PROVIDER=boat-dev
+# or: sw dev up --provider boat-dev
+
+# Delta-sync only changed files and run checks against the warm remote target/
+make remote-dev-run CMD='cargo nextest run -p sw-kernel'
+
+# Inspect or tear down when done
+make remote-dev-status
+make remote-dev-down
+```
+
+### Pull a verified branch back from a remote workspace (`sw dev pull-branch`)
+
+When an agent authors, tests, and commits directly inside a remote sandbox without a local worktree, pull its branch back into the local repository with SHA-256 verification and cryptographic tree checks—and optionally prepare a bound lane worktree ready for `make land`:
+
+```bash
+# Pull the sandbox's lane branch and prepare .claude/worktrees/core-w1-context-id bound to the sandbox
+sw dev pull-branch --target boat-dev/agent-1 --branch lane/core/w1-context-id --prepare-worktree
+
+# Land through the normal merge queue (runs smoke on the already-warm sandbox), then tear down both
+make land BRANCH=lane/core/w1-context-id
+make worktree-remove NAME=core-w1-context-id
+```
+
+`sw dev pull-branch` supports both shared-history sandboxes (`git bundle` + `git bundle verify`) and Somewhere-seeded `fullSync`/`deltaSync`/warm-snapshot sandboxes (`git format-patch` replayed onto the verified tree-matching local base commit with cryptographic tip-tree verification). `--prepare-worktree` delegates to `tools/internal/worktree` (enforcing the 150 GiB disk floor, lane naming, and lane metadata), reconciles guest `.git/sw-remote-base` and local `sw-remote-dev.env` to the shared base commit so `make land` sees the exact `main..HEAD` diff while preserving sibling guest branches, and refuses to overwrite a branch checked out outside its managed worktree path.
+
+Pass `--allow-dirty` to pull committed history when the remote sandbox has uncommitted edits (cannot be combined with `--prepare-worktree`), `--force` together with `--branch <branch>` for non-fast-forward updates on a non-`main` branch, or `--dry-run` to preview without contacting the sandbox.
+
+## 6. Multi-provider strategy, snapshot hygiene, and progressive host updates
+
+- **Provider selection:** prefer `boat-dev` for heavy Rust/Go compiles (~85ms `exec`, warm `mold`/Cargo/Go caches) and `exe` (`$0.000/h`) for long-lived or idle dev sandboxes.
+- **Warm snapshot-relative sync & concurrency:** boot from warm snapshot-backed profiles (`boat-dev` or `exe-dev`) so `sw dev up` ships only a small delta instead of a full repository archive. Avoid launching more than 2 concurrent full-repo `sw dev up` archive uploads against the same provider bundle simultaneously.
+- **Housekeeping & snapshot refresh:**
+  - Run `sw dev gc` to reap orphaned dev sandboxes whose local worktrees were removed or abandoned, and verify `0` leaked temporary cloud sandboxes via `sw provider list --refresh`.
+  - Run `sw dev snapshot refresh` periodically (or after major Rust/Go toolchain or dependency bumps) to refresh the warm golden snapshots backing `boat-dev` and `exe-dev`.
+- **Progressively updating host `somewhere`/`sw`/`swd`:** when dogfooding newly landed daemon or CLI fixes on your host, rebuild and install with the fast non-LTO `gates` profile rather than a full LTO `dist` build:
+
+```bash
+make dev-install DEV_PROFILE=gates
+```

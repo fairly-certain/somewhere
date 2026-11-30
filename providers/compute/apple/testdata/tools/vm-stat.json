@@ -1,0 +1,9 @@
+{
+  "recorded": "2026-11-07 on the Mac, container 1.4.1, macOS 27.0.1",
+  "argv": [
+    "/usr/bin/vm_stat"
+  ],
+  "status": 0,
+  "stdout": "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                                    20253.\nPages active:                                 407677.\nPages inactive:                               399295.\nPages speculative:                             16616.\nPages throttled:                                   0.\nPages wired down:                             221601.\nPages purgeable:                                1976.\n\"Translation faults\":                     7257191410.\nPages copy-on-write:                       403227868.\nPages zero filled:                        2386252155.\nPages reactivated:                        1762111938.\nPages purged:                              141922100.\nFile-backed pages:                            226806.\nAnonymous pages:                              596782.\nPages stored in compressor:                   155019.\nPages occupied by compressor:                  62015.\nDecompressions:                           2057318710.\nCompressions:                             2234251713.\nPageins:                                   833247844.\nPageouts:                                     548621.\nSwapins:                                   164050996.\nSwapouts:                                  172566511.",
+  "stderr": ""
+}

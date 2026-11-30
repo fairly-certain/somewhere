@@ -1,0 +1,242 @@
+# The Go build, test, vet, lint, fuzz, vulncheck and cross-compile targets, and install.
+# Included by root Makefile; recipes run at the repository root.
+
+.PHONY: fmt tidy-check fuzz test test-race test-installer test-host-role vet lint vulncheck build build-machined build-all build-cross swd-dist guestd-dist vpn-build vpn-helper openvpn quick cli-smoke install install-local dev-install go-test-times
+
+fmt:
+	@for mod in $(GO_MODULES); do \
+		out="$$($(GOFMT) -l "$$mod")"; \
+		if [ -n "$$out" ]; then printf '%s\n' "$$out"; exit 1; fi; \
+	done
+
+tidy-check:
+	@for mod in $(GO_MODULES); do \
+		$(GO) -C "$$mod" mod tidy -diff || exit 1; \
+	done
+
+test:
+	@for mod in $(GO_MODULES); do \
+		$(GO) -C "$$mod" test ./... || exit 1; \
+	done
+
+# go-test-times: the table of each package's test time without the race detector, which
+# smoke's importer budget reads (tools/internal/checktier/gotimes.json, ImporterBudgetSeconds).
+LOADAVG = $$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | xargs)
+go-test-times:
+	@mkdir -p tools/bin && $(GO) -C tools build -o "$(CURDIR)/tools/bin/sw-checks" ./cmd/sw-checks || exit $$?; \
+	start="$(LOADAVG)"; status=0; \
+	: >tools/bin/go-test-times.jsonl; \
+	for mod in $(GO_MODULES); do \
+		$(GO) -C "$$mod" test -count=1 -json ./... >>tools/bin/go-test-times.jsonl || status=$$?; \
+	done; \
+	slow="$$(tools/bin/sw-checks go-test-times --slow 5 <tools/bin/go-test-times.jsonl)" || exit $$?; \
+	: >tools/bin/go-test-times-again.jsonl; \
+	if [ -n "$$slow" ]; then \
+		echo "go-test-times: again: $$slow"; \
+		for mod in $(GO_MODULES); do \
+			mod_pkgs=""; \
+			for p in $$slow; do \
+				case "$$p" in \
+					$$mod/*) mod_pkgs="$$mod_pkgs ./$${p#$$mod/}" ;; \
+				esac; \
+			done; \
+			if [ -n "$$mod_pkgs" ]; then \
+				$(GO) -C "$$mod" test -count=1 -json $$mod_pkgs >>tools/bin/go-test-times-again.jsonl || status=$$?; \
+			fi; \
+		done; \
+	fi; \
+	tools/bin/sw-checks go-test-times --commit "$$(git rev-parse --short HEAD)" --load "start $$start, end $(LOADAVG)" \
+		--out tools/internal/checktier/gotimes.json tools/bin/go-test-times.jsonl tools/bin/go-test-times-again.jsonl || exit $$?; \
+	if [ $$status -ne 0 ]; then echo "go-test-times: go test failed; the table is written, see tools/bin/go-test-times*.jsonl" >&2; exit $$status; fi
+
+# Go's default of 10 minutes leaves no margin: under -race on a busy host internal/machined
+# took 686 s on its own. The same 20 minutes as CI's race step (F176, F180).
+test-race:
+	@for mod in $(GO_MODULES); do \
+		$(GO) -C "$$mod" test -race -timeout 20m ./... || exit 1; \
+	done
+
+test-installer:
+	python3 tools/scripts/agent_tools_test.py
+	python3 tools/scripts/kernel_features_test.py
+	python3 tools/scripts/eval_opencode_hook_test.py
+	python3 tools/scripts/eval_vibe_hook_test.py
+	./tools/scripts/install_test.sh
+	./tools/scripts/git-hooks/pre-commit_test.sh
+	./tools/scripts/git-hooks/pre-push_test.sh
+	./tools/scripts/lib/portable_test.sh
+	./tools/scripts/lib/remote-auto_test.sh
+	./tools/scripts/ast-grep_test.sh
+	./tools/scripts/rust-test_test.sh
+	./tools/scripts/runtime-d-install_test.sh
+	$(MAKE) test-host-role
+
+test-host-role:
+	GO='$(GO)' ./tools/scripts/role-marker-test.sh
+
+# Fuzz every Fuzz* target for FUZZTIME each; FUZZ narrows by name regex.
+fuzz:
+	FUZZTIME=$(or $(FUZZTIME),10s) FUZZ='$(or $(FUZZ),^Fuzz)' ./tools/scripts/fuzz.sh
+
+vet:
+	@for mod in $(GO_MODULES); do \
+		$(GO) -C "$$mod" vet ./... || exit 1; \
+	done
+
+lint:
+	@for mod in $(GO_MODULES); do \
+		$(GO) -C "$$mod" run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run --config "$(CURDIR)/.golangci.yml" ./... || exit 1; \
+	done
+
+vulncheck:
+	@for mod in $(GO_MODULES); do \
+		$(GO) -C "$$mod" run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./... || exit 1; \
+	done
+
+build:
+	mkdir -p "$(dir $(BINARY))" "$(dir $(SHIM_BINARY))"
+	$(GO) -C clients/cli build -trimpath -ldflags '$(LDFLAGS)' -o "$(abspath $(BINARY))" ./cmd/somewhere
+	$(GO) -C clients/cli build -trimpath -ldflags '$(LDFLAGS)' -o "$(abspath $(SHIM_BINARY))" ./cmd/sw
+
+build-machined:
+	mkdir -p "$(dir $(MACHINED_BINARY))"
+	$(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(abspath $(MACHINED_BINARY))" ./cmd/sw-machined
+
+# SOMEWHERE_CODESIGN_IDENTITY (a codesigning identity from `security find-identity -v -p codesigning`)
+# signs the macOS build with a stable identity, so macOS keeps its Local Network
+# permission across updates; unset, the build stays ad-hoc signed.
+build-all: build-cross
+	$(MAKE) swd-dist
+	@if [ "$$($(GO) env GOOS)" = linux ]; then $(MAKE) guestd-dist; fi
+
+build-cross:
+	mkdir -p dist/darwin-arm64 dist/linux-arm64 dist/linux-amd64
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) -C clients/cli build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/darwin-arm64/somewhere" ./cmd/somewhere
+	@if [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.somewhere dist/darwin-arm64/somewhere && codesign --verify --strict dist/darwin-arm64/somewhere; fi
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) -C clients/cli build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/darwin-arm64/sw" ./cmd/sw
+	@if [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.sw dist/darwin-arm64/sw && codesign --verify --strict dist/darwin-arm64/sw; fi
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) -C clients/cli build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-arm64/somewhere" ./cmd/somewhere
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) -C clients/cli build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-arm64/sw" ./cmd/sw
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C clients/cli build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-amd64/somewhere" ./cmd/somewhere
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C clients/cli build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-amd64/sw" ./cmd/sw
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/darwin-arm64/sw-machined" ./cmd/sw-machined
+	@if [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.sw-machined dist/darwin-arm64/sw-machined && codesign --verify --strict dist/darwin-arm64/sw-machined; fi
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/darwin-arm64/sw-vpnd" ./cmd/sw-vpnd
+	@if [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.sw-vpnd dist/darwin-arm64/sw-vpnd && codesign --verify --strict dist/darwin-arm64/sw-vpnd; fi
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/darwin-arm64/sw-vpn-helper" ./cmd/sw-vpn-helper
+	@if [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.sw-vpn-helper dist/darwin-arm64/sw-vpn-helper && codesign --verify --strict dist/darwin-arm64/sw-vpn-helper; fi
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-arm64/sw-vpnd" ./cmd/sw-vpnd
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-amd64/sw-vpnd" ./cmd/sw-vpnd
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-arm64/sw-machined" ./cmd/sw-machined
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-amd64/sw-machined" ./cmd/sw-machined
+
+HOST_PLATFORM = $$($(GO) env GOOS)-$$($(GO) env GOARCH)
+swd-dist:
+	SOMEWHERE_VERSION="$(DAEMON_VERSION)" SOMEWHERE_COMMIT="$$(git rev-parse --short HEAD)" \
+		SOMEWHERE_BUILD_DATE="$$(git show -s --format=%cI HEAD)" \
+		RUSTC_WRAPPER= cargo build -p swd --locked --profile dist --config .cargo/dist.toml --bin swd
+	RUSTC_WRAPPER= cargo build -p sw-broker --locked --profile dist --config .cargo/dist.toml --bin sw-broker
+	RUSTC_WRAPPER= cargo build -p sw-conform --locked --profile dist --config .cargo/dist.toml --bin sw-conform
+	mkdir -p dist/$(HOST_PLATFORM)
+	install -m 0755 target/dist/swd dist/$(HOST_PLATFORM)/swd
+	install -m 0755 target/dist/sw-broker dist/$(HOST_PLATFORM)/sw-broker
+	install -m 0755 target/dist/sw-conform dist/$(HOST_PLATFORM)/sw-conform
+	@if [ "$$($(GO) env GOOS)" = linux ]; then \
+		RUSTC_WRAPPER= cargo build -p sw-provider-docker --locked --profile dist --config .cargo/dist.toml --bin sw-kind-docker && \
+		install -m 0755 target/dist/sw-kind-docker dist/$(HOST_PLATFORM)/sw-kind-docker; \
+	fi
+	@if [ "$$($(GO) env GOOS)" = darwin ] && [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then \
+		for member in swd sw-broker sw-conform; do \
+			codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier "dev.fairlycertain.somewhere.$${member}" "dist/darwin-arm64/$${member}" && \
+			codesign --verify --strict "dist/darwin-arm64/$${member}" || exit 1; \
+		done; \
+	fi
+
+GUESTD_ARCH := $(if $(filter arm64 aarch64,$(shell uname -m)),arm64,amd64)
+GUESTD_TARGET := $(if $(filter arm64 aarch64,$(shell uname -m)),aarch64-unknown-linux-musl,x86_64-unknown-linux-musl)
+guestd-dist:
+	SOMEWHERE_VERSION="$(VERSION)" SOMEWHERE_COMMIT="$(COMMIT)" SOMEWHERE_BUILD_DATE="$(BUILD_DATE)" \
+		RUSTC_WRAPPER= cargo build -p sw-guestd --locked --profile dist --target $(GUESTD_TARGET) --bin sw-guestd
+	mkdir -p dist/linux-$(GUESTD_ARCH)
+	install -m 0755 target/$(GUESTD_TARGET)/dist/sw-guestd dist/linux-$(GUESTD_ARCH)/sw-guestd
+
+# Slice-one gateway build. Release packaging stays with the existing Forge artifacts.
+vpn-build: build
+	mkdir -p runtime/bin
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/runtime/bin/sw-vpnd-linux-amd64" ./cmd/sw-vpnd
+
+# The native gateway's root helper, for this Mac.
+vpn-helper:
+	mkdir -p runtime/bin
+	CGO_ENABLED=0 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/runtime/bin/sw-vpn-helper" ./cmd/sw-vpn-helper
+
+# OpenVPN for the native gateway, with OpenSSL, LZO and LZ4 linked in. Pins live in the script.
+openvpn:
+	./tools/scripts/build-openvpn.sh
+
+# A manual feedback check, not a replacement for pre-push or release gates.
+quick: fmt vet
+	$(GO) -C clients/cli test -timeout=60s -p=2 -parallel=2 ./pkg/config ./pkg/output ./pkg/clierror ./pkg/role
+	$(MAKE) cli-smoke
+
+# The CLI's black-box check: the built binary with a temporary home and configuration.
+cli-smoke: build
+	python3 tools/scripts/smoke_test.py ./$(BINARY)
+	python3 tools/scripts/smoke_test.py ./$(SHIM_BINARY)
+
+install:
+	./tools/scripts/install.sh
+
+# install-local installs this checkout's build as dev-<stamp>-<commit>, with guest
+# companions, through somewhere update --from. A dirty tree is refused so the install
+# name matches the code it contains.
+install-local:
+	@git diff --quiet HEAD -- . || { echo "install-local: commit or stash your changes first" >&2; exit 1; }
+	$(MAKE) build-all
+	./dist/$$($(GO) env GOOS)-$$($(GO) env GOARCH)/somewhere update --from dist
+	@if [ "$$($(GO) env GOOS)" = darwin ]; then \
+		$(MAKE) vpn-helper && dir="$$(dirname "$$(command -v somewhere)")" && \
+		install -m 0755 runtime/bin/sw-vpn-helper "$$dir/sw-vpn-helper" && \
+		install -m 0755 dist/darwin-arm64/sw-vpnd "$$dir/sw-vpnd" && \
+		if [ -x dist/openvpn/openvpn ]; then install -m 0755 dist/openvpn/openvpn "$$dir/sw-openvpn"; fi; \
+	fi
+
+DEV_PROFILE ?= dev
+DEV_TARGET_DIR = $(if $(filter dev,$(DEV_PROFILE)),debug,$(DEV_PROFILE))
+dev-install: build-cross
+ifeq ($(DEV_PROFILE),dist)
+	$(MAKE) swd-dist
+	@if [ "$$($(GO) env GOOS)" = linux ]; then $(MAKE) guestd-dist; fi
+else
+	SOMEWHERE_VERSION="$(DAEMON_VERSION)" SOMEWHERE_COMMIT="$(COMMIT)" \
+		SOMEWHERE_BUILD_DATE="$(BUILD_DATE)" \
+		cargo build -p swd -p sw-broker -p sw-conform --locked --profile $(DEV_PROFILE) --bin swd --bin sw-broker --bin sw-conform
+	mkdir -p dist/$(HOST_PLATFORM)
+	install -m 0755 target/$(DEV_TARGET_DIR)/swd dist/$(HOST_PLATFORM)/swd
+	install -m 0755 target/$(DEV_TARGET_DIR)/sw-broker dist/$(HOST_PLATFORM)/sw-broker
+	install -m 0755 target/$(DEV_TARGET_DIR)/sw-conform dist/$(HOST_PLATFORM)/sw-conform
+	@if [ "$$($(GO) env GOOS)" = linux ]; then \
+		cargo build -p sw-provider-docker --locked --profile $(DEV_PROFILE) --bin sw-kind-docker && \
+		install -m 0755 target/$(DEV_TARGET_DIR)/sw-kind-docker dist/$(HOST_PLATFORM)/sw-kind-docker; \
+	fi
+	@if [ "$$($(GO) env GOOS)" = darwin ] && [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then \
+		for member in swd sw-broker sw-conform; do \
+			codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier "dev.fairlycertain.somewhere.$${member}" "dist/darwin-arm64/$${member}" && \
+			codesign --verify --strict "dist/darwin-arm64/$${member}" || exit 1; \
+		done; \
+	fi
+	@if [ "$$($(GO) env GOOS)" = linux ]; then \
+		(SOMEWHERE_VERSION="$(DAEMON_VERSION)" SOMEWHERE_COMMIT="$(COMMIT)" SOMEWHERE_BUILD_DATE="$(BUILD_DATE)" \
+			cargo build -p sw-guestd --locked --profile $(DEV_PROFILE) --target $(GUESTD_TARGET) --bin sw-guestd) && \
+		install -m 0755 target/$(GUESTD_TARGET)/$(DEV_TARGET_DIR)/sw-guestd dist/linux-$(GUESTD_ARCH)/sw-guestd; \
+	fi
+endif
+	./dist/$(HOST_PLATFORM)/somewhere internal write-release-manifest \
+		--dir dist \
+		--layout dist \
+		--version "$(DAEMON_VERSION)" \
+		--channel local \
+		--commit "$(COMMIT)" \
+		--build-date "$(BUILD_DATE)" \
+		--out dist/release-manifest.json
+	./dist/$(HOST_PLATFORM)/somewhere update --from dist --apply-daemon

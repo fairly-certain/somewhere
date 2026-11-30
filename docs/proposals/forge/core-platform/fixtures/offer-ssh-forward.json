@@ -1,0 +1,84 @@
+{
+  "offer": "ssh-forward.work-access.v1",
+  "instance": "net-ssh-forward-1",
+  "scope": "default",
+  "uses": [
+    "ssh"
+  ],
+  "inputs": {
+    "guest": "machine",
+    "gateway": "gateway",
+    "services": "service[]"
+  },
+  "requires": [
+    {
+      "type": "exec.v1",
+      "arguments": {
+        "machine": "$guest"
+      }
+    },
+    {
+      "type": "gateway.reach.v1",
+      "arguments": {
+        "gateway": "$gateway",
+        "service": "$service"
+      }
+    },
+    {
+      "type": "access.v1",
+      "arguments": {
+        "principal": "machine:$guest",
+        "destination": "gateway:$gateway"
+      }
+    }
+  ],
+  "establishes": [
+    {
+      "type": "reach.v1",
+      "arguments": {
+        "from": "$guest",
+        "service": "$service",
+        "protocol": "https",
+        "dns": "private"
+      }
+    },
+    {
+      "type": "reach.v1",
+      "arguments": {
+        "from": "$guest",
+        "service": "$service",
+        "protocol": "ssh",
+        "dns": "private"
+      }
+    },
+    {
+      "type": "reach.v1",
+      "arguments": {
+        "from": "$guest",
+        "service": "$service",
+        "protocol": "tcp",
+        "dns": "private"
+      }
+    }
+  ],
+  "carries": {
+    "protocols": [
+      "tcp",
+      "https",
+      "ssh"
+    ],
+    "dns": [
+      "private"
+    ]
+  },
+  "owns": [
+    "forward",
+    "host-entry"
+  ],
+  "touches_unowned": [],
+  "effects": [
+    "establish",
+    "verify",
+    "release"
+  ]
+}

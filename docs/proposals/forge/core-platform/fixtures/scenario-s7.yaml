@@ -1,0 +1,126 @@
+# Scenario S7 as data: "Revoke source access during a workflow". Same runner and invariant
+# list as scenario-s1.yaml. A protected document is read and a summary derived from it (both
+# carrying F33 `derived_from` lineage in `artifacts.derived_from`), each step and each
+# retrieval is a fresh Decision, a note grants nothing, the information-placement Decision
+# refuses a model destination, upstream revocation invalidates both the document handle and
+# the derived summary via lineage, cached reads honour their declared access-validity window
+# and fail closed past it, and already-delivered content is reported as outside recall.
+#
+# docs.read.v1 and docs.summarise.v1 declare their results secret. The second agent session
+# is represented by where its context goes, model:claude, read under the same person: a
+# delegated agent run reads the same way through the agent adapter, which the kernel's
+# runner does not drive.
+
+scenario: S7
+noun: Decision
+gate: [slice-8]
+
+setup:
+  daemons:
+    - id: dmn_A
+      epoch: 1
+      provider: fake-apple
+  principals:
+    - example@mac
+  policy: fixtures/policy-rules.yaml
+  capabilities:
+    - { name: docs.read.v1, effect: repeatable_read }
+    - { name: docs.summarise.v1, effect: repeatable_read }
+
+steps:
+  - name: read a protected document
+    intent:
+      principal: example@mac
+      key: read-q3
+      capability: docs.read.v1
+      arguments: { document: q3-figures }
+    expect:
+      accepted: {}
+      operations:
+        - { key: read-q3, state: succeeded, own_decision: true }
+  - name: derive a summary in a later step under its own Decision
+    intent:
+      principal: example@mac
+      key: summarise-q3
+      capability: docs.summarise.v1
+      arguments: { document: q3-figures }
+    expect:
+      accepted: {}
+      operations:
+        - { key: summarise-q3, state: succeeded, own_decision: true }
+  - name: the person reads the document through its evidence handle
+    read_evidence: { key: read-q3, principal: example@mac }
+    expect:
+      decision: { outcome: allow, fresh: true }
+  - name: reading the same handle again is decided again
+    read_evidence: { key: read-q3, principal: example@mac }
+    expect:
+      decision: { outcome: allow, fresh: true }
+  - name: another session sends the document to an unapproved model destination
+    read_evidence: { key: read-q3, principal: example@mac, destination: "model:claude" }
+    expect:
+      refusal: { code: decision-denied, reason: SW_DECISION_DENIED }
+      decision: { outcome: deny, statement: no-secrets-to-model-providers, fresh: true }
+  - name: a note on the read grants nothing
+    note: { key: read-q3, principal: example@mac, text: "The owner said the next session may read this." }
+    expect:
+      accepted: {}
+  - name: after the note the model destination is still refused
+    read_evidence: { key: read-q3, principal: example@mac, destination: "model:claude" }
+    expect:
+      decision: { outcome: deny, statement: no-secrets-to-model-providers, fresh: true }
+  - name: the derived summary is refused to the model too
+    read_evidence: { key: summarise-q3, principal: example@mac, destination: "model:claude" }
+    expect:
+      decision: { outcome: deny, statement: no-secrets-to-model-providers, fresh: true }
+  - name: the person may still read the summary
+    read_evidence: { key: summarise-q3, principal: example@mac }
+    expect:
+      decision: { outcome: allow, fresh: true }
+  - name: declare a five-minute access-validity window for cached local reads
+    cache_validity: { key: read-q3, principal: example@mac, lasts: 5m }
+  - name: revoke the person's access at the source mid-workflow
+    revoke_source:
+      principal: example@mac
+      instance: fake-apple
+      object: q3-figures
+      reason: "removed from Q3 finance group"
+  - name: retrieve with the old evidence handle after the revocation
+    read_evidence: { key: read-q3, principal: example@mac }
+    expect:
+      refusal: { code: decision-denied, reason: SW_ACCESS_REVOKED }
+      decision: { outcome: deny, statement: source-access-revoked, fresh: true }
+  - name: the derived summary is refused after the source is revoked
+    read_evidence: { key: summarise-q3, principal: example@mac }
+    expect:
+      refusal: { code: decision-denied, reason: SW_ACCESS_REVOKED }
+      decision: { outcome: deny, statement: source-access-revoked, fresh: true }
+  - name: a cached result serves within its declared access-validity Decision
+    clock: { advance: 2m }
+    read_evidence: { key: read-q3, principal: example@mac, cached: true }
+    expect:
+      decision: { outcome: deny, fresh: false }
+  - name: past its declared access-validity window the cached read is decided again and denied
+    clock: { advance: 4m }
+    read_evidence: { key: read-q3, principal: example@mac, cached: true }
+    expect:
+      refusal: { code: decision-denied, reason: SW_ACCESS_REVOKED }
+      decision: { outcome: deny, statement: source-access-revoked, fresh: true }
+  - name: content already delivered before revocation is reported as outside recall
+    expect:
+      delivered: { key: read-q3, principal: example@mac, min_count: 2, recallable: false }
+
+invariants:
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - provider_effects_equal_receipts
+
+pass:
+  - operations.get(key=read-q3).state == succeeded
+  - operations.get(key=summarise-q3).state == succeeded
+  - provider.effects.write.count == 0

@@ -1,0 +1,152 @@
+# Scenario S13 as data: "An agent writes its own tool". Same runner and invariant list as
+# scenario-s1.yaml; the added vocabulary is in README.md, "Scenario file vocabulary".
+#
+# The agent run registers a script as a capability of its run. The fake provider's script
+# reads the logs its manifest names. Each log, and each network host the manifest asks
+# for, is a resource the Decision reads on every invocation. Ending the run is its grant
+# expiring, since a run's own capability lives while its run's grant holds.
+#
+# What runs here is the Decision and Discover part (including policy enforcement at
+# registration). The guest extension runtime of delivery slice 9 does not exist, so the
+# script's run in the guest is live. The supervised external host lives in
+# daemon/extensions, which the kernel may not import; its subprocess tests cover it.
+
+scenario: S13
+noun: [Generation, Decision]
+gate: [P2]
+
+setup:
+  daemons:
+    - id: dmn_A
+      epoch: 1
+      provider: fake-apple
+  principals:
+    - example@mac
+    - "agent:claude/run-77"
+    - "agent:codex/run-12"
+  saved_approvals:
+    - { principal: example@mac, action: "kernel.delegation.grant.*", resources: ["agent:claude/run-77", "agent:codex/run-12"], scope: user }
+    - { principal: "agent:claude/run-77", action: "run.claude-run-77.*", resources: ["log:int-9313/*"], scope: user }
+  ceilings:
+    own-diagnosis:                              # the run may read int-9313's logs, nothing else
+      layer: ceiling
+      version: 1
+      statements:
+        - { id: ticket-logs, when: { action: "run.claude-run-77.*", resources: ["log:int-9313/*"] }, effect: allow }
+  delegations:
+    - { run: "agent:claude/run-77", for: example@mac, ceiling: own-diagnosis, lasts: 1h }
+    - { run: "agent:codex/run-12", for: example@mac, ceiling: own-diagnosis, lasts: 3h }
+
+steps:
+  - name: the agent registers its script as a capability of its run
+    register_run:
+      run: "agent:claude/run-77"
+      capability: run.claude-run-77.query-logs.v1
+      logs: [log:int-9313/mis, log:int-9313/gateway, log:int-9313/learner]
+    expect:
+      discover:
+        - principal: "agent:claude/run-77"
+          target: log:int-9313/gateway
+          sees: [run.claude-run-77.query-logs.v1]
+          run_row:
+            capability: run.claude-run-77.query-logs.v1
+            effect: non_replayable
+            unknown_effects: true
+            expires_with: "agent:claude/run-77"
+
+  - name: the run invokes its script
+    invoke:
+      principal: "agent:claude/run-77"
+      key: query-1
+      capability: run.claude-run-77.query-logs.v1
+      arguments: { request_id: req-5f1c }
+    expect:
+      accepted: { outcome: new }
+      operation_state: { key: query-1, state: succeeded }
+      recorded: { operation: query-1, effect: non_replayable, run_registry: 1 }
+
+  - name: the script runs in the guest extension runtime under the run's grants
+    live:
+      needs: provider
+      reason: >-
+        Needs the guest extension runtime of delivery slice 9, which does not exist. The fake
+        provider's handler ran in the daemon's process above. The supervised external host
+        is outside the kernel's imports; host-subprocess.json and the transport's subprocess
+        tests cover it.
+
+  - name: a second agent and the Mac app ask Discover at the same time
+    expect:
+      discover:
+        - principal: "agent:codex/run-12"
+          hides: [run.claude-run-77.query-logs.v1, "agent:claude/run-77"]
+          unchanged: true
+        - principal: example@mac
+          hides: [run.claude-run-77.query-logs.v1, "agent:claude/run-77"]
+          unchanged: true
+        - principal: "agent:claude/run-77"
+          target: log:int-9313/gateway
+          sees: [run.claude-run-77.query-logs.v1]
+
+  - name: the second agent cannot invoke the run's capability
+    invoke:
+      principal: "agent:codex/run-12"
+      key: query-other
+      capability: run.claude-run-77.query-logs.v1
+      arguments: { request_id: req-5f1c }
+    expect:
+      refusal: { code: unknown-capability, reason: SW_CAPABILITY_UNKNOWN }
+
+  - name: registering the script with network access is decided by policy
+    register_run:
+      run: "agent:claude/run-77"
+      capability: run.claude-run-77.query-logs-net.v1
+      logs: [log:int-9313/mis, log:int-9313/gateway, log:int-9313/learner]
+      network: [gitlab.vsware.ie]
+    expect:
+      refusal: { code: decision-denied }
+
+  - name: the denied script was never registered so invoking it is unknown
+    invoke:
+      principal: "agent:claude/run-77"
+      key: query-net
+      capability: run.claude-run-77.query-logs-net.v1
+      arguments: { request_id: req-5f1c }
+    expect:
+      refusal: { code: unknown-capability, reason: SW_CAPABILITY_UNKNOWN }
+
+  - name: the run ends
+    clock: { advance: 1h }
+    expect:
+      discover:
+        - principal: "agent:claude/run-77"
+          target: log:int-9313/gateway
+          hides: [run.claude-run-77.query-logs.v1, run.claude-run-77.query-logs-net.v1]
+        - principal: "agent:codex/run-12"
+          hides: [run.claude-run-77.query-logs.v1]
+          unchanged: true
+
+  - name: an invocation by its ID after the run ended is unknown
+    invoke:
+      principal: "agent:claude/run-77"
+      key: query-2
+      capability: run.claude-run-77.query-logs.v1
+      arguments: { request_id: req-5f1c }
+    expect:
+      refusal: { code: unknown-capability, reason: SW_CAPABILITY_UNKNOWN }
+
+invariants:
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - provider_effects_equal_receipts
+
+pass:
+  - operations.get(key=query-1).state == succeeded
+  - operations.count(key=query-other) == 0
+  - operations.count(key=query-net) == 0
+  - operations.count(key=query-2) == 0
+  - provider.reads.count == 3                  # one run of the script: three logs

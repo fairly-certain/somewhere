@@ -1,0 +1,59 @@
+//! The contract's kernel routes over the Unix socket (rust-r2.md, "forge-transport").
+//!
+//! - [`routes`] is generated from `contract/openapi.yaml` by `forge-contract-gen`: one
+//!   method of the [`Api`] trait per operation tagged `kernel`, with its typed path, query,
+//!   headers, body and responses, and [`routes::router`]. A contract path with no handler
+//!   does not compile, and `make rust-contract-check` fails when the file is stale.
+//!   [`peer_routes`] is the same for the operations tagged `peers`, which the federation
+//!   serves on the tailnet listener.
+//! - [`guard`] reads the peer's credentials from the socket through `axum`'s connect-info
+//!   and refuses a peer of another user, a missing `X-Sw-API` header or an `Origin`
+//!   before any handler runs. The principal is the person the socket's owner is; nothing in
+//!   a request names it.
+//! - [`errors`] maps a refusal onto the contract's `ErrorResponse` and its HTTP status.
+//! - [`mapping`] turns the kernel's records into the contract's types and back.
+//! - [`stream`] serves the event streams as server-sent events from one ring of encoded
+//!   frames, with a bucket per subscriber and resnapshots, and [`output`] the raw output
+//!   channel as newline-delimited frames.
+//! - [`Transport`] implements the routes over core's [`Daemon`](sw_core::Daemon), and
+//!   [`serve`] runs them on a listener.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "tests: the ast-grep rule no-real-time-in-tests holds them to the time rule"
+    )
+)]
+
+pub mod acp;
+pub mod context;
+pub mod errors;
+pub mod export;
+pub mod extract;
+mod fast;
+#[cfg(any(test, feature = "fuzz"))]
+pub mod fuzz;
+pub mod guard;
+pub mod mapping;
+pub mod mcp;
+pub mod output;
+pub mod peer_routes;
+mod preview;
+pub mod routes;
+mod server;
+pub mod stream;
+pub mod stream_metrics;
+pub mod terminal;
+pub mod ui;
+pub mod views;
+
+pub use context::{CONTEXT_HEADER, ExplicitContext};
+pub use fast::{FastAnswer, FastCall, FastReads};
+pub use guard::{Caller, Connection, Owner, Peer};
+pub use preview::{PreviewUrlAnswer, PreviewUrls};
+pub use routes::{Api, ROUTES};
+pub use server::{Fleet, Readiness, Transport, VIEWS, app, heartbeat_at, serve};
+pub use stream::StreamConfig;
+pub use stream_metrics::{LoadMetrics, MAX_LAG_BYTES, StreamMetrics};
+pub use terminal::{TerminalHost, TerminalStream};
+pub use ui::{UI_TOKEN_HEADER, ui_app};

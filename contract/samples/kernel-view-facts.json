@@ -1,0 +1,224 @@
+{
+  "arguments": {
+    "fields": [
+      "checkout",
+      "database"
+    ],
+    "machine": "apple/int-9299",
+    "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+    "repo": "mis"
+  },
+  "budget": {
+    "bytes": 8192,
+    "rows": 100
+  },
+  "contract_version": 9,
+  "contradictions": [],
+  "coverage": [
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/int-9299/checkout",
+      "status": "checked"
+    },
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/int-9299/database",
+      "status": "checked"
+    }
+  ],
+  "cursor": "dmn_00000000000000000000000001:1:33",
+  "evidence": [
+    {
+      "content": "sha256:75b772d27413f4cc4d54165d00123322e2fa9a6017aa3cbeeef47e5617f2c6af",
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+      "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A"
+    }
+  ],
+  "fold": "sha256:e03615decd1ff08d330bef58ec0d01c6ff6329f9850aaa0e706e29d9f1761d50",
+  "omissions": {
+    "rows": 0
+  },
+  "rows": [
+    {
+      "evidence": {
+        "content": "sha256:75b772d27413f4cc4d54165d00123322e2fa9a6017aa3cbeeef47e5617f2c6af",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/read/state"
+      },
+      "field": "machine.state",
+      "freshness": "current",
+      "group": "identity",
+      "meaning": "observed",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/int-9299",
+      "status": "checked",
+      "value": "running"
+    },
+    {
+      "evidence": {
+        "content": "sha256:75b772d27413f4cc4d54165d00123322e2fa9a6017aa3cbeeef47e5617f2c6af",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/facts/checkout/path"
+      },
+      "field": "checkout.path",
+      "freshness": "current",
+      "group": "checkout",
+      "meaning": "observed",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/int-9299",
+      "status": "checked",
+      "value": "services/api"
+    },
+    {
+      "evidence": {
+        "content": "sha256:75b772d27413f4cc4d54165d00123322e2fa9a6017aa3cbeeef47e5617f2c6af",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/facts/checkout/present"
+      },
+      "field": "checkout.present",
+      "freshness": "current",
+      "group": "checkout",
+      "meaning": "observed",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/int-9299",
+      "status": "checked",
+      "value": true
+    },
+    {
+      "evidence": {
+        "content": "sha256:75b772d27413f4cc4d54165d00123322e2fa9a6017aa3cbeeef47e5617f2c6af",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/facts/checkout/branch"
+      },
+      "field": "checkout.branch",
+      "freshness": "current",
+      "group": "checkout",
+      "meaning": "observed",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/int-9299",
+      "status": "checked",
+      "value": "INT-9299"
+    },
+    {
+      "evidence": {
+        "content": "sha256:75b772d27413f4cc4d54165d00123322e2fa9a6017aa3cbeeef47e5617f2c6af",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/facts/checkout/commit"
+      },
+      "field": "checkout.commit",
+      "freshness": "current",
+      "group": "checkout",
+      "meaning": "observed",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/int-9299",
+      "status": "checked",
+      "value": "5e1d0c2"
+    },
+    {
+      "evidence": {
+        "content": "sha256:75b772d27413f4cc4d54165d00123322e2fa9a6017aa3cbeeef47e5617f2c6af",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/facts/checkout/changed"
+      },
+      "field": "checkout.changed",
+      "freshness": "current",
+      "group": "checkout",
+      "meaning": "observed",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/int-9299",
+      "status": "checked",
+      "value": 2
+    },
+    {
+      "evidence": {
+        "content": "sha256:75b772d27413f4cc4d54165d00123322e2fa9a6017aa3cbeeef47e5617f2c6af",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/facts/database/mode"
+      },
+      "field": "database.mode",
+      "freshness": "current",
+      "group": "database",
+      "meaning": "observed",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/int-9299",
+      "status": "checked",
+      "value": "local"
+    },
+    {
+      "evidence": {
+        "content": "sha256:75b772d27413f4cc4d54165d00123322e2fa9a6017aa3cbeeef47e5617f2c6af",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/facts/database/ready"
+      },
+      "field": "database.ready",
+      "freshness": "current",
+      "group": "database",
+      "meaning": "observed",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/int-9299",
+      "status": "checked",
+      "value": true
+    },
+    {
+      "evidence": {
+        "content": "sha256:75b772d27413f4cc4d54165d00123322e2fa9a6017aa3cbeeef47e5617f2c6af",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/facts/database/tenant"
+      },
+      "field": "database.tenant",
+      "freshness": "current",
+      "group": "database",
+      "meaning": "observed",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/int-9299",
+      "status": "checked",
+      "value": "181"
+    },
+    {
+      "evidence": {
+        "content": "sha256:75b772d27413f4cc4d54165d00123322e2fa9a6017aa3cbeeef47e5617f2c6af",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/facts/database/fetched"
+      },
+      "field": "database.fetched",
+      "freshness": "current",
+      "group": "database",
+      "meaning": "observed",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/int-9299",
+      "status": "checked",
+      "value": "2026-11-02T06:40:00Z"
+    }
+  ],
+  "scope": {
+    "principal": "example@mac"
+  },
+  "view": "facts"
+}
+

@@ -1,0 +1,8 @@
+{
+  "branch": "branch-a",
+  "marker": "branch-a-v1",
+  "lockfile_hash": "sha256:branch-a-lock-1111",
+  "deps_version": "a1",
+  "dayjs_exports": ["default", "formatDate", "t"],
+  "lazy_routes": ["/src/lazy-route.js"]
+}

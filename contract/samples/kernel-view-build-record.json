@@ -1,0 +1,116 @@
+{
+  "actions": [
+    {
+      "arguments": {
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6E",
+        "selector": "/records/0/log_tail"
+      },
+      "effect": "repeatable_read",
+      "kind": "view",
+      "reason": "mis failed: compilation.",
+      "target": "apple/int-9299",
+      "title": "Read the end of mis's build log",
+      "view": "evidence"
+    }
+  ],
+  "arguments": {
+    "machine": "apple/int-9299",
+    "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR6C"
+  },
+  "budget": {
+    "bytes": 8192,
+    "rows": 100
+  },
+  "contract_version": 9,
+  "contradictions": [],
+  "coverage": [
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/int-9299",
+      "status": "checked"
+    }
+  ],
+  "cursor": "dmn_00000000000000000000000001:1:39",
+  "evidence": [
+    {
+      "content": "sha256:a3bc277c6fb87f7aafed83acc6098534c01970bb9e4168e8a13aa106354159bc",
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR6C",
+      "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6E"
+    }
+  ],
+  "fold": "sha256:2b815d3794622858ee3d224a7671e6aefdfff6bbd191b99b8c12268b46759df7",
+  "omissions": {
+    "rows": 0
+  },
+  "rows": [
+    {
+      "detail": "mis failed with exit status 1",
+      "evidence": {
+        "content": "sha256:a3bc277c6fb87f7aafed83acc6098534c01970bb9e4168e8a13aa106354159bc",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR6C",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6E",
+        "selector": "/records/0"
+      },
+      "field": "builds.mis",
+      "freshness": "current",
+      "meaning": "last_build",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/int-9299",
+      "status": "checked",
+      "value": {
+        "blocked_by": "",
+        "class": "compile",
+        "command": [
+          "/home/dev/stack/services/api/gradlew",
+          "forgeMisClasspath"
+        ],
+        "dir": "/home/dev/stack/services/api",
+        "elapsed": "2m10s",
+        "exit_code": 1,
+        "failure": "compilation",
+        "hint": "The build system rejected the checked-out code; read the end of the log.",
+        "limit_mib": 3072,
+        "peak_mib": 1800,
+        "started": "2026-11-03T14:00:00Z"
+      }
+    },
+    {
+      "detail": "scheduler needs Java 25.0.1.0+8-amzn, which is not installed in this machine",
+      "evidence": {
+        "content": "sha256:a3bc277c6fb87f7aafed83acc6098534c01970bb9e4168e8a13aa106354159bc",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR6C",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6E",
+        "selector": "/records/1"
+      },
+      "field": "builds.scheduler",
+      "freshness": "current",
+      "meaning": "last_build",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/int-9299",
+      "status": "checked",
+      "value": {
+        "blocked_by": "",
+        "class": "missing-jdk",
+        "command": null,
+        "dir": "",
+        "elapsed": "",
+        "exit_code": -1,
+        "failure": "missing_jdk",
+        "hint": "sdk install java 25.0.1.0+8-amzn",
+        "limit_mib": 0,
+        "peak_mib": 0,
+        "started": "2026-11-03T14:05:00Z"
+      }
+    }
+  ],
+  "scope": {
+    "principal": "example@mac"
+  },
+  "view": "build-record"
+}
+

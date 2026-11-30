@@ -1,0 +1,58 @@
+[
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"allow_payg\":{\"default\":null,\"type\":[\"boolean\",\"null\"]},\"bound_target\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"budget_per_hour\":{\"default\":null,\"minimum\":0,\"type\":\"number\"},\"command\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"command_class\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"estimated_duration_secs\":{\"default\":null,\"format\":\"uint32\",\"minimum\":0,\"type\":[\"integer\",\"null\"]},\"jurisdiction\":{\"default\":null,\"enum\":[\"local\",\"eu_sovereign\",\"us_entity\",\"ch_sovereign\",\"uk_entity\"],\"type\":\"string\"},\"memory_mib\":{\"default\":null,\"format\":\"uint64\",\"minimum\":0,\"type\":[\"integer\",\"null\"]},\"mode\":{\"default\":null,\"enum\":[\"auto\",\"local\",\"remote\"],\"type\":\"string\"},\"needs_vpn\":{\"default\":null,\"type\":[\"boolean\",\"null\"]},\"region\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"residency\":{\"default\":null,\"enum\":[\"local\",\"eu\",\"us\",\"ch\",\"uk\",\"ap\"],\"type\":\"string\"},\"shards\":{\"default\":null,\"format\":\"uint32\",\"minimum\":0,\"type\":[\"integer\",\"null\"]},\"tags\":{\"default\":[],\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"workload\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"workload_shape\":{\"default\":null,\"enum\":[\"burst_cpu\",\"interactive\",\"long_build\",\"fanout\"],\"type\":\"string\"}},\"type\":\"object\"}",
+    "input_digest": "sha256:fafbc92cc00f87f5d63b6b6bb6872896fdc6662e1c4284f460a96ba21c3e7b7a",
+    "name": "compute.advise.v1",
+    "output": "{\"properties\":{\"account_scope\":{\"type\":[\"string\",\"null\"]},\"billing_model\":{\"type\":[\"string\",\"null\"]},\"decision\":{\"type\":\"string\"},\"estimated_cost_usd\":{\"format\":\"double\",\"type\":[\"number\",\"null\"]},\"estimated_hourly_usd\":{\"format\":\"double\",\"type\":[\"number\",\"null\"]},\"fallback\":{\"type\":[\"object\",\"null\"]},\"host_pressure\":{\"type\":\"object\"},\"instance\":{\"type\":[\"string\",\"null\"]},\"needs_approval\":{\"type\":\"boolean\"},\"next_action\":{\"type\":\"string\"},\"next_actions\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"owner\":{\"type\":[\"string\",\"null\"]},\"plan_digest\":{\"type\":[\"string\",\"null\"]},\"reason\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:67bd91b771b31703ffe27247f99ff194f7a9579ecb5a3424a193fc596dc1c252"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"instance\":{\"type\":\"string\"},\"machines\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"owner\":{\"type\":\"string\"},\"placement\":{\"type\":\"string\"}},\"required\":[\"instance\",\"placement\"],\"type\":\"object\"}",
+    "input_digest": "sha256:465e6510ebfd920fa2a72ab5a18581b83d628b01cebc3c975f6698148dcf7744",
+    "name": "offload.cleanup.v1",
+    "output": "{\"properties\":{\"instance\":{\"type\":\"string\"},\"owner\":{\"type\":[\"string\",\"null\"]},\"placement\":{\"type\":\"string\"},\"released\":{\"type\":\"boolean\"},\"steps\":{\"items\":{\"properties\":{\"capability\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"operation\":{\"type\":\"string\"},\"state\":{\"type\":\"string\"},\"status\":{\"format\":\"int32\",\"type\":[\"integer\",\"null\"]}},\"required\":[\"key\",\"capability\",\"operation\",\"state\"],\"type\":\"object\"},\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:3aee0962d894acd61d88989ff0f3682618b24c87a370b6e375a3bc93803f3e2a"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"allow_payg\":{\"type\":[\"boolean\",\"null\"]},\"artifacts\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"budget_per_hour\":{\"minimum\":0,\"type\":\"number\"},\"checkout_dir\":{\"type\":\"string\"},\"command\":{\"default\":[],\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"cwd\":{\"type\":\"string\"},\"env\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"instance\":{\"type\":\"string\"},\"keep\":{\"default\":false,\"type\":\"boolean\"},\"lease_minutes\":{\"minimum\":1,\"type\":\"integer\"},\"machine\":{\"type\":\"string\"},\"memory_mib\":{\"minimum\":1,\"type\":\"integer\"},\"mode\":{\"enum\":[\"auto\",\"local\",\"remote\"],\"type\":\"string\"},\"residency\":{\"enum\":[\"local\",\"eu\",\"us\",\"ch\",\"uk\",\"ap\"],\"type\":\"string\"},\"shards\":{\"minimum\":1,\"type\":\"integer\"},\"spend_scope\":{\"type\":\"string\"},\"tags\":{\"default\":[],\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"timeout_seconds\":{\"minimum\":1,\"type\":\"integer\"},\"workload\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "input_digest": "sha256:bc6b317113362953b8531721001af360bf4515607a0faae0a324320c5f3ab78e",
+    "name": "offload.run.v1",
+    "output": "{\"properties\":{\"billing_model\":{\"type\":[\"string\",\"null\"]},\"command_head\":{\"type\":[\"string\",\"null\"]},\"decision\":{\"type\":\"string\"},\"exit_status\":{\"format\":\"int32\",\"type\":[\"integer\",\"null\"]},\"instance\":{\"type\":[\"string\",\"null\"]},\"keep\":{\"type\":\"boolean\"},\"lease_minutes\":{\"format\":\"uint32\",\"minimum\":0,\"type\":\"integer\"},\"needs_approval\":{\"type\":\"boolean\"},\"next_action\":{\"type\":[\"string\",\"null\"]},\"output_artifacts\":{\"items\":{\"properties\":{\"content_base64\":{\"type\":[\"string\",\"null\"]},\"path\":{\"type\":\"string\"},\"sha256\":{\"type\":\"string\"}},\"required\":[\"path\",\"sha256\"],\"type\":\"object\"},\"type\":\"array\"},\"owner\":{\"type\":[\"string\",\"null\"]},\"placement\":{\"type\":[\"string\",\"null\"]},\"reason\":{\"type\":[\"string\",\"null\"]},\"released\":{\"type\":\"boolean\"},\"shards\":{\"format\":\"uint32\",\"minimum\":0,\"type\":\"integer\"},\"steps\":{\"items\":{\"properties\":{\"capability\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"operation\":{\"type\":\"string\"},\"state\":{\"type\":\"string\"},\"status\":{\"format\":\"int32\",\"type\":[\"integer\",\"null\"]}},\"required\":[\"key\",\"capability\",\"operation\",\"state\"],\"type\":\"object\"},\"type\":\"array\"},\"workload\":{\"type\":[\"string\",\"null\"]}},\"type\":\"object\"}",
+    "output_digest": "sha256:4d4ab6a56b4489e526961aea95419466b0c393c2e8b08b8dcf581128b8234299"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"configuration\":{\"type\":\"string\"},\"expires\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"lease_minutes\":{\"minimum\":1,\"type\":\"integer\"},\"memory_mib\":{\"minimum\":1,\"type\":\"integer\"},\"owner\":{\"type\":\"string\"},\"plan_digest\":{\"type\":\"string\"},\"requirements\":{\"type\":\"object\"},\"resource_generation\":{\"minimum\":0,\"type\":\"integer\"},\"shards\":{\"minimum\":1,\"type\":\"integer\"},\"spend_scope\":{\"type\":\"string\"}},\"required\":[\"owner\",\"instance\",\"memory_mib\",\"requirements\",\"configuration\",\"resource_generation\",\"plan_digest\",\"expires\"],\"type\":\"object\"}",
+    "input_digest": "sha256:ef845262688d80df7b82961d21d47e1580b968435a74c877661603841422be64",
+    "name": "placement.apply.v1",
+    "output": "{\"properties\":{\"ledger\":{\"type\":\"object\"},\"placement\":{\"type\":\"object\"},\"released\":{\"type\":\"boolean\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:bc6db08c6fa3beb361cbce20d0b7b3deeba9849df293b5ee8beb36a0c2f468a9"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"allow_payg\":{\"type\":[\"boolean\",\"null\"]},\"architecture\":{\"enum\":[\"amd64\",\"arm64\"],\"type\":\"string\"},\"budget_per_hour\":{\"minimum\":0,\"type\":\"number\"},\"capabilities\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"isolation\":{\"enum\":[\"process\",\"container\",\"vm\",\"microvm\"],\"type\":\"string\"},\"jurisdiction\":{\"enum\":[\"local\",\"eu_sovereign\",\"us_entity\",\"ch_sovereign\",\"uk_entity\"],\"type\":\"string\"},\"locality\":{\"type\":\"string\"},\"memory_mib\":{\"minimum\":1,\"type\":\"integer\"},\"persistence\":{\"enum\":[\"persistent\",\"ephemeral\"],\"type\":\"string\"},\"prefer_remote\":{\"type\":[\"boolean\",\"null\"]},\"providers\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"region\":{\"type\":\"string\"},\"residency\":{\"enum\":[\"local\",\"eu\",\"us\",\"ch\",\"uk\",\"ap\"],\"type\":\"string\"},\"tags\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"workload_shape\":{\"enum\":[\"burst_cpu\",\"interactive\",\"long_build\",\"fanout\"],\"type\":\"string\"}},\"required\":[\"memory_mib\"],\"type\":\"object\"}",
+    "input_digest": "sha256:c099a4cef0c403a7e63d81848c6895820212788c9f275538fca7e5f2593838f3",
+    "name": "placement.plan.v1",
+    "output": "{\"properties\":{\"apply\":{\"type\":[\"object\",\"null\"]},\"judged\":{\"type\":\"array\"},\"plan\":{\"type\":\"object\"},\"read\":{\"type\":\"object\"},\"selected\":{\"type\":[\"object\",\"null\"]}},\"type\":\"object\"}",
+    "output_digest": "sha256:52c79c62aabbb239645acd302189b48f525252d8cc51f496dce51172a8c8d346"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"instance\":{\"type\":\"string\"},\"owner\":{\"type\":\"string\"},\"placement\":{\"type\":\"string\"},\"spend_scope\":{\"type\":\"string\"}},\"required\":[\"instance\",\"placement\"],\"type\":\"object\"}",
+    "input_digest": "sha256:d58c4cce06f0ee2d012981933ccd21211ac8469d60f6111e5c6dace13010079d",
+    "name": "placement.release.v1",
+    "output": "{\"properties\":{\"ledger\":{\"type\":\"object\"},\"placement\":{\"type\":\"object\"},\"released\":{\"type\":\"boolean\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:bc6db08c6fa3beb361cbce20d0b7b3deeba9849df293b5ee8beb36a0c2f468a9"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "providers.observe.v1",
+    "output": "{\"properties\":{\"providers\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:2927bc8da99a659fb239aae1f3c2187bf184b6a9d3822bc365cc476f9364a43d"
+  }
+]

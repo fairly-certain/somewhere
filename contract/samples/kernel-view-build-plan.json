@@ -1,0 +1,140 @@
+{
+  "actions": [
+    {
+      "args": [
+        "forge stack build common --offline"
+      ],
+      "effect": "idempotent_write",
+      "kind": "copy",
+      "prerequisites": [
+        "the plan's missing inputs are resolved",
+        "the person agrees to build"
+      ],
+      "reason": "The build runs this plan after rechecking its JDK and checkout, and records its outcome.",
+      "target": "apple/int-9299",
+      "title": "Run this build in the machine"
+    }
+  ],
+  "arguments": {
+    "component": "common",
+    "machine": "apple/int-9299",
+    "offline": true,
+    "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68"
+  },
+  "budget": {
+    "bytes": 8192,
+    "rows": 100
+  },
+  "contract_version": 9,
+  "contradictions": [],
+  "coverage": [
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/int-9299",
+      "status": "checked"
+    }
+  ],
+  "cursor": "dmn_00000000000000000000000001:1:33",
+  "evidence": [
+    {
+      "content": "sha256:87a80c58d1f8b31bbdf17a700a6bd8150d65b68dcfdb805ef1516e22316aa9c5",
+      "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+      "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A"
+    }
+  ],
+  "fold": "sha256:db44800bc84176f96b3183fe5cd34d95e92ed45d60863b00202b848ec97e1b21",
+  "omissions": {
+    "rows": 0
+  },
+  "rows": [
+    {
+      "evidence": {
+        "content": "sha256:87a80c58d1f8b31bbdf17a700a6bd8150d65b68dcfdb805ef1516e22316aa9c5",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/plan/missing"
+      },
+      "field": "plan.missing",
+      "freshness": "current",
+      "meaning": "planned",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/int-9299",
+      "status": "checked",
+      "value": []
+    },
+    {
+      "evidence": {
+        "content": "sha256:87a80c58d1f8b31bbdf17a700a6bd8150d65b68dcfdb805ef1516e22316aa9c5",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/plan/limits"
+      },
+      "field": "plan.limits",
+      "freshness": "current",
+      "meaning": "planned",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/int-9299",
+      "status": "checked",
+      "value": {
+        "ceiling_mib": 3072,
+        "machine_mib": 8192,
+        "maven_opts": "-Xmx1536m",
+        "node_options": "--max-old-space-size=2048",
+        "slots": 1,
+        "timeout": "30m0s"
+      }
+    },
+    {
+      "detail": "the target",
+      "evidence": {
+        "content": "sha256:87a80c58d1f8b31bbdf17a700a6bd8150d65b68dcfdb805ef1516e22316aa9c5",
+        "operation": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+        "ref": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6A",
+        "selector": "/plan/steps/0"
+      },
+      "field": "steps.0.common",
+      "freshness": "current",
+      "meaning": "planned",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "guest:apple/int-9299",
+      "status": "checked",
+      "value": {
+        "command": [
+          "/home/dev/stack/backends/libraries/common/gradlew",
+          "--no-daemon",
+          "--console=plain",
+          "publishAllPublicationsToForgeLocalRepository",
+          "--offline"
+        ],
+        "component": "common",
+        "dir": "/home/dev/stack/backends/libraries/common",
+        "env": {
+          "JAVA_HOME": "/opt/somewhere/sdkman/candidates/java/8.0.462-amzn"
+        },
+        "expected_outputs": [
+          "/home/dev/stack/config/services/maven"
+        ],
+        "java_home": "/opt/somewhere/sdkman/candidates/java/8.0.462-amzn",
+        "jdk": "8.0.462-amzn",
+        "kind": "library",
+        "missing": [],
+        "reason": "the target",
+        "writes": [
+          "/home/dev/.gradle/gradle.properties",
+          "/home/dev/stack/config/services/libraries/common.init.gradle"
+        ]
+      }
+    }
+  ],
+  "scope": {
+    "principal": "example@mac"
+  },
+  "view": "build-plan"
+}
+

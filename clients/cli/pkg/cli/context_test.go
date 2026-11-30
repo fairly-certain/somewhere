@@ -1,0 +1,218 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
+)
+
+func runCLICommand(t *testing.T, args ...string) (string, string, error) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	root := NewRootCommand(Dependencies{Out: &out, ErrOut: &errOut})
+	root.SetArgs(args)
+	err := root.Execute()
+	return out.String(), errOut.String(), err
+}
+
+func TestContextCLICreateListUseAndStatusPreservesComments(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SOMEWHERE_CONTEXT", "")
+
+	cfgPath := filepath.Join(home, ".config", "somewhere", "config.yaml")
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	original := "# user header comment\neditor: \"zed\"\n"
+	if err := os.WriteFile(cfgPath, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create personal (vpn=none) and acme (vpn=managed, profile=work) contexts.
+	if _, _, err := runCLICommand(t,
+		"context", "create", "personal",
+		"--blueprint", "/tmp/personal/forge.env.ts",
+		"--directory", "/tmp/personal",
+		"--vpn-mode", "none",
+		"--provider", "docker",
+		"--destination", "github",
+		"--accounts-namespace", "personal",
+	); err != nil {
+		t.Fatalf("context create personal failed: %v", err)
+	}
+
+	if _, _, err := runCLICommand(t,
+		"context", "create", "acme",
+		"--blueprint", "/tmp/acme/acme.env.ts",
+		"--vpn-mode", "managed",
+		"--vpn-profile", "work",
+		"--provider", "firecracker",
+		"--provider", "apple",
+		"--destination", "gitlab",
+		"--accounts-namespace", "acme-corp",
+		"--default",
+	); err != nil {
+		t.Fatalf("context create acme failed: %v", err)
+	}
+
+	// Verify yaml.Node edit preserved existing comments and keys.
+	afterBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := string(afterBytes)
+	if !strings.Contains(after, "# user header comment") || !strings.Contains(after, `editor: "zed"`) {
+		t.Fatalf("comments or existing keys lost:\n%s", after)
+	}
+
+	// Verify invalid vpn.mode=none + profile is refused on create.
+	_, _, err = runCLICommand(t, "context", "create", "bad", "--vpn-mode", "none", "--vpn-profile", "work")
+	if err == nil || !strings.Contains(err.Error(), "SW_CONFIG_VALIDATION_FAILED") {
+		t.Fatalf("expected SW_CONFIG_VALIDATION_FAILED, got: %v", err)
+	}
+
+	// Status should report default_context ("acme").
+	out, _, err := runCLICommand(t, "context", "status", "-o", "json")
+	if err != nil {
+		t.Fatalf("context status failed: %v", err)
+	}
+	var status contextStatusReport
+	if err := json.Unmarshal([]byte(out), &status); err != nil {
+		t.Fatalf("decode status json: %v\n%s", err, out)
+	}
+	if status.Name != "acme" || status.Source != config.ContextSourceDefaultConfig || status.VPNProfile != "work" {
+		t.Fatalf("unexpected status: %+v", status)
+	}
+
+	// Use "personal" -> writes <config_dir>/active-context atomically.
+	if _, _, err := runCLICommand(t, "context", "use", "personal"); err != nil {
+		t.Fatalf("context use personal failed: %v", err)
+	}
+	activeBytes, err := os.ReadFile(config.ActiveContextPath(config.ConfigDir(home)))
+	if err != nil || strings.TrimSpace(string(activeBytes)) != "personal" {
+		t.Fatalf("active-context = %q err=%v", string(activeBytes), err)
+	}
+
+	// List should mark personal active.
+	listOut, _, err := runCLICommand(t, "context", "list", "-o", "json")
+	if err != nil {
+		t.Fatalf("context list failed: %v", err)
+	}
+	var rows []contextListRow
+	if err := json.Unmarshal([]byte(listOut), &rows); err != nil {
+		t.Fatalf("decode list json: %v\n%s", err, listOut)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("expected 2 contexts, got %+v", rows)
+	}
+	if rows[0].Name != "acme" || !rows[0].Default || rows[1].Name != "personal" || !rows[1].Active {
+		t.Fatalf("unexpected list rows: %+v", rows)
+	}
+
+	// Persistent --context flag overrides active-context.
+	flagOut, _, err := runCLICommand(t, "--context", "acme", "context", "status", "-o", "json")
+	if err != nil {
+		t.Fatalf("--context status failed: %v", err)
+	}
+	if err := json.Unmarshal([]byte(flagOut), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Name != "acme" || status.Source != config.ContextSourceFlag {
+		t.Fatalf("expected flag override to acme, got %+v", status)
+	}
+}
+
+func TestEnvPropagatesContextEnvDefaultBlueprintAndRefusesCrossContextProvider(t *testing.T) {
+	bun, err := findBunBinary()
+	if err != nil {
+		t.Skipf("bun not available: %v", err)
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", filepath.Dir(bun)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("SOMEWHERE_CONTEXT", "")
+	t.Setenv("SOMEWHERE_VPN_PROFILE", "work")
+
+	projDir := t.TempDir()
+	bpPath := filepath.Join(projDir, "personal.env.ts")
+	bpScript := `
+const payload = {
+  stack: "ctx-probe",
+  action: "diff",
+  entries: [],
+  outputs: {
+    context: process.env.SOMEWHERE_CONTEXT ?? "",
+    vpnProfile: process.env.SOMEWHERE_VPN_PROFILE ?? "",
+    accountsNamespace: process.env.SOMEWHERE_ACCOUNTS_NAMESPACE ?? "",
+    bundlesLock: process.env.SOMEWHERE_BUNDLES_LOCK ?? "",
+  },
+};
+process.stdout.write(JSON.stringify(payload) + "\n");
+`
+	if err := os.WriteFile(bpPath, []byte(bpScript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "forge.yaml")
+	yamlBody := "contexts:\n" +
+		"  personal:\n" +
+		"    blueprint: " + bpPath + "\n" +
+		"    vpn:\n      mode: none\n" +
+		"    providers: [\"docker\"]\n" +
+		"    accounts_namespace: personal-ns\n" +
+		"  acme:\n" +
+		"    blueprint: " + bpPath + "\n" +
+		"    vpn:\n      mode: managed\n      profile: work\n" +
+		"    providers: [\"firecracker\"]\n"
+	if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) Cross-context provider is refused with SW_CONTEXT_BOUNDARY_VIOLATION.
+	_, _, err = runCLICommand(t, "--config", cfgPath, "--context", "personal", "env", "diff", "--provider", "firecracker")
+	if err == nil || !strings.Contains(err.Error(), config.ReasonContextBoundaryViolation) {
+		t.Fatalf("expected SW_CONTEXT_BOUNDARY_VIOLATION, got: %v", err)
+	}
+
+	// 2) Omitted blueprint resolves from context's blueprint, propagates SOMEWHERE_CONTEXT/SOMEWHERE_ACCOUNTS_NAMESPACE/SOMEWHERE_BUNDLES_LOCK,
+	//    and strips SOMEWHERE_VPN_PROFILE when context has vpn.mode=none.
+	out, errOut, err := runCLICommand(t, "--config", cfgPath, "--context", "personal", "env", "diff", "--provider", "docker", "-o", "json")
+	if err != nil {
+		t.Fatalf("env diff failed: %v\nstderr: %s", err, errOut)
+	}
+	var report struct {
+		Outputs struct {
+			Context           string `json:"context"`
+			VPNProfile        string `json:"vpnProfile"`
+			AccountsNamespace string `json:"accountsNamespace"`
+			BundlesLock       string `json:"bundlesLock"`
+		} `json:"outputs"`
+	}
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatalf("decode env output: %v\n%s", err, out)
+	}
+	if report.Outputs.Context != "personal" ||
+		report.Outputs.VPNProfile != "" ||
+		report.Outputs.AccountsNamespace != "personal-ns" ||
+		report.Outputs.BundlesLock != filepath.Join(projDir, "bundles.lock") {
+		t.Fatalf("unexpected propagated env: %+v", report.Outputs)
+	}
+
+	// 3) Managed VPN context propagates SOMEWHERE_VPN_PROFILE=work.
+	out, errOut, err = runCLICommand(t, "--config", cfgPath, "--context", "acme", "env", "diff", "--provider", "firecracker", "-o", "json")
+	if err != nil {
+		t.Fatalf("acme env diff failed: %v\nstderr: %s", err, errOut)
+	}
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatalf("decode acme env output: %v\n%s", err, out)
+	}
+	if report.Outputs.Context != "acme" || report.Outputs.VPNProfile != "work" || report.Outputs.AccountsNamespace != "acme" {
+		t.Fatalf("unexpected acme env: %+v", report.Outputs)
+	}
+}

@@ -1,0 +1,81 @@
+// Package plant holds planted examples of each phase 2 Go lint class. TestPlantedLints copies
+// it into a package, runs golangci-lint with cli/.golangci.yml and expects a finding of the
+// named class on each line that ends with a `want` comment, and on no other line.
+package plant
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	process "os/exec"
+	"time"
+)
+
+type unnamed struct {
+	Field string
+}
+
+func Files(path string) error {
+	if err := os.WriteFile(path, nil, 0o600); err != nil { // want: files
+		return err
+	}
+	if _, err := os.Create(path); err != nil { // want: files
+		return err
+	}
+	return os.Rename(path, path+".old") // want: files
+}
+
+func Process(ctx context.Context) error {
+	if err := process.Command("true").Run(); err != nil { // want: process
+		return err
+	}
+	if err := (&process.Cmd{Path: "/bin/true"}).Run(); err != nil { // want: process
+		return err
+	}
+	literal := process.Cmd{Path: "/bin/true"} // want: process
+	_ = literal.Run()
+	return process.CommandContext(ctx, "true").Run() // want: process
+}
+
+// Poll waits in production code, which the time class leaves alone.
+func Poll(ready func() bool) {
+	for !ready() {
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func Cause(path string) (int, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, errors.New("read failed") // want: cause
+	}
+	if _, err := os.Stat(path); err != nil {
+		return 0, fmt.Errorf("stat %s failed", path) // want: cause
+	}
+	if err := json.Unmarshal(data, new(any)); err != nil {
+		return 0, fmt.Errorf("decode %s: %w", path, err)
+	}
+	if len(data) == 0 {
+		return 0, errors.New("empty")
+	}
+	return len(data), nil
+}
+
+func Single() error {
+	if _, err := os.Getwd(); err != nil {
+		return errors.New("no working directory") // want: cause
+	}
+	return nil
+}
+
+func Wire() ([]byte, error) {
+	return json.Marshal(unnamed{}) // want: musttag
+}
+
+// A mark with no reason hides nothing: nolintlint rejects it.
+func Bare() error {
+	// want next: nolintlint
+	return os.WriteFile("x", nil, 0o600) //nolint:forbidigo
+}

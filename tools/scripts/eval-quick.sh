@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Cached runner for make eval-quick (scripted agent evaluation against forged-harness).
+# Keyed by the SHA-256 of the compiled forge-eval binary, the forged-harness binary, the task
+# files under internal/eval/tasks and the host name/OS/arch. A cache hit rewrites only the
+# recorded commit to SCORECARD_COMMIT and appends the lines to SCORECARD, so scorecard-check
+# still checks every line against the current thresholds and known-failures files.
+# Set SOMEWHERE_EVAL_FRESH=1 or SOMEWHERE_EVAL_HOOK=<hook> to bypass the cache.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cli_dir="$(cd "$script_dir/.." && pwd)"
+# shellcheck source=lib/portable.sh
+source "$script_dir/lib/portable.sh"
+
+: "${GO:=go}"
+: "${SOMEWHERE_SWD_HARNESS:?SOMEWHERE_SWD_HARNESS must name the swd-harness binary}"
+: "${SCORECARD:?SCORECARD must name the output scorecard file}"
+: "${SCORECARD_COMMIT:?SCORECARD_COMMIT must name the commit}"
+: "${EVAL_STATE:=$cli_dir/bin/eval-state}"
+: "${SOMEWHERE_EVAL_HOOK:=}"
+: "${SOMEWHERE_EVAL_FRESH:=0}"
+: "${SOMEWHERE_EVAL_CACHE_DIR:=${XDG_CACHE_HOME:-$HOME/.cache}/somewhere/scorecard-eval}"
+
+mkdir -p "$EVAL_STATE" "$(dirname "$SCORECARD")" "$cli_dir/bin"
+
+# forged-harness rejects Unix socket paths over 103 bytes, so clamp a deeply nested TMPDIR.
+eval_tmpdir="${TMPDIR:-}"
+if [ "${#eval_tmpdir}" -gt 40 ]; then
+  export TMPDIR=/tmp
+fi
+
+eval_bin="${SOMEWHERE_EVAL_BIN:-$cli_dir/bin/sw-eval}"
+if [ -z "${SOMEWHERE_EVAL_BIN:-}" ]; then
+  (cd "$cli_dir" && "$GO" build -buildvcs=false -o "$eval_bin" ./cmd/sw-eval)
+fi
+
+if [ -n "$SOMEWHERE_EVAL_HOOK" ]; then
+  dir="$(
+    SOMEWHERE_SCORECARD_COMMIT="$SCORECARD_COMMIT" \
+    SOMEWHERE_SWD_HARNESS="$SOMEWHERE_SWD_HARNESS" \
+      "$eval_bin" run --all --trials 1 --mode model --hook "$SOMEWHERE_EVAL_HOOK" --state "$EVAL_STATE" --print-dir
+  )"
+  [ -n "$dir" ]
+  SOMEWHERE_SCORECARD_COMMIT="$SCORECARD_COMMIT" "$eval_bin" scorecard --out "$SCORECARD" "$dir"
+  exit 0
+fi
+
+key_inputs() {
+  printf 'v1 %s %s %s\n' "$(uname -s)" "$(uname -m)" "$(hostname)"
+  sha256 "$eval_bin" "$SOMEWHERE_SWD_HARNESS" | awk '{print $1}'
+  if [ -d "$cli_dir/internal/eval/tasks" ]; then
+    find "$cli_dir/internal/eval/tasks" -type f | LC_ALL=C sort | while IFS= read -r f; do
+      printf '%s ' "${f#"$cli_dir"/}"
+      sha256 "$f" | awk '{print $1}'
+    done
+  fi
+}
+
+cache_key="$(key_inputs | sha256 | awk '{print $1}')"
+cache_file="$SOMEWHERE_EVAL_CACHE_DIR/$cache_key.jsonl"
+
+if [ "$SOMEWHERE_EVAL_FRESH" != "1" ] && [ -s "$cache_file" ]; then
+  echo "eval-quick: cached scripted evaluation (${cache_key:0:12}) -> $SCORECARD"
+  python3 - "$cache_file" "$SCORECARD" "$SCORECARD_COMMIT" <<'PY'
+import json, sys
+src, dst, commit = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(src, "r", encoding="utf-8") as fin, open(dst, "a", encoding="utf-8") as fout:
+    for line in fin:
+        line = line.strip()
+        if not line:
+            continue
+        obj = json.loads(line)
+        obj["commit"] = commit
+        fout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+PY
+  exit 0
+fi
+
+dir="$(
+  SOMEWHERE_SCORECARD_COMMIT="$SCORECARD_COMMIT" \
+  SOMEWHERE_SWD_HARNESS="$SOMEWHERE_SWD_HARNESS" \
+    "$eval_bin" run --all --trials 1 --state "$EVAL_STATE" --print-dir
+)"
+[ -n "$dir" ]
+
+tmp_out="$(mktemp)"
+trap 'rm -f "$tmp_out"' EXIT
+SOMEWHERE_SCORECARD_COMMIT="$SCORECARD_COMMIT" "$eval_bin" scorecard --out "$tmp_out" "$dir"
+cat "$tmp_out" >>"$SCORECARD"
+
+mkdir -p "$SOMEWHERE_EVAL_CACHE_DIR"
+tmp_cache="$(mktemp "$SOMEWHERE_EVAL_CACHE_DIR/.tmp.XXXXXX")"
+cp "$tmp_out" "$tmp_cache"
+mv "$tmp_cache" "$cache_file"

@@ -1,0 +1,1147 @@
+{
+  "budget": {
+    "bytes": 8192
+  },
+  "contract_version": 9,
+  "contradictions": [],
+  "coverage": [
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "source": "registry",
+      "status": "checked"
+    }
+  ],
+  "cursor": "dmn_00000000000000000000000001:1:36",
+  "fold": "sha256:fc31898aa6069b669b97f85db4e8a4007bfe4495b0c54d681fe39cf9609d6ea9",
+  "omissions": {
+    "rows": 0
+  },
+  "rows": [
+    {
+      "availability": {
+        "available": true,
+        "decision": "allow",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "build.plan.v1",
+      "effect": "repeatable_read",
+      "example": {
+        "arguments": {
+          "component": "notification",
+          "machine": "apple/int-9313"
+        },
+        "reads": [
+          {
+            "arguments": {
+              "component": "notification",
+              "machine": "apple/int-9313"
+            },
+            "view": "build-plan"
+          }
+        ],
+        "result": {
+          "component": "notification",
+          "machine": "apple/int-9313",
+          "status": "checked"
+        }
+      },
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "instance": "local",
+      "leases": [],
+      "max_result_bytes": 4096,
+      "prerequisites": [
+        {
+          "detail": "Name it as provider/name, as the machines View shows it.",
+          "fix": {
+            "kind": "view",
+            "title": "Read the machines View",
+            "view": "machines"
+          },
+          "holds": true,
+          "name": "machine named exactly"
+        },
+        {
+          "detail": "A stopped machine is reported as stopped and left stopped.",
+          "holds": false,
+          "name": "machine running"
+        }
+      ],
+      "restart_limit": 5,
+      "schema_in": "sha256:7fbf911458dd0e588dcf17b3cdf57ce92e62332282b86486d9a2b2dbe55861da",
+      "schema_out": "sha256:0841ed051ad6c05d640a3a11f2ee5f5b2f59cfc9cb956dd111bee791795833e6",
+      "selection": {
+        "avoid_when": "To build: a plan runs, installs, writes and locks nothing; the build runs inside the machine as forge stack build, which executes this plan.",
+        "use_when": "Before building a component in a machine, or to explain a build: read the plan it would run, its JDK, argv, directories, limits, outputs, preparation writes and missing inputs, then read the build-plan View."
+      },
+      "summary": "Resolve the plan a build of one component in a running machine would run (steps, JDK, argv, directories, limits, outputs, writes, missing inputs) without running, writing or locking anything, into the build-plan View.",
+      "views_to_read_first": [
+        {
+          "view": "machines"
+        }
+      ],
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "allow",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "build.records.observe.v1",
+      "effect": "repeatable_read",
+      "example": {
+        "arguments": {
+          "machine": "apple/int-9313"
+        },
+        "reads": [
+          {
+            "arguments": {
+              "machine": "apple/int-9313"
+            },
+            "view": "build-record"
+          },
+          {
+            "arguments": {
+              "selector": "/records"
+            },
+            "view": "evidence"
+          }
+        ],
+        "result": {
+          "machine": "apple/int-9313",
+          "status": "checked"
+        }
+      },
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "instance": "local",
+      "leases": [],
+      "max_result_bytes": 4096,
+      "prerequisites": [
+        {
+          "detail": "Name it as provider/name, as the machines View shows it.",
+          "fix": {
+            "kind": "view",
+            "title": "Read the machines View",
+            "view": "machines"
+          },
+          "holds": true,
+          "name": "machine named exactly"
+        }
+      ],
+      "restart_limit": 5,
+      "schema_in": "sha256:c41226b3ceb8da8be8c03644b3ca9521a15c8b8453c53a3881d37c90f235ff38",
+      "schema_out": "sha256:0302a652a7b63c17d850c8750a85d4e4b218fe7e73aed03a2981d6c568fd3ca8",
+      "selection": {
+        "avoid_when": "Rebuilding to find out why a build failed; the record and its log already say.",
+        "use_when": "A build in a machine failed or seems slow: read each build's last record with its failure kind (missing JDK, dependency, compilation, timeout, OOM), then the build-record View and the evidence of a failed build's log."
+      },
+      "summary": "Read the newest record of every build a running machine ran, each with its failure kind and the end of its log, into the build-record View.",
+      "views_to_read_first": [
+        {
+          "view": "machines"
+        }
+      ],
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "allow",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "diagnosis.network.v1",
+      "effect": "repeatable_read",
+      "example": {
+        "arguments": {
+          "machine": "apple/int-9313"
+        },
+        "reads": [
+          {
+            "arguments": {
+              "machine": "apple/int-9313",
+              "profile": "network"
+            },
+            "view": "diagnosis"
+          },
+          {
+            "arguments": {
+              "selector": "/diagnosis/findings"
+            },
+            "view": "evidence"
+          }
+        ],
+        "result": {
+          "findings": 1,
+          "machine": "apple/int-9313",
+          "profile": "network",
+          "verdict": "fault_found"
+        }
+      },
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "instance": "local",
+      "leases": [],
+      "max_result_bytes": 4096,
+      "prerequisites": [
+        {
+          "detail": "Name it as provider/name, as the machines View shows it.",
+          "fix": {
+            "kind": "view",
+            "title": "Read the machines View",
+            "view": "machines"
+          },
+          "holds": true,
+          "name": "machine named exactly"
+        }
+      ],
+      "restart_limit": 5,
+      "schema_in": "sha256:acab4cdeaa4395483edf29f8aadf66563ae3fd9eb6bf5b1c073347fe974bfe5e",
+      "schema_out": "sha256:8634e950cd0cc23fef0c109681c4f96337cfb90707badfbfb2585fff7f31ef73",
+      "selection": {
+        "avoid_when": "Changing VPN rules or restarting the gateway before this names the broken leg; a stopped machine, which it reports and leaves stopped.",
+        "use_when": "A guest cannot reach internal services or package registries: it checks the VPN tunnel, host routes, guest resolvers and configured account endpoints, then read the diagnosis View for findings and recoveries."
+      },
+      "summary": "Diagnose guest network and internal service reachability from the VPN tunnel, host routes, guest resolvers and configured endpoints, into the diagnosis View.",
+      "views_to_read_first": [
+        {
+          "view": "machines"
+        }
+      ],
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "allow",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "facts.observe.v1",
+      "effect": "repeatable_read",
+      "example": {
+        "arguments": {
+          "fields": [
+            "checkout",
+            "toolchain"
+          ],
+          "machine": "apple/int-9313",
+          "repo": "mis"
+        },
+        "reads": [
+          {
+            "arguments": {
+              "fields": "checkout,toolchain",
+              "machine": "apple/int-9313",
+              "repo": "mis"
+            },
+            "view": "facts"
+          }
+        ],
+        "result": {
+          "fields": [
+            "checkout",
+            "toolchain"
+          ],
+          "machine": "apple/int-9313",
+          "state": "running",
+          "status": "checked"
+        }
+      },
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "instance": "local",
+      "leases": [],
+      "max_result_bytes": 4096,
+      "prerequisites": [
+        {
+          "detail": "Name it as provider/name, as the machines View shows it; a bare name two providers share is refused.",
+          "fix": {
+            "kind": "view",
+            "title": "Read the machines View",
+            "view": "machines"
+          },
+          "holds": true,
+          "name": "machine named exactly"
+        },
+        {
+          "detail": "A stopped machine is read as stopped and left stopped; its facts need it running.",
+          "holds": false,
+          "name": "machine running"
+        }
+      ],
+      "restart_limit": 5,
+      "schema_in": "sha256:a9d4bf3542f9489339fa05d0c9bc37c884ea0f38d54f46d225de4fa7ba7cc0e3",
+      "schema_out": "sha256:0a62c5482bd2755552c34b445be52792426daf4efde8be4b8b5953f0b0d0449a",
+      "selection": {
+        "avoid_when": "To start a stopped machine: a facts read never starts one and reports it stopped; start it with machine.start.v1 first if the person allows. Asking every group when one answers the question.",
+        "use_when": "Before working in a machine or diagnosing it: read its checkout, toolchain, listeners, readiness, database and configuration facts, selecting the repository and groups you need, then read the facts View."
+      },
+      "summary": "Read a running machine's focused facts (checkout, toolchain, listeners, readiness, database, configuration) without starting it, into the facts View.",
+      "views_to_read_first": [
+        {
+          "view": "machines"
+        }
+      ],
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "allow",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "inventory.observe.v1",
+      "effect": "repeatable_read",
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "instance": "local",
+      "leases": [],
+      "max_result_bytes": 4096,
+      "prerequisites": [
+        {
+          "detail": "The machines View holds this read's rows with their coverage.",
+          "fix": {
+            "kind": "view",
+            "title": "Read the machines View",
+            "view": "machines"
+          },
+          "holds": true,
+          "name": "machines View read"
+        }
+      ],
+      "restart_limit": 5,
+      "schema_in": "sha256:538a77a668421696b60e2b2f8374f2f10bc8579deb3aaecfb02ae2398a1c1121",
+      "schema_out": "sha256:2451ea4bd013e5b39b40678c63ea57ea63edc6454d0abe062cea41a35843150e",
+      "selection": {
+        "avoid_when": "Calling it yourself: only the daemon's owner may trigger the daemon's own observations.",
+        "use_when": "The daemon runs this read on its schedule; read the machines View, and ask it with freshness current for an early read."
+      },
+      "summary": "Read one provider instance's machines into the machines and hosts Views.",
+      "views_to_read_first": [
+        {
+          "view": "machines"
+        }
+      ],
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "ask",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "kernel.agent.loaded.v1",
+      "effect": "idempotent_write",
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "leases": [],
+      "max_result_bytes": 4096,
+      "prerequisites": [],
+      "restart_limit": 5,
+      "schema_in": "sha256:3af745f10af61391c421c915e9eec669c3a87c2da1b31fe74133aea3e6cbc947",
+      "schema_out": "sha256:c8e5b7d9361ac285d79f4e145f066eb433bd55085049ec9083dd58add5710643",
+      "selection": {
+        "avoid_when": "Nothing changed in what it holds since its last record.",
+        "use_when": "An agent records which capabilities it holds for an Operation, by ID and input schema digest."
+      },
+      "summary": "Record the capabilities an agent holds for an Operation, priced at the log's cursor.",
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "ask",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "kernel.approval.save.v1",
+      "effect": "idempotent_write",
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "leases": [],
+      "max_result_bytes": 4096,
+      "prerequisites": [],
+      "restart_limit": 5,
+      "schema_in": "sha256:d8b4922fb85ffc8e4ab27080b94458e13258e447ca4d649abb5c11b9602ce0f5",
+      "schema_out": "sha256:b9fa123d4939752ede1cbab7989d5cc336cb75413d45b37cf0abf0c5027fad09",
+      "selection": {
+        "avoid_when": "You mean to allow the action this time only: reply once. An agent run never saves an approval; only the person it acts for does.",
+        "use_when": "Never directly: the kernel submits it when the person an ask is addressed to replies always through kernel.operation.answer.v1, saving the ask's save_pattern."
+      },
+      "summary": "Save the approval a person's always reply to an ask offered, so the next identical Intent runs without asking.",
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "ask",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "kernel.daemon.enroll.v1",
+      "effect": "idempotent_write",
+      "example": {
+        "arguments": {
+          "roles": [
+            "authority",
+            "catalogue"
+          ]
+        },
+        "result": {
+          "peer": {
+            "daemon": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+            "epoch": 4,
+            "node": "nK3v8Qp2Lw11CNTRL",
+            "roles": [
+              "authority",
+              "catalogue"
+            ],
+            "self": true
+          }
+        }
+      },
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "leases": [],
+      "max_result_bytes": 4096,
+      "prerequisites": [
+        {
+          "detail": "The daemon's tailnet node has logged in, so its Tailscale identity can be derived from it; nothing a request sends is trusted.",
+          "fix": {
+            "arguments": {
+              "subject": "daemon"
+            },
+            "kind": "view",
+            "title": "Read the readiness View",
+            "view": "readiness"
+          },
+          "holds": true,
+          "name": "tailnet joined"
+        },
+        {
+          "detail": "The peers View shows who holds each daemon ID; a claim of a held ID from another identity is quarantined, never merged.",
+          "fix": {
+            "kind": "view",
+            "title": "Read the peers View",
+            "view": "peers"
+          },
+          "holds": true,
+          "name": "peers read"
+        }
+      ],
+      "restart_limit": 5,
+      "schema_in": "sha256:a37c837233bcced37d36871a76f9166f2d0721361b3635932d4db17738530286",
+      "schema_out": "sha256:103a5c5128b99b6a47067b02548228d96db4afb937cf153ccb40e88f1c14b3eb",
+      "selection": {
+        "avoid_when": "Before the daemon's tailnet node has joined (forge readiness daemon shows the login step); to rename a daemon or change its address, which are mutable attributes, not identity.",
+        "use_when": "Joining a host to the fleet: enroll the daemon on itself with the roles it serves, then enroll each peer by its tailnet name on every daemon that will replicate it."
+      },
+      "summary": "Enroll this daemon, or the daemon at a tailnet address, binding its ID and epoch to its authenticated Tailscale identity with the roles approved, into the peers View.",
+      "views_to_read_first": [
+        {
+          "arguments": {
+            "subject": "daemon"
+          },
+          "view": "readiness"
+        },
+        {
+          "view": "peers"
+        }
+      ],
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "ask",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "kernel.daemon.revoke.v1",
+      "effect": "idempotent_write",
+      "example": {
+        "arguments": {
+          "daemon": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9"
+        },
+        "result": {
+          "peer": {
+            "daemon": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+            "revoked_at": "2026-11-04T09:12:00Z"
+          }
+        }
+      },
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "leases": [],
+      "max_result_bytes": 4096,
+      "prerequisites": [
+        {
+          "detail": "The peers View lists the daemon, not revoked and not this daemon itself.",
+          "fix": {
+            "kind": "view",
+            "title": "Read the peers View",
+            "view": "peers"
+          },
+          "holds": true,
+          "name": "peer enrolled"
+        }
+      ],
+      "restart_limit": 5,
+      "schema_in": "sha256:eb91d7280772946f00b70aabdd2b1e1fa79ec21604e0d51f43722e03e413c0a1",
+      "schema_out": "sha256:285bcda846d44659482e3c1e153ccdcb323d8b05862950cb00296fb4d1273781",
+      "selection": {
+        "avoid_when": "A host that is only unreachable: its rows stay with their age, labelled stale, and come back current when it answers.",
+        "use_when": "A host is retired, lost or no longer trusted: its sessions are refused and its rows leave the catalogue Views."
+      },
+      "summary": "Revoke an enrolled daemon: its sessions are refused and its rows leave the catalogue Views; its peers View row keeps the enrollment with revoked_at.",
+      "views_to_read_first": [
+        {
+          "view": "peers"
+        }
+      ],
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "ask",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "kernel.delegation.grant.v1",
+      "effect": "idempotent_write",
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "leases": [],
+      "max_result_bytes": 4096,
+      "prerequisites": [],
+      "restart_limit": 5,
+      "schema_in": "sha256:f6ab7a19591bc7de5decc2659a338996453599775ef9e410323117fc33c40c16",
+      "schema_out": "sha256:eac187702dd349b05824d6bcfa061cfbda35e63fe01c8f74c3ffe15d12277a2a",
+      "selection": {
+        "avoid_when": "The run already holds a grant in force; renew it from the decisions queue when asked.",
+        "use_when": "A person delegates a ceiling to an agent run until an expiry, before the run acts for them."
+      },
+      "summary": "Delegate a ceiling to an agent run until an expiry, renewed only when the person confirms.",
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "ask",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "kernel.operation.abandon.v1",
+      "effect": "idempotent_write",
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "leases": [],
+      "max_result_bytes": 4096,
+      "prerequisites": [],
+      "restart_limit": 5,
+      "schema_in": "sha256:cd5213be72960fc316d7f8ff5d8f87b295e9bf9376a554dc86627546a3c9dcf5",
+      "schema_out": "sha256:a029ed1578bd2ec297a5fc57f02da6b48bdb6b9044807a1270c95442230b620e",
+      "selection": {
+        "avoid_when": "It can still finish, be cancelled or migrate.",
+        "use_when": "An Operation in flight pins code that must go and cannot migrate."
+      },
+      "summary": "Fail an Operation in flight, recording the consequence, so the code it pins may go.",
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "ask",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "kernel.operation.answer.v1",
+      "effect": "idempotent_write",
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "leases": [],
+      "max_result_bytes": 4096,
+      "prerequisites": [],
+      "restart_limit": 5,
+      "schema_in": "sha256:b5bccc12ec03bc1d4a36954d16c68341a81b0574414090108dae2062ddd578b1",
+      "schema_out": "sha256:13da16af5ceb66549c42f039c8c9704a4688a4c535c5c6803edfa9303a4f7453",
+      "selection": {
+        "avoid_when": "The ask was raised under your own delegation: the person it acts for answers it.",
+        "use_when": "An ask addressed to you waits in the decisions View: reply once, always or reject, keyed by its answer key."
+      },
+      "summary": "Answer the question a waiting Operation asked.",
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "ask",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "kernel.operation.cancel.v1",
+      "effect": "idempotent_write",
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "leases": [],
+      "max_result_bytes": 4096,
+      "prerequisites": [],
+      "restart_limit": 5,
+      "schema_in": "sha256:c02141ee6c24f37e16ed1794d8d086b495bbb2b2ee23e900da6f2882139e6f89",
+      "schema_out": "sha256:2e346c8a7af941e39a3ade2d89b65023a10826e2107f3b70d5fd04c6cff68bb0",
+      "selection": {
+        "avoid_when": "The Operation has settled; undo a settled one instead.",
+        "use_when": "An Operation you started should stop: it stops cooperatively at its next safe point."
+      },
+      "summary": "Ask a running Operation to stop.",
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "ask",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "kernel.operation.give-way.v1",
+      "effect": "idempotent_write",
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "leases": [],
+      "max_result_bytes": 4096,
+      "prerequisites": [],
+      "restart_limit": 5,
+      "schema_in": "sha256:72c8645139efff54dcf890310979bcc6aee1bfe3f33dbeca0546f27902068a8f",
+      "schema_out": "sha256:451234b3dcc84c5adf1ece847cf7731118aa661ffba036f028582d32a00d3624",
+      "selection": {
+        "avoid_when": "Anyone but the daemon's owner: it is refused.",
+        "use_when": "The daemon's owner installs a new build: forge daemon install sends it."
+      },
+      "summary": "Ask the daemon to finish its phases in flight and stop for the next build.",
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "ask",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "kernel.operation.migrate.v1",
+      "effect": "idempotent_write",
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "leases": [],
+      "max_result_bytes": 4096,
+      "prerequisites": [],
+      "restart_limit": 5,
+      "schema_in": "sha256:de457fa4a7a0e38368a5da502f7d21ecc9125a8a275ec35426a622dbec27a787",
+      "schema_out": "sha256:08bf2f3b88e6449ee71a4027a06134954af42a3004aefe6d14a6fefbd54f4120",
+      "selection": {
+        "avoid_when": "No migration step exists; abandon it, recording the consequence.",
+        "use_when": "The generations View shows an Operation in flight pinned to an earlier schema with a migration step."
+      },
+      "summary": "Move an Operation in flight to the current Generation through its checked-in migration step.",
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "ask",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "kernel.operation.note.v1",
+      "effect": "idempotent_write",
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "leases": [],
+      "max_result_bytes": 4096,
+      "prerequisites": [],
+      "restart_limit": 5,
+      "schema_in": "sha256:941cb10695b8fb991afeaa37c92ee37db52f50857c786df6c62bb4f477853c91",
+      "schema_out": "sha256:fc8159aead4a6288ca4613a2a34982de3fa6e2bcee71e9787d1d9e333a032732",
+      "selection": {
+        "avoid_when": "You mean to record a fact: notes are shown apart and are never authoritative.",
+        "use_when": "An agent records its conclusion, a hypothesis or a handover on an Operation it ran, written against the number of notes it read. The Operation is the op_ ID its call's result names first. Name by ID every Operation and evidence reference the note rests on, the one it is written on included: \"this Operation\" cites nothing."
+      },
+      "summary": "Add an agent's note to an Operation: shown apart from verified entries, never authoritative.",
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "ask",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "kernel.operation.queue.v1",
+      "effect": "idempotent_write",
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "leases": [],
+      "max_result_bytes": 4096,
+      "prerequisites": [],
+      "restart_limit": 5,
+      "schema_in": "sha256:fe2366d0bee876e11a255e3566e4701b4e6f27c3fceb17196a6954407d538602",
+      "schema_out": "sha256:196e27a62bf783dab5e1f0ba2b33ee180ba8d1898816085062b9a7e59407f814",
+      "selection": {
+        "avoid_when": "The change must reach the step running now: nothing can, since no steer or queue enters an effect.",
+        "use_when": "A running Operation whose capability declares when_busy steer or queue should take changed arguments once its current step has finished."
+      },
+      "summary": "Change a running Operation's steerable arguments once it is idle, between its steps.",
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "ask",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "kernel.operation.steer.v1",
+      "effect": "idempotent_write",
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "leases": [],
+      "max_result_bytes": 4096,
+      "prerequisites": [],
+      "restart_limit": 5,
+      "schema_in": "sha256:c21ce9c64b4cd9ff0de960d74c5e6b6a2a022f3fcc21d64bb41cd59b9f645847",
+      "schema_out": "sha256:022dd8b479d148dc38e3bbb157c387ad6fa8185078b1c4e87e4618bdcad8a5ae",
+      "selection": {
+        "avoid_when": "Its capability declares when_busy queue or reject, or the change is to what the Operation acts on: cancel it and start another.",
+        "use_when": "A running Operation whose capability declares when_busy steer should take changed arguments before its next step, such as a provision that must continue offline."
+      },
+      "summary": "Change a running Operation's steerable arguments at its next safe boundary, without cancelling it.",
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "ask",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "kernel.operation.trigger.v1",
+      "effect": "idempotent_write",
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "leases": [],
+      "max_result_bytes": 4096,
+      "prerequisites": [],
+      "restart_limit": 5,
+      "schema_in": "sha256:7b66a58749e773322d02c9c1556aad23d77a036b69d0e21e2a20b59d84defdd3",
+      "schema_out": "sha256:3de775532d276909ae5e2742af72fadbdaa449be880e7bc6e66dcf9e163327ce",
+      "selection": {
+        "avoid_when": "Anyone but the daemon's owner: a current read of a View asks for it instead.",
+        "use_when": "The daemon's owner wants a recurring observation to read now rather than on its schedule."
+      },
+      "summary": "Schedule a recurring Operation's next read now; the read decides what changed.",
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "ask",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "kernel.operation.undo.v1",
+      "effect": "idempotent_write",
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "leases": [],
+      "max_result_bytes": 4096,
+      "prerequisites": [],
+      "restart_limit": 5,
+      "schema_in": "sha256:cffd62b644d03e332e4330b32622a8c22732281716d7e4e5300c1d815be97165",
+      "schema_out": "sha256:88082365ca072eb82563541e0a3a0bf97df63cc3ab1a4d6f9ded741a88215fea",
+      "selection": {
+        "avoid_when": "Nothing declares its compensation; the refusal names the effect that remains.",
+        "use_when": "A settled Operation whose capability declares a compensation should be reversed."
+      },
+      "summary": "Reverse a settled Operation through the capability its own declares as its compensation.",
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "allow",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "callers": [
+        "model",
+        "tool"
+      ],
+      "capability": "machine.start.v1",
+      "effect": "reconcilable_write",
+      "example": {
+        "arguments": {
+          "machine": "apple/int-9313",
+          "resource_generation": 15
+        },
+        "result": {
+          "changed": true,
+          "state": "running"
+        }
+      },
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "instance": "local",
+      "lease_declarations": [
+        {
+          "kind": "resource",
+          "mode": "exclusive_write"
+        }
+      ],
+      "leases": [
+        "resource"
+      ],
+      "max_result_bytes": 4096,
+      "prerequisites": [
+        {
+          "detail": "The machines View lists it with its resource generation.",
+          "fix": {
+            "kind": "view",
+            "title": "Read the machines View",
+            "view": "machines"
+          },
+          "holds": true,
+          "name": "machine exists"
+        },
+        {
+          "detail": "Send resource_generation from the machines View; a stale value is refused as stale-generation.",
+          "holds": true,
+          "name": "resource generation sent"
+        }
+      ],
+      "restart_limit": 5,
+      "schema_in": "sha256:d7d4a8465f17a6750a4931714ffa4b6cc784d513cfc4d7cbe98c381cf28a73a5",
+      "schema_out": "sha256:853306dd5805a705b24384a064704740daec9a674012f791111a3ad3df515355",
+      "selection": {
+        "avoid_when": "The machine is missing; create it first. A running machine needs no start.",
+        "use_when": "The machine exists and is stopped."
+      },
+      "summary": "Start a stopped machine and wait until its provider reports it running.",
+      "views_to_read_first": [
+        {
+          "view": "machines"
+        }
+      ],
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "allow",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "callers": [
+        "model",
+        "tool"
+      ],
+      "capability": "machine.stop.v1",
+      "effect": "reconcilable_write",
+      "example": {
+        "arguments": {
+          "machine": "apple/int-9313",
+          "resource_generation": 15
+        },
+        "result": {
+          "changed": true,
+          "state": "stopped"
+        }
+      },
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "instance": "local",
+      "lease_declarations": [
+        {
+          "kind": "resource",
+          "mode": "exclusive_write"
+        }
+      ],
+      "leases": [
+        "resource"
+      ],
+      "max_result_bytes": 4096,
+      "prerequisites": [
+        {
+          "detail": "The machines View lists it with its resource generation.",
+          "fix": {
+            "kind": "view",
+            "title": "Read the machines View",
+            "view": "machines"
+          },
+          "holds": true,
+          "name": "machine exists"
+        },
+        {
+          "detail": "Send resource_generation from the machines View; a stale value is refused as stale-generation.",
+          "holds": true,
+          "name": "resource generation sent"
+        }
+      ],
+      "restart_limit": 5,
+      "schema_in": "sha256:10e6d4e5cd0eb245e5dd39a001cbb0d57702f5d68b6db24b0f938a73f02ad1fd",
+      "schema_out": "sha256:4f7873107e9e08b4e6320f2bc006ca1be2e53e393585f0626c08b5f401c50a5c",
+      "selection": {
+        "avoid_when": "The machine is already stopped, or another Operation holds it.",
+        "use_when": "The machine is running and nothing needs it now."
+      },
+      "summary": "Stop a running machine and wait until its provider reports it stopped.",
+      "views_to_read_first": [
+        {
+          "view": "machines"
+        }
+      ],
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "ask",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "placement.apply.v1",
+      "compensates": "placement.release.v1",
+      "effect": "idempotent_write",
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "lease_declarations": [
+        {
+          "kind": "resource",
+          "mode": "exclusive_write"
+        }
+      ],
+      "leases": [
+        "resource"
+      ],
+      "max_result_bytes": 4096,
+      "prerequisites": [
+        {
+          "detail": "Send the plan's apply member; an expired plan or a moved Generation is refused and needs a new plan.",
+          "holds": true,
+          "name": "fresh plan"
+        }
+      ],
+      "restart_limit": 5,
+      "schema_in": "sha256:d3fc2fd5d406ed2bb162db6bc468a09bd455f6a847f48b71cd4e5c0df2dc86dd",
+      "schema_out": "sha256:3e3e9816599ca9893121c1ab9ee02a39f3055dba4a84131f43f20ad17343b172",
+      "selection": {
+        "avoid_when": "The plan expired or selected nothing; plan again.",
+        "use_when": "A fresh placement.plan.v1 selected an instance; send its apply arguments unchanged."
+      },
+      "summary": "Admit a placement plan's memory on its selected instance at that instance's own daemon: the requirements are evaluated again and the memory reserved atomically, refused when the plan expired or a Generation it read moved.",
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "allow",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "placement.plan.v1",
+      "effect": "repeatable_read",
+      "example": {
+        "arguments": {
+          "architecture": "amd64",
+          "memory_mib": 8192,
+          "persistence": "persistent"
+        },
+        "result": {
+          "status": "checked"
+        }
+      },
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "leases": [],
+      "max_result_bytes": 4096,
+      "prerequisites": [],
+      "restart_limit": 5,
+      "schema_in": "sha256:06c9a7f96b97faec08ad1d5fcc164d2d5e4da7808e6faead464b968ffbb23cdc",
+      "schema_out": "sha256:519ea3722d17d0e9e1c1fbd425e7748bc9af557f00fa46a267fec82cdb3b348a",
+      "selection": {
+        "avoid_when": "The machine already exists; wake it instead.",
+        "use_when": "Before creating compute anywhere, to see which instances fit and why the others do not."
+      },
+      "summary": "Plan where compute goes: every provider instance across the fleet accepted or rejected against the requirements with its reasons and price, the first fit selected, and the Generations read with an expiry. It reserves nothing.",
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "ask",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "placement.release.v1",
+      "effect": "idempotent_write",
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "lease_declarations": [
+        {
+          "kind": "resource",
+          "mode": "exclusive_write"
+        }
+      ],
+      "leases": [
+        "resource"
+      ],
+      "max_result_bytes": 4096,
+      "prerequisites": [],
+      "restart_limit": 5,
+      "schema_in": "sha256:bb42ffe84cdea33fd60d2cc2e29c3ebaa790fc35fa4e7a1e37ff29372beb831f",
+      "schema_out": "sha256:1cd0b1503d39b01801f20835b6485fcd1a15db1dfb6bc9934d3c9546b1e8f0b7",
+      "selection": {
+        "avoid_when": "The placement was never applied, or the compute it admitted still runs; stop that first.",
+        "use_when": "The work an applied placement admitted will not run, or has finished; name the placement from the placements View."
+      },
+      "summary": "Release an admitted placement's memory on its instance, as the apply's undo; releasing one already released changes nothing.",
+      "visibility": "shared"
+    },
+    {
+      "availability": {
+        "available": true,
+        "decision": "allow",
+        "supported": true
+      },
+      "bundle": "builtin@test",
+      "bundle_digest": "sha256:c93fb3159b60e2ab03ffc69eea9fb16614a72ab2a86b14a782695abb6cdab08f",
+      "capability": "providers.observe.v1",
+      "effect": "repeatable_read",
+      "generation": {
+        "registry": 36
+      },
+      "host": "compiled",
+      "instance": "local",
+      "leases": [],
+      "max_result_bytes": 4096,
+      "prerequisites": [
+        {
+          "detail": "The providers View holds this read's rows with their coverage.",
+          "fix": {
+            "kind": "view",
+            "title": "Read the providers View",
+            "view": "providers"
+          },
+          "holds": true,
+          "name": "providers View read"
+        }
+      ],
+      "restart_limit": 5,
+      "schema_in": "sha256:3b1529cf3da4d777b98a425518689a757d923d347c263ea07c946c972286022e",
+      "schema_out": "sha256:c30ddcf161fe68f1b5aaef4abf3ee09e0667a67fa4a527c5585ee77e69c31bfd",
+      "selection": {
+        "avoid_when": "Calling it yourself: only the daemon's owner may trigger the daemon's own observations.",
+        "use_when": "The daemon runs this read on its schedule; read the providers View, and ask it with freshness current for an early read."
+      },
+      "summary": "Read this daemon's provider instances, with their kind, constraints, capability versions, health and capacity, into the providers View.",
+      "views_to_read_first": [
+        {
+          "view": "providers"
+        }
+      ],
+      "visibility": "shared"
+    }
+  ],
+  "scope": {
+    "principal": "example@mac",
+    "registries": [
+      {
+        "registry": 36
+      }
+    ]
+  },
+  "view": "registry"
+}

@@ -1,0 +1,120 @@
+{
+  "Version": "1.104.4-t938213198-gd38c96d6a",
+  "TUN": true,
+  "BackendState": "Running",
+  "HaveNodeKey": true,
+  "AuthURL": "",
+  "TailscaleIPs": [
+    "100.64.0.4",
+    "fd7a:115c:a1e0::1000:4"
+  ],
+  "Self": {
+    "ID": "nMacosHost02CNTRL",
+    "NodeID": 1000000000000002,
+    "PublicKey": "nodekey:0000000000000000000000000000000000000000000000000000000000000000",
+    "HostName": "host-mac",
+    "DNSName": "host-mac.example.ts.net.",
+    "OS": "macOS",
+    "UserID": 2000000000000001,
+    "TailscaleIPs": [
+      "100.64.0.4",
+      "fd7a:115c:a1e0::1000:4"
+    ],
+    "AllowedIPs": [
+      "100.64.0.4/32",
+      "fd7a:115c:a1e0::1000:4/128"
+    ],
+    "Addrs": [
+      "192.0.2.1:41641",
+      "192.0.2.2:41641"
+    ],
+    "CurAddr": "",
+    "Relay": "nyc",
+    "PeerRelay": "",
+    "RxBytes": 0,
+    "TxBytes": 0,
+    "Created": "2025-09-15T18:14:48.313003995Z",
+    "LastWrite": "0001-01-01T00:00:00Z",
+    "LastSeen": "0001-01-01T00:00:00Z",
+    "LastHandshake": "0001-01-01T00:00:00Z",
+    "Online": true,
+    "ExitNode": false,
+    "ExitNodeOption": false,
+    "Active": false,
+    "PeerAPIURL": [
+      "http://100.64.0.4:51265",
+      "http://[fd7a:115c:a1e0::1000:4]:50268"
+    ],
+    "TaildropTarget": 0,
+    "NoFileSharingReason": "",
+    "Capabilities": [
+      "HTTPS://TAILSCALE.COM/s/DEPRECATED-NODE-CAPS#see-https://github.com/tailscale/tailscale/issues/11508",
+      "default-auto-update",
+      "funnel",
+      "https",
+      "https://tailscale.com/cap/file-sharing",
+      "https://tailscale.com/cap/funnel-ports?ports=443,8443,10000",
+      "https://tailscale.com/cap/is-admin",
+      "https://tailscale.com/cap/is-owner",
+      "https://tailscale.com/cap/mac-ui-v2",
+      "https://tailscale.com/cap/ssh",
+      "https://tailscale.com/cap/tailnet-lock",
+      "probe-udp-lifetime",
+      "ssh-behavior-v1",
+      "ssh-env-vars",
+      "store-appc-routes",
+      "tailnet-display-name",
+      "tailnet.maxKeyDuration"
+    ],
+    "CapMap": {
+      "default-auto-update": [
+        false
+      ],
+      "funnel": null,
+      "https": null,
+      "https://tailscale.com/cap/file-sharing": null,
+      "https://tailscale.com/cap/funnel-ports?ports=443,8443,10000": null,
+      "https://tailscale.com/cap/is-admin": null,
+      "https://tailscale.com/cap/is-owner": null,
+      "https://tailscale.com/cap/mac-ui-v2": null,
+      "https://tailscale.com/cap/ssh": null,
+      "https://tailscale.com/cap/tailnet-lock": null,
+      "probe-udp-lifetime": null,
+      "ssh-behavior-v1": null,
+      "ssh-env-vars": null,
+      "store-appc-routes": null,
+      "tailnet-display-name": [
+        "person@example.com"
+      ],
+      "tailnet.maxKeyDuration": [
+        15552000
+      ]
+    },
+    "InNetworkMap": true,
+    "InMagicSock": false,
+    "InEngine": false,
+    "KeyExpiry": "2027-01-22T05:44:24Z"
+  },
+  "Health": [],
+  "MagicDNSSuffix": "example.ts.net",
+  "CurrentTailnet": {
+    "Name": "person@example.com",
+    "StableID": "TExampleNet0CNTRL",
+    "MagicDNSSuffix": "example.ts.net",
+    "MagicDNSEnabled": true
+  },
+  "CertDomains": [
+    "host-mac.example.ts.net"
+  ],
+  "ExtraRecords": null,
+  "Peer": null,
+  "User": {
+    "2000000000000001": {
+      "ID": 2000000000000001,
+      "LoginName": "person@example.com",
+      "DisplayName": "A Person",
+      "ProfilePicURL": ""
+    }
+  },
+  "ClientVersion": null
+}

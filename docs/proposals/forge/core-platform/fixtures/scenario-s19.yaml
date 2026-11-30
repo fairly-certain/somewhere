@@ -1,0 +1,65 @@
+# Scenario S19 as data: "Die during every lookup". The acceptance test of the restart limit for
+# a reconcilable write's lookup (durability/ownership-and-reconciliation.md; finding F41). A
+# stop's answer is lost on the way back, and the daemon dies each time it asks the provider
+# what became of the stop. A lookup writes no entry, so before F41 no restart was counted and
+# the daemon asked again until the service manager's start limit stopped it.
+#
+# The stop's restart limit is five, the default, and the fault kills ten lookups. The
+# Operation must end within the limit, unknown and still owned, with no second stop.
+#
+# "With the daemon killed at every journal boundary" is the crash sweep, which kills at each
+# distinct boundary of this file and checks the thirteen invariants after every step.
+
+scenario: S19
+noun: [Operation, Lease]
+gate: [M6]
+
+setup:
+  daemons:
+    - id: dmn_A                                 # a provider that can only list what it sees
+      epoch: 1
+      provider: fake-evidence
+      provider_class: evidence_only
+      attempts: forgotten
+      machines: [{ name: evidence/int-9700, state: running, generation: 3 }]
+  principals:
+    - example@mac
+  saved_approvals:
+    - { principal: example@mac, action: "machine.*", resources: [evidence/int-9700], scope: user }
+  capabilities:
+    - { name: machine.stop.v1, effect: reconcilable_write }
+
+steps:
+  - name: the daemon will die during each of the next ten lookups of the stop
+    fault: { kill_during_lookup: { key: stop-1, times: 10 } }
+
+  - name: the stop's answer is lost, and the daemon dies during each lookup until the restart limit
+    fault: { lose_receipt: { key: stop-1 } }
+    client: cli
+    submit:
+      principal: example@mac
+      key: stop-1
+      capability: machine.stop.v1
+      arguments: { machine: evidence/int-9700 }
+    expect:
+      operation_state: { key: stop-1, state: faulted, reason: outcome-unknown }
+      restarts: 5
+      truth: { operation: stop-1, effects: 1 }
+      owner: { resource: evidence/int-9700, state: waiting, held: true, owns: [stop-1] }
+
+invariants:
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - accepted_work_has_one_owner
+  - no_second_effect_without_absence
+  - unknown_retains_ownership
+
+pass:
+  - owners(resource=evidence/int-9700).count == 1
+  - operations.get(key=stop-1).state == faulted
+  - provider.truth.effects(operation=stop-1).count == 1

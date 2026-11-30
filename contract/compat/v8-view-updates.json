@@ -1,0 +1,65 @@
+{
+  "budget": {
+    "bytes": 16384,
+    "rows": 100
+  },
+  "contract_version": 9,
+  "coverage": [
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-25T21:00:00Z",
+      "received_at": "2026-11-25T21:00:00Z",
+      "source": "updates",
+      "status": "checked"
+    }
+  ],
+  "cursor": "dmn_00000000000000000000000001:1:12",
+  "fold": "sha256:9f24d1a0b749e1b301980d3d2f8341cb94575933b419f7ad3fa9b2ee5f7c2d01",
+  "omissions": {
+    "rows": 0
+  },
+  "rows": [
+    {
+      "changes": 0,
+      "current": {
+        "available_version": "v0.42.0",
+        "channel": "stable",
+        "checked_at": "2026-11-25T21:00:00Z",
+        "current_version": "v0.42.0",
+        "key": "host",
+        "kind": "release",
+        "state": "up_to_date",
+        "update_available": false
+      },
+      "freshness": "current",
+      "key": "host",
+      "observed_at": "2026-11-25T21:00:00Z",
+      "previous": null,
+      "received_at": "2026-11-25T21:00:00Z",
+      "runs": 1,
+      "source": "updates"
+    },
+    {
+      "changes": 0,
+      "current": {
+        "client_id": "mac-legacy",
+        "client_kind": "mac-app",
+        "key": "client:mac-legacy",
+        "kind": "client",
+        "last_seen": "2026-11-25T20:59:50Z",
+        "platform": "darwin-arm64",
+        "update_driver": "sparkle",
+        "version": "0.42.0"
+      },
+      "freshness": "current",
+      "key": "client:mac-legacy",
+      "observed_at": "2026-11-25T21:00:00Z",
+      "previous": null,
+      "received_at": "2026-11-25T21:00:00Z",
+      "runs": 1,
+      "source": "updates"
+    }
+  ],
+  "view": "updates"
+}

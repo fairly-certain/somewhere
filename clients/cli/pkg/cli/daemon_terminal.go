@@ -1,0 +1,792 @@
+package cli
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/fairly-certain/somewhere/clients/cli/internal/reference"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
+	"github.com/spf13/cobra"
+	"golang.org/x/term"
+)
+
+// errTerminalAlreadySettled signals that an interactive machine.exec.v1 Operation
+// reached a terminal state before the client opened /v1/terminal/{operation}.
+var errTerminalAlreadySettled = errors.New("terminal operation already settled")
+
+// streamTerminal connects to GET /v1/terminal/{operation}, invokes onOpen once the
+// stream is attached (200 OK), and invokes onFrame for each decoded NDJSON TerminalFrame.
+func (c daemonClient) streamTerminal(ctx context.Context, opID string, onOpen func(), onFrame func(contract.TerminalFrame) error) error {
+	path := "/v1/terminal/" + url.PathEscape(opID)
+	deadline := time.Now().Add(5 * time.Second)
+	var response *http.Response
+	for {
+		resp, err := c.send(ctx, http.MethodGet, path, nil)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode == http.StatusOK {
+			response = resp
+			break
+		}
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		_ = resp.Body.Close()
+		var refused contract.ErrorResponse
+		if json.Unmarshal(data, &refused) == nil && refused.Error.Reason != nil && *refused.Error.Reason == "SW_TERMINAL_NOT_FOUND" {
+			if op, opErr := c.operation(ctx, opID); opErr == nil && terminal(op.State) {
+				return errTerminalAlreadySettled
+			}
+			if time.Now().Before(deadline) {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(25 * time.Millisecond):
+					continue
+				}
+			}
+		}
+		if refused.Error.Message != "" {
+			return &daemonRefusal{status: resp.StatusCode, operation: opID, detail: refused.Error}
+		}
+		return fmt.Errorf("swd answered GET %s with %d: %s", path, resp.StatusCode, bytes.TrimSpace(data))
+	}
+	defer func() { _ = response.Body.Close() }()
+	if onOpen != nil {
+		onOpen()
+	}
+
+	scanner := bufio.NewScanner(response.Body)
+	scanner.Buffer(make([]byte, 0, 64<<10), 4<<20)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var frame contract.TerminalFrame
+		if err := json.Unmarshal(line, &frame); err != nil {
+			return fmt.Errorf("swd sent an unreadable terminal frame: %w", err)
+		}
+		if onFrame != nil {
+			if err := onFrame(frame); err != nil {
+				return err
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return c.unreachable(err)
+	}
+	return nil
+}
+
+// writeTerminal sends one TerminalInput message to POST /v1/terminal/{operation}.
+func (c daemonClient) writeTerminal(ctx context.Context, opID string, input contract.TerminalInput) error {
+	body, err := json.Marshal(input)
+	if err != nil {
+		return err
+	}
+	path := "/v1/terminal/" + url.PathEscape(opID)
+	response, err := c.send(ctx, http.MethodPost, path, body)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode == http.StatusNoContent || response.StatusCode == http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		return nil
+	}
+	data, _ := io.ReadAll(io.LimitReader(response.Body, 1<<16))
+	var refused contract.ErrorResponse
+	if json.Unmarshal(data, &refused) == nil && refused.Error.Message != "" {
+		return &daemonRefusal{status: response.StatusCode, operation: opID, detail: refused.Error}
+	}
+	return fmt.Errorf("swd answered POST %s with %d: %s", path, response.StatusCode, bytes.TrimSpace(data))
+}
+
+// terminalWindow returns the current terminal dimensions for stdin when it is a TTY,
+// or sensible defaults (80x24) when running without a local TTY.
+func terminalWindow(stdin io.Reader) (cols, rows int, isTTY bool) {
+	if file, ok := stdin.(*os.File); ok {
+		fd := int(file.Fd())
+		if term.IsTerminal(fd) {
+			if c, r, err := term.GetSize(fd); err == nil && c > 0 && r > 0 {
+				return c, r, true
+			}
+			return 80, 24, true
+		}
+	}
+	return 80, 24, false
+}
+
+// attachTerminal bridges local stdin/stdout/stderr (and raw TTY + SIGWINCH when tty is true)
+// to /v1/terminal/{operation} until the remote command exits or ctx is cancelled.
+func (c daemonClient) attachTerminal(ctx context.Context, opID string, stdin io.Reader, stdout, stderr io.Writer, tty bool) (exitCode int, attached bool, err error) {
+	sessionCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var saved *term.State
+	fd := -1
+	if tty {
+		if file, ok := stdin.(*os.File); ok {
+			fd = int(file.Fd())
+			if term.IsTerminal(fd) {
+				if state, rawErr := term.MakeRaw(fd); rawErr == nil {
+					saved = state
+					defer func() { _ = term.Restore(fd, saved) }()
+				}
+			}
+		}
+	}
+
+	if saved != nil {
+		winch := make(chan os.Signal, 1)
+		signal.Notify(winch, syscall.SIGWINCH)
+		defer signal.Stop(winch)
+		go func() {
+			for {
+				select {
+				case <-sessionCtx.Done():
+					return
+				case <-winch:
+					if cols, rows, sizeErr := term.GetSize(fd); sizeErr == nil && cols > 0 && rows > 0 {
+						_ = c.writeTerminal(sessionCtx, opID, contract.TerminalInput{
+							Kind: contract.TerminalInputKindResize,
+							Cols: &cols,
+							Rows: &rows,
+						})
+					}
+				}
+			}
+		}()
+	}
+
+	// Start forwarding stdin only after GET /v1/terminal/{operation} returns 200 OK
+	// so POSTs never race TerminalHub registration and fail with SW_TERMINAL_NOT_FOUND.
+	stdinDone := make(chan error, 1)
+	stdinStarted := false
+	startStdin := func() {
+		stdinStarted = true
+		if stdin == nil {
+			if !tty {
+				go func() {
+					_ = c.writeTerminal(sessionCtx, opID, contract.TerminalInput{
+						Kind: contract.TerminalInputKindEOF,
+					})
+					stdinDone <- nil
+				}()
+			} else {
+				stdinDone <- nil
+			}
+			return
+		}
+		go func() {
+			chunkSize := 64 << 10
+			if tty {
+				chunkSize = 4096
+			}
+			buf := make([]byte, chunkSize)
+			var sendErr error
+			for {
+				n, readErr := stdin.Read(buf)
+				if n > 0 {
+					encoded := base64.StdEncoding.EncodeToString(buf[:n])
+					if writeErr := c.writeTerminal(sessionCtx, opID, contract.TerminalInput{
+						Kind:       contract.TerminalInputKindStdin,
+						DataBase64: &encoded,
+					}); writeErr != nil {
+						if !tty && sessionCtx.Err() == nil {
+							sendErr = writeErr
+						}
+						break
+					}
+				}
+				if readErr != nil {
+					if errors.Is(readErr, io.EOF) {
+						if eofErr := c.writeTerminal(sessionCtx, opID, contract.TerminalInput{
+							Kind: contract.TerminalInputKindEOF,
+						}); eofErr != nil && !tty && sessionCtx.Err() == nil {
+							sendErr = eofErr
+						}
+					} else if !tty && sessionCtx.Err() == nil {
+						sendErr = readErr
+					}
+					break
+				}
+				if sessionCtx.Err() != nil {
+					break
+				}
+			}
+			stdinDone <- sendErr
+		}()
+	}
+
+	sawExit := false
+	streamErr := c.streamTerminal(sessionCtx, opID, startStdin, func(frame contract.TerminalFrame) error {
+		switch frame.Kind {
+		case contract.TerminalFrameKindStdout:
+			if frame.DataBase64 != nil && stdout != nil {
+				decoded, decErr := base64.StdEncoding.DecodeString(*frame.DataBase64)
+				if decErr != nil {
+					return decErr
+				}
+				_, _ = stdout.Write(decoded)
+			}
+		case contract.TerminalFrameKindStderr:
+			if frame.DataBase64 != nil && stderr != nil {
+				decoded, decErr := base64.StdEncoding.DecodeString(*frame.DataBase64)
+				if decErr != nil {
+					return decErr
+				}
+				_, _ = stderr.Write(decoded)
+			}
+		case contract.TerminalFrameKindExit:
+			if frame.Status != nil {
+				exitCode = *frame.Status
+			}
+			sawExit = true
+		case contract.TerminalFrameKindError:
+			if frame.Error != nil {
+				return (&daemonRefusal{status: http.StatusInternalServerError, operation: opID, detail: *frame.Error}).asCLIError()
+			}
+			return clierror.New("SW_EXEC_FAILED", "terminal session failed").WithOperation(opID)
+		}
+		return nil
+	})
+	if errors.Is(streamErr, errTerminalAlreadySettled) {
+		if !tty && stdin != nil {
+			var probe [1]byte
+			if n, _ := stdin.Read(probe[:]); n > 0 {
+				return 0, false, clierror.New(
+					"SW_EXEC_STDIN_NOT_DELIVERED",
+					"the command settled before streamed stdin could be delivered; refusing to report success for unexecuted input",
+				).WithOperation(opID).WithHint("Update swd or retry without streaming stdin.")
+			}
+		}
+		return 0, false, nil
+	}
+	var stdinErr error
+	if stdinStarted {
+		select {
+		case stdinErr = <-stdinDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	if streamErr != nil {
+		return exitCode, true, streamErr
+	}
+	if stdinErr != nil && !sawExit {
+		return exitCode, true, clierror.New(
+			"SW_EXEC_STDIN_NOT_DELIVERED",
+			"failed to deliver streamed stdin to the running command",
+		).WithOperation(opID).WithCause(stdinErr)
+	}
+	if stdinErr != nil && !tty && exitCode == 0 {
+		return exitCode, true, clierror.New(
+			"SW_EXEC_STDIN_NOT_DELIVERED",
+			"streamed stdin was rejected by the daemon before completion; refusing to report exit 0",
+		).WithOperation(opID).WithCause(stdinErr)
+	}
+	return exitCode, sawExit || true, nil
+}
+
+type daemonExecRequest struct {
+	Machine        string
+	Argv           []string
+	Dir            string
+	Stdin          string
+	TimeoutSeconds int
+	Interactive    bool
+	Stream         bool
+	Key            string
+	LocalHost      string
+	StdinReader    io.Reader
+	StdoutWriter   io.Writer
+	StderrWriter   io.Writer
+}
+
+type daemonExecResult struct {
+	OperationID string
+	Machine     string
+	Provider    string
+	Status      int
+	Stdout      string
+	Stderr      string
+	Truncated   bool
+	Interactive bool
+}
+
+// ensureDaemonMachine resolves target in forged's machines View (optionally scoped to host)
+// and, when allowWake is true and the machine is not running, submits machine.start.v1 and
+// waits until it settles.
+func ensureDaemonMachine(ctx context.Context, access daemonAccess, localHost, host, target string, allowWake bool) (viewMachine, error) {
+	view, err := access.machines(ctx)
+	if err != nil {
+		return viewMachine{}, err
+	}
+	row, err := view.resolve(target, host, localHost)
+	if err != nil {
+		return viewMachine{}, err
+	}
+	if row.Observed == "running" {
+		return row, nil
+	}
+	if !allowWake {
+		return row, clierror.New("SW_MACHINE_ASLEEP", fmt.Sprintf("machine %q is %s", cmpOr(row.Fleet.Name, target), row.Observed))
+	}
+	key, err := newIntentKey()
+	if err != nil {
+		return row, err
+	}
+	startArgs := map[string]any{"machine": row.Machine}
+	if row.ProviderInstance != "" {
+		startArgs["instance"] = row.ProviderInstance
+	}
+	op, _, authority, err := access.submitRoot(ctx, capability.MachineStartV1, key, false, startArgs)
+	if err != nil {
+		return row, refusedAt(err)
+	}
+	if !terminal(op.State) {
+		op, err = access.client.follow(ctx, op.ID, authority, nil)
+		if err != nil {
+			return row, refusedAt(err)
+		}
+	}
+	if op.State != contract.OperationStateSucceeded {
+		return row, operationFailureError(op)
+	}
+	row.Observed = "running"
+	row.Fleet.State = "running"
+	if op.Result != nil {
+		if m, ok := (*op.Result)["machine"].(map[string]any); ok {
+			if r, ok := m["row"].(map[string]any); ok {
+				if addr, ok := r["address"].(string); ok && addr != "" {
+					row.Address = addr
+					row.Fleet.Address = addr
+				}
+			}
+		}
+	}
+	return row, nil
+}
+
+// resolveDaemonMachine resolves a user machine reference (9313, int-9313, or provider/name)
+// to a qualified machine and provider. Qualified references skip the full fleet View sweep;
+// bare names query forged's machines View with a targeted machine filter first.
+func resolveDaemonMachine(ctx context.Context, access daemonAccess, localHost, target string) (qualified, provider string, err error) {
+	if prov, bare, ok := strings.Cut(target, "/"); ok && prov != "" && bare != "" {
+		return prov + "/" + reference.Machine(bare), prov, nil
+	}
+	normalized := reference.Machine(target)
+	if read, quickErr := access.client.viewWithArgs(ctx, "machines", map[string]string{"machine": normalized}); quickErr == nil {
+		if view, parseErr := newMachinesView(read, nil, nil); parseErr == nil {
+			if resolved, resErr := view.resolve(target, "", localHost); resErr == nil {
+				return execTargetForRow(resolved), resolved.Fleet.Provider, nil
+			}
+		}
+	}
+	view, viewErr := access.machines(ctx)
+	if viewErr == nil {
+		if resolved, resErr := view.resolve(target, "", localHost); resErr == nil {
+			return execTargetForRow(resolved), resolved.Fleet.Provider, nil
+		}
+	}
+	if viewErr != nil {
+		return "", "", viewErr
+	}
+	return normalized, "", nil
+}
+
+func execTargetForRow(row viewMachine) string {
+	if row.ProviderInstance != "" && row.ProviderInstance != "local" && row.Fleet.Name != "" {
+		return row.ProviderInstance + "/" + row.Fleet.Name
+	}
+	return row.Machine
+}
+
+// extractArtifactPointer extracts (ref, selector, totalBytes) from a bulk-spilled
+// member object written by forged's kernel pipeline.
+func extractArtifactPointer(value any) (ref, selector string, totalBytes int64, ok bool) {
+	obj, isMap := value.(map[string]any)
+	if !isMap {
+		return "", "", 0, false
+	}
+	ref, _ = obj["artifact"].(string)
+	if ref == "" {
+		ref, _ = obj["reference"].(string)
+	}
+	if ref == "" {
+		ref, _ = obj["ref"].(string)
+	}
+	if ref == "" {
+		return "", "", 0, false
+	}
+	selector, _ = obj["selector"].(string)
+	if b, has := obj["bytes"].(float64); has {
+		totalBytes = int64(b)
+	}
+	return ref, selector, totalBytes, true
+}
+
+// hydrateExecStream populates a single stream ("stdout" or "stderr") from either an inline
+// string or a spilled evidence artifact pointer. Never silently drops content.
+func hydrateExecStream(ctx context.Context, client daemonClient, raw any, defaultSelector string) (string, error) {
+	if raw == nil {
+		return "", nil
+	}
+	if s, ok := raw.(string); ok {
+		return s, nil
+	}
+	ref, selector, totalBytes, ok := extractArtifactPointer(raw)
+	if !ok {
+		return "", nil
+	}
+	if selector == "" {
+		selector = defaultSelector
+	}
+	text, err := client.readEvidenceString(ctx, ref, selector)
+	if err != nil {
+		return "", fmt.Errorf("read spilled %s from %s (%d bytes): %w", defaultSelector, ref, totalBytes, err)
+	}
+	return text, nil
+}
+
+// hydrateExecResult populates result from op.Result, transparently fetching bulk-spilled
+// stdout/stderr or whole-result evidence artifacts so large outputs are never silently dropped.
+func hydrateExecResult(ctx context.Context, client daemonClient, op contract.Operation, result *daemonExecResult, alreadyStreamed bool) error {
+	var fields map[string]any
+	if op.Result != nil {
+		fields = *op.Result
+	}
+	// Older forged builds without bulk declarations spill the entire ExecResult object into
+	// op.Result["artifacts"] and leave machine/status/stdout/stderr absent inline.
+	if _, hasStatus := fields["status"]; !hasStatus && fields != nil {
+		if rawArtifacts, ok := fields["artifacts"].([]any); ok && len(rawArtifacts) > 0 {
+			for i := len(rawArtifacts) - 1; i >= 0; i-- {
+				ref, _, _, found := extractArtifactPointer(rawArtifacts[i])
+				if !found {
+					continue
+				}
+				obj, err := client.readEvidenceObject(ctx, ref)
+				if err != nil || obj == nil {
+					continue
+				}
+				if _, has := obj["status"]; has {
+					fields = obj
+					if !alreadyStreamed {
+						if _, hasOut := fields["stdout"]; !hasOut {
+							if s, sErr := client.readEvidenceString(ctx, ref, "/stdout"); sErr == nil {
+								fields["stdout"] = s
+							}
+						}
+						if _, hasErr := fields["stderr"]; !hasErr {
+							if s, sErr := client.readEvidenceString(ctx, ref, "/stderr"); sErr == nil {
+								fields["stderr"] = s
+							}
+						}
+					}
+					break
+				}
+			}
+		}
+	}
+	if fields == nil {
+		return nil
+	}
+	if m, ok := fields["machine"].(string); ok && m != "" {
+		result.Machine = m
+		if prov, _, has := strings.Cut(m, "/"); has && result.Provider == "" {
+			result.Provider = prov
+		}
+	}
+	if s, ok := fields["status"].(float64); ok {
+		result.Status = int(s)
+	}
+	if tr, ok := fields["truncated"].(bool); ok {
+		result.Truncated = tr
+	}
+	if !alreadyStreamed {
+		stdout, outErr := hydrateExecStream(ctx, client, fields["stdout"], "/stdout")
+		if outErr != nil {
+			return outErr
+		}
+		stderr, errErr := hydrateExecStream(ctx, client, fields["stderr"], "/stderr")
+		if errErr != nil {
+			return errErr
+		}
+		result.Stdout = stdout
+		result.Stderr = stderr
+	}
+	return nil
+}
+
+// runDaemonExec submits machine.exec.v1 to forged, optionally attaches /v1/terminal/{operation}
+// for interactive or streamed sessions, hydrates spilled artifacts transparently, and returns
+// the settled execution result.
+func runDaemonExec(ctx context.Context, access daemonAccess, req daemonExecRequest) (daemonExecResult, error) {
+	qualified, provider, err := resolveDaemonMachine(ctx, access, req.LocalHost, req.Machine)
+	if err != nil {
+		return daemonExecResult{}, err
+	}
+	useStream := req.Stream && !req.Interactive
+	args := map[string]any{
+		"machine": qualified,
+		"argv":    req.Argv,
+	}
+	if req.Dir != "" {
+		args["dir"] = req.Dir
+	}
+	if req.Stdin != "" && !req.Interactive && !useStream {
+		args["stdin"] = req.Stdin
+	}
+	if req.TimeoutSeconds > 0 {
+		args["timeout_seconds"] = req.TimeoutSeconds
+	}
+	if req.Interactive {
+		cols, rows, _ := terminalWindow(req.StdinReader)
+		termMap := map[string]any{"cols": cols, "rows": rows}
+		if termEnv := os.Getenv("TERM"); termEnv != "" {
+			termMap["term"] = termEnv
+		}
+		args["terminal"] = termMap
+	} else if useStream {
+		args["stream"] = true
+	}
+
+	key := req.Key
+	explicit := key != ""
+	if !explicit {
+		key, err = newIntentKey()
+		if err != nil {
+			return daemonExecResult{}, err
+		}
+	}
+	op, _, authority, err := access.submitRoot(ctx, capability.MachineExecV1, key, explicit, args)
+	if err != nil {
+		return daemonExecResult{}, refusedAt(err)
+	}
+
+	var result daemonExecResult
+	result.OperationID = op.ID
+	result.Machine = qualified
+	result.Provider = provider
+	result.Interactive = req.Interactive
+
+	attached := false
+	var streamOutBuf, streamErrBuf bytes.Buffer
+	if (req.Interactive || useStream) && !terminal(op.State) {
+		stdinReader := req.StdinReader
+		if useStream && stdinReader == nil {
+			stdinReader = strings.NewReader(req.Stdin)
+		}
+		var outWriter io.Writer = &streamOutBuf
+		if req.StdoutWriter != nil {
+			outWriter = io.MultiWriter(req.StdoutWriter, &streamOutBuf)
+		}
+		var errWriter io.Writer = &streamErrBuf
+		if req.StderrWriter != nil {
+			errWriter = io.MultiWriter(req.StderrWriter, &streamErrBuf)
+		}
+		exitCode, didAttach, attachErr := access.client.attachTerminal(ctx, op.ID, stdinReader, outWriter, errWriter, req.Interactive)
+		attached = didAttach
+		if attachErr != nil && ctx.Err() == nil {
+			return result, refusedAt(attachErr)
+		}
+		if ctx.Err() != nil {
+			cancelBestEffort(access, op.ID)
+			return result, clierror.New("SW_EXEC_CANCELLED", "exec cancelled").WithOperation(op.ID).WithQuiet().WithExitCode(exitOperationCancelled)
+		}
+		result.Status = exitCode
+		result.Stdout = streamOutBuf.String()
+		result.Stderr = streamErrBuf.String()
+	}
+
+	if !terminal(op.State) {
+		op, err = access.client.follow(ctx, op.ID, authority, nil)
+		if err != nil {
+			if ctx.Err() != nil {
+				cancelBestEffort(access, op.ID)
+				return result, clierror.New("SW_EXEC_CANCELLED", "exec cancelled").WithOperation(op.ID).WithQuiet().WithExitCode(exitOperationCancelled)
+			}
+			return result, refusedAt(err)
+		}
+	}
+	if op.State != contract.OperationStateSucceeded {
+		return result, operationFailureError(op)
+	}
+	if err := hydrateExecResult(ctx, access.client, op, &result, attached); err != nil {
+		return result, clierror.New("SW_EXEC_OUTPUT_TRUNCATED", err.Error()).WithOperation(op.ID).WithHint("Read the retained output with `sw view evidence --arg ref=<ev_...>`.")
+	}
+	if !attached {
+		if result.Stdout != "" && req.StdoutWriter != nil {
+			_, _ = io.WriteString(req.StdoutWriter, result.Stdout)
+		}
+		if result.Stderr != "" && req.StderrWriter != nil {
+			_, _ = io.WriteString(req.StderrWriter, result.Stderr)
+		}
+	}
+	if result.Truncated && req.StderrWriter != nil {
+		_, _ = fmt.Fprintf(req.StderrWriter, "sw: warning: output from %s was truncated (%d bytes stdout, %d bytes stderr; operation %s)\n",
+			result.Machine, len(result.Stdout), len(result.Stderr), result.OperationID)
+	}
+	return result, nil
+}
+
+func cancelBestEffort(access daemonAccess, opID string) {
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, _ = access.client.operationIntent(cancelCtx, opID, kernel.CapabilityCancel, "cancel-"+opID, map[string]any{})
+}
+
+// pushFileViaDaemonExec copies a local host file into a running guest through forged's
+// machine.exec.v1 capability. Small files travel in one non-interactive exec stdin; larger
+// files stream base64 lines with a disjoint sentinel over /v1/terminal/{operation}.
+func pushFileViaDaemonExec(ctx context.Context, access daemonAccess, localHost, qualified, localPath, remotePath string, mode os.FileMode) error {
+	data, err := os.ReadFile(localPath)
+	if err != nil {
+		return err
+	}
+	encoded := base64.StdEncoding.EncodeToString(data)
+	octalMode := fmt.Sprintf("%04o", mode.Perm())
+	if len(data) <= 1400 {
+		res, execErr := runDaemonExec(ctx, access, daemonExecRequest{
+			Machine:   qualified,
+			Argv:      []string{"sh", "-c", `set -e; mkdir -p "$(dirname "$1")"; base64 -d > "$1"; chmod "$2" "$1"`, "forge-push", remotePath, octalMode},
+			Stdin:     encoded,
+			LocalHost: localHost,
+		})
+		if execErr != nil {
+			return execErr
+		}
+		if res.Status != 0 {
+			return fmt.Errorf("guest file write failed (exit %d): %s", res.Status, strings.TrimSpace(res.Stderr))
+		}
+		return nil
+	}
+	var outBuf, errBuf bytes.Buffer
+	res, execErr := runDaemonExec(ctx, access, daemonExecRequest{
+		Machine:      qualified,
+		Argv:         []string{"sh", "-c", `set -e; mkdir -p "$(dirname "$1")"; cat > "$1"; chmod "$2" "$1"`, "forge-push", remotePath, octalMode},
+		Stream:       true,
+		LocalHost:    localHost,
+		StdinReader:  bytes.NewReader(data),
+		StdoutWriter: &outBuf,
+		StderrWriter: &errBuf,
+	})
+	if execErr != nil {
+		return execErr
+	}
+	if res.Status != 0 {
+		return fmt.Errorf("guest file stream failed (exit %d): %s", res.Status, strings.TrimSpace(errBuf.String()+res.Stderr))
+	}
+	return nil
+}
+
+func newMachineForward(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	var listenHost, key string
+	var listenPort, durationSeconds int
+	var noWait bool
+	command := &cobra.Command{
+		Use:   "forward <machine> <guest-port>",
+		Short: "Forward a loopback TCP port to a running machine through swd",
+		Long: `Submits machine.forward.v1 to swd to hold a loopback TCP port forward to a port inside a running machine
+until interrupted (Ctrl-C) or --duration elapses. Only loopback addresses (127.0.0.1, ::1, localhost) are accepted.
+For remote edge-hosted providers (such as Boat.dev), authenticates the preview session in memory (never printing
+tokens) and proxies HTTP and WebSocket traffic on loopback; ensure the guest service binds 0.0.0.0:<guest-port>
+(not 127.0.0.1).`,
+		Args:        cobra.ExactArgs(2),
+		Annotations: map[string]string{streamsAnnotation: "true"},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			guestPort, err := strconv.Atoi(args[1])
+			if err != nil || guestPort < 1 || guestPort > 65535 {
+				return clierror.New("SW_FORWARD_PORT_INVALID", "guest-port must be an integer between 1 and 65535")
+			}
+			if listenPort < 0 || listenPort > 65535 {
+				return clierror.New("SW_FORWARD_PORT_INVALID", "--listen-port must be between 0 and 65535")
+			}
+			access, err := daemon.open(cmd)
+			if err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+			localHost := localHostName(options.config)
+			qualified, _, err := resolveDaemonMachine(cmd.Context(), access, localHost, args[0])
+			if err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+			payload := map[string]any{
+				"machine":    qualified,
+				"guest_port": guestPort,
+			}
+			if listenHost != "" {
+				payload["listen_host"] = listenHost
+			}
+			if cmd.Flags().Changed("listen-port") {
+				payload["listen_port"] = listenPort
+			}
+			if durationSeconds > 0 {
+				payload["duration_seconds"] = durationSeconds
+			}
+			explicit := key != ""
+			if !explicit {
+				key, err = newIntentKey()
+				if err != nil {
+					return err
+				}
+			}
+			op, _, authority, err := access.submitRoot(cmd.Context(), capability.MachineForwardV1, key, explicit, payload)
+			if err != nil {
+				return printRefusal(cmd, options.format, refusedAt(err))
+			}
+			if noWait || terminal(op.State) {
+				return renderOperation(cmd, options, op)
+			}
+			bindHost := cmpOr(listenHost, "127.0.0.1")
+			bindPort := guestPort
+			if cmd.Flags().Changed("listen-port") {
+				bindPort = listenPort
+			}
+			if options.format == output.Table {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Forwarding %s:%d -> %s:%d (%s); press Ctrl-C to stop\n", bindHost, bindPort, qualified, guestPort, op.ID)
+			}
+			sigCtx, stopSig := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stopSig()
+			settled, err := access.client.follow(sigCtx, op.ID, authority, streamEntries(cmd, options.format))
+			if err != nil {
+				if sigCtx.Err() != nil {
+					cancelBestEffort(access, op.ID)
+					return nil
+				}
+				return printRefusal(cmd, options.format, refusedAt(err))
+			}
+			if options.format == output.JSONL {
+				return nil
+			}
+			return renderOperation(cmd, options, settled)
+		},
+	}
+	command.Flags().StringVar(&listenHost, "listen-host", "127.0.0.1", "Loopback address to bind (127.0.0.1, ::1, or localhost)")
+	command.Flags().IntVar(&listenPort, "listen-port", 0, "Local loopback port to bind (0 for ephemeral; defaults to guest-port)")
+	command.Flags().IntVar(&durationSeconds, "duration", 0, "Optional lifetime in seconds (omitted holds until Ctrl-C)")
+	command.Flags().StringVar(&key, "key", "", "Intent key; repeat to attach to the same forward Operation")
+	command.Flags().BoolVar(&noWait, "no-wait", false, "Return as soon as swd accepts the forward")
+	return command
+}

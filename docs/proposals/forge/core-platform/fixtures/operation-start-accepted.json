@@ -1,0 +1,29 @@
+{
+  "contract_version": 9,
+  "id": "op_01JBQ8M7A4C6E8G0J274N6Q8S0",
+  "authority": { "daemon": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9", "epoch": 3 },
+  "intent": { "parent": null, "principal": "example@mac", "key": "mac-app-7f3e2c1a-start-int-9313" },
+  "capability": "machine.start.v1",
+  "effect": "reconcilable_write",
+  "arguments": { "machine": "apple/int-9313", "resource_generation": 14 },
+  "pinned": {
+    "registry": 27,
+    "bundle": "sha256:7cc58c8251931ee345e321532ff906b31562eb64968c3bea4c77809eb6b2de74",
+    "schema_in": "sha256:4b7a0c9e1d2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b",
+    "schema_out": "sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
+    "configuration": 9,
+    "resource": 14,
+    "daemon_epoch": 3,
+    "contract": 9
+  },
+  "state": "accepted",
+  "cancel_requested": false,
+  "restarts": 0,
+  "restart_limit": 5,
+  "children": [],
+  "leases": ["ls_01JBQ8M7A9B1D3F5H7K9M1P3R5"],
+  "decisions": ["dec_01JBQ8M7A6D8F0H2K4M6P8R0T2"],
+  "retention": "full",
+  "accepted_at": "2026-11-03T15:04:05.012Z",
+  "cursor": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9:3:4183"
+}

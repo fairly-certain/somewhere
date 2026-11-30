@@ -1,0 +1,28 @@
+{
+  "recorded_at": "2026-11-10T16:32:40Z",
+  "request": {
+    "body": {
+      "Image": "forge-docker-test-none@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "Labels": {
+        "dev.fairlycertain.somewhere.attempt": "0123456789abcdef0123456789abcdef",
+        "dev.fairlycertain.somewhere.instance": "recording",
+        "dev.fairlycertain.somewhere.resource": "rec"
+      }
+    },
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "method": "POST",
+    "path": "/v1.56/containers/create?name=forge-docker-test-rec-missing"
+  },
+  "response": {
+    "body": {
+      "message": "No such image: forge-docker-test-none@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "headers": {
+      "Api-Version": "1.56",
+      "Content-Type": "application/json"
+    },
+    "status": 404
+  }
+}

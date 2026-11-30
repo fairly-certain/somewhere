@@ -1,0 +1,13 @@
+# Conformance configuration for the GCP Compute Engine TypeScript provider.
+# Set project and zone for your dedicated GCP project, and export GCP_ACCESS_TOKEN
+# (e.g. `export GCP_ACCESS_TOKEN=$(gcloud auth print-access-token)`) for conformance runs.
+# Under forged, the `gcp_bearer` destination refreshes short-lived tokens automatically
+# from `gcloud` on the host.
+configuration:
+  project: forge-dev
+  zone: europe-west1-b
+  machine_type: e2-standard-4
+  disk_size_gb: 50
+
+credentials:
+  gcp-compute: GCP_ACCESS_TOKEN

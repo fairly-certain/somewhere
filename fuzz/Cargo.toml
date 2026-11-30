@@ -1,0 +1,67 @@
+# Fuzz exploration with cargo-fuzz on nightly (rust-workspace.md, "Fuzz seeds"): never a
+# gate. Each target here calls a plain fuzz function from the crate it tests, whose seeds
+# under <group>/<crate>/testdata/fuzz/<function>/ replay in that crate's tests on stable. Run
+# with `make rust-fuzz`. Not a member of the root workspace, because it builds only on
+# nightly; its own lock pins libfuzzer-sys.
+[package]
+name = "sw-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+sw-digest = { path = "../core/digest", features = ["fuzz"] }
+sw-guest-protocol = { path = "../guest/guest-protocol", features = ["fuzz"] }
+sw-kernel = { path = "../core/kernel", features = ["fuzz"] }
+sw-transport = { path = "../daemon/transport", features = ["fuzz"] }
+libfuzzer-sys = "=0.4.13" # the libFuzzer driver cargo-fuzz links
+
+[workspace]
+
+# A target is <crate>-<function>, so rust-fuzz finds its seeds.
+[[bin]]
+name = "digest-canonical_len_is_the_length_of_the_canonical_form"
+path = "fuzz_targets/digest_canonical_len.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "digest-format_number_writes_the_shortest_form"
+path = "fuzz_targets/digest_format_number.rs"
+test = false
+doc = false
+bench = false
+
+# The crate's directory holds a hyphen, so rust-fuzz finds its seeds by the function's name.
+[[bin]]
+name = "guest_protocol-v2_frames_decode_to_fixed_points"
+path = "fuzz_targets/guest_protocol_v2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "digest-canonicalize_is_a_fixed_point"
+path = "fuzz_targets/digest_canonicalize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kernel-view_cut_reads_every_row_once"
+path = "fuzz_targets/kernel_view_cut.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "transport-frame_reads_back_as_one_event"
+path = "fuzz_targets/transport_frame.rs"
+test = false
+doc = false
+bench = false

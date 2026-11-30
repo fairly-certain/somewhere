@@ -1,0 +1,71 @@
+{
+  "accepted_at": "2026-11-03T15:04:05Z",
+  "arguments": {},
+  "authority": {
+    "daemon": "dmn_00000000000000000000000001",
+    "epoch": 1
+  },
+  "cancel_requested": false,
+  "capability": "vpn.connect.v1",
+  "children": [],
+  "contract_version": 9,
+  "cursor": "dmn_00000000000000000000000001:1:31",
+  "decisions": [
+    "dec_01M6GZ0NM81S1D9JQ8GS4GHR67"
+  ],
+  "effect": "idempotent_write",
+  "id": "op_01M6GZ0NM81S1D9JQ8GS4GHR68",
+  "intent": {
+    "key": "connect-1",
+    "principal": "example@mac"
+  },
+  "interaction": {
+    "account": "vpn",
+    "attempt": "attempt-1",
+    "consumer": "sw-vpnd",
+    "kind": "code_entry",
+    "place": "app",
+    "purpose": "The work VPN asked for a fresh code to connect this computer to the company network.",
+    "request": "a1b2c3",
+    "secret_path": "stdin_once",
+    "subject": "work-vpn"
+  },
+  "leases": [
+    "ls_01M6GZ0NM81S1D9JQ8GS4GHR69"
+  ],
+  "pinned": {
+    "bundle": "sha256:036523adcccbc1483e70ff15a49521ab378217bdb50ca4cdfaa4fa206d462a58",
+    "configuration": 0,
+    "contract": 9,
+    "daemon_epoch": 1,
+    "policy": "sha256:a8c2ddbd9021862c605e864ac015382257671fcb87d1fa3ff12add3686f4041e",
+    "registry": 37,
+    "schema_in": "sha256:0153eaaa98869d18fb5d365a2a7a32684abfeae0150921fa0694e74a08a62dbf",
+    "schema_out": "sha256:6560ec532d6fd1835c9d723d2990cb367c52734bc628319201dc0cac72bd9f58"
+  },
+  "restart_limit": 5,
+  "restarts": 0,
+  "retention": "full",
+  "state": "waiting",
+  "waiting": {
+    "on": "input",
+    "policy": "any",
+    "subjects": [
+      {
+        "satisfied": false,
+        "subject": "attempt:op_01M6GZ0NM81S1D9JQ8GS4GHR68/attempt-1"
+      },
+      {
+        "purpose": "attempt expiry",
+        "satisfied": false,
+        "subject": "time:2026-11-03T15:09:05Z"
+      },
+      {
+        "purpose": "check",
+        "satisfied": false,
+        "subject": "time:2026-11-03T15:04:15Z"
+      }
+    ],
+    "until": "2026-11-03T15:04:15Z"
+  }
+}

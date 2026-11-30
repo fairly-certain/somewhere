@@ -1,0 +1,10 @@
+[
+  {
+    "class": "repeatable_read",
+    "input": "{\"properties\":{\"guest\":{\"type\":\"string\"},\"path\":{\"type\":[\"string\",\"null\"]},\"resource_generation\":{\"format\":\"uint64\",\"minimum\":0,\"type\":[\"integer\",\"null\"]},\"scope\":{\"type\":[\"string\",\"null\"]},\"services\":{\"items\":true,\"type\":\"array\"}},\"required\":[\"guest\",\"services\"],\"type\":\"object\"}",
+    "input_digest": "sha256:b90cc961413ea228d50cc32b907be493be674283fabdacf78d13e4b73925767f",
+    "name": "network.verify.v1",
+    "output": "{\"properties\":{\"all_hold\":{\"type\":\"boolean\"},\"condition_subjects\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"conditions\":{\"items\":true,\"type\":\"array\"},\"guest\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"guest\",\"path\",\"all_hold\",\"conditions\",\"condition_subjects\"],\"type\":\"object\"}",
+    "output_digest": "sha256:dff43a3fc5801ddc7d6627d5966ceef3f5bbfecad757ad4254d09a85d2020e2f"
+  }
+]

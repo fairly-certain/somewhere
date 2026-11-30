@@ -1,0 +1,8 @@
+# Conformance configuration for the TypeScript reference provider against forge-testcloud.
+# Start forge-testcloud on 127.0.0.1:47101:
+#   forge-testcloud --dir /tmp/forge-ts-testcloud --addr 127.0.0.1:47101
+# Export SOMEWHERE_TESTCLOUD_TOKEN=$(cat /tmp/forge-ts-testcloud/token) and set roots to its ca.pem.
+configuration: {}
+
+credentials:
+  testcloud: SOMEWHERE_TESTCLOUD_TOKEN

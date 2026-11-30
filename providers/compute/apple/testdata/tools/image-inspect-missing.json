@@ -1,0 +1,12 @@
+{
+  "recorded": "2026-11-07 on the Mac, container 1.4.1, macOS 27.0.1",
+  "argv": [
+    "/usr/local/bin/container",
+    "image",
+    "inspect",
+    "local/none:1"
+  ],
+  "status": 1,
+  "stdout": "",
+  "stderr": "Error: image not found: local/none:1"
+}

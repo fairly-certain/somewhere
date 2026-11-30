@@ -1,0 +1,26 @@
+# GNU-only shell, for scripts that may run on a Mac (development-loop-plan.md, phase 2).
+id: shell-date-d
+language: bash
+severity: error
+message: "date -d is GNU-only: the Mac's date parses a date with -j -f"
+note: "Compute the time in the program that needs it, or branch on the date the host has."
+rule:
+  kind: command
+  all:
+    - has:
+        kind: command_name
+        regex: ^date$
+    # An argument (a field has: matches only the first argument, so none is named).
+    - has:
+        kind: word
+        any:
+          - regex: '^-[A-Za-z]*d'
+          - regex: '^--date'
+# Scripts that run only on Linux.
+ignores:
+  # The guest provisioning bundle runs inside the Linux ticket VM.
+  - clients/cli/pkg/assets/provision/guest/**
+  # The VPN boat runs on the Linux gateway guest.
+  - runtime/internal/workvpn/boat-guest.sh
+  # The Linux runtime installer runs on the Linux host only.
+  - clients/cli/pkg/assets/host/install-runtime-linux.sh

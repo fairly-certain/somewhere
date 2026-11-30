@@ -1,0 +1,18 @@
+{
+  "contract_version": 9,
+  "message": "AWS rejected this session; run sw aws login.",
+  "problem": {
+    "actions": [
+      {
+        "account": "aws",
+        "kind": "login",
+        "title": "Log in to AWS"
+      }
+    ],
+    "code": "failed",
+    "hint": "The session in example-dev-mfa is not usable. Log in again; your MFA code stays in the login helper.",
+    "message": "AWS rejected this session; run sw aws login."
+  },
+  "profile": "example-dev-mfa",
+  "state": "expired"
+}

@@ -1,0 +1,11 @@
+# Found by the Rust property test (R1 commit 11): a workflow cancelled while its remote
+# allocation ran, then the owner restarted. The interrupted allocation, a reconcilable
+# write, ended cancelled without its lookup, and the provider performed the allocation
+# afterwards: an effect with no receipt. A cancel of a reconcilable write whose effect may
+# still land now looks the receipt up first, and its outcome stands.
+seed: 0
+steps:
+  - {kind: submit, client: android, principal: example@mac, key: k-5, what: ws_apple_int-9313}
+  - {kind: cancel, client: android, principal: example@mac, key: k-5, what: cancel-1}
+  - {kind: restart_daemon, daemon: dmn_B}
+  - {kind: clock, for: 10m}

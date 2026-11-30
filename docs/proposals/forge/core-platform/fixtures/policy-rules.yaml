@@ -1,0 +1,61 @@
+# One policy layer file. The same shape is used by the default layer shipped with the build,
+# the organisation-managed layer, user (~/.config/vsware-env/policy.yaml) and workspace
+# (repo/.forge/policy.yaml). The saved approvals file is a list of patterns, not statements.
+# Modules do not write files; they supply inputs as facts (see `when`).
+#
+# Evaluation is one pure function over the statements of every layer:
+#   outcome = join of the effects of every matching statement, in the lattice
+#   none < allow < ask < deny.
+# Join is max. An allow can therefore never lower an ask or a deny from any layer, and an
+# exception to a deny is written into the deny's own selector. A final `none` is deny. Layer
+# order matters for exactly two things: which layer's ask a saved approval may satisfy, and
+# the order of the trace.
+# A saved approval is a pattern applied after the join. It turns `ask` into `allow` only if
+# it covers the question and the ask came from a layer at or below the one the person saved
+# it for. A statement marked `final: true` (organisation only) can never be satisfied by one.
+# A question outside the principal's delegation ceiling is deny before any layer is read.
+# A refresh of the organisation layer that fails keeps the last snapshot.
+#
+# Digest of this file under RFC 8785 is the `policy` Generation an Operation pins.
+
+layer: user
+version: 1
+statements:
+  - id: agents-ask-before-delete
+    when:
+      action: "machine.delete.*"
+      principal: "agent:*"
+    effect: ask
+    ask:
+      replies: [once, always, reject]
+      deadline: 20m
+      on_expiry: deny
+    reason: "Deleting machines from an agent run needs a person each time."
+
+  - id: agents-never-touch-base
+    when:
+      action: "machine.*"
+      principal: "agent:*"
+      resources: ["apple/base", "firecracker/base"]
+    effect: deny
+    # No allow elsewhere can carve an exception out of this; narrow its selector instead.
+    reason: "The base machine is rebuilt by refresh base, never by an agent."
+
+  - id: no-secrets-to-model-providers
+    when:
+      action: "information.transfer"
+      destination: "model:*"
+      facts:
+        content_class: secret
+    effect: deny
+    reason: "Protected content never leaves for a model provider."
+
+  - id: reads-are-free
+    when:
+      effect_class: repeatable_read
+    effect: allow
+
+# Selector semantics: every key present in `when` must match; absent keys match anything.
+# Strings are globs over the question field; lists match if any element matches; `facts`
+# match module inputs recorded in the Decision. No statement can refer to another file,
+# fetch anything or run code.

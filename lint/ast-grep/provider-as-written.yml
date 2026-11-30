@@ -1,0 +1,27 @@
+# Ran::provider_as_written outside the machines family (development-loop-plan.md, phase 5).
+# It names a receipt's provider as a raw string, the empty one included, and only to keep a
+# receipt byte-identical that a handler wrote before it was a verb. After it, the public
+# Ran::provider field holds a Provider that may be empty, which Provider::new never makes. The
+# machines family is the one whose old receipts wrote such strings, so it is the rule's one
+# home; forge-verb, which defines it, is the other. Every other verb names its provider with
+# Ran::provider(Provider::new(..)?), or leaves the call's.
+#
+# A plain path allowlist, with no marks: the homes are whole crates, so a mark on each site
+# would count nothing the paths do not already say. A new home is a reviewed change to the
+# ignores below.
+id: no-provider-as-written
+language: rust
+severity: error
+message: a receipt's provider is named as written outside the machines family
+note: Name the provider with Ran::provider(Provider::new(..)?), which refuses an empty name, or leave the call's. provider_as_written only keeps an old receipt (core-platform/verb-conversion.md).
+files:
+  - "**/*.rs"
+ignores:
+  - "core/verb/**"
+  - "families/machines/src/**"
+rule:
+  any:
+    - kind: field_identifier
+      regex: '^provider_as_written$'
+    - kind: identifier
+      regex: '^provider_as_written$'

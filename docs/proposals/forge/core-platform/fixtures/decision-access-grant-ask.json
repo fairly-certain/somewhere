@@ -1,0 +1,62 @@
+{
+  "contract_version": 9,
+  "id": "dec_01JDQ2A4C6E8G0J2K4N6Q8S0V2",
+  "question": {
+    "principal": "example@mac",
+    "action": "access.grant.v1",
+    "resources": [
+      "access:machine:docker/int-9313/gitlab"
+    ],
+    "destination": null,
+    "intent": {
+      "parent": null,
+      "key": "cli-01JDQ2A4C6E8G0J2L4N6Q8S0U1"
+    },
+    "delegation": null,
+    "effect_class": "idempotent_write",
+    "facts": {}
+  },
+  "layers": [
+    {
+      "layer": "default",
+      "source": "builtin@0.41.0",
+      "statement": "writes-ask",
+      "effect": "ask",
+      "join": "ask"
+    },
+    {
+      "layer": "user",
+      "source": "~/.config/vsware-env/policy.yaml",
+      "statement": null,
+      "effect": "none",
+      "join": "ask"
+    },
+    {
+      "layer": "saved",
+      "source": "~/.config/vsware-env/approvals.json",
+      "statement": "pattern access.grant.* for example@mac on access:machine:docker/int-91* does not cover access:machine:docker/int-9313/gitlab",
+      "effect": "none",
+      "join": "ask"
+    }
+  ],
+  "outcome": "ask",
+  "ask": {
+    "operation": "op_01JDQ2A4C9K1M3P5R7T9V1X3Z5",
+    "to": "example@mac",
+    "from_layer": "default",
+    "replies": [
+      "once",
+      "always",
+      "reject"
+    ],
+    "save_pattern": "access.grant.* for example@mac on access:machine:docker/int-9313/*",
+    "save_scope": "user",
+    "deadline": "2026-11-14T13:00:10Z",
+    "on_expiry": "deny"
+  },
+  "evaluated_at": "2026-11-14T12:00:10Z",
+  "pinned": {
+    "policy": "sha256:6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b"
+  },
+  "_note": "A person's grant of the gitlab destination to a Docker machine (D2). The resource names the principal and the destination, so a saved approval covers a machine's destinations by pattern and a delegation ceiling names exactly the destinations a run may grant."
+}

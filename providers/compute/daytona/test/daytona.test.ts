@@ -1,0 +1,536 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  buildForgeMetadata,
+  deriveAccountScope,
+  SW_META_ACCOUNT_SCOPE,
+  SW_META_ATTEMPT,
+  SW_META_INSTANCE,
+  SW_META_LEASE_UNTIL,
+  SW_META_MANAGED,
+  SW_META_OWNER_DAEMON,
+  SW_META_REAP_ACTION,
+  formatEconomicsSummary,
+  OutcomeUnknown,
+  selectPriceTier,
+  type HttpResponse,
+  type Net,
+} from "../../../../sdk/ts/provider-sdk/src/index.ts";
+import {
+  createDaytonaProvider,
+  DAYTONA_TIERS,
+  daytonaSnapshotNameFor,
+  DEFAULT_DAYTONA_API_BASE,
+  DEFAULT_DAYTONA_TOOLBOX_EU_BASE,
+  DEFAULT_DAYTONA_TOOLBOX_US_BASE,
+  selectToolboxDestination,
+} from "../src/provider.ts";
+import { startMockDaytona } from "./mock-daytona.ts";
+
+describe("provider-daytona manifest, routing, and economics", () => {
+  test("declares Daytona API + EU/US toolbox destinations with bearer auth and all 8 verbs", () => {
+    const app = createDaytonaProvider();
+    const { manifest } = app.manifest();
+    expect(manifest.bundle).toBe("sw-kind-daytona");
+    expect((manifest.provider as Record<string, unknown>).kind).toBe("daytona");
+    expect((manifest.provider as Record<string, unknown>).verbs).toEqual([
+      "inventory",
+      "allocate",
+      "start",
+      "stop",
+      "run",
+      "capture",
+      "restore",
+      "delete",
+    ]);
+    expect(manifest.destinations).toEqual([
+      { name: "daytona-api", base: DEFAULT_DAYTONA_API_BASE, account: "DAYTONA_API_KEY", credential: "bearer" },
+      { name: "daytona-toolbox-eu", base: DEFAULT_DAYTONA_TOOLBOX_EU_BASE, account: "DAYTONA_API_KEY", credential: "bearer" },
+      { name: "daytona-toolbox-us", base: DEFAULT_DAYTONA_TOOLBOX_US_BASE, account: "DAYTONA_API_KEY", credential: "bearer" },
+    ]);
+  });
+
+  test("selects regional toolbox destination from sandbox metadata and defaults to eu", () => {
+    expect(selectToolboxDestination({ id: "1", state: "started", toolboxProxyUrl: "https://proxy.app-eu.daytona.io/toolbox" })).toBe("daytona-toolbox-eu");
+    expect(selectToolboxDestination({ id: "2", state: "started", toolboxProxyUrl: "https://proxy.app.daytona.io/toolbox" })).toBe("daytona-toolbox-us");
+    expect(selectToolboxDestination({ id: "3", state: "started", target: "us" })).toBe("daytona-toolbox-us");
+    expect(selectToolboxDestination({ id: "4", state: "started" })).toBe("daytona-toolbox-eu");
+  });
+
+  test("generates deterministic snapshot names and accurate PAYG economics", async () => {
+    const s1 = daytonaSnapshotNameFor("daytona-eu", "k1");
+    const s2 = daytonaSnapshotNameFor("daytona-eu", "k1");
+    expect(s1).toBe(s2);
+    expect(s1).toMatch(/^forge-daytona-eu-[0-9a-f]{20}$/);
+
+    const app = createDaytonaProvider();
+    const fakeNet = {
+      async http(): Promise<HttpResponse> {
+        const body = { items: [] };
+        const text = JSON.stringify(body);
+        return {
+          status: 200,
+          headers: [],
+          body: new TextEncoder().encode(text),
+          text: () => text,
+          json: <T>() => body as T,
+          header: () => undefined,
+        };
+      },
+    } as unknown as Net;
+    const inst = await app.spec.configure(
+      { size: "small", auto_stop_minutes: 15 },
+      { instance: "daytona", clock: { now: () => new Date("2026-11-25T00:00:00Z"), isManual: () => true }, net: fakeNet },
+    );
+    const econ = await inst.economics!({
+      instance: "daytona",
+      clock: { now: () => new Date("2026-11-25T00:00:00Z"), isManual: () => true },
+      signal: new AbortController().signal,
+    });
+    expect(econ.billing_model).toBe("payg");
+    expect(selectPriceTier(econ, 1024)?.running_usd_per_hour).toBe(DAYTONA_TIERS.small.rate);
+    expect(formatEconomicsSummary(econ, 1024)).toContain("$0.067/h");
+  });
+
+  test("run() splits stdout and stderr cleanly over merged toolbox execute", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "daytona-unit-"));
+    const mock = await startMockDaytona(dir);
+    try {
+      const app = createDaytonaProvider({
+        apiBase: mock.apiBase,
+        toolboxEuBase: mock.toolboxBase,
+        toolboxUsBase: mock.toolboxBase,
+      });
+      const realNet = {
+        async http(dest: string, req: { method: string; path: string; json?: unknown; headers?: Record<string, string> }): Promise<HttpResponse> {
+          const base = dest === "daytona-api" ? mock.apiBase : mock.toolboxBase;
+          const resp = await fetch(`${base}${req.path}`, {
+            method: req.method,
+            headers: {
+              Authorization: `Bearer ${mock.token}`,
+              ...(req.json !== undefined ? { "Content-Type": "application/json" } : {}),
+              ...(req.headers ?? {}),
+            },
+            body: req.json !== undefined ? JSON.stringify(req.json) : undefined,
+            tls: { rejectUnauthorized: false },
+          } as RequestInit);
+          const buf = new Uint8Array(await resp.arrayBuffer());
+          const hdrs: Array<[string, string]> = [];
+          resp.headers.forEach((v, k) => hdrs.push([k, v]));
+          return {
+            status: resp.status,
+            headers: hdrs,
+            body: buf,
+            text: () => Buffer.from(buf).toString("utf8"),
+            json: <T>() => JSON.parse(Buffer.from(buf).toString("utf8")) as T,
+            header: (name: string) => resp.headers.get(name) ?? undefined,
+          };
+        },
+      } as unknown as Net;
+      const inst = await app.spec.configure(
+        { size: "small", expose_ports: [30000] },
+        { instance: "daytona-test", clock: { now: () => new Date(), isManual: () => false }, net: realNet },
+      );
+      const alloc = await inst.allocate!(
+        { attempt: { operation: "op1", restart: 0, fence: 1 }, key: "k-1", daemon: {}, capability: "machine.create.v1", signal: new AbortController().signal },
+        { name: "m1", spec: {} },
+      );
+      expect(alloc.resource.name).toBe("m1");
+      const started = await inst.start!(
+        { attempt: { operation: "op1b", restart: 0, fence: 1 }, key: "k-1b", daemon: {}, capability: "machine.start.v1", signal: new AbortController().signal },
+        { resource: "m1" },
+      );
+      expect(started.resource.address).toMatch(/^https:\/\/30000-dt-\d+\.daytonaproxy01\.eu$/);
+      expect(JSON.stringify(started)).not.toContain("tok_dt");
+
+      const preview = await inst.preview!(
+        {
+          instance: "daytona-test",
+          clock: { now: () => new Date(), isManual: () => false },
+          signal: new AbortController().signal,
+        },
+        "m1",
+        30000,
+      );
+      expect(preview.url).toBe(started.resource.address);
+      expect(preview.token_protected).toBe(true);
+      expect(preview.headers?.["X-Daytona-Preview-Token"]).toMatch(/^tok_dt/);
+
+      const outs: string[] = [];
+      const errs: string[] = [];
+      const ran = await inst.run!(
+        { attempt: { operation: "op2", restart: 0, fence: 1 }, key: "k-2", daemon: {}, capability: "exec", signal: new AbortController().signal },
+        { machine: "m1", argv: ["sh", "-c", "echo OUT1; echo ERR1 >&2; exit 7"], dir: "home", timeoutMs: 15_000, timeoutRaw: "PT15S" },
+        {
+          stdout: async (c) => { outs.push(typeof c === "string" ? c : Buffer.from(c).toString("utf8")); },
+          stderr: async (c) => { errs.push(typeof c === "string" ? c : Buffer.from(c).toString("utf8")); },
+          truncated: () => {},
+        },
+      );
+      expect(ran).toEqual({ kind: "exited", status: 7 });
+      expect(outs.join("")).toBe("OUT1\n");
+      expect(errs.join("")).toBe("ERR1\n");
+    } finally {
+      await mock.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("delete() waits for async teardown and lagging /sandbox list before returning", async () => {
+    const jsonResp = (status: number, body: unknown): HttpResponse => {
+      const text = body === undefined ? "" : JSON.stringify(body);
+      return {
+        status,
+        headers: [],
+        body: new TextEncoder().encode(text),
+        text: () => text,
+        json: <T>() => (body as T),
+        header: () => undefined,
+      };
+    };
+
+    const sb = {
+      id: "sb-async-1",
+      name: "b-daytona-1",
+      state: "stopped",
+      generation: 1,
+      memory: 1,
+      labels: { "sw.instance": "daytona", "sw.name": "b-daytona-1" },
+    };
+    let deleted = false;
+    let getAfterDelete = 0;
+    let listAfterDelete = 0;
+
+    const fakeNet = {
+      async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+        if (req.method === "GET" && req.path.startsWith("/operations/")) {
+          return jsonResp(404, { message: "not found" });
+        }
+        if (req.method === "DELETE" && req.path === "/sandbox/sb-async-1") {
+          deleted = true;
+          return jsonResp(202, undefined);
+        }
+        if (req.method === "GET" && req.path === "/sandbox/sb-async-1") {
+          if (!deleted) return jsonResp(200, sb);
+          getAfterDelete++;
+          if (getAfterDelete <= 2) {
+            return jsonResp(200, { ...sb, state: "destroying" });
+          }
+          return jsonResp(404, { message: "not found" });
+        }
+        if (req.method === "GET" && req.path === "/sandbox") {
+          if (!deleted) return jsonResp(200, { items: [sb] });
+          listAfterDelete++;
+          // Simulate Daytona's /sandbox list lagging behind GET /sandbox/{id} by 2 polls.
+          if (listAfterDelete <= 2) {
+            return jsonResp(200, { items: [sb] });
+          }
+          return jsonResp(200, { items: [] });
+        }
+        return jsonResp(404, { message: `unhandled ${req.method} ${req.path}` });
+      },
+    } as unknown as Net;
+
+    const app = createDaytonaProvider({ pollIntervalMs: 5, deleteWaitTimeoutMs: 2_000 });
+    const inst = await app.spec.configure(
+      { size: "small" },
+      { instance: "daytona", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
+    );
+
+    const receipt = await inst.delete!(
+      {
+        attempt: { operation: "op-del-1", restart: 0, fence: 1 },
+        key: "k-del-1",
+        daemon: {},
+        capability: "machine.delete.v1",
+        signal: new AbortController().signal,
+      },
+      { id: "sb-async-1", generation: 1 },
+    );
+    expect(receipt.action).toBe("delete");
+    expect(receipt.resource.id).toBe("sb-async-1");
+    expect(getAfterDelete).toBeGreaterThanOrEqual(3);
+    expect(listAfterDelete).toBeGreaterThanOrEqual(3);
+
+    // An immediate post-delete inventory read must observe zero sandboxes.
+    const inv = await inst.list(
+      { instance: "daytona", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal },
+      { names: [] },
+    );
+    expect(inv.resources).toHaveLength(0);
+  });
+
+  test("list() and delete() treat destroyed tombstones as absent", async () => {
+    const jsonResp = (status: number, body: unknown): HttpResponse => {
+      const text = JSON.stringify(body);
+      return {
+        status,
+        headers: [],
+        body: new TextEncoder().encode(text),
+        text: () => text,
+        json: <T>() => (body as T),
+        header: () => undefined,
+      };
+    };
+
+    let state = "stopped";
+    const fakeNet = {
+      async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+        if (req.method === "GET" && req.path.startsWith("/operations/")) {
+          return jsonResp(404, { message: "not found" });
+        }
+        const sb = {
+          id: "sb-tomb-1",
+          name: "b-daytona-tomb",
+          state,
+          generation: 1,
+          memory: 1,
+          labels: { "sw.instance": "daytona", "sw.name": "b-daytona-tomb" },
+        };
+        if (req.method === "DELETE" && req.path === "/sandbox/sb-tomb-1") {
+          state = "destroyed";
+          return jsonResp(200, { ...sb, state });
+        }
+        if (req.method === "GET" && req.path === "/sandbox/sb-tomb-1") {
+          return jsonResp(200, sb);
+        }
+        if (req.method === "GET" && req.path === "/sandbox") {
+          return jsonResp(200, { items: [sb] });
+        }
+        return jsonResp(404, { message: "not found" });
+      },
+    } as unknown as Net;
+
+    const app = createDaytonaProvider({ pollIntervalMs: 5, deleteWaitTimeoutMs: 1_000 });
+    const inst = await app.spec.configure(
+      { size: "small" },
+      { instance: "daytona", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
+    );
+
+    await inst.delete!(
+      {
+        attempt: { operation: "op-del-tomb", restart: 0, fence: 1 },
+        key: "k-del-tomb",
+        daemon: {},
+        capability: "machine.delete.v1",
+        signal: new AbortController().signal,
+      },
+      { id: "sb-tomb-1", generation: 1 },
+    );
+    const inv = await inst.list(
+      { instance: "daytona", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal },
+      { names: [] },
+    );
+    expect(inv.resources).toHaveLength(0);
+  });
+
+  test("delete() retries DELETE when sandbox stays stopped and throws OutcomeUnknown on timeout", async () => {
+    const jsonResp = (status: number, body: unknown): HttpResponse => {
+      const text = JSON.stringify(body);
+      return {
+        status,
+        headers: [],
+        body: new TextEncoder().encode(text),
+        text: () => text,
+        json: <T>() => (body as T),
+        header: () => undefined,
+      };
+    };
+
+    const sb = {
+      id: "sb-stuck-1",
+      name: "b-daytona-stuck",
+      state: "stopped",
+      generation: 1,
+      memory: 1,
+      labels: { "sw.instance": "daytona", "sw.name": "b-daytona-stuck" },
+    };
+
+    let deleteCalls = 0;
+    let vanishOnRetry = true;
+    const fakeNet = {
+      async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+        if (req.method === "GET" && req.path.startsWith("/operations/")) {
+          return jsonResp(404, { message: "not found" });
+        }
+        if (req.method === "DELETE" && req.path === "/sandbox/sb-stuck-1") {
+          deleteCalls++;
+          return jsonResp(200, sb);
+        }
+        const gone = vanishOnRetry && deleteCalls >= 2;
+        if (req.method === "GET" && req.path === "/sandbox/sb-stuck-1") {
+          return gone ? jsonResp(404, { message: "not found" }) : jsonResp(200, sb);
+        }
+        if (req.method === "GET" && req.path === "/sandbox") {
+          return jsonResp(200, { items: gone ? [] : [sb] });
+        }
+        return jsonResp(404, { message: "not found" });
+      },
+    } as unknown as Net;
+
+    const app = createDaytonaProvider({
+      pollIntervalMs: 5,
+      deleteWaitTimeoutMs: 120,
+      deleteRetryAfterPolls: 2,
+    });
+    const inst = await app.spec.configure(
+      { size: "small" },
+      { instance: "daytona", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
+    );
+
+    // 1. First DELETE leaves sandbox stopped; retry on poll 2 converges cleanly.
+    const receipt = await inst.delete!(
+      {
+        attempt: { operation: "op-del-retry", restart: 0, fence: 1 },
+        key: "k-del-retry",
+        daemon: {},
+        capability: "machine.delete.v1",
+        signal: new AbortController().signal,
+      },
+      { id: "sb-stuck-1", generation: 1 },
+    );
+    expect(receipt.action).toBe("delete");
+    expect(deleteCalls).toBe(2);
+
+    // 2. If sandbox remains stuck past deadline, delete() surfaces OutcomeUnknown rather than claiming success.
+    deleteCalls = 0;
+    vanishOnRetry = false;
+    await expect(
+      inst.delete!(
+        {
+          attempt: { operation: "op-del-timeout", restart: 0, fence: 1 },
+          key: "k-del-timeout",
+          daemon: {},
+          capability: "machine.delete.v1",
+          signal: new AbortController().signal,
+        },
+        { id: "sb-stuck-1", generation: 1 },
+      ),
+    ).rejects.toBeInstanceOf(OutcomeUnknown);
+    expect(deleteCalls).toBeGreaterThanOrEqual(2);
+  });
+
+  test("stamps canonical forge.* metadata, honors cx.ttlSeconds as autoStopInterval, derives accountIdentity, filters foreign sandboxes, and recovers via defaultLookupByAttempt", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "daytona-std-"));
+    const mock = await startMockDaytona(dir, 0, { disableOperationsLedger: true, orgId: "org_daytona_99" });
+    try {
+      mock.seedSandbox({ name: "foreign-unlabeled", state: "stopped", labels: {} });
+      mock.seedSandbox({
+        name: "other-instance-dt",
+        state: "stopped",
+        labels: { [SW_META_MANAGED]: "true", [SW_META_INSTANCE]: "daytona-other", "sw.name": "other-instance-dt" },
+      });
+      mock.seedSandbox({
+        name: "unmanaged-dt",
+        state: "stopped",
+        labels: { [SW_META_MANAGED]: "false", [SW_META_INSTANCE]: "daytona-std", "sw.name": "unmanaged-dt" },
+      });
+
+      const app = createDaytonaProvider({
+        apiBase: mock.apiBase,
+        toolboxEuBase: mock.toolboxBase,
+        toolboxUsBase: mock.toolboxBase,
+      });
+      const realNet = {
+        async http(dest: string, req: { method: string; path: string; json?: unknown; headers?: Record<string, string> }): Promise<HttpResponse> {
+          const base = dest === "daytona-api" ? mock.apiBase : mock.toolboxBase;
+          const resp = await fetch(`${base}${req.path}`, {
+            method: req.method,
+            headers: {
+              Authorization: `Bearer ${mock.token}`,
+              ...(req.json !== undefined ? { "Content-Type": "application/json" } : {}),
+              ...(req.headers ?? {}),
+            },
+            body: req.json !== undefined ? JSON.stringify(req.json) : undefined,
+            tls: { rejectUnauthorized: false },
+          } as RequestInit);
+          const buf = new Uint8Array(await resp.arrayBuffer());
+          const hdrs: Array<[string, string]> = [];
+          resp.headers.forEach((v, k) => hdrs.push([k, v]));
+          return {
+            status: resp.status,
+            headers: hdrs,
+            body: buf,
+            text: () => Buffer.from(buf).toString("utf8"),
+            json: <T>() => JSON.parse(Buffer.from(buf).toString("utf8")) as T,
+            header: (name: string) => resp.headers.get(name) ?? undefined,
+          };
+        },
+      } as unknown as Net;
+
+      const inst = await app.spec.configure(
+        { size: "small" },
+        { instance: "daytona-std", clock: { now: () => new Date(), isManual: () => false }, net: realNet },
+      );
+      const readCx = { instance: "daytona-std", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal };
+
+      const identity = await inst.accountIdentity!(readCx);
+      expect(identity).toEqual({ kind: "daytona", accountId: "org_daytona_99" });
+      const scope = deriveAccountScope(identity!.kind, identity!.accountId);
+      expect(scope).toMatch(/^[0-9a-f]{64}$/);
+      expect(scope).not.toContain(mock.token);
+
+      const leaseUntil = "2026-11-27T12:00:00Z";
+      const meta = buildForgeMetadata({
+        attemptKey: "k-dt-alloc",
+        instanceId: "daytona-std",
+        daemon: { id: "dmn_dt" },
+        accountScope: scope,
+        leaseUntil,
+        reapAction: "stop",
+      });
+      const alloc = await inst.allocate!(
+        {
+          attempt: { operation: "op-dt1", restart: 0, fence: 1 },
+          key: "k-dt-alloc",
+          daemon: { id: "dmn_dt" },
+          capability: "machine.create.v1",
+          signal: new AbortController().signal,
+          metadata: meta,
+          ttlSeconds: 1200,
+        },
+        { name: "dt-owned", spec: {} },
+      );
+      expect(mock.getSandbox(alloc.resource.id)?.autoStopInterval).toBe(20);
+      expect(alloc.resource.metadata).toMatchObject({
+        [SW_META_MANAGED]: "true",
+        [SW_META_ATTEMPT]: "k-dt-alloc",
+        [SW_META_OWNER_DAEMON]: "dmn_dt",
+        [SW_META_ACCOUNT_SCOPE]: scope,
+        [SW_META_LEASE_UNTIL]: leaseUntil,
+        [SW_META_REAP_ACTION]: "stop",
+        [SW_META_INSTANCE]: "daytona-std",
+      });
+
+      const inv = await inst.list(readCx, { names: [] });
+      expect(inv.resources.map((r) => r.name)).toEqual(["dt-owned"]);
+      expect(inv.resources[0]?.metadata).toMatchObject(meta);
+
+      const allocLook = await inst.lookup!(
+        { attempt: { operation: "op-dt1", restart: 0, fence: 1 }, key: "k-dt-alloc", daemon: { id: "dmn_dt" }, signal: new AbortController().signal },
+        { verb: "allocate", request: { name: "dt-owned", spec: {} } },
+      );
+      expect(allocLook.kind).toBe("completed");
+      const absentLook = await inst.lookup!(
+        { attempt: { operation: "op-dt-miss", restart: 0, fence: 1 }, key: "k-dt-miss", daemon: { id: "dmn_dt" }, signal: new AbortController().signal },
+        { verb: "allocate", request: { name: "dt-missing", spec: {} } },
+      );
+      expect(absentLook.kind).toBe("absent");
+
+      await inst.delete!(
+        { attempt: { operation: "op-dt-del", restart: 0, fence: 1 }, key: "k-dt-del", daemon: { id: "dmn_dt" }, capability: "test", signal: new AbortController().signal },
+        { id: alloc.resource.id, generation: alloc.resource.generation },
+      );
+      const delLook = await inst.lookup!(
+        { attempt: { operation: "op-dt-del", restart: 0, fence: 1 }, key: "k-dt-del", daemon: { id: "dmn_dt" }, signal: new AbortController().signal },
+        { verb: "delete", request: { id: alloc.resource.id } },
+      );
+      expect(delLook.kind).toBe("completed");
+    } finally {
+      await mock.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

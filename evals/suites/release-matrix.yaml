@@ -1,0 +1,53 @@
+# Tier 3: provider x model x surface matrix, three trials per cell. Only at a release cut and
+# only with the owner's explicit permission: it creates cloud sandboxes and spends money.
+schema: forge-eval.suite.v1
+name: release-matrix
+tiers: [3]
+trials: 3
+budget:
+  max_usd: 15.0                 # the runner stops starting cells once spend reaches this
+  max_wall_seconds: 14400
+  stop_on_budget_exceeded: true # also honour SW_BUDGET_EXCEEDED and quota_exhausted
+runner: evals/scripts/run-task.sh --suite release-matrix
+# The environment label is what scorecard rows and forge-eval compare group by; the instance
+# is the forge.yaml profile it runs on (`forge provider list`).
+environments:
+  - name: direct-host
+    adapter_override: host-baseline   # no machine: native host tools, the ceiling
+  - name: firecracker
+    instance: local
+    billing: local_free
+  - name: boat-app-core
+    instance: boat-app-core
+    billing: included_pool
+  - name: exe
+    instance: exe
+    billing: included_pool
+models:
+  - claude-opus-5-5
+  - gemini-4-neon
+surfaces:
+  mcp: claude-mcp            # forge MCP tools only
+  cli: antigravity-cli       # forge fs CLI only
+# Each model runs on its harness's surface; the other pairing is a cell only when its adapter
+# supports that model.
+cells:
+  - {model: claude-opus-5-5, surface: mcp}
+  - {model: claude-opus-5-5, surface: cli}
+  - {model: gemini-4-neon, surface: cli}
+  - {model: gemini-4-neon, surface: mcp}
+tasks:
+  - evals/tasks/coding/multi-file-refactor
+  - evals/tasks/coding/patch-verify-loop
+  - evals/tasks/audit/state-machine-audit
+  - evals/tasks/context-efficiency/noisy-suite-triage
+placement:
+  # Plan before creating compute: prefer local_free, then included_pool, then payg.
+  plan: forge placement plan
+  teardown: forge fleet sleep && forge machine destroy --yes --force <each temporary sandbox>
+gates:
+  leaked_cloud_sandboxes: 0
+  max_usd: 15.0
+pass:
+  pass_rate_per_cell: ">= 2/3"
+  compare: forge-eval compare --fail-on-regression --threshold-pct 20 <previous release>.jsonl <this release>.jsonl

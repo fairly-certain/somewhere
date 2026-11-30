@@ -1,0 +1,52 @@
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE} AS trusted-base
+COPY bootstrap-ca.deb /tmp/bootstrap-ca.deb
+RUN dpkg-deb --extract /tmp/bootstrap-ca.deb /tmp/bootstrap-ca && \
+    mkdir -p /etc/ssl/certs && \
+    cat /tmp/bootstrap-ca/usr/share/ca-certificates/mozilla/*.crt >/etc/ssl/certs/ca-certificates.crt && \
+    rm -rf /tmp/bootstrap-ca /tmp/bootstrap-ca.deb
+
+FROM trusted-base AS guest
+ARG APT_SNAPSHOT
+ARG GUEST_USER
+ENV DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+COPY configure.sh /tmp/configure.sh
+# The dated Ubuntu archive in configure.sh pins the complete dependency tree.
+# hadolint ignore=DL3008
+RUN bash /tmp/configure.sh "$APT_SNAPSHOT" "$GUEST_USER" && rm /tmp/configure.sh
+COPY somewhere /usr/local/bin/somewhere
+COPY sw-guestd /usr/local/libexec/sw-guestd
+COPY sw-guestd.service /etc/systemd/system/sw-guestd.service
+COPY initialize.sh /usr/local/libexec/sw-image-initialize
+COPY grow.sh /usr/local/libexec/sw-grow-rootfs
+COPY sw-image-initialize.service /etc/systemd/system/sw-image-initialize.service
+COPY sw-grow-rootfs.service /etc/systemd/system/sw-grow-rootfs.service
+RUN chmod 0755 /usr/local/bin/somewhere /usr/local/libexec/sw-guestd /usr/local/libexec/sw-image-initialize /usr/local/libexec/sw-grow-rootfs && \
+    ln -sf /usr/local/bin/somewhere /usr/local/bin/sw && \
+    systemctl enable sw-guestd.service sw-image-initialize.service sw-grow-rootfs.service \
+      systemd-networkd.service systemd-resolved.service systemd-timesyncd.service && \
+    systemctl set-default multi-user.target
+
+FROM trusted-base AS packer
+ARG APT_SNAPSHOT
+ARG SOURCE_DATE_EPOCH
+ENV DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+# The packer uses the same dated archive as the guest, never the live archive.
+# hadolint ignore=DL3008
+RUN printf 'deb [check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/%s noble main universe\n' "$APT_SNAPSHOT" >/etc/apt/sources.list && \
+    rm -f /etc/apt/sources.list.d/ubuntu.sources && \
+    apt-get update --error-on=any && apt-get install -y --no-install-recommends e2fsprogs python3 && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=guest / /rootfs/
+COPY pack.sh /usr/local/bin/pack-forge-image
+RUN rm -f /rootfs/etc/resolv.conf /rootfs/etc/hostname /rootfs/.dockerenv && \
+    ln -s /run/systemd/resolve/stub-resolv.conf /rootfs/etc/resolv.conf && \
+    printf 'forge-unconfigured\n' >/rootfs/etc/hostname && \
+    rm -f /rootfs/etc/ssh/ssh_host_* /rootfs/var/lib/systemd/random-seed /rootfs/var/cache/ldconfig/aux-cache && \
+    truncate -s 0 /rootfs/etc/machine-id /rootfs/var/lib/dbus/machine-id && \
+    find /rootfs -xdev -exec touch --no-dereference --date="@$SOURCE_DATE_EPOCH" {} + && \
+    chmod 0755 /usr/local/bin/pack-forge-image
+ENTRYPOINT ["/usr/local/bin/pack-forge-image"]

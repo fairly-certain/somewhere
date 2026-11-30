@@ -1,0 +1,28 @@
+id: no-null-optional-in-workspace-output
+valid:
+  - |
+    #[derive(Debug, Serialize)]
+    pub(crate) struct SearchOut {
+        pub(crate) machine: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[schemars(schema_with = "sw_verb::schema::object")]
+        pub(crate) error: Option<FsProblem>,
+    }
+  - |
+    #[derive(Debug, Deserialize)]
+    pub(crate) struct ReadArgs {
+        pub(crate) root: Option<String>,
+    }
+invalid:
+  - |
+    #[derive(Debug, Serialize)]
+    pub(crate) struct SearchOut {
+        pub(crate) machine: String,
+        pub(crate) error: Option<FsProblem>,
+    }
+  - |
+    #[derive(Debug, Serialize, JsonSchema)]
+    pub(crate) struct EvalOut {
+        #[schemars(schema_with = "sw_verb::schema::object")]
+        pub(crate) result: Option<Value>,
+    }

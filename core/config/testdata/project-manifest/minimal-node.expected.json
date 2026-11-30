@@ -1,0 +1,17 @@
+{
+  "manifest": {
+    "requires": {},
+    "services": {
+      "web": {
+        "cmd": ["pnpm", "dev"],
+        "ports": [5173]
+      }
+    },
+    "workspace": {
+      "name": "minimal-node",
+      "setup": [["pnpm", "install", "--frozen-lockfile"]],
+      "toolchains": ["node@22", "pnpm@9"]
+    }
+  },
+  "trust_digest": "sha256:a6b99f2615255228fb5bab8a2119989a6d06a35b51a9c74ff73633c0633a25bc"
+}

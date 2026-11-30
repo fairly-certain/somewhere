@@ -1,0 +1,904 @@
+/**
+ * Forge compute provider for Modal Sandboxes via the zero-idle-cost Modal HTTPS
+ * REST bridge (`providers/compute/modal/bridge/app.py`).
+ *
+ * All outbound traffic travels through `forge-broker` over a single declared
+ * HTTPS destination (`Authorization: Bearer <MODAL_BRIDGE_TOKEN>` added by the broker).
+ */
+import { existsSync, readFileSync } from "node:fs";
+import { userInfo } from "node:os";
+import { dirname, join } from "node:path";
+import {
+  admitRestoreInto,
+  admitVerb,
+  buildForgeMetadata,
+  defaultLookupByAttempt,
+  defineComputeProvider,
+  fetchOperationState,
+  fetchWithEtag,
+  SW_META_ATTEMPT,
+  FoundResult,
+  inferResidencyFromRegion,
+  isOwnedMachine,
+  NetError,
+  OutcomeUnknown,
+  Ran,
+  readBenchmarkNote,
+  readForgeMeta,
+  Reason,
+  Refusal,
+  scopeCapture,
+  shellQuote,
+  State,
+  unscopeCaptureOrRefuse,
+  verbStartsFrom,
+  type AccountIdentity,
+  type AllocateContext,
+  type AllocateRequest,
+  type AllocationReceipt,
+  type Attempted,
+  type CaptureReceipt,
+  type CaptureRef,
+  type ComputeInstance,
+  type ComputeProviderApp,
+  type DeleteRequest,
+  type EffectContext,
+  type Found,
+  type HttpResponse,
+  type InventoryPage,
+  type InventoryQuery,
+  type JsonValue,
+  type LifecycleAction,
+  type LookupContext,
+  type MachineState,
+  type Net,
+  type PreviewAccess,
+  type PriceTier,
+  type ProviderEconomics,
+  type RanResult,
+  type ReadContext,
+  type ReadinessReading,
+  type Resource,
+  type RestoreRequest,
+  type RunOutputWriter,
+  type RunRequest,
+  type Target,
+  type TransitionReceipt,
+} from "../../../../sdk/ts/provider-sdk/src/index.ts";
+
+function resolveDefaultModalBridgeBase(): string {
+  const fromEnv = process.env.MODAL_BRIDGE_BASE?.trim();
+  if (fromEnv) return fromEnv.replace(/\/+$/, "");
+  const candidates = [join(dirname(process.execPath), "manifest.json")];
+  try {
+    const h = userInfo().homedir;
+    if (h) candidates.push(join(h, ".config", "somewhere", "bundles", "sw-kind-modal", "manifest.json"));
+  } catch {
+    // Ignore passwd lookup failures in minimal environments.
+  }
+  for (const manifestPath of candidates) {
+    try {
+      if (!existsSync(manifestPath)) continue;
+      const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+        destinations?: Array<{ name?: string; base?: string }>;
+      };
+      const dest = parsed.destinations?.find((d) => d.name === "modal");
+      if (dest?.base) return dest.base.replace(/\/+$/, "");
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return "https://forge-modal-bridge.modal.run";
+}
+
+export const DEFAULT_MODAL_BRIDGE_BASE = resolveDefaultModalBridgeBase();
+const DESTINATION = "modal";
+const LEGACY_ATTEMPT_LABEL = "sw.attempt-key";
+const DEFAULT_TTL_SECONDS = 300;
+
+export type ModalSize = "small" | "default" | "large" | "builder";
+
+export interface ModalConfig {
+  size?: ModalSize;
+  image?: string;
+  region?: string;
+  cpu?: number;
+  memory_mib?: number;
+  gpu?: string;
+  timeout_seconds?: number;
+  expose_ports?: number[];
+  max_memory_mib?: number;
+  benchmark_history_path?: string;
+}
+
+interface ModalSandboxRecord {
+  id: string;
+  modal_id?: string;
+  name: string;
+  state: string;
+  cpu?: number;
+  memory_mib?: number;
+  generation?: number;
+  labels?: Record<string, string>;
+  snapshot_image_id?: string | null;
+  tunnels?: Record<string, string>;
+}
+
+interface ModalOperation {
+  key: string;
+  method: string;
+  path: string;
+  status: number;
+  response: unknown;
+}
+
+export const MODAL_TIERS: Record<ModalSize, { cpu: number; vcpu: number; memory_mib: number; rate: number }> = {
+  small: { cpu: 1.0, vcpu: 2, memory_mib: 1024, rate: Number((1.0 * 0.1419 + 1 * 0.024).toFixed(4)) },
+  default: { cpu: 2.0, vcpu: 4, memory_mib: 4096, rate: Number((2.0 * 0.1419 + 4 * 0.024).toFixed(4)) },
+  large: { cpu: 4.0, vcpu: 8, memory_mib: 8192, rate: Number((4.0 * 0.1419 + 8 * 0.024).toFixed(4)) },
+  builder: { cpu: 8.0, vcpu: 16, memory_mib: 16384, rate: Number((8.0 * 0.1419 + 16 * 0.024).toFixed(4)) },
+};
+
+function mapModalState(raw: string): MachineState {
+  const s = (raw ?? "").toLowerCase();
+  if (s === "running") return State.running();
+  if (s === "stopped") return State.stopped();
+  if (s === "failed" || s === "error") return State.broken(raw);
+  return State.moving(raw || "pending");
+}
+
+function cleanLabels(raw?: Record<string, string>): Record<string, string> | undefined {
+  if (!raw) return undefined;
+  const entries = Object.entries(raw).filter(([k, v]) => k.length > 0 && typeof v === "string" && v.length > 0);
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+function readAttempt(labels?: Record<string, string>): string | undefined {
+  return readForgeMeta(labels, SW_META_ATTEMPT) ?? labels?.[LEGACY_ATTEMPT_LABEL];
+}
+
+function sandboxToResource(sb: ModalSandboxRecord, defaultMemMiB: number, exposePorts?: number[]): Resource {
+  const firstTunnel = exposePorts?.length ? sb.tunnels?.[String(exposePorts[0])] : undefined;
+  const meta = cleanLabels(sb.labels);
+  return {
+    id: sb.id,
+    name: sb.name,
+    external_id: sb.modal_id ?? sb.id,
+    generation: sb.generation ?? 1,
+    state: mapModalState(sb.state),
+    platform: { os: "linux", arch: "amd64" },
+    memory_mib: sb.memory_mib ?? defaultMemMiB,
+    actions: ["start", "stop"],
+    ...(firstTunnel ? { address: firstTunnel.replace(/\/+$/, "") } : {}),
+    ...(meta ? { metadata: meta } : {}),
+  };
+}
+
+function parseError(res: HttpResponse): string {
+  try {
+    const b = res.json<{ detail?: unknown; message?: string; error?: string }>();
+    if (typeof b.detail === "string") return b.detail;
+    if (b.detail !== undefined) return JSON.stringify(b.detail);
+    return b.message ?? b.error ?? `HTTP ${res.status}`;
+  } catch {
+    return res.text() || `HTTP ${res.status}`;
+  }
+}
+
+function extractModalWorkspaceId(baseUrl: string): string | undefined {
+  try {
+    const parsed = new URL(baseUrl);
+    const host = parsed.hostname.toLowerCase();
+    const sep = host.indexOf("--");
+    if (sep > 0 && host.endsWith(".modal.run")) return host.slice(0, sep);
+    return parsed.host || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function orUnknown<T>(action: string, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof Refusal || err instanceof OutcomeUnknown) throw err;
+    throw new OutcomeUnknown(action, err instanceof Error ? err.message : String(err));
+  }
+}
+
+class ModalInstance implements ComputeInstance {
+  readonly defaultTtlSeconds: number;
+  private readonly defaultSize: ModalSize;
+  private readonly defaultMemMiB: number;
+  private readonly runningCache = new Map<string, string>();
+
+  constructor(
+    private readonly instanceId: string,
+    private readonly config: ModalConfig,
+    private readonly net: Net,
+    private readonly baseUrl: string,
+  ) {
+    this.defaultSize = config.size ?? "small";
+    this.defaultMemMiB = config.memory_mib ?? MODAL_TIERS[this.defaultSize].memory_mib;
+    this.defaultTtlSeconds = config.timeout_seconds ?? DEFAULT_TTL_SECONDS;
+  }
+
+  async accountIdentity(): Promise<AccountIdentity | undefined> {
+    const workspace = extractModalWorkspaceId(this.baseUrl);
+    return workspace ? { kind: "modal", accountId: workspace } : undefined;
+  }
+
+  private fallbackResource(name: string): Resource {
+    return {
+      id: name,
+      name,
+      generation: 0,
+      state: State.stopped(),
+      platform: { os: "linux", arch: "amd64" },
+      memory_mib: this.defaultMemMiB,
+      actions: ["start", "stop"],
+    };
+  }
+
+  private resolveLabels(cx: AllocateContext | EffectContext, request?: AllocateRequest): Record<string, string> {
+    const base =
+      cx.metadata && Object.keys(cx.metadata).length > 0
+        ? { ...cx.metadata }
+        : {
+            ...buildForgeMetadata({
+              attemptKey: cx.key,
+              instanceId: this.instanceId,
+              daemon: cx.daemon,
+              leaseUntil: request?.lease_until,
+              reapAction: request?.reap_action,
+              requestMetadata: request?.metadata,
+            }),
+          };
+    if (request?.purpose && !base["forge.purpose"]) base["forge.purpose"] = request.purpose;
+    return base;
+  }
+
+  private apiHttp(
+    action: string,
+    opts: { method: string; path: string; json?: unknown; headers?: Record<string, string>; timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<HttpResponse> {
+    return orUnknown(action, async () => {
+      const res = await this.net.http(DESTINATION, opts);
+      if (res.status === 401) {
+        throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "Modal bridge rejected MODAL_BRIDGE_TOKEN (HTTP 401)").withAction(action);
+      }
+      return res;
+    });
+  }
+
+  private fetchOperation(key: string, signal?: AbortSignal) {
+    return fetchOperationState<ModalOperation>(key, {
+      http: {
+        net: this.net,
+        destination: DESTINATION,
+        path: `/v1/operations/${encodeURIComponent(key)}`,
+        unauthorizedMessage: "Modal bridge rejected MODAL_BRIDGE_TOKEN (401)",
+        signal,
+      },
+    });
+  }
+
+  private async listSandboxes(
+    signal?: AbortSignal,
+    ifNoneMatch?: string,
+  ): Promise<{ sandboxes: ModalSandboxRecord[]; etag?: string; notModified?: boolean }> {
+    const res = await fetchWithEtag(this.net, DESTINATION, {
+      method: "GET",
+      path: `/v1/sandboxes?instance=${encodeURIComponent(this.instanceId)}`,
+      ifNoneMatch,
+      signal,
+    });
+    if (res.notModified) return { sandboxes: [], etag: res.etag, notModified: true };
+    if (res.status === 401) {
+      throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "Modal bridge rejected MODAL_BRIDGE_TOKEN (401)").withAction("inventory");
+    }
+    if (res.status !== 200) throw new Error(parseError(res.response));
+    const payload = res.response.json<{ sandboxes?: ModalSandboxRecord[] }>();
+    const owned = (payload.sandboxes ?? []).filter((sb) =>
+      isOwnedMachine(
+        { name: sb.name, id: sb.id, metadata: sb.labels },
+        { instanceId: this.instanceId, requireManagedLabel: false },
+      ),
+    );
+    return { sandboxes: owned, etag: res.etag };
+  }
+
+  async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
+    const { sandboxes, etag, notModified } = await this.listSandboxes(cx.signal, query.if_none_match);
+    if (notModified) {
+      return {
+        resources: [],
+        coverage: [{ scope: "inventory", status: "checked", complete: true }],
+        ...(etag ? { etag } : {}),
+        not_modified: true,
+      };
+    }
+    const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
+    const filtered = wanted ? sandboxes.filter((sb) => wanted.has(sb.name)) : sandboxes;
+    return {
+      resources: filtered.map((sb) => sandboxToResource(sb, this.defaultMemMiB, this.config.expose_ports)),
+      coverage: [{ scope: "inventory", status: "checked", complete: true }],
+      ...(etag ? { etag } : {}),
+    };
+  }
+
+  async allocate(cx: AllocateContext, request: AllocateRequest): Promise<AllocationReceipt> {
+    const name = request.name ?? `modal-${cx.key.slice(0, 12)}`;
+    try {
+      const prev = await this.fetchOperation(cx.key, cx.signal);
+      if (prev.found && prev.source === "endpoint" && prev.operation.status >= 200 && prev.operation.status < 300) {
+        const sb = prev.operation.response as ModalSandboxRecord;
+        if (sb.name !== name) {
+          throw new Refusal(Reason.SW_PROVIDER_KEY_CONFLICT, `idempotency key ${cx.key} already allocated ${sb.name}, not ${name}`)
+            .withAction("create")
+            .withResource(name);
+        }
+        return { action: "create", resource: sandboxToResource(sb, this.defaultMemMiB, this.config.expose_ports), repeated: true, native: sb as unknown as JsonValue };
+      }
+    } catch (err) {
+      if (err instanceof Refusal) throw err;
+    }
+
+    const { sandboxes: existingList } = await this.listSandboxes(cx.signal);
+    const byAttempt = existingList.find((sb) => readAttempt(sb.labels) === cx.key);
+    if (byAttempt) {
+      if (byAttempt.name !== name) {
+        throw new Refusal(Reason.SW_PROVIDER_KEY_CONFLICT, `idempotency key ${cx.key} already allocated ${byAttempt.name}, not ${name}`)
+          .withAction("create")
+          .withResource(name);
+      }
+      return { action: "create", resource: sandboxToResource(byAttempt, this.defaultMemMiB, this.config.expose_ports), repeated: true, native: byAttempt as unknown as JsonValue };
+    }
+    const existing = existingList.find((sb) => sb.name === name);
+    if (existing) admitVerb("allocate", name, { kind: "listed", state: mapModalState(existing.state) });
+
+    const tier = MODAL_TIERS[this.defaultSize];
+    const labels = this.resolveLabels(cx, request);
+    const res = await this.apiHttp("create", {
+      method: "POST",
+      path: "/v1/sandboxes",
+      json: {
+        name,
+        image: this.config.image ?? "debian-slim",
+        cpu: this.config.cpu ?? tier.cpu,
+        memory_mib: request.spec.memory_mib ?? this.defaultMemMiB,
+        timeout_seconds: Math.max(30, Math.round(cx.ttlSeconds ?? this.defaultTtlSeconds)),
+        encrypted_ports: this.config.expose_ports ?? [],
+        ...(this.config.region ? { region: this.config.region } : {}),
+        ...(this.config.gpu ? { gpu: this.config.gpu } : {}),
+        labels,
+      },
+      headers: { "Idempotency-Key": cx.key },
+      timeoutMs: 90_000,
+      signal: cx.signal,
+    });
+    if (res.status === 200 || res.status === 201) {
+      const sb = res.json<ModalSandboxRecord>();
+      sb.labels = { ...labels, ...(sb.labels ?? {}) };
+      return {
+        action: "create",
+        resource: sandboxToResource(sb, this.defaultMemMiB, this.config.expose_ports),
+        repeated: res.header("idempotent-replayed") === "true",
+        native: sb as unknown as JsonValue,
+      };
+    }
+    if (res.status === 409) {
+      throw new Refusal(Reason.SW_PROVIDER_RESOURCE_EXISTS, parseError(res))
+        .withAction("create")
+        .withResource(name)
+        .withConstraint(verbStartsFrom("allocate"));
+    }
+    throw new Refusal(Reason.SW_PROVIDER_FAILED, `create ${name} failed (${res.status}): ${parseError(res)}`)
+      .withAction("create")
+      .withResource(name);
+  }
+
+  async delete(cx: EffectContext, request: DeleteRequest): Promise<AllocationReceipt> {
+    const prev = await orUnknown("delete", () => this.fetchOperation(cx.key, cx.signal));
+    if (prev.found && prev.source === "endpoint" && prev.operation.status >= 200 && prev.operation.status < 300) {
+      if (prev.operation.method !== "DELETE") {
+        throw new Refusal(Reason.SW_PROVIDER_KEY_CONFLICT, `idempotency key ${cx.key} was used for ${prev.operation.method}`)
+          .withAction("delete")
+          .withResource(request.id);
+      }
+      const sb = prev.operation.response as ModalSandboxRecord;
+      if (sb.id !== request.id) {
+        throw new Refusal(Reason.SW_PROVIDER_KEY_CONFLICT, `idempotency key ${cx.key} deleted ${sb.id}, not ${request.id}`)
+          .withAction("delete")
+          .withResource(request.id);
+      }
+      return { action: "delete", resource: sandboxToResource(sb, this.defaultMemMiB, this.config.expose_ports), repeated: true, native: sb as unknown as JsonValue };
+    }
+
+    const sandboxes = await orUnknown("delete", async () => (await this.listSandboxes(cx.signal)).sandboxes);
+    const target = sandboxes.find((sb) => sb.id === request.id);
+    if (!target) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no sandbox with ID ${request.id}`)
+        .withAction("delete")
+        .withResource(request.id);
+    }
+    admitVerb("delete", target.name, { kind: "listed", state: mapModalState(target.state) });
+    if ((target.generation ?? 1) !== request.generation) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${target.name} is at generation ${target.generation ?? 1}, not ${request.generation}`)
+        .withAction("delete")
+        .withResource(target.name);
+    }
+
+    const res = await this.apiHttp("delete", {
+      method: "DELETE",
+      path: `/v1/sandboxes/${encodeURIComponent(target.id)}`,
+      headers: { "Idempotency-Key": cx.key },
+      timeoutMs: 60_000,
+      signal: cx.signal,
+    });
+    if (res.status === 200 || res.status === 202 || res.status === 204) {
+      this.runningCache.delete(target.name);
+      const sb = res.body.byteLength > 0 ? res.json<ModalSandboxRecord>() : target;
+      return {
+        action: "delete",
+        resource: sandboxToResource(sb, this.defaultMemMiB, this.config.expose_ports),
+        repeated: res.header("idempotent-replayed") === "true",
+        native: sb as unknown as JsonValue,
+      };
+    }
+    throw new Refusal(Reason.SW_PROVIDER_FAILED, `delete ${target.name} failed (${res.status}): ${parseError(res)}`)
+      .withAction("delete")
+      .withResource(target.name);
+  }
+
+  private async transition(action: LifecycleAction, cx: EffectContext, target: Target): Promise<TransitionReceipt> {
+    const opKey = `${cx.key}:${action}`;
+    const prev = await orUnknown(action, () => this.fetchOperation(opKey, cx.signal));
+    if (prev.found && prev.source === "endpoint" && prev.operation.status >= 200 && prev.operation.status < 300) {
+      if (!prev.operation.path.endsWith(`/${action}`)) {
+        throw new Refusal(Reason.SW_PROVIDER_KEY_CONFLICT, `idempotency key ${cx.key} was used for ${prev.operation.path}`)
+          .withAction(action)
+          .withResource(target.resource);
+      }
+      const payload = prev.operation.response as { sandbox: ModalSandboxRecord; changed: boolean };
+      return { action, resource: sandboxToResource(payload.sandbox, this.defaultMemMiB, this.config.expose_ports), changed: payload.changed, repeated: true, native: payload as unknown as JsonValue };
+    }
+
+    const sandboxes = await orUnknown(action, async () => (await this.listSandboxes(cx.signal)).sandboxes);
+    const found = sandboxes.find((sb) => sb.name === target.resource);
+    if (!found) admitVerb(action, target.resource, { kind: "unlisted" });
+    admitVerb(action, target.resource, { kind: "listed", state: mapModalState(found!.state) });
+    if (target.generation !== undefined && (found!.generation ?? 1) !== target.generation) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${target.resource} is at generation ${found!.generation ?? 1}, not ${target.generation}`)
+        .withAction(action)
+        .withResource(target.resource);
+    }
+
+    const res = await this.apiHttp(action, {
+      method: "POST",
+      path: `/v1/sandboxes/${encodeURIComponent(found!.id)}/${action}`,
+      json: {},
+      headers: { "Idempotency-Key": opKey },
+      timeoutMs: 90_000,
+      signal: cx.signal,
+    });
+    if (res.status >= 200 && res.status < 300) {
+      const payload = res.json<{ sandbox: ModalSandboxRecord; changed: boolean }>();
+      if (action === "stop") this.runningCache.delete(found!.name);
+      return {
+        action,
+        resource: sandboxToResource(payload.sandbox, this.defaultMemMiB, this.config.expose_ports),
+        changed: payload.changed,
+        repeated: res.header("idempotent-replayed") === "true",
+        native: payload as unknown as JsonValue,
+      };
+    }
+    throw new Refusal(Reason.SW_PROVIDER_FAILED, `${action} ${target.resource} failed (${res.status}): ${parseError(res)}`)
+      .withAction(action)
+      .withResource(target.resource);
+  }
+
+  start(cx: EffectContext, target: Target): Promise<TransitionReceipt> {
+    return this.transition("start", cx, target);
+  }
+
+  stop(cx: EffectContext, target: Target): Promise<TransitionReceipt> {
+    return this.transition("stop", cx, target);
+  }
+
+  async run(cx: EffectContext, request: RunRequest, output: RunOutputWriter): Promise<RanResult> {
+    const resolveTarget = async (allowCache: boolean): Promise<{ id: string; fromCache: boolean } | RanResult> => {
+      if (allowCache) {
+        const cachedId = this.runningCache.get(request.machine);
+        if (cachedId) return { id: cachedId, fromCache: true };
+      }
+      const sandboxes = await orUnknown("exec", async () => (await this.listSandboxes(cx.signal)).sandboxes);
+      const found = sandboxes.find((sb) => sb.name === request.machine);
+      if (!found) {
+        this.runningCache.delete(request.machine);
+        throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no sandbox ${request.machine}`)
+          .withAction("exec")
+          .withResource(request.machine);
+      }
+      const state = mapModalState(found.state);
+      if (state.kind !== "running") {
+        this.runningCache.delete(request.machine);
+        return Ran.notRunning(state);
+      }
+      this.runningCache.set(request.machine, found.id);
+      return { id: found.id, fromCache: false };
+    };
+
+    const resolved = await resolveTarget(true);
+    if ("kind" in resolved) return resolved;
+    let { id: sandboxId, fromCache } = resolved;
+
+    const envPrefix =
+      request.env && Object.keys(request.env).length > 0
+        ? `env ${Object.entries(request.env).map(([k, v]) => `${k}=${shellQuote(v)}`).join(" ")} `
+        : "";
+    const joined = `${envPrefix}${request.argv.map(shellQuote).join(" ")}`;
+    const cmd =
+      request.dir === "home"
+        ? `cd "\${HOME:-.}" && ${joined}`
+        : `cd "\${HOME:-.}/"${shellQuote(request.dir.under_home)} && ${joined}`;
+
+    const doExec = async (id: string): Promise<HttpResponse> => {
+      try {
+        return await this.net.http(DESTINATION, {
+          method: "POST",
+          path: `/v1/sandboxes/${encodeURIComponent(id)}/exec`,
+          json: {
+            argv: ["sh", "-c", cmd],
+            ...(request.stdin && request.stdin.byteLength > 0
+              ? { stdin_b64: Buffer.from(request.stdin).toString("base64") }
+              : {}),
+          },
+          timeoutMs: Math.max(30_000, request.timeoutMs + 15_000),
+          signal: cx.signal,
+        });
+      } catch (err) {
+        if (err instanceof NetError && err.kind === "timeout") {
+          throw new Refusal(Reason.SW_PROVIDER_TIMEOUT, `command on ${request.machine} timed out`)
+            .withAction("exec")
+            .withResource(request.machine);
+        }
+        throw new OutcomeUnknown("exec", err instanceof Error ? err.message : String(err));
+      }
+    };
+
+    let res = await doExec(sandboxId);
+    if (res.status !== 200 && res.status !== 401 && fromCache) {
+      this.runningCache.delete(request.machine);
+      const refreshed = await resolveTarget(false);
+      if ("kind" in refreshed) return refreshed;
+      sandboxId = refreshed.id;
+      res = await doExec(sandboxId);
+    }
+    if (res.status === 401) {
+      throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "Modal bridge rejected token (401)").withAction("exec");
+    }
+    if (res.status !== 200) {
+      throw new OutcomeUnknown("exec", `Modal bridge exec failed (${res.status}): ${parseError(res)}`);
+    }
+    const ran = res.json<{ exitCode?: number; stdout_b64?: string; stderr_b64?: string }>();
+    if (ran.stdout_b64) await output.stdout(Buffer.from(ran.stdout_b64, "base64"));
+    if (ran.stderr_b64) await output.stderr(Buffer.from(ran.stderr_b64, "base64"));
+    return Ran.exited(ran.exitCode ?? 0);
+  }
+
+  async capture(cx: EffectContext, target: Target): Promise<CaptureReceipt> {
+    const prev = await orUnknown("checkpoint", () => this.fetchOperation(cx.key, cx.signal));
+    if (prev.found && prev.source === "endpoint" && prev.operation.status >= 200 && prev.operation.status < 300) {
+      const d = prev.operation.response as { snapshot_id: string; sandbox: ModalSandboxRecord };
+      const scoped = d.snapshot_id.includes("::") ? d.snapshot_id : scopeCapture(this.instanceId, d.snapshot_id);
+      return {
+        action: "checkpoint",
+        capture: scoped,
+        resource: sandboxToResource(d.sandbox, this.defaultMemMiB, this.config.expose_ports),
+        repeated: true,
+        native: { capture: scoped, snapshot_id: d.snapshot_id, sandbox: d.sandbox } as unknown as JsonValue,
+      };
+    }
+
+    const sandboxes = await orUnknown("checkpoint", async () => (await this.listSandboxes(cx.signal)).sandboxes);
+    const found = sandboxes.find((sb) => sb.name === target.resource);
+    if (!found) admitVerb("capture", target.resource, { kind: "unlisted" });
+    admitVerb("capture", target.resource, { kind: "listed", state: mapModalState(found!.state) });
+    if (target.generation !== undefined && (found!.generation ?? 1) !== target.generation) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${target.resource} is at generation ${found!.generation ?? 1}, not ${target.generation}`)
+        .withAction("checkpoint")
+        .withResource(target.resource);
+    }
+
+    const res = await this.apiHttp("checkpoint", {
+      method: "POST",
+      path: `/v1/sandboxes/${encodeURIComponent(found!.id)}/snapshot`,
+      json: {},
+      headers: { "Idempotency-Key": cx.key },
+      timeoutMs: 120_000,
+      signal: cx.signal,
+    });
+    if (res.status === 200 || res.status === 201) {
+      const body = res.json<{ snapshot_id: string; sandbox: ModalSandboxRecord }>();
+      const scoped = scopeCapture(this.instanceId, body.snapshot_id);
+      return {
+        action: "checkpoint",
+        capture: scoped,
+        resource: sandboxToResource(body.sandbox ?? found!, this.defaultMemMiB, this.config.expose_ports),
+        repeated: res.header("idempotent-replayed") === "true",
+        native: { capture: scoped, snapshot_id: body.snapshot_id, sandbox: body.sandbox ?? found! } as unknown as JsonValue,
+      };
+    }
+    throw new Refusal(Reason.SW_PROVIDER_FAILED, `capture ${target.resource} failed (${res.status}): ${parseError(res)}`)
+      .withAction("checkpoint")
+      .withResource(target.resource);
+  }
+
+  async restore(cx: EffectContext, request: RestoreRequest): Promise<CaptureReceipt> {
+    const prev = await orUnknown("restore", () => this.fetchOperation(cx.key, cx.signal));
+    if (prev.found && prev.source === "endpoint" && prev.operation.status >= 200 && prev.operation.status < 300) {
+      const sb = prev.operation.response as ModalSandboxRecord;
+      return { action: "restore", capture: request.capture, resource: sandboxToResource(sb, this.defaultMemMiB, this.config.expose_ports), repeated: true, native: sb as unknown as JsonValue };
+    }
+
+    const rawSnapId = unscopeCaptureOrRefuse(this.instanceId, request.capture, "restore");
+    const sandboxes = await orUnknown("restore", async () => (await this.listSandboxes(cx.signal)).sandboxes);
+    const tier = MODAL_TIERS[this.defaultSize];
+    const labels = this.resolveLabels(cx);
+
+    let targetName: string;
+    let memoryMib = this.defaultMemMiB;
+    let preserveId: string | undefined;
+
+    if ("in_place" in request.into) {
+      targetName = request.into.in_place.resource;
+      const existing = sandboxes.find((sb) => sb.name === targetName);
+      admitRestoreInto(request.into, existing ? { kind: "listed", state: mapModalState(existing.state) } : { kind: "unlisted" });
+      if (existing && (existing.generation ?? 1) !== request.into.in_place.generation) {
+        throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${targetName} is at generation ${existing.generation ?? 1}, not ${request.into.in_place.generation}`)
+          .withAction("restore")
+          .withResource(targetName);
+      }
+      await this.apiHttp("restore", {
+        method: "DELETE",
+        path: `/v1/sandboxes/${encodeURIComponent(existing!.id)}`,
+        headers: { "Idempotency-Key": `${cx.key}-del` },
+        signal: cx.signal,
+      });
+      memoryMib = existing?.memory_mib ?? this.defaultMemMiB;
+      preserveId = existing!.id;
+    } else {
+      targetName = request.into.new.name;
+      const existing = sandboxes.find((sb) => sb.name === targetName);
+      admitRestoreInto(request.into, existing ? { kind: "listed", state: mapModalState(existing.state) } : { kind: "unlisted" });
+      memoryMib = request.into.new.spec.memory_mib ?? this.defaultMemMiB;
+    }
+
+    const res = await this.apiHttp("restore", {
+      method: "POST",
+      path: "/v1/sandboxes",
+      json: {
+        name: targetName,
+        from_snapshot_id: rawSnapId,
+        ...(preserveId ? { preserve_id: preserveId } : {}),
+        cpu: this.config.cpu ?? tier.cpu,
+        memory_mib: memoryMib,
+        timeout_seconds: Math.max(60, Math.round(cx.ttlSeconds ?? this.defaultTtlSeconds)),
+        encrypted_ports: this.config.expose_ports ?? [],
+        labels,
+      },
+      headers: { "Idempotency-Key": cx.key },
+      timeoutMs: 90_000,
+      signal: cx.signal,
+    });
+    if (res.status === 200 || res.status === 201) {
+      const sb = res.json<ModalSandboxRecord>();
+      sb.labels = { ...labels, ...(sb.labels ?? {}) };
+      return {
+        action: "restore",
+        capture: request.capture,
+        resource: sandboxToResource(sb, this.defaultMemMiB, this.config.expose_ports),
+        repeated: res.header("idempotent-replayed") === "true",
+        native: sb as unknown as JsonValue,
+      };
+    }
+    if (res.status === 404) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, parseError(res)).withAction("restore").withResource(request.capture);
+    }
+    throw new Refusal(Reason.SW_PROVIDER_FAILED, `restore ${request.capture} failed (${res.status}): ${parseError(res)}`)
+      .withAction("restore")
+      .withResource(targetName);
+  }
+
+  async retire(cx: EffectContext, ref: CaptureRef): Promise<CaptureReceipt> {
+    const resource = this.fallbackResource(ref.resource);
+    const prev = await orUnknown("retire", () => this.fetchOperation(cx.key, cx.signal));
+    if (prev.found && prev.source === "endpoint" && prev.operation.status >= 200 && prev.operation.status < 300) {
+      return { action: "retire", capture: ref.capture, resource, repeated: true, native: prev.operation.response as JsonValue };
+    }
+    const rawSnapId = unscopeCaptureOrRefuse(this.instanceId, ref.capture, "retire");
+    const res = await this.apiHttp("retire", {
+      method: "DELETE",
+      path: `/v1/snapshots/${encodeURIComponent(rawSnapId)}`,
+      headers: { "Idempotency-Key": cx.key },
+      signal: cx.signal,
+    });
+    if (res.status === 200 || res.status === 204) {
+      return { action: "retire", capture: ref.capture, resource, repeated: res.header("idempotent-replayed") === "true", native: { snapshot_id: rawSnapId } };
+    }
+    if (res.status === 404) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, parseError(res)).withAction("retire").withResource(ref.capture);
+    }
+    throw new Refusal(Reason.SW_PROVIDER_FAILED, `retire ${ref.capture} failed (${res.status}): ${parseError(res)}`)
+      .withAction("retire")
+      .withResource(ref.capture);
+  }
+
+  async lookup(cx: LookupContext, attempted: Attempted): Promise<Found> {
+    const opKey = attempted.verb === "start" || attempted.verb === "stop" ? `${cx.key}:${attempted.verb}` : cx.key;
+    let opRes: Awaited<ReturnType<ModalInstance["fetchOperation"]>>;
+    try {
+      opRes = await this.fetchOperation(opKey, cx.signal);
+    } catch (err) {
+      return FoundResult.unknown(`could not read Modal operation ${cx.key}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (!opRes.found || opRes.source !== "endpoint") {
+      if (attempted.verb === "run") return FoundResult.unknown(`Modal holds no command replay record for key ${cx.key}`);
+      if (opRes.revision !== undefined) return FoundResult.absent(`Modal bridge at revision ${opRes.revision} holds no write under key ${cx.key}`);
+      return await defaultLookupByAttempt(this, cx, attempted, {
+        instanceId: this.instanceId,
+        matchAttempt: (r, key) => readAttempt(r.metadata) === key,
+      });
+    }
+    const op = opRes.operation;
+    if (op.status >= 400) {
+      return attempted.verb === "run"
+        ? FoundResult.unknown(`Modal refused command under key ${cx.key} with HTTP ${op.status}`)
+        : FoundResult.absent(`Modal refused ${op.method} ${op.path} with HTTP ${op.status}`);
+    }
+    switch (attempted.verb) {
+      case "allocate":
+      case "delete": {
+        const sb = op.response as ModalSandboxRecord;
+        return FoundResult.completedAllocated({ action: attempted.verb === "allocate" ? "create" : "delete", resource: sandboxToResource(sb, this.defaultMemMiB, this.config.expose_ports), repeated: true, native: sb as unknown as JsonValue });
+      }
+      case "start":
+      case "stop": {
+        const d = op.response as { sandbox: ModalSandboxRecord; changed: boolean };
+        return FoundResult.completedMoved({ action: attempted.verb, resource: sandboxToResource(d.sandbox, this.defaultMemMiB, this.config.expose_ports), changed: d.changed, repeated: true, native: d as unknown as JsonValue });
+      }
+      case "capture": {
+        const d = op.response as { snapshot_id: string; sandbox: ModalSandboxRecord };
+        return FoundResult.completedCaptured({
+          action: "checkpoint",
+          capture: d.snapshot_id.includes("::") ? d.snapshot_id : scopeCapture(this.instanceId, d.snapshot_id),
+          resource: sandboxToResource(d.sandbox, this.defaultMemMiB, this.config.expose_ports),
+          repeated: true,
+          native: d as unknown as JsonValue,
+        });
+      }
+      case "restore": {
+        const sb = op.response as ModalSandboxRecord;
+        return FoundResult.completedCaptured({ action: "restore", capture: attempted.request.capture, resource: sandboxToResource(sb, this.defaultMemMiB, this.config.expose_ports), repeated: true, native: sb as unknown as JsonValue });
+      }
+      case "retire":
+        return FoundResult.completedCaptured({ action: "retire", capture: attempted.request.capture, resource: this.fallbackResource(attempted.request.resource), repeated: true, native: op.response as JsonValue });
+      case "run":
+        return FoundResult.unknown(`Modal command under key ${cx.key} is not replayed from lookup`);
+    }
+  }
+
+  async economics(cx: ReadContext): Promise<ProviderEconomics> {
+    let running = 0;
+    try {
+      const { sandboxes } = await this.listSandboxes(cx.signal);
+      running = sandboxes.filter((s) => mapModalState(s.state).kind === "running").length;
+    } catch {
+      // Static rate card fallback.
+    }
+    const allTiers: PriceTier[] = (Object.entries(MODAL_TIERS) as Array<[ModalSize, (typeof MODAL_TIERS)[ModalSize]]>).map(
+      ([size, spec]) => ({ size, vcpu: spec.vcpu, memory_mib: spec.memory_mib, running_usd_per_hour: spec.rate, stopped_usd_per_day: 0, available: true }),
+    );
+    const pinned = this.config.size ? allTiers.filter((t) => t.size === this.config.size) : allTiers;
+    const notesParts: string[] = [];
+    if (this.config.image) notesParts.push(`from ${this.config.image}`);
+    if (this.config.timeout_seconds) notesParts.push(`ttl ${Math.round(this.config.timeout_seconds / 60)}m`);
+    const bench = readBenchmarkNote(this.instanceId, { overridePath: this.config.benchmark_history_path, kind: "modal" });
+    if (bench) notesParts.push(bench);
+    notesParts.push("Modal PAYG ($0.1419/core-h + $0.024/GiB-h; $30/mo Starter credit; $0 idle bridge)");
+
+    const region = this.config.region?.trim() || undefined;
+    return {
+      currency: "USD",
+      billing_model: "payg",
+      source: "provider_default",
+      as_of: "2026-11-25",
+      observed_at: cx.clock.now().toISOString(),
+      tiers: pinned.length > 0 ? pinned : allTiers,
+      data_locality: { ...(region ? { region } : {}), residency: inferResidencyFromRegion(region) ?? "us", jurisdiction: "us_entity" },
+      quotas: { active_sandboxes: { used: running, limit: 100, remaining: Math.max(0, 100 - running) }, can_start: true },
+      notes: notesParts.join(" · "),
+    };
+  }
+
+  async preview(cx: ReadContext, machine: string, port: number): Promise<PreviewAccess> {
+    const { sandboxes } = await this.listSandboxes(cx.signal);
+    const found = sandboxes.find((sb) => sb.name === machine);
+    if (!found) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no sandbox ${machine}`)
+        .withAction("preview")
+        .withResource(machine);
+    }
+    const tunnels = found.tunnels ?? {};
+    const url = tunnels[String(port)] ?? Object.values(tunnels)[0];
+    if (!url) {
+      throw new Refusal(Reason.SW_PROVIDER_FAILED, `Modal sandbox ${machine} has no exposed tunnel for port ${port} (configure expose_ports in forge.yaml)`)
+        .withAction("preview")
+        .withResource(machine);
+    }
+    return { url: url.replace(/\/+$/, ""), token_protected: false };
+  }
+
+  async checkReady(step: string): Promise<ReadinessReading> {
+    if (step !== "api") {
+      throw new Refusal(Reason.SW_PROVIDER_ACTION_UNSUPPORTED, `modal has no readiness step ${step}`);
+    }
+    try {
+      const res = await this.net.http(DESTINATION, { method: "GET", path: "/v1/health" });
+      if (res.status === 401) {
+        return {
+          holds: false,
+          detail: "Modal bridge rejected MODAL_BRIDGE_TOKEN (401)",
+          fix: "Ensure MODAL_BRIDGE_TOKEN in ~/.config/somewhere/secrets.env matches the Modal forge-modal-bridge secret.",
+        };
+      }
+      if (res.status !== 200) return { holds: false, detail: `Modal bridge /v1/health returned HTTP ${res.status}` };
+      return { holds: true, detail: "Modal bridge reachable and authenticated" };
+    } catch (err) {
+      return {
+        holds: false,
+        detail: err instanceof Error ? err.message : String(err),
+        fix: "Deploy providers/compute/modal/bridge/app.py and set MODAL_BRIDGE_BASE / MODAL_BRIDGE_TOKEN.",
+      };
+    }
+  }
+}
+
+export function createModalProvider(options?: { base?: string }): ComputeProviderApp<ModalConfig, ModalInstance> {
+  const base = (options?.base ?? DEFAULT_MODAL_BRIDGE_BASE).replace(/\/+$/, "");
+  return defineComputeProvider<ModalConfig, ModalInstance>({
+    kind: "modal",
+    package: { bundle: "sw-kind-modal", version: "0.1.0", publisher: "forge" },
+    verbs: ["inventory", "allocate", "delete", "start", "stop", "run", "capture", "restore"],
+    defaultTtlSeconds: DEFAULT_TTL_SECONDS,
+    configSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        size: { type: "string", enum: ["small", "default", "large", "builder"] },
+        image: { type: "string", minLength: 1 },
+        region: { type: "string", minLength: 1 },
+        cpu: { type: "number", minimum: 0.125, maximum: 64 },
+        memory_mib: { type: "integer", minimum: 128, maximum: 262144 },
+        gpu: { type: "string", minLength: 1 },
+        timeout_seconds: { type: "integer", minimum: 30, maximum: 86400 },
+        expose_ports: { type: "array", items: { type: "integer", minimum: 1, maximum: 65535 } },
+        max_memory_mib: { type: "integer", minimum: 128, maximum: 262144 },
+        benchmark_history_path: { type: "string", minLength: 1 },
+      },
+    },
+    describe: {
+      constraints: { architectures: ["amd64"], isolation: "container", persistence: "persistent", max_memory_mib: 65536, allocation: "allocate" },
+      narrowing: { max_memory_mib: "/max_memory_mib" },
+      destinations: [{ kind: "https", name: DESTINATION, base, account: "MODAL_BRIDGE_TOKEN", credential: { kind: "bearer" } }],
+      ready: ["api"],
+      economics: true,
+      sealed: { pointers: ["/capture"], pattern: "^[A-Za-z0-9._:-]{1,128}$" },
+      inFlight: 4,
+    },
+    configure(config, setup) {
+      return new ModalInstance(setup.instance, config ?? {}, setup.net, base);
+    },
+  });
+}

@@ -1,0 +1,377 @@
+name: Somewhere CI
+run-name: Somewhere CI (${{ inputs.suite || 'Automatic' }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Checks to run
+        required: true
+        default: Full
+        type: choice
+        options:
+          - Quick
+          - Full
+      release_build:
+        description: Also build swd as shipped, with link-time optimisation (most of an hour on the Mac)
+        required: false
+        default: false
+        type: boolean
+  # Only a release tag starts the run, so pushes to main and pull requests use no runner time.
+  # Run it by hand (workflow_dispatch) to check a commit before tagging it. A tag push has no
+  # base commit, so the changes job below runs every check. There is no path filter: a list here
+  # was a second classifier that missed the Rust workspace (the Rust crates, Cargo.toml, Cargo.lock,
+  # boundary.toml, fuzz) and other inputs the jobs check.
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.suite || 'Automatic' }}
+  cancel-in-progress: true
+
+# Ubuntu 26.04 mounts /tmp as a RAM-backed tmpfs (30 GiB on the Linux runner), below
+# the 64 GiB host headroom the native storage tests require. /var/tmp is on disk on
+# both runners.
+env:
+  TMPDIR: /var/tmp
+
+jobs:
+  quick:
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'Quick'
+    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    timeout-minutes: 10
+    steps:
+      # set-safe-directory: false on every checkout: the runners are self-hosted and the runner's
+      # user owns the checkout, so git needs no safe.directory, and the action's copy of the
+      # owner's ~/.gitconfig, a relative symbolic link, dangles, which logged an error in every job.
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: clients/cli/go.mod
+          cache: false
+      - name: Quick checks
+        run: make quick
+
+  # forge-checks, the classifier of the local tiers, decides the scope (checktier.ChooseCI):
+  # code=false when only documents changed, and mac=false only for documents or for Rust crates
+  # with no code for macOS. A run by hand, and a tag push, which has no base commit,
+  # run everything.
+  changes:
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'Full'
+    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    outputs:
+      code: ${{ steps.scope.outputs.code || steps.base.outputs.code }}
+      mac: ${{ steps.scope.outputs.mac || steps.base.outputs.mac }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+          fetch-depth: 0
+      - name: Find the base commit
+        id: base
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          base="${BASE_SHA}"
+          if [[ "${EVENT_NAME}" == workflow_dispatch || -z "${base}" || "${base}" =~ ^0+$ ]]; then
+            # By hand, or a tag push with no base commit: run every check.
+            printf 'code=true\nmac=true\n' >>"${GITHUB_OUTPUT}"
+          elif ! git cat-file -e "${base}^{commit}"; then
+            # A force-pushed base may no longer be fetchable. Run every check.
+            printf 'code=true\nmac=true\n' >>"${GITHUB_OUTPUT}"
+          else
+            echo "base=${base}" >>"${GITHUB_OUTPUT}"
+          fi
+      - uses: actions/setup-go@v7
+        if: steps.base.outputs.base != ''
+        with:
+          go-version-file: clients/cli/go.mod
+          cache-dependency-path: |
+            clients/cli/go.sum
+            runtime/go.sum
+            tools/go.sum
+          cache: false
+      # forge-checks reads the workspace's crates with cargo metadata. Pinned by commit: zizmor
+      # requires it for actions outside actions/*.
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        if: steps.base.outputs.base != ''
+      - name: Classify the change with sw-checks
+        id: scope
+        if: steps.base.outputs.base != ''
+        env:
+          BASE: ${{ steps.base.outputs.base }}
+        run: go -C tools run ./cmd/sw-checks targeted --plan --base "${BASE}" --outputs "${GITHUB_OUTPUT}"
+
+  documentation:
+    needs: changes
+    if: needs.changes.outputs.code == 'false'
+    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+      - name: Documentation links and spelling
+        run: make doc-links spellcheck
+
+  test:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    strategy:
+      # A sleeping Mac must not cancel the Linux build, the primary gate.
+      fail-fast: false
+      matrix:
+        # The Mac leg runs unless the change is documents or Rust crates with no code for macOS.
+        os: ${{ fromJSON(needs.changes.outputs.mac == 'true' && '["linux","macos"]' || '["linux"]') }}
+    runs-on: ${{ matrix.os == 'macos' && fromJSON('["self-hosted","macOS","ARM64","somewhere-macos"]') || fromJSON('["self-hosted","Linux","X64","somewhere-linux"]') }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: clients/cli/go.mod
+          cache-dependency-path: |
+            clients/cli/go.sum
+            runtime/go.sum
+            tools/go.sum
+          # Both runners are self-hosted, which keep no Actions cache. A literal false also keeps a
+          # tag-triggered run from restoring a cache another ref could have written.
+          cache: false
+      - name: Install blueprint workspace dependencies
+        run: |
+          export PATH="$HOME/.bun/bin:$PATH"
+          bun install --frozen-lockfile
+          printf '%s\n' "$HOME/.bun/bin" >> "$GITHUB_PATH"
+      - name: Formatting
+        run: make fmt
+      - name: Unit tests with race detector
+        # Go's default of 10 minutes leaves no margin on the throttled runners (F176, F180).
+        run: make test-race
+      - name: Installer integration test
+        run: make test-installer
+      - name: Vet
+        run: make vet
+      - name: Cross-compile supported binaries
+        run: make build-cross
+      # swd as shipped, with link-time optimisation: 27 to 41 minutes on the Mac. It proves
+      # the release build, so it runs for a release tag, or when the run is started with
+      # release_build. Every run still compiles and tests swd in the rust job.
+      - name: Release build of swd
+        if: github.event_name == 'push' || inputs.release_build
+        env:
+          SOMEWHERE_CODESIGN_IDENTITY: ${{ runner.os == 'macOS' && vars.SOMEWHERE_CODESIGN_IDENTITY || '' }}
+        run: make swd-dist
+      - name: Smoke test
+        run: make cli-smoke
+      # Proves the Mac runner can still reach the release signing identity.
+      - name: Sign the macOS release binary
+        if: runner.os == 'macOS'
+        env:
+          SOMEWHERE_CODESIGN_IDENTITY: ${{ vars.SOMEWHERE_CODESIGN_IDENTITY }}
+        run: |
+          test -n "${SOMEWHERE_CODESIGN_IDENTITY}" || { echo "::error::set the SOMEWHERE_CODESIGN_IDENTITY repository variable"; exit 1; }
+          make build-cross
+          codesign --display --verbose=2 dist/darwin-arm64/somewhere 2>&1 | grep -F 'Identifier=dev.fairlycertain.somewhere'
+      - name: Smoke test the native Linux release binary
+        if: runner.os == 'Linux'
+        run: |
+          dist/linux-amd64/somewhere version --output json | grep -F '"arch": "amd64"'
+
+  # The Rust workspace's gates over every member, on the floor toolchain: format, clippy with
+  # warnings denied, the tests, cargo-deny and the boundary check (rust-workspace.md, "The
+  # gates"). rust-deny installs the pinned cargo-deny when the runner lacks it.
+  rust:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    # The runner is throttled: on 15 November 2026 "make rust" took 25.5 minutes and the
+    # 30 minute limit cancelled the forged gates 4.5 minutes in; they took 9.3 minutes on
+    # 13 November. 60 minutes holds both steps with margin.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+      # Pinned by commit: zizmor requires it for actions outside actions/*.
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Rust workspace gates
+        run: make rust
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: clients/cli/go.mod
+          cache-dependency-path: |
+            clients/cli/go.sum
+            runtime/go.sum
+            tools/go.sum
+          cache: false
+      # The Go contract types and samples against the schemas, and the kernel's registration
+      # rule: it needs Go and the Rust toolchain, which this job already has warm.
+      - name: Contract drift
+        run: make contract-check
+      # Cross-version wire and manifest compatibility (N-1 / N / N+1) across Rust and Go.
+      - name: Cross-version compatibility
+        run: make compat-check
+      # The cut gates against the Rust swd: the dist swd and swd-harness, then
+      # tools/internal/gates through the socket (rust-r2.md, "The harness and the gate package").
+      # CI runs before a tag, so it gates the shipped dist swd, not the gates profile.
+      - name: Gates against the Rust swd
+        env:
+          SOMEWHERE_HARNESS_PROFILE: dist
+        run: make swd-rust
+
+  # The Rust client core: format, lint, unit tests and the client fixtures against the
+  # fake daemon, on the MSRV toolchain the Mac builds the Swift bindings with.
+  client-core:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+      # Pinned by commit: zizmor requires it for actions outside actions/*.
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          components: rustfmt, clippy
+      - name: Rust client core
+        run: make client-core
+
+  # The Rust guest agent: format, lint and unit tests, the static musl build, then the guest
+  # control scenarios and the byte comparison with the Go agent run against that build.
+  guestd-rust:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+      # Pinned by commit: zizmor requires it for actions outside actions/*.
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: clients/cli/go.mod
+          cache-dependency-path: |
+            clients/cli/go.sum
+            runtime/go.sum
+            tools/go.sum
+          cache: false
+      - name: Rust guest agent
+        run: make guestd-rust
+
+  # The quick P7 measurements write the scorecard and fail on a missed plan target; the
+  # scorecard check then fails a metric past its ratcheted limit (quality-loop.md, Q4).
+  # The runner's service runs with CPUQuota=400%, CPUWeight=20 and Nice=10, so the job
+  # declares itself the throttled runner: every line records it with the cgroup's CPU quota,
+  # and the lines the throttle moves are held to that runner's own limits (F174).
+  scorecard:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    timeout-minutes: 50
+    env:
+      SOMEWHERE_SCORECARD_RUNNER: throttled
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: clients/cli/go.mod
+          cache-dependency-path: |
+            clients/cli/go.sum
+            runtime/go.sum
+            tools/go.sum
+          cache: false
+      # The runner is also a workstation, and agents and the Firecracker runtime load it. The
+      # limits were taken on a quiet host, so the measurements wait for one, for up to twenty
+      # minutes. This runner takes one job at a time, so the workflow's other jobs are not it.
+      - name: Wait for a quiet host
+        run: tools/scripts/wait-quiet-host.sh
+      - name: Quick P7 measurements
+        run: make p7-quick
+      - name: Scripted agent evaluation
+        run: make eval-quick
+      - name: Scorecard against the thresholds
+        run: make scorecard-check
+      - name: Model-check the statecharts
+        run: make statecharts
+      - name: Keep the scorecard
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scorecard-quick
+          path: tools/bin/scorecard.jsonl
+          if-no-files-found: ignore
+
+  lint:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: clients/cli/go.mod
+          cache-dependency-path: |
+            clients/cli/go.sum
+            runtime/go.sum
+            tools/go.sum
+          cache: false
+      - name: Lint
+        run: make lint
+      - name: Dependency manifest drift
+        run: make tidy-check
+      - name: Known vulnerabilities
+        run: make vulncheck
+      - name: Workflow security audit
+        run: make workflow-audit
+      - name: Machine image recipe lint
+        run: make image-lint
+      - name: Unreachable code
+        run: make dead-code
+      - name: Generated skills drift
+        run: make skills-check
+      - name: Generated capability names drift
+        run: make names-check
+      - name: Documentation links
+        run: make doc-links
+      - name: Spelling
+        run: make spellcheck
+      - name: Shell syntax and lint
+        run: make workflow-lint shell-syntax shellcheck secret-scan
+      - name: Provisioning and documentation drift
+        env:
+          SOMEWHERE_AUDIT_SKIP_GO_CHECKS: "1"
+        run: ./tools/scripts/env-drift-audit/check-static.sh

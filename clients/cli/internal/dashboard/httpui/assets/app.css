@@ -1,0 +1,91 @@
+:root {
+  --bg: #f7f7f5;
+  --fg: #1d1d1b;
+  --muted: #6b6b66;
+  --line: #dcdcd6;
+  --card: #ffffff;
+  --ok-bg: #e3f4e6; --ok-fg: #1f6b32;
+  --warn-bg: #fdf0d5; --warn-fg: #8a5a00;
+  --muted-bg: #ececea; --muted-fg: #55554f;
+  --error-bg: #fbe4e4; --error-fg: #8a1f1f;
+  --link: #1f4f9c;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15161a; --fg: #ececea; --muted: #9c9c95; --line: #2b2d33; --card: #1d1f25;
+    --ok-bg: #173423; --ok-fg: #8fd6a0;
+    --warn-bg: #3a2c0d; --warn-fg: #f1c56b;
+    --muted-bg: #262830; --muted-fg: #b6b6b0;
+    --error-bg: #3f1b1b; --error-fg: #f2a0a0;
+    --link: #8fb3f0;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+a { color: var(--link); }
+/* Commands wrap rather than widen the page on a phone. */
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.top, .foot { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 0.75rem 1rem; border-bottom: 1px solid var(--line); }
+.foot { border-bottom: 0; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+h1 { font-size: 1.1rem; margin: 0; }
+h2 { font-size: 1rem; margin: 0; }
+.meta { display: flex; align-items: center; gap: 0.75rem; color: var(--muted); font-size: 12px; }
+.button { font: inherit; font-size: 12px; padding: 0.3rem 0.6rem; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--fg); cursor: pointer; }
+.button:focus-visible, .copy:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+main { padding: 1rem; display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
+/* min-width: 0 lets the host shrink below the table's own width, so the table
+   scrolls inside .table-wrap instead of widening the page. */
+.host { min-width: 0; background: var(--card); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.host-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 1rem; padding: 0.75rem 1rem; border-bottom: 1px solid var(--line); }
+.host-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; color: var(--muted); font-size: 12px; }
+.tag { font-size: 11px; font-weight: 500; color: var(--muted); }
+.badge { display: inline-block; padding: 0.1rem 0.5rem; border-radius: 999px; font-size: 12px; white-space: nowrap; }
+.badge.ok { background: var(--ok-bg); color: var(--ok-fg); }
+.badge.warn { background: var(--warn-bg); color: var(--warn-fg); }
+.badge.muted { background: var(--muted-bg); color: var(--muted-fg); }
+.table-wrap { overflow-x: auto; }
+/* On a phone each machine becomes a card of labelled rows, so the stack state
+   and the Wake/Sleep buttons are on screen without sideways scrolling. */
+@media (max-width: 720px) {
+  .table-wrap table, .table-wrap tbody, .table-wrap tr, .table-wrap td { display: block; width: 100%; }
+  .table-wrap thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .table-wrap tr { border-top: 1px solid var(--line); padding: 0.4rem 0; }
+  .table-wrap td { position: relative; border-top: 0; padding: 0.25rem 1rem 0.25rem 7rem; }
+  .table-wrap td::before { content: attr(data-label); position: absolute; left: 1rem; top: 0.4rem; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+  .table-wrap td:empty { display: none; }
+  .table-wrap td.title { min-width: 0; }
+  .table-wrap .copy { white-space: normal; overflow-wrap: anywhere; }
+}
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 0.55rem 0.75rem; border-top: 1px solid var(--line); vertical-align: top; }
+thead th { border-top: 0; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+td.name { font-weight: 600; white-space: nowrap; }
+.addr { display: block; font-weight: 400; color: var(--muted); font-size: 12px; }
+.ticket { font-weight: 600; margin-right: 0.25rem; }
+td.title { min-width: 12rem; }
+.copy { cursor: copy; background: var(--muted-bg); padding: 0.1rem 0.4rem; border-radius: 4px; white-space: nowrap; }
+.copy.copied { background: var(--ok-bg); color: var(--ok-fg); }
+.error { margin: 0; padding: 0.75rem 1rem; background: var(--error-bg); color: var(--error-fg); overflow-wrap: anywhere; }
+.empty { margin: 0; padding: 0.75rem 1rem; color: var(--muted); overflow-wrap: anywhere; }
+.muted-text { color: var(--muted); }
+.health .badge { margin-right: 0.25rem; }
+.branch, .mem { display: block; color: var(--muted); font-size: 12px; margin-top: 0.15rem; }
+/* Not .top: that is the page header, whose flex row, padding and border the
+   process list used to inherit. */
+.procs { list-style: none; margin: 0.25rem 0 0; padding: 0; font-size: 12px; }
+.procs li { display: flex; align-items: center; gap: 0.35rem; white-space: nowrap; }
+.button.kill { padding: 0 0.4rem; font-size: 11px; }
+.button.kill.armed { background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-fg); }
+.actions { white-space: nowrap; }
+.actions .button { margin-right: 0.25rem; }
+.status { margin: 0; padding: 0 0.25rem; color: var(--muted); font-size: 12px; min-height: 1.2em; }
+.elapsed { font-variant-numeric: tabular-nums; }
+
+.panel { padding: 0.75rem 1rem; border-bottom: 1px solid var(--line); }
+.hint { display: block; margin-top: 0.2rem; font-size: 12px; opacity: 0.85; }
+
+@media (max-width: 640px) {
+  .top { flex-direction: column; align-items: flex-start; }
+  th, td { padding: 0.5rem 0.75rem; }
+  td.title { min-width: 12rem; }
+}

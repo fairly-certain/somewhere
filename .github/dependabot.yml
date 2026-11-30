@@ -1,0 +1,50 @@
+version: 2
+
+updates:
+  # Forge's Go module. Grouped so a Tailscale or Charm bump arrives as one reviewable
+  # PR instead of one per transitive package.
+  - package-ecosystem: gomod
+    directory: /cli
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore(deps)
+    # Dependabot has no setting that holds the go directive. It raises the directive when a
+    # bumped module requires a newer Go, and golangci-lint v2.13.2, which cli/Makefile pins,
+    # cannot read go 1.27. Every such pull request from 14 September to 16 November 2026
+    # (#4 to #21) raised it to 1.27 through tailscale.com 1.104, which requires go 1.27.1 or
+    # later. Ignoring those versions is the narrowest rule Dependabot supports. Remove it in the
+    # change that pins a golangci-lint built with Go 1.27; until then, update tailscale.com by
+    # hand if it needs a security fix.
+    ignore:
+      - dependency-name: tailscale.com
+        versions: [">= 1.104.0"]
+    groups:
+      charm:
+        patterns:
+          - charm.land/*
+          - github.com/charmbracelet/*
+      tailscale:
+        patterns:
+          - tailscale.com
+          - github.com/tailscale/*
+      go-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  # Workflow actions are pinned to floating major tags, so these PRs are the only
+  # signal when a major is released.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    commit-message:
+      prefix: ci(deps)
+    groups:
+      actions:
+        patterns:
+          - "*"

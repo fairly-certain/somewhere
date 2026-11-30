@@ -1,0 +1,18 @@
+{
+  "contract_version": 9,
+  "newer": false,
+  "offered": {
+    "commit": "032321de4c2a1b0f6e9d8c7b6a5f4e3d2c1b0a99",
+    "commit_time": "2026-10-30T23:02:00Z",
+    "modified": false,
+    "version": "dev"
+  },
+  "reason": "The running gateway daemon is the same build or newer, so it was kept.",
+  "running": {
+    "commit": "032321de4c2a1b0f6e9d8c7b6a5f4e3d2c1b0a99",
+    "commit_time": "2026-10-30T23:02:00Z",
+    "modified": false,
+    "version": "dev"
+  },
+  "upgraded": false
+}

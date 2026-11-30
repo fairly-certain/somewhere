@@ -1,0 +1,304 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
+	"github.com/spf13/cobra"
+)
+
+// vpnProfileRow decodes one `kind: "profile:<id>"` row emitted by forged's `vpn` View.
+type vpnProfileRow struct {
+	ID              string   `json:"id" yaml:"id"`
+	Driver          string   `json:"driver" yaml:"driver"`
+	Placement       string   `json:"placement,omitempty" yaml:"placement,omitempty"`
+	Default         bool     `json:"default,omitempty" yaml:"default,omitempty"`
+	State           string   `json:"state" yaml:"state"`
+	SwitchedOff     bool     `json:"switched_off,omitempty" yaml:"switched_off,omitempty"`
+	Enabled         bool     `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+	Domains         []string `json:"domains,omitempty" yaml:"domains,omitempty"`
+	Routes          []string `json:"routes,omitempty" yaml:"routes,omitempty"`
+	SyntheticPrefix string   `json:"synthetic_prefix,omitempty" yaml:"synthetic_prefix,omitempty"`
+	SocksAddr       string   `json:"socks_addr,omitempty" yaml:"socks_addr,omitempty"`
+	HTTPAddr        string   `json:"http_addr,omitempty" yaml:"http_addr,omitempty"`
+	Problem         string   `json:"problem,omitempty" yaml:"problem,omitempty"`
+}
+
+func defaultMultiVPNSocket() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".local", "state", "somewhere", "vpns", "control.sock"), nil
+}
+
+// listCommand is `forge vpn list`: reads all configured VPN profiles from forged's `vpn`
+// View (falling back to the local `sw-vpnd multi` control socket if `--multi-socket` is
+// given), showing simultaneous tunnels, drivers, domains, and proxy addresses.
+func (v *vpnOptions) listCommand(options *globalOptions) *cobra.Command {
+	var refresh bool
+	var multiSocket string
+	cmd := &cobra.Command{
+		Use:         "list",
+		Aliases:     []string{"ls"},
+		Short:       "List all configured VPN profiles and their live states",
+		Args:        cobra.NoArgs,
+		Annotations: gatewayAnnotations,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			var profiles []vpnProfileRow
+			var err error
+			if multiSocket != "" {
+				profiles, err = fetchMultiVPNProfiles(cmd.Context(), multiSocket)
+			} else {
+				profiles, err = v.vpnProfilesFromView(cmd, refresh)
+			}
+			if err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+			if structured(options.format) {
+				return output.Encode(cmd.OutOrStdout(), options.format, profiles)
+			}
+			return renderVPNProfileTable(cmd.OutOrStdout(), profiles)
+		},
+	}
+	cmd.Flags().BoolVar(&refresh, "refresh", false, "Ask swd to re-read VPN status before listing")
+	cmd.Flags().StringVar(&multiSocket, "multi-socket", "", "Read directly from a sw-vpnd multi control socket")
+	return cmd
+}
+
+func (v *vpnOptions) vpnProfilesFromView(cmd *cobra.Command, refresh bool) ([]vpnProfileRow, error) {
+	view, err := observe(cmd, v.daemon, viewVPN, refresh)
+	if err != nil {
+		return nil, err
+	}
+	type rawVPNRow struct {
+		Kind    string          `json:"kind"`
+		Profile json.RawMessage `json:"profile,omitempty"`
+	}
+	rows, err := values[rawVPNRow](view)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]vpnProfileRow, 0, len(rows))
+	for _, r := range rows {
+		if !strings.HasPrefix(r.Kind, "profile:") || len(r.Profile) == 0 {
+			continue
+		}
+		var prof vpnProfileRow
+		if err := json.Unmarshal(r.Profile, &prof); err != nil {
+			return nil, fmt.Errorf("decode %s: %w", r.Kind, err)
+		}
+		out = append(out, prof)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func renderVPNProfileTable(w io.Writer, profiles []vpnProfileRow) error {
+	if len(profiles) == 0 {
+		_, err := fmt.Fprintln(w, "No VPN profiles configured.")
+		return err
+	}
+	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "NAME\tDRIVER\tPLACEMENT\tSTATE\tDOMAINS\tPROXY"); err != nil {
+		return err
+	}
+	for _, p := range profiles {
+		name := p.ID
+		if p.Default {
+			name += "*"
+		}
+		state := p.State
+		if state == "" {
+			state = "configured"
+		}
+		domains := "-"
+		if len(p.Domains) > 0 {
+			domains = strings.Join(p.Domains, ",")
+		}
+		proxy := "-"
+		switch {
+		case p.SocksAddr != "" && p.HTTPAddr != "":
+			proxy = "socks:" + p.SocksAddr + " http:" + p.HTTPAddr
+		case p.SocksAddr != "":
+			proxy = "socks:" + p.SocksAddr
+		case p.HTTPAddr != "":
+			proxy = "http:" + p.HTTPAddr
+		}
+		placement := p.Placement
+		if placement == "" {
+			placement = "userspace"
+		}
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", name, p.Driver, placement, state, domains, proxy); err != nil {
+			return err
+		}
+	}
+	return tw.Flush()
+}
+
+// switchDefaultCommand is `forge vpn switch <name>`: updates the default fallback VPN on
+// `sw-vpnd multi` without disconnecting other simultaneous tunnels.
+func (v *vpnOptions) switchDefaultCommand(options *globalOptions) *cobra.Command {
+	var multiSocket string
+	cmd := &cobra.Command{
+		Use:         "switch <name>",
+		Short:       "Switch the default fallback VPN profile on sw-vpnd multi",
+		Args:        cobra.ExactArgs(1),
+		Annotations: gatewayAnnotations,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			sock := multiSocket
+			if sock == "" {
+				var err error
+				sock, err = defaultMultiVPNSocket()
+				if err != nil {
+					return err
+				}
+			}
+			res, err := postMultiVPNControl(cmd.Context(), sock, "switch-default", args[0])
+			if err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+			if structured(options.format) {
+				return output.Encode(cmd.OutOrStdout(), options.format, res)
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Default VPN switched to %s.\n", args[0])
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&multiSocket, "multi-socket", "", "Control socket for sw-vpnd multi (default ~/.local/state/somewhere/vpns/control.sock)")
+	return cmd
+}
+
+// multiStartCommand is `forge vpn multi-start`: starts `sw-vpnd multi` in the foreground
+// with the configured YAML/JSON profiles, HTTP CONNECT proxy, SOCKS5 proxy, and control socket.
+func (v *vpnOptions) multiStartCommand() *cobra.Command {
+	var configPath, socketPath, httpProxy, socksProxy string
+	cmd := &cobra.Command{
+		Use:         "multi-start",
+		Short:       "Run the simultaneous userspace multi-VPN daemon (sw-vpnd multi)",
+		Args:        cobra.NoArgs,
+		Annotations: gatewayAnnotations,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			bin, err := findVPND()
+			if err != nil {
+				return clierror.New("SW_VPND_NOT_FOUND", err.Error()).
+					WithHint("Install sw-vpnd alongside sw or ensure it is on PATH.")
+			}
+			args := []string{"multi"}
+			if configPath != "" {
+				args = append(args, "--config", configPath)
+			}
+			if socketPath != "" {
+				args = append(args, "--socket", socketPath)
+			}
+			if httpProxy != "" {
+				args = append(args, "--http-proxy", httpProxy)
+			}
+			if socksProxy != "" {
+				args = append(args, "--socks-proxy", socksProxy)
+			}
+			_, err = (runner.ExecRunner{}).Run(cmd.Context(), runner.Command{
+				Name:        bin,
+				Args:        args,
+				Stdin:       os.Stdin,
+				Stdout:      cmd.OutOrStdout(),
+				Stderr:      cmd.ErrOrStderr(),
+				Interactive: true,
+			})
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&configPath, "vpn-config", "", "Multi-VPN YAML/JSON config file (default ~/.config/somewhere/vpns.yaml)")
+	cmd.Flags().StringVar(&socketPath, "socket", "", "Control socket path (default ~/.local/state/somewhere/vpns/control.sock)")
+	cmd.Flags().StringVar(&httpProxy, "http-proxy", "", "Unified HTTP CONNECT proxy address (e.g. 127.0.0.1:8118)")
+	cmd.Flags().StringVar(&socksProxy, "socks-proxy", "", "Unified SOCKS5 proxy address (e.g. 127.0.0.1:1080)")
+	return cmd
+}
+
+func findVPND() (string, error) {
+	if exe, err := os.Executable(); err == nil {
+		sibling := filepath.Join(filepath.Dir(exe), "sw-vpnd")
+		if info, statErr := os.Stat(sibling); statErr == nil && !info.IsDir() {
+			return sibling, nil
+		}
+	}
+	return exec.LookPath("sw-vpnd")
+}
+
+func multiVPNHTTPClient(socketPath string) *http.Client {
+	return &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", socketPath)
+			},
+		},
+	}
+}
+
+func fetchMultiVPNProfiles(ctx context.Context, socketPath string) ([]vpnProfileRow, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/v1/vpns", http.NoBody)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := multiVPNHTTPClient(socketPath).Do(req)
+	if err != nil {
+		return nil, clierror.New("SW_VPN_MULTI_UNREACHABLE", fmt.Sprintf("cannot reach sw-vpnd multi at %s: %v", socketPath, err)).
+			WithHint("Start the multi-VPN daemon with sw vpn multi-start.")
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, clierror.New("SW_VPN_MULTI_FAILED", fmt.Sprintf("GET /v1/vpns returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
+	}
+	var payload struct {
+		VPNs []vpnProfileRow `json:"vpns"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, err
+	}
+	return payload.VPNs, nil
+}
+
+func postMultiVPNControl(ctx context.Context, socketPath, action, vpn string) (map[string]any, error) {
+	body, err := json.Marshal(map[string]string{"action": action, "vpn": vpn})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/control", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := multiVPNHTTPClient(socketPath).Do(req)
+	if err != nil {
+		return nil, clierror.New("SW_VPN_MULTI_UNREACHABLE", fmt.Sprintf("cannot reach sw-vpnd multi at %s: %v", socketPath, err)).
+			WithHint("Start the multi-VPN daemon with sw vpn multi-start.")
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode != http.StatusOK {
+		return nil, clierror.New("SW_VPN_MULTI_FAILED", fmt.Sprintf("multi-vpn %s %s failed (%d): %s", action, vpn, resp.StatusCode, strings.TrimSpace(string(raw))))
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}

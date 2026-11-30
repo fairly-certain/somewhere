@@ -1,0 +1,53 @@
+.DS_Store
+*.log
+# Real CI job logs pinned as test fixtures.
+!tools/testdata/**/*.log
+secrets.env
+.env
+# Release jobs stage platform binaries here before Go records the checkout state.
+/dist/
+clients/cli/bin/
+clients/cli/dist/
+clients/cli/coverage.out
+runtime/bin/
+runtime/dist/
+runtime/coverage.out
+tools/bin/
+tools/dist/
+tools/coverage.out
+# go build in a cmd dir writes the binary beside the source; make builds into tools/bin or clients/cli/bin.
+/clients/cli/somewhere
+/clients/cli/sw
+/tools/cmd/sw-dev-loop/sw-dev-loop
+/tools/sw-dev-loop
+# The Rust workspace's build output.
+/target/
+# Manually generated UniFFI client bindings.
+/clients/core/bindings/
+
+# Local ephemeral Somewhere & Alchemy runtime state (committable project manifests and hints stay tracked).
+.somewhere/state/
+.somewhere/logs/
+.somewhere/cache/
+.somewhere/*.sock
+.alchemy/
+!somewhere.toml
+!.somewhere/workloads.yaml
+!.somewhere/agent-hints.*
+
+# Local agent, audit, temporary, Python and Node/Bun workspace debris.
+/.antigravitycli/
+/.audit/
+/.tmp/
+.ruff_cache/
+__pycache__/
+*.py[cod]
+node_modules/
+
+# The saved store cuts are SQL text (durability/store-history.md). A global ignore of *.sql must
+# not drop them: a clean checkout needs them for the store-history test.
+!testing/scenario/testdata/stores/**/*.sql
+# The runtime's registry schema, embedded by registry.go: a new registry is created from it.
+!runtime/internal/machined/registry_schema.sql
+# Agent worktrees (Makefile, worktree-add).
+/.claude/worktrees/

@@ -1,0 +1,703 @@
+{
+  "outcomes": [
+    {
+      "scenario": "Baseline",
+      "summary": "Success",
+      "log_path": "log/baseline.log",
+      "diff_path": null,
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 30.096092064,
+          "process_status": "Success",
+          "argv": [
+            "cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=sw-kernel@0.1.0",
+            "--features=faults"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 3.36274441,
+          "process_status": "Success",
+          "argv": [
+            "cargo",
+            "nextest",
+            "run",
+            "--verbose",
+            "--package=sw-kernel@0.1.0",
+            "--features=faults",
+            "--retries",
+            "0",
+            "--fail-fast"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "core/kernel/src/cursor.rs:26:9: replace Seq::get -> u64 with 0",
+          "package": "sw-kernel",
+          "file": "core/kernel/src/cursor.rs",
+          "function": {
+            "function_name": "Seq::get",
+            "return_type": "-> u64",
+            "span": {
+              "start": {
+                "line": 25,
+                "column": 5
+              },
+              "end": {
+                "line": 27,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 26,
+              "column": 9
+            },
+            "end": {
+              "line": 26,
+              "column": 15
+            }
+          },
+          "replacement": "0",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/core__kernel__src__cursor.rs_line_26_col_9.log",
+      "diff_path": "diff/core__kernel__src__cursor.rs_line_26_col_9.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 9.63881172,
+          "process_status": "Success",
+          "argv": [
+            "cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=sw-kernel@0.1.0",
+            "--features=faults"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.821633232,
+          "process_status": {
+            "Failure": 100
+          },
+          "argv": [
+            "cargo",
+            "nextest",
+            "run",
+            "--verbose",
+            "--package=sw-kernel@0.1.0",
+            "--features=faults",
+            "--retries",
+            "0",
+            "--fail-fast"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "core/kernel/src/cursor.rs:31:21: replace + with * in Seq::next",
+          "package": "sw-kernel",
+          "file": "core/kernel/src/cursor.rs",
+          "function": {
+            "function_name": "Seq::next",
+            "return_type": "-> Self",
+            "span": {
+              "start": {
+                "line": 29,
+                "column": 5
+              },
+              "end": {
+                "line": 32,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 31,
+              "column": 21
+            },
+            "end": {
+              "line": 31,
+              "column": 22
+            }
+          },
+          "replacement": "*",
+          "genre": "BinaryOperator"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/core__kernel__src__cursor.rs_line_31_col_21_001.log",
+      "diff_path": "diff/core__kernel__src__cursor.rs_line_31_col_21_001.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 11.244320377,
+          "process_status": "Success",
+          "argv": [
+            "cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=sw-kernel@0.1.0",
+            "--features=faults"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 7.562783846,
+          "process_status": "Success",
+          "argv": [
+            "cargo",
+            "nextest",
+            "run",
+            "--verbose",
+            "--package=sw-kernel@0.1.0",
+            "--features=faults",
+            "--retries",
+            "0",
+            "--fail-fast"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "core/kernel/src/cursor.rs:54:9: replace Epoch::get -> u64 with 0",
+          "package": "sw-kernel",
+          "file": "core/kernel/src/cursor.rs",
+          "function": {
+            "function_name": "Epoch::get",
+            "return_type": "-> u64",
+            "span": {
+              "start": {
+                "line": 53,
+                "column": 5
+              },
+              "end": {
+                "line": 55,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 54,
+              "column": 9
+            },
+            "end": {
+              "line": 54,
+              "column": 15
+            }
+          },
+          "replacement": "0",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/core__kernel__src__cursor.rs_line_54_col_9.log",
+      "diff_path": "diff/core__kernel__src__cursor.rs_line_54_col_9.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 6.82996776,
+          "process_status": "Success",
+          "argv": [
+            "cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=sw-kernel@0.1.0",
+            "--features=faults"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.703315368,
+          "process_status": {
+            "Failure": 100
+          },
+          "argv": [
+            "cargo",
+            "nextest",
+            "run",
+            "--verbose",
+            "--package=sw-kernel@0.1.0",
+            "--features=faults",
+            "--retries",
+            "0",
+            "--fail-fast"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "core/kernel/src/cursor.rs:31:9: replace Seq::next -> Self with Default::default()",
+          "package": "sw-kernel",
+          "file": "core/kernel/src/cursor.rs",
+          "function": {
+            "function_name": "Seq::next",
+            "return_type": "-> Self",
+            "span": {
+              "start": {
+                "line": 29,
+                "column": 5
+              },
+              "end": {
+                "line": 32,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 31,
+              "column": 9
+            },
+            "end": {
+              "line": 31,
+              "column": 25
+            }
+          },
+          "replacement": "Default::default()",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "Unviable",
+      "log_path": "log/core__kernel__src__cursor.rs_line_31_col_9.log",
+      "diff_path": "diff/core__kernel__src__cursor.rs_line_31_col_9.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 42.989042097,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=sw-kernel@0.1.0",
+            "--features=faults"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "core/kernel/src/cursor.rs:54:9: replace Epoch::get -> u64 with 1",
+          "package": "sw-kernel",
+          "file": "core/kernel/src/cursor.rs",
+          "function": {
+            "function_name": "Epoch::get",
+            "return_type": "-> u64",
+            "span": {
+              "start": {
+                "line": 53,
+                "column": 5
+              },
+              "end": {
+                "line": 55,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 54,
+              "column": 9
+            },
+            "end": {
+              "line": 54,
+              "column": 15
+            }
+          },
+          "replacement": "1",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/core__kernel__src__cursor.rs_line_54_col_9_001.log",
+      "diff_path": "diff/core__kernel__src__cursor.rs_line_54_col_9_001.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 6.471552909,
+          "process_status": "Success",
+          "argv": [
+            "cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=sw-kernel@0.1.0",
+            "--features=faults"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.913956749,
+          "process_status": {
+            "Failure": 100
+          },
+          "argv": [
+            "cargo",
+            "nextest",
+            "run",
+            "--verbose",
+            "--package=sw-kernel@0.1.0",
+            "--features=faults",
+            "--retries",
+            "0",
+            "--fail-fast"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "core/kernel/src/cursor.rs:103:9: replace <impl Serialize for Cursor>::serialize -> Result<S::Ok, S::Error> with Ok(Default::default())",
+          "package": "sw-kernel",
+          "file": "core/kernel/src/cursor.rs",
+          "function": {
+            "function_name": "<impl Serialize for Cursor>::serialize",
+            "return_type": "-> Result<S::Ok, S::Error>",
+            "span": {
+              "start": {
+                "line": 102,
+                "column": 5
+              },
+              "end": {
+                "line": 104,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 103,
+              "column": 9
+            },
+            "end": {
+              "line": 103,
+              "column": 37
+            }
+          },
+          "replacement": "Ok(Default::default())",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "Unviable",
+      "log_path": "log/core__kernel__src__cursor.rs_line_103_col_9.log",
+      "diff_path": "diff/core__kernel__src__cursor.rs_line_103_col_9.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 2.5421567830000003,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=sw-kernel@0.1.0",
+            "--features=faults"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "core/kernel/src/cursor.rs:26:9: replace Seq::get -> u64 with 1",
+          "package": "sw-kernel",
+          "file": "core/kernel/src/cursor.rs",
+          "function": {
+            "function_name": "Seq::get",
+            "return_type": "-> u64",
+            "span": {
+              "start": {
+                "line": 25,
+                "column": 5
+              },
+              "end": {
+                "line": 27,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 26,
+              "column": 9
+            },
+            "end": {
+              "line": 26,
+              "column": 15
+            }
+          },
+          "replacement": "1",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/core__kernel__src__cursor.rs_line_26_col_9_001.log",
+      "diff_path": "diff/core__kernel__src__cursor.rs_line_26_col_9_001.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 46.725947693,
+          "process_status": "Success",
+          "argv": [
+            "cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=sw-kernel@0.1.0",
+            "--features=faults"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.556036293,
+          "process_status": {
+            "Failure": 100
+          },
+          "argv": [
+            "cargo",
+            "nextest",
+            "run",
+            "--verbose",
+            "--package=sw-kernel@0.1.0",
+            "--features=faults",
+            "--retries",
+            "0",
+            "--fail-fast"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "core/kernel/src/cursor.rs:109:9: replace <impl Deserialize<'de> for Cursor>::deserialize -> Result<Self, D::Error> with Ok(Default::default())",
+          "package": "sw-kernel",
+          "file": "core/kernel/src/cursor.rs",
+          "function": {
+            "function_name": "<impl Deserialize<'de> for Cursor>::deserialize",
+            "return_type": "-> Result<Self, D::Error>",
+            "span": {
+              "start": {
+                "line": 108,
+                "column": 5
+              },
+              "end": {
+                "line": 112,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 109,
+              "column": 9
+            },
+            "end": {
+              "line": 111,
+              "column": 47
+            }
+          },
+          "replacement": "Ok(Default::default())",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "Unviable",
+      "log_path": "log/core__kernel__src__cursor.rs_line_109_col_9.log",
+      "diff_path": "diff/core__kernel__src__cursor.rs_line_109_col_9.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 1.806982347,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=sw-kernel@0.1.0",
+            "--features=faults"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "core/kernel/src/cursor.rs:87:9: replace <impl FromStr for Cursor>::from_str -> Result<Self, Self::Err> with Ok(Default::default())",
+          "package": "sw-kernel",
+          "file": "core/kernel/src/cursor.rs",
+          "function": {
+            "function_name": "<impl FromStr for Cursor>::from_str",
+            "return_type": "-> Result<Self, Self::Err>",
+            "span": {
+              "start": {
+                "line": 86,
+                "column": 5
+              },
+              "end": {
+                "line": 98,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 87,
+              "column": 9
+            },
+            "end": {
+              "line": 97,
+              "column": 11
+            }
+          },
+          "replacement": "Ok(Default::default())",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "Unviable",
+      "log_path": "log/core__kernel__src__cursor.rs_line_87_col_9.log",
+      "diff_path": "diff/core__kernel__src__cursor.rs_line_87_col_9.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 7.890720077,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=sw-kernel@0.1.0",
+            "--features=faults"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "core/kernel/src/cursor.rs:31:21: replace + with - in Seq::next",
+          "package": "sw-kernel",
+          "file": "core/kernel/src/cursor.rs",
+          "function": {
+            "function_name": "Seq::next",
+            "return_type": "-> Self",
+            "span": {
+              "start": {
+                "line": 29,
+                "column": 5
+              },
+              "end": {
+                "line": 32,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 31,
+              "column": 21
+            },
+            "end": {
+              "line": 31,
+              "column": 22
+            }
+          },
+          "replacement": "-",
+          "genre": "BinaryOperator"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/core__kernel__src__cursor.rs_line_31_col_21.log",
+      "diff_path": "diff/core__kernel__src__cursor.rs_line_31_col_21.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 49.187279665,
+          "process_status": "Success",
+          "argv": [
+            "cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=sw-kernel@0.1.0",
+            "--features=faults"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 2.762964236,
+          "process_status": "Success",
+          "argv": [
+            "cargo",
+            "nextest",
+            "run",
+            "--verbose",
+            "--package=sw-kernel@0.1.0",
+            "--features=faults",
+            "--retries",
+            "0",
+            "--fail-fast"
+          ]
+        }
+      ]
+    }
+  ],
+  "total_mutants": 10,
+  "missed": 2,
+  "caught": 4,
+  "timeout": 0,
+  "unviable": 4,
+  "success": 0,
+  "start_time": "2026-11-17T11:21:38.75461134Z",
+  "end_time": "2026-11-17T11:23:04.839475722Z",
+  "cargo_mutants_version": "27.1.0"
+}

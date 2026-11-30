@@ -1,0 +1,12 @@
+[Unit]
+Description=Initialise the Somewhere bootstrap database directory
+After=local-fs.target sw-grow-rootfs.service
+Before=sw-guestd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/sw-image-initialize
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

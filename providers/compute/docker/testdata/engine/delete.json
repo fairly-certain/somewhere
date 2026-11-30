@@ -1,0 +1,14 @@
+{
+  "recorded_at": "2026-11-10T16:32:42Z",
+  "request": {
+    "headers": {},
+    "method": "DELETE",
+    "path": "/v1.56/containers/feed000000030000000000000000000000000000000000000000000000000000?v=true&force=true"
+  },
+  "response": {
+    "headers": {
+      "Api-Version": "1.56"
+    },
+    "status": 204
+  }
+}

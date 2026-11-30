@@ -1,0 +1,62 @@
+# cargo-nextest runs the workspace's Rust tests, each test in a process of its own
+# (development-loop-plan.md, phase 3; docs/contributing/gates.md, "The Rust test runner").
+# cli/scripts/nextest.sh checks the pinned version before cli/mk/rust.mk runs it; with no
+# nextest the targets fall back to cargo test and say so.
+
+nextest-version = { required = "0.9.152" }
+
+[profile.default]
+# A failing test runs once more. A test that then passes still fails the run, and the
+# summary names it FLAKY: a retry shows a flake, it never hides one.
+retries = 1
+flaky-result = "fail"
+fail-fast = false
+# A test running past 60 s is reported slow at each period and killed after three, with
+# 5 s between the signal and the kill.
+slow-timeout = { period = "60s", terminate-after = 3, grace-period = "5s" }
+
+[profile.default.junit]
+# target/nextest/<profile>/junit.xml: forge-dev-loop reads the targeted profile's report
+# for the suite times (cli/cmd/forge-dev-loop/suites.go).
+path = "junit.xml"
+
+# The long tests: the crash sweep's file tests (S4 alone takes about 20 s, more on a busy
+# host), the power-loss sweep, the property test (63 s in a whole-workspace run), the
+# power-loss VFS and the step loop's p99 under load (65 s in a whole-workspace run). Each but
+# the last is deterministic, and the last measures load, so a retry would only repeat the
+# failure at twice the cost.
+[[profile.default.overrides]]
+filter = "binary(sweep) | binary(storage_loss) | binary(property) | package(sw-power-loss) | (package(sw-core) & binary(step))"
+retries = 0
+slow-timeout = { period = "180s", terminate-after = 5, grace-period = "10s" }
+
+# The tests that start daemons, sockets and the harness binary: at most four at once, so
+# their own timeouts do not trip on a loaded host.
+[[profile.default.overrides]]
+filter = "package(swd) | binary(client_fixtures)"
+test-group = "harness"
+
+# The fast-path latency test asserts single-digit millisecond wall-clock median over 50 calls;
+# isolate it from parallel CPU-heavy suites so scheduler contention does not trip its bound.
+[[profile.default.overrides]]
+filter = "package(sw-transport) & test(=fast::allowed_reads_answer_in_milliseconds_with_nothing_logged)"
+threads-required = "num-cpus"
+
+[test-groups]
+harness = { max-threads = 4 }
+
+# make smoke and targeted select their profile: cli/internal/checktier sets
+# NEXTEST_PROFILE to the tier on every Rust test step. Each inherits the default's settings,
+# overrides and groups. Smoke stops at the first failure.
+[profile.smoke]
+fail-fast = true
+
+[profile.smoke.junit]
+path = "junit.xml"
+
+# Targeted runs everything. make dev-loop-measures runs the whole workspace under it too
+# and reads its report for the suite times.
+[profile.targeted]
+
+[profile.targeted.junit]
+path = "junit.xml"

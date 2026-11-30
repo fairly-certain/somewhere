@@ -1,0 +1,18 @@
+{
+  "name": "sw-kind-testcloud",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "description": "TypeScript reference Forge compute provider for forge-testcloud (Phase A1 conformance proof).",
+  "type": "module",
+  "private": true,
+  "main": "src/index.ts",
+  "bin": {
+    "sw-kind-testcloud": "src/index.ts"
+  },
+  "dependencies": {
+    "@somewhere/provider-sdk": "file:../../sdk/ts/provider-sdk"
+  },
+  "scripts": {
+    "build": "bun build --compile --outfile target/release/sw-kind-testcloud src/index.ts"
+  }
+}

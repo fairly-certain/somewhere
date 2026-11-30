@@ -1,0 +1,34 @@
+{
+  "SW_POOL_DAEMON": {
+    "class": "Transient",
+    "hint": "Retry the same call with the same key once the daemon answers."
+  },
+  "SW_POOL_MEMBER_BROKEN": {
+    "class": "Permanent",
+    "hint": "Read the member's reset Operation for why it failed; a person deletes the member with machine.delete.v1, then pool.fill.v1 makes a new one."
+  },
+  "SW_POOL_MEMBER_LEASED": {
+    "class": "Transient",
+    "hint": "Read sw://views/pool and borrow a member whose state is free."
+  },
+  "SW_POOL_MEMBER_RESETTING": {
+    "class": "Transient",
+    "hint": "Read sw://views/pool and borrow a member whose state is free, or this one once its reset settles."
+  },
+  "SW_POOL_MEMBER_UNKNOWN": {
+    "class": "Permanent",
+    "hint": "Read sw://views/pool for the pool's members; when it has none, pool.fill.v1 makes them."
+  },
+  "SW_POOL_NOT_BORROWED": {
+    "class": "Permanent",
+    "hint": "Name the pool.borrow.v1 Operation that lent the member: sw://views/pool shows it in the member's borrow."
+  },
+  "SW_POOL_NOT_BORROWER": {
+    "class": "Permanent",
+    "hint": "Read sw://views/pool for the run that borrowed the member: only that run, or a person, returns it with pool.return.v1, and the run's delegation that ends returns it too."
+  },
+  "SW_POOL_UNKNOWN": {
+    "class": "Permanent",
+    "hint": "Read sw://views/pool for the pools configured; the person adds the pool to pools.yaml beside config.toml and restarts swd."
+  }
+}

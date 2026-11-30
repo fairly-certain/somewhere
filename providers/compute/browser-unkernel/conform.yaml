@@ -1,0 +1,10 @@
+# Conformance configuration for the experimental browser-unkernel provider.
+# Start the local bridge (`cd bridge && bun install && bun run start`), open
+# http://127.0.0.1:4321/?id=tab-conform in a JSPI-capable browser tab, then run:
+#   sw provider conform providers/compute/browser-unkernel
+configuration:
+  socket: /tmp/sw-browser-space.sock
+  http_base: http://127.0.0.1:4321
+  max_memory_mib: 1024
+
+seeded: tab-conform

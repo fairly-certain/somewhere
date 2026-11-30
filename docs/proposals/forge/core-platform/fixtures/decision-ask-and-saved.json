@@ -1,0 +1,91 @@
+{
+  "contract_version": 9,
+  "id": "dec_01JBQ9E4G6J870N2Q4S688W0Y2",
+  "question": {
+    "principal": "agent:claude/session-3f9a",
+    "action": "machine.delete.v1",
+    "resources": [
+      "apple/int-9299"
+    ],
+    "destination": null,
+    "intent": {
+      "parent": null,
+      "key": "agent-3f9a-delete-int-9299"
+    },
+    "delegation": {
+      "for": "example@mac",
+      "ceiling": "machines-own-ticket",
+      "expires": "2026-11-03T18:00:00Z",
+      "granted_by": "dec_01JBQ9D1F3H5K7M9P1R3T5V7X9"
+    },
+    "effect_class": "reconcilable_write",
+    "facts": {
+      "retained_snapshots": 2
+    }
+  },
+  "layers": [
+    {
+      "layer": "default",
+      "source": "builtin@0.32.0",
+      "statement": "writes-ask",
+      "effect": "ask",
+      "join": "ask"
+    },
+    {
+      "layer": "organisation",
+      "source": "managed",
+      "statement": null,
+      "effect": "none",
+      "join": "ask"
+    },
+    {
+      "layer": "user",
+      "source": "~/.config/vsware-env/policy.yaml",
+      "statement": "agents-ask-before-delete",
+      "effect": "ask",
+      "join": "ask"
+    },
+    {
+      "layer": "workspace",
+      "source": "repo/.forge/policy.yaml",
+      "statement": "agents-may-delete-ticket-machines",
+      "effect": "allow",
+      "join": "ask",
+      "note": "allow does not lower ask"
+    },
+    {
+      "layer": "module",
+      "source": "provider:apple",
+      "statement": "fact: retained_snapshots=2",
+      "effect": "none",
+      "join": "ask"
+    },
+    {
+      "layer": "saved",
+      "source": "~/.local/state/vsware-env/approvals.json",
+      "statement": "pattern machine.delete.* for agent:claude/* on apple/int-91* does not cover apple/int-9299",
+      "effect": "none",
+      "join": "ask"
+    }
+  ],
+  "outcome": "ask",
+  "ask": {
+    "operation": "op_01JBQ9E4G9K1M3P5R7T9V1X3Z5",
+    "to": "example@mac",
+    "from_layer": "user",
+    "replies": [
+      "once",
+      "always",
+      "reject"
+    ],
+    "save_pattern": "machine.delete.* for agent:claude/* on apple/int-9299",
+    "save_scope": "user",
+    "deadline": "2026-11-03T16:00:10Z",
+    "on_expiry": "deny"
+  },
+  "evaluated_at": "2026-11-03T15:40:10Z",
+  "pinned": {
+    "policy": "sha256:5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f"
+  },
+  "_trace": "decision-trace.json"
+}

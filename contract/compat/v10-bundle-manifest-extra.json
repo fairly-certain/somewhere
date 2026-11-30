@@ -1,0 +1,82 @@
+{
+  "bundle": "sw-kind-docker",
+  "configuration": "sha256:739a99a6413aa72fcdaf094b4de995839ffca2c4d9ff2e73dba817f233c499c3",
+  "devices": [],
+  "future_capability_tier": "gold",
+  "host": "subprocess",
+  "host_protocol": {
+    "max": 2,
+    "min": 2
+  },
+  "limits": {
+    "future_io_weight": 500,
+    "in_flight": 16
+  },
+  "network": [],
+  "optional": [],
+  "permissions": [],
+  "platforms": [
+    "any"
+  ],
+  "provider": {
+    "class": "evidence_only",
+    "constraints": {
+      "allocation": "allocate",
+      "architectures": [
+        "amd64",
+        "arm64"
+      ],
+      "channel": true,
+      "hosts": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "isolation": "container",
+      "persistence": "persistent"
+    },
+    "future_flag": true,
+    "kind": "docker",
+    "narrowing": {
+      "architectures": "/arch",
+      "future_gpu": "/gpu",
+      "max_memory_mib": "/max_memory_mib"
+    },
+    "ready": [
+      "docker-engine",
+      "docker-image"
+    ],
+    "sealed": {
+      "future_format": "oci",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "pointers": [
+        "/capture/image",
+        "/image"
+      ]
+    },
+    "sockets": [
+      {
+        "default": "/var/run/docker.sock",
+        "future_tls": true,
+        "pointer": "/socket"
+      }
+    ],
+    "verbs": [
+      "inventory",
+      "allocate",
+      "start",
+      "stop",
+      "run",
+      "capture",
+      "restore",
+      "delete"
+    ]
+  },
+  "provides": [],
+  "publisher": "forge",
+  "required_host_features": [
+    "provider_role"
+  ],
+  "requires": [],
+  "secrets": [],
+  "version": "0.2.0"
+}

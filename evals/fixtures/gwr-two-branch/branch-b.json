@@ -1,0 +1,8 @@
+{
+  "branch": "branch-b",
+  "marker": "branch-b-v2",
+  "lockfile_hash": "sha256:branch-b-lock-2222",
+  "deps_version": "b2",
+  "dayjs_exports": ["default", "formatDate", "t", "parseISO"],
+  "lazy_routes": ["/src/lazy-route.js"]
+}

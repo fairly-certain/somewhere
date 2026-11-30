@@ -1,0 +1,24 @@
+[package]
+name = "sw-digest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The one Forge digest: RFC 8785 canonical JSON, then SHA-256, typed by what it covers."
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The fuzz targets as plain functions, for the cargo-fuzz crate in fuzz/. Their seeds replay
+# in this crate's tests without the feature.
+fuzz = []
+
+[dependencies]
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

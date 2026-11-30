@@ -1,0 +1,55 @@
+{
+  "arguments": {
+    "operations": [
+      "op_01M6GZ0NM81S1D9JQ8GS4GHR61"
+    ]
+  },
+  "budget": {
+    "bytes": 16384,
+    "rows": 100
+  },
+  "contract_version": 9,
+  "contradictions": [],
+  "coverage": [
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "gitlab/gitlab.test",
+      "status": "checked"
+    }
+  ],
+  "cursor": "dmn_00000000000000000000000001:1:33",
+  "fold": "sha256:e29e7d6fada8e982487708b47437ac3e6d42487b254eb75d89ce03a006098657",
+  "omissions": {
+    "rows": 0
+  },
+  "rows": [
+    {
+      "changes": 0,
+      "current": {
+        "failed_jobs": [],
+        "id": 418223,
+        "name": "frontend",
+        "project": "development/frontend/frontend",
+        "ref": "INT-9313",
+        "status": "running",
+        "updated_at": "2026-11-03T15:00:00Z",
+        "web_url": "https://gitlab.test/development/frontend/frontend/-/pipelines/418223"
+      },
+      "freshness": "current",
+      "key": "development/frontend/frontend:INT-9313",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "previous": null,
+      "received_at": "2026-11-03T15:04:05Z",
+      "runs": 1,
+      "source": "gitlab/gitlab.test"
+    }
+  ],
+  "scope": {
+    "principal": "example@mac"
+  },
+  "view": "pipelines"
+}
+

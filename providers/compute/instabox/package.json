@@ -1,0 +1,19 @@
+{
+  "name": "sw-kind-instabox",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "description": "TypeScript Forge compute provider for InstaBox Linux sandboxes.",
+  "type": "module",
+  "private": true,
+  "main": "src/index.ts",
+  "bin": {
+    "sw-kind-instabox": "src/index.ts"
+  },
+  "dependencies": {
+    "@somewhere/provider-sdk": "file:../../../sdk/ts/provider-sdk"
+  },
+  "scripts": {
+    "build": "bun build --compile --outfile target/release/sw-kind-instabox src/index.ts",
+    "test": "bun test"
+  }
+}

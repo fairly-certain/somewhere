@@ -1,0 +1,633 @@
+//! The host's `tailscaled` LocalAPI (rust-r2.md, "forge-federation"; risk 7): its status,
+//! `whois` for a connection's remote address, and the certificate pair of the node's
+//! MagicDNS name. There is no embedded node: the daemon's tailnet identity is the host's.
+//!
+//! Where the LocalAPI is depends on how Tailscale runs, which the first unit of commit 17
+//! read on both hosts and recorded under `testdata/localapi`:
+//!
+//! - **A Unix socket**, `tailscaled`'s own on Linux, `/var/run/tailscale/tailscaled.sock`
+//!   (or `/run/tailscale/...`), open to the user without a token.
+//! - **A local TCP port with a same-user proof**, the macOS app's system extension: the
+//!   symbolic link `/Library/Tailscale/ipnport` names the port, and the file
+//!   `/Library/Tailscale/sameuserproof-<port>`, readable by the `admin` group, holds the
+//!   token sent as the password of HTTP basic authentication with an empty user. Without it
+//!   the LocalAPI answers 403.
+//!
+//! Each request is one HTTP/1 connection through `hyper`'s client connection, under a
+//! timeout, with the answer's body read up to a limit. The answers are decoded leniently,
+//! reading only the members the federation uses, since `tailscaled` adds members in its
+//! own releases.
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use base64::Engine as _;
+use http_body_util::{BodyExt as _, Empty, Limited};
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
+use serde::Deserialize;
+
+use crate::peers::PeerIdentity;
+
+/// The LocalAPI's sockets on Linux, in the order they are tried.
+pub const LINUX_SOCKETS: [&str; 2] = [
+    "/var/run/tailscale/tailscaled.sock",
+    "/run/tailscale/tailscaled.sock",
+];
+
+/// Where the macOS app's system extension publishes its port and proof.
+pub const MACOS_SHARED: &str = "/Library/Tailscale";
+
+/// The host header the LocalAPI expects.
+const HOST: &str = "local-tailscaled.sock";
+
+/// How long one exchange may take, and how much of an answer is read.
+const TIMEOUT: Duration = Duration::from_secs(10);
+const LIMIT: usize = 4 << 20;
+
+/// Where the LocalAPI listens.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Endpoint {
+    /// `tailscaled`'s Unix socket.
+    Socket(PathBuf),
+    /// The macOS app's local port and its same-user proof.
+    Tcp { port: u16, token: String },
+}
+
+impl std::fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Endpoint::Socket(path) => f.debug_tuple("Socket").field(path).finish(),
+            // The token is a credential: never printed.
+            Endpoint::Tcp { port, .. } => f.debug_struct("Tcp").field("port", port).finish(),
+        }
+    }
+}
+
+impl std::fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Endpoint::Socket(path) => write!(f, "{}", path.display()),
+            Endpoint::Tcp { port, .. } => write!(f, "127.0.0.1:{port} (the Tailscale app)"),
+        }
+    }
+}
+
+/// Why the LocalAPI could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum LocalApiError {
+    #[error("the host's tailscaled has no LocalAPI this daemon can find: {0}")]
+    NotFound(String),
+    #[error("the LocalAPI at {endpoint} does not answer: {message}")]
+    Unreachable { endpoint: String, message: String },
+    #[error("the LocalAPI did not answer within {0:?}")]
+    Timeout(Duration),
+    #[error("the LocalAPI answered {status} to {path}: {body}")]
+    Status {
+        status: u16,
+        path: String,
+        body: String,
+    },
+    #[error("the LocalAPI's answer to {path} does not read: {message}")]
+    Decode { path: String, message: String },
+}
+
+impl LocalApiError {
+    /// Whether the answer says nothing is at that address: a `whois` of a stranger.
+    pub fn is_no_match(&self) -> bool {
+        matches!(self, LocalApiError::Status { status: 404, .. })
+    }
+}
+
+impl Endpoint {
+    /// The LocalAPI of this host: the macOS app's port and proof where the app publishes
+    /// them, otherwise the first Linux socket that exists.
+    pub fn discover() -> Result<Endpoint, LocalApiError> {
+        if let Some(found) = Self::macos(Path::new(MACOS_SHARED))? {
+            return Ok(found);
+        }
+        LINUX_SOCKETS
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.exists())
+            .map(Endpoint::Socket)
+            .ok_or_else(|| {
+                LocalApiError::NotFound(format!(
+                    "neither {} nor {}/ipnport exists; is Tailscale running?",
+                    LINUX_SOCKETS.join(" nor "),
+                    MACOS_SHARED
+                ))
+            })
+    }
+
+    /// The macOS app's port and proof under `shared`, when it publishes them.
+    pub fn macos(shared: &Path) -> Result<Option<Endpoint>, LocalApiError> {
+        let Ok(port) = std::fs::read_link(shared.join("ipnport")) else {
+            return Ok(None);
+        };
+        let port = port.to_string_lossy().into_owned();
+        let parsed: u16 = port.parse().map_err(|_| {
+            LocalApiError::NotFound(format!(
+                "{}/ipnport names {port:?}, not a port",
+                shared.display()
+            ))
+        })?;
+        let proof = shared.join(format!("sameuserproof-{port}"));
+        let token = std::fs::read_to_string(&proof)
+            .map_err(|e| {
+                LocalApiError::NotFound(format!(
+                    "{} cannot be read ({e}); the user must be in the admin group",
+                    proof.display()
+                ))
+            })?
+            .trim()
+            .to_owned();
+        if token.is_empty() {
+            return Err(LocalApiError::NotFound(format!(
+                "{} is empty",
+                proof.display()
+            )));
+        }
+        Ok(Some(Endpoint::Tcp {
+            port: parsed,
+            token,
+        }))
+    }
+}
+
+/// `tailscaled`'s backend state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendState {
+    NoState,
+    NeedsLogin,
+    NeedsMachineAuth,
+    Stopped,
+    Starting,
+    Running,
+    /// A state this build does not know, kept as the LocalAPI spelled it.
+    Other(String),
+}
+
+impl<'de> Deserialize<'de> for BackendState {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        Ok(match text.as_str() {
+            "NoState" => BackendState::NoState,
+            "NeedsLogin" => BackendState::NeedsLogin,
+            "NeedsMachineAuth" => BackendState::NeedsMachineAuth,
+            "Stopped" => BackendState::Stopped,
+            "Starting" => BackendState::Starting,
+            "Running" => BackendState::Running,
+            _ => BackendState::Other(text),
+        })
+    }
+}
+
+impl std::fmt::Display for BackendState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BackendState::Other(text) => f.write_str(text),
+            known => write!(f, "{known:?}"),
+        }
+    }
+}
+
+/// A node as the status lists it: this node, or a peer.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Node {
+    #[serde(rename = "ID", default)]
+    pub id: String,
+    #[serde(rename = "DNSName", default)]
+    pub dns_name: String,
+    #[serde(default)]
+    pub host_name: String,
+    #[serde(rename = "UserID", default)]
+    pub user_id: u64,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(rename = "TailscaleIPs", default)]
+    pub tailscale_ips: Option<Vec<IpAddr>>,
+    #[serde(default)]
+    pub online: bool,
+}
+
+impl Node {
+    /// The MagicDNS name without its trailing dot.
+    pub fn name(&self) -> &str {
+        self.dns_name.trim_end_matches('.')
+    }
+}
+
+/// A user profile.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct UserProfile {
+    #[serde(default)]
+    pub login_name: String,
+}
+
+/// `GET /localapi/v0/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Status {
+    #[serde(default)]
+    pub version: String,
+    pub backend_state: BackendState,
+    #[serde(rename = "TailscaleIPs", default)]
+    pub tailscale_ips: Option<Vec<IpAddr>>,
+    #[serde(rename = "Self", default)]
+    pub this: Option<Node>,
+    #[serde(default)]
+    pub cert_domains: Option<Vec<String>>,
+    #[serde(rename = "MagicDNSSuffix", default)]
+    pub magic_dns_suffix: String,
+    #[serde(default)]
+    pub user: Option<BTreeMap<String, UserProfile>>,
+    #[serde(default)]
+    pub peer: Option<BTreeMap<String, Node>>,
+}
+
+impl Status {
+    /// This node's identity once it runs: its stable ID, its owner's login unless it is
+    /// tagged, its tags and its MagicDNS name.
+    pub fn identity(&self) -> Option<PeerIdentity> {
+        let this = self.this.as_ref()?;
+        if self.backend_state != BackendState::Running || this.id.is_empty() {
+            return None;
+        }
+        let tags = this.tags.clone().unwrap_or_default();
+        let login = if tags.is_empty() {
+            self.user
+                .as_ref()
+                .and_then(|u| u.get(&this.user_id.to_string()))
+                .map(|u| u.login_name.clone())
+                .filter(|l| !l.is_empty())
+        } else {
+            None
+        };
+        Some(PeerIdentity {
+            node: this.id.clone(),
+            login,
+            tags,
+            host: this.name().to_owned(),
+        })
+    }
+
+    /// This node's tailnet addresses.
+    pub fn addresses(&self) -> Vec<IpAddr> {
+        self.tailscale_ips.clone().unwrap_or_default()
+    }
+
+    /// Whether the tailnet issues certificates for this node's name.
+    pub fn issues_certificates(&self) -> bool {
+        let name = self.this.as_ref().map(Node::name).unwrap_or_default();
+        self.cert_domains
+            .as_ref()
+            .is_some_and(|d| d.iter().any(|d| d.eq_ignore_ascii_case(name)))
+    }
+
+    /// The tailnet addresses of the node named `name`, this one or a peer: how a peer's
+    /// MagicDNS name resolves through the host's own `tailscaled`.
+    pub fn resolve(&self, name: &str) -> Vec<IpAddr> {
+        let name = name.trim_end_matches('.');
+        self.this
+            .iter()
+            .chain(self.peer.iter().flat_map(BTreeMap::values))
+            .find(|n| n.name().eq_ignore_ascii_case(name))
+            .and_then(|n| n.tailscale_ips.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// The node of a `whois` answer.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct WhoIsNode {
+    #[serde(rename = "StableID")]
+    pub stable_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+}
+
+/// `GET /localapi/v0/whois?addr=<ip:port>`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct WhoIs {
+    pub node: WhoIsNode,
+    #[serde(default)]
+    pub user_profile: Option<UserProfile>,
+}
+
+impl WhoIs {
+    /// The identity of the node: a tagged node has no login.
+    pub fn identity(&self) -> PeerIdentity {
+        let tags = self.node.tags.clone().unwrap_or_default();
+        PeerIdentity {
+            node: self.node.stable_id.clone(),
+            login: if tags.is_empty() {
+                self.user_profile
+                    .as_ref()
+                    .map(|u| u.login_name.clone())
+                    .filter(|l| !l.is_empty())
+            } else {
+                None
+            },
+            tags,
+            host: self.node.name.trim_end_matches('.').to_owned(),
+        }
+    }
+}
+
+/// The LocalAPI client. It holds no connection between requests.
+#[derive(Debug, Clone)]
+pub struct LocalApi {
+    endpoint: Endpoint,
+}
+
+impl LocalApi {
+    pub fn new(endpoint: Endpoint) -> Self {
+        Self { endpoint }
+    }
+
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// This node's status, with its peers when `peers` is set.
+    pub async fn status(&self, peers: bool) -> Result<Status, LocalApiError> {
+        let path = if peers {
+            "/localapi/v0/status"
+        } else {
+            "/localapi/v0/status?peers=false"
+        };
+        decode(path, &self.get(path).await?)
+    }
+
+    /// The identity of the node at `remote`, a connection's far end.
+    pub async fn whois(&self, remote: SocketAddr) -> Result<WhoIs, LocalApiError> {
+        let path = format!("/localapi/v0/whois?addr={remote}");
+        decode(&path, &self.get(&path).await?)
+    }
+
+    /// The certificate pair of `domain`, this node's MagicDNS name, as PEM: the private
+    /// key, then the chain. `tailscaled` issues it on the first request and renews it.
+    pub async fn cert_pair(&self, domain: &str) -> Result<Vec<u8>, LocalApiError> {
+        if domain.is_empty()
+            || !domain
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return Err(LocalApiError::Decode {
+                path: "/localapi/v0/cert".into(),
+                message: format!("{domain:?} is not a MagicDNS name"),
+            });
+        }
+        self.get(&format!("/localapi/v0/cert/{domain}?type=pair"))
+            .await
+    }
+
+    async fn get(&self, path: &str) -> Result<Vec<u8>, LocalApiError> {
+        match tokio::time::timeout(TIMEOUT, self.exchange(path)).await {
+            Ok(answer) => answer,
+            Err(_) => Err(LocalApiError::Timeout(TIMEOUT)),
+        }
+    }
+
+    async fn exchange(&self, path: &str) -> Result<Vec<u8>, LocalApiError> {
+        let unreachable = |e: &dyn std::fmt::Display| LocalApiError::Unreachable {
+            endpoint: self.endpoint.to_string(),
+            message: e.to_string(),
+        };
+        let mut request = hyper::Request::builder()
+            .method("GET")
+            .uri(path)
+            .header(hyper::header::HOST, HOST);
+        let mut driver = tokio::task::JoinSet::new();
+        let mut sender = match &self.endpoint {
+            Endpoint::Socket(socket) => {
+                let stream = tokio::net::UnixStream::connect(socket)
+                    .await
+                    .map_err(|e| unreachable(&e))?;
+                let (sender, connection) =
+                    hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(TokioIo::new(stream))
+                        .await
+                        .map_err(|e| unreachable(&e))?;
+                driver.spawn(async move {
+                    let _ = connection.await;
+                });
+                sender
+            }
+            Endpoint::Tcp { port, token } => {
+                let credentials =
+                    base64::engine::general_purpose::STANDARD.encode(format!(":{token}"));
+                request =
+                    request.header(hyper::header::AUTHORIZATION, format!("Basic {credentials}"));
+                let stream = tokio::net::TcpStream::connect(("127.0.0.1", *port))
+                    .await
+                    .map_err(|e| unreachable(&e))?;
+                let (sender, connection) =
+                    hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(TokioIo::new(stream))
+                        .await
+                        .map_err(|e| unreachable(&e))?;
+                driver.spawn(async move {
+                    let _ = connection.await;
+                });
+                sender
+            }
+        };
+        let request = request.body(Empty::new()).map_err(|e| unreachable(&e))?;
+        let answered = sender.send_request(request).await;
+        let result = match answered {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                let body = Limited::new(response.into_body(), LIMIT)
+                    .collect()
+                    .await
+                    .map(|b| b.to_bytes().to_vec())
+                    .map_err(|e| unreachable(&format!("the answer's body: {e}")))?;
+                if status == 200 {
+                    Ok(body)
+                } else {
+                    Err(LocalApiError::Status {
+                        status,
+                        path: path.split('?').next().unwrap_or(path).to_owned(),
+                        body: String::from_utf8_lossy(&body)
+                            .trim()
+                            .chars()
+                            .take(200)
+                            .collect(),
+                    })
+                }
+            }
+            Err(e) => Err(unreachable(&e)),
+        };
+        driver.abort_all();
+        result
+    }
+}
+
+fn decode<T: serde::de::DeserializeOwned>(path: &str, body: &[u8]) -> Result<T, LocalApiError> {
+    serde_json::from_slice(body).map_err(|e| LocalApiError::Decode {
+        path: path.split('?').next().unwrap_or(path).to_owned(),
+        message: e.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("testdata/localapi")
+                .join(name),
+        )
+        .unwrap()
+    }
+
+    /// The statuses recorded from both hosts' `tailscaled` on 8 November 2026 decode, and
+    /// give each node's identity, addresses and certificate domain.
+    #[test]
+    fn both_hosts_statuses_read() {
+        let linux: Status = decode("status", &fixture("linux-status.json")).unwrap();
+        assert_eq!(linux.backend_state, BackendState::Running);
+        let id = linux.identity().unwrap();
+        assert_eq!(id.node, "nLinuxHost01CNTRL");
+        assert_eq!(id.host, "host-linux.example.ts.net");
+        assert_eq!(id.login.as_deref(), Some("person@example.com"));
+        assert!(id.tags.is_empty());
+        assert_eq!(linux.addresses().len(), 2);
+        assert!(linux.issues_certificates());
+        let mac: Status = decode("status", &fixture("macos-status.json")).unwrap();
+        let id = mac.identity().unwrap();
+        assert_eq!(id.node, "nMacosHost02CNTRL");
+        assert_eq!(id.host, "host-mac.example.ts.net");
+        assert!(mac.issues_certificates());
+        assert_eq!(mac.magic_dns_suffix, "example.ts.net");
+    }
+
+    #[test]
+    fn a_peers_name_resolves_through_the_status() {
+        let status: Status = decode("status", &fixture("linux-status-peers.json")).unwrap();
+        let mac = status.resolve("host-mac.example.ts.net.");
+        assert_eq!(mac[0].to_string(), "100.64.0.4");
+        assert_eq!(
+            status.resolve("host-linux.example.ts.net")[0].to_string(),
+            "100.64.0.2"
+        );
+        assert!(status.resolve("nobody.example.ts.net").is_empty());
+    }
+
+    #[test]
+    fn whois_answers_read_on_both_hosts() {
+        // Each host asked who the other host's node is.
+        let from_linux: WhoIs = decode("whois", &fixture("linux-whois.json")).unwrap();
+        assert_eq!(from_linux.identity().node, "nMacosHost02CNTRL");
+        assert_eq!(from_linux.identity().host, "host-mac.example.ts.net");
+        let from_mac: WhoIs = decode("whois", &fixture("macos-whois.json")).unwrap();
+        let id = from_mac.identity();
+        assert_eq!(id.node, "nLinuxHost01CNTRL");
+        assert_eq!(id.login.as_deref(), Some("person@example.com"));
+        let tagged: WhoIs = serde_json::from_value(serde_json::json!({
+            "Node": {"StableID": "nT", "Name": "gw.example.ts.net.", "Tags": ["tag:forge-native"]},
+            "UserProfile": {"LoginName": "tagged-devices"}
+        }))
+        .unwrap();
+        assert_eq!(tagged.identity().login, None);
+        assert_eq!(tagged.identity().tags, ["tag:forge-native"]);
+    }
+
+    #[test]
+    fn the_macos_proof_is_found_and_never_printed() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Endpoint::macos(dir.path()).unwrap(), None);
+        std::os::unix::fs::symlink("60122", dir.path().join("ipnport")).unwrap();
+        std::fs::write(dir.path().join("sameuserproof-60122"), "proof-for-a-test\n").unwrap();
+        let found = Endpoint::macos(dir.path()).unwrap().unwrap();
+        assert_eq!(
+            found,
+            Endpoint::Tcp {
+                port: 60122,
+                token: "proof-for-a-test".into()
+            }
+        );
+        assert!(!format!("{found:?} {found}").contains("proof-for"));
+    }
+
+    /// A LocalAPI on a Unix socket: one answer per connection.
+    async fn serve(dir: &Path, answers: Vec<(&'static str, u16, Vec<u8>)>) -> Endpoint {
+        let socket = dir.join("tailscaled.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            for (expect, status, body) in answers {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut seen = Vec::new();
+                let mut buffer = [0u8; 4096];
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buffer).await.unwrap();
+                    seen.extend_from_slice(&buffer[..n]);
+                }
+                let text = String::from_utf8_lossy(&seen);
+                assert!(text.starts_with(&format!("GET {expect}")), "{text}");
+                assert!(
+                    text.to_ascii_lowercase()
+                        .contains("host: local-tailscaled.sock")
+                );
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+            }
+        });
+        Endpoint::Socket(socket)
+    }
+
+    #[tokio::test]
+    async fn the_client_reads_status_whois_and_a_stranger() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = serve(
+            dir.path(),
+            vec![
+                (
+                    "/localapi/v0/status?peers=false",
+                    200,
+                    fixture("linux-status.json"),
+                ),
+                (
+                    "/localapi/v0/whois?addr=100.64.0.4:7443",
+                    200,
+                    fixture("linux-whois.json"),
+                ),
+                (
+                    "/localapi/v0/whois?addr=100.64.0.99:1",
+                    404,
+                    b"no match for IP:port".to_vec(),
+                ),
+            ],
+        )
+        .await;
+        let api = LocalApi::new(endpoint);
+        assert!(api.status(false).await.unwrap().identity().is_some());
+        let who = api.whois("100.64.0.4:7443".parse().unwrap()).await.unwrap();
+        assert_eq!(who.identity().node, "nMacosHost02CNTRL");
+        let stranger = api
+            .whois("100.64.0.99:1".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert!(stranger.is_no_match(), "{stranger}");
+        let gone = LocalApi::new(Endpoint::Socket(dir.path().join("none.sock")));
+        assert!(matches!(
+            gone.status(false).await,
+            Err(LocalApiError::Unreachable { .. })
+        ));
+    }
+}

@@ -1,0 +1,130 @@
+{
+  "schema": 1,
+  "current": "1.17.0",
+  "releases": [
+    {
+      "schema": 1,
+      "kind": "forge-vmm-release",
+      "version": "1.17.0",
+      "architecture": "amd64",
+      "archive": {
+        "url": "https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-x86_64.tgz",
+        "sha256": "06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558",
+        "bytes": 7464385
+      },
+      "files": [
+        {
+          "path": "firecracker",
+          "archive_path": "release-v1.17.0-x86_64/firecracker-v1.17.0-x86_64",
+          "sha256": "99ad0f5cd0514a88aad0e9ae8cfdb3cc3b4ab9d190e1194602406c786b5de7a5",
+          "bytes": 3676680,
+          "executable": true
+        },
+        {
+          "path": "jailer",
+          "archive_path": "release-v1.17.0-x86_64/jailer-v1.17.0-x86_64",
+          "sha256": "65ef226e96f0ceda55ba643f445801ef2cc0ea667ef67cad8ac4f406c9c8434f",
+          "bytes": 2243000,
+          "executable": true
+        },
+        {
+          "path": "LICENSE",
+          "archive_path": "release-v1.17.0-x86_64/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "bytes": 11358,
+          "executable": false
+        },
+        {
+          "path": "NOTICE",
+          "archive_path": "release-v1.17.0-x86_64/NOTICE",
+          "sha256": "0f443af83ca8226c7ec44e2ade3a09fa3eed8c9b923b6c014b6d439816b6f1c2",
+          "bytes": 535,
+          "executable": false
+        },
+        {
+          "path": "THIRD-PARTY",
+          "archive_path": "release-v1.17.0-x86_64/THIRD-PARTY",
+          "sha256": "a6d3ebd1c2f37d4fd83d0676621f695fc0cc2d8c6e646cdbb831b46e0650c208",
+          "bytes": 1562,
+          "executable": false
+        },
+        {
+          "path": "SHA256SUMS",
+          "archive_path": "release-v1.17.0-x86_64/SHA256SUMS",
+          "sha256": "40ab5b55a31b982632add61ccfd010c7fc96fa5c626014f44f304ad5574c52c6",
+          "bytes": 2140,
+          "executable": false
+        },
+        {
+          "path": "release.tgz",
+          "archive_path": "",
+          "sha256": "06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558",
+          "bytes": 7464385,
+          "executable": false
+        }
+      ]
+    },
+    {
+      "schema": 1,
+      "kind": "forge-vmm-release",
+      "version": "1.17.0",
+      "architecture": "arm64",
+      "archive": {
+        "url": "https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-aarch64.tgz",
+        "sha256": "e351ebe4f7a16b5873bbd51005d2e6767103cff4d5ebc829df2d3f95a93e2256",
+        "bytes": 7294031
+      },
+      "files": [
+        {
+          "path": "firecracker",
+          "archive_path": "release-v1.17.0-aarch64/firecracker-v1.17.0-aarch64",
+          "sha256": "fe726e0b43c04363ac07e358be4dee982c3947c65ed3ae10c770fef5e1cd756c",
+          "bytes": 3377624,
+          "executable": true
+        },
+        {
+          "path": "jailer",
+          "archive_path": "release-v1.17.0-aarch64/jailer-v1.17.0-aarch64",
+          "sha256": "4d8d2dd4dfc1d47932b2bd261479181dd0c54f0a2f32714421a7e7f9f07ddec8",
+          "bytes": 2012584,
+          "executable": true
+        },
+        {
+          "path": "LICENSE",
+          "archive_path": "release-v1.17.0-aarch64/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "bytes": 11358,
+          "executable": false
+        },
+        {
+          "path": "NOTICE",
+          "archive_path": "release-v1.17.0-aarch64/NOTICE",
+          "sha256": "0f443af83ca8226c7ec44e2ade3a09fa3eed8c9b923b6c014b6d439816b6f1c2",
+          "bytes": 535,
+          "executable": false
+        },
+        {
+          "path": "THIRD-PARTY",
+          "archive_path": "release-v1.17.0-aarch64/THIRD-PARTY",
+          "sha256": "a6d3ebd1c2f37d4fd83d0676621f695fc0cc2d8c6e646cdbb831b46e0650c208",
+          "bytes": 1562,
+          "executable": false
+        },
+        {
+          "path": "SHA256SUMS",
+          "archive_path": "release-v1.17.0-aarch64/SHA256SUMS",
+          "sha256": "4c2e362486d83c6be1a8d539e73387cd4381b02cfb8a806cb0debff1962663f2",
+          "bytes": 2153,
+          "executable": false
+        },
+        {
+          "path": "release.tgz",
+          "archive_path": "",
+          "sha256": "e351ebe4f7a16b5873bbd51005d2e6767103cff4d5ebc829df2d3f95a93e2256",
+          "bytes": 7294031,
+          "executable": false
+        }
+      ]
+    }
+  ]
+}

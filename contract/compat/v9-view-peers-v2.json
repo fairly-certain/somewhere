@@ -1,0 +1,74 @@
+{
+  "budget": {
+    "bytes": 16384,
+    "rows": 100
+  },
+  "contract_version": 9,
+  "contradictions": [],
+  "coverage": [
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-27T01:00:00Z",
+      "received_at": "2026-11-27T01:00:00Z",
+      "source": "peers",
+      "status": "checked"
+    }
+  ],
+  "cursor": "dmn_00000000000000000000000001:1:12",
+  "fold": "sha256:6b2a47b604e4f70c38fa0a1f785de921401980d98b09bf0ad9db2a1d32c618a2",
+  "omissions": {
+    "rows": 0
+  },
+  "rows": [
+    {
+      "address": "forge-server",
+      "build": "v0.44.0",
+      "bundles": [
+        {
+          "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "name": "forge-provider-hetzner",
+          "trust": "trusted",
+          "version": "1.2.0"
+        }
+      ],
+      "contexts": [
+        "default",
+        "cloud"
+      ],
+      "daemon": "dmn_00000000000000000000000001",
+      "display_name": "Control server",
+      "endpoints": [
+        "https://forge-server.example.ts.net:7443/"
+      ],
+      "enrolled_at": "2026-11-27T00:00:00Z",
+      "epoch": 2,
+      "node": "n_srv01",
+      "node_role": "server",
+      "protocols": {
+        "api_max": 8,
+        "api_min": 8,
+        "guest": 2,
+        "peers": "2026-11-08.1"
+      },
+      "release": {
+        "channel": "canary",
+        "manifest_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        "platform": "linux-amd64",
+        "version": "v0.44.0-canary.42.abcdef1"
+      },
+      "roles": [
+        "authority",
+        "catalogue"
+      ],
+      "self": true,
+      "tags": [],
+      "update_status": {
+        "quarantined": [],
+        "state": "up_to_date",
+        "updated_at": "2026-11-27T01:00:00Z"
+      }
+    }
+  ],
+  "view": "peers"
+}

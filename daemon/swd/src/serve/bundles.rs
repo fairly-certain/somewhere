@@ -1,0 +1,229 @@
+//! Unified bundle store roots, runtime `[bundles.<id>].settings` extraction, and Protocol 2
+//! pack role/provider preloading for [`super::compose`].
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::Value;
+use sw_compute::{Clock, InstanceRegistry};
+use sw_core::Composer;
+use sw_kernel::ContextId;
+
+use super::bootstrap::composition_error;
+use super::{Extras, Paths};
+use crate::config::{self, Config};
+use crate::{SwdError, process};
+
+pub(super) struct BundleSetup {
+    pub(super) state_bundles: PathBuf,
+    pub(super) config_bundles: PathBuf,
+    pub(super) release_bundles: Option<PathBuf>,
+    pub(super) ceilings: sw_extensions::scope::Ceilings,
+    pub(super) providers: sw_extensions::Providers,
+    pub(super) roles: sw_extensions::Roles,
+    pub(super) bundle_destinations: bool,
+}
+
+pub(super) fn prepare(paths: &Paths, config: &Config) -> BundleSetup {
+    let config_dir = paths.config.parent().unwrap_or(Path::new("."));
+    let state_bundles = paths.state.join("bundles");
+    let config_bundles = config_dir.join("bundles");
+    // A managed release carries its matching providers beside swd. Keep the operator's
+    // bundle roots first. A foreground binary in an arbitrary directory loads neither
+    // neighbours of that binary nor bundles from the current working directory.
+    let install_root = paths.home.join(".local/share/somewhere");
+    let release_bundles = std::env::current_exe().ok().and_then(|exe| {
+        let dir = exe.parent()?;
+        (dir.starts_with(install_root.join("daemons"))
+            || dir.starts_with(install_root.join("releases")))
+        .then(|| dir.join("bundles"))
+    });
+    let mut roots = vec![state_bundles.as_path(), config_bundles.as_path()];
+    roots.extend(release_bundles.as_deref());
+    let ceilings = config::ceilings(&config.extensions);
+    let forbidden = sw_bundle::Forbidden {
+        socket: Some(paths.socket.clone()),
+        state: Some(paths.state.clone()),
+    };
+    let providers = sw_extensions::providers_from_roots(&roots, forbidden.clone(), &ceilings);
+    let preloaded = sw_extensions::installed::load_from_roots(&roots, &ceilings);
+    let roles = sw_extensions::Roles::from_installed_with_http(
+        &preloaded.installed,
+        &preloaded.current,
+        forbidden,
+        Some(Arc::new(crate::http::UnixClient)),
+    );
+    let bundle_destinations = preloaded
+        .installed
+        .iter()
+        .any(|i| !i.manifest.manifest.destinations.is_empty());
+    BundleSetup {
+        state_bundles,
+        config_bundles,
+        release_bundles,
+        ceilings,
+        providers,
+        roles,
+        bundle_destinations,
+    }
+}
+
+pub(super) fn register_providers(
+    registry: &mut InstanceRegistry,
+    setup: &BundleSetup,
+    extras: &dyn Extras,
+) -> Result<(), SwdError> {
+    for session in setup.providers.sessions() {
+        let factory = session.factory();
+        if registry.factories().any(|f| f.kind == factory.kind) {
+            return Err(SwdError::Config {
+                reason: "SW_CONFIG_KIND_TWICE",
+                message: format!(
+                    "the {} kind is compiled into this build and also installed as a provider bundle under {} or {}; remove one",
+                    factory.kind,
+                    setup.state_bundles.display(),
+                    setup.config_bundles.display()
+                ),
+            });
+        }
+        registry
+            .register(extras.factory(factory, Some(session)))
+            .map_err(composition_error)?;
+    }
+    Ok(())
+}
+
+pub(super) struct ExtensionInputs<'a> {
+    pub(super) paths: &'a Paths,
+    pub(super) config: &'a Config,
+    pub(super) clock: &'a Arc<dyn Clock>,
+    pub(super) setup: BundleSetup,
+    pub(super) compiled: Vec<sw_extensions::Compiled>,
+    pub(super) brokered: Option<Arc<crate::access::Brokered>>,
+    pub(super) claim_types: sw_claims::ClaimTypeRegistry,
+}
+
+pub(super) fn register_extensions(
+    composer: &mut Composer,
+    inputs: ExtensionInputs<'_>,
+) -> Result<Option<sw_extensions::Extensions>, SwdError> {
+    let ExtensionInputs {
+        paths,
+        config,
+        clock,
+        setup,
+        compiled,
+        brokered,
+        claim_types,
+    } = inputs;
+    let config_dir = paths.config.parent().unwrap_or(Path::new("."));
+    let reading = clock.clone();
+    let mut served_sockets: Vec<PathBuf> = paths.control.iter().cloned().collect();
+    for spec in &config.instances {
+        if let Some(session) = setup
+            .providers
+            .sessions()
+            .find(|s| s.provider().kind.as_str() == spec.kind)
+        {
+            served_sockets.extend(session.provider().sockets(&spec.configuration));
+        }
+    }
+    let bundle_settings: BTreeMap<String, Value> = config
+        .bundles
+        .iter()
+        .map(|(id, cfg)| {
+            (
+                id.clone(),
+                Value::Object(cfg.settings.clone().into_iter().collect()),
+            )
+        })
+        .collect();
+    let mut context_bundle_settings: BTreeMap<ContextId, BTreeMap<String, Value>> = BTreeMap::new();
+    for (ctx_name, ctx_cfg) in &config.contexts {
+        if let Ok(ctx_id) = ctx_name.parse::<ContextId>() {
+            let map: BTreeMap<String, Value> = ctx_cfg
+                .bundles
+                .iter()
+                .map(|(id, cfg)| {
+                    (
+                        id.clone(),
+                        Value::Object(cfg.settings.clone().into_iter().collect()),
+                    )
+                })
+                .collect();
+            if !map.is_empty() {
+                context_bundle_settings.insert(ctx_id, map);
+            }
+        }
+    }
+    sw_extensions::register_with_runtime(
+        composer,
+        sw_extensions::Settings {
+            installed: setup.state_bundles,
+            compiled,
+            work: paths.state.join("extensions"),
+            now: Arc::new(move || reading.now()),
+            kill_group: Arc::new(process::kill_group),
+            brokering: brokered.map(|b| b as Arc<dyn sw_extensions::Brokering>),
+            confine: sw_extensions::confine::Confine {
+                state: paths.state.clone(),
+                socket: paths.socket.clone(),
+                config: config_dir.to_path_buf(),
+                runtime: std::env::var_os("XDG_RUNTIME_DIR")
+                    .map(PathBuf::from)
+                    .filter(|d| d.is_absolute()),
+                sockets: served_sockets,
+            },
+            providers: setup.providers,
+            ceilings: setup.ceilings,
+            claim_types: Some(claim_types),
+        },
+        sw_extensions::RuntimeConfig {
+            extra_installed: std::iter::once(setup.config_bundles)
+                .chain(setup.release_bundles)
+                .collect(),
+            bundle_settings,
+            context_bundle_settings,
+            roles: Some(setup.roles),
+        },
+    )
+    .map_err(|e| match e {
+        sw_extensions::ExtensionError::Manifest {
+            reason: "SW_CONFIG_VALIDATION_FAILED",
+            message,
+        } => SwdError::Config {
+            reason: "SW_CONFIG_VALIDATION_FAILED",
+            message,
+        },
+        other => composition_error(other),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_bundle_settings_block_is_preserved_for_schema_validation() {
+        let mut config = Config::default();
+        config
+            .bundles
+            .insert("acme-pack".into(), Default::default());
+        let bundle_settings: BTreeMap<String, Value> = config
+            .bundles
+            .iter()
+            .map(|(id, cfg)| {
+                (
+                    id.clone(),
+                    Value::Object(cfg.settings.clone().into_iter().collect()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            bundle_settings.get("acme-pack"),
+            Some(&serde_json::json!({})),
+            "empty [bundles.<id>] block must produce `{{}}` so required config_schema fields are enforced"
+        );
+    }
+}

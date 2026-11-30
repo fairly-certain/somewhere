@@ -1,0 +1,13 @@
+{
+  "addresses": [
+    "104.20.23.154"
+  ],
+  "contract_version": 9,
+  "gateway": "100.64.0.1",
+  "host": "example.com",
+  "https": "HTTP 200 from 104.20.23.154:443, certificate verified",
+  "reason": "system DNS returns addresses outside the gateway and work routes",
+  "resolver_guard": "missing",
+  "route_interface": "en0",
+  "verdict": "not-protected"
+}

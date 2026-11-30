@@ -1,0 +1,5 @@
+# Custom labels of the repository's self-hosted runners (docs/contributing/github-actions-runner.md).
+self-hosted-runner:
+  labels:
+    - somewhere-linux
+    - somewhere-macos

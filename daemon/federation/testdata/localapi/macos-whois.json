@@ -1,0 +1,45 @@
+{
+  "Node": {
+    "ID": 1000000000000001,
+    "StableID": "nLinuxHost01CNTRL",
+    "Name": "host-linux.example.ts.net.",
+    "User": 2000000000000001,
+    "Key": "nodekey:0000000000000000000000000000000000000000000000000000000000000000",
+    "KeyExpiry": "2026-12-08T16:23:36Z",
+    "DiscoKey": "discokey:0000000000000000000000000000000000000000000000000000000000000000",
+    "Addresses": [
+      "100.64.0.2/32",
+      "fd7a:115c:a1e0::1000:2/128"
+    ],
+    "AllowedIPs": [
+      "100.64.0.2/32",
+      "fd7a:115c:a1e0::1000:2/128",
+      "0.0.0.0/0",
+      "::/0"
+    ],
+    "Endpoints": [
+      "192.0.2.1:41641",
+      "192.0.2.2:41641"
+    ],
+    "HomeDERP": 22,
+    "Hostinfo": {
+      "OS": "linux",
+      "Hostname": "host-linux"
+    },
+    "Created": "2025-12-12T08:38:16.831679092Z",
+    "Cap": 148,
+    "Online": true,
+    "CapMap": {
+      "suggest-exit-node": []
+    },
+    "ComputedName": "host-linux",
+    "ComputedNameWithHost": "host-linux"
+  },
+  "UserProfile": {
+    "ID": 2000000000000001,
+    "LoginName": "person@example.com",
+    "DisplayName": "A Person",
+    "ProfilePicURL": ""
+  },
+  "CapMap": null
+}

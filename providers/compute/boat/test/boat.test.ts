@@ -1,0 +1,817 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  buildForgeMetadata,
+  deriveAccountScope,
+  SW_META_ACCOUNT_SCOPE,
+  SW_META_ATTEMPT,
+  SW_META_INSTANCE,
+  SW_META_LEASE_UNTIL,
+  SW_META_MANAGED,
+  SW_META_OWNER_DAEMON,
+  SW_META_REAP_ACTION,
+  formatEconomicsSummary,
+  selectPriceTier,
+  type HttpResponse,
+  type Net,
+} from "../../../../sdk/ts/provider-sdk/src/index.ts";
+import {
+  createBoatProvider,
+  DEFAULT_BOAT_BASE,
+  formatBenchmarkPerfNote,
+  INLINE_STDIN_MAX_BYTES,
+  LONG_EXEC_THRESHOLD_MS,
+  readLatestBenchmarkNote,
+  savedSnapshotNameFor,
+  snapshotPrefixFor,
+  stripHostedUrlToken,
+} from "../src/provider.ts";
+import { startMockBoat } from "./mock-boat.ts";
+
+describe("provider-boat manifest and configuration", () => {
+  test("declares boat.dev HTTPS destination with bearer credential and all 8 compute verbs", () => {
+    const app = createBoatProvider();
+    const { manifest, schemas } = app.manifest();
+    expect(manifest.bundle).toBe("sw-kind-boat");
+    expect((manifest.provider as Record<string, unknown>).kind).toBe("boat");
+    expect((manifest.provider as Record<string, unknown>).verbs).toEqual([
+      "inventory",
+      "allocate",
+      "start",
+      "stop",
+      "run",
+      "capture",
+      "restore",
+      "delete",
+    ]);
+    expect(manifest.destinations).toEqual([
+      {
+        name: "boat",
+        base: DEFAULT_BOAT_BASE,
+        account: "BOAT_API_KEY",
+        credential: "bearer",
+      },
+    ]);
+    const configSchema = Object.values(schemas)[0] as { properties?: Record<string, unknown> };
+    expect(configSchema.properties?.from).toEqual({
+      type: "string",
+      pattern: "^[a-z0-9][a-z0-9-]{0,62}$",
+    });
+  });
+
+  test("generates deterministic, Boat-valid, instance-scoped saved snapshot names", () => {
+    const a1 = savedSnapshotNameFor("boat-a", "key-1");
+    const a2 = savedSnapshotNameFor("boat-a", "key-1");
+    const b1 = savedSnapshotNameFor("boat-b", "key-1");
+    expect(a1).toBe(a2);
+    expect(a1).not.toBe(b1);
+    expect(a1.startsWith(snapshotPrefixFor("boat-a"))).toBe(true);
+    expect(/^[a-z0-9][a-z0-9-]{0,62}$/.test(a1)).toBe(true);
+    expect(/^[a-z0-9][a-z0-9-]{0,62}$/.test(b1)).toBe(true);
+  });
+
+  test("economics() parses live /limits + /saved-snapshots into normalized tiers, allowance, and quotas", async () => {
+    const app = createBoatProvider();
+    expect((app.manifest().manifest.provider as Record<string, unknown>).economics).toBe(true);
+    const fakeNet = {
+      async http(_dest: string, req: { path: string }): Promise<HttpResponse> {
+        const body =
+          req.path === "/limits"
+            ? {
+                activeSandboxes: 0,
+                maxActiveSandboxes: 100,
+                canStart: true,
+                sandboxPlanDollars: 20,
+                subscriptionRemainingSeconds: 1_998_178,
+                creditSecondsPerDollar: 100_000,
+                subscriptionCurrentPeriodEnd: "2026-12-05T11:37:44.000Z",
+                wallet: { balanceDollars: 0 },
+                overagePrices: { vmHourDollars: 0.036, savedSnapshotDayDollars: 0.056 },
+                starts: {
+                  minute: { used: 0, limit: 12, remaining: 12 },
+                  hour: { used: 2, limit: 60, remaining: 58 },
+                  day: { used: 4, limit: 200, remaining: 196 },
+                },
+                machineTypes: [
+                  { type: "small", available: true, reason: null },
+                  { type: "default", available: true, reason: null },
+                  { type: "large", available: true, reason: null },
+                  { type: "xlarge", available: false, reason: "needs the $100/month plan or higher" },
+                ],
+              }
+            : { snapshots: [{ name: "app-boat-8gb-warm", status: "ready" }] };
+        const text = JSON.stringify(body);
+        return {
+          status: 200,
+          headers: {},
+          body: new TextEncoder().encode(text),
+          text: () => text,
+          json: <T = unknown>() => body as T,
+          header: () => undefined,
+        };
+      },
+    } as unknown as Net;
+    const inst = await app.spec.configure(
+      { size: "default" },
+      { instance: "boat", clock: { now: () => new Date("2026-11-23T00:00:00Z"), isManual: () => true }, net: fakeNet },
+    );
+    const econ = await inst.economics!({
+      instance: "boat",
+      clock: { now: () => new Date("2026-11-23T00:00:00Z"), isManual: () => true },
+      signal: new AbortController().signal,
+    });
+    expect(econ.billing_model).toBe("included_pool");
+    expect(econ.source).toBe("api");
+    expect(econ.allowance?.included_remaining_usd).toBeCloseTo(19.9818, 3);
+    expect(econ.allowance?.wallet_usd).toBe(0);
+    expect(econ.quotas?.saved_snapshots).toEqual({
+      used: 1,
+      limit: 10,
+      remaining: 9,
+      overage_usd_per_unit: 0.056,
+    });
+    expect(selectPriceTier(econ, 8192)?.size).toBe("default");
+    expect(selectPriceTier(econ, 32768)).toBeUndefined();
+    expect(formatEconomicsSummary(econ, 8192)).toContain("$0.036/h");
+    expect(formatEconomicsSummary(econ, 8192)).toContain("1/10 snapshots");
+  });
+
+  test("allocate waits for creating -> running and start treats 409 on running sandbox as idempotent no-op", async () => {
+    const app = createBoatProvider();
+    let getCount = 0;
+    const fakeNet = {
+      async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+        const mk = (status: number, body: unknown): HttpResponse => {
+          const text = JSON.stringify(body);
+          return {
+            status,
+            headers: {},
+            body: new TextEncoder().encode(text),
+            text: () => text,
+            json: <T = unknown>() => body as T,
+            header: () => undefined,
+          };
+        };
+        if (req.method === "POST" && req.path === "/sandboxes") {
+          return mk(201, { id: "bx_abc123", name: "boat-wait", state: "creating", memoryGB: 4 });
+        }
+        if (req.method === "GET" && req.path === "/sandboxes/bx_abc123") {
+          getCount++;
+          return mk(200, { id: "bx_abc123", name: "boat-wait", state: "running", memoryGB: 4 });
+        }
+        if (req.method === "GET" && (req.path === "/sandboxes" || req.path.startsWith("/sandboxes?"))) {
+          return mk(200, {
+            sandboxes: [
+              {
+                id: "bx_abc123",
+                name: "boat-wait",
+                state: "running",
+                memoryGB: 4,
+                labels: { "sw.managed": "true", "sw.instance": "boat" },
+              },
+            ],
+          });
+        }
+        if (req.method === "POST" && req.path === "/sandboxes/bx_abc123/resume") {
+          return mk(409, { error: "already_running", message: "sandbox is already running" });
+        }
+        return mk(404, { error: "not_found" });
+      },
+    } as unknown as Net;
+    const inst = await app.spec.configure(
+      {},
+      { instance: "boat", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
+    );
+    const alloc = await inst.allocate(
+      {
+        instance: "boat",
+        key: "k-alloc-1",
+        clock: { now: () => new Date(), isManual: () => false },
+        signal: new AbortController().signal,
+      },
+      { name: "boat-wait", spec: { memory_mib: 4096 } },
+    );
+    expect(alloc.resource.state).toEqual({ kind: "running" });
+    expect(getCount).toBeGreaterThanOrEqual(1);
+
+    const started = await inst.start(
+      {
+        instance: "boat",
+        key: "k-start-1",
+        clock: { now: () => new Date(), isManual: () => false },
+        signal: new AbortController().signal,
+      },
+      { resource: "boat-wait" },
+    );
+    expect(started.resource.state).toEqual({ kind: "running" });
+    expect(started.changed).toBe(false);
+  });
+
+  test("expose_ports registers Boat edge HTTPS URLs and strips _token secrets from receipts and address", async () => {
+    const app = createBoatProvider();
+    const { schemas } = app.manifest();
+    const configSchema = Object.values(schemas)[0] as { properties?: Record<string, unknown> };
+    expect(configSchema.properties?.expose_ports).toEqual({
+      type: "array",
+      items: { type: "integer", minimum: 1, maximum: 65535 },
+    });
+
+    const hostCalls: Array<{ path: string; json: unknown }> = [];
+    const fakeNet = {
+      async http(_dest: string, req: { method: string; path: string; json?: unknown }): Promise<HttpResponse> {
+        const mk = (status: number, body: unknown): HttpResponse => {
+          const text = JSON.stringify(body);
+          return {
+            status,
+            headers: {},
+            body: new TextEncoder().encode(text),
+            text: () => text,
+            json: <T = unknown>() => body as T,
+            header: () => undefined,
+          };
+        };
+        if (req.method === "POST" && req.path === "/sandboxes") {
+          return mk(201, { id: "bx_h2test", name: "boat-web", state: "running", memoryGB: 8 });
+        }
+        if (req.method === "POST" && req.path === "/sandboxes/bx_h2test/host") {
+          hostCalls.push({ path: req.path, json: req.json });
+          return mk(200, {
+            ok: true,
+            url: "https://box-node-abc-30000.on.boat.dev?_token=super_secret_should_not_leak",
+          });
+        }
+        return mk(404, { error: "not_found" });
+      },
+    } as unknown as Net;
+
+    const inst = await app.spec.configure(
+      { size: "default", expose_ports: [30000] },
+      { instance: "boat-core", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
+    );
+    const alloc = await inst.allocate(
+      {
+        attempt: { operation: "op-1", restart: 0, fence: 1 },
+        key: "k-expose-1",
+        daemon: {},
+        capability: "machine.create.v1",
+        signal: new AbortController().signal,
+      },
+      { name: "boat-web", spec: { memory_mib: 8192 } },
+    );
+
+    expect(hostCalls).toEqual([{ path: "/sandboxes/bx_h2test/host", json: { port: 30000, title: "boat-web:30000" } }]);
+    expect(alloc.resource.address).toBe("https://box-node-abc-30000.on.boat.dev");
+    expect(JSON.stringify(alloc)).not.toContain("super_secret_should_not_leak");
+    const nativeObj = alloc.native as Record<string, unknown>;
+    expect(nativeObj.hosted_ports).toEqual([
+      { port: 30000, url: "https://box-node-abc-30000.on.boat.dev", token_protected: true },
+    ]);
+  });
+
+  test("stripHostedUrlToken strips _token while preserving origin and non-token params", () => {
+    expect(stripHostedUrlToken("https://box-1-30000.on.boat.dev/?_token=abc123")).toEqual({
+      cleanUrl: "https://box-1-30000.on.boat.dev",
+      tokenProtected: true,
+    });
+    expect(stripHostedUrlToken("https://box-1-30000.on.boat.dev")).toEqual({
+      cleanUrl: "https://box-1-30000.on.boat.dev",
+      tokenProtected: false,
+    });
+  });
+
+  test("economics() merges latest benchmark JSONL telemetry into notes when present", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "boat-bench-note-"));
+    try {
+      const histPath = join(dir, "boat.jsonl");
+      writeFileSync(
+        histPath,
+        JSON.stringify({
+          timestamp: "2026-11-23T21:44:02.228Z",
+          bootP50Ms: 7427,
+          execRttP50Ms: 73,
+          coldLoadMs: 1471,
+          warmLoadMs: 484,
+          httpProtocol: "h2",
+          pass: true,
+        }) + "\n",
+      );
+      expect(readLatestBenchmarkNote("boat", histPath)).toBe(
+        "bench 2026-11-23: boot 7.4s, exec 73ms, h2 cold 1.47s / warm 0.48s",
+      );
+      expect(formatBenchmarkPerfNote({})).toBeUndefined();
+
+      const app = createBoatProvider();
+      const fakeNet = {
+        async http(_dest: string, req: { path: string }): Promise<HttpResponse> {
+          const body =
+            req.path === "/limits"
+              ? { sandboxPlanDollars: 20, subscriptionRemainingSeconds: 1_900_000, wallet: { balanceDollars: 0 } }
+              : { snapshots: [] };
+          const text = JSON.stringify(body);
+          return {
+            status: 200,
+            headers: {},
+            body: new TextEncoder().encode(text),
+            text: () => text,
+            json: <T = unknown>() => body as T,
+            header: () => undefined,
+          };
+        },
+      } as unknown as Net;
+      const inst = await app.spec.configure(
+        { benchmark_history_path: histPath },
+        { instance: "boat", clock: { now: () => new Date("2026-11-23T22:00:00Z"), isManual: () => true }, net: fakeNet },
+      );
+      const econ = await inst.economics!({
+        instance: "boat",
+        clock: { now: () => new Date("2026-11-23T22:00:00Z"), isManual: () => true },
+        signal: new AbortController().signal,
+      });
+      expect(econ.notes).toContain("bench 2026-11-23: boot 7.4s, exec 73ms, h2 cold 1.47s / warm 0.48s");
+      expect(econ.tiers?.length).toBe(4);
+
+      const pinned = await app.spec.configure(
+        { size: "large", from: "fullstack-extended", ttl_seconds: 14400, benchmark_history_path: histPath },
+        { instance: "boat-app-full", clock: { now: () => new Date("2026-11-23T22:00:00Z"), isManual: () => true }, net: fakeNet },
+      );
+      const pinnedEcon = await pinned.economics!({
+        instance: "boat-app-full",
+        clock: { now: () => new Date("2026-11-23T22:00:00Z"), isManual: () => true },
+        signal: new AbortController().signal,
+      });
+      expect(pinnedEcon.tiers?.map((t) => t.size)).toEqual(["large"]);
+      expect(pinnedEcon.tiers?.[0]?.running_usd_per_hour).toBe(0.072);
+      expect(pinnedEcon.notes).toContain("from fullstack-extended");
+      expect(pinnedEcon.notes).toContain("ttl 4h");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("run() forwards broker timeoutMs headroom beyond request.timeoutMs", async () => {
+    let seenTimeoutMs: number | undefined;
+    const app = createBoatProvider();
+    const fakeNet = {
+      async http(_dest: string, req: { method: string; path: string; timeoutMs?: number }): Promise<HttpResponse> {
+        if (req.method === "GET" && req.path.startsWith("/sandboxes")) {
+          const body = { sandboxes: [{ id: "bx_1", name: "m1", state: "running", labels: { "sw.instance": "boat" } }] };
+          const text = JSON.stringify(body);
+          return { status: 200, headers: [], body: new TextEncoder().encode(text), text: () => text, json: <T>() => body as T, header: () => undefined };
+        }
+        seenTimeoutMs = req.timeoutMs;
+        const body = { exitCode: 0, stdout: "ok\n", stderr: "" };
+        const text = JSON.stringify(body);
+        return { status: 200, headers: [], body: new TextEncoder().encode(text), text: () => text, json: <T>() => body as T, header: () => undefined };
+      },
+    } as unknown as Net;
+    const inst = await app.spec.configure(
+      {},
+      { instance: "boat", clock: { now: () => new Date("2026-11-24T00:00:00Z"), isManual: () => true }, net: fakeNet },
+    );
+    const ran = await inst.run!(
+      { instance: "boat", key: "k-exec-timeout", clock: { now: () => new Date("2026-11-24T00:00:00Z"), isManual: () => true }, signal: new AbortController().signal },
+      { machine: "m1", argv: ["echo", "ok"], dir: "home", timeoutMs: 120_000 },
+      { stdout: async () => {}, stderr: async () => {} },
+    );
+    expect(ran.kind).toBe("exited");
+    expect(seenTimeoutMs).toBeGreaterThanOrEqual(135_000);
+  });
+
+  test("run() stages large stdin in safe chunks with SHA-256 verification", async () => {
+    const commands: string[] = [];
+    const app = createBoatProvider();
+    const fakeNet = {
+      async http(_dest: string, req: { method: string; path: string; json?: { command?: string } }): Promise<HttpResponse> {
+        const mk = (body: unknown): HttpResponse => {
+          const text = JSON.stringify(body);
+          return {
+            status: 200,
+            headers: {},
+            body: new TextEncoder().encode(text),
+            text: () => text,
+            json: <T>() => body as T,
+            header: () => undefined,
+          };
+        };
+        if (req.method === "GET" && req.path.startsWith("/sandboxes")) {
+          return mk({ sandboxes: [{ id: "bx_big", name: "m1", state: "running", labels: { "sw.instance": "boat" } }] });
+        }
+        commands.push(req.json?.command ?? "");
+        return mk({ exitCode: 0, stdout: "staged-ok\n", stderr: "" });
+      },
+    } as unknown as Net;
+    const inst = await app.spec.configure(
+      {},
+      { instance: "boat", clock: { now: () => new Date("2026-11-24T00:00:00Z"), isManual: () => true }, net: fakeNet },
+    );
+    const payload = new Uint8Array(INLINE_STDIN_MAX_BYTES * 2 + 123);
+    payload.fill(65);
+    const outChunks: string[] = [];
+    const ran = await inst.run!(
+      { instance: "boat", key: "k-big-stdin", clock: { now: () => new Date(), isManual: () => true }, signal: new AbortController().signal },
+      { machine: "m1", argv: ["sh", "-s"], dir: "home", stdin: payload, timeoutMs: 60_000 },
+      {
+        stdout: async (c) => {
+          outChunks.push(typeof c === "string" ? c : Buffer.from(c).toString("utf8"));
+        },
+        stderr: async () => {},
+      },
+    );
+    expect(ran).toEqual({ kind: "exited", status: 0 });
+    // 3 chunk staging writes + 1 final verified execution = 4 commands.
+    expect(commands.length).toBe(4);
+    expect(commands[0]).toContain("base64 -d >");
+    expect(commands[1]).toContain("base64 -d >>");
+    expect(commands[2]).toContain("base64 -d >>");
+    expect(commands[3]).toContain("sha256sum");
+    expect(commands[3]).toContain("rm -f \"$t\"");
+    expect(outChunks.join("")).toBe("staged-ok\n");
+  });
+
+  test("run() uses detached streaming execution when timeoutMs exceeds LONG_EXEC_THRESHOLD_MS", async () => {
+    const commands: string[] = [];
+    let pollCount = 0;
+    const app = createBoatProvider();
+    const fakeNet = {
+      async http(_dest: string, req: { method: string; path: string; json?: { command?: string } }): Promise<HttpResponse> {
+        const mk = (body: unknown): HttpResponse => {
+          const text = JSON.stringify(body);
+          return {
+            status: 200,
+            headers: {},
+            body: new TextEncoder().encode(text),
+            text: () => text,
+            json: <T>() => body as T,
+            header: () => undefined,
+          };
+        };
+        if (req.method === "GET" && req.path.startsWith("/sandboxes")) {
+          return mk({ sandboxes: [{ id: "bx_long", name: "m1", state: "running", labels: { "sw.instance": "boat" } }] });
+        }
+        const cmd = req.json?.command ?? "";
+        commands.push(cmd);
+        if (cmd.includes("nohup setsid")) {
+          return mk({ exitCode: 0, stdout: "", stderr: "" });
+        }
+        if (cmd.includes("printf 'RC=")) {
+          pollCount++;
+          if (pollCount === 1) {
+            return mk({
+              exitCode: 0,
+              stdout: `RC=\nOUT=${Buffer.from("step 1\n").toString("base64")}\nERR=\n`,
+              stderr: "",
+            });
+          }
+          return mk({
+            exitCode: 0,
+            stdout: `RC=0\nOUT=${Buffer.from("step 2\n").toString("base64")}\nERR=${Buffer.from("warn\n").toString("base64")}\n`,
+            stderr: "",
+          });
+        }
+        return mk({ exitCode: 0, stdout: "", stderr: "" });
+      },
+    } as unknown as Net;
+    const inst = await app.spec.configure(
+      {},
+      { instance: "boat", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
+    );
+    const outs: string[] = [];
+    const errs: string[] = [];
+    const ran = await inst.run!(
+      { instance: "boat", key: "k-long-build", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal },
+      { machine: "m1", argv: ["echo", "build"], dir: "home", timeoutMs: LONG_EXEC_THRESHOLD_MS + 60_000 },
+      {
+        stdout: async (c) => {
+          outs.push(typeof c === "string" ? c : Buffer.from(c).toString("utf8"));
+        },
+        stderr: async (c) => {
+          errs.push(typeof c === "string" ? c : Buffer.from(c).toString("utf8"));
+        },
+      },
+    );
+    expect(ran).toEqual({ kind: "exited", status: 0 });
+    expect(outs).toEqual(["step 1\n", "step 2\n"]);
+    expect(errs).toEqual(["warn\n"]);
+    expect(commands[0]).toContain("nohup setsid");
+    expect(commands[commands.length - 1]).toContain("rm -rf");
+  });
+
+  test("stop() waits until transient running/stopping states settle to stopped", async () => {
+    let getPolls = 0;
+    const app = createBoatProvider();
+    const fakeNet = {
+      async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+        const mk = (status: number, body: unknown): HttpResponse => {
+          const text = JSON.stringify(body);
+          return {
+            status,
+            headers: {},
+            body: new TextEncoder().encode(text),
+            text: () => text,
+            json: <T>() => body as T,
+            header: () => undefined,
+          };
+        };
+        if (req.method === "GET" && (req.path === "/sandboxes" || req.path.startsWith("/sandboxes?"))) {
+          return mk(200, {
+            sandboxes: [
+              {
+                id: "bx_stop",
+                name: "m1",
+                state: "running",
+                memoryGB: 8,
+                labels: { "sw.managed": "true", "sw.instance": "boat" },
+              },
+            ],
+          });
+        }
+        if (req.method === "POST" && req.path === "/sandboxes/bx_stop/stop") {
+          // Simulate Boat answering 200 while sandbox still briefly reports running.
+          return mk(200, { sandbox: { id: "bx_stop", name: "m1", state: "running", memoryGB: 8 }, changed: true });
+        }
+        if (req.method === "GET" && req.path === "/sandboxes/bx_stop") {
+          getPolls++;
+          const state = getPolls === 1 ? "stopping" : "archived";
+          return mk(200, { id: "bx_stop", name: "m1", state, memoryGB: 8 });
+        }
+        return mk(404, { error: "not_found" });
+      },
+    } as unknown as Net;
+    const inst = await app.spec.configure(
+      {},
+      { instance: "boat", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
+    );
+    const stopped = await inst.stop(
+      { instance: "boat", key: "k-stop-settle", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal },
+      { resource: "m1" },
+    );
+    expect(stopped.resource.state).toEqual({ kind: "stopped" });
+    expect(getPolls).toBe(2);
+  });
+
+  test("run() detached streaming executes cleanly in a real bash shell, streams output, propagates exit code, and cleans up", async () => {
+    const app = createBoatProvider();
+    let jobDirSeen: string | undefined;
+    const fakeNet = {
+      async http(_dest: string, req: { method: string; path: string; json?: { command?: string } }): Promise<HttpResponse> {
+        const mk = (body: unknown): HttpResponse => {
+          const text = JSON.stringify(body);
+          return {
+            status: 200,
+            headers: {},
+            body: new TextEncoder().encode(text),
+            text: () => text,
+            json: <T>() => body as T,
+            header: () => undefined,
+          };
+        };
+        if (req.method === "GET" && req.path.startsWith("/sandboxes")) {
+          return mk({ sandboxes: [{ id: "bx_realsh", name: "m1", state: "running", labels: { "sw.instance": "boat" } }] });
+        }
+        const cmd = req.json?.command ?? "";
+        const m = cmd.match(/\/tmp\/forge-job-[0-9a-f]+/);
+        if (m) jobDirSeen = m[0];
+        const proc = Bun.spawnSync(["bash", "-c", cmd], { stdout: "pipe", stderr: "pipe" });
+        return mk({
+          exitCode: proc.exitCode,
+          stdout: proc.stdout.toString(),
+          stderr: proc.stderr.toString(),
+        });
+      },
+    } as unknown as Net;
+    const inst = await app.spec.configure(
+      {},
+      { instance: "boat", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
+    );
+    const outs: string[] = [];
+    const errs: string[] = [];
+    const ran = await inst.run!(
+      {
+        instance: "boat",
+        key: `k-real-detached-${Date.now()}`,
+        clock: { now: () => new Date(), isManual: () => false },
+        signal: new AbortController().signal,
+      },
+      {
+        machine: "m1",
+        argv: ["bash", "-lc", "echo line-1; sleep 0.2; echo line-2; echo err-1 >&2; exit 7"],
+        dir: "home",
+        timeoutMs: LONG_EXEC_THRESHOLD_MS + 60_000,
+      },
+      {
+        stdout: async (c) => {
+          outs.push(typeof c === "string" ? c : Buffer.from(c).toString("utf8"));
+        },
+        stderr: async (c) => {
+          errs.push(typeof c === "string" ? c : Buffer.from(c).toString("utf8"));
+        },
+      },
+    );
+    expect(ran).toEqual({ kind: "exited", status: 7 });
+    expect(outs.join("")).toBe("line-1\nline-2\n");
+    expect(errs.join("")).toBe("err-1\n");
+    expect(jobDirSeen).toBeDefined();
+    expect(Bun.spawnSync(["test", "-e", jobDirSeen!]).exitCode).not.toBe(0);
+  });
+
+  test("allocate() deduplicates retries via forge.attempt-key label and lookup() returns unknown when /operations is unsupported", async () => {
+    const app = createBoatProvider();
+    let postCount = 0;
+    const fakeNet = {
+      async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+        const mk = (status: number, body: unknown): HttpResponse => {
+          const text = JSON.stringify(body);
+          return {
+            status,
+            headers: {},
+            body: new TextEncoder().encode(text),
+            text: () => text,
+            json: <T>() => body as T,
+            header: () => undefined,
+          };
+        };
+        if (req.method === "GET" && req.path.startsWith("/sandboxes")) {
+          const sandboxes =
+            postCount > 0
+              ? [
+                  {
+                    id: "bx_idem1",
+                    name: "m-idem",
+                    state: "running",
+                    memoryGB: 8,
+                    labels: { "sw.instance": "boat", "sw.attempt-key": "k-idem-1" },
+                  },
+                ]
+              : [];
+          return mk(200, { sandboxes });
+        }
+        if (req.method === "POST" && req.path === "/sandboxes") {
+          postCount++;
+          return mk(201, {
+            id: "bx_idem1",
+            name: "m-idem",
+            state: "running",
+            memoryGB: 8,
+            labels: { "sw.instance": "boat", "sw.attempt-key": "k-idem-1" },
+          });
+        }
+        if (req.method === "GET" && req.path.startsWith("/operations/")) {
+          // Simulate live boat.dev (404 without a revision ledger).
+          return mk(404, { error: "not_found" });
+        }
+        return mk(404, { error: "not_found" });
+      },
+    } as unknown as Net;
+    const inst = await app.spec.configure(
+      {},
+      { instance: "boat", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
+    );
+    const first = await inst.allocate(
+      { instance: "boat", key: "k-idem-1", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal },
+      { name: "m-idem", spec: { memory_mib: 8192 } },
+    );
+    expect(first.repeated).toBe(false);
+    const second = await inst.allocate(
+      { instance: "boat", key: "k-idem-1", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal },
+      { name: "m-idem", spec: { memory_mib: 8192 } },
+    );
+    expect(second.repeated).toBe(true);
+    expect(postCount).toBe(1);
+
+    const startLookup = await inst.lookup(
+      { instance: "boat", key: "k-start-recover", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal },
+      { verb: "start", request: { resource: "m-idem" } },
+    );
+    expect(startLookup.kind).toBe("completed");
+    if (startLookup.kind === "completed") {
+      expect(startLookup.done.kind).toBe("moved");
+    }
+
+    const runLookup = await inst.lookup(
+      { instance: "boat", key: "k-run-unknown", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal },
+      { verb: "run", request: { machine: "m-idem" } },
+    );
+    expect(runLookup.kind).toBe("unknown");
+  });
+
+  test("stamps canonical forge.* metadata, honors cx.ttlSeconds, derives accountIdentity, filters foreign sandboxes, and recovers via defaultLookupByAttempt", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "boat-std-"));
+    const mock = await startMockBoat(dir, 0, {
+      disableOperationsLedger: true,
+      accountId: "acct_boat_42",
+      ignoreLabelFilter: true,
+    });
+    try {
+      mock.seedSandbox({ name: "foreign-unlabeled", state: "stopped", labels: {} });
+      mock.seedSandbox({
+        name: "other-instance-box",
+        state: "stopped",
+        labels: { [SW_META_MANAGED]: "true", [SW_META_INSTANCE]: "boat-other" },
+      });
+      mock.seedSandbox({
+        name: "unmanaged-box",
+        state: "stopped",
+        labels: { [SW_META_MANAGED]: "false", [SW_META_INSTANCE]: "boat-std" },
+      });
+
+      const app = createBoatProvider({ base: mock.baseUrl });
+      const realNet = {
+        async http(_dest: string, req: { method: string; path: string; json?: unknown; headers?: Record<string, string> }): Promise<HttpResponse> {
+          const resp = await fetch(`${mock.baseUrl}${req.path}`, {
+            method: req.method,
+            headers: {
+              Authorization: `Bearer ${mock.token}`,
+              ...(req.json !== undefined ? { "Content-Type": "application/json" } : {}),
+              ...(req.headers ?? {}),
+            },
+            body: req.json !== undefined ? JSON.stringify(req.json) : undefined,
+            tls: { rejectUnauthorized: false },
+          } as RequestInit);
+          const buf = new Uint8Array(await resp.arrayBuffer());
+          const hdrs: Array<[string, string]> = [];
+          resp.headers.forEach((v, k) => hdrs.push([k, v]));
+          return {
+            status: resp.status,
+            headers: hdrs,
+            body: buf,
+            text: () => Buffer.from(buf).toString("utf8"),
+            json: <T>() => JSON.parse(Buffer.from(buf).toString("utf8")) as T,
+            header: (name: string) => resp.headers.get(name) ?? undefined,
+          };
+        },
+      } as unknown as Net;
+
+      const inst = await app.spec.configure(
+        { size: "small" },
+        { instance: "boat-std", clock: { now: () => new Date(), isManual: () => false }, net: realNet },
+      );
+
+      const readCx = { instance: "boat-std", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal };
+      const identity = await inst.accountIdentity!(readCx);
+      expect(identity).toEqual({ kind: "boat", accountId: "acct_boat_42" });
+      const scope = deriveAccountScope(identity!.kind, identity!.accountId);
+      expect(scope).toMatch(/^[0-9a-f]{64}$/);
+      expect(scope).not.toContain(mock.token);
+
+      const leaseUntil = "2026-11-27T12:00:00Z";
+      const meta = buildForgeMetadata({
+        attemptKey: "k-boat-alloc",
+        instanceId: "boat-std",
+        daemon: { id: "dmn_boat_1" },
+        accountScope: scope,
+        leaseUntil,
+        reapAction: "stop",
+      });
+      const allocCx = {
+        attempt: { operation: "op-boat-1", restart: 0, fence: 1 },
+        key: "k-boat-alloc",
+        daemon: { id: "dmn_boat_1" },
+        capability: "machine.create.v1",
+        signal: new AbortController().signal,
+        metadata: meta,
+        ttlSeconds: 3600,
+      };
+      const alloc = await inst.allocate!(allocCx, { name: "boat-owned", spec: { memory_mib: 4096 } });
+      expect(mock.getSandbox("boat-owned")?.ttlSeconds).toBe(3600);
+      expect(alloc.resource.metadata).toMatchObject({
+        [SW_META_MANAGED]: "true",
+        [SW_META_ATTEMPT]: "k-boat-alloc",
+        [SW_META_OWNER_DAEMON]: "dmn_boat_1",
+        [SW_META_ACCOUNT_SCOPE]: scope,
+        [SW_META_LEASE_UNTIL]: leaseUntil,
+        [SW_META_REAP_ACTION]: "stop",
+        [SW_META_INSTANCE]: "boat-std",
+      });
+
+      const inv = await inst.list(readCx, { names: [] });
+      expect(inv.resources.map((r) => r.name)).toEqual(["boat-owned"]);
+      expect(inv.resources[0]?.metadata).toMatchObject(meta);
+
+      const allocLook = await inst.lookup!(
+        { attempt: { operation: "op-boat-1", restart: 0, fence: 1 }, key: "k-boat-alloc", daemon: { id: "dmn_boat_1" }, signal: new AbortController().signal },
+        { verb: "allocate", request: { name: "boat-owned", spec: {} } },
+      );
+      expect(allocLook.kind).toBe("completed");
+      const absentLook = await inst.lookup!(
+        { attempt: { operation: "op-boat-miss", restart: 0, fence: 1 }, key: "k-boat-miss", daemon: { id: "dmn_boat_1" }, signal: new AbortController().signal },
+        { verb: "allocate", request: { name: "boat-missing", spec: {} } },
+      );
+      expect(absentLook.kind).toBe("absent");
+
+      await inst.delete!(
+        { attempt: { operation: "op-boat-del", restart: 0, fence: 1 }, key: "k-boat-del", daemon: { id: "dmn_boat_1" }, capability: "machine.delete.v1", signal: new AbortController().signal },
+        { id: alloc.resource.id, generation: alloc.resource.generation },
+      );
+      const delLook = await inst.lookup!(
+        { attempt: { operation: "op-boat-del", restart: 0, fence: 1 }, key: "k-boat-del", daemon: { id: "dmn_boat_1" }, signal: new AbortController().signal },
+        { verb: "delete", request: { id: alloc.resource.id } },
+      );
+      expect(delLook.kind).toBe("completed");
+    } finally {
+      await mock.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

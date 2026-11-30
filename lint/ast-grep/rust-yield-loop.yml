@@ -1,0 +1,46 @@
+# Unbounded `while ... { tokio::task::yield_now().await; }` loops in Rust tests spin forever
+# when an operation settles unexpectedly or a precondition never holds, hanging test suites until
+# the runner kills them.
+#
+# Use a bounded loop (`for _ in 0..10_000 { if ... { break; } tokio::task::yield_now().await; }`
+# followed by an assertion) or wrap the loop in a bounded timeout.
+id: no-unbounded-while-yield-in-tests
+language: rust
+severity: error
+message: an unbounded `while ... { yield_now().await; }` loop can spin forever in tests
+note: Replace with a bounded `for _ in 0..10_000 { if ... { break; } tokio::task::yield_now().await; }` plus an `assert!`, or wrap in a timeout.
+files:
+  - "**/*.rs"
+utils:
+  yield-loop:
+    kind: while_expression
+    has:
+      field: body
+      kind: block
+      has:
+        stopBy: end
+        kind: await_expression
+        has:
+          kind: call_expression
+          has:
+            field: function
+            any:
+              - kind: scoped_identifier
+                regex: '(^|::)yield_now$'
+              - kind: identifier
+                regex: '^yield_now$'
+  inside-timeout:
+    kind: call_expression
+    has:
+      field: function
+      any:
+        - kind: scoped_identifier
+          regex: '(^|::)time::(timeout|timeout_at)$'
+        - kind: identifier
+          regex: '^(timeout|timeout_at)$'
+rule:
+  matches: yield-loop
+  not:
+    inside:
+      stopBy: end
+      matches: inside-timeout

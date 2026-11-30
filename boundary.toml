@@ -1,0 +1,282 @@
+# The Rust workspace's dependency rules, which `cargo test -p sw-boundary` enforces
+# (docs/proposals/forge/core-platform/rust-workspace.md, "The rules the boundary check
+# enforces"; rust-r2.md, "The boundary rules R2 brings into force"). A new edge, a new
+# runtime-free crate or a new lint override is a reviewed change to this file. Rules 3 to 7
+# and 10 constrain crates R2 adds; each arrives here with the crate it constrains. Rule 4,
+# providers never see the application, is fixed in the test: a forge-provider-* crate has
+# no edge to sw-core, a family, sw-transport or another provider. Rule 5, families
+# never see each other, is fixed in the test too: a forge-family-* crate has no edge, of
+# any kind, to another family, a provider or sw-transport.
+
+# Rule 1: each workspace crate and the workspace crates it may depend on. Every member has a
+# row, and every row is a member.
+[allowed]
+sw-boundary = []
+# sw-broker parses what a guest sends, so it reaches no workspace crate: no kernel, no
+# store and no family (checkpoints-grants-pools.md, "One broker for D2 and K3"). forged reads
+# its protocol module.
+sw-broker = []
+# Shared claim and condition type registry, canonical row envelope, and named walks (edges.md, decision 16):
+# runtime-free and sits below every domain family so families and extensions share one vocabulary.
+sw-claims = ["sw-digest", "sw-kernel-types"]
+# The family compose seam and read-only daemon handle: runtime-free and kernel-free, so
+# families register capabilities and read Views without depending on sw-kernel or
+# sw-core's driver loop.
+sw-compose = ["sw-compute", "sw-kernel-types"]
+sw-compute = ["sw-kernel-types"]
+# Closed condition types, conditions View fold, and pure bounded deterministic planner (Track F1).
+sw-conditions = ["sw-claims", "sw-digest", "sw-kernel-types"]
+# Configuration reader and validator for forge.yaml, kept runtime-free outside forged.
+sw-config = ["sw-digest"]
+# sw-bundle holds both sides of the provider protocol (K2, decision 4). sw-digest: the
+# manifest's digest a provider process says hello with.
+sw-bundle = ["sw-compute", "sw-conditions", "sw-digest", "sw-kernel-types"]
+# The runner behind forge provider conform (K3): it hosts a kind's bundle with the module
+# host's own spawn and box, runs sw-broker as forged does, and runs the conformance suite
+# through the adapter under the pipe's faults. A binary that nothing depends on, so the suite's
+# faults never reach forged (rule 7).
+sw-conform = ["sw-broker", "sw-bundle", "sw-compute", "sw-conformance", "sw-extensions", "sw-kernel-types"]
+# The provider conformance suite, kept apart from sw-compute so compute stays feature-free
+# and its 21 dependants never rebuild when conformance or kernel faults change. Never linked
+# into forged (rule 7).
+sw-conformance = ["sw-bundle", "sw-compute", "sw-conditions", "sw-kernel-types"]
+sw-contract = []
+sw-contract-gen = []
+# sw-provider-fake is a development edge only: core's tests drive the fake kind through the
+# real loop. Rule 3 forbids it, and every provider and family, as a normal edge.
+sw-core = ["sw-compose", "sw-compute", "sw-kernel", "sw-provider-fake"]
+sw-client-core = ["sw-contract", "sw-digest", "sw-names", "sw-store"]
+sw-digest = []
+# sw-core: module lifecycle is capabilities, which register through the compose seam;
+# sw-contract: the BundleManifest a bundle's manifest decodes as; sw-digest: a manifest's
+# and a schema document's digests. sw-compute is a development edge only: the security
+# tests' daemon clock (K2 phase 1).
+sw-extensions = ["sw-bundle", "sw-claims", "sw-compute", "sw-contract", "sw-core", "sw-digest", "sw-kernel", "sw-names"]
+# sw-compute: the SecretReader the composition root gives it, which reads a destination's
+# secret where the person keeps it.
+# sw-core and sw-kernel are development edges only: integration tests open core's driver.
+sw-family-access = ["sw-compose", "sw-compute", "sw-core", "sw-kernel", "sw-kernel-types", "sw-verb"]
+sw-family-accounts = ["sw-compose", "sw-compute", "sw-core", "sw-kernel", "sw-kernel-types", "sw-verb"]
+# sw-core, sw-kernel, sw-extensions and sw-federation are development edges only: integration tests drive real claims and replication.
+sw-family-claims = ["sw-claims", "sw-compose", "sw-compute", "sw-core", "sw-digest", "sw-extensions", "sw-federation", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
+# sw-digest: a placement plan's digest, and an instance's configuration Generation when the composition root set none.
+# sw-core and sw-kernel are development edges only: integration tests open core's driver.
+sw-family-compute = ["sw-compose", "sw-compute", "sw-core", "sw-digest", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
+# sw-digest: the facts and diagnosis packets' fold Generations and a build's or test's input digest.
+# sw-store: a checkpoint export writes its files through sw_store::durable, so each sync and
+# rename is the store's own and the power-loss model hears of it (F156).
+# sw-core and sw-kernel are development edges only: integration tests open core's driver.
+sw-family-machines = ["sw-compose", "sw-compute", "sw-conditions", "sw-core", "sw-digest", "sw-kernel", "sw-kernel-types", "sw-names", "sw-store", "sw-verb"]
+# The network family (Track F3): serves the five network path kinds and the conditions View.
+# sw-conformance, sw-core and sw-kernel are development edges only.
+sw-family-network = ["sw-bundle", "sw-claims", "sw-compose", "sw-compute", "sw-conditions", "sw-conformance", "sw-core", "sw-kernel", "sw-kernel-types", "sw-verb"]
+# sw-compute, sw-core and sw-kernel are development edges only: integration tests open core's driver.
+sw-family-pools = ["sw-compose", "sw-compute", "sw-core", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
+# sw-store: native VPN setup writes settings, profile files, LaunchAgent plists and forge.yaml through sw_store::durable.
+sw-family-vpn = ["sw-compose", "sw-compute", "sw-core", "sw-kernel", "sw-kernel-types", "sw-store", "sw-verb"]
+# The work family (Track F3): work.plan.v1, plan.apply.v1, project manifest compilation & trust gate, zero kind names (Rule 14).
+# sw-compute, sw-core and sw-kernel are development edges only.
+sw-family-work = ["sw-bundle", "sw-claims", "sw-compose", "sw-compute", "sw-conditions", "sw-config", "sw-core", "sw-digest", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
+sw-family-workspace = ["sw-claims", "sw-compose", "sw-compute", "sw-core", "sw-digest", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
+# sw-federation registers its capabilities through the compose seam, implements the peer
+# routes sw-transport generates, and decodes the contract's PeerClaim (rust-r2.md, the changed
+# edges). sw-store: the replicas' own store, forged.replicas.db, which the sync task alone
+# writes in synchronous=NORMAL transactions, off the kernel's one log writer (rust-r2.md, "Built
+# in R2 commit 18").
+sw-federation = ["sw-contract", "sw-core", "sw-kernel", "sw-store", "sw-transport"]
+# sw-power-loss is a development edge only: the identity through a power loss.
+sw-kernel = ["sw-digest", "sw-kernel-types", "sw-policy", "sw-power-loss", "sw-store"]
+# The kernel's pure vocabulary, contract, effect, lease and declaration types: runtime-free
+# and store-free, so providers, compute, bundles and the verb standard depend on these alone
+# without rebuilding when the kernel's runtime changes.
+sw-kernel-types = ["sw-digest"]
+# The Decision lattice and YAML policy evaluator: pure, runtime-free and store-free, keeping
+# serde-saphyr out of sw-kernel.
+sw-policy = ["sw-digest", "sw-kernel-types"]
+# The capability-name constants generated from forged --print-registry (development-loop-plan.md,
+# phase 5). It reaches no crate at all, so a family may take it to name another family's verb
+# without the family edge rule 5 forbids.
+sw-names = []
+# Test only: the power-loss VFS (finding F80). It reaches no workspace crate, and only
+# sw-scenario's faults feature takes it.
+sw-power-loss = []
+# sw-store: Apple seed cloning writes forge-seed.json and replaces rootfs.ext4 durably.
+sw-provider-apple = ["sw-compute", "sw-conformance", "sw-kernel-types", "sw-store"]
+# sw-sdk: the kind is one implementation of sw_sdk::Kind, which serves it as a provider
+# bundle's process and writes its manifest (K3). sw-bundle and sw-conformance are
+# development edges only: its tests run the conformance suite through that process.
+sw-provider-docker = ["sw-bundle", "sw-compute", "sw-conformance", "sw-kernel-types", "sw-sdk"]
+sw-provider-fake = ["sw-compute", "sw-conformance", "sw-kernel-types"]
+sw-provider-firecracker = ["sw-compute", "sw-conformance", "sw-guest-protocol", "sw-kernel-types"]
+# sw-power-loss and sw-store: the power-loss sweep, behind the faults feature only;
+# sw-store's faults feature plants the missing sync that sweep must catch.
+# sw-family-machines: the world's checkpoint export and import run the family's own code for
+# the export's directory, its verification and the import's load (F156), and declare the schemas
+# the family's verbs derive.
+# The one crate a provider kind's author names (K3): the trait it implements becomes K1's five
+# traits through sw-compute, the process protocol and the manifest through sw-bundle.
+# Rule 4 holds it as it holds a provider: no edge to core, a family, transport, the extension
+# host or a provider.
+sw-sdk = ["sw-bundle", "sw-compute", "sw-conditions", "sw-conformance", "sw-kernel-types"]
+sw-scenario = ["sw-compute", "sw-core", "sw-digest", "sw-family-compute", "sw-family-machines", "sw-kernel", "sw-names", "sw-power-loss", "sw-provider-fake", "sw-store", "sw-verb"]
+# sw-power-loss is a development edge only: the store's own power-loss tests.
+sw-store = ["sw-digest", "sw-power-loss"]
+# sw-compute and sw-provider-fake are development edges only: the transport's tests serve
+# a composition over the fake kind on a real socket.
+sw-transport = ["sw-compute", "sw-contract", "sw-core", "sw-digest", "sw-kernel", "sw-names", "sw-provider-fake"]
+# The verb standard (development-loop-plan.md, phase 5): a family's typed verbs become the
+# kernel's declarations and handlers through sw-kernel-types alone (sw-kernel is a
+# development edge only, for RegistryBuilder registration tests).
+sw-verb = ["sw-kernel", "sw-kernel-types"]
+# Shared guest control protocol v1 (provisioning-on-verbs.md, decision 1): zero external
+# dependencies and runtime-free, shared by sw-guestd and sw-provider-firecracker.
+sw-guest-protocol = []
+sw-guestd = ["sw-guest-protocol"]
+# Test only: the daemon-wiring harness, a development edge of forged alone (phase 7, item G).
+# It drives the daemon through the client core, as decision 5 asks.
+sw-harness = ["sw-client-core"]
+swd = ["sw-broker", "sw-bundle", "sw-claims", "sw-compute", "sw-conditions", "sw-config", "sw-contract", "sw-core", "sw-digest", "sw-extensions", "sw-family-access", "sw-family-accounts", "sw-family-claims", "sw-family-compute", "sw-family-machines", "sw-family-network", "sw-family-pools", "sw-family-vpn", "sw-family-work", "sw-family-workspace", "sw-federation", "sw-harness", "sw-kernel", "sw-names", "sw-provider-apple", "sw-provider-fake", "sw-provider-firecracker", "sw-store", "sw-transport", "sw-verb"]
+
+# Rule 6: only composition roots register. A provider or family crate is a normal
+# dependency of a root only; any crate may take one as a development dependency. An
+# exception names the crate and its reason.
+[composition]
+roots = ["swd"]
+
+[composition.exceptions]
+sw-scenario = "the scenario world is library code and the fake is the world's provider (rust-r2.md, the changed edges); its checkpoint export and import call the machines family's export functions and register none of the family's capabilities (F156); sw-scenario is never linked into forged"
+
+# Rules 3 and 10: core stays small and plain. sw-core has no path, through normal
+# dependencies, to the crates named here, and no normal edge to a provider or family. It holds
+# at most max_lines lines of Rust that are not blank, comments or tests, and no file over
+# max_file_lines; an exception names the file, its limit and its reason.
+[core]
+crate = "sw-core"
+unreachable = ["sw-contract", "sw-transport", "axum", "hyper", "clap", "uniffi", "crossterm", "termion", "console", "dialoguer", "indicatif", "egui", "eframe", "gtk", "tauri"]
+max_lines = 4000
+max_file_lines = 600
+
+[core.exceptions]
+
+# Rule 2: crates with no path to an async runtime in their normal dependencies.
+[runtime_free]
+crates = ["sw-claims", "sw-client-core", "sw-compose", "sw-conditions", "sw-config", "sw-contract", "sw-digest", "sw-guest-protocol", "sw-kernel", "sw-kernel-types", "sw-names", "sw-policy", "sw-store", "sw-verb"]
+runtimes = ["tokio", "hyper", "axum", "async-std", "smol", "async-executor", "futures-executor", "compio", "monoio"]
+
+# Lints: every member sets `lints.workspace = true`, except a member listed here, whose own
+# table must equal the workspace's but for the lints named. Cargo cannot combine
+# `workspace = true` with an override.
+[lint_overrides.sw-guestd]
+lints = { "rust.unsafe_code" = "deny" }
+reason = "the guest agent calls libc for vsock, ptys, signals and process control; each module that does allows unsafe code and each block has its SAFETY comment"
+
+[lint_overrides.sw-power-loss]
+lints = { "rust.unsafe_code" = "deny" }
+reason = "test only, never linked into forged: the power-loss VFS implements SQLite's C VFS interface over the default VFS; vfs.rs alone allows unsafe code and each block has its SAFETY comment"
+
+[lint_overrides.swd]
+lints = { "rust.unsafe_code" = "deny" }
+reason = "socket activation takes the descriptor systemd passes and calls launchd's launch_activate_socket, the process runner kills a process group, the store's disk headroom reads free space with statvfs, and on Linux the daemon returns freed heap pages through glibc's malloc_trim; each module that does allows unsafe code and each block has its SAFETY comment"
+
+[lint_overrides.sw-provider-docker]
+lints = { "rust.unsafe_code" = "deny" }
+reason = "Unix socket ownership checks read the calling process's effective UID directly with libc::geteuid(); only socket.rs's euid helper allows unsafe code with its SAFETY comment"
+
+# Extra lints: each crate named here denies these lints in code that is not a test,
+# with `#![cfg_attr(not(test), deny(...))]` at its crate root, since Cargo cannot combine
+# `lints.workspace = true` with a member's own lint. The test fails when a listed root lacks
+# exactly that attribute, or a root carries one and is not listed. Each site that broke a
+# lint when it arrived carries `#[expect(<lint>, reason = "debt(<class>): ...")]`, and the
+# scorecard counts the marks (development-loop-plan.md, "Phase 2").
+[extra_lints.sw-kernel]
+lints = ["clippy::wildcard_enum_match_arm", "clippy::expect_used", "clippy::indexing_slicing"]
+reason = "the kernel is the one log writer: a new variant must reach every match, and a panic in it stops every Operation"
+
+[extra_lints.sw-kernel-types]
+lints = ["clippy::wildcard_enum_match_arm", "clippy::expect_used", "clippy::indexing_slicing"]
+reason = "the kernel's shared types carry the exhaustive enums and lease state machine the kernel and outer lanes build on"
+
+[extra_lints.sw-policy]
+lints = ["clippy::wildcard_enum_match_arm", "clippy::expect_used", "clippy::indexing_slicing"]
+reason = "the Decision lattice is the kernel's policy evaluator: every effect and match must stay exhaustive and panic-free"
+
+[extra_lints.sw-store]
+lints = ["clippy::wildcard_enum_match_arm", "clippy::expect_used", "clippy::indexing_slicing"]
+reason = "the store holds the log and every durable write, and a panic in it stops the daemon"
+
+[extra_lints.sw-core]
+lints = ["clippy::wildcard_enum_match_arm", "clippy::expect_used", "clippy::indexing_slicing"]
+reason = "core's driver loop owns the kernel, and a panic in it stops the daemon"
+
+[extra_lints.sw-claims]
+lints = ["clippy::wildcard_enum_match_arm", "clippy::expect_used", "clippy::indexing_slicing"]
+reason = "the shared claim and condition type registry sits below every family and stays exhaustive and panic-free"
+
+[extra_lints.sw-conditions]
+lints = ["clippy::wildcard_enum_match_arm", "clippy::expect_used", "clippy::indexing_slicing"]
+reason = "the condition catalog and bounded deterministic planner stay exhaustive, runtime-free, and panic-free"
+
+[extra_lints.sw-compose]
+lints = ["clippy::wildcard_enum_match_arm", "clippy::expect_used", "clippy::indexing_slicing"]
+reason = "the family compose seam registers every family's capabilities and Views into core"
+
+[extra_lints.sw-verb]
+lints = ["clippy::wildcard_enum_match_arm", "clippy::expect_used", "clippy::indexing_slicing"]
+reason = "every converted family's handlers run through its adapter, and a new effect class must reach every match"
+
+# Rule 13: the surface crates the outer lanes build on. Each has its public API listed in
+# testing/boundary/api/<crate>.txt, which tests/api.rs holds to the sources; a change to a
+# listing needs the core lane's review (rust-workspace.md, "The public API listings").
+[api_listing]
+crates = ["sw-contract", "sw-core", "sw-kernel", "sw-kernel-types", "sw-sdk", "sw-verb"]
+
+# Rule 12, the file-size ratchet: no Rust file under a member's src/ holds more than
+# max_file_lines lines counted as rule 10 counts them. A file over the limit when the ratchet
+# began, 17 November 2026, is listed with its count then as its own limit. A listed file fails
+# when it grows past its limit, and when it falls more than `slack` lines below it while the
+# limit stays, so a limit only falls. A listed file that no longer exists fails too. A
+# generated file is exempt, with its reason.
+[file_size]
+max_file_lines = 600
+slack = 25
+
+[file_size.generated]
+"core/contract/src/generated.rs" = "generated from the contract by sw-contract-gen, and make rust-contract-check holds it to its source"
+"core/names/src/generated.rs" = "generated from forged --print-registry by make names, and make names-check holds it to the registry; it grows with every verb"
+
+[file_size.exceptions]
+"clients/core/src/fake.rs" = { limit = 1467, reason = "over 600 when the ratchet began" }
+"clients/core/src/intents.rs" = { limit = 687, reason = "over 600 when the ratchet began" }
+"testing/conformance/src/lib.rs" = { limit = 2972, reason = "moved from core/compute/src/conformance.rs; over 600 when the ratchet began" }
+"core/kernel/src/bundle.rs" = { limit = 935, reason = "over 600 when the ratchet began" }
+"core/kernel/src/delegation.rs" = { limit = 846, reason = "over 600 when the ratchet began" }
+"core/kernel/src/describe.rs" = { limit = 665, reason = "over 600 when the ratchet began" }
+"core/kernel/src/entry.rs" = { limit = 755, reason = "over 600 when the ratchet began" }
+"core/kernel/src/kernel.rs" = { limit = 3360, reason = "extracted composite child drive to kernel/composite_drive.rs, OperationIntent delivery to kernel/delivery.rs, and read-only queries to kernel/queries.rs" }
+"core/kernel/src/pipeline.rs" = { limit = 1320, reason = "extracted argument compaction and artifact hydration to pipeline/arguments.rs (Wave 1 Commit 0)" }
+"core/policy/src/lib.rs" = { limit = 819, reason = "moved from core/kernel/src/policy/mod.rs (804) plus crate-root extra_lints attributes" }
+"daemon/bundle/src/remote.rs" = { limit = 1101, reason = "extracted RunOutput to remote_output.rs and Executor impl to remote_stdin.rs" }
+"daemon/extensions/src/host.rs" = { limit = 789, reason = "over 600 when the ratchet began" }
+"daemon/extensions/src/modules.rs" = { limit = 945, reason = "extracted Invoke, declarations, and submit helpers into modules_invoke.rs, modules_decl.rs, and modules_submit.rs" }
+"daemon/federation/src/proxy.rs" = { limit = 980, reason = "over 600 when the ratchet began" }
+"daemon/swd/src/harness.rs" = { limit = 899, reason = "extracted Logs to harness/logs.rs and removed QA fakes in Wave 4B" }
+"daemon/swd/src/readiness.rs" = { limit = 809, reason = "over 600 when the ratchet began" }
+"daemon/swd/src/serve.rs" = { limit = 868, reason = "extracted Paths, registry/describe, startup, and bundle setup helpers to serve/bootstrap.rs and serve/bundles.rs" }
+"daemon/transport/src/mapping.rs" = { limit = 672, reason = "over 600 when the ratchet began" }
+"daemon/transport/src/mcp/tools.rs" = { limit = 1035, reason = "over 600 when the ratchet began; moved call_result and spilled-output hydration to mcp/results.rs" }
+"daemon/transport/src/server.rs" = { limit = 790, reason = "over 600 when the ratchet began" }
+"families/accounts/src/accounts.rs" = { limit = 703, reason = "over 600 when the ratchet began" }
+"families/machines/src/describe.rs" = { limit = 608, reason = "over 600 when the ratchet began" }
+"testing/conform/src/main.rs" = { limit = 616, reason = "passed 600 with the Rust bans' marks" }
+"providers/compute/docker/src/engine.rs" = { limit = 687, reason = "over 600 when the ratchet began" }
+"providers/compute/docker/src/export.rs" = { limit = 785, reason = "over 600 when the ratchet began" }
+"providers/compute/docker/src/instance.rs" = { limit = 1055, reason = "over 600 when the ratchet began" }
+"testing/provider-fake/src/state.rs" = { limit = 904, reason = "over 600 when the ratchet began" }
+"providers/compute/firecracker/src/captures.rs" = { limit = 766, reason = "over 600 when the ratchet began" }
+"testing/scenario/src/agents.rs" = { limit = 1057, reason = "over 600 when the ratchet began" }
+"testing/scenario/src/capabilities.rs" = { limit = 791, reason = "over 600 when the ratchet began" }
+"testing/scenario/src/load.rs" = { limit = 1247, reason = "over 600 when the ratchet began" }
+"testing/scenario/src/property.rs" = { limit = 767, reason = "over 600 when the ratchet began" }
+"testing/scenario/src/run.rs" = { limit = 1393, reason = "over 600 when the ratchet began" }
+"testing/scenario/src/workspace.rs" = { limit = 763, reason = "over 600 when the ratchet began" }
+"testing/scenario/src/world.rs" = { limit = 1840, reason = "over 600 when the ratchet began" }

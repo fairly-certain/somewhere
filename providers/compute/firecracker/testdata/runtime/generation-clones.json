@@ -1,0 +1,1151 @@
+{
+  "recorded_at": "2026-11-10T08:36:37Z",
+  "request": {
+    "body": null,
+    "headers": {
+      "X-Sw-Runtime-Protocol": "1"
+    },
+    "method": "GET",
+    "path": "/v1/generation-clones"
+  },
+  "response": {
+    "body": [
+      {
+        "actor_uid": 1000,
+        "candidate_id": "face0000000000000000000000000075",
+        "created_at": "2026-11-10T04:28:26.528043304Z",
+        "data": [
+          {
+            "actor_uid": 1000,
+            "capacity_bytes": 42949672960,
+            "clone_source": {
+              "bytes": 42949672960,
+              "generation_id": "face0000000000000000000000000066",
+              "layout_id": "face000000000000000000000000005a",
+              "machine_id": "face0000000000000000000000000095",
+              "position": 1,
+              "snapshot_guid": "100009",
+              "snapshot_id": "face00000000000000000000000000a5",
+              "volume_guid": "100004",
+              "volume_id": "face000000000000000000000000000d"
+            },
+            "created_at": "2026-11-10T04:28:26.850690462Z",
+            "guid": "100014",
+            "id": "face0000000000000000000000000081",
+            "key": "database",
+            "machine_id": "face000000000000000000000000006e",
+            "request_id": "face0000000000000000000000000081",
+            "stage": "ready",
+            "store_id": "face0000000000000000000000000060",
+            "updated_at": "2026-11-10T04:28:26.998178674Z"
+          },
+          {
+            "actor_uid": 1000,
+            "capacity_bytes": 42949672960,
+            "clone_source": {
+              "bytes": 42949672960,
+              "generation_id": "face0000000000000000000000000066",
+              "layout_id": "face000000000000000000000000005a",
+              "machine_id": "face0000000000000000000000000095",
+              "position": 2,
+              "snapshot_guid": "100037",
+              "snapshot_id": "face0000000000000000000000000093",
+              "volume_guid": "100005",
+              "volume_id": "face0000000000000000000000000029"
+            },
+            "created_at": "2026-11-10T04:28:27.000633386Z",
+            "guid": "100013",
+            "id": "face0000000000000000000000000039",
+            "key": "containers",
+            "machine_id": "face000000000000000000000000006e",
+            "request_id": "face0000000000000000000000000039",
+            "stage": "ready",
+            "store_id": "face0000000000000000000000000060",
+            "updated_at": "2026-11-10T04:28:27.144052215Z"
+          }
+        ],
+        "filesystem": {
+          "block_size": 4096,
+          "bytes": 85899345920,
+          "superblock_sha256": "e043e70d1545d14810fd8663be895ef3d640cc7bf375130f61accab343d2508e",
+          "uuid": "face0000000000000000000000000045"
+        },
+        "filesystems": [
+          {
+            "block_size": 4096,
+            "bytes": 85899345920,
+            "superblock_sha256": "e043e70d1545d14810fd8663be895ef3d640cc7bf375130f61accab343d2508e",
+            "uuid": "face0000000000000000000000000045"
+          },
+          {
+            "block_size": 4096,
+            "bytes": 42949672960,
+            "superblock_sha256": "89cf5713f18465800c13f2dbc6508e809febe218f25ffa237ab04f929dc723e5",
+            "uuid": "face000000000000000000000000007e"
+          },
+          {
+            "block_size": 4096,
+            "bytes": 42949672960,
+            "superblock_sha256": "907d1fb16d958419f608035b6311bfd5e9b3075525d908cc0ff29d84b676e6f0",
+            "uuid": "face0000000000000000000000000048"
+          }
+        ],
+        "first_attempt_id": "face000000000000000000000000003c",
+        "id": "face000000000000000000000000000c",
+        "identity": {
+          "binding": {
+            "machine_id": "face000000000000000000000000006e",
+            "name": "int-0006",
+            "root_guid": "100036",
+            "root_id": "face00000000000000000000000000a3"
+          },
+          "guest_machine_id": "face0000000000000000000000000015",
+          "public_keys": {
+            "ecdsa": "0000000000000000000000000000000000000000000000000000000000000006",
+            "ed25519": "0000000000000000000000000000000000000000000000000000000000000009",
+            "rsa": "0000000000000000000000000000000000000000000000000000000000000002"
+          }
+        },
+        "layout": {
+          "actor_uid": 1000,
+          "id": "face000000000000000000000000009a",
+          "machine_id": "face000000000000000000000000006e",
+          "published_at": "2026-11-10T04:28:27.33297063Z",
+          "request_id": "face000000000000000000000000000c",
+          "storage": {
+            "layout": 2,
+            "machine_id": "face000000000000000000000000006e",
+            "volumes": [
+              {
+                "bytes": 85899345920,
+                "guid": "100036",
+                "id": "face00000000000000000000000000a3",
+                "role": "root",
+                "store_id": "face0000000000000000000000000060"
+              },
+              {
+                "bytes": 42949672960,
+                "guid": "100014",
+                "id": "face0000000000000000000000000081",
+                "key": "database",
+                "role": "data",
+                "store_id": "face0000000000000000000000000060"
+              },
+              {
+                "bytes": 42949672960,
+                "guid": "100013",
+                "id": "face0000000000000000000000000039",
+                "key": "containers",
+                "role": "data",
+                "store_id": "face0000000000000000000000000060"
+              }
+            ]
+          }
+        },
+        "layout_id": "face000000000000000000000000009a",
+        "machine": {
+          "architecture": "amd64",
+          "created_at": "2026-11-10T04:28:26.528776525Z",
+          "guest_protocol": 1,
+          "guest_user": "dev",
+          "id": "face000000000000000000000000006e",
+          "kernel_release": "6.18.56-forge",
+          "mac": "02:fc:00:00:00:56",
+          "owner_uid": 1000,
+          "request_id": "face000000000000000000000000000c",
+          "runtime_version": "1.17.0",
+          "spec": {
+            "cpus": 6,
+            "disk_gib": 80,
+            "guest_identity": 1,
+            "image_sha256": "d454485f907b4e60a84f173ca4fae772eb6d53ad6ef2d92d71a080ca252ebc59",
+            "kernel_sha256": "6dadc666358b2ec9a44f87510eeeaff31308c71f7131ca2b4a22eecaec025a98",
+            "memory_mib": 10240,
+            "name": "int-0006",
+            "purpose": "generation-clone",
+            "vmm_sha256": "46f0bc35ad067dddac2c786d27b3fe15744510b42f2841854d79645fe88506ff"
+          },
+          "state": "defined",
+          "vsock_cid": 86
+        },
+        "preparation": {
+          "binding": {
+            "attempt_id": "face000000000000000000000000003c",
+            "guest_boot_id": "00000000-0000-0000-0000-000000000001",
+            "host_boot_id": "00000000-0000-0000-0000-000000000008",
+            "invocation_id": "face0000000000000000000000000056",
+            "machine_id": "face000000000000000000000000006e",
+            "name": "int-0006",
+            "recipe_sha256": "e6fa090920d146fd6ee1cb91f89f54e4476116fe8d0bb0358dea20cd5694777d",
+            "root_guid": "100036",
+            "root_id": "face00000000000000000000000000a3"
+          },
+          "old_machine_id": "face0000000000000000000000000076",
+          "old_public_keys": {},
+          "restore_id": "face000000000000000000000000000c",
+          "source": {
+            "architecture": "amd64",
+            "cpus": 6,
+            "guest_protocol": 1,
+            "guest_user": "dev",
+            "kernel_release": "6.18.56-forge",
+            "memory_mib": 10240,
+            "name": "fc-base-e500bb9a7fe7",
+            "source_id": "face0000000000000000000000000095"
+          },
+          "source_root": {
+            "bytes": 85899345920,
+            "id": "face000000000000000000000000003a",
+            "role": "root",
+            "source_guid": "100023"
+          }
+        },
+        "publication_id": "face000000000000000000000000004b",
+        "recipe_sha256": "e6fa090920d146fd6ee1cb91f89f54e4476116fe8d0bb0358dea20cd5694777d",
+        "request": {
+          "cpus": 6,
+          "generation_id": "face0000000000000000000000000066",
+          "memory_mib": 10240,
+          "name": "int-0006",
+          "request_id": "face0000000000000000000000000085"
+        },
+        "root": {
+          "actor_uid": 1000,
+          "capacity_bytes": 85899345920,
+          "clone_source": {
+            "bytes": 85899345920,
+            "generation_id": "face0000000000000000000000000066",
+            "layout_id": "face000000000000000000000000005a",
+            "machine_id": "face0000000000000000000000000095",
+            "position": 0,
+            "snapshot_guid": "100012",
+            "snapshot_id": "face000000000000000000000000002e",
+            "volume_guid": "100023",
+            "volume_id": "face000000000000000000000000003a"
+          },
+          "created_at": "2026-11-10T04:28:26.627640166Z",
+          "guid": "100036",
+          "id": "face00000000000000000000000000a3",
+          "machine_id": "face000000000000000000000000006e",
+          "origin_guid": "100012",
+          "stage": "ready",
+          "store_id": "face0000000000000000000000000060",
+          "template_id": "face0000000000000000000000000055",
+          "updated_at": "2026-11-10T04:28:26.847677328Z"
+        },
+        "second_attempt_id": "face000000000000000000000000003b",
+        "source": {
+          "actor_uid": 1000,
+          "created_at": "2026-11-10T04:26:09.919406346Z",
+          "id": "face0000000000000000000000000066",
+          "layout": {
+            "actor_uid": 1000,
+            "id": "face000000000000000000000000005a",
+            "machine_id": "face0000000000000000000000000095",
+            "published_at": "2026-11-10T04:05:01.635237223Z",
+            "request_id": "face000000000000000000000000003d",
+            "storage": {
+              "layout": 2,
+              "machine_id": "face0000000000000000000000000095",
+              "volumes": [
+                {
+                  "bytes": 85899345920,
+                  "guid": "100023",
+                  "id": "face000000000000000000000000003a",
+                  "role": "root",
+                  "store_id": "face0000000000000000000000000060"
+                },
+                {
+                  "bytes": 42949672960,
+                  "guid": "100004",
+                  "id": "face000000000000000000000000000d",
+                  "key": "database",
+                  "role": "data",
+                  "store_id": "face0000000000000000000000000060"
+                },
+                {
+                  "bytes": 42949672960,
+                  "guid": "100005",
+                  "id": "face0000000000000000000000000029",
+                  "key": "containers",
+                  "role": "data",
+                  "store_id": "face0000000000000000000000000060"
+                }
+              ]
+            }
+          },
+          "machine": {
+            "architecture": "amd64",
+            "created_at": "2026-11-10T04:05:00.914284077Z",
+            "guest_protocol": 1,
+            "guest_user": "dev",
+            "id": "face0000000000000000000000000095",
+            "kernel_release": "6.18.56-forge",
+            "mac": "02:fc:00:00:00:54",
+            "owner_uid": 1000,
+            "request_id": "face000000000000000000000000003d",
+            "runtime_version": "1.17.0",
+            "spec": {
+              "cpus": 6,
+              "disk_gib": 80,
+              "image_sha256": "d454485f907b4e60a84f173ca4fae772eb6d53ad6ef2d92d71a080ca252ebc59",
+              "kernel_sha256": "6dadc666358b2ec9a44f87510eeeaff31308c71f7131ca2b4a22eecaec025a98",
+              "memory_mib": 10240,
+              "name": "fc-base-e500bb9a7fe7",
+              "purpose": "base-builder",
+              "vmm_sha256": "46f0bc35ad067dddac2c786d27b3fe15744510b42f2841854d79645fe88506ff"
+            },
+            "state": "defined",
+            "vsock_cid": 84
+          },
+          "request_id": "face0000000000000000000000000066",
+          "seal_id": "face0000000000000000000000000030",
+          "snapshots": [
+            {
+              "guid": "100012",
+              "id": "face000000000000000000000000002e"
+            },
+            {
+              "guid": "100009",
+              "id": "face00000000000000000000000000a5"
+            },
+            {
+              "guid": "100037",
+              "id": "face0000000000000000000000000093"
+            }
+          ],
+          "stage": "ready",
+          "updated_at": "2026-11-10T04:26:10.520082425Z"
+        },
+        "source_filesystems": [
+          {
+            "block_size": 4096,
+            "bytes": 85899345920,
+            "superblock_sha256": "e043e70d1545d14810fd8663be895ef3d640cc7bf375130f61accab343d2508e",
+            "uuid": "face0000000000000000000000000045"
+          },
+          {
+            "block_size": 4096,
+            "bytes": 42949672960,
+            "superblock_sha256": "89cf5713f18465800c13f2dbc6508e809febe218f25ffa237ab04f929dc723e5",
+            "uuid": "face000000000000000000000000007e"
+          },
+          {
+            "block_size": 4096,
+            "bytes": 42949672960,
+            "superblock_sha256": "907d1fb16d958419f608035b6311bfd5e9b3075525d908cc0ff29d84b676e6f0",
+            "uuid": "face0000000000000000000000000048"
+          }
+        ],
+        "stage": "ready",
+        "storage_check": {
+          "binding": {
+            "attempt_id": "face000000000000000000000000003b",
+            "guest_boot_id": "00000000-0000-0000-0000-000000000009",
+            "host_boot_id": "00000000-0000-0000-0000-000000000008",
+            "invocation_id": "face0000000000000000000000000099",
+            "machine_id": "face000000000000000000000000006e",
+            "name": "int-0006",
+            "recipe_sha256": "da83ddc477a7104873be1fd1fd9da1a6648dcb29ee4baf7d2e9ef169ffecffc8",
+            "root_guid": "100036",
+            "root_id": "face00000000000000000000000000a3"
+          },
+          "devices": [
+            {
+              "bytes": 85899345920,
+              "path": "/dev/vda",
+              "serial": "100029"
+            },
+            {
+              "bytes": 42949672960,
+              "path": "/dev/vdb",
+              "serial": "100030"
+            },
+            {
+              "bytes": 42949672960,
+              "path": "/dev/vdc",
+              "serial": "100031"
+            }
+          ],
+          "mounts": [
+            "/",
+            "/var/lib/docker",
+            "/var/lib/postgresql"
+          ],
+          "schema": 2,
+          "storage_sha256": "89c3025b41453c75211271cddfc561dd97ab2f12f81380f133491330ab21f3c2"
+        },
+        "updated_at": "2026-11-10T04:28:37.11438572Z",
+        "volume_ids": [
+          "face00000000000000000000000000a3",
+          "face0000000000000000000000000081",
+          "face0000000000000000000000000039"
+        ]
+      },
+      {
+        "actor_uid": 1000,
+        "candidate_id": "face0000000000000000000000000075",
+        "created_at": "2026-11-10T04:26:11.167581325Z",
+        "data": [
+          {
+            "actor_uid": 1000,
+            "capacity_bytes": 42949672960,
+            "clone_source": {
+              "bytes": 42949672960,
+              "generation_id": "face0000000000000000000000000066",
+              "layout_id": "face000000000000000000000000005a",
+              "machine_id": "face0000000000000000000000000095",
+              "position": 1,
+              "snapshot_guid": "100009",
+              "snapshot_id": "face00000000000000000000000000a5",
+              "volume_guid": "100004",
+              "volume_id": "face000000000000000000000000000d"
+            },
+            "created_at": "2026-11-10T04:26:11.51608068Z",
+            "guid": "100001",
+            "id": "face0000000000000000000000000023",
+            "key": "database",
+            "machine_id": "face0000000000000000000000000069",
+            "request_id": "face0000000000000000000000000023",
+            "stage": "ready",
+            "store_id": "face0000000000000000000000000060",
+            "updated_at": "2026-11-10T04:26:11.658277629Z"
+          },
+          {
+            "actor_uid": 1000,
+            "capacity_bytes": 42949672960,
+            "clone_source": {
+              "bytes": 42949672960,
+              "generation_id": "face0000000000000000000000000066",
+              "layout_id": "face000000000000000000000000005a",
+              "machine_id": "face0000000000000000000000000095",
+              "position": 2,
+              "snapshot_guid": "100037",
+              "snapshot_id": "face0000000000000000000000000093",
+              "volume_guid": "100005",
+              "volume_id": "face0000000000000000000000000029"
+            },
+            "created_at": "2026-11-10T04:26:11.66120414Z",
+            "guid": "100018",
+            "id": "face000000000000000000000000001b",
+            "key": "containers",
+            "machine_id": "face0000000000000000000000000069",
+            "request_id": "face000000000000000000000000001b",
+            "stage": "ready",
+            "store_id": "face0000000000000000000000000060",
+            "updated_at": "2026-11-10T04:26:11.81177041Z"
+          }
+        ],
+        "filesystem": {
+          "block_size": 4096,
+          "bytes": 85899345920,
+          "superblock_sha256": "e043e70d1545d14810fd8663be895ef3d640cc7bf375130f61accab343d2508e",
+          "uuid": "face0000000000000000000000000045"
+        },
+        "filesystems": [
+          {
+            "block_size": 4096,
+            "bytes": 85899345920,
+            "superblock_sha256": "e043e70d1545d14810fd8663be895ef3d640cc7bf375130f61accab343d2508e",
+            "uuid": "face0000000000000000000000000045"
+          },
+          {
+            "block_size": 4096,
+            "bytes": 42949672960,
+            "superblock_sha256": "89cf5713f18465800c13f2dbc6508e809febe218f25ffa237ab04f929dc723e5",
+            "uuid": "face000000000000000000000000007e"
+          },
+          {
+            "block_size": 4096,
+            "bytes": 42949672960,
+            "superblock_sha256": "907d1fb16d958419f608035b6311bfd5e9b3075525d908cc0ff29d84b676e6f0",
+            "uuid": "face0000000000000000000000000048"
+          }
+        ],
+        "first_attempt_id": "face000000000000000000000000007b",
+        "id": "face0000000000000000000000000070",
+        "identity": {
+          "binding": {
+            "machine_id": "face0000000000000000000000000069",
+            "name": "fc-base-e500bb9a7fe7-verify-0",
+            "root_guid": "100033",
+            "root_id": "face0000000000000000000000000050"
+          },
+          "guest_machine_id": "face0000000000000000000000000086",
+          "public_keys": {
+            "ecdsa": "000000000000000000000000000000000000000000000000000000000000000c",
+            "ed25519": "0000000000000000000000000000000000000000000000000000000000000004",
+            "rsa": "0000000000000000000000000000000000000000000000000000000000000008"
+          }
+        },
+        "layout": {
+          "actor_uid": 1000,
+          "id": "face0000000000000000000000000080",
+          "machine_id": "face0000000000000000000000000069",
+          "published_at": "2026-11-10T04:26:11.99993004Z",
+          "request_id": "face0000000000000000000000000070",
+          "storage": {
+            "layout": 2,
+            "machine_id": "face0000000000000000000000000069",
+            "volumes": [
+              {
+                "bytes": 85899345920,
+                "guid": "100033",
+                "id": "face0000000000000000000000000050",
+                "role": "root",
+                "store_id": "face0000000000000000000000000060"
+              },
+              {
+                "bytes": 42949672960,
+                "guid": "100001",
+                "id": "face0000000000000000000000000023",
+                "key": "database",
+                "role": "data",
+                "store_id": "face0000000000000000000000000060"
+              },
+              {
+                "bytes": 42949672960,
+                "guid": "100018",
+                "id": "face000000000000000000000000001b",
+                "key": "containers",
+                "role": "data",
+                "store_id": "face0000000000000000000000000060"
+              }
+            ]
+          }
+        },
+        "layout_id": "face0000000000000000000000000080",
+        "machine": {
+          "architecture": "amd64",
+          "created_at": "2026-11-10T04:26:11.168381361Z",
+          "guest_protocol": 1,
+          "guest_user": "dev",
+          "id": "face0000000000000000000000000069",
+          "kernel_release": "6.18.56-forge",
+          "mac": "02:fc:00:00:00:55",
+          "owner_uid": 1000,
+          "request_id": "face0000000000000000000000000070",
+          "runtime_version": "1.17.0",
+          "spec": {
+            "cpus": 6,
+            "disk_gib": 80,
+            "generation_id": "face0000000000000000000000000075",
+            "guest_identity": 1,
+            "image_sha256": "d454485f907b4e60a84f173ca4fae772eb6d53ad6ef2d92d71a080ca252ebc59",
+            "kernel_sha256": "6dadc666358b2ec9a44f87510eeeaff31308c71f7131ca2b4a22eecaec025a98",
+            "memory_mib": 10240,
+            "name": "fc-base-e500bb9a7fe7-verify-0",
+            "purpose": "base-verification",
+            "vmm_sha256": "46f0bc35ad067dddac2c786d27b3fe15744510b42f2841854d79645fe88506ff"
+          },
+          "state": "defined",
+          "vsock_cid": 85
+        },
+        "preparation": {
+          "binding": {
+            "attempt_id": "face000000000000000000000000007b",
+            "guest_boot_id": "00000000-0000-0000-0000-00000000000b",
+            "host_boot_id": "00000000-0000-0000-0000-000000000008",
+            "invocation_id": "face0000000000000000000000000061",
+            "machine_id": "face0000000000000000000000000069",
+            "name": "fc-base-e500bb9a7fe7-verify-0",
+            "recipe_sha256": "e6fa090920d146fd6ee1cb91f89f54e4476116fe8d0bb0358dea20cd5694777d",
+            "root_guid": "100033",
+            "root_id": "face0000000000000000000000000050"
+          },
+          "old_machine_id": "face00000000000000000000000000a1",
+          "old_public_keys": {},
+          "restore_id": "face0000000000000000000000000070",
+          "source": {
+            "architecture": "amd64",
+            "cpus": 6,
+            "guest_protocol": 1,
+            "guest_user": "dev",
+            "kernel_release": "6.18.56-forge",
+            "memory_mib": 10240,
+            "name": "fc-base-e500bb9a7fe7",
+            "source_id": "face0000000000000000000000000095"
+          },
+          "source_root": {
+            "bytes": 85899345920,
+            "id": "face000000000000000000000000003a",
+            "role": "root",
+            "source_guid": "100023"
+          }
+        },
+        "recipe_sha256": "e6fa090920d146fd6ee1cb91f89f54e4476116fe8d0bb0358dea20cd5694777d",
+        "request": {
+          "cpus": 6,
+          "generation_id": "face0000000000000000000000000066",
+          "memory_mib": 10240,
+          "name": "fc-base-e500bb9a7fe7-verify-0",
+          "request_id": "face00000000000000000000000000a4"
+        },
+        "root": {
+          "actor_uid": 1000,
+          "capacity_bytes": 85899345920,
+          "clone_source": {
+            "bytes": 85899345920,
+            "generation_id": "face0000000000000000000000000066",
+            "layout_id": "face000000000000000000000000005a",
+            "machine_id": "face0000000000000000000000000095",
+            "position": 0,
+            "snapshot_guid": "100012",
+            "snapshot_id": "face000000000000000000000000002e",
+            "volume_guid": "100023",
+            "volume_id": "face000000000000000000000000003a"
+          },
+          "created_at": "2026-11-10T04:26:11.280787104Z",
+          "generation_id": "face0000000000000000000000000075",
+          "guid": "100033",
+          "id": "face0000000000000000000000000050",
+          "machine_id": "face0000000000000000000000000069",
+          "origin_guid": "100012",
+          "stage": "ready",
+          "store_id": "face0000000000000000000000000060",
+          "template_id": "face0000000000000000000000000055",
+          "updated_at": "2026-11-10T04:26:11.513152325Z"
+        },
+        "second_attempt_id": "face0000000000000000000000000089",
+        "source": {
+          "actor_uid": 1000,
+          "created_at": "2026-11-10T04:26:09.919406346Z",
+          "id": "face0000000000000000000000000066",
+          "layout": {
+            "actor_uid": 1000,
+            "id": "face000000000000000000000000005a",
+            "machine_id": "face0000000000000000000000000095",
+            "published_at": "2026-11-10T04:05:01.635237223Z",
+            "request_id": "face000000000000000000000000003d",
+            "storage": {
+              "layout": 2,
+              "machine_id": "face0000000000000000000000000095",
+              "volumes": [
+                {
+                  "bytes": 85899345920,
+                  "guid": "100023",
+                  "id": "face000000000000000000000000003a",
+                  "role": "root",
+                  "store_id": "face0000000000000000000000000060"
+                },
+                {
+                  "bytes": 42949672960,
+                  "guid": "100004",
+                  "id": "face000000000000000000000000000d",
+                  "key": "database",
+                  "role": "data",
+                  "store_id": "face0000000000000000000000000060"
+                },
+                {
+                  "bytes": 42949672960,
+                  "guid": "100005",
+                  "id": "face0000000000000000000000000029",
+                  "key": "containers",
+                  "role": "data",
+                  "store_id": "face0000000000000000000000000060"
+                }
+              ]
+            }
+          },
+          "machine": {
+            "architecture": "amd64",
+            "created_at": "2026-11-10T04:05:00.914284077Z",
+            "guest_protocol": 1,
+            "guest_user": "dev",
+            "id": "face0000000000000000000000000095",
+            "kernel_release": "6.18.56-forge",
+            "mac": "02:fc:00:00:00:54",
+            "owner_uid": 1000,
+            "request_id": "face000000000000000000000000003d",
+            "runtime_version": "1.17.0",
+            "spec": {
+              "cpus": 6,
+              "disk_gib": 80,
+              "image_sha256": "d454485f907b4e60a84f173ca4fae772eb6d53ad6ef2d92d71a080ca252ebc59",
+              "kernel_sha256": "6dadc666358b2ec9a44f87510eeeaff31308c71f7131ca2b4a22eecaec025a98",
+              "memory_mib": 10240,
+              "name": "fc-base-e500bb9a7fe7",
+              "purpose": "base-builder",
+              "vmm_sha256": "46f0bc35ad067dddac2c786d27b3fe15744510b42f2841854d79645fe88506ff"
+            },
+            "state": "defined",
+            "vsock_cid": 84
+          },
+          "request_id": "face0000000000000000000000000066",
+          "seal_id": "face0000000000000000000000000030",
+          "snapshots": [
+            {
+              "guid": "100012",
+              "id": "face000000000000000000000000002e"
+            },
+            {
+              "guid": "100009",
+              "id": "face00000000000000000000000000a5"
+            },
+            {
+              "guid": "100037",
+              "id": "face0000000000000000000000000093"
+            }
+          ],
+          "stage": "ready",
+          "updated_at": "2026-11-10T04:26:10.520082425Z"
+        },
+        "source_filesystems": [
+          {
+            "block_size": 4096,
+            "bytes": 85899345920,
+            "superblock_sha256": "e043e70d1545d14810fd8663be895ef3d640cc7bf375130f61accab343d2508e",
+            "uuid": "face0000000000000000000000000045"
+          },
+          {
+            "block_size": 4096,
+            "bytes": 42949672960,
+            "superblock_sha256": "89cf5713f18465800c13f2dbc6508e809febe218f25ffa237ab04f929dc723e5",
+            "uuid": "face000000000000000000000000007e"
+          },
+          {
+            "block_size": 4096,
+            "bytes": 42949672960,
+            "superblock_sha256": "907d1fb16d958419f608035b6311bfd5e9b3075525d908cc0ff29d84b676e6f0",
+            "uuid": "face0000000000000000000000000048"
+          }
+        ],
+        "stage": "ready",
+        "storage_check": {
+          "binding": {
+            "attempt_id": "face0000000000000000000000000089",
+            "guest_boot_id": "00000000-0000-0000-0000-00000000000c",
+            "host_boot_id": "00000000-0000-0000-0000-000000000008",
+            "invocation_id": "face0000000000000000000000000062",
+            "machine_id": "face0000000000000000000000000069",
+            "name": "fc-base-e500bb9a7fe7-verify-0",
+            "recipe_sha256": "da83ddc477a7104873be1fd1fd9da1a6648dcb29ee4baf7d2e9ef169ffecffc8",
+            "root_guid": "100033",
+            "root_id": "face0000000000000000000000000050"
+          },
+          "devices": [
+            {
+              "bytes": 85899345920,
+              "path": "/dev/vda",
+              "serial": "100026"
+            },
+            {
+              "bytes": 42949672960,
+              "path": "/dev/vdb",
+              "serial": "100027"
+            },
+            {
+              "bytes": 42949672960,
+              "path": "/dev/vdc",
+              "serial": "100028"
+            }
+          ],
+          "mounts": [
+            "/",
+            "/var/lib/docker",
+            "/var/lib/postgresql"
+          ],
+          "schema": 2,
+          "storage_sha256": "840c68935fc0313854034d003ae610951678c968ab187951eed8a93afdc1ab5f"
+        },
+        "updated_at": "2026-11-10T04:26:22.730718626Z",
+        "volume_ids": [
+          "face0000000000000000000000000050",
+          "face0000000000000000000000000023",
+          "face000000000000000000000000001b"
+        ]
+      },
+      {
+        "actor_uid": 1000,
+        "created_at": "2026-11-02T17:17:37.449717974Z",
+        "filesystem": {
+          "block_size": 4096,
+          "bytes": 85899345920,
+          "superblock_sha256": "650d3b24dbdf2daafd63062d51b7f9740a3e55e874ea827903f715a64bbd178e",
+          "uuid": "face000000000000000000000000006d"
+        },
+        "first_attempt_id": "face000000000000000000000000001e",
+        "id": "face000000000000000000000000008b",
+        "identity": {
+          "binding": {
+            "machine_id": "face000000000000000000000000003f",
+            "name": "seed-smoke-c8f4d14a92a1",
+            "root_guid": "100021",
+            "root_id": "face0000000000000000000000000094"
+          },
+          "guest_machine_id": "face0000000000000000000000000007",
+          "public_keys": {
+            "ecdsa": "0000000000000000000000000000000000000000000000000000000000000007",
+            "ed25519": "000000000000000000000000000000000000000000000000000000000000000b",
+            "rsa": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        },
+        "layout": {
+          "actor_uid": 1000,
+          "id": "face000000000000000000000000001c",
+          "machine_id": "face000000000000000000000000003f",
+          "published_at": "2026-11-02T17:17:37.792347078Z",
+          "request_id": "face000000000000000000000000008b",
+          "storage": {
+            "layout": 2,
+            "machine_id": "face000000000000000000000000003f",
+            "volumes": [
+              {
+                "bytes": 85899345920,
+                "guid": "100021",
+                "id": "face0000000000000000000000000094",
+                "role": "root",
+                "store_id": "face0000000000000000000000000060"
+              }
+            ]
+          }
+        },
+        "layout_id": "face000000000000000000000000001c",
+        "machine": {
+          "architecture": "amd64",
+          "created_at": "2026-11-02T17:17:37.450484438Z",
+          "guest_protocol": 1,
+          "guest_user": "dev",
+          "id": "face000000000000000000000000003f",
+          "kernel_release": "6.18.56-forge",
+          "mac": "02:fc:00:00:00:40",
+          "owner_uid": 1000,
+          "request_id": "face000000000000000000000000008b",
+          "runtime_version": "1.17.0",
+          "spec": {
+            "cpus": 6,
+            "disk_gib": 80,
+            "guest_identity": 1,
+            "image_sha256": "6314f595a0f38f99109104c1195f152f0037e65c4c23487f97b5d8a1cfdfb220",
+            "kernel_sha256": "6dadc666358b2ec9a44f87510eeeaff31308c71f7131ca2b4a22eecaec025a98",
+            "memory_mib": 10240,
+            "name": "seed-smoke-c8f4d14a92a1",
+            "purpose": "generation-clone",
+            "vmm_sha256": "46f0bc35ad067dddac2c786d27b3fe15744510b42f2841854d79645fe88506ff"
+          },
+          "state": "defined",
+          "vsock_cid": 64
+        },
+        "preparation": {
+          "binding": {
+            "attempt_id": "face000000000000000000000000001e",
+            "guest_boot_id": "00000000-0000-0000-0000-000000000004",
+            "host_boot_id": "00000000-0000-0000-0000-000000000005",
+            "invocation_id": "face0000000000000000000000000024",
+            "machine_id": "face000000000000000000000000003f",
+            "name": "seed-smoke-c8f4d14a92a1",
+            "recipe_sha256": "e6fa090920d146fd6ee1cb91f89f54e4476116fe8d0bb0358dea20cd5694777d",
+            "root_guid": "100021",
+            "root_id": "face0000000000000000000000000094"
+          },
+          "old_machine_id": "face000000000000000000000000007d",
+          "old_public_keys": {
+            "ecdsa": "0000000000000000000000000000000000000000000000000000000000000005",
+            "ed25519": "000000000000000000000000000000000000000000000000000000000000000a",
+            "rsa": "0000000000000000000000000000000000000000000000000000000000000003"
+          },
+          "restore_id": "face000000000000000000000000008b",
+          "source": {
+            "architecture": "amd64",
+            "cpus": 6,
+            "guest_protocol": 1,
+            "guest_user": "dev",
+            "kernel_release": "6.18.56-forge",
+            "memory_mib": 10240,
+            "name": "seed-refresh-c8f4d14a92a1",
+            "source_id": "face000000000000000000000000009b"
+          },
+          "source_root": {
+            "bytes": 85899345920,
+            "id": "face0000000000000000000000000032",
+            "role": "root",
+            "source_guid": "100002"
+          }
+        },
+        "recipe_sha256": "e6fa090920d146fd6ee1cb91f89f54e4476116fe8d0bb0358dea20cd5694777d",
+        "request": {
+          "cpus": 6,
+          "generation_id": "face0000000000000000000000000058",
+          "memory_mib": 10240,
+          "name": "seed-smoke-c8f4d14a92a1",
+          "request_id": "face000000000000000000000000008f"
+        },
+        "root": {
+          "actor_uid": 1000,
+          "capacity_bytes": 85899345920,
+          "clone_source": {
+            "bytes": 85899345920,
+            "generation_id": "face0000000000000000000000000058",
+            "layout_id": "face0000000000000000000000000006",
+            "machine_id": "face000000000000000000000000009b",
+            "position": 0,
+            "snapshot_guid": "100011",
+            "snapshot_id": "face0000000000000000000000000013",
+            "volume_guid": "100002",
+            "volume_id": "face0000000000000000000000000032"
+          },
+          "created_at": "2026-11-02T17:17:37.490653861Z",
+          "guid": "100021",
+          "id": "face0000000000000000000000000094",
+          "machine_id": "face000000000000000000000000003f",
+          "origin_guid": "100011",
+          "stage": "ready",
+          "store_id": "face0000000000000000000000000060",
+          "template_id": "face0000000000000000000000000040",
+          "updated_at": "2026-11-02T17:17:37.707718109Z"
+        },
+        "second_attempt_id": "face0000000000000000000000000047",
+        "source": {
+          "actor_uid": 1000,
+          "created_at": "2026-11-02T17:17:37.101597826Z",
+          "id": "face0000000000000000000000000058",
+          "layout": {
+            "actor_uid": 1000,
+            "id": "face0000000000000000000000000006",
+            "machine_id": "face000000000000000000000000009b",
+            "published_at": "2026-11-02T17:08:26.137127973Z",
+            "request_id": "face0000000000000000000000000077",
+            "storage": {
+              "layout": 2,
+              "machine_id": "face000000000000000000000000009b",
+              "volumes": [
+                {
+                  "bytes": 85899345920,
+                  "guid": "100002",
+                  "id": "face0000000000000000000000000032",
+                  "role": "root",
+                  "store_id": "face0000000000000000000000000060"
+                }
+              ]
+            }
+          },
+          "machine": {
+            "architecture": "amd64",
+            "created_at": "2026-11-02T17:08:25.448738067Z",
+            "guest_protocol": 1,
+            "guest_user": "dev",
+            "id": "face000000000000000000000000009b",
+            "kernel_release": "6.18.56-forge",
+            "mac": "02:fc:00:00:00:3f",
+            "owner_uid": 1000,
+            "request_id": "face0000000000000000000000000077",
+            "runtime_version": "1.17.0",
+            "spec": {
+              "cpus": 6,
+              "disk_gib": 80,
+              "guest_identity": 1,
+              "image_sha256": "6314f595a0f38f99109104c1195f152f0037e65c4c23487f97b5d8a1cfdfb220",
+              "kernel_sha256": "6dadc666358b2ec9a44f87510eeeaff31308c71f7131ca2b4a22eecaec025a98",
+              "memory_mib": 10240,
+              "name": "seed-refresh-c8f4d14a92a1",
+              "purpose": "generation-clone",
+              "vmm_sha256": "46f0bc35ad067dddac2c786d27b3fe15744510b42f2841854d79645fe88506ff"
+            },
+            "state": "defined",
+            "vsock_cid": 63
+          },
+          "request_id": "face000000000000000000000000008c",
+          "snapshots": [
+            {
+              "guid": "100011",
+              "id": "face0000000000000000000000000013"
+            }
+          ],
+          "stage": "ready",
+          "updated_at": "2026-11-02T17:17:37.426884299Z"
+        },
+        "stage": "ready",
+        "storage_check": {
+          "binding": {
+            "attempt_id": "face0000000000000000000000000047",
+            "guest_boot_id": "00000000-0000-0000-0000-00000000000a",
+            "host_boot_id": "00000000-0000-0000-0000-000000000005",
+            "invocation_id": "face000000000000000000000000005f",
+            "machine_id": "face000000000000000000000000003f",
+            "name": "seed-smoke-c8f4d14a92a1",
+            "recipe_sha256": "da83ddc477a7104873be1fd1fd9da1a6648dcb29ee4baf7d2e9ef169ffecffc8",
+            "root_guid": "100021",
+            "root_id": "face0000000000000000000000000094"
+          },
+          "devices": [
+            {
+              "bytes": 85899345920,
+              "path": "/dev/vda",
+              "serial": "100025"
+            }
+          ],
+          "mounts": [
+            "/"
+          ],
+          "schema": 2,
+          "storage_sha256": "997c7ca2b40b4c698ca05219bab22cfba6394ba058f788ae458181012cef899c"
+        },
+        "updated_at": "2026-11-02T17:17:46.345103159Z",
+        "volume_ids": [
+          "face0000000000000000000000000094"
+        ]
+      },
+      {
+        "actor_uid": 1000,
+        "created_at": "2026-11-02T16:57:47.152760267Z",
+        "error_code": "generation-clone-incomplete",
+        "filesystem": {
+          "block_size": 4096,
+          "bytes": 85899345920,
+          "superblock_sha256": "759856e40bdc219ac5f9ef963835128642ae8dfb2831d3f74a8aa91149a16d0b",
+          "uuid": "face000000000000000000000000006d"
+        },
+        "first_attempt_id": "face000000000000000000000000000f",
+        "id": "face0000000000000000000000000073",
+        "layout": {
+          "actor_uid": 1000,
+          "id": "face0000000000000000000000000009",
+          "machine_id": "face0000000000000000000000000042",
+          "published_at": "2026-11-02T16:57:47.494154387Z",
+          "request_id": "face0000000000000000000000000073",
+          "storage": {
+            "layout": 2,
+            "machine_id": "face0000000000000000000000000042",
+            "volumes": [
+              {
+                "bytes": 85899345920,
+                "guid": "100015",
+                "id": "face0000000000000000000000000079",
+                "role": "root",
+                "store_id": "face0000000000000000000000000060"
+              }
+            ]
+          }
+        },
+        "layout_id": "face0000000000000000000000000009",
+        "machine": {
+          "architecture": "amd64",
+          "created_at": "2026-11-02T16:57:47.154316077Z",
+          "guest_protocol": 1,
+          "guest_user": "dev",
+          "id": "face0000000000000000000000000042",
+          "kernel_release": "6.18.56-forge",
+          "mac": "02:fc:00:00:00:3e",
+          "owner_uid": 1000,
+          "request_id": "face0000000000000000000000000073",
+          "runtime_version": "1.17.0",
+          "spec": {
+            "cpus": 6,
+            "disk_gib": 80,
+            "guest_identity": 1,
+            "image_sha256": "6314f595a0f38f99109104c1195f152f0037e65c4c23487f97b5d8a1cfdfb220",
+            "kernel_sha256": "6dadc666358b2ec9a44f87510eeeaff31308c71f7131ca2b4a22eecaec025a98",
+            "memory_mib": 10240,
+            "name": "seed-smoke-a9e436fe0bae",
+            "purpose": "generation-clone",
+            "vmm_sha256": "46f0bc35ad067dddac2c786d27b3fe15744510b42f2841854d79645fe88506ff"
+          },
+          "state": "defined",
+          "vsock_cid": 62
+        },
+        "recipe_sha256": "e6fa090920d146fd6ee1cb91f89f54e4476116fe8d0bb0358dea20cd5694777d",
+        "request": {
+          "cpus": 6,
+          "generation_id": "face000000000000000000000000009d",
+          "memory_mib": 10240,
+          "name": "seed-smoke-a9e436fe0bae",
+          "request_id": "face000000000000000000000000009f"
+        },
+        "root": {
+          "actor_uid": 1000,
+          "capacity_bytes": 85899345920,
+          "clone_source": {
+            "bytes": 85899345920,
+            "generation_id": "face000000000000000000000000009d",
+            "layout_id": "face000000000000000000000000004f",
+            "machine_id": "face000000000000000000000000007c",
+            "position": 0,
+            "snapshot_guid": "100010",
+            "snapshot_id": "face0000000000000000000000000065",
+            "volume_guid": "100038",
+            "volume_id": "face000000000000000000000000006f"
+          },
+          "created_at": "2026-11-02T16:57:47.192474113Z",
+          "guid": "100015",
+          "id": "face0000000000000000000000000079",
+          "machine_id": "face0000000000000000000000000042",
+          "origin_guid": "100010",
+          "stage": "ready",
+          "store_id": "face0000000000000000000000000060",
+          "template_id": "face0000000000000000000000000040",
+          "updated_at": "2026-11-02T16:57:47.414433201Z"
+        },
+        "source": {
+          "actor_uid": 1000,
+          "created_at": "2026-11-02T16:57:46.918606766Z",
+          "id": "face000000000000000000000000009d",
+          "layout": {
+            "actor_uid": 1000,
+            "id": "face000000000000000000000000004f",
+            "machine_id": "face000000000000000000000000007c",
+            "published_at": "2026-11-02T16:15:33.26388776Z",
+            "request_id": "face000000000000000000000000003e",
+            "storage": {
+              "layout": 2,
+              "machine_id": "face000000000000000000000000007c",
+              "volumes": [
+                {
+                  "bytes": 85899345920,
+                  "guid": "100038",
+                  "id": "face000000000000000000000000006f",
+                  "role": "root",
+                  "store_id": "face0000000000000000000000000060"
+                }
+              ]
+            }
+          },
+          "machine": {
+            "architecture": "amd64",
+            "created_at": "2026-11-02T16:07:38.74797206Z",
+            "guest_protocol": 1,
+            "guest_user": "dev",
+            "id": "face000000000000000000000000007c",
+            "kernel_release": "6.18.56-forge",
+            "mac": "02:fc:00:00:00:3d",
+            "owner_uid": 1000,
+            "request_id": "face000000000000000000000000003e",
+            "runtime_version": "1.17.0",
+            "spec": {
+              "cpus": 6,
+              "disk_gib": 80,
+              "guest_identity": 1,
+              "image_sha256": "6314f595a0f38f99109104c1195f152f0037e65c4c23487f97b5d8a1cfdfb220",
+              "kernel_sha256": "6dadc666358b2ec9a44f87510eeeaff31308c71f7131ca2b4a22eecaec025a98",
+              "memory_mib": 10240,
+              "name": "seed-refresh-a9e436fe0bae",
+              "purpose": "generation-clone",
+              "vmm_sha256": "46f0bc35ad067dddac2c786d27b3fe15744510b42f2841854d79645fe88506ff"
+            },
+            "state": "defined",
+            "vsock_cid": 61
+          },
+          "request_id": "face000000000000000000000000005c",
+          "snapshots": [
+            {
+              "guid": "100010",
+              "id": "face0000000000000000000000000065"
+            }
+          ],
+          "stage": "ready",
+          "updated_at": "2026-11-02T16:57:47.130608753Z"
+        },
+        "stage": "identity-preparing",
+        "updated_at": "2026-11-02T16:57:50.444063149Z",
+        "volume_ids": [
+          "face0000000000000000000000000079"
+        ]
+      }
+    ],
+    "headers": {
+      "Content-Type": "application/json",
+      "Transfer-Encoding": "chunked",
+      "X-Sw-Runtime-Protocol": "1"
+    },
+    "status": 200
+  }
+}

@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Somewhere</title>
+  <style>
+    :root {
+      --bg: #f6f5f2;
+      --surface: #ffffff;
+      --ink: #111214;
+      --muted: #5e636e;
+      --line: #d4d1c9;
+      --accent: #2e6f56;
+      --warn: #b46914;
+      --danger: #a52828;
+      --mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-top: 3px solid var(--ink);
+      border-bottom: 1px solid var(--ink);
+      padding: 12px 0;
+      margin-bottom: 20px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+    .logomark { width: 28px; height: 20px; }
+    .meta { color: var(--muted); font-size: 12px; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+      gap: 16px;
+    }
+    section {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      padding: 14px;
+    }
+    h2 {
+      margin: 0 0 10px 0;
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      border-bottom: 1px solid var(--line);
+      padding-bottom: 6px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    th, td {
+      text-align: left;
+      padding: 6px 4px;
+      border-bottom: 1px solid var(--line);
+      vertical-align: top;
+    }
+    th { color: var(--muted); font-weight: 600; text-transform: uppercase; font-size: 11px; }
+    .badge {
+      display: inline-block;
+      padding: 1px 6px;
+      border: 1px solid var(--ink);
+      font-size: 11px;
+      text-transform: uppercase;
+    }
+    .badge.ok { border-color: var(--accent); color: var(--accent); }
+    .badge.warn { border-color: var(--warn); color: var(--warn); }
+    .badge.halt { border-color: var(--danger); color: var(--danger); }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+    input, button {
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 5px 9px;
+      border: 1px solid var(--ink);
+      background: var(--surface);
+      color: var(--ink);
+    }
+    button { cursor: pointer; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+    button.primary { background: var(--ink); color: var(--surface); }
+    button.ok { border-color: var(--accent); color: var(--accent); }
+    button.warn { border-color: var(--warn); color: var(--warn); }
+    button.danger { border-color: var(--danger); color: var(--danger); }
+    .empty { color: var(--muted); font-style: italic; padding: 8px 0; }
+    #status-bar { margin-top: 16px; color: var(--muted); font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg class="logomark" viewBox="0 0 28 20" aria-hidden="true">
+        <path d="M8 2 H2 V18 H8" fill="none" stroke="currentColor" stroke-width="2" />
+        <circle cx="13" cy="10" r="1.5" fill="currentColor" />
+        <circle cx="18" cy="10" r="1.5" fill="currentColor" />
+        <circle cx="23" cy="10" r="1.5" fill="currentColor" />
+      </svg>
+      <span>Somewhere // Fleet Convergence Timetable</span>
+    </div>
+    <div class="meta" id="daemon-meta">connecting…</div>
+  </header>
+
+  <section style="margin-bottom: 16px;">
+    <h2>
+      <span>Fleet Convergence Dispatch</span>
+      <span class="meta">Waves: Canary → Gateways → Hosts/Bundles → Sandboxes → Clients</span>
+    </h2>
+    <div class="controls">
+      <input id="converge-version" placeholder="target_version (e.g. v0.44.0)" />
+      <button class="primary" id="btn-converge">Converge Fleet</button>
+      <button id="btn-refresh">Refresh Snapshot</button>
+    </div>
+    <div id="converge-status" class="meta"></div>
+  </section>
+
+  <div class="grid">
+    <section>
+      <h2><span>Fleet Convergence Tree</span><span id="peer-count">0</span></h2>
+      <div id="fleet-tree"></div>
+    </section>
+
+    <section>
+      <h2><span>Cross-Device Decisions</span><span id="decision-count">0</span></h2>
+      <div id="decisions-list"></div>
+    </section>
+
+    <section>
+      <h2><span>Quarantines &amp; Snoozes</span><span id="quarantine-count">0</span></h2>
+      <div class="controls">
+        <input id="quarantine-version" placeholder="version" />
+        <input id="quarantine-reason" placeholder="reason" />
+        <button class="danger" id="btn-quarantine">Quarantine</button>
+      </div>
+      <div id="quarantine-list"></div>
+    </section>
+  </div>
+
+  <div id="status-bar">idle</div>
+
+  <script>
+    (function () {
+      const hashToken = new URLSearchParams(window.location.hash.slice(1)).get("token");
+      if (hashToken) sessionStorage.setItem("sw_ui_token", hashToken);
+      const token = () => sessionStorage.getItem("sw_ui_token") || "";
+      const setStatus = (msg) => { document.getElementById("status-bar").textContent = msg; };
+
+      async function api(path, opts) {
+        const headers = Object.assign({ "Content-Type": "application/json" }, (opts && opts.headers) || {});
+        if (token()) headers["X-Sw-UI-Token"] = token();
+        const res = await fetch(path, Object.assign({}, opts, { headers }));
+        const text = await res.text();
+        let data = {};
+        try { data = JSON.parse(text); } catch (_) { data = { raw: text }; }
+        if (!res.ok) throw new Error((data.error && data.error.message) || res.statusText);
+        return data;
+      }
+
+      function el(tag, cls, text) {
+        const node = document.createElement(tag);
+        if (cls) node.className = cls;
+        if (text !== undefined) node.textContent = text;
+        return node;
+      }
+
+      function renderTree(peers) {
+        const box = document.getElementById("fleet-tree");
+        box.textContent = "";
+        document.getElementById("peer-count").textContent = String(peers.length);
+        if (!peers.length) {
+          box.appendChild(el("div", "empty", "No enrolled peers in snapshot."));
+          return;
+        }
+        const tbl = document.createElement("table");
+        const head = tbl.createTHead().insertRow();
+        ["Daemon", "Role", "Release", "State"].forEach((h) => head.appendChild(el("th", "", h)));
+        const body = tbl.createTBody();
+        peers.forEach((p) => {
+          const row = body.insertRow();
+          row.insertCell().textContent = p.display_name || p.daemon || "-";
+          row.insertCell().textContent = p.node_role || "workstation";
+          row.insertCell().textContent = (p.release && p.release.version) || p.build || "-";
+          const st = (p.update_status && p.update_status.state) || (p.quarantined ? "quarantined" : "ready");
+          const cell = row.insertCell();
+          cell.appendChild(el("span", "badge " + (st === "quarantined" ? "halt" : "ok"), st));
+        });
+        box.appendChild(tbl);
+      }
+
+      function renderDecisions(decisions) {
+        const box = document.getElementById("decisions-list");
+        box.textContent = "";
+        document.getElementById("decision-count").textContent = String(decisions.length);
+        if (!decisions.length) {
+          box.appendChild(el("div", "empty", "No pending cross-device decisions."));
+          return;
+        }
+        decisions.forEach((d) => {
+          const op = d.operation || d.id || "";
+          const wrap = el("div", "");
+          wrap.style.borderBottom = "1px solid var(--line)";
+          wrap.style.padding = "8px 0";
+          wrap.appendChild(el("div", "", op + " · " + (d.capability || "ask")));
+          if (d.summary || d.prompt) wrap.appendChild(el("div", "meta", d.summary || d.prompt));
+          const bar = el("div", "controls");
+          bar.style.marginTop = "6px";
+          [
+            ["Approve", "once", "ok"],
+            ["Always", "always", "ok"],
+            ["Deny", "reject", "danger"],
+            ["Snooze 1h", "snooze", "warn"]
+          ].forEach(([label, action, cls]) => {
+            const btn = el("button", cls, label);
+            btn.onclick = async () => {
+              try {
+                await api("/ui/api/decisions/" + encodeURIComponent(op) + "/answer", {
+                  method: "POST",
+                  body: JSON.stringify(action === "snooze" ? { action: "snooze", duration_seconds: 3600 } : { reply: action })
+                });
+                setStatus(label + " sent for " + op);
+                await refresh();
+              } catch (err) { setStatus("error: " + err.message); }
+            };
+            bar.appendChild(btn);
+          });
+          wrap.appendChild(bar);
+          box.appendChild(wrap);
+        });
+      }
+
+      function renderQuarantines(updatesRows) {
+        const box = document.getElementById("quarantine-list");
+        box.textContent = "";
+        const items = updatesRows.filter((r) => r.kind === "quarantine" || r.kind === "snooze");
+        document.getElementById("quarantine-count").textContent = String(items.length);
+        if (!items.length) {
+          box.appendChild(el("div", "empty", "No quarantined releases or snoozed decisions."));
+          return;
+        }
+        const tbl = document.createElement("table");
+        const head = tbl.createTHead().insertRow();
+        ["Key", "Status", "Reason"].forEach((h) => head.appendChild(el("th", "", h)));
+        const body = tbl.createTBody();
+        items.forEach((r) => {
+          const row = body.insertRow();
+          row.insertCell().textContent = r.key || "-";
+          const st = r.kind === "quarantine" ? (r.quarantined ? "quarantined" : "cleared") : ("until " + (r.until || ""));
+          row.insertCell().appendChild(el("span", "badge " + (r.quarantined ? "halt" : "warn"), st));
+          row.insertCell().textContent = r.reason || "-";
+        });
+        box.appendChild(tbl);
+      }
+
+      async function refresh() {
+        try {
+          const snap = await api("/ui/api/snapshot");
+          const d = snap.daemon || {};
+          document.getElementById("daemon-meta").textContent = (d.id || "daemon") + " · epoch " + (d.epoch || "-");
+          renderTree(snap.peers || []);
+          renderDecisions(snap.decisions || []);
+          renderQuarantines(snap.updates || []);
+          setStatus("snapshot synced");
+        } catch (err) {
+          setStatus("snapshot error: " + err.message);
+        }
+      }
+
+      document.getElementById("btn-refresh").onclick = refresh;
+      document.getElementById("btn-converge").onclick = async () => {
+        const version = document.getElementById("converge-version").value.trim();
+        if (!version) return setStatus("enter target_version first");
+        try {
+          const res = await api("/ui/api/converge", { method: "POST", body: JSON.stringify({ target_version: version }) });
+          document.getElementById("converge-status").textContent = "Dispatched: " + (res.id || "ok");
+          await refresh();
+        } catch (err) { setStatus("converge error: " + err.message); }
+      };
+      document.getElementById("btn-quarantine").onclick = async () => {
+        const version = document.getElementById("quarantine-version").value.trim();
+        const reason = document.getElementById("quarantine-reason").value.trim();
+        if (!version || !reason) return setStatus("enter version and reason");
+        try {
+          await api("/ui/api/quarantine", { method: "POST", body: JSON.stringify({ version, reason }) });
+          await refresh();
+        } catch (err) { setStatus("quarantine error: " + err.message); }
+      };
+
+      refresh();
+    })();
+  </script>
+</body>
+</html>

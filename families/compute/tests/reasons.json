@@ -1,0 +1,34 @@
+{
+  "SW_PLACEMENT_ALLOWANCE": {
+    "class": "unregistered",
+    "hint": "Plan again with placement.plan.v1 within the delegation's compute_allowance, or ask the person for a grant with sw agent grant."
+  },
+  "SW_PLACEMENT_EXPIRED": {
+    "class": "unregistered",
+    "hint": "Plan again with placement.plan.v1, then apply the plan its result names with placement.apply.v1."
+  },
+  "SW_PLACEMENT_INSTANCE": {
+    "class": "unregistered",
+    "hint": "Read the providers View for the instances configured here, then plan again with placement.plan.v1."
+  },
+  "SW_PLACEMENT_OWNER": {
+    "class": "unregistered",
+    "hint": "Apply the plan at the daemon the providers View names as the instance's owner."
+  },
+  "SW_PLACEMENT_REJECTED": {
+    "class": "unregistered",
+    "hint": "Read the providers View for the instance's capacity now, then plan again with placement.plan.v1."
+  },
+  "SW_PLACEMENT_STALE": {
+    "class": "unregistered",
+    "hint": "Plan again with placement.plan.v1: the instance changed since the plan read it."
+  },
+  "SW_REQUEST_ADVISE": {
+    "class": "unregistered",
+    "hint": "Read sw://views/registry?capability=compute.advise.v1 for the arguments it takes and an example."
+  },
+  "SW_REQUEST_PLACEMENT": {
+    "class": "unregistered",
+    "hint": "Read sw://views/registry?capability=placement.plan.v1 for the requirements a plan takes and an example."
+  }
+}

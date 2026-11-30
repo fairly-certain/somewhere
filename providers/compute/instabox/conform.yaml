@@ -1,0 +1,11 @@
+# Conformance configuration for the InstaBox TypeScript compute provider.
+# Set INSTABOX_API_KEY in the environment; forge passes it to forge-broker
+# so the provider process never holds the raw API key.
+# A Free workspace holds one machine in any state and allows 3 starts a minute:
+# delete any existing machine first. Free creates only from agent-browser (the
+# default, used here), android or omarchy; ci boxes come from GitHub Actions only.
+configuration:
+  max_machines: 1
+
+credentials:
+  instabox-api: INSTABOX_API_KEY

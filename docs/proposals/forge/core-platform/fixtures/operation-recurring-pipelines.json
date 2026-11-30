@@ -1,0 +1,110 @@
+{
+  "operation": {
+    "contract_version": 9,
+    "id": "op_01JBQ7WHYDY11989AG7GEESP83",
+    "authority": { "daemon": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9", "epoch": 3 },
+    "intent": { "parent": null, "principal": "example@mac", "key": "mac-app-7f3e2c1a-observe-gitlab-pipelines" },
+    "capability": "gitlab.pipelines.observe.v1",
+    "effect": "repeatable_read",
+    "arguments": { "account": "gitlab/example", "scope": "pipelines_by_me", "projects": ["vsware/mis", "vsware/frontend"] },
+    "pinned": { "registry": 27, "configuration": 9, "daemon_epoch": 3, "contract": 9, "schema_in": "sha256:cde31b7561c0306b22554b1448efe42711d9d1828ce0995bab0cdb79fbe3a75f", "schema_out": "sha256:f443c1ce3dd7f67872bf79c7d3795164bd15c835665f7f86963fac59126700ff", "policy": "sha256:5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f" },
+    "state": "waiting",
+    "waiting": {
+      "on": "time",
+      "policy": "any",
+      "subjects": [
+        { "subject": "time:2026-11-03T16:13:44Z", "satisfied": false, "purpose": "next scheduled read" },
+        { "subject": "gitlab:account/example:pipelines:trigger", "satisfied": false, "purpose": "webhook trigger; schedules an early read" }
+      ],
+      "until": "2026-11-03T16:13:44Z"
+    },
+    "schedule": {
+      "interval_seconds": 60,
+      "jitter_seconds": 10,
+      "budget": "source:gitlab/example",
+      "budget_state": { "capacity": 120, "refill_per_hour": 600, "tokens": 74, "shared_by": 2 },
+      "next_at": "2026-11-03T16:13:44Z",
+      "delayed_seconds": 0
+    },
+    "retention": "latest_only",
+    "cancel_requested": false,
+    "restarts": 0,
+    "restart_limit": 5,
+    "children": [],
+    "leases": [],
+    "decisions": ["dec_01JBQYKXWW2A8T2S7CER1KYPKC"],
+    "result": {
+      "data": {
+        "pipelines": [
+          { "project": "vsware/mis", "pipeline": 418223, "ref": "INT-9313", "status": "success", "finished_at": "2026-11-03T16:12:31Z" },
+          { "project": "vsware/frontend", "pipeline": 418240, "ref": "INT-9313", "status": "running", "finished_at": null }
+        ]
+      },
+      "summary": "2 pipelines: 1 succeeded, 1 running.",
+      "observed_at": "2026-11-03T16:12:40Z",
+      "received_at": "2026-11-03T16:12:41Z",
+      "content": "sha256:cddad3f8ad1364565bbf42b62a597b37b27574c3064d63a3a8ed6bc096a0114d",
+      "coverage": [{ "source": "gitlab/example", "status": "checked", "freshness": "current", "complete": true }],
+      "events": ["gitlab:vsware/mis:pipeline:418223:finished"]
+    },
+    "retained": {
+      "runs": 498,
+      "changes": 31,
+      "previous": {
+        "data": {
+          "pipelines": [
+            { "project": "vsware/mis", "pipeline": 418223, "ref": "INT-9313", "status": "running", "finished_at": null }
+          ]
+        },
+        "summary": "1 pipeline running.",
+        "observed_at": "2026-11-03T16:11:36Z",
+        "content": "sha256:73fc0bcde5b9a9300ee43b8eadd82193a58c5a243a6dbc1e0847c2582ac0a2a9"
+      }
+    },
+    "accepted_at": "2026-11-03T07:55:02Z",
+    "cursor": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9:3:4436"
+  },
+  "notifications": {
+    "contract_version": 9,
+    "view": "notifications",
+    "fold": "sha256:32b9e8a6ddfabc346a13dedffb0a2d0825a25701dbe8721b4f3f23bc5d836c4f",
+    "scope": { "principal": "example@mac" },
+    "cursor": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9:3:4437",
+    "budget": { "rows": 50, "bytes": 16384 },
+    "rules": [
+      {
+        "id": "pipeline-finished",
+        "source": "op_01JBQ7WHYDY11989AG7GEESP83",
+        "key": "gitlab:{project}:pipeline:{pipeline}",
+        "rows": "/data/pipelines",
+        "alert_when": "previous != nil and previous.status in [created, pending, running] and current.status in [success, failed, canceled]"
+      }
+    ],
+    "rows": [
+      {
+        "rule": "pipeline-finished",
+        "subject": "gitlab:vsware/mis:pipeline:418223",
+        "previous": { "status": "running", "observed_at": "2026-11-03T16:11:36Z" },
+        "current": { "status": "success", "observed_at": "2026-11-03T16:12:40Z" },
+        "changes": 3,
+        "alert": true,
+        "alerted_at": "2026-11-03T16:12:41Z",
+        "message": "vsware/mis pipeline 418223 on INT-9313 passed.",
+        "refetch": { "view": "operation", "arguments": { "operation": "op_01JBQ7WHYDY11989AG7GEESP83" } }
+      },
+      {
+        "rule": "pipeline-finished",
+        "subject": "gitlab:vsware/frontend:pipeline:418240",
+        "previous": null,
+        "current": { "status": "running", "observed_at": "2026-11-03T16:12:40Z" },
+        "changes": 0,
+        "alert": false,
+        "reason": "first fold"
+      }
+    ],
+    "coverage": [{ "source": "op_01JBQ7WHYDY11989AG7GEESP83", "status": "checked", "freshness": "current", "complete": true }],
+    "omissions": { "rows": 0, "continuation": null },
+    "contradictions": []
+  },
+  "_note": "One recurring repeatable-read Operation per source query, owned by the Mac's daemon; the Mac app, the CLI and an agent subscribe to its View and add no source requests. Between reads it waits on two subjects through the wake index: the next scheduled instant and a trigger. A verified webhook appends the trigger subject, which only schedules an early read; the read decides what changed, so a forged webhook costs one token and finds no change, and a lost one delays the alert to the next instant. Every read is charged to the one bucket keyed source:gitlab/example, shared by every recurring Operation on that account; when it runs dry, delayed_seconds and the result's freshness say so. Retention latest_only keeps the newest result, the previous distinct result and the change count; an identical read increments runs only. A result that differs appends an admitted event entry per subject in events, which wakes op_01JBQA1B2C3D4E5F6G7H8J9K0M waiting on 418223. The notifications View is the keyed-latest fold over these results plus the rule's predicate over (previous, current): 418223 alerts once and keeps only its latest alert; 418240 is new to the fold, previous is nil, so it never alerts. A daemon restart rebuilds the fold from the log with the same previous values, so it does not alert again."
+}

@@ -1,0 +1,8 @@
+[workspace]
+name = "minimal-node"
+toolchains = ["node@22", "pnpm@9"]
+setup = "pnpm install --frozen-lockfile"
+
+[services.web]
+run = "pnpm dev"
+port = 5173

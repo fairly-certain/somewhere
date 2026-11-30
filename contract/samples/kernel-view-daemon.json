@@ -1,0 +1,64 @@
+{
+  "arguments": {
+    "daemon": "dmn_00000000000000000000000001"
+  },
+  "budget": {
+    "bytes": 16384
+  },
+  "contract_version": 9,
+  "contradictions": [],
+  "coverage": [
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "dmn_00000000000000000000000001",
+      "status": "checked"
+    }
+  ],
+  "cursor": "dmn_00000000000000000000000001:1:34",
+  "fold": "sha256:88a7ce35d6960cd5a4913b2d833618ac92d0d954b68de2acc4bd41cb63d61936",
+  "omissions": {
+    "rows": 0
+  },
+  "rows": [
+    {
+      "changes": 0,
+      "current": {
+        "api": {
+          "max": 9,
+          "min": 9
+        },
+        "build": "forge test",
+        "daemon": "dmn_00000000000000000000000001",
+        "epoch": 1,
+        "protocol": {
+          "atif": "2026-11-04.2",
+          "otlp": "2026-11-04.2"
+        }
+      },
+      "freshness": "current",
+      "key": "dmn_00000000000000000000000001",
+      "load": {
+        "detached": 0,
+        "exchanges": 0,
+        "in_flight": {},
+        "parked": 0,
+        "queue_depth": 0,
+        "steps": {
+          "count": 0,
+          "last_ms": 0,
+          "p95_ms": 0
+        },
+        "streams": []
+      },
+      "observed_at": "2026-11-03T15:04:05Z",
+      "previous": null,
+      "received_at": "2026-11-03T15:04:05Z",
+      "runs": 1,
+      "source": "dmn_00000000000000000000000001"
+    }
+  ],
+  "view": "daemon"
+}

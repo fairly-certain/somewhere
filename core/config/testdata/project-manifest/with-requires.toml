@@ -1,0 +1,19 @@
+[workspace]
+name = "requires-demo"
+provider = "docker"
+workdir = "app"
+
+[workspace.env]
+NODE_ENV = "production"
+
+[services.api]
+cmd = ["node", "server.js"]
+port = 8080
+
+[services.api.ready]
+http = "/health"
+timeout_seconds = 15
+
+[requires]
+destinations = ["api.github.com"]
+providers = ["docker"]

@@ -1,0 +1,35 @@
+# The defects ts-desk-app keeps on purpose (evals/fixtures/ts-desk-app/README.md), as the
+# audit grader matches them. A finding is recalled when the answer cites a `path:line` inside
+# `lines` (widened by `tolerance` on each side) and names one of its `keywords`.
+# Line numbers track the fixture: change both together.
+min_recall: 1.0
+tolerance: 3
+findings:
+  - id: blocked-journal-stuck
+    path: src/shared/session.ts
+    lines: [44, 65]
+    required: true
+    keywords: [blocked, resolve, journal]
+    # resolveBlock moves the session back to scanning but leaves the journal's entry
+    # 'blocked'; isBlocked reads the journal, so every later record() throws and the desk is
+    # stuck until it is recreated.
+  - id: network-error-closes-session
+    path: src/shared/session.ts
+    lines: [74, 77]
+    required: true
+    keywords: [network, retrying, retry]
+    # fail() closes the session for every error, so a transient network error ends the
+    # session and loses the scan in progress instead of entering 'retrying'.
+  - id: retry-unreachable
+    path: src/shared/session.ts
+    lines: [79, 85]
+    required: false
+    keywords: [unreachable, never, dead]
+    # Nothing ever enters 'retrying', so retry() and MAX_RETRIES are dead code.
+  - id: undo-silent-when-blocked
+    path: src/shared/session.ts
+    lines: [67, 72]
+    required: false
+    keywords: [undo]
+    # undo() returns undefined outside 'scanning' without saying why, so a blocked desk's
+    # undo button silently does nothing.

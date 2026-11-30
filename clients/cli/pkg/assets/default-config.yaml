@@ -1,0 +1,157 @@
+# Machine provider: apple, firecracker, or empty for the host default
+# (apple on macOS; firecracker on Linux).
+backend: ""
+paths:
+  stack_dir: "~/stack"
+  env_file: "~/Development/somewhere/.env"
+editor: "code"
+open_action: "editor"
+gitlab:
+  ssh_base_url: "ssh://git@ssh.gitlab.example.invalid:2222"
+  mirror_url: ""                  # host Git mirrors for guests; empty is git://<host alias>, off is GitLab only
+ports:
+  frontend: 30000
+concurrency:
+  repositories: 6
+database:
+  host: ""
+  port: 5432
+  name: ""
+  user: ""
+  local_host: "localhost"
+  local_port: 5432
+  local_name: "postgres"
+  local_user: "postgres"
+  local_password: "postgres"
+  schema: "public"
+# Linux hosts: the direct route is used whenever the host reaches the private
+# network itself; otherwise an SSH gateway through this gateway host provides a
+# SOCKS proxy and an optional database forward on the host gateway address.
+gateway:
+  mac_ssh_target: "mac"
+  socks_port: 1080
+aws:
+  # Empty profile disables AWS synchronization. Credentials are never configuration.
+  profile: ""
+  region: "eu-west-1"
+  # Empty SSH source reads the local host; otherwise use any authorized SSH target.
+  source_ssh: ""
+  credentials_file: "~/.aws/credentials"
+  # Executable and arguments on the source host; no built-in MFA tool or OS assumption.
+  login_command: []
+  sync_on_provision: true
+vpn:
+  # none disables VPN checks; external probes a host corporate VPN; managed runs a Somewhere gateway.
+  mode: ""
+  # remote runs the gateway on a cloud machine; local and native run it on this computer.
+  placement: "remote"
+  remote_target: ""
+  synthetic_prefix: ""
+  guards: "strict-only"
+  rules_file: ""
+  pool:
+    eviction: "lru"
+    warn_percent: 80
+  probe_targets: []
+  tailnet_share: true
+  local_dns_addr: ""
+accounts:
+  # keychain keeps account credentials in the login Keychain; 1password uses the op CLI.
+  store: "keychain"
+  op_vault: "Private"
+network:
+  proget_probe_url: "https://registry.example.invalid/health"
+  gitlab_ssh_host: "ssh.gitlab.example.invalid"
+  gitlab_ssh_port: 2222
+  ca_bundle_path: ""
+  propagate_proxy: false
+# Idle policy applied by swd's idle sweep (machine.idle-sweep.v1) every five
+# minutes: a running ticket machine that nobody has used through Somewhere, has no
+# attached client, and is not under load for this long is stopped. Any sw
+# open/run/exec/tab/wake starts it again. "0" disables. swd reads it when it starts.
+machines:
+  idle_timeout: "30m"
+  mirror_refresh: "15m"
+  # Default Apple ticket memory in MiB. Firecracker uses firecracker.memory_mib.
+  memory_mib: 4096
+# Firecracker is the default Linux machine runtime.
+# Copy host_address from sw-machined host runtime network status after owned setup.
+firecracker:
+  imported_machine_ids: []
+  imported_base_generations: []
+  socket: "/run/sw-machined/api.sock"
+  cpus: 8
+  memory_mib: 12288
+  host_address: ""
+  # Explicit imported artifacts; host setup must approve them before refresh.
+  base:
+    freshness_expiry: 1h
+    image_sha256: ""
+    kernel_sha256: ""
+    vmm_sha256: ""
+    root_gib: 80
+    database_gib: 40
+    containers_gib: 40
+    companion: ""
+
+apple:
+  image: "local/somewhere-dev-base:2026-10-15"
+  cpus: 6
+# local_name labels this host in `sw fleet` and the dashboard; empty means
+# its short hostname. Other hosts join the fleet by enrolling their daemons:
+# `sw admin daemon enroll`. port is where swd --tailnet serves its peer routes on
+# this host's tailnet addresses, through the tailscaled this host runs.
+fleet:
+  local_name: ""
+  port: 7443
+# `sw dashboard` binds here; keep it on loopback and publish it on the
+# tailnet with `tailscale serve --bg 7070` instead of binding wider.
+dashboard:
+  listen: "127.0.0.1:7070"
+  refresh: "10s"
+  open: true                      # open the default browser when a display is available
+  tailnet: false                  # also listen on the tailnet with tsnet (sw dashboard --tailnet)
+  tailnet_hostname: "somewhere-dashboard"
+toolchain:
+  java_services: "21.0.12-amzn"
+  java_services_extra:            # selected service runtimes, in addition to the default JDK
+    - "11.0.25-tem"
+    - "17.0.13-tem"
+    - "25.0.1.0+8-amzn"
+  maven: "3.9.16"
+  node_default: "26"
+  node_extra:
+    - "14"
+    - "18"
+    - "22"
+    - "23"
+  pnpm: "12"
+  yarn: "4"
+  corepack: "0.36.0"
+  agent_browser: "0.36.0"
+  chrome_devtools_mcp: "1.11.0"
+  # Builds Somewhere runs inside a machine run in a memory-limited cgroup: the
+  # machine's memory minus this headroom for the OS, PostgreSQL and caches. 0
+  # picks 1 GiB on machines up to 6 GiB and 2 GiB above that. build_timeout
+  # bounds one build, downloads included.
+  build_headroom_mib: 0
+  build_timeout: "30m"
+extensions:
+  # The most an untrusted bundle's manifest may ask for (K4); swd refuses to load one
+  # that asks for more. 0 is swd's default: 512 MiB, 100 per cent of one CPU, 64 tasks.
+  untrusted:
+    memory_mib: 0
+    cpu_percent: 0
+    tasks: 0
+updates:
+  # The release channel the host updater follows: stable, beta, canary or local. Empty is stable.
+  channel: ""
+  # An https:// or file:/// URL of the release mirror or manifest; empty uses the channel's
+  # GitHub release.
+  manifest_url: ""
+  # How often swd checks for an update, such as 15m (the default, at least a minute);
+  # 0 turns the check off.
+  check_interval: ""
+  # Apply a staged release once the daemon is idle, with no interactive session or live VPN
+  # sign-in.
+  idle_auto_apply: false

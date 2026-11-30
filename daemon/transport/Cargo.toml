@@ -1,0 +1,45 @@
+[package]
+name = "sw-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The contract's kernel routes, generated into an Api trait and served by axum over the Unix socket behind the peer credential guard, with the kernel's refusals mapped onto the contract's ErrorResponse, the resumable event streams and the raw output channel."
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The framer's fuzz target as a plain function, for the cargo-fuzz crate in fuzz/. Its seeds
+# replay in this crate's tests without the feature.
+fuzz = []
+
+[dependencies]
+axum = { workspace = true, features = ["http1", "json", "query", "tokio"] }
+base64.workspace = true
+sw-contract = { path = "../../core/contract" }
+sw-core = { path = "../../core/driver" }
+sw-digest = { path = "../../core/digest" }
+sw-kernel = { path = "../../core/kernel" }
+sw-names = { path = "../../core/names" }
+form_urlencoded.workspace = true
+futures-util.workspace = true
+jiff.workspace = true
+percent-encoding.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+# The listener, its peer credentials, the server's runtime, the streams' timers and the feed's
+# watch channel.
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+sw-compute = { path = "../../core/compute" }
+sw-provider-fake = { path = "../../testing/provider-fake" }
+serde-saphyr.workspace = true
+serde_ignored.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

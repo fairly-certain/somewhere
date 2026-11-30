@@ -1,0 +1,45 @@
+# Workspace clippy configuration (rust-workspace.md, "Lints"). A test may unwrap: a panic
+# there is the failure report. Library code may not.
+#
+# This is the only clippy.toml: a member's own file would replace this one, not merge with it.
+allow-unwrap-in-tests = true
+
+# The bans of the development loop plan, phase 2 ("Defect classes a static check can catch").
+# Four classes: time, files, process and spawn. A site outside its home carries
+# #[expect(clippy::disallowed_methods, reason = "debt(<class>): <why>")], counted by the
+# scorecard; a home carries reason = "home(<class>): <why>". Test code is held to the time
+# rule by the ast-grep rule no-real-time-in-tests (lint/ast-grep/rust-time.yml) instead.
+# lint/planted/check.sh proves that each path below resolves and fires: a path clippy cannot
+# resolve is silent.
+disallowed-methods = [
+    # time
+    { path = "std::thread::sleep", reason = "take a Clock (sw_compute::deps); clients take HostClock" },
+    { path = "tokio::time::sleep", reason = "take a Clock (sw_compute::deps); clients take HostClock" },
+    { path = "tokio::time::sleep_until", reason = "take a Clock (sw_compute::deps); clients take HostClock" },
+    { path = "std::time::Instant::now", reason = "take a Clock (sw_compute::deps); clients take HostClock" },
+    { path = "tokio::time::Instant::now", reason = "take a Clock (sw_compute::deps); clients take HostClock" },
+    { path = "std::time::SystemTime::now", reason = "take a Clock (sw_compute::deps); clients take HostClock" },
+    { path = "jiff::Timestamp::now", reason = "take a Clock (sw_compute::deps); clients take HostClock" },
+    # files: tokio's file writes bypass durable in the same way as std's
+    { path = "std::fs::write", reason = "write through sw_store::durable" },
+    { path = "std::fs::rename", reason = "write through sw_store::durable" },
+    { path = "std::fs::copy", reason = "write through sw_store::durable" },
+    { path = "std::fs::File::create", reason = "write through sw_store::durable" },
+    { path = "std::fs::OpenOptions::open", reason = "write through sw_store::durable" },
+    { path = "tokio::fs::write", reason = "write through sw_store::durable" },
+    { path = "tokio::fs::rename", reason = "write through sw_store::durable" },
+    { path = "tokio::fs::copy", reason = "write through sw_store::durable" },
+    { path = "tokio::fs::File::create", reason = "write through sw_store::durable" },
+    { path = "tokio::fs::OpenOptions::open", reason = "write through sw_store::durable" },
+    { path = "rusqlite::Connection::open", reason = "open SQLite through sw_store" },
+    { path = "rusqlite::Connection::open_with_flags", reason = "open SQLite through sw_store" },
+    # process
+    { path = "std::process::Command::new", reason = "use the Runner, which kills the process group" },
+    { path = "tokio::process::Command::new", reason = "use the Runner, which kills the process group" },
+    # spawn: a named thread is as unowned as an unnamed one
+    { path = "tokio::spawn", reason = "name the owner that joins or aborts this task" },
+    { path = "tokio::task::spawn_blocking", reason = "name the owner that joins or aborts this task" },
+    { path = "tokio::runtime::Handle::spawn", reason = "name the owner that joins or aborts this task" },
+    { path = "std::thread::spawn", reason = "name the owner that joins or aborts this task" },
+    { path = "std::thread::Builder::spawn", reason = "name the owner that joins or aborts this task" },
+]

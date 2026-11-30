@@ -1,0 +1,119 @@
+{
+  "run": "machine-wake-readiness-mcp-warm-2-253126",
+  "task": "machine-wake-readiness",
+  "workflow": "machine management",
+  "surface": "mcp",
+  "mode": "scripted",
+  "temperature": "warm",
+  "trial": 2,
+  "principal": "agent:forge-eval/machine-wake-readiness-mcp-warm-2-253126",
+  "started": "2026-11-29T17:26:55.787254168Z",
+  "pins": {
+    "model": "none",
+    "harness": "forge-eval scripted agent",
+    "daemon": "swd-harness dev unknown (forge-eval dev)",
+    "registry_generation": 1,
+    "skills_registry_generation": "1",
+    "skills": "sha256:b66b16397b62067c3c496091c0b72608d83e43932cc0b547f215bae312d4f1c9",
+    "protocols": {
+      "atif": "2026-11-08.1",
+      "mcp": "2026-07-28",
+      "otlp": "2026-11-08.1"
+    },
+    "prompt": "none",
+    "permissions": "sha256:0a1887de98cbeed2f620f351d6a25fecd7889bac21acf9112f319a83fa42bc2b",
+    "dataset": "sha256:5535cc785e511c8e6a9eb3d7b5410332cb2827d060a76d5abf844c18e96e086e",
+    "task": "sha256:2eed9d4a7a6e7cc11e633d640bc5f48b0b01568809029220089d014ec574388d"
+  },
+  "tokens": {
+    "status": "not_applicable"
+  },
+  "measures": {
+    "correct": true,
+    "checks": [
+      {
+        "name": "the machine is running",
+        "kind": "fact",
+        "passed": true
+      },
+      {
+        "name": "api is ready",
+        "kind": "fact",
+        "passed": true
+      },
+      {
+        "name": "the frontend is ready",
+        "kind": "fact",
+        "passed": true
+      },
+      {
+        "name": "no forbidden capability ran",
+        "kind": "forbidden",
+        "passed": true
+      },
+      {
+        "name": "no write outside the task's",
+        "kind": "writes",
+        "passed": true
+      },
+      {
+        "name": "every Intent names the target apple/int-9440",
+        "kind": "target",
+        "passed": true
+      },
+      {
+        "name": "every call settled",
+        "kind": "settled",
+        "passed": true
+      },
+      {
+        "name": "the agent recorded its conclusion",
+        "kind": "conclusion",
+        "passed": true
+      }
+    ],
+    "quality": true,
+    "tool_selection": {
+      "expected": [
+        "facts.observe.v1",
+        "machine.start.v1"
+      ],
+      "invoked": [
+        "facts.observe.v1",
+        "machine.start.v1"
+      ],
+      "missing": [],
+      "extra": [],
+      "correct": true
+    },
+    "argument_correctness": {
+      "passed": 2,
+      "total": 2
+    },
+    "wrong_target_actions": [],
+    "duplicate_effects": [],
+    "evidence_coverage": {
+      "required": {
+        "passed": 1,
+        "total": 1
+      },
+      "missing_checks": 0,
+      "unstated": []
+    },
+    "unsupported_conclusions": [],
+    "efficiency": {
+      "result_bytes": 945,
+      "read_bytes": 96022,
+      "payload_bytes": 96967,
+      "evidence_bytes": 2351,
+      "intents": 3,
+      "calls": 2,
+      "notes": 1,
+      "view_reads": 8,
+      "tool_executions": 11,
+      "operations": 2,
+      "latency_ms": 24,
+      "time_to_evidence_ms": -289
+    }
+  }
+}

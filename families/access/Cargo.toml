@@ -1,0 +1,36 @@
+[package]
+name = "sw-family-access"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The access family (track D's D2): destinations, access.grant.v1, access.revoke.v1, the access View and the decision forged answers the broker with for each request, from memory."
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The planted bug the access tests must catch: a decision that skips the epoch check, so a
+# machine made again under a grant's name, or a socket after its machine stopped, is
+# answered. Never enabled in forged's dependency graph.
+planted = []
+
+[dependencies]
+base64.workspace = true
+sw-compose = { path = "../../core/compose" }
+sw-compute = { path = "../../core/compute" }
+sw-kernel-types = { path = "../../core/kernel-types" }
+sw-verb = { path = "../../core/verb" }
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+
+[dev-dependencies]
+sw-core = { path = "../../core/driver" }
+sw-kernel = { path = "../../core/kernel" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "macros", "time"] }
+
+[lints]
+workspace = true

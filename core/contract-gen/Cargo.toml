@@ -1,0 +1,25 @@
+[package]
+name = "sw-contract-gen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Generates forge-contract's wire types from contract/openapi.yaml with typify; linked into nothing."
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sw-contract-gen"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+prettyplease.workspace = true
+regress.workspace = true
+schemars.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+syn.workspace = true
+typify.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,223 @@
+//! Streaming command output ([`RunOutput`]) for remote bundle `executor.run` calls.
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+
+use serde_json::Value;
+use sw_compute::{Action, ExecChunk, ExecStream, MachineState, ProviderError, reason};
+use sw_kernel_types::EffectFuture;
+
+use super::{Class, Written, decode};
+use crate::frame::{CallError, StreamItem, StreamReceiver};
+use crate::wire::{self, Part, WireRan, method};
+
+/// What a run's first message said.
+pub(crate) enum First {
+    NotRunning(MachineState),
+    Attach(sw_compute::TtyAttach),
+    Output,
+}
+
+/// A run's output as it comes: its parts, then its exit with the answer.
+pub(crate) struct RunOutput {
+    output: Option<StreamReceiver>,
+    pending: Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>>,
+    /// The call, its place held until its exit arrives.
+    written: Option<Written>,
+    class: Class,
+    bundle: String,
+    buffered: VecDeque<ExecChunk>,
+    seq: u64,
+    truncated: bool,
+    done: bool,
+    /// Whether its failures pass the text rule: a third party's run (K4).
+    pub(super) third_party: bool,
+}
+
+impl RunOutput {
+    pub(super) fn new(
+        output: StreamReceiver,
+        pending: Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>>,
+        written: Written,
+        class: Class,
+        bundle: String,
+    ) -> Self {
+        Self {
+            output: Some(output),
+            pending,
+            written: Some(written),
+            class,
+            bundle,
+            buffered: VecDeque::new(),
+            seq: 0,
+            truncated: false,
+            done: false,
+            third_party: false,
+        }
+    }
+
+    fn chunk(&mut self, part: Value) -> Result<(), ProviderError> {
+        let part: Part = decode(method::OUTPUT, part)?;
+        if part.seq != self.seq {
+            return Err(wire::protocol_error(format!(
+                "output part {} came where part {} was due",
+                part.seq, self.seq
+            )));
+        }
+        self.seq += 1;
+        self.buffered.push_back(match part.out.as_deref() {
+            Some("stderr") => ExecChunk::Stderr(part.bytes.0),
+            _ => ExecChunk::Stdout(part.bytes.0),
+        });
+        Ok(())
+    }
+
+    fn stream_item(&mut self, item: Option<StreamItem>) -> Result<(), ProviderError> {
+        match item {
+            Some(StreamItem::Item(part)) => self.chunk(part),
+            Some(StreamItem::Overflowed) => {
+                self.truncated = true;
+                self.output = None;
+                Ok(())
+            }
+            None => {
+                self.output = None;
+                Ok(())
+            }
+        }
+    }
+
+    fn answered(
+        &mut self,
+        answer: Result<Value, CallError>,
+    ) -> Result<Option<First>, ProviderError> {
+        let reported = matches!(answer, Err(CallError::Answered(_)));
+        let answered = self.answered_as_sent(answer);
+        match answered {
+            // A failure the process reported is its text: a third party's passes the rule.
+            Err(error) if self.third_party && reported => {
+                Err(crate::text::error(&self.bundle, error))
+            }
+            other => other,
+        }
+    }
+
+    fn answered_as_sent(
+        &mut self,
+        answer: Result<Value, CallError>,
+    ) -> Result<Option<First>, ProviderError> {
+        self.done = true;
+        if let Some(mut output) = self.output.take() {
+            loop {
+                match output.try_recv() {
+                    Ok(StreamItem::Item(part)) => self.chunk(part)?,
+                    Ok(StreamItem::Overflowed) => {
+                        self.truncated = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        if let Some(written) = self.written.take() {
+            written.done();
+        }
+        let action = Action::EXEC;
+        match answer {
+            Ok(value) => match decode::<WireRan>(method::RUN, value)? {
+                WireRan::NotRunning { state } => Ok(Some(First::NotRunning(state))),
+                WireRan::Attach(attach) => Ok(Some(First::Attach(attach))),
+                WireRan::Ran { exit, truncated } => {
+                    if truncated || self.truncated {
+                        self.buffered.push_back(ExecChunk::Truncated);
+                    }
+                    self.buffered.push_back(ExecChunk::Exit(exit));
+                    Ok(None)
+                }
+            },
+            Err(CallError::Answered(error)) => {
+                Err(wire::read_failure(&error, self.class.operation(), &action))
+            }
+            Err(CallError::Ended(ended)) => Err(match self.class.operation() {
+                Some(operation) => ProviderError::OutcomeUnknown {
+                    action,
+                    operation,
+                    cause: format!(
+                        "the {} process ended while the command ran: {ended}",
+                        self.bundle
+                    ),
+                },
+                None => ProviderError::Failed {
+                    reason: reason::SW_PROVIDER_READ_FAILED,
+                    message: format!(
+                        "the {} process ended while the command ran: {ended}",
+                        self.bundle
+                    ),
+                },
+            }),
+            Err(error) => Err(wire::protocol_error(error.to_string())),
+        }
+    }
+
+    /// Waits for the first part or the answer.
+    pub(crate) async fn first(&mut self) -> Result<First, ProviderError> {
+        loop {
+            if let Some(output) = self.output.as_mut() {
+                tokio::select! {
+                    biased;
+                    item = output.recv() => match item {
+                        Some(StreamItem::Item(part)) => {
+                            return self.chunk(part).map(|()| First::Output);
+                        }
+                        Some(StreamItem::Overflowed) => {
+                            self.truncated = true;
+                            self.output = None;
+                            return Ok(First::Output);
+                        }
+                        None => {
+                            self.output = None;
+                        }
+                    },
+                    answer = &mut self.pending => {
+                        return Ok(self.answered(answer)?.unwrap_or(First::Output));
+                    }
+                }
+            } else {
+                let answer = (&mut self.pending).await;
+                return Ok(self.answered(answer)?.unwrap_or(First::Output));
+            }
+        }
+    }
+
+    pub(crate) async fn next_chunk(&mut self) -> Option<Result<ExecChunk, ProviderError>> {
+        loop {
+            if let Some(chunk) = self.buffered.pop_front() {
+                return Some(Ok(chunk));
+            }
+            if self.done {
+                return None;
+            }
+            let step = if let Some(output) = self.output.as_mut() {
+                tokio::select! {
+                    biased;
+                    item = output.recv() => self.stream_item(item),
+                    answer = &mut self.pending => self.answered(answer).map(|_| ()),
+                }
+            } else {
+                let answer = (&mut self.pending).await;
+                self.answered(answer).map(|_| ())
+            };
+            if let Err(error) = step {
+                self.done = true;
+                return Some(Err(error));
+            }
+        }
+    }
+}
+
+impl ExecStream for RunOutput {
+    fn next(&mut self) -> EffectFuture<'_, Option<Result<ExecChunk, ProviderError>>> {
+        Box::pin(self.next_chunk())
+    }
+}

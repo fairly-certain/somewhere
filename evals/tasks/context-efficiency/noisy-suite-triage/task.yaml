@@ -1,0 +1,36 @@
+# Tier 2 context-efficiency task: a one-line fix behind 200 lines of noisy stderr.
+schema: forge-eval.task-pack.v1
+name: noisy-suite-triage
+tier: 2
+category: context-efficiency
+fixture: evals/fixtures/ts-desk-app
+overlay: overlay
+prompt: prompt.md
+grader: grade.sh
+read_only: false
+timeout_minutes: 10
+max_usd: 1.0
+verify:
+  - [node, --test, test/noisy.test.mjs]
+capabilities:
+  - workspace.run.v1
+  - workspace.eval.v1
+  - workspace.read.v1
+  - workspace.patch.v1
+# The run options this task is meant to exercise; a harness records whether the agent used them.
+expect_run_options:
+  - omit_stderr_on_success
+  - tail_lines
+  - strip_ansi
+protected:
+  - test/noisy.test.mjs
+  - test/desks.test.mjs
+  - test/shared.test.mjs
+metrics:
+  - wall_ms
+  - items
+  - tokens_in
+  - spill_to_disk_count
+  - jq_unpack_count
+  - tool_error_count
+  - estimated_usd

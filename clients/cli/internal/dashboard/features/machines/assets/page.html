@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark"><title>{{.Machine}} · Somewhere</title>
+<link rel="stylesheet" href="/static/app.css"><link rel="stylesheet" href="/static/machines/workbench.css">
+</head><body data-host="{{.Host}}" data-machine="{{.Machine}}">
+<header class="top"><h1>{{.Machine}}</h1><nav><a href="/">Fleet</a> · <a href="/setup">Linux setup</a></nav></header>
+<main class="workbench">
+<p id="status" role="status" aria-live="polite">Loading machine details…</p>
+<section class="panel"><h2>Open</h2>
+<button type="button" id="wake">Wake machine</button>
+<a id="editor">Open VS Code</a> <a id="frontend" target="_blank" rel="noopener">Frontend (guest address)</a>
+<a id="api" target="_blank" rel="noopener">App (guest address)</a>
+<pre id="terminal"></pre>
+<button type="button" id="copy-terminal">Copy terminal command</button>
+<p>Editors and terminals run on your desktop, not the dashboard server. Use Somewhere's CLI editor command for SSH preflight, Cursor or Zed; JetBrains Gateway uses the same SSH destination.</p>
+</section>
+<section class="panel"><h2>Connections</h2>
+<button type="button" id="connect">Start loopback forwards</button> <button type="button" id="disconnect">Stop owned forwards</button>
+<p>Forwards bind to 127.0.0.1 on the device running this dashboard. If viewing remotely, run the displayed command on your own computer instead.</p>
+<pre id="connect-command"></pre><ul id="connections"></ul>
+</section>
+<section class="panel"><h2>Resources and provenance</h2><dl id="metadata"></dl><p id="capacity"></p></section>
+<section class="panel"><h2>Provisioning</h2><p id="progress">No lifecycle record yet.</p><ol id="phases"></ol></section>
+<section class="panel"><h2>Services</h2><div id="services"></div></section>
+<section class="panel"><h2>Database</h2><p id="database"></p><p>Database refresh and seed maintenance are intentionally CLI-only operations.</p></section>
+<section class="panel"><h2>Repositories</h2><table><thead><tr><th>Repository</th><th>Branch</th><th>Commit</th><th>Changed</th></tr></thead><tbody id="repositories"></tbody></table></section>
+<section class="panel"><h2>Live logs</h2>
+<form id="log-form"><label>Components <input id="log-components" value="api,web" maxlength="128"></label>
+<label>Filter <input id="log-filter" maxlength="512" placeholder="Case-insensitive text"></label>
+<button type="submit">Follow</button><button type="button" id="log-stop">Stop</button></form>
+<p id="log-status" role="status"></p><pre id="logs" tabindex="0"></pre>
+</section></main>
+<script type="module" src="/static/machines/main.js"></script>
+</body></html>

@@ -1,0 +1,181 @@
+# A real-clock timeout in Rust test code (development-loop-plan.md, phase 7). The time rules in
+# rust-time.yml see a sleep and a clock read, not tokio's timeout, timeout_at, interval or
+# interval_at, which wait on the same real clock. These two rules hold the same test code as
+# those two, by the same scopes: test items inside source files, and the files that are test
+# code throughout.
+#
+# A timeout has two uses that syntax cannot tell apart, so each site is marked by reading it:
+#   // ast-grep-ignore: <id> -- bound(timeout): <the event it bounds>
+# for a failure deadline on an event the test waits for: it ends when the event comes, and the
+# bound runs out only when the test fails. That is the right form and costs no time.
+#   // ast-grep-ignore: <id> -- debt(timeout): <why it runs out>
+# for a timeout whose expiry is the expected path, such as a test that asserts is_err() or
+# Elapsed, or ignores the result to let time pass: a real wait of its whole duration.
+#   // ast-grep-ignore: <id> -- ok(timeout): <why>
+# for an expected expiry where a real clock is the point.
+# forge-dev-loop counts each form apart: devloop.bound.rust_test.timeout,
+# devloop.marked.rust_test.timeout and devloop.exempt.rust_test.timeout.
+#
+# The rules are syntactic. They match a call whose path ends time::timeout, time::timeout_at,
+# time::interval or time::interval_at, or that names timeout or timeout_at alone (after an
+# import), inside a macro's arguments too, and an import of any of the four under another name.
+# A test under #[tokio::test(start_paused = true)] runs on tokio's paused clock, where a
+# timeout is virtual, and is skipped; a helper it calls is not, and takes ok(timeout).
+id: no-real-timeout-in-tests
+language: rust
+severity: error
+message: a test waits on a real-clock timeout
+note: Mark it bound(timeout) when it bounds an event, or debt(timeout) when its expiry is the expected path; or run the test on tokio's paused clock.
+files:
+  - "**/*.rs"
+ignores:
+  - "**/tests/*.rs"
+  - "**/tests/**/*.rs"
+  - "**/benches/*.rs"
+  - "**/benches/**/*.rs"
+  - "**/examples/*.rs"
+  - "**/examples/**/*.rs"
+  - "**/src/**/tests.rs"
+  - "**/src/**/*_tests.rs"
+  - "daemon/swd/src/serve/offered.rs"
+utils:
+  real-timeout:
+    any:
+      - kind: call_expression
+        has:
+          field: function
+          any:
+            - kind: scoped_identifier
+              regex: '(^|::)time::(timeout|timeout_at|interval|interval_at)$'
+            - kind: identifier
+              regex: '^(timeout|timeout_at)$'
+      # An alias hides the name: use tokio::time::timeout as within;
+      - kind: use_as_clause
+        regex: '^(.*::)?(timeout|timeout_at|interval|interval_at) as '
+      # Inside a macro's arguments, such as assert!, a path is a run of tokens.
+      - kind: identifier
+        regex: '^(timeout|timeout_at|interval|interval_at)$'
+        inside:
+          kind: token_tree
+        follows:
+          regex: '^::$'
+          follows:
+            kind: identifier
+            regex: '^time$'
+      - kind: identifier
+        regex: '^(timeout|timeout_at)$'
+        inside:
+          kind: token_tree
+        not:
+          follows:
+            regex: '^(::|\.)$'
+        precedes:
+          kind: token_tree
+          regex: '^\('
+  paused:
+    kind: function_item
+    follows:
+      kind: attribute_item
+      regex: '^#\[tokio::test\(.*\bstart_paused *= *true\b'
+      stopBy:
+        not:
+          any:
+            - kind: attribute_item
+            - kind: line_comment
+rule:
+  matches: real-timeout
+  inside:
+    stopBy: end
+    follows:
+      kind: attribute_item
+      regex: '^#\[(cfg\((test\b|(all|any)\((.*, *)?test\b)|(tokio::)?test\b)'
+      stopBy:
+        not:
+          any:
+            - kind: attribute_item
+            - kind: line_comment
+  not:
+    inside:
+      stopBy: end
+      matches: paused
+---
+# The files that are test code throughout, as no-real-time-in-test-files lists them. Their
+# cfg(test) modules fall to the rule above, so each site carries exactly one mark.
+id: no-real-timeout-in-test-files
+language: rust
+severity: error
+message: a test waits on a real-clock timeout
+note: Mark it bound(timeout) when it bounds an event, or debt(timeout) when its expiry is the expected path; or run the test on tokio's paused clock.
+files:
+  - "**/tests/*.rs"
+  - "**/tests/**/*.rs"
+  - "**/benches/*.rs"
+  - "**/benches/**/*.rs"
+  - "**/examples/*.rs"
+  - "**/examples/**/*.rs"
+  - "**/src/**/tests.rs"
+  - "**/src/**/*_tests.rs"
+  - "daemon/swd/src/serve/offered.rs"
+  - "clients/core/src/fake.rs"
+  - "core/store/src/faults.rs"
+  - "core/kernel/src/faults.rs"
+  - "daemon/bundle/src/testing.rs"
+  - "daemon/swd/src/harness.rs"
+  - "daemon/swd/src/test_bundles.rs"
+utils:
+  real-timeout:
+    any:
+      - kind: call_expression
+        has:
+          field: function
+          any:
+            - kind: scoped_identifier
+              regex: '(^|::)time::(timeout|timeout_at|interval|interval_at)$'
+            - kind: identifier
+              regex: '^(timeout|timeout_at)$'
+      - kind: use_as_clause
+        regex: '^(.*::)?(timeout|timeout_at|interval|interval_at) as '
+      - kind: identifier
+        regex: '^(timeout|timeout_at|interval|interval_at)$'
+        inside:
+          kind: token_tree
+        follows:
+          regex: '^::$'
+          follows:
+            kind: identifier
+            regex: '^time$'
+      - kind: identifier
+        regex: '^(timeout|timeout_at)$'
+        inside:
+          kind: token_tree
+        not:
+          follows:
+            regex: '^(::|\.)$'
+        precedes:
+          kind: token_tree
+          regex: '^\('
+  paused:
+    kind: function_item
+    follows:
+      kind: attribute_item
+      regex: '^#\[tokio::test\(.*\bstart_paused *= *true\b'
+      stopBy:
+        not:
+          any:
+            - kind: attribute_item
+            - kind: line_comment
+rule:
+  matches: real-timeout
+  not:
+    inside:
+      stopBy: end
+      any:
+        - matches: paused
+        - follows:
+            kind: attribute_item
+            regex: '^#\[cfg\((test\b|(all|any)\((.*, *)?test\b)'
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment

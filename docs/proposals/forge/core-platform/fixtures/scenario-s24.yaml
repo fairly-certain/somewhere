@@ -1,0 +1,88 @@
+# Scenario S24 as data: "An unknown keeps what it holds" (F192). A non-replayable write that
+# holds its machine's workflow Lease under no owner, as workspace.edit.v1 holds its checkout
+# and qa.deploy.v1 its namespace, is interrupted after the provider performed it: the daemon
+# dies before it records the answer. Recovery never runs it again and ends it unknown, and it
+# keeps the Lease, so a second writer is refused until a person, with the evidence of what
+# happened, releases it on the Operation itself.
+#
+# Its journals give the statechart rules a real history of UnknownKeepsLease: a settlement
+# of an unknown that releases nothing it took, and a later resolve. "With the daemon killed
+# at every journal boundary" is the crash sweep.
+
+scenario: S24
+noun: [Operation, Lease]
+gate: [O4, M6]
+
+setup:
+  daemons:
+    - id: dmn_A
+      epoch: 1
+      provider: fake-apple
+      provider_class: authoritative
+      machines: [{ name: apple/int-9600, state: stopped, generation: 4 }]
+  principals:
+    - example@mac
+  saved_approvals:
+    - { principal: example@mac, action: "machine.*", resources: [apple/int-9600], scope: user }
+  capabilities:
+    - { name: machine.signal.v1, effect: non_replayable }
+
+steps:
+  - name: the daemon will die once the signal's run has landed, before it records the answer
+    fault: { kill_runs: { key: signal-1, lost: 0, landed: 1 } }
+
+  - name: the signal happens, the daemon dies, and recovery ends it unknown without running it again
+    client: cli
+    submit:
+      principal: example@mac
+      key: signal-1
+      capability: machine.signal.v1
+      arguments: { machine: apple/int-9600 }
+    expect:
+      operation_state: { key: signal-1, state: failed, reason: outcome-unknown }
+
+  - name: a second signal is refused while the first keeps the machine's workflow Lease
+    invoke:
+      principal: example@mac
+      key: signal-2
+      capability: machine.signal.v1
+      arguments: { machine: apple/int-9600 }
+    expect:
+      refusal: { code: lease-held }
+
+  - name: the person releases the Lease on the unknown signal with the evidence
+    resolve:
+      resource: apple/int-9600
+      operation: signal-1
+      action: release_with_absence
+      evidence: The runtime's journal shows the start the signal sent; nothing else is pending.
+      author: example@mac
+    expect:
+      operation_state: { key: signal-1, state: failed }
+
+  - name: the next signal runs
+    client: cli
+    submit:
+      principal: example@mac
+      key: signal-3
+      capability: machine.signal.v1
+      arguments: { machine: apple/int-9600 }
+    expect:
+      operation_state: { key: signal-3, state: succeeded }
+
+invariants:
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - accepted_work_has_one_owner
+  - no_second_effect_without_absence
+  - unknown_retains_ownership
+
+pass:
+  - operations.get(key=signal-1).state == failed
+  - operations.get(key=signal-3).state == succeeded
+  - provider.truth.effects(operation=signal-1).count == 1

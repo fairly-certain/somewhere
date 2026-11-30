@@ -1,0 +1,15 @@
+# Written by hand with R2 commit 5's resource Generation fold. Each submission marked stale
+# names a resource_generation one behind the machine's. The owner's start is refused at Pin
+# with nothing begun, and so is its retry; a person whose start asks is refused at Pin when
+# her answer resumes it. A fresh start on the same machine runs once, across a kill after its
+# effect began, and a stale start after it is refused against the Generation it left.
+seed: 5
+steps:
+  - {kind: submit, client: cli, principal: example@mac, key: k-1, what: apple/int-9313, stale: true}
+  - {kind: submit, client: android, principal: sarah@mac, key: k-2, what: apple/int-9299, stale: true}
+  - {kind: answer, client: android, principal: sarah@mac, key: k-2, what: attempt-1, reply: once}
+  - {kind: submit_same, client: cli, key: k-1}
+  - {kind: kill_daemon, daemon: dmn_A, after: effect_begun, key: k-3}
+  - {kind: submit, client: cli, principal: example@mac, key: k-3, what: apple/int-9313}
+  - {kind: restart_daemon, daemon: dmn_A}
+  - {kind: submit, client: cli, principal: example@mac, key: k-4, what: apple/int-9313, stale: true}

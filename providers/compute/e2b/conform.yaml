@@ -1,0 +1,10 @@
+# Conformance configuration for the E2B TypeScript compute provider.
+# Set E2B_API_KEY in the environment; forge passes it to forge-broker
+# so the provider process never holds the raw API key.
+configuration:
+  template: base
+  timeout_seconds: 300
+
+credentials:
+  e2b-api: E2B_API_KEY
+  e2b-envd: E2B_API_KEY

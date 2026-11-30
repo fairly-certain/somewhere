@@ -1,0 +1,9 @@
+# Conformance configuration for the Modal TypeScript compute provider.
+# Deploy providers/compute/modal/bridge/app.py to your Modal workspace, set
+# MODAL_BRIDGE_BASE (compile-time) and MODAL_BRIDGE_TOKEN in your environment.
+configuration:
+  size: small
+  timeout_seconds: 300
+
+credentials:
+  modal: MODAL_BRIDGE_TOKEN

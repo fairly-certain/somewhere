@@ -1,0 +1,9 @@
+# A machine start whose worker dies after every effect_begun made its effect on the first
+# run and found its receipt on every resume, but never lived to record it. It faulted at
+# the restart limit with one effect and no receipt until the resume past the limit looked
+# the receipt up first.
+seed: 23
+steps:
+  - {kind: kill_worker_before_next_entry, key: k-1, every: true}
+  - {kind: submit, client: cli, principal: sarah@mac, key: k-1, what: apple/int-9255, drop: true}
+  - {kind: answer, client: cli, principal: sarah@mac, key: k-1, what: attempt-1, reply: once}

@@ -1,0 +1,32 @@
+id: no-provider-coupling-in-blueprints
+valid:
+  - |
+    const provider = opts?.provider ?? process.env.FORGE_PROVIDER ?? "auto";
+    const vm = await Forge.Machine("ticket-vm", { name: ticket, provider, memoryMiB });
+  - |
+    export async function appWorkload(vm: MachineRef) {
+      await Forge.Vpn("corp-vpn", { machine: vm, profile: "work" });
+    }
+  - |
+    // Works on Firecracker, Apple, boat.dev, and GCP.
+    const x = "auto";
+invalid:
+  - |
+    if (provider === "boat") {
+      console.log("boat path");
+    }
+  - |
+    if (vm.provider !== "firecracker") {
+      console.log("not local");
+    }
+  - |
+    switch (provider) {
+      case "gcp":
+        break;
+    }
+  - |
+    const base = "https://boat.dev/api/v1";
+  - |
+    const snap = "app-boat-8gb-warm";
+  - |
+    const id = "bx_9jj3rjn5";

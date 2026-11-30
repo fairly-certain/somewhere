@@ -1,0 +1,204 @@
+# Scenario S1 for the client-runtime contract: "Start from Android and lose the response",
+# from the client's side. scenario-s1.yaml drives the kernel; this file drives the Rust
+# client core against a scripted fake daemon that speaks the kernel paths over a Unix
+# socket with the contract's JSON. The Rust test (clients/core/tests/client_fixtures.rs)
+# and the Swift test replay the same file, step by step, through the same core.
+#
+# setup.daemon is the daemon on the socket; its responses are the contract samples named
+# in setup.samples, with its ID, epoch and Operation IDs filled in. The client and the fake
+# share one manual clock that starts at setup.clock.
+#
+# A step runs in this order: clock, daemon faults, client actions, expectations, then.
+#
+#   clock: { advance: <n>d | <n>h | <n>s }       both clocks move
+#   daemon / then, a list of:
+#     drop_response: after_accepted               the next Intent is accepted, its answer lost
+#     drop_response: before_accepted              the next Intent is read, then the daemon dies
+#     partition | heal                            the socket disappears, then returns
+#     restart: { epoch: n }                       the same daemon ID and log at a new epoch
+#     replace: { id: dmn_..., epoch: n }          another daemon answers on the socket
+#   client, a list of:
+#     submit: { key, capability, arguments }      a root Intent
+#     submit_same: <key>                          the persisted Intent under key, again
+#     save_draft: { key, capability, arguments }  a draft, which is not an Intent
+#     reconcile                                   every sent Intent, by key at its authority
+#     restart                                     the app dies and comes back on its store
+#     probe                                       foreground: re-read the daemon View
+#     cancel: <key>                               cancel the Operation the Intent under key
+#                                                 names; its schema digest comes from the
+#                                                 registry View like any capability's
+#   expect:
+#     outcome: not_submitted | unknown_acceptance | accepted | reconciliation_required | refused
+#                                                 what the last submit or reconcile said
+#     reason: other_authority | receipt_expired | epoch_changed
+#     new_operation: bool                         the last submit was answered 202
+#     intents: [{ key, parent?, state, authority?, operation? }]
+#                                                 the store's rows, parent naming the
+#                                                 Operation an Operation Intent is under;
+#                                                 state draft | sent | accepted | unknown |
+#                                                 settled | refused
+#     drafts: n                                   rows in state draft
+#     daemon: { id?, epoch?, intents_posted?, lookups?, operations?, effects?, unguarded? }
+#                                                 the fake now on the socket: Intents posted
+#                                                 to it, key lookups, Operations it holds,
+#                                                 provider effects it ran, requests without
+#                                                 X-Sw-API: 1 or with an Origin
+#     session: { daemon?, epoch? }                what the core negotiated last
+#
+# Every authority below is setup.daemon.id unless the step names another.
+
+fixture: client-s1
+mirrors: scenario-s1.yaml
+contract: 3
+
+setup:
+  clock: 2026-11-03T15:00:00Z
+  daemon:
+    id: dmn_00000000000000000000000001
+    epoch: 1
+    build: forge test
+  samples:                                      # relative to the repository root
+    daemon: contract/samples/kernel-view-daemon.json
+    registry: contract/samples/kernel-view-registry.json
+    machines: contract/samples/kernel-view-machines.json
+    operation: contract/samples/kernel-operation-start-accepted.json
+    journal: contract/samples/kernel-journal-start-machine.json
+  client:
+    name: android
+    receipt_ttl: 7d
+
+steps:
+  - name: start from the phone
+    daemon: [{ drop_response: after_accepted }]  # the daemon accepted; the phone never heard
+    client:
+      - submit:
+          key: phone-1-start-int-9313
+          capability: machine.start.v1
+          arguments: { machine: apple/int-9313, resource_generation: 14 }
+    expect:
+      outcome: unknown_acceptance
+      intents: [{ key: phone-1-start-int-9313, state: sent, authority: dmn_00000000000000000000000001 }]
+      daemon: { intents_posted: 1, operations: 1, effects: 1, unguarded: 0 }
+
+  - name: the app dies and comes back
+    client: [restart]
+    expect:
+      intents: [{ key: phone-1-start-int-9313, state: sent }]   # persisted before sending
+      drafts: 0
+
+  - name: the authority is unreachable during recovery
+    daemon: [partition]
+    client: [reconcile]
+    expect:
+      outcome: unknown_acceptance
+      intents: [{ key: phone-1-start-int-9313, state: sent }]
+      daemon: { intents_posted: 1, lookups: 0 }                 # sent to no other authority
+    then: [heal]
+
+  - name: the client recovers by key
+    client: [reconcile]
+    expect:
+      outcome: accepted
+      intents: [{ key: phone-1-start-int-9313, state: accepted, operation: op_01M6GZ0NM81S1D9JQ8GS4GHR68 }]
+      daemon: { intents_posted: 1, lookups: 1, operations: 1, effects: 1 }
+
+  - name: a cancel after acceptance negotiates its digest from the registry
+    client: [{ cancel: phone-1-start-int-9313 }]  # the fake refuses a schema the registry View does not name
+    expect:
+      outcome: accepted
+      intents:
+        - { key: cancel-android, parent: op_01M6GZ0NM81S1D9JQ8GS4GHR68, state: accepted }   # requested until confirmed
+        - { key: phone-1-start-int-9313, state: accepted }
+      daemon: { intents_posted: 1, operations: 1, effects: 1, unguarded: 0 }
+
+  - name: a saved draft is not an Intent
+    client:
+      - save_draft:
+          key: phone-2-stop-int-9313
+          capability: machine.stop.v1
+          arguments: { machine: apple/int-9313 }
+      - restart
+      - reconcile
+    expect:
+      drafts: 1
+      intents:
+        - { key: phone-1-start-int-9313, state: accepted }
+        - { key: phone-2-stop-int-9313, state: draft }
+      daemon: { intents_posted: 1, operations: 1 }              # reconnection never sends a draft
+
+  - name: the receipt expires
+    clock: { advance: 8d }                      # past the Intent's seven-day expiry
+    client: [{ submit_same: phone-1-start-int-9313 }]
+    expect:
+      outcome: reconciliation_required
+      reason: receipt_expired
+      new_operation: false
+      intents: [{ key: phone-1-start-int-9313, state: accepted, operation: op_01M6GZ0NM81S1D9JQ8GS4GHR68 }]
+      daemon: { intents_posted: 2, operations: 1, effects: 1 }
+
+  - name: the daemon epoch changes
+    daemon: [{ restart: { epoch: 2 } }]
+    client: [probe, { submit_same: phone-1-start-int-9313 }]
+    expect:
+      outcome: reconciliation_required
+      reason: epoch_changed
+      new_operation: false
+      session: { daemon: dmn_00000000000000000000000001, epoch: 2 }
+      daemon: { epoch: 2, intents_posted: 3, operations: 1, effects: 1 }
+
+  - name: a lost answer across an epoch change is not proof nothing ran
+    daemon: [{ drop_response: before_accepted }]  # the request arrived; the daemon died first
+    client:
+      - submit:
+          key: phone-3-start-int-9299
+          capability: machine.start.v1
+          arguments: { machine: apple/int-9299 }
+    then: [{ restart: { epoch: 3 } }]
+    expect:
+      outcome: unknown_acceptance
+      intents: [{ key: phone-3-start-int-9299, state: sent }]
+      daemon: { operations: 1, effects: 1 }
+
+  - name: reconciliation after the epoch changed
+    client: [reconcile]
+    expect:
+      outcome: reconciliation_required
+      reason: epoch_changed
+      intents: [{ key: phone-3-start-int-9299, state: unknown }]   # never resent
+      daemon: { epoch: 3, intents_posted: 4, lookups: 2, operations: 1, effects: 1 }   # counts are per daemon ID, across restarts
+
+  - name: a send that never connects stays a draft
+    daemon: [partition]
+    client:
+      - submit:
+          key: phone-4-start-int-9299
+          capability: machine.start.v1
+          arguments: { machine: apple/int-9299 }
+    then: [heal]
+    expect:
+      outcome: not_submitted
+      intents: [{ key: phone-4-start-int-9299, state: draft }]
+      drafts: 2
+
+  - name: another daemon answers on the socket
+    daemon: [{ drop_response: after_accepted }]
+    client:
+      - { submit: { key: phone-5-stop-int-9313, capability: machine.stop.v1, arguments: { machine: apple/int-9313 } } }
+    then: [{ replace: { id: dmn_00000000000000000000000002, epoch: 1 } }]
+    expect:
+      outcome: unknown_acceptance
+      intents: [{ key: phone-5-stop-int-9313, state: sent, authority: dmn_00000000000000000000000001 }]
+
+  - name: a retry never goes to another authority
+    client: [reconcile, { submit_same: phone-5-stop-int-9313 }]
+    expect:
+      outcome: reconciliation_required
+      reason: other_authority
+      intents: [{ key: phone-5-stop-int-9313, state: sent }]    # kept for its own authority
+      session: { daemon: dmn_00000000000000000000000002 }
+      daemon: { id: dmn_00000000000000000000000002, intents_posted: 0, lookups: 0, operations: 0, unguarded: 0 }
+
+pass:
+  - every request carried X-Sw-API: 1 and no Origin
+  - one Operation and one start effect for phone-1-start-int-9313 across every step
+  - no draft was ever posted

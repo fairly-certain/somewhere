@@ -1,0 +1,463 @@
+//! The instances the family runs on and how a write's arguments name one: each instance's
+//! kind and traits, the host's own, the Lease on a machine by its one name, and the target a
+//! machine name resolves to. Moved from `handlers.rs` unchanged.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use jiff::Timestamp;
+use serde_json::{Value, json};
+use sw_compose::FamilyDaemonSlot;
+use sw_compute::{
+    Captures, Cost, DataLocality, Economics, Executor, InstanceId, Inventory, InventoryPage,
+    InventoryQuery, Lifecycle, OperationContext, Preview, ProviderError, ProviderKind, Ready,
+};
+use sw_kernel_types::{Code, EffectError, ProviderClass};
+
+use crate::freshness::{InventoryFlightKey, InventoryFreshness, PollDecision, is_moving_state};
+use crate::reason;
+use crate::row::{MachineName, MachineRow};
+use crate::tombstone::ResurrectionAlert;
+
+/// One instance the family runs on: its kind and the traits it serves.
+#[derive(Clone)]
+pub(crate) struct Served {
+    pub(crate) kind: ProviderKind,
+    /// The instance's provider class, which every write on its machines inherits.
+    pub(crate) class: ProviderClass,
+    pub(crate) inventory: Option<Arc<dyn Inventory>>,
+    pub(crate) lifecycle: Option<Arc<dyn Lifecycle>>,
+    /// How the family runs the instance's machine lifecycle: from its verbs, through the
+    /// program it brings, or not at all.
+    pub(crate) provisioning: crate::provisioning::Provisioning,
+    pub(crate) ready: Option<Arc<dyn Ready>>,
+    /// Runs commands in a running machine that hosts a managed guest, never starting one:
+    /// the instance's executor where the composition root names it in `managed_guests`.
+    pub(crate) guest: Option<Arc<dyn Executor>>,
+    /// How the family learns the instance's machines' idleness.
+    pub(crate) idleness: Idleness,
+    /// Captures a stopped machine, restores one, and writes a capture's bytes to a file and
+    /// loads them back: checkpoint's and checkpoint export's verbs.
+    pub(crate) captures: Option<Arc<dyn Captures>>,
+    /// Runs a command in any running machine of the instance: a fork's identity stage.
+    pub(crate) executor: Option<Arc<dyn Executor>>,
+    /// Resolves HTTP(S) preview endpoints and in-memory auth headers for `machine.forward.v1`.
+    pub(crate) preview: Option<Arc<dyn Preview>>,
+    /// Its machines are given D2's broker channel, so a fork of a machine that hosts a managed
+    /// guest copies no credential: brokered access holds them on the host.
+    pub(crate) channel: bool,
+    /// The verbs that make a machine from a capture where the instance's program makes the
+    /// others (track D on Firecracker).
+    pub(crate) restores: Option<crate::provisioning::Verbs>,
+    pub(crate) data_locality: Option<DataLocality>,
+    pub(crate) cost: Option<Cost>,
+    pub(crate) economics: Option<Arc<dyn Economics>>,
+}
+
+/// How the family learns an instance's machines' idleness, which the idle sweep acts on.
+#[derive(Clone)]
+pub(crate) enum Idleness {
+    /// As the instance's inventory reports it, or not at all.
+    Reported,
+    /// By the busy probe the family runs in each running machine at every inventory read.
+    Probed(Arc<crate::idle::Probe>),
+}
+
+impl Served {
+    /// The instance's inventory read under the attempt `op` of the effect that reads it,
+    /// with each running machine's idleness measured when the family probes the instance.
+    pub(crate) async fn observe(
+        &self,
+        op: &OperationContext,
+        inventory: &Arc<dyn Inventory>,
+        query: InventoryQuery,
+    ) -> Result<InventoryPage, ProviderError> {
+        let mut page = inventory.observe(query).await?;
+        if let Idleness::Probed(probe) = &self.idleness {
+            probe.measure(op, &mut page).await;
+        }
+        Ok(page)
+    }
+}
+
+/// The instances the family runs on, by ID, and the host's own, which a bare machine name
+/// and a read without an `instance` argument mean.
+pub(crate) struct Instances {
+    pub(crate) host: InstanceId,
+    /// The host's name, which every row carries.
+    pub(crate) host_name: String,
+    pub(crate) by_id: BTreeMap<InstanceId, Served>,
+    pub(crate) daemon: FamilyDaemonSlot,
+    pub(crate) freshness: Arc<InventoryFreshness>,
+    /// Optional host-configured target `sw-guestd` version for computing `guest_update_available`.
+    pub(crate) target_guestd_version: Option<String>,
+    /// Observed or upgraded `sw-guestd` version keyed by canonical `<kind>/<name>`.
+    pub(crate) guestd_versions: Mutex<BTreeMap<String, String>>,
+    /// Durable owning Context IDs, staged pending alias removals, and load health (`machine-contexts.json`).
+    pub(crate) machine_contexts: Mutex<crate::handlers::contexts::MachineContextsState>,
+    /// Durable persistence path for `machine_contexts` (loaded synchronously on open).
+    pub(crate) machine_contexts_path: Option<PathBuf>,
+}
+
+/// One reconciled inventory observation for `inventory.observe.v1`.
+pub(crate) struct ObservedInventory {
+    pub(crate) rows: Vec<MachineRow>,
+    pub(crate) coverage: Value,
+    pub(crate) decision: PollDecision,
+    pub(crate) resurrected: Vec<ResurrectionAlert>,
+}
+
+/// What a machine Lease is held on: the machine's one name, the `machines` View's when it
+/// lists the machine under another spelling, else the name its instance gives it, so a
+/// Lease, the owner it creates and the resource fold agree before and after the View lists
+/// a machine (finding F44).
+pub(crate) fn machine_lease_on(instances: &Arc<Instances>) -> sw_kernel_types::LeaseOn {
+    let instances = instances.clone();
+    sw_kernel_types::LeaseOn::Derived(sw_kernel_types::DeriveLease(Arc::new(
+        move |arguments: &Value, machines: &dyn sw_kernel_types::MachineNames| {
+            let named = arguments
+                .get("machine")
+                .and_then(Value::as_str)
+                .filter(|m| !m.is_empty())?;
+            let viewed = machines.machine(named);
+            if viewed != named {
+                return Some(viewed);
+            }
+            let instance = arguments.get("instance").and_then(Value::as_str);
+            Some(instances.canonical(named, instance).unwrap_or(viewed))
+        },
+    )))
+}
+
+/// An exclusive Lease on the machine a write's arguments name, by its one name.
+pub(crate) fn machine_lease(
+    instances: &Arc<Instances>,
+    ttl: jiff::SignedDuration,
+) -> sw_kernel_types::LeaseDecl {
+    sw_kernel_types::LeaseDecl::on(
+        sw_kernel_types::ResourceKind::Resource,
+        sw_kernel_types::Mode::ExclusiveWrite,
+        machine_lease_on(instances),
+        ttl,
+    )
+}
+
+pub(crate) fn refused(reason: sw_kernel_types::Reason, message: String) -> EffectError {
+    EffectError {
+        code: Code::Failed,
+        reason,
+        message,
+        chain: Vec::new(),
+        retryable: false,
+    }
+}
+
+impl Instances {
+    /// The instance an `instance` argument names, or the host's own.
+    pub(crate) fn named(
+        &self,
+        instance: Option<&str>,
+    ) -> Result<(InstanceId, &Served), EffectError> {
+        let id = match instance {
+            Some(text) => InstanceId::new(text)
+                .map_err(|e| refused(reason::SW_MACHINE_INSTANCE_UNKNOWN, e.to_string()))?,
+            None => self.host.clone(),
+        };
+        let served = self.by_id.get(&id).ok_or_else(|| {
+            refused(
+                reason::SW_MACHINE_INSTANCE_UNKNOWN,
+                format!("this daemon has no provider instance {id}"),
+            )
+        })?;
+        Ok((id, served))
+    }
+
+    /// The class of the instance a write's `arguments` name, by which the kernel reads its
+    /// lookups: evidence only when the arguments name no instance this daemon has, since
+    /// such a write never reached a provider.
+    pub(crate) fn class_of(&self, arguments: &Value) -> ProviderClass {
+        let member = |name: &str| arguments.get(name).and_then(Value::as_str);
+        let Some(machine) = member("machine") else {
+            return ProviderClass::EvidenceOnly;
+        };
+        self.target(machine, member("instance"))
+            .map_or(ProviderClass::EvidenceOnly, |(_, served, _)| {
+                served.class.clone()
+            })
+    }
+
+    /// The one name a machine has for its whole life, as the `machines` View's rows name it:
+    /// `<kind>/<name>` on the instance the arguments name (finding F44). A machine being
+    /// created has no row yet, and a bare name kept as written would give it a second
+    /// identity, and a second owner, once a read lists it.
+    pub(crate) fn canonical(&self, machine: &str, instance: Option<&str>) -> Option<String> {
+        self.target(machine, instance)
+            .ok()
+            .map(|(_, served, name)| format!("{}/{}", served.kind, name.name))
+    }
+
+    /// The instance and machine a write names: the `instance` argument, else the one
+    /// instance of the kind the name is qualified with, else the host's own. A name
+    /// qualified with another kind than the instance's is refused.
+    pub(crate) fn target(
+        &self,
+        machine: &str,
+        instance: Option<&str>,
+    ) -> Result<(InstanceId, &Served, MachineName), EffectError> {
+        let name = MachineName::parse(machine)
+            .map_err(|e| refused(reason::SW_MACHINE_NAME_INVALID, e.to_string()))?;
+        // A qualifier names an instance by its ID, as the scenario files' `apple/int-9313`
+        // does, or by its kind, as a View row's `firecracker/int-7961` does.
+        let by_kind = |kind: &str| {
+            self.by_id
+                .keys()
+                .find(|id| id.as_str() == kind)
+                .or_else(|| {
+                    self.by_id
+                        .iter()
+                        .find(|(_, s)| s.kind.as_str() == kind)
+                        .map(|(id, _)| id)
+                })
+                .map(|id| id.as_str().to_owned())
+        };
+        let instance = match (instance, &name.kind) {
+            (Some(id), _) => Some(id.to_owned()),
+            (None, Some(kind)) => Some(by_kind(kind).ok_or_else(|| {
+                refused(
+                    reason::SW_MACHINE_INSTANCE_UNKNOWN,
+                    format!("this daemon has no {kind} instance for {name}"),
+                )
+            })?),
+            (None, None) => None,
+        };
+        let (id, served) = self.named(instance.as_deref())?;
+        if let Some(kind) = &name.kind
+            && kind != served.kind.as_str()
+            && kind != id.as_str()
+        {
+            return Err(refused(
+                reason::SW_MACHINE_NAME_INVALID,
+                format!(
+                    "{name} names a {kind} machine, and {id} is a {} instance",
+                    served.kind
+                ),
+            ));
+        }
+        Ok((id, served, name))
+    }
+
+    pub(crate) fn clock(&self) -> Arc<dyn sw_compute::Clock> {
+        Arc::new(sw_compute::SystemClock)
+    }
+
+    pub(crate) fn record_guestd_version(&self, qualified_machine: &str, version: &str) {
+        let trimmed = version.trim();
+        if trimmed.is_empty() || trimmed == "unknown" {
+            return;
+        }
+        self.guestd_versions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(qualified_machine.to_owned(), trimmed.to_owned());
+    }
+
+    pub(crate) fn observed_guestd_version(&self, qualified_machine: &str) -> Option<String> {
+        self.guestd_versions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(qualified_machine)
+            .cloned()
+    }
+
+    pub(crate) fn enrich_guestd_version(&self, row: &mut MachineRow) {
+        if row.guestd_version.is_none() {
+            row.guestd_version = self.observed_guestd_version(&row.machine);
+        }
+        if let (Some(observed), Some(target)) = (&row.guestd_version, &self.target_guestd_version) {
+            row.guest_update_available = Some(observed != target);
+        }
+    }
+
+    fn now(&self) -> Timestamp {
+        self.daemon
+            .get()
+            .map_or(Timestamp::UNIX_EPOCH, sw_compose::FamilyDaemon::now)
+    }
+
+    async fn observe_coalesced(
+        &self,
+        op: &OperationContext,
+        id: &InstanceId,
+        served: &Served,
+        inventory: &Arc<dyn Inventory>,
+        query: InventoryQuery,
+    ) -> Result<InventoryPage, ProviderError> {
+        let key = InventoryFlightKey::of(id.as_str(), &query);
+        self.freshness
+            .singleflight
+            .run(key, || {
+                let query = query.clone();
+                let inventory = inventory.clone();
+                async move { served.observe(op, &inventory, query).await }
+            })
+            .await
+    }
+
+    /// Reconciled inventory read for `inventory.observe.v1`: sends `If-None-Match` when an
+    /// ETag was cached, coalesces concurrent reads via singleflight, applies deletion
+    /// tombstones and in-flight local write-through projections, and computes the adaptive next
+    /// interval + zero-churn unchanged decision.
+    pub(crate) async fn observe_inventory(
+        &self,
+        op: &OperationContext,
+        id: &InstanceId,
+    ) -> Result<ObservedInventory, EffectError> {
+        let served = self.by_id.get(id).ok_or_else(|| {
+            refused(
+                reason::SW_MACHINE_INSTANCE_UNKNOWN,
+                format!("this daemon has no provider instance {id}"),
+            )
+        })?;
+        let inventory = served.inventory.clone().ok_or_else(|| {
+            refused(
+                reason::SW_MACHINE_INSTANCE_UNKNOWN,
+                format!("the {id} instance keeps no inventory"),
+            )
+        })?;
+        let query = InventoryQuery {
+            names: Vec::new(),
+            if_none_match: self.freshness.last_etag(id.as_str()),
+        };
+        let page = self
+            .observe_coalesced(op, id, served, &inventory, query)
+            .await?;
+        if !page.not_modified && !page.complete() {
+            let detail = page
+                .coverage
+                .iter()
+                .filter_map(|c| c.detail.clone())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(EffectError {
+                retryable: true,
+                ..refused(
+                    sw_compute::reason::SW_PROVIDER_READ_FAILED,
+                    format!("the {id} instance's inventory is incomplete: {detail}"),
+                )
+            });
+        }
+        let now = self.now();
+        let (raw_has_moving, raw_rows) = if page.not_modified {
+            (
+                false,
+                self.freshness.last_rows(id.as_str()).unwrap_or_default(),
+            )
+        } else {
+            let moving = page.resources.iter().any(|r| is_moving_state(&r.state));
+            let rows = page
+                .resources
+                .iter()
+                .map(|r| {
+                    MachineRow::of(&self.host_name, served.kind.as_str(), id, r)
+                        .with_preview_capable(served.preview.is_some())
+                })
+                .collect();
+            (moving, rows)
+        };
+        let mut reconciled = self
+            .freshness
+            .tombstones
+            .reconcile_rows(id.as_str(), raw_rows, now);
+        self.freshness.activity.project_rows(
+            id.as_str(),
+            &self.host_name,
+            served.kind.as_str(),
+            &mut reconciled.rows,
+        );
+        for row in &mut reconciled.rows {
+            self.enrich_guestd_version(row);
+            self.enrich_machine_context(row);
+        }
+        let decision = self.freshness.record_poll(
+            id.as_str(),
+            &reconciled.rows,
+            raw_has_moving,
+            page.etag.clone(),
+            page.not_modified,
+            !reconciled.resurrected.is_empty(),
+        );
+        Ok(ObservedInventory {
+            rows: reconciled.rows,
+            coverage: json!(page.coverage),
+            decision,
+            resurrected: reconciled.resurrected,
+        })
+    }
+
+    /// Every machine of the instance `id` as the machines View's rows, from a complete read
+    /// of its inventory under the attempt `op`, with the provider's coverage.
+    pub(crate) async fn listing(
+        &self,
+        op: &OperationContext,
+        id: &InstanceId,
+    ) -> Result<(Vec<MachineRow>, Value), EffectError> {
+        let served = self.by_id.get(id).ok_or_else(|| {
+            refused(
+                reason::SW_MACHINE_INSTANCE_UNKNOWN,
+                format!("this daemon has no provider instance {id}"),
+            )
+        })?;
+        let inventory = served.inventory.clone().ok_or_else(|| {
+            refused(
+                reason::SW_MACHINE_INSTANCE_UNKNOWN,
+                format!("the {id} instance keeps no inventory"),
+            )
+        })?;
+        let page = self
+            .observe_coalesced(op, id, served, &inventory, InventoryQuery::default())
+            .await?;
+        if !page.complete() {
+            let detail = page
+                .coverage
+                .iter()
+                .filter_map(|c| c.detail.clone())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(EffectError {
+                retryable: true,
+                ..refused(
+                    sw_compute::reason::SW_PROVIDER_READ_FAILED,
+                    format!("the {id} instance's inventory is incomplete: {detail}"),
+                )
+            });
+        }
+        let now = self.now();
+        let mut rows: Vec<MachineRow> = page
+            .resources
+            .iter()
+            .map(|r| {
+                MachineRow::of(&self.host_name, served.kind.as_str(), id, r)
+                    .with_preview_capable(served.preview.is_some())
+            })
+            .collect();
+        if op.capability.as_str() == sw_names::MACHINE_DELETE_V1
+            && let Some((del_instance, del_machine)) = self
+                .freshness
+                .activity
+                .in_flight_delete_for(op.attempt.operation)
+            && del_instance == id.as_str()
+        {
+            rows.retain(|r| r.fleet.name != del_machine && r.resource.id != del_machine);
+        }
+        let mut reconciled = self
+            .freshness
+            .tombstones
+            .reconcile_rows(id.as_str(), rows, now);
+        for row in &mut reconciled.rows {
+            self.enrich_guestd_version(row);
+            self.enrich_machine_context(row);
+        }
+        Ok((reconciled.rows, json!(page.coverage)))
+    }
+}

@@ -1,0 +1,85 @@
+{
+  "budget": {
+    "bytes": 16384,
+    "rows": 100
+  },
+  "contract_version": 9,
+  "contradictions": [],
+  "coverage": [
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "peers",
+      "status": "checked"
+    }
+  ],
+  "cursor": "dmn_00000000000000000000000001:1:9",
+  "fold": "sha256:6b2a47b604e4f70c38fa0a1f785de921401980d98b09bf0ad9db2a1d32c618a2",
+  "future_mesh_version": 2,
+  "omissions": {
+    "rows": 0
+  },
+  "rows": [
+    {
+      "address": "forge-linux",
+      "build": "forge 2026.12.0",
+      "bundles": [
+        {
+          "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "future_oci_mirror": "ghcr.io/fairlycertain",
+          "name": "forge-provider-hetzner",
+          "trust": "trusted",
+          "version": "1.3.0"
+        }
+      ],
+      "contexts": [
+        "default",
+        "cloud"
+      ],
+      "daemon": "dmn_00000000000000000000000001",
+      "display_name": "Linux authority",
+      "endpoints": [
+        "100.64.0.10:443"
+      ],
+      "enrolled_at": "2026-11-03T14:00:00Z",
+      "epoch": 1,
+      "future_region": "eu-west-1",
+      "login": "dev@example.com",
+      "mesh_weight": 100,
+      "node": "n_linux01",
+      "node_role": "server",
+      "protocols": {
+        "api_max": 9,
+        "api_min": 8,
+        "future_quic": 1,
+        "guest": 2,
+        "peers": "2026-11-08.1"
+      },
+      "release": {
+        "channel": "stable",
+        "future_signature": "ssh-ed25519",
+        "manifest_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        "platform": "linux-amd64",
+        "version": "v0.45.0"
+      },
+      "roles": [
+        "authority",
+        "catalogue"
+      ],
+      "self": true,
+      "tags": [],
+      "update_status": {
+        "future_wave": 2,
+        "quarantined": [
+          "v0.44.1"
+        ],
+        "state": "converged",
+        "target_version": "v0.45.0",
+        "updated_at": "2026-11-27T01:00:00Z"
+      }
+    }
+  ],
+  "view": "peers"
+}

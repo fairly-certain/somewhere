@@ -1,0 +1,4 @@
+// Read as unknown.rs by the mark counts' test: line 3 names a class no mark has.
+fn main() {}
+#[expect(clippy::disallowed_methods, reason = "debt(sleep): not a class")]
+fn wait() {}

@@ -1,0 +1,146 @@
+[
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"subject\":{\"enum\":[\"vpn\"],\"type\":\"string\"}},\"required\":[\"subject\"],\"type\":\"object\"}",
+    "input_digest": "sha256:174789ef0fcf817e922ce908da5f678eb64c24618b59cd56a7116556aa632fda",
+    "name": "readiness.check.vpn.v1",
+    "output": "{\"properties\":{\"steps\":{\"type\":\"array\"},\"subject\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:e5e703cb729ebb571a36382b3958012d50e209f89d2e78ee5081dec273046ea0"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "vpn.connect.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"binary\":{\"type\":\"string\"}},\"required\":[\"binary\"],\"type\":\"object\"}",
+    "input_digest": "sha256:ce812bc6da44234f1847a3d45848f7fc6ede628de85ec3bcbec19d208d72c027",
+    "name": "vpn.gateway.upgrade.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "vpn.observe.v1",
+    "output": "{\"properties\":{\"source\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:3bfc53e367d9d0d56ffd131b9da4fdc18b31e58a853c100a7dcb3dd3b61e7f12"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"vpn\":{\"type\":[\"string\",\"null\"]}},\"type\":\"object\"}",
+    "input_digest": "sha256:c5dbcb3eb47c644fb8a1279d0d87b0436351d7a53a900bae8ba4c9767274d091",
+    "name": "vpn.off.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"vpn\":{\"type\":[\"string\",\"null\"]}},\"type\":\"object\"}",
+    "input_digest": "sha256:c5dbcb3eb47c644fb8a1279d0d87b0436351d7a53a900bae8ba4c9767274d091",
+    "name": "vpn.on.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "reconcilable_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"action\":{\"enum\":[\"add\",\"remove\",\"exclude\",\"unexclude\"],\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"action\",\"name\"],\"type\":\"object\"}",
+    "input_digest": "sha256:bad230f96638c519b0071d50ca45df409d2172fb32f5ec4e1c576e271bd70076",
+    "name": "vpn.rule.change.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "vpn.rules.observe.v1",
+    "output": "{\"properties\":{\"source\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:3bfc53e367d9d0d56ffd131b9da4fdc18b31e58a853c100a7dcb3dd3b61e7f12"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "vpn.setup.cloud-machine.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "vpn.setup.gateway-agent.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "vpn.setup.gateway.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "vpn.setup.placement.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "vpn.setup.profile.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "vpn.setup.rename.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "vpn.setup.resolver-guards.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "vpn.setup.root-helper.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "vpn.setup.split-dns.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "vpn.setup.v1",
+    "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
+  }
+]

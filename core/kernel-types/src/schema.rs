@@ -1,0 +1,332 @@
+//! Full schema validation at admission (capabilities.md, "Registration and discovery": the
+//! dynamic envelope carries validated JSON, schemas cannot fetch remote references, and
+//! validation has size, depth and time limits; the contract's `SchemaDocument.limits`).
+//!
+//! A schema is compiled once, when it is parsed, as a JSON Schema 2020-12 document with
+//! `jsonschema`. Every reference outside the document is refused while it compiles, so a
+//! registered schema never fetches anything: a `$ref` to a URL fails the registration, and
+//! one into the document's own `$defs` resolves as written. A document over [`MAX_BYTES`]
+//! or nested deeper than [`MAX_DEPTH`] is refused before it compiles. Formats are
+//! annotations only, as 2020-12 says.
+//!
+//! The readings picked where the design is open:
+//!
+//! - The limits are Go's: 64 KiB and a depth of 16 levels of JSON nesting.
+//! - The time limit is the document's shape, not a clock: the kernel never reads a clock,
+//!   and a document within the size and depth limits, with no pattern compiled from an
+//!   argument, validates in bounded time. `max_validate_ms` stays a hypothesis.
+//! - A refusal names the first error by its place in the arguments, `/expect_status`, or
+//!   `the arguments` at the top.
+
+use std::fmt;
+use std::sync::Arc;
+
+use serde_json::Value;
+use sw_digest::{Digest, Schema};
+
+use crate::registry::RegistryError;
+
+/// A JSON Schema document and its digest, the schema Generation an Operation pins, compiled
+/// once for full validation at admission ([`crate::schema`]).
+#[derive(Debug, Clone)]
+pub struct SchemaDoc {
+    value: Value,
+    digest: Digest<Schema>,
+    compiled: Compiled,
+}
+
+/// Two schema documents are the same Generation when their digests are.
+impl PartialEq for SchemaDoc {
+    fn eq(&self, other: &Self) -> bool {
+        self.digest == other.digest
+    }
+}
+
+impl Eq for SchemaDoc {}
+
+impl SchemaDoc {
+    /// A schema from its JSON text. It must be an object with a canonical form that compiles
+    /// as JSON Schema 2020-12 within the size and depth limits, with no reference outside
+    /// itself.
+    pub fn parse(text: &str) -> Result<SchemaDoc, RegistryError> {
+        let value: Value =
+            serde_json::from_str(text).map_err(|e| RegistryError::Schema(e.to_string()))?;
+        let compiled = Compiled::compile(&value, text.len())
+            .map_err(|e| RegistryError::Schema(e.to_string()))?;
+        let digest =
+            sw_digest::digest::<Schema>(text).map_err(|e| RegistryError::Schema(e.to_string()))?;
+        Ok(SchemaDoc {
+            value,
+            digest,
+            compiled,
+        })
+    }
+
+    pub fn digest(&self) -> Digest<Schema> {
+        self.digest
+    }
+
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+
+    /// Checks `arguments` against the whole schema; the reason names the first problem and
+    /// where it is.
+    pub fn check(&self, arguments: &Value) -> Result<(), String> {
+        self.compiled.check(arguments)
+    }
+}
+
+/// The largest schema document the kernel compiles, in bytes of its text.
+pub const MAX_BYTES: usize = 64 << 10;
+
+/// The deepest JSON nesting a schema document may have.
+pub const MAX_DEPTH: usize = 16;
+
+/// Why a schema document is refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SchemaError {
+    #[error("a schema document is {0} bytes, over the {MAX_BYTES}-byte limit")]
+    TooLarge(usize),
+    #[error("a schema document nests {0} levels, past the limit of {MAX_DEPTH}")]
+    TooDeep(usize),
+    #[error("a schema is a JSON object")]
+    NotObject,
+    #[error("the schema does not compile: {0}")]
+    Invalid(String),
+}
+
+/// A schema compiled for validation.
+#[derive(Clone)]
+pub(crate) struct Compiled(Arc<jsonschema::Validator>);
+
+impl fmt::Debug for Compiled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Compiled")
+    }
+}
+
+/// The retriever every compilation uses: it fetches nothing.
+#[derive(Debug)]
+struct Refuse;
+
+#[derive(Debug)]
+struct Refused(String);
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} is outside the document; a schema never fetches",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for Refused {}
+
+impl jsonschema::Retrieve for Refuse {
+    fn retrieve(
+        &self,
+        uri: &jsonschema::Uri<String>,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        Err(Box::new(Refused(uri.as_str().to_owned())))
+    }
+}
+
+/// The deepest nesting of `value`: a scalar is 0, an empty object or array 1.
+fn depth(value: &Value) -> usize {
+    match value {
+        Value::Object(members) => 1 + members.values().map(depth).max().unwrap_or(0),
+        Value::Array(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => 0,
+    }
+}
+
+impl Compiled {
+    /// Compiles `value`, whose text is `bytes` long, within the limits.
+    pub(crate) fn compile(value: &Value, bytes: usize) -> Result<Compiled, SchemaError> {
+        if bytes > MAX_BYTES {
+            return Err(SchemaError::TooLarge(bytes));
+        }
+        if !value.is_object() {
+            return Err(SchemaError::NotObject);
+        }
+        let levels = depth(value);
+        if levels > MAX_DEPTH {
+            return Err(SchemaError::TooDeep(levels));
+        }
+        jsonschema::options()
+            .with_draft(jsonschema::Draft::Draft202012)
+            .with_retriever(Refuse)
+            .build(value)
+            .map(|v| Compiled(Arc::new(v)))
+            .map_err(|e| SchemaError::Invalid(e.to_string()))
+    }
+
+    /// Checks `instance`; the reason names the first error and where it is.
+    pub(crate) fn check(&self, instance: &Value) -> Result<(), String> {
+        match self.0.iter_errors(instance).next() {
+            None => Ok(()),
+            Some(error) => {
+                let at = error.instance_path().to_string();
+                let place = if at.is_empty() {
+                    "the arguments".to_owned()
+                } else {
+                    at
+                };
+                Err(match bound(error.kind(), error.instance()) {
+                    Some(measured) => format!("{place}: {measured}"),
+                    None => format!("{place}: {error}"),
+                })
+            }
+        }
+    }
+}
+
+/// A size bound the value broke, as its measure beside the bound, or `None` for any other
+/// error. The validator's own message quotes the whole value, which for a long string
+/// costs a reader its length again and never says by how much it is over.
+fn bound(kind: &jsonschema::error::ValidationErrorKind, value: &Value) -> Option<String> {
+    use jsonschema::error::ValidationErrorKind as Kind;
+    let (measure, unit) = match value {
+        Value::String(text) => (text.chars().count() as u64, "characters"),
+        Value::Array(items) => (items.len() as u64, "items"),
+        Value::Object(members) => (members.len() as u64, "members"),
+        Value::Null | Value::Bool(_) | Value::Number(_) => return None,
+    };
+    let (limit, over) = match kind {
+        Kind::MaxLength { limit } | Kind::MaxItems { limit } | Kind::MaxProperties { limit } => {
+            (*limit, true)
+        }
+        Kind::MinLength { limit } | Kind::MinItems { limit } | Kind::MinProperties { limit } => {
+            (*limit, false)
+        }
+        Kind::AdditionalItems { .. }
+        | Kind::AdditionalProperties { .. }
+        | Kind::AnyOf { .. }
+        | Kind::BacktrackLimitExceeded { .. }
+        | Kind::RegexEngineFailure { .. }
+        | Kind::Constant { .. }
+        | Kind::Contains
+        | Kind::ContentEncoding { .. }
+        | Kind::ContentMediaType { .. }
+        | Kind::Custom { .. }
+        | Kind::Enum { .. }
+        | Kind::ExclusiveMaximum { .. }
+        | Kind::ExclusiveMinimum { .. }
+        | Kind::FalseSchema
+        | Kind::Format { .. }
+        | Kind::FromUtf8 { .. }
+        | Kind::Maximum { .. }
+        | Kind::Minimum { .. }
+        | Kind::MultipleOf { .. }
+        | Kind::Not { .. }
+        | Kind::OneOfMultipleValid { .. }
+        | Kind::OneOfNotValid { .. }
+        | Kind::Pattern { .. }
+        | Kind::PropertyNames { .. }
+        | Kind::Required { .. }
+        | Kind::Type { .. }
+        | Kind::UnevaluatedItems { .. }
+        | Kind::UnevaluatedProperties { .. }
+        | Kind::UniqueItems
+        | Kind::Referencing(_) => return None,
+    };
+    Some(if over {
+        format!(
+            "{measure} {unit}, over the limit of {limit} by {}",
+            measure.saturating_sub(limit)
+        )
+    } else {
+        format!(
+            "{measure} {unit}, under the minimum of {limit} by {}",
+            limit.saturating_sub(measure)
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn compiled(schema: &Value) -> Result<Compiled, SchemaError> {
+        Compiled::compile(schema, schema.to_string().len())
+    }
+
+    #[test]
+    fn validation_reaches_below_the_top_level() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object", "required": ["url"], "additionalProperties": false,
+            "properties": {
+                "url": {"type": "string", "enum": ["http://status.test/"]},
+                "expect_status": {"type": "integer", "minimum": 100, "maximum": 599},
+                "body": {"type": "object", "properties": {"head": {"type": "string"}}, "required": ["head"]}
+            }
+        });
+        let s = compiled(&schema).unwrap();
+        assert!(s.check(&json!({"url": "http://status.test/"})).is_ok());
+        let enumerated = s.check(&json!({"url": "http://elsewhere/"})).unwrap_err();
+        assert!(enumerated.starts_with("/url: "), "{enumerated}");
+        let bounded = s
+            .check(&json!({"url": "http://status.test/", "expect_status": 42}))
+            .unwrap_err();
+        assert!(bounded.starts_with("/expect_status: "), "{bounded}");
+        let nested = s
+            .check(&json!({"url": "http://status.test/", "body": {}}))
+            .unwrap_err();
+        assert!(nested.starts_with("/body: "), "{nested}");
+        let top = s.check(&json!({})).unwrap_err();
+        assert!(top.starts_with("the arguments: "), "{top}");
+    }
+
+    /// Interface finding 4 of 2026-11-08: a refusal of a size bound names the measured size
+    /// beside the bound and never quotes the value back.
+    #[test]
+    fn a_broken_size_bound_names_the_measure_against_the_bound() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "minLength": 1, "maxLength": 2048},
+                "fields": {"type": "array", "maxItems": 2}
+            }
+        });
+        let s = compiled(&schema).unwrap();
+        let long = s.check(&json!({"text": "x".repeat(2926)})).unwrap_err();
+        assert_eq!(
+            long,
+            "/text: 2926 characters, over the limit of 2048 by 878"
+        );
+        let short = s.check(&json!({"text": ""})).unwrap_err();
+        assert_eq!(short, "/text: 0 characters, under the minimum of 1 by 1");
+        let many = s.check(&json!({"fields": [1, 2, 3]})).unwrap_err();
+        assert_eq!(many, "/fields: 3 items, over the limit of 2 by 1");
+    }
+
+    #[test]
+    fn a_reference_outside_the_document_is_refused_and_a_local_one_resolves() {
+        let remote = json!({"$ref": "https://example.test/schema.json"});
+        assert!(matches!(compiled(&remote), Err(SchemaError::Invalid(_))));
+        let local = json!({
+            "$defs": {"name": {"type": "string"}},
+            "type": "object", "properties": {"name": {"$ref": "#/$defs/name"}}
+        });
+        let s = compiled(&local).unwrap();
+        assert!(s.check(&json!({"name": 1})).is_err());
+        assert!(s.check(&json!({"name": "a"})).is_ok());
+    }
+
+    #[test]
+    fn size_and_depth_are_limited() {
+        let mut deep = json!({"type": "string"});
+        for _ in 0..MAX_DEPTH {
+            deep = json!({"type": "object", "properties": {"a": deep}});
+        }
+        assert!(matches!(compiled(&deep), Err(SchemaError::TooDeep(_))));
+        let wide = json!({"type": "object", "description": "x".repeat(MAX_BYTES)});
+        assert!(matches!(compiled(&wide), Err(SchemaError::TooLarge(_))));
+        assert_eq!(compiled(&json!([])).err(), Some(SchemaError::NotObject));
+    }
+}

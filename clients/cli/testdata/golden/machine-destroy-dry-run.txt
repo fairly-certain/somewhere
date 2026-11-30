@@ -1,0 +1,6 @@
+machine: base
+mount: /exact/base
+repositories checked: 2
+unsafe [protected-base] base seeds every clone and requires --force
+unsafe [dirty-repository] services/api: 2 uncommitted change(s)
+dry run: no machine was deleted

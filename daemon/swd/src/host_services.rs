@@ -1,0 +1,102 @@
+//! Composition-root registration of host-level services owned by `forged`:
+//! Git mirrors, artifact cache, Linux network gateway, the machine web proxy, and the
+//! `updates` View over the host updater's state.
+
+use std::sync::Arc;
+
+use sw_compute::{Clock, ProcessRunner};
+use sw_core::Composer;
+
+use crate::SwdError;
+use crate::config::Config;
+use crate::serve::Paths;
+
+pub(crate) fn register(
+    composer: &mut Composer,
+    runner: Arc<dyn ProcessRunner>,
+    clock: Arc<dyn Clock>,
+    paths: &Paths,
+    config: &Config,
+    extras: &dyn crate::serve::Extras,
+    roles: sw_extensions::Roles,
+) -> Result<
+    (
+        Arc<crate::web_proxy::WebProxy>,
+        Arc<crate::tickets::TicketSnapshots>,
+    ),
+    SwdError,
+> {
+    let follow_mirrors = extras.follow_mirrors();
+    let serve_web_proxy = extras.serve_web_proxy();
+    let convergence_hooks = extras.convergence_hooks();
+    let resolved_ctx = crate::contexts::active_context(&paths.config, config, None).ok();
+    let ctx_name = resolved_ctx.as_ref().map(|r| r.name.clone());
+    let integrations = resolved_ctx
+        .as_ref()
+        .and_then(|r| r.config.as_ref())
+        .and_then(|c| c.integrations.clone());
+    let has_mirror_base = !config.gitlab.ssh_base_url.trim().is_empty()
+        || integrations
+            .as_ref()
+            .and_then(|i| i.gitlab_ssh_base_url.as_deref())
+            .is_some_and(|s| !s.trim().is_empty());
+    crate::mirror::register(
+        composer,
+        runner.clone(),
+        clock.clone(),
+        crate::mirror::Settings {
+            home: paths.home.clone(),
+            context: ctx_name.clone(),
+            integrations: integrations.clone(),
+            gitlab_ssh_base: config.gitlab.ssh_base_url.clone(),
+            interval: config.machines.mirror_refresh()?,
+            follow: follow_mirrors && has_mirror_base,
+        },
+    )?;
+    crate::artifacts::register(composer, runner.clone(), clock.clone(), paths.home.clone())?;
+    crate::gateway::register(composer, runner.clone(), clock.clone(), paths.state.clone())?;
+    let web_proxy = crate::web_proxy::register(
+        composer,
+        runner.clone(),
+        clock.clone(),
+        paths.home.clone(),
+        serve_web_proxy,
+        Some(".config/somewhere/routes"),
+    )?;
+    crate::bases::register(composer, runner.clone())?;
+    crate::host_setup::register(composer, runner.clone())?;
+    crate::vpn_web::register(composer, runner.clone())?;
+    crate::vpn_ops::register(
+        composer,
+        runner.clone(),
+        paths.home.clone(),
+        paths.config.clone(),
+    )?;
+    crate::vpn_boat::register(composer, runner)?;
+    let ticket_settings =
+        crate::tickets::TicketSettings::from_context(ctx_name.as_deref(), integrations.as_ref());
+    let follow_tickets = follow_mirrors && ticket_settings.is_configured();
+    let ticket_snapshots = crate::tickets::register_with_roles(
+        composer,
+        follow_tickets,
+        ticket_settings,
+        Some(roles.clone()),
+    )?;
+    crate::contexts::register(composer, paths, config)?;
+    crate::bundle_registry::register_with_roles(
+        composer,
+        paths,
+        config,
+        clock.clone(),
+        Some(roles),
+    )?;
+    crate::updates::register_with_hooks(
+        composer,
+        config,
+        &paths.home,
+        clock,
+        follow_mirrors,
+        convergence_hooks,
+    )?;
+    Ok((web_proxy, ticket_snapshots))
+}

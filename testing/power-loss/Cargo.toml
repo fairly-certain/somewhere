@@ -1,0 +1,31 @@
+[package]
+name = "sw-power-loss"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Test only: an SQLite VFS over the default one that records each store file's writes and syncs and puts the files back to what a power loss could leave (finding F80). Never linked into forged."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The same bundled SQLite forge-store links, so the VFS registers in the store's SQLite.
+rusqlite.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# The workspace's lints with unsafe code denied rather than forbidden: the VFS in vfs.rs
+# implements SQLite's C interface and allows it there, each block with its SAFETY comment.
+# boundary.toml records the override.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+print_stdout = "deny"
+undocumented_unsafe_blocks = "deny"

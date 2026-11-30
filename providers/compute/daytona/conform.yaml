@@ -1,0 +1,12 @@
+# Conformance configuration for the Daytona TypeScript compute provider.
+# Set DAYTONA_API_KEY in the environment; forge passes it to forge-broker
+# so the provider process never holds the raw API key.
+configuration:
+  size: small
+  region: eu
+  auto_stop_minutes: 15
+
+credentials:
+  daytona-api: DAYTONA_API_KEY
+  daytona-toolbox-eu: DAYTONA_API_KEY
+  daytona-toolbox-us: DAYTONA_API_KEY

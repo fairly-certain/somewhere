@@ -1,0 +1,15 @@
+{
+  "name": "ts-desk-app",
+  "version": "1.0.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "description": "Forge eval fixture: six library scanning desks over a shared session state machine. Zero dependencies; runs with Node's built-in test runner and type stripping.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "typecheck": "tsc --noEmit"
+  }
+}

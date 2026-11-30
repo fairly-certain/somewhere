@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f3f5f8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0b0e13" media="(prefers-color-scheme: dark)">
+<title>Work VPN</title>
+<!-- The page's Content-Security-Policy blocks inline styles, so styles live in app.css. -->
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main>
+<header class="brand">
+  <div class="brand-mark" aria-hidden="true">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6z"/><path d="M9 12l2 2 4-4"/></svg>
+  </div>
+  <div>
+    <h1>Work VPN</h1>
+    <p>Forge gateway</p>
+  </div>
+</header>
+
+<p id="message" class="message" role="status" aria-live="polite" hidden></p>
+
+<section id="pair" class="card" hidden>
+  <h2>Pair this device</h2>
+  <p class="lead">Enter the pairing code shown on your Mac. You only need to do this once per device.</p>
+  <form id="pair-form" novalidate>
+    <label for="pair-code">Pairing code</label>
+    <input id="pair-code" class="code-input" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" enterkeyhint="go" maxlength="11" placeholder="XXXXX-XXXXX" required>
+    <button id="pair-button" class="button" type="submit">Pair device</button>
+  </form>
+  <p class="hint">No code? On the Mac, run <code>sw vpn web pair --name NAME</code>.</p>
+</section>
+
+<section id="status" hidden>
+  <div class="card status">
+    <div id="state-icon" class="status-icon warn" aria-hidden="true"></div>
+    <div>
+      <div id="state" class="state">Checking…</div>
+      <div id="detail" class="muted"></div>
+    </div>
+  </div>
+  <form id="code-form" class="card" novalidate hidden>
+    <h2>Enter a fresh code</h2>
+    <p class="lead">The work VPN is asking for a new code from your authenticator app.</p>
+    <label for="code">Work VPN code</label>
+    <input id="code" class="code-input" inputmode="numeric" autocomplete="one-time-code" autocorrect="off" spellcheck="false" enterkeyhint="send" placeholder="••••••" required>
+    <button id="code-button" class="button" type="submit">Send code</button>
+  </form>
+  <div id="connect-card" class="card" hidden>
+    <p class="muted">Connecting asks the work server for a login. Every device using the gateway shares this connection.</p>
+    <button id="connect" class="button" type="button">Connect to work</button>
+  </div>
+  <div class="card">
+    <div class="health-title">Gateway health</div>
+    <div id="health" class="muted">Checking…</div>
+  </div>
+</section>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

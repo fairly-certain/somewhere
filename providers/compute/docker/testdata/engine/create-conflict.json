@@ -1,0 +1,36 @@
+{
+  "recorded_at": "2026-11-10T16:32:40Z",
+  "request": {
+    "body": {
+      "Cmd": [
+        "sh",
+        "-c",
+        "trap 'exit 0' TERM; while true; do sleep 1; done"
+      ],
+      "HostConfig": {
+        "Memory": 67108864
+      },
+      "Image": "busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec",
+      "Labels": {
+        "dev.fairlycertain.somewhere.attempt": "0123456789abcdef0123456789abcdef",
+        "dev.fairlycertain.somewhere.instance": "recording",
+        "dev.fairlycertain.somewhere.resource": "rec"
+      }
+    },
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "method": "POST",
+    "path": "/v1.56/containers/create?name=forge-docker-test-rec"
+  },
+  "response": {
+    "body": {
+      "message": "Conflict. The container name \"/forge-docker-test-rec\" is already in use by container \"feed000000030000000000000000000000000000000000000000000000000000\". You have to remove (or rename) that container to be able to reuse that name."
+    },
+    "headers": {
+      "Api-Version": "1.56",
+      "Content-Type": "application/json"
+    },
+    "status": 409
+  }
+}

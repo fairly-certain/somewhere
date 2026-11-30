@@ -1,0 +1,267 @@
+//! `compute.advise.v1`: single-call `< 1 ms` cached host-pressure + placement intent router
+//! with Law 8 pre-commit command-argument redaction.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use serde_json::json;
+use sw_compute::HostPressure;
+use sw_kernel_types::{EffectCall, Refusal};
+use sw_verb::{Described, Ran, RepeatableRead, Unreadable, Verb};
+
+use crate::Family;
+use crate::advise_decision::{DecisionCtx, refused_from_allowance, refused_no_fit};
+pub(crate) use crate::advise_sanitize::{redact_arguments, sanitize_command_head};
+use crate::advise_types::{
+    AdviceMade, AdviseArguments, AdviseHostPressure, AdviseMode, describe_args, infer_memory_mib,
+    infer_shape, is_local_row,
+};
+use crate::allowance::{active_billing_alerts, active_sandbox_count, enforce_compute_allowance};
+use crate::failure::{ComputeFailure, reason as compute_reason};
+use crate::placement::{FleetProvider, Ledger, Owned, compose_fleet_with_alerts};
+use crate::plan::{ledgers, owned, provider_rows};
+use crate::providers::ProviderRow;
+use crate::requirements::Locality;
+
+/// `compute.advise.v1`.
+#[derive(Debug)]
+pub(crate) struct AdviseRead {
+    pub(crate) family: Arc<Family>,
+}
+
+impl Verb for AdviseRead {
+    const NAME: &'static str = "compute.advise.v1";
+    type Input = AdviseArguments;
+    type Output = AdviceMade;
+    type Class = RepeatableRead;
+    type Failure = ComputeFailure;
+    type Mode = sw_verb::Plain;
+
+    fn describe() -> Described {
+        Described::new(
+            "Advise local, bound-sandbox, included-pool, or PAYG placement.",
+            "Before a build or test when choosing local vs remote compute.",
+        )
+        .avoid_when("Target is already pinned.")
+        .prerequisite(
+            "workload inputs",
+            Some("Set workload, command, or memory_mib."),
+        )
+        .example(json!({"workload": "rust-check", "memory_mib": 8192, "mode": "auto"}))
+        .arguments(&describe_args())
+    }
+
+    fn unreadable(e: Unreadable) -> Self::Failure {
+        ComputeFailure::Plan(Refusal::new(
+            sw_kernel_types::Code::Failed,
+            compute_reason::SW_REQUEST_ADVISE,
+            e.redacted(),
+        ))
+    }
+
+    async fn run(
+        &self,
+        args: AdviseArguments,
+        call: EffectCall<'_>,
+    ) -> Result<Ran<AdviceMade>, ComputeFailure> {
+        let daemon = self.family.daemon()?;
+        if let Some(budget) = args.budget_per_hour
+            && (!budget.is_finite() || budget < 0.0)
+        {
+            return Err(ComputeFailure::Plan(Refusal::new(
+                sw_kernel_types::Code::Failed,
+                compute_reason::SW_REQUEST_ADVISE,
+                "budget_per_hour must be a finite number of zero or more",
+            )));
+        }
+
+        let cmd_head = args
+            .command_class
+            .as_deref()
+            .map(sanitize_command_head)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                args.command
+                    .as_deref()
+                    .map(sanitize_command_head)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_default();
+
+        let memory_mib = infer_memory_mib(&args, &cmd_head);
+        let shape = infer_shape(&args, &cmd_head);
+        let mode = args.mode.unwrap_or(AdviseMode::Auto);
+
+        let me = daemon.info().id.to_string();
+        let mut rows = provider_rows(daemon).await?;
+        let live_pressure = self.inject_live_host_pressure(&mut rows);
+        let ledgers_map = ledgers(daemon).await?;
+        let owned_map = owned(daemon).await?;
+        let alerts = active_billing_alerts(&self.family, daemon).await;
+        let active_sandboxes = active_sandbox_count(daemon).await;
+
+        let fleet_rows: Vec<FleetProvider> = rows
+            .iter()
+            .cloned()
+            .map(|row| FleetProvider {
+                owner: me.clone(),
+                row,
+            })
+            .collect();
+        let fleet_ledgers: BTreeMap<(String, String), Ledger> = ledgers_map
+            .into_iter()
+            .map(|(inst, l)| ((me.clone(), inst), l.active_at(daemon.now())))
+            .collect();
+        let fleet_owned: BTreeMap<(String, String), Owned> = owned_map
+            .into_iter()
+            .map(|(inst, o)| ((me.clone(), inst), o))
+            .collect();
+
+        let ctx = DecisionCtx {
+            family: &self.family,
+            args: &args,
+            cmd_head: &cmd_head,
+            memory_mib,
+            shape,
+            live_pressure: live_pressure.as_ref(),
+            hp_summary: live_pressure.as_ref().map(AdviseHostPressure::from),
+            fleet_rows: &fleet_rows,
+            me: &me,
+            fleet_ledgers: &fleet_ledgers,
+            fleet_owned: &fleet_owned,
+            alerts: &alerts,
+            active_sandboxes,
+            now: daemon.now(),
+            delegation: call.delegation,
+        };
+        let advice = decide(&ctx, mode)?;
+
+        let summary = format!(
+            "Advice: {}{}. {}",
+            advice.decision,
+            advice
+                .instance
+                .as_deref()
+                .map_or_else(String::new, |i| format!(" ({i})")),
+            advice.reason
+        );
+        let native = json!({
+            "decision": advice.decision,
+            "instance": advice.instance,
+            "command_class": (!cmd_head.is_empty()).then_some(&cmd_head),
+            "needs_approval": advice.needs_approval,
+        });
+        Ok(Ran::new(advice, native, summary))
+    }
+}
+
+impl AdviseRead {
+    fn inject_live_host_pressure(&self, rows: &mut [ProviderRow]) -> Option<HostPressure> {
+        let mut live = None;
+        for row in rows.iter_mut() {
+            if let Some(inst) = self.family.instance(&row.instance)
+                && let Some(src) = &inst.host_pressure
+            {
+                let hp = src.pressure();
+                row.host_pressure = Some(hp.clone());
+                if live.is_none() || row.primary {
+                    live = Some(hp);
+                }
+            }
+        }
+        live.or_else(|| rows.iter().find_map(|r| r.host_pressure.clone()))
+    }
+}
+
+fn decide(ctx: &DecisionCtx<'_>, mode: AdviseMode) -> Result<AdviceMade, ComputeFailure> {
+    // 1. Reuse existing bound sandbox if healthy and matching constraints.
+    if let Some(advice) = ctx.try_reuse_bound(mode) {
+        return Ok(advice);
+    }
+
+    // 2. Trivial < 15s commands short-circuit to local unless remote forced.
+    if let Some(advice) = ctx.try_trivial_local(mode) {
+        return Ok(advice);
+    }
+
+    // 3. Filter rows according to mode, then plan without silent PAYG fallback.
+    let scoped_rows: Vec<FleetProvider> = match mode {
+        AdviseMode::Local => ctx
+            .fleet_rows
+            .iter()
+            .filter(|r| is_local_row(&r.row))
+            .cloned()
+            .collect(),
+        AdviseMode::Remote => ctx
+            .fleet_rows
+            .iter()
+            .filter(|r| !is_local_row(&r.row))
+            .cloned()
+            .collect(),
+        AdviseMode::Auto => ctx.fleet_rows.to_vec(),
+    };
+    let prefer_remote = match mode {
+        AdviseMode::Remote => Some(true),
+        AdviseMode::Local => Some(false),
+        AdviseMode::Auto => None,
+    };
+    let locality = (mode == AdviseMode::Local).then_some(Locality::Local);
+    let initial_allow_payg = if ctx.args.allow_payg == Some(true) {
+        None
+    } else {
+        Some(false)
+    };
+    let req = ctx.base_req(initial_allow_payg, locality.clone(), prefer_remote);
+    let plan = compose_fleet_with_alerts(
+        req,
+        &scoped_rows,
+        ctx.me,
+        ctx.fleet_ledgers,
+        ctx.fleet_owned,
+        ctx.alerts,
+        ctx.now,
+        ctx.family.contract_version,
+    )
+    .map_err(ComputeFailure::Plan)?;
+
+    if let Some(sel) = &plan.selected
+        && let Some(cand) = plan
+            .candidates
+            .iter()
+            .find(|c| c.owner == sel.owner && c.instance == sel.instance)
+    {
+        let row = scoped_rows
+            .iter()
+            .find(|r| r.row.instance == sel.instance)
+            .map(|r| &r.row);
+        if let Err(ComputeFailure::Allowance(msg)) = enforce_compute_allowance(
+            ctx.delegation,
+            ctx.family.default_allowance.as_ref(),
+            row,
+            ctx.family.instance(&sel.instance),
+            Some(ctx.memory_mib),
+            ctx.args.shards,
+            None,
+            ctx.active_sandboxes,
+        ) {
+            return Ok(refused_from_allowance(
+                &sel.instance,
+                &sel.owner,
+                cand,
+                row,
+                ctx.hp_summary.clone(),
+                msg,
+                plan.plan_digest,
+                true,
+            ));
+        }
+        return Ok(ctx.advice_from_selection(&plan, cand, row, &scoped_rows));
+    }
+
+    // 4. Nothing fit without PAYG: check whether PAYG would fit -> ask_approval (zero silent spend).
+    if let Some(advice) = ctx.try_payg_approval(&scoped_rows, locality, prefer_remote) {
+        return Ok(advice);
+    }
+
+    Ok(refused_no_fit(ctx.hp_summary.clone(), &plan))
+}

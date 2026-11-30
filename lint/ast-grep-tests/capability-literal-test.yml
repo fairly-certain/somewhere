@@ -1,0 +1,93 @@
+id: no-capability-literal-go
+valid:
+  - const c = capability.MachineStartV1
+  - var prefixes = []string{"machine.", "kernel.operation."}
+  - var f = fmt.Sprintf("%s.v%d", name, 1)
+  # A capability inside a longer text, such as YAML in a raw string.
+  - |
+    var yaml = `- {action: "kernel.daemon.enroll.v1"}`
+  - var url = "gopkg.in/yaml.v3"
+  - var s = "machine.start.v1 is the start"
+invalid:
+  - const c = "machine.start.v1"
+  - |
+    var m = map[string]string{"machine.idle-sweep.v1": "sweep"}
+  - var c = `kernel.operation.give-way.v1`
+  - f("vpn.setup.split-dns.v12")
+---
+# ast-grep test applies no ast-grep-ignore suppression, so a marked line is no case here: the
+# marked sites in the tree are, since make ast-grep scans with
+# --error=unused-suppression, which fails on a mark that covers nothing.
+id: no-capability-literal-rust
+valid:
+  - const C = sw_names::MACHINE_START_V1;
+  - |
+    impl Verb for Borrow { const NAME: &'static str = "pool.borrow.v1"; }
+  - |
+    impl sw_verb::Verb for Borrow { const NAME: &'static str = "pool.borrow.v1"; }
+  - |
+    impl<S: Spec> Verb for Setup<S> { const NAME: &'static str = "vpn.setup.v1"; }
+  - let prefix = "machine.";
+  - let s = format!("{name}.v1");
+  - |
+    #[cfg(test)] mod tests { fn f() { let _ = "machine.start.v1"; } }
+  - |
+    #[test] fn t() { let _ = "machine.start.v1"; }
+  - |
+    #[cfg(all(test, feature = "fake"))] fn f() { let _ = "machine.start.v1"; }
+  - |
+    #[tokio::test] async fn t() { let _ = "machine.start.v1"; }
+  # A variants! entry's name, which the macro makes the variant's const NAME.
+  - |
+    sw_verb::variants! { pub(crate) Start = "machine.start.v1", ReconcilableWrite, described(of(Self::NAME)); }
+  - |
+    variants! { Off = "vpn.off.v1", IdempotentWrite, Described::new("Turn it off"); }
+  - |
+    sw_verb::variants! {
+        /// `vpn.off.v1`.
+        pub(crate) Off = "vpn.off.v1", IdempotentWrite, of(Self::NAME);
+        /// `vpn.on.v1`.
+        pub(crate) On = "vpn.on.v1", IdempotentWrite, of(Self::NAME);
+    }
+  - |
+    const C: &str = sw_names::KERNEL_OPERATION_UNDO_V1;
+  - let pattern = "kernel.operation.*";
+  - let s = "machine.start.v1 is the start";
+invalid:
+  - fn f() { dispatch("machine.start.v1"); }
+  - |
+    const START: &str = "machine.start.v1";
+  - |
+    pub(crate) const FORK: &str = "machine.fork.v1";
+  - |
+    fn f() { let _ = json!({ "capability": "machine.idle-sweep.v1" }); }
+  - |
+    fn f(c: &str) -> u8 { match c { "kernel.operation.cancel.v1" | "kernel.operation.steer.v1" => 1, _ => 0 } }
+  - |
+    const ALL: [&str; 2] = ["machine.create.v1", "machine.provision.v1"];
+  - |
+    fn f() -> bool { capability == "vpn.setup.split-dns.v12" }
+  # Code under a feature is not a test, nor is code a production build compiles when the
+  # feature is on.
+  - |
+    #[cfg(feature = "fake")] fn f() { let _ = "machine.start.v1"; }
+  - |
+    #[cfg(any(test, feature = "fake"))] fn f() { let _ = "machine.start.v1"; }
+  # A const NAME outside a Verb impl: at module level, or in another trait's impl.
+  - |
+    const NAME: &str = "machine.start.v1";
+  - |
+    impl Capability for Start { const NAME: &'static str = "machine.start.v1"; }
+  - |
+    impl ReadVerb for Start { const NAME: &'static str = "machine.start.v1"; }
+  # A literal in a variants! entry's describe expression is not its name.
+  - |
+    sw_verb::variants! { Start = "machine.start.v1", ReconcilableWrite, of("machine.stop.v1"); }
+  # A literal after a later `=` in a variants! entry is not its name.
+  - |
+    sw_verb::variants! { Start = "machine.revert.v1", ReconcilableWrite, of("machine.refresh.v1"), extra = "machine.create.v1"; }
+  - |
+    sw_verb::variants! { A = "machine.start.v1", C, of(Self::NAME); B = "machine.stop.v1", C, of(Self::NAME), x = "machine.create.v1"; }
+  # Another macro's entry is not a variant's name.
+  - |
+    reasons! { Start = "machine.start.v1", }

@@ -1,0 +1,49 @@
+[package]
+name = "sw-scenario"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The scenario runner: the strict loader, the world with its fake provider and truth ledger, the thirteen invariants, the property steps and the crash sweep."
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The crash sweep and the planted bug it must catch. The kernel's fault hook itself is
+# always on here, because the scenario files' own faults fire at journal boundaries. The
+# power-loss sweep's VFS and the store's planted unsynced commits come with it (F80).
+faults = ["dep:sw-power-loss", "dep:sw-store", "sw-store/faults"]
+
+[dependencies]
+# The world drives kernels through the fault hook at every journal boundary: the files'
+# kill_daemon and delay_read fire there, as the sweep's kills do.
+sw-kernel = { path = "../../core/kernel", features = ["faults"] }
+sw-digest = { path = "../../core/digest" }
+# The world's provider: every daemon's capabilities run over the fake kind's consumer traits,
+# and the files' delays and worker kills are its fault points.
+sw-compute = { path = "../../core/compute" }
+sw-names = { path = "../../core/names" }
+sw-provider-fake = { path = "../../testing/provider-fake", features = ["faults"] }
+# Checkpoint export and import (F156): the world's export and import run the machines family's
+# own code for the directory, its verification and the import's load.
+sw-family-machines = { path = "../../families/machines" }
+# The power-loss sweep (F80): the VFS that drops unsynced writes, and the store whose Full
+# commits a planted bug leaves unsynced. Only the faults feature takes them.
+sw-power-loss = { path = "../../testing/power-loss", optional = true }
+sw-store = { path = "../../core/store", optional = true }
+jiff.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+sw-core = { path = "../../core/driver", features = ["faults"] }
+sw-family-compute = { path = "../../families/compute" }
+sw-verb = { path = "../../core/verb" }
+proptest.workspace = true
+rusqlite.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "macros"] }
+
+[lints]
+workspace = true

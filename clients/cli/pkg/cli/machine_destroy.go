@@ -1,0 +1,755 @@
+package cli
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path"
+	"slices"
+	"strings"
+
+	"github.com/fairly-certain/somewhere/clients/cli/internal/reference"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
+	"github.com/spf13/cobra"
+)
+
+// guestDestroyProbeScript inspects git repositories and workspace files directly on the
+// guest using POSIX sh and git across:
+//   - /workspace (where `sw up` syncs by default) and the optional SOMEWHERE_WORKSPACE_ROOT,
+//   - any explicit checkout roots passed in "$@" (active `workspace.checkout` claims and
+//     matched project manifest workdirs),
+//   - standard $HOME workspace roots ($HOME/workspace, $HOME/projects, $HOME/stack,
+//     $HOME/repos, $HOME/code, $HOME/src, $HOME/work), and
+//   - git repositories directly under $HOME ($HOME/.git and $HOME/*/.git).
+//
+// It has zero dependency on any companion binary and fails closed whenever a workspace
+// directory or claimed checkout root cannot be read or traversed, is missing when claimed,
+// or contains files that cannot be verified as clean, unstashed, and pushed.
+const guestDestroyProbeScript = `set -u
+json_escape() {
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/	/\\t/g' | tr '\n\r' '  '
+}
+
+repos_json=""
+repos_sep=""
+uninspected_json=""
+uninspected_sep=""
+
+display_path() {
+  case "$1" in
+    "$HOME") printf '.' ;;
+    "$HOME"/*) printf '%s' "${1#"$HOME/"}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+add_uninspected() {
+  p=$(json_escape "$1")
+  d=$(json_escape "$2")
+  uninspected_json="${uninspected_json}${uninspected_sep}{\"path\":\"${p}\",\"detail\":\"${d}\"}"
+  uninspected_sep=","
+}
+
+add_repo() {
+  p=$(json_escape "$1")
+  ch="$2"
+  un="$3"
+  st="$4"
+  cm=$(json_escape "$5")
+  repos_json="${repos_json}${repos_sep}{\"path\":\"${p}\",\"present\":true,\"changed\":${ch},\"unpushed\":${un},\"stashed\":${st},\"commit\":\"${cm}\"}"
+  repos_sep=","
+}
+
+tmp_candidates=$(mktemp)
+tmp_scan_roots=$(mktemp)
+tmp_repos=$(mktemp)
+tmp_roots=$(mktemp)
+tmp_seen_repos=$(mktemp)
+tmp_raw=$(mktemp)
+tmp_err=$(mktemp)
+trap 'rm -f "$tmp_candidates" "$tmp_scan_roots" "$tmp_repos" "$tmp_roots" "$tmp_seen_repos" "$tmp_raw" "$tmp_err"' EXIT
+
+default_root="$1"
+shift
+
+add_candidate() {
+  c="$1"
+  [ -n "$c" ] || return 0
+  if [ "$c" != "/" ]; then
+    c="${c%/}"
+  fi
+  printf '%s\n' "$c" >> "$tmp_candidates"
+}
+
+has_content=0
+
+# 1. Explicit expected checkout roots from active workspace.checkout claims / matched manifest.
+for req_root in "$@"; do
+  [ -n "$req_root" ] || continue
+  if [ "$req_root" != "/" ]; then
+    req_root="${req_root%/}"
+  fi
+  rel=$(display_path "$req_root")
+  if [ ! -e "$req_root" ] && [ ! -L "$req_root" ]; then
+    has_content=1
+    add_uninspected "$rel" "claimed checkout directory is missing in guest"
+    continue
+  fi
+  add_candidate "$req_root"
+done
+
+# 2. Default sw up workspace root (/workspace) and standard $HOME workspace roots.
+add_candidate "$default_root"
+add_candidate "${SOMEWHERE_WORKSPACE_ROOT:-}"
+for std_root in "$HOME/workspace" "$HOME/projects" "$HOME/stack" "$HOME/repos" "$HOME/code" "$HOME/src" "$HOME/work"; do
+  add_candidate "$std_root"
+done
+
+# 3. Git repositories directly at $HOME or $HOME/<repo> (without flagging standard dotfiles).
+if [ -e "$HOME/.git" ] || [ -L "$HOME/.git" ]; then
+  add_candidate "$HOME"
+fi
+for d in "$HOME"/*; do
+  [ -e "$d" ] || [ -L "$d" ] || continue
+  if [ -e "$d/.git" ] || [ -L "$d/.git" ]; then
+    add_candidate "$d"
+  fi
+done
+
+# Deduplicate exact candidate paths while preserving discovery order.
+: > "$tmp_scan_roots"
+while IFS= read -r cand; do
+  [ -n "$cand" ] || continue
+  already=0
+  while IFS= read -r prev; do
+    [ -n "$prev" ] || continue
+    if [ "$cand" = "$prev" ]; then
+      already=1
+      break
+    fi
+  done < "$tmp_scan_roots"
+  if [ "$already" -eq 0 ]; then
+    printf '%s\n' "$cand" >> "$tmp_scan_roots"
+  fi
+done < "$tmp_candidates"
+
+while IFS= read -r root; do
+  [ -n "$root" ] || continue
+  if [ -e "$root" ] || [ -L "$root" ]; then
+    rel=$(display_path "$root")
+    if [ ! -d "$root" ] || [ -L "$root" ] || [ ! -r "$root" ] || [ ! -x "$root" ]; then
+      has_content=1
+      add_uninspected "$rel" "workspace directory exists but cannot be read or traversed"
+      continue
+    fi
+    : > "$tmp_raw"
+    : > "$tmp_err"
+    find_rc=0
+    find "$root" -mindepth 1 -maxdepth 1 >"$tmp_raw" 2>"$tmp_err" || find_rc=$?
+    if [ "$find_rc" -ne 0 ] || [ -s "$tmp_err" ]; then
+      has_content=1
+      add_uninspected "$rel" "workspace directory exists but cannot be read or traversed"
+    elif [ -s "$tmp_raw" ]; then
+      has_content=1
+    fi
+  fi
+done < "$tmp_scan_roots"
+
+if [ "$has_content" -eq 0 ]; then
+  printf '{"repositories":[],"workspace_absent":true}\n'
+  exit 0
+fi
+
+if ! command -v git >/dev/null 2>&1; then
+  add_uninspected "" "git is not available in the guest to inspect existing workspace directories"
+  printf '{"repositories":[],"workspace_absent":false,"uninspected":[%s]}\n' "$uninspected_json"
+  exit 0
+fi
+
+is_repo_or_inside() {
+  p="$1"
+  while IFS= read -r r; do
+    [ -n "$r" ] || continue
+    case "$p" in
+      "$r"|"$r"/*) return 0 ;;
+    esac
+  done < "$tmp_roots"
+  return 1
+}
+
+is_repo_ancestor() {
+  p="$1"
+  while IFS= read -r r; do
+    [ -n "$r" ] || continue
+    case "$r" in
+      "$p"/*) return 0 ;;
+    esac
+  done < "$tmp_roots"
+  return 1
+}
+
+scan_non_git() {
+  dir="$1"
+  if [ ! -r "$dir" ] || [ ! -x "$dir" ]; then
+    rel=$(display_path "$dir")
+    add_uninspected "$rel" "workspace directory exists but cannot be read or traversed"
+    return
+  fi
+  if is_repo_or_inside "$dir"; then
+    return
+  fi
+  for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    if is_repo_or_inside "$entry"; then
+      continue
+    fi
+    if [ -d "$entry" ] && [ ! -L "$entry" ] && is_repo_ancestor "$entry"; then
+      scan_non_git "$entry"
+    else
+      rel=$(display_path "$entry")
+      add_uninspected "$rel" "workspace contains non-git file or directory that cannot be verified as backed up"
+    fi
+  done
+}
+
+: > "$tmp_seen_repos"
+while IFS= read -r root; do
+  [ -n "$root" ] || continue
+  [ -d "$root" ] && [ ! -L "$root" ] && [ -r "$root" ] && [ -x "$root" ] || continue
+  : > "$tmp_raw"
+  : > "$tmp_err"
+  find_rc=0
+  find "$root" -mindepth 1 -maxdepth 1 >"$tmp_raw" 2>"$tmp_err" || find_rc=$?
+  if [ "$find_rc" -ne 0 ] || [ -s "$tmp_err" ] || [ ! -s "$tmp_raw" ]; then
+    continue
+  fi
+  : > "$tmp_repos"
+  : > "$tmp_roots"
+  : > "$tmp_raw"
+  : > "$tmp_err"
+  find_rc=0
+  find "$root" \( -name node_modules -o -name target \) -prune -o \( -name .git -print -prune \) >"$tmp_raw" 2>"$tmp_err" || find_rc=$?
+  if [ "$find_rc" -ne 0 ] || [ -s "$tmp_err" ]; then
+    rel=$(display_path "$root")
+    add_uninspected "$rel" "workspace directory contains unreadable subdirectories or files that could not be inspected"
+  fi
+  sort -u "$tmp_raw" > "$tmp_repos"
+  if [ ! -s "$tmp_repos" ]; then
+    if [ "$find_rc" -eq 0 ] && [ ! -s "$tmp_err" ]; then
+      rel=$(display_path "$root")
+      add_uninspected "$rel" "workspace directory contains non-git files that cannot be verified as backed up"
+    fi
+    continue
+  fi
+  while IFS= read -r gitpath; do
+    [ -n "$gitpath" ] || continue
+    dirname "$gitpath"
+  done < "$tmp_repos" | sort -u > "$tmp_roots"
+
+  # Inspect any loose files or non-git directories sitting beside discovered git repos.
+  if [ "$root" != "$HOME" ]; then
+    scan_non_git "$root"
+  fi
+
+  while IFS= read -r repo; do
+    [ -n "$repo" ] || continue
+    seen_already=0
+    while IFS= read -r prev_repo; do
+      [ -n "$prev_repo" ] || continue
+      if [ "$repo" = "$prev_repo" ]; then
+        seen_already=1
+        break
+      fi
+    done < "$tmp_seen_repos"
+    [ "$seen_already" -eq 0 ] || continue
+    printf '%s\n' "$repo" >> "$tmp_seen_repos"
+
+    rel=$(display_path "$repo")
+    : > "$tmp_err"
+    if ! status_out=$(git -C "$repo" status --porcelain --untracked-files=all 2>"$tmp_err") || [ -s "$tmp_err" ]; then
+      add_uninspected "$rel" "git status failed while inspecting repository"
+      continue
+    fi
+    changed=0
+    if [ -n "$status_out" ]; then
+      changed=$(printf '%s\n' "$status_out" | wc -l | tr -d ' ')
+    fi
+    stashed=0
+    if git -C "$repo" rev-parse --verify refs/stash >/dev/null 2>&1; then
+      if ! stash_out=$(git -C "$repo" rev-list --walk-reflogs --count refs/stash 2>/dev/null); then
+        add_uninspected "$rel" "git rev-list failed while checking stashes"
+        continue
+      fi
+      stashed=$(printf '%s' "$stash_out" | tr -d ' \n')
+      [ -n "$stashed" ] || stashed=0
+    fi
+    unpushed=0
+    commit=""
+    if git -C "$repo" rev-parse --verify HEAD >/dev/null 2>&1; then
+      commit=$(git -C "$repo" rev-parse HEAD 2>/dev/null || true)
+    fi
+    has_branches=0
+    if [ -n "$(git -C "$repo" for-each-ref --format='%(refname)' refs/heads 2>/dev/null | head -n 1)" ]; then
+      has_branches=1
+    fi
+    if [ "$has_branches" -eq 1 ] || [ -n "$commit" ]; then
+      has_remotes=0
+      if [ -n "$(git -C "$repo" for-each-ref --format='%(refname)' refs/remotes 2>/dev/null | head -n 1)" ]; then
+        has_remotes=1
+      fi
+      if [ "$has_remotes" -eq 1 ]; then
+        if [ -n "$commit" ]; then
+          if ! unpushed_out=$(git -C "$repo" rev-list --count --branches HEAD --not --remotes 2>/dev/null); then
+            add_uninspected "$rel" "git rev-list failed while checking unpushed commits"
+            continue
+          fi
+        else
+          if ! unpushed_out=$(git -C "$repo" rev-list --count --branches --not --remotes 2>/dev/null); then
+            add_uninspected "$rel" "git rev-list failed while checking unpushed commits"
+            continue
+          fi
+        fi
+      else
+        if [ -n "$commit" ]; then
+          if ! unpushed_out=$(git -C "$repo" rev-list --count --branches HEAD 2>/dev/null); then
+            add_uninspected "$rel" "git rev-list failed while checking unpushed commits"
+            continue
+          fi
+        else
+          if ! unpushed_out=$(git -C "$repo" rev-list --count --branches 2>/dev/null); then
+            add_uninspected "$rel" "git rev-list failed while checking unpushed commits"
+            continue
+          fi
+        fi
+      fi
+      unpushed=$(printf '%s' "$unpushed_out" | tr -d ' \n')
+      [ -n "$unpushed" ] || unpushed=0
+    fi
+    add_repo "$rel" "$changed" "$unpushed" "$stashed" "$commit"
+  done < "$tmp_roots"
+done < "$tmp_scan_roots"
+
+printf '{"repositories":[%s],"workspace_absent":false,"uninspected":[%s]}\n' "$repos_json" "$uninspected_json"
+`
+
+type guestDestroyRepo struct {
+	Path     string `json:"path"`
+	Present  bool   `json:"present"`
+	Changed  int    `json:"changed"`
+	Unpushed int    `json:"unpushed,omitempty"`
+	Stashed  int    `json:"stashed,omitempty"`
+	Commit   string `json:"commit,omitempty"`
+}
+
+type guestDestroyIssue struct {
+	Path   string `json:"path,omitempty"`
+	Detail string `json:"detail"`
+}
+
+type guestDestroyProbe struct {
+	Repositories    []guestDestroyRepo  `json:"repositories"`
+	WorkspaceAbsent bool                `json:"workspace_absent"`
+	Uninspected     []guestDestroyIssue `json:"uninspected,omitempty"`
+}
+
+func newMachineDestroy(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	destroyOptions := cliDestroyOptions{}
+	command := &cobra.Command{
+		Use: "destroy <name>", Short: "Analyze and destroy one exact development machine through swd", Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			access, err := daemon.open(cmd)
+			if err != nil {
+				return err
+			}
+			localHost := localHostName(options.config)
+			analysis, row, err := analyzeDaemonDestruction(cmd.Context(), access, localHost, args[0])
+			if err != nil {
+				return err
+			}
+			result := cliDestroyResult{Analysis: analysis, DryRun: destroyOptions.DryRun}
+			protectedErr := checkProtectedDestruction(analysis)
+			if destroyOptions.Yes || destroyOptions.DryRun {
+				var gateErr error
+				switch {
+				case protectedErr != nil:
+					gateErr = protectedErr
+				case len(analysis.Issues) > 0 && !destroyOptions.Force:
+					gateErr = clierror.New("SW_MACHINE_UNSAFE", "refusing to destroy machine because safety checks failed").
+						WithHint("Preserve the reported work, or use --force only after reviewing every issue")
+				case !destroyOptions.DryRun:
+					credsRemoved, delErr := deleteDaemonMachine(cmd.Context(), access, row, destroyOptions.Force)
+					if delErr != nil {
+						gateErr = delErr
+					} else {
+						result.Deleted = true
+						result.CredentialsRemoved = credsRemoved
+					}
+				}
+				if renderErr := renderDestruction(cmd, options.format, result); renderErr != nil {
+					return renderErr
+				}
+				return gateErr
+			}
+			if err := renderAnalysis(cmd, options.format, analysis); err != nil {
+				return err
+			}
+			if protectedErr != nil {
+				return protectedErr
+			}
+			if len(analysis.Issues) > 0 && !destroyOptions.Force {
+				return clierror.New("SW_MACHINE_UNSAFE", "refusing to destroy machine because safety checks failed")
+			}
+			if structured(options.format) {
+				return clierror.New("SW_MACHINE_CONFIRMATION_REQUIRED", "interactive confirmation is unavailable with structured output; review the analysis and re-run with --yes")
+			}
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Destroy exact machine %q at %s? Type the machine name to confirm: ", analysis.Machine, orDash(analysis.Mount))
+			scanner := bufio.NewScanner(cmd.InOrStdin())
+			if !scanner.Scan() || strings.TrimSpace(scanner.Text()) != analysis.Machine {
+				return clierror.New("SW_MACHINE_CANCELLED", "machine destruction was cancelled")
+			}
+			if _, err := deleteDaemonMachine(cmd.Context(), access, row, destroyOptions.Force); err != nil {
+				return err
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "deleted %s\n", analysis.Machine)
+			return err
+		},
+	}
+	command.Flags().BoolVar(&destroyOptions.Force, "force", false, "Permit deletion despite reported safety issues")
+	command.Flags().BoolVar(&destroyOptions.Yes, "yes", false, "Skip only the interactive confirmation")
+	command.Flags().BoolVar(&destroyOptions.DryRun, "dry-run", false, "Run every read-only check without deleting")
+	return command
+}
+
+func checkProtectedDestruction(analysis cliDestructionAnalysis) error {
+	for _, issue := range analysis.Issues {
+		if issue.Kind == "snapshot-source" || issue.Kind == "provider-reserved" {
+			return clierror.New("SW_MACHINE_PROTECTED", issue.Detail).
+				WithHint("Rebuild it with sw machine refresh base; --force does not override a name the backend reserves")
+		}
+	}
+	return nil
+}
+
+func resolveDestroyCheckoutRoots(ctx context.Context, access daemonAccess, row viewMachine) ([]string, error) {
+	claimedRoots, err := readActiveWorkspaceCheckoutClaimRoots(ctx, access, row)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(claimedRoots)+1)
+	for _, r := range claimedRoots {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		clean := path.Clean(r)
+		if !slices.Contains(out, clean) {
+			out = append(out, clean)
+		}
+	}
+	if len(out) == 0 {
+		localRoot, _, projectMachine := inferLocalProjectCheckoutRoot("")
+		if localRoot != "" && projectMachine != "" &&
+			(row.Fleet.Name == projectMachine || rowMatchesMachineExact(map[string]any{"machine": projectMachine}, row)) {
+			clean := path.Clean(localRoot)
+			if !slices.Contains(out, clean) {
+				out = append(out, clean)
+			}
+		}
+	}
+	return out, nil
+}
+
+func analyzeDaemonDestruction(ctx context.Context, access daemonAccess, localHost, target string) (cliDestructionAnalysis, viewMachine, error) {
+	bare := target
+	if _, after, ok := strings.Cut(target, "/"); ok {
+		bare = after
+	}
+	bare = reference.Machine(bare)
+	if err := validateMachineName(bare); err != nil {
+		return cliDestructionAnalysis{}, viewMachine{}, err
+	}
+	view, err := access.machines(ctx)
+	if err != nil {
+		return cliDestructionAnalysis{}, viewMachine{}, err
+	}
+	row, err := view.resolve(target, "", localHost)
+	if err != nil {
+		var typed *clierror.Error
+		if errors.As(err, &typed) && typed.Code == "SW_RESOURCE_UNKNOWN" {
+			return cliDestructionAnalysis{Machine: bare}, viewMachine{}, clierror.New("SW_MACHINE_NOT_FOUND", fmt.Sprintf("machine %q does not exist", bare))
+		}
+		return cliDestructionAnalysis{}, viewMachine{}, err
+	}
+	name := row.Fleet.Name
+	analysis := cliDestructionAnalysis{
+		Machine: name,
+		Exists:  true,
+		Issues:  []cliSafetyIssue{},
+	}
+	if name == "base" {
+		analysis.Protected = true
+		analysis.Issues = append(analysis.Issues, cliSafetyIssue{
+			Kind:   "protected-base",
+			Detail: "base seeds every clone and requires --force",
+		})
+	}
+	if row.Observed == "snapshot" {
+		analysis.Protected = true
+		analysis.Issues = append(analysis.Issues, cliSafetyIssue{
+			Kind:   "snapshot-source",
+			Detail: "base is a seed snapshot on this backend and is never deleted by Somewhere",
+		})
+		analysis.Safe = false
+		return analysis, row, nil
+	}
+	if row.Observed != "running" {
+		analysis.Issues = append(analysis.Issues, cliSafetyIssue{
+			Kind:   "not-running",
+			Detail: "machine must be running to inspect its repositories; start it or use --force",
+		})
+		analysis.Safe = false
+		return analysis, row, nil
+	}
+	expectedRoots, claimErr := resolveDestroyCheckoutRoots(ctx, access, row)
+	if claimErr != nil {
+		analysis.Issues = append(analysis.Issues, cliSafetyIssue{
+			Kind:   "unscannable",
+			Detail: "cannot read workspace checkout claims: " + claimErr.Error() + "; destroy only with --force if nothing in it matters",
+		})
+		analysis.Safe = false
+		return analysis, row, nil //nolint:nilerr // reported as a safety issue so --force can decide
+	}
+	probeArgv := make([]string, 0, 5+len(expectedRoots))
+	probeArgv = append(probeArgv, "sh", "-c", guestDestroyProbeScript, "sw-destroy-probe", "/workspace")
+	probeArgv = append(probeArgv, expectedRoots...)
+	execRes, execErr := runDaemonExec(ctx, access, daemonExecRequest{
+		Machine:   execTargetForRow(row),
+		Argv:      probeArgv,
+		LocalHost: localHost,
+	})
+	if execErr != nil {
+		analysis.Issues = append(analysis.Issues, cliSafetyIssue{
+			Kind:   "unscannable",
+			Detail: "cannot inspect the machine's repositories: " + execErr.Error() + "; destroy only with --force if nothing in it matters",
+		})
+		analysis.Safe = false
+		return analysis, row, nil //nolint:nilerr // the failure is reported as a safety issue so --force can decide
+	}
+	if execRes.Status != 0 {
+		detail := strings.TrimSpace(execRes.Stderr)
+		if detail == "" {
+			detail = fmt.Sprintf("exit status %d", execRes.Status)
+		}
+		analysis.Issues = append(analysis.Issues, cliSafetyIssue{
+			Kind:   "unscannable",
+			Detail: "cannot inspect the machine's repositories: " + detail + "; destroy only with --force if nothing in it matters",
+		})
+		analysis.Safe = false
+		return analysis, row, nil
+	}
+	var guest guestDestroyProbe
+	if err := json.Unmarshal([]byte(execRes.Stdout), &guest); err != nil {
+		analysis.Issues = append(analysis.Issues, cliSafetyIssue{
+			Kind:   "unscannable",
+			Detail: "cannot inspect the machine's repositories: invalid workspace probe JSON; destroy only with --force if nothing in it matters",
+		})
+		analysis.Safe = false
+		return analysis, row, nil //nolint:nilerr // the failure is reported as a safety issue so --force can decide
+	}
+	for _, item := range guest.Uninspected {
+		detail := item.Detail
+		if detail == "" {
+			detail = "cannot inspect workspace directory"
+		}
+		analysis.Issues = append(analysis.Issues, cliSafetyIssue{
+			Kind:       "unscannable",
+			Repository: item.Path,
+			Detail:     detail + "; destroy only with --force if nothing in it matters",
+		})
+	}
+	if guest.WorkspaceAbsent {
+		analysis.Safe = len(analysis.Issues) == 0
+		return analysis, row, nil
+	}
+	for _, repo := range guest.Repositories {
+		if !repo.Present {
+			continue
+		}
+		analysis.Repositories++
+		if repo.Changed > 0 {
+			analysis.Issues = append(analysis.Issues, cliSafetyIssue{
+				Kind:       "dirty-repository",
+				Repository: repo.Path,
+				Detail:     fmt.Sprintf("%d uncommitted change(s)", repo.Changed),
+			})
+		}
+		if repo.Stashed > 0 {
+			analysis.Issues = append(analysis.Issues, cliSafetyIssue{
+				Kind:       "stashed-changes",
+				Repository: repo.Path,
+				Detail:     fmt.Sprintf("%d stashed change(s)", repo.Stashed),
+			})
+		}
+		if repo.Unpushed > 0 {
+			analysis.Issues = append(analysis.Issues, cliSafetyIssue{
+				Kind:       "unpushed-commits",
+				Repository: repo.Path,
+				Commit:     repo.Commit,
+				Detail:     fmt.Sprintf("%d unpushed commit(s)", repo.Unpushed),
+			})
+		}
+	}
+	if analysis.Repositories == 0 && len(analysis.Issues) == 0 {
+		analysis.Issues = append(analysis.Issues, cliSafetyIssue{
+			Kind:   "unscannable",
+			Detail: "workspace probe reported no absent workspace and no inspected repositories; destroy only with --force if nothing in it matters",
+		})
+	}
+	analysis.Safe = len(analysis.Issues) == 0
+	return analysis, row, nil
+}
+
+func deleteDaemonMachine(ctx context.Context, access daemonAccess, row viewMachine, force bool) (bool, error) {
+	removed, err := submitDaemonDelete(ctx, access, row, force)
+	if err == nil {
+		return removed, nil
+	}
+	// Once destruction analysis passed on a running machine, providers whose delete verb
+	// requires a stopped machine (such as Boat, GCP, or Docker) return a running-state
+	// refusal unless stopped first. Stop cleanly once and retry delete so `--yes` works
+	// as a single-command safe teardown without needing `--force`.
+	if !force && row.Observed == "running" && isRunningStateDeleteRefusal(err) {
+		if stopErr := stopDaemonMachineForDelete(ctx, access, row); stopErr != nil {
+			return false, stopErr
+		}
+		return submitDaemonDelete(ctx, access, row, false)
+	}
+	return false, err
+}
+
+func submitDaemonDelete(ctx context.Context, access daemonAccess, row viewMachine, force bool) (bool, error) {
+	key, err := newIntentKey()
+	if err != nil {
+		return false, err
+	}
+	args := map[string]any{"machine": row.Machine}
+	if row.ProviderInstance != "" {
+		args["instance"] = row.ProviderInstance
+	}
+	if force {
+		args["force"] = true
+	}
+	op, _, authority, err := access.submitRoot(ctx, capability.MachineDeleteV1, key, false, args)
+	if err != nil {
+		return false, refusedAt(err)
+	}
+	if !terminal(op.State) {
+		op, err = access.client.follow(ctx, op.ID, authority, nil)
+		if err != nil {
+			return false, refusedAt(err)
+		}
+	}
+	if op.State != contract.OperationStateSucceeded {
+		return false, operationFailureError(op)
+	}
+	if op.Result != nil {
+		if m, ok := (*op.Result)["machine"].(map[string]any); ok {
+			if removed, ok := m["credentials_removed"].(bool); ok {
+				return removed, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func isRunningStateDeleteRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sw_provider_state") ||
+		strings.Contains(msg, "sandbox_running") ||
+		strings.Contains(msg, "is running") ||
+		strings.Contains(msg, "stop it first")
+}
+
+func stopDaemonMachineForDelete(ctx context.Context, access daemonAccess, row viewMachine) error {
+	key, err := newIntentKey()
+	if err != nil {
+		return err
+	}
+	args := map[string]any{"machine": row.Machine}
+	if row.ProviderInstance != "" {
+		args["instance"] = row.ProviderInstance
+	}
+	op, _, authority, err := access.submitRoot(ctx, capability.MachineStopV1, key, false, args)
+	if err != nil {
+		return refusedAt(err)
+	}
+	if !terminal(op.State) {
+		op, err = access.client.follow(ctx, op.ID, authority, nil)
+		if err != nil {
+			return refusedAt(err)
+		}
+	}
+	if op.State != contract.OperationStateSucceeded {
+		return operationFailureError(op)
+	}
+	return nil
+}
+
+func renderDestruction(cmd *cobra.Command, format output.Format, result cliDestroyResult) error {
+	if structured(format) {
+		return output.Encode(cmd.OutOrStdout(), format, result)
+	}
+	if err := renderAnalysis(cmd, format, result.Analysis); err != nil {
+		return err
+	}
+	if result.DryRun {
+		_, _ = fmt.Fprintln(cmd.OutOrStdout(), "dry run: no machine was deleted")
+	} else if result.Deleted {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "deleted %s\n", result.Analysis.Machine)
+	}
+	return nil
+}
+
+func renderAnalysis(cmd *cobra.Command, format output.Format, analysis cliDestructionAnalysis) error {
+	if structured(format) {
+		return output.Encode(cmd.OutOrStdout(), format, analysis)
+	}
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "machine: %s\n", analysis.Machine)
+	if analysis.Mount != "" {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "mount: %s\n", analysis.Mount)
+	}
+	if analysis.Mount != "" || analysis.Repositories > 0 {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "repositories checked: %d\n", analysis.Repositories)
+	}
+	if len(analysis.Issues) == 0 {
+		_, err := fmt.Fprintln(cmd.OutOrStdout(), "safe: all workspaces clean and pushed (no uncommitted, stashed, or unpushed work)")
+		return err
+	}
+	for _, issue := range analysis.Issues {
+		repository := ""
+		if issue.Repository != "" {
+			repository = issue.Repository + ": "
+		}
+		commit := ""
+		if issue.Commit != "" {
+			commit = " (" + shortCommit(issue.Commit) + ")"
+		}
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "unsafe [%s] %s%s%s\n", issue.Kind, repository, issue.Detail, commit)
+	}
+	return nil
+}
+
+func shortCommit(value string) string {
+	if len(value) > 12 {
+		return value[:12]
+	}
+	return value
+}

@@ -1,0 +1,46 @@
+{
+  "SW_WORKSPACE_ARGUMENTS": {
+    "class": "unregistered",
+    "hint": "Read sw://views/registry?capability=<capability> for the arguments the workspace capability takes and an example."
+  },
+  "SW_WORKSPACE_AT_REST": {
+    "class": "unregistered",
+    "hint": "Start the machine with machine.start.v1, then retry the same call with the same key."
+  },
+  "SW_WORKSPACE_CHAIN_BROKEN": {
+    "class": "unregistered",
+    "hint": "Read sw://views/operation?operation=<op_ID> for what the step changed, and change it back with workspace.edit.v1."
+  },
+  "SW_WORKSPACE_CHANGED_OUTSIDE": {
+    "class": "unregistered",
+    "hint": "Read the machine's checkout with facts.observe.v1 for what changed, and note it for the person with kernel.operation.note.v1."
+  },
+  "SW_WORKSPACE_COMBINE_NOT_YET_SUPPORTED": {
+    "class": "unregistered",
+    "hint": "Combine the branches in the checkout with workspace.edit.v1, or note it for the person with kernel.operation.note.v1."
+  },
+  "SW_WORKSPACE_NO_SNAPSHOT": {
+    "class": "unregistered",
+    "hint": "Read sw://views/operation?operation=<op_ID> for what the step changed, and change it back with workspace.edit.v1."
+  },
+  "SW_WORKSPACE_PATCH_REFUSED": {
+    "class": "unregistered",
+    "hint": "Read the files again with workspace.read.v1 for their current sha256 and lines, then send the corrected batch to workspace.patch.v1."
+  },
+  "SW_WORKSPACE_STEP_OVERWRITTEN": {
+    "class": "unregistered",
+    "hint": "Revert the later step the message names first with workspace.revert.v1, then this one."
+  },
+  "SW_WORKSPACE_STEP_REPOSITORY": {
+    "class": "unregistered",
+    "hint": "Read sw://views/operation?operation=<op_ID> for the repository the step ran in, and revert it there with workspace.revert.v1."
+  },
+  "SW_WORKSPACE_STEP_UNKNOWN": {
+    "class": "unregistered",
+    "hint": "Read sw://views/operation?operation=<op_ID> of the step you meant: revert names the Operation that committed it."
+  },
+  "SW_WORKSPACE_UNREACHABLE": {
+    "class": "unregistered",
+    "hint": "Read the machines View and name the machine as provider/name as it shows, such as apple/int-9313."
+  }
+}

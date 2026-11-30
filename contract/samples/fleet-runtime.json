@@ -1,0 +1,107 @@
+{
+  "contract_version": 9,
+  "generated_at": "2026-10-31T11:00:00Z",
+  "hosts": [
+    {
+      "backend": "firecracker",
+      "collected_at": "2026-10-31T11:00:00Z",
+      "local": false,
+      "machines": [
+        {
+          "base_summary": {
+            "changed": 2,
+            "checked_at": "2026-10-31T11:00:00Z",
+            "data_captured_at": "2026-10-31T11:00:00Z",
+            "database_policy": "reuse",
+            "generation_id": "ffffffffffffffffffffffffffffffff",
+            "repository_count": 54,
+            "source_kind": "imported",
+            "state": "partially checked",
+            "unavailable": 1
+          },
+          "can_sleep": false,
+          "can_wake": false,
+          "host": "linux",
+          "name": "firecracker/base",
+          "provider": "firecracker",
+          "state": "snapshot",
+          "stuck": false,
+          "sw_drift": false
+        },
+        {
+          "can_sleep": false,
+          "can_wake": false,
+          "clone_source": {
+            "bootstrap_image_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "candidate_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "generation_id": "cccccccccccccccccccccccccccccccc",
+            "publication_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "seal_id": "dddddddddddddddddddddddddddddddd"
+          },
+          "host": "linux",
+          "name": "firecracker/int-1",
+          "provider": "firecracker",
+          "resources": {
+            "configured_cpus": 2,
+            "configured_memory_bytes": 2147483648,
+            "limit_bytes": 3221225472,
+            "observed_at": "2026-10-31T11:00:00Z",
+            "reason": "inspection-unavailable",
+            "reservation_bytes": 1073741824,
+            "snapshot_reservation_bytes": 0
+          },
+          "state": "unknown",
+          "stuck": false,
+          "sw_drift": false
+        },
+        {
+          "can_sleep": false,
+          "can_wake": true,
+          "clone_source": {
+            "bootstrap_image_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "candidate_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "generation_id": "cccccccccccccccccccccccccccccccc",
+            "publication_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "seal_id": "dddddddddddddddddddddddddddddddd"
+          },
+          "host": "linux",
+          "name": "firecracker/int-2",
+          "provider": "firecracker",
+          "provider_state": "suspended",
+          "resources": {
+            "configured_cpus": 2,
+            "configured_memory_bytes": 2147483648,
+            "limit_bytes": 3221225472,
+            "measured_memory_bytes": 0,
+            "observed_at": "2026-10-31T11:00:00Z",
+            "reservation_bytes": 0,
+            "saved_state_bytes": 1073741824,
+            "saved_state_physical_bytes": 536870912,
+            "snapshot_reservation_bytes": 0
+          },
+          "state": "unknown",
+          "stuck": false,
+          "sw_drift": false
+        }
+      ],
+      "name": "linux",
+      "resources": {
+        "available_mib": 6000,
+        "runtime": {
+          "configured_cpus": 6,
+          "configured_memory_bytes": 6442450944,
+          "machine_count": 3,
+          "measured_memory_bytes": 536870912,
+          "observed_at": "2026-10-31T11:00:00Z",
+          "reservation_bytes": 3221225472,
+          "saved_state_bytes": 1073741824,
+          "saved_state_physical_bytes": 536870912,
+          "unknown_memory_count": 1,
+          "unknown_saved_state_count": 1
+        },
+        "total_mib": 16000
+      },
+      "status": "ok"
+    }
+  ]
+}

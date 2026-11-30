@@ -1,0 +1,13 @@
+{
+  "recorded": "2026-11-07 on the Mac, container 1.4.1, macOS 27.0.1",
+  "argv": [
+    "/usr/local/bin/container",
+    "machine",
+    "ls",
+    "--format",
+    "json"
+  ],
+  "status": 0,
+  "stdout": "[{\"memory\":4294967296,\"id\":\"base\",\"createdDate\":\"2026-09-24T15:34:42Z\",\"cpus\":6,\"diskSize\":57660375040,\"default\":true,\"status\":\"stopped\"},{\"id\":\"int-0003-mac\",\"status\":\"stopped\",\"default\":false,\"memory\":12884901888,\"cpus\":6,\"createdDate\":\"2026-11-06T10:57:04Z\",\"diskSize\":34864214016},{\"status\":\"stopped\",\"memory\":8589934592,\"default\":false,\"id\":\"int-0004\",\"diskSize\":26914390016,\"cpus\":6,\"createdDate\":\"2026-10-23T22:30:15Z\"}]",
+  "stderr": ""
+}

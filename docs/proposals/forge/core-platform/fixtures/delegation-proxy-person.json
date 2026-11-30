@@ -1,0 +1,99 @@
+{
+ "_note": "One person across daemons (decision 39). mac (dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9) carries example@mac's wake of int-8899 to maybe (dmn_01JBQ6F1A3C5E7G9J173N5P7R9) with the person as both their principal on mac and the tailnet login mac's enrollment of itself recorded for its node. maybe takes the login because its own enrollment of mac recorded the same one, puts it on the proxy delegation, and its saved approval for login:dev@github, which names no principal on mac, satisfies the default layer's ask; the saved layer records matched_by: login. run_credential is a delegated run's Intent carried the same way: the principal is the run, run carries its grant at mac, and maybe admits it for example@mac under its own ceiling own-ticket. credential and decision were recorded from cli/internal/core over the in-memory peer transport; run_credential is written by hand in the shape TestADelegatedRunsIntentIsCarriedToTheOwnerUnderItsGrant presents.",
+ "credential": {
+  "proxy": "op_01M6JWJQM01S1D9JQ8GS4GHR6B",
+  "issuer": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+  "epoch": 1,
+  "audience": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+  "principal": "example@mac",
+  "person": {
+   "local": "example@mac",
+   "login": "dev@github"
+  },
+  "scope": {
+   "action": "machine.start.v1",
+   "key": "wake-8899",
+   "payload_digest": "sha256:adfa535a2f682d577731b9e4f6ac679e21153e97e1e372fad18be1a94a7333df"
+  },
+  "expires": "2026-11-04T09:05:00Z",
+  "granted_by": "dec_01M6JWJQM01S1D9JQ8GS4GHR6A"
+ },
+ "decision": {
+  "contract_version": 9,
+  "id": "dec_01M6JWJQM01S1D9JQ8GS4GHR6C",
+  "question": {
+   "principal": "example@mac",
+   "delegation": {
+    "kind": "proxy",
+    "for": "example@mac",
+    "ceiling": "proxy",
+    "expires": "2026-11-04T09:05:00Z",
+    "granted_by": "dec_01M6JWJQM01S1D9JQ8GS4GHR6A",
+    "audience": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+    "via": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+    "proxy": "op_01M6JWJQM01S1D9JQ8GS4GHR6B",
+    "scope": {
+     "action": "machine.start.v1",
+     "key": "wake-8899",
+     "payload_digest": "sha256:adfa535a2f682d577731b9e4f6ac679e21153e97e1e372fad18be1a94a7333df"
+    },
+    "login": "dev@github"
+   },
+   "action": "machine.start.v1",
+   "effect_class": "reconcilable_write",
+   "resources": [
+    "apple/int-8899"
+   ],
+   "intent": {
+    "key": "wake-8899"
+   }
+  },
+  "layers": [
+   {
+    "layer": "default",
+    "source": "builtin@test",
+    "statement": "writes-ask",
+    "effect": "ask",
+    "join": "ask"
+   },
+   {
+    "layer": "saved",
+    "source": "saved-approvals.yaml",
+    "statement": "pattern machine.* for login:dev@github on * satisfies the default layer's ask",
+    "effect": "allow",
+    "join": "allow",
+    "matched_by": "login"
+   }
+  ],
+  "outcome": "allow",
+  "evaluated_at": "2026-11-04T09:00:00Z",
+  "pinned": {
+   "policy": "sha256:f89173d0ddd363f71e016d7b26f38618d078e916a43d0823e63eaf0fdeeaeb00"
+  }
+ },
+ "run_credential": {
+  "proxy": "op_01M6JWJQM01S1D9JQ8GS4GHR6E",
+  "issuer": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+  "epoch": 1,
+  "audience": "dmn_01JBQ6F1A3C5E7G9J173N5P7R9",
+  "principal": "agent:claude/run-77c1",
+  "person": {
+   "local": "example@mac",
+   "login": "dev@github"
+  },
+  "run": {
+   "grant": "op_01M6JWJQM01S1D9JQ8GS4GHR6D",
+   "granted_by": "dec_01M6JWJQM01S1D9JQ8GS4GHR69",
+   "for": "example@mac",
+   "ceiling": "own-ticket",
+   "expires": "2026-11-04T11:00:00Z"
+  },
+  "scope": {
+   "action": "machine.start.v1",
+   "key": "run77-wake",
+   "payload_digest": "sha256:adfa535a2f682d577731b9e4f6ac679e21153e97e1e372fad18be1a94a7333df"
+  },
+  "expires": "2026-11-04T09:05:00Z",
+  "granted_by": "dec_01M6JWJQM01S1D9JQ8GS4GHR6F"
+ }
+}

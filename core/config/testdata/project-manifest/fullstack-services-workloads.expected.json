@@ -1,0 +1,77 @@
+{
+  "manifest": {
+    "requires": {},
+    "services": {
+      "api": {
+        "cmd": ["node", "dist/server.js"],
+        "cwd": "packages/api",
+        "env": {
+          "PORT": "8080"
+        },
+        "memory_ceiling_mib": 1024,
+        "needs": ["db"],
+        "ports": [8080, 8081],
+        "ready": {
+          "http": "/healthz",
+          "timeout_seconds": 20
+        },
+        "restart": "always"
+      },
+      "db": {
+        "ports": [5432],
+        "ready": {
+          "cmd": ["pg_isready", "-h", "127.0.0.1", "-p", "5432"],
+          "timeout_seconds": 15
+        },
+        "restart": "on-failure",
+        "uses": "postgres@16"
+      },
+      "web": {
+        "cmd": ["pnpm", "--filter", "web", "dev"],
+        "needs": ["api"],
+        "ports": [5173],
+        "ready": {
+          "cmd": ["node", "esm-verify.mjs"]
+        },
+        "restart": "no"
+      }
+    },
+    "workloads": {
+      "lint": {
+        "cmd": ["pnpm", "lint"],
+        "where": "inplace"
+      },
+      "test": {
+        "artifacts": ["test-results/junit.xml", "coverage/lcov.info"],
+        "cmd": ["pnpm", "test", "--", "--reporter", "junit"],
+        "cwd": "packages/api",
+        "env": {
+          "CI": "true"
+        },
+        "memory_mib": 2048,
+        "needs": ["db", "api"],
+        "shards": 4,
+        "timeout_seconds": 600,
+        "where": "auto"
+      }
+    },
+    "workspace": {
+      "base": "ubuntu-24.04",
+      "cpu": 4,
+      "env": {
+        "LOG_LEVEL": "debug",
+        "NODE_ENV": "development"
+      },
+      "image": "node:22-bookworm",
+      "memory_mib": 4096,
+      "name": "fullstack-demo",
+      "provider": "local_free",
+      "setup": [
+        ["pnpm", "install", "--frozen-lockfile"],
+        ["pnpm", "run", "codegen"]
+      ],
+      "toolchains": ["node@22", "pnpm@9"],
+      "workdir": "app"
+    }
+  }
+}

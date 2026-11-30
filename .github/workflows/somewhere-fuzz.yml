@@ -1,0 +1,94 @@
+name: Somewhere fuzz
+
+# The seed corpora run as ordinary tests in Somewhere CI. This job explores beyond
+# them on a schedule, because parsers of guest and provider output fail on
+# inputs nobody thought to write down. The mutants job beside it is the mutants
+# report of sw-kernel (development-loop-plan.md, phase 6 item 8): the checks
+# no kernel test can fail. It has no schedule: it runs only when someone starts
+# it by hand with the mutants input.
+on:
+  schedule:
+    - cron: "0 8 * * 1"
+  workflow_dispatch:
+    inputs:
+      fuzztime:
+        description: "Time per fuzz target (Go duration)"
+        default: "2m"
+      mutants:
+        description: "Run the mutants report of sw-kernel instead of the fuzz targets (hours)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    if: github.event_name == 'schedule' || !inputs.mutants
+    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    steps:
+      # set-safe-directory: false on every checkout: the runners are self-hosted and the runner's
+      # user owns the checkout, so git needs no safe.directory, and the action's copy of the
+      # owner's ~/.gitconfig, a relative symbolic link, dangles, which logged an error in every job.
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: clients/cli/go.mod
+          cache-dependency-path: |
+            clients/cli/go.sum
+            runtime/go.sum
+            tools/go.sum
+          cache: false
+      - name: Fuzz every target
+        env:
+          FUZZTIME: ${{ inputs.fuzztime || '2m' }}
+        run: make fuzz
+      - name: Keep failing inputs as regression seeds
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-failures
+          path: |
+            clients/cli/**/testdata/fuzz/**
+            runtime/**/testdata/fuzz/**
+            tools/**/testdata/fuzz/**
+          if-no-files-found: ignore
+
+  mutants:
+    if: github.event_name == 'workflow_dispatch' && inputs.mutants
+    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    # About 3,200 mutants. On 17 November 2026 a trial of 81 took 6 minutes with 4 jobs on the
+    # host at load 8, about 3.8 hours for the whole crate. The runner's service has
+    # CPUQuota=400% (F174), so the job runs 2 mutants at once and may take twice as long.
+    timeout-minutes: 720
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+      # Pinned by commit: zizmor requires it for actions outside actions/*.
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: clients/cli/go.mod
+          cache-dependency-path: |
+            clients/cli/go.sum
+            runtime/go.sum
+            tools/go.sum
+          cache: false
+      - name: Mutants of sw-kernel
+        run: make mutants-kernel MUTANTS_JOBS=2 MUTANTS_JOBSERVER_TASKS=4
+      - name: Keep the report and the missed mutants
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: mutants-kernel
+          path: |
+            tools/bin/mutants-scorecard.jsonl
+            tools/bin/mutants-kernel-missed.txt
+            tools/bin/mutants-history.jsonl
+            target/mutants/mutants.out
+          if-no-files-found: ignore

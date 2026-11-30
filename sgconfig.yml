@@ -1,0 +1,7 @@
+# ast-grep rules for the structural checks of the development loop plan (phase 2).
+# make ast-grep runs them; a rule lives in lint/ast-grep/<name>.yml.
+ruleDirs:
+  - lint/ast-grep
+# Each rule's planted cases, run by ast-grep test; outside ruleDirs, which reads every file as a rule.
+testConfigs:
+  - testDir: lint/ast-grep-tests

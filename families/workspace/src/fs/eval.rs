@@ -1,0 +1,301 @@
+//! `workspace.eval.v1` ("Code Mode"): runs a short JavaScript (Node.js) or Python script
+//! inside the running machine with a pre-loaded typed `ws` SDK (`ws.list`, `ws.search`,
+//! `ws.read`, `ws.readMany`, `ws.outline`, `ws.json`, `ws.run`, and when `write: true`,
+//! transactional `ws.write` / `ws.replace` with automatic all-or-nothing rollback on throw).
+//!
+//! Compresses multi-turn codebase exploration and repetitive multi-file transforms into 1
+//! round-trip inside the VM or cloud sandbox. Takes no Lease when `write: false`; takes the
+//! workspace `ExclusiveWrite` Lease when `write: true`.
+
+use std::collections::BTreeMap;
+
+use jiff::SignedDuration;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sw_compute::OperationContext;
+use sw_compute::workspace_fs::{AfterDigest, ExecStep, WarmExecRequest};
+use sw_kernel_types::EffectCall;
+use sw_verb::{Described, NonReplayable, Plain, Ran, Verb};
+
+use super::ansi::strip_ansi;
+use super::args::{EvalArguments, EvalLanguage, seconds};
+use super::out::EvalOut;
+use super::read::{RUNNING, SCOPE};
+use super::running;
+use crate::failure::WorkspaceFailure;
+use crate::{Instances, writer};
+
+use js::JS_HARNESS;
+use py::PY_HARNESS;
+
+mod js;
+mod py;
+
+/// Default and maximum timeout for one `workspace.eval.v1` script.
+const EVAL_DEFAULT_TIMEOUT: SignedDuration = SignedDuration::from_secs(30);
+const EVAL_MAX_TIMEOUT: SignedDuration = SignedDuration::from_mins(2);
+/// Default and maximum output bytes kept.
+const EVAL_OUTPUT_DEFAULT: u64 = 24 << 10;
+const EVAL_OUTPUT_CAP: u64 = 64 << 10;
+/// Output captured from the harness before it is parsed, whatever the caller keeps: the
+/// envelope comes last on stdout, so a smaller capture would cut it off a chatty script.
+const EVAL_CAPTURE_BYTES: u64 = 128 << 10;
+/// Maximum inline bytes for `result` + `stdout` + `stderr` so `EvalOut` never spills to
+/// an opaque `sw://evidence` artifact over the kernel's 32 KiB inline payload cap.
+const INLINE_PAYLOAD_BUDGET: usize = 24 << 10;
+/// Maximum script source length accepted (256 KiB).
+const MAX_CODE_BYTES: usize = 256 << 10;
+/// Sentinel prefix separating script stdout from the harness JSON envelope.
+const ENVELOPE_SENTINEL: &str = "\n__SW_EVAL_ENVELOPE__";
+
+#[derive(Debug, Deserialize)]
+struct EvalEnvelope {
+    ok: bool,
+    #[serde(default)]
+    result: Option<Value>,
+    #[serde(default)]
+    touched: Vec<String>,
+    #[serde(default)]
+    after_digests: Vec<AfterDigest>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    rolled_back: bool,
+}
+
+/// `workspace.eval.v1`.
+pub(crate) struct Eval {
+    pub(crate) instances: Instances,
+}
+
+impl Verb for Eval {
+    const NAME: &'static str = "workspace.eval.v1";
+    type Input = EvalArguments;
+    type Output = EvalOut;
+    type Class = NonReplayable;
+    type Failure = WorkspaceFailure;
+    type Mode = Plain;
+
+    fn describe() -> Described {
+        Described::new(
+            "Run a short JavaScript (Node.js) or Python Code-Mode script inside a running machine with a pre-loaded typed `ws` SDK (list, search, read, readMany, outline, json, run, and transactional write/replace when write: true).",
+            "Compressing multi-file exploration, structural analysis, or repetitive mechanical refactors into one fast call instead of 5-15 sequential read/search/patch round-trips.",
+        )
+        .avoid_when("Simple single-file reads (workspace.read.v1) or targeted hand-written edits where revertable workspace.patch.v1 steps are preferred.")
+        .prerequisite(RUNNING, None)
+        .example(json!({
+            "machine": "docker/dev-box",
+            "repository": "packages/web",
+            "language": "js",
+            "code": "const files = ws.list('src/routes/billing', { ext: ['tsx'] }); return files.map(f => ws.outline(f.path));"
+        }))
+        .arguments(
+            &[
+                &SCOPE[..],
+                &[
+                    ("repositories", "Further repositories the workspace spans."),
+                    (
+                        "code",
+                        "Script body: async JS with only `ws` in scope and `return value;` (require what else it needs, such as require('node:fs')), or Python with `ws` and `ws.emit(value)`. Return shapes: ws.list(dir?, {depth?, ext?, hidden?, maxEntries?}) -> {path, kind, size?}[] (files only when ext is set); ws.search(pattern, {path?, literal?, ignoreCase?, globs?, maxMatches?}) -> {path, line, column, text}[]; ws.read(path, {startLine?, endLine?, includeLineNumbers?}) -> string; ws.readMany(paths, {includeLineNumbers?}) -> Record<path, string>; ws.readMeta(path) -> {path, content, sha256, lines, size}; ws.outline(fileOrDirOrPaths) -> {path, lines, sha256, symbols: {kind, name, line, exported, signature}[]} for a file, an array of them for a directory or array; ws.json(path) -> any; ws.run(argv, {cwd?, timeoutMs?, tailLines?, grep?, contextLines?}) -> {exitCode, stdout, stderr}; ws.fs and ws.path are Node's fs and path modules. With write: true: ws.write(path, content) -> {path, bytes} and ws.replace(path, target, replacement, {all?}) -> {path, replacements}, rolled back if the script throws. Keep returned data under 24 KB.",
+                    ),
+                    ("language", "Runtime language: \"js\" (default, Node.js) or \"python\"."),
+                    (
+                        "write",
+                        "False by default (read-only). Set true to enable transactional ws.write/ws.replace under the workspace ExclusiveWrite Lease.",
+                    ),
+                    ("timeout_seconds", "Script timeout in seconds (default 30, max 120)."),
+                    ("max_output_bytes", "Maximum stdout/stderr bytes kept before the inline limits of 8 KiB and 4 KiB (default 24576, at most 65536)."),
+                ],
+            ]
+            .concat(),
+        )
+    }
+
+    async fn run(
+        &self,
+        arguments: EvalArguments,
+        call: EffectCall<'_>,
+    ) -> Result<Ran<EvalOut>, WorkspaceFailure> {
+        let scope = arguments.scope();
+        let root = scope.dir()?;
+        if arguments.code.trim().is_empty() {
+            return Err(WorkspaceFailure::Arguments(
+                "workspace.eval.v1 requires non-empty code".into(),
+            ));
+        }
+        if arguments.code.len() > MAX_CODE_BYTES {
+            return Err(WorkspaceFailure::Arguments(format!(
+                "workspace.eval.v1 code exceeds {MAX_CODE_BYTES}-byte limit"
+            )));
+        }
+        if arguments.write {
+            writer(&call)?;
+        }
+        let reached = self.instances.fs(&scope)?;
+        let timeout = seconds(
+            arguments.timeout_seconds,
+            EVAL_DEFAULT_TIMEOUT,
+            EVAL_MAX_TIMEOUT,
+        );
+        let max_output = arguments
+            .max_output_bytes
+            .unwrap_or(EVAL_OUTPUT_DEFAULT)
+            .min(EVAL_OUTPUT_CAP);
+        let command = match arguments.language {
+            EvalLanguage::Js => vec!["node".into(), "-e".into(), JS_HARNESS.into()],
+            EvalLanguage::Python => vec!["python3".into(), "-c".into(), PY_HARNESS.into()],
+        };
+        let mut env = BTreeMap::new();
+        env.insert("SOMEWHERE_EVAL_CODE".into(), arguments.code);
+        env.insert(
+            "SOMEWHERE_EVAL_WRITE".into(),
+            if arguments.write { "1" } else { "0" }.into(),
+        );
+        let request = WarmExecRequest {
+            machine: reached.name.clone(),
+            root,
+            steps: vec![ExecStep {
+                argv: command,
+                env: BTreeMap::new(),
+                timeout: Some(timeout),
+                directory: None,
+            }],
+            stop_on_error: Some(true),
+            env,
+            step_timeout: Some(timeout),
+            max_output_bytes: Some(EVAL_CAPTURE_BYTES.max(max_output)),
+            timeout,
+        };
+        let op = OperationContext::of(&call, None);
+        let reply = running(&reached.machine, reached.fs.warm_exec(&op, request).await?)?;
+        let step = reply.steps.into_iter().next();
+        let (raw_stdout, raw_stderr, exit_code) = match step {
+            Some(s) => (s.stdout, s.stderr, s.exit_code),
+            None => (String::new(), String::new(), -1),
+        };
+        let stderr = strip_ansi(&raw_stderr);
+        let (stdout, envelope) = match raw_stdout.rsplit_once(ENVELOPE_SENTINEL) {
+            Some((prefix, json_tail)) => (
+                strip_ansi(prefix),
+                serde_json::from_str::<EvalEnvelope>(json_tail).ok(),
+            ),
+            None => (strip_ansi(&raw_stdout), None),
+        };
+        let (ok, mut result, touched, after_digests, mut error, rolled_back) = match envelope {
+            Some(env) => (
+                env.ok,
+                env.result,
+                env.touched,
+                env.after_digests,
+                env.error,
+                env.rolled_back,
+            ),
+            None => (
+                reply.ok && exit_code == 0,
+                None,
+                Vec::new(),
+                Vec::new(),
+                (!reply.ok).then(|| {
+                    if stderr.is_empty() {
+                        format!("eval exited with status {exit_code}")
+                    } else {
+                        stderr.clone()
+                    }
+                }),
+                false,
+            ),
+        };
+        let keep = usize::try_from(max_output).unwrap_or(usize::MAX);
+        let mut stdout = stdout;
+        let mut stderr = stderr;
+        for (stream, name, inline) in [
+            (&mut stdout, "stdout", 8usize << 10),
+            (&mut stderr, "stderr", 4 << 10),
+        ] {
+            let limit = keep.min(inline);
+            if stream.len() > limit {
+                let total = stream.len();
+                let mut end = limit;
+                while end > 0 && !stream.is_char_boundary(end) {
+                    end -= 1;
+                }
+                stream.truncate(end);
+                stream.push_str(&format!(
+                    "\n... ({name} truncated: {total} bytes > {limit} byte inline limit)"
+                ));
+            }
+        }
+        if let Some(ref mut err_text) = error
+            && err_text.len() > 4 << 10
+        {
+            let mut end = 4 << 10;
+            while end > 0 && !err_text.is_char_boundary(end) {
+                end -= 1;
+            }
+            err_text.truncate(end);
+        }
+        if let Some(val) = result.take() {
+            let serialized = serde_json::to_string(&val).unwrap_or_default();
+            let budget = INLINE_PAYLOAD_BUDGET.saturating_sub(stdout.len() + stderr.len() + 2048);
+            if serialized.len() > budget {
+                let preview_len = budget.min(6 << 10);
+                let mut end = preview_len.min(serialized.len());
+                while end > 0 && !serialized.is_char_boundary(end) {
+                    end -= 1;
+                }
+                result = Some(json!({
+                    "__truncated__": true,
+                    "byte_length": serialized.len(),
+                    "inline_budget_bytes": budget,
+                    "hint": "Filter or project fields inside your script so the returned JSON stays under 20 KB.",
+                    "preview": &serialized[..end],
+                }));
+            } else {
+                result = Some(val);
+            }
+        }
+        let summary = if ok {
+            format!(
+                "Evaluated {} script in {} on {} in {} ms{}.",
+                match arguments.language {
+                    EvalLanguage::Js => "js",
+                    EvalLanguage::Python => "python",
+                },
+                scope.label(),
+                reached.machine,
+                reply.duration_ms,
+                if touched.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({} files touched)", touched.len())
+                }
+            )
+        } else {
+            format!(
+                "Eval failed in {} on {}{}.",
+                scope.label(),
+                reached.machine,
+                if rolled_back {
+                    " (all writes rolled back)"
+                } else {
+                    ""
+                }
+            )
+        };
+        let output = EvalOut {
+            machine: reached.machine,
+            root: scope.label(),
+            ok,
+            result,
+            stdout,
+            stderr,
+            touched,
+            after_digests,
+            rolled_back,
+            error,
+            duration_ms: reply.duration_ms,
+        };
+        let native = json!({"ok": output.ok, "touched": output.touched.len()});
+        Ok(Ran::new(output, native, summary))
+    }
+}

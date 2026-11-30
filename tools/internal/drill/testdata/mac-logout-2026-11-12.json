@@ -1,0 +1,1642 @@
+{
+  "before": {
+    "case": "logout",
+    "taken": "2026-11-12T07:33:39.10817Z",
+    "awake_ns": 751314401200333,
+    "daemon_now": "2026-11-12T07:33:34.149Z",
+    "daemon": {
+      "id": "dmn_01M72AMHSXF180KHKDVZX4N8CM",
+      "epoch": 3,
+      "build": "forged dev-20261111T094021Z-220659ce 220659ce",
+      "log": "/Users/dev/.local/state/somewhere/swd.log"
+    },
+    "socket": "/Users/dev/.local/state/somewhere/sw-api.sock",
+    "wait_key": "service-boundary-drill-logout-20261112T073339.108Z",
+    "cursor": "dmn_01M72AMHSXF180KHKDVZX4N8CM:3:137148",
+    "load": {
+      "streams": 0,
+      "exchanges": 0,
+      "detached": 0
+    },
+    "reads": [
+      {
+        "id": "op_01M77ATC5MC30SPNCMNGF010Z9",
+        "capability": "readiness.check.daemon.v1",
+        "key": "service-boundary-drill-logout-20261112T073339.108Z",
+        "principal": "example@host-mac",
+        "state": "running",
+        "interval_seconds": 300,
+        "jitter_seconds": 30,
+        "while_failing_seconds": 60,
+        "runs": 0,
+        "restarts": 0,
+        "mine": true
+      },
+      {
+        "id": "op_01M72AMHTB8ZRV703PKP6CBF8Z",
+        "capability": "vpn.observe.v1",
+        "key": "schedule-vpn",
+        "principal": "dmn_01M72AMHSXF180KHKDVZX4N8CM",
+        "state": "waiting",
+        "interval_seconds": 60,
+        "jitter_seconds": 5,
+        "next_at": "2026-11-12T07:34:33.5Z",
+        "runs": 2666,
+        "restarts": 0
+      },
+      {
+        "id": "op_01M72AMHTD68FAT89R1D1ZT2Q4",
+        "capability": "readiness.check.vpn.v1",
+        "key": "schedule-readiness-vpn",
+        "principal": "dmn_01M72AMHSXF180KHKDVZX4N8CM",
+        "state": "waiting",
+        "interval_seconds": 300,
+        "jitter_seconds": 30,
+        "while_failing_seconds": 60,
+        "next_at": "2026-11-12T07:34:37.481Z",
+        "runs": 818,
+        "restarts": 0
+      },
+      {
+        "id": "op_01M72AMHTADE56HNV8BR5Z6Q5D",
+        "capability": "machine.idle-sweep.v1",
+        "key": "schedule-idle-sweep-local",
+        "principal": "dmn_01M72AMHSXF180KHKDVZX4N8CM",
+        "state": "waiting",
+        "interval_seconds": 300,
+        "jitter_seconds": 30,
+        "next_at": "2026-11-12T07:37:49.649Z",
+        "runs": 537,
+        "restarts": 0
+      },
+      {
+        "id": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+        "capability": "gitlab.pipelines.observe.v1",
+        "key": "schedule-pipelines",
+        "principal": "dmn_01M72AMHSXF180KHKDVZX4N8CM",
+        "state": "waiting",
+        "interval_seconds": 60,
+        "jitter_seconds": 10,
+        "next_at": "2026-11-12T07:33:49.644Z",
+        "runs": 2574,
+        "restarts": 0
+      },
+      {
+        "id": "op_01M72AMHSX1BRJDQ70GXDSH964",
+        "capability": "kernel.daemon.heartbeat.v1",
+        "key": "heartbeat",
+        "principal": "dmn_01M72AMHSXF180KHKDVZX4N8CM",
+        "state": "waiting",
+        "interval_seconds": 15,
+        "jitter_seconds": 5,
+        "next_at": "2026-11-12T07:33:51.149Z",
+        "runs": 9498,
+        "restarts": 0
+      },
+      {
+        "id": "op_01M72AMHTDYJPZ6ERKM4MR4Z6Z",
+        "capability": "envstatus.namespaces.observe.v1",
+        "key": "schedule-qa-running",
+        "principal": "dmn_01M72AMHSXF180KHKDVZX4N8CM",
+        "state": "waiting",
+        "interval_seconds": 60,
+        "jitter_seconds": 10,
+        "next_at": "2026-11-12T07:34:05.462Z",
+        "runs": 2510,
+        "restarts": 0
+      },
+      {
+        "id": "op_01M72AMHTE7TA1C0RVB08A5N76",
+        "capability": "jenkins.deployments.observe.v1",
+        "key": "schedule-qa-deployments",
+        "principal": "dmn_01M72AMHSXF180KHKDVZX4N8CM",
+        "state": "waiting",
+        "interval_seconds": 120,
+        "jitter_seconds": 10,
+        "next_at": "2026-11-12T07:35:37.32Z",
+        "runs": 1338,
+        "restarts": 0
+      }
+    ],
+    "pending": null,
+    "readiness": [
+      {
+        "step": "heartbeat",
+        "holds": true,
+        "detail": "Runs forged dev-20261111T094021Z-220659ce 220659ce at epoch 3; its heartbeat last ran at 2026-11-12T07:30:31.072Z.",
+        "checked_at": "2026-11-12T07:30:42.27Z"
+      },
+      {
+        "step": "installed build",
+        "holds": true,
+        "detail": "Runs forged dev-20261111T094021Z-220659ce 220659ce, the build /Users/dev/.local/bin/forged names.",
+        "checked_at": "2026-11-12T07:30:42.27Z"
+      },
+      {
+        "step": "socket",
+        "holds": true,
+        "detail": "The init system owns the socket and starts forged on the first connection.",
+        "checked_at": "2026-11-12T07:30:42.27Z"
+      },
+      {
+        "step": "restart on failure",
+        "holds": true,
+        "detail": "The launchd agent restarts a daemon that exits with an error, at most once every 10 s.",
+        "checked_at": "2026-11-12T07:30:42.27Z"
+      },
+      {
+        "step": "service boundary",
+        "holds": true,
+        "detail": "The launchd agent starts forged at login and runs it until logout. Work that falls due while you are logged out, or while the Mac sleeps, runs once at the next login or wake.",
+        "checked_at": "2026-11-12T07:30:42.27Z"
+      },
+      {
+        "step": "disk headroom",
+        "holds": true,
+        "detail": "194875 MiB free on the store's volume, at or above its 256 MiB floor.",
+        "checked_at": "2026-11-12T07:33:39.142516Z"
+      },
+      {
+        "step": "tailnet",
+        "holds": true,
+        "detail": "The host's tailscaled runs; the peer routes are served at https://host-mac.example.ts.net:7443/.",
+        "checked_at": "2026-11-12T07:30:42.27Z"
+      },
+      {
+        "step": "schedules",
+        "holds": true,
+        "detail": "The heartbeat, the log's compaction and the observations run on their schedules.",
+        "checked_at": "2026-11-12T07:30:42.27Z"
+      },
+      {
+        "step": "ownership",
+        "holds": true,
+        "detail": "Owns 0; none stands unknown and nothing live is unaccounted.",
+        "checked_at": "2026-11-12T07:30:42.27Z"
+      }
+    ],
+    "launchd": {
+      "installed": true,
+      "socket": "/Users/dev/.local/state/somewhere/sw-api.sock",
+      "log": "/Users/dev/.local/state/somewhere/swd.log",
+      "agent": "running",
+      "state": "running",
+      "runs": 3,
+      "pid": 42479,
+      "immediate_reason": "ipc (socket)",
+      "disabled": false,
+      "read_at": "2026-11-12T07:33:39Z"
+    },
+    "log_offset": 548131
+  },
+  "after": {
+    "case": "logout",
+    "taken": "2026-11-12T08:02:54.640983Z",
+    "awake_ns": 753069931080916,
+    "daemon_now": "2026-11-12T08:02:39.339Z",
+    "daemon": {
+      "id": "dmn_01M72AMHSXF180KHKDVZX4N8CM",
+      "epoch": 4,
+      "build": "forged dev-20261111T094021Z-220659ce 220659ce",
+      "log": "/Users/dev/.local/state/somewhere/swd.log"
+    },
+    "socket": "/Users/dev/.local/state/somewhere/sw-api.sock",
+    "wait_key": "service-boundary-drill-logout-20261112T073339.108Z",
+    "cursor": "dmn_01M72AMHSXF180KHKDVZX4N8CM:4:137371",
+    "load": {
+      "streams": 0,
+      "exchanges": 0,
+      "detached": 0
+    },
+    "reads": [
+      {
+        "id": "op_01M77ATC5MC30SPNCMNGF010Z9",
+        "capability": "readiness.check.daemon.v1",
+        "key": "service-boundary-drill-logout-20261112T073339.108Z",
+        "principal": "example@host-mac",
+        "state": "waiting",
+        "interval_seconds": 300,
+        "jitter_seconds": 30,
+        "while_failing_seconds": 60,
+        "next_at": "2026-11-12T08:06:53.692Z",
+        "runs": 2,
+        "restarts": 0,
+        "mine": true
+      },
+      {
+        "id": "op_01M72AMHTHTYJPC2JWY9X40945",
+        "capability": "readiness.check.daemon.v1",
+        "key": "schedule-readiness-daemon",
+        "principal": "dmn_01M72AMHSXF180KHKDVZX4N8CM",
+        "state": "waiting",
+        "interval_seconds": 300,
+        "jitter_seconds": 30,
+        "while_failing_seconds": 60,
+        "next_at": "2026-11-12T08:06:52.713Z",
+        "runs": 534,
+        "restarts": 0
+      },
+      {
+        "id": "op_01M72AMHTADE56HNV8BR5Z6Q5D",
+        "capability": "machine.idle-sweep.v1",
+        "key": "schedule-idle-sweep-local",
+        "principal": "dmn_01M72AMHSXF180KHKDVZX4N8CM",
+        "state": "waiting",
+        "interval_seconds": 300,
+        "jitter_seconds": 30,
+        "next_at": "2026-11-12T08:07:07.923Z",
+        "runs": 539,
+        "restarts": 0
+      },
+      {
+        "id": "op_01M72AMHTGCZYPE59YQ62BDW9J",
+        "capability": "providers.observe.v1",
+        "key": "schedule-providers",
+        "principal": "dmn_01M72AMHSXF180KHKDVZX4N8CM",
+        "state": "waiting",
+        "interval_seconds": 300,
+        "jitter_seconds": 15,
+        "next_at": "2026-11-12T08:06:55.95Z",
+        "runs": 551,
+        "restarts": 0
+      },
+      {
+        "id": "op_01M72AMHTBM5BYQTXCJGVFQ4A0",
+        "capability": "aws.session.observe.v1",
+        "key": "schedule-aws-session",
+        "principal": "dmn_01M72AMHSXF180KHKDVZX4N8CM",
+        "state": "waiting",
+        "interval_seconds": 300,
+        "jitter_seconds": 15,
+        "next_at": "2026-11-12T08:07:04.36Z",
+        "runs": 547,
+        "restarts": 0
+      },
+      {
+        "id": "op_01M72AMHTDYJPZ6ERKM4MR4Z6Z",
+        "capability": "envstatus.namespaces.observe.v1",
+        "key": "schedule-qa-running",
+        "principal": "dmn_01M72AMHSXF180KHKDVZX4N8CM",
+        "state": "waiting",
+        "interval_seconds": 60,
+        "jitter_seconds": 10,
+        "next_at": "2026-11-12T08:02:55.663Z",
+        "runs": 2512,
+        "restarts": 0
+      },
+      {
+        "id": "op_01M72AMHTD68FAT89R1D1ZT2Q4",
+        "capability": "readiness.check.vpn.v1",
+        "key": "schedule-readiness-vpn",
+        "principal": "dmn_01M72AMHSXF180KHKDVZX4N8CM",
+        "state": "waiting",
+        "interval_seconds": 300,
+        "jitter_seconds": 30,
+        "while_failing_seconds": 60,
+        "next_at": "2026-11-12T08:02:55.232Z",
+        "runs": 820,
+        "restarts": 0
+      },
+      {
+        "id": "op_01M72AMHTG4G8N9KASN2M9GSXM",
+        "capability": "gitlab.mirror.refresh.v1",
+        "key": "schedule-gitlab-mirrors",
+        "principal": "dmn_01M72AMHSXF180KHKDVZX4N8CM",
+        "state": "waiting",
+        "interval_seconds": 900,
+        "jitter_seconds": 60,
+        "next_at": "2026-11-12T08:17:08.589Z",
+        "runs": 175,
+        "restarts": 0
+      },
+      {
+        "id": "op_01M72AMHTAJC61X0S8M9R1SSBC",
+        "capability": "accounts.observe.v1",
+        "key": "schedule-accounts",
+        "principal": "dmn_01M72AMHSXF180KHKDVZX4N8CM",
+        "state": "waiting",
+        "interval_seconds": 120,
+        "jitter_seconds": 10,
+        "next_at": "2026-11-12T08:04:02.515Z",
+        "runs": 1307,
+        "restarts": 0
+      },
+      {
+        "id": "op_01M72AMHSX1BRJDQ70GXDSH964",
+        "capability": "kernel.daemon.heartbeat.v1",
+        "key": "heartbeat",
+        "principal": "dmn_01M72AMHSXF180KHKDVZX4N8CM",
+        "state": "waiting",
+        "interval_seconds": 15,
+        "jitter_seconds": 5,
+        "next_at": "2026-11-12T08:02:59.339Z",
+        "runs": 9506,
+        "restarts": 0
+      },
+      {
+        "id": "op_01M72AMHTB8ZRV703PKP6CBF8Z",
+        "capability": "vpn.observe.v1",
+        "key": "schedule-vpn",
+        "principal": "dmn_01M72AMHSXF180KHKDVZX4N8CM",
+        "state": "waiting",
+        "interval_seconds": 60,
+        "jitter_seconds": 5,
+        "next_at": "2026-11-12T08:03:57.777Z",
+        "runs": 2669,
+        "restarts": 0
+      },
+      {
+        "id": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+        "capability": "gitlab.pipelines.observe.v1",
+        "key": "schedule-pipelines",
+        "principal": "dmn_01M72AMHSXF180KHKDVZX4N8CM",
+        "state": "waiting",
+        "interval_seconds": 60,
+        "jitter_seconds": 10,
+        "next_at": "2026-11-12T08:04:04.127Z",
+        "runs": 2578,
+        "restarts": 0
+      }
+    ],
+    "pending": null,
+    "readiness": [
+      {
+        "step": "heartbeat",
+        "holds": true,
+        "detail": "Runs forged dev-20261111T094021Z-220659ce 220659ce at epoch 4; its heartbeat last ran at 2026-11-12T08:01:48.248Z.",
+        "checked_at": "2026-11-12T08:01:52.713Z"
+      },
+      {
+        "step": "installed build",
+        "holds": true,
+        "detail": "Runs forged dev-20261111T094021Z-220659ce 220659ce, the build /Users/dev/.local/bin/forged names.",
+        "checked_at": "2026-11-12T08:01:52.713Z"
+      },
+      {
+        "step": "socket",
+        "holds": true,
+        "detail": "The init system owns the socket and starts forged on the first connection.",
+        "checked_at": "2026-11-12T08:01:52.713Z"
+      },
+      {
+        "step": "restart on failure",
+        "holds": true,
+        "detail": "The launchd agent restarts a daemon that exits with an error, at most once every 10 s.",
+        "checked_at": "2026-11-12T08:01:52.713Z"
+      },
+      {
+        "step": "service boundary",
+        "holds": true,
+        "detail": "The launchd agent starts forged at login and runs it until logout. Work that falls due while you are logged out, or while the Mac sleeps, runs once at the next login or wake.",
+        "checked_at": "2026-11-12T08:01:52.713Z"
+      },
+      {
+        "step": "disk headroom",
+        "holds": true,
+        "detail": "202031 MiB free on the store's volume, at or above its 256 MiB floor.",
+        "checked_at": "2026-11-12T08:02:54.678682Z"
+      },
+      {
+        "step": "tailnet",
+        "holds": true,
+        "detail": "The host's tailscaled runs; the peer routes are served at https://host-mac.example.ts.net:7443/.",
+        "checked_at": "2026-11-12T08:01:52.713Z"
+      },
+      {
+        "step": "schedules",
+        "holds": true,
+        "detail": "The heartbeat, the log's compaction and the observations run on their schedules.",
+        "checked_at": "2026-11-12T08:01:52.713Z"
+      },
+      {
+        "step": "ownership",
+        "holds": true,
+        "detail": "Owns 0; none stands unknown and nothing live is unaccounted.",
+        "checked_at": "2026-11-12T08:01:52.713Z"
+      }
+    ],
+    "launchd": {
+      "installed": true,
+      "socket": "/Users/dev/.local/state/somewhere/sw-api.sock",
+      "log": "/Users/dev/.local/state/somewhere/swd.log",
+      "agent": "running",
+      "state": "running",
+      "runs": 1,
+      "pid": 82391,
+      "immediate_reason": "speculative",
+      "disabled": false,
+      "read_at": "2026-11-12T08:02:54Z"
+    },
+    "log_offset": 552093
+  },
+  "journal": [
+    {
+      "epoch": 4,
+      "seq": 137149,
+      "kind": "accepted",
+      "operation": "op_01M77ATC5MC30SPNCMNGF010Z9",
+      "at": "2026-11-12T07:33:39.124Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137150,
+      "kind": "intent",
+      "operation": "op_01M77ATC5MC30SPNCMNGF010Z9",
+      "at": "2026-11-12T07:33:39.124Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137151,
+      "kind": "effect_begun",
+      "operation": "op_01M77ATC5MC30SPNCMNGF010Z9",
+      "at": "2026-11-12T07:33:39.131Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137152,
+      "kind": "receipt",
+      "operation": "op_01M77ATC5MC30SPNCMNGF010Z9",
+      "at": "2026-11-12T07:33:39.153Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137153,
+      "kind": "result",
+      "operation": "op_01M77ATC5MC30SPNCMNGF010Z9",
+      "at": "2026-11-12T07:33:39.153Z",
+      "state": "succeeded"
+    },
+    {
+      "epoch": 4,
+      "seq": 137154,
+      "kind": "published",
+      "operation": "op_01M77ATC5MC30SPNCMNGF010Z9",
+      "at": "2026-11-12T07:33:39.153Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137155,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M77ATC5MC30SPNCMNGF010Z9",
+      "at": "2026-11-12T07:39:06.153Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137156,
+      "kind": "admitted",
+      "intent": "event",
+      "operation": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+      "at": "2026-11-12T07:33:49.718Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137157,
+      "kind": "effect_begun",
+      "operation": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+      "at": "2026-11-12T07:33:49.718Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137158,
+      "kind": "result",
+      "operation": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+      "at": "2026-11-12T07:33:49.735Z",
+      "state": "failed"
+    },
+    {
+      "epoch": 4,
+      "seq": 137159,
+      "kind": "published",
+      "operation": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+      "at": "2026-11-12T07:33:49.735Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137160,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+      "at": "2026-11-12T07:34:55.735Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137166,
+      "kind": "admitted",
+      "intent": "event",
+      "operation": "op_01M72AMHTDYJPZ6ERKM4MR4Z6Z",
+      "at": "2026-11-12T07:34:05.536Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137167,
+      "kind": "effect_begun",
+      "operation": "op_01M72AMHTDYJPZ6ERKM4MR4Z6Z",
+      "at": "2026-11-12T07:34:05.536Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137168,
+      "kind": "result",
+      "operation": "op_01M72AMHTDYJPZ6ERKM4MR4Z6Z",
+      "at": "2026-11-12T07:34:05.563Z",
+      "state": "failed"
+    },
+    {
+      "epoch": 4,
+      "seq": 137169,
+      "kind": "published",
+      "operation": "op_01M72AMHTDYJPZ6ERKM4MR4Z6Z",
+      "at": "2026-11-12T07:34:05.563Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137170,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M72AMHTDYJPZ6ERKM4MR4Z6Z",
+      "at": "2026-11-12T07:35:10.563Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137187,
+      "kind": "admitted",
+      "intent": "event",
+      "operation": "op_01M72AMHTB8ZRV703PKP6CBF8Z",
+      "at": "2026-11-12T07:34:33.575Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137188,
+      "kind": "effect_begun",
+      "operation": "op_01M72AMHTB8ZRV703PKP6CBF8Z",
+      "at": "2026-11-12T07:34:33.575Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137189,
+      "kind": "receipt",
+      "operation": "op_01M72AMHTB8ZRV703PKP6CBF8Z",
+      "at": "2026-11-12T07:34:33.64Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137190,
+      "kind": "result",
+      "operation": "op_01M72AMHTB8ZRV703PKP6CBF8Z",
+      "at": "2026-11-12T07:34:33.64Z",
+      "state": "succeeded"
+    },
+    {
+      "epoch": 4,
+      "seq": 137191,
+      "kind": "published",
+      "operation": "op_01M72AMHTB8ZRV703PKP6CBF8Z",
+      "at": "2026-11-12T07:34:33.64Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137192,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M72AMHTB8ZRV703PKP6CBF8Z",
+      "at": "2026-11-12T07:35:34.64Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137193,
+      "kind": "admitted",
+      "intent": "event",
+      "operation": "op_01M72AMHTD68FAT89R1D1ZT2Q4",
+      "at": "2026-11-12T07:34:37.532Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137194,
+      "kind": "effect_begun",
+      "operation": "op_01M72AMHTD68FAT89R1D1ZT2Q4",
+      "at": "2026-11-12T07:34:37.532Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137195,
+      "kind": "receipt",
+      "operation": "op_01M72AMHTD68FAT89R1D1ZT2Q4",
+      "at": "2026-11-12T07:34:38.009Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137196,
+      "kind": "result",
+      "operation": "op_01M72AMHTD68FAT89R1D1ZT2Q4",
+      "at": "2026-11-12T07:34:38.009Z",
+      "state": "succeeded"
+    },
+    {
+      "epoch": 4,
+      "seq": 137197,
+      "kind": "published",
+      "operation": "op_01M72AMHTD68FAT89R1D1ZT2Q4",
+      "at": "2026-11-12T07:34:38.009Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137198,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M72AMHTD68FAT89R1D1ZT2Q4",
+      "at": "2026-11-12T07:35:38.009Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137201,
+      "kind": "result",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T07:34:41.419Z",
+      "state": "succeeded"
+    },
+    {
+      "epoch": 4,
+      "seq": 137209,
+      "kind": "admitted",
+      "intent": "event",
+      "operation": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+      "at": "2026-11-12T07:34:55.744Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137210,
+      "kind": "effect_begun",
+      "operation": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+      "at": "2026-11-12T07:34:55.744Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137211,
+      "kind": "result",
+      "operation": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+      "at": "2026-11-12T07:34:55.76Z",
+      "state": "failed"
+    },
+    {
+      "epoch": 4,
+      "seq": 137212,
+      "kind": "published",
+      "operation": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+      "at": "2026-11-12T07:34:55.76Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137213,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+      "at": "2026-11-12T07:35:57.76Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137221,
+      "kind": "admitted",
+      "intent": "repin",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:01:46.701Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137223,
+      "kind": "admitted",
+      "intent": "repin",
+      "operation": "op_01M72AMHTADE56HNV8BR5Z6Q5D",
+      "at": "2026-11-12T08:01:46.701Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137225,
+      "kind": "admitted",
+      "intent": "repin",
+      "operation": "op_01M72AMHTB8ZRV703PKP6CBF8Z",
+      "at": "2026-11-12T08:01:46.701Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137228,
+      "kind": "admitted",
+      "intent": "repin",
+      "operation": "op_01M72AMHTD68FAT89R1D1ZT2Q4",
+      "at": "2026-11-12T08:01:46.701Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137229,
+      "kind": "admitted",
+      "intent": "repin",
+      "operation": "op_01M72AMHTDYJPZ6ERKM4MR4Z6Z",
+      "at": "2026-11-12T08:01:46.701Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137231,
+      "kind": "admitted",
+      "intent": "repin",
+      "operation": "op_01M72AMHTE7TA1C0RVB08A5N76",
+      "at": "2026-11-12T08:01:46.701Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137232,
+      "kind": "admitted",
+      "intent": "repin",
+      "operation": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+      "at": "2026-11-12T08:01:46.701Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137237,
+      "kind": "admitted",
+      "intent": "event",
+      "operation": "op_01M72AMHTDYJPZ6ERKM4MR4Z6Z",
+      "at": "2026-11-12T08:01:48.248Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137238,
+      "kind": "admitted",
+      "intent": "event",
+      "operation": "op_01M72AMHTB8ZRV703PKP6CBF8Z",
+      "at": "2026-11-12T08:01:48.248Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137239,
+      "kind": "admitted",
+      "intent": "event",
+      "operation": "op_01M72AMHTE7TA1C0RVB08A5N76",
+      "at": "2026-11-12T08:01:48.248Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137240,
+      "kind": "admitted",
+      "intent": "event",
+      "operation": "op_01M72AMHTD68FAT89R1D1ZT2Q4",
+      "at": "2026-11-12T08:01:48.248Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137242,
+      "kind": "admitted",
+      "intent": "event",
+      "operation": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+      "at": "2026-11-12T08:01:48.248Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137247,
+      "kind": "admitted",
+      "intent": "event",
+      "operation": "op_01M72AMHTADE56HNV8BR5Z6Q5D",
+      "at": "2026-11-12T08:01:48.248Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137248,
+      "kind": "admitted",
+      "intent": "event",
+      "operation": "op_01M77ATC5MC30SPNCMNGF010Z9",
+      "at": "2026-11-12T08:01:48.248Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137252,
+      "kind": "effect_begun",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:01:48.248Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137253,
+      "kind": "result",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:01:48.248Z",
+      "state": "succeeded"
+    },
+    {
+      "epoch": 4,
+      "seq": 137254,
+      "kind": "published",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:01:48.248Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137255,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:02:05.248Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137256,
+      "kind": "effect_begun",
+      "operation": "op_01M72AMHTADE56HNV8BR5Z6Q5D",
+      "at": "2026-11-12T08:01:48.248Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137258,
+      "kind": "effect_begun",
+      "operation": "op_01M72AMHTB8ZRV703PKP6CBF8Z",
+      "at": "2026-11-12T08:01:48.248Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137261,
+      "kind": "effect_begun",
+      "operation": "op_01M72AMHTD68FAT89R1D1ZT2Q4",
+      "at": "2026-11-12T08:01:48.248Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137262,
+      "kind": "effect_begun",
+      "operation": "op_01M72AMHTDYJPZ6ERKM4MR4Z6Z",
+      "at": "2026-11-12T08:01:48.248Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137264,
+      "kind": "effect_begun",
+      "operation": "op_01M72AMHTE7TA1C0RVB08A5N76",
+      "at": "2026-11-12T08:01:48.248Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137265,
+      "kind": "effect_begun",
+      "operation": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+      "at": "2026-11-12T08:01:48.248Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137269,
+      "kind": "effect_begun",
+      "operation": "op_01M77ATC5MC30SPNCMNGF010Z9",
+      "at": "2026-11-12T08:01:48.248Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137271,
+      "kind": "resnapshot",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:01:48.248Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137278,
+      "kind": "receipt",
+      "operation": "op_01M72AMHTADE56HNV8BR5Z6Q5D",
+      "at": "2026-11-12T08:01:50.019Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137279,
+      "kind": "result",
+      "operation": "op_01M72AMHTADE56HNV8BR5Z6Q5D",
+      "at": "2026-11-12T08:01:50.019Z",
+      "state": "succeeded"
+    },
+    {
+      "epoch": 4,
+      "seq": 137280,
+      "kind": "published",
+      "operation": "op_01M72AMHTADE56HNV8BR5Z6Q5D",
+      "at": "2026-11-12T08:01:50.019Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137281,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M72AMHTADE56HNV8BR5Z6Q5D",
+      "at": "2026-11-12T08:07:00.019Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137282,
+      "kind": "result",
+      "operation": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+      "at": "2026-11-12T08:01:50.11Z",
+      "state": "failed"
+    },
+    {
+      "epoch": 4,
+      "seq": 137283,
+      "kind": "published",
+      "operation": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+      "at": "2026-11-12T08:01:50.11Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137284,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+      "at": "2026-11-12T08:02:54.11Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137293,
+      "kind": "result",
+      "operation": "op_01M72AMHTE7TA1C0RVB08A5N76",
+      "at": "2026-11-12T08:01:52.58Z",
+      "state": "failed"
+    },
+    {
+      "epoch": 4,
+      "seq": 137294,
+      "kind": "published",
+      "operation": "op_01M72AMHTE7TA1C0RVB08A5N76",
+      "at": "2026-11-12T08:01:52.58Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137295,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M72AMHTE7TA1C0RVB08A5N76",
+      "at": "2026-11-12T08:03:55.58Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137303,
+      "kind": "admitted",
+      "intent": "trigger",
+      "operation": "op_01M72AMHTADE56HNV8BR5Z6Q5D",
+      "at": "2026-11-12T08:01:52.647Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137305,
+      "kind": "receipt",
+      "operation": "op_01M72AMHTB8ZRV703PKP6CBF8Z",
+      "at": "2026-11-12T08:01:52.669Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137306,
+      "kind": "result",
+      "operation": "op_01M72AMHTB8ZRV703PKP6CBF8Z",
+      "at": "2026-11-12T08:01:52.669Z",
+      "state": "succeeded"
+    },
+    {
+      "epoch": 4,
+      "seq": 137307,
+      "kind": "published",
+      "operation": "op_01M72AMHTB8ZRV703PKP6CBF8Z",
+      "at": "2026-11-12T08:01:52.669Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137308,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M72AMHTB8ZRV703PKP6CBF8Z",
+      "at": "2026-11-12T08:02:53.669Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137309,
+      "kind": "receipt",
+      "operation": "op_01M77ATC5MC30SPNCMNGF010Z9",
+      "at": "2026-11-12T08:01:52.692Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137310,
+      "kind": "result",
+      "operation": "op_01M77ATC5MC30SPNCMNGF010Z9",
+      "at": "2026-11-12T08:01:52.692Z",
+      "state": "succeeded"
+    },
+    {
+      "epoch": 4,
+      "seq": 137311,
+      "kind": "published",
+      "operation": "op_01M77ATC5MC30SPNCMNGF010Z9",
+      "at": "2026-11-12T08:01:52.692Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137312,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M77ATC5MC30SPNCMNGF010Z9",
+      "at": "2026-11-12T08:06:53.692Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137317,
+      "kind": "effect_begun",
+      "operation": "op_01M72AMHTADE56HNV8BR5Z6Q5D",
+      "at": "2026-11-12T08:01:52.77Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137319,
+      "kind": "receipt",
+      "operation": "op_01M72AMHTADE56HNV8BR5Z6Q5D",
+      "at": "2026-11-12T08:01:52.923Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137320,
+      "kind": "result",
+      "operation": "op_01M72AMHTADE56HNV8BR5Z6Q5D",
+      "at": "2026-11-12T08:01:52.923Z",
+      "state": "succeeded"
+    },
+    {
+      "epoch": 4,
+      "seq": 137321,
+      "kind": "published",
+      "operation": "op_01M72AMHTADE56HNV8BR5Z6Q5D",
+      "at": "2026-11-12T08:01:52.923Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137322,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M72AMHTADE56HNV8BR5Z6Q5D",
+      "at": "2026-11-12T08:07:07.923Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137331,
+      "kind": "result",
+      "operation": "op_01M72AMHTDYJPZ6ERKM4MR4Z6Z",
+      "at": "2026-11-12T08:01:53.663Z",
+      "state": "failed"
+    },
+    {
+      "epoch": 4,
+      "seq": 137332,
+      "kind": "published",
+      "operation": "op_01M72AMHTDYJPZ6ERKM4MR4Z6Z",
+      "at": "2026-11-12T08:01:53.663Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137333,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M72AMHTDYJPZ6ERKM4MR4Z6Z",
+      "at": "2026-11-12T08:02:55.663Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137334,
+      "kind": "receipt",
+      "operation": "op_01M72AMHTD68FAT89R1D1ZT2Q4",
+      "at": "2026-11-12T08:01:54.232Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137335,
+      "kind": "result",
+      "operation": "op_01M72AMHTD68FAT89R1D1ZT2Q4",
+      "at": "2026-11-12T08:01:54.232Z",
+      "state": "succeeded"
+    },
+    {
+      "epoch": 4,
+      "seq": 137336,
+      "kind": "published",
+      "operation": "op_01M72AMHTD68FAT89R1D1ZT2Q4",
+      "at": "2026-11-12T08:01:54.232Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137337,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M72AMHTD68FAT89R1D1ZT2Q4",
+      "at": "2026-11-12T08:02:55.232Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137346,
+      "kind": "admitted",
+      "intent": "event",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:02:05.27Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137347,
+      "kind": "effect_begun",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:02:05.27Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137348,
+      "kind": "result",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:02:05.27Z",
+      "state": "succeeded"
+    },
+    {
+      "epoch": 4,
+      "seq": 137349,
+      "kind": "published",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:02:05.27Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137350,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:02:23.27Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137351,
+      "kind": "admitted",
+      "intent": "event",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:02:23.328Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137352,
+      "kind": "effect_begun",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:02:23.328Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137353,
+      "kind": "result",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:02:23.328Z",
+      "state": "succeeded"
+    },
+    {
+      "epoch": 4,
+      "seq": 137354,
+      "kind": "published",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:02:23.328Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137355,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:02:39.328Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137356,
+      "kind": "admitted",
+      "intent": "event",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:02:39.339Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137357,
+      "kind": "effect_begun",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:02:39.339Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137358,
+      "kind": "result",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:02:39.339Z",
+      "state": "succeeded"
+    },
+    {
+      "epoch": 4,
+      "seq": 137359,
+      "kind": "published",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:02:39.339Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137360,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:02:59.339Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137361,
+      "kind": "admitted",
+      "intent": "event",
+      "operation": "op_01M72AMHTB8ZRV703PKP6CBF8Z",
+      "at": "2026-11-12T08:02:53.716Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137362,
+      "kind": "effect_begun",
+      "operation": "op_01M72AMHTB8ZRV703PKP6CBF8Z",
+      "at": "2026-11-12T08:02:53.716Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137363,
+      "kind": "receipt",
+      "operation": "op_01M72AMHTB8ZRV703PKP6CBF8Z",
+      "at": "2026-11-12T08:02:53.777Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137364,
+      "kind": "result",
+      "operation": "op_01M72AMHTB8ZRV703PKP6CBF8Z",
+      "at": "2026-11-12T08:02:53.777Z",
+      "state": "succeeded"
+    },
+    {
+      "epoch": 4,
+      "seq": 137365,
+      "kind": "published",
+      "operation": "op_01M72AMHTB8ZRV703PKP6CBF8Z",
+      "at": "2026-11-12T08:02:53.777Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137366,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M72AMHTB8ZRV703PKP6CBF8Z",
+      "at": "2026-11-12T08:03:57.777Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137367,
+      "kind": "admitted",
+      "intent": "event",
+      "operation": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+      "at": "2026-11-12T08:02:54.111Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137368,
+      "kind": "effect_begun",
+      "operation": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+      "at": "2026-11-12T08:02:54.111Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137369,
+      "kind": "result",
+      "operation": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+      "at": "2026-11-12T08:02:54.127Z",
+      "state": "failed"
+    },
+    {
+      "epoch": 4,
+      "seq": 137370,
+      "kind": "published",
+      "operation": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+      "at": "2026-11-12T08:02:54.127Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137371,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M72AMHTF8C27HNZWX7AJYJFV",
+      "at": "2026-11-12T08:04:04.127Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137372,
+      "kind": "admitted",
+      "intent": "event",
+      "operation": "op_01M72AMHTD68FAT89R1D1ZT2Q4",
+      "at": "2026-11-12T08:02:55.261Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137373,
+      "kind": "effect_begun",
+      "operation": "op_01M72AMHTD68FAT89R1D1ZT2Q4",
+      "at": "2026-11-12T08:02:55.261Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137374,
+      "kind": "admitted",
+      "intent": "event",
+      "operation": "op_01M72AMHTDYJPZ6ERKM4MR4Z6Z",
+      "at": "2026-11-12T08:02:55.711Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137375,
+      "kind": "effect_begun",
+      "operation": "op_01M72AMHTDYJPZ6ERKM4MR4Z6Z",
+      "at": "2026-11-12T08:02:55.711Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137376,
+      "kind": "result",
+      "operation": "op_01M72AMHTDYJPZ6ERKM4MR4Z6Z",
+      "at": "2026-11-12T08:02:55.73Z",
+      "state": "failed"
+    },
+    {
+      "epoch": 4,
+      "seq": 137377,
+      "kind": "published",
+      "operation": "op_01M72AMHTDYJPZ6ERKM4MR4Z6Z",
+      "at": "2026-11-12T08:02:55.73Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137378,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M72AMHTDYJPZ6ERKM4MR4Z6Z",
+      "at": "2026-11-12T08:03:59.73Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137379,
+      "kind": "receipt",
+      "operation": "op_01M72AMHTD68FAT89R1D1ZT2Q4",
+      "at": "2026-11-12T08:02:55.779Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137380,
+      "kind": "result",
+      "operation": "op_01M72AMHTD68FAT89R1D1ZT2Q4",
+      "at": "2026-11-12T08:02:55.779Z",
+      "state": "succeeded"
+    },
+    {
+      "epoch": 4,
+      "seq": 137381,
+      "kind": "published",
+      "operation": "op_01M72AMHTD68FAT89R1D1ZT2Q4",
+      "at": "2026-11-12T08:02:55.779Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137382,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M72AMHTD68FAT89R1D1ZT2Q4",
+      "at": "2026-11-12T08:04:00.779Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137383,
+      "kind": "admitted",
+      "intent": "event",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:02:59.396Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137384,
+      "kind": "effect_begun",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:02:59.396Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137385,
+      "kind": "result",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:02:59.396Z",
+      "state": "succeeded"
+    },
+    {
+      "epoch": 4,
+      "seq": 137386,
+      "kind": "published",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:02:59.396Z"
+    },
+    {
+      "epoch": 4,
+      "seq": 137387,
+      "kind": "admitted",
+      "intent": "next-read",
+      "operation": "op_01M72AMHSX1BRJDQ70GXDSH964",
+      "at": "2026-11-12T08:03:18.396Z"
+    }
+  ],
+  "log": [
+    {
+      "at": "2026-11-12T07:34:56.17107Z",
+      "text": "2026-11-12T07:34:56.171070Z  INFO forged::serve: daemon.signal: giving way",
+      "event": "daemon.signal"
+    },
+    {
+      "at": "2026-11-12T07:34:56.240551Z",
+      "text": "2026-11-12T07:34:56.240551Z  INFO forged::serve: daemon.exit exit=GaveWay",
+      "event": "daemon.exit",
+      "fields": {
+        "exit": "GaveWay"
+      }
+    },
+    {
+      "at": "2026-11-12T08:01:44.621724Z",
+      "text": "2026-11-12T08:01:44.621724Z  INFO forged::serve: daemon.open_files before=256 after=61440",
+      "event": "daemon.open_files",
+      "fields": {
+        "after": "61440",
+        "before": "256"
+      }
+    },
+    {
+      "at": "2026-11-12T08:01:44.62913Z",
+      "text": "2026-11-12T08:01:44.629130Z  INFO forged::serve: daemon.start build=forged dev-20261111T094021Z-220659ce 220659ce socket=/Users/dev/.local/state/somewhere/sw-api.sock store=/Users/dev/.local/state/somewhere/swd.db log=/Users/dev/.local/state/somewhere/swd.log configuration=0",
+      "event": "daemon.start",
+      "fields": {
+        "build": "forged",
+        "configuration": "0",
+        "log": "/Users/dev/.local/state/somewhere/swd.log",
+        "socket": "/Users/dev/.local/state/somewhere/sw-api.sock",
+        "store": "/Users/dev/.local/state/somewhere/swd.db"
+      }
+    },
+    {
+      "at": "2026-11-12T08:01:48.578717Z",
+      "text": "2026-11-12T08:01:48.578717Z  INFO forge_core::driver: daemon.overdue: the wakes that fell due while no daemon ran or the host slept fire once wakes=16 latest_seconds=1608",
+      "event": "daemon.overdue",
+      "fields": {
+        "latest_seconds": "1608",
+        "wakes": "16"
+      }
+    },
+    {
+      "at": "2026-11-12T08:01:48.587245Z",
+      "text": "2026-11-12T08:01:48.587245Z  INFO forged::serve: daemon.opened daemon=dmn_01M72AMHSXF180KHKDVZX4N8CM epoch=4 opened=Existing interrupted=0 headroom=202793 MiB free on the store's volume, at or above its 256 MiB floor",
+      "event": "daemon.opened",
+      "fields": {
+        "daemon": "dmn_01M72AMHSXF180KHKDVZX4N8CM",
+        "epoch": "4",
+        "headroom": "202793",
+        "interrupted": "0",
+        "opened": "Existing"
+      }
+    },
+    {
+      "at": "2026-11-12T08:01:50.027201Z",
+      "text": "2026-11-12T08:01:50.027201Z  INFO forged::serve: daemon.start-read read=inventory-local outcome=Accepted { operation: op_01M77CDZ9J81Z4A5EDVE24PR7Q, cursor: Some(Cursor { authority: dmn_01M72AMHSXF180KHKDVZX4N8CM, epoch: Epoch(4), seq: Seq(137277) }) }",
+      "event": "daemon.start",
+      "fields": {
+        "outcome": "Accepted",
+        "read": "inventory-local"
+      }
+    },
+    {
+      "at": "2026-11-12T08:01:52.584094Z",
+      "text": "2026-11-12T08:01:52.584094Z  INFO forged::serve: daemon.schedule schedule=idle-sweep-local outcome=Existing { operation: op_01M72AMHTADE56HNV8BR5Z6Q5D }",
+      "event": "daemon.schedule",
+      "fields": {
+        "outcome": "Existing",
+        "schedule": "idle-sweep-local"
+      }
+    },
+    {
+      "at": "2026-11-12T08:01:52.58472Z",
+      "text": "2026-11-12T08:01:52.584720Z  INFO forged::serve: daemon.schedule schedule=accounts outcome=Existing { operation: op_01M72AMHTAJC61X0S8M9R1SSBC }",
+      "event": "daemon.schedule",
+      "fields": {
+        "outcome": "Existing",
+        "schedule": "accounts"
+      }
+    },
+    {
+      "at": "2026-11-12T08:01:52.584732Z",
+      "text": "2026-11-12T08:01:52.584732Z  INFO forged::serve: daemon.schedule schedule=aws-session outcome=Existing { operation: op_01M72AMHTBM5BYQTXCJGVFQ4A0 }",
+      "event": "daemon.schedule",
+      "fields": {
+        "outcome": "Existing",
+        "schedule": "aws-session"
+      }
+    },
+    {
+      "at": "2026-11-12T08:01:52.584737Z",
+      "text": "2026-11-12T08:01:52.584737Z  INFO forged::serve: daemon.schedule schedule=vpn outcome=Existing { operation: op_01M72AMHTB8ZRV703PKP6CBF8Z }",
+      "event": "daemon.schedule",
+      "fields": {
+        "outcome": "Existing",
+        "schedule": "vpn"
+      }
+    },
+    {
+      "at": "2026-11-12T08:01:52.584742Z",
+      "text": "2026-11-12T08:01:52.584742Z  INFO forged::serve: daemon.schedule schedule=vpn-rules outcome=Existing { operation: op_01M72AMHTCG5JXMJXPPW3PW7R9 }",
+      "event": "daemon.schedule",
+      "fields": {
+        "outcome": "Existing",
+        "schedule": "vpn-rules"
+      }
+    },
+    {
+      "at": "2026-11-12T08:01:52.584746Z",
+      "text": "2026-11-12T08:01:52.584746Z  INFO forged::serve: daemon.schedule schedule=readiness-vpn outcome=Existing { operation: op_01M72AMHTD68FAT89R1D1ZT2Q4 }",
+      "event": "daemon.schedule",
+      "fields": {
+        "outcome": "Existing",
+        "schedule": "readiness-vpn"
+      }
+    },
+    {
+      "at": "2026-11-12T08:01:52.58475Z",
+      "text": "2026-11-12T08:01:52.584750Z  INFO forged::serve: daemon.schedule schedule=qa-running outcome=Existing { operation: op_01M72AMHTDYJPZ6ERKM4MR4Z6Z }",
+      "event": "daemon.schedule",
+      "fields": {
+        "outcome": "Existing",
+        "schedule": "qa-running"
+      }
+    },
+    {
+      "at": "2026-11-12T08:01:52.584753Z",
+      "text": "2026-11-12T08:01:52.584753Z  INFO forged::serve: daemon.schedule schedule=qa-deployments outcome=Existing { operation: op_01M72AMHTE7TA1C0RVB08A5N76 }",
+      "event": "daemon.schedule",
+      "fields": {
+        "outcome": "Existing",
+        "schedule": "qa-deployments"
+      }
+    },
+    {
+      "at": "2026-11-12T08:01:52.584756Z",
+      "text": "2026-11-12T08:01:52.584756Z  INFO forged::serve: daemon.schedule schedule=qa-builds outcome=Existing { operation: op_01M72AMHTE6JFAM6J4E3R1SX6Y }",
+      "event": "daemon.schedule",
+      "fields": {
+        "outcome": "Existing",
+        "schedule": "qa-builds"
+      }
+    },
+    {
+      "at": "2026-11-12T08:01:52.584838Z",
+      "text": "2026-11-12T08:01:52.584838Z  INFO forged::serve: daemon.schedule schedule=pipelines outcome=Existing { operation: op_01M72AMHTF8C27HNZWX7AJYJFV }",
+      "event": "daemon.schedule",
+      "fields": {
+        "outcome": "Existing",
+        "schedule": "pipelines"
+      }
+    },
+    {
+      "at": "2026-11-12T08:01:52.584846Z",
+      "text": "2026-11-12T08:01:52.584846Z  INFO forged::serve: daemon.schedule schedule=gitlab-mirrors outcome=Existing { operation: op_01M72AMHTG4G8N9KASN2M9GSXM }",
+      "event": "daemon.schedule",
+      "fields": {
+        "outcome": "Existing",
+        "schedule": "gitlab-mirrors"
+      }
+    },
+    {
+      "at": "2026-11-12T08:01:52.58485Z",
+      "text": "2026-11-12T08:01:52.584850Z  INFO forged::serve: daemon.schedule schedule=providers outcome=Existing { operation: op_01M72AMHTGCZYPE59YQ62BDW9J }",
+      "event": "daemon.schedule",
+      "fields": {
+        "outcome": "Existing",
+        "schedule": "providers"
+      }
+    },
+    {
+      "at": "2026-11-12T08:01:52.584853Z",
+      "text": "2026-11-12T08:01:52.584853Z  INFO forged::serve: daemon.schedule schedule=readiness-daemon outcome=Existing { operation: op_01M72AMHTHTYJPC2JWY9X40945 }",
+      "event": "daemon.schedule",
+      "fields": {
+        "outcome": "Existing",
+        "schedule": "readiness-daemon"
+      }
+    }
+  ],
+  "unconnected": {
+    "installed": true,
+    "socket": "/Users/dev/.local/state/somewhere/sw-api.sock",
+    "log": "/Users/dev/.local/state/somewhere/swd.log",
+    "agent": "running",
+    "state": "running",
+    "runs": 1,
+    "pid": 82391,
+    "immediate_reason": "speculative",
+    "disabled": false,
+    "read_at": "2026-11-12T08:02:54Z"
+  }
+}

@@ -1,0 +1,70 @@
+{
+  "arguments": {
+    "operations": [
+      "op_01M6GZ0NM81S1D9JQ8GS4GHR61"
+    ]
+  },
+  "budget": {
+    "bytes": 16384,
+    "rows": 100
+  },
+  "contract_version": 9,
+  "contradictions": [],
+  "coverage": [
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:05:15Z",
+      "received_at": "2026-11-03T15:05:15Z",
+      "source": "op_01M6GZ0NM81S1D9JQ8GS4GHR61",
+      "status": "checked"
+    }
+  ],
+  "cursor": "dmn_00000000000000000000000001:1:48",
+  "fold": "sha256:4a46009640dcd06106956f0990a5513eab97ba007d224980caf7b6f423970b03",
+  "omissions": {
+    "rows": 0
+  },
+  "rows": [
+    {
+      "alert": true,
+      "alerted_at": "2026-11-03T15:05:15Z",
+      "changes": 1,
+      "current": {
+        "observed_at": "2026-11-03T15:05:15Z",
+        "status": "success"
+      },
+      "message": "frontend pipeline 418223 on INT-9313 passed.",
+      "previous": {
+        "observed_at": "2026-11-03T15:04:05Z",
+        "status": "running"
+      },
+      "refetch": {
+        "view": "pipelines"
+      },
+      "rule": "pipeline-finished",
+      "subject": "gitlab:development/frontend/frontend:pipeline:418223"
+    }
+  ],
+  "rules": [
+    {
+      "alert_when": "previous != nil and previous.status in [created, waiting_for_resource, preparing, pending, running] and current.status in [success, failed, canceled, skipped]",
+      "id": "pipeline-finished",
+      "key": "gitlab:{project}:pipeline:{id}",
+      "rows": "/pipelines",
+      "source": "op_01M6GZ0NM81S1D9JQ8GS4GHR61"
+    },
+    {
+      "alert_when": "previous != nil and previous.state in [accepted, running, waiting, completing] and current.state in [succeeded, failed, cancelled, faulted, outcome_unknown] and current.effect != repeatable_read and current.principal_kind in [person, proxy] and current.ended_by != rejection and current.ended_by != cancel and (current.state != succeeded or current.duration_seconds \u003e= 30)",
+      "description": "Alerts when a write a person started here, or carried here under a proxy, ends other than by the person's own rejection or cancel: at once when it did not succeed, and on success only when it ran 30 s or more after it could run. Reads, agent runs, the daemon's own work, children and quick successes the person just watched do not alert.",
+      "id": "operation-settled",
+      "key": "operation:{id}",
+      "source": "op_01M6GZ0NM81S1D9JQ8GS4GHR5S"
+    }
+  ],
+  "scope": {
+    "principal": "example@mac"
+  },
+  "view": "notifications"
+}
+

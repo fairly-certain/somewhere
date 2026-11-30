@@ -1,0 +1,63 @@
+{
+  "budget": {
+    "bytes": 16384,
+    "rows": 100
+  },
+  "contract_version": 9,
+  "contradictions": [],
+  "coverage": [
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "peers",
+      "status": "checked"
+    }
+  ],
+  "cursor": "dmn_00000000000000000000000001:1:9",
+  "fold": "sha256:6b2a47b604e4f70c38fa0a1f785de921401980d98b09bf0ad9db2a1d32c618a2",
+  "omissions": {
+    "rows": 0
+  },
+  "rows": [
+    {
+      "address": "forge-linux",
+      "build": "forge 2026.11.2",
+      "daemon": "dmn_00000000000000000000000001",
+      "display_name": "Linux authority",
+      "endpoints": [
+        "100.64.0.10:443"
+      ],
+      "enrolled_at": "2026-11-03T14:00:00Z",
+      "epoch": 1,
+      "login": "dev@example.com",
+      "node": "n_linux01",
+      "roles": [
+        "authority",
+        "catalogue"
+      ],
+      "self": true,
+      "tags": []
+    },
+    {
+      "address": "forge-mac",
+      "build": "forge 2026.11.2",
+      "daemon": "dmn_00000000000000000000000002",
+      "display_name": "Mac workstation",
+      "endpoints": [
+        "100.64.0.11:443"
+      ],
+      "enrolled_at": "2026-11-03T14:05:00Z",
+      "epoch": 3,
+      "login": "dev@example.com",
+      "node": "n_mac01",
+      "roles": [
+        "authority"
+      ],
+      "self": false,
+      "tags": []
+    }
+  ],
+  "view": "peers"
+}

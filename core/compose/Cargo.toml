@@ -1,0 +1,18 @@
+[package]
+name = "sw-compose"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The family compose seam and daemon read handle: runtime-free and kernel-free, so families register capabilities and read Views without depending on forge-kernel or forge-core's driver loop."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sw-compute = { path = "../compute" }
+sw-kernel-types = { path = "../kernel-types" }
+jiff.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

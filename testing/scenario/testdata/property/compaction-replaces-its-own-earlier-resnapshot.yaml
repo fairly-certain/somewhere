@@ -1,0 +1,19 @@
+# Found when the compact move first ran (R2 commit 11). The compaction is itself a
+# latest_only recurring Operation, so it compacts its own earlier runs, and the resnapshot a
+# run appends lands inside that run. The next run kept it and deleted the previous read it
+# named, which compaction_preserves_records refused. A plan now deletes every earlier
+# resnapshot of the Operation, since the one it appends replaces them. The daemons are
+# killed and restarted around the compactions too.
+seed: 7
+steps:
+  - {kind: submit, client: cli, principal: example@mac, key: k-1, what: apple/int-9313}
+  - {kind: clock, for: 31m}
+  - {kind: compact, daemon: dmn_A}
+  - {kind: compact, daemon: dmn_A}
+  - {kind: kill_daemon, daemon: dmn_A, after: result}
+  - {kind: compact, daemon: dmn_A}
+  - {kind: restart_daemon, daemon: dmn_A}
+  - {kind: compact, daemon: dmn_A}
+  - {kind: compact, daemon: dmn_B}
+  - {kind: clock, for: 31m}
+  - {kind: compact, daemon: dmn_A}

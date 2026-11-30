@@ -1,0 +1,13 @@
+{
+  "name": "sw-browser-unkernel-bridge",
+  "version": "0.1.0",
+  "description": "Local reverse-WebSocket bridge and browser worker page for unkernel Wasm Linux spaces.",
+  "type": "module",
+  "private": true,
+  "dependencies": {
+    "unkernel": "^0.2.0-261127-3b71fa5"
+  },
+  "scripts": {
+    "start": "bun run server.ts"
+  }
+}

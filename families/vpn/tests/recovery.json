@@ -1,0 +1,254 @@
+[
+  {
+    "cannot_perform": "None",
+    "histories": [
+      {
+        "arguments": {
+          "action": "add",
+          "name": "issues.example.test"
+        },
+        "at": "NothingDone { answers: Absent }",
+        "of": "Own { semantic: 0 }",
+        "pins": "sha256:2940a7632e317814f0a3553fae936516003fa4b60e10ff294736b2c054400ced",
+        "provider_class": "evidence_only",
+        "replay_answers": "Ok(Absent)"
+      },
+      {
+        "arguments": {
+          "action": "add",
+          "name": "issues.example.test"
+        },
+        "at": "EffectRan",
+        "of": "Own { semantic: 0 }",
+        "pins": "sha256:2940a7632e317814f0a3553fae936516003fa4b60e10ff294736b2c054400ced",
+        "provider_class": "evidence_only",
+        "replay_answers": "Ok(Completed)"
+      }
+    ],
+    "lookups": [
+      {
+        "arguments": {
+          "action": "add",
+          "name": "issues.example.test"
+        },
+        "case": "add, not done",
+        "disposition": "Absent { observation: Observation { provider: \"vpn\", native: Object {\"direct_domains\": Array [String(\"www.corp.example.com\")], \"proxy_domains\": Array [String(\"corp.example.com\")]} }, proof: ProviderRevision(\"the rules read at 2026-11-17T09:00:00Z do not show add issues.example.test\"), basis: ConvergingState }",
+        "kind": "Absent"
+      },
+      {
+        "arguments": {
+          "action": "add",
+          "name": "corp.example.com"
+        },
+        "case": "add, done",
+        "disposition": "Completed { outcome: Receipt { provider: \"vpn\", native: Object {\"action\": String(\"add\"), \"changed\": Bool(true), \"name\": String(\"corp.example.com\")}, output: {\"machine\": Object {\"contract_version\": Number(8), \"direct_dns_server\": String(\"1.1.1.1\"), \"direct_domains\": Array [String(\"www.corp.example.com\")], \"dns_address\": String(\"100.64.0.1\"), \"dns_domains\": Array [], \"next_step\": String(\"Check that Tailscale DNS sends corp.example.com to 100.64.0.1 as a restricted nameserver, then run sw vpn client guard.\"), \"proxy_domains\": Array [String(\"corp.example.com\")], \"routes\": Array [String(\"10.20.0.0/16\")], \"synthetic_prefix\": String(\"100.64.100.0/22\")}}, summary: \"Added corp.example.com to the gateway's hostname rules. This changes the gateway only: your configured vpn.rules_file is unchanged, and sw vpn rules sync makes the gateway match that file.\", resource_generation: None }, observation: Observation { provider: \"vpn\", native: Object {\"direct_domains\": Array [String(\"www.corp.example.com\")], \"proxy_domains\": Array [String(\"corp.example.com\")]} } }",
+        "kind": "Completed"
+      },
+      {
+        "arguments": {
+          "action": "remove",
+          "name": "corp.example.com"
+        },
+        "case": "remove, not done",
+        "disposition": "Absent { observation: Observation { provider: \"vpn\", native: Object {\"direct_domains\": Array [String(\"www.corp.example.com\")], \"proxy_domains\": Array [String(\"corp.example.com\")]} }, proof: ProviderRevision(\"the rules read at 2026-11-17T09:00:00Z do not show remove corp.example.com\"), basis: ConvergingState }",
+        "kind": "Absent"
+      },
+      {
+        "arguments": {
+          "action": "remove",
+          "name": "example.com"
+        },
+        "case": "remove, done",
+        "disposition": "Completed { outcome: Receipt { provider: \"vpn\", native: Object {\"action\": String(\"remove\"), \"changed\": Bool(true), \"name\": String(\"example.com\")}, output: {\"machine\": Object {\"contract_version\": Number(8), \"direct_dns_server\": String(\"1.1.1.1\"), \"direct_domains\": Array [String(\"www.corp.example.com\")], \"dns_address\": String(\"100.64.0.1\"), \"dns_domains\": Array [], \"proxy_domains\": Array [String(\"corp.example.com\")], \"routes\": Array [String(\"10.20.0.0/16\")], \"synthetic_prefix\": String(\"100.64.100.0/22\")}}, summary: \"Removed example.com from the gateway's hostname rules. This changes the gateway only: your configured vpn.rules_file is unchanged, and sw vpn rules sync makes the gateway match that file.\", resource_generation: None }, observation: Observation { provider: \"vpn\", native: Object {\"direct_domains\": Array [String(\"www.corp.example.com\")], \"proxy_domains\": Array [String(\"corp.example.com\")]} } }",
+        "kind": "Completed"
+      },
+      {
+        "arguments": {
+          "action": "exclude",
+          "name": "example.com"
+        },
+        "case": "exclude, not done",
+        "disposition": "Absent { observation: Observation { provider: \"vpn\", native: Object {\"direct_domains\": Array [String(\"www.corp.example.com\")], \"proxy_domains\": Array [String(\"corp.example.com\")]} }, proof: ProviderRevision(\"the rules read at 2026-11-17T09:00:00Z do not show exclude example.com\"), basis: ConvergingState }",
+        "kind": "Absent"
+      },
+      {
+        "arguments": {
+          "action": "unexclude",
+          "name": "example.com"
+        },
+        "case": "unexclude, done",
+        "disposition": "Completed { outcome: Receipt { provider: \"vpn\", native: Object {\"action\": String(\"unexclude\"), \"changed\": Bool(true), \"name\": String(\"example.com\")}, output: {\"machine\": Object {\"contract_version\": Number(8), \"direct_dns_server\": String(\"1.1.1.1\"), \"direct_domains\": Array [String(\"www.corp.example.com\")], \"dns_address\": String(\"100.64.0.1\"), \"dns_domains\": Array [], \"proxy_domains\": Array [String(\"corp.example.com\")], \"routes\": Array [String(\"10.20.0.0/16\")], \"synthetic_prefix\": String(\"100.64.100.0/22\")}}, summary: \"Removed the exception for example.com. This changes the gateway only: your configured vpn.rules_file is unchanged, and sw vpn rules sync makes the gateway match that file.\", resource_generation: None }, observation: Observation { provider: \"vpn\", native: Object {\"direct_domains\": Array [String(\"www.corp.example.com\")], \"proxy_domains\": Array [String(\"corp.example.com\")]} } }",
+        "kind": "Completed"
+      },
+      {
+        "arguments": {
+          "action": "drop",
+          "name": "example.com"
+        },
+        "case": "arguments that do not read",
+        "error": {
+          "code": "failed",
+          "message": "the action \"drop\" is not add, remove, exclude or unexclude",
+          "reason": "SW_INTENT_ARGUMENTS",
+          "retryable": false
+        }
+      },
+      {
+        "arguments": {
+          "action": "add",
+          "name": "example.com"
+        },
+        "case": "the gateway does not answer",
+        "error": {
+          "code": "gateway-unreachable",
+          "message": "The VPN gateway is not answering: the native gateway is not running; run sw vpn setup. Check it with sw vpn status.",
+          "reason": "SW_VPN_GATEWAY_UNREACHABLE",
+          "retryable": false
+        }
+      },
+      {
+        "arguments": {
+          "action": "add",
+          "name": "example.com"
+        },
+        "case": "the rules do not read",
+        "error": {
+          "code": "gateway-incompatible",
+          "message": "the gateway needs a compatible Forge: gateway returned invalid hostname rules. Upgrade the gateway with sw vpn setup.",
+          "reason": "SW_VPN_GATEWAY_INCOMPATIBLE",
+          "retryable": false
+        }
+      }
+    ],
+    "name": "vpn.rule.change.v1",
+    "own_revision_of_no_arguments": "sha256:2940a7632e317814f0a3553fae936516003fa4b60e10ff294736b2c054400ced",
+    "placement": "native",
+    "semantic": 0
+  },
+  {
+    "cannot_perform": "None",
+    "histories": [
+      {
+        "arguments": {
+          "action": "add",
+          "name": "issues.example.test"
+        },
+        "at": "NothingDone { answers: Absent }",
+        "of": "Own { semantic: 0 }",
+        "pins": "sha256:2940a7632e317814f0a3553fae936516003fa4b60e10ff294736b2c054400ced",
+        "provider_class": "evidence_only",
+        "replay_answers": "Ok(Absent)"
+      },
+      {
+        "arguments": {
+          "action": "add",
+          "name": "issues.example.test"
+        },
+        "at": "EffectRan",
+        "of": "Own { semantic: 0 }",
+        "pins": "sha256:2940a7632e317814f0a3553fae936516003fa4b60e10ff294736b2c054400ced",
+        "provider_class": "evidence_only",
+        "replay_answers": "Ok(Completed)"
+      }
+    ],
+    "lookups": [
+      {
+        "arguments": {
+          "action": "add",
+          "name": "issues.example.test"
+        },
+        "case": "add, not done",
+        "disposition": "Absent { observation: Observation { provider: \"vpn\", native: Object {\"direct_domains\": Array [String(\"www.corp.example.com\")], \"proxy_domains\": Array [String(\"corp.example.com\")]} }, proof: ProviderRevision(\"the rules read at 2026-11-17T09:00:00Z do not show add issues.example.test\"), basis: ConvergingState }",
+        "kind": "Absent"
+      },
+      {
+        "arguments": {
+          "action": "add",
+          "name": "corp.example.com"
+        },
+        "case": "add, done",
+        "disposition": "Completed { outcome: Receipt { provider: \"vpn\", native: Object {\"action\": String(\"add\"), \"changed\": Bool(true), \"name\": String(\"corp.example.com\")}, output: {\"machine\": Object {\"contract_version\": Number(8), \"direct_dns_server\": String(\"1.1.1.1\"), \"direct_domains\": Array [String(\"www.corp.example.com\")], \"dns_address\": String(\"100.64.0.1\"), \"dns_domains\": Array [], \"next_step\": String(\"Check that Tailscale DNS sends corp.example.com to 100.64.0.1 as a restricted nameserver, then run sw vpn client guard.\"), \"proxy_domains\": Array [String(\"corp.example.com\")], \"routes\": Array [String(\"10.20.0.0/16\")], \"synthetic_prefix\": String(\"100.64.100.0/22\")}}, summary: \"Added corp.example.com to the gateway's hostname rules. This changes the gateway only: your configured vpn.rules_file is unchanged, and sw vpn rules sync makes the gateway match that file.\", resource_generation: None }, observation: Observation { provider: \"vpn\", native: Object {\"direct_domains\": Array [String(\"www.corp.example.com\")], \"proxy_domains\": Array [String(\"corp.example.com\")]} } }",
+        "kind": "Completed"
+      },
+      {
+        "arguments": {
+          "action": "remove",
+          "name": "corp.example.com"
+        },
+        "case": "remove, not done",
+        "disposition": "Absent { observation: Observation { provider: \"vpn\", native: Object {\"direct_domains\": Array [String(\"www.corp.example.com\")], \"proxy_domains\": Array [String(\"corp.example.com\")]} }, proof: ProviderRevision(\"the rules read at 2026-11-17T09:00:00Z do not show remove corp.example.com\"), basis: ConvergingState }",
+        "kind": "Absent"
+      },
+      {
+        "arguments": {
+          "action": "remove",
+          "name": "example.com"
+        },
+        "case": "remove, done",
+        "disposition": "Completed { outcome: Receipt { provider: \"vpn\", native: Object {\"action\": String(\"remove\"), \"changed\": Bool(true), \"name\": String(\"example.com\")}, output: {\"machine\": Object {\"contract_version\": Number(8), \"direct_dns_server\": String(\"1.1.1.1\"), \"direct_domains\": Array [String(\"www.corp.example.com\")], \"dns_address\": String(\"100.64.0.1\"), \"dns_domains\": Array [], \"proxy_domains\": Array [String(\"corp.example.com\")], \"routes\": Array [String(\"10.20.0.0/16\")], \"synthetic_prefix\": String(\"100.64.100.0/22\")}}, summary: \"Removed example.com from the gateway's hostname rules. This changes the gateway only: your configured vpn.rules_file is unchanged, and sw vpn rules sync makes the gateway match that file.\", resource_generation: None }, observation: Observation { provider: \"vpn\", native: Object {\"direct_domains\": Array [String(\"www.corp.example.com\")], \"proxy_domains\": Array [String(\"corp.example.com\")]} } }",
+        "kind": "Completed"
+      },
+      {
+        "arguments": {
+          "action": "exclude",
+          "name": "example.com"
+        },
+        "case": "exclude, not done",
+        "disposition": "Absent { observation: Observation { provider: \"vpn\", native: Object {\"direct_domains\": Array [String(\"www.corp.example.com\")], \"proxy_domains\": Array [String(\"corp.example.com\")]} }, proof: ProviderRevision(\"the rules read at 2026-11-17T09:00:00Z do not show exclude example.com\"), basis: ConvergingState }",
+        "kind": "Absent"
+      },
+      {
+        "arguments": {
+          "action": "unexclude",
+          "name": "example.com"
+        },
+        "case": "unexclude, done",
+        "disposition": "Completed { outcome: Receipt { provider: \"vpn\", native: Object {\"action\": String(\"unexclude\"), \"changed\": Bool(true), \"name\": String(\"example.com\")}, output: {\"machine\": Object {\"contract_version\": Number(8), \"direct_dns_server\": String(\"1.1.1.1\"), \"direct_domains\": Array [String(\"www.corp.example.com\")], \"dns_address\": String(\"100.64.0.1\"), \"dns_domains\": Array [], \"proxy_domains\": Array [String(\"corp.example.com\")], \"routes\": Array [String(\"10.20.0.0/16\")], \"synthetic_prefix\": String(\"100.64.100.0/22\")}}, summary: \"Removed the exception for example.com. This changes the gateway only: your configured vpn.rules_file is unchanged, and sw vpn rules sync makes the gateway match that file.\", resource_generation: None }, observation: Observation { provider: \"vpn\", native: Object {\"direct_domains\": Array [String(\"www.corp.example.com\")], \"proxy_domains\": Array [String(\"corp.example.com\")]} } }",
+        "kind": "Completed"
+      },
+      {
+        "arguments": {
+          "action": "drop",
+          "name": "example.com"
+        },
+        "case": "arguments that do not read",
+        "error": {
+          "code": "failed",
+          "message": "the action \"drop\" is not add, remove, exclude or unexclude",
+          "reason": "SW_INTENT_ARGUMENTS",
+          "retryable": false
+        }
+      },
+      {
+        "arguments": {
+          "action": "add",
+          "name": "example.com"
+        },
+        "case": "the gateway does not answer",
+        "error": {
+          "code": "gateway-unreachable",
+          "message": "The VPN gateway is not answering: gateway command failed: ssh: connect to host: timed out. Check it with sw vpn status.",
+          "reason": "SW_VPN_GATEWAY_UNREACHABLE",
+          "retryable": false
+        }
+      },
+      {
+        "arguments": {
+          "action": "add",
+          "name": "example.com"
+        },
+        "case": "the rules do not read",
+        "error": {
+          "code": "gateway-incompatible",
+          "message": "the gateway needs a compatible Forge: gateway returned invalid hostname rules. Upgrade the gateway with sw vpn setup.",
+          "reason": "SW_VPN_GATEWAY_INCOMPATIBLE",
+          "retryable": false
+        }
+      }
+    ],
+    "name": "vpn.rule.change.v1",
+    "own_revision_of_no_arguments": "sha256:2940a7632e317814f0a3553fae936516003fa4b60e10ff294736b2c054400ced",
+    "placement": "remote",
+    "semantic": 0
+  }
+]

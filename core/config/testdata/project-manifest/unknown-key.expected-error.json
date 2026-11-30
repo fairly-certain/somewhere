@@ -1,0 +1,4 @@
+{
+  "reason": "SW_CONFIG_KEY_UNKNOWN",
+  "contains": "services.web.bogus_key"
+}

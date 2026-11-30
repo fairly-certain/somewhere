@@ -1,0 +1,32 @@
+{
+  "contract_version": 9,
+  "id": "op_01JBQA1B2C3D4E5F6G7H8J9K0M",
+  "authority": { "daemon": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9", "epoch": 3 },
+  "intent": { "parent": "op_01JBQA1A9Z8Y7X6W5V483T2S1R", "principal": "agent:claude/run-77c1", "key": "wait-pipeline-418223" },
+  "capability": "gitlab.pipeline.await.v1",
+  "effect": "repeatable_read",
+  "arguments": { "project": "vsware/mis", "pipeline": 418223 },
+  "pinned": { "registry": 27, "configuration": 9, "daemon_epoch": 3, "contract": 9, "policy": "sha256:5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f" },
+  "state": "waiting",
+  "waiting": {
+    "on": "event",
+    "policy": "any",
+    "subjects": [
+      { "subject": "gitlab:vsware/mis:pipeline:418223:finished", "satisfied": false },
+      { "subject": "time:2026-11-03T16:30:00Z", "satisfied": false, "purpose": "poll fallback if no webhook arrives" }
+    ],
+    "until": "2026-11-03T16:30:00Z"
+  },
+  "delegation": { "for": "example@mac", "ceiling": "machines-own-ticket", "expires": "2026-11-04T09:00:00Z", "granted_by": "dec_01JBQA0Z9Y8X7W6V584T3S2R1Q" },
+  "cancel_requested": false,
+  "restarts": 0,
+  "restart_limit": 5,
+  "children": [],
+  "leases": [],
+  "decisions": ["dec_01JBQA1B2E4F6G8H0J2K4M6N8P"],
+  "retention": "full",
+  "progress": { "stage": "waiting for pipeline", "completed": 0, "total": 1, "started": "2026-11-03T16:02:11Z", "elapsed_seconds": 95 },
+  "accepted_at": "2026-11-03T16:02:11Z",
+  "cursor": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9:3:4411",
+  "_note": "A webhook is a trigger: it schedules an early run of the recurring pipeline observation. Only that observation's result appends the admitted entry {kind: admitted, intent: event, subject: 'gitlab:vsware/mis:pipeline:418223:finished'} that wakes this Operation, so a forged webhook costs a read, never a false wake. The time subject is the poll fallback through the same index, ordered by instant. Nothing here is an in-memory timer."
+}

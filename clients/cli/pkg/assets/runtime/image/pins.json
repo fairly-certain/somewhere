@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "ubuntu_image": "ubuntu:24.04@sha256:68ee22004a9109b44973313b02ff7b1de250f1de0f5ecb628d73f579aaff33ac",
+  "apt_snapshot": "20261025T000000Z",
+  "source_date_epoch": 1792886400,
+  "bootstrap_ca": {
+    "url": "https://snapshot.ubuntu.com/ubuntu/20261025T000000Z/pool/main/c/ca-certificates/ca-certificates_20260816ubuntu0.24.04.1_all.deb",
+    "sha256": "8a0a754aaafed72cc8efb8c1731808133284a84fbfc76a4fcc73fce9e01b4187"
+  }
+}

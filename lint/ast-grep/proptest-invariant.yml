@@ -1,0 +1,35 @@
+# A property test that names no invariant (development-loop-plan.md, phase 6, the Static rules
+# bullet). A property over kernel state asserts through the invariant standard, so that the
+# property and the registry cannot drift apart: sw_kernel::invariant's check_all or
+# check_step, a named Invariant::..., or the scenario world's invariants(). The rule holds every
+# proptest! in core/kernel and testing/, test code included, since that is where they live.
+#
+# ast-grep sees text, not meaning: a proptest! whose text holds none of check_all, check_step,
+# Invariant:: or .invariants( is reported. A property of a pure function, such as a parser, a
+# digest or the policy's join, has no kernel invariant to name; mark it on the line above:
+#   // ast-grep-ignore: proptest-names-an-invariant -- ok(invariant): <the pure function>
+# and a property of kernel state that keeps its own private check:
+#   // ast-grep-ignore: proptest-names-an-invariant -- debt(invariant): <what it should check>
+# make dev-loop-measures counts them as devloop.marked.invariant and
+# devloop.exempt.invariant. A property test driven by proptest's TestRunner, as
+# core/kernel/tests/kernel/model.rs and testing/scenario/tests/property.rs are, is no proptest!
+# and is not read.
+#
+# Blind spots: the rule reads text, so a name in a comment or a string inside the proptest!
+# satisfies it as well as a call does; and a proptest! written inside another macro, such as a
+# wrapper that expands to one, is a run of tokens it does not read.
+id: proptest-names-an-invariant
+language: rust
+severity: error
+message: a property test names no invariant
+note: Check the state through sw_kernel::invariant::check_all, check_step or a named Invariant, or the scenario world's invariants(); a pure function's property takes a mark ok(invariant).
+files:
+  - "core/kernel/**/*.rs"
+  - "core/kernel-types/**/*.rs"
+  - "core/policy/**/*.rs"
+  - "testing/**/*.rs"
+rule:
+  kind: macro_invocation
+  regex: '^(::)?(proptest::)?proptest\s*!'
+  not:
+    regex: '\b(check_all|check_step)\b|\bInvariant::|\.invariants\s*\('

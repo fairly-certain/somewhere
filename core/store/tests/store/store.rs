@@ -1,0 +1,426 @@
+//! The store on real files: creation, the lock, typed durability, the catalogue check and
+//! the rename aside.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests: the ast-grep rule no-real-time-in-tests holds them to the time rule"
+)]
+
+use std::path::Path;
+
+use rusqlite::Connection;
+use sw_store::{
+    APPLICATION_ID, ARTIFACTS, Catalogue, Contents, Opening, RecordType, Store, StoreError,
+    contents,
+};
+
+const NOTES: RecordType = RecordType {
+    name: "notes",
+    ddl: "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL) STRICT;",
+    body_schema: Some(r#"{"type": "object"}"#),
+};
+
+const NOTES_WIDER: RecordType = RecordType {
+    name: "notes",
+    ddl: "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL, at TEXT) STRICT;",
+    body_schema: Some(r#"{"type": "object"}"#),
+};
+
+const CATALOGUE: Catalogue = Catalogue::new(&[NOTES, ARTIFACTS]);
+const CHANGED: Catalogue = Catalogue::new(&[NOTES_WIDER, ARTIFACTS]);
+
+fn note(store: &mut Store, body: &str) {
+    store
+        .full(|tx| {
+            tx.execute("INSERT INTO notes (body) VALUES (?1)", [body])?;
+            Ok(())
+        })
+        .expect("the note is written");
+}
+
+fn count(store: &Store) -> i64 {
+    store
+        .reader()
+        .expect("a reader")
+        .query_row("SELECT count(*) FROM notes", [], |r| r.get(0))
+        .expect("the notes are counted")
+}
+
+fn asides(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("the directory lists")
+        .map(|e| {
+            e.expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|n| n.contains(".unreadable-"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn an_empty_store_gets_every_table_its_digests_and_the_forge_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("swd.db");
+    let (store, opening) = Store::open(&path, &CATALOGUE).unwrap();
+    assert_eq!(opening, Opening::Created);
+    let reader = store.reader().unwrap();
+    let id: i32 = reader
+        .pragma_query_value(None, "application_id", |r| r.get(0))
+        .unwrap();
+    assert_eq!(id, APPLICATION_ID);
+    let mode: String = reader
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    let digest: String = reader
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema:notes'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(digest, NOTES.digest().unwrap().to_string());
+    assert!(path.with_file_name("swd.db.lock").exists());
+}
+
+#[test]
+fn the_artifacts_table_carries_its_lineage_from_the_first_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = Store::open(&dir.path().join("swd.db"), &CATALOGUE).unwrap();
+    let reader = store.reader().unwrap();
+    let mut statement = reader.prepare("PRAGMA table_info(artifacts)").unwrap();
+    let columns: Vec<(String, bool)> = statement
+        .query_map([], |r| Ok((r.get(1)?, r.get::<_, bool>(3)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        columns.contains(&("derived_from".to_string(), false)),
+        "{columns:?}"
+    );
+}
+
+#[test]
+fn a_reopened_store_keeps_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("swd.db");
+    {
+        let (mut store, _) = Store::open(&path, &CATALOGUE).unwrap();
+        note(&mut store, "kept");
+    }
+    let (store, opening) = Store::open(&path, &CATALOGUE).unwrap();
+    assert_eq!(opening, Opening::Existing);
+    assert_eq!(count(&store), 1);
+}
+
+#[test]
+fn a_second_open_is_refused_while_the_first_holds_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("swd.db");
+    let (first, _) = Store::open(&path, &CATALOGUE).unwrap();
+    let refused = Store::open(&path, &CATALOGUE).unwrap_err();
+    assert!(matches!(refused, StoreError::Locked { .. }), "{refused}");
+    assert_eq!(refused.reason(), "SW_STORE_LOCKED");
+    drop(first);
+    Store::open(&path, &CATALOGUE).unwrap();
+}
+
+#[test]
+fn each_transaction_commits_at_its_durability() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, _) = Store::open(&dir.path().join("swd.db"), &CATALOGUE).unwrap();
+    let full: i64 = store
+        .full(|tx| Ok(tx.pragma_query_value(None, "synchronous", |r| r.get(0))?))
+        .unwrap();
+    let normal: i64 = store
+        .normal(|tx| Ok(tx.pragma_query_value(None, "synchronous", |r| r.get(0))?))
+        .unwrap();
+    assert_eq!((full, normal), (2, 1));
+}
+
+#[test]
+fn a_failed_transaction_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, _) = Store::open(&dir.path().join("swd.db"), &CATALOGUE).unwrap();
+    let failed = store.full(|tx| {
+        tx.execute("INSERT INTO notes (body) VALUES ('lost')", [])?;
+        tx.execute("INSERT INTO nowhere (body) VALUES ('x')", [])?;
+        Ok(())
+    });
+    assert!(matches!(failed, Err(StoreError::Statement(_))));
+    assert_eq!(count(&store), 0);
+}
+
+#[test]
+fn a_reader_cannot_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = Store::open(&dir.path().join("swd.db"), &CATALOGUE).unwrap();
+    let reader = store.reader().unwrap();
+    assert!(
+        reader
+            .execute("INSERT INTO notes (body) VALUES ('x')", [])
+            .is_err()
+    );
+}
+
+#[test]
+fn a_store_of_another_catalogue_is_renamed_aside_with_its_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("swd.db");
+    {
+        let (mut store, _) = Store::open(&path, &CATALOGUE).unwrap();
+        note(&mut store, "older build");
+    }
+    let (store, opening) = Store::open(&path, &CHANGED).unwrap();
+    let Opening::Replaced { aside } = opening else {
+        panic!("{opening:?}");
+    };
+    assert!(aside.exists());
+    assert_eq!(count(&store), 0, "the new store starts empty");
+    let old = Connection::open(&aside).unwrap();
+    let kept: i64 = old
+        .query_row("SELECT count(*) FROM notes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, 1, "the old store is kept, never written again");
+    drop(store);
+    // A second rename aside in the same second does not overwrite the first.
+    let (_, again) = Store::open(&path, &CATALOGUE).unwrap();
+    assert!(matches!(again, Opening::Replaced { .. }));
+    assert_eq!(
+        asides(dir.path())
+            .iter()
+            .filter(|n| !n.ends_with("-wal") && !n.ends_with("-shm"))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn contents_says_what_open_would_do_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("swd.db");
+    assert_eq!(contents(&path, &CATALOGUE).unwrap(), Contents::Empty);
+    assert!(!path.exists(), "reading the contents creates no file");
+    {
+        let (mut store, _) = Store::open(&path, &CATALOGUE).unwrap();
+        note(&mut store, "kept");
+    }
+    assert_eq!(contents(&path, &CATALOGUE).unwrap(), Contents::Ours);
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(contents(&path, &CHANGED).unwrap(), Contents::Unreadable);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "the file is untouched"
+    );
+    assert!(asides(dir.path()).is_empty(), "nothing is renamed aside");
+}
+
+#[test]
+fn a_file_that_is_not_a_database_is_renamed_aside() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("swd.db");
+    std::fs::write(&path, b"not a database, but long enough to be read as one").unwrap();
+    let (_, opening) = Store::open(&path, &CATALOGUE).unwrap();
+    assert!(matches!(opening, Opening::Replaced { .. }), "{opening:?}");
+}
+
+#[test]
+fn a_store_from_before_the_application_id_is_renamed_aside() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("client.db");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE intents (key TEXT PRIMARY KEY) STRICT;")
+        .unwrap();
+    let (_, opening) = Store::open(&path, &CATALOGUE).unwrap();
+    assert!(matches!(opening, Opening::Replaced { .. }), "{opening:?}");
+}
+
+#[test]
+fn a_foreign_database_is_refused_and_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("swd.db");
+    let foreign = Connection::open(&path).unwrap();
+    foreign
+        .execute_batch("PRAGMA application_id = 42; CREATE TABLE theirs (x INTEGER);")
+        .unwrap();
+    drop(foreign);
+    let before = std::fs::read(&path).unwrap();
+    let refused = Store::open(&path, &CATALOGUE).unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            StoreError::Foreign {
+                application_id: 42,
+                ..
+            }
+        ),
+        "{refused}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(asides(dir.path()).is_empty());
+}
+
+#[test]
+fn a_catalogue_with_a_reserved_or_repeated_name_is_refused() {
+    const META: RecordType = RecordType {
+        name: "meta",
+        ddl: "CREATE TABLE meta (x INTEGER) STRICT;",
+        body_schema: None,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let reserved = Store::open(&dir.path().join("a.db"), &Catalogue::new(&[META])).unwrap_err();
+    assert!(
+        matches!(reserved, StoreError::Reserved { .. }),
+        "{reserved}"
+    );
+    let repeated =
+        Store::open(&dir.path().join("b.db"), &Catalogue::new(&[NOTES, NOTES])).unwrap_err();
+    assert!(
+        matches!(repeated, StoreError::Duplicate { .. }),
+        "{repeated}"
+    );
+}
+
+/// F61: a consistent copy of a live store. A second connection holds a write transaction
+/// open while the copy is taken; the copy has every committed note and not the open one, it
+/// opens as a store of the same catalogue, and a copy is never written over an existing file.
+#[test]
+fn a_snapshot_holds_every_committed_transaction_and_none_in_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("swd.db");
+    let (mut store, _) = Store::open(&path, &CATALOGUE).unwrap();
+    note(&mut store, "sealed");
+    note(&mut store, "after the seal");
+    let other = Connection::open(&path).unwrap();
+    other
+        .execute_batch("BEGIN IMMEDIATE; INSERT INTO notes (body) VALUES ('in flight');")
+        .unwrap();
+    let dest = dir.path().join("copy").join("store.db");
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let size = store.reader().unwrap().snapshot_into(&dest).unwrap();
+    assert_eq!(size, std::fs::metadata(&dest).unwrap().len());
+    assert!(
+        !dest.with_extension("partial").exists(),
+        "no partial copy is left"
+    );
+    other.execute_batch("COMMIT").unwrap();
+    drop(store);
+    let (copy, _) = Store::open(&dest, &CATALOGUE).unwrap();
+    let bodies: Vec<String> = copy
+        .reader()
+        .unwrap()
+        .prepare("SELECT body FROM notes ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(bodies, ["sealed", "after the seal"]);
+    let (store, _) = Store::open(&path, &CATALOGUE).unwrap();
+    assert!(
+        store.reader().unwrap().snapshot_into(&dest).is_err(),
+        "never over a file"
+    );
+}
+
+#[test]
+fn a_digest_covers_the_ddl_and_the_body_schema() {
+    let base = NOTES.digest().unwrap();
+    assert_ne!(base, NOTES_WIDER.digest().unwrap());
+    let other_schema = RecordType {
+        body_schema: Some(r#"{"type": "array"}"#),
+        ..NOTES
+    };
+    assert_ne!(base, other_schema.digest().unwrap());
+    let same_schema_reformatted = RecordType {
+        body_schema: Some(r#"{ "type" : "object" }"#),
+        ..NOTES
+    };
+    assert_eq!(base, same_schema_reformatted.digest().unwrap());
+}
+
+#[test]
+fn an_auxiliary_table_migrates_existing_stores_additively_and_reopens_cleanly() {
+    const DDL: &str = "CREATE TABLE IF NOT EXISTS notes_index (
+        id INTEGER PRIMARY KEY,
+        body TEXT NOT NULL
+    ) STRICT;";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("swd.db");
+    // Open as an existing pre-auxiliary store and write canonical rows.
+    {
+        let (mut store, opening) = Store::open(&path, &CATALOGUE).unwrap();
+        assert_eq!(opening, Opening::Created);
+        note(&mut store, "first");
+        note(&mut store, "second");
+    }
+    // Reopen and add the auxiliary table with backfill in one full transaction.
+    {
+        let (mut store, opening) = Store::open(&path, &CATALOGUE).unwrap();
+        assert_eq!(opening, Opening::Existing);
+        let created = store
+            .ensure_auxiliary("notes_index", DDL, |tx| {
+                tx.execute(
+                    "INSERT OR IGNORE INTO notes_index (id, body) SELECT id, body FROM notes",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(created, "first registration creates and backfills");
+        let second = store
+            .ensure_auxiliary("notes_index", DDL, |_| {
+                panic!("populate must not run twice");
+            })
+            .unwrap();
+        assert!(!second, "second call is a no-op");
+    }
+    // Reopen again: contents and Store::open treat the store as Ours/Existing.
+    assert_eq!(contents(&path, &CATALOGUE).unwrap(), Contents::Ours);
+    let (store, opening) = Store::open(&path, &CATALOGUE).unwrap();
+    assert_eq!(opening, Opening::Existing);
+    assert!(asides(dir.path()).is_empty(), "nothing renamed aside");
+    let indexed: i64 = store
+        .reader()
+        .unwrap()
+        .query_row("SELECT count(*) FROM notes_index", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(indexed, 2, "backfilled rows survive reopen");
+    drop(store);
+    // Reserved names are refused.
+    let (mut store, _) = Store::open(&path, &CATALOGUE).unwrap();
+    let err = store
+        .ensure_auxiliary("meta", "SELECT 1;", |_| Ok(()))
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Reserved { record: "meta" }));
+    let err = store
+        .ensure_auxiliary("sqlite_extra", "SELECT 1;", |_| Ok(()))
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        StoreError::Reserved {
+            record: "sqlite_extra"
+        }
+    ));
+}
+
+#[test]
+fn an_unregistered_extra_table_is_still_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("swd.db");
+    {
+        let (mut store, _) = Store::open(&path, &CATALOGUE).unwrap();
+        store
+            .full(|tx| {
+                tx.execute_batch("CREATE TABLE stray (x INTEGER) STRICT;")?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(contents(&path, &CATALOGUE).unwrap(), Contents::Unreadable);
+}

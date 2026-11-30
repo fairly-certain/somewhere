@@ -1,0 +1,7 @@
+# What forge provider conform runs the Docker kind with (K3): the engine on this host's
+# default socket, the image the live tests pin, and containers named for the run.
+configuration:
+  image: busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+  prefix: forge-docker-test-conform-
+  command: ["sh", "-c", "trap 'exit 0' TERM; while true; do sleep 1; done"]
+  stop_grace_seconds: 5

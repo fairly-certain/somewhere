@@ -1,0 +1,27 @@
+{
+  "recorded_at": "2026-11-10T16:32:42Z",
+  "request": {
+    "body": {
+      "Labels": {
+        "dev.fairlycertain.somewhere.capture": "0123456789abcdef0123456789abcdef",
+        "dev.fairlycertain.somewhere.instance": "recording",
+        "dev.fairlycertain.somewhere.resource": "rec"
+      }
+    },
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "method": "POST",
+    "path": "/v1.56/commit?container=feed000000030000000000000000000000000000000000000000000000000000&repo=forge-docker-test-rec&tag=capture-0123456789abcdef&pause=false"
+  },
+  "response": {
+    "body": {
+      "Id": "sha256:9539ce386f7c05aef0306d829e266ac3e23b6f50de19f5303d3b74f0c96115a8"
+    },
+    "headers": {
+      "Api-Version": "1.56",
+      "Content-Type": "application/json"
+    },
+    "status": 201
+  }
+}

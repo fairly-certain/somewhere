@@ -1,0 +1,318 @@
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	"github.com/BurntSushi/toml"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"gopkg.in/yaml.v3"
+)
+
+var errNoOpEdit = errors.New("config edit no-op")
+
+// GlobalPath is the host configuration file Load merges over the embedded defaults
+// and the only file Somewhere itself writes. It checks ~/.config/somewhere/config.toml,
+// then existing config.yaml under ~/.config/somewhere, defaulting to
+// ~/.config/somewhere/config.toml when neither exists.
+func GlobalPath(home string) string {
+	dir := filepath.Join(home, ".config", "somewhere")
+	configToml := filepath.Join(dir, "config.toml")
+	if isRegularFile(configToml) {
+		return configToml
+	}
+	configYaml := filepath.Join(dir, "config.yaml")
+	if isRegularFile(configYaml) {
+		return configYaml
+	}
+	return configToml
+}
+
+// SetVPNPlacement rewrites vpn.placement in the file at path, keeping every other key
+// and comment: the file is edited as a YAML node tree rather than re-encoded from a Config
+// struct, which would otherwise flatten the whole file into Forge's defaults. A missing
+// file is created with just this setting.
+func SetVPNPlacement(path, placement string) error {
+	if placement != "remote" && placement != "local" && placement != "native" {
+		return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("VPN placement %q must be remote, local or native", placement))
+	}
+	return Edit(path, func(root *yaml.Node) error {
+		setMappingValue(mappingValue(root, "vpn"), "placement", &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: placement})
+		return nil
+	})
+}
+
+// SelectImportedBase compares the persisted head and retains every admitted
+// generation, including sources still used to recognise older ticket clones.
+func SelectImportedBase(path, expected, next string) error {
+	if !runtimeMachineIDPattern.MatchString(expected) || !runtimeMachineIDPattern.MatchString(next) {
+		return clierror.New("SW_CONFIG_VALIDATION_FAILED", "base selection requires exact generation IDs")
+	}
+	return Edit(path, func(root *yaml.Node) error {
+		firecracker := mappingValue(root, "firecracker")
+		var current []string
+		for i := 0; i+1 < len(firecracker.Content); i += 2 {
+			if firecracker.Content[i].Value == "imported_base_generations" {
+				if err := firecracker.Content[i+1].Decode(&current); err != nil {
+					return err
+				}
+			}
+		}
+		if len(current) == 0 || current[0] != expected {
+			return clierror.New("SW_BASE_HEAD_CHANGED", "the selected imported base changed; retain the candidate and inspect the current selection")
+		}
+		values := []string{next}
+		for _, id := range current {
+			if id != next {
+				values = append(values, id)
+			}
+		}
+		sequence := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+		for _, id := range values {
+			sequence.Content = append(sequence.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: id})
+		}
+		setMappingValue(firecracker, "imported_base_generations", sequence)
+		return nil
+	})
+}
+
+// UpsertInstance adds an instance entry to config.toml or config.yaml under the shared
+// configuration lock, change-detection, and writer-sidecar machinery. It returns true when
+// a new entry was added, false when an identical (id, kind) already exists, and an error
+// if instanceID is already registered with a different kind.
+func UpsertInstance(path, instanceID, kind string) (bool, error) {
+	added := false
+	err := Edit(path, func(root *yaml.Node) error {
+		var instances *yaml.Node
+		for i := 0; i+1 < len(root.Content); i += 2 {
+			if root.Content[i].Value == "instances" {
+				instances = root.Content[i+1]
+				break
+			}
+		}
+		if instances == nil {
+			instances = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+			root.Content = append(
+				root.Content,
+				&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "instances"},
+				instances,
+			)
+		} else if instances.Kind != yaml.SequenceNode {
+			return fmt.Errorf("%s: instances must be a sequence", path)
+		}
+		for _, item := range instances.Content {
+			if item.Kind != yaml.MappingNode {
+				continue
+			}
+			var existingID, existingKind string
+			for i := 0; i+1 < len(item.Content); i += 2 {
+				switch item.Content[i].Value {
+				case "id":
+					existingID = item.Content[i+1].Value
+				case "kind":
+					existingKind = item.Content[i+1].Value
+				}
+			}
+			if existingID == instanceID {
+				if existingKind != "" && existingKind != kind {
+					return fmt.Errorf("%s already defines instance %q with kind %q (cannot overwrite with %q)", path, instanceID, existingKind, kind)
+				}
+				return errNoOpEdit
+			}
+		}
+		entry := &yaml.Node{
+			Kind: yaml.MappingNode,
+			Tag:  "!!map",
+			Content: []*yaml.Node{
+				{Kind: yaml.ScalarNode, Tag: "!!str", Value: "id"},
+				{Kind: yaml.ScalarNode, Tag: "!!str", Value: instanceID},
+				{Kind: yaml.ScalarNode, Tag: "!!str", Value: "kind"},
+				{Kind: yaml.ScalarNode, Tag: "!!str", Value: kind},
+				{Kind: yaml.ScalarNode, Tag: "!!str", Value: "configuration"},
+				{Kind: yaml.MappingNode, Tag: "!!map", Style: yaml.FlowStyle},
+			},
+		}
+		instances.Content = append(instances.Content, entry)
+		added = true
+		return nil
+	})
+	if errors.Is(err, errNoOpEdit) {
+		return false, nil
+	}
+	return added, err
+}
+
+// Edit applies mutate to the document at path and replaces the file
+// atomically. Somewhere-owned edits are serialized through an exclusive lock on
+// <path>.lock, and the document is read only once the lock is held, so two
+// Somewhere processes editing different keys cannot lose each other's update
+// (atomic replacement alone prevents partial reads, not lost updates). The
+// lock cannot coordinate other editors: if the file changes between the read
+// and the replacement, the edit is refused with SW_CONFIG_CHANGED and the
+// file keeps the other editor's content. mutate receives the root mapping.
+// The writer record beside the file then names this build as its writer and
+// as the setter of every key the edit changed (writer.go).
+func Edit(path string, mutate func(root *yaml.Node) error) error {
+	unlock, err := lockFile(path + ".lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	before, document, err := readDocument(path)
+	if err != nil {
+		return err
+	}
+	previous := leaves(document)
+	if err := mutate(document.Content[0]); err != nil {
+		return err
+	}
+	var buffer bytes.Buffer
+	if strings.EqualFold(filepath.Ext(path), ".toml") {
+		var mapped map[string]any
+		if err := document.Decode(&mapped); err != nil {
+			return clierror.New("SW_CONFIG_WRITE_FAILED", fmt.Sprintf("cannot encode configuration %s", path)).WithCause(err)
+		}
+		if err := toml.NewEncoder(&buffer).Encode(mapped); err != nil {
+			return clierror.New("SW_CONFIG_WRITE_FAILED", fmt.Sprintf("cannot encode configuration %s", path)).WithCause(err)
+		}
+	} else {
+		encoder := yaml.NewEncoder(&buffer)
+		encoder.SetIndent(2)
+		if err := encoder.Encode(document); err != nil {
+			return clierror.New("SW_CONFIG_WRITE_FAILED", fmt.Sprintf("cannot encode configuration %s", path)).WithCause(err)
+		}
+		if err := encoder.Close(); err != nil {
+			return clierror.New("SW_CONFIG_WRITE_FAILED", fmt.Sprintf("cannot encode configuration %s", path)).WithCause(err)
+		}
+	}
+	current, readErr := os.ReadFile(path)
+	if readErr != nil && !os.IsNotExist(readErr) {
+		return clierror.New("SW_CONFIG_READ_FAILED", fmt.Sprintf("cannot read configuration %s", path)).WithCause(readErr)
+	}
+	if !bytes.Equal(current, before) {
+		return clierror.New("SW_CONFIG_CHANGED", fmt.Sprintf("configuration %s changed while Somewhere was editing it", path)).
+			WithHint("Nothing was written. Retry once the other editor has finished.")
+	}
+	if err := writeFile(path, buffer.Bytes()); err != nil {
+		return err
+	}
+	return recordWriter(path, previous, leaves(document))
+}
+
+// lockFile takes an exclusive advisory lock, blocking until it is held, and
+// returns the release function. The lock file is left in place: removing it
+// would let a later locker open a different inode and lock nothing.
+func lockFile(path string) (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, clierror.New("SW_CONFIG_WRITE_FAILED", fmt.Sprintf("cannot create %s", filepath.Dir(path))).WithCause(err)
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, clierror.New("SW_CONFIG_WRITE_FAILED", fmt.Sprintf("cannot open lock %s", path)).WithCause(err)
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX); err != nil {
+		_ = file.Close()
+		return nil, clierror.New("SW_CONFIG_WRITE_FAILED", fmt.Sprintf("cannot lock %s", path)).WithCause(err)
+	}
+	return func() {
+		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+		_ = file.Close()
+	}, nil
+}
+
+// readDocument parses path into a document node, or builds an empty mapping
+// document when the file does not exist yet. It also returns the bytes it
+// read, so the caller can tell whether the file changed before replacing it.
+func readDocument(path string) ([]byte, *yaml.Node, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return nil, nil, clierror.New("SW_CONFIG_READ_FAILED", fmt.Sprintf("cannot read configuration %s", path)).WithCause(err)
+		}
+		data = nil
+	}
+	var document yaml.Node
+	if len(bytes.TrimSpace(data)) > 0 {
+		normalized, normErr := normalizeConfigDocument(path, data)
+		if normErr != nil {
+			return nil, nil, normErr
+		}
+		if len(bytes.TrimSpace(normalized)) > 0 {
+			if err := yaml.Unmarshal(normalized, &document); err != nil {
+				return nil, nil, clierror.New("SW_CONFIG_INVALID", fmt.Sprintf("cannot parse configuration %s", path)).WithCause(err)
+			}
+		}
+	}
+	if len(document.Content) == 0 {
+		document = yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}}}
+	}
+	if document.Content[0].Kind != yaml.MappingNode {
+		return nil, nil, clierror.New("SW_CONFIG_INVALID", fmt.Sprintf("configuration %s is not a mapping", path))
+	}
+	return data, &document, nil
+}
+
+// mappingValue returns the mapping stored under key, adding an empty one when
+// the key is absent.
+func mappingValue(node *yaml.Node, key string) *yaml.Node {
+	for index := 0; index+1 < len(node.Content); index += 2 {
+		if node.Content[index].Value == key {
+			value := node.Content[index+1]
+			if value.Kind != yaml.MappingNode {
+				*value = yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			}
+			return value
+		}
+	}
+	value := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	node.Content = append(node.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, value)
+	return value
+}
+
+// setMappingValue replaces the value of key in place, keeping the key's own
+// position and any comment attached to it.
+func setMappingValue(node *yaml.Node, key string, value *yaml.Node) {
+	for index := 0; index+1 < len(node.Content); index += 2 {
+		if node.Content[index].Value == key {
+			value.HeadComment = node.Content[index+1].HeadComment
+			value.LineComment = node.Content[index+1].LineComment
+			node.Content[index+1] = value
+			return
+		}
+	}
+	node.Content = append(node.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, value)
+}
+
+// writeFile replaces path atomically so an interrupted write cannot leave a
+// half-written configuration behind.
+func writeFile(path string, data []byte) error {
+	directory := filepath.Dir(path)
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return clierror.New("SW_CONFIG_WRITE_FAILED", fmt.Sprintf("cannot create %s", directory)).WithCause(err)
+	}
+	temporary, err := os.CreateTemp(directory, "."+strings.TrimPrefix(filepath.Base(path), ".")+".*")
+	if err != nil {
+		return clierror.New("SW_CONFIG_WRITE_FAILED", fmt.Sprintf("cannot write configuration %s", path)).WithCause(err)
+	}
+	name := temporary.Name()
+	defer func() { _ = os.Remove(name) }()
+	if _, err := temporary.Write(data); err != nil {
+		_ = temporary.Close()
+		return clierror.New("SW_CONFIG_WRITE_FAILED", fmt.Sprintf("cannot write configuration %s", path)).WithCause(err)
+	}
+	if err := temporary.Close(); err != nil {
+		return clierror.New("SW_CONFIG_WRITE_FAILED", fmt.Sprintf("cannot write configuration %s", path)).WithCause(err)
+	}
+	if err := os.Chmod(name, 0o600); err != nil {
+		return clierror.New("SW_CONFIG_WRITE_FAILED", fmt.Sprintf("cannot set permissions on %s", path)).WithCause(err)
+	}
+	if err := os.Rename(name, path); err != nil { //nolint:forbidigo // debt(files): hand-rolled temp-and-rename of the configuration, no fsync
+		return clierror.New("SW_CONFIG_WRITE_FAILED", fmt.Sprintf("cannot replace configuration %s", path)).WithCause(err)
+	}
+	return nil
+}

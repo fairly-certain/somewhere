@@ -1,0 +1,20 @@
+{
+  "name": "somewhere-workspace",
+  "private": true,
+  "workspaces": [
+    "clients/ts",
+    "sdk/ts/*"
+  ],
+  "devDependencies": {
+    "@distilled.cloud/boat-dev": "1.0.0-rc.20",
+    "@distilled.cloud/gcp": "1.0.0-rc.20",
+    "@types/bun": "1.4.5",
+    "alchemy": "2.0.0-beta.87",
+    "effect": "4.1.7",
+    "typescript": "5.9.3"
+  },
+  "overrides": {
+    "effect": "4.1.7"
+  },
+  "license": "Apache-2.0"
+}

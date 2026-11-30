@@ -1,0 +1,1307 @@
+# The public API of sw-kernel: every item a crate outside sw-kernel can name, one per line,
+# sorted. testing/boundary/tests/api.rs writes it from the sources with syn, and fails when
+# the sources list differently (rust-workspace.md, "The public API listings").
+# Regenerate: SOMEWHERE_API_BLESS=1 cargo test -p sw-boundary --test api
+# A change to this file is the signal the outer lanes read: it needs the core lane's review.
+#
+# A line is `path: item`. An item is public when it is `pub` and every module on its path is
+# `pub`, or when a `pub use` names it; it is listed once, under its shortest public path, and
+# every other public path to it is a `pub use` line. A struct's `{..}` or `(..)` says it also
+# has private fields. Impls are listed under their type, or their trait when the type is
+# another crate's: a trait impl as its header and associated types, an inherent impl as its
+# `pub` items. A line ends with its cfg gates, its modules' and its own, and its derive,
+# cfg_attr, non_exhaustive, repr and doc(hidden) attributes. Docs, comments and formatting do
+# not change a line. Types print as the source writes them, not resolved: a change to a private
+# `use` that makes a name mean another type changes a signature's meaning and not its line.
+#
+# Macros: an invocation of the crate's own macro_rules! lists the `pub` items its transcriber
+# makes, each marked made by the macro: a fixed name, or one for each identifier the invocation binds to
+# a `$name:ident` (as reasons! in sw-kernel makes a const for each reason, ALL and HINTS).
+# Not listed: an invocation of another crate's macro, or one whose items this reading cannot
+# name, which is one line naming the macro; a macro_rules! with #[macro_export] is listed by
+# name only, not its expansion; derive output is listed as the derive's name only, not the
+# impls it writes. Also not listed: what a `pub use` of another
+# crate's item exports (its line names the path only), the methods a trait impl defines (its
+# trait lists them), auto traits such as Send and Sync, and anything under #[cfg(test)].
+sw_kernel::AbsenceBasis: pub use sw_kernel_types::AbsenceBasis
+sw_kernel::Accepted.borrowed_leases: Vec<LeaseId>
+sw_kernel::Accepted.capability: CapabilityName
+sw_kernel::Accepted.cause_cursor: Option<crate::cursor::Cursor>
+sw_kernel::Accepted.context: ContextId
+sw_kernel::Accepted.decision: DecisionId
+sw_kernel::Accepted.delegation: Option<Delegation>
+sw_kernel::Accepted.hops: Option<u8>
+sw_kernel::Accepted.key: IntentKey
+sw_kernel::Accepted.payload_digest: Digest<Payload>
+sw_kernel::Accepted.pinned: Generations
+sw_kernel::Accepted.principal: Principal
+sw_kernel::Accepted: struct Accepted {}  #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+sw_kernel::Acquisition: enum Acquisition  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+sw_kernel::Acquisition::BorrowerSettled: BorrowerSettled(OperationId)
+sw_kernel::Acquisition::Lapsed: Lapsed
+sw_kernel::Acquisition::Released: Released(LeaseId)
+sw_kernel::Acquisition::Taken: Taken
+sw_kernel::Acquisition::Waiting: Waiting(LeaseId)
+sw_kernel::Acquisition::WaitingBorrower: WaitingBorrower(OperationId)
+sw_kernel::Action: pub use sw_kernel_types::Action
+sw_kernel::AdaptiveDelay: pub use sw_kernel_types::AdaptiveDelay
+sw_kernel::AdmissionBudget.capacity: u32
+sw_kernel::AdmissionBudget.refill: Rate
+sw_kernel::AdmissionBudget: struct AdmissionBudget {}  #[derive(Clone, Copy, Debug, PartialEq)]
+sw_kernel::Admitted: enum Admitted  #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+sw_kernel::Admitted: impl Admitted :: fn intent(&self) -> &'static str
+sw_kernel::Admitted: impl Admitted :: fn satisfies(&self) -> Option<&WaitSubject>
+sw_kernel::Admitted::Abandon: Abandon { key: IntentKey, consequence: String }
+sw_kernel::Admitted::Acquire: Acquire { leases: Vec<LeaseId>, borrowed_leases: Vec<LeaseId>, owner: Option<OperationId> }
+sw_kernel::Admitted::Answer: Answer { key: IntentKey, subject: WaitSubject, reply: Option<Reply>, pinned: Option<Box<Generations>>, leases: Vec<LeaseId>, borrowed_leases: Vec<LeaseId>, owner: Option<OperationId> }
+sw_kernel::Admitted::Cancel: Cancel { key: IntentKey }
+sw_kernel::Admitted::Child: Child { child: ChildRef }
+sw_kernel::Admitted::Establish: Establish { key: IntentKey, evidence: String, author: Principal }
+sw_kernel::Admitted::Event: Event { subject: WaitSubject, failed: bool }
+sw_kernel::Admitted::GiveWay: GiveWay { key: IntentKey }
+sw_kernel::Admitted::NextRead: NextRead { at: Timestamp, cause: crate::schedule::ReadCause, delayed_seconds: u32 }
+sw_kernel::Admitted::Progress: Progress { stage: String, completed: u32, total: u32 }
+sw_kernel::Admitted::Proxied: Proxied { key: IntentKey, proxied: crate::proxy::ProxiedRef }
+sw_kernel::Admitted::Queue: Queue { key: IntentKey, arguments: Value, applied: Option<Applied> }
+sw_kernel::Admitted::Read: Read { view: String, arguments_digest: Digest<Payload>, bytes: u64, cursor: crate::cursor::Cursor }
+sw_kernel::Admitted::Register: Register { run: Principal, manifest: crate::delegation::RunManifest }
+sw_kernel::Admitted::Reopen: Reopen { resolution: crate::owner::Resolution, owner: OperationId }
+sw_kernel::Admitted::Repin: Repin { epoch: crate::cursor::Epoch, pinned: Box<Generations> }
+sw_kernel::Admitted::Resolve: Resolve { key: IntentKey, resolution: crate::owner::Resolution, evidence: String, author: Principal, operation: Option<OperationId> }
+sw_kernel::Admitted::Resume: Resume { restart: RestartCount }
+sw_kernel::Admitted::Steer: Steer { key: IntentKey, arguments: Value, applied: Option<Applied> }
+sw_kernel::Admitted::Step: Step { key: String, workspace: String, generation: u64, touched: Vec<String>, touched_count: u32, snapshot: Option<crate::workspace::SnapshotRef> }
+sw_kernel::Admitted::Trigger: Trigger { key: Option<IntentKey>, subject: WaitSubject }
+sw_kernel::Admitted::Undo: Undo { key: IntentKey, compensation: Option<OperationId> }
+sw_kernel::Admitted::Wait: Wait { subjects: Vec<WaitSubject>, policy: WaitPolicy, until: Option<Timestamp>, ask: Option<Value>, interaction: Option<crate::interaction::Interaction>, deadline: Option<Timestamp>, purpose: Option<String> }
+sw_kernel::Applied: enum Applied  #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::Applied::Boundary: Boundary
+sw_kernel::Applied::Idle: Idle
+sw_kernel::ArgumentsCheck: pub use sw_kernel_types::ArgumentsCheck
+sw_kernel::ArgumentsRedact: pub use sw_kernel_types::ArgumentsRedact
+sw_kernel::ArtifactRef.bytes: u64
+sw_kernel::ArtifactRef.content: Digest<Payload>
+sw_kernel::ArtifactRef.reference: EvidenceId
+sw_kernel::ArtifactRef: struct ArtifactRef {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::AsWritten: pub use sw_kernel_types::AsWritten
+sw_kernel::Attempt: pub use sw_kernel_types::Attempt
+sw_kernel::AttemptNo: pub use sw_kernel_types::AttemptNo
+sw_kernel::Await: pub use sw_kernel_types::Await
+sw_kernel::BUILTIN_VIEWS: const BUILTIN_VIEWS: &[&str] = &["operation", "operations", "decisions", "generations", crate::describe::VIEW, crate::resume::VIEW, crate::evidence::VIEW, "export", crate::ledger::VIEW]
+sw_kernel::BULK_INLINE: pub use sw_kernel_types::BULK_INLINE
+sw_kernel::Binding: pub use sw_kernel_types::Binding
+sw_kernel::Body: enum Body  #[derive(Clone, Debug, PartialEq)]
+sw_kernel::Body: impl Body :: fn kind(&self) -> EntryKind
+sw_kernel::Body::Accepted: Accepted(Box<Accepted>)
+sw_kernel::Body::Admitted: Admitted(Admitted)
+sw_kernel::Body::EffectBegun: EffectBegun(EffectBegun)
+sw_kernel::Body::Intent: Intent(IntentRecorded)
+sw_kernel::Body::Note: Note(Note)
+sw_kernel::Body::Published: Published(Published)
+sw_kernel::Body::Receipt: Receipt(ReceiptRecorded)
+sw_kernel::Body::Resnapshot: Resnapshot(Resnapshot)
+sw_kernel::Body::Result: Result(ResultRecorded)
+sw_kernel::Body::Settled: Settled(Settled)
+sw_kernel::Bucket: pub use sw_kernel_types::Bucket
+sw_kernel::BucketKey: pub use sw_kernel_types::BucketKey
+sw_kernel::Buckets: impl Buckets :: fn define(&mut self, tx: &mut Txn<'_, Full>, key: &BucketKey, capacity: u32, refill: Rate, now: Timestamp) -> Result<(), StoreError>
+sw_kernel::Buckets: impl Buckets :: fn load(connection: &rusqlite::Connection) -> Result<Buckets, StoreError>
+sw_kernel::Buckets: impl Buckets :: fn row(&self, key: &BucketKey, now: Timestamp) -> Option<Bucket>
+sw_kernel::Buckets: impl Buckets :: fn take(&mut self, tx: &mut Txn<'_, Full>, key: &BucketKey, now: Timestamp, n: u32) -> Result<Result<(), Exhausted>, StoreError>
+sw_kernel::Buckets: struct Buckets {..}  #[derive(Clone, Debug, Default, PartialEq)]
+sw_kernel::Budget: pub use sw_kernel_types::Budget
+sw_kernel::Builtin.digest: Digest<BundleKind>
+sw_kernel::Builtin.reference: String
+sw_kernel::Builtin: struct Builtin {}  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel::Bundle.decls: Vec<CapabilityDecl>
+sw_kernel::Bundle.digest: Digest<BundleKind>
+sw_kernel::Bundle.holds: bool
+sw_kernel::Bundle.host: Host
+sw_kernel::Bundle.id: String
+sw_kernel::Bundle.renderers: BTreeMap<CapabilityName, String>
+sw_kernel::Bundle.requires: Vec<CapabilityName>
+sw_kernel::Bundle.version: String
+sw_kernel::Bundle: impl Bundle :: fn reference(&self) -> String
+sw_kernel::Bundle: struct Bundle {}  #[derive(Clone, Debug)]
+sw_kernel::BundleSource: trait BundleSource: Send + Sync + fmt::Debug
+sw_kernel::BundleSource: trait item fn bundle(&self, digest: &Digest<BundleKind>) -> Option<Bundle>
+sw_kernel::BundleSource: trait item fn offered(&self) -> Vec<Offered>
+sw_kernel::CATALOGUE: const CATALOGUE: Catalogue = Catalogue::with_history(RECORDS, HISTORY)
+sw_kernel::CLEANUP_KEY: pub use sw_kernel_types::CLEANUP_KEY
+sw_kernel::COMPACTION_INPUT: const COMPACTION_INPUT: &str = r#"{"type":"object","required":["daemon"],"additionalProperties":false,"properties":{"daemon":{"type":"string"}}}"#
+sw_kernel::COMPACT_CAPABILITY: const CAPABILITY: &str = "kernel.log.compact.v1"
+sw_kernel::COMPOSED: const COMPOSED: [&str; 5] = [crate::proxy::ENROLL, crate::proxy::REVOKE, crate::proxy::QUARANTINE, crate::proxy::PROXY, crate::bundle::UPGRADE]
+sw_kernel::Cancelled: pub use sw_kernel_types::Cancelled
+sw_kernel::CannotPerform: pub use sw_kernel_types::CannotPerform
+sw_kernel::CapabilityDecl: pub use sw_kernel_types::CapabilityDecl
+sw_kernel::CapabilityName: pub use sw_kernel_types::CapabilityName
+sw_kernel::CausalLineage: pub use sw_kernel_types::CausalLineage
+sw_kernel::Chain: pub use sw_kernel_types::Chain
+sw_kernel::Checked: pub use sw_kernel_types::Checked
+sw_kernel::ChildOutcome: pub use sw_kernel_types::ChildOutcome
+sw_kernel::ChildPlan: pub use sw_kernel_types::ChildPlan
+sw_kernel::ChildRef.authority: Option<crate::id::DaemonId>
+sw_kernel::ChildRef.background: bool
+sw_kernel::ChildRef.capability: CapabilityName
+sw_kernel::ChildRef.id: Option<OperationId>
+sw_kernel::ChildRef.key: IntentKey
+sw_kernel::ChildRef: struct ChildRef {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::ChildSpec: pub use sw_kernel_types::ChildSpec
+sw_kernel::Clause: pub use sw_kernel_types::notify::Clause
+sw_kernel::Cleanup: pub use sw_kernel_types::Cleanup
+sw_kernel::CleanupPlan: pub use sw_kernel_types::CleanupPlan
+sw_kernel::ClockGap: pub use sw_kernel_types::ClockGap
+sw_kernel::Code: pub use sw_kernel_types::Code
+sw_kernel::CompactError: enum CompactError  #[derive(Debug, thiserror::Error)]
+sw_kernel::CompactError::Store: Store(StoreError)
+sw_kernel::CompactError::TooLarge: TooLarge(crate::entry::TooLarge)
+sw_kernel::Compensation: pub use sw_kernel_types::Compensation
+sw_kernel::Completeness: pub use sw_kernel_types::Completeness
+sw_kernel::Composite: pub use sw_kernel_types::Composite
+sw_kernel::ComputeAllowance: pub use sw_kernel_types::ComputeAllowance
+sw_kernel::ConsumerCursor.bundle: String
+sw_kernel::ConsumerCursor.context: ContextId
+sw_kernel::ConsumerCursor.cursor: Option<String>
+sw_kernel::ConsumerCursor.seq: u64
+sw_kernel::ConsumerCursor.stream: String
+sw_kernel::ConsumerCursor.updated_at: Timestamp
+sw_kernel::ConsumerCursor: struct ConsumerCursor {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::ContextId: pub use sw_kernel_types::ContextId
+sw_kernel::ContextIdError: pub use sw_kernel_types::ContextIdError
+sw_kernel::Continuation: pub use sw_kernel_types::Continuation
+sw_kernel::Contradiction: pub use sw_kernel_types::Contradiction
+sw_kernel::Coverage: pub use sw_kernel_types::Coverage
+sw_kernel::CoverageStatus: pub use sw_kernel_types::CoverageStatus
+sw_kernel::Cursor: pub use sw_kernel_types::Cursor
+sw_kernel::Cut: pub use sw_kernel_types::Cut
+sw_kernel::DEFAULT_RING_BYTES: pub use sw_kernel_types::DEFAULT_RING_BYTES
+sw_kernel::DEFAULT_RING_EVENTS: pub use sw_kernel_types::DEFAULT_RING_EVENTS
+sw_kernel::DaemonId: pub use sw_kernel_types::DaemonId
+sw_kernel::DaemonIdentity: pub use sw_kernel_types::DaemonIdentity
+sw_kernel::DecisionId: pub use sw_kernel_types::DecisionId
+sw_kernel::Delegation: pub use sw_kernel_types::Delegation
+sw_kernel::Deleted.artifacts: usize
+sw_kernel::Deleted.entries: usize
+sw_kernel::Deleted.operations: usize
+sw_kernel::Deleted: struct Deleted {}  #[derive(Clone, Debug, Default, Eq, PartialEq)]
+sw_kernel::DeriveFn: pub use sw_kernel_types::DeriveFn
+sw_kernel::DeriveLease: pub use sw_kernel_types::DeriveLease
+sw_kernel::Dispatched: pub use sw_kernel_types::Dispatched
+sw_kernel::Disposition: pub use sw_kernel_types::Disposition
+sw_kernel::DispositionKind: pub use sw_kernel_types::DispositionKind
+sw_kernel::Due: enum Due  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+sw_kernel::Due: impl Due :: const OVERDUE_AFTER: SignedDuration = SignedDuration::from_secs(30)
+sw_kernel::Due: impl Due :: fn of(at: Timestamp, now: Timestamp) -> Due
+sw_kernel::Due::Ahead: Ahead
+sw_kernel::Due::OnTime: OnTime
+sw_kernel::Due::Overdue: Overdue { late: SignedDuration }
+sw_kernel::DynamicFeed: pub use sw_kernel_types::DynamicFeed
+sw_kernel::Effect: pub use sw_kernel_types::Effect
+sw_kernel::EffectBegun.provider: String
+sw_kernel::EffectBegun.restart: RestartCount
+sw_kernel::EffectBegun.worker: String
+sw_kernel::EffectBegun: struct EffectBegun {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::EffectCall: pub use sw_kernel_types::EffectCall
+sw_kernel::EffectClass: pub use sw_kernel_types::EffectClass
+sw_kernel::EffectDone: pub use sw_kernel_types::EffectDone
+sw_kernel::EffectError: pub use sw_kernel_types::EffectError
+sw_kernel::EffectFuture: pub use sw_kernel_types::EffectFuture
+sw_kernel::EffectOutcome: pub use sw_kernel_types::EffectOutcome
+sw_kernel::EffectRequest: pub use sw_kernel_types::EffectRequest
+sw_kernel::EmptyChain: pub use sw_kernel_types::EmptyChain
+sw_kernel::EmptyRevision: pub use sw_kernel_types::EmptyRevision
+sw_kernel::Entry.at: Timestamp
+sw_kernel::Entry.body: Body
+sw_kernel::Entry.operation: OperationId
+sw_kernel::Entry.seq: Seq
+sw_kernel::Entry: impl Entry :: fn from_json(value: Value) -> Result<Entry, Unreadable>
+sw_kernel::Entry: impl Entry :: fn from_row(value: Value) -> Result<Entry, Unreadable>
+sw_kernel::Entry: impl Entry :: fn kind(&self) -> EntryKind
+sw_kernel::Entry: impl Entry :: fn to_json(&self) -> Result<Value, serde_json::Error>
+sw_kernel::Entry: impl Entry :: fn to_row(&self) -> Result<Value, serde_json::Error>
+sw_kernel::Entry: impl Serialize for Entry
+sw_kernel::Entry: impl<'de> Deserialize<'de> for Entry
+sw_kernel::Entry: struct Entry {}  #[derive(Clone, Debug, PartialEq)]
+sw_kernel::EntryKind: enum EntryKind  #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+sw_kernel::EntryKind: impl EntryKind :: const ALL: [EntryKind; 10] = [EntryKind::Accepted, EntryKind::Intent, EntryKind::Admitted, EntryKind::EffectBegun, EntryKind::Receipt, EntryKind::Result, EntryKind::Published, EntryKind::Settled, EntryKind::Note, EntryKind::Resnapshot]
+sw_kernel::EntryKind: impl EntryKind :: fn as_str(self) -> &'static str
+sw_kernel::EntryKind: impl FromStr for EntryKind
+sw_kernel::EntryKind: impl FromStr for EntryKind :: type Err = ()
+sw_kernel::EntryKind: impl fmt::Display for EntryKind
+sw_kernel::EntryKind::Accepted: Accepted
+sw_kernel::EntryKind::Admitted: Admitted
+sw_kernel::EntryKind::EffectBegun: EffectBegun
+sw_kernel::EntryKind::Intent: Intent
+sw_kernel::EntryKind::Note: Note
+sw_kernel::EntryKind::Published: Published
+sw_kernel::EntryKind::Receipt: Receipt
+sw_kernel::EntryKind::Resnapshot: Resnapshot
+sw_kernel::EntryKind::Result: Result
+sw_kernel::EntryKind::Settled: Settled
+sw_kernel::EntryRef.kind: EntryKind
+sw_kernel::EntryRef.seq: Seq
+sw_kernel::EntryRef: struct EntryRef {}  #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::Epoch: pub use sw_kernel_types::Epoch
+sw_kernel::EvidenceId: pub use sw_kernel_types::EvidenceId
+sw_kernel::EvidenceRef: pub use sw_kernel_types::EvidenceRef
+sw_kernel::Execute: pub use sw_kernel_types::Execute
+sw_kernel::Exhausted: pub use sw_kernel_types::Exhausted
+sw_kernel::ExternalSubject: pub use sw_kernel_types::ExternalSubject
+sw_kernel::FAILING_SCHEDULE_THRESHOLD: const FAILING_SCHEDULE_THRESHOLD: u32 = 3
+sw_kernel::FactSource: trait FactSource: Send
+sw_kernel::FactSource: trait item fn facts(&self, question: &Question) -> Option<ModuleFacts>
+sw_kernel::FailingSchedule.capability: CapabilityName
+sw_kernel::FailingSchedule.consecutive_failures: u32
+sw_kernel::FailingSchedule.last_failure_at: Option<Timestamp>
+sw_kernel::FailingSchedule.last_reason: Option<crate::Reason>
+sw_kernel::FailingSchedule.next_at: Option<Timestamp>
+sw_kernel::FailingSchedule.operation: OperationId
+sw_kernel::FailingSchedule: struct FailingSchedule {}  #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+sw_kernel::Fence: pub use sw_kernel_types::Fence
+sw_kernel::Fenced: pub use sw_kernel_types::Fenced
+sw_kernel::FlightEvent: pub use sw_kernel_types::FlightEvent
+sw_kernel::FlightRecorder: pub use sw_kernel_types::FlightRecorder
+sw_kernel::FlightRecorderSource: pub use sw_kernel_types::FlightRecorderSource
+sw_kernel::FoldSpec: pub use sw_kernel_types::FoldSpec
+sw_kernel::FollowUp: pub use sw_kernel_types::FollowUp
+sw_kernel::FollowUpDecl: pub use sw_kernel_types::FollowUpDecl
+sw_kernel::Freshness: pub use sw_kernel_types::Freshness
+sw_kernel::Gauge: pub use sw_store::Gauge
+sw_kernel::GenerationMismatch: pub use sw_kernel_types::GenerationMismatch
+sw_kernel::GenerationValue: pub use sw_kernel_types::GenerationValue
+sw_kernel::Generations: pub use sw_kernel_types::Generations
+sw_kernel::HEARTBEAT: const HEARTBEAT: &str = "kernel.daemon.heartbeat.v1"
+sw_kernel::HEARTBEAT_INPUT: const HEARTBEAT_INPUT: &str = r#"{"type":"object","required":["daemon"],"additionalProperties":false,"properties":{"daemon":{"type":"string"}}}"#
+sw_kernel::HISTORY: const HISTORY: sw_store::History = sw_store::History { additions: &[sw_store::Addition { record: "entries", path: "/$defs/accepted/properties", member: "context", }, sw_store::Addition { record: "entries", path: "/$defs/accepted/properties", member: "cause_cursor", }, sw_store::Addition { record: "entries", path: "/$defs/accepted/properties", member: "hops", }, sw_store::Addition { record: "entries", path: "/$defs/accepted/properties", member: "borrowed_leases", }, sw_store::Addition { record: "entries", path: "/$defs/admitted/properties", member: "borrowed_leases", }, sw_store::Addition { record: "entries", path: "/$defs/result/properties", member: "diagnostic_artifact", }, sw_store::Addition { record: "entries", path: "/$defs/result/properties", member: "output_artifact", }], retired: &[], }
+sw_kernel::Headroom: pub use sw_store::Headroom
+sw_kernel::Health: enum Health  #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+sw_kernel::Health: impl Health :: const STALE: jiff::SignedDuration = jiff::SignedDuration::from_secs(45)
+sw_kernel::Health: impl Health :: const UNAVAILABLE: jiff::SignedDuration = jiff::SignedDuration::from_secs(120)
+sw_kernel::Health: impl Health :: fn daemon_health(self) -> &'static str
+sw_kernel::Health: impl Health :: fn freshness(self) -> &'static str
+sw_kernel::Health: impl Health :: fn of(last: Option<Timestamp>, now: Timestamp) -> Health
+sw_kernel::Health::Current: Current
+sw_kernel::Health::Stale: Stale
+sw_kernel::Health::Unavailable: Unavailable
+sw_kernel::Health::Unknown: Unknown
+sw_kernel::Held: pub use sw_kernel_types::Held
+sw_kernel::HeldRow: pub use sw_kernel_types::HeldRow
+sw_kernel::HeldView: pub use sw_kernel_types::HeldView
+sw_kernel::HistoryOf: pub use sw_kernel_types::HistoryOf
+sw_kernel::Host: enum Host  #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+sw_kernel::Host: impl Host :: fn as_str(self) -> &'static str
+sw_kernel::Host::Compiled: Compiled
+sw_kernel::Host::Component: Component
+sw_kernel::Host::Subprocess: Subprocess
+sw_kernel::Id: pub use sw_kernel_types::Id
+sw_kernel::IdSource: pub use sw_kernel_types::IdSource
+sw_kernel::Intent: pub use sw_kernel_types::Intent
+sw_kernel::IntentKey: pub use sw_kernel_types::IntentKey
+sw_kernel::IntentRecorded.arguments: Value
+sw_kernel::IntentRecorded.background: bool
+sw_kernel::IntentRecorded.effect: EffectClass
+sw_kernel::IntentRecorded.expires: Option<Timestamp>
+sw_kernel::IntentRecorded.leases: Vec<LeaseId>
+sw_kernel::IntentRecorded.owner: Option<OperationId>
+sw_kernel::IntentRecorded.parent: Option<OperationId>
+sw_kernel::IntentRecorded.restart_limit: Option<RestartLimit>
+sw_kernel::IntentRecorded.retention: Retention
+sw_kernel::IntentRecorded.schedule: Option<crate::schedule::Schedule>
+sw_kernel::IntentRecorded: struct IntentRecorded {}  #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+sw_kernel::Interacted: pub use sw_kernel_types::Interacted
+sw_kernel::Interaction: pub use sw_kernel_types::Interaction
+sw_kernel::InteractionKind: pub use sw_kernel_types::InteractionKind
+sw_kernel::InteractionReply: pub use sw_kernel_types::InteractionReply
+sw_kernel::InteractionRequest: pub use sw_kernel_types::InteractionRequest
+sw_kernel::InteractionState: pub use sw_kernel_types::InteractionState
+sw_kernel::InteractionStatus: pub use sw_kernel_types::InteractionStatus
+sw_kernel::InterruptedHistory: pub use sw_kernel_types::InterruptedHistory
+sw_kernel::Interruption: pub use sw_kernel_types::Interruption
+sw_kernel::InvalidCapability: pub use sw_kernel_types::InvalidCapability
+sw_kernel::InvalidKey: pub use sw_kernel_types::InvalidKey
+sw_kernel::InvalidPrincipal: pub use sw_kernel_types::InvalidPrincipal
+sw_kernel::Kernel: impl Kernel :: fn ack_consumer_cursor(&mut self, context: &ContextId, bundle: &str, stream: &str, seq: u64, cursor: Option<String>, reset: bool, now: Timestamp) -> Result<Result<ConsumerCursor, Refusal>, KernelError>
+sw_kernel::Kernel: impl Kernel :: fn artifacts_derived_from(&self, instance: &str, object: &str) -> Result<Vec<EvidenceId>, KernelError>
+sw_kernel::Kernel: impl Kernel :: fn breaches(&self) -> &[Breach]  #[cfg(feature = "faults")]
+sw_kernel::Kernel: impl Kernel :: fn bucket(&self, key: &crate::bucket::BucketKey, now: Timestamp) -> Option<crate::bucket::Bucket>
+sw_kernel::Kernel: impl Kernel :: fn by_key(&self, scope: &Scope, key: &IntentKey) -> Option<OperationId>
+sw_kernel::Kernel: impl Kernel :: fn carried(&self, id: OperationId) -> Option<(OperationId, crate::proxy::ProxiedRef, Value)>
+sw_kernel::Kernel: impl Kernel :: fn ceiling_of(&self, intent: &Intent, now: Timestamp) -> Option<crate::policy::CeilingCheck>
+sw_kernel::Kernel: impl Kernel :: fn check_delegation(&self, principal: &Principal, delegation: &crate::principal::Delegation, acting: crate::delegation::Acting, now: Timestamp) -> Result<crate::delegation::Grant, Refusal>
+sw_kernel::Kernel: impl Kernel :: fn check_host_invoke_lease(&self, parent: OperationId, capability: &CapabilityName, arguments: &Value, context: &ContextId, principal: &Principal) -> Result<(), String>
+sw_kernel::Kernel: impl Kernel :: fn checkpoint(&self, resource: &str) -> Option<&crate::checkpoint::Sealed>
+sw_kernel::Kernel: impl Kernel :: fn checkpoints(&self) -> impl Iterator<Item = &crate::checkpoint::Sealed>
+sw_kernel::Kernel: impl Kernel :: fn clock_moved(&mut self, gap: crate::awake::ClockGap)
+sw_kernel::Kernel: impl Kernel :: fn daemon(&self) -> (DaemonId, Epoch)
+sw_kernel::Kernel: impl Kernel :: fn decision_trace(&self, id: DecisionId) -> Result<Option<Value>, KernelError>
+sw_kernel::Kernel: impl Kernel :: fn decisions(&self, operation: OperationId) -> Result<Vec<DecisionId>, KernelError>
+sw_kernel::Kernel: impl Kernel :: fn deliver(&mut self, to: OperationId, intent: OperationIntent, by: &Principal, now: Timestamp) -> Result<Submitted, KernelError>
+sw_kernel::Kernel: impl Kernel :: fn delivered_evidence(&self, reference: EvidenceId) -> Result<Vec<DeliveredEvidence>, KernelError>
+sw_kernel::Kernel: impl Kernel :: fn describe(&self, principal: &Principal, capability: &str) -> Option<crate::describe::Describe>
+sw_kernel::Kernel: impl Kernel :: fn effect_done(&mut self, done: EffectDone, now: Timestamp) -> Result<(), KernelError>
+sw_kernel::Kernel: impl Kernel :: fn effect_lost(&mut self, attempt: Attempt) -> Result<(), KernelError>
+sw_kernel::Kernel: impl Kernel :: fn exhaust_budget(&mut self, key: &crate::bucket::BucketKey, now: Timestamp) -> Result<(), KernelError>  #[cfg(feature = "faults")]
+sw_kernel::Kernel: impl Kernel :: fn export(&self, operation: OperationId) -> Result<crate::export::Tree, Refusal>
+sw_kernel::Kernel: impl Kernel :: fn grant(&self, operation: OperationId, now: Timestamp) -> Option<crate::delegation::Grant>
+sw_kernel::Kernel: impl Kernel :: fn grant_by_decision(&self, granted_by: DecisionId, now: Timestamp) -> Result<crate::delegation::Grant, Refusal>
+sw_kernel::Kernel: impl Kernel :: fn heartbeat(&self) -> Option<Timestamp>
+sw_kernel::Kernel: impl Kernel :: fn in_flight(&self) -> impl Iterator<Item = &EffectRequest>
+sw_kernel::Kernel: impl Kernel :: fn input_schema(&self, capability: &CapabilityName) -> Option<sw_digest::Digest<sw_digest::Schema>>
+sw_kernel::Kernel: impl Kernel :: fn journal(&self, id: OperationId) -> &[Entry]
+sw_kernel::Kernel: impl Kernel :: fn leases(&self) -> &LeaseTable
+sw_kernel::Kernel: impl Kernel :: fn lifetime(&self) -> OperationId
+sw_kernel::Kernel: impl Kernel :: fn lose_worker(&mut self, operation: OperationId) -> Result<(), KernelError>  #[cfg(feature = "faults")]
+sw_kernel::Kernel: impl Kernel :: fn modules_to_restart(&self) -> Vec<(String, sw_digest::Digest<sw_digest::Bundle>)>
+sw_kernel::Kernel: impl Kernel :: fn next_wake(&self) -> Option<Timestamp>
+sw_kernel::Kernel: impl Kernel :: fn open(path: &Path, registry: Registry, policy: Policy, config: KernelConfig, ids: Box<dyn IdSource>, now: Timestamp) -> Result<(Kernel, Recovery), KernelError>
+sw_kernel::Kernel: impl Kernel :: fn operation(&self, id: OperationId) -> Option<&Operation>
+sw_kernel::Kernel: impl Kernel :: fn operation_from_store(&self, id: OperationId) -> Option<(Operation, Vec<Entry>)>
+sw_kernel::Kernel: impl Kernel :: fn operations(&self) -> impl Iterator<Item = &Operation>
+sw_kernel::Kernel: impl Kernel :: fn owed(&self, now: Timestamp) -> BTreeSet<Wake>  #[cfg(any(test, feature = "faults"))]
+sw_kernel::Kernel: impl Kernel :: fn policy(&self) -> &Policy
+sw_kernel::Kernel: impl Kernel :: fn preview(&self, principal: &Principal, delegation: Option<&Delegation>, capability: &CapabilityName, arguments: &Value, now: Timestamp) -> Result<(Effect, EffectClass), Refusal>
+sw_kernel::Kernel: impl Kernel :: fn proxied(&self, record: OperationId) -> Vec<crate::proxy::ProxiedRef>
+sw_kernel::Kernel: impl Kernel :: fn read(&mut self, request: ViewRequest, now: Timestamp) -> Result<ViewPage, Refusal>
+sw_kernel::Kernel: impl Kernel :: fn read_consumer_cursor(&self, context: &ContextId, bundle: &str, stream: &str) -> Result<Option<ConsumerCursor>, KernelError>
+sw_kernel::Kernel: impl Kernel :: fn reader(&self) -> Result<LogReader, KernelError>
+sw_kernel::Kernel: impl Kernel :: fn record_proxied(&mut self, record: OperationId, ran: crate::proxy::ProxiedRef, now: Timestamp) -> Result<(), KernelError>
+sw_kernel::Kernel: impl Kernel :: fn record_read(&mut self, read: &crate::delegation::Read, now: Timestamp) -> Result<(), KernelError>
+sw_kernel::Kernel: impl Kernel :: fn register_run(&mut self, run: &Principal, manifest: crate::delegation::RunManifest, now: Timestamp) -> Result<u64, KernelError>
+sw_kernel::Kernel: impl Kernel :: fn registry(&self) -> &Registry
+sw_kernel::Kernel: impl Kernel :: fn registry_generation(&self) -> u64
+sw_kernel::Kernel: impl Kernel :: fn replication_snapshot(&self, views: &[String], permit: &BTreeSet<CapabilityName>, carried_for: Option<crate::id::DaemonId>) -> Snapshot
+sw_kernel::Kernel: impl Kernel :: fn resources(&self) -> impl Iterator<Item = (&str, &crate::resource::ResourceRecord)>
+sw_kernel::Kernel: impl Kernel :: fn restless(&self, now: Timestamp) -> Vec<Restless>  #[cfg(any(test, feature = "faults"))]
+sw_kernel::Kernel: impl Kernel :: fn restore(path: &Path, registry: Registry, policy: Policy, config: KernelConfig, ids: Box<dyn IdSource>, now: Timestamp) -> Result<(Kernel, Recovery), KernelError>
+sw_kernel::Kernel: impl Kernel :: fn retried(&self, principal: &Principal, capability: &CapabilityName, arguments: &Value) -> (Option<IntentKey>, Option<OperationId>)
+sw_kernel::Kernel: impl Kernel :: fn revoke_source_access(&mut self, revocation: SourceRevocation) -> Result<Vec<EvidenceId>, KernelError>
+sw_kernel::Kernel: impl Kernel :: fn set_cache_validity(&mut self, validity: CacheValidity) -> Result<(), KernelError>
+sw_kernel::Kernel: impl Kernel :: fn step(&mut self, now: Timestamp) -> Result<Step, KernelError>
+sw_kernel::Kernel: impl Kernel :: fn submit(&mut self, intent: Intent, now: Timestamp) -> Result<Submitted, KernelError>
+sw_kernel::Kernel: impl Kernel :: fn take_breaches(&mut self) -> Vec<Breach>  #[cfg(feature = "faults")]
+sw_kernel::Kernel: impl Kernel :: fn unreadable(&self, operation: OperationId) -> Option<&crate::entry::Unreadable>
+sw_kernel::Kernel: impl Kernel :: fn view(&self, request: ViewRequest, now: Timestamp) -> Result<ViewPage, Refusal>
+sw_kernel::Kernel: impl Kernel :: fn view_arguments(&self) -> Vec<(String, Vec<crate::packet::ViewArgument>)>
+sw_kernel::Kernel: impl Kernel :: fn view_names(&self) -> Vec<String>
+sw_kernel::Kernel: impl Kernel :: fn views_differing_from_the_log(&self) -> Result<Vec<String>, KernelError>
+sw_kernel::Kernel: impl Kernel :: fn wake_index(&self) -> &crate::wake::WakeIndex
+sw_kernel::Kernel: impl Kernel :: fn workspace_generation(&self, workspace: &str) -> u64
+sw_kernel::Kernel: impl Kernel :: fn workspace_steps(&self, workspace: &str) -> &[crate::workspace::StepRecord]
+sw_kernel::Kernel: impl crate::Kernel :: fn clock_gaps_since(&self, since: jiff::Timestamp) -> Vec<crate::awake::RecordedClockGap>
+sw_kernel::Kernel: impl crate::Kernel :: fn clock_moved_at(&mut self, gap: crate::awake::ClockGap, now: jiff::Timestamp)
+sw_kernel::Kernel: impl crate::Kernel :: fn failing_schedules(&self) -> Vec<crate::FailingSchedule>
+sw_kernel::Kernel: impl crate::Kernel :: fn last_clock_gap(&self) -> Option<crate::awake::ClockGap>
+sw_kernel::Kernel: impl crate::Kernel :: fn replace_bundle_declarations(&mut self, bundle: &str, views: Vec<ViewDecl>, rules: Vec<crate::notify::NotificationRule>) -> Result<(), crate::KernelError>
+sw_kernel::Kernel: impl crate::Kernel :: fn set_settled_limit(&mut self, limit: usize)
+sw_kernel::Kernel: impl crate::Kernel :: fn settled_in_memory(&self) -> usize
+sw_kernel::Kernel: impl crate::Kernel :: fn shed_settled_caches(&mut self, keep: usize) -> usize
+sw_kernel::Kernel: impl crate::Kernel :: fn submit_with_cause(&mut self, intent: crate::Intent, cause: crate::CausalLineage, now: Timestamp) -> Result<crate::Submitted, crate::KernelError>
+sw_kernel::Kernel: impl crate::Kernel :: fn upsert_notification_rules(&mut self, rules: Vec<crate::notify::NotificationRule>) -> Result<(), crate::KernelError>
+sw_kernel::Kernel: impl crate::Kernel :: fn upsert_view(&mut self, decl: ViewDecl) -> Result<(), crate::KernelError>
+sw_kernel::Kernel: impl crate::Kernel :: fn view_refresh_targets(&self, view: &str, max_age: jiff::SignedDuration, now: jiff::Timestamp) -> Vec<crate::id::OperationId>
+sw_kernel::Kernel: impl std::fmt::Debug for Kernel
+sw_kernel::Kernel: struct Kernel {..}
+sw_kernel::KernelConfig.admission: Option<AdmissionBudget>
+sw_kernel::KernelConfig.build: String
+sw_kernel::KernelConfig.builtin: Option<crate::bundle::Builtin>
+sw_kernel::KernelConfig.bundle_notifications: BTreeMap<String, String>
+sw_kernel::KernelConfig.bundle_views: BTreeMap<String, String>
+sw_kernel::KernelConfig.bundles: Option<std::sync::Arc<dyn crate::bundle::BundleSource>>
+sw_kernel::KernelConfig.busy_ttl: SignedDuration
+sw_kernel::KernelConfig.classes: crate::reason::Classes
+sw_kernel::KernelConfig.configuration: Option<u64>
+sw_kernel::KernelConfig.contract: Option<u32>
+sw_kernel::KernelConfig.facts: Vec<Box<dyn FactSource>>
+sw_kernel::KernelConfig.faults: crate::faults::Faults  #[cfg(feature = "faults")]
+sw_kernel::KernelConfig.flight_recorder: Option<std::sync::Arc<dyn crate::FlightRecorderSource>>
+sw_kernel::KernelConfig.headroom: Option<sw_store::Gauge>
+sw_kernel::KernelConfig.notifications: Vec<crate::notify::NotificationRule>
+sw_kernel::KernelConfig.own: crate::own::OwnSchedules
+sw_kernel::KernelConfig.packets: Vec<crate::packet::PacketDecl>
+sw_kernel::KernelConfig.protocol: BTreeMap<String, String>
+sw_kernel::KernelConfig.run_host: Option<std::sync::Arc<dyn crate::delegation::RunHost>>
+sw_kernel::KernelConfig.served_beside: Vec<String>
+sw_kernel::KernelConfig.settled_limit: Option<usize>
+sw_kernel::KernelConfig.tail: usize
+sw_kernel::KernelConfig.views: Vec<ViewDecl>
+sw_kernel::KernelConfig: impl Default for KernelConfig
+sw_kernel::KernelConfig: impl std::fmt::Debug for KernelConfig
+sw_kernel::KernelConfig: struct KernelConfig {}
+sw_kernel::KernelError: enum KernelError  #[derive(Debug, thiserror::Error)]
+sw_kernel::KernelError: impl From<rusqlite::Error> for KernelError
+sw_kernel::KernelError: impl KernelError :: fn reason(&self) -> &str
+sw_kernel::KernelError::Corrupt: Corrupt(String)
+sw_kernel::KernelError::Killed: Killed(Box<crate::faults::Boundary>)  #[cfg(feature = "faults")]
+sw_kernel::KernelError::Refused: Refused(Refusal)
+sw_kernel::KernelError::Store: Store(sw_store::StoreError)
+sw_kernel::KeyedLatest: pub use sw_kernel_types::KeyedLatest
+sw_kernel::LIFETIME: const LIFETIME: &str = "kernel.daemon.lifetime.v1"
+sw_kernel::LIFETIME_INPUT: const LIFETIME_INPUT: &str = r#"{"type":"object","required":["epoch","build"],"additionalProperties":false,"properties":{"epoch":{"type":"integer"},"build":{"type":"string"}}}"#
+sw_kernel::Latest: pub use sw_kernel_types::Latest
+sw_kernel::LatestRow: pub use sw_kernel_types::LatestRow
+sw_kernel::Lease: pub use sw_kernel_types::Lease
+sw_kernel::LeaseAt: pub use sw_kernel_types::LeaseAt
+sw_kernel::LeaseBinding: pub use sw_kernel_types::LeaseBinding
+sw_kernel::LeaseDecl: pub use sw_kernel_types::LeaseDecl
+sw_kernel::LeaseError: pub use sw_kernel_types::LeaseError
+sw_kernel::LeaseId: pub use sw_kernel_types::LeaseId
+sw_kernel::LeaseOn: pub use sw_kernel_types::LeaseOn
+sw_kernel::LeaseRequest: pub use sw_kernel_types::LeaseRequest
+sw_kernel::LeaseScope: pub use sw_kernel_types::LeaseScope
+sw_kernel::LeaseTable: impl LeaseTable :: fn acquire(&mut self, tx: &mut Txn<'_, Full>, id: LeaseId, request: LeaseRequest, now: Timestamp) -> Result<Result<Held, LeaseError>, StoreError>
+sw_kernel::LeaseTable: impl LeaseTable :: fn advance(&mut self, tx: &mut Txn<'_, Full>, id: LeaseId, generation: u64) -> Result<(), StoreError>
+sw_kernel::LeaseTable: impl LeaseTable :: fn all(&self) -> impl Iterator<Item = &Lease>
+sw_kernel::LeaseTable: impl LeaseTable :: fn bindings(&self, held: &[LeaseId], generation_of: impl Fn(&ResourceRef) -> Option<u64>) -> Vec<LeaseBinding>
+sw_kernel::LeaseTable: impl LeaseTable :: fn check(&self, presented: &[Presented]) -> Result<(), LeaseError>
+sw_kernel::LeaseTable: impl LeaseTable :: fn fence(&mut self, tx: &mut Txn<'_, Full>, id: LeaseId) -> Result<(), StoreError>
+sw_kernel::LeaseTable: impl LeaseTable :: fn find(&self, id: LeaseId) -> Option<&Lease>
+sw_kernel::LeaseTable: impl LeaseTable :: fn forget(&mut self, tx: &mut Txn<'_, Full>, waiter: OperationId) -> Result<(), StoreError>
+sw_kernel::LeaseTable: impl LeaseTable :: fn holder(&self, kind: ResourceKind, id: &str) -> Option<&Lease>
+sw_kernel::LeaseTable: impl LeaseTable :: fn last_fence(&self, kind: ResourceKind, id: &str) -> Option<Fence>
+sw_kernel::LeaseTable: impl LeaseTable :: fn load(connection: &rusqlite::Connection) -> Result<LeaseTable, StoreError>
+sw_kernel::LeaseTable: impl LeaseTable :: fn presented_by(&self, holder: OperationId) -> Vec<Presented>
+sw_kernel::LeaseTable: impl LeaseTable :: fn presented_for(&self, holder: OperationId, borrowed: &[LeaseId]) -> Result<Vec<Presented>, LeaseError>
+sw_kernel::LeaseTable: impl LeaseTable :: fn reissue(&mut self, tx: &mut Txn<'_, Full>) -> Result<usize, StoreError>
+sw_kernel::LeaseTable: impl LeaseTable :: fn release(&mut self, tx: &mut Txn<'_, Full>, id: LeaseId, by: OperationId) -> Result<Result<Lease, LeaseError>, StoreError>
+sw_kernel::LeaseTable: impl LeaseTable :: fn renew(&mut self, tx: &mut Txn<'_, Full>, id: LeaseId, now: Timestamp, ttl: SignedDuration) -> Result<(), StoreError>
+sw_kernel::LeaseTable: impl LeaseTable :: fn renew_held(&mut self, tx: &mut Txn<'_, Full>, holder: OperationId, now: Timestamp) -> Result<(), StoreError>
+sw_kernel::LeaseTable: impl LeaseTable :: fn standing(&self, kind: ResourceKind, id: &str, now: Timestamp) -> LeaseAt<'_>
+sw_kernel::LeaseTable: impl LeaseTable :: fn sub_standing(&self, kind: ResourceKind, id: &str, now: Timestamp) -> LeaseAt<'_>
+sw_kernel::LeaseTable: impl LeaseTable :: fn sweep(&mut self, tx: &mut Txn<'_, Full>, now: Timestamp) -> Result<Vec<Fenced>, StoreError>
+sw_kernel::LeaseTable: impl LeaseTable :: fn wait(&mut self, tx: &mut Txn<'_, Full>, id: LeaseId, waiter: OperationId) -> Result<(), StoreError>
+sw_kernel::LeaseTable: struct LeaseTable {..}  #[derive(Clone, Debug, Default, Eq, PartialEq)]
+sw_kernel::Live: pub use sw_kernel_types::Live
+sw_kernel::LogReader: impl LogReader :: fn after(&self, after: Seq, limit: usize) -> Result<Vec<Logged>, KernelError>
+sw_kernel::LogReader: impl LogReader :: fn artifact(&self, reference: EvidenceId) -> Result<Option<Value>, KernelError>
+sw_kernel::LogReader: impl LogReader :: fn artifacts_derived_from(&self, instance: &str, object: &str) -> Result<Vec<EvidenceId>, KernelError>
+sw_kernel::LogReader: impl LogReader :: fn first(&self) -> Result<Option<Seq>, KernelError>
+sw_kernel::LogReader: impl LogReader :: fn last(&self) -> Result<Option<Cursor>, KernelError>
+sw_kernel::LogReader: impl LogReader :: fn new(reader: Reader, authority: DaemonId) -> Self
+sw_kernel::LogReader: impl LogReader :: fn operation(&self, id: OperationId) -> Result<Vec<Logged>, KernelError>
+sw_kernel::LogReader: impl LogReader :: fn outbox_after(&self, position: u64, limit: usize) -> Result<Vec<(u64, Logged)>, KernelError>
+sw_kernel::LogReader: impl LogReader :: fn retained(&self, reference: EvidenceId) -> Result<Option<crate::evidence::Artifact>, KernelError>
+sw_kernel::LogReader: impl LogReader :: fn snapshot_into(&self, dest: &std::path::Path) -> Result<u64, KernelError>
+sw_kernel::LogReader: struct LogReader {..}  #[derive(Debug)]
+sw_kernel::Logged.cursor: Cursor
+sw_kernel::Logged.entry: Result<Entry, Unreadable>
+sw_kernel::Logged: struct Logged {}  #[derive(Clone, Debug, PartialEq)]
+sw_kernel::MAX_CAUSAL_HOPS: pub use sw_kernel_types::MAX_CAUSAL_HOPS
+sw_kernel::MAX_FLIGHT_EVIDENCE_BYTES: pub use sw_kernel_types::MAX_FLIGHT_EVIDENCE_BYTES
+sw_kernel::MAX_NOTIFICATION_ROWS: const MAX_NOTIFICATION_ROWS: usize = 1_024
+sw_kernel::MAX_PAYLOAD: const MAX_PAYLOAD: usize = 4 <<10
+sw_kernel::MachineNames: pub use sw_kernel_types::MachineNames
+sw_kernel::Mode: pub use sw_kernel_types::Mode
+sw_kernel::ModuleHandlers.drain: Arc<dyn Execute>
+sw_kernel::ModuleHandlers.start: Arc<dyn Execute>
+sw_kernel::ModuleHandlers.stop: Arc<dyn Execute>
+sw_kernel::ModuleHandlers.uninstall: Arc<dyn Execute>
+sw_kernel::ModuleHandlers: impl fmt::Debug for ModuleHandlers
+sw_kernel::ModuleHandlers: struct ModuleHandlers {}  #[derive(Clone)]
+sw_kernel::NewEntry: impl NewEntry :: fn kind(&self) -> EntryKind
+sw_kernel::NewEntry: impl NewEntry :: fn new(operation: OperationId, at: Timestamp, body: Body) -> Result<Self, TooLarge>
+sw_kernel::NewEntry: impl NewEntry :: fn operation(&self) -> OperationId
+sw_kernel::NewEntry: struct NewEntry {..}  #[derive(Clone, Debug)]
+sw_kernel::NoKey: pub use sw_kernel_types::NoKey
+sw_kernel::Note.by: Principal
+sw_kernel::Note.key: Option<IntentKey>
+sw_kernel::Note.revision: Option<u32>
+sw_kernel::Note.text: String
+sw_kernel::Note: struct Note {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::NotificationRule: pub use sw_kernel_types::notify::NotificationRule
+sw_kernel::OWN: const OWN: &str = "kernel.resource.own.v1"
+sw_kernel::OWN_INPUT: const OWN_INPUT: &str = r#"{"type":"object","required":["kind","id"],"additionalProperties":false,"properties":{"kind":{"type":"string"},"id":{"type":"string"}}}"#
+sw_kernel::Observation: pub use sw_kernel_types::Observation
+sw_kernel::Observed: pub use sw_kernel_types::Observed
+sw_kernel::ObservedAttempt.basis: Option<crate::effect::AbsenceBasis>
+sw_kernel::ObservedAttempt.budget_ends: Option<Timestamp>
+sw_kernel::ObservedAttempt.fence: u64
+sw_kernel::ObservedAttempt.read_as_pending: Option<ReadAsPending>
+sw_kernel::ObservedAttempt.restart: RestartCount
+sw_kernel::ObservedAttempt.revision: Option<String>
+sw_kernel::ObservedAttempt: struct ObservedAttempt {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::Offered.digest: Digest<BundleKind>
+sw_kernel::Offered.id: String
+sw_kernel::Offered.version: String
+sw_kernel::Offered: struct Offered {}  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel::Omissions: pub use sw_kernel_types::Omissions
+sw_kernel::Opened: enum Opened  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel::Opened::EmptyStore: EmptyStore
+sw_kernel::Opened::Existing: Existing
+sw_kernel::Opened::Replaced: Replaced { aside: PathBuf }
+sw_kernel::Opened::Restored: Restored { from: DaemonId }
+sw_kernel::Operation.accepted_at: Timestamp
+sw_kernel::Operation.acquisition: Acquisition
+sw_kernel::Operation.arguments: Value
+sw_kernel::Operation.attempts: u32
+sw_kernel::Operation.awaiting: bool
+sw_kernel::Operation.background: bool
+sw_kernel::Operation.borrowed_leases: Vec<LeaseId>
+sw_kernel::Operation.cancel_requested: bool
+sw_kernel::Operation.capability: CapabilityName
+sw_kernel::Operation.cause: Option<crate::CausalLineage>
+sw_kernel::Operation.changes: u64
+sw_kernel::Operation.children: Vec<ChildRef>
+sw_kernel::Operation.compensation: Option<OperationId>
+sw_kernel::Operation.context: ContextId
+sw_kernel::Operation.cursor: Seq
+sw_kernel::Operation.decisions: Vec<DecisionId>
+sw_kernel::Operation.delegation: Option<Delegation>
+sw_kernel::Operation.effect: EffectClass
+sw_kernel::Operation.effect_open: bool
+sw_kernel::Operation.entry_count: u32
+sw_kernel::Operation.expires: Option<Timestamp>
+sw_kernel::Operation.id: OperationId
+sw_kernel::Operation.interaction: Option<InteractionState>
+sw_kernel::Operation.key: IntentKey
+sw_kernel::Operation.last: EntryRef
+sw_kernel::Operation.last_seq: Seq
+sw_kernel::Operation.leases: Vec<LeaseId>
+sw_kernel::Operation.notes: u32
+sw_kernel::Operation.owner: Option<OperationId>
+sw_kernel::Operation.parent: Option<OperationId>
+sw_kernel::Operation.payload_digest: Digest<Payload>
+sw_kernel::Operation.pending: Vec<Pending>
+sw_kernel::Operation.pinned: Generations
+sw_kernel::Operation.previous: Option<Seq>
+sw_kernel::Operation.principal: Principal
+sw_kernel::Operation.progress: Option<Progress>
+sw_kernel::Operation.published: Vec<String>
+sw_kernel::Operation.receipts: Vec<ReceiptRecorded>
+sw_kernel::Operation.reopened: Option<crate::owner::Resolution>
+sw_kernel::Operation.restart_limit: RestartLimit
+sw_kernel::Operation.restarts: RestartCount
+sw_kernel::Operation.result: Option<ResultRecorded>
+sw_kernel::Operation.result_seq: Option<Seq>
+sw_kernel::Operation.retention: Retention
+sw_kernel::Operation.runs: u64
+sw_kernel::Operation.schedule: Option<crate::schedule::ScheduleState>
+sw_kernel::Operation.state: OperationState
+sw_kernel::Operation.waiting: Option<Waiting>
+sw_kernel::Operation: impl Operation :: fn fault_signature(&self) -> Option<String>
+sw_kernel::Operation: impl Operation :: fn outcome_unknown(&self) -> bool
+sw_kernel::Operation: impl Operation :: fn settled(&self) -> bool
+sw_kernel::Operation: struct Operation {..}  #[derive(Clone, Debug, PartialEq)]
+sw_kernel::OperationId: pub use sw_kernel_types::OperationId
+sw_kernel::OperationIntent: enum OperationIntent  #[derive(Clone, Debug, PartialEq)]
+sw_kernel::OperationIntent: impl OperationIntent :: fn capability(&self) -> &'static str
+sw_kernel::OperationIntent: impl OperationIntent :: fn key(&self) -> &IntentKey
+sw_kernel::OperationIntent::Abandon: Abandon { key: IntentKey, consequence: String }
+sw_kernel::OperationIntent::Answer: Answer { key: IntentKey, reply: Option<Reply>, code: Option<crate::interaction::Secret> }
+sw_kernel::OperationIntent::Cancel: Cancel { key: IntentKey }
+sw_kernel::OperationIntent::Establish: Establish { key: IntentKey, evidence: String }
+sw_kernel::OperationIntent::GiveWay: GiveWay { key: IntentKey }
+sw_kernel::OperationIntent::Note: Note { key: IntentKey, text: String, revision: u32 }
+sw_kernel::OperationIntent::Queue: Queue { key: IntentKey, arguments: Value }
+sw_kernel::OperationIntent::Resolve: Resolve { key: IntentKey, resolution: crate::owner::Resolution, evidence: String, operation: Option<crate::id::OperationId> }
+sw_kernel::OperationIntent::Steer: Steer { key: IntentKey, arguments: Value }
+sw_kernel::OperationIntent::Trigger: Trigger { key: IntentKey }
+sw_kernel::OperationIntent::Undo: Undo { key: IntentKey }
+sw_kernel::OperationState: pub use sw_kernel_types::OperationState
+sw_kernel::Overdue.at: Timestamp
+sw_kernel::Overdue.late: SignedDuration
+sw_kernel::Overdue.operation: OperationId
+sw_kernel::Overdue: struct Overdue {}  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel::OwnSchedules.compaction: bool
+sw_kernel::OwnSchedules.heartbeat: bool
+sw_kernel::OwnSchedules: impl OwnSchedules :: const ALL: OwnSchedules = OwnSchedules { heartbeat: true, compaction: true, }
+sw_kernel::OwnSchedules: struct OwnSchedules {}  #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+sw_kernel::Packed: pub use sw_kernel_types::Packed
+sw_kernel::Packet: pub use sw_kernel_types::Packet
+sw_kernel::PacketDecl: pub use sw_kernel_types::PacketDecl
+sw_kernel::PacketQuery: pub use sw_kernel_types::PacketQuery
+sw_kernel::PacketRow: pub use sw_kernel_types::PacketRow
+sw_kernel::ParseContinuationError: pub use sw_kernel_types::ParseContinuationError
+sw_kernel::ParseCursorError: pub use sw_kernel_types::ParseCursorError
+sw_kernel::ParseIdError: pub use sw_kernel_types::ParseIdError
+sw_kernel::ParseSubjectError: pub use sw_kernel_types::ParseSubjectError
+sw_kernel::Pending.arguments: Value
+sw_kernel::Pending.key: IntentKey
+sw_kernel::Pending.queue: bool
+sw_kernel::Pending: struct Pending {}  #[derive(Clone, Debug, PartialEq)]
+sw_kernel::Pin: pub use sw_kernel_types::Pin
+sw_kernel::Place: pub use sw_kernel_types::Place
+sw_kernel::Plan.delete: Vec<Seq>
+sw_kernel::Plan.resnapshot: Resnapshot
+sw_kernel::Plan.target: OperationId
+sw_kernel::Plan: struct Plan {}  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel::Planned: pub use sw_kernel_types::Planned
+sw_kernel::Precondition: pub use sw_kernel_types::Precondition
+sw_kernel::Predicate: pub use sw_kernel_types::notify::Predicate
+sw_kernel::Prefix: pub use sw_kernel_types::Prefix
+sw_kernel::Presented: pub use sw_kernel_types::Presented
+sw_kernel::Principal: pub use sw_kernel_types::Principal
+sw_kernel::Progress.completed: u32
+sw_kernel::Progress.stage: String
+sw_kernel::Progress.total: u32
+sw_kernel::Progress: struct Progress {}  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel::ProviderClass: pub use sw_kernel_types::ProviderClass
+sw_kernel::ProviderRevision: pub use sw_kernel_types::ProviderRevision
+sw_kernel::Proxied: pub use sw_kernel_types::Proxied
+sw_kernel::ProxyScope: pub use sw_kernel_types::ProxyScope
+sw_kernel::Published.views: Vec<String>
+sw_kernel::Published: struct Published {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::QualifiedBulkhead: pub use sw_kernel_types::QualifiedBulkhead
+sw_kernel::RESOLVE: const RESOLVE: &str = "kernel.resource.resolve.v1"
+sw_kernel::Rate: pub use sw_kernel_types::Rate
+sw_kernel::ReadAsPending: pub use sw_kernel_types::ReadAsPending
+sw_kernel::ReadCause: pub use sw_kernel_types::ReadCause
+sw_kernel::ReadEvidence: pub use sw_kernel_types::ReadEvidence
+sw_kernel::Reason: pub use sw_kernel_types::Reason
+sw_kernel::Receipt: pub use sw_kernel_types::Receipt
+sw_kernel::ReceiptRecorded.disposition: Option<DispositionKind>
+sw_kernel::ReceiptRecorded.native: Value
+sw_kernel::ReceiptRecorded.observation: Option<ObservedAttempt>
+sw_kernel::ReceiptRecorded.provider: String
+sw_kernel::ReceiptRecorded: impl ReceiptRecorded :: fn proves_absence(&self) -> bool
+sw_kernel::ReceiptRecorded: struct ReceiptRecorded {}  #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+sw_kernel::Reconcilable: pub use sw_kernel_types::Reconcilable
+sw_kernel::RecordedClockGap: pub use sw_kernel_types::RecordedClockGap
+sw_kernel::Recovery.abandoned: Vec<OperationId>
+sw_kernel::Recovery.daemon: DaemonId
+sw_kernel::Recovery.epoch: Epoch
+sw_kernel::Recovery.headroom: sw_store::Headroom
+sw_kernel::Recovery.interrupted: Vec<(OperationId, EffectClass)>
+sw_kernel::Recovery.lifetime: OperationId
+sw_kernel::Recovery.lost: Vec<OperationId>
+sw_kernel::Recovery.opened: Opened
+sw_kernel::Recovery.reattached: Vec<OperationId>
+sw_kernel::Recovery.repinned: Vec<OperationId>
+sw_kernel::Recovery.transfer: Option<OperationId>
+sw_kernel::Recovery: struct Recovery {}  #[derive(Clone, Debug, PartialEq)]
+sw_kernel::RecoveryDecl: pub use sw_kernel_types::RecoveryDecl
+sw_kernel::Recurrence: pub use sw_kernel_types::Recurrence
+sw_kernel::Refetch: pub use sw_kernel_types::notify::Refetch
+sw_kernel::Refusal: pub use sw_kernel_types::Refusal
+sw_kernel::RefusalDetail: pub use sw_kernel_types::RefusalDetail
+sw_kernel::Registry: impl Registry :: fn decls(&self) -> impl Iterator<Item = &Arc<CapabilityDecl>>
+sw_kernel::Registry: impl Registry :: fn digest(&self) -> Digest<RegistryKind>
+sw_kernel::Registry: impl Registry :: fn generation(&self) -> u64
+sw_kernel::Registry: impl Registry :: fn get(&self, name: &CapabilityName) -> Option<&Arc<CapabilityDecl>>
+sw_kernel::Registry: struct Registry {..}  #[derive(Clone, Debug)]
+sw_kernel::RegistryBuilder: impl RegistryBuilder :: fn approvals(&mut self, store: Arc<dyn crate::approval::ApprovalStore>) -> Result<&mut Self, RegistryError>
+sw_kernel::RegistryBuilder: impl RegistryBuilder :: fn build(mut self) -> Result<Registry, RegistryError>
+sw_kernel::RegistryBuilder: impl RegistryBuilder :: fn modules(&mut self, handlers: &crate::bundle::ModuleHandlers) -> Result<&mut Self, RegistryError>
+sw_kernel::RegistryBuilder: impl RegistryBuilder :: fn new(generation: u64) -> Self
+sw_kernel::RegistryBuilder: impl RegistryBuilder :: fn register(&mut self, decl: CapabilityDecl) -> Result<&mut Self, RegistryError>
+sw_kernel::RegistryBuilder: struct RegistryBuilder {..}  #[derive(Debug)]
+sw_kernel::RegistryError: pub use sw_kernel_types::RegistryError
+sw_kernel::Replaced.entries: u64
+sw_kernel::Replaced.from: Seq
+sw_kernel::Replaced.through: Seq
+sw_kernel::Replaced: struct Replaced {}  #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::Reply: pub use sw_kernel_types::Reply
+sw_kernel::RequestKind: pub use sw_kernel_types::RequestKind
+sw_kernel::Resnapshot.replaced: Option<Replaced>
+sw_kernel::Resnapshot.restarts: RestartCount
+sw_kernel::Resnapshot.retained: Option<RetainedBase>
+sw_kernel::Resnapshot: struct Resnapshot {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::Resolution: enum Resolution  #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+sw_kernel::Resolution: impl Resolution :: const ALL: [Resolution; 3] = [Resolution::ObserveAgain, Resolution::RetryUnderOriginalAttempt, Resolution::ReleaseWithAbsence]
+sw_kernel::Resolution: impl Resolution :: fn as_str(self) -> &'static str
+sw_kernel::Resolution: impl Resolution :: fn reopens(self) -> bool
+sw_kernel::Resolution: impl Resolution :: fn supported(effect: EffectClass) -> &'static [Resolution]
+sw_kernel::Resolution::ObserveAgain: ObserveAgain
+sw_kernel::Resolution::ReleaseWithAbsence: ReleaseWithAbsence
+sw_kernel::Resolution::RetryUnderOriginalAttempt: RetryUnderOriginalAttempt
+sw_kernel::ResourceAt: pub use sw_kernel_types::ResourceAt
+sw_kernel::ResourceKind: pub use sw_kernel_types::ResourceKind
+sw_kernel::ResourceRecord: pub use sw_kernel_types::ResourceRecord
+sw_kernel::ResourceRef: pub use sw_kernel_types::ResourceRef
+sw_kernel::ResourceRows: pub use sw_kernel_types::ResourceRows
+sw_kernel::RestartCount: pub use sw_kernel_types::RestartCount
+sw_kernel::RestartLimit: pub use sw_kernel_types::RestartLimit
+sw_kernel::Restless: enum Restless  #[cfg(any(test, feature = "faults"))] #[derive(Clone, Debug, PartialEq)]
+sw_kernel::Restless: impl fmt::Display for Restless  #[cfg(any(test, feature = "faults"))]
+sw_kernel::Restless::AwaitingEstablishment: AwaitingEstablishment  #[cfg(any(test, feature = "faults"))]
+sw_kernel::Restless::Deadline: Deadline { operation: OperationId, capability: CapabilityName, at: Timestamp }  #[cfg(any(test, feature = "faults"))]
+sw_kernel::Restless::Moving: Moving { operation: OperationId, capability: CapabilityName, state: OperationState }  #[cfg(any(test, feature = "faults"))]
+sw_kernel::Restless::Owed: Owed(Wake)  #[cfg(any(test, feature = "faults"))]
+sw_kernel::Restless::Unheld: Unheld { operation: OperationId, subject: WaitSubject }  #[cfg(any(test, feature = "faults"))]
+sw_kernel::Restless::Woken: Woken { operation: OperationId, capability: CapabilityName }  #[cfg(any(test, feature = "faults"))]
+sw_kernel::ResultError.chain: Vec<String>
+sw_kernel::ResultError.code: Code
+sw_kernel::ResultError.message: String
+sw_kernel::ResultError.persistence: Persistence
+sw_kernel::ResultError.reason: Reason
+sw_kernel::ResultError: struct ResultError {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::ResultRecorded.artifacts: Vec<ArtifactRef>
+sw_kernel::ResultRecorded.diagnostic_artifact: Option<EvidenceId>
+sw_kernel::ResultRecorded.error: Option<ResultError>
+sw_kernel::ResultRecorded.last_entry: Option<EntryRef>
+sw_kernel::ResultRecorded.output: Map<String, Value>
+sw_kernel::ResultRecorded.output_artifact: Option<EvidenceId>
+sw_kernel::ResultRecorded.sealed: Option<crate::checkpoint::Seal>
+sw_kernel::ResultRecorded.state: TerminalKind
+sw_kernel::ResultRecorded.summary: String
+sw_kernel::ResultRecorded: impl ResultRecorded :: fn outcome_unknown(&self) -> bool
+sw_kernel::ResultRecorded: impl ResultRecorded :: fn outcome_unknown_of(&self, effect: EffectClass) -> bool
+sw_kernel::ResultRecorded: impl Serialize for ResultRecorded
+sw_kernel::ResultRecorded: impl<'de> Deserialize<'de> for ResultRecorded
+sw_kernel::ResultRecorded: struct ResultRecorded {}  #[derive(Clone, Debug, PartialEq)]
+sw_kernel::Resume: enum Resume  #[derive(Clone, Debug, PartialEq)]
+sw_kernel::Resume::Entries: Entries(Vec<(Cursor, Entry)>)
+sw_kernel::Resume::Resnapshot: Resnapshot { from: Cursor }
+sw_kernel::RetainedBase.changes: u64
+sw_kernel::RetainedBase.previous: Option<Seq>
+sw_kernel::RetainedBase.runs: u64
+sw_kernel::RetainedBase: struct RetainedBase {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::Retention: pub use sw_kernel_types::Retention
+sw_kernel::Reversal: enum Reversal  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+sw_kernel::Reversal: impl Reversal :: fn as_str(self) -> &'static str
+sw_kernel::Reversal: impl Reversal :: fn of(compensation: &Operation) -> Reversal
+sw_kernel::Reversal::NotReversed: NotReversed(TerminalKind)
+sw_kernel::Reversal::Reversed: Reversed
+sw_kernel::Reversal::Reversing: Reversing
+sw_kernel::Reverse: pub use sw_kernel_types::Reverse
+sw_kernel::ReverseFn: pub use sw_kernel_types::ReverseFn
+sw_kernel::RngIds: pub use sw_kernel_types::RngIds
+sw_kernel::RuleSource: pub use sw_kernel_types::notify::RuleSource
+sw_kernel::Said: pub use sw_kernel_types::Said
+sw_kernel::Schedule: pub use sw_kernel_types::Schedule
+sw_kernel::ScheduleState.cause: Option<ReadCause>
+sw_kernel::ScheduleState.consecutive_failures: u32
+sw_kernel::ScheduleState.delayed_seconds: u32
+sw_kernel::ScheduleState.last_failure_at: Option<Timestamp>
+sw_kernel::ScheduleState.last_failure_reason: Option<crate::Reason>
+sw_kernel::ScheduleState.next_at: Option<Timestamp>
+sw_kernel::ScheduleState.recorded: Schedule
+sw_kernel::ScheduleState: struct ScheduleState {..}  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel::SchemaDoc: pub use sw_kernel_types::SchemaDoc
+sw_kernel::Scope: pub use sw_kernel_types::Scope
+sw_kernel::Secret: pub use sw_kernel_types::Secret
+sw_kernel::SecretPath: pub use sw_kernel_types::SecretPath
+sw_kernel::Seq: pub use sw_kernel_types::Seq
+sw_kernel::Settled.leases_released: Vec<LeaseId>
+sw_kernel::Settled.resource_generation: Option<u64>
+sw_kernel::Settled: struct Settled {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::Side: pub use sw_kernel_types::notify::Side
+sw_kernel::SourceBudget: pub use sw_kernel_types::SourceBudget
+sw_kernel::SourceRead: pub use sw_kernel_types::SourceRead
+sw_kernel::SourceRefused: pub use sw_kernel_types::SourceRefused
+sw_kernel::Spec: pub use sw_kernel_types::Spec
+sw_kernel::Step.effects: Vec<EffectRequest>
+sw_kernel::Step.exit: bool
+sw_kernel::Step.interrupts: Vec<Attempt>
+sw_kernel::Step.overdue: Vec<crate::wake::Overdue>
+sw_kernel::Step.published: Vec<(Cursor, Entry)>
+sw_kernel::Step: struct Step {}  #[derive(Debug, Default)]
+sw_kernel::Subject: pub use sw_kernel_types::Subject
+sw_kernel::SubjectState.failed: bool
+sw_kernel::SubjectState.satisfied: bool
+sw_kernel::SubjectState.subject: WaitSubject
+sw_kernel::SubjectState: struct SubjectState {}  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel::Submitted: enum Submitted  #[derive(Clone, Debug, PartialEq)]
+sw_kernel::Submitted: impl Submitted :: fn operation(&self) -> OperationId
+sw_kernel::Submitted::Accepted: Accepted { operation: OperationId, cursor: Option<Cursor> }
+sw_kernel::Submitted::Asked: Asked { operation: OperationId, ask: Box<Ask> }
+sw_kernel::Submitted::Delivered: Delivered { operation: OperationId }
+sw_kernel::Submitted::Existing: Existing { operation: OperationId }
+sw_kernel::Tail: impl Tail :: fn new(capacity: usize) -> Self
+sw_kernel::Tail: impl Tail :: fn resume(&self, from: &Cursor) -> Resume
+sw_kernel::Tail: struct Tail {..}  #[derive(Debug)]
+sw_kernel::Terminal: pub use sw_kernel_types::Terminal
+sw_kernel::TerminalKind: pub use sw_kernel_types::TerminalKind
+sw_kernel::TooLarge.bytes: usize
+sw_kernel::TooLarge.kind: EntryKind
+sw_kernel::TooLarge: struct TooLarge {}  #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+sw_kernel::Under: pub use sw_kernel_types::Under
+sw_kernel::UndoRefused: pub use sw_kernel_types::UndoRefused
+sw_kernel::Undone: pub use sw_kernel_types::Undone
+sw_kernel::Unreadable.detail: String
+sw_kernel::Unreadable.operation: Option<OperationId>
+sw_kernel::Unreadable.reason: Reason
+sw_kernel::Unreadable.seq: Option<Seq>
+sw_kernel::Unreadable: struct Unreadable {}  #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+sw_kernel::ViewArgument: pub use sw_kernel_types::ViewArgument
+sw_kernel::ViewDecl: pub use sw_kernel_types::ViewDecl
+sw_kernel::ViewPage: pub use sw_kernel_types::ViewPage
+sw_kernel::ViewPartition: pub use sw_kernel_types::ViewPartition
+sw_kernel::ViewRequest: pub use sw_kernel_types::ViewRequest
+sw_kernel::ViewUpdate: pub use sw_kernel_types::ViewUpdate
+sw_kernel::Volume: pub use sw_store::Volume
+sw_kernel::Wait.failed: bool
+sw_kernel::Wait.policy: WaitPolicy
+sw_kernel::Wait.satisfied: BTreeSet<WaitSubject>
+sw_kernel::Wait.subjects: Vec<WaitSubject>
+sw_kernel::Wait: struct Wait {}  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel::WaitKind: pub use sw_kernel_types::WaitKind
+sw_kernel::WaitPolicy: pub use sw_kernel_types::WaitPolicy
+sw_kernel::WaitSubject: pub use sw_kernel_types::WaitSubject
+sw_kernel::Waiting.ask: Option<Value>
+sw_kernel::Waiting.deadline: Option<Timestamp>
+sw_kernel::Waiting.interaction: Option<Interaction>
+sw_kernel::Waiting.policy: WaitPolicy
+sw_kernel::Waiting.purpose: Option<String>
+sw_kernel::Waiting.since: Timestamp
+sw_kernel::Waiting.subjects: Vec<SubjectState>
+sw_kernel::Waiting.until: Option<Timestamp>
+sw_kernel::Waiting: impl Waiting :: fn woken(&self) -> bool
+sw_kernel::Waiting: struct Waiting {}  #[derive(Clone, Debug, PartialEq)]
+sw_kernel::Wake.failed: bool
+sw_kernel::Wake.operation: OperationId
+sw_kernel::Wake.subject: WaitSubject
+sw_kernel::Wake: impl Wake :: fn entry(&self, now: Timestamp) -> Result<NewEntry, TooLarge>
+sw_kernel::Wake: struct Wake {}  #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+sw_kernel::WakeIndex: impl WakeIndex :: fn apply(&mut self, entry: &Entry)
+sw_kernel::WakeIndex: impl WakeIndex :: fn due(&self, now: Timestamp) -> impl Iterator<Item = Wake> + '_
+sw_kernel::WakeIndex: impl WakeIndex :: fn fold<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> WakeIndex
+sw_kernel::WakeIndex: impl WakeIndex :: fn happened(&self, subject: &WaitSubject) -> Option<bool>
+sw_kernel::WakeIndex: impl WakeIndex :: fn indexes_every_subject(&self) -> bool
+sw_kernel::WakeIndex: impl WakeIndex :: fn next_wake(&self) -> Option<Timestamp>
+sw_kernel::WakeIndex: impl WakeIndex :: fn overdue(&self, now: Timestamp) -> Vec<Overdue>
+sw_kernel::WakeIndex: impl WakeIndex :: fn pending(&self) -> Vec<Wake>
+sw_kernel::WakeIndex: impl WakeIndex :: fn wait(&self, operation: OperationId) -> Option<&Wait>
+sw_kernel::WakeIndex: impl WakeIndex :: fn waiting(&self) -> impl Iterator<Item = OperationId> + '_
+sw_kernel::WakeIndex: impl WakeIndex :: fn waiting_on(&self, subject: &WaitSubject) -> Vec<OperationId>
+sw_kernel::WakeIndex: struct WakeIndex {..}  #[derive(Clone, Debug, Default, Eq, PartialEq)]
+sw_kernel::WhenBusy: pub use sw_kernel_types::WhenBusy
+sw_kernel::WhenBusyRefused: pub use sw_kernel_types::WhenBusyRefused
+sw_kernel::WhileFailing: pub use sw_kernel_types::WhileFailing
+sw_kernel::approval: mod
+sw_kernel::approval::APPROVAL_SAVE: const APPROVAL_SAVE: &str = "kernel.approval.save.v1"
+sw_kernel::approval::ApprovalStore: trait ApprovalStore: Send + Sync + std::fmt::Debug + 'static
+sw_kernel::approval::ApprovalStore: trait item fn save<'a>(&'a self, pattern: &'a SavedPattern) -> EffectFuture<'a, Result<Stored, EffectError>>
+sw_kernel::approval::Stored.added: bool
+sw_kernel::approval::Stored.source: String
+sw_kernel::approval::Stored: struct Stored {}  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel::bundle: mod
+sw_kernel::bundle::Arguments.bundle: String
+sw_kernel::bundle::Arguments.digest: Option<String>
+sw_kernel::bundle::Arguments.failure: Option<Failure>
+sw_kernel::bundle::Arguments: struct Arguments {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+sw_kernel::bundle::Builtin: pub use sw_kernel::Builtin
+sw_kernel::bundle::Bundle: pub use sw_kernel::Bundle
+sw_kernel::bundle::BundleSource: pub use sw_kernel::BundleSource
+sw_kernel::bundle::Change: enum Change  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+sw_kernel::bundle::Change: impl Change :: fn of(capability: &str) -> Option<Change>
+sw_kernel::bundle::Change::Drain: Drain
+sw_kernel::bundle::Change::Start: Start
+sw_kernel::bundle::Change::Stop: Stop
+sw_kernel::bundle::Change::Uninstall: Uninstall
+sw_kernel::bundle::DRAIN: const DRAIN: &str = "kernel.module.drain.v1"
+sw_kernel::bundle::Failure.detail: String
+sw_kernel::bundle::Failure.reason: String
+sw_kernel::bundle::Failure.start: String
+sw_kernel::bundle::Failure: struct Failure {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+sw_kernel::bundle::Host: pub use sw_kernel::Host
+sw_kernel::bundle::ModuleHandlers: pub use sw_kernel::ModuleHandlers
+sw_kernel::bundle::Offered: pub use sw_kernel::Offered
+sw_kernel::bundle::START: const START: &str = "kernel.module.start.v1"
+sw_kernel::bundle::STOP: const STOP: &str = "kernel.module.stop.v1"
+sw_kernel::bundle::UNINSTALL: const UNINSTALL: &str = "kernel.module.uninstall.v1"
+sw_kernel::bundle::UPGRADE: const UPGRADE: &str = "kernel.module.upgrade.v1"
+sw_kernel::bundle::VIEW: const VIEW: &str = "modules"
+sw_kernel::bundle::ready_subject: pub use sw_kernel::ready_subject
+sw_kernel::catalogue_json: fn catalogue_json() -> Result<String, sw_store::StoreError>
+sw_kernel::checkpoint: mod
+sw_kernel::checkpoint::Phase: enum Phase  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel::checkpoint::Phase: impl Phase :: fn of(record: &Operation, journal: &[Entry]) -> Phase
+sw_kernel::checkpoint::Phase::Capturing: Capturing { boundary: Seq }
+sw_kernel::checkpoint::Phase::Pausing: Pausing
+sw_kernel::checkpoint::Phase::Sealed: Sealed(Seal)
+sw_kernel::checkpoint::Phase::Unsealed: Unsealed(TerminalKind)
+sw_kernel::checkpoint::Seal: pub use sw_kernel_types::checkpoint::Seal
+sw_kernel::checkpoint::Sealed.at: Timestamp
+sw_kernel::checkpoint::Sealed.boundary: Cursor
+sw_kernel::checkpoint::Sealed.capture: Value
+sw_kernel::checkpoint::Sealed.checkpoint: OperationId
+sw_kernel::checkpoint::Sealed.key: IntentKey
+sw_kernel::checkpoint::Sealed.location: Option<String>
+sw_kernel::checkpoint::Sealed.resource: String
+sw_kernel::checkpoint::Sealed: struct Sealed {}  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel::checkpoint::Unestablished: enum Unestablished  #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+sw_kernel::checkpoint::Unestablished::Composite: Composite(OperationId, String, String)
+sw_kernel::checkpoint::Unestablished::InFlight: InFlight(OperationId)
+sw_kernel::checkpoint::Unestablished::NoOwner: NoOwner
+sw_kernel::checkpoint::Unestablished::NotPaused: NotPaused
+sw_kernel::checkpoint::Unestablished::Unknown: Unknown(OperationId)
+sw_kernel::context: pub use sw_kernel_types::context
+sw_kernel::cut: pub use sw_kernel_types::cut
+sw_kernel::delegation: mod
+sw_kernel::delegation::Acting: enum Acting  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+sw_kernel::delegation::Acting::Reading: Reading
+sw_kernel::delegation::Acting::Sending: Sending
+sw_kernel::delegation::CeilingAt: enum CeilingAt  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel::delegation::CeilingAt::Outside: Outside { ceiling: String, detail: String }
+sw_kernel::delegation::CeilingAt::Unknown: Unknown { ceiling: String }
+sw_kernel::delegation::CeilingAt::Within: Within
+sw_kernel::delegation::GRANT: const GRANT: &str = "kernel.delegation.grant.v1"
+sw_kernel::delegation::GRANT_INPUT: const GRANT_INPUT: &str = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"sw:kernel.delegation.grant.v1/in","capability":"kernel.delegation.grant.v1","type":"object","properties":{"run":{"type":"string","pattern":"^agent:[^/]+/.+$"},"ceiling":{"type":"string","minLength":1},"expires":{"type":"string","format":"date-time"},"compute_allowance":{"type":"object","additionalProperties":false,"properties":{"allow_billing_models":{"type":"array","items":{"type":"string","enum":["local_free","included_pool","payg"]}},"payg_max_usd_per_run":{"type":"number","minimum":0},"max_concurrent_sandboxes":{"type":"integer","minimum":0},"default_lease_minutes":{"type":"integer","minimum":1},"require_residency":{"type":"string","enum":["local","eu","us","ch","uk","ap"]}}}},"required":["run","ceiling","expires"]}"#
+sw_kernel::delegation::Grant.at: GrantAt
+sw_kernel::delegation::Grant.delegation: Delegation
+sw_kernel::delegation::Grant.granter: Principal
+sw_kernel::delegation::Grant.operation: OperationId
+sw_kernel::delegation::Grant.run: Principal
+sw_kernel::delegation::Grant: struct Grant {}  #[derive(Clone, Debug, PartialEq)]
+sw_kernel::delegation::GrantArguments.ceiling: String
+sw_kernel::delegation::GrantArguments.compute_allowance: Option<ComputeAllowance>
+sw_kernel::delegation::GrantArguments.expires: Timestamp
+sw_kernel::delegation::GrantArguments.run: Principal
+sw_kernel::delegation::GrantArguments: impl GrantArguments :: fn parse(arguments: &Value) -> Result<GrantArguments, String>
+sw_kernel::delegation::GrantArguments: struct GrantArguments {}  #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+sw_kernel::delegation::GrantAt: enum GrantAt  #[derive(Clone, Debug, PartialEq)]
+sw_kernel::delegation::GrantAt: impl GrantAt :: fn holds(&self) -> bool
+sw_kernel::delegation::GrantAt::Active: Active { expires: Timestamp }
+sw_kernel::delegation::GrantAt::Exhausted: Exhausted { expires: Timestamp, refills: Timestamp }
+sw_kernel::delegation::GrantAt::Expired: Expired { at: Timestamp }
+sw_kernel::delegation::GrantAt::Granted: Granted
+sw_kernel::delegation::GrantAt::Revoked: Revoked { how: Revocation }
+sw_kernel::delegation::RUN_CAPACITY: const RUN_CAPACITY: u32 = 30
+sw_kernel::delegation::RUN_REFILL: const RUN_REFILL: Rate = Rate { tokens_per_hour: 300.0 }
+sw_kernel::delegation::Read.acting: Acting
+sw_kernel::delegation::Read.arguments_digest: Digest<Payload>
+sw_kernel::delegation::Read.bytes: u64
+sw_kernel::delegation::Read.cursor: crate::cursor::Cursor
+sw_kernel::delegation::Read.delegation: Delegation
+sw_kernel::delegation::Read.run: Principal
+sw_kernel::delegation::Read.view: String
+sw_kernel::delegation::Read: struct Read {}  #[derive(Clone, Debug, PartialEq)]
+sw_kernel::delegation::Revocation: enum Revocation  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+sw_kernel::delegation::Revocation: impl fmt::Display for Revocation
+sw_kernel::delegation::Revocation::Cancelled: Cancelled
+sw_kernel::delegation::Revocation::Ended: Ended
+sw_kernel::delegation::RunHost: trait RunHost: Send + Sync + fmt::Debug + 'static
+sw_kernel::delegation::RunHost: trait item fn handler(&self, run: &Principal, manifest: &RunManifest) -> Arc<dyn Execute>
+sw_kernel::delegation::RunManifest.capability: CapabilityName
+sw_kernel::delegation::RunManifest.input: Option<Value>
+sw_kernel::delegation::RunManifest.resources: Vec<String>
+sw_kernel::delegation::RunManifest.summary: String
+sw_kernel::delegation::RunManifest: struct RunManifest {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::delegation::namespace: fn namespace(run: &Principal) -> Option<String>
+sw_kernel::describe: mod
+sw_kernel::describe::CALLABLE: pub use sw_kernel_types::describe::CALLABLE
+sw_kernel::describe::CliHint: pub use sw_kernel_types::describe::CliHint
+sw_kernel::describe::Describe: pub use sw_kernel_types::describe::Describe
+sw_kernel::describe::NEVER_DIRECTLY: pub use sw_kernel_types::describe::NEVER_DIRECTLY
+sw_kernel::describe::NOTE: const NOTE: &str = "kernel.operation.note.v1"
+sw_kernel::describe::Origin: pub use sw_kernel_types::describe::Origin
+sw_kernel::describe::Prerequisite: pub use sw_kernel_types::describe::Prerequisite
+sw_kernel::describe::Query.callable: bool
+sw_kernel::describe::Query.capability: Option<String>
+sw_kernel::describe::Query.domain: Option<String>
+sw_kernel::describe::Query.target: Option<String>
+sw_kernel::describe::Query.terms: Vec<String>
+sw_kernel::describe::Query: struct Query {}  #[derive(Clone, Debug, Default, PartialEq)]
+sw_kernel::describe::VIEW: const VIEW: &str = "registry"
+sw_kernel::describe::arguments: pub use sw_kernel_types::describe::arguments
+sw_kernel::describe::kernel_schema_by_digest: fn kernel_schema_by_digest(digest: &str) -> Option<Value>
+sw_kernel::describe::operation_intent_digest: fn operation_intent_digest(capability: &str) -> Option<Digest<Schema>>
+sw_kernel::describe::operation_intents: fn operation_intents() -> Result<Vec<(&'static str, SchemaDoc, Describe)>, Refusal>
+sw_kernel::evidence: pub use sw_kernel_types::evidence
+sw_kernel::export: mod
+sw_kernel::export::Evidence.bytes: u64
+sw_kernel::export::Evidence.content: Digest<Payload>
+sw_kernel::export::Evidence.operation: OperationId
+sw_kernel::export::Evidence.reference: EvidenceId
+sw_kernel::export::Evidence.selector: String
+sw_kernel::export::Evidence: struct Evidence {}  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel::export::FORMAT_ATIF: const FORMAT_ATIF: &str = "atif"
+sw_kernel::export::FORMAT_OTLP_JSON: const FORMAT_OTLP_JSON: &str = "otlp-json"
+sw_kernel::export::Tree.daemon: DaemonId
+sw_kernel::export::Tree.entries: Vec<Entry>
+sw_kernel::export::Tree.evidence: BTreeMap<OperationId, Vec<Evidence>>
+sw_kernel::export::Tree.operations: Vec<Operation>
+sw_kernel::export::Tree: impl Tree :: fn operation(&self, id: OperationId) -> Option<&Operation>
+sw_kernel::export::Tree: impl Tree :: fn root(&self) -> Option<&Operation>
+sw_kernel::export::Tree: struct Tree {}  #[derive(Clone, Debug, PartialEq)]
+sw_kernel::fault_signature: pub use sw_kernel_types::fault_signature
+sw_kernel::faults: mod  #[cfg(feature = "faults")]
+sw_kernel::faults::Addition: pub use sw_store::Addition
+sw_kernel::faults::Boundary.after: EntryKind  #[cfg(feature = "faults")]
+sw_kernel::faults::Boundary.capability: CapabilityName  #[cfg(feature = "faults")]
+sw_kernel::faults::Boundary.daemon: DaemonId  #[cfg(feature = "faults")]
+sw_kernel::faults::Boundary.intent: Option<&'static str>  #[cfg(feature = "faults")]
+sw_kernel::faults::Boundary.key: IntentKey  #[cfg(feature = "faults")]
+sw_kernel::faults::Boundary.operation: OperationId  #[cfg(feature = "faults")]
+sw_kernel::faults::Boundary.seq: Seq  #[cfg(feature = "faults")]
+sw_kernel::faults::Boundary.transaction: Seq  #[cfg(feature = "faults")]
+sw_kernel::faults::Boundary: struct Boundary {}  #[cfg(feature = "faults")] #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel::faults::FaultAction: enum FaultAction  #[cfg(feature = "faults")] #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+sw_kernel::faults::FaultAction::Continue: Continue  #[cfg(feature = "faults")]
+sw_kernel::faults::FaultAction::Kill: Kill  #[cfg(feature = "faults")]
+sw_kernel::faults::FaultHook: trait FaultHook: Send  #[cfg(feature = "faults")]
+sw_kernel::faults::FaultHook: trait item fn at(&mut self, boundary: &Boundary) -> FaultAction  #[cfg(feature = "faults")]
+sw_kernel::faults::FaultHook: trait item fn full(&self) -> bool (provided)  #[cfg(feature = "faults")]
+sw_kernel::faults::Faults.history: Option<sw_store::History>  #[cfg(feature = "faults")]
+sw_kernel::faults::Faults.hook: Option<Box<dyn FaultHook>>  #[cfg(feature = "faults")]
+sw_kernel::faults::Faults.on_breach: OnBreach  #[cfg(feature = "faults")]
+sw_kernel::faults::Faults.planted: Planted  #[cfg(feature = "faults")]
+sw_kernel::faults::Faults: impl std::fmt::Debug for Faults  #[cfg(feature = "faults")]
+sw_kernel::faults::Faults: struct Faults {}  #[cfg(feature = "faults")] #[derive(Default)]
+sw_kernel::faults::History: pub use sw_store::History
+sw_kernel::faults::OnBreach: enum OnBreach  #[cfg(feature = "faults")] #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+sw_kernel::faults::OnBreach::Panic: Panic  #[cfg(feature = "faults")]
+sw_kernel::faults::OnBreach::Report: Report  #[cfg(feature = "faults")]
+sw_kernel::faults::Planted.lost_worker_unfenced: bool  #[cfg(feature = "faults")]
+sw_kernel::faults::Planted.release_owner_on_unknown: bool  #[cfg(feature = "faults")]
+sw_kernel::faults::Planted.rerun_without_lookup: bool  #[cfg(feature = "faults")]
+sw_kernel::faults::Planted.restart_on_pending: bool  #[cfg(feature = "faults")]
+sw_kernel::faults::Planted.retry_after_pending: bool  #[cfg(feature = "faults")]
+sw_kernel::faults::Planted.second_owner: bool  #[cfg(feature = "faults")]
+sw_kernel::faults::Planted: struct Planted {}  #[cfg(feature = "faults")] #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+sw_kernel::faults::Retired: pub use sw_store::Retired
+sw_kernel::faults::attempt: pub use sw_kernel_types::faults::attempt
+sw_kernel::faults::forget_wait: fn forget_wait(kernel: &mut crate::Kernel, operation: OperationId) -> Result<(), crate::error::KernelError>  #[cfg(feature = "faults")]
+sw_kernel::faults::forget_wait_row: fn forget_wait_row(kernel: &mut crate::Kernel, operation: OperationId, subject: &crate::WaitSubject)  #[cfg(feature = "faults")]
+sw_kernel::faults::reload_leases: fn reload_leases(kernel: &mut crate::Kernel, connection: &rusqlite::Connection) -> Result<(), crate::error::KernelError>  #[cfg(feature = "faults")]
+sw_kernel::faults::write_entry: fn write_entry(path: &std::path::Path, operation: OperationId, epoch: u64, kind: &str, body: &serde_json::Map<String, serde_json::Value>, at: jiff::Timestamp) -> Result<crate::cursor::Seq, crate::error::KernelError>  #[cfg(feature = "faults")]
+sw_kernel::fold: fn fold(entries: &[Entry]) -> Result<Operation, Unreadable>
+sw_kernel::fuzz: pub use sw_kernel_types::fuzz  #[cfg(any(test, feature = "fuzz"))]
+sw_kernel::inspect: mod
+sw_kernel::inspect::InstallCheck: enum InstallCheck  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel::inspect::InstallCheck: impl InstallCheck :: fn opening(&self) -> &'static str
+sw_kernel::inspect::InstallCheck::Converted: Converted(StoreCheck)
+sw_kernel::inspect::InstallCheck::Created: Created
+sw_kernel::inspect::InstallCheck::Existing: Existing(StoreCheck)
+sw_kernel::inspect::InstallCheck::Kept: Kept(StoreCheck)
+sw_kernel::inspect::InstallCheck::Replaced: Replaced
+sw_kernel::inspect::StoreCheck.entries: usize
+sw_kernel::inspect::StoreCheck.live: usize
+sw_kernel::inspect::StoreCheck: struct StoreCheck {}  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel::inspect::UnreadableEntry.detail: String
+sw_kernel::inspect::UnreadableEntry.kind: String
+sw_kernel::inspect::UnreadableEntry.operation: Option<OperationId>
+sw_kernel::inspect::UnreadableEntry.seq: Seq
+sw_kernel::inspect::UnreadableEntry: struct UnreadableEntry {}  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel::inspect::check_install: fn check_install(path: &Path, registry: &Registry) -> Result<InstallCheck, KernelError>
+sw_kernel::inspect::check_store: fn check_store(path: &Path, registry: &Registry) -> Result<StoreCheck, KernelError>
+sw_kernel::inspect::log: fn log(path: &Path) -> Result<Vec<crate::log::Logged>, KernelError>
+sw_kernel::inspect::unreadable_entries: fn unreadable_entries(path: &Path) -> Result<Vec<UnreadableEntry>, KernelError>
+sw_kernel::invariant: mod
+sw_kernel::invariant::ALL: const ALL: &'static[Invariant], made by invariants!
+sw_kernel::invariant::Breach.detail: String
+sw_kernel::invariant::Breach.invariant: Invariant
+sw_kernel::invariant::Breach: impl fmt::Display for Breach
+sw_kernel::invariant::Breach: struct Breach {}  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel::invariant::Invariant: enum Invariant, made by invariants!
+sw_kernel::invariant::Read: impl<'a> Read<'a> :: fn at_rest(kernel: &'a Kernel, now: Timestamp, views: Vec<String>) -> Result<Self, Breach>
+sw_kernel::invariant::Read: impl<'a> Read<'a> :: fn folded(&self, id: OperationId) -> Option<&Result<Operation, Unreadable>>
+sw_kernel::invariant::Read: impl<'a> Read<'a> :: fn holds(&self, id: OperationId) -> bool
+sw_kernel::invariant::Read: impl<'a> Read<'a> :: fn journal(&self, id: OperationId) -> &[Entry]
+sw_kernel::invariant::Read: impl<'a> Read<'a> :: fn operations(&self) -> &[OperationId]
+sw_kernel::invariant::Read: struct Read<'a> {..}  #[derive(Debug)]
+sw_kernel::invariant::STEPS: const STEPS: &'static[Invariant], made by invariants!
+sw_kernel::invariant::Scope: enum Scope  #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+sw_kernel::invariant::Scope::Commit: Commit
+sw_kernel::invariant::Scope::Rest: Rest
+sw_kernel::invariant::Scope::Step: Step
+sw_kernel::invariant::Scope::World: World
+sw_kernel::invariant::check_all: fn check_all(read: &Read<'_>) -> Vec<Breach>
+sw_kernel::invariant::check_step: fn check_step(before: &Operation, entry: &Entry, after: &Operation) -> Vec<Breach>
+sw_kernel::invariant::name: fn name(self)->&'static str, made by invariants!
+sw_kernel::invariant::scope: fn scope(self)->Scope, made by invariants!
+sw_kernel::ledger: mod
+sw_kernel::ledger::Checkpoint: enum Checkpoint  #[derive(Clone, Debug, PartialEq, Serialize)]
+sw_kernel::ledger::Checkpoint::None: None
+sw_kernel::ledger::Checkpoint::Sealed: Sealed { operation: OperationId, at: Timestamp, age_seconds: i64, location: Option<String> }
+sw_kernel::ledger::Standing: enum Standing  #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+sw_kernel::ledger::Standing::Confirmed: Confirmed
+sw_kernel::ledger::Standing::InFlight: InFlight
+sw_kernel::ledger::Standing::Releasing: Releasing
+sw_kernel::ledger::Standing::Unaccounted: Unaccounted
+sw_kernel::ledger::Standing::Unknown: Unknown
+sw_kernel::ledger::VIEW: pub use sw_kernel_types::ledger::VIEW
+sw_kernel::mark_restore: fn mark_restore(path: &Path, from: DaemonId) -> Result<(), KernelError>
+sw_kernel::next: pub use sw_kernel_types::next
+sw_kernel::notify: mod
+sw_kernel::notify::Clause: pub use sw_kernel_types::notify::Clause
+sw_kernel::notify::EndedBy: enum EndedBy  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+sw_kernel::notify::EndedBy: impl EndedBy :: fn as_str(self) -> &'static str
+sw_kernel::notify::EndedBy::Cancel: Cancel
+sw_kernel::notify::EndedBy::Rejection: Rejection
+sw_kernel::notify::EndedBy::Run: Run
+sw_kernel::notify::MAX_NOTIFICATION_ROWS: pub use sw_kernel::MAX_NOTIFICATION_ROWS
+sw_kernel::notify::Message: pub use sw_kernel_types::notify::Message
+sw_kernel::notify::NotificationRule: pub use sw_kernel_types::notify::NotificationRule
+sw_kernel::notify::OPERATIONS_SOURCE: const OPERATIONS_SOURCE: &str = "operations"
+sw_kernel::notify::Predicate: pub use sw_kernel_types::notify::Predicate
+sw_kernel::notify::Refetch: pub use sw_kernel_types::notify::Refetch
+sw_kernel::notify::RuleError: pub use sw_kernel_types::notify::RuleError
+sw_kernel::notify::RuleSource: pub use sw_kernel_types::notify::RuleSource
+sw_kernel::notify::Side: pub use sw_kernel_types::notify::Side
+sw_kernel::notify::VIEW: pub use sw_kernel_types::notify::VIEW
+sw_kernel::notify::text: pub use sw_kernel_types::notify::text
+sw_kernel::own: mod
+sw_kernel::own::HEARTBEAT: pub use sw_kernel::HEARTBEAT
+sw_kernel::own::HEARTBEAT_INPUT: pub use sw_kernel::HEARTBEAT_INPUT
+sw_kernel::own::Health: pub use sw_kernel::Health
+sw_kernel::own::OwnSchedules: pub use sw_kernel::OwnSchedules
+sw_kernel::owner: mod
+sw_kernel::owner::OWN: pub use sw_kernel::OWN
+sw_kernel::owner::OWN_INPUT: pub use sw_kernel::OWN_INPUT
+sw_kernel::owner::RESOLVE: pub use sw_kernel::RESOLVE
+sw_kernel::owner::Resolution: pub use sw_kernel::Resolution
+sw_kernel::packet: pub use sw_kernel_types::packet
+sw_kernel::plan: fn plan(record: &Operation, entries: &[Entry]) -> Option<Plan>
+sw_kernel::policy: pub use sw_policy
+sw_kernel::proxy: mod
+sw_kernel::proxy::Admission.credential: Credential
+sw_kernel::proxy::Admission.login: Option<String>
+sw_kernel::proxy::Admission: impl Admission :: fn check_scope(&self, intent: &Intent) -> Result<(), Refusal>
+sw_kernel::proxy::Admission: impl Admission :: fn delegation(&self, granted_by: DecisionId) -> Delegation
+sw_kernel::proxy::Admission: struct Admission {}  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel::proxy::Carried.arguments: Value
+sw_kernel::proxy::Carried.capability: CapabilityName
+sw_kernel::proxy::Carried: struct Carried {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::proxy::Credential.audience: DaemonId
+sw_kernel::proxy::Credential.epoch: u64
+sw_kernel::proxy::Credential.expires: Timestamp
+sw_kernel::proxy::Credential.granted_by: DecisionId
+sw_kernel::proxy::Credential.issuer: DaemonId
+sw_kernel::proxy::Credential.person: Option<Person>
+sw_kernel::proxy::Credential.principal: Principal
+sw_kernel::proxy::Credential.proxy: OperationId
+sw_kernel::proxy::Credential.run: Option<Run>
+sw_kernel::proxy::Credential.scope: ProxyScope
+sw_kernel::proxy::Credential: struct Credential {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::proxy::ENROLL: const ENROLL: &str = "kernel.daemon.enroll.v1"
+sw_kernel::proxy::Issued.audience: DaemonId
+sw_kernel::proxy::Issued.child: Option<Carried>
+sw_kernel::proxy::Issued.expires: Option<Timestamp>
+sw_kernel::proxy::Issued.login: Option<String>
+sw_kernel::proxy::Issued.principal: Principal
+sw_kernel::proxy::Issued.run: Option<Run>
+sw_kernel::proxy::Issued.scope: ProxyScope
+sw_kernel::proxy::Issued: struct Issued {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::proxy::LIFETIME: const LIFETIME: SignedDuration = SignedDuration::from_mins(5)
+sw_kernel::proxy::PROXY: const PROXY: &str = "kernel.delegation.proxy.v1"
+sw_kernel::proxy::PROXY_CEILING: pub use sw_kernel_types::principal::PROXY_CEILING
+sw_kernel::proxy::Person.local: Principal
+sw_kernel::proxy::Person.login: Option<String>
+sw_kernel::proxy::Person: struct Person {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::proxy::ProxiedRef.authority: DaemonId
+sw_kernel::proxy::ProxiedRef.capability: CapabilityName
+sw_kernel::proxy::ProxiedRef.key: IntentKey
+sw_kernel::proxy::ProxiedRef.operation: OperationId
+sw_kernel::proxy::ProxiedRef.state: String
+sw_kernel::proxy::ProxiedRef: struct ProxiedRef {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::proxy::ProxyArguments: enum ProxyArguments  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::proxy::ProxyArguments: impl ProxyArguments :: fn at(&self, now: Timestamp) -> ProxyAt
+sw_kernel::proxy::ProxyArguments: impl ProxyArguments :: fn parse(arguments: &Value) -> Result<ProxyArguments, String>
+sw_kernel::proxy::ProxyArguments::Admitted: Admitted(Credential)
+sw_kernel::proxy::ProxyArguments::Issued: Issued(Issued)
+sw_kernel::proxy::ProxyAt: enum ProxyAt  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel::proxy::ProxyAt::Carries: Carries(Box<Carried>)
+sw_kernel::proxy::ProxyAt::Expired: Expired { at: Timestamp }
+sw_kernel::proxy::ProxyAt::Holds: Holds { until: Timestamp }
+sw_kernel::proxy::QUARANTINE: const QUARANTINE: &str = "kernel.daemon.quarantine.v1"
+sw_kernel::proxy::REVOKE: const REVOKE: &str = "kernel.daemon.revoke.v1"
+sw_kernel::proxy::Run.ceiling: String
+sw_kernel::proxy::Run.expires: Timestamp
+sw_kernel::proxy::Run.for_person: Principal
+sw_kernel::proxy::Run.grant: Option<OperationId>
+sw_kernel::proxy::Run.granted_by: DecisionId
+sw_kernel::proxy::Run: struct Run {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::proxy::TRANSFER: pub use sw_kernel_types::principal::TRANSFER
+sw_kernel::proxy::admit: fn admit(credential: Credential, me: DaemonId, presenter: DaemonId, recorded: Option<&str>, now: Timestamp) -> Result<Admission, Refusal>
+sw_kernel::proxy::carried: fn carried(principal: &Principal, run: Option<&Run>) -> bool
+sw_kernel::proxy::intent_scope: fn intent_scope(intent: &Intent) -> Result<ProxyScope, Refusal>
+sw_kernel::ready_subject: fn ready_subject(capability: &CapabilityName) -> Result<WaitSubject, crate::state::ParseSubjectError>
+sw_kernel::reason: pub use sw_kernel_types::reason
+sw_kernel::redact_sensitive: pub use sw_kernel_types::redact_sensitive
+sw_kernel::remote_decision_row: fn remote_row(record: &Operation, registry: &crate::registry::Registry, authority: &str) -> Option<Value>
+sw_kernel::replica: mod
+sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn apply(&mut self, registry: &Registry, entry: Entry, artifact: &dyn Fn(EvidenceId) -> Option<Value>) -> Result<(), Unreadable>
+sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn emptied(&self) -> Self
+sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn hold(&mut self, entry: Entry)
+sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn journal(&self, operation: OperationId) -> &[Entry]
+sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn journals(&self) -> impl Iterator<Item = (&OperationId, &[Entry])>
+sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn new(decls: impl IntoIterator<Item = ViewDecl>) -> Self
+sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn restore(&mut self, state: ViewState) -> Restored
+sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn states(&self) -> Vec<ViewState>
+sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn tombstone(&mut self, operation: OperationId, deleted: impl Fn(Seq) -> bool)
+sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn unfolded(&self) -> impl Iterator<Item = &str>
+sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn view(&self, name: &str) -> Option<(&FoldSpec, &KeyedLatest<String, Value>)>
+sw_kernel::replica::ReplicaFold: struct ReplicaFold {..}  #[derive(Clone, Debug)]
+sw_kernel::replica::Restored: enum Restored  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+sw_kernel::replica::Restored::Restored: Restored
+sw_kernel::replica::Restored::Unfolded: Unfolded
+sw_kernel::replica::Restored::Unknown: Unknown
+sw_kernel::replica::Snapshot.cursor: Cursor
+sw_kernel::replica::Snapshot.generations: BTreeMap<String, u64>
+sw_kernel::replica::Snapshot.journals: Vec<Entry>
+sw_kernel::replica::Snapshot.views: Vec<ViewState>
+sw_kernel::replica::Snapshot: struct Snapshot {}  #[derive(Clone, Debug, PartialEq)]
+sw_kernel::replica::ViewState.fold: String
+sw_kernel::replica::ViewState.state: KeyedLatest<String, Value>
+sw_kernel::replica::ViewState.view: String
+sw_kernel::replica::ViewState: struct ViewState {}  #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+sw_kernel::restore: mod
+sw_kernel::restore::Authority: enum Authority  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+sw_kernel::restore::Authority::Exclusive: Exclusive
+sw_kernel::restore::Authority::Transferring: Transferring { from: DaemonId, transfer: OperationId }
+sw_kernel::restore::ESTABLISH: const ESTABLISH: &str = "kernel.daemon.establish.v1"
+sw_kernel::restore::RESTORE: const RESTORE: &str = "kernel.daemon.restore.v1"
+sw_kernel::restore::RESTORE_INPUT: const RESTORE_INPUT: &str = r#"{"type":"object","required":["from","epoch"],"additionalProperties":false,"properties":{"from":{"type":"string"},"epoch":{"type":"integer"}}}"#
+sw_kernel::resume: mod
+sw_kernel::resume::NoteRow.at: Timestamp
+sw_kernel::resume::NoteRow.authoritative: bool
+sw_kernel::resume::NoteRow.by: Principal
+sw_kernel::resume::NoteRow.revision: u32
+sw_kernel::resume::NoteRow.text: String
+sw_kernel::resume::NoteRow: struct NoteRow {}  #[derive(Clone, Debug, PartialEq, Serialize)]
+sw_kernel::resume::Objective.arguments: Value
+sw_kernel::resume::Objective.capability: String
+sw_kernel::resume::Objective.intent_key: String
+sw_kernel::resume::Objective.revision: u32
+sw_kernel::resume::Objective.text: String
+sw_kernel::resume::Objective: struct Objective {}  #[derive(Clone, Debug, PartialEq, Serialize)]
+sw_kernel::resume::Open.attempt: Option<String>
+sw_kernel::resume::Open.decision: Option<String>
+sw_kernel::resume::Open.kind: &'static str
+sw_kernel::resume::Open.operation: OperationId
+sw_kernel::resume::Open.summary: String
+sw_kernel::resume::Open: struct Open {}  #[derive(Clone, Debug, PartialEq, Serialize)]
+sw_kernel::resume::Resume.active: Vec<Step>
+sw_kernel::resume::Resume.completed: Vec<Step>
+sw_kernel::resume::Resume.evidence: Vec<EvidenceRef>
+sw_kernel::resume::Resume.loaded_capabilities: Vec<Value>
+sw_kernel::resume::Resume.notes: Vec<NoteRow>
+sw_kernel::resume::Resume.objective: Objective
+sw_kernel::resume::Resume.open: Vec<Open>
+sw_kernel::resume::Resume.operation: OperationId
+sw_kernel::resume::Resume.pinned: Generations
+sw_kernel::resume::Resume: struct Resume {}  #[derive(Clone, Debug, PartialEq, Serialize)]
+sw_kernel::resume::Step.authority: Option<Value>
+sw_kernel::resume::Step.capability: String
+sw_kernel::resume::Step.key: String
+sw_kernel::resume::Step.last_cursor: Option<Cursor>
+sw_kernel::resume::Step.operation: Option<OperationId>
+sw_kernel::resume::Step.result_ref: Option<String>
+sw_kernel::resume::Step.state: String
+sw_kernel::resume::Step: struct Step {}  #[derive(Clone, Debug, PartialEq, Serialize)]
+sw_kernel::resume::VIEW: const VIEW: &str = "resume"
+sw_kernel::revision: pub use sw_kernel_types::revision
+sw_kernel::schedule: mod
+sw_kernel::schedule::AdaptiveDelay: pub use sw_kernel_types::schedule::AdaptiveDelay
+sw_kernel::schedule::FAILING_SCHEDULE_THRESHOLD: pub use sw_kernel::FAILING_SCHEDULE_THRESHOLD
+sw_kernel::schedule::FailingSchedule: pub use sw_kernel::FailingSchedule
+sw_kernel::schedule::Holds: pub use sw_kernel_types::schedule::Holds
+sw_kernel::schedule::MAX_ADAPTIVE_INTERVAL_SECS: pub use sw_kernel_types::schedule::MAX_ADAPTIVE_INTERVAL_SECS
+sw_kernel::schedule::MIN_ADAPTIVE_INTERVAL_SECS: pub use sw_kernel_types::schedule::MIN_ADAPTIVE_INTERVAL_SECS
+sw_kernel::schedule::NEXT_INTERVAL_SECS_KEY: pub use sw_kernel_types::schedule::NEXT_INTERVAL_SECS_KEY
+sw_kernel::schedule::NEXT_JITTER_SECS_KEY: pub use sw_kernel_types::schedule::NEXT_JITTER_SECS_KEY
+sw_kernel::schedule::ReadCause: pub use sw_kernel_types::schedule::ReadCause
+sw_kernel::schedule::Recurrence: pub use sw_kernel_types::schedule::Recurrence
+sw_kernel::schedule::Schedule: pub use sw_kernel_types::schedule::Schedule
+sw_kernel::schedule::ScheduleError: pub use sw_kernel_types::schedule::ScheduleError
+sw_kernel::schedule::ScheduleState: pub use sw_kernel::ScheduleState
+sw_kernel::schedule::SourceBudget: pub use sw_kernel_types::schedule::SourceBudget
+sw_kernel::schedule::SourceOf: pub use sw_kernel_types::schedule::SourceOf
+sw_kernel::schedule::SourceRefused: pub use sw_kernel_types::schedule::SourceRefused
+sw_kernel::schedule::UNCHANGED_KEY: pub use sw_kernel_types::schedule::UNCHANGED_KEY
+sw_kernel::schedule::WhileFailing: pub use sw_kernel_types::schedule::WhileFailing
+sw_kernel::schedule::is_unchanged: pub use sw_kernel_types::schedule::is_unchanged
+sw_kernel::schema: pub use sw_kernel_types::schema
+sw_kernel::third_party: pub use sw_kernel_types::third_party
+sw_kernel::workspace: mod
+sw_kernel::workspace::CommittedStep: pub use sw_kernel_types::workspace::CommittedStep
+sw_kernel::workspace::HINTS: pub use sw_kernel_types::workspace::HINTS
+sw_kernel::workspace::MACHINES_VIEW: const MACHINES_VIEW: &str = "machines"
+sw_kernel::workspace::MAX_HANDED: pub use sw_kernel_types::workspace::MAX_HANDED
+sw_kernel::workspace::MAX_TOUCHED: pub use sw_kernel_types::workspace::MAX_TOUCHED
+sw_kernel::workspace::SW_WORKSPACE_GENERATION: pub use sw_kernel_types::workspace::SW_WORKSPACE_GENERATION
+sw_kernel::workspace::SW_WORKSPACE_NOT_WRITER: pub use sw_kernel_types::workspace::SW_WORKSPACE_NOT_WRITER
+sw_kernel::workspace::SnapshotRef: pub use sw_kernel_types::workspace::SnapshotRef
+sw_kernel::workspace::StepRecord: pub use sw_kernel_types::workspace::StepRecord
+sw_kernel::workspace::WorkspaceStep: pub use sw_kernel_types::workspace::WorkspaceStep

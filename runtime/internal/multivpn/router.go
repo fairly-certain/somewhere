@@ -1,0 +1,555 @@
+package multivpn
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type managedVPN struct {
+	profile      ProfileConfig
+	prefixes     []netip.Prefix
+	domains      []string
+	tunnel       Tunnel
+	state        TunnelState
+	problem      string
+	updatedAt    time.Time
+	httpListener net.Listener
+	socksList    net.Listener
+	stopServers  context.CancelFunc
+}
+
+// Manager coordinates multiple simultaneous VPN tunnels, selects the right VPN
+// per target domain or CIDR, supports switching the default VPN or toggling any
+// VPN on/off independently, and serves HTTP CONNECT and SOCKS5 proxies.
+type Manager struct {
+	mu        sync.RWMutex
+	vpns      map[string]*managedVPN
+	defaultID string
+	factories map[DriverKind]DriverFactory
+}
+
+// NewManager creates a Manager pre-wired with the built-in WireGuard, Tailscale,
+// OpenConnect, and OpenVPN drivers.
+func NewManager() *Manager {
+	return &Manager{
+		vpns: make(map[string]*managedVPN),
+		factories: map[DriverKind]DriverFactory{
+			DriverWireGuard:     StartWireGuard,
+			DriverTailscale:     StartTailscale,
+			DriverOpenConnect:   StartOpenConnect,
+			DriverOpenVPN:       StartOpenVPN,
+			DriverHostInterface: StartHostInterface,
+		},
+	}
+}
+
+// RegisterDriver overrides or adds a custom tunnel driver factory (also used in tests).
+func (m *Manager) RegisterDriver(kind DriverKind, factory DriverFactory) {
+	m.mu.Lock()
+	m.factories[kind] = factory
+	m.mu.Unlock()
+}
+
+// Add registers a VPN profile (initially disconnected until Up is called).
+func (m *Manager) Add(profile ProfileConfig) error {
+	if err := profile.Validate(); err != nil {
+		return err
+	}
+	prefixes := make([]netip.Prefix, 0, len(profile.Routes))
+	for _, r := range profile.Routes {
+		p, err := netip.ParsePrefix(strings.TrimSpace(r))
+		if err != nil {
+			return err
+		}
+		prefixes = append(prefixes, p.Masked())
+	}
+	domains := make([]string, 0, len(profile.Domains))
+	for _, d := range profile.Domains {
+		cleaned := strings.ToLower(strings.Trim(strings.TrimSpace(d), "."))
+		if cleaned != "" {
+			domains = append(domains, cleaned)
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.vpns[profile.ID]; exists {
+		return fmt.Errorf("vpn %q is already registered", profile.ID)
+	}
+	if raw := strings.TrimSpace(profile.SyntheticPrefix); raw != "" {
+		newPref := netip.MustParsePrefix(raw).Masked()
+		for otherID, existing := range m.vpns {
+			if otherRaw := strings.TrimSpace(existing.profile.SyntheticPrefix); otherRaw != "" {
+				if existingPref, err := netip.ParsePrefix(otherRaw); err == nil && existingPref.Masked().Overlaps(newPref) {
+					return fmt.Errorf("vpn %q synthetic_prefix %s overlaps vpn %q (%s)", profile.ID, newPref, otherID, existingPref.Masked())
+				}
+			}
+		}
+	}
+	m.vpns[profile.ID] = &managedVPN{
+		profile:   profile,
+		prefixes:  prefixes,
+		domains:   domains,
+		state:     StateDisconnected,
+		updatedAt: time.Now().UTC(),
+	}
+	if m.defaultID == "" {
+		m.defaultID = profile.ID
+	}
+	return nil
+}
+
+// Up starts one VPN profile independently without disturbing any other active VPN.
+func (m *Manager) Up(ctx context.Context, id string) (TunnelStatus, error) {
+	m.mu.Lock()
+	entry, ok := m.vpns[id]
+	if !ok {
+		m.mu.Unlock()
+		return TunnelStatus{}, fmt.Errorf("%w: %s", ErrUnknownVPN, id)
+	}
+	if entry.tunnel != nil && entry.state == StateConnected {
+		st := m.snapshotLocked(entry)
+		m.mu.Unlock()
+		return st, nil
+	}
+	factory, ok := m.factories[entry.profile.Driver]
+	if !ok {
+		m.mu.Unlock()
+		return TunnelStatus{}, fmt.Errorf("vpn %q: no driver registered for %q", id, entry.profile.Driver)
+	}
+	profile := entry.profile
+	entry.state = StateConnecting
+	entry.problem = ""
+	entry.updatedAt = time.Now().UTC()
+	m.mu.Unlock()
+
+	tunnel, err := factory(ctx, profile)
+	if err != nil {
+		m.mu.Lock()
+		if cur, exists := m.vpns[id]; exists {
+			cur.state = StateFailed
+			cur.problem = err.Error()
+			cur.updatedAt = time.Now().UTC()
+		}
+		m.mu.Unlock()
+		return TunnelStatus{}, err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok = m.vpns[id]
+	if !ok {
+		_ = tunnel.Close()
+		return TunnelStatus{}, fmt.Errorf("%w: %s", ErrUnknownVPN, id)
+	}
+	if entry.tunnel != nil {
+		_ = entry.tunnel.Close()
+	}
+	entry.tunnel = tunnel
+	entry.state = tunnel.Status().State
+	entry.problem = tunnel.Status().Problem
+	entry.updatedAt = time.Now().UTC()
+	return m.snapshotLocked(entry), nil
+}
+
+// AttachTunnel mounts an already-constructed Tunnel for id (used by tests and embedded callers).
+func (m *Manager) AttachTunnel(id string, tunnel Tunnel) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok := m.vpns[id]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrUnknownVPN, id)
+	}
+	if entry.tunnel != nil {
+		_ = entry.tunnel.Close()
+	}
+	entry.tunnel = tunnel
+	entry.state = tunnel.Status().State
+	entry.problem = tunnel.Status().Problem
+	entry.updatedAt = time.Now().UTC()
+	return nil
+}
+
+// Down stops one VPN profile without affecting any other active VPN.
+func (m *Manager) Down(id string) error {
+	m.mu.Lock()
+	entry, ok := m.vpns[id]
+	if !ok {
+		m.mu.Unlock()
+		return fmt.Errorf("%w: %s", ErrUnknownVPN, id)
+	}
+	tunnel := entry.tunnel
+	stop := entry.stopServers
+	entry.tunnel = nil
+	entry.stopServers = nil
+	entry.httpListener = nil
+	entry.socksList = nil
+	entry.state = StateOff
+	entry.problem = ""
+	entry.updatedAt = time.Now().UTC()
+	m.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	if tunnel != nil {
+		return tunnel.Close()
+	}
+	return nil
+}
+
+// SwitchDefault changes the fallback VPN used when no specific domain or CIDR matches.
+func (m *Manager) SwitchDefault(id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.vpns[id]; !ok {
+		return fmt.Errorf("%w: %s", ErrUnknownVPN, id)
+	}
+	m.defaultID = id
+	return nil
+}
+
+// DefaultID returns the current default VPN profile ID.
+func (m *Manager) DefaultID() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.defaultID
+}
+
+// List returns status snapshots for all configured VPN profiles sorted by ID.
+func (m *Manager) List() []TunnelStatus {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	ids := make([]string, 0, len(m.vpns))
+	for id := range m.vpns {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]TunnelStatus, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, m.snapshotLocked(m.vpns[id]))
+	}
+	return out
+}
+
+// Status returns the status snapshot of one VPN profile.
+func (m *Manager) Status(id string) (TunnelStatus, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	entry, ok := m.vpns[id]
+	if !ok {
+		return TunnelStatus{}, fmt.Errorf("%w: %s", ErrUnknownVPN, id)
+	}
+	return m.snapshotLocked(entry), nil
+}
+
+func (m *Manager) snapshotLocked(entry *managedVPN) TunnelStatus {
+	if entry.tunnel != nil {
+		st := entry.tunnel.Status()
+		st.Default = entry.profile.ID == m.defaultID
+		st.Domains = append([]string(nil), entry.profile.Domains...)
+		st.Routes = append([]string(nil), entry.profile.Routes...)
+		st.SyntheticPrefix = entry.profile.SyntheticPrefix
+		if entry.socksList != nil {
+			st.SocksAddr = entry.socksList.Addr().String()
+		}
+		if entry.httpListener != nil {
+			st.HTTPAddr = entry.httpListener.Addr().String()
+		}
+		return st
+	}
+	return TunnelStatus{
+		ID:              entry.profile.ID,
+		Driver:          entry.profile.Driver,
+		State:           entry.state,
+		Default:         entry.profile.ID == m.defaultID,
+		Domains:         append([]string(nil), entry.profile.Domains...),
+		Routes:          append([]string(nil), entry.profile.Routes...),
+		SyntheticPrefix: entry.profile.SyntheticPrefix,
+		Problem:         entry.problem,
+		UpdatedAt:       entry.updatedAt,
+	}
+}
+
+// Close shuts down every active VPN tunnel and proxy listener.
+func (m *Manager) Close() error {
+	m.mu.RLock()
+	ids := make([]string, 0, len(m.vpns))
+	for id := range m.vpns {
+		ids = append(ids, id)
+	}
+	m.mu.RUnlock()
+	var errs []error
+	for _, id := range ids {
+		if err := m.Down(id); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Route selects the best active VPN for host (either a domain name or IP literal).
+// Resolution order:
+//  1. Longest matching domain suffix across active VPNs (tie-break: higher Priority, then ID).
+//  2. Longest matching CIDR prefix for IP literals (tie-break: higher Priority, then ID).
+//  3. Current default VPN if active.
+func (m *Manager) Route(host string) (string, Tunnel, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	cleaned := strings.ToLower(strings.Trim(strings.TrimSpace(host), "."))
+	if ip, err := netip.ParseAddr(cleaned); err == nil {
+		var best *managedVPN
+		bestBits := -1
+		for _, entry := range m.vpns {
+			if entry.tunnel == nil || entry.state != StateConnected {
+				continue
+			}
+			for _, p := range entry.prefixes {
+				if p.Contains(ip) && (p.Bits() > bestBits || (p.Bits() == bestBits && better(entry, best))) {
+					bestBits = p.Bits()
+					best = entry
+				}
+			}
+		}
+		if best != nil {
+			return best.profile.ID, best.tunnel, nil
+		}
+	} else {
+		var best *managedVPN
+		bestLen := -1
+		for _, entry := range m.vpns {
+			if entry.tunnel == nil || entry.state != StateConnected {
+				continue
+			}
+			for _, suffix := range entry.domains {
+				if domainMatches(cleaned, suffix) && (len(suffix) > bestLen || (len(suffix) == bestLen && better(entry, best))) {
+					bestLen = len(suffix)
+					best = entry
+				}
+			}
+		}
+		if best != nil {
+			return best.profile.ID, best.tunnel, nil
+		}
+	}
+
+	if def, ok := m.vpns[m.defaultID]; ok && def.tunnel != nil && def.state == StateConnected {
+		return def.profile.ID, def.tunnel, nil
+	}
+	return "", nil, fmt.Errorf("%w for %q", ErrNoRoute, host)
+}
+
+func better(a, b *managedVPN) bool {
+	if b == nil {
+		return true
+	}
+	if a.profile.Priority != b.profile.Priority {
+		return a.profile.Priority > b.profile.Priority
+	}
+	return a.profile.ID < b.profile.ID
+}
+
+func domainMatches(host, suffix string) bool {
+	return host == suffix || strings.HasSuffix(host, "."+suffix)
+}
+
+// DialContext routes network/address through the matching active VPN tunnel.
+func (m *Manager) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	_, tunnel, err := m.Route(host)
+	if err != nil {
+		return nil, err
+	}
+	return tunnel.DialContext(ctx, network, address)
+}
+
+// DialVia dials network/address explicitly through one named VPN profile.
+func (m *Manager) DialVia(ctx context.Context, id, network, address string) (net.Conn, error) {
+	m.mu.RLock()
+	entry, ok := m.vpns[id]
+	var tunnel Tunnel
+	var state TunnelState
+	if ok {
+		tunnel = entry.tunnel
+		state = entry.state
+	}
+	m.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrUnknownVPN, id)
+	}
+	if tunnel == nil || state != StateConnected {
+		return nil, fmt.Errorf("vpn %q is not connected (%s)", id, state)
+	}
+	return tunnel.DialContext(ctx, network, address)
+}
+
+// ServeHTTPConnect serves an HTTP CONNECT proxy dispatching every tunnelled
+// connection through dial. Passing m.DialContext gives unified multi-VPN
+// domain/CIDR routing; passing a pinned DialVia pins a listener to one VPN.
+func ServeHTTPConnect(ctx context.Context, ln net.Listener, dial func(context.Context, string, string) (net.Conn, error)) error {
+	srv := &http.Server{
+		ReadHeaderTimeout: 10 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodConnect {
+				http.Error(w, "only HTTP CONNECT is supported", http.StatusMethodNotAllowed)
+				return
+			}
+			upstream, err := dial(r.Context(), "tcp", r.Host)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				_ = upstream.Close()
+				http.Error(w, "hijacking not supported", http.StatusInternalServerError)
+				return
+			}
+			clientConn, buf, err := hj.Hijack()
+			if err != nil {
+				_ = upstream.Close()
+				return
+			}
+			if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+				_ = clientConn.Close()
+				_ = upstream.Close()
+				return
+			}
+			pipeBidirectional(clientConn, buf, upstream)
+		}),
+	}
+	go func() {
+		<-ctx.Done()
+		_ = srv.Close()
+	}()
+	err := srv.Serve(ln)
+	if errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
+}
+
+// ServeSOCKS5 serves an RFC 1928 no-auth SOCKS5 proxy (IPv4, IPv6, and domain
+// name CONNECT) dispatching each connection through dial.
+func ServeSOCKS5(ctx context.Context, ln net.Listener, dial func(context.Context, string, string) (net.Conn, error)) error {
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return nil //nolint:nilerr // clean listener shutdown on context cancellation or close
+			}
+			return err
+		}
+		go handleSOCKS5Conn(ctx, conn, dial)
+	}
+}
+
+func handleSOCKS5Conn(ctx context.Context, client net.Conn, dial func(context.Context, string, string) (net.Conn, error)) {
+	defer func() { _ = client.Close() }()
+	br := bufio.NewReader(client)
+	var verN [2]byte
+	if _, err := io.ReadFull(br, verN[:]); err != nil || verN[0] != 0x05 {
+		return
+	}
+	methods := make([]byte, verN[1])
+	if _, err := io.ReadFull(br, methods); err != nil {
+		return
+	}
+	if _, err := client.Write([]byte{0x05, 0x00}); err != nil {
+		return
+	}
+	var hdr [4]byte
+	if _, err := io.ReadFull(br, hdr[:]); err != nil {
+		return
+	}
+	if hdr[0] != 0x05 || hdr[1] != 0x01 {
+		_, _ = client.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	var host string
+	switch hdr[3] {
+	case 0x01:
+		var ip [4]byte
+		if _, err := io.ReadFull(br, ip[:]); err != nil {
+			return
+		}
+		host = net.IP(ip[:]).String()
+	case 0x04:
+		var ip [16]byte
+		if _, err := io.ReadFull(br, ip[:]); err != nil {
+			return
+		}
+		host = net.IP(ip[:]).String()
+	case 0x03:
+		l, err := br.ReadByte()
+		if err != nil {
+			return
+		}
+		buf := make([]byte, l)
+		if _, err := io.ReadFull(br, buf); err != nil {
+			return
+		}
+		host = string(buf)
+	default:
+		_, _ = client.Write([]byte{0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	var portBuf [2]byte
+	if _, err := io.ReadFull(br, portBuf[:]); err != nil {
+		return
+	}
+	port := binary.BigEndian.Uint16(portBuf[:])
+	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
+	upstream, err := dial(ctx, "tcp", target)
+	if err != nil {
+		_, _ = client.Write([]byte{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	if _, err := client.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+		_ = upstream.Close()
+		return
+	}
+	pipeBidirectional(client, bufio.NewReadWriter(br, bufio.NewWriter(client)), upstream)
+}
+
+func pipeBidirectional(client net.Conn, clientBuf *bufio.ReadWriter, upstream net.Conn) {
+	defer func() {
+		_ = client.Close()
+		_ = upstream.Close()
+	}()
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(upstream, clientBuf.Reader)
+		if tc, ok := upstream.(interface{ CloseWrite() error }); ok {
+			_ = tc.CloseWrite()
+		}
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(client, upstream)
+		if tc, ok := client.(interface{ CloseWrite() error }); ok {
+			_ = tc.CloseWrite()
+		}
+		done <- struct{}{}
+	}()
+	<-done
+	<-done
+}

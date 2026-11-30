@@ -1,0 +1,19 @@
+{
+  "contract_version": 9,
+  "gateway_running": true,
+  "health": {
+    "ok": true,
+    "problems": [],
+    "services": {
+      "native-gateway": "active"
+    },
+    "tunnel": "up",
+    "vpn_dns": "ok"
+  },
+  "placement": "native",
+  "vpn": {
+    "contract_version": 9,
+    "desired_connected": true,
+    "state": "connected"
+  }
+}

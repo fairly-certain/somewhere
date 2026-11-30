@@ -1,0 +1,18 @@
+{
+  "contract_version": 9,
+  "error": {
+    "code": "intent-conflict",
+    "reason": "SW_INTENT_PAYLOAD_MISMATCH",
+    "message": "This request key was already used for a different request.",
+    "hint": "A retry must send the same arguments. To do something different, use a new key.",
+    "actions": [
+      { "kind": "view", "title": "Show the existing operation", "view": "operation", "arguments": { "operation": "op_01JBQ8M7A4C6E8G0J274N6Q8S0" } }
+    ],
+    "intent": {
+      "key": "mac-app-7f3e2c1a-start-int-9313",
+      "existing_operation": "op_01JBQ8M7A4C6E8G0J274N6Q8S0",
+      "existing_digest": "sha256:9c1e4d7a2b3f5e6d8c0a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6",
+      "received_digest": "sha256:77a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d"
+    }
+  }
+}

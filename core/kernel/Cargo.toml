@@ -1,0 +1,41 @@
+[package]
+name = "sw-kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The Forge kernel: the six nouns and the eight mechanisms as one synchronous state machine that owns the log writer."
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The fuzz targets as plain functions, for the cargo-fuzz crate in fuzz/. Their seeds replay
+# in this crate's tests without the feature.
+fuzz = ["sw-kernel-types/fuzz"]
+# The crash sweep's hook at every journal boundary, the kill it answers with and the bugs
+# planted to prove the sweep catches them, and the rest reads a class law's world comes to
+# rest by (Kernel::owed, Kernel::restless). Never enabled in forged's dependency graph.
+faults = ["sw-kernel-types/faults"]
+
+[dependencies]
+sw-digest = { path = "../../core/digest" }
+sw-kernel-types = { path = "../kernel-types" }
+sw-policy = { path = "../policy" }
+sw-store = { path = "../../core/store" }
+jiff.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+sw-kernel-types = { path = "../kernel-types", features = ["fuzz"] }
+# The identity through a power loss (tests/identity.rs): the power-loss VFS, and the store's
+# durable writes reporting their syncs to it.
+sw-power-loss = { path = "../../testing/power-loss" }
+sw-store = { path = "../../core/store", features = ["faults"] }
+insta.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

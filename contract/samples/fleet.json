@@ -1,0 +1,81 @@
+{
+  "contract_version": 9,
+  "generated_at": "2026-10-31T01:00:00Z",
+  "hosts": [
+    {
+      "backend": "apple",
+      "collected_at": "2026-10-31T01:00:00Z",
+      "local": true,
+      "machines": [
+        {
+          "can_sleep": true,
+          "can_wake": false,
+          "health": {
+            "api": "up",
+            "branch": "INT-9243",
+            "frontend": "down",
+            "memory_total_mb": 4096,
+            "memory_used_mb": 2900
+          },
+          "host": "mac",
+          "idle": "12m",
+          "name": "apple/int-9243",
+          "provider": "apple",
+          "ssh": "ssh int-9243.forge-apple",
+          "state": "running",
+          "stuck": false,
+          "sw_drift": false,
+          "ticket": "INT-9243",
+          "title": "INT-9243 — Continuous Assessments"
+        },
+        {
+          "can_sleep": false,
+          "can_wake": true,
+          "host": "mac",
+          "idle_reason": "not running",
+          "name": "apple/int-9313",
+          "provider": "apple",
+          "state": "stopped",
+          "stuck": false,
+          "sw_drift": true,
+          "ticket": "INT-9313",
+          "title": "INT-9313 — Attendance"
+        },
+        {
+          "can_sleep": false,
+          "can_wake": false,
+          "host": "mac",
+          "name": "apple/base",
+          "provider": "apple",
+          "state": "stopped",
+          "stuck": false,
+          "sw_drift": false
+        },
+        {
+          "can_sleep": false,
+          "can_wake": false,
+          "host": "mac",
+          "name": "apple/int-9400",
+          "provider": "apple",
+          "provider_state": "paused",
+          "state": "unknown",
+          "stuck": false,
+          "sw_drift": false
+        }
+      ],
+      "name": "mac",
+      "status": "ok",
+      "sw_version": "dev"
+    },
+    {
+      "backend": "firecracker",
+      "collected_at": "2026-10-31T01:00:00Z",
+      "error": "ssh: connect to host maybe: Operation timed out",
+      "hint": "check that the host is on and reachable",
+      "local": false,
+      "machines": [],
+      "name": "maybe",
+      "status": "unreachable"
+    }
+  ]
+}

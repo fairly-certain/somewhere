@@ -1,0 +1,124 @@
+# Security and reliability ratchets for git hooks under tools/scripts/git-hooks/.
+# Hooks are security boundaries: they must execute trusted scripts from the primary
+# checkout ($primary_tools/scripts/...), parse state files as plain data rather than
+# sourcing them, and never split filenames through plain xargs without -0.
+id: shell-hook-no-worktree-script
+language: bash
+severity: error
+message: "git hooks must not invoke worktree scripts via $root/tools/scripts/ (use $primary_tools/scripts/ instead)"
+note: "A worktree under commit can tamper with $root/tools/scripts/ to bypass hooks; execute scripts from $primary_tools/scripts/."
+files:
+  - "tools/scripts/git-hooks/**/*.sh"
+ignores:
+  - "tools/scripts/git-hooks/**/*_test.sh"
+rule:
+  any:
+    - kind: command
+      regex: '\$\{?root\}?/(?:cli|tools)/scripts/'
+    - kind: test_command
+      regex: '\$\{?root\}?/(?:cli|tools)/scripts/'
+    - kind: variable_assignment
+      regex: '\$\{?root\}?/(?:cli|tools)/scripts/'
+---
+id: shell-hook-no-dynamic-source
+language: bash
+severity: error
+message: "git hooks, remote-dev.sh, and remote-auto.sh must not source dynamic files or disable shellcheck SC1090"
+note: "Parse state files (such as sw-remote-dev.env) as plain data with awk/sed and strict character validation instead of sourcing them."
+files:
+  - "tools/scripts/git-hooks/**/*.sh"
+  - "tools/scripts/remote-dev.sh"
+  - "tools/scripts/lib/remote-auto.sh"
+ignores:
+  - "tools/scripts/git-hooks/**/*_test.sh"
+rule:
+  any:
+    - kind: command
+      has:
+        kind: command_name
+        regex: '^(\.|source)$'
+    - kind: comment
+      regex: 'shellcheck\s+disable=.*SC1090'
+---
+id: shell-no-negated-if-exit-status
+language: bash
+severity: error
+message: "do not read $? inside `if ! ...; then` because `!` inverts the exit code to 0"
+note: "Capture the status directly with `rc=0; cmd || rc=$?; if [ \"$rc\" -ne 0 ]; then ...` instead."
+files:
+  - "tools/scripts/**/*.sh"
+ignores:
+  - "tools/scripts/**/*_test.sh"
+rule:
+  kind: if_statement
+  all:
+    - has:
+        field: condition
+        kind: negated_command
+    - has:
+        any:
+          - kind: variable_assignment
+            has:
+              kind: simple_expansion
+              regex: '^\$\?$'
+              stopBy: end
+          - kind: declaration_command
+            has:
+              kind: simple_expansion
+              regex: '^\$\?$'
+              stopBy: end
+          - kind: command
+            has:
+              kind: simple_expansion
+              regex: '^\$\?$'
+              stopBy: end
+---
+id: shell-hook-no-plain-xargs
+language: bash
+severity: error
+message: "git hooks must not call xargs without -0 (whitespace and quotes split filenames)"
+note: "Use a pure-bash loop over the array, or pipe NUL-delimited paths into xargs -0."
+files:
+  - "tools/scripts/git-hooks/**/*.sh"
+ignores:
+  - "tools/scripts/git-hooks/**/*_test.sh"
+rule:
+  kind: command
+  all:
+    - has:
+        kind: command_name
+        regex: ^xargs$
+    - not:
+        has:
+          any:
+            - kind: number
+              regex: '^-0$'
+            - kind: word
+              any:
+                - regex: '^-[A-Za-z]*0'
+                - regex: '^--null$'
+          not:
+            follows:
+              kind: word
+              regex: ^[^-]
+              stopBy: end
+---
+id: shell-test-no-and-fail
+language: bash
+severity: error
+message: "shell tests must not use `<cmd> && fail ...`: when `<cmd>` exits non-zero on the happy path, `&& fail` leaves non-zero $? that aborts `( ... ) || exit 1` or `set -e` functions"
+note: "Use `if <cmd>; then fail ...; fi` or `! <cmd> || fail ...` instead so the happy path exits 0."
+files:
+  - "tools/scripts/**/*_test.sh"
+rule:
+  kind: list
+  all:
+    - has:
+        regex: '^&&$'
+    - has:
+        kind: command
+        follows:
+          regex: '^&&$'
+        has:
+          kind: command_name
+          regex: '^fail$'

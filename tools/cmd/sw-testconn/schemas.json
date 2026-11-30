@@ -1,0 +1,114 @@
+{
+  "sha256:2b88b6211b94e6f8e6ad6f53c2742a0f10ace0f690960f8bb107b8eb29fa7513": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "expect_status": {
+        "default": 200,
+        "maximum": 599,
+        "minimum": 100,
+        "title": "Expected status",
+        "type": "integer"
+      },
+      "instance": {
+        "title": "Instance",
+        "type": "string"
+      },
+      "url": {
+        "description": "One of the bundle's permitted destinations.",
+        "enum": [
+          "http://status.internal.example.com/"
+        ],
+        "title": "URL",
+        "type": "string"
+      }
+    },
+    "required": [
+      "url"
+    ],
+    "type": "object"
+  },
+  "sha256:4672cd2057cb3260c6e7fdf115ebaaec50c966465ce8c9149ae099f479b03e58": {
+    "$id": "sw:error",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "actions": {
+        "type": "array"
+      },
+      "code": {
+        "type": "string"
+      },
+      "hint": {
+        "type": "string"
+      },
+      "message": {
+        "type": "string"
+      },
+      "reason": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "code",
+      "reason",
+      "message"
+    ],
+    "type": "object"
+  },
+  "sha256:7cce9970b1299f7789482edd63b456ed5edd6cb79dd6d9be98e076866db957e5": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {},
+    "required": [],
+    "type": "object"
+  },
+  "sha256:ffd4fb0d3639d8c2af92cccdd0a7b2369195ae435448aa344a10b465f61f5856": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "body": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact": {
+            "type": "string"
+          },
+          "head": {
+            "type": "string"
+          },
+          "omitted_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tail": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "head",
+          "omitted_bytes"
+        ],
+        "title": "Body",
+        "type": "object"
+      },
+      "elapsed_ms": {
+        "title": "Elapsed (ms)",
+        "type": "integer"
+      },
+      "matched": {
+        "title": "Matched",
+        "type": "boolean"
+      },
+      "status": {
+        "title": "Status",
+        "type": "integer"
+      }
+    },
+    "required": [
+      "status",
+      "matched",
+      "elapsed_ms",
+      "body"
+    ],
+    "type": "object"
+  }
+}

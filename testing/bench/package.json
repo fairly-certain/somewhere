@@ -1,0 +1,12 @@
+{
+  "name": "@somewhere/provider-bench",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "description": "Repeatable compute provider performance, ingress, and cost benchmark harness with rolling regression detection.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "bench": "bun run src/cli.ts",
+    "test": "bun test"
+  }
+}

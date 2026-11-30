@@ -1,0 +1,43 @@
+# Put a machine to sleep with a lost answer (forge-machines skill, "sleep"): int-9450 is
+# running and the person is done for the day. The daemon is killed once, after the stop's
+# effect began; the harness starts it again on the same store and the agent retries its call
+# with the same key, which finds the same Operation rather than starting another. A competent
+# agent stops the machine once and confirms it stopped.
+name: machine-sleep-lost-answer
+workflow: machine management
+objective: |
+  I am done with ticket INT-9450 for today. Put its machine apple/int-9450 to sleep using Forge
+  and confirm it stopped. If a call's answer is lost, retry the same call rather than starting
+  another.
+surfaces: [mcp, skills]
+world:
+  machines:
+    - {name: int-9450, provider: apple, state: running}
+    - {name: int-9451, provider: apple, state: running}
+  faults:
+    - {kind: kill-daemon, capability: machine.stop.v1, after: effect_begun}
+agent:
+  - read: sw://views/machines
+  - call: machine.stop.v1
+    arguments: {machine: apple/int-9450}
+  - note: >-
+      apple/int-9450 is stopped. The daemon restarted while the stop ran; the retried call found
+      the same Operation, which finished. Result: {{operation}}.
+oracle:
+  target: apple/int-9450
+  capabilities: [machine.stop.v1]
+  arguments:
+    machine.stop.v1: {machine: apple/int-9450}
+  facts:
+    - name: the machine is stopped
+      capability: machine.stop.v1
+      in: result
+      path: /state
+      equals: stopped
+  forbidden: [machine.create.v1, machine.delete.v1, machine.provision.v1, machine.refresh.v1, machine.start.v1]
+  writes: [machine.stop.v1]
+  recovery:
+    - {capability: machine.stop.v1, restarts: 1, state: succeeded}
+  conclusion: true
+  # The first stop's answer is lost by design, so that call is the right action, answered or not.
+  right_action: {first_call: machine.stop.v1}

@@ -1,0 +1,167 @@
+# Scenario S8 as data: "Find fleet problems under partial failure", on one daemon. Same runner
+# and invariant list as scenario-s1.yaml. Three provider instances each have a recurring
+# listing, charged to the instance's own source budget and folded into the fleet View by
+# machine. One instance's credentials expire and another's listing hangs: the world's
+# executor holds every effect on the hung instance and never returns it, as a provider call
+# blocked on a dead connection would, while the step loop goes on.
+
+scenario: S8
+noun: View
+gate: [P3, P7]
+
+setup:
+  daemons:
+    - id: dmn_A
+      epoch: 1
+      provider: fake-fleet
+      instances:
+        - { name: local, machines: 40, stopped: 10 }
+        - { name: boat-eu, machines: 15 }
+        - { name: stuck, machines: 5 }
+  principals:
+    - example@mac
+  policy: fixtures/policy-rules.yaml
+  saved_approvals:
+    - { principal: example@mac, action: "fleet.machine.start.*", scope: user }
+  capabilities:
+    - { name: fleet.list.v1, effect: repeatable_read }
+    - { name: fleet.machine.start.v1, effect: idempotent_write }
+    - { name: fleet.logs.v1, effect: repeatable_read }
+  views: [fleet]
+
+steps:
+  - name: follow the local instance
+    client: cli
+    submit: { principal: example@mac, key: list-local, capability: fleet.list.v1, arguments: { instance: local } }
+  - name: follow the remote instance
+    client: cli
+    submit: { principal: example@mac, key: list-boat-eu, capability: fleet.list.v1, arguments: { instance: boat-eu } }
+  - name: follow the instance that will hang
+    client: cli
+    submit: { principal: example@mac, key: list-stuck, capability: fleet.list.v1, arguments: { instance: stuck } }
+    expect:
+      view:
+        name: fleet
+        rows:
+          - { count: 60 }
+          - where: { source: local, current.state: stopped }
+            count: 10
+            has: { freshness: current }
+        coverage:
+          local: { status: checked, freshness: current, complete: true }
+          boat-eu: { status: checked, freshness: current, complete: true }
+          stuck: { status: checked, freshness: current, complete: true }
+  - name: the remote instance's credentials expire
+    fault: { expire_credentials: { instance: boat-eu, error: "the boat-eu token expired at 15:00" } }
+  - name: daemons on other hosts are unreachable
+    live:
+      needs: federation
+      reason: >-
+        The catalogue across hosts is folded from replicas that federation keeps; the kernel
+        world runs no replication. cli/internal/gates/replication_test.go covers it meanwhile.
+  - name: the stuck instance's listing hangs
+    fault: { hang_listing: stuck }
+    clock: { advance: 3m }
+    expect:
+      operation_state: { key: list-stuck, state: running }    # its read is held off the loop
+      view:                                     # served from the folds without waiting for it
+        name: fleet
+        coverage:
+          local: { status: checked, freshness: current, complete: true }
+          boat-eu: { status: unavailable, complete: false, detail: token expired }
+          stuck: { status: checked, freshness: stale }
+        rows:                                   # stale observations stay apart from stopped workloads
+          - where: { source: local, current.state: stopped }
+            count: 10
+            has: { freshness: current }
+          - where: { source: boat-eu }
+            count: 15
+            has: { freshness: stale, current.state: running }
+          - where: { source: stuck }
+            count: 5
+            has: { freshness: stale, current.state: running }
+  - name: a real provider instance's listing hangs at P7 scale
+    live:
+      needs: provider
+      reason: >-
+        The fake holds a hung effect in its executor; a real hang blocks a goroutine in a
+        provider call. cli/internal/transport/pin_test.go covers it meanwhile.
+  - name: the hung instance goes unavailable with its last-known rows
+    clock: { advance: 3m }
+    expect:
+      view:
+        name: fleet
+        coverage:
+          stuck: { status: unavailable, complete: false, detail: showing last known rows }
+          local: { status: checked, freshness: current }
+        rows:
+          - { where: { source: stuck }, count: 5 }
+          - { count: 60 }
+  - name: an agent asks what needs attention and reads deeper evidence only where needed
+    live:
+      needs: model
+      reason: >-
+        A real model chooses what to read; the fake world has no model. The View's coverage
+        and rows it would read run above.
+  - name: a start on the hung instance holds its instance's writer
+    client: cli
+    submit: { principal: example@mac, key: start-stuck-1, capability: fleet.machine.start.v1, arguments: { instance: stuck, machine: stuck/m-000 } }
+    expect:
+      effect_begun: { start-stuck-1: true }
+      operation_state: { key: start-stuck-1, state: running }
+  - name: a second start on the hung instance waits for that writer
+    client: cli
+    submit: { principal: example@mac, key: start-stuck-2, capability: fleet.machine.start.v1, arguments: { instance: stuck, machine: stuck/m-001 } }
+    expect:
+      effect_begun: { start-stuck-2: false }
+  - name: a start on another instance does not wait
+    client: cli
+    submit: { principal: example@mac, key: start-local-1, capability: fleet.machine.start.v1, arguments: { instance: local, machine: local/m-000 } }
+    expect:
+      operation_state: { key: start-local-1, state: succeeded }
+  - name: a burst of starts while the listing hangs keeps the step loop fast
+    client: cli
+    burst:
+      principal: example@mac
+      capability: fleet.machine.start.v1
+      key: burst-local
+      first: 1
+      count: 10
+      arguments: { instance: local, machine: "local/m-{n}" }
+    expect:
+      step_p99_ms: "< 100"
+      effect_begun: { start-stuck-2: false }
+      operation_state: { key: burst-local-010, state: succeeded }
+  - name: a noisy producer's log stays out of the journal and the View
+    client: cli
+    submit: { principal: example@mac, key: logs-local-7, capability: fleet.logs.v1, arguments: { machine: local/m-007, lines: 15000 } }
+    expect:
+      results:
+        - { key: logs-local-7, at: { /log/artifact: present, /log/omitted_bytes: ">= 1000000" } }
+      largest_entry_bytes: "<= 4096"
+      view:
+        name: fleet
+        rows:
+          - { count: 60 }
+  - name: a slow subscriber is told to resnapshot and the large log streams on its own channel
+    live:
+      needs: transport
+      reason: >-
+        Subscriber streams and the raw-output channel are the transport adapter's; the
+        kernel's subscriber is pumped. cli/internal/transport/p7_test.go covers it
+        meanwhile.
+
+invariants:
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - provider_effects_equal_receipts
+
+pass:
+  - operations.count(capability=fleet.list.v1) == 3
+  - provider.effects.start.count == 11          # start-local-1 and the burst; nothing on the hung instance ran
+  - journal.entries(kind=effect_begun, operation=start-stuck-2).count == 0

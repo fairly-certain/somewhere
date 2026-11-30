@@ -1,0 +1,8 @@
+# Two submissions under one key while the first read is delayed: the owned start takes a
+# sub-Lease under the machine's owner, whose fences share the resource's one sequence, so the
+# property's fence history keeps the owner's slot and the sub-Lease's apart (O4).
+seed: 0
+steps:
+  - {kind: delay_read, key: k-1, for: 1m}
+  - {kind: submit, client: android, principal: example@mac, key: k-1, what: apple/int-9313}
+  - {kind: submit, client: android, principal: example@mac, key: k-1, what: apple/int-9313}

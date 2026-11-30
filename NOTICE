@@ -1,0 +1,15 @@
+Somewhere
+Copyright 2026 FairlyCertain (https://github.com/fairly-certain/somewhere)
+
+This product includes software developed by FairlyCertain and contributors,
+licensed under the Apache License, Version 2.0.
+
+Third-Party Notices
+-------------------
+
+uniffi / uniffi_bindgen (https://github.com/mozilla/uniffi-rs)
+  Used unmodified by `sw-client-core` (`clients/core`) for foreign-language
+  FFI binding generation.
+  Licensed under the Mozilla Public License, Version 2.0 (MPL-2.0).
+  Source code for `uniffi` is available at https://github.com/mozilla/uniffi-rs
+  and via crates.io at the exact version pinned in `Cargo.lock`.

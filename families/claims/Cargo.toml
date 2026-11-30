@@ -1,0 +1,32 @@
+[package]
+name = "sw-family-claims"
+description = "The claims family: claims View, claims.assert.v1, claims.retract.v1, and the generic walker Packets (machine-summary, work, claims-walk)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sw-claims = { path = "../../core/claims" }
+sw-compose = { path = "../../core/compose" }
+sw-digest = { path = "../../core/digest" }
+sw-kernel-types = { path = "../../core/kernel-types" }
+sw-names = { path = "../../core/names" }
+sw-verb = { path = "../../core/verb" }
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+sw-compute = { path = "../../core/compute" }
+sw-core = { path = "../../core/driver" }
+sw-extensions = { path = "../../daemon/extensions" }
+sw-federation = { path = "../../daemon/federation" }
+sw-kernel = { path = "../../core/kernel" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

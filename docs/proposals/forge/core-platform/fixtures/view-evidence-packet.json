@@ -1,0 +1,70 @@
+{
+  "contract_version": 9,
+  "view": "namespace",
+  "fold": "sha256:89e0f0202c91419e2b0c7725f30831709d575868fbc2727da3faf7917342a9ad",
+  "scope": { "principal": "agent:claude/run-77c1", "for": "example@mac" },
+  "arguments": { "environment": "qa-eks", "namespace": "int-9313", "services": "all", "facts": ["version", "failed_deployments_24h"] },
+  "target": { "environment": "qa-eks", "namespace": "int-9313" },
+  "operation": "op_01JBQ5FXX414K6QFRS99GF87XS",
+  "cursor": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9:3:4471",
+  "budget": { "bytes": 8192 },
+  "rows": [
+    {
+      "fact": "version",
+      "service": "mis",
+      "observations": [
+        { "meaning": "intended", "source": "docs:int-9313-deploy-plan", "value": "2026.11.0-int-9313.4", "detail": "Pipeline 418223's build.", "evidence": { "ref": "ev_01JBQGXEH3Y76XQNV1YVDEHT0H", "selector": "/tabs/t.1/namespaces/int-9313/mis" } },
+        { "meaning": "last_deployed", "source": "jenkins:qa-deploy", "value": "2026.11.0-int-9313.3", "detail": "Build 1287 at 15:20.", "evidence": { "ref": "ev_01JBQBW0V9DGCX7R0QAK0570GH", "selector": "/builds/0/parameters/mis" } },
+        { "meaning": "running", "source": "env-status:eks-env-status-int", "value": "2026.11.0-int-9313.2", "detail": "As read at 15:05, before build 1287.", "evidence": { "ref": "ev_01JBQFF8DAHHXD1SP95857VG93", "selector": "/int-9313/services/mis/version" } },
+        { "meaning": "running_image", "source": "eks:qa-cluster", "value": null, "detail": "Not read: the AWS session expired." }
+      ],
+      "resolution": "conflict"
+    },
+    {
+      "fact": "version",
+      "service": "admissions",
+      "observations": [
+        { "meaning": "intended", "source": "docs:int-9313-deploy-plan", "value": "develop", "evidence": { "ref": "ev_01JBQGXEH3Y76XQNV1YVDEHT0H", "selector": "/tabs/t.1/namespaces/int-9313/admissions" } },
+        { "meaning": "last_deployed", "source": "jenkins:qa-deploy", "value": null, "detail": "Not in the 2 of 3 history pages read." },
+        { "meaning": "running", "source": "env-status:eks-env-status-int", "value": null, "ambiguous": ["not_deployed", "not_answering"], "detail": "The service reported UNKNOWN.", "evidence": { "ref": "ev_01JBQFF8DAHHXD1SP95857VG93", "selector": "/int-9313/services/admissions/status" } },
+        { "meaning": "running_image", "source": "eks:qa-cluster", "value": null, "detail": "Not read: the AWS session expired." }
+      ],
+      "resolution": "unknown"
+    },
+    {
+      "fact": "failed_deployments_24h",
+      "service": null,
+      "value": [],
+      "coverage": [{ "source": "jenkins:qa-deploy-failures", "status": "checked", "freshness": "current", "complete": true, "observed_at": "2026-11-03T16:19:58Z", "received_at": "2026-11-03T16:19:58Z" }],
+      "evidence": { "ref": "ev_01JBQQS2S1BAR95TSNBZ478SMJ", "selector": "/builds" }
+    }
+  ],
+  "contradictions": [
+    {
+      "field": "services.mis.version",
+      "values": { "intended": "2026.11.0-int-9313.4", "last_deployed": "2026.11.0-int-9313.3", "running": "2026.11.0-int-9313.2" },
+      "cause": "unknown",
+      "detail": "The running read (15:05) predates the last deployment (15:20), and the cluster read that would settle the running image is unavailable. Pipeline 418223's build has not been deployed."
+    }
+  ],
+  "coverage": [
+    { "source": "docs:int-9313-deploy-plan", "status": "checked", "freshness": "current", "complete": true, "observed_at": "2026-11-03T16:19:57Z", "received_at": "2026-11-03T16:19:58Z", "detail": "Revision ALm41QX." },
+    { "source": "jenkins:qa-deploy", "status": "checked", "freshness": "current", "complete": false, "observed_at": "2026-11-03T16:19:59Z", "received_at": "2026-11-03T16:20:01Z", "detail": "History search stopped at the 2 s source deadline after 2 of 3 pages." },
+    { "source": "env-status:eks-env-status-int", "status": "checked", "freshness": "stale", "complete": true, "observed_at": "2026-11-03T15:05:12Z", "received_at": "2026-11-03T15:05:12Z", "detail": "No read since 15:05 while the work VPN waits for a code." },
+    { "source": "eks:qa-cluster", "status": "unavailable", "freshness": "unknown", "complete": false, "detail": "The AWS session for qa-eks expired at 15:58." }
+  ],
+  "evidence": [
+    { "ref": "ev_01JBQGXEH3Y76XQNV1YVDEHT0H", "operation": "op_01JBQR08317JDG38FRM9E56Y1T", "content": "sha256:c2b8c8d4268cf4182785585a598eaabbae8e79f7197957eed88d94cecf988dfc" },
+    { "ref": "ev_01JBQBW0V9DGCX7R0QAK0570GH", "operation": "op_01JBQD62EARFP4CFFWV38HTV7D", "content": "sha256:de0fecff3b923a68024cd143130275f8fd47a152389aec32881bcba8462974ed" },
+    { "ref": "ev_01JBQFF8DAHHXD1SP95857VG93", "operation": "op_01JBQZHQPPKG631MGSTPZAD5FQ", "content": "sha256:b7ed6239d63fb77cadd19b151db17bd5731ee495d75eda677c5e34b2bf8a2c36" },
+    { "ref": "ev_01JBQQS2S1BAR95TSNBZ478SMJ", "operation": "op_01JBQC6YJ025ZY70YK9Q0PPDQE", "content": "sha256:87f3207a8eea87e9fe2aea4d3fec395259c94407c01b8330c01670fc7ca544da" }
+  ],
+  "actions": [
+    { "kind": "interaction", "title": "Enter the work VPN code", "operation": "op_01JBQ9A2C3F5H7K9M1P3R5T7V9", "unblocks": ["env-status:eks-env-status-int"] },
+    { "kind": "login", "title": "Sign in to AWS for qa-eks", "account": "aws/qa", "unblocks": ["eks:qa-cluster"] },
+    { "kind": "operation", "title": "Read the namespace again", "capability": "qa.namespace.inspect.v1", "effect": "repeatable_read", "prerequisites": ["work VPN connected"], "arguments": { "environment": "qa-eks", "namespace": "int-9313" } },
+    { "kind": "view", "title": "Answer the pending deploy of 418223", "view": "decisions", "capability": "qa.deploy.v1", "effect": "non_replayable", "arguments": { "decision": "dec_01JBQA2C3D5E7F9G1H3J5K7M9N" } }
+  ],
+  "omissions": { "rows": 9, "bytes": 0, "continuation": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9:3:4471:p2", "detail": "9 services whose available sources agree, cut to fit the budget. Rows with a conflict or an unknown value come first and are never cut." },
+  "_note": "The S3 packet: the deploy module's namespace View at the agent budget. Each observation keeps its meaning and source, and the per-field resolver reports a conflict instead of choosing the newest scrape. Stale (env-status), unavailable (the cluster), incomplete (the Jenkins history) and empty (no failed deployments, checked and complete) are four different coverage facts. Contradictions are never trimmed to fit. Each evidence ref binds the producing Operation and content digest; a read at its selector is a fresh Decision."
+}

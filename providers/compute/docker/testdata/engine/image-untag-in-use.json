@@ -1,0 +1,18 @@
+{
+  "recorded_at": "2026-11-14T00:05:15Z",
+  "request": {
+    "headers": {},
+    "method": "DELETE",
+    "path": "/v1.56/images/forge-docker-test-rec-int-1:capture-0123456789abcdef"
+  },
+  "response": {
+    "body": {
+      "message": "conflict: unable to delete forge-docker-test-rec-int-1:capture-0123456789abcdef (must be forced) - container 73e610cf7fc8 is using its referenced image 79c2966a822f"
+    },
+    "headers": {
+      "Api-Version": "1.56",
+      "Content-Type": "application/json"
+    },
+    "status": 409
+  }
+}

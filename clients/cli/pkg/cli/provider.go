@@ -1,0 +1,862 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"unicode"
+
+	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
+)
+
+// forge provider writes, checks and installs a provider kind built outside every Forge
+// checkout on forge-sdk (docs/proposals/forge/core-platform/provider-kinds-k3.md). new writes
+// the package, conform builds it and runs forge-conform against it as forged would host it,
+// and install copies its executable and manifest into the bundles directory beside
+// forge.yaml, from where forged serves it at its next start.
+
+// fetchLock is whether new runs cargo fetch to complete the kind's lock; tests turn it off.
+var fetchLock = true
+
+// kindName is a provider kind's name, as the SDK's Kind::NAME takes it.
+var kindName = regexp.MustCompile("^[a-z][a-z0-9-]{0,62}$")
+
+// conformFile is conform.yaml: what the conformance run needs that the kind's code cannot say.
+type conformFile struct {
+	// Configuration is the instance configuration the run uses.
+	Configuration map[string]any "yaml:\"configuration\" json:\"configuration\""
+	// Spec is what the suite creates; the kind's default when absent.
+	Spec map[string]any "yaml:\"spec,omitempty\" json:\"spec,omitempty\""
+	// Seeded names a machine the instance lists before the run, when there is one.
+	Seeded string "yaml:\"seeded,omitempty\" json:\"seeded,omitempty\""
+	// NoPartial says why one machine's read cannot fail alone, when it cannot.
+	NoPartial string "yaml:\"no_partial,omitempty\" json:\"no_partial,omitempty\""
+	// Credentials name, for each HTTPS destination, the environment variable that holds its
+	// secret. forge reads it and passes it to forge-conform on standard input.
+	Credentials map[string]string "yaml:\"credentials,omitempty\" json:\"-\""
+	// Roots is a PEM file of extra TLS roots for the run's broker: a test server's.
+	Roots string "yaml:\"roots,omitempty\" json:\"roots,omitempty\""
+}
+
+// conformPlan is what forge-conform reads: the bundle, the run's settings and where the
+// report goes.
+type conformPlan struct {
+	conformFile
+	Bundle     string "json:\"bundle\""
+	Executable string "json:\"executable\""
+	Report     string "json:\"report\""
+	Broker     string "json:\"broker,omitempty\""
+	Untrusted  bool   "json:\"untrusted,omitempty\""
+}
+
+func newProviderCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	command := &cobra.Command{
+		Use:     "provider",
+		Aliases: []string{"providers"},
+		Short:   "List, write, check and install compute provider kinds",
+		Args:    cobra.NoArgs,
+		Long:    "Lists configured provider instances (with live pricing and quotas), writes a provider kind's package, checks it with the conformance suite as swd would host it, and installs it\nbeside config.toml. A kind is a Cargo package with one dependency, sw-sdk, and one implementation of its Kind\ntrait; GUIDE.md in the package is the SDK's guide.",
+	}
+	var kind, sdk, rev, lang string
+	newCommand := &cobra.Command{
+		Use:   "new <directory>",
+		Short: "Write a provider kind's package (Rust with sw-sdk, or TypeScript with @somewhere/provider-sdk)",
+		Args:  cobra.ExactArgs(1),
+		Long:  "Writes a kind that lists nothing, with each method's duty in a comment, into a new directory outside every\nSomewhere checkout. Defaults to Rust (--lang rust) on sw-sdk; pass --lang ts for a TypeScript/Bun package on\n@somewhere/provider-sdk.",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return providerNewWithLang(cmd.Context(), cmd.OutOrStdout(), args[0], kind, sdk, rev, lang)
+		},
+	}
+	newCommand.Flags().StringVar(&kind, "kind", "", "The provider kind's name, such as acme-cloud")
+	newCommand.Flags().StringVar(&sdk, "sdk", "", "The Somewhere checkout the SDK is built from; SOMEWHERE_SDK, or the checkout this sw was built in, when unset")
+	newCommand.Flags().StringVar(&rev, "rev", "", "The commit of the checkout to pin (Rust only); its HEAD when unset")
+	newCommand.Flags().StringVar(&lang, "lang", "rust", "Provider implementation language: rust or ts")
+	_ = newCommand.MarkFlagRequired("kind")
+
+	conformCommand := &cobra.Command{
+		Use:   "conform [directory]",
+		Short: "Build a provider kind and run the conformance suite against it as swd would host it",
+		Args:  cobra.MaximumNArgs(1),
+		Long:  "Builds the kind (Cargo for Rust packages, Bun single-file compile for TypeScript packages), writes its manifest,\nand runs sw-conform: the kind's process started in swd's box, every conformance line run through it, faults\ninjected at the pipe and the broker. Exits 0 when no part failed or was skipped, 1 otherwise, and 2 when the run\ncould not start. The report is target/sw-conform/report.json.",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dir := "."
+			if len(args) == 1 {
+				dir = args[0]
+			}
+			return providerConform(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), dir)
+		},
+	}
+
+	var instance string
+	var untrusted bool
+	installCommand := &cobra.Command{
+		Use:   "install [directory]",
+		Short: "Install a provider kind's bundle beside ~/.config/somewhere/config.toml, served from swd's next start",
+		Args:  cobra.MaximumNArgs(1),
+		Long:  "Builds the kind, writes its manifest and copies the executable, manifest.json and schemas.json into\nbundles/<bundle>/ beside ~/.config/somewhere/config.toml, with install.json recording the executable's SHA-256 and the digest of the\nlast conformance report of the same build, when there is one. When --instance is set, also registers the instance\nin ~/.config/somewhere/config.toml (preserving existing instances). swd serves the kind from its next start.",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dir := "."
+			if len(args) == 1 {
+				dir = args[0]
+			}
+			if untrusted {
+				return providerInstallUntrusted(cmd.Context(), cmd.OutOrStdout(), options, dir)
+			}
+			return providerInstall(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), options, dir, instance)
+		},
+	}
+	installCommand.Flags().StringVar(&instance, "instance", "", "An instance ID to register in ~/.config/somewhere/config.toml's instances list")
+	installCommand.Flags().BoolVar(&untrusted, "untrusted", false, "Install a third party's prebuilt, signed bundle from the directory with trust untrusted; Somewhere never builds it")
+	command.AddCommand(
+		newProviderListCommand(options, daemon),
+		newProviderBenchCommand(options),
+		newCommand,
+		conformCommand,
+		installCommand,
+		newProviderSignCommand(),
+		newProviderSignerCommand(options),
+		newProviderSearchCommand(options),
+		newProviderOutdatedCommand(options),
+		newProviderUpdateCommand(options, daemon),
+		newProviderRollbackCommand(options, daemon),
+		newProviderLockCommand(options),
+	)
+	return command
+}
+
+// forgeCheckout answers whether dir is inside a Forge checkout, and which.
+func forgeCheckout(dir string) (string, bool) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", false
+	}
+	for d := abs; ; d = filepath.Dir(d) {
+		if fileExists(filepath.Join(d, "sdk", "rust", "Cargo.toml")) && fileExists(filepath.Join(d, "boundary.toml")) {
+			return d, true
+		}
+		if filepath.Dir(d) == d {
+			return "", false
+		}
+	}
+}
+
+// sdkCheckout is the Forge checkout forge-sdk comes from: the flag, SOMEWHERE_SDK, or the
+// checkout this executable sits in.
+func sdkCheckout(flag string) (string, error) {
+	for _, candidate := range []string{flag, os.Getenv("SOMEWHERE_SDK")} {
+		if candidate != "" {
+			if root, ok := forgeCheckout(candidate); ok {
+				return root, nil
+			}
+			return "", fmt.Errorf("%s is not a Somewhere checkout: it has no sdk/rust", candidate)
+		}
+	}
+	if self, err := os.Executable(); err == nil {
+		if root, ok := forgeCheckout(filepath.Dir(self)); ok {
+			return root, nil
+		}
+	}
+	return "", errors.New("name the Somewhere checkout sw-sdk is built from with --sdk or SOMEWHERE_SDK")
+}
+
+// structName is the kind's Rust type: acme-cloud is AcmeCloud.
+func structName(kind string) string {
+	var b strings.Builder
+	for _, part := range strings.Split(kind, "-") {
+		if part == "" {
+			continue
+		}
+		runes := []rune(part)
+		runes[0] = unicode.ToUpper(runes[0])
+		b.WriteString(string(runes))
+	}
+	return b.String()
+}
+
+func providerNew(ctx context.Context, out io.Writer, dir, kind, sdkFlag, rev string) error {
+	return providerNewWithLang(ctx, out, dir, kind, sdkFlag, rev, "rust")
+}
+
+func providerNewWithLang(ctx context.Context, out io.Writer, dir, kind, sdkFlag, rev, lang string) error {
+	if !kindName.MatchString(kind) {
+		return fmt.Errorf("--kind %q is not a kind's name: a-z first, then a-z, 0-9 and -", kind)
+	}
+	normalizedLang := strings.ToLower(strings.TrimSpace(lang))
+	if normalizedLang == "" {
+		normalizedLang = "rust"
+	}
+	if normalizedLang == "typescript" {
+		normalizedLang = "ts"
+	}
+	if normalizedLang != "rust" && normalizedLang != "ts" {
+		return fmt.Errorf("--lang %q is not supported: choose rust or ts", lang)
+	}
+	if root, inside := forgeCheckout(dir); inside {
+		return fmt.Errorf("%s is inside the Somewhere checkout %s; a kind lives in a directory of its own", dir, root)
+	}
+	if entries, err := os.ReadDir(dir); err == nil && len(entries) > 0 {
+		return fmt.Errorf("%s is not empty", dir)
+	}
+	sdk, err := sdkCheckout(sdkFlag)
+	if err != nil {
+		return err
+	}
+	if normalizedLang == "ts" {
+		return providerNewTypeScript(ctx, out, dir, kind, sdk)
+	}
+	if rev == "" {
+		res, err := (runner.ExecRunner{}).Run(ctx, runner.Command{
+			Name: "git",
+			Args: []string{"-C", sdk, "rev-parse", "HEAD"},
+		})
+		if err != nil {
+			return fmt.Errorf("the commit of %s: %w", sdk, err)
+		}
+		rev = strings.TrimSpace(string(res.Stdout))
+	}
+	guide, err := os.ReadFile(filepath.Join(sdk, "sdk", "rust", "GUIDE.md")) // #nosec G304 -- the SDK's own guide.
+	if err != nil {
+		return err
+	}
+	lock, err := os.ReadFile(filepath.Join(sdk, "Cargo.lock")) // #nosec G304 -- the checkout's own lock.
+	if err != nil {
+		return err
+	}
+	files := map[string]string{
+		"Cargo.toml":   cargoToml(kind, sdk, rev),
+		"Cargo.lock":   string(lock),
+		"src/main.rs":  mainRs(kind),
+		"conform.yaml": conformYAML,
+		"GUIDE.md":     string(guide),
+		".gitignore":   "/target\n",
+	}
+	for name, text := range files {
+		if err := atomicfile.Write(filepath.Join(dir, name), []byte(text), 0o600, 0o750); err != nil {
+			return err
+		}
+	}
+	// The lock is the checkout's, so the kind builds on the versions the SDK was built on;
+	// cargo fetch adds the kind itself and the SDK's git source to it.
+	if !fetchLock {
+		return nil
+	}
+	if _, err := (runner.ExecRunner{}).Run(ctx, runner.Command{
+		Name:   "cargo",
+		Args:   []string{"fetch"},
+		Dir:    dir,
+		Stdout: io.Discard,
+		Stderr: os.Stderr,
+	}); err != nil {
+		return fmt.Errorf("cargo fetch in %s: %w", dir, err)
+	}
+	_, _ = fmt.Fprintf(out, "Wrote the %s kind in %s on sw-sdk at %s. Read GUIDE.md, then run sw provider conform %s.\n", kind, dir, rev[:min(12, len(rev))], dir)
+	return nil
+}
+
+func cargoToml(kind, sdk, rev string) string {
+	return fmt.Sprintf("[package]\nname = \"sw-kind-%s\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n# One dependency: the SDK, from the Somewhere checkout at the commit swd was built from.\n[dependencies]\nsw-sdk = { git = \"file://%s\", rev = \"%s\" }\n\n# A package of its own, never a member of a workspace above it.\n[workspace]\n", kind, filepath.ToSlash(sdk), rev)
+}
+
+func mainRs(kind string) string {
+	return strings.NewReplacer("KIND_NAME", kind, "KindType", structName(kind)).Replace(mainTemplate)
+}
+
+const mainTemplate = "//! The KIND_NAME provider kind, on sw-sdk. GUIDE.md is the SDK's guide: read it first.\n//!\n//! This kind lists nothing yet. Add each verb to VERBS and write its method, and declare where\n//! the kind reaches in describe(). sw provider conform . checks it.\n\nuse sw_sdk::serde::Deserialize;\nuse sw_sdk::{\n    Allocation, Attempted, Constraints, CoverageScope, CoverageStatus, Describe, Found, Isolation,\n    Kind, Lookup, Page, PageCoverage, Persistence, ProviderError, Query, Read, Refusal, Setup, Verb,\n};\n\n/// The instance configuration: conform.yaml's configuration, and config.toml's instance.\n#[derive(Debug, Deserialize, sw_sdk::schemars::JsonSchema)]\n#[serde(crate = \"sw_sdk::serde\", deny_unknown_fields)]\n#[schemars(crate = \"sw_sdk::schemars\")]\npub struct Config {}\n\n/// One configured instance.\n#[derive(Debug)]\npub struct KindType {\n    /// The instance's ID: label what the instance makes with it, so it lists only its own.\n    instance: sw_sdk::InstanceId,\n}\n\nimpl Kind for KindType {\n    type Config = Config;\n    const NAME: &'static str = \"KIND_NAME\";\n    /// Inventory is always served. Add Allocate with Delete, Start with Stop, Run, and\n    /// Capture with Restore as the provider serves them.\n    const VERBS: &'static [Verb] = &[Verb::Inventory];\n\n    /// The constraints, and every destination the kind reaches: a Unix socket, or an HTTPS\n    /// service whose credential the broker adds.\n    fn describe() -> Describe {\n        Describe::new(Constraints {\n            architectures: vec![\"amd64\".into()],\n            isolation: Isolation::Container,\n            persistence: Persistence::Persistent,\n            max_memory_mib: None,\n            allocation: Allocation::Allocate,\n            hosts: Vec::new(),\n            channel: false,\n        })\n    }\n\n    /// Checks the configuration and keeps setup.net, the kind's only way out.\n    fn configure(_config: Config, setup: Setup) -> Result<Self, Refusal> {\n        Ok(KindType {\n            instance: setup.instance,\n        })\n    }\n\n    /// One read of the instance's machines. A read that failed is unavailable coverage,\n    /// never an empty, complete page.\n    async fn list(&self, _cx: &Read, _query: Query) -> Result<Page, ProviderError> {\n        let _ = &self.instance;\n        Ok(Page {\n            resources: Vec::new(),\n            coverage: vec![PageCoverage {\n                scope: CoverageScope::Inventory,\n                status: CoverageStatus::Checked,\n                complete: true,\n                detail: None,\n            }],\n        })\n    }\n\n    /// What happened to the write cx.key() names, read from the provider by that key.\n    async fn lookup(&self, cx: &Lookup, attempted: Attempted) -> Result<Found, ProviderError> {\n        Ok(Found::unknown(format!(\n            \"{} under key {} is not looked up yet\",\n            attempted.name(),\n            cx.key()\n        )))\n    }\n\n    // allocate, delete, start, stop, run, capture, restore and retire: each refuses before\n    // any effect until written. Send cx.key() as the provider's idempotency key with every\n    // write.\n}\n\nsw_sdk::main!(KindType);\n"
+
+const conformYAML = "# What sw provider conform runs the kind with: what the kind's code cannot say.\n\n# The instance configuration the run uses.\nconfiguration: {}\n\n# What the suite creates, when not the kind's default.\n# spec: {}\n\n# A machine the instance lists before the run, when there is one.\n# seeded: my-machine\n\n# Why one machine's read cannot fail alone, when the kind lists every machine in one request.\n# no_partial: one request lists every machine\n\n# For each HTTPS destination, the environment variable that holds its secret. sw reads it\n# and gives it to the run's broker; the kind's process never sees it.\n# credentials:\n#   acme: ACME_TOKEN\n\n# Extra TLS roots, a PEM file, for the run's broker: a test server's only.\n# roots: /path/to/ca.pem\n"
+
+// cargoTarget is the kind's package name, its executable, and its target directory.
+func cargoTarget(ctx context.Context, dir string) (string, string, error) {
+	res, err := (runner.ExecRunner{}).Run(ctx, runner.Command{
+		Name: "cargo",
+		Args: []string{"metadata", "--no-deps", "--format-version", "1"},
+		Dir:  dir,
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("cargo metadata in %s: %w", dir, err)
+	}
+	text := res.Stdout
+	var metadata struct {
+		Packages []struct {
+			ManifestPath string "json:\"manifest_path\""
+			Targets      []struct {
+				Name string   "json:\"name\""
+				Kind []string "json:\"kind\""
+			} "json:\"targets\""
+		} "json:\"packages\""
+		TargetDirectory string "json:\"target_directory\""
+	}
+	if err := json.Unmarshal(text, &metadata); err != nil {
+		return "", "", err
+	}
+	// In a workspace, cargo metadata lists every member: the kind is the package whose
+	// manifest is the directory's own.
+	manifest, err := filepath.Abs(filepath.Join(dir, "Cargo.toml"))
+	if err != nil {
+		return "", "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(manifest); err == nil {
+		manifest = resolved
+	}
+	for _, p := range metadata.Packages {
+		if filepath.Clean(p.ManifestPath) != manifest {
+			continue
+		}
+		for _, t := range p.Targets {
+			for _, k := range t.Kind {
+				if k == "bin" {
+					return t.Name, metadata.TargetDirectory, nil
+				}
+			}
+		}
+	}
+	return "", "", fmt.Errorf("%s builds no executable", dir)
+}
+
+func providerNewTypeScript(ctx context.Context, out io.Writer, dir, kind, sdk string) error {
+	tsSDKDir := filepath.Join(sdk, "sdk", "ts", "provider-sdk")
+	if !fileExists(filepath.Join(tsSDKDir, "package.json")) {
+		return fmt.Errorf("%s has no TypeScript SDK at sdk/ts/provider-sdk", sdk)
+	}
+	guide, err := os.ReadFile(filepath.Join(tsSDKDir, "GUIDE.md")) // #nosec G304 -- the TS SDK's own guide.
+	if err != nil {
+		return err
+	}
+	files := map[string]string{
+		"package.json":  packageJSON(kind, tsSDKDir),
+		"tsconfig.json": tsConfigJSON,
+		"src/index.ts":  indexTS(kind),
+		"conform.yaml":  conformYAML,
+		"GUIDE.md":      string(guide),
+		".gitignore":    "/target\n/node_modules\n",
+	}
+	for name, text := range files {
+		if err := atomicfile.Write(filepath.Join(dir, name), []byte(text), 0o600, 0o750); err != nil {
+			return err
+		}
+	}
+	if fetchLock {
+		bunBin, err := findBun()
+		if err != nil {
+			return err
+		}
+		if _, err := (runner.ExecRunner{}).Run(ctx, runner.Command{
+			Name:   bunBin,
+			Args:   []string{"install"},
+			Dir:    dir,
+			Stdout: io.Discard,
+			Stderr: os.Stderr,
+		}); err != nil {
+			return fmt.Errorf("bun install in %s: %w", dir, err)
+		}
+	}
+	_, _ = fmt.Fprintf(out, "Wrote the %s TypeScript kind in %s on @somewhere/provider-sdk. Read GUIDE.md, then run sw provider conform %s.\n", kind, dir, dir)
+	return nil
+}
+
+func packageJSON(kind, tsSDKDir string) string {
+	pkg := map[string]any{
+		"name":    "sw-kind-" + kind,
+		"version": "0.1.0",
+		"type":    "module",
+		"private": true,
+		"main":    "src/index.ts",
+		"bin": map[string]string{
+			"sw-kind-" + kind: "src/index.ts",
+		},
+		"dependencies": map[string]string{
+			"@somewhere/provider-sdk": "file:" + filepath.ToSlash(tsSDKDir),
+		},
+	}
+	encoded, _ := json.MarshalIndent(pkg, "", "  ")
+	return string(encoded) + "\n"
+}
+
+func indexTS(kind string) string {
+	return strings.NewReplacer("KIND_NAME", kind).Replace(indexTSTemplate)
+}
+
+const tsConfigJSON = `{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": ["src/**/*.ts"]
+}
+`
+
+const indexTSTemplate = `/**
+ * The KIND_NAME provider kind, on @somewhere/provider-sdk. Read GUIDE.md first.
+ *
+ * This kind lists nothing yet. Add each verb to verbs, declare outbound destinations
+ * in describe.destinations, and check with: sw provider conform .
+ */
+import {
+  defineComputeProvider,
+  FoundResult,
+  type Attempted,
+  type ComputeInstance,
+  type InventoryPage,
+  type InventoryQuery,
+  type LookupContext,
+  type ReadContext,
+} from "@somewhere/provider-sdk";
+
+interface Config {}
+
+const provider = defineComputeProvider<Config, ComputeInstance>({
+  kind: "KIND_NAME",
+  package: {
+    bundle: "sw-kind-KIND_NAME",
+    version: "0.1.0",
+  },
+  // inventory is always served. Pair allocate+delete, start+stop, capture+restore, plus run.
+  verbs: ["inventory"],
+  configSchema: {
+    type: "object",
+    additionalProperties: false,
+    properties: {},
+  },
+  describe: {
+    constraints: {
+      architectures: ["amd64"],
+      isolation: "container",
+      persistence: "persistent",
+      allocation: "allocate",
+    },
+  },
+  configure(_config, setup) {
+    return {
+      async list(_cx: ReadContext, _query: InventoryQuery): Promise<InventoryPage> {
+        void setup.instance;
+        return {
+          resources: [],
+          coverage: [{ scope: "inventory", status: "checked", complete: true }],
+        };
+      },
+      async lookup(cx: LookupContext, attempted: Attempted) {
+        return FoundResult.unknown(
+          ` + "`${attempted.verb} under key ${cx.key} is not looked up yet`" + `,
+        );
+      },
+    };
+  },
+});
+
+await provider.runMain();
+`
+
+// findBun locates the Bun executable from SOMEWHERE_BUN, PATH, or ~/.bun/bin/bun.
+func findBun() (string, error) {
+	if path := os.Getenv("SOMEWHERE_BUN"); path != "" {
+		return path, nil
+	}
+	if path, err := exec.LookPath("bun"); err == nil {
+		return path, nil
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		candidate := filepath.Join(home, ".bun", "bin", "bun")
+		if fileExists(candidate) {
+			return candidate, nil
+		}
+	}
+	return "", errors.New("bun is not on PATH or in ~/.bun/bin/bun; install Bun or set SOMEWHERE_BUN to build TypeScript provider kinds")
+}
+
+// bunTarget reads package.json and returns the executable name and TypeScript entrypoint.
+func bunTarget(dir string) (string, string, error) {
+	text, err := os.ReadFile(filepath.Join(dir, "package.json")) // #nosec G304 -- the kind's own package.json.
+	if err != nil {
+		return "", "", err
+	}
+	var pkg struct {
+		Name string          `json:"name"`
+		Main string          `json:"main"`
+		Bin  json.RawMessage `json:"bin"`
+	}
+	if err := json.Unmarshal(text, &pkg); err != nil {
+		return "", "", fmt.Errorf("package.json: %w", err)
+	}
+	cleanName := func(raw string) string {
+		if idx := strings.LastIndex(raw, "/"); idx >= 0 {
+			raw = raw[idx+1:]
+		}
+		return strings.TrimSpace(raw)
+	}
+	var binName, entry string
+	if len(pkg.Bin) > 0 {
+		var single string
+		if json.Unmarshal(pkg.Bin, &single) == nil && single != "" {
+			binName = cleanName(pkg.Name)
+			entry = single
+		} else {
+			var entries map[string]string
+			if err := json.Unmarshal(pkg.Bin, &entries); err != nil {
+				return "", "", fmt.Errorf("package.json bin: %w", err)
+			}
+			if len(entries) > 1 {
+				return "", "", fmt.Errorf("package.json in %s defines %d bin entries; a provider package defines one", dir, len(entries))
+			}
+			for k, v := range entries {
+				binName = cleanName(k)
+				entry = v
+			}
+		}
+	}
+	if binName == "" {
+		binName = cleanName(pkg.Name)
+	}
+	if entry == "" {
+		entry = pkg.Main
+		if entry == "" {
+			entry = "src/index.ts"
+		}
+	}
+	if binName == "" {
+		return "", "", fmt.Errorf("package.json in %s has no name or bin executable name", dir)
+	}
+	if !fileExists(filepath.Join(dir, entry)) {
+		return "", "", fmt.Errorf("entrypoint %s declared in %s/package.json does not exist", entry, dir)
+	}
+	return binName, entry, nil
+}
+
+// buildKind builds the kind (Rust Cargo package or TypeScript Bun package) and writes its
+// manifest: the executable and the bundle's directory.
+func buildKind(ctx context.Context, errOut io.Writer, dir string) (string, string, error) {
+	hasCargo := fileExists(filepath.Join(dir, "Cargo.toml"))
+	hasPkg := fileExists(filepath.Join(dir, "package.json"))
+	if hasPkg && !hasCargo {
+		return buildTypeScriptKind(ctx, errOut, dir)
+	}
+	r := runner.ExecRunner{}
+	if _, err := r.Run(ctx, runner.Command{
+		Name:   "cargo",
+		Args:   []string{"build", "--release", "--locked"},
+		Dir:    dir,
+		Stdout: errOut,
+		Stderr: errOut,
+	}); err != nil {
+		return "", "", fmt.Errorf("cargo build --release --locked in %s: %w", dir, err)
+	}
+	name, target, err := cargoTarget(ctx, dir)
+	if err != nil {
+		return "", "", err
+	}
+	executable := filepath.Join(target, "release", name)
+	bundle := filepath.Join(target, "sw-bundle")
+	if _, err := r.Run(ctx, runner.Command{
+		Name:   executable,
+		Args:   []string{"manifest", bundle},
+		Stdout: errOut,
+		Stderr: errOut,
+	}); err != nil {
+		return "", "", fmt.Errorf("%s manifest: %w", executable, err)
+	}
+	return executable, bundle, nil
+}
+
+func buildTypeScriptKind(ctx context.Context, errOut io.Writer, dir string) (string, string, error) {
+	bunBin, err := findBun()
+	if err != nil {
+		return "", "", err
+	}
+	name, entry, err := bunTarget(dir)
+	if err != nil {
+		return "", "", err
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", "", err
+	}
+	target := filepath.Join(absDir, "target")
+	releaseDir := filepath.Join(target, "release")
+	if err := os.MkdirAll(releaseDir, 0o750); err != nil {
+		return "", "", err
+	}
+	executable := filepath.Join(releaseDir, name)
+	r := runner.ExecRunner{}
+	if _, err := r.Run(ctx, runner.Command{
+		Name:   bunBin,
+		Args:   []string{"build", "--compile", "--outfile", executable, entry},
+		Dir:    absDir,
+		Stdout: errOut,
+		Stderr: errOut,
+	}); err != nil {
+		return "", "", fmt.Errorf("bun build --compile in %s: %w", dir, err)
+	}
+	bundle := filepath.Join(target, "sw-bundle")
+	if _, err := r.Run(ctx, runner.Command{
+		Name:   executable,
+		Args:   []string{"manifest", bundle},
+		Stdout: errOut,
+		Stderr: errOut,
+	}); err != nil {
+		return "", "", fmt.Errorf("%s manifest: %w", executable, err)
+	}
+	return executable, bundle, nil
+}
+
+func readConformFile(dir string) (conformFile, error) {
+	var file conformFile
+	text, err := os.ReadFile(filepath.Join(dir, "conform.yaml")) // #nosec G304 -- the kind's own conform.yaml.
+	if err != nil {
+		return file, err
+	}
+	decoder := yaml.NewDecoder(bytes.NewReader(text))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&file); err != nil && !errors.Is(err, io.EOF) {
+		return file, fmt.Errorf("conform.yaml: %w", err)
+	}
+	if file.Configuration == nil {
+		file.Configuration = map[string]any{}
+	}
+	if file.Roots != "" && !filepath.IsAbs(file.Roots) {
+		file.Roots = filepath.Join(dir, file.Roots)
+	}
+	return file, nil
+}
+
+// beside finds a companion executable: the variable's path, else beside the CLI, else PATH.
+func beside(variable string, names ...string) (string, error) {
+	if path := os.Getenv(variable); path != "" {
+		return path, nil
+	}
+	if self, err := os.Executable(); err == nil {
+		for _, name := range names {
+			if path := filepath.Join(filepath.Dir(self), name); fileExists(path) {
+				return path, nil
+			}
+		}
+	}
+	var lastErr error
+	for _, name := range names {
+		path, err := exec.LookPath(name)
+		if err == nil {
+			return path, nil
+		}
+		lastErr = err
+	}
+	return "", fmt.Errorf("%s is not beside somewhere or on PATH; name it with %s: %w", names[0], variable, lastErr)
+}
+
+func providerConform(ctx context.Context, out, errOut io.Writer, dir string) error {
+	file, err := readConformFile(dir)
+	if err != nil {
+		return err
+	}
+	conform, err := beside("SOMEWHERE_CONFORM", "sw-conform")
+	if err != nil {
+		return err
+	}
+	// A directory with a manifest and no source package (Cargo.toml or package.json) is a
+	// third party's prebuilt bundle: it is never built, and runs untrusted, as forged would run it (K4).
+	hasPackage := fileExists(filepath.Join(dir, "Cargo.toml")) || fileExists(filepath.Join(dir, "package.json"))
+	hasManifest := fileExists(filepath.Join(dir, "manifest.json"))
+	prebuilt := !hasPackage && hasManifest
+	var executable, bundle string
+	if prebuilt {
+		if executable, err = bundleExecutable(dir); err != nil {
+			return err
+		}
+		if bundle, err = filepath.Abs(dir); err != nil {
+			return err
+		}
+		if executable, err = filepath.Abs(executable); err != nil {
+			return err
+		}
+	} else if executable, bundle, err = buildKind(ctx, errOut, dir); err != nil {
+		return err
+	}
+	credentials := map[string]string{}
+	for destination, variable := range file.Credentials {
+		secret := os.Getenv(variable)
+		if secret == "" {
+			return fmt.Errorf("conform.yaml names %s for %s, and it is not set", variable, destination)
+		}
+		credentials[destination] = secret
+	}
+	report := filepath.Join(filepath.Dir(bundle), "sw-conform", "report.json")
+	if prebuilt {
+		report = filepath.Join(bundle, "sw-conform", "report.json")
+	}
+	plan := conformPlan{conformFile: file, Bundle: bundle, Executable: executable, Report: report, Untrusted: prebuilt}
+	if broker, err := beside("SOMEWHERE_BROKER", "sw-broker"); err == nil {
+		plan.Broker = broker
+	}
+	planText, err := json.MarshalIndent(plan, "", "  ")
+	if err != nil {
+		return err
+	}
+	planPath := filepath.Join(filepath.Dir(report), "plan.json")
+	if err := atomicfile.Write(planPath, planText, 0o600, 0o750); err != nil {
+		return err
+	}
+	secrets, err := json.Marshal(credentials)
+	if err != nil {
+		return err
+	}
+	if _, err := (runner.ExecRunner{}).Run(ctx, runner.Command{
+		Name:   conform,
+		Args:   []string{planPath},
+		Stdin:  bytes.NewReader(secrets),
+		Stdout: out,
+		Stderr: errOut,
+	}); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			// sw-conform printed why; sw exits with its status.
+			return &clierror.Error{Code: "SW_CONFORM_FAILED", Message: "sw-conform: " + err.Error(), Status: exit.ExitCode(), Quiet: true}
+		}
+		return err
+	}
+	return nil
+}
+
+func sha256File(path string) (string, error) {
+	text, err := os.ReadFile(path) // #nosec G304 -- the kind's executable.
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(text)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func resolveProviderConfigPath(options *globalOptions) (string, error) {
+	if options != nil && options.configPath != "" {
+		return options.configPath, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return config.GlobalPath(home), nil
+}
+
+func providerInstall(ctx context.Context, out, errOut io.Writer, options *globalOptions, dir, instance string) error {
+	executable, bundle, err := buildKind(ctx, errOut, dir)
+	if err != nil {
+		return err
+	}
+	return installBuiltProviderBundle(out, options, executable, bundle, instance)
+}
+
+func installBuiltProviderBundle(out io.Writer, options *globalOptions, executable, bundle, instance string) error {
+	manifestText, err := os.ReadFile(filepath.Join(bundle, "manifest.json")) // #nosec G304 -- written by the kind just now.
+	if err != nil {
+		return err
+	}
+	var manifest struct {
+		Bundle       string            "json:\"bundle\""
+		Destinations []json.RawMessage "json:\"destinations\""
+		Provider     struct {
+			Kind string "json:\"kind\""
+		} "json:\"provider\""
+	}
+	if err := json.Unmarshal(manifestText, &manifest); err != nil {
+		return err
+	}
+	cfgPath, err := resolveProviderConfigPath(options)
+	if err != nil {
+		return err
+	}
+	into := filepath.Join(filepath.Dir(cfgPath), "bundles", manifest.Bundle)
+	if err := os.MkdirAll(into, 0o750); err != nil {
+		return err
+	}
+	sum, err := sha256File(executable)
+	if err != nil {
+		return err
+	}
+	name := filepath.Base(executable)
+	copies := map[string]string{
+		filepath.Join(bundle, "manifest.json"): filepath.Join(into, "manifest.json"),
+		filepath.Join(bundle, "schemas.json"):  filepath.Join(into, "schemas.json"),
+		executable:                             filepath.Join(into, name),
+	}
+	for from, to := range copies {
+		text, err := os.ReadFile(from) // #nosec G304 -- the kind's own build outputs.
+		if err != nil {
+			return err
+		}
+		mode := os.FileMode(0o600)
+		if from == executable {
+			mode = 0o700
+		}
+		if err := atomicfile.Write(to, text, mode, 0o750); err != nil {
+			return err
+		}
+	}
+	record := map[string]any{"executable": name, "executable_sha256": sum, "trust": "trusted"}
+	// The last conformance report counts only when it ran the same executable.
+	if text, err := os.ReadFile(filepath.Join(filepath.Dir(bundle), "sw-conform", "report.json")); err == nil { // #nosec G304 -- the kind's own report.
+		var report struct {
+			ExecutableSHA256 string "json:\"executable_sha256\""
+		}
+		if json.Unmarshal(text, &report) == nil && report.ExecutableSHA256 == sum {
+			digest := sha256.Sum256(text)
+			record["conformance"] = "sha256:" + hex.EncodeToString(digest[:])
+			// swd reads the report itself when a person raises the kind's class (K4).
+			if err := atomicfile.Write(filepath.Join(into, conformanceFile), text, 0o600, 0o750); err != nil {
+				return err
+			}
+		}
+	}
+	installText, err := json.MarshalIndent(record, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := atomicfile.Write(filepath.Join(into, "install.json"), append(installText, '\n'), 0o600, 0o750); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(out, "Installed %s into %s; swd serves the %s kind from its next start.\n", manifest.Bundle, into, manifest.Provider.Kind)
+	if _, ok := record["conformance"]; !ok {
+		_, _ = fmt.Fprintln(out, "No conformance report of this build was found: run sw provider conform first to record one.")
+	}
+	if instance != "" {
+		added, err := upsertConfigInstance(cfgPath, instance, manifest.Provider.Kind)
+		if err != nil {
+			return err
+		}
+		if added {
+			_, _ = fmt.Fprintf(out, "Registered instance %s (kind %s) in %s.\n", instance, manifest.Provider.Kind, cfgPath)
+		} else {
+			_, _ = fmt.Fprintf(out, "Instance %s (kind %s) is already registered in %s; kept its existing configuration.\n", instance, manifest.Provider.Kind, cfgPath)
+		}
+	}
+	if len(manifest.Destinations) > 0 {
+		_, _ = fmt.Fprintf(out, "It names %d destinations: swd grants each at the module's start as its own access.grant.v1, which policy.yaml beside %s must allow:\n  - {id: daemon-grants-%s, when: {principal: 'dmn_*', action: access.grant.v1, resources: ['access:bundle:%s@*']}, effect: allow}\nand each destination's account must hold its secret.\n", len(manifest.Destinations), filepath.Base(cfgPath), manifest.Bundle, manifest.Bundle)
+	}
+	return nil
+}
+
+// upsertConfigInstance adds an instance entry to config.toml or config.yaml's instances list
+// through the shared config lock, change-detection, and writer-sidecar machinery.
+func upsertConfigInstance(configPath, instanceID, kind string) (bool, error) {
+	if !kindName.MatchString(instanceID) {
+		return false, fmt.Errorf("--instance %q is not a valid instance ID: a-z first, then a-z, 0-9 and -", instanceID)
+	}
+	return config.UpsertInstance(configPath, instanceID, kind)
+}

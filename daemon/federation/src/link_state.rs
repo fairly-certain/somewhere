@@ -1,0 +1,137 @@
+//! Peer link state machine (`Answer` and `Link`) for `daemon/federation/src/links.rs`.
+
+use std::time::Duration;
+
+use jiff::Timestamp;
+
+/// The greeting schedule, the heartbeat's: every 15 s with up to 5 s of jitter.
+pub(crate) const INTERVAL: Duration = Duration::from_secs(15);
+/// Maximum idle interval between exchanges when a peer's heartbeat is fresh: keeps
+/// heartbeats well below `Health::STALE` (45 s) and detects partitions/revocations under 30 s.
+pub(crate) const IDLE_MAX: Duration = Duration::from_secs(25);
+pub(crate) const STALE_MARGIN_SECS: i64 = 38;
+pub(crate) const IDLE_JITTER_MS: u64 = 2_500;
+/// The backoff while greetings fail: 1 s, doubling, at most 120 s.
+pub(crate) const BACKOFF_FIRST: Duration = Duration::from_secs(1);
+pub(crate) const BACKOFF_CAP: Duration = Duration::from_secs(120);
+
+/// What a greeting that answered read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    pub at: Timestamp,
+    pub epoch: u64,
+    pub build: String,
+    /// The contract range a hello claimed; a replication page names none.
+    pub api: Option<(i64, i64)>,
+    pub heartbeat_at: Option<Timestamp>,
+    pub meta: crate::wire::PeerHelloMeta,
+}
+
+/// Where a peer's link stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Link {
+    Unheard,
+    Answered(Answer),
+    Failing {
+        since: Timestamp,
+        failures: u32,
+        error: String,
+        last: Option<Answer>,
+    },
+    Revoked {
+        at: Timestamp,
+        last: Option<Answer>,
+    },
+}
+
+impl Link {
+    /// The link after a greeting answered.
+    pub fn answered(self, answer: Answer) -> Link {
+        match self {
+            Link::Revoked { at, .. } => Link::Revoked {
+                at,
+                last: Some(answer),
+            },
+            _ => Link::Answered(answer),
+        }
+    }
+
+    /// The link after a greeting failed at `now`.
+    pub fn failed(self, now: Timestamp, error: String) -> Link {
+        match self {
+            Link::Unheard => Link::Failing {
+                since: now,
+                failures: 1,
+                error,
+                last: None,
+            },
+            Link::Answered(last) => Link::Failing {
+                since: now,
+                failures: 1,
+                error,
+                last: Some(last),
+            },
+            Link::Failing {
+                since,
+                failures,
+                last,
+                ..
+            } => Link::Failing {
+                since,
+                failures: failures.saturating_add(1),
+                error,
+                last,
+            },
+            revoked @ Link::Revoked { .. } => revoked,
+        }
+    }
+
+    /// The link once a person revoked the peer at `at`.
+    pub fn revoked(self, at: Timestamp) -> Link {
+        let last = self.last().cloned();
+        Link::Revoked { at, last }
+    }
+
+    /// The newest answer the link kept.
+    pub fn last(&self) -> Option<&Answer> {
+        match self {
+            Link::Unheard => None,
+            Link::Answered(answer) => Some(answer),
+            Link::Failing { last, .. } | Link::Revoked { last, .. } => last.as_ref(),
+        }
+    }
+
+    /// When to greet again after this state: on the schedule, sooner while failing.
+    pub fn pause(&self, jitter: Duration) -> Option<Duration> {
+        match self {
+            Link::Unheard => Some(Duration::ZERO),
+            Link::Answered(_) => Some(INTERVAL + jitter),
+            Link::Failing { failures, .. } => {
+                let doubled =
+                    BACKOFF_FIRST.saturating_mul(1u32 << (failures.saturating_sub(1)).min(8));
+                Some(doubled.min(BACKOFF_CAP))
+            }
+            Link::Revoked { .. } => None,
+        }
+    }
+
+    /// Heartbeat-age-aware pause from `now`: spaces out idle exchanges up to [`IDLE_MAX`]
+    /// while refreshing before the peer's heartbeat approaches `Health::STALE` (45 s).
+    pub fn pause_at(&self, now: Timestamp, jitter: Duration) -> Option<Duration> {
+        match self {
+            Link::Answered(answer) => {
+                let base = match answer.heartbeat_at {
+                    Some(hb) => {
+                        let age = now.duration_since(hb).as_secs().max(0);
+                        let target = (STALE_MARGIN_SECS - age)
+                            .clamp(INTERVAL.as_secs() as i64, IDLE_MAX.as_secs() as i64);
+                        Duration::from_secs(target as u64)
+                    }
+                    None => INTERVAL,
+                };
+                Some(base + jitter.min(Duration::from_millis(IDLE_JITTER_MS)))
+            }
+            _ => self.pause(jitter),
+        }
+    }
+}

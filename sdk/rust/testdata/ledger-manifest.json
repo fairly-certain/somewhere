@@ -1,0 +1,81 @@
+{
+  "manifest": {
+    "bundle": "sw-kind-ledger",
+    "configuration": "sha256:5db761cbb6e32ce9eda95a5985f5ddea117bf3851feb7c394b38f8326cd31c0c",
+    "devices": [],
+    "host": "subprocess",
+    "host_protocol": {
+      "max": 2,
+      "min": 2
+    },
+    "limits": {
+      "in_flight": 2
+    },
+    "network": [],
+    "optional": [],
+    "permissions": [],
+    "platforms": [
+      "any"
+    ],
+    "provider": {
+      "class": "evidence_only",
+      "constraints": {
+        "allocation": "allocate",
+        "architectures": [
+          "amd64"
+        ],
+        "isolation": "container",
+        "persistence": "persistent"
+      },
+      "kind": "ledger",
+      "narrowing": {},
+      "ready": [
+        "ledger-file"
+      ],
+      "sealed": {
+        "pattern": "^cap-[0-9]+$",
+        "pointers": [
+          "/capture"
+        ]
+      },
+      "sockets": [],
+      "verbs": [
+        "inventory",
+        "allocate",
+        "start",
+        "stop",
+        "run",
+        "capture",
+        "restore",
+        "delete"
+      ]
+    },
+    "provides": [],
+    "publisher": "Forge",
+    "requires": [],
+    "secrets": [],
+    "version": "0.1.0"
+  },
+  "schemas": {
+    "sha256:5db761cbb6e32ce9eda95a5985f5ddea117bf3851feb7c394b38f8326cd31c0c": {
+      "additionalProperties": false,
+      "description": "The configuration.",
+      "properties": {
+        "ledger": {
+          "description": "The ledger's file.",
+          "type": "string"
+        },
+        "memory": {
+          "default": false,
+          "description": "A planted bug: the kind keeps each write's record in its process's memory, not in the ledger, so a process started again finds none.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ledger"
+      ],
+      "title": "Config",
+      "type": "object"
+    }
+  }
+}

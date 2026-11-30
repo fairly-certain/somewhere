@@ -1,0 +1,288 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  buildForgeMetadata,
+  deriveAccountScope,
+  SW_META_ACCOUNT_SCOPE,
+  SW_META_ATTEMPT,
+  SW_META_INSTANCE,
+  SW_META_LEASE_UNTIL,
+  SW_META_MANAGED,
+  SW_META_OWNER_DAEMON,
+  SW_META_REAP_ACTION,
+  formatEconomicsSummary,
+  Reason,
+  Refusal,
+  selectPriceTier,
+  type HttpResponse,
+  type Net,
+} from "../../../../sdk/ts/provider-sdk/src/index.ts";
+import { createVercelProvider, DEFAULT_VERCEL_BASE, VERCEL_TIERS } from "../src/provider.ts";
+import { startMockVercel } from "./mock-vercel.ts";
+
+describe("provider-vercel manifest, lifecycle, and economics", () => {
+  test("declares single api.vercel.com HTTPS destination with bearer auth and all 8 verbs", () => {
+    const app = createVercelProvider();
+    const { manifest } = app.manifest();
+    expect(manifest.bundle).toBe("sw-kind-vercel");
+    expect((manifest.provider as Record<string, unknown>).kind).toBe("vercel");
+    expect((manifest.provider as Record<string, unknown>).verbs).toEqual([
+      "inventory",
+      "allocate",
+      "start",
+      "stop",
+      "run",
+      "capture",
+      "restore",
+      "delete",
+    ]);
+    expect(manifest.destinations).toEqual([
+      { name: "vercel", base: DEFAULT_VERCEL_BASE, account: "VERCEL_TOKEN", credential: "bearer" },
+    ]);
+  });
+
+  test("economics() reports Vercel active-CPU tiers and live counts", async () => {
+    const app = createVercelProvider();
+    const fakeNet = {
+      async http(_dest: string, req: { path: string }): Promise<HttpResponse> {
+        const body = req.path.includes("/snapshots") ? { snapshots: [{ id: "snap_1", status: "created" }] } : { sandboxes: [] };
+        const text = JSON.stringify(body);
+        return {
+          status: 200,
+          headers: [],
+          body: new TextEncoder().encode(text),
+          text: () => text,
+          json: <T>() => body as T,
+          header: () => undefined,
+        };
+      },
+    } as unknown as Net;
+    const inst = await app.spec.configure(
+      { team_id: "team_1", project_id: "prj_1", vcpus: 2, runtime: "node24", timeout_ms: 300_000 },
+      { instance: "vercel", clock: { now: () => new Date("2026-11-25T00:00:00Z"), isManual: () => true }, net: fakeNet },
+    );
+    const econ = await inst.economics!({
+      instance: "vercel",
+      clock: { now: () => new Date("2026-11-25T00:00:00Z"), isManual: () => true },
+      signal: new AbortController().signal,
+    });
+    expect(econ.billing_model).toBe("payg");
+    expect(selectPriceTier(econ, 4096)?.running_usd_per_hour).toBe(VERCEL_TIERS[1]!.active_rate);
+    expect(formatEconomicsSummary(econ, 4096)).toContain("1/100 snapshots");
+  });
+
+  test("allocate -> run (separate stdout/stderr) -> stop -> start -> capture -> restore -> delete", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vercel-unit-"));
+    const mock = await startMockVercel(dir);
+    try {
+      const app = createVercelProvider({ base: mock.baseUrl });
+      const realNet = {
+        async http(_dest: string, req: { method: string; path: string; json?: unknown; headers?: Record<string, string> }): Promise<HttpResponse> {
+          const resp = await fetch(`${mock.baseUrl}${req.path}`, {
+            method: req.method,
+            headers: {
+              Authorization: `Bearer ${mock.token}`,
+              ...(req.json !== undefined ? { "Content-Type": "application/json" } : {}),
+              ...(req.headers ?? {}),
+            },
+            body: req.json !== undefined ? JSON.stringify(req.json) : undefined,
+            tls: { rejectUnauthorized: false },
+          } as RequestInit);
+          const buf = new Uint8Array(await resp.arrayBuffer());
+          const hdrs: Array<[string, string]> = [];
+          resp.headers.forEach((v, k) => hdrs.push([k, v]));
+          return {
+            status: resp.status,
+            headers: hdrs,
+            body: buf,
+            text: () => Buffer.from(buf).toString("utf8"),
+            json: <T>() => JSON.parse(Buffer.from(buf).toString("utf8")) as T,
+            header: (name: string) => resp.headers.get(name) ?? undefined,
+          };
+        },
+      } as unknown as Net;
+      const inst = await app.spec.configure(
+        { team_id: "team_1", project_id: "prj_1", vcpus: 2, expose_ports: [30000] },
+        { instance: "vercel-test", clock: { now: () => new Date(), isManual: () => false }, net: realNet },
+      );
+      const cx = (key: string) => ({
+        attempt: { operation: key, restart: 0, fence: 1 },
+        key,
+        daemon: {},
+        capability: "test",
+        signal: new AbortController().signal,
+      });
+
+      const alloc = await inst.allocate!(cx("k-alloc"), { name: "vm-1", spec: {} });
+      expect(alloc.resource.address).toMatch(/^https:\/\/sb-sbx_\d+\.vercel\.run$/);
+      await inst.start!(cx("k-start"), { resource: "vm-1" });
+
+      const outs: string[] = [];
+      const errs: string[] = [];
+      const ran = await inst.run!(
+        cx("k-run"),
+        { machine: "vm-1", argv: ["sh", "-c", "echo VOUT; echo VERR >&2; exit 5"], dir: "home", timeoutMs: 15_000, timeoutRaw: "PT15S" },
+        {
+          stdout: async (c) => { outs.push(typeof c === "string" ? c : Buffer.from(c).toString("utf8")); },
+          stderr: async (c) => { errs.push(typeof c === "string" ? c : Buffer.from(c).toString("utf8")); },
+          truncated: () => {},
+        },
+      );
+      expect(ran).toEqual({ kind: "exited", status: 5 });
+      expect(outs.join("")).toBe("VOUT\n");
+      expect(errs.join("")).toBe("VERR\n");
+
+      const stopped = await inst.stop!(cx("k-stop"), { resource: "vm-1" });
+      expect(stopped.resource.state).toEqual({ kind: "stopped" });
+      const cap = await inst.capture!(cx("k-cap"), { resource: "vm-1" });
+      expect(cap.capture).toMatch(/^vercel-test::snap_/);
+      const restored = await inst.restore!(cx("k-res"), { capture: cap.capture, into: { new: { name: "vm-2", spec: {} } } });
+      expect(restored.resource.name).toBe("vm-2");
+    } finally {
+      await mock.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("stamps canonical forge.* metadata, honors cx.ttlSeconds, derives accountIdentity, filters foreign sandboxes, and recovers via defaultLookupByAttempt", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vercel-std-"));
+    const mock = await startMockVercel(dir, 0, { disableOperationsLedger: true });
+    try {
+      mock.seedSandbox({ name: "foreign-unlabeled", status: "stopped" });
+      mock.seedSandbox({
+        name: "other-instance-vm",
+        status: "stopped",
+        metadata: { [SW_META_MANAGED]: "true", [SW_META_INSTANCE]: "vercel-other" },
+      });
+      mock.seedSandbox({
+        name: "unmanaged-vm",
+        status: "stopped",
+        metadata: { [SW_META_MANAGED]: "false", [SW_META_INSTANCE]: "vercel-std" },
+      });
+
+      const app = createVercelProvider({ base: mock.baseUrl });
+      const realNet = {
+        async http(_dest: string, req: { method: string; path: string; json?: unknown; headers?: Record<string, string> }): Promise<HttpResponse> {
+          const resp = await fetch(`${mock.baseUrl}${req.path}`, {
+            method: req.method,
+            headers: {
+              Authorization: `Bearer ${mock.token}`,
+              ...(req.json !== undefined ? { "Content-Type": "application/json" } : {}),
+              ...(req.headers ?? {}),
+            },
+            body: req.json !== undefined ? JSON.stringify(req.json) : undefined,
+            tls: { rejectUnauthorized: false },
+          } as RequestInit);
+          const buf = new Uint8Array(await resp.arrayBuffer());
+          const hdrs: Array<[string, string]> = [];
+          resp.headers.forEach((v, k) => hdrs.push([k, v]));
+          return {
+            status: resp.status,
+            headers: hdrs,
+            body: buf,
+            text: () => Buffer.from(buf).toString("utf8"),
+            json: <T>() => JSON.parse(Buffer.from(buf).toString("utf8")) as T,
+            header: (name: string) => resp.headers.get(name) ?? undefined,
+          };
+        },
+      } as unknown as Net;
+
+      const inst = await app.spec.configure(
+        { team_id: "team_vercel_7", project_id: "prj_1", vcpus: 2 },
+        { instance: "vercel-std", clock: { now: () => new Date(), isManual: () => false }, net: realNet },
+      );
+      const readCx = { instance: "vercel-std", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal };
+
+      const identity = await inst.accountIdentity!(readCx);
+      expect(identity).toEqual({ kind: "vercel", accountId: "team_vercel_7" });
+      const scope = deriveAccountScope(identity!.kind, identity!.accountId);
+      expect(scope).toMatch(/^[0-9a-f]{64}$/);
+      expect(scope).not.toContain(mock.token);
+
+      const leaseUntil = "2026-11-27T12:00:00Z";
+      const meta = buildForgeMetadata({
+        attemptKey: "k-vercel-alloc",
+        instanceId: "vercel-std",
+        daemon: { id: "dmn_v1" },
+        accountScope: scope,
+        leaseUntil,
+        reapAction: "delete",
+      });
+      const alloc = await inst.allocate!(
+        {
+          attempt: { operation: "op-v1", restart: 0, fence: 1 },
+          key: "k-vercel-alloc",
+          daemon: { id: "dmn_v1" },
+          capability: "machine.create.v1",
+          signal: new AbortController().signal,
+          metadata: meta,
+          ttlSeconds: 600,
+        },
+        { name: "owned-vm", spec: {} },
+      );
+      expect(mock.getSandbox("owned-vm")?.timeout).toBe(600_000);
+      expect(alloc.resource.metadata).toMatchObject({
+        [SW_META_MANAGED]: "true",
+        [SW_META_ATTEMPT]: "k-vercel-alloc",
+        [SW_META_OWNER_DAEMON]: "dmn_v1",
+        [SW_META_ACCOUNT_SCOPE]: scope,
+        [SW_META_LEASE_UNTIL]: leaseUntil,
+        [SW_META_REAP_ACTION]: "delete",
+        [SW_META_INSTANCE]: "vercel-std",
+      });
+
+      const inv = await inst.list(readCx, { names: [] });
+      expect(inv.resources.map((r) => r.name)).toEqual(["owned-vm"]);
+      expect(inv.resources[0]?.metadata).toMatchObject(meta);
+
+      // Foreign sandboxes cannot be started or deleted.
+      await expect(
+        inst.start!(
+          { attempt: { operation: "op-for", restart: 0, fence: 1 }, key: "k-for", daemon: {}, capability: "test", signal: new AbortController().signal },
+          { resource: "foreign-unlabeled" },
+        ),
+      ).rejects.toMatchObject({ reason: Reason.SW_PROVIDER_TARGET_ABSENT } satisfies Partial<Refusal>);
+
+      // Crash recovery via defaultLookupByAttempt without /operations ledger.
+      const allocLook = await inst.lookup!(
+        { attempt: { operation: "op-v1", restart: 0, fence: 1 }, key: "k-vercel-alloc", daemon: { id: "dmn_v1" }, signal: new AbortController().signal },
+        { verb: "allocate", request: { name: "owned-vm", spec: {} } },
+      );
+      expect(allocLook.kind).toBe("completed");
+      const missLook = await inst.lookup!(
+        { attempt: { operation: "op-v-miss", restart: 0, fence: 1 }, key: "k-vercel-miss", daemon: { id: "dmn_v1" }, signal: new AbortController().signal },
+        { verb: "allocate", request: { name: "missing-vm", spec: {} } },
+      );
+      expect(missLook.kind).toBe("absent");
+
+      await inst.start!(
+        { attempt: { operation: "op-v2", restart: 0, fence: 1 }, key: "k-vercel-start", daemon: { id: "dmn_v1" }, capability: "test", signal: new AbortController().signal },
+        { resource: "owned-vm" },
+      );
+      const startLook = await inst.lookup!(
+        { attempt: { operation: "op-v2", restart: 0, fence: 1 }, key: "k-vercel-start", daemon: { id: "dmn_v1" }, signal: new AbortController().signal },
+        { verb: "start", request: { resource: "owned-vm" } },
+      );
+      expect(startLook.kind).toBe("completed");
+
+      const stopped = await inst.stop!(
+        { attempt: { operation: "op-v3", restart: 0, fence: 1 }, key: "k-vercel-stop", daemon: { id: "dmn_v1" }, capability: "test", signal: new AbortController().signal },
+        { resource: "owned-vm" },
+      );
+      await inst.delete!(
+        { attempt: { operation: "op-v4", restart: 0, fence: 1 }, key: "k-vercel-del", daemon: { id: "dmn_v1" }, capability: "test", signal: new AbortController().signal },
+        { id: "owned-vm", generation: stopped.resource.generation },
+      );
+      const delLook = await inst.lookup!(
+        { attempt: { operation: "op-v4", restart: 0, fence: 1 }, key: "k-vercel-del", daemon: { id: "dmn_v1" }, signal: new AbortController().signal },
+        { verb: "delete", request: { id: "owned-vm" } },
+      );
+      expect(delLook.kind).toBe("completed");
+    } finally {
+      await mock.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

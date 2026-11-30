@@ -1,0 +1,19 @@
+# The catalogue's configuration: swd --print-registry composes every family over it, and
+# the generated Agent Skills, capability-name constants and descriptor counts read what it
+# prints (rust-r2.md, commit 23; development-loop-plan.md, phase 5). One host instance with
+# a guest path registers the machines family's every capability; the accounts, QA, work VPN
+# and compute families register on their adapters. Setting vpn.guards to "off" keeps the
+# printed capability set identical on macOS and Linux (otherwise macOS adds the host-only
+# vpn.setup.resolver-guards.v1 step). Printing the registry runs nothing, so the socket and
+# the guest binary are never reached.
+fleet:
+  local_name: catalogue
+vpn:
+  mode: managed
+  guards: "off"
+instances:
+  - id: local
+    kind: firecracker
+    configuration:
+      socket: /nonexistent/sw-machined.sock
+      forge: /nonexistent/forge

@@ -1,0 +1,88 @@
+//! The provider-neutral seam between core and the providers (core-and-federation.md,
+//! "Compute as instances of the nouns" and "Provider addition"; rust-r2.md, "forge-compute").
+//!
+//! - **Identities.** A provider instance is a kind and a configured ID. A resource has a
+//!   provider-shaped ID, a name, a Generation the provider moves on every change of identity
+//!   or state, and the instance that owns it.
+//! - **No universal provider.** An instance serves the consumer traits it implements:
+//!   [`Inventory`], [`Allocator`], [`Lifecycle`], [`Executor`], which runs a command in a
+//!   running machine and never starts one, [`WorkspaceFs`], its typed file and command calls,
+//!   and [`Captures`], and reports on the host it runs
+//!   on through [`HostReport`] and its readiness checklist through [`Ready`].
+//!   Each call returns the kernel's boxed [`EffectFuture`](sw_kernel_types::EffectFuture), so
+//!   the driver polls it on its runtime and the scenario world on its manual clock. A write takes an
+//!   [`OperationContext`] carrying the kernel's [`Attempt`](sw_kernel_types::Attempt) and its
+//!   [`AttemptKey`]. Its reconcile read takes a [`LookupContext`], which has no deadline, and
+//!   the request the write took. It answers the kernel's typed
+//!   [`Disposition`](sw_kernel_types::Disposition), so an absence without its proof cannot be
+//!   built.
+//! - **Factories.** A [`Factory`] holds the kind, its configuration schema, the [`Verb`]s it
+//!   serves and its constraints, and builds an [`Instance`] from a configuration
+//!   and the narrow [`Deps`]: a process runner, an HTTP client for Unix sockets, a secret
+//!   reader and a clock, each a trait. A provider reads the environment, the clock or the
+//!   filesystem only through them.
+//! - **No org-specific product.** The crate names nothing of any managed product: its stages, lifecycle
+//!   request, guest paths and busy probe live in the families (provider-kinds.md), and the
+//!   boundary check fails when one returns.
+//! - **Faults.** The deterministic fake and the conformance suite (`forge-conformance`) share
+//!   the fault points in [`faults`]; a provider that can take them exposes [`Faults`] on its
+//!   instance.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "tests: the ast-grep rule no-real-time-in-tests holds them to the time rule"
+    )
+)]
+
+mod daily_spend;
+mod deps;
+mod economics;
+mod error;
+mod factory;
+pub mod faults;
+mod identity;
+mod pressure;
+mod preview;
+mod ready;
+mod run;
+mod traits;
+pub mod workspace_fs;
+mod workspace_fs_fallback;
+
+pub use daily_spend::DailySpendTracker;
+pub use deps::{
+    Clock, Deps, HttpRequest, HttpResponse, HttpStream, HttpUpgrade, ManualClock, ProcessError,
+    ProcessOutput, ProcessRequest, ProcessRunner, SecretReader, SystemClock, Transfer, UnixHttp,
+};
+pub use economics::{
+    Allowance, BillingModel, DataJurisdiction, DataLocality, DataResidency, Economics,
+    EconomicsSource, LocalFreeEconomics, PriceTier, ProviderEconomics, QuotaWindow, Quotas,
+};
+pub use error::{ProviderError, ProviderRefusal, reason};
+pub use factory::{
+    Builder, Cost, Factory, Instance, InstanceConfig, InstanceRegistry, PlacementTerms,
+    RegistryError,
+};
+pub use faults::{Fault, FaultKind, Faults};
+pub use identity::{
+    Action, Allocation, CloneSource, Constraints, IdleAction, InstanceId, InvalidIdentity,
+    Isolation, LifecycleAction, MachineState, Persistence, Platform, Provenance, ProviderKind,
+    ReapAction, Resource, ResourceGeneration, ResourceId, Spec, Standing,
+};
+pub use pressure::{HostPressure, HostPressureSource, PressureBand};
+pub use preview::{Preview, PreviewAccess};
+pub use ready::{ReadinessReading, Ready};
+pub use run::{
+    ExecChunk, ExecControl, ExecIo, ExecSession, ExecStream, GuestPath, InvalidGuestPath, RunDir,
+    RunOutput, RunReply, RunRequest, Terminal, TerminalSize, TtyAttach,
+};
+pub use traits::{
+    AllocationPlan, AllocationReceipt, AllocationRequest, Allocator, AttemptKey, CaptureId,
+    CaptureReceipt, CaptureRequest, Captures, CheckLevel, CoverageScope, Executor, ExportedCapture,
+    HostCapacity, HostCheck, HostReport, ImportedCapture, Inventory, InventoryPage, InventoryQuery,
+    Lifecycle, LookupContext, OperationContext, PageCoverage, RestoreInto, TransitionReceipt,
+    TransitionRequest, Verb, capture_of, resource_of,
+};
+pub use workspace_fs::{WorkspaceFs, WorkspaceFsReply};
+pub use workspace_fs_fallback::ExecutorFsFallback;

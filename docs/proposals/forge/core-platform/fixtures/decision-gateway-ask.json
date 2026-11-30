@@ -1,0 +1,62 @@
+{
+  "contract_version": 9,
+  "id": "dec_01JDQ2B5C7E9G1J3K5N7Q9S1V3",
+  "question": {
+    "principal": "example@lab",
+    "action": "network.establish.v1",
+    "resources": [
+      "access:machine:docker/int-9313/gateway:lab"
+    ],
+    "destination": null,
+    "intent": {
+      "parent": null,
+      "key": "cli-01JDQ2B5C7E9G1J3L5N7Q9S1U2"
+    },
+    "delegation": null,
+    "effect_class": "reconcilable_write",
+    "facts": {}
+  },
+  "layers": [
+    {
+      "layer": "default",
+      "source": "builtin@0.41.0",
+      "statement": "writes-ask",
+      "effect": "ask",
+      "join": "ask"
+    },
+    {
+      "layer": "user",
+      "source": "~/.config/vsware-env/policy.yaml",
+      "statement": null,
+      "effect": "none",
+      "join": "ask"
+    },
+    {
+      "layer": "saved",
+      "source": "~/.config/vsware-env/approvals.json",
+      "statement": "no saved rule covers access:machine:docker/int-9313/gateway:lab",
+      "effect": "none",
+      "join": "ask"
+    }
+  ],
+  "outcome": "ask",
+  "ask": {
+    "operation": "op_01JDQ2B5C9K1M3P5R7T9V1X3Z6",
+    "to": "example@lab",
+    "from_layer": "default",
+    "replies": [
+      "once",
+      "always",
+      "reject"
+    ],
+    "save_pattern": "network.establish.* for example@lab on access:machine:docker/*/gateway:lab",
+    "save_scope": "user",
+    "deadline": "2026-11-21T13:00:00Z",
+    "on_expiry": "deny"
+  },
+  "evaluated_at": "2026-11-21T12:00:00Z",
+  "pinned": {
+    "policy": "sha256:6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b"
+  },
+  "_note": "Track F0 gateway access ask (facts-and-offers.md, decision 9): the first ssh-forward plan asks for access:machine:<guest>/gateway:<id>, using the same Decision shape as D2."
+}

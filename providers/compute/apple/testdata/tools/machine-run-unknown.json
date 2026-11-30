@@ -1,0 +1,15 @@
+{
+  "recorded": "2026-11-07 on the Mac, container 1.4.1, macOS 27.0.1",
+  "argv": [
+    "/usr/local/bin/container",
+    "machine",
+    "run",
+    "-n",
+    "nonexistent-x",
+    "--",
+    "/usr/bin/true"
+  ],
+  "status": 1,
+  "stdout": "",
+  "stderr": "Error: failed to boot container machine (cause: \"notFound: \"container machine with ID nonexistent-x not found\"\")"
+}

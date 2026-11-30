@@ -1,0 +1,80 @@
+{
+  "apply": {
+    "configuration": "sha256:91852794fa0bb4fc379f4a37693de7f40c2fce5df737eeff2184107bf68956e8",
+    "expires": "2026-11-03T15:11:20Z",
+    "instance": "sandbox",
+    "memory_mib": 4096,
+    "owner": "dmn_00000000000000000000000001",
+    "plan_digest": "sha256:0065890e571274f21ddb5bb12ebf98ffbb20390f041046407babd350e913ea9a",
+    "requirements": {
+      "architecture": "amd64",
+      "isolation": "vm",
+      "memory_mib": 4096,
+      "persistence": "persistent"
+    },
+    "resource_generation": 0
+  },
+  "candidates": [
+    {
+      "accepted": false,
+      "available_mib": 0,
+      "configuration": "sha256:d49b47ed789390eb3808a0ad97018803116132a3924de1210bfbcf49f98d193e",
+      "cost": null,
+      "cost_known": false,
+      "generation": 0,
+      "instance": "local",
+      "kind": "host-fake",
+      "owner": "dmn_00000000000000000000000001",
+      "reasons": [
+        {
+          "code": "capacity_unknown",
+          "detail": "its capacity is unknown, so no admission can be atomic; state placement.capacity_mib in providers.yaml"
+        }
+      ]
+    },
+    {
+      "accepted": true,
+      "available_mib": 16384,
+      "configuration": "sha256:91852794fa0bb4fc379f4a37693de7f40c2fce5df737eeff2184107bf68956e8",
+      "cost": {
+        "currency": "EUR",
+        "per_hour": 0.12
+      },
+      "cost_known": true,
+      "generation": 0,
+      "instance": "sandbox",
+      "kind": "fake",
+      "owner": "dmn_00000000000000000000000001",
+      "reasons": []
+    }
+  ],
+  "contract_version": 9,
+  "expires": "2026-11-03T15:11:20Z",
+  "plan_digest": "sha256:0065890e571274f21ddb5bb12ebf98ffbb20390f041046407babd350e913ea9a",
+  "read": [
+    {
+      "configuration": "sha256:d49b47ed789390eb3808a0ad97018803116132a3924de1210bfbcf49f98d193e",
+      "generation": 0,
+      "instance": "local",
+      "owner": "dmn_00000000000000000000000001"
+    },
+    {
+      "configuration": "sha256:91852794fa0bb4fc379f4a37693de7f40c2fce5df737eeff2184107bf68956e8",
+      "generation": 0,
+      "instance": "sandbox",
+      "owner": "dmn_00000000000000000000000001"
+    }
+  ],
+  "read_at": "2026-11-03T15:09:20Z",
+  "requirements": {
+    "architecture": "amd64",
+    "isolation": "vm",
+    "memory_mib": 4096,
+    "persistence": "persistent"
+  },
+  "selected": {
+    "instance": "sandbox",
+    "owner": "dmn_00000000000000000000000001"
+  }
+}
+

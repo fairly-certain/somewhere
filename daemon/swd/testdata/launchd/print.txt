@@ -1,0 +1,30 @@
+gui/501/dev.fairlycertain.somewhere.swd = {
+	active count = 1
+	path = /Users/person/Library/LaunchAgents/dev.fairlycertain.somewhere.swd.plist
+	type = LaunchAgent
+	state = running
+
+	program = /Users/person/.local/bin/forged
+	arguments = {
+		/Users/person/.local/bin/forged
+		--tailnet
+		--forge
+		/Users/person/.local/bin/forge
+	}
+
+	stdout path = /Users/person/.local/state/somewhere/swd.log
+	stderr path = /Users/person/.local/state/somewhere/swd.log
+	default environment = {
+		PATH => /usr/bin:/bin:/usr/sbin:/sbin
+	}
+
+	domain = gui/501 [100020]
+	asid = 100020
+	minimum runtime = 10
+	exit timeout = 5
+	runs = 2
+	pid = 6072
+	immediate reason = ipc (socket)
+	forks = 11733
+	execs = 1
+	initialized = 1

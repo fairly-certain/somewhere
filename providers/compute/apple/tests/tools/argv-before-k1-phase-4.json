@@ -1,0 +1,160 @@
+{
+  "user me": [
+    {
+      "run": "facts in stack/services/api",
+      "argv": [
+        "/usr/local/bin/container",
+        "exec",
+        "-u",
+        "me",
+        "-w",
+        "/home/me/stack/services/api",
+        "-e",
+        "PATH=/home/me/.local/bin:/usr/local/bin:/usr/bin:/bin",
+        "-e",
+        "SOMEWHERE_MACHINE=int-0004",
+        "-e",
+        "SOMEWHERE_TICKET=INT-0004",
+        "int-0004-b280ca",
+        "/bin/sh",
+        "-c",
+        "exec \"$0\" \"$@\"",
+        "forge",
+        "stack",
+        "facts",
+        "-o",
+        "json"
+      ]
+    },
+    {
+      "run": "facts at home",
+      "argv": [
+        "/usr/local/bin/container",
+        "exec",
+        "-u",
+        "me",
+        "-w",
+        "/home/me",
+        "-e",
+        "PATH=/home/me/.local/bin:/usr/local/bin:/usr/bin:/bin",
+        "-e",
+        "SOMEWHERE_MACHINE=int-0004",
+        "-e",
+        "SOMEWHERE_TICKET=INT-0004",
+        "int-0004-b280ca",
+        "/bin/sh",
+        "-c",
+        "exec \"$0\" \"$@\"",
+        "forge",
+        "stack",
+        "facts",
+        "-o",
+        "json"
+      ]
+    },
+    {
+      "run": "busy probe",
+      "argv": [
+        "/usr/local/bin/container",
+        "exec",
+        "-u",
+        "me",
+        "-w",
+        "/home/me",
+        "-e",
+        "PATH=/home/me/.local/bin:/usr/local/bin:/usr/bin:/bin",
+        "-e",
+        "SOMEWHERE_MACHINE=int-0004",
+        "-e",
+        "SOMEWHERE_TICKET=INT-0004",
+        "int-0004-b280ca",
+        "/bin/sh",
+        "-c",
+        "exec \"$0\" \"$@\"",
+        "sh",
+        "-c",
+        "\nif command -v tmux >/dev/null 2>&1 && [ \"$(tmux list-clients 2>/dev/null | wc -l)\" -gt 0 ]; then echo \"busy tmux-client\"; exit 0; fi\nif [ \"$(who 2>/dev/null | grep -v '(tmux(' | wc -l)\" -gt 0 ]; then echo \"busy login-session\"; exit 0; fi\nif command -v ss >/dev/null 2>&1; then\n  peers=$(ss -Htn state established \"( sport = :$1 or sport = :$2 )\" 2>/dev/null | awk '{print $4}' | grep -v -E '^(127\\.|\\[::1\\]|::1)' | wc -l)\n  if [ \"$peers\" -gt 0 ]; then echo \"busy http-client\"; exit 0; fi\nfi\nload=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo 0)\nif awk -v l=\"$load\" -v t=\"$3\" 'BEGIN{exit !(l+0 >= t+0)}'; then echo \"busy load-$load\"; exit 0; fi\nuptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0)\necho \"idle ${uptime%.*}\"\n",
+        "forge-idle-probe",
+        "8080",
+        "30000",
+        "2.0"
+      ]
+    }
+  ],
+  "no user": [
+    {
+      "run": "facts in stack/services/api",
+      "argv": [
+        "/usr/local/bin/container",
+        "exec",
+        "-w",
+        "/root/stack/services/api",
+        "-e",
+        "PATH=/root/.local/bin:/usr/local/bin:/usr/bin:/bin",
+        "-e",
+        "SOMEWHERE_MACHINE=int-0004",
+        "-e",
+        "SOMEWHERE_TICKET=INT-0004",
+        "int-0004-b280ca",
+        "/bin/sh",
+        "-c",
+        "exec \"$0\" \"$@\"",
+        "forge",
+        "stack",
+        "facts",
+        "-o",
+        "json"
+      ]
+    },
+    {
+      "run": "facts at home",
+      "argv": [
+        "/usr/local/bin/container",
+        "exec",
+        "-w",
+        "/root",
+        "-e",
+        "PATH=/root/.local/bin:/usr/local/bin:/usr/bin:/bin",
+        "-e",
+        "SOMEWHERE_MACHINE=int-0004",
+        "-e",
+        "SOMEWHERE_TICKET=INT-0004",
+        "int-0004-b280ca",
+        "/bin/sh",
+        "-c",
+        "exec \"$0\" \"$@\"",
+        "forge",
+        "stack",
+        "facts",
+        "-o",
+        "json"
+      ]
+    },
+    {
+      "run": "busy probe",
+      "argv": [
+        "/usr/local/bin/container",
+        "exec",
+        "-w",
+        "/root",
+        "-e",
+        "PATH=/root/.local/bin:/usr/local/bin:/usr/bin:/bin",
+        "-e",
+        "SOMEWHERE_MACHINE=int-0004",
+        "-e",
+        "SOMEWHERE_TICKET=INT-0004",
+        "int-0004-b280ca",
+        "/bin/sh",
+        "-c",
+        "exec \"$0\" \"$@\"",
+        "sh",
+        "-c",
+        "\nif command -v tmux >/dev/null 2>&1 && [ \"$(tmux list-clients 2>/dev/null | wc -l)\" -gt 0 ]; then echo \"busy tmux-client\"; exit 0; fi\nif [ \"$(who 2>/dev/null | grep -v '(tmux(' | wc -l)\" -gt 0 ]; then echo \"busy login-session\"; exit 0; fi\nif command -v ss >/dev/null 2>&1; then\n  peers=$(ss -Htn state established \"( sport = :$1 or sport = :$2 )\" 2>/dev/null | awk '{print $4}' | grep -v -E '^(127\\.|\\[::1\\]|::1)' | wc -l)\n  if [ \"$peers\" -gt 0 ]; then echo \"busy http-client\"; exit 0; fi\nfi\nload=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo 0)\nif awk -v l=\"$load\" -v t=\"$3\" 'BEGIN{exit !(l+0 >= t+0)}'; then echo \"busy load-$load\"; exit 0; fi\nuptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0)\necho \"idle ${uptime%.*}\"\n",
+        "forge-idle-probe",
+        "8080",
+        "30000",
+        "2.0"
+      ]
+    }
+  ]
+}

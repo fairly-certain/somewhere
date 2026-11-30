@@ -1,0 +1,153 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/updater"
+)
+
+// stagedUpdater is an UpdateService that records the options it is given.
+type stagedUpdater struct {
+	fakeUpdater
+	opts      updater.InstallOptions
+	checkOpts updater.InstallOptions
+	result    updater.Result
+	finalized bool
+}
+
+func (s *stagedUpdater) InstallWithOptions(_ context.Context, opts updater.InstallOptions) (updater.Result, error) {
+	s.opts = opts
+	return s.result, nil
+}
+
+func (s *stagedUpdater) CheckWithOptions(_ context.Context, opts updater.InstallOptions) (updater.Status, error) {
+	s.checkOpts = opts
+	return updater.Status{Current: "v1.0.0", Available: "v1.1.0-beta.1", UpdateAvailable: true, Channel: opts.Channel}, nil
+}
+
+func (s *stagedUpdater) FinalizePrivileged(context.Context) (updater.Result, error) {
+	s.finalized = true
+	return updater.Result{Version: "v1.1.0", ActivePath: "/tmp/forge"}, nil
+}
+
+func runUpdate(t *testing.T, service UpdateService, args ...string) (string, error) {
+	t.Helper()
+	var out bytes.Buffer
+	command := NewRootCommand(Dependencies{Out: &out, ErrOut: &out, Updater: service})
+	command.SetArgs(args)
+	err := command.Execute()
+	return out.String(), err
+}
+
+func TestUpdateFlagsReachTheUpdater(t *testing.T) {
+	service := &stagedUpdater{result: updater.Result{Version: "v1.1.0", ActivePath: "/tmp/forge"}}
+	if _, err := runUpdate(t, service, "update", "--channel", "beta", "--mirror-url", "https://mirror.example/forge", "--wait-for-drain", "--if-idle", "--apply-daemon"); err != nil {
+		t.Fatal(err)
+	}
+	want := updater.InstallOptions{Channel: "beta", MirrorURL: "https://mirror.example/forge", WaitForDrain: true, IfIdle: true, ApplyDaemon: true}
+	if service.opts != want {
+		t.Fatalf("options = %+v, want %+v", service.opts, want)
+	}
+	if _, err := runUpdate(t, service, "update", "--stage-only", "--version", "v1.1.0"); err != nil {
+		t.Fatal(err)
+	}
+	if want := (updater.InstallOptions{Version: "v1.1.0", StageOnly: true}); service.opts != want {
+		t.Fatalf("options = %+v, want %+v", service.opts, want)
+	}
+	if _, err := runUpdate(t, service, "update", "--check", "--channel", "canary"); err != nil {
+		t.Fatal(err)
+	}
+	if service.checkOpts.Channel != "canary" {
+		t.Fatalf("check options = %+v", service.checkOpts)
+	}
+}
+
+func TestUpdateRefusesContradictoryOrUnknownFlags(t *testing.T) {
+	service := &stagedUpdater{}
+	for name, args := range map[string][]string{
+		"stage-only with if-idle":        {"update", "--stage-only", "--if-idle"},
+		"stage-only with wait-for-drain": {"update", "--stage-only", "--wait-for-drain"},
+		"check with stage-only":          {"update", "--check", "--stage-only"},
+		"from with channel":              {"update", "--from", "dist", "--channel", "beta"},
+		"unknown channel":                {"update", "--channel", "nightly"},
+		"local is not a channel":         {"update", "--channel", "local"},
+	} {
+		if _, err := runUpdate(t, service, args...); err == nil || !strings.Contains(err.Error(), "SW_UPDATE_") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// An updater that cannot honour the flags says so rather than ignoring them.
+	if _, err := runUpdate(t, &fakeUpdater{}, "update", "--stage-only"); err == nil || !strings.Contains(err.Error(), "SW_UPDATE_INTERNAL") {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestUpdateReportsStagedDeferredAndPendingPrivilegedReleases(t *testing.T) {
+	for name, c := range map[string]struct {
+		result updater.Result
+		args   []string
+		text   string
+		json   string
+	}{
+		"staged": {
+			updater.Result{Version: "v1.1.0", ActivePath: "/home/dev/.local/bin/forge", ReleaseDir: "/r/v1.1.0-abc", Staged: true},
+			[]string{"update", "--stage-only"},
+			"Staged Somewhere v1.1.0 at /r/v1.1.0-abc. Run sw update to apply it.\n",
+			"\"staged\": true",
+		},
+		"deferred": {
+			updater.Result{Version: "v1.1.0", ActivePath: "/p", ReleaseDir: "/r/v1.1.0-abc", Staged: true, Deferred: true, DeferReason: "a VPN sign-in is waiting for a code"},
+			[]string{"update", "--if-idle"},
+			"Staged Somewhere v1.1.0 at /r/v1.1.0-abc; the update is deferred: a VPN sign-in is waiting for a code. Run sw update to apply it.\n",
+			"\"defer_reason\": \"a VPN sign-in is waiting for a code\"",
+		},
+		"privileged": {
+			updater.Result{Version: "v1.1.0", ActivePath: "/p", PendingPrivileged: true, PrivilegedHint: updater.PrivilegedFinalizeHint},
+			[]string{"update", "--apply-daemon"},
+			"Installed Somewhere v1.1.0 at /p\nA root-owned helper changed. Install it with: sudo somewhere update finalize-privileged\n",
+			"\"privileged_hint\": \"sudo somewhere update finalize-privileged\"",
+		},
+	} {
+		text, err := runUpdate(t, &stagedUpdater{result: c.result}, append(append([]string{}, c.args...), "--output", "table")...)
+		if err != nil || text != c.text {
+			t.Errorf("%s: %q, %v", name, text, err)
+		}
+		out, err := runUpdate(t, &stagedUpdater{result: c.result}, append(append([]string{}, c.args...), "--output", "json")...)
+		if err != nil || !strings.Contains(out, c.json) {
+			t.Errorf("%s json: %q, %v", name, out, err)
+		}
+		quiet, err := runUpdate(t, &stagedUpdater{result: c.result}, append(append([]string{}, c.args...), "--output", "quiet")...)
+		if err != nil || quiet != "v1.1.0\n" {
+			t.Errorf("%s quiet: %q, %v", name, quiet, err)
+		}
+	}
+}
+
+func TestUpdateFinalizePrivilegedRoutesToTheUpdater(t *testing.T) {
+	service := &stagedUpdater{}
+	out, err := runUpdate(t, service, "update", "finalize-privileged")
+	if err != nil || !service.finalized || !strings.Contains(out, "Installed the privileged helpers of Somewhere v1.1.0") {
+		t.Fatalf("%q %v finalized=%t", out, err, service.finalized)
+	}
+	if _, err := runUpdate(t, &fakeUpdater{}, "update", "finalize-privileged"); err == nil || !strings.Contains(err.Error(), "SW_UPDATE_INTERNAL") {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestPromoteReleaseManifestCommandWritesThePromotedManifest(t *testing.T) {
+	t.Parallel()
+	var out bytes.Buffer
+	command := NewRootCommand(Dependencies{Out: &out, ErrOut: &out})
+	command.SetArgs([]string{"internal", "promote-release-manifest", "--in", "/nonexistent/in.json", "--dir", t.TempDir(), "--version", "v1.0.0", "--channel", "stable", "--out", t.TempDir() + "/out.json"})
+	if err := command.Execute(); err == nil || !strings.Contains(err.Error(), "SW_UPDATE_MANIFEST_MISSING") {
+		t.Fatalf("a missing source manifest: %v", err)
+	}
+	command = NewRootCommand(Dependencies{Out: &out, ErrOut: &out})
+	command.SetArgs([]string{"internal", "promote-release-manifest", "--channel", "stable"})
+	if err := command.Execute(); err == nil || !strings.Contains(err.Error(), "SW_UPDATE_PROMOTE_INVALID") {
+		t.Fatalf("missing flags: %v", err)
+	}
+}

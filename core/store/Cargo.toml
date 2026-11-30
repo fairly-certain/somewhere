@@ -1,0 +1,30 @@
+[package]
+name = "sw-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The SQLite layer the daemon and the client core share: the advisory lock, typed transactions, the record catalogue with schema digests, the disk headroom, and no migrations."
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The power-loss sweep's planted bug: Full transactions under a folder commit unsynced
+# (faults.rs). Never enabled in forged's graph; the boundary check enforces it.
+faults = []
+
+[dependencies]
+sw-digest = { path = "../../core/digest" }
+jiff.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# The power-loss VFS: what a commit asks of the disk, and what a power loss leaves.
+sw-power-loss = { path = "../../testing/power-loss" }
+# The store's own tests report its durable writes to the power-loss model (faults.rs).
+sw-store = { path = ".", features = ["faults"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

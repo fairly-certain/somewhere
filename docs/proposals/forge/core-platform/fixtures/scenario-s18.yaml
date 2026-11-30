@@ -1,0 +1,80 @@
+# Scenario S18 as data: "Restore a copy that holds an open write". The acceptance test of the
+# restore's reconciliation (durability/checkpoint.md, "The restore's ownership transfer";
+# finding F59). A copy of the store is taken once a stop is accepted and before it begins.
+# The original runs the stop after the copy, and then its host is lost. The copy is restored,
+# a person establishes its ownership, and the daemon is killed before any open write is
+# looked up.
+#
+# The provider lists what it holds and forgets attempts, so a stop asked again is a second
+# stop. Only the lookup the establishment owes keeps the stop to one effect.
+#
+# "With the daemon killed at every journal boundary" is the crash sweep, which kills at each
+# distinct boundary of this file and checks the thirteen invariants after every step.
+
+scenario: S18
+noun: [Operation, Lease]
+gate: [M6]
+
+setup:
+  daemons:
+    - id: dmn_A                                 # a provider that can only list what it sees
+      epoch: 1
+      provider: fake-evidence
+      provider_class: evidence_only
+      attempts: forgotten
+      machines: [{ name: evidence/int-9600, state: running, generation: 3 }]
+  principals:
+    - example@mac
+  saved_approvals:
+    - { principal: example@mac, action: "machine.*", resources: [evidence/int-9600], scope: user }
+  capabilities:
+    - { name: machine.stop.v1, effect: reconcilable_write }
+
+steps:
+  - name: a copy of the store is taken once the stop is accepted, and the original runs the stop
+    fault: { copy_store: { daemon: dmn_A, key: stop-1, after_entry: intent } }
+    client: cli
+    submit:
+      principal: example@mac
+      key: stop-1
+      capability: machine.stop.v1
+      arguments: { machine: evidence/int-9600 }
+    expect:
+      operation_state: { key: stop-1, state: succeeded }
+      truth: { operation: stop-1, effects: 1 }
+
+  - name: the original host is lost, and the copy restores as a new incarnation that writes nothing
+    restore: { daemon: dmn_A }
+    expect:
+      operation_state: { key: stop-1, state: accepted }
+      truth: { operation: stop-1, effects: 1 }
+      owner: { resource: evidence/int-9600, state: waiting, held: true, owns: [stop-1] }
+
+  - name: a person establishes ownership and the daemon dies before the stop is looked up
+    establish:
+      daemon: dmn_A
+      evidence: The original host is powered off and its tailnet node is removed.
+      author: example@mac
+      kill_after: result
+    expect:
+      operation_state: { key: stop-1, state: succeeded }
+      disposition: { operation: stop-1, kind: completed }
+      truth: { operation: stop-1, effects: 1 }
+      owner: { resource: evidence/int-9600, state: waiting, held: true, owns: [stop-1] }
+
+invariants:
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - accepted_work_has_one_owner
+  - no_second_effect_without_absence
+  - unknown_retains_ownership
+
+pass:
+  - owners(resource=evidence/int-9600).count == 1
+  - operations.get(key=stop-1).state == succeeded
+  - provider.truth.effects(operation=stop-1).count == 1

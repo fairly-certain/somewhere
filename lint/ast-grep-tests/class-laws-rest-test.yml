@@ -1,0 +1,94 @@
+# ast-grep test applies no file globs: the rules' homes, families/*/tests/classes.rs and
+# families/*/tests/world/, are proved by make ast-grep over the tree.
+id: no-hand-written-rest-check
+valid:
+  - |
+    async fn observe(&self) -> Value { laws::come_to_rest(self).await; json!({"pool": rows}) }
+  - |
+    fn f(op: &Operation) -> bool { matches!(op.state, OperationState::Settled(_)) || op.settled() }
+  # A builder method of the same name, as a LeaseDecl's.
+  - |
+    fn f() -> LeaseDecl { machine_lease().owned().waiting() }
+  - |
+    fn f() { let lease = decl.leases[0].clone().waiting(); assert!(lease.waits); }
+  - |
+    fn f() { assert!(matches!(lease.waiting(), x)); }
+  - |
+    fn f(w: &World) { let waiting = w.queue(); let n = waiting.len(); }
+  - |
+    fn f() { let fake = json!({"machine": "int-1", "state": "stopped"}); let s = "a wait"; }
+  - |
+    fn f(row: &Value) -> &Value { &row["machine"] }
+invalid:
+  - |
+    fn f(op: &Operation) -> bool { matches!(op.state, OperationState::Settled(_)) || op.awaiting || op.waiting.is_some() }
+  - |
+    fn f(op: &Operation, now: Timestamp) -> bool { op.waiting.as_ref().filter(|_| op.awaiting).is_some() }
+  - |
+    fn f(read: &OperationRead) -> bool { read.record.awaiting }
+  - |
+    fn f(op: &Operation) -> bool { let Operation { waiting, .. } = op; waiting.is_some() }
+  - |
+    fn f(op: &Operation) -> bool { let Operation { waiting: w, .. } = op; w.is_some() }
+  - |
+    fn f(op: &Operation) -> bool { op.state == OperationState::Live(Live::Waiting) }
+  - |
+    fn f(op: &Operation) -> bool { matches!(op.state, OperationState::Live(sw_kernel::Live::Waiting)) }
+  # A glob import, then the bare name.
+  - |
+    fn f(op: &Operation) -> bool { use sw_kernel::Live::*; op.state == OperationState::Live(Waiting) }
+  # An alias.
+  - |
+    fn f(op: &Operation) -> bool { use sw_kernel::Live as L; matches!(op.state, OperationState::Live(L::Running)) }
+  - |
+    fn f(op: &Operation) -> bool { op.state.as_str() == "waiting" }
+  - |
+    fn f(op: &Operation) -> bool { format!("{:?}", op.state).contains("Waiting") }
+  - |
+    fn f(row: &Value) -> bool { row["state"] != "running" }
+  - |
+    fn f(rows: &[Value]) { assert!(rows.iter().all(|r| r["state"] == "succeeded")); }
+  - |
+    fn f(op: &Operation) { assert!(op.awaiting, "{:?}", op.state); }
+  - |
+    fn f(op: &Operation) { assert!(matches!(op.state, OperationState::Live(Live :: Waiting))); }
+  - |
+    fn f(w: &Option<Waiting>) {}
+  - |
+    fn f(op: &Operation) -> bool { op.settled() || !op.effect_open }
+  - |
+    fn f(ops: &[Operation]) -> bool { ops.iter().all(|o| o.runs > 0) }
+  - |
+    fn f(op: &Operation) -> bool { format!("{:?}", op.state).contains(concat!("Wa", "iting")) }
+  - |
+    fn f(op: &Operation) { assert!(op.effect_open); }
+---
+id: no-hand-written-driver-loop
+valid:
+  - |
+    impl laws::Driven for World {
+        async fn restless(&self) -> Vec<String> { self.daemon.restless().await.expect("left").iter().map(ToString::to_string).collect() }
+        async fn step(&self) { self.daemon.tick(); }
+    }
+  - |
+    impl sw_verb::laws::Driven for Driver { async fn step(&self) { let d = &self.daemon; d.tick(); } }
+  - |
+    async fn until(daemon: &Daemon) { laws::until(&Driver::of(daemon), "x", || async { true }).await; }
+  - |
+    fn f(clock: &ManualClock) { clock.advance(SignedDuration::from_mins(11)); }
+invalid:
+  - |
+    async fn quiet(&self) { for _ in 0..400 { if done().await { return; } self.daemon.tick(); } }
+  - |
+    impl World { async fn quiet(&self) { loop { self.0.tick(); } } }
+  - |
+    async fn f(d: &Daemon) -> bool { d.restless().await.unwrap().is_empty() }
+  - |
+    fn f(k: &Kernel, now: Timestamp) -> bool { k.owed(now).is_empty() }
+  # The step as a function value.
+  - |
+    fn f(d: &Daemon) { let step = Daemon::tick; step(d); }
+  - |
+    fn f(ds: &[Daemon]) { ds.iter().for_each(sw_core::Daemon::tick); }
+  - |
+    impl laws::World for World { async fn observe(&self) -> Value { self.daemon.tick(); Value::Null } }

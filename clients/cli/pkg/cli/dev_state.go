@@ -1,0 +1,317 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/fairly-certain/somewhere/clients/cli/internal/edgeio"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
+	"github.com/spf13/cobra"
+)
+
+const (
+	devStateFileName   = "sw-remote-dev.env"
+	devDefaultRepoDir  = "/workspace/somewhere"
+	devDefaultProvider = "boat-dev"
+	devDefaultPullBase = "main"
+	devDefaultBP       = "blueprints/somewhere-dev.env.ts"
+)
+
+type devState struct {
+	Target       string `json:"target" yaml:"target"`
+	RepoDir      string `json:"repo_dir" yaml:"repo_dir"`
+	BaseSHA      string `json:"base_sha,omitempty" yaml:"base_sha,omitempty"`
+	WorktreePath string `json:"worktree_path,omitempty" yaml:"worktree_path,omitempty"`
+}
+
+type devStatusResult struct {
+	Bound     bool   `json:"bound" yaml:"bound"`
+	Target    string `json:"target,omitempty" yaml:"target,omitempty"`
+	RepoDir   string `json:"repo_dir,omitempty" yaml:"repo_dir,omitempty"`
+	BaseSHA   string `json:"base_sha,omitempty" yaml:"base_sha,omitempty"`
+	StateFile string `json:"state_file" yaml:"state_file"`
+}
+
+type devUpResult struct {
+	Target    string `json:"target" yaml:"target"`
+	Provider  string `json:"provider,omitempty" yaml:"provider,omitempty"`
+	Name      string `json:"name,omitempty" yaml:"name,omitempty"`
+	RepoDir   string `json:"repo_dir" yaml:"repo_dir"`
+	StateFile string `json:"state_file" yaml:"state_file"`
+	DryRun    bool   `json:"dry_run,omitempty" yaml:"dry_run,omitempty"`
+}
+
+type devSyncResult struct {
+	Target    string `json:"target" yaml:"target"`
+	RepoDir   string `json:"repo_dir" yaml:"repo_dir"`
+	BaseSHA   string `json:"base_sha,omitempty" yaml:"base_sha,omitempty"`
+	HeadSHA   string `json:"head_sha" yaml:"head_sha"`
+	Files     int    `json:"files,omitempty" yaml:"files,omitempty"`
+	Bytes     int64  `json:"bytes,omitempty" yaml:"bytes,omitempty"`
+	SHA256    string `json:"sha256,omitempty" yaml:"sha256,omitempty"`
+	DryRun    bool   `json:"dry_run,omitempty" yaml:"dry_run,omitempty"`
+	StateFile string `json:"state_file,omitempty" yaml:"state_file,omitempty"`
+}
+
+type devDownResult struct {
+	Bound     bool   `json:"bound" yaml:"bound"`
+	Target    string `json:"target,omitempty" yaml:"target,omitempty"`
+	StateFile string `json:"state_file" yaml:"state_file"`
+	DryRun    bool   `json:"dry_run,omitempty" yaml:"dry_run,omitempty"`
+}
+
+type devGCEntry struct {
+	Target       string `json:"target" yaml:"target"`
+	WorktreePath string `json:"worktree_path,omitempty" yaml:"worktree_path,omitempty"`
+	Reason       string `json:"reason,omitempty" yaml:"reason,omitempty"`
+	Error        string `json:"error,omitempty" yaml:"error,omitempty"`
+}
+
+type devGCResult struct {
+	DryRun    bool         `json:"dry_run,omitempty" yaml:"dry_run,omitempty"`
+	Kept      []devGCEntry `json:"kept,omitempty" yaml:"kept,omitempty"`
+	Orphans   []devGCEntry `json:"orphans,omitempty" yaml:"orphans,omitempty"`
+	Destroyed []devGCEntry `json:"destroyed,omitempty" yaml:"destroyed,omitempty"`
+	Failed    []devGCEntry `json:"failed,omitempty" yaml:"failed,omitempty"`
+}
+
+type devPullBranchResult struct {
+	Target       string `json:"target" yaml:"target"`
+	RepoDir      string `json:"repo_dir" yaml:"repo_dir"`
+	Branch       string `json:"branch,omitempty" yaml:"branch,omitempty"`
+	Base         string `json:"base" yaml:"base"`
+	TipSHA       string `json:"tip_sha,omitempty" yaml:"tip_sha,omitempty"`
+	Ahead        int    `json:"ahead,omitempty" yaml:"ahead,omitempty"`
+	Lane         string `json:"lane,omitempty" yaml:"lane,omitempty"`
+	WorktreePath string `json:"worktree_path,omitempty" yaml:"worktree_path,omitempty"`
+	DryRun       bool   `json:"dry_run,omitempty" yaml:"dry_run,omitempty"`
+}
+
+type devSnapshotRefreshResult struct {
+	Instance         string   `json:"instance" yaml:"instance"`
+	BaseInstance     string   `json:"base_instance" yaml:"base_instance"`
+	TempTarget       string   `json:"temp_target" yaml:"temp_target"`
+	HeadSHA          string   `json:"head_sha" yaml:"head_sha"`
+	ConfigPath       string   `json:"config_path" yaml:"config_path"`
+	PreviousSnapshot string   `json:"previous_snapshot,omitempty" yaml:"previous_snapshot,omitempty"`
+	NewSnapshot      string   `json:"new_snapshot,omitempty" yaml:"new_snapshot,omitempty"`
+	TempDestroyed    bool     `json:"temp_destroyed,omitempty" yaml:"temp_destroyed,omitempty"`
+	Steps            []string `json:"steps,omitempty" yaml:"steps,omitempty"`
+	DryRun           bool     `json:"dry_run,omitempty" yaml:"dry_run,omitempty"`
+}
+
+func resolveGitContext(ctx context.Context, r runner.Runner) (repoRoot, gitDir, headSHA string, err error) {
+	if r == nil {
+		r = runner.ExecRunner{}
+	}
+	res, err := r.Run(ctx, runner.Command{Name: "git", Args: []string{"rev-parse", "--show-toplevel", "--git-dir", "HEAD"}})
+	if err != nil {
+		return "", "", "", clierror.New("SW_DEV_NOT_GIT", "not inside a Git repository").WithCause(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(res.Stdout)), "\n")
+	if len(lines) < 3 {
+		return "", "", "", clierror.New("SW_DEV_NOT_GIT", "unexpected git rev-parse output")
+	}
+	repoRoot = strings.TrimSpace(lines[0])
+	gitDir = strings.TrimSpace(lines[1])
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(repoRoot, gitDir)
+	}
+	headSHA = strings.TrimSpace(lines[2])
+	return repoRoot, gitDir, headSHA, nil
+}
+
+func devStatePath(gitDir string) string {
+	return filepath.Join(gitDir, devStateFileName)
+}
+
+func loadDevState(path string) (devState, bool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return devState{}, false, nil
+		}
+		return devState{}, false, err
+	}
+	return parseDevStateBytes(path, data)
+}
+
+func parseDevStateBytes(path string, data []byte) (devState, bool, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return devState{}, false, nil
+	}
+	if trimmed[0] == '{' {
+		var st devState
+		if err := json.Unmarshal(trimmed, &st); err != nil {
+			return devState{}, false, err
+		}
+		return st, strings.TrimSpace(st.Target) != "", nil
+	}
+	var st devState
+	for line := range strings.SplitSeq(string(data), "\n") {
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			return devState{}, false, clierror.New("SW_DEV_STATE_INVALID", fmt.Sprintf("invalid state line in %s", path))
+		}
+		val = unquoteEnvStateValue(strings.TrimSpace(val))
+		switch strings.TrimSpace(key) {
+		case "REMOTE_DEV_TARGET":
+			st.Target = val
+		case "REMOTE_DEV_REPO_DIR":
+			st.RepoDir = val
+		case "REMOTE_DEV_BASE_SHA":
+			st.BaseSHA = val
+		case "WORKTREE_PATH":
+			st.WorktreePath = val
+		default:
+			return devState{}, false, clierror.New("SW_DEV_STATE_INVALID", fmt.Sprintf("unknown state key %q in %s", key, path))
+		}
+	}
+	return st, strings.TrimSpace(st.Target) != "", nil
+}
+
+func unquoteEnvStateValue(raw string) string {
+	if len(raw) >= 2 {
+		if (raw[0] == '\'' && raw[len(raw)-1] == '\'') || (raw[0] == '"' && raw[len(raw)-1] == '"') {
+			return raw[1 : len(raw)-1]
+		}
+	}
+	return raw
+}
+
+func validateDevEnvValue(key, val string) error {
+	if strings.ContainsAny(val, "'$`\\\r\n") {
+		return clierror.New("SW_DEV_STATE_INVALID", fmt.Sprintf("state value %s contains forbidden shell characters", key))
+	}
+	return nil
+}
+
+func saveDevState(path string, st devState) error {
+	for _, kv := range []struct{ k, v string }{
+		{"REMOTE_DEV_TARGET", st.Target},
+		{"REMOTE_DEV_REPO_DIR", st.RepoDir},
+		{"REMOTE_DEV_BASE_SHA", st.BaseSHA},
+		{"WORKTREE_PATH", st.WorktreePath},
+	} {
+		if err := validateDevEnvValue(kv.k, kv.v); err != nil {
+			return err
+		}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "REMOTE_DEV_TARGET='%s'\n", st.Target)
+	fmt.Fprintf(&b, "REMOTE_DEV_REPO_DIR='%s'\n", st.RepoDir)
+	fmt.Fprintf(&b, "REMOTE_DEV_BASE_SHA='%s'\n", st.BaseSHA)
+	fmt.Fprintf(&b, "WORKTREE_PATH='%s'\n", st.WorktreePath)
+	return atomicfile.Write(path, []byte(b.String()), 0o600, 0o700)
+}
+
+var devNameSanitizer = regexp.MustCompile(`[^a-z0-9-]+`)
+
+func defaultDevMachineName(repoRoot string) string {
+	base := strings.ToLower(filepath.Base(repoRoot))
+	base = devNameSanitizer.ReplaceAllString(base, "-")
+	base = strings.Trim(base, "-")
+	if base == "" {
+		base = "worktree"
+	}
+	if len(base) > 28 {
+		base = strings.TrimRight(base[:28], "-")
+	}
+	return "rdev-" + base
+}
+
+func splitTargetProvider(target string) (provider, machine string) {
+	if p, m, ok := strings.Cut(strings.TrimSpace(target), "/"); ok {
+		return strings.TrimSpace(p), strings.TrimSpace(m)
+	}
+	return "", strings.TrimSpace(target)
+}
+
+func isDevSandboxName(name string) bool {
+	_, bare := splitTargetProvider(name)
+	return strings.HasPrefix(bare, "rdev-") ||
+		strings.HasPrefix(bare, "fdev-") ||
+		strings.HasPrefix(bare, "forge-dev-snap-") ||
+		strings.HasPrefix(bare, "offload-")
+}
+
+func collectSyncFiles(ctx context.Context, r runner.Runner, repoRoot, baseSHA string) []string {
+	var paths []string
+	seen := make(map[string]bool)
+	addLines := func(raw []byte) {
+		for line := range strings.SplitSeq(string(raw), "\n") {
+			p := strings.TrimSpace(line)
+			if p == "" || seen[p] {
+				continue
+			}
+			full := filepath.Join(repoRoot, filepath.FromSlash(p))
+			if info, err := os.Lstat(full); err == nil && !info.IsDir() {
+				seen[p] = true
+				paths = append(paths, p)
+			}
+		}
+	}
+	if strings.TrimSpace(baseSHA) != "" {
+		if out, err := r.Run(ctx, runner.Command{Name: "git", Dir: repoRoot, Args: []string{"diff", "--name-only", baseSHA}}); err == nil {
+			addLines(out.Stdout)
+		}
+	} else {
+		if out, err := r.Run(ctx, runner.Command{Name: "git", Dir: repoRoot, Args: []string{"ls-files"}}); err == nil {
+			addLines(out.Stdout)
+		}
+	}
+	if out, err := r.Run(ctx, runner.Command{Name: "git", Dir: repoRoot, Args: []string{"ls-files", "--others", "--exclude-standard"}}); err == nil {
+		addLines(out.Stdout)
+	}
+	return paths
+}
+
+func syncFilesOverDaemon(ctx context.Context, access daemonAccess, localHost, target, repoDir, repoRoot string, files []string) (edgeio.ArchiveSummary, error) {
+	if len(files) == 0 {
+		return edgeio.ArchiveSummary{}, nil
+	}
+	var archive bytes.Buffer
+	summary, err := edgeio.PackFiles(&archive, repoRoot, files)
+	if err != nil {
+		return edgeio.ArchiveSummary{}, err
+	}
+	encoded := base64.StdEncoding.EncodeToString(archive.Bytes())
+	script := fmt.Sprintf("mkdir -p %s && base64 -d | tar -xzf - -C %s", shellQuote(repoDir), shellQuote(repoDir))
+	res, err := runDaemonExec(ctx, access, daemonExecRequest{
+		Machine:   target,
+		LocalHost: localHost,
+		Argv:      []string{"bash", "-lc", script},
+		Stdin:     encoded,
+	})
+	if err != nil {
+		return summary, err
+	}
+	if res.Status != 0 {
+		return summary, clierror.New("SW_DEV_SYNC_FAILED", fmt.Sprintf("remote sync extraction failed (exit %d): %s", res.Status, strings.TrimSpace(res.Stderr)))
+	}
+	return summary, nil
+}
+
+func deleteMachineViaDaemon(cmd *cobra.Command, daemon daemonPaths, target string) error {
+	_, err := submitSimpleOperation[map[string]any](cmd, daemon, capability.MachineDeleteV1, map[string]any{
+		"machine": target,
+		"force":   true,
+	})
+	return err
+}

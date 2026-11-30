@@ -1,0 +1,10 @@
+# A kill armed after the ask's intent entry stopped the daemon at the answer's entry,
+# after the answer had taken the machine's Lease. The Lease outlived the Operation, which
+# settled when its ask expired, until an answer that is never written released it.
+seed: 408
+steps:
+  - {kind: kill_daemon, daemon: dmn_A, after: intent}
+  - {kind: submit, client: android, principal: sarah@mac, key: k-1, what: apple/int-9255}
+  - {kind: answer, client: android, principal: sarah@mac, key: k-1, what: attempt-1, reply: once}
+  - {kind: restart_daemon, daemon: dmn_A}
+  - {kind: clock, for: 2h}

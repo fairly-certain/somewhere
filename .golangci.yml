@@ -1,0 +1,174 @@
+# Forge lint policy. `make lint` and the CI lint job both read this file.
+#
+# Every enabled linter is clean across the tree. The only exclusions are the reviewed
+# false positives at the bottom of this file, each explaining why the report is wrong;
+# add to that list only after confirming the finding is not a real defect.
+version: "2"
+
+run:
+  allow-parallel-runners: true
+
+issues:
+  # Report every finding; the defaults hide repeats and make the baseline look smaller
+  # than it is.
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+linters:
+  # errcheck, govet, ineffassign, staticcheck and unused.
+  default: standard
+  enable:
+    - bodyclose # HTTP response bodies must be closed.
+    - copyloopvar # Redundant loop-variable copies now that Go 1.22 scopes them per iteration.
+    - durationcheck # Multiplying two time.Durations is almost always a unit mistake.
+    - errorlint # Comparing wrapped errors with == / != instead of errors.Is.
+    - exhaustive # Switches over our Format / HealthLevel / Role enums must handle every member.
+    - forbidigo # Printing straight to os.Stdout, real-time test waits, direct file writes and child processes outside their homes.
+    - gocritic # Broad correctness and readability checks.
+    - gosec # File permissions, subprocess and path-traversal checks; Forge writes into $HOME.
+    - misspell
+    - musttag # A struct that crosses the wire names every field, so a rename cannot drift its format.
+    - nilerr # Checking an error and then returning nil hides failures.
+    - noctx # Requests and listeners must carry a context so cancellation works.
+    - nolintlint # Every //nolint names its linter and says why.
+    - predeclared
+    - thelper # Test helpers must call t.Helper() so failures point at the caller.
+    - tparallel
+    - unconvert
+    - unparam
+    - usestdlibvars
+    - wastedassign
+    - whitespace
+
+  settings:
+    exhaustive:
+      # A default branch is a legitimate way to handle the remaining enum members.
+      default-signifies-exhaustive: true
+    forbidigo:
+      # Match on the resolved package, so an import alias does not hide a call.
+      analyze-types: true
+      forbid:
+        # Commands render through cmd.OutOrStdout()/ErrOut so tests can capture output.
+        - pattern: ^fmt\.Print(f|ln)?$
+          msg: write to cmd.OutOrStdout() or the injected Dependencies writer instead
+        - pattern: ^print(ln)?$
+        # The phase 2 classes (development-loop-plan.md). Each message begins with its class:
+        # the exclusion rules below match it to scope the pattern, and a site that stays
+        # carries `//nolint:forbidigo // debt(<class>): <why>`.
+        # Tests that wait on real time are slow and flaky.
+        - pattern: ^time\.Sleep$
+          msg: "time: a test must not wait on real time; wait on a channel or condition, or poll with a deadline helper"
+        # A write that can be interrupted leaves a partial file behind.
+        - pattern: ^os\.(WriteFile|Rename|Create)$
+          msg: "files: replace files through atomicfile.Write so an interrupted write leaves no partial file"
+        # A child process not killed as a group outlives its caller.
+        - pattern: ^exec\.Command(Context)?$
+          msg: "process: start child processes through runner.Runner, the audited process boundary"
+    gocritic:
+      disabled-checks:
+        # if/else chains over a switch is a house-style call we have not made.
+        - ifElseChain
+      enabled-checks:
+        # The rules in lint/rules; cause.go is the dropped-error-cause rule.
+        - ruleguard
+      settings:
+        ruleguard:
+          rules: "${config-path}/tools/lint/rules/*.go"
+          failOn: all
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    gosec:
+      excludes:
+        # Forge shells out to orb, Forge, git and ssh by design; the runner package is the
+        # single audited choke point for that.
+        - G204
+
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    rules:
+      # Test fixtures create throwaway trees and drive helper binaries; the production
+      # rules for permissions, contexts and unused parameters do not carry over.
+      - path: _test\.go
+        linters:
+          - gosec
+          - noctx
+          - unparam
+      # main is the one place allowed to write directly to the standard streams.
+      - path: cmd/forge/main\.go
+        linters:
+          - forbidigo
+        text: '"write to cmd\.OutOrStdout|`print(ln)?` forbidden'
+      # The time class holds test code only; a production polling loop is not a test
+      # waiting on real time.
+      - path-except: _test\.go
+        linters:
+          - forbidigo
+        text: '"time: '
+      # The files and process classes hold production code. Tests write throwaway fixtures and
+      # drive helper binaries directly.
+      - path: _test\.go
+        linters:
+          - forbidigo
+        text: '"(files|process): '
+      # atomicfile is the home of direct file replacement.
+      - path: ^(?:clients/cli/)?(?:internal|pkg)/atomicfile/
+        linters:
+          - forbidigo
+        text: '"files: '
+      # runner is the home of child processes.
+      - path: ^(?:clients/cli/)?(?:internal|pkg)/runner/
+        linters:
+          - forbidigo
+        text: '"process: '
+
+      # ---- Reviewed false positives --------------------------------------------------
+      # `strings.Contains(keySet, key)` is deliberate keyset membership, not reversed args.
+      - linters:
+          - gocritic
+        path: internal/tui/
+        text: argOrder
+      # The body is closed by the do/PostForm handoff, which bodyclose cannot follow.
+      - linters:
+          - bodyclose
+        path: internal/jenkins/client\.go
+      # The padded key asserts that Parse trims its input.
+      - linters:
+          - gocritic
+        path: (?:internal|pkg)/output/output_test\.go
+        text: mapKey
+      # RunVMM is the only caller. openBootDirectory checks the root-owned state
+      # tree, loadBootInvocation opens its owned record, and invocation.command
+      # validates IDs and constructs the pinned jailer path and fixed argv. There
+      # is no shell or caller command vector. G702 cannot follow those guards.
+      - linters:
+          - gosec
+        path: internal/machined/boot_log_linux\.go
+        text: 'G702: Command injection via taint analysis'
+        source: 'command := exec.CommandContext\(context.Background\(\), name, args\.\.\.\)'
+      # Retirement derives consumers from the owned SQLite schema. Identifiers
+      # are double-quoted by generationSQLIdentifier; values stay bound parameters.
+      # Operations and owner-ID columns are fixed by this module. The upgrade test
+      # with quoted SQL-like table/column names proves they cannot escape. G201/202
+      # cannot follow that identifier boundary. Only these two expressions qualify.
+      - linters:
+          - gosec
+        path: ^(?:runtime/)?internal/machined/generation_retirement_schema\.go$
+        text: 'G201: SQL string formatting'
+        source: 'query := fmt.Sprintf'
+      - linters:
+          - gosec
+        path: ^(?:runtime/)?internal/machined/generation_retirement_schema\.go$
+        text: 'G202: SQL string concatenation'
+        source: 'rows, err := r.db.QueryContext\(ctx, "SELECT DISTINCT "'
+      # ---- end reviewed false positives ------------------------------------------------
+
+
+formatters:
+  enable:
+    - gofmt

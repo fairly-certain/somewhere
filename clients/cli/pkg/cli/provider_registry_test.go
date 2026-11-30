@@ -1,0 +1,744 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
+)
+
+type testBundleFixture struct {
+	bundleID         string
+	version          string
+	exeName          string
+	manifestJSON     []byte
+	schemasJSON      []byte
+	exeBytes         []byte
+	exeSHA256        string
+	manifestDigest   string
+	schemasDigest    string
+	generation       string
+	bundleSig        []byte
+	conformanceJSON  []byte
+	conformanceSig   []byte
+	conformanceDig   string
+	platformManifest []byte
+	platformDigest   string
+	indexJSON        []byte
+}
+
+func sha256Prefixed(b []byte) string {
+	sum := sha256.Sum256(b)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func sha256RawHex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func makeSignedBundleFixture(t *testing.T, keysDir, keyName, bundleID, version, exeBody string, withConformance bool) testBundleFixture {
+	t.Helper()
+	if _, err := exec.LookPath("ssh-keygen"); err != nil {
+		t.Skip("no ssh-keygen")
+	}
+
+	manifestObj := map[string]any{
+		"bundle":  bundleID,
+		"version": version,
+		"host":    "subprocess",
+	}
+	manifestBytes, err := json.Marshal(manifestObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schemasBytes := []byte(`{"type":"object"}`)
+	exeBytes := []byte(exeBody)
+	exeSHA := sha256RawHex(exeBytes)
+
+	manifestDig, err := kernel.DigestOf(json.RawMessage(manifestBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	schemasDig, err := kernel.DigestOf(json.RawMessage(schemasBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	genDig, err := computeBundleGeneration(string(manifestDig), exeSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stmt, err := bundleStatement(manifestBytes, schemasBytes, exeSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	work := t.TempDir()
+	stmtPath := filepath.Join(work, "stmt.json")
+	if err := os.WriteFile(stmtPath, stmt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(keysDir, keyName)
+	keygen(t, work, "-q", "-Y", "sign", "-f", keyPath, "-n", bundleNamespace, stmtPath)
+	bundleSig, err := os.ReadFile(stmtPath + ".sig")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var confJSON, confSig []byte
+	var confDig string
+	if withConformance {
+		confObj := map[string]any{
+			"generation":        genDig,
+			"executable_sha256": exeSHA,
+			"counts":            map[string]any{"passed": 5, "failed": 0, "skipped": 0},
+		}
+		confJSON, err = json.Marshal(confObj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		confDig = sha256Prefixed(confJSON)
+		confPath := filepath.Join(work, "conformance.json")
+		if err := os.WriteFile(confPath, confJSON, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		keygen(t, work, "-q", "-Y", "sign", "-f", keyPath, "-n", conformanceNamespace, confPath)
+		confSig, err = os.ReadFile(confPath + ".sig")
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	layers := []map[string]any{
+		{"digest": sha256Prefixed(manifestBytes), "annotations": map[string]string{"org.opencontainers.image.title": "manifest.json"}},
+		{"digest": sha256Prefixed(schemasBytes), "annotations": map[string]string{"org.opencontainers.image.title": "schemas.json"}},
+		{"digest": sha256Prefixed(exeBytes), "annotations": map[string]string{"org.opencontainers.image.title": bundleID, "dev.fairlycertain.somewhere.bundle.executable": "true"}},
+		{"digest": sha256Prefixed(bundleSig), "annotations": map[string]string{"org.opencontainers.image.title": bundleSignature}},
+	}
+	if withConformance {
+		layers = append(layers,
+			map[string]any{"digest": sha256Prefixed(confJSON), "annotations": map[string]string{"org.opencontainers.image.title": conformanceFile}},
+			map[string]any{"digest": sha256Prefixed(confSig), "annotations": map[string]string{"org.opencontainers.image.title": bundleConformanceSig}},
+		)
+	}
+	platformManifest, err := json.Marshal(map[string]any{
+		"schemaVersion": 2,
+		"mediaType":     "application/vnd.oci.image.manifest.v1+json",
+		"layers":        layers,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	platDigest := sha256Prefixed(platformManifest)
+	indexJSON, err := json.Marshal(map[string]any{
+		"schemaVersion": 2,
+		"mediaType":     "application/vnd.oci.image.index.v1+json",
+		"manifests": []map[string]any{
+			{"digest": "sha256:" + strings.Repeat("0", 64), "platform": map[string]string{"os": "other", "architecture": "other"}},
+			{"digest": platDigest, "platform": map[string]string{"os": runtime.GOOS, "architecture": runtime.GOARCH}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return testBundleFixture{
+		bundleID:         bundleID,
+		version:          version,
+		exeName:          bundleID,
+		manifestJSON:     manifestBytes,
+		schemasJSON:      schemasBytes,
+		exeBytes:         exeBytes,
+		exeSHA256:        exeSHA,
+		manifestDigest:   string(manifestDig),
+		schemasDigest:    string(schemasDig),
+		generation:       genDig,
+		bundleSig:        bundleSig,
+		conformanceJSON:  confJSON,
+		conformanceSig:   confSig,
+		conformanceDig:   confDig,
+		platformManifest: platformManifest,
+		platformDigest:   platDigest,
+		indexJSON:        indexJSON,
+	}
+}
+
+type mockRegistryServer struct {
+	srv      *httptest.Server
+	baseURL  string
+	fixtures map[string]testBundleFixture // tag -> fixture
+	blobs    map[string][]byte
+	tamper   bool
+}
+
+func startMockRegistryServer(t *testing.T, v1, v2 testBundleFixture) *mockRegistryServer {
+	t.Helper()
+	m := &mockRegistryServer{
+		fixtures: map[string]testBundleFixture{
+			v1.version: v1,
+			v2.version: v2,
+			"latest":   v2,
+		},
+		blobs: map[string][]byte{},
+	}
+	for _, f := range []testBundleFixture{v1, v2} {
+		m.blobs[sha256Prefixed(f.manifestJSON)] = f.manifestJSON
+		m.blobs[sha256Prefixed(f.schemasJSON)] = f.schemasJSON
+		m.blobs[sha256Prefixed(f.exeBytes)] = f.exeBytes
+		m.blobs[sha256Prefixed(f.bundleSig)] = f.bundleSig
+		if len(f.conformanceJSON) > 0 {
+			m.blobs[sha256Prefixed(f.conformanceJSON)] = f.conformanceJSON
+		}
+		if len(f.conformanceSig) > 0 {
+			m.blobs[sha256Prefixed(f.conformanceSig)] = f.conformanceSig
+		}
+	}
+
+	m.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v2/_catalog":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"repositories": []string{"forge/bundles/" + v1.bundleID},
+			})
+		case r.URL.Path == "/v2/forge/bundles/"+v1.bundleID+"/tags/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "forge/bundles/" + v1.bundleID,
+				"tags": []string{v1.version, v2.version},
+			})
+		case strings.HasPrefix(r.URL.Path, "/v2/forge/bundles/"+v1.bundleID+"/manifests/"):
+			ref := strings.TrimPrefix(r.URL.Path, "/v2/forge/bundles/"+v1.bundleID+"/manifests/")
+			if ref == "tampered" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"layers": []map[string]any{
+						{"digest": sha256Prefixed(v2.manifestJSON), "annotations": map[string]string{"org.opencontainers.image.title": "manifest.json"}},
+						{"digest": sha256Prefixed(v2.schemasJSON), "annotations": map[string]string{"org.opencontainers.image.title": "schemas.json"}},
+						{"digest": sha256Prefixed([]byte("expected-bytes")), "annotations": map[string]string{"org.opencontainers.image.title": v2.exeName, "dev.fairlycertain.somewhere.bundle.executable": "true"}},
+					},
+				})
+				return
+			}
+			for _, f := range m.fixtures {
+				if ref == f.platformDigest {
+					_, _ = w.Write(f.platformManifest)
+					return
+				}
+			}
+			if f, ok := m.fixtures[ref]; ok {
+				_, _ = w.Write(f.indexJSON)
+				return
+			}
+			http.NotFound(w, r)
+		case strings.HasPrefix(r.URL.Path, "/v2/forge/bundles/"+v1.bundleID+"/blobs/"):
+			digest := strings.TrimPrefix(r.URL.Path, "/v2/forge/bundles/"+v1.bundleID+"/blobs/")
+			if m.tamper || digest == sha256Prefixed([]byte("expected-bytes")) {
+				_, _ = w.Write([]byte("tampered-payload-bytes"))
+				return
+			}
+			data, ok := m.blobs[digest]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write(data)
+		case r.URL.Path == "/mirror/index.json":
+			plat := hostPlatform()
+			blobURL := func(b []byte) string {
+				return m.baseURL + "/v2/forge/bundles/" + v1.bundleID + "/blobs/" + sha256Prefixed(b)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"bundles": []map[string]any{
+					{
+						"bundle":          v2.bundleID,
+						"version":         v2.version,
+						"platform":        plat,
+						"executable_name": v2.exeName,
+						"manifest":        map[string]string{"url": blobURL(v2.manifestJSON), "digest": sha256Prefixed(v2.manifestJSON)},
+						"schemas":         map[string]string{"url": blobURL(v2.schemasJSON), "digest": sha256Prefixed(v2.schemasJSON)},
+						"executable":      map[string]string{"url": blobURL(v2.exeBytes), "digest": sha256Prefixed(v2.exeBytes)},
+						"bundle_sig":      map[string]string{"url": blobURL(v2.bundleSig), "digest": sha256Prefixed(v2.bundleSig)},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	m.baseURL = m.srv.URL
+	t.Cleanup(m.srv.Close)
+
+	origClient := bundleRegistryHTTPClient
+	bundleRegistryHTTPClient = m.srv.Client()
+	t.Cleanup(func() { bundleRegistryHTTPClient = origClient })
+	return m
+}
+
+func runProviderCLI(t *testing.T, cfgPath, socket, intents string, args ...string) (string, error) {
+	t.Helper()
+	var out, errBuf bytes.Buffer
+	root := NewRootCommand(Dependencies{
+		In:           nilReader{},
+		Out:          &out,
+		ErrOut:       &errBuf,
+		DaemonSocket: socket,
+		IntentDir:    intents,
+	})
+	fullArgs := append([]string{"--config", cfgPath}, args...)
+	root.SetArgs(fullArgs)
+	err := root.Execute()
+	return out.String(), err
+}
+
+func TestProviderRegistrySearchOutdatedUpdatePromoteRollbackAndLock(t *testing.T) {
+	keysDir := t.TempDir()
+	keygen(t, keysDir, "-q", "-t", "ed25519", "-N", "", "-C", "release", "-f", "release")
+
+	v1 := makeSignedBundleFixture(t, keysDir, "release", "forge-doctor", "0.1.0", "#!/bin/sh\necho v1\n", true)
+	v2 := makeSignedBundleFixture(t, keysDir, "release", "forge-doctor", "0.2.0", "#!/bin/sh\necho v2\n", true)
+	v2NoConf := makeSignedBundleFixture(t, keysDir, "release", "forge-doctor", "0.2.1", "#!/bin/sh\necho v2.1\n", false)
+	regSrv := startMockRegistryServer(t, v1, v2)
+	regSrv.fixtures[v2NoConf.version] = v2NoConf
+	regSrv.blobs[sha256Prefixed(v2NoConf.manifestJSON)] = v2NoConf.manifestJSON
+	regSrv.blobs[sha256Prefixed(v2NoConf.schemasJSON)] = v2NoConf.schemasJSON
+	regSrv.blobs[sha256Prefixed(v2NoConf.exeBytes)] = v2NoConf.exeBytes
+	regSrv.blobs[sha256Prefixed(v2NoConf.bundleSig)] = v2NoConf.bundleSig
+
+	cfgDir := t.TempDir()
+	localRegDir := filepath.Join(cfgDir, "local-reg")
+	localBundleDir := filepath.Join(localRegDir, "local-plugin")
+	if err := os.MkdirAll(localBundleDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	vLocal := makeSignedBundleFixture(t, keysDir, "release", "local-plugin", "0.5.0", "#!/bin/sh\necho local\n", false)
+	if err := os.WriteFile(filepath.Join(localBundleDir, "manifest.json"), vLocal.manifestJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localBundleDir, "schemas.json"), vLocal.schemasJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localBundleDir, vLocal.exeName), vLocal.exeBytes, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := filepath.Join(cfgDir, "forge.yaml")
+	forgeYAML := fmt.Sprintf(`fleet:
+  local_name: dev
+bundle_registries:
+  oci-main:
+    kind: oci
+    url: %s/v2
+    trusted_signers:
+      - release@example.com
+  https-mirror:
+    kind: https
+    url: %s/mirror
+  local-dir:
+    kind: local
+    url: file://%s
+bundles:
+  forge-doctor:
+    registry: oci-main
+    reference: forge/bundles/forge-doctor:0.1.0
+    version: "0.1.0"
+    trust: trusted
+`, regSrv.baseURL, regSrv.baseURL, filepath.ToSlash(localRegDir))
+	if err := os.WriteFile(cfgPath, []byte(forgeYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Register signer in bundle-signers.
+	opts := &globalOptions{configPath: cfgPath}
+	if err := signerAdd(io.Discard, opts, "release@example.com", filepath.Join(keysDir, "release.pub")); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Search across OCI, HTTPS mirror, and local file:// without gh/docker CLI.
+	searchOut, err := runProviderCLI(t, cfgPath, filepath.Join(cfgDir, "missing.sock"), t.TempDir(), "provider", "search", "doctor", "-o", "json")
+	if err != nil {
+		t.Fatalf("provider search: %v", err)
+	}
+	var hits []bundleSearchHit
+	if err := json.Unmarshal([]byte(searchOut), &hits); err != nil {
+		t.Fatalf("decode search hits: %v\n%s", err, searchOut)
+	}
+	if len(hits) < 3 {
+		t.Fatalf("expected hits from oci and mirror, got %+v", hits)
+	}
+
+	localSearchOut, err := runProviderCLI(t, cfgPath, filepath.Join(cfgDir, "missing.sock"), t.TempDir(), "provider", "search", "local-plugin", "--registry", "local-dir", "-o", "json")
+	if err != nil {
+		t.Fatalf("provider search local: %v", err)
+	}
+	if !strings.Contains(localSearchOut, `"local-plugin"`) || !strings.Contains(localSearchOut, `"0.5.0"`) {
+		t.Fatalf("local search output = %s", localSearchOut)
+	}
+
+	// 2. Offline update installs v0.1.0 and writes bundles.lock.
+	missingSock := filepath.Join(cfgDir, "missing.sock")
+	out, err := runProviderCLI(t, cfgPath, missingSock, t.TempDir(), "provider", "update", "forge-doctor", "--offline", "--yes", "-o", "json")
+	if err != nil {
+		t.Fatalf("provider update v1: %v", err)
+	}
+	var res1 moduleUpgradeResult
+	if err := json.Unmarshal([]byte(out), &res1); err != nil {
+		t.Fatalf("decode v1 result: %v\n%s", err, out)
+	}
+	if res1.Version != "0.1.0" || res1.ToGeneration != v1.generation {
+		t.Fatalf("res1 = %+v, want version 0.1.0 gen %s", res1, v1.generation)
+	}
+	lockPath := config.BundlesLockPathBeside(cfgPath)
+	lock1, err := config.ReadBundlesLock(lockPath)
+	if err != nil {
+		t.Fatalf("read bundles.lock after v1: %v", err)
+	}
+	if lock1.Bundles["forge-doctor"].BundleGeneration != v1.generation || lock1.Bundles["forge-doctor"].Signer != "release@example.com" {
+		t.Fatalf("lock1 = %+v", lock1.Bundles["forge-doctor"])
+	}
+
+	// 3. Outdated detects v0.2.0 available on oci-main when config does not pin 0.1.0.
+	forgeYAMLUnpinned := strings.ReplaceAll(forgeYAML, "    version: \"0.1.0\"\n", "")
+	if err := os.WriteFile(cfgPath, []byte(forgeYAMLUnpinned), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outdatedOut, err := runProviderCLI(t, cfgPath, missingSock, t.TempDir(), "provider", "outdated", "-o", "json")
+	if err != nil {
+		t.Fatalf("provider outdated: %v", err)
+	}
+	var outdated []bundleOutdatedEntry
+	if err := json.Unmarshal([]byte(outdatedOut), &outdated); err != nil {
+		t.Fatalf("decode outdated: %v\n%s", err, outdatedOut)
+	}
+	foundOutdated := false
+	for _, e := range outdated {
+		if e.Bundle == "forge-doctor" && e.Outdated && e.InstalledVersion == "0.1.0" {
+			foundOutdated = true
+		}
+	}
+	if !foundOutdated {
+		t.Fatalf("expected forge-doctor outdated from 0.1.0, got %+v", outdated)
+	}
+
+	// 4. Failure mode (a): tampered blob SHA-256 mismatch refused cleanly BEFORE modifying installed bundle or bundles.lock.
+	bundleDir := filepath.Join(cfgDir, "bundles", "forge-doctor")
+	beforeExe, err := os.ReadFile(filepath.Join(bundleDir, "forge-doctor"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeLock, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = runProviderCLI(t, cfgPath, missingSock, t.TempDir(), "provider", "update", "forge-doctor", "--ref", "forge/bundles/forge-doctor:tampered", "--offline", "--yes")
+	if reasonOf(err) != "SW_MODULE_UPGRADE_DIGEST_MISMATCH" {
+		t.Fatalf("tampered blob err=%v, want SW_MODULE_UPGRADE_DIGEST_MISMATCH", err)
+	}
+	afterExe, _ := os.ReadFile(filepath.Join(bundleDir, "forge-doctor"))
+	afterLock, _ := os.ReadFile(lockPath)
+	if !bytes.Equal(beforeExe, afterExe) || !bytes.Equal(beforeLock, afterLock) {
+		t.Fatal("tampered update modified installed executable or bundles.lock")
+	}
+
+	// 5. Promote check: seed prior authoritative class.json on v1, verify --promote refuses without conformance (0.2.1) and succeeds with signed conformance (0.2.0).
+	priorClassBytes, _ := json.Marshal(bundleClassRecord{
+		Class:      "authoritative",
+		Generation: v1.generation,
+		Chain:      []string{"operator"},
+	})
+	if err := os.WriteFile(filepath.Join(bundleDir, bundleClassFile), priorClassBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = runProviderCLI(t, cfgPath, missingSock, t.TempDir(), "provider", "update", "forge-doctor", "--ref", "forge/bundles/forge-doctor:0.2.1", "--promote", "--offline", "--yes")
+	if reasonOf(err) != "SW_MODULE_UPGRADE_PROMOTION_REFUSED" {
+		t.Fatalf("missing conformance --promote err=%v, want SW_MODULE_UPGRADE_PROMOTION_REFUSED", err)
+	}
+
+	// Update to v0.2.0 with --promote via HTTPS mirror / OCI v2 -> preserves .previous/ and promotes authoritative.
+	out, err = runProviderCLI(t, cfgPath, missingSock, t.TempDir(), "provider", "update", "forge-doctor", "--ref", "forge/bundles/forge-doctor:0.2.0", "--promote", "--offline", "--yes", "-o", "json")
+	if err != nil {
+		t.Fatalf("provider update v2 --promote: %v", err)
+	}
+	var res2 moduleUpgradeResult
+	if err := json.Unmarshal([]byte(out), &res2); err != nil {
+		t.Fatal(err)
+	}
+	if res2.Version != "0.2.0" || !res2.AutoPromoted || !res2.PreviousPreserved || res2.Class != "authoritative" {
+		t.Fatalf("res2 = %+v", res2)
+	}
+	if _, err := os.Stat(filepath.Join(bundleDir, bundlePreviousDir, "manifest.json")); err != nil {
+		t.Fatalf(".previous/manifest.json missing after upgrade: %v", err)
+	}
+
+	// 6. Offline rollback restores v0.1.0, removes .previous, updates bundles.lock; second rollback fails with NO_PREVIOUS.
+	rbOut, err := runProviderCLI(t, cfgPath, missingSock, t.TempDir(), "provider", "rollback", "forge-doctor", "--offline", "-o", "json")
+	if err != nil {
+		t.Fatalf("provider rollback: %v", err)
+	}
+	var rbRes moduleUpgradeResult
+	if err := json.Unmarshal([]byte(rbOut), &rbRes); err != nil {
+		t.Fatal(err)
+	}
+	if !rbRes.RolledBack || rbRes.ToGeneration != v1.generation || rbRes.Version != "0.1.0" {
+		t.Fatalf("rbRes = %+v", rbRes)
+	}
+	lockAfterRB, err := config.ReadBundlesLock(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lockAfterRB.Bundles["forge-doctor"].Version != "0.1.0" || lockAfterRB.Bundles["forge-doctor"].BundleGeneration != v1.generation {
+		t.Fatalf("lock after rollback = %+v", lockAfterRB.Bundles["forge-doctor"])
+	}
+	_, err = runProviderCLI(t, cfgPath, missingSock, t.TempDir(), "provider", "rollback", "forge-doctor", "--offline")
+	if reasonOf(err) != "SW_MODULE_UPGRADE_NO_PREVIOUS" {
+		t.Fatalf("second rollback err=%v, want SW_MODULE_UPGRADE_NO_PREVIOUS", err)
+	}
+
+	// 7. `forge provider lock` regenerates deterministic bundles.lock from bundles/ on disk.
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	lockOut, err := runProviderCLI(t, cfgPath, missingSock, t.TempDir(), "provider", "lock", "-o", "json")
+	if err != nil {
+		t.Fatalf("provider lock: %v", err)
+	}
+	if !strings.Contains(lockOut, `"bundles": 1`) {
+		t.Fatalf("lockOut = %s", lockOut)
+	}
+	relocked, err := config.ReadBundlesLock(lockPath)
+	if err != nil || relocked.Bundles["forge-doctor"].BundleGeneration != v1.generation {
+		t.Fatalf("relocked = %+v, err=%v", relocked, err)
+	}
+
+	// 8. HTTPS mirror fetch update works cleanly too.
+	out, err = runProviderCLI(t, cfgPath, missingSock, t.TempDir(), "provider", "update", "forge-doctor", "--registry", "https-mirror", "--version", "0.2.0", "--offline", "--yes", "-o", "json")
+	if err != nil {
+		t.Fatalf("https-mirror update: %v", err)
+	}
+	if !strings.Contains(out, `"version": "0.2.0"`) {
+		t.Fatalf("https-mirror output = %s", out)
+	}
+}
+
+func TestProviderUpdateAndRollbackOnlineCallsKernelModuleUpgradeV1(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "fgm-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "d.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+
+	schemaDoc := map[string]any{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"type":    "object",
+		"properties": map[string]any{
+			"bundle":                map[string]any{"type": "string"},
+			"action":                map[string]any{"type": "string"},
+			"registry":              map[string]any{"type": "string"},
+			"reference":             map[string]any{"type": "string"},
+			"version":               map[string]any{"type": "string"},
+			"trust":                 map[string]any{"type": "string"},
+			"promote_authoritative": map[string]any{"type": "boolean"},
+		},
+	}
+	schemaDigest, err := kernel.DigestOf(schemaDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var calls []contract.Intent
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/daemon":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"arguments": map[string]string{"daemon": "dmn_test"},
+				"rows":      []any{},
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/views/registry"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cursor":   "cur_1",
+				"coverage": []any{},
+				"rows": []map[string]any{
+					{"capability": capability.KernelModuleUpgradeV1, "schema_in": string(schemaDigest)},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/schemas/"+string(schemaDigest):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"contract_version": 8,
+				"digest":           string(schemaDigest),
+				"dialect":          "https://json-schema.org/draft/2020-12/schema",
+				"schema":           schemaDoc,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/intents":
+			var in contract.Intent
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			calls = append(calls, in)
+			mu.Unlock()
+			action, _ := in.Arguments["action"].(string)
+			bundle, _ := in.Arguments["bundle"].(string)
+			op := contract.Operation{
+				ID:         "op_test_" + action,
+				Capability: in.Capability,
+				State:      contract.OperationStateSucceeded,
+				Result: &map[string]any{
+					"bundle":             bundle,
+					"action":             action,
+					"to_generation":      "sha256:" + strings.Repeat("a", 64),
+					"version":            "0.2.0",
+					"trust":              "trusted",
+					"class":              "authoritative",
+					"auto_promoted":      true,
+					"previous_preserved": action == "upgrade",
+					"rolled_back":        action == "rollback",
+				},
+			}
+			_ = json.NewEncoder(w).Encode(op)
+		default:
+			http.NotFound(w, r)
+		}
+	})}
+	go func() { _ = srv.Serve(listener) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "forge.yaml")
+	if err := os.WriteFile(cfgPath, []byte("bundle_registries:\n  ghcr:\n    kind: oci\n    url: https://ghcr.io/v2\nbundles:\n  forge-doctor:\n    registry: ghcr\n    version: \"0.2.0\"\n    trust: trusted\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	intentsDir := t.TempDir()
+	out, err := runProviderCLI(t, cfgPath, socket, intentsDir, "provider", "update", "forge-doctor", "--promote", "--yes", "-o", "json")
+	if err != nil {
+		t.Fatalf("online update failed: %v", err)
+	}
+	if !strings.Contains(out, `"auto_promoted": true`) {
+		t.Fatalf("online update output = %s", out)
+	}
+
+	rbOut, err := runProviderCLI(t, cfgPath, socket, intentsDir, "provider", "rollback", "forge-doctor", "-o", "json")
+	if err != nil {
+		t.Fatalf("online rollback failed: %v", err)
+	}
+	if !strings.Contains(rbOut, `"rolled_back": true`) {
+		t.Fatalf("online rollback output = %s", rbOut)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 daemon intents, got %d: %+v", len(calls), calls)
+	}
+	if calls[0].Capability != capability.KernelModuleUpgradeV1 || calls[0].Arguments["action"] != "upgrade" || calls[0].Arguments["promote_authoritative"] != true {
+		t.Fatalf("first call = %+v", calls[0])
+	}
+	if calls[1].Capability != capability.KernelModuleUpgradeV1 || calls[1].Arguments["action"] != "rollback" {
+		t.Fatalf("second call = %+v", calls[1])
+	}
+}
+
+func TestProviderLockAndOfflineRollbackStress(t *testing.T) {
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "forge.yaml")
+	if err := os.WriteFile(cfgPath, []byte("fleet:\n  local_name: stress\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bundleDir := filepath.Join(cfgDir, "bundles", "demo-bundle")
+	prevDir := filepath.Join(bundleDir, bundlePreviousDir)
+	if err := os.MkdirAll(prevDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	writeGen := func(dir, version, script string) {
+		t.Helper()
+		mBytes := []byte(fmt.Sprintf(`{"bundle":"demo-bundle","version":%q,"host":"subprocess"}`, version))
+		sBytes := []byte(`{"type":"object"}`)
+		eBytes := []byte(script)
+		eSHA := sha256RawHex(eBytes)
+		instBytes, _ := json.Marshal(bundleInstallRecord{
+			Executable:       "demo-bundle",
+			ExecutableSHA256: eSHA,
+			Trust:            "trusted",
+		})
+		for name, data := range map[string][]byte{
+			"manifest.json": mBytes,
+			"schemas.json":  sBytes,
+			"install.json":  instBytes,
+			"demo-bundle":   eBytes,
+		} {
+			mode := os.FileMode(0o600)
+			if name == "demo-bundle" {
+				mode = 0o700
+			}
+			if err := os.WriteFile(filepath.Join(dir, name), data, mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	writeGen(bundleDir, "0.2.0", "#!/bin/sh\necho v2\n")
+	writeGen(prevDir, "0.1.0", "#!/bin/sh\necho v1\n")
+
+	opts := &globalOptions{configPath: cfgPath}
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range 4 {
+		wg.Go(func() {
+			_, err := providerLock(opts)
+			if err != nil {
+				errs <- err
+			}
+		})
+	}
+	wg.Go(func() {
+		_, err := rollbackBundleOffline(context.Background(), cfgDir, cfgPath, config.Config{}, "demo-bundle")
+		if err != nil {
+			errs <- err
+		}
+	})
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		var typed *clierror.Error
+		if errors.As(err, &typed) && typed.Code == "SW_MODULE_UPGRADE_DIGEST_MISMATCH" {
+			t.Fatalf("unexpected digest race error: %v", err)
+		}
+		t.Fatalf("concurrent lock/rollback failed: %v", err)
+	}
+
+	lock, err := config.ReadBundlesLock(config.BundlesLockPathBeside(cfgPath))
+	if err != nil {
+		t.Fatalf("bundles.lock unreadable after concurrent lock/rollback: %v", err)
+	}
+	if _, ok := lock.Bundles["demo-bundle"]; !ok {
+		t.Fatalf("demo-bundle missing from bundles.lock: %+v", lock)
+	}
+}

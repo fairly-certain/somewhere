@@ -1,0 +1,1978 @@
+[
+  {
+    "case": "observe, no daemon",
+    "error": {
+      "code": "failed",
+      "message": "the daemon is not open yet",
+      "reason": "SW_EFFECT_FAILED",
+      "retryable": true
+    }
+  },
+  {
+    "case": "observe, members it ignores",
+    "error": {
+      "code": "failed",
+      "message": "the daemon is not open yet",
+      "reason": "SW_EFFECT_FAILED",
+      "retryable": true
+    }
+  },
+  {
+    "case": "observe, a sequence",
+    "error": {
+      "code": "failed",
+      "message": "the daemon is not open yet",
+      "reason": "SW_EFFECT_FAILED",
+      "retryable": true
+    }
+  },
+  {
+    "case": "plan, no daemon",
+    "error": {
+      "code": "failed",
+      "message": "the daemon is not open yet",
+      "reason": "SW_EFFECT_FAILED",
+      "retryable": true
+    }
+  },
+  {
+    "case": "plan, unreadable before the daemon",
+    "error": {
+      "code": "failed",
+      "message": "the daemon is not open yet",
+      "reason": "SW_EFFECT_FAILED",
+      "retryable": true
+    }
+  },
+  {
+    "case": "plan, a sequence before the daemon",
+    "error": {
+      "code": "failed",
+      "message": "the daemon is not open yet",
+      "reason": "SW_EFFECT_FAILED",
+      "retryable": true
+    }
+  },
+  {
+    "case": "apply, no daemon",
+    "error": {
+      "code": "failed",
+      "message": "the daemon is not open yet",
+      "reason": "SW_EFFECT_FAILED",
+      "retryable": true
+    }
+  },
+  {
+    "case": "apply, missing member",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are not a placement: missing field `plan_digest`",
+      "reason": "SW_REQUEST_PLACEMENT",
+      "retryable": false
+    }
+  },
+  {
+    "case": "apply, unknown member",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are not a placement: unknown field `extra`, expected one of `owner`, `instance`, `memory_mib`, `requirements`, `configuration`, `resource_generation`, `plan_digest`, `expires`, `spend_scope`, `lease_minutes`, `shards`",
+      "reason": "SW_REQUEST_PLACEMENT",
+      "retryable": false
+    }
+  },
+  {
+    "case": "apply, wrong type",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are not a placement: invalid type: string \"2048\", expected u64",
+      "reason": "SW_REQUEST_PLACEMENT",
+      "retryable": false
+    }
+  },
+  {
+    "case": "apply, negative generation",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are not a placement: invalid value: integer `-1`, expected u64",
+      "reason": "SW_REQUEST_PLACEMENT",
+      "retryable": false
+    }
+  },
+  {
+    "case": "apply, bad expiry",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are not a placement: failed to parse four digit integer as year: invalid digit, expected 0-9 but got t",
+      "reason": "SW_REQUEST_PLACEMENT",
+      "retryable": false
+    }
+  },
+  {
+    "case": "apply, unreadable requirements",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are not a placement: unknown field `colour`, expected one of `architecture`, `memory_mib`, `persistence`, `isolation`, `capabilities`, `providers`, `locality`, `budget_per_hour`, `residency`, `jurisdiction`, `region`, `tags`, `workload_shape`, `prefer_remote`, `allow_payg`",
+      "reason": "SW_REQUEST_PLACEMENT",
+      "retryable": false
+    }
+  },
+  {
+    "case": "apply, short sequence",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are not a placement: invalid length 2, expected struct Apply with 11 elements",
+      "reason": "SW_REQUEST_PLACEMENT",
+      "retryable": false
+    }
+  },
+  {
+    "case": "apply, not an object",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are not a placement: invalid type: string \"placement\", expected struct Apply",
+      "reason": "SW_REQUEST_PLACEMENT",
+      "retryable": false
+    }
+  },
+  {
+    "case": "release, missing member",
+    "error": {
+      "code": "failed",
+      "message": "a release names its instance and the placement's apply Operation",
+      "reason": "SW_REQUEST_PLACEMENT",
+      "retryable": false
+    }
+  },
+  {
+    "case": "release, wrong type",
+    "error": {
+      "code": "failed",
+      "message": "a release names its instance and the placement's apply Operation",
+      "reason": "SW_REQUEST_PLACEMENT",
+      "retryable": false
+    }
+  },
+  {
+    "case": "release, a sequence",
+    "error": {
+      "code": "failed",
+      "message": "a release names its instance and the placement's apply Operation",
+      "reason": "SW_REQUEST_PLACEMENT",
+      "retryable": false
+    }
+  },
+  {
+    "case": "release, no daemon",
+    "error": {
+      "code": "failed",
+      "message": "the daemon is not open yet",
+      "reason": "SW_EFFECT_FAILED",
+      "retryable": true
+    }
+  },
+  {
+    "case": "release, members it ignores",
+    "error": {
+      "code": "failed",
+      "message": "the daemon is not open yet",
+      "reason": "SW_EFFECT_FAILED",
+      "retryable": true
+    }
+  },
+  {
+    "case": "observe, before any inventory",
+    "receipt": {
+      "native": {
+        "_unchanged": false,
+        "instances": 2
+      },
+      "output": {
+        "_unchanged": false,
+        "alert_states": [
+          {
+            "instance": "local",
+            "kind": "billing_unmanageable",
+            "known_running": 0,
+            "scope": "local",
+            "status": "ok"
+          },
+          {
+            "instance": "local",
+            "kind": "untracked_cloud_resources",
+            "known_running": 0,
+            "scope": "local",
+            "status": "ok"
+          },
+          {
+            "instance": "spare",
+            "kind": "billing_unmanageable",
+            "known_running": 0,
+            "scope": "spare",
+            "status": "ok"
+          },
+          {
+            "instance": "spare",
+            "kind": "untracked_cloud_resources",
+            "known_running": 0,
+            "scope": "spare",
+            "status": "ok"
+          }
+        ],
+        "providers": [
+          {
+            "capabilities": [
+              "machine.start.v1"
+            ],
+            "capacity": {
+              "generation": 0,
+              "known": true,
+              "memory_mib": 3072,
+              "reserved_mib": 0
+            },
+            "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+            "constraints": {
+              "allocation": "allocate",
+              "architectures": [
+                "arm64"
+              ],
+              "isolation": "vm",
+              "persistence": "persistent"
+            },
+            "cost": null,
+            "detail": "No inventory read yet.",
+            "health": "unknown",
+            "instance": "local",
+            "kind": "test",
+            "primary": true,
+            "resources": 0
+          },
+          {
+            "capabilities": [
+              "machine.start.v1"
+            ],
+            "capacity": {
+              "generation": 0,
+              "known": false,
+              "memory_mib": 0,
+              "reserved_mib": 0
+            },
+            "configuration": "sha256:68800ca8c32afcb89a851e493445066077165a3ffd72d5b3eb4b46435725cbd1",
+            "constraints": {
+              "allocation": "allocate",
+              "architectures": [
+                "arm64"
+              ],
+              "isolation": "vm",
+              "persistence": "persistent"
+            },
+            "cost": null,
+            "detail": "No inventory read yet.",
+            "health": "unknown",
+            "instance": "spare",
+            "kind": "test",
+            "primary": false,
+            "resources": 0
+          }
+        ]
+      },
+      "provider": "providers",
+      "resource_generation": null,
+      "summary": "0 of 2 provider instances are healthy."
+    }
+  },
+  {
+    "case": "plan, no providers read",
+    "receipt": {
+      "native": {
+        "plan_digest": "sha256:4ec56219318fc9ec12911122a5767a5880185c72b1275ded44434ec6cbc8c318"
+      },
+      "output": {
+        "apply": null,
+        "judged": [],
+        "plan": {
+          "apply": null,
+          "candidates": [],
+          "contract_version": 8,
+          "expires": "2026-11-08T09:02:00Z",
+          "plan_digest": "sha256:4ec56219318fc9ec12911122a5767a5880185c72b1275ded44434ec6cbc8c318",
+          "read": [],
+          "read_at": "2026-11-08T09:00:00Z",
+          "requirements": {
+            "memory_mib": 2048
+          },
+          "selected": null
+        },
+        "read": {
+          "detail": "Plan sha256:4ec56219318fc9ec12911122a5767a5880185c72b1275ded44434ec6cbc8c318.",
+          "kind": "placement-plan",
+          "source": "providers",
+          "status": "checked"
+        },
+        "selected": null
+      },
+      "provider": "compute",
+      "resource_generation": null,
+      "summary": "No instance fits: 0 candidates, all rejected."
+    }
+  },
+  {
+    "case": "plan, zero memory",
+    "error": {
+      "code": "failed",
+      "message": "the requirements need memory_mib, a positive number of MiB",
+      "reason": "SW_REQUEST_PLACEMENT",
+      "retryable": false
+    }
+  },
+  {
+    "case": "plan, no memory",
+    "error": {
+      "code": "failed",
+      "message": "the requirements do not read: missing field `memory_mib`",
+      "reason": "SW_REQUEST_PLACEMENT",
+      "retryable": false
+    }
+  },
+  {
+    "case": "plan, unknown member",
+    "error": {
+      "code": "failed",
+      "message": "the requirements do not read: unknown field `colour`, expected one of `architecture`, `memory_mib`, `persistence`, `isolation`, `capabilities`, `providers`, `locality`, `budget_per_hour`, `residency`, `jurisdiction`, `region`, `tags`, `workload_shape`, `prefer_remote`, `allow_payg`",
+      "reason": "SW_REQUEST_PLACEMENT",
+      "retryable": false
+    }
+  },
+  {
+    "case": "plan, unknown architecture",
+    "error": {
+      "code": "failed",
+      "message": "the requirements do not read: unknown variant `riscv64`, expected `amd64` or `arm64`",
+      "reason": "SW_REQUEST_PLACEMENT",
+      "retryable": false
+    }
+  },
+  {
+    "case": "plan, unknown isolation",
+    "error": {
+      "code": "failed",
+      "message": "the requirements do not read: unknown variant `jail`, expected one of `process`, `container`, `vm`, `microvm`",
+      "reason": "SW_REQUEST_PLACEMENT",
+      "retryable": false
+    }
+  },
+  {
+    "case": "plan, unknown locality",
+    "error": {
+      "code": "failed",
+      "message": "the requirements do not read: locality is local, fleet or a daemon ID, not \"elsewhere\"",
+      "reason": "SW_REQUEST_PLACEMENT",
+      "retryable": false
+    }
+  },
+  {
+    "case": "plan, negative budget",
+    "error": {
+      "code": "failed",
+      "message": "budget_per_hour is a number of zero or more",
+      "reason": "SW_REQUEST_PLACEMENT",
+      "retryable": false
+    }
+  },
+  {
+    "case": "plan, not a capability",
+    "error": {
+      "code": "failed",
+      "message": "\"start\" is not a capability version",
+      "reason": "SW_REQUEST_PLACEMENT",
+      "retryable": false
+    }
+  },
+  {
+    "case": "plan, a sequence",
+    "error": {
+      "code": "failed",
+      "message": "the requirements do not read: invalid type: integer `2048`, expected string or map",
+      "reason": "SW_REQUEST_PLACEMENT",
+      "retryable": false
+    }
+  },
+  {
+    "case": "plan, null",
+    "error": {
+      "code": "failed",
+      "message": "the requirements do not read: invalid type: null, expected struct Requirements",
+      "reason": "SW_REQUEST_PLACEMENT",
+      "retryable": false
+    }
+  },
+  {
+    "case": "observe, after the inventory",
+    "receipt": {
+      "native": {
+        "_unchanged": false,
+        "instances": 2
+      },
+      "output": {
+        "_unchanged": false,
+        "alert_states": [
+          {
+            "instance": "local",
+            "kind": "billing_unmanageable",
+            "known_running": 0,
+            "scope": "local",
+            "status": "ok"
+          },
+          {
+            "instance": "local",
+            "kind": "untracked_cloud_resources",
+            "known_running": 0,
+            "scope": "local",
+            "status": "ok"
+          },
+          {
+            "instance": "spare",
+            "kind": "billing_unmanageable",
+            "known_running": 0,
+            "scope": "spare",
+            "status": "ok"
+          },
+          {
+            "instance": "spare",
+            "kind": "untracked_cloud_resources",
+            "known_running": 0,
+            "scope": "spare",
+            "status": "ok"
+          }
+        ],
+        "providers": [
+          {
+            "capabilities": [
+              "machine.start.v1"
+            ],
+            "capacity": {
+              "generation": 0,
+              "known": true,
+              "memory_mib": 3072,
+              "reserved_mib": 0
+            },
+            "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+            "constraints": {
+              "allocation": "allocate",
+              "architectures": [
+                "arm64"
+              ],
+              "isolation": "vm",
+              "persistence": "persistent"
+            },
+            "cost": null,
+            "health": "ok",
+            "instance": "local",
+            "kind": "test",
+            "primary": true,
+            "resources": 1
+          },
+          {
+            "capabilities": [
+              "machine.start.v1"
+            ],
+            "capacity": {
+              "generation": 0,
+              "known": false,
+              "memory_mib": 0,
+              "reserved_mib": 0
+            },
+            "configuration": "sha256:68800ca8c32afcb89a851e493445066077165a3ffd72d5b3eb4b46435725cbd1",
+            "constraints": {
+              "allocation": "allocate",
+              "architectures": [
+                "arm64"
+              ],
+              "isolation": "vm",
+              "persistence": "persistent"
+            },
+            "cost": null,
+            "health": "ok",
+            "instance": "spare",
+            "kind": "test",
+            "primary": false,
+            "resources": 1
+          }
+        ]
+      },
+      "provider": "providers",
+      "resource_generation": null,
+      "summary": "2 of 2 provider instances are healthy."
+    }
+  },
+  {
+    "case": "plan, two instances",
+    "receipt": {
+      "native": {
+        "plan_digest": "sha256:4ca845e325ed8466567540758b3363311c3388a4ae4a5f583f68a4cadfe7091b"
+      },
+      "output": {
+        "apply": {
+          "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+          "expires": "2026-11-08T09:02:00Z",
+          "instance": "local",
+          "memory_mib": 2048,
+          "owner": "{DAEMON}",
+          "plan_digest": "sha256:4ca845e325ed8466567540758b3363311c3388a4ae4a5f583f68a4cadfe7091b",
+          "requirements": {
+            "memory_mib": 2048
+          },
+          "resource_generation": 0
+        },
+        "judged": [
+          {
+            "accepted": true,
+            "available_mib": 3072,
+            "instance": "local",
+            "reasons": []
+          },
+          {
+            "accepted": false,
+            "available_mib": 0,
+            "instance": "spare",
+            "reasons": [
+              "capacity_unknown"
+            ]
+          }
+        ],
+        "plan": {
+          "apply": {
+            "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+            "expires": "2026-11-08T09:02:00Z",
+            "instance": "local",
+            "memory_mib": 2048,
+            "owner": "{DAEMON}",
+            "plan_digest": "sha256:4ca845e325ed8466567540758b3363311c3388a4ae4a5f583f68a4cadfe7091b",
+            "requirements": {
+              "memory_mib": 2048
+            },
+            "resource_generation": 0
+          },
+          "candidates": [
+            {
+              "accepted": true,
+              "available_mib": 3072,
+              "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+              "cost": null,
+              "cost_known": false,
+              "generation": 0,
+              "instance": "local",
+              "kind": "test",
+              "owner": "{DAEMON}",
+              "reasons": []
+            },
+            {
+              "accepted": false,
+              "available_mib": 0,
+              "configuration": "sha256:68800ca8c32afcb89a851e493445066077165a3ffd72d5b3eb4b46435725cbd1",
+              "cost": null,
+              "cost_known": false,
+              "generation": 0,
+              "instance": "spare",
+              "kind": "test",
+              "owner": "{DAEMON}",
+              "reasons": [
+                {
+                  "code": "capacity_unknown",
+                  "detail": "its capacity is unknown, so no admission can be atomic; state placement.capacity_mib for the instance in config.toml"
+                }
+              ]
+            }
+          ],
+          "contract_version": 8,
+          "expires": "2026-11-08T09:02:00Z",
+          "plan_digest": "sha256:4ca845e325ed8466567540758b3363311c3388a4ae4a5f583f68a4cadfe7091b",
+          "read": [
+            {
+              "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+              "generation": 0,
+              "instance": "local",
+              "owner": "{DAEMON}"
+            },
+            {
+              "configuration": "sha256:68800ca8c32afcb89a851e493445066077165a3ffd72d5b3eb4b46435725cbd1",
+              "generation": 0,
+              "instance": "spare",
+              "owner": "{DAEMON}"
+            }
+          ],
+          "read_at": "2026-11-08T09:00:00Z",
+          "requirements": {
+            "memory_mib": 2048
+          },
+          "selected": {
+            "instance": "local",
+            "owner": "{DAEMON}"
+          }
+        },
+        "read": {
+          "detail": "Plan sha256:4ca845e325ed8466567540758b3363311c3388a4ae4a5f583f68a4cadfe7091b.",
+          "kind": "placement-plan",
+          "source": "providers",
+          "status": "checked"
+        },
+        "selected": {
+          "instance": "local",
+          "owner": "{DAEMON}"
+        }
+      },
+      "provider": "compute",
+      "resource_generation": null,
+      "summary": "1 of 2 candidates fit; first fit local on {DAEMON}."
+    }
+  },
+  {
+    "case": "plan, every member",
+    "receipt": {
+      "native": {
+        "plan_digest": "sha256:99618a9bcda85f74f1715ee7e0e4130009c226111824bb05af078fc8d8ed163f"
+      },
+      "output": {
+        "apply": null,
+        "judged": [
+          {
+            "accepted": false,
+            "available_mib": 3072,
+            "instance": "local",
+            "reasons": [
+              "cost_unknown"
+            ]
+          },
+          {
+            "accepted": false,
+            "available_mib": 0,
+            "instance": "spare",
+            "reasons": [
+              "capacity_unknown",
+              "cost_unknown"
+            ]
+          }
+        ],
+        "plan": {
+          "apply": null,
+          "candidates": [
+            {
+              "accepted": false,
+              "available_mib": 3072,
+              "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+              "cost": null,
+              "cost_known": false,
+              "generation": 0,
+              "instance": "local",
+              "kind": "test",
+              "owner": "{DAEMON}",
+              "reasons": [
+                {
+                  "code": "cost_unknown",
+                  "detail": "its price is unknown and the requirements set a budget"
+                }
+              ]
+            },
+            {
+              "accepted": false,
+              "available_mib": 0,
+              "configuration": "sha256:68800ca8c32afcb89a851e493445066077165a3ffd72d5b3eb4b46435725cbd1",
+              "cost": null,
+              "cost_known": false,
+              "generation": 0,
+              "instance": "spare",
+              "kind": "test",
+              "owner": "{DAEMON}",
+              "reasons": [
+                {
+                  "code": "capacity_unknown",
+                  "detail": "its capacity is unknown, so no admission can be atomic; state placement.capacity_mib for the instance in config.toml"
+                },
+                {
+                  "code": "cost_unknown",
+                  "detail": "its price is unknown and the requirements set a budget"
+                }
+              ]
+            }
+          ],
+          "contract_version": 8,
+          "expires": "2026-11-08T09:02:00Z",
+          "plan_digest": "sha256:99618a9bcda85f74f1715ee7e0e4130009c226111824bb05af078fc8d8ed163f",
+          "read": [
+            {
+              "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+              "generation": 0,
+              "instance": "local",
+              "owner": "{DAEMON}"
+            },
+            {
+              "configuration": "sha256:68800ca8c32afcb89a851e493445066077165a3ffd72d5b3eb4b46435725cbd1",
+              "generation": 0,
+              "instance": "spare",
+              "owner": "{DAEMON}"
+            }
+          ],
+          "read_at": "2026-11-08T09:00:00Z",
+          "requirements": {
+            "architecture": "arm64",
+            "budget_per_hour": 0.5,
+            "capabilities": [
+              "machine.start.v1"
+            ],
+            "isolation": "microvm",
+            "locality": "local",
+            "memory_mib": 1024,
+            "persistence": "persistent",
+            "providers": [
+              "local",
+              "test"
+            ]
+          },
+          "selected": null
+        },
+        "read": {
+          "detail": "Plan sha256:99618a9bcda85f74f1715ee7e0e4130009c226111824bb05af078fc8d8ed163f.",
+          "kind": "placement-plan",
+          "source": "providers",
+          "status": "checked"
+        },
+        "selected": null
+      },
+      "provider": "compute",
+      "resource_generation": null,
+      "summary": "No instance fits: 2 candidates, all rejected."
+    }
+  },
+  {
+    "case": "plan, nothing fits",
+    "receipt": {
+      "native": {
+        "plan_digest": "sha256:4837d8d984377a76fe62b4d961627c86c548a4d7d8e61ecd820009df65543e18"
+      },
+      "output": {
+        "apply": null,
+        "judged": [
+          {
+            "accepted": false,
+            "available_mib": 3072,
+            "instance": "local",
+            "reasons": [
+              "capacity"
+            ]
+          },
+          {
+            "accepted": false,
+            "available_mib": 0,
+            "instance": "spare",
+            "reasons": [
+              "capacity_unknown"
+            ]
+          }
+        ],
+        "plan": {
+          "apply": null,
+          "candidates": [
+            {
+              "accepted": false,
+              "available_mib": 3072,
+              "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+              "cost": null,
+              "cost_known": false,
+              "generation": 0,
+              "instance": "local",
+              "kind": "test",
+              "owner": "{DAEMON}",
+              "reasons": [
+                {
+                  "code": "capacity",
+                  "detail": "3072 MiB of 3072 is free, 65536 asked for"
+                }
+              ]
+            },
+            {
+              "accepted": false,
+              "available_mib": 0,
+              "configuration": "sha256:68800ca8c32afcb89a851e493445066077165a3ffd72d5b3eb4b46435725cbd1",
+              "cost": null,
+              "cost_known": false,
+              "generation": 0,
+              "instance": "spare",
+              "kind": "test",
+              "owner": "{DAEMON}",
+              "reasons": [
+                {
+                  "code": "capacity_unknown",
+                  "detail": "its capacity is unknown, so no admission can be atomic; state placement.capacity_mib for the instance in config.toml"
+                }
+              ]
+            }
+          ],
+          "contract_version": 8,
+          "expires": "2026-11-08T09:02:00Z",
+          "plan_digest": "sha256:4837d8d984377a76fe62b4d961627c86c548a4d7d8e61ecd820009df65543e18",
+          "read": [
+            {
+              "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+              "generation": 0,
+              "instance": "local",
+              "owner": "{DAEMON}"
+            },
+            {
+              "configuration": "sha256:68800ca8c32afcb89a851e493445066077165a3ffd72d5b3eb4b46435725cbd1",
+              "generation": 0,
+              "instance": "spare",
+              "owner": "{DAEMON}"
+            }
+          ],
+          "read_at": "2026-11-08T09:00:00Z",
+          "requirements": {
+            "memory_mib": 65536
+          },
+          "selected": null
+        },
+        "read": {
+          "detail": "Plan sha256:4837d8d984377a76fe62b4d961627c86c548a4d7d8e61ecd820009df65543e18.",
+          "kind": "placement-plan",
+          "source": "providers",
+          "status": "checked"
+        },
+        "selected": null
+      },
+      "provider": "compute",
+      "resource_generation": null,
+      "summary": "No instance fits: 2 candidates, all rejected."
+    }
+  },
+  {
+    "case": "apply, expired",
+    "error": {
+      "code": "failed",
+      "message": "the plan expired at 2026-11-08T08:00:00Z before it was admitted; plan again",
+      "reason": "SW_PLACEMENT_EXPIRED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "apply, another owner",
+    "error": {
+      "code": "failed",
+      "message": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R0 owns that instance; this daemon is {DAEMON}",
+      "reason": "SW_PLACEMENT_OWNER",
+      "retryable": false
+    }
+  },
+  {
+    "case": "apply, no instance",
+    "error": {
+      "code": "failed",
+      "message": "no provider instance nope is configured here",
+      "reason": "SW_PLACEMENT_INSTANCE",
+      "retryable": false
+    }
+  },
+  {
+    "case": "apply, configuration moved",
+    "error": {
+      "code": "stale-generation",
+      "message": "the instance's configuration moved from sha256:00 to sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9 since the plan; plan again",
+      "reason": "SW_PLACEMENT_STALE",
+      "retryable": false
+    }
+  },
+  {
+    "case": "apply, generation moved",
+    "error": {
+      "code": "stale-generation",
+      "message": "the instance's placements moved to Generation 0 since the plan read 5; plan again",
+      "reason": "SW_PLACEMENT_STALE",
+      "retryable": false
+    }
+  },
+  {
+    "case": "apply, no longer fits",
+    "error": {
+      "code": "failed",
+      "message": "local no longer fits: capacity: 3072 MiB of 3072 is free, 4096 asked for",
+      "reason": "SW_PLACEMENT_REJECTED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "apply, capacity unknown",
+    "error": {
+      "code": "failed",
+      "message": "spare no longer fits: capacity_unknown: its capacity is unknown, so no admission can be atomic; state placement.capacity_mib for the instance in config.toml",
+      "reason": "SW_PLACEMENT_REJECTED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "apply, admitted directly",
+    "receipt": {
+      "native": {
+        "generation": 1,
+        "instance": "local"
+      },
+      "output": {
+        "ledger": {
+          "generation": 1,
+          "instance": "local",
+          "placements": [
+            {
+              "memory_mib": 2048,
+              "operation": "op_00000000000000000000000007"
+            }
+          ],
+          "reserved_mib": 2048
+        },
+        "placement": {
+          "memory_mib": 2048,
+          "operation": "op_00000000000000000000000007"
+        },
+        "released": false
+      },
+      "provider": "compute",
+      "resource_generation": null,
+      "summary": "Admitted 2048 MiB on local; 2048 MiB reserved at placement Generation 1."
+    }
+  },
+  {
+    "case": "apply, settled",
+    "result": {
+      "error": null,
+      "output": {
+        "ledger": {
+          "generation": 1,
+          "instance": "local",
+          "placements": [
+            {
+              "memory_mib": 2048,
+              "operation": "{APPLY}"
+            }
+          ],
+          "reserved_mib": 2048
+        },
+        "placement": {
+          "memory_mib": 2048,
+          "operation": "{APPLY}"
+        },
+        "released": false
+      },
+      "summary": "Admitted 2048 MiB on local; 2048 MiB reserved at placement Generation 1."
+    }
+  },
+  {
+    "case": "apply, the same apply again",
+    "receipt": {
+      "native": {
+        "generation": 1,
+        "instance": "local"
+      },
+      "output": {
+        "ledger": {
+          "generation": 1,
+          "instance": "local",
+          "placements": [
+            {
+              "memory_mib": 2048,
+              "operation": "{APPLY}"
+            }
+          ],
+          "reserved_mib": 2048
+        },
+        "placement": {
+          "memory_mib": 2048,
+          "operation": "{APPLY}"
+        },
+        "released": false
+      },
+      "provider": "compute",
+      "resource_generation": null,
+      "summary": "Admitted 2048 MiB on local; 2048 MiB reserved at placement Generation 1."
+    }
+  },
+  {
+    "case": "apply, the plan read before it",
+    "error": {
+      "code": "stale-generation",
+      "message": "the instance's placements moved to Generation 1 since the plan read 0; plan again",
+      "reason": "SW_PLACEMENT_STALE",
+      "retryable": false
+    }
+  },
+  {
+    "case": "plan, after the apply",
+    "receipt": {
+      "native": {
+        "plan_digest": "sha256:3b2c3d8f3b5c98132b468429cf70cd4c65d98ae9bd32498abaf4a10f88036afd"
+      },
+      "output": {
+        "apply": {
+          "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+          "expires": "2026-11-08T09:02:00Z",
+          "instance": "local",
+          "memory_mib": 512,
+          "owner": "{DAEMON}",
+          "plan_digest": "sha256:3b2c3d8f3b5c98132b468429cf70cd4c65d98ae9bd32498abaf4a10f88036afd",
+          "requirements": {
+            "memory_mib": 512
+          },
+          "resource_generation": 1
+        },
+        "judged": [
+          {
+            "accepted": true,
+            "available_mib": 1024,
+            "instance": "local",
+            "reasons": []
+          },
+          {
+            "accepted": false,
+            "available_mib": 0,
+            "instance": "spare",
+            "reasons": [
+              "capacity_unknown"
+            ]
+          }
+        ],
+        "plan": {
+          "apply": {
+            "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+            "expires": "2026-11-08T09:02:00Z",
+            "instance": "local",
+            "memory_mib": 512,
+            "owner": "{DAEMON}",
+            "plan_digest": "sha256:3b2c3d8f3b5c98132b468429cf70cd4c65d98ae9bd32498abaf4a10f88036afd",
+            "requirements": {
+              "memory_mib": 512
+            },
+            "resource_generation": 1
+          },
+          "candidates": [
+            {
+              "accepted": true,
+              "available_mib": 1024,
+              "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+              "cost": null,
+              "cost_known": false,
+              "generation": 1,
+              "instance": "local",
+              "kind": "test",
+              "owner": "{DAEMON}",
+              "reasons": []
+            },
+            {
+              "accepted": false,
+              "available_mib": 0,
+              "configuration": "sha256:68800ca8c32afcb89a851e493445066077165a3ffd72d5b3eb4b46435725cbd1",
+              "cost": null,
+              "cost_known": false,
+              "generation": 0,
+              "instance": "spare",
+              "kind": "test",
+              "owner": "{DAEMON}",
+              "reasons": [
+                {
+                  "code": "capacity_unknown",
+                  "detail": "its capacity is unknown, so no admission can be atomic; state placement.capacity_mib for the instance in config.toml"
+                }
+              ]
+            }
+          ],
+          "contract_version": 8,
+          "expires": "2026-11-08T09:02:00Z",
+          "plan_digest": "sha256:3b2c3d8f3b5c98132b468429cf70cd4c65d98ae9bd32498abaf4a10f88036afd",
+          "read": [
+            {
+              "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+              "generation": 1,
+              "instance": "local",
+              "owner": "{DAEMON}"
+            },
+            {
+              "configuration": "sha256:68800ca8c32afcb89a851e493445066077165a3ffd72d5b3eb4b46435725cbd1",
+              "generation": 0,
+              "instance": "spare",
+              "owner": "{DAEMON}"
+            }
+          ],
+          "read_at": "2026-11-08T09:00:00Z",
+          "requirements": {
+            "memory_mib": 512
+          },
+          "selected": {
+            "instance": "local",
+            "owner": "{DAEMON}"
+          }
+        },
+        "read": {
+          "detail": "Plan sha256:3b2c3d8f3b5c98132b468429cf70cd4c65d98ae9bd32498abaf4a10f88036afd.",
+          "kind": "placement-plan",
+          "source": "providers",
+          "status": "checked"
+        },
+        "selected": {
+          "instance": "local",
+          "owner": "{DAEMON}"
+        }
+      },
+      "provider": "compute",
+      "resource_generation": null,
+      "summary": "1 of 2 candidates fit; first fit local on {DAEMON}."
+    }
+  },
+  {
+    "case": "release, another owner",
+    "error": {
+      "code": "failed",
+      "message": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R0 owns that instance; this daemon is {DAEMON}",
+      "reason": "SW_PLACEMENT_OWNER",
+      "retryable": false
+    }
+  },
+  {
+    "case": "release, no instance",
+    "error": {
+      "code": "failed",
+      "message": "no provider instance nope is configured here",
+      "reason": "SW_PLACEMENT_INSTANCE",
+      "retryable": false
+    }
+  },
+  {
+    "case": "release, nothing held",
+    "receipt": {
+      "native": {
+        "generation": 0,
+        "instance": "spare"
+      },
+      "output": {
+        "ledger": {
+          "generation": 0,
+          "instance": "spare",
+          "placements": [],
+          "reserved_mib": 0
+        },
+        "placement": {
+          "memory_mib": 0,
+          "operation": "op_nothing"
+        },
+        "released": true
+      },
+      "provider": "compute",
+      "resource_generation": null,
+      "summary": "op_nothing holds nothing on spare; nothing changed."
+    }
+  },
+  {
+    "case": "release, held, naming this daemon",
+    "receipt": {
+      "native": {
+        "generation": 2,
+        "instance": "local"
+      },
+      "output": {
+        "ledger": {
+          "generation": 2,
+          "instance": "local",
+          "placements": [],
+          "reserved_mib": 0
+        },
+        "placement": {
+          "memory_mib": 2048,
+          "operation": "{APPLY}"
+        },
+        "released": true
+      },
+      "provider": "compute",
+      "resource_generation": null,
+      "summary": "Released {APPLY}'s 2048 MiB on local; 0 MiB reserved at placement Generation 2."
+    }
+  },
+  {
+    "case": "release, held",
+    "receipt": {
+      "native": {
+        "generation": 2,
+        "instance": "local"
+      },
+      "output": {
+        "ledger": {
+          "generation": 2,
+          "instance": "local",
+          "placements": [],
+          "reserved_mib": 0
+        },
+        "placement": {
+          "memory_mib": 2048,
+          "operation": "{APPLY}"
+        },
+        "released": true
+      },
+      "provider": "compute",
+      "resource_generation": null,
+      "summary": "Released {APPLY}'s 2048 MiB on local; 0 MiB reserved at placement Generation 2."
+    }
+  },
+  {
+    "case": "release, settled",
+    "result": {
+      "error": null,
+      "output": {
+        "ledger": {
+          "generation": 2,
+          "instance": "local",
+          "placements": [],
+          "reserved_mib": 0
+        },
+        "placement": {
+          "memory_mib": 2048,
+          "operation": "{APPLY}"
+        },
+        "released": true
+      },
+      "summary": "Released {APPLY}'s 2048 MiB on local; 0 MiB reserved at placement Generation 2."
+    }
+  },
+  {
+    "case": "release, already released",
+    "receipt": {
+      "native": {
+        "generation": 2,
+        "instance": "local"
+      },
+      "output": {
+        "ledger": {
+          "generation": 2,
+          "instance": "local",
+          "placements": [],
+          "reserved_mib": 0
+        },
+        "placement": {
+          "memory_mib": 0,
+          "operation": "{APPLY}"
+        },
+        "released": true
+      },
+      "provider": "compute",
+      "resource_generation": null,
+      "summary": "{APPLY} holds nothing on local; nothing changed."
+    }
+  },
+  {
+    "case": "observe, after a release",
+    "receipt": {
+      "native": {
+        "_unchanged": true,
+        "instances": 2
+      },
+      "output": {
+        "_unchanged": true,
+        "alert_states": [
+          {
+            "instance": "local",
+            "kind": "billing_unmanageable",
+            "known_running": 0,
+            "scope": "local",
+            "status": "ok"
+          },
+          {
+            "instance": "local",
+            "kind": "untracked_cloud_resources",
+            "known_running": 0,
+            "scope": "local",
+            "status": "ok"
+          },
+          {
+            "instance": "spare",
+            "kind": "billing_unmanageable",
+            "known_running": 0,
+            "scope": "spare",
+            "status": "ok"
+          },
+          {
+            "instance": "spare",
+            "kind": "untracked_cloud_resources",
+            "known_running": 0,
+            "scope": "spare",
+            "status": "ok"
+          }
+        ],
+        "providers": [
+          {
+            "capabilities": [
+              "machine.start.v1"
+            ],
+            "capacity": {
+              "generation": 2,
+              "known": true,
+              "memory_mib": 3072,
+              "reserved_mib": 0
+            },
+            "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+            "constraints": {
+              "allocation": "allocate",
+              "architectures": [
+                "arm64"
+              ],
+              "isolation": "vm",
+              "persistence": "persistent"
+            },
+            "cost": null,
+            "health": "ok",
+            "instance": "local",
+            "kind": "test",
+            "primary": true,
+            "resources": 1
+          },
+          {
+            "capabilities": [
+              "machine.start.v1"
+            ],
+            "capacity": {
+              "generation": 0,
+              "known": false,
+              "memory_mib": 0,
+              "reserved_mib": 0
+            },
+            "configuration": "sha256:68800ca8c32afcb89a851e493445066077165a3ffd72d5b3eb4b46435725cbd1",
+            "constraints": {
+              "allocation": "allocate",
+              "architectures": [
+                "arm64"
+              ],
+              "isolation": "vm",
+              "persistence": "persistent"
+            },
+            "cost": null,
+            "health": "ok",
+            "instance": "spare",
+            "kind": "test",
+            "primary": false,
+            "resources": 1
+          }
+        ]
+      },
+      "provider": "providers",
+      "resource_generation": null,
+      "summary": "2 of 2 provider instances are healthy."
+    }
+  },
+  {
+    "case": "route, two instances",
+    "route": {
+      "apply": {
+        "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+        "expires": "2026-11-08T09:02:00Z",
+        "instance": "local",
+        "memory_mib": 2048,
+        "owner": "{DAEMON}",
+        "plan_digest": "sha256:e5e74222c20b307e9b1bbfbef5182a1fc549b30caf86e1bc6816de31fe3eda7e",
+        "requirements": {
+          "memory_mib": 2048
+        },
+        "resource_generation": 2
+      },
+      "candidates": [
+        {
+          "accepted": true,
+          "available_mib": 3072,
+          "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+          "cost": null,
+          "cost_known": false,
+          "generation": 2,
+          "instance": "local",
+          "kind": "test",
+          "owner": "{DAEMON}",
+          "reasons": []
+        },
+        {
+          "accepted": false,
+          "available_mib": 0,
+          "configuration": "sha256:68800ca8c32afcb89a851e493445066077165a3ffd72d5b3eb4b46435725cbd1",
+          "cost": null,
+          "cost_known": false,
+          "generation": 0,
+          "instance": "spare",
+          "kind": "test",
+          "owner": "{DAEMON}",
+          "reasons": [
+            {
+              "code": "capacity_unknown",
+              "detail": "its capacity is unknown, so no admission can be atomic; state placement.capacity_mib for the instance in config.toml"
+            }
+          ]
+        }
+      ],
+      "contract_version": 8,
+      "expires": "2026-11-08T09:02:00Z",
+      "plan_digest": "sha256:e5e74222c20b307e9b1bbfbef5182a1fc549b30caf86e1bc6816de31fe3eda7e",
+      "read": [
+        {
+          "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+          "generation": 2,
+          "instance": "local",
+          "owner": "{DAEMON}"
+        },
+        {
+          "configuration": "sha256:68800ca8c32afcb89a851e493445066077165a3ffd72d5b3eb4b46435725cbd1",
+          "generation": 0,
+          "instance": "spare",
+          "owner": "{DAEMON}"
+        }
+      ],
+      "read_at": "2026-11-08T09:00:00Z",
+      "requirements": {
+        "memory_mib": 2048
+      },
+      "selected": {
+        "instance": "local",
+        "owner": "{DAEMON}"
+      }
+    }
+  },
+  {
+    "case": "route, nothing fits",
+    "route": {
+      "apply": null,
+      "candidates": [
+        {
+          "accepted": false,
+          "available_mib": 3072,
+          "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+          "cost": null,
+          "cost_known": false,
+          "generation": 2,
+          "instance": "local",
+          "kind": "test",
+          "owner": "{DAEMON}",
+          "reasons": [
+            {
+              "code": "capacity",
+              "detail": "3072 MiB of 3072 is free, 65536 asked for"
+            }
+          ]
+        },
+        {
+          "accepted": false,
+          "available_mib": 0,
+          "configuration": "sha256:68800ca8c32afcb89a851e493445066077165a3ffd72d5b3eb4b46435725cbd1",
+          "cost": null,
+          "cost_known": false,
+          "generation": 0,
+          "instance": "spare",
+          "kind": "test",
+          "owner": "{DAEMON}",
+          "reasons": [
+            {
+              "code": "capacity_unknown",
+              "detail": "its capacity is unknown, so no admission can be atomic; state placement.capacity_mib for the instance in config.toml"
+            }
+          ]
+        }
+      ],
+      "contract_version": 8,
+      "expires": "2026-11-08T09:02:00Z",
+      "plan_digest": "sha256:985b042754654905e99bafa2238bb46055c28211167bd7b2f3ab32fc0c6f44aa",
+      "read": [
+        {
+          "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+          "generation": 2,
+          "instance": "local",
+          "owner": "{DAEMON}"
+        },
+        {
+          "configuration": "sha256:68800ca8c32afcb89a851e493445066077165a3ffd72d5b3eb4b46435725cbd1",
+          "generation": 0,
+          "instance": "spare",
+          "owner": "{DAEMON}"
+        }
+      ],
+      "read_at": "2026-11-08T09:00:00Z",
+      "requirements": {
+        "memory_mib": 65536
+      },
+      "selected": null
+    }
+  },
+  {
+    "case": "route, zero memory",
+    "route_error": {
+      "refused": {
+        "code": "failed",
+        "hint": "State memory_mib, a positive number of MiB, and only the members PlacementRequirements names; sw://views/registry?capability=placement.plan.v1 shows an example.",
+        "message": "the requirements need memory_mib, a positive number of MiB",
+        "reason": "SW_REQUEST_PLACEMENT",
+        "retryable": false
+      }
+    }
+  },
+  {
+    "case": "route, unknown member",
+    "route_error": {
+      "refused": {
+        "code": "failed",
+        "hint": "State memory_mib, a positive number of MiB, and only the members PlacementRequirements names; sw://views/registry?capability=placement.plan.v1 shows an example.",
+        "message": "the requirements do not read: unknown field `colour`, expected one of `architecture`, `memory_mib`, `persistence`, `isolation`, `capabilities`, `providers`, `locality`, `budget_per_hour`, `residency`, `jurisdiction`, `region`, `tags`, `workload_shape`, `prefer_remote`, `allow_payg`",
+        "reason": "SW_REQUEST_PLACEMENT",
+        "retryable": false
+      }
+    }
+  },
+  {
+    "case": "route, negative budget",
+    "route_error": {
+      "refused": {
+        "code": "failed",
+        "hint": "State memory_mib, a positive number of MiB, and only the members PlacementRequirements names; sw://views/registry?capability=placement.plan.v1 shows an example.",
+        "message": "budget_per_hour is a number of zero or more",
+        "reason": "SW_REQUEST_PLACEMENT",
+        "retryable": false
+      }
+    }
+  },
+  {
+    "case": "route, not a capability",
+    "route_error": {
+      "refused": {
+        "code": "failed",
+        "hint": "State memory_mib, a positive number of MiB, and only the members PlacementRequirements names; sw://views/registry?capability=placement.plan.v1 shows an example.",
+        "message": "\"start\" is not a capability version",
+        "reason": "SW_REQUEST_PLACEMENT",
+        "retryable": false
+      }
+    }
+  },
+  {
+    "case": "route, a sequence",
+    "route_error": {
+      "refused": {
+        "code": "failed",
+        "hint": "State memory_mib, a positive number of MiB, and only the members PlacementRequirements names; sw://views/registry?capability=placement.plan.v1 shows an example.",
+        "message": "the requirements do not read: invalid type: integer `2048`, expected string or map",
+        "reason": "SW_REQUEST_PLACEMENT",
+        "retryable": false
+      }
+    }
+  },
+  {
+    "case": "route, null",
+    "route_error": {
+      "refused": {
+        "code": "failed",
+        "hint": "State memory_mib, a positive number of MiB, and only the members PlacementRequirements names; sw://views/registry?capability=placement.plan.v1 shows an example.",
+        "message": "the requirements do not read: invalid type: null, expected struct Requirements",
+        "reason": "SW_REQUEST_PLACEMENT",
+        "retryable": false
+      }
+    }
+  },
+  {
+    "case": "plan, a free pool member",
+    "receipt": {
+      "native": {
+        "plan_digest": "sha256:c145999c63fff9362809f9df8bcccf0f39f0d781293762545563c40121f19999"
+      },
+      "output": {
+        "apply": null,
+        "judged": [
+          {
+            "accepted": true,
+            "available_mib": 3072,
+            "instance": "local",
+            "reasons": []
+          },
+          {
+            "accepted": false,
+            "available_mib": 0,
+            "instance": "spare",
+            "reasons": [
+              "capacity_unknown"
+            ]
+          }
+        ],
+        "plan": {
+          "apply": null,
+          "candidates": [
+            {
+              "accepted": true,
+              "available_mib": 3072,
+              "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+              "cost": null,
+              "cost_known": false,
+              "generation": 2,
+              "instance": "local",
+              "kind": "test",
+              "owner": "{DAEMON}",
+              "reasons": []
+            },
+            {
+              "accepted": false,
+              "available_mib": 0,
+              "configuration": "sha256:68800ca8c32afcb89a851e493445066077165a3ffd72d5b3eb4b46435725cbd1",
+              "cost": null,
+              "cost_known": false,
+              "generation": 0,
+              "instance": "spare",
+              "kind": "test",
+              "owner": "{DAEMON}",
+              "reasons": [
+                {
+                  "code": "capacity_unknown",
+                  "detail": "its capacity is unknown, so no admission can be atomic; state placement.capacity_mib for the instance in config.toml"
+                }
+              ]
+            }
+          ],
+          "contract_version": 8,
+          "expires": "2026-11-08T09:02:00Z",
+          "plan_digest": "sha256:c145999c63fff9362809f9df8bcccf0f39f0d781293762545563c40121f19999",
+          "pool_member": {
+            "instance": "local",
+            "machine": "test/eval-3",
+            "pool": "eval"
+          },
+          "read": [
+            {
+              "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+              "generation": 2,
+              "instance": "local",
+              "owner": "{DAEMON}"
+            },
+            {
+              "configuration": "sha256:68800ca8c32afcb89a851e493445066077165a3ffd72d5b3eb4b46435725cbd1",
+              "generation": 0,
+              "instance": "spare",
+              "owner": "{DAEMON}"
+            }
+          ],
+          "read_at": "2026-11-08T09:00:00Z",
+          "requirements": {
+            "memory_mib": 1024
+          },
+          "selected": {
+            "instance": "local",
+            "owner": "{DAEMON}"
+          }
+        },
+        "read": {
+          "detail": "Plan sha256:c145999c63fff9362809f9df8bcccf0f39f0d781293762545563c40121f19999.",
+          "kind": "placement-plan",
+          "source": "providers",
+          "status": "checked"
+        },
+        "selected": {
+          "instance": "local",
+          "owner": "{DAEMON}"
+        }
+      },
+      "provider": "compute",
+      "resource_generation": null,
+      "summary": "1 of 2 candidates fit; first fit local on {DAEMON}."
+    }
+  },
+  {
+    "case": "route, a free pool member",
+    "route": {
+      "apply": null,
+      "candidates": [
+        {
+          "accepted": true,
+          "available_mib": 3072,
+          "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+          "cost": null,
+          "cost_known": false,
+          "generation": 2,
+          "instance": "local",
+          "kind": "test",
+          "owner": "{DAEMON}",
+          "reasons": []
+        },
+        {
+          "accepted": false,
+          "available_mib": 0,
+          "configuration": "sha256:68800ca8c32afcb89a851e493445066077165a3ffd72d5b3eb4b46435725cbd1",
+          "cost": null,
+          "cost_known": false,
+          "generation": 0,
+          "instance": "spare",
+          "kind": "test",
+          "owner": "{DAEMON}",
+          "reasons": [
+            {
+              "code": "capacity_unknown",
+              "detail": "its capacity is unknown, so no admission can be atomic; state placement.capacity_mib for the instance in config.toml"
+            }
+          ]
+        }
+      ],
+      "contract_version": 8,
+      "expires": "2026-11-08T09:02:00Z",
+      "plan_digest": "sha256:c145999c63fff9362809f9df8bcccf0f39f0d781293762545563c40121f19999",
+      "pool_member": {
+        "instance": "local",
+        "machine": "test/eval-3",
+        "pool": "eval"
+      },
+      "read": [
+        {
+          "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+          "generation": 2,
+          "instance": "local",
+          "owner": "{DAEMON}"
+        },
+        {
+          "configuration": "sha256:68800ca8c32afcb89a851e493445066077165a3ffd72d5b3eb4b46435725cbd1",
+          "generation": 0,
+          "instance": "spare",
+          "owner": "{DAEMON}"
+        }
+      ],
+      "read_at": "2026-11-08T09:00:00Z",
+      "requirements": {
+        "memory_mib": 1024
+      },
+      "selected": {
+        "instance": "local",
+        "owner": "{DAEMON}"
+      }
+    }
+  },
+  {
+    "case": "plan, no member fits",
+    "receipt": {
+      "native": {
+        "plan_digest": "sha256:985b042754654905e99bafa2238bb46055c28211167bd7b2f3ab32fc0c6f44aa"
+      },
+      "output": {
+        "apply": null,
+        "judged": [
+          {
+            "accepted": false,
+            "available_mib": 3072,
+            "instance": "local",
+            "reasons": [
+              "capacity"
+            ]
+          },
+          {
+            "accepted": false,
+            "available_mib": 0,
+            "instance": "spare",
+            "reasons": [
+              "capacity_unknown"
+            ]
+          }
+        ],
+        "plan": {
+          "apply": null,
+          "candidates": [
+            {
+              "accepted": false,
+              "available_mib": 3072,
+              "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+              "cost": null,
+              "cost_known": false,
+              "generation": 2,
+              "instance": "local",
+              "kind": "test",
+              "owner": "{DAEMON}",
+              "reasons": [
+                {
+                  "code": "capacity",
+                  "detail": "3072 MiB of 3072 is free, 65536 asked for"
+                }
+              ]
+            },
+            {
+              "accepted": false,
+              "available_mib": 0,
+              "configuration": "sha256:68800ca8c32afcb89a851e493445066077165a3ffd72d5b3eb4b46435725cbd1",
+              "cost": null,
+              "cost_known": false,
+              "generation": 0,
+              "instance": "spare",
+              "kind": "test",
+              "owner": "{DAEMON}",
+              "reasons": [
+                {
+                  "code": "capacity_unknown",
+                  "detail": "its capacity is unknown, so no admission can be atomic; state placement.capacity_mib for the instance in config.toml"
+                }
+              ]
+            }
+          ],
+          "contract_version": 8,
+          "expires": "2026-11-08T09:02:00Z",
+          "plan_digest": "sha256:985b042754654905e99bafa2238bb46055c28211167bd7b2f3ab32fc0c6f44aa",
+          "read": [
+            {
+              "configuration": "sha256:491567f55b435c1a5bd30aa8fa3669b85d9235f0c4fe9eaa77d2005c41ffb0e9",
+              "generation": 2,
+              "instance": "local",
+              "owner": "{DAEMON}"
+            },
+            {
+              "configuration": "sha256:68800ca8c32afcb89a851e493445066077165a3ffd72d5b3eb4b46435725cbd1",
+              "generation": 0,
+              "instance": "spare",
+              "owner": "{DAEMON}"
+            }
+          ],
+          "read_at": "2026-11-08T09:00:00Z",
+          "requirements": {
+            "memory_mib": 65536
+          },
+          "selected": null
+        },
+        "read": {
+          "detail": "Plan sha256:985b042754654905e99bafa2238bb46055c28211167bd7b2f3ab32fc0c6f44aa.",
+          "kind": "placement-plan",
+          "source": "providers",
+          "status": "checked"
+        },
+        "selected": null
+      },
+      "provider": "compute",
+      "resource_generation": null,
+      "summary": "No instance fits: 2 candidates, all rejected."
+    }
+  },
+  {
+    "capability": "placement.release.v1",
+    "case": "undo, succeeded",
+    "reverse": {
+      "with": {
+        "instance": "local",
+        "owner": "{DAEMON}",
+        "placement": "op_00000000000000000000000007"
+      }
+    }
+  },
+  {
+    "capability": "placement.release.v1",
+    "case": "undo, failed",
+    "reverse": {
+      "no_effect": "the apply admitted nothing, so there is nothing to release"
+    }
+  },
+  {
+    "capability": "placement.release.v1",
+    "case": "undo, cancelled",
+    "reverse": {
+      "no_effect": "the apply admitted nothing, so there is nothing to release"
+    }
+  },
+  {
+    "capability": "placement.release.v1",
+    "case": "undo, faulted",
+    "reverse": {
+      "no_effect": "the apply admitted nothing, so there is nothing to release"
+    }
+  },
+  {
+    "capability": "placement.release.v1",
+    "case": "undo, outcome unknown",
+    "reverse": {
+      "no_effect": "the apply admitted nothing, so there is nothing to release"
+    }
+  },
+  {
+    "capability": "placement.release.v1",
+    "case": "undo, succeeded, no members",
+    "reverse": {
+      "with": {
+        "instance": null,
+        "owner": null,
+        "placement": "op_00000000000000000000000007"
+      }
+    }
+  },
+  {
+    "case": "apply, refused through the driver",
+    "result": {
+      "error": {
+        "code": "failed",
+        "message": "the plan expired at 2026-11-08T08:00:00Z before it was admitted; plan again",
+        "reason": "SW_PLACEMENT_EXPIRED"
+      },
+      "output": {},
+      "summary": "the plan expired at 2026-11-08T08:00:00Z before it was admitted; plan again"
+    }
+  },
+  {
+    "answer": {
+      "error": {
+        "refused": {
+          "actions": [
+            {
+              "arguments": {
+                "operation": "{LATE}"
+              },
+              "kind": "view",
+              "title": "Show the Operation",
+              "view": "operation"
+            }
+          ],
+          "code": "no-compensation",
+          "hint": "Nothing it did remains for Forge to reverse.",
+          "message": "{LATE} has no effect to compensate: the apply admitted nothing, so there is nothing to release.",
+          "reason": "SW_UNDO_NO_EFFECT",
+          "retryable": false,
+          "undo": {
+            "capability": "placement.apply.v1",
+            "operation": "{LATE}",
+            "remaining_effect": "none"
+          }
+        }
+      }
+    },
+    "case": "undo of a refused apply, delivered"
+  },
+  {
+    "case": "observe, daemon gone",
+    "error": {
+      "code": "failed",
+      "message": "the placements View: {GONE}",
+      "reason": "SW_EFFECT_FAILED",
+      "retryable": true
+    }
+  },
+  {
+    "case": "plan, daemon gone",
+    "error": {
+      "code": "failed",
+      "message": "the providers View: {GONE}",
+      "reason": "SW_EFFECT_FAILED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "apply, daemon gone",
+    "error": {
+      "code": "failed",
+      "message": "the placements View: {GONE}",
+      "reason": "SW_EFFECT_FAILED",
+      "retryable": true
+    }
+  },
+  {
+    "case": "release, daemon gone",
+    "error": {
+      "code": "failed",
+      "message": "the placements View: {GONE}",
+      "reason": "SW_EFFECT_FAILED",
+      "retryable": true
+    }
+  },
+  {
+    "case": "route, daemon gone",
+    "route_error": {
+      "refused": {
+        "code": "failed",
+        "message": "the providers View: {GONE}",
+        "reason": "SW_EFFECT_FAILED",
+        "retryable": false
+      }
+    }
+  }
+]

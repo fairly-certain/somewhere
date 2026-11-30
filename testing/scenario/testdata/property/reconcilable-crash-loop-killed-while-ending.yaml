@@ -1,0 +1,9 @@
+# The same crash loop, with the daemon killed after the receipt the last resume records:
+# the step is still projected as running, and its lost worker's busy claim was fenced and
+# released by that resume, which ends the Operation without another worker.
+seed: 1742
+steps:
+  - {kind: submit, client: cli, principal: sarah@mac, key: k-1, what: apple/int-9255}
+  - {kind: kill_worker_before_next_entry, key: k-1, every: true}
+  - {kind: kill_daemon, key: k-1, daemon: dmn_A, after: receipt}
+  - {kind: answer, client: cli, principal: sarah@mac, key: k-1, what: attempt-1, reply: once}

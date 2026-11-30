@@ -1,0 +1,193 @@
+# The Somewhere Rust workspace (docs/proposals/forge/core-platform/rust-workspace.md): the client
+# core, the guest agent and every daemon crate under core/, daemon/, families/, providers/, sdk/ and testing/. The manifest is virtual, so
+# `cargo` at the root builds nothing by accident; the make targets in Makefile name what
+# they build.
+
+[workspace]
+resolver = "3"
+# The cargo-fuzz crate builds only on nightly and has its own lock.
+# The Rune desktop client has its own Cargo.lock and pre-release git patches.
+exclude = ["fuzz"]
+members = [
+    "clients/core",
+    "guest/sw-guestd",
+    "guest/guest-protocol",
+    "testing/boundary",
+    "testing/harness",
+    "daemon/broker",
+    "daemon/bundle",
+    "core/claims",
+    "core/compose",
+    "core/compute",
+    "core/conditions",
+    "core/config",
+    "testing/conform",
+    "testing/conformance",
+    "core/contract",
+    "core/contract-gen",
+    "core/driver",
+    "core/digest",
+    "daemon/extensions",
+    "families/access",
+    "families/accounts",
+    "families/claims",
+    "families/compute",
+    "families/machines",
+    "families/network",
+    "families/pools",
+    "families/vpn",
+    "families/work",
+    "families/workspace",
+    "daemon/federation",
+    "daemon/swd",
+    "core/kernel",
+    "core/kernel-types",
+    "core/names",
+    "core/policy",
+    "testing/power-loss",
+    "providers/compute/apple",
+    "providers/compute/docker",
+    "testing/provider-fake",
+    "providers/compute/firecracker",
+    "testing/scenario",
+    "sdk/rust",
+    "daemon/transport",
+    "core/store",
+    "core/verb",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# The floor: the client core's MSRV and the toolchain on the Mac and in CI. It rises only in
+# one commit for the whole workspace and CI together.
+rust-version = "1.100"
+license = "Apache-2.0"
+publish = false
+
+# One version list. Every external dependency of a member is `workspace = true`, pinned
+# exactly, with its reason in a comment on its line; forge-boundary refuses a line without one.
+[workspace.dependencies]
+anyhow = "=1.0.104" # context on errors in binaries and tests only; forge-boundary refuses it in a library
+axum = { version = "=0.8.9", default-features = false } # forge-transport: the HTTP server over the Unix socket, its extractors and server-sent events; each member names its features
+base64 = { version = "=0.23.1", default-features = false, features = ["std"] } # forge-transport: the MCP export's requestState and the Mcp-Name header's base64 form; forge-federation: the macOS Tailscale app's LocalAPI takes its same-user proof as HTTP basic authentication; already in the graph through hyper-util
+form_urlencoded = "=1.2.3" # sw-transport: the query of a sw:// resource URI in the MCP export; already in the graph through axum and url 2.5.9
+futures-util = { version = "=0.3.34", default-features = false } # forge-transport: stream::unfold turns a stream's pull loop into the response body's Stream; already in the graph through axum
+hmac = "=0.13.0" # forge-family-accounts: HMAC-SHA256 for the Signature Version 4 key of the one AWS STS call; RustCrypto, on the digest 0.11 line sha2 0.11 uses
+http-body-util = "=0.1.5" # forged: the bodies of hyper's client connections to sw-machined's socket, read up to a limit
+hyper = { version = "=1.12.0", default-features = false } # forged: the HTTP/1 client connection to sw-machined's private socket; axum serves on the same hyper; each member names its features
+hyper-util = { version = "=0.1.21", default-features = false } # forged: hyper's tokio IO adapter for a Unix stream
+insta = "=1.49.0" # dev only: snapshots of the journal of a real start and of the Decision trace, beside their fixtures
+jsonschema = { version = "=0.60.1", default-features = false } # forge-kernel: full JSON Schema 2020-12 validation at admission, compiled once per schema with every reference refused; no HTTP or file resolver, so the kernel stays runtime-free; 0.60.1 is the newest release two weeks old
+jiff = { version = "=0.2.38", features = ["serde"] } # instants with RFC 3339 in UTC: the contract's date-time, and later the kernel's clock
+lexopt = "=0.3.2" # forged's eleven flags, without a derive framework; no declared MSRV, builds on the floor
+libc = "=0.2.191" # sw-guestd: vsock, ptys, signals and process control through the C library; forged: socket activation and killing a process group
+percent-encoding = "=2.3.2" # forge-transport: the path of a forge:// resource URI in the MCP export; already in the graph through axum
+prettyplease = "=0.3.0" # forge-contract-gen: prints typify's output before rustfmt; forge-boundary: prints the public API listings' items
+proptest = { version = "=1.12.0", default-features = false, features = ["std"] } # dev only: property tests with shrinking over the kernel's Intent, Generation and Lease rules
+rand = { version = "=0.10.1", default-features = false, features = ["std", "std_rng", "sys_rng"] } # the client core's seeded jitter and Intent keys, and the kernel's seeded ID source
+regress = "=0.12.0" # forge-contract: the contract's string patterns, which typify's generated checks compile
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] } # forge-family-accounts: HTTPS to GitLab, Jenkins, Tailscale and AWS STS, on hyper 1, so the workspace keeps one HTTP stack; rustls, never native-tls: one TLS library on both hosts and no OpenSSL to link, with the system's roots through the platform verifier
+rustix = "=1.1.6" # Safe Unix host identity, process-group signals and Linux test readiness events.
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] } # forge-federation: the tailnet listener's TLS with the host node's certificate, on the aws-lc-rs provider reqwest already brings
+rusqlite = { version = "=0.41.1", features = ["bundled"] } # SQLite, bundled so every host has the same one
+schemars = "=0.8.22" # forge-contract-gen: the JSON Schema model typify 0.8 reads
+schemars1 = { package = "schemars", version = "=1.2.3" } # forge-verb: a verb's input and output schemas derived from its types; 0.8.22 sorts `required` and cannot reproduce the schemas admission pins, 1.2.3 can; never preserve_order, which would turn on serde_json's and reorder every object forged prints
+serde = { version = "=1.0.229", features = ["derive"] } # the one serialisation framework
+serde-saphyr = "=2.0.0" # strict YAML: the contract for its generator, the client fixture loader, and later the scenario and policy loaders
+ssh-key = { version = "=0.6.7", default-features = false, features = ["ed25519", "std"] } # forge-extensions: OpenSSH signatures (ssh-keygen -Y sign) over a third party's bundle, verified against the operator's allowed_signers (K4); RustCrypto, ed25519 keys only; it brings sha2 0.10 beside the workspace's 0.11
+serde_ignored = "=0.1.14" # the strict fixture decode: any member a generated type ignored fails the test
+serde_json = "=1.0.154" # wire and store encodings
+sha2 = "=0.11.1" # SHA-256 for the one digest
+syn = { version = "=3.0.9", features = ["full"] } # forge-contract-gen: parses typify's output for printing; forge-boundary: parses the surface crates for their public API listings
+tempfile = "=3.27.0" # real store files in tests, so a reopen is a real close and open
+thiserror = "=2.0.21" # typed library errors
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] } # forge-federation: the tailnet listener's TLS handshakes on tokio; already in the graph through reqwest
+tokio = { version = "=1.53.3", default-features = false } # the runtime, on the 1.53 long-term support line; forge-core's driver host side, forge-transport and forged, never the kernel or the shared crates; each member names its features
+toml = "=1.1.8" # forge-boundary reads boundary.toml and the member manifests
+tracing = "=0.1.44" # the logging facade; only binaries install a subscriber
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "std"] } # forged.log, levelled and timestamped; only forged installs a subscriber
+typify = { version = "=0.8.0", default-features = false } # forge-contract-gen: Rust types from the contract's JSON Schema; never linked into the daemon
+ulid = { version = "=3.0.0", default-features = false } # forge-kernel: prefixed Crockford ULIDs from the time and random bits the kernel is given
+uniffi = { version = "=0.32.2", default-features = false } # the client core's Swift bindings
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+print_stdout = "deny"
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+lto = true
+codegen-units = 1
+# perf, heaptrack and dhat runs need symbols.
+debug = "line-tables-only"
+
+# Dev and test builds keep line tables only, and none for dependencies: a panic and a
+# backtrace still name the file and line, while target/ and the link shrink
+# (development-loop-plan.md, phase 3). A debugger that needs variables and types builds with
+# --profile debugger.
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
+debug = false
+
+# A dev build with full debug information for every crate, dependencies included:
+# cargo build --profile debugger, into target/debugger.
+[profile.debugger]
+inherits = "dev"
+debug = true
+[profile.debugger.package."*"]
+debug = true
+
+# SHA-256 at full speed in debug builds. forged hashes a provider bundle's executable as it
+# copies it at every start (F142), and the debug Docker bundle was about 160 MB: unoptimised,
+# the copy and hash took 4.3 s of each start of a debug daemon, and the live kill gate
+# restarts one about 700 times. With sha2 and the digest path's buffering crates optimised, a
+# start to the bundle's first answer takes about 0.3 s (measured 15 November 2026). The other
+# crates stay unoptimised, so a debugger, under the debugger profile, still sees them whole.
+[profile.dev.package.sha2]
+opt-level = 3
+debug = false
+[profile.dev.package.digest]
+opt-level = 3
+debug = false
+[profile.dev.package.block-buffer]
+opt-level = 3
+debug = false
+[profile.dev.package.hybrid-array]
+opt-level = 3
+debug = false
+
+# Every shipped binary: sw-guestd today, forged from R2.
+[profile.dist]
+inherits = "release"
+strip = true
+# The guest agent's size is budgeted: it lives inside every machine, and protocol v2 may add
+# at most 150 KiB to its 716.9 KiB (fast-agent-workspace-plan.md, "Target metrics"). Its two
+# crates optimise for size; at the default level v2 adds 292 KiB, at "z" 140 KiB. The protocol
+# crate's copy in forged is size-optimised too; there it decodes small, I/O-bound frames.
+# A package's own table replaces the profile's strip for its binary, so it repeats it.
+[profile.dist.package.sw-guestd]
+opt-level = "z"
+strip = true
+[profile.dist.package.sw-guest-protocol]
+opt-level = "z"
+
+# The forged the gates and the merge queue's harness build test (docs/contributing/gates.md,
+# "The harness cache"): dist in every setting but two. It optimises each crate apart, in 16
+# codegen units, with no link-time optimisation across crates, which took 208 of the 269 s of
+# a dist forged after a one-line kernel edit. Opt level, panic strategy, overflow checks, debug
+# assertions, debug information and the strip stay dist's. It links with mold, as dev builds
+# do; nothing a person installs is built with it. FORGE_HARNESS_PROFILE=dist gates the shipped
+# profile itself.
+[profile.gates]
+inherits = "dist"
+lto = false
+codegen-units = 16

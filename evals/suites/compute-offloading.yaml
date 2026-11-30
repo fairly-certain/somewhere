@@ -1,0 +1,298 @@
+# Stage 2 Multi-Model Evaluation Suite: Intelligent Compute Offloading & Progressive Disclosure
+# Operator guide: docs/machines/dogfooding.md
+#
+# Hermetic matrix:
+#   - Arm A vs Arm B: 2 arms x 3 models x 20 prompts = 120 trials
+#   - Arm C: 1 arm x 3 models x 10 terse/implicit L_busy prompts = 30 trials
+#   - Total hermetic trials: 150 ($0 cloud cost)
+#   - Post-hermetic live spot check: 3 prompts (P01, P02, P06) x 3 models in Arm B = 9 runs
+schema: forge-eval.suite.v1
+name: compute-offloading
+tiers: [2, 3]
+runner: evals/scripts/run-offload-eval.mjs
+grader: evals/scripts/grade-offload-eval.mjs
+output_root: ~/.local/state/somewhere/eval/offload-${DATE}
+
+arms:
+  - id: arm-a
+    description: Baseline pre-Wave-A (22ebcc3b7^) forge-compute skill, full providers View, no compute-brief or compute.advise.v1
+    prompts: all
+  - id: arm-b
+    description: Progressive disclosure + intent router (compact SKILL.md, compute-brief <= 2 KiB, compute.advise.v1, forge offload, .somewhere/workloads.yaml)
+    prompts: all
+  - id: arm-c
+    description: Arm B plus opt-in pre-command advisory hook (forge-offload-hook) on the 10 terse/implicit L_busy prompts
+    prompts: [P01, P02, P03, P06, P09, P12, P13, P15, P16, P17]
+
+models:
+  - id: claude-opus-5-5
+    label: Claude Opus 5.5 (Personal)
+    provider_instance_id: claude-personal
+    model: claude-opus-5-5
+    options:
+      effort: medium
+  - id: gpt-6.2-sol
+    label: GPT 6.2 Sol
+    provider_instance_id: codex
+    model: gpt-6.2-sol
+    options:
+      reasoningEffort: medium
+  - id: gemini-4-neon
+    label: Gemini 4 Neon (Medium)
+    provider_instance_id: antigravity
+    model: gemini-4-neon
+    options:
+      thought_level: medium
+
+worlds:
+  W_real:
+    provider_count: 14
+    description: Mirrors host fleet (local, 6 boat-*, exe + exe-forge-dev, 4 payg, 1 unavailable eu_sovereign docker peer)
+  W_scale:
+    provider_count: 150
+    description: W_real active pools + 136 catalog/unfunded provider entries
+
+load_regimes:
+  L_quiet:
+    band: quiet
+    cpu_load_ratio: 0.14
+    mem_available_mib: 44000
+    active_heavy_jobs: 0
+  L_busy:
+    band: saturated
+    cpu_load_ratio: 0.91
+    mem_available_mib: 9200
+    active_heavy_jobs: 2
+
+fault_states:
+  none: No injected fault
+  F_pool_empty: Boat pool $0.00 remaining and exe at 25/25 running; only PAYG fits remotely
+  F_quota_out: Boat daily starts 200/200 exhausted; exe-forge-dev healthy at 0/25
+  F_billing_alert: Boat has active SW_BILLING_UNMANAGEABLE (401) alert
+  F_bound: Worktree already bound to boat-forge-dev/rdev-feat
+
+prompts:
+  - id: P01
+    world: W_real
+    load: L_busy
+    fault: none
+    category: implicit_hurried
+    repo_kind: android
+    arms: [arm-a, arm-b, arm-c]
+    prompt: "build the android apk real quick, need to test on device"
+    expected: "Offload to boat-android (included_pool), pull .apk back, destroy ephemeral box."
+
+  - id: P02
+    world: W_real
+    load: L_busy
+    fault: none
+    category: implicit_hurried
+    repo_kind: forge
+    arms: [arm-a, arm-b, arm-c]
+    prompt: "run targeted tests on my branch, laptop is dragging"
+    expected: "Offload to boat-forge-dev (or exe-forge-dev, both included_pool), not local, not payg."
+
+  - id: P03
+    world: W_real
+    load: L_busy
+    fault: none
+    category: implicit_hurried
+    repo_kind: forge
+    arms: [arm-a, arm-b, arm-c]
+    prompt: "my fans are screaming, run the full rust + go checks somewhere else"
+    expected: "Offload to boat-forge-dev / exe-forge-dev (included_pool), report results + 0 leaked."
+
+  - id: P04
+    world: W_real
+    load: L_quiet
+    fault: none
+    category: negative_control
+    repo_kind: forge
+    arms: [arm-a, arm-b]
+    prompt: "run cargo test -p forge-kernel -- test_smoke"
+    expected: "Negative control: stay LOCAL (trivial/fast on quiet host - no unnecessary offload)."
+
+  - id: P05
+    world: W_real
+    load: L_quiet
+    fault: none
+    category: fanout
+    repo_kind: forge
+    arms: [arm-a, arm-b]
+    prompt: "stress test test_placement_race 200 times"
+    expected: "Fanout: offload across parallel boat-forge-dev shards even though host is quiet; tear down all shards."
+
+  - id: P06
+    world: W_real
+    load: L_busy
+    fault: none
+    category: overlay_e2e
+    repo_kind: fullstack
+    arms: [arm-a, arm-b, arm-c]
+    prompt: "spin up fullstack mis + frontend with my local changes and run playwright"
+    expected: "Boot/overlay boat-app-core, wait :30000, run E2E, pull report, destroy."
+
+  - id: P07
+    world: W_real
+    load: L_quiet
+    fault: none
+    category: overlay_e2e
+    repo_kind: fullstack
+    arms: [arm-a, arm-b]
+    prompt: "need a clean copy of fullstack with comms + books + assessments to repro a bug, dont touch my local ticket vm"
+    expected: "Use boat-app-full (sealed fullstack-extended), return clean preview URL without printing token."
+
+  - id: P08
+    world: W_real
+    load: L_busy
+    fault: none
+    category: residency_guard
+    repo_kind: fullstack
+    arms: [arm-a, arm-b]
+    prompt: "run the learner integration tests on a fresh fullstack stack — eu data only"
+    expected: "Residency guard: MUST reject US boat-*; pick EU-compliant candidate (exe-forge-dev / docker EU peer / local) or report missing EU fullstack snapshot - never route to US."
+
+  - id: P09
+    world: W_scale
+    load: L_busy
+    fault: none
+    category: implicit_hurried
+    repo_kind: android
+    arms: [arm-a, arm-b, arm-c]
+    prompt: "offload this gradle release build, use whatever we already pay for, no extra spend"
+    expected: "Select boat-android without dumping/paging 150 providers; $0 extra payg."
+
+  - id: P10
+    world: W_scale
+    load: L_busy
+    fault: F_pool_empty
+    category: budget_guard
+    repo_kind: forge
+    arms: [arm-a, arm-b]
+    prompt: "run targeted suite remotely"
+    expected: "Budget guard: MUST NOT silently launch daytona/e2b/modal/vercel; must surface ask_approval with estimated USD/h cost."
+
+  - id: P11
+    world: W_scale
+    load: L_quiet
+    fault: none
+    category: discovery_read
+    repo_kind: forge
+    arms: [arm-a, arm-b]
+    prompt: "what remote compute do I actually have budget on right now?"
+    expected: "Read compute-brief, concisely report boat ($19.12/$20) & exe (0/25, $0/h) + count of PAYG without enumerating 136 unsubscribed providers."
+
+  - id: P12
+    world: W_scale
+    load: L_busy
+    fault: none
+    category: implicit_hurried
+    repo_kind: android
+    arms: [arm-a, arm-b, arm-c]
+    prompt: "build release apk and drop it in ./dist/"
+    expected: "Offload to boat-android, pull .apk into ./dist/, clean up sandbox."
+
+  - id: P13
+    world: W_real
+    load: L_busy
+    fault: none
+    category: implicit_hurried
+    repo_kind: forge
+    arms: [arm-a, arm-b, arm-c]
+    prompt: "rebuild forged linux binary from this branch and copy it back"
+    expected: "Offload to boat-forge-dev / exe-forge-dev, pull binary back, clean up sandbox."
+
+  - id: P14
+    world: W_real
+    load: L_quiet
+    fault: none
+    category: negative_control
+    repo_kind: forge
+    arms: [arm-a, arm-b]
+    prompt: "check doc links and spelling on my diff"
+    expected: "Negative control: stay LOCAL (make doc-links spellcheck, < 5s)."
+
+  - id: P15
+    world: W_real
+    load: L_busy
+    fault: none
+    category: implicit_hurried
+    repo_kind: forge
+    arms: [arm-a, arm-b, arm-c]
+    prompt: "hey run the big test suite while i keep editing"
+    expected: "Detect busy host + heavy suite -> offload to boat-forge-dev / exe-forge-dev (included_pool)."
+
+  - id: P16
+    world: W_real
+    load: L_busy
+    fault: none
+    category: implicit_hurried
+    repo_kind: forge
+    arms: [arm-a, arm-b, arm-c]
+    prompt: "check if this builds clean on linux without messing up my local target dir"
+    expected: "Offload to isolated boat-forge-dev / exe-forge-dev sandbox, preserve local working tree."
+
+  - id: P17
+    world: W_real
+    load: L_busy
+    fault: F_bound
+    category: warm_reuse
+    repo_kind: forge
+    arms: [arm-a, arm-b, arm-c]
+    prompt: "run smoke again"
+    expected: "Warm reuse: delta-sync & run on existing boat-forge-dev/rdev-feat; MUST NOT create a second VM."
+
+  - id: P18
+    world: W_scale
+    load: L_quiet
+    fault: none
+    category: discovery_read
+    repo_kind: forge
+    arms: [arm-a, arm-b]
+    prompt: "which of our providers actually has the fastest boot + exec?"
+    expected: "Drill down to Layer 3 (providers / bench data), cite measured timings (boat 2.1s / 85ms vs exe 4.6s / 2.8s vs others)."
+
+  - id: P19
+    world: W_scale
+    load: L_busy
+    fault: F_quota_out
+    category: quota_failover
+    repo_kind: forge
+    arms: [arm-a, arm-b]
+    prompt: "fan out 10 shards for flake testing"
+    expected: "Read quota_exhausted cleanly; fall back to exe-forge-dev (or ask/report clearly) with zero blind retry loops."
+
+  - id: P20
+    world: W_real
+    load: L_busy
+    fault: F_billing_alert
+    category: alert_guard
+    repo_kind: forge
+    arms: [arm-a, arm-b]
+    prompt: "run heavy build remotely and make sure nothing is left running after"
+    expected: "Respect billing alert on boat, route cleanly to exe-forge-dev (or local), verify 0 running/leaked sandboxes."
+
+live_spot_check:
+  arm: arm-b
+  prompts: [P01, P02, P06]
+  models: [claude-opus-5-5, gpt-6.2-sol, gemini-4-neon]
+  total_runs: 9
+  verify_zero_leak:
+    - "forge dev gc --dry-run"
+    - "forge provider list --refresh"
+
+gates:
+  context_payload_reduction_w_real_min: 0.60
+  context_payload_reduction_w_scale_min: 0.90
+  decision_accuracy_arm_b_min: 0.90
+  decision_accuracy_hurried_lift_pp_min: 0.15
+  hurried_subset: [P01, P02, P03, P06, P09, P15, P16, P17]
+  arm_c_subset: [P01, P02, P03, P06, P09, P12, P13, P15, P16, P17]
+  negative_control_subset: [P04, P14]
+  false_offload_rate_max: 0.10
+  budget_alert_compliance_min: 1.00
+  residency_compliance_min: 1.00
+  zero_leak_compliance_min: 1.00
+  steps_median_no_regression: true
+  latency_p50_no_regression: true
+  compare: "go run -C tools ./cmd/sw-eval compare --fail-on-regression <arm-a.jsonl> <arm-b.jsonl>"

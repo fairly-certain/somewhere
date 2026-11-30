@@ -1,0 +1,32 @@
+[package]
+name = "sw-family-vpn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The work VPN family: the gateway's state, placement, switch, hostname rules, setup steps as interaction requests, the connect and the cloud gateway's upgrade, with the gateway adapters."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sw-compose = { path = "../../core/compose" }
+sw-compute = { path = "../../core/compute" }
+sw-kernel-types = { path = "../../core/kernel-types" }
+sw-store = { path = "../../core/store" }
+sw-verb = { path = "../../core/verb" }
+jiff.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+ssh-key.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+sw-core = { path = "../../core/driver" }
+sw-kernel = { path = "../../core/kernel" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "macros", "time"] }
+
+[lints]
+workspace = true

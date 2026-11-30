@@ -1,0 +1,13 @@
+{
+  "recorded": "2026-11-07 on the Mac, container 1.4.1, macOS 27.0.1",
+  "argv": [
+    "/usr/local/bin/container",
+    "image",
+    "inspect",
+    "local/somewhere-dev-base:2026-10-15"
+  ],
+  "status": 0,
+  "stdout": "",
+  "stderr": "",
+  "cut": "the 10,220-byte image description is cut; only the status is read"
+}

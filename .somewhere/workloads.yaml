@@ -1,0 +1,59 @@
+# Reference `.somewhere/workloads.yaml` manifest for the Somewhere repository (self-dogfooding).
+# Installed at repository root `.somewhere/workloads.yaml`.
+version: 1
+repo_dir: /workspace/somewhere
+preserve_paths:
+  - target
+  - tools/bin
+workloads:
+  check:
+    description: Fast inner-loop compile and unit tests for changed crates and Go packages
+    command: make check LOCAL=1
+    memory_mib: 8192
+    tags:
+      - sw-dev
+    shape: burst_cpu
+    estimated_duration_secs: 45
+
+  smoke:
+    description: Compile, format, lint, and unit-test touched crates and Go packages
+    command: make smoke LOCAL=1
+    memory_mib: 8192
+    tags:
+      - sw-dev
+    shape: burst_cpu
+    estimated_duration_secs: 120
+
+  targeted:
+    description: Targeted subsystem sweep and swd-rust gates for finished features
+    command: make targeted LOCAL=1
+    memory_mib: 8192
+    tags:
+      - sw-dev
+    shape: long_build
+    estimated_duration_secs: 300
+    prefer_remote: true
+
+  stress:
+    description: Fan out flake-stress iterations across parallel sandboxes
+    command: make check LOCAL=1
+    memory_mib: 8192
+    tags:
+      - sw-dev
+    shape: fanout
+    shards: 4
+    estimated_duration_secs: 180
+    prefer_remote: true
+
+  build-swd-linux:
+    description: Build Linux swd binary inside remote dev sandbox and pull back artifact
+    command: cargo build --release -p swd --bin swd
+    memory_mib: 8192
+    tags:
+      - sw-dev
+    shape: long_build
+    estimated_duration_secs: 240
+    artifacts:
+      - target/release/swd
+    pull_dest: ./dist/linux/
+    prefer_remote: true

@@ -1,0 +1,99 @@
+{
+  "budget": {
+    "bytes": 16384,
+    "rows": 100
+  },
+  "contract_version": 9,
+  "contradictions": [],
+  "coverage": [
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-25T21:00:00Z",
+      "received_at": "2026-11-25T21:00:00Z",
+      "source": "updates",
+      "status": "checked"
+    }
+  ],
+  "cursor": "dmn_00000000000000000000000001:1:24",
+  "fold": "sha256:9f24d1a0b749e1b301980d3d2f8341cb94575933b419f7ad3fa9b2ee5f7c2d01",
+  "future_updates_epoch": 9,
+  "omissions": {
+    "rows": 0
+  },
+  "rows": [
+    {
+      "changes": 0,
+      "current": {
+        "available_version": "v0.44.0",
+        "channel": "nightly",
+        "checked_at": "2026-11-25T21:00:00Z",
+        "clients": {
+          "mac-app": {
+            "appcast": "appcast-nightly.xml",
+            "archive": "ForgeMac-0.44.0.zip",
+            "archive_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "future_signature_alg": "ssh-ed25519-v2",
+            "min_daemon_api": 9,
+            "version": "0.44.0"
+          }
+        },
+        "current_version": "v0.43.0",
+        "future_rollout_pct": 25,
+        "key": "host",
+        "kind": "release",
+        "state": "paused_v9",
+        "update_available": true
+      },
+      "freshness": "current",
+      "key": "host",
+      "observed_at": "2026-11-25T21:00:00Z",
+      "previous": null,
+      "received_at": "2026-11-25T21:00:00Z",
+      "runs": 1,
+      "source": "updates"
+    },
+    {
+      "changes": 0,
+      "current": {
+        "api_compatible": true,
+        "api_version": 9,
+        "client_id": "mac-7f3a",
+        "client_kind": "mac-app",
+        "future_transport": "quic",
+        "key": "client:mac-7f3a",
+        "kind": "client",
+        "last_seen": "2026-11-25T21:00:00Z",
+        "platform": "darwin-arm64",
+        "reload_requested": false,
+        "update_driver": "sparkle",
+        "version": "0.43.0"
+      },
+      "freshness": "current",
+      "key": "client:mac-7f3a",
+      "observed_at": "2026-11-25T21:00:00Z",
+      "previous": null,
+      "received_at": "2026-11-25T21:00:00Z",
+      "runs": 1,
+      "source": "updates"
+    },
+    {
+      "changes": 0,
+      "current": {
+        "key": "widget:future",
+        "kind": "future_widget",
+        "payload": {
+          "enabled": true
+        }
+      },
+      "freshness": "current",
+      "key": "widget:future",
+      "observed_at": "2026-11-25T21:00:00Z",
+      "previous": null,
+      "received_at": "2026-11-25T21:00:00Z",
+      "runs": 1,
+      "source": "updates"
+    }
+  ],
+  "view": "updates"
+}

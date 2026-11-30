@@ -1,0 +1,6 @@
+[workspace]
+name = "vpn-bool-demo"
+
+[requires]
+vpn = true
+destinations = ["api.github.com"]

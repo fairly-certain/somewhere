@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+# Behaviour test for ast-grep.sh, run by make test-installer and by smoke when the
+# script, this test, sgconfig.yml or a rule changes: a line in .gitignore, an assume-unchanged
+# or a skip-worktree mark does not hide a file from the rules, with or without the cache; the
+# cache leaves out only a file whose bytes and path passed under the same rules and script;
+# and no environment variable turns the cache on.
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$here/../.." && pwd)"
+want="$(sed -n 's/^AST_GREP_VERSION ?= //p' "$root/Makefile")"
+if ! command -v ast-grep >/dev/null 2>&1; then
+  echo "ast-grep_test: skipped: no ast-grep on PATH"
+  exit 0
+fi
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+repo="$work/repo"
+cache="$work/cache"
+mkdir -p "$repo/lint/ast-grep" "$repo/scripts"
+cp "$root/lint/ast-grep/shell-sed-in-place.yml" "$repo/lint/ast-grep/"
+printf 'ruleDirs:\n  - lint/ast-grep\n' >"$repo/sgconfig.yml"
+printf '#!/usr/bin/env bash\necho clean\n' >"$repo/scripts/a.sh"
+printf '#!/usr/bin/env bash\necho also clean\n' >"$repo/scripts/b.sh"
+git_() { GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$repo" -c user.name=t -c user.email=t@example.com "$@"; }
+git_ init -q -b main
+git_ add .
+git_ commit -q -m first
+
+# scan [cache]: runs the script on the repository, with the cache when one is given; its
+# output is in $work/out and its status is the script's.
+scan() {
+  if [[ $# -gt 0 ]]; then
+    AST_GREP_VERSION="$want" "$here/ast-grep.sh" --cache "$1" "$repo" >"$work/out" 2>&1
+  else
+    AST_GREP_VERSION="$want" "$here/ast-grep.sh" "$repo" >"$work/out" 2>&1
+  fi
+}
+violation='sed -i "s/a/b/" file'
+
+# A clean tree passes, and the cache then lists both tracked files by blob and path.
+scan "$cache" || fail "a clean tree failed: $(cat "$work/out")"
+[[ "$(cat "$cache"/passed-* | wc -l)" -eq 2 ]] || fail "the cache does not list both files: $(cat "$cache"/passed-*)"
+grep -q "$(git_ rev-parse HEAD:scripts/a.sh)	scripts/a.sh" "$cache"/passed-* || fail "scripts/a.sh is not listed by the hash of its bytes"
+scan "$cache" || fail "a cached clean tree failed: $(cat "$work/out")"
+
+# A violation in a tracked file that .gitignore names is found, changed in the working tree
+# or staged, with the cache and without.
+echo "$violation" >>"$repo/scripts/a.sh"
+echo scripts/a.sh >"$repo/.gitignore"
+git_ check-ignore -q --no-index scripts/a.sh || fail "the ignore rule does not match"
+for stage in modified staged; do
+  [[ $stage == staged ]] && git_ add -f scripts/a.sh
+  for with in cache none; do
+    status=0
+    if [[ $with == cache ]]; then scan "$cache" || status=$?; else scan || status=$?; fi
+    [[ $status -ne 0 ]] || fail "$stage, $with: the ignored file's violation passed"
+    grep -q 'shell-sed-in-place' "$work/out" || fail "$stage, $with: the rule is not named: $(cat "$work/out")"
+  done
+done
+# A failed scan records nothing new: the staged blob with the violation is not listed.
+if grep -q "$(git_ rev-parse :scripts/a.sh)" "$cache"/passed-*; then fail "a failed scan recorded its file"; fi
+
+# A file the index is told not to look at is read from the disk: a violation in a file marked
+# assume-unchanged or skip-worktree is found, with the cache and without.
+git_ reset -q --hard
+rm -f "$repo/.gitignore"
+scan "$cache" || fail "the clean tree failed: $(cat "$work/out")"
+for mark in assume-unchanged skip-worktree; do
+  git_ update-index "--$mark" scripts/b.sh
+  echo "$violation" >>"$repo/scripts/b.sh"
+  git_ diff-files --quiet -- scripts/b.sh || fail "$mark: git still sees the change, so the case proves nothing"
+  for with in cache none; do
+    status=0
+    if [[ $with == cache ]]; then scan "$cache" || status=$?; else scan || status=$?; fi
+    if [[ $status -eq 0 ]] || ! grep -q 'shell-sed-in-place' "$work/out"; then
+      fail "$mark, $with: the violation passed: $(cat "$work/out")"
+    fi
+  done
+  git_ update-index "--no-$mark" scripts/b.sh
+  git_ checkout -q -- scripts/b.sh
+done
+
+# An exported AST_GREP_CACHE turns nothing on: without --cache no list is written.
+rm -rf "$cache"
+AST_GREP_CACHE="$cache" AST_GREP_VERSION="$want" "$here/ast-grep.sh" "$repo" >"$work/out" 2>&1 || fail "a clean tree failed: $(cat "$work/out")"
+[[ ! -e "$cache" ]] || fail "AST_GREP_CACHE in the environment turned the cache on"
+
+# A file committed clean and cached is found again once a rule that matches it is added: the
+# rules are in the key.
+git_ reset -q --hard
+rm -f "$repo/.gitignore"
+printf '#!/usr/bin/env bash\nreadlink -f x\n' >"$repo/scripts/b.sh"
+git_ add scripts/b.sh
+git_ commit -q -m readlink
+scan "$cache" || fail "the tree with readlink failed before its rule: $(cat "$work/out")"
+cp "$root/lint/ast-grep/shell-readlink-f.yml" "$repo/lint/ast-grep/"
+status=0
+scan "$cache" || status=$?
+if [[ $status -eq 0 ]] || ! grep -q 'shell-readlink-f' "$work/out"; then
+  fail "a new rule did not rescan a cached file: $(cat "$work/out")"
+fi
+[[ "$(find "$cache" -name 'passed-*' | wc -l)" -eq 1 ]] || fail "the lists of old keys were not dropped"
+
+# Hook-safety rules apply to tools/scripts/git-hooks/**/*.sh and ignore *_test.sh.
+git_ reset -q --hard
+rm -f "$repo/lint/ast-grep/shell-readlink-f.yml"
+git_ rm -q -f scripts/b.sh
+cp "$root/lint/ast-grep/shell-hook-safety.yml" "$repo/lint/ast-grep/"
+mkdir -p "$repo/tools/scripts/git-hooks"
+cat >"$repo/tools/scripts/git-hooks/pre-commit_test.sh" <<'EOF'
+#!/usr/bin/env bash
+. "$remote_state_file"
+bash "$root/tools/scripts/remote-dev.sh" sync
+printf '%s\n' a | xargs -n1 dirname
+EOF
+cat >"$repo/tools/scripts/git-hooks/pre-commit.sh" <<'EOF'
+#!/usr/bin/env bash
+bash "$primary_cli/scripts/remote-dev.sh" sync
+EOF
+git_ add tools/scripts/git-hooks
+scan || fail "clean hook and *_test.sh should pass shell-hook-safety: $(cat "$work/out")"
+
+while IFS='|' read -r want_rule bad_line; do
+  printf '#!/usr/bin/env bash\n%s\n' "$bad_line" >"$repo/tools/scripts/git-hooks/pre-commit.sh"
+  status=0
+  scan || status=$?
+  if [[ $status -eq 0 ]] || ! grep -q "$want_rule" "$work/out"; then
+    fail "$want_rule did not catch ($bad_line): $(cat "$work/out")"
+  fi
+done <<'EOF'
+shell-hook-no-worktree-script|bash "$root/tools/scripts/remote-dev.sh" sync
+shell-hook-no-dynamic-source|. "$remote_state_file"
+shell-hook-no-dynamic-source|# shellcheck disable=SC1090
+shell-hook-no-plain-xargs|printf "%s\n" a | xargs -n1 dirname
+EOF
+
+# shell-hook-no-dynamic-source also covers tools/scripts/remote-dev.sh and
+# tools/scripts/lib/remote-auto.sh, shell-no-negated-if-exit-status covers
+# tools/scripts/**/*.sh (ignoring *_test.sh), and shell-test-no-and-fail covers
+# tools/scripts/**/*_test.sh.
+printf '#!/usr/bin/env bash\necho clean\n' >"$repo/tools/scripts/git-hooks/pre-commit.sh"
+cat >"$repo/tools/scripts/remote-dev.sh" <<'EOF'
+#!/usr/bin/env bash
+. "$STATE_FILE"
+EOF
+git_ add tools/scripts/remote-dev.sh
+status=0
+scan || status=$?
+if [[ $status -eq 0 ]] || ! grep -q 'shell-hook-no-dynamic-source' "$work/out"; then
+  fail "shell-hook-no-dynamic-source did not catch sourcing in tools/scripts/remote-dev.sh: $(cat "$work/out")"
+fi
+printf '#!/usr/bin/env bash\necho clean\n' >"$repo/tools/scripts/remote-dev.sh"
+mkdir -p "$repo/tools/scripts/lib"
+cat >"$repo/tools/scripts/lib/remote-auto.sh" <<'EOF'
+#!/usr/bin/env bash
+# shellcheck disable=SC1090
+. "$ENV_FILE"
+EOF
+git_ add tools/scripts/lib/remote-auto.sh
+status=0
+scan || status=$?
+if [[ $status -eq 0 ]] || ! grep -q 'shell-hook-no-dynamic-source' "$work/out"; then
+  fail "shell-hook-no-dynamic-source did not catch sourcing in tools/scripts/lib/remote-auto.sh: $(cat "$work/out")"
+fi
+printf '#!/usr/bin/env bash\necho clean\n' >"$repo/tools/scripts/lib/remote-auto.sh"
+cat >"$repo/tools/scripts/helper.sh" <<'EOF'
+#!/usr/bin/env bash
+if ! some_cmd; then
+  rc=$?
+  exit "$rc"
+fi
+EOF
+cat >"$repo/tools/scripts/helper_test.sh" <<'EOF'
+#!/usr/bin/env bash
+if ! some_cmd; then
+  rc=$?
+fi
+EOF
+git_ add tools/scripts/helper.sh tools/scripts/helper_test.sh
+status=0
+scan || status=$?
+if [[ $status -eq 0 ]] || ! grep -q 'shell-no-negated-if-exit-status' "$work/out"; then
+  fail "shell-no-negated-if-exit-status did not catch negated if exit status: $(cat "$work/out")"
+fi
+cat >"$repo/tools/scripts/helper.sh" <<'EOF'
+#!/usr/bin/env bash
+rc=0
+some_cmd || rc=$?
+if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+EOF
+scan || fail "clean helper.sh and helper_test.sh should pass shell-no-negated-if-exit-status: $(cat "$work/out")"
+
+# shell-test-no-and-fail catches `<cmd> && fail ...` in tools/scripts/**/*_test.sh
+# and allows `if <cmd>; then fail ...; fi` and `! <cmd> || fail ...`.
+for bad_test_line in \
+  'grep -q bad out && fail "unexpected match"' \
+  'cat out | grep -q bad && fail "pipeline match"'; do
+  printf '#!/usr/bin/env bash\n%s\n' "$bad_test_line" >"$repo/tools/scripts/helper_test.sh"
+  status=0
+  scan || status=$?
+  if [[ $status -eq 0 ]] || ! grep -q 'shell-test-no-and-fail' "$work/out"; then
+    fail "shell-test-no-and-fail did not catch ($bad_test_line): $(cat "$work/out")"
+  fi
+done
+cat >"$repo/tools/scripts/helper_test.sh" <<'EOF'
+#!/usr/bin/env bash
+if grep -q bad out; then fail "unexpected match"; fi
+! grep -q bad out || fail "unexpected match"
+EOF
+scan || fail "safe fail idioms in helper_test.sh should pass shell-test-no-and-fail: $(cat "$work/out")"
+
+# no-unbounded-while-yield-in-tests catches bare `while ... { tokio::task::yield_now().await; }`
+# while allowing bounded `for` loops and timeout-wrapped waits.
+cp "$root/lint/ast-grep/rust-yield-loop.yml" "$repo/lint/ast-grep/"
+mkdir -p "$repo/tests"
+cat >"$repo/tests/yield_bad.rs" <<'EOF'
+async fn spin(ready: &std::sync::atomic::AtomicBool) {
+    while !ready.load(std::sync::atomic::Ordering::SeqCst) {
+        tokio::task::yield_now().await;
+    }
+}
+EOF
+git_ add tests/yield_bad.rs
+status=0
+scan || status=$?
+if [[ $status -eq 0 ]] || ! grep -q 'no-unbounded-while-yield-in-tests' "$work/out"; then
+  fail "no-unbounded-while-yield-in-tests did not catch unbounded while yield_now: $(cat "$work/out")"
+fi
+cat >"$repo/tests/yield_bad.rs" <<'EOF'
+async fn bounded(ready: &std::sync::atomic::AtomicBool) {
+    for _ in 0..10_000 {
+        if ready.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while !ready.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+}
+EOF
+scan || fail "bounded loop and timeout-wrapped yield should pass no-unbounded-while-yield-in-tests: $(cat "$work/out")"
+
+echo "ast-grep_test: ok"

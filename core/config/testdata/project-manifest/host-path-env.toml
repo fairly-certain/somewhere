@@ -1,0 +1,5 @@
+[workspace]
+name = "bad-host-path"
+
+[workspace.env]
+CONFIG_DIR = "~/.ssh"

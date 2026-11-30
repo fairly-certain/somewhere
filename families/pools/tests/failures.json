@@ -1,0 +1,573 @@
+[
+  {
+    "case": "observe, no daemon",
+    "error": {
+      "code": "failed",
+      "message": "the daemon is not open yet, so no pool can be read",
+      "reason": "SW_POOL_DAEMON",
+      "retryable": true
+    }
+  },
+  {
+    "case": "observe, members it ignores",
+    "error": {
+      "code": "failed",
+      "message": "the daemon is not open yet, so no pool can be read",
+      "reason": "SW_POOL_DAEMON",
+      "retryable": true
+    }
+  },
+  {
+    "case": "fill.read, no daemon",
+    "error": {
+      "code": "failed",
+      "message": "the daemon is not open yet, so no pool can be read",
+      "reason": "SW_POOL_DAEMON",
+      "retryable": true
+    }
+  },
+  {
+    "case": "borrow, no daemon",
+    "error": {
+      "code": "failed",
+      "message": "the daemon is not open yet, so no pool can be read",
+      "reason": "SW_POOL_DAEMON",
+      "retryable": true
+    }
+  },
+  {
+    "case": "return, no daemon",
+    "error": {
+      "code": "failed",
+      "message": "the daemon is not open yet, so no pool can be read",
+      "reason": "SW_POOL_DAEMON",
+      "retryable": true
+    }
+  },
+  {
+    "case": "grants, no daemon",
+    "error": {
+      "code": "failed",
+      "message": "the daemon is not open yet, so no pool can be read",
+      "reason": "SW_POOL_DAEMON",
+      "retryable": true
+    }
+  },
+  {
+    "case": "fill.read, unknown pool",
+    "error": {
+      "code": "failed",
+      "message": "no pool is named nope; pools.yaml beside config.toml configures eval",
+      "reason": "SW_POOL_UNKNOWN",
+      "retryable": false
+    }
+  },
+  {
+    "case": "borrow, unknown pool",
+    "error": {
+      "code": "failed",
+      "message": "no pool is named nope; pools.yaml beside config.toml configures eval",
+      "reason": "SW_POOL_UNKNOWN",
+      "retryable": false
+    }
+  },
+  {
+    "case": "fill, no read",
+    "error": {
+      "code": "failed",
+      "message": "the fill of eval read no pool",
+      "reason": "SW_POOL_UNKNOWN",
+      "retryable": false
+    }
+  },
+  {
+    "case": "fill.read, unknown member",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: unknown field `size`, expected `pool`",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "fill.read, short sequence",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: invalid length 0, expected struct PoolArguments with 1 element",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "fill, missing member",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: missing field `pool`",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "borrow, unknown member",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: unknown field `run`, expected `pool` or `member`",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "borrow, wrong type",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: invalid type: integer `1`, expected a string",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "borrow, short sequence",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: invalid length 1, expected struct BorrowArguments with 2 elements",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "return, missing member",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: missing field `borrow`",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "return, short sequence",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: invalid length 0, expected struct ReturnArguments with 1 element",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grants, unknown member",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: unknown field `pool`, expected `machine`",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grants, short sequence",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: invalid length 0, expected struct GrantsArguments with 1 element",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "reset, missing member",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: missing field `borrow`",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "reset, unknown member",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: unknown field `extra`, expected one of `pool`, `member`, `instance`, `checkpoint`, `borrow`, `run`",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "reset, short sequence",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: invalid length 4, expected struct ResetArguments with 6 elements",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "borrow, no members yet",
+    "error": {
+      "code": "failed",
+      "message": "eval-1 is not a member of eval; its members are none until pool.fill.v1 makes them",
+      "reason": "SW_POOL_MEMBER_UNKNOWN",
+      "retryable": false
+    }
+  },
+  {
+    "case": "fill.read, before the fill",
+    "receipt": {
+      "native": {
+        "pool": "eval"
+      },
+      "output": {
+        "fill": {
+          "instance": "docker",
+          "members": 0,
+          "missing": [
+            {
+              "machine": "eval-1",
+              "name": "eval-1"
+            },
+            {
+              "machine": "eval-2",
+              "name": "eval-2"
+            },
+            {
+              "machine": "eval-3",
+              "name": "eval-3"
+            }
+          ],
+          "pool": "eval",
+          "source": "seed"
+        }
+      },
+      "provider": "pools",
+      "summary": "eval holds 0 of 3 members; 3 to make."
+    }
+  },
+  {
+    "case": "grants, none",
+    "receipt": {
+      "native": {
+        "machine": "eval-1"
+      },
+      "output": {
+        "grants": {
+          "destinations": [],
+          "machine": "eval-1"
+        }
+      },
+      "provider": "pools",
+      "summary": "eval-1 holds no grant."
+    }
+  },
+  {
+    "case": "reset, own effect with no run",
+    "receipt": {
+      "native": {
+        "children": 0
+      },
+      "output": {
+        "reset": {
+          "borrow": "b",
+          "checkpoint": "c",
+          "member": "m",
+          "pool": "eval",
+          "reverted": false,
+          "revoked": [],
+          "run": null
+        }
+      },
+      "provider": "pools",
+      "summary": "m is back at its clean checkpoint c and running, and it held no grant; eval lends it again."
+    }
+  },
+  {
+    "case": "reset, own effect with a run",
+    "receipt": {
+      "native": {
+        "children": 0
+      },
+      "output": {
+        "reset": {
+          "borrow": "b",
+          "checkpoint": "c",
+          "member": "m",
+          "pool": "eval",
+          "reverted": false,
+          "revoked": [],
+          "run": "agent:claude/r"
+        }
+      },
+      "provider": "pools",
+      "summary": "m is back at its clean checkpoint c and running, and it held no grant; eval lends it again."
+    }
+  },
+  {
+    "case": "fill, settled",
+    "result": {
+      "output": {
+        "fill": {
+          "made": 3,
+          "members": [
+            {
+              "checkpoint": "{SEAL1}",
+              "instance": "docker",
+              "machine": "eval-1",
+              "pool": "eval"
+            },
+            {
+              "checkpoint": "{SEAL2}",
+              "instance": "docker",
+              "machine": "eval-2",
+              "pool": "eval"
+            },
+            {
+              "checkpoint": "{SEAL3}",
+              "instance": "docker",
+              "machine": "eval-3",
+              "pool": "eval"
+            }
+          ],
+          "pool": "eval"
+        }
+      },
+      "summary": "eval made eval-1, eval-2, eval-3, each running from a clean checkpoint of its own."
+    }
+  },
+  {
+    "case": "fill.read, full",
+    "receipt": {
+      "native": {
+        "pool": "eval"
+      },
+      "output": {
+        "fill": {
+          "instance": "docker",
+          "members": 3,
+          "missing": [],
+          "pool": "eval",
+          "source": "seed"
+        }
+      },
+      "provider": "pools",
+      "summary": "eval holds 3 of 3 members; 0 to make."
+    }
+  },
+  {
+    "case": "observe, filled",
+    "receipt": {
+      "native": {},
+      "output": {
+        "resets": [],
+        "rows": [
+          {
+            "checkpoint": "{SEAL1}",
+            "instance": "docker",
+            "key": "member:eval/eval-1",
+            "kind": "member",
+            "machine": "eval-1",
+            "pool": "eval",
+            "resets": 0,
+            "state": "free"
+          },
+          {
+            "checkpoint": "{SEAL2}",
+            "instance": "docker",
+            "key": "member:eval/eval-2",
+            "kind": "member",
+            "machine": "eval-2",
+            "pool": "eval",
+            "resets": 0,
+            "state": "free"
+          },
+          {
+            "checkpoint": "{SEAL3}",
+            "instance": "docker",
+            "key": "member:eval/eval-3",
+            "kind": "member",
+            "machine": "eval-3",
+            "pool": "eval",
+            "resets": 0,
+            "state": "free"
+          },
+          {
+            "broken": 0,
+            "free": 3,
+            "instance": "docker",
+            "key": "pool:eval",
+            "kind": "pool",
+            "leased": 0,
+            "members": 3,
+            "pool": "eval",
+            "resetting": 0,
+            "size": 3,
+            "source": "seed"
+          }
+        ],
+        "source": "pools"
+      },
+      "provider": "pools",
+      "summary": "1 pools with 3 members read; 0 resets due."
+    }
+  },
+  {
+    "case": "borrow, not a member",
+    "error": {
+      "code": "failed",
+      "message": "eval-9 is not a member of eval; its members are eval-1, eval-2, eval-3",
+      "reason": "SW_POOL_MEMBER_UNKNOWN",
+      "retryable": false
+    }
+  },
+  {
+    "case": "return, not a borrow",
+    "error": {
+      "code": "failed",
+      "message": "op_nothing is not a borrow of a pool member",
+      "reason": "SW_POOL_NOT_BORROWED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "borrow, run outside the driver",
+    "error": {
+      "code": "failed",
+      "message": "a borrow waits while it lends its member, which only the kernel's driver runs",
+      "reason": "SW_POOL_DAEMON",
+      "retryable": true
+    }
+  },
+  {
+    "case": "borrow, revoked delegation",
+    "error": {
+      "code": "failed",
+      "message": "'s delegation ended, so eval-3 goes back to eval to be reset",
+      "reason": "SW_DELEGATION_REVOKED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "borrow, leased",
+    "error": {
+      "code": "failed",
+      "message": "eval-1 is lent to agent:claude/run-1 under {B1}",
+      "reason": "SW_POOL_MEMBER_LEASED",
+      "retryable": true
+    }
+  },
+  {
+    "case": "return, not the borrower",
+    "error": {
+      "code": "failed",
+      "message": "agent:claude/run-2 cannot return {B1}: agent:claude/run-1 borrowed it",
+      "reason": "SW_POOL_NOT_BORROWER",
+      "retryable": false
+    }
+  },
+  {
+    "case": "return, settled",
+    "result": {
+      "output": {
+        "return": {
+          "borrow": "{B1}",
+          "member": "eval-1",
+          "pool": "eval",
+          "run": "agent:claude/run-1",
+          "settled_before": false
+        }
+      },
+      "summary": "{B1} is returned: the borrow settles at the pool's next read, and the member is reset before it is lent again."
+    }
+  },
+  {
+    "case": "borrow, settled",
+    "result": {
+      "output": {
+        "borrow": {
+          "member": "eval-1",
+          "pool": "eval",
+          "returned_by": "{RETURN}",
+          "run": "agent:claude/run-1"
+        }
+      },
+      "summary": "eval-1 is back in eval: agent:claude/run-1 returned it, and the pool resets it to its clean checkpoint before it lends it again."
+    }
+  },
+  {
+    "case": "return, after the borrow settled",
+    "receipt": {
+      "native": {
+        "borrow": "{B1}"
+      },
+      "output": {
+        "return": {
+          "borrow": "{B1}",
+          "member": "eval-1",
+          "pool": "eval",
+          "run": "agent:claude/run-1",
+          "settled_before": true
+        }
+      },
+      "provider": "pools",
+      "summary": "{B1} had already settled; its member is reset or being reset."
+    }
+  },
+  {
+    "case": "borrow, returned",
+    "receipt": {
+      "native": {
+        "member": "eval-1",
+        "return": "{RETURN}"
+      },
+      "output": {
+        "borrow": {
+          "member": "eval-1",
+          "pool": "eval",
+          "returned_by": "{RETURN}",
+          "run": "agent:claude/run-1"
+        }
+      },
+      "provider": "pools",
+      "summary": "eval-1 is back in eval: agent:claude/run-1 returned it, and the pool resets it to its clean checkpoint before it lends it again."
+    }
+  },
+  {
+    "case": "borrow, resetting",
+    "error": {
+      "code": "failed",
+      "message": "eval-1 is being reset after {B1}; borrow another member, or this one once the pool View shows it free",
+      "reason": "SW_POOL_MEMBER_RESETTING",
+      "retryable": true
+    }
+  },
+  {
+    "case": "borrow, broken",
+    "error": {
+      "code": "failed",
+      "message": "eval-2 is broken: its reset {R2} failed, SW_CHILD_FAILED; it stays out of eval",
+      "reason": "SW_POOL_MEMBER_BROKEN",
+      "retryable": false
+    }
+  },
+  {
+    "case": "borrow, expired delegation",
+    "error": {
+      "code": "failed",
+      "message": "'s delegation ended, so eval-3 goes back to eval to be reset",
+      "reason": "SW_DELEGATION_EXPIRED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "observe, daemon gone",
+    "error": {
+      "code": "failed",
+      "message": "{GONE}",
+      "reason": "SW_POOL_DAEMON",
+      "retryable": true
+    }
+  },
+  {
+    "case": "grants, daemon gone",
+    "error": {
+      "code": "failed",
+      "message": "the access View: {GONE}",
+      "reason": "SW_POOL_DAEMON",
+      "retryable": true
+    }
+  }
+]

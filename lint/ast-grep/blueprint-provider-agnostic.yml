@@ -1,0 +1,36 @@
+# Shared blueprints under blueprints/ must remain provider-agnostic so the same
+# workload component runs across Firecracker, Apple, Boat, GCP and future providers.
+# Provider-specific base snapshots (`from`), regions, capacity caps and cost overrides
+# belong in named `instances[]` profiles in forge.yaml; thin project stacks (`forge.env.ts`)
+# compose Forge.Machine({ provider }) with reusable workload components.
+id: no-provider-coupling-in-blueprints
+language: typescript
+severity: error
+message: shared blueprint couples directly to a specific compute provider, snapshot ID, or cloud API
+note: Keep blueprints/*.env.ts provider-agnostic (take a MachineRef or default to SOMEWHERE_PROVIDER ?? "auto"). Put provider-specific snapshots (`from`), regions or sizing in named `instances[]` profiles in config.toml.
+files:
+  - "blueprints/**/*.env.ts"
+  - "evals/fixtures/**/*.ts"
+rule:
+  any:
+    # Branching on a provider name literal (e.g. provider === "boat", kind !== "gcp")
+    - kind: binary_expression
+      all:
+        - has:
+            stopBy: end
+            kind: string_fragment
+            regex: '^(boat|firecracker|apple|gcp|docker)$'
+        - any:
+            - pattern: $LHS === $RHS
+            - pattern: $LHS !== $RHS
+            - pattern: $LHS == $RHS
+            - pattern: $LHS != $RHS
+    # Switching on a provider name literal (case "boat":)
+    - kind: switch_case
+      has:
+        stopBy: end
+        kind: string_fragment
+        regex: '^(boat|firecracker|apple|gcp|docker)$'
+    # Hardcoded provider cloud API URLs or Boat sandbox/snapshot identifiers
+    - kind: string_fragment
+      regex: '(boat\.dev|compute\.googleapis\.com|\bbx_[a-z0-9]+|app-boat-)'

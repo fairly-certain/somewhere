@@ -1,0 +1,40 @@
+# Optional fields on workspace verb output structs must omit None on the wire instead of
+# serializing `"field": null`. Strict MCP clients (including Claude Code) validate
+# structuredContent against the verb's JSON Schema, where an absent optional property is valid
+# but an explicit `null` fails validation (caught in R1 on SearchOut/ListOut and R3 on
+# FsMeta/ReadResult/PatchProblem).
+id: no-null-optional-in-workspace-output
+language: rust
+severity: error
+message: Option<T> field on a workspace output struct lacks #[serde(skip_serializing_if = "Option::is_none")]
+note: Add #[serde(skip_serializing_if = "Option::is_none")] so absent values omit the key instead of serializing null and failing MCP outputSchema validation.
+files:
+  - "families/workspace/src/fs/out.rs"
+rule:
+  kind: field_declaration
+  all:
+    - has:
+        field: type
+        kind: generic_type
+        regex: '^Option\s*<'
+    - inside:
+        kind: field_declaration_list
+        inside:
+          kind: struct_item
+          follows:
+            kind: attribute_item
+            regex: '\bSerialize\b'
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+    - not:
+        follows:
+          kind: attribute_item
+          regex: 'skip_serializing_if\s*=\s*"Option::is_none"'
+          stopBy:
+            not:
+              any:
+                - kind: attribute_item
+                - kind: line_comment

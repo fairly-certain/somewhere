@@ -1,0 +1,57 @@
+# cargo-mutants over forge-kernel: the weekly mutants report (development-loop-plan.md, phase 6
+# item 8; docs/contributing/gates.md, "The weekly mutants report"). `make mutants-kernel`
+# passes this file with --config, so it lives beside nextest.toml, and the target names the
+# package, the jobs and the output folder itself. A mutant that no test fails is a check that
+# no test can fail: phase 7 reads the list of those.
+#
+# cargo-mutants already leaves out #[cfg(test)] modules, the test files they include and
+# #[test] functions. Every other exclusion is below, each with its reason.
+
+# Leave out what .gitignore names when copying the tree. cargo-mutants 27.1.0 copies every file
+# but the top-level target/ by default, so a run from the primary checkout copied each agent
+# worktree under .claude/worktrees with its target/, tens of GB a job, and failed when a file
+# there changed during the copy.
+gitignore = true
+# No profile of its own: a test profile with debug = "none", as https://mutants.rs/performance.html
+# suggests, measured no faster over the 1/40 shard on 17 November 2026 (264 and 276 s against
+# 238 and 254 s for the test profile, at load 17 to 31), so the copies build with test.
+
+# The kernel's own tests under cargo-nextest, as `make rust-test` runs them. nextest
+# runs no doctest; the kernel's doctests are left out of the report.
+test_tool = "nextest"
+# The faults feature, so the code under #[cfg(feature = "faults")] in kernel.rs, pipeline.rs
+# and owner.rs is compiled and tested. Without it a mutant there changes nothing that builds
+# and is reported missed, a check no test could ever reach in a build with the feature off.
+features = ["faults"]
+# One failing test catches a mutant: stop at it, and do not retry it. The default profile
+# retries a failure once and runs every test after it, which doubles a caught mutant's time.
+additional_cargo_test_args = ["--retries", "0", "--fail-fast"]
+# The workspace denies some clippy lints and rustc warnings; a mutant that only trips a lint
+# is not a test's catch, so it builds with the lints capped rather than counting as unviable.
+cap_lints = true
+# The per-mutant test timeout: three times the baseline test run, and never under two minutes
+# on a host other agents share.
+timeout_multiplier = 3.0
+minimum_test_timeout = 120
+
+exclude_globs = [
+    # The crash sweep's fault hook and planted bugs: only the faults feature builds it, and the
+    # sweep in testing/scenario, not the kernel's tests, drives it.
+    "core/kernel/src/faults.rs",
+    # The fuzz targets: built only for tests and the fuzz feature, a test of the code, not code.
+    "core/kernel/src/fuzz.rs",
+]
+
+exclude_re = [
+    # Debug output: no behaviour reads it.
+    "impl .*Debug for ",
+    # Display is not excluded: Serialize writes Id, Cursor, Principal, Continuation and
+    # WaitSubject through their Display, so those impls are wire and journal format.
+    # The faults seams the sweep calls from testing/scenario: Core::boundaries reports a kill
+    # point, and Kernel::lose_worker and Kernel::exhaust_budget plant a lost worker and an
+    # exhausted budget. The kernel's own tests do not call them, so every mutant there is
+    # missed by construction.
+    "Core::boundaries",
+    "Kernel::lose_worker",
+    "Kernel::exhaust_budget",
+]

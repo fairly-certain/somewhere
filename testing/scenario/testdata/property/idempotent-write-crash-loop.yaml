@@ -1,0 +1,13 @@
+# The workflow's workload start, an idempotent write, made its write on the first run
+# after the restart, and its worker died before the receipt entry on that run and every
+# resume. It faulted at the restart limit with one provider effect and no receipt, which
+# provider_effects_equal_receipts refused, until fixtures decision 31: the result names
+# its last effect_begun, whose outcome is unknown, and the invariant exempts it.
+seed: 50
+steps:
+  - {kind: submit, client: cli, principal: example@mac, key: k-3, what: ws_apple_int-9313}
+  - {kind: clock, for: 31m}
+  - {kind: clock, for: 31m}
+  - {kind: kill_worker_before_next_entry, key: start, every: true}
+  - {kind: restart_daemon, daemon: dmn_B}
+  - {kind: clock, for: 31m}

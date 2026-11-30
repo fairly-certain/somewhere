@@ -1,0 +1,239 @@
+package cli
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
+	"github.com/spf13/cobra"
+)
+
+func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	var repositoryName, cwd, resultFile, key, scriptPath, logFile string
+	var interactive, cleanEnv bool
+	var timeoutSeconds, tailLines, maxBytes int
+	command := &cobra.Command{
+		Use:   "exec <machine> [-- <command> [arguments...]]",
+		Short: "Run a command inside a running machine through swd",
+		Long: "Run a command directly inside a running machine through swd's machine.exec.v1 capability without host shell parsing. " +
+			"Machine targets accept <name> (when unique) or <instance>/<name> (for example boat/my-vm). " +
+			"Use --repo to select a manifest repository, --cwd for a guest path, --script to stream a local script file without quoting or size limits, " +
+			"or -t/--tty to attach an interactive terminal over /v1/terminal/{operation}. " +
+			"Supports -o json for structured output, --tail/--log-file/--max-bytes for bounded output, and -q/--quiet to suppress the stderr status banner when scripting. " +
+			"When starting a background daemon inside a guest, redirect stdio (</dev/null >/tmp/app.log 2>&1 &) so exec returns immediately. " +
+			"Never wakes a stopped machine; start it first with sw machine start (or wake).",
+		Args: cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.TrimSpace(repositoryName) != "" && strings.TrimSpace(cwd) != "" {
+				return clierror.New("SW_EXEC_TARGET_INVALID", "--repo and --cwd cannot be used together")
+			}
+			if interactive && encodedData(options.format) {
+				return clierror.New("SW_EXEC_OUTPUT_INVALID", "-t/--tty cannot be combined with structured JSON or YAML output")
+			}
+			rawArgv := append([]string(nil), args[1:]...)
+			if scriptPath == "" && len(rawArgv) == 0 {
+				return clierror.New("SW_EXEC_COMMAND_REQUIRED", "a command is required after -- (or pass --script <local-path>)")
+			}
+			if len(rawArgv) > 0 && strings.TrimSpace(rawArgv[0]) == "" {
+				return clierror.New("SW_EXEC_COMMAND_REQUIRED", "a command is required after --")
+			}
+
+			dir := ""
+			resolvedRepo := ""
+			resolvedCwd := ""
+			if strings.TrimSpace(repositoryName) != "" {
+				manifest, err := loadEmbeddedRepoManifest()
+				if err != nil {
+					return err
+				}
+				entry, err := resolveRepoEntry(manifest, repositoryName)
+				if err != nil {
+					return err
+				}
+				resolvedRepo = entry.Path
+				dir = path.Join("stack", entry.Path)
+				resolvedCwd = dir
+			} else if cleanCwd := strings.TrimSpace(cwd); cleanCwd != "" {
+				if strings.ContainsRune(cleanCwd, 0) {
+					return clierror.New("SW_EXEC_CWD_INVALID", "--cwd must not contain NUL bytes")
+				}
+				resolvedCwd = cleanCwd
+				if !strings.HasPrefix(cleanCwd, "/") {
+					dir = cleanCwd
+				}
+			}
+
+			prepared, err := prepareExecInput(rawArgv, dir, scriptPath, cleanEnv, interactive, cmd.InOrStdin())
+			if err != nil {
+				return err
+			}
+			argv := prepared.Argv
+			if strings.HasPrefix(resolvedCwd, "/") {
+				// Preserve exact argv without shell expansion while honouring an absolute guest cwd.
+				argv = append([]string{"/bin/sh", "-c", `cd "$1" && shift && exec "$@"`, "--", resolvedCwd}, argv...)
+			}
+
+			if shouldPrintStatusBanner(options, cmd.OutOrStdout()) {
+				target := "home"
+				if resolvedRepo != "" {
+					target = "repository " + resolvedRepo
+				} else if resolvedCwd != "" {
+					target = resolvedCwd
+				}
+				label := argv[0]
+				if len(rawArgv) > 0 {
+					label = rawArgv[0]
+				} else if scriptPath != "" {
+					label = scriptPath
+				}
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "sw: exec %s in %s (%s)\n", label, args[0], target)
+			}
+
+			access, err := daemon.open(cmd)
+			if err != nil {
+				return err
+			}
+
+			budget := execOutputBudget{
+				TailLines: tailLines,
+				LogFile:   logFile,
+				MaxBytes:  maxBytes,
+			}
+			bufferOutput := encodedData(options.format) || budget.active()
+			var stdoutW, stderrW io.Writer
+			if !bufferOutput {
+				stdoutW = cmd.OutOrStdout()
+				stderrW = cmd.ErrOrStderr()
+			}
+
+			started := time.Now()
+			execReq := daemonExecRequest{
+				Machine:        args[0],
+				Argv:           argv,
+				Dir:            dir,
+				Stdin:          prepared.BatchStdin,
+				TimeoutSeconds: timeoutSeconds,
+				Interactive:    interactive,
+				Stream:         prepared.UseStream,
+				Key:            key,
+				LocalHost:      localHostName(options.config),
+				StdinReader:    prepared.StreamStdin,
+				StdoutWriter:   stdoutW,
+				StderrWriter:   stderrW,
+			}
+			res, err := runDaemonExec(cmd.Context(), access, execReq)
+			ended := time.Now()
+
+			var exitErr error
+			execResult := cliExecResult{
+				Machine:    res.Machine,
+				Provider:   res.Provider,
+				Repository: resolvedRepo,
+				Cwd:        resolvedCwd,
+				Phases:     cliExecPhases{CommandMS: ended.Sub(started).Milliseconds()},
+			}
+			if err != nil {
+				execResult.FailedPhase = "command"
+				exitErr = err
+			} else {
+				status := res.Status
+				execResult.ExitCode = &status
+				if status != 0 {
+					execResult.FailedPhase = "command"
+					exitErr = clierror.New("SW_EXEC_FAILED", fmt.Sprintf("command exited with status %d", status)).WithQuiet().WithExitCode(status)
+				}
+			}
+
+			if err == nil {
+				savedLog := ""
+				if encodedData(options.format) {
+					if budget.LogFile != "" {
+						if logErr := writeOutputLog(budget.LogFile, res.Stdout, res.Stderr); logErr != nil {
+							return logErr
+						}
+						savedLog = budget.LogFile
+					}
+					outStr := res.Stdout
+					errStr := res.Stderr
+					if budget.TailLines > 0 {
+						outStr, _ = tailString(outStr, budget.TailLines)
+						errStr, _ = tailString(errStr, budget.TailLines)
+					}
+					record := execJSONRecord{
+						ExitCode:   res.Status,
+						Stdout:     outStr,
+						Stderr:     errStr,
+						Truncated:  res.Truncated,
+						DurationMS: ended.Sub(started).Milliseconds(),
+						Machine:    res.Machine,
+						Cwd:        resolvedCwd,
+						LogFile:    savedLog,
+					}
+					if encErr := output.Encode(cmd.OutOrStdout(), options.format, record); encErr != nil {
+						return encErr
+					}
+				} else if budget.active() {
+					if budgetErr := applyOutputBudget(res.Stdout, res.Stderr, res.OperationID, res.Status, budget, cmd.OutOrStdout(), cmd.ErrOrStderr()); budgetErr != nil {
+						return budgetErr
+					}
+					if res.Truncated {
+						_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "sw: warning: output from %s was truncated (%d bytes stdout, %d bytes stderr; operation %s)\n",
+							res.Machine, len(res.Stdout), len(res.Stderr), res.OperationID)
+					}
+				}
+			}
+
+			if resultFile != "" || os.Getenv(execResultsEnv) != "" {
+				execOpts := cliExecOptions{
+					Machine: args[0], Repository: repositoryName, Cwd: cwd, Command: append([]string(nil), rawArgv...),
+				}
+				writeExecResult(resultFile, newExecResultRecord(execOpts, execResult, exitErr, started, ended), func(message string) {
+					_, _ = fmt.Fprintln(cmd.ErrOrStderr(), message)
+				})
+			}
+			return exitErr
+		},
+	}
+	command.Flags().StringVar(&repositoryName, "repo", "", "Run from a manifest repository (path, alias, or unique basename)")
+	command.Flags().StringVar(&cwd, "cwd", "", "Run from a guest working directory")
+	command.Flags().BoolVarP(&interactive, "tty", "t", false, "Allocate an interactive PTY and attach over /v1/terminal/{operation}")
+	command.Flags().BoolVar(&cleanEnv, "clean-env", false, "Run with a minimal POSIX PATH instead of guest dev toolchains")
+	command.Flags().StringVar(&scriptPath, "script", "", "Stream a local script file into the guest without shell quoting or 4 KiB limits")
+	command.Flags().IntVar(&tailLines, "tail", 0, "Emit only the last N lines of stdout/stderr")
+	command.Flags().StringVar(&logFile, "log-file", "", "Write full stdout/stderr to this host file path")
+	command.Flags().IntVar(&maxBytes, "max-bytes", 0, "Spill output exceeding N bytes to a host log file and emit only the tail")
+	command.Flags().IntVar(&timeoutSeconds, "timeout", 0, "Command timeout in seconds (1..=86400)")
+	command.Flags().StringVar(&key, "key", "", "Intent key for machine.exec.v1")
+	command.Flags().StringVar(&resultFile, "result-file", "", "Also write a JSON record (exit code, machine, phase timings) to this host file; "+execResultsEnv+"=<dir> appends one per call")
+	command.ValidArgsFunction = func(cmd *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+		if len(args) > 0 || strings.TrimSpace(repositoryName) != "" || strings.TrimSpace(cwd) != "" {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+		ctx, cancel := completionContext(cmd)
+		defer cancel()
+		access, err := daemon.open(cmd)
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveError
+		}
+		view, err := access.machines(ctx)
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveError
+		}
+		localRows, _ := view.localRows()
+		values := make([]string, 0, len(localRows))
+		for _, row := range localRows {
+			var sum *machineSummaryRow
+			if s, ok := view.summaryFor(row); ok {
+				sum = &s
+			}
+			values = append(values, row.Fleet.Name+"\t"+machineCompletionDesc(row, sum))
+		}
+		return values, cobra.ShellCompDirectiveNoFileComp
+	}
+	return command
+}

@@ -1,0 +1,33 @@
+[package]
+name = "sw-family-compute"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The compute family: the providers View, placement plans across the instances, and placement apply and release at the instance's own daemon."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sw-compose = { path = "../../core/compose" }
+sw-compute = { path = "../../core/compute" }
+# The plan digest an apply carries, and an instance's configuration digest when the
+# composition root set none.
+sw-digest = { path = "../../core/digest" }
+sw-kernel-types = { path = "../../core/kernel-types" }
+sw-names = { path = "../../core/names" }
+sw-verb = { path = "../../core/verb" }
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# Core's rest read for the class laws (Daemon::restless), a test seam of the kernel's.
+sw-core = { path = "../../core/driver", features = ["faults"] }
+sw-kernel = { path = "../../core/kernel" }
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "macros", "time"] }
+
+[lints]
+workspace = true

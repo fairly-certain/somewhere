@@ -1,0 +1,58 @@
+{{- /* fleet.html renders the whole fleet; the page swaps this fragment on each poll. */ -}}
+<div class="fleet" data-generated="{{.GeneratedAt}}" data-refreshing="{{.Refreshing}}">
+{{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+{{$actions := .Actions}}
+{{range .Snapshot.Hosts}}
+{{$host := .Name}}
+<section class="host" aria-labelledby="host-{{.Name}}">
+  <header class="host-head">
+    <h2 id="host-{{.Name}}">{{.Name}}{{if .Local}} <span class="tag">this host</span>{{end}}</h2>
+    <div class="host-meta">
+      {{if .Backend}}<span class="badge muted">{{.Backend}}</span>{{end}}
+      {{if .SwVersion}}<span class="badge muted">sw {{.SwVersion}}</span>{{end}}
+      {{if statusLabel .Status}}<span class="badge {{statusClass .Status}}" title="{{.Hint}}">{{statusLabel .Status}}</span>{{end}}
+      {{if .Gateway}}<span class="badge {{if eq .Gateway "down"}}warn{{else}}ok{{end}}">gateway {{.Gateway}}</span>{{end}}
+      {{with .Count}}<span class="counts">{{.Running}} running · {{.Stopped}} stopped{{if .Other}} · {{.Other}} other{{end}}</span>{{end}}
+      {{if .Elapsed}}<span class="elapsed" title="collection time">{{.Elapsed}}</span>{{end}}
+    </div>
+  </header>
+  {{with .Resources}}<p class="host-resources">Host {{hostResources .}}{{if .Warning}} · {{.Warning}}{{end}}</p>{{end}}
+  {{if .Warning}}<p class="error host-warning" role="alert">{{.Warning}}</p>{{end}}
+  {{if .Error}}
+  <p class="error host-error">{{.Error}}{{if .Hint}} <span class="hint">{{.Hint}}</span>{{end}}</p>
+  {{else if not .Machines}}
+  <p class="empty">No machines.{{if .Hint}} <span class="hint">{{.Hint}}</span>{{end}}</p>
+  {{else}}
+  <div class="table-wrap">
+  <table>
+    <thead>
+      <tr><th scope="col">Machine</th><th scope="col">Provider</th><th scope="col">State</th><th scope="col">Ticket</th><th scope="col">Runtime resources</th><th scope="col">Stack</th><th scope="col">Idle</th><th scope="col">Somewhere</th><th scope="col">Open</th><th scope="col">Shell</th>{{if $actions}}<th scope="col">Actions</th>{{end}}</tr>
+    </thead>
+    <tbody>
+    {{range .Machines}}
+      {{$machine := .Target}}
+      <tr>
+        <td class="name" data-label="Machine"><a href="/hosts/{{urlquery $host}}/machines/{{urlquery $machine}}">{{.Name}}</a>{{if .Address}}<span class="addr">{{.Address}}</span>{{end}}{{with .CloneSource}}<span class="addr" title="Original copied disk generation">base {{.GenerationID}}</span>{{end}}{{with .BaseSummary}}<span class="addr" title="Selected generation {{.GenerationID}}">{{.State}}{{with .CheckedAt}} as of {{.}}{{end}}</span><span class="addr">{{.RepositoryCount}} repositories, {{.Changed}} changed, {{.Unavailable}} unavailable</span>{{end}}</td>
+        <td data-label="Provider">{{.Provider}}</td>
+        <td data-label="State"><span class="badge {{stateClass .State}}">{{.State}}</span>{{if .Stuck}} <span class="badge warn" title="stuck for {{.StuckFor}}; the provider needs a restart">stuck {{.StuckFor}}</span>{{end}}</td>
+        <td class="title" data-label="Ticket">{{if .Ticket}}<span class="ticket">{{.Ticket}}</span> {{end}}{{shortTitle .}}</td>
+        <td data-label="Runtime resources">{{with .Resources}}<span title="Observed {{.ObservedAt}}">{{runtimeMachine .}}</span>{{end}}</td>
+        <td class="health" data-label="Stack">{{with .Health}}{{if .Error}}<span class="badge warn" title="{{.Error}}">no status</span>{{else}}<span class="badge {{healthClass .API}}">api {{if .API}}{{.API}}{{else}}?{{end}}</span> <span class="badge {{healthClass .Frontend}}">web {{if .Frontend}}{{.Frontend}}{{else}}?{{end}}</span>{{if .Branch}}<span class="branch" title="Primary branch">{{.Branch}}</span>{{end}}{{with memory .}}<span class="mem">{{.}}</span>{{end}}{{if .Top}}<ul class="procs">{{range .Top}}<li><span class="proc" title="PID {{.PID}}, {{.CPU}}% CPU">{{if .Role}}{{.Role}}{{else}}{{.Command}}{{end}} {{.RSSMB}} MB</span>{{if $actions}} <button type="button" class="button kill" data-host="{{$host}}" data-machine="{{$machine}}" data-pid="{{.PID}}" data-label="{{if .Role}}{{.Role}}{{else}}{{.Command}}{{end}}" aria-label="Kill {{.Command}} (PID {{.PID}})">Kill</button>{{end}}</li>{{end}}</ul>{{end}}{{end}}{{end}}</td>
+        <td data-label="Idle">{{if .Idle}}<span class="badge {{sleepClass .SleepAction}}" title="{{.IdleReason}}">{{.Idle}}{{if or (eq .SleepAction "would-stop") (eq .SleepAction "would-suspend")}} · sleeping soon{{end}}</span>{{else if .IdleReason}}<span class="muted-text" title="{{.IdleReason}}">—</span>{{end}}</td>
+        <td data-label="Somewhere">{{if .SwVersion}}<span class="badge {{versionClass .VersionStatus}}"{{if .ForgeVerifiedAt}} title="last verified {{.ForgeVerifiedAt}}; the machine is not running"{{end}}>{{forgeLabel .}}</span>{{end}}</td>
+        <td class="links" data-label="Open">{{if .FrontendURL}}<a href="{{.FrontendURL}}" target="_blank" rel="noopener">web</a> <a href="{{.MISURL}}" target="_blank" rel="noopener">api</a>{{end}}</td>
+        <td data-label="Shell">{{if .SSH}}<code class="copy" data-copy="{{.SSH}}" tabindex="0" role="button" title="Copy">{{.SSH}}</code>{{end}}</td>
+        {{if $actions}}<td class="actions" data-label="Actions">{{if .CanWake}}<button type="button" class="button action" data-host="{{$host}}" data-machine="{{$machine}}" data-action="wake">Wake</button>{{end}}{{if .CanSleep}}<button type="button" class="button action" data-host="{{$host}}" data-machine="{{$machine}}" data-action="sleep">Sleep</button>{{end}}</td>{{end}}
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+  {{end}}
+</section>
+{{else}}
+{{if .Loading}}<p class="empty" role="status">Loading fleet…</p>{{else}}
+<p class="empty">No hosts yet. The daemon lists this host after its first read; run <code>sw admin daemon enroll</code> to add another host's daemon.</p>{{end}}
+{{end}}
+<p id="action-status" class="status" role="status" aria-live="polite"></p>
+</div>

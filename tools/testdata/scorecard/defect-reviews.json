@@ -1,0 +1,22 @@
+[
+  {
+    "date": "2026-11-16",
+    "method": "Read the subject of each fix commit of the 30 days before the date and the body of one in three, and place each in a class of the plan's table of defect classes a static check can catch, or in none.",
+    "window_days": 30,
+    "fix_commits": 441,
+    "catchable": 95,
+    "classes": {
+      "os-differences": 16,
+      "dropped-error-cause": 20,
+      "stale-generated-files": 11,
+      "reason-hints": 9,
+      "tests-on-real-time": 7,
+      "durable-write-bypass": 7,
+      "process-group-kill": 6,
+      "wire-format-drift": 6,
+      "ungated-tests": 6,
+      "spelling-in-names": 4,
+      "capability-name-literals": 3
+    }
+  }
+]

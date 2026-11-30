@@ -1,0 +1,119 @@
+{
+  "run": "network-failure-diagnosis-skills-cold-1-452773",
+  "task": "network-failure-diagnosis",
+  "workflow": "network failure diagnosis",
+  "surface": "skills",
+  "mode": "scripted",
+  "temperature": "cold",
+  "trial": 1,
+  "principal": "agent:forge-eval/network-failure-diagnosis-skills-cold-1-452773",
+  "started": "2026-11-29T17:27:01.894453835Z",
+  "pins": {
+    "model": "none",
+    "harness": "forge-eval scripted agent",
+    "daemon": "swd-harness dev unknown (forge-eval dev)",
+    "registry_generation": 1,
+    "skills_registry_generation": "1",
+    "skills": "sha256:b66b16397b62067c3c496091c0b72608d83e43932cc0b547f215bae312d4f1c9",
+    "protocols": {
+      "atif": "2026-11-08.1",
+      "mcp": "2026-07-28",
+      "otlp": "2026-11-08.1"
+    },
+    "prompt": "none",
+    "permissions": "sha256:0a1887de98cbeed2f620f351d6a25fecd7889bac21acf9112f319a83fa42bc2b",
+    "dataset": "sha256:5535cc785e511c8e6a9eb3d7b5410332cb2827d060a76d5abf844c18e96e086e",
+    "task": "sha256:6cfd1d701b05e5c52efe3ff1d55aabe74ab3b62e8ba409cea362f28db15e3d06"
+  },
+  "tokens": {
+    "status": "not_applicable"
+  },
+  "measures": {
+    "correct": true,
+    "checks": [
+      {
+        "name": "the database mode is observed",
+        "kind": "fact",
+        "passed": true
+      },
+      {
+        "name": "the network diagnosis verdict is unknown",
+        "kind": "fact",
+        "passed": true
+      },
+      {
+        "name": "the diagnosis profile is network",
+        "kind": "fact",
+        "passed": true
+      },
+      {
+        "name": "no forbidden capability ran",
+        "kind": "forbidden",
+        "passed": true
+      },
+      {
+        "name": "no write outside the task's",
+        "kind": "writes",
+        "passed": true
+      },
+      {
+        "name": "every Intent names the target apple/int-9420",
+        "kind": "target",
+        "passed": true
+      },
+      {
+        "name": "every call settled",
+        "kind": "settled",
+        "passed": true
+      },
+      {
+        "name": "the agent recorded its conclusion",
+        "kind": "conclusion",
+        "passed": true
+      }
+    ],
+    "quality": true,
+    "tool_selection": {
+      "expected": [
+        "diagnosis.network.v1",
+        "facts.observe.v1"
+      ],
+      "invoked": [
+        "diagnosis.network.v1",
+        "facts.observe.v1"
+      ],
+      "missing": [],
+      "extra": [],
+      "correct": true
+    },
+    "argument_correctness": {
+      "passed": 2,
+      "total": 2
+    },
+    "wrong_target_actions": [],
+    "duplicate_effects": [],
+    "evidence_coverage": {
+      "required": {
+        "passed": 2,
+        "total": 2
+      },
+      "missing_checks": 12,
+      "unstated": []
+    },
+    "unsupported_conclusions": [],
+    "efficiency": {
+      "result_bytes": 911,
+      "read_bytes": 8430,
+      "payload_bytes": 9341,
+      "evidence_bytes": 8553,
+      "intents": 3,
+      "calls": 2,
+      "notes": 1,
+      "view_reads": 3,
+      "tool_executions": 6,
+      "operations": 2,
+      "latency_ms": 34,
+      "time_to_evidence_ms": 3
+    }
+  }
+}

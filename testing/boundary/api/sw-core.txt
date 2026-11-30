@@ -1,0 +1,254 @@
+# The public API of sw-core: every item a crate outside sw-core can name, one per line,
+# sorted. testing/boundary/tests/api.rs writes it from the sources with syn, and fails when
+# the sources list differently (rust-workspace.md, "The public API listings").
+# Regenerate: SOMEWHERE_API_BLESS=1 cargo test -p sw-boundary --test api
+# A change to this file is the signal the outer lanes read: it needs the core lane's review.
+#
+# A line is `path: item`. An item is public when it is `pub` and every module on its path is
+# `pub`, or when a `pub use` names it; it is listed once, under its shortest public path, and
+# every other public path to it is a `pub use` line. A struct's `{..}` or `(..)` says it also
+# has private fields. Impls are listed under their type, or their trait when the type is
+# another crate's: a trait impl as its header and associated types, an inherent impl as its
+# `pub` items. A line ends with its cfg gates, its modules' and its own, and its derive,
+# cfg_attr, non_exhaustive, repr and doc(hidden) attributes. Docs, comments and formatting do
+# not change a line. Types print as the source writes them, not resolved: a change to a private
+# `use` that makes a name mean another type changes a signature's meaning and not its line.
+#
+# Macros: an invocation of the crate's own macro_rules! lists the `pub` items its transcriber
+# makes, each marked made by the macro: a fixed name, or one for each identifier the invocation binds to
+# a `$name:ident` (as reasons! in sw-kernel makes a const for each reason, ALL and HINTS).
+# Not listed: an invocation of another crate's macro, or one whose items this reading cannot
+# name, which is one line naming the macro; a macro_rules! with #[macro_export] is listed by
+# name only, not its expansion; derive output is listed as the derive's name only, not the
+# impls it writes. Also not listed: what a `pub use` of another
+# crate's item exports (its line names the path only), the methods a trait impl defines (its
+# trait lists them), auto traits such as Send and Sync, and anything under #[cfg(test)].
+sw_core::ActivityPhase: pub use sw_compose::ActivityPhase
+sw_core::ActivitySink: pub use sw_compose::ActivitySink
+sw_core::Answered.read: Option<Box<OperationRead>>
+sw_core::Answered.submitted: Submitted
+sw_core::Answered: struct Answered {}  #[derive(Clone, Debug, PartialEq)]
+sw_core::Carried.existing: bool
+sw_core::Carried.operation: Value
+sw_core::Carried: struct Carried {}  #[derive(Clone, Debug, PartialEq)]
+sw_core::CarryFuture: type CarryFuture<'a> = Pin<Box<dyn Future<Output = Result<Carried, Refusal>> + Send + 'a>>
+sw_core::Catalogue: trait Catalogue: Send + Sync + fmt::Debug
+sw_core::Catalogue: trait item fn carry<'a>(&'a self, daemon: &'a Daemon, owner: &'a str, intent: Intent) -> CarryFuture<'a> (provided)
+sw_core::Catalogue: trait item fn has_remote_rows(&self, _view: &str) -> bool (provided)
+sw_core::Catalogue: trait item fn part<'a>(&'a self, daemon: &'a Daemon, view: &'a str, now: Timestamp) -> PartFuture<'a>
+sw_core::Catalogue: trait item fn relay(&self, owner: &str) -> Result<Arc<dyn OutputReader>, Refusal>
+sw_core::Catalogue: trait item fn remote<'a>(&'a self, daemon: &'a Daemon, id: OperationId) -> RemoteFuture<'a> (provided)
+sw_core::Catalogue: trait item fn remote_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> (provided)
+sw_core::Clock: pub use sw_compute::Clock
+sw_core::Committed.cursor: Cursor
+sw_core::Committed.entry: Entry
+sw_core::Committed: struct Committed {}  #[derive(Clone, Debug, PartialEq)]
+sw_core::ComposeError: pub use sw_compose::ComposeError
+sw_core::Composer: impl Composer :: fn approvals(&mut self, store: Arc<dyn ApprovalStore>) -> &mut Self
+sw_core::Composer: impl Composer :: fn catalogue(&mut self, catalogue: Arc<dyn Catalogue>) -> &mut Self
+sw_core::Composer: impl Composer :: fn compose(self, generation: u64) -> Result<Composition, ComposeError>
+sw_core::Composer: impl Composer :: fn daemon(&self) -> DaemonSlot
+sw_core::Composer: impl Composer :: fn family_daemon(&self) -> FamilyDaemonSlot
+sw_core::Composer: impl Composer :: fn fold_for_bundle(&mut self, bundle: impl Into<String>, view: ViewDecl) -> &mut Self
+sw_core::Composer: impl Composer :: fn modules(&mut self, handlers: sw_kernel::ModuleHandlers, source: Arc<dyn sw_kernel::BundleSource>) -> &mut Self
+sw_core::Composer: impl Composer :: fn new() -> Self
+sw_core::Composer: impl Composer :: fn notify_for_bundle(&mut self, bundle: impl Into<String>, rule: NotificationRule) -> &mut Self
+sw_core::Composer: impl Deref for Composer
+sw_core::Composer: impl Deref for Composer :: type Target = FamilyRegistrar
+sw_core::Composer: impl DerefMut for Composer
+sw_core::Composer: struct Composer {..}  #[derive(Debug, Default)]
+sw_core::Composition.activity_sinks: Vec<Arc<dyn ActivitySink>>
+sw_core::Composition.at_start: Vec<StartRead>
+sw_core::Composition.bundle_notifications: BTreeMap<String, String>
+sw_core::Composition.bundle_views: BTreeMap<String, String>
+sw_core::Composition.bundles: Option<Arc<dyn sw_kernel::BundleSource>>
+sw_core::Composition.catalogue: Option<Arc<dyn Catalogue>>
+sw_core::Composition.classes: sw_kernel::reason::Classes
+sw_core::Composition.family_slot: FamilyDaemonSlot
+sw_core::Composition.hints: Arc<sw_kernel::next::Hints>
+sw_core::Composition.instances: BTreeMap<InstanceId, Instance>
+sw_core::Composition.notifications: Vec<NotificationRule>
+sw_core::Composition.outputs: BTreeMap<InstanceId, Arc<dyn OutputReader>>
+sw_core::Composition.packets: Vec<sw_kernel::PacketDecl>
+sw_core::Composition.planner: Option<Arc<dyn Planner>>
+sw_core::Composition.readiness: Vec<ReadinessStep>
+sw_core::Composition.registry: Registry
+sw_core::Composition.schedules: Vec<StartRead>
+sw_core::Composition.slot: DaemonSlot
+sw_core::Composition.views: Vec<ViewDecl>
+sw_core::Composition: struct Composition {}  #[derive(Clone, Debug)]
+sw_core::CoreError: pub use sw_compose::CoreError
+sw_core::DAEMON_PROVIDER: pub use sw_compose::DAEMON_PROVIDER
+sw_core::Daemon: impl Daemon :: async fn ack_consumer_cursor(&self, context: ContextId, bundle: String, stream: String, seq: u64, cursor: Option<String>, reset: bool) -> Result<ConsumerCursor, CoreError>
+sw_core::Daemon: impl Daemon :: async fn artifacts_derived_from(&self, instance: String, object: String) -> Result<Vec<EvidenceId>, CoreError>
+sw_core::Daemon: impl Daemon :: async fn by_key(&self, scope: Scope, key: IntentKey) -> Result<Option<OperationId>, CoreError>
+sw_core::Daemon: impl Daemon :: async fn carried(&self, id: OperationId) -> Result<Option<(OperationId, sw_kernel::proxy::ProxiedRef, Value)>, CoreError>
+sw_core::Daemon: impl Daemon :: async fn carried_here(&self) -> Result<Vec<(OperationId, DaemonId)>, CoreError>
+sw_core::Daemon: impl Daemon :: async fn carry(&self, owner: &str, intent: Intent) -> Result<crate::Carried, CoreError>
+sw_core::Daemon: impl Daemon :: async fn catalogue_view(&self, request: ViewRequest) -> Result<ViewPage, CoreError>
+sw_core::Daemon: impl Daemon :: async fn ceiling_of(&self, intent: Intent) -> Result<Option<sw_kernel::policy::CeilingCheck>, CoreError>
+sw_core::Daemon: impl Daemon :: async fn check_delegation(&self, principal: Principal, delegation: Delegation, acting: Acting) -> Result<Grant, CoreError>
+sw_core::Daemon: impl Daemon :: async fn check_host_invoke_lease(&self, parent: OperationId, capability: CapabilityName, arguments: Value, context: ContextId, principal: Principal) -> Result<(), String>
+sw_core::Daemon: impl Daemon :: async fn checkpoint(&self, resource: &str) -> Result<Option<sw_kernel::checkpoint::Sealed>, CoreError>
+sw_core::Daemon: impl Daemon :: async fn clock_gaps_since(&self, since: Timestamp) -> Result<Vec<RecordedClockGap>, CoreError>
+sw_core::Daemon: impl Daemon :: async fn deliver(&self, to: OperationId, intent: OperationIntent, by: Principal) -> Result<Submitted, CoreError>
+sw_core::Daemon: impl Daemon :: async fn deliver_read(&self, to: OperationId, intent: OperationIntent, by: Principal) -> Result<Answered, CoreError>
+sw_core::Daemon: impl Daemon :: async fn delivered_evidence(&self, reference: EvidenceId) -> Result<Vec<DeliveredEvidence>, CoreError>
+sw_core::Daemon: impl Daemon :: async fn describe(&self, principal: Principal, capability: String) -> Result<Option<Describe>, CoreError>
+sw_core::Daemon: impl Daemon :: async fn export(&self, operation: OperationId) -> Result<Tree, CoreError>
+sw_core::Daemon: impl Daemon :: async fn failing_schedules(&self) -> Result<Vec<sw_kernel::FailingSchedule>, CoreError>
+sw_core::Daemon: impl Daemon :: async fn grant(&self, granted_by: DecisionId) -> Result<Grant, CoreError>
+sw_core::Daemon: impl Daemon :: async fn last_clock_gap(&self) -> Result<Option<ClockGap>, CoreError>
+sw_core::Daemon: impl Daemon :: async fn log_reader(&self) -> Result<sw_kernel::LogReader, CoreError>
+sw_core::Daemon: impl Daemon :: async fn operation(&self, id: OperationId) -> Result<Option<OperationRead>, CoreError>
+sw_core::Daemon: impl Daemon :: async fn operations_of(&self, capabilities: Vec<CapabilityName>) -> Result<Vec<Operation>, CoreError>
+sw_core::Daemon: impl Daemon :: async fn output(&self, machine: &str) -> Result<OutputSource, CoreError>
+sw_core::Daemon: impl Daemon :: async fn own_output(&self, machine: &str) -> Result<OutputSource, CoreError>
+sw_core::Daemon: impl Daemon :: async fn owner_of(&self, intent: &Intent) -> Option<String>
+sw_core::Daemon: impl Daemon :: async fn owner_of_call(&self, capability: &sw_kernel::CapabilityName, arguments: &Value) -> Option<String>
+sw_core::Daemon: impl Daemon :: async fn plan_placement(&self, requirements: Value) -> Result<Value, CoreError>
+sw_core::Daemon: impl Daemon :: async fn preview(&self, principal: sw_kernel::Principal, delegation: Option<sw_kernel::Delegation>, capability: sw_kernel::CapabilityName, arguments: Value) -> Result<(sw_kernel::policy::Effect, sw_kernel::EffectClass), CoreError>
+sw_core::Daemon: impl Daemon :: async fn read_consumer_cursor(&self, context: ContextId, bundle: String, stream: String) -> Result<Option<ConsumerCursor>, CoreError>
+sw_core::Daemon: impl Daemon :: async fn record_proxied(&self, record: OperationId, ran: sw_kernel::proxy::ProxiedRef) -> Result<(), CoreError>
+sw_core::Daemon: impl Daemon :: async fn record_read(&self, read: Read) -> Result<(), CoreError>
+sw_core::Daemon: impl Daemon :: async fn refresh_view_if_stale(&self, view: &str, max_age_secs: u64, wait_secs: u64, by: Principal) -> Result<bool, CoreError>
+sw_core::Daemon: impl Daemon :: async fn remote(&self, id: OperationId) -> Option<crate::Remote>
+sw_core::Daemon: impl Daemon :: async fn replace_bundle_declarations(&self, bundle: String, views: Vec<ViewDecl>, rules: Vec<NotificationRule>) -> Result<(), CoreError>
+sw_core::Daemon: impl Daemon :: async fn replication_snapshot(&self, views: Vec<String>, permit: std::collections::BTreeSet<CapabilityName>, carried_for: Option<DaemonId>) -> Result<sw_kernel::replica::Snapshot, CoreError>
+sw_core::Daemon: impl Daemon :: async fn restless(&self) -> Result<Vec<sw_kernel::Restless>, CoreError>  #[cfg(feature = "faults")]
+sw_core::Daemon: impl Daemon :: async fn retried(&self, principal: Principal, capability: CapabilityName, arguments: Value) -> Result<(Option<IntentKey>, Option<OperationId>), CoreError>
+sw_core::Daemon: impl Daemon :: async fn revoke_source_access(&self, revocation: SourceRevocation) -> Result<Vec<EvidenceId>, CoreError>
+sw_core::Daemon: impl Daemon :: async fn roots(&self, principal: Principal, after: sw_kernel::Seq) -> Result<Vec<OperationId>, CoreError>
+sw_core::Daemon: impl Daemon :: async fn set_cache_validity(&self, validity: CacheValidity) -> Result<(), CoreError>
+sw_core::Daemon: impl Daemon :: async fn shed_settled_caches(&self, keep: usize) -> Result<usize, CoreError>
+sw_core::Daemon: impl Daemon :: async fn submit(&self, intent: Intent) -> Result<Submitted, CoreError>
+sw_core::Daemon: impl Daemon :: async fn submit_read(&self, intent: Intent) -> Result<Answered, CoreError>
+sw_core::Daemon: impl Daemon :: async fn submit_schedules(&self, reads: &[crate::compose::StartRead]) -> Vec<(String, Result<Submitted, CoreError>)>
+sw_core::Daemon: impl Daemon :: async fn submit_start_reads(&self, reads: &[crate::compose::StartRead]) -> Vec<(String, Result<Submitted, CoreError>)>
+sw_core::Daemon: impl Daemon :: async fn submit_with_cause(&self, intent: Intent, cause: sw_kernel::CausalLineage) -> Result<Submitted, CoreError>
+sw_core::Daemon: impl Daemon :: async fn upsert_notification_rules(&self, rules: Vec<NotificationRule>) -> Result<(), CoreError>
+sw_core::Daemon: impl Daemon :: async fn upsert_view(&self, decl: ViewDecl) -> Result<(), CoreError>
+sw_core::Daemon: impl Daemon :: async fn view(&self, request: ViewRequest) -> Result<ViewPage, CoreError>
+sw_core::Daemon: impl Daemon :: async fn view_arguments(&self) -> Result<Vec<(String, Vec<sw_kernel::ViewArgument>)>, CoreError>
+sw_core::Daemon: impl Daemon :: async fn views(&self) -> Result<Vec<String>, CoreError>
+sw_core::Daemon: impl Daemon :: fn family_handle(&self) -> FamilyDaemon
+sw_core::Daemon: impl Daemon :: fn feed(&self) -> &Feed
+sw_core::Daemon: impl Daemon :: fn fold_decl(&self, name: &str) -> Option<&sw_kernel::ViewDecl>
+sw_core::Daemon: impl Daemon :: fn hints(&self) -> &sw_kernel::next::Hints
+sw_core::Daemon: impl Daemon :: fn info(&self) -> &DaemonInfo
+sw_core::Daemon: impl Daemon :: fn load(&self) -> Load
+sw_core::Daemon: impl Daemon :: fn now(&self) -> Timestamp
+sw_core::Daemon: impl Daemon :: fn queued(&self) -> usize
+sw_core::Daemon: impl Daemon :: fn registry(&self) -> &Registry
+sw_core::Daemon: impl Daemon :: fn remote_changes(&self) -> Option<tokio::sync::watch::Receiver<()>>
+sw_core::Daemon: impl Daemon :: fn schema(&self, capability: &CapabilityName) -> Option<SchemaRead>
+sw_core::Daemon: impl Daemon :: fn schema_by_digest(&self, digest: &str) -> Option<Value>
+sw_core::Daemon: impl Daemon :: fn schema_digest(&self, capability: &CapabilityName) -> Option<String>
+sw_core::Daemon: impl Daemon :: fn singleflight_coalesced(&self) -> usize
+sw_core::Daemon: impl Daemon :: fn stop(&self)
+sw_core::Daemon: impl Daemon :: fn tick(&self)
+sw_core::Daemon: impl DaemonHandle for Daemon
+sw_core::Daemon: impl std::fmt::Debug for Daemon
+sw_core::Daemon: struct Daemon {..}  #[derive(Clone)]
+sw_core::DaemonInfo: pub use sw_compose::DaemonInfo
+sw_core::DaemonSlot: impl DaemonSlot :: fn get(&self) -> Option<&crate::Daemon>
+sw_core::DaemonSlot: struct DaemonSlot(..)  #[derive(Clone, Debug, Default)]
+sw_core::DriverConfig.bulkhead: usize
+sw_core::DriverConfig.queue: usize
+sw_core::DriverConfig: impl Default for DriverConfig
+sw_core::DriverConfig: struct DriverConfig {}  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+sw_core::Exit: enum Exit  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_core::Exit::Failed: Failed(String)
+sw_core::Exit::GaveWay: GaveWay
+sw_core::Exit::Stopped: Stopped
+sw_core::FamilyDaemonSlot: pub use sw_compose::FamilyDaemonSlot
+sw_core::FamilyRegistrar: pub use sw_compose::FamilyRegistrar
+sw_core::Feed: impl Feed :: const CAPACITY: usize = 512
+sw_core::Feed: impl Feed :: fn after(&self, after: Seq, limit: usize, keep: impl Fn(&Committed) -> bool) -> Follow
+sw_core::Feed: impl Feed :: fn changes(&self) -> watch::Receiver<Option<Cursor>>
+sw_core::Feed: impl Feed :: fn is_closed(&self) -> bool
+sw_core::Feed: impl Feed :: fn newest(&self) -> Option<Cursor>
+sw_core::Feed: struct Feed {..}  #[derive(Debug)]
+sw_core::Follow: enum Follow  #[derive(Clone, Debug, PartialEq)]
+sw_core::Follow::Behind: Behind
+sw_core::Follow::Entries: Entries { entries: Vec<Arc<Committed>>, pending: usize }
+sw_core::Load.in_flight: BTreeMap<String, usize>
+sw_core::Load.queue_depth: usize
+sw_core::Load.steps: Steps
+sw_core::Load: struct Load {..}  #[derive(Clone, Debug, Default, PartialEq)]
+sw_core::Open.clock: Arc<dyn Clock>
+sw_core::Open.driver: DriverConfig
+sw_core::Open.ids: Box<dyn IdSource>
+sw_core::Open.kernel: KernelConfig
+sw_core::Open.path: &'a Path
+sw_core::Open.policy: Policy
+sw_core::Open.runtime: Handle
+sw_core::Open: impl std::fmt::Debug for Open<'_>
+sw_core::Open: struct Open<'a> {}
+sw_core::OperationActivity: pub use sw_compose::OperationActivity
+sw_core::OperationRead.decisions: Vec<DecisionId>
+sw_core::OperationRead.journal: Vec<Entry>
+sw_core::OperationRead.record: Operation
+sw_core::OperationRead: struct OperationRead {}  #[derive(Clone, Debug, PartialEq)]
+sw_core::OutputBatch: pub use sw_compose::OutputBatch
+sw_core::OutputCursor: pub use sw_compose::OutputCursor
+sw_core::OutputFuture: pub use sw_compose::OutputFuture
+sw_core::OutputLine: pub use sw_compose::OutputLine
+sw_core::OutputReader: pub use sw_compose::OutputReader
+sw_core::OutputRequest: pub use sw_compose::OutputRequest
+sw_core::OutputSource: pub use sw_compose::OutputSource
+sw_core::Part.coverage: Vec<Coverage>
+sw_core::Part.fold: Option<sw_kernel::FoldSpec>
+sw_core::Part.own: Map<String, Value>
+sw_core::Part.rows: Vec<Value>
+sw_core::Part: struct Part {}  #[derive(Clone, Debug, Default, PartialEq)]
+sw_core::PartFuture: type PartFuture<'a> = Pin<Box<dyn Future<Output = Option<Part>> + Send + 'a>>
+sw_core::PlanFuture: pub use sw_compose::PlanFuture
+sw_core::Planner: pub use sw_compose::Planner
+sw_core::ReadinessStep: pub use sw_compose::ReadinessStep
+sw_core::Remote: enum Remote  #[derive(Clone, Debug, PartialEq)]
+sw_core::Remote: impl Remote :: fn authority(&self) -> sw_kernel::DaemonId
+sw_core::Remote::Answered: Answered { authority: sw_kernel::DaemonId, context: sw_kernel::ContextId, operation: Value }
+sw_core::Remote::Replicated: Replicated { authority: sw_kernel::DaemonId, epoch: sw_kernel::Epoch, read: Box<crate::OperationRead> }
+sw_core::RemoteFuture: type RemoteFuture<'a> = Pin<Box<dyn Future<Output = Option<Remote>> + Send + 'a>>
+sw_core::SchemaRead.capability: CapabilityName
+sw_core::SchemaRead.class: EffectClass
+sw_core::SchemaRead.input: Value
+sw_core::SchemaRead.output: Value
+sw_core::SchemaRead: struct SchemaRead {}  #[derive(Clone, Debug, PartialEq)]
+sw_core::StartRead: pub use sw_compose::StartRead
+sw_core::Started.daemon: Daemon
+sw_core::Started.recovery: Recovery
+sw_core::Started.thread: JoinHandle<Exit>
+sw_core::Started: struct Started {}  #[derive(Debug)]
+sw_core::StepTimes: impl StepTimes :: const WINDOW: usize = 4096
+sw_core::StepTimes: impl StepTimes :: fn record(&mut self, ms: f64)
+sw_core::StepTimes: impl StepTimes :: fn steps(&self) -> Steps
+sw_core::StepTimes: struct StepTimes {..}  #[derive(Clone, Debug, Default, PartialEq)]
+sw_core::Steps.count: u64
+sw_core::Steps.last_ms: f64
+sw_core::Steps.p95_ms: f64
+sw_core::Steps.p99_ms: f64
+sw_core::Steps: struct Steps {}  #[derive(Clone, Copy, Debug, Default, PartialEq)]
+sw_core::Target: enum Target  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_core::Target: impl Target :: fn owner(&self) -> Option<&str>
+sw_core::Target::Local: Local { name: String, instance: InstanceId, resource: Option<ResourceId> }
+sw_core::Target::Remote: Remote { name: String, owner: String }
+sw_core::driver: mod
+sw_core::driver::DriverConfig: pub use sw_core::DriverConfig
+sw_core::driver::Exit: pub use sw_core::Exit
+sw_core::driver::Open: pub use sw_core::Open
+sw_core::driver::Seams.activity_sinks: Vec<Arc<dyn sw_compose::ActivitySink>>
+sw_core::driver::Seams.bundles: Option<Arc<dyn sw_kernel::BundleSource>>
+sw_core::driver::Seams.catalogue: Option<Arc<dyn crate::Catalogue>>
+sw_core::driver::Seams.hints: Arc<sw_kernel::next::Hints>
+sw_core::driver::Seams.outputs: BTreeMap<InstanceId, Arc<dyn OutputReader>>
+sw_core::driver::Seams.planner: Option<Arc<dyn Planner>>
+sw_core::driver::Seams.views: Vec<sw_kernel::ViewDecl>
+sw_core::driver::Seams: struct Seams {}  #[derive(Clone, Debug, Default)]
+sw_core::driver::Started: pub use sw_core::Started
+sw_core::driver::open: fn open(composition: &Composition, open: Open<'_>) -> Result<Started, CoreError>
+sw_core::driver::restore: fn restore(composition: &Composition, open: Open<'_>) -> Result<Started, CoreError>
+sw_core::driver::start: fn start(kernel: Kernel, registry: Registry, info: DaemonInfo, clock: Arc<dyn Clock>, runtime: Handle, config: DriverConfig, seams: Seams) -> Result<(Daemon, JoinHandle<Exit>), CoreError>
+sw_core::reason: pub use sw_compose::reason
+sw_core::resolve: fn resolve(machines: &ViewPage, name: &str, instance: Option<&InstanceId>, host: &InstanceId, me: DaemonId) -> Result<Target, Refusal>

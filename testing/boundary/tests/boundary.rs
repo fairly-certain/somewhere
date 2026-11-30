@@ -1,0 +1,1502 @@
+//! The workspace dependency check (rust-workspace.md, "The rules the boundary check
+//! enforces"), over `cargo metadata`, the member manifests and `boundary.toml`.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests: the ast-grep rule no-real-time-in-tests holds them to the time rule"
+)]
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+
+/// `boundary.toml`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Boundary {
+    /// Rule 1: each member and the workspace crates it may depend on.
+    allowed: BTreeMap<String, BTreeSet<String>>,
+    runtime_free: RuntimeFree,
+    composition: Composition,
+    core: Core,
+    #[serde(default)]
+    lint_overrides: BTreeMap<String, LintOverride>,
+    #[serde(default)]
+    extra_lints: BTreeMap<String, ExtraLints>,
+    file_size: FileSize,
+    api_listing: ApiListing,
+}
+
+/// Rule 13: the crates whose public API tests/api.rs lists.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApiListing {
+    crates: BTreeSet<String>,
+}
+
+/// A crate whose root denies more lints than the workspace's in code that is not a test.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtraLints {
+    lints: BTreeSet<String>,
+    reason: String,
+}
+
+/// Rule 12: the per-file size limit for every member, and the files allowed past it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileSize {
+    max_file_lines: usize,
+    /// How far a listed file may fall below its limit before the limit must be lowered.
+    slack: usize,
+    /// Generated files, by path from the repository root, each with its reason.
+    #[serde(default)]
+    generated: BTreeMap<String, String>,
+    /// Files over the limit, by path from the repository root.
+    #[serde(default)]
+    exceptions: BTreeMap<String, FileLimit>,
+}
+
+/// Rule 6: the composition roots, and the crates allowed a provider or family as a normal
+/// dependency anyway, each with its reason.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Composition {
+    roots: BTreeSet<String>,
+    #[serde(default)]
+    exceptions: BTreeMap<String, String>,
+}
+
+/// Rules 3 and 10: what core may not reach, and its size limits.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Core {
+    #[serde(rename = "crate")]
+    name: String,
+    unreachable: BTreeSet<String>,
+    max_lines: usize,
+    max_file_lines: usize,
+    #[serde(default)]
+    exceptions: BTreeMap<String, FileLimit>,
+}
+
+/// A file allowed past the per-file limit.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileLimit {
+    limit: usize,
+    reason: String,
+}
+
+/// A provider or capability family crate, which only a composition root registers.
+fn registers(name: &str) -> bool {
+    name.starts_with("sw-provider-") || name.starts_with("sw-family-")
+}
+
+/// Rule 2.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeFree {
+    crates: BTreeSet<String>,
+    runtimes: BTreeSet<String>,
+}
+
+/// A member whose lint table is its own: the workspace's with these lints changed.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LintOverride {
+    /// `<tool>.<lint>` to its level, such as `rust.unsafe_code = "deny"`.
+    lints: BTreeMap<String, String>,
+    reason: String,
+}
+
+/// The parts of `cargo metadata --format-version 1` the rules read.
+#[derive(Debug, Deserialize)]
+struct Metadata {
+    packages: Vec<Package>,
+    workspace_members: Vec<String>,
+    resolve: Resolve,
+}
+
+#[derive(Debug, Deserialize)]
+struct Package {
+    name: String,
+    id: String,
+    manifest_path: PathBuf,
+    dependencies: Vec<Dependency>,
+    targets: Vec<Target>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Dependency {
+    name: String,
+    kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Target {
+    kind: Vec<String>,
+    src_path: PathBuf,
+}
+
+/// The target kinds whose source file is a crate root that clippy lints as non-test code.
+const ROOT_KINDS: [&str; 7] = [
+    "lib",
+    "rlib",
+    "dylib",
+    "cdylib",
+    "staticlib",
+    "proc-macro",
+    "bin",
+];
+
+/// The crate roots of `package`: the source files of its library and binary targets.
+fn crate_roots(package: &Package) -> BTreeSet<&Path> {
+    package
+        .targets
+        .iter()
+        .filter(|t| t.kind.iter().any(|k| ROOT_KINDS.contains(&k.as_str())))
+        .map(|t| t.src_path.as_path())
+        .collect()
+}
+
+#[derive(Debug, Deserialize)]
+struct Resolve {
+    nodes: Vec<Node>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Node {
+    id: String,
+    deps: Vec<NodeDep>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeDep {
+    pkg: String,
+    dep_kinds: Vec<DepKind>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DepKind {
+    kind: Option<String>,
+}
+
+/// Everything one run reads.
+#[derive(Debug)]
+struct Workspace {
+    root: PathBuf,
+    boundary: Boundary,
+    metadata: Metadata,
+}
+
+impl Workspace {
+    fn load() -> Result<Self> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = root.canonicalize().context("the repository root")?;
+        let text =
+            std::fs::read_to_string(root.join("boundary.toml")).context("reading boundary.toml")?;
+        let boundary: Boundary = toml::from_str(&text).context("parsing boundary.toml")?;
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let output = Command::new(cargo)
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--locked",
+                "--manifest-path",
+            ])
+            .arg(root.join("Cargo.toml"))
+            .output()
+            .context("running cargo metadata")?;
+        ensure!(
+            output.status.success(),
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let metadata = serde_json::from_slice(&output.stdout).context("parsing cargo metadata")?;
+        Ok(Self {
+            root,
+            boundary,
+            metadata,
+        })
+    }
+
+    fn members(&self) -> impl Iterator<Item = &Package> {
+        self.metadata
+            .packages
+            .iter()
+            .filter(|p| self.metadata.workspace_members.contains(&p.id))
+    }
+
+    fn member_names(&self) -> BTreeSet<String> {
+        self.members().map(|p| p.name.clone()).collect()
+    }
+
+    fn member(&self, name: &str) -> Result<&Package> {
+        self.members()
+            .find(|p| p.name == name)
+            .with_context(|| format!("{name} is not a workspace member"))
+    }
+
+    fn manifest(&self, package: &Package) -> Result<toml::Table> {
+        read_toml(&package.manifest_path)
+    }
+}
+
+fn read_toml(path: &Path) -> Result<toml::Table> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+/// Fails with every finding at once, so one run lists them all.
+fn report(rule: &str, findings: Vec<String>) -> Result<()> {
+    if findings.is_empty() {
+        return Ok(());
+    }
+    bail!("{rule}:\n  {}", findings.join("\n  "))
+}
+
+#[test]
+fn every_member_has_a_row_and_every_row_is_a_member() -> Result<()> {
+    let ws = Workspace::load()?;
+    let members = ws.member_names();
+    let rows: BTreeSet<String> = ws.boundary.allowed.keys().cloned().collect();
+    let mut findings = Vec::new();
+    for missing in members.difference(&rows) {
+        findings.push(format!("{missing} is a member with no row in [allowed]"));
+    }
+    for stale in rows.difference(&members) {
+        findings.push(format!(
+            "[allowed] has a row for {stale}, which is not a member"
+        ));
+    }
+    let named = ws
+        .boundary
+        .runtime_free
+        .crates
+        .iter()
+        .chain(ws.boundary.lint_overrides.keys())
+        .chain(ws.boundary.extra_lints.keys());
+    for name in named {
+        if !members.contains(name) {
+            findings.push(format!("boundary.toml names {name}, which is not a member"));
+        }
+    }
+    report("boundary.toml and the workspace disagree", findings)
+}
+
+/// Rule 1: each member's workspace dependencies, of every kind, are a subset of its row.
+#[test]
+fn workspace_edges_are_allowed() -> Result<()> {
+    let ws = Workspace::load()?;
+    let members = ws.member_names();
+    let mut findings = Vec::new();
+    for package in ws.members() {
+        let allowed = ws.boundary.allowed.get(&package.name);
+        for dependency in &package.dependencies {
+            if dependency.name == package.name || !members.contains(&dependency.name) {
+                continue;
+            }
+            if !allowed.is_some_and(|row| row.contains(&dependency.name)) {
+                findings.push(format!(
+                    "{} depends on {} ({}), which its row does not allow",
+                    package.name,
+                    dependency.name,
+                    dependency.kind.as_deref().unwrap_or("normal")
+                ));
+            }
+        }
+    }
+    report("rule 1, allowed edges only", findings)
+}
+
+/// Rule 2: no runtime-free crate reaches an async runtime through normal dependencies.
+#[test]
+fn runtime_free_crates_reach_no_async_runtime() -> Result<()> {
+    let ws = Workspace::load()?;
+    let names: BTreeMap<&str, &str> = ws
+        .metadata
+        .packages
+        .iter()
+        .map(|p| (p.id.as_str(), p.name.as_str()))
+        .collect();
+    let nodes: BTreeMap<&str, &Node> = ws
+        .metadata
+        .resolve
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n))
+        .collect();
+    let mut findings = Vec::new();
+    for name in &ws.boundary.runtime_free.crates {
+        let start = ws.member(name)?.id.as_str();
+        // Breadth first, remembering how each package was reached, so a finding names the path.
+        let mut via: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut queue = VecDeque::from([start]);
+        while let Some(id) = queue.pop_front() {
+            let node = nodes
+                .get(id)
+                .with_context(|| format!("{id} has no resolve node"))?;
+            for dep in &node.deps {
+                let normal = dep.dep_kinds.iter().any(|k| k.kind.is_none());
+                if !normal || dep.pkg == start || via.contains_key(dep.pkg.as_str()) {
+                    continue;
+                }
+                via.insert(&dep.pkg, id);
+                queue.push_back(&dep.pkg);
+            }
+        }
+        for &id in via.keys() {
+            let reached = names.get(id).copied().unwrap_or(id);
+            if ws.boundary.runtime_free.runtimes.contains(reached) {
+                let mut path = vec![reached];
+                let mut at = id;
+                while let Some(&parent) = via.get(at) {
+                    path.push(names.get(parent).copied().unwrap_or(parent));
+                    at = parent;
+                }
+                path.reverse();
+                findings.push(format!("{name} reaches {reached}: {}", path.join(" -> ")));
+            }
+        }
+    }
+    report(
+        "rule 2, no runtime in the shared and kernel crates",
+        findings,
+    )
+}
+
+/// Rule 4: a provider crate has no edge, of any kind, to core, a family, transport, the
+/// extension host or another provider. The SDK every out-of-tree kind names is held to the
+/// same rule (K3), so a kind sees nothing of the application through it.
+#[test]
+fn providers_never_see_the_application() -> Result<()> {
+    let ws = Workspace::load()?;
+    let members = ws.member_names();
+    let mut findings = Vec::new();
+    for package in ws
+        .members()
+        .filter(|p| p.name.starts_with("sw-provider-") || p.name == "sw-sdk")
+    {
+        for dependency in &package.dependencies {
+            let name = dependency.name.as_str();
+            if name == package.name || !members.contains(name) {
+                continue;
+            }
+            let forbidden = name == "sw-core"
+                || name == "sw-transport"
+                || name == "sw-extensions"
+                || name.starts_with("sw-family-")
+                || name.starts_with("sw-provider-");
+            if forbidden {
+                findings.push(format!("{} depends on {name}", package.name));
+            }
+        }
+    }
+    report("rule 4, providers never see the application", findings)
+}
+
+/// Rule 5: a family crate has no edge, of any kind, to another family, a provider or
+/// transport. A family reaches an instance only through forge-compute's traits, and its
+/// tests bring their own instance rather than a provider crate's.
+#[test]
+fn families_never_see_each_other() -> Result<()> {
+    let ws = Workspace::load()?;
+    let members = ws.member_names();
+    let families: Vec<&Package> = ws
+        .members()
+        .filter(|p| p.name.starts_with("sw-family-"))
+        .collect();
+    ensure!(
+        !families.is_empty(),
+        "no forge-family-* crate is a member, so rule 5 checks nothing"
+    );
+    let mut findings = Vec::new();
+    for package in families {
+        for dependency in &package.dependencies {
+            let name = dependency.name.as_str();
+            if name == package.name || !members.contains(name) {
+                continue;
+            }
+            let forbidden = name == "sw-transport"
+                || name.starts_with("sw-family-")
+                || name.starts_with("sw-provider-");
+            if forbidden {
+                findings.push(format!("{} depends on {name}", package.name));
+            }
+        }
+    }
+    report("rule 5, families never see each other", findings)
+}
+
+/// Rule 5b (cli.md, "Crates and the boundary"): a client crate holds no Forge logic and has
+/// no edge to the kernel, core, a family, a provider, extensions, federation or transport.
+#[test]
+fn clients_hold_no_forge_logic() -> Result<()> {
+    let ws = Workspace::load()?;
+    let members = ws.member_names();
+    let clients: Vec<&Package> = ws
+        .members()
+        .filter(|p| p.name.starts_with("sw-client-"))
+        .collect();
+    ensure!(
+        !clients.is_empty(),
+        "no client crate is a member, so the client boundary rule checks nothing"
+    );
+    let mut findings = Vec::new();
+    for package in clients {
+        for dependency in &package.dependencies {
+            let name = dependency.name.as_str();
+            if name == package.name || !members.contains(name) {
+                continue;
+            }
+            let forbidden = matches!(
+                name,
+                "sw-kernel"
+                    | "sw-kernel-types"
+                    | "sw-core"
+                    | "sw-compose"
+                    | "sw-policy"
+                    | "sw-extensions"
+                    | "sw-federation"
+                    | "sw-transport"
+            ) || name.starts_with("sw-family-")
+                || name.starts_with("sw-provider-");
+            if forbidden {
+                findings.push(format!("{} depends on {name}", package.name));
+            }
+        }
+    }
+    report("client boundary, clients hold no Forge logic", findings)
+}
+
+/// Rule 6: a provider or family is a normal dependency of a composition root only, or of a
+/// crate boundary.toml names with its reason.
+#[test]
+fn only_composition_roots_register() -> Result<()> {
+    let ws = Workspace::load()?;
+    let members = ws.member_names();
+    let composition = &ws.boundary.composition;
+    let mut findings = Vec::new();
+    for (name, reason) in &composition.exceptions {
+        if !members.contains(name) {
+            findings.push(format!("the exception names {name}, which is not a member"));
+        }
+        if reason.trim().is_empty() {
+            findings.push(format!("the exception for {name} has no reason"));
+        }
+    }
+    for package in ws.members() {
+        if composition.roots.contains(&package.name)
+            || composition.exceptions.contains_key(&package.name)
+        {
+            continue;
+        }
+        for dependency in &package.dependencies {
+            let normal = dependency.kind.is_none();
+            if normal && members.contains(&dependency.name) && registers(&dependency.name) {
+                findings.push(format!(
+                    "{} takes {} as a normal dependency, and only a composition root may",
+                    package.name, dependency.name
+                ));
+            }
+        }
+    }
+    report("rule 6, only composition roots register", findings)
+}
+
+/// The packages `start` reaches through normal dependencies, each with the path to it.
+fn reached<'a>(ws: &'a Workspace, start: &'a str) -> Result<BTreeMap<&'a str, Vec<&'a str>>> {
+    let names: BTreeMap<&str, &str> = ws
+        .metadata
+        .packages
+        .iter()
+        .map(|p| (p.id.as_str(), p.name.as_str()))
+        .collect();
+    let nodes: BTreeMap<&str, &Node> = ws
+        .metadata
+        .resolve
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n))
+        .collect();
+    let mut via: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut queue = VecDeque::from([start]);
+    while let Some(id) = queue.pop_front() {
+        let node = nodes
+            .get(id)
+            .with_context(|| format!("{id} has no resolve node"))?;
+        for dep in &node.deps {
+            let normal = dep.dep_kinds.iter().any(|k| k.kind.is_none());
+            if !normal || dep.pkg == start || via.contains_key(dep.pkg.as_str()) {
+                continue;
+            }
+            via.insert(&dep.pkg, id);
+            queue.push_back(&dep.pkg);
+        }
+    }
+    let mut paths = BTreeMap::new();
+    for &id in via.keys() {
+        let mut path = vec![names.get(id).copied().unwrap_or(id)];
+        let mut at = id;
+        while let Some(&parent) = via.get(at) {
+            path.push(names.get(parent).copied().unwrap_or(parent));
+            at = parent;
+        }
+        path.reverse();
+        paths.insert(names.get(id).copied().unwrap_or(id), path);
+    }
+    Ok(paths)
+}
+
+/// Rule 3: core reaches none of the crates boundary.toml names through normal dependencies,
+/// and takes no provider or family as a normal dependency.
+#[test]
+fn core_stays_small_and_plain() -> Result<()> {
+    let ws = Workspace::load()?;
+    let core = &ws.boundary.core;
+    let package = ws.member(&core.name)?;
+    let mut findings = Vec::new();
+    for (name, path) in reached(&ws, &package.id)? {
+        if core.unreachable.contains(name) {
+            findings.push(format!(
+                "{} reaches {name}: {}",
+                core.name,
+                path.join(" -> ")
+            ));
+        }
+    }
+    for dependency in &package.dependencies {
+        if dependency.kind.is_none() && registers(&dependency.name) {
+            findings.push(format!(
+                "{} takes {} as a normal dependency",
+                core.name, dependency.name
+            ));
+        }
+    }
+    report("rule 3, core stays small and plain", findings)
+}
+
+/// The lines of `text` that count toward a size limit: not blank, not a comment, and not in
+/// a test module, one under `#[cfg(test)]` or `#[cfg(all(test, ...))]`. Code after a test
+/// module counts, so moving the tests to the top hides nothing. A `#[cfg(test)]` on any
+/// other item, such as a lock only the tests take, counts too.
+fn counted_lines(text: &str) -> usize {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut count = 0;
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        let test_only = line == "#[cfg(test)]" || line.starts_with("#[cfg(all(test,");
+        if test_only && let Some(end) = module_end(&lines, i + 1) {
+            i = end + 1;
+            continue;
+        }
+        if !line.is_empty() && !line.starts_with("//") {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+/// When the item that starts at `from`, past blank lines, comments and other attributes, is
+/// a module: the index of its last line. That is its `mod name;` line, or the `}` at the
+/// `mod` line's own indentation, as rustfmt writes it, that closes a module written in
+/// place. `None` for any other item, or a module whose end is not found, which then counts.
+fn module_end(lines: &[&str], from: usize) -> Option<usize> {
+    let at = (from..lines.len()).find(|&k| {
+        let l = lines[k].trim();
+        !(l.is_empty() || l.starts_with("//") || l.starts_with("#["))
+    })?;
+    let line = lines[at];
+    let trimmed = line.trim();
+    let item = ["pub(crate) ", "pub(super) ", "pub "]
+        .iter()
+        .find_map(|p| trimmed.strip_prefix(p))
+        .unwrap_or(trimmed);
+    if !item.starts_with("mod ") {
+        return None;
+    }
+    if item.ends_with(';') {
+        return Some(at);
+    }
+    if !item.ends_with('{') {
+        return None;
+    }
+    let indent = &line[..line.len() - line.trim_start().len()];
+    (at + 1..lines.len()).find(|&k| {
+        // The closing brace, alone or with a comment after it.
+        lines[k]
+            .strip_prefix(indent)
+            .and_then(|rest| rest.strip_prefix('}'))
+            .is_some_and(|rest| {
+                let rest = rest.trim();
+                rest.is_empty() || rest.starts_with("//")
+            })
+    })
+}
+
+/// Rule 10: core holds at most `max_lines` counted lines, and no file over
+/// `max_file_lines` unless boundary.toml names it with its limit and reason.
+#[test]
+fn core_keeps_its_size_limit() -> Result<()> {
+    let ws = Workspace::load()?;
+    let core = &ws.boundary.core;
+    let package = ws.member(&core.name)?;
+    let src = package
+        .manifest_path
+        .parent()
+        .context("core's manifest has no folder")?
+        .join("src");
+    let mut files = Vec::new();
+    let mut folders = vec![src.clone()];
+    while let Some(folder) = folders.pop() {
+        for entry in
+            std::fs::read_dir(&folder).with_context(|| format!("reading {}", folder.display()))?
+        {
+            let path = entry?.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    let mut findings = Vec::new();
+    let mut total = 0;
+    for path in &files {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let lines = counted_lines(&text);
+        total += lines;
+        let relative = path
+            .strip_prefix(&src)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned();
+        let limit = match core.exceptions.get(&relative) {
+            Some(exception) if exception.reason.trim().is_empty() => {
+                findings.push(format!("the exception for {relative} has no reason"));
+                exception.limit
+            }
+            Some(exception) => exception.limit,
+            None => core.max_file_lines,
+        };
+        if lines > limit {
+            findings.push(format!(
+                "{relative} has {lines} counted lines, over {limit}"
+            ));
+        }
+    }
+    if total > core.max_lines {
+        findings.push(format!(
+            "{} has {total} counted lines, over {}",
+            core.name, core.max_lines
+        ));
+    }
+    eprintln!(
+        "{}: {total} counted lines in {} files",
+        core.name,
+        files.len()
+    );
+    report("rule 10, a size limit for core", findings)
+}
+
+#[test]
+fn a_test_module_and_comments_do_not_count() {
+    let text =
+        "//! doc\nuse a;\n\n// note\nfn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() {}\n}\n";
+    assert_eq!(counted_lines(text), 2);
+    // A test-only item that is not a module ends nothing; the module after it does.
+    let text = "use a;\n#[cfg(test)]\nstatic LOCK: () = ();\nfn f() {}\n#[cfg(test)]\n#[allow(x)]\npub(crate) mod tests {\n    fn g() {}\n}\n";
+    assert_eq!(counted_lines(text), 4);
+    // A test module in its own file is not counted here, and what follows it is.
+    assert_eq!(
+        counted_lines("fn f() {}\n#[cfg(test)]\nmod tests;\nfn h() {}\n"),
+        2
+    );
+    // A test module first hides none of the code after it.
+    let text = "#[cfg(test)]\nmod tests {\n    fn g() {\n    }\n}\nfn f() {}\nfn h() {}\n";
+    assert_eq!(counted_lines(text), 2);
+    // A closing brace with a comment after it still ends the module, so the production code
+    // after it counts and a later brace at the same indent does not swallow it.
+    let text = "#[cfg(test)]\nmod tests {\n    fn g() {}\n} // end tests\nfn f() {\n}\nfn h() {}\n";
+    assert_eq!(counted_lines(text), 3);
+    // A module for the tests under a feature is a test module too.
+    let text =
+        "fn f() {}\n#[cfg(all(test, feature = \"harness\"))]\nmod gates {\n    fn g() {}\n}\n";
+    assert_eq!(counted_lines(text), 1);
+}
+
+/// Rule 12: no Rust file under a member's `src/` holds more than `max_file_lines` counted
+/// lines, unless boundary.toml lists it, with its limit and reason, or as generated. A listed
+/// limit only falls: a listed file fails when it grows past its limit, when it falls more
+/// than `slack` lines below it, and when it no longer exists.
+#[test]
+fn every_file_keeps_its_size_limit() -> Result<()> {
+    let ws = Workspace::load()?;
+    let rule = &ws.boundary.file_size;
+    let mut findings = Vec::new();
+    let mut seen = BTreeSet::new();
+    for package in ws.members() {
+        let src = package
+            .manifest_path
+            .parent()
+            .context("a member's manifest has no folder")?
+            .join("src");
+        if !src.is_dir() {
+            continue;
+        }
+        for path in rust_files(&src)? {
+            let relative = path
+                .strip_prefix(&ws.root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            seen.insert(relative.clone());
+            if let Some(reason) = rule.generated.get(&relative) {
+                if reason.trim().is_empty() {
+                    findings.push(format!("the generated file {relative} has no reason"));
+                }
+                continue;
+            }
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            let lines = counted_lines(&text);
+            let Some(exception) = rule.exceptions.get(&relative) else {
+                if lines > rule.max_file_lines {
+                    findings.push(format!(
+                        "{relative} has {lines} counted lines, over {}",
+                        rule.max_file_lines
+                    ));
+                }
+                continue;
+            };
+            let limit = exception.limit;
+            if exception.reason.trim().is_empty() {
+                findings.push(format!("the exception for {relative} has no reason"));
+            }
+            if limit <= rule.max_file_lines {
+                findings.push(format!(
+                    "{relative}'s limit of {limit} is not over {}: remove its exception",
+                    rule.max_file_lines
+                ));
+            }
+            if lines > limit {
+                findings.push(format!(
+                    "{relative} has {lines} counted lines, over its limit of {limit}"
+                ));
+            } else if lines + rule.slack < limit {
+                findings.push(format!(
+                    "{relative} has {lines} counted lines, more than {} below its limit of {limit}: lower the limit to {lines}",
+                    rule.slack
+                ));
+            }
+        }
+    }
+    for listed in rule.exceptions.keys().chain(rule.generated.keys()) {
+        if !seen.contains(listed) {
+            findings.push(format!(
+                "boundary.toml lists {listed}, which is not a Rust file under a member's src/"
+            ));
+        }
+    }
+    eprintln!(
+        "{} files, {} over {} lines and listed",
+        seen.len(),
+        rule.exceptions.len(),
+        rule.max_file_lines
+    );
+    report("rule 12, a size limit for every file", findings)
+}
+
+/// Rust source with its comment lines dropped and every whitespace character removed, so an
+/// attribute reads the same however rustfmt wraps it.
+fn squeezed(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(str::chars)
+        .filter(|c| !c.is_whitespace())
+        .collect()
+}
+
+/// The lists inside each crate attribute of `text` that opens with `open`, squeezed.
+fn inner_attribute_lists(text: &str, open: &str) -> Vec<String> {
+    let text = squeezed(text);
+    text.match_indices(open)
+        .filter_map(|(at, _)| {
+            let rest = text.get(at + open.len()..)?;
+            let end = rest.find("))]")?;
+            rest.get(..end).map(str::to_owned)
+        })
+        .collect()
+}
+
+/// The lints each `#![cfg_attr(not(test), deny(...))]` in `text` names.
+fn denied_outside_tests(text: &str) -> Vec<BTreeSet<String>> {
+    inner_attribute_lists(text, "#![cfg_attr(not(test),deny(")
+        .iter()
+        .map(|list| {
+            list.split(',')
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .collect()
+}
+
+/// Whether `text` carries `#![cfg_attr(test, allow(clippy::disallowed_methods, reason = ...))]`.
+fn allows_the_bans_in_tests(text: &str) -> bool {
+    inner_attribute_lists(text, "#![cfg_attr(test,allow(")
+        .iter()
+        .any(|list| {
+            list.split(',').any(|l| l == "clippy::disallowed_methods") && list.contains("reason=\"")
+        })
+}
+
+#[test]
+fn a_crate_attribute_reads_however_it_is_wrapped() {
+    let text = "//! doc\n// #![cfg_attr(not(test), deny(clippy::todo))]\n#![cfg_attr(\n    not(test),\n    deny(\n        clippy::expect_used,\n        clippy::indexing_slicing,\n    )\n)]\n";
+    assert_eq!(
+        denied_outside_tests(text),
+        [["clippy::expect_used", "clippy::indexing_slicing"]
+            .map(str::to_owned)
+            .into()]
+    );
+    assert!(allows_the_bans_in_tests(
+        "#![cfg_attr(test, allow(clippy::disallowed_methods, reason = \"the bans hold non-test code\"))]"
+    ));
+    assert!(!allows_the_bans_in_tests(
+        "#![cfg_attr(test, allow(clippy::disallowed_methods))]"
+    ));
+    assert!(!allows_the_bans_in_tests(
+        "#![cfg_attr(test, allow(clippy::disallowed_types, reason = \"x\"))]"
+    ));
+}
+
+/// Extra lints: a crate boundary.toml's `[extra_lints]` lists denies exactly those lints at
+/// each crate root with `#![cfg_attr(not(test), deny(...))]`, and no other root carries such
+/// an attribute.
+#[test]
+fn extra_lints_are_listed_and_denied_at_the_root() -> Result<()> {
+    let ws = Workspace::load()?;
+    let mut findings = Vec::new();
+    for (name, extra) in &ws.boundary.extra_lints {
+        if extra.reason.trim().is_empty() {
+            findings.push(format!("[extra_lints.{name}] has no reason"));
+        }
+        if extra.lints.is_empty() {
+            findings.push(format!("[extra_lints.{name}] lists no lint"));
+        }
+    }
+    for package in ws.members() {
+        let listed = ws.boundary.extra_lints.get(&package.name);
+        for root in crate_roots(package) {
+            let text = std::fs::read_to_string(root)
+                .with_context(|| format!("reading {}", root.display()))?;
+            let shown = root.strip_prefix(&ws.root).unwrap_or(root).display();
+            let name = &package.name;
+            match (listed, denied_outside_tests(&text).as_slice()) {
+                (None, []) => {}
+                (None, _) => findings.push(format!(
+                    "{shown} denies lints outside tests, and [extra_lints] does not list {name}"
+                )),
+                (Some(_), []) => findings.push(format!(
+                    "{shown} lacks the #![cfg_attr(not(test), deny(...))] that [extra_lints.{name}] lists"
+                )),
+                (Some(extra), [one]) if *one == extra.lints => {}
+                (Some(extra), [one]) => findings.push(format!(
+                    "{shown} denies {one:?} outside tests, and [extra_lints.{name}] lists {:?}",
+                    extra.lints
+                )),
+                (Some(_), _) => findings.push(format!(
+                    "{shown} has more than one #![cfg_attr(not(test), deny(...))]"
+                )),
+            }
+        }
+    }
+    report("extra lints", findings)
+}
+
+/// Clippy reads the first `clippy.toml` it finds from a crate's folder upward, and a file
+/// below the root replaces the root's rather than merging with it. So no folder from a
+/// member up to the root, the root excepted, holds one.
+#[test]
+fn only_the_root_configures_clippy() -> Result<()> {
+    let ws = Workspace::load()?;
+    let mut findings = BTreeSet::new();
+    for package in ws.members() {
+        let mut dir = package.manifest_path.parent();
+        while let Some(at) = dir {
+            if at == ws.root || !at.starts_with(&ws.root) {
+                break;
+            }
+            for name in ["clippy.toml", ".clippy.toml"] {
+                let path = at.join(name);
+                if path.exists() {
+                    findings.insert(format!(
+                        "{} replaces the root's clippy.toml for {}",
+                        path.strip_prefix(&ws.root).unwrap_or(&path).display(),
+                        package.name
+                    ));
+                }
+            }
+            dir = at.parent();
+        }
+    }
+    report(
+        "one clippy configuration, at the root",
+        findings.into_iter().collect(),
+    )
+}
+
+/// Every lib and bin crate root carries
+/// `#![cfg_attr(test, allow(clippy::disallowed_methods, reason = "..."))]`: clippy holds
+/// non-test code to the bans in the root clippy.toml, and an ast-grep rule holds test code
+/// (development-loop-plan.md, "Phase 2"). Skipped, with a note, while no root carries the
+/// line, and enforced from the commit that adds the first.
+#[test]
+fn every_crate_root_allows_the_bans_in_tests() -> Result<()> {
+    let ws = Workspace::load()?;
+    let mut carrying = 0;
+    let mut findings = Vec::new();
+    for package in ws.members() {
+        for root in crate_roots(package) {
+            let text = std::fs::read_to_string(root)
+                .with_context(|| format!("reading {}", root.display()))?;
+            if allows_the_bans_in_tests(&text) {
+                carrying += 1;
+            } else {
+                findings.push(format!(
+                    "{} lacks #![cfg_attr(test, allow(clippy::disallowed_methods, reason = \"...\"))]",
+                    root.strip_prefix(&ws.root).unwrap_or(root).display()
+                ));
+            }
+        }
+    }
+    if carrying == 0 {
+        eprintln!(
+            "note: no crate root allows clippy::disallowed_methods in its tests yet, so this rule is skipped until one does"
+        );
+        return Ok(());
+    }
+    report(
+        "the bans are allowed in tests at every crate root",
+        findings,
+    )
+}
+
+/// The packages, each with its enabled features, in a composition root's normal graph with
+/// its default features, as `cargo tree` resolves it for that package alone.
+fn root_graph(ws: &Workspace, root: &str, features: &[&str]) -> Result<Vec<(String, Vec<String>)>> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut command = Command::new(cargo);
+    command
+        .args([
+            "tree", "-p", root, "-e", "normal", "--prefix", "none", "--format", "{p}|{f}",
+            "--locked",
+        ])
+        .arg("--manifest-path")
+        .arg(ws.root.join("Cargo.toml"));
+    if !features.is_empty() {
+        command.args(["--features", &features.join(",")]);
+    }
+    let output = command.output().context("running cargo tree")?;
+    ensure!(
+        output.status.success(),
+        "cargo tree failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (package, features) = line.split_once('|')?;
+            let name = package.split_whitespace().next()?.to_owned();
+            let features = features
+                .trim_end_matches(" (*)")
+                .split(',')
+                .filter(|f| !f.is_empty())
+                .map(str::to_owned)
+                .collect();
+            Some((name, features))
+        })
+        .collect())
+}
+
+/// Rule 7: nothing in forged's normal graph with its default features enables the `faults`
+/// feature of forge-kernel, forge-provider-fake or forge-store; its `harness` feature may.
+/// The power-loss VFS, which is test-only, is in neither graph, and neither graph enables
+/// forge-extensions' `planted` bugs (K2 phase 1), nor those of forge-family-access and
+/// forge-broker (D2), nor forge-family-pools' (D3).
+#[test]
+fn fault_injection_never_ships() -> Result<()> {
+    let ws = Workspace::load()?;
+    let mut findings = Vec::new();
+    for root in &ws.boundary.composition.roots {
+        if !ws.member_names().contains(root) {
+            continue;
+        }
+        for (package, features) in root_graph(&ws, root, &[])? {
+            if matches!(
+                package.as_str(),
+                "sw-kernel" | "sw-kernel-types" | "sw-provider-fake" | "sw-store"
+            ) && features.iter().any(|f| f == "faults")
+            {
+                findings.push(format!("{root}'s default graph enables {package}'s faults"));
+            }
+            if package == "sw-power-loss" {
+                findings.push(format!("{root}'s default graph links the power-loss VFS"));
+            }
+            if matches!(
+                package.as_str(),
+                "sw-extensions" | "sw-family-access" | "sw-family-pools" | "sw-broker"
+            ) && features.iter().any(|f| f == "planted")
+            {
+                findings.push(format!(
+                    "{root}'s default graph enables {package}'s planted bugs"
+                ));
+            }
+        }
+    }
+    let harness = root_graph(&ws, "swd", &["harness"])?;
+    for (package, features) in &harness {
+        if package == "sw-power-loss"
+            || (package == "sw-store" && features.iter().any(|f| f == "faults"))
+        {
+            findings.push(format!(
+                "forged's harness graph reaches {package}'s power-loss test code"
+            ));
+        }
+        if matches!(
+            package.as_str(),
+            "sw-extensions" | "sw-family-access" | "sw-family-pools" | "sw-broker"
+        ) && features.iter().any(|f| f == "planted")
+        {
+            findings.push(format!(
+                "forged's harness graph enables {package}'s planted bugs"
+            ));
+        }
+    }
+    ensure!(
+        harness
+            .iter()
+            .any(|(p, f)| p == "sw-provider-fake" && f.iter().any(|f| f == "faults")),
+        "forged's harness feature should reach the fake kind's faults, or this check proves nothing"
+    );
+    report("rule 7, fault injection never ships", findings)
+}
+
+/// Rule 11's words: the 25 items whose meaning is a managed product, as provider-kinds.md lists
+/// and counts them ("managed product terms in the shared contract"), with `GuestDir`, whose
+/// `GuestDir::Repository` the design counts by hand. The stages, the lifecycle kinds, the
+/// lifecycle request's members, a deletion's `credentials_removed`, the stack's repository
+/// path and the busy probe.
+const MANAGED_PRODUCT_TERMS: &[&str] = &[
+    "Database",
+    "Credentials",
+    "Companion",
+    "Repositories",
+    "Build",
+    "Stack",
+    "Services",
+    "Base",
+    "Provision",
+    "Refresh",
+    "branch",
+    "seed",
+    "resource_profile",
+    "offline",
+    "no_credentials",
+    "no_agent_credentials",
+    "refresh_db",
+    "resume",
+    "repair",
+    "credentials_removed",
+    "RepositoryPath",
+    "BUSY_PROBE",
+    "busy_probe",
+    "Activity",
+    "GuestDir",
+    "company",
+];
+
+/// The whole words of `text` that are managed product terms, as `rg -w` finds them: a term between
+/// characters that are not letters, digits or underscores.
+fn managed_product_terms(text: &str) -> BTreeSet<&str> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|word| MANAGED_PRODUCT_TERMS.contains(word))
+        .collect()
+}
+
+/// Every Rust file under `dir`.
+fn rust_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let path = entry?.path();
+        if path.is_dir() {
+            files.extend(rust_files(&path)?);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Rule 11: `forge-compute`, the contract every provider kind is held to, names nothing of
+/// a managed product (provider-kinds.md, K1 phase 5). Managed guest stages, its lifecycle request,
+/// its guest paths and its busy probe are the machines family's, so a kind passes the
+/// conformance suite with no managed product knowledge. Comments and tests count too, as the design's
+/// command counts them, so a word returns only by a reviewed change to this list.
+#[test]
+fn the_shared_contract_names_nothing_of_managed_products() -> Result<()> {
+    let ws = Workspace::load()?;
+    let src = ws.root.join("core/compute/src");
+    let mut findings = Vec::new();
+    let files = rust_files(&src)?;
+    ensure!(
+        !files.is_empty(),
+        "{} holds no Rust, or this check proves nothing",
+        src.display()
+    );
+    for path in files {
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        for (n, line) in text.lines().enumerate() {
+            for term in managed_product_terms(line) {
+                findings.push(format!(
+                    "{}:{} names {term}",
+                    path.strip_prefix(&ws.root).unwrap_or(&path).display(),
+                    n + 1
+                ));
+            }
+        }
+    }
+    report(
+        "rule 11, the shared contract names nothing of a managed product",
+        findings,
+    )
+}
+
+/// The check finds a term as a whole word wherever it stands, and a word that only holds
+/// one is not a term.
+#[test]
+fn a_managed_product_term_is_found_as_a_whole_word() {
+    assert_eq!(
+        managed_product_terms("Stage::Build, request.branch; // a seed"),
+        ["Build", "branch", "seed"].into()
+    );
+    assert!(
+        managed_product_terms("pub type Builder = Seeded; branches baseline Stacked").is_empty()
+    );
+}
+
+/// Rule 8: no library crate lists anyhow as a normal dependency.
+#[test]
+fn anyhow_stays_out_of_libraries() -> Result<()> {
+    let ws = Workspace::load()?;
+    let library = ["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"];
+    let mut findings = Vec::new();
+    for package in ws.members() {
+        let is_library = package
+            .targets
+            .iter()
+            .any(|t| t.kind.iter().any(|k| library.contains(&k.as_str())));
+        let uses_anyhow = package
+            .dependencies
+            .iter()
+            .any(|d| d.name == "anyhow" && d.kind.is_none());
+        if is_library && uses_anyhow {
+            findings.push(format!(
+                "{} is a library with anyhow as a normal dependency",
+                package.name
+            ));
+        }
+    }
+    report("rule 8, anyhow stays out of libraries", findings)
+}
+
+/// Rule 9, members: every external dependency is `workspace = true`; a workspace crate is a
+/// path dependency.
+#[test]
+fn every_external_dependency_comes_from_the_workspace() -> Result<()> {
+    let ws = Workspace::load()?;
+    let members = ws.member_names();
+    let mut findings = Vec::new();
+    for package in ws.members() {
+        let manifest = ws.manifest(package)?;
+        let mut tables: Vec<(String, &toml::Table)> = Vec::new();
+        for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            if let Some(table) = manifest.get(section).and_then(toml::Value::as_table) {
+                tables.push((section.to_string(), table));
+            }
+        }
+        if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+            for (platform, target) in targets {
+                for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                    if let Some(table) = target.get(section).and_then(toml::Value::as_table) {
+                        tables.push((format!("target.{platform}.{section}"), table));
+                    }
+                }
+            }
+        }
+        for (section, table) in tables {
+            for (name, spec) in table {
+                let inherited = spec
+                    .get("workspace")
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(false);
+                let local = spec.get("path").is_some() && members.contains(name);
+                if !inherited && !local {
+                    findings.push(format!(
+                        "{} [{section}] {name} is not `workspace = true`",
+                        package.name
+                    ));
+                }
+            }
+        }
+    }
+    report("rule 9, one version list", findings)
+}
+
+/// Rule 9, the root: every `[workspace.dependencies]` line is an exact pin with its reason
+/// in a comment on the same line.
+#[test]
+fn every_workspace_dependency_is_pinned_with_a_reason() -> Result<()> {
+    let ws = Workspace::load()?;
+    let path = ws.root.join("Cargo.toml");
+    let text = std::fs::read_to_string(&path).context("reading the root manifest")?;
+    let manifest: toml::Table = toml::from_str(&text).context("parsing the root manifest")?;
+    let dependencies = manifest
+        .get("workspace")
+        .and_then(|w| w.get("dependencies"))
+        .and_then(toml::Value::as_table)
+        .context("the root manifest has no [workspace.dependencies]")?;
+    let mut findings = Vec::new();
+    for (name, spec) in dependencies {
+        let version = match spec {
+            toml::Value::String(version) => Some(version.as_str()),
+            other => other.get("version").and_then(toml::Value::as_str),
+        };
+        if !version.is_some_and(|v| v.starts_with('=')) {
+            findings.push(format!("{name} is not pinned with an exact `=` version"));
+        }
+    }
+    let mut in_section = false;
+    let mut listed = BTreeSet::new();
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_section = line == "[workspace.dependencies]";
+            continue;
+        }
+        if !in_section || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, _)) = line.split_once('=') else {
+            findings.push(format!(
+                "unexpected line in [workspace.dependencies]: {line}"
+            ));
+            continue;
+        };
+        let name = name.trim().to_string();
+        let reason = line.rsplit_once(" # ").map(|(_, reason)| reason.trim());
+        if reason.is_none_or(str::is_empty) {
+            findings.push(format!("{name} has no reason in a comment on its line"));
+        }
+        listed.insert(name);
+    }
+    for name in dependencies.keys() {
+        if !listed.contains(name) {
+            findings.push(format!(
+                "{name} must be written on one line with its reason"
+            ));
+        }
+    }
+    report("rule 9, one version list", findings)
+}
+
+/// Lints: every member inherits the workspace's lints, or carries the workspace's table with
+/// only the overrides boundary.toml records.
+#[test]
+fn every_member_takes_the_workspace_lints() -> Result<()> {
+    let ws = Workspace::load()?;
+    let root = read_toml(&ws.root.join("Cargo.toml"))?;
+    let workspace_lints = root
+        .get("workspace")
+        .and_then(|w| w.get("lints"))
+        .and_then(toml::Value::as_table)
+        .context("the root manifest has no [workspace.lints]")?;
+    let mut findings = Vec::new();
+    for package in ws.members() {
+        let manifest = ws.manifest(package)?;
+        let lints = manifest.get("lints").and_then(toml::Value::as_table);
+        let inherits = lints
+            .and_then(|l| l.get("workspace"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+        match (ws.boundary.lint_overrides.get(&package.name), lints) {
+            (None, _) if inherits => {}
+            (None, _) => findings.push(format!("{} must set lints.workspace = true", package.name)),
+            (Some(o), _) if o.reason.trim().is_empty() => {
+                findings.push(format!("{}'s lint override has no reason", package.name));
+            }
+            (Some(_), None) => findings.push(format!("{} has no [lints] table", package.name)),
+            (Some(o), Some(own)) => {
+                let mut expected = workspace_lints.clone();
+                for (key, level) in &o.lints {
+                    let Some((tool, lint)) = key.split_once('.') else {
+                        findings.push(format!("override {key} must be <tool>.<lint>"));
+                        continue;
+                    };
+                    let table = expected
+                        .entry(tool)
+                        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+                    if let Some(table) = table.as_table_mut() {
+                        table.insert(lint.to_string(), toml::Value::String(level.clone()));
+                    }
+                }
+                if *own != expected {
+                    findings.push(format!(
+                        "{}'s [lints] must equal the workspace's but for {:?}",
+                        package.name,
+                        o.lints.keys().collect::<Vec<_>>()
+                    ));
+                }
+            }
+        }
+    }
+    report("workspace lints", findings)
+}
+
+/// Rule 13: every crate whose public API is listed is a member with a library, and has its
+/// listing; tests/api.rs compares each listing with the sources.
+#[test]
+fn every_listed_surface_crate_has_its_listing() -> Result<()> {
+    let ws = Workspace::load()?;
+    let mut findings = Vec::new();
+    for name in &ws.boundary.api_listing.crates {
+        let Ok(package) = ws.member(name) else {
+            findings.push(format!(
+                "{name} is listed under [api_listing] but is not a member"
+            ));
+            continue;
+        };
+        if !package
+            .targets
+            .iter()
+            .any(|t| t.kind.iter().any(|k| k == "lib"))
+        {
+            findings.push(format!(
+                "{name} has no library, so it has no public API to list"
+            ));
+        }
+        let listing = ws
+            .root
+            .join("testing/boundary/api")
+            .join(format!("{name}.txt"));
+        if !listing.is_file() {
+            findings.push(format!(
+                "{name} has no {}: run SOMEWHERE_API_BLESS=1 cargo test -p sw-boundary --test api",
+                listing.display()
+            ));
+        }
+    }
+    report("rule 13, the public API listings", findings)
+}
+
+const PLANNER_FORBIDDEN_KINDS: &[&str] = &[
+    "routed",
+    "ssh-forward",
+    "ssh_forward",
+    "tailscale",
+    "wireguard",
+    "firecracker",
+    "apple",
+    "docker",
+    "boat",
+    "gitlab",
+    "github",
+    "youtrack",
+    "proget",
+    "org-pack",
+];
+
+fn find_forbidden_kind_names(text: &str) -> Vec<(usize, &'static str)> {
+    let mut hits = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        for &term in PLANNER_FORBIDDEN_KINDS {
+            let mut rest = lower.as_str();
+            while let Some(pos) = rest.find(term) {
+                let before = rest[..pos].chars().next_back();
+                let after = rest[pos + term.len()..].chars().next();
+                let word_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+                if !before.is_some_and(word_char) && !after.is_some_and(word_char) {
+                    hits.push((idx + 1, term));
+                    break;
+                }
+                rest = &rest[pos + term.len()..];
+            }
+        }
+    }
+    hits
+}
+
+/// Rule 14 (facts-and-offers.md, F1): the condition planner (`forge-conditions`) and work
+/// front-door (`forge-family-work`) must never name any compute, network, code-host, ticket or
+/// registry kind.
+#[test]
+fn planner_and_work_family_name_no_provider_or_network_kind() -> Result<()> {
+    let ws = Workspace::load()?;
+    let mut findings = Vec::new();
+    for crate_name in ["sw-conditions", "sw-family-work"] {
+        let Ok(package) = ws.member(crate_name) else {
+            continue;
+        };
+        let Some(src) = package.manifest_path.parent().map(|p| p.join("src")) else {
+            continue;
+        };
+        let mut stack = vec![src.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path)?;
+                    for (line, term) in find_forbidden_kind_names(&text) {
+                        findings.push(format!(
+                            "{}:{line}: forbidden kind name {term:?} in {crate_name}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    report("rule 14, no kind names in planner or work family", findings)
+}
+
+#[test]
+fn a_planted_kind_name_fails_the_planner_boundary_rule() {
+    let planted = r#"
+fn choose(kind: &str) -> bool {
+    kind == "tailscale" || kind == "ssh-forward"
+}
+"#;
+    let hits = find_forbidden_kind_names(planted);
+    assert!(
+        hits.iter().any(|(_, t)| *t == "tailscale")
+            && hits.iter().any(|(_, t)| *t == "ssh-forward"),
+        "planted kind names must be caught: {hits:?}"
+    );
+}

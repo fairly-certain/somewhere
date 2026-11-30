@@ -1,0 +1,11 @@
+# Conformance configuration for the Vercel Sandbox TypeScript compute provider.
+# Set VERCEL_TOKEN in the environment and configure your team_id / project_id below.
+configuration:
+  team_id: team_example
+  project_id: prj_example
+  vcpus: 2
+  runtime: node24
+  timeout_ms: 300000
+
+credentials:
+  vercel: VERCEL_TOKEN

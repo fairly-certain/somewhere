@@ -1,0 +1,37 @@
+[package]
+name = "sw-family-workspace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The workspace family: a machine checkout's writer steps under the workspace Lease with shadow snapshots, the revert that restores only the files one step touched, and the combine declared as its own Operation."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The content of a snapshot's files, and of a file a real guest reads or writes, as text.
+base64.workspace = true
+sw-claims = { path = "../../core/claims" }
+sw-compose = { path = "../../core/compose" }
+sw-compute = { path = "../../core/compute" }
+sw-kernel-types = { path = "../../core/kernel-types" }
+sw-names = { path = "../../core/names" }
+# The verb standard: the capabilities' schemas from their types.
+sw-verb = { path = "../../core/verb" }
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+sw-core = { path = "../../core/driver" }
+sw-digest = { path = "../../core/digest" }
+# The tests' attempt identities, which only the faults feature builds.
+sw-kernel = { path = "../../core/kernel", features = ["faults"] }
+sw-kernel-types = { path = "../../core/kernel-types", features = ["faults"] }
+# The digests the tests' workspace calls answer, as a guest computes them.
+sha2.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true

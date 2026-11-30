@@ -1,0 +1,532 @@
+package cli
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+
+	"github.com/spf13/cobra"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/version"
+)
+
+// forge mcp is the stdio side of forged's MCP export (daemon/transport). forged serves
+// the stateless 2026-07-28 revision on its socket as POST /v1/mcp; forge mcp serve relays
+// each newline-delimited JSON-RPC message a harness writes on stdin to that endpoint, with
+// the Streamable HTTP headers mirrored from the message, and writes each answer on
+// stdout. The relay keeps no MCP state: what it holds is the requests in flight, so a
+// notifications/cancelled ends the one it names. forge mcp call is one tool call through
+// the same endpoint, following its task to the end; forge mcp read and forge mcp evidence are
+// one resources/read of a View or of evidence, the reads the generated skills give.
+
+func newMCPCommand(daemon daemonPaths) *cobra.Command {
+	command := &cobra.Command{
+		Use: "mcp", Short: "Speak swd's MCP export, revision " + contract.MCPRevision + ", on stdio or for one call", Args: cobra.NoArgs,
+	}
+	command.AddCommand(newMCPServe(daemon), newMCPCall(daemon), newMCPRead(daemon), newMCPEvidence(daemon))
+	return command
+}
+
+// mcpProfileHeader names the tool profile forge mcp serve asked for on every request it
+// relays; forged lists and renders the tools that profile names.
+const mcpProfileHeader = "X-Sw-MCP-Profile"
+
+// mcpProfiles are the profiles forged serves: all is every tool, coding the workspace verbs
+// and the View tool with workspace results as plain text, ops every tool but the
+// workspace's authoring verbs.
+var mcpProfiles = []string{"all", "coding", "ops"}
+
+// mcpProfile is the profile name checked against those forged serves.
+func mcpProfile(name string) (string, error) {
+	for _, p := range mcpProfiles {
+		if name == p {
+			return name, nil
+		}
+	}
+	return "", clierror.New("SW_MCP_PROFILE", fmt.Sprintf("--profile %q is not a profile", name)).
+		WithHint("Name one of " + strings.Join(mcpProfiles, ", ") + ".")
+}
+
+func newMCPServe(daemon daemonPaths) *cobra.Command {
+	var delegation, profile string
+	command := &cobra.Command{
+		Use: "serve", Short: "Relay MCP on stdin and stdout to swd, as you or as a delegated agent run", Args: cobra.NoArgs,
+		Long: `Reads one JSON-RPC message per line on stdin, sends each to swd's MCP export on its socket,
+and writes each answer as one line on stdout, for a harness that launches MCP servers as
+subprocesses. swd speaks the stateless ` + contract.MCPRevision + ` revision: every request carries its
+protocol version and client capabilities in _meta, server/discover replaces the initialize
+handshake, which is refused with the version swd speaks, a long Operation returns as a task
+of the io.modelcontextprotocol/tasks extension, and a short ask addressed to you returns as an
+elicitation the client retries with the answer.
+
+You are the caller, as your socket peer credentials prove. With --delegation the caller is the
+agent run that grant delegated to, within its ceiling until its expiry: name the granted_by
+Decision sw agent grant printed. The run never answers an ask raised under its own delegation;
+those wait for you in the decisions queue.
+
+--profile narrows what the harness sees. all, the default, lists every tool you may call.
+coding lists the workspace verbs and the View tool alone, with coding instructions (including
+reading the compute-brief View for host pressure and active compute pools), and returns
+workspace results as plain text: file contents verbatim and one match or symbol per line. ops
+lists every tool but the workspace's authoring verbs. A profile grants nothing: every tool stays
+callable as your policy allows.`,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			checked, err := mcpProfile(profile)
+			if err != nil {
+				return err
+			}
+			client := newDaemonClient(daemon.socket)
+			return relayMCP(cmd.Context(), cmd.InOrStdin(), cmd.OutOrStdout(), client, mcpRelay{delegation: delegation, profile: checked})
+		},
+	}
+	command.Flags().StringVar(&delegation, "delegation", "", "Act as the agent run this grant (granted_by) delegated to")
+	command.Flags().StringVar(&profile, "profile", "all", "The tools to list: all, coding (workspace verbs, plain-text results) or ops")
+	return command
+}
+
+// mcpRelay is who a request is relayed as and the profile it asks for; the zero value is
+// you, with every tool.
+type mcpRelay struct {
+	delegation string
+	profile    string
+}
+
+// mcpPost sends one JSON-RPC message to the MCP endpoint with the Streamable HTTP headers
+// mirrored from it, and returns the status and the answer.
+func (c daemonClient) mcpPost(ctx context.Context, body []byte, relay mcpRelay) (int, []byte, error) {
+	var m struct {
+		Method string `json:"method"`
+		Params struct {
+			Name string `json:"name"`
+			URI  string `json:"uri"`
+			Meta struct {
+				ProtocolVersion string `json:"io.modelcontextprotocol/protocolVersion"`
+			} `json:"_meta"`
+		} `json:"params"`
+	}
+	_ = json.Unmarshal(body, &m)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://forged/v1/mcp", bytes.NewReader(body))
+	if err != nil {
+		return 0, nil, err
+	}
+	request.Header.Set(contract.APIHeader, "1")
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Accept", "application/json, text/event-stream")
+	request.Header.Set(contract.MCPHeaderMethod, m.Method)
+	if v := m.Params.Meta.ProtocolVersion; v != "" {
+		request.Header.Set(contract.MCPHeaderProtocolVersion, v)
+	}
+	switch m.Method {
+	case "tools/call", "prompts/get":
+		request.Header.Set(contract.MCPHeaderName, contract.EncodeMCPHeader(m.Params.Name))
+	case "resources/read":
+		request.Header.Set(contract.MCPHeaderName, contract.EncodeMCPHeader(m.Params.URI))
+	}
+	if relay.delegation != "" {
+		request.Header.Set(contract.DelegationHeader, relay.delegation)
+	}
+	if relay.profile != "" {
+		request.Header.Set(mcpProfileHeader, relay.profile)
+	}
+	response, err := c.http.Do(request)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, nil, ctxErr
+		}
+		return 0, nil, c.unreachable(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	data, err := io.ReadAll(io.LimitReader(response.Body, 8<<20))
+	return response.StatusCode, bytes.TrimSpace(data), err
+}
+
+// relayMCP relays stdin to the MCP endpoint until stdin ends, each request on its own so a
+// long call does not hold the others, and waits for those in flight.
+func relayMCP(ctx context.Context, in io.Reader, out io.Writer, client daemonClient, relay mcpRelay) error {
+	var (
+		mu       sync.Mutex
+		inflight = map[string]context.CancelFunc{}
+		wg       sync.WaitGroup
+	)
+	write := func(line []byte) {
+		mu.Lock()
+		defer mu.Unlock()
+		_, _ = out.Write(append(line, '\n'))
+	}
+	scanner := bufio.NewScanner(in)
+	scanner.Buffer(make([]byte, 0, 64<<10), 8<<20)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		body := bytes.Clone(line)
+		var m struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params struct {
+				RequestID json.RawMessage `json:"requestId"`
+			} `json:"params"`
+		}
+		_ = json.Unmarshal(body, &m)
+		if m.Method == "notifications/cancelled" {
+			mu.Lock()
+			if cancel := inflight[string(m.Params.RequestID)]; cancel != nil {
+				cancel()
+			}
+			mu.Unlock()
+			continue
+		}
+		requestCtx, cancel := context.WithCancel(ctx)
+		id := string(m.ID)
+		if id != "" {
+			mu.Lock()
+			inflight[id] = cancel
+			mu.Unlock()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() {
+				mu.Lock()
+				delete(inflight, id)
+				mu.Unlock()
+				cancel()
+			}()
+			status, answer, err := client.mcpPost(requestCtx, body, relay)
+			switch {
+			case id == "" || (err != nil && requestCtx.Err() != nil):
+				// A notification is never answered, nor a request the client cancelled.
+			case err != nil:
+				text, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32603, "message": err.Error()}})
+				write(text)
+			case status != http.StatusAccepted && len(answer) > 0:
+				write(answer)
+			}
+		}()
+	}
+	wg.Wait()
+	return scanner.Err()
+}
+
+func newMCPCall(daemon daemonPaths) *cobra.Command {
+	var (
+		key, delegation string
+		wait            time.Duration
+	)
+	command := &cobra.Command{
+		Use: "call <capability> [arguments-json]", Short: "Call one capability through swd's MCP export and follow its task", Args: cobra.RangeArgs(1, 2),
+		Long: `Sends one tools/call for the capability with the JSON object of arguments, {} when omitted,
+and prints the tool result: its structuredContent is the Operation's machine data. A long
+Operation comes back as a task, which this follows with tasks/get until it ends or --wait passes.
+An ask is never answered here: it waits in the decisions queue for the person it is addressed to.
+
+--key is the Intent key, so running the same call again after a lost answer reads the same
+Operation. Without it swd derives one: the same call again, with no other write of yours
+since, reads the same Operation while it runs or once it succeeded, and is a new Intent otherwise.`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			arguments := json.RawMessage(`{}`)
+			if len(args) == 2 {
+				arguments = json.RawMessage(args[1])
+				if !json.Valid(arguments) || !strings.HasPrefix(strings.TrimSpace(args[1]), "{") {
+					return clierror.New("SW_MCP_ARGUMENTS", "the arguments are a JSON object, such as '{\"machine\": \"apple/int-9313\"}'")
+				}
+			}
+			ctx, cancel := context.WithTimeout(cmd.Context(), wait)
+			defer cancel()
+			client := newDaemonClient(daemon.socket)
+			result, err := callMCP(ctx, client, delegation, "tools/call", map[string]any{"name": args[0], "arguments": arguments}, key)
+			for err == nil && following(result) {
+				if message, _ := result["statusMessage"].(string); message != "" {
+					_, _ = fmt.Fprintln(cmd.ErrOrStderr(), message)
+				}
+				interval := time.Second
+				if ms, ok := result["pollIntervalMs"].(float64); ok && ms > 0 {
+					interval = time.Duration(ms) * time.Millisecond
+				}
+				select {
+				case <-ctx.Done():
+					return clierror.New("SW_MCP_TASK_RUNNING", fmt.Sprintf("task %v is still %v after %s", result["taskId"], result["status"], wait)).
+						WithHint("Run the same command with the same --key to read it again.")
+				case <-time.After(interval):
+				}
+				result, err = callMCP(ctx, client, delegation, "tasks/get", map[string]any{"taskId": result["taskId"]}, "")
+				if err == nil && result["status"] == "completed" {
+					result, _ = result["result"].(map[string]any)
+				}
+				if err == nil && result["status"] == "cancelled" {
+					return clierror.New("SW_MCP_TASK_CANCELLED", fmt.Sprintf("task %v was cancelled", result["taskId"]))
+				}
+			}
+			if err != nil {
+				return err
+			}
+			encoder := json.NewEncoder(cmd.OutOrStdout())
+			encoder.SetIndent("", "  ")
+			if err := encoder.Encode(result); err != nil {
+				return err
+			}
+			if result["isError"] == true {
+				return toolError(result)
+			}
+			return nil
+		},
+	}
+	command.Flags().StringVar(&key, "key", "", "The Intent key; the same key reads the same Operation")
+	command.Flags().StringVar(&delegation, "delegation", "", "Act as the agent run this grant (granted_by) delegated to")
+	command.Flags().DurationVar(&wait, "wait", 10*time.Minute, "How long to follow a task before giving up")
+	return command
+}
+
+func newMCPRead(daemon daemonPaths) *cobra.Command {
+	var (
+		args       []string
+		delegation string
+	)
+	command := &cobra.Command{
+		Use: "read <view>", Short: "Read one View through swd's MCP export, as resources/read of sw://views/<view>", Args: cobra.ExactArgs(1),
+		Long: `Reads the named View with its arguments, each --arg name=value, such as --arg machine=apple/int-9313
+or --arg profile=default, and prints the View: its rows, coverage, contradictions, omissions and
+evidence references. It is resources/read of sw://views/<view>?name=value through the same
+endpoint sw mcp call uses, within the agent budget; a View cut by its budget names the cursor to
+read on from with --arg cursor=<cursor>.`,
+		RunE: func(cmd *cobra.Command, positional []string) error {
+			query := url.Values{}
+			for _, arg := range args {
+				name, value, ok := strings.Cut(arg, "=")
+				if !ok || name == "" {
+					return clierror.New("SW_MCP_ARGUMENTS", fmt.Sprintf("--arg %q is not name=value", arg))
+				}
+				query.Add(name, value)
+			}
+			uri := "sw://views/" + url.PathEscape(positional[0])
+			if len(query) > 0 {
+				uri += "?" + query.Encode()
+			}
+			return readResource(cmd, daemon, delegation, uri)
+		},
+	}
+	command.Flags().StringArrayVar(&args, "arg", nil, "A View argument as name=value; repeat for more")
+	command.Flags().StringVar(&delegation, "delegation", "", "Act as the agent run this grant (granted_by) delegated to")
+	return command
+}
+
+func newMCPEvidence(daemon daemonPaths) *cobra.Command {
+	var selector, cursor, delegation string
+	command := &cobra.Command{
+		Use: "evidence <ref>", Short: "Read one evidence reference through swd's MCP export, as resources/read of sw://evidence/<ref>", Args: cobra.ExactArgs(1),
+		Long: `Reads the evidence a result links, the reference after sw://evidence/ in its resource link, at the
+JSON pointer --selector names, and prints it as the evidence View: its rows and, past the budget,
+the cursor to read on from with --cursor. Each read is decided as a transfer to the caller first.`,
+		RunE: func(cmd *cobra.Command, positional []string) error {
+			ref := strings.TrimPrefix(positional[0], "sw://evidence/")
+			query := url.Values{}
+			if selector != "" {
+				query.Set("selector", selector)
+			}
+			if cursor != "" {
+				query.Set("cursor", cursor)
+			}
+			uri := "sw://evidence/" + url.PathEscape(ref)
+			if len(query) > 0 {
+				uri += "?" + query.Encode()
+			}
+			return readResource(cmd, daemon, delegation, uri)
+		},
+	}
+	command.Flags().StringVar(&selector, "selector", "", "The JSON pointer into the evidence to read, such as /records")
+	command.Flags().StringVar(&cursor, "cursor", "", "The cursor a cut read names, to read on from")
+	command.Flags().StringVar(&delegation, "delegation", "", "Act as the agent run this grant (granted_by) delegated to")
+	return command
+}
+
+// readResource is resources/read of uri, printed as the View it carries.
+func readResource(cmd *cobra.Command, daemon daemonPaths, delegation, uri string) error {
+	result, err := callMCP(cmd.Context(), newDaemonClient(daemon.socket), delegation, "resources/read", map[string]any{"uri": uri}, "")
+	if err != nil {
+		return err
+	}
+	contents, _ := result["contents"].([]any)
+	if len(contents) != 1 {
+		return clierror.New("SW_MCP_ERROR", fmt.Sprintf("resources/read of %s answered %d contents", uri, len(contents)))
+	}
+	block, _ := contents[0].(map[string]any)
+	text, _ := block["text"].(string)
+	var view any
+	if err := json.Unmarshal([]byte(text), &view); err != nil {
+		return fmt.Errorf("resources/read of %s carried no View: %w", uri, err)
+	}
+	encoder := json.NewEncoder(cmd.OutOrStdout())
+	encoder.SetIndent("", "  ")
+	encoder.SetEscapeHTML(false)
+	return encoder.Encode(view)
+}
+
+// callMCP is one request to the MCP endpoint as a client that declares the tasks extension
+// and no elicitation, and its result.
+func callMCP(ctx context.Context, client daemonClient, delegation, method string, params map[string]any, key string) (map[string]any, error) {
+	meta := map[string]any{
+		"io.modelcontextprotocol/protocolVersion":    contract.MCPRevision,
+		"io.modelcontextprotocol/clientInfo":         map[string]string{"name": "forge", "version": version.Version},
+		"io.modelcontextprotocol/clientCapabilities": map[string]any{"extensions": map[string]any{contract.MCPTasksExtension: map[string]any{}}},
+	}
+	if key != "" {
+		meta[contract.MCPMetaKey] = key
+	}
+	params["_meta"] = meta
+	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+	if err != nil {
+		return nil, err
+	}
+	_, answer, err := client.mcpPost(ctx, body, mcpRelay{delegation: delegation})
+	if err != nil {
+		return nil, err
+	}
+	var response struct {
+		Result map[string]any `json:"result"`
+		Error  *struct {
+			Code    int             `json:"code"`
+			Message string          `json:"message"`
+			Data    json.RawMessage `json:"data"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(answer, &response); err != nil {
+		return nil, fmt.Errorf("swd answered %s with a document sw cannot read: %w", method, err)
+	}
+	if response.Error != nil {
+		// A refusal prints as the daemon's reason with its next action as the hint, as the
+		// daemon's other refusals do; an error without one keeps the JSON-RPC message.
+		if refused, ok := refusalIn(response.Error.Data); ok {
+			what := method
+			if uri, _ := params["uri"].(string); uri != "" {
+				what += " " + uri
+			}
+			return nil, refused.cliError(what)
+		}
+		return nil, clierror.New("SW_MCP_ERROR", fmt.Sprintf("%s: %s (%d)", method, response.Error.Message, response.Error.Code))
+	}
+	return response.Result, nil
+}
+
+// mcpRefusal is the typed refusal a JSON-RPC error's data, or a tool error's _meta, carries.
+type mcpRefusal struct {
+	Reason  string `json:"reason"`
+	Message string `json:"message"`
+	Hint    string `json:"hint"`
+}
+
+// refusalIn reads the refusal an error's data carries: the refusal itself, or, for an
+// unknown name, under error.
+func refusalIn(data json.RawMessage) (mcpRefusal, bool) {
+	var direct struct {
+		mcpRefusal
+		Error *mcpRefusal `json:"error"`
+	}
+	if len(data) == 0 || json.Unmarshal(data, &direct) != nil {
+		return mcpRefusal{}, false
+	}
+	if direct.Error != nil && direct.Error.Reason != "" {
+		return *direct.Error, true
+	}
+	return direct.mcpRefusal, direct.Reason != ""
+}
+
+// cliError is the refusal as forge prints it: the reason, what was asked and the message,
+// and the next action as the hint.
+func (r mcpRefusal) cliError(what string) *clierror.Error {
+	err := clierror.New(r.Reason, what+": "+strings.TrimPrefix(r.Message, r.Reason+": "))
+	if r.Hint != "" {
+		err = err.WithHint(withCommands(r.Hint))
+	}
+	return err
+}
+
+// toolError is a tool result that is an error, as forge prints it: the daemon's reason
+// when the result names one, its text, and the next action as the hint.
+func toolError(result map[string]any) *clierror.Error {
+	text := toolText(result)
+	meta, _ := result["_meta"].(map[string]any)
+	typed, _ := meta["dev.fairlycertain.somewhere/error"].(map[string]any)
+	reason, _ := typed["reason"].(string)
+	if reason == "" {
+		return clierror.New("SW_MCP_TOOL_ERROR", withCommands(text))
+	}
+	hint, _ := typed["hint"].(string)
+	message := strings.Replace(text, reason+": ", "", 1)
+	if hint != "" {
+		message = strings.TrimSpace(strings.Replace(message, hint, "", 1))
+		return clierror.New(reason, withCommands(message)).WithHint(withCommands(hint))
+	}
+	return clierror.New(reason, withCommands(message))
+}
+
+// viewURI is a View or evidence read as a hint names it.
+var viewURI = regexp.MustCompile(`sw://(views|evidence)/([A-Za-z0-9_<>-]+)(\?[^\s,;)]*)?`)
+
+// withCommands follows each View or evidence read text names with the forge mcp command
+// that reads it, so an agent on the command line reads the next action as a command.
+func withCommands(text string) string {
+	return viewURI.ReplaceAllStringFunc(text, func(uri string) string {
+		parts := viewURI.FindStringSubmatch(uri)
+		query := strings.TrimRight(strings.TrimPrefix(parts[3], "?"), ".")
+		trailing := strings.TrimPrefix(parts[3], "?")[len(query):]
+		read := uri[:len(uri)-len(trailing)]
+		var command []string
+		if parts[1] == "evidence" {
+			command = []string{"sw mcp evidence", parts[2]}
+		} else {
+			command = []string{"sw mcp read", parts[2]}
+		}
+		for _, pair := range strings.Split(query, "&") {
+			name, value, ok := strings.Cut(pair, "=")
+			switch {
+			case !ok || name == "":
+			case parts[1] == "evidence":
+				command = append(command, "--"+name, value)
+			default:
+				command = append(command, "--arg", name+"="+value)
+			}
+		}
+		return read + " (" + strings.Join(command, " ") + ")" + trailing
+	})
+}
+
+// toolText is a tool result's text content.
+func toolText(result map[string]any) string {
+	var parts []string
+	content, _ := result["content"].([]any)
+	for _, raw := range content {
+		if block, ok := raw.(map[string]any); ok && block["type"] == "text" {
+			parts = append(parts, fmt.Sprint(block["text"]))
+		}
+	}
+	if len(parts) == 0 {
+		return "the tool call failed"
+	}
+	return strings.Join(parts, " ")
+}
+
+// following reports whether a result is a task still to follow: a CreateTaskResult, or a
+// tasks/get result that has not ended. A task waiting on an ask in the decisions queue is
+// not followed: only the person it is addressed to answers it, so the call prints the
+// pending task, whose _meta names the decision, rather than wait until --wait passes.
+func following(result map[string]any) bool {
+	if meta, _ := result["_meta"].(map[string]any); meta != nil {
+		if _, asked := meta["dev.fairlycertain.somewhere/decision"]; asked {
+			return false
+		}
+	}
+	return result["resultType"] == "task" || result["status"] == "working" || result["status"] == "input_required"
+}

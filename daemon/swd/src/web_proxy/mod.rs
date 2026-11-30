@@ -1,0 +1,320 @@
+//! The machine web proxy (machine-web-proxy-plan.md): `forged` serves every local machine's
+//! web apps at `http://<machine>.localhost:<guest port>/` on 127.0.0.1, for the ports each
+//! guest declares in its routes file, without waking a stopped machine.
+//!
+//! `machine.proxy.status.v1` is the read that keeps it current: at each start and every 30
+//! seconds it lists the local instances' machines, reads the routes files that are due inside
+//! its own Operation, binds the declared ports and closes the rest. `machine.proxy.install.v1`
+//! and `machine.proxy.uninstall.v1` remove the Apple LaunchAgent that served the old ports, and
+//! `forged --serve-apple-proxy` retires that agent when launchd still starts it.
+
+mod legacy;
+mod machines;
+mod proxy;
+mod routes;
+mod serve;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_serve;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use jiff::SignedDuration;
+use serde_json::{Map, Value, json};
+use sw_compute::{Clock, OperationContext, ProcessRunner};
+use sw_core::{Composer, StartRead};
+use sw_kernel::describe::{CliHint, Describe};
+use sw_kernel::{
+    CapabilityDecl, CapabilityName, Code, Effect, EffectCall, EffectError, EffectFuture, Execute,
+    Rate, Reason, Receipt, Recurrence, SchemaDoc, SourceBudget,
+};
+
+pub use legacy::retire;
+pub use proxy::WebProxy;
+
+use crate::SwdError;
+
+pub const ADAPTER: &str = "apple-proxy";
+pub const STATUS_CAPABILITY: &str = "machine.proxy.status.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): forged's own verb name
+pub const INSTALL_CAPABILITY: &str = "machine.proxy.install.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): forged's own verb name
+pub const UNINSTALL_CAPABILITY: &str = "machine.proxy.uninstall.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): forged's own verb name
+
+/// How often the daemon reads the machines and their routes.
+const INTERVAL: SignedDuration = SignedDuration::from_secs(30);
+
+const REASON_FAILED: Reason = Reason::new("SW_WEB_PROXY_FAILED");
+
+const STATUS_INPUT: &str =
+    r#"{"type":"object","additionalProperties":false,"properties":{"reread":{"type":"boolean"}}}"#;
+const EMPTY_INPUT: &str = r#"{"type":"object","additionalProperties":false}"#;
+const OUTPUT_SCHEMA: &str = r#"{"type":"object","properties":{"installed":{"type":"boolean"},"running":{"type":"boolean"},"removed":{"type":"boolean"},"message":{"type":"string"},"serving":{"type":"boolean"},"ports":{"type":"array","items":{"type":"integer"}},"conflicts":{"type":"array"},"machines":{"type":"array"},"duplicates":{"type":"array"},"unlisted":{"type":"array"}}}"#;
+
+#[derive(Clone, Copy)]
+enum Op {
+    Status,
+    Install,
+    Uninstall,
+}
+
+struct Handler {
+    proxy: Arc<WebProxy>,
+    instances: machines::Instances,
+    agent: legacy::Agent,
+    op: Op,
+}
+
+fn failed(message: String) -> EffectError {
+    EffectError {
+        code: Code::Failed,
+        reason: REASON_FAILED,
+        message,
+        chain: Vec::new(),
+        retryable: false,
+    }
+}
+
+/// One line on what the proxy serves.
+fn message(status: &proxy::Status) -> String {
+    let ports = |ports: &mut dyn Iterator<Item = u16>| {
+        ports.map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
+    };
+    let mut line = if !status.serving {
+        "this daemon does not serve the web proxy".to_owned()
+    } else if status.ports.is_empty() {
+        "no local machine declares a web route".to_owned()
+    } else {
+        format!(
+            "serving <machine>.localhost on 127.0.0.1 ports {}",
+            ports(&mut status.ports.iter().copied())
+        )
+    };
+    if !status.conflicts.is_empty() {
+        line.push_str(&format!(
+            "; cannot bind {} (in use by another process)",
+            ports(&mut status.conflicts.iter().map(|c| c.port))
+        ));
+    }
+    line
+}
+
+impl Execute for Handler {
+    fn execute<'a>(
+        &'a self,
+        call: EffectCall<'a>,
+    ) -> EffectFuture<'a, Result<Receipt, EffectError>> {
+        Box::pin(async move {
+            let removed = match self.op {
+                Op::Status => false,
+                // Only a Mac had the agent.
+                Op::Install | Op::Uninstall => {
+                    cfg!(target_os = "macos") && self.agent.remove().await?
+                }
+            };
+            let reread = call
+                .arguments
+                .get("reread")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let op = OperationContext::of(&call, None);
+            let status = self
+                .proxy
+                .refresh(&self.instances.reader(&op), reread)
+                .await;
+            let mut summary = message(&status);
+            if removed {
+                summary = format!("removed the Apple proxy's LaunchAgent; {summary}");
+            }
+            let value = serde_json::to_value(&status).map_err(|e| failed(e.to_string()))?;
+            let mut output = match value {
+                Value::Object(map) => map,
+                _ => Map::new(),
+            };
+            output.insert("installed".into(), json!(status.serving));
+            output.insert("running".into(), json!(status.serving));
+            output.insert("removed".into(), json!(removed));
+            output.insert("message".into(), json!(summary));
+            Ok(Receipt {
+                provider: ADAPTER.into(),
+                native: json!({"ports": status.ports, "conflicts": status.conflicts.len()}),
+                output,
+                summary,
+                resource_generation: None,
+            })
+        })
+    }
+}
+
+/// Registers the three capabilities over the instances the composer holds and answers the
+/// proxy, which binds ports only when `serving`. A serving proxy's status read is followed
+/// from each start and recurs every 30 seconds.
+pub fn register(
+    composer: &mut Composer,
+    runner: Arc<dyn ProcessRunner>,
+    clock: Arc<dyn Clock>,
+    home: PathBuf,
+    serving: bool,
+    fallback_routes_path: Option<&str>,
+) -> Result<Arc<WebProxy>, SwdError> {
+    let bad =
+        |e: &dyn std::fmt::Display| SwdError::Failed(format!("the web proxy capabilities: {e}"));
+    composer.adapter(ADAPTER);
+    let instances = machines::Instances::of(composer.instances(), fallback_routes_path);
+    let reserved = BTreeMap::from([
+        (crate::artifacts::PORT, "forged's artifact cache"),
+        (crate::mirror::serve::PORT, "the Git mirror daemon"),
+        (sw_federation::DEFAULT_PORT, "forged's tailnet listener"),
+    ]);
+    let proxy = Arc::new(WebProxy::new(
+        Arc::new(instances.clone()),
+        clock,
+        serving,
+        reserved,
+    ));
+    let agent = legacy::Agent::new(runner, home);
+    let specs: [(&str, Op, &str, &str, &str); 3] = [
+        (
+            STATUS_CAPABILITY,
+            Op::Status,
+            "Read the host's machines and the routes they declare, bind the declared loopback ports, and report what the web proxy serves.",
+            "status",
+            STATUS_INPUT,
+        ),
+        (
+            INSTALL_CAPABILITY,
+            Op::Install,
+            "Remove the old per-user Apple web proxy LaunchAgent; forged itself serves the web proxy.",
+            "install",
+            EMPTY_INPUT,
+        ),
+        (
+            UNINSTALL_CAPABILITY,
+            Op::Uninstall,
+            "Remove the old per-user Apple web proxy LaunchAgent.",
+            "uninstall",
+            EMPTY_INPUT,
+        ),
+    ];
+    for (cap, op, summary, subcmd, input) in specs {
+        let handler = Arc::new(Handler {
+            proxy: proxy.clone(),
+            instances: instances.clone(),
+            agent: agent.clone(),
+            op,
+        });
+        let effect = match op {
+            Op::Status => Effect::RepeatableRead(handler),
+            Op::Install | Op::Uninstall => Effect::IdempotentWrite(handler),
+        };
+        let mut decl = CapabilityDecl::new(
+            CapabilityName::new(cap).map_err(|e| bad(&e))?,
+            SchemaDoc::parse(input).map_err(|e| bad(&e))?,
+            SchemaDoc::parse(OUTPUT_SCHEMA).map_err(|e| bad(&e))?,
+            effect,
+            ADAPTER,
+        );
+        decl.timeout = SignedDuration::from_secs(45);
+        decl.publishes = vec!["operation".into()];
+        let mut arguments = BTreeMap::new();
+        if matches!(op, Op::Status) {
+            arguments.insert(
+                "reread".into(),
+                "Read every running machine's routes file again now, not only the ones due.".into(),
+            );
+        }
+        decl.describe = Describe {
+            summary: summary.into(),
+            use_when: Some(
+                "Never directly: invoked by sw machine proxy to report or repair the loopback web proxy for this host's machines.".into(),
+            ),
+            avoid_when: None,
+            prerequisites: Vec::new(),
+            example: Some(json!({})),
+            arguments,
+            cli: Some(CliHint {
+                path: Some(vec!["machine".into(), "proxy".into(), subcmd.into()]),
+                positional: Vec::new(),
+                columns: Vec::new(),
+            }),
+        };
+        if matches!(op, Op::Status) {
+            decl = decl.recurring(Recurrence {
+                interval: INTERVAL,
+                jitter: SignedDuration::from_secs(5),
+                while_failing: None,
+                source: Arc::new(|_| Ok(ADAPTER.to_owned())),
+                // Twice the schedule's rate, so a read by hand never waits.
+                budget: SourceBudget {
+                    capacity: 4,
+                    refill: Rate {
+                        tokens_per_hour: 2.0 * 3600.0 / INTERVAL.as_secs_f64(),
+                    },
+                },
+            });
+            if proxy.serving() {
+                composer.follow(StartRead {
+                    name: "web-proxy".into(),
+                    capability: decl.name.clone(),
+                    arguments: json!({}),
+                });
+            }
+        }
+        composer.capability(decl);
+    }
+    Ok(proxy)
+}
+
+/// The readiness step `web-proxy`: it holds unless a declared port is held by another
+/// process.
+pub(crate) fn readiness(proxy: &WebProxy) -> (bool, String) {
+    let status = proxy.status();
+    let warning = unreachable_warning(&status);
+    if status.conflicts.is_empty() {
+        return (
+            true,
+            format!("The web proxy is {}.{warning}", message(&status)),
+        );
+    }
+    let conflicts: Vec<String> = status
+        .conflicts
+        .iter()
+        .map(|c| format!("port {} ({})", c.port, c.error))
+        .collect();
+    (
+        false,
+        format!(
+            "Another process holds {}, which a machine declares in its routes file. Stop that process or free the port; forged binds it at its next read, within 30 seconds.{warning}",
+            conflicts.join(", ")
+        ),
+    )
+}
+
+/// A warning naming each machine whose last request could not reach it, empty when none.
+/// The step still holds: the guest may simply have stopped answering.
+fn unreachable_warning(status: &proxy::Status) -> String {
+    let unreachable: Vec<String> = status
+        .machines
+        .iter()
+        .filter_map(|m| {
+            let error = m.upstream_error.as_ref().filter(|e| e.unreachable)?;
+            Some(format!(
+                "{} on port {} ({})",
+                m.name, error.port, error.error
+            ))
+        })
+        .collect();
+    if unreachable.is_empty() {
+        return String::new();
+    }
+    let cause = if cfg!(target_os = "macos") {
+        " On macOS the likely cause is the Local Network permission: allow forged under System Settings > Privacy & Security > Local Network, then restart it."
+    } else {
+        " Check that the machine is up and its network answers from this host."
+    };
+    format!(
+        " Warning: the proxy could not reach {}.{cause}",
+        unreachable.join(", ")
+    )
+}

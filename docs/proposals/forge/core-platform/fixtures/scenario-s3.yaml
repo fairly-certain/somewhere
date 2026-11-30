@@ -1,0 +1,211 @@
+# Scenario S3 as data: "Explain conflicting namespace evidence". Same runner and invariant
+# list as scenario-s1.yaml. Three sources report one namespace's services under three
+# meanings: GitLab what was intended, the Jenkins history what was last deployed, and the
+# status service what is running. Each read retains its whole document as evidence. The
+# namespace View folds the reads by source and service; the client reads it as the agent's
+# packet (view-evidence-packet.json), one row per service, field and meaning.
+
+scenario: S3
+noun: View
+gate: [P0]
+
+setup:
+  daemons:
+    - id: dmn_A
+      epoch: 1
+      provider: fake-qa
+      sources:
+        - name: gitlab
+          meaning: intended
+          complete: true
+          detail: "Tags of the namespace's branches."
+          services:
+            - { service: mis, version: 2.2.11-INT-9313-4 }
+            - { service: admissions-service, version: 1.0.122-INT-9306-7 }
+            - { service: frontend, version: 2.0.1465-INT-9421-1 }
+            - { service: config-service, version: 1.0.220 }
+            - { service: service-00, version: 1.0.1 }
+            - { service: service-01, version: 1.0.1 }
+            - { service: service-02, version: 1.0.1 }
+        - name: jenkins
+          meaning: last_deployed
+          complete: false                       # the history search stopped early
+          detail: "Searched the newest 300 builds; older history was not read."
+          services:
+            - { service: mis, version: 2.2.11-INT-9313-3 }
+            - { service: admissions-service, version: 1.0.122-INT-9306-7 }
+            - { service: frontend, version: 2.0.1465-INT-9421-1 }
+            - { service: service-00, version: 1.0.1 }
+            - { service: service-01, version: 1.0.1 }
+            - { service: service-02, version: 1.0.1 }
+        - name: envstatus
+          meaning: running
+          complete: true
+          services:
+            - { service: mis, version: 2.2.11-INT-9313-2, status: UP }
+            - { service: admissions-service, status: UNKNOWN }
+            - { service: frontend, version: 2.0.1465-INT-9421-1, status: UP }
+            - { service: config-service, version: 1.0.220, status: UP }
+            - { service: service-00, version: 1.0.1, status: UP }
+            - { service: service-01, version: 1.0.1, status: UP }
+            - { service: service-02, version: 1.0.1, status: UP }
+  principals:
+    - example@mac
+  policy: fixtures/policy-rules.yaml
+  capabilities:
+    - { name: namespace.observe.v1, effect: repeatable_read }
+  views: [namespace]
+
+steps:
+  - name: read what was intended
+    client: cli
+    submit: { principal: example@mac, key: read-gitlab-1, capability: namespace.observe.v1, arguments: { source: gitlab } }
+  - name: read what was last deployed
+    client: cli
+    submit: { principal: example@mac, key: read-jenkins-1, capability: namespace.observe.v1, arguments: { source: jenkins } }
+  - name: read what is running
+    client: cli
+    submit: { principal: example@mac, key: read-envstatus-1, capability: namespace.observe.v1, arguments: { source: envstatus } }
+    expect:
+      view:
+        name: namespace
+        rows:                                   # three meanings, each its own row with its source
+          - where: { service: mis, meaning: intended }
+            count: 1
+            has: { source: gitlab, value: 2.2.11-INT-9313-4, freshness: current, observed_at: present, received_at: present }
+            selects: 2.2.11-INT-9313-4
+          - where: { service: mis, meaning: last_deployed }
+            count: 1
+            has: { source: jenkins, value: 2.2.11-INT-9313-3, freshness: current }
+            selects: 2.2.11-INT-9313-3
+          - where: { service: mis, meaning: running }
+            count: 1
+            has: { source: envstatus, value: 2.2.11-INT-9313-2, freshness: current }
+            selects: 2.2.11-INT-9313-2
+          - where: { service: admissions-service, meaning: running }   # an unknown value stays unknown
+            count: 1
+            has: { value: null, ambiguous: [not_deployed, not_answering] }
+            selects: UNKNOWN
+          - where: { service: config-service, meaning: last_deployed }  # absent from a partial search
+            count: 1
+            has: { value: null, detail: "Not in the partial read of jenkins: Searched the newest 300 builds; older history was not read." }
+          - where: { service: mis }
+            count: 3
+        contradictions:                         # the newest scrape is not made authority
+          - field: services.mis.version
+            cause: unknown
+            values: { intended: 2.2.11-INT-9313-4, last_deployed: 2.2.11-INT-9313-3, running: 2.2.11-INT-9313-2 }
+          - field: services.admissions-service.version
+            cause: unknown
+            values: { intended: 1.0.122-INT-9306-7, last_deployed: 1.0.122-INT-9306-7, running: null }
+            detail: UNKNOWN
+        no_contradiction: [services.frontend.version, services.config-service.version, services.service-00.version]
+        coverage:
+          gitlab: { status: checked, freshness: current, complete: true }
+          jenkins: { status: checked, freshness: current, complete: false, detail: 300 builds }
+          envstatus: { status: checked, freshness: current, complete: true }
+        evidence_resolves: true
+  - name: read the real status service, Jenkins history and GitLab tags of a QA namespace
+    live:
+      needs: provider
+      reason: >-
+        The fake sources report what the file sets; the real ones need the work VPN and
+        their tokens. cli/internal/core/qa_test.go covers it meanwhile.
+  - name: the agent's packet keeps every contradiction and unknown within its budget
+    expect:
+      view:
+        name: namespace
+        budget: { rows: 1, bytes: 8192 }
+        rows:
+          - { count: 7 }                        # mis and admissions-service's three, config-service's unknown
+          - { where: { service: frontend }, count: 0 }
+        contradictions:
+          - { field: services.mis.version, cause: unknown }
+          - { field: services.admissions-service.version, cause: unknown }
+        omissions: { rows: 14, continuation: true }
+        evidence_resolves: true
+  - name: ask an agent for the cause
+    live:
+      needs: model
+      reason: >-
+        A real model reads the packet and explains it; the fake world has no model. The
+        packet's coverage, contradictions and evidence links run above.
+  - name: time passes with no read of any source
+    clock: { advance: 11m }
+  - name: GitLab is read again
+    client: cli
+    submit: { principal: example@mac, key: read-gitlab-2, capability: namespace.observe.v1, arguments: { source: gitlab } }
+  - name: the Jenkins history is read again and the status service goes stale
+    client: cli
+    submit: { principal: example@mac, key: read-jenkins-2, capability: namespace.observe.v1, arguments: { source: jenkins } }
+    expect:
+      view:
+        name: namespace
+        coverage:
+          gitlab: { status: checked, freshness: current }
+          envstatus: { status: checked, freshness: stale, complete: true }
+        rows:                                   # the stale rows stay, marked stale
+          - where: { service: mis, meaning: running }
+            count: 1
+            has: { value: 2.2.11-INT-9313-2, freshness: stale }
+          - where: { service: mis, meaning: intended }
+            count: 1
+            has: { freshness: current }
+  - name: the status service becomes unavailable
+    fault: { fail_source: { source: envstatus, error: "dial tcp: no route to host" } }
+    client: cli
+    submit: { principal: example@mac, key: read-envstatus-2, capability: namespace.observe.v1, arguments: { source: envstatus } }
+    expect:
+      operation_state: { key: read-envstatus-2, state: failed }
+      view:
+        name: namespace
+        coverage:                               # unavailable, never empty
+          envstatus: { status: unavailable, complete: false, detail: no route to host }
+        rows:                                   # the last-known rows are kept
+          - where: { service: mis, meaning: running }
+            count: 1
+            has: { value: 2.2.11-INT-9313-2, source: envstatus }
+            selects: 2.2.11-INT-9313-2
+          - where: { source: envstatus }
+            count: 7
+        contradictions:
+          - field: services.mis.version
+            values: { intended: 2.2.11-INT-9313-4, last_deployed: 2.2.11-INT-9313-3, running: 2.2.11-INT-9313-2 }
+        evidence_resolves: true
+  - name: GitLab returns a valid empty result
+    fault:
+      set_source: { name: gitlab, meaning: intended, complete: true, detail: "No tags for these branches.", services: [] }
+    client: cli
+    submit: { principal: example@mac, key: read-gitlab-3, capability: namespace.observe.v1, arguments: { source: gitlab } }
+    expect:
+      operation_state: { key: read-gitlab-3, state: succeeded }
+      view:
+        name: namespace
+        coverage:                               # empty is checked and complete; unavailable is not
+          gitlab: { status: checked, freshness: current, complete: true }
+          envstatus: { status: unavailable, complete: false }
+        rows:
+          - where: { meaning: intended }
+            count: 7
+            has: { value: null, detail: "No intended value in a complete read of gitlab." }
+          - where: { service: mis, meaning: running }
+            count: 1
+            has: { value: 2.2.11-INT-9313-2 }
+        contradictions:
+          - field: services.mis.version
+            cause: unknown
+            values: { last_deployed: 2.2.11-INT-9313-3, running: 2.2.11-INT-9313-2 }
+
+invariants:
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - provider_effects_equal_receipts
+
+pass:
+  - operations.count(capability=namespace.observe.v1) == 7
+  - provider.effects.write.count == 0           # reading evidence wrote nothing

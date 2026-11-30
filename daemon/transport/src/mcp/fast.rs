@@ -1,0 +1,59 @@
+//! `tools/call` of a read the composition serves outside any Operation (crate::fast): when
+//! the policy allows it, its result is the read's output as structured content and text,
+//! with no Operation to name; otherwise the call goes on as an Intent.
+
+use serde_json::{Map, Value, json};
+
+use super::results::{text_block, tool_error};
+use super::{Mcp, Request, text_of, workspace_text};
+use crate::fast::{self, Fast};
+
+/// The `_meta` member saying a result was served outside any Operation.
+const META_FAST: &str = "dev.fairlycertain.somewhere/fast";
+
+impl Mcp {
+    /// The result of `name` called with `arguments` on the fast path, or none when the call
+    /// goes through an Intent: no fast reads are served, the call carries a request state or
+    /// input responses, or the fast path declines it.
+    pub(super) async fn fast_tool(
+        &self,
+        r: &Request,
+        name: &str,
+        arguments: &Value,
+    ) -> Option<Value> {
+        let reads = self.local.as_ref()?.fast.clone()?;
+        if r.params.get("requestState").is_some() || r.params.get("inputResponses").is_some() {
+            return None;
+        }
+        match fast::serve(&self.daemon, reads.as_ref(), &r.reader, name, arguments).await {
+            Fast::Declined => None,
+            Fast::Answered(answer) => {
+                let output = Value::Object(answer.output);
+                // Under the coding profile the text is the read itself, verbatim; the
+                // structured content stays, as the read's declared output schema requires.
+                let text = if r.profile.plain_workspace_text() {
+                    workspace_text::render(name, &answer.summary, &output).unwrap_or(answer.summary)
+                } else {
+                    answer.summary
+                };
+                Some(json!({
+                    "resultType": "complete",
+                    "isError": false,
+                    "structuredContent": output,
+                    "content": [text_block(text)],
+                    "_meta": self.meta(Map::from_iter([(META_FAST.to_owned(), json!(true))])),
+                }))
+            }
+            Fast::Refused(refusal) => {
+                let mut out = tool_error(
+                    text_of(&refusal),
+                    serde_json::to_value(&refusal).ok(),
+                    "",
+                    None,
+                );
+                out["_meta"][META_FAST] = json!(true);
+                Some(out)
+            }
+        }
+    }
+}

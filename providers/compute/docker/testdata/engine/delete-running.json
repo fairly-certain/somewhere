@@ -1,0 +1,18 @@
+{
+  "recorded_at": "2026-11-10T16:32:40Z",
+  "request": {
+    "headers": {},
+    "method": "DELETE",
+    "path": "/v1.56/containers/feed000000030000000000000000000000000000000000000000000000000000?v=true"
+  },
+  "response": {
+    "body": {
+      "message": "cannot remove container \"feed000000030000000000000000000000000000000000000000000000000000\": container is running: stop the container before removing or force remove"
+    },
+    "headers": {
+      "Api-Version": "1.56",
+      "Content-Type": "application/json"
+    },
+    "status": 409
+  }
+}

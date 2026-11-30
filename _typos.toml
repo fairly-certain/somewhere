@@ -1,0 +1,41 @@
+# Spell check for code and docs: `make spellcheck`.
+
+[files]
+# Dated records of past work quote commit hashes, logs and review text as written.
+# Xcode project files are tool-written and use 24-character hexadecimal object IDs.
+extend-exclude = ["target/", "clients/core/target/", "guest/sw-guestd/target/", "docs/reviews/", "clients/cli/go.sum", "runtime/go.sum", "tools/go.sum", "*.pbxproj"]
+
+[default]
+# Commit hashes and pseudo-version suffixes ("2e01ba5b00f0") contain letter runs that look like words.
+# Timestamped Forge job IDs use a six-character hexadecimal suffix.
+# Kernel IDs (op_, ev_, dec_, dmn_ and the rest) carry a 26-character Crockford base32 ULID,
+# as the evaluation baseline's exported trajectories record them.
+extend-ignore-re = ["[0-9a-f]{7,}", "[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}", "\\b[a-z]{2,4}_[0-9A-HJKMNP-TV-Z]{26}\\b"]
+
+[default.extend-identifiers]
+# e2fsprogs' real filesystem creation command, not the word "make".
+mke2fs = "mke2fs"
+
+[default.extend-words]
+# Quoted Irish school terminology in localisation guidance.
+dalta = "dalta"
+# Management information system abbreviation, not a misspelling of "mid" or "mix".
+MIS = "MIS"
+mis = "mis"
+Mis = "Mis"
+# The tmis shell alias and zsh's `print -Pn` flag.
+tmis = "tmis"
+Pn = "Pn"
+# Valid variant spelling.
+unparseable = "unparseable"
+# Deliberate misspellings that tests feed to the unknown-command and unknown-key suggestions.
+mahcine = "mahcine"
+lsit = "lsit"
+gatway = "gatway"
+timout = "timout"
+admisions = "admisions"
+# A filename that existing prompts and notes refer to by this spelling.
+IMRPOVEMENT = "IMRPOVEMENT"
+# Cloud region / IATA codes used in data-residency inference (Tokyo, Helsinki).
+tyo = "tyo"
+hel = "hel"

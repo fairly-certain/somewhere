@@ -1,0 +1,110 @@
+# Core findings register
+
+
+
+
+
+
+
+reviews in [`docs/reviews/forge-core`](../../../reviews/forge-core/README.md). It leaves out review
+
+
+
+
+
+
+## Isolation and performance
+
+| ID | Finding | Source | Affects | State |
+| --- | --- | --- | --- | --- |
+| F4 | Sample finding F4 | Scenario exercise | Test runtime | open |
+| F27 | Sample finding F27 | Scenario exercise | Test runtime | open |
+| F28 | Sample finding F28 | Scenario exercise | Test runtime | open |
+| F30 | Sample finding F30 | Scenario exercise | Test runtime | open |
+| F36 | Sample finding F36 | Scenario exercise | Test runtime | open |
+| F37 | Sample finding F37 | Scenario exercise | Test runtime | open |
+| F141 | Sample finding F141 | Scenario exercise | Test runtime | open |
+| F169 | Sample finding F169 | Scenario exercise | Test runtime | open |
+| F171 | Sample finding F171 | Scenario exercise | Test runtime | open |
+| F172 | Sample finding F172 | Scenario exercise | Test runtime | open |
+| F173 | Sample finding F173 | Scenario exercise | Test runtime | open |
+
+## Diagnosis
+
+| ID | Finding | Source | Affects | State |
+| --- | --- | --- | --- | --- |
+| F7 | Sample finding F7 | Scenario exercise | Test runtime | open |
+| F8 | Sample finding F8 | Scenario exercise | Test runtime | open |
+| F9 | Sample finding F9 | Scenario exercise | Test runtime | open |
+
+## Durability (M6)
+
+
+
+| ID | Finding | Source | Affects | State |
+| --- | --- | --- | --- | --- |
+| F14 | Sample finding F14 | Scenario exercise | Test runtime | open |
+| F48 | Sample finding F48 | Scenario exercise | Test runtime | open |
+| F49 | Sample finding F49 | Scenario exercise | Test runtime | open |
+| F55 | Sample finding F55 | Scenario exercise | Test runtime | open |
+| F57 | Sample finding F57 | Scenario exercise | Test runtime | open |
+| F58 | Sample finding F58 | Scenario exercise | Test runtime | open |
+| F62 | Sample finding F62 | Scenario exercise | Test runtime | open |
+| F63 | Sample finding F63 | Scenario exercise | Test runtime | open |
+| F64 | Sample finding F64 | Scenario exercise | Test runtime | open |
+| F65 | Sample finding F65 | Scenario exercise | Test runtime | open |
+| F66 | Sample finding F66 | Scenario exercise | Test runtime | open |
+| F67 | Sample finding F67 | Scenario exercise | Test runtime | open |
+| F155 | Sample finding F155 | Scenario exercise | Test runtime | open |
+| F160 | Sample finding F160 | Scenario exercise | Test runtime | open |
+
+## Validation
+
+| ID | Finding | Source | Affects | State |
+| --- | --- | --- | --- | --- |
+| F15 | Sample finding F15 | Scenario exercise | Test runtime | open |
+| F16 | Sample finding F16 | Scenario exercise | Test runtime | open |
+| F17 | Sample finding F17 | Scenario exercise | Test runtime | open |
+| F18 | Sample finding F18 | Scenario exercise | Test runtime | open |
+| F82 | Sample finding F82 | Scenario exercise | Test runtime | open |
+| F138 | Sample finding F138 | Scenario exercise | Test runtime | open |
+| F153 | Sample finding F153 | Scenario exercise | Test runtime | open |
+| F157 | Sample finding F157 | Scenario exercise | Test runtime | open |
+| F168 | Sample finding F168 | Scenario exercise | Test runtime | open |
+| F176 | Sample finding F176 | Scenario exercise | Test runtime | open |
+| F177 | Sample finding F177 | Scenario exercise | Test runtime | open |
+| F179 | Sample finding F179 | Scenario exercise | Test runtime | open |
+| F180 | Sample finding F180 | Scenario exercise | Test runtime | open |
+| F182 | Sample finding F182 | Scenario exercise | Test runtime | open |
+| F183 | Sample finding F183 | Scenario exercise | Test runtime | open |
+| F184 | Sample finding F184 | Scenario exercise | Test runtime | open |
+| F185 | Sample finding F185 | Scenario exercise | Test runtime | open |
+| F186 | Sample finding F186 | Scenario exercise | Test runtime | open |
+| F188 | Sample finding F188 | Scenario exercise | Test runtime | open |
+| F189 | Sample finding F189 | Scenario exercise | Test runtime | open |
+| F190 | Sample finding F190 | Scenario exercise | Test runtime | open |
+
+## Structure and planning
+
+| ID | Finding | Source | Affects | State |
+| --- | --- | --- | --- | --- |
+| F83 | Sample finding F83 | Scenario exercise | Test runtime | open |
+| F84 | Sample finding F84 | Scenario exercise | Test runtime | open |
+| F139 | Sample finding F139 | Scenario exercise | Test runtime | open |
+| F191 | Sample finding F191 | Scenario exercise | Test runtime | open |
+
+## Open items from cut and partly cut slices
+
+| ID | Finding | Source | Affects | State |
+| --- | --- | --- | --- | --- |
+| F19 | Sample finding F19 | Scenario exercise | Test runtime | open |
+| F20 | Sample finding F20 | Scenario exercise | Test runtime | open |
+| F21 | Sample finding F21 | Scenario exercise | Test runtime | open |
+| F23 | Sample finding F23 | Scenario exercise | Test runtime | open |
+| F24 | Sample finding F24 | Scenario exercise | Test runtime | open |
+| F25 | Sample finding F25 | Scenario exercise | Test runtime | open |
+| F26 | Sample finding F26 | Scenario exercise | Test runtime | open |
+| F33 | Sample finding F33 | Scenario exercise | Test runtime | open |
+| F38 | Sample finding F38 | Scenario exercise | Test runtime | open |
+| F39 | Sample finding F39 | Scenario exercise | Test runtime | open |
+| F35 | Sample finding F35 | [requests to the runtime's owner](durability/runtime-requests.md) | Test runtime | open |

@@ -1,0 +1,50 @@
+{
+  "SW_ACCESS_BROKER": {
+    "class": "Transient",
+    "hint": "Read the readiness View for the broker step; swd starts sw-broker again, so send the request again once the step passes."
+  },
+  "SW_ACCESS_CREDENTIAL_SENT": {
+    "class": "Permanent",
+    "hint": "Send the request again without an Authorization, PRIVATE-TOKEN, X-ApiKey or x-api-key header: the broker adds the credential itself; read the access View for the machine's refusals."
+  },
+  "SW_ACCESS_DESTINATION_UNKNOWN": {
+    "class": "Permanent",
+    "hint": "Read the access View for the destinations granted, or the person adds the destination to access.yaml beside config.toml and restarts swd, then grant it with access.grant.v1."
+  },
+  "SW_ACCESS_EPOCH": {
+    "class": "Permanent",
+    "hint": "Read the access View: a machine made again or made from a capture holds no grant of the one before it; grant it with access.grant.v1, and send requests only on the socket open for the machine now."
+  },
+  "SW_ACCESS_METHOD": {
+    "class": "Permanent",
+    "hint": "Read the access View for the methods the grant allows; grant the method with access.grant.v1 if the destination allows it."
+  },
+  "SW_ACCESS_NOT_GRANTED": {
+    "class": "Permanent",
+    "hint": "Grant the machine the destination with access.grant.v1, then send the request again."
+  },
+  "SW_ACCESS_NO_CHANNEL": {
+    "class": "Permanent",
+    "hint": "Read the machines View for a machine whose row names a channel; a machine made before brokered access was configured, or on an instance whose kind takes none, is made again with machine.create.v1."
+  },
+  "SW_ACCESS_PATH": {
+    "class": "Permanent",
+    "hint": "Read the access View for the paths the grant allows; grant the path with access.grant.v1 if the destination allows it."
+  },
+  "SW_ACCESS_SECRET": {
+    "class": "Transient",
+    "hint": "Read the accounts View for the destination's account; the person stores its secret with accounts.set.v1 or sets its environment variable for swd, then retry the same call with the same key."
+  },
+  "SW_ACCESS_UPSTREAM": {
+    "class": "Transient",
+    "hint": "The destination did not answer the broker: read the access View for the destination's last use, then send the request again."
+  },
+  "SW_ACCESS_WIDENED": {
+    "class": "Permanent",
+    "hint": "Grant only the methods and paths the destination allows: leave methods and paths out of access.grant.v1 to take all of the destination's."
+  },
+  "SW_CONTEXT_BOUNDARY_VIOLATION": {
+    "class": "Permanent",
+    "hint": null
+  }
+}

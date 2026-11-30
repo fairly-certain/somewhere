@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{{.Title}}</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body data-refresh-ms="{{.RefreshMS}}">
+<header class="top">
+  <h1>{{.Title}}</h1>
+  <nav><a href="/setup">Linux setup</a></nav>
+  <div class="meta">
+    <span id="generated" aria-live="polite">{{if .GeneratedAt}}updated {{.GeneratedAt}}{{end}}</span>
+    <button id="refresh" type="button" class="button">Refresh now</button>
+  </div>
+</header>
+<main id="fleet" aria-live="polite">
+{{template "fleet.html" .}}
+</main>
+<footer class="foot">
+  <span>somewhere {{.Version}}</span>
+  <a href="/api/fleet">JSON</a>
+</footer>
+<script src="/static/app.js" defer></script>
+</body>
+</html>

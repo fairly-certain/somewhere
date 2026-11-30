@@ -1,0 +1,207 @@
+{
+  "version": "sw.plan.v1",
+  "plan_id": "project:fullstack-demo",
+  "mode": "apply",
+  "steps": [
+    {
+      "id": "setup-1",
+      "capability": "machine.exec.v1",
+      "effect_class": "non_replayable",
+      "after": [],
+      "arguments": {
+        "argv": [
+          "pnpm",
+          "install",
+          "--frozen-lockfile"
+        ],
+        "dir": "app",
+        "machine": "local/dev-1"
+      }
+    },
+    {
+      "id": "setup-2",
+      "capability": "machine.exec.v1",
+      "effect_class": "non_replayable",
+      "after": [
+        "setup-1"
+      ],
+      "arguments": {
+        "argv": [
+          "pnpm",
+          "run",
+          "codegen"
+        ],
+        "dir": "app",
+        "machine": "local/dev-1"
+      }
+    },
+    {
+      "id": "svc-db-ensure",
+      "capability": "machine.service.ensure.v1",
+      "effect_class": "reconcilable_write",
+      "after": [
+        "setup-2"
+      ],
+      "arguments": {
+        "argv": [
+          "sw-preset",
+          "postgres@16"
+        ],
+        "cwd": "app",
+        "env": {
+          "LOG_LEVEL": "debug",
+          "NODE_ENV": "development"
+        },
+        "machine": "local/dev-1",
+        "port": 5432,
+        "ready_argv": [
+          "pg_isready",
+          "-h",
+          "127.0.0.1",
+          "-p",
+          "5432"
+        ],
+        "slot": "db"
+      },
+      "cleanup": {
+        "capability": "machine.service.stop.v1",
+        "effect_class": "reconcilable_write",
+        "arguments": {
+          "machine": "local/dev-1",
+          "slot": "db"
+        }
+      }
+    },
+    {
+      "id": "svc-db-ready",
+      "capability": "machine.service.ready.v1",
+      "effect_class": "repeatable_read",
+      "after": [
+        "svc-db-ensure"
+      ],
+      "arguments": {
+        "argv": [
+          "pg_isready",
+          "-h",
+          "127.0.0.1",
+          "-p",
+          "5432"
+        ],
+        "machine": "local/dev-1",
+        "slot": "db",
+        "timeout_seconds": 15
+      }
+    },
+    {
+      "id": "svc-api-ensure",
+      "capability": "machine.service.ensure.v1",
+      "effect_class": "reconcilable_write",
+      "after": [
+        "svc-db-ready"
+      ],
+      "arguments": {
+        "argv": [
+          "node",
+          "dist/server.js"
+        ],
+        "cwd": "packages/api",
+        "env": {
+          "LOG_LEVEL": "debug",
+          "NODE_ENV": "development",
+          "PORT": "8080"
+        },
+        "machine": "local/dev-1",
+        "memory_max_bytes": 1073741824,
+        "port": 8080,
+        "ready_argv": [
+          "curl",
+          "-fsS",
+          "--max-time",
+          "5",
+          "http://127.0.0.1:8080/healthz"
+        ],
+        "slot": "api"
+      },
+      "cleanup": {
+        "capability": "machine.service.stop.v1",
+        "effect_class": "reconcilable_write",
+        "arguments": {
+          "machine": "local/dev-1",
+          "slot": "api"
+        }
+      }
+    },
+    {
+      "id": "svc-api-ready",
+      "capability": "machine.service.ready.v1",
+      "effect_class": "repeatable_read",
+      "after": [
+        "svc-api-ensure"
+      ],
+      "arguments": {
+        "argv": [
+          "curl",
+          "-fsS",
+          "--max-time",
+          "5",
+          "http://127.0.0.1:8080/healthz"
+        ],
+        "machine": "local/dev-1",
+        "slot": "api",
+        "timeout_seconds": 20
+      }
+    },
+    {
+      "id": "svc-web-ensure",
+      "capability": "machine.service.ensure.v1",
+      "effect_class": "reconcilable_write",
+      "after": [
+        "svc-api-ready"
+      ],
+      "arguments": {
+        "argv": [
+          "pnpm",
+          "--filter",
+          "web",
+          "dev"
+        ],
+        "cwd": "app",
+        "env": {
+          "LOG_LEVEL": "debug",
+          "NODE_ENV": "development"
+        },
+        "machine": "local/dev-1",
+        "port": 5173,
+        "ready_argv": [
+          "node",
+          "esm-verify.mjs"
+        ],
+        "slot": "web"
+      },
+      "cleanup": {
+        "capability": "machine.service.stop.v1",
+        "effect_class": "reconcilable_write",
+        "arguments": {
+          "machine": "local/dev-1",
+          "slot": "web"
+        }
+      }
+    },
+    {
+      "id": "svc-web-ready",
+      "capability": "machine.service.ready.v1",
+      "effect_class": "repeatable_read",
+      "after": [
+        "svc-web-ensure"
+      ],
+      "arguments": {
+        "argv": [
+          "node",
+          "esm-verify.mjs"
+        ],
+        "machine": "local/dev-1",
+        "slot": "web"
+      }
+    }
+  ]
+}

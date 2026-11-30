@@ -1,0 +1,24 @@
+[package]
+name = "sw-provider-apple"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The Apple provider kind: the container tools through the process runner, every call under a deadline, the machines the tools list, their cold start and stop, and the host's checks and capacity."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sw-compute = { path = "../../../core/compute" }
+sw-kernel-types = { path = "../../../core/kernel-types" }
+sw-store = { path = "../../../core/store" }
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+sw-conformance = { path = "../../../testing/conformance" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

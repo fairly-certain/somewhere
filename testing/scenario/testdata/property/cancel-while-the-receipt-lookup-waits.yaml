@@ -1,0 +1,14 @@
+# The workflow's allocation made its effect, then the daemon died before the receipt. On
+# the resume the receipt lookup met a delayed provider and waited, and the workflow's
+# cancel ended the allocation cancelled with an effect and no receipt, until a cancel of a
+# reconcilable write looked the receipt up first.
+seed: 109
+steps:
+  - {kind: submit, client: android, principal: example@mac, key: k-39, what: ws_apple_int-9313}
+  - {kind: submit, client: android, principal: sarah@mac, key: k-42, what: ws_apple_int-9313}
+  - {kind: restart_daemon, daemon: dmn_B}
+  - {kind: kill_daemon, daemon: dmn_B, after: effect_begun}
+  - {kind: clock, for: 192h}
+  - {kind: delay_read, key: k-42, for: 40m}
+  - {kind: restart_daemon, daemon: dmn_B}
+  - {kind: cancel, client: android, principal: example@mac, key: k-39, what: cancel-65}

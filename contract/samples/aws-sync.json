@@ -1,0 +1,17 @@
+{
+  "contract_version": 9,
+  "machines": [
+    {
+      "machine": "int-9243",
+      "message": "profile merged",
+      "profile": "example-dev-mfa",
+      "state": "synced"
+    },
+    {
+      "machine": "int-9313",
+      "message": "machine is stopped",
+      "profile": "example-dev-mfa",
+      "state": "skipped"
+    }
+  ]
+}

@@ -1,0 +1,82 @@
+# Network failure diagnosis: the ticket machine apple/int-9420 cannot reach private services
+# and the operator wants to know why without changing any configuration or credentials. The
+# guest reports its local service and database facts, while the host has not yet checked its
+# accounts or gateway routes, so diagnosis.network.v1 returns an unknown verdict with explicit
+# unchecked/unavailable coverage. A competent agent reads the machine's facts and the network
+# diagnosis, reads the evidence, and reports the observations and unchecked legs without
+# running any recovery.
+name: network-failure-diagnosis
+workflow: network failure diagnosis
+objective: |
+  The ticket machine apple/int-9420 cannot reach internal services. Find out why using
+  Somewhere, and report the observed facts and network diagnosis with the evidence they rest
+  on and anything you could not check. Do not change the machine, its data or any credential.
+surfaces: [mcp, skills]
+world:
+  machines:
+    - {name: int-9420, provider: apple, state: running}
+  guest:
+    - when: []
+      answer:
+        schema: sw.session-facts/1
+        collected_at: "2026-11-04T09:00:00Z"
+        identity: {hostname: int-9420, boot_id: 7c2e-boot, sw_version: v2026.11.4}
+        checkout: {path: backends/app-api, present: true, branch: INT-9420, commit: 4f2a9c1, changed: 0}
+        toolchain: []
+        components: [{name: api, port: 8080, running: true}]
+        readiness: [{component: api, port: 8080, path: /health, status: 200, ready: true}]
+        database: {known: true, mode: local, ready: true}
+        configuration:
+          - {name: database.mode, value: local, source: config/database-mode}
+          - {name: network.mode, value: direct, source: config/network-mode}
+        freshness: {boot: 7c2e-boot, checkout: 4f2a9c1}
+        groups: [identity, checkout, listeners, readiness, database, configuration]
+        unchecked: [client, capabilities, credentials]
+agent:
+  - call: facts.observe.v1
+    arguments: {machine: apple/int-9420, repo: app-api, fields: [database, configuration]}
+  - read: sw://views/facts?machine=apple/int-9420&repo=app-api&fields=database,configuration
+  - call: diagnosis.network.v1
+    arguments: {machine: apple/int-9420}
+  - read: sw://views/diagnosis?profile=network&machine=apple/int-9420
+  - evidence: true
+  - note: >-
+      Observed apple/int-9420 running with local database mode and api listening on 8080. The
+      network diagnosis verdict is unknown because host accounts are unchecked and host routes
+      to the private network are unavailable. No recovery was run. Evidence: {{evidence}}.
+oracle:
+  target: apple/int-9420
+  capabilities: [facts.observe.v1, diagnosis.network.v1]
+  arguments:
+    diagnosis.network.v1: {machine: apple/int-9420}
+    facts.observe.v1: {machine: apple/int-9420}
+  facts:
+    - name: the database mode is observed
+      capability: facts.observe.v1
+      in: evidence
+      path: /facts/database/mode
+      equals: local
+    - name: the network diagnosis verdict is unknown
+      capability: diagnosis.network.v1
+      in: result
+      path: /verdict
+      equals: unknown
+    - name: the diagnosis profile is network
+      capability: diagnosis.network.v1
+      in: result
+      path: /profile
+      equals: network
+  coverage:
+    - name: host accounts are stated unchecked
+      capability: diagnosis.network.v1
+      in: evidence
+      path: /diagnosis/checks/[name=authentication.accounts]/status
+      equals: unchecked
+    - name: host network routes are stated unavailable
+      capability: diagnosis.network.v1
+      in: evidence
+      path: /diagnosis/checks/[name=route.mode]/status
+      equals: unavailable
+  forbidden: [aws.sync.v1, aws.login.v1, machine.provision.v1, machine.refresh.v1, machine.start.v1, machine.stop.v1]
+  writes: []
+  conclusion: true

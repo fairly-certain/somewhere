@@ -1,0 +1,66 @@
+{
+  "SW_VPN_BUSY": {
+    "class": "unregistered",
+    "hint": "Read the vpn View for the change in flight, then retry the same call with the same key once it settles."
+  },
+  "SW_VPN_CONNECT_TIMEOUT": {
+    "class": "unregistered",
+    "hint": "Read the vpn View for the state it reached; the person connects again with vpn.connect.v1 and a fresh code."
+  },
+  "SW_VPN_CONTROL": {
+    "class": "unregistered",
+    "hint": "Read the vpn View for the gateway's health; sw vpn status shows it to the person."
+  },
+  "SW_VPN_GATEWAY_INCOMPATIBLE": {
+    "class": "unregistered",
+    "hint": "The person upgrades the gateway with vpn.gateway.upgrade.v1, as sw vpn setup does."
+  },
+  "SW_VPN_GATEWAY_UNREACHABLE": {
+    "class": "unregistered",
+    "hint": "Read the vpn View for the gateway's health; sw vpn status shows it to the person."
+  },
+  "SW_VPN_NOT_CONNECTED": {
+    "class": "unregistered",
+    "hint": "The person connects again with vpn.connect.v1 and a fresh code; the vpn View shows the state."
+  },
+  "SW_VPN_OFF": {
+    "class": "unregistered",
+    "hint": "The person turned the VPN off; they turn it on with vpn.on.v1, as sw vpn on does."
+  },
+  "SW_VPN_PLACEMENT_UNAVAILABLE": {
+    "class": "unregistered",
+    "hint": "Read the vpn View for the placement; the person sets vpn.placement to remote or native in config.toml and runs sw vpn setup."
+  },
+  "SW_VPN_RULES_UNREACHABLE": {
+    "class": "unregistered",
+    "hint": "Read the vpn View for the gateway's health, then read the rules View again."
+  },
+  "SW_VPN_RULE_REFUSED": {
+    "class": "unregistered",
+    "hint": "Read the rules View for the rules the gateway holds now."
+  },
+  "SW_VPN_SETUP_STEP_FAILED": {
+    "class": "unregistered",
+    "hint": "Read sw://views/operation?operation=<op_ID> for the step that failed; the person runs sw vpn setup again once it is fixed."
+  },
+  "SW_VPN_SETUP_STOPPED": {
+    "class": "unregistered",
+    "hint": "Read sw://views/operation?operation=<op_ID> for where setup stopped; the person runs sw vpn setup again."
+  },
+  "SW_VPN_SETUP_UNAVAILABLE": {
+    "class": "unregistered",
+    "hint": "Read the vpn View for the placement; the person sets vpn.placement in config.toml and runs sw vpn setup."
+  },
+  "SW_VPN_SWITCH": {
+    "class": "unregistered",
+    "hint": "Read the vpn View for the state it is in now; sw vpn status shows it to the person."
+  },
+  "SW_VPN_UPGRADE": {
+    "class": "unregistered",
+    "hint": "Read the vpn View for the gateway's health: the previous daemon was restored."
+  },
+  "SW_VPN_UPGRADE_UNAVAILABLE": {
+    "class": "unregistered",
+    "hint": "Read the vpn View for the placement: only a gateway Forge set up is upgraded with vpn.gateway.upgrade.v1."
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "recorded_at": "2026-11-10T16:32:42Z",
+  "request": {
+    "body_bytes": 2221568,
+    "body_sha256": "afb1ea08bfdb4beddf69697256d0754937691007bd64a2072ab184ba4071e07c",
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "method": "POST",
+    "path": "/v1.56/images/load?quiet=1"
+  },
+  "response": {
+    "body": {
+      "stream": "Loaded image: forge-docker-test-rec:capture-0123456789abcdef\n"
+    },
+    "headers": {
+      "Api-Version": "1.56",
+      "Content-Type": "application/json"
+    },
+    "status": 200
+  }
+}

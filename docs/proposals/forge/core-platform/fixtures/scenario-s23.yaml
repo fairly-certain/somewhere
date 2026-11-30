@@ -1,0 +1,171 @@
+# Scenario S23 as data: "Export a checkpoint and restore it in a second home". The acceptance
+# test of checkpoint export and import under the scenario world (durability/checkpoint-export.md,
+# finding F156). A sealed checkpoint is exported, a second export's daemon dies twice during its
+# runs and the export is found whole under the same key, four damaged copies are refused before
+# anything is activated, and the newer export restores a second daemon in a new home over a
+# provider that holds nothing. A person establishes its ownership, the export the copy held open
+# runs again and finds its directory, and the capture is imported and a machine made from it.
+#
+# The world's export and import run the machines family's own code for the directory, its
+# verification and the import's load. Their arguments name an Operation, the exports folder or a
+# result's member by reference, which the world resolves as the client submits.
+#
+# "With the daemon killed at every journal boundary" is the crash sweep, and "with the power cut
+# at every journal boundary, inside every commit and between the export's file writes" is the
+# power-loss gate. Each checks the thirteen invariants and that every export a daemon reported
+# written still verifies (export_reported_done_verifies).
+
+scenario: S23
+noun: [Operation, Lease]
+gate: [M6]
+
+setup:
+  daemons:
+    - id: dmn_A
+      epoch: 1
+      provider: fake
+      provider_class: authoritative
+      machines: [{ name: fake/int-9700, state: stopped, generation: 5 }]
+  principals:
+    - example@mac
+  saved_approvals:
+    - { principal: example@mac, action: "machine.*", resources: [fake/int-9700, fake/int-9700-restored], scope: user }
+  capabilities:
+    - { name: machine.checkpoint.v1, effect: reconcilable_write }
+    - { name: machine.checkpoint.export.v1, effect: idempotent_write }
+    - { name: machine.checkpoint.import.v1, effect: idempotent_write }
+    - { name: machine.create.v1, effect: idempotent_write }
+    - { name: machine.delete.v1, effect: reconcilable_write }   # the create's compensation
+
+steps:
+  - name: checkpoint the stopped machine, which seals the cursor its capture began at
+    client: cli
+    submit:
+      principal: example@mac
+      key: checkpoint-1
+      capability: machine.checkpoint.v1
+      arguments: { machine: fake/int-9700 }
+    expect:
+      operation_state: { key: checkpoint-1, state: succeeded }
+      checkpoint: { resource: fake/int-9700, sealed: checkpoint-1 }
+      truth: { operation: checkpoint-1, effects: 1 }
+
+  - name: export the sealed checkpoint into the exports folder, which verifies from its own files
+    client: cli
+    submit:
+      principal: example@mac
+      key: export-1
+      capability: machine.checkpoint.export.v1
+      arguments: { checkpoint: { operation: checkpoint-1 }, directory: { exports: dmn_A } }
+    expect:
+      operation_state: { key: export-1, state: succeeded }
+      results:
+        - { key: export-1, at: { /export/found: false, /checkpoint_export/location: present } }
+      exports: [{ key: export-1, verifies: true }]
+      truth: { operation: export-1, action: export, effects: 1 }
+
+  - name: a second checkpoint seals the machine again
+    client: cli
+    submit:
+      principal: example@mac
+      key: checkpoint-2
+      capability: machine.checkpoint.v1
+      arguments: { machine: fake/int-9700 }
+    expect:
+      operation_state: { key: checkpoint-2, state: succeeded }
+      checkpoint: { resource: fake/int-9700, sealed: checkpoint-2 }
+
+  - name: the second export's daemon dies before its first run writes and after its second, and the export is found under its key
+    fault: { kill_runs: { key: export-2, lost: 1, landed: 1 } }
+    client: cli
+    submit:
+      principal: example@mac
+      key: export-2
+      capability: machine.checkpoint.export.v1
+      arguments: { checkpoint: { operation: checkpoint-2 }, directory: { exports: dmn_A } }
+    expect:
+      operation_state: { key: export-2, state: succeeded }
+      results:
+        - { key: export-2, at: { /export/found: true } }
+      exports: [{ key: export-1, verifies: true }, { key: export-2, verifies: true }]
+      truth: { action: checkpoint, effects: 2 }
+
+  - name: a copy of the first export with a byte of its store snapshot flipped is refused before anything is activated
+    restore: { daemon: dmn_A, export: export-1, damage: { file: store.db, kind: flipped_byte } }
+    expect:
+      refusal: { code: failed, reason: SW_CHECKPOINT_EXPORT_DAMAGED, names: store.db }
+      operation_state: { key: export-2, state: succeeded }
+
+  - name: a copy with a byte of its capture flipped is refused, naming the capture
+    restore: { daemon: dmn_A, export: export-1, damage: { file: capture.bin, kind: flipped_byte } }
+    expect:
+      refusal: { code: failed, reason: SW_CHECKPOINT_EXPORT_DAMAGED, names: capture.bin }
+
+  - name: a copy with a byte of its manifest flipped is refused, naming the manifest and its seal
+    restore: { daemon: dmn_A, export: export-1, damage: { file: manifest.json, kind: flipped_byte } }
+    expect:
+      refusal: { code: failed, reason: SW_CHECKPOINT_EXPORT_DAMAGED, names: manifest.json }
+
+  - name: a copy without its capture is refused, naming the missing file
+    restore: { daemon: dmn_A, export: export-1, damage: { file: capture.bin, kind: missing } }
+    expect:
+      refusal: { code: failed, reason: SW_CHECKPOINT_EXPORT_DAMAGED, names: capture.bin is missing }
+      exports: [{ key: export-1, verifies: true }, { key: export-2, verifies: true }]
+
+  - name: the host is lost, and the second export restores a new daemon in a new home that writes nothing
+    restore: { daemon: dmn_A, export: export-2 }
+    expect:
+      operation_state: { key: export-2, state: running }
+      truth: { action: checkpoint, effects: 2 }
+
+  - name: a person establishes ownership, and the export the snapshot held open runs again and finds its directory
+    establish:
+      daemon: dmn_A
+      evidence: The first host is powered off and its tailnet node is removed.
+      author: example@mac
+    expect:
+      operation_state: { key: export-2, state: succeeded }
+      results:
+        - { key: export-2, at: { /export/found: true } }
+      exports: [{ key: export-2, verifies: true }]
+
+  - name: the capture is loaded from the export alone into the new home's provider
+    client: cli
+    submit:
+      principal: example@mac
+      key: import-1
+      capability: machine.checkpoint.import.v1
+      arguments: { export: { result: export-2, at: /export/location } }
+    expect:
+      operation_state: { key: import-1, state: succeeded }
+      results:
+        - { key: import-1, at: { /import/from: present } }
+      truth: { operation: import-1, action: import, effects: 1 }
+
+  - name: a machine is made from the loaded capture
+    client: cli
+    submit:
+      principal: example@mac
+      key: create-1
+      capability: machine.create.v1
+      arguments: { machine: fake/int-9700-restored, from: { result: import-1, at: /import/from } }
+    expect:
+      operation_state: { key: create-1, state: succeeded }
+      truth: { operation: create-1, action: create, effects: 1 }
+
+invariants:
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - accepted_work_has_one_owner
+  - no_second_effect_without_absence
+  - unknown_retains_ownership
+
+pass:
+  - operations.get(key=export-2).state == succeeded
+  - operations.get(key=create-1).state == succeeded
+  - provider.truth.effects(operation=checkpoint-2).count == 1

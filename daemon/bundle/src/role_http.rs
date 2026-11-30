@@ -1,0 +1,411 @@
+//! Shared `deps.http` / `deps.http.part` broker socket forwarding helpers for Protocol 2 role
+//! adapters (both the daemon-side request server used by [`crate::role_session::RoleSession`]
+//! and the process-side [`RoleDeps`] / `UnixHttp` client used by [`crate::serve_role`]).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use jiff::SignedDuration;
+use serde_json::{Value, json};
+use sw_compute::{Clock, HttpRequest, HttpResponse, ProcessError, Transfer, UnixHttp};
+use sw_kernel_types::EffectFuture;
+
+use crate::frame::{Conn, Detail, FAILED, Incoming, RpcError};
+use crate::role_session::{RoleLink, RoleShared};
+use crate::serve::current_call_id;
+use crate::serve_clock::DaemonClock;
+use crate::wire::{
+    self, Bytes, HTTP_LIMIT, PART, WireHttp, WireHttpAnswer, WirePart, WireProcessError,
+    WireTransfer, method,
+};
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn forged(message: impl Into<String>) -> ProcessError {
+    ProcessError::Io {
+        program: "swd".into(),
+        message: message.into(),
+    }
+}
+
+/// Wire dependencies passed to role constructors via `serve_*_with`: the daemon clock, a
+/// `deps.http` broker socket client, and the broker socket path announced in `hello`.
+#[derive(Clone)]
+pub struct RoleDeps {
+    pub clock: Arc<DaemonClock>,
+    pub http: Arc<dyn UnixHttp>,
+    broker: Arc<Mutex<Option<PathBuf>>>,
+}
+
+impl std::fmt::Debug for RoleDeps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoleDeps")
+            .field("broker", &self.broker())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RoleDeps {
+    pub(crate) fn new(
+        conn: Conn,
+        clock: Arc<DaemonClock>,
+        broker: Arc<Mutex<Option<PathBuf>>>,
+    ) -> Self {
+        Self {
+            clock,
+            http: Arc::new(RoleHttpClient { conn }),
+            broker,
+        }
+    }
+
+    /// Returns the broker Unix socket path announced by the daemon in `hello`, if any.
+    pub fn broker(&self) -> Option<PathBuf> {
+        lock(&self.broker).clone()
+    }
+}
+
+#[derive(Debug)]
+struct RoleHttpClient {
+    conn: Conn,
+}
+
+impl UnixHttp for RoleHttpClient {
+    fn request(
+        &self,
+        request: HttpRequest,
+    ) -> EffectFuture<'_, Result<HttpResponse, ProcessError>> {
+        let call = current_call_id();
+        Box::pin(async move {
+            let call = call.ok_or_else(|| forged("an exchange outside any call of the daemon"))?;
+            let limit = request.limit;
+            let in_memory = request.transfer == Transfer::InMemory;
+            let params = json!({
+                "call": call,
+                "request": WireHttp::of(&request),
+            });
+            let answer = self
+                .conn
+                .call_waiting(method::HTTP, params)
+                .await
+                .map_err(|e| forged(format!("deps.http: {e}")))?;
+            let answer: WireHttpAnswer = serde_json::from_value(answer)
+                .map_err(|e| forged(format!("deps.http's answer does not decode: {e}")))?;
+            match answer {
+                WireHttpAnswer::Unanswered(error) => Err(error.into()),
+                WireHttpAnswer::Answered {
+                    status,
+                    headers,
+                    body,
+                    rest,
+                } => {
+                    let mut body = body.0;
+                    if let Some(rest) = rest {
+                        for part in 1.. {
+                            let next = self
+                                .conn
+                                .call_waiting(
+                                    method::HTTP_PART,
+                                    json!({"rest": rest, "part": part}),
+                                )
+                                .await
+                                .map_err(|e| forged(format!("deps.http.part: {e}")))?;
+                            let next: WirePart = serde_json::from_value(next).map_err(|e| {
+                                forged(format!("deps.http.part's answer does not decode: {e}"))
+                            })?;
+                            body.extend(next.body.0);
+                            if in_memory && body.len() > limit {
+                                return Err(forged(format!(
+                                    "the answer is longer than its limit of {limit} bytes"
+                                )));
+                            }
+                            if next.last {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(HttpResponse {
+                        status,
+                        headers,
+                        body,
+                    })
+                }
+            }
+        })
+    }
+}
+
+pub(crate) fn serve_http(shared: &Arc<RoleShared>, link: &RoleLink, request: Incoming) {
+    let refused = |why: String| RpcError {
+        code: FAILED,
+        message: why.clone(),
+        data: Some(Box::new(Detail {
+            code: "refused".into(),
+            reason: wire::PROTOCOL_REASON.to_string(),
+            message: why,
+            ..Detail::default()
+        })),
+    };
+    let checked = (|| -> Result<_, String> {
+        let call = request.params["call"]
+            .as_i64()
+            .ok_or("deps.http names no call")?;
+        let wire: WireHttp = serde_json::from_value(request.params["request"].clone())
+            .map_err(|e| format!("deps.http's request does not decode: {e}"))?;
+        let flights = lock(&shared.flights);
+        let flight = flights
+            .get(&(link.epoch, call))
+            .ok_or_else(|| format!("no role call {call} is in flight"))?;
+        if shared.forbidden.socket.as_deref() == Some(wire.socket.as_path()) {
+            return Err(format!(
+                "{} is the daemon's own; no bundle reaches it",
+                wire.socket.display()
+            ));
+        }
+        let allowed = shared.allowed_sockets.contains(&wire.socket)
+            || link
+                .broker_socket
+                .as_ref()
+                .is_some_and(|s| s == &wire.socket);
+        if !allowed {
+            if shared.forbidden.refuses(&wire.socket) {
+                return Err(format!(
+                    "{} is the daemon's own; no bundle reaches it",
+                    wire.socket.display()
+                ));
+            }
+            return Err(format!(
+                "{} is not an allowed broker socket for bundle {}",
+                wire.socket.display(),
+                shared.bundle
+            ));
+        }
+        if wire.limit > HTTP_LIMIT {
+            return Err(format!("its limit {} passes 1 GiB", wire.limit));
+        }
+        if wire.transfer != WireTransfer::InMemory {
+            return Err("role deps.http supports in-memory bodies only".into());
+        }
+        let http = shared
+            .http
+            .clone()
+            .ok_or_else(|| format!("bundle {} has no client for Unix sockets", shared.bundle))?;
+        let timeout = wire.timeout();
+        Ok((
+            http,
+            shared.clock.clone(),
+            HttpRequest {
+                socket: wire.socket,
+                method: wire.method,
+                path: wire.path,
+                headers: wire.headers,
+                body: wire.body.map(|b| b.0),
+                timeout,
+                limit: usize::try_from(wire.limit).unwrap_or(usize::MAX),
+                transfer: Transfer::InMemory,
+            },
+            flight.ended.subscribe(),
+            call,
+        ))
+    })();
+    let (http, clock, exchange, mut ended, call) = match checked {
+        Ok(checked) => checked,
+        Err(why) => {
+            let _ = link.conn.answer(request.id, Err(refused(why)));
+            return;
+        }
+    };
+    let shared_task = shared.clone();
+    let conn = link.conn.clone();
+    let epoch = link.epoch;
+    let program = exchange.socket.display().to_string();
+    let mut tasks = lock(&shared.http_tasks);
+    while tasks.try_join_next().is_some() {}
+    tasks.spawn_on(
+        async move {
+            let timeout = exchange.timeout;
+            let answer = tokio::select! {
+                answer = bounded(clock.as_ref(), timeout, http.request(exchange)) => answer,
+                () = async { let _ = ended.wait_for(|e| *e).await; } => {
+                    let _ = conn
+                        .answer_waiting(request.id, Err(refused("the call ended".into())))
+                        .await;
+                    return;
+                }
+            };
+            let answer = match answer {
+                None => WireHttpAnswer::Unanswered(WireProcessError::Timeout {
+                    program,
+                    timeout_ms: i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX),
+                }),
+                Some(Err(error)) => WireHttpAnswer::Unanswered(WireProcessError::from(&error)),
+                Some(Ok(response)) => {
+                    let mut body = response.body;
+                    let rest = (body.len() > PART).then(|| {
+                        let tail = body.split_off(PART);
+                        let handle = format!(
+                            "rest-{}",
+                            shared_task.handles.fetch_add(1, Ordering::SeqCst) + 1
+                        );
+                        if let Some(flight) = lock(&shared_task.flights).get_mut(&(epoch, call)) {
+                            flight.rests.insert(
+                                handle.clone(),
+                                tail.chunks(PART).map(<[u8]>::to_vec).collect(),
+                            );
+                        }
+                        handle
+                    });
+                    WireHttpAnswer::Answered {
+                        status: response.status,
+                        headers: response.headers,
+                        body: Bytes(body),
+                        rest,
+                    }
+                }
+            };
+            let _ = conn.answer_waiting(request.id, Ok(json!(answer))).await;
+        },
+        &link.runtime,
+    );
+}
+
+pub(crate) fn serve_http_part(
+    flights: &Mutex<HashMap<(u64, i64), crate::role_session::RoleFlight>>,
+    epoch: u64,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    let rest = params["rest"].as_str().unwrap_or_default();
+    let mut flights = lock(flights);
+    let next = flights
+        .iter_mut()
+        .filter(|((e, _), _)| *e == epoch)
+        .find_map(|(_, f)| {
+            f.rests
+                .get_mut(rest)
+                .map(|parts| (parts.pop_front(), parts.is_empty()))
+        });
+    match next {
+        Some((Some(body), last)) => Ok(json!(WirePart {
+            body: Bytes(body),
+            last,
+        })),
+        _ => Err(RpcError {
+            code: FAILED,
+            message: format!("{rest:?} is no body of a call in flight"),
+            data: None,
+        }),
+    }
+}
+
+async fn bounded<T>(
+    clock: &dyn Clock,
+    timeout: SignedDuration,
+    future: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    if clock.manual() {
+        tokio::select! {
+            answer = future => Some(answer),
+            () = clock.sleep(timeout) => None,
+        }
+    } else {
+        let span = Duration::try_from(timeout).unwrap_or(Duration::ZERO);
+        tokio::time::timeout(span, future).await.ok()
+    }
+}
+
+/// Streams `stream.bytes` as `PART`-sized notifications under `reply_timeout` measured against
+/// `clock` from `call_started`, inserting the `WireArtifactBytes::Streamed` descriptor into
+/// `params`.
+pub(crate) async fn send_stream_parts(
+    link: &RoleLink,
+    id: i64,
+    stream: &crate::role_session::StreamPayload<'_>,
+    params: &mut serde_json::Map<String, Value>,
+    timing: (&dyn Clock, Duration, Duration),
+    action: &sw_compute::Action,
+) -> Result<(), sw_compute::ProviderError> {
+    use sha2::Digest as _;
+    let (clock, call_started, reply_timeout) = timing;
+    let token = format!("role-stream-{}-{id}", link.epoch);
+    let digest: String = sha2::Sha256::digest(stream.bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    for (seq, chunk) in stream.bytes.chunks(PART).enumerate() {
+        let part = crate::wire::Part {
+            call: None,
+            stream: Some(token.clone()),
+            seq: seq as u64,
+            out: None,
+            bytes: Bytes(chunk.to_vec()),
+        };
+        let remaining = reply_timeout.saturating_sub(clock.awake().saturating_sub(call_started));
+        match tokio::time::timeout(
+            remaining,
+            link.conn.notify_waiting(stream.part_method, json!(part)),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                return Err(crate::role_session::not_running(
+                    action,
+                    format!("its payload was not sent: {error}"),
+                ));
+            }
+            Err(_) => {
+                return Err(crate::role_session::not_running(
+                    action,
+                    format!(
+                        "its payload was not sent within {} ms",
+                        reply_timeout.as_millis()
+                    ),
+                ));
+            }
+        }
+    }
+    params.insert(
+        stream.field.into(),
+        json!(crate::role_wire::WireArtifactBytes::Streamed {
+            stream: token,
+            bytes: stream.bytes.len() as u64,
+            sha256: digest,
+        }),
+    );
+    Ok(())
+}
+
+/// Maps a post-send reply timeout to `OutcomeUnknown` for writes and `SW_PROVIDER_READ_FAILED`
+/// for reads/lookups.
+pub(crate) fn reply_timeout_error(
+    class: &crate::role_session::RoleCallClass,
+    bundle: &str,
+    method_name: &str,
+    reply_timeout: Duration,
+    action: sw_compute::Action,
+) -> sw_compute::ProviderError {
+    match class {
+        crate::role_session::RoleCallClass::Write { operation, .. } => {
+            sw_compute::ProviderError::OutcomeUnknown {
+                action,
+                operation: *operation,
+                cause: format!(
+                    "the {bundle} process did not answer {method_name} within {} ms",
+                    reply_timeout.as_millis()
+                ),
+            }
+        }
+        crate::role_session::RoleCallClass::Read { .. }
+        | crate::role_session::RoleCallClass::Lookup { .. } => sw_compute::ProviderError::Failed {
+            reason: sw_compute::reason::SW_PROVIDER_READ_FAILED,
+            message: format!(
+                "the {bundle} process did not answer {method_name} within {} ms",
+                reply_timeout.as_millis()
+            ),
+        },
+    }
+}

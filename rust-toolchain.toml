@@ -1,0 +1,13 @@
+# The Rust toolchain of every build in this checkout: the workspace's floor, `rust-version` in
+# Cargo.toml (docs/proposals/forge/core-platform/rust-workspace.md, "The floor"). rustup reads
+# it in every checkout, worktree, pre-commit snapshot, harness source tree and CI job, and
+# installs the toolchain, the components and the target below on first use when they are
+# missing, the Mac included. The floor rises in one commit with Cargo.toml and the workflows'
+# pins. `cargo +nightly` overrides it for the fuzz crate in fuzz/.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
+# The static guest agent, sw-guestd (make guestd-rust). The host's own target needs
+# no entry: the Mac's aarch64-apple-darwin comes with its toolchain.
+targets = ["x86_64-unknown-linux-musl"]

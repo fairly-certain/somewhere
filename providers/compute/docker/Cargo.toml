@@ -1,0 +1,57 @@
+[package]
+name = "sw-provider-docker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The Docker provider kind: a typed client of the Docker Engine API on its Unix socket, the containers that carry the instance's own label, their reconcilable create, start, stop, capture and delete, commands in a running container, and a restore from a capture."
+license.workspace = true
+publish.workspace = true
+# The bundle's publisher, which the SDK reads from the package.
+authors = ["somewhere"]
+
+[[bin]]
+name = "sw-kind-docker"
+path = "src/main.rs"
+
+[dependencies]
+sw-compute = { path = "../../../core/compute" }
+sw-kernel-types = { path = "../../../core/kernel-types" }
+# The kind is one implementation of forge_sdk::Kind, which serves it as a provider bundle's
+# process and writes its manifest (K3).
+sw-sdk = { path = "../../../sdk/rust" }
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# An attempt's key on the engine is a digest of its Operation.
+sha2.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# Direct OS effective-UID accessor for Unix socket ownership checks.
+libc.workspace = true
+
+[dev-dependencies]
+# The conformance suite through the bundle's executable as a real process (K2).
+sw-bundle = { path = "../../../daemon/bundle", features = ["testing"] }
+sw-conformance = { path = "../../../testing/conformance" }
+tempfile.workspace = true
+# The live run speaks to the engine through the same hyper client forged hands a kind.
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "time"] }
+
+# The workspace's lints with unsafe code denied rather than forbidden: socket.rs's euid helper
+# reads the process effective UID directly with libc::geteuid() and carries its SAFETY comment.
+# boundary.toml records the override.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+print_stdout = "deny"
+undocumented_unsafe_blocks = "deny"

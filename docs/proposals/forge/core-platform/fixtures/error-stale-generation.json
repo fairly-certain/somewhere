@@ -1,0 +1,13 @@
+{
+  "contract_version": 9,
+  "error": {
+    "code": "stale-generation",
+    "reason": "SW_PRECONDITION_GENERATION",
+    "message": "int-9313 changed after this plan was made.",
+    "hint": "Read the machine again and submit a new plan. Nothing was changed.",
+    "actions": [
+      { "kind": "view", "title": "Read int-9313 again", "view": "machine", "arguments": { "machine": "apple/int-9313" } }
+    ],
+    "generation": { "subject": "resource", "id": "res_apple_int-9313", "expected": 14, "current": 15 }
+  }
+}

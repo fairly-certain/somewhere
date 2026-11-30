@@ -1,0 +1,99 @@
+# The default policy layer shipped with the build (kernel.md, Decision): it allows
+# repeatable reads and asks for writes by people and agent runs, so a fresh install works and
+# every grant is still a statement. The ask names its principals in its own selector rather
+# than meeting a competing allow, so a daemon's own write is decided by the daemon statement
+# alone. It also lets a daemon run its own kernel Operations, its lifetime, its heartbeat,
+# the compaction of its log and its modules' lifecycle (kernel.module.*), and records the proxies it carries for a person to another
+# daemon and admits from one (kernel.delegation.proxy.v1), and denies them to people and
+# agent runs. Enrolling and revoking
+# a daemon (kernel.daemon.enroll.v1 and kernel.daemon.revoke.v1) are a person's writes, so
+# they ask like any other, and no daemon runs them for itself. Information placement is a read too, except that secret content
+# never transfers to a model provider (evidence.go). A daemon may stop a machine, as its idle
+# sweep does for one idle past machines.idle_timeout, and may reset a pool member after its
+# borrow settled: revoke its grants, revert it to its clean checkpoint and start it. A provider bundle's class is
+# raised only by a person who answers the ask each time (module.class.v1, K4): the ask offers no always, and an agent
+# run's request is denied. Any other question matches nothing here, and a final none is deny.
+layer: default
+version: 1
+statements:
+  - id: reads-allow
+    when:
+      effect_class: repeatable_read
+    effect: allow
+    reason: "A repeatable read changes nothing."
+
+  - id: agents-do-not-raise-a-module-class
+    when:
+      principal: "agent:*"
+      action: module.class.v1
+    effect: deny
+    reason: "A bundle's class is the strongest thing it can be given: a person raises it for one build, having read its conformance report. An agent run cannot."
+
+  - id: a-person-raises-a-module-class
+    when:
+      principal: "*@*"
+      action: module.class.v1
+    effect: ask
+    ask:
+      replies: [once, reject]
+      deadline: 1h
+      on_expiry: deny
+    reason: "A person answers each raise of a bundle's class: the ask offers no always, so no saved approval comes of it."
+
+  - id: writes-ask
+    when:
+      principal: ["*@*", "agent:*"]
+      effect_class: [idempotent_write, reconcilable_write, non_replayable]
+    effect: ask
+    ask:
+      replies: [once, always, reject]
+      deadline: 1h
+      on_expiry: deny
+    reason: "A write by a person or an agent run needs a person until a statement allows it. A daemon's own writes have nobody to answer an ask; only the statement for its own kernel Operations allows them."
+
+  - id: daemon-runs-its-own-kernel-operations
+    when:
+      principal: "dmn_*"
+      action: ["kernel.daemon.lifetime.v1", "kernel.daemon.heartbeat.v1", "kernel.daemon.quarantine.v1", "kernel.delegation.proxy.v1", "kernel.log.*", "kernel.module.*"]
+    effect: allow
+    reason: "A daemon runs its own lifetime, heartbeat, quarantine of a duplicate peer claim, proxy records, log compaction and module lifecycle; the kernel admits them only from that daemon."
+
+  - id: people-and-agents-do-not-run-daemon-operations
+    when:
+      principal: ["*@*", "agent:*"]
+      action: ["kernel.daemon.lifetime.v1", "kernel.daemon.heartbeat.v1", "kernel.daemon.quarantine.v1", "kernel.delegation.proxy.v1", "kernel.log.*", "kernel.module.start.v1", "kernel.module.drain.v1", "kernel.module.stop.v1", "kernel.module.uninstall.v1"]
+    effect: deny
+    reason: "A daemon's lifetime, heartbeat, quarantines, proxy records, log compaction and module lifecycle are its own; a person or an agent run cannot submit them."
+
+  - id: no-secrets-to-model-providers
+    when:
+      action: information.transfer
+      destination: "model:*"
+      facts:
+        content_class: secret
+    effect: deny
+    reason: "Protected content never leaves for a model provider; each read of it is decided again."
+
+  - id: daemon-sleeps-idle-machines
+    when:
+      principal: "dmn_*"
+      action: machine.stop.v1
+    effect: allow
+    reason: "A daemon stops the machines its idle sweep (machine.idle-sweep.v1) finds idle past machines.idle_timeout. The owner turns the sweep off with machines.idle_timeout 0, or makes these stops ask or denies them in policy.yaml."
+
+  - id: daemon-resets-pool-members
+    when:
+      principal: "dmn_*"
+      action: ["pool.reset.v1", "access.revoke.v1", "machine.revert.v1", "machine.stage.revert.v1", "machine.start.v1"]
+    effect: allow
+    reason: "A daemon resets a pool member after the borrow that lent it settled: the pool's read (pool.observe.v1) submits pool.reset.v1, which revokes the member's grants, reverts it to its clean checkpoint and starts it. The owner makes these ask or denies them in policy.yaml."
+
+  - id: project-requires-trust-ask
+    when:
+      action: work.project.approve.v1
+    effect: ask
+    ask:
+      replies: [once, always, reject]
+      deadline: 1h
+      on_expiry: deny
+    reason: "Untrusted repository [requires] or blueprint changes require an explicit digest-keyed approval before secrets, broker destinations, VPN, or paid providers are granted."

@@ -1,0 +1,15 @@
+{
+  "recorded_at": "2026-11-14T00:05:15Z",
+  "request": {
+    "headers": {},
+    "method": "POST",
+    "path": "/v1.56/containers/forge-docker-test-rec-int-1-r0123abcd/rename?name=forge-docker-test-rec-int-1"
+  },
+  "response": {
+    "body": null,
+    "headers": {
+      "Api-Version": "1.56"
+    },
+    "status": 204
+  }
+}

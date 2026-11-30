@@ -1,0 +1,16 @@
+{
+  "contract_version": 9,
+  "infrastructure": {
+    "disk": {
+      "id": "7022539709742980486",
+      "name": "forge-work-vpn-boot"
+    },
+    "machine_type": "e2-micro",
+    "project": "forge-work-vpn",
+    "provider": "gcp",
+    "provider_state": "RUNNING",
+    "state": "running",
+    "zone": "europe-west2-a"
+  },
+  "vpn_reachable": false
+}

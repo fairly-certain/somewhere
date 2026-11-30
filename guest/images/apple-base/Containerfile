@@ -1,0 +1,100 @@
+FROM ubuntu:24.04
+
+ENV container=container \
+    DEBIAN_FRONTEND=noninteractive \
+    MISE_DATA_DIR=/opt/somewhere/mise \
+    SDKMAN_DIR=/opt/somewhere/sdkman \
+    PATH=/opt/somewhere/mise/shims:/opt/somewhere/sdkman/candidates/maven/3.9.16/bin:/opt/somewhere/sdkman/candidates/java/21.0.12-amzn/bin:/opt/somewhere/uv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# The image contains the shareable toolchain, never repositories, a database dump or credentials.
+RUN apt-get update && apt-get upgrade -y && \
+    apt-get install -y --no-install-recommends \
+      dbus systemd systemd-sysv openssh-server sudo ca-certificates curl wget git \
+      build-essential zip unzip xz-utils file man-db vim-tiny \
+      iproute2 iputils-ping net-tools psmisc procps socat netcat-openbsd \
+      python3 python3-venv python3-pip python-is-python3 \
+      postgresql postgresql-client memcached adb \
+      zsh tmux jq ripgrep fd-find bat fzf tree direnv gh glab \
+      gnupg rsync docker.io docker-compose-v2 && \
+    rm -rf /var/lib/apt/lists/*
+
+# Pin and verify mise for both Apple-container architectures.
+RUN case "$(dpkg --print-architecture)" in \
+      amd64) mise_arch=x64; mise_sha=23ba592fcbc61f057e2b82c1eafd085832712ba0c759b714ca16cd06babca378 ;; \
+      arm64) mise_arch=arm64; mise_sha=cf2900bfb4279f8d8f8a19d5c27bf1bde826b3e742182f3f67511c588498c786 ;; \
+      *) exit 1 ;; \
+    esac && \
+    curl --fail --location --silent --show-error \
+      "https://github.com/jdx/mise/releases/download/v2026.11.9/mise-v2026.11.9-linux-${mise_arch}.tar.gz" -o /tmp/mise.tar.gz && \
+    echo "$mise_sha  /tmp/mise.tar.gz" | sha256sum --check - && \
+    tar -xzf /tmp/mise.tar.gz -C /tmp && \
+    install -m 755 /tmp/mise/bin/mise /usr/local/bin/mise && \
+    rm -rf /tmp/mise /tmp/mise.tar.gz && \
+    MISE_GLOBAL_CONFIG_FILE=/etc/mise/config.toml mise use --global node@26.8.1 && \
+    MISE_GLOBAL_CONFIG_FILE=/etc/mise/config.toml mise settings add idiomatic_version_file_enable_tools node && \
+    eval "$(mise env --shell bash)" && \
+    npm install -g --force \
+      pnpm@12.6.0 corepack@0.36.0 bun@1.4.3 \
+      @ast-grep/cli@0.45.3 \
+      @openai/codex@0.153.4 \
+      @anthropic-ai/claude-code@2.1.281 \
+      @earendil-works/pi-coding-agent@0.85.1 \
+      @oh-my-pi/pi-coding-agent@18.1.14 \
+      agent-browser@0.36.0 && \
+    corepack prepare pnpm@12.6.0 --activate && \
+    mise reshim
+
+# Keep these in step with the toolchain defaults in cli/internal/assets/default-config.yaml
+# (selected services use Java 11, 17 and 25); config's containerfile_test.go checks it.
+RUN curl -fsSL https://get.sdkman.io | bash && \
+    source "$SDKMAN_DIR/bin/sdkman-init.sh" && \
+    sdk install java 8.0.462-amzn && \
+    sdk install java 21.0.12-amzn && \
+    sdk install java 11.0.25-tem && \
+    sdk install java 17.0.13-tem && \
+    sdk install java 25.0.1.0+8-amzn && \
+    sdk install maven 3.9.16 && \
+    sdk default java 21.0.12-amzn
+
+RUN python3 -m venv /opt/somewhere/uv && \
+    /opt/somewhere/uv/bin/pip install --no-cache-dir uv==0.13.5
+
+# Shared read-only oh-my-zsh for the guest ~/.zshrc (zshrc.vm keeps caches in the user's home).
+RUN git init -q /opt/somewhere/oh-my-zsh && \
+    git -C /opt/somewhere/oh-my-zsh fetch -q --depth 1 https://github.com/ohmyzsh/ohmyzsh.git 74965c96098134b192f00084f966b4b02438a739 && \
+    git -C /opt/somewhere/oh-my-zsh checkout -q FETCH_HEAD && \
+    git clone -q --depth 1 --branch 0.8.0 https://github.com/zsh-users/zsh-syntax-highlighting \
+      /opt/somewhere/oh-my-zsh/custom/plugins/zsh-syntax-highlighting && \
+    rm -rf /opt/somewhere/oh-my-zsh/.git /opt/somewhere/oh-my-zsh/custom/plugins/zsh-syntax-highlighting/.git
+
+# Apple creates the Mac user with gid 20, which Ubuntu calls dialout. Match macOS, where 20 is
+# staff: move dialout (udev assigns it by name) and renumber staff, whose only file is /var/local.
+RUN groupmod -g 997 dialout && \
+    groupmod -g 20 staff && \
+    chgrp staff /var/local
+
+# Apple container machines boot the image's init system and create the matching Mac user.
+RUN : >/etc/machine-id && : >/var/lib/dbus/machine-id && \
+    systemctl set-default multi-user.target && \
+    systemctl mask \
+      dev-hugepages.mount sys-fs-fuse-connections.mount \
+      systemd-update-utmp.service systemd-tmpfiles-setup.service \
+      console-getty.service && \
+    systemctl disable ssh.service postgresql.service memcached.service
+
+COPY sshd.conf /etc/ssh/sshd_config.d/99-somewhere-local.conf
+COPY profile.sh /etc/profile.d/somewhere-toolchain.sh
+COPY mvn-wrapper /usr/local/bin/mvn
+
+RUN chmod 755 /usr/local/bin/mvn && \
+    for tool in node npm npx pnpm corepack bun codex claude pi omp agent-browser ast-grep; do \
+      ln -s "/opt/somewhere/mise/shims/$tool" "/usr/local/bin/$tool"; \
+    done && \
+    for tool in java javac jar; do \
+      ln -s "/opt/somewhere/sdkman/candidates/java/21.0.12-amzn/bin/$tool" "/usr/local/bin/$tool"; \
+    done && \
+    ln -s /opt/somewhere/uv/bin/uv /usr/local/bin/uv
+
+CMD ["/sbin/init"]

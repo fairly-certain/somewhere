@@ -1,0 +1,19 @@
+[package]
+name = "sw-boundary"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The workspace dependency check: cargo metadata and the member manifests against boundary.toml, as a test; and the public API listings of the surface crates."
+license.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+prettyplease.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+syn.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

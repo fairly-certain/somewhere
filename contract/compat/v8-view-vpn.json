@@ -1,0 +1,55 @@
+{
+  "budget": {
+    "bytes": 16384,
+    "rows": 100
+  },
+  "contract_version": 9,
+  "coverage": [
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "vpn/native",
+      "status": "checked"
+    }
+  ],
+  "cursor": "dmn_00000000000000000000000001:1:33",
+  "fold": "sha256:4e8c233175ea636a7914166949c492ba5eb62d8ae00bdf192e5c972e49e3ebd5",
+  "omissions": {
+    "rows": 0
+  },
+  "rows": [
+    {
+      "changes": 0,
+      "current": {
+        "kind": "placement",
+        "placement": {
+          "contract_version": 9,
+          "gateway_running": true,
+          "health": {
+            "ok": true,
+            "problems": [],
+            "services": {
+              "forge-vpn-dns": "active"
+            }
+          },
+          "placement": "native",
+          "vpn": {
+            "contract_version": 9,
+            "desired_connected": true,
+            "state": "connected"
+          }
+        }
+      },
+      "freshness": "current",
+      "key": "placement",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "previous": null,
+      "received_at": "2026-11-03T15:04:05Z",
+      "runs": 1,
+      "source": "vpn/native"
+    }
+  ],
+  "view": "vpn"
+}

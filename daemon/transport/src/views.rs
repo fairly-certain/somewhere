@@ -1,0 +1,316 @@
+//! Reading a View for a caller, which `GET /v1/views/{name}` and the MCP export's
+//! `resources/read` share: who reads, under which delegation, the kernel's Views and the
+//! export View's adapters, and the read recorded on a delegated run's grant.
+//!
+//! A run reads under the grant the `Sw-Delegation` header names: the transport admits it
+//! only for the person the grant acts for, checks that the grant holds, reads as the run,
+//! and records what the run was answered on the grant, the View, the digest of the read's
+//! arguments, the bytes and the cursor, so an export counts what the run read.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+use sw_core::Daemon;
+use sw_kernel::delegation::{Acting, Read};
+use sw_kernel::{
+    Budget, Code, ContextId, DecisionId, Delegation, OperationId, Principal, Reason, Refusal,
+    ViewPage, ViewRequest,
+};
+
+use crate::errors;
+use crate::export::{self, Format};
+use crate::guard::Caller;
+
+/// Who reads: the socket's person, or the run whose grant the delegation header names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reader {
+    pub principal: Principal,
+    pub delegation: Option<Delegation>,
+}
+
+/// When `daemon`'s heartbeat last ran: its recurring Operation's newest result, none while
+/// it runs none.
+pub async fn heartbeat_at(daemon: &Daemon) -> Option<jiff::Timestamp> {
+    let key = sw_kernel::IntentKey::new("heartbeat").ok()?;
+    let id = daemon
+        .by_key(
+            sw_kernel::Scope::root(Principal::Daemon(daemon.info().id)),
+            key,
+        )
+        .await
+        .ok()??;
+    let read = daemon.operation(id).await.ok()??;
+    let seq = read.record.result_seq?;
+    read.journal.iter().find(|e| e.seq == seq).map(|e| e.at)
+}
+
+/// The reader a request names: the peer's person, or, with a delegation header, the run
+/// its grant delegated to, which must act for the peer and hold now.
+pub async fn reader(
+    daemon: &Daemon,
+    caller: &Caller,
+    delegation: Option<&str>,
+) -> Result<Reader, Refusal> {
+    let Some(granted_by) = delegation.map(str::trim).filter(|d| !d.is_empty()) else {
+        return Ok(Reader {
+            principal: caller.principal.clone(),
+            delegation: None,
+        });
+    };
+    let decision: DecisionId = granted_by.parse().map_err(|e| {
+        Refusal::new(
+            Code::Failed,
+            Reason::new("SW_REQUEST_DELEGATION"),
+            format!("the delegation header names a grant's Decision, dec_…: {e}"),
+        )
+    })?;
+    let grant = daemon
+        .grant(decision)
+        .await
+        .map_err(|e| errors::refusal_of(&e))?;
+    if grant.delegation.for_person != caller.principal {
+        return Err(Refusal::new(
+            Code::DecisionDenied,
+            Reason::new("SW_REQUEST_PRINCIPAL"),
+            format!(
+                "{} acts for {}, and the caller is {}",
+                grant.run, grant.delegation.for_person, caller.principal
+            ),
+        ));
+    }
+    daemon
+        .check_delegation(grant.run.clone(), grant.delegation.clone(), Acting::Reading)
+        .await
+        .map_err(|e| errors::refusal_of(&e))?;
+    Ok(Reader {
+        principal: grant.run,
+        delegation: Some(grant.delegation),
+    })
+}
+
+/// Extracts View query arguments from the generated `GetViewQuery` parameters.
+pub fn query_arguments(query: &crate::routes::GetViewQuery) -> BTreeMap<String, String> {
+    let capability = query
+        .capability
+        .as_ref()
+        .and_then(|c| serde_json::to_value(c).ok())
+        .and_then(|v| v.as_str().map(str::to_owned));
+    [
+        ("subject", query.subject.clone()),
+        ("ref", query.r#ref.clone()),
+        ("selector", query.selector.clone()),
+        ("terms", query.terms.clone()),
+        ("domain", query.domain.clone()),
+        ("target", query.target.clone()),
+        ("capability", capability),
+        ("format", query.format.clone()),
+        ("freshness", query.freshness.clone()),
+        ("active_only", query.active_only.map(|v| v.to_string())),
+        (
+            "max_age",
+            query
+                .max_age
+                .filter(|&secs| secs >= 0)
+                .map(|secs| secs.to_string()),
+        ),
+        (
+            "wait",
+            query
+                .wait
+                .filter(|&secs| secs >= 0)
+                .map(|secs| secs.to_string()),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| Some((k.to_owned(), v?)))
+    .collect()
+}
+
+/// One View read: its name, the Operation it names, its arguments, its budget, the row
+/// it reads on from, and the Context it is scoped to.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Query {
+    pub name: String,
+    pub operation: Option<OperationId>,
+    pub arguments: BTreeMap<String, String>,
+    pub budget: Budget,
+    pub offset: usize,
+    pub context: ContextId,
+}
+
+/// The digest of what a read asked, which its record on the grant names.
+fn arguments_digest(query: &Query) -> Result<sw_digest::Digest<sw_digest::Payload>, Refusal> {
+    let mut asked = json!({
+        "view": query.name,
+        "operation": query.operation.map(|o| o.to_string()),
+        "arguments": query.arguments,
+        "offset": query.offset,
+    });
+    if !query.context.is_default()
+        && let Some(obj) = asked.as_object_mut()
+    {
+        obj.insert("context".into(), json!(query.context.as_str()));
+    }
+    sw_digest::digest::<sw_digest::Payload>(&asked.to_string())
+        .map_err(|e| Refusal::new(Code::Failed, Reason::new("SW_DAEMON_ERROR"), e.to_string()))
+}
+
+/// The export View: one row, the tree's journal written in the format asked.
+async fn export_page(daemon: &Daemon, query: &Query) -> Result<ViewPage, Refusal> {
+    let operation = query.operation.ok_or_else(|| {
+        Refusal::new(
+            Code::Failed,
+            sw_kernel::reason::SW_OPERATION_UNKNOWN,
+            "the export View takes operation=<op_ ID> and format=atif or otlp-json",
+        )
+    })?;
+    let format = Format::parse(
+        query
+            .arguments
+            .get("format")
+            .map_or(sw_kernel::export::FORMAT_ATIF, String::as_str),
+    )?;
+    let tree = daemon
+        .export(operation)
+        .await
+        .map_err(|e| errors::refusal_of(&e))?;
+    let bytes = query.budget.bytes.unwrap_or(1 << 20).min(1 << 20);
+    let row = export::row(&tree, format, bytes)?;
+    let fold = sw_digest::digest::<sw_digest::Fold>(
+        &json!({"view": "export", "fold": "kernel.v1", "revision": format.revision()}).to_string(),
+    )
+    .map_err(|e| Refusal::new(Code::Failed, Reason::new("SW_DAEMON_ERROR"), e.to_string()))?;
+    let cursor = tree
+        .entries
+        .iter()
+        .map(|e| e.seq)
+        .max()
+        .map(|seq| sw_kernel::Cursor {
+            authority: tree.daemon,
+            epoch: daemon.info().epoch,
+            seq,
+        })
+        .unwrap_or(crate::stream::now(daemon).await);
+    Ok(ViewPage {
+        view: "export".into(),
+        fold,
+        cursor,
+        budget: Budget {
+            rows: None,
+            bytes: Some(bytes),
+        },
+        rows: vec![row],
+        coverage: vec![sw_kernel::Coverage {
+            source: tree.daemon.to_string(),
+            status: sw_kernel::CoverageStatus::Checked,
+            freshness: sw_kernel::Freshness::Current,
+            complete: true,
+            observed_at: None,
+            received_at: None,
+            detail: None,
+        }],
+        omissions: sw_kernel::Omissions::default(),
+        skipped: Vec::new(),
+        scope: None,
+        current: None,
+        contradictions: Vec::new(),
+        evidence: Vec::new(),
+        arguments: Some(json!({"operation": operation.to_string(), "format": format.name()})),
+    })
+}
+
+/// Reads one View for `reader` and records the read on its grant when it is a run's. The
+/// answer is the View as the contract writes it, the `readiness` View brought to the moment
+/// of the read by `live` when the composition gives one.
+pub async fn read(
+    daemon: &Daemon,
+    reader: &Reader,
+    query: Query,
+    live: Option<&dyn crate::server::Readiness>,
+) -> Result<Value, Refusal> {
+    let page = if query.name == "export" {
+        export_page(daemon, &query).await?
+    } else {
+        let request = ViewRequest {
+            view: query.name.clone(),
+            operation: query.operation,
+            budget: query.budget,
+            offset: query.offset,
+            principal: Some(reader.principal.clone()),
+            delegation: reader.delegation.clone(),
+            arguments: query.arguments.clone(),
+            context: query.context.clone(),
+        };
+        let requested_max_age = request
+            .max_age_seconds()
+            .or_else(|| (request.freshness() == Some("current")).then_some(0));
+        if let Some(max_age_secs) = requested_max_age
+            && reader.delegation.is_none()
+        {
+            let wait_secs = request.wait_seconds().unwrap_or(5);
+            let _ = daemon
+                .refresh_view_if_stale(
+                    &query.name,
+                    max_age_secs,
+                    wait_secs,
+                    reader.principal.clone(),
+                )
+                .await;
+        }
+        let mut page = daemon
+            .catalogue_view(request)
+            .await
+            .map_err(|e| errors::refusal_of(&e))?;
+        if query.name == "readiness" {
+            crate::mapping::readiness(
+                &mut page,
+                query.arguments.get("subject").map(String::as_str),
+                live,
+                daemon.now(),
+            );
+        }
+        if query.name == "peers" {
+            crate::mapping::peers(&mut page);
+        }
+        page
+    };
+    let wire = crate::mapping::view(&page)
+        .and_then(serde_json::to_value)
+        .map_err(|e| Refusal::new(Code::Failed, Reason::new("SW_DAEMON_ERROR"), e.to_string()))?;
+    if let Some(delegation) = &reader.delegation {
+        record(
+            daemon,
+            reader,
+            delegation,
+            &query,
+            wire.to_string().len(),
+            page.cursor,
+        )
+        .await?;
+    }
+    Ok(wire)
+}
+
+/// Records what a run was answered on its grant.
+pub async fn record(
+    daemon: &Daemon,
+    reader: &Reader,
+    delegation: &Delegation,
+    query: &Query,
+    bytes: usize,
+    cursor: sw_kernel::Cursor,
+) -> Result<(), Refusal> {
+    let read = Read {
+        run: reader.principal.clone(),
+        delegation: delegation.clone(),
+        acting: Acting::Reading,
+        view: query.name.clone(),
+        arguments_digest: arguments_digest(query)?,
+        bytes: bytes as u64,
+        cursor,
+    };
+    daemon
+        .record_read(read)
+        .await
+        .map_err(|e| errors::refusal_of(&e))
+}

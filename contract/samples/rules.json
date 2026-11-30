@@ -1,0 +1,17 @@
+{
+  "contract_version": 9,
+  "direct_dns_server": "1.1.1.1",
+  "direct_domains": [
+    "secure-access-office.tools.acme.example"
+  ],
+  "dns_address": "100.64.0.1",
+  "dns_domains": [],
+  "proxy_domains": [
+    "acme.example",
+    "corp.example.com"
+  ],
+  "routes": [
+    "10.101.134.75/32"
+  ],
+  "synthetic_prefix": "198.18.0.0/16"
+}

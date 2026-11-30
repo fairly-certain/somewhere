@@ -1,0 +1,4160 @@
+[
+  {
+    "case": "observe, native",
+    "receipt": {
+      "native": {
+        "answered": true,
+        "placement": "native",
+        "switch": "on"
+      },
+      "output": {
+        "rows": [
+          {
+            "kind": "placement",
+            "placement": {
+              "contract_version": 8,
+              "gateway_running": true,
+              "health": {
+                "ok": true,
+                "problems": [],
+                "services": {
+                  "sw-vpnd": "active"
+                },
+                "tunnel": "up",
+                "vpn_dns": "ok"
+              },
+              "placement": "native",
+              "vpn": {
+                "contract_version": 8,
+                "desired_connected": true,
+                "state": "connected"
+              }
+            }
+          },
+          {
+            "kind": "switch",
+            "switch": {
+              "detail": "on: the tunnel on this computer is up and the gateway answers work names.",
+              "state": "on"
+            }
+          }
+        ],
+        "source": "vpn/native"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The native gateway on vpn/native: the work VPN is on and connected."
+    }
+  },
+  {
+    "case": "observe, native, members it ignores",
+    "receipt": {
+      "native": {
+        "answered": true,
+        "placement": "native",
+        "switch": "on"
+      },
+      "output": {
+        "rows": [
+          {
+            "kind": "placement",
+            "placement": {
+              "contract_version": 8,
+              "gateway_running": true,
+              "health": {
+                "ok": true,
+                "problems": [],
+                "services": {
+                  "sw-vpnd": "active"
+                },
+                "tunnel": "up",
+                "vpn_dns": "ok"
+              },
+              "placement": "native",
+              "vpn": {
+                "contract_version": 8,
+                "desired_connected": true,
+                "state": "connected"
+              }
+            }
+          },
+          {
+            "kind": "switch",
+            "switch": {
+              "detail": "on: the tunnel on this computer is up and the gateway answers work names.",
+              "state": "on"
+            }
+          }
+        ],
+        "source": "vpn/native"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The native gateway on vpn/native: the work VPN is on and connected."
+    }
+  },
+  {
+    "case": "observe, native, a sequence it ignores",
+    "receipt": {
+      "native": {
+        "answered": true,
+        "placement": "native",
+        "switch": "on"
+      },
+      "output": {
+        "rows": [
+          {
+            "kind": "placement",
+            "placement": {
+              "contract_version": 8,
+              "gateway_running": true,
+              "health": {
+                "ok": true,
+                "problems": [],
+                "services": {
+                  "sw-vpnd": "active"
+                },
+                "tunnel": "up",
+                "vpn_dns": "ok"
+              },
+              "placement": "native",
+              "vpn": {
+                "contract_version": 8,
+                "desired_connected": true,
+                "state": "connected"
+              }
+            }
+          },
+          {
+            "kind": "switch",
+            "switch": {
+              "detail": "on: the tunnel on this computer is up and the gateway answers work names.",
+              "state": "on"
+            }
+          }
+        ],
+        "source": "vpn/native"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The native gateway on vpn/native: the work VPN is on and connected."
+    }
+  },
+  {
+    "case": "observe, native, down",
+    "receipt": {
+      "native": {
+        "answered": false,
+        "placement": "native",
+        "switch": "down"
+      },
+      "output": {
+        "rows": [
+          {
+            "kind": "placement",
+            "placement": {
+              "contract_version": 8,
+              "gateway_running": false,
+              "placement": "native"
+            }
+          },
+          {
+            "kind": "switch",
+            "switch": {
+              "detail": "down: the gateway on this computer is not running; sw vpn setup starts it.",
+              "state": "down"
+            }
+          }
+        ],
+        "source": "vpn/native"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The native gateway on vpn/native: the work VPN is unreachable: the native gateway is not running; run sw vpn setup."
+    }
+  },
+  {
+    "case": "observe, native, a state it does not know",
+    "receipt": {
+      "native": {
+        "answered": false,
+        "placement": "native",
+        "switch": "down"
+      },
+      "output": {
+        "rows": [
+          {
+            "kind": "placement",
+            "placement": {
+              "contract_version": 8,
+              "gateway_running": false,
+              "placement": "native"
+            }
+          },
+          {
+            "kind": "switch",
+            "switch": {
+              "detail": "down: the gateway on this computer is not running; sw vpn setup starts it.",
+              "state": "down"
+            }
+          }
+        ],
+        "source": "vpn/native"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The native gateway on vpn/native: the work VPN is unreachable: the gateway needs a compatible Forge: unknown VPN state \"warp\"."
+    }
+  },
+  {
+    "case": "observe, native, health that does not read",
+    "receipt": {
+      "native": {
+        "answered": true,
+        "placement": "native",
+        "switch": "on"
+      },
+      "output": {
+        "rows": [
+          {
+            "kind": "placement",
+            "placement": {
+              "contract_version": 8,
+              "gateway_running": true,
+              "health": {
+                "ok": false,
+                "problems": [
+                  "gateway returned an invalid health report"
+                ],
+                "services": {}
+              },
+              "placement": "native",
+              "vpn": {
+                "contract_version": 8,
+                "desired_connected": true,
+                "state": "connected"
+              }
+            }
+          },
+          {
+            "kind": "switch",
+            "switch": {
+              "detail": "on: the tunnel on this computer is up and the gateway answers work names.",
+              "state": "on"
+            }
+          }
+        ],
+        "source": "vpn/native"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The native gateway on vpn/native: the work VPN is on and connected."
+    }
+  },
+  {
+    "case": "observe, native, guards missing",
+    "receipt": {
+      "native": {
+        "answered": true,
+        "placement": "native",
+        "switch": "down"
+      },
+      "output": {
+        "rows": [
+          {
+            "kind": "placement",
+            "placement": {
+              "contract_version": 8,
+              "gateway_running": true,
+              "health": {
+                "ok": true,
+                "problems": [],
+                "services": {
+                  "sw-vpnd": "active"
+                },
+                "tunnel": "up",
+                "vpn_dns": "ok"
+              },
+              "placement": "native",
+              "vpn": {
+                "contract_version": 8,
+                "desired_connected": true,
+                "state": "connected"
+              }
+            }
+          },
+          {
+            "kind": "switch",
+            "switch": {
+              "detail": "down: the tunnel is up, but missing; sw vpn setup fixes it.",
+              "state": "down"
+            }
+          }
+        ],
+        "source": "vpn/native"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The native gateway on vpn/native: the work VPN is on and connected."
+    }
+  },
+  {
+    "case": "observe, native, guards holding",
+    "receipt": {
+      "native": {
+        "answered": true,
+        "placement": "native",
+        "switch": "on"
+      },
+      "output": {
+        "rows": [
+          {
+            "kind": "placement",
+            "placement": {
+              "contract_version": 8,
+              "gateway_running": true,
+              "health": {
+                "ok": true,
+                "problems": [],
+                "services": {
+                  "sw-vpnd": "active"
+                },
+                "tunnel": "up",
+                "vpn_dns": "ok"
+              },
+              "placement": "native",
+              "vpn": {
+                "contract_version": 8,
+                "desired_connected": true,
+                "state": "connected"
+              }
+            }
+          },
+          {
+            "kind": "switch",
+            "switch": {
+              "detail": "on: the tunnel on this computer is up and the gateway answers work names.",
+              "state": "on"
+            }
+          }
+        ],
+        "source": "vpn/native"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The native gateway on vpn/native: the work VPN is on and connected."
+    }
+  },
+  {
+    "case": "observe, remote",
+    "receipt": {
+      "native": {
+        "answered": true,
+        "placement": "remote",
+        "switch": "on"
+      },
+      "output": {
+        "rows": [
+          {
+            "kind": "placement",
+            "placement": {
+              "contract_version": 8,
+              "health": {
+                "ok": true,
+                "problems": [],
+                "services": {}
+              },
+              "placement": "remote",
+              "vpn": {
+                "contract_version": 8,
+                "desired_connected": true,
+                "state": "connected"
+              }
+            }
+          },
+          {
+            "gateway": {
+              "contract_version": 8,
+              "health": {
+                "ok": true,
+                "problems": [],
+                "services": {}
+              },
+              "infrastructure": {
+                "project": "forge-work-vpn",
+                "provider": "gcp",
+                "state": "running",
+                "zone": "europe-west2-a"
+              },
+              "vpn": {
+                "contract_version": 8,
+                "desired_connected": true,
+                "state": "connected"
+              },
+              "vpn_reachable": true
+            },
+            "kind": "gateway"
+          },
+          {
+            "kind": "switch",
+            "switch": {
+              "detail": "on: this computer sends work names to the gateway through Tailscale DNS; the tunnel is the gateway host's, which sw vpn status there shows.",
+              "state": "on"
+            }
+          }
+        ],
+        "source": "vpn/remote"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The remote gateway on vpn/remote: the work VPN is on and connected."
+    }
+  },
+  {
+    "case": "observe, remote, machine unread",
+    "receipt": {
+      "native": {
+        "answered": true,
+        "placement": "remote",
+        "switch": "on"
+      },
+      "output": {
+        "rows": [
+          {
+            "kind": "placement",
+            "placement": {
+              "contract_version": 8,
+              "health": {
+                "ok": true,
+                "problems": [],
+                "services": {}
+              },
+              "placement": "remote",
+              "vpn": {
+                "contract_version": 8,
+                "desired_connected": true,
+                "state": "connected"
+              }
+            }
+          },
+          {
+            "kind": "switch",
+            "switch": {
+              "detail": "on: this computer sends work names to the gateway through Tailscale DNS; the tunnel is the gateway host's, which sw vpn status there shows.",
+              "state": "on"
+            }
+          }
+        ],
+        "source": "vpn/remote"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The remote gateway on vpn/remote: the work VPN is on and connected."
+    }
+  },
+  {
+    "case": "observe, remote, no CLI",
+    "receipt": {
+      "native": {
+        "answered": true,
+        "placement": "remote",
+        "switch": "on"
+      },
+      "output": {
+        "rows": [
+          {
+            "kind": "placement",
+            "placement": {
+              "contract_version": 8,
+              "health": {
+                "ok": true,
+                "problems": [],
+                "services": {}
+              },
+              "placement": "remote",
+              "vpn": {
+                "contract_version": 8,
+                "desired_connected": true,
+                "state": "connected"
+              }
+            }
+          },
+          {
+            "kind": "switch",
+            "switch": {
+              "detail": "on: this computer sends work names to the gateway through Tailscale DNS; the tunnel is the gateway host's, which sw vpn status there shows.",
+              "state": "on"
+            }
+          }
+        ],
+        "source": "vpn/remote"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The remote gateway on vpn/remote: the work VPN is on and connected."
+    }
+  },
+  {
+    "case": "observe, remote, SSH fails",
+    "receipt": {
+      "native": {
+        "answered": false,
+        "placement": "remote",
+        "switch": "on"
+      },
+      "output": {
+        "rows": [
+          {
+            "kind": "placement",
+            "placement": {
+              "contract_version": 8,
+              "placement": "remote"
+            }
+          },
+          {
+            "gateway": {
+              "contract_version": 8,
+              "infrastructure": {
+                "project": "forge-work-vpn",
+                "provider": "gcp",
+                "state": "running",
+                "zone": "europe-west2-a"
+              },
+              "vpn_reachable": false
+            },
+            "kind": "gateway"
+          },
+          {
+            "kind": "switch",
+            "switch": {
+              "detail": "on: this computer sends work names to the gateway through Tailscale DNS; the tunnel is the gateway host's, which sw vpn status there shows.",
+              "state": "on"
+            }
+          }
+        ],
+        "source": "vpn/remote"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The remote gateway on vpn/remote: the work VPN is unreachable: gateway command failed: ssh: connect to host: timed out."
+    }
+  },
+  {
+    "case": "observe, remote, switched off",
+    "receipt": {
+      "native": {
+        "answered": true,
+        "placement": "remote",
+        "switch": "off"
+      },
+      "output": {
+        "rows": [
+          {
+            "kind": "placement",
+            "placement": {
+              "contract_version": 8,
+              "health": {
+                "ok": true,
+                "problems": [],
+                "services": {}
+              },
+              "placement": "remote",
+              "vpn": {
+                "contract_version": 8,
+                "desired_connected": true,
+                "state": "connected"
+              }
+            }
+          },
+          {
+            "gateway": {
+              "contract_version": 8,
+              "health": {
+                "ok": true,
+                "problems": [],
+                "services": {}
+              },
+              "infrastructure": {
+                "project": "forge-work-vpn",
+                "provider": "gcp",
+                "state": "running",
+                "zone": "europe-west2-a"
+              },
+              "vpn": {
+                "contract_version": 8,
+                "desired_connected": true,
+                "state": "connected"
+              },
+              "vpn_reachable": true
+            },
+            "kind": "gateway"
+          },
+          {
+            "kind": "switch",
+            "switch": {
+              "detail": "off: you turned the work VPN off on this computer, so Tailscale DNS is off here and work names resolve publicly; the tunnel is the gateway host's.",
+              "state": "off"
+            }
+          }
+        ],
+        "source": "vpn/remote"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The remote gateway on vpn/remote: the work VPN is on and connected."
+    }
+  },
+  {
+    "case": "observe, remote, Tailscale DNS off",
+    "receipt": {
+      "native": {
+        "answered": true,
+        "placement": "remote",
+        "switch": "down"
+      },
+      "output": {
+        "rows": [
+          {
+            "kind": "placement",
+            "placement": {
+              "contract_version": 8,
+              "health": {
+                "ok": true,
+                "problems": [],
+                "services": {}
+              },
+              "placement": "remote",
+              "vpn": {
+                "contract_version": 8,
+                "desired_connected": true,
+                "state": "connected"
+              }
+            }
+          },
+          {
+            "gateway": {
+              "contract_version": 8,
+              "health": {
+                "ok": true,
+                "problems": [],
+                "services": {}
+              },
+              "infrastructure": {
+                "project": "forge-work-vpn",
+                "provider": "gcp",
+                "state": "running",
+                "zone": "europe-west2-a"
+              },
+              "vpn": {
+                "contract_version": 8,
+                "desired_connected": true,
+                "state": "connected"
+              },
+              "vpn_reachable": true
+            },
+            "kind": "gateway"
+          },
+          {
+            "kind": "switch",
+            "switch": {
+              "detail": "down: Tailscale DNS is off on this computer, so work names do not reach the gateway; sw vpn on turns it on.",
+              "state": "down"
+            }
+          }
+        ],
+        "source": "vpn/remote"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The remote gateway on vpn/remote: the work VPN is on and connected."
+    }
+  },
+  {
+    "case": "observe, remote, preferences unread",
+    "receipt": {
+      "native": {
+        "answered": true,
+        "placement": "remote",
+        "switch": "down"
+      },
+      "output": {
+        "rows": [
+          {
+            "kind": "placement",
+            "placement": {
+              "contract_version": 8,
+              "health": {
+                "ok": true,
+                "problems": [],
+                "services": {}
+              },
+              "placement": "remote",
+              "vpn": {
+                "contract_version": 8,
+                "desired_connected": true,
+                "state": "connected"
+              }
+            }
+          },
+          {
+            "gateway": {
+              "contract_version": 8,
+              "health": {
+                "ok": true,
+                "problems": [],
+                "services": {}
+              },
+              "infrastructure": {
+                "project": "forge-work-vpn",
+                "provider": "gcp",
+                "state": "running",
+                "zone": "europe-west2-a"
+              },
+              "vpn": {
+                "contract_version": 8,
+                "desired_connected": true,
+                "state": "connected"
+              },
+              "vpn_reachable": true
+            },
+            "kind": "gateway"
+          },
+          {
+            "kind": "switch",
+            "switch": {
+              "detail": "down: cannot read Tailscale's preferences; check that Tailscale is running.",
+              "state": "down"
+            }
+          }
+        ],
+        "source": "vpn/remote"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The remote gateway on vpn/remote: the work VPN is on and connected."
+    }
+  },
+  {
+    "case": "observe, native, needs a code",
+    "receipt": {
+      "native": {
+        "answered": true,
+        "placement": "native",
+        "switch": "needs-code"
+      },
+      "output": {
+        "rows": [
+          {
+            "kind": "placement",
+            "placement": {
+              "contract_version": 8,
+              "gateway_running": true,
+              "health": {
+                "ok": true,
+                "problems": [],
+                "services": {
+                  "sw-vpnd": "active"
+                },
+                "tunnel": "up",
+                "vpn_dns": "ok"
+              },
+              "placement": "native",
+              "vpn": {
+                "attempt_id": "req-1",
+                "contract_version": 8,
+                "desired_connected": true,
+                "problem": "the token expired",
+                "state": "needs-code"
+              }
+            }
+          },
+          {
+            "kind": "switch",
+            "switch": {
+              "detail": "needs-code: the tunnel on this computer is needs-code and waits on a fresh code.",
+              "state": "needs-code"
+            }
+          }
+        ],
+        "source": "vpn/native"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The native gateway on vpn/native: the work VPN is on and needs-code, waiting on a fresh code."
+    }
+  },
+  {
+    "case": "rules, native",
+    "receipt": {
+      "native": {
+        "exceptions": 1,
+        "routes": 1,
+        "rules": 1
+      },
+      "output": {
+        "rules": [
+          {
+            "key": "rule/corp.example.com",
+            "kind": "rule",
+            "name": "corp.example.com"
+          },
+          {
+            "key": "exception/www.corp.example.com",
+            "kind": "exception",
+            "name": "www.corp.example.com"
+          },
+          {
+            "key": "route/10.20.0.0/16",
+            "kind": "route",
+            "name": "10.20.0.0/16"
+          },
+          {
+            "direct_dns_server": "1.1.1.1",
+            "dns_address": "100.64.0.1",
+            "key": "gateway/native",
+            "kind": "gateway",
+            "name": "native",
+            "synthetic_prefix": "100.64.100.0/22"
+          }
+        ],
+        "source": "gateway/native"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "gateway/native sends 1 names through the work VPN, keeps 1 direct and advertises 1 routes."
+    }
+  },
+  {
+    "case": "rules, native, members it ignores",
+    "receipt": {
+      "native": {
+        "exceptions": 1,
+        "routes": 1,
+        "rules": 1
+      },
+      "output": {
+        "rules": [
+          {
+            "key": "rule/corp.example.com",
+            "kind": "rule",
+            "name": "corp.example.com"
+          },
+          {
+            "key": "exception/www.corp.example.com",
+            "kind": "exception",
+            "name": "www.corp.example.com"
+          },
+          {
+            "key": "route/10.20.0.0/16",
+            "kind": "route",
+            "name": "10.20.0.0/16"
+          },
+          {
+            "direct_dns_server": "1.1.1.1",
+            "dns_address": "100.64.0.1",
+            "key": "gateway/native",
+            "kind": "gateway",
+            "name": "native",
+            "synthetic_prefix": "100.64.100.0/22"
+          }
+        ],
+        "source": "gateway/native"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "gateway/native sends 1 names through the work VPN, keeps 1 direct and advertises 1 routes."
+    }
+  },
+  {
+    "case": "rules, remote",
+    "receipt": {
+      "native": {
+        "exceptions": 1,
+        "routes": 1,
+        "rules": 1
+      },
+      "output": {
+        "rules": [
+          {
+            "key": "rule/corp.example.com",
+            "kind": "rule",
+            "name": "corp.example.com"
+          },
+          {
+            "key": "exception/www.corp.example.com",
+            "kind": "exception",
+            "name": "www.corp.example.com"
+          },
+          {
+            "key": "route/10.20.0.0/16",
+            "kind": "route",
+            "name": "10.20.0.0/16"
+          },
+          {
+            "direct_dns_server": "1.1.1.1",
+            "dns_address": "100.64.0.1",
+            "key": "gateway/remote",
+            "kind": "gateway",
+            "name": "remote",
+            "synthetic_prefix": "100.64.100.0/22"
+          }
+        ],
+        "source": "gateway/remote"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "gateway/remote sends 1 names through the work VPN, keeps 1 direct and advertises 1 routes."
+    }
+  },
+  {
+    "case": "rules, native, down",
+    "error": {
+      "code": "gateway-unreachable",
+      "message": "The VPN gateway is not answering: the native gateway is not running; run sw vpn setup. Check it with sw vpn status.",
+      "reason": "SW_VPN_GATEWAY_UNREACHABLE",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rules, native, 404",
+    "error": {
+      "code": "gateway-incompatible",
+      "message": "the gateway needs a compatible Forge: the gateway does not offer /v1/rules; restart it from this build. Upgrade the gateway with sw vpn setup.",
+      "reason": "SW_VPN_GATEWAY_INCOMPATIBLE",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rules, native, rules that do not read",
+    "error": {
+      "code": "gateway-incompatible",
+      "message": "the gateway needs a compatible Forge: gateway returned invalid hostname rules. Upgrade the gateway with sw vpn setup.",
+      "reason": "SW_VPN_GATEWAY_INCOMPATIBLE",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rules, remote, SSH fails",
+    "error": {
+      "code": "gateway-unreachable",
+      "message": "The VPN gateway is not answering: gateway command failed through Tailscale SSH; check tailnet connectivity, SSH policy and the gateway service. Check it with sw vpn status.",
+      "reason": "SW_VPN_GATEWAY_UNREACHABLE",
+      "retryable": false
+    }
+  },
+  {
+    "case": "check, native",
+    "receipt": {
+      "native": {
+        "holding": 3,
+        "placement": "native",
+        "steps": 8
+      },
+      "output": {
+        "steps": [
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#profile",
+            "order": 0,
+            "step": "profile",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#rename",
+            "order": 1,
+            "step": "rename",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#root helper",
+            "order": 2,
+            "step": "root helper",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#gateway agent",
+            "order": 3,
+            "step": "gateway agent",
+            "subject": "vpn"
+          },
+          {
+            "detail": "running on this computer at 100.64.0.1; VPN connected",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#gateway",
+            "order": 4,
+            "step": "gateway",
+            "subject": "vpn"
+          },
+          {
+            "detail": "native",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#placement",
+            "order": 5,
+            "step": "placement",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#split DNS",
+            "order": 6,
+            "step": "split DNS",
+            "subject": "vpn"
+          },
+          {
+            "detail": "on: the tunnel on this computer is up and the gateway answers work names.",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#switch",
+            "order": 7,
+            "step": "switch",
+            "subject": "vpn"
+          }
+        ],
+        "subject": "vpn"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "3 of 8 readiness steps of the work VPN hold; the gateway is on and connected."
+    }
+  },
+  {
+    "case": "check, native, guards",
+    "receipt": {
+      "native": {
+        "holding": 2,
+        "placement": "native",
+        "steps": 9
+      },
+      "output": {
+        "steps": [
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#profile",
+            "order": 0,
+            "step": "profile",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#rename",
+            "order": 1,
+            "step": "rename",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#root helper",
+            "order": 2,
+            "step": "root helper",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#gateway agent",
+            "order": 3,
+            "step": "gateway agent",
+            "subject": "vpn"
+          },
+          {
+            "detail": "running on this computer at 100.64.0.1; VPN connected",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#gateway",
+            "order": 4,
+            "step": "gateway",
+            "subject": "vpn"
+          },
+          {
+            "detail": "native",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#placement",
+            "order": 5,
+            "step": "placement",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#split DNS",
+            "order": 6,
+            "step": "split DNS",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#resolver guards",
+            "order": 7,
+            "step": "resolver guards",
+            "subject": "vpn"
+          },
+          {
+            "detail": "down: the tunnel is up, but missing; sw vpn setup fixes it.",
+            "fix": null,
+            "holds": false,
+            "key": "vpn#switch",
+            "order": 8,
+            "step": "switch",
+            "subject": "vpn"
+          }
+        ],
+        "subject": "vpn"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "2 of 9 readiness steps of the work VPN hold; the gateway is on and connected."
+    }
+  },
+  {
+    "case": "check, native, every step holds",
+    "receipt": {
+      "native": {
+        "holding": 8,
+        "placement": "native",
+        "steps": 8
+      },
+      "output": {
+        "steps": [
+          {
+            "detail": "holds",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#profile",
+            "order": 0,
+            "step": "profile",
+            "subject": "vpn"
+          },
+          {
+            "detail": "holds",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#rename",
+            "order": 1,
+            "step": "rename",
+            "subject": "vpn"
+          },
+          {
+            "detail": "holds",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#root helper",
+            "order": 2,
+            "step": "root helper",
+            "subject": "vpn"
+          },
+          {
+            "detail": "holds",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#gateway agent",
+            "order": 3,
+            "step": "gateway agent",
+            "subject": "vpn"
+          },
+          {
+            "detail": "running on this computer at 100.64.0.1; VPN connected",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#gateway",
+            "order": 4,
+            "step": "gateway",
+            "subject": "vpn"
+          },
+          {
+            "detail": "native",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#placement",
+            "order": 5,
+            "step": "placement",
+            "subject": "vpn"
+          },
+          {
+            "detail": "holds",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#split DNS",
+            "order": 6,
+            "step": "split DNS",
+            "subject": "vpn"
+          },
+          {
+            "detail": "on: the tunnel on this computer is up and the gateway answers work names.",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#switch",
+            "order": 7,
+            "step": "switch",
+            "subject": "vpn"
+          }
+        ],
+        "subject": "vpn"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "8 of 8 readiness steps of the work VPN hold; the gateway is on and connected."
+    }
+  },
+  {
+    "case": "check, native, needs a code",
+    "receipt": {
+      "native": {
+        "holding": 2,
+        "placement": "native",
+        "steps": 8
+      },
+      "output": {
+        "steps": [
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#profile",
+            "order": 0,
+            "step": "profile",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#rename",
+            "order": 1,
+            "step": "rename",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#root helper",
+            "order": 2,
+            "step": "root helper",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#gateway agent",
+            "order": 3,
+            "step": "gateway agent",
+            "subject": "vpn"
+          },
+          {
+            "detail": "running on this computer at 100.64.0.1; VPN needs-code",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#gateway",
+            "order": 4,
+            "step": "gateway",
+            "subject": "vpn"
+          },
+          {
+            "detail": "native",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#placement",
+            "order": 5,
+            "step": "placement",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#split DNS",
+            "order": 6,
+            "step": "split DNS",
+            "subject": "vpn"
+          },
+          {
+            "detail": "needs-code: the tunnel on this computer is needs-code and waits on a fresh code.",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.connect.v1",
+              "kind": "operation",
+              "title": "Connect with a fresh code"
+            },
+            "holds": false,
+            "key": "vpn#switch",
+            "order": 7,
+            "step": "switch",
+            "subject": "vpn"
+          }
+        ],
+        "subject": "vpn"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "2 of 8 readiness steps of the work VPN hold; the gateway is on and needs-code, waiting on a fresh code."
+    }
+  },
+  {
+    "case": "check, native, down",
+    "receipt": {
+      "native": {
+        "holding": 1,
+        "placement": "native",
+        "steps": 8
+      },
+      "output": {
+        "steps": [
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#profile",
+            "order": 0,
+            "step": "profile",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#rename",
+            "order": 1,
+            "step": "rename",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#root helper",
+            "order": 2,
+            "step": "root helper",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#gateway agent",
+            "order": 3,
+            "step": "gateway agent",
+            "subject": "vpn"
+          },
+          {
+            "detail": "not running",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#gateway",
+            "order": 4,
+            "step": "gateway",
+            "subject": "vpn"
+          },
+          {
+            "detail": "native",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#placement",
+            "order": 5,
+            "step": "placement",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#split DNS",
+            "order": 6,
+            "step": "split DNS",
+            "subject": "vpn"
+          },
+          {
+            "detail": "down: the gateway's profile step does not hold; sw vpn setup fixes it.",
+            "fix": null,
+            "holds": false,
+            "key": "vpn#switch",
+            "order": 7,
+            "step": "switch",
+            "subject": "vpn"
+          }
+        ],
+        "subject": "vpn"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "1 of 8 readiness steps of the work VPN hold; the gateway is needs setup at its profile step."
+    }
+  },
+  {
+    "case": "check, native, placement changed",
+    "receipt": {
+      "native": {
+        "holding": 2,
+        "placement": "native",
+        "steps": 8
+      },
+      "output": {
+        "steps": [
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#profile",
+            "order": 0,
+            "step": "profile",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#rename",
+            "order": 1,
+            "step": "rename",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#root helper",
+            "order": 2,
+            "step": "root helper",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#gateway agent",
+            "order": 3,
+            "step": "gateway agent",
+            "subject": "vpn"
+          },
+          {
+            "detail": "running on this computer at 100.64.0.1; VPN connected",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#gateway",
+            "order": 4,
+            "step": "gateway",
+            "subject": "vpn"
+          },
+          {
+            "detail": "vpn.placement is remote; forged checks native until it restarts",
+            "fix": {
+              "account": "vpn",
+              "kind": "settings",
+              "title": "Choose where the gateway runs"
+            },
+            "holds": false,
+            "key": "vpn#placement",
+            "order": 5,
+            "step": "placement",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#split DNS",
+            "order": 6,
+            "step": "split DNS",
+            "subject": "vpn"
+          },
+          {
+            "detail": "on: the tunnel on this computer is up and the gateway answers work names.",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#switch",
+            "order": 7,
+            "step": "switch",
+            "subject": "vpn"
+          }
+        ],
+        "subject": "vpn"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "2 of 8 readiness steps of the work VPN hold; the gateway is on and connected."
+    }
+  },
+  {
+    "case": "check, native, placement unread",
+    "receipt": {
+      "native": {
+        "holding": 2,
+        "placement": "native",
+        "steps": 8
+      },
+      "output": {
+        "steps": [
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#profile",
+            "order": 0,
+            "step": "profile",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#rename",
+            "order": 1,
+            "step": "rename",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#root helper",
+            "order": 2,
+            "step": "root helper",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#gateway agent",
+            "order": 3,
+            "step": "gateway agent",
+            "subject": "vpn"
+          },
+          {
+            "detail": "running on this computer at 100.64.0.1; VPN connected",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#gateway",
+            "order": 4,
+            "step": "gateway",
+            "subject": "vpn"
+          },
+          {
+            "detail": "vpn.placement does not read",
+            "fix": {
+              "account": "vpn",
+              "kind": "settings",
+              "title": "Choose where the gateway runs"
+            },
+            "holds": false,
+            "key": "vpn#placement",
+            "order": 5,
+            "step": "placement",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#split DNS",
+            "order": 6,
+            "step": "split DNS",
+            "subject": "vpn"
+          },
+          {
+            "detail": "on: the tunnel on this computer is up and the gateway answers work names.",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#switch",
+            "order": 7,
+            "step": "switch",
+            "subject": "vpn"
+          }
+        ],
+        "subject": "vpn"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "2 of 8 readiness steps of the work VPN hold; the gateway is on and connected."
+    }
+  },
+  {
+    "case": "check, native, a check that cannot run",
+    "receipt": {
+      "native": {
+        "holding": 3,
+        "placement": "native",
+        "steps": 8
+      },
+      "output": {
+        "steps": [
+          {
+            "detail": "the check could not run: the CLI broke",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#profile",
+            "order": 0,
+            "step": "profile",
+            "subject": "vpn"
+          },
+          {
+            "detail": "the check could not run: the CLI broke",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#rename",
+            "order": 1,
+            "step": "rename",
+            "subject": "vpn"
+          },
+          {
+            "detail": "the check could not run: the CLI broke",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#root helper",
+            "order": 2,
+            "step": "root helper",
+            "subject": "vpn"
+          },
+          {
+            "detail": "the check could not run: the CLI broke",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#gateway agent",
+            "order": 3,
+            "step": "gateway agent",
+            "subject": "vpn"
+          },
+          {
+            "detail": "running on this computer at 100.64.0.1; VPN connected",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#gateway",
+            "order": 4,
+            "step": "gateway",
+            "subject": "vpn"
+          },
+          {
+            "detail": "native",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#placement",
+            "order": 5,
+            "step": "placement",
+            "subject": "vpn"
+          },
+          {
+            "detail": "the check could not run: the CLI broke",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#split DNS",
+            "order": 6,
+            "step": "split DNS",
+            "subject": "vpn"
+          },
+          {
+            "detail": "on: the tunnel on this computer is up and the gateway answers work names.",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#switch",
+            "order": 7,
+            "step": "switch",
+            "subject": "vpn"
+          }
+        ],
+        "subject": "vpn"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "3 of 8 readiness steps of the work VPN hold; the gateway is on and connected."
+    }
+  },
+  {
+    "case": "check, native, no CLI",
+    "receipt": {
+      "native": {
+        "holding": 3,
+        "placement": "native",
+        "steps": 8
+      },
+      "output": {
+        "steps": [
+          {
+            "detail": "not checked: the work VPN host steps are unavailable for profile check",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#profile",
+            "order": 0,
+            "step": "profile",
+            "subject": "vpn"
+          },
+          {
+            "detail": "not checked: the work VPN host steps are unavailable for rename check",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#rename",
+            "order": 1,
+            "step": "rename",
+            "subject": "vpn"
+          },
+          {
+            "detail": "not checked: the work VPN host steps are unavailable for root helper check",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#root helper",
+            "order": 2,
+            "step": "root helper",
+            "subject": "vpn"
+          },
+          {
+            "detail": "not checked: the work VPN host steps are unavailable for gateway agent check",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#gateway agent",
+            "order": 3,
+            "step": "gateway agent",
+            "subject": "vpn"
+          },
+          {
+            "detail": "running on this computer at 100.64.0.1; VPN connected",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#gateway",
+            "order": 4,
+            "step": "gateway",
+            "subject": "vpn"
+          },
+          {
+            "detail": "native",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#placement",
+            "order": 5,
+            "step": "placement",
+            "subject": "vpn"
+          },
+          {
+            "detail": "not checked: the work VPN host steps are unavailable for split DNS check",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#split DNS",
+            "order": 6,
+            "step": "split DNS",
+            "subject": "vpn"
+          },
+          {
+            "detail": "on: the tunnel on this computer is up and the gateway answers work names.",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#switch",
+            "order": 7,
+            "step": "switch",
+            "subject": "vpn"
+          }
+        ],
+        "subject": "vpn"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "3 of 8 readiness steps of the work VPN hold; the gateway is on and connected."
+    }
+  },
+  {
+    "case": "check, remote",
+    "receipt": {
+      "native": {
+        "holding": 2,
+        "placement": "remote",
+        "steps": 5
+      },
+      "output": {
+        "steps": [
+          {
+            "detail": "missing",
+            "fix": {
+              "args": [
+                "sw vpn up"
+              ],
+              "kind": "copy",
+              "title": "Copy sw vpn up"
+            },
+            "holds": false,
+            "key": "vpn#cloud machine",
+            "order": 0,
+            "step": "cloud machine",
+            "subject": "vpn"
+          },
+          {
+            "detail": "answers; VPN connected",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#gateway",
+            "order": 1,
+            "step": "gateway",
+            "subject": "vpn"
+          },
+          {
+            "detail": "vpn.placement is native; forged checks remote until it restarts",
+            "fix": {
+              "account": "vpn",
+              "kind": "settings",
+              "title": "Choose where the gateway runs"
+            },
+            "holds": false,
+            "key": "vpn#placement",
+            "order": 2,
+            "step": "placement",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#split DNS",
+            "order": 3,
+            "step": "split DNS",
+            "subject": "vpn"
+          },
+          {
+            "detail": "on: this computer sends work names to the gateway through Tailscale DNS; the tunnel is the gateway host's, which sw vpn status there shows.",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#switch",
+            "order": 4,
+            "step": "switch",
+            "subject": "vpn"
+          }
+        ],
+        "subject": "vpn"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "2 of 5 readiness steps of the work VPN hold; the gateway is on and connected."
+    }
+  },
+  {
+    "case": "check, remote, switched off",
+    "receipt": {
+      "native": {
+        "holding": 1,
+        "placement": "remote",
+        "steps": 5
+      },
+      "output": {
+        "steps": [
+          {
+            "detail": "missing",
+            "fix": {
+              "args": [
+                "sw vpn up"
+              ],
+              "kind": "copy",
+              "title": "Copy sw vpn up"
+            },
+            "holds": false,
+            "key": "vpn#cloud machine",
+            "order": 0,
+            "step": "cloud machine",
+            "subject": "vpn"
+          },
+          {
+            "detail": "answers; VPN connected",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#gateway",
+            "order": 1,
+            "step": "gateway",
+            "subject": "vpn"
+          },
+          {
+            "detail": "vpn.placement is native; forged checks remote until it restarts",
+            "fix": {
+              "account": "vpn",
+              "kind": "settings",
+              "title": "Choose where the gateway runs"
+            },
+            "holds": false,
+            "key": "vpn#placement",
+            "order": 2,
+            "step": "placement",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#split DNS",
+            "order": 3,
+            "step": "split DNS",
+            "subject": "vpn"
+          },
+          {
+            "detail": "off: you turned the work VPN off on this computer, so Tailscale DNS is off here and work names resolve publicly; the tunnel is the gateway host's.",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.on.v1",
+              "kind": "operation",
+              "title": "Turn the work VPN on"
+            },
+            "holds": false,
+            "key": "vpn#switch",
+            "order": 4,
+            "step": "switch",
+            "subject": "vpn"
+          }
+        ],
+        "subject": "vpn"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "1 of 5 readiness steps of the work VPN hold; the gateway is on and connected."
+    }
+  },
+  {
+    "case": "check, local",
+    "receipt": {
+      "native": {
+        "holding": 1,
+        "placement": "local",
+        "steps": 2
+      },
+      "output": {
+        "steps": [
+          {
+            "detail": "the local VPN placement is not available yet; set vpn.placement to remote or native",
+            "fix": {
+              "account": "vpn",
+              "kind": "settings",
+              "title": "Choose where the gateway runs"
+            },
+            "holds": false,
+            "key": "vpn#placement",
+            "order": 0,
+            "step": "placement",
+            "subject": "vpn"
+          },
+          {
+            "detail": "on: this computer sends work names to the gateway through Tailscale DNS; the tunnel is the gateway host's, which sw vpn status there shows.",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#switch",
+            "order": 1,
+            "step": "switch",
+            "subject": "vpn"
+          }
+        ],
+        "subject": "vpn"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "1 of 2 readiness steps of the work VPN hold; the gateway is unreachable: forged has not read the gateway yet."
+    }
+  },
+  {
+    "case": "check, another subject",
+    "error": {
+      "code": "failed",
+      "message": "readiness.check.vpn.v1 reads the subject vpn",
+      "reason": "SW_ARGUMENTS_INVALID",
+      "retryable": false
+    }
+  },
+  {
+    "case": "check, no subject",
+    "error": {
+      "code": "failed",
+      "message": "readiness.check.vpn.v1 reads the subject vpn",
+      "reason": "SW_ARGUMENTS_INVALID",
+      "retryable": false
+    }
+  },
+  {
+    "case": "check, a subject of the wrong type",
+    "error": {
+      "code": "failed",
+      "message": "readiness.check.vpn.v1 reads the subject vpn",
+      "reason": "SW_ARGUMENTS_INVALID",
+      "retryable": false
+    }
+  },
+  {
+    "case": "check, not an object",
+    "error": {
+      "code": "failed",
+      "message": "readiness.check.vpn.v1 reads the subject vpn",
+      "reason": "SW_ARGUMENTS_INVALID",
+      "retryable": false
+    }
+  },
+  {
+    "case": "check, null",
+    "error": {
+      "code": "failed",
+      "message": "readiness.check.vpn.v1 reads the subject vpn",
+      "reason": "SW_ARGUMENTS_INVALID",
+      "retryable": false
+    }
+  },
+  {
+    "case": "check, members it ignores",
+    "receipt": {
+      "native": {
+        "holding": 3,
+        "placement": "native",
+        "steps": 8
+      },
+      "output": {
+        "steps": [
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#profile",
+            "order": 0,
+            "step": "profile",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#rename",
+            "order": 1,
+            "step": "rename",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#root helper",
+            "order": 2,
+            "step": "root helper",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#gateway agent",
+            "order": 3,
+            "step": "gateway agent",
+            "subject": "vpn"
+          },
+          {
+            "detail": "running on this computer at 100.64.0.1; VPN connected",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#gateway",
+            "order": 4,
+            "step": "gateway",
+            "subject": "vpn"
+          },
+          {
+            "detail": "native",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#placement",
+            "order": 5,
+            "step": "placement",
+            "subject": "vpn"
+          },
+          {
+            "detail": "missing",
+            "fix": {
+              "arguments": {},
+              "capability": "vpn.setup.v1",
+              "kind": "operation",
+              "title": "Set up the work VPN"
+            },
+            "holds": false,
+            "key": "vpn#split DNS",
+            "order": 6,
+            "step": "split DNS",
+            "subject": "vpn"
+          },
+          {
+            "detail": "on: the tunnel on this computer is up and the gateway answers work names.",
+            "fix": null,
+            "holds": true,
+            "key": "vpn#switch",
+            "order": 7,
+            "step": "switch",
+            "subject": "vpn"
+          }
+        ],
+        "subject": "vpn"
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "3 of 8 readiness steps of the work VPN hold; the gateway is on and connected."
+    }
+  },
+  {
+    "case": "rule, not an object",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"action\": add|remove|exclude|unexclude, \"name\": NAME}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, a sequence",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"action\": add|remove|exclude|unexclude, \"name\": NAME}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, null",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"action\": add|remove|exclude|unexclude, \"name\": NAME}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, nothing",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"action\": add|remove|exclude|unexclude, \"name\": NAME}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, no name",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"action\": add|remove|exclude|unexclude, \"name\": NAME}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, no action",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"action\": add|remove|exclude|unexclude, \"name\": NAME}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, an action of the wrong type",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"action\": add|remove|exclude|unexclude, \"name\": NAME}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, a name of the wrong type",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"action\": add|remove|exclude|unexclude, \"name\": NAME}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, an action it does not know",
+    "error": {
+      "code": "failed",
+      "message": "the action \"drop\" is not add, remove, exclude or unexclude",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, both wrong",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"action\": add|remove|exclude|unexclude, \"name\": NAME}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, a name in mixed case",
+    "error": {
+      "code": "failed",
+      "message": "\"Example.com\" is not a lower-case DNS name such as example.com",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, a name with no dot",
+    "error": {
+      "code": "failed",
+      "message": "\"localhost\" is not a lower-case DNS name such as example.com",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, a name with two dots",
+    "error": {
+      "code": "failed",
+      "message": "\"a..b.com\" is not a lower-case DNS name such as example.com",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, a name with a leading hyphen",
+    "error": {
+      "code": "failed",
+      "message": "\"-a.com\" is not a lower-case DNS name such as example.com",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, an empty name",
+    "error": {
+      "code": "failed",
+      "message": "\"\" is not a lower-case DNS name such as example.com",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, a name with spaces",
+    "error": {
+      "code": "failed",
+      "message": "\" example.com \" is not a lower-case DNS name such as example.com",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, a name too long",
+    "error": {
+      "code": "failed",
+      "message": "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com\" is not a lower-case DNS name such as example.com",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, an action echoed (on main)",
+    "error": {
+      "code": "failed",
+      "message": "the action \"Echo-Rule-Action\" is not add, remove, exclude or unexclude",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, a name echoed (on main)",
+    "error": {
+      "code": "failed",
+      "message": "\"Echo-Rule-Name\" is not a lower-case DNS name such as example.com",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, a member it ignores",
+    "receipt": {
+      "native": {
+        "action": "add",
+        "changed": true,
+        "name": "example.com"
+      },
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "direct_dns_server": "1.1.1.1",
+          "direct_domains": [
+            "www.corp.example.com"
+          ],
+          "dns_address": "100.64.0.1",
+          "dns_domains": [],
+          "next_step": "Check that Tailscale DNS sends example.com to 100.64.0.1 as a restricted nameserver, then run sw vpn client guard.",
+          "proxy_domains": [
+            "corp.example.com",
+            "example.com"
+          ],
+          "routes": [
+            "10.20.0.0/16"
+          ],
+          "synthetic_prefix": "100.64.100.0/22"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "Added example.com to the gateway's hostname rules. This changes the gateway only: your configured vpn.rules_file is unchanged, and sw vpn rules sync makes the gateway match that file."
+    }
+  },
+  {
+    "case": "rule, add, already",
+    "receipt": {
+      "native": {
+        "action": "add",
+        "changed": false,
+        "name": "corp.example.com"
+      },
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "direct_dns_server": "1.1.1.1",
+          "direct_domains": [
+            "www.corp.example.com"
+          ],
+          "dns_address": "100.64.0.1",
+          "dns_domains": [],
+          "next_step": "Check that Tailscale DNS sends corp.example.com to 100.64.0.1 as a restricted nameserver, then run sw vpn client guard.",
+          "proxy_domains": [
+            "corp.example.com"
+          ],
+          "routes": [
+            "10.20.0.0/16"
+          ],
+          "synthetic_prefix": "100.64.100.0/22"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The gateway already sends corp.example.com through the work VPN; nothing changed. This changes the gateway only: your configured vpn.rules_file is unchanged, and sw vpn rules sync makes the gateway match that file."
+    }
+  },
+  {
+    "case": "rule, add, made",
+    "receipt": {
+      "native": {
+        "action": "add",
+        "changed": true,
+        "name": "example.com"
+      },
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "direct_dns_server": "1.1.1.1",
+          "direct_domains": [
+            "www.corp.example.com"
+          ],
+          "dns_address": "100.64.0.1",
+          "dns_domains": [],
+          "next_step": "Check that Tailscale DNS sends example.com to 100.64.0.1 as a restricted nameserver, then run sw vpn client guard.",
+          "proxy_domains": [
+            "corp.example.com",
+            "example.com"
+          ],
+          "routes": [
+            "10.20.0.0/16"
+          ],
+          "synthetic_prefix": "100.64.100.0/22"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "Added example.com to the gateway's hostname rules. This changes the gateway only: your configured vpn.rules_file is unchanged, and sw vpn rules sync makes the gateway match that file."
+    }
+  },
+  {
+    "case": "rule, add, made, no DNS address",
+    "receipt": {
+      "native": {
+        "action": "add",
+        "changed": true,
+        "name": "example.com"
+      },
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "direct_dns_server": "1.1.1.1",
+          "direct_domains": [
+            "www.corp.example.com"
+          ],
+          "dns_domains": [],
+          "proxy_domains": [
+            "corp.example.com",
+            "example.com"
+          ],
+          "routes": [
+            "10.20.0.0/16"
+          ],
+          "synthetic_prefix": "100.64.100.0/22"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "Added example.com to the gateway's hostname rules. This changes the gateway only: your configured vpn.rules_file is unchanged, and sw vpn rules sync makes the gateway match that file."
+    }
+  },
+  {
+    "case": "rule, remove, made",
+    "receipt": {
+      "native": {
+        "action": "remove",
+        "changed": true,
+        "name": "corp.example.com"
+      },
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "direct_dns_server": "1.1.1.1",
+          "direct_domains": [
+            "www.corp.example.com"
+          ],
+          "dns_address": "100.64.0.1",
+          "dns_domains": [],
+          "proxy_domains": [],
+          "routes": [
+            "10.20.0.0/16"
+          ],
+          "synthetic_prefix": "100.64.100.0/22"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "Removed corp.example.com from the gateway's hostname rules. This changes the gateway only: your configured vpn.rules_file is unchanged, and sw vpn rules sync makes the gateway match that file."
+    }
+  },
+  {
+    "case": "rule, remove, already",
+    "receipt": {
+      "native": {
+        "action": "remove",
+        "changed": false,
+        "name": "example.com"
+      },
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "direct_dns_server": "1.1.1.1",
+          "direct_domains": [
+            "www.corp.example.com"
+          ],
+          "dns_address": "100.64.0.1",
+          "dns_domains": [],
+          "proxy_domains": [
+            "corp.example.com"
+          ],
+          "routes": [
+            "10.20.0.0/16"
+          ],
+          "synthetic_prefix": "100.64.100.0/22"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The gateway has no hostname rule example.com; nothing changed. This changes the gateway only: your configured vpn.rules_file is unchanged, and sw vpn rules sync makes the gateway match that file."
+    }
+  },
+  {
+    "case": "rule, exclude, made",
+    "receipt": {
+      "native": {
+        "action": "exclude",
+        "changed": true,
+        "name": "example.com"
+      },
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "direct_dns_server": "1.1.1.1",
+          "direct_domains": [
+            "www.corp.example.com",
+            "example.com"
+          ],
+          "dns_address": "100.64.0.1",
+          "dns_domains": [],
+          "proxy_domains": [
+            "corp.example.com"
+          ],
+          "routes": [
+            "10.20.0.0/16"
+          ],
+          "synthetic_prefix": "100.64.100.0/22"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "Kept example.com direct as an exception. This changes the gateway only: your configured vpn.rules_file is unchanged, and sw vpn rules sync makes the gateway match that file."
+    }
+  },
+  {
+    "case": "rule, exclude, already",
+    "receipt": {
+      "native": {
+        "action": "exclude",
+        "changed": false,
+        "name": "www.corp.example.com"
+      },
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "direct_dns_server": "1.1.1.1",
+          "direct_domains": [
+            "www.corp.example.com"
+          ],
+          "dns_address": "100.64.0.1",
+          "dns_domains": [],
+          "proxy_domains": [
+            "corp.example.com"
+          ],
+          "routes": [
+            "10.20.0.0/16"
+          ],
+          "synthetic_prefix": "100.64.100.0/22"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The gateway already keeps www.corp.example.com direct; nothing changed. This changes the gateway only: your configured vpn.rules_file is unchanged, and sw vpn rules sync makes the gateway match that file."
+    }
+  },
+  {
+    "case": "rule, unexclude, made",
+    "receipt": {
+      "native": {
+        "action": "unexclude",
+        "changed": true,
+        "name": "www.corp.example.com"
+      },
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "direct_dns_server": "1.1.1.1",
+          "direct_domains": [],
+          "dns_address": "100.64.0.1",
+          "dns_domains": [],
+          "proxy_domains": [
+            "corp.example.com"
+          ],
+          "routes": [
+            "10.20.0.0/16"
+          ],
+          "synthetic_prefix": "100.64.100.0/22"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "Removed the exception for www.corp.example.com. This changes the gateway only: your configured vpn.rules_file is unchanged, and sw vpn rules sync makes the gateway match that file."
+    }
+  },
+  {
+    "case": "rule, unexclude, already",
+    "receipt": {
+      "native": {
+        "action": "unexclude",
+        "changed": false,
+        "name": "example.com"
+      },
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "direct_dns_server": "1.1.1.1",
+          "direct_domains": [
+            "www.corp.example.com"
+          ],
+          "dns_address": "100.64.0.1",
+          "dns_domains": [],
+          "proxy_domains": [
+            "corp.example.com"
+          ],
+          "routes": [
+            "10.20.0.0/16"
+          ],
+          "synthetic_prefix": "100.64.100.0/22"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The gateway has no exception example.com; nothing changed. This changes the gateway only: your configured vpn.rules_file is unchanged, and sw vpn rules sync makes the gateway match that file."
+    }
+  },
+  {
+    "case": "rule, refused",
+    "error": {
+      "code": "failed",
+      "message": "The gateway refused to add example.com: the rule store is locked. Read the rules View.",
+      "reason": "SW_VPN_RULE_REFUSED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, answered without the change",
+    "error": {
+      "code": "failed",
+      "message": "The gateway answered without the change to example.com. Read the rules View.",
+      "reason": "SW_VPN_RULE_REFUSED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, the rules unread",
+    "error": {
+      "code": "gateway-unreachable",
+      "message": "The gateway's rules could not be read: the native gateway is not running; run sw vpn setup. Nothing was changed.",
+      "reason": "SW_VPN_RULES_UNREACHABLE",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, the rules do not read",
+    "error": {
+      "code": "gateway-unreachable",
+      "message": "The gateway's rules could not be read: the gateway needs a compatible Forge: gateway returned invalid hostname rules. Nothing was changed.",
+      "reason": "SW_VPN_RULES_UNREACHABLE",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, remote, add, made",
+    "receipt": {
+      "native": {
+        "action": "add",
+        "changed": true,
+        "name": "example.com"
+      },
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "direct_dns_server": "1.1.1.1",
+          "direct_domains": [
+            "www.corp.example.com"
+          ],
+          "dns_address": "100.64.0.1",
+          "dns_domains": [],
+          "next_step": "Check that Tailscale DNS sends example.com to 100.64.0.1 as a restricted nameserver, then run sw vpn client guard.",
+          "proxy_domains": [
+            "corp.example.com",
+            "example.com"
+          ],
+          "routes": [
+            "10.20.0.0/16"
+          ],
+          "synthetic_prefix": "100.64.100.0/22"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "Added example.com to the gateway's hostname rules. This changes the gateway only: your configured vpn.rules_file is unchanged, and sw vpn rules sync makes the gateway match that file."
+    }
+  },
+  {
+    "case": "rule, remote, refused",
+    "error": {
+      "code": "failed",
+      "message": "The gateway refused to add example.com: gateway command failed: sw-vpnd: the name is reserved. Read the rules View.",
+      "reason": "SW_VPN_RULE_REFUSED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rule, remote, SSH fails",
+    "error": {
+      "code": "gateway-unreachable",
+      "message": "The gateway's rules could not be read: gateway command failed: ssh: connect to host: timed out. Nothing was changed.",
+      "reason": "SW_VPN_RULES_UNREACHABLE",
+      "retryable": false
+    }
+  },
+  {
+    "case": "connect, native, outside the driver",
+    "error": {
+      "code": "failed",
+      "message": "a connect runs only as an interaction",
+      "reason": "SW_EFFECT_FAILED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "connect, native, connected",
+    "receipt": {
+      "native": {
+        "placement": "native",
+        "state": "connected"
+      },
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "desired_connected": true,
+          "state": "connected"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The work VPN is connected."
+    }
+  },
+  {
+    "ask": {
+      "account": "vpn",
+      "check": "Some(10s)",
+      "consumer": "sw-vpnd",
+      "expiry": "5m",
+      "kind": "CodeEntry",
+      "place": "App",
+      "purpose": "The work VPN asked for a fresh code to connect this computer to the company network.",
+      "request": "req-1",
+      "secret_path": "RequestBodyOnce",
+      "subject": "work-vpn"
+    },
+    "case": "connect, native, starts and asks"
+  },
+  {
+    "ask": {
+      "account": "vpn",
+      "check": "Some(10s)",
+      "consumer": "sw-vpnd",
+      "expiry": "5m",
+      "kind": "CodeEntry",
+      "place": "App",
+      "purpose": "The work VPN asked for a fresh code to connect this computer to the company network.",
+      "request": null,
+      "secret_path": "RequestBodyOnce",
+      "subject": "work-vpn"
+    },
+    "case": "connect, native, starts and asks with no request"
+  },
+  {
+    "ask": {
+      "account": "vpn",
+      "check": "Some(10s)",
+      "consumer": "sw-vpnd",
+      "expiry": "5m",
+      "kind": "CodeEntry",
+      "place": "App",
+      "purpose": "The work VPN asked for a fresh code to connect this computer to the company network.",
+      "request": "req-1",
+      "secret_path": "StdinOnce",
+      "subject": "work-vpn"
+    },
+    "case": "connect, remote, starts and asks"
+  },
+  {
+    "ask": {
+      "account": "vpn",
+      "check": "Some(10s)",
+      "consumer": "sw-vpnd",
+      "expiry": "5m",
+      "kind": "CodeEntry",
+      "place": "App",
+      "purpose": "The work VPN asked for a fresh code to connect this computer to the company network.",
+      "request": "req-1",
+      "secret_path": "RequestBodyOnce",
+      "subject": "work-vpn"
+    },
+    "case": "connect, native, needs a code"
+  },
+  {
+    "case": "connect, native, off",
+    "error": {
+      "code": "failed",
+      "message": "The person turned the work VPN off. Turn it on with sw vpn on.",
+      "reason": "SW_VPN_OFF",
+      "retryable": false
+    }
+  },
+  {
+    "ask": {
+      "account": "vpn",
+      "check": "Some(10s)",
+      "consumer": "sw-vpnd",
+      "expiry": "5m",
+      "kind": "CodeEntry",
+      "place": "App",
+      "purpose": "The work VPN asked for a fresh code to connect this computer to the company network.",
+      "request": null,
+      "secret_path": "RequestBodyOnce",
+      "subject": "work-vpn"
+    },
+    "case": "connect, native, authentication failed"
+  },
+  {
+    "ask": {
+      "account": "vpn",
+      "check": "Some(10s)",
+      "consumer": "sw-vpnd",
+      "expiry": "5m",
+      "kind": "CodeEntry",
+      "place": "App",
+      "purpose": "The work VPN asked for a fresh code to connect this computer to the company network.",
+      "request": null,
+      "secret_path": "RequestBodyOnce",
+      "subject": "work-vpn"
+    },
+    "case": "connect, native, manual renewal"
+  },
+  {
+    "case": "connect, native, a state it does not know",
+    "error": {
+      "code": "gateway-incompatible",
+      "message": "the gateway needs a compatible Forge: unknown VPN state \"warp\". Upgrade the gateway with sw vpn setup.",
+      "reason": "SW_VPN_GATEWAY_INCOMPATIBLE",
+      "retryable": false
+    }
+  },
+  {
+    "case": "connect, native, the connect refused",
+    "error": {
+      "code": "failed",
+      "message": "The VPN gateway refused: the tunnel is busy",
+      "reason": "SW_VPN_CONTROL",
+      "retryable": false
+    }
+  },
+  {
+    "case": "connect, native, the connect answers a state it does not know",
+    "error": {
+      "code": "gateway-incompatible",
+      "message": "unknown VPN state \"warp\"",
+      "reason": "SW_VPN_GATEWAY_INCOMPATIBLE",
+      "retryable": false
+    }
+  },
+  {
+    "case": "connect, native, connecting past its limit",
+    "error": {
+      "code": "timeout",
+      "message": "The work VPN did not connect in time; it is connecting. Check it with sw vpn status.",
+      "reason": "SW_VPN_CONNECT_TIMEOUT",
+      "retryable": false
+    }
+  },
+  {
+    "case": "connect, native, down",
+    "error": {
+      "code": "gateway-unreachable",
+      "message": "The VPN gateway is not answering: the native gateway is not running; run sw vpn setup. Check it with sw vpn status.",
+      "reason": "SW_VPN_GATEWAY_UNREACHABLE",
+      "retryable": false
+    }
+  },
+  {
+    "case": "connect, native, a code in the arguments",
+    "receipt": {
+      "native": {
+        "placement": "native",
+        "state": "connected"
+      },
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "desired_connected": true,
+          "state": "connected"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The work VPN is connected."
+    }
+  },
+  {
+    "case": "connect, native, a code accepted",
+    "receipt": {
+      "native": {
+        "placement": "native",
+        "state": "connected"
+      },
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "desired_connected": true,
+          "state": "connected"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The work VPN is connected."
+    }
+  },
+  {
+    "case": "connect, remote, a code accepted",
+    "receipt": {
+      "native": {
+        "placement": "remote",
+        "state": "connected"
+      },
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "desired_connected": true,
+          "state": "connected"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The work VPN is connected."
+    }
+  },
+  {
+    "ask": {
+      "account": "vpn",
+      "check": "Some(10s)",
+      "consumer": "sw-vpnd",
+      "expiry": "5m",
+      "kind": "CodeEntry",
+      "place": "App",
+      "purpose": "The work VPN asked for a fresh code to connect this computer to the company network.",
+      "request": "req-2",
+      "secret_path": "RequestBodyOnce",
+      "subject": "work-vpn"
+    },
+    "case": "connect, native, a stale code"
+  },
+  {
+    "case": "connect, native, a code refused",
+    "error": {
+      "code": "failed",
+      "message": "The VPN gateway refused: the code was not accepted",
+      "reason": "SW_VPN_CONTROL",
+      "retryable": false
+    }
+  },
+  {
+    "case": "connect, native, a code the gateway echoes (on main)",
+    "error": {
+      "code": "failed",
+      "message": "The VPN gateway refused: the code echo-code-gateway is wrong",
+      "reason": "SW_VPN_CONTROL",
+      "retryable": false
+    }
+  },
+  {
+    "case": "connect, native, a code the socket's answer echoes (on main)",
+    "error": {
+      "code": "gateway-unreachable",
+      "message": "The VPN gateway is not answering: cannot read {\"protocol\":1,\"action\":\"code\",\"attempt_id\":\"req-1\",\"code\":\"echo-code-native-body\"}. Check it with sw vpn status.",
+      "reason": "SW_VPN_GATEWAY_UNREACHABLE",
+      "retryable": false
+    }
+  },
+  {
+    "case": "connect, remote, a code SSH's error echoes (on main)",
+    "error": {
+      "code": "gateway-unreachable",
+      "message": "The VPN gateway is not answering: gateway command failed: sw-vpnd: cannot parse {\"protocol\":1,\"action\":\"code\",\"attempt_id\":\"req-1\",\"code\":\"echo-code-ssh\"}. Check it with sw vpn status.",
+      "reason": "SW_VPN_GATEWAY_UNREACHABLE",
+      "retryable": false
+    }
+  },
+  {
+    "ask": {
+      "account": "vpn",
+      "check": "Some(10s)",
+      "consumer": "sw-vpnd",
+      "expiry": "5m",
+      "kind": "CodeEntry",
+      "place": "App",
+      "purpose": "The work VPN asked for a fresh code to connect this computer to the company network.",
+      "request": "req-1",
+      "secret_path": "RequestBodyOnce",
+      "subject": "work-vpn"
+    },
+    "case": "connect, native, answered with no code"
+  },
+  {
+    "case": "connect, native, checked while connected",
+    "receipt": {
+      "native": {
+        "placement": "native",
+        "state": "connected"
+      },
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "desired_connected": true,
+          "state": "connected"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The work VPN is connected."
+    }
+  },
+  {
+    "case": "connect, native, checked and authentication failed",
+    "error": {
+      "code": "authentication-failed",
+      "message": "The work VPN is authentication-failed (the token expired). Connect again with a fresh code.",
+      "reason": "SW_VPN_NOT_CONNECTED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "connect, native, answered and disconnected",
+    "error": {
+      "code": "authentication-failed",
+      "message": "The work VPN is disconnected. Connect again with a fresh code.",
+      "reason": "SW_VPN_NOT_CONNECTED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "off, native",
+    "receipt": {
+      "native": {
+        "state": "off",
+        "switch": "gateway",
+        "toward": "off"
+      },
+      "output": {
+        "machine": {
+          "detail": "off: you turned the work VPN off on this computer; the tunnel is stopped and the gateway answers work names as public DNS does.",
+          "guests": [],
+          "state": "off"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The work VPN is off: you turned the work VPN off on this computer; the tunnel is stopped and the gateway answers work names as public DNS does."
+    }
+  },
+  {
+    "case": "off, native, members it ignores",
+    "receipt": {
+      "native": {
+        "state": "off",
+        "switch": "gateway",
+        "toward": "off"
+      },
+      "output": {
+        "machine": {
+          "detail": "off: you turned the work VPN off on this computer; the tunnel is stopped and the gateway answers work names as public DNS does.",
+          "guests": [],
+          "state": "off"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The work VPN is off: you turned the work VPN off on this computer; the tunnel is stopped and the gateway answers work names as public DNS does."
+    }
+  },
+  {
+    "case": "on, native",
+    "receipt": {
+      "native": {
+        "state": "needs-code",
+        "switch": "gateway",
+        "toward": "on"
+      },
+      "output": {
+        "machine": {
+          "detail": "needs-code: the tunnel on this computer is needs-code and waits on a fresh code.",
+          "guests": [],
+          "state": "needs-code"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The work VPN is needs-code: the tunnel on this computer is needs-code and waits on a fresh code. Enter a fresh code with vpn.connect.v1 (sw vpn connect)."
+    }
+  },
+  {
+    "case": "on, native, connecting past its settle",
+    "receipt": {
+      "native": {
+        "state": "down",
+        "switch": "gateway",
+        "toward": "on"
+      },
+      "output": {
+        "machine": {
+          "detail": "down: the tunnel on this computer is connecting.",
+          "guests": [],
+          "state": "down"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The work VPN is down: the tunnel on this computer is connecting."
+    }
+  },
+  {
+    "case": "on, native, to connected",
+    "receipt": {
+      "native": {
+        "state": "on",
+        "switch": "gateway",
+        "toward": "on"
+      },
+      "output": {
+        "machine": {
+          "detail": "on: the tunnel on this computer is up and the gateway answers work names.",
+          "guests": [],
+          "state": "on"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The work VPN is on: the tunnel on this computer is up and the gateway answers work names."
+    }
+  },
+  {
+    "case": "off, native, refused",
+    "error": {
+      "code": "failed",
+      "message": "The switch could not change: the tunnel is busy; the work VPN is on: the tunnel on this computer is up and the gateway answers work names. Check it with sw vpn status.",
+      "reason": "SW_VPN_SWITCH",
+      "retryable": false
+    }
+  },
+  {
+    "case": "off, native, the gateway did not switch",
+    "error": {
+      "code": "failed",
+      "message": "The work VPN is on: the tunnel on this computer is up and the gateway answers work names. Check it with sw vpn status.",
+      "reason": "SW_VPN_SWITCH",
+      "retryable": false
+    }
+  },
+  {
+    "case": "off, native, the record fails",
+    "error": {
+      "code": "failed",
+      "message": "The switch could not change: permission denied; the work VPN is off: you turned the work VPN off on this computer; the tunnel is stopped and the gateway answers work names as public DNS does. Check it with sw vpn status.",
+      "reason": "SW_VPN_SWITCH",
+      "retryable": false
+    }
+  },
+  {
+    "case": "off, native, down",
+    "error": {
+      "code": "failed",
+      "message": "The switch could not change: the native gateway is not running; run sw vpn setup; the work VPN is down: the gateway on this computer is not running; sw vpn setup starts it. Check it with sw vpn status.",
+      "reason": "SW_VPN_SWITCH",
+      "retryable": false
+    }
+  },
+  {
+    "case": "off, remote",
+    "receipt": {
+      "native": {
+        "state": "off",
+        "switch": "dns",
+        "toward": "off"
+      },
+      "output": {
+        "machine": {
+          "detail": "off: you turned the work VPN off on this computer, so Tailscale DNS is off here and work names resolve publicly; the tunnel is the gateway host's.",
+          "guests": [],
+          "state": "off"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The work VPN is off: you turned the work VPN off on this computer, so Tailscale DNS is off here and work names resolve publicly; the tunnel is the gateway host's."
+    }
+  },
+  {
+    "case": "on, remote",
+    "receipt": {
+      "native": {
+        "state": "on",
+        "switch": "dns",
+        "toward": "on"
+      },
+      "output": {
+        "machine": {
+          "detail": "on: this computer sends work names to the gateway through Tailscale DNS; the tunnel is the gateway host's, which sw vpn status there shows.",
+          "guests": [],
+          "state": "on"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The work VPN is on: this computer sends work names to the gateway through Tailscale DNS; the tunnel is the gateway host's, which sw vpn status there shows."
+    }
+  },
+  {
+    "case": "off, remote, tailscale set fails",
+    "error": {
+      "code": "failed",
+      "message": "The switch could not change: tailscale set --accept-dns=false: access denied; the work VPN is on: this computer sends work names to the gateway through Tailscale DNS; the tunnel is the gateway host's, which sw vpn status there shows. Check it with sw vpn status.",
+      "reason": "SW_VPN_SWITCH",
+      "retryable": false
+    }
+  },
+  {
+    "case": "on, remote, the record fails",
+    "error": {
+      "code": "failed",
+      "message": "The switch could not change: permission denied; the work VPN is off: you turned the work VPN off on this computer, so Tailscale DNS is off here and work names resolve publicly; the tunnel is the gateway host's. Check it with sw vpn status.",
+      "reason": "SW_VPN_SWITCH",
+      "retryable": false
+    }
+  },
+  {
+    "case": "on, remote, preferences unread",
+    "receipt": {
+      "native": {
+        "state": "on",
+        "switch": "dns",
+        "toward": "on"
+      },
+      "output": {
+        "machine": {
+          "detail": "on: this computer sends work names to the gateway through Tailscale DNS; the tunnel is the gateway host's, which sw vpn status there shows.",
+          "guests": [],
+          "state": "on"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The work VPN is on: this computer sends work names to the gateway through Tailscale DNS; the tunnel is the gateway host's, which sw vpn status there shows."
+    }
+  },
+  {
+    "case": "off, local",
+    "receipt": {
+      "native": {
+        "state": "off",
+        "switch": "dns",
+        "toward": "off"
+      },
+      "output": {
+        "machine": {
+          "detail": "off: you turned the work VPN off on this computer, so Tailscale DNS is off here and work names resolve publicly; the tunnel is the gateway host's.",
+          "guests": [],
+          "state": "off"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The work VPN is off: you turned the work VPN off on this computer, so Tailscale DNS is off here and work names resolve publicly; the tunnel is the gateway host's."
+    }
+  },
+  {
+    "case": "setup, native",
+    "receipt": {
+      "native": {
+        "placement": "native",
+        "steps": 0
+      },
+      "output": {
+        "machine": {
+          "steps": []
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The work VPN is set up."
+    }
+  },
+  {
+    "case": "setup, native, members it ignores",
+    "receipt": {
+      "native": {
+        "placement": "native",
+        "steps": 0
+      },
+      "output": {
+        "machine": {
+          "steps": []
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The work VPN is set up."
+    }
+  },
+  {
+    "case": "setup, remote",
+    "receipt": {
+      "native": {
+        "placement": "remote",
+        "steps": 0
+      },
+      "output": {
+        "machine": {
+          "steps": []
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The work VPN is set up."
+    }
+  },
+  {
+    "case": "setup, local",
+    "error": {
+      "code": "failed",
+      "message": "The local VPN placement is not available yet; set vpn.placement to remote or native.",
+      "reason": "SW_VPN_PLACEMENT_UNAVAILABLE",
+      "retryable": false
+    }
+  },
+  {
+    "case": "profile, holds",
+    "checked": {
+      "output": {
+        "machine": {
+          "detail": "holds",
+          "holds": true,
+          "step": "profile"
+        }
+      },
+      "summary": "The profile step holds: holds"
+    }
+  },
+  {
+    "case": "profile, holds, fallback",
+    "error": {
+      "code": "failed",
+      "message": "a setup step runs only as an interaction",
+      "reason": "SW_EFFECT_FAILED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "profile, fixed",
+    "receipt": {
+      "native": {
+        "fixed": true,
+        "step": "profile"
+      },
+      "output": {
+        "machine": {
+          "detail": "holds",
+          "holds": true,
+          "step": "profile"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The profile step holds: holds"
+    }
+  },
+  {
+    "case": "profile, fixed, fallback",
+    "receipt": {
+      "native": {
+        "fixed": true,
+        "step": "profile"
+      },
+      "output": {
+        "machine": {
+          "detail": "holds",
+          "holds": true,
+          "step": "profile"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The profile step holds: holds"
+    }
+  },
+  {
+    "case": "profile, fixed, members it ignores",
+    "receipt": {
+      "native": {
+        "fixed": true,
+        "step": "profile"
+      },
+      "output": {
+        "machine": {
+          "detail": "holds",
+          "holds": true,
+          "step": "profile"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The profile step holds: holds"
+    }
+  },
+  {
+    "case": "profile, the fix claims it ran",
+    "error": {
+      "code": "failed",
+      "message": "The profile step: it does not hold after its fix: missing",
+      "reason": "SW_VPN_SETUP_STEP_FAILED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "profile, the fix fails",
+    "error": {
+      "code": "failed",
+      "message": "The profile step: its fix failed: the profile could not be copied; its check reads missing",
+      "reason": "SW_VPN_SETUP_STEP_FAILED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "profile, the check cannot run",
+    "error": {
+      "code": "failed",
+      "message": "The profile step: it does not hold after its fix: the check could not run: the CLI broke",
+      "reason": "SW_VPN_SETUP_STEP_FAILED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "profile, no CLI",
+    "error": {
+      "code": "failed",
+      "message": "the work VPN host steps are unavailable for profile fix",
+      "reason": "SW_VPN_SETUP_UNAVAILABLE",
+      "retryable": false
+    }
+  },
+  {
+    "ask": {
+      "account": "example",
+      "check": "Some(30s)",
+      "consumer": null,
+      "expiry": "24h",
+      "kind": "LocalAdminPassword",
+      "place": "Terminal",
+      "purpose": "Forge installs the work VPN's root helper. Run sw vpn setup --privileged in a terminal: sudo asks for the password of example there, and Forge never sees it.",
+      "request": "terminal",
+      "secret_path": "StaysWithTool",
+      "subject": "vpn-setup:rename"
+    },
+    "case": "rename, asks"
+  },
+  {
+    "case": "rename, asks, fallback",
+    "error": {
+      "code": "failed",
+      "message": "a setup step runs only as an interaction",
+      "reason": "SW_EFFECT_FAILED",
+      "retryable": false
+    }
+  },
+  {
+    "ask": {
+      "account": "example",
+      "check": "Some(30s)",
+      "consumer": null,
+      "expiry": "24h",
+      "kind": "LocalAdminPassword",
+      "place": "Terminal",
+      "purpose": "Forge installs the work VPN's root helper. Run sw vpn setup --privileged in a terminal: sudo asks for the password of example there, and Forge never sees it.",
+      "request": "terminal",
+      "secret_path": "StaysWithTool",
+      "subject": "vpn-setup:rename"
+    },
+    "case": "rename, waiting"
+  },
+  {
+    "ask": {
+      "account": "example",
+      "check": "Some(30s)",
+      "consumer": null,
+      "expiry": "24h",
+      "kind": "LocalAdminPassword",
+      "place": "Terminal",
+      "purpose": "The step did not hold after your answer, so it is asked again. Forge installs the work VPN's root helper. Run sw vpn setup --privileged in a terminal: sudo asks for the password of example there, and Forge never sees it.",
+      "request": "terminal",
+      "secret_path": "StaysWithTool",
+      "subject": "vpn-setup:rename"
+    },
+    "case": "rename, answered, still lacking"
+  },
+  {
+    "ask": {
+      "account": "example",
+      "check": "Some(30s)",
+      "consumer": null,
+      "expiry": "24h",
+      "kind": "LocalAdminPassword",
+      "place": "Terminal",
+      "purpose": "The step did not hold after your answer, so it is asked again. Forge installs the work VPN's root helper. Run sw vpn setup --privileged in a terminal: sudo asks for the password of example there, and Forge never sees it.",
+      "request": "terminal",
+      "secret_path": "StaysWithTool",
+      "subject": "vpn-setup:rename"
+    },
+    "case": "rename, answered with a password"
+  },
+  {
+    "case": "rename, answered and holding",
+    "checked": {
+      "output": {
+        "machine": {
+          "detail": "holds",
+          "holds": true,
+          "step": "rename"
+        }
+      },
+      "summary": "The rename step holds: holds"
+    }
+  },
+  {
+    "case": "rename, the root work unread",
+    "error": {
+      "code": "failed",
+      "message": "The rename step's root work could not be planned: no such step",
+      "reason": "SW_VPN_SETUP_STEP_FAILED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "rename, no CLI",
+    "error": {
+      "code": "failed",
+      "message": "the work VPN host steps are unavailable for rename step",
+      "reason": "SW_VPN_SETUP_UNAVAILABLE",
+      "retryable": false
+    }
+  },
+  {
+    "ask": {
+      "account": "example",
+      "check": "Some(30s)",
+      "consumer": null,
+      "expiry": "24h",
+      "kind": "LocalAdminPassword",
+      "place": "Terminal",
+      "purpose": "Forge installs the work VPN's root helper. Run sw vpn setup --privileged in a terminal: sudo asks for the password of example there, and Forge never sees it.",
+      "request": "terminal",
+      "secret_path": "StaysWithTool",
+      "subject": "vpn-setup:root-helper"
+    },
+    "case": "root helper, asks"
+  },
+  {
+    "case": "gateway agent, fixed",
+    "receipt": {
+      "native": {
+        "fixed": true,
+        "step": "gateway agent"
+      },
+      "output": {
+        "machine": {
+          "detail": "holds",
+          "holds": true,
+          "step": "gateway agent"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The gateway agent step holds: holds"
+    }
+  },
+  {
+    "case": "gateway, native, holds",
+    "checked": {
+      "output": {
+        "machine": {
+          "detail": "running on this computer at 100.64.0.1; VPN connected",
+          "holds": true,
+          "step": "gateway"
+        }
+      },
+      "summary": "The gateway step holds: running on this computer at 100.64.0.1; VPN connected"
+    }
+  },
+  {
+    "case": "gateway, native, holds, fallback",
+    "error": {
+      "code": "failed",
+      "message": "a setup step runs only as an interaction",
+      "reason": "SW_EFFECT_FAILED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "gateway, native, down",
+    "error": {
+      "code": "failed",
+      "message": "The gateway step: it does not hold after its fix: not running",
+      "reason": "SW_VPN_SETUP_STEP_FAILED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "gateway, native, not on the tailnet",
+    "error": {
+      "code": "failed",
+      "message": "The gateway step: it does not hold after its fix: running, but not on the tailnet yet; accept any macOS permission prompt for forge",
+      "reason": "SW_VPN_SETUP_STEP_FAILED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "placement, holds",
+    "checked": {
+      "output": {
+        "machine": {
+          "detail": "native",
+          "holds": true,
+          "step": "placement"
+        }
+      },
+      "summary": "The placement step holds: native"
+    }
+  },
+  {
+    "case": "placement, changed",
+    "error": {
+      "code": "failed",
+      "message": "The placement step: it does not hold after its fix: vpn.placement is remote; forged checks native until it restarts",
+      "reason": "SW_VPN_SETUP_STEP_FAILED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "placement, unread",
+    "error": {
+      "code": "failed",
+      "message": "The placement step: it does not hold after its fix: vpn.placement does not read",
+      "reason": "SW_VPN_SETUP_STEP_FAILED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "split DNS, fixed",
+    "receipt": {
+      "native": {
+        "fixed": true,
+        "step": "split DNS"
+      },
+      "output": {
+        "machine": {
+          "detail": "holds",
+          "holds": true,
+          "step": "split DNS"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The split DNS step holds: holds"
+    }
+  },
+  {
+    "ask": {
+      "account": "example",
+      "check": "Some(30s)",
+      "consumer": null,
+      "expiry": "24h",
+      "kind": "LocalAdminPassword",
+      "place": "Terminal",
+      "purpose": "Forge installs the work VPN's root helper. Run sw vpn setup --privileged in a terminal: sudo asks for the password of example there, and Forge never sees it.",
+      "request": "terminal",
+      "secret_path": "StaysWithTool",
+      "subject": "vpn-setup:resolver-guards"
+    },
+    "case": "resolver guards, asks"
+  },
+  {
+    "case": "cloud machine, stops",
+    "error": {
+      "code": "failed",
+      "message": "Setup stopped at cloud machine: missing. Run sw vpn up: sw vpn up starts it from its retained disk.",
+      "reason": "SW_VPN_SETUP_STOPPED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "cloud machine, stops, fallback",
+    "error": {
+      "code": "failed",
+      "message": "Setup stopped at cloud machine: missing. Run sw vpn up: sw vpn up starts it from its retained disk.",
+      "reason": "SW_VPN_SETUP_STOPPED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "cloud machine, holds",
+    "checked": {
+      "output": {
+        "machine": {
+          "detail": "holds",
+          "holds": true,
+          "step": "cloud machine"
+        }
+      },
+      "summary": "The cloud machine step holds: holds"
+    }
+  },
+  {
+    "case": "gateway, remote, holds",
+    "checked": {
+      "output": {
+        "machine": {
+          "detail": "answers; VPN connected",
+          "holds": true,
+          "step": "gateway"
+        }
+      },
+      "summary": "The gateway step holds: answers; VPN connected"
+    }
+  },
+  {
+    "case": "gateway, remote, SSH fails",
+    "error": {
+      "code": "failed",
+      "message": "Setup stopped at gateway: gateway command failed: ssh: connect to host: timed out. Run sw vpn status: sw vpn status shows the machine and its health.",
+      "reason": "SW_VPN_SETUP_STOPPED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "placement, remote, changed",
+    "error": {
+      "code": "failed",
+      "message": "The placement step: it does not hold after its fix: vpn.placement is native; forged checks remote until it restarts",
+      "reason": "SW_VPN_SETUP_STEP_FAILED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "split DNS, remote, fixed",
+    "receipt": {
+      "native": {
+        "fixed": true,
+        "step": "split DNS"
+      },
+      "output": {
+        "machine": {
+          "detail": "holds",
+          "holds": true,
+          "step": "split DNS"
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The split DNS step holds: holds"
+    }
+  },
+  {
+    "case": "upgrade, nothing",
+    "error": {
+      "code": "failed",
+      "message": "the binary is an absolute path on the daemon's host, not \"\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "upgrade, null",
+    "error": {
+      "code": "failed",
+      "message": "the binary is an absolute path on the daemon's host, not \"\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "upgrade, not an object",
+    "error": {
+      "code": "failed",
+      "message": "the binary is an absolute path on the daemon's host, not \"\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "upgrade, a binary of the wrong type",
+    "error": {
+      "code": "failed",
+      "message": "the binary is an absolute path on the daemon's host, not \"\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "upgrade, a relative binary",
+    "error": {
+      "code": "failed",
+      "message": "the binary is an absolute path on the daemon's host, not \"relative/sw-vpnd\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "upgrade, a binary through ..",
+    "error": {
+      "code": "failed",
+      "message": "the binary is an absolute path on the daemon's host, not \"/a/../b\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "upgrade, a binary with //",
+    "error": {
+      "code": "failed",
+      "message": "the binary is an absolute path on the daemon's host, not \"/a//b\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "upgrade, a binary that is a folder",
+    "error": {
+      "code": "failed",
+      "message": "the binary is an absolute path on the daemon's host, not \"/a/\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "upgrade, an empty binary",
+    "error": {
+      "code": "failed",
+      "message": "the binary is an absolute path on the daemon's host, not \"\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "upgrade, a binary echoed (on main)",
+    "error": {
+      "code": "failed",
+      "message": "the binary is an absolute path on the daemon's host, not \"Echo-Binary-Path/sw-vpnd\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "upgrade, replaced",
+    "receipt": {
+      "native": {
+        "binary": "/Users/m/sw-vpnd-linux-amd64",
+        "upgraded": true
+      },
+      "output": {
+        "machine": {
+          "from": "a1",
+          "to": "b2",
+          "upgraded": true
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The gateway daemon was replaced."
+    }
+  },
+  {
+    "case": "upgrade, replaced, members it ignores",
+    "receipt": {
+      "native": {
+        "binary": "/Users/m/sw-vpnd-linux-amd64",
+        "upgraded": true
+      },
+      "output": {
+        "machine": {
+          "from": "a1",
+          "to": "b2",
+          "upgraded": true
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The gateway daemon was replaced."
+    }
+  },
+  {
+    "case": "upgrade, kept",
+    "receipt": {
+      "native": {
+        "binary": "/Users/m/sw-vpnd-linux-amd64",
+        "upgraded": false
+      },
+      "output": {
+        "machine": {
+          "upgraded": false
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The running gateway daemon was kept."
+    }
+  },
+  {
+    "case": "upgrade, kept with a reason",
+    "receipt": {
+      "native": {
+        "binary": "/Users/m/sw-vpnd-linux-amd64",
+        "upgraded": false
+      },
+      "output": {
+        "machine": {
+          "reason": "The offered build b2 is not newer than b3.",
+          "upgraded": false
+        }
+      },
+      "provider": "vpn",
+      "resource_generation": null,
+      "summary": "The offered build b2 is not newer than b3."
+    }
+  },
+  {
+    "case": "upgrade, fails",
+    "error": {
+      "code": "failed",
+      "message": "The gateway daemon was not replaced: scp: connection lost. The upgrade restores the previous daemon when its reconfiguration fails; read the vpn View for the gateway's health.",
+      "reason": "SW_VPN_UPGRADE",
+      "retryable": false
+    }
+  },
+  {
+    "case": "upgrade, no CLI",
+    "error": {
+      "code": "failed",
+      "message": "the work VPN host steps are unavailable for gateway upgrade",
+      "reason": "SW_VPN_UPGRADE_UNAVAILABLE",
+      "retryable": false
+    }
+  }
+]

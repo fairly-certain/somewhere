@@ -1,0 +1,24 @@
+[package]
+name = "sw-conformance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The provider conformance suite: exercises every provider kind against the K1/K3 contract and fault points, kept apart from forge-compute so compute stays feature-free."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sw-bundle = { path = "../../daemon/bundle" }
+sw-compute = { path = "../../core/compute" }
+sw-conditions = { path = "../../core/conditions" }
+sw-kernel-types = { path = "../../core/kernel-types", features = ["faults"] }
+jiff.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }
+
+[lints]
+workspace = true

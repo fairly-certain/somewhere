@@ -1,0 +1,35 @@
+{
+  "scope": "default",
+  "condition": {
+    "type": "reach.v1",
+    "arguments": {
+      "from": "res_guest1",
+      "service": "gitlab",
+      "protocol": "https",
+      "dns": "private"
+    },
+    "digest": "sha256:8d14f6c4a9e674d61d72f5f24d4e0708935ef0783f3de9089268a4ad31c1093a",
+    "scope": "default"
+  },
+  "holds": "true",
+  "observer": {
+    "daemon": "dmn_01JBQ8K1A2B3C4D5E6F7G8H9J0",
+    "operation": "op_01JDQ2A4C9K1M3P5R7T9V1X3Z5",
+    "kind": "routed",
+    "instance": "net-routed-1"
+  },
+  "observed_generation": 3,
+  "at": "2026-11-21T12:00:00Z",
+  "stale_at": "2026-11-21T12:10:00Z",
+  "evidence": [
+    {
+      "kind": "guest-command",
+      "selector": "stdout",
+      "summary": "TLS handshake to gitlab.internal:443 succeeded from guest"
+    }
+  ],
+  "access": {
+    "principal": "example@lab",
+    "destination": "gitlab"
+  }
+}

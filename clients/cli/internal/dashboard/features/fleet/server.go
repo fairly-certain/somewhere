@@ -1,0 +1,186 @@
+// Package dashboard serves the fleet as a small read-only web page and a JSON
+// API. It renders server-side with html/template; a few lines of embedded
+// JavaScript swap the fleet fragment on an interval so the page needs no
+// front-end build and works from a phone over a tailnet.
+package fleetview
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html/template"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/fairly-certain/somewhere/clients/cli/internal/dashboard/httpui"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+)
+
+// Defaults for the server.
+const (
+	DefaultListen  = "127.0.0.1:7070"
+	DefaultRefresh = 10 * time.Second
+)
+
+// Actor performs wake, sleep and kill for the dashboard via forged intents.
+type Actor interface {
+	ActOn(ctx context.Context, host, machine, action string, pid int) (ActionResult, error)
+}
+
+// Options configure a Server.
+type Options struct {
+	Context context.Context // lifetime of background collections
+	Fleet   Snapshotter
+	Actions Actor         // nil renders the page without action buttons
+	Refresh time.Duration // browser poll interval and snapshot cache TTL; zero selects DefaultRefresh
+	Version string        // Forge version shown in the footer
+	Now     func() time.Time
+}
+
+// Server is an http.Handler for the dashboard.
+type Server struct {
+	mux       *http.ServeMux
+	cache     *cache
+	templates *template.Template
+	refresh   time.Duration
+	version   string
+	actions   Actor
+}
+
+// New builds the handler. It fails only when the embedded templates do not parse.
+func New(options Options) (*Server, error) {
+	if options.Fleet == nil {
+		return nil, errors.New("dashboard: a fleet source is required")
+	}
+	refresh := options.Refresh
+	if refresh <= 0 {
+		refresh = DefaultRefresh
+	}
+	templates, err := parseTemplates()
+	if err != nil {
+		return nil, fmt.Errorf("dashboard: templates: %w", err)
+	}
+	static, err := staticFiles()
+	if err != nil {
+		return nil, fmt.Errorf("dashboard: static assets: %w", err)
+	}
+	server := &Server{mux: http.NewServeMux(), cache: newCache(options.Fleet, refresh, options.Now), templates: templates, refresh: refresh, version: options.Version, actions: options.Actions}
+	server.cache.ctx = options.Context
+	httpui.RegisterStatic(server.mux)
+	server.mux.HandleFunc("POST /api/hosts/{host}/machines/{machine}/{action}", server.handleAction)
+	server.mux.HandleFunc("POST /api/hosts/{host}/machines/{machine}/kill/{pid}", server.handleAction)
+	server.mux.HandleFunc("GET /{$}", server.handlePage)
+	server.mux.HandleFunc("GET /fragment/fleet", server.handleFragment)
+	server.mux.HandleFunc("GET /api/fleet", server.handleAPI)
+	server.mux.HandleFunc("GET /healthz", server.handleHealth)
+	server.mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(static)))
+	return server, nil
+}
+
+// Refresh is the effective poll interval and cache TTL.
+func (s *Server) Refresh() time.Duration { return s.refresh }
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) data(r *http.Request) pageData {
+	var snapshot Snapshot
+	var err error
+	var refreshing bool
+	if r.URL.Path != "/" && r.URL.Query().Get("refresh") == "1" {
+		snapshot, err = s.cache.get(r.Context(), true)
+	} else {
+		snapshot, err, refreshing = s.cache.peek()
+	}
+	data := pageData{Refreshing: refreshing, Loading: snapshot.GeneratedAt.IsZero() && err == nil, Title: "Somewhere fleet", Snapshot: snapshot, RefreshMS: int(s.refresh / time.Millisecond), Version: s.version, Actions: s.actions != nil}
+	if err != nil {
+		data.Error = err.Error()
+	}
+	if !snapshot.GeneratedAt.IsZero() {
+		data.GeneratedAt = clock(snapshot.GeneratedAt)
+	}
+	return data
+}
+
+func (s *Server) handlePage(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := s.renderPage(w, s.data(r)); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+}
+
+func (s *Server) handleFragment(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := s.renderFragment(w, s.data(r)); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+}
+
+func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
+	snapshot, err := s.cache.get(r.Context(), r.URL.Query().Get("refresh") == "1")
+	w.Header().Set("Content-Type", "application/json")
+	if err != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+	if snapshot.Hosts == nil {
+		snapshot.Hosts = []Host{}
+	}
+	encoder := json.NewEncoder(w)
+	encoder.SetIndent("", "  ")
+	_ = encoder.Encode(snapshot)
+}
+
+// handleAction performs wake or sleep. It requires the X-Sw-Action header,
+// which browsers only send from same-origin scripts (a cross-site form or
+// image cannot set it), so no other page on the tailnet can trigger actions.
+func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if s.actions == nil {
+		writeJSONError(w, http.StatusNotImplemented, "machine actions are disabled")
+		return
+	}
+	if !httpui.Action(w, r) {
+		return
+	}
+	action, pid := r.PathValue("action"), 0
+	if raw := r.PathValue("pid"); raw != "" {
+		action = ActionKill
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed <= 1 {
+			writeJSONError(w, http.StatusBadRequest, "pid must be an integer greater than 1")
+			return
+		}
+		pid = parsed
+	}
+	result, err := s.actions.ActOn(r.Context(), r.PathValue("host"), r.PathValue("machine"), action, pid)
+	if err != nil {
+		status := http.StatusBadGateway
+		var typed *clierror.Error
+		if errors.As(err, &typed) && (strings.HasSuffix(typed.Code, "_INVALID") || strings.HasSuffix(typed.Code, "_REFUSED")) {
+			status = http.StatusBadRequest
+		}
+		writeJSONError(w, status, err.Error())
+		return
+	}
+	// The next read must see the new state rather than the cached snapshot.
+	s.cache.invalidate()
+	_ = json.NewEncoder(w).Encode(result)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, message string) {
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = fmt.Fprintln(w, "ok")
+}

@@ -1,0 +1,155 @@
+# Scenario S17 as data: "Checkpoint a machine through a crash". The acceptance test of the
+# checkpoint boundary (durability/checkpoint.md), run since the Checkpoint package. A checkpoint
+# is machine.checkpoint.v1 on a stopped machine, under the machine's owner: its sub-Lease is the
+# pause, and its success seals the journal cursor its capture began at. An interrupted, lost,
+# refused or unknown checkpoint never replaces the last sealed one.
+#
+# "With the daemon killed at every journal boundary" is the crash sweep, which kills at each
+# distinct boundary of this file and checks the thirteen invariants after every step.
+
+scenario: S17
+noun: [Operation, Lease]
+gate: [M6]
+
+setup:
+  daemons:
+    - id: dmn_A                                 # the runtime daemon answers by request ID
+      epoch: 1
+      provider: fake-apple
+      provider_class: authoritative
+      machines: [{ name: apple/int-9313, state: stopped, generation: 14 }]
+    - id: dmn_B                                 # a provider that can only list what it sees
+      epoch: 1
+      provider: fake-evidence
+      provider_class: evidence_only
+      machines: [{ name: evidence/int-9500, state: running, generation: 3 }]
+  principals:
+    - example@mac
+  saved_approvals:
+    - { principal: example@mac, action: "machine.*", resources: [apple/int-9313, evidence/int-9500], scope: user }
+  capabilities:
+    - { name: machine.stop.v1, effect: reconcilable_write }
+    - { name: machine.checkpoint.v1, effect: reconcilable_write }
+
+steps:
+  - name: checkpoint the stopped machine, which seals the cursor its capture began at
+    client: cli
+    submit:
+      principal: example@mac
+      key: checkpoint-1
+      capability: machine.checkpoint.v1
+      arguments: { machine: apple/int-9313 }
+    expect:
+      operation_state: { key: checkpoint-1, state: succeeded }
+      checkpoint: { resource: apple/int-9313, sealed: checkpoint-1 }
+      owner: { resource: apple/int-9313, state: waiting, held: true, owns: [checkpoint-1] }
+
+  - name: a second capture's answer is lost while the runtime daemon restarts, and the last seal stands
+    fault: { runtime_unreachable: { daemon: dmn_A, for: 30s } }
+    client: cli
+    submit:
+      principal: example@mac
+      key: checkpoint-2
+      capability: machine.checkpoint.v1
+      arguments: { machine: apple/int-9313 }
+    expect:
+      disposition: { operation: checkpoint-2, kind: pending }
+      operation_state: { key: checkpoint-2, state: waiting }
+      checkpoint: { resource: apple/int-9313, sealed: checkpoint-1 }
+
+  - name: the runtime answers inside the recovery budget and the second checkpoint seals once
+    clock: { advance: 30s }
+    expect:
+      operation_state: { key: checkpoint-2, state: succeeded }
+      checkpoint: { resource: apple/int-9313, sealed: checkpoint-2 }
+      truth: { operation: checkpoint-2, effects: 1 }
+      restarts: 0
+
+  - name: the daemon is killed while a third capture is in flight at the runtime, and the last seal stands
+    fault: { empty_listing_before_commit: { key: checkpoint-3, kill_after: effect_begun, commits_after: 2m } }
+    client: cli
+    submit:
+      principal: example@mac
+      key: checkpoint-3
+      capability: machine.checkpoint.v1
+      arguments: { machine: apple/int-9313 }
+    expect:
+      disposition: { operation: checkpoint-3, kind: pending }
+      operation_state: { key: checkpoint-3, state: waiting }
+      checkpoint: { resource: apple/int-9313, sealed: checkpoint-2 }
+
+  - name: the capture commits, and the restarted daemon's lookup seals the third checkpoint once
+    clock: { advance: 2m }
+    expect:
+      disposition: { operation: checkpoint-3, kind: completed }
+      operation_state: { key: checkpoint-3, state: succeeded }
+      checkpoint: { resource: apple/int-9313, sealed: checkpoint-3 }
+      truth: { operation: checkpoint-3, effects: 1 }
+
+  - name: start the machine under the same owner
+    client: cli
+    submit:
+      principal: example@mac
+      key: start-1
+      capability: machine.start.v1
+      arguments: { machine: apple/int-9313 }
+    expect:
+      operation_state: { key: start-1, state: succeeded }
+
+  - name: the runtime captures no running machine, and the last seal stands
+    client: cli
+    submit:
+      principal: example@mac
+      key: checkpoint-4
+      capability: machine.checkpoint.v1
+      arguments: { machine: apple/int-9313 }
+    expect:
+      operation_state: { key: checkpoint-4, state: failed }
+      checkpoint: { resource: apple/int-9313, sealed: checkpoint-3 }
+      truth: { operation: checkpoint-4, effects: 0 }
+      owner: { resource: apple/int-9313, state: waiting, held: true, owns: [checkpoint-1, checkpoint-2, checkpoint-3, start-1, checkpoint-4] }
+
+  - name: on the evidence-only daemon a stop ends unknown on an empty listing
+    fault: { empty_listing_before_commit: { key: stop-9500, kill_after: effect_begun, commits_after: 2m } }
+    client: cli
+    submit:
+      principal: example@mac
+      key: stop-9500
+      capability: machine.stop.v1
+      arguments: { machine: evidence/int-9500 }
+    expect:
+      operation_state: { key: stop-9500, state: outcome_unknown }
+      owner: { resource: evidence/int-9500, state: waiting, held: true, owns: [stop-9500] }
+
+  - name: the stop commits later, and the boundary refuses a checkpoint while the owner holds an unknown write
+    clock: { advance: 2m }
+    client: cli
+    submit:
+      principal: example@mac
+      key: checkpoint-9500
+      capability: machine.checkpoint.v1
+      arguments: { machine: evidence/int-9500 }
+    expect:
+      operation_state: { key: checkpoint-9500, state: failed }
+      checkpoint: { resource: evidence/int-9500, sealed: null }
+      truth: { operation: checkpoint-9500, effects: 0 }
+      owner: { resource: evidence/int-9500, state: waiting, held: true, owns: [stop-9500, checkpoint-9500] }
+
+invariants:
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - accepted_work_has_one_owner
+  - no_second_effect_without_absence
+  - unknown_retains_ownership
+
+pass:
+  - owners(resource=apple/int-9313).count == 1
+  - operations.get(key=checkpoint-3).state == succeeded
+  - operations.get(key=checkpoint-4).state == failed
+  - operations.get(key=checkpoint-9500).state == failed
+  - provider.truth.effects(operation=checkpoint-3).count == 1

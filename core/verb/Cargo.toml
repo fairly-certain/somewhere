@@ -1,0 +1,23 @@
+[package]
+name = "sw-verb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The verb standard (development-loop-plan.md, phase 5): a capability defined once as a typed Verb, whose input and output types give its schemas, adapted to the kernel's handler traits and declared through a typestate draft."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sw-kernel-types = { path = "../kernel-types" }
+jiff.workspace = true
+schemars1.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# Integration tests register generated CapabilityDecls into RegistryBuilder.
+sw-kernel = { path = "../kernel" }
+
+[lints]
+workspace = true

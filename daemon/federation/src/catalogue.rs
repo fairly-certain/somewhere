@@ -1,0 +1,401 @@
+//! The catalogue Views (core-and-federation.md, "Knowing the fleet over Tailscale"): this
+//! daemon's own rows and every replicated authority's, read from memory and never from a
+//! provider or a peer, so a View answers at once while an authority is unreachable.
+//!
+//! Each row keeps its fold's shape and gains its owner's labels: `owner` and `origin`, the
+//! authority whose log holds it (no transitive peer is trusted, so they are the same
+//! daemon); `last_seen`, the owner's newest heartbeat; `owner_freshness`, that heartbeat's
+//! age, current under 45 s, stale after and unavailable past 120 s, stale for a revoked
+//! owner until the next pass drops its rows; `reachable`, whether the owner answered the
+//! last exchange; and `revoked`. A replicated row's source is `origin/source`, since every
+//! daemon names its own provider instance, and so is its coverage entry. Each replicated
+//! authority adds one coverage entry of its own, the daemon itself, which says whether it
+//! is heard: [`Heard`].
+//!
+//! A machine another daemon owns has its raw output relayed: [`Relayed`] reads one batch at
+//! a time from the owner's `GET /v1/peers/output/{machine}`, and the transport's stream
+//! follows it as it follows a machine of its own.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use jiff::Timestamp;
+use serde_json::{Map, Value, json};
+use sw_core::{
+    Catalogue, Daemon, OutputBatch, OutputCursor, OutputFuture, OutputLine, OutputReader,
+    OutputRequest, Part, PartFuture,
+};
+use sw_kernel::{Code, Coverage, CoverageStatus, Freshness, Health, Refusal};
+
+use crate::Federation;
+use crate::client::{PeerClient, query_value};
+use crate::peers::reason;
+
+/// The Views a catalogue serves with its replicated authorities' rows.
+pub const VIEWS: &[&str] = &["machines", "claims", "providers", "placements", "updates"];
+
+/// The person's queue, which also lists the asks other daemons raised on the Operations this
+/// daemon carried to them.
+pub const DECISIONS: &str = "decisions";
+
+/// Whether a replicated authority is heard, as its own coverage entry says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Heard {
+    /// It answered the last exchange and its heartbeat is current.
+    Current,
+    /// It answers, and its newest heartbeat is late.
+    Late { seconds: i64 },
+    /// It did not answer the last exchange, or its heartbeat is past the unavailable age.
+    Silent { seconds: Option<i64> },
+    /// A person revoked it; its rows leave at the next pass.
+    Revoked,
+}
+
+impl Heard {
+    pub(crate) fn of(
+        health: Health,
+        reachable: bool,
+        revoked: bool,
+        heartbeat: Option<Timestamp>,
+        now: Timestamp,
+    ) -> Heard {
+        let seconds = heartbeat.map(|at| now.duration_since(at).as_secs());
+        match (revoked, reachable, health) {
+            (true, _, _) => Heard::Revoked,
+            (false, true, Health::Current) => Heard::Current,
+            (false, true, Health::Stale) => Heard::Late {
+                seconds: seconds.unwrap_or_default(),
+            },
+            _ => Heard::Silent { seconds },
+        }
+    }
+
+    pub(crate) fn coverage(self, origin: &str, heartbeat: Option<Timestamp>) -> Coverage {
+        let (status, freshness, complete, detail) = match self {
+            Heard::Current => (CoverageStatus::Checked, Freshness::Current, true, None),
+            Heard::Late { seconds } => (
+                CoverageStatus::Checked,
+                Freshness::Stale,
+                true,
+                Some(format!(
+                    "No heartbeat for {seconds} s; showing last known rows."
+                )),
+            ),
+            Heard::Silent {
+                seconds: Some(seconds),
+            } => (
+                CoverageStatus::Unavailable,
+                Freshness::Stale,
+                false,
+                Some(format!(
+                    "No heartbeat for {seconds} s; showing last known rows."
+                )),
+            ),
+            Heard::Silent { seconds: None } => (
+                CoverageStatus::Unavailable,
+                Freshness::Unknown,
+                false,
+                Some("No heartbeat received yet.".to_owned()),
+            ),
+            Heard::Revoked => (
+                CoverageStatus::Unavailable,
+                Freshness::Stale,
+                false,
+                Some("Revoked; its rows leave at the next pass.".to_owned()),
+            ),
+        };
+        Coverage {
+            source: origin.to_owned(),
+            status,
+            freshness,
+            complete,
+            observed_at: heartbeat,
+            received_at: None,
+            detail,
+        }
+    }
+}
+
+/// The labels of one owner's rows.
+pub(crate) fn owner_labels(
+    owner: &str,
+    heartbeat: Option<Timestamp>,
+    freshness: &str,
+    reachable: bool,
+    revoked: bool,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    out.insert("owner".into(), json!(owner));
+    out.insert("origin".into(), json!(owner));
+    if let Some(at) = heartbeat {
+        out.insert("last_seen".into(), json!(at));
+    }
+    out.insert("owner_freshness".into(), json!(freshness));
+    out.insert("reachable".into(), json!(reachable));
+    if revoked {
+        out.insert("revoked".into(), json!(true));
+    }
+    out
+}
+
+impl Federation {
+    /// What the catalogue adds to `view` at `now`: this daemon's labels, and every replicated
+    /// authority's rows and coverage, served from the per-replica / merged View cache (F36).
+    async fn catalogue_part(&self, daemon: &Daemon, view: &str, now: Timestamp) -> Option<Part> {
+        if view == DECISIONS {
+            return Some(self.remote_asks(daemon));
+        }
+        if !VIEWS.contains(&view) {
+            return None;
+        }
+        let me = daemon.info().id.to_string();
+        let own = self.own_heartbeat_at(daemon).await;
+        let own_labels = owner_labels(&me, own, Health::of(own, now).freshness(), true, false);
+        self.replicas.load();
+        Some(
+            self.view_cache
+                .part(&self.replicas, &self.links, view, own_labels, now),
+        )
+    }
+
+    /// Slices one paged catalogue View directly from the cached merged snapshot in
+    /// O(page_size) with O(1) omission accounting.
+    pub fn catalogue_page(
+        &self,
+        view: &str,
+        own: sw_kernel::ViewPage,
+        own_labels: Map<String, Value>,
+        budget: sw_kernel::Budget,
+        offset: usize,
+        now: Timestamp,
+    ) -> sw_kernel::ViewPage {
+        self.replicas.load();
+        self.view_cache.slice_page(
+            &self.replicas,
+            &self.links,
+            view,
+            own,
+            own_labels,
+            budget,
+            offset,
+            now,
+        )
+    }
+
+    /// The asks other daemons raised on the Operations this daemon carried to them, as the
+    /// replicas hold them: the person answers them here, and the answer is carried there.
+    fn remote_asks(&self, daemon: &Daemon) -> Part {
+        let registry = daemon.registry();
+        let rows = self
+            .replicas
+            .all_proxied()
+            .into_iter()
+            .filter_map(|(origin, journal)| {
+                let record = sw_kernel::fold(&journal).ok()?;
+                sw_kernel::remote_decision_row(&record, registry, &origin)
+            })
+            .collect();
+        Part {
+            own: Map::new(),
+            rows,
+            coverage: Vec::new(),
+            fold: None,
+        }
+    }
+
+    /// The relay of the output of the machines `owner` runs.
+    fn relayed(&self, owner: &str) -> Result<Arc<dyn OutputReader>, Refusal> {
+        let unrelayed = |detail: String| {
+            Refusal::new(
+                Code::AuthorityUnavailable,
+                reason::SW_PEER_UNREACHABLE,
+                detail,
+            )
+        };
+        let node = self.node().map_err(|e| unrelayed(e.message))?;
+        let daemon = self.daemon().map_err(|e| unrelayed(e.message))?;
+        let peer = self.links.peer(owner).ok_or_else(|| {
+            unrelayed(format!(
+                "{owner} owns the machine and is not enrolled here as a peer this daemon reaches"
+            ))
+        })?;
+        let address = crate::sync::address_of(&peer).map_err(|e| unrelayed(e.message))?;
+        Ok(Arc::new(Relayed {
+            client: node.client.clone(),
+            address,
+            claim: daemon.info().id.to_string(),
+            owner: owner.to_owned(),
+            node: peer.node.clone(),
+            last_seen: self.replicas.heartbeat_at(owner),
+        }))
+    }
+}
+
+impl Catalogue for Federation {
+    fn part<'a>(&'a self, daemon: &'a Daemon, view: &'a str, now: Timestamp) -> PartFuture<'a> {
+        Box::pin(self.catalogue_part(daemon, view, now))
+    }
+
+    fn has_remote_rows(&self, view: &str) -> bool {
+        VIEWS.contains(&view) && self.replicas.has_any()
+    }
+
+    fn relay(&self, owner: &str) -> Result<Arc<dyn OutputReader>, Refusal> {
+        self.relayed(owner)
+    }
+
+    fn carry<'a>(
+        &'a self,
+        daemon: &'a Daemon,
+        owner: &'a str,
+        intent: sw_kernel::Intent,
+    ) -> sw_core::CarryFuture<'a> {
+        Box::pin(self.carry_intent(daemon, owner, intent))
+    }
+
+    fn remote_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        Some(self.replicas.journal_changes.subscribe())
+    }
+
+    fn remote<'a>(
+        &'a self,
+        daemon: &'a Daemon,
+        id: sw_kernel::OperationId,
+    ) -> sw_core::RemoteFuture<'a> {
+        Box::pin(self.remote_operation(daemon, id))
+    }
+}
+
+/// How long one relayed batch may take, the owner's read included.
+const RELAY_READ: Duration = Duration::from_secs(20);
+
+/// The raw output of a machine another daemon owns, read a batch at a time from it.
+#[derive(Debug)]
+pub struct Relayed {
+    client: PeerClient,
+    address: String,
+    claim: String,
+    owner: String,
+    node: String,
+    last_seen: Option<Timestamp>,
+}
+
+impl Relayed {
+    fn unreachable(&self, error: &dyn std::fmt::Display) -> Refusal {
+        let seen = self
+            .last_seen
+            .map_or_else(|| "never seen".to_owned(), |at| format!("last seen {at}"));
+        Refusal::new(
+            Code::AuthorityUnavailable,
+            reason::SW_PEER_UNREACHABLE,
+            format!(
+                "{}, which runs the machine, did not answer ({seen}): {error}",
+                self.owner
+            ),
+        )
+        .with_hint(
+            "sw daemon peers shows whether it answers; its output is read there once it does",
+        )
+    }
+
+    async fn batch(&self, machine: &str, request: &OutputRequest) -> Result<OutputBatch, Refusal> {
+        let cursors: Map<String, Value> = request
+            .cursors
+            .iter()
+            .map(|(name, c)| (name.clone(), json!({"id": c.id, "offset": c.offset})))
+            .collect();
+        let mut query = format!("components={}", query_value(&request.components.join(",")));
+        if !cursors.is_empty() {
+            query.push_str(&format!(
+                "&cursor={}",
+                query_value(&Value::Object(cursors).to_string())
+            ));
+        }
+        let answer = self
+            .client
+            .output(&self.address, &self.claim, machine, &query, RELAY_READ)
+            .await
+            .map_err(|e| match e {
+                crate::client::PeerError::Refused {
+                    code,
+                    reason,
+                    message,
+                    ..
+                } => Refusal::new(
+                    serde_json::from_value(Value::String(code)).unwrap_or(Code::Failed),
+                    sw_kernel::Reason::read(reason),
+                    message,
+                ),
+                other => self.unreachable(&other),
+            })?;
+        if answer.identity.node != self.node {
+            return Err(self.unreachable(&format!(
+                "it was answered by tailscale:{}, not the enrolled tailscale:{}",
+                answer.identity.node, self.node
+            )));
+        }
+        let mut batch = OutputBatch::default();
+        for frame in answer.body {
+            match frame.get("kind").and_then(Value::as_str) {
+                Some("line") => batch.lines.push(OutputLine {
+                    component: frame
+                        .get("component")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    message: frame
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                }),
+                Some("cursor") => {
+                    for (name, c) in frame
+                        .get("cursors")
+                        .and_then(Value::as_object)
+                        .into_iter()
+                        .flatten()
+                    {
+                        batch.cursors.insert(
+                            name.clone(),
+                            OutputCursor {
+                                id: c
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                offset: c.get("offset").and_then(Value::as_u64).unwrap_or_default(),
+                            },
+                        );
+                    }
+                }
+                Some("error") => {
+                    let error = frame.get("error").cloned().unwrap_or_default();
+                    return Err(Refusal::new(
+                        serde_json::from_value(error.get("code").cloned().unwrap_or_default())
+                            .unwrap_or(Code::Failed),
+                        sw_kernel::Reason::read(
+                            error
+                                .get("reason")
+                                .and_then(Value::as_str)
+                                .unwrap_or("SW_OUTPUT_RELAY")
+                                .to_owned(),
+                        ),
+                        error
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(batch)
+    }
+}
+
+impl OutputReader for Relayed {
+    fn read<'a>(&'a self, machine: &'a str, request: &'a OutputRequest) -> OutputFuture<'a> {
+        Box::pin(self.batch(machine, request))
+    }
+}

@@ -1,0 +1,26 @@
+[package]
+name = "sw-conditions"
+description = "Closed condition types, checked condition fold, offer/recipe models, and the pure bounded deterministic planner for Forge (Track F1)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sw-claims = { path = "../claims" }
+sw-digest = { path = "../digest" }
+sw-kernel-types = { path = "../kernel-types" }
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+jsonschema.workspace = true
+proptest.workspace = true
+serde-saphyr.workspace = true
+serde_ignored.workspace = true

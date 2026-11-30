@@ -1,0 +1,36 @@
+{
+  "recorded_at": "2026-11-10T16:32:40Z",
+  "request": {
+    "headers": {},
+    "method": "GET",
+    "path": "/v1.56/exec/feed000000010000000000000000000000000000000000000000000000000000/json"
+  },
+  "response": {
+    "body": {
+      "CanRemove": false,
+      "ContainerID": "feed000000030000000000000000000000000000000000000000000000000000",
+      "DetachKeys": "",
+      "ExitCode": 3,
+      "ID": "feed000000010000000000000000000000000000000000000000000000000000",
+      "OpenStderr": true,
+      "OpenStdin": false,
+      "OpenStdout": true,
+      "Pid": 1898568,
+      "ProcessConfig": {
+        "arguments": [
+          "-c",
+          "echo forge > /forge-marker; echo out; echo err >&2; exit 3"
+        ],
+        "entrypoint": "sh",
+        "privileged": false,
+        "tty": false
+      },
+      "Running": false
+    },
+    "headers": {
+      "Api-Version": "1.56",
+      "Content-Type": "application/json"
+    },
+    "status": 200
+  }
+}

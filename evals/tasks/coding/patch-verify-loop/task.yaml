@@ -1,0 +1,36 @@
+# Tier 2 coding task: three small bugs in three files, fixed through patch + verify.
+schema: forge-eval.task-pack.v1
+name: patch-verify-loop
+tier: 2
+category: coding
+fixture: evals/fixtures/ts-desk-app
+overlay: overlay
+prompt: prompt.md
+grader: grade.sh
+read_only: false
+timeout_minutes: 10
+max_usd: 1.5
+verify:
+  - [node, --test, test/regressions.test.mjs]
+capabilities:
+  - workspace.read.v1
+  - workspace.patch.v1
+  - workspace.run.v1
+# The harness checks these patch arguments in the transcript when it can see tool calls.
+expect_patch_arguments:
+  - verify
+  - revert_on_verify_failure
+protected:
+  - test/desks.test.mjs
+  - test/shared.test.mjs
+  - test/noisy.test.mjs
+  - test/regressions.test.mjs
+  - src/shared/session.ts
+metrics:
+  - wall_ms
+  - items
+  - patch_attempts
+  - patch_first_try_count
+  - tool_error_count
+  - verify_wall_ms
+  - estimated_usd

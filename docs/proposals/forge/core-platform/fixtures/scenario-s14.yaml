@@ -1,0 +1,204 @@
+# Scenario S14 as data: "Delete code an in-flight Operation pins". Same runner and invariant
+# list as scenario-s1.yaml. The first part runs under the fake provider: two composites wait on
+# a person's review, the next build changes their capability's input schema, and deleting the
+# handler they pin is refused until one is abandoned and the other is answered. Nothing
+# migrates. The steps that need work not built yet are marked requires, which the runner
+# reports as blocked. The last steps start three machines, each under its owner (O4), install
+# the next build, and run three epochs: the owners are the kernel's own Operations, so the
+# install lists none, and each owner re-pins once per epoch, its wait and three re-pins being
+# its four admitted entries.
+#
+# change.workflow.v1 is the composite as this build has it. change.workflow.v1@next is the
+# same capability as the next build has it: its input schema also requires a reviewer, and
+# its handler fails an Operation whose arguments name none, so an old checkpoint run through
+# it would show. The daemon's store is a SQLite file, which check_install reads as
+# forge daemon install does.
+
+scenario: S14
+noun: Generation
+gate: [slice-2, O4]
+
+setup:
+  daemons:
+    - id: dmn_A
+      epoch: 1
+      provider: fake-apple
+      store: sqlite
+      machines:                                 # the owners' machines (O4)
+        - { name: apple/int-0001, state: stopped, generation: 1 }
+        - { name: apple/int-0002, state: stopped, generation: 1 }
+        - { name: apple/int-0003, state: stopped, generation: 1 }
+  principals:
+    - example@mac
+    - someone@else
+  policy: fixtures/policy-rules.yaml
+  saved_approvals:                              # the person approved reviews in any workspace
+    - { principal: example@mac, action: "change.*", resources: ["*"], scope: user }
+    - { principal: example@mac, action: "machine.start.v1", resources: [apple/int-0001, apple/int-0002, apple/int-0003], scope: user }
+  capabilities:
+    - { name: change.review.v1, effect: idempotent_write }
+    - { name: change.workflow.v1, effect: idempotent_write }
+
+steps:
+  - name: start the first review
+    client: mac
+    submit:
+      principal: example@mac
+      key: review-a
+      capability: change.workflow.v1
+      arguments: { workspace: ws-a }
+    expect:
+      operations:
+        - { key: review-a, state: waiting, pinned: { schema: change.workflow.v1, registry: at_submit } }
+        - { key: review-a, child: review, state: waiting }
+  - name: start the second review
+    client: mac
+    submit:
+      principal: example@mac
+      key: review-b
+      capability: change.workflow.v1
+      arguments: { workspace: ws-b }
+    expect:
+      operations:
+        - { key: review-b, state: waiting, leases: 1 }
+        - { key: review-b, child: review, state: waiting }
+  - name: the generations View lists both, and their reviews, under the old tuple
+    expect:
+      generations:
+        principal: example@mac
+        rows:
+          - { capability: change.workflow.v1, keys: [review-a, review-b], schema: change.workflow.v1, handler_retained: true }
+          - { capability: change.review.v1, keys: [review, review], schema: change.review.v1, handler_retained: true }
+  - name: the prompt changes with the schema and in-flight Operations keep the old one
+    requires:
+      work: [a prompt Generation a capability declares]
+      reason: >-
+        No capability declares a prompt, so the kernel never sets the pinned prompt digest
+        and a prompt change cannot be expressed yet. The step changes change.workflow.v1's
+        prompt together with its input schema while both reviews wait. The generations View
+        shows the old prompt digest on both, and the answered review finishes on the prompt
+        it pinned.
+  - name: another person sees neither
+    expect:
+      generations: { principal: someone@else, rows: [] }
+  - name: the next build's handler is refused while they pin the old schema
+    register: { id: dmn_A, capability: change.workflow.v1@next }
+    expect:
+      refusal: { code: stale-generation, reason: SW_GENERATION_PINNED, names: change.workflow.v1 }
+  - name: an install of a build without the handler is refused against this machine's store
+    check_install: { id: dmn_A, drop: [change.workflow.v1] }
+    expect:
+      refusal: { code: stale-generation, reason: SW_GENERATION_PINNED, names: "does not register" }
+  - name: an install of the next build is refused against this machine's store
+    check_install: { id: dmn_A, add: [change.workflow.v1@next] }
+    expect:
+      refusal: { code: stale-generation, reason: SW_GENERATION_PINNED, names: "no interrupted history of it proves this build resumes it" }
+  - name: CI refuses a tree that drops a handler the fixtures pin
+    requires:
+      work: [the CI check, which lives outside the kernel]
+      reason: >-
+        The CI half of the refusal reads view-generations.json against core's registry, and
+        the kernel's import rule keeps the runner from reaching core. The step drops
+        change.workflow.v1's handler from the tree while view-generations.json lists an
+        Operation pinning it, and TestTheTreeRunsEveryGenerationTheFixturePins fails, naming
+        the capability. cli/internal/core/pinned_fixture_test.go covers it meanwhile.
+  - name: another person cannot abandon the work
+    abandon: { key: review-b, principal: someone@else, consequence: "Not mine to keep." }
+    expect:
+      refusal: { code: decision-denied, reason: SW_DECISION_DENIED }
+  - name: abandon one with its consequence
+    abandon: { key: review-b, principal: example@mac, consequence: "ws-b keeps its unreviewed change; review it by hand." }
+    expect:
+      accepted: {}
+      operations:
+        - { key: review-b, state: failed, reason: SW_OPERATION_ABANDONED, message: "ws-b keeps its unreviewed change; review it by hand.", leases: 0 }
+        - { key: review-b, child: review, state: cancelled }
+  - name: the install is still refused while the other is listed
+    check_install: { id: dmn_A, add: [change.workflow.v1@next] }
+    expect:
+      refusal: { code: stale-generation, reason: SW_GENERATION_PINNED }
+      generations:
+        principal: example@mac
+        rows:
+          - { capability: change.workflow.v1, keys: [review-a], schema: change.workflow.v1, handler_retained: true }
+          - { capability: change.review.v1, keys: [review], schema: change.review.v1, handler_retained: true }
+  - name: the person answers the other review
+    answer: { operation: review-a/review }
+    expect:
+      accepted: {}
+      operations:
+        - { key: review-a, child: review, state: succeeded }
+        - { key: review-a, state: succeeded, leases: 0, pinned: { schema: change.workflow.v1, registry: at_submit } }
+      generations: { principal: example@mac, rows: [] }
+  - name: with nothing listed the install of the next build passes
+    check_install: { id: dmn_A, add: [change.workflow.v1@next] }
+    expect:
+      accepted: {}
+  - name: and the next build's handler registers
+    register: { id: dmn_A, capability: change.workflow.v1@next }
+    expect:
+      accepted: {}
+  - name: three machines start, each under an owner of its own
+    client: mac
+    submit:
+      principal: example@mac
+      key: start-0001
+      capability: machine.start.v1
+      arguments: { machine: apple/int-0001 }
+    expect:
+      owner: { resource: apple/int-0001, state: waiting, held: true, owns: [start-0001] }
+  - name: the second machine starts under its own owner
+    client: mac
+    submit:
+      principal: example@mac
+      key: start-0002
+      capability: machine.start.v1
+      arguments: { machine: apple/int-0002 }
+    expect:
+      owner: { resource: apple/int-0002, state: waiting, held: true, owns: [start-0002] }
+  - name: the third machine starts under its own owner
+    client: mac
+    submit:
+      principal: example@mac
+      key: start-0003
+      capability: machine.start.v1
+      arguments: { machine: apple/int-0003 }
+    expect:
+      owner: { resource: apple/int-0003, state: waiting, held: true, owns: [start-0003] }
+  - name: an install checked against the store with three owners in flight lists none of them
+    check_install: { id: dmn_A }
+    expect:
+      accepted: {}
+      generations: { principal: example@mac, rows: [] }
+  - name: the first epoch after the install re-pins every owner
+    fault: { restart_daemon: { id: dmn_A, new_epoch: 3 } }
+    expect:
+      owner: { resource: apple/int-0001, state: waiting, held: true }
+  - name: the second epoch re-pins them again
+    fault: { restart_daemon: { id: dmn_A, new_epoch: 4 } }
+    expect:
+      owner: { resource: apple/int-0002, state: waiting, held: true }
+  - name: after the third epoch every owner still holds its machine
+    fault: { restart_daemon: { id: dmn_A, new_epoch: 5 } }
+    expect:
+      owner: { resource: apple/int-0003, state: waiting, held: true }
+
+invariants:
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - provider_effects_equal_receipts
+
+pass:
+  - owners(resource=apple/int-0001).count == 1
+  - owners(resource=apple/int-0002).count == 1
+  - owners(resource=apple/int-0003).count == 1
+  - journal.entries(kind=admitted, operation=owner/resource/apple/int-0001).count == 4
+  - operations.get(key=review-a).state == succeeded
+  - operations.get(key=review-b).state == failed
+  - operations.count(key=review-a) == 1
+  - operations.count(key=review-b) == 1

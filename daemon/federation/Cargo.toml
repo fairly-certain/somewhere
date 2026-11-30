@@ -1,0 +1,44 @@
+[package]
+name = "sw-federation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Enrolment and peer identity through the host's tailscaled: the LocalAPI client, the tailnet listener, the peer routes, kernel.daemon.enroll.v1, revoke.v1 and quarantine.v1 with the peers View, and heartbeats between peers."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum = { workspace = true, features = ["http1", "json", "tokio"] }
+# The macOS app's LocalAPI takes its same-user proof as HTTP basic authentication.
+base64.workspace = true
+sw-contract = { path = "../../core/contract" }
+sw-core = { path = "../../core/driver" }
+sw-kernel = { path = "../../core/kernel" }
+# The replicas' store, swd.replicas.db, through the shared SQLite layer.
+sw-store = { path = "../../core/store" }
+sw-transport = { path = "../../daemon/transport" }
+# The LocalAPI's HTTP/1 client connection over its Unix socket or the macOS app's port.
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+jiff.workspace = true
+rand.workspace = true
+# The peer client: HTTPS to another daemon's listener, verified against the system's roots.
+reqwest.workspace = true
+# The replicas' store's own statements in forge-store's transactions.
+rusqlite.workspace = true
+# The listener's TLS, on the aws-lc-rs provider reqwest already brings.
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

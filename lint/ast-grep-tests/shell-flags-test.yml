@@ -1,0 +1,61 @@
+id: shell-sha256sum
+valid:
+  - if command -v sha256sum >/dev/null 2>&1; then sha256sum f; else shasum -a 256 f; fi
+  - (sha256sum f 2>/dev/null || shasum -a 256 f) | cut -c1-64
+  - shasum -a 256 f
+invalid:
+  - sha256sum f
+  - x=$(printf x | sha256sum | cut -d' ' -f1)
+  - sha256sum --status --check sums
+---
+id: shell-base64-wrap
+valid:
+  - base64 f | tr -d '\n'
+  - base64 -d f
+invalid:
+  - base64 -w0 f
+  - base64 -w 0 f
+  - base64 --wrap=0 f
+---
+id: shell-readlink-f
+valid:
+  - readlink link
+invalid:
+  - readlink -f x
+  - readlink -e x
+  - readlink --canonicalize x
+---
+id: shell-date-d
+valid:
+  - date -u +%s
+  - date -j -f %s 0
+invalid:
+  - date -d now
+  - date -u -d now +%s
+  - date --date=now
+---
+id: shell-stat-c
+valid:
+  - stat -f %z f
+invalid:
+  - stat -c %s f
+  - stat -Lc %s f
+  - stat --format=%s f
+---
+id: shell-grep-perl
+valid:
+  - grep -E 'x+' f
+  - pgrep -P 1
+invalid:
+  - grep -P 'x' f
+  - grep -oP 'x' f
+  - grep --perl-regexp x f
+---
+id: shell-xargs-no-run-if-empty
+valid:
+  - xargs rm -rf
+  - xargs -0 echo
+invalid:
+  - xargs -r echo
+  - xargs -0r echo
+  - xargs -n 1 -r rm

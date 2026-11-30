@@ -1,0 +1,20 @@
+{
+  "recorded_at": "2026-11-14T00:05:15Z",
+  "request": {
+    "headers": {},
+    "method": "DELETE",
+    "path": "/v1.56/images/forge-docker-test-rec-int-1:capture-0123456789abcdef?force=true"
+  },
+  "response": {
+    "body": [
+      {
+        "Untagged": "forge-docker-test-rec-int-1:capture-0123456789abcdef"
+      }
+    ],
+    "headers": {
+      "Api-Version": "1.56",
+      "Content-Type": "application/json"
+    },
+    "status": 200
+  }
+}

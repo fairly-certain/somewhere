@@ -1,0 +1,27 @@
+# GNU-only shell, for scripts that may run on a Mac (development-loop-plan.md, phase 2).
+id: shell-stat-c
+language: bash
+severity: error
+message: "stat -c is GNU-only: the Mac's stat formats with -f"
+note: "Read the size with wc -c, or branch on the stat the host has."
+rule:
+  kind: command
+  all:
+    - has:
+        kind: command_name
+        regex: ^stat$
+    # An argument (a field has: matches only the first argument, so none is named).
+    - has:
+        kind: word
+        any:
+          - regex: '^-[A-Za-z]*c'
+          - regex: '^--format'
+          - regex: '^--printf'
+# Scripts that run only on Linux.
+ignores:
+  # The guest provisioning bundle runs inside the Linux ticket VM.
+  - clients/cli/pkg/assets/provision/guest/**
+  # The VPN boat runs on the Linux gateway guest.
+  - runtime/internal/workvpn/boat-guest.sh
+  # The Linux runtime installer runs on the Linux host only.
+  - clients/cli/pkg/assets/host/install-runtime-linux.sh

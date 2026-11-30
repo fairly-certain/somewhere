@@ -1,0 +1,82 @@
+{
+  "recorded_at": "2026-11-10T16:32:40Z",
+  "request": {
+    "headers": {},
+    "method": "GET",
+    "path": "/v1.56/containers/json?all=true&filters=%7B%22label%22%3A%5B%22dev.fairlycertain.somewhere.instance%3Drecording%22%5D%7D"
+  },
+  "response": {
+    "body": [
+      {
+        "Command": "sh -c 'trap 'exit 0' TERM; while true; do sleep 1; done'",
+        "Created": 1794328360,
+        "Health": {
+          "FailingStreak": 0,
+          "Status": "none"
+        },
+        "HostConfig": {
+          "NetworkMode": "bridge"
+        },
+        "Id": "feed000000030000000000000000000000000000000000000000000000000000",
+        "Image": "busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec",
+        "ImageID": "sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec",
+        "ImageManifestDescriptor": {
+          "annotations": {
+            "com.docker.official-images.bashbrew.arch": "amd64",
+            "org.opencontainers.image.base.name": "scratch",
+            "org.opencontainers.image.created": "2026-09-08T23:04:09Z",
+            "org.opencontainers.image.revision": "066dbf90090ab2dbb905310fac2fa10ea39a7ba6",
+            "org.opencontainers.image.source": "https://github.com/docker-library/busybox.git",
+            "org.opencontainers.image.url": "https://hub.docker.com/_/busybox",
+            "org.opencontainers.image.version": "1.37.0-glibc"
+          },
+          "digest": "sha256:66a6306db78bf2dbf3487f293aa8d6990d8e506fdffab9cc43fe422becf886e4",
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {
+            "architecture": "amd64",
+            "os": "linux"
+          },
+          "size": 610
+        },
+        "Labels": {
+          "dev.fairlycertain.somewhere.attempt": "0123456789abcdef0123456789abcdef",
+          "dev.fairlycertain.somewhere.instance": "recording",
+          "dev.fairlycertain.somewhere.resource": "rec"
+        },
+        "Mounts": [],
+        "Names": [
+          "/forge-docker-test-rec"
+        ],
+        "NetworkSettings": {
+          "Networks": {
+            "bridge": {
+              "Aliases": null,
+              "DNSNames": null,
+              "DriverOpts": null,
+              "EndpointID": "",
+              "Gateway": "",
+              "GlobalIPv6Address": "",
+              "GlobalIPv6PrefixLen": 0,
+              "GwPriority": 0,
+              "IPAMConfig": null,
+              "IPAddress": "",
+              "IPPrefixLen": 0,
+              "IPv6Gateway": "",
+              "Links": null,
+              "MacAddress": "",
+              "NetworkID": ""
+            }
+          }
+        },
+        "Ports": [],
+        "State": "created",
+        "Status": "Created"
+      }
+    ],
+    "headers": {
+      "Api-Version": "1.56",
+      "Content-Type": "application/json"
+    },
+    "status": 200
+  }
+}

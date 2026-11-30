@@ -1,0 +1,16 @@
+# Generates the strict net/http server interface from contract/openapi.yaml, for the
+# gateway's tailnet API. Run make contract to regenerate.
+package: contract
+output: server.gen.go
+generate:
+  std-http-server: true
+  strict-server: true
+compatibility:
+  always-prefix-enum-values: true
+output-options:
+  # Desktop operations need the owner's machine; the gateway never serves them. The local
+  # daemon serves kernel operations; the gateway does not until federation. One daemon serves
+  # another the peers operations on its tailnet listener, never the gateway.
+  exclude-tags: [desktop, kernel, peers]
+  name-normalizer: ToCamelCaseWithInitialisms
+  additional-initialisms: [VPN]

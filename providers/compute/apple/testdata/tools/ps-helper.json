@@ -1,0 +1,12 @@
+{
+  "recorded": "2026-11-07 on the Mac during the live wake of int-0004, container 1.4.1, macOS 27.0.1",
+  "argv": [
+    "/bin/ps",
+    "-axo",
+    "pid=,command="
+  ],
+  "status": 0,
+  "stdout": "34815 /usr/local/libexec/container/plugins/container-runtime-linux/bin/container-runtime-linux start --root /Users/dev/Library/Application Support/com.apple.container/containers/int-0004-000001 --uuid int-0004-000001",
+  "stderr": "",
+  "cut": "only the runtime helper line is kept; every other process is removed"
+}

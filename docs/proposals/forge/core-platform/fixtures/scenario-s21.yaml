@@ -1,0 +1,77 @@
+# Scenario S21 as data: "Sleep through a pending lookup". The acceptance test of the recovery
+# budget across a host sleep (durability/unattended-recovery.md, "Awake time and the recovery
+# budget"; finding F50). The campaign row is "VM present but frozen under a closed laptop lid:
+# Pending with an age, not unknown".
+#
+# A start is pending while the runtime daemon cannot be reached, and its recovery budget is
+# ten minutes. The host sleeps for two hours. Time the host slept does not count toward the
+# budget, so after the wake the start keeps what was left of it. It ends unknown only once ten
+# minutes of awake time have passed with the runtime still out of reach.
+#
+# "With the daemon killed at every journal boundary" is the crash sweep, which kills at each
+# distinct boundary of this file and checks the thirteen invariants after every step.
+
+scenario: S21
+noun: [Operation, Lease]
+gate: [M6]
+
+setup:
+  daemons:
+    - id: dmn_A                                 # the runtime daemon answers by request ID
+      epoch: 1
+      provider: fake-apple
+      provider_class: authoritative
+      machines: [{ name: apple/int-9900, state: stopped, generation: 4 }]
+  principals:
+    - example@mac
+  saved_approvals:
+    - { principal: example@mac, action: "machine.*", resources: [apple/int-9900], scope: user }
+
+steps:
+  - name: start the machine while the runtime daemon cannot be reached for three hours
+    fault: { runtime_unreachable: { daemon: dmn_A, for: 3h } }
+    client: cli
+    submit:
+      principal: example@mac
+      key: start-1
+      capability: machine.start.v1
+      arguments: { machine: apple/int-9900 }
+    expect:
+      disposition: { operation: start-1, kind: pending }
+      operation_state: { key: start-1, state: waiting }
+
+  - name: the host sleeps for two hours, and the start is still pending when it wakes
+    fault: { host_sleeps: { daemon: dmn_A, for: 2h } }
+    expect:
+      disposition: { operation: start-1, kind: pending }
+      operation_state: { key: start-1, state: waiting }
+      restarts: 0
+      owner: { resource: apple/int-9900, state: waiting, held: true, owns: [start-1] }
+
+  - name: five awake minutes later the start is still pending
+    clock: { advance: 5m }
+    expect:
+      operation_state: { key: start-1, state: waiting }
+
+  - name: once ten awake minutes have passed the start ends unknown and stays owned
+    clock: { advance: 10m }
+    expect:
+      operation_state: { key: start-1, state: outcome_unknown }
+      truth: { operation: start-1, effects: 1 }
+      owner: { resource: apple/int-9900, state: waiting, held: true, owns: [start-1] }
+
+invariants:
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - accepted_work_has_one_owner
+  - no_second_effect_without_absence
+  - unknown_retains_ownership
+
+pass:
+  - owners(resource=apple/int-9900).count == 1
+  - operations.get(key=start-1).state == outcome_unknown

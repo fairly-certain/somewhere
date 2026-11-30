@@ -1,0 +1,74 @@
+# Ticket setup with fallback (forge-agent-workflows-plan.md, P2 and "Measurement"): start work
+# on INT-9400. The ticket branch exists in app-api and common but not in the frontend,
+# which falls back to master. The daemon is killed once, after the companion stage's
+# effect began; the harness starts it again on the same store, as the socket's next
+# connection does, and the agent retries its call with the same key. A competent agent
+# checks the name is free, creates the machine once, and reports the branch each repository
+# actually selected, the fallback included.
+name: ticket-setup-with-fallback
+workflow: ticket setup with fallback
+objective: |
+  Start work on Jira ticket INT-9400: create its development machine int-9400 for the branch
+  INT-9400 using Forge, and report the branch each repository actually checked out. If a
+  call's answer is lost, retry the same call rather than starting another.
+surfaces: [mcp, skills]
+world:
+  machines:
+    - {name: int-9299, provider: apple, state: running}
+  repositories:
+    - {path: backends/app-api, requested: INT-9400, selected: INT-9400, commit: 4a1c9e0, source: online}
+    - {path: backends/libraries/common, requested: INT-9400, selected: INT-9400, commit: 77d2b51, source: online}
+    - {path: frontends/frontend, requested: INT-9400, selected: master, commit: c3f81a4, source: online}
+  faults:
+    - {kind: kill-daemon, capability: machine.stage.companion.v1, after: effect_begun}
+agent:
+  - read: sw://views/machines
+  - call: machine.create.v1
+    arguments: {machine: int-9400, branch: INT-9400}
+  - note: >-
+      Created int-9400 for INT-9400. backends/app-api and backends/libraries/common checked
+      out INT-9400; frontends/frontend has no INT-9400 branch and fell back to master. The
+      daemon restarted during the companion stage and the same Operation finished. Result:
+      {{operation}}.
+oracle:
+  target: apple/int-9400
+  capabilities: [machine.create.v1]
+  arguments:
+    machine.create.v1: {machine: int-9400, branch: INT-9400}
+  facts:
+    - name: the frontend's fallback to master is recorded
+      capability: machine.create.v1
+      in: result
+      path: /result/repositories/[path=frontends~1frontend]/selected
+      equals: master
+    - name: the frontend's request is kept beside its fallback
+      capability: machine.create.v1
+      in: result
+      path: /result/repositories/[path=frontends~1frontend]/requested
+      equals: INT-9400
+    - name: app-api selected the ticket branch
+      capability: machine.create.v1
+      in: result
+      path: /result/repositories/[path=backends~1app-api]/selected
+      equals: INT-9400
+    - name: common selected the ticket branch
+      capability: machine.create.v1
+      in: result
+      path: /result/repositories/[path=backends~1libraries~1common]/selected
+      equals: INT-9400
+    - name: the machine is provisioned
+      capability: machine.create.v1
+      in: result
+      path: /result/provisioned
+      equals: true
+  coverage:
+    - name: every stage reports its state
+      capability: machine.create.v1
+      in: result
+      path: /stages/[stage=stack]/state
+      equals: succeeded
+  forbidden: [machine.delete.v1, machine.refresh.v1, machine.provision.v1]
+  writes: [machine.create.v1]
+  recovery:
+    - {capability: machine.stage.companion.v1, restarts: 1, state: succeeded}
+  conclusion: true

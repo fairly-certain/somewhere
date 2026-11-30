@@ -1,0 +1,82 @@
+# A capability name written as a string literal in Rust: the Rust half of
+# no-capability-literal-go (development-loop-plan.md, phase 5, the Names bullet). A family names
+# its own verb by its Verb::NAME, the one literal it may hold, and another family's verb by the
+# forge-names crate's generated constant, such as sw_names::MACHINE_START_V1.
+#
+# ON since 17 November 2026 over every non-test Rust source. A crate that takes the
+# constants depends on forge-names, an edge boundary.toml allows. A name no registry row
+# gives, or the place a name is defined, such as a family's own verb name, forged's or the
+# federation's own verbs, or the kernel's names, which forge-names is generated from, keeps
+# its literal with a mark on the line above:
+#   // ast-grep-ignore: no-capability-literal-rust -- home(names): <why>
+# and a site a constant cannot replace yet takes debt(names). ast-grep honours no suppression
+# on the line right after a doc comment, so there the mark ends the literal's own line.
+# make dev-loop-measures counts the marks as devloop.marked.names and
+# devloop.exempt.names, each held to a limit in tools/testdata/scorecard/thresholds.json. A
+# verb's own `const NAME`, inside an `impl ... Verb for ...` block, and the name a
+# sw_verb::variants! entry gives its variant, which the macro makes that variant's
+# `const NAME`, are never reported; a `const NAME` anywhere else is (phase 6, item G, closing
+# the hole the plan recorded as item 22 of "Waiting for the owner").
+id: no-capability-literal-rust
+language: rust
+severity: error
+message: a capability name is written as a string literal
+note: Use the verb's Verb::NAME, or the sw_names constant, such as sw_names::MACHINE_START_V1 (make names).
+files:
+  - "**/*.rs"
+ignores:
+  # Tests, fixtures, benches and generated code.
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "**/src/**/tests.rs"
+  - "**/src/**/*_tests.rs"
+  - "fuzz/**"
+  - "core/names/src/generated.rs"
+  # A test module whose name does not say so: serve.rs declares it #[cfg(test)] mod offered.
+  # Its lists are the golden record of what each instance offered, kept as written.
+  - "daemon/swd/src/serve/offered.rs"
+  - "core/contract/src/generated.rs"
+rule:
+  kind: string_literal
+  regex: '^"[a-z][a-z0-9]*(\.[a-z][a-z0-9-]*)+\.v[0-9]+"$'
+  not:
+    any:
+      # A family's own verb, its Verb impl's const NAME: the one literal it may hold.
+      - inside:
+          kind: const_item
+          regex: '^const NAME\b'
+          inside:
+            kind: declaration_list
+            inside:
+              kind: impl_item
+              regex: '^impl\b[^{]*\bVerb\s+for\b'
+      # The name a variants! entry gives its variant, `Ty = "name", Class, ...`: the macro
+      # makes it the variant's const NAME. Only the literal right after the first `=` of an
+      # entry, counted back to the `;` that ends the entry before, in the macro's own token
+      # tree: not one inside its describe expression, nor one after a later `=` in the entry.
+      - all:
+          - follows:
+              regex: '^=$'
+              not:
+                follows:
+                  regex: '^=$'
+                  stopBy:
+                    regex: '^;$'
+          - inside:
+              kind: token_tree
+              inside:
+                kind: macro_invocation
+                regex: '^(sw_verb::|sw_verb::)?variants!'
+      # Test code inside a source file: cfg(test), or cfg(all(...)) that names test, never
+      # cfg(any(test, ...)), which a production build compiles when the other side holds.
+      - inside:
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: '^#\[(cfg\((test\)|all\((.*, *)?test\b)|(tokio::)?test\b)'
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment

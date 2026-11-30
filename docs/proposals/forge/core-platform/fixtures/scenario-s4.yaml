@@ -1,0 +1,271 @@
+# Scenario S4 as data: "Two agents edit and test one ticket". Same runner and invariant list
+# as scenario-s1.yaml. Two agents share one workspace of the ticket's checkout, and agent B
+# also has an isolated copy of it. The fake provider holds the files; the kernel holds the
+# Leases, the workspace Generation and each step's snapshot.
+
+scenario: S4
+noun: Lease
+gate: [P6]
+
+setup:
+  daemons:
+    - id: dmn_A
+      epoch: 1
+      provider: fake-apple
+      workspaces:
+        - id: "apple/int-9313#vsware-mis"
+          commit: 4f1c2e9
+          files: { pom.xml: "junit 4.13", src/Admissions.java: "class Admissions {}", src/Billing.java: "class Billing {}" }
+        - id: "apple/int-9313#vsware-mis@agent-b"       # agent B's isolated copy
+          commit: 4f1c2e9
+          files: { pom.xml: "junit 4.13", src/Admissions.java: "class Admissions {}", src/Billing.java: "class Billing {}" }
+  principals:
+    - example@mac
+  policy: fixtures/policy-rules.yaml
+  saved_approvals:                              # the person let the agents edit, revert and combine the ticket's workspaces
+    - { principal: example@mac, action: "workspace.edit.*", resources: ["apple/int-9313#*"], scope: user }
+    - { principal: example@mac, action: "workspace.revert.*", resources: ["apple/int-9313#*"], scope: user }
+    - { principal: example@mac, action: "workspace.combine.*", resources: ["apple/int-9313#*"], scope: user }
+  capabilities:
+    - { name: workspace.edit.v1, effect: idempotent_write }
+    - { name: workspace.test.v1, effect: repeatable_read }
+    - { name: workspace.revert.v1, effect: idempotent_write }
+    - { name: workspace.combine.v1, effect: idempotent_write }
+
+steps:
+  - name: agent A starts a dependency edit
+    client: agent_a
+    submit:
+      principal: example@mac
+      key: a-deps
+      capability: workspace.edit.v1
+      arguments:
+        workspace: "apple/int-9313#vsware-mis"
+        minutes: 5
+        writes: { pom.xml: "junit 5.10", src/DepsTest.java: "class DepsTest {}" }
+    expect:
+      holds: { a-deps: exclusive_write }
+  - name: agent B tests beside the writer with a compatible read Lease
+    client: agent_b
+    submit:
+      principal: example@mac
+      key: b-test-shared
+      capability: workspace.test.v1
+      arguments: { workspace: "apple/int-9313#vsware-mis", minutes: 10, database: mis-test, cache: maven, environment: local-stack }
+    expect:
+      holds: { a-deps: exclusive_write, b-test-shared: compatible_read }
+  - name: agent B also tests an isolated copy taken now
+    client: agent_b
+    submit:
+      principal: example@mac
+      key: b-test-isolated
+      capability: workspace.test.v1
+      arguments: { workspace: "apple/int-9313#vsware-mis", minutes: 10, isolated: true, environment: local-stack }
+    expect:
+      holds: { a-deps: exclusive_write, b-test-isolated: compatible_read }
+  - name: a second test of the shared database waits for its Lease
+    client: agent_a
+    submit:
+      principal: example@mac
+      key: a-test-shared
+      capability: workspace.test.v1
+      arguments: { workspace: "apple/int-9313#vsware-mis", minutes: 1, database: mis-test, environment: local-stack }
+    expect:
+      waits_on_lease: { a-test-shared: b-test-shared }
+      descriptor:                               # shared databases and caches have explicit Leases
+        capability: workspace.test.v1
+        leases:
+          - { kind: workspace, mode: compatible_read, names: the workspace }
+          - { kind: resource, mode: exclusive_write, names: the shared test database, waits: true }
+          - { kind: resource, mode: exclusive_write, names: the shared build cache, waits: true }
+  - name: the dependency edit commits while the tests run
+    clock: { advance: 5m }
+    expect:
+      operation_state: { key: a-deps, state: succeeded }
+      results:
+        - { key: a-deps, at: { /generation: 1, /touched: [pom.xml, src/DepsTest.java] } }
+      workspace:
+        id: "apple/int-9313#vsware-mis"
+        generation: 1
+        files: { pom.xml: "junit 5.10", src/DepsTest.java: "class DepsTest {}" }
+  - name: the tests finish and bind what they tested
+    clock: { advance: 5m }
+    expect:
+      results:
+        - key: b-test-shared                    # the writer moved its inputs on while it ran
+          at:
+            /inputs/commit: 4f1c2e9
+            /inputs/generation: 0
+            /inputs/stability: unverified
+            /inputs/reasons/0: "a writer moved apple/int-9313#vsware-mis on from Generation 0 while the test ran"
+            /inputs/dirty: [pom.xml, src/DepsTest.java]
+            /leases/0/state: invalidated
+            /leases/0/current_generation: 1
+            /environment/name: local-stack
+            /report: present
+        - key: b-test-isolated                  # the copy could not change
+          at: { /inputs/stability: verified, /inputs/isolated: true, /inputs/dirty: [], /report: present }
+        - key: a-test-shared                    # admitted once the database was free, at Generation 1
+          at: { /inputs/generation: 1, /inputs/stability: verified, /inputs/dirty: [pom.xml, src/DepsTest.java] }
+          differs_from: { key: b-test-isolated, at: [/environment/digest, /inputs/digest] }
+      admitted_after_release: { a-test-shared: b-test-shared }
+  - name: a re-run with no change binds the same inputs
+    client: agent_a
+    submit:
+      principal: example@mac
+      key: a-test-rerun
+      capability: workspace.test.v1
+      arguments: { workspace: "apple/int-9313#vsware-mis", minutes: 0, database: mis-test, environment: local-stack }
+    expect:
+      results:
+        - key: a-test-rerun
+          at: { /inputs/stability: verified }
+          same_as: { key: a-test-shared, at: [/inputs/digest, /inputs/dirty, /environment/digest] }
+  - name: agent A starts a second edit
+    client: agent_a
+    submit:
+      principal: example@mac
+      key: a-billing
+      capability: workspace.edit.v1
+      arguments: { workspace: "apple/int-9313#vsware-mis", minutes: 5, writes: { src/Billing.java: "class Billing { fee() }" } }
+    expect:
+      holds: { a-billing: exclusive_write }
+  - name: a concurrent write by agent B waits for agent A's writer
+    client: agent_b
+    submit:
+      principal: example@mac
+      key: b-admissions
+      capability: workspace.edit.v1
+      arguments: { workspace: "apple/int-9313#vsware-mis", minutes: 0, writes: { src/Admissions.java: "class Admissions { offer() }" } }
+    expect:
+      waits_on_lease: { b-admissions: a-billing }
+  - name: the second writer is admitted only after the first releases
+    clock: { advance: 5m }
+    expect:
+      operation_state: { key: b-admissions, state: succeeded }
+      admitted_after_release: { b-admissions: a-billing }
+      workspace:
+        id: "apple/int-9313#vsware-mis"
+        generation: 3
+        files: { src/Billing.java: "class Billing { fee() }", src/Admissions.java: "class Admissions { offer() }" }
+  - name: agent A starts a long edit
+    client: agent_a
+    submit:
+      principal: example@mac
+      key: a-slow
+      capability: workspace.edit.v1
+      arguments: { workspace: "apple/int-9313#vsware-mis", minutes: 120, writes: { README.md: "slow" } }
+  - name: its Lease expires while it runs and agent B wants to write
+    clock: { advance: 31m }                     # past the 30-minute Lease while a-slow still works
+    client: agent_b
+    submit:
+      principal: example@mac
+      key: b-next
+      capability: workspace.edit.v1
+      arguments: { workspace: "apple/int-9313#vsware-mis", minutes: 0, writes: { src/Admissions.java: "class Admissions { offer(); accept() }" } }
+    expect:
+      fenced: [a-slow]                          # fenced because someone waits, not released
+      waits_on_lease: { b-next: a-slow }
+  - name: the fenced writer fails at its next effect call before the next writer is admitted
+    clock: { advance: 90m }
+    expect:
+      operation_state: { key: a-slow, state: failed, reason: lease-held }
+      admitted_after_release: { b-next: a-slow }
+      workspace:
+        id: "apple/int-9313#vsware-mis"
+        generation: 4
+        files: { README.md: null, src/Admissions.java: "class Admissions { offer(); accept() }" }
+  - name: agent B tests the shared checkout
+    client: agent_b
+    submit:
+      principal: example@mac
+      key: b-test-outside
+      capability: workspace.test.v1
+      arguments: { workspace: "apple/int-9313#vsware-mis", minutes: 10, database: mis-test, environment: local-stack }
+  - name: agent A tests an isolated copy
+    client: agent_a
+    submit:
+      principal: example@mac
+      key: a-test-isolated
+      capability: workspace.test.v1
+      arguments: { workspace: "apple/int-9313#vsware-mis", minutes: 10, isolated: true, environment: local-stack }
+  - name: a file changes outside Forge during the tests
+    fault: { change_outside: { workspace: "apple/int-9313#vsware-mis", path: src/Admissions.java, content: "class Admissions { edited in an IDE }" } }
+    clock: { advance: 10m }
+    expect:
+      results:
+        - key: b-test-outside
+          at: { /inputs/stability: unverified, /inputs/reasons: ["changed outside Forge: src/Admissions.java"] }
+          differs_from: { key: a-test-rerun, at: [/inputs/digest] }
+        - key: a-test-isolated                  # isolation prevented the change from reaching it
+          at: { /inputs/stability: verified, /inputs/reasons: [] }
+  - name: revert agent A's dependency step
+    client: agent_a
+    submit:
+      principal: example@mac
+      key: revert-a-deps
+      capability: workspace.revert.v1
+      arguments: { workspace: "apple/int-9313#vsware-mis", step: a-deps }
+    expect:
+      operation_state: { key: revert-a-deps, state: succeeded }
+      results:
+        - { key: revert-a-deps, at: { /generation: 5, /touched: [pom.xml, src/DepsTest.java] } }
+      workspace:                                # only the files a-deps touched; nothing else moves
+        id: "apple/int-9313#vsware-mis"
+        generation: 5
+        files:
+          pom.xml: "junit 4.13"
+          src/DepsTest.java: null
+          src/Billing.java: "class Billing { fee() }"
+          src/Admissions.java: "class Admissions { edited in an IDE }"
+  - name: agent B edits its isolated copy beside agent A
+    client: agent_b
+    submit:
+      principal: example@mac
+      key: b-isolated-edit
+      capability: workspace.edit.v1
+      arguments: { workspace: "apple/int-9313#vsware-mis@agent-b", minutes: 0, writes: { src/Offers.java: "class Offers {}" } }
+    expect:
+      operation_state: { key: b-isolated-edit, state: succeeded }
+      workspace: { id: "apple/int-9313#vsware-mis@agent-b", generation: 1, files: { src/Offers.java: "class Offers {}" } }
+  - name: combining agent B's copy is an Operation of its own
+    client: agent_b
+    submit:
+      principal: example@mac
+      key: combine-b
+      capability: workspace.combine.v1
+      arguments: { workspace: "apple/int-9313#vsware-mis", from: "apple/int-9313#vsware-mis@agent-b" }
+    expect:
+      operation_state: { key: combine-b, state: succeeded }
+      results:
+        - { key: combine-b, at: { /generation: 6, /touched: [src/Offers.java] } }
+        - { key: b-isolated-edit, at: { /generation: 1 } }
+      workspace:
+        id: "apple/int-9313#vsware-mis"
+        generation: 6
+        files: { src/Offers.java: "class Offers {}", pom.xml: "junit 4.13" }
+  - name: edit, build and test in a real checkout on a machine
+    live:
+      needs: provider
+      reason: >-
+        The fake provider's workspace is a map of files; git, the build tool and the
+        database run only on a machine, and no test runs them today. forged's harness
+        row an_edit_by_a_bare_machine_name_steps_the_workspace_the_machines_view_names
+        edits and reverts one file of forged-harness's fake checkout.
+
+invariants:
+  - { one_operation_per: [parent, key, payload_digest] }
+  - intent_entry_before_effect_begun
+  - result_entry_before_published
+  - { no_effect_begun_after: restart_limit }
+  - exclusive_lease_single_holder
+  - every_wait_subject_indexed
+  - { view_coverage_never_folds: [empty, unavailable, stale, incomplete] }
+  - provider_effects_equal_receipts
+
+pass:
+  - workspace.generation(apple/int-9313#vsware-mis) == 6
+  - workspace.generation(apple/int-9313#vsware-mis@agent-b) == 1
+  - operations.get(key=a-slow).state == failed
+  - provider.effects.write.count == 7           # a-slow was fenced before it wrote anything
+  - journal.entries(kind=result, operation=a-slow).count == 1

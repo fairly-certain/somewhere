@@ -1,0 +1,83 @@
+name: Somewhere scorecard
+
+# The full P7 measurements at the plan's sizes, nightly on the Linux runner, checked against
+# the ratcheted thresholds (docs/contributing/gates.md, Q4). The run's
+# lines are kept as an artifact; a ratchet commit adds them to the scorecard history.
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # The runner's service runs with CPUQuota=400%, CPUWeight=20 and Nice=10, so the job
+  # declares itself the throttled runner, and every line records it (F174).
+  full:
+    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    timeout-minutes: 120
+    env:
+      SOMEWHERE_SCORECARD_RUNNER: throttled
+    steps:
+      # set-safe-directory: false on every checkout: the runners are self-hosted and the runner's
+      # user owns the checkout, so git needs no safe.directory, and the action's copy of the
+      # owner's ~/.gitconfig, a relative symbolic link, dangles, which logged an error in every job.
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: clients/cli/go.mod
+          cache-dependency-path: |
+            clients/cli/go.sum
+            runtime/go.sum
+            tools/go.sum
+          cache: false
+      - name: Full P7 measurements
+        run: make p7
+      - name: Scorecard against the thresholds
+        run: make scorecard-check
+      - name: Keep the scorecard
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scorecard-full
+          path: tools/bin/scorecard.jsonl
+          if-no-files-found: ignore
+
+  # The agent evaluation with a real model, when the owner has configured a hook command
+  # (the repository variable SOMEWHERE_EVAL_HOOK) and its key (the secret SOMEWHERE_EVAL_MODEL_KEY,
+  # which the hook reads). Without them the job is skipped, never passed.
+  eval-model:
+    if: vars.SOMEWHERE_EVAL_HOOK != ''
+    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: clients/cli/go.mod
+          cache-dependency-path: |
+            clients/cli/go.sum
+            runtime/go.sum
+            tools/go.sum
+          cache: false
+      - name: Agent evaluation with the model hook
+        env:
+          SOMEWHERE_EVAL_HOOK: ${{ vars.SOMEWHERE_EVAL_HOOK }}
+          SOMEWHERE_EVAL_MODEL_KEY: ${{ secrets.SOMEWHERE_EVAL_MODEL_KEY }}
+        run: make eval-quick SOMEWHERE_EVAL_HOOK="$SOMEWHERE_EVAL_HOOK"
+      - name: Scorecard against the thresholds
+        run: make scorecard-check
+      - name: Keep the scorecard
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scorecard-eval-model
+          path: tools/bin/scorecard.jsonl
+          if-no-files-found: ignore

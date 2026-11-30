@@ -1,0 +1,2962 @@
+[
+  {
+    "case": "accounts.observe, expired session",
+    "receipt": {
+      "native": {
+        "states": {
+          "aws": "expired",
+          "gcloud": "expired",
+          "github": "ok",
+          "gitlab": "ok",
+          "jenkins": "missing",
+          "tailscale": "missing",
+          "youtrack": "missing"
+        },
+        "store": "1password"
+      },
+      "output": {
+        "accounts": [
+          {
+            "fields": [
+              {
+                "label": "GitLab URL",
+                "name": "url",
+                "secret": false,
+                "set": true,
+                "source": "environment",
+                "value": "https://gitlab.example.com"
+              },
+              {
+                "label": "Access token (read_api)",
+                "name": "token",
+                "secret": true,
+                "set": true,
+                "source": "environment"
+              }
+            ],
+            "id": "gitlab",
+            "identity": {
+              "id": "dev",
+              "name": "Example User",
+              "url": "https://gitlab.example.com"
+            },
+            "kind": "token",
+            "login": false,
+            "state": "ok",
+            "title": "GitLab"
+          },
+          {
+            "fields": [
+              {
+                "label": "Jenkins URL",
+                "name": "url",
+                "secret": false,
+                "set": false
+              },
+              {
+                "label": "User name",
+                "name": "user",
+                "secret": false,
+                "set": false
+              },
+              {
+                "label": "API token",
+                "name": "token",
+                "secret": true,
+                "set": false
+              }
+            ],
+            "id": "jenkins",
+            "kind": "token",
+            "login": false,
+            "problem": {
+              "actions": [
+                {
+                  "account": "jenkins",
+                  "args": [
+                    "accounts",
+                    "set",
+                    "jenkins"
+                  ],
+                  "kind": "settings",
+                  "title": "Set up Jenkins"
+                }
+              ],
+              "code": "failed",
+              "hint": "Somewhere authenticates configured service integrations as you. Create an API token in Jenkins under your name, Configure, API Token.",
+              "message": "Not set up."
+            },
+            "state": "missing",
+            "title": "Jenkins"
+          },
+          {
+            "fields": [
+              {
+                "label": "GitHub host",
+                "name": "host",
+                "secret": false,
+                "set": true,
+                "source": "default",
+                "value": "github.com"
+              }
+            ],
+            "id": "github",
+            "identity": {
+              "id": "dev",
+              "name": "Dev User",
+              "url": "https://github.com"
+            },
+            "kind": "cli-login",
+            "login": true,
+            "state": "ok",
+            "title": "GitHub"
+          },
+          {
+            "fields": [
+              {
+                "label": "YouTrack URL",
+                "name": "url",
+                "secret": false,
+                "set": false
+              }
+            ],
+            "id": "youtrack",
+            "kind": "cli-login",
+            "login": true,
+            "problem": {
+              "actions": [
+                {
+                  "account": "youtrack",
+                  "args": [
+                    "accounts",
+                    "login",
+                    "youtrack"
+                  ],
+                  "kind": "login",
+                  "title": "Log in to YouTrack"
+                }
+              ],
+              "code": "failed",
+              "hint": "Forge uses the YouTrack CLI's sign-in for issues. The CLI keeps a permanent token for each instance; YOUTRACK_TOKEN in the environment wins over it.",
+              "message": "The YouTrack CLI, youtrack, is not installed."
+            },
+            "state": "missing",
+            "title": "YouTrack"
+          },
+          {
+            "fields": [
+              {
+                "label": "Google account",
+                "name": "account",
+                "secret": false,
+                "set": true,
+                "source": "default",
+                "value": "example@example.com"
+              }
+            ],
+            "id": "gcloud",
+            "kind": "cli-login",
+            "login": true,
+            "problem": {
+              "actions": [
+                {
+                  "account": "gcloud",
+                  "args": [
+                    "accounts",
+                    "login",
+                    "gcloud"
+                  ],
+                  "kind": "login",
+                  "title": "Log in to Google Cloud"
+                }
+              ],
+              "code": "failed",
+              "hint": "Forge starts, stops and reads the cloud gateway's machine with gcloud, signed in as the Google account that owns its project. Only the cloud gateway needs it; a gateway on this Mac does not.",
+              "message": "The Google Cloud login for example@example.com has expired."
+            },
+            "state": "expired",
+            "title": "Google Cloud"
+          },
+          {
+            "fields": [],
+            "id": "aws",
+            "kind": "cli-login",
+            "login": true,
+            "problem": {
+              "actions": [
+                {
+                  "account": "aws",
+                  "args": [
+                    "accounts",
+                    "login",
+                    "aws"
+                  ],
+                  "kind": "login",
+                  "title": "Log in to AWS"
+                }
+              ],
+              "code": "failed",
+              "hint": "Sign in to AWS with its own login, in Terminal. Your password stays with AWS.",
+              "message": "The AWS session expired; run sw aws login, then sw aws sync --all."
+            },
+            "state": "expired",
+            "title": "AWS"
+          },
+          {
+            "fields": [
+              {
+                "label": "OAuth client ID",
+                "name": "client_id",
+                "secret": false,
+                "set": false
+              },
+              {
+                "label": "OAuth client secret",
+                "name": "client_secret",
+                "secret": true,
+                "set": false
+              }
+            ],
+            "id": "tailscale",
+            "kind": "token",
+            "login": false,
+            "problem": {
+              "actions": [
+                {
+                  "account": "tailscale",
+                  "args": [
+                    "accounts",
+                    "set",
+                    "tailscale"
+                  ],
+                  "kind": "settings",
+                  "title": "Set up Tailscale"
+                }
+              ],
+              "code": "failed",
+              "hint": "The work VPN gateway joins the tailnet and cleans up its node with a Tailscale OAuth client, created in the Tailscale admin console under Settings, OAuth clients.",
+              "message": "Not set up."
+            },
+            "state": "missing",
+            "title": "Tailscale"
+          }
+        ],
+        "source": "accounts",
+        "store": "1password"
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "2 of 7 accounts are ok."
+    }
+  },
+  {
+    "case": "accounts.observe, members it ignores",
+    "receipt": {
+      "native": {
+        "states": {
+          "aws": "expired",
+          "gcloud": "expired",
+          "github": "ok",
+          "gitlab": "ok",
+          "jenkins": "missing",
+          "tailscale": "missing",
+          "youtrack": "missing"
+        },
+        "store": "1password"
+      },
+      "output": {
+        "accounts": [
+          {
+            "fields": [
+              {
+                "label": "GitLab URL",
+                "name": "url",
+                "secret": false,
+                "set": true,
+                "source": "environment",
+                "value": "https://gitlab.example.com"
+              },
+              {
+                "label": "Access token (read_api)",
+                "name": "token",
+                "secret": true,
+                "set": true,
+                "source": "environment"
+              }
+            ],
+            "id": "gitlab",
+            "identity": {
+              "id": "dev",
+              "name": "Example User",
+              "url": "https://gitlab.example.com"
+            },
+            "kind": "token",
+            "login": false,
+            "state": "ok",
+            "title": "GitLab"
+          },
+          {
+            "fields": [
+              {
+                "label": "Jenkins URL",
+                "name": "url",
+                "secret": false,
+                "set": false
+              },
+              {
+                "label": "User name",
+                "name": "user",
+                "secret": false,
+                "set": false
+              },
+              {
+                "label": "API token",
+                "name": "token",
+                "secret": true,
+                "set": false
+              }
+            ],
+            "id": "jenkins",
+            "kind": "token",
+            "login": false,
+            "problem": {
+              "actions": [
+                {
+                  "account": "jenkins",
+                  "args": [
+                    "accounts",
+                    "set",
+                    "jenkins"
+                  ],
+                  "kind": "settings",
+                  "title": "Set up Jenkins"
+                }
+              ],
+              "code": "failed",
+              "hint": "Somewhere authenticates configured service integrations as you. Create an API token in Jenkins under your name, Configure, API Token.",
+              "message": "Not set up."
+            },
+            "state": "missing",
+            "title": "Jenkins"
+          },
+          {
+            "fields": [
+              {
+                "label": "GitHub host",
+                "name": "host",
+                "secret": false,
+                "set": true,
+                "source": "default",
+                "value": "github.com"
+              }
+            ],
+            "id": "github",
+            "identity": {
+              "id": "dev",
+              "name": "Dev User",
+              "url": "https://github.com"
+            },
+            "kind": "cli-login",
+            "login": true,
+            "state": "ok",
+            "title": "GitHub"
+          },
+          {
+            "fields": [
+              {
+                "label": "YouTrack URL",
+                "name": "url",
+                "secret": false,
+                "set": false
+              }
+            ],
+            "id": "youtrack",
+            "kind": "cli-login",
+            "login": true,
+            "problem": {
+              "actions": [
+                {
+                  "account": "youtrack",
+                  "args": [
+                    "accounts",
+                    "login",
+                    "youtrack"
+                  ],
+                  "kind": "login",
+                  "title": "Log in to YouTrack"
+                }
+              ],
+              "code": "failed",
+              "hint": "Forge uses the YouTrack CLI's sign-in for issues. The CLI keeps a permanent token for each instance; YOUTRACK_TOKEN in the environment wins over it.",
+              "message": "The YouTrack CLI, youtrack, is not installed."
+            },
+            "state": "missing",
+            "title": "YouTrack"
+          },
+          {
+            "fields": [
+              {
+                "label": "Google account",
+                "name": "account",
+                "secret": false,
+                "set": true,
+                "source": "default",
+                "value": "example@example.com"
+              }
+            ],
+            "id": "gcloud",
+            "kind": "cli-login",
+            "login": true,
+            "problem": {
+              "actions": [
+                {
+                  "account": "gcloud",
+                  "args": [
+                    "accounts",
+                    "login",
+                    "gcloud"
+                  ],
+                  "kind": "login",
+                  "title": "Log in to Google Cloud"
+                }
+              ],
+              "code": "failed",
+              "hint": "Forge starts, stops and reads the cloud gateway's machine with gcloud, signed in as the Google account that owns its project. Only the cloud gateway needs it; a gateway on this Mac does not.",
+              "message": "The Google Cloud login for example@example.com has expired."
+            },
+            "state": "expired",
+            "title": "Google Cloud"
+          },
+          {
+            "fields": [],
+            "id": "aws",
+            "kind": "cli-login",
+            "login": true,
+            "problem": {
+              "actions": [
+                {
+                  "account": "aws",
+                  "args": [
+                    "accounts",
+                    "login",
+                    "aws"
+                  ],
+                  "kind": "login",
+                  "title": "Log in to AWS"
+                }
+              ],
+              "code": "failed",
+              "hint": "Sign in to AWS with its own login, in Terminal. Your password stays with AWS.",
+              "message": "The AWS session expired; run sw aws login, then sw aws sync --all."
+            },
+            "state": "expired",
+            "title": "AWS"
+          },
+          {
+            "fields": [
+              {
+                "label": "OAuth client ID",
+                "name": "client_id",
+                "secret": false,
+                "set": false
+              },
+              {
+                "label": "OAuth client secret",
+                "name": "client_secret",
+                "secret": true,
+                "set": false
+              }
+            ],
+            "id": "tailscale",
+            "kind": "token",
+            "login": false,
+            "problem": {
+              "actions": [
+                {
+                  "account": "tailscale",
+                  "args": [
+                    "accounts",
+                    "set",
+                    "tailscale"
+                  ],
+                  "kind": "settings",
+                  "title": "Set up Tailscale"
+                }
+              ],
+              "code": "failed",
+              "hint": "The work VPN gateway joins the tailnet and cleans up its node with a Tailscale OAuth client, created in the Tailscale admin console under Settings, OAuth clients.",
+              "message": "Not set up."
+            },
+            "state": "missing",
+            "title": "Tailscale"
+          }
+        ],
+        "source": "accounts",
+        "store": "1password"
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "2 of 7 accounts are ok."
+    }
+  },
+  {
+    "case": "accounts.observe, a sequence it ignores",
+    "receipt": {
+      "native": {
+        "states": {
+          "aws": "expired",
+          "gcloud": "expired",
+          "github": "ok",
+          "gitlab": "ok",
+          "jenkins": "missing",
+          "tailscale": "missing",
+          "youtrack": "missing"
+        },
+        "store": "1password"
+      },
+      "output": {
+        "accounts": [
+          {
+            "fields": [
+              {
+                "label": "GitLab URL",
+                "name": "url",
+                "secret": false,
+                "set": true,
+                "source": "environment",
+                "value": "https://gitlab.example.com"
+              },
+              {
+                "label": "Access token (read_api)",
+                "name": "token",
+                "secret": true,
+                "set": true,
+                "source": "environment"
+              }
+            ],
+            "id": "gitlab",
+            "identity": {
+              "id": "dev",
+              "name": "Example User",
+              "url": "https://gitlab.example.com"
+            },
+            "kind": "token",
+            "login": false,
+            "state": "ok",
+            "title": "GitLab"
+          },
+          {
+            "fields": [
+              {
+                "label": "Jenkins URL",
+                "name": "url",
+                "secret": false,
+                "set": false
+              },
+              {
+                "label": "User name",
+                "name": "user",
+                "secret": false,
+                "set": false
+              },
+              {
+                "label": "API token",
+                "name": "token",
+                "secret": true,
+                "set": false
+              }
+            ],
+            "id": "jenkins",
+            "kind": "token",
+            "login": false,
+            "problem": {
+              "actions": [
+                {
+                  "account": "jenkins",
+                  "args": [
+                    "accounts",
+                    "set",
+                    "jenkins"
+                  ],
+                  "kind": "settings",
+                  "title": "Set up Jenkins"
+                }
+              ],
+              "code": "failed",
+              "hint": "Somewhere authenticates configured service integrations as you. Create an API token in Jenkins under your name, Configure, API Token.",
+              "message": "Not set up."
+            },
+            "state": "missing",
+            "title": "Jenkins"
+          },
+          {
+            "fields": [
+              {
+                "label": "GitHub host",
+                "name": "host",
+                "secret": false,
+                "set": true,
+                "source": "default",
+                "value": "github.com"
+              }
+            ],
+            "id": "github",
+            "identity": {
+              "id": "dev",
+              "name": "Dev User",
+              "url": "https://github.com"
+            },
+            "kind": "cli-login",
+            "login": true,
+            "state": "ok",
+            "title": "GitHub"
+          },
+          {
+            "fields": [
+              {
+                "label": "YouTrack URL",
+                "name": "url",
+                "secret": false,
+                "set": false
+              }
+            ],
+            "id": "youtrack",
+            "kind": "cli-login",
+            "login": true,
+            "problem": {
+              "actions": [
+                {
+                  "account": "youtrack",
+                  "args": [
+                    "accounts",
+                    "login",
+                    "youtrack"
+                  ],
+                  "kind": "login",
+                  "title": "Log in to YouTrack"
+                }
+              ],
+              "code": "failed",
+              "hint": "Forge uses the YouTrack CLI's sign-in for issues. The CLI keeps a permanent token for each instance; YOUTRACK_TOKEN in the environment wins over it.",
+              "message": "The YouTrack CLI, youtrack, is not installed."
+            },
+            "state": "missing",
+            "title": "YouTrack"
+          },
+          {
+            "fields": [
+              {
+                "label": "Google account",
+                "name": "account",
+                "secret": false,
+                "set": true,
+                "source": "default",
+                "value": "example@example.com"
+              }
+            ],
+            "id": "gcloud",
+            "kind": "cli-login",
+            "login": true,
+            "problem": {
+              "actions": [
+                {
+                  "account": "gcloud",
+                  "args": [
+                    "accounts",
+                    "login",
+                    "gcloud"
+                  ],
+                  "kind": "login",
+                  "title": "Log in to Google Cloud"
+                }
+              ],
+              "code": "failed",
+              "hint": "Forge starts, stops and reads the cloud gateway's machine with gcloud, signed in as the Google account that owns its project. Only the cloud gateway needs it; a gateway on this Mac does not.",
+              "message": "The Google Cloud login for example@example.com has expired."
+            },
+            "state": "expired",
+            "title": "Google Cloud"
+          },
+          {
+            "fields": [],
+            "id": "aws",
+            "kind": "cli-login",
+            "login": true,
+            "problem": {
+              "actions": [
+                {
+                  "account": "aws",
+                  "args": [
+                    "accounts",
+                    "login",
+                    "aws"
+                  ],
+                  "kind": "login",
+                  "title": "Log in to AWS"
+                }
+              ],
+              "code": "failed",
+              "hint": "Sign in to AWS with its own login, in Terminal. Your password stays with AWS.",
+              "message": "The AWS session expired; run sw aws login, then sw aws sync --all."
+            },
+            "state": "expired",
+            "title": "AWS"
+          },
+          {
+            "fields": [
+              {
+                "label": "OAuth client ID",
+                "name": "client_id",
+                "secret": false,
+                "set": false
+              },
+              {
+                "label": "OAuth client secret",
+                "name": "client_secret",
+                "secret": true,
+                "set": false
+              }
+            ],
+            "id": "tailscale",
+            "kind": "token",
+            "login": false,
+            "problem": {
+              "actions": [
+                {
+                  "account": "tailscale",
+                  "args": [
+                    "accounts",
+                    "set",
+                    "tailscale"
+                  ],
+                  "kind": "settings",
+                  "title": "Set up Tailscale"
+                }
+              ],
+              "code": "failed",
+              "hint": "The work VPN gateway joins the tailnet and cleans up its node with a Tailscale OAuth client, created in the Tailscale admin console under Settings, OAuth clients.",
+              "message": "Not set up."
+            },
+            "state": "missing",
+            "title": "Tailscale"
+          }
+        ],
+        "source": "accounts",
+        "store": "1password"
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "2 of 7 accounts are ok."
+    }
+  },
+  {
+    "case": "accounts.observe, no profile",
+    "receipt": {
+      "native": {
+        "states": {
+          "aws": "missing",
+          "gcloud": "expired",
+          "github": "ok",
+          "gitlab": "ok",
+          "jenkins": "missing",
+          "tailscale": "missing",
+          "youtrack": "missing"
+        },
+        "store": "1password"
+      },
+      "output": {
+        "accounts": [
+          {
+            "fields": [
+              {
+                "label": "GitLab URL",
+                "name": "url",
+                "secret": false,
+                "set": true,
+                "source": "environment",
+                "value": "https://gitlab.example.com"
+              },
+              {
+                "label": "Access token (read_api)",
+                "name": "token",
+                "secret": true,
+                "set": true,
+                "source": "environment"
+              }
+            ],
+            "id": "gitlab",
+            "identity": {
+              "id": "dev",
+              "name": "Example User",
+              "url": "https://gitlab.example.com"
+            },
+            "kind": "token",
+            "login": false,
+            "state": "ok",
+            "title": "GitLab"
+          },
+          {
+            "fields": [
+              {
+                "label": "Jenkins URL",
+                "name": "url",
+                "secret": false,
+                "set": false
+              },
+              {
+                "label": "User name",
+                "name": "user",
+                "secret": false,
+                "set": false
+              },
+              {
+                "label": "API token",
+                "name": "token",
+                "secret": true,
+                "set": false
+              }
+            ],
+            "id": "jenkins",
+            "kind": "token",
+            "login": false,
+            "problem": {
+              "actions": [
+                {
+                  "account": "jenkins",
+                  "args": [
+                    "accounts",
+                    "set",
+                    "jenkins"
+                  ],
+                  "kind": "settings",
+                  "title": "Set up Jenkins"
+                }
+              ],
+              "code": "failed",
+              "hint": "Somewhere authenticates configured service integrations as you. Create an API token in Jenkins under your name, Configure, API Token.",
+              "message": "Not set up."
+            },
+            "state": "missing",
+            "title": "Jenkins"
+          },
+          {
+            "fields": [
+              {
+                "label": "GitHub host",
+                "name": "host",
+                "secret": false,
+                "set": true,
+                "source": "default",
+                "value": "github.com"
+              }
+            ],
+            "id": "github",
+            "identity": {
+              "id": "dev",
+              "name": "Dev User",
+              "url": "https://github.com"
+            },
+            "kind": "cli-login",
+            "login": true,
+            "state": "ok",
+            "title": "GitHub"
+          },
+          {
+            "fields": [
+              {
+                "label": "YouTrack URL",
+                "name": "url",
+                "secret": false,
+                "set": false
+              }
+            ],
+            "id": "youtrack",
+            "kind": "cli-login",
+            "login": true,
+            "problem": {
+              "actions": [
+                {
+                  "account": "youtrack",
+                  "args": [
+                    "accounts",
+                    "login",
+                    "youtrack"
+                  ],
+                  "kind": "login",
+                  "title": "Log in to YouTrack"
+                }
+              ],
+              "code": "failed",
+              "hint": "Forge uses the YouTrack CLI's sign-in for issues. The CLI keeps a permanent token for each instance; YOUTRACK_TOKEN in the environment wins over it.",
+              "message": "The YouTrack CLI, youtrack, is not installed."
+            },
+            "state": "missing",
+            "title": "YouTrack"
+          },
+          {
+            "fields": [
+              {
+                "label": "Google account",
+                "name": "account",
+                "secret": false,
+                "set": false
+              }
+            ],
+            "id": "gcloud",
+            "kind": "cli-login",
+            "login": true,
+            "problem": {
+              "actions": [
+                {
+                  "account": "gcloud",
+                  "args": [
+                    "accounts",
+                    "login",
+                    "gcloud"
+                  ],
+                  "kind": "login",
+                  "title": "Log in to Google Cloud"
+                }
+              ],
+              "code": "failed",
+              "hint": "Forge starts, stops and reads the cloud gateway's machine with gcloud, signed in as the Google account that owns its project. Only the cloud gateway needs it; a gateway on this Mac does not.",
+              "message": "No Google Cloud login is active."
+            },
+            "state": "expired",
+            "title": "Google Cloud"
+          },
+          {
+            "fields": [],
+            "id": "aws",
+            "kind": "cli-login",
+            "login": true,
+            "problem": {
+              "actions": [
+                {
+                  "account": "aws",
+                  "args": [
+                    "accounts",
+                    "login",
+                    "aws"
+                  ],
+                  "kind": "login",
+                  "title": "Log in to AWS"
+                }
+              ],
+              "code": "failed",
+              "hint": "Sign in to AWS with its own login, in Terminal. Your password stays with AWS.",
+              "message": "Not set up: set aws.profile and aws.login_command in config.toml."
+            },
+            "state": "missing",
+            "title": "AWS"
+          },
+          {
+            "fields": [
+              {
+                "label": "OAuth client ID",
+                "name": "client_id",
+                "secret": false,
+                "set": false
+              },
+              {
+                "label": "OAuth client secret",
+                "name": "client_secret",
+                "secret": true,
+                "set": false
+              }
+            ],
+            "id": "tailscale",
+            "kind": "token",
+            "login": false,
+            "problem": {
+              "actions": [
+                {
+                  "account": "tailscale",
+                  "args": [
+                    "accounts",
+                    "set",
+                    "tailscale"
+                  ],
+                  "kind": "settings",
+                  "title": "Set up Tailscale"
+                }
+              ],
+              "code": "failed",
+              "hint": "The work VPN gateway joins the tailnet and cleans up its node with a Tailscale OAuth client, created in the Tailscale admin console under Settings, OAuth clients.",
+              "message": "Not set up."
+            },
+            "state": "missing",
+            "title": "Tailscale"
+          }
+        ],
+        "source": "accounts",
+        "store": "1password"
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "2 of 7 accounts are ok."
+    }
+  },
+  {
+    "case": "aws.session.observe, expired",
+    "receipt": {
+      "native": {
+        "profile": "gate",
+        "state": "expired"
+      },
+      "output": {
+        "expiry": [
+          {
+            "expires_at": "2026-11-17T08:00:00Z",
+            "expiring": false,
+            "profile": "gate",
+            "state": "expired"
+          }
+        ],
+        "sessions": [
+          {
+            "contract_version": 8,
+            "expires_at": "2026-11-17T08:00:00Z",
+            "message": "The AWS session expired; run sw aws login, then sw aws sync --all.",
+            "problem": {
+              "actions": [
+                {
+                  "account": "aws",
+                  "kind": "login",
+                  "title": "Log in to AWS"
+                }
+              ],
+              "code": "failed",
+              "hint": "The session in gate is not usable. Log in again; your MFA code stays in the login helper.",
+              "message": "The AWS session expired; run sw aws login, then sw aws sync --all."
+            },
+            "profile": "gate",
+            "state": "expired"
+          }
+        ],
+        "source": "aws/gate"
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "The AWS session in gate is expired."
+    }
+  },
+  {
+    "case": "aws.session.observe, members it ignores",
+    "receipt": {
+      "native": {
+        "profile": "gate",
+        "state": "expired"
+      },
+      "output": {
+        "expiry": [
+          {
+            "expires_at": "2026-11-17T08:00:00Z",
+            "expiring": false,
+            "profile": "gate",
+            "state": "expired"
+          }
+        ],
+        "sessions": [
+          {
+            "contract_version": 8,
+            "expires_at": "2026-11-17T08:00:00Z",
+            "message": "The AWS session expired; run sw aws login, then sw aws sync --all.",
+            "problem": {
+              "actions": [
+                {
+                  "account": "aws",
+                  "kind": "login",
+                  "title": "Log in to AWS"
+                }
+              ],
+              "code": "failed",
+              "hint": "The session in gate is not usable. Log in again; your MFA code stays in the login helper.",
+              "message": "The AWS session expired; run sw aws login, then sw aws sync --all."
+            },
+            "profile": "gate",
+            "state": "expired"
+          }
+        ],
+        "source": "aws/gate"
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "The AWS session in gate is expired."
+    }
+  },
+  {
+    "case": "aws.session.observe, no profile",
+    "receipt": {
+      "native": {
+        "profile": "",
+        "state": "missing"
+      },
+      "output": {
+        "expiry": [
+          {
+            "expiring": false,
+            "profile": "",
+            "state": "missing"
+          }
+        ],
+        "sessions": [
+          {
+            "contract_version": 8,
+            "message": "Set aws.profile and aws.login_command in config.toml.",
+            "problem": {
+              "code": "failed",
+              "hint": "Somewhere copies a temporary AWS session into your machines. Set aws.profile to the session profile, and aws.login_command to the helper that asks for your MFA code, in config.toml.",
+              "message": "Set aws.profile and aws.login_command in config.toml."
+            },
+            "profile": "",
+            "state": "missing"
+          }
+        ],
+        "source": "aws/"
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "The AWS session in no profile is missing."
+    }
+  },
+  {
+    "case": "aws.session.observe, valid",
+    "receipt": {
+      "native": {
+        "profile": "gate",
+        "state": "valid"
+      },
+      "output": {
+        "expiry": [
+          {
+            "expires_at": "2026-11-17T12:00:00Z",
+            "expiring": false,
+            "profile": "gate",
+            "state": "valid"
+          }
+        ],
+        "sessions": [
+          {
+            "contract_version": 8,
+            "expires_at": "2026-11-17T12:00:00Z",
+            "message": "Temporary AWS credentials accepted by STS.",
+            "profile": "gate",
+            "state": "valid"
+          }
+        ],
+        "source": "aws/gate"
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "The AWS session in gate is valid."
+    }
+  },
+  {
+    "case": "aws.session.observe, expiring",
+    "receipt": {
+      "native": {
+        "profile": "gate",
+        "state": "valid"
+      },
+      "output": {
+        "expiry": [
+          {
+            "expires_at": "2026-11-17T09:10:00Z",
+            "expiring": true,
+            "profile": "gate",
+            "state": "valid"
+          }
+        ],
+        "sessions": [
+          {
+            "contract_version": 8,
+            "expires_at": "2026-11-17T09:10:00Z",
+            "message": "Temporary AWS credentials accepted by STS.",
+            "profile": "gate",
+            "state": "valid"
+          }
+        ],
+        "source": "aws/gate"
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "The AWS session in gate is valid."
+    }
+  },
+  {
+    "case": "aws.session.observe, no such profile",
+    "receipt": {
+      "native": {
+        "profile": "gate",
+        "state": "missing"
+      },
+      "output": {
+        "expiry": [
+          {
+            "expiring": false,
+            "profile": "gate",
+            "state": "missing"
+          }
+        ],
+        "sessions": [
+          {
+            "contract_version": 8,
+            "message": "The AWS credentials file has no gate profile; run sw aws login.",
+            "problem": {
+              "actions": [
+                {
+                  "account": "aws",
+                  "kind": "login",
+                  "title": "Log in to AWS"
+                }
+              ],
+              "code": "failed",
+              "hint": "The session in gate is not usable. Log in again; your MFA code stays in the login helper.",
+              "message": "The AWS credentials file has no gate profile; run sw aws login."
+            },
+            "profile": "gate",
+            "state": "missing"
+          }
+        ],
+        "source": "aws/gate"
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "The AWS session in gate is missing."
+    }
+  },
+  {
+    "case": "set, not an object",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"account\": ID, \"values\": {name: value}, \"secret\": field}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, not an object, fallback",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"account\": ID, \"values\": {name: value}, \"secret\": field}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, a sequence",
+    "error": {
+      "code": "failed",
+      "message": "no values given",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, a sequence, fallback",
+    "error": {
+      "code": "failed",
+      "message": "no values given",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, no account",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"account\": ID, \"values\": {name: value}, \"secret\": field}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, no account, fallback",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"account\": ID, \"values\": {name: value}, \"secret\": field}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, account of the wrong type",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"account\": ID, \"values\": {name: value}, \"secret\": field}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, account of the wrong type, fallback",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"account\": ID, \"values\": {name: value}, \"secret\": field}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, a value of the wrong type",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"account\": ID, \"values\": {name: value}, \"secret\": field}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, a value of the wrong type, fallback",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"account\": ID, \"values\": {name: value}, \"secret\": field}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, a member it does not know",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"account\": ID, \"values\": {name: value}, \"secret\": field}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, a member it does not know, fallback",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"account\": ID, \"values\": {name: value}, \"secret\": field}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, an unknown account",
+    "error": {
+      "code": "failed",
+      "message": "no account \"nowhere\" is known to Forge",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, an unknown account, fallback",
+    "error": {
+      "code": "failed",
+      "message": "no account \"nowhere\" is known to Forge",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, a field the account lacks",
+    "error": {
+      "code": "failed",
+      "message": "gitlab has no field \"colour\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, a field the account lacks, fallback",
+    "error": {
+      "code": "failed",
+      "message": "gitlab has no field \"colour\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, a secret value in the arguments",
+    "error": {
+      "code": "failed",
+      "message": "token is secret, and an Intent's arguments are kept in the log; name it as secret and answer the request for it",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, a secret value in the arguments, fallback",
+    "error": {
+      "code": "failed",
+      "message": "token is secret, and an Intent's arguments are kept in the log; name it as secret and answer the request for it",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, a secret field the account lacks",
+    "error": {
+      "code": "failed",
+      "message": "gitlab has no secret field \"url\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, a secret field the account lacks, fallback",
+    "error": {
+      "code": "failed",
+      "message": "gitlab has no secret field \"url\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, nothing to set",
+    "error": {
+      "code": "failed",
+      "message": "no values given",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, nothing to set, fallback",
+    "error": {
+      "code": "failed",
+      "message": "no values given",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, nothing to set in an empty map",
+    "error": {
+      "code": "failed",
+      "message": "no values given",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, nothing to set in an empty map, fallback",
+    "error": {
+      "code": "failed",
+      "message": "no values given",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, plain values",
+    "receipt": {
+      "native": {
+        "account": "gitlab",
+        "fields": [
+          "url"
+        ],
+        "store": "1password"
+      },
+      "output": {
+        "machine": {
+          "fields": [
+            {
+              "label": "GitLab URL",
+              "name": "url",
+              "secret": false,
+              "set": true,
+              "source": "environment",
+              "value": "https://gitlab.example.com"
+            },
+            {
+              "label": "Access token (read_api)",
+              "name": "token",
+              "secret": true,
+              "set": true,
+              "source": "environment"
+            }
+          ],
+          "id": "gitlab",
+          "identity": {
+            "id": "dev",
+            "name": "Example User",
+            "url": "https://gitlab.example.com"
+          },
+          "kind": "token",
+          "login": false,
+          "state": "ok",
+          "title": "GitLab"
+        }
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "Stored gitlab in the 1password store; the check says ok."
+    }
+  },
+  {
+    "case": "set, plain values, fallback",
+    "receipt": {
+      "native": {
+        "account": "gitlab",
+        "fields": [
+          "url"
+        ],
+        "store": "1password"
+      },
+      "output": {
+        "machine": {
+          "fields": [
+            {
+              "label": "GitLab URL",
+              "name": "url",
+              "secret": false,
+              "set": true,
+              "source": "environment",
+              "value": "https://gitlab.example.com"
+            },
+            {
+              "label": "Access token (read_api)",
+              "name": "token",
+              "secret": true,
+              "set": true,
+              "source": "environment"
+            }
+          ],
+          "id": "gitlab",
+          "identity": {
+            "id": "dev",
+            "name": "Example User",
+            "url": "https://gitlab.example.com"
+          },
+          "kind": "token",
+          "login": false,
+          "state": "ok",
+          "title": "GitLab"
+        }
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "Stored gitlab in the 1password store; the check says ok."
+    }
+  },
+  {
+    "case": "set, plain values with a reply",
+    "receipt": {
+      "native": {
+        "account": "gitlab",
+        "fields": [
+          "url"
+        ],
+        "store": "1password"
+      },
+      "output": {
+        "machine": {
+          "fields": [
+            {
+              "label": "GitLab URL",
+              "name": "url",
+              "secret": false,
+              "set": true,
+              "source": "environment",
+              "value": "https://gitlab.example.com"
+            },
+            {
+              "label": "Access token (read_api)",
+              "name": "token",
+              "secret": true,
+              "set": true,
+              "source": "environment"
+            }
+          ],
+          "id": "gitlab",
+          "identity": {
+            "id": "dev",
+            "name": "Example User",
+            "url": "https://gitlab.example.com"
+          },
+          "kind": "token",
+          "login": false,
+          "state": "ok",
+          "title": "GitLab"
+        }
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "Stored gitlab in the 1password store; the check says ok."
+    }
+  },
+  {
+    "ask": {
+      "account": "gitlab",
+      "check": "None",
+      "consumer": "accounts",
+      "expiry": "10m",
+      "kind": "CodeEntry",
+      "place": "App",
+      "purpose": "Forge keeps the Access token (read_api) for gitlab in your 1password store and checks it with the service. Enter it here; it goes once to the store and is never written to Forge's log.",
+      "request": "gitlab/token",
+      "secret_path": "RequestBodyOnce",
+      "subject": "account:gitlab"
+    },
+    "case": "set, secret unasked"
+  },
+  {
+    "ask": {
+      "account": "gitlab",
+      "check": "None",
+      "consumer": "accounts",
+      "expiry": "10m",
+      "kind": "CodeEntry",
+      "place": "App",
+      "purpose": "Forge keeps the Access token (read_api) for gitlab in your 1password store and checks it with the service. Enter it here; it goes once to the store and is never written to Forge's log.",
+      "request": "gitlab/token",
+      "secret_path": "RequestBodyOnce",
+      "subject": "account:gitlab"
+    },
+    "case": "set, secret unanswered"
+  },
+  {
+    "ask": {
+      "account": "gitlab",
+      "check": "None",
+      "consumer": "accounts",
+      "expiry": "10m",
+      "kind": "CodeEntry",
+      "place": "App",
+      "purpose": "Forge keeps the Access token (read_api) for gitlab in your 1password store and checks it with the service. Enter it here; it goes once to the store and is never written to Forge's log. The earlier answer did not reach the store, so it is asked again.",
+      "request": "gitlab/token",
+      "secret_path": "RequestBodyOnce",
+      "subject": "account:gitlab"
+    },
+    "case": "set, secret lost"
+  },
+  {
+    "case": "set, secret delivered",
+    "receipt": {
+      "native": {
+        "account": "gitlab",
+        "fields": [
+          "token",
+          "url"
+        ],
+        "store": "1password"
+      },
+      "output": {
+        "machine": {
+          "fields": [
+            {
+              "label": "GitLab URL",
+              "name": "url",
+              "secret": false,
+              "set": true,
+              "source": "environment",
+              "value": "https://gitlab.example.com"
+            },
+            {
+              "label": "Access token (read_api)",
+              "name": "token",
+              "secret": true,
+              "set": true,
+              "source": "environment"
+            }
+          ],
+          "id": "gitlab",
+          "identity": {
+            "id": "dev",
+            "name": "Example User",
+            "url": "https://gitlab.example.com"
+          },
+          "kind": "token",
+          "login": false,
+          "state": "ok",
+          "title": "GitLab"
+        }
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "Stored gitlab in the 1password store; the check says ok."
+    }
+  },
+  {
+    "case": "set, secret only, delivered",
+    "receipt": {
+      "native": {
+        "account": "gitlab",
+        "fields": [
+          "token"
+        ],
+        "store": "1password"
+      },
+      "output": {
+        "machine": {
+          "fields": [
+            {
+              "label": "GitLab URL",
+              "name": "url",
+              "secret": false,
+              "set": true,
+              "source": "environment",
+              "value": "https://gitlab.example.com"
+            },
+            {
+              "label": "Access token (read_api)",
+              "name": "token",
+              "secret": true,
+              "set": true,
+              "source": "environment"
+            }
+          ],
+          "id": "gitlab",
+          "identity": {
+            "id": "dev",
+            "name": "Example User",
+            "url": "https://gitlab.example.com"
+          },
+          "kind": "token",
+          "login": false,
+          "state": "ok",
+          "title": "GitLab"
+        }
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "Stored gitlab in the 1password store; the check says ok."
+    }
+  },
+  {
+    "case": "set, secret, fallback",
+    "error": {
+      "code": "failed",
+      "message": "a secret is asked for only as an interaction",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, gcloud account",
+    "receipt": {
+      "native": {
+        "account": "gcloud",
+        "fields": [
+          "account"
+        ],
+        "store": "1password"
+      },
+      "output": {
+        "machine": {
+          "fields": [
+            {
+              "label": "Google account",
+              "name": "account",
+              "secret": false,
+              "set": true,
+              "source": "default",
+              "value": "example@example.com"
+            }
+          ],
+          "id": "gcloud",
+          "kind": "cli-login",
+          "login": true,
+          "problem": {
+            "actions": [
+              {
+                "account": "gcloud",
+                "args": [
+                  "accounts",
+                  "login",
+                  "gcloud"
+                ],
+                "kind": "login",
+                "title": "Log in to Google Cloud"
+              }
+            ],
+            "code": "failed",
+            "hint": "Forge starts, stops and reads the cloud gateway's machine with gcloud, signed in as the Google account that owns its project. Only the cloud gateway needs it; a gateway on this Mac does not.",
+            "message": "The Google Cloud login for example@example.com has expired."
+          },
+          "state": "expired",
+          "title": "Google Cloud"
+        }
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "Stored gcloud in the 1password store; the check says expired."
+    }
+  },
+  {
+    "case": "set, gcloud on a host with no Google account",
+    "receipt": {
+      "native": {
+        "account": "gcloud",
+        "fields": [
+          "account"
+        ],
+        "store": "1password"
+      },
+      "output": {
+        "machine": {
+          "fields": [
+            {
+              "label": "Google account",
+              "name": "account",
+              "secret": false,
+              "set": false
+            }
+          ],
+          "id": "gcloud",
+          "kind": "cli-login",
+          "login": true,
+          "problem": {
+            "actions": [
+              {
+                "account": "gcloud",
+                "args": [
+                  "accounts",
+                  "login",
+                  "gcloud"
+                ],
+                "kind": "login",
+                "title": "Log in to Google Cloud"
+              }
+            ],
+            "code": "failed",
+            "hint": "Forge starts, stops and reads the cloud gateway's machine with gcloud, signed in as the Google account that owns its project. Only the cloud gateway needs it; a gateway on this Mac does not.",
+            "message": "No Google Cloud login is active."
+          },
+          "state": "expired",
+          "title": "Google Cloud"
+        }
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "Stored gcloud in the 1password store; the check says expired."
+    }
+  },
+  {
+    "case": "set, the store refuses",
+    "error": {
+      "code": "failed",
+      "message": "the 1password store did not accept the values: [ERROR] 2026/11/17 09:00:00 You are not currently signed in.; check that op is signed in and may write to the vault. Check that the 1password store is unlocked, then set the account again.",
+      "reason": "SW_ACCOUNT_STORE",
+      "retryable": false
+    }
+  },
+  {
+    "case": "set, the store refuses the secret",
+    "error": {
+      "code": "failed",
+      "message": "the 1password store did not accept the values: [ERROR] 2026/11/17 09:00:00 You are not currently signed in.; check that op is signed in and may write to the vault. Check that the 1password store is unlocked, then set the account again.",
+      "reason": "SW_ACCOUNT_STORE",
+      "retryable": false
+    }
+  },
+  {
+    "ask": {
+      "account": "aws",
+      "check": "Some(15s)",
+      "consumer": null,
+      "expiry": "15m",
+      "kind": "Mfa",
+      "place": "Terminal",
+      "purpose": "Forge copies a temporary AWS session into your machines, and the session in gate is expired. Run sw aws login in a terminal: the login helper asks for your MFA code there, and Forge never sees it.",
+      "request": "gate",
+      "secret_path": "StaysWithTool",
+      "subject": "aws:gate"
+    },
+    "case": "aws.login, expired, unasked"
+  },
+  {
+    "ask": {
+      "account": "aws",
+      "check": "Some(15s)",
+      "consumer": null,
+      "expiry": "15m",
+      "kind": "Mfa",
+      "place": "Terminal",
+      "purpose": "Forge copies a temporary AWS session into your machines, and the session in gate is expired. Run sw aws login in a terminal: the login helper asks for your MFA code there, and Forge never sees it.",
+      "request": "gate",
+      "secret_path": "StaysWithTool",
+      "subject": "aws:gate"
+    },
+    "case": "aws.login, expired, waiting"
+  },
+  {
+    "ask": {
+      "account": "aws",
+      "check": "Some(15s)",
+      "consumer": null,
+      "expiry": "15m",
+      "kind": "Mfa",
+      "place": "Terminal",
+      "purpose": "The login you reported left the session in gate expired, so it is asked again. Run sw aws login in a terminal: the login helper asks for your MFA code there, and Forge never sees it.",
+      "request": "gate",
+      "secret_path": "StaysWithTool",
+      "subject": "aws:gate"
+    },
+    "case": "aws.login, expired, answered"
+  },
+  {
+    "ask": {
+      "account": "aws",
+      "check": "Some(15s)",
+      "consumer": null,
+      "expiry": "15m",
+      "kind": "Mfa",
+      "place": "Terminal",
+      "purpose": "Forge copies a temporary AWS session into your machines, and the session in gate is expired. Run sw aws login in a terminal: the login helper asks for your MFA code there, and Forge never sees it.",
+      "request": "gate",
+      "secret_path": "StaysWithTool",
+      "subject": "aws:gate"
+    },
+    "case": "aws.login, members it ignores"
+  },
+  {
+    "case": "aws.login, fallback",
+    "error": {
+      "code": "failed",
+      "message": "a login runs only as an interaction",
+      "reason": "SW_EFFECT_FAILED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "aws.login, fallback, members it ignores",
+    "error": {
+      "code": "failed",
+      "message": "a login runs only as an interaction",
+      "reason": "SW_EFFECT_FAILED",
+      "retryable": false
+    }
+  },
+  {
+    "ask": {
+      "account": "aws",
+      "check": "Some(15s)",
+      "consumer": null,
+      "expiry": "15m",
+      "kind": "Mfa",
+      "place": "Terminal",
+      "purpose": "Forge copies a temporary AWS session into your machines, and the session in gate is missing. Run sw aws login in a terminal: the login helper asks for your MFA code there, and Forge never sees it.",
+      "request": "gate",
+      "secret_path": "StaysWithTool",
+      "subject": "aws:gate"
+    },
+    "case": "aws.login, no such profile"
+  },
+  {
+    "case": "aws.login, not configured",
+    "error": {
+      "code": "failed",
+      "message": "Set aws.profile and aws.login_command in config.toml.",
+      "reason": "SW_AWS_PROFILE_NOT_CONFIGURED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "aws.login, not configured, answered",
+    "error": {
+      "code": "failed",
+      "message": "Set aws.profile and aws.login_command in config.toml.",
+      "reason": "SW_AWS_PROFILE_NOT_CONFIGURED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "aws.login, valid, unasked",
+    "checked": {
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "expires_at": "2026-11-17T12:00:00Z",
+          "message": "Temporary AWS credentials accepted by STS.",
+          "profile": "gate",
+          "state": "valid"
+        }
+      },
+      "summary": "The AWS session in gate is valid until 2026-11-17T12:00:00Z."
+    }
+  },
+  {
+    "case": "aws.login, valid, waiting",
+    "checked": {
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "expires_at": "2026-11-17T12:00:00Z",
+          "message": "Temporary AWS credentials accepted by STS.",
+          "profile": "gate",
+          "state": "valid"
+        }
+      },
+      "summary": "The AWS session in gate is valid until 2026-11-17T12:00:00Z."
+    }
+  },
+  {
+    "case": "aws.login, valid, answered",
+    "checked": {
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "expires_at": "2026-11-17T12:00:00Z",
+          "message": "Temporary AWS credentials accepted by STS.",
+          "profile": "gate",
+          "state": "valid"
+        }
+      },
+      "summary": "The AWS session in gate is valid until 2026-11-17T12:00:00Z."
+    }
+  },
+  {
+    "case": "aws.login, expiring",
+    "checked": {
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "expires_at": "2026-11-17T09:10:00Z",
+          "message": "Temporary AWS credentials accepted by STS.",
+          "profile": "gate",
+          "state": "valid"
+        }
+      },
+      "summary": "The AWS session in gate is valid until 2026-11-17T09:10:00Z."
+    }
+  },
+  {
+    "case": "gcloud.login, not installed, an account, unasked",
+    "error": {
+      "code": "failed",
+      "message": "gcloud is not installed, so nothing can sign in to Google Cloud.",
+      "reason": "SW_GCLOUD_NOT_INSTALLED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "gcloud.login, not installed, an account, waiting",
+    "error": {
+      "code": "failed",
+      "message": "gcloud is not installed, so nothing can sign in to Google Cloud.",
+      "reason": "SW_GCLOUD_NOT_INSTALLED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "gcloud.login, not installed, an account, answered",
+    "error": {
+      "code": "failed",
+      "message": "gcloud is not installed, so nothing can sign in to Google Cloud.",
+      "reason": "SW_GCLOUD_NOT_INSTALLED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "gcloud.login, not installed, no account, unasked",
+    "error": {
+      "code": "failed",
+      "message": "gcloud is not installed, so nothing can sign in to Google Cloud.",
+      "reason": "SW_GCLOUD_NOT_INSTALLED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "gcloud.login, not installed, no account, waiting",
+    "error": {
+      "code": "failed",
+      "message": "gcloud is not installed, so nothing can sign in to Google Cloud.",
+      "reason": "SW_GCLOUD_NOT_INSTALLED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "gcloud.login, not installed, no account, answered",
+    "error": {
+      "code": "failed",
+      "message": "gcloud is not installed, so nothing can sign in to Google Cloud.",
+      "reason": "SW_GCLOUD_NOT_INSTALLED",
+      "retryable": false
+    }
+  },
+  {
+    "ask": {
+      "account": "example@example.com",
+      "check": "Some(15s)",
+      "consumer": "gcloud",
+      "expiry": "15m",
+      "kind": "BrowserSignIn",
+      "place": "Browser",
+      "purpose": "Forge starts, stops and reads the cloud gateway's machine with gcloud, which is not signed in. Run sw accounts login gcloud in a terminal: your browser opens Google's sign-in page, where you sign in as example@example.com, the Google account that owns the cloud gateway's project. Enter that account's password there, not your computer's.",
+      "request": "example@example.com",
+      "secret_path": "StaysWithTool",
+      "subject": "gcloud"
+    },
+    "case": "gcloud.login, signed out, an account, unasked"
+  },
+  {
+    "ask": {
+      "account": "example@example.com",
+      "check": "Some(15s)",
+      "consumer": "gcloud",
+      "expiry": "15m",
+      "kind": "BrowserSignIn",
+      "place": "Browser",
+      "purpose": "Forge starts, stops and reads the cloud gateway's machine with gcloud, which is not signed in. Run sw accounts login gcloud in a terminal: your browser opens Google's sign-in page, where you sign in as example@example.com, the Google account that owns the cloud gateway's project. Enter that account's password there, not your computer's.",
+      "request": "example@example.com",
+      "secret_path": "StaysWithTool",
+      "subject": "gcloud"
+    },
+    "case": "gcloud.login, signed out, an account, waiting"
+  },
+  {
+    "ask": {
+      "account": "example@example.com",
+      "check": "Some(15s)",
+      "consumer": "gcloud",
+      "expiry": "15m",
+      "kind": "BrowserSignIn",
+      "place": "Browser",
+      "purpose": "The sign-in you reported did not leave gcloud signed in, so it is asked again. Run sw accounts login gcloud in a terminal: your browser opens Google's sign-in page, where you sign in as example@example.com, the Google account that owns the cloud gateway's project. Enter that account's password there, not your computer's.",
+      "request": "example@example.com",
+      "secret_path": "StaysWithTool",
+      "subject": "gcloud"
+    },
+    "case": "gcloud.login, signed out, an account, answered"
+  },
+  {
+    "ask": {
+      "account": "gcloud",
+      "check": "Some(15s)",
+      "consumer": "gcloud",
+      "expiry": "15m",
+      "kind": "BrowserSignIn",
+      "place": "Browser",
+      "purpose": "Forge starts, stops and reads the cloud gateway's machine with gcloud, which is not signed in. Run sw accounts login gcloud in a terminal: your browser opens Google's sign-in page, where you sign in as the Google account that owns the cloud gateway's project. Enter that account's password there, not your computer's.",
+      "request": null,
+      "secret_path": "StaysWithTool",
+      "subject": "gcloud"
+    },
+    "case": "gcloud.login, signed out, no account, unasked"
+  },
+  {
+    "ask": {
+      "account": "gcloud",
+      "check": "Some(15s)",
+      "consumer": "gcloud",
+      "expiry": "15m",
+      "kind": "BrowserSignIn",
+      "place": "Browser",
+      "purpose": "Forge starts, stops and reads the cloud gateway's machine with gcloud, which is not signed in. Run sw accounts login gcloud in a terminal: your browser opens Google's sign-in page, where you sign in as the Google account that owns the cloud gateway's project. Enter that account's password there, not your computer's.",
+      "request": null,
+      "secret_path": "StaysWithTool",
+      "subject": "gcloud"
+    },
+    "case": "gcloud.login, signed out, no account, waiting"
+  },
+  {
+    "ask": {
+      "account": "gcloud",
+      "check": "Some(15s)",
+      "consumer": "gcloud",
+      "expiry": "15m",
+      "kind": "BrowserSignIn",
+      "place": "Browser",
+      "purpose": "The sign-in you reported did not leave gcloud signed in, so it is asked again. Run sw accounts login gcloud in a terminal: your browser opens Google's sign-in page, where you sign in as the Google account that owns the cloud gateway's project. Enter that account's password there, not your computer's.",
+      "request": null,
+      "secret_path": "StaysWithTool",
+      "subject": "gcloud"
+    },
+    "case": "gcloud.login, signed out, no account, answered"
+  },
+  {
+    "case": "gcloud.login, signed in, an account, unasked",
+    "checked": {
+      "output": {
+        "machine": {
+          "fields": [
+            {
+              "label": "Google account",
+              "name": "account",
+              "secret": false,
+              "set": true,
+              "source": "default",
+              "value": "example@example.com"
+            }
+          ],
+          "id": "gcloud",
+          "identity": {
+            "id": "example@example.com",
+            "name": "example@example.com"
+          },
+          "kind": "cli-login",
+          "login": true,
+          "state": "ok",
+          "title": "Google Cloud"
+        }
+      },
+      "summary": "Google Cloud is signed in as example@example.com."
+    }
+  },
+  {
+    "case": "gcloud.login, signed in, an account, waiting",
+    "checked": {
+      "output": {
+        "machine": {
+          "fields": [
+            {
+              "label": "Google account",
+              "name": "account",
+              "secret": false,
+              "set": true,
+              "source": "default",
+              "value": "example@example.com"
+            }
+          ],
+          "id": "gcloud",
+          "identity": {
+            "id": "example@example.com",
+            "name": "example@example.com"
+          },
+          "kind": "cli-login",
+          "login": true,
+          "state": "ok",
+          "title": "Google Cloud"
+        }
+      },
+      "summary": "Google Cloud is signed in as example@example.com."
+    }
+  },
+  {
+    "case": "gcloud.login, signed in, an account, answered",
+    "checked": {
+      "output": {
+        "machine": {
+          "fields": [
+            {
+              "label": "Google account",
+              "name": "account",
+              "secret": false,
+              "set": true,
+              "source": "default",
+              "value": "example@example.com"
+            }
+          ],
+          "id": "gcloud",
+          "identity": {
+            "id": "example@example.com",
+            "name": "example@example.com"
+          },
+          "kind": "cli-login",
+          "login": true,
+          "state": "ok",
+          "title": "Google Cloud"
+        }
+      },
+      "summary": "Google Cloud is signed in as example@example.com."
+    }
+  },
+  {
+    "case": "gcloud.login, signed in, no account, unasked",
+    "checked": {
+      "output": {
+        "machine": {
+          "fields": [
+            {
+              "label": "Google account",
+              "name": "account",
+              "secret": false,
+              "set": false
+            }
+          ],
+          "id": "gcloud",
+          "kind": "cli-login",
+          "login": true,
+          "state": "ok",
+          "title": "Google Cloud"
+        }
+      },
+      "summary": "Google Cloud is signed in as the active Google account."
+    }
+  },
+  {
+    "case": "gcloud.login, signed in, no account, waiting",
+    "checked": {
+      "output": {
+        "machine": {
+          "fields": [
+            {
+              "label": "Google account",
+              "name": "account",
+              "secret": false,
+              "set": false
+            }
+          ],
+          "id": "gcloud",
+          "kind": "cli-login",
+          "login": true,
+          "state": "ok",
+          "title": "Google Cloud"
+        }
+      },
+      "summary": "Google Cloud is signed in as the active Google account."
+    }
+  },
+  {
+    "case": "gcloud.login, signed in, no account, answered",
+    "checked": {
+      "output": {
+        "machine": {
+          "fields": [
+            {
+              "label": "Google account",
+              "name": "account",
+              "secret": false,
+              "set": false
+            }
+          ],
+          "id": "gcloud",
+          "kind": "cli-login",
+          "login": true,
+          "state": "ok",
+          "title": "Google Cloud"
+        }
+      },
+      "summary": "Google Cloud is signed in as the active Google account."
+    }
+  },
+  {
+    "case": "gcloud.login, members it ignores",
+    "checked": {
+      "output": {
+        "machine": {
+          "fields": [
+            {
+              "label": "Google account",
+              "name": "account",
+              "secret": false,
+              "set": true,
+              "source": "default",
+              "value": "example@example.com"
+            }
+          ],
+          "id": "gcloud",
+          "identity": {
+            "id": "example@example.com",
+            "name": "example@example.com"
+          },
+          "kind": "cli-login",
+          "login": true,
+          "state": "ok",
+          "title": "Google Cloud"
+        }
+      },
+      "summary": "Google Cloud is signed in as example@example.com."
+    }
+  },
+  {
+    "case": "gcloud.login, fallback",
+    "error": {
+      "code": "failed",
+      "message": "a login runs only as an interaction",
+      "reason": "SW_EFFECT_FAILED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "sync, neither",
+    "error": {
+      "code": "failed",
+      "message": "name one machine or all",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "sync, both",
+    "error": {
+      "code": "failed",
+      "message": "name one machine or all",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "sync, all false and no machine",
+    "error": {
+      "code": "failed",
+      "message": "name one machine or all",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "sync, an empty machine",
+    "error": {
+      "code": "failed",
+      "message": "name one machine or all",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "sync, a member it does not know",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"machine\": name} or {\"all\": true}, with an optional \"dry_run\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "sync, a member of the wrong type",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"machine\": name} or {\"all\": true}, with an optional \"dry_run\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "sync, a sequence",
+    "error": {
+      "code": "failed",
+      "message": "The AWS session expired; run sw aws login, then sw aws sync --all.",
+      "reason": "SW_AWS_SESSION_INVALID",
+      "retryable": false
+    }
+  },
+  {
+    "case": "sync, not an object",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"machine\": name} or {\"all\": true}, with an optional \"dry_run\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "sync, expired session",
+    "error": {
+      "code": "failed",
+      "message": "The AWS session expired; run sw aws login, then sw aws sync --all.",
+      "reason": "SW_AWS_SESSION_INVALID",
+      "retryable": false
+    }
+  },
+  {
+    "case": "sync, no such profile",
+    "error": {
+      "code": "failed",
+      "message": "The AWS credentials file has no gate profile; run sw aws login.",
+      "reason": "SW_AWS_SESSION_INVALID",
+      "retryable": false
+    }
+  },
+  {
+    "case": "sync, not configured",
+    "error": {
+      "code": "failed",
+      "message": "Set aws.profile and aws.login_command in config.toml.",
+      "reason": "SW_AWS_SESSION_INVALID",
+      "retryable": false
+    }
+  },
+  {
+    "case": "sync, no provider",
+    "error": {
+      "code": "failed",
+      "message": "no provider instance with guest execution is configured to copy the AWS session into",
+      "reason": "SW_AWS_SYNC_UNAVAILABLE",
+      "retryable": false
+    }
+  },
+  {
+    "case": "sync, provider executor fails",
+    "receipt": {
+      "native": {
+        "dry_run": false,
+        "failed": 1,
+        "profile": "gate",
+        "synced": 0
+      },
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "machines": [
+            {
+              "machine": "int-9313",
+              "message": "cannot merge the selected AWS profile in int-9313; check Python 3 and the private credentials file",
+              "profile": "gate",
+              "state": "failed"
+            }
+          ]
+        }
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "Synced the AWS session to 0 machines; 1 failed."
+    }
+  },
+  {
+    "case": "sync, machine not found",
+    "error": {
+      "code": "failed",
+      "message": "no machine int-9313",
+      "reason": "SW_AWS_SYNC_FAILED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "sync, all with no machines",
+    "error": {
+      "code": "failed",
+      "message": "no machine was synchronized",
+      "reason": "SW_AWS_SYNC_FAILED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "sync, protected base refused",
+    "error": {
+      "code": "failed",
+      "message": "AWS credentials must not be installed in a base or seed",
+      "reason": "SW_AWS_SYNC_FAILED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "sync, some machines",
+    "receipt": {
+      "native": {
+        "dry_run": false,
+        "failed": 1,
+        "profile": "gate",
+        "synced": 1
+      },
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "machines": [
+            {
+              "machine": "int-1",
+              "message": "cannot merge the selected AWS profile in int-1; check Python 3 and the private credentials file",
+              "profile": "gate",
+              "state": "failed"
+            },
+            {
+              "machine": "int-2",
+              "message": "stopped; run sw machine wake, then sw aws sync",
+              "profile": "gate",
+              "state": "skipped"
+            },
+            {
+              "machine": "int-9313",
+              "message": "selected temporary profile merged privately",
+              "profile": "gate",
+              "state": "synced"
+            }
+          ]
+        }
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "Synced the AWS session to 1 machines; 1 failed."
+    }
+  },
+  {
+    "case": "sync, some machines, fallback",
+    "receipt": {
+      "native": {
+        "dry_run": false,
+        "failed": 1,
+        "profile": "gate",
+        "synced": 1
+      },
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "machines": [
+            {
+              "machine": "int-1",
+              "message": "cannot merge the selected AWS profile in int-1; check Python 3 and the private credentials file",
+              "profile": "gate",
+              "state": "failed"
+            },
+            {
+              "machine": "int-2",
+              "message": "stopped; run sw machine wake, then sw aws sync",
+              "profile": "gate",
+              "state": "skipped"
+            },
+            {
+              "machine": "int-9313",
+              "message": "selected temporary profile merged privately",
+              "profile": "gate",
+              "state": "synced"
+            }
+          ]
+        }
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "Synced the AWS session to 1 machines; 1 failed."
+    }
+  },
+  {
+    "case": "sync, a dry run",
+    "receipt": {
+      "native": {
+        "dry_run": true,
+        "failed": 0,
+        "profile": "gate",
+        "synced": 1
+      },
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "machines": [
+            {
+              "machine": "int-9313",
+              "message": "source validated; guest unchanged",
+              "profile": "gate",
+              "state": "would-sync"
+            }
+          ]
+        }
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "Synced the AWS session to 1 machines; 0 failed."
+    }
+  },
+  {
+    "case": "secrets, set: a secret value of the wrong type",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"account\": ID, \"values\": {name: value}, \"secret\": field}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "secrets, set: a secret value of the wrong type, fallback",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"account\": ID, \"values\": {name: value}, \"secret\": field}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "secrets, set: a secret as an unknown key",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"account\": ID, \"values\": {name: value}, \"secret\": field}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "secrets, set: a secret as an unknown key, fallback",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"account\": ID, \"values\": {name: value}, \"secret\": field}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "secrets, set: a secret in an unknown key",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"account\": ID, \"values\": {name: value}, \"secret\": field}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "secrets, set: a secret in an unknown key, fallback",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"account\": ID, \"values\": {name: value}, \"secret\": field}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "secrets, set: a secret in an account of the wrong type",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"account\": ID, \"values\": {name: value}, \"secret\": field}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "secrets, set: a secret in an account of the wrong type, fallback",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"account\": ID, \"values\": {name: value}, \"secret\": field}",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "secrets, set: a secret as a field name (echoed on main)",
+    "error": {
+      "code": "failed",
+      "message": "gitlab has no field \"glpat-echo-field-name\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "secrets, set: a secret as a field name (echoed on main), fallback",
+    "error": {
+      "code": "failed",
+      "message": "gitlab has no field \"glpat-echo-field-name\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "secrets, set: a secret in secret (echoed on main)",
+    "error": {
+      "code": "failed",
+      "message": "gitlab has no secret field \"glpat-echo-secret-name\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "secrets, set: a secret in secret (echoed on main), fallback",
+    "error": {
+      "code": "failed",
+      "message": "gitlab has no secret field \"glpat-echo-secret-name\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "secrets, set: a secret in account (echoed on main)",
+    "error": {
+      "code": "failed",
+      "message": "no account \"glpat-echo-account\" is known to Forge",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "secrets, set: a secret in account (echoed on main), fallback",
+    "error": {
+      "code": "failed",
+      "message": "no account \"glpat-echo-account\" is known to Forge",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "secrets, sync: a secret in a member of the wrong type",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"machine\": name} or {\"all\": true}, with an optional \"dry_run\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "secrets, sync: a secret as an unknown key",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"machine\": name} or {\"all\": true}, with an optional \"dry_run\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "secrets, sync: a secret in an unknown key",
+    "error": {
+      "code": "failed",
+      "message": "the arguments are {\"machine\": name} or {\"all\": true}, with an optional \"dry_run\"",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "secrets, sync: a secret as the machine, the session expired",
+    "error": {
+      "code": "failed",
+      "message": "The AWS session expired; run sw aws login, then sw aws sync --all.",
+      "reason": "SW_AWS_SESSION_INVALID",
+      "retryable": false
+    }
+  },
+  {
+    "case": "secrets, sync: the merge echoes its input (never echoed)",
+    "receipt": {
+      "native": {
+        "dry_run": false,
+        "failed": 1,
+        "profile": "gate",
+        "synced": 0
+      },
+      "output": {
+        "machine": {
+          "contract_version": 8,
+          "machines": [
+            {
+              "machine": "int-9313",
+              "message": "cannot merge the selected AWS profile in int-9313; check Python 3 and the private credentials file",
+              "profile": "gate",
+              "state": "failed"
+            }
+          ]
+        }
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "Synced the AWS session to 0 machines; 1 failed."
+    }
+  },
+  {
+    "case": "secrets, set: the store echoes the item (echoed on main)",
+    "error": {
+      "code": "failed",
+      "message": "the 1password store did not accept the values: [ERROR] invalid item {\"title\":\"Forge gitlab\",\"category\":\"API_CREDENTIAL\",\"fields\":[{\"label\":\"token\",\"type\":\"CONCEALED\",\"value\":\"glpat-echo-store\"}]}; check that op is signed in and may write to the vault. Check that the 1password store is unlocked, then set the account again.",
+      "reason": "SW_ACCOUNT_STORE",
+      "retryable": false
+    }
+  },
+  {
+    "case": "secrets, set: a wrong answer the service echoes back",
+    "receipt": {
+      "native": {
+        "account": "gitlab",
+        "fields": [
+          "token"
+        ],
+        "store": "1password"
+      },
+      "output": {
+        "machine": {
+          "fields": [
+            {
+              "label": "GitLab URL",
+              "name": "url",
+              "secret": false,
+              "set": true,
+              "source": "environment",
+              "value": "https://gitlab.example.com"
+            },
+            {
+              "label": "Access token (read_api)",
+              "name": "token",
+              "secret": true,
+              "set": true,
+              "source": "store"
+            }
+          ],
+          "id": "gitlab",
+          "kind": "token",
+          "login": false,
+          "problem": {
+            "actions": [
+              {
+                "account": "gitlab",
+                "args": [
+                  "accounts",
+                  "set",
+                  "gitlab"
+                ],
+                "kind": "settings",
+                "title": "Set up GitLab"
+              }
+            ],
+            "code": "failed",
+            "hint": "Forge reads GitLab pipelines to find branch builds. Create a personal access token with the read_api scope in GitLab, under Preferences, Access tokens.",
+            "message": "Rejected by the service."
+          },
+          "state": "rejected",
+          "title": "GitLab"
+        }
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "Stored gitlab in the 1password store; the check says rejected."
+    }
+  },
+  {
+    "case": "secrets.check, missing file",
+    "receipt": {
+      "native": {
+        "count": 0,
+        "exists": false,
+        "secure_permissions": false
+      },
+      "output": {
+        "exists": false,
+        "names": [],
+        "path": "/home/dev/.config/somewhere/secrets.env",
+        "secure_permissions": false
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "/home/dev/.config/somewhere/secrets.env does not exist."
+    }
+  },
+  {
+    "case": "secrets.sync, extracts exported names without values",
+    "receipt": {
+      "native": {
+        "count": 2,
+        "exists": true,
+        "secure_permissions": true
+      },
+      "output": {
+        "exists": true,
+        "missing_recommended": [
+          "GITHUB_TOKEN",
+          "SOMEWHERE_DB_PASSWORD"
+        ],
+        "mode": "-rw-------",
+        "names": [
+          "GITLAB_ACCESS_TOKEN",
+          "JENKINS_API_TOKEN"
+        ],
+        "path": "/home/dev/.config/somewhere/secrets.env",
+        "secure_permissions": true
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "Synced 2 secret name(s) into /home/dev/.config/somewhere/secrets.env."
+    }
+  },
+  {
+    "case": "secrets.check, after sync",
+    "receipt": {
+      "native": {
+        "count": 2,
+        "exists": true,
+        "secure_permissions": true
+      },
+      "output": {
+        "exists": true,
+        "missing_recommended": [
+          "GITHUB_TOKEN",
+          "SOMEWHERE_DB_PASSWORD"
+        ],
+        "mode": "-rw-------",
+        "names": [
+          "GITLAB_ACCESS_TOKEN",
+          "JENKINS_API_TOKEN"
+        ],
+        "path": "/home/dev/.config/somewhere/secrets.env",
+        "secure_permissions": true
+      },
+      "provider": "accounts",
+      "resource_generation": null,
+      "summary": "/home/dev/.config/somewhere/secrets.env has 2 secret name(s) (mode -rw-------)."
+    }
+  },
+  {
+    "case": "secrets.sync, conflicting exports across profiles",
+    "error": {
+      "code": "failed",
+      "message": "conflicting exported assignments for GITLAB_ACCESS_TOKEN",
+      "reason": "SW_SECRETS_CONFLICT",
+      "retryable": false
+    }
+  }
+]

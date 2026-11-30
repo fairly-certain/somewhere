@@ -1,0 +1,96 @@
+{
+  "decision": "dec_01JBQ9E4G6J870N2Q4S688W0Y2",
+  "question": {
+    "principal": "agent:claude/session-3f9a",
+    "delegation": { "for": "example@mac", "ceiling": "machines-own-ticket", "expires": "2026-11-03T18:00:00Z", "granted_by": "dec_01JBQ9D1F3H5K7M9P1R3T5V7X9" },
+    "action": "machine.delete.v1",
+    "effect_class": "reconcilable_write",
+    "resources": ["apple/int-9299"],
+    "destination": null,
+    "facts": { "retained_snapshots": 2 },
+    "intent": { "parent": null, "key": "agent-3f9a-delete-int-9299" }
+  },
+  "layers": [
+    {
+      "layer": "default",
+      "source": "builtin@0.32.0",
+      "generation": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "matched": [
+        { "id": "writes-ask", "effect": "ask", "matched_on": { "principal": ["*@*", "agent:*"], "effect_class": ["idempotent_write", "reconcilable_write", "non_replayable"] } }
+      ],
+      "not_matched": [
+        { "id": "reads-allow", "failed_on": "effect_class" },
+        { "id": "agents-do-not-raise-a-module-class", "failed_on": "action" },
+        { "id": "a-person-raises-a-module-class", "failed_on": "principal" },
+        { "id": "daemon-runs-its-own-kernel-operations", "failed_on": "principal" },
+        { "id": "people-and-agents-do-not-run-daemon-operations", "failed_on": "action" },
+        { "id": "no-secrets-to-model-providers", "failed_on": "action" },
+        { "id": "daemon-sleeps-idle-machines", "failed_on": "principal" },
+        { "id": "daemon-resets-pool-members", "failed_on": "principal" },
+        { "id": "project-requires-trust-ask", "failed_on": "action" }
+      ],
+      "running_outcome": "ask"
+    },
+    {
+      "layer": "organisation",
+      "source": "managed",
+      "generation": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "matched": [],
+      "running_outcome": "ask"
+    },
+    {
+      "layer": "user",
+      "source": "~/.config/somewhere/policy.yaml",
+      "generation": "sha256:5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f",
+      "matched": [
+        { "id": "agents-ask-before-delete", "effect": "ask", "matched_on": { "action": "machine.delete.*", "principal": "agent:*" } }
+      ],
+      "not_matched": [
+        { "id": "agents-never-touch-base", "failed_on": "resources" },
+        { "id": "no-secrets-to-model-providers", "failed_on": "action" },
+        { "id": "reads-are-free", "failed_on": "effect_class" }
+      ],
+      "running_outcome": "ask"
+    },
+    {
+      "layer": "workspace",
+      "source": "repo/.somewhere/policy.yaml",
+      "generation": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "matched": [
+        { "id": "agents-may-delete-ticket-machines", "effect": "allow", "matched_on": { "action": "machine.delete.*", "principal": "agent:*" }, "join_result": "ask", "note": "allow does not lower ask" }
+      ],
+      "running_outcome": "ask"
+    },
+    {
+      "layer": "module",
+      "source": "provider:apple",
+      "facts_supplied": { "retained_snapshots": 2 },
+      "matched": [],
+      "running_outcome": "ask"
+    },
+    {
+      "layer": "saved",
+      "source": "~/.local/state/somewhere/approvals.json",
+      "generation": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+      "candidates": [
+        { "pattern": "machine.delete.* for agent:claude/* on apple/int-91*", "covers": false, "failed_on": "resources" }
+      ],
+      "running_outcome": "ask"
+    }
+  ],
+  "ceiling_check": { "ceiling": "machines-own-ticket", "within": true, "detail": "apple/int-9299 belongs to the run's ticket" },
+  "outcome": "ask",
+  "ask": {
+    "to": "example@mac",
+    "from_layer": "user",
+    "statement": "agents-ask-before-delete",
+    "replies": ["once", "always", "reject"],
+    "deadline": "2026-11-03T16:00:10Z",
+    "on_expiry": "deny",
+    "save_pattern": "machine.delete.* for agent:claude/* on apple/int-9299",
+    "save_scope": "user"
+  },
+  "evaluated_at": "2026-11-03T15:40:10Z",
+  "evaluator": { "fold": "sha256:e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708192", "pure": true },
+  "_note": "The trace is what the evaluator returns beside the outcome and what the Decision fixture summarises. Property tests assert: adding a statement never lowers the outcome; removing the saved file never lowers it; reordering layers never changes it; a ceiling outside the question is deny regardless of statements."
+}

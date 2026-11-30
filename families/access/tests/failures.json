@@ -1,0 +1,1424 @@
+[
+  {
+    "case": "grant, short sequence",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: invalid length 2, expected struct GrantArguments with 6 elements",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grant, one-member sequence",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: invalid length 2, expected struct GrantArguments with 6 elements",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grant, long sequence",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: invalid length 7, expected fewer elements in array",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grant, not an object",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: invalid type: string \"gitlab\", expected struct GrantArguments",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grant, null",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: invalid type: null, expected struct GrantArguments",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grant, no destination",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: missing field `destination`",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grant, destination of the wrong type",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: invalid type: integer `1`, expected a string",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grant, methods of the wrong type",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: invalid type: string \"GET\", expected a sequence",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grant, a member it does not know",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: unknown field `token`, expected one of `machine`, `principal`, `destination`, `methods`, `paths`, `context`",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grant, neither machine nor principal",
+    "error": {
+      "code": "failed",
+      "message": "a grant names a machine or a principal, and not both",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grant, both machine and principal",
+    "error": {
+      "code": "failed",
+      "message": "a grant names a machine or a principal, and not both",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grant, null machine and principal",
+    "error": {
+      "code": "failed",
+      "message": "a grant names a machine or a principal, and not both",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grant, unknown destination",
+    "error": {
+      "code": "failed",
+      "message": "no destination is named nowhere; access.yaml beside config.toml configures binary, blank, gitlab, proget",
+      "reason": "SW_ACCESS_DESTINATION_UNKNOWN",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grant, a principal that is not one",
+    "error": {
+      "code": "failed",
+      "message": "\"nope\" is not a principal: machine:<kind>/<name> or bundle:<module>@<digest>",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grant, a principal that is a machine",
+    "error": {
+      "code": "failed",
+      "message": "machine:docker/a is a machine: a machine's grant names it as machine",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grant, a bundle not starting",
+    "error": {
+      "code": "failed",
+      "message": "bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa declares no destination cloud, or its process is not starting",
+      "reason": "SW_ACCESS_DESTINATION_UNKNOWN",
+      "retryable": false
+    }
+  },
+  {
+    "case": "revoke, short sequence",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: invalid length 2, expected struct RevokeArguments with 4 elements",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "revoke, no destination",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: missing field `destination`",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "revoke, a member it does not know",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: unknown field `methods`, expected one of `machine`, `principal`, `destination`, `context`",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "revoke, not an object",
+    "error": {
+      "code": "failed",
+      "message": "the arguments do not read: invalid type: integer `7`, expected struct RevokeArguments",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "observe, nothing yet",
+    "receipt": {
+      "native": {},
+      "output": {
+        "coverage": "the counts swd keeps in memory since it started; counts since the last read are lost if swd dies",
+        "rows": [],
+        "source": "access"
+      },
+      "provider": "access",
+      "resource_generation": null,
+      "summary": "0 rows of brokered access read."
+    }
+  },
+  {
+    "case": "observe, members it ignores",
+    "receipt": {
+      "native": {},
+      "output": {
+        "coverage": "the counts swd keeps in memory since it started; counts since the last read are lost if swd dies",
+        "rows": [],
+        "source": "access"
+      },
+      "provider": "access",
+      "resource_generation": null,
+      "summary": "0 rows of brokered access read."
+    }
+  },
+  {
+    "case": "observe, a sequence",
+    "receipt": {
+      "native": {},
+      "output": {
+        "coverage": "the counts swd keeps in memory since it started; counts since the last read are lost if swd dies",
+        "rows": [],
+        "source": "access"
+      },
+      "provider": "access",
+      "resource_generation": null,
+      "summary": "0 rows of brokered access read."
+    }
+  },
+  {
+    "case": "observe, null",
+    "receipt": {
+      "native": {},
+      "output": {
+        "coverage": "the counts swd keeps in memory since it started; counts since the last read are lost if swd dies",
+        "rows": [],
+        "source": "access"
+      },
+      "provider": "access",
+      "resource_generation": null,
+      "summary": "0 rows of brokered access read."
+    }
+  },
+  {
+    "case": "grant, no channel",
+    "error": {
+      "code": "failed",
+      "message": "c is not a machine with a broker channel: only a machine made on an instance whose kind takes one, after brokered access was configured, has one",
+      "reason": "SW_ACCESS_NO_CHANNEL",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grant, a bare name two machines end with",
+    "error": {
+      "code": "failed",
+      "message": "int-1 is not a machine with a broker channel: only a machine made on an instance whose kind takes one, after brokered access was configured, has one",
+      "reason": "SW_ACCESS_NO_CHANNEL",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grant, a method wider than the destination's",
+    "error": {
+      "code": "failed",
+      "message": "gitlab allows GET, POST, not DELETE",
+      "reason": "SW_ACCESS_WIDENED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grant, a path wider than the destination's",
+    "error": {
+      "code": "failed",
+      "message": "gitlab allows paths under /api/v4/, /group/, not /admin",
+      "reason": "SW_ACCESS_WIDENED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grant, a path that climbs",
+    "error": {
+      "code": "failed",
+      "message": "gitlab allows paths under /api/v4/, /group/, not /api/v4/../../admin",
+      "reason": "SW_ACCESS_WIDENED",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grant, a secret that cannot be read",
+    "error": {
+      "code": "failed",
+      "message": "the secret PROGET_KEY could not be read: PROGET_KEY did not start: no such secret",
+      "reason": "SW_ACCESS_SECRET",
+      "retryable": true
+    }
+  },
+  {
+    "case": "grant, a secret that is not text",
+    "error": {
+      "code": "failed",
+      "message": "the secret BINARY_KEY is not text",
+      "reason": "SW_ACCESS_SECRET",
+      "retryable": true
+    }
+  },
+  {
+    "case": "grant, a secret that is empty",
+    "error": {
+      "code": "failed",
+      "message": "the secret BLANK_KEY is empty",
+      "reason": "SW_ACCESS_SECRET",
+      "retryable": true
+    }
+  },
+  {
+    "case": "grant, a bundle's undeclared destination",
+    "error": {
+      "code": "failed",
+      "message": "bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa declares no destination gitlab, or its process is not starting",
+      "reason": "SW_ACCESS_DESTINATION_UNKNOWN",
+      "retryable": false
+    }
+  },
+  {
+    "case": "revoke, neither machine nor principal",
+    "error": {
+      "code": "failed",
+      "message": "a revoke names a machine or a principal, and not both",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "revoke, both machine and principal",
+    "error": {
+      "code": "failed",
+      "message": "a revoke names a machine or a principal, and not both",
+      "reason": "SW_INTENT_ARGUMENTS",
+      "retryable": false
+    }
+  },
+  {
+    "case": "grant, a machine by its bare name",
+    "receipt": {
+      "native": {
+        "grant": "grant:machine:docker/a/gitlab",
+        "state": "active"
+      },
+      "output": {
+        "grant": {
+          "at": "1970-01-01T00:00:00Z",
+          "channel": "/ch/a1",
+          "destination": "gitlab",
+          "key": "grant:machine:docker/a/gitlab",
+          "kind": "grant",
+          "methods": [
+            "GET"
+          ],
+          "operation": "op_00000000000000000000000007",
+          "paths": [
+            "/api/v4/",
+            "/group/"
+          ],
+          "principal": "machine:docker/a",
+          "state": "active"
+        },
+        "grants": [
+          {
+            "at": "1970-01-01T00:00:00Z",
+            "channel": "/ch/a1",
+            "destination": "gitlab",
+            "key": "grant:machine:docker/a/gitlab",
+            "kind": "grant",
+            "methods": [
+              "GET"
+            ],
+            "operation": "op_00000000000000000000000007",
+            "paths": [
+              "/api/v4/",
+              "/group/"
+            ],
+            "principal": "machine:docker/a",
+            "state": "active"
+          }
+        ]
+      },
+      "provider": "access",
+      "resource_generation": null,
+      "summary": "machine:docker/a may reach gitlab with GET under /api/v4/, /group/."
+    }
+  },
+  {
+    "case": "grant, a machine with every method and path",
+    "receipt": {
+      "native": {
+        "grant": "grant:machine:docker/b/gitlab",
+        "state": "active"
+      },
+      "output": {
+        "grant": {
+          "at": "1970-01-01T00:00:00Z",
+          "channel": "/ch/b1",
+          "destination": "gitlab",
+          "key": "grant:machine:docker/b/gitlab",
+          "kind": "grant",
+          "methods": [
+            "GET",
+            "POST"
+          ],
+          "operation": "op_00000000000000000000000007",
+          "paths": [
+            "/api/v4/",
+            "/group/"
+          ],
+          "principal": "machine:docker/b",
+          "state": "active"
+        },
+        "grants": [
+          {
+            "at": "1970-01-01T00:00:00Z",
+            "channel": "/ch/b1",
+            "destination": "gitlab",
+            "key": "grant:machine:docker/b/gitlab",
+            "kind": "grant",
+            "methods": [
+              "GET",
+              "POST"
+            ],
+            "operation": "op_00000000000000000000000007",
+            "paths": [
+              "/api/v4/",
+              "/group/"
+            ],
+            "principal": "machine:docker/b",
+            "state": "active"
+          }
+        ]
+      },
+      "provider": "access",
+      "resource_generation": null,
+      "summary": "machine:docker/b may reach gitlab with GET, POST under /api/v4/, /group/."
+    }
+  },
+  {
+    "case": "grant, a machine with a narrower path",
+    "receipt": {
+      "native": {
+        "grant": "grant:machine:docker/int-1/gitlab",
+        "state": "active"
+      },
+      "output": {
+        "grant": {
+          "at": "1970-01-01T00:00:00Z",
+          "channel": "/ch/i1",
+          "destination": "gitlab",
+          "key": "grant:machine:docker/int-1/gitlab",
+          "kind": "grant",
+          "methods": [
+            "GET",
+            "POST"
+          ],
+          "operation": "op_00000000000000000000000007",
+          "paths": [
+            "/api/v4/projects"
+          ],
+          "principal": "machine:docker/int-1",
+          "state": "active"
+        },
+        "grants": [
+          {
+            "at": "1970-01-01T00:00:00Z",
+            "channel": "/ch/i1",
+            "destination": "gitlab",
+            "key": "grant:machine:docker/int-1/gitlab",
+            "kind": "grant",
+            "methods": [
+              "GET",
+              "POST"
+            ],
+            "operation": "op_00000000000000000000000007",
+            "paths": [
+              "/api/v4/projects"
+            ],
+            "principal": "machine:docker/int-1",
+            "state": "active"
+          }
+        ]
+      },
+      "provider": "access",
+      "resource_generation": null,
+      "summary": "machine:docker/int-1 may reach gitlab with GET, POST under /api/v4/projects."
+    }
+  },
+  {
+    "case": "grant, a bundle's declared destination",
+    "receipt": {
+      "native": {
+        "grant": "grant:bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/cloud",
+        "state": "active"
+      },
+      "output": {
+        "grant": {
+          "at": "1970-01-01T00:00:00Z",
+          "channel": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "destination": "cloud",
+          "key": "grant:bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/cloud",
+          "kind": "grant",
+          "methods": [
+            "GET",
+            "POST"
+          ],
+          "operation": "op_00000000000000000000000007",
+          "paths": [
+            "/v1/"
+          ],
+          "principal": "bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "state": "active"
+        },
+        "grants": [
+          {
+            "at": "1970-01-01T00:00:00Z",
+            "channel": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "destination": "cloud",
+            "key": "grant:bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/cloud",
+            "kind": "grant",
+            "methods": [
+              "GET",
+              "POST"
+            ],
+            "operation": "op_00000000000000000000000007",
+            "paths": [
+              "/v1/"
+            ],
+            "principal": "bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "state": "active"
+          }
+        ]
+      },
+      "provider": "access",
+      "resource_generation": null,
+      "summary": "bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa may reach cloud with GET, POST under /v1/."
+    }
+  },
+  {
+    "case": "observe, granted",
+    "receipt": {
+      "native": {},
+      "output": {
+        "coverage": "the counts swd keeps in memory since it started; counts since the last read are lost if swd dies",
+        "rows": [
+          {
+            "allowed": 0,
+            "bytes": 0,
+            "counted_since": "2026-11-14T09:00:00Z",
+            "grant": "bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/cloud",
+            "key": "usage:bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/cloud",
+            "kind": "usage",
+            "last_used": null,
+            "refused": {},
+            "requests": 0,
+            "standing": "in force"
+          },
+          {
+            "allowed": 0,
+            "bytes": 0,
+            "counted_since": "2026-11-14T09:00:00Z",
+            "grant": "machine:docker/a/gitlab",
+            "key": "usage:machine:docker/a/gitlab",
+            "kind": "usage",
+            "last_used": null,
+            "refused": {},
+            "requests": 0,
+            "standing": "in force"
+          },
+          {
+            "allowed": 0,
+            "bytes": 0,
+            "counted_since": "2026-11-14T09:00:00Z",
+            "grant": "machine:docker/b/gitlab",
+            "key": "usage:machine:docker/b/gitlab",
+            "kind": "usage",
+            "last_used": null,
+            "refused": {},
+            "requests": 0,
+            "standing": "in force"
+          },
+          {
+            "allowed": 0,
+            "bytes": 0,
+            "counted_since": "2026-11-14T09:00:00Z",
+            "grant": "machine:docker/int-1/gitlab",
+            "key": "usage:machine:docker/int-1/gitlab",
+            "kind": "usage",
+            "last_used": null,
+            "refused": {},
+            "requests": 0,
+            "standing": "in force"
+          },
+          {
+            "channel": "/ch/a1",
+            "counted_since": "2026-11-14T09:00:00Z",
+            "key": "principal:machine:docker/a",
+            "kind": "principal",
+            "listening": true,
+            "principal": "machine:docker/a",
+            "refusals": []
+          },
+          {
+            "channel": "/ch/b1",
+            "counted_since": "2026-11-14T09:00:00Z",
+            "key": "principal:machine:docker/b",
+            "kind": "principal",
+            "listening": false,
+            "principal": "machine:docker/b",
+            "refusals": []
+          },
+          {
+            "channel": "/ch/i1",
+            "counted_since": "2026-11-14T09:00:00Z",
+            "key": "principal:machine:docker/int-1",
+            "kind": "principal",
+            "listening": false,
+            "principal": "machine:docker/int-1",
+            "refusals": []
+          },
+          {
+            "channel": "/ch/i2",
+            "counted_since": "2026-11-14T09:00:00Z",
+            "key": "principal:machine:local/int-1",
+            "kind": "principal",
+            "listening": false,
+            "principal": "machine:local/int-1",
+            "refusals": []
+          }
+        ],
+        "source": "access"
+      },
+      "provider": "access",
+      "resource_generation": null,
+      "summary": "8 rows of brokered access read."
+    }
+  },
+  {
+    "case": "revoke, a machine by its bare name",
+    "receipt": {
+      "native": {
+        "grant": "grant:machine:docker/b/gitlab",
+        "state": "revoked"
+      },
+      "output": {
+        "grant": {
+          "at": "1970-01-01T00:00:00Z",
+          "destination": "gitlab",
+          "key": "grant:machine:docker/b/gitlab",
+          "kind": "grant",
+          "methods": [],
+          "operation": "op_00000000000000000000000007",
+          "paths": [],
+          "principal": "machine:docker/b",
+          "state": "revoked"
+        },
+        "grants": [
+          {
+            "at": "1970-01-01T00:00:00Z",
+            "destination": "gitlab",
+            "key": "grant:machine:docker/b/gitlab",
+            "kind": "grant",
+            "methods": [],
+            "operation": "op_00000000000000000000000007",
+            "paths": [],
+            "principal": "machine:docker/b",
+            "state": "revoked"
+          }
+        ]
+      },
+      "provider": "access",
+      "resource_generation": null,
+      "summary": "machine:docker/b may no longer reach gitlab; its next request is refused."
+    }
+  },
+  {
+    "case": "revoke, a bundle",
+    "receipt": {
+      "native": {
+        "grant": "grant:bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/cloud",
+        "state": "revoked"
+      },
+      "output": {
+        "grant": {
+          "at": "1970-01-01T00:00:00Z",
+          "destination": "cloud",
+          "key": "grant:bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/cloud",
+          "kind": "grant",
+          "methods": [],
+          "operation": "op_00000000000000000000000007",
+          "paths": [],
+          "principal": "bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "state": "revoked"
+        },
+        "grants": [
+          {
+            "at": "1970-01-01T00:00:00Z",
+            "destination": "cloud",
+            "key": "grant:bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/cloud",
+            "kind": "grant",
+            "methods": [],
+            "operation": "op_00000000000000000000000007",
+            "paths": [],
+            "principal": "bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "state": "revoked"
+          }
+        ]
+      },
+      "provider": "access",
+      "resource_generation": null,
+      "summary": "bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa may no longer reach cloud; its next request is refused."
+    }
+  },
+  {
+    "case": "revoke, a machine never granted",
+    "receipt": {
+      "native": {
+        "grant": "grant:machine:zed/gitlab",
+        "state": "revoked"
+      },
+      "output": {
+        "grant": {
+          "at": "1970-01-01T00:00:00Z",
+          "destination": "gitlab",
+          "key": "grant:machine:zed/gitlab",
+          "kind": "grant",
+          "methods": [],
+          "operation": "op_00000000000000000000000007",
+          "paths": [],
+          "principal": "machine:zed",
+          "state": "revoked"
+        },
+        "grants": [
+          {
+            "at": "1970-01-01T00:00:00Z",
+            "destination": "gitlab",
+            "key": "grant:machine:zed/gitlab",
+            "kind": "grant",
+            "methods": [],
+            "operation": "op_00000000000000000000000007",
+            "paths": [],
+            "principal": "machine:zed",
+            "state": "revoked"
+          }
+        ]
+      },
+      "provider": "access",
+      "resource_generation": null,
+      "summary": "machine:zed may no longer reach gitlab; its next request is refused."
+    }
+  },
+  {
+    "case": "revoke, a principal of any shape",
+    "receipt": {
+      "native": {
+        "grant": "grant:nope/anything",
+        "state": "revoked"
+      },
+      "output": {
+        "grant": {
+          "at": "1970-01-01T00:00:00Z",
+          "destination": "anything",
+          "key": "grant:nope/anything",
+          "kind": "grant",
+          "methods": [],
+          "operation": "op_00000000000000000000000007",
+          "paths": [],
+          "principal": "nope",
+          "state": "revoked"
+        },
+        "grants": [
+          {
+            "at": "1970-01-01T00:00:00Z",
+            "destination": "anything",
+            "key": "grant:nope/anything",
+            "kind": "grant",
+            "methods": [],
+            "operation": "op_00000000000000000000000007",
+            "paths": [],
+            "principal": "nope",
+            "state": "revoked"
+          }
+        ]
+      },
+      "provider": "access",
+      "resource_generation": null,
+      "summary": "nope may no longer reach anything; its next request is refused."
+    }
+  },
+  {
+    "case": "revoke, a machine that is gone",
+    "receipt": {
+      "native": {
+        "grant": "grant:machine:local/int-1/gitlab",
+        "state": "revoked"
+      },
+      "output": {
+        "grant": {
+          "at": "1970-01-01T00:00:00Z",
+          "destination": "gitlab",
+          "key": "grant:machine:local/int-1/gitlab",
+          "kind": "grant",
+          "methods": [],
+          "operation": "op_00000000000000000000000007",
+          "paths": [],
+          "principal": "machine:local/int-1",
+          "state": "revoked"
+        },
+        "grants": [
+          {
+            "at": "1970-01-01T00:00:00Z",
+            "destination": "gitlab",
+            "key": "grant:machine:local/int-1/gitlab",
+            "kind": "grant",
+            "methods": [],
+            "operation": "op_00000000000000000000000007",
+            "paths": [],
+            "principal": "machine:local/int-1",
+            "state": "revoked"
+          }
+        ]
+      },
+      "provider": "access",
+      "resource_generation": null,
+      "summary": "machine:local/int-1 may no longer reach gitlab; its next request is refused."
+    }
+  },
+  {
+    "case": "decide, allowed",
+    "decide": {
+      "allow": {
+        "base": "https://gitlab.example.com",
+        "header": "PRIVATE-TOKEN"
+      }
+    }
+  },
+  {
+    "case": "decide, another socket",
+    "decide": {
+      "refuse": {
+        "message": "the socket this request came on is no longer machine:docker/a's: it closed when the machine stopped, or swd opened another since",
+        "reason": "SW_ACCESS_EPOCH"
+      }
+    }
+  },
+  {
+    "case": "decide, no socket",
+    "decide": {
+      "refuse": {
+        "message": "the socket this request came on is no longer machine:docker/b's: it closed when the machine stopped, or swd opened another since",
+        "reason": "SW_ACCESS_EPOCH"
+      }
+    }
+  },
+  {
+    "case": "decide, unknown destination",
+    "decide": {
+      "refuse": {
+        "message": "machine:docker/a reaches no destination named \"nowhere\"",
+        "reason": "SW_ACCESS_DESTINATION_UNKNOWN"
+      }
+    }
+  },
+  {
+    "case": "decide, not granted",
+    "decide": {
+      "refuse": {
+        "message": "machine:docker/a holds no grant of proget",
+        "reason": "SW_ACCESS_NOT_GRANTED"
+      }
+    }
+  },
+  {
+    "case": "decide, method",
+    "decide": {
+      "refuse": {
+        "message": "the grant of gitlab allows GET, not POST",
+        "reason": "SW_ACCESS_METHOD"
+      }
+    }
+  },
+  {
+    "case": "decide, path",
+    "decide": {
+      "refuse": {
+        "message": "the grant of gitlab allows paths under /api/v4/, /group/, not /admin",
+        "reason": "SW_ACCESS_PATH"
+      }
+    }
+  },
+  {
+    "case": "decide, a path that climbs",
+    "decide": {
+      "refuse": {
+        "message": "the grant of gitlab allows paths under /api/v4/, /group/, not /api/v4/../../admin",
+        "reason": "SW_ACCESS_PATH"
+      }
+    }
+  },
+  {
+    "case": "decide, a revoked bundle",
+    "decide": {
+      "refuse": {
+        "message": "bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa holds no grant of cloud",
+        "reason": "SW_ACCESS_NOT_GRANTED"
+      }
+    }
+  },
+  {
+    "case": "decide, a bundle's undeclared",
+    "decide": {
+      "refuse": {
+        "message": "bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa reaches no destination named \"gitlab\"",
+        "reason": "SW_ACCESS_DESTINATION_UNKNOWN"
+      }
+    }
+  },
+  {
+    "case": "decide, a machine made again",
+    "decide": {
+      "refuse": {
+        "message": "the grant of gitlab was made for an earlier machine named machine:docker/a; a machine made again, or made from a capture, holds no grant of the one before it",
+        "reason": "SW_ACCESS_EPOCH"
+      }
+    }
+  },
+  {
+    "case": "observe, after the answers",
+    "receipt": {
+      "native": {},
+      "output": {
+        "coverage": "the counts swd keeps in memory since it started; counts since the last read are lost if swd dies",
+        "rows": [
+          {
+            "allowed": 0,
+            "bytes": 0,
+            "counted_since": "2026-11-14T09:00:00Z",
+            "grant": "bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/cloud",
+            "key": "usage:bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/cloud",
+            "kind": "usage",
+            "last_used": "2026-11-14T09:00:00Z",
+            "refused": {
+              "SW_ACCESS_NOT_GRANTED": 1
+            },
+            "requests": 1,
+            "standing": "revoked"
+          },
+          {
+            "allowed": 0,
+            "bytes": 0,
+            "counted_since": "2026-11-14T09:00:00Z",
+            "grant": "bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/gitlab",
+            "key": "usage:bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/gitlab",
+            "kind": "usage",
+            "last_used": "2026-11-14T09:00:00Z",
+            "refused": {
+              "SW_ACCESS_DESTINATION_UNKNOWN": 1
+            },
+            "requests": 1,
+            "standing": "never granted"
+          },
+          {
+            "allowed": 1,
+            "bytes": 0,
+            "counted_since": "2026-11-14T09:00:00Z",
+            "grant": "machine:docker/a/gitlab",
+            "key": "usage:machine:docker/a/gitlab",
+            "kind": "usage",
+            "last_used": "2026-11-14T09:00:00Z",
+            "refused": {
+              "SW_ACCESS_EPOCH": 2,
+              "SW_ACCESS_METHOD": 1,
+              "SW_ACCESS_PATH": 2
+            },
+            "requests": 6,
+            "standing": "ended: the machine it was made for is gone"
+          },
+          {
+            "allowed": 0,
+            "bytes": 0,
+            "counted_since": "2026-11-14T09:00:00Z",
+            "grant": "machine:docker/a/nowhere",
+            "key": "usage:machine:docker/a/nowhere",
+            "kind": "usage",
+            "last_used": "2026-11-14T09:00:00Z",
+            "refused": {
+              "SW_ACCESS_DESTINATION_UNKNOWN": 1
+            },
+            "requests": 1,
+            "standing": "never granted"
+          },
+          {
+            "allowed": 0,
+            "bytes": 0,
+            "counted_since": "2026-11-14T09:00:00Z",
+            "grant": "machine:docker/a/proget",
+            "key": "usage:machine:docker/a/proget",
+            "kind": "usage",
+            "last_used": "2026-11-14T09:00:00Z",
+            "refused": {
+              "SW_ACCESS_NOT_GRANTED": 1
+            },
+            "requests": 1,
+            "standing": "never granted"
+          },
+          {
+            "allowed": 0,
+            "bytes": 0,
+            "counted_since": "2026-11-14T09:00:00Z",
+            "grant": "machine:docker/b/gitlab",
+            "key": "usage:machine:docker/b/gitlab",
+            "kind": "usage",
+            "last_used": "2026-11-14T09:00:00Z",
+            "refused": {
+              "SW_ACCESS_EPOCH": 1
+            },
+            "requests": 1,
+            "standing": "revoked"
+          },
+          {
+            "allowed": 0,
+            "bytes": 0,
+            "counted_since": "2026-11-14T09:00:00Z",
+            "grant": "machine:docker/int-1/gitlab",
+            "key": "usage:machine:docker/int-1/gitlab",
+            "kind": "usage",
+            "last_used": null,
+            "refused": {},
+            "requests": 0,
+            "standing": "ended: the machine it was made for is gone"
+          },
+          {
+            "allowed": 0,
+            "bytes": 0,
+            "counted_since": "2026-11-14T09:00:00Z",
+            "grant": "machine:local/int-1/gitlab",
+            "key": "usage:machine:local/int-1/gitlab",
+            "kind": "usage",
+            "last_used": null,
+            "refused": {},
+            "requests": 0,
+            "standing": "revoked"
+          },
+          {
+            "allowed": 0,
+            "bytes": 0,
+            "counted_since": "2026-11-14T09:00:00Z",
+            "grant": "machine:zed/gitlab",
+            "key": "usage:machine:zed/gitlab",
+            "kind": "usage",
+            "last_used": null,
+            "refused": {},
+            "requests": 0,
+            "standing": "revoked"
+          },
+          {
+            "allowed": 0,
+            "bytes": 0,
+            "counted_since": "2026-11-14T09:00:00Z",
+            "grant": "nope/anything",
+            "key": "usage:nope/anything",
+            "kind": "usage",
+            "last_used": null,
+            "refused": {},
+            "requests": 0,
+            "standing": "revoked"
+          },
+          {
+            "channel": null,
+            "counted_since": "2026-11-14T09:00:00Z",
+            "key": "principal:bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "principal",
+            "listening": true,
+            "principal": "bundle:sw-kind-acme@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "refusals": [
+              {
+                "at": "2026-11-14T09:00:00Z",
+                "destination": "cloud",
+                "method": "GET",
+                "path": "/v1/x",
+                "reason": "SW_ACCESS_NOT_GRANTED"
+              },
+              {
+                "at": "2026-11-14T09:00:00Z",
+                "destination": "gitlab",
+                "method": "GET",
+                "path": "/api/v4/x",
+                "reason": "SW_ACCESS_DESTINATION_UNKNOWN"
+              }
+            ]
+          },
+          {
+            "channel": "/ch/a2",
+            "counted_since": "2026-11-14T09:00:00Z",
+            "key": "principal:machine:docker/a",
+            "kind": "principal",
+            "listening": true,
+            "principal": "machine:docker/a",
+            "refusals": [
+              {
+                "at": "2026-11-14T09:00:00Z",
+                "destination": "gitlab",
+                "method": "GET",
+                "path": "/api/v4/x",
+                "reason": "SW_ACCESS_EPOCH"
+              },
+              {
+                "at": "2026-11-14T09:00:00Z",
+                "destination": "nowhere",
+                "method": "GET",
+                "path": "/",
+                "reason": "SW_ACCESS_DESTINATION_UNKNOWN"
+              },
+              {
+                "at": "2026-11-14T09:00:00Z",
+                "destination": "proget",
+                "method": "GET",
+                "path": "/",
+                "reason": "SW_ACCESS_NOT_GRANTED"
+              },
+              {
+                "at": "2026-11-14T09:00:00Z",
+                "destination": "gitlab",
+                "method": "POST",
+                "path": "/api/v4/x",
+                "reason": "SW_ACCESS_METHOD"
+              },
+              {
+                "at": "2026-11-14T09:00:00Z",
+                "destination": "gitlab",
+                "method": "GET",
+                "path": "/admin",
+                "reason": "SW_ACCESS_PATH"
+              },
+              {
+                "at": "2026-11-14T09:00:00Z",
+                "destination": "gitlab",
+                "method": "GET",
+                "path": "/api/v4/../../admin",
+                "reason": "SW_ACCESS_PATH"
+              },
+              {
+                "at": "2026-11-14T09:00:00Z",
+                "destination": "gitlab",
+                "method": "GET",
+                "path": "/api/v4/x",
+                "reason": "SW_ACCESS_EPOCH"
+              }
+            ]
+          },
+          {
+            "channel": null,
+            "counted_since": "2026-11-14T09:00:00Z",
+            "key": "principal:machine:docker/b",
+            "kind": "principal",
+            "listening": false,
+            "principal": "machine:docker/b",
+            "refusals": [
+              {
+                "at": "2026-11-14T09:00:00Z",
+                "destination": "gitlab",
+                "method": "GET",
+                "path": "/",
+                "reason": "SW_ACCESS_EPOCH"
+              }
+            ]
+          }
+        ],
+        "source": "access"
+      },
+      "provider": "access",
+      "resource_generation": null,
+      "summary": "13 rows of brokered access read."
+    }
+  },
+  {
+    "case": "driver, grant",
+    "operation": {
+      "result": {
+        "error": null,
+        "output": {
+          "grant": {
+            "at": "2026-11-14T09:00:00Z",
+            "channel": "/ch/a2",
+            "destination": "gitlab",
+            "key": "grant:machine:docker/a/gitlab",
+            "kind": "grant",
+            "methods": [
+              "GET",
+              "POST"
+            ],
+            "operation": "{GRANT}",
+            "paths": [
+              "/group/"
+            ],
+            "principal": "machine:docker/a",
+            "state": "active"
+          },
+          "grants": [
+            {
+              "at": "2026-11-14T09:00:00Z",
+              "channel": "/ch/a2",
+              "destination": "gitlab",
+              "key": "grant:machine:docker/a/gitlab",
+              "kind": "grant",
+              "methods": [
+                "GET",
+                "POST"
+              ],
+              "operation": "{GRANT}",
+              "paths": [
+                "/group/"
+              ],
+              "principal": "machine:docker/a",
+              "state": "active"
+            }
+          ]
+        },
+        "state": "succeeded",
+        "summary": "machine:docker/a may reach gitlab with GET, POST under /group/."
+      },
+      "state": "Settled(Succeeded)"
+    }
+  },
+  {
+    "case": "driver, a grant that widens",
+    "operation": {
+      "result": {
+        "error": {
+          "code": "failed",
+          "message": "gitlab allows GET, POST, not DELETE",
+          "reason": "SW_ACCESS_WIDENED"
+        },
+        "output": {},
+        "state": "failed",
+        "summary": "gitlab allows GET, POST, not DELETE"
+      },
+      "state": "Settled(Failed(Reason(\"SW_ACCESS_WIDENED\")))"
+    }
+  },
+  {
+    "case": "driver, a grant whose secret cannot be read",
+    "operation": {
+      "result": {
+        "error": {
+          "code": "failed",
+          "message": "the secret PROGET_KEY could not be read: PROGET_KEY did not start: no such secret",
+          "reason": "SW_ACCESS_SECRET"
+        },
+        "output": {},
+        "state": "failed",
+        "summary": "the secret PROGET_KEY could not be read: PROGET_KEY did not start: no such secret"
+      },
+      "state": "Settled(Failed(Reason(\"SW_ACCESS_SECRET\")))"
+    }
+  },
+  {
+    "case": "driver, revoke",
+    "operation": {
+      "result": {
+        "error": null,
+        "output": {
+          "grant": {
+            "at": "2026-11-14T09:00:00Z",
+            "destination": "gitlab",
+            "key": "grant:machine:docker/a/gitlab",
+            "kind": "grant",
+            "methods": [],
+            "operation": "{REVOKE}",
+            "paths": [],
+            "principal": "machine:docker/a",
+            "state": "revoked"
+          },
+          "grants": [
+            {
+              "at": "2026-11-14T09:00:00Z",
+              "destination": "gitlab",
+              "key": "grant:machine:docker/a/gitlab",
+              "kind": "grant",
+              "methods": [],
+              "operation": "{REVOKE}",
+              "paths": [],
+              "principal": "machine:docker/a",
+              "state": "revoked"
+            }
+          ]
+        },
+        "state": "succeeded",
+        "summary": "machine:docker/a may no longer reach gitlab; its next request is refused."
+      },
+      "state": "Settled(Succeeded)"
+    }
+  },
+  {
+    "case": "driver, observe",
+    "operation": {
+      "result": {
+        "error": null,
+        "output": {},
+        "state": "succeeded",
+        "summary": "13 rows of brokered access read."
+      },
+      "state": null
+    }
+  },
+  {
+    "case": "grant, a secret read now",
+    "receipt": {
+      "native": {
+        "grant": "grant:machine:docker/b/gitlab",
+        "state": "active"
+      },
+      "output": {
+        "grant": {
+          "at": "1970-01-01T00:00:00Z",
+          "channel": "/ch/b2",
+          "destination": "gitlab",
+          "key": "grant:machine:docker/b/gitlab",
+          "kind": "grant",
+          "methods": [
+            "GET"
+          ],
+          "operation": "op_00000000000000000000000007",
+          "paths": [
+            "/api/v4/",
+            "/group/"
+          ],
+          "principal": "machine:docker/b",
+          "state": "active"
+        },
+        "grants": [
+          {
+            "at": "1970-01-01T00:00:00Z",
+            "channel": "/ch/b2",
+            "destination": "gitlab",
+            "key": "grant:machine:docker/b/gitlab",
+            "kind": "grant",
+            "methods": [
+              "GET"
+            ],
+            "operation": "op_00000000000000000000000007",
+            "paths": [
+              "/api/v4/",
+              "/group/"
+            ],
+            "principal": "machine:docker/b",
+            "state": "active"
+          }
+        ]
+      },
+      "provider": "access",
+      "resource_generation": null,
+      "summary": "machine:docker/b may reach gitlab with GET under /api/v4/, /group/."
+    }
+  },
+  {
+    "case": "grant, a secret already held",
+    "receipt": {
+      "native": {
+        "grant": "grant:machine:docker/b/gitlab",
+        "state": "active"
+      },
+      "output": {
+        "grant": {
+          "at": "1970-01-01T00:00:00Z",
+          "channel": "/ch/b2",
+          "destination": "gitlab",
+          "key": "grant:machine:docker/b/gitlab",
+          "kind": "grant",
+          "methods": [
+            "GET",
+            "POST"
+          ],
+          "operation": "op_00000000000000000000000007",
+          "paths": [
+            "/group/"
+          ],
+          "principal": "machine:docker/b",
+          "state": "active"
+        },
+        "grants": [
+          {
+            "at": "1970-01-01T00:00:00Z",
+            "channel": "/ch/b2",
+            "destination": "gitlab",
+            "key": "grant:machine:docker/b/gitlab",
+            "kind": "grant",
+            "methods": [
+              "GET",
+              "POST"
+            ],
+            "operation": "op_00000000000000000000000007",
+            "paths": [
+              "/group/"
+            ],
+            "principal": "machine:docker/b",
+            "state": "active"
+          }
+        ]
+      },
+      "provider": "access",
+      "resource_generation": null,
+      "summary": "machine:docker/b may reach gitlab with GET, POST under /group/."
+    }
+  },
+  {
+    "case": "decide, a secret already held",
+    "decide": {
+      "allow": {
+        "base": "https://gitlab.example.com",
+        "header": "PRIVATE-TOKEN"
+      }
+    }
+  },
+  {
+    "case": "decide, a secret that cannot be read",
+    "decide": {
+      "refuse": {
+        "message": "the secret PROGET_KEY could not be read: PROGET_KEY did not start: the secrets are sealed",
+        "reason": "SW_ACCESS_SECRET"
+      }
+    }
+  }
+]

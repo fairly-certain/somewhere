@@ -1,0 +1,17 @@
+# The kernel's own statement about saved approvals (rust-r2.md, "The kernel pieces R1 left
+# unbuilt"): an always reply to an ask saves the pattern the ask offered as
+# kernel.approval.save.v1, an Operation of its own with its own Decision. The kernel submits
+# it only for the person the ask was addressed to, in the reply's transaction, and supplies
+# one fact: the reply was always. This statement is read before the policy's own layers, so
+# a rule file can still deny a save and nothing here can be loosened by one. A save a client
+# submits itself is refused before any Decision.
+layer: default
+version: 1
+statements:
+  - id: an-always-reply-saves-its-approval
+    when:
+      action: kernel.approval.save.v1
+      facts:
+        reply: [always]
+    effect: allow
+    reason: "The person an ask was addressed to replied always, which saves the approval the ask offered and showed them."

@@ -1,0 +1,123 @@
+{
+  "schema": 1,
+  "common": {
+    "boot_and_devices": {
+      "DEVTMPFS": "y",
+      "DEVTMPFS_MOUNT": "y",
+      "VIRTIO_BLK": "y",
+      "VIRTIO_NET": "y",
+      "VIRTIO_MMIO": "y",
+      "VIRTIO_VSOCKETS": "y",
+      "HW_RANDOM_VIRTIO": "y",
+      "EXT4_FS": "y",
+      "EXT4_FS_POSIX_ACL": "y",
+      "EXT4_FS_SECURITY": "y",
+      "BLK_DEV_WRITE_MOUNTED": "n",
+      "BLK_DEV_INITRD": "y"
+    },
+    "container_isolation": {
+      "CGROUPS": "y",
+      "MEMCG": "y",
+      "CGROUP_SCHED": "y",
+      "CFS_BANDWIDTH": "y",
+      "CPUSETS": "y",
+      "CGROUP_PIDS": "y",
+      "CGROUP_BPF": "y",
+      "NAMESPACES": "y",
+      "UTS_NS": "y",
+      "IPC_NS": "y",
+      "USER_NS": "y",
+      "PID_NS": "y",
+      "NET_NS": "y",
+      "SECCOMP": "y",
+      "SECCOMP_FILTER": "y",
+      "BPF": "y",
+      "BPF_SYSCALL": "y",
+      "BPF_JIT": "y",
+      "POSIX_MQUEUE": "y",
+      "CHECKPOINT_RESTORE": "y"
+    },
+    "filesystems": {
+      "OVERLAY_FS": "y",
+      "FUSE_FS": "y",
+      "TMPFS": "y",
+      "TMPFS_POSIX_ACL": "y",
+      "TMPFS_XATTR": "y",
+      "INOTIFY_USER": "y",
+      "FANOTIFY": "y",
+      "PROC_FS": "y",
+      "SYSFS": "y",
+      "UNIX98_PTYS": "y"
+    },
+    "container_networking": {
+      "INET": "y",
+      "IPV6": "y",
+      "UNIX": "y",
+      "PACKET": "y",
+      "VETH": "y",
+      "BRIDGE": "y",
+      "BRIDGE_NETFILTER": "y",
+      "NETFILTER": "y",
+      "NF_CONNTRACK": "y",
+      "NF_NAT": "y",
+      "NF_TABLES": "y",
+      "NFT_CT": "y",
+      "NFT_NAT": "y",
+      "NFT_COMPAT": "y",
+      "NETFILTER_XTABLES": "y",
+      "NETFILTER_XT_MATCH_ADDRTYPE": "y",
+      "NETFILTER_XT_MATCH_CONNTRACK": "y",
+      "NETFILTER_XT_TARGET_MASQUERADE": "y",
+      "IP_NF_IPTABLES": "y",
+      "IP_NF_FILTER": "y",
+      "IP_NF_NAT": "y",
+      "IP6_NF_IPTABLES": "y",
+      "IP6_NF_FILTER": "y",
+      "IP6_NF_NAT": "y",
+      "NETFILTER_XT_MATCH_COMMENT": "y",
+      "NETFILTER_XT_MATCH_MULTIPORT": "y",
+      "NETFILTER_XT_MATCH_MARK": "y",
+      "NETFILTER_XT_TARGET_MARK": "y"
+    },
+    "ubuntu_security": {
+      "SECURITY": "y",
+      "SECURITYFS": "y",
+      "SECURITY_NETWORK": "y",
+      "SECURITY_PATH": "y",
+      "SECURITY_APPARMOR": "y",
+      "SECURITY_YAMA": "y",
+      "SECURITY_SELINUX": "n",
+      "DEFAULT_SECURITY_APPARMOR": "y",
+      "LSM": "\"landlock,lockdown,yama,integrity,apparmor,bpf\""
+    },
+    "build_policy": {
+      "MODULES": "n",
+      "BPF_PRELOAD": "n",
+      "DEBUG_INFO_NONE": "y",
+      "DEBUG_INFO_BTF": "n",
+      "LOCALVERSION_AUTO": "n",
+      "LOCALVERSION": "\"-forge\"",
+      "SYSTEM_TRUSTED_KEYS": "\"\"",
+      "BUILD_SALT": "\"forge\""
+    }
+  },
+  "architectures": {
+    "amd64": {
+      "ACPI": "y",
+      "PCI": "y",
+      "KVM_GUEST": "y",
+      "VIRTIO_PCI": "y",
+      "SERIAL_8250_CONSOLE": "y"
+    },
+    "arm64": {
+      "ARM64_4K_PAGES": "y",
+      "ARM64_VA_BITS_48": "y",
+      "ARM64_VA_BITS": "48",
+      "VIRTIO_PCI": "y",
+      "PCI": "y",
+      "PCI_HOST_GENERIC": "y",
+      "RTC_DRV_PL031": "y",
+      "SERIAL_AMBA_PL011_CONSOLE": "y"
+    }
+  }
+}

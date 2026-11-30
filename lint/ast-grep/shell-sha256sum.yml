@@ -1,0 +1,37 @@
+# GNU-only shell, for scripts that may run on a Mac (development-loop-plan.md, phase 2).
+# sha256sum is GNU coreutils; every Mac has shasum -a 256.
+id: shell-sha256sum
+language: bash
+severity: error
+message: "sha256sum unguarded: it is GNU coreutils, and a Mac may have only shasum -a 256"
+note: "Guard it: if command -v sha256sum >/dev/null 2>&1; then sha256sum ...; else shasum -a 256 ...; fi, or (sha256sum ... || shasum -a 256 ...)."
+rule:
+  kind: command
+  has:
+    kind: command_name
+    regex: ^sha256sum$
+  not:
+    any:
+      # if command -v sha256sum ...; then sha256sum ...; else shasum -a 256 ...; fi
+      - inside:
+          kind: if_statement
+          stopBy: end
+          has:
+            field: condition
+            regex: command -v sha256sum
+      # (sha256sum ... || shasum -a 256 ...)
+      - inside:
+          kind: list
+          stopBy: end
+          has:
+            kind: command_name
+            regex: ^shasum$
+            stopBy: end
+# Scripts that run only on Linux.
+ignores:
+  # The guest provisioning bundle runs inside the Linux ticket VM.
+  - clients/cli/pkg/assets/provision/guest/**
+  # The VPN boat runs on the Linux gateway guest.
+  - runtime/internal/workvpn/boat-guest.sh
+  # The Linux runtime installer runs on the Linux host only.
+  - clients/cli/pkg/assets/host/install-runtime-linux.sh

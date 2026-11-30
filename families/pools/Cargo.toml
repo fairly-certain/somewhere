@@ -1,0 +1,35 @@
+[package]
+name = "sw-family-pools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The pools family (track D's D3): pools of warm machines from configuration, pool.fill.v1, the borrow and return of a member by a delegated agent run, the reset on return and the pool View folded from the Operations."
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The planted bug the pool tests must catch: a reset that skips the revoke of the member's
+# grants, so the next run reaches the last run's destinations. Never enabled in forged's
+# dependency graph.
+planted = []
+
+[dependencies]
+sw-compose = { path = "../../core/compose" }
+sw-kernel-types = { path = "../../core/kernel-types" }
+sw-names = { path = "../../core/names" }
+sw-verb = { path = "../../core/verb" }
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# Core's rest read for the class laws (Daemon::restless), a test seam of the kernel's.
+sw-core = { path = "../../core/driver", features = ["faults"] }
+sw-compute = { path = "../../core/compute" }
+sw-kernel = { path = "../../core/kernel" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "macros", "time"] }
+
+[lints]
+workspace = true

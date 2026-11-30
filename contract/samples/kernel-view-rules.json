@@ -1,0 +1,108 @@
+{
+  "arguments": {
+    "operations": [
+      "op_01M6GZ0NM81S1D9JQ8GS4GHR61"
+    ]
+  },
+  "budget": {
+    "bytes": 16384,
+    "rows": 100
+  },
+  "contract_version": 9,
+  "contradictions": [],
+  "coverage": [
+    {
+      "complete": true,
+      "freshness": "current",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "received_at": "2026-11-03T15:04:05Z",
+      "source": "gateway/remote",
+      "status": "checked"
+    }
+  ],
+  "cursor": "dmn_00000000000000000000000001:1:33",
+  "fold": "sha256:960489fa4ecbea33286b65ce863a905024b71bae022ffc9ac696dbf20d106156",
+  "omissions": {
+    "rows": 0
+  },
+  "rows": [
+    {
+      "changes": 0,
+      "current": {
+        "kind": "rule",
+        "name": "acme.example"
+      },
+      "freshness": "current",
+      "key": "rule:acme.example",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "previous": null,
+      "received_at": "2026-11-03T15:04:05Z",
+      "runs": 1,
+      "source": "gateway/remote"
+    },
+    {
+      "changes": 0,
+      "current": {
+        "kind": "rule",
+        "name": "corp.example.com"
+      },
+      "freshness": "current",
+      "key": "rule:corp.example.com",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "previous": null,
+      "received_at": "2026-11-03T15:04:05Z",
+      "runs": 1,
+      "source": "gateway/remote"
+    },
+    {
+      "changes": 0,
+      "current": {
+        "kind": "exception",
+        "name": "secure-access-office.tools.acme.example"
+      },
+      "freshness": "current",
+      "key": "exception:secure-access-office.tools.acme.example",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "previous": null,
+      "received_at": "2026-11-03T15:04:05Z",
+      "runs": 1,
+      "source": "gateway/remote"
+    },
+    {
+      "changes": 0,
+      "current": {
+        "kind": "route",
+        "name": "10.101.134.75/32"
+      },
+      "freshness": "current",
+      "key": "route:10.101.134.75/32",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "previous": null,
+      "received_at": "2026-11-03T15:04:05Z",
+      "runs": 1,
+      "source": "gateway/remote"
+    },
+    {
+      "changes": 0,
+      "current": {
+        "direct_dns_server": "1.1.1.1",
+        "dns_address": "100.64.0.1",
+        "kind": "gateway",
+        "name": "remote",
+        "synthetic_prefix": "198.18.0.0/16"
+      },
+      "freshness": "current",
+      "key": "gateway:remote",
+      "observed_at": "2026-11-03T15:04:05Z",
+      "previous": null,
+      "received_at": "2026-11-03T15:04:05Z",
+      "runs": 1,
+      "source": "gateway/remote"
+    }
+  ],
+  "scope": {
+    "principal": "example@mac"
+  },
+  "view": "rules"
+}
+
