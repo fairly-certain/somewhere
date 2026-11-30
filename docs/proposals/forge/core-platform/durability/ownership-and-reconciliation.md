@@ -1,20 +1,8 @@
-# Ownership and reconciliation: implementation design
+# Ownership and reconciliation design record
 
-Status: proposed, 6 November 2026, and amended on 7 November 2026 by the
-architecture review of that week (in Git at `44b432f37`): the
-recovery budget bounds pending, owners re-pin each epoch, and an absence needs proof. This
-document says how to build M6's ownership and reconciliation packages. The
-durability design owns the concepts and the README the three invariants.
-Where this document departs from the design, it says so and why.
+This record explains the decisions behind M6's ownership, typed reconciliation, and provider recovery classes. The implementation and qualification notes below record what shipped in each slice. The [kernel reference](../kernel.md) describes the current state machine and the [findings register](../findings.md) tracks remaining gaps.
 
-Both packages change kernel semantics, so they are designed together, as the
-delivery plan asks. Nothing here adds a kernel noun or a mechanism.
-It extends the Lease, the Operation record, the receipt entry and the reconcile hook. The
-daemon is Rust after track R, so the packages are
-built in the Rust kernel; the Go files named below are the behaviour it replaces, and the type
-sketches are Rust.
-
-## What the code does today
+## Before M6
 
 | Fact | Where | Consequence |
 | --- | --- | --- |
@@ -301,30 +289,6 @@ upgrade would raise do not arise.
   unknown child, retry after pending instead of waiting, retry after an unproven absent, count a
   restart on a pending observation, and create two owners for one resource. Each must fail the
   sweep.
-
-## Commit order
-
-Each step passes the full test suite and the crash sweep before the next. All of it is built
-in the Rust kernel after track R.
-
-1. **O1: typed disposition.** The signature, the receipt fields with the proof rule on `absent`,
-   the recovery table with the recovery budget as the pending bound, every existing hook mapped,
-   the fake provider's truth ledger, and `no_second_effect_without_absence` over it. No ownership
-   change yet.
-2. **O2: attempt identity.** The transition request's attempt and the Firecracker request ID
-   derived from it. The runtime's API does not change. Before it, one question to the runtime's
-   owner: whether `absent` by request ID stays definitive across a runtime upgrade that changes
-   its journal retention.
-3. **O3: provider classes.** The factory fields, the registration rule, the broken-class fault at
-   the budget's end and both classes on the fake provider. Firecracker and Apple are declared
-   evidence only.
-4. **O4: owners.** The owner Operation with its frozen schema and epoch re-pin, sub-Leases,
-   `owned` and `releases`, the resolve Intent, placement reading owner Leases, the two ownership
-   invariants, S16 and the S14 variant.
-5. **O5: the machine capabilities move under owners.** Start, stop, delete and the lifecycle
-   declare owned Leases, with the planted-bug proofs. The contract and samples change here.
-6. **O6: the Firecracker live gate**, on the Linux host when its owner allows: kill each link of the
-   chain, then declare the kind authoritative.
 
 ## Built: O1
 
@@ -980,23 +944,4 @@ Decisions 17 to 19 are the upgrade package's, in upgrade.
 
 ## What's next
 
-1. Done 8 November 2026: track R; O1, the disposition with its proof in the journal; O2,
-   the attempt's request ID with decision 8 open; O3, the provider classes with F40
-   decided (decision 9); and, on 9 November 2026, O4, owners with S16 swept, and O5, the
-   machines family under owners with the contract carrying them.
-2. Install once, on both hosts, now that O5 has landed. The entries Generation moved with
-   O1, O3 and O4, so the installed store goes aside at the first start and the daemon starts
-   a new identity, as R3's did: each host enrols again with its peers. Every running machine
-   is unaccounted work in the new store, and a start, stop, delete or lifecycle stage on one is
-   refused until the person adopts it with `machine.adopt.v1` (decision 3), which creates its
-   owner; a machine at rest is not unaccounted, and its first owned write creates its owner.
-   The idle sweep's stop on an unaccounted machine is refused the same way until then.
-3. Ask the runtime's owner decision 8's question, and change `RequestRetention` by the answer.
-4. Done in part 10 November 2026: O6's daemon-side kills on a disposable machine, all 22
-   passing ([built](#built-o6-the-firecracker-live-gate)). The runtime daemon and VM unit
-   kills wait for the owner, and the class change waits for them and for F35.
-5. Done 10 November 2026: the gap O1 left, a process lost during a lookup counting no
-   restart (F41). See [Built: F41](#built-f41-a-lost-lookup-counts-a-restart).
-6. Done 9 November 2026: the gaps O4 left, placement reading owner Leases and the resolve
-   Intent's observe-again and retry, closed with the [ownership ledger](ownership-ledger.md)
-   (F43, decisions 33 to 39).
+Confirm the runtime's authoritative request-retention contract across upgrades before changing `RequestRetention`. The open findings in [the register](../findings.md) cover request retention and native gate evidence (F35), runtime read identity (F58), and ownership fencing (F160). The [O6 record](#built-o6-the-firecracker-live-gate) identifies the conditions that were exercised.

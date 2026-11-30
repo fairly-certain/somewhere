@@ -1,17 +1,6 @@
 # Kernel design fixtures
 
-Status: design fixtures, 2 November 2026. These are the M0 input, not generated samples. At
-M0 the kernel's OpenAPI fragment was merged into
-[`contract/openapi.yaml`](../../../../../contract/openapi.yaml), which is now the only copy,
-and `make -C cli contract` generated the Go types. The Go fixture test in `cli/internal/contract/contracttest` now
-validates every JSON fixture strictly against the contract and decodes it into those
-types. Swift (`clients/macos`, through swift-openapi-generator) decodes the same files with the same
-instance mapping (Kotlin did too until its module was removed on 15 November 2026), so M0's "every fixture decodes" gate was met on these files. The cutover to
-generated samples waits for slice 1: the transport adapter that maps kernel records onto the
-wire types is the Go mapping that writes real samples into `contract/samples`, and creating it
-before a daemon serves them would be a package without a consumer. When those samples decode
-in all three languages, the JSON files here are deleted, the YAML files move to the kernel's
-test data, and this README stays as the record of the decisions below.
+These checked-in design fixtures record the kernel's wire vocabulary and scenarios. [`contract/openapi.yaml`](../../../../../contract/openapi.yaml) defines the schema. The [contract checks](../../../../../contract/README.md) exercise fixtures and generated samples. The [scenario suite](../../../../../testing/scenario/tests/scenarios.rs) reads the YAML cases from this directory.
 
 An object key that starts with an underscore, such as `_note`, `_route` or `_trace`, is a
 note for the reader, not wire data. The fixture test strips those keys before it validates
@@ -739,7 +728,7 @@ decisions below, which the prose had left open.
 
 The scenario runner in `cli/internal/kernel/scenario` loads every `scenario-*.yaml` file
 strictly: a key it does not know fails the load, so this list is complete. S1 and S2 set
-the first vocabulary. The members below were added for the later files (finding F15). Each
+the first vocabulary. The members below were added for the later scenario files. Each
 group lives in its own file beside the runner, named in its heading, and the fake
 provider's capabilities they list live in `cli/internal/kernel/fake`. A file that uses none
 of a group runs as before.

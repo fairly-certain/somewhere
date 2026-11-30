@@ -340,9 +340,9 @@ wrong. The design is changed then, not the feature.
 - It creates no worktree, branch or checkout, and knows no Git. The Git observer is a plugin.
 - It changes no ticket's state. A transition is not a verb until a workflow needs it, as the
   [ticket source](facts-and-offers.md) already says.
-- It does not share runtime slots between checkouts. Two checkouts of one service cannot serve on
-  one port or one database. That is [F191](findings.md): Leases on slot subjects, with `serves`
-  claims, when a workflow needs it.
+- Typed service operations use fenced Leases for runtime slots and record the serving checkout in
+  `serves` claims. The [replacement test](../../../../daemon/swd/tests/w1_multi_context_sigkill_and_gwr_gate.rs)
+  covers an interrupted replacement and refusal of a stale checkout's stop.
 
 ## The kernel's nouns, and none added
 

@@ -4,7 +4,7 @@ Start with the subsystem you need to understand. For commands and host procedure
 
 | Area | Reference |
 | --- | --- |
-| Daemon state and operations | [Kernel](../proposals/forge/core-platform/kernel.md), [workspace boundaries](../../boundary.toml), [Rust workspace](../../Cargo.toml) |
+| Daemon state and operations | [Kernel](../proposals/forge/core-platform/kernel.md), [Rust workspace and boundaries](../proposals/forge/core-platform/rust-workspace.md) |
 | Capabilities, placement and extensions | [Capability extensions](../proposals/forge/core-platform/capabilities.md), [facts and offers](../proposals/forge/core-platform/facts-and-offers.md), [Views, tickets and the workbench](../proposals/forge/core-platform/edges.md) |
 | Machine state and recovery | [Checkpoints, grants and pools](../proposals/forge/core-platform/checkpoints-grants-pools.md), [Linux runtime](../runtime/README.md), [runtime manager](../../runtime/internal/machined/README.md), [guest daemon](../../guest/sw-guestd/README.md) |
 | CLI, clients and wire interfaces | [CLI](../../clients/cli/README.md), [client core](../../clients/core/README.md), [contract](../../contract/README.md), [Desktop](https://github.com/fairly-certain/somewhere-desktop) |

@@ -1,7 +1,6 @@
 # Scenarios and acceptance
 
-Status: design walkthrough, revised 2 November 2026. These failure injections await runtime
-qualification. Record real results with revisions, environment and receipts when implemented.
+These walkthroughs describe the fault and expected result for each scenario. See the [scenario fixtures](fixtures/README.md) and [runner tests](../../../../testing/scenario/tests/scenarios.rs) for executable coverage. The [live gates](../../../contributing/gates.md#live-gates) describe separate provider and runtime qualification.
 
 Each scenario tests a rule of the [kernel](kernel.md) by injecting a fault into a real
 instance from the core, [capability](capabilities.md) or
@@ -209,7 +208,7 @@ one ends `failed` with the consequence recorded and its children and Leases rele
 other finishes on its pinned tuple. Nothing migrates and nothing runs an old checkpoint
 through the new handler. The install with owners lists none of them: each owner re-pins at
 every epoch with one entry per epoch and still holds its resource after the third. Gate:
-delivery slice 2 for the first part, O4 of the [ownership design](durability/ownership-and-reconciliation.md#commit-order)
+delivery slice 2 for the first part, O4 of the [ownership design](durability/ownership-and-reconciliation.md#built-o4)
 for the owners.
 
 ## S15: Undo after a rewind
@@ -245,7 +244,7 @@ The empty listing is read as unknown, not absent, because it carries no revision
 the request cannot commit, and the fake provider's truth ledger shows one effect. The unknown
 delete leaves the owner's Lease held until `kernel.resource.resolve.v1` records the evidence.
 Each planted ownership bug fails the sweep or the file. Gate: O4 and O5 of the
-[ownership design](durability/ownership-and-reconciliation.md#commit-order), then O6 live on
+[ownership design](durability/ownership-and-reconciliation.md#built-o4), then O6 live on
 the Linux host. Runs and is swept since O4 ([as built](durability/ownership-and-reconciliation.md#built-o4)),
 which moved the unknown delete to the evidence-only provider: an authoritative provider's
 unknown faults instead.
