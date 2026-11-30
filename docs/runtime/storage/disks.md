@@ -9,7 +9,7 @@ This implementation does not convert existing Incus machines.
 
 Use a management service that advertises `root-disks`. Prepare
 [owned storage](storage.md) and import the checked artifacts first.
-Create a [bootstrap definition](../../../runtime/internal/machined/README.md) with explicit
+Create a [bootstrap definition](../../../runtime/internal/machined/README.md#define-a-bootstrap-machine) with explicit
 CPU, RAM and disk limits. Then prepare its root by machine ID:
 
 ```sh

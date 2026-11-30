@@ -117,7 +117,7 @@ the saved unit, which runs the old pinned binary, over the store as it is. The
 second is a last resort: with the runtime stopped, it restores the store copy,
 which loses every record written since the copy.
 
-[Machine definitions](../../runtime/internal/machined/README.md) pin retained artifacts
+[Machine definitions](../../runtime/internal/machined/README.md#define-a-bootstrap-machine) pin retained artifacts
 and preserve explicit resource limits. A definition reserves identity only.
 It does not allocate storage or start a VM.
 

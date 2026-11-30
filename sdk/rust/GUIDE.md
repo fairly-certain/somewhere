@@ -1,23 +1,23 @@
-# Writing a provider kind with forge-sdk
+# Writing a provider kind with sw-sdk
 
-A provider kind teaches Forge to make and run machines somewhere new: a cloud, a local
-tool or a remote API. You write it in a Cargo package of your own, outside every Forge
-checkout. The package has one Forge dependency, `forge-sdk`, and one implementation of one
+A provider kind teaches Somewhere to make and run machines somewhere new: a cloud, a local
+tool or a remote API. You write it in a Cargo package of your own, outside the Somewhere
+checkout. The package has one Somewhere dependency, `sw-sdk`, and one implementation of one
 trait, [`Kind`]. The SDK turns that implementation into the five traits the daemon calls,
 into the process protocol the daemon speaks to a kind's executable, and into the bundle's
 manifest. Nothing else describes the kind, so the code and the manifest cannot drift.
 
 ## The two tiers
 
-A kind that Forge ships, such as Firecracker, is compiled into `forged`. Every other kind runs
-as a bundle: its own executable, which `forged` starts as a supervised process in a box. A
+A kind that Somewhere ships, such as Firecracker, is compiled into `swd`. Every other kind runs
+as a bundle: its own executable, which `swd` starts as a supervised process in a box. A
 kind you write is a bundle. A bundle you build and install yourself is operator-trusted: it
 runs as your user, with a view of the filesystem that hides the daemon's state and socket.
 
 A bundle someone else wrote installs prebuilt and signed, untrusted. Its publisher signs it with
-`forge provider sign <directory> --key <key>`; the operator trusts the key with
-`forge provider signer add <principal> <key.pub>` and installs it with
-`forge provider install --untrusted <directory>`. It runs in the second tier: its private
+`sw provider sign <directory> --key <key>`; the operator trusts the key with
+`sw provider signer add <principal> <key.pub>` and installs it with
+`sw provider install --untrusted <directory>`. It runs in the second tier: its private
 directory and `/usr` read-only and nothing else, every namespace unshared, and the memory, CPU
 and processes in [`Describe::resources`] within the operator's ceilings. It may name HTTPS
 destinations only, no Unix socket. Its words reach an agent bounded and labelled as yours, and
@@ -32,37 +32,37 @@ token, and nothing in your code reads one.
 ## The steps
 
 ```text
-forge provider new ~/kinds/acme --kind acme
+sw provider new ~/kinds/acme --kind acme
 cd ~/kinds/acme && $EDITOR src/main.rs conform.yaml
-forge provider conform ~/kinds/acme
-forge provider install ~/kinds/acme --instance acme
+sw provider conform ~/kinds/acme
+sw provider install ~/kinds/acme --instance acme
 ```
 
-`forge provider new` writes `Cargo.toml`, `Cargo.lock`, `src/main.rs` (a kind that lists
+`sw provider new` writes `Cargo.toml`, `Cargo.lock`, `src/main.rs` (a kind that lists
 nothing, with each method's duty in a comment), `conform.yaml` and this guide. Its
-`Cargo.toml` names `forge-sdk` as a Cargo git dependency on a Forge checkout, pinned to one
+`Cargo.toml` names `sw-sdk` as a Cargo git dependency on a Somewhere checkout, pinned to one
 commit. The executable's name is the bundle's name, and the first author is its publisher.
-Use only what `forge-sdk` re-exports: `forge_sdk::serde`, `forge_sdk::serde_json`,
-`forge_sdk::schemars` and `forge_sdk::jiff`. Derive your configuration's traits through them:
+Use only what `sw-sdk` re-exports: `sw_sdk::serde`, `sw_sdk::serde_json`,
+`sw_sdk::schemars` and `sw_sdk::jiff`. Derive your configuration's traits through them:
 
 ```rust,ignore
-#[derive(Debug, forge_sdk::serde::Deserialize, forge_sdk::schemars::JsonSchema)]
-#[serde(crate = "forge_sdk::serde", deny_unknown_fields)]
-#[schemars(crate = "forge_sdk::schemars")]
+#[derive(Debug, sw_sdk::serde::Deserialize, sw_sdk::schemars::JsonSchema)]
+#[serde(crate = "sw_sdk::serde", deny_unknown_fields)]
+#[schemars(crate = "sw_sdk::schemars")]
 pub struct Config {}
 ```
 
 `src/main.rs` ends with one line:
 
 ```rust,ignore
-forge_sdk::main!(Acme);
+sw_sdk::main!(Acme);
 ```
 
 With no argument the executable serves the protocol on its standard input and output. With
 `manifest <directory>` it writes `manifest.json` and `schemas.json` there.
 
-`forge provider conform` builds the kind with `cargo build --release --locked`, writes its
-manifest, starts its executable in the box `forged` uses, and runs every conformance line
+`sw provider conform` builds the kind with `cargo build --release --locked`, writes its
+manifest, starts its executable in the box `swd` uses, and runs every conformance line
 through it. It exits 0 when no part failed or was skipped.
 
 ## The trait
@@ -166,7 +166,7 @@ The receipts are K1's: `Made` and `Gone` are `AllocationReceipt`, `Moved` is
 
 - `Destination::https(name, base, account, credential)`: an HTTPS service at `base`, such as
   `https://api.acme.com`. `account` names where the person keeps its secret: an environment
-  variable's name in capitals, or `<account>/<field>` in Forge's accounts store. `credential`
+  variable's name in capitals, or `<account>/<field>` in Somewhere's accounts store. `credential`
   says how the broker adds it: `Credential::Bearer`, `Credential::Header(name)` or
   `Credential::Basic { user }`.
 - `Destination::unix(name, pointer, default)`: a Unix socket at the configuration's string
@@ -218,5 +218,5 @@ not declare what it needs. The run passes when no part failed or was skipped.
 
 ## Testing
 
-`forge_sdk::factory::<Acme>()` is the kind's factory, which runs in your own tests with no
+`sw_sdk::factory::<Acme>()` is the kind's factory, which runs in your own tests with no
 process.

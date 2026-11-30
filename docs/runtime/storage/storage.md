@@ -9,7 +9,7 @@ See [application base clones](../bases/application-publication.md#published-tick
 
 Use an installed management service that advertises `owned-storage` in
 `sw-machined host runtime status`. CLI updates do not update that pinned service.
-Review the [management installer](../../../runtime/internal/machined/README.md) before an
+Review the [management installer](../prerequisites.md#inspect-the-candidate-before-installing-it) before an
 upgrade. Activate `sw-admin` through a fresh login session when necessary.
 The service requires the host mount namespace and native OpenZFS tools.
 

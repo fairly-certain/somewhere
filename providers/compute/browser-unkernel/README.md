@@ -2,7 +2,7 @@
 
 Experimental Somewhere compute provider that turns browser tabs running [`unkernel`](https://github.com/pithings/unkernel) (Linux 7.x compiled to WebAssembly + Alpine 3.24 `aarch64` userland + 9p `/workspace`) into live Somewhere machines.
 
-See Computable spaces and browser-tab Linux for architecture, physical limits, and measured Spike 1 results.
+The local bridge and provider sources below describe the prototype. Browser tabs can suspend and disconnect, so this is for disposable workspaces.
 
 ## Quick start
 

@@ -6,8 +6,8 @@ it. An adapter never grades and never writes a scorecard row.
 
 | Adapter | Agent | Surface | Reaches the code through |
 | --- | --- | --- | --- |
-| `claude-mcp.sh` | Claude Code (`claude -p`), `claude-opus-5-5` by default | `mcp` | `forge mcp serve`, with only the `mcp__forge__workspace_*` tools allowed |
-| `antigravity-cli.sh` | Antigravity, `gemini-4-neon` by default | `cli` | `forge fs <verb> <machine> --root <dir>` |
+| `claude-mcp.sh` | Claude Code (`claude -p`), `claude-opus-5-5` by default | `mcp` | `sw mcp serve`, with only the `mcp__sw__workspace_*` tools allowed |
+| `antigravity-cli.sh` | Antigravity, `gemini-4-neon` by default | `cli` | `sw fs <verb> <machine> --root <dir>` |
 | `host-baseline.sh` | Claude Code on a local copy | `host` | native Read, Edit, Grep and Bash: the Direct Host ceiling |
 
 ## Contract
