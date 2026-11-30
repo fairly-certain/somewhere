@@ -346,7 +346,7 @@ func detectZeroPrivRuntime(hooks initPlatformHooks, home, pref string) detectedR
 		return detectedRuntime{
 			Kind:      "apple",
 			Available: false,
-			Detail:    "install Apple containerization or Docker Desktop/Colima/OrbStack (zero root)",
+			Detail:    "install Apple containerization or Docker Desktop/Colima/OrbStack/Rancher Desktop in Moby mode (zero root)",
 		}
 	}
 
@@ -367,7 +367,7 @@ func detectZeroPrivRuntime(hooks initPlatformHooks, home, pref string) detectedR
 	return detectedRuntime{
 		Kind:      "docker",
 		Available: false,
-		Detail:    "Docker socket not found; start rootless Docker or Docker Engine (for Firecracker, opt in via `admin host setup --backend firecracker`)",
+		Detail:    "Docker socket not found; start rootless Docker, Docker Engine, or Rancher Desktop in Moby mode (for Firecracker, opt in via `admin host setup --backend firecracker`)",
 	}
 }
 
@@ -454,6 +454,9 @@ func dockerFallbackSocketsForLinux(hooks initPlatformHooks, home string) []strin
 		out = append(out, filepath.Join(home, ".docker", "run", "docker.sock"))
 	}
 	out = append(out, "/var/run/docker.sock")
+	if home != "" {
+		out = append(out, filepath.Join(home, ".rd", "docker.sock"))
+	}
 	return out
 }
 
@@ -467,6 +470,9 @@ func dockerFallbackSocketsForDarwin(home string) []string {
 		)
 	}
 	out = append(out, "/var/run/docker.sock")
+	if home != "" {
+		out = append(out, filepath.Join(home, ".rd", "docker.sock"))
+	}
 	return out
 }
 

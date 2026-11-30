@@ -287,6 +287,34 @@ func TestInitZeroPrivilegeStackDetection(t *testing.T) {
 		}
 	})
 
+	t.Run("detects a Rancher Desktop Moby socket when the usual Docker sockets are absent", func(t *testing.T) {
+		socketHome, err := os.MkdirTemp("/tmp", "sw-init-rd-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(socketHome) })
+		rancherSocket := filepath.Join(socketHome, ".rd", "docker.sock")
+		createTestUnixSocket(t, rancherSocket)
+		for _, platform := range []string{"darwin", "linux"} {
+			t.Run(platform, func(t *testing.T) {
+				hooks := initPlatformHooks{
+					goos:      func() string { return platform },
+					lookupEnv: func(string) (string, bool) { return "", false },
+					lstatPath: func(path string) (os.FileInfo, error) {
+						if path == "/var/run/docker.sock" {
+							return nil, os.ErrNotExist
+						}
+						return os.Lstat(path)
+					},
+				}
+				runtime := detectZeroPrivRuntime(hooks, socketHome, "docker")
+				if !runtime.Available || runtime.Kind != "docker" || runtime.Socket != rancherSocket {
+					t.Fatalf("expected the Rancher Desktop Moby socket, got %+v", runtime)
+				}
+			})
+		}
+	})
+
 	t.Run("CLI init command writes JSON output", func(t *testing.T) {
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/app\n"), 0o600); err != nil {

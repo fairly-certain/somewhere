@@ -35,6 +35,12 @@ systemctl --user restart swd.service
 sw provider list --refresh
 ```
 
+### Rancher Desktop in Moby mode
+
+Select Moby (`dockerd`) as the container engine in Rancher Desktop. Without administrative access, Rancher Desktop listens at `$HOME/.rd/docker.sock`. `sw init --runtime docker` checks that socket after the other Docker sockets. To select Rancher Desktop when another engine is available, set `socket` in the Docker instance configuration above to the absolute path of `.rd/docker.sock` in your home directory. The daemon uses the configured socket for the instance. [Rancher Desktop socket setup](https://docs.rancherdesktop.io/how-to-guides/using-testcontainers/)
+
+Before creating a workspace, run `docker --context rancher-desktop version` and confirm the server API is at least `1.44`. Then check the instance with `sw provider list --refresh`. Verify published ports on the Rancher Desktop host separately, since routing depends on its VM networking.
+
 ## Host setup
 
 Install the CLI with the [normal installer](../../README.md), then inspect the host:
