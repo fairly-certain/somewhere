@@ -1,0 +1,8 @@
+{
+  "name": "sw-kind-boxlite",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {"sw-kind-boxlite": "src/index.ts"},
+  "dependencies": {"@somewhere/provider-sdk": "file:../../../sdk/ts/provider-sdk"}
+}

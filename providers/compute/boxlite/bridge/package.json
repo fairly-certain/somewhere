@@ -1,0 +1,6 @@
+{
+  "name": "sw-boxlite-bridge",
+  "private": true,
+  "type": "module",
+  "dependencies": {"@boxlite-ai/boxlite": "0.15.0"}
+}

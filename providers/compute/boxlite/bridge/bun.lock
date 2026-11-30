@@ -1,0 +1,21 @@
+{
+  "lockfileVersion": 1,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "sw-boxlite-bridge",
+      "dependencies": {
+        "@boxlite-ai/boxlite": "0.15.0",
+      },
+    },
+  },
+  "packages": {
+    "@boxlite-ai/boxlite": ["@boxlite-ai/boxlite@0.15.0", "", { "optionalDependencies": { "@boxlite-ai/boxlite-darwin-arm64": "0.15.0", "@boxlite-ai/boxlite-linux-arm64-gnu": "0.15.0", "@boxlite-ai/boxlite-linux-x64-gnu": "0.15.0" }, "peerDependencies": { "playwright-core": ">=1.58.0" }, "optionalPeers": ["playwright-core"] }, "sha512-zzkS01sOEh4iEiEj9B98nNQMsIBrLxhHOdXiv4n2qS2cgA5gamyF0/uBilSMGC8PUqsIkxWf/hOoQOz5c4ppmQ=="],
+
+    "@boxlite-ai/boxlite-darwin-arm64": ["@boxlite-ai/boxlite-darwin-arm64@0.15.0", "", { "os": "darwin", "cpu": "arm64" }, "sha512-EKpTK1K6VU6a1pAYsoHpeLoAIjC9BfiK6iDjCBvjnunkaOLUuVlMwWxE9vsDoJUtszWndEUrWiTYb2fBAGPb0g=="],
+
+    "@boxlite-ai/boxlite-linux-arm64-gnu": ["@boxlite-ai/boxlite-linux-arm64-gnu@0.15.0", "", { "os": "linux", "cpu": "arm64" }, "sha512-2e3p3z3ugjVR53+7wiaD4EYHvzG70f6sQM7tcG39yaJPhaWqu2CZgP0svpoCH6xhQHgo48Lm3pdJ+jcgiQACHA=="],
+
+    "@boxlite-ai/boxlite-linux-x64-gnu": ["@boxlite-ai/boxlite-linux-x64-gnu@0.15.0", "", { "os": "linux", "cpu": "x64" }, "sha512-evy8iRSV1aUK1N3p5v5RgKiVptAO2LceAexVruNelUwQQl0b6AOnzFTrbxbEUrxnDJuy3wf5PE9W7FWIu6x4lg=="],
+  }
+}
