@@ -22,9 +22,10 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
 use super::host::{
-    ParsedHost, parse_direct_host, parse_mux_host, rewrite_location_from_localhost,
-    rewrite_request_for_localhost, strip_broad_cookie_domains,
+    ParsedHost, is_bare_localhost, parse_direct_host, parse_mux_host,
+    rewrite_location_from_localhost, rewrite_request_for_localhost, strip_broad_cookie_domains,
 };
+use super::ingress_runtime::PinResolution;
 use super::proxy::{Change, Refusal, WebProxy};
 use super::routes::HostRewrite;
 
@@ -277,17 +278,47 @@ async fn handle(
         .unwrap_or_default();
     let (parsed, resolved) = match mode {
         ListenerMode::Direct(port) => {
-            let Some(parsed) = parse_direct_host(&host) else {
+            if let Some(parsed) = parse_direct_host(&host) {
+                let resolved = proxy
+                    .resolve_route(&parsed.machine, port)
+                    .await
+                    .map(|(target, rewrite)| (target, port, rewrite));
+                (parsed, resolved)
+            } else if is_bare_localhost(&host) {
+                match proxy.resolve_pinned(port).await {
+                    Ok((machine, target, rewrite)) => (
+                        ParsedHost {
+                            machine,
+                            realm: None,
+                            hostname: "localhost".into(),
+                            legacy: false,
+                        },
+                        Ok((target, port, rewrite)),
+                    ),
+                    Err(PinResolution::Unpinned) => {
+                        return answer(
+                            StatusCode::MISDIRECTED_REQUEST,
+                            format!(
+                                "localhost:{port} is not pinned; use http://<machine>.sw.localhost:{port}/ or run sw ingress pin <machine> --port {port}"
+                            ),
+                        );
+                    }
+                    Err(PinResolution::Refused(refusal)) => (
+                        ParsedHost {
+                            machine: String::new(),
+                            realm: None,
+                            hostname: "localhost".into(),
+                            legacy: false,
+                        },
+                        Err(refusal),
+                    ),
+                }
+            } else {
                 return answer(
                     StatusCode::MISDIRECTED_REQUEST,
                     format!("use http://<machine>.sw.localhost:{port}/"),
                 );
-            };
-            let resolved = proxy
-                .resolve_route(&parsed.machine, port)
-                .await
-                .map(|(target, rewrite)| (target, port, rewrite));
-            (parsed, resolved)
+            }
         }
         ListenerMode::Mux(mux_port) => {
             let Some((parsed, mux_target)) = parse_mux_host(&host) else {

@@ -36,6 +36,11 @@ pub(crate) fn normalize_host(host: &str) -> Option<String> {
     Some(host.to_ascii_lowercase())
 }
 
+/// Returns true when `host` is bare `localhost` (with or without port/trailing dot).
+pub(crate) fn is_bare_localhost(host: &str) -> bool {
+    normalize_host(host).as_deref() == Some("localhost")
+}
+
 /// Parses a `Host` header for a direct guest-port listener:
 /// - `<machine>.sw.localhost`
 /// - `<machine>.<realm>.sw.localhost`

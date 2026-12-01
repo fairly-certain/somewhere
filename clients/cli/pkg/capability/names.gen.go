@@ -75,6 +75,12 @@ const (
 	HostSetupCheckV1 = "host.setup.check.v1"
 	// HostUpgradeV1 is host.upgrade.v1: Stage, verify, and apply a host release upgrade onto the target host.
 	HostUpgradeV1 = "host.upgrade.v1"
+	// IngressObserveV1 is ingress.observe.v1: Observe local machines' abstract service endpoints, bound loopback ports, conflicts, and active bare-localhost pins.
+	IngressObserveV1 = "ingress.observe.v1"
+	// IngressPinV1 is ingress.pin.v1: Pin bare http://localhost:<port>/ to one running local machine's current resource Generation under an exclusive port Lease.
+	IngressPinV1 = "ingress.pin.v1"
+	// IngressUnpinV1 is ingress.unpin.v1: Release a bare http://localhost:<port>/ pin.
+	IngressUnpinV1 = "ingress.unpin.v1"
 	// InventoryObserveV1 is inventory.observe.v1: Read one provider instance's machines into the machines View.
 	InventoryObserveV1 = "inventory.observe.v1"
 	// InventoryPollV1 is inventory.poll.v1: Poll one provider instance's machines on an adaptive schedule into the machines View.
@@ -401,6 +407,9 @@ var All = []string{
 	HostSetupApplyV1,
 	HostSetupCheckV1,
 	HostUpgradeV1,
+	IngressObserveV1,
+	IngressPinV1,
+	IngressUnpinV1,
 	InventoryObserveV1,
 	InventoryPollV1,
 	KernelApprovalSaveV1,

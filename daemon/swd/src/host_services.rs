@@ -63,6 +63,19 @@ pub(crate) fn register(
         serve_web_proxy,
         Some(".config/somewhere/routes"),
     )?;
+    let ingress_authority = crate::config::short_host_name();
+    let ingress_runtime = Arc::new(crate::web_proxy::WebProxyIngress::new(
+        web_proxy.clone(),
+        ingress_authority,
+    ));
+    sw_family_ingress::register(
+        composer,
+        sw_family_ingress::Settings {
+            follow: web_proxy.serving(),
+        },
+        ingress_runtime,
+    )
+    .map_err(|e| SwdError::Failed(format!("the ingress family: {e}")))?;
     crate::bases::register(composer, runner.clone())?;
     crate::host_setup::register(composer, runner.clone())?;
     crate::vpn_web::register(composer, runner.clone())?;

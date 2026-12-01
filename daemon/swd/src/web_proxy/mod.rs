@@ -9,6 +9,7 @@
 //! `forged --serve-apple-proxy` retires that agent when launchd still starts it.
 
 mod host;
+mod ingress_runtime;
 mod legacy;
 mod machines;
 mod net;
@@ -36,6 +37,7 @@ use sw_kernel::{
     Rate, Reason, Receipt, Recurrence, SchemaDoc, SourceBudget,
 };
 
+pub(crate) use ingress_runtime::WebProxyIngress;
 pub use legacy::retire;
 pub use proxy::WebProxy;
 

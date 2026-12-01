@@ -58,18 +58,28 @@ pub(crate) enum Change {
 
 /// What the proxy last read of one machine.
 #[derive(Debug, Clone)]
-struct Known {
-    running: bool,
-    state: String,
-    address: Option<IpAddr>,
+pub(super) struct Known {
+    pub(super) provider_instance: String,
+    pub(super) generation: Option<String>,
+    pub(super) running: bool,
+    pub(super) state: String,
+    pub(super) address: Option<IpAddr>,
     /// None until a read of its routes file succeeds.
-    routes: Option<Vec<Route>>,
-    problems: Vec<String>,
-    error: Option<String>,
-    read_at: Option<Timestamp>,
-    read_address: Option<IpAddr>,
+    pub(super) routes: Option<Vec<Route>>,
+    pub(super) problems: Vec<String>,
+    pub(super) error: Option<String>,
+    pub(super) read_at: Option<Timestamp>,
+    pub(super) read_address: Option<IpAddr>,
     /// The last request that could not reach the guest, until one does.
-    upstream: Option<UpstreamError>,
+    pub(super) upstream: Option<UpstreamError>,
+}
+
+/// One active bare `localhost:<port>` pin bound to a machine's resource Generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ActivePin {
+    pub(super) machine: String,
+    pub(super) machine_generation: Option<String>,
+    pub(super) pinned_at: Timestamp,
 }
 
 /// Why the last request to a machine could not reach it.
@@ -85,18 +95,19 @@ pub(crate) struct UpstreamError {
 
 /// One port's standing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Slot {
+pub(super) enum Slot {
     Bound,
     Conflict(String),
 }
 
 #[derive(Debug, Default)]
-struct State {
-    known: BTreeMap<String, Known>,
-    slots: BTreeMap<u16, Slot>,
-    mux_slot: Option<Slot>,
-    duplicates: BTreeSet<String>,
-    unlisted: Vec<String>,
+pub(super) struct State {
+    pub(super) known: BTreeMap<String, Known>,
+    pub(super) slots: BTreeMap<u16, Slot>,
+    pub(super) mux_slot: Option<Slot>,
+    pub(super) pins: BTreeMap<u16, ActivePin>,
+    pub(super) duplicates: BTreeSet<String>,
+    pub(super) unlisted: Vec<String>,
 }
 
 /// A machine as the status names it.
@@ -255,8 +266,16 @@ impl WebProxy {
         self.serving
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+    pub(super) fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    pub(super) fn mux_port_configured(&self) -> Option<u16> {
+        self.mux_port
     }
 
     /// Reads the machines and the routes files that are due, then binds the ports they
@@ -329,6 +348,8 @@ impl WebProxy {
                 .known
                 .entry(machine.name.clone())
                 .or_insert_with(|| Known {
+                    provider_instance: machine.provider_instance.clone(),
+                    generation: machine.generation.clone(),
                     running: machine.running,
                     state: machine.state.clone(),
                     address: machine.address,
@@ -354,6 +375,8 @@ impl WebProxy {
         }
         for machine in listed.values() {
             if let Some(known) = state.known.get_mut(&machine.name) {
+                known.provider_instance = machine.provider_instance.clone();
+                known.generation = machine.generation.clone();
                 known.running = machine.running;
                 known.state = machine.state.clone();
                 known.address = machine.address;
@@ -525,7 +548,7 @@ impl WebProxy {
     /// concurrent misses coalesced into one listing call. A listing that takes longer than five
     /// seconds enters a 2-second retry cooldown and falls back to the last listing only while
     /// its original timestamp is within `MAX_STALE_AGE` (60s).
-    async fn listed(&self, name: &str) -> Result<Option<Listed>, Refusal> {
+    pub(super) async fn listed(&self, name: &str) -> Result<Option<Listed>, Refusal> {
         let listing = match self.cached_or_cooldown(self.clock.now()) {
             Some(result) => result?,
             None => {

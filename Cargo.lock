@@ -3616,6 +3616,7 @@ dependencies = [
  "sw-family-accounts",
  "sw-family-claims",
  "sw-family-compute",
+ "sw-family-ingress",
  "sw-family-machines",
  "sw-family-network",
  "sw-family-pools",

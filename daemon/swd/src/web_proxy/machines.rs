@@ -21,6 +21,10 @@ pub(crate) struct Listed {
     pub(crate) name: String,
     /// The index of the instance that lists it, in configuration order.
     pub(crate) instance: usize,
+    /// The provider instance ID (e.g. `local`, `docker`).
+    pub(crate) provider_instance: String,
+    /// Machine resource identity + generation (`<id>:<generation>`), invalidating stale pins on recreate.
+    pub(crate) generation: Option<String>,
     pub(crate) running: bool,
     /// The provider's word for its state.
     pub(crate) state: String,
@@ -148,6 +152,8 @@ impl Machines for Instances {
                                 running: r.state == MachineState::Running,
                                 state: r.state.word().to_owned(),
                                 address: r.address.as_deref().and_then(address),
+                                generation: Some(format!("{}:{}", r.id, r.generation)),
+                                provider_instance: id.as_str().to_owned(),
                                 name: r.name,
                                 instance: index,
                             }));

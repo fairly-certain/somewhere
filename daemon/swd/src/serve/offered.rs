@@ -298,6 +298,8 @@ const W1_GWR1_SERVICES: &[&str] = &[
 
 /// Wave 4B universal role-backed pipelines observer replacing compiled-in `families/qa`.
 const W4_PIPELINES: &[&str] = &["pipelines.observe.v1"];
+/// Unified Ingress Phase 1 capabilities registered unconditionally on `swd`.
+const P1_INGRESS: &[&str] = &["ingress.observe.v1", "ingress.pin.v1", "ingress.unpin.v1"];
 /// Wave 4B removed org-specific QA family capabilities (now supplied by external packs).
 const W4_REMOVED_QA: &[&str] = &[
     "envstatus.namespaces.observe.v1",
@@ -378,6 +380,7 @@ fn each_instance_offers_what_it_offered_before_k1_phase_4() {
         then.extend(W2_PROJECT_TRUST.iter().map(|c| (*c).to_owned()));
         then.extend(W1_GWR1_SERVICES.iter().map(|c| (*c).to_owned()));
         then.extend(W4_PIPELINES.iter().map(|c| (*c).to_owned()));
+        then.extend(P1_INGRESS.iter().map(|c| (*c).to_owned()));
         for removed in W4_REMOVED_QA {
             then.remove(*removed);
         }

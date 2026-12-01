@@ -62,9 +62,20 @@ pub(super) fn files(entries: &[(&str, Result<String, String>)]) -> Files {
 }
 
 pub(super) fn machine(name: &str, address: IpAddr, running: bool) -> Listed {
+    machine_with_gen(name, address, running, &format!("res-{name}:1"))
+}
+
+pub(super) fn machine_with_gen(
+    name: &str,
+    address: IpAddr,
+    running: bool,
+    generation: &str,
+) -> Listed {
     Listed {
         name: name.into(),
         instance: 0,
+        provider_instance: "local".into(),
+        generation: Some(generation.into()),
         running,
         state: if running { "running" } else { "stopped" }.into(),
         address: running.then_some(address),

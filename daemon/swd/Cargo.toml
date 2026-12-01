@@ -49,6 +49,7 @@ sw-digest = { path = "../../core/digest" }
 sw-extensions = { path = "../../daemon/extensions" }
 sw-family-accounts = { path = "../../families/accounts" }
 sw-family-compute = { path = "../../families/compute" }
+sw-family-ingress = { path = "../../families/ingress" }
 sw-family-machines = { path = "../../families/machines" }
 sw-family-network = { path = "../../families/network" }
 # Pools of warm machines a delegated agent run borrows (track D's D3), from pools.yaml.

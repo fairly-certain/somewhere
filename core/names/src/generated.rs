@@ -69,6 +69,12 @@ pub const HOST_SETUP_APPLY_V1: &str = "host.setup.apply.v1";
 pub const HOST_SETUP_CHECK_V1: &str = "host.setup.check.v1";
 /// Stage, verify, and apply a host release upgrade onto the target host.
 pub const HOST_UPGRADE_V1: &str = "host.upgrade.v1";
+/// Observe local machines' abstract service endpoints, bound loopback ports, conflicts, and active bare-localhost pins.
+pub const INGRESS_OBSERVE_V1: &str = "ingress.observe.v1";
+/// Pin bare http://localhost:<port>/ to one running local machine's current resource Generation under an exclusive port Lease.
+pub const INGRESS_PIN_V1: &str = "ingress.pin.v1";
+/// Release a bare http://localhost:<port>/ pin.
+pub const INGRESS_UNPIN_V1: &str = "ingress.unpin.v1";
 /// Read one provider instance's machines into the machines View.
 pub const INVENTORY_OBSERVE_V1: &str = "inventory.observe.v1";
 /// Poll one provider instance's machines on an adaptive schedule into the machines View.
@@ -394,6 +400,9 @@ pub const ALL: &[&str] = &[
     HOST_SETUP_APPLY_V1,
     HOST_SETUP_CHECK_V1,
     HOST_UPGRADE_V1,
+    INGRESS_OBSERVE_V1,
+    INGRESS_PIN_V1,
+    INGRESS_UNPIN_V1,
     INVENTORY_OBSERVE_V1,
     INVENTORY_POLL_V1,
     KERNEL_APPROVAL_SAVE_V1,

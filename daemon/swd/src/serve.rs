@@ -625,6 +625,7 @@ fn compose(
     composer.classes(sw_family_machines::CLASSES);
     composer.classes(sw_family_access::CLASSES);
     composer.classes(sw_family_claims::CLASSES);
+    composer.classes(sw_family_ingress::CLASSES);
     composer.classes(sw_family_pools::CLASSES);
     extras.register(&mut composer)?;
     composer.approvals(Arc::new(crate::approvals::FileApprovals::new(

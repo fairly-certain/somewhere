@@ -8,7 +8,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::tests::{
-    LOCAL, files, free_port, get, guest, head, machine, proxy, through, through_mux, world,
+    LOCAL, files, free_port, get, guest, head, machine, machine_with_gen, proxy, through,
+    through_mux, world,
 };
 
 #[tokio::test]
@@ -232,4 +233,82 @@ async fn route_with_host_localhost_rewrites_host_origin_and_location_headers() {
         )),
         "expected rewritten Host/Origin and preserved X-Forwarded-Host: {reply}"
     );
+}
+
+#[tokio::test]
+async fn bare_localhost_pin_routes_fences_conflicts_and_invalidates_on_generation_change() {
+    let guest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = guest_listener.local_addr().unwrap().port();
+    guest(guest_listener, "PINNED");
+
+    let (base, fake, clock) = world(
+        vec![
+            machine_with_gen("int-1", LOCAL, true, "res-a:1"),
+            machine_with_gen("int-2", LOCAL, true, "res-b:1"),
+        ],
+        false,
+    );
+    let proxy = Arc::new(base.with_loopback_guests());
+    proxy
+        .refresh(
+            &files(&[
+                ("int-1", Ok(format!("web {port}"))),
+                ("int-2", Ok(format!("web {port}"))),
+            ]),
+            false,
+        )
+        .await;
+
+    // 1. Unpinned bare localhost:<port> returns 421 Misdirected Request.
+    let (status, body) = through(proxy.clone(), port, |at| async move {
+        get(at, &format!("localhost:{port}")).await
+    })
+    .await;
+    assert_eq!(status, 421, "{body}");
+
+    // 2. Pinning int-1 routes bare localhost:<port> to int-1 and advertises pinned_localhost in snapshot.
+    let pinned = proxy.pin("int-1", port, false).await.unwrap();
+    assert_eq!(pinned.pin.machine, "int-1");
+    assert_eq!(pinned.pin.machine_generation.as_deref(), Some("res-a:1"));
+    let snap = proxy.ingress_snapshot("dmn_local");
+    assert!(
+        snap.endpoints
+            .iter()
+            .any(|e| e.machine == "int-1" && e.port == port && e.pinned_localhost)
+    );
+    let (status, body) = through(proxy.clone(), port, |at| async move {
+        get(at, &format!("localhost:{port}")).await
+    })
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.starts_with("PINNED localhost"), "{body}");
+
+    // 3. Pinning int-2 without force refuses with PortPinned.
+    let err = proxy.pin("int-2", port, false).await.unwrap_err();
+    assert!(matches!(
+        err,
+        sw_family_ingress::IngressError::PortPinned { port: p, ref holder } if p == port && holder == "int-1"
+    ));
+
+    // 4. Recreating int-1 with a new Generation immediately invalidates the bare localhost pin.
+    fake.machines.lock().unwrap()[0] = machine_with_gen("int-1", LOCAL, true, "res-a-new:1");
+    clock.advance(jiff::SignedDuration::from_secs(5));
+    let (status, body) = through(proxy.clone(), port, |at| async move {
+        get(at, &format!("localhost:{port}")).await
+    })
+    .await;
+    assert_eq!(status, 404, "{body}");
+    assert!(body.contains("stale"), "{body}");
+
+    // 5. Force moving the pin to int-2 succeeds, and unpinning returns localhost:<port> to 421.
+    let moved = proxy.pin("int-2", port, true).await.unwrap();
+    assert_eq!(moved.pin.machine, "int-2");
+    assert_eq!(moved.replaced_machine.as_deref(), Some("int-1"));
+    let unpinned = proxy.unpin(port);
+    assert!(unpinned.removed);
+    let (status, _) = through(proxy, port, |at| async move {
+        get(at, &format!("localhost:{port}")).await
+    })
+    .await;
+    assert_eq!(status, 421);
 }
