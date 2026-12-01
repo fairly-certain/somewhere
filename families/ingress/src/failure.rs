@@ -22,11 +22,11 @@ pub mod reason {
             /// The local ingress proxy is not serving on this daemon.
             SW_INGRESS_UNAVAILABLE: transient => "Check sw readiness daemon for the web-proxy step and verify swd is serving the local ingress proxy.",
             /// The requested share TTL is outside the allowed 60s–86400s (24h) window.
-            SW_INGRESS_TTL_INVALID: permanent => "Pass a share TTL between 60 and 86400 seconds (1 minute to 24 hours).",
+            SW_INGRESS_TTL_INVALID: permanent => "Run ingress.share.v1 with ttl_seconds between 60 and 86400 (1 minute to 24 hours).",
             /// No active share matches the given share ID.
             SW_INGRESS_SHARE_NOT_FOUND: permanent => "Read the shares View (sw ingress shares) to see active share IDs.",
             /// The requested ingress provider (e.g. tailscale-serve) is not available or ready on this host.
-            SW_INGRESS_PROVIDER_UNAVAILABLE: transient => "Ensure the ingress provider (such as Tailscale Serve on the host or an enrolled ingress_role bundle) is installed and connected, then retry.",
+            SW_INGRESS_PROVIDER_UNAVAILABLE: transient => "Check sw readiness daemon and ensure the ingress provider (such as Tailscale Serve or an enrolled ingress_role bundle) is ready, then run ingress.share.v1 again.",
             /// The local ingress runtime failed unexpectedly while applying or observing routes.
             SW_INGRESS_FAILED: transient => "Read the readiness View and retry the ingress Operation.",
         }
