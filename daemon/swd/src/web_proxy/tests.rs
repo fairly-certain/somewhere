@@ -155,7 +155,31 @@ where
     pool.send(Box::pin(serve::accept(
         proxy,
         listener,
-        port,
+        serve::ListenerMode::Direct(port),
+        pool.clone(),
+        closed,
+    )))
+    .unwrap();
+    tokio::select! {
+        () = serve::run_pool(tasks) => unreachable!("the pool holds its own sender"),
+        out = client(address) => out,
+    }
+}
+
+/// Serves `proxy`'s conflict-free mux listener on an ephemeral loopback port while `client` runs.
+pub(super) async fn through_mux<F, Fut, T>(proxy: Arc<WebProxy>, client: F) -> T
+where
+    F: FnOnce(SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (pool, tasks) = mpsc::unbounded_channel();
+    let (_close, closed) = oneshot::channel();
+    pool.send(Box::pin(serve::accept(
+        proxy,
+        listener,
+        serve::ListenerMode::Mux(address.port()),
         pool.clone(),
         closed,
     )))
@@ -283,7 +307,7 @@ async fn an_unknown_host_a_foreign_host_and_an_undeclared_port_are_refused() {
     .await;
     assert_eq!(answers[0].0, 404);
     assert!(answers[0].1.contains("no machine named nobody"));
-    assert_eq!(answers[1].0, 400);
+    assert_eq!(answers[1].0, 421);
     assert_eq!(answers[2].0, 404);
     assert!(
         answers[2].1.contains(".config/somewhere/routes"),

@@ -21,8 +21,35 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
-use super::proxy::{Change, Refusal, WebProxy};
+use super::proxy::{Change, MuxTarget, Refusal, WebProxy};
 use super::routes;
+
+/// Whether a listener binds a direct guest port or the conflict-free loopback mux port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListenerMode {
+    Direct(u16),
+    Mux(u16),
+}
+
+impl ListenerMode {
+    fn log_port(self) -> u16 {
+        match self {
+            Self::Direct(p) | Self::Mux(p) => p,
+        }
+    }
+}
+
+/// A validated `Host` header naming a local machine under `*.sw.localhost` or legacy `*.localhost`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedHost {
+    pub(crate) machine: String,
+    #[allow(dead_code)]
+    pub(crate) realm: Option<String>,
+    /// Normalized lowercase hostname without port or trailing dot (for `Set-Cookie` domain guard).
+    pub(crate) hostname: String,
+    #[allow(dead_code)]
+    pub(crate) legacy: bool,
+}
 
 /// Hands a future to the pool.
 pub(crate) type Pool = mpsc::UnboundedSender<BoxFuture<'static, ()>>;
@@ -63,21 +90,21 @@ pub(crate) async fn run_pool(mut inbox: mpsc::UnboundedReceiver<BoxFuture<'stati
     }
 }
 
-/// Accepts connections on `listener` for guest port `port` until `close` fires or its
-/// sender is dropped.
+/// Accepts connections on `listener` in `mode` until `close` fires or its sender is dropped.
 pub(crate) async fn accept(
     proxy: Arc<WebProxy>,
     listener: TcpListener,
-    port: u16,
+    mode: ListenerMode,
     pool: Pool,
     mut close: oneshot::Receiver<()>,
 ) {
+    let port = mode.log_port();
     loop {
         tokio::select! {
             _ = &mut close => return,
             accepted = listener.accept() => match accepted {
                 Ok((stream, peer)) => {
-                    let task = connection(proxy.clone(), port, stream, peer, pool.clone());
+                    let task = connection(proxy.clone(), mode, stream, peer, pool.clone());
                     if pool.send(Box::pin(task)).is_err() {
                         return;
                     }
@@ -91,15 +118,16 @@ pub(crate) async fn accept(
 /// Serves one browser connection, upgrades included.
 async fn connection(
     proxy: Arc<WebProxy>,
-    port: u16,
+    mode: ListenerMode,
     stream: TcpStream,
     peer: SocketAddr,
     pool: Pool,
 ) {
+    let port = mode.log_port();
     let service = hyper::service::service_fn(move |request| {
         let proxy = proxy.clone();
         let pool = pool.clone();
-        async move { Ok::<_, Infallible>(handle(&proxy, port, peer, request, &pool).await) }
+        async move { Ok::<_, Infallible>(handle(&proxy, mode, peer, request, &pool).await) }
     });
     if let Err(error) = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
@@ -126,6 +154,7 @@ impl WebProxy {
         };
         let (pool, tasks) = mpsc::unbounded_channel();
         let mut closers: BTreeMap<u16, Vec<oneshot::Sender<()>>> = BTreeMap::new();
+        let mut mux_closers: Vec<oneshot::Sender<()>> = Vec::new();
         let follow = async {
             while let Some(change) = changes.recv().await {
                 match change {
@@ -134,7 +163,13 @@ impl WebProxy {
                         for listener in listeners {
                             let (close, closed) = oneshot::channel();
                             closes.push(close);
-                            let task = accept(self.clone(), listener, port, pool.clone(), closed);
+                            let task = accept(
+                                self.clone(),
+                                listener,
+                                ListenerMode::Direct(port),
+                                pool.clone(),
+                                closed,
+                            );
                             let _ = pool.send(Box::pin(task));
                         }
                         closers.insert(port, closes);
@@ -143,6 +178,26 @@ impl WebProxy {
                     Change::Close(port) => {
                         closers.remove(&port);
                         tracing::info!(port, "web-proxy.close");
+                    }
+                    Change::OpenMux(port, listeners) => {
+                        mux_closers.clear();
+                        for listener in listeners {
+                            let (close, closed) = oneshot::channel();
+                            mux_closers.push(close);
+                            let task = accept(
+                                self.clone(),
+                                listener,
+                                ListenerMode::Mux(port),
+                                pool.clone(),
+                                closed,
+                            );
+                            let _ = pool.send(Box::pin(task));
+                        }
+                        tracing::info!(port, "web-proxy.open-mux");
+                    }
+                    Change::CloseMux => {
+                        mux_closers.clear();
+                        tracing::info!("web-proxy.close-mux");
                     }
                 }
             }
@@ -177,19 +232,166 @@ fn answer(status: StatusCode, text: impl Into<String>) -> Response<Body> {
     response
 }
 
-/// The machine a `Host` header names: `<machine>.localhost`, with or without a port.
-pub(crate) fn machine_of(host: &str) -> Option<String> {
+/// Normalizes a `Host` header value to a lowercase hostname without port or trailing dot.
+fn normalize_host(host: &str) -> Option<String> {
     let host = host.trim();
-    if host.starts_with('[') {
+    if host.is_empty() || host.starts_with('[') {
         return None;
     }
     let host = match host.rsplit_once(':') {
-        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
-        _ => host,
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
+        Some(_) => return None,
+        None => host,
     };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    let name = host.strip_suffix(".localhost")?;
-    routes::machine_name(name).then(|| name.to_owned())
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+/// Parses a `Host` header for a direct guest-port listener:
+/// - `<machine>.sw.localhost`
+/// - `<machine>.<realm>.sw.localhost`
+/// - `<machine>.localhost` (legacy alias)
+pub(crate) fn parse_direct_host(host: &str) -> Option<ParsedHost> {
+    let hostname = normalize_host(host)?;
+    if hostname == "sw.localhost" {
+        return None;
+    }
+    if let Some(prefix) = hostname.strip_suffix(".sw.localhost") {
+        let mut labels = prefix.split('.');
+        let machine = labels.next()?;
+        let realm = labels.next();
+        if labels.next().is_some() || !routes::machine_name(machine) {
+            return None;
+        }
+        if let Some(r) = realm
+            && !routes::machine_name(r)
+        {
+            return None;
+        }
+        return Some(ParsedHost {
+            machine: machine.to_owned(),
+            realm: realm.map(str::to_owned),
+            hostname,
+            legacy: false,
+        });
+    }
+    let machine = hostname.strip_suffix(".localhost")?;
+    if !routes::machine_name(machine) {
+        return None;
+    }
+    let machine = machine.to_owned();
+    Some(ParsedHost {
+        machine,
+        realm: None,
+        hostname,
+        legacy: true,
+    })
+}
+
+/// Parses a `Host` header for the conflict-free loopback mux listener:
+/// - `<service>--<machine>.sw.localhost`
+/// - `<service>--<machine>.<realm>.sw.localhost`
+/// - `<port>--<machine>.sw.localhost` (`port` in `1024..=65535`)
+/// - `<port>--<machine>.<realm>.sw.localhost`
+pub(crate) fn parse_mux_host(host: &str) -> Option<(ParsedHost, MuxTarget)> {
+    let hostname = normalize_host(host)?;
+    let prefix = hostname.strip_suffix(".sw.localhost")?;
+    let mut labels = prefix.split('.');
+    let first = labels.next()?;
+    let realm = labels.next();
+    if labels.next().is_some() {
+        return None;
+    }
+    if let Some(r) = realm
+        && !routes::machine_name(r)
+    {
+        return None;
+    }
+    let (selector, machine) = first.split_once("--")?;
+    if !routes::machine_name(machine) {
+        return None;
+    }
+    let target = if !selector.is_empty() && selector.bytes().all(|b| b.is_ascii_digit()) {
+        let port = selector.parse::<u16>().ok().filter(|p| *p >= 1024)?;
+        MuxTarget::Port(port)
+    } else if routes::service_name(selector) {
+        MuxTarget::Service(selector.to_owned())
+    } else {
+        return None;
+    };
+    Some((
+        ParsedHost {
+            machine: machine.to_owned(),
+            realm: realm.map(str::to_owned),
+            hostname,
+            legacy: false,
+        },
+        target,
+    ))
+}
+
+/// The machine a direct-port `Host` header names.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn machine_of(host: &str) -> Option<String> {
+    parse_direct_host(host).map(|parsed| parsed.machine)
+}
+
+/// Strips any `Set-Cookie` `Domain` attribute broader than `request_hostname` (such as
+/// `Domain=.sw.localhost` or `Domain=.acme.sw.localhost`) so sibling machines under the shared
+/// `sw.localhost` eTLD+1 can never bleed cookies into one another. Returns how many `Set-Cookie`
+/// headers were rewritten to host-only.
+pub(crate) fn strip_broad_cookie_domains(headers: &mut HeaderMap, request_hostname: &str) -> usize {
+    let mut rewritten: Vec<HeaderValue> = Vec::new();
+    let mut stripped = 0usize;
+    for value in headers.get_all(header::SET_COOKIE) {
+        if let Ok(raw) = value.to_str()
+            && let Some(clean) = sanitize_set_cookie(raw, request_hostname)
+            && let Ok(clean_value) = HeaderValue::from_str(&clean)
+        {
+            rewritten.push(clean_value);
+            stripped += 1;
+            continue;
+        }
+        rewritten.push(value.clone());
+    }
+    if stripped > 0 {
+        headers.remove(header::SET_COOKIE);
+        for value in rewritten {
+            headers.append(header::SET_COOKIE, value);
+        }
+    }
+    stripped
+}
+
+/// Returns `Some(rewritten)` when a `Set-Cookie` header carries a `Domain` attribute broader than
+/// `request_hostname`, stripping that attribute so the cookie becomes host-only.
+fn sanitize_set_cookie(raw: &str, request_hostname: &str) -> Option<String> {
+    let mut parts = raw.split(';');
+    let pair = parts.next()?;
+    let mut kept = vec![pair];
+    let mut changed = false;
+    for attr in parts {
+        let drop = attr.split_once('=').is_some_and(|(name, val)| {
+            if !name.trim().eq_ignore_ascii_case("domain") {
+                return false;
+            }
+            let domain = val
+                .trim()
+                .trim_start_matches('.')
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            !domain.is_empty() && domain != request_hostname
+        });
+        if drop {
+            changed = true;
+        } else {
+            kept.push(attr);
+        }
+    }
+    changed.then(|| kept.join(";"))
 }
 
 /// Whether a request asks to upgrade its connection, as a WebSocket does.
@@ -231,7 +433,7 @@ fn strip_hop_by_hop(headers: &mut HeaderMap, upgrade: bool) {
 /// Answers one request: refuses it, or forwards it to the machine the host names.
 async fn handle(
     proxy: &WebProxy,
-    port: u16,
+    mode: ListenerMode,
     peer: SocketAddr,
     request: Request<Incoming>,
     pool: &Pool,
@@ -243,14 +445,35 @@ async fn handle(
         .map(str::to_owned)
         .or_else(|| request.uri().authority().map(|a| a.to_string()))
         .unwrap_or_default();
-    let Some(name) = machine_of(&host) else {
-        return answer(
-            StatusCode::BAD_REQUEST,
-            format!("use http://<machine>.localhost:{port}/"),
-        );
+    let (parsed, resolved) = match mode {
+        ListenerMode::Direct(port) => {
+            let Some(parsed) = parse_direct_host(&host) else {
+                return answer(
+                    StatusCode::MISDIRECTED_REQUEST,
+                    format!("use http://<machine>.sw.localhost:{port}/"),
+                );
+            };
+            let resolved = proxy
+                .resolve(&parsed.machine, port)
+                .await
+                .map(|target| (target, port));
+            (parsed, resolved)
+        }
+        ListenerMode::Mux(mux_port) => {
+            let Some((parsed, mux_target)) = parse_mux_host(&host) else {
+                return answer(
+                    StatusCode::MISDIRECTED_REQUEST,
+                    format!(
+                        "use http://<service>--<machine>.sw.localhost:{mux_port}/ or http://<port>--<machine>.sw.localhost:{mux_port}/"
+                    ),
+                );
+            };
+            let resolved = proxy.resolve_mux(&parsed.machine, &mux_target).await;
+            (parsed, resolved)
+        }
     };
-    let target = match proxy.resolve(&name, port).await {
-        Ok(target) => target,
+    let (target, guest_port) = match resolved {
+        Ok(resolved) => resolved,
         Err(Refusal::NotFound(why) | Refusal::Undeclared(why)) => {
             return answer(StatusCode::NOT_FOUND, why);
         }
@@ -259,15 +482,27 @@ async fn handle(
             return answer(StatusCode::BAD_GATEWAY, why);
         }
     };
-    match forward(request, &host, peer, target, pool).await {
+    match forward(request, &host, &parsed, peer, target, pool).await {
         Ok(response) => {
-            proxy.record_upstream(&name, port, None);
+            proxy.record_upstream(&parsed.machine, guest_port, None);
             response
         }
         Err(failure) => {
-            tracing::warn!(machine = %name, port, error = %failure.message, "web-proxy.upstream");
-            let text = format!("{name} does not answer on port {port}: {}", failure.message);
-            proxy.record_upstream(&name, port, Some((failure.message, failure.unreachable)));
+            tracing::warn!(
+                machine = %parsed.machine,
+                port = guest_port,
+                error = %failure.message,
+                "web-proxy.upstream"
+            );
+            let text = format!(
+                "{} does not answer on port {guest_port}: {}",
+                parsed.machine, failure.message
+            );
+            proxy.record_upstream(
+                &parsed.machine,
+                guest_port,
+                Some((failure.message, failure.unreachable)),
+            );
             answer(StatusCode::BAD_GATEWAY, text)
         }
     }
@@ -352,6 +587,7 @@ fn origin_form(request: &mut Request<Incoming>) {
 async fn forward(
     mut request: Request<Incoming>,
     host: &str,
+    parsed: &ParsedHost,
     peer: SocketAddr,
     target: SocketAddr,
     pool: &Pool,
@@ -402,6 +638,15 @@ async fn forward(
         }
     } else {
         strip_hop_by_hop(response.headers_mut(), false);
+        let stripped = strip_broad_cookie_domains(response.headers_mut(), &parsed.hostname);
+        if stripped > 0 {
+            tracing::debug!(
+                machine = %parsed.machine,
+                hostname = %parsed.hostname,
+                stripped,
+                "web-proxy.cookie-domain-stripped"
+            );
+        }
     }
     Ok(response.map(Body::new))
 }
@@ -412,6 +657,23 @@ mod tests {
 
     #[test]
     fn a_host_names_its_machine_with_or_without_a_port() {
+        assert_eq!(
+            machine_of("int-9327.sw.localhost:30000").as_deref(),
+            Some("int-9327")
+        );
+        assert_eq!(
+            machine_of("INT-9327.ACME.SW.LOCALHOST.").as_deref(),
+            Some("int-9327")
+        );
+        assert_eq!(
+            parse_direct_host("int-9327.acme.sw.localhost:30000"),
+            Some(ParsedHost {
+                machine: "int-9327".into(),
+                realm: Some("acme".into()),
+                hostname: "int-9327.acme.sw.localhost".into(),
+                legacy: false,
+            })
+        );
         assert_eq!(
             machine_of("int-9327.localhost:30000").as_deref(),
             Some("int-9327")
@@ -424,11 +686,101 @@ mod tests {
             machine_of("int-9327.localhost").as_deref(),
             Some("int-9327")
         );
+        assert_eq!(machine_of("sw.localhost:30000"), None);
         assert_eq!(machine_of("int-9327.forge.test:30000"), None);
         assert_eq!(machine_of("a.b.localhost:30000"), None);
+        assert_eq!(machine_of("a.b.c.sw.localhost:30000"), None);
         assert_eq!(machine_of("localhost:30000"), None);
         assert_eq!(machine_of("[::1]:30000"), None);
         assert_eq!(machine_of("-bad.localhost"), None);
+        assert_eq!(machine_of("-bad.sw.localhost"), None);
+        assert_eq!(machine_of("int-1.-bad.sw.localhost"), None);
+        assert_eq!(machine_of("int-1.sw.localhost:"), None);
+        assert_eq!(machine_of("int-1.sw.localhost:abc"), None);
+    }
+
+    #[test]
+    fn mux_hosts_parse_service_or_port_with_optional_realm() {
+        assert_eq!(
+            parse_mux_host("web--int-9327.sw.localhost:7443"),
+            Some((
+                ParsedHost {
+                    machine: "int-9327".into(),
+                    realm: None,
+                    hostname: "web--int-9327.sw.localhost".into(),
+                    legacy: false,
+                },
+                MuxTarget::Service("web".into()),
+            ))
+        );
+        assert_eq!(
+            parse_mux_host("30000--int-9327.acme.sw.localhost:7443"),
+            Some((
+                ParsedHost {
+                    machine: "int-9327".into(),
+                    realm: Some("acme".into()),
+                    hostname: "30000--int-9327.acme.sw.localhost".into(),
+                    legacy: false,
+                },
+                MuxTarget::Port(30000),
+            ))
+        );
+        assert_eq!(parse_mux_host("80--int-9327.sw.localhost:7443"), None);
+        assert_eq!(parse_mux_host("int-9327.sw.localhost:7443"), None);
+        assert_eq!(parse_mux_host("web--int-9327.localhost:7443"), None);
+        assert_eq!(
+            parse_mux_host("Bad--int-9327.sw.localhost:7443"),
+            Some((
+                ParsedHost {
+                    machine: "int-9327".into(),
+                    realm: None,
+                    hostname: "bad--int-9327.sw.localhost".into(),
+                    legacy: false,
+                },
+                MuxTarget::Service("bad".into()),
+            ))
+        );
+        assert_eq!(parse_mux_host("-bad--int-9327.sw.localhost:7443"), None);
+        assert_eq!(parse_mux_host("web---bad.sw.localhost:7443"), None);
+    }
+
+    #[test]
+    fn broad_set_cookie_domains_are_stripped_to_host_only() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            header::SET_COOKIE,
+            HeaderValue::from_static(
+                "sid=abc; Path=/; Domain=.sw.localhost; HttpOnly; SameSite=Lax",
+            ),
+        );
+        headers.append(
+            header::SET_COOKIE,
+            HeaderValue::from_static("realm=xyz; Domain=acme.sw.localhost; Secure"),
+        );
+        headers.append(
+            header::SET_COOKIE,
+            HeaderValue::from_static("exact=ok; Domain=int-1.acme.sw.localhost; Path=/"),
+        );
+        headers.append(
+            header::SET_COOKIE,
+            HeaderValue::from_static("hostonly=1; Path=/"),
+        );
+        let stripped = strip_broad_cookie_domains(&mut headers, "int-1.acme.sw.localhost");
+        assert_eq!(stripped, 2);
+        let values: Vec<&str> = headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                "sid=abc; Path=/; HttpOnly; SameSite=Lax",
+                "realm=xyz; Secure",
+                "exact=ok; Domain=int-1.acme.sw.localhost; Path=/",
+                "hostonly=1; Path=/",
+            ]
+        );
     }
 
     #[test]

@@ -38,6 +38,18 @@ pub(crate) const BIND: Ipv4Addr = Ipv4Addr::LOCALHOST;
 /// The IPv6 loopback address the proxy also binds where the host has it.
 pub(crate) const BIND_V6: Ipv6Addr = Ipv6Addr::LOCALHOST;
 
+/// Default conflict-free loopback mux port for `<service>--<machine>[.<realm>].sw.localhost`.
+pub(crate) const DEFAULT_MUX_PORT: u16 = 7443;
+
+/// Which guest port a mux request targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MuxTarget {
+    /// Named service declared in `~/.config/somewhere/routes`.
+    Service(String),
+    /// Explicit guest port declared in `~/.config/somewhere/routes`.
+    Port(u16),
+}
+
 /// A change to the listeners the serving loop holds.
 #[derive(Debug)]
 pub(crate) enum Change {
@@ -45,6 +57,11 @@ pub(crate) enum Change {
     Open(u16, Vec<TcpListener>),
     /// Stop accepting on this port.
     Close(u16),
+    /// Serve the loopback mux listener on this port.
+    OpenMux(u16, Vec<TcpListener>),
+    /// Stop accepting on the loopback mux listener.
+    #[allow(dead_code)]
+    CloseMux,
 }
 
 /// What the proxy last read of one machine.
@@ -85,6 +102,7 @@ enum Slot {
 struct State {
     known: BTreeMap<String, Known>,
     slots: BTreeMap<u16, Slot>,
+    mux_slot: Option<Slot>,
     duplicates: BTreeSet<String>,
     unlisted: Vec<String>,
 }
@@ -118,6 +136,10 @@ pub(crate) struct Conflict {
 pub(crate) struct Status {
     pub(crate) serving: bool,
     pub(crate) ports: Vec<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) mux_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) mux_conflict: Option<String>,
     pub(crate) conflicts: Vec<Conflict>,
     pub(crate) machines: Vec<MachineStatus>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -153,6 +175,8 @@ pub struct WebProxy {
     machines: Arc<dyn Machines>,
     clock: Arc<dyn Clock>,
     serving: bool,
+    /// Optional conflict-free loopback mux port (`<service>--<machine>[.<realm>].sw.localhost`).
+    mux_port: Option<u16>,
     /// Ports `forged` or its services use, never bound for a machine, with what uses them.
     reserved: BTreeMap<u16, &'static str>,
     /// A test's guests listen on loopback; a machine's never do.
@@ -257,6 +281,7 @@ impl WebProxy {
             machines,
             clock,
             serving,
+            mux_port: None,
             reserved,
             loopback_guests: false,
             state: Mutex::new(State::default()),
@@ -266,6 +291,18 @@ impl WebProxy {
             changes,
             inbox: Mutex::new(Some(inbox)),
         }
+    }
+
+    /// Configures a dedicated conflict-free loopback mux port and reserves it from direct-port
+    /// bindings so a machine route never collides with the mux listener.
+    pub(crate) fn with_mux_port(mut self, port: Option<u16>) -> Self {
+        self.mux_port = port;
+        if let Some(p) = port {
+            self.reserved
+                .entry(p)
+                .or_insert("the web proxy's mux listener");
+        }
+        self
     }
 
     /// The same proxy forwarding to guests on loopback, as a test's are.
@@ -435,6 +472,21 @@ impl WebProxy {
                 let _ = self.changes.send(Change::Close(port));
             }
         }
+        if let Some(mux_port) = self.mux_port
+            && state.mux_slot != Some(Slot::Bound)
+        {
+            let slot = match bind(mux_port) {
+                Ok(listeners) => match self.changes.send(Change::OpenMux(mux_port, listeners)) {
+                    Ok(()) => Slot::Bound,
+                    Err(_) => Slot::Conflict("the proxy's serving loop has ended".into()),
+                },
+                Err(error) => Slot::Conflict(error),
+            };
+            if let Slot::Conflict(error) = &slot {
+                tracing::warn!(port = mux_port, %error, "web-proxy.mux-conflict");
+            }
+            state.mux_slot = Some(slot);
+        }
     }
 
     /// Records how the last request to `name` on `port` went: an error until a request
@@ -454,6 +506,11 @@ impl WebProxy {
     /// The proxy as it stands, changing nothing.
     pub(crate) fn status(&self) -> Status {
         let state = self.state();
+        let (mux_port, mux_conflict) = match (&self.mux_port, &state.mux_slot) {
+            (Some(port), Some(Slot::Bound)) => (Some(*port), None),
+            (Some(_), Some(Slot::Conflict(error))) => (None, Some(error.clone())),
+            _ => (None, None),
+        };
         Status {
             serving: self.serving,
             ports: state
@@ -462,6 +519,8 @@ impl WebProxy {
                 .filter(|(_, s)| **s == Slot::Bound)
                 .map(|(p, _)| *p)
                 .collect(),
+            mux_port,
+            mux_conflict,
             conflicts: state
                 .slots
                 .iter()
@@ -584,9 +643,8 @@ impl WebProxy {
         Ok(found)
     }
 
-    /// Where a request for `name` on `port` goes: the running machine's address, when the
-    /// machine declares the port. It never starts a machine.
-    pub(crate) async fn resolve(&self, name: &str, port: u16) -> Result<SocketAddr, Refusal> {
+    /// Verifies that `name` is running with a routable guest address, without waking it.
+    async fn resolve_running(&self, name: &str) -> Result<IpAddr, Refusal> {
         let Some(machine) = self.listed(name).await? else {
             return Err(Refusal::NotFound(format!(
                 "no machine named {name} on this host"
@@ -606,6 +664,13 @@ impl WebProxy {
                 "{name}'s provider reports the address {address}, which is not a machine's"
             )));
         }
+        Ok(address)
+    }
+
+    /// Where a request for `name` on `port` goes: the running machine's address, when the
+    /// machine declares the port. It never starts a machine.
+    pub(crate) async fn resolve(&self, name: &str, port: u16) -> Result<SocketAddr, Refusal> {
+        let address = self.resolve_running(name).await?;
         let state = self.state();
         let routes = state.known.get(name).and_then(|k| k.routes.as_ref());
         let Some(routes) = routes else {
@@ -620,5 +685,43 @@ impl WebProxy {
             )));
         }
         Ok(SocketAddr::new(address, port))
+    }
+
+    /// Where a mux request for `name` and `target` (service name or guest port) goes. It never
+    /// starts a machine and returns `(target_addr, guest_port)`.
+    pub(crate) async fn resolve_mux(
+        &self,
+        name: &str,
+        target: &MuxTarget,
+    ) -> Result<(SocketAddr, u16), Refusal> {
+        let address = self.resolve_running(name).await?;
+        let state = self.state();
+        let routes = state.known.get(name).and_then(|k| k.routes.as_ref());
+        let Some(routes) = routes else {
+            return Err(Refusal::Unavailable(format!(
+                "the routes {name} declares are not read yet; reload in 30 seconds"
+            )));
+        };
+        let port = match target {
+            MuxTarget::Port(port) => {
+                if !routes.iter().any(|r| r.port == *port) {
+                    return Err(Refusal::Undeclared(format!(
+                        "{name} declares no service on port {port}; add \"<service> {port}\" to ~/{} inside the machine",
+                        routes::GUEST_PATH
+                    )));
+                }
+                *port
+            }
+            MuxTarget::Service(service) => {
+                let Some(route) = routes.iter().find(|r| r.name == *service) else {
+                    return Err(Refusal::Undeclared(format!(
+                        "{name} declares no service named {service}; add \"{service} <port>\" to ~/{} inside the machine",
+                        routes::GUEST_PATH
+                    )));
+                };
+                route.port
+            }
+        };
+        Ok((SocketAddr::new(address, port), port))
     }
 }

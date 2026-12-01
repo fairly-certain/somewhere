@@ -10,7 +10,7 @@ use tokio::net::{TcpListener, TcpStream};
 use super::serve;
 use super::tests::{
     LOCAL, LOCAL_V6, files, free_port, get, guest, has_v6_loopback, head, machine, opened, proxy,
-    through, world,
+    through, through_mux, world,
 };
 
 #[test]
@@ -644,4 +644,156 @@ async fn slow_refresh_does_not_overwrite_newer_listed_cache_entry() {
         matches!(after, Err(super::proxy::Refusal::Unavailable(_))),
         "older refresh overwrote newer listed() snapshot: {after:?}"
     );
+}
+
+#[tokio::test]
+async fn sw_localhost_and_realm_hosts_route_and_strip_broad_cookie_domains() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let _ = head(&mut stream).await;
+                let reply = concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Set-Cookie: sid=1; Path=/; Domain=.sw.localhost; HttpOnly\r\n",
+                    "Set-Cookie: org=2; Domain=.acme.sw.localhost; Path=/\r\n",
+                    "Set-Cookie: exact=3; Domain=int-1.acme.sw.localhost; Path=/\r\n",
+                    "Content-Length: 2\r\n",
+                    "Connection: close\r\n\r\n",
+                    "ok"
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+
+    let (proxy, _) = proxy(vec![machine("int-1", LOCAL, true)], false);
+    proxy
+        .refresh(&files(&[("int-1", Ok(format!("web {port}")))]), false)
+        .await;
+
+    let reply = through(proxy.clone(), port, |at| async move {
+        let mut stream = TcpStream::connect(at).await.unwrap();
+        let req = format!(
+            "GET / HTTP/1.1\r\nHost: int-1.acme.sw.localhost:{port}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        stream.read_to_string(&mut out).await.unwrap();
+        out
+    })
+    .await;
+
+    assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
+    let lower = reply.to_ascii_lowercase();
+    assert!(
+        lower.contains("set-cookie: sid=1; path=/; httponly"),
+        "expected broad .sw.localhost domain to be stripped: {reply}"
+    );
+    assert!(
+        lower.contains("set-cookie: org=2; path=/"),
+        "expected broad .acme.sw.localhost domain to be stripped: {reply}"
+    );
+    assert!(
+        lower.contains("set-cookie: exact=3; domain=int-1.acme.sw.localhost; path=/"),
+        "expected exact machine host domain to be preserved: {reply}"
+    );
+    assert!(
+        !lower.contains("domain=.sw.localhost") && !lower.contains("domain=.acme.sw.localhost"),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn mux_listener_routes_by_service_or_port_and_survives_direct_port_conflict() {
+    let guest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let guest_port = guest_listener.local_addr().unwrap().port();
+    guest(guest_listener, "MUX");
+
+    let (proxy, _) = proxy(vec![machine("int-7", LOCAL, true)], false);
+    proxy
+        .refresh(&files(&[("int-7", Ok(format!("web {guest_port}")))]), false)
+        .await;
+
+    let answers = through_mux(proxy, |at| async move {
+        let mux_port = at.port();
+        [
+            get(at, &format!("web--int-7.sw.localhost:{mux_port}")).await,
+            get(at, &format!("web--int-7.acme.sw.localhost:{mux_port}")).await,
+            get(at, &format!("{guest_port}--int-7.sw.localhost:{mux_port}")).await,
+            get(at, &format!("missing--int-7.sw.localhost:{mux_port}")).await,
+            get(at, &format!("int-7.sw.localhost:{mux_port}")).await,
+            get(at, "evil.example.com").await,
+        ]
+    })
+    .await;
+
+    assert_eq!(answers[0].0, 200, "{}", answers[0].1);
+    assert!(
+        answers[0].1.starts_with("MUX web--int-7.sw.localhost"),
+        "{}",
+        answers[0].1
+    );
+    assert_eq!(answers[1].0, 200, "{}", answers[1].1);
+    assert!(
+        answers[1].1.starts_with("MUX web--int-7.acme.sw.localhost"),
+        "{}",
+        answers[1].1
+    );
+    assert_eq!(answers[2].0, 200, "{}", answers[2].1);
+    assert!(
+        answers[2]
+            .1
+            .starts_with(&format!("MUX {guest_port}--int-7.sw.localhost")),
+        "{}",
+        answers[2].1
+    );
+    assert_eq!(answers[3].0, 404, "{}", answers[3].1);
+    assert!(
+        answers[3].1.contains("no service named missing"),
+        "{}",
+        answers[3].1
+    );
+    assert_eq!(answers[4].0, 421, "{}", answers[4].1);
+    assert_eq!(answers[5].0, 421, "{}", answers[5].1);
+}
+
+#[tokio::test]
+async fn serving_mux_listener_binds_and_reports_mux_port_even_when_direct_port_conflicts() {
+    // Hold a port to simulate a conflicting host process; guest listens on another port.
+    let guest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let guest_port = guest_listener.local_addr().unwrap().port();
+    guest(guest_listener, "M");
+    let mux_port = free_port();
+
+    let (base, _, _) = world(vec![machine("int-mux", LOCAL, true)], true);
+    let proxy = Arc::new(base.with_loopback_guests().with_mux_port(Some(mux_port)));
+    // Refresh binds the mux port; guest_port is already held by guest_listener on 127.0.0.1,
+    // so direct binding conflicts while mux succeeds!
+    let status = proxy
+        .refresh(
+            &files(&[("int-mux", Ok(format!("web {guest_port}")))]),
+            false,
+        )
+        .await;
+    assert_eq!(status.mux_port, Some(mux_port));
+    assert!(status.mux_conflict.is_none());
+    assert!(
+        status.conflicts.iter().any(|c| c.port == guest_port),
+        "expected direct conflict on {guest_port}: {:?}",
+        status.conflicts
+    );
+
+    let addr = SocketAddr::new(LOCAL, mux_port);
+    let (code, body) = proxy
+        .serve_while(
+            async move { get(addr, &format!("web--int-mux.sw.localhost:{mux_port}")).await },
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert!(body.starts_with("M web--int-mux.sw.localhost"), "{body}");
 }

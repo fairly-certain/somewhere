@@ -23,7 +23,7 @@ pub(crate) struct Route {
 }
 
 /// Whether `name` is a service name: `[a-z][a-z0-9-]{0,30}`.
-fn service_name(name: &str) -> bool {
+pub(crate) fn service_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     (1..=31).contains(&bytes.len())
         && bytes[0].is_ascii_lowercase()

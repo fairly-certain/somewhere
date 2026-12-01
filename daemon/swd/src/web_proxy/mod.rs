@@ -50,7 +50,35 @@ const REASON_FAILED: Reason = Reason::new("SW_WEB_PROXY_FAILED");
 const STATUS_INPUT: &str =
     r#"{"type":"object","additionalProperties":false,"properties":{"reread":{"type":"boolean"}}}"#;
 const EMPTY_INPUT: &str = r#"{"type":"object","additionalProperties":false}"#;
-const OUTPUT_SCHEMA: &str = r#"{"type":"object","properties":{"installed":{"type":"boolean"},"running":{"type":"boolean"},"removed":{"type":"boolean"},"message":{"type":"string"},"serving":{"type":"boolean"},"ports":{"type":"array","items":{"type":"integer"}},"conflicts":{"type":"array"},"machines":{"type":"array"},"duplicates":{"type":"array"},"unlisted":{"type":"array"}}}"#;
+const OUTPUT_SCHEMA: &str = r#"{"type":"object","properties":{"installed":{"type":"boolean"},"running":{"type":"boolean"},"removed":{"type":"boolean"},"message":{"type":"string"},"serving":{"type":"boolean"},"ports":{"type":"array","items":{"type":"integer"}},"mux_port":{"type":"integer"},"mux_conflict":{"type":"string"},"conflicts":{"type":"array"},"machines":{"type":"array"},"duplicates":{"type":"array"},"unlisted":{"type":"array"}}}"#;
+
+/// Resolves the conflict-free loopback mux port from `SOMEWHERE_WEB_PROXY_MUX_PORT`.
+/// Unset defaults to [`proxy::DEFAULT_MUX_PORT`] (`7443`); `"0"` disables the mux listener.
+fn mux_port_from_env() -> Option<u16> {
+    match std::env::var("SOMEWHERE_WEB_PROXY_MUX_PORT") {
+        Err(_) => Some(proxy::DEFAULT_MUX_PORT),
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Some(proxy::DEFAULT_MUX_PORT);
+            }
+            if trimmed == "0" {
+                return None;
+            }
+            match trimmed.parse::<u16>().ok().filter(|p| *p >= 1024) {
+                Some(port) => Some(port),
+                None => {
+                    tracing::warn!(
+                        value = %trimmed,
+                        default = proxy::DEFAULT_MUX_PORT,
+                        "web-proxy.mux-port-invalid"
+                    );
+                    Some(proxy::DEFAULT_MUX_PORT)
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Op {
@@ -84,12 +112,19 @@ fn message(status: &proxy::Status) -> String {
     let mut line = if !status.serving {
         "this daemon does not serve the web proxy".to_owned()
     } else if status.ports.is_empty() {
-        "no local machine declares a web route".to_owned()
+        match status.mux_port {
+            Some(mux) => format!("serving <machine>.sw.localhost on 127.0.0.1 mux port {mux}"),
+            None => "no local machine declares a web route".to_owned(),
+        }
     } else {
-        format!(
-            "serving <machine>.localhost on 127.0.0.1 ports {}",
+        let mut base = format!(
+            "serving <machine>.sw.localhost on 127.0.0.1 ports {}",
             ports(&mut status.ports.iter().copied())
-        )
+        );
+        if let Some(mux) = status.mux_port {
+            base.push_str(&format!(" (mux {mux})"));
+        }
+        base
     };
     if !status.conflicts.is_empty() {
         line.push_str(&format!(
@@ -167,12 +202,11 @@ pub fn register(
         (crate::mirror::serve::PORT, "the Git mirror daemon"),
         (sw_federation::DEFAULT_PORT, "forged's tailnet listener"),
     ]);
-    let proxy = Arc::new(WebProxy::new(
-        Arc::new(instances.clone()),
-        clock,
-        serving,
-        reserved,
-    ));
+    let mux_port = serving.then(mux_port_from_env).flatten();
+    let proxy = Arc::new(
+        WebProxy::new(Arc::new(instances.clone()), clock, serving, reserved)
+            .with_mux_port(mux_port),
+    );
     let agent = legacy::Agent::new(runner, home);
     let specs: [(&str, Op, &str, &str, &str); 3] = [
         (
