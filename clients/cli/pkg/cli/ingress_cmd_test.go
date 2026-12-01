@@ -319,3 +319,77 @@ func TestIngressURLResolvesNamedServiceAndMux(t *testing.T) {
 		t.Fatalf("expected remote endpoint without peer ingress to fail")
 	}
 }
+
+func TestIngressProjectsEnrolledPeerEndpointsInListAndURL(t *testing.T) {
+	f := startTwelveVerbFakeDaemon(t)
+	localName := localHostName(config.Config{})
+	f.views["peers"] = []map[string]any{
+		{"daemon": "dmn_linux", "node": "linux-ws.tail.ts.net", "display_name": "linux-ws", "state": "enrolled"},
+		{"daemon": "dmn_revoked", "node": "old-box.tail.ts.net", "display_name": "old-box", "state": "revoked"},
+	}
+	f.views["endpoints"] = []map[string]any{
+		{"current": map[string]any{
+			"key":               localName + "/int-1/frontend",
+			"authority":         localName,
+			"provider_instance": "local",
+			"machine":           "int-1",
+			"service":           "frontend",
+			"port":              30000,
+			"protocol":          "http",
+			"state":             "running",
+		}},
+		{"current": map[string]any{
+			"key":               "linux-ws/int-peer/frontend",
+			"authority":         "linux-ws",
+			"provider_instance": "local",
+			"machine":           "int-peer",
+			"service":           "frontend",
+			"port":              30000,
+			"protocol":          "http",
+			"state":             "running",
+		}},
+		{"current": map[string]any{
+			"key":               "old-box/int-revoked/frontend",
+			"authority":         "old-box",
+			"provider_instance": "local",
+			"machine":           "int-revoked",
+			"service":           "frontend",
+			"port":              30000,
+			"protocol":          "http",
+			"state":             "running",
+		}},
+	}
+
+	listOut, _, err := f.run(nil, "ingress", "list")
+	if err != nil {
+		t.Fatalf("ingress list failed: %v", err)
+	}
+	for _, want := range []string{
+		"http://int-1.sw.localhost:30000/",
+		"http://int-peer.linux-ws.sw.localhost:30000/",
+		"(remote: old-box)",
+	} {
+		if !strings.Contains(listOut, want) {
+			t.Fatalf("ingress list missing %q:\n%s", want, listOut)
+		}
+	}
+	if strings.Contains(listOut, "int-revoked.old-box.sw.localhost") {
+		t.Fatalf("revoked peer should not project a peer sw.localhost URL:\n%s", listOut)
+	}
+
+	peerURL, _, err := f.run(nil, "ingress", "url", "int-peer", "frontend")
+	if err != nil {
+		t.Fatalf("ingress url for enrolled peer failed: %v", err)
+	}
+	if strings.TrimSpace(peerURL) != "http://int-peer.linux-ws.sw.localhost:30000/" {
+		t.Fatalf("unexpected peer URL: %q", peerURL)
+	}
+
+	peerMuxURL, _, err := f.run(nil, "ingress", "url", "int-peer", "frontend", "--mux")
+	if err != nil {
+		t.Fatalf("ingress url --mux for enrolled peer failed: %v", err)
+	}
+	if strings.TrimSpace(peerMuxURL) != "http://30000--int-peer.linux-ws.sw.localhost:7480/" {
+		t.Fatalf("unexpected peer mux URL: %q", peerMuxURL)
+	}
+}

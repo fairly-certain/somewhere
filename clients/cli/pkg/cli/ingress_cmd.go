@@ -103,6 +103,130 @@ func projectPinnedURL(ep ingressServiceEndpoint, local bool) string {
 	return fmt.Sprintf("http://localhost:%d/", ep.Port)
 }
 
+// projectPeerEndpointURL computes the canonical viewer-local URL for a ServiceEndpoint owned
+// by an enrolled Tailnet peer (`http://<machine>.<peer>[.<realm>].sw.localhost:<port>/`).
+func projectPeerEndpointURL(ep ingressServiceEndpoint, peerLabel string) string {
+	peerLabel = sanitizeDNSLabel(peerLabel)
+	if peerLabel == "" || strings.TrimSpace(ep.Machine) == "" || ep.Port < 1 || ep.Port > 65535 {
+		return ""
+	}
+	scheme := "http"
+	if strings.EqualFold(strings.TrimSpace(ep.Protocol), "https") {
+		scheme = "https"
+	}
+	return fmt.Sprintf("%s://%s:%d/", scheme, swPeerLocalhostDomain(ep.Machine, peerLabel, ep.Realm), ep.Port)
+}
+
+// projectPeerMuxEndpointURL computes the conflict-free mux URL for a peer ServiceEndpoint.
+func projectPeerMuxEndpointURL(ep ingressServiceEndpoint, peerLabel string, muxPort int) string {
+	peerLabel = sanitizeDNSLabel(peerLabel)
+	if peerLabel == "" || muxPort < 1 || muxPort > 65535 || strings.TrimSpace(ep.Machine) == "" || ep.Port < 1 || ep.Port > 65535 {
+		return ""
+	}
+	return fmt.Sprintf("http://%d--%s:%d/", ep.Port, swPeerLocalhostDomain(ep.Machine, peerLabel, ep.Realm), muxPort)
+}
+
+func swPeerLocalhostDomain(machine, peerLabel, realm string) string {
+	machine = strings.TrimSpace(machine)
+	peerLabel = strings.TrimSpace(peerLabel)
+	realm = strings.TrimSpace(realm)
+	if realm != "" {
+		return machine + "." + peerLabel + "." + realm + ".sw.localhost"
+	}
+	return machine + "." + peerLabel + ".sw.localhost"
+}
+
+func sanitizeDNSLabel(raw string) string {
+	var b strings.Builder
+	prevDash := false
+	for _, r := range strings.TrimSpace(raw) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			prevDash = false
+		case r >= 'A' && r <= 'Z':
+			b.WriteRune(r + ('a' - 'A'))
+			prevDash = false
+		case b.Len() > 0 && !prevDash:
+			b.WriteByte('-')
+			prevDash = true
+		}
+		if b.Len() >= 63 {
+			break
+		}
+	}
+	return strings.TrimRight(b.String(), "-")
+}
+
+// loadEnrolledPeerLabels reads swd's peers View (best-effort) and maps each enrolled peer's
+// display_name, node short-name, and daemon ID to its normalized DNS label.
+func loadEnrolledPeerLabels(cmd *cobra.Command, daemon daemonPaths) map[string]string {
+	out := map[string]string{}
+	view, err := observe(cmd, daemon, viewPeers, false)
+	if err != nil {
+		return out
+	}
+	for _, raw := range view.Rows {
+		var row struct {
+			Daemon      string `json:"daemon"`
+			Node        string `json:"node"`
+			DisplayName string `json:"display_name"`
+			State       string `json:"state"`
+			Current     *struct {
+				Daemon      string `json:"daemon"`
+				Node        string `json:"node"`
+				DisplayName string `json:"display_name"`
+				State       string `json:"state"`
+			} `json:"current"`
+		}
+		if json.Unmarshal(raw, &row) != nil {
+			continue
+		}
+		daemonID, node, display, state := row.Daemon, row.Node, row.DisplayName, row.State
+		if row.Current != nil {
+			if daemonID == "" {
+				daemonID = row.Current.Daemon
+			}
+			if node == "" {
+				node = row.Current.Node
+			}
+			if display == "" {
+				display = row.Current.DisplayName
+			}
+			if state == "" {
+				state = row.Current.State
+			}
+		}
+		if strings.EqualFold(state, "revoked") {
+			continue
+		}
+		nodeShort, _, _ := strings.Cut(strings.TrimSpace(node), ".")
+		label := sanitizeDNSLabel(display)
+		if label == "" {
+			label = sanitizeDNSLabel(nodeShort)
+		}
+		if label == "" {
+			label = sanitizeDNSLabel(daemonID)
+		}
+		if label == "" {
+			continue
+		}
+		for _, alias := range []string{daemonID, node, nodeShort, display, label} {
+			if k := strings.ToLower(strings.TrimSpace(alias)); k != "" {
+				out[k] = label
+			}
+		}
+	}
+	return out
+}
+
+func peerLabelForAuthority(authority string, peerLabels map[string]string) string {
+	if len(peerLabels) == 0 {
+		return ""
+	}
+	return peerLabels[strings.ToLower(strings.TrimSpace(authority))]
+}
+
 func swLocalhostDomain(machine, realm string) string {
 	machine = strings.TrimSpace(machine)
 	realm = strings.TrimSpace(realm)
@@ -193,8 +317,9 @@ func newIngressListCommand(options *globalOptions, daemon daemonPaths) *cobra.Co
 				return err
 			}
 			localAuthority := localHostName(options.config)
+			peerLabels := loadEnrolledPeerLabels(cmd, daemon)
 			return printObserved(cmd, options.format, view, func(w io.Writer) error {
-				return renderIngressEndpointsTable(w, rows, 0, localAuthority)
+				return renderIngressEndpointsTable(w, rows, 0, localAuthority, peerLabels)
 			})
 		},
 	}
@@ -256,16 +381,24 @@ func newIngressURLCommand(options *globalOptions, daemon daemonPaths) *cobra.Com
 			}
 			localAuthority := localHostName(options.config)
 			local := endpointIsLocal(ep, localAuthority)
-			if !local {
-				return printRefusal(cmd, options.format, clierror.New("SW_INGRESS_REMOTE_UNAVAILABLE", fmt.Sprintf("endpoint %s/%s is owned by remote host %s; local .sw.localhost projection requires Phase 2 peer ingress", ep.Machine, ep.Service, ep.Authority)))
-			}
 			resolvedMuxPort := muxPort
 			if resolvedMuxPort == 0 {
 				resolvedMuxPort = defaultIngressMuxPort
 			}
-			directURL := projectEndpointURL(ep, true)
-			muxURL := projectMuxEndpointURL(ep, resolvedMuxPort, true)
-			pinnedURL := projectPinnedURL(ep, true)
+			var directURL, muxURL, pinnedURL string
+			if local {
+				directURL = projectEndpointURL(ep, true)
+				muxURL = projectMuxEndpointURL(ep, resolvedMuxPort, true)
+				pinnedURL = projectPinnedURL(ep, true)
+			} else {
+				peerLabels := loadEnrolledPeerLabels(cmd, daemon)
+				peerLabel := peerLabelForAuthority(ep.Authority, peerLabels)
+				if peerLabel == "" {
+					return printRefusal(cmd, options.format, clierror.New("SW_INGRESS_REMOTE_UNAVAILABLE", fmt.Sprintf("endpoint %s/%s is owned by remote host %s which is not an enrolled Tailnet peer", ep.Machine, ep.Service, ep.Authority)))
+				}
+				directURL = projectPeerEndpointURL(ep, peerLabel)
+				muxURL = projectPeerMuxEndpointURL(ep, peerLabel, resolvedMuxPort)
+			}
 			chosen := directURL
 			if useMux && muxURL != "" {
 				chosen = muxURL
@@ -606,13 +739,13 @@ func renderIngressStatus(w io.Writer, res ingressObserved) error {
 		if _, err := fmt.Fprintln(w, "\nEndpoints:"); err != nil {
 			return err
 		}
-		return renderIngressEndpointsTable(w, res.Rows, muxPort, "")
+		return renderIngressEndpointsTable(w, res.Rows, muxPort, "", nil)
 	}
 	_, err := fmt.Fprintln(w, "\nEndpoints: none")
 	return err
 }
 
-func renderIngressEndpointsTable(w io.Writer, rows []ingressServiceEndpoint, muxPort int, localAuthority string) error {
+func renderIngressEndpointsTable(w io.Writer, rows []ingressServiceEndpoint, muxPort int, localAuthority string, peerLabels map[string]string) error {
 	if len(rows) == 0 {
 		_, err := fmt.Fprintln(w, "No service endpoints observed.")
 		return err
@@ -637,14 +770,21 @@ func renderIngressEndpointsTable(w io.Writer, rows []ingressServiceEndpoint, mux
 	for _, ep := range sorted {
 		local := endpointIsLocal(ep, localAuthority)
 		projected := projectEndpointURL(ep, local)
+		if projected == "" && !local {
+			if peerLabel := peerLabelForAuthority(ep.Authority, peerLabels); peerLabel != "" {
+				projected = projectPeerEndpointURL(ep, peerLabel)
+			}
+		}
 		if projected == "" {
 			if ep.Authority != "" {
 				projected = "(remote: " + ep.Authority + ")"
 			} else {
 				projected = "-"
 			}
-		} else if muxURL := projectMuxEndpointURL(ep, muxPort, local); muxURL != "" && ep.HostRewrite == "localhost" {
-			projected += " (host=localhost)"
+		} else if local {
+			if muxURL := projectMuxEndpointURL(ep, muxPort, local); muxURL != "" && ep.HostRewrite == "localhost" {
+				projected += " (host=localhost)"
+			}
 		}
 		pinCol := "-"
 		if pinned := projectPinnedURL(ep, local); pinned != "" {

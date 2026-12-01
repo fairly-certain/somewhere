@@ -15,6 +15,24 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// lookupEndpointsServicePort resolves a declared guest route service name (such as storybook
+// or mailpit) from swd's abstract endpoints View when not listed in local somewhere.toml.
+func lookupEndpointsServicePort(cmd *cobra.Command, daemon daemonPaths, machine, service string) (int, bool) {
+	view, err := observe(cmd, daemon, viewEndpoints, false)
+	if err != nil {
+		return 0, false
+	}
+	rows, err := values[ingressServiceEndpoint](view)
+	if err != nil {
+		return 0, false
+	}
+	ep, err := selectIngressEndpoint(rows, machine, service, 0)
+	if err != nil || ep.Port < 1 || ep.Port > 65535 {
+		return 0, false
+	}
+	return ep.Port, true
+}
+
 func newOpenCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	var (
 		port        int
@@ -44,14 +62,22 @@ func newOpenCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			targetMachine := strings.TrimSpace(machineFlag)
 			resolvedPort := port
+			namedService := ""
 			if len(args) == 1 && strings.TrimSpace(args[0]) != "" {
 				arg := strings.TrimSpace(args[0])
 				if n, err := strconv.Atoi(arg); err == nil && n >= 1 && n <= 65535 {
 					resolvedPort = n
 				} else if svcPort, ok := lookupProjectServicePort(arg); ok {
 					resolvedPort = svcPort
-				} else if targetMachine == "" {
+				} else if targetMachine != "" {
+					namedService = arg
+				} else {
 					targetMachine = arg
+				}
+			}
+			if resolvedPort == 0 && namedService != "" {
+				if epPort, ok := lookupEndpointsServicePort(cmd, daemon, targetMachine, namedService); ok {
+					resolvedPort = epPort
 				}
 			}
 			if resolvedPort == 0 {

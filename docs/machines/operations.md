@@ -118,7 +118,8 @@ conflicts, and active pins through `swd`'s ingress family:
 
 ```sh
 sw ingress status --reread            # live proxy status, conflicts, pins, and viewer-projected URLs
-sw ingress list                       # read swd's abstract endpoints View (URLs projected per viewer)
+sw ingress list                       # read swd's abstract endpoints View (local + enrolled peers)
+sw ingress url <machine> [service]    # resolve a named service (or --mux) from the endpoints View
 sw ingress pin <machine> --port 3000  # bind bare http://localhost:3000/ to this machine's Generation
 sw ingress unpin --port 3000          # release bare http://localhost:3000/
 ```
@@ -144,12 +145,17 @@ can refuse the new host name. Replace the machine for those: existing machines a
 `http://<machine>.sw.test:<port>/` still reaches the guest directly from this host, but it is not
 a secure context.
 
-**Another computer.** `swd` publishes abstract `ServiceEndpoint` facts (authority, provider
-instance, machine, Generation, service, port, protocol, exposure — never hardcoded `.localhost`
-URLs) into the `endpoints` View so each viewer projects the URL that works from its own location.
-Local `.sw.localhost` links are projected only on the machine's owning host; `sw fleet` and
-`sw ingress list` blank local-only `.localhost` links for machines owned by another authority.
-Cross-host peer tunnelling is planned for Unified Ingress Phase 2.
+**Another computer & cloud sandboxes.** `swd` replicates abstract `ServiceEndpoint` facts
+(authority, provider instance, machine, Generation, service, port, protocol, exposure — never
+hardcoded `.localhost` URLs) in the `endpoints` View across enrolled Tailnet peers. Each viewer's
+`swd` proxies local VMs (`http://<machine>.sw.localhost:<port>/`), enrolled Tailnet peer VMs
+(`http://<machine>.<peer>.sw.localhost:<port>/` or mux `http://<port>--<machine>.<peer>.sw.localhost:7480/`
+over `GET /v1/peers/tunnel` with Tailscale `WhoIs`, Generation check, and hop-limit guard), and
+cloud sandbox HTTP(S) previews under the same `*.sw.localhost` parent domain with server-side
+credential injection, `Set-Cookie` parent-domain stripping, and no server-side redirect following.
+Browser `GET` requests to a stopped machine serve a `503` Wake-on-HTTP interstitial and never wake
+automatically; clicking **Start** submits a CSRF-verified `POST` (`machine.start.v1`). Un-enrolled
+authorities' endpoints remain blanked rather than emitting broken `.localhost` links.
 
 ## Secrets
 
