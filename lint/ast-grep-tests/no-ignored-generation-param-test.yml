@@ -1,0 +1,24 @@
+id: no-ignored-generation-param
+valid:
+  - |
+    fn resolve_tcp_target(machine: &str, generation: Option<String>) -> Option<String> {
+        generation.or_else(|| Some(machine.to_owned()))
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn stub(_generation: Option<&str>) {}
+    }
+invalid:
+  - |
+    fn resolve_tcp_target(machine: &str, _generation: Option<String>) -> Option<String> {
+        Some(machine.to_owned())
+    }
+  - |
+    fn dial_peer(owner: &str, _expected_generation: Option<&str>) -> String {
+        owner.to_owned()
+    }
+  - |
+    fn check_pin(_machine_generation: Option<&str>) -> bool {
+        true
+    }

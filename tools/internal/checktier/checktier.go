@@ -807,28 +807,33 @@ func tsTestTargets(files []string) []string {
 	return out
 }
 
-const wiringCheckPattern = "^Test(DockerSocketFallbackParity|ComputeProviderPackageScriptsAndCLIWiring)$"
+const wiringCheckPattern = "^Test(DockerSocketFallbackParity|ComputeProviderPackageScriptsAndCLIWiring|RecurringCapabilitiesNotSubmittedByCLI)$"
 
 // wiringChecks runs fast cross-lane parity tests whenever a change touches files whose
 // invariants span lanes (CLI init Docker discovery vs sw-kind-docker socket candidates;
-// compute provider bundles vs CLI provider metadata).
+// compute provider bundles vs CLI provider metadata; recurring Rust capabilities vs CLI
+// root-intent submission).
 func wiringChecks(b planner, in Inputs) {
 	var matched []string
 	for _, f := range in.Changed {
 		if f == "clients/cli/pkg/cli/init_cmd.go" ||
 			f == "clients/cli/pkg/cli/machine.go" ||
-			strings.HasPrefix(f, "providers/compute/") {
+			strings.HasPrefix(f, "providers/compute/") ||
+			strings.HasPrefix(f, "clients/cli/pkg/cli/") ||
+			strings.HasPrefix(f, "clients/cli/pkg/capability/") ||
+			strings.HasPrefix(f, "families/") ||
+			strings.HasPrefix(f, "daemon/swd/src/") {
 			matched = append(matched, f)
 		}
 	}
 	if len(matched) == 0 {
 		return
 	}
-	b.say("Wiring: %s changed: cross-lane Docker socket and compute provider wiring checks", listed(matched))
+	b.say("Wiring: %s changed: cross-lane Docker socket, compute provider, and recurring-capability wiring checks", listed(matched))
 	b.add(Step{
 		Group: Go,
 		Dir:   "tools",
-		Why:   "cross-lane Docker socket parity and compute provider wiring",
+		Why:   "cross-lane Docker socket parity, compute provider wiring, and recurring-capability CLI guard",
 		Args:  []string{"go", "test", "./internal/checktier", "-run", wiringCheckPattern},
 	})
 }

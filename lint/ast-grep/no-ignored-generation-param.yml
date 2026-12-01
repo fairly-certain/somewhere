@@ -1,0 +1,36 @@
+# Generation is a kernel fencing token (core/kernel invariant). Silently prefixing a
+# `generation` parameter with `_` in non-test daemon, family, or core code drops fencing and
+# allows stale pins or peer tunnels to reach recreated VMs (caught in `serve/preview.rs` and
+# fixed in `75a4a33`). Verify the supplied Generation against the live resource Generation and
+# return `SW_INGRESS_PIN_STALE` (or the family's fencing reason) on mismatch.
+id: no-ignored-generation-param
+language: rust
+severity: error
+message: silently ignoring a Generation fencing parameter with a leading underscore
+note: Generation is a fencing token (core/kernel invariant). Verify it against the current resource Generation and return a stale/fencing error on mismatch instead of discarding it with `_generation`.
+files:
+  - "core/**/src/**/*.rs"
+  - "daemon/**/src/**/*.rs"
+  - "families/**/src/**/*.rs"
+ignores:
+  - "**/src/**/tests.rs"
+  - "**/src/**/tests_*.rs"
+  - "**/src/**/*_tests.rs"
+  - "**/src/**/test_*.rs"
+rule:
+  kind: parameter
+  has:
+    field: pattern
+    kind: identifier
+    regex: '^_(expected_|machine_|resource_|provider_|current_)?generation$'
+  not:
+    inside:
+      stopBy: end
+      follows:
+        kind: attribute_item
+        regex: '^#\[(cfg\((test\)|all\((.*, *)?test\b)|(tokio::)?test\b)'
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment

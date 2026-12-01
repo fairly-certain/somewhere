@@ -99,6 +99,7 @@ var crateTargets = map[string]Target{
 	"sw-claims":         {Make: []string{"rust-boundary"}},
 	"sw-conditions":     {Make: []string{"rust-boundary"}},
 	"sw-family-claims":  {GatesRun: []string{"^TestForgedRustOptimisedBinary"}},
+	"sw-family-ingress": {GatesRun: []string{"^TestForgedRustOptimisedBinary"}},
 	"sw-family-network": {GatesRun: []string{"^TestForgedRustOptimisedBinary"}},
 	"sw-family-work":    {Make: []string{"rust-boundary"}, GatesRun: []string{"^TestForgedRustOptimisedBinary"}},
 	"sw-compute":        {Sweep: everyFile, Kill: []string{All}},

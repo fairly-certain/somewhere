@@ -240,8 +240,12 @@ func TestWiringCheckScheduledInSmokeForCrossLaneFiles(t *testing.T) {
 	for _, changed := range []string{
 		"clients/cli/pkg/cli/init_cmd.go",
 		"clients/cli/pkg/cli/machine.go",
+		"clients/cli/pkg/cli/ingress_cmd.go",
+		"clients/cli/pkg/capability/names.gen.go",
 		"providers/compute/docker/src/socket.rs",
 		"providers/compute/boxlite/package.json",
+		"families/ingress/src/lib.rs",
+		"daemon/swd/src/web_proxy/mod.rs",
 	} {
 		plan := Choose(Smoke, Inputs{
 			Base:    "main",
