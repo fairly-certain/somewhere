@@ -53,7 +53,7 @@ const EMPTY_INPUT: &str = r#"{"type":"object","additionalProperties":false}"#;
 const OUTPUT_SCHEMA: &str = r#"{"type":"object","properties":{"installed":{"type":"boolean"},"running":{"type":"boolean"},"removed":{"type":"boolean"},"message":{"type":"string"},"serving":{"type":"boolean"},"ports":{"type":"array","items":{"type":"integer"}},"mux_port":{"type":"integer"},"mux_conflict":{"type":"string"},"conflicts":{"type":"array"},"machines":{"type":"array"},"duplicates":{"type":"array"},"unlisted":{"type":"array"}}}"#;
 
 /// Resolves the conflict-free loopback mux port from `SOMEWHERE_WEB_PROXY_MUX_PORT`.
-/// Unset defaults to [`proxy::DEFAULT_MUX_PORT`] (`7443`); `"0"` disables the mux listener.
+/// Unset defaults to [`proxy::DEFAULT_MUX_PORT`] (`7480`); `"0"` disables the mux listener.
 fn mux_port_from_env() -> Option<u16> {
     match std::env::var("SOMEWHERE_WEB_PROXY_MUX_PORT") {
         Err(_) => Some(proxy::DEFAULT_MUX_PORT),
@@ -182,6 +182,15 @@ impl Execute for Handler {
     }
 }
 
+/// Ports `swd` or its host services already own, never bound for a guest route or default mux.
+fn reserved_ports() -> BTreeMap<u16, &'static str> {
+    BTreeMap::from([
+        (crate::artifacts::PORT, "forged's artifact cache"),
+        (crate::mirror::serve::PORT, "the Git mirror daemon"),
+        (sw_federation::DEFAULT_PORT, "forged's tailnet listener"),
+    ])
+}
+
 /// Registers the three capabilities over the instances the composer holds and answers the
 /// proxy, which binds ports only when `serving`. A serving proxy's status read is followed
 /// from each start and recurs every 30 seconds.
@@ -197,11 +206,7 @@ pub fn register(
         |e: &dyn std::fmt::Display| SwdError::Failed(format!("the web proxy capabilities: {e}"));
     composer.adapter(ADAPTER);
     let instances = machines::Instances::of(composer.instances(), fallback_routes_path);
-    let reserved = BTreeMap::from([
-        (crate::artifacts::PORT, "forged's artifact cache"),
-        (crate::mirror::serve::PORT, "the Git mirror daemon"),
-        (sw_federation::DEFAULT_PORT, "forged's tailnet listener"),
-    ]);
+    let reserved = reserved_ports();
     let mux_port = serving.then(mux_port_from_env).flatten();
     let proxy = Arc::new(
         WebProxy::new(Arc::new(instances.clone()), clock, serving, reserved)
@@ -351,4 +356,20 @@ fn unreachable_warning(status: &proxy::Status) -> String {
         " Warning: the proxy could not reach {}.{cause}",
         unreachable.join(", ")
     )
+}
+
+#[cfg(test)]
+mod mod_tests {
+    use super::*;
+
+    #[test]
+    fn default_mux_port_does_not_collide_with_reserved_ports() {
+        let reserved = reserved_ports();
+        assert!(
+            !reserved.contains_key(&proxy::DEFAULT_MUX_PORT),
+            "DEFAULT_MUX_PORT {} collides with reserved port: {:?}",
+            proxy::DEFAULT_MUX_PORT,
+            reserved.get(&proxy::DEFAULT_MUX_PORT)
+        );
+    }
 }

@@ -702,7 +702,7 @@ mod tests {
     #[test]
     fn mux_hosts_parse_service_or_port_with_optional_realm() {
         assert_eq!(
-            parse_mux_host("web--int-9327.sw.localhost:7443"),
+            parse_mux_host("web--int-9327.sw.localhost:7480"),
             Some((
                 ParsedHost {
                     machine: "int-9327".into(),
@@ -714,7 +714,7 @@ mod tests {
             ))
         );
         assert_eq!(
-            parse_mux_host("30000--int-9327.acme.sw.localhost:7443"),
+            parse_mux_host("30000--int-9327.acme.sw.localhost:7480"),
             Some((
                 ParsedHost {
                     machine: "int-9327".into(),
@@ -725,11 +725,11 @@ mod tests {
                 MuxTarget::Port(30000),
             ))
         );
-        assert_eq!(parse_mux_host("80--int-9327.sw.localhost:7443"), None);
-        assert_eq!(parse_mux_host("int-9327.sw.localhost:7443"), None);
-        assert_eq!(parse_mux_host("web--int-9327.localhost:7443"), None);
+        assert_eq!(parse_mux_host("80--int-9327.sw.localhost:7480"), None);
+        assert_eq!(parse_mux_host("int-9327.sw.localhost:7480"), None);
+        assert_eq!(parse_mux_host("web--int-9327.localhost:7480"), None);
         assert_eq!(
-            parse_mux_host("Bad--int-9327.sw.localhost:7443"),
+            parse_mux_host("Bad--int-9327.sw.localhost:7480"),
             Some((
                 ParsedHost {
                     machine: "int-9327".into(),
@@ -740,8 +740,8 @@ mod tests {
                 MuxTarget::Service("bad".into()),
             ))
         );
-        assert_eq!(parse_mux_host("-bad--int-9327.sw.localhost:7443"), None);
-        assert_eq!(parse_mux_host("web---bad.sw.localhost:7443"), None);
+        assert_eq!(parse_mux_host("-bad--int-9327.sw.localhost:7480"), None);
+        assert_eq!(parse_mux_host("web---bad.sw.localhost:7480"), None);
     }
 
     #[test]

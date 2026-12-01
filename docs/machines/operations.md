@@ -92,7 +92,7 @@ domain, `swd` strips any upstream `Set-Cookie` `Domain` attribute broader than t
 host so cookies remain host-only.
 
 **How it works.** `swd` runs the web proxy. It listens on `127.0.0.1` and `::1` only, on each
-port that a machine on this host declares, plus a conflict-free loopback mux port (default `7443`,
+port that a machine on this host declares, plus a conflict-free loopback mux port (default `7480`,
 configurable via `SOMEWHERE_WEB_PROXY_MUX_PORT`, `0` to disable) serving
 `http://<service>--<machine>.sw.localhost:<mux>/` and `http://<port>--<machine>.sw.localhost:<mux>/`.
 It picks the machine from the `Host` header (returning `421` for unrecognised hosts to block DNS

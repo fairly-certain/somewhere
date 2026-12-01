@@ -39,7 +39,9 @@ pub(crate) const BIND: Ipv4Addr = Ipv4Addr::LOCALHOST;
 pub(crate) const BIND_V6: Ipv6Addr = Ipv6Addr::LOCALHOST;
 
 /// Default conflict-free loopback mux port for `<service>--<machine>[.<realm>].sw.localhost`.
-pub(crate) const DEFAULT_MUX_PORT: u16 = 7443;
+/// Kept distinct from `sw_federation::DEFAULT_PORT` (`7443`), `mirror::serve::PORT` (`9418`),
+/// and `artifacts::PORT` (`9419`).
+pub(crate) const DEFAULT_MUX_PORT: u16 = 7480;
 
 /// Which guest port a mux request targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
