@@ -149,6 +149,30 @@ impl PreviewUrlSlot {
     }
 }
 
+/// Returns whether `served` runs machines on this host (and therefore behind `swd`'s local
+/// `*.sw.localhost` web proxy), decided from data locality and host/channel bindings rather than
+/// provider kind names.
+fn is_local_served(
+    id: &sw_compute::InstanceId,
+    host: &sw_compute::InstanceId,
+    served: &crate::Served,
+) -> bool {
+    if let Some(locality) = served.data_locality.as_ref() {
+        if locality.residency == Some(sw_compute::DataResidency::Local)
+            || locality.jurisdiction == Some(sw_compute::DataJurisdiction::Local)
+        {
+            return true;
+        }
+        if locality.region.is_some()
+            || locality.residency.is_some()
+            || locality.jurisdiction.is_some()
+        {
+            return false;
+        }
+    }
+    id == host || served.channel
+}
+
 async fn resolve_with_instances(
     instances: &Instances,
     machine: &str,
@@ -255,10 +279,14 @@ async fn resolve_with_instances(
         Some(raw) => {
             let bare = raw.split_once('/').map_or(raw, |(ip, _)| ip);
             let parsed_ip = bare.parse::<std::net::IpAddr>().ok();
-            let host_url = match parsed_ip {
-                Some(std::net::IpAddr::V6(v6)) => format!("http://[{v6}]:{port}/"),
-                Some(std::net::IpAddr::V4(v4)) => format!("http://{v4}:{port}/"),
-                None => format!("http://{bare}:{port}/"),
+            let host_url = if is_local_served(&id, &instances.host, served) {
+                format!("http://{}.sw.localhost:{port}/", name.name)
+            } else {
+                match parsed_ip {
+                    Some(std::net::IpAddr::V6(v6)) => format!("http://[{v6}]:{port}/"),
+                    Some(std::net::IpAddr::V4(v4)) => format!("http://{v4}:{port}/"),
+                    None => format!("http://{bare}:{port}/"),
+                }
             };
             (
                 host_url,
@@ -609,7 +637,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolves_firecracker_cidr_ip_to_tcp_target() {
+    async fn resolves_firecracker_cidr_ip_to_sw_localhost_url_and_preserves_tcp_target() {
         let slot = make_slot(
             "firecracker",
             "local",
@@ -622,12 +650,67 @@ mod tests {
             .resolve("firecracker/int-9327", 30000, None, daemon.clone(), now)
             .await
             .unwrap();
-        assert_eq!(resolved.result.url, "http://172.16.0.14:30000/");
+        assert_eq!(resolved.result.url, "http://int-9327.sw.localhost:30000/");
         assert_eq!(resolved.tcp_target, Some(("172.16.0.14".to_owned(), 30000)));
         let target = slot
             .resolve_tcp_target("firecracker/int-9327", 30000, None, daemon, now)
             .await
             .unwrap();
         assert_eq!(target, ("172.16.0.14".to_owned(), 30000));
+    }
+
+    #[tokio::test]
+    async fn resolves_remote_residency_ip_to_direct_ip_url() {
+        let id = InstanceId::new("remote-eu").unwrap();
+        let mut by_id = BTreeMap::new();
+        by_id.insert(
+            id.clone(),
+            Served {
+                kind: ProviderKind::new("vps").unwrap(),
+                class: ProviderClass::EvidenceOnly,
+                inventory: Some(Arc::new(StaticInventory(vec![running_resource(
+                    "box-1",
+                    Some("203.0.113.10/24"),
+                )]))),
+                lifecycle: None,
+                provisioning: Provisioning::None,
+                ready: None,
+                guest: None,
+                idleness: Idleness::Reported,
+                captures: None,
+                executor: None,
+                preview: None,
+                channel: false,
+                restores: None,
+                data_locality: Some(sw_compute::DataLocality {
+                    region: Some("eu-west".into()),
+                    residency: Some(sw_compute::DataResidency::Eu),
+                    jurisdiction: None,
+                }),
+                cost: None,
+                economics: None,
+            },
+        );
+        let instances = Arc::new(Instances {
+            host: InstanceId::new("local").unwrap(),
+            host_name: "mac".into(),
+            by_id,
+            daemon: sw_compose::FamilyDaemonSlot::default(),
+            freshness: Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
+            target_guestd_version: None,
+            guestd_versions: std::sync::Mutex::new(BTreeMap::new()),
+            machine_contexts: std::sync::Mutex::new(Default::default()),
+            machine_contexts_path: None,
+        });
+        let slot = PreviewUrlSlot::new();
+        slot.bind(instances);
+        let now = test_ts();
+        let daemon = DaemonIdentity::alone(sw_kernel_types::DaemonId::from_parts(now, 1));
+        let resolved = slot
+            .resolve("vps/box-1", 5173, Some("remote-eu"), daemon, now)
+            .await
+            .unwrap();
+        assert_eq!(resolved.result.url, "http://203.0.113.10:5173/");
+        assert_eq!(resolved.tcp_target, Some(("203.0.113.10".to_owned(), 5173)));
     }
 }
