@@ -159,6 +159,12 @@ pub fn evaluate_with_alerts(
             .to_lowercase(),
         );
     }
+    if constraints.is_some_and(|c| c.allocation == sw_compute::Allocation::Enroll) {
+        reject(
+            ReasonCode::Capability,
+            "it only enrols existing machines and cannot allocate new ones".into(),
+        );
+    }
     for capability in &r.capabilities {
         if !row.capabilities.contains(capability) {
             reject(
@@ -637,6 +643,33 @@ mod tests {
 
     fn now() -> Timestamp {
         "2026-11-08T12:00:00Z".parse().expect("an instant")
+    }
+
+    #[test]
+    fn rejects_enrol_only_providers_even_when_capacity_is_configured() {
+        let mut enroll_only = row("fly-demo", Some(65536));
+        enroll_only.kind = "fly-machines".into();
+        enroll_only.constraints.as_mut().unwrap().allocation = Allocation::Enroll;
+
+        let candidate = evaluate(
+            &requirements(512),
+            &enroll_only,
+            HERE,
+            true,
+            &Ledger::empty("fly-demo"),
+            &Owned::default(),
+        );
+        assert!(
+            !candidate.accepted,
+            "enrol-only provider must not be accepted for allocation"
+        );
+        assert!(
+            candidate.reasons.iter().any(|reason| {
+                reason.code == ReasonCode::Capability && reason.detail.contains("enrols")
+            }),
+            "expected enrol-only capability rejection, got {:?}",
+            candidate.reasons
+        );
     }
 
     #[test]
