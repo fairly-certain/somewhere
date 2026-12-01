@@ -80,6 +80,10 @@ pub struct ContextIntegrationsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aws_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_source_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url_domain: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_file: Option<String>,

@@ -75,6 +75,8 @@ contexts:
       jenkins_url: https://jenkins.example
       registry_url: https://registry.example
       aws_profile: acme-dev
+      aws_source_profile: acme-base
+      aws_region: eu-west-1
     workspace_dir: /home/me/work
     idle_probe_ports:
       - 8080
@@ -114,6 +116,8 @@ contexts:
             jenkins_url: Some("https://jenkins.example".into()),
             registry_url: Some("https://registry.example".into()),
             aws_profile: Some("acme-dev".into()),
+            aws_source_profile: Some("acme-base".into()),
+            aws_region: Some("eu-west-1".into()),
             ..Default::default()
         })
     );

@@ -189,28 +189,49 @@ pub fn store_choice(config: &Config) -> Result<StoreChoice, SwdError> {
     }
 }
 
+/// Resolves the effective AWS session source from the active context's `integrations`
+/// (`aws_profile`, `aws_region`) when set, falling back to top-level `[aws]`.
+pub(crate) fn effective_aws_source(config: &Config, config_path: &Path) -> AwsSource {
+    let aws = &config.aws;
+    let integrations = crate::contexts::active_context(config_path, config, None)
+        .ok()
+        .and_then(|resolved| resolved.config)
+        .and_then(|ctx| ctx.integrations);
+    let profile = integrations
+        .as_ref()
+        .and_then(|i| i.aws_profile.as_deref())
+        .and_then(set)
+        .or_else(|| set(&aws.profile));
+    let region = integrations
+        .as_ref()
+        .and_then(|i| i.aws_region.as_deref())
+        .and_then(set)
+        .unwrap_or_else(|| aws.region.trim().to_owned());
+    AwsSource {
+        profile,
+        region,
+        ssh: set(&aws.source_ssh),
+        file: set(&aws.credentials_file).unwrap_or_else(|| "~/.aws/credentials".into()),
+        login_command: aws.login_command.clone(),
+    }
+}
+
 /// The family over the host: its store, HTTPS, the environment and the AWS source.
 pub fn family(
     config: &Config,
+    config_path: &Path,
     home: &Path,
     clock: Arc<dyn Clock>,
     runner: Arc<dyn ProcessRunner>,
 ) -> Result<Family, SwdError> {
     let web = Https::new().map_err(|e| SwdError::Failed(format!("the HTTPS client: {e}")))?;
-    let aws = &config.aws;
     let reach = Reach {
         store: store::open(&store_choice(config)?, runner.clone()),
         environment: Arc::new(HostEnvironment::new(home)),
         web: Arc::new(web),
         runner,
         clock,
-        aws: AwsSource {
-            profile: set(&aws.profile),
-            region: aws.region.trim().to_owned(),
-            ssh: set(&aws.source_ssh),
-            file: set(&aws.credentials_file).unwrap_or_else(|| "~/.aws/credentials".into()),
-            login_command: aws.login_command.clone(),
-        },
+        aws: effective_aws_source(config, config_path),
         gcloud_account: gcloud_account(home),
         contract_version: sw_contract::CONTRACT_VERSION,
     };
@@ -293,5 +314,30 @@ mod tests {
         );
         config.accounts.store = "vault".into();
         assert!(store_choice(&config).is_err());
+    }
+
+    #[test]
+    fn effective_aws_source_prefers_active_context_integrations() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+[aws]
+profile = "global-profile"
+region = "us-east-1"
+
+[contexts.work.integrations]
+aws_profile = "work-mfa"
+aws_source_profile = "work"
+aws_region = "eu-west-1"
+"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("active-context"), "work\n").unwrap();
+        let cfg = sw_config::load(&cfg_path).unwrap();
+        let source = effective_aws_source(&cfg, &cfg_path);
+        assert_eq!(source.profile.as_deref(), Some("work-mfa"));
+        assert_eq!(source.region, "eu-west-1");
     }
 }

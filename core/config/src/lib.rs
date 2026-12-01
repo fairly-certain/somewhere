@@ -250,6 +250,8 @@ pub struct Aws {
     #[serde(default)]
     pub profile: String,
     #[serde(default)]
+    pub source_profile: String,
+    #[serde(default)]
     pub region: String,
     #[serde(default)]
     pub source_ssh: String,
@@ -641,6 +643,7 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
     }
     const AWS_KEYS: &[&str] = &[
         "profile",
+        "source_profile",
         "region",
         "source_ssh",
         "credentials_file",

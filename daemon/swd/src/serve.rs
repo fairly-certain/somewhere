@@ -479,12 +479,19 @@ fn compose(
         &durability,
     )
     .map_err(composition_error)?;
-    let accounts = crate::accounts::family(config, &paths.home, clock.clone(), runner.clone())?;
+    let accounts = crate::accounts::family(
+        config,
+        &paths.config,
+        &paths.home,
+        clock.clone(),
+        runner.clone(),
+    )?;
+    let has_aws_profile = accounts.reach.aws.profile.is_some();
     sw_family_accounts::register(
         &mut composer,
         sw_family_accounts::Settings {
             observe_accounts_at_start: extras.observe_accounts_at_start(),
-            follow_aws_session: extras.follow_aws_session(!config.aws.profile.is_empty()),
+            follow_aws_session: extras.follow_aws_session(has_aws_profile),
         },
         accounts,
     )
