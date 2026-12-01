@@ -21,7 +21,10 @@ mod tests;
 #[cfg(test)]
 mod tests_ingress;
 #[cfg(test)]
+mod tests_phase2;
+#[cfg(test)]
 mod tests_serve;
+mod upstream;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -41,6 +44,7 @@ pub use ingress_runtime::InstancesRouteReader;
 pub(crate) use ingress_runtime::WebProxyIngress;
 pub use legacy::retire;
 pub use proxy::WebProxy;
+pub(crate) use upstream::{DaemonWakeController, FederationPeerDialer, PreviewCloudResolver};
 
 use crate::SwdError;
 

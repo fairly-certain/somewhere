@@ -585,7 +585,18 @@ fn compose(
         // The catalogue Views, which a replica folds whether or not this daemon runs machines.
         catalogue::views()?,
     ));
-    let preview_urls = preview::adapter(preview_slot, federation.clone());
+    web_proxy.attach_peer_dialer(Arc::new(crate::web_proxy::FederationPeerDialer(
+        federation.clone(),
+    )));
+    web_proxy.attach_cloud_resolver(Arc::new(crate::web_proxy::PreviewCloudResolver {
+        slot: preview_slot.clone(),
+        daemon: composer.daemon(),
+        clock: clock.clone(),
+    }));
+    web_proxy.attach_wake_controller(Arc::new(crate::web_proxy::DaemonWakeController {
+        daemon: composer.daemon(),
+    }));
+    let preview_urls = preview::adapter(preview_slot, federation.clone(), web_proxy.clone());
     sw_federation::register(&mut composer, &federation).map_err(composition_error)?;
     crate::readiness::register(
         &mut composer,

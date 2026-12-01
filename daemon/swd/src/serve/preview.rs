@@ -19,6 +19,8 @@ use sw_federation::{Federation, PeerPreviewAnswer, PeerPreviewBackend};
 use sw_kernel::{CapabilityName, DaemonIdentity, EffectError, EffectFuture};
 use sw_transport::{PreviewUrlAnswer, PreviewUrls};
 
+use crate::web_proxy::WebProxy;
+
 #[derive(Debug)]
 struct Backend(Arc<PreviewUrlSlot>);
 
@@ -74,6 +76,7 @@ impl PeerPreviewBackend for Backend {
 struct Adapter {
     slot: Arc<PreviewUrlSlot>,
     federation: Arc<Federation>,
+    web_proxy: Arc<WebProxy>,
 }
 
 impl PreviewUrls for Adapter {
@@ -122,6 +125,45 @@ impl PreviewUrls for Adapter {
                         .peer_preview(&owner, &machine, port, instance.as_deref())
                         .await?;
                     if peer.has_tcp_target {
+                        let bare = peer
+                            .machine
+                            .rsplit_once('/')
+                            .map_or(peer.machine.as_str(), |(_, name)| name)
+                            .to_owned();
+                        if self.web_proxy.serving()
+                            && let Some(peer_label) = self.federation.peer_short_name(&owner).await
+                        {
+                            if self.web_proxy.ensure_port(port) {
+                                return Ok(PreviewUrlAnswer {
+                                    machine: peer.machine,
+                                    provider: peer.provider,
+                                    provider_instance: peer.provider_instance,
+                                    external_id: peer.external_id,
+                                    port: peer.port,
+                                    url: format!("http://{bare}.{peer_label}.sw.localhost:{port}/"),
+                                    launch_url: None,
+                                    token_protected: false,
+                                    requires_forward: false,
+                                    access: "tailnet_ingress".into(),
+                                });
+                            }
+                            if let Some(mux_port) = self.web_proxy.bound_mux_port() {
+                                return Ok(PreviewUrlAnswer {
+                                    machine: peer.machine,
+                                    provider: peer.provider,
+                                    provider_instance: peer.provider_instance,
+                                    external_id: peer.external_id,
+                                    port: peer.port,
+                                    url: format!(
+                                        "http://{port}--{bare}.{peer_label}.sw.localhost:{mux_port}/"
+                                    ),
+                                    launch_url: None,
+                                    token_protected: false,
+                                    requires_forward: false,
+                                    access: "tailnet_ingress_mux".into(),
+                                });
+                            }
+                        }
                         let local_port = self
                             .federation
                             .tunnels
@@ -167,7 +209,12 @@ impl PreviewUrls for Adapter {
 pub(super) fn adapter(
     slot: Arc<PreviewUrlSlot>,
     federation: Arc<Federation>,
+    web_proxy: Arc<WebProxy>,
 ) -> Arc<dyn PreviewUrls> {
     federation.set_preview_backend(Arc::new(Backend(slot.clone())));
-    Arc::new(Adapter { slot, federation })
+    Arc::new(Adapter {
+        slot,
+        federation,
+        web_proxy,
+    })
 }

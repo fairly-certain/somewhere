@@ -1,16 +1,84 @@
 //! `Host` header parsing, `Set-Cookie` parent-domain stripping, and optional `host=localhost`
 //! header rewrites for the local web proxy.
 
-use hyper::header::{self, HeaderMap, HeaderValue};
+use hyper::Request;
+use hyper::body::Incoming;
+use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 
 use super::proxy::MuxTarget;
 use super::routes;
 
-/// A validated `Host` header naming a local machine under `*.sw.localhost` or legacy `*.localhost`.
+/// The headers that belong to one connection and are not forwarded (RFC 9110, 7.6.1).
+const HOP_BY_HOP: [&str; 9] = [
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// Whether a request asks to upgrade its connection, as a WebSocket does.
+pub(crate) fn upgrading(headers: &HeaderMap) -> bool {
+    headers.contains_key(header::UPGRADE)
+        && headers
+            .get_all(header::CONNECTION)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+}
+
+/// Removes the hop-by-hop headers and the ones `Connection` names. An upgrade keeps
+/// `Connection: upgrade` and its `Upgrade` header, which the guest must see.
+pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap, upgrade: bool) {
+    let named: Vec<HeaderName> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|t| HeaderName::from_bytes(t.trim().as_bytes()).ok())
+        .collect();
+    let kept = upgrade
+        .then(|| headers.get(header::UPGRADE).cloned())
+        .flatten();
+    for name in named {
+        headers.remove(name);
+    }
+    for name in HOP_BY_HOP {
+        headers.remove(name);
+    }
+    if let Some(protocol) = kept {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        headers.insert(header::UPGRADE, protocol);
+    }
+}
+
+/// The request's target in origin form, `/path?query`, as a guest expects it from a browser.
+pub(crate) fn origin_form(request: &mut Request<Incoming>) {
+    if request.uri().authority().is_some() || request.uri().scheme().is_some() {
+        let path = request
+            .uri()
+            .path_and_query()
+            .map_or("/", |p| p.as_str())
+            .to_owned();
+        if let Ok(uri) = path.parse() {
+            *request.uri_mut() = uri;
+        }
+    }
+}
+
+/// A validated `Host` header naming a local or peer machine under `*.sw.localhost` or legacy `*.localhost`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedHost {
     pub(crate) machine: String,
-    #[allow(dead_code)]
+    /// Explicit enrolled peer short-name from 3-label `<machine>.<peer>.<realm>.sw.localhost`.
+    /// For 2-label `<machine>.<label>.sw.localhost`, `realm` holds `<label>` and the proxy checks
+    /// enrolled peers first before treating it as a local realm.
+    pub(crate) peer: Option<String>,
     pub(crate) realm: Option<String>,
     /// Normalized lowercase hostname without port or trailing dot (for `Set-Cookie` domain guard).
     pub(crate) hostname: String,
@@ -43,7 +111,8 @@ pub(crate) fn is_bare_localhost(host: &str) -> bool {
 
 /// Parses a `Host` header for a direct guest-port listener:
 /// - `<machine>.sw.localhost`
-/// - `<machine>.<realm>.sw.localhost`
+/// - `<machine>.<realm-or-peer>.sw.localhost`
+/// - `<machine>.<peer>.<realm>.sw.localhost`
 /// - `<machine>.localhost` (legacy alias)
 pub(crate) fn parse_direct_host(host: &str) -> Option<ParsedHost> {
     let hostname = normalize_host(host)?;
@@ -53,18 +122,30 @@ pub(crate) fn parse_direct_host(host: &str) -> Option<ParsedHost> {
     if let Some(prefix) = hostname.strip_suffix(".sw.localhost") {
         let mut labels = prefix.split('.');
         let machine = labels.next()?;
-        let realm = labels.next();
+        let second = labels.next();
+        let third = labels.next();
         if labels.next().is_some() || !routes::machine_name(machine) {
             return None;
         }
-        if let Some(r) = realm
-            && !routes::machine_name(r)
+        if let Some(s) = second
+            && !routes::machine_name(s)
         {
             return None;
         }
+        if let Some(t) = third
+            && !routes::machine_name(t)
+        {
+            return None;
+        }
+        let (peer, realm) = match (second, third) {
+            (Some(p), Some(r)) => (Some(p.to_owned()), Some(r.to_owned())),
+            (Some(r), None) => (None, Some(r.to_owned())),
+            (None, _) => (None, None),
+        };
         return Some(ParsedHost {
             machine: machine.to_owned(),
-            realm: realm.map(str::to_owned),
+            peer,
+            realm,
             hostname,
             legacy: false,
         });
@@ -76,6 +157,7 @@ pub(crate) fn parse_direct_host(host: &str) -> Option<ParsedHost> {
     let machine = machine.to_owned();
     Some(ParsedHost {
         machine,
+        peer: None,
         realm: None,
         hostname,
         legacy: true,
@@ -84,20 +166,26 @@ pub(crate) fn parse_direct_host(host: &str) -> Option<ParsedHost> {
 
 /// Parses a `Host` header for the conflict-free loopback mux listener:
 /// - `<service>--<machine>.sw.localhost`
-/// - `<service>--<machine>.<realm>.sw.localhost`
-/// - `<port>--<machine>.sw.localhost` (`port` in `1024..=65535`)
-/// - `<port>--<machine>.<realm>.sw.localhost`
+/// - `<service>--<machine>.<realm-or-peer>.sw.localhost`
+/// - `<service>--<machine>.<peer>.<realm>.sw.localhost`
+/// - `<port>--<machine>[.<peer>][.<realm>].sw.localhost` (`port` in `1024..=65535`)
 pub(crate) fn parse_mux_host(host: &str) -> Option<(ParsedHost, MuxTarget)> {
     let hostname = normalize_host(host)?;
     let prefix = hostname.strip_suffix(".sw.localhost")?;
     let mut labels = prefix.split('.');
     let first = labels.next()?;
-    let realm = labels.next();
+    let second = labels.next();
+    let third = labels.next();
     if labels.next().is_some() {
         return None;
     }
-    if let Some(r) = realm
-        && !routes::machine_name(r)
+    if let Some(s) = second
+        && !routes::machine_name(s)
+    {
+        return None;
+    }
+    if let Some(t) = third
+        && !routes::machine_name(t)
     {
         return None;
     }
@@ -113,10 +201,16 @@ pub(crate) fn parse_mux_host(host: &str) -> Option<(ParsedHost, MuxTarget)> {
     } else {
         return None;
     };
+    let (peer, realm) = match (second, third) {
+        (Some(p), Some(r)) => (Some(p.to_owned()), Some(r.to_owned())),
+        (Some(r), None) => (None, Some(r.to_owned())),
+        (None, _) => (None, None),
+    };
     Some((
         ParsedHost {
             machine: machine.to_owned(),
-            realm: realm.map(str::to_owned),
+            peer,
+            realm,
             hostname,
             legacy: false,
         },
@@ -255,8 +349,19 @@ mod tests {
             parse_direct_host("int-9327.acme.sw.localhost:30000"),
             Some(ParsedHost {
                 machine: "int-9327".into(),
+                peer: None,
                 realm: Some("acme".into()),
                 hostname: "int-9327.acme.sw.localhost".into(),
+                legacy: false,
+            })
+        );
+        assert_eq!(
+            parse_direct_host("int-9327.linux-ws.acme.sw.localhost:30000"),
+            Some(ParsedHost {
+                machine: "int-9327".into(),
+                peer: Some("linux-ws".into()),
+                realm: Some("acme".into()),
+                hostname: "int-9327.linux-ws.acme.sw.localhost".into(),
                 legacy: false,
             })
         );
@@ -275,7 +380,7 @@ mod tests {
         assert_eq!(machine_of("sw.localhost:30000"), None);
         assert_eq!(machine_of("int-9327.forge.test:30000"), None);
         assert_eq!(machine_of("a.b.localhost:30000"), None);
-        assert_eq!(machine_of("a.b.c.sw.localhost:30000"), None);
+        assert_eq!(machine_of("a.b.c.d.sw.localhost:30000"), None);
         assert_eq!(machine_of("localhost:30000"), None);
         assert_eq!(machine_of("[::1]:30000"), None);
         assert_eq!(machine_of("-bad.localhost"), None);
@@ -292,6 +397,7 @@ mod tests {
             Some((
                 ParsedHost {
                     machine: "int-9327".into(),
+                    peer: None,
                     realm: None,
                     hostname: "web--int-9327.sw.localhost".into(),
                     legacy: false,
@@ -304,11 +410,25 @@ mod tests {
             Some((
                 ParsedHost {
                     machine: "int-9327".into(),
+                    peer: None,
                     realm: Some("acme".into()),
                     hostname: "30000--int-9327.acme.sw.localhost".into(),
                     legacy: false,
                 },
                 MuxTarget::Port(30000),
+            ))
+        );
+        assert_eq!(
+            parse_mux_host("web--int-9327.linux-ws.acme.sw.localhost:7480"),
+            Some((
+                ParsedHost {
+                    machine: "int-9327".into(),
+                    peer: Some("linux-ws".into()),
+                    realm: Some("acme".into()),
+                    hostname: "web--int-9327.linux-ws.acme.sw.localhost".into(),
+                    legacy: false,
+                },
+                MuxTarget::Service("web".into()),
             ))
         );
         assert_eq!(parse_mux_host("80--int-9327.sw.localhost:7480"), None);
@@ -319,6 +439,7 @@ mod tests {
             Some((
                 ParsedHost {
                     machine: "int-9327".into(),
+                    peer: None,
                     realm: None,
                     hostname: "bad--int-9327.sw.localhost".into(),
                     legacy: false,
@@ -328,6 +449,7 @@ mod tests {
         );
         assert_eq!(parse_mux_host("-bad--int-9327.sw.localhost:7480"), None);
         assert_eq!(parse_mux_host("web---bad.sw.localhost:7480"), None);
+        assert_eq!(parse_mux_host("web--a.b.c.d.sw.localhost:7480"), None);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
@@ -17,6 +17,7 @@ use super::ingress_runtime::ActivePin;
 use super::machines::{Listed, Listing, Machines, ReadRoutes};
 pub(crate) use super::net::{DEFAULT_MUX_PORT, bind, guest_address};
 use super::routes::{self, HostRewrite, Route};
+use super::upstream::{CloudResolver, PeerDialer, WakeController, new_wake_secret};
 
 /// How long a per-request listing of the machines stands.
 const LISTING_TTL: SignedDuration = SignedDuration::from_secs(2);
@@ -177,7 +178,7 @@ pub struct WebProxy {
     /// Optional durable state file storing active bare `localhost:<port>` pins across restarts.
     pub(super) pins_path: Option<PathBuf>,
     /// Ports `forged` or its services use, never bound for a machine, with what uses them.
-    reserved: BTreeMap<u16, &'static str>,
+    pub(super) reserved: BTreeMap<u16, &'static str>,
     /// A test's guests listen on loopback; a machine's never do.
     loopback_guests: bool,
     state: Mutex<State>,
@@ -187,8 +188,12 @@ pub struct WebProxy {
     listing_flight: tokio::sync::Mutex<()>,
     /// One refresh at a time, so a slower one never overwrites a newer one's results.
     refreshing: tokio::sync::Mutex<()>,
-    changes: mpsc::UnboundedSender<Change>,
+    pub(super) changes: mpsc::UnboundedSender<Change>,
     pub(crate) inbox: Mutex<Option<mpsc::UnboundedReceiver<Change>>>,
+    pub(super) peer_dialer: OnceLock<Arc<dyn PeerDialer>>,
+    pub(super) cloud_resolver: OnceLock<Arc<dyn CloudResolver>>,
+    pub(super) wake_controller: OnceLock<Arc<dyn WakeController>>,
+    pub(super) wake_secret: [u8; 32],
 }
 
 impl std::fmt::Debug for WebProxy {
@@ -223,6 +228,7 @@ impl WebProxy {
         reserved: BTreeMap<u16, &'static str>,
     ) -> Self {
         let (changes, inbox) = mpsc::unbounded_channel();
+        let wake_secret = new_wake_secret(clock.as_ref());
         Self {
             machines,
             clock,
@@ -237,6 +243,10 @@ impl WebProxy {
             refreshing: tokio::sync::Mutex::new(()),
             changes,
             inbox: Mutex::new(Some(inbox)),
+            peer_dialer: OnceLock::new(),
+            cloud_resolver: OnceLock::new(),
+            wake_controller: OnceLock::new(),
+            wake_secret,
         }
     }
 
@@ -607,7 +617,7 @@ impl WebProxy {
     }
 
     /// Verifies that `name` is running with a routable guest address, without waking it.
-    async fn resolve_running(&self, name: &str) -> Result<IpAddr, Refusal> {
+    pub(super) async fn resolve_running(&self, name: &str) -> Result<IpAddr, Refusal> {
         let Some(machine) = self.listed(name).await? else {
             return Err(Refusal::NotFound(format!(
                 "no machine named {name} on this host"
@@ -659,47 +669,5 @@ impl WebProxy {
             )));
         };
         Ok((SocketAddr::new(address, port), route.host_rewrite))
-    }
-
-    /// Where a mux request for `name` and `target` (service name or guest port) goes. It never
-    /// starts a machine and returns `(target_addr, guest_port, host_rewrite)`.
-    pub(crate) async fn resolve_mux(
-        &self,
-        name: &str,
-        target: &MuxTarget,
-    ) -> Result<(SocketAddr, u16, HostRewrite), Refusal> {
-        let address = self.resolve_running(name).await?;
-        let state = self.state();
-        let routes = state.known.get(name).and_then(|k| k.routes.as_ref());
-        let Some(routes) = routes else {
-            return Err(Refusal::Unavailable(format!(
-                "the routes {name} declares are not read yet; reload in 30 seconds"
-            )));
-        };
-        let route = match target {
-            MuxTarget::Port(port) => {
-                let Some(route) = routes.iter().find(|r| r.port == *port) else {
-                    return Err(Refusal::Undeclared(format!(
-                        "{name} declares no service on port {port}; add \"<service> {port}\" to ~/{} inside the machine",
-                        routes::GUEST_PATH
-                    )));
-                };
-                route
-            }
-            MuxTarget::Service(service) => {
-                let Some(route) = routes.iter().find(|r| r.name == *service) else {
-                    return Err(Refusal::Undeclared(format!(
-                        "{name} declares no service named {service}; add \"{service} <port>\" to ~/{} inside the machine",
-                        routes::GUEST_PATH
-                    )));
-                };
-                route
-            }
-        };
-        Ok((
-            SocketAddr::new(address, route.port),
-            route.port,
-            route.host_rewrite,
-        ))
     }
 }

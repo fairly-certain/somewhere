@@ -21,8 +21,8 @@ use sw_kernel::{
 };
 
 use super::machines::{Instances, ReadRoutes};
-use super::proxy::{Refusal, Slot, WebProxy};
-use super::routes::HostRewrite;
+use super::proxy::{MuxTarget, Refusal, Slot, WebProxy};
+use super::routes::{self, HostRewrite};
 
 /// One active bare `localhost:<port>` pin bound to a machine's resource Generation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +289,48 @@ impl WebProxy {
             .await
             .map_err(PinResolution::Refused)?;
         Ok((pin.machine, addr, rewrite))
+    }
+
+    /// Where a mux request for `name` and `target` (service name or guest port) goes. It never
+    /// starts a machine and returns `(target_addr, guest_port, host_rewrite)`.
+    pub(crate) async fn resolve_mux(
+        &self,
+        name: &str,
+        target: &MuxTarget,
+    ) -> Result<(SocketAddr, u16, HostRewrite), Refusal> {
+        let address = self.resolve_running(name).await?;
+        let state = self.state();
+        let routes = state.known.get(name).and_then(|k| k.routes.as_ref());
+        let Some(routes) = routes else {
+            return Err(Refusal::Unavailable(format!(
+                "the routes {name} declares are not read yet; reload in 30 seconds"
+            )));
+        };
+        let route = match target {
+            MuxTarget::Port(port) => {
+                let Some(route) = routes.iter().find(|r| r.port == *port) else {
+                    return Err(Refusal::Undeclared(format!(
+                        "{name} declares no service on port {port}; add \"<service> {port}\" to ~/{} inside the machine",
+                        routes::GUEST_PATH
+                    )));
+                };
+                route
+            }
+            MuxTarget::Service(service) => {
+                let Some(route) = routes.iter().find(|r| r.name == *service) else {
+                    return Err(Refusal::Undeclared(format!(
+                        "{name} declares no service named {service}; add \"{service} <port>\" to ~/{} inside the machine",
+                        routes::GUEST_PATH
+                    )));
+                };
+                route
+            }
+        };
+        Ok((
+            SocketAddr::new(address, route.port),
+            route.port,
+            route.host_rewrite,
+        ))
     }
 
     /// Produces an abstract `IngressSnapshot` (zero hardcoded `.localhost` URL strings) for

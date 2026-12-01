@@ -15,19 +15,24 @@ use futures_util::StreamExt as _;
 use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
 use hyper::body::Incoming;
-use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
+use hyper::header::{self, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
 use super::host::{
-    ParsedHost, is_bare_localhost, parse_direct_host, parse_mux_host,
+    ParsedHost, is_bare_localhost, origin_form, parse_direct_host, parse_mux_host,
     rewrite_location_from_localhost, rewrite_request_for_localhost, strip_broad_cookie_domains,
+    strip_hop_by_hop, upgrading,
 };
 use super::ingress_runtime::PinResolution;
-use super::proxy::{Change, Refusal, WebProxy};
+use super::proxy::{Change, MuxTarget, Refusal, WebProxy};
 use super::routes::HostRewrite;
+use super::upstream::{
+    WAKE_PATH, forward_cloud_http, handle_wake_post, wake_interstitial_response, wants_html,
+};
 
 /// Whether a listener binds a direct guest port or the conflict-free loopback mux port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,19 +58,6 @@ pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a browser may take to send a request's head, and how long a guest may take to
 /// return response headers before the proxy times out with `502 Bad Gateway`.
 pub(crate) const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// The headers that belong to one connection and are not forwarded (RFC 9110, 7.6.1).
-const HOP_BY_HOP: [&str; 9] = [
-    "connection",
-    "keep-alive",
-    "proxy-connection",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-];
 
 /// Polls every future handed to `inbox` until the inbox closes and the last one ends.
 pub(crate) async fn run_pool(mut inbox: mpsc::UnboundedReceiver<BoxFuture<'static, ()>>) {
@@ -225,43 +217,21 @@ fn answer(status: StatusCode, text: impl Into<String>) -> Response<Body> {
     response
 }
 
-/// Whether a request asks to upgrade its connection, as a WebSocket does.
-fn upgrading(headers: &HeaderMap) -> bool {
-    headers.contains_key(header::UPGRADE)
-        && headers
-            .get_all(header::CONNECTION)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(','))
-            .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+/// Resolves a peer label when the parsed host names an enrolled Tailnet peer (either explicit
+/// 3-label `<machine>.<peer>.<realm>.sw.localhost` or 2-label `<machine>.<peer>.sw.localhost`).
+async fn resolve_peer_target(proxy: &WebProxy, parsed: &ParsedHost) -> Option<(String, String)> {
+    let dialer = proxy.peer_dialer.get()?;
+    if let Some(peer) = parsed.peer.as_deref() {
+        return dialer.resolve_peer(peer).await;
+    }
+    if let Some(candidate) = parsed.realm.as_deref() {
+        return dialer.resolve_peer(candidate).await;
+    }
+    None
 }
 
-/// Removes the hop-by-hop headers and the ones `Connection` names. An upgrade keeps
-/// `Connection: upgrade` and its `Upgrade` header, which the guest must see.
-fn strip_hop_by_hop(headers: &mut HeaderMap, upgrade: bool) {
-    let named: Vec<HeaderName> = headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .filter_map(|t| HeaderName::from_bytes(t.trim().as_bytes()).ok())
-        .collect();
-    let kept = upgrade
-        .then(|| headers.get(header::UPGRADE).cloned())
-        .flatten();
-    for name in named {
-        headers.remove(name);
-    }
-    for name in HOP_BY_HOP {
-        headers.remove(name);
-    }
-    if let Some(protocol) = kept {
-        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
-        headers.insert(header::UPGRADE, protocol);
-    }
-}
-
-/// Answers one request: refuses it, or forwards it to the machine the host names.
+/// Answers one request: refuses it, or forwards it to the local VM, enrolled Tailnet peer,
+/// cloud sandbox upstream, or Wake-on-HTTP interstitial.
 async fn handle(
     proxy: &WebProxy,
     mode: ListenerMode,
@@ -276,43 +246,23 @@ async fn handle(
         .map(str::to_owned)
         .or_else(|| request.uri().authority().map(|a| a.to_string()))
         .unwrap_or_default();
-    let (parsed, resolved) = match mode {
+    let (parsed, requested_port, mux_target, bare_pin) = match mode {
         ListenerMode::Direct(port) => {
             if let Some(parsed) = parse_direct_host(&host) {
-                let resolved = proxy
-                    .resolve_route(&parsed.machine, port)
-                    .await
-                    .map(|(target, rewrite)| (target, port, rewrite));
-                (parsed, resolved)
+                (parsed, Some(port), None, false)
             } else if is_bare_localhost(&host) {
-                match proxy.resolve_pinned(port).await {
-                    Ok((machine, target, rewrite)) => (
-                        ParsedHost {
-                            machine,
-                            realm: None,
-                            hostname: "localhost".into(),
-                            legacy: false,
-                        },
-                        Ok((target, port, rewrite)),
-                    ),
-                    Err(PinResolution::Unpinned) => {
-                        return answer(
-                            StatusCode::MISDIRECTED_REQUEST,
-                            format!(
-                                "localhost:{port} is not pinned; use http://<machine>.sw.localhost:{port}/ or run sw ingress pin <machine> --port {port}"
-                            ),
-                        );
-                    }
-                    Err(PinResolution::Refused(refusal)) => (
-                        ParsedHost {
-                            machine: String::new(),
-                            realm: None,
-                            hostname: "localhost".into(),
-                            legacy: false,
-                        },
-                        Err(refusal),
-                    ),
-                }
+                (
+                    ParsedHost {
+                        machine: String::new(),
+                        peer: None,
+                        realm: None,
+                        hostname: "localhost".into(),
+                        legacy: false,
+                    },
+                    Some(port),
+                    None,
+                    true,
+                )
             } else {
                 return answer(
                     StatusCode::MISDIRECTED_REQUEST,
@@ -329,28 +279,190 @@ async fn handle(
                     ),
                 );
             };
-            let resolved = proxy.resolve_mux(&parsed.machine, &mux_target).await;
-            (parsed, resolved)
+            let explicit_port = match &mux_target {
+                MuxTarget::Port(p) => Some(*p),
+                MuxTarget::Service(_) => None,
+            };
+            (parsed, explicit_port, Some(mux_target), false)
         }
     };
+
+    if !bare_pin && request.uri().path() == WAKE_PATH {
+        let controller = proxy.wake_controller.get().map(Arc::as_ref);
+        return handle_wake_post(
+            &proxy.wake_secret,
+            &host,
+            &parsed.hostname,
+            &parsed.machine,
+            request,
+            controller,
+        )
+        .await;
+    }
+
+    // Enrolled Tailnet peer tunnel path (`<machine>.<peer>[.<realm>].sw.localhost`).
+    if !bare_pin && let Some((owner_id, _peer_label)) = resolve_peer_target(proxy, &parsed).await {
+        let Some(guest_port) = requested_port else {
+            return answer(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "peer mux URLs require a numeric port selector: http://<port>--{}.{}.sw.localhost:{}/",
+                    parsed.machine,
+                    parsed
+                        .peer
+                        .as_deref()
+                        .or(parsed.realm.as_deref())
+                        .unwrap_or("peer"),
+                    mode.log_port()
+                ),
+            );
+        };
+        let Some(dialer) = proxy.peer_dialer.get() else {
+            return answer(StatusCode::BAD_GATEWAY, "peer tunnel dialer unavailable");
+        };
+        let stream = match dialer
+            .dial_peer(&owner_id, &parsed.machine, guest_port, None, None)
+            .await
+        {
+            Ok(stream) => stream,
+            Err(err) => {
+                return answer(
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "peer tunnel to {}:{guest_port} failed: {err}",
+                        parsed.machine
+                    ),
+                );
+            }
+        };
+        return match forward_stream(
+            request,
+            &host,
+            &parsed,
+            guest_port,
+            HostRewrite::Preserve,
+            peer,
+            stream,
+            pool,
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(failure) => answer(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "{} over peer tunnel on port {guest_port} failed: {}",
+                    parsed.machine, failure.message
+                ),
+            ),
+        };
+    }
+
+    let (parsed, resolved) = if bare_pin {
+        let port = requested_port.unwrap_or(0);
+        match proxy.resolve_pinned(port).await {
+            Ok((machine, target, rewrite)) => (
+                ParsedHost {
+                    machine,
+                    peer: None,
+                    realm: None,
+                    hostname: "localhost".into(),
+                    legacy: false,
+                },
+                Ok((target, port, rewrite)),
+            ),
+            Err(PinResolution::Unpinned) => {
+                return answer(
+                    StatusCode::MISDIRECTED_REQUEST,
+                    format!(
+                        "localhost:{port} is not pinned; use http://<machine>.sw.localhost:{port}/ or run sw ingress pin <machine> --port {port}"
+                    ),
+                );
+            }
+            Err(PinResolution::Refused(refusal)) => (parsed, Err(refusal)),
+        }
+    } else if let Some(ref target) = mux_target {
+        let resolved = proxy.resolve_mux(&parsed.machine, target).await;
+        (parsed, resolved)
+    } else {
+        let port = requested_port.unwrap_or(0);
+        let resolved = proxy
+            .resolve_route(&parsed.machine, port)
+            .await
+            .map(|(target, rewrite)| (target, port, rewrite));
+        (parsed, resolved)
+    };
+
     let (target, guest_port, host_rewrite) = match resolved {
         Ok(resolved) => resolved,
+        Err(Refusal::Unavailable(why)) => {
+            if !bare_pin && request.method() == hyper::Method::GET && wants_html(request.headers())
+            {
+                return wake_interstitial_response(
+                    &proxy.wake_secret,
+                    &parsed.hostname,
+                    &parsed.machine,
+                    &why,
+                );
+            }
+            return answer(StatusCode::SERVICE_UNAVAILABLE, why);
+        }
+        Err(ref refusal @ (Refusal::NotFound(_) | Refusal::Unroutable(_)))
+            if !bare_pin && requested_port.is_some() =>
+        {
+            if let Some(cloud) = proxy.cloud_resolver.get()
+                && let Ok(Some(cloud_target)) = cloud
+                    .resolve_cloud(&parsed.machine, requested_port.unwrap_or(0))
+                    .await
+            {
+                return match forward_cloud_http(request, &parsed, &host, cloud_target).await {
+                    Ok(response) => response,
+                    Err(err) => answer(StatusCode::BAD_GATEWAY, err),
+                };
+            }
+            match refusal {
+                Refusal::NotFound(why) => return answer(StatusCode::NOT_FOUND, why.clone()),
+                Refusal::Unroutable(why) => return answer(StatusCode::BAD_GATEWAY, why.clone()),
+                _ => unreachable!(),
+            }
+        }
         Err(Refusal::NotFound(why) | Refusal::Undeclared(why)) => {
             return answer(StatusCode::NOT_FOUND, why);
         }
-        Err(Refusal::Unavailable(why)) => return answer(StatusCode::SERVICE_UNAVAILABLE, why),
         Err(Refusal::Unreadable(why) | Refusal::Unroutable(why)) => {
             return answer(StatusCode::BAD_GATEWAY, why);
         }
     };
-    match forward(
+    let upgrade = upgrading(request.headers());
+    let stream = match within(CONNECT_TIMEOUT, "connecting", connect(target, upgrade)).await {
+        Ok(stream) => stream,
+        Err(failure) => {
+            tracing::warn!(
+                machine = %parsed.machine,
+                port = guest_port,
+                error = %failure.message,
+                "web-proxy.upstream"
+            );
+            let text = format!(
+                "{} does not answer on port {guest_port}: {}",
+                parsed.machine, failure.message
+            );
+            proxy.record_upstream(
+                &parsed.machine,
+                guest_port,
+                Some((failure.message, failure.unreachable)),
+            );
+            return answer(StatusCode::BAD_GATEWAY, text);
+        }
+    };
+    match forward_stream(
         request,
         &host,
         &parsed,
         guest_port,
         host_rewrite,
         peer,
-        target,
+        stream,
         pool,
     )
     .await
@@ -440,33 +552,22 @@ impl Failure {
     }
 }
 
-/// The request's target in origin form, `/path?query`, as a guest expects it from a browser.
-fn origin_form(request: &mut Request<Incoming>) {
-    if request.uri().authority().is_some() || request.uri().scheme().is_some() {
-        let path = request
-            .uri()
-            .path_and_query()
-            .map_or("/", |p| p.as_str())
-            .to_owned();
-        if let Ok(uri) = path.parse() {
-            *request.uri_mut() = uri;
-        }
-    }
-}
-
-/// Sends `request` to `target` on a connection of its own, streaming both bodies, and joins
-/// an upgraded connection to the guest's.
+/// Sends `request` over an already-connected bidirectional stream (`TcpStream` for local guests
+/// or upgraded `sw-tcp` stream for Tailnet peers), streaming both bodies and joining upgrades.
 #[allow(clippy::too_many_arguments)]
-async fn forward(
+async fn forward_stream<S>(
     mut request: Request<Incoming>,
     host: &str,
     parsed: &ParsedHost,
     guest_port: u16,
     host_rewrite: HostRewrite,
     peer: SocketAddr,
-    target: SocketAddr,
+    stream: S,
     pool: &Pool,
-) -> Result<Response<Body>, Failure> {
+) -> Result<Response<Body>, Failure>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let upgrade = upgrading(request.headers());
     let browser = upgrade.then(|| hyper::upgrade::on(&mut request));
     origin_form(&mut request);
@@ -483,7 +584,6 @@ async fn forward(
     if host_rewrite == HostRewrite::Localhost {
         rewrite_request_for_localhost(headers, host, guest_port);
     }
-    let stream = within(CONNECT_TIMEOUT, "connecting", connect(target, upgrade)).await?;
     let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
         .handshake::<_, Incoming>(TokioIo::new(stream))
         .await
@@ -534,6 +634,8 @@ async fn forward(
 
 #[cfg(test)]
 mod tests {
+    use hyper::header::HeaderMap;
+
     use super::*;
 
     #[test]
