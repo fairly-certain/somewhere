@@ -89,6 +89,9 @@ pub use reaper::{
 };
 pub use server::PeerRoutes;
 pub use tunnel::{PeerPreviewAnswer, PeerPreviewBackend, PeerPreviewRequest, PeerTunnelHub};
+pub use tunnel_client::{
+    INGRESS_HOP_HEADER, MAX_INGRESS_HOPS, normalize_peer_label, validate_hop_header,
+};
 
 /// The adapter the federation's capabilities run on: the key of their bulkhead.
 pub const ADAPTER: &str = "federation";

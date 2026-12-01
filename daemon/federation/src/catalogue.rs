@@ -32,7 +32,14 @@ use crate::client::{PeerClient, query_value};
 use crate::peers::reason;
 
 /// The Views a catalogue serves with its replicated authorities' rows.
-pub const VIEWS: &[&str] = &["machines", "claims", "providers", "placements", "updates"];
+pub const VIEWS: &[&str] = &[
+    "machines",
+    "claims",
+    "providers",
+    "placements",
+    "updates",
+    "endpoints",
+];
 
 /// The person's queue, which also lists the asks other daemons raised on the Operations this
 /// daemon carried to them.

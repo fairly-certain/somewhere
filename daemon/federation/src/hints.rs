@@ -157,4 +157,8 @@ pub const HINTS: &[Hint] = &[
         "SW_TUNNEL_UPGRADE_REQUIRED",
         "Call machine.url.v1 to open a local preview tunnel, or send Connection: Upgrade and Upgrade: sw-tcp to /v1/peers/tunnel.",
     ),
+    hint(
+        "SW_INGRESS_HOP_LIMIT",
+        "Read the endpoints View for the machine's owning authority and open the peer tunnel directly against that authority.",
+    ),
 ];

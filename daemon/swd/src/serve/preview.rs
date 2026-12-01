@@ -58,6 +58,7 @@ impl PeerPreviewBackend for Backend {
         machine: String,
         port: u16,
         instance: Option<String>,
+        _generation: Option<String>,
         daemon: DaemonIdentity,
         now: Timestamp,
     ) -> EffectFuture<'_, Result<(String, u16), EffectError>> {

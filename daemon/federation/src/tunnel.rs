@@ -39,7 +39,7 @@ use crate::peers::{self, Peer, reason};
 pub const TUNNEL_PROTOCOL: &str = "sw-tcp";
 
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(15);
-const TUNNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const TUNNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const GUEST_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// JSON request body for `POST /v1/peers/preview`.
@@ -97,6 +97,7 @@ pub trait PeerPreviewBackend: Send + Sync + std::fmt::Debug {
         machine: String,
         port: u16,
         instance: Option<String>,
+        generation: Option<String>,
         daemon: DaemonIdentity,
         now: Timestamp,
     ) -> EffectFuture<'_, Result<(String, u16), EffectError>>;
@@ -114,10 +115,18 @@ fn refusal_response(err: EffectError) -> Response {
     errors::raw(errors::status_of(&refusal), &refusal)
 }
 
-fn parse_tunnel_query(query: &str) -> Result<(String, u16, Option<String>), Refusal> {
+struct TunnelQuery {
+    machine: String,
+    port: u16,
+    instance: Option<String>,
+    generation: Option<String>,
+}
+
+fn parse_tunnel_query(query: &str) -> Result<TunnelQuery, Refusal> {
     let mut machine = None;
     let mut port = None;
     let mut instance = None;
+    let mut generation = None;
     for pair in query.split('&') {
         if pair.is_empty() {
             continue;
@@ -126,10 +135,9 @@ fn parse_tunnel_query(query: &str) -> Result<(String, u16, Option<String>), Refu
         let decoded = percent_decode(v);
         match k {
             "machine" if !decoded.is_empty() => machine = Some(decoded),
-            "port" => {
-                port = decoded.parse::<u16>().ok().filter(|p| *p > 0);
-            }
+            "port" => port = decoded.parse::<u16>().ok().filter(|p| *p > 0),
             "instance" if !decoded.is_empty() => instance = Some(decoded),
+            "generation" if !decoded.is_empty() => generation = Some(decoded),
             _ => {}
         }
     }
@@ -147,7 +155,12 @@ fn parse_tunnel_query(query: &str) -> Result<(String, u16, Option<String>), Refu
             "tunnel query must include a valid port (1..=65535)",
         ));
     };
-    Ok((machine, port, instance))
+    Ok(TunnelQuery {
+        machine,
+        port,
+        instance,
+        generation,
+    })
 }
 
 fn percent_decode(input: &str) -> String {
@@ -241,6 +254,9 @@ async fn handle_peer_tunnel(
     if let Err((err, _)) = routes.enrolled(remote, claimed.as_ref(), None).await {
         return refusal_response(err);
     }
+    if let Err(refusal) = crate::tunnel_client::validate_hop_header(req.headers()) {
+        return errors::raw(StatusCode::BAD_REQUEST, &refusal);
+    }
     if !is_forge_tcp_upgrade(req.headers()) {
         let refusal = Refusal::new(
             Code::Failed,
@@ -250,7 +266,12 @@ async fn handle_peer_tunnel(
         return errors::raw(StatusCode::UPGRADE_REQUIRED, &refusal);
     }
     let query = req.uri().query().unwrap_or("");
-    let (machine, port, instance) = match parse_tunnel_query(query) {
+    let TunnelQuery {
+        machine,
+        port,
+        instance,
+        generation,
+    } = match parse_tunnel_query(query) {
         Ok(parsed) => parsed,
         Err(refusal) => return errors::raw(StatusCode::BAD_REQUEST, &refusal),
     };
@@ -266,9 +287,14 @@ async fn handle_peer_tunnel(
         Ok(d) => DaemonIdentity::alone(d.info().id),
         Err(err) => return refusal_response(err),
     };
+    if let Some(expected) = generation.as_deref()
+        && let Err(err) = fed.verify_machine_generation(&machine, expected).await
+    {
+        return refusal_response(err);
+    }
     let now = fed.now();
     let (target_host, target_port) = match backend
-        .resolve_tcp_target(machine.clone(), port, instance, daemon_id, now)
+        .resolve_tcp_target(machine.clone(), port, instance, generation, daemon_id, now)
         .await
     {
         Ok(target) => target,
@@ -328,7 +354,7 @@ pub(crate) fn peer_tunnel_router(federation: Arc<Federation>) -> Router {
         .with_state(federation)
 }
 
-fn peer_error_to_effect(owner: &str, err: PeerError) -> EffectError {
+pub(crate) fn peer_error_to_effect(owner: &str, err: PeerError) -> EffectError {
     match err {
         PeerError::Refused { status: 404, .. } => peers::failed(
             Code::Failed,
@@ -383,7 +409,7 @@ impl Federation {
         daemon.owner_of_call(&capability, &args).await
     }
 
-    async fn enrolled_peer_target(
+    pub(crate) async fn enrolled_peer_target(
         &self,
         owner: &str,
     ) -> Result<(Peer, String, String), EffectError> {
@@ -422,42 +448,6 @@ impl Federation {
         let answer = node
             .client
             .preview_url(&address, &claim, &req, PREVIEW_TIMEOUT)
-            .await
-            .map_err(|e| peer_error_to_effect(owner, e))?;
-        if answer.identity.node != peer.node {
-            return Err(peers::failed(
-                Code::AuthorityUnavailable,
-                reason::SW_PEER_IDENTITY,
-                format!(
-                    "{owner} was answered by tailscale:{}, not enrolled tailscale:{}",
-                    answer.identity.node, peer.node
-                ),
-            ));
-        }
-        Ok(answer.body)
-    }
-
-    /// Opens one authenticated HTTP/1.1 `Upgrade: sw-tcp` stream to a remote peer's running
-    /// machine guest port over Tailscale.
-    pub async fn open_peer_tunnel(
-        &self,
-        owner: &str,
-        machine: &str,
-        port: u16,
-        instance: Option<&str>,
-    ) -> Result<reqwest::Upgraded, EffectError> {
-        let (peer, address, claim) = self.enrolled_peer_target(owner).await?;
-        let node = self.node()?;
-        let answer = node
-            .client
-            .upgrade_tunnel(
-                &address,
-                &claim,
-                machine,
-                port,
-                instance,
-                TUNNEL_CONNECT_TIMEOUT,
-            )
             .await
             .map_err(|e| peer_error_to_effect(owner, e))?;
         if answer.identity.node != peer.node {
@@ -642,15 +632,31 @@ mod tests {
 
     #[test]
     fn parses_tunnel_query_and_percent_decodes_machine() {
-        let (m, p, inst) =
-            parse_tunnel_query("machine=firecracker%2Fint-9327&port=30000&instance=local")
-                .expect("valid query");
-        assert_eq!(m, "firecracker/int-9327");
-        assert_eq!(p, 30000);
-        assert_eq!(inst.as_deref(), Some("local"));
+        let q = parse_tunnel_query(
+            "machine=firecracker%2Fint-9327&port=30000&instance=local&generation=res_1%3A4",
+        )
+        .expect("valid query");
+        assert_eq!(q.machine, "firecracker/int-9327");
+        assert_eq!(q.port, 30000);
+        assert_eq!(q.instance.as_deref(), Some("local"));
+        assert_eq!(q.generation.as_deref(), Some("res_1:4"));
 
         assert!(parse_tunnel_query("machine=int-1&port=0").is_err());
         assert!(parse_tunnel_query("port=30000").is_err());
+    }
+
+    #[test]
+    fn hop_header_guard_blocks_chained_peer_tunnels() {
+        use crate::tunnel_client::{INGRESS_HOP_HEADER, validate_hop_header};
+        let mut headers = HeaderMap::new();
+        assert_eq!(validate_hop_header(&headers).unwrap(), 0);
+        headers.insert(INGRESS_HOP_HEADER, HeaderValue::from_static("1"));
+        assert_eq!(validate_hop_header(&headers).unwrap(), 1);
+        headers.insert(INGRESS_HOP_HEADER, HeaderValue::from_static("2"));
+        let err = validate_hop_header(&headers).unwrap_err();
+        assert_eq!(err.reason.as_str(), "SW_INGRESS_HOP_LIMIT");
+        headers.insert(INGRESS_HOP_HEADER, HeaderValue::from_static("bogus"));
+        assert!(validate_hop_header(&headers).is_err());
     }
 
     #[test]
