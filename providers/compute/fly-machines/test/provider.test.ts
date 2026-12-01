@@ -101,11 +101,35 @@ test("a process rebuilt after a lost lifecycle reply reconciles without replayin
   await expect(first.start(cx, target)).rejects.toBeInstanceOf(OutcomeUnknown);
   const restarted = await provider();
   expect(await restarted.lookup(cx, { verb: "start", request: { ...target, generation } })).toMatchObject({
-    kind: "completed", done: { receipt: { resource: { id: FIRST, generation: generation + 1, state: { kind: "running" } } } },
+    kind: "completed",
+    done: { receipt: { changed: true, repeated: false, resource: { id: FIRST, generation: generation + 1, state: { kind: "running" } } } },
   });
   expect(await restarted.start(cx, target)).toMatchObject({ changed: false, repeated: true });
   expect(api.requests.filter((req) => req.endsWith("/start"))).toHaveLength(1);
   expect(api.machines.get(SECOND)?.state).toBe("stopped");
+});
+
+test("start and stop wait on instance_id and checkReady surfaces expired credentials", async () => {
+  const { api, provider } = fixture();
+  const instance = await provider();
+  const started = await instance.start(cx, { resource: FIRST });
+  expect(started).toMatchObject({ action: "start", changed: true, resource: { id: FIRST, state: { kind: "running" } } });
+  const stopped = await instance.stop(cx, { resource: FIRST, generation: started.resource.generation });
+  expect(stopped).toMatchObject({ action: "stop", changed: true, resource: { id: FIRST, state: { kind: "stopped" } } });
+  expect(api.requests.filter((req) => req.endsWith("/wait"))).toHaveLength(2);
+
+  const authNet = {
+    async http() {
+      return { status: 401, json: () => ({ error: "unauthorized" }) };
+    },
+  } as unknown as Net;
+  const authProvider = await createFlyMachinesProvider().spec.configure(
+    { app: APP, machines: [{ id: FIRST, version: VERSION }] },
+    { instance: read.instance, clock, net: authNet },
+  );
+  const ready = await authProvider.checkReady("api");
+  expect(ready.holds).toBe(false);
+  expect(ready.detail).toContain("credentials");
 });
 
 test("recovery waits while the old state and an unexpired lease are both visible", async () => {

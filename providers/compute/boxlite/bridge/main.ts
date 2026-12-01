@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { accessSync, chmodSync, constants, lstatSync, realpathSync, unlinkSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import { INPUT_BYTES, MAX_RUN_MS, type Command, type Create, type Effect, type TargetChange } from "../src/protocol.ts";
+import { INPUT_BYTES, isAllowedGuestCwd, MAX_RUN_MS, type Command, type Create, type Effect, type TargetChange } from "../src/protocol.ts";
 import { Rejected, Runtime } from "./runtime.ts";
 
 process.umask(0o077);
@@ -70,7 +70,7 @@ function validateChange(body: Create | TargetChange) {
 function validateCommand(body: Command) {
   if (!body || !KEY.test(body.key) || typeof body.target !== "string" ||
       !Array.isArray(body.argv) || !body.argv.length || !body.argv.every((arg) => typeof arg === "string") ||
-      typeof body.cwd !== "string" || !body.cwd.startsWith("/root") ||
+      !isAllowedGuestCwd(body.cwd) ||
       !Number.isInteger(body.timeout_ms) || body.timeout_ms < 100 || body.timeout_ms > MAX_RUN_MS ||
       !body.env || typeof body.env !== "object" || Array.isArray(body.env) ||
       Object.values(body.env).some((value) => typeof value !== "string") ||

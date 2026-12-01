@@ -15,6 +15,7 @@
 //! 3. `$HOME/.orbstack/run/docker.sock` (OrbStack on macOS)
 //! 4. `$HOME/.colima/default/docker.sock` (Colima on macOS/Linux)
 //! 5. `/var/run/docker.sock` (system daemon default)
+//! 6. `$HOME/.rd/docker.sock` (Rancher Desktop in Moby mode on macOS/Linux)
 
 use std::path::{Path, PathBuf};
 
@@ -102,6 +103,9 @@ pub fn socket_candidates(env: &SocketEnv) -> Vec<PathBuf> {
         push(home.join(".colima/default/docker.sock"));
     }
     push(PathBuf::from(DEFAULT_SOCKET));
+    if let Some(home) = env.home.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+        push(home.join(".rd/docker.sock"));
+    }
     candidates
 }
 
@@ -313,6 +317,7 @@ mod tests {
                 PathBuf::from("/home/alice/.orbstack/run/docker.sock"),
                 PathBuf::from("/home/alice/.colima/default/docker.sock"),
                 PathBuf::from("/var/run/docker.sock"),
+                PathBuf::from("/home/alice/.rd/docker.sock"),
             ]
         );
 
@@ -399,6 +404,7 @@ mod tests {
             "/home/alice/.orbstack/run/docker.sock",
             "/home/alice/.colima/default/docker.sock",
             "/var/run/docker.sock",
+            "/home/alice/.rd/docker.sock",
         ];
         // Drop candidates from the front one by one and verify each tier wins next.
         for drop in 0..all.len() {
@@ -499,6 +505,19 @@ mod tests {
                 |p| p == Path::new(DEFAULT_SOCKET),
             ),
             Ok(orbstack)
+        );
+
+        // When Rancher Desktop's Moby socket IS usable even though /var/run/docker.sock is
+        // rejected on disk, Rancher Desktop wins cleanly.
+        let rancher = PathBuf::from("/home/alice/.rd/docker.sock");
+        assert_eq!(
+            resolve_socket_checked_with_probe(
+                None,
+                &env,
+                |p| p == rancher,
+                |p| p == Path::new(DEFAULT_SOCKET),
+            ),
+            Ok(rancher)
         );
     }
 

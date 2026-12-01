@@ -70,7 +70,8 @@ export function mockFly() {
         return action === "start" ? json({ migrated: false, previous_state: previous }) : json({ ok: true });
       }
       if (action === "wait" && request.method === "GET" &&
-          url.searchParams.get("version") === machine.version &&
+          url.searchParams.get("instance_id") === machine.version &&
+          !url.searchParams.has("version") &&
           url.searchParams.get("state") === machine.state) return json({ ok: true });
       return refusal("unsupported fixture request", 400);
     },

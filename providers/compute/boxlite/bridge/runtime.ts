@@ -3,10 +3,10 @@ import { JsBoxlite, type Boxlite, type JsBoxInfo } from "@boxlite-ai/boxlite";
 import type { Resource } from "../../../../sdk/ts/provider-sdk/src/types.ts";
 import {
   BOX_LIMIT,
+  collectBoundedOutput,
   CPU_LIMIT,
   IMAGE,
   MEMORY_MIB,
-  OUTPUT_BYTES,
   type Command,
   type CommandResult,
   type Create,
@@ -56,18 +56,7 @@ type Apply = Create | TargetChange;
 type AttemptRow = { request: string; previous: string | null; receipt: string | null };
 
 async function collect(reader: {next(): Promise<string | null>}) {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  let truncated = false;
-  for (let part = await reader.next(); part !== null; part = await reader.next()) {
-    const accepted = Buffer.from(part.slice(0, OUTPUT_BYTES));
-    const remaining = OUTPUT_BYTES - size;
-    const chunk = accepted.subarray(0, remaining);
-    if (chunk.length > 0) chunks.push(chunk);
-    size += chunk.length;
-    truncated ||= part.includes("\ufffd") || part.length > OUTPUT_BYTES || accepted.length > remaining;
-  }
-  return {text: Buffer.concat(chunks).toString("utf8"), truncated};
+  return collectBoundedOutput(reader);
 }
 
 export class Runtime {

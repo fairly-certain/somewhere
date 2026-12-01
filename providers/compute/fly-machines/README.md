@@ -62,8 +62,8 @@ use `sw machine wake fly-demo/1857156b526dd8` or
 - The provider covers inventory, start and stop. Machine creation and deletion,
   guest exec, workspace access, previews, snapshots and provisioning are
   outside this bundle's scope. Fly bills for Machines and attached storage.
-- Leave allocation capacity unset. The placement planner can consider an instance
-  without checking its enrol-only constraint.
+- The placement planner rejects enrol-only instances (`allocation: "enroll"`)
+  for new machine allocations.
 
 ## Verify locally
 

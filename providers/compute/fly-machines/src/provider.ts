@@ -195,7 +195,10 @@ class FlyMachines implements ComputeInstance {
         }
       }
       return { holds: true, detail: "Configured Fly Machines are reachable" };
-    } catch {
+    } catch (error) {
+      if (error instanceof Refusal && error.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED) {
+        return { holds: false, detail: `Fly API credentials were rejected: ${error.message}` };
+      }
       return { holds: false, detail: "Could not read the configured Fly Machines through the broker" };
     }
   }
@@ -289,7 +292,7 @@ class FlyMachines implements ComputeInstance {
       }
 
       try {
-        const query = new URLSearchParams({ state: desired, version: lease.version, timeout: "10" });
+        const query = new URLSearchParams({ state: desired, instance_id: lease.version, timeout: "10" });
         const waited = await this.net.http(DESTINATION, {
           method: "GET",
           path: `${path}/wait?${query}`,
@@ -341,7 +344,8 @@ class FlyMachines implements ComputeInstance {
     const resource = toResource(machine);
     const desired = action === "start" ? "started" : "stopped";
     if (machine.state === desired && resource.generation >= (target.generation ?? 0)) {
-      return FoundResult.completedMoved(receipt(action, machine, false));
+      const changed = target.generation !== undefined && resource.generation > target.generation;
+      return FoundResult.completedMoved(receipt(action, machine, changed));
     }
     if (resource.state.kind === "moving" || (machine.lease?.expires_at ?? 0) * 1000 > Date.now()) {
       return FoundResult.pending(1_000);

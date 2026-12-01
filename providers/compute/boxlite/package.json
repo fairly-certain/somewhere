@@ -4,5 +4,9 @@
   "private": true,
   "type": "module",
   "bin": {"sw-kind-boxlite": "src/index.ts"},
-  "dependencies": {"@somewhere/provider-sdk": "file:../../../sdk/ts/provider-sdk"}
+  "dependencies": {"@somewhere/provider-sdk": "file:../../../sdk/ts/provider-sdk"},
+  "scripts": {
+    "build": "bun build --compile --outfile target/release/sw-kind-boxlite src/index.ts",
+    "test": "bun test"
+  }
 }
