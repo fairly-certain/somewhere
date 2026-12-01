@@ -132,16 +132,26 @@ subdomains. Pins hold an exclusive `ingress:port:<port>` Lease bound to the mach
 resource Generation; recreating the machine invalidates the pin rather than silently routing bare
 `localhost` traffic to a replacement machine.
 
-**Mobile and tailnet HTTPS sharing.** Use `sw ingress share <machine> [service] [--ttl 1h] [--provider tailscale-serve]`
-to preview a running local machine from a phone, tablet, or colleague over trusted Tailscale HTTPS
-without installing a custom CA. Each share runs behind a dedicated `swd` loopback forwarder that
-enforces the share's TTL (1 minute to 24 hours, default 1 hour), fences every request against the
-machine's current resource Generation (stopping or recreating the machine returns `410 Gone`),
-strips broad `Set-Cookie` domains, and blocks dev-introspection paths (`/.env`, `/.git`, `/@vite`,
-`/actuator`, `/debug/pprof`, etc.) unless `--allow-dev-paths` is passed. Shares persist across
-`swd` restarts in `<state>/ingress-shares.json` and are reaped automatically by `swd`'s background
-sweep when expired or stale; custom Bundle Protocol 2 `ingress_role` providers can be selected via
-`--provider <name>`.
+**Mobile, wildcard HTTPS, and external sharing.** Use `sw ingress share <machine> [service] [--ttl 1h] [--provider tailscale-serve|dns01-wildcard|cloudflare-tunnel]`
+to preview a running local machine from a phone, tablet, or colleague over trusted HTTPS without
+installing a custom CA:
+- `tailscale-serve` (default, `--scope tailnet`): allocates an HTTPS port on your node's `*.ts.net`
+  domain with zero DNS-01 credentials.
+- `dns01-wildcard` (Bundle Protocol 2 provider under `providers/ingress/dns01-wildcard`): serves
+  clean custom-domain wildcard URLs (`https://<machine>.<domain>/` or `https://<service>-<machine>.<domain>/`)
+  with automated ACME DNS-01 certificate issuance/renewal and `421` refusal on unknown hosts.
+- `cloudflare-tunnel` (Bundle Protocol 2 provider under `providers/ingress/cloudflare-tunnel`,
+  `--scope public`): exposes temporary public HTTPS previews via `cloudflared` quick or named tunnels.
+
+Each share runs behind a dedicated `swd` loopback forwarder that enforces the share's TTL (1 minute
+to 24 hours, default 1 hour), fences every request against the machine's current resource Generation
+(stopping or recreating the machine returns `410 Gone`), strips broad `Set-Cookie` domains, and
+blocks dev-introspection paths (`/.env`, `/.git`, `/@vite`, `/actuator`, `/debug/pprof`, etc.)
+unless `--allow-dev-paths` is passed. Shares persist across `swd` restarts in
+`<state>/ingress-shares.json` and are reaped automatically by `swd`'s background sweep when expired
+or stale. Pass `--fork [--fork-name <copy>] [--revoke-access gitlab,aws]` to run the
+`ingress.fork-share.v1` composite workflow, cloning the machine into an isolated copy and revoking
+named internal brokered `access` grants before sharing.
 
 **Port conflicts.** When another process on the host holds a declared port, `swd` serves the
 other ports and tries again every 30 seconds. The `web-proxy` step of `sw readiness daemon`

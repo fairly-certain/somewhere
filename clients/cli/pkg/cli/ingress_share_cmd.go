@@ -44,6 +44,14 @@ type ingressShareResult struct {
 	Rows  []ingressActiveShare `json:"rows" yaml:"rows"`
 }
 
+type ingressForkShareResult struct {
+	SourceMachine       string               `json:"source_machine" yaml:"source_machine"`
+	Copy                string               `json:"copy" yaml:"copy"`
+	RevokedDestinations []string             `json:"revoked_destinations" yaml:"revoked_destinations"`
+	Share               ingressActiveShare   `json:"share" yaml:"share"`
+	Rows                []ingressActiveShare `json:"rows" yaml:"rows"`
+}
+
 type ingressRevokeResult struct {
 	ShareID string               `json:"share_id" yaml:"share_id"`
 	Revoked bool                 `json:"revoked" yaml:"revoked"`
@@ -52,21 +60,28 @@ type ingressRevokeResult struct {
 
 func newIngressShareCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	var (
-		port          int
-		ttlRaw        string
-		provider      string
-		scope         string
-		allowDevPaths bool
-		key           string
-		noWait        bool
+		port           int
+		ttlRaw         string
+		provider       string
+		scope          string
+		allowDevPaths  bool
+		forkCopy       bool
+		forkName       string
+		forkInstance   string
+		revokeAccess   []string
+		keepCheckpoint bool
+		key            string
+		noWait         bool
 	)
 	cmd := &cobra.Command{
 		Use:   "share <machine> [service]",
 		Short: "Expose a running local machine's service over a time-bounded, Generation-fenced HTTPS share",
-		Long: "Submits ingress.share.v1 to swd to create a guarded loopback forwarder and expose it\n" +
-			"through an ingress provider (such as Tailscale Serve for mobile/tablet HTTPS access).\n" +
-			"Shares expire automatically after --ttl, invalidate immediately if the machine is stopped\n" +
-			"or recreated, and block dev-introspection paths (/.env, /.git, /@vite, /actuator) by default.",
+		Long: "Submits ingress.share.v1 (or ingress.fork-share.v1 with --fork) to swd to create a guarded\n" +
+			"loopback forwarder and expose it through an ingress provider (Tailscale Serve, dns01-wildcard,\n" +
+			"or cloudflare-tunnel). Shares expire automatically after --ttl, invalidate immediately if the\n" +
+			"machine is stopped or recreated, and block dev-introspection paths (/.env, /.git, /@vite,\n" +
+			"/actuator) by default. Pass --fork (and --revoke-access) to clone the machine into an isolated\n" +
+			"copy and strip internal brokered access grants before sharing.",
 		Args: cobra.RangeArgs(1, 2),
 		Annotations: map[string]string{
 			skipConfigAnnotation:     "true",
@@ -110,6 +125,44 @@ func newIngressShareCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 			if port > 0 {
 				arguments["port"] = port
 			}
+
+			useFork := forkCopy || strings.TrimSpace(forkName) != "" || len(revokeAccess) > 0 || keepCheckpoint
+			if useFork {
+				copyName := strings.TrimSpace(forkName)
+				if copyName == "" {
+					copyName = machine + "-share"
+				}
+				if strings.EqualFold(copyName, machine) {
+					return printRefusal(cmd, options.format, clierror.New("SW_INTENT_ARGUMENTS", fmt.Sprintf("--fork-name %q must differ from source machine %q", copyName, machine)))
+				}
+				arguments["copy"] = copyName
+				arguments["keep_checkpoint"] = keepCheckpoint
+				if inst := strings.TrimSpace(forkInstance); inst != "" {
+					arguments["instance"] = inst
+				}
+				var cleanedDest []string
+				for _, d := range revokeAccess {
+					if trimmed := strings.TrimSpace(d); trimmed != "" {
+						cleanedDest = append(cleanedDest, trimmed)
+					}
+				}
+				if len(cleanedDest) > 0 {
+					arguments["revoke_destinations"] = cleanedDest
+				}
+				settled, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressForkShare, key, noWait, arguments)
+				if err != nil || done {
+					return err
+				}
+				var res ingressForkShareResult
+				if err := decodeIngressResult(settled, &res); err != nil {
+					return err
+				}
+				if structured(options.format) {
+					return output.Encode(cmd.OutOrStdout(), options.format, res)
+				}
+				return renderIngressForkShare(cmd.OutOrStdout(), res)
+			}
+
 			settled, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressShare, key, noWait, arguments)
 			if err != nil || done {
 				return err
@@ -126,9 +179,14 @@ func newIngressShareCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 	}
 	cmd.Flags().IntVar(&port, "port", 0, "Explicit declared guest web port (1024..=65535)")
 	cmd.Flags().StringVar(&ttlRaw, "ttl", defaultIngressShareTTL.String(), "Share lifetime (1m to 24h, e.g. 30m, 1h, 4h)")
-	cmd.Flags().StringVar(&provider, "provider", defaultIngressShareProvider, "Ingress provider kind (e.g. tailscale-serve or an enrolled ingress_role bundle)")
+	cmd.Flags().StringVar(&provider, "provider", defaultIngressShareProvider, "Ingress provider kind (tailscale-serve, dns01-wildcard, cloudflare-tunnel, or an enrolled ingress_role bundle)")
 	cmd.Flags().StringVar(&scope, "scope", defaultIngressShareScope, "Audience scope: tailnet or public")
 	cmd.Flags().BoolVar(&allowDevPaths, "allow-dev-paths", false, "Disable the default dev-introspection path filter (/.env, /.git, /@vite, /actuator)")
+	cmd.Flags().BoolVar(&forkCopy, "fork", false, "Fork the machine into an isolated copy (ingress.fork-share.v1) before sharing")
+	cmd.Flags().StringVar(&forkName, "fork-name", "", "Name for the isolated forked copy (implies --fork; defaults to <machine>-share)")
+	cmd.Flags().StringVar(&forkInstance, "instance", "", "Optional provider instance override when using --fork")
+	cmd.Flags().StringSliceVar(&revokeAccess, "revoke-access", nil, "Comma-separated internal access destinations to revoke on the forked copy before sharing (implies --fork)")
+	cmd.Flags().BoolVar(&keepCheckpoint, "keep-checkpoint", false, "Keep the temporary checkpoint created during --fork")
 	cmd.Flags().StringVar(&key, "key", "", "Explicit Intent key")
 	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Return once swd accepts the Intent")
 	return cmd
@@ -243,6 +301,27 @@ func renderIngressShare(w io.Writer, share ingressActiveShare) error {
 		share.ExpiresAt,
 		share.ShareID,
 	)
+	return err
+}
+
+func renderIngressForkShare(w io.Writer, res ingressForkShareResult) error {
+	revoked := "none"
+	if len(res.RevokedDestinations) > 0 {
+		revoked = strings.Join(res.RevokedDestinations, ", ")
+	}
+	if _, err := fmt.Fprintf(
+		w,
+		"Source:     %s -> forked copy %s\nRevoked:    %s\n",
+		res.SourceMachine,
+		res.Copy,
+		revoked,
+	); err != nil {
+		return err
+	}
+	if err := renderIngressShare(w, res.Share); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintf(w, "Cleanup:    sw machine destroy %s\n", res.Copy)
 	return err
 }
 
