@@ -2,6 +2,26 @@
  * `@somewhere/provider-sdk` — TypeScript SDK for Forge provider bundles (host protocol 2).
  */
 export {
+  buildIngressManifest,
+  defineIngressProvider,
+  INGRESS_VERBS_ALL,
+  validateIngressDescribe,
+  type IngressDescribe,
+  type IngressExposeRequest,
+  type IngressExposure,
+  type IngressInstance,
+  type IngressLookupResult,
+  type IngressProviderApp,
+  type IngressProviderSpec,
+  type IngressRevokeRequest,
+  type IngressRevokeResult,
+  type IngressScope,
+  type IngressVerb,
+  type IngressVerifyRequest,
+  type IngressVerifyResult,
+} from "./ingress.ts";
+
+export {
   CanonicalError,
   canonicalDigest,
   canonicalDigestOfText,

@@ -7,6 +7,26 @@ import type { JsonValue } from "./digest.ts";
 import type { Destination, PackageMetadata, ReadContext, SetupContext } from "./types.ts";
 
 export {
+  buildIngressManifest,
+  defineIngressProvider,
+  INGRESS_VERBS_ALL,
+  validateIngressDescribe,
+  type IngressDescribe,
+  type IngressExposeRequest,
+  type IngressExposure,
+  type IngressInstance,
+  type IngressLookupResult,
+  type IngressProviderApp,
+  type IngressProviderSpec,
+  type IngressRevokeRequest,
+  type IngressRevokeResult,
+  type IngressScope,
+  type IngressVerb,
+  type IngressVerifyRequest,
+  type IngressVerifyResult,
+} from "./ingress.ts";
+
+export {
   buildNetworkManifest,
   carriesCovers,
   checkCarries,
