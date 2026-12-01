@@ -66,12 +66,12 @@ A copied generation records inherited provenance, not the machine's current file
   the guest exhausts memory. Close headless browsers when done.
   From the host, `sw machine top <machine>` shows the heaviest processes
   by role (`browser`, `postgres`, `memcached`, `agent`, `build`); `sw machine kill <machine> <pid>` sends SIGTERM to one of them.
-- Reach guest web apps from a browser on the host via `http://<machine>.localhost:<port>/`.
+- Reach guest web apps from a browser on the host via `http://<machine>.sw.localhost:<port>/`.
   The host's `forged` serves each port that `~/.config/somewhere/routes` declares at
-  `http://<machine>.localhost:<port>/`, on the same port as in the machine.
+  `http://<machine>.sw.localhost:<port>/` (and the legacy `http://<machine>.localhost:<port>/` alias), on the same port as in the machine.
   To expose another dev server (Storybook, a docs server, Mailpit), add
   `<service> <port>` outside the managed block and bind it to `0.0.0.0`; a rewrite keeps your lines. SSH uses `$SOMEWHERE_SSH_HOST` (`<machine>.forge.test` on Firecracker).
-  `.localhost` is a secure context in browsers, so apps get `navigator.locks` and `crypto.randomUUID()`
+  `.sw.localhost` is a secure context in browsers with a shared parent domain for password managers, so apps get `navigator.locks` and `crypto.randomUUID()`
   without a certificate or the Chrome flag `--unsafely-treat-insecure-origin-as-secure`. The links work only in a
   browser on the machine's own host.
   On the host, `sw machine proxy write-routes <machine>` writes or refreshes the managed routes block into a running machine.

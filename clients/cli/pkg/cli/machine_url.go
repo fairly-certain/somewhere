@@ -247,7 +247,7 @@ func resolveMachineURL(ctx context.Context, row viewMachine, port int, wantOpen,
 	case addr != "":
 		res.URL = fmt.Sprintf("http://%s:%d/", addr, port)
 	default:
-		res.URL = fmt.Sprintf("http://%s.localhost:%d/", row.Fleet.Name, port)
+		res.URL = fmt.Sprintf("http://%s.sw.localhost:%d/", row.Fleet.Name, port)
 	}
 	return res, res.URL, nil
 }

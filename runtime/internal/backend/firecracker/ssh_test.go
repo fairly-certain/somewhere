@@ -63,7 +63,7 @@ func TestSSHPreparationUsesReviewedApplicationIdentity(t *testing.T) {
 
 func TestBrowserLinksUseLocalhostAndSSHKeepsTheForgeZone(t *testing.T) {
 	b := New(Options{})
-	if got := b.URLHost("int-9327"); got != "int-9327.localhost" {
+	if got := b.URLHost("int-9327"); got != "int-9327.sw.localhost" {
 		t.Fatalf("URLHost=%q", got)
 	}
 	if got := b.SSHHost("int-9327"); got != "int-9327.forge.test" {

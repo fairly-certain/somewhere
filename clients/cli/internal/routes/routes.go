@@ -120,7 +120,7 @@ func MergeWebRoutes(existing []byte, managed []WebRoute) []byte {
 	var out bytes.Buffer
 	if len(kept) == 0 {
 		out.WriteString("# Web routes: forged on the host serves each \"<service> <port>\" line at\n")
-		out.WriteString("# http://<machine>.localhost:<port>/ and forwards it to the same port in this machine.\n")
+		out.WriteString("# http://<machine>.sw.localhost:<port>/ and forwards it to the same port in this machine.\n")
 	} else {
 		out.WriteString(strings.Join(kept, "\n") + "\n")
 	}

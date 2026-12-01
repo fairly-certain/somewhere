@@ -527,8 +527,9 @@ func (v machinesView) owners(sources []string) []viewMachine {
 }
 
 // offHostLinks blanks the web links of a machine another host owns when they
-// are <machine>.localhost links: forged's web proxy serves them only on the
-// owner, so on this host they would reach this host's own proxy instead.
+// are loopback (.sw.localhost or legacy .localhost) links: forged's web proxy
+// serves them only on the owner, so on this host they would reach this host's
+// own proxy instead.
 func offHostLinks(machine dashboard.FleetMachine) dashboard.FleetMachine {
 	for _, link := range []*string{&machine.FrontendURL, &machine.MISURL} {
 		if address, err := url.Parse(*link); err == nil && strings.HasSuffix(address.Hostname(), ".localhost") {

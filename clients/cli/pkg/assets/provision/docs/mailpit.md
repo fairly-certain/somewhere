@@ -8,7 +8,7 @@ the updated provisioning bundle; updating host Forge alone does not install it.
 ## Open the inbox
 
 - From the host: add `mailpit 8025` to the machine's `~/.config/somewhere/routes` and open
-  `http://<machine>.localhost:8025/`. On Firecracker, `http://<machine>.forge.test:8025` also works.
+  `http://<machine>.sw.localhost:8025/`. On Firecracker, `http://<machine>.forge.test:8025` also works.
 - From inside the VM: `http://127.0.0.1:8025`.
 - SMTP: **127.0.0.1:1025 inside the VM**, without authentication, SSL or STARTTLS.
   SMTP is deliberately not exposed on the VM's external interface.

@@ -34,18 +34,19 @@ sw machine service dev-box logs api --lines 80
 sw machine service dev-box restart web
 sw machine open int-9054 --action terminal
 sw machine proxy status
-open http://int-9054.localhost:30000/
+open http://int-9054.sw.localhost:30000/
 ```
 
-`swd` serves each machine's web apps at `http://<machine>.localhost:<port>/`, on the same
+`swd` serves each machine's web apps at `http://<machine>.sw.localhost:<port>/` (and the legacy
+`http://<machine>.localhost:<port>/` alias), on the same
 port as in the guest. It is the same web proxy on every provider; see
 [browser links](operations.md#browser-links) for the URL shape, the routes file and what to do
 for a machine provisioned before it.
 
 | Service | Host URL | Guest port |
 | --- | --- | --- |
-| Web | `http://<machine>.localhost:3000/` | 3000 |
-| API | `http://<machine>.localhost:8080/` | 8080 |
+| Web | `http://<machine>.sw.localhost:3000/` | 3000 |
+| API | `http://<machine>.sw.localhost:8080/` | 8080 |
 
 Apple machines have no `.sw.test` name, so the `.localhost` links are their only browser
 links. Somewhere resolves the machine's current guest IP for each request.

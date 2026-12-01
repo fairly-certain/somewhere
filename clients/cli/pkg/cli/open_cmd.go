@@ -32,7 +32,7 @@ func newOpenCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 		Use:     "open [service|port]",
 		Aliases: []string{"url"},
 		Short:   "Print or open a workspace preview URL or bind a loopback port forward",
-		Long: "Resolves published *.localhost or cloud preview URLs via swd (machine.url.v1), " +
+		Long: "Resolves published *.sw.localhost or cloud preview URLs via swd (machine.url.v1), " +
 			"or binds a local loopback port forward via machine.forward.v1 when --forward is set. " +
 			"Aliases: url (no link alias; claims live under `admin claim`).",
 		Args: cobra.MaximumNArgs(1),

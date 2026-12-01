@@ -74,20 +74,30 @@ Use [local service management](../guest/local-services.md) for current local set
 ## Browser links
 
 A browser on the machine's own host opens a machine's web apps at
-`http://<machine>.localhost:<port>/`, where `<port>` is the port the app listens on in the guest.
+`http://<machine>.sw.localhost:<port>/` (or `http://<machine>.<realm>.sw.localhost:<port>/` when
+scoped to a project/org realm), where `<port>` is the port the app listens on in the guest. The
+legacy `http://<machine>.localhost:<port>/` form remains accepted as an alias.
 
 `sw machine list`, `sw machine open`, and `sw fleet` print
 these links. The links are the same on every provider.
 
-**Why `.localhost`.** Browsers resolve `*.localhost` to loopback and treat it as a secure context.
-The app gets `navigator.locks`, `crypto.randomUUID()` and the other secure-context APIs over plain
-HTTP, with no certificate authority and no sudo. The Chrome flag
-`--unsafely-treat-insecure-origin-as-secure` is not needed for these links.
+**Why `.sw.localhost`.** Browsers resolve `*.sw.localhost` to loopback and treat it as a secure
+context, giving apps `navigator.locks`, `crypto.randomUUID()`, and the other secure-context APIs
+over plain HTTP with no certificate authority and no sudo. Unlike bare `*.localhost` (where
+`.localhost` behaves as a public suffix so every machine is an unrelated site), `sw.localhost`
+provides a single shared parent domain for password managers such as 1Password (save
+`http://sw.localhost` once to autofill across all local machines, or `http://<realm>.sw.localhost`
+to scope credentials per project). To prevent cross-machine session bleed under the shared parent
+domain, `swd` strips any upstream `Set-Cookie` `Domain` attribute broader than the exact machine
+host so cookies remain host-only.
 
 **How it works.** `swd` runs the web proxy. It listens on `127.0.0.1` and `::1` only, on each
-port that a machine on this host declares, and picks the machine from the `Host` header. It passes
-WebSocket upgrades, so hot reload works. It never starts a machine: a stopped machine answers
-503. A port the machine does not declare answers 404.
+port that a machine on this host declares, plus a conflict-free loopback mux port (default `7443`,
+configurable via `SOMEWHERE_WEB_PROXY_MUX_PORT`, `0` to disable) serving
+`http://<service>--<machine>.sw.localhost:<mux>/` and `http://<port>--<machine>.sw.localhost:<mux>/`.
+It picks the machine from the `Host` header (returning `421` for unrecognised hosts to block DNS
+rebinding). It passes WebSocket upgrades, so hot reload works. It never starts a machine: a stopped
+machine answers 503. A port the machine does not declare answers 404.
 
 **The routes file.** A machine declares its ports in `~/.config/somewhere/routes`, one
 `<service> <port>` per line (`#` starts a comment, ports 1024–65535, at most 32 routes).

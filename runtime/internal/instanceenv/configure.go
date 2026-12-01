@@ -32,7 +32,7 @@ type Binding struct {
 	GuestBootID string `json:"guest_boot_id" yaml:"guest_boot_id"`
 	Name        string `json:"name" yaml:"name"`
 	User        string `json:"user" yaml:"user"`
-	// URLHost is the browser links' host, <name>.localhost, which forged's web
+	// URLHost is the browser links' host, <name>.sw.localhost, which forged's web
 	// proxy serves on this host; SSHHost is the name in the Forge DNS zone that
 	// SSH and the guest's own lookups use. Provisioning records the same two.
 	URLHost   string `json:"url_host" yaml:"url_host"`
@@ -92,7 +92,7 @@ func target(ctx context.Context, client *machined.Client, id string) (Binding, e
 	}
 	for _, attempt := range launches {
 		if attempt.ID == selected.AttemptID && attempt.MachineID == id && attempt.Stage == "running" && attempt.Process.GuestBootID != "" && attempt.Plan.Root.ID == selected.RootDisk.ID && attempt.Plan.Root.GUID == selected.RootDisk.GUID && attempt.Plan.Spec == selected.Machine.Spec {
-			return Binding{MachineID: id, RootID: selected.RootDisk.ID, RootGUID: selected.RootDisk.GUID, GuestBootID: attempt.Process.GuestBootID, Name: selected.Machine.Spec.Name, User: selected.Machine.GuestUser, URLHost: selected.Machine.Spec.Name + ".localhost", SSHHost: selected.Machine.Spec.Name + "." + network.Resolver.Plan.Domain, HostAlias: network.Topology.Gateway}, nil
+			return Binding{MachineID: id, RootID: selected.RootDisk.ID, RootGUID: selected.RootDisk.GUID, GuestBootID: attempt.Process.GuestBootID, Name: selected.Machine.Spec.Name, User: selected.Machine.GuestUser, URLHost: selected.Machine.Spec.Name + ".sw.localhost", SSHHost: selected.Machine.Spec.Name + "." + network.Resolver.Plan.Domain, HostAlias: network.Topology.Gateway}, nil
 		}
 	}
 	return Binding{}, errors.New("instance configuration could not bind the selected live boot")

@@ -75,7 +75,7 @@ func (b Backend) GuestPlatform() backend.Platform {
 func (Backend) DefaultSource() string                     { return Base }
 func (Backend) ReservedName(name string) bool             { return name == Base }
 func (Backend) HostMount(backend.Instance, string) string { return "" }
-func (Backend) URLHost(name string) string                { return name + ".localhost" }
+func (Backend) URLHost(name string) string                { return name + ".sw.localhost" }
 func (b Backend) HostAlias() string                       { return b.options.HostAddress }
 func (Backend) DirectGuestExec() bool                     { return true }
 

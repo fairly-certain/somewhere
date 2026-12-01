@@ -17,14 +17,16 @@ import (
 // serves the web proxy itself, on 127.0.0.1, at the ports the local machines
 // declare in their routes files.
 type appleProxyResult struct {
-	Installed bool            `json:"installed" yaml:"installed"`
-	Running   bool            `json:"running" yaml:"running"`
-	Removed   bool            `json:"removed,omitempty" yaml:"removed,omitempty"`
-	Message   string          `json:"message,omitempty" yaml:"message,omitempty"`
-	Serving   bool            `json:"serving,omitempty" yaml:"serving,omitempty"`
-	Ports     []int           `json:"ports,omitempty" yaml:"ports,omitempty"`
-	Conflicts []proxyConflict `json:"conflicts,omitempty" yaml:"conflicts,omitempty"`
-	Machines  []proxyMachine  `json:"machines,omitempty" yaml:"machines,omitempty"`
+	Installed   bool            `json:"installed" yaml:"installed"`
+	Running     bool            `json:"running" yaml:"running"`
+	Removed     bool            `json:"removed,omitempty" yaml:"removed,omitempty"`
+	Message     string          `json:"message,omitempty" yaml:"message,omitempty"`
+	Serving     bool            `json:"serving,omitempty" yaml:"serving,omitempty"`
+	Ports       []int           `json:"ports,omitempty" yaml:"ports,omitempty"`
+	MuxPort     int             `json:"mux_port,omitempty" yaml:"mux_port,omitempty"`
+	MuxConflict string          `json:"mux_conflict,omitempty" yaml:"mux_conflict,omitempty"`
+	Conflicts   []proxyConflict `json:"conflicts,omitempty" yaml:"conflicts,omitempty"`
+	Machines    []proxyMachine  `json:"machines,omitempty" yaml:"machines,omitempty"`
 }
 
 // proxyConflict is a declared port another process holds.
@@ -50,7 +52,7 @@ type proxyMachine struct {
 }
 
 func newAppleProxyCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
-	command := &cobra.Command{Use: "proxy", Short: "Report the loopback web proxy that serves http://<machine>.localhost:<port>/"}
+	command := &cobra.Command{Use: "proxy", Short: "Report the loopback web proxy that serves http://<machine>.sw.localhost:<port>/"}
 	run := func(use, short, capName string, arguments map[string]any, render func(io.Writer, appleProxyResult) error) *cobra.Command {
 		return &cobra.Command{Use: use, Short: short, Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 			result, err := submitSimpleOperation[appleProxyResult](cmd, daemon, capName, arguments)
@@ -89,7 +91,14 @@ func renderProxyStatus(w io.Writer, result appleProxyResult) error {
 	for _, port := range result.Ports {
 		ports = append(ports, strconv.Itoa(port))
 	}
-	fmt.Fprintf(&out, "installed=%t running=%t ports=%s\n", result.Installed, result.Running, orDash(strings.Join(ports, ",")))
+	fmt.Fprintf(&out, "installed=%t running=%t ports=%s", result.Installed, result.Running, orDash(strings.Join(ports, ",")))
+	if result.MuxPort > 0 {
+		fmt.Fprintf(&out, " mux=%d", result.MuxPort)
+	}
+	out.WriteString("\n")
+	if result.MuxConflict != "" {
+		fmt.Fprintf(&out, "mux conflict: %s\n", result.MuxConflict)
+	}
 	for _, conflict := range result.Conflicts {
 		fmt.Fprintf(&out, "conflict 127.0.0.1:%d: %s; stop the process that holds it\n", conflict.Port, conflict.Error)
 	}
@@ -125,10 +134,10 @@ const routesMarker = "--- forge routes file ---"
 func newProxyWriteRoutes(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	return &cobra.Command{
 		Use:   "write-routes <machine>",
-		Short: "Write the default web routes into a running machine and serve them at <machine>.localhost",
+		Short: "Write the default web routes into a running machine and serve them at <machine>.sw.localhost",
 		Long: `Writes the managed routes block of ~/.config/somewhere/routes inside a running machine for the configured web,
 background workers and companion services. Lines outside the block stay. It needs no specific guest companion version, so it gives
-a machine its http://<machine>.localhost:<port>/ links. swd then reads the file.`,
+a machine its http://<machine>.sw.localhost:<port>/ links. swd then reads the file.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			access, err := daemon.open(cmd)

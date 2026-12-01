@@ -72,7 +72,7 @@ settings() {
     SECRETS_FILE="$LOCAL_CONF/secrets.env"
     ENV_FILE="$LOCAL_CONF/.env"
   fi
-  URL_HOST="${SOMEWHERE_URL_HOST:-$(hostname).somewhere.test}"   # browser links: <machine>.localhost, served by the host daemon
+  URL_HOST="${SOMEWHERE_URL_HOST:-$(hostname).somewhere.test}"   # browser links: <machine>.sw.localhost, served by the host daemon
   SSH_HOST="${SOMEWHERE_SSH_HOST:-$(hostname).somewhere.test}"   # SSH and every other direct client
   HOST_ALIAS="${SOMEWHERE_HOST_ALIAS:-host.somewhere.internal}"
   SOCKS_PROXY="${SOMEWHERE_SOCKS_PROXY:-}"           # host:port; set only in forward mode (Firecracker guest behind the VPN gateway)
