@@ -13,7 +13,7 @@ use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::mpsc;
 
 use super::machines::{Listed, Listing, Machines, ReadRoutes};
-use super::routes::{self, Route};
+use super::routes::{self, HostRewrite, Route};
 
 /// How long a per-request listing of the machines stands.
 const LISTING_TTL: SignedDuration = SignedDuration::from_secs(2);
@@ -671,7 +671,18 @@ impl WebProxy {
 
     /// Where a request for `name` on `port` goes: the running machine's address, when the
     /// machine declares the port. It never starts a machine.
+    #[cfg(test)]
     pub(crate) async fn resolve(&self, name: &str, port: u16) -> Result<SocketAddr, Refusal> {
+        self.resolve_route(name, port).await.map(|(addr, _)| addr)
+    }
+
+    /// Where a request for `name` on `port` goes: the running machine's address and route host
+    /// rewrite policy, when the machine declares the port. It never starts a machine.
+    pub(crate) async fn resolve_route(
+        &self,
+        name: &str,
+        port: u16,
+    ) -> Result<(SocketAddr, HostRewrite), Refusal> {
         let address = self.resolve_running(name).await?;
         let state = self.state();
         let routes = state.known.get(name).and_then(|k| k.routes.as_ref());
@@ -680,22 +691,22 @@ impl WebProxy {
                 "the routes {name} declares are not read yet; reload in 30 seconds"
             )));
         };
-        if !routes.iter().any(|r| r.port == port) {
+        let Some(route) = routes.iter().find(|r| r.port == port) else {
             return Err(Refusal::Undeclared(format!(
                 "{name} declares no service on port {port}; add \"<service> {port}\" to ~/{} inside the machine",
                 routes::GUEST_PATH
             )));
-        }
-        Ok(SocketAddr::new(address, port))
+        };
+        Ok((SocketAddr::new(address, port), route.host_rewrite))
     }
 
     /// Where a mux request for `name` and `target` (service name or guest port) goes. It never
-    /// starts a machine and returns `(target_addr, guest_port)`.
+    /// starts a machine and returns `(target_addr, guest_port, host_rewrite)`.
     pub(crate) async fn resolve_mux(
         &self,
         name: &str,
         target: &MuxTarget,
-    ) -> Result<(SocketAddr, u16), Refusal> {
+    ) -> Result<(SocketAddr, u16, HostRewrite), Refusal> {
         let address = self.resolve_running(name).await?;
         let state = self.state();
         let routes = state.known.get(name).and_then(|k| k.routes.as_ref());
@@ -704,15 +715,15 @@ impl WebProxy {
                 "the routes {name} declares are not read yet; reload in 30 seconds"
             )));
         };
-        let port = match target {
+        let route = match target {
             MuxTarget::Port(port) => {
-                if !routes.iter().any(|r| r.port == *port) {
+                let Some(route) = routes.iter().find(|r| r.port == *port) else {
                     return Err(Refusal::Undeclared(format!(
                         "{name} declares no service on port {port}; add \"<service> {port}\" to ~/{} inside the machine",
                         routes::GUEST_PATH
                     )));
-                }
-                *port
+                };
+                route
             }
             MuxTarget::Service(service) => {
                 let Some(route) = routes.iter().find(|r| r.name == *service) else {
@@ -721,9 +732,13 @@ impl WebProxy {
                         routes::GUEST_PATH
                     )));
                 };
-                route.port
+                route
             }
         };
-        Ok((SocketAddr::new(address, port), port))
+        Ok((
+            SocketAddr::new(address, route.port),
+            route.port,
+            route.host_rewrite,
+        ))
     }
 }

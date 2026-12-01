@@ -14,12 +14,32 @@ pub(crate) const MAX_FILE_BYTES: usize = 16 << 10;
 /// At most this many routes a machine.
 pub(crate) const MAX_ROUTES: usize = 32;
 
-/// One web service a guest declares: a label and the guest port it listens on, which is also
-/// the host port the proxy serves it on.
+/// How the proxy forwards `Host` (and matching `Origin` / `Location`) headers to the guest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum HostRewrite {
+    /// Forward the browser's `Host` header unchanged (default).
+    #[default]
+    Preserve,
+    /// Rewrite upstream `Host` to `localhost:<port>` and translate matching `Origin` and
+    /// `Location` headers so strict `localhost`-only dev servers work under `*.sw.localhost`.
+    Localhost,
+}
+
+impl HostRewrite {
+    fn is_preserve(&self) -> bool {
+        matches!(self, Self::Preserve)
+    }
+}
+
+/// One web service a guest declares: a label, the guest port it listens on, and optional host
+/// rewrite behaviour.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Route {
     pub(crate) name: String,
     pub(crate) port: u16,
+    #[serde(skip_serializing_if = "HostRewrite::is_preserve")]
+    pub(crate) host_rewrite: HostRewrite,
 }
 
 /// Whether `name` is a service name: `[a-z][a-z0-9-]{0,30}`.
@@ -53,11 +73,17 @@ pub(crate) fn parse(data: &[u8]) -> (Vec<Route>, Vec<String>) {
         let number = index + 1;
         let line = line.split_once('#').map_or(line, |(before, _)| before);
         let fields: Vec<&str> = line.split_whitespace().collect();
-        let [name, port] = fields.as_slice() else {
-            if !fields.is_empty() {
-                problems.push(format!("line {number}: want \"<service> <port>\""));
+        let (name, port, host_rewrite) = match fields.as_slice() {
+            [] => continue,
+            [name, port] => (*name, *port, HostRewrite::Preserve),
+            [name, port, "host=localhost"] => (*name, *port, HostRewrite::Localhost),
+            [name, port, "host=preserve"] => (*name, *port, HostRewrite::Preserve),
+            _ => {
+                problems.push(format!(
+                    "line {number}: want \"<service> <port> [host=localhost]\""
+                ));
+                continue;
             }
-            continue;
         };
         let parsed = port.parse::<u16>().ok().filter(|p| *p >= 1024);
         if !service_name(name) {
@@ -66,7 +92,7 @@ pub(crate) fn parse(data: &[u8]) -> (Vec<Route>, Vec<String>) {
             ));
         } else if parsed.is_none() {
             problems.push(format!("line {number}: port {port:?} must be 1024-65535"));
-        } else if routes.iter().any(|r| r.name == *name) {
+        } else if routes.iter().any(|r| r.name == name) {
             problems.push(format!(
                 "line {number}: service {name:?} is already declared"
             ));
@@ -74,8 +100,9 @@ pub(crate) fn parse(data: &[u8]) -> (Vec<Route>, Vec<String>) {
             problems.push(format!("line {number}: more than {MAX_ROUTES} routes"));
         } else if let Some(port) = parsed {
             routes.push(Route {
-                name: (*name).to_owned(),
+                name: name.to_owned(),
                 port,
+                host_rewrite,
             });
         }
     }

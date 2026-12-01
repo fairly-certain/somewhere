@@ -22,7 +22,7 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
 use super::proxy::{Change, MuxTarget, Refusal, WebProxy};
-use super::routes;
+use super::routes::{self, HostRewrite};
 
 /// Whether a listener binds a direct guest port or the conflict-free loopback mux port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -454,9 +454,9 @@ async fn handle(
                 );
             };
             let resolved = proxy
-                .resolve(&parsed.machine, port)
+                .resolve_route(&parsed.machine, port)
                 .await
-                .map(|target| (target, port));
+                .map(|(target, rewrite)| (target, port, rewrite));
             (parsed, resolved)
         }
         ListenerMode::Mux(mux_port) => {
@@ -472,7 +472,7 @@ async fn handle(
             (parsed, resolved)
         }
     };
-    let (target, guest_port) = match resolved {
+    let (target, guest_port, host_rewrite) = match resolved {
         Ok(resolved) => resolved,
         Err(Refusal::NotFound(why) | Refusal::Undeclared(why)) => {
             return answer(StatusCode::NOT_FOUND, why);
@@ -482,7 +482,18 @@ async fn handle(
             return answer(StatusCode::BAD_GATEWAY, why);
         }
     };
-    match forward(request, &host, &parsed, peer, target, pool).await {
+    match forward(
+        request,
+        &host,
+        &parsed,
+        guest_port,
+        host_rewrite,
+        peer,
+        target,
+        pool,
+    )
+    .await
+    {
         Ok(response) => {
             proxy.record_upstream(&parsed.machine, guest_port, None);
             response
@@ -582,12 +593,61 @@ fn origin_form(request: &mut Request<Incoming>) {
     }
 }
 
+/// Rewrites `Host` and a matching browser `Origin` header to `localhost:<guest_port>` for
+/// routes that declare `host=localhost`.
+fn rewrite_request_for_localhost(headers: &mut HeaderMap, browser_host: &str, guest_port: u16) {
+    let upstream_host = format!("localhost:{guest_port}");
+    if let Ok(value) = HeaderValue::from_str(&upstream_host) {
+        headers.insert(header::HOST, value);
+    }
+    let expected_origin = format!("http://{browser_host}");
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
+        && origin.eq_ignore_ascii_case(&expected_origin)
+        && let Ok(value) = HeaderValue::from_str(&format!("http://{upstream_host}"))
+    {
+        headers.insert(header::ORIGIN, value);
+    }
+}
+
+/// Rewrites an upstream `Location` redirect targeting `http://localhost:<guest_port>...` back to
+/// `http://<browser_host>...` for routes that declare `host=localhost`.
+fn rewrite_location_from_localhost(headers: &mut HeaderMap, browser_host: &str, guest_port: u16) {
+    let Some(location) = headers
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let prefix = format!("http://localhost:{guest_port}");
+    let Some(rest) = location.get(..prefix.len()).and_then(|head| {
+        head.eq_ignore_ascii_case(&prefix)
+            .then(|| &location[prefix.len()..])
+    }) else {
+        return;
+    };
+    if !rest.is_empty()
+        && !rest.starts_with('/')
+        && !rest.starts_with('?')
+        && !rest.starts_with('#')
+    {
+        return;
+    }
+    let rewritten = format!("http://{browser_host}{rest}");
+    if let Ok(value) = HeaderValue::from_str(&rewritten) {
+        headers.insert(header::LOCATION, value);
+    }
+}
+
 /// Sends `request` to `target` on a connection of its own, streaming both bodies, and joins
 /// an upgraded connection to the guest's.
+#[allow(clippy::too_many_arguments)]
 async fn forward(
     mut request: Request<Incoming>,
     host: &str,
     parsed: &ParsedHost,
+    guest_port: u16,
+    host_rewrite: HostRewrite,
     peer: SocketAddr,
     target: SocketAddr,
     pool: &Pool,
@@ -605,6 +665,9 @@ async fn forward(
         headers.insert("x-forwarded-host", value);
     }
     headers.insert("x-forwarded-proto", HeaderValue::from_static("http"));
+    if host_rewrite == HostRewrite::Localhost {
+        rewrite_request_for_localhost(headers, host, guest_port);
+    }
     let stream = within(CONNECT_TIMEOUT, "connecting", connect(target, upgrade)).await?;
     let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
         .handshake::<_, Incoming>(TokioIo::new(stream))
@@ -638,6 +701,9 @@ async fn forward(
         }
     } else {
         strip_hop_by_hop(response.headers_mut(), false);
+        if host_rewrite == HostRewrite::Localhost {
+            rewrite_location_from_localhost(response.headers_mut(), host, guest_port);
+        }
         let stripped = strip_broad_cookie_domains(response.headers_mut(), &parsed.hostname);
         if stripped > 0 {
             tracing::debug!(

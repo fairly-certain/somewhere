@@ -226,17 +226,21 @@ async fn two_guests() -> (u16, Option<IpAddr>) {
 #[test]
 fn the_routes_file_keeps_good_lines_and_reports_bad_ones() {
     let (routes, problems) = routes::parse(
-        b"# App\nfrontend 30000\nmis 8080 # MIS\n\nBad 9000\nlow 80\nmis 8081\nextra\n",
+        b"# App\nfrontend 30000\nmis 8080 # MIS\nvite 5173 host=localhost\n\nBad 9000\nlow 80\nmis 8081\nextra\nbadopt 4000 host=evil\n",
     );
     assert_eq!(
         routes
             .iter()
-            .map(|r| (r.name.as_str(), r.port))
+            .map(|r| (r.name.as_str(), r.port, r.host_rewrite))
             .collect::<Vec<_>>(),
-        [("frontend", 30000), ("mis", 8080)]
+        [
+            ("frontend", 30000, routes::HostRewrite::Preserve),
+            ("mis", 8080, routes::HostRewrite::Preserve),
+            ("vite", 5173, routes::HostRewrite::Localhost),
+        ]
     );
-    assert_eq!(problems.len(), 4, "{problems:?}");
-    assert!(problems[0].starts_with("line 5"));
+    assert_eq!(problems.len(), 5, "{problems:?}");
+    assert!(problems[0].starts_with("line 6"));
     let many: String = (0..40).map(|i| format!("s{i} {}\n", 2000 + i)).collect();
     assert_eq!(routes::parse(many.as_bytes()).0.len(), routes::MAX_ROUTES);
 }

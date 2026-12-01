@@ -100,8 +100,13 @@ rebinding). It passes WebSocket upgrades, so hot reload works. It never starts a
 machine answers 503. A port the machine does not declare answers 404.
 
 **The routes file.** A machine declares its ports in `~/.config/somewhere/routes`, one
-`<service> <port>` per line (`#` starts a comment, ports 1024–65535, at most 32 routes).
-Provisioning writes the file's managed block, and `sw machine proxy write-routes <machine>` refreshes it. To expose another dev server, such as Storybook or
+`<service> <port> [host=localhost]` per line (`#` starts a comment, ports 1024–65535, at most 32
+routes). Add the optional `host=localhost` flag when an unmodified dev server (such as Vite,
+Rails, Django, or Next.js) strictly rejects non-`localhost` `Host` or `Origin` headers; `swd`
+rewrites `Host`/`Origin` to `localhost:<port>` upstream and translates matching `Location`
+redirects back while preserving `X-Forwarded-Host`. Provisioning writes the file's managed block,
+and `sw machine proxy write-routes <machine>` refreshes it. To expose another dev server, such as
+Storybook or
 Mailpit, add a line such as `storybook 6006` outside the managed block; a rewrite keeps your lines.
 The server must listen on `0.0.0.0` in the guest, not only on guest loopback. `swd` reads a
 running machine's file every 10 minutes, and at once when its address changes;

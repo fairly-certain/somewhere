@@ -797,3 +797,77 @@ async fn serving_mux_listener_binds_and_reports_mux_port_even_when_direct_port_c
     assert_eq!(code, 200, "{body}");
     assert!(body.starts_with("M web--int-mux.sw.localhost"), "{body}");
 }
+
+#[tokio::test]
+async fn route_with_host_localhost_rewrites_host_origin_and_location_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let req = head(&mut stream).await;
+        let seen_host = req
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("host:")
+                    .map(|v| v.trim().to_owned())
+            })
+            .unwrap_or_default();
+        let seen_origin = req
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("origin:")
+                    .map(|v| v.trim().to_owned())
+            })
+            .unwrap_or_default();
+        let seen_xfh = req
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("x-forwarded-host:")
+                    .map(|v| v.trim().to_owned())
+            })
+            .unwrap_or_default();
+        let body = format!("host={seen_host} origin={seen_origin} xfh={seen_xfh}");
+        let reply = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/dashboard?ok=1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(reply.as_bytes()).await;
+    });
+
+    let (proxy, _) = proxy(vec![machine("int-vite", LOCAL, true)], false);
+    proxy
+        .refresh(
+            &files(&[("int-vite", Ok(format!("vite {port} host=localhost")))]),
+            false,
+        )
+        .await;
+
+    let reply = through(proxy, port, |at| async move {
+        let mut stream = TcpStream::connect(at).await.unwrap();
+        let req = format!(
+            "GET /login HTTP/1.1\r\nHost: int-vite.sw.localhost:{port}\r\nOrigin: http://int-vite.sw.localhost:{port}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        stream.read_to_string(&mut out).await.unwrap();
+        out
+    })
+    .await;
+
+    assert!(reply.starts_with("HTTP/1.1 302 Found"), "{reply}");
+    assert!(
+        reply.to_ascii_lowercase().contains(&format!(
+            "location: http://int-vite.sw.localhost:{port}/dashboard?ok=1"
+        )),
+        "expected localhost redirect to be rewritten back to browser host: {reply}"
+    );
+    assert!(
+        reply.contains(&format!(
+            "host=localhost:{port} origin=http://localhost:{port} xfh=int-vite.sw.localhost:{port}"
+        )),
+        "expected rewritten Host/Origin and preserved X-Forwarded-Host: {reply}"
+    );
+}
