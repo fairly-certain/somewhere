@@ -65,11 +65,23 @@ pub(crate) fn register(
         Some(".config/somewhere/routes"),
     )?;
     let ingress_authority = crate::config::short_host_name();
+    let share_backend = Arc::new(crate::web_proxy::HostShareBackend::new(
+        roles.clone(),
+        runner.clone(),
+    ));
+    let share_manager = Arc::new(crate::web_proxy::ShareManager::new(
+        web_proxy.clone(),
+        clock.clone(),
+        share_backend,
+        paths.state.join("ingress-shares.json"),
+        ingress_authority.clone(),
+    ));
     let ingress_runtime = Arc::new(
         crate::web_proxy::WebProxyIngress::new(web_proxy.clone(), ingress_authority)
-            .with_reader(route_reader),
+            .with_reader(route_reader)
+            .with_shares(share_manager),
     );
-    sw_family_ingress::register_with_poll(
+    sw_family_ingress::register_with_shares(
         composer,
         sw_family_ingress::Settings {
             follow: web_proxy.serving(),

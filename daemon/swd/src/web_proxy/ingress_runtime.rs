@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use sw_compute::OperationContext;
 use sw_family_ingress::{
     Exposure, HostRewrite as IngressHostRewrite, IngressError, IngressRuntime, IngressSnapshot,
-    PinOutcome, PortConflict, PortPin, ServiceEndpoint, UnpinOutcome,
+    PinOutcome, PortConflict, PortPin, RevokeOutcome, ServiceEndpoint, ShareOutcome, ShareRequest,
+    SweepOutcome, UnpinOutcome,
 };
 use sw_kernel::{
     Attempt, CapabilityName, DaemonId, DaemonIdentity, EffectFuture, Fence, OperationId,
@@ -413,11 +414,12 @@ impl WebProxy {
     }
 }
 
-/// Adapter exposing [`WebProxy`] to `sw-family-ingress`.
+/// Adapter exposing [`WebProxy`] and [`super::share::ShareManager`] to `sw-family-ingress`.
 pub(crate) struct WebProxyIngress {
     proxy: Arc<WebProxy>,
     authority: String,
     reader: Option<Arc<InstancesRouteReader>>,
+    shares: Option<Arc<super::share::ShareManager>>,
 }
 
 impl WebProxyIngress {
@@ -426,11 +428,17 @@ impl WebProxyIngress {
             proxy,
             authority,
             reader: None,
+            shares: None,
         }
     }
 
     pub(crate) fn with_reader(mut self, reader: Arc<InstancesRouteReader>) -> Self {
         self.reader = Some(reader);
+        self
+    }
+
+    pub(crate) fn with_shares(mut self, shares: Arc<super::share::ShareManager>) -> Self {
+        self.shares = Some(shares);
         self
     }
 }
@@ -466,5 +474,39 @@ impl IngressRuntime for WebProxyIngress {
     fn unpin(&self, port: u16) -> EffectFuture<'_, Result<UnpinOutcome, IngressError>> {
         let outcome = self.proxy.unpin(port);
         Box::pin(async move { Ok(outcome) })
+    }
+
+    fn share(&self, request: ShareRequest) -> EffectFuture<'_, Result<ShareOutcome, IngressError>> {
+        Box::pin(async move {
+            let Some(shares) = self.shares.as_deref() else {
+                return Err(IngressError::ProviderUnavailable(
+                    "ingress sharing is not enabled on this daemon".into(),
+                ));
+            };
+            let reader: Option<&dyn ReadRoutes> = self.reader.as_deref().map(|r| r as _);
+            shares.share(reader, request).await
+        })
+    }
+
+    fn revoke(&self, share_id: &str) -> EffectFuture<'_, Result<RevokeOutcome, IngressError>> {
+        let share_id = share_id.to_owned();
+        Box::pin(async move {
+            let Some(shares) = self.shares.as_deref() else {
+                return Err(IngressError::ShareNotFound(share_id));
+            };
+            shares.revoke(&share_id).await
+        })
+    }
+
+    fn sweep_shares(&self) -> EffectFuture<'_, Result<SweepOutcome, IngressError>> {
+        Box::pin(async move {
+            let Some(shares) = self.shares.as_deref() else {
+                return Ok(SweepOutcome {
+                    revoked_ids: Vec::new(),
+                    rows: Vec::new(),
+                });
+            };
+            Ok(shares.sweep_expired().await)
+        })
     }
 }

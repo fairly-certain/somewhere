@@ -81,6 +81,12 @@ const (
 	IngressPinV1 = "ingress.pin.v1"
 	// IngressPollV1 is ingress.poll.v1: Recurring background poll that refreshes local ingress endpoints, bound ports, conflicts, and pins into the endpoints View.
 	IngressPollV1 = "ingress.poll.v1"
+	// IngressRevokeV1 is ingress.revoke.v1: Revoke an active ingress share immediately and tear down its external route and guarded loopback listener.
+	IngressRevokeV1 = "ingress.revoke.v1"
+	// IngressShareV1 is ingress.share.v1: Expose a running local machine's web service over a time-bounded, Generation-fenced HTTPS share (e.g. Tailscale Serve for mobile/tablet devices).
+	IngressShareV1 = "ingress.share.v1"
+	// IngressSharesSweepV1 is ingress.shares.sweep.v1: Recurring background sweep that revokes expired or stale-Generation ingress shares and refreshes the shares View.
+	IngressSharesSweepV1 = "ingress.shares.sweep.v1"
 	// IngressUnpinV1 is ingress.unpin.v1: Release a bare http://localhost:<port>/ pin.
 	IngressUnpinV1 = "ingress.unpin.v1"
 	// InventoryObserveV1 is inventory.observe.v1: Read one provider instance's machines into the machines View.
@@ -414,6 +420,9 @@ var All = []string{
 	IngressObserveV1,
 	IngressPinV1,
 	IngressPollV1,
+	IngressRevokeV1,
+	IngressShareV1,
+	IngressSharesSweepV1,
 	IngressUnpinV1,
 	InventoryObserveV1,
 	InventoryPollV1,

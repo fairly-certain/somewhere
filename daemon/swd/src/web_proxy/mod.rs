@@ -16,6 +16,8 @@ mod net;
 mod proxy;
 mod routes;
 mod serve;
+pub(crate) mod share;
+pub(crate) mod share_backend;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -24,6 +26,8 @@ mod tests_ingress;
 mod tests_phase2;
 #[cfg(test)]
 mod tests_serve;
+#[cfg(test)]
+mod tests_share;
 mod upstream;
 
 use std::collections::BTreeMap;
@@ -44,6 +48,7 @@ pub use ingress_runtime::InstancesRouteReader;
 pub(crate) use ingress_runtime::WebProxyIngress;
 pub use legacy::retire;
 pub use proxy::WebProxy;
+pub(crate) use share::{HostShareBackend, ShareManager};
 pub(crate) use upstream::{DaemonWakeController, FederationPeerDialer, PreviewCloudResolver};
 
 use crate::SwdError;
