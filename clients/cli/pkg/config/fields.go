@@ -205,6 +205,8 @@ var fieldTable = []Field{
 		ptr:         func(c *Config) any { return &c.Gateway.SocksPort }},
 	{Key: "aws.profile", Env: "SOMEWHERE_AWS_PROFILE", Scope: ScopeBoth, Applies: AppliesNextRun,
 		Description: "Temporary AWS profile to synchronize; empty disables synchronization.", ptr: func(c *Config) any { return &c.AWS.Profile }},
+	{Key: "aws.source_profile", Env: "SOMEWHERE_AWS_SOURCE_PROFILE", Scope: ScopeHost, Applies: AppliesNextRun,
+		Description: "Optional long-lived IAM base profile used by sw aws login to mint a temporary MFA session for aws.profile.", ptr: func(c *Config) any { return &c.AWS.SourceProfile }},
 	{Key: "aws.region", Env: "SOMEWHERE_AWS_REGION", Scope: ScopeBoth, Applies: AppliesNextRun,
 		Description: "AWS region used for the read-only STS credential check.", ptr: func(c *Config) any { return &c.AWS.Region }},
 	{Key: "aws.source_ssh", Env: "SOMEWHERE_AWS_SOURCE_SSH", Scope: ScopeHost, Applies: AppliesNextRun,

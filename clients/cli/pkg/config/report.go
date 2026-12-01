@@ -274,6 +274,8 @@ func Schema() ([]byte, error) {
 						"jenkins_url":         map[string]any{"type": "string"},
 						"registry_url":        map[string]any{"type": "string"},
 						"aws_profile":         map[string]any{"type": "string"},
+						"aws_source_profile":  map[string]any{"type": "string"},
+						"aws_region":          map[string]any{"type": "string"},
 					},
 				},
 				"workspace_dir":    map[string]any{"type": "string"},

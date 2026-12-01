@@ -33,6 +33,7 @@ gateway:
 aws:
   # Empty profile disables AWS synchronization. Credentials are never configuration.
   profile: ""
+  source_profile: ""
   region: "eu-west-1"
   # Empty SSH source reads the local host; otherwise use any authorized SSH target.
   source_ssh: ""

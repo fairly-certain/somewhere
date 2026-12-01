@@ -38,6 +38,7 @@ func environmentCases() []environmentCase {
 		s("SOMEWHERE_FIRECRACKER_BASE_PROVISION_ARCHIVE", "/tmp/provision.tar", func(c Config) string { return c.Firecracker.Base.ProvisionArchive }),
 		s("SOMEWHERE_FIRECRACKER_BASE_CREDENTIAL_FILE", "/tmp/base-credentials.env", func(c Config) string { return c.Firecracker.Base.CredentialFile }),
 		s("SOMEWHERE_AWS_PROFILE", "qa-test", func(c Config) string { return c.AWS.Profile }),
+		s("SOMEWHERE_AWS_SOURCE_PROFILE", "qa-base", func(c Config) string { return c.AWS.SourceProfile }),
 		s("SOMEWHERE_AWS_REGION", "eu-west-2", func(c Config) string { return c.AWS.Region }),
 		s("SOMEWHERE_UPDATES_CHANNEL", "beta", func(c Config) string { return c.Updates.Channel }),
 		s("SOMEWHERE_UPDATES_MANIFEST_URL", "https://mirror.example.test/forge", func(c Config) string { return c.Updates.ManifestURL }),

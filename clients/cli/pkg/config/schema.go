@@ -52,6 +52,8 @@ type ContextIntegrationsConfig struct {
 	JenkinsURL       string `yaml:"jenkins_url,omitempty" json:"jenkins_url,omitempty"`
 	RegistryURL      string `yaml:"registry_url,omitempty" json:"registry_url,omitempty"`
 	AWSProfile       string `yaml:"aws_profile,omitempty" json:"aws_profile,omitempty"`
+	AWSSourceProfile string `yaml:"aws_source_profile,omitempty" json:"aws_source_profile,omitempty"`
+	AWSRegion        string `yaml:"aws_region,omitempty" json:"aws_region,omitempty"`
 	URLDomain        string `yaml:"url_domain,omitempty" json:"url_domain,omitempty"`
 	EnvFile          string `yaml:"env_file,omitempty" json:"env_file,omitempty"`
 	GuestUser        string `yaml:"guest_user,omitempty" json:"guest_user,omitempty"`
@@ -300,6 +302,7 @@ type Accounts struct {
 // AWS selects one temporary profile and its host-independent authentication source.
 type AWS struct {
 	Profile         string   `yaml:"profile" json:"profile"`
+	SourceProfile   string   `yaml:"source_profile" json:"source_profile"`
 	Region          string   `yaml:"region" json:"region"`
 	SourceSSH       string   `yaml:"source_ssh" json:"source_ssh"`
 	CredentialsFile string   `yaml:"credentials_file" json:"credentials_file"`

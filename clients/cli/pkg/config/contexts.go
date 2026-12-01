@@ -87,6 +87,14 @@ func validateContexts(defaultContext string, contexts map[string]ContextConfig) 
 		if ctx.VPN.EffectiveMode() == ContextVPNModeNone && strings.TrimSpace(ctx.VPN.Profile) != "" {
 			return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("contexts.%s.vpn.profile cannot be set when vpn.mode is none", name))
 		}
+		if ctx.Integrations != nil {
+			if strings.ContainsAny(ctx.Integrations.AWSProfile, "[]\r\n\x00") {
+				return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("contexts.%s.integrations.aws_profile must be a single INI profile name", name))
+			}
+			if strings.ContainsAny(ctx.Integrations.AWSSourceProfile, "[]\r\n\x00") {
+				return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("contexts.%s.integrations.aws_source_profile must be a single INI profile name", name))
+			}
+		}
 		for bundleID, desired := range ctx.Bundles {
 			if !validBundleConfigID(bundleID) {
 				return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("contexts.%s.bundles.%s: invalid bundle ID", name, bundleID))

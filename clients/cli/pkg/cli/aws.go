@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
@@ -36,35 +37,73 @@ type awsStatus struct {
 const awsCLIInstallDocsURL = "https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"
 
 type awsLoginEnv struct {
-	goos      string
-	goarch    string
-	homeDir   func() (string, error)
-	lookPath  func(string) (string, error)
-	stat      func(string) (os.FileInfo, error)
-	readFile  func(string) ([]byte, error)
-	getenv    func(string) string
-	run       func(context.Context, runner.Command) (runner.Result, error)
-	promptYes func(prompt string) (bool, error)
-	canPrompt func() bool
+	goos         string
+	goarch       string
+	homeDir      func() (string, error)
+	lookPath     func(string) (string, error)
+	stat         func(string) (os.FileInfo, error)
+	readFile     func(string) ([]byte, error)
+	writeFile    func(path string, data []byte, mode, dirMode os.FileMode) error
+	getenv       func(string) string
+	run          func(context.Context, runner.Command) (runner.Result, error)
+	promptYes    func(prompt string) (bool, error)
+	promptSecret func(prompt string) (string, error)
+	canPrompt    func() bool
+}
+
+type awsLoginRequest struct {
+	activeContext  string
+	profileFlag    string
+	sourceFlag     string
+	nonInteractive bool
 }
 
 func defaultAWSLoginEnv(stdin io.Reader, stderr io.Writer) awsLoginEnv {
 	return awsLoginEnv{
-		goos:     runtime.GOOS,
-		goarch:   runtime.GOARCH,
-		homeDir:  os.UserHomeDir,
-		lookPath: exec.LookPath,
-		stat:     os.Stat,
-		readFile: os.ReadFile,
-		getenv:   os.Getenv,
-		run:      (runner.ExecRunner{}).Run,
+		goos:      runtime.GOOS,
+		goarch:    runtime.GOARCH,
+		homeDir:   os.UserHomeDir,
+		lookPath:  exec.LookPath,
+		stat:      os.Stat,
+		readFile:  os.ReadFile,
+		writeFile: atomicfile.Write,
+		getenv:    os.Getenv,
+		run:       (runner.ExecRunner{}).Run,
 		canPrompt: func() bool {
 			return hasInteractiveTerminal(stdin)
 		},
 		promptYes: func(prompt string) (bool, error) {
 			return promptYesNo(stdin, stderr, prompt)
 		},
+		promptSecret: func(prompt string) (string, error) {
+			return promptHiddenTTY(stdin, stderr, prompt)
+		},
 	}
+}
+
+func promptHiddenTTY(stdin io.Reader, stderr io.Writer, prompt string) (string, error) {
+	var tty *os.File
+	closeTTY := false
+	if f, ok := stdin.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		tty = f
+	} else {
+		opened, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+		if err != nil {
+			return "", fmt.Errorf("run this command in an interactive terminal: %w", err)
+		}
+		tty = opened
+		closeTTY = true
+	}
+	if closeTTY {
+		defer func() { _ = tty.Close() }()
+	}
+	_, _ = fmt.Fprint(stderr, prompt)
+	value, err := term.ReadPassword(int(tty.Fd()))
+	_, _ = fmt.Fprintln(stderr)
+	if err != nil {
+		return "", fmt.Errorf("reading MFA code from terminal: %w", err)
+	}
+	return strings.TrimSpace(string(value)), nil
 }
 
 func hasInteractiveTerminal(stdin io.Reader) bool {
@@ -159,23 +198,97 @@ func findAWSCLI(env awsLoginEnv) (string, bool) {
 	return "", false
 }
 
-func resolveAWSProfile(cfg config.Config, profileFlag string, env awsLoginEnv) string {
-	for _, candidate := range []string{
-		profileFlag,
-		cfg.AWS.Profile,
-		env.getenv("AWS_PROFILE"),
-		env.getenv("AWS_DEFAULT_PROFILE"),
-	} {
-		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
-			return trimmed
+type effectiveAWSSettings struct {
+	profile         string
+	sourceProfile   string
+	region          string
+	credentialsFile string
+}
+
+func expandHomePath(path string, env awsLoginEnv) string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return ""
+	}
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") {
+		if env.homeDir != nil {
+			if home, err := env.homeDir(); err == nil && home != "" {
+				if trimmed == "~" {
+					return home
+				}
+				return filepath.Join(home, trimmed[2:])
+			}
 		}
 	}
-	return ""
+	return trimmed
+}
+
+func resolveAWSCredentialsPath(configured string, env awsLoginEnv) string {
+	if expanded := expandHomePath(configured, env); expanded != "" {
+		return expanded
+	}
+	if env.getenv != nil {
+		if explicit := expandHomePath(env.getenv("AWS_SHARED_CREDENTIALS_FILE"), env); explicit != "" {
+			return explicit
+		}
+	}
+	if env.homeDir == nil {
+		return ""
+	}
+	home, err := env.homeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".aws", "credentials")
+}
+
+func resolveEffectiveAWSSettings(cfg config.Config, req awsLoginRequest, env awsLoginEnv) effectiveAWSSettings {
+	var ctxProfile, ctxSource, ctxRegion string
+	if name := strings.TrimSpace(req.activeContext); name != "" {
+		if ctxCfg, ok := cfg.Contexts[name]; ok && ctxCfg.Integrations != nil {
+			ctxProfile = ctxCfg.Integrations.AWSProfile
+			ctxSource = ctxCfg.Integrations.AWSSourceProfile
+			ctxRegion = ctxCfg.Integrations.AWSRegion
+		}
+	}
+	getenv := func(key string) string {
+		if env.getenv == nil {
+			return ""
+		}
+		return env.getenv(key)
+	}
+	return effectiveAWSSettings{
+		profile: strings.TrimSpace(firstNonEmpty(
+			req.profileFlag,
+			ctxProfile,
+			cfg.AWS.Profile,
+			getenv("AWS_PROFILE"),
+			getenv("AWS_DEFAULT_PROFILE"),
+		)),
+		sourceProfile: strings.TrimSpace(firstNonEmpty(
+			req.sourceFlag,
+			ctxSource,
+			cfg.AWS.SourceProfile,
+			getenv("SOMEWHERE_AWS_SOURCE_PROFILE"),
+		)),
+		region: strings.TrimSpace(firstNonEmpty(
+			ctxRegion,
+			cfg.AWS.Region,
+			getenv("AWS_REGION"),
+			getenv("AWS_DEFAULT_REGION"),
+		)),
+		credentialsFile: resolveAWSCredentialsPath(cfg.AWS.CredentialsFile, env),
+	}
 }
 
 func awsConfigPath(env awsLoginEnv) string {
-	if explicit := strings.TrimSpace(env.getenv("AWS_CONFIG_FILE")); explicit != "" {
-		return explicit
+	if env.getenv != nil {
+		if explicit := expandHomePath(env.getenv("AWS_CONFIG_FILE"), env); explicit != "" {
+			return explicit
+		}
+	}
+	if env.homeDir == nil {
+		return ""
 	}
 	home, err := env.homeDir()
 	if err != nil || home == "" {
@@ -184,15 +297,25 @@ func awsConfigPath(env awsLoginEnv) string {
 	return filepath.Join(home, ".aws", "config")
 }
 
-// awsProfileUsesSSO reports whether profile in ~/.aws/config declares sso_session or sso_start_url.
-func awsProfileUsesSSO(profile string, env awsLoginEnv) bool {
+type awsConfigProfile struct {
+	usesSSO       bool
+	mfaSerial     string
+	sourceProfile string
+	roleARN       string
+}
+
+func readAWSConfigProfile(profile string, env awsLoginEnv) awsConfigProfile {
+	var out awsConfigProfile
+	if env.readFile == nil {
+		return out
+	}
 	path := awsConfigPath(env)
 	if path == "" {
-		return false
+		return out
 	}
 	raw, err := env.readFile(path)
 	if err != nil {
-		return false
+		return out
 	}
 	wantSection := "default"
 	if profile != "" && profile != "default" {
@@ -225,11 +348,262 @@ func awsProfileUsesSSO(profile string, env awsLoginEnv) bool {
 			continue
 		}
 		k := strings.TrimSpace(key)
-		if (k == "sso_session" || k == "sso_start_url") && strings.TrimSpace(val) != "" {
-			return true
+		v := strings.TrimSpace(val)
+		switch k {
+		case "sso_session", "sso_start_url":
+			if v != "" {
+				out.usesSSO = true
+			}
+		case "mfa_serial":
+			if v != "" {
+				out.mfaSerial = v
+			}
+		case "source_profile":
+			if v != "" {
+				out.sourceProfile = v
+			}
+		case "role_arn":
+			if v != "" {
+				out.roleARN = v
+			}
+		}
+	}
+	return out
+}
+
+func awsCredentialsHasSection(credsPath, section string, env awsLoginEnv) bool {
+	if credsPath == "" || section == "" || env.readFile == nil {
+		return false
+	}
+	raw, err := env.readFile(credsPath)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			if strings.TrimSpace(trimmed[1:len(trimmed)-1]) == section {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+type iamMFADevice struct {
+	SerialNumber string `json:"SerialNumber"`
+}
+
+func selectTOTPMFADevice(devices []iamMFADevice) (string, bool) {
+	fallback := ""
+	for _, dev := range devices {
+		serial := strings.TrimSpace(dev.SerialNumber)
+		if serial == "" || strings.Contains(serial, ":u2f/") {
+			continue
+		}
+		if strings.Contains(serial, ":mfa/") {
+			return serial, true
+		}
+		if fallback == "" {
+			fallback = serial
+		}
+	}
+	return fallback, fallback != ""
+}
+
+func normalizeTOTPCode(raw string) (string, bool) {
+	cleaned := strings.ReplaceAll(strings.TrimSpace(raw), " ", "")
+	cleaned = strings.ReplaceAll(cleaned, "-", "")
+	if len(cleaned) < 6 || len(cleaned) > 8 {
+		return "", false
+	}
+	for _, r := range cleaned {
+		if r < '0' || r > '9' {
+			return "", false
+		}
+	}
+	return cleaned, true
+}
+
+func upsertAWSCredentialsProfile(existing []byte, profile, accessKeyID, secretAccessKey, sessionToken, expiration string) []byte {
+	block := []string{
+		fmt.Sprintf("[%s]", profile),
+		"aws_access_key_id = " + accessKeyID,
+		"aws_secret_access_key = " + secretAccessKey,
+		"aws_session_token = " + sessionToken,
+	}
+	if strings.TrimSpace(expiration) != "" {
+		block = append(block, "expiration = "+strings.TrimSpace(expiration))
+	}
+
+	var out []string
+	replaced := false
+	inTarget := false
+	if len(existing) > 0 {
+		rawLines := strings.Split(strings.ReplaceAll(string(existing), "\r\n", "\n"), "\n")
+		for len(rawLines) > 0 && rawLines[len(rawLines)-1] == "" {
+			rawLines = rawLines[:len(rawLines)-1]
+		}
+		for _, line := range rawLines {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+				header := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+				if header == profile {
+					if !replaced {
+						out = append(out, block...)
+						replaced = true
+					}
+					inTarget = true
+					continue
+				}
+				if inTarget {
+					inTarget = false
+					if len(out) > 0 && out[len(out)-1] != "" {
+						out = append(out, "")
+					}
+				}
+			}
+			if inTarget {
+				continue
+			}
+			out = append(out, line)
+		}
+	}
+	if !replaced {
+		for len(out) > 0 && out[len(out)-1] == "" {
+			out = out[:len(out)-1]
+		}
+		if len(out) > 0 {
+			out = append(out, "")
+		}
+		out = append(out, block...)
+	}
+	return []byte(strings.Join(out, "\n") + "\n")
+}
+
+func discoverMFASerial(ctx context.Context, awsPath string, settings effectiveAWSSettings, targetCfg awsConfigProfile, env awsLoginEnv) (string, error) {
+	if serial := strings.TrimSpace(targetCfg.mfaSerial); serial != "" && !strings.Contains(serial, ":u2f/") {
+		return serial, nil
+	}
+	sourceCfg := readAWSConfigProfile(settings.sourceProfile, env)
+	if serial := strings.TrimSpace(sourceCfg.mfaSerial); serial != "" && !strings.Contains(serial, ":u2f/") {
+		return serial, nil
+	}
+	args := []string{"iam", "list-mfa-devices", "--profile", settings.sourceProfile, "--output", "json"}
+	if settings.region != "" {
+		args = append(args, "--region", settings.region)
+	}
+	res, err := env.run(ctx, runner.Command{Name: awsPath, Args: args})
+	if err != nil {
+		return "", clierror.New("SW_AWS_MFA_DEVICE_LOOKUP_FAILED", fmt.Sprintf("could not list IAM MFA devices for source profile %q", settings.sourceProfile)).
+			WithCause(err).
+			WithHint(fmt.Sprintf("Verify that [%s] in %s holds valid long-lived IAM credentials and can call iam:ListMFADevices.", settings.sourceProfile, settings.credentialsFile))
+	}
+	var payload struct {
+		MFADevices []iamMFADevice `json:"MFADevices"`
+	}
+	if err := json.Unmarshal(res.Stdout, &payload); err != nil {
+		return "", clierror.New("SW_AWS_MFA_DEVICE_LOOKUP_FAILED", fmt.Sprintf("could not parse iam list-mfa-devices response for %q", settings.sourceProfile)).
+			WithCause(err)
+	}
+	serial, ok := selectTOTPMFADevice(payload.MFADevices)
+	if !ok {
+		return "", clierror.New("SW_AWS_MFA_DEVICE_NOT_FOUND", fmt.Sprintf("no TOTP MFA device found for IAM profile %q (FIDO/U2F keys cannot be used with sts get-session-token)", settings.sourceProfile)).
+			WithHint("Register a virtual authenticator (TOTP) MFA device on your IAM user, or configure aws.login_command in ~/.config/somewhere/config.toml.")
+	}
+	return serial, nil
+}
+
+func runIAMMFALogin(ctx context.Context, awsPath string, settings effectiveAWSSettings, targetCfg awsConfigProfile, nonInteractive bool, env awsLoginEnv, stderr io.Writer) error {
+	if settings.profile == "" {
+		return clierror.New("SW_AWS_PROFILE_REQUIRED", "aws.source_profile requires a target AWS profile to write temporary session credentials into").
+			WithHint("Set contexts.<name>.integrations.aws_profile, aws.profile, or pass --profile.")
+	}
+	if settings.sourceProfile == settings.profile {
+		return clierror.New("SW_AWS_LOGIN_FAILED", fmt.Sprintf("source profile and target profile are both %q; they must differ so temporary session tokens do not overwrite long-lived IAM keys", settings.profile)).
+			WithHint("Set a distinct target profile (for example <base>-mfa) and source_profile (<base>).")
+	}
+	if settings.credentialsFile == "" {
+		return clierror.New("SW_AWS_LOGIN_FAILED", "could not determine AWS credentials file path").
+			WithHint("Set aws.credentials_file in ~/.config/somewhere/config.toml or AWS_SHARED_CREDENTIALS_FILE.")
+	}
+	if nonInteractive || env.canPrompt == nil || !env.canPrompt() || env.promptSecret == nil {
+		return clierror.New("SW_AWS_MFA_CODE_REQUIRED", fmt.Sprintf("an interactive terminal is required to enter the MFA code for %s -> %s", settings.sourceProfile, settings.profile)).
+			WithHint("Run 'sw aws login' in your own terminal.")
+	}
+
+	serial, err := discoverMFASerial(ctx, awsPath, settings, targetCfg, env)
+	if err != nil {
+		return err
+	}
+
+	rawCode, err := env.promptSecret(fmt.Sprintf("Enter 6-digit MFA code for %s -> %s: ", settings.sourceProfile, settings.profile))
+	if err != nil {
+		return clierror.New("SW_AWS_MFA_CODE_REQUIRED", "could not read MFA code from terminal").WithCause(err)
+	}
+	code, ok := normalizeTOTPCode(rawCode)
+	if !ok {
+		return clierror.New("SW_AWS_MFA_CODE_INVALID", "MFA code must be a 6 to 8 digit TOTP code")
+	}
+
+	args := []string{
+		"sts", "get-session-token",
+		"--profile", settings.sourceProfile,
+		"--serial-number", serial,
+		"--token-code", code,
+		"--output", "json",
+	}
+	tokenCodeIdx := 7
+	if settings.region != "" {
+		args = append(args, "--region", settings.region)
+	}
+	res, err := env.run(ctx, runner.Command{
+		Name:          awsPath,
+		Args:          args,
+		SensitiveArgs: map[int]bool{tokenCodeIdx: true},
+	})
+	if err != nil {
+		return clierror.New("SW_AWS_LOGIN_FAILED", fmt.Sprintf("aws sts get-session-token failed for source profile %q", settings.sourceProfile)).
+			WithCause(err).
+			WithHint("Check that your authenticator code is current and that the source IAM credentials are valid.")
+	}
+	var tokenResp struct {
+		Credentials struct {
+			AccessKeyID     string `json:"AccessKeyId"`
+			SecretAccessKey string `json:"SecretAccessKey"`
+			SessionToken    string `json:"SessionToken"`
+			Expiration      string `json:"Expiration"`
+		} `json:"Credentials"`
+	}
+	if err := json.Unmarshal(res.Stdout, &tokenResp); err != nil {
+		return clierror.New("SW_AWS_LOGIN_FAILED", "could not parse aws sts get-session-token response").WithCause(err)
+	}
+	c := tokenResp.Credentials
+	if strings.TrimSpace(c.AccessKeyID) == "" || strings.TrimSpace(c.SecretAccessKey) == "" || strings.TrimSpace(c.SessionToken) == "" {
+		return clierror.New("SW_AWS_LOGIN_FAILED", "aws sts get-session-token returned incomplete session credentials")
+	}
+
+	var existing []byte
+	if env.readFile != nil {
+		data, readErr := env.readFile(settings.credentialsFile)
+		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+			return clierror.New("SW_AWS_LOGIN_FAILED", fmt.Sprintf("could not read %s", settings.credentialsFile)).WithCause(readErr)
+		}
+		existing = data
+	}
+	updated := upsertAWSCredentialsProfile(existing, settings.profile, c.AccessKeyID, c.SecretAccessKey, c.SessionToken, c.Expiration)
+	if env.writeFile == nil {
+		return clierror.New("SW_AWS_LOGIN_FAILED", "no credentials file writer configured")
+	}
+	if err := env.writeFile(settings.credentialsFile, updated, 0o600, 0o700); err != nil {
+		return clierror.New("SW_AWS_LOGIN_FAILED", fmt.Sprintf("could not write %s", settings.credentialsFile)).WithCause(err)
+	}
+	if strings.TrimSpace(c.Expiration) != "" {
+		_, _ = fmt.Fprintf(stderr, "sw: updated AWS profile %s from %s (expires %s)\n", settings.profile, settings.sourceProfile, strings.TrimSpace(c.Expiration))
+	} else {
+		_, _ = fmt.Fprintf(stderr, "sw: updated AWS profile %s from %s\n", settings.profile, settings.sourceProfile)
+	}
+	return nil
 }
 
 func awsLoginArgs(profile string, usesSSO bool) []string {
@@ -435,11 +809,11 @@ func runRemoteDefaultAWSLogin(ctx context.Context, sshTarget, profile string, en
 	return nil
 }
 
-func runConfiguredAWSLogin(ctx context.Context, cfg config.Config, profileFlag string, nonInteractive bool, stdin io.Reader, stdout, stderr io.Writer) error {
-	return runAWSLoginWithEnv(ctx, cfg, profileFlag, nonInteractive, defaultAWSLoginEnv(stdin, stderr), stdin, stdout, stderr)
+func runConfiguredAWSLogin(ctx context.Context, cfg config.Config, req awsLoginRequest, stdin io.Reader, stdout, stderr io.Writer) error {
+	return runAWSLoginWithEnv(ctx, cfg, req, defaultAWSLoginEnv(stdin, stderr), stdin, stdout, stderr)
 }
 
-func runAWSLoginWithEnv(ctx context.Context, cfg config.Config, profileFlag string, nonInteractive bool, env awsLoginEnv, stdin io.Reader, stdout, stderr io.Writer) error {
+func runAWSLoginWithEnv(ctx context.Context, cfg config.Config, req awsLoginRequest, env awsLoginEnv, stdin io.Reader, stdout, stderr io.Writer) error {
 	sshTarget := strings.TrimSpace(cfg.AWS.SourceSSH)
 	if len(cfg.AWS.LoginCommand) > 0 {
 		if sshTarget != "" {
@@ -455,7 +829,7 @@ func runAWSLoginWithEnv(ctx context.Context, cfg config.Config, profileFlag stri
 		}
 		exe := cfg.AWS.LoginCommand[0]
 		if exe == "aws" {
-			resolved, err := ensureAWSCLI(ctx, nonInteractive, env, stdin, stdout, stderr)
+			resolved, err := ensureAWSCLI(ctx, req.nonInteractive, env, stdin, stdout, stderr)
 			if err != nil {
 				return err
 			}
@@ -468,21 +842,34 @@ func runAWSLoginWithEnv(ctx context.Context, cfg config.Config, profileFlag stri
 		return nil
 	}
 
-	profile := resolveAWSProfile(cfg, profileFlag, env)
+	settings := resolveEffectiveAWSSettings(cfg, req, env)
 	if sshTarget != "" {
-		return runRemoteDefaultAWSLogin(ctx, sshTarget, profile, env, stdin, stdout, stderr)
+		return runRemoteDefaultAWSLogin(ctx, sshTarget, settings.profile, env, stdin, stdout, stderr)
 	}
 
-	awsPath, err := ensureAWSCLI(ctx, nonInteractive, env, stdin, stdout, stderr)
+	awsPath, err := ensureAWSCLI(ctx, req.nonInteractive, env, stdin, stdout, stderr)
 	if err != nil {
 		return err
 	}
-	usesSSO := awsProfileUsesSSO(profile, env)
-	args := awsLoginArgs(profile, usesSSO)
+	targetCfg := readAWSConfigProfile(settings.profile, env)
+	if !targetCfg.usesSSO {
+		if settings.sourceProfile == "" && targetCfg.roleARN == "" {
+			if targetCfg.mfaSerial != "" && targetCfg.sourceProfile != "" && targetCfg.sourceProfile != settings.profile {
+				settings.sourceProfile = targetCfg.sourceProfile
+			} else if base, ok := strings.CutSuffix(settings.profile, "-mfa"); ok && base != "" && awsCredentialsHasSection(settings.credentialsFile, base, env) {
+				settings.sourceProfile = base
+			}
+		}
+		if settings.sourceProfile != "" {
+			return runIAMMFALogin(ctx, awsPath, settings, targetCfg, req.nonInteractive, env, stderr)
+		}
+	}
+
+	args := awsLoginArgs(settings.profile, targetCfg.usesSSO)
 	_, _ = fmt.Fprintf(stderr, "sw: running %s %s\n", awsPath, strings.Join(args, " "))
 	cmd := runner.Command{Name: awsPath, Args: args, Stdin: stdin, Stdout: stdout, Stderr: stderr, Interactive: true}
 	if _, err := env.run(ctx, cmd); err != nil {
-		if !usesSSO {
+		if !targetCfg.usesSSO {
 			if supported, ver := awsCLISupportsLogin(ctx, awsPath, env); !supported {
 				return clierror.New("SW_AWS_LOGIN_FAILED", fmt.Sprintf("AWS CLI %s does not support 'aws login' (introduced in 2.32.0)", ver)).
 					WithCause(err).
@@ -498,20 +885,31 @@ func runAWSLoginWithEnv(ctx context.Context, cfg config.Config, profileFlag stri
 
 func newAWSCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	command := &cobra.Command{Use: "aws", Short: "Authenticate and synchronize one temporary AWS profile", Args: cobra.NoArgs}
-	var profile string
-	login := &cobra.Command{Use: "login", Short: "Log in with aws.login_command or the official AWS CLI, then answer swd's AWS login request",
+	var profile, sourceProfile string
+	login := &cobra.Command{Use: "login", Short: "Log in with aws.login_command, IAM TOTP MFA, or the official AWS CLI, then answer swd's AWS login request",
 		Long: `Runs aws.login_command when configured in ~/.config/somewhere/config.toml. Otherwise discovers the official AWS CLI
-(aws) in PATH or default install locations, offers to install AWS CLI v2 if missing, and runs 'aws sso login' (for
-SSO profiles) or 'aws login' interactively in this terminal so Somewhere never sees your credentials or MFA code.
+(aws) in PATH or default install locations, offers to install AWS CLI v2 if missing, and authenticates the active context's
+or global AWS profile:
+- IAM TOTP MFA session exchange (aws sts get-session-token -> ~/.aws/credentials with expiration) when aws_source_profile /
+  aws.source_profile is configured or <base>-mfa has a matching <base> profile in ~/.aws/credentials;
+- 'aws sso login' for IAM Identity Center (SSO) profiles;
+- 'aws login' for standard profiles.
 Once the session is valid, an aws.login.v1 Operation waiting for login is answered and followed until swd verifies it.`,
 		Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := runConfiguredAWSLogin(cmd.Context(), options.config, profile, options.nonInteractive, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()); err != nil {
+			req := awsLoginRequest{
+				activeContext:  options.resolveContextOnce("", commandWorkingDir(cmd)),
+				profileFlag:    profile,
+				sourceFlag:     sourceProfile,
+				nonInteractive: options.nonInteractive,
+			}
+			if err := runConfiguredAWSLogin(cmd.Context(), options.config, req, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()); err != nil {
 				return err
 			}
 			answerAWSLogin(cmd, newDaemonClient(daemon.socket))
 			return nil
 		}}
-	login.Flags().StringVar(&profile, "profile", "", "AWS profile to authenticate (defaults to aws.profile or AWS_PROFILE)")
+	login.Flags().StringVar(&profile, "profile", "", "AWS profile to authenticate (defaults to context aws_profile, aws.profile, or AWS_PROFILE)")
+	login.Flags().StringVar(&sourceProfile, "source-profile", "", "Long-lived IAM source profile used to mint a temporary MFA session")
 	command.AddCommand(login)
 	var refresh bool
 	session := &cobra.Command{Use: "session", Aliases: []string{"status"}, Short: "Show the configured session as swd last verified it with AWS STS", Args: cobra.NoArgs,

@@ -77,6 +77,7 @@ func (cfg Config) Validate() error {
 		{validPort(cfg.Gateway.SocksPort), "gateway.socks_port must be between 1 and 65535"},
 		{present(cfg.Network.ProGetProbeURL), "network.proget_probe_url is required"},
 		{!strings.ContainsAny(cfg.AWS.Profile, "[]\r\n\x00"), "aws.profile must be a single INI profile name"},
+		{!strings.ContainsAny(cfg.AWS.SourceProfile, "[]\r\n\x00"), "aws.source_profile must be a single INI profile name"},
 		{validPort(cfg.Fleet.Port), "fleet.port must be between 1 and 65535"},
 		{cfg.VPN.Mode == "" || cfg.VPN.Mode == "none" || cfg.VPN.Mode == "external" || cfg.VPN.Mode == "managed", "vpn.mode must be empty, none, external or managed"},
 		{cfg.VPN.Placement == "remote" || cfg.VPN.Placement == "local" || cfg.VPN.Placement == "native", "vpn.placement must be remote, local or native"},

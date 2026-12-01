@@ -74,6 +74,7 @@ credential values remain in private AWS files.
 | `gateway.mac_ssh_target` | string | `mac` | `SOMEWHERE_GATEWAY_TARGET` | host | next start of the long-running command | SSH destination of the Mac whose VPN a Linux host falls back to when the company network is not reachable directly. |
 | `gateway.socks_port` | integer | `1080` | `SOMEWHERE_GATEWAY_SOCKS_PORT` | host | next start of the long-running command | Port of the SOCKS proxy the fallback gateway opens on the host gateway address. |
 | `aws.profile` | string | `` | `SOMEWHERE_AWS_PROFILE` | both | next invocation | Temporary AWS profile to synchronize; empty disables synchronization. |
+| `aws.source_profile` | string | `` | `SOMEWHERE_AWS_SOURCE_PROFILE` | host | next invocation | Optional long-lived IAM base profile used by sw aws login to mint a temporary MFA session for aws.profile. |
 | `aws.region` | string | `eu-west-1` | `SOMEWHERE_AWS_REGION` | both | next invocation | AWS region used for the read-only STS credential check. |
 | `aws.source_ssh` | string | `` | `SOMEWHERE_AWS_SOURCE_SSH` | host | next invocation | Authorized SSH source for AWS login and profile reads; empty uses the local host. |
 | `aws.credentials_file` | string | `~/.aws/credentials` | `SOMEWHERE_AWS_CREDENTIALS_FILE` | host | next invocation | Credentials file on the source host; ~ expands on that host. Only the selected temporary profile is read. |

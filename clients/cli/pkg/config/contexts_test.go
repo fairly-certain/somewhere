@@ -38,6 +38,8 @@ contexts:
       jenkins_url: https://jenkins.example
       registry_url: https://registry.example
       aws_profile: acme-dev
+      aws_source_profile: acme-base
+      aws_region: eu-west-1
     workspace_dir: /home/me/work
     idle_probe_ports:
       - 8080
@@ -71,7 +73,8 @@ contexts:
 	if len(acme.IdleProbePorts) != 2 || acme.IdleProbePorts[0] != 8080 || acme.IdleProbePorts[1] != 30000 {
 		t.Fatalf("idle_probe_ports = %v", acme.IdleProbePorts)
 	}
-	if acme.Integrations == nil || acme.Integrations.GitLabURL != "https://gitlab.example" || acme.Integrations.AWSProfile != "acme-dev" {
+	if acme.Integrations == nil || acme.Integrations.GitLabURL != "https://gitlab.example" ||
+		acme.Integrations.AWSProfile != "acme-dev" || acme.Integrations.AWSSourceProfile != "acme-base" || acme.Integrations.AWSRegion != "eu-west-1" {
 		t.Fatalf("integrations = %+v", acme.Integrations)
 	}
 
