@@ -1,0 +1,24 @@
+# Guest working-directory containment checks in TypeScript providers/bridges must normalize
+# the path and match exact root or a trailing-slash prefix (e.g. `cwd === "/root" ||
+# cwd.startsWith("/root/")`), never a bare `cwd.startsWith("/root")` that admits `/root/../etc`
+# or `/rootfoo` (caught in BoxLite bridge review).
+id: no-unnormalized-cwd-prefix
+language: typescript
+severity: error
+message: cwd.startsWith(...) without a trailing slash admits path traversal and sibling prefixes
+note: Normalize cwd with posix.normalize(cwd) === cwd and check `cwd === "/root" || cwd.startsWith("/root/")` (or an equivalent trailing-slash prefix).
+files:
+  - "providers/**/*.ts"
+ignores:
+  - "providers/**/test/**"
+rule:
+  kind: call_expression
+  all:
+    - pattern: $OBJ.cwd.startsWith($ARG)
+    - has:
+        field: arguments
+        has:
+          kind: string
+          has:
+            kind: string_fragment
+            regex: '^/[^/].*[^/]$'

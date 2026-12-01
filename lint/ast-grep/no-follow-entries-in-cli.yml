@@ -1,0 +1,23 @@
+# CLI commands that stream daemon operations must follow through followAnsweringPlan so
+# pending approval asks on child plan/preflight operations are surfaced instead of hanging
+# silently (first caught in 0f2cf71 on workspace startup and extended across all CLI
+# followers).
+id: no-follow-entries-in-cli
+language: go
+severity: error
+message: followAnsweringEntries drops child plan approval asks in CLI commands
+note: Use followAnsweringPlan instead of followAnsweringEntries so approval asks raised by descendant plan/preflight operations are surfaced to the caller.
+files:
+  - "clients/cli/pkg/cli/*.go"
+ignores:
+  - "clients/cli/pkg/cli/interaction.go"
+  - "clients/cli/pkg/cli/*_test.go"
+rule:
+  kind: call_expression
+  has:
+    field: function
+    kind: selector_expression
+    has:
+      field: field
+      kind: field_identifier
+      regex: '^followAnsweringEntries$'

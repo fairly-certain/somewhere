@@ -1,0 +1,11 @@
+id: no-unnormalized-cwd-prefix
+valid:
+  - |
+    const ok = body.cwd === "/root" || body.cwd.startsWith("/root/");
+  - |
+    const ok = body.cwd === GUEST_HOME || body.cwd.startsWith(`${GUEST_HOME}/`);
+invalid:
+  - |
+    if (!body.cwd.startsWith("/root")) throw new Error("bad cwd");
+  - |
+    if (!req.cwd.startsWith("/home/dev")) throw new Error("bad cwd");

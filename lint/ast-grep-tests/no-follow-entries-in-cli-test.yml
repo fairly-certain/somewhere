@@ -1,0 +1,24 @@
+id: no-follow-entries-in-cli
+valid:
+  - |
+    package cli
+    func f() {
+      settled, err := access.client.followAnsweringPlan(ctx, op.ID, authority, entry, ask)
+      _ = settled
+      _ = err
+    }
+  - |
+    package cli
+    func f() {
+      settled, err := access.client.followAnswering(ctx, op.ID, authority, ask)
+      _ = settled
+      _ = err
+    }
+invalid:
+  - |
+    package cli
+    func f() {
+      settled, err := access.client.followAnsweringEntries(ctx, op.ID, authority, entry, ask)
+      _ = settled
+      _ = err
+    }
