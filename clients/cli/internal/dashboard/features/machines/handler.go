@@ -37,6 +37,9 @@ type Machine struct {
 	ForgeArch       string                      `json:"forge_arch,omitempty" yaml:"forge_arch,omitempty"`
 	TransitionSince time.Time                   `json:"transition_since,omitzero" yaml:"transition_since,omitempty"`
 	Stuck           bool                        `json:"stuck,omitempty" yaml:"stuck,omitempty"`
+	Purpose         string                      `json:"purpose,omitempty" yaml:"purpose,omitempty"`
+	Host            string                      `json:"host,omitempty" yaml:"host,omitempty"`
+	Unmanaged       bool                        `json:"unmanaged,omitempty" yaml:"unmanaged,omitempty"`
 }
 
 // Detail combines a machine record with optional guest status and lifecycle progress.

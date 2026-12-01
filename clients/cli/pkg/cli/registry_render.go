@@ -59,7 +59,7 @@ func runDynamicCapability(cmd *cobra.Command, options *globalOptions, daemon dae
 		return renderOperation(cmd, options, op)
 	}
 
-	settled, err := access.client.followAnsweringEntries(
+	settled, err := access.client.followAnsweringPlan(
 		cmd.Context(),
 		op.ID,
 		authority,

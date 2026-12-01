@@ -316,23 +316,29 @@ func formatMachineAge(row viewMachine, now time.Time) string {
 	if row.Fleet.Idle != "" {
 		return row.Fleet.Idle
 	}
+	if row.ObservedAt != nil && !row.ObservedAt.IsZero() {
+		return formatDurationAge(now.Sub(*row.ObservedAt))
+	}
 	if row.LastSeen != nil && !row.LastSeen.IsZero() {
-		d := now.Sub(*row.LastSeen)
-		if d < 0 {
-			d = 0
-		}
-		switch {
-		case d < time.Minute:
-			return fmt.Sprintf("%ds", int(d.Seconds()))
-		case d < time.Hour:
-			return fmt.Sprintf("%dm", int(d.Minutes()))
-		case d < 24*time.Hour:
-			return fmt.Sprintf("%dh", int(d.Hours()))
-		default:
-			return fmt.Sprintf("%dd", int(d.Hours()/24))
-		}
+		return formatDurationAge(now.Sub(*row.LastSeen))
 	}
 	return "-"
+}
+
+func formatDurationAge(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dd", int(d.Hours()/24))
+	}
 }
 
 // machineSummariesView reads forged's `machine-summary` named walk View, returning nil when

@@ -70,7 +70,7 @@ func newEnvActionCommand(action, short string, options *globalOptions, daemon da
 			})
 		},
 	}
-	cmd.Flags().StringVar(&provider, "provider", "", "Target compute provider (firecracker, apple, docker, boat, daytona, e2b, vercel, modal, gcp, auto)")
+	cmd.Flags().StringVar(&provider, "provider", "", "Target compute provider (firecracker, apple, docker, boxlite, podman, boat, exe, daytona, e2b, instabox, vercel, modal, gcp, fly-machines, auto)")
 	cmd.Flags().StringVar(&machineName, "machine", "", "Target machine or ticket name (sets SOMEWHERE_MACHINE)")
 	cmd.Flags().StringVar(&stateDir, "state-dir", "", "Override @somewhere/alchemy state store directory")
 	return cmd

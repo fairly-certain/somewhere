@@ -456,11 +456,7 @@ func submitAndFollowUp(
 	if noWait {
 		return op, nil
 	}
-	follow := access.client.followAnsweringEntries
-	if capName == capability.PlanApplyV1 {
-		follow = access.client.followAnsweringPlan
-	}
-	settled, err := follow(
+	settled, err := access.client.followAnsweringPlan(
 		cmd.Context(),
 		op.ID,
 		authority,

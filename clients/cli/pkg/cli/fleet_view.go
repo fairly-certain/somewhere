@@ -46,6 +46,7 @@ import (
 type viewMachine struct {
 	Owner          string     `json:"-"`
 	Source         string     `json:"-"`
+	ObservedAt     *time.Time `json:"-"`
 	LastSeen       *time.Time `json:"-"`
 	OwnerFreshness string     `json:"-"`
 
@@ -155,6 +156,7 @@ func newMachinesView(read viewRead, hosts *viewRead, unaccounted map[string]bool
 			Current        json.RawMessage `json:"current"`
 			Source         string          `json:"source"`
 			Owner          string          `json:"owner"`
+			ObservedAt     *time.Time      `json:"observed_at"`
 			LastSeen       *time.Time      `json:"last_seen"`
 			OwnerFreshness string          `json:"owner_freshness"`
 		}
@@ -165,7 +167,7 @@ func newMachinesView(read viewRead, hosts *viewRead, unaccounted map[string]bool
 		if err := json.Unmarshal(latest.Current, &row); err != nil {
 			return machinesView{}, fmt.Errorf("a machines View row sw cannot read: %w", err)
 		}
-		row.Owner, row.Source, row.LastSeen, row.OwnerFreshness = latest.Owner, cmpOr(latest.Source, row.ProviderInstance), latest.LastSeen, latest.OwnerFreshness
+		row.Owner, row.Source, row.ObservedAt, row.LastSeen, row.OwnerFreshness = latest.Owner, cmpOr(latest.Source, row.ProviderInstance), latest.ObservedAt, latest.LastSeen, latest.OwnerFreshness
 		row.Fleet.Unaccounted = unaccounted[row.Machine]
 		out.rows = append(out.rows, row)
 		if !slices.Contains(out.order, row.Source) {
@@ -386,6 +388,36 @@ func (v machinesView) localRows() ([]viewMachine, *contract.CoverageEntry) {
 // local is this host's machines as forge machine list shows them and this host's coverage.
 func (v machinesView) local() ([]dashboard.MachineRecord, *contract.CoverageEntry) {
 	rows, coverage := v.localRows()
+	return v.recordsFrom(rows, false), coverage
+}
+
+// allRows returns every machines View row across this host and enrolled peer hosts.
+func (v machinesView) allRows() ([]viewMachine, *contract.CoverageEntry) {
+	var rows []viewMachine
+	var coverage *contract.CoverageEntry
+	for _, instance := range v.order {
+		if !replicated(instance) {
+			if entry, ok := v.coverage[instance]; ok && coverage == nil {
+				coverage = &entry
+			}
+		}
+		for _, row := range v.rows {
+			if row.Source != instance {
+				continue
+			}
+			rows = append(rows, row)
+		}
+	}
+	return rows, coverage
+}
+
+// all returns every machine in the machines View (this host and enrolled peers).
+func (v machinesView) all() ([]dashboard.MachineRecord, *contract.CoverageEntry) {
+	rows, coverage := v.allRows()
+	return v.recordsFrom(rows, true), coverage
+}
+
+func (v machinesView) recordsFrom(rows []viewMachine, includeScope bool) []dashboard.MachineRecord {
 	machines := make([]dashboard.MachineRecord, 0, len(rows))
 	for _, row := range rows {
 		_, arch, _ := strings.Cut(row.Platform, "-")
@@ -395,13 +427,18 @@ func (v machinesView) local() ([]dashboard.MachineRecord, *contract.CoverageEntr
 				title = cols.Title
 			}
 		}
-		machines = append(machines, dashboard.MachineRecord{
+		record := dashboard.MachineRecord{
 			ID: row.ExternalID, Name: row.Fleet.Name, Provider: row.Fleet.Provider, State: row.Observed, Arch: arch,
 			Address: cmpOr(row.Address, row.Fleet.Address), Title: title, SwVersion: row.Fleet.SwVersion, Stuck: row.Fleet.Stuck,
 			Resources: row.Fleet.Resources, CloneSource: row.Fleet.CloneSource, BaseSummary: row.Fleet.BaseSummary,
-		})
+		}
+		if includeScope {
+			record.Purpose = "development"
+			record.Host = row.Host
+		}
+		machines = append(machines, record)
 	}
-	return machines, coverage
+	return machines
 }
 
 // resolve is the one row a machine name names, on host when it is given: a name, a ticket

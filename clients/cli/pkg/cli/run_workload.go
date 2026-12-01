@@ -507,7 +507,7 @@ func dispatchDurableOffloadRun(
 	if !terminal(op.State) {
 		sigCtx, stopSig := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 		defer stopSig()
-		settled, err = access.client.followAnsweringEntries(
+		settled, err = access.client.followAnsweringPlan(
 			sigCtx, op.ID, authority, streamEntries(cmd, options.format),
 			func(waiting contract.Operation, attempt string, interaction *contract.Interaction) error {
 				if interaction == nil {

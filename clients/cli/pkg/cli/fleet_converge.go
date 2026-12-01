@@ -401,7 +401,7 @@ func submitAndFollowFleetIntent(
 			return err
 		}
 	}
-	settled, err := access.client.followAnsweringEntries(ctx, op.ID, authority, entry, func(waiting contract.Operation, attempt string, interaction *contract.Interaction) error {
+	settled, err := access.client.followAnsweringPlan(ctx, op.ID, authority, entry, func(waiting contract.Operation, attempt string, interaction *contract.Interaction) error {
 		if interaction != nil {
 			return errAskPending(waiting, attempt)
 		}

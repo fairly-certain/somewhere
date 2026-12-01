@@ -239,23 +239,59 @@ func verifyDaemonIsolation(ctx context.Context, access daemonAccess, localHost s
 	return results, nil
 }
 
-// newMachineList lists this host's machines from the daemon's machines View. The View
-// keeps each machine's platform but not its distribution, so SYSTEM is the platform's
-// operating system.
+// newMachineList lists machines from the daemon's machines View. By default it shows this
+// host's managed development machines; --all also includes enrolled peer hosts and
+// unmanaged local Firecracker runtime VMs (base builders, verification clones, canaries).
 func newMachineList(options *globalOptions, daemon daemonPaths) *cobra.Command {
-	return &cobra.Command{
+	var (
+		showAll bool
+		fresh   bool
+	)
+	cmd := &cobra.Command{
 		Use: "list", Short: "List development machines and cached ticket titles", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			access, err := daemon.open(cmd)
 			if err != nil {
 				return err
 			}
-			view, err := access.machines(cmd.Context())
+			var readOpts fleetReadOptions
+			if fresh {
+				zero := 0
+				readOpts.MaxAge = &zero
+			}
+			view, err := access.machinesWithOptions(cmd.Context(), readOpts)
 			if err != nil {
 				return err
 			}
-			machines, coverage := view.local()
-			localRows, _ := view.localRows()
+			var (
+				machines []dashboard.MachineRecord
+				rows     []viewMachine
+				coverage *contract.CoverageEntry
+			)
+			if showAll {
+				machines, coverage = view.all()
+				rows, _ = view.allRows()
+			} else {
+				machines, coverage = view.local()
+				rows, _ = view.localRows()
+			}
+			var runtimeExtras []runtimeMachineEntry
+			if showAll {
+				seenIDs := make(map[string]bool, len(machines))
+				for _, m := range machines {
+					if m.ID != "" {
+						seenIDs[m.ID] = true
+					}
+				}
+				for _, entry := range observeRuntimeMachines(cmd.Context(), options) {
+					if seenIDs[entry.Record.ID] {
+						continue
+					}
+					seenIDs[entry.Record.ID] = true
+					runtimeExtras = append(runtimeExtras, entry)
+					machines = append(machines, entry.Record)
+				}
+			}
 			var unread error
 			switch {
 			case coverage == nil:
@@ -277,14 +313,24 @@ func newMachineList(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				return unread
 			}
 			now := time.Now()
-			writer := output.NewHumanTable(cmd.OutOrStdout(), options.noColor, "MACHINE", "STATE", "TICKETS", "BRANCHES", "TITLE", "AGE")
+			var writer *output.HumanTable
+			if showAll {
+				writer = output.NewHumanTable(cmd.OutOrStdout(), options.noColor, "MACHINE", "STATE", "PURPOSE", "HOST", "TICKETS", "BRANCHES", "TITLE", "AGE")
+			} else {
+				writer = output.NewHumanTable(cmd.OutOrStdout(), options.noColor, "MACHINE", "STATE", "TICKETS", "BRANCHES", "TITLE", "AGE")
+			}
+			localHost := localHostName(options.config)
 			for index, item := range machines {
 				displayName := item.Name
 				tickets, branches, age := "-", "-", "-"
-				if index < len(localRows) {
-					row := localRows[index]
+				purpose, host := orDash(item.Purpose), orDash(item.Host)
+				if index < len(rows) {
+					row := rows[index]
 					if row.ProviderInstance != "" && row.ProviderInstance != "local" && !strings.Contains(displayName, "/") {
 						displayName = row.ProviderInstance + "/" + displayName
+					}
+					if host == "-" {
+						host = view.hostOf(row.Source, localHost)
 					}
 					age = formatMachineAge(row, now)
 					if sum, ok := view.summaryFor(row); ok {
@@ -295,11 +341,20 @@ func newMachineList(options *globalOptions, daemon daemonPaths) *cobra.Command {
 						if len(cols.Branches) > 0 {
 							branches = dimIfStale(strings.Join(cols.Branches, ", "), options.noColor)
 						}
-					} else if row.Fleet.Ticket != "" {
+					}
+					if tickets == "-" && row.Fleet.Ticket != "" {
 						tickets = row.Fleet.Ticket
 					}
+				} else if extraIdx := index - len(rows); extraIdx >= 0 && extraIdx < len(runtimeExtras) {
+					if extra := runtimeExtras[extraIdx]; extra.Since != nil && !extra.Since.IsZero() {
+						age = formatDurationAge(now.Sub(*extra.Since))
+					}
 				}
-				writer.AddRow(displayName, item.State, tickets, branches, item.Title, age)
+				if showAll {
+					writer.AddRow(displayName, item.State, purpose, host, tickets, branches, item.Title, age)
+				} else {
+					writer.AddRow(displayName, item.State, tickets, branches, item.Title, age)
+				}
 			}
 			if err := writer.Render(); err != nil {
 				return err
@@ -307,6 +362,9 @@ func newMachineList(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			return unread
 		},
 	}
+	cmd.Flags().BoolVarP(&showAll, "all", "a", false, "Include machines on enrolled peer hosts and unmanaged local runtime VMs (base builders, verification clones, canaries)")
+	cmd.Flags().BoolVar(&fresh, "fresh", false, "Force an immediate live inventory refresh before listing")
+	return cmd
 }
 
 func newMachineInspect(options *globalOptions, daemon daemonPaths) *cobra.Command {
@@ -363,7 +421,7 @@ func newMachineInspect(options *globalOptions, daemon daemonPaths) *cobra.Comman
 
 func defaultMachineUsername(provider string) string {
 	switch provider {
-	case "", "firecracker", "apple":
+	case "", "firecracker", "apple", "exe", "gcp":
 		return "dev"
 	case "boat", "e2b", "instabox":
 		return "user"
@@ -371,7 +429,7 @@ func defaultMachineUsername(provider string) string {
 		return "daytona"
 	case "vercel":
 		return "vercel-sandbox"
-	case "modal":
+	case "modal", "docker", "boxlite", "podman", "fly-machines", "browser-unkernel":
 		return "root"
 	default:
 		return "-"
@@ -380,7 +438,7 @@ func defaultMachineUsername(provider string) string {
 
 func isLocalComputeProvider(provider string) bool {
 	switch provider {
-	case "", "firecracker", "apple", "docker":
+	case "", "firecracker", "apple", "docker", "boxlite", "podman":
 		return true
 	default:
 		return false
