@@ -8,7 +8,7 @@ pub mod reason {
     mod table {
         sw_verb::reasons! {
             /// A pin or unpin named a port outside the unprivileged 1024–65535 range.
-            SW_INGRESS_PORT_INVALID: permanent => "Choose a guest web port between 1024 and 65535, matching a route in ~/.config/somewhere/routes.",
+            SW_INGRESS_PORT_INVALID: permanent => "Read the endpoints View for declared routes, then retry with a guest web port between 1024 and 65535.",
             /// Another machine already holds the bare `localhost:<port>` pin.
             SW_INGRESS_PORT_PINNED: permanent => "Run ingress.unpin.v1 on that port first, or pass force=true to move the localhost pin to the new machine.",
             /// The named machine is not listed on this host.
