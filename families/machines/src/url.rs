@@ -7,6 +7,7 @@
 //! while header-authenticated providers (`requires_forward = true`, such as Daytona and E2B)
 //! open cleanly through `machine.forward.v1`.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use jiff::Timestamp;
@@ -15,7 +16,9 @@ use serde_json::json;
 use sw_compose::FamilyRegistrar as Composer;
 use sw_compute::{InventoryQuery, MachineState, OperationContext};
 use sw_kernel_types::describe::CliHint;
-use sw_kernel_types::{CapabilityName, DaemonIdentity, EffectCall, EffectError, OperationId};
+use sw_kernel_types::{
+    CapabilityName, DaemonIdentity, EffectCall, EffectError, OperationId, Reason,
+};
 use sw_verb::schemars::JsonSchema;
 use sw_verb::{Described, Plain, Ran, RepeatableRead, Verb};
 
@@ -67,11 +70,19 @@ pub struct UrlResult {
 /// In-memory preview resolution returned by [`PreviewUrlSlot::resolve`] for non-journaled
 /// local-socket requests (`POST /v1/preview/url`).
 ///
-/// `launch_url` is kept strictly in memory and never persisted to Views, receipts, or logs.
+/// `launch_url` and `headers` are kept strictly in memory and never persisted to Views,
+/// receipts, or logs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedPreviewUrl {
     pub result: UrlResult,
     pub launch_url: Option<String>,
+    /// Server-side authentication headers returned by a cloud compute provider's `Preview`
+    /// implementation (e.g., Daytona/E2B preview headers). Kept strictly in daemon memory for
+    /// `WebProxy`'s cloud upstream proxy and NEVER serialized into receipts or Views.
+    pub headers: BTreeMap<String, String>,
+    /// Current machine resource Generation (`<resource_id>:<generation>`), matching the
+    /// `machine_generation` field published in `endpoints` View for fencing peer tunnels.
+    pub generation: Option<String>,
     /// Direct host-routable guest TCP target `(ip, port)` when this machine runs on a local
     /// hypervisor/container (Firecracker, Apple, Docker) rather than a public HTTPS edge.
     /// Used strictly in-memory for federated Tailnet port tunneling (`GET /v1/peers/tunnel`).
@@ -127,7 +138,7 @@ impl PreviewUrlSlot {
     }
 
     /// Resolves a running local/host-routable machine's raw TCP target `(ip, port)` for
-    /// federated Tailnet tunneling (`GET /v1/peers/tunnel`).
+    /// federated Tailnet tunneling (`GET /v1/peers/tunnel`), without Generation fencing.
     pub async fn resolve_tcp_target(
         &self,
         machine: &str,
@@ -136,7 +147,36 @@ impl PreviewUrlSlot {
         daemon: DaemonIdentity,
         now: Timestamp,
     ) -> Result<(String, u16), EffectError> {
+        self.resolve_tcp_target_checked(machine, port, instance, None, daemon, now)
+            .await
+    }
+
+    /// Resolves a running local/host-routable machine's raw TCP target `(ip, port)` for
+    /// federated Tailnet tunneling (`GET /v1/peers/tunnel`), refusing with
+    /// `SW_INGRESS_PIN_STALE` when `expected_generation` is supplied and does not match the
+    /// machine's current resource Generation.
+    pub async fn resolve_tcp_target_checked(
+        &self,
+        machine: &str,
+        port: u16,
+        instance: Option<&str>,
+        expected_generation: Option<&str>,
+        daemon: DaemonIdentity,
+        now: Timestamp,
+    ) -> Result<(String, u16), EffectError> {
         let resolved = self.resolve(machine, port, instance, daemon, now).await?;
+        if let Some(expected) = expected_generation.map(str::trim).filter(|g| !g.is_empty())
+            && resolved.generation.as_deref() != Some(expected)
+        {
+            return Err(refused(
+                Reason::new("SW_INGRESS_PIN_STALE"),
+                format!(
+                    "{} generation mismatch: expected {expected}, current is {}",
+                    resolved.result.machine,
+                    resolved.generation.as_deref().unwrap_or("none")
+                ),
+            ));
+        }
         resolved.tcp_target.ok_or_else(|| {
             refused(
                 reason::SW_MACHINE_GUEST_UNREACHABLE,
@@ -220,6 +260,8 @@ async fn resolve_with_instances(
         ));
     }
 
+    let generation = Some(format!("{}:{}", resource.id, resource.generation));
+
     if let Some(preview) = &served.preview {
         let preview_access = preview.resolve(&name.name, port).await?;
         let (clean_url, stripped_token) = strip_url_token(&preview_access.url);
@@ -255,6 +297,8 @@ async fn resolve_with_instances(
                 access: access.into(),
             },
             launch_url,
+            headers: preview_access.headers,
+            generation,
             tcp_target: None,
         });
     }
@@ -318,6 +362,8 @@ async fn resolve_with_instances(
             access: access.into(),
         },
         launch_url,
+        headers: BTreeMap::new(),
+        generation,
         tcp_target,
     })
 }
@@ -607,6 +653,19 @@ mod tests {
         assert!(resolved.result.requires_forward);
         assert_eq!(resolved.result.access, "forward");
         assert!(resolved.launch_url.is_none());
+        // Auth headers stay strictly in daemon memory and never enter UrlResult JSON.
+        assert_eq!(
+            resolved
+                .headers
+                .get("X-Daytona-Preview-Token")
+                .map(String::as_str),
+            Some("tok_xyz")
+        );
+        let wire = serde_json::to_string(&resolved.result).unwrap();
+        assert!(
+            !wire.contains("tok_xyz"),
+            "auth header leaked into UrlResult: {wire}"
+        );
     }
 
     #[tokio::test]
@@ -653,10 +712,39 @@ mod tests {
         assert_eq!(resolved.result.url, "http://int-9327.sw.localhost:30000/");
         assert_eq!(resolved.tcp_target, Some(("172.16.0.14".to_owned(), 30000)));
         let target = slot
-            .resolve_tcp_target("firecracker/int-9327", 30000, None, daemon, now)
+            .resolve_tcp_target("firecracker/int-9327", 30000, None, daemon.clone(), now)
             .await
             .unwrap();
         assert_eq!(target, ("172.16.0.14".to_owned(), 30000));
+        // Matching generation passes; stale generation fails with SW_INGRESS_PIN_STALE.
+        let expected_gen = resolved
+            .generation
+            .as_deref()
+            .expect("generation populated");
+        let checked = slot
+            .resolve_tcp_target_checked(
+                "firecracker/int-9327",
+                30000,
+                None,
+                Some(expected_gen),
+                daemon.clone(),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(checked, ("172.16.0.14".to_owned(), 30000));
+        let stale = slot
+            .resolve_tcp_target_checked(
+                "firecracker/int-9327",
+                30000,
+                None,
+                Some("wrong-gen:999"),
+                daemon,
+                now,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(stale.reason.as_str(), "SW_INGRESS_PIN_STALE");
     }
 
     #[tokio::test]

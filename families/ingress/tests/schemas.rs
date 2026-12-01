@@ -13,7 +13,8 @@ use std::sync::Arc;
 use serde_json::Value;
 use sw_compose::FamilyRegistrar;
 use sw_family_ingress::{
-    IngressError, IngressRuntime, IngressSnapshot, PinOutcome, Settings, UnpinOutcome, register,
+    IngressError, IngressRuntime, IngressSnapshot, PinOutcome, Settings, UnpinOutcome,
+    register_with_poll,
 };
 use sw_kernel_types::EffectFuture;
 
@@ -42,7 +43,7 @@ impl IngressRuntime for NoRuntime {
 
 fn listed() -> Value {
     let mut composer = FamilyRegistrar::new();
-    register(
+    register_with_poll(
         &mut composer,
         Settings { follow: true },
         Arc::new(NoRuntime),

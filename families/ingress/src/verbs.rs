@@ -1,5 +1,6 @@
 //! Typed capabilities of the ingress family:
-//! - `ingress.observe.v1` (`RepeatableRead`, feeds the `endpoints` View)
+//! - `ingress.observe.v1` (one-shot `RepeatableRead`, feeds the `endpoints` View and `sw ingress status`)
+//! - `ingress.poll.v1` (recurring `RepeatableRead`, daemon background schedule keeping `endpoints` View fresh)
 //! - `ingress.pin.v1` (`IdempotentWrite`, pins bare `localhost:<port>` to a machine Generation)
 //! - `ingress.unpin.v1` (`IdempotentWrite`, releases a bare `localhost:<port>` pin)
 
@@ -51,7 +52,42 @@ pub(crate) struct Observed {
     pub(crate) rows: Vec<ServiceEndpoint>,
 }
 
-/// `ingress.observe.v1`.
+async fn run_observe(
+    runtime: &dyn IngressRuntime,
+    reread: bool,
+) -> Result<Ran<Observed>, IngressError> {
+    let snapshot = runtime.observe(reread).await?;
+    let endpoint_count = snapshot.endpoints.len();
+    let pin_count = snapshot.pins.len();
+    let summary = if !snapshot.serving {
+        "local ingress proxy is not serving".to_owned()
+    } else {
+        format!(
+            "observed {endpoint_count} endpoint(s), {} bound port(s), {pin_count} localhost pin(s)",
+            snapshot.ports.len()
+        )
+    };
+    let native = json!({
+        "endpoints": endpoint_count,
+        "ports": snapshot.ports.len(),
+        "pins": pin_count,
+        "conflicts": snapshot.conflicts.len(),
+    });
+    let output = Observed {
+        source: crate::ADAPTER,
+        serving: snapshot.serving,
+        mux_port: snapshot.mux_port,
+        mux_conflict: snapshot.mux_conflict,
+        ports: snapshot.ports,
+        pins: snapshot.pins,
+        conflicts: snapshot.conflicts,
+        unlisted: snapshot.unlisted,
+        rows: snapshot.endpoints,
+    };
+    Ok(Ran::new(output, native, summary))
+}
+
+/// `ingress.observe.v1` (one-shot repeatable read safe for CLI `sw ingress status` and MCP).
 pub(crate) struct Observe {
     pub(crate) runtime: Arc<dyn IngressRuntime>,
 }
@@ -86,35 +122,38 @@ impl Verb for Observe {
         args: Self::Input,
         _call: EffectCall<'_>,
     ) -> Result<Ran<Self::Output>, Self::Failure> {
-        let snapshot = self.runtime.observe(args.reread).await?;
-        let endpoint_count = snapshot.endpoints.len();
-        let pin_count = snapshot.pins.len();
-        let summary = if !snapshot.serving {
-            "local ingress proxy is not serving".to_owned()
-        } else {
-            format!(
-                "observed {endpoint_count} endpoint(s), {} bound port(s), {pin_count} localhost pin(s)",
-                snapshot.ports.len()
-            )
-        };
-        let native = json!({
-            "endpoints": endpoint_count,
-            "ports": snapshot.ports.len(),
-            "pins": pin_count,
-            "conflicts": snapshot.conflicts.len(),
-        });
-        let output = Observed {
-            source: crate::ADAPTER,
-            serving: snapshot.serving,
-            mux_port: snapshot.mux_port,
-            mux_conflict: snapshot.mux_conflict,
-            ports: snapshot.ports,
-            pins: snapshot.pins,
-            conflicts: snapshot.conflicts,
-            unlisted: snapshot.unlisted,
-            rows: snapshot.endpoints,
-        };
-        Ok(Ran::new(output, native, summary))
+        run_observe(self.runtime.as_ref(), args.reread).await
+    }
+}
+
+/// `ingress.poll.v1` (daemon-internal recurring schedule that keeps the `endpoints` View fresh).
+pub(crate) struct Poll {
+    pub(crate) runtime: Arc<dyn IngressRuntime>,
+}
+
+impl Verb for Poll {
+    const NAME: &'static str = "ingress.poll.v1";
+    type Input = ObserveArguments;
+    type Output = Observed;
+    type Class = RepeatableRead;
+    type Failure = IngressError;
+    type Mode = Plain;
+
+    fn describe() -> Described {
+        Described::new(
+            "Recurring background poll that refreshes local ingress endpoints, bound ports, conflicts, and pins into the endpoints View.",
+            "Started automatically by swd on boot; clients should read sw://views/endpoints or run one-shot ingress.observe.v1 instead of submitting this recurring capability directly.",
+        )
+        .avoid_when("Invoking interactively from CLI or MCP: submitting a recurring capability never settles; use ingress.observe.v1 or read the endpoints View.")
+        .example(json!({}))
+    }
+
+    async fn run(
+        &self,
+        args: Self::Input,
+        _call: EffectCall<'_>,
+    ) -> Result<Ran<Self::Output>, Self::Failure> {
+        run_observe(self.runtime.as_ref(), args.reread).await
     }
 }
 

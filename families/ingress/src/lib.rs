@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use sw_compose::{FamilyRegistrar as Composer, StartRead};
 use sw_kernel_types::{
     CapabilityName, DeriveLease, FoldSpec, InvalidCapability, LeaseDecl, LeaseOn, Mode, Rate,
-    Recurrence, RegistryError, ResourceAt, ResourceKind, SourceBudget, ViewDecl,
+    Recurrence, RegistryError, ResourceAt, ResourceKind, SourceBudget, ViewDecl, ViewUpdate,
 };
 use sw_verb::{Invalid, Options, Verb, complete, declare};
 
@@ -38,6 +38,7 @@ pub const ADAPTER: &str = "ingress";
 
 /// The capabilities, each named by its verb, and the `endpoints` View.
 pub const OBSERVE: &str = verbs::Observe::NAME;
+pub const POLL: &str = verbs::Poll::NAME;
 pub const PIN: &str = verbs::Pin::NAME;
 pub const UNPIN: &str = verbs::Unpin::NAME;
 pub const VIEW: &str = "endpoints";
@@ -104,11 +105,35 @@ fn pin_write(o: &mut Options) {
     o.publishes = vec![VIEW.into(), "operation".into()];
 }
 
-/// Registers the ingress capabilities and the `endpoints` View over `runtime`.
+/// Registers the ingress capabilities (one-shot `ingress.observe.v1`, `ingress.pin.v1`,
+/// `ingress.unpin.v1`) and the `endpoints` View over `runtime`.
+///
+/// Use [`register_with_poll`] to also register the daemon-internal recurring `ingress.poll.v1`
+/// background schedule.
 pub fn register(
     composer: &mut Composer,
     settings: Settings,
     runtime: Arc<dyn IngressRuntime>,
+) -> Result<(), RegisterError> {
+    register_inner(composer, settings, runtime, false)
+}
+
+/// Registers the full ingress family — one-shot `ingress.observe.v1`, recurring
+/// `ingress.poll.v1`, `ingress.pin.v1`, `ingress.unpin.v1`, and the `endpoints` View — over
+/// `runtime`.
+pub fn register_with_poll(
+    composer: &mut Composer,
+    settings: Settings,
+    runtime: Arc<dyn IngressRuntime>,
+) -> Result<(), RegisterError> {
+    register_inner(composer, settings, runtime, true)
+}
+
+fn register_inner(
+    composer: &mut Composer,
+    settings: Settings,
+    runtime: Arc<dyn IngressRuntime>,
+    with_poll: bool,
 ) -> Result<(), RegisterError> {
     composer.adapter(ADAPTER);
     composer.capability(complete(
@@ -130,25 +155,43 @@ pub fn register(
         .options(pin_write),
     )?);
     let triggers = vec![name(PIN)?, name(UNPIN)?];
+    // One-shot repeatable read safe for CLI (`sw ingress status`), MCP, and startup reads.
     composer.capability(complete(
-        declare(verbs::Observe { runtime }, ADAPTER).options(|o| {
-            o.recurring(Recurrence {
-                interval: OBSERVE_INTERVAL,
-                jitter: SignedDuration::from_secs(5),
-                while_failing: None,
-                source: Arc::new(|_| Ok(ADAPTER.to_owned())),
-                budget: SourceBudget {
-                    capacity: 4,
-                    refill: Rate {
-                        tokens_per_hour: 2.0 * 3600.0 / OBSERVE_INTERVAL.as_secs_f64(),
-                    },
-                },
-            });
+        declare(
+            verbs::Observe {
+                runtime: runtime.clone(),
+            },
+            ADAPTER,
+        )
+        .options(|o| {
             o.timeout = SignedDuration::from_secs(45);
-            o.triggered_by = triggers;
             o.publishes = vec![VIEW.into(), "operation".into()];
         }),
     )?);
+    let mut updates = Vec::new();
+    if with_poll {
+        // Recurring background observer started once by the daemon via `composer.follow`.
+        composer.capability(complete(
+            declare(verbs::Poll { runtime }, ADAPTER).options(|o| {
+                o.recurring(Recurrence {
+                    interval: OBSERVE_INTERVAL,
+                    jitter: SignedDuration::from_secs(5),
+                    while_failing: None,
+                    source: Arc::new(|_| Ok(ADAPTER.to_owned())),
+                    budget: SourceBudget {
+                        capacity: 4,
+                        refill: Rate {
+                            tokens_per_hour: 2.0 * 3600.0 / OBSERVE_INTERVAL.as_secs_f64(),
+                        },
+                    },
+                });
+                o.timeout = SignedDuration::from_secs(45);
+                o.triggered_by = triggers;
+                o.publishes = vec![VIEW.into(), "operation".into()];
+            }),
+        )?);
+        updates.push(ViewUpdate::whole(name(POLL)?, "/rows"));
+    }
     composer.fold(ViewDecl {
         fold: FoldSpec {
             view: VIEW.into(),
@@ -159,7 +202,7 @@ pub fn register(
         },
         capability: name(OBSERVE)?,
         rows: "/rows".into(),
-        updates: Vec::new(),
+        updates,
         resources: None,
         completeness: None,
         source: None,
@@ -168,11 +211,18 @@ pub fn register(
         partition: Default::default(),
     });
     if settings.follow {
-        composer.follow(StartRead {
-            name: "ingress".into(),
+        composer.at_start(StartRead {
+            name: "ingress-initial".into(),
             capability: name(OBSERVE)?,
             arguments: json!({}),
         });
+        if with_poll {
+            composer.follow(StartRead {
+                name: "ingress".into(),
+                capability: name(POLL)?,
+                arguments: json!({}),
+            });
+        }
     }
     Ok(())
 }
@@ -405,10 +455,33 @@ mod tests {
     fn registers_capabilities_and_endpoints_view_cleanly() {
         let mut composer = Composer::default();
         let runtime = Arc::new(FakeRuntime::new());
-        register(&mut composer, Settings { follow: true }, runtime).unwrap();
+        register_with_poll(&mut composer, Settings { follow: true }, runtime).unwrap();
         assert_eq!(OBSERVE, "ingress.observe.v1");
+        assert_eq!(POLL, "ingress.poll.v1");
         assert_eq!(PIN, "ingress.pin.v1");
         assert_eq!(UNPIN, "ingress.unpin.v1");
         assert_eq!(VIEW, "endpoints");
+        // One-shot `ingress.observe.v1` must never be recurring (submitting a recurring
+        // capability as a root Intent hangs CLI/MCP callers indefinitely), while
+        // `ingress.poll.v1` owns the background recurrence.
+        let registered = composer.into_registered();
+        let obs = registered
+            .capabilities
+            .iter()
+            .find(|d| d.name.as_str() == OBSERVE)
+            .expect("ingress.observe.v1 registered");
+        assert!(
+            obs.schedule.is_none(),
+            "ingress.observe.v1 must be one-shot (no recurrence)"
+        );
+        let poll = registered
+            .capabilities
+            .iter()
+            .find(|d| d.name.as_str() == POLL)
+            .expect("ingress.poll.v1 registered");
+        assert!(
+            poll.schedule.is_some(),
+            "ingress.poll.v1 must declare a background recurrence"
+        );
     }
 }
