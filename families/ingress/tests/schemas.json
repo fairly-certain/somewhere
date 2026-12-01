@@ -1,0 +1,26 @@
+[
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"reread\":{\"default\":false,\"type\":\"boolean\"}},\"type\":\"object\"}",
+    "input_digest": "sha256:e964bafbea0ffa0ffb184b637159ee9894e8a204df97fa93acfda835b44df42a",
+    "name": "ingress.observe.v1",
+    "output": "{\"properties\":{\"conflicts\":{\"type\":\"array\"},\"mux_conflict\":{\"type\":\"string\"},\"mux_port\":{\"type\":\"integer\"},\"pins\":{\"type\":\"array\"},\"ports\":{\"type\":\"array\"},\"rows\":{\"type\":\"array\"},\"serving\":{\"type\":\"boolean\"},\"source\":{\"type\":\"string\"},\"unlisted\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:3e63306054b1f5e09e2028b2bb567a2b47b152d32239f3d9f199c8e0250375bc"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"force\":{\"default\":false,\"type\":\"boolean\"},\"machine\":{\"minLength\":1,\"type\":\"string\"},\"port\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":\"integer\"}},\"required\":[\"machine\",\"port\"],\"type\":\"object\"}",
+    "input_digest": "sha256:1d5e4d5ceb1291bef3bdbd0857fa3ba8c6c89a822ce8ad7db7b7857dc5439284",
+    "name": "ingress.pin.v1",
+    "output": "{\"properties\":{\"pin\":{\"type\":\"object\"},\"replaced_machine\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:21178db542edc59a5b1c51a310042dbc1ca8bc712f34b179b42d0fb23a0665be"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"port\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":\"integer\"}},\"required\":[\"port\"],\"type\":\"object\"}",
+    "input_digest": "sha256:6754eee6f7b5ec43b5ea89bd6f61c5a70bc707f2edabe94a86ff911fcd8f89d6",
+    "name": "ingress.unpin.v1",
+    "output": "{\"properties\":{\"port\":{\"type\":\"integer\"},\"previous_machine\":{\"type\":\"string\"},\"removed\":{\"type\":\"boolean\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:92b08c14d2fa3d18db0d0a6b2ece61eb299201b7ff1d7bab2a413de0f7539d0a"
+  }
+]
