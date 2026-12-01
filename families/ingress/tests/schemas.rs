@@ -14,7 +14,7 @@ use serde_json::Value;
 use sw_compose::FamilyRegistrar;
 use sw_family_ingress::{
     IngressError, IngressRuntime, IngressSnapshot, PinOutcome, Settings, UnpinOutcome,
-    register_with_shares,
+    register_with_fork_share,
 };
 use sw_kernel_types::EffectFuture;
 
@@ -43,7 +43,7 @@ impl IngressRuntime for NoRuntime {
 
 fn listed() -> Value {
     let mut composer = FamilyRegistrar::new();
-    register_with_shares(
+    register_with_fork_share(
         &mut composer,
         Settings { follow: true },
         Arc::new(NoRuntime),

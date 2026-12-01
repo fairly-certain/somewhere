@@ -13,6 +13,7 @@ serde.workspace = true
 serde_json.workspace = true
 sw-compose = { path = "../../core/compose" }
 sw-kernel-types = { path = "../../core/kernel-types" }
+sw-names = { path = "../../core/names" }
 sw-verb = { path = "../../core/verb" }
 thiserror.workspace = true
 

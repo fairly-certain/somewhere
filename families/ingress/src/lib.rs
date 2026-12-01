@@ -10,6 +10,7 @@
 )]
 
 pub mod failure;
+pub mod fork_share;
 pub mod share_verbs;
 pub mod types;
 mod verbs;
@@ -20,8 +21,9 @@ use jiff::SignedDuration;
 use serde_json::{Value, json};
 use sw_compose::{FamilyRegistrar as Composer, StartRead};
 use sw_kernel_types::{
-    CapabilityName, DeriveLease, FoldSpec, InvalidCapability, LeaseDecl, LeaseOn, Mode, Rate,
-    Recurrence, RegistryError, ResourceAt, ResourceKind, SourceBudget, ViewDecl, ViewUpdate,
+    CapabilityName, Composite, DeriveLease, FoldSpec, InvalidCapability, LeaseDecl, LeaseOn, Mode,
+    Rate, Recurrence, RegistryError, ResourceAt, ResourceKind, SourceBudget, ViewDecl, ViewUpdate,
+    WaitPolicy,
 };
 use sw_verb::{Invalid, Options, Verb, complete, declare};
 
@@ -47,6 +49,7 @@ pub const POLL: &str = verbs::Poll::NAME;
 pub const PIN: &str = verbs::Pin::NAME;
 pub const UNPIN: &str = verbs::Unpin::NAME;
 pub const SHARE: &str = share_verbs::Share::NAME;
+pub const FORK_SHARE: &str = fork_share::ForkShare::NAME;
 pub const REVOKE: &str = share_verbs::Revoke::NAME;
 pub const SHARES_SWEEP: &str = share_verbs::SharesSweep::NAME;
 pub const VIEW: &str = "endpoints";
@@ -163,7 +166,7 @@ pub fn register(
     settings: Settings,
     runtime: Arc<dyn IngressRuntime>,
 ) -> Result<(), RegisterError> {
-    register_inner(composer, settings, runtime, false, false)
+    register_inner(composer, settings, runtime, false, false, false)
 }
 
 /// Registers one-shot `ingress.observe.v1`, recurring `ingress.poll.v1`, `ingress.pin.v1`,
@@ -173,17 +176,27 @@ pub fn register_with_poll(
     settings: Settings,
     runtime: Arc<dyn IngressRuntime>,
 ) -> Result<(), RegisterError> {
-    register_inner(composer, settings, runtime, true, false)
+    register_inner(composer, settings, runtime, true, false, false)
 }
 
-/// Registers the full Phase 3A ingress family — including `ingress.share.v1`,
+/// Registers the Phase 3A ingress family — including `ingress.share.v1`,
 /// `ingress.revoke.v1`, recurring `ingress.shares.sweep.v1`, and the `shares` View.
 pub fn register_with_shares(
     composer: &mut Composer,
     settings: Settings,
     runtime: Arc<dyn IngressRuntime>,
 ) -> Result<(), RegisterError> {
-    register_inner(composer, settings, runtime, true, true)
+    register_inner(composer, settings, runtime, true, true, false)
+}
+
+/// Registers the full Phase 3B ingress family — adding the `ingress.fork-share.v1` composite
+/// (`machine.fork.v1` -> `access.revoke.v1` -> `ingress.observe.v1` -> `ingress.share.v1`).
+pub fn register_with_fork_share(
+    composer: &mut Composer,
+    settings: Settings,
+    runtime: Arc<dyn IngressRuntime>,
+) -> Result<(), RegisterError> {
+    register_inner(composer, settings, runtime, true, true, true)
 }
 
 fn register_inner(
@@ -192,6 +205,7 @@ fn register_inner(
     runtime: Arc<dyn IngressRuntime>,
     with_poll: bool,
     with_shares: bool,
+    with_fork_share: bool,
 ) -> Result<(), RegisterError> {
     composer.adapter(ADAPTER);
     composer.capability(complete(
@@ -334,6 +348,20 @@ fn register_inner(
             index: None,
             partition: Default::default(),
         });
+        if with_fork_share {
+            composer.capability(complete(declare(fork_share::ForkShare, ADAPTER).options(
+                |o| {
+                    o.timeout = SignedDuration::from_mins(5);
+                    o.resource = Some("/machine".into());
+                    o.publishes = vec![SHARES_VIEW.into(), VIEW.into(), "operation".into()];
+                    o.composite = Some(Composite {
+                        plan: Arc::new(fork_share::plan),
+                        policy: WaitPolicy::FailFast,
+                        cleanup: None,
+                    });
+                },
+            ))?);
+        }
     }
     if settings.follow {
         composer.at_start(StartRead {
@@ -587,12 +615,13 @@ mod tests {
     fn registers_capabilities_and_endpoints_view_cleanly() {
         let mut composer = Composer::default();
         let runtime = Arc::new(FakeRuntime::new());
-        register_with_shares(&mut composer, Settings { follow: true }, runtime).unwrap();
+        register_with_fork_share(&mut composer, Settings { follow: true }, runtime).unwrap();
         assert_eq!(OBSERVE, "ingress.observe.v1");
         assert_eq!(POLL, "ingress.poll.v1");
         assert_eq!(PIN, "ingress.pin.v1");
         assert_eq!(UNPIN, "ingress.unpin.v1");
         assert_eq!(SHARE, "ingress.share.v1");
+        assert_eq!(FORK_SHARE, "ingress.fork-share.v1");
         assert_eq!(REVOKE, "ingress.revoke.v1");
         assert_eq!(SHARES_SWEEP, "ingress.shares.sweep.v1");
         assert_eq!(VIEW, "endpoints");
@@ -607,6 +636,8 @@ mod tests {
         };
         assert!(find(OBSERVE).schedule.is_none());
         assert!(find(SHARE).schedule.is_none());
+        assert!(find(FORK_SHARE).schedule.is_none());
+        assert!(find(FORK_SHARE).composite.is_some());
         assert!(find(REVOKE).schedule.is_none());
         assert!(find(POLL).schedule.is_some());
         assert!(find(SHARES_SWEEP).schedule.is_some());

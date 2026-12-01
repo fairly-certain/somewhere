@@ -1,5 +1,13 @@
 [
   {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"block_dev_paths\":{\"default\":true,\"type\":\"boolean\"},\"copy\":{\"minLength\":1,\"type\":\"string\"},\"instance\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"keep_checkpoint\":{\"default\":false,\"type\":\"boolean\"},\"machine\":{\"minLength\":1,\"type\":\"string\"},\"port\":{\"default\":null,\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":[\"integer\",\"null\"]},\"provider\":{\"default\":\"tailscale-serve\",\"type\":\"string\"},\"revoke_destinations\":{\"default\":[],\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"scope\":{\"default\":\"tailnet\",\"oneOf\":[{\"const\":\"tailnet\",\"type\":\"string\"},{\"const\":\"public\",\"type\":\"string\"}]},\"service\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"ttl_seconds\":{\"default\":3600,\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"}},\"required\":[\"machine\",\"copy\"],\"type\":\"object\"}",
+    "input_digest": "sha256:f3b361cb859a671b5e2c3fe09260b4ae3c544da836b94201cd24de1884b45ed8",
+    "name": "ingress.fork-share.v1",
+    "output": "{\"properties\":{\"copy\":{\"type\":\"string\"},\"revoked_destinations\":{\"type\":\"array\"},\"rows\":{\"type\":\"array\"},\"share\":{\"type\":\"object\"},\"source_machine\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:915b83774df79ccd1a32aee581181be436c0aad29d3edf0f9e3f1d9b2f541e3a"
+  },
+  {
     "class": "repeatable_read",
     "input": "{\"additionalProperties\":false,\"properties\":{\"reread\":{\"default\":false,\"type\":\"boolean\"}},\"type\":\"object\"}",
     "input_digest": "sha256:e964bafbea0ffa0ffb184b637159ee9894e8a204df97fa93acfda835b44df42a",
