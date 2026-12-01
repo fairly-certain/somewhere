@@ -62,6 +62,9 @@ sw-family-claims = ["sw-claims", "sw-compose", "sw-compute", "sw-core", "sw-dige
 # sw-digest: a placement plan's digest, and an instance's configuration Generation when the composition root set none.
 # sw-core and sw-kernel are development edges only: integration tests open core's driver.
 sw-family-compute = ["sw-compose", "sw-compute", "sw-core", "sw-digest", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
+# The ingress family: abstract ServiceEndpoint observation (endpoints View) and Generation-bound localhost port pins.
+# sw-core and sw-kernel are development edges only: integration tests open core's driver.
+sw-family-ingress = ["sw-compose", "sw-compute", "sw-core", "sw-kernel", "sw-kernel-types", "sw-verb"]
 # sw-digest: the facts and diagnosis packets' fold Generations and a build's or test's input digest.
 # sw-store: a checkpoint export writes its files through sw_store::durable, so each sync and
 # rename is the store's own and the power-loss model hears of it (F156).
@@ -135,7 +138,7 @@ sw-guestd = ["sw-guest-protocol"]
 # Test only: the daemon-wiring harness, a development edge of forged alone (phase 7, item G).
 # It drives the daemon through the client core, as decision 5 asks.
 sw-harness = ["sw-client-core"]
-swd = ["sw-broker", "sw-bundle", "sw-claims", "sw-compute", "sw-conditions", "sw-config", "sw-contract", "sw-core", "sw-digest", "sw-extensions", "sw-family-access", "sw-family-accounts", "sw-family-claims", "sw-family-compute", "sw-family-machines", "sw-family-network", "sw-family-pools", "sw-family-vpn", "sw-family-work", "sw-family-workspace", "sw-federation", "sw-harness", "sw-kernel", "sw-names", "sw-provider-apple", "sw-provider-fake", "sw-provider-firecracker", "sw-store", "sw-transport", "sw-verb"]
+swd = ["sw-broker", "sw-bundle", "sw-claims", "sw-compute", "sw-conditions", "sw-config", "sw-contract", "sw-core", "sw-digest", "sw-extensions", "sw-family-access", "sw-family-accounts", "sw-family-claims", "sw-family-compute", "sw-family-ingress", "sw-family-machines", "sw-family-network", "sw-family-pools", "sw-family-vpn", "sw-family-work", "sw-family-workspace", "sw-federation", "sw-harness", "sw-kernel", "sw-names", "sw-provider-apple", "sw-provider-fake", "sw-provider-firecracker", "sw-store", "sw-transport", "sw-verb"]
 
 # Rule 6: only composition roots register. A provider or family crate is a normal
 # dependency of a root only; any crate may take one as a development dependency. An

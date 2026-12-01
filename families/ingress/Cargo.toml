@@ -1,0 +1,13 @@
+[package]
+name = "sw-family-ingress"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The ingress family: abstract ServiceEndpoint observation (endpoints View) and Generation-bound bare localhost port pins (ingress.observe.v1, ingress.pin.v1, ingress.unpin.v1)."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

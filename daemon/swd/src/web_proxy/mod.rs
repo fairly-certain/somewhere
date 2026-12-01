@@ -8,13 +8,17 @@
 //! and `machine.proxy.uninstall.v1` remove the Apple LaunchAgent that served the old ports, and
 //! `forged --serve-apple-proxy` retires that agent when launchd still starts it.
 
+mod host;
 mod legacy;
 mod machines;
+mod net;
 mod proxy;
 mod routes;
 mod serve;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_ingress;
 #[cfg(test)]
 mod tests_serve;
 

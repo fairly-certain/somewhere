@@ -32,6 +32,7 @@ members = [
     "families/accounts",
     "families/claims",
     "families/compute",
+    "families/ingress",
     "families/machines",
     "families/network",
     "families/pools",
