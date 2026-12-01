@@ -9,8 +9,406 @@
     )
 )]
 
+pub mod failure;
+pub mod types;
+mod verbs;
+
+use std::sync::Arc;
+
+use jiff::SignedDuration;
+use serde_json::{Value, json};
+use sw_compose::{FamilyRegistrar as Composer, StartRead};
+use sw_kernel_types::{
+    CapabilityName, DeriveLease, FoldSpec, InvalidCapability, LeaseDecl, LeaseOn, Mode, Rate,
+    Recurrence, RegistryError, ResourceAt, ResourceKind, SourceBudget, ViewDecl,
+};
+use sw_verb::{Invalid, Options, Verb, complete, declare};
+
+pub use failure::{
+    IngressError,
+    reason::{self, CLASSES, HINTS},
+};
+pub use types::{
+    Exposure, HostRewrite, IngressRuntime, IngressSnapshot, PinOutcome, PortConflict, PortPin,
+    ServiceEndpoint, UnpinOutcome,
+};
+
 /// The adapter name every ingress capability registers under.
 pub const ADAPTER: &str = "ingress";
 
-/// The `endpoints` View folded from `ingress.observe.v1` and pin writes.
+/// The capabilities, each named by its verb, and the `endpoints` View.
+pub const OBSERVE: &str = verbs::Observe::NAME;
+pub const PIN: &str = verbs::Pin::NAME;
+pub const UNPIN: &str = verbs::Unpin::NAME;
 pub const VIEW: &str = "endpoints";
+
+/// Composition-root configuration for the ingress family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    /// Whether the daemon follows `ingress.observe.v1` on startup (true when serving local proxy).
+    pub follow: bool,
+}
+
+/// Why the family could not register.
+#[derive(Debug, thiserror::Error)]
+pub enum RegisterError {
+    #[error(transparent)]
+    Capability(#[from] InvalidCapability),
+    #[error(transparent)]
+    Schema(#[from] RegistryError),
+}
+
+impl From<Invalid> for RegisterError {
+    fn from(invalid: Invalid) -> Self {
+        match invalid {
+            Invalid::Name(e) => Self::Capability(e),
+            Invalid::Registry(e) => Self::Schema(e),
+        }
+    }
+}
+
+fn name(text: &str) -> Result<CapabilityName, RegisterError> {
+    Ok(CapabilityName::new(text)?)
+}
+
+const WRITE_TIMEOUT: SignedDuration = SignedDuration::from_secs(30);
+const OBSERVE_INTERVAL: SignedDuration = SignedDuration::from_secs(30);
+
+/// Derives the exclusive port Lease resource `ingress:port:<port>` for `ingress.pin.v1` and
+/// `ingress.unpin.v1`.
+fn pin_resource(
+    arguments: &Value,
+    _machines: &dyn sw_kernel_types::MachineNames,
+) -> Option<String> {
+    let port = arguments.get("port").and_then(Value::as_u64)?;
+    Some(format!("ingress:port:{port}"))
+}
+
+fn derived_port() -> DeriveLease {
+    DeriveLease(Arc::new(pin_resource))
+}
+
+fn pin_write(o: &mut Options) {
+    o.timeout = WRITE_TIMEOUT;
+    o.resource = Some(ResourceAt::Derived(derived_port()));
+    o.leases = vec![
+        LeaseDecl::on(
+            ResourceKind::Workflow,
+            Mode::ExclusiveWrite,
+            LeaseOn::Derived(derived_port()),
+            WRITE_TIMEOUT,
+        )
+        .naming("ingress:port:<port>")
+        .waiting(),
+    ];
+    o.publishes = vec![VIEW.into(), "operation".into()];
+}
+
+/// Registers the ingress capabilities and the `endpoints` View over `runtime`.
+pub fn register(
+    composer: &mut Composer,
+    settings: Settings,
+    runtime: Arc<dyn IngressRuntime>,
+) -> Result<(), RegisterError> {
+    composer.adapter(ADAPTER);
+    composer.capability(complete(
+        declare(
+            verbs::Pin {
+                runtime: runtime.clone(),
+            },
+            ADAPTER,
+        )
+        .options(pin_write),
+    )?);
+    composer.capability(complete(
+        declare(
+            verbs::Unpin {
+                runtime: runtime.clone(),
+            },
+            ADAPTER,
+        )
+        .options(pin_write),
+    )?);
+    let triggers = vec![name(PIN)?, name(UNPIN)?];
+    composer.capability(complete(
+        declare(verbs::Observe { runtime }, ADAPTER).options(|o| {
+            o.recurring(Recurrence {
+                interval: OBSERVE_INTERVAL,
+                jitter: SignedDuration::from_secs(5),
+                while_failing: None,
+                source: Arc::new(|_| Ok(ADAPTER.to_owned())),
+                budget: SourceBudget {
+                    capacity: 4,
+                    refill: Rate {
+                        tokens_per_hour: 2.0 * 3600.0 / OBSERVE_INTERVAL.as_secs_f64(),
+                    },
+                },
+            });
+            o.timeout = SignedDuration::from_secs(45);
+            o.triggered_by = triggers;
+            o.publishes = vec![VIEW.into(), "operation".into()];
+        }),
+    )?);
+    composer.fold(ViewDecl {
+        fold: FoldSpec {
+            view: VIEW.into(),
+            key: "/key".into(),
+            replace: true,
+            stale_seconds: Some(90),
+            unavailable_seconds: Some(300),
+        },
+        capability: name(OBSERVE)?,
+        rows: "/rows".into(),
+        updates: Vec::new(),
+        resources: None,
+        completeness: None,
+        source: None,
+        dynamic: None,
+        index: None,
+        partition: Default::default(),
+    });
+    if settings.follow {
+        composer.follow(StartRead {
+            name: "ingress".into(),
+            capability: name(OBSERVE)?,
+            arguments: json!({}),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use jiff::Timestamp;
+    use sw_kernel_types::EffectFuture;
+
+    use super::*;
+
+    struct FakeMachine {
+        generation: String,
+        running: bool,
+        ports: Vec<(String, u16)>,
+    }
+
+    #[derive(Default)]
+    struct FakeState {
+        machines: BTreeMap<String, FakeMachine>,
+        pins: BTreeMap<u16, PortPin>,
+    }
+
+    struct FakeRuntime {
+        state: Mutex<FakeState>,
+        now: Timestamp,
+    }
+
+    impl FakeRuntime {
+        fn new() -> Self {
+            let mut machines = BTreeMap::new();
+            machines.insert(
+                "int-1".into(),
+                FakeMachine {
+                    generation: "gen-1".into(),
+                    running: true,
+                    ports: vec![("web".into(), 3000), ("api".into(), 8080)],
+                },
+            );
+            machines.insert(
+                "int-2".into(),
+                FakeMachine {
+                    generation: "gen-2".into(),
+                    running: true,
+                    ports: vec![("web".into(), 3000)],
+                },
+            );
+            Self {
+                state: Mutex::new(FakeState {
+                    machines,
+                    pins: BTreeMap::new(),
+                }),
+                now: "2026-12-01T12:00:00Z".parse().unwrap(),
+            }
+        }
+
+        fn recreate(&self, name: &str, new_gen: &str) {
+            let mut state = self.state.lock().unwrap();
+            if let Some(m) = state.machines.get_mut(name) {
+                m.generation = new_gen.into();
+            }
+        }
+    }
+
+    impl IngressRuntime for FakeRuntime {
+        fn observe(
+            &self,
+            _reread: bool,
+        ) -> EffectFuture<'_, Result<IngressSnapshot, IngressError>> {
+            let state = self.state.lock().unwrap();
+            let mut pins = Vec::new();
+            for pin in state.pins.values() {
+                let stale = state.machines.get(&pin.machine).is_none_or(|m| {
+                    !m.running || pin.machine_generation.as_deref() != Some(m.generation.as_str())
+                });
+                let mut row = pin.clone();
+                row.stale = stale;
+                pins.push(row);
+            }
+            let mut endpoints = Vec::new();
+            for (name, m) in &state.machines {
+                for (service, port) in &m.ports {
+                    let pinned = pins
+                        .iter()
+                        .any(|p| p.port == *port && p.machine == *name && !p.stale);
+                    endpoints.push(ServiceEndpoint {
+                        key: format!("dmn_local/{name}/{service}"),
+                        authority: "dmn_local".into(),
+                        provider_instance: "local".into(),
+                        machine: name.clone(),
+                        machine_generation: Some(m.generation.clone()),
+                        realm: None,
+                        service: service.clone(),
+                        port: *port,
+                        protocol: "http".into(),
+                        host_rewrite: HostRewrite::Preserve,
+                        state: if m.running { "running" } else { "stopped" }.into(),
+                        pinned_localhost: pinned,
+                        exposure: Exposure::LocalOnly,
+                    });
+                }
+            }
+            let snapshot = IngressSnapshot {
+                serving: true,
+                mux_port: Some(7480),
+                mux_conflict: None,
+                ports: vec![3000, 8080],
+                endpoints,
+                pins,
+                conflicts: Vec::new(),
+                unlisted: Vec::new(),
+            };
+            Box::pin(async move { Ok(snapshot) })
+        }
+
+        fn pin(
+            &self,
+            machine: &str,
+            port: u16,
+            force: bool,
+        ) -> EffectFuture<'_, Result<PinOutcome, IngressError>> {
+            let machine_name = machine.to_owned();
+            let mut state = self.state.lock().unwrap();
+            let Some(m) = state.machines.get(machine) else {
+                return Box::pin(async move { Err(IngressError::MachineNotFound(machine_name)) });
+            };
+            if !m.running {
+                return Box::pin(async move {
+                    Err(IngressError::MachineNotRunning {
+                        machine: machine_name,
+                        state: "stopped".into(),
+                    })
+                });
+            }
+            if !m.ports.iter().any(|(_, p)| *p == port) {
+                return Box::pin(async move {
+                    Err(IngressError::RouteUndeclared {
+                        machine: machine_name,
+                        port,
+                    })
+                });
+            }
+            let generation = m.generation.clone();
+            let replaced = if let Some(existing) = state.pins.get(&port) {
+                if existing.machine != machine && !force {
+                    let holder = existing.machine.clone();
+                    return Box::pin(async move { Err(IngressError::PortPinned { port, holder }) });
+                }
+                (existing.machine != machine).then(|| existing.machine.clone())
+            } else {
+                None
+            };
+            let pin = PortPin {
+                port,
+                machine: machine_name,
+                machine_generation: Some(generation),
+                pinned_at: self.now,
+                stale: false,
+            };
+            state.pins.insert(port, pin.clone());
+            Box::pin(async move {
+                Ok(PinOutcome {
+                    pin,
+                    replaced_machine: replaced,
+                })
+            })
+        }
+
+        fn unpin(&self, port: u16) -> EffectFuture<'_, Result<UnpinOutcome, IngressError>> {
+            let mut state = self.state.lock().unwrap();
+            let previous = state.pins.remove(&port).map(|p| p.machine);
+            let outcome = UnpinOutcome {
+                port,
+                removed: previous.is_some(),
+                previous_machine: previous,
+            };
+            Box::pin(async move { Ok(outcome) })
+        }
+    }
+
+    #[tokio::test]
+    async fn pin_fences_conflicts_invalidates_on_generation_change_and_unpins_idempotently() {
+        let runtime = Arc::new(FakeRuntime::new());
+        // Pin port 3000 to int-1 (gen-1).
+        let pinned = runtime.pin("int-1", 3000, false).await.unwrap();
+        assert_eq!(pinned.pin.machine, "int-1");
+        assert_eq!(pinned.pin.machine_generation.as_deref(), Some("gen-1"));
+        assert!(pinned.replaced_machine.is_none());
+
+        // Second machine without force is refused with PortPinned.
+        let err = runtime.pin("int-2", 3000, false).await.unwrap_err();
+        assert!(matches!(
+            err,
+            IngressError::PortPinned {
+                port: 3000,
+                ref holder
+            } if holder == "int-1"
+        ));
+
+        // Recreating int-1 with a new generation marks the existing pin stale in observe().
+        runtime.recreate("int-1", "gen-99");
+        let obs = runtime.observe(false).await.unwrap();
+        assert!(obs.pins[0].stale, "pin must become stale on new generation");
+        assert!(
+            obs.endpoints.iter().all(|ep| !ep.pinned_localhost),
+            "stale pin must not advertise pinned_localhost"
+        );
+        // Abstract endpoints never embed hardcoded .localhost strings.
+        let encoded = serde_json::to_string(&obs.endpoints).unwrap();
+        assert!(!encoded.contains(".localhost"), "{encoded}");
+
+        // Force moves the pin to int-2 cleanly.
+        let moved = runtime.pin("int-2", 3000, true).await.unwrap();
+        assert_eq!(moved.pin.machine, "int-2");
+        assert_eq!(moved.replaced_machine.as_deref(), Some("int-1"));
+
+        // Unpin is idempotent.
+        let first = runtime.unpin(3000).await.unwrap();
+        assert!(first.removed);
+        assert_eq!(first.previous_machine.as_deref(), Some("int-2"));
+        let second = runtime.unpin(3000).await.unwrap();
+        assert!(!second.removed);
+        assert!(second.previous_machine.is_none());
+    }
+
+    #[test]
+    fn registers_capabilities_and_endpoints_view_cleanly() {
+        let mut composer = Composer::default();
+        let runtime = Arc::new(FakeRuntime::new());
+        register(&mut composer, Settings { follow: true }, runtime).unwrap();
+        assert_eq!(OBSERVE, "ingress.observe.v1");
+        assert_eq!(PIN, "ingress.pin.v1");
+        assert_eq!(UNPIN, "ingress.unpin.v1");
+        assert_eq!(VIEW, "endpoints");
+    }
+}

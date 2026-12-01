@@ -3156,6 +3156,16 @@ dependencies = [
 [[package]]
 name = "sw-family-ingress"
 version = "0.1.0"
+dependencies = [
+ "jiff",
+ "serde",
+ "serde_json",
+ "sw-compose",
+ "sw-kernel-types",
+ "sw-verb",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "sw-family-machines"
