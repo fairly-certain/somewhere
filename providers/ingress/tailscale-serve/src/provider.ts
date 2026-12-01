@@ -63,14 +63,14 @@ function parseTailnetDnsName(statusJson: string): string {
   };
   if (parsed.BackendState && parsed.BackendState !== "Running") {
     throw new Refusal(
-      Reason.SW_PROVIDER_UNAVAILABLE,
+      Reason.SW_PROVIDER_FAILED,
       `tailscale backend is ${parsed.BackendState}, not Running`,
     );
   }
   const dns = normalizeDnsName(parsed.Self?.DNSName ?? "");
   if (!dns) {
     throw new Refusal(
-      Reason.SW_PROVIDER_UNAVAILABLE,
+      Reason.SW_PROVIDER_FAILED,
       "tailscale status --json returned no Self.DNSName (enable MagicDNS / HTTPS certs on the tailnet)",
     );
   }
@@ -152,7 +152,7 @@ export class TailscaleServeInstance implements IngressInstance {
     const statusRes = await this.runner([this.bin, "status", "--json"]);
     if (statusRes.exitCode !== 0) {
       throw new Refusal(
-        Reason.SW_PROVIDER_UNAVAILABLE,
+        Reason.SW_PROVIDER_FAILED,
         `tailscale status --json failed: ${statusRes.stderr.trim() || statusRes.stdout.trim()}`,
       );
     }
@@ -175,7 +175,7 @@ export class TailscaleServeInstance implements IngressInstance {
     ]);
     if (serveRes.exitCode !== 0) {
       throw new Refusal(
-        Reason.SW_PROVIDER_UNAVAILABLE,
+        Reason.SW_PROVIDER_FAILED,
         `tailscale serve --bg --https=${httpsPort} ${target} failed: ${serveRes.stderr.trim() || serveRes.stdout.trim()}`,
       );
     }
@@ -243,7 +243,7 @@ export class TailscaleServeInstance implements IngressInstance {
     const offRes = await this.runner([this.bin, "serve", `--https=${port}`, "off"]);
     if (offRes.exitCode !== 0) {
       throw new Refusal(
-        Reason.SW_PROVIDER_UNAVAILABLE,
+        Reason.SW_PROVIDER_FAILED,
         `tailscale serve --https=${port} off failed: ${offRes.stderr.trim() || offRes.stdout.trim()}`,
       );
     }
@@ -277,7 +277,7 @@ export class TailscaleServeInstance implements IngressInstance {
       }
       if (used.has(requested)) {
         throw new Refusal(
-          Reason.SW_PROVIDER_UNAVAILABLE,
+          Reason.SW_PROVIDER_FAILED,
           `tailscale serve HTTPS port ${requested} is already in use`,
         );
       }
@@ -287,7 +287,7 @@ export class TailscaleServeInstance implements IngressInstance {
       if (!used.has(p)) return p;
     }
     throw new Refusal(
-      Reason.SW_PROVIDER_UNAVAILABLE,
+      Reason.SW_PROVIDER_FAILED,
       `no free tailscale serve HTTPS port available in ${this.minPort}..=${this.maxPort}`,
     );
   }

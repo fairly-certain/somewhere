@@ -1,0 +1,18 @@
+{
+  "name": "@somewhere/ingress-dns01-wildcard",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "sw-ingress-dns01-wildcard": "./src/index.ts"
+  },
+  "scripts": {
+    "build": "bun build --compile ./src/index.ts --outfile ./dist/sw-ingress-dns01-wildcard",
+    "manifest": "bun run ./src/index.ts --write-manifest ./dist",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@somewhere/provider-sdk": "file:../../../sdk/ts/provider-sdk"
+  }
+}
