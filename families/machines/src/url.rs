@@ -269,7 +269,7 @@ async fn resolve_with_instances(
             )
         }
         None => (
-            format!("http://{}.localhost:{port}/", name.name),
+            format!("http://{}.sw.localhost:{port}/", name.name),
             false,
             None,
             "direct",
@@ -600,7 +600,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(resolved.result.url, "http://int-9313.localhost:3000/");
+        assert_eq!(resolved.result.url, "http://int-9313.sw.localhost:3000/");
         assert!(!resolved.result.token_protected);
         assert!(!resolved.result.requires_forward);
         assert_eq!(resolved.result.access, "direct");
