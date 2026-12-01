@@ -616,13 +616,26 @@ impl WebProxy {
         Ok(found)
     }
 
-    /// Verifies that `name` is running with a routable guest address, without waking it.
-    pub(super) async fn resolve_running(&self, name: &str) -> Result<IpAddr, Refusal> {
+    /// Verifies that `name` is running in `realm` (when specified) with a routable guest address,
+    /// failing closed when a requested 2-label `<machine>.<realm>.sw.localhost` does not match
+    /// the local machine's configured realm.
+    pub(super) async fn resolve_running_in_realm(
+        &self,
+        name: &str,
+        realm: Option<&str>,
+    ) -> Result<IpAddr, Refusal> {
         let Some(machine) = self.listed(name).await? else {
             return Err(Refusal::NotFound(format!(
                 "no machine named {name} on this host"
             )));
         };
+        if let Some(requested_realm) = realm
+            && machine.realm.as_deref() != Some(requested_realm)
+        {
+            return Err(Refusal::NotFound(format!(
+                "no enrolled Tailnet peer named {requested_realm} and local machine {name} is not in realm {requested_realm}"
+            )));
+        }
         if !machine.running {
             return Err(Refusal::Unavailable(format!(
                 "{name} is {}; start it with sw machine wake {name}",
@@ -654,7 +667,17 @@ impl WebProxy {
         name: &str,
         port: u16,
     ) -> Result<(SocketAddr, HostRewrite), Refusal> {
-        let address = self.resolve_running(name).await?;
+        self.resolve_route_in_realm(name, port, None).await
+    }
+
+    /// Realm-checked variant of [`Self::resolve_route`].
+    pub(crate) async fn resolve_route_in_realm(
+        &self,
+        name: &str,
+        port: u16,
+        realm: Option<&str>,
+    ) -> Result<(SocketAddr, HostRewrite), Refusal> {
+        let address = self.resolve_running_in_realm(name, realm).await?;
         let state = self.state();
         let routes = state.known.get(name).and_then(|k| k.routes.as_ref());
         let Some(routes) = routes else {

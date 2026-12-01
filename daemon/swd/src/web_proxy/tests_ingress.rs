@@ -11,8 +11,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::tests::{
-    LOCAL, files, free_port, get, guest, head, machine, machine_with_gen, proxy, through,
-    through_mux, world,
+    LOCAL, files, free_port, get, guest, head, machine, machine_in_realm, machine_with_gen, proxy,
+    through, through_mux, world,
 };
 
 #[tokio::test]
@@ -40,7 +40,7 @@ async fn sw_localhost_and_realm_hosts_route_and_strip_broad_cookie_domains() {
         }
     });
 
-    let (proxy, _) = proxy(vec![machine("int-1", LOCAL, true)], false);
+    let (proxy, _) = proxy(vec![machine_in_realm("int-1", LOCAL, true, "acme")], false);
     proxy
         .refresh(&files(&[("int-1", Ok(format!("web {port}")))]), false)
         .await;
@@ -83,7 +83,7 @@ async fn mux_listener_routes_by_service_or_port_and_survives_direct_port_conflic
     let guest_port = guest_listener.local_addr().unwrap().port();
     guest(guest_listener, "MUX");
 
-    let (proxy, _) = proxy(vec![machine("int-7", LOCAL, true)], false);
+    let (proxy, _) = proxy(vec![machine_in_realm("int-7", LOCAL, true, "acme")], false);
     proxy
         .refresh(&files(&[("int-7", Ok(format!("web {guest_port}")))]), false)
         .await;

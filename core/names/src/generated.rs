@@ -73,6 +73,8 @@ pub const HOST_UPGRADE_V1: &str = "host.upgrade.v1";
 pub const INGRESS_OBSERVE_V1: &str = "ingress.observe.v1";
 /// Pin bare http://localhost:<port>/ to one running local machine's current resource Generation under an exclusive port Lease.
 pub const INGRESS_PIN_V1: &str = "ingress.pin.v1";
+/// Recurring background poll that refreshes local ingress endpoints, bound ports, conflicts, and pins into the endpoints View.
+pub const INGRESS_POLL_V1: &str = "ingress.poll.v1";
 /// Release a bare http://localhost:<port>/ pin.
 pub const INGRESS_UNPIN_V1: &str = "ingress.unpin.v1";
 /// Read one provider instance's machines into the machines View.
@@ -151,6 +153,8 @@ pub const MACHINE_IDLE_SWEEP_V1: &str = "machine.idle-sweep.v1";
 pub const MACHINE_PROVISION_V1: &str = "machine.provision.v1";
 /// Remove the old per-user Apple web proxy LaunchAgent; forged itself serves the web proxy.
 pub const MACHINE_PROXY_INSTALL_V1: &str = "machine.proxy.install.v1";
+/// Recurring background poll that refreshes the loopback web proxy's bound ports and guest routes every 30 seconds.
+pub const MACHINE_PROXY_POLL_V1: &str = "machine.proxy.poll.v1";
 /// Read the host's machines and the routes they declare, bind the declared loopback ports, and report what the web proxy serves.
 pub const MACHINE_PROXY_STATUS_V1: &str = "machine.proxy.status.v1";
 /// Remove the old per-user Apple web proxy LaunchAgent.
@@ -402,6 +406,7 @@ pub const ALL: &[&str] = &[
     HOST_UPGRADE_V1,
     INGRESS_OBSERVE_V1,
     INGRESS_PIN_V1,
+    INGRESS_POLL_V1,
     INGRESS_UNPIN_V1,
     INVENTORY_OBSERVE_V1,
     INVENTORY_POLL_V1,
@@ -441,6 +446,7 @@ pub const ALL: &[&str] = &[
     MACHINE_IDLE_SWEEP_V1,
     MACHINE_PROVISION_V1,
     MACHINE_PROXY_INSTALL_V1,
+    MACHINE_PROXY_POLL_V1,
     MACHINE_PROXY_STATUS_V1,
     MACHINE_PROXY_UNINSTALL_V1,
     MACHINE_REAP_V1,

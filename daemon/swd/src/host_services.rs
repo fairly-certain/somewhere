@@ -69,7 +69,7 @@ pub(crate) fn register(
         crate::web_proxy::WebProxyIngress::new(web_proxy.clone(), ingress_authority)
             .with_reader(route_reader),
     );
-    sw_family_ingress::register(
+    sw_family_ingress::register_with_poll(
         composer,
         sw_family_ingress::Settings {
             follow: web_proxy.serving(),

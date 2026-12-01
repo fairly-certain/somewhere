@@ -50,6 +50,7 @@ use crate::SwdError;
 
 pub const ADAPTER: &str = "apple-proxy";
 pub const STATUS_CAPABILITY: &str = "machine.proxy.status.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): forged's own verb name
+pub const POLL_CAPABILITY: &str = "machine.proxy.poll.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): forged's own verb name
 pub const INSTALL_CAPABILITY: &str = "machine.proxy.install.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): forged's own verb name
 pub const UNINSTALL_CAPABILITY: &str = "machine.proxy.uninstall.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): forged's own verb name
 
@@ -94,6 +95,7 @@ fn mux_port_from_env() -> Option<u16> {
 #[derive(Clone, Copy)]
 enum Op {
     Status,
+    Poll,
     Install,
     Uninstall,
 }
@@ -153,7 +155,7 @@ impl Execute for Handler {
     ) -> EffectFuture<'a, Result<Receipt, EffectError>> {
         Box::pin(async move {
             let removed = match self.op {
-                Op::Status => false,
+                Op::Status | Op::Poll => false,
                 // Only a Mac had the agent.
                 Op::Install | Op::Uninstall => {
                     cfg!(target_os = "macos") && self.agent.remove().await?
@@ -228,26 +230,33 @@ pub fn register(
     );
     let route_reader = Arc::new(InstancesRouteReader::new(instances.clone()));
     let agent = legacy::Agent::new(runner, home);
-    let specs: [(&str, Op, &str, &str, &str); 3] = [
+    let specs: [(&str, Op, &str, Option<&str>, &str); 4] = [
         (
             STATUS_CAPABILITY,
             Op::Status,
             "Read the host's machines and the routes they declare, bind the declared loopback ports, and report what the web proxy serves.",
-            "status",
+            Some("status"),
+            STATUS_INPUT,
+        ),
+        (
+            POLL_CAPABILITY,
+            Op::Poll,
+            "Recurring background poll that refreshes the loopback web proxy's bound ports and guest routes every 30 seconds.",
+            None,
             STATUS_INPUT,
         ),
         (
             INSTALL_CAPABILITY,
             Op::Install,
             "Remove the old per-user Apple web proxy LaunchAgent; forged itself serves the web proxy.",
-            "install",
+            Some("install"),
             EMPTY_INPUT,
         ),
         (
             UNINSTALL_CAPABILITY,
             Op::Uninstall,
             "Remove the old per-user Apple web proxy LaunchAgent.",
-            "uninstall",
+            Some("uninstall"),
             EMPTY_INPUT,
         ),
     ];
@@ -259,7 +268,7 @@ pub fn register(
             op,
         });
         let effect = match op {
-            Op::Status => Effect::RepeatableRead(handler),
+            Op::Status | Op::Poll => Effect::RepeatableRead(handler),
             Op::Install | Op::Uninstall => Effect::IdempotentWrite(handler),
         };
         let mut decl = CapabilityDecl::new(
@@ -272,7 +281,7 @@ pub fn register(
         decl.timeout = SignedDuration::from_secs(45);
         decl.publishes = vec!["operation".into()];
         let mut arguments = BTreeMap::new();
-        if matches!(op, Op::Status) {
+        if matches!(op, Op::Status | Op::Poll) {
             arguments.insert(
                 "reread".into(),
                 "Read every running machine's routes file again now, not only the ones due.".into(),
@@ -280,20 +289,23 @@ pub fn register(
         }
         decl.describe = Describe {
             summary: summary.into(),
-            use_when: Some(
-                "Never directly: invoked by sw machine proxy to report or repair the loopback web proxy for this host's machines.".into(),
-            ),
-            avoid_when: None,
+            use_when: Some(match op {
+                Op::Poll => "Daemon-internal recurring schedule; clients should invoke one-shot machine.proxy.status.v1 or ingress.observe.v1 instead.".into(),
+                _ => "Never directly: invoked by sw machine proxy to report or repair the loopback web proxy for this host's machines.".into(),
+            }),
+            avoid_when: matches!(op, Op::Poll).then(|| {
+                "Submitting interactively from CLI or MCP: recurring capabilities never settle; use machine.proxy.status.v1 or ingress.observe.v1.".into()
+            }),
             prerequisites: Vec::new(),
             example: Some(json!({})),
             arguments,
-            cli: Some(CliHint {
-                path: Some(vec!["machine".into(), "proxy".into(), subcmd.into()]),
+            cli: subcmd.map(|sub| CliHint {
+                path: Some(vec!["machine".into(), "proxy".into(), sub.into()]),
                 positional: Vec::new(),
                 columns: Vec::new(),
             }),
         };
-        if matches!(op, Op::Status) {
+        if matches!(op, Op::Poll) {
             decl = decl.recurring(Recurrence {
                 interval: INTERVAL,
                 jitter: SignedDuration::from_secs(5),
@@ -385,6 +397,58 @@ mod mod_tests {
             "DEFAULT_MUX_PORT {} collides with reserved port: {:?}",
             proxy::DEFAULT_MUX_PORT,
             reserved.get(&proxy::DEFAULT_MUX_PORT)
+        );
+    }
+
+    #[test]
+    fn status_capability_is_one_shot_and_poll_capability_is_recurring() {
+        #[derive(Debug)]
+        struct NoRunner;
+        impl ProcessRunner for NoRunner {
+            fn run(
+                &self,
+                _request: sw_compute::ProcessRequest,
+            ) -> EffectFuture<'_, Result<sw_compute::ProcessOutput, sw_compute::ProcessError>>
+            {
+                Box::pin(async {
+                    Err(sw_compute::ProcessError::Spawn {
+                        program: "unused".into(),
+                        message: "unused".into(),
+                    })
+                })
+            }
+        }
+        let mut composer = Composer::default();
+        let runner = Arc::new(NoRunner);
+        let clock = Arc::new(sw_compute::ManualClock::new(
+            "2026-12-01T12:00:00Z".parse().unwrap(),
+        ));
+        register(
+            &mut composer,
+            runner,
+            clock,
+            PathBuf::from("/tmp"),
+            PathBuf::from("/tmp"),
+            true,
+            None,
+        )
+        .unwrap();
+        let composed = composer.compose(1).unwrap();
+        let status = composed
+            .registry
+            .get(&CapabilityName::new(STATUS_CAPABILITY).unwrap())
+            .expect("status registered");
+        assert!(
+            status.schedule.is_none(),
+            "machine.proxy.status.v1 must be one-shot so CLI sw machine proxy status settles"
+        );
+        let poll = composed
+            .registry
+            .get(&CapabilityName::new(POLL_CAPABILITY).unwrap())
+            .expect("poll registered");
+        assert!(
+            poll.schedule.is_some(),
+            "machine.proxy.poll.v1 must own the background recurrence"
         );
     }
 }

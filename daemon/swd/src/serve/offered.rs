@@ -191,6 +191,7 @@ const P7_GATEWAY_PROXY: &[&str] = &[
     "gateway.status.v1",
     "gateway.stop.v1",
     "machine.proxy.install.v1",
+    "machine.proxy.poll.v1",
     "machine.proxy.status.v1",
     "machine.proxy.uninstall.v1",
 ];
@@ -299,7 +300,12 @@ const W1_GWR1_SERVICES: &[&str] = &[
 /// Wave 4B universal role-backed pipelines observer replacing compiled-in `families/qa`.
 const W4_PIPELINES: &[&str] = &["pipelines.observe.v1"];
 /// Unified Ingress Phase 1 capabilities registered unconditionally on `swd`.
-const P1_INGRESS: &[&str] = &["ingress.observe.v1", "ingress.pin.v1", "ingress.unpin.v1"];
+const P1_INGRESS: &[&str] = &[
+    "ingress.observe.v1",
+    "ingress.pin.v1",
+    "ingress.poll.v1",
+    "ingress.unpin.v1",
+];
 /// Wave 4B removed org-specific QA family capabilities (now supplied by external packs).
 const W4_REMOVED_QA: &[&str] = &[
     "envstatus.namespaces.observe.v1",

@@ -76,10 +76,17 @@ pub(super) fn machine_with_gen(
         instance: 0,
         provider_instance: "local".into(),
         generation: Some(generation.into()),
+        realm: None,
         running,
         state: if running { "running" } else { "stopped" }.into(),
         address: running.then_some(address),
     }
+}
+
+pub(super) fn machine_in_realm(name: &str, address: IpAddr, running: bool, realm: &str) -> Listed {
+    let mut listed = machine(name, address, running);
+    listed.realm = Some(realm.into());
+    listed
 }
 
 pub(super) fn world(

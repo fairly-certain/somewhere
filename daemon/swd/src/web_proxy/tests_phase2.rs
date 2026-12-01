@@ -12,11 +12,14 @@ use tokio::net::{TcpListener, TcpStream};
 use super::tests::{LOCAL, files, machine, through, through_mux, world};
 use super::upstream::{BoxStream, CloudResolver, CloudTarget, PeerDialer, WakeController};
 
+type DialCall = (String, String, u16, Option<String>);
+
 struct FakePeerDialer {
     peer_label: String,
     owner_id: String,
     backend_port: u16,
-    calls: Mutex<Vec<(String, String, u16)>>,
+    expected_generation: Option<String>,
+    calls: Mutex<Vec<DialCall>>,
 }
 
 impl PeerDialer for FakePeerDialer {
@@ -26,18 +29,26 @@ impl PeerDialer for FakePeerDialer {
         Box::pin(async move { pair })
     }
 
+    fn endpoint_generation(&self, owner: &str, _machine: &str, _port: u16) -> Option<String> {
+        (owner == self.owner_id)
+            .then(|| self.expected_generation.clone())
+            .flatten()
+    }
+
     fn dial_peer(
         &self,
         owner: &str,
         machine: &str,
         port: u16,
         _instance: Option<&str>,
-        _generation: Option<&str>,
+        generation: Option<&str>,
     ) -> EffectFuture<'_, Result<BoxStream, String>> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((owner.to_owned(), machine.to_owned(), port));
+        self.calls.lock().unwrap().push((
+            owner.to_owned(),
+            machine.to_owned(),
+            port,
+            generation.map(str::to_owned),
+        ));
         let backend_port = self.backend_port;
         Box::pin(async move {
             let stream = TcpStream::connect(("127.0.0.1", backend_port))
@@ -115,6 +126,7 @@ async fn peer_tunnel_routes_sw_localhost_and_mux_hosts_with_cookie_guard() {
         peer_label: "linux-ws".into(),
         owner_id: "dmn_linux".into(),
         backend_port: remote_port,
+        expected_generation: Some("res_fc_int-remote:42".into()),
         calls: Mutex::new(Vec::new()),
     });
     let (base, _, _) = world(Vec::new(), false);
@@ -154,11 +166,103 @@ async fn peer_tunnel_routes_sw_localhost_and_mux_hosts_with_cookie_guard() {
     assert_eq!(calls.len(), 2);
     assert_eq!(
         calls[0],
-        ("dmn_linux".into(), "int-remote".into(), remote_port)
+        (
+            "dmn_linux".into(),
+            "int-remote".into(),
+            remote_port,
+            Some("res_fc_int-remote:42".into()),
+        )
     );
     assert_eq!(
         calls[1],
-        ("dmn_linux".into(), "int-remote".into(), remote_port)
+        (
+            "dmn_linux".into(),
+            "int-remote".into(),
+            remote_port,
+            Some("res_fc_int-remote:42".into()),
+        )
+    );
+}
+
+#[tokio::test]
+async fn unknown_peer_or_realm_fails_closed_instead_of_routing_to_local_machine() {
+    let guest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let guest_port = guest_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = guest_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nLOCAL",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let (base, _, _) = world(vec![machine("int-9709", LOCAL, true)], false);
+    let proxy = Arc::new(base.with_loopback_guests());
+    proxy
+        .refresh(
+            &files(&[("int-9709", Ok(format!("web {guest_port}")))]),
+            false,
+        )
+        .await;
+
+    // 1. Canonical 1-label local host works.
+    let ok = through(proxy.clone(), guest_port, |at| async move {
+        raw_http(
+            at,
+            &format!("GET / HTTP/1.1\r\nHost: int-9709.sw.localhost:{guest_port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await
+    })
+    .await;
+    assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+
+    // 2. Unknown 2-label `<machine>.<unknown-peer>.sw.localhost` MUST fail closed (404), NOT hit local VM!
+    let unknown_2 = through(proxy.clone(), guest_port, |at| async move {
+        raw_http(
+            at,
+            &format!("GET / HTTP/1.1\r\nHost: int-9709.no-such-peer.sw.localhost:{guest_port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await
+    })
+    .await;
+    assert!(
+        unknown_2.starts_with("HTTP/1.1 404 Not Found"),
+        "2-label unknown peer/realm must fail closed with 404, got: {unknown_2}"
+    );
+
+    // 3. Unknown 3-label `<machine>.<unknown-peer>.<realm>.sw.localhost` MUST fail closed (404), NOT hit local VM!
+    let unknown_3 = through(proxy.clone(), guest_port, |at| async move {
+        raw_http(
+            at,
+            &format!("GET / HTTP/1.1\r\nHost: int-9709.no-such-peer.acme.sw.localhost:{guest_port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await
+    })
+    .await;
+    assert!(
+        unknown_3.starts_with("HTTP/1.1 404 Not Found"),
+        "3-label unknown peer must fail closed with 404, got: {unknown_3}"
+    );
+
+    // 4. Mux with unknown peer/realm MUST also fail closed (404)!
+    let unknown_mux = through_mux(proxy, |at| async move {
+        let mux_port = at.port();
+        raw_http(
+            at,
+            &format!("GET / HTTP/1.1\r\nHost: web--int-9709.no-such-peer.sw.localhost:{mux_port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await
+    })
+    .await;
+    assert!(
+        unknown_mux.starts_with("HTTP/1.1 404 Not Found"),
+        "mux unknown peer/realm must fail closed with 404, got: {unknown_mux}"
     );
 }
 
@@ -223,10 +327,10 @@ async fn cloud_upstream_injects_auth_pins_host_strips_cookies_and_never_follows_
                 "http://127.0.0.1:{cloud_port}/?_token=edge_secret"
             ))
             .unwrap(),
-            auth_header: Some((
+            headers: vec![(
                 HeaderName::from_static("authorization"),
                 HeaderValue::from_static("Bearer cloud_server_only_secret"),
-            )),
+            )],
         },
     }));
 

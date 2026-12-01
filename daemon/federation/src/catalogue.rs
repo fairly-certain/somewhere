@@ -165,6 +165,57 @@ impl Federation {
         )
     }
 
+    /// Looks up the replicated `machine_generation` for `(owner, machine, port)` from `owner`'s
+    /// folded `endpoints` View so peer tunnel dials can fence against stale recreated VMs.
+    pub fn peer_endpoint_generation(
+        &self,
+        owner: &str,
+        machine: &str,
+        port: u16,
+    ) -> Option<String> {
+        self.replicas.load();
+        let mut fallback: Option<String> = None;
+        let matches = self.replicas.each(|replica| {
+            if replica.origin != owner {
+                return None;
+            }
+            let (_, latest) = replica.fold().view("endpoints")?;
+            let mut by_machine: Option<String> = None;
+            for (_, row, _) in latest.rows(Timestamp::UNIX_EPOCH) {
+                let row_machine = row.current.get("machine").and_then(Value::as_str)?;
+                if row_machine != machine {
+                    continue;
+                }
+                let generation = row
+                    .current
+                    .get("machine_generation")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|g| !g.is_empty())
+                    .map(str::to_owned);
+                let Some(gen_str) = generation else {
+                    continue;
+                };
+                if row.current.get("port").and_then(Value::as_u64) == Some(u64::from(port)) {
+                    return Some((true, gen_str));
+                }
+                if by_machine.is_none() {
+                    by_machine = Some(gen_str);
+                }
+            }
+            by_machine.map(|g| (false, g))
+        });
+        for item in matches.into_iter().flatten() {
+            if item.0 {
+                return Some(item.1);
+            }
+            if fallback.is_none() {
+                fallback = Some(item.1);
+            }
+        }
+        fallback
+    }
+
     /// Slices one paged catalogue View directly from the cached merged snapshot in
     /// O(page_size) with O(1) omission accounting.
     pub fn catalogue_page(

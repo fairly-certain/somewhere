@@ -87,6 +87,12 @@ pub(crate) trait PeerDialer: Send + Sync {
     /// Resolves a DNS label (e.g. `linux-ws`) to `(owner_daemon_id, normalized_label)`.
     fn resolve_peer(&self, label: &str) -> EffectFuture<'_, Option<(String, String)>>;
 
+    /// Looks up the observed `machine_generation` for `(owner, machine, port)` from the
+    /// replicated `endpoints` View so peer tunnels fence against stale recreated VMs.
+    fn endpoint_generation(&self, _owner: &str, _machine: &str, _port: u16) -> Option<String> {
+        None
+    }
+
     /// Opens an authenticated `Upgrade: sw-tcp` stream to `(owner, machine, port)`.
     fn dial_peer(
         &self,
@@ -105,6 +111,10 @@ impl PeerDialer for FederationPeerDialer {
     fn resolve_peer(&self, label: &str) -> EffectFuture<'_, Option<(String, String)>> {
         let label = label.to_owned();
         Box::pin(async move { self.0.resolve_enrolled_peer_label(&label).await })
+    }
+
+    fn endpoint_generation(&self, owner: &str, machine: &str, port: u16) -> Option<String> {
+        self.0.peer_endpoint_generation(owner, machine, port)
     }
 
     fn dial_peer(
@@ -141,8 +151,8 @@ impl PeerDialer for FederationPeerDialer {
 pub(crate) struct CloudTarget {
     /// Pinned upstream base URL (scheme, host, port, and any provider-issued query token).
     pub(crate) url: reqwest::Url,
-    /// Optional server-side credential header injected only toward `url`'s pinned host.
-    pub(crate) auth_header: Option<(HeaderName, HeaderValue)>,
+    /// Server-side credential headers injected strictly toward `url`'s pinned host.
+    pub(crate) headers: Vec<(HeaderName, HeaderValue)>,
 }
 
 /// Resolves a non-local cloud sandbox machine's upstream HTTP(S) preview binding.
@@ -199,10 +209,16 @@ impl CloudResolver for PreviewCloudResolver {
             }) {
                 return Ok(None);
             }
-            Ok(Some(CloudTarget {
-                url,
-                auth_header: None,
-            }))
+            let mut headers = Vec::with_capacity(resolved.headers.len());
+            for (k, v) in &resolved.headers {
+                if let (Ok(name), Ok(value)) = (
+                    HeaderName::from_bytes(k.as_bytes()),
+                    HeaderValue::from_str(v),
+                ) {
+                    headers.push((name, value));
+                }
+            }
+            Ok(Some(CloudTarget { url, headers }))
         })
     }
 }
@@ -269,11 +285,18 @@ pub(crate) async fn forward_cloud_http(
         ) {
             continue;
         }
+        if target
+            .headers
+            .iter()
+            .any(|(auth_name, _)| auth_name == name)
+        {
+            continue;
+        }
         builder = builder.header(name, value);
     }
     builder = builder.header(header::HOST, &pinned_host);
     builder = builder.header("x-forwarded-host", browser_host);
-    if let Some((auth_name, auth_value)) = &target.auth_header {
+    for (auth_name, auth_value) in &target.headers {
         builder = builder.header(auth_name, auth_value);
     }
     if !body_bytes.is_empty() {

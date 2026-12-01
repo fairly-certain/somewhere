@@ -297,8 +297,9 @@ impl WebProxy {
         &self,
         name: &str,
         target: &MuxTarget,
+        realm: Option<&str>,
     ) -> Result<(SocketAddr, u16, HostRewrite), Refusal> {
-        let address = self.resolve_running(name).await?;
+        let address = self.resolve_running_in_realm(name, realm).await?;
         let state = self.state();
         let routes = state.known.get(name).and_then(|k| k.routes.as_ref());
         let Some(routes) = routes else {

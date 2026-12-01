@@ -60,13 +60,20 @@ impl PeerPreviewBackend for Backend {
         machine: String,
         port: u16,
         instance: Option<String>,
-        _generation: Option<String>,
+        generation: Option<String>,
         daemon: DaemonIdentity,
         now: Timestamp,
     ) -> EffectFuture<'_, Result<(String, u16), EffectError>> {
         Box::pin(async move {
             self.0
-                .resolve_tcp_target(&machine, port, instance.as_deref(), daemon, now)
+                .resolve_tcp_target_checked(
+                    &machine,
+                    port,
+                    instance.as_deref(),
+                    generation.as_deref(),
+                    daemon,
+                    now,
+                )
                 .await
         })
     }
@@ -96,6 +103,48 @@ impl PreviewUrls for Adapter {
             {
                 Ok(resolved) => {
                     let r = resolved.result;
+                    // Header-authenticated cloud previews (e.g. Daytona, E2B) cannot carry
+                    // custom auth headers from a browser URL; front them through local
+                    // `WebProxy` so auth stays strictly in daemon memory and the browser uses
+                    // a canonical `*.sw.localhost` origin.
+                    if resolved.tcp_target.is_none()
+                        && !resolved.headers.is_empty()
+                        && self.web_proxy.serving()
+                    {
+                        let bare = r
+                            .machine
+                            .rsplit_once('/')
+                            .map_or(r.machine.as_str(), |(_, name)| name)
+                            .to_owned();
+                        if self.web_proxy.ensure_port(port) {
+                            return Ok(PreviewUrlAnswer {
+                                machine: r.machine,
+                                provider: r.provider,
+                                provider_instance: r.provider_instance,
+                                external_id: r.external_id,
+                                port: r.port,
+                                url: format!("http://{bare}.sw.localhost:{port}/"),
+                                launch_url: None,
+                                token_protected: false,
+                                requires_forward: false,
+                                access: "local_cloud_ingress".into(),
+                            });
+                        }
+                        if let Some(mux_port) = self.web_proxy.bound_mux_port() {
+                            return Ok(PreviewUrlAnswer {
+                                machine: r.machine,
+                                provider: r.provider,
+                                provider_instance: r.provider_instance,
+                                external_id: r.external_id,
+                                port: r.port,
+                                url: format!("http://{port}--{bare}.sw.localhost:{mux_port}/"),
+                                launch_url: None,
+                                token_protected: false,
+                                requires_forward: false,
+                                access: "local_cloud_ingress_mux".into(),
+                            });
+                        }
+                    }
                     Ok(PreviewUrlAnswer {
                         machine: r.machine,
                         provider: r.provider,

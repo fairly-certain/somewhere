@@ -320,8 +320,15 @@ async fn handle(
         let Some(dialer) = proxy.peer_dialer.get() else {
             return answer(StatusCode::BAD_GATEWAY, "peer tunnel dialer unavailable");
         };
+        let expected_gen = dialer.endpoint_generation(&owner_id, &parsed.machine, guest_port);
         let stream = match dialer
-            .dial_peer(&owner_id, &parsed.machine, guest_port, None, None)
+            .dial_peer(
+                &owner_id,
+                &parsed.machine,
+                guest_port,
+                None,
+                expected_gen.as_deref(),
+            )
             .await
         {
             Ok(stream) => stream,
@@ -358,6 +365,15 @@ async fn handle(
         };
     }
 
+    // Explicit 3-label `<machine>.<peer>.<realm>.sw.localhost` must NEVER silently fall through
+    // to a local VM when `<peer>` is unknown, unenrolled, or revoked.
+    if !bare_pin && let Some(unknown_peer) = parsed.peer.as_deref() {
+        return answer(
+            StatusCode::NOT_FOUND,
+            format!("no enrolled Tailnet peer named {unknown_peer}"),
+        );
+    }
+
     let (parsed, resolved) = if bare_pin {
         let port = requested_port.unwrap_or(0);
         match proxy.resolve_pinned(port).await {
@@ -382,12 +398,14 @@ async fn handle(
             Err(PinResolution::Refused(refusal)) => (parsed, Err(refusal)),
         }
     } else if let Some(ref target) = mux_target {
-        let resolved = proxy.resolve_mux(&parsed.machine, target).await;
+        let resolved = proxy
+            .resolve_mux(&parsed.machine, target, parsed.realm.as_deref())
+            .await;
         (parsed, resolved)
     } else {
         let port = requested_port.unwrap_or(0);
         let resolved = proxy
-            .resolve_route(&parsed.machine, port)
+            .resolve_route_in_realm(&parsed.machine, port, parsed.realm.as_deref())
             .await
             .map(|(target, rewrite)| (target, port, rewrite));
         (parsed, resolved)

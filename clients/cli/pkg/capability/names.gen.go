@@ -79,6 +79,8 @@ const (
 	IngressObserveV1 = "ingress.observe.v1"
 	// IngressPinV1 is ingress.pin.v1: Pin bare http://localhost:<port>/ to one running local machine's current resource Generation under an exclusive port Lease.
 	IngressPinV1 = "ingress.pin.v1"
+	// IngressPollV1 is ingress.poll.v1: Recurring background poll that refreshes local ingress endpoints, bound ports, conflicts, and pins into the endpoints View.
+	IngressPollV1 = "ingress.poll.v1"
 	// IngressUnpinV1 is ingress.unpin.v1: Release a bare http://localhost:<port>/ pin.
 	IngressUnpinV1 = "ingress.unpin.v1"
 	// InventoryObserveV1 is inventory.observe.v1: Read one provider instance's machines into the machines View.
@@ -157,6 +159,8 @@ const (
 	MachineProvisionV1 = "machine.provision.v1"
 	// MachineProxyInstallV1 is machine.proxy.install.v1: Remove the old per-user Apple web proxy LaunchAgent; forged itself serves the web proxy.
 	MachineProxyInstallV1 = "machine.proxy.install.v1"
+	// MachineProxyPollV1 is machine.proxy.poll.v1: Recurring background poll that refreshes the loopback web proxy's bound ports and guest routes every 30 seconds.
+	MachineProxyPollV1 = "machine.proxy.poll.v1"
 	// MachineProxyStatusV1 is machine.proxy.status.v1: Read the host's machines and the routes they declare, bind the declared loopback ports, and report what the web proxy serves.
 	MachineProxyStatusV1 = "machine.proxy.status.v1"
 	// MachineProxyUninstallV1 is machine.proxy.uninstall.v1: Remove the old per-user Apple web proxy LaunchAgent.
@@ -409,6 +413,7 @@ var All = []string{
 	HostUpgradeV1,
 	IngressObserveV1,
 	IngressPinV1,
+	IngressPollV1,
 	IngressUnpinV1,
 	InventoryObserveV1,
 	InventoryPollV1,
@@ -448,6 +453,7 @@ var All = []string{
 	MachineIdleSweepV1,
 	MachineProvisionV1,
 	MachineProxyInstallV1,
+	MachineProxyPollV1,
 	MachineProxyStatusV1,
 	MachineProxyUninstallV1,
 	MachineReapV1,

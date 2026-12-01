@@ -25,6 +25,8 @@ pub(crate) struct Listed {
     pub(crate) provider_instance: String,
     /// Machine resource identity + generation (`<id>:<generation>`), invalidating stale pins on recreate.
     pub(crate) generation: Option<String>,
+    /// Optional realm label for `<machine>.<realm>.sw.localhost` host matching.
+    pub(crate) realm: Option<String>,
     pub(crate) running: bool,
     /// The provider's word for its state.
     pub(crate) state: String,
@@ -153,6 +155,7 @@ impl Machines for Instances {
                                 state: r.state.word().to_owned(),
                                 address: r.address.as_deref().and_then(address),
                                 generation: Some(format!("{}:{}", r.id, r.generation)),
+                                realm: None,
                                 provider_instance: id.as_str().to_owned(),
                                 name: r.name,
                                 instance: index,
