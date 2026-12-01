@@ -43,6 +43,21 @@ pub mod method {
     pub const REGISTRY_PUBLISH_PART: &str = "registry.publish.part";
     pub const REGISTRY_LOOKUP: &str = "registry.lookup";
 
+    pub const INGRESS_INSPECT: &str = "ingress.inspect";
+    pub const INGRESS_EXPOSE: &str = "ingress.expose";
+    pub const INGRESS_VERIFY: &str = "ingress.verify";
+    pub const INGRESS_REVOKE: &str = "ingress.revoke";
+    pub const INGRESS_LOOKUP: &str = "ingress.lookup";
+
+    /// The five request methods of `ingress_role`.
+    pub const INGRESS_METHODS: [&str; 5] = [
+        INGRESS_INSPECT,
+        INGRESS_EXPOSE,
+        INGRESS_VERIFY,
+        INGRESS_REVOKE,
+        INGRESS_LOOKUP,
+    ];
+
     /// The five request methods of `ticket_role`.
     pub const TICKET_METHODS: [&str; 5] = [
         TICKET_RESOLVE,

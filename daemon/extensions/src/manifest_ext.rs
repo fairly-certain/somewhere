@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 use serde_json::Value;
 use sw_bundle::code_role::CodeRole;
+use sw_bundle::ingress_role::IngressRole;
 use sw_bundle::registry_role::RegistryRole;
 use sw_bundle::ticket_role::TicketRole;
 use sw_kernel::describe::CliHint;
@@ -94,6 +95,7 @@ pub struct ManifestExtensions {
     pub ticket_role: Option<TicketRole>,
     pub code_role: Option<CodeRole>,
     pub registry_role: Option<RegistryRole>,
+    pub ingress_role: Option<IngressRole>,
     pub host_permissions: Option<HostPermissions>,
     pub config_schema: Option<Value>,
     pub cli_hints: BTreeMap<String, CliHint>,
@@ -215,6 +217,14 @@ pub(crate) fn parse(
             refuse(
                 "SW_MANIFEST_INCOMPLETE",
                 format!("{reference}: registry_role: {e}"),
+            )
+        })?);
+    }
+    if let Some(val) = raw.get("ingress_role").filter(|v| !v.is_null()) {
+        ext.ingress_role = Some(IngressRole::read(bundle_id, val).map_err(|e| {
+            refuse(
+                "SW_MANIFEST_INCOMPLETE",
+                format!("{reference}: ingress_role: {e}"),
             )
         })?);
     }
@@ -426,6 +436,7 @@ pub(crate) fn is_recognized_extension_path(path: &str) -> bool {
         "ticket_role",
         "code_role",
         "registry_role",
+        "ingress_role",
         "host_permissions",
         "config_schema",
     ];
@@ -473,6 +484,11 @@ impl crate::manifest::Manifest {
     /// The artifact registry role the manifest declares, when it declares one.
     pub fn registry_role(&self) -> Option<&RegistryRole> {
         self.extensions.registry_role.as_ref()
+    }
+
+    /// The ingress provider role the manifest declares, when it declares one.
+    pub fn ingress_role(&self) -> Option<&IngressRole> {
+        self.extensions.ingress_role.as_ref()
     }
 
     /// Declarative `FoldSpec` views declared by this bundle.

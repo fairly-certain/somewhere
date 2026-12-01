@@ -11,11 +11,12 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use sw_bundle::code_role::{CodeRole, DynCodeHost};
+use sw_bundle::ingress_role::{DynIngressProvider, IngressRole};
 use sw_bundle::registry_role::{DynArtifactRegistry, RegistryRole};
 use sw_bundle::ticket_role::{DynTicketSource, TicketRole};
 use sw_bundle::{
-    Forbidden, RemoteArtifactRegistry, RemoteCodeHost, RemoteTicketSource, RoleSession,
-    RoleSessionOptions,
+    Forbidden, RemoteArtifactRegistry, RemoteCodeHost, RemoteIngressProvider, RemoteTicketSource,
+    RoleSession, RoleSessionOptions,
 };
 use sw_compute::UnixHttp;
 use sw_digest::{Bundle as BundleKind, Digest};
@@ -28,6 +29,7 @@ struct BundleRoleTemplate {
     ticket: Option<TicketRole>,
     code: Option<CodeRole>,
     registry: Option<RegistryRole>,
+    ingress: Option<IngressRole>,
     trust: Trust,
     forbidden: Forbidden,
     context_isolated: bool,
@@ -41,6 +43,7 @@ struct RoleState {
     tickets: BTreeMap<(String, ContextId), Arc<dyn DynTicketSource>>,
     code: BTreeMap<(String, ContextId), Arc<dyn DynCodeHost>>,
     registries: BTreeMap<(String, ContextId), Arc<dyn DynArtifactRegistry>>,
+    ingress: BTreeMap<(String, ContextId), Arc<dyn DynIngressProvider>>,
 }
 
 impl std::fmt::Debug for RoleState {
@@ -51,6 +54,7 @@ impl std::fmt::Debug for RoleState {
             .field("tickets", &self.tickets.keys().collect::<Vec<_>>())
             .field("code", &self.code.keys().collect::<Vec<_>>())
             .field("registries", &self.registries.keys().collect::<Vec<_>>())
+            .field("ingress", &self.ingress.keys().collect::<Vec<_>>())
             .finish()
     }
 }
@@ -273,6 +277,44 @@ impl Roles {
         })
     }
 
+    /// Looks up a bundle-backed [`DynIngressProvider`] in the default Context by bundle ID or kind.
+    pub fn ingress_provider(&self, name: &str) -> Option<Arc<dyn DynIngressProvider>> {
+        self.ingress_provider_in(name, &ContextId::default())
+    }
+
+    /// Looks up a bundle-backed [`DynIngressProvider`] in `context` by bundle ID or role kind.
+    pub fn ingress_provider_in(
+        &self,
+        name: &str,
+        context: &ContextId,
+    ) -> Option<Arc<dyn DynIngressProvider>> {
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let bundle_id = find_bundle_for(&guard, name, |t| {
+            t.ingress.as_ref().map(|r| r.describe.kind.as_str())
+        })?;
+        let key = effective_key(&guard, &bundle_id, context)?;
+        ensure_context_entry(&mut guard, &bundle_id, &key.1)?;
+        guard.ingress.get(&key).cloned()
+    }
+
+    /// Returns a bundle-backed [`DynIngressProvider`] scoped to `context`, preferring one whose
+    /// session is actively serving in `context`.
+    pub fn any_ingress_provider_in(
+        &self,
+        context: &ContextId,
+    ) -> Option<Arc<dyn DynIngressProvider>> {
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let candidates: Vec<String> = guard
+            .templates
+            .iter()
+            .filter(|(_, t)| t.ingress.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        pick_in_context(&mut guard, &candidates, context, |s, k| {
+            s.ingress.get(k).cloned()
+        })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.state
             .read()
@@ -406,24 +448,38 @@ fn install_adapters(
             state.registries.remove(key);
         }
     }
+    match &tpl.ingress {
+        Some(role) => {
+            state.ingress.insert(
+                key.clone(),
+                Arc::new(RemoteIngressProvider::new(role.clone(), session.clone())),
+            );
+        }
+        None => {
+            state.ingress.remove(key);
+        }
+    }
 }
 
 fn register_entry(state: &mut RoleState, installed: &Installed, forbidden: &Forbidden) {
     let ticket = installed.manifest.ticket_role().cloned();
     let code = installed.manifest.code_role().cloned();
     let registry = installed.manifest.registry_role().cloned();
+    let ingress = installed.manifest.ingress_role().cloned();
     let id = installed.manifest.id().to_owned();
-    if ticket.is_none() && code.is_none() && registry.is_none() {
+    if ticket.is_none() && code.is_none() && registry.is_none() && ingress.is_none() {
         state.templates.remove(&id);
         state.tickets.retain(|(b, _), _| b != &id);
         state.code.retain(|(b, _), _| b != &id);
         state.registries.retain(|(b, _), _| b != &id);
+        state.ingress.retain(|(b, _), _| b != &id);
         return;
     }
     let tpl = BundleRoleTemplate {
         ticket,
         code,
         registry,
+        ingress,
         trust: installed.trust,
         forbidden: forbidden.clone(),
         context_isolated: installed.manifest.is_context_isolated(),

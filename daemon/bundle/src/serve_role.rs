@@ -19,6 +19,7 @@ use tokio::task::{AbortHandle, JoinSet};
 
 use crate::code_role::{CodeDescribe, CodeKind, CodeVerb, DynCodeHost};
 use crate::frame::{self, Conn, Ended, Incoming, Notice, RpcError};
+use crate::ingress_role::{DynIngressProvider, IngressDescribe, IngressKind};
 use crate::registry_role::{
     DynArtifactRegistry, PublishRequest, RegistryDescribe, RegistryKind, RegistryVerb,
 };
@@ -51,6 +52,7 @@ pub struct RoleRouter {
     ticket: Option<(TicketDescribe, Arc<dyn DynTicketSource>)>,
     code: Option<(CodeDescribe, Arc<dyn DynCodeHost>)>,
     registry: Option<(RegistryDescribe, Arc<dyn DynArtifactRegistry>)>,
+    ingress: Option<(IngressDescribe, Arc<dyn DynIngressProvider>)>,
 }
 
 impl RoleRouter {
@@ -61,6 +63,7 @@ impl RoleRouter {
             ticket: None,
             code: None,
             registry: None,
+            ingress: None,
         }
     }
 
@@ -79,6 +82,12 @@ impl RoleRouter {
     pub fn with_registry<R: RegistryKind + std::fmt::Debug>(mut self, kind: R) -> Self {
         let describe = kind.describe();
         self.registry = Some((describe, Arc::new(kind)));
+        self
+    }
+
+    pub fn with_ingress<I: IngressKind + std::fmt::Debug>(mut self, kind: I) -> Self {
+        let describe = kind.describe();
+        self.ingress = Some((describe, Arc::new(kind)));
         self
     }
 }
@@ -379,6 +388,10 @@ impl RoleServeState {
         if let Some((desc, _)) = &self.router.registry {
             out["registry_role"] = json!({"kind": desc.kind, "verbs": desc.verbs});
         }
+        if let Some((desc, _)) = &self.router.ingress {
+            out["ingress_role"] =
+                json!({"kind": desc.kind, "verbs": desc.verbs, "scopes": desc.scopes});
+        }
         Ok(out)
     }
 
@@ -503,10 +516,22 @@ impl RoleServeState {
                     result: reg.lookup(&req.digest).await?,
                 })
             }
-            other => Err(wire::protocol_error(format!(
-                "{other} is not a method the {} role bundle serves",
-                self.router.bundle
-            ))),
+            other => {
+                if let Some(res) = crate::serve_role_ingress::dispatch_ingress(
+                    &self.router.bundle,
+                    &self.router.ingress,
+                    other,
+                    request.params,
+                )
+                .await
+                {
+                    return res;
+                }
+                Err(wire::protocol_error(format!(
+                    "{other} is not a method the {} role bundle serves",
+                    self.router.bundle
+                )))
+            }
         }
     }
 

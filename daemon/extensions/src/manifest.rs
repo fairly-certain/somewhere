@@ -301,7 +301,8 @@ impl Manifest {
             || m.network_role.is_some()
             || self.extensions.ticket_role.is_some()
             || self.extensions.code_role.is_some()
-            || self.extensions.registry_role.is_some();
+            || self.extensions.registry_role.is_some()
+            || self.extensions.ingress_role.is_some();
         let has_surface = !m.provides.is_empty()
             || !m.claim_types.is_empty()
             || !m.named_walks.is_empty()

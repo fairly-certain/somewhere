@@ -30,12 +30,15 @@ pub mod code_role;
 pub mod faults;
 pub mod frame;
 pub mod host_wire;
+pub mod ingress_role;
+pub mod ingress_wire;
 pub mod limit;
 pub mod network_role;
 mod refuse;
 pub mod registry_role;
 pub mod remote;
 pub mod remote_code;
+pub mod remote_ingress;
 pub mod remote_registry;
 mod remote_stdin;
 pub mod remote_swap;
@@ -48,6 +51,7 @@ pub mod role_wire;
 pub mod serve;
 mod serve_clock;
 pub mod serve_role;
+pub mod serve_role_ingress;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod text;
@@ -57,6 +61,7 @@ pub mod wire;
 pub use refuse::Refuser;
 pub use remote::{Forbidden, Session};
 pub use remote_code::RemoteCodeHost;
+pub use remote_ingress::RemoteIngressProvider;
 pub use remote_registry::RemoteArtifactRegistry;
 pub use remote_swap::PreparedSwap;
 pub use remote_ticket::RemoteTicketSource;
@@ -67,3 +72,4 @@ pub use serve_role::{
     RoleDeps, RoleRouter, serve_code, serve_code_with, serve_registry, serve_registry_with,
     serve_roles, serve_roles_with, serve_ticket, serve_ticket_with,
 };
+pub use serve_role_ingress::{serve_ingress, serve_ingress_with};
