@@ -64,7 +64,7 @@ sw-family-claims = ["sw-claims", "sw-compose", "sw-compute", "sw-core", "sw-dige
 sw-family-compute = ["sw-compose", "sw-compute", "sw-core", "sw-digest", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
 # The ingress family: abstract ServiceEndpoint observation (endpoints View) and Generation-bound localhost port pins.
 # sw-core and sw-kernel are development edges only: integration tests open core's driver.
-sw-family-ingress = ["sw-compose", "sw-compute", "sw-core", "sw-kernel", "sw-kernel-types", "sw-verb"]
+sw-family-ingress = ["sw-compose", "sw-compute", "sw-core", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
 # sw-digest: the facts and diagnosis packets' fold Generations and a build's or test's input digest.
 # sw-store: a checkpoint export writes its files through sw_store::durable, so each sync and
 # rename is the store's own and the power-loss model hears of it (F156).
