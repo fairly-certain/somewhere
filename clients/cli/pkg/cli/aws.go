@@ -1,11 +1,17 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +22,7 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
 type awsStatus struct {
@@ -26,38 +33,486 @@ type awsStatus struct {
 	Expiration string `json:"expiration,omitempty" yaml:"expiration,omitempty"`
 }
 
-func runConfiguredAWSLogin(ctx context.Context, cfg config.Config, stdin io.Reader, stdout, stderr io.Writer) error {
-	if len(cfg.AWS.LoginCommand) == 0 {
-		return clierror.New("SW_AWS_LOGIN_NOT_CONFIGURED", "set aws.login_command to the authentication executable and arguments on the source host").
-			WithHint("Set aws.login_command in ~/.config/somewhere/config.toml, or sign in with your AWS CLI profile directly.")
+const awsCLIInstallDocsURL = "https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"
+
+type awsLoginEnv struct {
+	goos      string
+	goarch    string
+	homeDir   func() (string, error)
+	lookPath  func(string) (string, error)
+	stat      func(string) (os.FileInfo, error)
+	readFile  func(string) ([]byte, error)
+	getenv    func(string) string
+	run       func(context.Context, runner.Command) (runner.Result, error)
+	promptYes func(prompt string) (bool, error)
+	canPrompt func() bool
+}
+
+func defaultAWSLoginEnv(stdin io.Reader, stderr io.Writer) awsLoginEnv {
+	return awsLoginEnv{
+		goos:     runtime.GOOS,
+		goarch:   runtime.GOARCH,
+		homeDir:  os.UserHomeDir,
+		lookPath: exec.LookPath,
+		stat:     os.Stat,
+		readFile: os.ReadFile,
+		getenv:   os.Getenv,
+		run:      (runner.ExecRunner{}).Run,
+		canPrompt: func() bool {
+			return hasInteractiveTerminal(stdin)
+		},
+		promptYes: func(prompt string) (bool, error) {
+			return promptYesNo(stdin, stderr, prompt)
+		},
 	}
-	cmd := runner.Command{Name: cfg.AWS.LoginCommand[0], Args: cfg.AWS.LoginCommand[1:], Stdin: stdin, Stdout: stdout, Stderr: stderr, Interactive: true}
-	if sshTarget := strings.TrimSpace(cfg.AWS.SourceSSH); sshTarget != "" {
-		words := make([]string, 0, len(cfg.AWS.LoginCommand))
-		for _, word := range cfg.AWS.LoginCommand {
-			words = append(words, runner.ShellQuote(word))
+}
+
+func hasInteractiveTerminal(stdin io.Reader) bool {
+	if f, ok := stdin.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		return true
+	}
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return false
+	}
+	_ = tty.Close()
+	return true
+}
+
+func promptYesNo(stdin io.Reader, stderr io.Writer, prompt string) (bool, error) {
+	var reader io.Reader
+	if f, ok := stdin.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		reader = f
+	} else {
+		tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+		if err != nil {
+			return false, err
 		}
-		cmd = runner.Command{Name: "ssh", Args: []string{"-t", sshTarget, strings.Join(words, " ")}, Stdin: stdin, Stdout: stdout, Stderr: stderr, Interactive: true}
+		defer func() { _ = tty.Close() }()
+		reader = tty
 	}
-	if _, err := (runner.ExecRunner{}).Run(ctx, cmd); err != nil {
-		return clierror.New("SW_AWS_LOGIN_FAILED", "the configured AWS login command failed").WithCause(err)
+	_, _ = fmt.Fprint(stderr, prompt)
+	line, err := bufio.NewReader(reader).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, err
+	}
+	answer := strings.ToLower(strings.TrimSpace(line))
+	return answer == "y" || answer == "yes", nil
+}
+
+func defaultAWSCLICandidates(env awsLoginEnv) []string {
+	home, _ := env.homeDir()
+	switch env.goos {
+	case "darwin":
+		out := []string{
+			"/opt/homebrew/bin/aws",
+			"/usr/local/bin/aws",
+			"/usr/local/aws-cli/v2/current/bin/aws",
+		}
+		if home != "" {
+			out = append(out, filepath.Join(home, ".local", "bin", "aws"))
+		}
+		return append(out, "/usr/bin/aws")
+	case "linux":
+		out := []string{
+			"/usr/local/bin/aws",
+			"/usr/local/aws-cli/v2/current/bin/aws",
+		}
+		if home != "" {
+			out = append(out, filepath.Join(home, ".local", "bin", "aws"))
+		}
+		return append(out, "/usr/bin/aws", "/snap/bin/aws")
+	case "windows":
+		var out []string
+		if pf := env.getenv("ProgramFiles"); pf != "" {
+			out = append(out, filepath.Join(pf, "Amazon", "AWSCLIV2", "aws.exe"))
+		} else {
+			out = append(out, `C:\Program Files\Amazon\AWSCLIV2\aws.exe`)
+		}
+		if localApp := env.getenv("LOCALAPPDATA"); localApp != "" {
+			out = append(out, filepath.Join(localApp, "Programs", "Amazon", "AWSCLIV2", "aws.exe"))
+		}
+		return out
+	default:
+		out := []string{"/usr/local/bin/aws"}
+		if home != "" {
+			out = append(out, filepath.Join(home, ".local", "bin", "aws"))
+		}
+		return append(out, "/usr/bin/aws")
+	}
+}
+
+func findAWSCLI(env awsLoginEnv) (string, bool) {
+	if p, err := env.lookPath("aws"); err == nil && strings.TrimSpace(p) != "" {
+		return p, true
+	}
+	for _, candidate := range defaultAWSCLICandidates(env) {
+		info, err := env.stat(candidate)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		if env.goos != "windows" && info.Mode()&0o111 == 0 {
+			continue
+		}
+		return candidate, true
+	}
+	return "", false
+}
+
+func resolveAWSProfile(cfg config.Config, profileFlag string, env awsLoginEnv) string {
+	for _, candidate := range []string{
+		profileFlag,
+		cfg.AWS.Profile,
+		env.getenv("AWS_PROFILE"),
+		env.getenv("AWS_DEFAULT_PROFILE"),
+	} {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func awsConfigPath(env awsLoginEnv) string {
+	if explicit := strings.TrimSpace(env.getenv("AWS_CONFIG_FILE")); explicit != "" {
+		return explicit
+	}
+	home, err := env.homeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".aws", "config")
+}
+
+// awsProfileUsesSSO reports whether profile in ~/.aws/config declares sso_session or sso_start_url.
+func awsProfileUsesSSO(profile string, env awsLoginEnv) bool {
+	path := awsConfigPath(env)
+	if path == "" {
+		return false
+	}
+	raw, err := env.readFile(path)
+	if err != nil {
+		return false
+	}
+	wantSection := "default"
+	if profile != "" && profile != "default" {
+		wantSection = profile
+	}
+	inTarget := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			header := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+			if header == "default" {
+				inTarget = wantSection == "default"
+				continue
+			}
+			if rest, ok := strings.CutPrefix(header, "profile"); ok && len(rest) > 0 && (rest[0] == ' ' || rest[0] == '\t') {
+				inTarget = strings.TrimSpace(rest) == wantSection
+				continue
+			}
+			inTarget = false
+			continue
+		}
+		if !inTarget {
+			continue
+		}
+		key, val, ok := strings.Cut(trimmed, "=")
+		if !ok {
+			continue
+		}
+		k := strings.TrimSpace(key)
+		if (k == "sso_session" || k == "sso_start_url") && strings.TrimSpace(val) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func awsLoginArgs(profile string, usesSSO bool) []string {
+	args := []string{"login"}
+	if usesSSO {
+		args = []string{"sso", "login"}
+	}
+	if profile != "" {
+		args = append(args, "--profile", profile)
+	}
+	return args
+}
+
+type awsCLIInstallPlan struct {
+	label       string
+	commandHint string
+	cmd         func(stdin io.Reader, stdout, stderr io.Writer) (runner.Command, error)
+}
+
+func buildAWSCLIInstallPlan(env awsLoginEnv) *awsCLIInstallPlan {
+	switch env.goos {
+	case "darwin":
+		brewPath := ""
+		if p, err := env.lookPath("brew"); err == nil && p != "" {
+			brewPath = p
+		} else {
+			for _, c := range []string{"/opt/homebrew/bin/brew", "/usr/local/bin/brew"} {
+				if info, err := env.stat(c); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+					brewPath = c
+					break
+				}
+			}
+		}
+		if brewPath != "" {
+			return &awsCLIInstallPlan{
+				label:       "Homebrew (brew install awscli)",
+				commandHint: "brew install awscli",
+				cmd: func(stdin io.Reader, stdout, stderr io.Writer) (runner.Command, error) {
+					return runner.Command{
+						Name:        brewPath,
+						Args:        []string{"install", "awscli"},
+						Stdin:       stdin,
+						Stdout:      stdout,
+						Stderr:      stderr,
+						Interactive: true,
+					}, nil
+				},
+			}
+		}
+		const macCmd = `tmp="$(mktemp -d)" && trap 'rm -rf "$tmp"' EXIT && curl -fsSL https://awscli.amazonaws.com/AWSCLIV2.pkg -o "$tmp/AWSCLIV2.pkg" && sudo installer -pkg "$tmp/AWSCLIV2.pkg" -target /`
+		return &awsCLIInstallPlan{
+			label:       "the official AWS CLI v2 macOS package installer (AWSCLIV2.pkg)",
+			commandHint: "curl -fsSL https://awscli.amazonaws.com/AWSCLIV2.pkg -o /tmp/AWSCLIV2.pkg && sudo installer -pkg /tmp/AWSCLIV2.pkg -target /",
+			cmd: func(stdin io.Reader, stdout, stderr io.Writer) (runner.Command, error) {
+				if _, err := env.lookPath("curl"); err != nil {
+					return runner.Command{}, fmt.Errorf("curl is required to download AWSCLIV2.pkg: %w", err)
+				}
+				return runner.Command{
+					Name:        "/bin/sh",
+					Args:        []string{"-eu", "-c", macCmd},
+					Stdin:       stdin,
+					Stdout:      stdout,
+					Stderr:      stderr,
+					Interactive: true,
+				}, nil
+			},
+		}
+	case "linux":
+		var arch string
+		switch env.goarch {
+		case "amd64":
+			arch = "x86_64"
+		case "arm64":
+			arch = "aarch64"
+		default:
+			return nil
+		}
+		url := fmt.Sprintf("https://awscli.amazonaws.com/awscli-exe-linux-%s.zip", arch)
+		linuxScript := fmt.Sprintf(
+			`tmp="$(mktemp -d)" && trap 'rm -rf "$tmp"' EXIT && mkdir -p "$HOME/.local/bin" && curl -fsSL %s -o "$tmp/awscliv2.zip" && unzip -q "$tmp/awscliv2.zip" -d "$tmp" && "$tmp/aws/install" --install-dir "$HOME/.local/aws-cli" --bin-dir "$HOME/.local/bin" --update`,
+			runner.ShellQuote(url),
+		)
+		return &awsCLIInstallPlan{
+			label:       "the official AWS CLI v2 Linux installer into ~/.local/bin (no sudo required)",
+			commandHint: fmt.Sprintf(`curl -fsSL %s -o /tmp/awscliv2.zip && unzip -q /tmp/awscliv2.zip -d /tmp/awscli-install && /tmp/awscli-install/aws/install --install-dir "$HOME/.local/aws-cli" --bin-dir "$HOME/.local/bin" --update`, url),
+			cmd: func(stdin io.Reader, stdout, stderr io.Writer) (runner.Command, error) {
+				for _, tool := range []string{"curl", "unzip"} {
+					if _, err := env.lookPath(tool); err != nil {
+						return runner.Command{}, fmt.Errorf("%s is required to install AWS CLI v2: %w", tool, err)
+					}
+				}
+				return runner.Command{
+					Name:        "/bin/sh",
+					Args:        []string{"-eu", "-c", linuxScript},
+					Stdin:       stdin,
+					Stdout:      stdout,
+					Stderr:      stderr,
+					Interactive: true,
+				}, nil
+			},
+		}
+	default:
+		return nil
+	}
+}
+
+func ensureAWSCLI(ctx context.Context, nonInteractive bool, env awsLoginEnv, stdin io.Reader, stdout, stderr io.Writer) (string, error) {
+	if awsPath, ok := findAWSCLI(env); ok {
+		return awsPath, nil
+	}
+	plan := buildAWSCLIInstallPlan(env)
+	hint := fmt.Sprintf("Install the official AWS CLI v2 (%s), or set aws.login_command in ~/.config/somewhere/config.toml.", awsCLIInstallDocsURL)
+	if plan != nil {
+		hint = fmt.Sprintf("Install the official AWS CLI v2 with:\n  %s\nOr set aws.login_command in ~/.config/somewhere/config.toml.", plan.commandHint)
+	}
+	if plan == nil || nonInteractive || !env.canPrompt() {
+		return "", clierror.New("SW_AWS_CLI_NOT_INSTALLED", "the official AWS CLI (aws) was not found in PATH or default install locations").
+			WithHint(hint)
+	}
+
+	prompt := fmt.Sprintf("AWS CLI (aws) was not found in PATH or default install locations.\nInstall the official AWS CLI v2 now via %s? [y/N] ", plan.label)
+	confirmed, err := env.promptYes(prompt)
+	if err != nil {
+		return "", clierror.New("SW_AWS_CLI_NOT_INSTALLED", "could not prompt to install the official AWS CLI").
+			WithCause(err).WithHint(hint)
+	}
+	if !confirmed {
+		return "", clierror.New("SW_AWS_CLI_NOT_INSTALLED", "the official AWS CLI (aws) is required for default AWS login").
+			WithHint(hint)
+	}
+
+	installCmd, err := plan.cmd(stdin, stdout, stderr)
+	if err != nil {
+		return "", clierror.New("SW_AWS_CLI_INSTALL_FAILED", err.Error()).WithHint(hint)
+	}
+	_, _ = fmt.Fprintf(stderr, "sw: installing official AWS CLI v2 via %s...\n", plan.label)
+	if _, err := env.run(ctx, installCmd); err != nil {
+		return "", clierror.New("SW_AWS_CLI_INSTALL_FAILED", "installing the official AWS CLI v2 failed").
+			WithCause(err).WithHint(hint)
+	}
+	if awsPath, ok := findAWSCLI(env); ok {
+		return awsPath, nil
+	}
+	return "", clierror.New("SW_AWS_CLI_NOT_INSTALLED", "AWS CLI v2 finished installing but aws was still not found in PATH or default install locations").
+		WithHint(hint)
+}
+
+// awsCLISupportsLogin checks `aws --version` output (e.g. "aws-cli/2.32.19 ...") to see if
+// the binary predates `aws login` (added in AWS CLI v2.32.0). Returns (supported, versionString).
+func awsCLISupportsLogin(ctx context.Context, awsPath string, env awsLoginEnv) (bool, string) {
+	res, err := env.run(ctx, runner.Command{Name: awsPath, Args: []string{"--version"}})
+	if err != nil {
+		return true, ""
+	}
+	text := strings.TrimSpace(string(res.Stdout) + " " + string(res.Stderr))
+	fields := strings.Fields(text)
+	if len(fields) == 0 {
+		return true, ""
+	}
+	ver, ok := strings.CutPrefix(fields[0], "aws-cli/")
+	if !ok {
+		return true, ""
+	}
+	parts := strings.Split(ver, ".")
+	if len(parts) < 2 {
+		return true, ver
+	}
+	major, err1 := strconv.Atoi(parts[0])
+	minor, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil {
+		return true, ver
+	}
+	return major > 2 || (major == 2 && minor >= 32), ver
+}
+
+func runRemoteDefaultAWSLogin(ctx context.Context, sshTarget, profile string, env awsLoginEnv, stdin io.Reader, stdout, stderr io.Writer) error {
+	profileFlag := ""
+	if profile != "" {
+		profileFlag = " --profile " + runner.ShellQuote(profile)
+	}
+	remoteScript := fmt.Sprintf(
+		`aws_bin=$(command -v aws 2>/dev/null || true); `+
+			`if [ -z "$aws_bin" ]; then for p in /usr/local/bin/aws /usr/local/aws-cli/v2/current/bin/aws /opt/homebrew/bin/aws "$HOME/.local/bin/aws" /usr/bin/aws; do [ -x "$p" ] && aws_bin="$p" && break; done; fi; `+
+			`if [ -z "$aws_bin" ]; then echo "sw: aws CLI not found on remote host" >&2; exit 127; fi; `+
+			`exec "$aws_bin" login%s`,
+		profileFlag,
+	)
+	res, err := env.run(ctx, runner.Command{
+		Name:        "ssh",
+		Args:        []string{"-t", sshTarget, remoteScript},
+		Stdin:       stdin,
+		Stdout:      stdout,
+		Stderr:      stderr,
+		Interactive: true,
+	})
+	if err != nil {
+		if res.ExitCode == 127 {
+			return clierror.New("SW_AWS_CLI_NOT_INSTALLED", fmt.Sprintf("the official AWS CLI (aws) was not found on %s", sshTarget)).
+				WithHint(fmt.Sprintf("Install the official AWS CLI v2 on %s (%s), or set aws.login_command in ~/.config/somewhere/config.toml.", sshTarget, awsCLIInstallDocsURL))
+		}
+		return clierror.New("SW_AWS_LOGIN_FAILED", fmt.Sprintf("the AWS CLI login command failed on %s", sshTarget)).WithCause(err)
+	}
+	return nil
+}
+
+func runConfiguredAWSLogin(ctx context.Context, cfg config.Config, profileFlag string, nonInteractive bool, stdin io.Reader, stdout, stderr io.Writer) error {
+	return runAWSLoginWithEnv(ctx, cfg, profileFlag, nonInteractive, defaultAWSLoginEnv(stdin, stderr), stdin, stdout, stderr)
+}
+
+func runAWSLoginWithEnv(ctx context.Context, cfg config.Config, profileFlag string, nonInteractive bool, env awsLoginEnv, stdin io.Reader, stdout, stderr io.Writer) error {
+	sshTarget := strings.TrimSpace(cfg.AWS.SourceSSH)
+	if len(cfg.AWS.LoginCommand) > 0 {
+		if sshTarget != "" {
+			words := make([]string, 0, len(cfg.AWS.LoginCommand))
+			for _, word := range cfg.AWS.LoginCommand {
+				words = append(words, runner.ShellQuote(word))
+			}
+			cmd := runner.Command{Name: "ssh", Args: []string{"-t", sshTarget, strings.Join(words, " ")}, Stdin: stdin, Stdout: stdout, Stderr: stderr, Interactive: true}
+			if _, err := env.run(ctx, cmd); err != nil {
+				return clierror.New("SW_AWS_LOGIN_FAILED", "the configured AWS login command failed").WithCause(err)
+			}
+			return nil
+		}
+		exe := cfg.AWS.LoginCommand[0]
+		if exe == "aws" {
+			resolved, err := ensureAWSCLI(ctx, nonInteractive, env, stdin, stdout, stderr)
+			if err != nil {
+				return err
+			}
+			exe = resolved
+		}
+		cmd := runner.Command{Name: exe, Args: cfg.AWS.LoginCommand[1:], Stdin: stdin, Stdout: stdout, Stderr: stderr, Interactive: true}
+		if _, err := env.run(ctx, cmd); err != nil {
+			return clierror.New("SW_AWS_LOGIN_FAILED", "the configured AWS login command failed").WithCause(err)
+		}
+		return nil
+	}
+
+	profile := resolveAWSProfile(cfg, profileFlag, env)
+	if sshTarget != "" {
+		return runRemoteDefaultAWSLogin(ctx, sshTarget, profile, env, stdin, stdout, stderr)
+	}
+
+	awsPath, err := ensureAWSCLI(ctx, nonInteractive, env, stdin, stdout, stderr)
+	if err != nil {
+		return err
+	}
+	usesSSO := awsProfileUsesSSO(profile, env)
+	args := awsLoginArgs(profile, usesSSO)
+	_, _ = fmt.Fprintf(stderr, "sw: running %s %s\n", awsPath, strings.Join(args, " "))
+	cmd := runner.Command{Name: awsPath, Args: args, Stdin: stdin, Stdout: stdout, Stderr: stderr, Interactive: true}
+	if _, err := env.run(ctx, cmd); err != nil {
+		if !usesSSO {
+			if supported, ver := awsCLISupportsLogin(ctx, awsPath, env); !supported {
+				return clierror.New("SW_AWS_LOGIN_FAILED", fmt.Sprintf("AWS CLI %s does not support 'aws login' (introduced in 2.32.0)", ver)).
+					WithCause(err).
+					WithHint("Upgrade to AWS CLI v2.32+, configure IAM Identity Center ('aws configure sso'), or set aws.login_command in ~/.config/somewhere/config.toml.")
+			}
+		}
+		return clierror.New("SW_AWS_LOGIN_FAILED", "the AWS CLI login command failed").
+			WithCause(err).
+			WithHint("Check your AWS profile configuration, or set a custom aws.login_command in ~/.config/somewhere/config.toml.")
 	}
 	return nil
 }
 
 func newAWSCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	command := &cobra.Command{Use: "aws", Short: "Authenticate and synchronize one temporary AWS profile", Args: cobra.NoArgs}
-	command.AddCommand(&cobra.Command{Use: "login", Short: "Run the configured authentication command on the local or SSH source, then answer swd's AWS login request",
-		Long: `Runs the configured login helper in this terminal, where it asks for your MFA code; Somewhere never sees the code. Once
-the session is valid, an aws.login.v1 Operation of yours that waits for the login is answered, and this command
-follows it until swd's own check of the session settles it.`,
+	var profile string
+	login := &cobra.Command{Use: "login", Short: "Log in with aws.login_command or the official AWS CLI, then answer swd's AWS login request",
+		Long: `Runs aws.login_command when configured in ~/.config/somewhere/config.toml. Otherwise discovers the official AWS CLI
+(aws) in PATH or default install locations, offers to install AWS CLI v2 if missing, and runs 'aws sso login' (for
+SSO profiles) or 'aws login' interactively in this terminal so Somewhere never sees your credentials or MFA code.
+Once the session is valid, an aws.login.v1 Operation waiting for login is answered and followed until swd verifies it.`,
 		Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := runConfiguredAWSLogin(cmd.Context(), options.config, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()); err != nil {
+			if err := runConfiguredAWSLogin(cmd.Context(), options.config, profile, options.nonInteractive, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()); err != nil {
 				return err
 			}
 			answerAWSLogin(cmd, newDaemonClient(daemon.socket))
 			return nil
-		}})
+		}}
+	login.Flags().StringVar(&profile, "profile", "", "AWS profile to authenticate (defaults to aws.profile or AWS_PROFILE)")
+	command.AddCommand(login)
 	var refresh bool
 	session := &cobra.Command{Use: "session", Aliases: []string{"status"}, Short: "Show the configured session as swd last verified it with AWS STS", Args: cobra.NoArgs,
 		Long:        "Reads the aws View from swd, which verifies the session with AWS STS every five minutes and as soon as a login or a sync settles. --refresh asks swd to verify it now and waits for that read. The exit status says whether the session is valid.",

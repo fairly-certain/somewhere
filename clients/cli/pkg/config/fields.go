@@ -212,7 +212,7 @@ var fieldTable = []Field{
 	{Key: "aws.credentials_file", Env: "SOMEWHERE_AWS_CREDENTIALS_FILE", Scope: ScopeHost, Applies: AppliesNextRun,
 		Description: "Credentials file on the source host; ~ expands on that host. Only the selected temporary profile is read.", ptr: func(c *Config) any { return &c.AWS.CredentialsFile }},
 	{Key: "aws.login_command", Scope: ScopeHost, Applies: AppliesNextRun,
-		Description: "Authentication executable and arguments on the source host; interactive MFA stays in that command.", ptr: func(c *Config) any { return &c.AWS.LoginCommand }},
+		Description: "Optional custom authentication executable and arguments on the source host; empty discovers the official AWS CLI (aws) and offers to install it if missing.", ptr: func(c *Config) any { return &c.AWS.LoginCommand }},
 	{Key: "aws.sync_on_provision", Env: "SOMEWHERE_AWS_SYNC_ON_PROVISION", Scope: ScopeHost, Applies: AppliesNextRun,
 		Description: "Synchronize the configured AWS profile during ticket provisioning; never during seed/base provisioning.", ptr: func(c *Config) any { return &c.AWS.SyncOnProvision }},
 	{Key: "vpn.mode", Env: "SOMEWHERE_VPN_MODE", Scope: ScopeHost, Applies: AppliesNextRunAndDaemon,

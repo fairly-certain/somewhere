@@ -111,7 +111,7 @@ func newAccountsCommand(options *globalOptions, daemon daemonPaths) *cobra.Comma
 		}
 		switch spec.id {
 		case "aws":
-			if err := runConfiguredAWSLogin(cmd.Context(), options.config, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()); err != nil {
+			if err := runConfiguredAWSLogin(cmd.Context(), options.config, "", options.nonInteractive, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()); err != nil {
 				return err
 			}
 			answerAWSLogin(cmd, newDaemonClient(daemon.socket))

@@ -77,7 +77,7 @@ credential values remain in private AWS files.
 | `aws.region` | string | `eu-west-1` | `SOMEWHERE_AWS_REGION` | both | next invocation | AWS region used for the read-only STS credential check. |
 | `aws.source_ssh` | string | `` | `SOMEWHERE_AWS_SOURCE_SSH` | host | next invocation | Authorized SSH source for AWS login and profile reads; empty uses the local host. |
 | `aws.credentials_file` | string | `~/.aws/credentials` | `SOMEWHERE_AWS_CREDENTIALS_FILE` | host | next invocation | Credentials file on the source host; ~ expands on that host. Only the selected temporary profile is read. |
-| `aws.login_command` | list | `[]` | none | host | next invocation | Authentication executable and arguments on the source host; interactive MFA stays in that command. |
+| `aws.login_command` | list | `[]` | none | host | next invocation | Optional custom authentication executable and arguments on the source host; empty discovers the official AWS CLI (aws) and offers to install it if missing. |
 | `aws.sync_on_provision` | boolean | `true` | `SOMEWHERE_AWS_SYNC_ON_PROVISION` | host | next invocation | Synchronize the configured AWS profile during ticket provisioning; never during seed/base provisioning. |
 | `vpn.mode` | string | `` | `SOMEWHERE_VPN_MODE` | host | next invocation, and swd when it next starts | How Somewhere uses a work VPN: none (direct networking), external (host-managed corporate VPN checked via probe_targets) or managed (Somewhere-managed gateway). |
 | `vpn.placement` | string | `remote` | `SOMEWHERE_VPN_PLACEMENT` | host | next invocation | Where the work VPN gateway runs: remote (a cloud machine), local (a machine on this computer) or native (a process on this computer). |
