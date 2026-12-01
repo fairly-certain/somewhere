@@ -38,6 +38,8 @@ const (
 	capabilityIngressObserve  = capability.IngressObserveV1
 	capabilityIngressPin      = capability.IngressPinV1
 	capabilityIngressUnpin    = capability.IngressUnpinV1
+	capabilityIngressShare    = capability.IngressShareV1
+	capabilityIngressRevoke   = capability.IngressRevokeV1
 )
 
 // Views the CLI reads.
@@ -58,6 +60,7 @@ const (
 	viewAccess         = "access"
 	viewPool           = "pool"
 	viewEndpoints      = "endpoints"
+	viewShares         = "shares"
 )
 
 // The diagnosis profiles and the work VPN's readiness subject, as the daemon names them.

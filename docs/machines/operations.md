@@ -122,12 +122,26 @@ sw ingress list                       # read swd's abstract endpoints View (loca
 sw ingress url <machine> [service]    # resolve a named service (or --mux) from the endpoints View
 sw ingress pin <machine> --port 3000  # bind bare http://localhost:3000/ to this machine's Generation
 sw ingress unpin --port 3000          # release bare http://localhost:3000/
+sw ingress share <machine> [service]  # expose over Tailscale Serve HTTPS with TTL + dev-path guard
+sw ingress shares                     # list active shares from swd's shares View
+sw ingress revoke <share-id>          # revoke an active share and tear down its route immediately
 ```
 
 Bare `localhost:<port>` pins are reserved for OAuth redirect URIs or legacy tools that refuse
 subdomains. Pins hold an exclusive `ingress:port:<port>` Lease bound to the machine's current
 resource Generation; recreating the machine invalidates the pin rather than silently routing bare
 `localhost` traffic to a replacement machine.
+
+**Mobile and tailnet HTTPS sharing.** Use `sw ingress share <machine> [service] [--ttl 1h] [--provider tailscale-serve]`
+to preview a running local machine from a phone, tablet, or colleague over trusted Tailscale HTTPS
+without installing a custom CA. Each share runs behind a dedicated `swd` loopback forwarder that
+enforces the share's TTL (1 minute to 24 hours, default 1 hour), fences every request against the
+machine's current resource Generation (stopping or recreating the machine returns `410 Gone`),
+strips broad `Set-Cookie` domains, and blocks dev-introspection paths (`/.env`, `/.git`, `/@vite`,
+`/actuator`, `/debug/pprof`, etc.) unless `--allow-dev-paths` is passed. Shares persist across
+`swd` restarts in `<state>/ingress-shares.json` and are reaped automatically by `swd`'s background
+sweep when expired or stale; custom Bundle Protocol 2 `ingress_role` providers can be selected via
+`--provider <name>`.
 
 **Port conflicts.** When another process on the host holds a declared port, `swd` serves the
 other ports and tries again every 30 seconds. The `web-proxy` step of `sw readiness daemon`
