@@ -113,9 +113,25 @@ running machine's file every 10 minutes, and at once when its address changes;
 `sw machine proxy status` reads every running machine's file again at once and prints the
 ports served, each machine's routes and any problem.
 
+**Ingress status and bare `localhost` pins.** Inspect local endpoints, bound ports, mux port (`7480`),
+conflicts, and active pins through `swd`'s ingress family:
+
+```sh
+sw ingress status --reread            # live proxy status, conflicts, pins, and viewer-projected URLs
+sw ingress list                       # read swd's abstract endpoints View (URLs projected per viewer)
+sw ingress pin <machine> --port 3000  # bind bare http://localhost:3000/ to this machine's Generation
+sw ingress unpin --port 3000          # release bare http://localhost:3000/
+```
+
+Bare `localhost:<port>` pins are reserved for OAuth redirect URIs or legacy tools that refuse
+subdomains. Pins hold an exclusive `ingress:port:<port>` Lease bound to the machine's current
+resource Generation; recreating the machine invalidates the pin rather than silently routing bare
+`localhost` traffic to a replacement machine.
+
 **Port conflicts.** When another process on the host holds a declared port, `swd` serves the
 other ports and tries again every 30 seconds. The `web-proxy` step of `sw readiness daemon`
-fails and names the port; stop the process that holds it.
+fails and names the port; stop the process that holds it, or reach the service via the conflict-free
+mux port (`http://<service>--<machine>.sw.localhost:7480/`).
 
 **A machine provisioned before these links** has no routes file, so its `.localhost` links do not
 answer. On the host, `sw machine proxy write-routes <machine>` writes the routes block into the
@@ -128,10 +144,12 @@ can refuse the new host name. Replace the machine for those: existing machines a
 `http://<machine>.sw.test:<port>/` still reaches the guest directly from this host, but it is not
 a secure context.
 
-**Another computer.** The `.localhost` links work only in a browser on the machine's own host.
-`sw fleet` shows no `.localhost` link for a machine another host owns; the Mac app's machine
-detail still shows one, and it does not work there. Access from another computer is not
-available yet.
+**Another computer.** `swd` publishes abstract `ServiceEndpoint` facts (authority, provider
+instance, machine, Generation, service, port, protocol, exposure — never hardcoded `.localhost`
+URLs) into the `endpoints` View so each viewer projects the URL that works from its own location.
+Local `.sw.localhost` links are projected only on the machine's owning host; `sw fleet` and
+`sw ingress list` blank local-only `.localhost` links for machines owned by another authority.
+Cross-host peer tunnelling is planned for Unified Ingress Phase 2.
 
 ## Secrets
 

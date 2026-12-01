@@ -269,6 +269,7 @@ func NewRootCommand(deps Dependencies) *cobra.Command {
 		newAccountsCommand(options, daemon),
 		newPipelinesCommand(options, daemon),
 		newAccessCommand(options, daemon),
+		newIngressCommand(options, daemon),
 		newPoolCommand(options, daemon),
 		newComputeCommand(options, daemon),
 		newAuthCommand(options, daemon),

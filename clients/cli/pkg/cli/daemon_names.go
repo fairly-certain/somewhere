@@ -35,6 +35,9 @@ const (
 	capabilityPoolReturn      = capability.PoolReturnV1
 	capabilityClaimsAssert    = capability.ClaimsAssertV1
 	capabilityClaimsRetract   = capability.ClaimsRetractV1
+	capabilityIngressObserve  = capability.IngressObserveV1
+	capabilityIngressPin      = capability.IngressPinV1
+	capabilityIngressUnpin    = capability.IngressUnpinV1
 )
 
 // Views the CLI reads.
@@ -54,6 +57,7 @@ const (
 	viewPeers          = "peers"
 	viewAccess         = "access"
 	viewPool           = "pool"
+	viewEndpoints      = "endpoints"
 )
 
 // The diagnosis profiles and the work VPN's readiness subject, as the daemon names them.

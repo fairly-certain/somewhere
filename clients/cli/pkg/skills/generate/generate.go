@@ -123,8 +123,8 @@ var Groups = []Group{
 	},
 	{
 		Name: "sw-machines", Title: "Somewhere machines",
-		Purpose:  "Create, provision, refresh, start, stop and delete Somewhere machines, manage guest services, read facts, diagnose network issues, build and test under Leases, and refresh host Git mirrors. Use to start a ticket (INT-xxxx), wake/sleep/refresh a machine, or debug unreachable services or failed builds.",
-		Prefixes: []string{"machine.", "guest.", "inventory.", "facts.", "diagnosis.", "build.", "test.", "gitlab.mirror."},
+		Purpose:  "Create, provision, refresh, start, stop and delete Somewhere machines, manage guest services and local ingress endpoints or localhost pins, read facts, diagnose network issues, build and test under Leases, and refresh host Git mirrors. Use to start a ticket (INT-xxxx), wake/sleep/refresh a machine, manage local web routes, or debug unreachable services or failed builds.",
+		Prefixes: []string{"machine.", "guest.", "ingress.", "inventory.", "facts.", "diagnosis.", "build.", "test.", "gitlab.mirror."},
 		Docs: []Doc{
 			{"Linux base refresh", "docs/machines/base-refresh.md"},
 		},

@@ -1,0 +1,542 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
+	"github.com/spf13/cobra"
+)
+
+// ingressServiceEndpoint is one abstract ServiceEndpoint row from swd's endpoints View
+// and ingress.observe.v1 output. Owning daemons never embed hardcoded `.localhost` URLs
+// or preview tokens; each viewer projects the right URL for its own location (F201).
+type ingressServiceEndpoint struct {
+	Key               string `json:"key" yaml:"key"`
+	Authority         string `json:"authority" yaml:"authority"`
+	ProviderInstance  string `json:"provider_instance" yaml:"provider_instance"`
+	Machine           string `json:"machine" yaml:"machine"`
+	MachineGeneration string `json:"machine_generation,omitempty" yaml:"machine_generation,omitempty"`
+	Realm             string `json:"realm,omitempty" yaml:"realm,omitempty"`
+	Service           string `json:"service" yaml:"service"`
+	Port              int    `json:"port" yaml:"port"`
+	Protocol          string `json:"protocol" yaml:"protocol"`
+	HostRewrite       string `json:"host_rewrite,omitempty" yaml:"host_rewrite,omitempty"`
+	State             string `json:"state" yaml:"state"`
+	PinnedLocalhost   bool   `json:"pinned_localhost,omitempty" yaml:"pinned_localhost,omitempty"`
+	Exposure          string `json:"exposure,omitempty" yaml:"exposure,omitempty"`
+}
+
+type ingressPortPin struct {
+	Port              int    `json:"port" yaml:"port"`
+	Machine           string `json:"machine" yaml:"machine"`
+	MachineGeneration string `json:"machine_generation,omitempty" yaml:"machine_generation,omitempty"`
+	PinnedAt          string `json:"pinned_at" yaml:"pinned_at"`
+	Stale             bool   `json:"stale,omitempty" yaml:"stale,omitempty"`
+}
+
+type ingressPortConflict struct {
+	Port  int    `json:"port" yaml:"port"`
+	Error string `json:"error" yaml:"error"`
+}
+
+type ingressObserved struct {
+	Source      string                   `json:"source" yaml:"source"`
+	Serving     bool                     `json:"serving" yaml:"serving"`
+	MuxPort     *int                     `json:"mux_port,omitempty" yaml:"mux_port,omitempty"`
+	MuxConflict string                   `json:"mux_conflict,omitempty" yaml:"mux_conflict,omitempty"`
+	Ports       []int                    `json:"ports" yaml:"ports"`
+	Pins        []ingressPortPin         `json:"pins" yaml:"pins"`
+	Conflicts   []ingressPortConflict    `json:"conflicts" yaml:"conflicts"`
+	Unlisted    []string                 `json:"unlisted,omitempty" yaml:"unlisted,omitempty"`
+	Rows        []ingressServiceEndpoint `json:"rows" yaml:"rows"`
+}
+
+type ingressPinResult struct {
+	Pin             ingressPortPin `json:"pin" yaml:"pin"`
+	ReplacedMachine string         `json:"replaced_machine,omitempty" yaml:"replaced_machine,omitempty"`
+}
+
+type ingressUnpinResult struct {
+	Port            int    `json:"port" yaml:"port"`
+	Removed         bool   `json:"removed" yaml:"removed"`
+	PreviousMachine string `json:"previous_machine,omitempty" yaml:"previous_machine,omitempty"`
+}
+
+// projectEndpointURL computes the canonical browser URL for an abstract ServiceEndpoint
+// from the viewer's own location. Local-only endpoints owned by another authority return ""
+// so viewers never receive a broken `.localhost` link that points at the wrong host (F201).
+func projectEndpointURL(ep ingressServiceEndpoint, local bool) string {
+	if !local || strings.TrimSpace(ep.Machine) == "" || ep.Port < 1 || ep.Port > 65535 {
+		return ""
+	}
+	scheme := "http"
+	if strings.EqualFold(strings.TrimSpace(ep.Protocol), "https") {
+		scheme = "https"
+	}
+	return fmt.Sprintf("%s://%s:%d/", scheme, swLocalhostDomain(ep.Machine, ep.Realm), ep.Port)
+}
+
+// projectMuxEndpointURL computes the conflict-free mux URL for a local ServiceEndpoint.
+func projectMuxEndpointURL(ep ingressServiceEndpoint, muxPort int, local bool) string {
+	if !local || muxPort < 1 || muxPort > 65535 || strings.TrimSpace(ep.Machine) == "" || strings.TrimSpace(ep.Service) == "" {
+		return ""
+	}
+	return fmt.Sprintf("http://%s--%s:%d/", ep.Service, swLocalhostDomain(ep.Machine, ep.Realm), muxPort)
+}
+
+// projectPinnedURL returns `http://localhost:<port>/` when the endpoint is local and
+// currently holds the bare-localhost pin for its machine Generation.
+func projectPinnedURL(ep ingressServiceEndpoint, local bool) string {
+	if !local || !ep.PinnedLocalhost || ep.Port < 1 || ep.Port > 65535 {
+		return ""
+	}
+	return fmt.Sprintf("http://localhost:%d/", ep.Port)
+}
+
+func swLocalhostDomain(machine, realm string) string {
+	machine = strings.TrimSpace(machine)
+	realm = strings.TrimSpace(realm)
+	if realm != "" {
+		return machine + "." + realm + ".sw.localhost"
+	}
+	return machine + ".sw.localhost"
+}
+
+func endpointIsLocal(ep ingressServiceEndpoint, localAuthority string) bool {
+	if strings.TrimSpace(ep.Authority) == "" || strings.TrimSpace(localAuthority) == "" {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(ep.Authority), strings.TrimSpace(localAuthority))
+}
+
+func newIngressCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "ingress",
+		Short: "Inspect local web service endpoints and manage bare localhost:<port> pins",
+		Long: "Inspect abstract service endpoints published by swd's ingress family and pin or unpin\n" +
+			"bare http://localhost:<port>/ routes for OAuth callbacks or legacy localhost-only credentials.\n" +
+			"URLs are projected locally by the CLI from the endpoints View (http://<machine>.sw.localhost:<port>/).",
+		Args: cobra.NoArgs,
+		Annotations: map[string]string{
+			skipConfigAnnotation:     "true",
+			optionalConfigAnnotation: "true",
+		},
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runIngressStatus(cmd, options, daemon, false, "", false)
+		},
+	}
+
+	cmd.AddCommand(
+		newIngressStatusCommand(options, daemon),
+		newIngressListCommand(options, daemon),
+		newIngressPinCommand(options, daemon),
+		newIngressUnpinCommand(options, daemon),
+	)
+	return cmd
+}
+
+func newIngressStatusCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	var (
+		reread bool
+		key    string
+		noWait bool
+	)
+	cmd := &cobra.Command{
+		Use:   "status",
+		Short: "Observe local ingress proxy status, bound ports, conflicts, pins, and endpoints",
+		Args:  cobra.NoArgs,
+		Annotations: map[string]string{
+			skipConfigAnnotation:     "true",
+			optionalConfigAnnotation: "true",
+			streamsAnnotation:        "true",
+		},
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runIngressStatus(cmd, options, daemon, reread, key, noWait)
+		},
+	}
+	cmd.Flags().BoolVar(&reread, "reread", false, "Read every running machine's routes file again immediately instead of waiting for TTL")
+	cmd.Flags().StringVar(&key, "key", "", "Explicit Intent key")
+	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Return once swd accepts the Intent")
+	return cmd
+}
+
+func newIngressListCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	var refresh bool
+	cmd := &cobra.Command{
+		Use:     "list",
+		Aliases: []string{"ls", "endpoints"},
+		Short:   "List abstract service endpoints from swd's endpoints View with viewer-projected URLs",
+		Args:    cobra.NoArgs,
+		Annotations: map[string]string{
+			skipConfigAnnotation:     "true",
+			optionalConfigAnnotation: "true",
+			streamsAnnotation:        "true",
+		},
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			view, err := observe(cmd, daemon, viewEndpoints, refresh)
+			if err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+			rows, err := values[ingressServiceEndpoint](view)
+			if err != nil {
+				return err
+			}
+			localAuthority := localHostName(options.config)
+			return printObserved(cmd, options.format, view, func(w io.Writer) error {
+				return renderIngressEndpointsTable(w, rows, 0, localAuthority)
+			})
+		},
+	}
+	cmd.Flags().BoolVar(&refresh, "refresh", false, "Trigger swd's recurring ingress observer before reading the endpoints View")
+	return cmd
+}
+
+func newIngressPinCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	var (
+		port   int
+		force  bool
+		key    string
+		noWait bool
+	)
+	cmd := &cobra.Command{
+		Use:   "pin <machine>",
+		Short: "Pin bare http://localhost:<port>/ to one running local machine's current Generation",
+		Long: "Submits ingress.pin.v1 to swd under an exclusive ingress:port:<port> Lease.\n" +
+			"The pin is bound to the machine's current resource Generation so recreating the machine\n" +
+			"invalidates the pin rather than silently routing bare localhost traffic to a replacement.",
+		Args: cobra.ExactArgs(1),
+		Annotations: map[string]string{
+			skipConfigAnnotation:     "true",
+			optionalConfigAnnotation: "true",
+			streamsAnnotation:        "true",
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if port < 1024 || port > 65535 {
+				return printRefusal(cmd, options.format, clierror.New("SW_INGRESS_PORT_INVALID", fmt.Sprintf("port %d must be between 1024 and 65535", port)))
+			}
+			settled, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressPin, key, noWait, map[string]any{
+				"machine": strings.TrimSpace(args[0]),
+				"port":    port,
+				"force":   force,
+			})
+			if err != nil || done {
+				return err
+			}
+			var res ingressPinResult
+			if err := decodeIngressResult(settled, &res); err != nil {
+				return err
+			}
+			if structured(options.format) {
+				return output.Encode(cmd.OutOrStdout(), options.format, res)
+			}
+			return renderIngressPin(cmd.OutOrStdout(), res)
+		},
+	}
+	cmd.Flags().IntVar(&port, "port", 0, "Declared guest web port (1024..=65535) to pin on bare localhost")
+	_ = cmd.MarkFlagRequired("port")
+	cmd.Flags().BoolVar(&force, "force", false, "Replace an existing bare localhost:<port> pin held by another machine")
+	cmd.Flags().StringVar(&key, "key", "", "Explicit Intent key")
+	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Return once swd accepts the Intent")
+	return cmd
+}
+
+func newIngressUnpinCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	var (
+		port   int
+		key    string
+		noWait bool
+	)
+	cmd := &cobra.Command{
+		Use:   "unpin [port]",
+		Short: "Release a bare http://localhost:<port>/ pin",
+		Args:  cobra.MaximumNArgs(1),
+		Annotations: map[string]string{
+			skipConfigAnnotation:     "true",
+			optionalConfigAnnotation: "true",
+			streamsAnnotation:        "true",
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			resolvedPort := port
+			if len(args) == 1 {
+				parsed, err := strconv.Atoi(strings.TrimSpace(args[0]))
+				if err != nil {
+					return printRefusal(cmd, options.format, clierror.New("SW_INGRESS_PORT_INVALID", fmt.Sprintf("invalid port %q: must be an integer between 1024 and 65535", args[0])))
+				}
+				if resolvedPort != 0 && resolvedPort != parsed {
+					return printRefusal(cmd, options.format, clierror.New("SW_INGRESS_PORT_INVALID", fmt.Sprintf("conflicting ports %d and --port %d", parsed, resolvedPort)))
+				}
+				resolvedPort = parsed
+			}
+			if resolvedPort < 1024 || resolvedPort > 65535 {
+				return printRefusal(cmd, options.format, clierror.New("SW_INGRESS_PORT_INVALID", fmt.Sprintf("port %d must be between 1024 and 65535", resolvedPort)))
+			}
+			settled, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressUnpin, key, noWait, map[string]any{
+				"port": resolvedPort,
+			})
+			if err != nil || done {
+				return err
+			}
+			var res ingressUnpinResult
+			if err := decodeIngressResult(settled, &res); err != nil {
+				return err
+			}
+			if structured(options.format) {
+				return output.Encode(cmd.OutOrStdout(), options.format, res)
+			}
+			return renderIngressUnpin(cmd.OutOrStdout(), res)
+		},
+	}
+	cmd.Flags().IntVar(&port, "port", 0, "Loopback port (1024..=65535) to unpin from bare localhost")
+	cmd.Flags().StringVar(&key, "key", "", "Explicit Intent key")
+	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Return once swd accepts the Intent")
+	return cmd
+}
+
+func runIngressStatus(cmd *cobra.Command, options *globalOptions, daemon daemonPaths, reread bool, key string, noWait bool) error {
+	settled, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressObserve, key, noWait, map[string]any{
+		"reread": reread,
+	})
+	if err != nil || done {
+		return err
+	}
+	var res ingressObserved
+	if err := decodeIngressResult(settled, &res); err != nil {
+		return err
+	}
+	if structured(options.format) {
+		return output.Encode(cmd.OutOrStdout(), options.format, res)
+	}
+	return renderIngressStatus(cmd.OutOrStdout(), res)
+}
+
+// submitAndFollowIngress submits an ingress capability Intent and follows it via
+// followAnsweringPlan so any approval or preflight interaction surfaces cleanly.
+func submitAndFollowIngress(
+	cmd *cobra.Command,
+	options *globalOptions,
+	daemon daemonPaths,
+	capName, key string,
+	noWait bool,
+	arguments map[string]any,
+) (contract.Operation, bool, error) {
+	explicit := key != ""
+	if explicit && !intentKeyPattern.MatchString(key) {
+		return contract.Operation{}, false, printRefusal(cmd, options.format, clierror.New("SW_INTENT_KEY", "--key takes 1 to 128 letters, digits, dots, dashes and underscores, starting with a letter or digit"))
+	}
+	if !explicit {
+		var err error
+		if key, err = newIntentKey(); err != nil {
+			return contract.Operation{}, false, err
+		}
+	}
+	access, err := daemon.open(cmd)
+	if err != nil {
+		return contract.Operation{}, false, printRefusal(cmd, options.format, err)
+	}
+	op, accepted, authority, err := access.submitRoot(cmd.Context(), capName, key, explicit, arguments)
+	if err != nil {
+		return contract.Operation{}, false, printRefusal(cmd, options.format, refusedAt(err))
+	}
+	if options.format != output.Quiet {
+		verb := "Accepted"
+		if !accepted {
+			verb = "Following"
+		}
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "%s %s: %s (key %s)\n", verb, op.ID, capName, key)
+	}
+	if noWait {
+		if options.format == output.Quiet {
+			return op, true, nil
+		}
+		return op, true, renderOperation(cmd, options, op)
+	}
+	settled, err := access.client.followAnsweringPlan(
+		cmd.Context(),
+		op.ID,
+		authority,
+		streamEntries(cmd, options.format),
+		func(waitingOp contract.Operation, attempt string, interaction *contract.Interaction) error {
+			if interaction == nil {
+				return askInTerminal(cmd, access.client, waitingOp, attempt)
+			}
+			return answerInteractionInTerminal(cmd, access.client, waitingOp, attempt, interaction)
+		},
+	)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			sendDynamicCancel(access.client, op.ID, cmd.ErrOrStderr())
+			return contract.Operation{}, false, clierror.New("SW_OPERATION_CANCELLED", "cancel requested for "+op.ID).
+				WithOperation(op.ID).
+				WithExitCode(exitOperationCancelled)
+		}
+		return contract.Operation{}, false, printRefusal(cmd, options.format, refusedAt(err))
+	}
+	if settled.State != contract.OperationStateSucceeded {
+		return contract.Operation{}, false, printRefusal(cmd, options.format, operationFailureError(settled))
+	}
+	if options.format == output.Quiet || options.format == output.JSONL {
+		return settled, true, nil
+	}
+	return settled, false, nil
+}
+
+func decodeIngressResult(op contract.Operation, out any) error {
+	if op.Result == nil {
+		return clierror.New("SW_INGRESS_FAILED", fmt.Sprintf("operation %s settled without a result payload", op.ID)).WithOperation(op.ID)
+	}
+	raw, err := json.Marshal(*op.Result)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, out)
+}
+
+func renderIngressStatus(w io.Writer, res ingressObserved) error {
+	if !res.Serving {
+		_, err := fmt.Fprintln(w, "Local ingress proxy: not serving")
+		return err
+	}
+	muxPort := 0
+	muxLabel := "disabled"
+	if res.MuxPort != nil && *res.MuxPort > 0 {
+		muxPort = *res.MuxPort
+		muxLabel = fmt.Sprintf("127.0.0.1:%d (http://<service>--<machine>.sw.localhost:%d/)", muxPort, muxPort)
+	} else if res.MuxConflict != "" {
+		muxLabel = "conflict: " + res.MuxConflict
+	}
+	portsLabel := "none"
+	if len(res.Ports) > 0 {
+		parts := make([]string, len(res.Ports))
+		for i, p := range res.Ports {
+			parts[i] = strconv.Itoa(p)
+		}
+		portsLabel = strings.Join(parts, ", ")
+	}
+	if _, err := fmt.Fprintf(w, "Local ingress proxy: serving\nMux port:            %s\nBound ports:         %s\n", muxLabel, portsLabel); err != nil {
+		return err
+	}
+	if len(res.Conflicts) > 0 {
+		if _, err := fmt.Fprintln(w, "\nPort conflicts:"); err != nil {
+			return err
+		}
+		for _, c := range res.Conflicts {
+			if _, err := fmt.Fprintf(w, "  :%d  %s\n", c.Port, c.Error); err != nil {
+				return err
+			}
+		}
+	}
+	if len(res.Pins) > 0 {
+		if _, err := fmt.Fprintln(w, "\nBare localhost pins:"); err != nil {
+			return err
+		}
+		table := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		_, _ = fmt.Fprintln(table, "URL\tMACHINE\tGENERATION\tSTATUS")
+		for _, pin := range res.Pins {
+			status := "active"
+			if pin.Stale {
+				status = "STALE (re-run sw ingress pin)"
+			}
+			gen := pin.MachineGeneration
+			if gen == "" {
+				gen = "-"
+			}
+			_, _ = fmt.Fprintf(table, "http://localhost:%d/\t%s\t%s\t%s\n", pin.Port, pin.Machine, gen, status)
+		}
+		if err := table.Flush(); err != nil {
+			return err
+		}
+	}
+	if len(res.Unlisted) > 0 {
+		if _, err := fmt.Fprintf(w, "\nUnlisted instances: %s\n", strings.Join(res.Unlisted, ", ")); err != nil {
+			return err
+		}
+	}
+	if len(res.Rows) > 0 {
+		if _, err := fmt.Fprintln(w, "\nEndpoints:"); err != nil {
+			return err
+		}
+		return renderIngressEndpointsTable(w, res.Rows, muxPort, "")
+	}
+	_, err := fmt.Fprintln(w, "\nEndpoints: none")
+	return err
+}
+
+func renderIngressEndpointsTable(w io.Writer, rows []ingressServiceEndpoint, muxPort int, localAuthority string) error {
+	if len(rows) == 0 {
+		_, err := fmt.Fprintln(w, "No service endpoints observed.")
+		return err
+	}
+	sorted := append([]ingressServiceEndpoint(nil), rows...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Authority != sorted[j].Authority {
+			return sorted[i].Authority < sorted[j].Authority
+		}
+		if sorted[i].Machine != sorted[j].Machine {
+			return sorted[i].Machine < sorted[j].Machine
+		}
+		if sorted[i].Port != sorted[j].Port {
+			return sorted[i].Port < sorted[j].Port
+		}
+		return sorted[i].Service < sorted[j].Service
+	})
+	table := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(table, "MACHINE\tSERVICE\tPORT\tSTATE\tURL\tLOCALHOST PIN"); err != nil {
+		return err
+	}
+	for _, ep := range sorted {
+		local := endpointIsLocal(ep, localAuthority)
+		projected := projectEndpointURL(ep, local)
+		if projected == "" {
+			if ep.Authority != "" {
+				projected = "(remote: " + ep.Authority + ")"
+			} else {
+				projected = "-"
+			}
+		} else if muxURL := projectMuxEndpointURL(ep, muxPort, local); muxURL != "" && ep.HostRewrite == "localhost" {
+			projected += " (host=localhost)"
+		}
+		pinCol := "-"
+		if pinned := projectPinnedURL(ep, local); pinned != "" {
+			pinCol = pinned
+		}
+		if _, err := fmt.Fprintf(table, "%s\t%s\t%d\t%s\t%s\t%s\n", ep.Machine, ep.Service, ep.Port, ep.State, projected, pinCol); err != nil {
+			return err
+		}
+	}
+	return table.Flush()
+}
+
+func renderIngressPin(w io.Writer, res ingressPinResult) error {
+	line := fmt.Sprintf("http://localhost:%d/ -> %s", res.Pin.Port, res.Pin.Machine)
+	if res.Pin.MachineGeneration != "" {
+		line += fmt.Sprintf(" (generation %s)", res.Pin.MachineGeneration)
+	}
+	if res.ReplacedMachine != "" {
+		line += fmt.Sprintf(" [replaced %s]", res.ReplacedMachine)
+	}
+	_, err := fmt.Fprintln(w, line)
+	return err
+}
+
+func renderIngressUnpin(w io.Writer, res ingressUnpinResult) error {
+	if !res.Removed {
+		_, err := fmt.Fprintf(w, "http://localhost:%d/ was not pinned\n", res.Port)
+		return err
+	}
+	if res.PreviousMachine != "" {
+		_, err := fmt.Fprintf(w, "unpinned http://localhost:%d/ (was %s)\n", res.Port, res.PreviousMachine)
+		return err
+	}
+	_, err := fmt.Fprintf(w, "unpinned http://localhost:%d/\n", res.Port)
+	return err
+}

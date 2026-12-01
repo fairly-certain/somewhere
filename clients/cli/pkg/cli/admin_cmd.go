@@ -19,7 +19,7 @@ func newAdminCommand(options *globalOptions, deps Dependencies, daemon daemonPat
 		Short:   "Host, daemon, bundle, fleet, MCP, skills, claim, and plumbing administration",
 		Long: "Grouped administrative and plumbing commands kept off the 12-verb day-to-day CLI surface: " +
 			"daemon, bundle, host, fleet, mcp, skills, claim, update, rollback, config, operation, view, " +
-			"dashboard, access, accounts, pool, vpn, and gateway.",
+			"dashboard, access, accounts, ingress, pool, vpn, and gateway.",
 		Args: cobra.NoArgs,
 		Annotations: map[string]string{
 			skipConfigAnnotation:     "true",
@@ -43,6 +43,7 @@ func newAdminCommand(options *globalOptions, deps Dependencies, daemon daemonPat
 		newDashboardCommand(options, deps.Fleet, daemon, info, dashboardIntegrations(deps)),
 		newAccessCommand(options, daemon),
 		newAccountsCommand(options, daemon),
+		newIngressCommand(options, daemon),
 		newPoolCommand(options, daemon),
 		newVPNCommand(options, daemon),
 		newGatewayCommand(options, daemon, func() string {
