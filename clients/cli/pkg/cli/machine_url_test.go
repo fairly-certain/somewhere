@@ -44,6 +44,7 @@ func TestMachineURLCommandLocalAndBoatPreviews(t *testing.T) {
 							"machine":           "firecracker/int-9313",
 							"provider_instance": "local",
 							"observed":          "running",
+							"address":           "172.16.0.14",
 							"fleet": map[string]any{
 								"name":         "int-9313",
 								"provider":     "firecracker",
@@ -115,6 +116,18 @@ func TestMachineURLCommandLocalAndBoatPreviews(t *testing.T) {
 	}
 	if strings.TrimSpace(out.String()) != "http://int-9313.localhost:30000/" {
 		t.Fatalf("local url = %q", out.String())
+	}
+
+	// 1b. Non-default port on local Firecracker machine with an IP emits *.sw.localhost instead of raw IP.
+	out.Reset()
+	errOut.Reset()
+	root = NewRootCommand(Dependencies{Out: &out, ErrOut: &errOut, DaemonSocket: socket})
+	root.SetArgs([]string{"machine", "url", "int-9313", "--port", "5173"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("local custom port url: %v", err)
+	}
+	if strings.TrimSpace(out.String()) != "http://int-9313.sw.localhost:5173/" {
+		t.Fatalf("local custom port url = %q", out.String())
 	}
 
 	// 2. Boat machine resolved by provider-instance/name prints clean URL without leaking _token.

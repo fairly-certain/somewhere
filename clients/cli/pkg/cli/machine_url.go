@@ -244,6 +244,8 @@ func resolveMachineURL(ctx context.Context, row viewMachine, port int, wantOpen,
 		res.URL = row.Fleet.FrontendURL
 	case port == 8080 && row.Fleet.MISURL != "":
 		res.URL = row.Fleet.MISURL
+	case !replicated(row.Source) && isLocalComputeProvider(row.Fleet.Provider):
+		res.URL = fmt.Sprintf("http://%s.sw.localhost:%d/", row.Fleet.Name, port)
 	case addr != "":
 		res.URL = fmt.Sprintf("http://%s:%d/", addr, port)
 	default:
