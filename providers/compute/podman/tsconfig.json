@@ -1,0 +1,4 @@
+{
+  "extends": "../../../sdk/ts/provider-sdk/tsconfig.json",
+  "include": ["src/**/*.ts", "bridge/**/*.ts", "test/**/*.ts"]
+}
