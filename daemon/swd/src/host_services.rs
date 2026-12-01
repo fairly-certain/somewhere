@@ -55,19 +55,20 @@ pub(crate) fn register(
     )?;
     crate::artifacts::register(composer, runner.clone(), clock.clone(), paths.home.clone())?;
     crate::gateway::register(composer, runner.clone(), clock.clone(), paths.state.clone())?;
-    let web_proxy = crate::web_proxy::register(
+    let (web_proxy, route_reader) = crate::web_proxy::register(
         composer,
         runner.clone(),
         clock.clone(),
         paths.home.clone(),
+        paths.state.clone(),
         serve_web_proxy,
         Some(".config/somewhere/routes"),
     )?;
     let ingress_authority = crate::config::short_host_name();
-    let ingress_runtime = Arc::new(crate::web_proxy::WebProxyIngress::new(
-        web_proxy.clone(),
-        ingress_authority,
-    ));
+    let ingress_runtime = Arc::new(
+        crate::web_proxy::WebProxyIngress::new(web_proxy.clone(), ingress_authority)
+            .with_reader(route_reader),
+    );
     sw_family_ingress::register(
         composer,
         sw_family_ingress::Settings {

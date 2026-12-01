@@ -37,6 +37,7 @@ use sw_kernel::{
     Rate, Reason, Receipt, Recurrence, SchemaDoc, SourceBudget,
 };
 
+pub use ingress_runtime::InstancesRouteReader;
 pub(crate) use ingress_runtime::WebProxyIngress;
 pub use legacy::retire;
 pub use proxy::WebProxy;
@@ -198,16 +199,18 @@ fn reserved_ports() -> BTreeMap<u16, &'static str> {
 }
 
 /// Registers the three capabilities over the instances the composer holds and answers the
-/// proxy, which binds ports only when `serving`. A serving proxy's status read is followed
-/// from each start and recurs every 30 seconds.
+/// proxy (along with a route reader for `families/ingress`), which binds ports only when
+/// `serving`. A serving proxy's status read is followed from each start and recurs every 30
+/// seconds.
 pub fn register(
     composer: &mut Composer,
     runner: Arc<dyn ProcessRunner>,
     clock: Arc<dyn Clock>,
     home: PathBuf,
+    state_dir: PathBuf,
     serving: bool,
     fallback_routes_path: Option<&str>,
-) -> Result<Arc<WebProxy>, SwdError> {
+) -> Result<(Arc<WebProxy>, Arc<InstancesRouteReader>), SwdError> {
     let bad =
         |e: &dyn std::fmt::Display| SwdError::Failed(format!("the web proxy capabilities: {e}"));
     composer.adapter(ADAPTER);
@@ -216,8 +219,10 @@ pub fn register(
     let mux_port = serving.then(mux_port_from_env).flatten();
     let proxy = Arc::new(
         WebProxy::new(Arc::new(instances.clone()), clock, serving, reserved)
-            .with_mux_port(mux_port),
+            .with_mux_port(mux_port)
+            .with_pins_path(state_dir.join("ingress-pins.json")),
     );
+    let route_reader = Arc::new(InstancesRouteReader::new(instances.clone()));
     let agent = legacy::Agent::new(runner, home);
     let specs: [(&str, Op, &str, &str, &str); 3] = [
         (
@@ -308,7 +313,7 @@ pub fn register(
         }
         composer.capability(decl);
     }
-    Ok(proxy)
+    Ok((proxy, route_reader))
 }
 
 /// The readiness step `web-proxy`: it holds unless a declared port is held by another

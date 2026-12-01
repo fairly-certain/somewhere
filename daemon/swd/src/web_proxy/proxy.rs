@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use sw_compute::Clock;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
+use super::ingress_runtime::ActivePin;
 use super::machines::{Listed, Listing, Machines, ReadRoutes};
 pub(crate) use super::net::{DEFAULT_MUX_PORT, bind, guest_address};
 use super::routes::{self, HostRewrite, Route};
@@ -72,14 +74,6 @@ pub(super) struct Known {
     pub(super) read_address: Option<IpAddr>,
     /// The last request that could not reach the guest, until one does.
     pub(super) upstream: Option<UpstreamError>,
-}
-
-/// One active bare `localhost:<port>` pin bound to a machine's resource Generation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ActivePin {
-    pub(super) machine: String,
-    pub(super) machine_generation: Option<String>,
-    pub(super) pinned_at: Timestamp,
 }
 
 /// Why the last request to a machine could not reach it.
@@ -180,6 +174,8 @@ pub struct WebProxy {
     serving: bool,
     /// Optional conflict-free loopback mux port (`<service>--<machine>[.<realm>].sw.localhost`).
     mux_port: Option<u16>,
+    /// Optional durable state file storing active bare `localhost:<port>` pins across restarts.
+    pub(super) pins_path: Option<PathBuf>,
     /// Ports `forged` or its services use, never bound for a machine, with what uses them.
     reserved: BTreeMap<u16, &'static str>,
     /// A test's guests listen on loopback; a machine's never do.
@@ -232,6 +228,7 @@ impl WebProxy {
             clock,
             serving,
             mux_port: None,
+            pins_path: None,
             reserved,
             loopback_guests: false,
             state: Mutex::new(State::default()),
@@ -253,6 +250,10 @@ impl WebProxy {
                 .or_insert("the web proxy's mux listener");
         }
         self
+    }
+
+    pub(super) fn pins_path(&self) -> Option<&Path> {
+        self.pins_path.as_deref()
     }
 
     /// The same proxy forwarding to guests on loopback, as a test's are.

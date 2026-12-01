@@ -1,8 +1,11 @@
 //! End-to-end ingress tests for `*.sw.localhost`, cookie-domain stripping, mux routing,
 //! and optional `host=localhost` header rewriting.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+
+use super::proxy::WebProxy;
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -311,4 +314,60 @@ async fn bare_localhost_pin_routes_fences_conflicts_and_invalidates_on_generatio
     })
     .await;
     assert_eq!(status, 421);
+}
+
+#[tokio::test]
+async fn cold_cache_pin_fetches_routes_and_survives_proxy_restart_until_generation_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let pins_path = dir.path().join("ingress-pins.json");
+    let guest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = guest_listener.local_addr().unwrap().port();
+    guest(guest_listener, "DURABLE");
+
+    let (base, fake, clock) = world(
+        vec![machine_with_gen("int-cold", LOCAL, true, "res-cold:1")],
+        false,
+    );
+    let reader = files(&[("int-cold", Ok(format!("web {port}")))]);
+
+    // 1. Brand-new proxy with cold cache (no prior refresh): pin_with_reader fetches routes lazily.
+    let first = Arc::new(
+        base.with_pins_path(pins_path.clone())
+            .with_loopback_guests(),
+    );
+    let pinned = first
+        .pin_with_reader(Some(&reader), "int-cold", port, false)
+        .await
+        .expect("cold-cache pin lazily reads routes");
+    assert_eq!(pinned.pin.machine, "int-cold");
+    assert!(pins_path.exists(), "pins.json should be persisted on disk");
+
+    // 2. Simulate swd restart: a new WebProxy loads pins.json and still routes bare localhost.
+    let restarted = Arc::new(
+        WebProxy::new(fake.clone(), clock.clone(), false, BTreeMap::new())
+            .with_pins_path(pins_path.clone())
+            .with_loopback_guests(),
+    );
+    restarted.refresh(&reader, false).await;
+    let (status, body) = through(restarted.clone(), port, |at| async move {
+        get(at, &format!("localhost:{port}")).await
+    })
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.starts_with("DURABLE localhost"), "{body}");
+
+    // 3. If the machine was recreated across restart, the restored pin is rejected as stale (404).
+    fake.machines.lock().unwrap()[0] = machine_with_gen("int-cold", LOCAL, true, "res-cold:2");
+    clock.advance(jiff::SignedDuration::from_secs(5));
+    let (status, body) = through(restarted.clone(), port, |at| async move {
+        get(at, &format!("localhost:{port}")).await
+    })
+    .await;
+    assert_eq!(status, 404, "{body}");
+    assert!(body.contains("stale"), "{body}");
+
+    // 4. Unpinning updates pins.json so a subsequent restart has zero pins.
+    assert!(restarted.unpin(port).removed);
+    let after_unpin = WebProxy::new(fake, clock, false, BTreeMap::new()).with_pins_path(pins_path);
+    assert!(after_unpin.ingress_snapshot("dmn_local").pins.is_empty());
 }
