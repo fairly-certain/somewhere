@@ -146,6 +146,10 @@ impl Verb for Poll {
         )
         .avoid_when("Invoking interactively from CLI or MCP: submitting a recurring capability never settles; use ingress.observe.v1 or read the endpoints View.")
         .example(json!({}))
+        .arguments(&[(
+            "reread",
+            "Read every running machine's routes file again immediately rather than waiting for the 10-minute TTL.",
+        )])
     }
 
     async fn run(
