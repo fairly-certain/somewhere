@@ -81,7 +81,7 @@ pub(crate) fn register(
             .with_reader(route_reader)
             .with_shares(share_manager),
     );
-    sw_family_ingress::register_with_shares(
+    sw_family_ingress::register_with_fork_share(
         composer,
         sw_family_ingress::Settings {
             follow: web_proxy.serving(),

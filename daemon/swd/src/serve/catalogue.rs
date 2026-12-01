@@ -1,9 +1,34 @@
 //! The catalogue Views every federated daemon folds for its enrolled peers.
 
+use sw_core::{Daemon, StartRead};
 use sw_kernel::{CapabilityName, FoldSpec, ViewDecl, ViewUpdate};
 
 use super::composition_error;
 use crate::error::SwdError;
+
+/// Submits the daemon's one-shot startup reads and recurring schedules, logging each outcome.
+pub(super) async fn submit_startup_reads(
+    daemon: &Daemon,
+    at_start: &[StartRead],
+    schedules: &[StartRead],
+) {
+    for (name, answer) in daemon.submit_start_reads(at_start).await {
+        match answer {
+            Ok(submitted) => {
+                tracing::info!(read = %name, outcome = ?submitted, "daemon.start-read")
+            }
+            Err(error) => tracing::warn!(read = %name, %error, "the start read was refused"),
+        }
+    }
+    for (name, answer) in daemon.submit_schedules(schedules).await {
+        match answer {
+            Ok(submitted) => {
+                tracing::info!(schedule = %name, outcome = ?submitted, "daemon.schedule")
+            }
+            Err(error) => tracing::warn!(schedule = %name, %error, "the schedule was refused"),
+        }
+    }
+}
 
 /// The catalogue Views a replica folds whether or not this daemon runs local machines.
 pub(super) fn views() -> Result<Vec<ViewDecl>, SwdError> {

@@ -1008,22 +1008,7 @@ async fn lifetime(
         }
     });
     let signals = background.spawn(watcher);
-    for (name, answer) in daemon.submit_start_reads(reads.at_start).await {
-        match answer {
-            Ok(submitted) => {
-                tracing::info!(read = %name, outcome = ?submitted, "daemon.start-read")
-            }
-            Err(error) => tracing::warn!(read = %name, %error, "the start read was refused"),
-        }
-    }
-    for (name, answer) in daemon.submit_schedules(reads.schedules).await {
-        match answer {
-            Ok(submitted) => {
-                tracing::info!(schedule = %name, outcome = ?submitted, "daemon.schedule")
-            }
-            Err(error) => tracing::warn!(schedule = %name, %error, "the schedule was refused"),
-        }
-    }
+    catalogue::submit_startup_reads(&daemon, reads.at_start, reads.schedules).await;
     // Brokered access loads the grants the log holds, starts forge-broker and follows the
     // machines View for the sockets it opens.
     if let Some(b) = brokered {

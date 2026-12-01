@@ -69,6 +69,8 @@ pub const HOST_SETUP_APPLY_V1: &str = "host.setup.apply.v1";
 pub const HOST_SETUP_CHECK_V1: &str = "host.setup.check.v1";
 /// Stage, verify, and apply a host release upgrade onto the target host.
 pub const HOST_UPGRADE_V1: &str = "host.upgrade.v1";
+/// Fork a running machine into an isolated copy, revoke listed internal access grants on the copy, and share the copy over a time-bounded HTTPS ingress share.
+pub const INGRESS_FORK_SHARE_V1: &str = "ingress.fork-share.v1";
 /// Observe local machines' abstract service endpoints, bound loopback ports, conflicts, and active bare-localhost pins.
 pub const INGRESS_OBSERVE_V1: &str = "ingress.observe.v1";
 /// Pin bare http://localhost:<port>/ to one running local machine's current resource Generation under an exclusive port Lease.
@@ -410,6 +412,7 @@ pub const ALL: &[&str] = &[
     HOST_SETUP_APPLY_V1,
     HOST_SETUP_CHECK_V1,
     HOST_UPGRADE_V1,
+    INGRESS_FORK_SHARE_V1,
     INGRESS_OBSERVE_V1,
     INGRESS_PIN_V1,
     INGRESS_POLL_V1,

@@ -75,6 +75,8 @@ const (
 	HostSetupCheckV1 = "host.setup.check.v1"
 	// HostUpgradeV1 is host.upgrade.v1: Stage, verify, and apply a host release upgrade onto the target host.
 	HostUpgradeV1 = "host.upgrade.v1"
+	// IngressForkShareV1 is ingress.fork-share.v1: Fork a running machine into an isolated copy, revoke listed internal access grants on the copy, and share the copy over a time-bounded HTTPS ingress share.
+	IngressForkShareV1 = "ingress.fork-share.v1"
 	// IngressObserveV1 is ingress.observe.v1: Observe local machines' abstract service endpoints, bound loopback ports, conflicts, and active bare-localhost pins.
 	IngressObserveV1 = "ingress.observe.v1"
 	// IngressPinV1 is ingress.pin.v1: Pin bare http://localhost:<port>/ to one running local machine's current resource Generation under an exclusive port Lease.
@@ -417,6 +419,7 @@ var All = []string{
 	HostSetupApplyV1,
 	HostSetupCheckV1,
 	HostUpgradeV1,
+	IngressForkShareV1,
 	IngressObserveV1,
 	IngressPinV1,
 	IngressPollV1,
