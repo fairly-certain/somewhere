@@ -139,6 +139,7 @@ func newIngressCommand(options *globalOptions, daemon daemonPaths) *cobra.Comman
 	cmd.AddCommand(
 		newIngressStatusCommand(options, daemon),
 		newIngressListCommand(options, daemon),
+		newIngressURLCommand(options, daemon),
 		newIngressPinCommand(options, daemon),
 		newIngressUnpinCommand(options, daemon),
 	)
@@ -199,6 +200,146 @@ func newIngressListCommand(options *globalOptions, daemon daemonPaths) *cobra.Co
 	}
 	cmd.Flags().BoolVar(&refresh, "refresh", false, "Trigger swd's recurring ingress observer before reading the endpoints View")
 	return cmd
+}
+
+type ingressURLOutput struct {
+	Machine         string `json:"machine" yaml:"machine"`
+	Service         string `json:"service" yaml:"service"`
+	Port            int    `json:"port" yaml:"port"`
+	Authority       string `json:"authority" yaml:"authority"`
+	URL             string `json:"url" yaml:"url"`
+	MuxURL          string `json:"mux_url,omitempty" yaml:"mux_url,omitempty"`
+	PinnedLocalhost string `json:"pinned_localhost,omitempty" yaml:"pinned_localhost,omitempty"`
+	Opened          bool   `json:"opened,omitempty" yaml:"opened,omitempty"`
+}
+
+const defaultIngressMuxPort = 7480
+
+func newIngressURLCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	var (
+		port        int
+		muxPort     int
+		useMux      bool
+		openBrowser bool
+		refresh     bool
+	)
+	cmd := &cobra.Command{
+		Use:   "url <machine> [service]",
+		Short: "Print or open a viewer-projected URL for a named service from swd's endpoints View",
+		Long: "Resolves a machine's declared service (such as frontend, storybook, or mailpit) from\n" +
+			"swd's abstract endpoints View and projects the canonical *.sw.localhost URL locally.",
+		Args: cobra.RangeArgs(1, 2),
+		Annotations: map[string]string{
+			skipConfigAnnotation:     "true",
+			optionalConfigAnnotation: "true",
+			streamsAnnotation:        "true",
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if port < 0 || port > 65535 {
+				return printRefusal(cmd, options.format, clierror.New("SW_INGRESS_PORT_INVALID", fmt.Sprintf("port %d must be between 1 and 65535", port)))
+			}
+			view, err := observe(cmd, daemon, viewEndpoints, refresh)
+			if err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+			rows, err := values[ingressServiceEndpoint](view)
+			if err != nil {
+				return err
+			}
+			service := ""
+			if len(args) == 2 {
+				service = strings.TrimSpace(args[1])
+			}
+			ep, err := selectIngressEndpoint(rows, strings.TrimSpace(args[0]), service, port)
+			if err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+			localAuthority := localHostName(options.config)
+			local := endpointIsLocal(ep, localAuthority)
+			if !local {
+				return printRefusal(cmd, options.format, clierror.New("SW_INGRESS_REMOTE_UNAVAILABLE", fmt.Sprintf("endpoint %s/%s is owned by remote host %s; local .sw.localhost projection requires Phase 2 peer ingress", ep.Machine, ep.Service, ep.Authority)))
+			}
+			resolvedMuxPort := muxPort
+			if resolvedMuxPort == 0 {
+				resolvedMuxPort = defaultIngressMuxPort
+			}
+			directURL := projectEndpointURL(ep, true)
+			muxURL := projectMuxEndpointURL(ep, resolvedMuxPort, true)
+			pinnedURL := projectPinnedURL(ep, true)
+			chosen := directURL
+			if useMux && muxURL != "" {
+				chosen = muxURL
+			}
+			out := ingressURLOutput{
+				Machine:         ep.Machine,
+				Service:         ep.Service,
+				Port:            ep.Port,
+				Authority:       ep.Authority,
+				URL:             chosen,
+				MuxURL:          muxURL,
+				PinnedLocalhost: pinnedURL,
+			}
+			if openBrowser && chosen != "" {
+				opened, openErr := machineBrowserOpener()(cmd.Context(), chosen)
+				if openErr != nil {
+					return printRefusal(cmd, options.format, clierror.New("SW_MACHINE_URL_OPEN_FAILED", "cannot open URL in browser").WithCause(openErr))
+				}
+				out.Opened = opened
+			}
+			if structured(options.format) {
+				return output.Encode(cmd.OutOrStdout(), options.format, out)
+			}
+			_, err = fmt.Fprintln(cmd.OutOrStdout(), out.URL)
+			return err
+		},
+	}
+	cmd.Flags().IntVar(&port, "port", 0, "Select the endpoint declared on this guest port")
+	cmd.Flags().BoolVar(&useMux, "mux", false, "Emit the conflict-free mux URL (http://<service>--<machine>.sw.localhost:7480/)")
+	cmd.Flags().IntVar(&muxPort, "mux-port", defaultIngressMuxPort, "Mux port used with --mux")
+	cmd.Flags().BoolVar(&openBrowser, "open", false, "Open the projected URL in the default browser")
+	cmd.Flags().BoolVar(&refresh, "refresh", false, "Trigger swd's recurring ingress observer before reading the endpoints View")
+	return cmd
+}
+
+func selectIngressEndpoint(rows []ingressServiceEndpoint, machine, service string, port int) (ingressServiceEndpoint, error) {
+	if _, bare, ok := strings.Cut(machine, "/"); ok && bare != "" {
+		machine = bare
+	}
+	var matches []ingressServiceEndpoint
+	for _, ep := range rows {
+		if !strings.EqualFold(ep.Machine, machine) {
+			continue
+		}
+		if service != "" && !strings.EqualFold(ep.Service, service) {
+			continue
+		}
+		if port > 0 && ep.Port != port {
+			continue
+		}
+		matches = append(matches, ep)
+	}
+	if len(matches) == 0 {
+		if service != "" {
+			return ingressServiceEndpoint{}, clierror.New("SW_INGRESS_ROUTE_UNDECLARED", fmt.Sprintf("no endpoint for machine %q service %q in endpoints View", machine, service))
+		}
+		return ingressServiceEndpoint{}, clierror.New("SW_INGRESS_ROUTE_UNDECLARED", fmt.Sprintf("no endpoint for machine %q in endpoints View", machine))
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	for _, preferred := range []string{"frontend", "web", "app"} {
+		for _, ep := range matches {
+			if strings.EqualFold(ep.Service, preferred) {
+				return ep, nil
+			}
+		}
+	}
+	names := make([]string, len(matches))
+	for i, ep := range matches {
+		names[i] = fmt.Sprintf("%s(:%d)", ep.Service, ep.Port)
+	}
+	sort.Strings(names)
+	return ingressServiceEndpoint{}, clierror.New("SW_INGRESS_SERVICE_AMBIGUOUS", fmt.Sprintf("machine %q declares multiple services (%s); pass a service name or --port", machine, strings.Join(names, ", ")))
 }
 
 func newIngressPinCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {

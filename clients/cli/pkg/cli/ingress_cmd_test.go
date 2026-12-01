@@ -58,31 +58,17 @@ func TestProjectEndpointURLAndF201RemoteBlanking(t *testing.T) {
 
 func registerIngressCapabilities(t *testing.T, f *twelveVerbFakeDaemon) {
 	t.Helper()
-	f.registerStrictSchema(t, capability.IngressObserveV1, "repeatable_read", map[string]any{
-		"type":                 "object",
-		"additionalProperties": false,
-		"properties": map[string]any{
-			"reread": map[string]any{"type": "boolean"},
-		},
-	})
-	f.registerStrictSchema(t, capability.IngressPinV1, "idempotent_write", map[string]any{
-		"type":                 "object",
-		"additionalProperties": false,
-		"required":             []any{"machine", "port"},
-		"properties": map[string]any{
-			"machine": map[string]any{"type": "string"},
-			"port":    map[string]any{"type": "integer"},
-			"force":   map[string]any{"type": "boolean"},
-		},
-	})
-	f.registerStrictSchema(t, capability.IngressUnpinV1, "idempotent_write", map[string]any{
-		"type":                 "object",
-		"additionalProperties": false,
-		"required":             []any{"port"},
-		"properties": map[string]any{
-			"port": map[string]any{"type": "integer"},
-		},
-	})
+	// Loaded directly from checked-in families/ingress/tests/schemas.json by startTwelveVerbFakeDaemon.
+	for _, capName := range []string{
+		capability.IngressObserveV1,
+		capability.IngressPinV1,
+		capability.IngressUnpinV1,
+	} {
+		if _, ok := f.loadedSchemasByCap[capName]; !ok {
+			t.Fatalf("expected %s in checked-in families/ingress/tests/schemas.json", capName)
+		}
+		f.enableCapability(capName)
+	}
 }
 
 func TestIngressStatusRendersProjectedURLsPinsAndJSON(t *testing.T) {
@@ -264,5 +250,72 @@ func TestIngressPinAndUnpinCommands(t *testing.T) {
 	}
 	if len(f.submitted) != 3 || f.submitted[1].Capability != capability.IngressUnpinV1 || f.submitted[2].Capability != capability.IngressUnpinV1 {
 		t.Fatalf("unexpected unpin intents: %+v", f.submitted)
+	}
+}
+
+func TestIngressURLResolvesNamedServiceAndMux(t *testing.T) {
+	f := startTwelveVerbFakeDaemon(t)
+	localName := localHostName(config.Config{})
+	f.views["endpoints"] = []map[string]any{
+		{"current": map[string]any{
+			"key":               localName + "/int-9313/frontend",
+			"authority":         localName,
+			"provider_instance": "local",
+			"machine":           "int-9313",
+			"service":           "frontend",
+			"port":              30000,
+			"protocol":          "http",
+			"state":             "running",
+		}},
+		{"current": map[string]any{
+			"key":               localName + "/int-9313/storybook",
+			"authority":         localName,
+			"provider_instance": "local",
+			"machine":           "int-9313",
+			"service":           "storybook",
+			"port":              6006,
+			"protocol":          "http",
+			"state":             "running",
+		}},
+		{"current": map[string]any{
+			"key":               "remote-mac/int-99/web",
+			"authority":         "remote-mac",
+			"provider_instance": "local",
+			"machine":           "int-99",
+			"service":           "web",
+			"port":              3000,
+			"protocol":          "http",
+			"state":             "running",
+		}},
+	}
+
+	got, _, err := f.run(nil, "ingress", "url", "int-9313", "storybook")
+	if err != nil {
+		t.Fatalf("ingress url named service failed: %v", err)
+	}
+	if strings.TrimSpace(got) != "http://int-9313.sw.localhost:6006/" {
+		t.Fatalf("unexpected named service URL: %q", got)
+	}
+
+	muxGot, _, err := f.run(nil, "ingress", "url", "int-9313", "storybook", "--mux")
+	if err != nil {
+		t.Fatalf("ingress url --mux failed: %v", err)
+	}
+	if strings.TrimSpace(muxGot) != "http://storybook--int-9313.sw.localhost:7480/" {
+		t.Fatalf("unexpected mux URL: %q", muxGot)
+	}
+
+	// Default with multiple services prefers frontend.
+	defGot, _, err := f.run(nil, "ingress", "url", "int-9313")
+	if err != nil {
+		t.Fatalf("ingress url default failed: %v", err)
+	}
+	if strings.TrimSpace(defGot) != "http://int-9313.sw.localhost:30000/" {
+		t.Fatalf("unexpected default URL: %q", defGot)
+	}
+
+	// Remote authority without peer ingress fails cleanly rather than emitting a broken .localhost URL.
+	if _, _, err := f.run(nil, "ingress", "url", "int-99"); err == nil {
+		t.Fatalf("expected remote endpoint without peer ingress to fail")
 	}
 }

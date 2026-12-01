@@ -139,6 +139,7 @@ var commandClasses = map[string]commandClass{
 	"ingress pin":                         classDaemon,
 	"ingress status":                      classDaemon,
 	"ingress unpin":                       classDaemon,
+	"ingress url":                         classDaemon,
 	"init":                                classLocal,
 	"internal host-role":                  classLocal,
 	"internal promote-release-manifest":   classLocal,
