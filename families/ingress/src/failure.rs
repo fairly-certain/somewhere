@@ -21,6 +21,12 @@ pub mod reason {
             SW_INGRESS_PIN_STALE: permanent => "The pinned machine was recreated with a new Generation; run ingress.pin.v1 again to bind bare localhost to the new machine.",
             /// The local ingress proxy is not serving on this daemon.
             SW_INGRESS_UNAVAILABLE: transient => "Check sw readiness daemon for the web-proxy step and verify swd is serving the local ingress proxy.",
+            /// The requested share TTL is outside the allowed 60s–86400s (24h) window.
+            SW_INGRESS_TTL_INVALID: permanent => "Pass a share TTL between 60 and 86400 seconds (1 minute to 24 hours).",
+            /// No active share matches the given share ID.
+            SW_INGRESS_SHARE_NOT_FOUND: permanent => "Read the shares View (sw ingress shares) to see active share IDs.",
+            /// The requested ingress provider (e.g. tailscale-serve) is not available or ready on this host.
+            SW_INGRESS_PROVIDER_UNAVAILABLE: transient => "Ensure the ingress provider (such as Tailscale Serve on the host or an enrolled ingress_role bundle) is installed and connected, then retry.",
             /// The local ingress runtime failed unexpectedly while applying or observing routes.
             SW_INGRESS_FAILED: transient => "Read the readiness View and retry the ingress Operation.",
         }
@@ -29,7 +35,8 @@ pub mod reason {
     pub use table::{
         CLASSES, HINTS, SW_INGRESS_FAILED, SW_INGRESS_MACHINE_NOT_FOUND,
         SW_INGRESS_MACHINE_NOT_RUNNING, SW_INGRESS_PIN_STALE, SW_INGRESS_PORT_INVALID,
-        SW_INGRESS_PORT_PINNED, SW_INGRESS_ROUTE_UNDECLARED, SW_INGRESS_UNAVAILABLE,
+        SW_INGRESS_PORT_PINNED, SW_INGRESS_PROVIDER_UNAVAILABLE, SW_INGRESS_ROUTE_UNDECLARED,
+        SW_INGRESS_SHARE_NOT_FOUND, SW_INGRESS_TTL_INVALID, SW_INGRESS_UNAVAILABLE,
     };
 }
 
@@ -48,6 +55,12 @@ pub enum IngressError {
     MachineNotRunning { machine: String, state: String },
     #[error("{machine} declares no web route on port {port}")]
     RouteUndeclared { machine: String, port: u16 },
+    #[error("share TTL {0}s must be between 60 and 86400 seconds (1m to 24h)")]
+    TtlInvalid(u64),
+    #[error("no active share with id {0}")]
+    ShareNotFound(String),
+    #[error("ingress provider unavailable: {0}")]
+    ProviderUnavailable(String),
     #[error("the local ingress proxy is not serving: {0}")]
     Unavailable(String),
     #[error("{0}")]
@@ -67,6 +80,9 @@ impl From<IngressError> for EffectError {
                 (reason::SW_INGRESS_MACHINE_NOT_RUNNING, true)
             }
             IngressError::RouteUndeclared { .. } => (reason::SW_INGRESS_ROUTE_UNDECLARED, false),
+            IngressError::TtlInvalid(_) => (reason::SW_INGRESS_TTL_INVALID, false),
+            IngressError::ShareNotFound(_) => (reason::SW_INGRESS_SHARE_NOT_FOUND, false),
+            IngressError::ProviderUnavailable(_) => (reason::SW_INGRESS_PROVIDER_UNAVAILABLE, true),
             IngressError::Unavailable(_) => (reason::SW_INGRESS_UNAVAILABLE, true),
             IngressError::Failed(_) => (reason::SW_INGRESS_FAILED, true),
         };

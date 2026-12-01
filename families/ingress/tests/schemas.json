@@ -25,6 +25,30 @@
   },
   {
     "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"share_id\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"share_id\"],\"type\":\"object\"}",
+    "input_digest": "sha256:84de2ed90fb33a30f4d5dfd1022308c6bedfd9c6e67fdfee91639337b40435db",
+    "name": "ingress.revoke.v1",
+    "output": "{\"properties\":{\"revoked\":{\"type\":\"boolean\"},\"rows\":{\"type\":\"array\"},\"share_id\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:e4a4b5220a27d8de9fc29c8ba148aca0b1542c42546eab886e1bac5793e54f7c"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"block_dev_paths\":{\"default\":true,\"type\":\"boolean\"},\"machine\":{\"minLength\":1,\"type\":\"string\"},\"port\":{\"default\":null,\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":[\"integer\",\"null\"]},\"provider\":{\"default\":\"tailscale-serve\",\"type\":\"string\"},\"scope\":{\"default\":\"tailnet\",\"oneOf\":[{\"const\":\"tailnet\",\"type\":\"string\"},{\"const\":\"public\",\"type\":\"string\"}]},\"service\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"ttl_seconds\":{\"default\":3600,\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"}},\"required\":[\"machine\"],\"type\":\"object\"}",
+    "input_digest": "sha256:104726908afa1457083e4a34192bc80f652ae10989a139f606631480df1af32a",
+    "name": "ingress.share.v1",
+    "output": "{\"properties\":{\"rows\":{\"type\":\"array\"},\"share\":{\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:f93d3c5c3f17263657f3bade49a4806ce4406120b353bf7f99c31c148b420093"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "ingress.shares.sweep.v1",
+    "output": "{\"properties\":{\"revoked_ids\":{\"type\":\"array\"},\"rows\":{\"type\":\"array\"},\"source\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:7cb953f87a014c2bf0d95b4283432e7279ddf28584fd07af161e5c210b0b69cc"
+  },
+  {
+    "class": "idempotent_write",
     "input": "{\"additionalProperties\":false,\"properties\":{\"port\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":\"integer\"}},\"required\":[\"port\"],\"type\":\"object\"}",
     "input_digest": "sha256:6754eee6f7b5ec43b5ea89bd6f61c5a70bc707f2edabe94a86ff911fcd8f89d6",
     "name": "ingress.unpin.v1",

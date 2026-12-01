@@ -1,0 +1,315 @@
+//! Sharing capabilities of the ingress family:
+//! - `ingress.share.v1` (`IdempotentWrite`, exposes a running machine service via a pluggable
+//!   ingress provider under a time-bounded, Generation-fenced, path-filtered share)
+//! - `ingress.revoke.v1` (`IdempotentWrite`, revokes an active share by `share_id`)
+//! - `ingress.shares.sweep.v1` (daemon-internal recurring `RepeatableRead`, revokes expired or
+//!   stale-Generation shares and feeds the `shares` View)
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sw_kernel_types::EffectCall;
+use sw_kernel_types::describe::CliHint;
+use sw_verb::schema::{array, object, open, string};
+use sw_verb::schemars::JsonSchema;
+use sw_verb::{Described, IdempotentWrite, Plain, Ran, RepeatableRead, Verb};
+
+use crate::failure::IngressError;
+use crate::types::{ActiveShare, IngressRuntime, ShareRequest, ShareScope};
+
+pub const DEFAULT_SHARE_TTL_SECONDS: u64 = 3600;
+pub const MIN_SHARE_TTL_SECONDS: u64 = 60;
+pub const MAX_SHARE_TTL_SECONDS: u64 = 86_400;
+pub const DEFAULT_SHARE_PROVIDER: &str = "tailscale-serve";
+
+fn default_ttl() -> u64 {
+    DEFAULT_SHARE_TTL_SECONDS
+}
+
+fn default_provider() -> String {
+    DEFAULT_SHARE_PROVIDER.to_owned()
+}
+
+fn default_block_dev_paths() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "sw_verb::schemars")]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ShareArguments {
+    /// Running local machine name to share.
+    #[schemars(length(min = 1))]
+    pub(crate) machine: String,
+    /// Optional declared service name from `~/.config/somewhere/routes`.
+    #[serde(default)]
+    pub(crate) service: Option<String>,
+    /// Optional explicit guest port (1024..=65535); defaults to the service's declared port.
+    #[serde(default)]
+    pub(crate) port: Option<u16>,
+    /// Ingress provider kind (default `"tailscale-serve"`).
+    #[serde(default = "default_provider")]
+    pub(crate) provider: String,
+    /// Audience scope (`"tailnet"` or `"public"`, default `"tailnet"`).
+    #[serde(default)]
+    pub(crate) scope: ShareScope,
+    /// Share lifetime in seconds (60..=86400, default 3600).
+    #[serde(default = "default_ttl")]
+    pub(crate) ttl_seconds: u64,
+    /// Block dev-introspection paths (`/.env`, `/.git`, `/@vite`, `/actuator`, etc.); default true.
+    #[serde(default = "default_block_dev_paths")]
+    pub(crate) block_dev_paths: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(crate = "sw_verb::schemars", transform = open)]
+pub(crate) struct Shared {
+    #[schemars(schema_with = "object")]
+    pub(crate) share: ActiveShare,
+    #[schemars(schema_with = "array")]
+    pub(crate) rows: Vec<ActiveShare>,
+}
+
+/// `ingress.share.v1`.
+pub(crate) struct Share {
+    pub(crate) runtime: Arc<dyn IngressRuntime>,
+}
+
+impl Verb for Share {
+    const NAME: &'static str = "ingress.share.v1";
+    type Input = ShareArguments;
+    type Output = Shared;
+    type Class = IdempotentWrite;
+    type Failure = IngressError;
+    type Mode = Plain;
+
+    fn describe() -> Described {
+        Described::new(
+            "Expose a running local machine's web service over a time-bounded, Generation-fenced HTTPS share (e.g. Tailscale Serve for mobile/tablet devices).",
+            "Access a local VM from a phone, tablet, or colleague over trusted HTTPS without installing a custom CA or exposing dev-introspection endpoints.",
+        )
+        .avoid_when("Local desktop browsing on the same host: prefer http://<machine>.sw.localhost:<port>/ with zero exposure.")
+        .example(json!({
+            "machine": "int-9709",
+            "service": "frontend",
+            "provider": "tailscale-serve",
+            "scope": "tailnet",
+            "ttl_seconds": 3600,
+            "block_dev_paths": true
+        }))
+        .arguments(&[
+            ("machine", "Running local machine name to share."),
+            ("service", "Optional declared service name from ~/.config/somewhere/routes."),
+            ("port", "Optional guest web port (1024..=65535); overrides or selects the route by port."),
+            ("provider", "Ingress provider kind (default tailscale-serve)."),
+            ("scope", "Audience scope: tailnet (default) or public."),
+            ("ttl_seconds", "Share lifetime in seconds between 60 and 86400 (default 3600)."),
+            ("block_dev_paths", "Block dev-introspection paths such as /.env, /.git, /@vite, and /actuator (default true)."),
+        ])
+        .cli(CliHint {
+            path: Some(vec!["ingress".into(), "share".into()]),
+            positional: vec!["machine".into()],
+            columns: Vec::new(),
+        })
+    }
+
+    async fn run(
+        &self,
+        args: Self::Input,
+        call: EffectCall<'_>,
+    ) -> Result<Ran<Self::Output>, Self::Failure> {
+        if let Some(port) = args.port
+            && port < 1024
+        {
+            return Err(IngressError::PortInvalid(port));
+        }
+        if !(MIN_SHARE_TTL_SECONDS..=MAX_SHARE_TTL_SECONDS).contains(&args.ttl_seconds) {
+            return Err(IngressError::TtlInvalid(args.ttl_seconds));
+        }
+        let provider = args.provider.trim();
+        let provider = if provider.is_empty() {
+            DEFAULT_SHARE_PROVIDER.to_owned()
+        } else {
+            provider.to_owned()
+        };
+        let req = ShareRequest {
+            attempt_key: format!("{}:{:?}", call.attempt.operation, call.attempt.restart),
+            machine: args.machine.trim().to_owned(),
+            service: args
+                .service
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            port: args.port,
+            provider,
+            scope: args.scope,
+            ttl_seconds: args.ttl_seconds,
+            block_dev_paths: args.block_dev_paths,
+        };
+        let outcome = self.runtime.share(req).await?;
+        let summary = format!(
+            "shared {}/{} at {} via {} until {}",
+            outcome.share.machine,
+            outcome.share.service,
+            outcome.share.url,
+            outcome.share.provider,
+            outcome.share.expires_at
+        );
+        let native = json!({
+            "share_id": outcome.share.share_id,
+            "machine": outcome.share.machine,
+            "service": outcome.share.service,
+            "port": outcome.share.port,
+            "provider": outcome.share.provider,
+            "url": outcome.share.url,
+            "expires_at": outcome.share.expires_at,
+        });
+        Ok(Ran::new(
+            Shared {
+                share: outcome.share,
+                rows: outcome.rows,
+            },
+            native,
+            summary,
+        ))
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "sw_verb::schemars")]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RevokeArguments {
+    /// Share ID to revoke (from `sw ingress shares` or `ingress.share.v1` output).
+    #[schemars(length(min = 1))]
+    pub(crate) share_id: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(crate = "sw_verb::schemars", transform = open)]
+pub(crate) struct Revoked {
+    #[schemars(schema_with = "string")]
+    pub(crate) share_id: String,
+    pub(crate) revoked: bool,
+    #[schemars(schema_with = "array")]
+    pub(crate) rows: Vec<ActiveShare>,
+}
+
+/// `ingress.revoke.v1`.
+pub(crate) struct Revoke {
+    pub(crate) runtime: Arc<dyn IngressRuntime>,
+}
+
+impl Verb for Revoke {
+    const NAME: &'static str = "ingress.revoke.v1";
+    type Input = RevokeArguments;
+    type Output = Revoked;
+    type Class = IdempotentWrite;
+    type Failure = IngressError;
+    type Mode = Plain;
+
+    fn describe() -> Described {
+        Described::new(
+            "Revoke an active ingress share immediately and tear down its external route and guarded loopback listener.",
+            "End an active mobile or colleague preview before its TTL expires.",
+        )
+        .example(json!({"share_id": "shr_01"}))
+        .arguments(&[("share_id", "Share ID to revoke.")])
+        .cli(CliHint {
+            path: Some(vec!["ingress".into(), "revoke".into()]),
+            positional: vec!["share_id".into()],
+            columns: Vec::new(),
+        })
+    }
+
+    async fn run(
+        &self,
+        args: Self::Input,
+        _call: EffectCall<'_>,
+    ) -> Result<Ran<Self::Output>, Self::Failure> {
+        let id = args.share_id.trim();
+        let outcome = self.runtime.revoke(id).await?;
+        let summary = if outcome.revoked {
+            format!("revoked ingress share {}", outcome.share_id)
+        } else {
+            format!("ingress share {} was already inactive", outcome.share_id)
+        };
+        let native = json!({
+            "share_id": outcome.share_id,
+            "revoked": outcome.revoked,
+        });
+        Ok(Ran::new(
+            Revoked {
+                share_id: outcome.share_id,
+                revoked: outcome.revoked,
+                rows: outcome.rows,
+            },
+            native,
+            summary,
+        ))
+    }
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[schemars(crate = "sw_verb::schemars")]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SweepArguments {}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(crate = "sw_verb::schemars", transform = open)]
+pub(crate) struct Swept {
+    #[schemars(schema_with = "string")]
+    pub(crate) source: &'static str,
+    #[schemars(schema_with = "array")]
+    pub(crate) revoked_ids: Vec<String>,
+    #[schemars(schema_with = "array")]
+    pub(crate) rows: Vec<ActiveShare>,
+}
+
+/// `ingress.shares.sweep.v1` (daemon-internal recurring TTL/Generation sweeper feeding `shares` View).
+pub(crate) struct SharesSweep {
+    pub(crate) runtime: Arc<dyn IngressRuntime>,
+}
+
+impl Verb for SharesSweep {
+    const NAME: &'static str = "ingress.shares.sweep.v1";
+    type Input = SweepArguments;
+    type Output = Swept;
+    type Class = RepeatableRead;
+    type Failure = IngressError;
+    type Mode = Plain;
+
+    fn describe() -> Described {
+        Described::new(
+            "Recurring background sweep that revokes expired or stale-Generation ingress shares and refreshes the shares View.",
+            "Started automatically by swd on boot; clients should read sw://views/shares instead of submitting this recurring capability directly.",
+        )
+        .avoid_when("Invoking interactively from CLI or MCP: submitting a recurring capability never settles; read sw://views/shares or run sw ingress shares.")
+        .example(json!({}))
+    }
+
+    async fn run(
+        &self,
+        _args: Self::Input,
+        _call: EffectCall<'_>,
+    ) -> Result<Ran<Self::Output>, Self::Failure> {
+        let outcome = self.runtime.sweep_shares().await?;
+        let summary = format!(
+            "swept {} expired/stale share(s); {} active share(s)",
+            outcome.revoked_ids.len(),
+            outcome.rows.len()
+        );
+        let native = json!({
+            "revoked": outcome.revoked_ids.len(),
+            "active": outcome.rows.len(),
+        });
+        Ok(Ran::new(
+            Swept {
+                source: "ingress-shares",
+                revoked_ids: outcome.revoked_ids,
+                rows: outcome.rows,
+            },
+            native,
+            summary,
+        ))
+    }
+}

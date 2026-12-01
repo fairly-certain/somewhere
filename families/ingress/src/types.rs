@@ -134,6 +134,93 @@ pub struct UnpinOutcome {
     pub previous_machine: Option<String>,
 }
 
+/// Network audience scope for an explicit ingress share.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    sw_verb::schemars::JsonSchema,
+)]
+#[schemars(crate = "sw_verb::schemars")]
+#[serde(rename_all = "snake_case")]
+pub enum ShareScope {
+    /// Reachable only by authenticated devices on the host's Tailnet (e.g. Tailscale Serve).
+    #[default]
+    Tailnet,
+    /// Reachable over the public internet via an explicitly configured public ingress provider.
+    Public,
+}
+
+/// One active time-bounded share published into the `shares` View.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveShare {
+    /// Stable fold key (`<authority>/<share_id>`).
+    pub key: String,
+    pub share_id: String,
+    pub authority: String,
+    pub machine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_generation: Option<String>,
+    pub service: String,
+    pub port: u16,
+    pub provider: String,
+    pub scope: ShareScope,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https_port: Option<u16>,
+    pub created_at: Timestamp,
+    pub expires_at: Timestamp,
+    #[serde(default = "default_true")]
+    pub block_dev_paths: bool,
+    /// True when the machine's current Generation changed or the share passed `expires_at`.
+    #[serde(default)]
+    pub stale: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Request passed to [`IngressRuntime::share`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareRequest {
+    pub attempt_key: String,
+    pub machine: String,
+    pub service: Option<String>,
+    pub port: Option<u16>,
+    pub provider: String,
+    pub scope: ShareScope,
+    pub ttl_seconds: u64,
+    pub block_dev_paths: bool,
+}
+
+/// Result of creating or refreshing an ingress share.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareOutcome {
+    pub share: ActiveShare,
+    pub rows: Vec<ActiveShare>,
+}
+
+/// Result of revoking an ingress share.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeOutcome {
+    pub share_id: String,
+    pub revoked: bool,
+    pub rows: Vec<ActiveShare>,
+}
+
+/// Result of sweeping expired or stale-Generation shares.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SweepOutcome {
+    pub revoked_ids: Vec<String>,
+    pub rows: Vec<ActiveShare>,
+}
+
 /// Composition-root hook implemented by `swd`'s local ingress proxy.
 pub trait IngressRuntime: Send + Sync {
     /// Observes local endpoints, bound ports, conflicts, and active pins.
@@ -149,4 +236,31 @@ pub trait IngressRuntime: Send + Sync {
 
     /// Releases any bare `localhost:<port>` pin.
     fn unpin(&self, port: u16) -> EffectFuture<'_, Result<UnpinOutcome, IngressError>>;
+
+    /// Exposes a running local machine's service through a pluggable ingress provider under a
+    /// time-bounded, Generation-fenced, path-filtered share.
+    fn share(
+        &self,
+        _request: ShareRequest,
+    ) -> EffectFuture<'_, Result<ShareOutcome, IngressError>> {
+        Box::pin(async {
+            Err(IngressError::ProviderUnavailable(
+                "ingress sharing is not configured on this daemon".into(),
+            ))
+        })
+    }
+
+    /// Revokes an active ingress share by ID.
+    fn revoke(&self, _share_id: &str) -> EffectFuture<'_, Result<RevokeOutcome, IngressError>> {
+        Box::pin(async {
+            Err(IngressError::ProviderUnavailable(
+                "ingress sharing is not configured on this daemon".into(),
+            ))
+        })
+    }
+
+    /// Sweeps expired or stale-Generation shares and returns the current `shares` View rows.
+    fn sweep_shares(&self) -> EffectFuture<'_, Result<SweepOutcome, IngressError>> {
+        Box::pin(async { Ok(SweepOutcome::default()) })
+    }
 }
