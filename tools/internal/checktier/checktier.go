@@ -771,6 +771,7 @@ func tsTestTargets(files []string) []string {
 			add("sdk/ts/provider-sdk/test")
 			add("sdk/ts/alchemy/test")
 			add("providers/compute")
+			add("providers/ingress")
 			add("providers/network")
 		case strings.HasPrefix(f, "clients/ts/"):
 			add("clients/ts/test")
@@ -778,6 +779,7 @@ func tsTestTargets(files []string) []string {
 		case strings.HasPrefix(f, "sdk/ts/provider-sdk/"):
 			add("sdk/ts/provider-sdk/test")
 			add("providers/compute")
+			add("providers/ingress")
 			add("providers/network")
 		case strings.HasPrefix(f, "sdk/ts/alchemy/"), strings.HasPrefix(f, "blueprints/"):
 			add("sdk/ts/alchemy/test")
@@ -785,6 +787,11 @@ func tsTestTargets(files []string) []string {
 			rest := strings.TrimPrefix(f, "providers/compute/")
 			if pkg, _, ok := strings.Cut(rest, "/"); ok && pkg != "" {
 				add("providers/compute/" + pkg + "/test")
+			}
+		case strings.HasPrefix(f, "providers/ingress/"):
+			rest := strings.TrimPrefix(f, "providers/ingress/")
+			if pkg, _, ok := strings.Cut(rest, "/"); ok && pkg != "" {
+				add("providers/ingress/" + pkg + "/test")
 			}
 		case strings.HasPrefix(f, "providers/network/"):
 			rest := strings.TrimPrefix(f, "providers/network/")

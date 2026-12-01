@@ -278,6 +278,7 @@ var rules = []rule{
 		return strings.HasPrefix(p, "clients/ts/") ||
 			strings.HasPrefix(p, "sdk/ts/") ||
 			strings.HasPrefix(p, "providers/compute/") ||
+			strings.HasPrefix(p, "providers/ingress/") ||
 			strings.HasPrefix(p, "providers/network/") ||
 			strings.HasPrefix(p, "testing/bench/") ||
 			strings.HasPrefix(p, "testing/provider-testcloud/") ||

@@ -714,11 +714,15 @@ func TestTypeScriptChangesArePlacedAndRunBunTest(t *testing.T) {
 		},
 		{
 			changed: []string{"package.json"},
-			want:    []string{"clients/ts/test", "providers/compute", "providers/network", "sdk/ts/alchemy/test", "sdk/ts/provider-sdk/test"},
+			want:    []string{"clients/ts/test", "providers/compute", "providers/ingress", "providers/network", "sdk/ts/alchemy/test", "sdk/ts/provider-sdk/test"},
 		},
 		{
 			changed: []string{"bun.lock"},
-			want:    []string{"clients/ts/test", "providers/compute", "providers/network", "sdk/ts/alchemy/test", "sdk/ts/provider-sdk/test"},
+			want:    []string{"clients/ts/test", "providers/compute", "providers/ingress", "providers/network", "sdk/ts/alchemy/test", "sdk/ts/provider-sdk/test"},
+		},
+		{
+			changed: []string{"providers/ingress/dns01-wildcard/src/provider.ts"},
+			want:    []string{"providers/ingress/dns01-wildcard/test"},
 		},
 		{
 			changed: []string{"evals/fixtures/gwr-two-branch/esm-verify.mjs"},
