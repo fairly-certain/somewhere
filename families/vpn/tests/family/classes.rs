@@ -124,6 +124,8 @@ impl laws::World for Observed {
             "held": *locked(&w.held),
             "corp_dns": *locked(&w.corp_dns),
             "off": *locked(&w.off),
+            "profiles": *locked(&w.profiles),
+            "default_profile": *locked(&w.default_profile),
         })
     }
 }
@@ -238,6 +240,91 @@ fn disconnected(w: &World) {
     *locked(&w.attempt) = "req-1".into();
 }
 
+fn sample_stored_profile(id: &str, state: &str) -> sw_family_vpn::StoredProfileRow {
+    sw_family_vpn::StoredProfileRow {
+        id: id.into(),
+        driver: sw_family_vpn::VpnDriver::OpenVpn,
+        placement: "userspace".into(),
+        default: id == "work",
+        state: state.into(),
+        switched_off: state == "off",
+        enabled: true,
+        remote: Some("vpn.example.com:1194".into()),
+        protocol: Some("udp".into()),
+        domains: vec!["corp.example.com".into()],
+        routes: Vec::new(),
+        dns: Vec::new(),
+        synthetic_prefix: None,
+        socks_addr: None,
+        http_addr: None,
+        mfa_mode: sw_family_vpn::VpnMfaMode::OtpPrompt,
+        has_config_file: true,
+        has_credentials: true,
+        username: Some("alice".into()),
+        attempt_id: None,
+        challenge_prompt: None,
+        problem: None,
+    }
+}
+
+fn seed_profile(w: &World) {
+    let mut profiles = locked(&w.profiles);
+    profiles.insert("work".into(), sample_stored_profile("work", "disconnected"));
+    *locked(&w.default_profile) = "work".into();
+}
+
+fn seed_connected_profile(w: &World) {
+    let mut profiles = locked(&w.profiles);
+    profiles.insert("work".into(), sample_stored_profile("work", "connected"));
+    *locked(&w.default_profile) = "work".into();
+}
+
+fn seed_two_profiles(w: &World) {
+    let mut profiles = locked(&w.profiles);
+    profiles.insert("work".into(), sample_stored_profile("work", "connected"));
+    profiles.insert(
+        "client".into(),
+        sample_stored_profile("client", "disconnected"),
+    );
+    *locked(&w.default_profile) = "work".into();
+}
+
+fn profile_upsert() -> Row {
+    Row::Write(vec![Case::new(json!({
+        "id": "work",
+        "driver": "openvpn",
+        "domains": ["corp.example.com"],
+        "mfa_mode": "otp_prompt",
+        "make_default": true
+    }))])
+}
+
+fn profile_connect() -> Row {
+    Row::Write(vec![
+        Case::new(json!({"id": "work"}))
+            .reply(reply(Some("123456")))
+            .varies(
+                "",
+                "a rerun finds the profile already connected and settles at once without asking",
+            ),
+    ])
+}
+
+fn profile_disconnect() -> Row {
+    Row::Write(vec![Case::new(json!({"id": "work"}))])
+}
+
+fn profile_switch_default() -> Row {
+    Row::Write(vec![Case::new(json!({"id": "client"}))])
+}
+
+fn profile_delete() -> Row {
+    Row::Write(vec![Case::new(json!({"id": "work"})).varies(
+        "",
+        "a rerun finds the profile already removed and reports deleted=false",
+    )])
+}
+
 /// The rows of the local placement where they differ from [`ENTRIES`].
 const LOCAL: &[Entry] = &[("vpn.setup.v1", setup, as_it_is)];
 
@@ -271,6 +358,20 @@ const ENTRIES: &[Entry] = &[
     ("vpn.off.v1", switch, as_it_is),
     ("vpn.on.v1", switch, as_it_is),
     ("vpn.connect.v1", connect, disconnected),
+    ("vpn.profiles.observe.v1", read, as_it_is),
+    ("vpn.profile.upsert.v1", profile_upsert, as_it_is),
+    ("vpn.profile.connect.v1", profile_connect, seed_profile),
+    (
+        "vpn.profile.disconnect.v1",
+        profile_disconnect,
+        seed_connected_profile,
+    ),
+    (
+        "vpn.profile.switch-default.v1",
+        profile_switch_default,
+        seed_two_profiles,
+    ),
+    ("vpn.profile.delete.v1", profile_delete, seed_profile),
 ];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

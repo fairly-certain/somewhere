@@ -39,6 +39,8 @@ const (
 	StateDisconnected TunnelState = "disconnected"
 	StateConnecting   TunnelState = "connecting"
 	StateConnected    TunnelState = "connected"
+	StateNeedsCode    TunnelState = "needs_code"
+	StateAuthFailed   TunnelState = "authentication_failed"
 	StateOff          TunnelState = "off"
 	StateFailed       TunnelState = "failed"
 )
@@ -61,6 +63,9 @@ type ProfileConfig struct {
 	SocksListen     string     `json:"socks_listen,omitempty" yaml:"socks_listen,omitempty"`
 	HTTPListen      string     `json:"http_listen,omitempty" yaml:"http_listen,omitempty"`
 	AuthKey         string     `json:"auth_key,omitempty" yaml:"auth_key,omitempty"`
+	AuthFile        string     `json:"auth_file,omitempty" yaml:"auth_file,omitempty"`
+	MFAMode         string     `json:"mfa_mode,omitempty" yaml:"mfa_mode,omitempty"`
+	Remote          string     `json:"remote,omitempty" yaml:"remote,omitempty"`
 	MTU             int        `json:"mtu,omitempty" yaml:"mtu,omitempty"`
 	Priority        int        `json:"priority,omitempty" yaml:"priority,omitempty"`
 	Enabled         bool       `json:"enabled" yaml:"enabled"`
@@ -102,8 +107,18 @@ type TunnelStatus struct {
 	SyntheticPrefix string      `json:"synthetic_prefix,omitempty"`
 	SocksAddr       string      `json:"socks_addr,omitempty"`
 	HTTPAddr        string      `json:"http_addr,omitempty"`
+	MFAMode         string      `json:"mfa_mode,omitempty"`
+	AttemptID       string      `json:"attempt_id,omitempty"`
+	ChallengePrompt string      `json:"challenge_prompt,omitempty"`
 	Problem         string      `json:"problem,omitempty"`
 	UpdatedAt       time.Time   `json:"updated_at"`
+}
+
+// InteractiveTunnel is an optional Tunnel extension for engines that accept
+// one-shot 2FA/OTP codes or dynamic challenge responses while connecting.
+type InteractiveTunnel interface {
+	Tunnel
+	SubmitCode(attemptID, code string) error
 }
 
 // Tunnel is one isolated VPN transport able to dial TCP/UDP targets and resolve

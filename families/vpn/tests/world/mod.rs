@@ -4,8 +4,10 @@
 //! Nothing here reaches a real gateway, tailnet or daemon.
 #![allow(dead_code, reason = "each test binary uses part of the world")]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+mod profiles;
 
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
@@ -153,6 +155,8 @@ pub(crate) struct World {
     pub(crate) host_placement: Mutex<Result<Placement, String>>,
     pub(crate) off: Mutex<bool>,
     pub(crate) record_error: Mutex<Option<String>>,
+    pub(crate) profiles: Mutex<BTreeMap<String, sw_family_vpn::StoredProfileRow>>,
+    pub(crate) default_profile: Mutex<String>,
 }
 
 impl Default for World {
@@ -186,6 +190,8 @@ impl Default for World {
             host_placement: Mutex::new(Ok(Placement::Native)),
             off: Mutex::new(false),
             record_error: Mutex::new(None),
+            profiles: Mutex::new(BTreeMap::new()),
+            default_profile: Mutex::new(String::new()),
         }
     }
 }
@@ -551,6 +557,7 @@ pub(crate) fn reach(placement: Placement, guards: bool, cli: bool, world: &Arc<W
         profiles: std::collections::BTreeMap::new(),
         default_vpn: "work".into(),
         multi_gateway: None,
+        profile_store: Some(Arc::new(profiles::FakeProfileStore(world.clone()))),
     }
 }
 

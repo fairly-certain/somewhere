@@ -20,6 +20,24 @@ use crate::protocol::{Action, Health, Request, Status};
 use crate::state::Reading;
 use crate::{Family, switch};
 
+/// Appends managed profile rows from `reach.profile_store` to `rows`, deduplicating by `kind`.
+async fn append_store_profiles(family: &Family, rows: &mut Vec<Value>) {
+    let Some(store) = &family.reach.profile_store else {
+        return;
+    };
+    let Ok(profiles) = store.list().await else {
+        return;
+    };
+    for prof in profiles {
+        let row = prof.to_view_row();
+        let kind = row.get("kind").and_then(Value::as_str);
+        if let Some(k) = kind {
+            rows.retain(|existing| existing.get("kind").and_then(Value::as_str) != Some(k));
+        }
+        rows.push(row);
+    }
+}
+
 /// Reads the gateway's status and records what the read found.
 pub(crate) async fn status(family: &Family, gateway: &Gateway) -> Result<Status, GatewayError> {
     let result = gateway
@@ -78,10 +96,12 @@ impl Verb for ObserveVpn {
                 }
                 None => Vec::new(),
             };
+            let mut rows = vec![json!({"kind": "placement", "placement": placement})];
+            append_store_profiles(family, &mut rows).await;
             return Ok(Ran::new(
                 VpnRead {
                     source: "vpn/none".into(),
-                    rows: vec![json!({"kind": "placement", "placement": placement})],
+                    rows,
                     conditions: conds,
                 },
                 json!({"mode": "none", "answered": true}),
@@ -124,10 +144,12 @@ impl Verb for ObserveVpn {
                 ),
                 None => Vec::new(),
             };
+            let mut rows = vec![json!({"kind": "placement", "placement": placement})];
+            append_store_profiles(family, &mut rows).await;
             return Ok(Ran::new(
                 VpnRead {
                     source: "vpn/external".into(),
-                    rows: vec![json!({"kind": "placement", "placement": placement})],
+                    rows,
                     conditions: conds,
                 },
                 json!({"mode": "external", "state": state, "targets": probes.len()}),
@@ -200,6 +222,7 @@ impl Verb for ObserveVpn {
                 }
             }));
         }
+        append_store_profiles(family, &mut rows).await;
         let state = family.known.state();
         let source = format!("vpn/{}", reach.placement);
         let summary = format!(

@@ -1,0 +1,168 @@
+//! In-memory [`VpnProfileStore`] backed by [`super::World`] for family class-law and golden tests.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use sw_family_vpn::{
+    ProfileConnectRequest, ProfileUpsertRequest, StoredProfileRow, VpnMfaMode, VpnProfileStore,
+};
+use sw_kernel::EffectFuture;
+
+use super::{World, locked};
+
+#[derive(Debug)]
+pub(crate) struct FakeProfileStore(pub(crate) Arc<World>);
+
+fn list_sorted(map: &BTreeMap<String, StoredProfileRow>, default: &str) -> Vec<StoredProfileRow> {
+    let mut out: Vec<StoredProfileRow> = map
+        .values()
+        .cloned()
+        .map(|mut r| {
+            r.default = r.id == default;
+            r
+        })
+        .collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+impl VpnProfileStore for FakeProfileStore {
+    fn list(&self) -> EffectFuture<'_, Result<Vec<StoredProfileRow>, String>> {
+        Box::pin(async move {
+            let map = locked(&self.0.profiles);
+            let def = locked(&self.0.default_profile);
+            Ok(list_sorted(&map, &def))
+        })
+    }
+
+    fn upsert(
+        &self,
+        req: ProfileUpsertRequest,
+    ) -> EffectFuture<'_, Result<(StoredProfileRow, Vec<StoredProfileRow>), String>> {
+        Box::pin(async move {
+            let mut map = locked(&self.0.profiles);
+            let mut def = locked(&self.0.default_profile);
+            if req.make_default || def.is_empty() {
+                *def = req.id.clone();
+            }
+            let row = StoredProfileRow {
+                id: req.id.clone(),
+                driver: req.driver,
+                placement: "userspace".into(),
+                default: *def == req.id,
+                state: "disconnected".into(),
+                switched_off: false,
+                enabled: req.enabled,
+                remote: req.target.clone(),
+                protocol: req.protocol.clone(),
+                domains: req.domains,
+                routes: req.routes,
+                dns: req.dns,
+                synthetic_prefix: req.synthetic_prefix,
+                socks_addr: req.socks_listen,
+                http_addr: req.http_listen,
+                mfa_mode: req.mfa_mode.unwrap_or(VpnMfaMode::Auto),
+                has_config_file: req.config_content.is_some() || req.config_file.is_some(),
+                has_credentials: req.username.is_some() || req.password.is_some(),
+                username: req.username,
+                attempt_id: None,
+                challenge_prompt: None,
+                problem: None,
+            };
+            map.insert(req.id.clone(), row.clone());
+            let all = list_sorted(&map, &def);
+            Ok((row, all))
+        })
+    }
+
+    fn delete(&self, id: &str) -> EffectFuture<'_, Result<(bool, Vec<StoredProfileRow>), String>> {
+        let id = id.to_owned();
+        Box::pin(async move {
+            let mut map = locked(&self.0.profiles);
+            let mut def = locked(&self.0.default_profile);
+            let existed = map.remove(&id).is_some();
+            if *def == id {
+                *def = map.keys().next().cloned().unwrap_or_default();
+            }
+            let all = list_sorted(&map, &def);
+            Ok((existed, all))
+        })
+    }
+
+    fn connect(
+        &self,
+        req: ProfileConnectRequest,
+    ) -> EffectFuture<'_, Result<(StoredProfileRow, Vec<StoredProfileRow>), String>> {
+        Box::pin(async move {
+            let mut map = locked(&self.0.profiles);
+            let def = locked(&self.0.default_profile);
+            let entry = map
+                .get_mut(&req.id)
+                .ok_or_else(|| format!("unknown VPN profile {:?}", req.id))?;
+            if entry.state == "connected" {
+                let row = entry.clone();
+                let all = list_sorted(&map, &def);
+                return Ok((row, all));
+            }
+            if req.code.is_some() {
+                entry.state = "connected".into();
+                entry.attempt_id = None;
+                entry.challenge_prompt = None;
+            } else {
+                entry.state = "needs_code".into();
+                entry.attempt_id = Some("req-1".into());
+                entry.challenge_prompt = Some("Enter 2FA code".into());
+            }
+            let row = entry.clone();
+            let all = list_sorted(&map, &def);
+            Ok((row, all))
+        })
+    }
+
+    fn poll_profile(&self, id: &str) -> EffectFuture<'_, Result<StoredProfileRow, String>> {
+        let id = id.to_owned();
+        Box::pin(async move {
+            let map = locked(&self.0.profiles);
+            map.get(&id)
+                .cloned()
+                .ok_or_else(|| format!("unknown VPN profile {id:?}"))
+        })
+    }
+
+    fn disconnect(
+        &self,
+        id: &str,
+    ) -> EffectFuture<'_, Result<(StoredProfileRow, Vec<StoredProfileRow>), String>> {
+        let id = id.to_owned();
+        Box::pin(async move {
+            let mut map = locked(&self.0.profiles);
+            let def = locked(&self.0.default_profile);
+            let entry = map
+                .get_mut(&id)
+                .ok_or_else(|| format!("unknown VPN profile {id:?}"))?;
+            entry.state = "off".into();
+            entry.switched_off = true;
+            entry.attempt_id = None;
+            let row = entry.clone();
+            let all = list_sorted(&map, &def);
+            Ok((row, all))
+        })
+    }
+
+    fn switch_default(
+        &self,
+        id: &str,
+    ) -> EffectFuture<'_, Result<(String, Vec<StoredProfileRow>), String>> {
+        let id = id.to_owned();
+        Box::pin(async move {
+            let map = locked(&self.0.profiles);
+            if !map.contains_key(&id) {
+                return Err(format!("unknown VPN profile {id:?}"));
+            }
+            let mut def = locked(&self.0.default_profile);
+            *def = id.clone();
+            let all = list_sorted(&map, &def);
+            Ok((id, all))
+        })
+    }
+}

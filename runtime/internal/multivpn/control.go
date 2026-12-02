@@ -12,8 +12,11 @@ import (
 )
 
 type controlRequest struct {
-	Action string `json:"action"`
-	VPN    string `json:"vpn,omitempty"`
+	Action    string         `json:"action"`
+	VPN       string         `json:"vpn,omitempty"`
+	Profile   *ProfileConfig `json:"profile,omitempty"`
+	AttemptID string         `json:"attempt_id,omitempty"`
+	Code      string         `json:"code,omitempty"`
 }
 
 // ServeControl serves the manager's HTTP control API over a Unix domain socket:
@@ -101,6 +104,30 @@ func ServeControl(ctx context.Context, socketPath string, manager *Manager) erro
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"default": manager.DefaultID()})
+		case "upsert":
+			if req.Profile == nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "profile is required for upsert"})
+				return
+			}
+			if err := manager.Upsert(*req.Profile); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			st, _ := manager.Status(req.Profile.ID)
+			writeJSON(w, http.StatusOK, map[string]any{"status": st, "default": manager.DefaultID()})
+		case "remove", "delete":
+			if err := manager.Remove(target); err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"removed": target, "default": manager.DefaultID()})
+		case "submit-code":
+			st, err := manager.SubmitCode(target, req.AttemptID, req.Code)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"status": st})
 		default:
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown action: " + req.Action})
 		}

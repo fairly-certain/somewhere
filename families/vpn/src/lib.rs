@@ -45,6 +45,8 @@ pub mod mode;
 mod observe;
 mod output;
 pub mod placement;
+pub mod profile_store;
+mod profile_verbs;
 pub mod profiles;
 pub mod protocol;
 mod release;
@@ -74,6 +76,10 @@ pub use gateway::{Gateway, GatewayError, NativeGateway, RemoteGateway};
 pub use host::{HostSteps, NativeHostSteps, RootWork, StepError};
 pub use mode::{ModeOptions, ProbeOutcome, TargetProber, TcpProber, VpnMode};
 pub use placement::Placement;
+pub use profile_store::{
+    ParsedVpnConfig, ProfileConnectRequest, ProfileUpsertRequest, StoredProfileRow, VpnMfaMode,
+    VpnProfileStore, parse_ovpn_config, parse_wireguard_config, validate_profile_id,
+};
 pub use profiles::{LiveProfileStatus, MultiGateway, VpnDriver, VpnProfileSpec};
 pub use state::{GatewayState, Known};
 
@@ -91,6 +97,12 @@ pub const SETUP: &str = setup::Compose::NAME;
 pub const UPGRADE: &str = upgrade::Upgrade::NAME;
 pub const GATEWAY_UPGRADE: &str = gateway_upgrade::GATEWAY_UPGRADE;
 pub const CHECK: &str = checklist::Checklist::NAME;
+pub const PROFILES_OBSERVE: &str = profile_verbs::ObserveProfiles::NAME;
+pub const PROFILE_UPSERT: &str = profile_verbs::UpsertProfile::NAME;
+pub const PROFILE_DELETE: &str = profile_verbs::DeleteProfile::NAME;
+pub const PROFILE_CONNECT: &str = profile_verbs::ConnectProfile::NAME;
+pub const PROFILE_DISCONNECT: &str = profile_verbs::DisconnectProfile::NAME;
+pub const PROFILE_SWITCH_DEFAULT: &str = profile_verbs::SwitchDefaultProfile::NAME;
 pub const VPN_VIEW: &str = "vpn";
 pub const RULES_VIEW: &str = "rules";
 pub const READINESS_VIEW: &str = "readiness";
@@ -140,6 +152,8 @@ pub struct Reach {
     pub default_vpn: String,
     /// Control socket of `sw-vpnd multi` when managing simultaneous userspace VPNs.
     pub multi_gateway: Option<MultiGateway>,
+    /// Composition-root store for user-managed multi-VPN profiles (`vpns.yaml` + `0600` configs).
+    pub profile_store: Option<Arc<dyn VpnProfileStore>>,
 }
 
 /// What the family's handlers share: what they reach and what they know of the gateway.
@@ -314,6 +328,19 @@ fn register_inner(
         composer.capability(complete(declare(verb, ADAPTER).options(|o| {
             o.timeout = SignedDuration::from_mins(1);
             o.recurring(every(60, 5, 120.0, None, source));
+            if let Ok(triggers) = [
+                PROFILE_UPSERT,
+                PROFILE_DELETE,
+                PROFILE_CONNECT,
+                PROFILE_DISCONNECT,
+                PROFILE_SWITCH_DEFAULT,
+            ]
+            .into_iter()
+            .map(name)
+            .collect::<Result<Vec<_>, _>>()
+            {
+                o.triggered_by = triggers;
+            }
             o.publishes = publishes;
         }))?);
         composer.fold(ViewDecl::new(
@@ -340,7 +367,17 @@ fn register_inner(
     }
     if has_gateway {
         let source = format!("vpn/{}", family.reach.placement);
-        let mut triggered_by = vec![name(CONNECT)?, name(OFF)?, name(ON)?, name(SETUP)?];
+        let mut triggered_by = vec![
+            name(CONNECT)?,
+            name(OFF)?,
+            name(ON)?,
+            name(SETUP)?,
+            name(PROFILE_UPSERT)?,
+            name(PROFILE_DELETE)?,
+            name(PROFILE_CONNECT)?,
+            name(PROFILE_DISCONNECT)?,
+            name(PROFILE_SWITCH_DEFAULT)?,
+        ];
         if remote {
             triggered_by.push(name(UPGRADE)?);
             if family.options.signed_gateway_upgrade {
@@ -440,6 +477,7 @@ fn register_inner(
             });
         }
     }
+    profile_verbs::register_profiles(composer, &family)?;
     if family.options.signed_gateway_upgrade && family.reach.placement == Placement::Remote {
         let verb = gateway_upgrade::GatewayUpgrade {
             family: family.clone(),

@@ -48,6 +48,54 @@
     "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
   },
   {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"id\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"id\"],\"type\":\"object\"}",
+    "input_digest": "sha256:edf9aab1fda640465c91e2a89ac6059b04e1f643957c3dd8e010e8075b5c5f95",
+    "name": "vpn.profile.connect.v1",
+    "output": "{\"properties\":{\"profile\":{\"type\":\"object\"},\"profiles\":{\"type\":\"array\"},\"rows\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:3e77bf58b3e8b6d51753716e5ea74e6fa4b72dee1d15ca830192f0a41e8845c3"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"id\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"id\"],\"type\":\"object\"}",
+    "input_digest": "sha256:edf9aab1fda640465c91e2a89ac6059b04e1f643957c3dd8e010e8075b5c5f95",
+    "name": "vpn.profile.delete.v1",
+    "output": "{\"properties\":{\"deleted\":{\"type\":\"boolean\"},\"id\":{\"type\":\"string\"},\"profiles\":{\"type\":\"array\"},\"rows\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:f069fa9ec1bf8713bdf0a1f16e8b5b11ac06fd06cafb70420bed0d0892de6984"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"id\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"id\"],\"type\":\"object\"}",
+    "input_digest": "sha256:edf9aab1fda640465c91e2a89ac6059b04e1f643957c3dd8e010e8075b5c5f95",
+    "name": "vpn.profile.disconnect.v1",
+    "output": "{\"properties\":{\"profile\":{\"type\":\"object\"},\"profiles\":{\"type\":\"array\"},\"rows\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:3e77bf58b3e8b6d51753716e5ea74e6fa4b72dee1d15ca830192f0a41e8845c3"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"id\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"id\"],\"type\":\"object\"}",
+    "input_digest": "sha256:edf9aab1fda640465c91e2a89ac6059b04e1f643957c3dd8e010e8075b5c5f95",
+    "name": "vpn.profile.switch-default.v1",
+    "output": "{\"properties\":{\"default_vpn\":{\"type\":\"string\"},\"profiles\":{\"type\":\"array\"},\"rows\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:6cb58316d581c3a13f1efd4989204e357022e0c2f4dff92b2548e75cb4390035"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"clear_credentials\":{\"default\":false,\"type\":\"boolean\"},\"config_content\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"config_file\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"dns\":{\"default\":[],\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"domains\":{\"default\":[],\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"driver\":{\"default\":\"openvpn\",\"enum\":[\"openvpn\",\"wireguard\",\"tailscale\",\"openconnect\",\"host-interface\"],\"type\":\"string\"},\"enabled\":{\"default\":true,\"type\":\"boolean\"},\"http_listen\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"id\":{\"minLength\":1,\"type\":\"string\"},\"make_default\":{\"default\":false,\"type\":\"boolean\"},\"mfa_mode\":{\"anyOf\":[{\"oneOf\":[{\"const\":\"auto\",\"type\":\"string\"},{\"const\":\"none\",\"type\":\"string\"},{\"const\":\"otp_prompt\",\"type\":\"string\"},{\"const\":\"static_challenge\",\"type\":\"string\"}]},{\"type\":\"null\"}],\"default\":null},\"mtu\":{\"default\":null,\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":[\"integer\",\"null\"]},\"passphrase\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"password\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"priority\":{\"default\":0,\"format\":\"int32\",\"type\":\"integer\"},\"protocol\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"routes\":{\"default\":[],\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"socks_listen\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"synthetic_prefix\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"target\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"username\":{\"default\":null,\"type\":[\"string\",\"null\"]}},\"required\":[\"id\"],\"type\":\"object\"}",
+    "input_digest": "sha256:793dab99c556ebbb624b11750da53c0467068c832369e17b480c055702b95125",
+    "name": "vpn.profile.upsert.v1",
+    "output": "{\"properties\":{\"profile\":{\"type\":\"object\"},\"profiles\":{\"type\":\"array\"},\"rows\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:3e77bf58b3e8b6d51753716e5ea74e6fa4b72dee1d15ca830192f0a41e8845c3"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "vpn.profiles.observe.v1",
+    "output": "{\"properties\":{\"profiles\":{\"type\":\"array\"},\"rows\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:78ec9255bd339f4bb3c2326ec5d0b8002d0fcc7fee83b6b8551edfc5c754dccf"
+  },
+  {
     "class": "reconcilable_write",
     "input": "{\"additionalProperties\":false,\"properties\":{\"action\":{\"enum\":[\"add\",\"remove\",\"exclude\",\"unexclude\"],\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"action\",\"name\"],\"type\":\"object\"}",
     "input_digest": "sha256:bad230f96638c519b0071d50ca45df409d2172fb32f5ec4e1c576e271bd70076",

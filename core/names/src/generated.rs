@@ -329,6 +329,18 @@ pub const VPN_OBSERVE_V1: &str = "vpn.observe.v1";
 pub const VPN_OFF_V1: &str = "vpn.off.v1";
 /// Turn the default or named VPN back on.
 pub const VPN_ON_V1: &str = "vpn.on.v1";
+/// Connect a named multi-VPN profile, asking the person for a one-shot 2FA code when required.
+pub const VPN_PROFILE_CONNECT_V1: &str = "vpn.profile.connect.v1";
+/// Disconnect and delete a named VPN profile and its private config/credentials files.
+pub const VPN_PROFILE_DELETE_V1: &str = "vpn.profile.delete.v1";
+/// Disconnect one named VPN profile without disturbing other simultaneous tunnels.
+pub const VPN_PROFILE_DISCONNECT_V1: &str = "vpn.profile.disconnect.v1";
+/// Switch the default fallback VPN profile without disconnecting other simultaneous tunnels.
+pub const VPN_PROFILE_SWITCH_DEFAULT_V1: &str = "vpn.profile.switch-default.v1";
+/// Create or update a named VPN profile (OpenVPN, WireGuard, OpenConnect, or Tailscale).
+pub const VPN_PROFILE_UPSERT_V1: &str = "vpn.profile.upsert.v1";
+/// List all configured multi-VPN profiles and their live connection states into the vpn View.
+pub const VPN_PROFILES_OBSERVE_V1: &str = "vpn.profiles.observe.v1";
 /// Add or remove a hostname rule or direct exception on the gateway, for every device.
 pub const VPN_RULE_CHANGE_V1: &str = "vpn.rule.change.v1";
 /// Read the gateway's hostname rules into the rules View.
@@ -556,6 +568,12 @@ pub const ALL: &[&str] = &[
     VPN_OBSERVE_V1,
     VPN_OFF_V1,
     VPN_ON_V1,
+    VPN_PROFILE_CONNECT_V1,
+    VPN_PROFILE_DELETE_V1,
+    VPN_PROFILE_DISCONNECT_V1,
+    VPN_PROFILE_SWITCH_DEFAULT_V1,
+    VPN_PROFILE_UPSERT_V1,
+    VPN_PROFILES_OBSERVE_V1,
     VPN_RULE_CHANGE_V1,
     VPN_RULES_OBSERVE_V1,
     VPN_SETUP_CLOUD_MACHINE_V1,

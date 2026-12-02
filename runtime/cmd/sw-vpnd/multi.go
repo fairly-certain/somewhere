@@ -31,12 +31,13 @@ func runMulti(ctx context.Context, args []string) error {
 		}
 		*configPath = filepath.Join(home, ".config", "somewhere", "vpns.yaml")
 	}
+	var cfg multivpn.MultiConfig
 	raw, err := os.ReadFile(*configPath)
 	if err != nil {
-		return fmt.Errorf("read multi-vpn config %s: %w", *configPath, err)
-	}
-	var cfg multivpn.MultiConfig
-	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("read multi-vpn config %s: %w", *configPath, err)
+		}
+	} else if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		if jErr := json.Unmarshal(raw, &cfg); jErr != nil {
 			return fmt.Errorf("parse multi-vpn config %s: %w", *configPath, err)
 		}

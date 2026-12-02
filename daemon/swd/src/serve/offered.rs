@@ -316,6 +316,12 @@ const P1_INGRESS: &[&str] = &[
     "ingress.share.v1",
     "ingress.shares.sweep.v1",
     "ingress.unpin.v1",
+    "vpn.profile.connect.v1",
+    "vpn.profile.delete.v1",
+    "vpn.profile.disconnect.v1",
+    "vpn.profile.switch-default.v1",
+    "vpn.profile.upsert.v1",
+    "vpn.profiles.observe.v1",
 ];
 /// Wave 4B removed org-specific QA family capabilities (now supplied by external packs).
 const W4_REMOVED_QA: &[&str] = &[

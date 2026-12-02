@@ -13,7 +13,19 @@ use sw_compute::{HttpRequest, Transfer, UnixHttp};
 use crate::placement::Placement;
 
 /// Tunnel engine backing one configured VPN profile.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    sw_verb::schemars::JsonSchema,
+)]
+#[schemars(crate = "sw_verb::schemars")]
 #[serde(rename_all = "lowercase")]
 pub enum VpnDriver {
     #[default]
@@ -81,6 +93,12 @@ pub struct LiveProfileStatus {
     #[serde(default)]
     pub http_addr: String,
     #[serde(default)]
+    pub mfa_mode: String,
+    #[serde(default)]
+    pub attempt_id: String,
+    #[serde(default)]
+    pub challenge_prompt: String,
+    #[serde(default)]
     pub problem: String,
 }
 
@@ -128,11 +146,34 @@ impl MultiGateway {
             .collect())
     }
 
-    /// Sends one control action (`up`, `down`, `switch-default`, `status`) for `vpn`.
+    /// Sends one control action (`up`, `down`, `switch-default`, `status`, `remove`) for `vpn`.
     pub async fn control(&self, action: &str, vpn: &str) -> Result<Value, String> {
-        let body = json!({"action": action, "vpn": vpn})
-            .to_string()
-            .into_bytes();
+        self.post_control(json!({"action": action, "vpn": vpn}), action)
+            .await
+    }
+
+    /// Hot-upserts one profile into a running `sw-vpnd multi` manager.
+    pub async fn upsert_profile(&self, profile: Value) -> Result<Value, String> {
+        self.post_control(json!({"action": "upsert", "profile": profile}), "upsert")
+            .await
+    }
+
+    /// Delivers a one-shot 2FA/OTP code to an interactive connecting tunnel.
+    pub async fn submit_code(
+        &self,
+        vpn: &str,
+        attempt_id: Option<&str>,
+        code: &str,
+    ) -> Result<Value, String> {
+        let mut payload = json!({"action": "submit-code", "vpn": vpn, "code": code});
+        if let Some(att) = attempt_id.filter(|s| !s.is_empty()) {
+            payload["attempt_id"] = json!(att);
+        }
+        self.post_control(payload, "submit-code").await
+    }
+
+    async fn post_control(&self, payload: Value, label: &str) -> Result<Value, String> {
+        let body = payload.to_string().into_bytes();
         let resp = self
             .http
             .request(HttpRequest {
@@ -150,12 +191,12 @@ impl MultiGateway {
         let text = String::from_utf8_lossy(&resp.body).into_owned();
         if resp.status != 200 {
             return Err(format!(
-                "multi-vpn {action} {vpn} failed ({}): {}",
+                "multi-vpn {label} failed ({}): {}",
                 resp.status,
                 text.trim()
             ));
         }
-        serde_json::from_str(&text).map_err(|e| format!("multi-vpn {action} invalid JSON: {e}"))
+        serde_json::from_str(&text).map_err(|e| format!("multi-vpn {label} invalid JSON: {e}"))
     }
 }
 

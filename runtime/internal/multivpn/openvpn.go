@@ -1,35 +1,65 @@
 package multivpn
 
 import (
+	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 )
 
-// OpenVPNTunnel bridges an existing per-instance OpenVPN native gateway control
-// socket (and optional local SOCKS5/HTTP forwarder) into the Multi-VPN router.
-type OpenVPNTunnel struct {
-	mu      sync.RWMutex
-	profile ProfileConfig
-	status  TunnelStatus
-	closed  bool
+type openvpnAuth struct {
+	Username   string `json:"username,omitempty"`
+	Password   string `json:"password,omitempty"`
+	Passphrase string `json:"passphrase,omitempty"`
 }
 
-// StartOpenVPN constructs a bridge to an OpenVPN gateway profile.
+// OpenVPNTunnel manages either a direct `.ovpn` OpenVPN process (driven over its
+// local Unix management socket with 2FA/OTP challenge support) or bridges an
+// existing per-instance OpenVPN gateway control socket / local SOCKS5 forwarder.
+type OpenVPNTunnel struct {
+	mu          sync.RWMutex
+	profile     ProfileConfig
+	status      TunnelStatus
+	closed      bool
+	mgmtSock    string
+	mgmtConn    net.Conn
+	mgmtWriteMu sync.Mutex
+	// pendingChallenge stores server CRV1 state_id when answering a dynamic 2FA challenge.
+	pendingChallenge string
+	pendingKind      string // "auth_otp", "crv1", or "private_key"
+	cancel           context.CancelFunc
+}
+
+// StartOpenVPN constructs a direct OpenVPN tunnel when ConfigFile is set, or
+// bridges an existing gateway control socket / SOCKS5 forwarder otherwise.
 func StartOpenVPN(ctx context.Context, profile ProfileConfig) (Tunnel, error) {
+	if strings.TrimSpace(profile.ConfigFile) != "" {
+		return startManagedOpenVPN(ctx, profile)
+	}
 	st := TunnelStatus{
 		ID:              profile.ID,
 		Driver:          DriverOpenVPN,
 		State:           StateDisconnected,
-		Endpoint:        profile.ControlSocket,
+		Endpoint:        firstNonEmpty(profile.Remote, profile.ControlSocket),
 		Domains:         append([]string(nil), profile.Domains...),
 		Routes:          append([]string(nil), profile.Routes...),
 		SyntheticPrefix: profile.SyntheticPrefix,
 		SocksAddr:       profile.SocksListen,
+		MFAMode:         profile.MFAMode,
 		UpdatedAt:       time.Now().UTC(),
 	}
 	if profile.ControlSocket != "" {
@@ -46,6 +76,334 @@ func StartOpenVPN(ctx context.Context, profile ProfileConfig) (Tunnel, error) {
 		profile: profile,
 		status:  st,
 	}, nil
+}
+
+func startManagedOpenVPN(ctx context.Context, profile ProfileConfig) (Tunnel, error) {
+	cfgPath := strings.TrimSpace(profile.ConfigFile)
+	if _, err := os.Stat(cfgPath); err != nil {
+		return nil, fmt.Errorf("vpn %q: openvpn config %s: %w", profile.ID, cfgPath, err)
+	}
+	bin, err := exec.LookPath("openvpn")
+	if err != nil {
+		return nil, fmt.Errorf("vpn %q: openvpn binary not found on PATH: %w", profile.ID, err)
+	}
+
+	sockDir := profile.StateDir
+	if strings.TrimSpace(sockDir) == "" {
+		sockDir = filepath.Dir(cfgPath)
+	}
+	if err := os.MkdirAll(sockDir, 0o700); err != nil {
+		return nil, fmt.Errorf("vpn %q: create state dir: %w", profile.ID, err)
+	}
+	// Keep Unix socket path short (< 100 bytes) for macOS/Linux sun_path limits.
+	mgmtSock := filepath.Join(os.TempDir(), fmt.Sprintf("sw-ovpn-%s-%s.sock", profile.ID, randomHex(4)))
+	_ = os.Remove(mgmtSock)
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	args := []string{
+		"--config", cfgPath,
+		"--management", mgmtSock, "unix",
+		"--management-query-passwords",
+		"--management-hold",
+		"--auth-nocache",
+		"--verb", "3",
+	}
+	var errBuf strings.Builder
+	procDone := make(chan error, 1)
+	go func() {
+		_, runErr := (runner.ExecRunner{}).Run(runCtx, runner.Command{
+			Name:   bin,
+			Args:   args,
+			Stderr: &cappedWriter{b: &errBuf, limit: 8192},
+		})
+		procDone <- runErr
+	}()
+
+	t := &OpenVPNTunnel{
+		profile:  profile,
+		mgmtSock: mgmtSock,
+		cancel:   cancel,
+		status: TunnelStatus{
+			ID:              profile.ID,
+			Driver:          DriverOpenVPN,
+			State:           StateConnecting,
+			Endpoint:        profile.Remote,
+			Domains:         append([]string(nil), profile.Domains...),
+			Routes:          append([]string(nil), profile.Routes...),
+			SyntheticPrefix: profile.SyntheticPrefix,
+			SocksAddr:       profile.SocksListen,
+			MFAMode:         profile.MFAMode,
+			UpdatedAt:       time.Now().UTC(),
+		},
+	}
+
+	conn, err := dialOpenVPNMgmt(ctx, mgmtSock)
+	if err != nil {
+		cancel()
+		_ = os.Remove(mgmtSock)
+		detail := strings.TrimSpace(errBuf.String())
+		if detail != "" {
+			return nil, fmt.Errorf("vpn %q: openvpn management socket failed: %w (%s)", profile.ID, err, detail)
+		}
+		return nil, fmt.Errorf("vpn %q: openvpn management socket failed: %w", profile.ID, err)
+	}
+	t.mgmtConn = conn
+	go t.runManagementLoop(conn)
+	go t.waitProcess(procDone, &errBuf)
+	return t, nil
+}
+
+func dialOpenVPNMgmt(ctx context.Context, sockPath string) (net.Conn, error) {
+	deadline := time.Now().Add(8 * time.Second)
+	var d net.Dialer
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		conn, err := d.DialContext(ctx, "unix", sockPath)
+		if err == nil {
+			return conn, nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return nil, fmt.Errorf("timed out waiting for %s", sockPath)
+}
+
+func (o *OpenVPNTunnel) sendMgmtLine(line string) error {
+	o.mgmtWriteMu.Lock()
+	defer o.mgmtWriteMu.Unlock()
+	if o.mgmtConn == nil {
+		return errors.New("openvpn management socket is not connected")
+	}
+	_, err := fmt.Fprintf(o.mgmtConn, "%s\r\n", line)
+	return err
+}
+
+func (o *OpenVPNTunnel) runManagementLoop(conn net.Conn) {
+	scanner := bufio.NewScanner(conn)
+	buf := make([]byte, 0, 16*1024)
+	scanner.Buffer(buf, 64*1024)
+	_ = o.sendMgmtLine("state on")
+	for scanner.Scan() {
+		o.handleMgmtLine(strings.TrimSpace(scanner.Text()))
+	}
+}
+
+func (o *OpenVPNTunnel) handleMgmtLine(line string) {
+	switch {
+	case strings.HasPrefix(line, ">HOLD:"):
+		_ = o.sendMgmtLine("hold release")
+	case strings.HasPrefix(line, ">STATE:"):
+		o.handleStateLine(line)
+	case strings.HasPrefix(line, ">PASSWORD:Need 'Auth'"):
+		o.handleAuthPrompt(line)
+	case strings.HasPrefix(line, ">PASSWORD:Need 'Private Key'"):
+		o.handlePrivateKeyPrompt()
+	case strings.HasPrefix(line, ">PASSWORD:Verification Failed"):
+		o.mu.Lock()
+		o.status.State = StateAuthFailed
+		o.status.AttemptID = ""
+		o.status.ChallengePrompt = ""
+		o.status.Problem = "OpenVPN authentication failed — check credentials or enter a fresh 2FA code"
+		o.status.UpdatedAt = time.Now().UTC()
+		o.mu.Unlock()
+	}
+}
+
+func (o *OpenVPNTunnel) handleStateLine(line string) {
+	// Format: >STATE:timestamp,state_name,description,local_ip,remote_ip,...
+	parts := strings.Split(strings.TrimPrefix(line, ">STATE:"), ",")
+	if len(parts) < 2 {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	switch parts[1] {
+	case "CONNECTED":
+		o.status.State = StateConnected
+		o.status.AttemptID = ""
+		o.status.ChallengePrompt = ""
+		o.status.Problem = ""
+		if len(parts) >= 4 && strings.TrimSpace(parts[3]) != "" {
+			o.status.Addresses = []string{strings.TrimSpace(parts[3])}
+		}
+		if len(parts) >= 5 && strings.TrimSpace(parts[4]) != "" && o.status.Endpoint == "" {
+			o.status.Endpoint = strings.TrimSpace(parts[4])
+		}
+	case "CONNECTING", "WAIT", "AUTH", "GET_CONFIG", "ASSIGN_IP", "ADD_ROUTES", "RECONNECTING":
+		if o.status.State != StateNeedsCode {
+			o.status.State = StateConnecting
+		}
+	case "EXITING":
+		if !o.closed && o.status.State != StateAuthFailed {
+			o.status.State = StateDisconnected
+		}
+	}
+	o.status.UpdatedAt = time.Now().UTC()
+}
+
+func (o *OpenVPNTunnel) handleAuthPrompt(line string) {
+	// Check for OpenVPN Challenge-Response (CRV1:flags:state_id:base64_user:prompt).
+	if idx := strings.Index(line, "CRV1:"); idx >= 0 {
+		crv := strings.Trim(line[idx:], "'\" ")
+		stateID, prompt := parseCRV1Challenge(crv)
+		o.mu.Lock()
+		o.pendingChallenge = stateID
+		o.pendingKind = "crv1"
+		o.status.State = StateNeedsCode
+		o.status.AttemptID = "ovpn-" + randomHex(6)
+		o.status.ChallengePrompt = prompt
+		o.status.Problem = ""
+		o.status.UpdatedAt = time.Now().UTC()
+		o.mu.Unlock()
+		return
+	}
+
+	auth := o.loadAuth()
+	mfa := strings.ToLower(strings.TrimSpace(o.profile.MFAMode))
+	if mfa == "otp_prompt" || mfa == "static_challenge" {
+		o.mu.Lock()
+		o.pendingKind = "auth_otp"
+		o.status.State = StateNeedsCode
+		o.status.AttemptID = "ovpn-" + randomHex(6)
+		o.status.ChallengePrompt = "Enter your 2FA verification code for " + o.profile.ID
+		o.status.Problem = ""
+		o.status.UpdatedAt = time.Now().UTC()
+		o.mu.Unlock()
+		return
+	}
+
+	if auth.Username != "" {
+		_ = o.sendMgmtLine(fmt.Sprintf("username \"Auth\" %q", auth.Username))
+		_ = o.sendMgmtLine(fmt.Sprintf("password \"Auth\" %q", auth.Password))
+		return
+	}
+
+	o.mu.Lock()
+	o.status.State = StateAuthFailed
+	o.status.Problem = "OpenVPN requested Auth credentials but none are saved for this profile"
+	o.status.UpdatedAt = time.Now().UTC()
+	o.mu.Unlock()
+}
+
+func (o *OpenVPNTunnel) handlePrivateKeyPrompt() {
+	auth := o.loadAuth()
+	if auth.Passphrase != "" {
+		_ = o.sendMgmtLine(fmt.Sprintf("password \"Private Key\" %q", auth.Passphrase))
+		return
+	}
+	o.mu.Lock()
+	o.pendingKind = "private_key"
+	o.status.State = StateNeedsCode
+	o.status.AttemptID = "ovpn-" + randomHex(6)
+	o.status.ChallengePrompt = "Enter private key passphrase for " + o.profile.ID
+	o.status.UpdatedAt = time.Now().UTC()
+	o.mu.Unlock()
+}
+
+// SubmitCode satisfies InteractiveTunnel: delivers a one-shot 2FA code or passphrase
+// to OpenVPN's local management socket without persisting or logging the secret.
+func (o *OpenVPNTunnel) SubmitCode(attemptID, code string) error {
+	trimmed := strings.TrimSpace(code)
+	if trimmed == "" {
+		return errors.New("verification code must not be empty")
+	}
+	o.mu.Lock()
+	if o.closed {
+		o.mu.Unlock()
+		return fmt.Errorf("vpn %q is closed", o.profile.ID)
+	}
+	if o.status.State != StateNeedsCode {
+		o.mu.Unlock()
+		return fmt.Errorf("vpn %q is not waiting for a code (state: %s)", o.profile.ID, o.status.State)
+	}
+	if attemptID != "" && o.status.AttemptID != "" && attemptID != o.status.AttemptID {
+		o.mu.Unlock()
+		return fmt.Errorf("stale code attempt %q (current: %q)", attemptID, o.status.AttemptID)
+	}
+	kind := o.pendingKind
+	stateID := o.pendingChallenge
+	o.status.State = StateConnecting
+	o.status.AttemptID = ""
+	o.status.ChallengePrompt = ""
+	o.pendingKind = ""
+	o.pendingChallenge = ""
+	o.status.UpdatedAt = time.Now().UTC()
+	o.mu.Unlock()
+
+	auth := o.loadAuth()
+	switch kind {
+	case "crv1":
+		if auth.Username != "" {
+			_ = o.sendMgmtLine(fmt.Sprintf("username \"Auth\" %q", auth.Username))
+		}
+		resp := fmt.Sprintf("CRV1::%s::%s", stateID, trimmed)
+		return o.sendMgmtLine(fmt.Sprintf("password \"Auth\" %q", resp))
+	case "private_key":
+		return o.sendMgmtLine(fmt.Sprintf("password \"Private Key\" %q", trimmed))
+	default:
+		if auth.Username != "" {
+			_ = o.sendMgmtLine(fmt.Sprintf("username \"Auth\" %q", auth.Username))
+		}
+		if strings.EqualFold(o.profile.MFAMode, "static_challenge") {
+			// OpenVPN static-challenge encodes password + OTP as SCRV1:<b64(pass)>:<b64(code)>.
+			p64 := base64.StdEncoding.EncodeToString([]byte(auth.Password))
+			c64 := base64.StdEncoding.EncodeToString([]byte(trimmed))
+			return o.sendMgmtLine(fmt.Sprintf("password \"Auth\" %q", "SCRV1:"+p64+":"+c64))
+		}
+		return o.sendMgmtLine(fmt.Sprintf("password \"Auth\" %q", auth.Password+trimmed))
+	}
+}
+
+func (o *OpenVPNTunnel) loadAuth() openvpnAuth {
+	path := strings.TrimSpace(o.profile.AuthFile)
+	if path == "" {
+		return openvpnAuth{}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return openvpnAuth{}
+	}
+	var out openvpnAuth
+	_ = json.Unmarshal(raw, &out)
+	return out
+}
+
+func (o *OpenVPNTunnel) waitProcess(done <-chan error, errBuf *strings.Builder) {
+	err := <-done
+	o.mu.Lock()
+	if !o.closed {
+		if err != nil && o.status.State != StateAuthFailed {
+			o.status.State = StateFailed
+			msg := strings.TrimSpace(errBuf.String())
+			if msg != "" {
+				o.status.Problem = msg
+			} else {
+				o.status.Problem = err.Error()
+			}
+		} else if o.status.State != StateAuthFailed {
+			o.status.State = StateDisconnected
+		}
+		o.status.UpdatedAt = time.Now().UTC()
+	}
+	o.mu.Unlock()
+	if o.mgmtSock != "" {
+		_ = os.Remove(o.mgmtSock)
+	}
+}
+
+func parseCRV1Challenge(crv string) (stateID, prompt string) {
+	// CRV1:flags:state_id:base64_username:challenge_text
+	parts := strings.SplitN(crv, ":", 5)
+	if len(parts) >= 3 {
+		stateID = parts[2]
+	}
+	if len(parts) >= 5 && strings.TrimSpace(parts[4]) != "" {
+		prompt = strings.TrimSpace(parts[4])
+	} else {
+		prompt = "Enter your 2FA verification code"
+	}
+	return stateID, prompt
 }
 
 func probeOpenVPNSocket(ctx context.Context, socketPath string) (bool, string) {
@@ -75,22 +433,28 @@ func probeOpenVPNSocket(ctx context.Context, socketPath string) (bool, string) {
 	return true, ""
 }
 
-// DialContext forwards TCP connections through profile.SocksListen when configured.
+// DialContext forwards TCP connections through profile.SocksListen when configured,
+// or dials directly via OS routing when a direct OpenVPN tunnel is connected.
 func (o *OpenVPNTunnel) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	o.mu.RLock()
 	closed := o.closed
 	socksAddr := o.profile.SocksListen
+	hasConfig := strings.TrimSpace(o.profile.ConfigFile) != ""
 	o.mu.RUnlock()
 	if closed {
 		return nil, fmt.Errorf("vpn %q is closed", o.profile.ID)
 	}
-	if socksAddr == "" {
-		return nil, fmt.Errorf("vpn %q: openvpn profile has no local socks_listen forwarder configured", o.profile.ID)
+	if socksAddr != "" {
+		if network != "tcp" && network != "tcp4" && network != "tcp6" {
+			return nil, fmt.Errorf("vpn %q: openvpn forwarder supports TCP only, not %q", o.profile.ID, network)
+		}
+		return dialViaSOCKS5(ctx, socksAddr, address)
 	}
-	if network != "tcp" && network != "tcp4" && network != "tcp6" {
-		return nil, fmt.Errorf("vpn %q: openvpn forwarder supports TCP only, not %q", o.profile.ID, network)
+	if hasConfig {
+		var d net.Dialer
+		return d.DialContext(ctx, network, address)
 	}
-	return dialViaSOCKS5(ctx, socksAddr, address)
+	return nil, fmt.Errorf("vpn %q: openvpn profile has no local socks_listen forwarder configured", o.profile.ID)
 }
 
 // LookupHost returns the host string for remote resolution.
@@ -105,12 +469,63 @@ func (o *OpenVPNTunnel) Status() TunnelStatus {
 	return o.status
 }
 
-// Close marks the OpenVPN bridge closed.
+// Close shuts down the managed OpenVPN process (if any) and marks the tunnel closed.
 func (o *OpenVPNTunnel) Close() error {
 	o.mu.Lock()
 	o.closed = true
 	o.status.State = StateDisconnected
+	o.status.AttemptID = ""
+	o.status.ChallengePrompt = ""
 	o.status.UpdatedAt = time.Now().UTC()
+	cancel := o.cancel
+	conn := o.mgmtConn
+	sock := o.mgmtSock
 	o.mu.Unlock()
+
+	if conn != nil {
+		_ = o.sendMgmtLine("signal SIGTERM")
+		_ = conn.Close()
+	}
+	if cancel != nil {
+		cancel()
+	}
+	if sock != "" {
+		_ = os.Remove(sock)
+	}
 	return nil
+}
+
+type cappedWriter struct {
+	mu    sync.Mutex
+	b     *strings.Builder
+	limit int
+}
+
+func (c *cappedWriter) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.b.Len() < c.limit {
+		rem := c.limit - c.b.Len()
+		if len(p) > rem {
+			c.b.Write(p[:rem])
+		} else {
+			c.b.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }

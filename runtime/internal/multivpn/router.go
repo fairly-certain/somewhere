@@ -110,6 +110,124 @@ func (m *Manager) Add(profile ProfileConfig) error {
 	return nil
 }
 
+// Upsert registers a new VPN profile or replaces an existing profile's configuration
+// without disturbing unrelated active tunnels. If the updated profile was running,
+// its previous tunnel is closed cleanly so the next Up applies the new config.
+func (m *Manager) Upsert(profile ProfileConfig) error {
+	if err := profile.Validate(); err != nil {
+		return err
+	}
+	prefixes := make([]netip.Prefix, 0, len(profile.Routes))
+	for _, r := range profile.Routes {
+		p, err := netip.ParsePrefix(strings.TrimSpace(r))
+		if err != nil {
+			return err
+		}
+		prefixes = append(prefixes, p.Masked())
+	}
+	domains := make([]string, 0, len(profile.Domains))
+	for _, d := range profile.Domains {
+		cleaned := strings.ToLower(strings.Trim(strings.TrimSpace(d), "."))
+		if cleaned != "" {
+			domains = append(domains, cleaned)
+		}
+	}
+	var oldTunnel Tunnel
+	var oldStop context.CancelFunc
+	m.mu.Lock()
+	if raw := strings.TrimSpace(profile.SyntheticPrefix); raw != "" {
+		newPref := netip.MustParsePrefix(raw).Masked()
+		for otherID, existing := range m.vpns {
+			if otherID == profile.ID {
+				continue
+			}
+			if otherRaw := strings.TrimSpace(existing.profile.SyntheticPrefix); otherRaw != "" {
+				if existingPref, err := netip.ParsePrefix(otherRaw); err == nil && existingPref.Masked().Overlaps(newPref) {
+					m.mu.Unlock()
+					return fmt.Errorf("vpn %q synthetic_prefix %s overlaps vpn %q (%s)", profile.ID, newPref, otherID, existingPref.Masked())
+				}
+			}
+		}
+	}
+	if prev, exists := m.vpns[profile.ID]; exists {
+		oldTunnel = prev.tunnel
+		oldStop = prev.stopServers
+	}
+	m.vpns[profile.ID] = &managedVPN{
+		profile:   profile,
+		prefixes:  prefixes,
+		domains:   domains,
+		state:     StateDisconnected,
+		updatedAt: time.Now().UTC(),
+	}
+	if m.defaultID == "" {
+		m.defaultID = profile.ID
+	}
+	m.mu.Unlock()
+	if oldStop != nil {
+		oldStop()
+	}
+	if oldTunnel != nil {
+		_ = oldTunnel.Close()
+	}
+	return nil
+}
+
+// Remove disconnects and unregisters a VPN profile without disturbing other tunnels.
+func (m *Manager) Remove(id string) error {
+	m.mu.Lock()
+	entry, ok := m.vpns[id]
+	if !ok {
+		m.mu.Unlock()
+		return fmt.Errorf("%w: %s", ErrUnknownVPN, id)
+	}
+	tunnel := entry.tunnel
+	stop := entry.stopServers
+	delete(m.vpns, id)
+	if m.defaultID == id {
+		m.defaultID = ""
+		var ids []string
+		for k := range m.vpns {
+			ids = append(ids, k)
+		}
+		sort.Strings(ids)
+		if len(ids) > 0 {
+			m.defaultID = ids[0]
+		}
+	}
+	m.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	if tunnel != nil {
+		return tunnel.Close()
+	}
+	return nil
+}
+
+// SubmitCode delivers a one-shot 2FA/OTP code to an interactive connecting tunnel.
+func (m *Manager) SubmitCode(id, attemptID, code string) (TunnelStatus, error) {
+	m.mu.RLock()
+	entry, ok := m.vpns[id]
+	if !ok {
+		m.mu.RUnlock()
+		return TunnelStatus{}, fmt.Errorf("%w: %s", ErrUnknownVPN, id)
+	}
+	tunnel := entry.tunnel
+	m.mu.RUnlock()
+	if tunnel == nil {
+		return TunnelStatus{}, fmt.Errorf("vpn %q is not connecting", id)
+	}
+	interactive, ok := tunnel.(InteractiveTunnel)
+	if !ok {
+		return TunnelStatus{}, fmt.Errorf("vpn %q does not accept interactive 2FA codes", id)
+	}
+	if err := interactive.SubmitCode(attemptID, code); err != nil {
+		return TunnelStatus{}, err
+	}
+	return m.Status(id)
+}
+
 // Up starts one VPN profile independently without disturbing any other active VPN.
 func (m *Manager) Up(ctx context.Context, id string) (TunnelStatus, error) {
 	m.mu.Lock()
@@ -260,6 +378,9 @@ func (m *Manager) snapshotLocked(entry *managedVPN) TunnelStatus {
 		st.Domains = append([]string(nil), entry.profile.Domains...)
 		st.Routes = append([]string(nil), entry.profile.Routes...)
 		st.SyntheticPrefix = entry.profile.SyntheticPrefix
+		if st.MFAMode == "" {
+			st.MFAMode = entry.profile.MFAMode
+		}
 		if entry.socksList != nil {
 			st.SocksAddr = entry.socksList.Addr().String()
 		}
@@ -273,9 +394,11 @@ func (m *Manager) snapshotLocked(entry *managedVPN) TunnelStatus {
 		Driver:          entry.profile.Driver,
 		State:           entry.state,
 		Default:         entry.profile.ID == m.defaultID,
+		Endpoint:        entry.profile.Remote,
 		Domains:         append([]string(nil), entry.profile.Domains...),
 		Routes:          append([]string(nil), entry.profile.Routes...),
 		SyntheticPrefix: entry.profile.SyntheticPrefix,
+		MFAMode:         entry.profile.MFAMode,
 		Problem:         entry.problem,
 		UpdatedAt:       entry.updatedAt,
 	}

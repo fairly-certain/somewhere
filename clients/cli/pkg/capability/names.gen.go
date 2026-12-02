@@ -335,6 +335,18 @@ const (
 	VpnOffV1 = "vpn.off.v1"
 	// VpnOnV1 is vpn.on.v1: Turn the default or named VPN back on.
 	VpnOnV1 = "vpn.on.v1"
+	// VpnProfileConnectV1 is vpn.profile.connect.v1: Connect a named multi-VPN profile, asking the person for a one-shot 2FA code when required.
+	VpnProfileConnectV1 = "vpn.profile.connect.v1"
+	// VpnProfileDeleteV1 is vpn.profile.delete.v1: Disconnect and delete a named VPN profile and its private config/credentials files.
+	VpnProfileDeleteV1 = "vpn.profile.delete.v1"
+	// VpnProfileDisconnectV1 is vpn.profile.disconnect.v1: Disconnect one named VPN profile without disturbing other simultaneous tunnels.
+	VpnProfileDisconnectV1 = "vpn.profile.disconnect.v1"
+	// VpnProfileSwitchDefaultV1 is vpn.profile.switch-default.v1: Switch the default fallback VPN profile without disconnecting other simultaneous tunnels.
+	VpnProfileSwitchDefaultV1 = "vpn.profile.switch-default.v1"
+	// VpnProfileUpsertV1 is vpn.profile.upsert.v1: Create or update a named VPN profile (OpenVPN, WireGuard, OpenConnect, or Tailscale).
+	VpnProfileUpsertV1 = "vpn.profile.upsert.v1"
+	// VpnProfilesObserveV1 is vpn.profiles.observe.v1: List all configured multi-VPN profiles and their live connection states into the vpn View.
+	VpnProfilesObserveV1 = "vpn.profiles.observe.v1"
 	// VpnRuleChangeV1 is vpn.rule.change.v1: Add or remove a hostname rule or direct exception on the gateway, for every device.
 	VpnRuleChangeV1 = "vpn.rule.change.v1"
 	// VpnRulesObserveV1 is vpn.rules.observe.v1: Read the gateway's hostname rules into the rules View.
@@ -563,6 +575,12 @@ var All = []string{
 	VpnObserveV1,
 	VpnOffV1,
 	VpnOnV1,
+	VpnProfileConnectV1,
+	VpnProfileDeleteV1,
+	VpnProfileDisconnectV1,
+	VpnProfileSwitchDefaultV1,
+	VpnProfileUpsertV1,
+	VpnProfilesObserveV1,
 	VpnRuleChangeV1,
 	VpnRulesObserveV1,
 	VpnSetupCloudMachineV1,

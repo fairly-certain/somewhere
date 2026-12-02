@@ -299,16 +299,23 @@ pub fn reach(
         target,
         sw_contract::CONTRACT_VERSION,
     );
+    let mut companion_dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
         steps.companion_dirs.push(dir.to_path_buf());
+        companion_dirs.push(dir.to_path_buf());
     }
     if let Some(commit) = option_env!("SOMEWHERE_COMMIT").filter(|c| !c.is_empty()) {
         steps.build_commit = Some(commit.to_owned());
     }
     #[cfg(feature = "harness")]
     apply_harness_overrides(&mut steps);
+    let profile_store = Arc::new(crate::vpn_profiles::HostVpnProfileStore::new(
+        home,
+        clock.clone(),
+        companion_dirs,
+    ));
     Ok(Reach {
         placement,
         gateway,
@@ -326,6 +333,7 @@ pub fn reach(
         profiles,
         default_vpn,
         multi_gateway,
+        profile_store: Some(profile_store),
     })
 }
 

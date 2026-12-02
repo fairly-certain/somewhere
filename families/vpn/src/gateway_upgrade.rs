@@ -516,6 +516,7 @@ mod tests {
             profiles: BTreeMap::new(),
             default_vpn: "work".into(),
             multi_gateway: None,
+            profile_store: None,
         };
         let options = ModeOptions {
             signed_gateway_upgrade: signed,

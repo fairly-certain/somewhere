@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -468,5 +469,106 @@ func TestRegisterDriverOverridesFactory(t *testing.T) {
 	}
 	if !created.closed {
 		t.Fatal("expected custom tunnel to close on Down")
+	}
+}
+
+type stubInteractiveTunnel struct {
+	stubTunnel
+	state           TunnelState
+	attemptID       string
+	challengePrompt string
+	receivedCode    string
+}
+
+func (s *stubInteractiveTunnel) Status() TunnelStatus {
+	return TunnelStatus{
+		ID:              s.id,
+		Driver:          s.driver,
+		State:           s.state,
+		AttemptID:       s.attemptID,
+		ChallengePrompt: s.challengePrompt,
+	}
+}
+
+func (s *stubInteractiveTunnel) SubmitCode(attemptID, code string) error {
+	if attemptID != "" && attemptID != s.attemptID {
+		return errors.New("stale attempt")
+	}
+	s.receivedCode = code
+	s.state = StateConnected
+	s.attemptID = ""
+	return nil
+}
+
+func TestUpsertRemoveAndSubmitCode(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	mgr := NewManager()
+	var active *stubInteractiveTunnel
+	mgr.RegisterDriver(DriverOpenVPN, func(_ context.Context, profile ProfileConfig) (Tunnel, error) {
+		active = &stubInteractiveTunnel{
+			stubTunnel:      stubTunnel{id: profile.ID, driver: profile.Driver},
+			state:           StateNeedsCode,
+			attemptID:       "att-42",
+			challengePrompt: "Enter authenticator code",
+		}
+		return active, nil
+	})
+
+	if err := mgr.Upsert(ProfileConfig{
+		ID:      "corp",
+		Driver:  DriverOpenVPN,
+		MFAMode: "otp_prompt",
+		Domains: []string{"corp.internal"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := mgr.Up(ctx, "corp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.State != StateNeedsCode || st.AttemptID != "att-42" {
+		t.Fatalf("want needs_code att-42, got %+v", st)
+	}
+	st2, err := mgr.SubmitCode("corp", "att-42", "654321")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.State != StateConnected || active.receivedCode != "654321" {
+		t.Fatalf("want connected after submit-code, got %+v (code=%q)", st2, active.receivedCode)
+	}
+	if err := mgr.Remove("corp"); err != nil {
+		t.Fatal(err)
+	}
+	if !active.closed {
+		t.Fatal("expected tunnel to close on Remove")
+	}
+	if len(mgr.List()) != 0 {
+		t.Fatalf("want 0 profiles after Remove, got %d", len(mgr.List()))
+	}
+}
+
+func TestParseCRV1ChallengeAndMgmtTransitions(t *testing.T) {
+	t.Parallel()
+	stateID, prompt := parseCRV1Challenge("CRV1:R,E:abc123:dXNlcg==:Enter Google Authenticator Code")
+	if stateID != "abc123" || prompt != "Enter Google Authenticator Code" {
+		t.Fatalf("unexpected CRV1 parse: stateID=%q prompt=%q", stateID, prompt)
+	}
+
+	tun := &OpenVPNTunnel{
+		profile: ProfileConfig{ID: "work", Driver: DriverOpenVPN, MFAMode: "static_challenge"},
+		status:  TunnelStatus{ID: "work", Driver: DriverOpenVPN, State: StateConnecting},
+	}
+	tun.handleMgmtLine(">PASSWORD:Need 'Auth' username/password CRV1:R,E:st99:dXNlcg==:Enter 6-digit OTP")
+	st := tun.Status()
+	if st.State != StateNeedsCode || st.AttemptID == "" || st.ChallengePrompt != "Enter 6-digit OTP" {
+		t.Fatalf("expected needs_code from CRV1 prompt, got %+v", st)
+	}
+	tun.handleMgmtLine(">STATE:1700000000,CONNECTED,SUCCESS,10.8.0.5,203.0.113.10,1194")
+	st = tun.Status()
+	if st.State != StateConnected || len(st.Addresses) != 1 || st.Addresses[0] != "10.8.0.5" {
+		t.Fatalf("expected connected with IP 10.8.0.5, got %+v", st)
 	}
 }
