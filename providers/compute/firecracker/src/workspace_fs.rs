@@ -6,7 +6,8 @@
 //! patch or a warm exec is never sent again: its connection may have ended after the guest
 //! ran it, so the caller is told the outcome is unknown and reads before it retries.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use sw_compute::workspace_fs::{
@@ -33,9 +34,24 @@ const EXEC_SLACK: Duration = Duration::from_secs(5);
 pub(crate) struct FirecrackerFs {
     pub(crate) provider: Arc<Firecracker>,
     pub(crate) fallback: ExecutorFsFallback,
+    /// Cache of `(machine_name -> Target)` for machines currently holding a live
+    /// [`SlotKind::Live`] session in [`MuxPool`], skipping redundant `GET /v1/observations` IPC
+    /// calls on the warm fast path. Invalidated on eviction, teardown, or transport error.
+    targets: Mutex<HashMap<String, Target>>,
+}
+
+impl FirecrackerFs {
+    pub(crate) fn new(provider: Arc<Firecracker>, fallback: ExecutorFsFallback) -> Self {
+        Self {
+            provider,
+            fallback,
+            targets: Mutex::new(HashMap::new()),
+        }
+    }
 }
 
 /// A running machine a call goes to.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Target {
     pub(crate) key: BootKey,
     pub(crate) user: String,
@@ -211,6 +227,28 @@ impl FirecrackerFs {
         &self.provider.workspace
     }
 
+    fn cached_target(&self, name: &str) -> Option<Target> {
+        self.targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .cloned()
+    }
+
+    fn cache_target(&self, name: &str, target: Target) {
+        self.targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.to_owned(), target);
+    }
+
+    fn invalidate_target(&self, name: &str) {
+        self.targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(name);
+    }
+
     /// The running machine `name` names, or its state. A machine that is not running loses
     /// its session and is never started.
     async fn locate(&self, name: &str) -> Result<Result<Target, MachineState>, ProviderError> {
@@ -219,6 +257,7 @@ impl FirecrackerFs {
             message: e.to_string(),
         };
         let Some(found) = self.provider.find_for_exec(name).await.map_err(unread)? else {
+            self.invalidate_target(name);
             return Err(ProviderRefusal::new(
                 reason::SW_PROVIDER_TARGET_ABSENT,
                 format!("{} lists no machine {name}", self.provider.id),
@@ -230,9 +269,11 @@ impl FirecrackerFs {
         let current = state(&found.state);
         if current != MachineState::Running {
             self.pool().evict(&machine_id);
+            self.invalidate_target(name);
             return Ok(Err(current));
         }
         let Some(user) = found.machine.guest_user.clone() else {
+            self.invalidate_target(name);
             return Err(ProviderRefusal::new(
                 reason::SW_PROVIDER_FAILED,
                 format!("the runtime names no guest user for {name}"),
@@ -252,11 +293,11 @@ impl FirecrackerFs {
 
     /// Runs `request` over v2 on its own thread, or answers that the fallback must.
     ///
-    /// When a live v2 session is already pooled for the machine's cached runtime ID, the call
-    /// runs directly on that warm session without calling `GET /v1/observations?machine=<id>`
-    /// (which live-probes systemd and vsock in `sw-machined`). If the warm session is absent,
-    /// closed, or drops mid-call on an idempotent verb, this falls back to `locate()` +
-    /// `exchange()` within the caller's remaining deadline.
+    /// When a live v2 session is already pooled for the machine's cached [`Target`], the call
+    /// runs directly on that warm session without calling `GET /v1/observations` (which
+    /// live-probes systemd and vsock in `sw-machined`). If the warm session is absent, evicted,
+    /// closed, or drops mid-call, the cached `Target` is invalidated and this falls back to
+    /// `locate()` + `exchange_attempts()` within the caller's remaining deadline.
     async fn over_v2<M>(
         &self,
         machine: &str,
@@ -277,17 +318,18 @@ impl FirecrackerFs {
             .unwrap_or(jiff::Timestamp::MAX);
         let mut remaining_timeout = timeout;
         let mut max_attempts = if idempotent { 2 } else { 1 };
-        if let Some(machine_id) = self.provider.cached_exec_id(machine) {
-            match pool.try_lease_warm(&machine_id) {
+        if let Some(target) = self.cached_target(machine) {
+            match pool.try_lease_warm_for(&target.key) {
                 Err(error) => {
+                    self.invalidate_target(machine);
                     return Err(map_pool_error(M::NAME, machine, timeout, error));
                 }
                 Ok(Some(lease)) => {
                     let left =
                         remaining(pool.clock().as_ref(), deadline, M::NAME, machine, timeout)?;
-                    let name = machine.to_owned();
+                    let name = target.name.clone();
                     let pool_for_call = Arc::clone(&pool);
-                    let id_for_call = machine_id.clone();
+                    let id_for_call = target.key.machine_id.clone();
                     let (result, returned) = blocking("fc-guest-v2", move || {
                         let res = invoke_on_lease(&lease, &name, &request, timeout, left);
                         if matches!(res, Ok(InvokeResult::Lost(_))) {
@@ -296,13 +338,21 @@ impl FirecrackerFs {
                         drop(lease);
                         (res, request)
                     })
-                    .await;
+                    .await
+                    .map_err(|err| {
+                        self.invalidate_target(machine);
+                        err.into_provider_error()
+                    })?;
                     request = returned;
-                    match result? {
-                        InvokeResult::Outcome(outcome) => {
+                    match result {
+                        Ok(InvokeResult::Outcome(outcome)) => {
+                            if matches!(outcome, Outcome::Fallback) || !pool.is_live(&target.key) {
+                                self.invalidate_target(machine);
+                            }
                             return Ok(WorkspaceFsReply::Ok(outcome));
                         }
-                        InvokeResult::Lost(lost) => {
+                        Ok(InvokeResult::Lost(lost)) => {
+                            self.invalidate_target(machine);
                             if !idempotent {
                                 return Err(ProviderError::Failed {
                                     reason: reason::SW_PROVIDER_FAILED,
@@ -321,27 +371,54 @@ impl FirecrackerFs {
                             )?;
                             max_attempts = 1;
                         }
+                        Err(err) => {
+                            if !pool.is_live(&target.key) {
+                                self.invalidate_target(machine);
+                            }
+                            return Err(err);
+                        }
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    self.invalidate_target(machine);
+                }
             }
         }
         let target = match self.locate(machine).await? {
             Ok(target) => target,
             Err(state) => return Ok(WorkspaceFsReply::NotRunning(state)),
         };
+        let target_for_call = target.clone();
+        let pool_for_call = Arc::clone(&pool);
         let outcome = blocking("fc-guest-v2", move || {
             exchange_attempts(
-                &pool,
-                &target,
+                &pool_for_call,
+                &target_for_call,
                 &request,
                 remaining_timeout,
                 idempotent,
                 max_attempts,
             )
         })
-        .await?;
-        Ok(WorkspaceFsReply::Ok(outcome))
+        .await
+        .map_err(|err| {
+            self.invalidate_target(machine);
+            err.into_provider_error()
+        })?;
+        match outcome {
+            Ok(outcome) => {
+                if matches!(outcome, Outcome::Reply(_)) && pool.is_live(&target.key) {
+                    self.cache_target(machine, target);
+                } else {
+                    self.invalidate_target(machine);
+                }
+                Ok(WorkspaceFsReply::Ok(outcome))
+            }
+            Err(err) => {
+                self.invalidate_target(machine);
+                Err(err)
+            }
+        }
     }
 }
 
@@ -473,5 +550,324 @@ impl WorkspaceFs for FirecrackerFs {
             timeout,
             false
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::io::Write;
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    use serde_json::json;
+    use sw_compute::{HttpRequest, HttpResponse, InstanceId, ManualClock, ProcessError, UnixHttp};
+    use sw_guest_protocol::frame;
+    use sw_guest_protocol::mux::MuxClient;
+    use sw_guest_protocol::v2::{self, Assembler, CALL, RESULT};
+    use sw_guest_protocol::wire::{ReadRequest as WireReadRequest, ReadResponse, Wire};
+    use sw_kernel_types::EffectFuture;
+
+    use super::*;
+    use crate::client::Runtime;
+    use crate::guest::GuestChannel;
+    use crate::pool::{Dial, DialError};
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        struct Notify {
+            woken: Mutex<bool>,
+            cv: Condvar,
+        }
+        impl Wake for Notify {
+            fn wake(self: Arc<Self>) {
+                *self.woken.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                self.cv.notify_all();
+            }
+        }
+        let notify = Arc::new(Notify {
+            woken: Mutex::new(false),
+            cv: Condvar::new(),
+        });
+        let waker = Waker::from(Arc::clone(&notify));
+        let mut cx = Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => return out,
+                Poll::Pending => {
+                    let guard = notify.woken.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut guard = notify
+                        .cv
+                        .wait_while(guard, |w| !*w)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    *guard = false;
+                }
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct CountingRuntime {
+        observation_calls: AtomicUsize,
+    }
+
+    impl UnixHttp for CountingRuntime {
+        fn request(
+            &self,
+            request: HttpRequest,
+        ) -> EffectFuture<'_, Result<HttpResponse, ProcessError>> {
+            let body = match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/v1/status") => json!({
+                    "protocol": 1,
+                    "registry_schema": 72,
+                    "capabilities": crate::wire::NEEDED,
+                }),
+                ("GET", path) if path.starts_with("/v1/observations") => {
+                    self.observation_calls.fetch_add(1, Ordering::SeqCst);
+                    let machine = json!({
+                        "machine": {
+                            "id": "face0000000000000000000000000078",
+                            "created_at": "2026-11-07T09:00:00Z",
+                            "architecture": "amd64",
+                            "guest_user": "dev",
+                            "spec": {"name": "int-1"}
+                        },
+                        "state": "running",
+                        "desired": "running",
+                        "attempt_id": "attempt-1"
+                    });
+                    json!({
+                        "started_at": "2026-11-26T09:00:00Z",
+                        "completed_at": "2026-11-26T09:00:00Z",
+                        "machines": [machine]
+                    })
+                }
+                (method, path) => {
+                    let message = format!("unexpected {method} {path}");
+                    return Box::pin(async move {
+                        Err(ProcessError::Io {
+                            program: "counting".into(),
+                            message,
+                        })
+                    });
+                }
+            };
+            Box::pin(async move {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: body.to_string().into_bytes(),
+                })
+            })
+        }
+    }
+
+    struct ScriptedDial {
+        dials: AtomicUsize,
+        hang_up_next: AtomicBool,
+        guests: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    }
+
+    impl ScriptedDial {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                dials: AtomicUsize::new(0),
+                hang_up_next: AtomicBool::new(false),
+                guests: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn join_guests(&self) {
+            for handle in
+                std::mem::take(&mut *self.guests.lock().unwrap_or_else(PoisonError::into_inner))
+            {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Dial for Arc<ScriptedDial> {
+        fn dial(
+            &self,
+            _key: &BootKey,
+            user: &str,
+            _timeout: Duration,
+        ) -> Result<MuxClient, DialError> {
+            let index = self.dials.fetch_add(1, Ordering::SeqCst);
+            let (host, guest) = UnixStream::pair()
+                .map_err(|e| DialError::Pool(PoolError::Transport(e.to_string())))?;
+            let mut reader = guest
+                .try_clone()
+                .map_err(|e| DialError::Pool(PoolError::Transport(e.to_string())))?;
+            let mut writer = guest;
+            let dial = Arc::clone(self);
+            self.guests
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(std::thread::spawn(move || {
+                    let Ok((frame::REQUEST, _)) = frame::read_frame(&mut reader) else {
+                        return;
+                    };
+                    let ready = v2::encode_ready("test", b"boot", v2::CAPABILITIES);
+                    if frame::write_frame(&mut writer, frame::READY, &ready).is_err()
+                        || writer.flush().is_err()
+                    {
+                        return;
+                    }
+                    let mut assembler = Assembler::new();
+                    while let Ok((header, data)) = v2::read_frame(&mut reader) {
+                        let Ok(Some((stream, CALL, _data))) = assembler.push(header, data) else {
+                            continue;
+                        };
+                        if dial.hang_up_next.swap(false, Ordering::SeqCst) {
+                            return;
+                        }
+                        let reply = ReadResponse {
+                            total_bytes: index as u64,
+                            ..ReadResponse::default()
+                        }
+                        .encode();
+                        if v2::write_message(&mut writer, stream, RESULT, &reply).is_err()
+                            || writer.flush().is_err()
+                        {
+                            return;
+                        }
+                    }
+                }));
+            let mut h_reader = host
+                .try_clone()
+                .map_err(|e| DialError::Pool(PoolError::Transport(e.to_string())))?;
+            let mut h_writer = host
+                .try_clone()
+                .map_err(|e| DialError::Pool(PoolError::Transport(e.to_string())))?;
+            let ready = MuxClient::handshake(
+                &mut h_reader,
+                &mut h_writer,
+                &MuxClient::session_request(user, ""),
+            )
+            .map_err(|e| DialError::Pool(PoolError::Transport(e.to_string())))?;
+            MuxClient::from_parts(
+                h_reader,
+                h_writer,
+                ready,
+                Some(Box::new(move || {
+                    let _ = host.shutdown(Shutdown::Both);
+                })),
+            )
+            .map_err(|e| DialError::Pool(PoolError::Transport(e.to_string())))
+        }
+    }
+
+    #[test]
+    fn target_cache_skips_observations_while_live_and_invalidates_on_eviction_or_transport_error() {
+        let clock = Arc::new(ManualClock::new("2026-11-26T09:00:00Z".parse().unwrap()));
+        let runtime_http = Arc::new(CountingRuntime {
+            observation_calls: AtomicUsize::new(0),
+        });
+        let dial = ScriptedDial::new();
+        let pool = Arc::new(MuxPool::new(Box::new(Arc::clone(&dial)), clock.clone()));
+        let provider = Arc::new(Firecracker {
+            id: InstanceId::new("fc-test").unwrap(),
+            runtime: Runtime::new(
+                runtime_http.clone(),
+                PathBuf::from("/fake.sock"),
+                clock.clone(),
+            ),
+            clock: clock.clone(),
+            configured: BTreeSet::new(),
+            guest: GuestChannel {
+                socket: PathBuf::from("/fake.sock"),
+            },
+            generation: Mutex::new(None),
+            runtime_known: std::sync::atomic::AtomicBool::new(false),
+            exec_ids: Mutex::new(HashMap::new()),
+            guest_versions: Mutex::new(HashMap::new()),
+            machine_metadata: Mutex::new(HashMap::new()),
+            metadata_path: None,
+            metadata_persist: None,
+            workspace: Arc::clone(&pool),
+        });
+        let fs = FirecrackerFs::new(
+            provider.clone(),
+            ExecutorFsFallback::new(provider).with_clock(clock),
+        );
+
+        // 1. Cold call: observes runtime once, dials once, caches Target for "int-1".
+        let first = block_on(fs.over_v2(
+            "int-1",
+            WireReadRequest::default(),
+            Duration::from_secs(5),
+            true,
+        ))
+        .unwrap();
+        assert!(matches!(
+            first,
+            WorkspaceFsReply::Ok(Outcome::Reply(ref r)) if r.total_bytes == 0
+        ));
+        assert_eq!(runtime_http.observation_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dial.dials.load(Ordering::SeqCst), 1);
+        assert!(fs.cached_target("int-1").is_some());
+
+        // 2. Subsequent fast-path calls hit cached Target + SlotKind::Live with ZERO extra
+        //    `GET /v1/observations` IPC calls and ZERO extra dials.
+        for _ in 0..5 {
+            let warm = block_on(fs.over_v2(
+                "int-1",
+                WireReadRequest::default(),
+                Duration::from_secs(5),
+                true,
+            ))
+            .unwrap();
+            assert!(matches!(
+                warm,
+                WorkspaceFsReply::Ok(Outcome::Reply(ref r)) if r.total_bytes == 0
+            ));
+        }
+        assert_eq!(runtime_http.observation_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dial.dials.load(Ordering::SeqCst), 1);
+
+        // 3. Evicting the session from MuxPool invalidates the cached Target and forces a fresh
+        //    observation + dial on the next call.
+        pool.evict("face0000000000000000000000000078");
+        let after_evict = block_on(fs.over_v2(
+            "int-1",
+            WireReadRequest::default(),
+            Duration::from_secs(5),
+            true,
+        ))
+        .unwrap();
+        assert!(matches!(
+            after_evict,
+            WorkspaceFsReply::Ok(Outcome::Reply(ref r)) if r.total_bytes == 1
+        ));
+        assert_eq!(runtime_http.observation_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(dial.dials.load(Ordering::SeqCst), 2);
+        assert!(fs.cached_target("int-1").is_some());
+
+        // 4. A transport hang-up on the warm fast path invalidates the cached Target and recovers
+        //    on idempotent calls via fresh locate() + re-dial.
+        dial.hang_up_next.store(true, Ordering::SeqCst);
+        let after_drop = block_on(fs.over_v2(
+            "int-1",
+            WireReadRequest::default(),
+            Duration::from_secs(5),
+            true,
+        ))
+        .unwrap();
+        assert!(matches!(
+            after_drop,
+            WorkspaceFsReply::Ok(Outcome::Reply(ref r)) if r.total_bytes == 2
+        ));
+        assert_eq!(runtime_http.observation_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(dial.dials.load(Ordering::SeqCst), 3);
+        assert!(fs.cached_target("int-1").is_some());
+
+        drop(fs);
+        drop(pool);
+        dial.join_guests();
     }
 }

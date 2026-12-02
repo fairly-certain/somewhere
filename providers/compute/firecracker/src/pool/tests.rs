@@ -432,6 +432,7 @@ fn launch_changed_from_runtime_surfaces_error_and_never_falls_back() {
 
 #[test]
 fn idle_timer_is_measured_from_last_call_release() {
+    assert_eq!(IDLE, SignedDuration::from_secs(180));
     let dial = FakeDial::new(V2);
     let (pool, clock) = pool_of(Box::new(Arc::clone(&dial)));
     assert_eq!(total(read_call(&pool, "attempt-1").unwrap()), 0);
@@ -458,6 +459,24 @@ fn idle_timer_is_measured_from_last_call_release() {
     dial.join_guests();
     assert_eq!(total(read_call(&pool, "attempt-1").unwrap()), 1);
     drop(pool);
+    dial.join_guests();
+}
+
+#[test]
+fn pool_idle_timeout_can_be_overridden_in_tests() {
+    let dial = FakeDial::new(V2);
+    let clock = Arc::new(sw_compute::ManualClock::new(
+        "2026-11-26T09:00:00Z".parse().unwrap(),
+    ));
+    let pool = Arc::new(
+        MuxPool::new(Box::new(Arc::clone(&dial)), clock.clone())
+            .with_idle(SignedDuration::from_secs(10)),
+    );
+    assert_eq!(total(read_call(&pool, "attempt-1").unwrap()), 0);
+    clock.advance(SignedDuration::from_secs(9));
+    assert_eq!(pool.reap(), 1);
+    clock.advance(SignedDuration::from_secs(1));
+    assert_eq!(pool.reap(), 0);
     dial.join_guests();
 }
 

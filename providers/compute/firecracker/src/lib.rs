@@ -241,11 +241,10 @@ fn build(
             deps.clock.clone(),
         )),
     });
-    instance.workspace_fs = Some(Arc::new(workspace_fs::FirecrackerFs {
-        provider: provider.clone(),
-        fallback: sw_compute::ExecutorFsFallback::new(provider.clone())
-            .with_clock(deps.clock.clone()),
-    }));
+    instance.workspace_fs = Some(Arc::new(workspace_fs::FirecrackerFs::new(
+        provider.clone(),
+        sw_compute::ExecutorFsFallback::new(provider.clone()).with_clock(deps.clock.clone()),
+    )));
     instance.allocator = Some(provider.clone());
     instance.executor = Some(provider.clone());
     instance.inventory = Some(provider.clone());

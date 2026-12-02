@@ -31,7 +31,7 @@ pub(crate) use dial::{Dial, DialError, RuntimeDial};
 /// How long dialling and the session handshake may take.
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a session stays open after its last call releases it.
-pub(crate) const IDLE: SignedDuration = SignedDuration::from_secs(30);
+pub(crate) const IDLE: SignedDuration = SignedDuration::from_secs(180);
 /// How often the reaper looks for idle sessions.
 const REAP_EVERY: Duration = Duration::from_secs(5);
 
@@ -233,6 +233,7 @@ impl Drop for DialGuard {
 pub(crate) struct MuxPool {
     dial: Box<dyn Dial>,
     clock: Arc<dyn Clock>,
+    idle: SignedDuration,
     slots: Mutex<HashMap<String, Arc<MachineSlot>>>,
     /// Ends the reaper when dropped; none while no reaper runs.
     reaper: Mutex<Option<mpsc::Sender<()>>>,
@@ -255,9 +256,16 @@ impl MuxPool {
         Self {
             dial,
             clock,
+            idle: IDLE,
             slots: Mutex::new(HashMap::new()),
             reaper: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_idle(mut self, idle: SignedDuration) -> Self {
+        self.idle = idle;
+        self
     }
 
     pub(crate) fn clock(&self) -> &Arc<dyn Clock> {
@@ -299,6 +307,7 @@ impl MuxPool {
     /// Returns a lease on an already-live v2 session for `machine_id` without dialling or
     /// re-observing the runtime. Refuses with [`PoolError::Stopping`] while a stop or delete
     /// teardown barrier is active.
+    #[cfg(test)]
     pub(crate) fn try_lease_warm(
         &self,
         machine_id: &str,
@@ -324,6 +333,51 @@ impl MuxPool {
             }
             _ => Ok(None),
         }
+    }
+
+    /// Returns a lease on an already-live v2 session matching `key` (`machine_id` + `boot`)
+    /// without dialling or re-observing the runtime. Refuses with [`PoolError::Stopping`] while
+    /// a stop or delete teardown barrier is active.
+    pub(crate) fn try_lease_warm_for(
+        &self,
+        key: &BootKey,
+    ) -> Result<Option<SessionLease>, PoolError> {
+        let Some(slot) = self.slots().get(&key.machine_id).cloned() else {
+            return Ok(None);
+        };
+        let mut state = locked(&slot.state);
+        if state.barriers > 0 {
+            return Err(PoolError::Stopping(format!(
+                "machine {} is stopping or being deleted",
+                key.machine_id
+            )));
+        }
+        match &state.kind {
+            SlotKind::Live { boot, client, .. } if *boot == key.boot && !client.is_closed() => {
+                let client = Arc::clone(client);
+                state.in_use += 1;
+                Ok(Some(SessionLease {
+                    slot: Arc::clone(&slot),
+                    client,
+                    clock: Arc::clone(&self.clock),
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether `key` currently holds an open [`SlotKind::Live`] session with no active teardown
+    /// barrier.
+    pub(crate) fn is_live(&self, key: &BootKey) -> bool {
+        let Some(slot) = self.slots().get(&key.machine_id).cloned() else {
+            return false;
+        };
+        let state = locked(&slot.state);
+        state.barriers == 0
+            && matches!(
+                &state.kind,
+                SlotKind::Live { boot, client, .. } if *boot == key.boot && !client.is_closed()
+            )
     }
 
     /// Leases the session for `key`: the warm one, or a new one dialled as `user`. Concurrent
@@ -603,7 +657,7 @@ impl MuxPool {
                 } => {
                     if state.in_use == 0
                         && Arc::strong_count(client) == 1
-                        && now.duration_since(*idle_since) >= IDLE
+                        && now.duration_since(*idle_since) >= self.idle
                     {
                         std::mem::take(&mut state.kind)
                     } else {
