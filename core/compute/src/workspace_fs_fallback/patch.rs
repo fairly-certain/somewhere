@@ -5,13 +5,17 @@
 use std::collections::BTreeMap;
 
 use crate::error::ProviderError;
+use crate::identity::MachineState;
 use crate::workspace_fs::{
     AfterDigest, BeforeSnapshot, ContextLine, EditOp, FsMeta, PatchProblem, PatchReply,
     PatchRequest, SNAPSHOT_LIMIT, WorkspaceFsReply,
 };
 
 use super::read::{is_binary, line_starts, load};
-use super::{Call, NO_LINKS, check_path, hex_digest, meta, ran, tagged};
+use super::{
+    Call, MAX_CONCURRENT, NO_LINKS, check_path, hex_digest, map_bounded_drain_on_err, meta, ran,
+    tagged, try_map_bounded,
+};
 
 const MAX_REPORTED_LINES: usize = 50;
 const NEAREST: usize = 3;
@@ -116,26 +120,59 @@ pub(super) async fn patch(
             .position(|e| e.path == path)
             .unwrap_or(0)
     };
+    enum PreloadAbort {
+        Provider(ProviderError),
+        NotRunning(MachineState),
+    }
+    let mut to_load: Vec<&str> = Vec::new();
+    let mut meta_refusal: Option<(usize, PatchProblem)> = None;
+    for path in &paths {
+        let meta = metas.get(path).cloned().unwrap_or_default();
+        match (meta.exists, meta.kind.as_deref(), meta.error) {
+            (_, _, Some(p)) => {
+                meta_refusal = Some((first_edit(path), *error(&p.code, path, p.message)));
+                break;
+            }
+            (false, _, None) => {}
+            (true, Some("file"), None) => to_load.push(path.as_str()),
+            (true, _, None) => {
+                let message = format!("{path} is not a regular file");
+                meta_refusal = Some((first_edit(path), *error("not_regular", path, message)));
+                break;
+            }
+        }
+    }
+    let loaded_files = match try_map_bounded(to_load.clone(), MAX_CONCURRENT, |path| async move {
+        match load(call, path).await {
+            Ok(Ok(loaded)) => Ok(loaded),
+            Ok(Err(state)) => Err(PreloadAbort::NotRunning(state)),
+            Err(err) => Err(PreloadAbort::Provider(err)),
+        }
+    })
+    .await
+    {
+        Ok(loaded) => loaded,
+        Err(PreloadAbort::NotRunning(state)) => return Ok(WorkspaceFsReply::NotRunning(state)),
+        Err(PreloadAbort::Provider(err)) => return Err(err),
+    };
+    let mut loaded_by_path: BTreeMap<&str, Option<Vec<u8>>> = BTreeMap::new();
+    for (path, loaded) in to_load.into_iter().zip(loaded_files) {
+        match loaded {
+            Ok(data) => {
+                loaded_by_path.insert(path, data);
+            }
+            Err(p) => {
+                return Ok(refused(first_edit(path), *error(&p.code, path, p.message)));
+            }
+        }
+    }
+    if let Some((index, problem)) = meta_refusal {
+        return Ok(refused(index, problem));
+    }
     let mut originals: BTreeMap<String, Original> = BTreeMap::new();
     for path in &paths {
         let meta = metas.get(path).cloned().unwrap_or_default();
-        let data = match (meta.exists, meta.kind.as_deref(), meta.error) {
-            (_, _, Some(p)) => {
-                return Ok(refused(first_edit(path), *error(&p.code, path, p.message)));
-            }
-            (false, _, None) => None,
-            (true, Some("file"), None) => match ran!(load(call, path).await?) {
-                Ok(data) => data,
-                Err(p) => return Ok(refused(first_edit(path), *error(&p.code, path, p.message))),
-            },
-            (true, _, None) => {
-                let message = format!("{path} is not a regular file");
-                return Ok(refused(
-                    first_edit(path),
-                    *error("not_regular", path, message),
-                ));
-            }
-        };
+        let data = loaded_by_path.remove(path.as_str()).flatten();
         originals.insert(
             path.clone(),
             Original {
@@ -186,6 +223,17 @@ pub(super) async fn patch(
     commit(call, request, &paths, &originals, &current).await
 }
 
+struct PendingWrite {
+    path: String,
+    snapshot: BeforeSnapshot,
+    after: AfterDigest,
+    expected: String,
+    meta_sig: String,
+    mode: Option<u32>,
+    parents: bool,
+    bytes: Option<Vec<u8>>,
+}
+
 async fn commit(
     call: &Call<'_>,
     request: &PatchRequest,
@@ -195,7 +243,7 @@ async fn commit(
 ) -> Result<WorkspaceFsReply<PatchReply>, ProviderError> {
     let limit = request.return_before_bytes_limit.unwrap_or(SNAPSHOT_LIMIT);
     let mut kept = 0u64;
-    let mut reply = PatchReply::default();
+    let mut pending = Vec::new();
     for path in paths {
         let (Some(original), Some(next)) = (originals.get(path), current.get(path.as_str())) else {
             continue;
@@ -216,42 +264,60 @@ async fn commit(
             content: before.filter(|_| fits).map(<[u8]>::to_vec),
             omitted: before.is_some() && !fits,
         };
+        let after = AfterDigest {
+            path: path.clone(),
+            exists: next.is_some(),
+            sha256: next.as_deref().map(tagged),
+        };
         let expected = before.map(hex_digest).unwrap_or_default();
         let meta_sig = if before.is_some() {
             original.meta_sig()
         } else {
             String::new()
         };
-        let output = match next {
+        let parents = request.edits.iter().any(|e| {
+            e.path == *path
+                && matches!(
+                    e.op,
+                    EditOp::WriteFile {
+                        create_parents: true,
+                        ..
+                    }
+                )
+        });
+        pending.push(PendingWrite {
+            path: path.clone(),
+            snapshot,
+            after,
+            expected,
+            meta_sig,
+            mode: original.mode,
+            parents,
+            bytes: next.clone(),
+        });
+    }
+    let fsync = request.fsync;
+    let outcomes = map_bounded_drain_on_err(pending, MAX_CONCURRENT, |write| async move {
+        let path = write.path.clone();
+        let output = match write.bytes {
             Some(bytes) => {
-                let parents = request.edits.iter().any(|e| {
-                    e.path == *path
-                        && matches!(
-                            e.op,
-                            EditOp::WriteFile {
-                                create_parents: true,
-                                ..
-                            }
-                        )
-                });
                 let args = [
                     path.clone(),
-                    if parents { "1" } else { "0" }.into(),
-                    expected,
-                    original.mode.map(|m| format!("{m:o}")).unwrap_or_default(),
-                    if request.fsync { "1" } else { "0" }.into(),
-                    meta_sig,
+                    if write.parents { "1" } else { "0" }.into(),
+                    write.expected,
+                    write.mode.map(|m| format!("{m:o}")).unwrap_or_default(),
+                    if fsync { "1" } else { "0" }.into(),
+                    write.meta_sig,
                 ];
                 let script = format!("{NO_LINKS} {WRITE_BODY}");
-                call.sh("sw-patch", &script, args, Some(bytes.clone()))
-                    .await
+                call.sh("sw-patch", &script, args, Some(bytes)).await
             }
             None => {
                 let script = format!("{NO_LINKS} {DELETE_BODY}");
                 call.sh(
                     "sw-delete",
                     &script,
-                    [path.clone(), expected, meta_sig],
+                    [path.clone(), write.expected, write.meta_sig],
                     None,
                 )
                 .await
@@ -262,45 +328,56 @@ async fn commit(
             Ok(Ok(output)) => Some(match output.status {
                 7 => error(
                     "escape_refused",
-                    path,
+                    &path,
                     format!("{path} traverses or names a symbolic link"),
                 ),
                 8 => error(
                     "parent_not_found",
-                    path,
+                    &path,
                     format!("the parent of {path} is missing"),
                 ),
                 9 => error(
                     "concurrent_modification",
-                    path,
+                    &path,
                     format!("{path} changed after it was read; read it again"),
                 ),
                 _ => error(
                     "io",
-                    path,
+                    &path,
                     format!("writing {path}: {}", output.last_error_line()),
                 ),
             }),
             Ok(Err(state)) => Some(error(
                 "io",
-                path,
+                &path,
                 format!("the machine stopped ({state}) while writing {path}"),
             )),
-            Err(failed) => Some(error("io", path, format!("writing {path}: {failed}"))),
+            Err(failed) => Some(error("io", &path, format!("writing {path}: {failed}"))),
         };
-        if let Some(problem) = problem {
-            reply.error = Some(*problem);
-            return Ok(WorkspaceFsReply::Ok(reply));
+        match problem {
+            None => Ok((path, write.snapshot, write.after)),
+            Some(problem) => Err(problem),
         }
-        reply.touched.push(path.clone());
-        reply.before_snapshots.push(snapshot);
-        reply.after_digests.push(AfterDigest {
-            path: path.clone(),
-            exists: next.is_some(),
-            sha256: next.as_deref().map(tagged),
-        });
+    })
+    .await;
+    let mut reply = PatchReply::default();
+    for outcome in outcomes.into_iter().flatten() {
+        match outcome {
+            Ok((path, snapshot, after)) => {
+                reply.touched.push(path);
+                reply.before_snapshots.push(snapshot);
+                reply.after_digests.push(after);
+            }
+            Err(problem) => {
+                if reply.error.is_none() {
+                    reply.error = Some(*problem);
+                }
+            }
+        }
     }
-    reply.applied = true;
+    if reply.error.is_none() {
+        reply.applied = true;
+    }
     Ok(WorkspaceFsReply::Ok(reply))
 }
 

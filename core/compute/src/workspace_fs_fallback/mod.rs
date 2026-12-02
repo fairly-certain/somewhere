@@ -15,7 +15,10 @@ mod read;
 mod search;
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 
 use jiff::SignedDuration;
 
@@ -64,6 +67,144 @@ impl ExecutorFsFallback {
         self.clock = clock;
         self
     }
+}
+
+/// Maximum number of concurrent guest commands issued in a multi-file fallback batch.
+pub(crate) const MAX_CONCURRENT: usize = 8;
+
+/// Runs futures produced from `items` with at most `limit` in flight at once, preserving the
+/// input order. Stops launching and drops remaining in-flight futures on the first `Err`.
+pub(crate) async fn try_map_bounded<I, O, E, Fut, F>(
+    items: Vec<I>,
+    limit: usize,
+    mut f: F,
+) -> Result<Vec<O>, E>
+where
+    Fut: Future<Output = Result<O, E>>,
+    F: FnMut(I) -> Fut,
+{
+    let total = items.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let cap = limit.max(1).min(total);
+    let mut pending = items.into_iter().enumerate();
+    let mut results: Vec<Option<O>> = (0..total).map(|_| None).collect();
+    let mut in_flight: Vec<(usize, Pin<Box<Fut>>)> = Vec::with_capacity(cap);
+
+    std::future::poll_fn(|cx| {
+        loop {
+            while in_flight.len() < cap {
+                let Some((idx, item)) = pending.next() else {
+                    break;
+                };
+                in_flight.push((idx, Box::pin(f(item))));
+            }
+            if in_flight.is_empty() {
+                let out = results.iter_mut().filter_map(Option::take).collect();
+                return Poll::Ready(Ok(out));
+            }
+            let mut progressed = false;
+            let mut i = 0;
+            while i < in_flight.len() {
+                let Some(entry) = in_flight.get_mut(i) else {
+                    break;
+                };
+                match entry.1.as_mut().poll(cx) {
+                    Poll::Ready(Ok(val)) => {
+                        let (idx, _) = in_flight.swap_remove(i);
+                        if let Some(slot) = results.get_mut(idx) {
+                            *slot = Some(val);
+                        }
+                        progressed = true;
+                    }
+                    Poll::Ready(Err(err)) => {
+                        in_flight.clear();
+                        return Poll::Ready(Err(err));
+                    }
+                    Poll::Pending => {
+                        i += 1;
+                    }
+                }
+            }
+            if !progressed {
+                return Poll::Pending;
+            }
+        }
+    })
+    .await
+}
+
+/// Runs futures produced from `items` with at most `limit` in flight at once, preserving input
+/// order. Once any future yields `Err`, no further unstarted items are started, while any
+/// futures that have already been polled are drained to completion so side effects are
+/// accounted for accurately.
+pub(crate) async fn map_bounded_drain_on_err<I, O, E, Fut, F>(
+    items: Vec<I>,
+    limit: usize,
+    mut f: F,
+) -> Vec<Option<Result<O, E>>>
+where
+    Fut: Future<Output = Result<O, E>>,
+    F: FnMut(I) -> Fut,
+{
+    let total = items.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    let cap = limit.max(1).min(total);
+    let mut pending = items.into_iter().enumerate();
+    let mut results: Vec<Option<Result<O, E>>> = (0..total).map(|_| None).collect();
+    let mut in_flight: Vec<(usize, bool, Pin<Box<Fut>>)> = Vec::with_capacity(cap);
+    let mut failed = false;
+
+    std::future::poll_fn(|cx| {
+        loop {
+            if !failed {
+                while in_flight.len() < cap {
+                    let Some((idx, item)) = pending.next() else {
+                        break;
+                    };
+                    in_flight.push((idx, false, Box::pin(f(item))));
+                }
+            }
+            if in_flight.is_empty() {
+                return Poll::Ready(std::mem::take(&mut results));
+            }
+            let mut progressed = false;
+            let mut i = 0;
+            while i < in_flight.len() {
+                let Some(entry) = in_flight.get_mut(i) else {
+                    break;
+                };
+                if failed && !entry.1 {
+                    in_flight.swap_remove(i);
+                    progressed = true;
+                    continue;
+                }
+                entry.1 = true;
+                match entry.2.as_mut().poll(cx) {
+                    Poll::Ready(outcome) => {
+                        if outcome.is_err() {
+                            failed = true;
+                        }
+                        let (idx, _, _) = in_flight.swap_remove(i);
+                        if let Some(slot) = results.get_mut(idx) {
+                            *slot = Some(outcome);
+                        }
+                        progressed = true;
+                    }
+                    Poll::Pending => {
+                        i += 1;
+                    }
+                }
+            }
+            if !progressed {
+                return Poll::Pending;
+            }
+        }
+    })
+    .await
 }
 
 /// A command's answer: its output, or the state of a machine that is not running.

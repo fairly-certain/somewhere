@@ -8,7 +8,7 @@ use crate::workspace_fs::{
     ReadRequest, ReadResult, WorkspaceFsReply,
 };
 
-use super::{Call, NO_LINKS, check_path, io_problem, ran, tagged};
+use super::{Call, MAX_CONCURRENT, NO_LINKS, check_path, io_problem, ran, tagged, try_map_bounded};
 
 /// A NUL byte in this prefix marks a file binary, as git and rg judge it.
 const BINARY_PROBE: usize = 8000;
@@ -50,6 +50,11 @@ pub(super) async fn load(
     }))
 }
 
+enum LoadAbort {
+    Provider(ProviderError),
+    NotRunning(MachineState),
+}
+
 pub(super) async fn read(
     call: &Call<'_>,
     request: &ReadRequest,
@@ -59,12 +64,25 @@ pub(super) async fn read(
         .unwrap_or(READ_TOTAL_BYTES)
         .min(READ_HARD_CAP_BYTES);
     let mut reply = ReadReply::default();
-    let mut probed = false;
-    for item in &request.items {
-        if check_path(&item.path).is_ok() {
-            probed = true;
+    let probed = request
+        .items
+        .iter()
+        .any(|item| check_path(&item.path).is_ok());
+    let paths: Vec<&str> = request.items.iter().map(|i| i.path.as_str()).collect();
+    let loaded_items = match try_map_bounded(paths, MAX_CONCURRENT, |path| async move {
+        match load(call, path).await {
+            Ok(Ok(loaded)) => Ok(loaded),
+            Ok(Err(state)) => Err(LoadAbort::NotRunning(state)),
+            Err(err) => Err(LoadAbort::Provider(err)),
         }
-        let loaded = ran!(load(call, &item.path).await?);
+    })
+    .await
+    {
+        Ok(items) => items,
+        Err(LoadAbort::NotRunning(state)) => return Ok(WorkspaceFsReply::NotRunning(state)),
+        Err(LoadAbort::Provider(err)) => return Err(err),
+    };
+    for (item, loaded) in request.items.iter().zip(loaded_items) {
         let (result, used) = slice(item, loaded, budget, request.include_line_numbers);
         budget = budget.saturating_sub(used);
         reply.total_bytes += used;

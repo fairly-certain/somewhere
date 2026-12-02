@@ -377,3 +377,152 @@ fn an_instance_without_a_native_channel_falls_back_to_its_executor() {
     )));
     assert_eq!(reply.items[0].total_lines, Some(4));
 }
+
+/// An executor that yields once before running each command so a concurrent batch visibly
+/// overlaps in flight while measuring peak concurrency.
+struct YieldingLocal {
+    inner: Arc<Local>,
+    in_flight: std::sync::atomic::AtomicUsize,
+    peak_in_flight: std::sync::atomic::AtomicUsize,
+}
+
+impl YieldingLocal {
+    fn new(inner: Arc<Local>) -> Self {
+        Self {
+            inner,
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            peak_in_flight: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn reset_peak(&self) {
+        self.peak_in_flight
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn peak(&self) -> usize {
+        self.peak_in_flight
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+struct YieldOnce(bool);
+
+impl Future for YieldOnce {
+    type Output = ();
+    fn poll(mut self: std::pin::Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            Poll::Ready(())
+        } else {
+            self.0 = true;
+            Poll::Pending
+        }
+    }
+}
+
+impl Executor for YieldingLocal {
+    fn run<'a>(
+        &'a self,
+        op: &'a OperationContext,
+        request: RunRequest,
+    ) -> EffectFuture<'a, Result<RunReply, ProviderError>> {
+        Box::pin(async move {
+            let now = self
+                .in_flight
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.peak_in_flight
+                .fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+            YieldOnce(false).await;
+            let result = self.inner.run(op, request).await;
+            self.in_flight
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            result
+        })
+    }
+
+    fn reconcile<'a>(
+        &'a self,
+        at: &'a LookupContext,
+        request: &'a RunRequest,
+    ) -> EffectFuture<'a, Result<Disposition, ProviderError>> {
+        self.inner.reconcile(at, request)
+    }
+}
+
+#[test]
+fn multi_file_read_and_patch_run_with_bounded_concurrency_and_deterministic_order() {
+    let w = world("bounded-concurrency");
+    let count = 14usize;
+    let mut paths = Vec::new();
+    for i in 0..count {
+        let rel = format!("src/f{i:02}.txt");
+        std::fs::write(path(&w, &rel), format!("line-{i:02}\n")).unwrap();
+        paths.push(rel);
+    }
+    let yielding = Arc::new(YieldingLocal::new(w.local.clone()));
+    let fs = ExecutorFsFallback::new(yielding.clone());
+
+    // Multi-file read: overlaps up to MAX_CONCURRENT (8) and preserves input order.
+    let read_reply = ok(block_on(fs.read(
+        &w.op,
+        ReadRequest {
+            machine: "m".into(),
+            root: root(),
+            items: paths.iter().map(|p| item(p)).collect(),
+            max_total_bytes: None,
+            include_line_numbers: false,
+            timeout: T,
+        },
+    )));
+    assert!(
+        yielding.peak() > 1 && yielding.peak() <= MAX_CONCURRENT,
+        "read peak concurrency {} outside 2..={MAX_CONCURRENT}",
+        yielding.peak()
+    );
+    assert_eq!(read_reply.items.len(), count);
+    for (i, res) in read_reply.items.iter().enumerate() {
+        assert_eq!(res.path, format!("src/f{i:02}.txt"));
+        assert_eq!(res.content, format!("line-{i:02}\n"));
+    }
+
+    // Multi-file patch: preload and commit phases both run with bounded concurrency and preserve order.
+    yielding.reset_peak();
+    let edits: Vec<PatchEdit> = (0..count)
+        .map(|i| {
+            edit(
+                &format!("src/f{i:02}.txt"),
+                replace(&format!("line-{i:02}"), &format!("LINE-{i:02}")),
+            )
+        })
+        .collect();
+    let patch_reply = ok(block_on(fs.patch(
+        &w.op,
+        PatchRequest {
+            machine: "m".into(),
+            root: root(),
+            edits,
+            return_before_bytes_limit: None,
+            fsync: false,
+            timeout: T,
+        },
+    )));
+    assert!(patch_reply.applied, "{:?}", patch_reply.error);
+    assert!(
+        yielding.peak() > 1 && yielding.peak() <= MAX_CONCURRENT,
+        "patch peak concurrency {} outside 2..={MAX_CONCURRENT}",
+        yielding.peak()
+    );
+    assert_eq!(patch_reply.touched, paths);
+    assert_eq!(patch_reply.before_snapshots.len(), count);
+    assert_eq!(patch_reply.after_digests.len(), count);
+    for i in 0..count {
+        let rel = format!("src/f{i:02}.txt");
+        assert_eq!(patch_reply.before_snapshots[i].path, rel);
+        assert_eq!(patch_reply.after_digests[i].path, rel);
+        assert_eq!(
+            std::fs::read_to_string(path(&w, &rel)).unwrap(),
+            format!("LINE-{i:02}\n")
+        );
+    }
+}
