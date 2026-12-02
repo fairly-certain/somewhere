@@ -128,6 +128,9 @@ sw ingress revoke <share-id>          # revoke an active share and tear down its
 sw ingress grant <machine> [service] --agent <principal>  # issue a scoped local agent browser grant
 sw ingress grants                     # list active agent browser grants from swd's grants View
 sw ingress grant-revoke <grant-id>    # revoke an active agent browser grant immediately
+sw ingress personas                   # list configured dev SSO personas, active bindings, and OIDC JWKS
+sw ingress persona <machine> <name>   # bind a configured dev SSO persona to a machine's Generation
+sw ingress persona-clear <machine>    # clear the active dev SSO persona binding on a machine
 ```
 
 Bare `localhost:<port>` pins are reserved for OAuth redirect URIs or legacy tools that refuse
@@ -168,6 +171,21 @@ strips the grant cookie/header before forwarding to the guest while injecting
 `X-Somewhere-Grant-Principal` and `X-Somewhere-Grant-Id`. External shares (`ingress.share.v1` and
 `ingress.fork-share.v1`) are denied to `agent:*` principals by the shipped default policy and
 require per-operation person approval (`replies: [once, reject]`).
+
+**Dev SSO / persona-switching proxy (`personas.yaml` & `/__sw_oidc`).** Define org-neutral dev
+personas in `personas.yaml` beside `~/.config/somewhere/config.toml` (with `sub`, `email`, `name`,
+`roles`, optional custom `claims`, and `agent_allowed: true|false`). Bind a persona to a running
+local machine with `sw ingress persona <machine> <persona> [--ttl 4h]` (or bind an `agent_allowed`
+persona to an agent browser grant via `sw ingress grant ... --persona <persona>`). `swd` ALWAYS
+strips client-supplied `X-Somewhere-*` identity headers, serves local OIDC discovery
+(`/__sw_oidc/.well-known/openid-configuration`), Ed25519 JWKS (`/__sw_oidc/jwks.json`), and
+`/__sw_oidc/userinfo` on every `*.sw.localhost` host, and injects a short-lived (60s) `EdDSA` JWT
+(`X-Somewhere-JWT`) plus trusted-proxy headers (`X-Somewhere-Persona`, `X-Somewhere-Subject`,
+`X-Somewhere-Email`, `X-Somewhere-Roles`, `X-Somewhere-Acting-Principal`). Acting and tested
+identities stay strictly isolated: agent grants without `--persona` never inherit a human's active
+machine persona, `agent:*` principals are denied `ingress.persona.set.v1` and
+`ingress.persona.clear.v1` by default policy, and recreating the machine immediately invalidates
+active persona bindings.
 
 **Port conflicts.** When another process on the host holds a declared port, `swd` serves the
 other ports and tries again every 30 seconds. The `web-proxy` step of `sw readiness daemon`
