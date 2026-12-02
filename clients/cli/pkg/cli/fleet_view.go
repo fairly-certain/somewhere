@@ -61,6 +61,7 @@ type viewMachine struct {
 	Platform         string                 `json:"platform"`
 	Observed         string                 `json:"observed"`
 	Address          string                 `json:"address,omitempty"`
+	GuestdVersion    string                 `json:"guestd_version,omitempty"`
 	Fleet            dashboard.FleetMachine `json:"fleet"`
 }
 
@@ -255,6 +256,7 @@ func (v machinesView) sourcedSnapshot(localName, forgeVersion string, now time.T
 				continue
 			}
 			machine := row.Fleet
+			machine.SwVersion = cmpOr(machine.SwVersion, row.GuestdVersion)
 			if sum, ok := v.summaryFor(row); ok {
 				cols := extractSummaryColumns(sum.Root)
 				if cols.Title != "" {
@@ -429,7 +431,7 @@ func (v machinesView) recordsFrom(rows []viewMachine, includeScope bool) []dashb
 		}
 		record := dashboard.MachineRecord{
 			ID: row.ExternalID, Name: row.Fleet.Name, Provider: row.Fleet.Provider, State: row.Observed, Arch: arch,
-			Address: cmpOr(row.Address, row.Fleet.Address), Title: title, SwVersion: row.Fleet.SwVersion, Stuck: row.Fleet.Stuck,
+			Address: cmpOr(row.Address, row.Fleet.Address), Title: title, SwVersion: cmpOr(row.Fleet.SwVersion, row.GuestdVersion), Stuck: row.Fleet.Stuck,
 			Resources: row.Fleet.Resources, CloneSource: row.Fleet.CloneSource, BaseSummary: row.Fleet.BaseSummary,
 		}
 		if includeScope {

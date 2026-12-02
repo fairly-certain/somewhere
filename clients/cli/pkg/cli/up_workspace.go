@@ -110,7 +110,14 @@ func ensureWorkspaceMachine(
 		providerName = chosen.Instance
 		rate = 0
 	} else {
-		providerName, rate = lookupProviderRate(ctx, access, preferredProvider)
+		var matched bool
+		providerName, rate, matched = resolveWorkspaceProvider(ctx, access, preferredProvider)
+		if !matched && preferredProvider != "" && preferredProvider != "auto" && preferredProvider != "local" {
+			return "", "", 0, "", false, clierror.New(
+				"SW_UP_PROVIDER_NOT_FOUND",
+				fmt.Sprintf("requested provider %q is not configured in swd", preferredProvider),
+			).WithHint(fmt.Sprintf("Run `sw provider list` to inspect configured providers, install/enable the %s provider bundle, or pass `--provider <instance>`.", preferredProvider))
+		}
 		if providerName == "" {
 			providerName = cmpOr(preferredProvider, "local")
 		}
@@ -255,6 +262,15 @@ func readProviderRows(ctx context.Context, access daemonAccess) ([]contract.Prov
 	return rows, nil
 }
 
+func isLightweightLocalKind(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "docker", "podman", "apple":
+		return true
+	default:
+		return false
+	}
+}
+
 func selectLocalFreeProvider(ctx context.Context, access daemonAccess) (contract.ProviderRow, error) {
 	rows, err := readProviderRows(ctx, access)
 	if err != nil {
@@ -277,6 +293,10 @@ func selectLocalFreeProvider(ctx context.Context, access daemonAccess) (contract
 		).WithHint("Start Docker or Apple containerization and run `sw doctor` to verify local provider health.")
 	}
 	sort.Slice(candidates, func(i, j int) bool {
+		li, lj := isLightweightLocalKind(candidates[i].Kind), isLightweightLocalKind(candidates[j].Kind)
+		if li != lj {
+			return li
+		}
 		if candidates[i].Primary != candidates[j].Primary {
 			return candidates[i].Primary
 		}
@@ -285,24 +305,60 @@ func selectLocalFreeProvider(ctx context.Context, access daemonAccess) (contract
 	return candidates[0], nil
 }
 
-func lookupProviderRate(ctx context.Context, access daemonAccess, preferred string) (string, float64) {
+func resolveWorkspaceProvider(ctx context.Context, access daemonAccess, preferred string) (string, float64, bool) {
 	rows, err := readProviderRows(ctx, access)
 	if err != nil || len(rows) == 0 {
-		return preferred, 0
+		return preferred, 0, true
 	}
-	if strings.TrimSpace(preferred) != "" {
+	pref := strings.TrimSpace(preferred)
+	if pref == "local_free" {
+		if chosen, selErr := selectLocalFreeProvider(ctx, access); selErr == nil {
+			return chosen.Instance, 0, true
+		}
+		return "", 0, false
+	}
+	if pref != "" && pref != "auto" {
 		for _, row := range rows {
-			if row.Instance == preferred || row.Kind == preferred {
-				return row.Instance, providerHourlyRate(row)
+			if row.Instance == pref || row.Kind == pref {
+				return row.Instance, providerHourlyRate(row), true
 			}
 		}
+		return "", 0, false
+	}
+	// Prefer a healthy lightweight local_free container runtime (docker/podman/apple)
+	// for project sandboxes when available alongside heavier full-VM providers.
+	var light []contract.ProviderRow
+	for _, row := range rows {
+		if row.Health == contract.ProviderRowHealthOk &&
+			row.Economics != nil &&
+			row.Economics.BillingModel == contract.ProviderEconomicsBillingModelLocalFree &&
+			isLightweightLocalKind(row.Kind) {
+			light = append(light, row)
+		}
+	}
+	if len(light) > 0 {
+		sort.Slice(light, func(i, j int) bool {
+			if light[i].Primary != light[j].Primary {
+				return light[i].Primary
+			}
+			return light[i].Instance < light[j].Instance
+		})
+		return light[0].Instance, 0, true
 	}
 	for _, row := range rows {
 		if row.Primary {
-			return row.Instance, providerHourlyRate(row)
+			return row.Instance, providerHourlyRate(row), true
 		}
 	}
-	return rows[0].Instance, providerHourlyRate(rows[0])
+	return rows[0].Instance, providerHourlyRate(rows[0]), true
+}
+
+func lookupProviderRate(ctx context.Context, access daemonAccess, preferred string) (string, float64) {
+	name, rate, matched := resolveWorkspaceProvider(ctx, access, preferred)
+	if !matched {
+		return preferred, 0
+	}
+	return name, rate
 }
 
 func providerHourlyRate(row contract.ProviderRow) float64 {

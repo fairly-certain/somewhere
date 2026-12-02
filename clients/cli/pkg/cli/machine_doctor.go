@@ -87,26 +87,28 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 			if item.Provider != "" && !isLocalComputeProvider(item.Provider) && !strings.Contains(displayName, "/") {
 				displayName = item.Provider + "/" + displayName
 			}
+			itemVer := normalizeSwVersion(item.SwVersion)
+			hostVer := normalizeSwVersion(hostVersion)
 			mv := cliMachineVersion{
 				Name:       displayName,
 				Provider:   item.Provider,
 				State:      item.State,
-				Version:    item.SwVersion,
+				Version:    itemVer,
 				VerifiedAt: item.ForgeVerifiedAt,
 				Status:     "stopped",
 			}
 			if item.State == "running" {
-				mv.Available = item.SwVersion != ""
+				mv.Available = itemVer != ""
 				mv.Status = "missing"
 				if mv.Available {
-					mv.Drift = item.SwVersion != hostVersion
+					mv.Drift = itemVer != hostVer
 					mv.Status = "current"
 					if mv.Drift {
 						mv.Status = "drift"
 					}
 				}
-			} else if item.SwVersion != "" {
-				mv.Drift = item.SwVersion != hostVersion
+			} else if itemVer != "" {
+				mv.Drift = itemVer != hostVer
 			}
 			if item.Stuck {
 				stuckNames = append(stuckNames, item.Name)
@@ -236,6 +238,16 @@ func doctorAWSStatuses(ctx context.Context, access daemonAccess) ([]awsStatus, e
 	return statuses, nil
 }
 
+func normalizeSwVersion(v string) string {
+	s := strings.TrimSpace(v)
+	for _, prefix := range []string{"somewhere version ", "sw version ", "forge version "} {
+		if strings.HasPrefix(strings.ToLower(s), prefix) {
+			return strings.TrimSpace(s[len(prefix):])
+		}
+	}
+	return s
+}
+
 func gatewaySuffix(mode string) string {
 	if mode == "" {
 		return ""
@@ -264,7 +276,7 @@ func renderMachineDoctor(cmd *cobra.Command, options *globalOptions, result cliV
 	if result.InventoryError != "" {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "machine inventory unavailable: %s\n", result.InventoryError)
 	}
-	writer := output.NewHumanTable(cmd.OutOrStdout(), options.noColor, "MACHINE", "STATE", "FORGE VERSION", "STATUS", "PROVISIONING", "BUILDS")
+	writer := output.NewHumanTable(cmd.OutOrStdout(), options.noColor, "MACHINE", "STATE", "SW VERSION", "STATUS", "PROVISIONING", "BUILDS")
 	for _, item := range result.Machines {
 		machineVersion := guestinfo.RememberedVersion(item.Version, item.VerifiedAt, item.Drift, time.Now())
 		if machineVersion == "" {
