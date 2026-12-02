@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -327,5 +328,238 @@ func TestKillRouteAndTopProcessesRender(t *testing.T) {
 	noActions := newTestServer(t, &fakeFleet{snapshot: snapshot}, time.Minute)
 	if strings.Contains(get(t, noActions, "/").Body.String(), `class="button kill"`) {
 		t.Fatal("kill buttons rendered without an actor")
+	}
+}
+
+func TestActionStatusLivesOutsideFleetFragmentAndProcsCollapse(t *testing.T) {
+	snapshot := sampleSnapshot()
+	snapshot.Hosts[0].Machines[0].Health = &Health{
+		API: "up", Frontend: "up",
+		Top: []TopProcess{
+			{PID: 1513, Command: "java", Role: "mis", RSSMB: 1376, CPU: 12},
+			{PID: 2222, Command: "node", Role: "web", RSSMB: 256, CPU: 3},
+		},
+	}
+	snapshot.Hosts[0].Machines[2].Health = &Health{
+		API: "up", Frontend: "up",
+		Top: []TopProcess{{PID: 3333, Command: "postgres", Role: "db", RSSMB: 512, CPU: 1}},
+	}
+	server := newTestServer(t, &fakeFleet{snapshot: snapshot}, time.Minute)
+	get(t, server, "/api/fleet")
+
+	page := get(t, server, "/").Body.String()
+	statusIdx := strings.Index(page, `id="action-status"`)
+	fleetIdx := strings.Index(page, `<main id="fleet"`)
+	if statusIdx == -1 || fleetIdx == -1 || statusIdx > fleetIdx {
+		t.Fatalf("expected #action-status outside and before #fleet:\n%s", page)
+	}
+	if !strings.Contains(page, `id="action-status" class="status" role="status" aria-live="polite"`) {
+		t.Fatalf("missing status live region attributes:\n%s", page)
+	}
+
+	fragment := get(t, server, "/fragment/fleet").Body.String()
+	if strings.Contains(fragment, `id="action-status"`) {
+		t.Fatalf("#action-status must not be inside /fragment/fleet:\n%s", fragment)
+	}
+	for _, want := range []string{
+		`<details class="procs-disclosure" data-host="mac" data-machine="int-9054">`,
+		`<summary class="procs-summary">2 processes</summary>`,
+		`<summary class="procs-summary">1 process</summary>`,
+		`<ul class="procs">`,
+	} {
+		if !strings.Contains(fragment, want) {
+			t.Fatalf("missing %q in fragment:\n%s", want, fragment)
+		}
+	}
+}
+
+func TestFleetAppJSDefersArmedSwapAndPreservesScrollFocusAndStatus(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node is optional for Go-only test hosts")
+	}
+	script := `
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const appSource = fs.readFileSync("assets/static/app.js", "utf8");
+
+function makeClassList(initial = []) {
+  const set = new Set(initial);
+  return {
+    add: (...xs) => xs.forEach(x => set.add(x)),
+    remove: (...xs) => xs.forEach(x => set.delete(x)),
+    contains: x => set.has(x)
+  };
+}
+
+function makeNode(tag, attrs = {}, classes = []) {
+  const node = {
+    tagName: tag.toUpperCase(),
+    attrs: { ...attrs },
+    classList: makeClassList(classes),
+    children: [],
+    parentElement: null,
+    textContent: "",
+    disabled: false,
+    open: false,
+    scrollLeft: 0,
+    scrollTop: 0,
+    offsetWidth: 100,
+    focused: false,
+    getAttribute(k) { return this.attrs[k] ?? null; },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    removeAttribute(k) { delete this.attrs[k]; },
+    append(child) { child.parentElement = this; this.children.push(child); return child; },
+    focus() { document.activeElement = this; this.focused = true; },
+    matches(sel) {
+      if (sel === ".armed") return this.classList.contains("armed");
+      if (sel === "button.action") return this.tagName === "BUTTON" && this.classList.contains("action");
+      if (sel === "button.kill") return this.tagName === "BUTTON" && this.classList.contains("kill");
+      if (sel === ".copy") return this.classList.contains("copy");
+      if (sel === "details.procs-disclosure > summary") return this.tagName === "SUMMARY" && this.parentElement?.tagName === "DETAILS";
+      if (sel === "details.procs-disclosure") return this.tagName === "DETAILS" && this.classList.contains("procs-disclosure");
+      if (sel === "details.procs-disclosure[open]") return this.tagName === "DETAILS" && this.classList.contains("procs-disclosure") && this.open;
+      if (sel === "section.host") return this.tagName === "SECTION" && this.classList.contains("host");
+      if (sel === ".table-wrap") return this.classList.contains("table-wrap");
+      if (sel === ".fleet") return this.classList.contains("fleet");
+      if (sel === ".error") return this.classList.contains("error");
+      if (sel === "a[href]") return this.tagName === "A" && "href" in this.attrs;
+      return false;
+    },
+    closest(sel) {
+      let cur = this;
+      while (cur) { if (cur.matches(sel)) return cur; cur = cur.parentElement; }
+      return null;
+    },
+    contains(target) {
+      let cur = target;
+      while (cur) { if (cur === this) return true; cur = cur.parentElement; }
+      return false;
+    },
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = n => { for (const c of n.children) { if (c.matches(sel)) out.push(c); walk(c); } };
+      walk(this);
+      return out;
+    },
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  };
+  return node;
+}
+
+function buildFleetTree(stampVal) {
+  const root = makeNode("div", { "data-generated": stampVal, "data-refreshing": "false" }, ["fleet"]);
+  const host = root.append(makeNode("section", { "aria-labelledby": "host-mac" }, ["host"]));
+  const wrap = host.append(makeNode("div", {}, ["table-wrap"]));
+  const details = wrap.append(makeNode("details", { "data-host": "mac", "data-machine": "int-1" }, ["procs-disclosure"]));
+  const summary = details.append(makeNode("summary", {}, ["procs-summary"]));
+  summary.textContent = "1 process";
+  const kill = details.append(makeNode("button", { "data-host": "mac", "data-machine": "int-1", "data-pid": "42", "data-label": "api" }, ["button", "kill"]));
+  kill.textContent = "Kill";
+  const wake = wrap.append(makeNode("button", { "data-host": "mac", "data-machine": "int-1", "data-action": "wake" }, ["button", "action"]));
+  wake.textContent = "Wake";
+  return { root, wrap, details, kill, wake };
+}
+
+const fleetListeners = {};
+const docListeners = {};
+const timers = [];
+let nextId = 1;
+let swaps = 0;
+
+let currentTree = buildFleetTree("10:00:00");
+const fleet = makeNode("main", { id: "fleet" });
+fleet.append(currentTree.root);
+Object.defineProperty(fleet, "innerHTML", {
+  set(html) {
+    swaps += 1;
+    fleet.children = [];
+    currentTree = buildFleetTree(html);
+    fleet.append(currentTree.root);
+  }
+});
+fleet.addEventListener = (type, fn) => { (fleetListeners[type] ||= []).push(fn); };
+
+const generated = makeNode("span", { id: "generated" });
+const refreshBtn = makeNode("button", { id: "refresh" });
+refreshBtn.addEventListener = (type, fn) => { refreshBtn["_on" + type] = fn; };
+const actionStatus = makeNode("p", { id: "action-status" }, ["status"]);
+
+const document = {
+  hidden: false,
+  activeElement: null,
+  body: makeNode("body", { "data-refresh-ms": "10000" }),
+  getElementById(id) {
+    if (id === "fleet") return fleet;
+    if (id === "generated") return generated;
+    if (id === "refresh") return refreshBtn;
+    if (id === "action-status") return actionStatus;
+    return null;
+  },
+  addEventListener: (type, fn) => { (docListeners[type] ||= []).push(fn); }
+};
+
+let fetchCount = 0;
+const fakeFetch = async (url) => {
+  fetchCount += 1;
+  if (url.startsWith("/fragment/fleet")) {
+    return { ok: true, text: async () => "10:00:0" + fetchCount };
+  }
+  return { ok: true, json: async () => ({ changed: true, state: "running" }) };
+};
+
+vm.runInNewContext(appSource, {
+  document,
+  navigator: {},
+  fetch: fakeFetch,
+  setTimeout: (fn, ms) => { const id = nextId++; timers.push({ id, fn, ms, interval: false, cleared: false }); return id; },
+  clearTimeout: id => { const t = timers.find(x => x.id === id); if (t) t.cleared = true; },
+  setInterval: (fn, ms) => { const id = nextId++; timers.push({ id, fn, ms, interval: true, cleared: false }); return id; },
+  clearInterval: id => { const t = timers.find(x => x.id === id); if (t) t.cleared = true; }
+});
+
+(async () => {
+  // Expand details, scroll table, focus Wake button, then trigger refresh.
+  currentTree.details.open = true;
+  currentTree.wrap.scrollLeft = 180;
+  currentTree.wake.focus();
+  refreshBtn._onclick();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(swaps, 1);
+  assert.equal(currentTree.details.open, true, "open details must persist across swap");
+  assert.equal(currentTree.wrap.scrollLeft, 180, "table-wrap scrollLeft must persist across swap");
+  assert.equal(document.activeElement, currentTree.wake, "focus must be restored onto matching control");
+
+  // Arm Kill button: refresh must defer swap while .armed is active.
+  fleetListeners.click.forEach(fn => fn({ target: currentTree.kill }));
+  assert.equal(currentTree.kill.classList.contains("armed"), true);
+  assert.match(currentTree.kill.textContent, /Confirm kill \(5s\)/);
+
+  const swapsBeforeArmedRefresh = swaps;
+  refreshBtn._onclick();
+  await new Promise(r => setImmediate(r));
+  assert.equal(swaps, swapsBeforeArmedRefresh, "swap must be deferred while a button is armed");
+
+  // Escape disarms Kill and flushes deferred refresh.
+  docListeners.keydown.forEach(fn => fn({ key: "Escape" }));
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(swaps, swapsBeforeArmedRefresh + 1, "deferred refresh must flush after disarm");
+
+  // Wake action sets #action-status and subsequent refresh(true) must NOT wipe it.
+  fleetListeners.click.forEach(fn => fn({ target: currentTree.wake }));
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(actionStatus.textContent, "int-1: running");
+  assert.equal(actionStatus.classList.contains("flash"), true);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	cmd := exec.Command(node, "-e", script)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("fleet app.js behavior test failed: %v\n%s", err, output)
 	}
 }

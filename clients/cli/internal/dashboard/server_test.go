@@ -116,3 +116,18 @@ func TestNoContractIsServedUnderV1(t *testing.T) {
 		}
 	}
 }
+
+func TestFleetConvergenceWebPageSuite(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node is optional for Go-only test hosts")
+	}
+	testFile := filepath.Join("..", "..", "..", "web", "page.test.mjs")
+	if _, err := os.Stat(testFile); err != nil {
+		t.Skipf("web test suite not present at %s", testFile)
+	}
+	command := exec.Command(node, "--test", testFile)
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("%s: %v\n%s", testFile, err, output)
+	}
+}

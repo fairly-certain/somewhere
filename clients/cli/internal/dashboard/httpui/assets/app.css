@@ -72,13 +72,25 @@ td.title { min-width: 12rem; }
 .branch, .mem { display: block; color: var(--muted); font-size: 12px; margin-top: 0.15rem; }
 /* Not .top: that is the page header, whose flex row, padding and border the
    process list used to inherit. */
+.procs-disclosure { margin-top: 0.25rem; font-size: 12px; }
+.procs-summary { cursor: pointer; color: var(--muted); list-style-position: inside; user-select: none; }
+.procs-summary:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; border-radius: 3px; }
 .procs { list-style: none; margin: 0.25rem 0 0; padding: 0; font-size: 12px; }
 .procs li { display: flex; align-items: center; gap: 0.35rem; white-space: nowrap; }
 .button.kill { padding: 0 0.4rem; font-size: 11px; }
-.button.kill.armed { background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-fg); }
+.button.kill.armed, .button.armed { background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-fg); }
 .actions { white-space: nowrap; }
 .actions .button { margin-right: 0.25rem; }
-.status { margin: 0; padding: 0 0.25rem; color: var(--muted); font-size: 12px; min-height: 1.2em; }
+.status { margin: 0; padding: 0.45rem 1rem 0; color: var(--muted); font-size: 12px; min-height: 1.2em; }
+.status:empty { padding: 0; min-height: 0; }
+@keyframes status-flash {
+  0% { background: var(--ok-bg); color: var(--ok-fg); }
+  100% { background: transparent; color: var(--muted); }
+}
+.status.flash { animation: status-flash 700ms ease-out; }
+@media (prefers-reduced-motion: reduce) {
+  .status.flash { animation: none; }
+}
 .elapsed { font-variant-numeric: tabular-nums; }
 
 .panel { padding: 0.75rem 1rem; border-bottom: 1px solid var(--line); }

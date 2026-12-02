@@ -13,31 +13,56 @@ function link(id, url) {
   node.removeAttribute("href");
   if (url && /^https?:\/\//.test(url)) node.href = url;
 }
+function renderDefinitionList(list, entries) {
+  list.replaceChildren();
+  entries.forEach(([name, value]) => {
+    const term = document.createElement("dt"), definition = document.createElement("dd");
+    term.textContent = name; definition.textContent = value; list.append(term, definition);
+  });
+}
+function ensureProvenanceDisclosure(metadata) {
+  let details = document.getElementById("provenance-details");
+  let list = document.getElementById("provenance-metadata");
+  if (!details) {
+    details = document.createElement("details");
+    details.id = "provenance-details";
+    details.className = "provenance-details";
+    const summary = document.createElement("summary");
+    summary.textContent = "Base & provenance details";
+    list = document.createElement("dl");
+    list.id = "provenance-metadata";
+    details.append(summary, list);
+    metadata.after(details);
+  }
+  return {details, list};
+}
 export async function refresh() {
   detail = await request("");
   const item = detail.machine;
   const guest = detail.guest;
   const metadata = document.getElementById("metadata");
-  metadata.replaceChildren();
-  const values = {State: item.state, Provider: item.provider, "Somewhere version": item.sw_version || "unknown",
+  const primary = {State: item.state, Provider: item.provider, "Somewhere version": item.sw_version || "unknown",
     Source: detail.source || "unknown", "Configured CPUs": detail.cpu_limit || "profile default",
     "Configured memory": detail.memory_limit || "profile default"};
+  const provenance = {};
   const bytes = value => value == null ? "unknown" : (value / 1024 ** 3).toFixed(1) + " GiB";
   if (item.resources) {
     const r = item.resources;
-    Object.assign(values, {"Measured host memory": bytes(r.measured_memory_bytes), "Runtime memory limit": bytes(r.limit_bytes),
-      "Runtime reservation": bytes(r.reservation_bytes), "Snapshot reservation": bytes(r.snapshot_reservation_bytes),
+    Object.assign(primary, {"Measured host memory": bytes(r.measured_memory_bytes), "Runtime memory limit": bytes(r.limit_bytes),
+      "Runtime reservation": bytes(r.reservation_bytes)});
+    Object.assign(provenance, {"Snapshot reservation": bytes(r.snapshot_reservation_bytes),
       "Saved state logical": bytes(r.saved_state_bytes), "Saved state physical": bytes(r.saved_state_physical_bytes),
       "Observed": r.observed_at, "Observation reason": r.reason || r.error_code || (r.measured_memory_bytes == null ? "memory measurement unavailable" : "available")});
   }
   if (item.clone_source) {
-    Object.assign(values, {"Original base publication": item.clone_source.publication_id,
+    Object.assign(provenance, {"Original base publication": item.clone_source.publication_id,
       "Copied disk generation": item.clone_source.generation_id, "Copied seal": item.clone_source.seal_id});
   }
   if (item.base_summary) {
     const base = item.base_summary;
-    Object.assign(values, {"Selected base generation": base.generation_id, "Base source": base.source_kind,
-      "Base freshness": base.state, "Last remote check": base.checked_at || "not checked",
+    primary["Base freshness"] = base.state;
+    Object.assign(provenance, {"Selected base generation": base.generation_id, "Base source": base.source_kind,
+      "Last remote check": base.checked_at || "not checked",
       "Last successful remote check": base.last_successful_check || "unknown", "Last refresh outcome": base.refresh_outcome || "unknown",
       "Retained refresh operation": base.operation_id || "none",
       "Observation expires": base.expires_at || "unknown", "Code refreshed": base.refreshed_at || "unknown",
@@ -45,10 +70,11 @@ export async function refresh() {
       "Base Somewhere version": base.sw_version || "unknown", "Database policy": base.database_policy || "unknown",
       "Original data load": base.data_loaded_at || "unknown", "Local data capture": base.data_captured_at || "unknown"});
   }
-  Object.entries(values).forEach(([name, value]) => {
-      const term = document.createElement("dt"), definition = document.createElement("dd");
-      term.textContent = name; definition.textContent = value; metadata.append(term, definition);
-  });
+  renderDefinitionList(metadata, Object.entries(primary));
+  const provenanceEntries = Object.entries(provenance);
+  const {details: provenanceDetails, list: provenanceList} = ensureProvenanceDisclosure(metadata);
+  renderDefinitionList(provenanceList, provenanceEntries);
+  provenanceDetails.hidden = provenanceEntries.length === 0;
   const remote = detail.ssh || "";
   text("terminal", remote ? "ssh " + (!detail.local && host ? "-J " + host + " " : "") + remote : "SSH destination unavailable");
   const editor = document.getElementById("editor");
@@ -90,8 +116,11 @@ export async function refresh() {
     }); services.append(row);
   });
   // Waking is offered only to a machine that is not already running.
-  document.getElementById("wake").hidden = item.state === "running";
-  text("status", detail.error || item.state);
+  const wakeButton = document.getElementById("wake");
+  wakeButton.hidden = item.state === "running";
+  if (!wakeButton.classList.contains("armed")) {
+    text("status", detail.error || item.state);
+  }
 }
 export async function resources() {
   const report = await request("/resources");
