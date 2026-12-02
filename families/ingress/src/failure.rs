@@ -29,8 +29,8 @@ pub mod reason {
             SW_INGRESS_PROVIDER_UNAVAILABLE: transient => "Check sw readiness daemon and ensure the ingress provider (such as Tailscale Serve or an enrolled ingress_role bundle) is ready, then run ingress.share.v1 again.",
             /// No active scoped browser grant matches the given grant ID.
             SW_INGRESS_GRANT_NOT_FOUND: permanent => "Read the grants View to see active grant IDs.",
-            /// Dev SSO persona switching requires Phase 4B workload identity, which is not enabled yet.
-            SW_INGRESS_PERSONA_UNAVAILABLE: permanent => "Run ingress.grant.v1 without persona until workload-identity persona switching is enabled.",
+            /// The requested dev SSO persona is not configured or not permitted for this caller.
+            SW_INGRESS_PERSONA_UNAVAILABLE: permanent => "Define the persona in personas.yaml beside config.toml, ensure agent_allowed is true for agent grants, or omit persona.",
             /// The local ingress runtime failed unexpectedly while applying or observing routes.
             SW_INGRESS_FAILED: transient => "Read the readiness View and retry the ingress Operation.",
         }
@@ -66,7 +66,7 @@ pub enum IngressError {
     ShareNotFound(String),
     #[error("no active browser grant with id {0}")]
     GrantNotFound(String),
-    #[error("ingress persona {0:?} is not available yet (requires Phase 4B workload identity)")]
+    #[error("ingress persona unavailable: {0}")]
     PersonaUnavailable(String),
     #[error("ingress provider unavailable: {0}")]
     ProviderUnavailable(String),

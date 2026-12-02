@@ -12,6 +12,7 @@
 pub mod failure;
 pub mod fork_share;
 pub mod grant_verbs;
+pub mod persona_verbs;
 pub mod share_verbs;
 pub mod types;
 mod verbs;
@@ -33,20 +34,25 @@ pub use failure::{
     reason::{self, CLASSES, HINTS},
 };
 pub use grant_verbs::{DEFAULT_GRANT_TTL_SECONDS, MAX_GRANT_TTL_SECONDS, MIN_GRANT_TTL_SECONDS};
+pub use persona_verbs::{
+    DEFAULT_PERSONA_TTL_SECONDS, MAX_PERSONA_TTL_SECONDS, MIN_PERSONA_TTL_SECONDS, PERSONAS_VIEW,
+};
 pub use share_verbs::{
     DEFAULT_SHARE_PROVIDER, DEFAULT_SHARE_TTL_SECONDS, MAX_SHARE_TTL_SECONDS, MIN_SHARE_TTL_SECONDS,
 };
 pub use types::{
-    ActiveGrant, ActiveShare, Exposure, GrantOutcome, GrantRequest, GrantRevokeOutcome,
-    GrantSweepOutcome, HostRewrite, IngressRuntime, IngressSnapshot, PinOutcome, PortConflict,
-    PortPin, RevokeOutcome, ServiceEndpoint, ShareOutcome, ShareRequest, ShareScope, SweepOutcome,
-    UnpinOutcome,
+    ActiveGrant, ActivePersonaBinding, ActiveShare, Exposure, GrantOutcome, GrantRequest,
+    GrantRevokeOutcome, GrantSweepOutcome, HostRewrite, IngressRuntime, IngressSnapshot,
+    PersonaClearOutcome, PersonaSetOutcome, PersonaSetRequest, PersonaSpec, PersonasSnapshot,
+    PinOutcome, PortConflict, PortPin, RevokeOutcome, ServiceEndpoint, ShareOutcome, ShareRequest,
+    ShareScope, SweepOutcome, UnpinOutcome,
 };
 
 /// The adapter name every ingress capability registers under.
 pub const ADAPTER: &str = "ingress";
 
-/// The capabilities, each named by its verb, and the `endpoints` / `shares` / `grants` Views.
+/// The capabilities, each named by its verb, and the `endpoints` / `shares` / `grants` /
+/// `personas` Views.
 pub const OBSERVE: &str = verbs::Observe::NAME;
 pub const POLL: &str = verbs::Poll::NAME;
 pub const PIN: &str = verbs::Pin::NAME;
@@ -59,6 +65,9 @@ pub const SHARES_SWEEP: &str = share_verbs::SharesSweep::NAME;
 pub const GRANT: &str = grant_verbs::Grant::NAME;
 pub const GRANT_REVOKE: &str = grant_verbs::GrantRevoke::NAME;
 pub const GRANTS_SWEEP: &str = grant_verbs::GrantsSweep::NAME;
+pub const PERSONAS_OBSERVE: &str = persona_verbs::ObservePersonas::NAME;
+pub const PERSONA_SET: &str = persona_verbs::PersonaSet::NAME;
+pub const PERSONA_CLEAR: &str = persona_verbs::PersonaClear::NAME;
 pub const VIEW: &str = "endpoints";
 pub const SHARES_VIEW: &str = "shares";
 pub const GRANTS_VIEW: &str = "grants";
@@ -174,7 +183,9 @@ pub fn register(
     settings: Settings,
     runtime: Arc<dyn IngressRuntime>,
 ) -> Result<(), RegisterError> {
-    register_inner(composer, settings, runtime, false, false, false, false)
+    register_inner(
+        composer, settings, runtime, false, false, false, false, false,
+    )
 }
 
 /// Registers one-shot `ingress.observe.v1`, recurring `ingress.poll.v1`, `ingress.pin.v1`,
@@ -184,7 +195,9 @@ pub fn register_with_poll(
     settings: Settings,
     runtime: Arc<dyn IngressRuntime>,
 ) -> Result<(), RegisterError> {
-    register_inner(composer, settings, runtime, true, false, false, false)
+    register_inner(
+        composer, settings, runtime, true, false, false, false, false,
+    )
 }
 
 /// Registers the Phase 3A ingress family — including `ingress.share.v1`,
@@ -194,7 +207,7 @@ pub fn register_with_shares(
     settings: Settings,
     runtime: Arc<dyn IngressRuntime>,
 ) -> Result<(), RegisterError> {
-    register_inner(composer, settings, runtime, true, true, false, false)
+    register_inner(composer, settings, runtime, true, true, false, false, false)
 }
 
 /// Registers the Phase 3B ingress family — adding the `ingress.fork-share.v1` composite.
@@ -203,7 +216,7 @@ pub fn register_with_fork_share(
     settings: Settings,
     runtime: Arc<dyn IngressRuntime>,
 ) -> Result<(), RegisterError> {
-    register_inner(composer, settings, runtime, true, true, true, false)
+    register_inner(composer, settings, runtime, true, true, true, false, false)
 }
 
 /// Registers the full Phase 3B + 4A ingress family — adding `ingress.fork-share.undo.v1`
@@ -214,9 +227,21 @@ pub fn register_with_grants(
     settings: Settings,
     runtime: Arc<dyn IngressRuntime>,
 ) -> Result<(), RegisterError> {
-    register_inner(composer, settings, runtime, true, true, true, true)
+    register_inner(composer, settings, runtime, true, true, true, true, false)
 }
 
+/// Registers the full Phase 3B + 4A + 4B ingress family — adding dev SSO / persona switching
+/// (`ingress.personas.observe.v1`, `ingress.persona.set.v1`, `ingress.persona.clear.v1`, and the
+/// `personas` View).
+pub fn register_with_personas(
+    composer: &mut Composer,
+    settings: Settings,
+    runtime: Arc<dyn IngressRuntime>,
+) -> Result<(), RegisterError> {
+    register_inner(composer, settings, runtime, true, true, true, true, true)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn register_inner(
     composer: &mut Composer,
     settings: Settings,
@@ -225,6 +250,7 @@ fn register_inner(
     with_shares: bool,
     with_fork_share: bool,
     with_grants: bool,
+    with_personas: bool,
 ) -> Result<(), RegisterError> {
     composer.adapter(ADAPTER);
     composer.capability(complete(
@@ -408,7 +434,10 @@ fn register_inner(
         }
     }
     if with_grants {
-        register_grants(composer, settings, runtime)?;
+        register_grants(composer, settings, runtime.clone())?;
+    }
+    if with_personas {
+        persona_verbs::register_personas(composer, runtime)?;
     }
     if settings.follow {
         composer.at_start(StartRead {

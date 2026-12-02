@@ -4,8 +4,11 @@
 //! `.localhost` URLs or secret preview tokens) into the `endpoints` View so every viewer
 //! (CLI, Desktop, Mobile) projects the right URL for its own location.
 
+use std::collections::BTreeMap;
+
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sw_kernel_types::EffectFuture;
 
 use crate::failure::IngressError;
@@ -292,6 +295,90 @@ pub struct GrantSweepOutcome {
     pub rows: Vec<ActiveGrant>,
 }
 
+fn default_agent_allowed() -> bool {
+    true
+}
+
+/// One org-neutral dev SSO persona specification loaded from `personas.yaml` (or a future
+/// workload-identity credential runtime).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonaSpec {
+    pub name: String,
+    pub sub: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// Optional non-secret OIDC claims merged into signed dev JWTs (e.g. `tenant_id`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub claims: BTreeMap<String, Value>,
+    /// Whether delegated agent grants (`ingress.grant.v1 --persona <name>`) may bind this persona.
+    #[serde(default = "default_agent_allowed")]
+    pub agent_allowed: bool,
+}
+
+/// One active human-selected machine dev persona published in the `personas` View.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivePersonaBinding {
+    /// Stable fold key (`<authority>/<machine>`).
+    pub key: String,
+    pub authority: String,
+    pub machine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_generation: Option<String>,
+    pub persona: String,
+    pub sub: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    pub acting_principal: String,
+    pub created_at: Timestamp,
+    pub expires_at: Timestamp,
+    #[serde(default)]
+    pub stale: bool,
+}
+
+/// Request passed to [`IngressRuntime::set_persona`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonaSetRequest {
+    pub machine: String,
+    pub persona: String,
+    pub acting_principal: String,
+    pub ttl_seconds: u64,
+}
+
+/// Result of binding a dev persona to a machine's current Generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonaSetOutcome {
+    pub binding: ActivePersonaBinding,
+    pub issuer_path: String,
+    pub jwks_path: String,
+    pub key_id: String,
+    pub rows: Vec<ActivePersonaBinding>,
+}
+
+/// Result of clearing a machine's active dev persona.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonaClearOutcome {
+    pub machine: String,
+    pub cleared: bool,
+    pub rows: Vec<ActivePersonaBinding>,
+}
+
+/// Snapshot of configured dev personas and active machine persona bindings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonasSnapshot {
+    pub authority: String,
+    pub issuer_path: String,
+    pub jwks_path: String,
+    pub key_id: String,
+    pub catalog: Vec<PersonaSpec>,
+    pub rows: Vec<ActivePersonaBinding>,
+}
+
 /// Composition-root hook implemented by `swd`'s local ingress proxy.
 pub trait IngressRuntime: Send + Sync {
     /// Observes local endpoints, bound ports, conflicts, and active pins.
@@ -362,5 +449,38 @@ pub trait IngressRuntime: Send + Sync {
     /// Sweeps expired or stale-Generation agent browser grants and returns the `grants` View rows.
     fn sweep_grants(&self) -> EffectFuture<'_, Result<GrantSweepOutcome, IngressError>> {
         Box::pin(async { Ok(GrantSweepOutcome::default()) })
+    }
+
+    /// Observes configured dev personas and active machine persona bindings.
+    fn observe_personas(&self) -> EffectFuture<'_, Result<PersonasSnapshot, IngressError>> {
+        Box::pin(async {
+            Err(IngressError::PersonaUnavailable(
+                "dev SSO personas are not enabled on this daemon".into(),
+            ))
+        })
+    }
+
+    /// Binds a configured dev persona to `machine`'s current Generation.
+    fn set_persona(
+        &self,
+        _request: PersonaSetRequest,
+    ) -> EffectFuture<'_, Result<PersonaSetOutcome, IngressError>> {
+        Box::pin(async {
+            Err(IngressError::PersonaUnavailable(
+                "dev SSO personas are not enabled on this daemon".into(),
+            ))
+        })
+    }
+
+    /// Clears the active dev persona binding for `machine`.
+    fn clear_persona(
+        &self,
+        _machine: &str,
+    ) -> EffectFuture<'_, Result<PersonaClearOutcome, IngressError>> {
+        Box::pin(async {
+            Err(IngressError::PersonaUnavailable(
+                "dev SSO personas are not enabled on this daemon".into(),
+            ))
+        })
     }
 }

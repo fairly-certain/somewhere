@@ -163,7 +163,7 @@ impl Verb for Grant {
             ("methods", "Allowed HTTP methods (default [\"GET\", \"HEAD\"])."),
             ("path_prefixes", "Allowed URL path prefixes starting with '/' (default [\"/\"])."),
             ("ttl_seconds", "Grant lifetime in seconds between 60 and 3600 (default 900)."),
-            ("persona", "Optional Phase 4B dev persona label (reserved for workload-identity rollout)."),
+            ("persona", "Optional dev SSO persona name from personas.yaml (must have agent_allowed: true)."),
         ])
         .cli(CliHint {
             path: Some(vec!["ingress".into(), "grant".into()]),
@@ -185,14 +185,10 @@ impl Verb for Grant {
         if !(MIN_GRANT_TTL_SECONDS..=MAX_GRANT_TTL_SECONDS).contains(&args.ttl_seconds) {
             return Err(IngressError::TtlInvalid(args.ttl_seconds));
         }
-        if let Some(persona) = args
+        let persona = args
             .persona
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Err(IngressError::PersonaUnavailable(persona.to_owned()));
-        }
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         let methods = normalize_methods(&args.methods)?;
         let path_prefixes = normalize_paths(&args.path_prefixes)?;
         let req = GrantRequest {
@@ -207,7 +203,7 @@ impl Verb for Grant {
             methods,
             path_prefixes,
             ttl_seconds: args.ttl_seconds,
-            persona: None,
+            persona,
         };
         let outcome = self.runtime.grant(req).await?;
         let summary = format!(
@@ -225,6 +221,7 @@ impl Verb for Grant {
             "service": outcome.grant.service,
             "port": outcome.grant.port,
             "agent_principal": outcome.grant.agent_principal,
+            "persona": outcome.grant.persona,
             "token_sha256": outcome.grant.token_sha256,
             "expires_at": outcome.grant.expires_at,
         });
