@@ -1,0 +1,25 @@
+# CLI commands must follow daemon Operations through followWithApproval / followAnsweringPlan
+# (or followWorkspaceOp for fs commands) so interactive terminals prompt and non-interactive
+# or headless callers fail fast with SW_APPROVAL_REQUIRED instead of hanging silently on an
+# unanswered approval ask (first caught in R1 on `sw fs write` and on `sw machine create`).
+id: no-bare-follow-in-cli
+language: go
+severity: error
+message: bare .follow(...) in CLI command hangs silently on approval asks
+note: Route daemon Operation follows through followWithApproval (or followAnsweringPlan / followWorkspaceOp) so approval asks prompt interactively and fail fast with SW_APPROVAL_REQUIRED in non-interactive or headless callers.
+files:
+  - "clients/cli/pkg/cli/*.go"
+ignores:
+  - "clients/cli/pkg/cli/daemon_client_stream.go"
+  - "clients/cli/pkg/cli/interaction.go"
+  - "clients/cli/pkg/cli/logs.go"
+  - "clients/cli/pkg/cli/*_test.go"
+rule:
+  kind: call_expression
+  has:
+    field: function
+    kind: selector_expression
+    has:
+      field: field
+      kind: field_identifier
+      regex: '^follow$'

@@ -1,5 +1,12 @@
-id: no-bare-follow-in-fs
+id: no-bare-follow-in-cli
 valid:
+  - |
+    package cli
+    func f() {
+      settled, err := followWithApproval(ctx, cmd, access.client, op.ID, authority, nil)
+      _ = settled
+      _ = err
+    }
   - |
     package cli
     func f() {
@@ -10,7 +17,7 @@ valid:
   - |
     package cli
     func f() {
-      settled, err := access.client.followAnswering(ctx, op.ID, authority, handler)
+      settled, err := access.client.followAnsweringPlan(ctx, op.ID, authority, nil, handler)
       _ = settled
       _ = err
     }

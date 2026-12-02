@@ -1,0 +1,23 @@
+# CLI commands must construct daemon clients via daemonPaths.open / daemonPaths.clientForCmd
+# so the active or --context X-Sw-Context header is always attached. Calling newDaemonClient
+# directly drops context scoping and silently routes requests to the "default" context.
+id: no-bare-daemon-client-in-cli
+language: go
+severity: error
+message: bare newDaemonClient(...) in CLI command drops X-Sw-Context scoping
+note: Use daemon.open(cmd) or daemon.clientForCmd(cmd) so requests inherit the resolved active/--context X-Sw-Context header.
+files:
+  - "clients/cli/pkg/cli/*.go"
+ignores:
+  - "clients/cli/pkg/cli/daemon.go"
+  - "clients/cli/pkg/cli/daemon_client.go"
+  - "clients/cli/pkg/cli/daemon_intents.go"
+  - "clients/cli/pkg/cli/fleet.go"
+  - "clients/cli/pkg/cli/registry_cmd.go"
+  - "clients/cli/pkg/cli/*_test.go"
+rule:
+  kind: call_expression
+  has:
+    field: function
+    kind: identifier
+    regex: '^newDaemonClient$'

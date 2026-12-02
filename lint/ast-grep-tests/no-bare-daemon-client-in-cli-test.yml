@@ -1,0 +1,27 @@
+id: no-bare-daemon-client-in-cli
+valid:
+  - |
+    package cli
+    func f() {
+      client := daemon.clientForCmd(cmd)
+      _ = client
+    }
+  - |
+    package cli
+    func f() {
+      access, err := daemon.open(cmd)
+      _ = access
+      _ = err
+    }
+invalid:
+  - |
+    package cli
+    func f() {
+      client := newDaemonClient(daemon.socket)
+      _ = client
+    }
+  - |
+    package cli
+    func f() {
+      answerAWSLogin(cmd, newDaemonClient(daemon.socket))
+    }
