@@ -329,7 +329,7 @@ func TestForgeLogsFollowsAMachineOnTheOtherHost(t *testing.T) {
 	}
 
 	var out, errs bytes.Buffer
-	root := cli.NewRootCommand(cli.Dependencies{Out: &out, ErrOut: &errs, DaemonSocket: p.A.Socket})
+	root := cli.NewRootCommand(cli.Dependencies{Out: &out, ErrOut: &errs, DaemonSocket: p.A.Socket, ContextName: "default"})
 	root.SetArgs([]string{"logs", "int-9299", "mis", "--filter", "error"})
 	root.SetOut(&out)
 	root.SetErr(&errs)
@@ -344,7 +344,7 @@ func TestForgeLogsFollowsAMachineOnTheOtherHost(t *testing.T) {
 	var followErrs bytes.Buffer
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	follow := cli.NewRootCommand(cli.Dependencies{Out: followed, ErrOut: &followErrs, DaemonSocket: p.A.Socket})
+	follow := cli.NewRootCommand(cli.Dependencies{Out: followed, ErrOut: &followErrs, DaemonSocket: p.A.Socket, ContextName: "default"})
 	follow.SetArgs([]string{"logs", "fake/int-9299", "mis", "--follow", "-o", "json"})
 	follow.SetOut(followed)
 	follow.SetErr(&followErrs)

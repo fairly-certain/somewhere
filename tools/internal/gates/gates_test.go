@@ -131,7 +131,7 @@ func TestForgeDaemonStatusNamesTheRustDaemon(t *testing.T) {
 	daemon := daemonID(t, h)
 	t.Setenv("HOME", h.Home)
 	var out, errs bytes.Buffer
-	root := cli.NewRootCommand(cli.Dependencies{Out: &out, ErrOut: &errs, DaemonSocket: h.Socket})
+	root := cli.NewRootCommand(cli.Dependencies{Out: &out, ErrOut: &errs, DaemonSocket: h.Socket, ContextName: "default"})
 	root.SetArgs([]string{"daemon", "status", "-o", "json"})
 	root.SetOut(&out)
 	root.SetErr(&errs)
@@ -222,7 +222,7 @@ func optimisedBinaryReportsItsBuildAndRegistry(t *testing.T, forged, profile str
 	wantAdapters := map[string][]string{
 		"access":         {"access.grant.v1", "access.observe.v1", "access.revoke.v1"},
 		"accounts":       accounts,
-		"apple-proxy":    {"machine.proxy.install.v1", "machine.proxy.status.v1", "machine.proxy.uninstall.v1"},
+		"apple-proxy":    {"machine.proxy.install.v1", "machine.proxy.poll.v1", "machine.proxy.status.v1", "machine.proxy.uninstall.v1"},
 		"claims":         {"claims.assert.v1", "claims.retract.v1"},
 		"compute":        {"compute.advise.v1", "offload.cleanup.v1", "offload.run.v1", "placement.apply.v1", "placement.plan.v1", "placement.release.v1", "providers.observe.v1"},
 		"federation":     {"kernel.daemon.enroll.v1", "kernel.daemon.quarantine.v1", "kernel.daemon.revoke.v1", "kernel.delegation.proxy.v1"},
@@ -232,6 +232,7 @@ func optimisedBinaryReportsItsBuildAndRegistry(t *testing.T, forged, profile str
 		"host-bases":     {"machine.base.history.v1", "machine.base.select.v1", "machine.base.status.v1"},
 		"host-gateway":   {"gateway.start.v1", "gateway.status.v1", "gateway.stop.v1"},
 		"host-setup":     {"host.setup.apply.v1", "host.setup.check.v1"},
+		"ingress":        {"ingress.fork-share.undo.v1", "ingress.fork-share.v1", "ingress.grant.revoke.v1", "ingress.grant.v1", "ingress.grants.sweep.v1", "ingress.observe.v1", "ingress.persona.clear.v1", "ingress.persona.set.v1", "ingress.personas.observe.v1", "ingress.pin.v1", "ingress.poll.v1", "ingress.revoke.v1", "ingress.share.v1", "ingress.shares.sweep.v1", "ingress.unpin.v1"},
 		"kernel":         {"kernel.approval.save.v1", "kernel.delegation.grant.v1"},
 		"network":        {"network.verify.v1"},
 		"pipelines":      {"pipelines.observe.v1"},

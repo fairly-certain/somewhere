@@ -48,7 +48,7 @@ type ran struct {
 func forge(h *gates.Harness, intents string, args ...string) ran {
 	var stdout, stderr bytes.Buffer
 	command := cli.NewRootCommand(cli.Dependencies{
-		Out: &stdout, ErrOut: &stderr, DaemonSocket: h.Socket, IntentDir: intents,
+		Out: &stdout, ErrOut: &stderr, DaemonSocket: h.Socket, IntentDir: intents, ContextName: "default",
 		LoadConfig: func(config.Options) (config.Config, error) {
 			return config.Config{Fleet: config.Fleet{LocalName: "gate"}}, nil
 		},
