@@ -105,6 +105,10 @@ impl Verb for Observe {
             "Observe local machines' abstract service endpoints, bound loopback ports, conflicts, and active bare-localhost pins.",
             "Inspect which web services are declared across local machines and feed the endpoints View without hardcoding owner-local URLs.",
         )
+        .prerequisite(
+            "swd local ingress proxy running",
+            Some("Inspects local routes and pins into sw://views/endpoints."),
+        )
         .example(json!({"reread": true}))
         .arguments(&[(
             "reread",
@@ -142,7 +146,7 @@ impl Verb for Poll {
     fn describe() -> Described {
         Described::new(
             "Recurring background poll that refreshes local ingress endpoints, bound ports, conflicts, and pins into the endpoints View.",
-            "Started automatically by swd on boot; clients should read sw://views/endpoints or run one-shot ingress.observe.v1 instead of submitting this recurring capability directly.",
+            "Never directly: daemon-internal recurring schedule; read sw://views/endpoints or run one-shot ingress.observe.v1 instead.",
         )
         .avoid_when("Invoking interactively from CLI or MCP: submitting a recurring capability never settles; use ingress.observe.v1 or read the endpoints View.")
         .example(json!({}))
@@ -204,6 +208,10 @@ impl Verb for Pin {
             "An OAuth callback or legacy credential requires exact http://localhost:<port>/ rather than http://<machine>.sw.localhost:<port>/.",
         )
         .avoid_when("Normal multi-machine browsing: prefer http://<machine>.sw.localhost:<port>/ so every machine stays reachable simultaneously.")
+        .prerequisite(
+            "a running local machine in sw://views/endpoints",
+            Some("Read sw://views/endpoints to confirm the machine name and declared port."),
+        )
         .example(json!({"machine": "int-9313", "port": 3000, "force": false}))
         .arguments(&[
             ("machine", "Running local machine name to route bare localhost:<port> to."),
@@ -292,6 +300,10 @@ impl Verb for Unpin {
         Described::new(
             "Release a bare http://localhost:<port>/ pin.",
             "Stop routing bare localhost:<port> to a pinned machine so another machine or local host process can use it.",
+        )
+        .prerequisite(
+            "an active localhost pin in sw://views/endpoints",
+            Some("Read sw://views/endpoints to confirm the pinned port."),
         )
         .example(json!({"port": 3000}))
         .arguments(&[("port", "Pinned loopback port (1024..=65535) to release.")])

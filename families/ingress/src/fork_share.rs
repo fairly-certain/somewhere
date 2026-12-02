@@ -284,7 +284,7 @@ impl Verb for ForkShare {
     fn describe() -> Described {
         Described::new(
             "Fork a running machine into an isolated copy, revoke listed internal access grants on the copy, and share the copy over a time-bounded HTTPS ingress share.",
-            "Share a clean, isolated clone with QA or a colleague without exposing your active working VM or internal brokered credentials.",
+            "Never directly: invoked by sw ingress share --fork (person-only; agents are denied by default policy and should request a scoped ingress.grant.v1 instead).",
         )
         .avoid_when("Quick personal preview on your own Tailnet where sharing the existing machine with ingress.share.v1 is sufficient.")
         .example(json!({
@@ -536,7 +536,7 @@ impl Verb for ForkShareUndo {
     fn describe() -> Described {
         Described::new(
             "Compensate an ingress.fork-share.v1 Operation by revoking its share and force-deleting its forked copy.",
-            "Invoked by kernel undo to clean up a forked share copy and external route cleanly.",
+            "Never directly: kernel compensation dispatched automatically when ingress.fork-share.v1 fails or is undone.",
         )
         .example(json!({"copy": "int-9709-share", "share_id": "shr_1", "compensates": "op_1"}))
         .arguments(&[

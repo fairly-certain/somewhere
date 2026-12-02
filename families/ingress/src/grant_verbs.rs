@@ -147,6 +147,10 @@ impl Verb for Grant {
             "Let a delegated agent inspect or test a local machine's web UI through swd without exposing personal 1Password vaults, host cookies, or raw cloud tokens.",
         )
         .avoid_when("External device or colleague sharing over Tailscale/public HTTPS: use ingress.share.v1 instead.")
+        .prerequisite(
+            "a running local machine in sw://views/endpoints",
+            Some("Read sw://views/endpoints for machine and service/port; if setting persona, check sw://views/personas for agent_allowed."),
+        )
         .example(json!({
             "machine": "int-9709",
             "service": "frontend",
@@ -275,6 +279,10 @@ impl Verb for GrantRevoke {
             "Revoke an active scoped agent browser grant immediately so its cookie and token stop working.",
             "End an agent run's local browser access before its TTL expires.",
         )
+        .prerequisite(
+            "an active grant in sw://views/grants",
+            Some("Read sw://views/grants to get the grant_id."),
+        )
         .example(json!({"grant_id": "grt_1"}))
         .arguments(&[("grant_id", "Grant ID to revoke.")])
         .cli(CliHint {
@@ -344,7 +352,7 @@ impl Verb for GrantsSweep {
     fn describe() -> Described {
         Described::new(
             "Recurring background sweep that revokes expired or stale-Generation agent browser grants and refreshes the grants View.",
-            "Started automatically by swd on boot; clients should read sw://views/grants instead of submitting this recurring capability directly.",
+            "Never directly: daemon-internal recurring sweep; read sw://views/grants instead.",
         )
         .avoid_when("Invoking interactively from CLI or MCP: submitting a recurring capability never settles; read sw://views/grants or run sw ingress grants.")
         .example(json!({}))

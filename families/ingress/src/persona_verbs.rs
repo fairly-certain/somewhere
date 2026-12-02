@@ -76,6 +76,10 @@ impl Verb for ObservePersonas {
             "List configured dev SSO personas, active machine persona bindings, and the daemon's local OIDC discovery/JWKS paths.",
             "Inspect which dev personas are configured in personas.yaml and which machines currently have an active dev SSO persona binding.",
         )
+        .prerequisite(
+            "swd running on the local host",
+            Some("Reads configured personas from personas.yaml and active bindings into sw://views/personas."),
+        )
         .example(json!({}))
         .cli(CliHint {
             path: Some(vec!["ingress".into(), "personas".into()]),
@@ -162,7 +166,7 @@ impl Verb for PersonaSet {
     fn describe() -> Described {
         Described::new(
             "Bind a configured dev SSO persona to a running local machine's current Generation so swd injects short-lived signed EdDSA JWTs and trusted-proxy headers on upstream requests.",
-            "Switch authenticated dev roles instantly on a local *.sw.localhost app without typing passwords.",
+            "Never directly: invoked by sw ingress persona (person-only; agents are denied by default policy and should request a persona-scoped ingress.grant.v1 instead).",
         )
         .avoid_when("Agent browser runs: use ingress.grant.v1 with --persona instead so acting and tested identities remain isolated.")
         .example(json!({
@@ -278,7 +282,7 @@ impl Verb for PersonaClear {
     fn describe() -> Described {
         Described::new(
             "Clear the active dev SSO persona binding on a local machine immediately.",
-            "Stop injecting dev SSO JWT and trusted-proxy headers for a machine's human browser sessions.",
+            "Never directly: invoked by sw ingress persona-clear (person-only; agents are denied by default policy).",
         )
         .example(json!({ "machine": "int-9709" }))
         .arguments(&[("machine", "Local machine name whose active dev persona should be cleared.")])

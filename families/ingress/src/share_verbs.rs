@@ -87,7 +87,7 @@ impl Verb for Share {
     fn describe() -> Described {
         Described::new(
             "Expose a running local machine's web service over a time-bounded, Generation-fenced HTTPS share (e.g. Tailscale Serve for mobile/tablet devices).",
-            "Access a local VM from a phone, tablet, or colleague over trusted HTTPS without installing a custom CA or exposing dev-introspection endpoints.",
+            "Never directly: invoked by sw ingress share (person-only; agents are denied by default policy and should request a scoped ingress.grant.v1 instead).",
         )
         .avoid_when("Local desktop browsing on the same host: prefer http://<machine>.sw.localhost:<port>/ with zero exposure.")
         .example(json!({
@@ -212,6 +212,10 @@ impl Verb for Revoke {
             "Revoke an active ingress share immediately and tear down its external route and guarded loopback listener.",
             "End an active mobile or colleague preview before its TTL expires.",
         )
+        .prerequisite(
+            "an active share in sw://views/shares",
+            Some("Read sw://views/shares to get the share_id."),
+        )
         .example(json!({"share_id": "shr_01"}))
         .arguments(&[("share_id", "Share ID to revoke.")])
         .cli(CliHint {
@@ -281,7 +285,7 @@ impl Verb for SharesSweep {
     fn describe() -> Described {
         Described::new(
             "Recurring background sweep that revokes expired or stale-Generation ingress shares and refreshes the shares View.",
-            "Started automatically by swd on boot; clients should read sw://views/shares instead of submitting this recurring capability directly.",
+            "Never directly: daemon-internal recurring sweep; read sw://views/shares instead.",
         )
         .avoid_when("Invoking interactively from CLI or MCP: submitting a recurring capability never settles; read sw://views/shares or run sw ingress shares.")
         .example(json!({}))
