@@ -30,7 +30,7 @@ pub mod reason {
             /// No active scoped browser grant matches the given grant ID.
             SW_INGRESS_GRANT_NOT_FOUND: permanent => "Read the grants View to see active grant IDs.",
             /// The requested dev SSO persona is not configured or not permitted for this caller.
-            SW_INGRESS_PERSONA_UNAVAILABLE: permanent => "Define the persona in personas.yaml beside config.toml, ensure agent_allowed is true for agent grants, or omit persona.",
+            SW_INGRESS_PERSONA_UNAVAILABLE: permanent => "Define the persona in personas.yaml beside config.toml and retry ingress.grant.v1 (with agent_allowed: true for agent grants) or omit persona.",
             /// The local ingress runtime failed unexpectedly while applying or observing routes.
             SW_INGRESS_FAILED: transient => "Read the readiness View and retry the ingress Operation.",
         }
