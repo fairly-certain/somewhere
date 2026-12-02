@@ -3,6 +3,7 @@
 //! the engine, and [`sw_sdk::Exports`] for a capture's bytes. The SDK makes K1's five
 //! traits, the process protocol and the manifest from it.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -22,6 +23,7 @@ use crate::engine::Engine;
 use crate::instance::{Docker, unsupported};
 use crate::owner::resource_name;
 use crate::ready::{STEP_ENGINE, STEP_IMAGE};
+use crate::socket::SocketSource;
 use crate::{Configuration, DEFAULT_SOCKET, DEFAULT_STOP_GRACE, ENGINE, KIND, VERBS};
 
 /// K1's disposition read back as what the lookup found.
@@ -73,10 +75,31 @@ impl Kind for Docker {
     }
 
     fn configure(config: Configuration, setup: Setup) -> Result<Docker, Refusal> {
+        let explicit_socket = config.socket.clone();
         let parsed = crate::parse(&setup.instance, config)?;
         let client = setup.net.unix(ENGINE)?;
-        let socket = client.socket().to_path_buf();
-        let engine = Engine::new(Arc::new(client), socket, setup.clock.clone());
+        let engine = match explicit_socket {
+            Some(_) => Engine::new(
+                Arc::new(client),
+                parsed
+                    .configuration
+                    .socket
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET)),
+                setup.clock.clone(),
+            ),
+            None => match crate::take_pending_lazy_source() {
+                Some(source) => {
+                    Engine::new_with_source(Arc::new(client), source, true, setup.clock.clone())
+                }
+                None => Engine::new_with_source(
+                    Arc::new(client),
+                    SocketSource::lazy_default(),
+                    false,
+                    setup.clock.clone(),
+                ),
+            },
+        };
         Ok(Docker {
             id: setup.instance,
             engine,

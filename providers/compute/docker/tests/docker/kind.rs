@@ -445,6 +445,180 @@ fn explicit_socket_in_configuration_is_honored_verbatim() {
     );
 }
 
+#[test]
+fn omitted_socket_initializes_degraded_and_recovers_lazily_when_docker_starts() {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use sw_provider_docker::{DEFAULT_SOCKET, SocketError, factory_with_socket_resolver};
+
+    #[derive(Debug)]
+    struct GatedSocketHttp {
+        inner: Arc<dyn UnixHttp>,
+        live_socket: Mutex<Option<PathBuf>>,
+        seen: Mutex<Vec<PathBuf>>,
+    }
+
+    impl UnixHttp for GatedSocketHttp {
+        fn request(
+            &self,
+            request: HttpRequest,
+        ) -> EffectFuture<'_, Result<HttpResponse, ProcessError>> {
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(request.socket.clone());
+            let live = self
+                .live_socket
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if live.as_deref() != Some(request.socket.as_path()) {
+                let program = request.socket.display().to_string();
+                return Box::pin(async move {
+                    Err(ProcessError::Io {
+                        program,
+                        message: "connect: No such file or directory".into(),
+                    })
+                });
+            }
+            self.inner.request(request)
+        }
+    }
+
+    // 1. Stopped at boot with a rejected /var/run/docker.sock (NoUsableSocket):
+    //    instance initialization MUST succeed in a degraded state rather than failing closed at
+    //    daemon startup, and recover automatically when Docker starts on another socket later.
+    let clock = clock();
+    let fake = FakeEngine::new(clock.clone());
+    let orbstack = PathBuf::from("/home/alice/.orbstack/run/docker.sock");
+    let http = Arc::new(GatedSocketHttp {
+        inner: fake,
+        live_socket: Mutex::new(None),
+        seen: Mutex::new(Vec::new()),
+    });
+    let resolved_state: Arc<Mutex<Result<PathBuf, SocketError>>> =
+        Arc::new(Mutex::new(Err(SocketError::NoUsableSocket {
+            rejected: PathBuf::from(DEFAULT_SOCKET),
+        })));
+    let resolver_state = Arc::clone(&resolved_state);
+    let factory = factory_with_socket_resolver(Arc::new(move || {
+        resolver_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }))
+    .expect("factory");
+    let mut reg = InstanceRegistry::new();
+    reg.register(factory).expect("registered");
+    let inst = reg
+        .configure(
+            &InstanceConfig {
+                id: InstanceId::new("docker-lazy").expect("id"),
+                kind: ProviderKind::new("docker").expect("kind"),
+                configuration: config(),
+            },
+            &Deps {
+                clock: clock.clone(),
+                process: None,
+                http: Some(http.clone()),
+                secrets: None,
+            },
+        )
+        .expect("omitted socket must not fail closed at daemon startup")
+        .clone();
+
+    let ready = inst.ready.as_ref().expect("ready");
+    let inventory = inst.inventory.as_ref().expect("inventory");
+
+    // While Docker is down, readiness reports holds=false and inventory reports unavailable.
+    let check_down = now(ready.check("docker-engine")).expect("readiness check");
+    assert!(!check_down.holds, "{check_down:?}");
+    assert!(
+        check_down.detail.contains("no usable Docker socket"),
+        "{check_down:?}"
+    );
+    let page_down = now(inventory.observe(InventoryQuery::default())).expect("inventory");
+    assert!(!page_down.complete(), "{page_down:?}");
+
+    // Docker starts on OrbStack: next readiness & inventory calls lazily re-discover and recover.
+    *http
+        .live_socket
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(orbstack.clone());
+    *resolved_state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Ok(orbstack.clone());
+
+    let check_up = now(ready.check("docker-engine")).expect("readiness check");
+    assert!(check_up.holds, "{check_up:?}");
+    let page_up = now(inventory.observe(InventoryQuery::default())).expect("inventory");
+    assert!(page_up.complete(), "{page_up:?}");
+    assert!(
+        http.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .all(|s| s == &orbstack),
+        "expected recovered calls to use {orbstack:?}"
+    );
+
+    // 2. Stopped at boot when /var/run/docker.sock does not exist on disk (resolver falls back to
+    //    DEFAULT_SOCKET): MUST NOT freeze /var/run/docker.sock when connection fails; when
+    //    rootless Docker starts later, it must discover and switch to the rootless socket.
+    let rootless = PathBuf::from("/run/user/1000/docker.sock");
+    let http2 = Arc::new(GatedSocketHttp {
+        inner: FakeEngine::new(clock.clone()),
+        live_socket: Mutex::new(None),
+        seen: Mutex::new(Vec::new()),
+    });
+    let state2: Arc<Mutex<Result<PathBuf, SocketError>>> =
+        Arc::new(Mutex::new(Ok(PathBuf::from(DEFAULT_SOCKET))));
+    let r2 = Arc::clone(&state2);
+    let factory2 = factory_with_socket_resolver(Arc::new(move || {
+        r2.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }))
+    .expect("factory2");
+    let mut reg2 = InstanceRegistry::new();
+    reg2.register(factory2).expect("registered");
+    let inst2 = reg2
+        .configure(
+            &InstanceConfig {
+                id: InstanceId::new("docker-lazy-2").expect("id"),
+                kind: ProviderKind::new("docker").expect("kind"),
+                configuration: config(),
+            },
+            &Deps {
+                clock: clock.clone(),
+                process: None,
+                http: Some(http2.clone()),
+                secrets: None,
+            },
+        )
+        .expect("configured")
+        .clone();
+
+    let ready2 = inst2.ready.as_ref().expect("ready");
+    assert!(!now(ready2.check("docker-engine")).expect("down").holds);
+
+    // Rootless Docker starts later.
+    *http2
+        .live_socket
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(rootless.clone());
+    *state2.lock().unwrap_or_else(PoisonError::into_inner) = Ok(rootless.clone());
+
+    let recovered = now(ready2.check("docker-engine")).expect("recovered");
+    assert!(recovered.holds, "{recovered:?}");
+    assert_eq!(
+        http2
+            .seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last(),
+        Some(&rootless)
+    );
+}
+
 pub(crate) fn config() -> Value {
     json!({
         "image": IMAGE,

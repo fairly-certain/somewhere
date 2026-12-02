@@ -16,6 +16,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sw_compute::{Clock, HttpRequest, HttpResponse, ProcessError, Transfer, UnixHttp};
 
+use crate::socket::SocketSource;
 use crate::wire::{
     API_VERSION, ContainerInspect, ContainerSummary, ErrorResponse, ExecInspect, IdResponse,
     ImageInspect, ImageSummary, Info, Labels, MIN_SUPPORTED_API_VERSION, Version,
@@ -147,7 +148,9 @@ pub(crate) fn query(value: &str) -> String {
 #[derive(Clone)]
 pub struct Engine {
     http: Arc<dyn UnixHttp>,
-    socket: PathBuf,
+    source: SocketSource,
+    /// True when the underlying `http` client already resolves and caches `source` per request.
+    delegated_to_http: bool,
     clock: Arc<dyn Clock>,
     api_version: Arc<RwLock<String>>,
 }
@@ -155,7 +158,7 @@ pub struct Engine {
 impl std::fmt::Debug for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Engine")
-            .field("socket", &self.socket)
+            .field("socket", &self.source)
             .field("api_version", &self.api_version())
             .finish_non_exhaustive()
     }
@@ -174,9 +177,19 @@ pub(crate) struct Call {
 
 impl Engine {
     pub fn new(http: Arc<dyn UnixHttp>, socket: PathBuf, clock: Arc<dyn Clock>) -> Self {
+        Self::new_with_source(http, SocketSource::explicit(socket), false, clock)
+    }
+
+    pub(crate) fn new_with_source(
+        http: Arc<dyn UnixHttp>,
+        source: SocketSource,
+        delegated_to_http: bool,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self {
             http,
-            socket,
+            source,
+            delegated_to_http,
             clock,
             api_version: Arc::new(RwLock::new(API_VERSION.to_owned())),
         }
@@ -194,8 +207,8 @@ impl Engine {
         &self.clock
     }
 
-    pub(crate) fn socket(&self) -> &std::path::Path {
-        &self.socket
+    pub(crate) fn socket(&self) -> PathBuf {
+        self.source.current_path()
     }
 
     fn timeout(&self, deadline: Option<Timestamp>, default: SignedDuration) -> SignedDuration {
@@ -219,8 +232,24 @@ impl Engine {
         deadline: Option<Timestamp>,
     ) -> Result<HttpResponse, EngineError> {
         let what = call.what;
+        let socket = if self.delegated_to_http {
+            self.source
+                .cached_path()
+                .unwrap_or_else(|| PathBuf::from(crate::DEFAULT_SOCKET))
+        } else {
+            self.source
+                .resolve()
+                .map_err(|err| EngineError::Unanswered {
+                    what,
+                    socket: self.source.current_display(),
+                    source: ProcessError::Io {
+                        program: "docker-socket".into(),
+                        message: err.to_string(),
+                    },
+                })?
+        };
         let request = HttpRequest {
-            socket: self.socket.clone(),
+            socket: socket.clone(),
             method: call.method.to_owned(),
             path: call.path,
             headers: Vec::new(),
@@ -229,17 +258,31 @@ impl Engine {
             limit: call.limit,
             transfer: call.transfer,
         };
-        bounded(self.clock.as_ref(), deadline, what, async {
-            self.http
-                .request(request)
-                .await
-                .map_err(|source| EngineError::Unanswered {
+        let result = bounded(self.clock.as_ref(), deadline, what, async {
+            self.http.request(request).await.map_err(|source| {
+                let socket_label = if self.delegated_to_http {
+                    match &source {
+                        ProcessError::Io { program, .. } => program.clone(),
+                        _ => self.source.current_display(),
+                    }
+                } else {
+                    socket.display().to_string()
+                };
+                EngineError::Unanswered {
                     what,
-                    socket: self.socket.display().to_string(),
+                    socket: socket_label,
                     source,
-                })
+                }
+            })
         })
-        .await
+        .await;
+        if !self.delegated_to_http {
+            match &result {
+                Ok(_) => self.source.record_working(&socket),
+                Err(_) => self.source.invalidate(),
+            }
+        }
+        result
     }
 
     /// Sends `call` and answers its body when the status is one of `ok`.

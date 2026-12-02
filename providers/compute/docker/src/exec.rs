@@ -247,7 +247,7 @@ impl Docker {
         if interactive_tty {
             let escaped = query(&exec);
             return Ok(RunReply::Ran(ExecSession::attach_tty(TtyAttach {
-                socket: self.engine.socket().to_path_buf(),
+                socket: self.engine.socket(),
                 start_path: self.engine.versioned(&format!("/exec/{escaped}/start")),
                 resize_path: self.engine.versioned(&format!("/exec/{escaped}/resize")),
                 inspect_path: self.engine.versioned(&format!("/exec/{escaped}/json")),

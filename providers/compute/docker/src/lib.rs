@@ -43,14 +43,16 @@ mod restore;
 pub mod socket;
 pub mod wire;
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::Deserialize;
 use sw_compute::{
-    Allocation, Constraints, Factory, InstanceId, Isolation, Persistence, ProviderRefusal, Verb,
-    reason,
+    Allocation, Constraints, Factory, HttpRequest, HttpResponse, HttpUpgrade, InstanceId,
+    Isolation, Persistence, ProcessError, ProviderRefusal, Transfer, UnixHttp, Verb, reason,
 };
+use sw_kernel_types::EffectFuture;
 
 pub use engine::{Engine, EngineError, Moved, Removed};
 pub use export::{EXPORT, FORMAT, IMPORT};
@@ -58,9 +60,9 @@ pub use instance::{CHANNEL_TARGET, Docker, actions, generation, resource_id};
 pub use owner::{AttemptLabels, Owner};
 pub use ready::{STEP_ENGINE, STEP_IMAGE};
 pub use socket::{
-    SocketEnv, SocketError, default_socket, parse_docker_host_unix, resolve_socket,
-    resolve_socket_checked, resolve_socket_checked_with, resolve_socket_checked_with_probe,
-    resolve_socket_with, socket_candidates,
+    SocketEnv, SocketError, SocketResolver, SocketSource, default_socket, parse_docker_host_unix,
+    resolve_socket, resolve_socket_checked, resolve_socket_checked_with,
+    resolve_socket_checked_with_probe, resolve_socket_with, socket_candidates,
 };
 
 /// The kind's name.
@@ -188,13 +190,132 @@ fn parse(id: &InstanceId, configuration: Configuration) -> Result<Parsed, Provid
 /// The kind's bundle: the executable `sw-kind-docker` and the manifest it writes.
 pub const BUNDLE: &str = "sw-kind-docker";
 
+thread_local! {
+    static PENDING_LAZY_SOURCE: RefCell<Option<SocketSource>> = const { RefCell::new(None) };
+}
+
+struct PendingSourceGuard;
+
+impl Drop for PendingSourceGuard {
+    fn drop(&mut self) {
+        PENDING_LAZY_SOURCE.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+pub(crate) fn take_pending_lazy_source() -> Option<SocketSource> {
+    PENDING_LAZY_SOURCE.with(|slot| slot.borrow_mut().take())
+}
+
+/// [`UnixHttp`] wrapper installed when instance configuration omits `socket`, overriding the
+/// SDK's static default socket with lazily discovered sockets and re-probing after failures so
+/// starting Docker after daemon boot automatically recovers.
+#[derive(Debug)]
+struct LazySocketHttp {
+    inner: Arc<dyn UnixHttp>,
+    source: SocketSource,
+}
+
+impl UnixHttp for LazySocketHttp {
+    fn request(
+        &self,
+        request: HttpRequest,
+    ) -> EffectFuture<'_, Result<HttpResponse, ProcessError>> {
+        Box::pin(async move {
+            let was_cached = self.source.cached_path().is_some();
+            let socket = self.source.resolve().map_err(|err| ProcessError::Io {
+                program: "docker-socket".into(),
+                message: err.to_string(),
+            })?;
+            let retry_meta = (was_cached
+                && request.method == "GET"
+                && request.body.is_none()
+                && matches!(request.transfer, Transfer::InMemory))
+            .then(|| {
+                (
+                    request.method.clone(),
+                    request.path.clone(),
+                    request.headers.clone(),
+                    request.timeout,
+                    request.limit,
+                )
+            });
+            let first_req = HttpRequest {
+                socket: socket.clone(),
+                ..request
+            };
+            match self.inner.request(first_req).await {
+                Ok(resp) => {
+                    self.source.record_working(&socket);
+                    Ok(resp)
+                }
+                Err(err) => {
+                    self.source.invalidate();
+                    if let Some((method, path, headers, timeout, limit)) = retry_meta
+                        && let Ok(next_socket) = self.source.resolve()
+                        && next_socket != socket
+                    {
+                        let retry_req = HttpRequest {
+                            socket: next_socket.clone(),
+                            method,
+                            path,
+                            headers,
+                            body: None,
+                            timeout,
+                            limit,
+                            transfer: Transfer::InMemory,
+                        };
+                        if let Ok(resp) = self.inner.request(retry_req).await {
+                            self.source.record_working(&next_socket);
+                            return Ok(resp);
+                        }
+                    }
+                    Err(err)
+                }
+            }
+        })
+    }
+
+    fn upgrade(&self, request: HttpRequest) -> EffectFuture<'_, Result<HttpUpgrade, ProcessError>> {
+        Box::pin(async move {
+            let socket = self.source.resolve().map_err(|err| ProcessError::Io {
+                program: "docker-socket".into(),
+                message: err.to_string(),
+            })?;
+            let upgraded = self
+                .inner
+                .upgrade(HttpRequest {
+                    socket: socket.clone(),
+                    ..request
+                })
+                .await;
+            match upgraded {
+                Ok(stream) => {
+                    self.source.record_working(&socket);
+                    Ok(stream)
+                }
+                Err(err) => {
+                    self.source.invalidate();
+                    Err(err)
+                }
+            }
+        })
+    }
+}
+
 /// The kind's factory, through the SDK, with its exports.
 ///
-/// When an instance's configuration omits `socket`, the factory fills in the socket discovered
-/// by [`default_socket`] (honoring `DOCKER_HOST`, rootless `$XDG_RUNTIME_DIR/docker.sock`,
-/// macOS Docker Desktop/OrbStack/Colima sockets, then [`DEFAULT_SOCKET`]). An explicit `socket`
-/// in configuration is always honored verbatim.
+/// When an instance's configuration omits `socket`, the instance initializes in a lazy-discovery
+/// state without failing closed at startup or permanently freezing [`DEFAULT_SOCKET`]; readiness,
+/// inventory, and operations lazily run [`resolve_socket_checked`]`(None)` and automatically
+/// recover once Docker starts. An explicit `socket` in configuration is always honored verbatim.
 pub fn factory() -> Result<Factory, sw_sdk::SdkError> {
+    factory_with_socket_resolver(Arc::new(|| resolve_socket_checked(None)))
+}
+
+/// Like [`factory`], with an injected [`SocketResolver`] used when configuration omits `socket`.
+pub fn factory_with_socket_resolver(resolver: SocketResolver) -> Result<Factory, sw_sdk::SdkError> {
     let mut factory = sw_sdk::factory_with_exports::<Docker>()?;
     let build = factory.build.clone();
     factory.build = Arc::new(move |factory, config, deps| {
@@ -203,16 +324,19 @@ pub fn factory() -> Result<Factory, sw_sdk::SdkError> {
             .as_object()
             .is_some_and(|obj| obj.get("socket").is_none_or(serde_json::Value::is_null))
         {
-            let socket =
-                resolve_socket_checked(None).map_err(|err| configuration_error(&config.id, err))?;
-            let mut resolved = config.clone();
-            if let Some(obj) = resolved.configuration.as_object_mut() {
-                obj.insert(
-                    "socket".to_owned(),
-                    serde_json::Value::String(socket.display().to_string()),
-                );
+            let source = SocketSource::lazy(Arc::clone(&resolver));
+            let mut wrapped_deps = deps.clone();
+            if let Some(http) = deps.http.clone() {
+                wrapped_deps.http = Some(Arc::new(LazySocketHttp {
+                    inner: http,
+                    source: source.clone(),
+                }));
             }
-            return build(factory, &resolved, deps);
+            PENDING_LAZY_SOURCE.with(|slot| {
+                *slot.borrow_mut() = Some(source);
+            });
+            let _guard = PendingSourceGuard;
+            return build(factory, config, &wrapped_deps);
         }
         build(factory, config, deps)
     });

@@ -17,9 +17,128 @@
 //! 5. `/var/run/docker.sock` (system daemon default)
 //! 6. `$HOME/.rd/docker.sock` (Rancher Desktop in Moby mode on macOS/Linux)
 
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::DEFAULT_SOCKET;
+
+/// Callback used by lazy socket discovery to probe for a live Docker Engine socket.
+pub type SocketResolver = Arc<dyn Fn() -> Result<PathBuf, SocketError> + Send + Sync>;
+
+/// How an instance resolves its Docker Engine Unix socket.
+///
+/// An explicit `socket` in configuration is always honored verbatim. When `socket` is omitted,
+/// [`SocketSource::Lazy`] defers discovery until readiness, inventory, or operation calls and
+/// caches a discovered path only once an exchange against it succeeds, re-running discovery after
+/// any transport failure so starting Docker later automatically recovers.
+#[derive(Clone)]
+pub enum SocketSource {
+    /// Explicit path from instance configuration.
+    Explicit(PathBuf),
+    /// Lazy auto-discovery when configuration omits `socket`.
+    Lazy {
+        resolver: SocketResolver,
+        cached: Arc<RwLock<Option<PathBuf>>>,
+    },
+}
+
+impl fmt::Debug for SocketSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SocketSource::Explicit(path) => f.debug_tuple("Explicit").field(path).finish(),
+            SocketSource::Lazy { cached, .. } => f
+                .debug_struct("Lazy")
+                .field(
+                    "cached",
+                    &*cached.read().unwrap_or_else(PoisonError::into_inner),
+                )
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl SocketSource {
+    /// Uses an explicit socket path verbatim.
+    pub fn explicit(path: PathBuf) -> Self {
+        SocketSource::Explicit(path)
+    }
+
+    /// Defers discovery to `resolver` on demand.
+    pub fn lazy(resolver: SocketResolver) -> Self {
+        SocketSource::Lazy {
+            resolver,
+            cached: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// Defers discovery to [`resolve_socket_checked`]`(None)` on demand.
+    pub fn lazy_default() -> Self {
+        Self::lazy(Arc::new(|| resolve_socket_checked(None)))
+    }
+
+    /// Returns the currently cached working socket path, if any.
+    pub fn cached_path(&self) -> Option<PathBuf> {
+        match self {
+            SocketSource::Explicit(path) => Some(path.clone()),
+            SocketSource::Lazy { cached, .. } => cached
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        }
+    }
+
+    /// Returns the explicit path, a previously verified cached path, or runs the lazy resolver.
+    pub fn resolve(&self) -> Result<PathBuf, SocketError> {
+        match self {
+            SocketSource::Explicit(path) => Ok(path.clone()),
+            SocketSource::Lazy { resolver, cached } => {
+                if let Some(path) = cached
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+                {
+                    return Ok(path);
+                }
+                resolver()
+            }
+        }
+    }
+
+    /// Records `path` as a live working socket for subsequent calls.
+    pub fn record_working(&self, path: &Path) {
+        if let SocketSource::Lazy { cached, .. } = self {
+            *cached.write().unwrap_or_else(PoisonError::into_inner) = Some(path.to_path_buf());
+        }
+    }
+
+    /// Clears any cached socket path so the next call re-runs lazy discovery.
+    pub fn invalidate(&self) {
+        if let SocketSource::Lazy { cached, .. } = self {
+            *cached.write().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+    }
+
+    /// Best-known socket path for TTY attach or request metadata.
+    pub fn current_path(&self) -> PathBuf {
+        self.cached_path()
+            .or_else(|| self.resolve().ok())
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET))
+    }
+
+    /// Human-readable socket description for error messages.
+    pub fn current_display(&self) -> String {
+        match self {
+            SocketSource::Explicit(path) => path.display().to_string(),
+            SocketSource::Lazy { cached, .. } => cached
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<auto>".to_owned()),
+        }
+    }
+}
 
 /// Failure resolving the Docker Engine socket from environment configuration.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
