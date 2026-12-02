@@ -185,8 +185,13 @@ fn inbound_replication_coalesces_catalogue_greetings_and_preserves_liveness() {
         1,
         "loss of inbound contact resumes liveness probing within 30 s"
     );
+    // Single failure stays reachable during the 10 s coyote-time grace window; a second
+    // consecutive failure flips reachability to false immediately.
     links.record(&catalogue, probe_at, Err("unreachable".into()));
-    let rows_unreachable = links.rows(probe_at, |_| None);
+    let rows_grace = links.rows(probe_at, |_| None);
+    assert_eq!(rows_grace[0]["reachable"], json!(true));
+    links.record(&catalogue, at(132), Err("unreachable".into()));
+    let rows_unreachable = links.rows(at(132), |_| None);
     assert_eq!(rows_unreachable[0]["reachable"], json!(false));
 
     // Past 45 s stale and 120 s unavailable thresholds after last contact (t=101).

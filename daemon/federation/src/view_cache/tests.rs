@@ -477,20 +477,22 @@ fn paged_machines_scan_100_replicas_x_100_rows_serves_all_pages_from_one_merge()
         "single-replica update rebuilds only 1 of 100 replicas"
     );
 
-    // Flipping one peer's link reachability invalidates only that replica.
+    // Flipping one peer's link reachability (2 consecutive failures past coyote-time grace)
+    // invalidates only that replica.
     links.record(updated_origin, at(102), Err("timeout".into()));
+    links.record(updated_origin, at(103), Err("timeout".into()));
     let page = cache.slice_page(
         &replicas,
         &links,
         "machines",
-        empty_own_page(at(102)),
+        empty_own_page(at(103)),
         Map::new(),
         Budget {
             rows: None,
             bytes: None,
         },
         0,
-        at(102),
+        at(103),
     );
     let unreachable_count = page
         .rows

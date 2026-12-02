@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 
 /// The greeting schedule, the heartbeat's: every 15 s with up to 5 s of jitter.
 pub(crate) const INTERVAL: Duration = Duration::from_secs(15);
@@ -14,6 +14,10 @@ pub(crate) const IDLE_JITTER_MS: u64 = 2_500;
 /// The backoff while greetings fail: 1 s, doubling, at most 120 s.
 pub(crate) const BACKOFF_FIRST: Duration = Duration::from_secs(1);
 pub(crate) const BACKOFF_CAP: Duration = Duration::from_secs(120);
+/// Coyote-time grace window: a previously answered peer remains `reachable = true` across a
+/// single transient failure for up to 10 s before flipping `false` on a second failure or
+/// once this window elapses.
+pub(crate) const REACHABLE_GRACE: SignedDuration = SignedDuration::from_secs(10);
 
 /// What a greeting that answered read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +102,39 @@ impl Link {
             Link::Unheard => None,
             Link::Answered(answer) => Some(answer),
             Link::Failing { last, .. } | Link::Revoked { last, .. } => last.as_ref(),
+        }
+    }
+
+    /// Whether the peer counts as reachable at `now`: either its last exchange answered, or it
+    /// is within the coyote-time grace window ([`REACHABLE_GRACE`]) after a single transient
+    /// failure from a previously answered state.
+    #[must_use]
+    pub fn is_reachable(&self, now: Timestamp) -> bool {
+        match self {
+            Link::Answered(_) => true,
+            Link::Failing {
+                since,
+                failures: 1,
+                last: Some(_),
+                ..
+            } => now.duration_since(*since) < REACHABLE_GRACE,
+            Link::Unheard | Link::Failing { .. } | Link::Revoked { .. } => false,
+        }
+    }
+
+    /// When an active coyote-time grace window expires, if `self` is in grace at `now`.
+    #[must_use]
+    pub(crate) fn grace_until(&self, now: Timestamp) -> Option<Timestamp> {
+        match self {
+            Link::Failing {
+                since,
+                failures: 1,
+                last: Some(_),
+                ..
+            } if now.duration_since(*since) < REACHABLE_GRACE => {
+                since.checked_add(REACHABLE_GRACE).ok()
+            }
+            _ => None,
         }
     }
 

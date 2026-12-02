@@ -396,7 +396,7 @@ impl CatalogueCache {
         let pieces = replicas.each(|replica| {
             let origin = replica.origin.clone();
             let link = links_map.get(&origin);
-            let reachable = matches!(link, Some(Link::Answered(_)));
+            let reachable = link.is_some_and(|l| l.is_reachable(now));
             let revoked = matches!(link, Some(Link::Revoked { .. }));
             let heartbeat = replica.heartbeat_at();
             let health = Health::of(heartbeat, now);
@@ -446,7 +446,8 @@ impl CatalogueCache {
                 }
             };
             let h_until = health_valid_until(heard, heartbeat, now);
-            let entry_until = min_time(rep_until, h_until);
+            let grace_until = link.and_then(|l| l.grace_until(now));
+            let entry_until = min_time(min_time(rep_until, h_until), grace_until);
             (
                 origin.clone(),
                 rows,

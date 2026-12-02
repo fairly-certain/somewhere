@@ -46,9 +46,17 @@ const JITTER_MS: u64 = 5_000;
 /// How many greetings run at once.
 const CONCURRENT: usize = 4;
 
-fn status_tag(link: &Link) -> (bool, bool) {
+fn status_tag(link: &Link) -> (bool, bool, bool) {
     (
         matches!(link, Link::Answered(_)),
+        matches!(
+            link,
+            Link::Failing {
+                failures: 1,
+                last: Some(_),
+                ..
+            }
+        ),
         matches!(link, Link::Revoked { .. }),
     )
 }
@@ -482,7 +490,7 @@ fn row(peer: &Peer, link: &Link, replicated: Option<Timestamp>, now: Timestamp) 
         "owner": peer.daemon,
         "origin": peer.daemon,
         "owner_freshness": health.freshness(),
-        "reachable": matches!(link, Link::Answered(_)),
+        "reachable": link.is_reachable(now),
         "revoked": matches!(link, Link::Revoked { .. }),
         "daemon_health": health.daemon_health(),
     });
@@ -788,5 +796,56 @@ mod tests {
         // Once DECIDED passes, the View's truth wins again.
         links.reconcile(std::slice::from_ref(&peer), at(40));
         assert_eq!(links.link(&peer.daemon), Some(Link::Unheard));
+    }
+
+    #[test]
+    fn coyote_time_keeps_reachable_across_single_transient_failure_until_second_or_grace_elapses() {
+        let peer = Peer {
+            daemon: "dmn_01M6G4SN3EDVQ0Q013B4DMDYMW".into(),
+            epoch: 2,
+            node: "nB".into(),
+            login: None,
+            tags: Vec::new(),
+            roles: vec![crate::peers::Role::Authority],
+            display_name: None,
+            address: Some("b.example.ts.net".into()),
+            endpoints: Vec::new(),
+            build: None,
+            this: false,
+            enrolled_at: at(0),
+            revoked_at: None,
+            quarantined: None,
+            node_role: crate::hrw::NodeRole::default(),
+            account_scopes: Vec::new(),
+            release: None,
+            protocols: None,
+            contexts: Vec::new(),
+            bundles: Vec::new(),
+            update_status: None,
+        };
+
+        // Never-answered peer failing once is still unreachable (no coyote-time without prior Answer).
+        let unheard_fail = Link::Unheard.failed(at(10), "refused".into());
+        assert!(!unheard_fail.is_reachable(at(10)));
+        assert_eq!(row(&peer, &unheard_fail, None, at(10))["reachable"], false);
+
+        // Previously answered peer failing once stays reachable within the 10 s grace window.
+        let one_fail = Link::Answered(answer(10)).failed(at(20), "blip".into());
+        assert!(one_fail.is_reachable(at(20)));
+        assert!(one_fail.is_reachable(at(29)));
+        assert_eq!(row(&peer, &one_fail, None, at(25))["reachable"], true);
+
+        // Once the 10 s grace window elapses, reachability flips false even with only 1 failure.
+        assert!(!one_fail.is_reachable(at(30)));
+        assert_eq!(row(&peer, &one_fail, None, at(30))["reachable"], false);
+
+        // A second consecutive failure flips reachability false immediately, even within 10 s.
+        let two_fails = one_fail.clone().failed(at(21), "still down".into());
+        assert!(!two_fails.is_reachable(at(21)));
+        assert_eq!(row(&peer, &two_fails, None, at(21))["reachable"], false);
+
+        // A successful greeting clears the transient failure cleanly.
+        let recovered = one_fail.answered(answer(22));
+        assert!(recovered.is_reachable(at(40)));
     }
 }
