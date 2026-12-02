@@ -293,13 +293,51 @@ func TestASkillNamesNothingOutsideItself(t *testing.T) {
 }
 
 // TestWorkspaceSkillDescribesFastPathReadsAndConditionalRunLease verifies that the generated
-// sw-workspace skill accurately documents stateless fast-path read behavior for
-// workspace.{read,search,list}.v1 and conditional Lease acquisition (exclusive_write: true)
-// for workspace.run.v1.
+// sw-workspace skill:
+//   - avoids recommending `sw exec` in "How to act" (no contradiction with its purpose),
+//   - accurately documents stateless fast-path read behavior for
+//     workspace.{capsule,outline,search,read,list}.v1,
+//   - uses progressive disclosure (index in SKILL.md linking out to references/*.md) with the
+//     primary workflow (capsule/outline/search/read/patch/run/eval) ordered ahead of edit/combine,
+//   - documents conditional Lease acquisition (exclusive_write: true) for workspace.run.v1.
 func TestWorkspaceSkillDescribesFastPathReadsAndConditionalRunLease(t *testing.T) {
 	reg := generate.Registry{
 		Generation: 4,
 		Rows: []generate.Row{
+			{
+				Capability: "workspace.combine.v1",
+				Effect:     "non_replayable",
+				Leases:     []string{"workspace"},
+				Summary:    "Combine another workspace's edits into this one.",
+				Selection:  generate.Selection{UseWhen: "Merging another workspace."},
+				Example:    json.RawMessage(`{"machine":"firecracker/int-9313","repository":"services/api","from":["frontend"]}`),
+				Schema:     json.RawMessage(`{"type":"object","properties":{"machine":{"type":"string"},"repository":{"type":"string"},"from":{"type":"array"}},"required":["machine","repository","from"]}`),
+			},
+			{
+				Capability: "workspace.edit.v1",
+				Effect:     "non_replayable",
+				Leases:     []string{"workspace"},
+				Summary:    "Run one edit command as single writer.",
+				Selection:  generate.Selection{UseWhen: "Running a formatter or single-writer edit command."},
+				Example:    json.RawMessage(`{"machine":"firecracker/int-9313","repository":"services/api","command":["gofmt","-w","."]}`),
+				Schema:     json.RawMessage(`{"type":"object","properties":{"machine":{"type":"string"},"repository":{"type":"string"},"command":{"type":"array"}},"required":["machine","repository","command"]}`),
+			},
+			{
+				Capability: "workspace.capsule.v1",
+				Effect:     "repeatable_read",
+				Summary:    "Orient in a running machine's checkout in one compact call.",
+				Selection:  generate.Selection{UseWhen: "Starting work in an unfamiliar checkout."},
+				Example:    json.RawMessage(`{"machine":"firecracker/int-9313"}`),
+				Schema:     json.RawMessage(`{"type":"object","properties":{"machine":{"type":"string"}},"required":["machine"]}`),
+			},
+			{
+				Capability: "workspace.outline.v1",
+				Effect:     "repeatable_read",
+				Summary:    "Extract structural symbol outlines.",
+				Selection:  generate.Selection{UseWhen: "Mapping symbols before reading files."},
+				Example:    json.RawMessage(`{"machine":"firecracker/int-9313","paths":["src"]}`),
+				Schema:     json.RawMessage(`{"type":"object","properties":{"machine":{"type":"string"},"paths":{"type":"array"}},"required":["machine"]}`),
+			},
 			{
 				Capability: "workspace.read.v1",
 				Effect:     "repeatable_read",
@@ -323,6 +361,15 @@ func TestWorkspaceSkillDescribesFastPathReadsAndConditionalRunLease(t *testing.T
 				Selection:  generate.Selection{UseWhen: "Listing a guest directory."},
 				Example:    json.RawMessage(`{"machine":"firecracker/int-9313","path":"src"}`),
 				Schema:     json.RawMessage(`{"type":"object","properties":{"machine":{"type":"string"},"path":{"type":"string"}},"required":["machine"]}`),
+			},
+			{
+				Capability: "workspace.eval.v1",
+				Effect:     "non_replayable",
+				Leases:     []string{"workspace"},
+				Summary:    "Run a Code-Mode script with the typed ws SDK.",
+				Selection:  generate.Selection{UseWhen: "Batch exploration or mechanical multi-file edits."},
+				Example:    json.RawMessage(`{"machine":"firecracker/int-9313","script":"return ws.list('.')"}`),
+				Schema:     json.RawMessage(`{"type":"object","properties":{"machine":{"type":"string"},"script":{"type":"string"}},"required":["machine","script"]}`),
 			},
 			{
 				Capability: "workspace.patch.v1",
@@ -349,44 +396,103 @@ func TestWorkspaceSkillDescribesFastPathReadsAndConditionalRunLease(t *testing.T
 	files := generated(t, reg)
 	ws := string(files["sw-workspace/SKILL.md"])
 
-	// How-to-act guidance notes stateless fast-path reads.
-	if !strings.Contains(ws, "Stateless fast-path reads (`workspace.read.v1`, `workspace.search.v1`, `workspace.list.v1`)") {
-		t.Fatalf("sw-workspace skill lacks stateless fast-path read guidance:\n%s", ws)
-	}
-
-	// Each fast-read capability section explicitly notes stateless fast-path behavior.
-	for _, capName := range []string{"workspace.read.v1", "workspace.search.v1", "workspace.list.v1"} {
-		_, after, ok := strings.Cut(ws, "### "+capName+"\n")
-		if !ok {
-			t.Fatalf("missing section for %s", capName)
-		}
-		sec, _, _ := strings.Cut(after, "\n### ")
-		if !strings.Contains(sec, "stateless fast-path read outside any Operation") || !strings.Contains(sec, "dev.fairlycertain.somewhere/fast: true") {
-			t.Errorf("%s section does not describe stateless fast-path read behavior:\n%s", capName, sec)
-		}
-	}
-
-	// workspace.run.v1 notes conditional Lease acquisition instead of unconditional Lease.
-	_, afterRun, ok := strings.Cut(ws, "### workspace.run.v1\n")
+	// How-to-act must not contradict sw-workspace's purpose by recommending `sw exec`.
+	_, howToAct, ok := strings.Cut(ws, "## How to act\n")
 	if !ok {
-		t.Fatal("missing section for workspace.run.v1")
+		t.Fatalf("sw-workspace/SKILL.md missing How to act section:\n%s", ws)
 	}
-	runSec, _, _ := strings.Cut(afterRun, "\n### ")
+	howToAct, _, _ = strings.Cut(howToAct, "\n## ")
+	if strings.Contains(howToAct, "sw exec") {
+		t.Errorf("sw-workspace How to act still mentions sw exec:\n%s", howToAct)
+	}
+	if !strings.Contains(howToAct, "sw fs capsule <machine>") {
+		t.Errorf("sw-workspace How to act should point to typed workspace.* / sw fs commands:\n%s", howToAct)
+	}
+
+	// How-to-act guidance names all five stateless fast-path reads.
+	for _, want := range []string{
+		"`workspace.capsule.v1`",
+		"`workspace.outline.v1`",
+		"`workspace.search.v1`",
+		"`workspace.read.v1`",
+		"`workspace.list.v1`",
+	} {
+		if !strings.Contains(howToAct, want) {
+			t.Errorf("sw-workspace fast-path read guidance missing %s:\n%s", want, howToAct)
+		}
+	}
+
+	// Progressive disclosure: SKILL.md is an index linking out to references/*.md (no inline ### sections).
+	if strings.Contains(ws, "\n### ") {
+		t.Fatalf("sw-workspace/SKILL.md should link out to references/*.md rather than inline sections:\n%s", ws)
+	}
+
+	// Primary workflow order appears ahead of edit/combine in SKILL.md.
+	_, capsSection, ok := strings.Cut(ws, "## Capabilities\n")
+	if !ok {
+		t.Fatalf("sw-workspace/SKILL.md missing Capabilities section:\n%s", ws)
+	}
+	expectedOrder := []string{
+		"[`workspace.capsule.v1`](references/workspace.capsule.v1.md)",
+		"[`workspace.outline.v1`](references/workspace.outline.v1.md)",
+		"[`workspace.search.v1`](references/workspace.search.v1.md)",
+		"[`workspace.read.v1`](references/workspace.read.v1.md)",
+		"[`workspace.patch.v1`](references/workspace.patch.v1.md)",
+		"[`workspace.run.v1`](references/workspace.run.v1.md)",
+		"[`workspace.eval.v1`](references/workspace.eval.v1.md)",
+		"[`workspace.list.v1`](references/workspace.list.v1.md)",
+		"[`workspace.edit.v1`](references/workspace.edit.v1.md)",
+		"[`workspace.combine.v1`](references/workspace.combine.v1.md)",
+	}
+	prevIdx := -1
+	for _, link := range expectedOrder {
+		idx := strings.Index(capsSection, link)
+		if idx < 0 {
+			t.Fatalf("sw-workspace/SKILL.md missing link %s:\n%s", link, capsSection)
+		}
+		if idx <= prevIdx {
+			t.Errorf("sw-workspace/SKILL.md link %s out of workflow order (idx=%d <= prev=%d):\n%s", link, idx, prevIdx, capsSection)
+		}
+		prevIdx = idx
+	}
+
+	// Each fast-read reference file explicitly notes stateless fast-path behavior.
+	for _, capName := range []string{
+		"workspace.capsule.v1",
+		"workspace.outline.v1",
+		"workspace.search.v1",
+		"workspace.read.v1",
+		"workspace.list.v1",
+	} {
+		refPath := "sw-workspace/references/" + capName + ".md"
+		ref := string(files[refPath])
+		if ref == "" {
+			t.Fatalf("missing reference file %s", refPath)
+		}
+		if !strings.Contains(ref, "stateless fast-path read outside any Operation") || !strings.Contains(ref, "dev.fairlycertain.somewhere/fast: true") {
+			t.Errorf("%s does not describe stateless fast-path read behavior:\n%s", refPath, ref)
+		}
+	}
+
+	// workspace.run.v1 reference notes conditional Lease acquisition instead of unconditional Lease.
+	runSec := string(files["sw-workspace/references/workspace.run.v1.md"])
+	if runSec == "" {
+		t.Fatal("missing reference file for workspace.run.v1")
+	}
 	if !strings.Contains(runSec, "holds a workspace Lease only when `exclusive_write: true` (no Lease by default)") {
-		t.Errorf("workspace.run.v1 section lacks conditional Lease note:\n%s", runSec)
+		t.Errorf("workspace.run.v1 reference lacks conditional Lease note:\n%s", runSec)
 	}
 	if strings.Contains(runSec, "holds a workspace Lease.") {
-		t.Errorf("workspace.run.v1 section still claims unconditional workspace Lease:\n%s", runSec)
+		t.Errorf("workspace.run.v1 reference still claims unconditional workspace Lease:\n%s", runSec)
 	}
 
-	// workspace.patch.v1 keeps unconditional Lease wording.
-	_, afterPatch, ok := strings.Cut(ws, "### workspace.patch.v1\n")
-	if !ok {
-		t.Fatal("missing section for workspace.patch.v1")
+	// workspace.patch.v1 reference keeps unconditional Lease wording.
+	patchSec := string(files["sw-workspace/references/workspace.patch.v1.md"])
+	if patchSec == "" {
+		t.Fatal("missing reference file for workspace.patch.v1")
 	}
-	patchSec, _, _ := strings.Cut(afterPatch, "\n### ")
 	if !strings.Contains(patchSec, "Effect: non_replayable; holds a workspace Lease.") {
-		t.Errorf("workspace.patch.v1 section lost unconditional workspace Lease wording:\n%s", patchSec)
+		t.Errorf("workspace.patch.v1 reference lost unconditional workspace Lease wording:\n%s", patchSec)
 	}
 
 	set, err := generate.Load(files)
