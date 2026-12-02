@@ -125,6 +125,9 @@ sw ingress unpin --port 3000          # release bare http://localhost:3000/
 sw ingress share <machine> [service]  # expose over Tailscale Serve HTTPS with TTL + dev-path guard
 sw ingress shares                     # list active shares from swd's shares View
 sw ingress revoke <share-id>          # revoke an active share and tear down its route immediately
+sw ingress grant <machine> [service] --agent <principal>  # issue a scoped local agent browser grant
+sw ingress grants                     # list active agent browser grants from swd's grants View
+sw ingress grant-revoke <grant-id>    # revoke an active agent browser grant immediately
 ```
 
 Bare `localhost:<port>` pins are reserved for OAuth redirect URIs or legacy tools that refuse
@@ -152,6 +155,19 @@ unless `--allow-dev-paths` is passed. Shares persist across `swd` restarts in
 or stale. Pass `--fork [--fork-name <copy>] [--revoke-access gitlab,aws]` to run the
 `ingress.fork-share.v1` composite workflow, cloning the machine into an isolated copy and revoking
 named internal brokered `access` grants before sharing.
+
+**Scoped agent browser grants (Playwright / `preview_*`).** Use
+`sw ingress grant <machine> [service] --agent <principal> [--methods GET,HEAD] [--paths /] [--ttl 15m]`
+to grant a delegated agent browser bounded access to a running local machine's `*.sw.localhost`
+service without exposing personal 1Password vaults, host browser cookies, or raw cloud tokens.
+The one-time token is returned once and redeemed via `/__sw_grant?token=<tok>` (or `X-Somewhere-Grant`)
+for a host-only `HttpOnly; SameSite=Lax` cookie (`__sw_grant`). `swd` stores only the token's
+SHA-256 digest in `<state>/ingress-grants.json`, enforces the method and path-prefix allowlists,
+TTL (1 minute to 1 hour, default 15 minutes), and live machine Generation on every request, and
+strips the grant cookie/header before forwarding to the guest while injecting
+`X-Somewhere-Grant-Principal` and `X-Somewhere-Grant-Id`. External shares (`ingress.share.v1` and
+`ingress.fork-share.v1`) are denied to `agent:*` principals by the shipped default policy and
+require per-operation person approval (`replies: [once, reject]`).
 
 **Port conflicts.** When another process on the host holds a declared port, `swd` serves the
 other ports and tries again every 30 seconds. The `web-proxy` step of `sw readiness daemon`

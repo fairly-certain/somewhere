@@ -269,6 +269,9 @@ func newIngressCommand(options *globalOptions, daemon daemonPaths) *cobra.Comman
 		newIngressShareCommand(options, daemon),
 		newIngressSharesCommand(options, daemon),
 		newIngressRevokeCommand(options, daemon),
+		newIngressGrantCommand(options, daemon),
+		newIngressGrantsCommand(options, daemon),
+		newIngressGrantRevokeCommand(options, daemon),
 	)
 	return cmd
 }
