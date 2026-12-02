@@ -8,18 +8,24 @@ use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sw_compute::{Constraints, Cost, DataLocality, HostPressure, Instance, ProviderEconomics};
+use sw_compose::CoreError;
+use sw_compute::{
+    Constraints, Cost, DataLocality, Economics, HostPressure, Instance, ProviderEconomics,
+};
 use sw_kernel_types::schedule::UNCHANGED_KEY;
-use sw_kernel_types::{Coverage, CoverageStatus, EffectCall, Freshness, ViewRequest};
+use sw_kernel_types::{Coverage, CoverageStatus, EffectCall, Freshness, ViewPage, ViewRequest};
 use sw_verb::{Described, NoArguments, Plain, Provider, Ran, RepeatableRead, Verb};
 
 use crate::Family;
 use crate::failure::ComputeFailure;
 use crate::placement::Ledger;
-use crate::providers_freshness::{InstanceSample, ObserveOutput, reconcile_samples};
+use crate::providers_freshness::{
+    InstanceSample, ObserveOutput, PriorMachinesSnapshot, reconcile_samples,
+};
 
 pub use crate::providers_freshness::{
     ProviderAlert, ProviderFreshnessTracker, QuotaMismatch, canonical_providers_hash, is_auth_error,
@@ -199,10 +205,153 @@ async fn join_all<T>(mut futures: Vec<Pin<Box<dyn Future<Output = T> + Send + '_
     outputs.into_iter().flatten().collect()
 }
 
+/// Per-provider timeout bounding each `Economics::observe()` call inside `providers.observe.v1`.
+pub(crate) const ECON_OBSERVE_TIMEOUT: Duration = Duration::from_secs(8);
+
+enum EconOutcome {
+    Fresh(Box<ProviderEconomics>),
+    AuthError(String),
+    TransientError(String),
+    None,
+}
+
+async fn observe_economics(econ: Option<&Arc<dyn Economics>>, timeout: Duration) -> EconOutcome {
+    let Some(econ) = econ else {
+        return EconOutcome::None;
+    };
+    match tokio::time::timeout(timeout, econ.observe()).await {
+        Ok(Ok(e)) => EconOutcome::Fresh(Box::new(e)),
+        Ok(Err(err)) if is_auth_error(&err) => EconOutcome::AuthError(err.to_string()),
+        Ok(Err(err)) => EconOutcome::TransientError(err.to_string()),
+        Err(_) => EconOutcome::TransientError(format!(
+            "economics observation timed out after {}s",
+            timeout.as_secs()
+        )),
+    }
+}
+
+fn append_detail(existing: Option<String>, note: String) -> Option<String> {
+    match existing {
+        Some(prev) if !prev.trim().is_empty() => Some(format!("{prev}; {note}")),
+        _ => Some(note),
+    }
+}
+
+fn resolve_economics(
+    freshness: &ProviderFreshnessTracker,
+    id: &str,
+    outcome: EconOutcome,
+) -> (
+    Option<ProviderEconomics>,
+    Option<String>,
+    Option<String>,
+    bool,
+) {
+    match outcome {
+        EconOutcome::Fresh(e) => {
+            let econ = *e;
+            freshness.record_economics(id, econ.clone());
+            (Some(econ), None, None, false)
+        }
+        EconOutcome::AuthError(msg) => (None, Some(msg), None, false),
+        EconOutcome::TransientError(msg) => match freshness.cached_economics(id) {
+            Some(cached) => (
+                Some(cached),
+                None,
+                Some(format!("economics stale (using cached): {msg}")),
+                true,
+            ),
+            None => (
+                None,
+                None,
+                Some(format!("economics degraded: {msg}")),
+                false,
+            ),
+        },
+        EconOutcome::None => (None, None, None, false),
+    }
+}
+
+enum MachinesViewRead {
+    Page(Box<ViewPage>),
+    Absent,
+    Failed(String),
+}
+
+fn resolve_machines(
+    freshness: &ProviderFreshnessTracker,
+    id: &str,
+    read: &MachinesViewRead,
+) -> (Health, Option<String>, bool, u64, u64) {
+    match read {
+        MachinesViewRead::Page(page) => {
+            let coverage = page.coverage.iter().find(|c| c.source == id);
+            let (health, detail) = Health::of(coverage);
+            let machines_checked = coverage.is_some_and(|c| c.status == CoverageStatus::Checked);
+            let (resources, observed_running) = page
+                .rows
+                .iter()
+                .filter(|r| row_belongs_to_instance(r, id))
+                .fold((0_u64, 0_u64), |(tot, run), r| {
+                    (tot + 1, run + u64::from(is_running_machine_row(r)))
+                });
+            if coverage.is_some() {
+                freshness.record_machines(
+                    id,
+                    PriorMachinesSnapshot {
+                        health,
+                        detail: detail.clone(),
+                        resources,
+                        observed_running,
+                    },
+                );
+            }
+            (
+                health,
+                detail,
+                machines_checked,
+                resources,
+                observed_running,
+            )
+        }
+        MachinesViewRead::Absent => {
+            let (health, detail) = Health::of(None);
+            (health, detail, false, 0, 0)
+        }
+        MachinesViewRead::Failed(err) => match freshness.cached_machines(id) {
+            Some(prior) => (
+                prior.health,
+                append_detail(
+                    prior.detail,
+                    format!("machines view read failed (preserving prior health): {err}"),
+                ),
+                false,
+                prior.resources,
+                prior.observed_running,
+            ),
+            None => (
+                Health::Unknown,
+                Some(format!("machines view read failed (degraded): {err}")),
+                false,
+                0,
+                0,
+            ),
+        },
+    }
+}
+
 impl Observe {
     async fn observe_all(&self) -> Result<ObserveOutput, ComputeFailure> {
         let daemon = self.family.daemon()?;
-        let machines = daemon.view(view(crate::MACHINES_VIEW)).await.ok();
+        let machines = match daemon.view(view(crate::MACHINES_VIEW)).await {
+            Ok(page) => MachinesViewRead::Page(Box::new(page)),
+            Err(CoreError::Refused(refusal))
+                if refusal.reason == sw_kernel_types::reason::SW_VIEW_UNKNOWN =>
+            {
+                MachinesViewRead::Absent
+            }
+            Err(err) => MachinesViewRead::Failed(err.to_string()),
+        };
         let ledgers = crate::plan::ledgers(daemon).await?;
 
         // Probe all provider instances concurrently so multi-cloud deployments complete in
@@ -212,35 +361,24 @@ impl Observe {
             .instances
             .iter()
             .map(|instance| {
-                let machines_ref = machines.as_ref();
+                let machines_ref = &machines;
                 let ledgers_ref = &ledgers;
+                let freshness = &self.family.freshness;
                 Box::pin(async move {
                     let id = instance.id.to_string();
-                    let coverage =
-                        machines_ref.and_then(|page| page.coverage.iter().find(|c| c.source == id));
-                    let (health, detail) = Health::of(coverage);
-                    let machines_checked =
-                        coverage.is_some_and(|c| c.status == CoverageStatus::Checked);
-                    let (resources, observed_running) = machines_ref.map_or((0, 0), |page| {
-                        page.rows
-                            .iter()
-                            .filter(|r| row_belongs_to_instance(r, id.as_str()))
-                            .fold((0_u64, 0_u64), |(tot, run), r| {
-                                (tot + 1, run + u64::from(is_running_machine_row(r)))
-                            })
-                    });
+                    let (health, mut detail, machines_checked, resources, observed_running) =
+                        resolve_machines(freshness, &id, machines_ref);
                     let ledger = ledgers_ref
                         .get(&id)
                         .cloned()
                         .unwrap_or_else(|| Ledger::empty(&id));
-                    let (economics, auth_error) = match &instance.economics {
-                        Some(econ) => match econ.observe().await {
-                            Ok(e) => (Some(e), None),
-                            Err(err) if is_auth_error(&err) => (None, Some(err.to_string())),
-                            Err(_) => (None, None),
-                        },
-                        None => (None, None),
-                    };
+                    let econ_outcome =
+                        observe_economics(instance.economics.as_ref(), ECON_OBSERVE_TIMEOUT).await;
+                    let (economics, auth_error, econ_note, economics_stale) =
+                        resolve_economics(freshness, &id, econ_outcome);
+                    if let Some(note) = econ_note {
+                        detail = append_detail(detail, note);
+                    }
                     let cost = instance.placement.cost.clone().or_else(|| {
                         economics
                             .as_ref()
@@ -289,6 +427,7 @@ impl Observe {
                         observed_running,
                         machines_checked,
                         auth_error,
+                        economics_stale,
                     }
                 }) as Pin<Box<dyn Future<Output = InstanceSample> + Send + '_>>
             })
@@ -423,5 +562,209 @@ mod tests {
         }
         assert!(Health::Ok.placeable() && Health::Partial.placeable());
         assert!(!Health::Stale.placeable() && !Health::Unknown.placeable());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn observe_economics_times_out_hung_provider() {
+        use sw_compute::ProviderError;
+        use sw_kernel_types::EffectFuture;
+
+        struct HungEconomics;
+        impl Economics for HungEconomics {
+            fn observe(&self) -> EffectFuture<'_, Result<ProviderEconomics, ProviderError>> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let econ: Arc<dyn Economics> = Arc::new(HungEconomics);
+        let outcome = observe_economics(Some(&econ), ECON_OBSERVE_TIMEOUT).await;
+        match outcome {
+            EconOutcome::TransientError(msg) => {
+                assert!(
+                    msg.contains("timed out") && msg.contains("8s"),
+                    "unexpected timeout message: {msg}"
+                );
+            }
+            _ => panic!("expected TransientError on hung econ.observe()"),
+        }
+    }
+
+    #[test]
+    fn stale_economics_cache_preserved_on_transient_error_but_not_auth_error() {
+        use sw_compute::{BillingModel, QuotaWindow, Quotas};
+
+        let tracker = ProviderFreshnessTracker::new();
+        let mut fresh = ProviderEconomics::local_free(None);
+        fresh.billing_model = BillingModel::Payg;
+        fresh.account_scope = Some("sha256:scope-1".into());
+        fresh.quotas = Some(Quotas {
+            active_sandboxes: Some(QuotaWindow {
+                used: 2,
+                limit: 10,
+                remaining: Some(8),
+                overage_usd_per_unit: None,
+            }),
+            ..Quotas::default()
+        });
+
+        // 1. Fresh observation populates cache.
+        let (econ, auth, note, stale) = resolve_economics(
+            &tracker,
+            "cloud",
+            EconOutcome::Fresh(Box::new(fresh.clone())),
+        );
+        assert_eq!(econ, Some(fresh.clone()));
+        assert_eq!(auth, None);
+        assert_eq!(note, None);
+        assert!(!stale);
+
+        // 2. Transient error preserves cached economics and annotates stale detail.
+        let (econ, auth, note, stale) = resolve_economics(
+            &tracker,
+            "cloud",
+            EconOutcome::TransientError("upstream 503".into()),
+        );
+        assert_eq!(econ, Some(fresh.clone()));
+        assert_eq!(auth, None);
+        assert!(stale);
+        assert!(
+            note.as_deref()
+                .is_some_and(|s| s.contains("stale") && s.contains("upstream 503")),
+            "expected stale diagnostic note, got {note:?}"
+        );
+
+        // 3. Stale cached economics does not fire false quota mismatches during reconcile.
+        let sample = InstanceSample {
+            id: "cloud".into(),
+            row: ProviderRow {
+                instance: "cloud".into(),
+                kind: "cloud".into(),
+                primary: false,
+                configuration: None,
+                capabilities: Vec::new(),
+                constraints: None,
+                health: Health::Ok,
+                detail: note,
+                resources: 0,
+                capacity: ProviderCapacity::default(),
+                cost: None,
+                economics: econ,
+                data_locality: None,
+                host_pressure: None,
+                tags: Vec::new(),
+                catalog_only: false,
+                active: true,
+            },
+            observed_running: 0,
+            machines_checked: true,
+            auth_error: None,
+            economics_stale: true,
+        };
+        let out = reconcile_samples(&tracker, vec![sample]);
+        assert!(
+            out.quota_mismatches.is_empty(),
+            "stale cached economics must not trigger quota mismatches: {:?}",
+            out.quota_mismatches
+        );
+
+        // 4. Auth error clears economics and surfaces auth_error instead of serving stale cache.
+        let (econ, auth, note, stale) = resolve_economics(
+            &tracker,
+            "cloud",
+            EconOutcome::AuthError("401 unauthorized".into()),
+        );
+        assert_eq!(econ, None);
+        assert_eq!(auth.as_deref(), Some("401 unauthorized"));
+        assert_eq!(note, None);
+        assert!(!stale);
+    }
+
+    #[test]
+    fn machines_view_transient_failure_preserves_prior_health_with_diagnostic_note() {
+        use sw_kernel_types::{Budget, Cursor, DaemonId, Epoch, FoldSpec, Omissions, Seq};
+
+        let tracker = ProviderFreshnessTracker::new();
+        let now: jiff::Timestamp = "2026-11-08T12:00:00Z".parse().unwrap();
+        let healthy_page = ViewPage {
+            view: crate::MACHINES_VIEW.into(),
+            fold: FoldSpec {
+                view: crate::MACHINES_VIEW.into(),
+                key: "/machine".into(),
+                replace: false,
+                stale_seconds: None,
+                unavailable_seconds: None,
+            }
+            .digest()
+            .unwrap(),
+            cursor: Cursor {
+                authority: DaemonId::from_parts(now, 1),
+                epoch: Epoch::FIRST,
+                seq: Seq::new(1),
+            },
+            budget: Budget::default(),
+            rows: vec![json!({
+                "source": "cloud",
+                "current": { "provider_instance": "cloud", "observed": "running" }
+            })],
+            coverage: vec![Coverage {
+                source: "cloud".into(),
+                status: CoverageStatus::Checked,
+                freshness: Freshness::Current,
+                complete: true,
+                observed_at: None,
+                received_at: None,
+                detail: None,
+            }],
+            omissions: Omissions::default(),
+            skipped: Vec::new(),
+            scope: None,
+            current: None,
+            contradictions: Vec::new(),
+            evidence: Vec::new(),
+            arguments: None,
+        };
+
+        // Initial healthy read caches prior machines snapshot.
+        let (health, detail, checked, resources, running) = resolve_machines(
+            &tracker,
+            "cloud",
+            &MachinesViewRead::Page(Box::new(healthy_page)),
+        );
+        assert_eq!(health, Health::Ok);
+        assert_eq!(detail, None);
+        assert!(checked);
+        assert_eq!((resources, running), (1, 1));
+
+        // Transient machines View failure preserves prior Health::Ok and counts instead of zeroing to Unknown.
+        let (health, detail, checked, resources, running) = resolve_machines(
+            &tracker,
+            "cloud",
+            &MachinesViewRead::Failed("view store busy".into()),
+        );
+        assert_eq!(health, Health::Ok);
+        assert!(!checked);
+        assert_eq!((resources, running), (1, 1));
+        assert!(
+            detail.as_deref().is_some_and(
+                |d| d.contains("preserving prior health") && d.contains("view store busy")
+            ),
+            "expected degraded diagnostic note, got {detail:?}"
+        );
+
+        // Without any prior snapshot, failure reports Health::Unknown with diagnostic note.
+        let (health, detail, checked, resources, running) = resolve_machines(
+            &tracker,
+            "fresh-inst",
+            &MachinesViewRead::Failed("view store busy".into()),
+        );
+        assert_eq!(health, Health::Unknown);
+        assert!(!checked);
+        assert_eq!((resources, running), (0, 0));
+        assert!(
+            detail
+                .as_deref()
+                .is_some_and(|d| d.contains("degraded") && d.contains("view store busy")),
+            "expected degraded note, got {detail:?}"
+        );
     }
 }

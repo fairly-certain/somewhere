@@ -42,6 +42,9 @@ pub const META_REAP_ACTION: &str = "sw.reap_action";
 /// Default peer liveness grace window before an owner daemon is treated as dead (45 s).
 pub const DEFAULT_OWNER_LIVENESS_GRACE: SignedDuration = SignedDuration::from_secs(45);
 
+/// Default coyote-time grace window past `lease_until` before reaping (60 s).
+pub const DEFAULT_LEASE_EXPIRY_GRACE: SignedDuration = SignedDuration::from_secs(60);
+
 const TIMEOUT: SignedDuration = SignedDuration::from_mins(15);
 
 /// Observed liveness of the daemon named by `metadata["sw.owner_daemon"]`.
@@ -124,6 +127,8 @@ pub struct ReapPolicyContext {
     pub elected_primary_daemon: Option<String>,
     pub owner_liveness: OwnerLiveness,
     pub clock_gaps_since_verify: Vec<RecordedClockGap>,
+    /// Coyote-time grace past `lease_until` before a candidate is considered expired.
+    pub lease_expiry_grace: SignedDuration,
 }
 
 /// Why a candidate was skipped instead of reaped.
@@ -208,7 +213,9 @@ pub fn evaluate_reap_candidate(candidate: &ReapCandidate, ctx: &ReapPolicyContex
     let Some(lease_until) = parse_lease_until(raw_lease) else {
         return ReapDecision::Skip(ReapSkipReason::InvalidLeaseUntil);
     };
-    if ctx.now <= lease_until {
+    let grace = ctx.lease_expiry_grace.max(SignedDuration::ZERO);
+    let reap_after = lease_until.checked_add(grace).unwrap_or(Timestamp::MAX);
+    if ctx.now <= reap_after {
         return ReapDecision::Skip(ReapSkipReason::LeaseNotExpired);
     }
     let Some(owner_daemon) = meta_non_empty(&candidate.metadata, META_OWNER_DAEMON) else {
@@ -364,9 +371,13 @@ impl Reap {
                 "refusing to reap {qualified}: missing or invalid {META_LEASE_UNTIL} metadata"
             )));
         };
-        if self.instances.daemon.get().is_some() && now <= live_lease {
+        let reap_after = live_lease
+            .checked_add(DEFAULT_LEASE_EXPIRY_GRACE)
+            .unwrap_or(Timestamp::MAX);
+        if self.instances.daemon.get().is_some() && now <= reap_after {
             return Err(changed(format!(
-                "refusing to reap {qualified}: live lease_until ({live_lease}) has not expired at {now}"
+                "refusing to reap {qualified}: live lease_until ({live_lease}) plus {}s grace has not expired at {now}",
+                DEFAULT_LEASE_EXPIRY_GRACE.as_secs()
             )));
         }
         if let Some(live_owner) = meta_non_empty(&resource.metadata, META_OWNER_DAEMON)
@@ -679,6 +690,7 @@ mod tests {
                 last_heartbeat: Some(ts(100)),
             },
             clock_gaps_since_verify: Vec::new(),
+            lease_expiry_grace: DEFAULT_LEASE_EXPIRY_GRACE,
         }
     }
 
@@ -760,6 +772,66 @@ mod tests {
         assert_eq!(
             evaluate_reap_candidate(&candidate(&expired, Some("delete")), &gap_ctx),
             ReapDecision::Skip(ReapSkipReason::ClockGapDetected)
+        );
+    }
+
+    #[test]
+    fn lease_expiry_coyote_time_grace_skips_within_grace_and_reaps_past_grace() {
+        let lease_until = ts(100);
+        let cand = candidate(&lease_until.to_string(), Some("delete"));
+
+        // 1 s past lease_until is still within the default 60 s coyote-time grace.
+        assert_eq!(
+            evaluate_reap_candidate(&cand, &ctx(ts(101))),
+            ReapDecision::Skip(ReapSkipReason::LeaseNotExpired)
+        );
+        // Exactly at lease_until + 60 s boundary (<=) is still skipped.
+        assert_eq!(
+            evaluate_reap_candidate(&cand, &ctx(ts(160))),
+            ReapDecision::Skip(ReapSkipReason::LeaseNotExpired)
+        );
+        // 61 s past lease_until is past the default 60 s grace and eligible to reap.
+        assert_eq!(
+            evaluate_reap_candidate(&cand, &ctx(ts(161))),
+            ReapDecision::Reap(ReapAction::Delete)
+        );
+
+        // Configurable zero grace reaps 1 s after lease_until.
+        let zero_grace = ReapPolicyContext {
+            lease_expiry_grace: SignedDuration::ZERO,
+            ..ctx(ts(101))
+        };
+        assert_eq!(
+            evaluate_reap_candidate(&cand, &zero_grace),
+            ReapDecision::Reap(ReapAction::Delete)
+        );
+
+        // Configurable wider grace (120 s) holds off until lease_until + 121 s.
+        let wide_grace = ReapPolicyContext {
+            lease_expiry_grace: SignedDuration::from_secs(120),
+            ..ctx(ts(200))
+        };
+        assert_eq!(
+            evaluate_reap_candidate(&cand, &wide_grace),
+            ReapDecision::Skip(ReapSkipReason::LeaseNotExpired)
+        );
+        let past_wide = ReapPolicyContext {
+            now: ts(221),
+            ..wide_grace
+        };
+        assert_eq!(
+            evaluate_reap_candidate(&cand, &past_wide),
+            ReapDecision::Reap(ReapAction::Delete)
+        );
+
+        // Negative grace is clamped to 0 so a lease can never be reaped early.
+        let negative_grace = ReapPolicyContext {
+            lease_expiry_grace: SignedDuration::from_secs(-30),
+            ..ctx(ts(90))
+        };
+        assert_eq!(
+            evaluate_reap_candidate(&cand, &negative_grace),
+            ReapDecision::Skip(ReapSkipReason::LeaseNotExpired)
         );
     }
 }

@@ -20,6 +20,7 @@ jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 # Core's rest read for the class laws (Daemon::restless), a test seam of the kernel's.
@@ -27,7 +28,7 @@ sw-core = { path = "../../core/driver", features = ["faults"] }
 sw-kernel = { path = "../../core/kernel" }
 proptest.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "macros", "time"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "macros", "time", "test-util"] }
 
 [lints]
 workspace = true

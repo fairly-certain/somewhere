@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use sw_kernel_types::{ChildOutcome, Dispatched, EffectCall, Planned};
+use sw_kernel_types::{ChildOutcome, ChildSpec, Dispatched, EffectCall, IntentKey, Planned};
 use sw_verb::schemars::JsonSchema;
 use sw_verb::{Described, IdempotentWrite, Plain, Ran, RepeatableRead, Verb};
 
@@ -137,7 +137,14 @@ fn on(machine: &str, instance: &str) -> Value {
     json!({"machine": machine, "instance": instance})
 }
 
-/// The fill's children so far.
+fn child_after(key: &str, capability: &str, arguments: Value, after: &str) -> Option<ChildSpec> {
+    let mut spec = child(key, capability, arguments)?;
+    spec.after = vec![IntentKey::new(after).ok()?];
+    Some(spec)
+}
+
+/// The fill's children so far. Once `fork` settles, each missing member advances its own
+/// `stop-<i> -> seal-<i> -> start-<i>` chain concurrently without waiting on any other member.
 pub(crate) fn plan(arguments: &Value, dispatched: &[Dispatched]) -> Planned {
     let Ok(args) = serde_json::from_value::<PoolArguments>(arguments.clone()) else {
         return Planned::default();
@@ -154,36 +161,22 @@ pub(crate) fn plan(arguments: &Value, dispatched: &[Dispatched]) -> Planned {
             fork["checkpoint"] = json!(checkpoint);
         }
         children.push(child("fork", crate::FORK, fork));
-        let mut ready = succeeded(dispatched, "fork").is_some();
-        for copy in &found.missing {
-            if !ready {
-                break;
+        if succeeded(dispatched, "fork").is_some() {
+            for copy in &found.missing {
+                let stop = format!("stop-{}", copy.name);
+                let seal = format!("seal-{}", copy.name);
+                let start = format!("start-{}", copy.name);
+                let target = on(&copy.machine, &found.instance);
+                children.push(child(&stop, crate::STOP, target.clone()));
+                if succeeded(dispatched, &stop).is_none() {
+                    continue;
+                }
+                children.push(child_after(&seal, crate::CHECKPOINT, target.clone(), &stop));
+                if succeeded(dispatched, &seal).is_none() {
+                    continue;
+                }
+                children.push(child_after(&start, crate::START, target, &seal));
             }
-            let stop = format!("stop-{}", copy.name);
-            let seal = format!("seal-{}", copy.name);
-            let start = format!("start-{}", copy.name);
-            children.push(child(
-                &stop,
-                crate::STOP,
-                on(&copy.machine, &found.instance),
-            ));
-            if succeeded(dispatched, &stop).is_none() {
-                break;
-            }
-            children.push(child(
-                &seal,
-                crate::CHECKPOINT,
-                on(&copy.machine, &found.instance),
-            ));
-            if succeeded(dispatched, &seal).is_none() {
-                break;
-            }
-            children.push(child(
-                &start,
-                crate::START,
-                on(&copy.machine, &found.instance),
-            ));
-            ready = succeeded(dispatched, &start).is_some();
         }
     }
     children.into_iter().flatten().collect::<Vec<_>>().into()
@@ -283,8 +276,20 @@ mod tests {
             .collect()
     }
 
+    fn after_keys<'a>(planned: &'a Planned, key: &str) -> Vec<&'a str> {
+        planned
+            .children
+            .iter()
+            .find(|c| c.key.as_ref().map(IntentKey::as_str) == Some(key))
+            .expect("child exists")
+            .after
+            .iter()
+            .map(IntentKey::as_str)
+            .collect()
+    }
+
     #[test]
-    fn a_fill_forks_then_stops_seals_and_starts_each_copy_in_turn() {
+    fn a_fill_forks_then_emits_each_members_stop_seal_start_chain_concurrently() {
         let args = json!({"pool": "eval"});
         assert_eq!(keys(&plan(&args, &[])), ["read"]);
         let read = settled(
@@ -299,19 +304,49 @@ mod tests {
             json!(["eval-1", "eval-2"])
         );
         assert!(planned.children[1].arguments.get("checkpoint").is_none());
+
+        // Immediately after fork settles, every missing member's stop is emitted concurrently
+        // without gating member i+1 behind member i.
         let mut done = vec![read, settled("fork", json!({}))];
-        assert_eq!(keys(&plan(&args, &done)), ["read", "fork", "stop-eval-1"]);
-        for key in [
-            "stop-eval-1",
-            "seal-eval-1",
-            "start-eval-1",
-            "stop-eval-2",
-            "seal-eval-2",
-        ] {
-            done.push(settled(key, json!({})));
-        }
+        let after_fork = plan(&args, &done);
         assert_eq!(
-            keys(&plan(&args, &done)),
+            keys(&after_fork),
+            ["read", "fork", "stop-eval-1", "stop-eval-2"]
+        );
+        assert!(after_keys(&after_fork, "stop-eval-1").is_empty());
+        assert!(after_keys(&after_fork, "stop-eval-2").is_empty());
+
+        // Member 2 advances independently to seal even while member 1 is still stopping.
+        done.push(settled("stop-eval-2", json!({})));
+        let after_stop2 = plan(&args, &done);
+        assert_eq!(
+            keys(&after_stop2),
+            ["read", "fork", "stop-eval-1", "stop-eval-2", "seal-eval-2"]
+        );
+        assert_eq!(after_keys(&after_stop2, "seal-eval-2"), ["stop-eval-2"]);
+
+        // Member 2 can reach start before member 1 even finishes stop.
+        done.push(settled("seal-eval-2", json!({})));
+        let after_seal2 = plan(&args, &done);
+        assert_eq!(
+            keys(&after_seal2),
+            [
+                "read",
+                "fork",
+                "stop-eval-1",
+                "stop-eval-2",
+                "seal-eval-2",
+                "start-eval-2"
+            ]
+        );
+        assert_eq!(after_keys(&after_seal2, "start-eval-2"), ["seal-eval-2"]);
+
+        // Once member 1 stops and seals, all 8 children are present in deterministic order.
+        done.push(settled("stop-eval-1", json!({})));
+        done.push(settled("seal-eval-1", json!({})));
+        let all = plan(&args, &done);
+        assert_eq!(
+            keys(&all),
             [
                 "read",
                 "fork",
@@ -323,6 +358,8 @@ mod tests {
                 "start-eval-2"
             ]
         );
+        assert_eq!(after_keys(&all, "seal-eval-1"), ["stop-eval-1"]);
+        assert_eq!(after_keys(&all, "start-eval-1"), ["seal-eval-1"]);
     }
 
     #[test]

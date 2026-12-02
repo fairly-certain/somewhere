@@ -33,16 +33,13 @@
 //!   acts on the measure it just took. The measure's age is [`Measure`].
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use sw_compose::{FamilyDaemonSlot as DaemonSlot, FamilyRegistrar as Composer, StartRead};
-use sw_compute::{
-    Executor, IdleAction, InstanceId, InventoryPage, MachineState, OperationContext, Resource,
-    RunRequest,
-};
+use sw_compute::{IdleAction, InstanceId};
 use sw_kernel_types::{
     Budget, ChildSpec, ClockGap, Code, EffectCall, EffectError, FollowUpDecl, IntentKey, Rate,
     Receipt, RecordedClockGap, Recurrence, SourceBudget, ViewRequest,
@@ -53,9 +50,15 @@ use sw_verb::{Described, Plain, Ran, RepeatableRead, Verb};
 use crate::clock_guard::{
     ClockJumpGuard, effective_idle_since, evaluate_verdict, oldest_running_read, row_read_at,
 };
-use crate::guest::{Reach, Reply};
 use crate::verb::{Failure, Out, described, of_receipt_as_written};
 use crate::{RegisterError, name};
+
+mod probe;
+
+#[cfg(test)]
+use probe::MAX_CONCURRENT_PROBES;
+pub use probe::{Activity, BUSY_PROBE, LastBusy, PROBE_TIMEOUT, busy_probe, busy_probe_with_ports};
+pub(crate) use probe::{Now, Probe};
 
 /// Read-only source of recent machine/workspace operation activity, consulted by the idle
 /// sweep whenever a provider inventory row reports `idle_since: None` (or to reset the idle
@@ -500,235 +503,13 @@ pub(crate) fn register(
     Ok(())
 }
 
-/// The guest's generic busy probe, run as `sh -c BUSY_PROBE sw-idle-probe <load threshold>`.
-/// It prints one line: `busy <reason>` when someone or something uses the machine (an
-/// attached tmux client, a login session, an established non-SSH TCP connection from
-/// outside the guest, or a one-minute load at or above the threshold), else
-/// `idle <uptime seconds>`. The panes of a tmux session are login records too,
-/// `tmux(<pid>).%<n>`, and are not a person: an attached client is what the first check counts.
-pub const BUSY_PROBE: &str = r#"
-if command -v tmux >/dev/null 2>&1 && [ "$(tmux list-clients 2>/dev/null | wc -l)" -gt 0 ]; then echo "busy tmux-client"; exit 0; fi
-if [ "$(who 2>/dev/null | grep -v '(tmux(' | wc -l)" -gt 0 ]; then echo "busy login-session"; exit 0; fi
-if command -v ss >/dev/null 2>&1; then
-  peers=$(ss -Htn state established 'sport != :22' 2>/dev/null | awk '{print $4}' | grep -v -E '^(127\.|\[::1\]|::1)' | wc -l)
-  if [ "$peers" -gt 0 ]; then echo "busy http-client"; exit 0; fi
-fi
-load=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo 0)
-if awk -v l="$load" -v t="$1" 'BEGIN{exit !(l+0 >= t+0)}'; then echo "busy load-$load"; exit 0; fi
-uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0)
-echo "idle ${uptime%.*}"
-"#;
-
-/// How long one guest's busy probe may take during an inventory read.
-pub const PROBE_TIMEOUT: SignedDuration = SignedDuration::from_secs(15);
-
-/// The busy probe for `machine` as a command in the guest user's home: generic active
-/// non-SSH HTTP/TCP listener connections and a load threshold of 2.0.
-pub fn busy_probe(machine: &str, timeout: SignedDuration) -> RunRequest {
-    RunRequest::home(
-        machine,
-        ["sh", "-c", BUSY_PROBE, "sw-idle-probe", "2.0"],
-        timeout,
-    )
-}
-
-/// Load-only busy probe (no HTTP port `ss` check) for contexts with `idle_probe_ports: []`.
-const LOAD_ONLY_BUSY_PROBE: &str = r#"
-if command -v tmux >/dev/null 2>&1 && [ "$(tmux list-clients 2>/dev/null | wc -l)" -gt 0 ]; then echo "busy tmux-client"; exit 0; fi
-if [ "$(who 2>/dev/null | grep -v '(tmux(' | wc -l)" -gt 0 ]; then echo "busy login-session"; exit 0; fi
-load=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo 0)
-if awk -v l="$load" -v t="$1" 'BEGIN{exit !(l+0 >= t+0)}'; then echo "busy load-$load"; exit 0; fi
-uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0)
-echo "idle ${uptime%.*}"
-"#;
-
-/// Parameterized busy probe for `machine`: `None` runs the generic non-SSH listener probe,
-/// `Some(&[])` emits a load-only probe with zero port arguments, and `Some(ports)` probes
-/// those exact configured ports.
-pub fn busy_probe_with_ports(
-    machine: &str,
-    timeout: SignedDuration,
-    ports: Option<&[u16]>,
-) -> RunRequest {
-    let Some(ports) = ports else {
-        return busy_probe(machine, timeout);
-    };
-    if ports.is_empty() {
-        return RunRequest::home(
-            machine,
-            ["sh", "-c", LOAD_ONLY_BUSY_PROBE, "sw-idle-probe", "2.0"],
-            timeout,
-        );
-    }
-    let expr = (1..=ports.len())
-        .map(|i| format!("sport = :${i}"))
-        .collect::<Vec<_>>()
-        .join(" or ");
-    let threshold_arg = ports.len() + 1;
-    let script = format!(
-        r#"
-if command -v tmux >/dev/null 2>&1 && [ "$(tmux list-clients 2>/dev/null | wc -l)" -gt 0 ]; then echo "busy tmux-client"; exit 0; fi
-if [ "$(who 2>/dev/null | grep -v '(tmux(' | wc -l)" -gt 0 ]; then echo "busy login-session"; exit 0; fi
-if command -v ss >/dev/null 2>&1; then
-  peers=$(ss -Htn state established "( {expr} )" 2>/dev/null | awk '{{print $4}}' | grep -v -E '^(127\.|\[::1\]|::1)' | wc -l)
-  if [ "$peers" -gt 0 ]; then echo "busy http-client"; exit 0; fi
-fi
-load=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo 0)
-if awk -v l="$load" -v t="${threshold_arg}" 'BEGIN{{exit !(l+0 >= t+0)}}'; then echo "busy load-$load"; exit 0; fi
-uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0)
-echo "idle ${{uptime%.*}}"
-"#
-    );
-    let mut argv = vec!["sh".to_owned(), "-c".into(), script, "sw-idle-probe".into()];
-    argv.extend(ports.iter().map(u16::to_string));
-    argv.push("2.0".into());
-    RunRequest::home(machine, argv, timeout)
-}
-
-/// What one run of the busy probe established about a guest.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Activity {
-    /// Someone or something uses the machine now, for the reason named.
-    Busy(String),
-    /// No activity now, and the guest has been up this long.
-    Idle { uptime: SignedDuration },
-    /// The probe did not answer in its documented form, so nothing is known: never idle.
-    Unknown(String),
-}
-
-impl Activity {
-    /// The activity a probe's answer states.
-    pub fn read(reply: &Reply) -> Self {
-        let output = match reply {
-            Reply::NotRunning(state) => {
-                return Activity::Unknown(format!("the machine is {state}"));
-            }
-            Reply::Ran(output) if !output.succeeded() => {
-                return Activity::Unknown(format!(
-                    "the probe exited {}: {}",
-                    output.status,
-                    output.last_error_line()
-                ));
-            }
-            Reply::Ran(output) => output,
-        };
-        let text = String::from_utf8_lossy(&output.stdout);
-        let mut fields = text.split_whitespace();
-        match (fields.next(), fields.next(), fields.next()) {
-            (Some("busy"), reason, None) => Activity::Busy(reason.unwrap_or("busy").to_owned()),
-            (Some("idle"), Some(seconds), None) => match seconds.parse::<i64>() {
-                Ok(s) if s >= 0 => Activity::Idle {
-                    uptime: SignedDuration::from_secs(s),
-                },
-                _ => Activity::Unknown(format!(
-                    "the probe's uptime {seconds:?} is not a count of seconds"
-                )),
-            },
-            _ => Activity::Unknown(format!("the probe answered {:?}", text.trim())),
-        }
-    }
-
-    /// When the machine has been idle from at `now`: since it booted, or since `last_busy`,
-    /// the last time it was seen in use, when that is later. None unless idle.
-    pub fn idle_since(&self, now: Timestamp, last_busy: Option<Timestamp>) -> Option<Timestamp> {
-        let Activity::Idle { uptime } = self else {
-            return None;
-        };
-        let booted = now.checked_sub(*uptime).unwrap_or(now);
-        Some(last_busy.map_or(booted, |busy| busy.max(booted)).min(now))
-    }
-}
-
-/// The memory of when each machine was last seen in use, by its runtime identity: the
-/// resource's external ID, else its resource ID. It lives in the daemon's memory for the
-/// instance's whole life, so after a restart a machine's idleness runs from its boot until
-/// it is seen in use again. Before K1's phase 4 the Firecracker kind kept the same memory,
-/// by the runtime's machine ID, for the same life.
-#[derive(Debug, Default)]
-pub struct LastBusy(BTreeMap<String, Timestamp>);
-
-impl LastBusy {
-    /// Takes one reading of `machine`'s activity at `now`: a machine seen busy is in use
-    /// now. Answers when it has been idle since, none unless idle.
-    pub fn observe(
-        &mut self,
-        machine: &str,
-        activity: &Activity,
-        now: Timestamp,
-    ) -> Option<Timestamp> {
-        if let Activity::Busy(_) = activity {
-            self.0.insert(machine.to_owned(), now);
-        }
-        activity.idle_since(now, self.0.get(machine).copied())
-    }
-}
-
-/// The clock the measure reads, the daemon's own.
-pub(crate) type Now = Arc<dyn Fn() -> Option<Timestamp> + Send + Sync>;
-
-/// The family's measure of one instance's idleness: the busy probe through the instance's
-/// executor, and the memory of when each machine was last seen in use.
-pub(crate) struct Probe {
-    executor: Arc<dyn Executor>,
-    now: Now,
-    ports: Option<Vec<u16>>,
-    busy: Mutex<LastBusy>,
-}
-
-impl Probe {
-    pub(crate) fn new(executor: Arc<dyn Executor>, now: Now, ports: Option<Vec<u16>>) -> Self {
-        Self {
-            executor,
-            now,
-            ports,
-            busy: Mutex::new(LastBusy::default()),
-        }
-    }
-
-    /// The daemon's clock, from the composer's slot: none until the daemon is open, when
-    /// nothing is measured.
-    pub(crate) fn daemon_clock(daemon: DaemonSlot) -> Now {
-        Arc::new(move || daemon.get().map(sw_compose::FamilyDaemon::now))
-    }
-
-    /// Measures each running machine `page` lists, under the attempt of the read that listed
-    /// it, and writes its `idle_since`: none unless the probe answers idle.
-    pub(crate) async fn measure(&self, op: &OperationContext, page: &mut InventoryPage) {
-        let reach = Reach::new(self.executor.clone(), op.clone());
-        for resource in page
-            .resources
-            .iter_mut()
-            .filter(|r| r.state == MachineState::Running)
-        {
-            let req = busy_probe_with_ports(&resource.name, PROBE_TIMEOUT, self.ports.as_deref());
-            let activity = match reach.run(req).await {
-                Ok(reply) => Activity::read(&reply),
-                Err(e) => Activity::Unknown(e.to_string()),
-            };
-            let Some(now) = (self.now)() else {
-                resource.idle_since = None;
-                continue;
-            };
-            resource.idle_since = self
-                .busy
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .observe(&identity(resource), &activity, now);
-        }
-    }
-}
-
-/// A machine's identity in the idle memory: its runtime's ID, else its resource ID.
-fn identity(resource: &Resource) -> String {
-    resource
-        .external_id
-        .clone()
-        .unwrap_or_else(|| resource.id.0.clone())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guest::Reply;
+    use sw_compute::{
+        Executor, InventoryPage, MachineState, OperationContext, Resource, RunRequest,
+    };
 
     #[test]
     fn the_sweeps_decoder_reads_the_member_its_schema_names() {
@@ -1039,5 +820,152 @@ mod tests {
         let custom = busy_probe_with_ports("m1", PROBE_TIMEOUT, Some(&[4000, 5000]));
         assert_eq!(custom.argv[3..], ["sw-idle-probe", "4000", "5000", "2.0"]);
         assert!(custom.argv[2].contains("sport = :$1 or sport = :$2"));
+    }
+
+    #[tokio::test]
+    async fn probe_measure_fans_out_with_bounded_concurrency_and_preserves_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use sw_compute::{
+            ExecSession, LookupContext, Platform, ProviderError, ResourceGeneration, ResourceId,
+            RunReply,
+        };
+        use sw_kernel_types::{Disposition, EffectFuture, Observation};
+
+        struct BarrierExecutor {
+            in_flight: AtomicUsize,
+            max_in_flight: AtomicUsize,
+            barrier: Arc<tokio::sync::Barrier>,
+            barrier_count: AtomicUsize,
+            uptimes: BTreeMap<String, i64>,
+        }
+
+        impl Executor for BarrierExecutor {
+            fn run<'a>(
+                &'a self,
+                _: &'a OperationContext,
+                request: RunRequest,
+            ) -> EffectFuture<'a, Result<RunReply, ProviderError>> {
+                Box::pin(async move {
+                    let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                    // First MAX_CONCURRENT_PROBES calls synchronize on the barrier, proving
+                    // all 8 probes run concurrently and never block sequentially.
+                    if self.barrier_count.fetch_add(1, Ordering::SeqCst) < MAX_CONCURRENT_PROBES {
+                        self.barrier.wait().await;
+                    }
+                    let uptime = self.uptimes.get(&request.machine).copied().unwrap_or(0);
+                    let reply = if uptime < 0 {
+                        RunReply::Ran(ExecSession::from(output(0, "busy tmux-client\n")))
+                    } else {
+                        RunReply::Ran(ExecSession::from(output(0, &format!("idle {uptime}\n"))))
+                    };
+                    self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    Ok(reply)
+                })
+            }
+
+            fn reconcile<'a>(
+                &'a self,
+                _: &'a LookupContext,
+                _: &'a RunRequest,
+            ) -> EffectFuture<'a, Result<Disposition, ProviderError>> {
+                Box::pin(async {
+                    Ok(Disposition::Unknown {
+                        observation: Observation {
+                            provider: "test".into(),
+                            native: json!({}),
+                        },
+                    })
+                })
+            }
+        }
+
+        let mut uptimes = BTreeMap::new();
+        let mut resources = Vec::new();
+        for i in 0..12 {
+            let name = format!("vm-{i:02}");
+            let uptime = if i == 5 { -1 } else { (i as i64 + 1) * 100 };
+            uptimes.insert(name.clone(), uptime);
+            resources.push(Resource {
+                id: ResourceId(format!("res-{i:02}")),
+                name,
+                external_id: Some(format!("ext-{i:02}")),
+                generation: ResourceGeneration(1),
+                state: MachineState::Running,
+                platform: Platform {
+                    os: "linux".into(),
+                    arch: "amd64".into(),
+                },
+                memory_mib: Some(1024),
+                actions: sw_compute::LifecycleAction::both(),
+                idle_since: None,
+                provenance: None,
+                channel: None,
+                address: None,
+                metadata: BTreeMap::new(),
+            });
+            if i == 3 {
+                resources.push(Resource {
+                    id: ResourceId("res-stopped".into()),
+                    name: "vm-stopped".into(),
+                    external_id: Some("ext-stopped".into()),
+                    generation: ResourceGeneration(1),
+                    state: MachineState::Stopped,
+                    platform: Platform {
+                        os: "linux".into(),
+                        arch: "amd64".into(),
+                    },
+                    memory_mib: Some(1024),
+                    actions: sw_compute::LifecycleAction::both(),
+                    idle_since: None,
+                    provenance: None,
+                    channel: None,
+                    address: None,
+                    metadata: BTreeMap::new(),
+                });
+            }
+        }
+        let exec = Arc::new(BarrierExecutor {
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            barrier: Arc::new(tokio::sync::Barrier::new(MAX_CONCURRENT_PROBES)),
+            barrier_count: AtomicUsize::new(0),
+            uptimes,
+        });
+        let now: Timestamp = "2026-11-08T12:00:00Z".parse().unwrap();
+        let probe = Probe::new(exec.clone(), Arc::new(move || Some(now)), None);
+        let op = OperationContext::unleased(
+            sw_kernel_types::OperationId::from_parts(now, 1),
+            sw_kernel_types::DaemonIdentity::alone(sw_kernel_types::DaemonId::from_parts(now, 1)),
+            sw_kernel_types::CapabilityName::new(crate::INVENTORY).unwrap(),
+            None,
+        );
+        let mut page = InventoryPage {
+            resources,
+            coverage: Vec::new(),
+            etag: None,
+            not_modified: false,
+        };
+        probe.measure(&op, &mut page).await;
+
+        assert_eq!(
+            exec.max_in_flight.load(Ordering::SeqCst),
+            MAX_CONCURRENT_PROBES,
+            "probes must fan out concurrently up to MAX_CONCURRENT_PROBES and never exceed it"
+        );
+        let names: Vec<&str> = page.resources.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names[4], "vm-stopped");
+        assert_eq!(page.resources[4].idle_since, None);
+        for res in &page.resources {
+            if res.name == "vm-stopped" || res.name == "vm-05" {
+                assert_eq!(res.idle_since, None, "{}", res.name);
+            } else {
+                let idx: i64 = res.name.strip_prefix("vm-").unwrap().parse().unwrap();
+                let want = now
+                    .checked_sub(SignedDuration::from_secs((idx + 1) * 100))
+                    .unwrap();
+                assert_eq!(res.idle_since, Some(want), "{}", res.name);
+            }
+        }
     }
 }

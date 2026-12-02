@@ -22,9 +22,9 @@ use sw_compute::{
 };
 use sw_core::{Composer, Daemon, DriverConfig, Follow, Open, Started, driver};
 use sw_family_machines::{
-    ContextOptions, DEFAULT_OWNER_LIVENESS_GRACE, FreshnessHandles, META_ACCOUNT_SCOPE,
-    META_LEASE_UNTIL, META_MANAGED, META_OWNER_DAEMON, META_REAP_ACTION, OwnerLiveness, REAP,
-    ReapCandidate, ReapDecision, ReapPolicyContext, ReapSkipReason, Settings,
+    ContextOptions, DEFAULT_LEASE_EXPIRY_GRACE, DEFAULT_OWNER_LIVENESS_GRACE, FreshnessHandles,
+    META_ACCOUNT_SCOPE, META_LEASE_UNTIL, META_MANAGED, META_OWNER_DAEMON, META_REAP_ACTION,
+    OwnerLiveness, REAP, ReapCandidate, ReapDecision, ReapPolicyContext, ReapSkipReason, Settings,
     evaluate_reap_candidate, register_with_freshness,
 };
 use sw_kernel::policy::{Layer, LayerName, Policy, Saved, SavedPattern};
@@ -657,10 +657,20 @@ fn evaluate_reap_candidate_policy_handles_row_conversion_and_guards() {
             DEFAULT_OWNER_LIVENESS_GRACE,
         ),
         clock_gaps_since_verify: Vec::new(),
+        lease_expiry_grace: DEFAULT_LEASE_EXPIRY_GRACE,
     };
     assert_eq!(
         evaluate_reap_candidate(&candidate, &dead_ctx),
         ReapDecision::Reap(ReapAction::Delete)
+    );
+
+    let within_grace_ctx = ReapPolicyContext {
+        now: t0 - SignedDuration::from_secs(90),
+        ..dead_ctx.clone()
+    };
+    assert_eq!(
+        evaluate_reap_candidate(&candidate, &within_grace_ctx),
+        ReapDecision::Skip(ReapSkipReason::LeaseNotExpired)
     );
 
     let gap_ctx = ReapPolicyContext {

@@ -123,10 +123,10 @@ pub use options::{Channels, ContextOptions, DurabilityOptions};
 pub use packet::SW_MACHINE_SUBJECT;
 pub use program::Program;
 pub use reap::{
-    DEFAULT_OWNER_LIVENESS_GRACE, META_ACCOUNT_SCOPE, META_LEASE_UNTIL, META_MANAGED,
-    META_OWNER_DAEMON, META_REAP_ACTION, OwnerLiveness, REAP, ReapArguments, ReapCandidate,
-    ReapDecision, ReapPolicyContext, ReapResult, ReapSkipReason, evaluate_reap_candidate,
-    parse_lease_until, parse_reap_action,
+    DEFAULT_LEASE_EXPIRY_GRACE, DEFAULT_OWNER_LIVENESS_GRACE, META_ACCOUNT_SCOPE, META_LEASE_UNTIL,
+    META_MANAGED, META_OWNER_DAEMON, META_REAP_ACTION, OwnerLiveness, REAP, ReapArguments,
+    ReapCandidate, ReapDecision, ReapPolicyContext, ReapResult, ReapSkipReason,
+    evaluate_reap_candidate, parse_lease_until, parse_reap_action,
 };
 pub use reason::{CLASSES, HINTS};
 pub use resize::MemoryResizer;

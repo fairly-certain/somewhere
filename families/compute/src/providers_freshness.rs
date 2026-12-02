@@ -7,13 +7,13 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sw_compute::{ProviderError, reason as provider_reason};
+use sw_compute::{ProviderEconomics, ProviderError, reason as provider_reason};
 use sw_kernel_types::reason::{SW_BILLING_UNMANAGEABLE, SW_UNTRACKED_CLOUD_RESOURCES};
 use sw_kernel_types::{Code, Reason};
 use sw_verb::schemars::{JsonSchema, Schema, SchemaGenerator};
 
 use crate::output::Observed;
-use crate::providers::ProviderRow;
+use crate::providers::{Health, ProviderRow};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -87,10 +87,21 @@ pub fn canonical_providers_hash(rows: &[ProviderRow]) -> String {
         .unwrap_or(text)
 }
 
+/// Cached per-instance `machines` View snapshot preserved across transient View read failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PriorMachinesSnapshot {
+    pub(crate) health: Health,
+    pub(crate) detail: Option<String>,
+    pub(crate) resources: u64,
+    pub(crate) observed_running: u64,
+}
+
 #[derive(Debug, Default)]
 struct TrackerState {
     last_hash: Option<String>,
     last_known_running: BTreeMap<String, u64>,
+    last_known_economics: BTreeMap<String, ProviderEconomics>,
+    last_machines_snapshot: BTreeMap<String, PriorMachinesSnapshot>,
     consecutive_untracked: BTreeMap<String, u32>,
     last_alert_fingerprint: Option<String>,
     alerts: Vec<ProviderAlert>,
@@ -115,6 +126,32 @@ impl ProviderFreshnessTracker {
             .get(instance)
             .copied()
             .unwrap_or(0)
+    }
+
+    pub fn cached_economics(&self, instance: &str) -> Option<ProviderEconomics> {
+        lock(&self.state)
+            .last_known_economics
+            .get(instance)
+            .cloned()
+    }
+
+    pub(crate) fn record_economics(&self, instance: &str, economics: ProviderEconomics) {
+        lock(&self.state)
+            .last_known_economics
+            .insert(instance.to_owned(), economics);
+    }
+
+    pub(crate) fn cached_machines(&self, instance: &str) -> Option<PriorMachinesSnapshot> {
+        lock(&self.state)
+            .last_machines_snapshot
+            .get(instance)
+            .cloned()
+    }
+
+    pub(crate) fn record_machines(&self, instance: &str, snapshot: PriorMachinesSnapshot) {
+        lock(&self.state)
+            .last_machines_snapshot
+            .insert(instance.to_owned(), snapshot);
     }
 
     pub fn consecutive_untracked(&self, scope: &str) -> u32 {
@@ -153,6 +190,7 @@ pub(crate) struct InstanceSample {
     pub(crate) observed_running: u64,
     pub(crate) machines_checked: bool,
     pub(crate) auth_error: Option<String>,
+    pub(crate) economics_stale: bool,
 }
 
 /// Output of `providers.observe.v1`, delegating JSON Schema to [`Observed`].
@@ -286,13 +324,17 @@ pub(crate) fn reconcile_samples(
             ));
         }
 
-        let active_used = sample
-            .row
-            .economics
-            .as_ref()
-            .and_then(|e| e.quotas.as_ref())
-            .and_then(|q| q.active_sandboxes.as_ref())
-            .map(|w| w.used);
+        let active_used = if sample.economics_stale {
+            None
+        } else {
+            sample
+                .row
+                .economics
+                .as_ref()
+                .and_then(|e| e.quotas.as_ref())
+                .and_then(|q| q.active_sandboxes.as_ref())
+                .map(|w| w.used)
+        };
 
         if let Some(used) = active_used {
             if used != known_scope {
