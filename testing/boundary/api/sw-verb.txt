@@ -45,9 +45,16 @@ sw_verb::Complete: trait item fn complete(self) -> Result<CapabilityDecl, Invali
 sw_verb::Described: impl Described :: fn arguments(mut self, pairs: &[(&str, &str)]) -> Self
 sw_verb::Described: impl Described :: fn avoid_when(mut self, text: impl Into<String>) -> Self
 sw_verb::Described: impl Described :: fn cli(mut self, hint: CliHint) -> Self
+sw_verb::Described: impl Described :: fn destructive(mut self, destructive: bool) -> Self
 sw_verb::Described: impl Described :: fn example(mut self, example: Value) -> Self
+sw_verb::Described: impl Described :: fn hints(&self) -> VerbHints
+sw_verb::Described: impl Described :: fn is_destructive(&self) -> Option<bool>
+sw_verb::Described: impl Described :: fn is_reversible(&self) -> Option<bool>
+sw_verb::Described: impl Described :: fn latency(&self) -> Option<LatencyClass>
+sw_verb::Described: impl Described :: fn latency_class(mut self, latency_class: LatencyClass) -> Self
 sw_verb::Described: impl Described :: fn new(summary: impl Into<String>, use_when: impl Into<String>) -> Self
 sw_verb::Described: impl Described :: fn prerequisite(mut self, name: impl Into<String>, detail: Option<&str>) -> Self
+sw_verb::Described: impl Described :: fn reversible(mut self, reversible: bool) -> Self
 sw_verb::Described: struct Described {..}  #[derive(Clone, Debug, PartialEq)]
 sw_verb::Draft: impl<V: Reconcile> Complete for Draft<V, Proven> where Typed<V, V::Mode>: Reconcilable
 sw_verb::Draft: impl<V: Reconcile> Draft<V, Unproven> :: fn recovery(self, recovery: Recovery<V>) -> Draft<V, Proven>
@@ -67,6 +74,10 @@ sw_verb::Interactive: trait item fn undriven(&self) -> Option<Self::Failure> (pr
 sw_verb::Invalid: enum Invalid  #[derive(Debug, thiserror::Error)]
 sw_verb::Invalid::Name: Name(InvalidCapability)
 sw_verb::Invalid::Registry: Registry(RegistryError)
+sw_verb::LatencyClass: enum LatencyClass  #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_verb::LatencyClass::Instant: Instant
+sw_verb::LatencyClass::Interactive: Interactive
+sw_verb::LatencyClass::Long: Long
 sw_verb::Mode: trait Mode: sealed::Sealed + Send + Sync + 'static
 sw_verb::NoArguments: impl<'de> serde::Deserialize<'de> for NoArguments
 sw_verb::NoArguments: struct NoArguments {}  #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, schemars1::JsonSchema)]
@@ -175,6 +186,10 @@ sw_verb::Verb: trait item type Failure: From<Unreadable> + Into<EffectError> + S
 sw_verb::Verb: trait item type Input: DeserializeOwned + schemars1::JsonSchema + Send
 sw_verb::Verb: trait item type Mode: Mode
 sw_verb::Verb: trait item type Output: Serialize + schemars1::JsonSchema + Send
+sw_verb::VerbHints.destructive: Option<bool>
+sw_verb::VerbHints.latency_class: Option<LatencyClass>
+sw_verb::VerbHints.reversible: Option<bool>
+sw_verb::VerbHints: struct VerbHints {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 sw_verb::__private: mod
 sw_verb::__private::Class: pub use sw_kernel_types::reason::Class
 sw_verb::__private::Hint: pub use sw_kernel_types::next::Hint
