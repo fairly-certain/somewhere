@@ -204,7 +204,7 @@ func (h harness) surfaceFor(s *scratch, surface, granted string) eval.Surface {
 		return &eval.SkillsSurface{Skills: set, Delegation: granted, Forge: func(ctx context.Context, args []string) ([]byte, error) {
 			var stdout, stderr bytes.Buffer
 			command := cli.NewRootCommand(cli.Dependencies{
-				Out: &stdout, ErrOut: &stderr, DaemonSocket: s.socket, IntentDir: s.intents,
+				Out: &stdout, ErrOut: &stderr, DaemonSocket: s.socket, IntentDir: s.intents, ContextName: "default",
 				LoadConfig: func(config.Options) (config.Config, error) { return config.Config{}, nil },
 			})
 			command.SetArgs(args)

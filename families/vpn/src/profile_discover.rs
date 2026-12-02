@@ -300,6 +300,7 @@ impl Verb for DiscoverProfiles {
             "Scan common local VPN client locations (Viscosity, Tunnelblick, OpenVPN, WireGuard) for importable configs.",
             "Discover existing VPN profiles on this host before importing them via vpn.profile.upsert.v1.",
         )
+        .prerequisite("host VPN client config directories are readable", None)
         .example(json!({}))
     }
 

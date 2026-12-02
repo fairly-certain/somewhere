@@ -118,11 +118,12 @@ impl GuestOutputReader {
     }
 
     /// Registers a live [`GuestOutputReader`] for every non-fake instance that exposes a guest
-    /// [`Executor`]. The test harness (`kind == "fake"`) registers its own deterministic reader.
+    /// [`Executor`]. The test harness (`kind == "fake"` or fault-injected fake instances where
+    /// `faults.is_some()`) registers its own deterministic reader.
     pub fn register(composer: &mut sw_core::Composer, instances: &[sw_compute::Instance]) {
         let slot = composer.daemon();
         for instance in instances {
-            if instance.kind.as_str() == "fake" {
+            if instance.kind.as_str() == "fake" || instance.faults.is_some() {
                 continue;
             }
             if let Some(executor) = instance.executor.clone() {

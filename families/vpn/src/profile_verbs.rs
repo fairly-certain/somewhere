@@ -68,6 +68,7 @@ impl Verb for ObserveProfiles {
             "List all configured multi-VPN profiles and their live connection states into the vpn View.",
             "Inspect configured OpenVPN, WireGuard, OpenConnect, and Tailscale profiles.",
         )
+        .prerequisite("the multi-VPN profile store is readable", None)
         .example(json!({}))
     }
 
@@ -176,6 +177,7 @@ impl Verb for UpsertProfile {
             "Create or update a named VPN profile (OpenVPN, WireGuard, OpenConnect, or Tailscale).",
             "Configure or import a VPN profile from Somewhere Desktop or CLI without hand-editing vpns.yaml.",
         )
+        .prerequisite("a valid VPN profile configuration is supplied", None)
         .example(json!({
             "id": "work",
             "driver": "openvpn",
@@ -286,6 +288,7 @@ impl Verb for DeleteProfile {
             "Disconnect and delete a named VPN profile and its private config/credentials files.",
             "Remove an obsolete VPN profile from Somewhere.",
         )
+        .prerequisite("the named VPN profile exists in the vpn View", None)
         .example(json!({"id": "client-old"}))
         .arguments(&[("id", "VPN profile ID to delete.")])
     }
@@ -335,6 +338,7 @@ impl Verb for ConnectProfile {
             "Connect a named multi-VPN profile, asking the person for a one-shot 2FA code when required.",
             "Connect any configured OpenVPN, WireGuard, OpenConnect, or Tailscale profile.",
         )
+        .prerequisite("the named VPN profile is configured in the vpn View", None)
         .example(json!({"id": "work"}))
         .arguments(&[("id", "VPN profile ID to connect.")])
     }
@@ -469,6 +473,7 @@ impl Verb for DisconnectProfile {
             "Disconnect one named VPN profile without disturbing other simultaneous tunnels.",
             "Stop one VPN tunnel independently.",
         )
+        .prerequisite("the named VPN profile is configured in the vpn View", None)
         .example(json!({"id": "work"}))
         .arguments(&[("id", "VPN profile ID to disconnect.")])
     }
@@ -513,6 +518,7 @@ impl Verb for SwitchDefaultProfile {
             "Switch the default fallback VPN profile without disconnecting other simultaneous tunnels.",
             "Choose which configured VPN handles traffic that does not match a specific split-tunnel domain.",
         )
+        .prerequisite("the named VPN profile is configured in the vpn View", None)
         .example(json!({"id": "work"}))
         .arguments(&[("id", "VPN profile ID to set as default.")])
     }

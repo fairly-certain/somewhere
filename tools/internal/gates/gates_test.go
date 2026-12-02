@@ -209,6 +209,8 @@ func optimisedBinaryReportsItsBuildAndRegistry(t *testing.T, forged, profile str
 	// has: the cloud gateway, with its setup steps, and the resolver guards on a Mac.
 	vpn := []string{
 		"gateway.upgrade.v1", "readiness.check.vpn.v1", "vpn.connect.v1", "vpn.gateway.upgrade.v1", "vpn.observe.v1", "vpn.off.v1", "vpn.on.v1",
+		"vpn.profile.connect.v1", "vpn.profile.delete.v1", "vpn.profile.disconnect.v1", "vpn.profile.switch-default.v1", "vpn.profile.upsert.v1",
+		"vpn.profiles.discover.v1", "vpn.profiles.observe.v1",
 		"vpn.rule.change.v1", "vpn.rules.observe.v1", "vpn.setup.cloud-machine.v1", "vpn.setup.gateway.v1",
 		"vpn.setup.placement.v1",
 	}
