@@ -578,13 +578,23 @@ func (f *fakeForged) lifecycleEvents(w http.ResponseWriter, op *contract.Operati
 		result.DryRun, _ = arguments["dry_run"].(bool)
 	}
 	settled := map[string]any{"state": "succeeded", "machine": map[string]any{"result": result, "stages": []any{}}, "summary": result.Action + " " + result.Machine + "."}
-	op.State = contract.OperationStateSucceeded
-	if f.failure != nil {
-		settled = map[string]any{"state": "failed", "machine": map[string]any{"result": result, "stages": []any{}}, "error": f.failure}
-		op.State = contract.OperationStateFailed
-	}
-	op.Result = &settled
+	asking := f.asking && op.Authority.Daemon == peerDaemon
 	f.mu.Unlock()
+	settle := func() {
+		f.mu.Lock()
+		op.State = contract.OperationStateSucceeded
+		if f.failure != nil {
+			settled = map[string]any{"state": "failed", "machine": map[string]any{"result": result, "stages": []any{}}, "error": f.failure}
+			op.State = contract.OperationStateFailed
+		}
+		op.Result = &settled
+		f.mu.Unlock()
+	}
+	if asking {
+		f.askEvents(w, op, settle)
+		return
+	}
+	settle()
 	frame(1, "accepted", nil)
 	frame(2, "intent", map[string]any{"effect": "idempotent_write", "arguments": arguments})
 	for i, stage := range []string{"credentials", "companion", "done"} {

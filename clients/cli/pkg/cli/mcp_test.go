@@ -299,3 +299,45 @@ func TestMCPServeForwardsItsProfile(t *testing.T) {
 		t.Errorf("an unknown profile relayed %d requests: %s", len(f.headers), stdout.String())
 	}
 }
+
+func TestMCPCommandsForwardContextHeader(t *testing.T) {
+	f := newFakeMCP(t)
+
+	for _, args := range [][]string{
+		{"--context", "vsware", "mcp", "read", "decisions"},
+		{"--context", "vsware", "mcp", "call", "machine.start.v1", `{"machine":"firecracker/int-9739"}`},
+	} {
+		var stdout, stderr bytes.Buffer
+		command := NewRootCommand(Dependencies{
+			Out: &stdout, ErrOut: &stderr, DaemonSocket: f.socket, IntentDir: t.TempDir(),
+			LoadConfig: func(config.Options) (config.Config, error) { return config.Config{}, nil },
+		})
+		command.SetArgs(args)
+		if err := command.Execute(); err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, stderr.String())
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	command := NewRootCommand(Dependencies{
+		In:  strings.NewReader(rpcLine(1, "resources/read", map[string]any{"uri": "sw://views/decisions"})),
+		Out: &stdout, ErrOut: &stderr, DaemonSocket: f.socket, IntentDir: t.TempDir(),
+		ContextName: "vsware",
+		LoadConfig:  func(config.Options) (config.Config, error) { return config.Config{}, nil },
+	})
+	command.SetArgs([]string{"mcp", "serve"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("mcp serve: %v\n%s", err, stderr.String())
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.headers) == 0 {
+		t.Fatal("expected MCP requests")
+	}
+	for i, h := range f.headers {
+		if got := h.Get(contextHTTPHeader); got != "vsware" {
+			t.Errorf("request %d (%v): %s=%q, want vsware", i, f.bodies[i]["method"], contextHTTPHeader, got)
+		}
+	}
+}

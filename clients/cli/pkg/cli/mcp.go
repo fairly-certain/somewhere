@@ -87,7 +87,7 @@ callable as your policy allows.`,
 			if err != nil {
 				return err
 			}
-			client := newDaemonClient(daemon.socket)
+			client := daemon.mcpClient(cmd)
 			return relayMCP(cmd.Context(), cmd.InOrStdin(), cmd.OutOrStdout(), client, mcpRelay{delegation: delegation, profile: checked})
 		},
 	}
@@ -139,6 +139,9 @@ func (c daemonClient) mcpPost(ctx context.Context, body []byte, relay mcpRelay) 
 	}
 	if relay.profile != "" {
 		request.Header.Set(mcpProfileHeader, relay.profile)
+	}
+	if c.contextName != "" && c.contextName != "default" {
+		request.Header.Set(contextHTTPHeader, c.contextName)
 	}
 	response, err := c.http.Do(request)
 	if err != nil {
@@ -246,7 +249,7 @@ since, reads the same Operation while it runs or once it succeeded, and is a new
 			}
 			ctx, cancel := context.WithTimeout(cmd.Context(), wait)
 			defer cancel()
-			client := newDaemonClient(daemon.socket)
+			client := daemon.mcpClient(cmd)
 			result, err := callMCP(ctx, client, delegation, "tools/call", map[string]any{"name": args[0], "arguments": arguments}, key)
 			for err == nil && following(result) {
 				if message, _ := result["statusMessage"].(string); message != "" {
@@ -352,9 +355,20 @@ the cursor to read on from with --cursor. Each read is decided as a transfer to 
 	return command
 }
 
+// mcpClient opens a daemon client bound to the resolved active Context (without running
+// root-Intent reconciliation, which MCP relays and reads do not perform).
+func (p daemonPaths) mcpClient(cmd *cobra.Command) daemonClient {
+	client := newDaemonClient(p.socket)
+	ctxName := p.resolveContextAtDir(cmd, commandWorkingDir(cmd))
+	if ctxName != "" && ctxName != "default" {
+		client = client.withContext(ctxName)
+	}
+	return client
+}
+
 // readResource is resources/read of uri, printed as the View it carries.
 func readResource(cmd *cobra.Command, daemon daemonPaths, delegation, uri string) error {
-	result, err := callMCP(cmd.Context(), newDaemonClient(daemon.socket), delegation, "resources/read", map[string]any{"uri": uri}, "")
+	result, err := callMCP(cmd.Context(), daemon.mcpClient(cmd), delegation, "resources/read", map[string]any{"uri": uri}, "")
 	if err != nil {
 		return err
 	}

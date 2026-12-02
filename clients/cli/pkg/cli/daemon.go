@@ -951,15 +951,17 @@ func (s daemonSetup) writeApprovals() (string, error) {
 	content := `# Saved approvals for swd, written once by sw daemon install. swd grants
 # nothing itself: each entry lets its principal run the matching actions without being
 # asked. These let you manage machines and run workspace edits/checks without being asked
-# on every step. Edit or delete entries to be asked.
+# on every step across all contexts. Edit or delete entries to be asked.
 - scope: user
   principal: ` + strconv.Quote(principal) + `
   action: "machine.*"
   resources: ["*"]
+  context: "*"
 - scope: user
   principal: ` + strconv.Quote(principal) + `
   action: "workspace.*"
   resources: ["*"]
+  context: "*"
 `
 	if _, err := kernel.ParseSaved(path, []byte(content)); err != nil {
 		return "", err

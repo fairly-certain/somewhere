@@ -3,11 +3,13 @@ package cli
 import (
 	"bufio"
 	"encoding/json"
+	"io"
 	"maps"
 	"strings"
 	"testing"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
 )
 
 // lastSent is the arguments of the last Intent the fake daemon received, and its
@@ -206,5 +208,28 @@ func TestMachineCreateMetadataFlagsAndValidation(t *testing.T) {
 	}
 	if f.sends != sendsBefore {
 		t.Fatalf("invalid --metadata must fail before submitting an Intent (sends %d -> %d)", sendsBefore, f.sends)
+	}
+}
+
+func TestMachineCreateSurfacesApprovalAndFailsFastNonInteractive(t *testing.T) {
+	f := newFakeForged(t)
+	f.asking = true
+	f.capabilities = append(f.capabilities, kernel.CapabilityAnswer)
+	f.lifecycle = cliLifecycleResult{Machine: "int-7536", Branch: "INT-7536", Action: "created", Provisioned: true}
+	restore := openTerminal
+	t.Cleanup(func() { openTerminal = restore })
+
+	openTerminal = func() (io.ReadCloser, bool) { return io.NopCloser(strings.NewReader("y\n")), true }
+	_, _, err := f.run(t, "--non-interactive", "machine", "create", "int-7536", "--branch", "INT-7536", "--key", "create-7536-ni")
+	if errorCode(err) != "SW_APPROVAL_REQUIRED" {
+		t.Fatalf("machine create --non-interactive with pending ask: got %v (code=%q), want SW_APPROVAL_REQUIRED", err, errorCode(err))
+	}
+
+	stdout, stderr, err := f.run(t, "machine", "create", "int-7536", "--branch", "INT-7536", "--key", "create-7536-tty")
+	if err != nil {
+		t.Fatalf("machine create with tty approval: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "Allow it once") || !strings.Contains(stdout, "created int-7536 for branch INT-7536") {
+		t.Fatalf("unexpected tty output:\nstdout=%s\nstderr=%s", stdout, stderr)
 	}
 }

@@ -43,6 +43,7 @@ type savedFile struct {
 	Principal string    `yaml:"principal"`
 	Action    string    `yaml:"action"`
 	Resources []string  `yaml:"resources"`
+	Context   string    `yaml:"context"`
 }
 
 // ParseSaved reads a saved-approvals file read from source: a list of patterns, each
@@ -74,9 +75,33 @@ func ParseSaved(source string, data []byte) (Saved, error) {
 		if p.Action == "" || p.Principal == "" {
 			return Saved{}, policyRefusal("%s: approval %d names no action or principal", source, i+1)
 		}
-		saved.Patterns = append(saved.Patterns, SavedPattern{Action: p.Action, Principal: p.Principal, Resources: p.Resources, Scope: p.Scope})
+		if p.Context != "" && !validSavedContext(p.Context) {
+			return Saved{}, policyRefusal("%s: approval %d: context %q must be \"*\" or a valid context id", source, i+1, p.Context)
+		}
+		saved.Patterns = append(saved.Patterns, SavedPattern{Action: p.Action, Principal: p.Principal, Resources: p.Resources, Scope: p.Scope, Context: p.Context})
 	}
 	return saved, nil
+}
+
+func validSavedContext(raw string) bool {
+	if raw == "*" {
+		return true
+	}
+	if len(raw) == 0 || len(raw) > 63 {
+		return false
+	}
+	isAlnum := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+	}
+	if !isAlnum(raw[0]) || !isAlnum(raw[len(raw)-1]) {
+		return false
+	}
+	for i := range len(raw) {
+		if !isAlnum(raw[i]) && raw[i] != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 func coreTagsOnly(node *yaml.Node) error {

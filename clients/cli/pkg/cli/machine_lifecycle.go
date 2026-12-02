@@ -217,7 +217,12 @@ func runLifecycle(cmd *cobra.Command, options *globalOptions, daemon daemonPaths
 		}
 		return nil
 	}
-	settled, err := access.client.follow(ctx, op.ID, authority, entry)
+	settled, err := access.client.followAnsweringPlan(ctx, op.ID, authority, entry, func(waiting contract.Operation, attempt string, interaction *contract.Interaction) error {
+		if interaction != nil {
+			return errAskPending(waiting, attempt)
+		}
+		return askInTerminal(cmd, access.client, waiting, attempt)
+	})
 	if err != nil {
 		if options.format != output.JSONL {
 			return printRefusal(cmd, options.format, refusedAt(err))

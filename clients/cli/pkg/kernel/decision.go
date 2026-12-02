@@ -14,6 +14,7 @@ type SavedPattern struct {
 	Principal string    `json:"principal"`
 	Resources []string  `json:"resources,omitempty"`
 	Scope     LayerName `json:"scope"`
+	Context   string    `json:"context,omitempty"`
 }
 
 // String is the pattern as a person reads it: "machine.delete.* for agent:claude/* on
@@ -22,6 +23,9 @@ func (p SavedPattern) String() string {
 	text := p.Action + " for " + p.Principal
 	if len(p.Resources) > 0 {
 		text += " on " + strings.Join(p.Resources, ", ")
+	}
+	if p.Context != "" && p.Context != "default" {
+		text += " in " + p.Context
 	}
 	return text
 }
