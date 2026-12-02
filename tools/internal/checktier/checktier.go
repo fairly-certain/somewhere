@@ -523,6 +523,13 @@ func Choose(tier Tier, in Inputs) Plan {
 		b.say("Rust: swd's daemon-wiring rows on the real binaries, for a change to %s", listed(wiringCrates))
 		b.add(Step{Group: Rust, Why: "swd's daemon-wiring rows on the real swd-harness", Args: RustTestCommand([]string{"swd"}, wiringRows, nil)})
 	}
+	if tier == Smoke && hasRustRule12File(in.Changed) {
+		b.add(Step{
+			Group: Rust,
+			Why:   "sw-boundary Rule 12 file-size ceiling check for changed Rust files",
+			Args:  []string{"cargo", "test", "--locked", "-p", "sw-boundary", "--test", "boundary", "every_file_keeps_its_size_limit"},
+		})
+	}
 	var withLib, withoutLib []string
 	for _, d := range dependants {
 		if byName[d].Lib {
@@ -759,6 +766,39 @@ func typescript(b planner, in Inputs, c change) {
 		Why:   "TypeScript tests for the changed SDKs, providers and blueprints",
 		Args:  append([]string{in.Tools.Bun, "test"}, testDirs...),
 	})
+	for _, pkgDir := range tsTypecheckTargets(files, in.Exists) {
+		b.add(Step{
+			Group: First,
+			Chain: chain,
+			Dir:   pkgDir,
+			Why:   "TypeScript typecheck (tsc --noEmit) for " + pkgDir,
+			Args:  []string{in.Tools.Bun, "x", "tsc", "--noEmit"},
+		})
+	}
+}
+
+func tsTypecheckTargets(files []string, exists func(string) bool) []string {
+	seen := map[string]bool{}
+	add := func(dir string) {
+		if exists != nil && !exists(dir+"/tsconfig.json") {
+			return
+		}
+		seen[dir] = true
+	}
+	for _, f := range files {
+		if strings.HasPrefix(f, "providers/ingress/") {
+			rest := strings.TrimPrefix(f, "providers/ingress/")
+			if pkg, _, ok := strings.Cut(rest, "/"); ok && pkg != "" {
+				add("providers/ingress/" + pkg)
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for d := range seen {
+		out = append(out, d)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func tsTestTargets(files []string) []string {
@@ -814,11 +854,23 @@ func tsTestTargets(files []string) []string {
 	return out
 }
 
-const wiringCheckPattern = "^Test(DockerSocketFallbackParity|ComputeProviderPackageScriptsAndCLIWiring|RecurringCapabilitiesNotSubmittedByCLI)$"
+func hasRustRule12File(changed []string) bool {
+	for _, f := range changed {
+		if !strings.HasSuffix(f, ".rs") {
+			continue
+		}
+		if strings.HasPrefix(f, "core/") || strings.HasPrefix(f, "daemon/") || strings.HasPrefix(f, "families/") {
+			return true
+		}
+	}
+	return false
+}
+
+const wiringCheckPattern = "^Test(DockerSocketFallbackParity|ComputeProviderPackageScriptsAndCLIWiring|IngressAndNetworkProviderPackageScripts|RecurringCapabilitiesNotSubmittedByCLI)$"
 
 // wiringChecks runs fast cross-lane parity tests whenever a change touches files whose
 // invariants span lanes (CLI init Docker discovery vs sw-kind-docker socket candidates;
-// compute provider bundles vs CLI provider metadata; recurring Rust capabilities vs CLI
+// compute/ingress/network provider bundles vs CLI metadata; recurring Rust capabilities vs CLI
 // root-intent submission).
 func wiringChecks(b planner, in Inputs) {
 	var matched []string
@@ -826,6 +878,8 @@ func wiringChecks(b planner, in Inputs) {
 		if f == "clients/cli/pkg/cli/init_cmd.go" ||
 			f == "clients/cli/pkg/cli/machine.go" ||
 			strings.HasPrefix(f, "providers/compute/") ||
+			strings.HasPrefix(f, "providers/ingress/") ||
+			strings.HasPrefix(f, "providers/network/") ||
 			strings.HasPrefix(f, "clients/cli/pkg/cli/") ||
 			strings.HasPrefix(f, "clients/cli/pkg/capability/") ||
 			strings.HasPrefix(f, "families/") ||

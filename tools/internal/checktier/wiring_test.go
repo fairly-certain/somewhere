@@ -205,6 +205,50 @@ func TestComputeProviderPackageScriptsAndCLIWiring(t *testing.T) {
 	}
 }
 
+// TestIngressAndNetworkProviderPackageScripts verifies that every TypeScript provider bundle
+// under providers/ingress/* and providers/network/* declares bin, scripts.build, and scripts.test
+// in package.json (matching TestComputeProviderPackageScriptsAndCLIWiring).
+func TestIngressAndNetworkProviderPackageScripts(t *testing.T) {
+	root := wiringRepoRoot(t)
+	for _, family := range []string{"ingress", "network"} {
+		base := filepath.Join(root, "providers", family)
+		entries, err := os.ReadDir(base)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			t.Fatalf("read %s: %v", base, err)
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			pkgPath := filepath.Join(base, entry.Name(), "package.json")
+			raw, err := os.ReadFile(pkgPath) // #nosec G304 -- repo-relative test input.
+			if err != nil {
+				continue
+			}
+			var pkg struct {
+				Bin     any               `json:"bin"`
+				Scripts map[string]string `json:"scripts"`
+			}
+			if err := json.Unmarshal(raw, &pkg); err != nil {
+				t.Errorf("parse %s: %v", pkgPath, err)
+				continue
+			}
+			if pkg.Bin == nil {
+				t.Errorf("%s must declare a bin entrypoint", pkgPath)
+			}
+			if strings.TrimSpace(pkg.Scripts["build"]) == "" {
+				t.Errorf("%s must declare scripts.build", pkgPath)
+			}
+			if strings.TrimSpace(pkg.Scripts["test"]) == "" {
+				t.Errorf("%s must declare scripts.test", pkgPath)
+			}
+		}
+	}
+}
+
 func extractSwitchCaseStrings(t *testing.T, path, funcName string) map[string]bool {
 	t.Helper()
 	fset := token.NewFileSet()
@@ -244,6 +288,7 @@ func TestWiringCheckScheduledInSmokeForCrossLaneFiles(t *testing.T) {
 		"clients/cli/pkg/capability/names.gen.go",
 		"providers/compute/docker/src/socket.rs",
 		"providers/compute/boxlite/package.json",
+		"providers/ingress/dns01-wildcard/package.json",
 		"families/ingress/src/lib.rs",
 		"daemon/swd/src/web_proxy/mod.rs",
 	} {
