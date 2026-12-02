@@ -4,13 +4,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::str::FromStr;
 
 use jiff::SignedDuration;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use sw_digest::{Digest, Policy};
 
-use sw_kernel_types::context::ContextId;
+use sw_kernel_types::context::{ContextId, ContextIdError};
 use sw_kernel_types::principal::Principal;
 use sw_kernel_types::reason;
 use sw_kernel_types::state::Reply;
@@ -469,6 +470,107 @@ fn statement(layer: LayerName, s: &Statement) -> Result<(), String> {
     }
 }
 
+/// Which Contexts a [`SavedPattern`] covers: either one exact [`ContextId`] (the default
+/// when `context` is omitted, `"default"`) or the wildcard `"*"` covering every Context.
+///
+/// An `--always` reply still saves [`SavedContext::Exact`] for the Context it was answered
+/// in, while installed defaults (`sw daemon install`) may write `context: "*"` so a person's
+/// local machine and workspace approvals apply in named Contexts as well.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SavedContext {
+    Exact(ContextId),
+    Any,
+}
+
+impl SavedContext {
+    /// The wildcard Context spelling in `saved-approvals.yaml`.
+    pub const ANY_STR: &'static str = "*";
+
+    /// Returns `true` when this is the default Context (`"default"`).
+    pub fn is_default(&self) -> bool {
+        match self {
+            Self::Exact(id) => id.is_default(),
+            Self::Any => false,
+        }
+    }
+
+    /// Returns `true` when this covers every Context (`"*"`).
+    pub fn is_any(&self) -> bool {
+        match self {
+            Self::Exact(_) => false,
+            Self::Any => true,
+        }
+    }
+
+    /// Returns the wire/YAML spelling: `"*"` or the exact Context identifier.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Exact(id) => id.as_str(),
+            Self::Any => Self::ANY_STR,
+        }
+    }
+
+    /// Whether this saved Context covers `context`.
+    pub fn matches(&self, context: &ContextId) -> bool {
+        match self {
+            Self::Exact(id) => id == context,
+            Self::Any => true,
+        }
+    }
+}
+
+impl Default for SavedContext {
+    fn default() -> Self {
+        Self::Exact(ContextId::default())
+    }
+}
+
+impl From<ContextId> for SavedContext {
+    fn from(id: ContextId) -> Self {
+        Self::Exact(id)
+    }
+}
+
+impl PartialEq<ContextId> for SavedContext {
+    fn eq(&self, other: &ContextId) -> bool {
+        match self {
+            Self::Exact(id) => id == other,
+            Self::Any => false,
+        }
+    }
+}
+
+impl fmt::Display for SavedContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SavedContext {
+    type Err = ContextIdError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if raw == Self::ANY_STR {
+            Ok(Self::Any)
+        } else {
+            ContextId::from_str(raw).map(Self::Exact)
+        }
+    }
+}
+
+impl Serialize for SavedContext {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SavedContext {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::from_str(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
 /// A saved approval: what an "always" reply stored. It covers a question when its context,
 /// action and principal globs match and every resource of the question matches one of its
 /// resource globs; a pattern with no resources covers only a question with none.
@@ -480,8 +582,8 @@ pub struct SavedPattern {
     pub action: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<String>,
-    #[serde(default, skip_serializing_if = "ContextId::is_default")]
-    pub context: ContextId,
+    #[serde(default, skip_serializing_if = "SavedContext::is_default")]
+    pub context: SavedContext,
 }
 
 impl fmt::Display for SavedPattern {
@@ -797,5 +899,76 @@ mod tests {
 
         q.context = ContextId::default();
         assert_eq!(evaluate(&q, &[], &policy, dec_id, now).outcome, Effect::Ask);
+    }
+
+    #[test]
+    fn saved_wildcard_context_covers_every_context_while_default_stays_scoped() {
+        use crate::{Policy, Question, evaluate};
+        use jiff::Timestamp;
+        use sw_kernel_types::id::DecisionId;
+        use sw_kernel_types::state::EffectClass;
+
+        let vsware: ContextId = "vsware".parse().unwrap();
+        let acme: ContextId = "acme".parse().unwrap();
+        let now: Timestamp = "2026-11-03T15:00:00Z".parse().unwrap();
+        let dec_id: DecisionId = "dec_01M6FYH37WM416B4G08RYAJBBG".parse().unwrap();
+        let layers = vec![
+            Layer::parse(
+                "user",
+                "layer: user\nversion: 1\nstatements:\n  - id: ask-machine\n    when: {action: 'machine.*'}\n    effect: ask\n    ask: {replies: [once, always, reject], deadline: 20m, on_expiry: deny}\n",
+            )
+            .unwrap(),
+        ];
+
+        // Omitting context still scopes strictly to "default".
+        let default_only = Policy {
+            layers: layers.clone(),
+            ceilings: BTreeMap::new(),
+            saved: Saved::parse(
+                "approvals",
+                "- {scope: user, principal: 'example@mac', action: 'machine.*', resources: ['*']}\n",
+            )
+            .unwrap(),
+            evaluator: sw_digest::digest("{}").unwrap(),
+        };
+        let mut q = Question {
+            principal: "example@mac".parse().unwrap(),
+            delegation: None,
+            action: "machine.create.v1".into(),
+            effect_class: Some(EffectClass::IdempotentWrite),
+            resources: vec!["firecracker/int-9739".into()],
+            destination: None,
+            facts: BTreeMap::new(),
+            intent: None,
+            context: vsware.clone(),
+        };
+        assert_eq!(
+            evaluate(&q, &[], &default_only, dec_id, now).outcome,
+            Effect::Ask
+        );
+
+        // Explicit `context: "*"` covers default and every named context.
+        let wildcard = Policy {
+            layers,
+            ceilings: BTreeMap::new(),
+            saved: Saved::parse(
+                "approvals",
+                "- {scope: user, principal: 'example@mac', action: 'machine.*', resources: ['*'], context: '*'}\n",
+            )
+            .unwrap(),
+            evaluator: sw_digest::digest("{}").unwrap(),
+        };
+        assert!(wildcard.saved.patterns()[0].context.is_any());
+        assert_eq!(
+            wildcard.saved.patterns()[0].to_string(),
+            "machine.* for example@mac on * in *"
+        );
+        for ctx in [ContextId::default(), vsware, acme] {
+            q.context = ctx;
+            assert_eq!(
+                evaluate(&q, &[], &wildcard, dec_id, now).outcome,
+                Effect::Allow
+            );
+        }
     }
 }

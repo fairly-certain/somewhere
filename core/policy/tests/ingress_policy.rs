@@ -53,21 +53,21 @@ fn external_ingress_shares_and_dev_personas_enforce_shipped_default_policy() {
             action: "ingress.share.v1".into(),
             resources: vec!["*".into()],
             scope: LayerName::User,
-            context: ContextId::default(),
+            context: Default::default(),
         },
         SavedPattern {
             principal: "*@*".into(),
             action: "ingress.fork-share.v1".into(),
             resources: vec!["*".into()],
             scope: LayerName::User,
-            context: ContextId::default(),
+            context: Default::default(),
         },
         SavedPattern {
             principal: "agent:*".into(),
             action: "ingress.share.v1".into(),
             resources: vec!["*".into()],
             scope: LayerName::User,
-            context: ContextId::default(),
+            context: Default::default(),
         },
     ]);
     let id: DecisionId = "dec_01JBQ9E4G6J870N2Q4S688W0Y2".parse().expect("id");

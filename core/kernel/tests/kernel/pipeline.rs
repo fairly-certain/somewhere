@@ -1971,7 +1971,7 @@ fn capability_policy_facts_flow_into_decide_and_preview() {
                 action: "ingress.share.v1".into(),
                 resources: vec!["*".into()],
                 scope: sw_kernel::policy::LayerName::User,
-                context: sw_kernel::ContextId::default(),
+                context: Default::default(),
             }],
         )
         .expect("saved"),

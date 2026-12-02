@@ -38,8 +38,8 @@ use serde_json::Value;
 use sw_digest::{Digest, Fold, Policy as PolicyKind};
 
 pub use rules::{
-    AskRule, LOGIN_PREFIX, Layer, LayerName, OnExpiry, Patterns, PolicyError, Saved, SavedPattern,
-    Selector, Statement,
+    AskRule, LOGIN_PREFIX, Layer, LayerName, OnExpiry, Patterns, PolicyError, Saved, SavedContext,
+    SavedPattern, Selector, Statement,
 };
 
 use sw_kernel_types::context::ContextId;
@@ -569,7 +569,7 @@ fn ask_origin<'p>(asks: &[AskSource<'p>]) -> Option<(AskSource<'p>, bool)> {
 
 /// The first key on which `pattern` does not cover `question`.
 fn uncovered(pattern: &SavedPattern, question: &Question) -> Option<&'static str> {
-    if pattern.context != question.context {
+    if !pattern.context.matches(&question.context) {
         return Some("context");
     }
     if !rules::glob(&pattern.action, &question.action) {
@@ -753,7 +753,7 @@ fn offered_pattern(question: &Question, from: AskSource<'_>) -> SavedPattern {
         },
         action: single.map_or_else(|| question.action.clone(), str::to_owned),
         resources: question.resources.clone(),
-        context: question.context.clone(),
+        context: SavedContext::Exact(question.context.clone()),
     }
 }
 

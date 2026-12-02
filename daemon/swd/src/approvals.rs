@@ -308,6 +308,13 @@ mod tests {
         assert!(save(&file, &acme).unwrap());
         assert!(!save(&file, &acme).unwrap(), "saved once");
         let loaded = load(&file).unwrap();
-        assert_eq!(loaded.patterns(), [acme]);
+        assert_eq!(loaded.patterns(), std::slice::from_ref(&acme));
+
+        let mut wildcard = pattern("machine.*", &["*"]);
+        wildcard.context = "*".parse().unwrap();
+        assert!(save(&file, &wildcard).unwrap());
+        assert!(!save(&file, &wildcard).unwrap(), "saved once");
+        let loaded = load(&file).unwrap();
+        assert_eq!(loaded.patterns(), [acme, wildcard]);
     }
 }

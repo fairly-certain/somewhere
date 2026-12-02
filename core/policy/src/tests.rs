@@ -55,7 +55,7 @@ fn fixture_policy() -> Policy {
                 principal: "agent:claude/*".into(),
                 action: "machine.delete.*".into(),
                 resources: vec!["apple/int-91*".into()],
-                context: ContextId::default(),
+                context: SavedContext::default(),
             }],
         )
         .unwrap()
@@ -174,7 +174,7 @@ fn a_final_organisation_ask_is_never_satisfied_by_a_save() {
             principal: "agent:*".into(),
             action: "machine.*".into(),
             resources: vec!["*".into()],
-            context: ContextId::default(),
+            context: SavedContext::default(),
         }],
     )
     .unwrap();
@@ -537,7 +537,7 @@ fn saved_strategy() -> impl Strategy<Value = Vec<SavedPattern>> {
                 principal: principal.into(),
                 action: action.into(),
                 resources: vec!["*".into()],
-                context: ContextId::default(),
+                context: SavedContext::default(),
             }),
         0..3,
     )
