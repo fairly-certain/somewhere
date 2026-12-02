@@ -174,39 +174,17 @@ impl Verb for Eval {
             None => (String::new(), String::new(), -1),
         };
         let stderr = strip_ansi(&raw_stderr);
-        let (stdout, envelope) = match raw_stdout.rsplit_once(ENVELOPE_SENTINEL) {
-            Some((prefix, json_tail)) => (
-                strip_ansi(prefix),
-                serde_json::from_str::<EvalEnvelope>(json_tail).ok(),
-            ),
-            None => (strip_ansi(&raw_stdout), None),
-        };
-        let (ok, mut result, touched, after_digests, mut error, rolled_back) = match envelope {
-            Some(env) => (
-                env.ok,
-                env.result,
-                env.touched,
-                env.after_digests,
-                env.error,
-                env.rolled_back,
-            ),
-            None => (
-                reply.ok && exit_code == 0,
-                None,
-                Vec::new(),
-                Vec::new(),
-                (!reply.ok).then(|| {
-                    if stderr.is_empty() {
-                        format!("eval exited with status {exit_code}")
-                    } else {
-                        stderr.clone()
-                    }
-                }),
-                false,
-            ),
-        };
+        let parsed = parse_eval_output(&raw_stdout, &stderr, reply.ok, exit_code);
+        let (mut stdout, ok, mut result, touched, after_digests, mut error, rolled_back) = (
+            parsed.stdout,
+            parsed.ok,
+            parsed.result,
+            parsed.touched,
+            parsed.after_digests,
+            parsed.error,
+            parsed.rolled_back,
+        );
         let keep = usize::try_from(max_output).unwrap_or(usize::MAX);
-        let mut stdout = stdout;
         let mut stderr = stderr;
         for (stream, name, inline) in [
             (&mut stdout, "stdout", 8usize << 10),
@@ -297,5 +275,160 @@ impl Verb for Eval {
         };
         let native = json!({"ok": output.ok, "touched": output.touched.len()});
         Ok(Ran::new(output, native, summary))
+    }
+}
+
+struct ParsedEval {
+    stdout: String,
+    ok: bool,
+    result: Option<Value>,
+    touched: Vec<String>,
+    after_digests: Vec<AfterDigest>,
+    error: Option<String>,
+    rolled_back: bool,
+}
+
+fn parse_eval_output(raw_stdout: &str, stderr: &str, reply_ok: bool, exit_code: i64) -> ParsedEval {
+    match raw_stdout.rsplit_once(ENVELOPE_SENTINEL) {
+        Some((prefix, json_tail)) => match serde_json::from_str::<EvalEnvelope>(json_tail) {
+            Ok(env) => ParsedEval {
+                stdout: strip_ansi(prefix),
+                ok: env.ok,
+                result: env.result,
+                touched: env.touched,
+                after_digests: env.after_digests,
+                error: env.error,
+                rolled_back: env.rolled_back,
+            },
+            Err(parse_err) => ParsedEval {
+                stdout: strip_ansi(prefix),
+                ok: false,
+                result: None,
+                touched: Vec::new(),
+                after_digests: Vec::new(),
+                error: Some(format!(
+                    "eval harness envelope was truncated or malformed: {parse_err}"
+                )),
+                rolled_back: false,
+            },
+        },
+        None => {
+            let err = if !reply_ok || exit_code != 0 {
+                if stderr.is_empty() {
+                    format!("eval exited with status {exit_code} without emitting result envelope")
+                } else {
+                    stderr.to_owned()
+                }
+            } else {
+                "eval harness envelope missing from stdout (output may have been truncated or script exited early)".to_owned()
+            };
+            ParsedEval {
+                stdout: strip_ansi(raw_stdout),
+                ok: false,
+                result: None,
+                touched: Vec::new(),
+                after_digests: Vec::new(),
+                error: Some(err),
+                rolled_back: false,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_truncated_envelope_never_reports_ok_true() {
+        let missing = parse_eval_output("lots of output", "", true, 0);
+        assert!(!missing.ok);
+        assert!(
+            missing
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("envelope missing")),
+            "{:?}",
+            missing.error
+        );
+
+        let truncated = parse_eval_output(
+            "prefix\n__SW_EVAL_ENVELOPE__{\"ok\":true,\"result\":\"cut off",
+            "",
+            true,
+            0,
+        );
+        assert!(!truncated.ok);
+        assert_eq!(truncated.stdout, "prefix");
+        assert!(
+            truncated
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("truncated or malformed")),
+            "{:?}",
+            truncated.error
+        );
+
+        let valid = parse_eval_output(
+            "hello\n__SW_EVAL_ENVELOPE__{\"ok\":true,\"result\":42}",
+            "",
+            true,
+            0,
+        );
+        assert!(valid.ok);
+        assert_eq!(valid.stdout, "hello");
+        assert_eq!(valid.result, Some(json!(42)));
+        assert_eq!(valid.error, None);
+    }
+
+    #[test]
+    fn js_and_python_harnesses_preserve_envelope_for_chatty_scripts() {
+        // Test JS harness with >200 KiB of console.log output if node is present.
+        if let Ok(out) = std::process::Command::new("node")
+            .args(["-e", JS_HARNESS])
+            .env(
+                "SOMEWHERE_EVAL_CODE",
+                "for (let i = 0; i < 4000; i++) console.log('x'.repeat(64)); return { done: true };",
+            )
+            .env("SOMEWHERE_EVAL_WRITE", "0")
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stdout.len() < EVAL_CAPTURE_BYTES as usize,
+                "JS harness output ({} B) must stay below {} B capture cap",
+                stdout.len(),
+                EVAL_CAPTURE_BYTES
+            );
+            let parsed = parse_eval_output(&stdout, &stderr, out.status.success(), 0);
+            assert!(parsed.ok, "JS chatty eval failed: {:?}", parsed.error);
+            assert_eq!(parsed.result, Some(json!({"done": true})));
+            assert!(parsed.stdout.contains("stdout capped"));
+        }
+
+        // Test Python harness with >200 KiB of print output if python3 is present.
+        if let Ok(out) = std::process::Command::new("python3")
+            .args(["-c", PY_HARNESS])
+            .env(
+                "SOMEWHERE_EVAL_CODE",
+                "for _ in range(4000):\n    print('y' * 64)\nws.emit({'done': True})\n",
+            )
+            .env("SOMEWHERE_EVAL_WRITE", "0")
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stdout.len() < EVAL_CAPTURE_BYTES as usize,
+                "Python harness output ({} B) must stay below {} B capture cap",
+                stdout.len(),
+                EVAL_CAPTURE_BYTES
+            );
+            let parsed = parse_eval_output(&stdout, &stderr, out.status.success(), 0);
+            assert!(parsed.ok, "Python chatty eval failed: {:?}", parsed.error);
+            assert_eq!(parsed.result, Some(json!({"done": true})));
+            assert!(parsed.stdout.contains("stdout capped"));
+        }
     }
 }

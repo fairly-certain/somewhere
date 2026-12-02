@@ -11,6 +11,9 @@ const ROOT = process.cwd();
 const ALLOW_WRITE = process.env.SOMEWHERE_EVAL_WRITE === '1';
 const CODE = process.env.SOMEWHERE_EVAL_CODE || '';
 const SENTINEL = '\n__SW_EVAL_ENVELOPE__';
+const USER_STDOUT_CAP = 16 * 1024;
+const MAX_RESULT_BYTES = 48 * 1024;
+const MAX_ERROR_CHARS = 8192;
 
 function safePath(rel) {
   if (typeof rel !== 'string' || !rel || rel.startsWith('/') || rel.startsWith('~')) {
@@ -289,6 +292,51 @@ const ws = {
   },
 };
 
+function boundResult(val) {
+  if (val === undefined) return null;
+  let serialized;
+  try { serialized = JSON.stringify(val); } catch { return String(val); }
+  if (typeof serialized !== 'string') return null;
+  const bytes = Buffer.byteLength(serialized, 'utf8');
+  if (bytes <= MAX_RESULT_BYTES) return val;
+  return {
+    __truncated__: true,
+    byte_length: bytes,
+    inline_budget_bytes: MAX_RESULT_BYTES,
+    hint: 'Filter or project fields inside your script so the returned JSON stays under 20 KB.',
+    preview: serialized.slice(0, 6144),
+  };
+}
+
+const origStdoutWrite = process.stdout.write.bind(process.stdout);
+let userStdoutBytes = 0;
+let userStdoutTruncated = false;
+process.stdout.write = (chunk, encoding, cb) => {
+  if (typeof encoding === 'function') {
+    cb = encoding;
+    encoding = undefined;
+  }
+  const buf = Buffer.isBuffer(chunk)
+    ? chunk
+    : Buffer.from(String(chunk), typeof encoding === 'string' ? encoding : 'utf8');
+  if (userStdoutBytes < USER_STDOUT_CAP) {
+    const rem = USER_STDOUT_CAP - userStdoutBytes;
+    if (buf.length <= rem) {
+      userStdoutBytes += buf.length;
+      origStdoutWrite(buf);
+    } else {
+      userStdoutBytes = USER_STDOUT_CAP;
+      userStdoutTruncated = true;
+      origStdoutWrite(buf.subarray(0, rem));
+      origStdoutWrite(`\n... (stdout capped at ${USER_STDOUT_CAP} bytes inside eval harness)\n`);
+    }
+  } else {
+    userStdoutTruncated = true;
+  }
+  if (typeof cb === 'function') cb();
+  return true;
+};
+
 (async () => {
   try {
     const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
@@ -299,12 +347,15 @@ const ws = {
       const exists = fs.existsSync(full);
       return { path: rel, exists, sha256: exists ? sha256(fs.readFileSync(full)) : null };
     });
-    process.stdout.write(SENTINEL + JSON.stringify({ ok: true, result: result === undefined ? null : result, touched, after_digests }));
+    process.stdout.write = origStdoutWrite;
+    origStdoutWrite(SENTINEL + JSON.stringify({ ok: true, result: boundResult(result), touched, after_digests }));
   } catch (err) {
     const rolled_back = touched.length > 0;
     if (rolled_back) rollbackAll();
-    const msg = err && err.stack ? String(err.stack) : String(err);
-    process.stdout.write(SENTINEL + JSON.stringify({ ok: false, error: msg, rolled_back, touched: [] }));
+    const rawMsg = err && err.stack ? String(err.stack) : String(err);
+    const msg = rawMsg.length > MAX_ERROR_CHARS ? rawMsg.slice(0, MAX_ERROR_CHARS) : rawMsg;
+    process.stdout.write = origStdoutWrite;
+    origStdoutWrite(SENTINEL + JSON.stringify({ ok: false, error: msg, rolled_back, touched: [] }));
     process.exitCode = 1;
   }
 })();

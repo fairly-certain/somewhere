@@ -45,6 +45,8 @@ pub struct FsState {
     pub fail_next: bool,
     /// The next patch stops after writing this many files, as a write failing part-way does.
     pub stop_after: Option<usize>,
+    /// Mark pre-patch snapshots as omitted (over snapshot size limit).
+    pub omit_before_snapshots: bool,
 }
 
 impl Default for FsState {
@@ -59,6 +61,7 @@ impl Default for FsState {
             calls: 0,
             fail_next: false,
             stop_after: None,
+            omit_before_snapshots: false,
         }
     }
 }
@@ -351,6 +354,7 @@ impl WorkspaceFs for MemoryFs {
                     ..PatchProblem::default()
                 }
             });
+            let omit = state.omit_before_snapshots;
             let before_snapshots = touched
                 .iter()
                 .map(|path| {
@@ -360,8 +364,8 @@ impl WorkspaceFs for MemoryFs {
                         existed: before.is_some(),
                         sha256: before.map(|b| sha(b)),
                         mode: state.mode(path),
-                        content: before.cloned(),
-                        omitted: false,
+                        content: if omit { None } else { before.cloned() },
+                        omitted: omit && before.is_some(),
                     }
                 })
                 .collect();

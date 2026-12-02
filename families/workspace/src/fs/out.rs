@@ -89,6 +89,13 @@ pub(crate) struct PatchOut {
     /// True when `revert_on_verify_failure` rolled back the patch after verification failed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) reverted: bool,
+    /// Files whose edits were rolled back when `reverted` is true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "sw_verb::schema::array")]
+    pub(crate) reverted_files: Option<Vec<String>>,
+    /// Why `revert_on_verify_failure` could not roll back the patch after verification failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) revert_failed_reason: Option<String>,
     /// With `best_effort`, why each file whose edits were refused was left as it was.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[schemars(schema_with = "sw_verb::schema::array")]
@@ -208,6 +215,10 @@ pub(crate) struct CapsuleOut {
     pub(crate) hints: Vec<String>,
     #[schemars(schema_with = "sw_verb::schema::array")]
     pub(crate) top_entries: Vec<String>,
+    /// Discovered depth-2/3 sub-package manifests in monorepos.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(schema_with = "sw_verb::schema::array")]
+    pub(crate) sub_manifests: Vec<String>,
 }
 
 /// `workspace.run.v1`'s output.

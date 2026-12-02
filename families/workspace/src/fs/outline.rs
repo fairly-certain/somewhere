@@ -3,9 +3,15 @@
 //! exported types, interfaces, classes, functions, components and exact 1-based line ranges
 //! plus each file's `sha256` in a few kilobytes instead of reading dozens of full files.
 
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
+use std::task::Poll;
+
 use serde_json::json;
 use sw_compute::OperationContext;
-use sw_compute::workspace_fs::{ListRequest, READ_HARD_CAP_BYTES, ReadItem, ReadRequest};
+use sw_compute::workspace_fs::{
+    ListRequest, READ_HARD_CAP_BYTES, ReadItem, ReadReply, ReadRequest,
+};
 use sw_kernel_types::EffectCall;
 use sw_verb::{Described, Plain, Ran, RepeatableRead, Verb};
 
@@ -130,7 +136,12 @@ pub(crate) async fn outline(
             depth: Some(arguments.depth.unwrap_or(DEFAULT_DEPTH).min(8)),
             max_entries: Some(500),
             include_hidden: Some(false),
-            skip: None,
+            skip: Some(
+                super::capsule::SKIP
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+            ),
             timeout: READ_TIMEOUT,
         };
         let listed = running(&reached.machine, reached.fs.list(op, list_req).await?)?;
@@ -156,24 +167,35 @@ pub(crate) async fn outline(
         (sources, trunc)
     };
 
+    let chunk_futures: Vec<BoxFuture<'_, Result<ReadReply, WorkspaceFailure>>> = target_paths
+        .chunks(READ_BATCH_FILES)
+        .map(|chunk| {
+            let items: Vec<ReadItem> = chunk
+                .iter()
+                .map(|path| ReadItem {
+                    path: path.clone(),
+                    ..ReadItem::default()
+                })
+                .collect();
+            let read_req = ReadRequest {
+                machine: reached.name.clone(),
+                root: root.clone(),
+                items,
+                max_total_bytes: Some(READ_HARD_CAP_BYTES),
+                include_line_numbers: false,
+                timeout: READ_TIMEOUT,
+            };
+            let machine = reached.machine.clone();
+            let fs = &reached.fs;
+            Box::pin(async move { running(&machine, fs.read(op, read_req).await?) })
+                as BoxFuture<'_, Result<ReadReply, WorkspaceFailure>>
+        })
+        .collect();
+    let replies = join_all(chunk_futures).await;
+
     let mut files = Vec::with_capacity(target_paths.len());
-    for chunk in target_paths.chunks(READ_BATCH_FILES) {
-        let items: Vec<ReadItem> = chunk
-            .iter()
-            .map(|path| ReadItem {
-                path: path.clone(),
-                ..ReadItem::default()
-            })
-            .collect();
-        let read_req = ReadRequest {
-            machine: reached.name.clone(),
-            root: root.clone(),
-            items,
-            max_total_bytes: Some(READ_HARD_CAP_BYTES),
-            include_line_numbers: false,
-            timeout: READ_TIMEOUT,
-        };
-        let reply = running(&reached.machine, reached.fs.read(op, read_req).await?)?;
+    for reply in replies {
+        let reply = reply?;
         for item in reply.items {
             if let Some(error) = item.error {
                 files.push(FileOutline {
@@ -228,6 +250,31 @@ pub(crate) async fn outline(
     ))
 }
 
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+async fn join_all<T>(mut futures: Vec<BoxFuture<'_, T>>) -> Vec<T> {
+    let mut outputs: Vec<Option<T>> = (0..futures.len()).map(|_| None).collect();
+    poll_fn(|cx| {
+        let mut pending = false;
+        for (slot, fut) in outputs.iter_mut().zip(futures.iter_mut()) {
+            if slot.is_some() {
+                continue;
+            }
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(val) => *slot = Some(val),
+                Poll::Pending => pending = true,
+            }
+        }
+        if pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+    outputs.into_iter().flatten().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,5 +322,170 @@ export class DeskSession {
         );
         assert_eq!(symbols[2].line, 6);
         assert_eq!(symbols[2].end_line, 9);
+    }
+
+    #[tokio::test]
+    async fn outline_reads_chunks_concurrently_preserving_order_and_reuses_capsule_skip() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex, PoisonError};
+        use sw_compute::workspace_fs::{
+            FsFuture, FsMeta, ListReply, PatchReply, PatchRequest, ReadResult, SearchReply,
+            SearchRequest, StatReply, StatRequest, WarmExecReply, WarmExecRequest,
+        };
+        use sw_compute::{InstanceId, ProviderKind, WorkspaceFs, WorkspaceFsReply};
+        use sw_kernel_types::{CapabilityName, DaemonId, DaemonIdentity, OperationId};
+
+        struct ConcurrentMockFs {
+            seen_skip: Mutex<Option<Vec<String>>>,
+            in_flight: AtomicUsize,
+            max_in_flight: AtomicUsize,
+            barrier: Arc<tokio::sync::Barrier>,
+        }
+
+        impl WorkspaceFs for ConcurrentMockFs {
+            fn list<'a>(
+                &'a self,
+                _: &'a OperationContext,
+                request: ListRequest,
+            ) -> FsFuture<'a, ListReply> {
+                *self
+                    .seen_skip
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = request.skip;
+                let entries: Vec<FsMeta> = (0..15)
+                    .map(|i| FsMeta {
+                        path: format!("src/f{i:02}.ts"),
+                        exists: true,
+                        kind: Some("file".into()),
+                        ..FsMeta::default()
+                    })
+                    .collect();
+                Box::pin(async move {
+                    Ok(WorkspaceFsReply::Ok(ListReply {
+                        entries,
+                        ..ListReply::default()
+                    }))
+                })
+            }
+
+            fn read<'a>(
+                &'a self,
+                _: &'a OperationContext,
+                request: ReadRequest,
+            ) -> FsFuture<'a, ReadReply> {
+                Box::pin(async move {
+                    let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                    // Both chunks (12 files + 3 files) must arrive concurrently.
+                    self.barrier.wait().await;
+                    let items = request
+                        .items
+                        .into_iter()
+                        .map(|item| {
+                            let stem = item
+                                .path
+                                .trim_start_matches("src/")
+                                .trim_end_matches(".ts")
+                                .to_owned();
+                            ReadResult {
+                                path: item.path,
+                                exists: true,
+                                total_lines: Some(1),
+                                content: format!("export function fn_{stem}() {{ return 1; }}\n"),
+                                ..ReadResult::default()
+                            }
+                        })
+                        .collect();
+                    self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    Ok(WorkspaceFsReply::Ok(ReadReply {
+                        items,
+                        total_bytes: 0,
+                    }))
+                })
+            }
+
+            fn stat<'a>(
+                &'a self,
+                _: &'a OperationContext,
+                _: StatRequest,
+            ) -> FsFuture<'a, StatReply> {
+                Box::pin(async { Ok(WorkspaceFsReply::Ok(StatReply::default())) })
+            }
+
+            fn search<'a>(
+                &'a self,
+                _: &'a OperationContext,
+                _: SearchRequest,
+            ) -> FsFuture<'a, SearchReply> {
+                Box::pin(async { Ok(WorkspaceFsReply::Ok(SearchReply::default())) })
+            }
+
+            fn patch<'a>(
+                &'a self,
+                _: &'a OperationContext,
+                _: PatchRequest,
+            ) -> FsFuture<'a, PatchReply> {
+                Box::pin(async { Ok(WorkspaceFsReply::Ok(PatchReply::default())) })
+            }
+
+            fn warm_exec<'a>(
+                &'a self,
+                _: &'a OperationContext,
+                _: WarmExecRequest,
+            ) -> FsFuture<'a, WarmExecReply> {
+                Box::pin(async { Ok(WorkspaceFsReply::Ok(WarmExecReply::default())) })
+            }
+        }
+
+        let fs = Arc::new(ConcurrentMockFs {
+            seen_skip: Mutex::new(None),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            barrier: Arc::new(tokio::sync::Barrier::new(2)),
+        });
+        let id = InstanceId::new("local").unwrap();
+        let instances = Instances {
+            all: vec![crate::Reach {
+                id: id.clone(),
+                kind: ProviderKind::new("fake").unwrap(),
+                checkouts: None,
+                fs: Some(fs.clone()),
+            }],
+            host: Some(id),
+        };
+        let now: jiff::Timestamp = "2026-11-08T12:00:00Z".parse().unwrap();
+        let op = OperationContext::unleased(
+            OperationId::from_parts(now, 1),
+            DaemonIdentity::alone(DaemonId::from_parts(now, 1)),
+            CapabilityName::new(Outline::NAME).unwrap(),
+            None,
+        );
+        let args: OutlineArguments =
+            serde_json::from_value(json!({"machine": "fake/box", "root": "app"})).unwrap();
+        let ran = outline(&instances, &op, args).await.unwrap();
+
+        assert_eq!(
+            fs.max_in_flight.load(Ordering::SeqCst),
+            2,
+            "outline must read chunks concurrently"
+        );
+        let skip = fs
+            .seen_skip
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .expect("list_req.skip must be populated");
+        for dir in super::super::capsule::SKIP {
+            assert!(
+                skip.iter().any(|s| s == dir),
+                "missing capsule::SKIP dir {dir} in {skip:?}"
+            );
+        }
+        let paths: Vec<&str> = ran.output.files.iter().map(|f| f.path.as_str()).collect();
+        let expected: Vec<String> = (0..15).map(|i| format!("src/f{i:02}.ts")).collect();
+        assert_eq!(
+            paths, expected,
+            "file order must be preserved across chunks"
+        );
     }
 }

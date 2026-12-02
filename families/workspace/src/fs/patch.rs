@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::SignedDuration;
 use serde_json::json;
 use sw_compute::OperationContext;
-use sw_compute::workspace_fs::{EditOp, PatchEdit, PatchRequest, SNAPSHOT_LIMIT};
+use sw_compute::workspace_fs::{BeforeSnapshot, EditOp, PatchEdit, PatchRequest, SNAPSHOT_LIMIT};
 use sw_kernel_types::workspace::WorkspaceStep;
 use sw_kernel_types::{EffectCall, InteractionReply};
 use sw_verb::{Answer, Asks, Described, Interactive, NonReplayable, Ran, Verb};
@@ -183,6 +183,7 @@ impl Interactive for Patch {
 
         let mut verify_out = None;
         let mut reverted = false;
+        let mut revert_failed_reason: Option<String> = None;
         if reply.applied && !verify_steps.is_empty() {
             let expanded_steps: Vec<_> = verify_steps
                 .into_iter()
@@ -228,49 +229,31 @@ impl Interactive for Patch {
                 duration_ms: executed.duration_ms,
             });
             if !verify_ok && arguments.revert_on_verify_failure {
-                let mut restore_edits = Vec::with_capacity(reply.before_snapshots.len());
-                let mut can_restore = !reply.before_snapshots.is_empty();
-                for snap in &reply.before_snapshots {
-                    if snap.omitted {
-                        can_restore = false;
-                        break;
-                    }
-                    if snap.existed {
-                        if let Some(bytes) = &snap.content {
-                            restore_edits.push(PatchEdit {
-                                path: snap.path.clone(),
-                                expected_sha256: None,
-                                op: EditOp::WriteFile {
-                                    content: bytes.clone(),
-                                    create_parents: true,
-                                    overwrite: true,
-                                },
-                            });
+                match build_restore_edits(&reply.before_snapshots) {
+                    Ok(restore_edits) => {
+                        let restore_req = PatchRequest {
+                            machine: reached.name.clone(),
+                            root: root.clone(),
+                            edits: restore_edits,
+                            return_before_bytes_limit: Some(0),
+                            fsync: arguments.fsync,
+                            timeout: PATCH_TIMEOUT,
+                        };
+                        let restore_reply =
+                            running(&reached.machine, reached.fs.patch(&op, restore_req).await?)?;
+                        if restore_reply.applied {
+                            reverted = true;
                         } else {
-                            can_restore = false;
-                            break;
+                            revert_failed_reason = Some(match &restore_reply.error {
+                                Some(problem) => {
+                                    format!("rollback patch failed: {}", problem_text(problem))
+                                }
+                                None => "rollback patch was not applied".into(),
+                            });
                         }
-                    } else {
-                        restore_edits.push(PatchEdit {
-                            path: snap.path.clone(),
-                            expected_sha256: None,
-                            op: EditOp::DeleteFile,
-                        });
                     }
-                }
-                if can_restore {
-                    let restore_req = PatchRequest {
-                        machine: reached.name.clone(),
-                        root: root.clone(),
-                        edits: restore_edits,
-                        return_before_bytes_limit: Some(0),
-                        fsync: arguments.fsync,
-                        timeout: PATCH_TIMEOUT,
-                    };
-                    let restore_reply =
-                        running(&reached.machine, reached.fs.patch(&op, restore_req).await?)?;
-                    if restore_reply.applied {
-                        reverted = true;
+                    Err(reason) => {
+                        revert_failed_reason = Some(reason);
                     }
                 }
             }
@@ -305,6 +288,8 @@ impl Interactive for Patch {
                 error: reply.error,
                 verify: verify_out,
                 reverted: true,
+                reverted_files: Some(reply.touched),
+                revert_failed_reason: None,
                 failed_edits,
             };
             let native =
@@ -321,6 +306,12 @@ impl Interactive for Patch {
             Some(v) => format!(" Verification failed (exit {}).", v.exit_code),
             None => String::new(),
         };
+        let revert_note = match &revert_failed_reason {
+            Some(reason) => {
+                format!(" Automatic rollback failed ({reason}); patched files remain on disk.")
+            }
+            None => String::new(),
+        };
         let failed_note = if failed_edits.is_empty() {
             String::new()
         } else {
@@ -331,7 +322,7 @@ impl Interactive for Patch {
         };
         let summary = if reply.applied {
             format!(
-                "Patched {} files in {label} on {}; the workspace is at Generation {generation}.{verify_note}{failed_note}",
+                "Patched {} files in {label} on {}; the workspace is at Generation {generation}.{verify_note}{revert_note}{failed_note}",
                 reply.touched.len(),
                 reached.machine
             )
@@ -355,6 +346,8 @@ impl Interactive for Patch {
             error: reply.error,
             verify: verify_out,
             reverted: false,
+            reverted_files: None,
+            revert_failed_reason,
             failed_edits,
         };
         let native = json!({"workspace": workspace, "touched": reply.touched.len(), "applied": output.applied});
@@ -369,6 +362,47 @@ impl Interactive for Patch {
             },
         ))
     }
+}
+
+/// Builds the inverse patch edits required to roll back `before_snapshots`, or returns the
+/// reason automatic rollback cannot safely run.
+fn build_restore_edits(before_snapshots: &[BeforeSnapshot]) -> Result<Vec<PatchEdit>, String> {
+    if before_snapshots.is_empty() {
+        return Err("pre-patch snapshots were unavailable".into());
+    }
+    let mut restore_edits = Vec::with_capacity(before_snapshots.len());
+    for snap in before_snapshots {
+        if snap.omitted {
+            return Err(format!(
+                "pre-patch snapshot for {} was omitted (exceeded snapshot size limit)",
+                snap.path
+            ));
+        }
+        if snap.existed {
+            let Some(bytes) = &snap.content else {
+                return Err(format!(
+                    "pre-patch snapshot content for {} was unavailable",
+                    snap.path
+                ));
+            };
+            restore_edits.push(PatchEdit {
+                path: snap.path.clone(),
+                expected_sha256: None,
+                op: EditOp::WriteFile {
+                    content: bytes.clone(),
+                    create_parents: true,
+                    overwrite: true,
+                },
+            });
+        } else {
+            restore_edits.push(PatchEdit {
+                path: snap.path.clone(),
+                expected_sha256: None,
+                op: EditOp::DeleteFile,
+            });
+        }
+    }
+    Ok(restore_edits)
 }
 
 #[cfg(test)]
@@ -420,5 +454,36 @@ mod tests {
             }),
             "a reply that does not describe a touched file is not over any limit"
         );
+    }
+
+    #[test]
+    fn build_restore_edits_reports_why_rollback_cannot_run() {
+        assert!(
+            build_restore_edits(&[])
+                .unwrap_err()
+                .contains("unavailable")
+        );
+        let omitted = reply(true, true).before_snapshots;
+        assert!(
+            build_restore_edits(&omitted)
+                .unwrap_err()
+                .contains("omitted")
+        );
+        let missing_content = vec![BeforeSnapshot {
+            path: "a.txt".into(),
+            existed: true,
+            sha256: None,
+            mode: None,
+            content: None,
+            omitted: false,
+        }];
+        assert!(
+            build_restore_edits(&missing_content)
+                .unwrap_err()
+                .contains("unavailable")
+        );
+        let ok = build_restore_edits(&reply(false, true).before_snapshots).unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].path, "a.txt");
     }
 }

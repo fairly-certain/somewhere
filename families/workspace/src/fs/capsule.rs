@@ -21,13 +21,15 @@ use super::{READ_TIMEOUT, running};
 use crate::Instances;
 use crate::failure::WorkspaceFailure;
 
+mod monorepo;
+
 /// How deep the listing walks by default, and at most.
 const DEPTH: u64 = 2;
 const DEPTH_CAP: u64 = 3;
 /// The most entries the listing answers.
 const MAX_ENTRIES: u64 = 400;
 /// Names the listing never enters: dependencies, build output and caches.
-const SKIP: [&str; 12] = [
+pub(super) const SKIP: [&str; 12] = [
     ".git",
     "node_modules",
     "target",
@@ -141,6 +143,7 @@ pub(crate) async fn capsule(
     let present = |name: &str| paths.contains(name);
 
     let hint_file = HINT_FILES.iter().copied().find(|h| present(h));
+    let sub_manifests = monorepo::discover_sub_manifests(&paths);
     let mut items: Vec<ReadItem> = MANIFESTS
         .iter()
         .filter(|(name, _)| present(name))
@@ -149,6 +152,7 @@ pub(crate) async fn capsule(
     if let Some(hints) = hint_file {
         items.push(item(hints, HINT_BYTES as u64));
     }
+    items.extend(monorepo::read_items(&sub_manifests));
     let mut texts: BTreeMap<String, String> = BTreeMap::new();
     if !items.is_empty() {
         let request = ReadRequest {
@@ -199,6 +203,7 @@ pub(crate) async fn capsule(
     if let Some(text) = texts.get("Makefile") {
         found.make(text);
     }
+    monorepo::analyze(&mut found, &sub_manifests, &texts, &present);
     let hints = hint_file
         .and_then(|h| texts.get(h))
         .map(|text| hint_lines(text))
@@ -228,6 +233,7 @@ pub(crate) async fn capsule(
         recommended_commands: found.commands,
         hints,
         top_entries: top,
+        sub_manifests,
     };
     Ok(Ran::new(output, native, summary))
 }
@@ -607,5 +613,62 @@ mod tests {
             hint_lines("# Hints\n\n- use vp fmt\n* run make check\n"),
             vec!["# Hints", "use vp fmt", "run make check"]
         );
+    }
+
+    #[test]
+    fn monorepo_sub_manifests_are_discovered_at_depth_2_and_3() {
+        let paths: BTreeSet<String> = [
+            "README.md",
+            "Makefile",
+            "pnpm-lock.yaml",
+            "web/package.json",
+            "apps/admin/package.json",
+            "packages/ui/package.json",
+            "services/billing/Cargo.toml",
+            "crates/core/Cargo.toml",
+            "clients/cli/go.mod",
+            ".hidden/package.json",
+            "a/b/c/package.json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        let subs = monorepo::discover_sub_manifests(&paths);
+        assert_eq!(
+            subs,
+            vec![
+                "web/package.json",
+                "apps/admin/package.json",
+                "clients/cli/go.mod",
+                "crates/core/Cargo.toml",
+                "packages/ui/package.json",
+                "services/billing/Cargo.toml",
+            ]
+        );
+
+        let mut texts = BTreeMap::new();
+        texts.insert(
+            "apps/admin/package.json".into(),
+            r#"{"name": "admin", "scripts": {"typecheck": "tsc --noEmit", "test": "vitest run"}}"#
+                .into(),
+        );
+        let mut found = Found::default();
+        let present = |p: &str| paths.contains(p);
+        monorepo::analyze(&mut found, &subs, &texts, &present);
+        assert_eq!(found.ecosystems, vec!["node", "go", "rust"]);
+        assert_eq!(
+            found.scripts.get("apps/admin:test").map(String::as_str),
+            Some("vitest run")
+        );
+        assert!(found.commands.iter().any(|c| {
+            c.kind == "typecheck"
+                && c.command == argv(&["pnpm", "--dir", "apps/admin", "run", "typecheck"])
+        }));
+        assert!(found.commands.iter().any(|c| {
+            c.kind == "build"
+                && c.command == argv(&["go", "build", "./..."])
+                && c.note.contains("clients/cli/go.mod")
+        }));
     }
 }

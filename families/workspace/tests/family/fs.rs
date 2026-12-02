@@ -758,6 +758,14 @@ async fn a_patch_verify_expands_touched_and_can_revert_on_failure() {
     let out = rig.succeeded(fail).await;
     assert_eq!(out["applied"], json!(false));
     assert_eq!(out["reverted"], json!(true));
+    assert_eq!(out["touched"], json!([]));
+    assert_eq!(out["after_digests"], json!([]));
+    assert_eq!(
+        out["reverted_files"],
+        json!(["src/a.txt", "src/created.txt"]),
+        "reverted patch must preserve rolled-back file paths"
+    );
+    assert!(out.get("revert_failed_reason").is_none());
     assert_eq!(out["generation"], json!(1));
     assert_eq!(out["verify"]["ok"], json!(false));
     assert_eq!(out["verify"]["exit_code"], json!(1));
@@ -772,6 +780,47 @@ async fn a_patch_verify_expands_touched_and_can_revert_on_failure() {
         "newly created file removed after failed verify"
     );
     assert_ne!(rig.fs.lock().files, before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_verify_rollback_surfaces_revert_failed_reason_and_summary_note() {
+    let rig = rig().await;
+    {
+        let mut state = rig.fs.lock();
+        state
+            .files
+            .insert("src/big.txt".into(), b"header\ntarget\n".to_vec());
+        state.omit_before_snapshots = true;
+    }
+
+    let op = rig
+        .submit(
+            "patch-revert-cannot-restore",
+            PATCH,
+            scoped(json!({
+                "edits": [{"path": "src/big.txt", "op": "replace_exact", "target": "target", "replacement": "changed"}],
+                "verify": [{"command": ["false"]}],
+                "revert_on_verify_failure": true
+            })),
+        )
+        .await;
+    let rec = rig.settled(op).await;
+    assert_eq!(rec.state, OperationState::Settled(Terminal::Succeeded));
+    let res = rec.result.expect("patch result");
+    assert_eq!(res.output["applied"], json!(true));
+    assert!(res.output.get("reverted").is_none());
+    assert!(
+        res.output["revert_failed_reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("src/big.txt") && r.contains("omitted")),
+        "expected explicit revert_failed_reason, got {:?}",
+        res.output
+    );
+    assert!(
+        res.summary.contains("Automatic rollback failed"),
+        "summary must mention rollback failure: {}",
+        res.summary
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -925,6 +974,36 @@ async fn an_anchored_replace_range_applies_when_its_lines_hold_and_is_refused_wh
     let output = rig.succeeded(right).await;
     assert_eq!(output["generation"], json!(1));
     assert_eq!(rig.fs.file("src/a.txt").as_deref(), Some("one\ntwo\n"));
+
+    // Multi-line file: anchor_mismatch includes ±3 surrounding lines for 1-turn recovery.
+    let lines: String = (1..=10).map(|i| format!("line-{i}\n")).collect();
+    rig.fs
+        .lock()
+        .files
+        .insert("src/multi.txt".into(), lines.into_bytes());
+    let shifted = rig
+        .submit(
+            "anchor-context",
+            PATCH,
+            scoped(
+                json!({"edits": [{"path": "src/multi.txt", "op": "replace_range",
+                "start_line": 5, "end_line": 6, "replacement": "new",
+                "expected_first_line": "line-4"}]}),
+            ),
+        )
+        .await;
+    let (reason, message) = rig.refused(shifted).await;
+    assert_eq!(reason, "SW_WORKSPACE_PATCH_REFUSED");
+    for n in 2..=8 {
+        assert!(
+            message.contains(&format!("line-{n}")),
+            "expected surrounding ±3 context line-{n} in mismatch message:\n{message}"
+        );
+    }
+    assert!(
+        !message.contains("line-1\n") && !message.contains("line-9"),
+        "context should stay bounded to ±3 lines:\n{message}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

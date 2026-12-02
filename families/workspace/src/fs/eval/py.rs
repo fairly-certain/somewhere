@@ -7,6 +7,9 @@ ALLOW_WRITE = os.environ.get("SOMEWHERE_EVAL_WRITE") == "1"
 CODE = os.environ.get("SOMEWHERE_EVAL_CODE", "")
 SENTINEL = "\n__SW_EVAL_ENVELOPE__"
 SKIP_DIRS = {"node_modules", ".git", "dist", "build", "target", ".next", ".turbo", "coverage"}
+_USER_STDOUT_CAP = 16 * 1024
+_MAX_RESULT_BYTES = 48 * 1024
+_MAX_ERROR_CHARS = 8192
 
 def _safe(rel):
     if not isinstance(rel, str) or not rel or rel.startswith("/") or rel.startswith("~"):
@@ -202,7 +205,49 @@ class WorkspaceSDK:
         _atomic_write(full, updated)
         return {"path": rel, "replacements": count if replace_all else 1}
 
+class _CappedStdout:
+    def __init__(self, inner, cap):
+        self._inner = inner
+        self._cap = cap
+        self._written = 0
+
+    def write(self, s):
+        if not isinstance(s, str):
+            s = str(s)
+        data = s.encode("utf-8", errors="replace")
+        if self._written < self._cap:
+            rem = self._cap - self._written
+            if len(data) <= rem:
+                self._written += len(data)
+                self._inner.write(s)
+            else:
+                self._written = self._cap
+                self._inner.write(data[:rem].decode("utf-8", errors="ignore"))
+                self._inner.write(f"\n... (stdout capped at {self._cap} bytes inside eval harness)\n")
+        return len(s)
+
+    def flush(self):
+        self._inner.flush()
+
+    def isatty(self):
+        return False
+
+def _bound_result(val):
+    serialized = json.dumps(val, default=str)
+    size = len(serialized.encode("utf-8"))
+    if size <= _MAX_RESULT_BYTES:
+        return val
+    return {
+        "__truncated__": True,
+        "byte_length": size,
+        "inline_budget_bytes": _MAX_RESULT_BYTES,
+        "hint": "Filter or project fields inside your script so the returned JSON stays under 20 KB.",
+        "preview": serialized[:6144],
+    }
+
 ws = WorkspaceSDK()
+_orig_stdout = sys.stdout
+sys.stdout = _CappedStdout(_orig_stdout, _USER_STDOUT_CAP)
 try:
     ns = {"ws": ws, "json": json, "re": re, "pathlib": pathlib, "os": os}
     exec(compile(CODE, "<workspace.eval>", "exec"), ns)
@@ -212,11 +257,14 @@ try:
         full = _safe(rel)
         exists = full.exists()
         after_digests.append({"path": rel, "exists": exists, "sha256": _sha(full.read_bytes()) if exists else None})
-    sys.stdout.write(SENTINEL + json.dumps({"ok": True, "result": result, "touched": _touched, "after_digests": after_digests}, default=str))
+    sys.stdout = _orig_stdout
+    _orig_stdout.write(SENTINEL + json.dumps({"ok": True, "result": _bound_result(result), "touched": _touched, "after_digests": after_digests}, default=str))
 except Exception:
     rolled = len(_touched) > 0
     if rolled:
         _rollback()
-    sys.stdout.write(SENTINEL + json.dumps({"ok": False, "error": traceback.format_exc(), "rolled_back": rolled, "touched": []}))
+    sys.stdout = _orig_stdout
+    err = traceback.format_exc()[:_MAX_ERROR_CHARS]
+    _orig_stdout.write(SENTINEL + json.dumps({"ok": False, "error": err, "rolled_back": rolled, "touched": []}))
     sys.exit(1)
 "#;

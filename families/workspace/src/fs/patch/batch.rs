@@ -130,8 +130,11 @@ impl Anchor {
     }
 }
 
+/// Surrounding lines read on each side of an anchored line for 1-turn recovery on mismatch.
+const ANCHOR_CONTEXT_LINES: u64 = 3;
+
 /// The `anchor_mismatch` problem of each anchored `replace_range` edit whose lines are not
-/// the ones it expects, read in one batch; none when every anchor holds.
+/// the ones it expects, read in one batch with ±3 surrounding lines; none when every anchor holds.
 pub(super) async fn check_anchors(
     reached: &Reached,
     op: &OperationContext,
@@ -150,12 +153,16 @@ pub(super) async fn check_anchors(
     }
     let items = wanted
         .iter()
-        .map(|(anchor, line, _)| ReadItem {
-            path: anchor.path.clone(),
-            start_line: Some(*line),
-            end_line: Some(*line),
-            byte_offset: None,
-            max_bytes: None,
+        .map(|(anchor, line, _)| {
+            let start = line.saturating_sub(ANCHOR_CONTEXT_LINES).max(1);
+            let end = line.saturating_add(ANCHOR_CONTEXT_LINES);
+            ReadItem {
+                path: anchor.path.clone(),
+                start_line: Some(start),
+                end_line: Some(end),
+                byte_offset: None,
+                max_bytes: None,
+            }
         })
         .collect();
     let request = ReadRequest {
@@ -170,11 +177,25 @@ pub(super) async fn check_anchors(
     let mut problems: Vec<PatchProblem> = Vec::new();
     for (i, (anchor, line, expected)) in wanted.iter().enumerate() {
         let item = reply.items.get(i);
-        let actual = match item {
-            Some(item) if item.exists && item.error.is_none() && *line >= 1 => {
-                Some(item.content.trim().to_owned())
+        let window_start = line.saturating_sub(ANCHOR_CONTEXT_LINES).max(1);
+        let numbered: Vec<(u64, &str)> = match item {
+            Some(item) if item.exists && item.error.is_none() => {
+                let base = item.start_line.unwrap_or(window_start);
+                item.content
+                    .lines()
+                    .enumerate()
+                    .map(|(offset, text)| (base + offset as u64, text))
+                    .collect()
             }
-            _ => None,
+            _ => Vec::new(),
+        };
+        let actual = if *line >= 1 {
+            numbered
+                .iter()
+                .find(|(n, _)| *n == *line)
+                .map(|(_, text)| text.trim().to_owned())
+        } else {
+            None
         };
         if actual.as_deref() == Some(expected.trim()) {
             continue;
@@ -194,19 +215,23 @@ pub(super) async fn check_anchors(
             },
             |a| format!("{a:?}"),
         );
+        let context: Vec<ContextLine> = numbered
+            .iter()
+            .map(|(n, text)| ContextLine {
+                line: *n,
+                text: (*text).to_owned(),
+            })
+            .collect();
         problems.push(PatchProblem {
             code: "anchor_mismatch".into(),
             message: format!(
-                "line {line} is {shown}, expected {:?}; read the file again and resend the range",
+                "line {line} is {shown}, expected {:?}; inspect surrounding context and resend the range",
                 expected.trim()
             ),
             edit_index: Some(anchor.index as u64),
             path: Some(anchor.path.clone()),
             lines: vec![*line],
-            context: actual
-                .map(|text| ContextLine { line: *line, text })
-                .into_iter()
-                .collect(),
+            context,
             ..PatchProblem::default()
         });
     }
