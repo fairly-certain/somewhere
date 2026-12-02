@@ -305,7 +305,7 @@ pub fn register(
         decl.describe = Describe {
             summary: summary.into(),
             use_when: Some(match op {
-                Op::Poll => "Daemon-internal recurring schedule; clients should invoke one-shot machine.proxy.status.v1 or ingress.observe.v1 instead.".into(),
+                Op::Poll => "Never directly: daemon-internal recurring schedule; clients should invoke one-shot machine.proxy.status.v1 or ingress.observe.v1 instead.".into(),
                 _ => "Never directly: invoked by sw machine proxy to report or repair the loopback web proxy for this host's machines.".into(),
             }),
             avoid_when: matches!(op, Op::Poll).then(|| {
