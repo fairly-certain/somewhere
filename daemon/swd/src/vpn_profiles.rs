@@ -352,7 +352,9 @@ impl HostVpnProfileStore {
     }
 }
 
-use crate::vpn_discover::{discover_host_vpn_configs, load_ovpn_with_inlined_files, merge_unique};
+use crate::vpn_discover::{
+    discover_host_vpn_configs_async, load_ovpn_with_inlined_files, merge_unique,
+};
 
 impl VpnProfileStore for HostVpnProfileStore {
     fn list(&self) -> EffectFuture<'_, Result<Vec<StoredProfileRow>, String>> {
@@ -366,7 +368,7 @@ impl VpnProfileStore for HostVpnProfileStore {
         Box::pin(async move {
             let cfg = self.load_file()?;
             let existing = self.list_rows(&cfg).await;
-            Ok(discover_host_vpn_configs(&self.home, &existing))
+            discover_host_vpn_configs_async(self.home.clone(), existing).await
         })
     }
 

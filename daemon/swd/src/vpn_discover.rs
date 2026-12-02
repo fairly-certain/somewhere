@@ -219,6 +219,20 @@ fn unique_slug(base: &str, used: &mut BTreeSet<String>) -> String {
     clean
 }
 
+/// Runs [`discover_host_vpn_configs`] on a blocking thread so filesystem scans never stall Tokio.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "bounded local VPN directory scan joined immediately by .await"
+)]
+pub(crate) async fn discover_host_vpn_configs_async(
+    home: PathBuf,
+    existing: Vec<StoredProfileRow>,
+) -> Result<sw_family_vpn::DiscoverProfilesResult, String> {
+    tokio::task::spawn_blocking(move || discover_host_vpn_configs(&home, &existing))
+        .await
+        .map_err(|e| format!("VPN discovery task failed: {e}"))
+}
+
 /// Scans common host locations for existing Viscosity, Tunnelblick, OpenVPN Connect,
 /// OpenVPN, WireGuard, Downloads, and legacy Somewhere VPN configurations.
 pub(crate) fn discover_host_vpn_configs(
@@ -329,25 +343,29 @@ pub(crate) fn discover_host_vpn_configs(
         &mut candidates,
     );
 
-    // 7. Downloads & Desktop (.ovpn, plus WireGuard .conf matching [Interface]+[Peer])
-    push_dir_files(
-        &home.join("Downloads"),
-        "downloads",
-        &["ovpn", "conf"],
-        None,
-        true,
-        &mut scanned,
-        &mut candidates,
-    );
-    push_dir_files(
-        &home.join("Desktop"),
-        "downloads",
-        &["ovpn"],
-        Some(VpnDriver::OpenVpn),
-        false,
-        &mut scanned,
-        &mut candidates,
-    );
+    // 7. Downloads & Desktop (skipped on macOS where TCC blocks background launchd daemons
+    //    on ~/Downloads and ~/Desktop waiting for an interactive GUI permission prompt).
+    #[cfg(not(target_os = "macos"))]
+    {
+        push_dir_files(
+            &home.join("Downloads"),
+            "downloads",
+            &["ovpn", "conf"],
+            None,
+            true,
+            &mut scanned,
+            &mut candidates,
+        );
+        push_dir_files(
+            &home.join("Desktop"),
+            "downloads",
+            &["ovpn"],
+            Some(VpnDriver::OpenVpn),
+            false,
+            &mut scanned,
+            &mut candidates,
+        );
+    }
 
     let existing_ids: HashSet<String> = existing.iter().map(|p| p.id.clone()).collect();
     let existing_remotes: HashSet<String> = existing
@@ -481,7 +499,10 @@ mod tests {
 
         let (found, scanned) = discover_host_vpn_configs(home, &[]);
         assert!(!scanned.is_empty());
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(found.len(), 2);
+        #[cfg(target_os = "macos")]
+        assert_eq!(found.len(), 1);
         assert_eq!(found[0].source, "viscosity");
         assert_eq!(found[0].display_name, "Work Prod VPN");
         assert_eq!(found[0].suggested_id, "work-prod-vpn");
@@ -489,9 +510,12 @@ mod tests {
         assert!(found[0].has_external_files);
         assert!(found[0].needs_auth);
 
-        assert_eq!(found[1].source, "downloads");
-        assert_eq!(found[1].driver, VpnDriver::WireGuard);
-        assert_eq!(found[1].suggested_id, "home-wg");
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(found[1].source, "downloads");
+            assert_eq!(found[1].driver, VpnDriver::WireGuard);
+            assert_eq!(found[1].suggested_id, "home-wg");
+        }
 
         let inlined = load_ovpn_with_inlined_files(&visc.join("config.conf")).expect("inline");
         assert!(inlined.contains(
