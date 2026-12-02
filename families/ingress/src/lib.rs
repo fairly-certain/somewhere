@@ -17,15 +17,16 @@ pub mod share_verbs;
 pub mod types;
 mod verbs;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use jiff::SignedDuration;
 use serde_json::{Value, json};
 use sw_compose::{FamilyRegistrar as Composer, StartRead};
 use sw_kernel_types::{
-    CapabilityName, Compensation, Composite, DeriveLease, FoldSpec, InvalidCapability, LeaseDecl,
-    LeaseOn, Mode, Rate, Recurrence, RegistryError, ResourceAt, ResourceKind, SourceBudget,
-    ViewDecl, ViewUpdate, WaitPolicy,
+    ArgumentsFacts, CapabilityName, Compensation, Composite, DeriveLease, FoldSpec,
+    InvalidCapability, LeaseDecl, LeaseOn, Mode, Rate, Recurrence, RegistryError, ResourceAt,
+    ResourceKind, SourceBudget, ViewDecl, ViewUpdate, WaitPolicy,
 };
 use sw_verb::{Invalid, Options, Verb, complete, declare};
 
@@ -158,6 +159,29 @@ fn share_resource(
 
 fn derived_share() -> DeriveLease {
     DeriveLease(Arc::new(share_resource))
+}
+
+fn share_policy_facts() -> ArgumentsFacts {
+    ArgumentsFacts(Arc::new(|arguments: &Value| {
+        let scope = arguments
+            .get("scope")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| "tailnet".to_owned());
+        let block_dev_paths = arguments
+            .get("block_dev_paths")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        BTreeMap::from([
+            ("ingress_scope".to_owned(), Value::String(scope)),
+            (
+                "ingress_block_dev_paths".to_owned(),
+                Value::Bool(block_dev_paths),
+            ),
+        ])
+    }))
 }
 
 fn share_write(o: &mut Options) {
@@ -341,7 +365,10 @@ fn register_inner(
                 },
                 ADAPTER,
             )
-            .options(share_write),
+            .options(|o| {
+                share_write(o);
+                o.policy_facts = Some(share_policy_facts());
+            }),
         )?);
         composer.capability(complete(
             declare(
@@ -422,6 +449,7 @@ fn register_inner(
                 |o| {
                     o.timeout = SignedDuration::from_mins(5);
                     o.resource = Some("/machine".into());
+                    o.policy_facts = Some(share_policy_facts());
                     o.publishes = vec![SHARES_VIEW.into(), VIEW.into(), "operation".into()];
                     o.composite = Some(Composite {
                         plan: Arc::new(fork_share::plan),
@@ -834,5 +862,27 @@ mod tests {
         assert!(find(SHARES_SWEEP).describe.cli.is_none());
         assert!(find(GRANTS_SWEEP).schedule.is_some());
         assert!(find(GRANTS_SWEEP).describe.cli.is_none());
+
+        for cap in [SHARE, FORK_SHARE] {
+            let extract = find(cap)
+                .policy_facts
+                .as_ref()
+                .unwrap_or_else(|| panic!("{cap} must declare policy_facts"));
+            let defaults = (extract.0)(&json!({"machine": "int-9709"}));
+            assert_eq!(defaults.get("ingress_scope"), Some(&json!("tailnet")));
+            assert_eq!(defaults.get("ingress_block_dev_paths"), Some(&json!(true)));
+
+            let public_unfiltered = (extract.0)(
+                &json!({"machine": "int-9709", "scope": "public", "block_dev_paths": false}),
+            );
+            assert_eq!(
+                public_unfiltered.get("ingress_scope"),
+                Some(&json!("public"))
+            );
+            assert_eq!(
+                public_unfiltered.get("ingress_block_dev_paths"),
+                Some(&json!(false))
+            );
+        }
     }
 }
