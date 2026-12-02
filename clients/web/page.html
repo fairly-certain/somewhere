@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
   <title>Somewhere</title>
   <style>
     :root {
@@ -12,9 +13,33 @@
       --muted: #5e636e;
       --line: #d4d1c9;
       --accent: #2e6f56;
-      --warn: #b46914;
-      --danger: #a52828;
+      --accent-bg: #e3f4e6;
+      --warn: #8a5a00;
+      --warn-bg: #fdf0d5;
+      --danger: #8a1f1f;
+      --danger-bg: #fbe4e4;
+      --link: #1f4f9c;
+      --skeleton: #ececea;
+      --skeleton-hi: #dfded8;
       --mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #15161a;
+        --surface: #1d1f25;
+        --ink: #ececea;
+        --muted: #9c9c95;
+        --line: #2b2d33;
+        --accent: #8fd6a0;
+        --accent-bg: #173423;
+        --warn: #f1c56b;
+        --warn-bg: #3a2c0d;
+        --danger: #f2a0a0;
+        --danger-bg: #3f1b1b;
+        --link: #8fb3f0;
+        --skeleton: #262830;
+        --skeleton-hi: #323540;
+      }
     }
     * { box-sizing: border-box; }
     body {
@@ -30,6 +55,8 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
       border-top: 3px solid var(--ink);
       border-bottom: 1px solid var(--ink);
       padding: 12px 0;
@@ -85,10 +112,10 @@
       font-size: 11px;
       text-transform: uppercase;
     }
-    .badge.ok { border-color: var(--accent); color: var(--accent); }
-    .badge.warn { border-color: var(--warn); color: var(--warn); }
-    .badge.halt { border-color: var(--danger); color: var(--danger); }
-    .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+    .badge.ok { border-color: var(--accent); background: var(--accent-bg); color: var(--accent); }
+    .badge.warn { border-color: var(--warn); background: var(--warn-bg); color: var(--warn); }
+    .badge.halt { border-color: var(--danger); background: var(--danger-bg); color: var(--danger); }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; align-items: center; }
     input, button {
       font-family: var(--mono);
       font-size: 12px;
@@ -97,13 +124,75 @@
       background: var(--surface);
       color: var(--ink);
     }
+    input:focus-visible, button:focus-visible {
+      outline: 2px solid var(--link);
+      outline-offset: 2px;
+    }
+    input:disabled, button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
     button { cursor: pointer; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
     button.primary { background: var(--ink); color: var(--surface); }
     button.ok { border-color: var(--accent); color: var(--accent); }
     button.warn { border-color: var(--warn); color: var(--warn); }
     button.danger { border-color: var(--danger); color: var(--danger); }
+    button.armed {
+      background: var(--warn-bg);
+      color: var(--warn);
+      border-color: var(--warn);
+    }
+    button.danger.armed {
+      background: var(--danger-bg);
+      color: var(--danger);
+      border-color: var(--danger);
+    }
+    .decision-row {
+      border-bottom: 1px solid var(--line);
+      padding: 8px 4px;
+      transition: opacity 0.15s ease, background-color 0.25s ease;
+    }
+    .decision-row-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .sending {
+      opacity: 0.7;
+    }
+    @keyframes sw-flash-ok {
+      0% { background-color: var(--accent-bg); }
+      100% { background-color: transparent; }
+    }
+    @keyframes sw-flash-err {
+      0% { background-color: var(--danger-bg); }
+      100% { background-color: transparent; }
+    }
+    .flash-ok { animation: sw-flash-ok 700ms ease-out; }
+    .flash-err { animation: sw-flash-err 700ms ease-out; }
+    .skeleton-list {
+      display: grid;
+      gap: 8px;
+      padding: 6px 0;
+    }
+    .skeleton-row {
+      height: 18px;
+      border-radius: 2px;
+      background: linear-gradient(90deg, var(--skeleton) 25%, var(--skeleton-hi) 50%, var(--skeleton) 75%);
+      background-size: 200% 100%;
+      animation: sw-shimmer 1.2s ease-in-out infinite;
+    }
+    .skeleton-row.short { width: 65%; }
+    @keyframes sw-shimmer {
+      0% { background-position: 200% 0; }
+      100% { background-position: -200% 0; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .flash-ok, .flash-err, .skeleton-row { animation: none; }
+    }
     .empty { color: var(--muted); font-style: italic; padding: 8px 0; }
-    #status-bar { margin-top: 16px; color: var(--muted); font-size: 12px; }
+    #status-bar { margin-top: 16px; color: var(--muted); font-size: 12px; padding: 4px 6px; }
   </style>
 </head>
 <body>
@@ -120,49 +209,106 @@
     <div class="meta" id="daemon-meta">connecting…</div>
   </header>
 
-  <section style="margin-bottom: 16px;">
+  <datalist id="peer-versions"></datalist>
+
+  <section id="converge-section" style="margin-bottom: 16px;">
     <h2>
       <span>Fleet Convergence Dispatch</span>
       <span class="meta">Waves: Canary → Gateways → Hosts/Bundles → Sandboxes → Clients</span>
     </h2>
-    <div class="controls">
-      <input id="converge-version" placeholder="target_version (e.g. v0.44.0)" />
-      <button class="primary" id="btn-converge">Converge Fleet</button>
-      <button id="btn-refresh">Refresh Snapshot</button>
+    <div class="controls" id="converge-controls">
+      <input id="converge-version" list="peer-versions" placeholder="target_version (e.g. v0.44.0)" autocomplete="off" />
+      <button type="button" class="primary" id="btn-converge">Converge Fleet</button>
+      <button type="button" id="btn-refresh">Refresh Snapshot</button>
     </div>
-    <div id="converge-status" class="meta"></div>
+    <div id="converge-status" class="meta" role="status" aria-live="polite"></div>
   </section>
 
   <div class="grid">
-    <section>
+    <section id="tree-section">
       <h2><span>Fleet Convergence Tree</span><span id="peer-count">0</span></h2>
-      <div id="fleet-tree"></div>
-    </section>
-
-    <section>
-      <h2><span>Cross-Device Decisions</span><span id="decision-count">0</span></h2>
-      <div id="decisions-list"></div>
-    </section>
-
-    <section>
-      <h2><span>Quarantines &amp; Snoozes</span><span id="quarantine-count">0</span></h2>
-      <div class="controls">
-        <input id="quarantine-version" placeholder="version" />
-        <input id="quarantine-reason" placeholder="reason" />
-        <button class="danger" id="btn-quarantine">Quarantine</button>
+      <div id="fleet-tree">
+        <div class="skeleton-list" aria-busy="true" aria-label="Loading fleet tree">
+          <div class="skeleton-row"></div>
+          <div class="skeleton-row short"></div>
+          <div class="skeleton-row"></div>
+        </div>
       </div>
-      <div id="quarantine-list"></div>
+    </section>
+
+    <section id="decisions-section">
+      <h2><span>Cross-Device Decisions</span><span id="decision-count">0</span></h2>
+      <div id="decisions-list">
+        <div class="skeleton-list" aria-busy="true" aria-label="Loading decisions">
+          <div class="skeleton-row"></div>
+          <div class="skeleton-row short"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="quarantine-section">
+      <h2><span>Quarantines &amp; Snoozes</span><span id="quarantine-count">0</span></h2>
+      <div class="controls" id="quarantine-controls">
+        <input id="quarantine-version" list="peer-versions" placeholder="version" autocomplete="off" />
+        <input id="quarantine-reason" placeholder="reason" />
+        <button type="button" class="danger" id="btn-quarantine">Quarantine</button>
+      </div>
+      <div id="quarantine-list">
+        <div class="skeleton-list" aria-busy="true" aria-label="Loading quarantines">
+          <div class="skeleton-row"></div>
+          <div class="skeleton-row short"></div>
+        </div>
+      </div>
     </section>
   </div>
 
-  <div id="status-bar">idle</div>
+  <div id="status-bar" role="status" aria-live="polite">loading snapshot…</div>
 
   <script>
     (function () {
+      "use strict";
+      const ARM_SECONDS = 5;
+      const POLL_MS = 10000;
+      const HIDDEN_GRACE_MS = 45000;
+      const SSE_MAX_BACKOFF_MS = 30000;
+
       const hashToken = new URLSearchParams(window.location.hash.slice(1)).get("token");
       if (hashToken) sessionStorage.setItem("sw_ui_token", hashToken);
       const token = () => sessionStorage.getItem("sw_ui_token") || "";
-      const setStatus = (msg) => { document.getElementById("status-bar").textContent = msg; };
+
+      const armedTimers = new Map();
+      let deferredRefresh = false;
+      let refreshInFlight = false;
+      let initialLoaded = false;
+      let pollTimer = null;
+      let hideTimer = null;
+      let sseAbort = null;
+      let sseRetryTimer = null;
+      let sseDebounceTimer = null;
+      let sseAttempts = 0;
+      let liveMode = "connecting";
+      let lastDaemonInfo = {};
+
+      function flash(node, cls) {
+        if (!node) return;
+        node.classList.remove("flash-ok", "flash-err");
+        void node.offsetWidth;
+        node.classList.add(cls || "flash-ok");
+      }
+
+      function setStatus(msg, kind) {
+        const bar = document.getElementById("status-bar");
+        bar.textContent = msg;
+        if (kind === "ok") flash(bar, "flash-ok");
+        else if (kind === "err") flash(bar, "flash-err");
+      }
+
+      function updateDaemonMeta() {
+        const d = lastDaemonInfo || {};
+        const base = (d.id || "daemon") + " · epoch " + (d.epoch || "-");
+        const mode = liveMode === "sse" ? "live (SSE)" : (liveMode === "poll" ? "polling" : liveMode);
+        document.getElementById("daemon-meta").textContent = initialLoaded ? (base + " · " + mode) : mode;
+      }
 
       async function api(path, opts) {
         const headers = Object.assign({ "Content-Type": "application/json" }, (opts && opts.headers) || {});
@@ -180,6 +326,103 @@
         if (cls) node.className = cls;
         if (text !== undefined) node.textContent = text;
         return node;
+      }
+
+      function setGroupDisabled(container, disabled) {
+        if (!container) return;
+        container.querySelectorAll("button, input").forEach((ctrl) => { ctrl.disabled = disabled; });
+      }
+
+      function hasArmedButtons() {
+        return armedTimers.size > 0 || !!document.querySelector("button.armed");
+      }
+
+      function flushDeferredRefresh() {
+        if (deferredRefresh && !hasArmedButtons()) {
+          deferredRefresh = false;
+          refresh({ background: true });
+        }
+      }
+
+      function disarmButton(btn, skipFlush) {
+        const state = armedTimers.get(btn);
+        if (state) {
+          clearInterval(state.tick);
+          clearTimeout(state.expire);
+          armedTimers.delete(btn);
+          btn.textContent = state.originalLabel;
+        }
+        btn.classList.remove("armed");
+        btn.removeAttribute("aria-pressed");
+        if (!skipFlush) flushDeferredRefresh();
+      }
+
+      function disarmGroup(container, skipFlush) {
+        if (!container) return;
+        container.querySelectorAll("button.armed").forEach((btn) => disarmButton(btn, skipFlush));
+      }
+
+      function disarmAll() {
+        Array.from(armedTimers.keys()).forEach((btn) => disarmButton(btn, false));
+      }
+
+      function armOrRun(btn, confirmLabel, onConfirm, validate) {
+        if (btn.disabled) return;
+        if (btn.classList.contains("armed")) {
+          disarmButton(btn, true);
+          onConfirm();
+          return;
+        }
+        if (validate && !validate()) return;
+        disarmGroup(btn.closest(".controls"), true);
+        const originalLabel = btn.textContent;
+        let remaining = ARM_SECONDS;
+        btn.classList.add("armed");
+        btn.setAttribute("aria-pressed", "true");
+        btn.textContent = "Confirm " + confirmLabel + " (" + remaining + "s)";
+        const tick = setInterval(() => {
+          remaining -= 1;
+          if (remaining > 0) {
+            btn.textContent = "Confirm " + confirmLabel + " (" + remaining + "s)";
+          }
+        }, 1000);
+        const expire = setTimeout(() => { disarmButton(btn); }, ARM_SECONDS * 1000);
+        armedTimers.set(btn, { tick, expire, originalLabel });
+      }
+
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && hasArmedButtons()) {
+          disarmAll();
+          setStatus("confirmation cancelled");
+        }
+      });
+
+      function populateVersionDatalist(snap) {
+        const dl = document.getElementById("peer-versions");
+        if (!dl) return;
+        const versions = new Set();
+        const add = (v) => {
+          if (typeof v !== "string") return;
+          const clean = v.trim();
+          if (clean && clean !== "-") versions.add(clean);
+        };
+        if (snap.daemon) add(snap.daemon.build);
+        (snap.peers || []).forEach((p) => {
+          if (p.release) add(p.release.version);
+          add(p.build);
+        });
+        (snap.updates || []).forEach((r) => {
+          add(r.version);
+          if (r.kind === "quarantine" && typeof r.key === "string") {
+            add(r.key.replace(/^quarantine:/, ""));
+          }
+        });
+        dl.textContent = "";
+        Array.from(versions).sort().forEach((v) => {
+          const opt = document.createElement("option");
+          opt.value = v;
+          dl.appendChild(opt);
+        });
       }
 
       function renderTree(peers) {
@@ -216,29 +459,58 @@
         }
         decisions.forEach((d) => {
           const op = d.operation || d.id || "";
-          const wrap = el("div", "");
-          wrap.style.borderBottom = "1px solid var(--line)";
-          wrap.style.padding = "8px 0";
-          wrap.appendChild(el("div", "", op + " · " + (d.capability || "ask")));
+          const wrap = el("div", "decision-row");
+          const rowHead = el("div", "decision-row-head");
+          rowHead.appendChild(el("div", "", op + " · " + (d.capability || "ask")));
+          const rowState = el("span", "row-status");
+          rowHead.appendChild(rowState);
+          wrap.appendChild(rowHead);
           if (d.summary || d.prompt) wrap.appendChild(el("div", "meta", d.summary || d.prompt));
           const bar = el("div", "controls");
           bar.style.marginTop = "6px";
           [
-            ["Approve", "once", "ok"],
-            ["Always", "always", "ok"],
-            ["Deny", "reject", "danger"],
-            ["Snooze 1h", "snooze", "warn"]
-          ].forEach(([label, action, cls]) => {
+            ["Approve", "once", "ok", false],
+            ["Always", "always", "ok", true],
+            ["Deny", "reject", "danger", true],
+            ["Snooze 1h", "snooze", "warn", false]
+          ].forEach(([label, action, cls, needsArm]) => {
             const btn = el("button", cls, label);
-            btn.onclick = async () => {
+            btn.type = "button";
+            const submitDecision = async () => {
+              disarmGroup(bar, true);
+              setGroupDisabled(bar, true);
+              wrap.classList.add("sending");
+              rowState.className = "badge warn row-status";
+              rowState.textContent = "sending…";
+              setStatus("sending " + label + " for " + op + "…");
               try {
                 await api("/ui/api/decisions/" + encodeURIComponent(op) + "/answer", {
                   method: "POST",
                   body: JSON.stringify(action === "snooze" ? { action: "snooze", duration_seconds: 3600 } : { reply: action })
                 });
-                setStatus(label + " sent for " + op);
-                await refresh();
-              } catch (err) { setStatus("error: " + err.message); }
+                wrap.classList.remove("sending");
+                rowState.className = "badge ok row-status";
+                rowState.textContent = "sent";
+                flash(wrap, "flash-ok");
+                flash(document.getElementById("decisions-section"), "flash-ok");
+                setStatus(label + " sent for " + op, "ok");
+                await refresh({ force: true });
+              } catch (err) {
+                wrap.classList.remove("sending");
+                rowState.className = "row-status";
+                rowState.textContent = "";
+                flash(wrap, "flash-err");
+                setStatus("error: " + err.message, "err");
+              } finally {
+                setGroupDisabled(bar, false);
+              }
+            };
+            btn.onclick = () => {
+              if (needsArm) {
+                armOrRun(btn, label.toLowerCase(), submitDecision);
+              } else {
+                submitDecision();
+              }
             };
             bar.appendChild(btn);
           });
@@ -258,53 +530,287 @@
         }
         const tbl = document.createElement("table");
         const head = tbl.createTHead().insertRow();
-        ["Key", "Status", "Reason"].forEach((h) => head.appendChild(el("th", "", h)));
+        ["Key", "Status", "Reason", "Action"].forEach((h) => head.appendChild(el("th", "", h)));
         const body = tbl.createTBody();
         items.forEach((r) => {
           const row = body.insertRow();
           row.insertCell().textContent = r.key || "-";
+          const stCell = row.insertCell();
           const st = r.kind === "quarantine" ? (r.quarantined ? "quarantined" : "cleared") : ("until " + (r.until || ""));
-          row.insertCell().appendChild(el("span", "badge " + (r.quarantined ? "halt" : "warn"), st));
+          const badge = el("span", "badge " + (r.quarantined ? "halt" : (r.kind === "quarantine" ? "ok" : "warn")), st);
+          stCell.appendChild(badge);
           row.insertCell().textContent = r.reason || "-";
+          const actionCell = row.insertCell();
+          if (r.kind === "quarantine" && r.quarantined) {
+            const ver = (r.version || String(r.key || "").replace(/^quarantine:/, "")).trim();
+            const clearWrap = el("div", "controls");
+            clearWrap.style.marginBottom = "0";
+            const clearBtn = el("button", "ok", "Clear");
+            clearBtn.type = "button";
+            const doClear = async () => {
+              const prevText = badge.textContent;
+              const prevClass = badge.className;
+              setGroupDisabled(clearWrap, true);
+              row.classList.add("sending");
+              badge.className = "badge warn";
+              badge.textContent = "sending…";
+              const reasonInput = document.getElementById("quarantine-reason").value.trim();
+              const clearReason = reasonInput || "Cleared via Web UI";
+              setStatus("clearing quarantine for " + ver + "…");
+              try {
+                await api("/ui/api/quarantine", {
+                  method: "POST",
+                  body: JSON.stringify({ version: ver, reason: clearReason, clear: true })
+                });
+                row.classList.remove("sending");
+                flash(document.getElementById("quarantine-section"), "flash-ok");
+                setStatus("quarantine cleared for " + ver, "ok");
+                await refresh({ force: true });
+              } catch (err) {
+                row.classList.remove("sending");
+                badge.className = prevClass;
+                badge.textContent = prevText;
+                flash(row, "flash-err");
+                setStatus("clear quarantine error: " + err.message, "err");
+              } finally {
+                setGroupDisabled(clearWrap, false);
+              }
+            };
+            clearBtn.onclick = () => armOrRun(clearBtn, "clear", doClear, () => {
+              if (!ver) { setStatus("missing quarantine version", "err"); return false; }
+              return true;
+            });
+            clearWrap.appendChild(clearBtn);
+            actionCell.appendChild(clearWrap);
+          } else {
+            actionCell.textContent = "—";
+          }
         });
         box.appendChild(tbl);
       }
 
-      async function refresh() {
+      async function refresh(opts) {
+        const background = !!(opts && opts.background);
+        const force = !!(opts && opts.force);
+        if (background && hasArmedButtons()) {
+          deferredRefresh = true;
+          return;
+        }
+        if (refreshInFlight) {
+          if (background) deferredRefresh = true;
+          return;
+        }
+        refreshInFlight = true;
+        const refreshBtn = document.getElementById("btn-refresh");
+        if (!background && refreshBtn) refreshBtn.disabled = true;
         try {
           const snap = await api("/ui/api/snapshot");
-          const d = snap.daemon || {};
-          document.getElementById("daemon-meta").textContent = (d.id || "daemon") + " · epoch " + (d.epoch || "-");
+          if (background && !force && hasArmedButtons()) {
+            deferredRefresh = true;
+            return;
+          }
+          initialLoaded = true;
+          lastDaemonInfo = snap.daemon || {};
+          updateDaemonMeta();
+          populateVersionDatalist(snap);
           renderTree(snap.peers || []);
           renderDecisions(snap.decisions || []);
           renderQuarantines(snap.updates || []);
-          setStatus("snapshot synced");
+          if (!background) setStatus("snapshot synced");
         } catch (err) {
-          setStatus("snapshot error: " + err.message);
+          setStatus("snapshot error: " + err.message, "err");
+        } finally {
+          refreshInFlight = false;
+          if (!background && refreshBtn) refreshBtn.disabled = false;
         }
       }
 
-      document.getElementById("btn-refresh").onclick = refresh;
-      document.getElementById("btn-converge").onclick = async () => {
-        const version = document.getElementById("converge-version").value.trim();
-        if (!version) return setStatus("enter target_version first");
+      function schedulePoll() {
+        if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+        if (document.hidden || liveMode === "sse") return;
+        pollTimer = setTimeout(async () => {
+          await refresh({ background: true });
+          schedulePoll();
+        }, POLL_MS);
+      }
+
+      function stopSse() {
+        if (sseRetryTimer) { clearTimeout(sseRetryTimer); sseRetryTimer = null; }
+        if (sseDebounceTimer) { clearTimeout(sseDebounceTimer); sseDebounceTimer = null; }
+        if (sseAbort) { sseAbort.abort(); sseAbort = null; }
+      }
+
+      function scheduleSseReconnect() {
+        if (document.hidden) return;
+        liveMode = "poll";
+        updateDaemonMeta();
+        schedulePoll();
+        const delay = Math.min(2000 * Math.pow(2, sseAttempts), SSE_MAX_BACKOFF_MS);
+        sseAttempts += 1;
+        if (sseRetryTimer) clearTimeout(sseRetryTimer);
+        sseRetryTimer = setTimeout(() => { startSse(); }, delay);
+      }
+
+      async function connectSseStream(path, signal) {
+        const headers = { Accept: "text/event-stream" };
+        if (token()) headers["X-Sw-UI-Token"] = token();
+        const res = await fetch(path, { headers, signal });
+        if (!res.ok || !res.body || !res.body.getReader) {
+          const err = new Error("SSE " + res.status);
+          err.status = res.status;
+          throw err;
+        }
+        sseAttempts = 0;
+        liveMode = "sse";
+        if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+        updateDaemonMeta();
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (true) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          buffer += decoder.decode(chunk.value, { stream: true });
+          const frames = buffer.split(/\r?\n\r?\n/);
+          buffer = frames.pop() || "";
+          if (frames.some((f) => /(^|\n)data:/.test(f))) {
+            if (sseDebounceTimer) clearTimeout(sseDebounceTimer);
+            sseDebounceTimer = setTimeout(() => { refresh({ background: true }); }, 150);
+          }
+        }
+      }
+
+      async function startSse() {
+        if (document.hidden || sseAbort) return;
+        const controller = new AbortController();
+        sseAbort = controller;
+        const endpoints = token() ? ["/ui/api/events", "/v1/events"] : ["/v1/events", "/ui/api/events"];
+        let connected = false;
         try {
-          const res = await api("/ui/api/converge", { method: "POST", body: JSON.stringify({ target_version: version }) });
-          document.getElementById("converge-status").textContent = "Dispatched: " + (res.id || "ok");
-          await refresh();
-        } catch (err) { setStatus("converge error: " + err.message); }
-      };
-      document.getElementById("btn-quarantine").onclick = async () => {
-        const version = document.getElementById("quarantine-version").value.trim();
-        const reason = document.getElementById("quarantine-reason").value.trim();
-        if (!version || !reason) return setStatus("enter version and reason");
-        try {
-          await api("/ui/api/quarantine", { method: "POST", body: JSON.stringify({ version, reason }) });
-          await refresh();
-        } catch (err) { setStatus("quarantine error: " + err.message); }
-      };
+          for (let i = 0; i < endpoints.length; i += 1) {
+            try {
+              connected = true;
+              await connectSseStream(endpoints[i], controller.signal);
+              break;
+            } catch (err) {
+              if (controller.signal.aborted) return;
+              if (err && (err.status === 404 || err.status === 401) && i + 1 < endpoints.length) {
+                continue;
+              }
+              throw err;
+            }
+          }
+        } catch (_) {
+          // Fall through to fallback polling + backoff retry.
+        } finally {
+          if (sseAbort === controller) sseAbort = null;
+        }
+        if (connected && !controller.signal.aborted && !document.hidden) {
+          scheduleSseReconnect();
+        }
+      }
+
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+          if (!hideTimer) {
+            hideTimer = setTimeout(() => {
+              hideTimer = null;
+              if (document.hidden) stopSse();
+            }, HIDDEN_GRACE_MS);
+          }
+          return;
+        }
+        if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
+        refresh({ background: true });
+        if (!sseAbort) startSse();
+        schedulePoll();
+      });
+
+      window.addEventListener("pagehide", () => {
+        if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
+        if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+        stopSse();
+      });
+
+      document.getElementById("btn-refresh").onclick = () => refresh({ force: true });
+
+      const convergeBtn = document.getElementById("btn-converge");
+      const convergeControls = document.getElementById("converge-controls");
+      const convergeStatus = document.getElementById("converge-status");
+      const convergeSection = document.getElementById("converge-section");
+      convergeBtn.onclick = () => armOrRun(
+        convergeBtn,
+        "converge",
+        async () => {
+          const version = document.getElementById("converge-version").value.trim();
+          const prevStatus = convergeStatus.textContent;
+          setGroupDisabled(convergeControls, true);
+          convergeControls.classList.add("sending");
+          convergeStatus.textContent = "sending converge for " + version + "…";
+          setStatus("dispatching convergence to " + version + "…");
+          try {
+            const res = await api("/ui/api/converge", { method: "POST", body: JSON.stringify({ target_version: version }) });
+            convergeStatus.textContent = "Dispatched: " + (res.id || "ok");
+            flash(convergeSection, "flash-ok");
+            flash(convergeStatus, "flash-ok");
+            setStatus("convergence dispatched (" + (res.id || "ok") + ")", "ok");
+            await refresh({ force: true });
+          } catch (err) {
+            convergeStatus.textContent = prevStatus;
+            flash(convergeSection, "flash-err");
+            setStatus("converge error: " + err.message, "err");
+          } finally {
+            convergeControls.classList.remove("sending");
+            setGroupDisabled(convergeControls, false);
+          }
+        },
+        () => {
+          const version = document.getElementById("converge-version").value.trim();
+          if (!version) { setStatus("enter target_version first", "err"); return false; }
+          return true;
+        }
+      );
+
+      const quarantineBtn = document.getElementById("btn-quarantine");
+      const quarantineControls = document.getElementById("quarantine-controls");
+      const quarantineSection = document.getElementById("quarantine-section");
+      quarantineBtn.onclick = () => armOrRun(
+        quarantineBtn,
+        "quarantine",
+        async () => {
+          const versionInput = document.getElementById("quarantine-version");
+          const reasonInput = document.getElementById("quarantine-reason");
+          const version = versionInput.value.trim();
+          const reason = reasonInput.value.trim();
+          setGroupDisabled(quarantineControls, true);
+          quarantineControls.classList.add("sending");
+          setStatus("quarantining " + version + "…");
+          try {
+            await api("/ui/api/quarantine", { method: "POST", body: JSON.stringify({ version, reason }) });
+            versionInput.value = "";
+            reasonInput.value = "";
+            flash(quarantineSection, "flash-ok");
+            setStatus("quarantined " + version, "ok");
+            await refresh({ force: true });
+          } catch (err) {
+            flash(quarantineSection, "flash-err");
+            setStatus("quarantine error: " + err.message, "err");
+          } finally {
+            quarantineControls.classList.remove("sending");
+            setGroupDisabled(quarantineControls, false);
+          }
+        },
+        () => {
+          const version = document.getElementById("quarantine-version").value.trim();
+          const reason = document.getElementById("quarantine-reason").value.trim();
+          if (!version || !reason) { setStatus("enter version and reason", "err"); return false; }
+          return true;
+        }
+      );
 
       refresh();
+      startSse();
     })();
   </script>
 </body>
