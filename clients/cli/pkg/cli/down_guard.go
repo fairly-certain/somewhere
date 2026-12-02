@@ -163,6 +163,12 @@ func inferLocalProjectCheckoutRoot(dir string) (syncDir string, hasManifest bool
 // checked_out branch claim (plus a matching clean checkout for every required root).
 func verifyRemoteWorkspaceClean(cmd *cobra.Command, options *globalOptions, access daemonAccess, row viewMachine, expectedRoots []string) error {
 	ctx := cmd.Context()
+	if row.Observed != "" && row.Observed != "running" {
+		return clierror.New(
+			"SW_DOWN_DIRTY_WORKSPACE",
+			fmt.Sprintf("refusing to destroy workspace %s because it is %s and its repositories cannot be inspected without waking it; wake it first or re-run with --force", row.Machine, row.Observed),
+		).WithHint("Wake the machine to verify clean git status before destroying, or pass `--force` to destroy anyway.")
+	}
 	if !daemonOffersCapability(ctx, access, capability.WorkspaceGitObserveV1) {
 		return clierror.New(
 			"SW_DOWN_DIRTY_WORKSPACE",

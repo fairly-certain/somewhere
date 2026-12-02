@@ -78,6 +78,11 @@ func newOpenCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			if resolvedPort == 0 && namedService != "" {
 				if epPort, ok := lookupEndpointsServicePort(cmd, daemon, targetMachine, namedService); ok {
 					resolvedPort = epPort
+				} else {
+					return printRefusal(cmd, options.format, clierror.New(
+						"SW_OPEN_SERVICE_UNKNOWN",
+						fmt.Sprintf("no service named %q is declared for %s", namedService, targetMachine),
+					).WithHint("Pass a TCP port number (e.g. `sw open 30000 --machine ...`) or a declared service name."))
 				}
 			}
 			if resolvedPort == 0 {

@@ -108,6 +108,9 @@ func newRunCommand(options *globalOptions, daemon daemonPaths, picker ScriptPick
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !isLegacyPackageScriptInvocation(cmd, args, installIfNeeded, listScripts, plain) {
+				if listScripts {
+					return renderLocalRunList(cmd, options, wf)
+				}
 				return executeStrictRun(cmd, options, daemon, execRunner, wf, args)
 			}
 			access, err := daemon.open(cmd)

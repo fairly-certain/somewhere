@@ -319,9 +319,11 @@ func TestDaemonInstallKeepsTheBuildRepointsTheLinkAndWritesTheUnits(t *testing.T
 		t.Fatalf("approvals %s: %v", result.Approvals, err)
 	}
 	saved, err := kernel.ParseSaved(h.setup.approvalsPath(), approvals)
-	if err != nil || len(saved.Patterns) != 2 ||
+	if err != nil || len(saved.Patterns) != 4 ||
 		saved.Patterns[0].Principal != "owner@host" || saved.Patterns[0].Action != "machine.*" ||
-		saved.Patterns[1].Principal != "owner@host" || saved.Patterns[1].Action != "workspace.*" {
+		saved.Patterns[1].Principal != "owner@host" || saved.Patterns[1].Action != "workspace.*" ||
+		saved.Patterns[2].Principal != "owner@host" || saved.Patterns[2].Action != "claims.assert.v1" ||
+		saved.Patterns[3].Principal != "owner@host" || saved.Patterns[3].Action != "claims.retract.v1" {
 		t.Fatalf("saved approvals %+v: %v", saved, err)
 	}
 

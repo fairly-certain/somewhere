@@ -193,8 +193,31 @@ is_repo_ancestor() {
   return 1
 }
 
+is_managed_entry() {
+  root_dir="$1"
+  entry="$2"
+  manifest="$root_dir/.somewhere-managed"
+  [ -f "$manifest" ] && [ ! -L "$manifest" ] && [ -r "$manifest" ] || return 1
+  if [ "$entry" = "$manifest" ]; then
+    return 0
+  fi
+  sub="${entry#"$root_dir/"}"
+  while IFS= read -r line; do
+    line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    case "$line" in
+      ""|\#*) continue ;;
+    esac
+    line="${line%/}"
+    case "$sub" in
+      "$line"|"$line"/*) return 0 ;;
+    esac
+  done < "$manifest"
+  return 1
+}
+
 scan_non_git() {
-  dir="$1"
+  scan_root="$1"
+  dir="$2"
   if [ ! -r "$dir" ] || [ ! -x "$dir" ]; then
     rel=$(display_path "$dir")
     add_uninspected "$rel" "workspace directory exists but cannot be read or traversed"
@@ -205,11 +228,11 @@ scan_non_git() {
   fi
   for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
     [ -e "$entry" ] || [ -L "$entry" ] || continue
-    if is_repo_or_inside "$entry"; then
+    if is_repo_or_inside "$entry" || is_managed_entry "$scan_root" "$entry"; then
       continue
     fi
     if [ -d "$entry" ] && [ ! -L "$entry" ] && is_repo_ancestor "$entry"; then
-      scan_non_git "$entry"
+      scan_non_git "$scan_root" "$entry"
     else
       rel=$(display_path "$entry")
       add_uninspected "$rel" "workspace contains non-git file or directory that cannot be verified as backed up"
@@ -253,7 +276,7 @@ while IFS= read -r root; do
 
   # Inspect any loose files or non-git directories sitting beside discovered git repos.
   if [ "$root" != "$HOME" ]; then
-    scan_non_git "$root"
+    scan_non_git "$root" "$root"
   fi
 
   while IFS= read -r repo; do

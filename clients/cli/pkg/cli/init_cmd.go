@@ -231,7 +231,11 @@ func detectRepoStack(dir string) detectedStack {
 			case "bun":
 				stack.Setup = "bun install --frozen-lockfile"
 			default:
-				stack.Setup = "npm ci"
+				if fileExists(filepath.Join(dir, "package-lock.json")) {
+					stack.Setup = "npm ci"
+				} else {
+					stack.Setup = "npm install"
+				}
 			}
 		}
 		scripts := readPackageJSONScripts(filepath.Join(dir, "package.json"))
@@ -517,6 +521,15 @@ func resolveMCPConfigPath(hooks initPlatformHooks, projectDir, home, explicit st
 }
 
 func resolveAbsoluteSomewhereBinary(hooks initPlatformHooks) string {
+	// Prefer the stable PATH symlink (e.g. ~/.local/bin/somewhere) over the resolved
+	// os.Executable() release directory so `sw update` never leaves stale paths in
+	// ~/.claude.json or .mcp.json.
+	if p, err := hooks.lookPath("somewhere"); err == nil && strings.TrimSpace(p) != "" {
+		if abs, absErr := filepath.Abs(p); absErr == nil {
+			return abs
+		}
+		return p
+	}
 	if self, err := hooks.selfExe(); err == nil && strings.TrimSpace(self) != "" {
 		sibling := filepath.Join(filepath.Dir(self), "somewhere")
 		if _, statErr := hooks.statPath(sibling); statErr == nil {
@@ -525,22 +538,10 @@ func resolveAbsoluteSomewhereBinary(hooks initPlatformHooks) string {
 			}
 			return sibling
 		}
-		if p, lookErr := hooks.lookPath("somewhere"); lookErr == nil && p != "" {
-			if abs, absErr := filepath.Abs(p); absErr == nil {
-				return abs
-			}
-			return p
-		}
 		if abs, absErr := filepath.Abs(self); absErr == nil {
 			return abs
 		}
 		return self
-	}
-	if p, err := hooks.lookPath("somewhere"); err == nil && p != "" {
-		if abs, absErr := filepath.Abs(p); absErr == nil {
-			return abs
-		}
-		return p
 	}
 	return "/usr/local/bin/somewhere"
 }

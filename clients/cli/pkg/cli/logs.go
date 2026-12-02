@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -78,9 +77,6 @@ Without --follow sw prints the current batch and the cursors to continue from (o
 			if cursor != "" {
 				query.Set("cursor", cursor)
 			}
-			if tail > 0 {
-				query.Set("tail", strconv.Itoa(tail))
-			}
 			if since != "" {
 				at, err := sinceInstant(since, time.Now())
 				if err != nil {
@@ -92,8 +88,14 @@ Without --follow sw prints the current batch and the cursors to continue from (o
 				query.Set("follow", "true")
 			}
 			printer := newLogPrinter(cmd.OutOrStdout(), options.format != output.Table, output.Colour(cmd.OutOrStdout(), options.noColor), components)
+			if tail > 0 && !follow {
+				printer.tailLimit = tail
+			}
 			cursors, err := client.output(cmd.Context(), targetMachine, query, follow, printer.frame)
 			if err != nil || follow {
+				return err
+			}
+			if err := printer.flushTail(); err != nil {
 				return err
 			}
 			return printer.cursors(cmd.ErrOrStderr(), cursors)
@@ -197,10 +199,12 @@ func (c daemonClient) outputOnce(ctx context.Context, machine string, query url.
 // longest component asked for and coloured by the component's name, or one JSON object
 // per line.
 type logPrinter struct {
-	out    io.Writer
-	json   bool
-	colour bool
-	width  int
+	out       io.Writer
+	json      bool
+	colour    bool
+	width     int
+	tailLimit int
+	tailBuf   []contract.OutputFrame
 }
 
 // logColours are the prefix colours, ANSI foreground codes; red is left for errors.
@@ -232,6 +236,27 @@ func (p *logPrinter) frame(f contract.OutputFrame) error {
 	if f.Kind != contract.OutputFrameKindLine || f.Component == nil || f.Message == nil {
 		return nil
 	}
+	if p.tailLimit > 0 {
+		p.tailBuf = append(p.tailBuf, f)
+		if len(p.tailBuf) > p.tailLimit {
+			p.tailBuf = p.tailBuf[len(p.tailBuf)-p.tailLimit:]
+		}
+		return nil
+	}
+	return p.printLine(f)
+}
+
+func (p *logPrinter) flushTail() error {
+	for _, f := range p.tailBuf {
+		if err := p.printLine(f); err != nil {
+			return err
+		}
+	}
+	p.tailBuf = nil
+	return nil
+}
+
+func (p *logPrinter) printLine(f contract.OutputFrame) error {
 	if p.json {
 		return json.NewEncoder(p.out).Encode(logLine{Component: *f.Component, Timestamp: f.Timestamp, Message: *f.Message})
 	}

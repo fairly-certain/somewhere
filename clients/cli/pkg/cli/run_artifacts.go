@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"fmt"
@@ -203,8 +204,25 @@ func resolveLocalWorkloadDir(workDir, projectRoot, workloadCwd string) string {
 }
 
 func runLocalCommand(cmd *cobra.Command, execRunner runner.Runner, argv []string, dir string, envMap map[string]string, label string) error {
+	_, _, err := runLocalCommandForFormat(cmd, output.Table, execRunner, argv, dir, envMap, label)
+	return err
+}
+
+// runLocalCommandForFormat executes argv locally, streaming directly in table mode
+// and capturing stdout/stderr into return strings in structured (-o json/yaml) mode
+// so child stdout never corrupts the structured JSON/YAML receipt.
+func runLocalCommandForFormat(cmd *cobra.Command, format output.Format, execRunner runner.Runner, argv []string, dir string, envMap map[string]string, label string) (string, string, error) {
 	if execRunner == nil {
 		execRunner = runner.ExecRunner{}
+	}
+	var stdoutBuf, stderrBuf bytes.Buffer
+	outWriter := cmd.OutOrStdout()
+	errWriter := cmd.ErrOrStderr()
+	interactive := true
+	if structured(format) {
+		outWriter = &stdoutBuf
+		errWriter = &stderrBuf
+		interactive = false
 	}
 	res, runErr := execRunner.Run(cmd.Context(), runner.Command{
 		Name:        argv[0],
@@ -212,9 +230,9 @@ func runLocalCommand(cmd *cobra.Command, execRunner runner.Runner, argv []string
 		Dir:         dir,
 		Env:         envMap,
 		Stdin:       cmd.InOrStdin(),
-		Stdout:      cmd.OutOrStdout(),
-		Stderr:      cmd.ErrOrStderr(),
-		Interactive: true,
+		Stdout:      outWriter,
+		Stderr:      errWriter,
+		Interactive: interactive,
 	})
 	if runErr != nil || res.ExitCode != 0 {
 		code := res.ExitCode
@@ -225,9 +243,9 @@ func runLocalCommand(cmd *cobra.Command, execRunner runner.Runner, argv []string
 		if runErr != nil {
 			cliErr = cliErr.WithCause(runErr)
 		}
-		return cliErr
+		return stdoutBuf.String(), stderrBuf.String(), cliErr
 	}
-	return nil
+	return stdoutBuf.String(), stderrBuf.String(), nil
 }
 
 func normalizeRunWhere(flagVal, fallback string) (string, error) {

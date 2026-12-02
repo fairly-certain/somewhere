@@ -962,6 +962,16 @@ func (s daemonSetup) writeApprovals() (string, error) {
   action: "workspace.*"
   resources: ["*"]
   context: "*"
+- scope: user
+  principal: ` + strconv.Quote(principal) + `
+  action: "claims.assert.v1"
+  resources: ["*"]
+  context: "*"
+- scope: user
+  principal: ` + strconv.Quote(principal) + `
+  action: "claims.retract.v1"
+  resources: ["*"]
+  context: "*"
 `
 	if _, err := kernel.ParseSaved(path, []byte(content)); err != nil {
 		return "", err

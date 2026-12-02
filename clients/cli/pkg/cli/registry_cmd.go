@@ -3,7 +3,9 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,6 +17,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
 )
@@ -48,8 +51,9 @@ func defaultRegistryCachePath() string {
 // newViewCommand reads any daemon View by name (`forge view <name>`).
 func newViewCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	var (
-		refresh bool
-		columns []string
+		refresh  bool
+		columns  []string
+		viewArgs []string
 	)
 	command := &cobra.Command{
 		Use:   "view <name>",
@@ -62,7 +66,19 @@ func newViewCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			streamsAnnotation:        "true",
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			view, err := observe(cmd, daemon, args[0], refresh)
+			query := url.Values{}
+			for _, raw := range viewArgs {
+				k, v, ok := strings.Cut(raw, "=")
+				k = strings.TrimSpace(k)
+				if !ok || k == "" {
+					return printRefusal(cmd, options.format, clierror.New(
+						"SW_USAGE",
+						fmt.Sprintf("invalid --arg %q: expected name=value", raw),
+					))
+				}
+				query.Add(k, v)
+			}
+			view, err := observeQuery(cmd, daemon, args[0], query, refresh)
 			if err != nil {
 				return printRefusal(cmd, options.format, err)
 			}
@@ -77,6 +93,7 @@ func newViewCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	}
 	command.Flags().BoolVar(&refresh, "refresh", false, "Ask swd to trigger the View's recurring read and wait for it")
 	command.Flags().StringSliceVar(&columns, "columns", nil, "Row fields to show as table columns (comma-separated or repeated)")
+	command.Flags().StringArrayVar(&viewArgs, "arg", nil, "Query argument for the View, as name=value (repeatable, e.g. --arg subject=network)")
 	return command
 }
 

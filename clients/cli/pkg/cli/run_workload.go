@@ -14,6 +14,7 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 	"github.com/spf13/cobra"
 )
@@ -37,11 +38,75 @@ type runWorkloadReceipt struct {
 	Command           []string `json:"command,omitempty" yaml:"command,omitempty"`
 	Where             string   `json:"where" yaml:"where"`
 	MutationScope     string   `json:"mutation_scope" yaml:"mutation_scope"`
+	Stdout            string   `json:"stdout,omitempty" yaml:"stdout,omitempty"`
+	Stderr            string   `json:"stderr,omitempty" yaml:"stderr,omitempty"`
 	OperationID       string   `json:"operation_id,omitempty" yaml:"operation_id,omitempty"`
 	Detached          bool     `json:"detached,omitempty" yaml:"detached,omitempty"`
 	Instance          string   `json:"instance,omitempty" yaml:"instance,omitempty"`
 	EnsuredServices   []string `json:"ensured_services,omitempty" yaml:"ensured_services,omitempty"`
 	VerifiedArtifacts []string `json:"verified_artifacts,omitempty" yaml:"verified_artifacts,omitempty"`
+}
+
+func renderLocalRunList(cmd *cobra.Command, options *globalOptions, flags runWorkloadFlags) error {
+	workDir := strings.TrimSpace(flags.dir)
+	if workDir == "" {
+		workDir, _ = os.Getwd()
+	}
+	_, workloads, err := lookupDeclaredWorkload(workDir, flags.manifestPath, "")
+	if err != nil {
+		return printRefusal(cmd, options.format, err)
+	}
+	pkgScripts := readPackageJSONScripts(filepath.Join(workDir, "package.json"))
+	scriptNames := make([]string, 0, len(pkgScripts))
+	for name := range pkgScripts {
+		scriptNames = append(scriptNames, name)
+	}
+	sort.Strings(scriptNames)
+	type localRunList struct {
+		Dir       string            `json:"dir" yaml:"dir"`
+		Workloads []string          `json:"workloads" yaml:"workloads"`
+		Scripts   map[string]string `json:"scripts,omitempty" yaml:"scripts,omitempty"`
+	}
+	doc := localRunList{
+		Dir:       workDir,
+		Workloads: workloads,
+		Scripts:   pkgScripts,
+	}
+	if doc.Workloads == nil {
+		doc.Workloads = []string{}
+	}
+	if structured(options.format) {
+		return output.Encode(cmd.OutOrStdout(), options.format, doc)
+	}
+	if options.format == output.Quiet {
+		return nil
+	}
+	out := cmd.OutOrStdout()
+	if len(workloads) == 0 && len(scriptNames) == 0 {
+		_, err := fmt.Fprintln(out, "No declared workloads or package.json scripts found.")
+		return err
+	}
+	if len(workloads) > 0 {
+		if _, err := fmt.Fprintln(out, "Workloads:"); err != nil {
+			return err
+		}
+		for _, w := range workloads {
+			if _, err := fmt.Fprintf(out, "  %s\n", w); err != nil {
+				return err
+			}
+		}
+	}
+	if len(scriptNames) > 0 {
+		if _, err := fmt.Fprintln(out, "package.json scripts:"); err != nil {
+			return err
+		}
+		for _, s := range scriptNames {
+			if _, err := fmt.Fprintf(out, "  %s\t%s\n", s, pkgScripts[s]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func isLegacyPackageScriptInvocation(cmd *cobra.Command, args []string, installIfNeeded, listScripts, plain bool) bool {
@@ -131,14 +196,17 @@ func runRawArgvCommand(
 				"--detach is only supported for durable daemon runs (--where auto|remote or declared workloads)",
 			))
 		}
-		if err := runLocalCommand(cmd, execRunner, argv, strings.TrimSpace(flags.dir), nil, "command"); err != nil {
-			return printRefusal(cmd, options.format, err)
+		stdoutText, stderrText, runErr := runLocalCommandForFormat(cmd, options.format, execRunner, argv, strings.TrimSpace(flags.dir), nil, "command")
+		if runErr != nil {
+			return printRefusal(cmd, options.format, runErr)
 		}
 		return renderRunWorkloadReceipt(cmd, options, runWorkloadReceipt{
 			Mode:          "raw",
 			Command:       argv,
 			Where:         "local",
 			MutationScope: "in-place",
+			Stdout:        stdoutText,
+			Stderr:        stderrText,
 		})
 	}
 	def := &resolvedWorkloadDef{cmd: argv, where: where}
