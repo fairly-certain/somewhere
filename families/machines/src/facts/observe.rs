@@ -164,6 +164,15 @@ impl Observe {
         .await?;
         let groups: BTreeSet<FactGroup> = read.fields.iter().copied().collect();
         let collected = collect(&target, read.repo.as_ref(), &groups).await;
+        if let Some(version) = collected
+            .facts
+            .as_ref()
+            .map(|f| f.identity.sw_version.trim())
+            .filter(|v| !v.is_empty())
+        {
+            self.instances
+                .record_guestd_version(&target.qualified, version);
+        }
         let state = collected.reached.state().to_owned();
         let subject = target.qualified.clone();
         let frame = Frame {

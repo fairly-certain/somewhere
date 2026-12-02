@@ -133,13 +133,16 @@ async fn capacity_of(instance: &Instance) -> Option<u64> {
     if let Some(configured) = instance.placement.capacity_mib {
         return Some(configured);
     }
+    if let Some(host) = instance.host.as_ref()
+        && let Ok(cap) = host.capacity().await
+    {
+        return Some(cap.total_mib);
+    }
     instance
-        .host
-        .as_ref()?
-        .capacity()
-        .await
-        .ok()
-        .map(|c| c.total_mib)
+        .host_pressure
+        .as_ref()
+        .map(|hp| hp.pressure().mem_total_mib)
+        .filter(|&mib| mib > 0)
 }
 
 fn is_running_machine_row(row: &Value) -> bool {

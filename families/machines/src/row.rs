@@ -273,7 +273,12 @@ impl MachineRow {
             channel: resource.channel.clone(),
             address: resource.address.clone(),
             metadata: resource.metadata.clone(),
-            guestd_version: None,
+            guestd_version: resource
+                .metadata
+                .get("sw.guest_version")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             guest_update_available: None,
             endpoints: derive_endpoints(resource, false),
             preview_capable: None,
