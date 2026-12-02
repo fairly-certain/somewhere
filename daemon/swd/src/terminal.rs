@@ -243,6 +243,10 @@ impl TerminalStream for HubStream {
         Box::pin(async move {
             loop {
                 let notified = self.entry.notify.notified();
+                tokio::pin!(notified);
+                // Register in the waiter list BEFORE locking `buffer`, so a `notify_waiters()`
+                // from `push()` or `close()` between unlock and `.await` is never lost.
+                notified.as_mut().enable();
                 {
                     let mut buf = self.entry.buffer.lock().ok()?;
                     if let Some(frame) = buf.frames.pop_front() {
@@ -460,5 +464,65 @@ mod tests {
         let output = driver.await.unwrap().expect("run output");
         assert_eq!(output.status, 0);
         assert_eq!(output.stdout, b"ping\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hub_stream_never_loses_concurrent_push_or_close_wakeups() {
+        // Deterministic check: once `next()` returns `Pending`, a `close()` or `push()` must
+        // wake it (proves `Notified::enable()` registered the waiter before yielding).
+        {
+            let entry = Arc::new(SessionEntry {
+                control: None,
+                buffer: Mutex::new(FrameBuffer::default()),
+                notify: Notify::new(),
+            });
+            let mut stream = HubStream {
+                entry: Arc::clone(&entry),
+            };
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            let mut fut = stream.next();
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            entry.close();
+            assert!(matches!(
+                fut.as_mut().poll(&mut cx),
+                std::task::Poll::Ready(None)
+            ));
+        }
+
+        // Concurrent stress across 200 push/close races on two worker threads.
+        for round in 0..200u32 {
+            let entry = Arc::new(SessionEntry {
+                control: None,
+                buffer: Mutex::new(FrameBuffer::default()),
+                notify: Notify::new(),
+            });
+            let mut stream = HubStream {
+                entry: Arc::clone(&entry),
+            };
+            let producer_entry = Arc::clone(&entry);
+            let producer = tokio::spawn(async move {
+                if round % 2 == 0 {
+                    producer_entry.push(
+                        wire::TerminalFrame {
+                            kind: wire::TerminalFrameKind::Stdout,
+                            data_base64: Some(BASE64.encode(b"x")),
+                            status: None,
+                            error: None,
+                        },
+                        1,
+                    );
+                }
+                producer_entry.close();
+            });
+
+            let mut seen = 0usize;
+            while stream.next().await.is_some() {
+                seen += 1;
+            }
+            producer.await.unwrap();
+            let expected = usize::from(round % 2 == 0);
+            assert_eq!(seen, expected, "round {round}");
+        }
     }
 }

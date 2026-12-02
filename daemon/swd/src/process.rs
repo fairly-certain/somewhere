@@ -111,14 +111,24 @@ impl ProcessRunner for Runner {
                 message: e.to_string(),
             })?;
             let group = Group::running(child.id());
-            if let (Some(input), Some(mut stdin)) = (request.stdin, child.stdin.take()) {
-                stdin.write_all(&input).await.map_err(io)?;
-                drop(stdin);
-            }
+            let stdin = child.stdin.take();
+            let input = request.stdin;
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
             let cap = request.output_cap;
             let work = async {
+                let write_in = async move {
+                    if let (Some(input), Some(mut stdin)) = (input, stdin) {
+                        match stdin.write_all(&input).await {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                            Err(e) => return Err(e),
+                        }
+                        // Drop stdin immediately so EOF reaches the child while stdout/stderr drain.
+                        drop(stdin);
+                    }
+                    Ok::<_, std::io::Error>(())
+                };
                 let out = async {
                     match stdout {
                         Some(s) => capped(s, cap).await,
@@ -131,7 +141,8 @@ impl ProcessRunner for Runner {
                         None => Ok((Vec::new(), 0)),
                     }
                 };
-                let (out, err, status) = tokio::join!(out, err, child.wait());
+                let (wrote, out, err, status) = tokio::join!(write_in, out, err, child.wait());
+                wrote?;
                 Ok::<_, std::io::Error>((out?, err?, status?))
             };
             let timeout = Duration::try_from(request.timeout).unwrap_or(Duration::ZERO);
@@ -207,5 +218,42 @@ mod tests {
             Err(ProcessError::Timeout { .. })
         ));
         assert!(began.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn large_stdin_and_stdout_echo_does_not_deadlock() {
+        let payload = vec![b'a'; 256 << 10];
+        let mut cat = request("cat", &[], SignedDuration::from_secs(5));
+        cat.stdin = Some(payload.clone());
+        cat.output_cap = payload.len();
+        let out = serial(Runner.run(cat)).unwrap();
+        assert_eq!(out.status, 0);
+        assert_eq!(out.stdout.len(), payload.len());
+        assert_eq!(out.stdout, payload);
+        assert_eq!(out.truncated, 0);
+    }
+
+    #[test]
+    fn timeout_fires_when_child_ignores_large_stdin() {
+        let mut ignore = request("sh", &["-c", "sleep 30"], SignedDuration::from_millis(200));
+        ignore.stdin = Some(vec![b'z'; 256 << 10]);
+        assert!(matches!(
+            serial(Runner.run(ignore)),
+            Err(ProcessError::Timeout { .. })
+        ));
+    }
+
+    #[test]
+    fn early_child_exit_ignores_broken_pipe_on_large_stdin() {
+        let mut early = request(
+            "sh",
+            &["-c", "printf done; exit 0"],
+            SignedDuration::from_secs(5),
+        );
+        early.stdin = Some(vec![b'q'; 256 << 10]);
+        early.output_cap = 64;
+        let out = serial(Runner.run(early)).unwrap();
+        assert_eq!(out.status, 0);
+        assert_eq!(out.stdout, b"done");
     }
 }
