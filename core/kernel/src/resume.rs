@@ -333,19 +333,23 @@ fn fit(resume: &mut Resume, bytes: usize) -> Result<Cut, Refusal> {
 
 /// The resume View's page of `request.operation`, within the agent budget.
 pub(crate) fn page(core: &Core, request: &ViewRequest) -> Result<ViewPage, Refusal> {
-    let id = request
-        .operation
-        .filter(|id| {
-            core.operation_of(*id)
-                .is_some_and(|r| r.context == request.context)
-        })
-        .ok_or_else(|| {
-            Refusal::new(
-                Code::Failed,
-                reason::SW_OPERATION_UNKNOWN,
-                "the resume View takes operation=<op_ ID>",
-            )
-        })?;
+    let id = request.operation.ok_or_else(|| {
+        Refusal::new(
+            Code::Failed,
+            reason::SW_OPERATION_UNKNOWN,
+            "the resume View takes operation=<op_ID>",
+        )
+    })?;
+    if !core
+        .operation_of(id)
+        .is_some_and(|r| r.context == request.context)
+    {
+        return Err(Refusal::new(
+            Code::Failed,
+            reason::SW_OPERATION_UNKNOWN,
+            format!("no Operation {id}"),
+        ));
+    }
     let packet = Budget::PACKET.bytes.unwrap_or(8 << 10);
     let bytes = request.budget.bytes.map_or(packet, |b| b.min(packet));
     let mut resume = record(core, id)?;

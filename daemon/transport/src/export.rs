@@ -66,7 +66,7 @@ impl Format {
                     "the export formats are {FORMAT_ATIF} and {FORMAT_OTLP_JSON}, not {other:?}"
                 ),
             )
-            .with_hint("Read sw://views/export?operation=<op_ ID>&format=atif.")),
+            .with_hint("Read sw://views/export?operation=<op_ID>&format=atif.")),
         }
     }
 

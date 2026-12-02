@@ -104,7 +104,7 @@ impl Mcp {
             "resultType": "complete",
             "resourceTemplates": [
                 {
-                    "uriTemplate": format!("{VIEWS}{{name}}{{?operation,format,subject,terms,domain,target,capability,cursor,rows,bytes}}"),
+                    "uriTemplate": format!("{VIEWS}{{name}}{{?operation,format,subject,machine,root,depth,type,ref,after_seq,states,limit,terms,domain,target,capability,cursor,rows,bytes}}"),
                     "name": "view",
                     "description": format!(
                         "A named View within the agent budget. {}. The registry takes terms, domain, target or capability. A cut View names the cursor to read on from in its omissions.",

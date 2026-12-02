@@ -846,6 +846,34 @@ async fn transport_closes_terminal_mcp_cancel_and_replicated_cross_context_gaps(
         "cross-context remote journal SSE must 404: {denied_journal}"
     );
 
+    // 4. `export` View enforces context ownership (no payload or SW_EXPORT_BUDGET leak).
+    let (s, ok_export) = http(
+        &socket,
+        "GET",
+        &format!("/v1/views/export?operation={work_id}&format=atif"),
+        &[(CONTEXT_HEADER, "work")],
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "same-context export must succeed: {ok_export}");
+    let (s, denied_export) = http(
+        &socket,
+        "GET",
+        &format!("/v1/views/export?operation={work_id}&format=atif&bytes=1"),
+        &[(CONTEXT_HEADER, "personal")],
+        None,
+    )
+    .await;
+    assert_eq!(
+        s, 404,
+        "cross-context export must 404 (not leak payload or SW_EXPORT_BUDGET): {denied_export}"
+    );
+    assert_eq!(
+        denied_export["error"]["reason"],
+        json!("SW_OPERATION_UNKNOWN"),
+        "{denied_export}"
+    );
+
     let _ = stop.send(());
     started.daemon.stop();
 }

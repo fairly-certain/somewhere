@@ -166,9 +166,10 @@ async fn export_page(daemon: &Daemon, query: &Query) -> Result<ViewPage, Refusal
         Refusal::new(
             Code::Failed,
             sw_kernel::reason::SW_OPERATION_UNKNOWN,
-            "the export View takes operation=<op_ ID> and format=atif or otlp-json",
+            "the export View takes operation=<op_ID> and format=atif or otlp-json",
         )
     })?;
+    crate::context::require_operation_visible(daemon, operation, &query.context).await?;
     let format = Format::parse(
         query
             .arguments

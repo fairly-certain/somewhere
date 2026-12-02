@@ -251,7 +251,17 @@ impl Mcp {
         let mut takes = Map::new();
         for argument in form.iter().flat_map(|f| f.split(" and ")) {
             if let Some((argument, value)) = argument.split_once('=') {
-                takes.insert(argument.to_owned(), json!(format!("required: {value}")));
+                let desc = if let Some(inner) = value
+                    .strip_prefix("<optional ")
+                    .and_then(|s| s.strip_suffix('>'))
+                {
+                    format!("optional: <{inner}>")
+                } else if name == "export" && argument == "format" {
+                    format!("optional: {value} (default: atif)")
+                } else {
+                    format!("required: {value}")
+                };
+                takes.insert(argument.to_owned(), json!(desc));
             }
         }
         if name == sw_kernel::describe::VIEW {
