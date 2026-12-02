@@ -1,9 +1,7 @@
 package cli
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -643,8 +641,10 @@ func submitAndFollowIngress(
 		}
 		return op, true, renderOperation(cmd, options, op)
 	}
-	settled, err := access.client.followAnsweringPlan(
+	settled, err := followWithTwoStageInterrupt(
 		cmd.Context(),
+		cmd,
+		access.client,
 		op.ID,
 		authority,
 		streamEntries(cmd, options.format),
@@ -656,12 +656,6 @@ func submitAndFollowIngress(
 		},
 	)
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			sendDynamicCancel(access.client, op.ID, cmd.ErrOrStderr())
-			return contract.Operation{}, false, clierror.New("SW_OPERATION_CANCELLED", "cancel requested for "+op.ID).
-				WithOperation(op.ID).
-				WithExitCode(exitOperationCancelled)
-		}
 		return contract.Operation{}, false, printRefusal(cmd, options.format, refusedAt(err))
 	}
 	if settled.State != contract.OperationStateSucceeded {

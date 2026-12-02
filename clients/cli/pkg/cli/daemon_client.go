@@ -11,12 +11,14 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
 )
 
 // The CLI's client of forged (core-and-federation.md, "Structure and ownership" and
@@ -51,12 +53,21 @@ type daemonClient struct {
 	http        *http.Client
 	retry       time.Duration
 	registry    *registryRows
+	auth        *daemonAuthorityCache
 	errOut      io.Writer
 	skew        *daemonSkewState
 	contextName string
 }
 
-type registryRows struct{ rows map[string]string }
+type registryRows struct {
+	mu   sync.Mutex
+	rows map[string]string
+}
+
+type daemonAuthorityCache struct {
+	mu    sync.Mutex
+	value string
+}
 
 type daemonSkewState struct {
 	mu      sync.Mutex
@@ -70,6 +81,7 @@ func newDaemonClient(socket string) daemonClient {
 		socket:   socket,
 		retry:    daemonRetryWait,
 		registry: &registryRows{},
+		auth:     &daemonAuthorityCache{},
 		errOut:   os.Stderr,
 		skew:     &daemonSkewState{},
 		http: &http.Client{Transport: &http.Transport{
@@ -155,9 +167,64 @@ func (c daemonClient) skewStatus() (contract.VersionSkew, bool) {
 
 // daemonRefusal is an ErrorResponse the daemon answered with.
 type daemonRefusal struct {
-	status    int
-	operation string
-	detail    contract.ErrorDetail
+	status       int
+	operation    string
+	detail       contract.ErrorDetail
+	retryable    bool
+	retryAfterMs int64
+}
+
+func decodeDaemonRefusal(status int, operation string, data []byte, header http.Header) (daemonRefusal, bool) {
+	var refused contract.ErrorResponse
+	if err := json.Unmarshal(data, &refused); err != nil || refused.Error.Message == "" {
+		return daemonRefusal{}, false
+	}
+	r := daemonRefusal{
+		status:    status,
+		operation: operation,
+		detail:    refused.Error,
+	}
+	var meta struct {
+		Error struct {
+			Retryable    *bool  `json:"retryable"`
+			RetryAfterMs *int64 `json:"retry_after_ms"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(data, &meta) == nil {
+		if meta.Error.Retryable != nil {
+			r.retryable = *meta.Error.Retryable
+		}
+		if meta.Error.RetryAfterMs != nil && *meta.Error.RetryAfterMs > 0 {
+			r.retryAfterMs = *meta.Error.RetryAfterMs
+		}
+	}
+	if r.retryAfterMs == 0 && header != nil {
+		if raw := strings.TrimSpace(header.Get("Retry-After")); raw != "" {
+			if secs, err := strconv.ParseInt(raw, 10, 64); err == nil && secs > 0 {
+				r.retryAfterMs = secs * 1000
+			}
+		}
+	}
+	if !r.retryable && (status == http.StatusServiceUnavailable || status == http.StatusTooManyRequests ||
+		refused.Error.Code == contract.ErrorCodeAuthorityUnavailable) {
+		r.retryable = true
+	}
+	return r, true
+}
+
+// asKernelError converts the daemon refusal to a typed kernel.Error carrying retry metadata.
+func (e *daemonRefusal) asKernelError() *kernel.Error {
+	out := &kernel.Error{
+		Code:         kernel.ErrorCode(e.detail.Code),
+		Reason:       e.reason(),
+		Message:      e.detail.Message,
+		Retryable:    e.retryable,
+		RetryAfterMs: e.retryAfterMs,
+	}
+	if e.detail.Hint != nil {
+		out.Hint = *e.detail.Hint
+	}
+	return out
 }
 
 func (e *daemonRefusal) Error() string { return e.detail.Message }
@@ -237,20 +304,35 @@ func errDaemonNotInstalled(socket string) error {
 		WithHint("Run `sw daemon install`; the init system then starts swd on the first connection.")
 }
 
-// unreachable reports a request that did not reach the daemon.
+// unreachable reports a request that did not reach the daemon (write-safe hint by default).
 func (c daemonClient) unreachable(err error) error {
+	return c.unreachableForMethod("", err)
+}
+
+// unreachableForMethod reports a request that did not reach the daemon, tailoring the hint
+// for read-only GET calls versus write calls that take an Intent key.
+func (c daemonClient) unreachableForMethod(method string, err error) error {
+	c.invalidateAuthority()
 	if _, statErr := os.Stat(c.socket); errors.Is(statErr, os.ErrNotExist) {
 		return errDaemonNotInstalled(c.socket)
 	}
+	hint := daemonUnavailableHint
+	if method == http.MethodGet {
+		hint = daemonUnavailableReadHint
+	}
 	return clierror.New("SW_DAEMON_UNAVAILABLE", "swd is not answering on "+c.socket).WithCause(err).
-		WithHint(daemonUnavailableHint)
+		WithHint(hint)
 }
 
-// daemonUnavailableHint is the next action after a request swd did not answer: the
+// daemonUnavailableHint is the next action after a write request swd did not answer: the
 // next connection starts swd again, and the same call with the same Intent key reads
 // the Operation it may already have accepted, so a retry is safe and comes first.
 const daemonUnavailableHint = "Send the same call again with the same Intent key (the same --key, or the same tool arguments over MCP): " +
 	"the next connection starts swd again, and the retry reads the Operation it may already have accepted instead of starting another. " +
+	"Only if the retry fails the same way, run `sw daemon status`: it names the log that says why swd stopped."
+
+// daemonUnavailableReadHint is the next action after a read-only request swd did not answer.
+const daemonUnavailableReadHint = "Run the command again: the next connection starts swd automatically. " +
 	"Only if the retry fails the same way, run `sw daemon status`: it names the log that says why swd stopped."
 
 // send is one request with the API header. A request that never reached the daemon is
@@ -260,7 +342,7 @@ func (c daemonClient) send(ctx context.Context, method, path string, body []byte
 	if body != nil {
 		reader = bytes.NewReader(body)
 	}
-	request, err := http.NewRequestWithContext(ctx, method, "http://forged"+path, reader)
+	request, err := http.NewRequestWithContext(ctx, method, "http://forged"+path, reader) // #nosec G704 -- Unix-socket client bound strictly to local swd socket.
 	if err != nil {
 		return nil, err
 	}
@@ -271,19 +353,77 @@ func (c daemonClient) send(ctx context.Context, method, path string, body []byte
 	if body != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
-	response, err := c.http.Do(request)
+	response, err := c.http.Do(request) // #nosec G704 -- Unix-socket transport ignores host and dials c.socket exclusively.
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
-		return nil, c.unreachable(err)
+		return nil, c.unreachableForMethod(method, err)
 	}
 	return response, nil
 }
 
+const (
+	safeReadMaxRetries       = 2
+	safeReadInitialBackoff   = 100 * time.Millisecond
+	safeReadMaxRetryAfterCap = time.Second
+)
+
+func isTransientSafeReadErr(err error) (bool, time.Duration) {
+	var typed *clierror.Error
+	if errors.As(err, &typed) && typed.Code == "SW_DAEMON_UNAVAILABLE" {
+		return true, 0
+	}
+	var refused *daemonRefusal
+	if errors.As(err, &refused) && refused.retryable {
+		var delay time.Duration
+		if refused.retryAfterMs > 0 {
+			delay = min(time.Duration(refused.retryAfterMs)*time.Millisecond, safeReadMaxRetryAfterCap)
+		}
+		return true, delay
+	}
+	return false, 0
+}
+
 // do is one request and its JSON answer decoded into out, and returns its status. Any
-// status but 200 and 202 is the daemon's refusal.
+// status but 200 and 202 is the daemon's refusal. Safe read calls (GET) auto-retry briefly
+// on transient daemon-unavailable/restart or retryable refusal errors.
 func (c daemonClient) do(ctx context.Context, method, path string, body []byte, out any) (int, error) {
+	maxAttempts := 1
+	if method == http.MethodGet && c.retry > 0 {
+		maxAttempts = 1 + safeReadMaxRetries
+	}
+	backoff := safeReadInitialBackoff
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		status, err := c.doOnce(ctx, method, path, body, out)
+		if err == nil {
+			return status, nil
+		}
+		if attempt+1 >= maxAttempts {
+			return status, err
+		}
+		retryable, hintedDelay := isTransientSafeReadErr(err)
+		if !retryable {
+			return status, err
+		}
+		wait := backoff
+		if hintedDelay > 0 {
+			wait = hintedDelay
+		}
+		if c.retry > 0 && wait > c.retry {
+			wait = c.retry
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(wait):
+		}
+		backoff = min(backoff*2, safeReadMaxRetryAfterCap)
+	}
+	return 0, nil
+}
+
+func (c daemonClient) doOnce(ctx context.Context, method, path string, body []byte, out any) (int, error) {
 	response, err := c.send(ctx, method, path, body)
 	if err != nil {
 		return 0, err
@@ -291,14 +431,13 @@ func (c daemonClient) do(ctx context.Context, method, path string, body []byte, 
 	defer func() { _ = response.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(response.Body, 8<<20))
 	if err != nil {
-		return response.StatusCode, c.unreachable(err)
+		return response.StatusCode, c.unreachableForMethod(method, err)
 	}
 	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusAccepted {
-		var refused contract.ErrorResponse
-		if json.Unmarshal(data, &refused) != nil || refused.Error.Message == "" {
-			return response.StatusCode, fmt.Errorf("swd answered %s %s with %d: %s", method, path, response.StatusCode, bytes.TrimSpace(data))
+		if refused, ok := decodeDaemonRefusal(response.StatusCode, "", data, response.Header); ok {
+			return response.StatusCode, &refused
 		}
-		return response.StatusCode, &daemonRefusal{status: response.StatusCode, detail: refused.Error}
+		return response.StatusCode, fmt.Errorf("swd answered %s %s with %d: %s", method, path, response.StatusCode, bytes.TrimSpace(data))
 	}
 	if method == http.MethodGet && path == "/v1/daemon" {
 		c.inspectDaemonView(data)
@@ -311,8 +450,32 @@ func (c daemonClient) do(ctx context.Context, method, path string, body []byte, 
 	return response.StatusCode, nil
 }
 
-// authority is the ID of the daemon answering on the socket, from the daemon View.
+func (c daemonClient) invalidateAuthority() {
+	if c.auth == nil {
+		return
+	}
+	c.auth.mu.Lock()
+	c.auth.value = ""
+	c.auth.mu.Unlock()
+}
+
+// authority is the ID of the daemon answering on the socket, cached on the client
+// until invalidated by a transport error or explicit reconnect check.
 func (c daemonClient) authority(ctx context.Context) (string, error) {
+	if c.auth != nil {
+		c.auth.mu.Lock()
+		cached := c.auth.value
+		c.auth.mu.Unlock()
+		if cached != "" {
+			return cached, nil
+		}
+	}
+	return c.freshAuthority(ctx)
+}
+
+// freshAuthority always queries GET /v1/daemon and refreshes the cached authority.
+func (c daemonClient) freshAuthority(ctx context.Context) (string, error) {
+	c.invalidateAuthority()
 	var view struct {
 		Arguments map[string]string `json:"arguments"`
 	}
@@ -321,6 +484,11 @@ func (c daemonClient) authority(ctx context.Context) (string, error) {
 	}
 	if view.Arguments["daemon"] == "" {
 		return "", errors.New("the daemon View names no daemon")
+	}
+	if c.auth != nil {
+		c.auth.mu.Lock()
+		c.auth.value = view.Arguments["daemon"]
+		c.auth.mu.Unlock()
 	}
 	return view.Arguments["daemon"], nil
 }
@@ -445,10 +613,13 @@ func (c daemonClient) registryCursor(ctx context.Context) (string, bool) {
 // on demand per capability (1 page) and cached for the life of the client. A capability
 // the View does not list for this principal is unknown-capability.
 func (c daemonClient) schemaIn(ctx context.Context, capability string) (string, error) {
+	c.registry.mu.Lock()
 	if c.registry.rows == nil {
 		c.registry.rows = map[string]string{}
 	}
-	if digest, ok := c.registry.rows[capability]; ok {
+	digest, ok := c.registry.rows[capability]
+	c.registry.mu.Unlock()
+	if ok {
 		if digest == "" {
 			return "", clierror.New("SW_CAPABILITY_UNKNOWN", "unknown-capability: the daemon's registry lists no "+capability).
 				WithHint("Install a swd that serves it with `sw daemon install`.")
@@ -459,6 +630,8 @@ func (c daemonClient) schemaIn(ctx context.Context, capability string) (string, 
 	if err != nil {
 		return "", err
 	}
+	c.registry.mu.Lock()
+	defer c.registry.mu.Unlock()
 	for _, raw := range read.Rows {
 		var row contract.CapabilityDescriptor
 		if err := json.Unmarshal(raw, &row); err != nil {
@@ -466,7 +639,7 @@ func (c daemonClient) schemaIn(ctx context.Context, capability string) (string, 
 		}
 		c.registry.rows[row.Capability] = row.SchemaIn
 	}
-	digest, ok := c.registry.rows[capability]
+	digest, ok = c.registry.rows[capability]
 	if !ok || digest == "" {
 		c.registry.rows[capability] = ""
 		return "", clierror.New("SW_CAPABILITY_UNKNOWN", "unknown-capability: the daemon's registry lists no "+capability).

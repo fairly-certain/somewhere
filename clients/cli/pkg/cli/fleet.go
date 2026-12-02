@@ -325,7 +325,7 @@ func runFleetAction(cmd *cobra.Command, options *globalOptions, daemon daemonPat
 	}
 	// An ask is put to the person in the terminal, whichever daemon raised it: an Operation
 	// another daemon owns is followed here from the replica, and the answer is relayed.
-	settled, err := access.client.followAnsweringPlan(ctx, op.ID, authority, entry, func(waiting contract.Operation, attempt string, interaction *contract.Interaction) error {
+	settled, err := followWithTwoStageInterrupt(ctx, cmd, access.client, op.ID, authority, entry, func(waiting contract.Operation, attempt string, interaction *contract.Interaction) error {
 		if interaction != nil {
 			return errAskPending(waiting, attempt)
 		}
@@ -526,7 +526,11 @@ func renderFleet(cmd *cobra.Command, options *globalOptions, snapshot dashboard.
 			continue
 		}
 		if len(host.Machines) == 0 {
-			_, _ = fmt.Fprintln(out, "  no machines")
+			cliName := "sw"
+			if cmd != nil && cmd.Root() != nil && strings.TrimSpace(cmd.Root().Name()) != "" {
+				cliName = cmd.Root().Name()
+			}
+			_, _ = fmt.Fprintf(out, "  no machines (run '%s up' in a project directory or '%s machine create <name>' to create one)\n", cliName, cliName)
 			continue
 		}
 		columns := []string{"MACHINE", "PROVIDER", "STATE", "IDLE", "FORGE", "TITLE"}
@@ -570,7 +574,11 @@ func renderFleet(cmd *cobra.Command, options *globalOptions, snapshot dashboard.
 		}
 	}
 	if len(snapshot.Hosts) == 0 {
-		_, _ = fmt.Fprintln(out, "no hosts")
+		cliName := "sw"
+		if cmd != nil && cmd.Root() != nil && strings.TrimSpace(cmd.Root().Name()) != "" {
+			cliName = cmd.Root().Name()
+		}
+		_, _ = fmt.Fprintf(out, "no hosts (run '%s daemon status' or '%s provider list' to check configured providers)\n", cliName, cliName)
 	}
 	return nil
 }

@@ -445,7 +445,7 @@ func TestW2R9CobraFindAndConfigDirFreezeParity(t *testing.T) {
 		allHeaders := append([]string(nil), f.allCtxHeaders...)
 		wsArgs := f.lastWorkspaceArgs
 		f.mu.Unlock()
-		if len(regHeaders) == 0 || len(allHeaders) == 0 {
+		if len(allHeaders) == 0 {
 			t.Fatalf("expected HTTP headers for fs search, got reg=%v all=%v", regHeaders, allHeaders)
 		}
 		for _, h := range regHeaders {

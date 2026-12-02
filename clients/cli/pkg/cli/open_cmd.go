@@ -132,11 +132,11 @@ func newOpenCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				}
 				result.Opened = opened
 			}
-			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, result)
-			}
 			if options.format == output.Quiet {
 				return nil
+			}
+			if structured(options.format) {
+				return output.Encode(cmd.OutOrStdout(), options.format, result)
 			}
 			_, err = fmt.Fprintln(cmd.OutOrStdout(), result.URL)
 			return err

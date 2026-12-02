@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -59,8 +58,10 @@ func runDynamicCapability(cmd *cobra.Command, options *globalOptions, daemon dae
 		return renderOperation(cmd, options, op)
 	}
 
-	settled, err := access.client.followAnsweringPlan(
+	settled, err := followWithTwoStageInterrupt(
 		cmd.Context(),
+		cmd,
+		access.client,
 		op.ID,
 		authority,
 		streamEntries(cmd, options.format),
@@ -72,12 +73,6 @@ func runDynamicCapability(cmd *cobra.Command, options *globalOptions, daemon dae
 		},
 	)
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			sendDynamicCancel(access.client, op.ID, cmd.ErrOrStderr())
-			return clierror.New("SW_OPERATION_CANCELLED", "cancel requested for "+op.ID).
-				WithOperation(op.ID).
-				WithExitCode(exitOperationCancelled)
-		}
 		return printRefusal(cmd, options.format, refusedAt(err))
 	}
 
@@ -99,7 +94,7 @@ func runDynamicCapability(cmd *cobra.Command, options *globalOptions, daemon dae
 			return err
 		}
 	}
-	return renderDynamicResult(cmd.OutOrStdout(), settled, columns)
+	return renderDynamicResult(cmd.OutOrStdout(), options.noColor, settled, columns)
 }
 
 func sendDynamicCancel(client daemonClient, opID string, errOut io.Writer) {
@@ -138,15 +133,28 @@ func answerInteractionInTerminal(cmd *cobra.Command, client daemonClient, op con
 	args := map[string]any{}
 	switch interaction.Kind {
 	case contract.InteractionKindConfirm:
-		_, _ = fmt.Fprintf(stderr, "sw: Confirm %s? [y/N] ", op.Capability)
-		line, err := readLineFrom(tty)
-		if err != nil {
-			return err
-		}
-		reply := "reject"
-		switch strings.ToLower(strings.TrimSpace(line)) {
-		case "y", "yes":
-			reply = "once"
+		reader := bufio.NewReader(tty)
+		var reply string
+		for {
+			_, _ = fmt.Fprintf(stderr, "sw: Confirm %s? [y/N] ", op.Capability)
+			line, readErr := reader.ReadString('\n')
+			if readErr != nil && !errors.Is(readErr, io.EOF) {
+				return readErr
+			}
+			switch strings.ToLower(strings.TrimSpace(line)) {
+			case "y", "yes":
+				reply = "once"
+			case "n", "no", "":
+				reply = "reject"
+			default:
+				if errors.Is(readErr, io.EOF) {
+					reply = "reject"
+					break
+				}
+				_, _ = fmt.Fprintf(stderr, "sw: unrecognized input %q; please enter y or n.\n", strings.TrimSpace(line))
+				continue
+			}
+			break
 		}
 		args["reply"] = reply
 	case contract.InteractionKindBrowserSignIn:
@@ -221,7 +229,7 @@ func operationFailureError(op contract.Operation) error {
 		WithOperation(op.ID)
 }
 
-func renderDynamicResult(w io.Writer, op contract.Operation, columns []string) error {
+func renderDynamicResult(w io.Writer, noColor bool, op contract.Operation, columns []string) error {
 	if op.Result == nil || len(*op.Result) == 0 {
 		_, err := fmt.Fprintf(w, "%s\t%s\t%s\n", op.ID, op.Capability, op.State)
 		return err
@@ -234,7 +242,7 @@ func renderDynamicResult(w io.Writer, op contract.Operation, columns []string) e
 	}
 	if len(columns) > 0 {
 		if rows, ok := findRowSlice(res); ok {
-			return renderObjectSliceTable(w, rows, columns)
+			return renderObjectSliceTable(w, noColor, rows, columns)
 		}
 	}
 	if summary, ok := res["summary"].(string); ok && summary != "" {
@@ -243,16 +251,16 @@ func renderDynamicResult(w io.Writer, op contract.Operation, columns []string) e
 		}
 		return nil
 	}
-	table := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+	table := output.NewHumanTable(w, noColor, "FIELD", "VALUE")
 	keys := make([]string, 0, len(res))
 	for k := range res {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		_, _ = fmt.Fprintf(table, "%s\t%s\n", strings.ToUpper(k), formatCell(res[k]))
+		table.AddRow(strings.ToUpper(k), formatCell(res[k]))
 	}
-	return table.Flush()
+	return table.Render()
 }
 
 func findRowSlice(res map[string]any) ([]map[string]any, bool) {
@@ -290,9 +298,9 @@ func asObjectSlice(v any) ([]map[string]any, bool) {
 	return out, true
 }
 
-func renderViewRowsTable(w io.Writer, rawRows []json.RawMessage, columns []string) error {
+func renderViewRowsTable(w io.Writer, noColor bool, rawRows []json.RawMessage, columns []string) error {
 	if len(rawRows) == 0 {
-		_, err := fmt.Fprintln(w, "no rows")
+		_, err := fmt.Fprintln(w, "no rows (try --refresh to trigger a fresh read, or -o json to inspect coverage)")
 		return err
 	}
 	rows := make([]map[string]any, 0, len(rawRows))
@@ -313,32 +321,31 @@ func renderViewRowsTable(w io.Writer, rawRows []json.RawMessage, columns []strin
 			rows = append(rows, obj)
 		}
 	}
-	return renderObjectSliceTable(w, rows, columns)
+	return renderObjectSliceTable(w, noColor, rows, columns)
 }
 
-func renderObjectSliceTable(w io.Writer, rows []map[string]any, columns []string) error {
+func renderObjectSliceTable(w io.Writer, noColor bool, rows []map[string]any, columns []string) error {
 	if len(rows) == 0 {
-		_, err := fmt.Fprintln(w, "no rows")
+		_, err := fmt.Fprintln(w, "no rows (try --refresh to trigger a fresh read, or -o json to inspect coverage)")
 		return err
 	}
 	cols := columns
 	if len(cols) == 0 {
 		cols = discoverScalarColumns(rows)
 	}
-	table := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
 	headers := make([]string, len(cols))
 	for i, c := range cols {
 		headers[i] = strings.ToUpper(c)
 	}
-	_, _ = fmt.Fprintln(table, strings.Join(headers, "\t"))
+	table := output.NewHumanTable(w, noColor, headers...)
 	for _, row := range rows {
 		cells := make([]string, len(cols))
 		for i, c := range cols {
 			cells[i] = formatCell(row[c])
 		}
-		_, _ = fmt.Fprintln(table, strings.Join(cells, "\t"))
+		table.AddRow(cells...)
 	}
-	return table.Flush()
+	return table.Render()
 }
 
 func discoverScalarColumns(rows []map[string]any) []string {

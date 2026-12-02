@@ -145,45 +145,10 @@ func (w *waitEntry) read(data json.RawMessage) (string, bool) {
 // errAsked stops a follow at a wait on a person.
 var errAsked = errors.New("the Operation is waiting on a person")
 
-// followAnswering follows the Operation until it settles, calling ask once for each
-// attempt it waits on a person for, with the Operation record and the attempt's
-// interaction, nil for a Decision's ask. ask answers it or returns an error that ends the
-// follow, the Operation still waiting.
-func (c daemonClient) followAnswering(ctx context.Context, id, authority string, ask func(op contract.Operation, attempt string, interaction *contract.Interaction) error) (contract.Operation, error) {
-	return c.followAnsweringEntries(ctx, id, authority, nil, ask)
-}
-
-// followAnsweringEntries is followAnswering that also calls entry, when set, with each
-// journal entry as it arrives, as follow does.
-func (c daemonClient) followAnsweringEntries(ctx context.Context, id, authority string, entry func(kind string, data json.RawMessage) error, ask func(op contract.Operation, attempt string, interaction *contract.Interaction) error) (contract.Operation, error) {
-	return c.followAnsweringScope(ctx, id, authority, entry, ask, false)
-}
-
-// followAnsweringPlan also surfaces pending asks on the plan's descendants. The parent's
-// journal only streams entries for the parent itself.
+// followAnsweringPlan follows the Operation until it settles, calling entry with each
+// journal entry as it arrives and ask once for each pending approval or interaction on the
+// Operation or any of its descendants.
 func (c daemonClient) followAnsweringPlan(ctx context.Context, id, authority string, entry func(kind string, data json.RawMessage) error, ask func(op contract.Operation, attempt string, interaction *contract.Interaction) error) (contract.Operation, error) {
-	return c.followAnsweringScope(ctx, id, authority, entry, ask, true)
-}
-
-// followWithApproval follows an Operation (and any child Operations it spawns) until it
-// settles. When swd pauses on a Decision ask, it prompts interactively in the terminal
-// when cmd is non-nil and interactive, or fails immediately with SW_APPROVAL_REQUIRED
-// instead of hanging silently on an unanswered wait.
-func followWithApproval(ctx context.Context, cmd *cobra.Command, client daemonClient, id, authority string, entry func(kind string, data json.RawMessage) error) (contract.Operation, error) {
-	return client.followAnsweringPlan(ctx, id, authority, entry, func(waiting contract.Operation, attempt string, interaction *contract.Interaction) error {
-		if interaction != nil || cmd == nil {
-			return errAskPending(waiting, attempt)
-		}
-		return askInTerminal(cmd, client, waiting, attempt)
-	})
-}
-
-type waitingAttempt struct {
-	operation string
-	key       string
-}
-
-func (c daemonClient) followAnsweringScope(ctx context.Context, id, authority string, entry func(kind string, data json.RawMessage) error, ask func(op contract.Operation, attempt string, interaction *contract.Interaction) error, includeChildren bool) (contract.Operation, error) {
 	handled := map[waitingAttempt]bool{}
 	after := ""
 	for {
@@ -202,17 +167,10 @@ func (c daemonClient) followAnsweringScope(ctx context.Context, id, authority st
 			}
 			return nil
 		}
-		var settled contract.Operation
-		var err error
-		if includeChildren {
-			var child decisionRow
-			settled, child, err = c.followWithChildAsk(ctx, id, authority, &after, handled, readEntry)
-			if child.Operation != "" {
-				awaiting = waitingAttempt{child.Operation, child.AnswerKey}
-				interaction = child.Interaction
-			}
-		} else {
-			settled, err = c.followFrom(ctx, id, authority, &after, readEntry)
+		settled, child, err := c.followWithChildAsk(ctx, id, authority, &after, handled, readEntry)
+		if child.Operation != "" {
+			awaiting = waitingAttempt{child.Operation, child.AnswerKey}
+			interaction = child.Interaction
 		}
 		if !errors.Is(err, errAsked) {
 			return settled, err
@@ -232,6 +190,24 @@ func (c daemonClient) followAnsweringScope(ctx context.Context, id, authority st
 			return op, err
 		}
 	}
+}
+
+// followWithApproval follows an Operation (and any child Operations it spawns) until it
+// settles. When swd pauses on a Decision ask, it prompts interactively in the terminal
+// when cmd is non-nil and interactive, or fails immediately with SW_APPROVAL_REQUIRED
+// instead of hanging silently on an unanswered wait.
+func followWithApproval(ctx context.Context, cmd *cobra.Command, client daemonClient, id, authority string, entry func(kind string, data json.RawMessage) error) (contract.Operation, error) {
+	return client.followAnsweringPlan(ctx, id, authority, entry, func(waiting contract.Operation, attempt string, interaction *contract.Interaction) error {
+		if interaction != nil || cmd == nil {
+			return errAskPending(waiting, attempt)
+		}
+		return askInTerminal(cmd, client, waiting, attempt)
+	})
+}
+
+type waitingAttempt struct {
+	operation string
+	key       string
 }
 
 // pendingRefusal reads the Operation and attempt a decision-pending refusal names.

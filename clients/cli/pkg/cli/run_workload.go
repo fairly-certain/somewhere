@@ -4,11 +4,9 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
@@ -573,10 +571,8 @@ func dispatchDurableOffloadRun(
 
 	settled := op
 	if !terminal(op.State) {
-		sigCtx, stopSig := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
-		defer stopSig()
-		settled, err = access.client.followAnsweringPlan(
-			sigCtx, op.ID, authority, streamEntries(cmd, options.format),
+		settled, err = followWithTwoStageInterrupt(
+			cmd.Context(), cmd, access.client, op.ID, authority, streamEntries(cmd, options.format),
 			func(waiting contract.Operation, attempt string, interaction *contract.Interaction) error {
 				if interaction == nil {
 					return askInTerminal(cmd, access.client, waiting, attempt)
@@ -585,12 +581,6 @@ func dispatchDurableOffloadRun(
 			},
 		)
 		if err != nil {
-			if sigCtx.Err() != nil {
-				sendDynamicCancel(access.client, op.ID, cmd.ErrOrStderr())
-				return clierror.New("SW_OPERATION_CANCELLED", "cancel requested for "+op.ID).
-					WithOperation(op.ID).
-					WithExitCode(exitOperationCancelled)
-			}
 			return printRefusal(cmd, options.format, refusedAt(err))
 		}
 	}

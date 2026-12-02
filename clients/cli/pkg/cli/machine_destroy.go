@@ -385,12 +385,17 @@ func newMachineDestroy(options *globalOptions, daemon daemonPaths) *cobra.Comman
 	command := &cobra.Command{
 		Use: "destroy <name>", Short: "Analyze and destroy one exact development machine through swd", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			progress := newTTYProgress(cmd, options.format)
+			defer progress.Clear()
+
 			access, err := daemon.open(cmd)
 			if err != nil {
 				return err
 			}
 			localHost := localHostName(options.config)
+			progress.Phase(1, 2, "Analyzing workspace safety for "+args[0])
 			analysis, row, err := analyzeDaemonDestruction(cmd.Context(), access, localHost, args[0])
+			progress.Clear()
 			if err != nil {
 				return err
 			}
@@ -405,7 +410,9 @@ func newMachineDestroy(options *globalOptions, daemon daemonPaths) *cobra.Comman
 					gateErr = clierror.New("SW_MACHINE_UNSAFE", "refusing to destroy machine because safety checks failed").
 						WithHint("Preserve the reported work, or use --force only after reviewing every issue")
 				case !destroyOptions.DryRun:
+					progress.Phase(2, 2, "Deleting machine "+analysis.Machine)
 					credsRemoved, delErr := deleteDaemonMachine(cmd.Context(), access, row, destroyOptions.Force)
+					progress.Clear()
 					if delErr != nil {
 						gateErr = delErr
 					} else {
@@ -430,12 +437,34 @@ func newMachineDestroy(options *globalOptions, daemon daemonPaths) *cobra.Comman
 			if structured(options.format) {
 				return clierror.New("SW_MACHINE_CONFIRMATION_REQUIRED", "interactive confirmation is unavailable with structured output; review the analysis and re-run with --yes")
 			}
-			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Destroy exact machine %q at %s? Type the machine name to confirm: ", analysis.Machine, orDash(analysis.Mount))
 			scanner := bufio.NewScanner(cmd.InOrStdin())
-			if !scanner.Scan() || strings.TrimSpace(scanner.Text()) != analysis.Machine {
+			confirmed := false
+			const maxConfirmAttempts = 2
+			for attempt := 0; attempt < maxConfirmAttempts; attempt++ {
+				if attempt == 0 {
+					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Destroy exact machine %q at %s? Type the machine name to confirm: ", analysis.Machine, orDash(analysis.Mount))
+				} else {
+					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Name did not match %q. Type %q to confirm (or press Enter to cancel): ", analysis.Machine, analysis.Machine)
+				}
+				if !scanner.Scan() {
+					break
+				}
+				entered := strings.TrimSpace(scanner.Text())
+				if entered == "" {
+					break
+				}
+				if entered == analysis.Machine {
+					confirmed = true
+					break
+				}
+			}
+			if !confirmed {
 				return clierror.New("SW_MACHINE_CANCELLED", "machine destruction was cancelled")
 			}
-			if _, err := deleteDaemonMachine(cmd.Context(), access, row, destroyOptions.Force); err != nil {
+			progress.Phase(2, 2, "Deleting machine "+analysis.Machine)
+			_, err = deleteDaemonMachine(cmd.Context(), access, row, destroyOptions.Force)
+			progress.Clear()
+			if err != nil {
 				return err
 			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "deleted %s\n", analysis.Machine)
@@ -504,7 +533,11 @@ func analyzeDaemonDestruction(ctx context.Context, access daemonAccess, localHos
 	if err != nil {
 		var typed *clierror.Error
 		if errors.As(err, &typed) && typed.Code == "SW_RESOURCE_UNKNOWN" {
-			return cliDestructionAnalysis{Machine: bare}, viewMachine{}, clierror.New("SW_MACHINE_NOT_FOUND", fmt.Sprintf("machine %q does not exist", bare))
+			notFound := clierror.New("SW_MACHINE_NOT_FOUND", fmt.Sprintf("machine %q does not exist", bare))
+			if len(typed.Suggestions) > 0 {
+				notFound = notFound.WithSuggestions(typed.Suggestions...)
+			}
+			return cliDestructionAnalysis{Machine: bare}, viewMachine{}, notFound
 		}
 		return cliDestructionAnalysis{}, viewMachine{}, err
 	}

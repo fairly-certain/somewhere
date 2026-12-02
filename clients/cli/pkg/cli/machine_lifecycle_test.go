@@ -40,7 +40,7 @@ func TestMachineCreateSubmitsTheIntentAndRendersTheStagesAndResult(t *testing.T)
 	if capability != "machine.create.v1" || !maps.Equal(arguments, want) {
 		t.Fatalf("sent %s %v, want %v", capability, arguments, want)
 	}
-	if stdout != "created int-1001 for branch INT-1001 from base\n" {
+	if !strings.HasPrefix(stdout, "created int-1001 for branch INT-1001 from base\n") || !strings.Contains(stdout, "Next:") {
 		t.Fatalf("stdout=%q", stdout)
 	}
 	for _, line := range []string{"Accepted op_", "sw: int-1001 → credentials (1/2)", "sw: int-1001 → companion (2/2)"} {

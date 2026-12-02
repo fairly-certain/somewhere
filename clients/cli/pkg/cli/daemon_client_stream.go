@@ -143,22 +143,40 @@ func (c daemonClient) follow(ctx context.Context, id, authority string, entry fu
 // followFrom keeps the last delivered cursor when a caller suspends the stream to answer an ask.
 func (c daemonClient) followFrom(ctx context.Context, id, authority string, after *string, entry func(kind string, data json.RawMessage) error) (contract.Operation, error) {
 	lost := time.Time{}
+	reopenBackoff := 50 * time.Millisecond
 	for {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return contract.Operation{}, ctxErr
+		}
+		prevCursor := *after
 		cursor, err := c.stream(ctx, id, *after, entry)
 		if cursor != "" {
 			*after = cursor
 		}
 		if err == nil {
 			lost = time.Time{}
-			op, err := c.operation(ctx, id)
-			if err == nil && terminal(op.State) {
+			op, opErr := c.operation(ctx, id)
+			if opErr == nil && terminal(op.State) {
 				return op, nil
 			}
-			if err == nil || c.retryable(err) {
+			if opErr == nil || c.retryable(opErr) {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return contract.Operation{}, ctxErr
+				}
+				if *after != prevCursor {
+					reopenBackoff = 50 * time.Millisecond
+				}
+				select {
+				case <-ctx.Done():
+					return contract.Operation{}, ctx.Err()
+				case <-time.After(reopenBackoff):
+				}
+				reopenBackoff = min(reopenBackoff*2, 200*time.Millisecond)
 				continue
 			}
-			return contract.Operation{}, err
+			return contract.Operation{}, opErr
 		}
+		reopenBackoff = 50 * time.Millisecond
 		if !c.retryable(err) {
 			return contract.Operation{}, err
 		}
@@ -173,7 +191,7 @@ func (c daemonClient) followFrom(ctx context.Context, id, authority string, afte
 			return contract.Operation{}, ctx.Err()
 		case <-time.After(200 * time.Millisecond):
 		}
-		if now, err := c.authority(ctx); err == nil && now != authority {
+		if now, authErr := c.freshAuthority(ctx); authErr == nil && now != authority {
 			return contract.Operation{}, errReconciliationRequired(id, authority, now).WithOperation(id)
 		}
 	}
@@ -207,9 +225,8 @@ func (c daemonClient) stream(ctx context.Context, id, after string, entry func(k
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
 		data, _ := io.ReadAll(io.LimitReader(response.Body, 1<<16))
-		var refused contract.ErrorResponse
-		if json.Unmarshal(data, &refused) == nil && refused.Error.Message != "" {
-			return "", &daemonRefusal{status: response.StatusCode, operation: id, detail: refused.Error}
+		if refused, ok := decodeDaemonRefusal(response.StatusCode, id, data, response.Header); ok {
+			return "", &refused
 		}
 		return "", fmt.Errorf("swd answered the event stream of %s with %d", id, response.StatusCode)
 	}

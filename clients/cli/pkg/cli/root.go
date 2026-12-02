@@ -22,6 +22,7 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/updater"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/version"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 // loadReporting is config.Load that says on errOut each key another build wrote and this
@@ -304,7 +305,7 @@ func NewRootCommand(deps Dependencies) *cobra.Command {
 	// are mounted on root so pflag discovery accurately distinguishes flag values (e.g.
 	// `--dir --context=beta`) from top-level flags before registry mounting runs.
 	daemon.contextName = options.initStartupContext(root, deps)
-	if deps.MountRegistry {
+	if deps.MountRegistry && !shouldSkipRegistryMount(root, deps) {
 		mountRegistryCommands(context.Background(), root, options, daemon, deps.RegistryCachePath)
 		if finalCtx := options.recheckPostMountContext(root, deps); finalCtx != daemon.contextName {
 			unmountDynamicCommands(root)
@@ -314,6 +315,64 @@ func NewRootCommand(deps Dependencies) *cobra.Command {
 	}
 	installUsageErrors(root)
 	return root
+}
+
+// shouldSkipRegistryMount reports whether startup can skip mountRegistryCommands's
+// synchronous swd dial because the first positional argument already resolves to a
+// built-in static command (unless root --help, help, or shell completion is requested).
+func shouldSkipRegistryMount(root *cobra.Command, deps Dependencies) bool {
+	if root == nil {
+		return false
+	}
+	rawArgs := deps.StartupArgs
+	if rawArgs == nil {
+		if len(os.Args) <= 1 {
+			return false
+		}
+		rawArgs = os.Args[1:]
+	}
+	if len(rawArgs) == 0 {
+		return false
+	}
+	flags := pflag.NewFlagSet("registry-skip", pflag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	cloneCommandFlags(flags, []*cobra.Command{root}, root)
+
+	// Check for root --help / -h before the first positional argument.
+	var positionals []string
+	for i := 0; i < len(rawArgs); i++ {
+		s := rawArgs[i]
+		switch {
+		case s == "--":
+			i = len(rawArgs)
+		case (s == "-h" || s == "--help") && len(positionals) == 0:
+			return false
+		case strings.HasPrefix(s, "--") && !strings.Contains(s, "=") && !flagHasNoOptDefVal(s[2:], flags):
+			i++
+		case strings.HasPrefix(s, "-") && !strings.Contains(s, "=") && len(s) == 2 && !shortFlagHasNoOptDefVal(s[1:], flags):
+			i++
+		case s != "" && !strings.HasPrefix(s, "-"):
+			positionals = append(positionals, s)
+		}
+	}
+	if len(positionals) == 0 {
+		return false
+	}
+	first := positionals[0]
+	if first == "help" || first == "completion" || strings.HasPrefix(first, "__complete") {
+		return false
+	}
+	if findChildCommand(root, first) == nil {
+		return false
+	}
+	target, remaining, ancestors := cobraFindTarget(root, rawArgs)
+	if target == root {
+		return false
+	}
+	if target.Runnable() {
+		return true
+	}
+	return !hasUnmatchedSubcommandToken(remaining, ancestors, target)
 }
 
 // RewriteShorthand expands `forge 8920 frontend dev` into the canonical run command.

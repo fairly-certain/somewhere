@@ -92,16 +92,25 @@ func TestUpThreeRuleDispatchAndGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("up --plan prints sw.plan.v1 JSON without calling write Intents", func(t *testing.T) {
+	t.Run("up --plan prints human preview in table mode and sw.plan.v1 JSON with -o json without calling write Intents", func(t *testing.T) {
 		f := startTwelveVerbFakeDaemon(t)
 		dir := t.TempDir()
 		tomlText := "[workspace]\nsetup = \"pnpm install\"\n\n[services.web]\nrun = \"pnpm dev\"\nport = 5173\n"
 		if err := os.WriteFile(filepath.Join(dir, "somewhere.toml"), []byte(tomlText), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		stdout, _, err := f.run(nil, "up", "--dir", dir, "--plan")
+		tableOut, _, err := f.run(nil, "up", "--dir", dir, "--plan")
 		if err != nil {
-			t.Fatalf("up --plan failed: %v", err)
+			t.Fatalf("up --plan (table) failed: %v", err)
+		}
+		for _, want := range []string{"Plan:", "STEP", "setup-1", "svc-web-ensure", "Next:"} {
+			if !strings.Contains(tableOut, want) {
+				t.Fatalf("up --plan table output missing %q:\n%s", want, tableOut)
+			}
+		}
+		stdout, _, err := f.run(nil, "up", "--dir", dir, "--plan", "-o", "json")
+		if err != nil {
+			t.Fatalf("up --plan -o json failed: %v", err)
 		}
 		var plan config.SwPlanV1
 		if err := json.Unmarshal([]byte(stdout), &plan); err != nil {

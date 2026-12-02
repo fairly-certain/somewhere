@@ -131,7 +131,7 @@ func workspaceReadCapability(verb string) (string, bool) {
 // through askInTerminal so interactive terminals prompt and non-interactive callers fail fast
 // with SW_APPROVAL_REQUIRED instead of hanging silently.
 func followWorkspaceOp(cmd *cobra.Command, access daemonAccess, opID, authority, capName string) (contract.Operation, error) {
-	return access.client.followAnswering(cmd.Context(), opID, authority, func(waiting contract.Operation, attempt string, interaction *contract.Interaction) error {
+	return access.client.followAnsweringPlan(cmd.Context(), opID, authority, nil, func(waiting contract.Operation, attempt string, interaction *contract.Interaction) error {
 		if interaction != nil {
 			return clierror.New("SW_INTERACTION_REQUIRED", fmt.Sprintf("%s requires interactive input", capName))
 		}

@@ -25,11 +25,60 @@ import (
 // persisted before it is sent; the kernel deduplicates it by its key.
 
 func newOperationCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
-	command := &cobra.Command{Use: "operation", Short: "Act on one swd Operation: answer its ask, cancel, steer, queue, undo, migrate or abandon it, or read its resume View and exports", Args: cobra.NoArgs}
-	command.AddCommand(newOperationAnswer(options, daemon), newOperationCancel(options, daemon), newOperationSteer(options, daemon, kernel.CapabilitySteer), newOperationSteer(options, daemon, kernel.CapabilityQueue),
+	command := &cobra.Command{Use: "operation", Short: "Act on one swd Operation: follow, answer its ask, cancel, steer, queue, undo, migrate or abandon it, or read its resume View and exports", Args: cobra.NoArgs}
+	command.AddCommand(newOperationFollow(options, daemon), newOperationAnswer(options, daemon), newOperationCancel(options, daemon), newOperationSteer(options, daemon, kernel.CapabilitySteer), newOperationSteer(options, daemon, kernel.CapabilityQueue),
 		newOperationUndo(options, daemon), newOperationMigrate(options, daemon), newOperationAbandon(options, daemon),
 		newOperationResume(options, daemon), newOperationExport(daemon))
 	return command
+}
+
+func newOperationFollow(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	return &cobra.Command{
+		Use:         "follow <operation>",
+		Short:       "Follow a running swd Operation until it settles",
+		Args:        cobra.ExactArgs(1),
+		Annotations: map[string]string{streamsAnnotation: "true"},
+		Long: `Streams journal entries for an in-flight Operation until it settles, surfacing any approval asks
+or interaction requests from the Operation or its descendants. Press Ctrl-C once to detach again, or twice within 2s to cancel.`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			access, err := daemon.open(cmd)
+			if err != nil {
+				return err
+			}
+			ctx, id := cmd.Context(), args[0]
+			op, err := access.client.operation(ctx, id)
+			if err != nil {
+				return printRefusal(cmd, options.format, refusedAt(err))
+			}
+			if !terminal(op.State) {
+				authority, authErr := access.client.authority(ctx)
+				if authErr != nil {
+					return printRefusal(cmd, options.format, refusedAt(authErr))
+				}
+				op, err = followWithTwoStageInterrupt(
+					ctx,
+					cmd,
+					access.client,
+					id,
+					authority,
+					streamEntries(cmd, options.format),
+					func(waiting contract.Operation, attempt string, interaction *contract.Interaction) error {
+						if interaction == nil {
+							return askInTerminal(cmd, access.client, waiting, attempt)
+						}
+						return answerInteractionInTerminal(cmd, access.client, waiting, attempt, interaction)
+					},
+				)
+				if err != nil {
+					return printRefusal(cmd, options.format, refusedAt(err))
+				}
+			}
+			if options.format == output.JSONL {
+				return nil
+			}
+			return renderOperation(cmd, options, op)
+		},
+	}
 }
 
 // newOperationResume prints the resume View of a composite Operation: what a fresh agent

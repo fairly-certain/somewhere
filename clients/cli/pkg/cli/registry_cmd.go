@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -87,7 +88,7 @@ func newViewCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				if args[0] == viewProviders && len(cols) == 0 {
 					return renderProvidersViewTable(w, view)
 				}
-				return renderViewRowsTable(w, view.Rows, cols)
+				return renderViewRowsTable(w, options.noColor, view.Rows, cols)
 			})
 		},
 	}
@@ -191,8 +192,10 @@ func loadRegistryCacheForContext(ctx context.Context, root *cobra.Command, socke
 		cache.Entries = entries
 	}
 
-	// Only fetch schemas for dynamic capabilities that will actually mount.
+	// Only fetch schemas for dynamic capabilities that will actually mount, concurrently.
 	selected := selectHighestVersions(cache.Entries)
+	var missingDigests []string
+	seenDigest := map[string]bool{}
 	for _, entry := range selected {
 		if isSuppressedDynamicCapability(entry) {
 			continue
@@ -202,21 +205,45 @@ func loadRegistryCacheForContext(ctx context.Context, root *cobra.Command, socke
 			continue
 		}
 		digest := entry.SchemaIn
-		if digest == "" {
+		if digest == "" || seenDigest[digest] {
 			continue
 		}
 		if _, ok := cache.Schemas[digest]; ok {
 			continue
 		}
-		doc, err := client.schema(probeCtx, digest)
-		if err != nil {
-			continue
+		seenDigest[digest] = true
+		missingDigests = append(missingDigests, digest)
+	}
+	if len(missingDigests) > 0 {
+		type fetchedSchema struct {
+			digest string
+			schema map[string]any
 		}
-		if sum, err := kernel.DigestOf(doc.Schema); err != nil || doc.Digest != digest || string(sum) != digest {
-			continue
+		results := make(chan fetchedSchema, len(missingDigests))
+		sem := make(chan struct{}, 8)
+		var wg sync.WaitGroup
+		for _, digest := range missingDigests {
+			wg.Add(1)
+			go func(d string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				doc, err := client.schema(probeCtx, d)
+				if err != nil {
+					return
+				}
+				if sum, err := kernel.DigestOf(doc.Schema); err != nil || doc.Digest != d || string(sum) != d {
+					return
+				}
+				results <- fetchedSchema{digest: d, schema: doc.Schema}
+			}(digest)
 		}
-		cache.Schemas[digest] = doc.Schema
-		dirty = true
+		wg.Wait()
+		close(results)
+		for res := range results {
+			cache.Schemas[res.digest] = res.schema
+			dirty = true
+		}
 	}
 
 	if dirty && cachePath != "" {

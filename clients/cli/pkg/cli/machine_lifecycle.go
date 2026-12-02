@@ -5,13 +5,13 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"text/tabwriter"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 // The capabilities forge machine create, provision and refresh submit.
@@ -117,7 +117,51 @@ func newMachineCreate(options *globalOptions, daemon daemonPaths) *cobra.Command
 	command.Flags().BoolVar(&f.noAgentCredentials, "no-agent-credentials", false, "Push Git and Jenkins credentials but no coding-agent logins")
 	command.Flags().BoolVar(&f.refreshDB, "refresh-db", false, "Contact QA and replace the cloned local database contents")
 	f.waitFlags(command)
+	installMachineCreateGroupedUsage(command)
 	return command
+}
+
+func installMachineCreateGroupedUsage(command *cobra.Command) {
+	coreFlagNames := map[string]bool{
+		"instance":         true,
+		"branch":           true,
+		"from":             true,
+		"resource-profile": true,
+		"memory-mib":       true,
+		"dry-run":          true,
+	}
+	command.SetUsageFunc(func(c *cobra.Command) error {
+		out := c.OutOrStderr()
+		_, _ = fmt.Fprintf(out, "Usage:\n  %s\n", c.UseLine())
+		if len(c.Aliases) > 0 {
+			_, _ = fmt.Fprintf(out, "\nAliases:\n  %s\n", c.NameAndAliases())
+		}
+		if c.HasExample() {
+			_, _ = fmt.Fprintf(out, "\nExamples:\n%s\n", c.Example)
+		}
+		coreSet := pflag.NewFlagSet("core", pflag.ContinueOnError)
+		advSet := pflag.NewFlagSet("advanced", pflag.ContinueOnError)
+		c.LocalFlags().VisitAll(func(fl *pflag.Flag) {
+			if fl.Hidden {
+				return
+			}
+			if coreFlagNames[fl.Name] {
+				coreSet.AddFlag(fl)
+			} else {
+				advSet.AddFlag(fl)
+			}
+		})
+		if usages := coreSet.FlagUsages(); usages != "" {
+			_, _ = fmt.Fprintf(out, "\nCore Flags:\n%s", usages)
+		}
+		if usages := advSet.FlagUsages(); usages != "" {
+			_, _ = fmt.Fprintf(out, "\nProvider & Advanced Flags:\n%s", usages)
+		}
+		if c.HasAvailableInheritedFlags() {
+			_, _ = fmt.Fprintf(out, "\nGlobal Flags:\n%s", c.InheritedFlags().FlagUsages())
+		}
+		return nil
+	})
 }
 
 func newMachineProvision(options *globalOptions, daemon daemonPaths) *cobra.Command {
@@ -217,7 +261,12 @@ func runLifecycle(cmd *cobra.Command, options *globalOptions, daemon daemonPaths
 		}
 		return nil
 	}
-	settled, err := followWithApproval(ctx, cmd, access.client, op.ID, authority, entry)
+	settled, err := followWithTwoStageInterrupt(ctx, cmd, access.client, op.ID, authority, entry, func(waiting contract.Operation, attempt string, interaction *contract.Interaction) error {
+		if interaction != nil {
+			return errAskPending(waiting, attempt)
+		}
+		return askInTerminal(cmd, access.client, waiting, attempt)
+	})
 	if err != nil {
 		if options.format != output.JSONL {
 			return printRefusal(cmd, options.format, refusedAt(err))
@@ -234,7 +283,18 @@ func runLifecycle(cmd *cobra.Command, options *globalOptions, daemon daemonPaths
 	if options.format == output.JSONL {
 		return nil
 	}
-	return renderLifecycle(cmd, options.format, result)
+	if err := renderLifecycle(cmd, options.format, result); err != nil {
+		return err
+	}
+	if options.format == output.Table && operation == machineOpCreate && !f.dryRun && !result.Stopped && strings.TrimSpace(result.Machine) != "" {
+		cliName := "sw"
+		if root := cmd.Root(); root != nil && strings.TrimSpace(root.Name()) != "" {
+			cliName = root.Name()
+		}
+		_, err = fmt.Fprintf(cmd.OutOrStdout(), "Next: %s sh %s | %s status | %s machine destroy %s\n", cliName, result.Machine, cliName, cliName, result.Machine)
+		return err
+	}
+	return nil
 }
 
 func lifecycleResult(op contract.Operation) (cliLifecycleResult, error) {
@@ -264,6 +324,16 @@ func lifecycleResult(op contract.Operation) (cliLifecycleResult, error) {
 }
 
 func renderLifecycle(cmd *cobra.Command, format output.Format, result cliLifecycleResult) error {
+	noColor := false
+	if cmd != nil {
+		if v, err := cmd.Flags().GetBool("no-color"); err == nil && v {
+			noColor = true
+		} else if root := cmd.Root(); root != nil {
+			if v, err := root.PersistentFlags().GetBool("no-color"); err == nil && v {
+				noColor = true
+			}
+		}
+	}
 	if structured(format) {
 		return output.Encode(cmd.OutOrStdout(), format, result)
 	}
@@ -315,7 +385,7 @@ func renderLifecycle(cmd *cobra.Command, format output.Format, result cliLifecyc
 	if _, err := fmt.Fprintln(cmd.OutOrStdout(), line.String()); err != nil {
 		return err
 	}
-	return renderRepoSelections(cmd.OutOrStdout(), selectionsOf(result))
+	return renderRepoSelections(cmd.OutOrStdout(), noColor, selectionsOf(result))
 }
 
 func selectionsOf(result cliLifecycleResult) []cliRepoSelection {
@@ -339,19 +409,14 @@ func selectionsOf(result cliLifecycleResult) []cliRepoSelection {
 	return out
 }
 
-func renderRepoSelections(out io.Writer, selections []cliRepoSelection) error {
+func renderRepoSelections(out io.Writer, noColor bool, selections []cliRepoSelection) error {
 	if len(selections) == 0 {
 		return nil
 	}
-	table := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(table, "REPOSITORY\tREQUESTED\tSELECTED\tCOMMIT\tSOURCE\tREF\tREASON"); err != nil {
-		return err
-	}
+	table := output.NewHumanTable(out, noColor, "REPOSITORY", "REQUESTED", "SELECTED", "COMMIT", "SOURCE", "REF", "REASON")
 	for _, item := range selections {
-		if _, err := fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", item.Path, item.Requested, item.Selected, shortCommit(item.Commit), item.Source,
-			orDash(item.RefSource), orDash(item.FallbackReason)); err != nil {
-			return err
-		}
+		table.AddRow(item.Path, item.Requested, item.Selected, shortCommit(item.Commit), item.Source,
+			orDash(item.RefSource), orDash(item.FallbackReason))
 	}
-	return table.Flush()
+	return table.Render()
 }

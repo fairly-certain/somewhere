@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
@@ -45,16 +46,44 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 		Machines:    []cliMachineVersion{},
 	}
 
-	// Read daemon readiness checklist first so host evidence is retained even when
-	// machine inventory is unavailable.
-	if checks, err := doctorReadinessChecks(ctx, access); err == nil {
+	var (
+		checks       []cliHostCheck
+		readinessErr error
+		view         machinesView
+		machinesErr  error
+		awsStatuses  []awsStatus
+		awsErr       error
+		wg           sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		checks, readinessErr = doctorReadinessChecks(ctx, access)
+	}()
+	go func() {
+		defer wg.Done()
+		view, machinesErr = access.machines(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		awsStatuses, awsErr = doctorAWSStatuses(ctx, access)
+	}()
+	wg.Wait()
+
+	if readinessErr == nil {
 		result.HostChecks = append(result.HostChecks, checks...)
+	} else if !isViewUnknownErr(readinessErr) {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("readiness view unavailable: %v", refusedAt(readinessErr)))
 	}
 
-	view, err := access.machines(ctx)
-	if err != nil {
-		result.InventoryError = err.Error()
-		return result, err
+	if machinesErr != nil {
+		result.InventoryError = machinesErr.Error()
+		if awsErr == nil {
+			result.AWS = awsStatuses
+		} else if !isViewUnknownErr(awsErr) {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("aws view unavailable: %v", refusedAt(awsErr)))
+		}
+		return result, machinesErr
 	}
 
 	snap := view.snapshot(localHost, hostVersion, time.Now())
@@ -129,8 +158,10 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 	}
 
 	if invErr == nil {
-		if awsStatuses, awsErr := doctorAWSStatuses(ctx, access); awsErr == nil {
+		if awsErr == nil {
 			result.AWS = awsStatuses
+		} else if !isViewUnknownErr(awsErr) {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("aws view unavailable: %v", refusedAt(awsErr)))
 		}
 	}
 	return result, invErr
@@ -260,14 +291,39 @@ func renderMachineDoctor(cmd *cobra.Command, options *globalOptions, result cliV
 		return output.Encode(cmd.OutOrStdout(), options.format, result)
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "host Somewhere: %s (role: %s, backend: %s%s)\n", result.HostVersion, result.Role, orDash(result.Backend), gatewaySuffix(result.Gateway))
+	okCount := 0
+	var nonOK []cliHostCheck
 	for _, check := range result.HostChecks {
-		label := check.Name
-		if check.Subject != "" && check.Subject != "daemon" {
-			label = check.Subject + "/" + check.Name
+		if check.Level == "ok" {
+			okCount++
+			continue
 		}
-		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  %-4s  %-24s %s\n", check.Level, label, check.Message)
-		if check.Level != "ok" && check.Fix != "" {
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "        fix: %s\n", check.Fix)
+		nonOK = append(nonOK, check)
+	}
+	if options.verbose {
+		for _, check := range result.HostChecks {
+			label := check.Name
+			if check.Subject != "" && check.Subject != "daemon" {
+				label = check.Subject + "/" + check.Name
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  %-4s  %-24s %s\n", check.Level, label, check.Message)
+			if check.Level != "ok" && check.Fix != "" {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "        fix: %s\n", check.Fix)
+			}
+		}
+	} else {
+		if okCount > 0 {
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  ok    %d host check(s) passed (use --verbose to list)\n", okCount)
+		}
+		for _, check := range nonOK {
+			label := check.Name
+			if check.Subject != "" && check.Subject != "daemon" {
+				label = check.Subject + "/" + check.Name
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  %-4s  %-24s %s\n", check.Level, label, check.Message)
+			if check.Fix != "" {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "        fix: %s\n", check.Fix)
+			}
 		}
 	}
 	if result.BackendError != "" {

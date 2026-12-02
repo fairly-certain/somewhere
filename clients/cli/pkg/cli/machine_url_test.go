@@ -202,7 +202,7 @@ func TestMachineCreateAndDestroyForwardProviderInstance(t *testing.T) {
 	if capName != "machine.create.v1" || createArgs["instance"] != "boat-app-small" || createArgs["machine"] != "boat-app-small/ui-check" {
 		t.Fatalf("unexpected create intent %s: %+v", capName, createArgs)
 	}
-	if strings.TrimSpace(stdout) != "created boat-app-small/ui-check" {
+	if !strings.HasPrefix(stdout, "created boat-app-small/ui-check\n") || !strings.Contains(stdout, "Next:") {
 		t.Fatalf("unexpected create stdout: %q", stdout)
 	}
 

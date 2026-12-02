@@ -503,9 +503,22 @@ func TestDoctorSurfacesAllReadinessSubjectsAndFixes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("doctor failed: %v", err)
 	}
-	for _, want := range []string{"daemon healthy", "fail", "gateway unreachable", "fix: forge vpn connect", "warn", "faulted after 5 resumes"} {
+	for _, want := range []string{"1 host check(s) passed", "fail", "gateway unreachable", "fix: forge vpn connect", "warn", "faulted after 5 resumes"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("doctor output missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "daemon healthy") {
+		t.Fatalf("doctor default output should summarize ok checks rather than listing them:\n%s", out)
+	}
+
+	verboseOut, _, err := f.run("", "doctor", "--verbose")
+	if err != nil {
+		t.Fatalf("doctor --verbose failed: %v", err)
+	}
+	for _, want := range []string{"daemon healthy", "fail", "gateway unreachable", "fix: forge vpn connect", "warn", "faulted after 5 resumes"} {
+		if !strings.Contains(verboseOut, want) {
+			t.Fatalf("doctor --verbose output missing %q:\n%s", want, verboseOut)
 		}
 	}
 }

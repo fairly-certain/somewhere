@@ -213,6 +213,7 @@ var commandClasses = map[string]commandClass{
 	"operation answer":                    classDaemon,
 	"operation cancel":                    classDaemon,
 	"operation export":                    classDaemon,
+	"operation follow":                    classDaemon,
 	"operation migrate":                   classDaemon,
 	"operation queue":                     classDaemon,
 	"operation resume":                    classDaemon,

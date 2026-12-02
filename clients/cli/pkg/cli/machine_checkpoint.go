@@ -28,6 +28,7 @@ func newMachineRevert(options *globalOptions, daemon daemonPaths) *cobra.Command
 	var f checkpointFlags
 	var checkpoint string
 	var start bool
+	var yes bool
 	command := &cobra.Command{
 		Use: "revert <machine>", Short: "Put a machine back to a sealed checkpoint in place", Args: cobra.ExactArgs(1),
 		Long: `Submits machine.revert.v1 to swd and follows it. The daemon reads the checkpoint (the machine's last seal
@@ -35,6 +36,19 @@ unless --checkpoint names one), stops the machine, restores its disk from the ca
 again when it ran before or --start is given. The machine keeps its name. The capture is of the disk only, so a
 database in it recovers as after a crash.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			targetDesc := "its last sealed checkpoint"
+			if checkpoint != "" {
+				targetDesc = "checkpoint " + checkpoint
+			}
+			cliName := "sw"
+			if root := cmd.Root(); root != nil && strings.TrimSpace(root.Name()) != "" {
+				cliName = root.Name()
+			}
+			prompt := fmt.Sprintf("Revert %s disk state in place to %s (changes since that checkpoint will be overwritten)?", args[0], targetDesc)
+			hint := fmt.Sprintf("Re-run with `%s machine revert %s --yes` to skip interactive confirmation.", cliName, args[0])
+			if err := confirmDestructiveAction(cmd, options.format, yes, prompt, hint); err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
 			arguments := map[string]any{"machine": args[0]}
 			if checkpoint != "" {
 				arguments["checkpoint"] = checkpoint
@@ -47,6 +61,7 @@ database in it recovers as after a crash.`,
 	}
 	command.Flags().StringVar(&checkpoint, "checkpoint", "", "The sealed machine.checkpoint.v1 Operation to revert to (default: the machine's last seal)")
 	command.Flags().BoolVar(&start, "start", false, "Start the machine after the revert even if it was stopped")
+	command.Flags().BoolVar(&yes, "yes", false, "Skip interactive confirmation before overwriting disk state")
 	f.bind(command)
 	return command
 }

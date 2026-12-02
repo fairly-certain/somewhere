@@ -148,10 +148,22 @@ func buildDynamicCommand(leafName string, entry contract.CapabilityDescriptor, s
 		return propNames[i] < propNames[j]
 	})
 
+	var requiredLabels []string
+	for _, p := range positionals {
+		if required[p] {
+			requiredLabels = append(requiredLabels, "<"+p+">")
+		}
+	}
 	for _, name := range propNames {
 		propSchema, _ := props[name].(map[string]any)
 		binding := registerSchemaFlag(cmd, usedFlags, name, propSchema, required[name])
 		bindings = append(bindings, binding)
+		if required[name] {
+			requiredLabels = append(requiredLabels, "--"+binding.flagName)
+		}
+	}
+	if len(requiredLabels) > 0 {
+		cmd.Long += "\n\nRequired: " + strings.Join(requiredLabels, ", ")
 	}
 
 	return cmd
@@ -266,12 +278,14 @@ func registerSchemaFlag(cmd *cobra.Command, usedFlags map[string]bool, propName 
 			desc += " (" + suffix + ")"
 		}
 	}
-	if isRequired {
-		if desc == "" {
-			desc = "required"
-		} else {
-			desc += " [required]"
+	appendRequired := func(d string) string {
+		if !isRequired {
+			return d
 		}
+		if d == "" {
+			return "[required]"
+		}
+		return d + " [required]"
 	}
 
 	pType := propertyType(prop)
@@ -280,22 +294,22 @@ func registerSchemaFlag(cmd *cobra.Command, usedFlags map[string]bool, propName 
 	case "boolean":
 		flagName := allocateSchemaFlagName(usedFlags, propName, false)
 		v := new(bool)
-		cmd.Flags().BoolVar(v, flagName, false, desc)
+		cmd.Flags().BoolVar(v, flagName, false, appendRequired(desc))
 		return dynamicFlagBinding{propName: propName, flagName: flagName, kind: "bool", boolVal: v}
 	case "integer":
 		flagName := allocateSchemaFlagName(usedFlags, propName, false)
 		v := new(int64)
-		cmd.Flags().Int64Var(v, flagName, 0, desc)
+		cmd.Flags().Int64Var(v, flagName, 0, appendRequired(desc))
 		return dynamicFlagBinding{propName: propName, flagName: flagName, kind: "int", intVal: v}
 	case "number":
 		flagName := allocateSchemaFlagName(usedFlags, propName, false)
 		v := new(float64)
-		cmd.Flags().Float64Var(v, flagName, 0, desc)
+		cmd.Flags().Float64Var(v, flagName, 0, appendRequired(desc))
 		return dynamicFlagBinding{propName: propName, flagName: flagName, kind: "float", floatVal: v}
 	case "string":
 		flagName := allocateSchemaFlagName(usedFlags, propName, false)
 		v := new(string)
-		cmd.Flags().StringVar(v, flagName, "", desc)
+		cmd.Flags().StringVar(v, flagName, "", appendRequired(desc))
 		if len(enumVals) > 0 {
 			vals := append([]string(nil), enumVals...)
 			_ = cmd.RegisterFlagCompletionFunc(flagName, func(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
@@ -310,7 +324,7 @@ func registerSchemaFlag(cmd *cobra.Command, usedFlags map[string]bool, propName 
 		case "string", "integer", "number", "boolean":
 			flagName := allocateSchemaFlagName(usedFlags, propName, false)
 			v := new([]string)
-			cmd.Flags().StringArrayVar(v, flagName, nil, desc)
+			cmd.Flags().StringArrayVar(v, flagName, nil, appendRequired(desc))
 			return dynamicFlagBinding{propName: propName, flagName: flagName, kind: "array-" + itemType, arrVal: v}
 		}
 	}
@@ -322,7 +336,7 @@ func registerSchemaFlag(cmd *cobra.Command, usedFlags map[string]bool, propName 
 	} else {
 		desc += " (JSON)"
 	}
-	cmd.Flags().StringVar(v, jsonFlag, "", desc)
+	cmd.Flags().StringVar(v, jsonFlag, "", appendRequired(desc))
 	return dynamicFlagBinding{propName: propName, flagName: jsonFlag, kind: "json", strVal: v}
 }
 

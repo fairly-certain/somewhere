@@ -470,7 +470,11 @@ func (v machinesView) resolve(name, host, localName string) (viewMachine, error)
 		if host != "" {
 			where = host + " in the machines View"
 		}
-		return viewMachine{}, clierror.New("SW_RESOURCE_UNKNOWN", where+" has no machine "+name).WithHint("`sw fleet` lists the machines the daemon reads.")
+		ce := clierror.New("SW_RESOURCE_UNKNOWN", where+" has no machine "+name).WithHint("`sw fleet` lists the machines the daemon reads.")
+		if suggestions := v.suggestMachineNames(name, host, localName, 3); len(suggestions) > 0 {
+			ce = ce.WithSuggestions(suggestions...)
+		}
+		return viewMachine{}, ce
 	}
 	var names []string
 	for _, row := range found {
@@ -478,6 +482,120 @@ func (v machinesView) resolve(name, host, localName string) (viewMachine, error)
 	}
 	return viewMachine{}, clierror.New("SW_MACHINE_AMBIGUOUS", name+" names "+strings.Join(names, " and ")).
 		WithHint("Name the host with --host, or the machine as provider/name.")
+}
+
+// suggestMachineNames returns up to limit close machine names from v (optionally filtered to host)
+// ranked by prefix match, substring match, and Levenshtein edit distance.
+func (v machinesView) suggestMachineNames(target, host, localName string, limit int) []string {
+	if limit <= 0 || strings.TrimSpace(target) == "" {
+		return nil
+	}
+	needle := strings.ToLower(strings.TrimSpace(target))
+	altNeedle := strings.ToLower(reference.Machine(strings.TrimSpace(target)))
+	wantQualified := strings.Contains(needle, "/")
+
+	type scored struct {
+		name  string
+		score int
+	}
+	seen := map[string]bool{}
+	var candidates []scored
+
+	scoreOne := func(display string) {
+		if display == "" || seen[display] {
+			return
+		}
+		seen[display] = true
+		lower := strings.ToLower(display)
+		best := -1
+		for _, q := range []string{needle, altNeedle} {
+			if q == "" {
+				continue
+			}
+			s := -1
+			switch {
+			case strings.HasPrefix(lower, q):
+				s = 0
+			case strings.Contains(lower, q) || (len(lower) >= 3 && strings.Contains(q, lower)):
+				s = 1
+			default:
+				maxDist := min(3, max(2, len(q)/3))
+				if d := levenshteinDistance(q, lower); d <= maxDist {
+					s = 2 + d
+				}
+			}
+			if s >= 0 && (best < 0 || s < best) {
+				best = s
+			}
+		}
+		if best >= 0 {
+			candidates = append(candidates, scored{name: display, score: best})
+		}
+	}
+
+	for _, instance := range v.order {
+		if host != "" && v.hostOf(instance, localName) != host {
+			continue
+		}
+		for _, row := range v.rows {
+			if row.Source != instance {
+				continue
+			}
+			if wantQualified {
+				if row.ProviderInstance != "" && row.Fleet.Name != "" {
+					scoreOne(row.ProviderInstance + "/" + row.Fleet.Name)
+				}
+				scoreOne(row.Machine)
+			} else {
+				scoreOne(cmpOr(row.Fleet.Name, row.Machine))
+			}
+		}
+	}
+
+	slices.SortFunc(candidates, func(a, b scored) int {
+		if a.score != b.score {
+			return a.score - b.score
+		}
+		if len(a.name) != len(b.name) {
+			return len(a.name) - len(b.name)
+		}
+		return strings.Compare(a.name, b.name)
+	})
+	if len(candidates) > limit {
+		candidates = candidates[:limit]
+	}
+	out := make([]string, len(candidates))
+	for i, c := range candidates {
+		out[i] = c.name
+	}
+	return out
+}
+
+func levenshteinDistance(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	if len(rb) == 0 {
+		return len(ra)
+	}
+	prev := make([]int, len(rb)+1)
+	curr := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		curr[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			curr[j] = min(prev[j]+1, min(curr[j-1]+1, prev[j-1]+cost))
+		}
+		prev, curr = curr, prev
+	}
+	return prev[len(rb)]
 }
 
 // rowMatchesName reports whether a machines View row matches a user-supplied

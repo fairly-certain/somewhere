@@ -172,7 +172,7 @@ func TestW2R12AbstractDomainCacheAndLegacySpellings(t *testing.T) {
 			IntentDir:         f.intentsDir,
 			MountRegistry:     true,
 			RegistryCachePath: cachePath,
-			StartupArgs:       []string{"--context", "beta", "version"},
+			StartupArgs:       []string{"--context", "beta", "--help"},
 		})
 		if findChildCommand(cmd, "alpha-only") != nil {
 			t.Fatal("untagged cache must refresh online for 'beta' and drop alpha-only even when cursors match")

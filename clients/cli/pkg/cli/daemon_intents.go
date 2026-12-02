@@ -131,7 +131,7 @@ func (d daemonAccess) reconcile(ctx context.Context) error {
 	if err != nil || len(pending) == 0 {
 		return err
 	}
-	now, err := d.client.authority(ctx)
+	now, err := d.client.freshAuthority(ctx)
 	if err != nil {
 		return err
 	}
@@ -237,7 +237,7 @@ func (d daemonAccess) send(ctx context.Context, in contract.Intent) (contract.Op
 			return contract.Operation{}, false, ctx.Err()
 		case <-time.After(200 * time.Millisecond):
 		}
-		now, err := d.client.authority(ctx)
+		now, err := d.client.freshAuthority(ctx)
 		if err != nil {
 			continue
 		}

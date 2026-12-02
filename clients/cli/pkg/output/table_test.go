@@ -139,3 +139,57 @@ func TestHumanTableOutcomeColours(t *testing.T) {
 		}
 	}
 }
+
+func TestHumanTableAutoDetailsBelow60ColsAndReadinessStyling(t *testing.T) {
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("NO_COLOR", "")
+
+	t.Run("auto-falls back to details layout when terminal width < 60", func(t *testing.T) {
+		master, slave, err := pty.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = master.Close(); _ = slave.Close() }()
+		if err := pty.Setsize(slave, &pty.Winsize{Cols: 50, Rows: 24}); err != nil {
+			t.Fatal(err)
+		}
+		out := &terminalCapture{fd: slave.Fd()}
+		// Notice WithDetails() is NOT called — width < 60 auto-triggers details mode.
+		table := NewHumanTable(out, false, "SERVICE", "WORKSPACE", "READINESS")
+		table.AddRow("api", "boat/app", "ready")
+		table.AddRow("web", "boat/app", "listening")
+		if err := table.Render(); err != nil {
+			t.Fatal(err)
+		}
+		plain := ansi.Strip(out.String())
+		// In details layout, each column header appears on its own labelled line per record.
+		if !strings.Contains(plain, "SERVICE    api") || !strings.Contains(plain, "READINESS  ready") || !strings.Contains(plain, "READINESS  listening") {
+			t.Fatalf("expected auto-details layout at 50 cols, got:\n%s", plain)
+		}
+	})
+
+	t.Run("READINESS column styles ready green and listening yellow", func(t *testing.T) {
+		master, slave, err := pty.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = master.Close(); _ = slave.Close() }()
+		if err := pty.Setsize(slave, &pty.Winsize{Cols: 100, Rows: 24}); err != nil {
+			t.Fatal(err)
+		}
+		out := &terminalCapture{fd: slave.Fd()}
+		table := NewHumanTable(out, false, "SERVICE", "READINESS")
+		table.AddRow("api", "ready")
+		table.AddRow("web", "listening")
+		table.AddRow("db", "unhealthy")
+		if err := table.Render(); err != nil {
+			t.Fatal(err)
+		}
+		rendered := out.String()
+		for _, want := range []string{"\x1b[92mready", "\x1b[93mlistening", "\x1b[91munhealthy"} {
+			if !strings.Contains(rendered, want) {
+				t.Fatalf("missing readiness colour %q in %q", want, rendered)
+			}
+		}
+	})
+}

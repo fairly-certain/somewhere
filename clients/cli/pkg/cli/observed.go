@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -250,7 +251,7 @@ func awsRows(w io.Writer, sessions []contract.AWSSession) error {
 // answer's arguments.
 func followWrite(cmd *cobra.Command, access daemonAccess, op contract.Operation, authority string, answer func(*contract.Interaction) (map[string]any, error)) (contract.Operation, error) {
 	client := access.client
-	return client.followAnswering(cmd.Context(), op.ID, authority, func(op contract.Operation, attempt string, interaction *contract.Interaction) error {
+	return followWithTwoStageInterrupt(cmd.Context(), cmd, client, op.ID, authority, nil, func(op contract.Operation, attempt string, interaction *contract.Interaction) error {
 		if interaction == nil {
 			return askInTerminal(cmd, client, op, attempt)
 		}
@@ -328,25 +329,56 @@ func askInTerminal(cmd *cobra.Command, client daemonClient, op contract.Operatio
 	defer func() { _ = tty.Close() }()
 	stderr := cmd.ErrOrStderr()
 	saves := ""
-	if row, found := client.askRow(cmd.Context(), op.ID, attempt); found && row.SavePattern != nil && slices.Contains(row.Replies, "always") {
-		saves = *row.SavePattern
-	}
-	if saves == "" {
-		_, _ = fmt.Fprintf(stderr, "sw: swd asks before it runs %s. Allow it once? [y/N] ", op.Capability)
-	} else {
-		_, _ = fmt.Fprintf(stderr, "sw: swd asks before it runs %s.\nsw: always saves the approval %s.\nsw: Allow it once, or always? [y/a/N] ", op.Capability, saves)
-	}
-	var line string
-	_, _ = fmt.Fscanln(tty, &line)
-	reply := "reject"
-	switch strings.ToLower(strings.TrimSpace(line)) {
-	case "y", "yes":
-		reply = "once"
-	case "a", "always":
-		if saves != "" {
-			reply = "always"
-			_, _ = fmt.Fprintf(stderr, "sw: saving the approval %s\n", saves)
+	summary := ""
+	if row, found := client.askRow(cmd.Context(), op.ID, attempt); found {
+		summary = strings.TrimSpace(row.Summary)
+		if row.SavePattern != nil && slices.Contains(row.Replies, "always") {
+			saves = *row.SavePattern
 		}
+	}
+	if summary != "" {
+		_, _ = fmt.Fprintf(stderr, "sw: %s\n", summary)
+	}
+	reader := bufio.NewReader(tty)
+	var reply string
+	for {
+		if saves == "" {
+			_, _ = fmt.Fprintf(stderr, "sw: swd asks before it runs %s. Allow it once? [y/N] ", op.Capability)
+		} else {
+			_, _ = fmt.Fprintf(stderr, "sw: swd asks before it runs %s.\nsw: always saves the approval %s.\nsw: Allow it once, or always? [y/a/N] ", op.Capability, saves)
+		}
+		line, readErr := reader.ReadString('\n')
+		trimmed := strings.ToLower(strings.TrimSpace(line))
+		switch trimmed {
+		case "y", "yes":
+			reply = "once"
+		case "n", "no", "":
+			reply = "reject"
+		case "a", "always":
+			if saves != "" {
+				reply = "always"
+				_, _ = fmt.Fprintf(stderr, "sw: saving the approval %s\n", saves)
+			} else {
+				if readErr != nil {
+					reply = "reject"
+					break
+				}
+				_, _ = fmt.Fprintf(stderr, "sw: unrecognized input %q; please enter y or n.\n", strings.TrimSpace(line))
+				continue
+			}
+		default:
+			if readErr != nil {
+				reply = "reject"
+				break
+			}
+			choices := "y or n"
+			if saves != "" {
+				choices = "y, a, or n"
+			}
+			_, _ = fmt.Fprintf(stderr, "sw: unrecognized input %q; please enter %s.\n", strings.TrimSpace(line), choices)
+			continue
+		}
+		break
 	}
 	return refusedAt(client.answer(cmd.Context(), op.ID, attempt, map[string]any{"reply": reply}))
 }

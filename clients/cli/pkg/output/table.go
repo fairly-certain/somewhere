@@ -51,6 +51,8 @@ func (t *HumanTable) AddRow(cells ...string) {
 	t.rows = append(t.rows, cells)
 }
 
+const narrowDetailsThreshold = 60
+
 // Render writes the complete table and returns any output error.
 func (t *HumanTable) Render() error {
 	if len(t.headers) == 0 {
@@ -70,8 +72,12 @@ func (t *HumanTable) Render() error {
 		}
 		rows[rowIndex] = cells
 	}
-	if t.details && t.width > 0 && totalWidth(widths)+2*(len(widths)-1) > t.width && len(t.rows) > 0 {
-		return t.renderDetails(rows)
+	if len(t.rows) > 0 && t.width > 0 {
+		autoNarrow := t.width < narrowDetailsThreshold && len(widths) > 1
+		overflowDetails := t.details && totalWidth(widths)+2*(len(widths)-1) > t.width
+		if autoNarrow || overflowDetails {
+			return t.renderDetails(rows)
+		}
 	}
 	// Two spaces separate columns. Shrink the widest cells first, keeping even
 	// long ticket titles and Unicode text within the available display width.
@@ -125,7 +131,7 @@ func tableCellStyle(header, value string, heading, identity bool) lipgloss.Style
 		return style.Foreground(lipgloss.Color("8"))
 	}
 	switch strings.TrimSpace(header) {
-	case "STATE", "STATUS", "PROVISIONING", "BUILDS", "RESULT", "OUTCOME", "SCAN":
+	case "STATE", "STATUS", "READINESS", "PROVISIONING", "BUILDS", "RESULT", "OUTCOME", "SCAN":
 		state := strings.ToLower(value)
 		if strings.Contains(state, "stuck") {
 			return style.Foreground(lipgloss.Color("9"))
@@ -135,9 +141,9 @@ func tableCellStyle(header, value string, heading, identity bool) lipgloss.Style
 			return style.Foreground(lipgloss.Color("10"))
 		case "stopped", "inactive", "snapshot", "unknown", "unavailable", "skipped", "not wired":
 			return style.Foreground(lipgloss.Color("8"))
-		case "starting", "stopping", "pending", "stale", "drift", "warning", "degraded", "paused", "unstamped", "unverified", "would-sync", "queued", "building", "canceled", "unstable", "aborted", "not_built", "manual":
+		case "starting", "stopping", "pending", "listening", "warming", "probing", "stale", "drift", "warning", "degraded", "paused", "unstamped", "unverified", "would-sync", "queued", "building", "canceled", "unstable", "aborted", "not_built", "manual":
 			return style.Foreground(lipgloss.Color("11"))
-		case "error", "failed", "down", "broken", "missing", "invalid", "expired", "failure", "oom", "timeout", "network", "environment", "compile", "no pipelines", "no project":
+		case "error", "failed", "down", "broken", "missing", "invalid", "expired", "failure", "oom", "timeout", "network", "environment", "compile", "no pipelines", "no project", "unhealthy", "not ready":
 			return style.Foreground(lipgloss.Color("9"))
 		}
 	}

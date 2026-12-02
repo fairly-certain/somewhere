@@ -111,17 +111,23 @@ func newInitCommand(options *globalOptions) *cobra.Command {
 			if err != nil {
 				return printRefusal(cmd, options.format, err)
 			}
-			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
-			}
 			if options.format == output.Quiet {
 				return nil
+			}
+			if structured(options.format) {
+				return output.Encode(cmd.OutOrStdout(), options.format, res)
 			}
 			out := cmd.OutOrStdout()
 			_, _ = fmt.Fprintf(out, "Wrote %s (%d lines)\n", res.ManifestPath, res.LineCount)
 			_, _ = fmt.Fprintf(out, "Runtime: %s (%s)\n", res.Runtime.Kind, res.Runtime.Detail)
 			if res.MCPRegistered {
 				_, _ = fmt.Fprintf(out, "MCP: registered %s mcp serve --profile coding in %s\n", res.MCPBinary, res.MCPConfigPath)
+			}
+			cliName := cmpOr(cmd.Root().Name(), "sw")
+			if res.Runtime.Available {
+				_, _ = fmt.Fprintf(out, "Next: %s up --plan | %s up | %s doctor\n", cliName, cliName, cliName)
+			} else {
+				_, _ = fmt.Fprintf(out, "Next: start a local runtime and run `%s doctor`, then `%s up`\n", cliName, cliName)
 			}
 			return nil
 		},

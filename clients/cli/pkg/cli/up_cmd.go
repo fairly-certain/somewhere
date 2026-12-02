@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
@@ -28,6 +31,9 @@ type upResult struct {
 	CostBanner string   `json:"cost_banner" yaml:"cost_banner"`
 	Services   []string `json:"services,omitempty" yaml:"services,omitempty"`
 	Synced     int      `json:"synced_files,omitempty" yaml:"synced_files,omitempty"`
+	URLs       []string `json:"urls,omitempty" yaml:"urls,omitempty"`
+	ElapsedMs  int64    `json:"elapsed_ms,omitempty" yaml:"elapsed_ms,omitempty"`
+	Pending    bool     `json:"pending,omitempty" yaml:"pending,omitempty"`
 }
 
 func newUpCommand(options *globalOptions, daemon daemonPaths, syncRunner runner.Runner) *cobra.Command {
@@ -187,8 +193,20 @@ func runUpProjectManifest(
 			return printRefusal(cmd, options.format, err)
 		}
 		plan.Mode = "diff"
-		return output.Encode(cmd.OutOrStdout(), output.JSON, plan)
+		planProvider := cmpOr(preferredProvider, "auto")
+		var planRate float64
+		if access, openErr := daemon.openAtDir(cmd, workDir); openErr == nil {
+			if resolvedProv, resolvedRate, matched := resolveWorkspaceProvider(cmd.Context(), access, preferredProvider); matched && resolvedProv != "" {
+				planProvider = resolvedProv
+				planRate = resolvedRate
+			}
+		}
+		return renderUpPlan(cmd, options, plan, planTarget, planProvider, planRate)
 	}
+
+	startedAt := time.Now()
+	progress := newTTYProgress(cmd, options.format)
+	defer progress.Clear()
 
 	// Open daemon once against workDir so HTTP X-Sw-Context == access.contextName == PlanTrust.Context.
 	access, err := daemon.openAtDir(cmd, workDir)
@@ -202,8 +220,16 @@ func runUpProjectManifest(
 		return printRefusal(cmd, options.format, err)
 	}
 
+	totalSteps := 3
+	if plan.Trust != nil {
+		totalSteps++
+	}
+	step := 0
+
 	// Step 1: Enforce [requires] trust gate BEFORE creating machines or syncing files.
 	if plan.Trust != nil {
+		step++
+		progress.Phase(step, totalSteps, "Checking workspace trust gates")
 		trustPlan := config.SwPlanV1{
 			Version: config.SwPlanVersion,
 			PlanID:  plan.PlanID + ":trust",
@@ -225,6 +251,8 @@ func runUpProjectManifest(
 	}
 
 	// Step 2: Ensure the workspace machine exists and is running.
+	step++
+	progress.Phase(step, totalSteps, "Starting workspace machine "+machineSlug)
 	ensuredMachine, providerName, rate, ensureOp, pending, err := ensureWorkspaceMachine(
 		cmd, options, access, machineSlug, preferredProvider, manifest.Workspace, false, "", noWait,
 	)
@@ -232,6 +260,7 @@ func runUpProjectManifest(
 		return printRefusal(cmd, options.format, err)
 	}
 	if pending {
+		progress.Clear()
 		return renderUpResult(cmd, options, upResult{
 			Mode:       "project",
 			Target:     ensuredMachine,
@@ -240,11 +269,15 @@ func runUpProjectManifest(
 			Operation:  ensureOp,
 			CostBanner: formatCostBanner(providerName, rate, cmd.Root().Name()),
 			Services:   services,
+			ElapsedMs:  time.Since(startedAt).Milliseconds(),
+			Pending:    true,
 		})
 	}
 
 	// Step 3: Sync the local project directory into the guest workspace and align
 	// effective Workdir + per-service relative Cwd onto the synced checkout.
+	step++
+	progress.Phase(step, totalSteps, "Syncing project files to "+ensuredMachine)
 	syncDir, _ := resolveGuestProjectDirs(manifest, discovered.Root)
 	syncedFiles, err := syncProjectDirectoryOverDaemon(cmd.Context(), access, syncRunner, options, ensuredMachine, syncDir, discovered.Root)
 	if err != nil {
@@ -261,6 +294,8 @@ func runUpProjectManifest(
 		return printRefusal(cmd, options.format, err)
 	}
 	if len(finalPlan.Steps) > 0 {
+		step++
+		progress.Phase(step, totalSteps, "Applying setup and service plan")
 		args, encErr := encodeStructMap(finalPlan)
 		if encErr != nil {
 			return printRefusal(cmd, options.format, encErr)
@@ -272,6 +307,8 @@ func runUpProjectManifest(
 		opID = op.ID
 	}
 
+	urls := collectReadyURLsForMachine(cmd.Context(), access.client, ensuredMachine)
+	progress.Clear()
 	return renderUpResult(cmd, options, upResult{
 		Mode:       "project",
 		Target:     ensuredMachine,
@@ -281,6 +318,9 @@ func runUpProjectManifest(
 		CostBanner: formatCostBanner(providerName, rate, cmd.Root().Name()),
 		Services:   services,
 		Synced:     syncedFiles,
+		URLs:       urls,
+		ElapsedMs:  time.Since(startedAt).Milliseconds(),
+		Pending:    noWait,
 	})
 }
 
@@ -313,6 +353,7 @@ func runUpAdHoc(
 	}
 
 	if planOnly {
+		planTarget := chosen.Instance + "/" + wsName
 		plan := config.SwPlanV1{
 			Version: config.SwPlanVersion,
 			PlanID:  "adhoc:" + wsName,
@@ -324,15 +365,20 @@ func runUpAdHoc(
 					EffectClass: "idempotent_write",
 					After:       []string{},
 					Arguments: map[string]any{
-						"machine":  chosen.Instance + "/" + wsName,
+						"machine":  planTarget,
 						"instance": chosen.Instance,
 					},
 				},
 			},
 		}
-		return output.Encode(cmd.OutOrStdout(), output.JSON, plan)
+		return renderUpPlan(cmd, options, plan, planTarget, chosen.Instance, 0)
 	}
 
+	startedAt := time.Now()
+	progress := newTTYProgress(cmd, options.format)
+	defer progress.Clear()
+
+	progress.Phase(1, 2, "Starting local sandbox "+wsName)
 	ensuredMachine, _, _, opID, pending, err := ensureWorkspaceMachine(
 		cmd, options, access, wsName, chosen.Instance, config.ProjectWorkspace{}, true, key, noWait,
 	)
@@ -340,6 +386,7 @@ func runUpAdHoc(
 		return printRefusal(cmd, options.format, err)
 	}
 	if pending {
+		progress.Clear()
 		return renderUpResult(cmd, options, upResult{
 			Mode:       "adhoc",
 			Target:     ensuredMachine,
@@ -347,8 +394,11 @@ func runUpAdHoc(
 			RatePerHr:  0,
 			Operation:  opID,
 			CostBanner: formatCostBanner(chosen.Instance, 0, cmd.Root().Name()),
+			ElapsedMs:  time.Since(startedAt).Milliseconds(),
+			Pending:    true,
 		})
 	}
+	progress.Phase(2, 2, "Syncing project files to "+ensuredMachine)
 	guestDir := "/workspace/" + wsName
 	syncedFiles, err := syncProjectDirectoryOverDaemon(cmd.Context(), access, syncRunner, options, ensuredMachine, guestDir, repoRoot)
 	if err != nil {
@@ -358,6 +408,8 @@ func runUpAdHoc(
 		return printRefusal(cmd, options.format, err)
 	}
 
+	urls := collectReadyURLsForMachine(cmd.Context(), access.client, ensuredMachine)
+	progress.Clear()
 	return renderUpResult(cmd, options, upResult{
 		Mode:       "adhoc",
 		Target:     ensuredMachine,
@@ -366,6 +418,8 @@ func runUpAdHoc(
 		Operation:  opID,
 		CostBanner: formatCostBanner(chosen.Instance, 0, cmd.Root().Name()),
 		Synced:     syncedFiles,
+		URLs:       urls,
+		ElapsedMs:  time.Since(startedAt).Milliseconds(),
 	})
 }
 
@@ -396,6 +450,9 @@ func runUpClaimTarget(
 		if err != nil {
 			return printRefusal(cmd, options.format, err)
 		}
+		if options.format == output.Quiet {
+			return nil
+		}
 		if structured(options.format) {
 			return output.Encode(cmd.OutOrStdout(), options.format, op)
 		}
@@ -406,6 +463,7 @@ func runUpClaimTarget(
 		return err
 	}
 
+	startedAt := time.Now()
 	args := map[string]any{"ticket": target}
 	if strings.TrimSpace(providerFlag) != "" {
 		args["on"] = strings.TrimSpace(providerFlag)
@@ -425,6 +483,8 @@ func runUpClaimTarget(
 		RatePerHr:  rate,
 		Operation:  op.ID,
 		CostBanner: formatCostBanner(providerName, rate, cmd.Root().Name()),
+		ElapsedMs:  time.Since(startedAt).Milliseconds(),
+		Pending:    noWait && !terminal(op.State),
 	})
 }
 
@@ -456,8 +516,10 @@ func submitAndFollowUp(
 	if noWait {
 		return op, nil
 	}
-	settled, err := access.client.followAnsweringPlan(
+	settled, err := followWithTwoStageInterrupt(
 		cmd.Context(),
+		cmd,
+		access.client,
 		op.ID,
 		authority,
 		streamEntries(cmd, options.format),
@@ -477,20 +539,188 @@ func submitAndFollowUp(
 	return settled, nil
 }
 
-func renderUpResult(cmd *cobra.Command, options *globalOptions, res upResult) error {
-	if structured(options.format) {
-		return output.Encode(cmd.OutOrStdout(), options.format, res)
-	}
+func renderUpPlan(cmd *cobra.Command, options *globalOptions, plan config.SwPlanV1, target, provider string, rate float64) error {
 	if options.format == output.Quiet {
 		return nil
 	}
-	_, err := fmt.Fprintln(cmd.OutOrStdout(), res.CostBanner)
-	return err
+	if structured(options.format) {
+		return output.Encode(cmd.OutOrStdout(), options.format, plan)
+	}
+	out := cmd.OutOrStdout()
+	cliName := "sw"
+	if cmd != nil && cmd.Root() != nil && strings.TrimSpace(cmd.Root().Name()) != "" {
+		cliName = cmd.Root().Name()
+	}
+	_, _ = fmt.Fprintf(out, "Plan: %s (target: %s, provider: %s, est. $%.2f/hr)\n", plan.PlanID, cmpOr(target, "-"), cmpOr(provider, "auto"), rate)
+	if plan.Trust != nil {
+		var gates []string
+		if len(plan.Trust.Destinations) > 0 {
+			gates = append(gates, "destinations="+strings.Join(plan.Trust.Destinations, ","))
+		}
+		if len(plan.Trust.Secrets) > 0 {
+			gates = append(gates, "secrets="+strings.Join(plan.Trust.Secrets, ","))
+		}
+		if plan.Trust.VPN != nil && (plan.Trust.VPN.Enabled || plan.Trust.VPN.Profile != "") {
+			if plan.Trust.VPN.Profile != "" {
+				gates = append(gates, "vpn="+plan.Trust.VPN.Profile)
+			} else {
+				gates = append(gates, "vpn=required")
+			}
+		}
+		if len(plan.Trust.Network) > 0 {
+			gates = append(gates, "network="+strings.Join(plan.Trust.Network, ","))
+		}
+		if len(plan.Trust.Providers) > 0 {
+			gates = append(gates, "providers="+strings.Join(plan.Trust.Providers, ","))
+		}
+		if len(plan.Trust.Bundles) > 0 {
+			gates = append(gates, "bundles="+strings.Join(plan.Trust.Bundles, ","))
+		}
+		if len(gates) > 0 {
+			_, _ = fmt.Fprintf(out, "Gates (context: %s): %s\n", cmpOr(plan.Trust.Context, "default"), strings.Join(gates, "  "))
+		} else {
+			_, _ = fmt.Fprintf(out, "Gates (context: %s): trust verification\n", cmpOr(plan.Trust.Context, "default"))
+		}
+	}
+	if len(plan.Steps) == 0 {
+		_, _ = fmt.Fprintln(out, "Steps: none")
+	} else {
+		table := output.NewHumanTable(out, options.noColor, "STEP", "CAPABILITY", "EFFECT", "AFTER", "DETAIL")
+		for _, step := range plan.Steps {
+			after := "-"
+			if len(step.After) > 0 {
+				after = strings.Join(step.After, ", ")
+			}
+			detail := summarizePlanStepDetail(step)
+			table.AddRow(step.ID, step.Capability, cmpOr(step.EffectClass, "-"), after, detail)
+		}
+		if err := table.Render(); err != nil {
+			return err
+		}
+	}
+	_, _ = fmt.Fprintf(out, "Next: %s up | %s up --plan -o json\n", cliName, cliName)
+	return nil
+}
+
+func summarizePlanStepDetail(step config.PlanStep) string {
+	var parts []string
+	if svc, ok := step.Arguments["service"].(string); ok && svc != "" {
+		parts = append(parts, "service="+svc)
+	}
+	if m, ok := step.Arguments["machine"].(string); ok && m != "" {
+		parts = append(parts, "machine="+m)
+	}
+	if cwd, ok := step.Arguments["cwd"].(string); ok && cwd != "" {
+		parts = append(parts, "cwd="+cwd)
+	}
+	if len(parts) == 0 {
+		return "-"
+	}
+	return strings.Join(parts, " ")
+}
+
+func collectReadyURLsForMachine(ctx context.Context, client daemonClient, machine string) []string {
+	if strings.TrimSpace(machine) == "" {
+		return nil
+	}
+	read, err := client.view(ctx, viewEndpoints)
+	if err != nil {
+		return nil
+	}
+	_, bare, hasSlash := strings.Cut(machine, "/")
+	if !hasSlash {
+		bare = machine
+	}
+	seen := map[string]bool{}
+	var urls []string
+	for _, raw := range read.Rows {
+		var env struct {
+			Current ingressServiceEndpoint `json:"current"`
+		}
+		var ep ingressServiceEndpoint
+		if json.Unmarshal(raw, &env) == nil && env.Current.Machine != "" {
+			ep = env.Current
+		} else if json.Unmarshal(raw, &ep) != nil {
+			continue
+		}
+		if ep.Machine != machine && ep.Machine != bare {
+			continue
+		}
+		u := projectPinnedURL(ep, true)
+		if u == "" {
+			u = projectEndpointURL(ep, true)
+		}
+		if u != "" && !seen[u] {
+			seen[u] = true
+			urls = append(urls, u)
+		}
+	}
+	sort.Strings(urls)
+	return urls
+}
+
+func formatElapsedDuration(ms int64) string {
+	if ms < 1000 {
+		return fmt.Sprintf("%dms", ms)
+	}
+	d := time.Duration(ms) * time.Millisecond
+	if d < time.Minute {
+		return fmt.Sprintf("%.1fs", d.Seconds())
+	}
+	return d.Round(time.Second).String()
+}
+
+func renderUpResult(cmd *cobra.Command, options *globalOptions, res upResult) error {
+	if options.format == output.Quiet {
+		return nil
+	}
+	if structured(options.format) {
+		return output.Encode(cmd.OutOrStdout(), options.format, res)
+	}
+	out := cmd.OutOrStdout()
+	cliName := "sw"
+	if cmd != nil && cmd.Root() != nil && strings.TrimSpace(cmd.Root().Name()) != "" {
+		cliName = cmd.Root().Name()
+	}
+	statusWord := "Ready"
+	if res.Pending {
+		statusWord = "Started"
+	}
+	summaryParts := []string{cmpOr(res.Provider, "local"), fmt.Sprintf("$%.2f/hr", res.RatePerHr)}
+	if res.Synced > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("synced %d files", res.Synced))
+	}
+	if res.ElapsedMs > 0 {
+		summaryParts = append(summaryParts, formatElapsedDuration(res.ElapsedMs))
+	}
+	_, _ = fmt.Fprintf(out, "%s: %s (%s)\n", statusWord, res.Target, strings.Join(summaryParts, ", "))
+	if _, err := fmt.Fprintln(out, res.CostBanner); err != nil {
+		return err
+	}
+	if len(res.URLs) > 0 {
+		_, _ = fmt.Fprintln(out, "URLs:")
+		for _, u := range res.URLs {
+			_, _ = fmt.Fprintf(out, "  %s\n", u)
+		}
+	}
+	if res.Pending && res.Operation != "" {
+		_, _ = fmt.Fprintf(out, "Next: %s operation follow %s | %s status\n", cliName, res.Operation, cliName)
+		return nil
+	}
+	nextSteps := []string{
+		fmt.Sprintf("%s sh %s", cliName, res.Target),
+	}
+	if len(res.URLs) > 0 || len(res.Services) > 0 {
+		nextSteps = append(nextSteps, fmt.Sprintf("%s open", cliName))
+	}
+	nextSteps = append(nextSteps, fmt.Sprintf("%s status", cliName), fmt.Sprintf("%s down", cliName))
+	_, _ = fmt.Fprintf(out, "Next: %s\n", strings.Join(nextSteps, " | "))
+	return nil
 }
 
 func formatCostBanner(provider string, usdPerHour float64, cliName string) string {
 	if strings.TrimSpace(cliName) == "" {
-		cliName = "forge"
+		cliName = "sw"
 	}
 	if strings.TrimSpace(provider) == "" {
 		provider = "local"

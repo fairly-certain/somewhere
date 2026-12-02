@@ -295,8 +295,8 @@ func TestW2R4SingleContextAnchorAndFullstackServiceCwdAlignment(t *testing.T) {
 			{"current": map[string]any{"instance": "docker", "kind": "docker", "health": "ok", "primary": true, "economics": map[string]any{"billing_model": "local_free"}}},
 		}
 
-		// 1. up --plan aligns both svc-api-ensure and svc-web-ensure cwd onto /workspace/fullstack-demo.
-		stdout, _, err := f.run(nil, "up", "--plan", "--dir", dir)
+		// 1. up --plan -o json aligns both svc-api-ensure and svc-web-ensure cwd onto /workspace/fullstack-demo.
+		stdout, _, err := f.run(nil, "up", "--plan", "--dir", dir, "-o", "json")
 		if err != nil {
 			t.Fatalf("up --plan on fullstack fixture failed: %v", err)
 		}
@@ -394,7 +394,7 @@ func TestW2R4SingleContextAnchorAndFullstackServiceCwdAlignment(t *testing.T) {
 		if err := os.Mkdir(filepath.Join(gitRepo, ".git"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		adHocOut, _, err := f.run(nil, "up", "--plan", "--dir", gitRepo)
+		adHocOut, _, err := f.run(nil, "up", "--plan", "--dir", gitRepo, "-o", "json")
 		if err != nil {
 			t.Fatalf("ad-hoc up --plan failed: %v", err)
 		}

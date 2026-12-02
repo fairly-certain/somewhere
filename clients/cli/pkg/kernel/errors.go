@@ -74,18 +74,32 @@ type Action struct {
 // Hint says what to do next when the message alone does not, and Actions what a client
 // can offer to do it.
 type Error struct {
-	Code       ErrorCode           `json:"code"`
-	Reason     string              `json:"reason"`
-	Message    string              `json:"message"`
-	Hint       string              `json:"hint,omitempty"`
-	Actions    []Action            `json:"actions,omitempty"`
-	Generation *GenerationMismatch `json:"generation,omitempty"`
-	Intent     *IntentConflict     `json:"intent,omitempty"`
-	Undo       *UndoRefusal        `json:"undo,omitempty"`
-	Identity   *IdentityClaim      `json:"identity,omitempty"`
-	WhenBusy   *WhenBusyRefusal    `json:"when_busy,omitempty"`
-	Module     *ModuleRefusal      `json:"module,omitempty"`
-	Provider   *ProviderRefusal    `json:"provider,omitempty"`
+	Code         ErrorCode           `json:"code"`
+	Reason       string              `json:"reason"`
+	Message      string              `json:"message"`
+	Hint         string              `json:"hint,omitempty"`
+	Retryable    bool                `json:"retryable,omitempty"`
+	RetryAfterMs int64               `json:"retry_after_ms,omitempty"`
+	Actions      []Action            `json:"actions,omitempty"`
+	Generation   *GenerationMismatch `json:"generation,omitempty"`
+	Intent       *IntentConflict     `json:"intent,omitempty"`
+	Undo         *UndoRefusal        `json:"undo,omitempty"`
+	Identity     *IdentityClaim      `json:"identity,omitempty"`
+	WhenBusy     *WhenBusyRefusal    `json:"when_busy,omitempty"`
+	Module       *ModuleRefusal      `json:"module,omitempty"`
+	Provider     *ProviderRefusal    `json:"provider,omitempty"`
+}
+
+// WithRetryable annotates e with retryability metadata from a refusal or wire error payload.
+func (e *Error) WithRetryable(retryable bool, retryAfterMs int64) *Error {
+	if e == nil {
+		return nil
+	}
+	e.Retryable = retryable
+	if retryAfterMs > 0 {
+		e.RetryAfterMs = retryAfterMs
+	}
+	return e
 }
 
 // ProviderRefusal is the detail of a provider instance's refusal (compute.Refusal): the

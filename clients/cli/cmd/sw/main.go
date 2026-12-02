@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/signal"
-	"syscall"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/cli"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
@@ -18,7 +16,7 @@ func main() {
 // run delegates directly to the shared Somewhere CLI entrypoint while echoing
 // "sw" (or "somewhere" if invoked via that name) in help and usage output.
 func run() int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := cli.RunSignalContext(context.Background())
 	defer stop()
 
 	cmd := cli.NewRootCommand(cli.Dependencies{

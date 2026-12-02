@@ -230,7 +230,7 @@ func newAdminClaimListCommand(options *globalOptions, daemon daemonPaths) *cobra
 				return printRefusal(cmd, options.format, err)
 			}
 			return printObserved(cmd, options.format, view, func(w io.Writer) error {
-				return renderViewRowsTable(w, view.Rows, nil)
+				return renderViewRowsTable(w, options.noColor, view.Rows, nil)
 			})
 		},
 	}

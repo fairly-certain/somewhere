@@ -234,7 +234,7 @@ func TestDownResidualRateAndDirtyRemoteGuard(t *testing.T) {
 		fForce.operations = []contract.Operation{
 			{ID: "op_01JOFFLOADRUNNING00000001", Capability: capability.OffloadRunV1, State: contract.OperationStateRunning},
 		}
-		stdout, _, err := fForce.run(nil, "down", "demo", "--destroy", "--force")
+		stdout, _, err := fForce.run(nil, "down", "demo", "--destroy", "--force", "--yes")
 		if err != nil {
 			t.Fatalf("down --destroy --force failed: %v", err)
 		}
@@ -263,7 +263,7 @@ func TestDownResidualRateAndDirtyRemoteGuard(t *testing.T) {
 			}
 			return contract.OperationStateSucceeded, map[string]any{"ok": true}
 		}
-		if _, _, err := fClean.run(nil, "down", "demo", "--destroy"); err != nil {
+		if _, _, err := fClean.run(nil, "down", "demo", "--destroy", "--yes"); err != nil {
 			t.Fatalf("exact-machine clean workspace should destroy without --force, got %v", err)
 		}
 		if len(fClean.submitted) != 2 || fClean.submitted[0].Capability != capability.WorkspaceGitObserveV1 || fClean.submitted[1].Capability != capability.MachineDeleteV1 {
@@ -342,7 +342,7 @@ func TestDownResidualRateAndDirtyRemoteGuard(t *testing.T) {
 			}
 			return contract.OperationStateSucceeded, map[string]any{"ok": true}
 		}
-		if _, _, err := fProjClean.run(nil, "down", "--dir", projDir, "--destroy"); err != nil {
+		if _, _, err := fProjClean.run(nil, "down", "--dir", projDir, "--destroy", "--yes"); err != nil {
 			t.Fatalf("clean project checkout /workspace/my-proj should destroy without --force, got %v", err)
 		}
 	})

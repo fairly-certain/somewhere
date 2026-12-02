@@ -58,7 +58,7 @@ func (v *vpnOptions) connectThroughDaemon(cmd *cobra.Command, daemon daemonPaths
 		}
 	}
 	codes := 0
-	settled, err := client.followAnswering(ctx, id, authority, func(op contract.Operation, attempt string, interaction *contract.Interaction) error {
+	settled, err := client.followAnsweringPlan(ctx, id, authority, nil, func(op contract.Operation, attempt string, interaction *contract.Interaction) error {
 		if interaction == nil {
 			return v.answerAsk(cmd, client, op, attempt, source)
 		}

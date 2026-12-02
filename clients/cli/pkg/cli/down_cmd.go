@@ -30,6 +30,7 @@ func newDownCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	var (
 		destroy bool
 		force   bool
+		yes     bool
 		dir     string
 		key     string
 		noWait  bool
@@ -98,23 +99,46 @@ func newDownCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				})
 			}
 
+			progress := newTTYProgress(cmd, options.format)
+			defer progress.Clear()
+
 			// --destroy path: enforce fail-closed cleanliness guard on ALL destroy calls unless --force.
 			if !force {
+				progress.Phase(1, 2, "Verifying workspace cleanliness for "+row.Machine)
 				expectedRoots, rootsErr := resolveExpectedCheckoutRoots(cmd.Context(), access, dir, targetArg, row)
 				if rootsErr != nil {
+					progress.Clear()
 					return printRefusal(cmd, options.format, dirtyWorkspaceError(row.Machine, fmt.Sprintf("cannot read active claims View (%v)", rootsErr)))
 				}
 				if err := verifyRemoteWorkspaceClean(cmd, options, access, row, expectedRoots); err != nil {
+					progress.Clear()
 					return printRefusal(cmd, options.format, err)
 				}
 			}
 
+			progress.Clear()
+			confirmPrompt := fmt.Sprintf("Permanently destroy workspace %s (%s)?", row.Machine, providerName)
+			if force {
+				confirmPrompt = fmt.Sprintf("Permanently destroy workspace %s (%s) WITH --force (skipping dirty-workspace checks)?", row.Machine, providerName)
+			}
+			cliName := cmpOr(cmd.Root().Name(), "sw")
+			confirmHint := fmt.Sprintf("Re-run with `%s down %s --destroy --yes` to skip interactive confirmation.", cliName, row.Fleet.Name)
+			if err := confirmDestructiveAction(cmd, options.format, yes, confirmPrompt, confirmHint); err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+
+			if force {
+				progress.Phase(1, 1, "Destroying workspace "+row.Machine)
+			} else {
+				progress.Phase(2, 2, "Destroying workspace "+row.Machine)
+			}
 			activeOffloads := listActiveOffloadOperations(cmd.Context(), access)
 			deleteArgs := map[string]any{"machine": row.Machine}
 			if force {
 				deleteArgs["force"] = true
 			}
 			op, err := submitAndFollowUp(cmd, options, access, capability.MachineDeleteV1, key, noWait, deleteArgs)
+			progress.Clear()
 			if err != nil {
 				return printRefusal(cmd, options.format, err)
 			}
@@ -130,6 +154,7 @@ func newDownCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&destroy, "destroy", false, "Delete the workspace instead of stopping it")
 	cmd.Flags().BoolVar(&force, "force", false, "Force destruction even when a remote workspace has unsynced dirty edits")
+	cmd.Flags().BoolVar(&yes, "yes", false, "Skip interactive confirmation when destroying")
 	cmd.Flags().StringVar(&dir, "dir", "", "Working directory (default: current directory)")
 	cmd.Flags().StringVar(&key, "key", "", "Explicit Intent key")
 	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Return once swd accepts the Operation")
@@ -242,11 +267,11 @@ func listActiveOffloadOperations(ctx context.Context, access daemonAccess) []str
 }
 
 func renderDownResult(cmd *cobra.Command, options *globalOptions, res downResult) error {
-	if structured(options.format) {
-		return output.Encode(cmd.OutOrStdout(), options.format, res)
-	}
 	if options.format == output.Quiet {
 		return nil
+	}
+	if structured(options.format) {
+		return output.Encode(cmd.OutOrStdout(), options.format, res)
 	}
 	out := cmd.OutOrStdout()
 	if res.ResidualRatePerDay > 0 {

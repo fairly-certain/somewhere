@@ -286,9 +286,17 @@ func (c daemonClient) attachTerminal(ctx context.Context, opID string, stdin io.
 	}
 	var stdinErr error
 	if stdinStarted {
-		select {
-		case stdinErr = <-stdinDone:
-		case <-time.After(2 * time.Second):
+		if tty && sawExit {
+			cancel()
+			select {
+			case stdinErr = <-stdinDone:
+			default:
+			}
+		} else {
+			select {
+			case stdinErr = <-stdinDone:
+			case <-time.After(2 * time.Second):
+			}
 		}
 	}
 	if streamErr != nil {
