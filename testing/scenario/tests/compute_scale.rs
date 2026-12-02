@@ -39,10 +39,10 @@ use sw_family_compute::{
     ProviderFreshnessTracker, Settings as ComputeSettings, register_with_tracker,
 };
 use sw_family_machines::{
-    META_ACCOUNT_SCOPE, META_LEASE_UNTIL, META_MANAGED, META_OWNER_DAEMON, META_REAP_ACTION,
-    OwnerLiveness, ReapCandidate, ReapDecision, ReapPolicyContext, ReapSkipReason,
-    Settings as MachinesSettings, evaluate_reap_candidate, parse_lease_until,
-    register as register_machines,
+    DEFAULT_LEASE_EXPIRY_GRACE, META_ACCOUNT_SCOPE, META_LEASE_UNTIL, META_MANAGED,
+    META_OWNER_DAEMON, META_REAP_ACTION, OwnerLiveness, ReapCandidate, ReapDecision,
+    ReapPolicyContext, ReapSkipReason, Settings as MachinesSettings, evaluate_reap_candidate,
+    parse_lease_until, register as register_machines,
 };
 use sw_kernel::policy::{Layer, LayerName, Policy, Saved, SavedPattern};
 use sw_kernel::reason::{SW_BILLING_UNMANAGEABLE, SW_EFFECT_FAILED};
@@ -1925,6 +1925,7 @@ async fn compute_allowance_lease_stamping_and_reap_lifecycle() {
             last_heartbeat: Some("2026-11-27T10:00:00Z".parse().expect("ts")),
         },
         clock_gaps_since_verify: Vec::new(),
+        lease_expiry_grace: DEFAULT_LEASE_EXPIRY_GRACE,
     };
     assert_eq!(
         evaluate_reap_candidate(&candidate, &before),

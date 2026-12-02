@@ -24,6 +24,20 @@ use super::dial::speaks_v1_only;
 use super::*;
 use crate::workspace_fs::{Outcome, Target, exchange};
 
+impl MuxPool {
+    pub(crate) fn with_idle(mut self, idle: SignedDuration) -> Self {
+        self.idle = idle;
+        self
+    }
+
+    pub(crate) fn try_lease_warm(
+        &self,
+        machine_id: &str,
+    ) -> Result<Option<SessionLease>, PoolError> {
+        self.try_lease_warm_matching(machine_id, None)
+    }
+}
+
 /// How one guest connection behaves.
 #[derive(Clone, Copy)]
 struct Behaviour {

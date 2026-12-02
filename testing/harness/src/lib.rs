@@ -200,12 +200,13 @@ impl Home {
 
     /// The client core over the contract's socket, with its own store under the home, as
     /// the Mac app runs it.
-    pub fn core(&self) -> Result<Arc<Core>, CoreError> {
+    pub fn core(&self) -> Result<Arc<Core>, Box<CoreError>> {
         Core::new(default_config(
             self.socket.display().to_string(),
             self.root.join("client.db").display().to_string(),
             "harness".into(),
         ))
+        .map_err(Box::new)
     }
 }
 

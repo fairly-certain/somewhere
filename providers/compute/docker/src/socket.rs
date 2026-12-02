@@ -138,6 +138,42 @@ impl SocketSource {
                 .unwrap_or_else(|| "<auto>".to_owned()),
         }
     }
+
+    pub(crate) fn resolve_for_request(&self, delegated: bool) -> Result<PathBuf, SocketError> {
+        if delegated {
+            Ok(self
+                .cached_path()
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET)))
+        } else {
+            self.resolve()
+        }
+    }
+
+    pub(crate) fn unanswered_socket_label(
+        &self,
+        delegated: bool,
+        socket: &Path,
+        source: &sw_compute::ProcessError,
+    ) -> String {
+        if delegated {
+            match source {
+                sw_compute::ProcessError::Io { program, .. } => program.clone(),
+                _ => self.current_display(),
+            }
+        } else {
+            socket.display().to_string()
+        }
+    }
+
+    pub(crate) fn finish_request(&self, delegated: bool, socket: &Path, ok: bool) {
+        if !delegated {
+            if ok {
+                self.record_working(socket);
+            } else {
+                self.invalidate();
+            }
+        }
+    }
 }
 
 /// Failure resolving the Docker Engine socket from environment configuration.

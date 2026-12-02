@@ -43,6 +43,29 @@ pub enum CoreError {
     Store { detail: String },
 }
 
+impl CoreError {
+    pub(crate) fn into_refusal(self) -> Option<crate::core::Refusal> {
+        match self {
+            CoreError::Refused {
+                status,
+                code,
+                reason,
+                message,
+                hint,
+                body,
+            } => Some(crate::core::Refusal {
+                status,
+                code,
+                reason,
+                message,
+                hint,
+                body,
+            }),
+            _ => None,
+        }
+    }
+}
+
 impl From<rusqlite::Error> for CoreError {
     fn from(e: rusqlite::Error) -> Self {
         CoreError::Store {

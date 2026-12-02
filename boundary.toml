@@ -271,7 +271,7 @@ slack = 25
 "families/accounts/src/accounts.rs" = { limit = 703, reason = "over 600 when the ratchet began" }
 "families/machines/src/describe.rs" = { limit = 608, reason = "over 600 when the ratchet began" }
 "testing/conform/src/main.rs" = { limit = 616, reason = "passed 600 with the Rust bans' marks" }
-"providers/compute/docker/src/engine.rs" = { limit = 687, reason = "over 600 when the ratchet began" }
+"providers/compute/docker/src/engine.rs" = { limit = 649, reason = "over 600 when the ratchet began" }
 "providers/compute/docker/src/export.rs" = { limit = 785, reason = "over 600 when the ratchet began" }
 "providers/compute/docker/src/instance.rs" = { limit = 1055, reason = "over 600 when the ratchet began" }
 "testing/provider-fake/src/state.rs" = { limit = 904, reason = "over 600 when the ratchet began" }

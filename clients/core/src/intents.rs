@@ -33,8 +33,8 @@ use std::sync::atomic::Ordering;
 use serde_json::{Value, json};
 
 use crate::core::{
-    Inner, OperationRecord, Outcome, ReconcileReason, ReconcileResult, Refusal, RegistryCache,
-    Submission, decode, operation_record, rfc3339, valid_key,
+    Inner, OperationRecord, Outcome, ReconcileReason, ReconcileResult, RegistryCache, Submission,
+    decode, operation_record, rfc3339, valid_key,
 };
 use crate::error::{CoreError, Result};
 use crate::http::{HttpError, Response, escape};
@@ -45,27 +45,6 @@ use sw_digest::{Payload, Schema, digest};
 
 /// The header naming the dedupe outcome of a submission.
 const OUTCOME_HEADER: &str = "Sw-Intent-Outcome";
-
-fn refusal_record(e: CoreError) -> Option<Refusal> {
-    match e {
-        CoreError::Refused {
-            status,
-            code,
-            reason,
-            message,
-            hint,
-            body,
-        } => Some(Refusal {
-            status,
-            code,
-            reason,
-            message,
-            hint,
-            body,
-        }),
-        _ => None,
-    }
-}
 
 fn parse_arguments(arguments: &str) -> Result<Value> {
     let value: Value = serde_json::from_str(arguments).map_err(|e| CoreError::Invalid {
@@ -329,13 +308,13 @@ impl Inner {
                     new_operation: false,
                     reason: None,
                     operation: None,
-                    refusal: refusal_record(e),
+                    refusal: e.into_refusal(),
                 };
             }
             Err(e) => {
                 // A 5xx, or an answer the core cannot read: the daemon may have admitted it.
                 let state = record.state.max_sent();
-                let refusal = refusal_record(e.clone());
+                let refusal = e.clone().into_refusal();
                 let mut out = self.finish(
                     record,
                     state,

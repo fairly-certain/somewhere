@@ -262,12 +262,6 @@ impl MuxPool {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_idle(mut self, idle: SignedDuration) -> Self {
-        self.idle = idle;
-        self
-    }
-
     pub(crate) fn clock(&self) -> &Arc<dyn Clock> {
         &self.clock
     }
@@ -304,13 +298,20 @@ impl MuxPool {
         Duration::try_from(left).map_err(|_| PoolError::Timeout)
     }
 
-    /// Returns a lease on an already-live v2 session for `machine_id` without dialling or
-    /// re-observing the runtime. Refuses with [`PoolError::Stopping`] while a stop or delete
-    /// teardown barrier is active.
-    #[cfg(test)]
-    pub(crate) fn try_lease_warm(
+    /// Returns a lease on an already-live v2 session matching `key` (`machine_id` + `boot`)
+    /// without dialling or re-observing the runtime. Refuses with [`PoolError::Stopping`] while
+    /// a stop or delete teardown barrier is active.
+    pub(crate) fn try_lease_warm_for(
+        &self,
+        key: &BootKey,
+    ) -> Result<Option<SessionLease>, PoolError> {
+        self.try_lease_warm_matching(&key.machine_id, Some(&key.boot))
+    }
+
+    pub(super) fn try_lease_warm_matching(
         &self,
         machine_id: &str,
+        expected_boot: Option<&str>,
     ) -> Result<Option<SessionLease>, PoolError> {
         let Some(slot) = self.slots().get(machine_id).cloned() else {
             return Ok(None);
@@ -322,38 +323,9 @@ impl MuxPool {
             )));
         }
         match &state.kind {
-            SlotKind::Live { client, .. } if !client.is_closed() => {
-                let client = Arc::clone(client);
-                state.in_use += 1;
-                Ok(Some(SessionLease {
-                    slot: Arc::clone(&slot),
-                    client,
-                    clock: Arc::clone(&self.clock),
-                }))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    /// Returns a lease on an already-live v2 session matching `key` (`machine_id` + `boot`)
-    /// without dialling or re-observing the runtime. Refuses with [`PoolError::Stopping`] while
-    /// a stop or delete teardown barrier is active.
-    pub(crate) fn try_lease_warm_for(
-        &self,
-        key: &BootKey,
-    ) -> Result<Option<SessionLease>, PoolError> {
-        let Some(slot) = self.slots().get(&key.machine_id).cloned() else {
-            return Ok(None);
-        };
-        let mut state = locked(&slot.state);
-        if state.barriers > 0 {
-            return Err(PoolError::Stopping(format!(
-                "machine {} is stopping or being deleted",
-                key.machine_id
-            )));
-        }
-        match &state.kind {
-            SlotKind::Live { boot, client, .. } if *boot == key.boot && !client.is_closed() => {
+            SlotKind::Live { boot, client, .. }
+                if expected_boot.is_none_or(|want| boot == want) && !client.is_closed() =>
+            {
                 let client = Arc::clone(client);
                 state.in_use += 1;
                 Ok(Some(SessionLease {

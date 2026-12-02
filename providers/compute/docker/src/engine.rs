@@ -19,7 +19,7 @@ use sw_compute::{Clock, HttpRequest, HttpResponse, ProcessError, Transfer, UnixH
 use crate::socket::SocketSource;
 use crate::wire::{
     API_VERSION, ContainerInspect, ContainerSummary, ErrorResponse, ExecInspect, IdResponse,
-    ImageInspect, ImageSummary, Info, Labels, MIN_SUPPORTED_API_VERSION, Version,
+    ImageInspect, ImageSummary, Info, Labels, Version,
 };
 
 /// The most body bytes one JSON answer may carry.
@@ -36,77 +36,7 @@ const READ_TIMEOUT: SignedDuration = SignedDuration::from_secs(30);
 /// container.
 pub(crate) const WRITE_TIMEOUT: SignedDuration = SignedDuration::from_mins(10);
 
-/// Why a call to the engine did not answer with what was asked.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum EngineError {
-    /// No answer arrived, so the request may or may not have reached the engine.
-    #[error("{what}: no answer from the Docker engine at {socket}: {source}")]
-    Unanswered {
-        what: &'static str,
-        socket: String,
-        #[source]
-        source: ProcessError,
-    },
-    /// The deadline passed while the call waited.
-    #[error("{what}: the deadline passed before the Docker engine answered")]
-    Deadline { what: &'static str },
-    /// The engine answered with an error status.
-    #[error("{what}: the Docker engine answered {status}: {message}")]
-    Refused {
-        what: &'static str,
-        status: u16,
-        message: String,
-    },
-    /// An answer this kind cannot read.
-    #[error("{what}: the Docker engine's answer cannot be read: {detail}")]
-    Unreadable { what: &'static str, detail: String },
-    /// An engine whose API version range does not overlap this build's supported range.
-    #[error(
-        "the Docker engine {version} speaks API {api} (minimum {min_api}); this build supports API {MIN_SUPPORTED_API_VERSION}..={API_VERSION}, so it calls nothing on it"
-    )]
-    Unrecorded {
-        version: String,
-        api: String,
-        min_api: String,
-    },
-}
-
-impl EngineError {
-    /// Whether the engine may have acted on the request: it never answered, or it failed
-    /// inside.
-    pub fn ambiguous(&self) -> bool {
-        matches!(
-            self,
-            EngineError::Unanswered { .. } | EngineError::Deadline { .. }
-        ) || matches!(self, EngineError::Refused { status, .. } if *status >= 500)
-    }
-
-    /// The engine's status, when it answered one.
-    pub fn status(&self) -> Option<u16> {
-        match self {
-            EngineError::Refused { status, .. } => Some(*status),
-            _ => None,
-        }
-    }
-}
-
-/// How a start or a stop was answered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Moved {
-    /// 204: the engine changed the container.
-    Changed,
-    /// 304: the container was already where it was asked to be.
-    Already,
-}
-
-/// How a removal was answered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Removed {
-    /// 204 or 200: removed now.
-    Now,
-    /// 404: already gone.
-    Gone,
-}
+pub use crate::engine_error::{EngineError, Moved, Removed};
 
 /// Polls `future` until it answers or `deadline` passes on `clock`, as the Firecracker kind's
 /// client does: the composition root's client ends a hung request at its own timeout, and a
@@ -232,22 +162,17 @@ impl Engine {
         deadline: Option<Timestamp>,
     ) -> Result<HttpResponse, EngineError> {
         let what = call.what;
-        let socket = if self.delegated_to_http {
-            self.source
-                .cached_path()
-                .unwrap_or_else(|| PathBuf::from(crate::DEFAULT_SOCKET))
-        } else {
-            self.source
-                .resolve()
-                .map_err(|err| EngineError::Unanswered {
-                    what,
-                    socket: self.source.current_display(),
-                    source: ProcessError::Io {
-                        program: "docker-socket".into(),
-                        message: err.to_string(),
-                    },
-                })?
-        };
+        let socket = self
+            .source
+            .resolve_for_request(self.delegated_to_http)
+            .map_err(|err| EngineError::Unanswered {
+                what,
+                socket: self.source.current_display(),
+                source: ProcessError::Io {
+                    program: "docker-socket".into(),
+                    message: err.to_string(),
+                },
+            })?;
         let request = HttpRequest {
             socket: socket.clone(),
             method: call.method.to_owned(),
@@ -260,14 +185,9 @@ impl Engine {
         };
         let result = bounded(self.clock.as_ref(), deadline, what, async {
             self.http.request(request).await.map_err(|source| {
-                let socket_label = if self.delegated_to_http {
-                    match &source {
-                        ProcessError::Io { program, .. } => program.clone(),
-                        _ => self.source.current_display(),
-                    }
-                } else {
-                    socket.display().to_string()
-                };
+                let socket_label =
+                    self.source
+                        .unanswered_socket_label(self.delegated_to_http, &socket, &source);
                 EngineError::Unanswered {
                     what,
                     socket: socket_label,
@@ -276,12 +196,8 @@ impl Engine {
             })
         })
         .await;
-        if !self.delegated_to_http {
-            match &result {
-                Ok(_) => self.source.record_working(&socket),
-                Err(_) => self.source.invalidate(),
-            }
-        }
+        self.source
+            .finish_request(self.delegated_to_http, &socket, result.is_ok());
         result
     }
 
