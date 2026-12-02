@@ -1,4 +1,4 @@
-//! The MCP export (capabilities.md, "The protocol edge"): forged's capabilities, Views and
+//! The MCP export (capabilities.md, "The protocol edge"): swd's capabilities, Views and
 //! evidence over the stateless 2026-07-28 revision of the Model Context Protocol, generated
 //! from the registry View and the schemas it names, so a harness that speaks MCP reaches the
 //! same registry, Intents, Operations and Views the apps do. It is pinned to that revision as
@@ -7,10 +7,12 @@
 //! later request needs travels in that request.
 //!
 //! It is served at `POST /v1/mcp` beside the contract's routes, behind the same peer guard,
-//! as Go serves it: one JSON-RPC message per request, answered with one JSON object. The
+//! as Go serves it: one JSON-RPC message per request, answered with one JSON object (or an
+//! SSE stream of `notifications/progress` followed by the JSON-RPC response when the caller
+//! requests `text/event-stream` with a `progressToken`). The
 //! official Rust SDK, `rmcp`, was checked first (3.7.0, the newest release at least two
 //! weeks old, through 3.9.0): it speaks this revision without sessions, but its tasks are
-//! held in an in-memory task manager, where Forge's task is the Operation read from the log
+//! held in an in-memory task manager, where Somewhere's task is the Operation read from the log
 //! after any restart, and its model types alone would add `chrono`, `indexmap`, `tokio-util`
 //! and `futures` for the few messages the export writes. The export is therefore written
 //! over `serde_json`, as rust-r2.md's open question 5 recommended.
@@ -52,9 +54,11 @@
 
 mod asks;
 mod fast;
+mod progress;
 mod read;
 mod resources;
 mod results;
+mod schema;
 mod tasks;
 mod tools;
 mod workspace_text;
@@ -181,11 +185,6 @@ impl Profile {
         }
     }
 
-    /// Whether workspace results read as plain text under this profile.
-    fn plain_workspace_text(self) -> bool {
-        self == Self::Coding
-    }
-
     fn instructions(self) -> &'static str {
         match self {
             Self::Coding => CODING_INSTRUCTIONS,
@@ -297,7 +296,7 @@ impl RpcError {
     fn unsupported(requested: &str) -> Self {
         Self::new(
             CODE_UNSUPPORTED_VERSION,
-            format!("Unsupported protocol version: forged speaks MCP {REVISION}"),
+            format!("Unsupported protocol version: swd speaks MCP {REVISION}"),
         )
         .with(json!({"supported": [REVISION], "requested": requested}))
     }
@@ -360,6 +359,8 @@ pub(crate) struct Meta {
     key: Option<String>,
     #[serde(default, rename = "dev.fairlycertain.somewhere/context")]
     context: Option<String>,
+    #[serde(default, rename = "progressToken")]
+    progress_token: Option<Value>,
 }
 
 /// One request as a method sees it: who calls, its `_meta`, its params and its session context.
@@ -370,6 +371,7 @@ pub(crate) struct Request {
     params: Value,
     profile: Profile,
     context: ContextId,
+    progress_tx: Option<tokio::sync::mpsc::Sender<Value>>,
 }
 
 /// One JSON-RPC message.
@@ -410,6 +412,21 @@ impl Mcp {
         context: ContextId,
         raw: &[u8],
     ) -> (Option<Value>, i64) {
+        self.handle_with_progress(reader, profile, context, raw, None)
+            .await
+    }
+
+    /// Answers one JSON-RPC message from `reader` under `profile` in session `context`,
+    /// forwarding `notifications/progress` messages to `progress_tx` when the request supplies
+    /// a `progressToken`.
+    pub async fn handle_with_progress(
+        &self,
+        reader: Reader,
+        profile: Profile,
+        context: ContextId,
+        raw: &[u8],
+        progress_tx: Option<tokio::sync::mpsc::Sender<Value>>,
+    ) -> (Option<Value>, i64) {
         let message: Message = match serde_json::from_slice(raw) {
             Ok(m) => m,
             Err(e) => {
@@ -429,7 +446,10 @@ impl Mcp {
             // defines; a request ends with its connection, so nothing is held to cancel.
             return (None, 0);
         }
-        match self.dispatch(reader, profile, context, &message).await {
+        match self
+            .dispatch(reader, profile, context, &message, progress_tx)
+            .await
+        {
             Ok(result) => (Some(respond(message.id, Ok(&result))), 0),
             Err(error) => (Some(respond(message.id, Err(&error))), error.code),
         }
@@ -441,6 +461,7 @@ impl Mcp {
         profile: Profile,
         session_context: ContextId,
         message: &Message,
+        progress_tx: Option<tokio::sync::mpsc::Sender<Value>>,
     ) -> Result<Value, RpcError> {
         if message.method == "initialize" {
             // A legacy client opens with the handshake this revision removed; the error
@@ -477,6 +498,7 @@ impl Mcp {
             params: message.params.clone(),
             profile,
             context,
+            progress_tx,
         };
         match message.method.as_str() {
             "server/discover" => Ok(self.discover(profile)),
@@ -491,7 +513,7 @@ impl Mcp {
             other => Err(RpcError::new(
                 CODE_METHOD_NOT_FOUND,
                 format!(
-                    "Method not found: {other}. forged serves server/discover, tools/list, tools/call, tasks/get, tasks/update, tasks/cancel, resources/list, resources/templates/list and resources/read."
+                    "Method not found: {other}. swd serves server/discover, tools/list, tools/call, tasks/get, tasks/update, tasks/cancel, resources/list, resources/templates/list and resources/read."
                 ),
             )),
         }
@@ -518,7 +540,7 @@ impl Mcp {
 /// What `server/discover` tells a model before its first call: the two steps in two
 /// sentences, then the note, the retry, tasks and asks. The View tool and each result say the
 /// rest where it is needed.
-const INSTRUCTIONS: &str = "Forge runs work on machines and services as Operations. Work in two steps. \
+const INSTRUCTIONS: &str = "Somewhere runs work on machines and services as Operations. Work in two steps. \
 First read the View that names your target with the view.read tool: {\"view\": \"machines\"} for a machine, \
 {\"view\": \"qa-namespaces\"} for a QA namespace, or {\"view\": \"<name>\", \"describe\": true} for a View's arguments. \
 Then call the capability with the target exactly as the View shows it, such as machine.start.v1 {\"machine\": \"apple/int-9313\"}. \
@@ -529,7 +551,7 @@ A long Operation returns as a task whose taskId is the Operation; an ask you can
 
 /// What `server/discover` tells a model under the coding profile: where the code is, and a
 /// cheat sheet for the verbs that save it round trips.
-const CODING_INSTRUCTIONS: &str = "Forge coding tools work in a running machine's checkout. \
+const CODING_INSTRUCTIONS: &str = "Somewhere coding tools work in a running machine's checkout. \
 Name the machine as the machines View shows it (view.read {\"view\": \"machines\"}) and the repository by its path under ~/stack, such as services/api. \
 Orient with workspace.capsule.v1: the repository's ecosystems, recommended commands, scripts, hints and top entries. \
 Navigate with workspace.outline.v1 (symbols with line ranges, one per line) and workspace.search.v1, then read only the lines you need with workspace.read.v1 (start_line, end_line); its sha256 guards your edits. \
@@ -644,8 +666,9 @@ fn answer(status: StatusCode, body: &Value) -> Response {
     (status, axum::Json(body.clone())).into_response()
 }
 
-/// `POST /v1/mcp`: one JSON-RPC message, answered with one JSON object, read as the caller
-/// the delegation header names, as a View is.
+/// `POST /v1/mcp`: one JSON-RPC message, answered with one JSON object (or an SSE stream of
+/// `notifications/progress` followed by the response when the request names a `progressToken`
+/// and accepts `text/event-stream`), read as the caller the delegation header names.
 async fn post_mcp(
     State(mcp): State<Arc<Mcp>>,
     Extension(caller): Extension<Caller>,
@@ -653,7 +676,7 @@ async fn post_mcp(
     body: Bytes,
 ) -> Response {
     if body.len() > MAX_BODY {
-        let error = RpcError::new(CODE_INVALID_REQUEST, "a message is at most 1 MiB");
+        let error = RpcError::new(CODE_INVALID_REQUEST, "a message is at most 8 MiB");
         return answer(StatusCode::BAD_REQUEST, &respond(None, Err(&error)));
     }
     let parsed: Value = match serde_json::from_slice(&body) {
@@ -684,6 +707,9 @@ async fn post_mcp(
             );
         }
     };
+    if progress::wants_stream(&headers, &parsed) {
+        return progress::stream_response(mcp, reader, profile, caller.context, body);
+    }
     match mcp
         .handle_as_in_context(reader, profile, caller.context, &body)
         .await
@@ -751,8 +777,10 @@ mod tests {
 
     #[test]
     fn the_instructions_state_the_two_step_shape_within_claude_codes_limit() {
-        assert!(INSTRUCTIONS.starts_with("Forge runs work"));
+        assert!(INSTRUCTIONS.starts_with("Somewhere runs work"));
         assert!(INSTRUCTIONS.contains("Work in two steps"));
+        assert!(!INSTRUCTIONS.contains("Forge"));
+        assert!(!CODING_INSTRUCTIONS.contains("Forge"));
         assert!(INSTRUCTIONS.len() < 4096, "{}", INSTRUCTIONS.len());
     }
 

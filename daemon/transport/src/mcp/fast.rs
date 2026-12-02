@@ -29,13 +29,10 @@ impl Mcp {
             Fast::Declined => None,
             Fast::Answered(answer) => {
                 let output = Value::Object(answer.output);
-                // Under the coding profile the text is the read itself, verbatim; the
-                // structured content stays, as the read's declared output schema requires.
-                let text = if r.profile.plain_workspace_text() {
-                    workspace_text::render(name, &answer.summary, &output).unwrap_or(answer.summary)
-                } else {
-                    answer.summary
-                };
+                // Render workspace reads as plain text across all profiles while keeping
+                // structuredContent intact as the read's declared output schema requires.
+                let text = workspace_text::render(name, &answer.summary, &output)
+                    .unwrap_or(answer.summary);
                 Some(json!({
                     "resultType": "complete",
                     "isError": false,

@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use jiff::Timestamp;
@@ -259,6 +260,20 @@ fn error_frame(refusal: &Refusal) -> Bytes {
     line(&serde_json::json!({"kind": "error", "error": detail}))
 }
 
+/// Active follow poll interval while non-empty log batches are arriving.
+const ACTIVE_POLL: Duration = Duration::from_millis(150);
+
+/// Computes the next follow poll interval: resets to `ACTIVE_POLL` (capped by `max`) when a
+/// batch delivered new lines, and doubles smoothly up to `max` when idle.
+fn next_poll_delay(current: Duration, max: Duration, had_lines: bool) -> Duration {
+    let floor = ACTIVE_POLL.min(max);
+    if had_lines {
+        floor
+    } else {
+        current.max(floor).saturating_mul(2).min(max)
+    }
+}
+
 /// One stream: the source, where it has read to, and the frames ready for its connection.
 struct Reading {
     source: OutputSource,
@@ -267,6 +282,7 @@ struct Reading {
     query: Query,
     since: Since,
     config: StreamConfig,
+    poll_delay: Duration,
     ready: VecDeque<Bytes>,
     read: bool,
     done: bool,
@@ -287,10 +303,7 @@ impl Reading {
                     return None;
                 }
                 let closed = async { while self.changes.changed().await.is_ok() {} };
-                if tokio::time::timeout(self.config.output_poll, closed)
-                    .await
-                    .is_ok()
-                {
+                if tokio::time::timeout(self.poll_delay, closed).await.is_ok() {
                     return None;
                 }
             }
@@ -302,6 +315,9 @@ impl Reading {
             .await;
             match read {
                 Ok(Ok(batch)) => {
+                    let had_lines = !batch.lines.is_empty();
+                    self.poll_delay =
+                        next_poll_delay(self.poll_delay, self.config.output_poll, had_lines);
                     let owner = self.source.owner.to_string();
                     self.ready.extend(batch_frames(
                         &batch,
@@ -370,6 +386,7 @@ pub(crate) async fn body(
         .map_err(|e| errors::refusal_of(&e))?;
     let mut changes = daemon.feed().changes();
     changes.borrow_and_update();
+    let poll_delay = ACTIVE_POLL.min(config.output_poll);
     let reading = Reading {
         source,
         daemon: daemon.clone(),
@@ -380,6 +397,7 @@ pub(crate) async fn body(
         },
         query,
         config,
+        poll_delay,
         ready: VecDeque::new(),
         read: false,
         done: false,
@@ -469,5 +487,41 @@ mod tests {
         ] {
             assert!(Query::of(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn adaptive_follow_poll_is_fast_while_active_and_backs_off_to_cap_when_idle() {
+        let cap = Duration::from_secs(1);
+        let mut delay = ACTIVE_POLL.min(cap);
+        assert_eq!(delay, Duration::from_millis(150));
+
+        // Active batches stay at 150ms.
+        delay = next_poll_delay(delay, cap, true);
+        assert_eq!(delay, Duration::from_millis(150));
+
+        // Idle batches back off smoothly: 150 -> 300 -> 600 -> 1000 -> 1000.
+        delay = next_poll_delay(delay, cap, false);
+        assert_eq!(delay, Duration::from_millis(300));
+        delay = next_poll_delay(delay, cap, false);
+        assert_eq!(delay, Duration::from_millis(600));
+        delay = next_poll_delay(delay, cap, false);
+        assert_eq!(delay, Duration::from_secs(1));
+        delay = next_poll_delay(delay, cap, false);
+        assert_eq!(delay, Duration::from_secs(1));
+
+        // Activity immediately snaps back to 150ms.
+        delay = next_poll_delay(delay, cap, true);
+        assert_eq!(delay, Duration::from_millis(150));
+
+        // Never exceeds a configured output_poll smaller than ACTIVE_POLL.
+        let small_cap = Duration::from_millis(25);
+        assert_eq!(
+            next_poll_delay(small_cap, small_cap, true),
+            Duration::from_millis(25)
+        );
+        assert_eq!(
+            next_poll_delay(small_cap, small_cap, false),
+            Duration::from_millis(25)
+        );
     }
 }

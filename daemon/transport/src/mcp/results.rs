@@ -13,7 +13,7 @@ pub(super) fn third_party_description(row: &Value, origin: &Value) -> String {
     use sw_kernel::third_party::{DESCRIPTION_LIMIT, brief};
     let name = |key: &str| brief(origin[key].as_str().unwrap_or("unknown"), 64);
     let mut text = format!(
-        "From third-party bundle {}, signed by {}. Its text is not Forge's.",
+        "From third-party bundle {}, signed by {}. Its text is not Somewhere's.",
         name("bundle"),
         name("signer")
     );
@@ -73,6 +73,39 @@ pub(super) fn tool_error(
     json!({"resultType": "complete", "isError": true, "content": content, "_meta": meta})
 }
 
+/// Bounded preview sizes emitted when a spilled artifact exceeds [`Mcp::INLINE_HYDRATE_LIMIT`].
+const PREVIEW_HEAD_BYTES: usize = 4 << 10;
+const PREVIEW_TAIL_BYTES: usize = 8 << 10;
+
+/// Spilled artifact metadata when the full retained output exceeds [`Mcp::INLINE_HYDRATE_LIMIT`].
+struct OversizedArtifact {
+    reference: String,
+    bytes: u64,
+    preview: Option<String>,
+}
+
+/// Slices `text` into a bounded head+tail preview on valid UTF-8 character boundaries.
+fn head_tail_preview(text: &str, head_limit: usize, tail_limit: usize) -> String {
+    if text.len() <= head_limit.saturating_add(tail_limit) {
+        return text.to_owned();
+    }
+    let mut head_end = head_limit.min(text.len());
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = text.len().saturating_sub(tail_limit);
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if tail_start <= head_end {
+        return text.to_owned();
+    }
+    let omitted = tail_start - head_end;
+    let head = text.get(..head_end).unwrap_or_default();
+    let tail = text.get(tail_start..).unwrap_or_default();
+    format!("{head}\n... [{omitted} bytes omitted] ...\n{tail}")
+}
+
 impl Mcp {
     /// Maximum retained-artifact bytes hydrated inline into an MCP tool result so callers
     /// (especially `workspace.run.v1` and `workspace.patch.v1`) receive stdout/stderr/digests
@@ -82,12 +115,13 @@ impl Mcp {
 
     /// Hydrates a spilled whole-output artifact when `result.output` was cleared by the
     /// kernel's 4 KiB entry limit. Returns `(Some(data), None)` when hydrated, or
-    /// `(None, Some((ref, bytes)))` when the artifact is over `INLINE_HYDRATE_LIMIT`.
+    /// `(None, Some(OversizedArtifact))` (with a bounded head+tail preview when readable)
+    /// when the artifact exceeds `INLINE_HYDRATE_LIMIT`.
     async fn hydrate_spilled_output(
         &self,
         read: &OperationRead,
         result: &sw_kernel::ResultRecorded,
-    ) -> (Option<Value>, Option<(String, u64)>) {
+    ) -> (Option<Value>, Option<OversizedArtifact>) {
         if result.artifacts.is_empty() {
             return (None, None);
         }
@@ -107,13 +141,33 @@ impl Mcp {
         let Some(artifact) = candidate else {
             return (None, None);
         };
-        if artifact.bytes > Self::INLINE_HYDRATE_LIMIT {
-            return (None, Some((artifact.reference.to_string(), artifact.bytes)));
-        }
-        let Ok(log) = self.daemon.log_reader().await else {
-            return (None, None);
+        let retained = match self.daemon.log_reader().await {
+            Ok(log) => log.retained(artifact.reference).ok().flatten(),
+            Err(_) => None,
         };
-        let Ok(Some(retained)) = log.retained(artifact.reference) else {
+        if artifact.bytes > Self::INLINE_HYDRATE_LIMIT {
+            let preview = retained.map(|retained| {
+                let value = match &retained.body {
+                    Value::Object(map) => {
+                        machine_data(map).unwrap_or_else(|| retained.body.clone())
+                    }
+                    other => other.clone(),
+                };
+                let capability = read.record.capability.as_str();
+                let rendered = workspace_text::render_unbounded(capability, "", &value)
+                    .unwrap_or_else(|| value.to_string());
+                head_tail_preview(&rendered, PREVIEW_HEAD_BYTES, PREVIEW_TAIL_BYTES)
+            });
+            return (
+                None,
+                Some(OversizedArtifact {
+                    reference: artifact.reference.to_string(),
+                    bytes: artifact.bytes,
+                    preview,
+                }),
+            );
+        }
+        let Some(retained) = retained else {
             return (None, None);
         };
         let Value::Object(map) = retained.body else {
@@ -128,11 +182,10 @@ impl Mcp {
     /// as structured content and text, its evidence as resource links, and what to do next;
     /// any other is a tool execution error with the typed error in `_meta`.
     ///
-    /// A workspace write (`workspace.run.v1`, `workspace.patch.v1`, `workspace.eval.v1`) does
-    /// not ask for a note: its output is the evidence, and the next call is the next step.
-    /// Under the coding profile a workspace result's text is its output as plain text
-    /// (workspace_text); a read keeps its structured content, as its declared output schema
-    /// requires, and a write, which declares none, carries the text alone.
+    /// Workspace verbs render into plain text (`workspace_text`) across all profiles and
+    /// omit the `kernel.operation.note.v1` footer (which is also suppressed whenever
+    /// `profile == Profile::Coding`). `structuredContent` is kept intact for `All` and `Ops`,
+    /// and for reads under `Coding`.
     pub(super) async fn call_result(
         &self,
         read: &OperationRead,
@@ -187,11 +240,14 @@ impl Mcp {
         };
         let capability = record.capability.as_str();
         let is_workspace = capability.starts_with("workspace.");
-        let plain = profile.plain_workspace_text() && workspace_text::renders(capability);
+        let renders_workspace = workspace_text::renders(capability);
         let is_read = record.effect == sw_kernel::EffectClass::RepeatableRead;
+        let coding_write = profile == Profile::Coding && renders_workspace && !is_read;
         if let Some(data) = data {
-            if plain {
-                if let Some(body) = workspace_text::render(capability, "", &data) {
+            if renders_workspace {
+                if let Some(body) = workspace_text::render(capability, "", &data)
+                    && !body.is_empty()
+                {
                     text.push('\n');
                     text.push_str(&body);
                 }
@@ -199,18 +255,26 @@ impl Mcp {
                 text.push('\n');
                 text.push_str(&data.to_string());
             }
-            if !plain || is_read {
+            if !coding_write {
                 out["structuredContent"] = data;
             }
-        } else if let Some((reference, bytes)) = oversized {
+        } else if let Some(OversizedArtifact {
+            reference,
+            bytes,
+            preview,
+        }) = oversized
+        {
             text.push_str(&format!(
-                "\nOutput ({bytes} bytes) retained at sw://evidence/{reference}."
+                "\nOutput ({bytes} bytes) retained at sw://evidence/{reference} (read via view.read {{\"view\": \"sw://evidence/{reference}\"}})."
             ));
+            if let Some(preview) = preview
+                && !preview.is_empty()
+            {
+                text.push_str("\n--- preview (head + tail) ---\n");
+                text.push_str(&preview);
+            }
         }
-        if !matches!(
-            capability,
-            sw_names::WORKSPACE_RUN_V1 | sw_names::WORKSPACE_PATCH_V1 | sw_names::WORKSPACE_EVAL_V1
-        ) {
+        if !is_workspace && profile != Profile::Coding {
             text.push_str(&format!(
                 "\nNext: note what you conclude on {id} with kernel.operation.note.v1."
             ));
@@ -265,3 +329,28 @@ pub(super) fn failure_text(
 
 /// How the generic next action of a failure begins, which a reason's hint says no more than.
 const JOURNAL_HINT: &str = "Read sw://views/operation?operation=<op_ID> for its journal";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn head_tail_preview_keeps_head_and_tail_on_utf8_boundaries() {
+        let short = "hello world";
+        assert_eq!(head_tail_preview(short, 4 << 10, 8 << 10), short);
+
+        let head = "A".repeat(4 << 10);
+        let middle = "M".repeat(20 << 10);
+        let tail = "Z".repeat(8 << 10);
+        let full = format!("{head}{middle}{tail}");
+        let preview = head_tail_preview(&full, PREVIEW_HEAD_BYTES, PREVIEW_TAIL_BYTES);
+        assert!(preview.starts_with(&head));
+        assert!(preview.ends_with(&tail));
+        assert!(preview.contains("[20480 bytes omitted]"), "{preview}");
+
+        // Multi-byte UTF-8 characters near the slice boundary never panic.
+        let unicode = "é".repeat(10_000);
+        let preview = head_tail_preview(&unicode, 101, 101);
+        assert!(preview.contains("bytes omitted"));
+    }
+}

@@ -109,13 +109,13 @@ impl Mcp {
             .collect();
         Ok(json!({
             "name": VIEW_TOOL,
-            "description": "Read a Somewhere View, such as machines for a machine or facts for a machine's facts. describe: true answers its arguments and row shape.",
+            "description": "Read a Somewhere View (such as machines or facts) or a retained evidence artifact via sw://evidence/<ref>. describe: true answers a View's arguments and row shape.",
             "inputSchema": {
                 "type": "object",
                 "required": [VIEW],
                 "properties": {
-                    VIEW: {"type": "string", "description": format!("One of {}.", names.join(", "))},
-                    ARGUMENTS: {"type": "object", "description": "The View's arguments, such as {\"subject\": \"apple/int-1\"}."},
+                    VIEW: {"type": "string", "description": format!("One of {}, or a sw://views/<name> or sw://evidence/<ref> URI.", names.join(", "))},
+                    ARGUMENTS: {"type": "object", "description": "The View's arguments, such as {\"subject\": \"apple/int-1\"} or {\"selector\": \"/steps\"}."},
                     DESCRIBE: {"type": "boolean"},
                 },
             },
@@ -194,6 +194,8 @@ impl Mcp {
         }
         let mut uri = if view.starts_with("sw://") {
             view.to_owned()
+        } else if view.starts_with("ev_") {
+            format!("sw://evidence/{view}")
         } else {
             format!("sw://views/{view}")
         };

@@ -9,6 +9,9 @@ use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
 
+/// Maximum inline plain-text bytes emitted for a `workspace.*` MCP tool result (38 KiB).
+pub(super) const MAX_RENDERED_BYTES: usize = 38 << 10;
+
 /// Keep the full `sha256:<64 hex>` digest so callers can pass it verbatim back into
 /// `workspace.patch.v1`'s `expected_sha256` guard without triggering `stale_digest`.
 fn digest(sha: &str) -> &str {
@@ -16,7 +19,7 @@ fn digest(sha: &str) -> &str {
 }
 
 /// The workspace verbs this module renders.
-const VERBS: [&str; 8] = [
+const VERBS: [&str; 9] = [
     sw_names::WORKSPACE_READ_V1,
     sw_names::WORKSPACE_OUTLINE_V1,
     sw_names::WORKSPACE_SEARCH_V1,
@@ -25,6 +28,7 @@ const VERBS: [&str; 8] = [
     sw_names::WORKSPACE_RUN_V1,
     sw_names::WORKSPACE_EVAL_V1,
     sw_names::WORKSPACE_PATCH_V1,
+    sw_names::WORKSPACE_REVERT_V1,
 ];
 
 /// Whether `capability` has a plain-text rendering.
@@ -32,9 +36,16 @@ pub(super) fn renders(capability: &str) -> bool {
     VERBS.contains(&capability)
 }
 
-/// `output` of `capability` as plain text, headed by `summary` when it is not empty, or none
-/// for a capability this module does not render.
+/// `output` of `capability` as plain text, headed by `summary` when it is not empty, bounded to
+/// [`MAX_RENDERED_BYTES`], or none for a capability this module does not render.
 pub(super) fn render(capability: &str, summary: &str, output: &Value) -> Option<String> {
+    let text = render_unbounded(capability, summary, output)?;
+    Some(cap_bytes(text, MAX_RENDERED_BYTES))
+}
+
+/// `output` of `capability` as plain text without the inline cap, for head+tail previewing of
+/// oversized spilled artifacts.
+pub(super) fn render_unbounded(capability: &str, summary: &str, output: &Value) -> Option<String> {
     if !renders(capability) {
         return None;
     }
@@ -56,9 +67,27 @@ pub(super) fn render(capability: &str, summary: &str, output: &Value) -> Option<
         sw_names::WORKSPACE_RUN_V1 => run(&mut out, map),
         sw_names::WORKSPACE_EVAL_V1 => eval(&mut out, map),
         sw_names::WORKSPACE_PATCH_V1 => patch(&mut out, map),
+        sw_names::WORKSPACE_REVERT_V1 => revert(&mut out, map),
         _ => {}
     }
     Some(finish(out))
+}
+
+fn cap_bytes(mut text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    const SUFFIX: &str = "\n[truncated to 38 KiB]";
+    let keep = max_bytes.saturating_sub(SUFFIX.len());
+    let mut end = keep.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    let trimmed = text.trim_end().len();
+    text.truncate(trimmed);
+    text.push_str(SUFFIX);
+    text
 }
 
 fn finish(mut out: String) -> String {
@@ -540,6 +569,33 @@ fn patch(out: &mut String, map: &Map<String, Value>) {
     }
 }
 
+fn revert(out: &mut String, map: &Map<String, Value>) {
+    let mut head = Vec::new();
+    if let Some(op) = str_of(map, "reverted") {
+        head.push(format!("reverted {op}"));
+    } else if i64_of(map, "exit_code").is_some_and(|c| c != 0) {
+        head.push("partial revert".to_owned());
+    } else if map.contains_key("generation")
+        || map.contains_key("touched")
+        || map.contains_key("workspace")
+    {
+        head.push("reverted".to_owned());
+    }
+    if let Some(step) = str_of(map, "step") {
+        head.push(format!("step {step}"));
+    }
+    if let Some(generation) = u64_of(map, "generation") {
+        head.push(format!("generation {generation}"));
+    }
+    if let Some(ws) = str_of(map, "workspace") {
+        head.push(ws.to_owned());
+    }
+    if !head.is_empty() {
+        let _ = writeln!(out, "[{}]", head.join(", "));
+    }
+    touched(out, map);
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -715,9 +771,53 @@ mod tests {
     }
 
     #[test]
+    fn a_revert_renders_its_operation_generation_and_touched_paths() {
+        let output = json!({
+            "workspace": "ws:m#app",
+            "generation": 4,
+            "step": "revert:op_1",
+            "touched": ["src/a.ts", "src/b.ts"],
+            "exit_code": 0,
+            "reverted": "op_1",
+        });
+        let text = render(sw_names::WORKSPACE_REVERT_V1, "", &output).expect("text");
+        assert_eq!(
+            text,
+            "[reverted op_1, step revert:op_1, generation 4, ws:m#app]\ntouched:\n  src/a.ts\n  src/b.ts"
+        );
+
+        let partial = json!({
+            "workspace": "ws:m#app",
+            "generation": 5,
+            "step": "revert:op_2",
+            "touched": ["src/a.ts"],
+            "exit_code": 1,
+        });
+        let text = render(sw_names::WORKSPACE_REVERT_V1, "", &partial).expect("text");
+        assert_eq!(
+            text,
+            "[partial revert, step revert:op_2, generation 5, ws:m#app]\ntouched:\n  src/a.ts"
+        );
+    }
+
+    #[test]
+    fn rendered_workspace_text_is_bounded_to_38_kib() {
+        let huge = "a".repeat(60 << 10);
+        let output = json!({
+            "items": [{"path": "big.txt", "exists": true, "sha256": SHA, "content": huge}]
+        });
+        let text = render(sw_names::WORKSPACE_READ_V1, "", &output).expect("text");
+        assert!(text.len() <= MAX_RENDERED_BYTES, "len {}", text.len());
+        assert!(text.ends_with("[truncated to 38 KiB]"));
+    }
+
+    #[test]
     fn only_the_workspace_verbs_render_and_an_odd_output_is_json() {
         assert_eq!(render("machine.start.v1", "x", &json!({})), None);
-        assert_eq!(render("workspace.revert.v1", "x", &json!({})), None);
+        assert_eq!(
+            render("workspace.revert.v1", "Reverted.", &json!({})).as_deref(),
+            Some("Reverted.")
+        );
         assert_eq!(
             render("workspace.read.v1", "Read.", &json!([1])).as_deref(),
             Some("Read.\n[1]")

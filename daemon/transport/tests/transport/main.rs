@@ -8,6 +8,7 @@ mod acp;
 mod context;
 mod enums;
 mod fast;
+mod mcp_fixes;
 mod preview;
 mod socket;
 mod streams;

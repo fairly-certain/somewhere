@@ -66,7 +66,7 @@ impl Mcp {
             _ => match self.pending_ask(id, &record.context).await? {
                 Some(ask) if self.answerable(r, &ask) => {
                     out["statusMessage"] = json!(ask.waiting());
-                    out["inputRequests"] = json!({});
+                    out["inputRequests"] = ask.input_requests();
                     TaskAt::InputRequired
                 }
                 Some(ask) => {
