@@ -14,6 +14,8 @@ mod ingress_runtime;
 mod legacy;
 mod machines;
 mod net;
+pub(crate) mod persona;
+mod persona_auth;
 mod proxy;
 mod routes;
 mod serve;
@@ -26,6 +28,8 @@ mod tests;
 mod tests_grant;
 #[cfg(test)]
 mod tests_ingress;
+#[cfg(test)]
+mod tests_persona;
 #[cfg(test)]
 mod tests_phase2;
 #[cfg(test)]
@@ -52,6 +56,7 @@ pub(crate) use grant::GrantManager;
 pub use ingress_runtime::InstancesRouteReader;
 pub(crate) use ingress_runtime::WebProxyIngress;
 pub use legacy::retire;
+pub(crate) use persona::{PERSONAS_CONFIG_FILE, PersonaManager};
 pub use proxy::WebProxy;
 pub(crate) use share::{HostShareBackend, ShareManager};
 pub(crate) use upstream::{DaemonWakeController, FederationPeerDialer, PreviewCloudResolver};

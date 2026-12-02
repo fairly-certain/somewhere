@@ -76,20 +76,37 @@ pub(crate) fn register(
         paths.state.join("ingress-shares.json"),
         ingress_authority.clone(),
     ));
-    let grant_manager = Arc::new(crate::web_proxy::GrantManager::new(
+    let personas_config_path = paths
+        .config
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join(crate::web_proxy::PERSONAS_CONFIG_FILE);
+    let persona_manager = Arc::new(crate::web_proxy::PersonaManager::new(
         web_proxy.clone(),
         clock.clone(),
-        paths.state.join("ingress-grants.json"),
+        personas_config_path,
+        paths.state.join("ingress-personas.json"),
         ingress_authority.clone(),
     ));
+    let grant_manager = Arc::new(
+        crate::web_proxy::GrantManager::new(
+            web_proxy.clone(),
+            clock.clone(),
+            paths.state.join("ingress-grants.json"),
+            ingress_authority.clone(),
+        )
+        .with_personas(persona_manager.clone()),
+    );
+    web_proxy.set_personas(persona_manager.clone());
     web_proxy.set_grants(grant_manager.clone());
     let ingress_runtime = Arc::new(
         crate::web_proxy::WebProxyIngress::new(web_proxy.clone(), ingress_authority)
             .with_reader(route_reader)
             .with_shares(share_manager)
-            .with_grants(grant_manager),
+            .with_grants(grant_manager)
+            .with_personas(persona_manager),
     );
-    sw_family_ingress::register_with_grants(
+    sw_family_ingress::register_with_personas(
         composer,
         sw_family_ingress::Settings {
             follow: web_proxy.serving(),

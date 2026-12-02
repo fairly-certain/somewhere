@@ -96,14 +96,13 @@ async fn share_guards_dev_paths_generation_and_ttl_and_persists_across_restart()
     tokio::spawn(async move {
         while let Ok((mut s, _)) = guest_listener.accept().await {
             tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
-                let _ = s.read(&mut buf).await;
-                let resp = concat!(
-                    "HTTP/1.1 200 OK\r\n",
-                    "Set-Cookie: sid=abc; Domain=.ts.net; Path=/\r\n",
-                    "Content-Length: 7\r\n",
-                    "Connection: close\r\n\r\n",
-                    "SHAREOK"
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let body = format!("SHAREOK\n{req_text}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nSet-Cookie: sid=abc; Domain=.ts.net; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
                 );
                 let _ = s.write_all(resp.as_bytes()).await;
             });
@@ -154,10 +153,21 @@ async fn share_guards_dev_paths_generation_and_ttl_and_persists_across_restart()
     assert!(shares_path.exists());
     let addr = manager.local_addr(&share_id).expect("guarded addr");
 
-    // 1. Normal path forwards and strips broad Set-Cookie domain.
+    // 1. Normal path forwards, rewrites upstream Host to localhost:<guest_port> for Vite/Next
+    //    allowedHosts compatibility, preserves X-Forwarded-Host, and strips broad Set-Cookie domain.
     let ok = send_get(addr, "/dashboard").await;
     assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
     assert!(ok.contains("SHAREOK"), "{ok}");
+    assert!(
+        ok.to_ascii_lowercase()
+            .contains(&format!("host: localhost:{guest_port}")),
+        "external share must rewrite Host to localhost:{guest_port}, got:\n{ok}"
+    );
+    assert!(
+        ok.to_ascii_lowercase()
+            .contains("x-forwarded-host: node.tailnet.ts.net:8443"),
+        "external share must preserve X-Forwarded-Host, got:\n{ok}"
+    );
     assert!(!ok.to_ascii_lowercase().contains("domain=.ts.net"), "{ok}");
 
     // 2. Dev-introspection paths return 403 Forbidden.

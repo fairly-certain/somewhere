@@ -194,6 +194,7 @@ pub struct WebProxy {
     pub(super) cloud_resolver: OnceLock<Arc<dyn CloudResolver>>,
     pub(super) wake_controller: OnceLock<Arc<dyn WakeController>>,
     pub(super) grants: OnceLock<Arc<super::grant::GrantManager>>,
+    pub(super) personas: OnceLock<Arc<super::persona::PersonaManager>>,
     pub(super) wake_secret: [u8; 32],
 }
 
@@ -248,12 +249,17 @@ impl WebProxy {
             cloud_resolver: OnceLock::new(),
             wake_controller: OnceLock::new(),
             grants: OnceLock::new(),
+            personas: OnceLock::new(),
             wake_secret,
         }
     }
 
     pub(crate) fn set_grants(&self, grants: Arc<super::grant::GrantManager>) {
         let _ = self.grants.set(grants);
+    }
+
+    pub(crate) fn set_personas(&self, personas: Arc<super::persona::PersonaManager>) {
+        let _ = self.personas.set(personas);
     }
 
     /// Configures a dedicated conflict-free loopback mux port and reserves it from direct-port

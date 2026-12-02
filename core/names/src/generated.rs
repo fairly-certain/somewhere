@@ -81,6 +81,12 @@ pub const INGRESS_GRANT_V1: &str = "ingress.grant.v1";
 pub const INGRESS_GRANTS_SWEEP_V1: &str = "ingress.grants.sweep.v1";
 /// Observe local machines' abstract service endpoints, bound loopback ports, conflicts, and active bare-localhost pins.
 pub const INGRESS_OBSERVE_V1: &str = "ingress.observe.v1";
+/// Clear the active dev SSO persona binding on a local machine immediately.
+pub const INGRESS_PERSONA_CLEAR_V1: &str = "ingress.persona.clear.v1";
+/// Bind a configured dev SSO persona to a running local machine's current Generation so swd injects short-lived signed EdDSA JWTs and trusted-proxy headers on upstream requests.
+pub const INGRESS_PERSONA_SET_V1: &str = "ingress.persona.set.v1";
+/// List configured dev SSO personas, active machine persona bindings, and the daemon's local OIDC discovery/JWKS paths.
+pub const INGRESS_PERSONAS_OBSERVE_V1: &str = "ingress.personas.observe.v1";
 /// Pin bare http://localhost:<port>/ to one running local machine's current resource Generation under an exclusive port Lease.
 pub const INGRESS_PIN_V1: &str = "ingress.pin.v1";
 /// Recurring background poll that refreshes local ingress endpoints, bound ports, conflicts, and pins into the endpoints View.
@@ -426,6 +432,9 @@ pub const ALL: &[&str] = &[
     INGRESS_GRANT_V1,
     INGRESS_GRANTS_SWEEP_V1,
     INGRESS_OBSERVE_V1,
+    INGRESS_PERSONA_CLEAR_V1,
+    INGRESS_PERSONA_SET_V1,
+    INGRESS_PERSONAS_OBSERVE_V1,
     INGRESS_PIN_V1,
     INGRESS_POLL_V1,
     INGRESS_REVOKE_V1,

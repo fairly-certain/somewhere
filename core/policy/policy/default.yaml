@@ -58,6 +58,13 @@ statements:
       on_expiry: deny
     reason: "Opening an external ingress share requires explicit approval each time: the ask offers no always bypass."
 
+  - id: agents-do-not-switch-machine-dev-personas
+    when:
+      principal: "agent:*"
+      action: ["ingress.persona.set.v1", "ingress.persona.clear.v1"]
+    effect: deny
+    reason: "An agent run cannot change a machine's human dev SSO persona; request a persona-scoped ingress.grant.v1 instead."
+
   - id: writes-ask
     when:
       principal: ["*@*", "agent:*"]

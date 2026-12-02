@@ -71,6 +71,10 @@ expression: "serde_json::to_string_pretty(&trace).unwrap()"
           "id": "a-person-approves-each-external-ingress-share"
         },
         {
+          "failed_on": "action",
+          "id": "agents-do-not-switch-machine-dev-personas"
+        },
+        {
           "failed_on": "principal",
           "id": "daemon-runs-its-own-kernel-operations"
         },

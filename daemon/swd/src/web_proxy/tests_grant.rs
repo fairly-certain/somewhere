@@ -112,12 +112,15 @@ async fn grant_redeems_cookie_enforces_method_path_generation_and_never_persists
     let GrantIntercept::Authorized {
         grant_id,
         agent_principal,
+        persona,
+        ..
     } = mgr
         .intercept("int-4a", 30000, &Method::GET, &uri_app, &browser_headers)
         .await
     else {
         panic!("expected Authorized for GET /app/dashboard");
     };
+    assert!(persona.is_none());
     assert_eq!(grant_id, issued.grant.grant_id);
     assert_eq!(agent_principal, "agent:claude/session-4a");
     sanitize_upstream_grant_headers(&mut browser_headers, &grant_id, &agent_principal);

@@ -28,6 +28,7 @@ use super::host::{
     strip_hop_by_hop, upgrading,
 };
 use super::ingress_runtime::PinResolution;
+use super::persona_auth::apply_proxy_auth;
 use super::proxy::{Change, MuxTarget, Refusal, WebProxy};
 use super::routes::HostRewrite;
 use super::upstream::{
@@ -452,11 +453,8 @@ async fn handle(
         }
     };
     let mut request = request;
-    if let Some(grants) = proxy.grants.get()
-        && let Some(resp) = grants
-            .apply_to_request(&parsed.machine, guest_port, &mut request)
-            .await
-    {
+    let auth = apply_proxy_auth(proxy, &host, &parsed.machine, guest_port, &mut request).await;
+    if let Some(resp) = auth {
         return resp;
     }
     let upgrade = upgrading(request.headers());

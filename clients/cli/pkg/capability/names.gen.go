@@ -87,6 +87,12 @@ const (
 	IngressGrantsSweepV1 = "ingress.grants.sweep.v1"
 	// IngressObserveV1 is ingress.observe.v1: Observe local machines' abstract service endpoints, bound loopback ports, conflicts, and active bare-localhost pins.
 	IngressObserveV1 = "ingress.observe.v1"
+	// IngressPersonaClearV1 is ingress.persona.clear.v1: Clear the active dev SSO persona binding on a local machine immediately.
+	IngressPersonaClearV1 = "ingress.persona.clear.v1"
+	// IngressPersonaSetV1 is ingress.persona.set.v1: Bind a configured dev SSO persona to a running local machine's current Generation so swd injects short-lived signed EdDSA JWTs and trusted-proxy headers on upstream requests.
+	IngressPersonaSetV1 = "ingress.persona.set.v1"
+	// IngressPersonasObserveV1 is ingress.personas.observe.v1: List configured dev SSO personas, active machine persona bindings, and the daemon's local OIDC discovery/JWKS paths.
+	IngressPersonasObserveV1 = "ingress.personas.observe.v1"
 	// IngressPinV1 is ingress.pin.v1: Pin bare http://localhost:<port>/ to one running local machine's current resource Generation under an exclusive port Lease.
 	IngressPinV1 = "ingress.pin.v1"
 	// IngressPollV1 is ingress.poll.v1: Recurring background poll that refreshes local ingress endpoints, bound ports, conflicts, and pins into the endpoints View.
@@ -433,6 +439,9 @@ var All = []string{
 	IngressGrantV1,
 	IngressGrantsSweepV1,
 	IngressObserveV1,
+	IngressPersonaClearV1,
+	IngressPersonaSetV1,
+	IngressPersonasObserveV1,
 	IngressPinV1,
 	IngressPollV1,
 	IngressRevokeV1,

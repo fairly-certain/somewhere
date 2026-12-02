@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use sw_compute::OperationContext;
 use sw_family_ingress::{
     Exposure, GrantOutcome, GrantRequest, GrantRevokeOutcome, GrantSweepOutcome,
-    HostRewrite as IngressHostRewrite, IngressError, IngressRuntime, IngressSnapshot, PinOutcome,
+    HostRewrite as IngressHostRewrite, IngressError, IngressRuntime, IngressSnapshot,
+    PersonaClearOutcome, PersonaSetOutcome, PersonaSetRequest, PersonasSnapshot, PinOutcome,
     PortConflict, PortPin, RevokeOutcome, ServiceEndpoint, ShareOutcome, ShareRequest,
     SweepOutcome, UnpinOutcome,
 };
@@ -423,6 +424,7 @@ pub(crate) struct WebProxyIngress {
     reader: Option<Arc<InstancesRouteReader>>,
     shares: Option<Arc<super::share::ShareManager>>,
     grants: Option<Arc<super::grant::GrantManager>>,
+    personas: Option<Arc<super::persona::PersonaManager>>,
 }
 
 impl WebProxyIngress {
@@ -433,6 +435,7 @@ impl WebProxyIngress {
             reader: None,
             shares: None,
             grants: None,
+            personas: None,
         }
     }
 
@@ -448,6 +451,11 @@ impl WebProxyIngress {
 
     pub(crate) fn with_grants(mut self, grants: Arc<super::grant::GrantManager>) -> Self {
         self.grants = Some(grants);
+        self
+    }
+
+    pub(crate) fn with_personas(mut self, personas: Arc<super::persona::PersonaManager>) -> Self {
+        self.personas = Some(personas);
         self
     }
 }
@@ -550,6 +558,46 @@ impl IngressRuntime for WebProxyIngress {
                 return Ok(GrantSweepOutcome::default());
             };
             Ok(grants.sweep())
+        })
+    }
+
+    fn observe_personas(&self) -> EffectFuture<'_, Result<PersonasSnapshot, IngressError>> {
+        Box::pin(async move {
+            let Some(personas) = self.personas.as_deref() else {
+                return Err(IngressError::PersonaUnavailable(
+                    "dev SSO personas are not enabled on this daemon".into(),
+                ));
+            };
+            personas.observe()
+        })
+    }
+
+    fn set_persona(
+        &self,
+        request: PersonaSetRequest,
+    ) -> EffectFuture<'_, Result<PersonaSetOutcome, IngressError>> {
+        Box::pin(async move {
+            let Some(personas) = self.personas.as_deref() else {
+                return Err(IngressError::PersonaUnavailable(
+                    "dev SSO personas are not enabled on this daemon".into(),
+                ));
+            };
+            personas.set(request).await
+        })
+    }
+
+    fn clear_persona(
+        &self,
+        machine: &str,
+    ) -> EffectFuture<'_, Result<PersonaClearOutcome, IngressError>> {
+        let machine = machine.to_owned();
+        Box::pin(async move {
+            let Some(personas) = self.personas.as_deref() else {
+                return Err(IngressError::PersonaUnavailable(
+                    "dev SSO personas are not enabled on this daemon".into(),
+                ));
+            };
+            Ok(personas.clear(&machine))
         })
     }
 }

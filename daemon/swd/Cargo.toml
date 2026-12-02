@@ -83,6 +83,7 @@ serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+ssh-key.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
@@ -101,7 +102,6 @@ required-features = ["harness"]
 sw-harness = { path = "../../testing/harness" }
 # The Docker kind's bundle the registry tests install records its executable's SHA-256 (K2).
 sha2.workspace = true
-ssh-key.workspace = true
 # The web proxy's timeout tests run on tokio's paused clock.
 tokio = { workspace = true, features = ["test-util"] }
 

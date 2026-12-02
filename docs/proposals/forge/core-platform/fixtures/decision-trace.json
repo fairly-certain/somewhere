@@ -24,6 +24,7 @@
         { "id": "a-person-raises-a-module-class", "failed_on": "principal" },
         { "id": "agents-do-not-open-external-ingress-shares", "failed_on": "action" },
         { "id": "a-person-approves-each-external-ingress-share", "failed_on": "principal" },
+        { "id": "agents-do-not-switch-machine-dev-personas", "failed_on": "action" },
         { "id": "daemon-runs-its-own-kernel-operations", "failed_on": "principal" },
         { "id": "people-and-agents-do-not-run-daemon-operations", "failed_on": "action" },
         { "id": "no-secrets-to-model-providers", "failed_on": "action" },

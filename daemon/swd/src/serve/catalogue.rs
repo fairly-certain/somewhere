@@ -109,6 +109,34 @@ pub(super) fn views() -> Result<Vec<ViewDecl>, SwdError> {
         index: None,
         partition: Default::default(),
     };
+    let personas = ViewDecl {
+        fold: FoldSpec {
+            view: sw_family_ingress::PERSONAS_VIEW.into(),
+            key: "/key".into(),
+            replace: true,
+            stale_seconds: Some(300),
+            unavailable_seconds: Some(900),
+        },
+        capability: CapabilityName::new(sw_family_ingress::PERSONAS_OBSERVE)
+            .map_err(composition_error)?,
+        rows: "/rows".into(),
+        updates: vec![
+            ViewUpdate::whole(
+                CapabilityName::new(sw_family_ingress::PERSONA_SET).map_err(composition_error)?,
+                "/rows",
+            ),
+            ViewUpdate::whole(
+                CapabilityName::new(sw_family_ingress::PERSONA_CLEAR).map_err(composition_error)?,
+                "/rows",
+            ),
+        ],
+        resources: None,
+        completeness: None,
+        source: None,
+        dynamic: None,
+        index: None,
+        partition: Default::default(),
+    };
     Ok(vec![
         sw_family_machines::view().map_err(composition_error)?,
         sw_family_claims::view().map_err(composition_error)?,
@@ -118,5 +146,6 @@ pub(super) fn views() -> Result<Vec<ViewDecl>, SwdError> {
         endpoints,
         shares,
         grants,
+        personas,
     ])
 }

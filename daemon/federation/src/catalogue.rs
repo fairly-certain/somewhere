@@ -41,6 +41,7 @@ pub const VIEWS: &[&str] = &[
     "endpoints",
     "shares",
     "grants",
+    "personas",
 ];
 
 /// The person's queue, which also lists the asks other daemons raised on the Operations this

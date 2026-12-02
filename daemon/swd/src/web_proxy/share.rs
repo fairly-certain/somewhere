@@ -286,7 +286,11 @@ impl ShareManager {
             url: exposure.url,
             https_port: exposure.https_port,
             local_port: local_addr.port(),
-            host_rewrite: endpoint.host_rewrite,
+            // External shares arrive under a tailnet or public edge hostname (e.g. *.ts.net or
+            // *.trycloudflare.com) that guest dev servers (Vite/Webpack/Next.js/Django) do not
+            // list in allowedHosts; rewrite upstream Host/Origin to localhost:<port> while
+            // preserving X-Forwarded-Host so shares work out of the box with zero guest edits.
+            host_rewrite: sw_family_ingress::HostRewrite::Localhost,
             created_at: now,
             expires_at,
             block_dev_paths: req.block_dev_paths,

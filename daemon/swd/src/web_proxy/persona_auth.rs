@@ -1,0 +1,160 @@
+//! Request-path authentication & identity pipeline for Phase 4A grants and Phase 4B dev SSO
+//! personas (split out of `persona.rs` to keep every file well under Rule 12's size ceiling).
+
+use axum::body::Body;
+use hyper::body::Incoming;
+use hyper::header::{self, HeaderMap, HeaderValue};
+use hyper::{Request, Response, StatusCode};
+use serde_json::{Value, json};
+
+use super::grant::{GrantIntercept, sanitize_upstream_grant_headers};
+use super::persona::{OIDC_DISCOVERY_PATH, OIDC_JWKS_PATH, OIDC_USERINFO_PATH};
+use super::proxy::WebProxy;
+
+const TRUSTED_INBOUND_HEADERS: &[&str] = &[
+    "x-somewhere-jwt",
+    "x-somewhere-persona",
+    "x-somewhere-subject",
+    "x-somewhere-email",
+    "x-somewhere-roles",
+    "x-somewhere-acting-principal",
+    "x-somewhere-grant-principal",
+    "x-somewhere-grant-id",
+];
+
+fn json_response(status: StatusCode, body: Value) -> Response<Body> {
+    let mut resp = Response::new(Body::from(body.to_string()));
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+/// Strips every client-supplied `X-Somewhere-*` trusted-proxy identity header so callers can never
+/// spoof JWTs, personas, subjects, roles, or grant metadata.
+pub(crate) fn strip_trusted_headers(headers: &mut HeaderMap) {
+    for name in TRUSTED_INBOUND_HEADERS {
+        headers.remove(*name);
+    }
+}
+
+/// Runs the full Phase 4A + 4B proxy authentication/identity pipeline on an incoming request:
+/// 1. Strips untrusted inbound `X-Somewhere-*` identity headers (spoof prevention).
+/// 2. Answers local `/__sw_oidc/.well-known/openid-configuration` and `/__sw_oidc/jwks.json`.
+/// 3. Enforces Phase 4A grants (`/__sw_grant`, method/path/TTL/Generation) when presented.
+/// 4. Resolves the effective Phase 4B persona (strictly isolating agent grants from human
+///    machine personas), answers `/__sw_oidc/userinfo`, and injects short-lived EdDSA JWT +
+///    trusted-proxy headers onto upstream requests.
+pub(super) async fn apply_proxy_auth(
+    proxy: &WebProxy,
+    host: &str,
+    machine: &str,
+    guest_port: u16,
+    request: &mut Request<Incoming>,
+) -> Option<Response<Body>> {
+    strip_trusted_headers(request.headers_mut());
+
+    let path = request.uri().path().to_owned();
+    if let Some(personas) = proxy.personas.get() {
+        if path == OIDC_DISCOVERY_PATH {
+            return Some(json_response(
+                StatusCode::OK,
+                personas.discovery_document(host),
+            ));
+        }
+        if path == OIDC_JWKS_PATH {
+            return Some(json_response(StatusCode::OK, personas.jwks_document()));
+        }
+    }
+
+    let grant_context = if let Some(grants) = proxy.grants.get() {
+        match grants
+            .intercept(
+                machine,
+                guest_port,
+                request.method(),
+                request.uri(),
+                request.headers(),
+            )
+            .await
+        {
+            GrantIntercept::NotPresented => None,
+            GrantIntercept::Answered(resp) => return Some(resp),
+            GrantIntercept::Authorized {
+                grant_id,
+                agent_principal,
+                persona,
+                machine_generation,
+            } => {
+                sanitize_upstream_grant_headers(request.headers_mut(), &grant_id, &agent_principal);
+                Some((grant_id, agent_principal, persona, machine_generation))
+            }
+        }
+    } else {
+        None
+    };
+
+    let personas = proxy.personas.get()?;
+    let resolved = match grant_context {
+        // Agent grant session: strictly isolated — uses ONLY the grant's persona (if any),
+        // never inheriting a human's active machine persona.
+        Some((grant_id, agent_principal, Some(persona_name), machine_generation)) => personas
+            .resolve_persona(&persona_name, true)
+            .ok()
+            .map(|spec| (spec, machine_generation, agent_principal, Some(grant_id))),
+        Some((_grant_id, _agent_principal, None, _machine_generation)) => None,
+        // Human desktop session: uses the active Generation-bound machine persona binding.
+        None => personas
+            .active_human_persona(machine)
+            .await
+            .map(|(spec, gen_id, acting)| (spec, gen_id, acting, None)),
+    };
+
+    if path == OIDC_USERINFO_PATH {
+        return match resolved {
+            Some((spec, gen_id, acting, grant_id)) => {
+                let claims = personas.build_claims(
+                    host,
+                    machine,
+                    gen_id.as_deref(),
+                    &spec,
+                    &acting,
+                    grant_id.as_deref(),
+                );
+                Some(json_response(StatusCode::OK, claims))
+            }
+            None => Some(json_response(
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": "no active dev SSO persona for this session" }),
+            )),
+        };
+    }
+
+    if let Some((spec, gen_id, acting, grant_id)) = resolved {
+        let claims = personas.build_claims(
+            host,
+            machine,
+            gen_id.as_deref(),
+            &spec,
+            &acting,
+            grant_id.as_deref(),
+        );
+        match personas.sign_jwt(&claims) {
+            Ok(jwt) => {
+                personas.inject_persona_headers(request.headers_mut(), &jwt, &spec, &acting);
+            }
+            Err(err) => {
+                tracing::warn!(machine, error = %err, "web-proxy.persona-jwt-sign-failed");
+            }
+        }
+    }
+    None
+}

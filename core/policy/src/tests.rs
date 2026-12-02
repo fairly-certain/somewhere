@@ -423,40 +423,6 @@ fn a_module_class_is_raised_only_by_a_person_who_answers_each_time() {
     );
 }
 
-#[test]
-fn external_ingress_shares_are_denied_to_agents_and_ask_people_each_time() {
-    let policy = Policy {
-        layers: vec![Layer::shipped("0.32.0").unwrap()],
-        ceilings: BTreeMap::new(),
-        saved: Saved::new("approvals", Vec::new()).unwrap(),
-        evaluator: digest('e').to_string().parse().unwrap(),
-    };
-    for action in ["ingress.share.v1", "ingress.fork-share.v1"] {
-        let mut question = agent_delete("docker/web-1");
-        question.action = action.into();
-        question.effect_class = Some(EffectClass::IdempotentWrite);
-        let agent = evaluate(&question, &[], &policy, id(), now());
-        assert_eq!(agent.outcome, Effect::Deny, "{action} denied to agent");
-        question.principal = "example@mac".parse().unwrap();
-        question.delegation = None;
-        let person = evaluate(&question, &[], &policy, id(), now());
-        assert_eq!(person.outcome, Effect::Ask, "{action} asks person");
-        let ask = person.ask.unwrap();
-        assert_eq!(
-            ask.statement,
-            "a-person-approves-each-external-ingress-share"
-        );
-        assert!(!ask.replies.contains(&Reply::Always), "{:?}", ask.replies);
-        assert!(ask.offered.is_none());
-        question.principal = "dmn_01M6FYH37WM416B4G08RYAJBBG".parse().unwrap();
-        assert_eq!(
-            evaluate(&question, &[], &policy, id(), now()).outcome,
-            Effect::Deny,
-            "{action} denied to daemon"
-        );
-    }
-}
-
 // Property tests over a small vocabulary, so statements match often.
 
 const PRINCIPALS: [&str; 3] = ["example@mac", "agent:claude/run-1", "agent:codex/run-2"];

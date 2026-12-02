@@ -66,6 +66,8 @@ pub(crate) enum GrantIntercept {
     Authorized {
         grant_id: String,
         agent_principal: String,
+        persona: Option<String>,
+        machine_generation: Option<String>,
     },
 }
 
@@ -208,6 +210,7 @@ pub(crate) struct GrantManager {
     clock: Arc<dyn Clock>,
     path: PathBuf,
     authority: String,
+    personas: Option<Arc<super::persona::PersonaManager>>,
     grants: Mutex<BTreeMap<String, StoredGrant>>,
     next_seq: Mutex<u64>,
 }
@@ -232,9 +235,15 @@ impl GrantManager {
             clock,
             path,
             authority,
+            personas: None,
             grants: Mutex::new(initial),
             next_seq: Mutex::new(1),
         }
+    }
+
+    pub(crate) fn with_personas(mut self, personas: Arc<super::persona::PersonaManager>) -> Self {
+        self.personas = Some(personas);
+        self
     }
 
     fn lock_grants(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, StoredGrant>> {
@@ -306,9 +315,19 @@ impl GrantManager {
         reader: Option<&dyn ReadRoutes>,
         req: GrantRequest,
     ) -> Result<GrantOutcome, IngressError> {
-        if let Some(persona) = req.persona.filter(|p| !p.trim().is_empty()) {
-            return Err(IngressError::PersonaUnavailable(persona));
-        }
+        let validated_persona = if let Some(persona) = req
+            .persona
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty())
+        {
+            let Some(personas) = self.personas.as_deref() else {
+                return Err(IngressError::PersonaUnavailable(persona));
+            };
+            let spec = personas.resolve_persona(&persona, true)?;
+            Some(spec.name)
+        } else {
+            None
+        };
         let listed = self
             .proxy
             .listed(&req.machine)
@@ -364,7 +383,7 @@ impl GrantManager {
             agent_principal: req.agent_principal,
             methods: req.methods,
             path_prefixes: req.path_prefixes,
-            persona: None,
+            persona: validated_persona,
             token_sha256,
             created_at: now,
             expires_at,
@@ -489,6 +508,8 @@ impl GrantManager {
         GrantIntercept::Authorized {
             grant_id: grant.grant_id,
             agent_principal: grant.agent_principal,
+            persona: grant.persona,
+            machine_generation: grant.machine_generation,
         }
     }
 
@@ -572,36 +593,5 @@ impl GrantManager {
         resp.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         resp
-    }
-
-    /// Runs grant interception against an incoming proxy request, returning an immediate
-    /// response when the request is `/__sw_grant` or fails grant checks, or sanitizing headers
-    /// in-place when authorized.
-    pub(super) async fn apply_to_request(
-        &self,
-        machine: &str,
-        port: u16,
-        request: &mut hyper::Request<hyper::body::Incoming>,
-    ) -> Option<Response<Body>> {
-        match self
-            .intercept(
-                machine,
-                port,
-                request.method(),
-                request.uri(),
-                request.headers(),
-            )
-            .await
-        {
-            GrantIntercept::NotPresented => None,
-            GrantIntercept::Answered(resp) => Some(resp),
-            GrantIntercept::Authorized {
-                grant_id,
-                agent_principal,
-            } => {
-                sanitize_upstream_grant_headers(request.headers_mut(), &grant_id, &agent_principal);
-                None
-            }
-        }
     }
 }
