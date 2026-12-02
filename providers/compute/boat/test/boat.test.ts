@@ -26,6 +26,8 @@ import {
   readLatestBenchmarkNote,
   savedSnapshotNameFor,
   snapshotPrefixFor,
+  STAGE_STDIN_CHUNK_BYTES,
+  STAGE_STDIN_CONCURRENCY,
   stripHostedUrlToken,
 } from "../src/provider.ts";
 import { startMockBoat } from "./mock-boat.ts";
@@ -420,14 +422,153 @@ describe("provider-boat manifest and configuration", () => {
       },
     );
     expect(ran).toEqual({ kind: "exited", status: 0 });
-    // 3 chunk staging writes + 1 final verified execution = 4 commands.
-    expect(commands.length).toBe(4);
-    expect(commands[0]).toContain("base64 -d >");
-    expect(commands[1]).toContain("base64 -d >>");
-    expect(commands[2]).toContain("base64 -d >>");
-    expect(commands[3]).toContain("sha256sum");
-    expect(commands[3]).toContain("rm -f \"$t\"");
+    // 1 prep mkdir + 3 parallel per-part chunk writes + 1 cat/cleanup + 1 verified execution = 6 commands.
+    expect(commands.length).toBe(6);
+    expect(commands[0]).toContain("mkdir -p");
+    const partWrites = commands.slice(1, 4);
+    expect(partWrites.every((c) => c.includes("base64 -d >") && c.includes("/p00000"))).toBe(true);
+    expect(commands[4]).toContain("LC_ALL=C cat");
+    expect(commands[4]).toContain("rm -rf");
+    expect(commands[5]).toContain("sha256sum");
+    expect(commands[5]).toContain("rm -f \"$t\"");
     expect(outChunks.join("")).toBe("staged-ok\n");
+  });
+
+  test("run() uploads large stdin chunks concurrently (capped at STAGE_STDIN_CONCURRENCY), reassembles intact in bash, and cleans temp parts", async () => {
+    let activeChunkWrites = 0;
+    let peakChunkWrites = 0;
+    let stagedDirSeen: string | undefined;
+    let stagedPathSeen: string | undefined;
+    const app = createBoatProvider();
+    const fakeNet = {
+      async http(_dest: string, req: { method: string; path: string; json?: { command?: string } }): Promise<HttpResponse> {
+        const mk = (body: unknown): HttpResponse => {
+          const text = JSON.stringify(body);
+          return {
+            status: 200,
+            headers: {},
+            body: new TextEncoder().encode(text),
+            text: () => text,
+            json: <T>() => body as T,
+            header: () => undefined,
+          };
+        };
+        if (req.method === "GET" && req.path.startsWith("/sandboxes")) {
+          return mk({ sandboxes: [{ id: "bx_par", name: "m1", state: "running", labels: { "sw.instance": "boat" } }] });
+        }
+        const cmd = req.json?.command ?? "";
+        const dirMatch = cmd.match(/\/tmp\/forge-stdin-[0-9a-f]+\.d/);
+        if (dirMatch) stagedDirSeen = dirMatch[0];
+        const pathMatch = cmd.match(/\/tmp\/forge-stdin-[0-9a-f]+(?!\.d)/);
+        if (pathMatch) stagedPathSeen = pathMatch[0];
+        const isPartWrite = cmd.includes("base64 -d >") && cmd.includes("/p00");
+        if (isPartWrite) {
+          activeChunkWrites++;
+          peakChunkWrites = Math.max(peakChunkWrites, activeChunkWrites);
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        try {
+          const proc = Bun.spawnSync(["bash", "-c", cmd], { stdout: "pipe", stderr: "pipe" });
+          return mk({
+            exitCode: proc.exitCode,
+            stdout: proc.stdout.toString(),
+            stderr: proc.stderr.toString(),
+          });
+        } finally {
+          if (isPartWrite) activeChunkWrites--;
+        }
+      },
+    } as unknown as Net;
+
+    const inst = await app.spec.configure(
+      {},
+      { instance: "boat", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
+    );
+    // 10 chunks (10 * 48 KiB + 77 bytes) exercises concurrency up to STAGE_STDIN_CONCURRENCY (8).
+    const payload = new Uint8Array(STAGE_STDIN_CHUNK_BYTES * 10 + 77);
+    for (let i = 0; i < payload.length; i++) payload[i] = i % 251;
+    const expectedSha = new Bun.CryptoHasher("sha256").update(payload).digest("hex");
+
+    const outChunks: string[] = [];
+    const ran = await inst.run!(
+      { instance: "boat", key: "k-parallel-stdin", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal },
+      { machine: "m1", argv: ["sha256sum"], dir: "home", stdin: payload, timeoutMs: 60_000 },
+      {
+        stdout: async (c) => {
+          outChunks.push(typeof c === "string" ? c : Buffer.from(c).toString("utf8"));
+        },
+        stderr: async () => {},
+      },
+    );
+    expect(ran).toEqual({ kind: "exited", status: 0 });
+    expect(peakChunkWrites).toBeGreaterThan(1);
+    expect(peakChunkWrites).toBeLessThanOrEqual(STAGE_STDIN_CONCURRENCY);
+    expect(outChunks.join("").trim().startsWith(expectedSha)).toBe(true);
+    expect(stagedDirSeen).toBeDefined();
+    expect(stagedPathSeen).toBeDefined();
+    expect(Bun.spawnSync(["test", "-e", stagedDirSeen!]).exitCode).not.toBe(0);
+    expect(Bun.spawnSync(["test", "-e", stagedPathSeen!]).exitCode).not.toBe(0);
+  });
+
+  test("exposeConfiguredPorts runs concurrently with Promise.allSettled and tolerates partial failures", async () => {
+    let activeHostCalls = 0;
+    let peakHostCalls = 0;
+    const app = createBoatProvider();
+    const fakeNet = {
+      async http(_dest: string, req: { method: string; path: string; json?: { port?: number } }): Promise<HttpResponse> {
+        const mk = (status: number, body: unknown): HttpResponse => {
+          const text = JSON.stringify(body);
+          return {
+            status,
+            headers: {},
+            body: new TextEncoder().encode(text),
+            text: () => text,
+            json: <T = unknown>() => body as T,
+            header: () => undefined,
+          };
+        };
+        if (req.method === "POST" && req.path === "/sandboxes") {
+          return mk(201, { id: "bx_multi", name: "boat-multi", state: "running", memoryGB: 8 });
+        }
+        if (req.method === "POST" && req.path === "/sandboxes/bx_multi/host") {
+          activeHostCalls++;
+          peakHostCalls = Math.max(peakHostCalls, activeHostCalls);
+          await new Promise((r) => setTimeout(r, 20));
+          activeHostCalls--;
+          const port = req.json?.port;
+          if (port === 4000) {
+            throw new Error("transient edge error");
+          }
+          if (port === 5000) {
+            return mk(500, { error: "internal" });
+          }
+          return mk(200, { ok: true, url: `https://box-${port}.on.boat.dev?_token=tok_${port}` });
+        }
+        return mk(404, { error: "not_found" });
+      },
+    } as unknown as Net;
+
+    const inst = await app.spec.configure(
+      { size: "default", expose_ports: [3000, 4000, 5000, 8080] },
+      { instance: "boat-core", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
+    );
+    const alloc = await inst.allocate(
+      {
+        attempt: { operation: "op-multi", restart: 0, fence: 1 },
+        key: "k-expose-multi",
+        daemon: {},
+        capability: "machine.create.v1",
+        signal: new AbortController().signal,
+      },
+      { name: "boat-multi", spec: { memory_mib: 8192 } },
+    );
+    expect(peakHostCalls).toBe(4);
+    expect(alloc.resource.address).toBe("https://box-3000.on.boat.dev");
+    const nativeObj = alloc.native as Record<string, unknown>;
+    expect(nativeObj.hosted_ports).toEqual([
+      { port: 3000, url: "https://box-3000.on.boat.dev", token_protected: true },
+      { port: 8080, url: "https://box-8080.on.boat.dev", token_protected: true },
+    ]);
   });
 
   test("run() uses detached streaming execution when timeoutMs exceeds LONG_EXEC_THRESHOLD_MS", async () => {

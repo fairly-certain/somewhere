@@ -77,6 +77,7 @@ const DEFAULT_TTL_SECONDS = 7200;
 
 export const INLINE_STDIN_MAX_BYTES = 48 * 1024;
 export const STAGE_STDIN_CHUNK_BYTES = 48 * 1024;
+export const STAGE_STDIN_CONCURRENCY = 8;
 export const LONG_EXEC_THRESHOLD_MS = 540_000;
 const DETACHED_POLL_INTERVAL_MS = 1500;
 const DETACHED_READ_SLICE_BYTES = 64 * 1024;
@@ -521,20 +522,29 @@ class BoatInstance implements ComputeInstance {
   private async exposeConfiguredPorts(sb: BoatSandbox, signal?: AbortSignal): Promise<HostedPortInfo[]> {
     const ports = this.config.expose_ports;
     if (!ports?.length || mapBoatState(sb.state).kind !== "running") return [];
-    const hosted: HostedPortInfo[] = [];
-    for (const port of ports) {
-      try {
-        const res = await this.net.http(DESTINATION, { method: "POST", path: `/sandboxes/${encodeURIComponent(sb.id)}/host`, json: { port, title: `${sb.name}:${port}` }, signal });
+    const results = await Promise.allSettled(
+      ports.map(async (port): Promise<HostedPortInfo | undefined> => {
+        const res = await this.net.http(DESTINATION, {
+          method: "POST",
+          path: `/sandboxes/${encodeURIComponent(sb.id)}/host`,
+          json: { port, title: `${sb.name}:${port}` },
+          signal,
+        });
         if (res.status >= 200 && res.status < 300) {
           const payload = res.json<{ url?: string; host?: { url?: string }; hostedUrl?: string }>();
           const rawUrl = payload.url ?? payload.host?.url ?? payload.hostedUrl;
           if (typeof rawUrl === "string" && rawUrl.length > 0) {
             const { cleanUrl, tokenProtected } = stripHostedUrlToken(rawUrl);
-            hosted.push({ port, url: cleanUrl, token_protected: tokenProtected });
+            return { port, url: cleanUrl, token_protected: tokenProtected };
           }
         }
-      } catch {
-        // Best-effort edge port exposure.
+        return undefined;
+      }),
+    );
+    const hosted: HostedPortInfo[] = [];
+    for (const settled of results) {
+      if (settled.status === "fulfilled" && settled.value) {
+        hosted.push(settled.value);
       }
     }
     return hosted;
@@ -783,22 +793,95 @@ class BoatInstance implements ComputeInstance {
     const nonce = randomBytes(4).toString("hex");
     const keyHash = createHash("sha256").update(`${this.instanceId}\0${key}\0${nonce}`).digest("hex").slice(0, 16);
     const remotePath = `/tmp/forge-stdin-${keyHash}`;
+    const stagedDir = `/tmp/forge-stdin-${keyHash}.d`;
     const digest = createHash("sha256").update(stdin).digest("hex");
+
+    const chunks: Array<{ part: number; partPath: string; b64: string }> = [];
     for (let offset = 0, part = 0; offset < stdin.byteLength; offset += STAGE_STDIN_CHUNK_BYTES, part++) {
       const slice = stdin.subarray(offset, Math.min(stdin.byteLength, offset + STAGE_STDIN_CHUNK_BYTES));
-      const b64 = Buffer.from(slice).toString("base64");
-      const res = await this.execSingleCommand(
+      chunks.push({
+        part,
+        partPath: `${stagedDir}/p${String(part).padStart(6, "0")}`,
+        b64: Buffer.from(slice).toString("base64"),
+      });
+    }
+
+    const prep = await this.execSingleCommand(
+      sandboxId,
+      `${key}-stdin-prep`,
+      `rm -rf ${shellQuote(stagedDir)} ${shellQuote(remotePath)} && mkdir -p ${shellQuote(stagedDir)}`,
+      30,
+      signal,
+      machineName,
+    );
+    if (prep.kind === "not_running") return prep;
+    if (prep.exitCode !== 0) {
+      throw new OutcomeUnknown(
+        "exec",
+        `failed to prepare stdin staging dir on ${machineName ?? sandboxId} (exit ${prep.exitCode}): ${prep.stderr.trim()}`,
+      );
+    }
+
+    try {
+      let next = 0;
+      let notRunning: { kind: "not_running"; state: MachineState } | undefined;
+      const workers = Array.from({ length: Math.min(STAGE_STDIN_CONCURRENCY, chunks.length) }, async () => {
+        while (true) {
+          if (notRunning) return;
+          if (signal?.aborted) {
+            throw new OutcomeUnknown("exec", `stdin staging aborted on ${machineName ?? sandboxId}`);
+          }
+          const cur = next++;
+          if (cur >= chunks.length) return;
+          const item = chunks[cur]!;
+          const res = await this.execSingleCommand(
+            sandboxId,
+            `${key}-stdin-${item.part}`,
+            `printf '%s' '${item.b64}' | base64 -d > ${shellQuote(item.partPath)}`,
+            60,
+            signal,
+            machineName,
+          );
+          if (res.kind === "not_running") {
+            notRunning = res;
+            return;
+          }
+          if (res.exitCode !== 0) {
+            throw new OutcomeUnknown(
+              "exec",
+              `failed to stage stdin chunk ${item.part} on ${machineName ?? sandboxId} (exit ${res.exitCode}): ${res.stderr.trim()}`,
+            );
+          }
+        }
+      });
+      await Promise.all(workers);
+      if (notRunning) return notRunning;
+
+      const joined = await this.execSingleCommand(
         sandboxId,
-        `${key}-stdin-${part}`,
-        `printf '%s' '${b64}' | base64 -d ${part === 0 ? ">" : ">>"} ${shellQuote(remotePath)}`,
+        `${key}-stdin-cat`,
+        `LC_ALL=C cat ${shellQuote(stagedDir)}/p* > ${shellQuote(remotePath)} && rm -rf ${shellQuote(stagedDir)}`,
         60,
         signal,
         machineName,
       );
-      if (res.kind === "not_running") return res;
-      if (res.exitCode !== 0) {
-        throw new OutcomeUnknown("exec", `failed to stage stdin chunk ${part} on ${machineName ?? sandboxId} (exit ${res.exitCode}): ${res.stderr.trim()}`);
+      if (joined.kind === "not_running") return joined;
+      if (joined.exitCode !== 0) {
+        throw new OutcomeUnknown(
+          "exec",
+          `failed to assemble staged stdin on ${machineName ?? sandboxId} (exit ${joined.exitCode}): ${joined.stderr.trim()}`,
+        );
       }
+    } catch (err) {
+      await this.execSingleCommand(
+        sandboxId,
+        `${key}-stdin-clean`,
+        `rm -rf ${shellQuote(stagedDir)} ${shellQuote(remotePath)}`,
+        15,
+        undefined,
+        machineName,
+      ).catch(() => {});
+      throw err;
     }
     return { kind: "staged", remotePath, digest };
   }
