@@ -221,6 +221,77 @@ pub struct SweepOutcome {
     pub rows: Vec<ActiveShare>,
 }
 
+/// One active scoped agent browser grant published into the `grants` View.
+///
+/// Stores only the SHA-256 digest of the capability token — raw bearer tokens are returned once
+/// in `GrantOutcome` and never written to Views, journals, or logs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveGrant {
+    /// Stable fold key (`<authority>/<grant_id>`).
+    pub key: String,
+    pub grant_id: String,
+    pub authority: String,
+    pub machine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_generation: Option<String>,
+    pub service: String,
+    pub port: u16,
+    pub agent_principal: String,
+    pub methods: Vec<String>,
+    pub path_prefixes: Vec<String>,
+    /// Forward-compatible Phase 4B persona slot (always `None` in Phase 4A).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona: Option<String>,
+    /// 64-hex SHA-256 digest of the opaque bearer token (`sha256:<hex>`).
+    pub token_sha256: String,
+    pub created_at: Timestamp,
+    pub expires_at: Timestamp,
+    /// True when the machine's current Generation changed or the grant passed `expires_at`.
+    #[serde(default)]
+    pub stale: bool,
+}
+
+/// Request passed to [`IngressRuntime::grant`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantRequest {
+    pub attempt_key: String,
+    pub machine: String,
+    pub service: Option<String>,
+    pub port: Option<u16>,
+    pub agent_principal: String,
+    pub methods: Vec<String>,
+    pub path_prefixes: Vec<String>,
+    pub ttl_seconds: u64,
+    pub persona: Option<String>,
+}
+
+/// Result of issuing a scoped agent browser grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantOutcome {
+    pub grant: ActiveGrant,
+    /// One-time opaque bearer token (`swg_<hex>`) redeemed once at `redeem_path` for an `HttpOnly`
+    /// host-only cookie; never persisted in plaintext or published to Views.
+    pub token: String,
+    /// Loopback redemption path (`/__sw_grant`) on the machine's `*.sw.localhost` host.
+    pub redeem_path: String,
+    pub rows: Vec<ActiveGrant>,
+}
+
+/// Result of revoking a scoped agent browser grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantRevokeOutcome {
+    pub grant_id: String,
+    pub revoked: bool,
+    pub rows: Vec<ActiveGrant>,
+}
+
+/// Result of sweeping expired or stale-Generation agent browser grants.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantSweepOutcome {
+    pub revoked_ids: Vec<String>,
+    pub rows: Vec<ActiveGrant>,
+}
+
 /// Composition-root hook implemented by `swd`'s local ingress proxy.
 pub trait IngressRuntime: Send + Sync {
     /// Observes local endpoints, bound ports, conflicts, and active pins.
@@ -262,5 +333,34 @@ pub trait IngressRuntime: Send + Sync {
     /// Sweeps expired or stale-Generation shares and returns the current `shares` View rows.
     fn sweep_shares(&self) -> EffectFuture<'_, Result<SweepOutcome, IngressError>> {
         Box::pin(async { Ok(SweepOutcome::default()) })
+    }
+
+    /// Issues a short-lived, Generation-bound, method/path-scoped browser grant for an agent run.
+    fn grant(
+        &self,
+        _request: GrantRequest,
+    ) -> EffectFuture<'_, Result<GrantOutcome, IngressError>> {
+        Box::pin(async {
+            Err(IngressError::Unavailable(
+                "scoped agent ingress grants are not enabled on this daemon".into(),
+            ))
+        })
+    }
+
+    /// Revokes an active scoped agent browser grant by ID.
+    fn revoke_grant(
+        &self,
+        _grant_id: &str,
+    ) -> EffectFuture<'_, Result<GrantRevokeOutcome, IngressError>> {
+        Box::pin(async {
+            Err(IngressError::Unavailable(
+                "scoped agent ingress grants are not enabled on this daemon".into(),
+            ))
+        })
+    }
+
+    /// Sweeps expired or stale-Generation agent browser grants and returns the `grants` View rows.
+    fn sweep_grants(&self) -> EffectFuture<'_, Result<GrantSweepOutcome, IngressError>> {
+        Box::pin(async { Ok(GrantSweepOutcome::default()) })
     }
 }

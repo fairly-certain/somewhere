@@ -11,6 +11,7 @@
 
 pub mod failure;
 pub mod fork_share;
+pub mod grant_verbs;
 pub mod share_verbs;
 pub mod types;
 mod verbs;
@@ -21,9 +22,9 @@ use jiff::SignedDuration;
 use serde_json::{Value, json};
 use sw_compose::{FamilyRegistrar as Composer, StartRead};
 use sw_kernel_types::{
-    CapabilityName, Composite, DeriveLease, FoldSpec, InvalidCapability, LeaseDecl, LeaseOn, Mode,
-    Rate, Recurrence, RegistryError, ResourceAt, ResourceKind, SourceBudget, ViewDecl, ViewUpdate,
-    WaitPolicy,
+    CapabilityName, Compensation, Composite, DeriveLease, FoldSpec, InvalidCapability, LeaseDecl,
+    LeaseOn, Mode, Rate, Recurrence, RegistryError, ResourceAt, ResourceKind, SourceBudget,
+    ViewDecl, ViewUpdate, WaitPolicy,
 };
 use sw_verb::{Invalid, Options, Verb, complete, declare};
 
@@ -31,11 +32,13 @@ pub use failure::{
     IngressError,
     reason::{self, CLASSES, HINTS},
 };
+pub use grant_verbs::{DEFAULT_GRANT_TTL_SECONDS, MAX_GRANT_TTL_SECONDS, MIN_GRANT_TTL_SECONDS};
 pub use share_verbs::{
     DEFAULT_SHARE_PROVIDER, DEFAULT_SHARE_TTL_SECONDS, MAX_SHARE_TTL_SECONDS, MIN_SHARE_TTL_SECONDS,
 };
 pub use types::{
-    ActiveShare, Exposure, HostRewrite, IngressRuntime, IngressSnapshot, PinOutcome, PortConflict,
+    ActiveGrant, ActiveShare, Exposure, GrantOutcome, GrantRequest, GrantRevokeOutcome,
+    GrantSweepOutcome, HostRewrite, IngressRuntime, IngressSnapshot, PinOutcome, PortConflict,
     PortPin, RevokeOutcome, ServiceEndpoint, ShareOutcome, ShareRequest, ShareScope, SweepOutcome,
     UnpinOutcome,
 };
@@ -43,17 +46,22 @@ pub use types::{
 /// The adapter name every ingress capability registers under.
 pub const ADAPTER: &str = "ingress";
 
-/// The capabilities, each named by its verb, and the `endpoints` / `shares` Views.
+/// The capabilities, each named by its verb, and the `endpoints` / `shares` / `grants` Views.
 pub const OBSERVE: &str = verbs::Observe::NAME;
 pub const POLL: &str = verbs::Poll::NAME;
 pub const PIN: &str = verbs::Pin::NAME;
 pub const UNPIN: &str = verbs::Unpin::NAME;
 pub const SHARE: &str = share_verbs::Share::NAME;
 pub const FORK_SHARE: &str = fork_share::ForkShare::NAME;
+pub const FORK_SHARE_UNDO: &str = fork_share::ForkShareUndo::NAME;
 pub const REVOKE: &str = share_verbs::Revoke::NAME;
 pub const SHARES_SWEEP: &str = share_verbs::SharesSweep::NAME;
+pub const GRANT: &str = grant_verbs::Grant::NAME;
+pub const GRANT_REVOKE: &str = grant_verbs::GrantRevoke::NAME;
+pub const GRANTS_SWEEP: &str = grant_verbs::GrantsSweep::NAME;
 pub const VIEW: &str = "endpoints";
 pub const SHARES_VIEW: &str = "shares";
+pub const GRANTS_VIEW: &str = "grants";
 
 /// Composition-root configuration for the ingress family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,7 +174,7 @@ pub fn register(
     settings: Settings,
     runtime: Arc<dyn IngressRuntime>,
 ) -> Result<(), RegisterError> {
-    register_inner(composer, settings, runtime, false, false, false)
+    register_inner(composer, settings, runtime, false, false, false, false)
 }
 
 /// Registers one-shot `ingress.observe.v1`, recurring `ingress.poll.v1`, `ingress.pin.v1`,
@@ -176,7 +184,7 @@ pub fn register_with_poll(
     settings: Settings,
     runtime: Arc<dyn IngressRuntime>,
 ) -> Result<(), RegisterError> {
-    register_inner(composer, settings, runtime, true, false, false)
+    register_inner(composer, settings, runtime, true, false, false, false)
 }
 
 /// Registers the Phase 3A ingress family — including `ingress.share.v1`,
@@ -186,17 +194,27 @@ pub fn register_with_shares(
     settings: Settings,
     runtime: Arc<dyn IngressRuntime>,
 ) -> Result<(), RegisterError> {
-    register_inner(composer, settings, runtime, true, true, false)
+    register_inner(composer, settings, runtime, true, true, false, false)
 }
 
-/// Registers the full Phase 3B ingress family — adding the `ingress.fork-share.v1` composite
-/// (`machine.fork.v1` -> `access.revoke.v1` -> `ingress.observe.v1` -> `ingress.share.v1`).
+/// Registers the Phase 3B ingress family — adding the `ingress.fork-share.v1` composite.
 pub fn register_with_fork_share(
     composer: &mut Composer,
     settings: Settings,
     runtime: Arc<dyn IngressRuntime>,
 ) -> Result<(), RegisterError> {
-    register_inner(composer, settings, runtime, true, true, true)
+    register_inner(composer, settings, runtime, true, true, true, false)
+}
+
+/// Registers the full Phase 3B + 4A ingress family — adding `ingress.fork-share.undo.v1`
+/// compensation, `ingress.grant.v1`, `ingress.grant.revoke.v1`, recurring `ingress.grants.sweep.v1`,
+/// and the `grants` View.
+pub fn register_with_grants(
+    composer: &mut Composer,
+    settings: Settings,
+    runtime: Arc<dyn IngressRuntime>,
+) -> Result<(), RegisterError> {
+    register_inner(composer, settings, runtime, true, true, true, true)
 }
 
 fn register_inner(
@@ -206,6 +224,7 @@ fn register_inner(
     with_poll: bool,
     with_shares: bool,
     with_fork_share: bool,
+    with_grants: bool,
 ) -> Result<(), RegisterError> {
     composer.adapter(ADAPTER);
     composer.capability(complete(
@@ -309,7 +328,13 @@ fn register_inner(
         )?);
         let share_triggers = vec![name(SHARE)?, name(REVOKE)?];
         composer.capability(complete(
-            declare(share_verbs::SharesSweep { runtime }, ADAPTER).options(|o| {
+            declare(
+                share_verbs::SharesSweep {
+                    runtime: runtime.clone(),
+                },
+                ADAPTER,
+            )
+            .options(|o| {
                 o.recurring(Recurrence {
                     interval: OBSERVE_INTERVAL,
                     jitter: SignedDuration::from_secs(5),
@@ -349,6 +374,24 @@ fn register_inner(
             partition: Default::default(),
         });
         if with_fork_share {
+            let undo_comp = if with_grants {
+                composer.capability(complete(
+                    declare(fork_share::ForkShareUndo, ADAPTER).options(|o| {
+                        o.timeout = SignedDuration::from_mins(2);
+                        o.composite = Some(Composite {
+                            plan: Arc::new(fork_share::undo_plan),
+                            policy: WaitPolicy::AllSettled,
+                            cleanup: None,
+                        });
+                    }),
+                )?);
+                Some(Compensation {
+                    capability: name(FORK_SHARE_UNDO)?,
+                    reverse: Arc::new(fork_share::reverse_fork_share),
+                })
+            } else {
+                None
+            };
             composer.capability(complete(declare(fork_share::ForkShare, ADAPTER).options(
                 |o| {
                     o.timeout = SignedDuration::from_mins(5);
@@ -359,9 +402,13 @@ fn register_inner(
                         policy: WaitPolicy::FailFast,
                         cleanup: None,
                     });
+                    o.compensation = undo_comp;
                 },
             ))?);
         }
+    }
+    if with_grants {
+        register_grants(composer, settings, runtime)?;
     }
     if settings.follow {
         composer.at_start(StartRead {
@@ -383,6 +430,111 @@ fn register_inner(
                 arguments: json!({}),
             });
         }
+    }
+    Ok(())
+}
+
+fn grant_resource(
+    arguments: &Value,
+    _machines: &dyn sw_kernel_types::MachineNames,
+) -> Option<String> {
+    if let Some(grant_id) = arguments.get("grant_id").and_then(Value::as_str) {
+        return Some(format!("ingress:grant:{grant_id}"));
+    }
+    let machine = arguments.get("machine").and_then(Value::as_str)?;
+    let agent = arguments
+        .get("agent_principal")
+        .and_then(Value::as_str)
+        .unwrap_or("agent");
+    Some(format!("ingress:grant:{machine}:{agent}"))
+}
+
+fn grant_write(o: &mut Options) {
+    o.timeout = WRITE_TIMEOUT;
+    o.resource = Some(ResourceAt::Derived(DeriveLease(Arc::new(grant_resource))));
+    o.leases = vec![
+        LeaseDecl::on(
+            ResourceKind::Workflow,
+            Mode::ExclusiveWrite,
+            LeaseOn::Derived(DeriveLease(Arc::new(grant_resource))),
+            WRITE_TIMEOUT,
+        )
+        .naming("ingress:grant:<target>")
+        .waiting(),
+    ];
+    o.publishes = vec![GRANTS_VIEW.into(), "operation".into()];
+}
+
+fn register_grants(
+    composer: &mut Composer,
+    settings: Settings,
+    runtime: Arc<dyn IngressRuntime>,
+) -> Result<(), RegisterError> {
+    composer.capability(complete(
+        declare(
+            grant_verbs::Grant {
+                runtime: runtime.clone(),
+            },
+            ADAPTER,
+        )
+        .options(grant_write),
+    )?);
+    composer.capability(complete(
+        declare(
+            grant_verbs::GrantRevoke {
+                runtime: runtime.clone(),
+            },
+            ADAPTER,
+        )
+        .options(grant_write),
+    )?);
+    let grant_triggers = vec![name(GRANT)?, name(GRANT_REVOKE)?];
+    composer.capability(complete(
+        declare(grant_verbs::GrantsSweep { runtime }, ADAPTER).options(|o| {
+            o.recurring(Recurrence {
+                interval: OBSERVE_INTERVAL,
+                jitter: SignedDuration::from_secs(5),
+                while_failing: None,
+                source: Arc::new(|_| Ok("ingress-grants".to_owned())),
+                budget: SourceBudget {
+                    capacity: 4,
+                    refill: Rate {
+                        tokens_per_hour: 2.0 * 3600.0 / OBSERVE_INTERVAL.as_secs_f64(),
+                    },
+                },
+            });
+            o.timeout = SignedDuration::from_secs(45);
+            o.triggered_by = grant_triggers;
+            o.publishes = vec![GRANTS_VIEW.into(), "operation".into()];
+        }),
+    )?);
+    composer.fold(ViewDecl {
+        fold: FoldSpec {
+            view: GRANTS_VIEW.into(),
+            key: "/key".into(),
+            replace: true,
+            stale_seconds: Some(90),
+            unavailable_seconds: Some(300),
+        },
+        capability: name(GRANTS_SWEEP)?,
+        rows: "/rows".into(),
+        updates: vec![
+            ViewUpdate::whole(name(GRANT)?, "/rows"),
+            ViewUpdate::whole(name(GRANT_REVOKE)?, "/rows"),
+        ],
+        resources: None,
+        completeness: None,
+        source: None,
+        dynamic: None,
+        index: None,
+        partition: Default::default(),
+    });
+    if settings.follow {
+        composer.follow(StartRead {
+            name: "ingress-grants-sweep".into(),
+            capability: name(GRANTS_SWEEP)?,
+            arguments: json!({}),
+        });
     }
     Ok(())
 }
@@ -615,17 +767,22 @@ mod tests {
     fn registers_capabilities_and_endpoints_view_cleanly() {
         let mut composer = Composer::default();
         let runtime = Arc::new(FakeRuntime::new());
-        register_with_fork_share(&mut composer, Settings { follow: true }, runtime).unwrap();
+        register_with_grants(&mut composer, Settings { follow: true }, runtime).unwrap();
         assert_eq!(OBSERVE, "ingress.observe.v1");
         assert_eq!(POLL, "ingress.poll.v1");
         assert_eq!(PIN, "ingress.pin.v1");
         assert_eq!(UNPIN, "ingress.unpin.v1");
         assert_eq!(SHARE, "ingress.share.v1");
         assert_eq!(FORK_SHARE, "ingress.fork-share.v1");
+        assert_eq!(FORK_SHARE_UNDO, "ingress.fork-share.undo.v1");
         assert_eq!(REVOKE, "ingress.revoke.v1");
         assert_eq!(SHARES_SWEEP, "ingress.shares.sweep.v1");
+        assert_eq!(GRANT, "ingress.grant.v1");
+        assert_eq!(GRANT_REVOKE, "ingress.grant.revoke.v1");
+        assert_eq!(GRANTS_SWEEP, "ingress.grants.sweep.v1");
         assert_eq!(VIEW, "endpoints");
         assert_eq!(SHARES_VIEW, "shares");
+        assert_eq!(GRANTS_VIEW, "grants");
         let registered = composer.into_registered();
         let find = |cap: &str| {
             registered
@@ -638,9 +795,15 @@ mod tests {
         assert!(find(SHARE).schedule.is_none());
         assert!(find(FORK_SHARE).schedule.is_none());
         assert!(find(FORK_SHARE).composite.is_some());
+        assert!(find(FORK_SHARE).compensation.is_some());
+        assert!(find(FORK_SHARE_UNDO).composite.is_some());
         assert!(find(REVOKE).schedule.is_none());
+        assert!(find(GRANT).schedule.is_none());
+        assert!(find(GRANT_REVOKE).schedule.is_none());
         assert!(find(POLL).schedule.is_some());
         assert!(find(SHARES_SWEEP).schedule.is_some());
         assert!(find(SHARES_SWEEP).describe.cli.is_none());
+        assert!(find(GRANTS_SWEEP).schedule.is_some());
+        assert!(find(GRANTS_SWEEP).describe.cli.is_none());
     }
 }

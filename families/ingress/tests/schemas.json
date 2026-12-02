@@ -1,11 +1,43 @@
 [
   {
     "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"compensates\":{\"minLength\":1,\"type\":\"string\"},\"copy\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"instance\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"share_id\":{\"default\":null,\"type\":[\"string\",\"null\"]}},\"required\":[\"compensates\"],\"type\":\"object\"}",
+    "input_digest": "sha256:89f510873884270640a72823c6978c64b5e5108132e05a0c5ac00cf4bd06fbf0",
+    "name": "ingress.fork-share.undo.v1",
+    "output": "{\"properties\":{\"compensates\":{\"type\":\"string\"},\"deleted_copy\":{\"type\":\"boolean\"},\"revoked_share\":{\"type\":\"boolean\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:bef9448b370b970114d896d1e7527fd9c9e4389859e0c384303a8ae9b926ac4a"
+  },
+  {
+    "class": "idempotent_write",
     "input": "{\"additionalProperties\":false,\"properties\":{\"block_dev_paths\":{\"default\":true,\"type\":\"boolean\"},\"copy\":{\"minLength\":1,\"type\":\"string\"},\"instance\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"keep_checkpoint\":{\"default\":false,\"type\":\"boolean\"},\"machine\":{\"minLength\":1,\"type\":\"string\"},\"port\":{\"default\":null,\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":[\"integer\",\"null\"]},\"provider\":{\"default\":\"tailscale-serve\",\"type\":\"string\"},\"revoke_destinations\":{\"default\":[],\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"scope\":{\"default\":\"tailnet\",\"oneOf\":[{\"const\":\"tailnet\",\"type\":\"string\"},{\"const\":\"public\",\"type\":\"string\"}]},\"service\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"ttl_seconds\":{\"default\":3600,\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"}},\"required\":[\"machine\",\"copy\"],\"type\":\"object\"}",
     "input_digest": "sha256:f3b361cb859a671b5e2c3fe09260b4ae3c544da836b94201cd24de1884b45ed8",
     "name": "ingress.fork-share.v1",
     "output": "{\"properties\":{\"copy\":{\"type\":\"string\"},\"revoked_destinations\":{\"type\":\"array\"},\"rows\":{\"type\":\"array\"},\"share\":{\"type\":\"object\"},\"source_machine\":{\"type\":\"string\"}},\"type\":\"object\"}",
     "output_digest": "sha256:915b83774df79ccd1a32aee581181be436c0aad29d3edf0f9e3f1d9b2f541e3a"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"grant_id\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"grant_id\"],\"type\":\"object\"}",
+    "input_digest": "sha256:9ed2e07296323e97a30dd31918622c2653e1bbdcae8b9ac764ec74a6320b9882",
+    "name": "ingress.grant.revoke.v1",
+    "output": "{\"properties\":{\"grant_id\":{\"type\":\"string\"},\"revoked\":{\"type\":\"boolean\"},\"rows\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:accffc97ce758024506e4f0c61f872aa962d61d5fbec6553ab2ac1c643f176c9"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"agent_principal\":{\"minLength\":1,\"type\":\"string\"},\"machine\":{\"minLength\":1,\"type\":\"string\"},\"methods\":{\"default\":[\"GET\",\"HEAD\"],\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"path_prefixes\":{\"default\":[\"/\"],\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"persona\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"port\":{\"default\":null,\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":[\"integer\",\"null\"]},\"service\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"ttl_seconds\":{\"default\":900,\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"}},\"required\":[\"machine\",\"agent_principal\"],\"type\":\"object\"}",
+    "input_digest": "sha256:a868176f446a751d09d6f1a867811a0b5b392948497fde8d089fcd8eb2ec0af0",
+    "name": "ingress.grant.v1",
+    "output": "{\"properties\":{\"grant\":{\"type\":\"object\"},\"redeem_path\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\"},\"token\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:1e203cab6140bdc888bdb92701d2148c8980e6e47bb12dd3427dd846af970aee"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "ingress.grants.sweep.v1",
+    "output": "{\"properties\":{\"revoked_ids\":{\"type\":\"array\"},\"rows\":{\"type\":\"array\"},\"source\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:7cb953f87a014c2bf0d95b4283432e7279ddf28584fd07af161e5c210b0b69cc"
   },
   {
     "class": "repeatable_read",

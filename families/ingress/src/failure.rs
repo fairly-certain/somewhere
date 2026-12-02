@@ -27,14 +27,19 @@ pub mod reason {
             SW_INGRESS_SHARE_NOT_FOUND: permanent => "Read the shares View to see active share IDs.",
             /// The requested ingress provider (e.g. tailscale-serve) is not available or ready on this host.
             SW_INGRESS_PROVIDER_UNAVAILABLE: transient => "Check sw readiness daemon and ensure the ingress provider (such as Tailscale Serve or an enrolled ingress_role bundle) is ready, then run ingress.share.v1 again.",
+            /// No active scoped browser grant matches the given grant ID.
+            SW_INGRESS_GRANT_NOT_FOUND: permanent => "Read the grants View to see active grant IDs.",
+            /// Dev SSO persona switching requires Phase 4B workload identity, which is not enabled yet.
+            SW_INGRESS_PERSONA_UNAVAILABLE: permanent => "Run ingress.grant.v1 without persona until workload-identity persona switching is enabled.",
             /// The local ingress runtime failed unexpectedly while applying or observing routes.
             SW_INGRESS_FAILED: transient => "Read the readiness View and retry the ingress Operation.",
         }
     }
 
     pub use table::{
-        CLASSES, HINTS, SW_INGRESS_FAILED, SW_INGRESS_MACHINE_NOT_FOUND,
-        SW_INGRESS_MACHINE_NOT_RUNNING, SW_INGRESS_PIN_STALE, SW_INGRESS_PORT_INVALID,
+        CLASSES, HINTS, SW_INGRESS_FAILED, SW_INGRESS_GRANT_NOT_FOUND,
+        SW_INGRESS_MACHINE_NOT_FOUND, SW_INGRESS_MACHINE_NOT_RUNNING,
+        SW_INGRESS_PERSONA_UNAVAILABLE, SW_INGRESS_PIN_STALE, SW_INGRESS_PORT_INVALID,
         SW_INGRESS_PORT_PINNED, SW_INGRESS_PROVIDER_UNAVAILABLE, SW_INGRESS_ROUTE_UNDECLARED,
         SW_INGRESS_SHARE_NOT_FOUND, SW_INGRESS_TTL_INVALID, SW_INGRESS_UNAVAILABLE,
     };
@@ -59,6 +64,10 @@ pub enum IngressError {
     TtlInvalid(u64),
     #[error("no active share with id {0}")]
     ShareNotFound(String),
+    #[error("no active browser grant with id {0}")]
+    GrantNotFound(String),
+    #[error("ingress persona {0:?} is not available yet (requires Phase 4B workload identity)")]
+    PersonaUnavailable(String),
     #[error("ingress provider unavailable: {0}")]
     ProviderUnavailable(String),
     #[error("the local ingress proxy is not serving: {0}")]
@@ -82,6 +91,8 @@ impl From<IngressError> for EffectError {
             IngressError::RouteUndeclared { .. } => (reason::SW_INGRESS_ROUTE_UNDECLARED, false),
             IngressError::TtlInvalid(_) => (reason::SW_INGRESS_TTL_INVALID, false),
             IngressError::ShareNotFound(_) => (reason::SW_INGRESS_SHARE_NOT_FOUND, false),
+            IngressError::GrantNotFound(_) => (reason::SW_INGRESS_GRANT_NOT_FOUND, false),
+            IngressError::PersonaUnavailable(_) => (reason::SW_INGRESS_PERSONA_UNAVAILABLE, false),
             IngressError::ProviderUnavailable(_) => (reason::SW_INGRESS_PROVIDER_UNAVAILABLE, true),
             IngressError::Unavailable(_) => (reason::SW_INGRESS_UNAVAILABLE, true),
             IngressError::Failed(_) => (reason::SW_INGRESS_FAILED, true),

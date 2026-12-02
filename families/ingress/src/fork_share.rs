@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sw_kernel_types::describe::CliHint;
 use sw_kernel_types::{
-    CapabilityName, ChildOutcome, ChildSpec, Dispatched, EffectCall, IntentKey, Planned,
-    TerminalKind,
+    CapabilityName, ChildOutcome, ChildSpec, Dispatched, EffectCall, IntentKey, Planned, Reverse,
+    TerminalKind, Undone,
 };
 use sw_verb::schema::{array, object, open, string};
 use sw_verb::schemars::JsonSchema;
@@ -101,6 +101,24 @@ impl ForkShareArguments {
         }
         if !(MIN_SHARE_TTL_SECONDS..=MAX_SHARE_TTL_SECONDS).contains(&self.ttl_seconds) {
             return Err(IngressError::TtlInvalid(self.ttl_seconds));
+        }
+        let provider = {
+            let p = self.provider.trim();
+            if p.is_empty() {
+                DEFAULT_SHARE_PROVIDER
+            } else {
+                p
+            }
+        };
+        if provider == "tailscale-serve" && self.scope == ShareScope::Public {
+            return Err(IngressError::ProviderUnavailable(
+                "tailscale-serve supports only scope \"tailnet\"; refusing before forking".into(),
+            ));
+        }
+        if provider == "cloudflare-tunnel" && self.scope == ShareScope::Tailnet {
+            return Err(IngressError::ProviderUnavailable(
+                "cloudflare-tunnel supports only scope \"public\"; refusing before forking".into(),
+            ));
         }
         Ok(())
     }
@@ -384,6 +402,181 @@ impl Verb for ForkShare {
     }
 }
 
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(crate = "sw_verb::schemars")]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ForkShareUndoArguments {
+    /// Forked copy name to force-delete if it was created.
+    #[serde(default)]
+    pub(crate) copy: Option<String>,
+    /// Optional provider instance override for `machine.delete.v1`.
+    #[serde(default)]
+    pub(crate) instance: Option<String>,
+    /// Share ID to revoke if `ingress.share.v1` succeeded.
+    #[serde(default)]
+    pub(crate) share_id: Option<String>,
+    /// Operation ID being compensated.
+    #[schemars(length(min = 1))]
+    pub(crate) compensates: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(crate = "sw_verb::schemars", transform = open)]
+pub(crate) struct ForkShareUndone {
+    #[schemars(schema_with = "string")]
+    pub(crate) compensates: String,
+    pub(crate) revoked_share: bool,
+    pub(crate) deleted_copy: bool,
+}
+
+/// Compensation planner for `ingress.fork-share.v1`: revokes the share (if created) and deletes
+/// the forked copy (if created) so failed or undone fork-shares never leave orphaned VMs.
+pub(crate) fn reverse_fork_share(undone: &Undone<'_>) -> Result<Reverse, String> {
+    let args: ForkShareArguments =
+        serde_json::from_value(undone.arguments.clone()).map_err(|e| e.to_string())?;
+    let forked = undone
+        .children
+        .iter()
+        .any(|c| c.key.as_str() == "fork" && c.state == TerminalKind::Succeeded);
+    let share_id = undone
+        .children
+        .iter()
+        .find(|c| c.key.as_str() == "share" && c.state == TerminalKind::Succeeded)
+        .and_then(|c| c.output.get("share"))
+        .and_then(|s| s.get("share_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if !forked && share_id.is_none() {
+        return Ok(Reverse::NoEffect(format!(
+            "fork-share of {} created neither a copy nor a share",
+            args.machine
+        )));
+    }
+    let mut out = Map::new();
+    out.insert("compensates".into(), json!(undone.operation.to_string()));
+    if forked {
+        out.insert("copy".into(), json!(args.copy.trim()));
+        if let Some(inst) = args
+            .instance
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.insert("instance".into(), json!(inst));
+        }
+    }
+    if let Some(id) = share_id {
+        out.insert("share_id".into(), json!(id));
+    }
+    Ok(Reverse::With(Value::Object(out)))
+}
+
+pub(crate) fn undo_plan(arguments: &Value, dispatched: &[Dispatched]) -> Planned {
+    let Ok(args) = serde_json::from_value::<ForkShareUndoArguments>(arguments.clone()) else {
+        return Planned::default();
+    };
+    let mut children = Vec::new();
+    if let Some(share_id) = args
+        .share_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        children.push(child(
+            "revoke-share",
+            crate::REVOKE,
+            json!({"share_id": share_id}),
+        ));
+        if dispatched
+            .iter()
+            .find(|d| d.key.as_str() == "revoke-share")
+            .and_then(|d| d.settled)
+            .is_none()
+        {
+            return children.into_iter().flatten().collect::<Vec<_>>().into();
+        }
+    }
+    if let Some(copy) = args
+        .copy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut del = Map::new();
+        del.insert("machine".into(), json!(copy));
+        del.insert("force".into(), json!(true));
+        if let Some(inst) = args
+            .instance
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            del.insert("instance".into(), json!(inst));
+        }
+        children.push(child(
+            "delete-copy",
+            sw_names::MACHINE_DELETE_V1,
+            Value::Object(del),
+        ));
+    }
+    children.into_iter().flatten().collect::<Vec<_>>().into()
+}
+
+/// `ingress.fork-share.undo.v1`.
+pub(crate) struct ForkShareUndo;
+
+impl Verb for ForkShareUndo {
+    const NAME: &'static str = "ingress.fork-share.undo.v1";
+    type Input = ForkShareUndoArguments;
+    type Output = ForkShareUndone;
+    type Class = IdempotentWrite;
+    type Failure = IngressError;
+    type Mode = Plain;
+
+    fn describe() -> Described {
+        Described::new(
+            "Compensate an ingress.fork-share.v1 Operation by revoking its share and force-deleting its forked copy.",
+            "Invoked by kernel undo to clean up a forked share copy and external route cleanly.",
+        )
+        .example(json!({"copy": "int-9709-share", "share_id": "shr_1", "compensates": "op_1"}))
+        .arguments(&[
+            ("copy", "Forked copy name to force-delete if created."),
+            ("instance", "Optional provider instance override for machine.delete.v1."),
+            ("share_id", "Share ID to revoke if created."),
+            ("compensates", "Operation ID of the ingress.fork-share.v1 being undone."),
+        ])
+    }
+
+    async fn run(
+        &self,
+        args: Self::Input,
+        call: EffectCall<'_>,
+    ) -> Result<Ran<Self::Output>, Self::Failure> {
+        let revoked_share = find_outcome(call.children, "revoke-share")
+            .is_some_and(|c| c.state == TerminalKind::Succeeded);
+        let deleted_copy = find_outcome(call.children, "delete-copy")
+            .is_some_and(|c| c.state == TerminalKind::Succeeded);
+        let summary = format!(
+            "undid fork-share {}: revoked_share={revoked_share}, deleted_copy={deleted_copy}",
+            args.compensates
+        );
+        let native = json!({
+            "compensates": args.compensates,
+            "revoked_share": revoked_share,
+            "deleted_copy": deleted_copy,
+        });
+        Ok(Ran::new(
+            ForkShareUndone {
+                compensates: args.compensates,
+                revoked_share,
+                deleted_copy,
+            },
+            native,
+            summary,
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,5 +665,32 @@ mod tests {
 
         let bad_port = json!({"machine": "int-1", "copy": "int-1-qa", "port": 80});
         assert!(plan(&bad_port, &[]).children.is_empty());
+
+        // Provider/scope mismatch fails fast before spawning machine.fork.v1.
+        let ts_public = json!({"machine": "int-1", "copy": "int-1-qa", "provider": "tailscale-serve", "scope": "public"});
+        assert!(plan(&ts_public, &[]).children.is_empty());
+
+        let cf_tailnet = json!({"machine": "int-1", "copy": "int-1-qa", "provider": "cloudflare-tunnel", "scope": "tailnet"});
+        assert!(plan(&cf_tailnet, &[]).children.is_empty());
+    }
+
+    #[test]
+    fn undo_plan_revokes_share_then_force_deletes_copy() {
+        let args = json!({
+            "copy": "int-9709-qa",
+            "share_id": "shr_1",
+            "compensates": "op_1"
+        });
+        let p1 = undo_plan(&args, &[]);
+        assert_eq!(p1.children.len(), 1);
+        assert_eq!(p1.children[0].capability.as_str(), crate::REVOKE);
+
+        let p2 = undo_plan(&args, &[dispatched_ok("revoke-share")]);
+        assert_eq!(p2.children.len(), 2);
+        assert_eq!(
+            p2.children[1].capability.as_str(),
+            sw_names::MACHINE_DELETE_V1
+        );
+        assert_eq!(p2.children[1].arguments["force"], json!(true));
     }
 }
