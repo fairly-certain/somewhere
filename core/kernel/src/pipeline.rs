@@ -50,7 +50,7 @@ use crate::intent::{Intent, Scope};
 use crate::kernel::{Abort, Core};
 use crate::lease::{Held, LeaseRequest, Mode, Presented, ResourceRef};
 use crate::operation::Operation;
-use crate::policy::{self, Ask, Decision, Effect, IntentRef, ModuleFacts, Question};
+use crate::policy::{self, Ask, Decision, Effect, IntentRef, Question};
 use crate::principal::IntentKey;
 use crate::reason;
 use crate::registry::CapabilityDecl;
@@ -374,11 +374,12 @@ impl Admitted {
             }),
             context: self.intent.context.clone(),
         };
-        let modules: Vec<ModuleFacts> = core
-            .facts
-            .iter()
-            .filter_map(|source| source.facts(&question))
-            .collect();
+        let modules = crate::preview::collect_policy_facts(
+            core,
+            &self.decl,
+            &self.intent.arguments,
+            &question,
+        );
         let decision = policy::evaluate(&question, &modules, &core.policy, id, now);
         match decision.outcome {
             Effect::Allow => Decide::Allow(Box::new(Decided {

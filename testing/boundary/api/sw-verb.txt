@@ -92,6 +92,7 @@ sw_verb::Options.instance: Option<String>
 sw_verb::Options.interruptible: bool
 sw_verb::Options.leases: Vec<LeaseDecl>
 sw_verb::Options.pins: Option<Pin>
+sw_verb::Options.policy_facts: Option<ArgumentsFacts>
 sw_verb::Options.publishes: Vec<String>
 sw_verb::Options.reads_snapshots: bool
 sw_verb::Options.recovery_budget: SignedDuration

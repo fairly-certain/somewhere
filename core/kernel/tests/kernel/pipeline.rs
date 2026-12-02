@@ -1903,3 +1903,206 @@ fn decisions_hot_path_is_in_memory_rollback_safe_reopen_safe_and_falls_back_afte
         "evicted op1 must still return exact decisions via indexed SQLite fallback"
     );
 }
+
+#[test]
+fn capability_policy_facts_flow_into_decide_and_preview() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use sw_kernel::{
+        ArgumentsFacts, CapabilityDecl, Effect, EffectCall, EffectError, EffectFuture, Execute,
+        Kernel, KernelConfig, Receipt, RegistryBuilder, RngIds, SchemaDoc,
+    };
+
+    #[derive(Debug)]
+    struct Noop;
+    impl Execute for Noop {
+        fn execute<'a>(
+            &'a self,
+            call: EffectCall<'a>,
+        ) -> EffectFuture<'a, Result<Receipt, EffectError>> {
+            Box::pin(async move {
+                Ok(Receipt {
+                    provider: call.provider.to_owned(),
+                    native: json!({"ok": true}),
+                    output: Default::default(),
+                    summary: "ok".into(),
+                    resource_generation: None,
+                })
+            })
+        }
+    }
+
+    let mut decl = CapabilityDecl::new(
+        name("ingress.share.v1"),
+        SchemaDoc::parse(
+            r#"{"type":"object","properties":{"scope":{"type":"string"},"block_dev_paths":{"type":"boolean"}},"additionalProperties":false}"#,
+        )
+        .expect("input"),
+        SchemaDoc::parse(r#"{"type":"object"}"#).expect("output"),
+        Effect::IdempotentWrite(Arc::new(Noop)),
+        "ingress",
+    );
+    decl.policy_facts = Some(ArgumentsFacts(Arc::new(|args| {
+        let scope = args
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("tailnet");
+        let block = args
+            .get("block_dev_paths")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        BTreeMap::from([
+            ("ingress_scope".into(), Value::String(scope.into())),
+            ("ingress_block_dev_paths".into(), json!(block)),
+        ])
+    })));
+
+    let mut builder = RegistryBuilder::new(1);
+    builder.register(decl).expect("register");
+    let registry = builder.build().expect("registry");
+
+    let shipped = sw_kernel::policy::Policy {
+        layers: vec![sw_kernel::policy::Layer::shipped("test").expect("shipped")],
+        ceilings: BTreeMap::new(),
+        saved: sw_kernel::policy::Saved::new(
+            "approvals",
+            vec![sw_kernel::policy::SavedPattern {
+                principal: "*@*".into(),
+                action: "ingress.share.v1".into(),
+                resources: vec!["*".into()],
+                scope: sw_kernel::policy::LayerName::User,
+                context: sw_kernel::ContextId::default(),
+            }],
+        )
+        .expect("saved"),
+        evaluator: sw_digest::digest(r#"{"evaluator":"test"}"#).expect("digest"),
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ts = |secs: i64| -> jiff::Timestamp {
+        "2026-12-02T15:00:00Z"
+            .parse::<jiff::Timestamp>()
+            .expect("base")
+            .checked_add(jiff::SignedDuration::from_secs(secs))
+            .expect("ts")
+    };
+    let now = ts(1);
+    let (mut kernel, _) = Kernel::open(
+        &dir.path().join("swd.db"),
+        registry,
+        shipped,
+        KernelConfig::default(),
+        Box::new(RngIds::seeded(11)),
+        now,
+    )
+    .expect("open kernel");
+
+    let person_principal: sw_kernel::Principal = "example@mac".parse().expect("person");
+    let agent_principal: sw_kernel::Principal = "agent:claude/s1".parse().expect("agent");
+
+    // Preview honors policy_facts: tailnet+filtered is allowed via saved approval, public asks
+    // (person) or denies (agent).
+    let (tailnet_person, _) = kernel
+        .preview(
+            &person_principal,
+            None,
+            &name("ingress.share.v1"),
+            &json!({"scope": "tailnet", "block_dev_paths": true}),
+            now,
+        )
+        .expect("preview tailnet");
+    assert_eq!(tailnet_person, sw_kernel::policy::Effect::Allow);
+
+    let (public_person, _) = kernel
+        .preview(
+            &person_principal,
+            None,
+            &name("ingress.share.v1"),
+            &json!({"scope": "public", "block_dev_paths": true}),
+            now,
+        )
+        .expect("preview public person");
+    assert_eq!(public_person, sw_kernel::policy::Effect::Ask);
+
+    let (public_agent, _) = kernel
+        .preview(
+            &agent_principal,
+            None,
+            &name("ingress.share.v1"),
+            &json!({"scope": "public", "block_dev_paths": true}),
+            now,
+        )
+        .expect("preview public agent");
+    assert_eq!(public_agent, sw_kernel::policy::Effect::Deny);
+
+    // Full Decide pipeline honors policy_facts identically.
+    let op_tailnet = operation_of(
+        &kernel
+            .submit(
+                person(
+                    "ingress.share.v1",
+                    "share-tailnet",
+                    json!({"scope": "tailnet"}),
+                ),
+                now,
+            )
+            .expect("submit tailnet"),
+    );
+    let step = checked_step(&mut kernel, now);
+    assert_eq!(step.effects.len(), 1, "tailnet share runs immediately");
+    assert_eq!(
+        kernel.operation(op_tailnet).expect("op").state,
+        sw_kernel::OperationState::Live(sw_kernel::Live::Running)
+    );
+
+    let op_public = operation_of(
+        &kernel
+            .submit(
+                person(
+                    "ingress.share.v1",
+                    "share-public",
+                    json!({"scope": "public"}),
+                ),
+                ts(2),
+            )
+            .expect("submit public"),
+    );
+    let step2 = checked_step(&mut kernel, ts(2));
+    assert!(
+        step2.effects.is_empty(),
+        "public share must wait for once-only ask"
+    );
+    assert_eq!(
+        kernel.operation(op_public).expect("op").state,
+        sw_kernel::OperationState::Live(sw_kernel::Live::Waiting)
+    );
+    let decisions_view = kernel
+        .view(
+            sw_kernel::ViewRequest {
+                view: "decisions".into(),
+                operation: None,
+                arguments: Default::default(),
+                budget: sw_kernel::Budget::default(),
+                offset: 0,
+                principal: None,
+                delegation: None,
+                context: Default::default(),
+            },
+            ts(2),
+        )
+        .expect("decisions view");
+    assert_eq!(decisions_view.rows.len(), 1);
+    assert_eq!(decisions_view.rows[0]["action"], "ingress.share.v1");
+    assert_eq!(
+        decisions_view.rows[0]["replies"],
+        json!(["once", "reject"]),
+        "public share ask must offer once/reject without always: {:?}",
+        decisions_view.rows[0]
+    );
+    assert!(
+        decisions_view.rows[0].get("save_pattern").is_none()
+            || decisions_view.rows[0]["save_pattern"].is_null(),
+        "public share ask must not offer a save_pattern: {:?}",
+        decisions_view.rows[0]
+    );
+}

@@ -44,6 +44,10 @@ sw_kernel_types::ArgumentsCheck.0: Arc<ArgumentsCheckFn>
 sw_kernel_types::ArgumentsCheck: impl fmt::Debug for ArgumentsCheck
 sw_kernel_types::ArgumentsCheck: struct ArgumentsCheck()  #[derive(Clone)]
 sw_kernel_types::ArgumentsCheckFn: type ArgumentsCheckFn = dyn Fn(&Value) -> Result<(), crate::schedule::SourceRefused> + Send + Sync
+sw_kernel_types::ArgumentsFacts.0: Arc<ArgumentsFactsFn>
+sw_kernel_types::ArgumentsFacts: impl fmt::Debug for ArgumentsFacts
+sw_kernel_types::ArgumentsFacts: struct ArgumentsFacts()  #[derive(Clone)]
+sw_kernel_types::ArgumentsFactsFn: type ArgumentsFactsFn = dyn Fn(&Value) -> std::collections::BTreeMap<String, Value> + Send + Sync
 sw_kernel_types::ArgumentsRedact.0: Arc<ArgumentsRedactFn>
 sw_kernel_types::ArgumentsRedact: impl fmt::Debug for ArgumentsRedact
 sw_kernel_types::ArgumentsRedact: struct ArgumentsRedact()  #[derive(Clone)]
@@ -117,6 +121,7 @@ sw_kernel_types::CapabilityDecl.name: CapabilityName
 sw_kernel_types::CapabilityDecl.origin: Option<crate::describe::Origin>
 sw_kernel_types::CapabilityDecl.output: SchemaDoc
 sw_kernel_types::CapabilityDecl.pins: Option<Pin>
+sw_kernel_types::CapabilityDecl.policy_facts: Option<ArgumentsFacts>
 sw_kernel_types::CapabilityDecl.provider: String
 sw_kernel_types::CapabilityDecl.publishes: Vec<String>
 sw_kernel_types::CapabilityDecl.reads_snapshots: bool

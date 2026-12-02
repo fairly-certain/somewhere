@@ -79,6 +79,22 @@ impl fmt::Debug for ArgumentsRedact {
     }
 }
 
+/// Derives policy evaluation facts from a capability's validated arguments (e.g. share
+/// audience scope or dev-path filter setting) so policy rules can differentiate safe vs.
+/// high-risk argument profiles without duplicating argument parsing inside `sw-kernel`.
+pub type ArgumentsFactsFn =
+    dyn Fn(&Value) -> std::collections::BTreeMap<String, Value> + Send + Sync;
+
+/// [`CapabilityDecl::policy_facts`]'s function.
+#[derive(Clone)]
+pub struct ArgumentsFacts(pub Arc<ArgumentsFactsFn>);
+
+impl fmt::Debug for ArgumentsFacts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ArgumentsFacts")
+    }
+}
+
 /// Where the resource a Decision is asked about is in a capability's arguments: the text
 /// member at an RFC 6901 pointer, or a name derived from them, as a grant names
 /// `access:<principal>/<destination>` from its machine and its destination (track D's D2).
@@ -567,6 +583,8 @@ pub struct CapabilityDecl {
     pub admits: Option<ArgumentsCheck>,
     /// Redacts sensitive members from its arguments before admission hashes, checks, or persists them.
     pub redact: Option<ArgumentsRedact>,
+    /// Derives policy facts from validated arguments before Decide and preview evaluation.
+    pub policy_facts: Option<ArgumentsFacts>,
     /// Restricts admission to child Intents whose live parent has the named capability.
     pub child_of: Option<ChildOnly>,
 }
@@ -648,6 +666,7 @@ impl CapabilityDecl {
             recovery: crate::revision::RecoveryDecl::default(),
             admits: None,
             redact: None,
+            policy_facts: None,
             child_of: None,
         }
     }

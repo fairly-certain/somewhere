@@ -27,6 +27,7 @@
 )]
 
 mod rules;
+mod saved;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -592,30 +593,9 @@ fn uncovered(pattern: &SavedPattern, question: &Question) -> Option<&'static str
     None
 }
 
-/// What a saved pattern does to one resource's ask.
-enum Verdict {
-    Uncovered(&'static str),
-    Final,
-    Below(LayerName),
-    Satisfies,
-}
-
-fn judge(pattern: &SavedPattern, state: &PerResource<'_>) -> Verdict {
-    if let Some(key) = uncovered(pattern, &state.question) {
-        return Verdict::Uncovered(key);
-    }
-    match ask_origin(&state.asks) {
-        Some((_, true)) => Verdict::Final,
-        Some((from, false)) if from.layer.rank() > pattern.scope.rank() => {
-            Verdict::Below(from.layer)
-        }
-        _ => Verdict::Satisfies,
-    }
-}
-
 /// Applies the saved approvals after the join: a covering pattern turns a resource's ask
-/// into allow when the ask came from a layer at or below the pattern's scope and no
-/// asking statement is final.
+/// into allow when the ask came from a layer at or below the pattern's scope, no asking
+/// statement is final, and every asking statement offers `always`.
 fn apply_saved(
     states: &mut [PerResource<'_>],
     saved: &Saved,
@@ -644,8 +624,8 @@ fn apply_saved(
                 if state.running != Effect::Ask || state.asks.is_empty() {
                     continue;
                 }
-                match judge(pattern, state) {
-                    Verdict::Satisfies => {
+                match saved::judge(pattern, state) {
+                    saved::Verdict::Satisfies => {
                         any = true;
                         *mark_allowed = true;
                         candidate
@@ -653,13 +633,18 @@ fn apply_saved(
                             .extend(state.question.resources.iter().cloned());
                         continue;
                     }
-                    Verdict::Uncovered(key) => {
+                    saved::Verdict::Uncovered(key) => {
                         uncovered_key = uncovered_key.or(Some(key));
                     }
-                    Verdict::Final => {
+                    saved::Verdict::Final => {
                         detail = detail.or_else(|| Some("a final statement asks".to_owned()));
                     }
-                    Verdict::Below(layer) => {
+                    saved::Verdict::OnceOnly => {
+                        detail = detail.or_else(|| {
+                            Some("an asking statement offers no always reply".to_owned())
+                        });
+                    }
+                    saved::Verdict::Below(layer) => {
                         detail = detail.or_else(|| {
                             Some(format!(
                                 "saved for {}, below the {layer} layer's ask",

@@ -107,14 +107,35 @@ impl Kernel {
             intent: None,
             context,
         };
-        let modules: Vec<ModuleFacts> = core
-            .facts
-            .iter()
-            .filter_map(|source| source.facts(&question))
-            .collect();
+        let modules = collect_policy_facts(core, decl, arguments, &question);
         // A preview is never recorded, so its ID is the instant's alone.
         let id = DecisionId::from_parts(now, 0);
         let decision = crate::policy::evaluate(&question, &modules, &core.policy, id, now);
         Ok((decision.outcome, decl.class()))
     }
+}
+
+/// Collects module facts from registered [`crate::FactSource`]s plus any argument-derived
+/// facts declared on `decl.policy_facts`.
+pub(crate) fn collect_policy_facts(
+    core: &crate::kernel::Core,
+    decl: &crate::registry::CapabilityDecl,
+    arguments: &Value,
+    question: &Question,
+) -> Vec<ModuleFacts> {
+    let mut modules: Vec<ModuleFacts> = core
+        .facts
+        .iter()
+        .filter_map(|source| source.facts(question))
+        .collect();
+    if let Some(extract) = &decl.policy_facts {
+        let facts = (extract.0)(arguments);
+        if !facts.is_empty() {
+            modules.push(ModuleFacts {
+                source: format!("capability:{}", decl.name),
+                facts,
+            });
+        }
+    }
+    modules
 }

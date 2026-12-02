@@ -118,10 +118,11 @@ pub use principal::{
 };
 pub use reason::Reason;
 pub use registry::{
-    ArgumentsCheck, ArgumentsCheckFn, ArgumentsRedact, ArgumentsRedactFn, AsWritten, CLEANUP_KEY,
-    Cancelled, CapabilityDecl, ChildOnly, ChildPlan, ChildSpec, Cleanup, CleanupPlan, Composite,
-    DeriveFn, DeriveLease, Dispatched, FollowUp, FollowUpDecl, LeaseDecl, LeaseOn, MachineNames,
-    Pin, Planned, QualifiedBulkhead, RegistryError, ResourceAt,
+    ArgumentsCheck, ArgumentsCheckFn, ArgumentsFacts, ArgumentsFactsFn, ArgumentsRedact,
+    ArgumentsRedactFn, AsWritten, CLEANUP_KEY, Cancelled, CapabilityDecl, ChildOnly, ChildPlan,
+    ChildSpec, Cleanup, CleanupPlan, Composite, DeriveFn, DeriveLease, Dispatched, FollowUp,
+    FollowUpDecl, LeaseDecl, LeaseOn, MachineNames, Pin, Planned, QualifiedBulkhead, RegistryError,
+    ResourceAt,
 };
 pub use resource::{ResourceRecord, ResourceRows};
 pub use revision::{CannotPerform, HistoryOf, InterruptedHistory, Interruption, RecoveryDecl};

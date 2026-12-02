@@ -12,11 +12,11 @@ use jiff::SignedDuration;
 use serde::Serialize;
 use sw_kernel_types::DispositionKind;
 use sw_kernel_types::{
-    ArgumentsCheck, ArgumentsRedact, CannotPerform, CapabilityDecl, CapabilityName, ChildOnly,
-    Compensation, Composite, Effect, Execute, FollowUpDecl, HistoryOf, InterruptedHistory,
-    Interruption, InvalidCapability, LeaseDecl, Pin, Principal, QualifiedBulkhead, Reconcilable,
-    RecoveryDecl, Recurrence, RegistryError, ResourceAt, RestartLimit, Retention, SchemaDoc,
-    WhenBusy,
+    ArgumentsCheck, ArgumentsFacts, ArgumentsRedact, CannotPerform, CapabilityDecl, CapabilityName,
+    ChildOnly, Compensation, Composite, Effect, Execute, FollowUpDecl, HistoryOf,
+    InterruptedHistory, Interruption, InvalidCapability, LeaseDecl, Pin, Principal,
+    QualifiedBulkhead, Reconcilable, RecoveryDecl, Recurrence, RegistryError, ResourceAt,
+    RestartLimit, Retention, SchemaDoc, WhenBusy,
 };
 
 use crate::adapter::Typed;
@@ -65,6 +65,7 @@ pub struct Options {
     pub pins: Option<Pin>,
     pub admits: Option<ArgumentsCheck>,
     pub redact: Option<ArgumentsRedact>,
+    pub policy_facts: Option<ArgumentsFacts>,
     pub child_of: Option<ChildOnly>,
 }
 
@@ -100,6 +101,7 @@ impl Default for Options {
             pins: None,
             admits: None,
             redact: None,
+            policy_facts: None,
             child_of: None,
         }
     }
@@ -168,6 +170,7 @@ fn declaration(fixed: Fixed, options: Options) -> CapabilityDecl {
         pins,
         admits,
         redact,
+        policy_facts,
         child_of,
     } = options;
     CapabilityDecl {
@@ -210,6 +213,7 @@ fn declaration(fixed: Fixed, options: Options) -> CapabilityDecl {
         recovery,
         admits,
         redact,
+        policy_facts,
         child_of,
     }
 }

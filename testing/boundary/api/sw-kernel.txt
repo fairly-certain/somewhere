@@ -78,6 +78,7 @@ sw_kernel::Applied: enum Applied  #[derive(Clone, Copy, Debug, Deserialize, Eq, 
 sw_kernel::Applied::Boundary: Boundary
 sw_kernel::Applied::Idle: Idle
 sw_kernel::ArgumentsCheck: pub use sw_kernel_types::ArgumentsCheck
+sw_kernel::ArgumentsFacts: pub use sw_kernel_types::ArgumentsFacts
 sw_kernel::ArgumentsRedact: pub use sw_kernel_types::ArgumentsRedact
 sw_kernel::ArtifactRef.bytes: u64
 sw_kernel::ArtifactRef.content: Digest<Payload>

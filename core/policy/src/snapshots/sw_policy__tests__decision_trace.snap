@@ -64,11 +64,19 @@ expression: "serde_json::to_string_pretty(&trace).unwrap()"
         },
         {
           "failed_on": "action",
-          "id": "agents-do-not-open-external-ingress-shares"
+          "id": "agents-do-not-open-public-ingress-shares"
         },
         {
           "failed_on": "principal",
-          "id": "a-person-approves-each-external-ingress-share"
+          "id": "a-person-approves-each-public-ingress-share"
+        },
+        {
+          "failed_on": "action",
+          "id": "agents-do-not-expose-ingress-dev-paths"
+        },
+        {
+          "failed_on": "principal",
+          "id": "a-person-approves-each-unfiltered-ingress-share"
         },
         {
           "failed_on": "action",
