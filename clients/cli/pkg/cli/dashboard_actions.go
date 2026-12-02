@@ -71,7 +71,7 @@ func (a dashboardActions) ActOn(ctx context.Context, host, name, action string, 
 	if err != nil {
 		return dashboard.ActionResult{}, err
 	}
-	settled, err := access.client.follow(ctx, op.ID, authority, nil)
+	settled, err := followWithApproval(ctx, nil, access.client, op.ID, authority, nil)
 	if err != nil {
 		return dashboard.ActionResult{}, refusedAt(err)
 	}

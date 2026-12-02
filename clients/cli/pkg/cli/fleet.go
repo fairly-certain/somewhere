@@ -61,6 +61,21 @@ func (p daemonPaths) openAtDir(cmd *cobra.Command, workDir string) (daemonAccess
 	return access, nil
 }
 
+// clientForCmd opens a daemon client bound to the resolved active Context without
+// running root-Intent reconciliation.
+func (p daemonPaths) clientForCmd(cmd *cobra.Command) daemonClient {
+	client := newDaemonClient(p.socket)
+	workDir := ""
+	if cmd != nil {
+		workDir = commandWorkingDir(cmd)
+	}
+	ctxName := p.resolveContextAtDir(cmd, workDir)
+	if ctxName != "" && ctxName != "default" {
+		client = client.withContext(ctxName)
+	}
+	return client
+}
+
 func (p daemonPaths) resolveContextAtDir(cmd *cobra.Command, workDir string) string {
 	explicit := strings.TrimSpace(p.explicitContext)
 	if explicit == "" && cmd != nil {

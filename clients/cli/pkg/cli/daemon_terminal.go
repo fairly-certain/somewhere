@@ -366,7 +366,7 @@ func ensureDaemonMachine(ctx context.Context, access daemonAccess, localHost, ho
 		return row, refusedAt(err)
 	}
 	if !terminal(op.State) {
-		op, err = access.client.follow(ctx, op.ID, authority, nil)
+		op, err = followWithApproval(ctx, nil, access.client, op.ID, authority, nil)
 		if err != nil {
 			return row, refusedAt(err)
 		}
@@ -621,7 +621,7 @@ func runDaemonExec(ctx context.Context, access daemonAccess, req daemonExecReque
 	}
 
 	if !terminal(op.State) {
-		op, err = access.client.follow(ctx, op.ID, authority, nil)
+		op, err = followWithApproval(ctx, nil, access.client, op.ID, authority, nil)
 		if err != nil {
 			if ctx.Err() != nil {
 				cancelBestEffort(access, op.ID)
@@ -769,7 +769,7 @@ tokens) and proxies HTTP and WebSocket traffic on loopback; ensure the guest ser
 			}
 			sigCtx, stopSig := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stopSig()
-			settled, err := access.client.follow(sigCtx, op.ID, authority, streamEntries(cmd, options.format))
+			settled, err := followWithApproval(sigCtx, cmd, access.client, op.ID, authority, streamEntries(cmd, options.format))
 			if err != nil {
 				if sigCtx.Err() != nil {
 					cancelBestEffort(access, op.ID)

@@ -129,7 +129,7 @@ func submitSimpleOperation[T any](cmd *cobra.Command, daemon daemonPaths, capNam
 		return zero, refusedAt(err)
 	}
 	if !terminal(op.State) {
-		op, err = access.client.follow(cmd.Context(), op.ID, authority, nil)
+		op, err = followWithApproval(cmd.Context(), cmd, access.client, op.ID, authority, nil)
 		if err != nil {
 			return zero, refusedAt(err)
 		}

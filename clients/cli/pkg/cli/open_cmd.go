@@ -195,7 +195,7 @@ func executeOpenForward(
 	}
 	sigCtx, stopSig := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
-	settled, err := access.client.follow(sigCtx, op.ID, authority, streamEntries(cmd, options.format))
+	settled, err := followWithApproval(sigCtx, cmd, access.client, op.ID, authority, streamEntries(cmd, options.format))
 	if err != nil {
 		if sigCtx.Err() != nil {
 			cancelBestEffort(access, op.ID)

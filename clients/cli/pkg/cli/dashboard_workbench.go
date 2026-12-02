@@ -57,6 +57,10 @@ func isWorkbenchSeed(name string) bool {
 
 func (w daemonWorkbench) open(ctx context.Context) (daemonAccess, error) {
 	access := newDaemonAccess(w.daemon.socket, w.daemon.intents, w.report)
+	if ctxName := w.daemon.resolveContextAtDir(nil, ""); ctxName != "" && ctxName != "default" {
+		access.contextName = ctxName
+		access.client = access.client.withContext(ctxName)
+	}
 	if err := access.reconcile(ctx); err != nil {
 		return access, refusedAt(err)
 	}
@@ -129,7 +133,7 @@ func (w daemonWorkbench) Wake(ctx context.Context, host, name string) (dashboard
 	if err != nil {
 		return dashboard.WakeResult{}, err
 	}
-	settled, err := access.client.follow(ctx, op.ID, authority, nil)
+	settled, err := followWithApproval(ctx, nil, access.client, op.ID, authority, nil)
 	if err != nil {
 		return dashboard.WakeResult{}, refusedAt(err)
 	}
@@ -161,7 +165,7 @@ func (w daemonWorkbench) Logs(ctx context.Context, host, name string, options da
 		}
 	}
 	batch := dashboard.LogBatch{Events: []dashboard.LogEvent{}, Cursors: map[string]dashboard.LogCursor{}}
-	cursors, err := newDaemonClient(w.daemon.socket).output(ctx, name, query, false, func(f contract.OutputFrame) error {
+	cursors, err := w.daemon.clientForCmd(nil).output(ctx, name, query, false, func(f contract.OutputFrame) error {
 		if f.Kind == contract.OutputFrameKindLine && f.Component != nil && f.Message != nil {
 			batch.Events = append(batch.Events, dashboard.LogEvent{Component: *f.Component, Message: *f.Message})
 		}
@@ -204,7 +208,7 @@ func (w daemonWorkbench) Setup(ctx context.Context, host string) (dashboard.Setu
 		return dashboard.SetupPlan{}, refusedAt(err)
 	}
 	if !terminal(op.State) {
-		op, err = access.client.follow(ctx, op.ID, authority, nil)
+		op, err = followWithApproval(ctx, nil, access.client, op.ID, authority, nil)
 		if err != nil {
 			return dashboard.SetupPlan{}, refusedAt(err)
 		}

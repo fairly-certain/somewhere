@@ -180,7 +180,7 @@ func runCapability(cmd *cobra.Command, access daemonAccess, capability string, a
 		return factsAction{}, refusedAt(err)
 	}
 	_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Accepted %s: %s %v\n", op.ID, capability, arguments["machine"])
-	settled, err := access.client.follow(ctx, op.ID, authority, nil)
+	settled, err := followWithApproval(ctx, cmd, access.client, op.ID, authority, nil)
 	if err != nil {
 		return factsAction{}, refusedAt(err)
 	}

@@ -48,7 +48,7 @@ func appleSSHProxy(ctx context.Context, access daemonAccess, name string, input 
 		return refusedAt(err)
 	}
 	if !terminal(op.State) {
-		op, err = access.client.follow(ctx, op.ID, authority, nil)
+		op, err = followWithApproval(ctx, nil, access.client, op.ID, authority, nil)
 		if err != nil {
 			return refusedAt(err)
 		}

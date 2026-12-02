@@ -358,12 +358,7 @@ the cursor to read on from with --cursor. Each read is decided as a transfer to 
 // mcpClient opens a daemon client bound to the resolved active Context (without running
 // root-Intent reconciliation, which MCP relays and reads do not perform).
 func (p daemonPaths) mcpClient(cmd *cobra.Command) daemonClient {
-	client := newDaemonClient(p.socket)
-	ctxName := p.resolveContextAtDir(cmd, commandWorkingDir(cmd))
-	if ctxName != "" && ctxName != "default" {
-		client = client.withContext(ctxName)
-	}
-	return client
+	return p.clientForCmd(cmd)
 }
 
 // readResource is resources/read of uri, printed as the View it carries.

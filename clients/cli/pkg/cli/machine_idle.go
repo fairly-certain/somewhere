@@ -99,7 +99,7 @@ workers and companion services typically need 8192 MiB; 4096 may not be enough.`
 				return refusedAt(err)
 			}
 			if !terminal(op.State) {
-				op, err = access.client.follow(cmd.Context(), op.ID, authority, nil)
+				op, err = followWithApproval(cmd.Context(), cmd, access.client, op.ID, authority, nil)
 				if err != nil {
 					return refusedAt(err)
 				}

@@ -905,7 +905,7 @@ Once the session is valid, an aws.login.v1 Operation waiting for login is answer
 			if err := runConfiguredAWSLogin(cmd.Context(), options.config, req, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()); err != nil {
 				return err
 			}
-			answerAWSLogin(cmd, newDaemonClient(daemon.socket))
+			answerAWSLogin(cmd, daemon.clientForCmd(cmd))
 			return nil
 		}}
 	login.Flags().StringVar(&profile, "profile", "", "AWS profile to authenticate (defaults to context aws_profile, aws.profile, or AWS_PROFILE)")
@@ -1046,7 +1046,7 @@ func answerAWSLogin(cmd *cobra.Command, client daemonClient) {
 		report(err)
 		return
 	}
-	settled, err := client.follow(ctx, row.Operation, authority, func(string, json.RawMessage) error { return nil })
+	settled, err := followWithApproval(ctx, cmd, client, row.Operation, authority, func(string, json.RawMessage) error { return nil })
 	if err != nil {
 		report(err)
 		return

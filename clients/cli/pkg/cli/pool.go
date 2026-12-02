@@ -135,7 +135,7 @@ func renderPoolFill(out io.Writer, result map[string]any) error {
 func callAndFollow(cmd *cobra.Command, daemon daemonPaths, delegation, capability string, arguments map[string]any, key string, wait time.Duration, lent func(map[string]any) bool) (map[string]any, error) {
 	ctx, cancel := context.WithTimeout(cmd.Context(), wait)
 	defer cancel()
-	client := newDaemonClient(daemon.socket)
+	client := daemon.clientForCmd(cmd)
 	result, err := callMCP(ctx, client, delegation, "tools/call", map[string]any{"name": capability, "arguments": arguments}, key)
 	for err == nil && following(result) {
 		if lent != nil && lent(result) {

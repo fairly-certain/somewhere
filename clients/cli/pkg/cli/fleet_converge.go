@@ -689,7 +689,7 @@ func newFleetApproveCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 			}
 			authority, err := access.client.authority(ctx)
 			if err == nil {
-				op, err = access.client.follow(ctx, id, authority, streamEntries(cmd, options.format))
+				op, err = followWithApproval(ctx, cmd, access.client, id, authority, streamEntries(cmd, options.format))
 			}
 			if err != nil {
 				return printRefusal(cmd, options.format, refusedAt(err))

@@ -275,7 +275,7 @@ prints its journal entries as they arrive.`,
 			}
 			authority, err := access.client.authority(ctx)
 			if err == nil {
-				op, err = access.client.follow(ctx, id, authority, streamEntries(cmd, options.format))
+				op, err = followWithApproval(ctx, cmd, access.client, id, authority, streamEntries(cmd, options.format))
 			}
 			if err != nil {
 				return printRefusal(cmd, options.format, refusedAt(err))
@@ -309,7 +309,7 @@ state is the one the abandon left.`,
 			if err == nil && !terminal(op.State) {
 				var authority string
 				if authority, err = access.client.authority(ctx); err == nil {
-					op, err = access.client.follow(ctx, id, authority, nil)
+					op, err = followWithApproval(ctx, cmd, access.client, id, authority, nil)
 				}
 			}
 			if err != nil {
@@ -456,7 +456,7 @@ journal entries as they arrive. Under -o json, yaml or jsonl a refusal prints th
 			}
 			authority, err := access.client.authority(ctx)
 			if err == nil {
-				op, err = access.client.follow(ctx, op.ID, authority, streamEntries(cmd, options.format))
+				op, err = followWithApproval(ctx, cmd, access.client, op.ID, authority, streamEntries(cmd, options.format))
 			}
 			if err != nil {
 				return printRefusal(cmd, options.format, refusedAt(err))

@@ -45,7 +45,7 @@ Without --follow sw prints the current batch and the cursors to continue from (o
 			if options.format != output.Table && options.format != output.JSON && options.format != output.JSONL {
 				return clierror.New("SW_LOGS_FORMAT", "sw logs prints lines, or JSON lines with -o json")
 			}
-			client := newDaemonClient(daemon.socket).withContext(daemon.resolveContextAtDir(cmd, commandWorkingDir(cmd)))
+			client := daemon.clientForCmd(cmd)
 			if len(args) >= 1 && strings.HasPrefix(strings.TrimSpace(args[0]), "op_") {
 				return followOperationLogs(cmd.Context(), cmd, options, client, strings.TrimSpace(args[0]), tail, follow)
 			}

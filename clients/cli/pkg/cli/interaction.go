@@ -13,6 +13,7 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
+	"github.com/spf13/cobra"
 )
 
 // A person answers what forged asks through the CLI as the apps do (kernel.md, Decision;
@@ -162,6 +163,19 @@ func (c daemonClient) followAnsweringEntries(ctx context.Context, id, authority 
 // journal only streams entries for the parent itself.
 func (c daemonClient) followAnsweringPlan(ctx context.Context, id, authority string, entry func(kind string, data json.RawMessage) error, ask func(op contract.Operation, attempt string, interaction *contract.Interaction) error) (contract.Operation, error) {
 	return c.followAnsweringScope(ctx, id, authority, entry, ask, true)
+}
+
+// followWithApproval follows an Operation (and any child Operations it spawns) until it
+// settles. When swd pauses on a Decision ask, it prompts interactively in the terminal
+// when cmd is non-nil and interactive, or fails immediately with SW_APPROVAL_REQUIRED
+// instead of hanging silently on an unanswered wait.
+func followWithApproval(ctx context.Context, cmd *cobra.Command, client daemonClient, id, authority string, entry func(kind string, data json.RawMessage) error) (contract.Operation, error) {
+	return client.followAnsweringPlan(ctx, id, authority, entry, func(waiting contract.Operation, attempt string, interaction *contract.Interaction) error {
+		if interaction != nil || cmd == nil {
+			return errAskPending(waiting, attempt)
+		}
+		return askInTerminal(cmd, client, waiting, attempt)
+	})
 }
 
 type waitingAttempt struct {

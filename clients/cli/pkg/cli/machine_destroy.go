@@ -649,7 +649,7 @@ func submitDaemonDelete(ctx context.Context, access daemonAccess, row viewMachin
 		return false, refusedAt(err)
 	}
 	if !terminal(op.State) {
-		op, err = access.client.follow(ctx, op.ID, authority, nil)
+		op, err = followWithApproval(ctx, nil, access.client, op.ID, authority, nil)
 		if err != nil {
 			return false, refusedAt(err)
 		}
@@ -692,7 +692,7 @@ func stopDaemonMachineForDelete(ctx context.Context, access daemonAccess, row vi
 		return refusedAt(err)
 	}
 	if !terminal(op.State) {
-		op, err = access.client.follow(ctx, op.ID, authority, nil)
+		op, err = followWithApproval(ctx, nil, access.client, op.ID, authority, nil)
 		if err != nil {
 			return refusedAt(err)
 		}

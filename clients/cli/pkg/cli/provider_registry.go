@@ -928,7 +928,7 @@ func invokeModuleUpgrade(ctx context.Context, access daemonAccess, args map[stri
 		return moduleUpgradeResult{}, refusedAt(err)
 	}
 	if !terminal(op.State) {
-		op, err = access.client.follow(ctx, op.ID, authority, nil)
+		op, err = followWithApproval(ctx, nil, access.client, op.ID, authority, nil)
 		if err != nil {
 			return moduleUpgradeResult{}, refusedAt(err)
 		}

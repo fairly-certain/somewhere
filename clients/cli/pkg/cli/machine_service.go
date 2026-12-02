@@ -85,7 +85,7 @@ func runDaemonServiceControl(ctx context.Context, access daemonAccess, localHost
 			return nil, refusedAt(startErr)
 		}
 		if !terminal(op.State) {
-			op, startErr = access.client.follow(ctx, op.ID, authority, nil)
+			op, startErr = followWithApproval(ctx, nil, access.client, op.ID, authority, nil)
 			if startErr != nil {
 				return nil, refusedAt(startErr)
 			}

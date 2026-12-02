@@ -118,7 +118,7 @@ func newAccountsCommand(options *globalOptions, daemon daemonPaths) *cobra.Comma
 			if err := runConfiguredAWSLogin(cmd.Context(), options.config, req, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()); err != nil {
 				return err
 			}
-			answerAWSLogin(cmd, newDaemonClient(daemon.socket))
+			answerAWSLogin(cmd, daemon.clientForCmd(cmd))
 		case "gcloud":
 			v := &vpnOptions{options: options, daemon: daemon}
 			if err := v.runGCloudLogin(cmd); err != nil {
