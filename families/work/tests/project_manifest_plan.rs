@@ -17,7 +17,7 @@ use sw_family_work::plan_apply::{
     PROJECT_APPROVE, compile_project_manifest_to_plan, compile_project_manifest_to_plan_at,
 };
 use sw_kernel::approval::{ApprovalStore, Stored};
-use sw_kernel::policy::{Layer, Policy, Saved, SavedPattern};
+use sw_kernel::policy::{Layer, Policy, Saved, SavedContext, SavedPattern};
 use sw_kernel::{
     CannotPerform, CapabilityDecl, CapabilityName, ContextId, Disposition, DispositionKind, Effect,
     EffectCall, EffectError, EffectFuture, Execute, Intent, IntentKey, InterruptedHistory,
@@ -65,28 +65,28 @@ fn shipped_with_local_approvals() -> Policy {
             principal: "alice@laptop".into(),
             action: PLAN_APPLY.into(),
             resources: vec!["*".into()],
-            context: ContextId::default(),
+            context: SavedContext::Exact(ContextId::default()),
         },
         SavedPattern {
             scope: sw_kernel::policy::LayerName::User,
             principal: "alice@laptop".into(),
             action: PLAN_APPLY.into(),
             resources: vec!["*".into()],
-            context: ctx_work.clone(),
+            context: SavedContext::Exact(ctx_work.clone()),
         },
         SavedPattern {
             scope: sw_kernel::policy::LayerName::User,
             principal: "alice@laptop".into(),
             action: "machine.*".into(),
             resources: vec!["*".into()],
-            context: ContextId::default(),
+            context: SavedContext::Exact(ContextId::default()),
         },
         SavedPattern {
             scope: sw_kernel::policy::LayerName::User,
             principal: "alice@laptop".into(),
             action: "machine.*".into(),
             resources: vec!["*".into()],
-            context: ctx_work,
+            context: SavedContext::Exact(ctx_work),
         },
     ];
     Policy {
@@ -858,14 +858,14 @@ destinations = ["api.github.com"]
             principal: "agent:claude/*".into(),
             action: PLAN_APPLY.into(),
             resources: vec!["*".into()],
-            context: ctx.clone(),
+            context: SavedContext::Exact(ctx.clone()),
         },
         SavedPattern {
             scope: sw_kernel::policy::LayerName::User,
             principal: "agent:claude/*".into(),
             action: "machine.*".into(),
             resources: vec!["*".into()],
-            context: ctx.clone(),
+            context: SavedContext::Exact(ctx.clone()),
         },
     ];
     let mut ceilings = BTreeMap::new();
