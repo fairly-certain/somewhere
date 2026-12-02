@@ -8,11 +8,13 @@
 
 use crate::exec_warm::{self, Cancel, Login};
 use crate::{fs_meta, fs_patch, fs_read, fs_search};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
+use std::net::Shutdown;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 use sw_guest_protocol::jsonw::DecodeError;
 use sw_guest_protocol::v2::{self, Assembler, CALL, CANCEL, FAILURE, Failure, MAX_MESSAGE, RESULT};
 use sw_guest_protocol::wire::{
@@ -24,6 +26,11 @@ pub(crate) const MAX_CONCURRENT: usize = 16;
 pub(crate) const MAX_ADMITTED: usize = 64;
 /// Bytes of call messages the worker holds at once.
 pub(crate) const MAX_ADMITTED_BYTES: usize = 64 << 20;
+/// Reply bytes queued for the agent before the worker closes as backed up: one whole largest
+/// message and change.
+pub(crate) const MAX_QUEUED: usize = MAX_MESSAGE + (8 << 20);
+/// How long one frame write to the root agent may block before the worker closes.
+const WRITE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The worker's entry point; returns the process exit code.
 pub(crate) fn run(bases: Vec<String>) -> i32 {
@@ -103,22 +110,124 @@ impl Slots {
     }
 }
 
+/// The worker's outgoing frames, written by its dedicated writer thread so socket backpressure
+/// never blocks the reader thread.
+#[derive(Default)]
+struct Outbox {
+    state: Mutex<Queued>,
+    ready: Condvar,
+    space: Condvar,
+}
+
+#[derive(Default)]
+struct Queued {
+    frames: VecDeque<Vec<u8>>,
+    bytes: usize,
+    closed: bool,
+}
+
+impl Outbox {
+    fn queued(&self) -> std::sync::MutexGuard<'_, Queued> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queues a frame without waiting; false when the queue is closed or would overflow.
+    fn try_push(&self, frame: Vec<u8>) -> bool {
+        let mut queued = self.queued();
+        if queued.closed || queued.bytes + frame.len() > MAX_QUEUED {
+            return false;
+        }
+        queued.bytes += frame.len();
+        queued.frames.push_back(frame);
+        self.ready.notify_one();
+        true
+    }
+
+    /// Queues a frame, waiting up to `deadline` for space if the outbox is temporarily full;
+    /// false when the queue is closed or still full after `deadline`.
+    fn push_within(&self, frame: Vec<u8>, deadline: Duration) -> bool {
+        let mut queued = self.queued();
+        if !queued.closed && queued.bytes + frame.len() > MAX_QUEUED {
+            let (guard, _) = self
+                .space
+                .wait_timeout_while(queued, deadline, |q| {
+                    !q.closed && q.bytes + frame.len() > MAX_QUEUED
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            queued = guard;
+        }
+        if queued.closed || queued.bytes + frame.len() > MAX_QUEUED {
+            return false;
+        }
+        queued.bytes += frame.len();
+        queued.frames.push_back(frame);
+        self.ready.notify_one();
+        true
+    }
+
+    /// The next frame, waiting for one; `None` once the queue is closed.
+    fn pop(&self) -> Option<Vec<u8>> {
+        let mut queued = self.queued();
+        loop {
+            if queued.closed {
+                return None;
+            }
+            if let Some(frame) = queued.frames.pop_front() {
+                queued.bytes -= frame.len();
+                self.space.notify_all();
+                return Some(frame);
+            }
+            queued = self.ready.wait(queued).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn close(&self) {
+        let mut queued = self.queued();
+        queued.closed = true;
+        queued.frames.clear();
+        queued.bytes = 0;
+        self.ready.notify_all();
+        self.space.notify_all();
+    }
+}
+
 struct Shared {
     login: Login,
-    writer: Mutex<UnixStream>,
+    socket: UnixStream,
+    outbox: Outbox,
     calls: Mutex<HashMap<u32, Arc<Cancel>>>,
     slots: Slots,
 }
 
 impl Shared {
-    /// Sends one message. One too large for the wire is never dropped silently: the call gets a
-    /// small `reply_too_large` failure instead, as nothing of it was written.
-    fn send(&self, stream: u32, kind: u8, data: &[u8]) {
-        let write = |frame: &[u8]| {
-            self.writer
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .write_all(frame)
+    fn close(&self) {
+        self.outbox.close();
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+
+    fn write_loop(&self, mut writer: UnixStream, deadline: Duration) {
+        let _ = writer.set_write_timeout(Some(deadline));
+        while let Some(frame) = self.outbox.pop() {
+            if writer.write_all(&frame).is_err() {
+                break;
+            }
+        }
+        self.close();
+    }
+
+    fn queue_frames(&self, stream: u32, kind: u8, data: &[u8], blocking: bool) {
+        let enqueue = |frame: &[u8]| {
+            let ok = if blocking {
+                self.outbox.push_within(frame.to_vec(), WRITE_DEADLINE)
+            } else {
+                self.outbox.try_push(frame.to_vec())
+            };
+            if ok {
+                Ok(())
+            } else {
+                self.close();
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "outbox closed"))
+            }
         };
         if data.len() > MAX_MESSAGE {
             let message = format!(
@@ -126,10 +235,22 @@ impl Shared {
                 data.len()
             );
             let failure = Failure::new("reply_too_large", message).encode();
-            let _ = v2::for_each_frame(stream, FAILURE, &failure, write);
+            let _ = v2::for_each_frame(stream, FAILURE, &failure, enqueue);
             return;
         }
-        let _ = v2::for_each_frame(stream, kind, data, write);
+        let _ = v2::for_each_frame(stream, kind, data, enqueue);
+    }
+
+    /// Sends one message from a worker call thread. One too large for the wire is never dropped
+    /// silently: the call gets a small `reply_too_large` failure instead, as nothing of it was
+    /// written.
+    fn send(&self, stream: u32, kind: u8, data: &[u8]) {
+        self.queue_frames(stream, kind, data, true);
+    }
+
+    /// Sends one small failure message without ever blocking the reader thread.
+    fn send_nonblocking(&self, stream: u32, kind: u8, data: &[u8]) {
+        self.queue_frames(stream, kind, data, false);
     }
 
     fn forget(&self, stream: u32) {
@@ -137,6 +258,19 @@ impl Shared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&stream);
+    }
+
+    fn cancel_all(&self) {
+        let running: Vec<Arc<Cancel>> = self
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for cancel in running {
+            cancel.cancel();
+        }
     }
 
     /// Runs one admitted call on its own thread's turn and replies.
@@ -164,59 +298,78 @@ impl Shared {
     }
 }
 
+/// Ensures the writer thread wakes and running calls are cancelled even if the reader unwinds.
+struct WorkerCleanup<'a>(&'a Shared);
+
+impl Drop for WorkerCleanup<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+        self.0.cancel_all();
+    }
+}
+
 /// Serves calls from `socket` until it closes, then cancels the calls still running.
 pub(crate) fn serve(socket: UnixStream, login: Login) {
+    serve_with_deadline(socket, login, WRITE_DEADLINE);
+}
+
+fn serve_with_deadline(socket: UnixStream, login: Login, write_deadline: Duration) {
     let Ok(writer) = socket.try_clone() else {
+        return;
+    };
+    let Ok(closer) = socket.try_clone() else {
         return;
     };
     let shared = Arc::new(Shared {
         login,
-        writer: Mutex::new(writer),
+        socket: closer,
+        outbox: Outbox::default(),
         calls: Mutex::new(HashMap::new()),
         slots: Slots::default(),
     });
     let mut reader = socket;
-    let mut assembler = Assembler::new();
-    loop {
-        let message = v2::read_frame(&mut reader).and_then(|(h, d)| assembler.push(h, d));
-        let (stream, kind, data) = match message {
-            Ok(Some(message)) => message,
-            Ok(None) => continue,
-            Err(_) => break,
+    std::thread::scope(|scope| {
+        let writer_shared = Arc::clone(&shared);
+        let Ok(writer_handle) = std::thread::Builder::new().spawn_scoped(scope, move || {
+            writer_shared.write_loop(writer, write_deadline)
+        }) else {
+            return;
         };
-        match kind {
-            CALL => start(&shared, stream, data),
-            CANCEL => {
-                let call = shared
-                    .calls
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&stream)
-                    .cloned();
-                if let Some(cancel) = call {
-                    cancel.cancel();
+        let cleanup = WorkerCleanup(&shared);
+        let mut assembler = Assembler::new();
+        loop {
+            let message = v2::read_frame(&mut reader).and_then(|(h, d)| assembler.push(h, d));
+            let (stream, kind, data) = match message {
+                Ok(Some(message)) => message,
+                Ok(None) => continue,
+                Err(_) => break,
+            };
+            match kind {
+                CALL => start(&shared, stream, data),
+                CANCEL => {
+                    let call = shared
+                        .calls
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&stream)
+                        .cloned();
+                    if let Some(cancel) = call {
+                        cancel.cancel();
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
-    }
-    let running: Vec<Arc<Cancel>> = shared
-        .calls
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .cloned()
-        .collect();
-    for cancel in running {
-        cancel.cancel();
-    }
+        drop(cleanup);
+        let _ = writer_handle.join();
+    });
 }
 
 fn start(shared: &Arc<Shared>, stream: u32, data: Vec<u8>) {
     let bytes = data.len();
     if !shared.slots.admit(bytes) {
         let busy = Failure::new("busy", "the worker holds too many calls; retry later");
-        return shared.send(stream, FAILURE, &busy.encode());
+        return shared.send_nonblocking(stream, FAILURE, &busy.encode());
     }
     let cancel = Arc::new(Cancel::default());
     shared
@@ -239,7 +392,7 @@ fn start(shared: &Arc<Shared>, stream: u32, data: Vec<u8>) {
     if spawned.is_err() {
         shared.forget(stream);
         shared.slots.release(bytes);
-        shared.send(
+        shared.send_nonblocking(
             stream,
             FAILURE,
             &Failure::new("busy", "the worker could not start a thread").encode(),
@@ -289,8 +442,23 @@ mod tests {
 
     const WAIT: Option<Duration> = Some(Duration::from_secs(20));
 
-    fn shared_pair() -> (Arc<Shared>, UnixStream) {
+    struct TestShared {
+        shared: Arc<Shared>,
+        writer: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for TestShared {
+        fn drop(&mut self) {
+            self.shared.close();
+            if let Some(writer) = self.writer.take() {
+                let _ = writer.join();
+            }
+        }
+    }
+
+    fn shared_pair() -> (TestShared, UnixStream) {
         let (ours, theirs) = UnixStream::pair().unwrap();
+        let writer_sock = ours.try_clone().unwrap();
         let shared = Arc::new(Shared {
             login: Login {
                 home: "/".into(),
@@ -298,11 +466,22 @@ mod tests {
                 path: "/usr/bin:/bin".into(),
                 rg: None,
             },
-            writer: Mutex::new(ours),
+            socket: ours,
+            outbox: Outbox::default(),
             calls: Mutex::new(HashMap::new()),
             slots: Slots::default(),
         });
-        (shared, theirs)
+        let writer_shared = Arc::clone(&shared);
+        let writer = std::thread::spawn(move || {
+            writer_shared.write_loop(writer_sock, WRITE_DEADLINE);
+        });
+        (
+            TestShared {
+                shared,
+                writer: Some(writer),
+            },
+            theirs,
+        )
     }
 
     fn reply(stream: &mut UnixStream) -> (u32, u8, Vec<u8>) {
@@ -317,7 +496,8 @@ mod tests {
 
     #[test]
     fn a_cancelled_call_is_not_run_and_an_oversized_reply_fails_typed() {
-        let (shared, mut theirs) = shared_pair();
+        let (harness, mut theirs) = shared_pair();
+        let shared = &harness.shared;
         let cancel = Cancel::default();
         cancel.cancel();
         let call = v2::encode_call("exec.warm", "", br#"{"argv":["touch","/tmp/x"]}"#);
@@ -341,15 +521,60 @@ mod tests {
         slots.release(1);
         assert!(!slots.admit(MAX_ADMITTED_BYTES), "past the byte count");
         assert!(slots.admit(1));
-        let (shared, mut theirs) = shared_pair();
+        let (harness, mut theirs) = shared_pair();
+        let shared = &harness.shared;
         for _ in 0..MAX_ADMITTED {
             assert!(shared.slots.admit(0));
         }
-        start(&shared, 9, v2::encode_call("fs.read", "", b"{}"));
+        start(shared, 9, v2::encode_call("fs.read", "", b"{}"));
         let (stream, kind, data) = reply(&mut theirs);
         assert_eq!((stream, kind), (9, FAILURE));
         assert_eq!(Failure::decode(&data).code, "busy");
         assert!(shared.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn worker_outbox_bounds_writes_and_writer_deadline_unblocks_stalled_peer() {
+        let outbox = Outbox::default();
+        assert!(outbox.try_push(vec![0; MAX_QUEUED - 1]));
+        assert!(
+            !outbox.try_push(vec![0; 2]),
+            "non-blocking push refuses past MAX_QUEUED without waiting"
+        );
+        assert!(
+            !outbox.push_within(vec![0; 2], Duration::from_millis(20)),
+            "timed push returns false if space does not free in time"
+        );
+        assert_eq!(outbox.pop().map(|f| f.len()), Some(MAX_QUEUED - 1));
+        assert!(outbox.try_push(vec![7]));
+        outbox.close();
+        assert!(!outbox.try_push(vec![7]));
+        assert!(!outbox.push_within(vec![7], Duration::from_secs(1)));
+        assert_eq!(outbox.pop(), None);
+
+        // When the peer never reads, admission refusals queued by `start` never block the reader
+        // thread, and the writer thread's deadline closes the wedged worker cleanly.
+        let (mut host, guest) = UnixStream::pair().unwrap();
+        let login = Login {
+            home: std::env::temp_dir().to_str().unwrap().into(),
+            user: "tester".into(),
+            path: "/usr/bin:/bin".into(),
+            rg: None,
+        };
+        let server = std::thread::spawn(move || {
+            serve_with_deadline(guest, login, Duration::from_millis(100));
+        });
+        // Send enough large-reply calls that the socket buffer fills up while host never reads.
+        let noisy =
+            r#"{"root":"","argv":["head","-c","262144","/dev/zero"],"max_output_bytes":262144}"#;
+        let call = v2::encode_call("exec.warm", "", noisy.as_bytes());
+        for stream in 1..=8 {
+            if v2::write_message(&mut host, stream, CALL, &call).is_err() {
+                break;
+            }
+        }
+        // The worker writer hits its write deadline, closes the socket, and `serve` returns.
+        server.join().unwrap();
     }
 
     #[test]

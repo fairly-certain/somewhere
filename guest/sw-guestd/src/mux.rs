@@ -98,11 +98,25 @@ impl Outbox {
     }
 }
 
+#[derive(Clone)]
+enum InflightEntry {
+    /// Reserved while relaying to the worker without holding `self.inflight`.
+    Pending { cancel_requested: bool },
+    /// Active call routed to `worker` under worker stream `ours`.
+    Active { worker: Arc<Worker>, ours: u32 },
+}
+
+#[derive(Default)]
+struct Inflight {
+    entries: HashMap<u32, InflightEntry>,
+    abandoned: bool,
+}
+
 struct V2 {
     session: Arc<Session>,
     user: String,
     ping: Vec<u8>,
-    inflight: Mutex<HashMap<u32, (Arc<Worker>, u32)>>,
+    inflight: Mutex<Inflight>,
     outbox: Outbox,
 }
 
@@ -110,10 +124,7 @@ impl Sink for V2 {
     fn frame(&self, stream: u32, kind: u8, data: &[u8], last: bool) {
         if last {
             // The stream is free again before its last frame can reach the client.
-            self.inflight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&stream);
+            self.inflight().entries.remove(&stream);
         }
         if let Ok(wire) = v2::encode_frame(stream, kind, data) {
             self.queue(wire);
@@ -160,14 +171,26 @@ impl V2 {
         self.reply(stream, FAILURE, &failure.encode());
     }
 
-    fn inflight(&self) -> std::sync::MutexGuard<'_, HashMap<u32, (Arc<Worker>, u32)>> {
+    fn inflight(&self) -> std::sync::MutexGuard<'_, Inflight> {
         self.inflight.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// One call. `Err` is a protocol error that ends the session: the stream is in use.
     fn call(self: &Arc<Self>, stream: u32, message: &[u8]) -> Result<(), ()> {
+        self.call_routed(stream, message, |sink| {
+            workers::for_user(&self.user)
+                .and_then(|worker| Ok((worker.call(sink, stream, message)?, worker)))
+        })
+    }
+
+    fn call_routed(
+        self: &Arc<Self>,
+        stream: u32,
+        message: &[u8],
+        route: impl FnOnce(Arc<dyn Sink>) -> Result<(u32, Arc<Worker>), Failure>,
+    ) -> Result<(), ()> {
         let mut inflight = self.inflight();
-        if inflight.contains_key(&stream) {
+        if inflight.abandoned || inflight.entries.contains_key(&stream) {
             return Err(());
         }
         let call = match v2::decode_call(message) {
@@ -178,46 +201,108 @@ impl V2 {
                 return Ok(());
             }
         };
-        let refused = if call.method == "ping" {
+        if call.method == "ping" {
             drop(inflight);
             self.reply(stream, RESULT, &self.ping);
             return Ok(());
-        } else if !WORKER_METHODS.contains(&call.method.as_str()) {
+        }
+        let refused = if !WORKER_METHODS.contains(&call.method.as_str()) {
             let message = format!("method {:?} is not served", call.method);
-            Failure::new("unknown_method", message)
+            Some(Failure::new("unknown_method", message))
         } else if !call.user.is_empty() && call.user != self.user {
             let message = format!("this session runs calls as {:?} only", self.user);
-            Failure::new("user_mismatch", message)
-        } else if inflight.len() >= MAX_INFLIGHT {
-            Failure::new("busy", "the session has too many calls in flight")
+            Some(Failure::new("user_mismatch", message))
+        } else if inflight.entries.len() >= MAX_INFLIGHT {
+            Some(Failure::new(
+                "busy",
+                "the session has too many calls in flight",
+            ))
         } else {
-            // The lock is held until the route is recorded, so its reply cannot finish first.
-            let sink: Arc<dyn Sink> = Arc::clone(self) as Arc<dyn Sink>;
-            match workers::for_user(&self.user)
-                .and_then(|worker| Ok((worker.call(sink, stream, message)?, worker)))
-            {
-                Ok((ours, worker)) => {
-                    inflight.insert(stream, (worker, ours));
-                    return Ok(());
-                }
-                Err(failure) => failure,
-            }
+            None
         };
+        if let Some(failure) = refused {
+            drop(inflight);
+            self.fail(stream, &failure);
+            return Ok(());
+        }
+        // Reserve the stream slot and release `self.inflight` before calling into `workers` or
+        // writing to the worker socket, so `Worker::relay` -> `V2::frame` can never block on
+        // `self.inflight` while `V2::call` blocks on socket I/O.
+        inflight.entries.insert(
+            stream,
+            InflightEntry::Pending {
+                cancel_requested: false,
+            },
+        );
         drop(inflight);
-        self.fail(stream, &refused);
-        Ok(())
+
+        let sink: Arc<dyn Sink> = Arc::clone(self) as Arc<dyn Sink>;
+        match route(sink) {
+            Ok((ours, worker)) => {
+                let mut inflight = self.inflight();
+                if inflight.abandoned {
+                    inflight.entries.remove(&stream);
+                    drop(inflight);
+                    worker.detach(ours);
+                    worker.cancel(ours);
+                } else if let Some(entry) = inflight.entries.get_mut(&stream) {
+                    let cancel_requested = matches!(
+                        entry,
+                        InflightEntry::Pending {
+                            cancel_requested: true
+                        }
+                    );
+                    *entry = InflightEntry::Active {
+                        worker: Arc::clone(&worker),
+                        ours,
+                    };
+                    drop(inflight);
+                    if cancel_requested {
+                        worker.cancel(ours);
+                    }
+                }
+                // Otherwise `V2::frame(..., last = true)` already completed and removed the slot.
+                Ok(())
+            }
+            Err(failure) => {
+                self.inflight().entries.remove(&stream);
+                self.fail(stream, &failure);
+                Ok(())
+            }
+        }
     }
 
     fn cancel(&self, stream: u32) {
-        let found = self.inflight().get(&stream).cloned();
-        if let Some((worker, ours)) = found {
+        let active = {
+            let mut inflight = self.inflight();
+            match inflight.entries.get_mut(&stream) {
+                Some(InflightEntry::Active { worker, ours }) => Some((Arc::clone(worker), *ours)),
+                Some(InflightEntry::Pending { cancel_requested }) => {
+                    *cancel_requested = true;
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some((worker, ours)) = active {
             worker.cancel(ours);
         }
     }
 
     /// Detaches every call in flight from its worker and cancels it there.
     fn abandon(&self) {
-        let calls: Vec<(Arc<Worker>, u32)> = self.inflight().drain().map(|(_, c)| c).collect();
+        let calls: Vec<(Arc<Worker>, u32)> = {
+            let mut inflight = self.inflight();
+            inflight.abandoned = true;
+            inflight
+                .entries
+                .drain()
+                .filter_map(|(_, entry)| match entry {
+                    InflightEntry::Active { worker, ours } => Some((worker, ours)),
+                    InflightEntry::Pending { .. } => None,
+                })
+                .collect()
+        };
         for (worker, ours) in calls {
             worker.detach(ours);
             worker.cancel(ours);
@@ -246,7 +331,7 @@ pub(crate) fn serve(session: &Arc<Session>, user: &str, version: &str, boot: &[u
         session: Arc::clone(session),
         user: user.to_owned(),
         ping,
-        inflight: Mutex::new(HashMap::new()),
+        inflight: Mutex::new(Inflight::default()),
         outbox: Outbox::default(),
     });
     std::thread::scope(|scope| {
@@ -281,6 +366,21 @@ pub(crate) fn serve(session: &Arc<Session>, user: &str, version: &str, boot: &[u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    fn test_v2() -> (Arc<V2>, UnixStream) {
+        let (server, client) = UnixStream::pair().unwrap();
+        let session = Session::new(OwnedFd::from(server));
+        let state = Arc::new(V2 {
+            session,
+            user: "tester".into(),
+            ping: b"{}".to_vec(),
+            inflight: Mutex::new(Inflight::default()),
+            outbox: Outbox::default(),
+        });
+        (state, client)
+    }
 
     #[test]
     fn the_outbox_refuses_past_its_bound_and_after_close() {
@@ -295,5 +395,83 @@ mod tests {
         outbox.close();
         assert!(!outbox.push(vec![1]));
         assert_eq!(outbox.pop(), None);
+    }
+
+    #[test]
+    fn call_drops_inflight_lock_before_routing_so_relay_frame_never_deadlocks() {
+        let (state, _client) = test_v2();
+        let (w_ours, _w_theirs) = UnixStream::pair().unwrap();
+        let worker = Worker::for_test(w_ours);
+        let msg = v2::encode_call("fs.stat", "tester", b"{}");
+
+        // While `call_routed` is inside the relay step, `self.inflight` MUST NOT be held:
+        // delivering a final frame on the same stream must succeed immediately and clear the slot
+        // without deadlocking or leaking the stream ID.
+        state
+            .call_routed(7, &msg, |sink| {
+                // Re-entering `V2::frame` while routing would deadlock if `inflight` were held.
+                sink.frame(7, RESULT, b"{}", true);
+                Ok((42, Arc::clone(&worker)))
+            })
+            .unwrap();
+        assert!(
+            !state.inflight().entries.contains_key(&7),
+            "completed stream must not be re-inserted as active"
+        );
+
+        // Because stream 7 was cleanly freed, reusing stream 7 succeeds.
+        state
+            .call_routed(7, &msg, |_| Ok((43, Arc::clone(&worker))))
+            .unwrap();
+        assert!(matches!(
+            state.inflight().entries.get(&7),
+            Some(InflightEntry::Active { ours: 43, .. })
+        ));
+    }
+
+    #[test]
+    fn pending_cancel_and_abandon_propagate_once_worker_call_returns() {
+        // 1. Cancel arriving while Pending sends CANCEL to the worker once routing returns.
+        let (state, _client) = test_v2();
+        let (w_ours, mut w_theirs) = UnixStream::pair().unwrap();
+        w_theirs
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let worker = Worker::for_test(w_ours);
+        let msg = v2::encode_call("fs.read", "tester", b"{}");
+
+        state
+            .call_routed(3, &msg, |_| {
+                state.cancel(3);
+                Ok((99, Arc::clone(&worker)))
+            })
+            .unwrap();
+        let (header, _) = v2::read_frame(&mut w_theirs).unwrap();
+        assert_eq!((header.stream, header.kind), (99, CANCEL));
+
+        // 2. Abandon arriving while Pending detaches and cancels once routing returns.
+        let (state2, _client2) = test_v2();
+        let (w2_ours, mut w2_theirs) = UnixStream::pair().unwrap();
+        w2_theirs
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let worker2 = Worker::for_test(w2_ours);
+
+        state2
+            .call_routed(5, &msg, |_| {
+                state2.abandon();
+                Ok((101, Arc::clone(&worker2)))
+            })
+            .unwrap();
+        assert!(state2.inflight().entries.is_empty());
+        let (header, _) = v2::read_frame(&mut w2_theirs).unwrap();
+        assert_eq!((header.stream, header.kind), (101, CANCEL));
+
+        // 3. Routing error clears the Pending reservation cleanly.
+        let (state3, _client3) = test_v2();
+        state3
+            .call_routed(8, &msg, |_| Err(Failure::new("worker_unavailable", "down")))
+            .unwrap();
+        assert!(!state3.inflight().entries.contains_key(&8));
     }
 }

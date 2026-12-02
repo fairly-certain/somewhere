@@ -366,15 +366,34 @@ pub(crate) fn serve(listener: Listener, version: &'static str) -> io::Result<()>
     thread::scope(|scope| {
         let result = accept_loop(scope, &agent, &listener, &signals, version);
         drop(listener);
-        let mut sessions = agent.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        for session in sessions.values() {
-            session.cancel();
+        let active: Vec<Arc<Session>> = {
+            let sessions = agent.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            sessions.values().cloned().collect()
+        };
+        for session in &active {
+            session.begin_cancel();
         }
-        while !sessions.is_empty() {
-            sessions = agent
+        let mut sessions = agent.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if !sessions.is_empty() {
+            let (guard, _) = agent
                 .changed
-                .wait(sessions)
+                .wait_timeout_while(sessions, crate::session::TERM_GRACE, |s| !s.is_empty())
                 .unwrap_or_else(|e| e.into_inner());
+            sessions = guard;
+        }
+        if !sessions.is_empty() {
+            let stubborn: Vec<Arc<Session>> = sessions.values().cloned().collect();
+            drop(sessions);
+            for session in &stubborn {
+                session.force_kill();
+            }
+            sessions = agent.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            while !sessions.is_empty() {
+                sessions = agent
+                    .changed
+                    .wait(sessions)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
         }
         result
     })

@@ -306,6 +306,20 @@ fn run_rg(
                 fsys::kill_group(group, libc::SIGKILL);
             }
         });
+        // Drain stderr concurrently to EOF so a noisy rg (or wrapper) cannot fill the OS pipe
+        // buffer and deadlock while the main thread reads stdout or awaits exit.
+        let stderr_reader = scope.spawn(move || {
+            let cap = MAX_STDERR as usize;
+            let mut kept = Vec::new();
+            let mut buffer = [0u8; 8 << 10];
+            while let Ok(n @ 1..) = stderr.read(&mut buffer) {
+                let room = cap.saturating_sub(kept.len());
+                if room > 0 {
+                    kept.extend_from_slice(&buffer[..n.min(room)]);
+                }
+            }
+            String::from_utf8_lossy(&kept).into_owned()
+        });
         let mut collected = Collector::default();
         let mut cut = false;
         let mut begun_files: u64 = 0;
@@ -382,13 +396,7 @@ fn run_rg(
         // The watchdog stays armed until rg has exited and both its streams have ended. rg is reaped
         // only after that, so a late kill can never reach a reused group ID.
         let _ = fsys::await_exit(group);
-        // rg writes little to stderr with --no-messages; a stream still held open is ended by the
-        // watchdog's group kill.
-        let mut message = String::new();
-        let _ = stderr
-            .by_ref()
-            .take(MAX_STDERR)
-            .read_to_string(&mut message);
+        let message = stderr_reader.join().unwrap_or_default();
         stop.raise();
         let _ = watchdog.join();
         (collected, cut, message)
@@ -639,6 +647,74 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cached_none.engine, "builtin");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn large_stderr_output_is_drained_concurrently_without_deadlocking() {
+        let base = fixture("stderr-drain");
+        let noisy_match = base.join("rg-match");
+        let noisy_err = base.join("rg-err");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test: fake rg writing >64KiB to stderr before stdout/exit"
+        )]
+        {
+            // Write 256 KiB (> Linux 64 KiB pipe buffer) to stderr BEFORE emitting a JSON match.
+            std::fs::write(
+                &noisy_match,
+                concat!(
+                    "#!/bin/sh\n",
+                    "head -c 262144 /dev/zero | tr '\\0' 'E' >&2\n",
+                    "printf '%s\\n' '{\"type\":\"begin\",\"data\":{\"path\":{\"text\":\"./src/a.ts\"}}}'\n",
+                    "printf '%s\\n' '{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"./src/a.ts\"},\"lines\":{\"text\":\"const deskPhase = 1;\\n\"},\"line_number\":2,\"submatches\":[{\"start\":6,\"end\":15}]}}'\n",
+                    "printf '%s\\n' '{\"type\":\"end\",\"data\":{\"path\":{\"text\":\"./src/a.ts\"}}}'\n",
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                &noisy_err,
+                "#!/bin/sh\nhead -c 262144 /dev/zero | tr '\\0' 'X' >&2\nexit 2\n",
+            )
+            .unwrap();
+        }
+        std::fs::set_permissions(&noisy_match, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&noisy_err, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let root = path_guard::open_root("/", base.to_str().unwrap()).unwrap();
+        let request = SearchRequest {
+            pattern: "deskPhase".into(),
+            ..SearchRequest::default()
+        };
+        let limits = Limits::of(&request);
+
+        let matched = run_rg(
+            noisy_match.to_str().unwrap(),
+            &root,
+            ("/", PATH),
+            &request,
+            limits,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(matched.matches.len(), 1);
+        assert_eq!(matched.matches[0].path, "src/a.ts");
+        assert!(matched.error.is_none());
+
+        let failed = run_rg(
+            noisy_err.to_str().unwrap(),
+            &root,
+            ("/", PATH),
+            &request,
+            limits,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let err = failed.error.expect("exit 2 should surface search_failed");
+        assert_eq!(err.code, "search_failed");
+        assert!(!err.message.is_empty());
+        assert!(err.message.len() <= MAX_LINE_TEXT);
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

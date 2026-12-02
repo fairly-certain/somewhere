@@ -20,6 +20,8 @@ use sw_guest_protocol::wire::exec_warm::{
 use sw_guest_protocol::wire::{ExecRequest, ExecResponse, Problem, Step, StepResult};
 
 const DRAIN: Duration = Duration::from_secs(2);
+/// Coyote-time grace window after `SIGTERM` before escalating to `SIGKILL`.
+pub(crate) const TERM_GRACE: Duration = Duration::from_secs(1);
 /// The encoded steps of one reply fit in this, leaving room for the response's own members.
 const REPLY_BUDGET: usize = MAX_MESSAGE - (4 << 10);
 
@@ -81,19 +83,79 @@ impl Latch {
     }
 }
 
-/// A call's cancellation: stops later steps and kills the running one. The worker cancels
-/// every call still running when its socket closes.
+#[derive(Debug, Default)]
+struct WatchState {
+    exited: bool,
+    cancelled: bool,
+}
+
+#[derive(Debug, Default)]
+struct Watch {
+    state: Mutex<WatchState>,
+    changed: Condvar,
+}
+
+impl Watch {
+    fn mark_exited(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).exited = true;
+        self.changed.notify_all();
+    }
+
+    fn mark_cancelled(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancelled = true;
+        self.changed.notify_all();
+    }
+
+    fn wait_exited_or_cancelled(&self, limit: Duration) -> (bool, bool) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, limit, |s| !s.exited && !s.cancelled)
+            .unwrap_or_else(|e| e.into_inner());
+        (state.exited, state.cancelled)
+    }
+
+    fn wait_exited(&self, limit: Option<Duration>) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = match limit {
+            None => self
+                .changed
+                .wait_while(state, |s| !s.exited)
+                .unwrap_or_else(|e| e.into_inner()),
+            Some(limit) => {
+                self.changed
+                    .wait_timeout_while(state, limit, |s| !s.exited)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            }
+        };
+        state.exited
+    }
+}
+
+/// A call's cancellation: stops later steps and signals the running one (`SIGTERM` first, then
+/// `SIGKILL` after [`TERM_GRACE`] from the step's runner). The worker cancels every call still
+/// running when its socket closes.
 #[derive(Debug, Default)]
 pub(crate) struct Cancel {
     cancelled: AtomicBool,
-    group: Mutex<Option<libc::pid_t>>,
+    active: Mutex<Option<(libc::pid_t, Arc<Watch>)>>,
 }
 
 impl Cancel {
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        if let Some(group) = *self.group.lock().unwrap_or_else(|e| e.into_inner()) {
-            fsys::kill_group(group, libc::SIGKILL);
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some((group, watch)) = active {
+            fsys::kill_group(group, libc::SIGTERM);
+            watch.mark_cancelled();
         }
     }
 
@@ -128,6 +190,15 @@ pub(crate) fn handle(
     request: &ExecRequest,
     cancel: &Cancel,
 ) -> Result<ExecResponse, Problem> {
+    handle_with_grace(login, request, cancel, TERM_GRACE)
+}
+
+fn handle_with_grace(
+    login: &Login,
+    request: &ExecRequest,
+    cancel: &Cancel,
+    term_grace: Duration,
+) -> Result<ExecResponse, Problem> {
     let root = path_guard::open_root(&login.home, &request.root)?;
     let start = now();
     let stop_on_error = request.stop_on_error.unwrap_or(true);
@@ -140,11 +211,19 @@ pub(crate) fn handle(
         let mut result = if cancel.cancelled() {
             failed(&step.argv, "cancelled", "the call was cancelled".into())
         } else {
-            run_step(login, &root, request, step, cancel, REPLY_BUDGET - used)
+            run_step_with_grace(
+                login,
+                &root,
+                request,
+                step,
+                cancel,
+                REPLY_BUDGET - used,
+                term_grace,
+            )
         };
         let fits = fit(&mut result, REPLY_BUDGET - used);
         used += result.encode().len() + 1;
-        let passed = fits && result.exit_code == 0 && result.error.is_none();
+        let passed = fits && !result.timed_out && result.exit_code == 0 && result.error.is_none();
         response.ok &= passed;
         response.steps.push(result);
         if !fits || (!passed && (stop_on_error || cancel.cancelled())) {
@@ -228,13 +307,14 @@ fn capture(mut source: impl Read, limit: usize) -> (Vec<u8>, bool) {
     (kept, truncated)
 }
 
-fn run_step(
+fn run_step_with_grace(
     login: &Login,
     root: &Root,
     request: &ExecRequest,
     step: &Step,
     cancel: &Cancel,
     room: usize,
+    term_grace: Duration,
 ) -> StepResult {
     let start = now();
     let argv = &step.argv;
@@ -280,7 +360,7 @@ fn run_step(
         .stderr(Stdio::piped())
         .process_group(0);
     // Held across the spawn, so a cancel either sees the group or comes after the check.
-    let mut guard = cancel.group.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = cancel.active.lock().unwrap_or_else(|e| e.into_inner());
     if cancel.cancelled() {
         return failed(argv, "cancelled", "the call was cancelled".into());
     }
@@ -291,9 +371,10 @@ fn run_step(
     drop(command);
     drop(dir);
     let group = child.id() as libc::pid_t;
-    *guard = Some(group);
+    let watch = Arc::new(Watch::default());
+    *guard = Some((group, Arc::clone(&watch)));
     drop(guard);
-    // Each reader fills its slot and raises `drained`; the waiter raises `exited`.
+    // Each reader fills its slot and raises `drained`; the waiter marks `watch` exited.
     let drained = Arc::new(Latch::default());
     let slots = [
         Arc::new(Mutex::new(Output::default())),
@@ -323,18 +404,27 @@ fn run_step(
             drained.raise();
         });
     }
-    let exited = Latch::default();
     let timed_out = std::thread::scope(|scope| {
-        scope.spawn(|| {
+        let watch_exit = Arc::clone(&watch);
+        scope.spawn(move || {
             let _ = fsys::await_exit(group);
-            exited.raise();
+            watch_exit.mark_exited();
         });
-        if exited.wait(1, Some(timeout)) {
+        let (exited, cancelled) = watch.wait_exited_or_cancelled(timeout);
+        if exited {
             return false;
         }
-        let timed_out = !cancel.cancelled();
-        fsys::kill_group(group, libc::SIGKILL);
-        exited.wait(1, None);
+        let timed_out = if cancelled {
+            false
+        } else {
+            let timed_out = !cancel.cancelled();
+            fsys::kill_group(group, libc::SIGTERM);
+            timed_out
+        };
+        if !watch.wait_exited(Some(term_grace)) {
+            fsys::kill_group(group, libc::SIGKILL);
+            watch.wait_exited(None);
+        }
         timed_out
     });
     if !drained.wait(2, Some(DRAIN)) {
@@ -344,7 +434,7 @@ fn run_step(
         drained.wait(2, Some(Duration::from_secs(1)));
     }
     // Only now, with every kill of the group done, is the leader reaped.
-    *cancel.group.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *cancel.active.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let status = child.wait();
     let take =
         |slot: &Mutex<Output>| std::mem::take(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()));
@@ -444,8 +534,120 @@ mod tests {
         );
         let slow = &response.steps[1];
         assert!(slow.timed_out);
-        assert_eq!(slow.exit_code, 128 + libc::SIGKILL as i64);
+        assert_eq!(slow.exit_code, 128 + libc::SIGTERM as i64);
         assert!(slow.duration_ms < 10_000, "{}", slow.duration_ms);
+    }
+
+    #[test]
+    fn sigterm_grace_lets_handlers_flush_and_escalates_to_sigkill_for_stubborn_processes() {
+        let base = std::env::temp_dir().join(format!("forge-exec-grace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let flushed_marker = base.join("flushed");
+        let ready_fifo = base.join("ready");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&ready_fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let login = Login {
+            home: base.to_str().unwrap().into(),
+            user: "tester".into(),
+            path: "/usr/local/bin:/usr/bin:/bin".into(),
+            rg: None,
+        };
+
+        // 1. On timeout, a SIGTERM-handling process gets a grace window to flush output & exit.
+        let trap_timeout = ExecRequest {
+            root: String::new(),
+            steps: vec![Step {
+                timeout_ms: Some(150),
+                ..step(&[
+                    "sh",
+                    "-c",
+                    &format!(
+                        "trap 'printf flushed; printf ok > {}; exit 0' TERM; sleep 30 & wait $!",
+                        flushed_marker.display()
+                    ),
+                ])
+            }],
+            ..ExecRequest::default()
+        };
+        let resp = handle_with_grace(
+            &login,
+            &trap_timeout,
+            &Cancel::default(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(!resp.ok, "timed-out step must not report ok");
+        assert!(resp.steps[0].timed_out);
+        assert_eq!(resp.steps[0].exit_code, 0);
+        assert_eq!(resp.steps[0].stdout, "flushed");
+        assert_eq!(
+            std::fs::read_to_string(&flushed_marker).unwrap_or_default(),
+            "ok"
+        );
+
+        // 2. On cancel, a SIGTERM-handling process flushes and exits cleanly before SIGKILL.
+        let cancel_marker = base.join("cancelled-flush");
+        let cancel = Arc::new(Cancel::default());
+        let cancel_trigger = Arc::clone(&cancel);
+        let fifo_reader = ready_fifo.clone();
+        let trigger = std::thread::spawn(move || {
+            // Wait until the shell has installed its SIGTERM trap and signalled readiness.
+            let _ = std::fs::read(&fifo_reader);
+            cancel_trigger.cancel();
+        });
+        let trap_cancel = ExecRequest {
+            root: String::new(),
+            steps: vec![step(&[
+                "sh",
+                "-c",
+                &format!(
+                    "trap 'printf clean-cancel > {}; exit 0' TERM; printf ready > {}; sleep 30 & wait $!",
+                    cancel_marker.display(),
+                    ready_fifo.display()
+                ),
+            ])],
+            ..ExecRequest::default()
+        };
+        let cancel_resp =
+            handle_with_grace(&login, &trap_cancel, &cancel, Duration::from_secs(2)).unwrap();
+        trigger.join().unwrap();
+        assert_eq!(cancel_resp.steps[0].exit_code, 0);
+        assert_eq!(
+            cancel_resp.steps[0].error.as_ref().map(|e| e.code.as_str()),
+            Some("cancelled")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cancel_marker).unwrap_or_default(),
+            "clean-cancel"
+        );
+
+        // 3. A process that ignores SIGTERM is escalated to SIGKILL after the grace window.
+        let stubborn = ExecRequest {
+            root: String::new(),
+            steps: vec![Step {
+                timeout_ms: Some(100),
+                ..step(&["sh", "-c", "trap '' TERM; sleep 30"])
+            }],
+            ..ExecRequest::default()
+        };
+        let stubborn_resp = handle_with_grace(
+            &login,
+            &stubborn,
+            &Cancel::default(),
+            Duration::from_millis(150),
+        )
+        .unwrap();
+        assert!(stubborn_resp.steps[0].timed_out);
+        assert_eq!(stubborn_resp.steps[0].exit_code, 128 + libc::SIGKILL as i64);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

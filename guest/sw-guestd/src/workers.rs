@@ -9,13 +9,19 @@ use crate::fsys;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, Write};
+use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use sw_guest_protocol::v2::{self, CANCEL, FAILURE, Failure, RESULT};
+
+/// How long one frame write to a workspace worker may block before the worker is treated as
+/// wedged and closed.
+const WRITE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Where a worker's replies go: a v2 session's connection. It never blocks the relay, which
 /// every session of the user shares.
@@ -109,6 +115,8 @@ fn spawn(user: &str) -> Result<Arc<Worker>, Failure> {
         )
     };
     let (ours, theirs) = UnixStream::pair().map_err(unavailable)?;
+    ours.set_write_timeout(Some(WRITE_DEADLINE))
+        .map_err(unavailable)?;
     #[expect(
         clippy::disallowed_methods,
         reason = "home(process): the agent starts its own workspace worker"
@@ -167,6 +175,16 @@ fn spawn(user: &str) -> Result<Arc<Worker>, Failure> {
 }
 
 impl Worker {
+    #[cfg(test)]
+    pub(crate) fn for_test(writer: UnixStream) -> Arc<Self> {
+        Arc::new(Self {
+            writer: Mutex::new(writer),
+            routes: Mutex::new(HashMap::new()),
+            next: AtomicU32::new(1),
+            dead: AtomicBool::new(false),
+        })
+    }
+
     fn routes(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Route>> {
         self.routes.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -199,6 +217,11 @@ impl Worker {
         if let Err(e) = self.send(ours, v2::CALL, message) {
             self.routes().remove(&ours);
             self.dead.store(true, Ordering::SeqCst);
+            let _ = self
+                .writer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .shutdown(Shutdown::Both);
             return Err(Failure::new(
                 "worker_unavailable",
                 format!("relay to the workspace worker: {e}"),

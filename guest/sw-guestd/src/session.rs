@@ -12,7 +12,7 @@ use crate::sys::{self, SharedFd};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -20,6 +20,8 @@ pub(crate) const PROTOCOL: i64 = 1;
 pub(crate) const NO_CORE_CAPABILITY: &str = "process-dumps-disabled-v1";
 const HANDSHAKE: Duration = Duration::from_secs(5);
 const WAIT_DELAY: Duration = Duration::from_secs(2);
+/// Coyote-time grace window after `SIGTERM` before escalating to `SIGKILL`.
+pub(crate) const TERM_GRACE: Duration = Duration::from_secs(1);
 const COPY_BUFFER: usize = 32 << 10;
 
 /// The direct child, and whether it has been reaped. Signals go to its
@@ -29,11 +31,13 @@ const COPY_BUFFER: usize = 32 << 10;
 struct Child {
     pid: Option<libc::pid_t>,
     reaped: bool,
+    term_sent: bool,
 }
 
 pub(crate) struct Session {
     conn: Conn,
     child: Mutex<Child>,
+    child_changed: Condvar,
     cancelled: AtomicBool,
 }
 
@@ -42,16 +46,56 @@ impl Session {
         Arc::new(Self {
             conn: Conn::new(fd),
             child: Mutex::new(Child::default()),
+            child_changed: Condvar::new(),
             cancelled: AtomicBool::new(false),
         })
     }
 
-    /// Ends the operation: closes the connection and kills the command's
-    /// process group, as cancelling the Go agent's context does.
-    pub(crate) fn cancel(&self) {
+    /// Starts graceful cancellation without blocking: closes the connection and sends `SIGTERM`
+    /// once to the unreaped child process group.
+    pub(crate) fn begin_cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         self.conn.shutdown();
+        self.signal_term_once();
+    }
+
+    /// Escalates immediately to `SIGKILL` on any unreaped child process group.
+    pub(crate) fn force_kill(&self) {
         self.signal(libc::SIGKILL);
+    }
+
+    /// Ends the operation: closes the connection, sends `SIGTERM` to the command's process group,
+    /// waits up to [`TERM_GRACE`] for it to exit cleanly, and escalates to `SIGKILL` if it stays
+    /// alive.
+    pub(crate) fn cancel(&self) {
+        self.cancel_with_grace(TERM_GRACE);
+    }
+
+    fn cancel_with_grace(&self, grace: Duration) {
+        self.begin_cancel();
+        let child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if child.pid.is_none() || child.reaped {
+            return;
+        }
+        let (child, _) = self
+            .child_changed
+            .wait_timeout_while(child, grace, |c| !c.reaped)
+            .unwrap_or_else(|e| e.into_inner());
+        if let (Some(pid), false) = (child.pid, child.reaped) {
+            // SAFETY: kill takes only integers; the process group is the unreaped child's, so its ID
+            // has not been reused.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+    }
+
+    fn signal_term_once(&self) {
+        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(pid), false, false) = (child.pid, child.reaped, child.term_sent) {
+            child.term_sent = true;
+            // SAFETY: kill takes only integers; the process group is the unreaped child's, so its ID
+            // has not been reused.
+            unsafe { libc::kill(-pid, libc::SIGTERM) };
+        }
     }
 
     fn signal(&self, signal: libc::c_int) {
@@ -154,9 +198,10 @@ impl Session {
             let Some(streams) = started else {
                 return self.refuse_start("guest command could not start\n");
             };
-            // A cancellation that arrived while the command started kills it now.
+            // A cancellation that arrived while the command started signals it now; the reader
+            // thread observes the closed connection and escalates to SIGKILL after TERM_GRACE.
             if self.cancelled.load(Ordering::SeqCst) {
-                self.signal(libc::SIGKILL);
+                self.signal_term_once();
             }
             let reader = {
                 let session = Arc::clone(self);
@@ -274,6 +319,7 @@ impl Session {
             }
         }
         self.child.lock().unwrap_or_else(|e| e.into_inner()).reaped = true;
+        self.child_changed.notify_all();
         let mut status = 0;
         loop {
             // SAFETY: waitpid writes one live int.
@@ -489,5 +535,104 @@ mod tests {
     #[test]
     fn boot_identity_is_trimmed_as_go_trims_it() {
         assert_eq!(trim_space(b"\t id \n"), b"id");
+    }
+
+    #[test]
+    fn cancel_sends_sigterm_grace_window_before_escalating_to_sigkill() {
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt;
+
+        let base = std::env::temp_dir().join(format!("forge-session-grace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. A child that traps SIGTERM gets a grace window to flush and exit cleanly.
+        let flushed = base.join("flushed");
+        let ready = base.join("ready");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&ready)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (server, _client) = UnixStream::pair().unwrap();
+        let session = Session::new(OwnedFd::from(server));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test: spawns a process group child to exercise Session::cancel_with_grace"
+        )]
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            &format!(
+                "trap 'printf flushed > {}; exit 0' TERM; printf ok > {}; sleep 30 & wait $!",
+                flushed.display(),
+                ready.display()
+            ),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+        #[expect(
+            clippy::zombie_processes,
+            reason = "test: reaped by Session::wait_child via libc::waitpid"
+        )]
+        let child = cmd.spawn().unwrap();
+        session.child.lock().unwrap().pid = Some(child.id() as libc::pid_t);
+        // Wait until the trap is installed.
+        let _ = std::fs::read(&ready);
+
+        let waiter_session = Arc::clone(&session);
+        let waiter = std::thread::spawn(move || waiter_session.wait_child());
+        session.cancel_with_grace(Duration::from_secs(2));
+        let status = waiter.join().unwrap().expect("child reaped");
+        assert!(libc::WIFEXITED(status), "expected clean exit, got {status}");
+        assert_eq!(libc::WEXITSTATUS(status), 0);
+        assert_eq!(std::fs::read_to_string(&flushed).unwrap(), "flushed");
+
+        // 2. A child that ignores SIGTERM is escalated to SIGKILL after the grace window.
+        let (server2, _client2) = UnixStream::pair().unwrap();
+        let session2 = Session::new(OwnedFd::from(server2));
+        let ready2 = base.join("ready2");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&ready2)
+                .status()
+                .unwrap()
+                .success()
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test: spawns a SIGTERM-ignoring child to verify SIGKILL escalation"
+        )]
+        let mut cmd2 = std::process::Command::new("sh");
+        cmd2.args([
+            "-c",
+            &format!("trap '' TERM; printf ok > {}; sleep 30", ready2.display()),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+        #[expect(
+            clippy::zombie_processes,
+            reason = "test: reaped by Session::wait_child via libc::waitpid"
+        )]
+        let child2 = cmd2.spawn().unwrap();
+        session2.child.lock().unwrap().pid = Some(child2.id() as libc::pid_t);
+        let _ = std::fs::read(&ready2);
+
+        let waiter_session2 = Arc::clone(&session2);
+        let waiter2 = std::thread::spawn(move || waiter_session2.wait_child());
+        session2.cancel_with_grace(Duration::from_millis(150));
+        let status2 = waiter2.join().unwrap().expect("stubborn child reaped");
+        assert!(
+            libc::WIFSIGNALED(status2) && libc::WTERMSIG(status2) == libc::SIGKILL,
+            "expected SIGKILL escalation, got {status2}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
