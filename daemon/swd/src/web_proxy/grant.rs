@@ -292,16 +292,18 @@ impl GrantManager {
     }
 
     fn to_active(&self, g: &StoredGrant, now: Timestamp) -> ActiveGrant {
+        let cold_cache = self.proxy.state().known.is_empty();
         let stale = now >= g.expires_at
-            || self
-                .proxy
-                .ingress_snapshot(&self.authority)
-                .endpoints
-                .iter()
-                .find(|ep| ep.machine == g.machine && ep.port == g.port)
-                .is_none_or(|ep| {
-                    ep.state != "running" || ep.machine_generation != g.machine_generation
-                });
+            || (!cold_cache
+                && self
+                    .proxy
+                    .ingress_snapshot(&self.authority)
+                    .endpoints
+                    .iter()
+                    .find(|ep| ep.machine == g.machine && ep.port == g.port)
+                    .is_none_or(|ep| {
+                        ep.state != "running" || ep.machine_generation != g.machine_generation
+                    }));
         ActiveGrant {
             key: format!("{}/{}", self.authority, g.grant_id),
             grant_id: g.grant_id.clone(),

@@ -167,16 +167,18 @@ impl ShareManager {
     }
 
     fn to_active(&self, s: &StoredShare, now: Timestamp) -> ActiveShare {
+        let cold_cache = self.proxy.state().known.is_empty();
         let stale = now >= s.expires_at
-            || self
-                .proxy
-                .ingress_snapshot(&self.authority)
-                .endpoints
-                .iter()
-                .find(|ep| ep.machine == s.machine && ep.port == s.port)
-                .is_none_or(|ep| {
-                    ep.state != "running" || ep.machine_generation != s.machine_generation
-                });
+            || (!cold_cache
+                && self
+                    .proxy
+                    .ingress_snapshot(&self.authority)
+                    .endpoints
+                    .iter()
+                    .find(|ep| ep.machine == s.machine && ep.port == s.port)
+                    .is_none_or(|ep| {
+                        ep.state != "running" || ep.machine_generation != s.machine_generation
+                    }));
         ActiveShare {
             key: format!("{}/{}", self.authority, s.share_id),
             share_id: s.share_id.clone(),

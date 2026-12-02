@@ -319,24 +319,29 @@ async fn share_recovers_live_listener_across_swd_restart_without_zombie_502() {
         .unwrap();
     let share_id = outcome.share.share_id.clone();
     let original_addr = first.local_addr(&share_id).expect("original addr");
-    // Simulate swd restart: drop the first ShareManager (aborting its listeners) and construct a new one.
+    // Simulate swd restart with a COLD WebProxy (no refresh() yet!): eager startup recovery
+    // MUST immediately re-bind the original loopback port without falsely revoking the share.
     drop(first);
     tokio::task::yield_now().await;
 
-    let restarted = ShareManager::new(
-        proxy.clone(),
-        clock.clone(),
+    let (cold_base, _cold_fake, cold_clock) = world(
+        vec![machine_with_gen("int-r", LOCAL, true, "res-r:1")],
+        true,
+    );
+    let cold_proxy = Arc::new(cold_base.with_loopback_guests());
+    let restarted = Arc::new(ShareManager::new(
+        cold_proxy.clone(),
+        cold_clock,
         backend.clone(),
         shares_path.clone(),
         "dmn_local".into(),
-    );
+    ));
+    cold_proxy.set_shares(restarted.clone());
     assert!(restarted.local_addr(&share_id).is_none());
-    let swept = restarted.sweep_expired().await;
-    assert!(swept.revoked_ids.is_empty());
-    assert_eq!(swept.rows.len(), 1);
+    cold_proxy.recover_shares_on_start().await;
     let recovered_addr = restarted
         .local_addr(&share_id)
-        .expect("rebound guarded listener after restart");
+        .expect("rebound guarded listener immediately on cold boot");
     assert_eq!(recovered_addr, original_addr);
     let resp = send_get(recovered_addr, "/hello").await;
     assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
