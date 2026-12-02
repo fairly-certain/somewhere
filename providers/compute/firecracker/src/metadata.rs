@@ -273,6 +273,7 @@ impl Firecracker {
 
     pub(crate) fn resource_of(&self, member: &Member) -> Resource {
         let mut res = resource(member);
+        let observed_version = res.metadata.get("sw.guest_version").cloned();
         if let Some(stored) = self
             .machine_metadata
             .lock()
@@ -282,6 +283,9 @@ impl Firecracker {
             && stored.machine_id.as_deref() == Some(member.observation.machine.id.as_str())
         {
             res.metadata = stored.metadata;
+            if let Some(version) = observed_version {
+                res.metadata.insert("sw.guest_version".into(), version);
+            }
         }
         res
     }

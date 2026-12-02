@@ -218,6 +218,15 @@ pub fn state(word: &str) -> MachineState {
 pub fn resource(member: &Member) -> Resource {
     let observation = &member.observation;
     let name = observation.machine.spec.name.clone();
+    let mut metadata = std::collections::BTreeMap::new();
+    if let Some(version) = observation
+        .guest_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        metadata.insert("sw.guest_version".into(), version.to_owned());
+    }
     Resource {
         id: ResourceId(format!("res_firecracker_{name}")),
         name,
@@ -234,7 +243,7 @@ pub fn resource(member: &Member) -> Resource {
         provenance: Some(member.provenance.clone()),
         channel: observation.broker_channel.clone(),
         address: observation.address.clone(),
-        metadata: Default::default(),
+        metadata,
     }
 }
 
