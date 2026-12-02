@@ -129,7 +129,11 @@ pub(crate) fn configuration(instance: &Instance) -> Option<String> {
     })
 }
 
-async fn capacity_of(instance: &Instance) -> Option<u64> {
+async fn capacity_of(
+    instance: &Instance,
+    economics: Option<&ProviderEconomics>,
+    host_pressure: Option<&HostPressure>,
+) -> Option<u64> {
     if let Some(configured) = instance.placement.capacity_mib {
         return Some(configured);
     }
@@ -138,11 +142,14 @@ async fn capacity_of(instance: &Instance) -> Option<u64> {
     {
         return Some(cap.total_mib);
     }
-    instance
-        .host_pressure
-        .as_ref()
-        .map(|hp| hp.pressure().mem_total_mib)
-        .filter(|&mib| mib > 0)
+    let is_local_free =
+        economics.is_some_and(|e| e.billing_model == sw_compute::BillingModel::LocalFree);
+    if is_local_free {
+        return host_pressure
+            .map(|hp| hp.mem_total_mib)
+            .filter(|&mib| mib > 0);
+    }
+    None
 }
 
 fn is_running_machine_row(row: &Value) -> bool {
@@ -226,7 +233,6 @@ impl Observe {
                         .get(&id)
                         .cloned()
                         .unwrap_or_else(|| Ledger::empty(&id));
-                    let total = capacity_of(instance).await;
                     let (economics, auth_error) = match &instance.economics {
                         Some(econ) => match econ.observe().await {
                             Ok(e) => (Some(e), None),
@@ -245,6 +251,8 @@ impl Observe {
                         economics.as_ref().and_then(|e| e.data_locality.as_ref()),
                     );
                     let host_pressure = instance.host_pressure.as_ref().map(|hp| hp.pressure());
+                    let total =
+                        capacity_of(instance, economics.as_ref(), host_pressure.as_ref()).await;
                     let catalog_only = instance.placement.catalog_only;
                     let active = !catalog_only
                         && !matches!(health, Health::Unavailable | Health::Misconfigured);
