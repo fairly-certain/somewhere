@@ -35,6 +35,8 @@ fn split_http_response(raw: &str) -> (&str, &str) {
 async fn dev_sso_persona_signs_eddsa_jwt_strips_spoofed_headers_and_isolates_agent_grants() {
     let dir = tempfile::tempdir().unwrap();
     let personas_yaml = dir.path().join("personas.yaml");
+    let state_path = dir.path().join("ingress-personas.json");
+    let key_path = dir.path().join("ingress-oidc-key.pem");
     std::fs::write(
         &personas_yaml,
         r#"version: 1
@@ -90,10 +92,30 @@ personas:
     let personas = Arc::new(PersonaManager::new(
         proxy.clone(),
         clock.clone(),
-        personas_yaml,
-        dir.path().join("ingress-personas.json"),
+        personas_yaml.clone(),
+        state_path.clone(),
         "workstation".into(),
     ));
+    // Hardening 6: signing key persists at 0600 and preserves kid/JWKS across PersonaManager restart.
+    assert!(key_path.exists(), "OIDC signing key must persist on disk");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "OIDC signing key must be 0600, got {mode:o}");
+    }
+    let reloaded_personas = PersonaManager::new(
+        proxy.clone(),
+        clock.clone(),
+        personas_yaml.clone(),
+        state_path,
+        "workstation".into(),
+    );
+    assert_eq!(
+        personas.jwks_document(),
+        reloaded_personas.jwks_document(),
+        "persisted OIDC key must keep kid and JWKS stable across swd restarts"
+    );
     let grants = Arc::new(
         GrantManager::new(
             proxy.clone(),
@@ -217,7 +239,28 @@ personas:
     assert_eq!(payload_json["persona"], "admin");
     assert_eq!(payload_json["tenant_id"], "tenant-alpha");
     assert_eq!(payload_json["acting_principal"], "alice@workstation");
-    assert_eq!(URL_SAFE_NO_PAD.decode(parts[2]).unwrap().len(), 64);
+    let sig_bytes = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+    assert_eq!(sig_bytes.len(), 64);
+    // Cryptographically verify the Ed25519 JWT signature matches the persisted keypair & JWK x.
+    let reloaded_key = ssh_key::PrivateKey::read_openssh_file(&key_path).unwrap();
+    assert_eq!(
+        reloaded_key
+            .key_data()
+            .ed25519()
+            .unwrap()
+            .public
+            .0
+            .as_slice(),
+        pub_raw.as_slice()
+    );
+    fn expected_sig<K: ssh_key::SigningKey>(k: &K, msg: &[u8]) -> Vec<u8> {
+        k.try_sign(msg).unwrap().as_bytes().to_vec()
+    }
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    assert_eq!(
+        sig_bytes,
+        expected_sig(&reloaded_key, signing_input.as_bytes())
+    );
 
     // /__sw_oidc/userinfo returns the active human persona claims.
     let ui_raw = send_raw(
@@ -345,6 +388,36 @@ personas:
     assert_eq!(ro_payload["persona"], "readonly");
     assert_eq!(ro_payload["acting_principal"], "agent:claude/session-ro");
     assert_eq!(ro_payload["grant_id"], ro_grant.grant.grant_id);
+
+    // 6b. Hardening 3 (fail-closed): flipping `readonly` to `agent_allowed: false` in personas.yaml
+    //     immediately causes the active persona-scoped grant to fail closed with 410 Gone.
+    std::fs::write(
+        &personas_yaml,
+        r#"version: 1
+personas:
+  admin:
+    sub: "dev-admin-1"
+    roles: ["admin"]
+    agent_allowed: false
+  readonly:
+    sub: "dev-readonly-1"
+    roles: ["viewer"]
+    agent_allowed: false
+"#,
+    )
+    .unwrap();
+    let revoked_persona_raw = send_raw(
+        proxy_addr,
+        &format!(
+            "GET /echo HTTP/1.1\r\nHost: {mux_host}\r\nCookie: {GRANT_COOKIE_NAME}={}\r\nConnection: close\r\n\r\n",
+            ro_grant.token
+        ),
+    )
+    .await;
+    assert!(
+        revoked_persona_raw.starts_with("HTTP/1.1 410 Gone"),
+        "disallowed persona mid-grant must fail closed with 410 Gone, got:\n{revoked_persona_raw}"
+    );
 
     // 7. Recreating the VM with a new Generation immediately stops injecting the human persona.
     *machines.machines.lock().unwrap() = vec![machine_with_gen("int-4b", LOCAL, true, "gen-4b-2")];

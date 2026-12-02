@@ -17,29 +17,29 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use sw_compute::Clock;
-use sw_family_ingress::HostRewrite as IngressHostRewrite;
+use sw_family_ingress::{HostRewrite as IngressHostRewrite, ShareScope};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use super::host::ParsedHost;
+use super::persona_auth::strip_trusted_headers;
 use super::proxy::WebProxy;
 use super::routes::HostRewrite;
 use super::serve::{CONNECT_TIMEOUT, HEADER_TIMEOUT, Pool, connect, forward_stream, within};
 use super::share::StoredShare;
 
-/// Exact dev-introspection path prefixes blocked on shared previews by default.
-const BLOCKED_DEV_PREFIXES: &[&str] = &[
+/// Sensitive secret, filesystem, admin, and internal control paths blocked on ALL shares when
+/// `block_dev_paths` is enabled (both `tailnet` and `public`).
+const BLOCKED_SENSITIVE_PREFIXES: &[&str] = &[
     "/.env",
     "/.git",
-    "/__vite_ping",
-    "/@vite",
     "/@fs",
-    "/@id",
-    "/@react-refresh",
+    "/__open-in-editor",
     "/__debug",
     "/__sw_wake",
     "/__sw_grant",
+    "/__sw_oidc",
     "/actuator",
     "/swagger",
     "/swagger-ui",
@@ -49,6 +49,10 @@ const BLOCKED_DEV_PREFIXES: &[&str] = &[
     "/_profiler",
     "/rails/info",
 ];
+
+/// Vite/React HMR browser runtime shims: allowed on `tailnet` shares so dev SPAs boot cleanly
+/// on phones/tablets without disabling the sensitive-path filter, and blocked on `public` shares.
+const BLOCKED_PUBLIC_HMR_PREFIXES: &[&str] = &["/__vite_ping", "/@vite", "/@id", "/@react-refresh"];
 
 fn hex_val(b: u8) -> Option<u8> {
     match b {
@@ -62,7 +66,8 @@ fn hex_val(b: u8) -> Option<u8> {
 /// Decodes `%XX` hex escapes and collapses repeated `/` so encoded traversal/dev paths like
 /// `/%2eenv` or `//actuator/env` cannot bypass [`is_blocked_dev_path`].
 pub(crate) fn normalize_path_for_filter(raw: &str) -> String {
-    let bytes = raw.as_bytes();
+    let without_query = raw.split('?').next().unwrap_or(raw);
+    let bytes = without_query.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -99,14 +104,29 @@ pub(crate) fn normalize_path_for_filter(raw: &str) -> String {
     }
 }
 
-/// Returns true when `raw_path` matches a blocked dev-introspection or secret-bearing path.
-pub(crate) fn is_blocked_dev_path(raw_path: &str) -> bool {
-    let path = normalize_path_for_filter(raw_path);
-    BLOCKED_DEV_PREFIXES.iter().any(|prefix| {
+fn matches_prefixes(path: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|prefix| {
         path == *prefix
             || path.starts_with(&format!("{prefix}/"))
             || (*prefix == "/.env" && path.starts_with("/.env."))
     })
+}
+
+/// Returns true when `raw_path` matches a blocked dev-introspection or secret-bearing path for
+/// `scope` (`tailnet` permits Vite browser runtime shims while still blocking sensitive paths;
+/// `public` blocks both).
+pub(crate) fn is_blocked_dev_path_for_scope(raw_path: &str, scope: ShareScope) -> bool {
+    let path = normalize_path_for_filter(raw_path);
+    if matches_prefixes(&path, BLOCKED_SENSITIVE_PREFIXES) {
+        return true;
+    }
+    matches!(scope, ShareScope::Public) && matches_prefixes(&path, BLOCKED_PUBLIC_HMR_PREFIXES)
+}
+
+/// Strict (public-scope) check matching every sensitive and HMR dev-introspection prefix.
+#[cfg(test)]
+pub(crate) fn is_blocked_dev_path(raw_path: &str) -> bool {
+    is_blocked_dev_path_for_scope(raw_path, ShareScope::Public)
 }
 
 fn plain(status: StatusCode, text: impl Into<String>) -> Response<Body> {
@@ -182,12 +202,15 @@ async fn handle_share_request(
     share: StoredShare,
     peer: SocketAddr,
     pool: Pool,
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
 ) -> Response<Body> {
+    // Unconditionally strip trusted-proxy identity headers so external share viewers can never
+    // spoof X-Somewhere-JWT / X-Somewhere-Persona / X-Somewhere-Grant-* headers.
+    strip_trusted_headers(req.headers_mut());
     if clock.now() >= share.expires_at {
         return plain(StatusCode::GONE, "ingress share has expired");
     }
-    if share.block_dev_paths && is_blocked_dev_path(req.uri().path()) {
+    if share.block_dev_paths && is_blocked_dev_path_for_scope(req.uri().path(), share.scope) {
         return plain(
             StatusCode::FORBIDDEN,
             "path blocked by ingress share dev-introspection filter",

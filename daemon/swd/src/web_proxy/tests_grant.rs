@@ -92,20 +92,60 @@ async fn grant_redeems_cookie_enforces_method_path_generation_and_never_persists
         .unwrap()
         .to_str()
         .unwrap();
-    assert!(set_cookie.contains(&format!("{GRANT_COOKIE_NAME}={}", issued.token)));
+    // Redemption exchanges the one-time `swg_*` bootstrap token for a distinct `sws_*` session cookie.
+    let session_token = set_cookie
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix(&format!("{GRANT_COOKIE_NAME}="))
+        .expect("cookie value")
+        .to_owned();
+    assert!(
+        session_token.starts_with("sws_"),
+        "expected sws_ session cookie, got {set_cookie}"
+    );
+    assert_ne!(session_token, issued.token);
     assert!(set_cookie.contains("HttpOnly"));
     assert!(
         !set_cookie.to_ascii_lowercase().contains("domain="),
         "grant cookie must be host-only: {set_cookie}"
     );
 
-    // Cookie-authenticated GET /app/dashboard succeeds and strips the grant cookie before guest.
+    // Neither bootstrap nor session token may appear in plaintext on disk.
+    let disk_after_redeem = std::fs::read_to_string(&grants_path).unwrap();
+    assert!(!disk_after_redeem.contains(&issued.token));
+    assert!(!disk_after_redeem.contains(&session_token));
+
+    // Replaying the one-time `/__sw_grant` bootstrap URL returns 410 Gone, and presenting the
+    // consumed `swg_*` bootstrap token directly as a cookie returns 401 Unauthorized.
+    let GrantIntercept::Answered(replay_resp) = mgr
+        .intercept("int-4a", 30000, &Method::GET, &redeem_uri, &empty_headers)
+        .await
+    else {
+        panic!("expected 410 on bootstrap token replay");
+    };
+    assert_eq!(replay_resp.status(), StatusCode::GONE);
+
+    let mut consumed_headers = HeaderMap::new();
+    consumed_headers.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&format!("{GRANT_COOKIE_NAME}={}", issued.token)).unwrap(),
+    );
+    let GrantIntercept::Answered(consumed_resp) = mgr
+        .intercept("int-4a", 30000, &Method::GET, &uri_app, &consumed_headers)
+        .await
+    else {
+        panic!("expected 401 when presenting consumed swg_ bootstrap token");
+    };
+    assert_eq!(consumed_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Cookie-authenticated GET /app/dashboard succeeds with the minted `sws_*` session cookie and
+    // strips the grant cookie before forwarding to the guest.
     let mut browser_headers = HeaderMap::new();
     browser_headers.insert(
         header::COOKIE,
         HeaderValue::from_str(&format!(
-            "app_session=keepme; {GRANT_COOKIE_NAME}={}",
-            issued.token
+            "app_session=keepme; {GRANT_COOKIE_NAME}={session_token}"
         ))
         .unwrap(),
     );
@@ -137,7 +177,7 @@ async fn grant_redeems_cookie_enforces_method_path_generation_and_never_persists
     let mut cookie_only = HeaderMap::new();
     cookie_only.insert(
         header::COOKIE,
-        HeaderValue::from_str(&format!("{GRANT_COOKIE_NAME}={}", issued.token)).unwrap(),
+        HeaderValue::from_str(&format!("{GRANT_COOKIE_NAME}={session_token}")).unwrap(),
     );
     let GrantIntercept::Answered(post_resp) = mgr
         .intercept("int-4a", 30000, &Method::POST, &uri_app, &cookie_only)

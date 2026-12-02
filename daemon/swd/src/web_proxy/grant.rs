@@ -47,6 +47,10 @@ struct StoredGrant {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     persona: Option<String>,
     token_sha256: String,
+    #[serde(default)]
+    redeemed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_sha256: Option<String>,
     created_at: Timestamp,
     expires_at: Timestamp,
 }
@@ -81,16 +85,24 @@ fn sha256_token(token: &str) -> String {
     out
 }
 
-fn generate_token() -> String {
+fn generate_prefixed_token(prefix: &str) -> String {
     use rand::Rng as _;
     let mut bytes = [0u8; 32];
     rand::make_rng::<rand::rngs::StdRng>().fill_bytes(&mut bytes);
-    let mut out = String::with_capacity(4 + 64);
-    out.push_str("swg_");
+    let mut out = String::with_capacity(prefix.len() + 64);
+    out.push_str(prefix);
     for b in bytes {
         out.push_str(&format!("{b:02x}"));
     }
     out
+}
+
+fn generate_token() -> String {
+    generate_prefixed_token("swg_")
+}
+
+fn generate_session_token() -> String {
+    generate_prefixed_token("sws_")
 }
 
 fn plain(status: StatusCode, text: impl Into<String>) -> Response<Body> {
@@ -117,12 +129,16 @@ fn path_matches_prefix(raw_path: &str, prefix: &str) -> bool {
     path == trimmed || path.starts_with(&format!("{trimmed}/"))
 }
 
+fn is_grant_token(s: &str) -> bool {
+    s.starts_with("swg_") || s.starts_with("sws_")
+}
+
 fn extract_grant_token(headers: &HeaderMap) -> Option<String> {
     if let Some(val) = headers
         .get(GRANT_HEADER_NAME)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|s| s.starts_with("swg_"))
+        .filter(|s| is_grant_token(s))
     {
         return Some(val.to_owned());
     }
@@ -134,7 +150,7 @@ fn extract_grant_token(headers: &HeaderMap) -> Option<String> {
             .strip_prefix("Bearer ")
             .or_else(|| auth.trim().strip_prefix("bearer "))
             .map(str::trim)
-            .filter(|s| s.starts_with("swg_"))
+            .filter(|s| is_grant_token(s))
     {
         return Some(tok.to_owned());
     }
@@ -145,7 +161,7 @@ fn extract_grant_token(headers: &HeaderMap) -> Option<String> {
         for pair in text.split(';') {
             let trimmed = pair.trim();
             if let Some(val) = trimmed.strip_prefix(&format!("{GRANT_COOKIE_NAME}="))
-                && val.starts_with("swg_")
+                && is_grant_token(val)
             {
                 return Some(val.to_owned());
             }
@@ -385,6 +401,8 @@ impl GrantManager {
             path_prefixes: req.path_prefixes,
             persona: validated_persona,
             token_sha256,
+            redeemed: false,
+            session_sha256: None,
             created_at: now,
             expires_at,
         };
@@ -456,7 +474,12 @@ impl GrantManager {
         let digest = sha256_token(&token);
         let record = {
             let map = self.lock_grants();
-            map.values().find(|g| g.token_sha256 == digest).cloned()
+            map.values()
+                .find(|g| {
+                    g.session_sha256.as_deref() == Some(digest.as_str())
+                        || (!g.redeemed && g.token_sha256 == digest)
+                })
+                .cloned()
         };
         let Some(grant) = record else {
             return GrantIntercept::Answered(plain(
@@ -533,6 +556,12 @@ impl GrantManager {
         let Some(grant) = record else {
             return plain(StatusCode::UNAUTHORIZED, "invalid or revoked ingress grant");
         };
+        if grant.redeemed {
+            return plain(
+                StatusCode::GONE,
+                "ingress grant bootstrap token was already redeemed",
+            );
+        }
         if grant.machine != machine || grant.port != port {
             return plain(
                 StatusCode::FORBIDDEN,
@@ -552,9 +581,28 @@ impl GrantManager {
                 );
             }
         }
+        // Single-use bootstrap exchange: atomically consume `swg_*` and mint a distinct `sws_*`
+        // session cookie so replaying the bootstrap token from logs/history/journal returns 410.
+        let session_token = generate_session_token();
+        let session_digest = sha256_token(&session_token);
+        {
+            let mut map = self.lock_grants();
+            let Some(entry) = map.get_mut(&grant.grant_id) else {
+                return plain(StatusCode::UNAUTHORIZED, "invalid or revoked ingress grant");
+            };
+            if entry.redeemed {
+                return plain(
+                    StatusCode::GONE,
+                    "ingress grant bootstrap token was already redeemed",
+                );
+            }
+            entry.redeemed = true;
+            entry.session_sha256 = Some(session_digest);
+            self.save(&map);
+        }
         let max_age = grant.expires_at.duration_since(now).as_secs().max(1);
         let cookie = format!(
-            "{GRANT_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}"
+            "{GRANT_COOKIE_NAME}={session_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}"
         );
         let next = extract_query_param(uri.query(), "next")
             .filter(|n| n.starts_with('/') && !n.starts_with("//"))

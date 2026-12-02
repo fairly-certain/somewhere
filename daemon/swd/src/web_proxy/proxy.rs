@@ -193,6 +193,7 @@ pub struct WebProxy {
     pub(super) peer_dialer: OnceLock<Arc<dyn PeerDialer>>,
     pub(super) cloud_resolver: OnceLock<Arc<dyn CloudResolver>>,
     pub(super) wake_controller: OnceLock<Arc<dyn WakeController>>,
+    pub(super) shares: OnceLock<Arc<super::share::ShareManager>>,
     pub(super) grants: OnceLock<Arc<super::grant::GrantManager>>,
     pub(super) personas: OnceLock<Arc<super::persona::PersonaManager>>,
     pub(super) wake_secret: [u8; 32],
@@ -248,10 +249,15 @@ impl WebProxy {
             peer_dialer: OnceLock::new(),
             cloud_resolver: OnceLock::new(),
             wake_controller: OnceLock::new(),
+            shares: OnceLock::new(),
             grants: OnceLock::new(),
             personas: OnceLock::new(),
             wake_secret,
         }
+    }
+
+    pub(crate) fn set_shares(&self, shares: Arc<super::share::ShareManager>) {
+        let _ = self.shares.set(shares);
     }
 
     pub(crate) fn set_grants(&self, grants: Arc<super::grant::GrantManager>) {

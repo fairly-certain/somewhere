@@ -75,6 +75,16 @@ pub(crate) struct ShareManager {
     next_seq: Mutex<u64>,
 }
 
+impl WebProxy {
+    /// Re-binds persisted non-expired share listeners eagerly when the proxy starts serving so
+    /// external Tailscale/Cloudflare/Wildcard shares avoid waiting for the 30s recurring sweep.
+    pub(super) async fn recover_shares_on_start(&self) {
+        if let Some(shares) = self.shares.get() {
+            let _ = shares.sweep_expired().await;
+        }
+    }
+}
+
 impl ShareManager {
     pub(crate) fn new(
         proxy: Arc<WebProxy>,

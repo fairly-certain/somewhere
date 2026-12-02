@@ -105,11 +105,21 @@ pub(super) async fn apply_proxy_auth(
     let personas = proxy.personas.get()?;
     let resolved = match grant_context {
         // Agent grant session: strictly isolated — uses ONLY the grant's persona (if any),
-        // never inheriting a human's active machine persona.
-        Some((grant_id, agent_principal, Some(persona_name), machine_generation)) => personas
-            .resolve_persona(&persona_name, true)
-            .ok()
-            .map(|spec| (spec, machine_generation, agent_principal, Some(grant_id))),
+        // never inheriting a human's active machine persona. Fail closed with 410 Gone if a
+        // persona-scoped grant's persona was removed or flipped to agent_allowed: false.
+        Some((grant_id, agent_principal, Some(persona_name), machine_generation)) => {
+            match personas.resolve_persona(&persona_name, true) {
+                Ok(spec) => Some((spec, machine_generation, agent_principal, Some(grant_id))),
+                Err(err) => {
+                    return Some(json_response(
+                        StatusCode::GONE,
+                        json!({
+                            "error": format!("ingress grant persona is no longer permitted: {err}")
+                        }),
+                    ));
+                }
+            }
+        }
         Some((_grant_id, _agent_principal, None, _machine_generation)) => None,
         // Human desktop session: uses the active Generation-bound machine persona binding.
         None => personas

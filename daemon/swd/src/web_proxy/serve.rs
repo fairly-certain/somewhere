@@ -142,6 +142,7 @@ impl WebProxy {
         let mut closers: BTreeMap<u16, Vec<oneshot::Sender<()>>> = BTreeMap::new();
         let mut mux_closers: Vec<oneshot::Sender<()>> = Vec::new();
         let follow = async {
+            self.recover_shares_on_start().await;
             while let Some(change) = changes.recv().await {
                 match change {
                     Change::Open(port, listeners) => {

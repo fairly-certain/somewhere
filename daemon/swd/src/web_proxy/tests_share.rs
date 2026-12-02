@@ -14,7 +14,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::share::{ShareBackend, ShareManager};
-use super::share_proxy::is_blocked_dev_path;
+use super::share_proxy::{is_blocked_dev_path, is_blocked_dev_path_for_scope};
 use super::tests::{LOCAL, files, machine_with_gen, world};
 
 #[derive(Default)]
@@ -75,14 +75,49 @@ fn dev_introspection_path_filter_blocks_encoded_and_raw_dev_paths() {
         "/%2egit/HEAD",
         "/@vite/client",
         "/@fs/etc/passwd",
+        "/__open-in-editor?file=foo",
         "/__vite_ping",
         "/__sw_wake",
+        "/__sw_grant",
+        "/__sw_oidc/jwks.json",
         "/actuator/env",
         "//ACTUATOR/health",
         "/swagger-ui/index.html",
         "/debug/pprof/heap",
     ] {
-        assert!(is_blocked_dev_path(blocked), "must block {blocked}");
+        assert!(
+            is_blocked_dev_path(blocked),
+            "must block {blocked} on public"
+        );
+    }
+    // Tailnet shares allow Vite browser runtime shims while still blocking sensitive paths.
+    for tailnet_allowed in [
+        "/@vite/client",
+        "/@react-refresh",
+        "/@id/dep",
+        "/__vite_ping",
+    ] {
+        assert!(
+            !is_blocked_dev_path_for_scope(tailnet_allowed, ShareScope::Tailnet),
+            "tailnet share must allow Vite runtime shim {tailnet_allowed}"
+        );
+        assert!(
+            is_blocked_dev_path_for_scope(tailnet_allowed, ShareScope::Public),
+            "public share must block {tailnet_allowed}"
+        );
+    }
+    for always_blocked in [
+        "/.env",
+        "/%2eenv",
+        "/.git/config",
+        "/@fs/etc/passwd",
+        "/__sw_oidc/jwks.json",
+        "/actuator/env",
+    ] {
+        assert!(
+            is_blocked_dev_path_for_scope(always_blocked, ShareScope::Tailnet),
+            "tailnet share must still block {always_blocked}"
+        );
     }
     for allowed in ["/", "/api/v1/users", "/assets/app.js", "/env-status"] {
         assert!(!is_blocked_dev_path(allowed), "must allow {allowed}");
@@ -170,14 +205,46 @@ async fn share_guards_dev_paths_generation_and_ttl_and_persists_across_restart()
     );
     assert!(!ok.to_ascii_lowercase().contains("domain=.ts.net"), "{ok}");
 
-    // 2. Dev-introspection paths return 403 Forbidden.
-    for blocked in ["/.env", "/%2eenv", "/@vite/client", "/actuator/env"] {
+    // 2. Sensitive/dev-introspection paths return 403 Forbidden, while Vite runtime shims pass on
+    //    tailnet shares and spoofed X-Somewhere-* headers are unconditionally stripped.
+    for blocked in [
+        "/.env",
+        "/%2eenv",
+        "/@fs/etc/passwd",
+        "/__sw_oidc/jwks.json",
+        "/actuator/env",
+    ] {
         let res = send_get(addr, blocked).await;
         assert!(
             res.starts_with("HTTP/1.1 403 Forbidden"),
             "expected 403 for {blocked}, got {res}"
         );
     }
+    let vite_ok = send_get(addr, "/@vite/client").await;
+    assert!(
+        vite_ok.starts_with("HTTP/1.1 200 OK"),
+        "tailnet share must permit /@vite/client, got {vite_ok}"
+    );
+    let mut spoof_stream = TcpStream::connect(addr).await.unwrap();
+    spoof_stream
+        .write_all(
+            b"GET /dashboard HTTP/1.1\r\nHost: node.tailnet.ts.net:8443\r\nX-Somewhere-Persona: admin\r\nX-Somewhere-JWT: forged.jwt.sig\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut spoof_resp = String::new();
+    spoof_stream.read_to_string(&mut spoof_resp).await.unwrap();
+    assert!(spoof_resp.starts_with("HTTP/1.1 200 OK"), "{spoof_resp}");
+    assert!(
+        !spoof_resp
+            .to_ascii_lowercase()
+            .contains("x-somewhere-persona"),
+        "share listener must strip spoofed X-Somewhere-Persona:\n{spoof_resp}"
+    );
+    assert!(
+        !spoof_resp.contains("forged.jwt.sig"),
+        "share listener must strip spoofed X-Somewhere-JWT:\n{spoof_resp}"
+    );
 
     // 3. Recreating the VM with a new Generation immediately returns 410 Gone.
     *fake.machines.lock().unwrap() = vec![machine_with_gen("int-1", LOCAL, true, "res-int-1:2")];

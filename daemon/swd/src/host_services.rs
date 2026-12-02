@@ -97,6 +97,7 @@ pub(crate) fn register(
         )
         .with_personas(persona_manager.clone()),
     );
+    web_proxy.set_shares(share_manager.clone());
     web_proxy.set_personas(persona_manager.clone());
     web_proxy.set_grants(grant_manager.clone());
     let ingress_runtime = Arc::new(

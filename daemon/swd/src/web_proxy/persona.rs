@@ -183,6 +183,39 @@ impl std::fmt::Debug for PersonaManager {
     }
 }
 
+const OIDC_KEY_FILE: &str = "ingress-oidc-key.pem";
+
+/// Loads a persisted Ed25519 OIDC signing key from `key_path`, or generates and persists a new
+/// `0600` OpenSSH PEM keypair so `kid` and `/__sw_oidc/jwks.json` remain stable across restarts.
+fn load_or_create_signing_key(key_path: &Path) -> (PrivateKey, [u8; 32]) {
+    if let Ok(existing) = PrivateKey::read_openssh_file(key_path)
+        && let Some(ed) = existing.key_data().ed25519()
+    {
+        return (existing.clone(), ed.public.0);
+    }
+    use rand::Rng as _;
+    let mut seed = [0u8; 32];
+    rand::make_rng::<rand::rngs::StdRng>().fill_bytes(&mut seed);
+    let kp = Ed25519Keypair::from_seed(&seed);
+    let public_bytes = kp.public.0;
+    let keypair = PrivateKey::from(kp);
+    if let Some(parent) = key_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(pem) = keypair.to_openssh(ssh_key::LineEnding::LF) {
+        if let Err(err) = sw_store::durable::replace(key_path, pem.as_bytes()) {
+            tracing::warn!(path = %key_path.display(), error = %err, "web-proxy.oidc-key-save-failed");
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    (keypair, public_bytes)
+}
+
 impl PersonaManager {
     pub(crate) fn new(
         proxy: Arc<WebProxy>,
@@ -191,13 +224,9 @@ impl PersonaManager {
         state_path: PathBuf,
         authority: String,
     ) -> Self {
-        use rand::Rng as _;
-        let mut seed = [0u8; 32];
-        rand::make_rng::<rand::rngs::StdRng>().fill_bytes(&mut seed);
-        let kp = Ed25519Keypair::from_seed(&seed);
-        let public_bytes = kp.public.0;
+        let key_path = state_path.with_file_name(OIDC_KEY_FILE);
+        let (keypair, public_bytes) = load_or_create_signing_key(&key_path);
         let key_id = key_id_for_public(&public_bytes);
-        let keypair = PrivateKey::from(kp);
         let mut initial = BTreeMap::new();
         if let Ok(bytes) = std::fs::read(&state_path)
             && let Ok(file) = serde_json::from_slice::<StoredBindingsFile>(&bytes)
