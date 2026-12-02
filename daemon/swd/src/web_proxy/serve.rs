@@ -451,6 +451,14 @@ async fn handle(
             return answer(StatusCode::BAD_GATEWAY, why);
         }
     };
+    let mut request = request;
+    if let Some(grants) = proxy.grants.get()
+        && let Some(resp) = grants
+            .apply_to_request(&parsed.machine, guest_port, &mut request)
+            .await
+    {
+        return resp;
+    }
     let upgrade = upgrading(request.headers());
     let stream = match within(CONNECT_TIMEOUT, "connecting", connect(target, upgrade)).await {
         Ok(stream) => stream,
@@ -512,7 +520,7 @@ async fn handle(
 
 /// Connects to a guest. The guest end of an upgraded tunnel keeps TCP keepalive on, so a
 /// tunnel to a guest that went away does not stay open; the system's keepalive times apply.
-async fn connect(target: SocketAddr, keepalive: bool) -> std::io::Result<TcpStream> {
+pub(super) async fn connect(target: SocketAddr, keepalive: bool) -> std::io::Result<TcpStream> {
     let socket = if target.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
@@ -573,7 +581,7 @@ impl Failure {
 /// Sends `request` over an already-connected bidirectional stream (`TcpStream` for local guests
 /// or upgraded `sw-tcp` stream for Tailnet peers), streaming both bodies and joining upgrades.
 #[allow(clippy::too_many_arguments)]
-async fn forward_stream<S>(
+pub(super) async fn forward_stream<S>(
     mut request: Request<Incoming>,
     host: &str,
     parsed: &ParsedHost,

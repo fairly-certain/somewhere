@@ -1,21 +1,14 @@
-//! Phase 3A ingress sharing runtime:
-//! - Dev-introspection path filter (`is_blocked_dev_path`)
-//! - Per-share guarded loopback HTTP/1.1 listener (`127.0.0.1:0`) enforcing live TTL expiry,
-//!   machine resource Generation fencing, dev-path blocking, and `Set-Cookie` stripping
+//! Phase 3A/3B ingress sharing manager:
 //! - Durable share persistence (`<state>/ingress-shares.json` via `sw_store::durable::replace`)
+//! - Seamless restart recovery: re-binds persisted `local_port` (or re-exposes / revokes cleanly)
+//!   so non-expired shares never become zombie `502` routes across a `swd` restart
+//! - TTL & Generation sweeping feeding the `shares` View
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use axum::body::Body;
-use hyper::body::Incoming;
-use hyper::header::{self, HeaderValue};
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use sw_bundle::ingress_role::{IngressExposeRequest, IngressRevokeRequest, IngressScope};
@@ -24,113 +17,38 @@ use sw_family_ingress::{
     ActiveShare, HostRewrite, IngressError, RevokeOutcome, ShareOutcome, ShareRequest, ShareScope,
     SweepOutcome,
 };
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
-use super::host::strip_broad_cookie_domains;
 use super::machines::ReadRoutes;
 use super::proxy::WebProxy;
-use super::serve::Pool;
 pub(crate) use super::share_backend::{HostShareBackend, ShareBackend};
-
-/// Exact dev-introspection path prefixes blocked on shared previews by default.
-const BLOCKED_DEV_PREFIXES: &[&str] = &[
-    "/.env",
-    "/.git",
-    "/__vite_ping",
-    "/@vite",
-    "/@fs",
-    "/@id",
-    "/@react-refresh",
-    "/__debug",
-    "/__sw_wake",
-    "/actuator",
-    "/swagger",
-    "/swagger-ui",
-    "/graphiql",
-    "/debug/pprof",
-    "/phpinfo",
-    "/_profiler",
-    "/rails/info",
-];
-
-/// Decodes `%XX` hex escapes and collapses repeated `/` so encoded traversal/dev paths like
-/// `/%2eenv` or `//actuator/env` cannot bypass [`is_blocked_dev_path`].
-fn normalize_path_for_filter(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            decoded.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        decoded.push(bytes[i]);
-        i += 1;
-    }
-    let text = String::from_utf8_lossy(&decoded).to_ascii_lowercase();
-    let mut normalized = String::with_capacity(text.len());
-    let mut prev_slash = false;
-    for ch in text.chars() {
-        let ch = if ch == '\\' { '/' } else { ch };
-        if ch == '/' {
-            if !prev_slash {
-                normalized.push('/');
-            }
-            prev_slash = true;
-        } else {
-            normalized.push(ch);
-            prev_slash = false;
-        }
-    }
-    if normalized.is_empty() {
-        "/".into()
-    } else {
-        normalized
-    }
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Returns true when `raw_path` matches a blocked dev-introspection or secret-bearing path.
-pub(crate) fn is_blocked_dev_path(raw_path: &str) -> bool {
-    let path = normalize_path_for_filter(raw_path);
-    BLOCKED_DEV_PREFIXES.iter().any(|prefix| {
-        path == *prefix
-            || path.starts_with(&format!("{prefix}/"))
-            || (*prefix == "/.env" && path.starts_with("/.env."))
-    })
-}
+use super::share_proxy::run_guarded_listener;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredShare {
-    share_id: String,
-    owner_attempt: String,
-    machine: String,
+pub(super) struct StoredShare {
+    pub(super) share_id: String,
+    pub(super) owner_attempt: String,
+    pub(super) machine: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    machine_generation: Option<String>,
-    service: String,
-    port: u16,
-    provider: String,
-    scope: ShareScope,
-    url: String,
+    pub(super) machine_generation: Option<String>,
+    pub(super) service: String,
+    pub(super) port: u16,
+    pub(super) provider: String,
+    pub(super) scope: ShareScope,
+    pub(super) url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    https_port: Option<u16>,
-    created_at: Timestamp,
-    expires_at: Timestamp,
-    block_dev_paths: bool,
+    pub(super) https_port: Option<u16>,
+    /// Guarded loopback port bound by `swd` for this share (persisted so restart recovery can
+    /// re-bind the same loopback target without leaving a zombie `502` on Tailscale Serve).
+    #[serde(default)]
+    pub(super) local_port: u16,
+    #[serde(default)]
+    pub(super) host_rewrite: HostRewrite,
+    pub(super) created_at: Timestamp,
+    pub(super) expires_at: Timestamp,
+    pub(super) block_dev_paths: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -140,7 +58,6 @@ struct StoredSharesFile {
 
 struct LiveShare {
     record: StoredShare,
-    #[allow(dead_code)]
     local_addr: Option<SocketAddr>,
     shutdown: Option<oneshot::Sender<()>>,
 }
@@ -220,6 +137,23 @@ impl ShareManager {
         let n = *seq;
         *seq += 1;
         format!("shr_{}_{n}", now.as_second())
+    }
+
+    fn spawn_listener(&self, listener: TcpListener, record: StoredShare) -> oneshot::Sender<()> {
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let mut listeners = self
+            .listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while listeners.try_join_next().is_some() {}
+        listeners.spawn(run_guarded_listener(
+            listener,
+            self.proxy.clone(),
+            self.clock.clone(),
+            record,
+            shutdown_rx,
+        ));
+        shutdown_tx
     }
 
     fn to_active(&self, s: &StoredShare, now: Timestamp) -> ActiveShare {
@@ -351,28 +285,14 @@ impl ShareManager {
             scope: req.scope,
             url: exposure.url,
             https_port: exposure.https_port,
+            local_port: local_addr.port(),
+            host_rewrite: endpoint.host_rewrite,
             created_at: now,
             expires_at,
             block_dev_paths: req.block_dev_paths,
         };
 
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        {
-            let mut listeners = self
-                .listeners
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            while listeners.try_join_next().is_some() {}
-            listeners.spawn(run_guarded_listener(
-                listener,
-                self.proxy.clone(),
-                self.clock.clone(),
-                record.clone(),
-                endpoint.host_rewrite,
-                shutdown_rx,
-            ));
-        }
-
+        let shutdown_tx = self.spawn_listener(listener, record.clone());
         let mut map = self.lock_shares();
         map.insert(
             share_id.clone(),
@@ -433,17 +353,110 @@ impl ShareManager {
         })
     }
 
-    /// Sweeps expired or stale-Generation shares, tearing down their listeners and external
-    /// routes, and returns the remaining active `shares` View rows.
+    /// Re-binds any non-expired persisted share loaded from disk after a `swd` restart. If the
+    /// original `local_port` cannot be reclaimed, binds a fresh ephemeral port and re-exposes via
+    /// the backend; if re-exposure fails, revokes the share so no zombie `502` remains active.
+    async fn recover_reloaded(&self, now: Timestamp) -> Vec<String> {
+        let pending: Vec<StoredShare> = {
+            let map = self.lock_shares();
+            map.values()
+                .filter(|live| {
+                    live.local_addr.is_none() && !self.to_active(&live.record, now).stale
+                })
+                .map(|live| live.record.clone())
+                .collect()
+        };
+        let mut failed_ids = Vec::new();
+        for mut record in pending {
+            let same_port = if record.local_port >= 1024 {
+                TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], record.local_port)))
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            let listener = match same_port {
+                Some(l) => l,
+                None => {
+                    let Ok(l) = TcpListener::bind("127.0.0.1:0").await else {
+                        failed_ids.push(record.share_id.clone());
+                        continue;
+                    };
+                    let Ok(new_addr) = l.local_addr() else {
+                        failed_ids.push(record.share_id.clone());
+                        continue;
+                    };
+                    let remaining_secs = record
+                        .expires_at
+                        .duration_since(now)
+                        .as_secs()
+                        .clamp(60, 86_400) as u64;
+                    let expose_req = IngressExposeRequest {
+                        share_id: record.share_id.clone(),
+                        machine: record.machine.clone(),
+                        machine_generation: record.machine_generation.clone(),
+                        service: record.service.clone(),
+                        local_target_host: "127.0.0.1".into(),
+                        local_target_port: new_addr.port(),
+                        scope: match record.scope {
+                            ShareScope::Tailnet => IngressScope::Tailnet,
+                            ShareScope::Public => IngressScope::Public,
+                        },
+                        ttl_seconds: remaining_secs,
+                        https_port: record.https_port,
+                    };
+                    match self
+                        .backend
+                        .expose(&record.provider, &record.owner_attempt, &expose_req)
+                        .await
+                    {
+                        Ok(exposure) => {
+                            record.local_port = new_addr.port();
+                            record.url = exposure.url;
+                            record.https_port = exposure.https_port;
+                            l
+                        }
+                        Err(err) => {
+                            tracing::warn!(share_id = %record.share_id, %err, "web-proxy.share-recover-failed");
+                            failed_ids.push(record.share_id.clone());
+                            continue;
+                        }
+                    }
+                }
+            };
+            let Ok(local_addr) = listener.local_addr() else {
+                failed_ids.push(record.share_id.clone());
+                continue;
+            };
+            let shutdown_tx = self.spawn_listener(listener, record.clone());
+            let mut map = self.lock_shares();
+            if let Some(entry) = map.get_mut(&record.share_id) {
+                entry.record = record;
+                entry.local_addr = Some(local_addr);
+                entry.shutdown = Some(shutdown_tx);
+                self.save(&map);
+            }
+        }
+        failed_ids
+    }
+
+    /// Sweeps expired, stale-Generation, or unrecoverable shares, recovers live persisted shares
+    /// after a `swd` restart, and returns the remaining active `shares` View rows.
     pub(crate) async fn sweep_expired(&self) -> SweepOutcome {
         let now = self.clock.now();
+        let failed_recoveries = self.recover_reloaded(now).await;
         let to_revoke: Vec<LiveShare> = {
             let mut map = self.lock_shares();
-            let expired_ids: Vec<String> = map
+            let mut expired_ids: Vec<String> = map
                 .values()
                 .filter(|live| self.to_active(&live.record, now).stale)
                 .map(|live| live.record.share_id.clone())
                 .collect();
+            for id in failed_recoveries {
+                if !expired_ids.contains(&id) {
+                    expired_ids.push(id);
+                }
+            }
             let mut removed = Vec::with_capacity(expired_ids.len());
             for id in expired_ids {
                 if let Some(live) = map.remove(&id) {
@@ -480,135 +493,5 @@ impl ShareManager {
             self.active_rows(&map, now)
         };
         SweepOutcome { revoked_ids, rows }
-    }
-}
-
-fn plain(status: StatusCode, text: impl Into<String>) -> Response<Body> {
-    let mut response = Response::new(Body::from(format!("{}\n", text.into())));
-    *response.status_mut() = status;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/plain; charset=utf-8"),
-    );
-    response.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    response
-}
-
-async fn run_guarded_listener(
-    listener: TcpListener,
-    proxy: Arc<WebProxy>,
-    clock: Arc<dyn Clock>,
-    share: StoredShare,
-    host_rewrite: HostRewrite,
-    mut shutdown: oneshot::Receiver<()>,
-) {
-    let mut connections = JoinSet::new();
-    let (pool_tx, mut pool_rx) = mpsc::unbounded_channel();
-    loop {
-        tokio::select! {
-            _ = &mut shutdown => break,
-            Some(fut) = pool_rx.recv() => {
-                connections.spawn(fut);
-            }
-            Some(_) = connections.join_next(), if !connections.is_empty() => {}
-            accepted = listener.accept() => {
-                let Ok((stream, _peer)) = accepted else { break };
-                let proxy = proxy.clone();
-                let clock = clock.clone();
-                let share = share.clone();
-                let pool = pool_tx.clone();
-                connections.spawn(async move {
-                    let service = service_fn(move |req: Request<Incoming>| {
-                        let proxy = proxy.clone();
-                        let clock = clock.clone();
-                        let share = share.clone();
-                        let pool = pool.clone();
-                        async move {
-                            Ok::<_, std::convert::Infallible>(
-                                handle_share_request(proxy, clock, share, host_rewrite, pool, req)
-                                    .await,
-                            )
-                        }
-                    });
-                    let _ = http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), service)
-                        .await;
-                });
-            }
-        }
-    }
-}
-
-async fn handle_share_request(
-    proxy: Arc<WebProxy>,
-    clock: Arc<dyn Clock>,
-    share: StoredShare,
-    host_rewrite: HostRewrite,
-    pool: Pool,
-    mut req: Request<Incoming>,
-) -> Response<Body> {
-    if clock.now() >= share.expires_at {
-        return plain(StatusCode::GONE, "ingress share has expired");
-    }
-    if share.block_dev_paths && is_blocked_dev_path(req.uri().path()) {
-        return plain(
-            StatusCode::FORBIDDEN,
-            "path blocked by ingress share dev-introspection filter",
-        );
-    }
-    // Live Generation fencing on every request: recreating or stopping the VM invalidates immediately.
-    let listed = match proxy.listed(&share.machine).await {
-        Ok(Some(m)) if m.running && m.generation == share.machine_generation => m,
-        Ok(Some(_)) | Ok(None) => {
-            return plain(
-                StatusCode::GONE,
-                "ingress share is stale: machine stopped or recreated with a new Generation",
-            );
-        }
-        Err(_) => return plain(StatusCode::BAD_GATEWAY, "machine listing unavailable"),
-    };
-    let Some(ip) = listed.address else {
-        return plain(StatusCode::SERVICE_UNAVAILABLE, "machine has no address");
-    };
-    let target = SocketAddr::new(ip, share.port);
-    let stream = match TcpStream::connect(target).await {
-        Ok(s) => s,
-        Err(e) => return plain(StatusCode::BAD_GATEWAY, format!("upstream connect: {e}")),
-    };
-    let browser_host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost")
-        .to_owned();
-    let share_hostname = browser_host
-        .split(':')
-        .next()
-        .unwrap_or("localhost")
-        .to_owned();
-    if host_rewrite == HostRewrite::Localhost
-        && let Ok(val) = HeaderValue::from_str(&format!("localhost:{}", share.port))
-    {
-        req.headers_mut().insert(header::HOST, val);
-    }
-    let (mut sender, conn) = match hyper::client::conn::http1::Builder::new()
-        .handshake::<_, Incoming>(TokioIo::new(stream))
-        .await
-    {
-        Ok(pair) => pair,
-        Err(e) => return plain(StatusCode::BAD_GATEWAY, format!("upstream handshake: {e}")),
-    };
-    let _ = pool.send(Box::pin(async move {
-        let _ = conn.await;
-    }));
-    match sender.send_request(req).await {
-        Ok(mut resp) => {
-            strip_broad_cookie_domains(resp.headers_mut(), &share_hostname);
-            resp.map(Body::new)
-        }
-        Err(e) => plain(StatusCode::BAD_GATEWAY, format!("upstream error: {e}")),
     }
 }

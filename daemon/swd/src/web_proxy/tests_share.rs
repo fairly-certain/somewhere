@@ -13,7 +13,8 @@ use sw_kernel::EffectFuture;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::share::{ShareBackend, ShareManager, is_blocked_dev_path};
+use super::share::{ShareBackend, ShareManager};
+use super::share_proxy::is_blocked_dev_path;
 use super::tests::{LOCAL, files, machine_with_gen, world};
 
 #[derive(Default)]
@@ -187,4 +188,156 @@ async fn share_guards_dev_paths_generation_and_ttl_and_persists_across_restart()
     assert_eq!(swept.revoked_ids, vec![share_id]);
     assert!(swept.rows.is_empty());
     assert_eq!(backend.revoked.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn share_recovers_live_listener_across_swd_restart_without_zombie_502() {
+    let dir = tempfile::tempdir().unwrap();
+    let guest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let guest_port = guest_listener.local_addr().unwrap().port();
+    let _guest = tokio::spawn(async move {
+        while let Ok((mut s, _)) = guest_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nRECOVERED",
+                )
+                .await;
+        }
+    });
+
+    let (base, _fake, clock) = world(
+        vec![machine_with_gen("int-r", LOCAL, true, "res-r:1")],
+        false,
+    );
+    let proxy = Arc::new(base.with_loopback_guests());
+    let reader = files(&[("int-r", Ok(format!("frontend {guest_port}")))]);
+    let _ = proxy.refresh(&reader, true).await;
+
+    let backend = Arc::new(RecordingShareBackend::default());
+    let shares_path = dir.path().join("ingress-shares.json");
+    let first = ShareManager::new(
+        proxy.clone(),
+        clock.clone(),
+        backend.clone(),
+        shares_path.clone(),
+        "dmn_local".into(),
+    );
+    let outcome = first
+        .share(
+            Some(&reader),
+            ShareRequest {
+                attempt_key: "op_r1:0".into(),
+                machine: "int-r".into(),
+                service: Some("frontend".into()),
+                port: None,
+                provider: "tailscale-serve".into(),
+                scope: ShareScope::Tailnet,
+                ttl_seconds: 600,
+                block_dev_paths: true,
+            },
+        )
+        .await
+        .unwrap();
+    let share_id = outcome.share.share_id.clone();
+    let original_addr = first.local_addr(&share_id).expect("original addr");
+    // Simulate swd restart: drop the first ShareManager (aborting its listeners) and construct a new one.
+    drop(first);
+    tokio::task::yield_now().await;
+
+    let restarted = ShareManager::new(
+        proxy.clone(),
+        clock.clone(),
+        backend.clone(),
+        shares_path.clone(),
+        "dmn_local".into(),
+    );
+    assert!(restarted.local_addr(&share_id).is_none());
+    let swept = restarted.sweep_expired().await;
+    assert!(swept.revoked_ids.is_empty());
+    assert_eq!(swept.rows.len(), 1);
+    let recovered_addr = restarted
+        .local_addr(&share_id)
+        .expect("rebound guarded listener after restart");
+    assert_eq!(recovered_addr, original_addr);
+    let resp = send_get(recovered_addr, "/hello").await;
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    assert!(resp.contains("RECOVERED"), "{resp}");
+}
+
+#[tokio::test]
+async fn share_forwards_websocket_upgrade_through_guarded_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let guest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let guest_port = guest_listener.local_addr().unwrap().port();
+    let _guest = tokio::spawn(async move {
+        if let Ok((mut s, _)) = guest_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                )
+                .await;
+            let mut frame = [0u8; 4];
+            if s.read_exact(&mut frame).await.is_ok() && &frame == b"ping" {
+                let _ = s.write_all(b"pong").await;
+            }
+        }
+    });
+
+    let (base, _fake, clock) = world(
+        vec![machine_with_gen("int-ws", LOCAL, true, "res-ws:1")],
+        false,
+    );
+    let proxy = Arc::new(base.with_loopback_guests());
+    let reader = files(&[("int-ws", Ok(format!("frontend {guest_port}")))]);
+    let _ = proxy.refresh(&reader, true).await;
+
+    let backend = Arc::new(RecordingShareBackend::default());
+    let mgr = ShareManager::new(
+        proxy.clone(),
+        clock.clone(),
+        backend,
+        dir.path().join("ingress-shares.json"),
+        "dmn_local".into(),
+    );
+    let outcome = mgr
+        .share(
+            Some(&reader),
+            ShareRequest {
+                attempt_key: "op_ws:0".into(),
+                machine: "int-ws".into(),
+                service: Some("frontend".into()),
+                port: None,
+                provider: "tailscale-serve".into(),
+                scope: ShareScope::Tailnet,
+                ttl_seconds: 600,
+                block_dev_paths: true,
+            },
+        )
+        .await
+        .unwrap();
+    let addr = mgr.local_addr(&outcome.share.share_id).unwrap();
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    client
+        .write_all(
+            b"GET /ws HTTP/1.1\r\nHost: node.tailnet.ts.net:8443\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        client.read_exact(&mut byte).await.unwrap();
+        head.push(byte[0]);
+    }
+    let head_str = String::from_utf8_lossy(&head);
+    assert!(head_str.starts_with("HTTP/1.1 101"), "{head_str}");
+    client.write_all(b"ping").await.unwrap();
+    let mut reply = [0u8; 4];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"pong");
 }

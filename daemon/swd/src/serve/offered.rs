@@ -299,9 +299,13 @@ const W1_GWR1_SERVICES: &[&str] = &[
 
 /// Wave 4B universal role-backed pipelines observer replacing compiled-in `families/qa`.
 const W4_PIPELINES: &[&str] = &["pipelines.observe.v1"];
-/// Unified Ingress Phase 1 + 3A/3B capabilities registered unconditionally on `swd`.
+/// Unified Ingress Phase 1 + 3A/3B + 4A capabilities registered unconditionally on `swd`.
 const P1_INGRESS: &[&str] = &[
+    "ingress.fork-share.undo.v1",
     "ingress.fork-share.v1",
+    "ingress.grant.revoke.v1",
+    "ingress.grant.v1",
+    "ingress.grants.sweep.v1",
     "ingress.observe.v1",
     "ingress.pin.v1",
     "ingress.poll.v1",

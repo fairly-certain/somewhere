@@ -75,8 +75,16 @@ const (
 	HostSetupCheckV1 = "host.setup.check.v1"
 	// HostUpgradeV1 is host.upgrade.v1: Stage, verify, and apply a host release upgrade onto the target host.
 	HostUpgradeV1 = "host.upgrade.v1"
+	// IngressForkShareUndoV1 is ingress.fork-share.undo.v1: Compensate an ingress.fork-share.v1 Operation by revoking its share and force-deleting its forked copy.
+	IngressForkShareUndoV1 = "ingress.fork-share.undo.v1"
 	// IngressForkShareV1 is ingress.fork-share.v1: Fork a running machine into an isolated copy, revoke listed internal access grants on the copy, and share the copy over a time-bounded HTTPS ingress share.
 	IngressForkShareV1 = "ingress.fork-share.v1"
+	// IngressGrantRevokeV1 is ingress.grant.revoke.v1: Revoke an active scoped agent browser grant immediately so its cookie and token stop working.
+	IngressGrantRevokeV1 = "ingress.grant.revoke.v1"
+	// IngressGrantV1 is ingress.grant.v1: Issue a short-lived, machine-Generation-bound, method/path-scoped local browser grant for an agent run (Playwright, preview_*, or Tier 2 evals).
+	IngressGrantV1 = "ingress.grant.v1"
+	// IngressGrantsSweepV1 is ingress.grants.sweep.v1: Recurring background sweep that revokes expired or stale-Generation agent browser grants and refreshes the grants View.
+	IngressGrantsSweepV1 = "ingress.grants.sweep.v1"
 	// IngressObserveV1 is ingress.observe.v1: Observe local machines' abstract service endpoints, bound loopback ports, conflicts, and active bare-localhost pins.
 	IngressObserveV1 = "ingress.observe.v1"
 	// IngressPinV1 is ingress.pin.v1: Pin bare http://localhost:<port>/ to one running local machine's current resource Generation under an exclusive port Lease.
@@ -419,7 +427,11 @@ var All = []string{
 	HostSetupApplyV1,
 	HostSetupCheckV1,
 	HostUpgradeV1,
+	IngressForkShareUndoV1,
 	IngressForkShareV1,
+	IngressGrantRevokeV1,
+	IngressGrantV1,
+	IngressGrantsSweepV1,
 	IngressObserveV1,
 	IngressPinV1,
 	IngressPollV1,

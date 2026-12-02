@@ -605,7 +605,7 @@ mod tests {
         assert_eq!(ask.deadline, SignedDuration::from_mins(20));
         let shipped = Layer::shipped("0.32.0").unwrap();
         assert_eq!(shipped.source(), "builtin@0.32.0");
-        assert_eq!(shipped.statements().len(), 10);
+        assert_eq!(shipped.statements().len(), 12);
     }
 
     #[test]

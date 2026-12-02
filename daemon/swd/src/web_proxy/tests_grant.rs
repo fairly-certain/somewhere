@@ -1,0 +1,182 @@
+//! Unit and end-to-end tests for Phase 4A scoped agent browser grants (`grant.rs`).
+
+use std::sync::Arc;
+
+use hyper::header::{self, HeaderMap, HeaderValue};
+use hyper::{Method, StatusCode, Uri};
+use sw_family_ingress::GrantRequest;
+
+use super::grant::{
+    GRANT_COOKIE_NAME, GrantIntercept, GrantManager, REDEEM_PATH, sanitize_upstream_grant_headers,
+};
+use super::tests::{LOCAL, files, machine_with_gen, world};
+
+#[tokio::test]
+async fn grant_redeems_cookie_enforces_method_path_generation_and_never_persists_raw_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, machines, clock) = world(
+        vec![machine_with_gen("int-4a", LOCAL, true, "gen-1")],
+        false,
+    );
+    let proxy = Arc::new(base.with_loopback_guests());
+    let reader = files(&[("int-4a", Ok("frontend 30000".into()))]);
+    let _ = proxy.refresh(&reader, true).await;
+
+    let grants_path = dir.path().join("ingress-grants.json");
+    let mgr = Arc::new(GrantManager::new(
+        proxy.clone(),
+        clock.clone(),
+        grants_path.clone(),
+        "workstation".into(),
+    ));
+
+    let issued = mgr
+        .grant(
+            Some(&reader),
+            GrantRequest {
+                attempt_key: "op_g1:0".into(),
+                machine: "int-4a".into(),
+                service: Some("frontend".into()),
+                port: None,
+                agent_principal: "agent:claude/session-4a".into(),
+                methods: vec!["GET".into(), "HEAD".into()],
+                path_prefixes: vec!["/app".into()],
+                ttl_seconds: 900,
+                persona: None,
+            },
+        )
+        .await
+        .expect("issue grant");
+
+    assert!(issued.token.starts_with("swg_"));
+    assert_eq!(issued.redeem_path, REDEEM_PATH);
+    assert!(issued.grant.token_sha256.starts_with("sha256:"));
+
+    // Raw token must NEVER be persisted to disk or stored in ActiveGrant JSON.
+    let disk_text = std::fs::read_to_string(&grants_path).unwrap();
+    assert!(
+        !disk_text.contains(&issued.token),
+        "raw token leaked on disk"
+    );
+    assert!(disk_text.contains(&issued.grant.token_sha256));
+    let active_json = serde_json::to_string(&issued.grant).unwrap();
+    assert!(!active_json.contains(&issued.token));
+
+    // Normal desktop request without any grant credential passes through untouched.
+    let empty_headers = HeaderMap::new();
+    let uri_app: Uri = "/app/dashboard".parse().unwrap();
+    assert!(matches!(
+        mgr.intercept("int-4a", 30000, &Method::GET, &uri_app, &empty_headers)
+            .await,
+        GrantIntercept::NotPresented
+    ));
+
+    // Redeem token via /__sw_grant -> sets host-only HttpOnly cookie and redirects to next.
+    let redeem_uri: Uri = format!("{REDEEM_PATH}?token={}&next=/app/dashboard", issued.token)
+        .parse()
+        .unwrap();
+    let GrantIntercept::Answered(redeem_resp) = mgr
+        .intercept("int-4a", 30000, &Method::GET, &redeem_uri, &empty_headers)
+        .await
+    else {
+        panic!("expected redeem response");
+    };
+    assert_eq!(redeem_resp.status(), StatusCode::FOUND);
+    assert_eq!(
+        redeem_resp.headers().get(header::LOCATION).unwrap(),
+        "/app/dashboard"
+    );
+    let set_cookie = redeem_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(set_cookie.contains(&format!("{GRANT_COOKIE_NAME}={}", issued.token)));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(
+        !set_cookie.to_ascii_lowercase().contains("domain="),
+        "grant cookie must be host-only: {set_cookie}"
+    );
+
+    // Cookie-authenticated GET /app/dashboard succeeds and strips the grant cookie before guest.
+    let mut browser_headers = HeaderMap::new();
+    browser_headers.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&format!(
+            "app_session=keepme; {GRANT_COOKIE_NAME}={}",
+            issued.token
+        ))
+        .unwrap(),
+    );
+    let GrantIntercept::Authorized {
+        grant_id,
+        agent_principal,
+    } = mgr
+        .intercept("int-4a", 30000, &Method::GET, &uri_app, &browser_headers)
+        .await
+    else {
+        panic!("expected Authorized for GET /app/dashboard");
+    };
+    assert_eq!(grant_id, issued.grant.grant_id);
+    assert_eq!(agent_principal, "agent:claude/session-4a");
+    sanitize_upstream_grant_headers(&mut browser_headers, &grant_id, &agent_principal);
+    assert_eq!(
+        browser_headers.get(header::COOKIE).unwrap(),
+        "app_session=keepme"
+    );
+    assert_eq!(
+        browser_headers.get("x-somewhere-grant-principal").unwrap(),
+        "agent:claude/session-4a"
+    );
+
+    // Disallowed HTTP method (POST) is refused with 405.
+    let mut cookie_only = HeaderMap::new();
+    cookie_only.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&format!("{GRANT_COOKIE_NAME}={}", issued.token)).unwrap(),
+    );
+    let GrantIntercept::Answered(post_resp) = mgr
+        .intercept("int-4a", 30000, &Method::POST, &uri_app, &cookie_only)
+        .await
+    else {
+        panic!("expected 405 for POST");
+    };
+    assert_eq!(post_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    // Disallowed path (/admin/secret) is refused with 403.
+    let uri_admin: Uri = "/admin/secret".parse().unwrap();
+    let GrantIntercept::Answered(path_resp) = mgr
+        .intercept("int-4a", 30000, &Method::GET, &uri_admin, &cookie_only)
+        .await
+    else {
+        panic!("expected 403 for /admin/secret");
+    };
+    assert_eq!(path_resp.status(), StatusCode::FORBIDDEN);
+
+    // Wrong machine/port is refused with 403.
+    let GrantIntercept::Answered(wrong_port) = mgr
+        .intercept("int-4a", 8080, &Method::GET, &uri_app, &cookie_only)
+        .await
+    else {
+        panic!("expected 403 for wrong port");
+    };
+    assert_eq!(wrong_port.status(), StatusCode::FORBIDDEN);
+
+    // Recreating the VM with a new Generation invalidates the grant immediately (410 Gone).
+    *machines.machines.lock().unwrap() = vec![machine_with_gen("int-4a", LOCAL, true, "gen-2")];
+    clock.advance(jiff::SignedDuration::from_secs(10));
+    let GrantIntercept::Answered(stale_resp) = mgr
+        .intercept("int-4a", 30000, &Method::GET, &uri_app, &cookie_only)
+        .await
+    else {
+        panic!("expected 410 on generation change");
+    };
+    assert_eq!(stale_resp.status(), StatusCode::GONE);
+
+    // Refresh + sweep reaps the stale grant cleanly.
+    let _ = proxy.refresh(&reader, true).await;
+    let swept = mgr.sweep();
+    assert_eq!(swept.revoked_ids, vec![issued.grant.grant_id]);
+    assert!(swept.rows.is_empty());
+}

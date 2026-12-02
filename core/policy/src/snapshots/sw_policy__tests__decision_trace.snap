@@ -1,6 +1,5 @@
 ---
 source: core/policy/src/tests.rs
-assertion_line: 119
 expression: "serde_json::to_string_pretty(&trace).unwrap()"
 ---
 {
@@ -62,6 +61,14 @@ expression: "serde_json::to_string_pretty(&trace).unwrap()"
         {
           "failed_on": "principal",
           "id": "a-person-raises-a-module-class"
+        },
+        {
+          "failed_on": "action",
+          "id": "agents-do-not-open-external-ingress-shares"
+        },
+        {
+          "failed_on": "principal",
+          "id": "a-person-approves-each-external-ingress-share"
         },
         {
           "failed_on": "principal",

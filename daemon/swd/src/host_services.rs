@@ -76,12 +76,20 @@ pub(crate) fn register(
         paths.state.join("ingress-shares.json"),
         ingress_authority.clone(),
     ));
+    let grant_manager = Arc::new(crate::web_proxy::GrantManager::new(
+        web_proxy.clone(),
+        clock.clone(),
+        paths.state.join("ingress-grants.json"),
+        ingress_authority.clone(),
+    ));
+    web_proxy.set_grants(grant_manager.clone());
     let ingress_runtime = Arc::new(
         crate::web_proxy::WebProxyIngress::new(web_proxy.clone(), ingress_authority)
             .with_reader(route_reader)
-            .with_shares(share_manager),
+            .with_shares(share_manager)
+            .with_grants(grant_manager),
     );
-    sw_family_ingress::register_with_fork_share(
+    sw_family_ingress::register_with_grants(
         composer,
         sw_family_ingress::Settings {
             follow: web_proxy.serving(),

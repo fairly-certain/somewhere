@@ -3596,6 +3596,7 @@ dependencies = [
  "jiff",
  "lexopt",
  "libc",
+ "rand 0.10.1",
  "reqwest",
  "rustix",
  "serde",

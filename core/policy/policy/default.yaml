@@ -40,6 +40,24 @@ statements:
       on_expiry: deny
     reason: "A person answers each raise of a bundle's class: the ask offers no always, so no saved approval comes of it."
 
+  - id: agents-do-not-open-external-ingress-shares
+    when:
+      principal: "agent:*"
+      action: ["ingress.share.v1", "ingress.fork-share.v1"]
+    effect: deny
+    reason: "An agent run cannot open external ingress shares; ask a person for a scoped local ingress.grant.v1 instead."
+
+  - id: a-person-approves-each-external-ingress-share
+    when:
+      principal: "*@*"
+      action: ["ingress.share.v1", "ingress.fork-share.v1"]
+    effect: ask
+    ask:
+      replies: [once, reject]
+      deadline: 1h
+      on_expiry: deny
+    reason: "Opening an external ingress share requires explicit approval each time: the ask offers no always bypass."
+
   - id: writes-ask
     when:
       principal: ["*@*", "agent:*"]

@@ -12,8 +12,9 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sw_compute::OperationContext;
 use sw_family_ingress::{
-    Exposure, HostRewrite as IngressHostRewrite, IngressError, IngressRuntime, IngressSnapshot,
-    PinOutcome, PortConflict, PortPin, RevokeOutcome, ServiceEndpoint, ShareOutcome, ShareRequest,
+    Exposure, GrantOutcome, GrantRequest, GrantRevokeOutcome, GrantSweepOutcome,
+    HostRewrite as IngressHostRewrite, IngressError, IngressRuntime, IngressSnapshot, PinOutcome,
+    PortConflict, PortPin, RevokeOutcome, ServiceEndpoint, ShareOutcome, ShareRequest,
     SweepOutcome, UnpinOutcome,
 };
 use sw_kernel::{
@@ -414,12 +415,14 @@ impl WebProxy {
     }
 }
 
-/// Adapter exposing [`WebProxy`] and [`super::share::ShareManager`] to `sw-family-ingress`.
+/// Adapter exposing [`WebProxy`], [`super::share::ShareManager`], and
+/// [`super::grant::GrantManager`] to `sw-family-ingress`.
 pub(crate) struct WebProxyIngress {
     proxy: Arc<WebProxy>,
     authority: String,
     reader: Option<Arc<InstancesRouteReader>>,
     shares: Option<Arc<super::share::ShareManager>>,
+    grants: Option<Arc<super::grant::GrantManager>>,
 }
 
 impl WebProxyIngress {
@@ -429,6 +432,7 @@ impl WebProxyIngress {
             authority,
             reader: None,
             shares: None,
+            grants: None,
         }
     }
 
@@ -439,6 +443,11 @@ impl WebProxyIngress {
 
     pub(crate) fn with_shares(mut self, shares: Arc<super::share::ShareManager>) -> Self {
         self.shares = Some(shares);
+        self
+    }
+
+    pub(crate) fn with_grants(mut self, grants: Arc<super::grant::GrantManager>) -> Self {
+        self.grants = Some(grants);
         self
     }
 }
@@ -507,6 +516,40 @@ impl IngressRuntime for WebProxyIngress {
                 });
             };
             Ok(shares.sweep_expired().await)
+        })
+    }
+
+    fn grant(&self, request: GrantRequest) -> EffectFuture<'_, Result<GrantOutcome, IngressError>> {
+        Box::pin(async move {
+            let Some(grants) = self.grants.as_deref() else {
+                return Err(IngressError::Unavailable(
+                    "scoped agent ingress grants are not enabled on this daemon".into(),
+                ));
+            };
+            let reader: Option<&dyn ReadRoutes> = self.reader.as_deref().map(|r| r as _);
+            grants.grant(reader, request).await
+        })
+    }
+
+    fn revoke_grant(
+        &self,
+        grant_id: &str,
+    ) -> EffectFuture<'_, Result<GrantRevokeOutcome, IngressError>> {
+        let grant_id = grant_id.to_owned();
+        Box::pin(async move {
+            let Some(grants) = self.grants.as_deref() else {
+                return Err(IngressError::GrantNotFound(grant_id));
+            };
+            grants.revoke(&grant_id)
+        })
+    }
+
+    fn sweep_grants(&self) -> EffectFuture<'_, Result<GrantSweepOutcome, IngressError>> {
+        Box::pin(async move {
+            let Some(grants) = self.grants.as_deref() else {
+                return Ok(GrantSweepOutcome::default());
+            };
+            Ok(grants.sweep())
         })
     }
 }
