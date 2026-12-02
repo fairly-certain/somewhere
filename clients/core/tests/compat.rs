@@ -137,11 +137,13 @@ fn golden_compat_fixtures_decode_leniently_across_n_minus_1_n_and_n_plus_1() {
                         status,
                         code,
                         reason,
+                        hint,
                         ..
                     } => {
                         assert_eq!(status, 409);
                         assert_eq!(code, parsed.error.code.to_string());
                         assert_eq!(reason, parsed.error.reason);
+                        assert_eq!(hint, parsed.error.hint);
                     }
                     other => panic!("expected CoreError::Refused, got {other:?}"),
                 }

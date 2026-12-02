@@ -52,7 +52,7 @@ pub fn assess_version_skew_for(client_min: u32, client_max: u32, info: &DaemonIn
             daemon_min: info.api_min,
             daemon_max: info.api_max,
             detail: format!(
-                "forged reported no API version range; assuming aligned with client v{client_min}..=v{client_max}"
+                "swd reported no API version range; assuming aligned with client v{client_min}..=v{client_max}"
             ),
             sync_command: None,
         };
@@ -70,7 +70,7 @@ pub fn assess_version_skew_for(client_min: u32, client_max: u32, info: &DaemonIn
             daemon_min: Some(daemon_min),
             daemon_max: Some(daemon_max),
             detail: format!(
-                "forged API v{daemon_min}..=v{daemon_max} does not overlap client v{client_min}..=v{client_max}; run `{SYNC_COMMAND}` to sync"
+                "swd API v{daemon_min}..=v{daemon_max} does not overlap client v{client_min}..=v{client_max}; run `{SYNC_COMMAND}` to sync"
             ),
             sync_command: Some(SYNC_COMMAND),
         };
@@ -84,7 +84,7 @@ pub fn assess_version_skew_for(client_min: u32, client_max: u32, info: &DaemonIn
             daemon_min: Some(daemon_min),
             daemon_max: Some(daemon_max),
             detail: format!(
-                "forged supports API v{daemon_min}..=v{daemon_max} (newer than client v{client_min}..=v{client_max}); continuing on shared contract — run `{SYNC_COMMAND}` to sync"
+                "swd supports API v{daemon_min}..=v{daemon_max} (newer than client v{client_min}..=v{client_max}); continuing on shared contract — run `{SYNC_COMMAND}` to sync"
             ),
             sync_command: Some(SYNC_COMMAND),
         };
@@ -98,7 +98,7 @@ pub fn assess_version_skew_for(client_min: u32, client_max: u32, info: &DaemonIn
             daemon_min: Some(daemon_min),
             daemon_max: Some(daemon_max),
             detail: format!(
-                "forged supports API v{daemon_min}..=v{daemon_max} (older than client v{client_min}..=v{client_max}); continuing on shared contract — run `{SYNC_COMMAND}` to sync"
+                "swd supports API v{daemon_min}..=v{daemon_max} (older than client v{client_min}..=v{client_max}); continuing on shared contract — run `{SYNC_COMMAND}` to sync"
             ),
             sync_command: Some(SYNC_COMMAND),
         };
@@ -111,7 +111,7 @@ pub fn assess_version_skew_for(client_min: u32, client_max: u32, info: &DaemonIn
         daemon_min: Some(daemon_min),
         daemon_max: Some(daemon_max),
         detail: format!(
-            "client API v{client_min}..=v{client_max} is aligned with forged API v{daemon_min}..=v{daemon_max}"
+            "client API v{client_min}..=v{client_max} is aligned with swd API v{daemon_min}..=v{daemon_max}"
         ),
         sync_command: None,
     }

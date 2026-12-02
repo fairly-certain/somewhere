@@ -441,6 +441,7 @@ impl Core {
                 code: refusal.code,
                 reason: refusal.reason,
                 message: refusal.message,
+                hint: refusal.hint,
                 body: refusal.body,
             });
         }

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use rand::rngs::StdRng;
@@ -15,7 +15,7 @@ use serde_json::Value;
 use sw_contract::{Operation, OperationState};
 
 use crate::error::{CoreError, Result};
-use crate::runtime::{HostClock, RandomJitter, Runtime};
+use crate::runtime::{HostClock, RandomJitter, Runtime, SystemClock};
 use crate::session::{RetryOwner, RetryPolicy, Session};
 use crate::sse::Frame;
 use crate::store::{IntentRecord, Store};
@@ -92,6 +92,7 @@ pub struct Refusal {
     pub code: String,
     pub reason: Option<String>,
     pub message: String,
+    pub hint: Option<String>,
     pub body: String,
 }
 
@@ -226,6 +227,8 @@ impl Drop for Subscription {
 #[derive(Debug, Default)]
 pub struct StreamShared {
     pub cancelled: AtomicBool,
+    cancel_state: Mutex<bool>,
+    cancel_cv: Condvar,
     pub socket: Mutex<Option<UnixStream>>,
     pub cursor: Mutex<Option<String>>,
 }
@@ -233,7 +236,29 @@ pub struct StreamShared {
 impl StreamShared {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        {
+            let mut cancelled = self.cancel_state.lock().unwrap_or_else(|e| e.into_inner());
+            *cancelled = true;
+        }
+        self.cancel_cv.notify_all();
         self.interrupt();
+    }
+
+    /// Waits up to `delay`, waking immediately when [`StreamShared::cancel`] is called.
+    /// Returns `true` if cancelled.
+    pub fn wait_timeout(&self, delay: Duration) -> bool {
+        let guard = self.cancel_state.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard {
+            return true;
+        }
+        if delay.is_zero() {
+            return false;
+        }
+        let (guard, _) = self
+            .cancel_cv
+            .wait_timeout_while(guard, delay, |cancelled| !*cancelled)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard
     }
 
     /// Shuts the live connection down so a blocked read returns.
@@ -278,7 +303,19 @@ pub struct Inner {
 }
 
 impl Inner {
+    pub fn open_system(cfg: CoreConfig) -> Result<Arc<Self>> {
+        Self::open_inner(cfg, Arc::new(SystemClock), true)
+    }
+
     pub fn open(cfg: CoreConfig, clock: Arc<dyn HostClock>) -> Result<Arc<Self>> {
+        Self::open_inner(cfg, clock, false)
+    }
+
+    fn open_inner(
+        cfg: CoreConfig,
+        clock: Arc<dyn HostClock>,
+        system_clock: bool,
+    ) -> Result<Arc<Self>> {
         if cfg.client.is_empty() || !valid_key(&cfg.client) {
             return Err(CoreError::Invalid {
                 detail: format!(
@@ -290,6 +327,7 @@ impl Inner {
         let runtime = Runtime {
             clock,
             jitter: Arc::new(RandomJitter::new(cfg.seed)),
+            system_clock,
         };
         let store = Store::open(&PathBuf::from(&cfg.store_path))?;
         let session = Session::new(
@@ -332,7 +370,7 @@ impl Inner {
     /// a reconnection, and sent Intents are reconciled.
     pub fn answered(&self) {
         if self.retry.succeeded() && !self.reconciling.load(Ordering::SeqCst) {
-            tracing::info!("reconnected to forged; reconciling sent Intents");
+            tracing::info!("reconnected to swd; reconciling sent Intents");
             if let Err(e) = self.reconcile() {
                 tracing::warn!(error = %e, "reconciliation after reconnecting failed");
             }

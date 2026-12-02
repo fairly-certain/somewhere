@@ -22,7 +22,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use sw_contract::{ErrorResponse, View};
 
-use crate::core::decode;
+use crate::core::{StreamShared, decode};
 use crate::error::{CoreError, Result};
 use crate::http::{self, HttpError, Response};
 use crate::runtime::Runtime;
@@ -141,6 +141,20 @@ impl RetryOwner {
         self.runtime.clock.sleep_ms(delay.as_millis() as u64);
     }
 
+    /// Waits for `delay`, waking immediately via `Condvar::wait_timeout` when `shared` is
+    /// cancelled on the system clock. Custom host clocks (fixture replays) advance virtual
+    /// time through `HostClock::sleep_ms`.
+    pub fn wait_cancelable(&self, delay: Duration, shared: &StreamShared) {
+        if shared.is_cancelled() || delay.is_zero() {
+            return;
+        }
+        if self.runtime.system_clock {
+            shared.wait_timeout(delay);
+        } else {
+            self.wait(delay);
+        }
+    }
+
     /// Records a success; true when it is a reconnection.
     pub fn succeeded(&self) -> bool {
         let now = self.runtime.now_ms();
@@ -191,7 +205,7 @@ impl Session {
         target: &str,
         body: Option<&[u8]>,
     ) -> std::result::Result<Response, HttpError> {
-        tracing::debug!(method, target, "forged request");
+        tracing::debug!(method, target, "swd request");
         http::request(&self.socket, method, target, body, self.timeout)
     }
 
@@ -296,6 +310,20 @@ pub fn answer(response: &Response) -> Result<Value> {
     Ok(value)
 }
 
+/// Extracts an optional remediation `hint` from a refusal payload, preferring the decoded
+/// contract `ErrorDetail` and falling back to raw JSON `error.hint` if needed.
+pub(crate) fn extract_refusal_hint(
+    raw: &[u8],
+    error: Option<&sw_contract::ErrorDetail>,
+) -> Option<String> {
+    if let Some(hint) = error.and_then(|e| e.hint.clone()) {
+        return Some(hint);
+    }
+    serde_json::from_slice::<Value>(raw)
+        .ok()
+        .and_then(|v| v.get("error")?.get("hint")?.as_str().map(str::to_string))
+}
+
 /// The daemon's `ErrorResponse` as an error, its body kept for the host's typed decode. A
 /// body that is not one is a refusal with the code `failed`.
 pub fn refusal(response: &Response) -> CoreError {
@@ -303,6 +331,7 @@ pub fn refusal(response: &Response) -> CoreError {
     let error = serde_json::from_slice::<ErrorResponse>(&response.body)
         .ok()
         .map(|r| r.error);
+    let hint = extract_refusal_hint(&response.body, error.as_ref());
     CoreError::Refused {
         status: response.status,
         code: error
@@ -310,9 +339,10 @@ pub fn refusal(response: &Response) -> CoreError {
             .map_or_else(|| "failed".into(), |e| e.code.to_string()),
         reason: error.as_ref().and_then(|e| e.reason.clone()),
         message: error.map_or_else(
-            || format!("forged answered {}", response.status),
+            || format!("swd answered {}", response.status),
             |e| e.message,
         ),
+        hint,
         body,
     }
 }
@@ -492,5 +522,65 @@ mod tests {
             parse_daemon(view.to_string().as_bytes(), 0),
             Err(CoreError::ContractUnsupported { offered, .. }) if offered == "1..1"
         ));
+    }
+
+    #[test]
+    fn refusal_surfaces_hint_and_uses_swd_branding() {
+        let contract_body = serde_json::json!({
+            "contract_version": CONTRACT_VERSION,
+            "error": {
+                "code": "when-busy-rejected",
+                "reason": "SW_RESOURCE_BUSY",
+                "message": "Another operation holds the workspace lease.",
+                "hint": "Retry once op_123 settles or pass --force."
+            }
+        })
+        .to_string();
+        let err = refusal(&Response {
+            status: 409,
+            headers: Vec::new(),
+            body: contract_body.into_bytes(),
+        });
+        match err {
+            CoreError::Refused {
+                status,
+                code,
+                reason,
+                message,
+                hint,
+                ..
+            } => {
+                assert_eq!(status, 409);
+                assert_eq!(code, "when-busy-rejected");
+                assert_eq!(reason.as_deref(), Some("SW_RESOURCE_BUSY"));
+                assert_eq!(message, "Another operation holds the workspace lease.");
+                assert_eq!(
+                    hint.as_deref(),
+                    Some("Retry once op_123 settles or pass --force.")
+                );
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+
+        // Plain non-JSON error uses swd branding and hint: None.
+        let plain = refusal(&Response {
+            status: 503,
+            headers: Vec::new(),
+            body: b"service unavailable".to_vec(),
+        });
+        match plain {
+            CoreError::Refused {
+                status,
+                message,
+                hint,
+                ..
+            } => {
+                assert_eq!(status, 503);
+                assert_eq!(message, "swd answered 503");
+                assert!(!message.contains("forged"));
+                assert_eq!(hint, None);
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
     }
 }

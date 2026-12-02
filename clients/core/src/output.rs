@@ -183,13 +183,15 @@ fn refusal(status: u16, body: String) -> Refusal {
     let error = serde_json::from_str::<ErrorResponse>(&body)
         .ok()
         .map(|r| r.error);
+    let hint = crate::session::extract_refusal_hint(body.as_bytes(), error.as_ref());
     Refusal {
         status,
         code: error
             .as_ref()
             .map_or_else(|| "failed".into(), |e| e.code.to_string()),
         reason: error.as_ref().and_then(|e| e.reason.clone()),
-        message: error.map_or_else(|| format!("forged answered {status}"), |e| e.message),
+        message: error.map_or_else(|| format!("swd answered {status}"), |e| e.message),
+        hint,
         body,
     }
 }

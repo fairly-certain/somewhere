@@ -75,6 +75,9 @@ impl Jitter for RandomJitter {
 pub struct Runtime {
     pub clock: Arc<dyn HostClock>,
     pub jitter: Arc<dyn Jitter>,
+    /// True when backed by [`SystemClock`], allowing cancelable `Condvar::wait_timeout` sleeps
+    /// instead of routing through a foreign/manual [`HostClock::sleep_ms`].
+    pub system_clock: bool,
 }
 
 impl Runtime {

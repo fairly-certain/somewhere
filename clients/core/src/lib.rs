@@ -63,6 +63,7 @@ pub use crate::updates::{
     ClientPresence, ClientPresenceInput, ClientReloadSignal, HostUpdateStatus, UpdateChannel,
     UpdateClientCatalogEntry, UpdateState, UpdateStatusError, UpdatesSnapshot, parse_reload_signal,
 };
+pub use crate::views::ViewRows;
 
 use crate::core::Inner;
 use crate::error::Result;
@@ -79,7 +80,9 @@ impl Core {
     /// Opens the store and prepares the session. Nothing is sent until the first call.
     #[uniffi::constructor]
     pub fn new(config: CoreConfig) -> Result<Arc<Self>> {
-        Self::with_clock(config, Arc::new(SystemClock))
+        Ok(Arc::new(Self {
+            inner: Inner::open_system(config)?,
+        }))
     }
 
     /// As `new`, on the host's clock: a fixture replay advances it by hand.

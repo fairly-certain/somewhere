@@ -33,6 +33,22 @@ pub const REGISTRY: &str = "registry";
 /// How many times a whole-View read starts again because the log moved between pages.
 const MAX_VIEW_READS: usize = 3;
 
+/// Every row of a View along with cache provenance, allowing callers to gracefully degrade
+/// to cached read-only evidence when `swd` is unreachable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewRows {
+    pub rows: Vec<serde_json::Map<String, Value>>,
+    pub cursor: Option<String>,
+    pub fold: Option<String>,
+    /// True when `swd` was unreachable and these rows came from the local View cache.
+    pub cached: bool,
+    /// Age in milliseconds of the oldest cached page used (0 when live).
+    pub age_ms: u64,
+    /// True when cached pagination stopped early because a continuation page was unavailable
+    /// or belonged to a different cached projection.
+    pub partial: bool,
+}
+
 /// What a subscription follows.
 #[derive(Debug, Clone)]
 pub enum Target {
@@ -160,7 +176,7 @@ impl Inner {
                 tracing::info!(
                     view = name,
                     age_ms = age,
-                    "forged unreachable; serving the cached View"
+                    "swd unreachable; serving the cached View"
                 );
                 // A cached page this core cannot read is no page: the daemon is unreachable.
                 page_of(name, cached.body, true, age).or(Err(e))
@@ -170,14 +186,49 @@ impl Inner {
     }
 
     /// Every row of a View from the daemon, page after page at one log position.
+    ///
+    /// Refuses cached pages with [`CoreError::Unreachable`] because callers such as
+    /// registry schema negotiation require live authority state; use
+    /// [`Inner::view_rows_or_cached`] when read-only offline cache fallback is desired.
     pub fn view_rows(&self, name: &str) -> Result<Vec<serde_json::Map<String, Value>>> {
+        Ok(self.read_view_rows(name, false)?.rows)
+    }
+
+    /// Every row of a View, falling back to cached pages when `swd` is unreachable.
+    ///
+    /// When `swd` is unreachable and at least page 0 is cached, returns the cached rows
+    /// with `cached = true` and `age_ms` set to the oldest cached page's age. If a
+    /// continuation page is missing from the cache (or has a different cursor/fold), returns
+    /// the consistent prefix with `partial = true` instead of failing.
+    pub fn view_rows_or_cached(&self, name: &str) -> Result<ViewRows> {
+        self.read_view_rows(name, true)
+    }
+
+    fn read_view_rows(&self, name: &str, allow_cached: bool) -> Result<ViewRows> {
         'read: for _ in 0..MAX_VIEW_READS {
             let mut rows = Vec::new();
             let mut cursor: Option<String> = None;
+            let mut fold: Option<String> = None;
             let mut continuation: Option<String> = None;
+            let mut cached = false;
+            let mut age_ms = 0u64;
             loop {
-                let page = self.view(name, continuation.as_deref(), Some(1000), Some(1 << 20))?;
-                if page.cached {
+                let page = match self.view(name, continuation.as_deref(), Some(1000), Some(1 << 20))
+                {
+                    Ok(page) => page,
+                    Err(CoreError::Unreachable { .. }) if allow_cached && cached => {
+                        return Ok(ViewRows {
+                            rows,
+                            cursor,
+                            fold,
+                            cached: true,
+                            age_ms,
+                            partial: true,
+                        });
+                    }
+                    Err(e) => return Err(e),
+                };
+                if page.cached && !allow_cached {
                     return Err(CoreError::Unreachable {
                         socket: self.cfg.socket_path.clone(),
                         detail: format!("only a cached {name} View is available"),
@@ -185,7 +236,26 @@ impl Inner {
                 }
                 if continuation.is_none() {
                     cursor = page.cursor.clone();
-                } else if page.cursor != cursor {
+                    fold = page.fold.clone();
+                    cached = page.cached;
+                    age_ms = page.age_ms;
+                } else if cached {
+                    if !page.cached {
+                        // Daemon became reachable mid-read; restart for a fresh live snapshot.
+                        continue 'read;
+                    }
+                    if page.cursor != cursor || page.fold != fold {
+                        return Ok(ViewRows {
+                            rows,
+                            cursor,
+                            fold,
+                            cached: true,
+                            age_ms,
+                            partial: true,
+                        });
+                    }
+                    age_ms = age_ms.max(page.age_ms);
+                } else if page.cached || page.cursor != cursor {
                     continue 'read;
                 }
                 let got = decode::<View>("View", page.body.as_bytes())?.rows;
@@ -193,7 +263,16 @@ impl Inner {
                 rows.extend(got);
                 match page.continuation {
                     Some(next) if !empty => continuation = Some(next),
-                    _ => return Ok(rows),
+                    _ => {
+                        return Ok(ViewRows {
+                            rows,
+                            cursor,
+                            fold,
+                            cached,
+                            age_ms,
+                            partial: false,
+                        });
+                    }
                 }
             }
         }
@@ -256,15 +335,9 @@ pub fn spawn(
     })
 }
 
-/// Waits through the retry owner, in slices so a cancel is noticed.
+/// Waits through the retry owner, waking immediately when the subscription is cancelled.
 fn wait(inner: &Inner, shared: &StreamShared, delay: Duration) {
-    let mut left = delay;
-    let slice = Duration::from_millis(250);
-    while !left.is_zero() && !shared.is_cancelled() {
-        let step = left.min(slice);
-        inner.retry.wait(step);
-        left = left.saturating_sub(step);
-    }
+    inner.retry.wait_cancelable(delay, shared);
 }
 
 fn reconnecting(inner: &Inner, shared: &StreamShared, listener: &dyn StreamListener) {
@@ -465,5 +538,226 @@ fn frames(
             }
             Err(_) => return End::Dropped,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{OperationRecord, default_config};
+    use crate::runtime::{HostClock, SystemClock};
+    use crate::session::RetryPolicy;
+    use crate::sse::Frame;
+    use std::sync::Condvar;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    struct FixedClock(AtomicI64);
+
+    impl HostClock for FixedClock {
+        fn now_ms(&self) -> i64 {
+            self.0.load(Ordering::SeqCst)
+        }
+
+        fn sleep_ms(&self, ms: u64) {
+            self.0.fetch_add(ms as i64, Ordering::SeqCst);
+        }
+    }
+
+    struct ReconnectSignal {
+        reconnecting: Mutex<bool>,
+        cv: Condvar,
+    }
+
+    impl ReconnectSignal {
+        fn new() -> Self {
+            Self {
+                reconnecting: Mutex::new(false),
+                cv: Condvar::new(),
+            }
+        }
+
+        fn wait_reconnecting(&self) {
+            let guard = self.reconnecting.lock().unwrap();
+            let (guard, timeout) = self
+                .cv
+                .wait_timeout_while(guard, Duration::from_secs(5), |seen| !*seen)
+                .unwrap();
+            assert!(!timeout.timed_out(), "timed out waiting for Reconnecting");
+            assert!(*guard);
+        }
+    }
+
+    impl StreamListener for ReconnectSignal {
+        fn on_frame(&self, _frame: Frame) {}
+        fn on_snapshot(&self, _page: ViewPage) {}
+        fn on_operation(&self, _operation: OperationRecord) {}
+        fn on_state(&self, state: StreamState) {
+            if matches!(state, StreamState::Reconnecting { .. }) {
+                *self.reconnecting.lock().unwrap() = true;
+                self.cv.notify_all();
+            }
+        }
+    }
+
+    #[test]
+    fn stream_shared_cancel_wakes_wait_timeout_immediately() {
+        let shared = Arc::new(StreamShared::default());
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let s = shared.clone();
+        let e = entered.clone();
+        let worker = std::thread::spawn(move || {
+            {
+                let mut started = e.0.lock().unwrap();
+                *started = true;
+                e.1.notify_all();
+            }
+            s.wait_timeout(Duration::from_secs(10))
+        });
+
+        {
+            let guard = entered.0.lock().unwrap();
+            let _ = entered
+                .1
+                .wait_timeout_while(guard, Duration::from_secs(2), |started| !*started)
+                .unwrap();
+        }
+
+        let start = SystemClock.now_ms();
+        shared.cancel();
+        let cancelled = worker.join().unwrap();
+        let elapsed_ms = SystemClock.now_ms().saturating_sub(start);
+
+        assert!(cancelled);
+        assert!(
+            elapsed_ms < 200,
+            "StreamShared::cancel took {elapsed_ms}ms to wake waiter (expected <200ms)"
+        );
+    }
+
+    #[test]
+    fn subscription_cancel_wakes_reconnecting_thread_without_polling_stall() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = default_config(
+            dir.path().join("missing-swd.sock").display().to_string(),
+            dir.path().join("store.sqlite").display().to_string(),
+            "cancel-test".into(),
+        );
+        cfg.retry = RetryPolicy {
+            base_ms: 5_000,
+            cap_ms: 5_000,
+            stable_ms: 30_000,
+        };
+        let core = crate::Core::new(cfg).unwrap();
+        let listener = Arc::new(ReconnectSignal::new());
+        let sub = core.subscribe("machines".into(), None, listener.clone());
+
+        listener.wait_reconnecting();
+
+        let start = SystemClock.now_ms();
+        sub.cancel();
+        let elapsed_ms = SystemClock.now_ms().saturating_sub(start);
+
+        assert!(!sub.is_active());
+        assert!(
+            elapsed_ms < 200,
+            "Subscription::cancel stalled {elapsed_ms}ms during 5000ms backoff (expected <200ms)"
+        );
+    }
+
+    fn view_json(
+        name: &str,
+        cursor: &str,
+        fold: &str,
+        rows: Value,
+        continuation: Option<&str>,
+    ) -> String {
+        let mut omissions = serde_json::json!({
+            "rows": if continuation.is_some() { 1 } else { 0 },
+        });
+        if let Some(next) = continuation {
+            omissions["continuation"] = Value::String(next.to_string());
+        }
+        serde_json::json!({
+            "contract_version": crate::session::CONTRACT_VERSION,
+            "view": name,
+            "cursor": cursor,
+            "fold": fold,
+            "arguments": {},
+            "budget": { "bytes": 16384 },
+            "contradictions": [],
+            "coverage": [],
+            "rows": rows,
+            "omissions": omissions,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn view_rows_or_cached_degrades_gracefully_while_view_rows_requires_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = default_config(
+            dir.path().join("missing-swd.sock").display().to_string(),
+            dir.path().join("store.sqlite").display().to_string(),
+            "cache-test".into(),
+        );
+        let clock = Arc::new(FixedClock(AtomicI64::new(10_500)));
+        let inner = Inner::open(cfg, clock).unwrap();
+
+        let cursor = "dmn_00000000000000000000000001:1:12";
+        let fold = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
+        let body = view_json(
+            "machines",
+            cursor,
+            fold,
+            serde_json::json!([{"machine": "firecracker/dev-1"}]),
+            None,
+        );
+        inner
+            .store()
+            .cache_view("machines", "", Some(cursor), Some(fold), &body, 10_000)
+            .unwrap();
+
+        // Strict view_rows refuses cached-only views for callers requiring live authority state.
+        let strict = inner.view_rows("machines");
+        assert!(matches!(strict, Err(CoreError::Unreachable { .. })));
+
+        // Cached-aware helper degrades gracefully and surfaces cache provenance.
+        let degraded = inner.view_rows_or_cached("machines").unwrap();
+        assert!(degraded.cached);
+        assert!(!degraded.partial);
+        assert_eq!(degraded.age_ms, 500);
+        assert_eq!(degraded.cursor.as_deref(), Some(cursor));
+        assert_eq!(degraded.fold.as_deref(), Some(fold));
+        assert_eq!(degraded.rows.len(), 1);
+        assert_eq!(
+            degraded.rows[0].get("machine").and_then(Value::as_str),
+            Some("firecracker/dev-1")
+        );
+
+        // When a continuation page is absent from cache, return consistent prefix with partial = true.
+        let paged_body = view_json(
+            "decisions",
+            cursor,
+            fold,
+            serde_json::json!([{"decision": "dec_1"}]),
+            Some("page-2"),
+        );
+        inner
+            .store()
+            .cache_view(
+                "decisions",
+                "",
+                Some(cursor),
+                Some(fold),
+                &paged_body,
+                9_000,
+            )
+            .unwrap();
+        let partial = inner.view_rows_or_cached("decisions").unwrap();
+        assert!(partial.cached);
+        assert!(partial.partial);
+        assert_eq!(partial.age_ms, 1_500);
+        assert_eq!(partial.rows.len(), 1);
     }
 }

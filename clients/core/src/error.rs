@@ -5,7 +5,7 @@
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum CoreError {
     /// Nothing answered on the socket, or the answer was lost.
-    #[error("forged is not answering on {socket}: {detail}")]
+    #[error("swd is not answering on {socket}: {detail}")]
     Unreachable { socket: String, detail: String },
     /// The daemon speaks a contract version this core cannot decode.
     #[error("the daemon speaks contract {offered}; this core speaks {supported}")]
@@ -17,6 +17,7 @@ pub enum CoreError {
         code: String,
         reason: Option<String>,
         message: String,
+        hint: Option<String>,
         body: String,
     },
     /// The registry View lists no such capability for this principal.
@@ -67,3 +68,44 @@ impl From<sw_digest::CanonicalError> for CoreError {
 }
 
 pub type Result<T, E = CoreError> = std::result::Result<T, E>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreachable_error_uses_swd_branding() {
+        let err = CoreError::Unreachable {
+            socket: "/tmp/sw-api.sock".into(),
+            detail: "connection refused".into(),
+        };
+        let rendered = err.to_string();
+        assert_eq!(
+            rendered,
+            "swd is not answering on /tmp/sw-api.sock: connection refused"
+        );
+        assert!(!rendered.contains("forged"));
+    }
+
+    #[test]
+    fn refused_error_exposes_hint_directly() {
+        let err = CoreError::Refused {
+            status: 409,
+            code: "busy".into(),
+            reason: Some("SW_DAEMON_BUSY".into()),
+            message: "machine is busy".into(),
+            hint: Some("Wait for the active operation to settle.".into()),
+            body: "{}".into(),
+        };
+        assert_eq!(err.to_string(), "busy: machine is busy");
+        match err {
+            CoreError::Refused { hint, .. } => {
+                assert_eq!(
+                    hint.as_deref(),
+                    Some("Wait for the active operation to settle.")
+                );
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+    }
+}
