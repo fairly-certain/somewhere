@@ -1,6 +1,8 @@
 //! Startup and recurring schedule submission on [`Daemon`].
 
-use sw_kernel::{Intent, IntentKey, Principal, Submitted, reason as kernel_reason};
+use sw_kernel::{
+    Intent, IntentKey, OperationIntent, Principal, Scope, Submitted, reason as kernel_reason,
+};
 
 use crate::daemon::Daemon;
 use crate::error::CoreError;
@@ -21,7 +23,9 @@ impl Daemon {
     /// Submits the recurring reads the daemon follows as itself, each under the key
     /// `schedule-<name>`, which a restarted daemon finds the same Operation by. If an
     /// earlier schedule Operation has already settled (for example `faulted` before a
-    /// daemon upgrade), a live successor is started under `schedule-<name>-r<N>`.
+    /// daemon upgrade), or if its payload/capability changed across a daemon upgrade
+    /// (`SW_INTENT_PAYLOAD_MISMATCH`), the superseded live Operation is cancelled and a
+    /// live successor is started under `schedule-<name>-r<N>`.
     pub async fn submit_schedules(
         &self,
         reads: &[crate::compose::StartRead],
@@ -39,29 +43,41 @@ impl Daemon {
         read: &crate::compose::StartRead,
     ) -> Result<Submitted, CoreError> {
         const MAX_REPLACEMENTS: u32 = 1024;
+        let principal = Principal::Daemon(self.shared.info.id);
         for rev in 0..=MAX_REPLACEMENTS {
             let raw_key = if rev == 0 {
                 format!("schedule-{}", read.name)
             } else {
                 format!("schedule-{}-r{rev}", read.name)
             };
-            let key = IntentKey::new(raw_key).map_err(|e| CoreError::Failed {
+            let key = IntentKey::new(raw_key.clone()).map_err(|e| CoreError::Failed {
                 reason: kernel_reason::SW_INTENT_KEY.to_string(),
                 message: e.to_string(),
             })?;
-            let answer = self
+            let answer = match self
                 .submit(Intent {
-                    principal: Principal::Daemon(self.shared.info.id),
+                    principal: principal.clone(),
                     delegation: None,
                     parent: None,
-                    key,
+                    key: key.clone(),
                     capability: read.capability.clone(),
                     arguments: read.arguments.clone(),
                     expires: None,
                     preconditions: Vec::new(),
                     context: Default::default(),
                 })
-                .await?;
+                .await
+            {
+                Ok(answer) => answer,
+                Err(CoreError::Refused(refusal))
+                    if refusal.reason == kernel_reason::SW_INTENT_PAYLOAD_MISMATCH =>
+                {
+                    self.cancel_superseded_schedule(&principal, &key, &raw_key)
+                        .await;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             let Submitted::Existing { operation } = answer else {
                 return Ok(answer);
             };
@@ -82,6 +98,50 @@ impl Daemon {
                 read.name
             ),
         })
+    }
+
+    /// Best-effort cancellation of a live recurring schedule whose key now collides with an
+    /// upgraded daemon's changed payload/capability, so the superseded schedule stops running
+    /// once its replacement `-r<N>` takes over.
+    async fn cancel_superseded_schedule(
+        &self,
+        principal: &Principal,
+        key: &IntentKey,
+        raw_key: &str,
+    ) {
+        let Ok(Some(old_id)) = self
+            .by_key(Scope::root(principal.clone()), key.clone())
+            .await
+        else {
+            return;
+        };
+        let is_live = self
+            .operation(old_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|op| !op.record.settled());
+        if !is_live {
+            return;
+        }
+        let Ok(cancel_key) = IntentKey::new(format!("supersede-{raw_key}")) else {
+            return;
+        };
+        if let Err(error) = self
+            .deliver(
+                old_id,
+                OperationIntent::Cancel { key: cancel_key },
+                principal.clone(),
+            )
+            .await
+        {
+            tracing::debug!(
+                operation = %old_id,
+                key = raw_key,
+                %error,
+                "could not cancel superseded schedule before advancing revision"
+            );
+        }
     }
 
     async fn submit_reads(

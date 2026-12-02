@@ -88,14 +88,17 @@ pub async fn reader(
     })
 }
 
-/// Extracts View query arguments from the generated `GetViewQuery` parameters.
+/// Extracts View query arguments from the generated `GetViewQuery` parameters,
+/// including extra view-specific query parameters forwarded verbatim just like MCP
+/// `resources/read` URI queries.
 pub fn query_arguments(query: &crate::routes::GetViewQuery) -> BTreeMap<String, String> {
+    let mut args = query.extra.clone();
     let capability = query
         .capability
         .as_ref()
         .and_then(|c| serde_json::to_value(c).ok())
         .and_then(|v| v.as_str().map(str::to_owned));
-    [
+    for (k, v) in [
         ("subject", query.subject.clone()),
         ("ref", query.r#ref.clone()),
         ("selector", query.selector.clone()),
@@ -120,10 +123,12 @@ pub fn query_arguments(query: &crate::routes::GetViewQuery) -> BTreeMap<String, 
                 .filter(|&secs| secs >= 0)
                 .map(|secs| secs.to_string()),
         ),
-    ]
-    .into_iter()
-    .filter_map(|(k, v)| Some((k.to_owned(), v?)))
-    .collect()
+    ] {
+        if let Some(value) = v {
+            args.insert(k.to_owned(), value);
+        }
+    }
+    args
 }
 
 /// One View read: its name, the Operation it names, its arguments, its budget, the row
@@ -313,4 +318,35 @@ pub async fn record(
         .record_read(read)
         .await
         .map_err(|e| errors::refusal_of(&e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::Query as AxumQuery;
+    use axum::http::Uri;
+
+    #[test]
+    fn extra_view_query_parameters_are_forwarded_for_http_reads() {
+        let uri: Uri = "/v1/views/facts?machine=firecracker/int-9739&repo=frontends/frontend&fields=checkout,readiness&rows=100"
+            .parse()
+            .expect("uri");
+        let AxumQuery(query) =
+            AxumQuery::<crate::routes::GetViewQuery>::try_from_uri(&uri).expect("parse query");
+        assert_eq!(query.rows, Some(100));
+        let args = query_arguments(&query);
+        assert_eq!(
+            args.get("machine").map(String::as_str),
+            Some("firecracker/int-9739")
+        );
+        assert_eq!(
+            args.get("repo").map(String::as_str),
+            Some("frontends/frontend")
+        );
+        assert_eq!(
+            args.get("fields").map(String::as_str),
+            Some("checkout,readiness")
+        );
+        assert!(!args.contains_key("rows"));
+    }
 }

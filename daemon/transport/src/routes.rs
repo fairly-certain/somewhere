@@ -123,7 +123,6 @@ impl IntoResponse for GetSchemaResponse {
 
 /// `getView`'s query.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct GetViewQuery {
     pub cursor: Option<wire::Cursor>,
     pub subject: Option<String>,
@@ -141,6 +140,9 @@ pub struct GetViewQuery {
     pub active_only: Option<bool>,
     pub rows: Option<i64>,
     pub bytes: Option<i64>,
+    /// Extra view-specific query parameters forwarded to the View's own argument parser.
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, String>,
 }
 
 /// What `getView` answers: a declared response, or an error the guard or the daemon gives.

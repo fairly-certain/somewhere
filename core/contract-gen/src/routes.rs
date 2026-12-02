@@ -500,16 +500,26 @@ fn render(ops: &[Op], table: &Table) -> String {
 fn render_types(s: &mut String, op: &Op) {
     let name = camel(&op.id);
     if !op.query.is_empty() {
+        let open_view_query = op.id == "getView";
         let _ = writeln!(
             s,
-            "/// `{}`'s query.\n#[derive(Debug, Clone, Default, serde::Deserialize)]\n#[serde(deny_unknown_fields)]\npub struct {name}Query {{",
+            "/// `{}`'s query.\n#[derive(Debug, Clone, Default, serde::Deserialize)]",
             op.id
         );
+        if !open_view_query {
+            s.push_str("#[serde(deny_unknown_fields)]\n");
+        }
+        let _ = writeln!(s, "pub struct {name}Query {{");
         for q in &op.query {
             if q.rust.trim_start_matches("r#") != q.name {
                 let _ = writeln!(s, "    #[serde(rename = {:?})]", q.name);
             }
             let _ = writeln!(s, "    pub {}: Option<{}>,", q.rust, q.ty);
+        }
+        if open_view_query {
+            s.push_str("    /// Extra view-specific query parameters forwarded to the View's own argument parser.\n");
+            s.push_str("    #[serde(flatten)]\n");
+            s.push_str("    pub extra: std::collections::BTreeMap<String, String>,\n");
         }
         s.push_str("}\n\n");
     }

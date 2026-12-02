@@ -261,11 +261,31 @@ fn rig(config: DriverConfig) -> Rig {
         Effect::IdempotentWrite(Arc::new(HugeError)),
         "local",
     );
+    let demo_poll = CapabilityDecl::new(
+        name("demo.poll.v1"),
+        SchemaDoc::parse(ANY).expect("schema"),
+        SchemaDoc::parse(ANY).expect("schema"),
+        Effect::RepeatableRead(Arc::new(Hang)),
+        "local",
+    )
+    .recurring(sw_kernel::Recurrence {
+        interval: SignedDuration::from_mins(5),
+        jitter: SignedDuration::ZERO,
+        while_failing: None,
+        source: Arc::new(|_| Ok("demo".into())),
+        budget: sw_kernel::SourceBudget {
+            capacity: 10,
+            refill: sw_kernel::Rate {
+                tokens_per_hour: 600.0,
+            },
+        },
+    });
     composer
         .capability(start)
         .capability(hang)
         .capability(panics)
         .capability(huge_err)
+        .capability(demo_poll)
         .fold(ViewDecl {
             fold: FoldSpec {
                 view: "machines".into(),
@@ -733,4 +753,44 @@ async fn an_oversized_effect_error_settles_with_artifact_and_give_way_exits_clea
         .expect("deliver give-way");
     let exit = rig.thread.join().expect("driver thread joined cleanly");
     assert_eq!(exit, Exit::GaveWay);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn submit_schedules_advances_revision_when_payload_changes_across_upgrade() {
+    let rig = rig(DriverConfig::default());
+    let read_v1 = sw_compose::StartRead {
+        name: "demo".into(),
+        capability: name("demo.poll.v1"),
+        arguments: json!({"v": 1}),
+    };
+    let read_v2 = sw_compose::StartRead {
+        name: "demo".into(),
+        capability: name("demo.poll.v1"),
+        arguments: json!({"v": 2}),
+    };
+
+    let first = rig.daemon.submit_schedules(&[read_v1]).await;
+    let first_id = match &first[0].1 {
+        Ok(Submitted::Accepted { operation, .. }) => *operation,
+        other => panic!("expected first schedule accepted, got {other:?}"),
+    };
+
+    // Upgrading the schedule's payload collides with schedule-demo (SW_INTENT_PAYLOAD_MISMATCH);
+    // submit_schedules must cancel the superseded op and advance to schedule-demo-r1.
+    let second = rig
+        .daemon
+        .submit_schedules(std::slice::from_ref(&read_v2))
+        .await;
+    let second_id = match &second[0].1 {
+        Ok(Submitted::Accepted { operation, .. }) => *operation,
+        other => panic!("expected upgraded schedule accepted on -r1, got {other:?}"),
+    };
+    assert_ne!(first_id, second_id);
+
+    // A subsequent restart with the same upgraded payload finds schedule-demo-r1 cleanly.
+    let third = rig.daemon.submit_schedules(&[read_v2]).await;
+    match &third[0].1 {
+        Ok(Submitted::Existing { operation }) => assert_eq!(*operation, second_id),
+        other => panic!("expected existing upgraded schedule, got {other:?}"),
+    }
 }
