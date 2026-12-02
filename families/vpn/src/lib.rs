@@ -45,6 +45,7 @@ pub mod mode;
 mod observe;
 mod output;
 pub mod placement;
+pub mod profile_discover;
 pub mod profile_store;
 mod profile_verbs;
 pub mod profiles;
@@ -76,9 +77,14 @@ pub use gateway::{Gateway, GatewayError, NativeGateway, RemoteGateway};
 pub use host::{HostSteps, NativeHostSteps, RootWork, StepError};
 pub use mode::{ModeOptions, ProbeOutcome, TargetProber, TcpProber, VpnMode};
 pub use placement::Placement;
+pub use profile_discover::{
+    DiscoveredProfileRow, has_ovpn_external_files, inline_ovpn_external_files, is_wireguard_config,
+    parse_viscosity_name, slugify_profile_id,
+};
 pub use profile_store::{
-    ParsedVpnConfig, ProfileConnectRequest, ProfileUpsertRequest, StoredProfileRow, VpnMfaMode,
-    VpnProfileStore, parse_ovpn_config, parse_wireguard_config, validate_profile_id,
+    DiscoverProfilesResult, ParsedVpnConfig, ProfileConnectRequest, ProfileUpsertRequest,
+    StoredProfileRow, VpnMfaMode, VpnProfileStore, parse_ovpn_config, parse_wireguard_config,
+    validate_profile_id,
 };
 pub use profiles::{LiveProfileStatus, MultiGateway, VpnDriver, VpnProfileSpec};
 pub use state::{GatewayState, Known};
@@ -98,6 +104,7 @@ pub const UPGRADE: &str = upgrade::Upgrade::NAME;
 pub const GATEWAY_UPGRADE: &str = gateway_upgrade::GATEWAY_UPGRADE;
 pub const CHECK: &str = checklist::Checklist::NAME;
 pub const PROFILES_OBSERVE: &str = profile_verbs::ObserveProfiles::NAME;
+pub const PROFILES_DISCOVER: &str = profile_discover::DiscoverProfiles::NAME;
 pub const PROFILE_UPSERT: &str = profile_verbs::UpsertProfile::NAME;
 pub const PROFILE_DELETE: &str = profile_verbs::DeleteProfile::NAME;
 pub const PROFILE_CONNECT: &str = profile_verbs::ConnectProfile::NAME;

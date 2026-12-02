@@ -576,6 +576,7 @@ pub(crate) fn register_profiles(
             o.publishes = vec![VPN_VIEW.into(), "operation".into()];
         }),
     )?);
+    crate::profile_discover::register_discover(composer, family)?;
     let t30 = SignedDuration::from_secs(30);
     let l2m = SignedDuration::from_mins(2);
     register_write_cap(

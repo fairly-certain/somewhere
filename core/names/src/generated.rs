@@ -339,6 +339,8 @@ pub const VPN_PROFILE_DISCONNECT_V1: &str = "vpn.profile.disconnect.v1";
 pub const VPN_PROFILE_SWITCH_DEFAULT_V1: &str = "vpn.profile.switch-default.v1";
 /// Create or update a named VPN profile (OpenVPN, WireGuard, OpenConnect, or Tailscale).
 pub const VPN_PROFILE_UPSERT_V1: &str = "vpn.profile.upsert.v1";
+/// Scan common local VPN client locations (Viscosity, Tunnelblick, OpenVPN, WireGuard) for importable configs.
+pub const VPN_PROFILES_DISCOVER_V1: &str = "vpn.profiles.discover.v1";
 /// List all configured multi-VPN profiles and their live connection states into the vpn View.
 pub const VPN_PROFILES_OBSERVE_V1: &str = "vpn.profiles.observe.v1";
 /// Add or remove a hostname rule or direct exception on the gateway, for every device.
@@ -573,6 +575,7 @@ pub const ALL: &[&str] = &[
     VPN_PROFILE_DISCONNECT_V1,
     VPN_PROFILE_SWITCH_DEFAULT_V1,
     VPN_PROFILE_UPSERT_V1,
+    VPN_PROFILES_DISCOVER_V1,
     VPN_PROFILES_OBSERVE_V1,
     VPN_RULE_CHANGE_V1,
     VPN_RULES_OBSERVE_V1,

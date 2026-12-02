@@ -69,6 +69,7 @@ pub mod updates;
 mod variant_registration;
 pub mod vpn;
 pub mod vpn_boat;
+pub mod vpn_discover;
 pub mod vpn_ops;
 pub mod vpn_profiles;
 pub mod vpn_web;

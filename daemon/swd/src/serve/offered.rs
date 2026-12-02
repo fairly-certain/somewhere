@@ -322,6 +322,7 @@ const P1_INGRESS: &[&str] = &[
     "vpn.profile.switch-default.v1",
     "vpn.profile.upsert.v1",
     "vpn.profiles.observe.v1",
+    "vpn.profiles.discover.v1",
 ];
 /// Wave 4B removed org-specific QA family capabilities (now supplied by external packs).
 const W4_REMOVED_QA: &[&str] = &[

@@ -374,6 +374,12 @@ impl fmt::Debug for ProfileConnectRequest {
     }
 }
 
+/// Result tuple returned by [`VpnProfileStore::discover`]: `(discovered_rows, scanned_locations)`.
+pub type DiscoverProfilesResult = (
+    Vec<crate::profile_discover::DiscoveredProfileRow>,
+    Vec<String>,
+);
+
 /// Host composition-root store managing `~/.config/somewhere/vpns.yaml`, `0600` imported
 /// `.ovpn`/`.conf`/auth files, and live `sw-vpnd multi` lifecycle.
 pub trait VpnProfileStore: Send + Sync + fmt::Debug {
@@ -402,6 +408,12 @@ pub trait VpnProfileStore: Send + Sync + fmt::Debug {
         &self,
         id: &str,
     ) -> EffectFuture<'_, Result<(String, Vec<StoredProfileRow>), String>>;
+
+    /// Scans common local VPN client directories (Viscosity, Tunnelblick, OpenVPN, WireGuard)
+    /// for importable configs. Never returns private keys, certificates, or credentials.
+    fn discover(&self) -> EffectFuture<'_, Result<DiscoverProfilesResult, String>> {
+        Box::pin(async { Ok((Vec::new(), Vec::new())) })
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

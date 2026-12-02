@@ -359,6 +359,7 @@ const ENTRIES: &[Entry] = &[
     ("vpn.on.v1", switch, as_it_is),
     ("vpn.connect.v1", connect, disconnected),
     ("vpn.profiles.observe.v1", read, as_it_is),
+    ("vpn.profiles.discover.v1", read, as_it_is),
     ("vpn.profile.upsert.v1", profile_upsert, as_it_is),
     ("vpn.profile.connect.v1", profile_connect, seed_profile),
     (

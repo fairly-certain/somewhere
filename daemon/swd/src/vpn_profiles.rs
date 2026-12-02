@@ -352,22 +352,21 @@ impl HostVpnProfileStore {
     }
 }
 
-fn merge_unique(base: Vec<String>, extra: Vec<String>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for item in base.into_iter().chain(extra) {
-        let cleaned = item.trim();
-        if !cleaned.is_empty() && !out.iter().any(|e| e.eq_ignore_ascii_case(cleaned)) {
-            out.push(cleaned.to_owned());
-        }
-    }
-    out
-}
+use crate::vpn_discover::{discover_host_vpn_configs, load_ovpn_with_inlined_files, merge_unique};
 
 impl VpnProfileStore for HostVpnProfileStore {
     fn list(&self) -> EffectFuture<'_, Result<Vec<StoredProfileRow>, String>> {
         Box::pin(async move {
             let cfg = self.load_file()?;
             Ok(self.list_rows(&cfg).await)
+        })
+    }
+
+    fn discover(&self) -> EffectFuture<'_, Result<sw_family_vpn::DiscoverProfilesResult, String>> {
+        Box::pin(async move {
+            let cfg = self.load_file()?;
+            let existing = self.list_rows(&cfg).await;
+            Ok(discover_host_vpn_configs(&self.home, &existing))
         })
     }
 
@@ -392,8 +391,12 @@ impl VpnProfileStore for HostVpnProfileStore {
                 && let Some(src_path) = req.config_file.as_deref()
             {
                 let expanded = self.expand_path(src_path);
-                let text = std::fs::read_to_string(&expanded)
-                    .map_err(|e| format!("read VPN config {}: {e}", expanded.display()))?;
+                let text = if req.driver == VpnDriver::OpenVpn {
+                    load_ovpn_with_inlined_files(&expanded)?
+                } else {
+                    std::fs::read_to_string(&expanded)
+                        .map_err(|e| format!("read VPN config {}: {e}", expanded.display()))?
+                };
                 imported_text = Some(text);
             }
 

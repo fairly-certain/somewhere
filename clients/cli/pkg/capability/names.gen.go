@@ -345,6 +345,8 @@ const (
 	VpnProfileSwitchDefaultV1 = "vpn.profile.switch-default.v1"
 	// VpnProfileUpsertV1 is vpn.profile.upsert.v1: Create or update a named VPN profile (OpenVPN, WireGuard, OpenConnect, or Tailscale).
 	VpnProfileUpsertV1 = "vpn.profile.upsert.v1"
+	// VpnProfilesDiscoverV1 is vpn.profiles.discover.v1: Scan common local VPN client locations (Viscosity, Tunnelblick, OpenVPN, WireGuard) for importable configs.
+	VpnProfilesDiscoverV1 = "vpn.profiles.discover.v1"
 	// VpnProfilesObserveV1 is vpn.profiles.observe.v1: List all configured multi-VPN profiles and their live connection states into the vpn View.
 	VpnProfilesObserveV1 = "vpn.profiles.observe.v1"
 	// VpnRuleChangeV1 is vpn.rule.change.v1: Add or remove a hostname rule or direct exception on the gateway, for every device.
@@ -580,6 +582,7 @@ var All = []string{
 	VpnProfileDisconnectV1,
 	VpnProfileSwitchDefaultV1,
 	VpnProfileUpsertV1,
+	VpnProfilesDiscoverV1,
 	VpnProfilesObserveV1,
 	VpnRuleChangeV1,
 	VpnRulesObserveV1,

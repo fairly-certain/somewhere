@@ -105,7 +105,8 @@ func newVPNCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 		command.AddCommand(v.controlCommand(options, action))
 	}
 	command.AddCommand(v.placementCommand(options), v.setupCommand(), v.useCommand(), v.loginCommand(),
-		v.listCommand(options), v.switchDefaultCommand(options), v.multiStartCommand(),
+		v.listCommand(options), v.discoverCommand(options), v.importCommand(options),
+		v.switchDefaultCommand(options), v.multiStartCommand(),
 		v.switchCommand(options, capabilityVPNOff), v.switchCommand(options, capabilityVPNOn))
 	return command
 }
