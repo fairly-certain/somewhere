@@ -308,6 +308,7 @@ fn run_rg(
         });
         let mut collected = Collector::default();
         let mut cut = false;
+        let mut begun_files: u64 = 0;
         let mut reader = BufReader::new(stdout);
         let mut line = Vec::new();
         while let Ok(Some(kept)) = read_line(&mut reader, &mut line, MAX_JSON_LINE) {
@@ -331,6 +332,9 @@ fn run_rg(
                 .and_then(|d| data_text(get(d, "lines")))
                 .unwrap_or_default();
             match (kind, line_number) {
+                ("begin", _) => {
+                    begun_files += 1;
+                }
                 ("match", Some(n)) => {
                     if collected.count() >= limits.matches {
                         cut = true;
@@ -367,6 +371,9 @@ fn run_rg(
         // Matches pending when the count cut the stream are within the limit.
         if !collected.flush(limits) {
             cut = true;
+        }
+        if collected.response.files_searched == 0 && begun_files > 0 {
+            collected.response.files_searched = begun_files;
         }
         drop(reader);
         if cut {
@@ -487,6 +494,17 @@ mod tests {
             assert_eq!(first.context_before, ["import x;"], "{engine}");
             assert_eq!(first.context_after, ["export { deskPhase };"], "{engine}");
             assert!(!response.truncated && response.files_searched >= 1);
+            // Cutting early on max_matches must still report files_searched >= 1.
+            let cut_early = search(&base, engine, |r| {
+                r.globs = vec!["*.ts".into(), "!dist/**".into()];
+                r.max_matches = Some(1);
+            });
+            assert!(
+                cut_early.truncated && cut_early.files_searched >= 1,
+                "{engine}: truncated={} files_searched={}",
+                cut_early.truncated,
+                cut_early.files_searched
+            );
             // Case folding reaches the comment in b.tsx.
             let folded = search(&base, engine, |r| r.case_sensitive = Some(false));
             assert!(
