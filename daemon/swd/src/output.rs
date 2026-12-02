@@ -24,7 +24,7 @@ use sw_kernel::{
 const MAX_BATCH_BYTES: usize = 64 << 10;
 const MAX_BATCH_LINES: usize = 2000;
 const READ_TIMEOUT: SignedDuration = SignedDuration::from_secs(10);
-const META_PREFIX: &str = "@@SW_LOG_META@@ ";
+const META_PREFIX: &str = "@@LOG_META@@ ";
 
 /// POSIX sh helper reading bounded slices from each requested component log file.
 ///
@@ -83,7 +83,7 @@ while [ "$#" -ge 2 ]; do
     avail=65536
   fi
   next_off=$((start_off + avail))
-  printf '@@SW_LOG_META@@ %s %s %s %s\n' "$comp" "$id" "$next_off" "$avail"
+  printf '@@LOG_META@@ %s %s %s %s\n' "$comp" "$id" "$next_off" "$avail"
   if [ "$avail" -gt 0 ]; then
     tail -c "+$((start_off + 1))" "$f" 2>/dev/null | head -c "$avail"
     printf '\n'
@@ -287,7 +287,8 @@ mod tests {
 
     #[test]
     fn parses_framed_log_chunks_and_cursors() {
-        let payload = b"@@SW_LOG_META@@ mis file:42 12 12\nline1\nline2\n\n@@SW_LOG_META@@ fe file:99 5 5\nready\n";
+        let payload =
+            b"@@LOG_META@@ mis file:42 12 12\nline1\nline2\n\n@@LOG_META@@ fe file:99 5 5\nready\n";
         let batch = parse_batch(payload);
         assert_eq!(
             batch.cursors.get("mis"),
