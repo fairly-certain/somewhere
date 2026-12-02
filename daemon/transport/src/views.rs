@@ -160,6 +160,25 @@ fn arguments_digest(query: &Query) -> Result<sw_digest::Digest<sw_digest::Payloa
         .map_err(|e| Refusal::new(Code::Failed, Reason::new("SW_DAEMON_ERROR"), e.to_string()))
 }
 
+/// Hides inventory rows explicitly tagged with a Context other than `context` so
+/// cross-context machines/endpoints never leak across Context boundaries, while
+/// keeping legacy untagged (`context: null`) rows visible.
+fn filter_rows_for_context(rows: &mut Vec<Value>, context: &ContextId) {
+    let want = context.as_str();
+    rows.retain(|row| {
+        let row_ctx = row
+            .pointer("/current/context")
+            .or_else(|| row.get("context"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match row_ctx {
+            None => true,
+            Some(ctx) => ctx == want,
+        }
+    });
+}
+
 /// The export View: one row, the tree's journal written in the format asked.
 async fn export_page(daemon: &Daemon, query: &Query) -> Result<ViewPage, Refusal> {
     let operation = query.operation.ok_or_else(|| {
@@ -277,6 +296,12 @@ pub async fn read(
         }
         if query.name == "peers" {
             crate::mapping::peers(&mut page);
+        }
+        if matches!(
+            query.name.as_str(),
+            "machines" | "machine-summary" | "endpoints"
+        ) {
+            filter_rows_for_context(&mut page.rows, &query.context);
         }
         page
     };

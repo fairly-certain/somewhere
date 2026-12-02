@@ -5,10 +5,12 @@
 //! one source names a Context and they disagree, or when any value fails [`ContextId`] syntax
 //! validation, the request is refused with `400 Bad Request` (`SW_REQUEST_CONTEXT`).
 
+use std::collections::BTreeSet;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::Request;
+use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
@@ -30,6 +32,28 @@ const MAX_INSPECT_BODY: usize = 8 << 20;
 /// Whether the HTTP request explicitly named a Context (via header, query, or Intent body).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExplicitContext(pub Option<ContextId>);
+
+impl crate::Transport {
+    /// Restricts explicit request Contexts to `contexts` (always including `"default"`) when `Some`.
+    #[must_use]
+    pub fn with_allowed_contexts(mut self, contexts: Option<BTreeSet<ContextId>>) -> Self {
+        self.allowed_contexts = contexts.map(|mut set| {
+            set.insert(ContextId::default());
+            Arc::new(set)
+        });
+        self
+    }
+}
+
+pub(crate) fn apply_layer(
+    router: axum::Router,
+    allowed: Option<Arc<BTreeSet<ContextId>>>,
+) -> axum::Router {
+    router.layer(axum::middleware::from_fn_with_state(
+        allowed,
+        resolve_request_context_with_allowed,
+    ))
+}
 
 fn bad_context(message: impl Into<String>) -> Refusal {
     Refusal::new(Code::Failed, SW_REQUEST_CONTEXT, message)
@@ -178,7 +202,17 @@ fn is_intent_post(method: &Method, path: &str) -> bool {
 /// Axum middleware that resolves `X-Sw-Context`, optional `?context=`, and optional JSON
 /// `"context"` on Intent POST bodies, storing the validated [`ContextId`] on [`Caller`] and
 /// [`ExplicitContext`] in request extensions.
-pub async fn resolve_request_context(mut request: Request, next: Next) -> Response {
+pub async fn resolve_request_context(request: Request, next: Next) -> Response {
+    resolve_request_context_with_allowed(State(None), request, next).await
+}
+
+/// Same as [`resolve_request_context`], additionally refusing explicit Context names that are
+/// not listed in `allowed` when the daemon configured a fixed set of known Contexts.
+pub(crate) async fn resolve_request_context_with_allowed(
+    State(allowed): State<Option<Arc<BTreeSet<ContextId>>>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let header_ctx = match request.headers().get(CONTEXT_HEADER) {
         None => None,
         Some(value) => match value.to_str() {
@@ -241,6 +275,17 @@ pub async fn resolve_request_context(mut request: Request, next: Next) -> Respon
         Err(refusal) => return errors::raw(StatusCode::BAD_REQUEST, &refusal),
     };
     let resolved = explicit.0.clone().unwrap_or_default();
+    if let (Some(set), Some(explicit_ctx)) = (&allowed, &explicit.0)
+        && !set.contains(explicit_ctx)
+    {
+        return errors::raw(
+            StatusCode::BAD_REQUEST,
+            &bad_context(format!(
+                "context {:?} is not configured in config.toml",
+                explicit_ctx.as_str()
+            )),
+        );
+    }
     if let Some(caller) = request.extensions_mut().get_mut::<Caller>() {
         caller.context = resolved;
     }

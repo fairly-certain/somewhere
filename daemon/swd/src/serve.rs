@@ -453,6 +453,7 @@ fn compose(
     // family's capabilities on it. A kind lists none. The workspace family's run on a
     // workspace, not on an instance's machines, and no instance ever listed them.
     let pressure = crate::host_pressure::wire(&mut composer, config, clock, &mut instances);
+    crate::output::GuestOutputReader::register(&mut composer, &instances);
     for mut instance in instances {
         instance.capabilities = sw_family_machines::offered_with_guest_upgrade(
             &instance,
@@ -847,6 +848,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
             fast,
             pressure,
             startup_intents,
+            allowed_contexts: crate::contexts::allowed_set(&config),
         },
         extras,
         &clock,
@@ -897,6 +899,7 @@ struct Serving {
     fast: Option<Arc<dyn sw_transport::FastReads>>,
     pressure: Arc<crate::host_pressure::HostPressureTracker>,
     startup_intents: Option<StartupIntents>,
+    allowed_contexts: Option<std::collections::BTreeSet<sw_kernel::ContextId>>,
 }
 
 /// The federation and, under `--tailnet`, the connections its listener accepts.
@@ -952,6 +955,7 @@ async fn lifetime(
         fast,
         pressure,
         startup_intents,
+        allowed_contexts,
     } = serving;
     reconcile_startup_intents(startup_intents.as_ref(), &daemon, &recovery).await;
     let listener = tokio::net::UnixListener::from_std(listener)
@@ -990,7 +994,8 @@ async fn lifetime(
         .with_fleet(peers.federation.clone())
         .with_readiness(Arc::new(readiness))
         .with_terminals(terminals)
-        .with_preview_urls(preview_urls);
+        .with_preview_urls(preview_urls)
+        .with_allowed_contexts(allowed_contexts);
     let app = sw_transport::app(workspace::serving(transport, fast), owner);
     // The peer routes on the tailnet listener, and the greetings of enrolled peers.
     if let Some(incoming) = peers.incoming {

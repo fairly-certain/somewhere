@@ -52,6 +52,7 @@ mod memory;
 pub mod mirror;
 pub mod network_work;
 pub mod notify;
+pub mod output;
 pub mod pipelines;
 pub mod pools;
 pub mod process;

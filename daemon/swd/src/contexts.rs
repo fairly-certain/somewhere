@@ -28,6 +28,21 @@ pub const VIEW: &str = "contexts";
 const INPUT: &str = r#"{"type":"object","properties":{"cwd":{"type":"string","description":"Optional working directory used to resolve directory-scoped contexts"}},"additionalProperties":false}"#;
 const OUTPUT: &str = r#"{"type":"object","properties":{"active":{"type":"string"},"source":{"type":"string"},"contexts":{"type":"array"}}}"#;
 
+/// Returns the configured Context allow-list (plus `"default"`) when `config.contexts` is
+/// non-empty, or `None` when no named contexts are configured.
+pub(crate) fn allowed_set(config: &Config) -> Option<BTreeSet<ContextId>> {
+    if config.contexts.is_empty() {
+        return None;
+    }
+    let mut set: BTreeSet<ContextId> = config
+        .contexts
+        .keys()
+        .filter_map(|name| name.parse().ok())
+        .collect();
+    set.insert(ContextId::default());
+    Some(set)
+}
+
 /// Resolves the active context from an explicit per-call override (when non-default),
 /// `SOMEWHERE_CONTEXT`, `<config_dir>/active-context`, and `default_context` in `config`.
 pub(crate) fn resolve_call_context(
