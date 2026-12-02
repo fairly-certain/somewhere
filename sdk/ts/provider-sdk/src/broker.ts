@@ -671,7 +671,7 @@ export class Net {
       for (const [k, v] of res.headers) {
         responseHeaders.append(k, v);
       }
-      return new Response(res.body, {
+      return new Response(res.body as BodyInit, {
         status: res.status,
         headers: responseHeaders,
       });

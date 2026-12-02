@@ -325,8 +325,8 @@ function toWebResponse(res: HttpResponse): Response {
   for (const [k, v] of res.headers) {
     responseHeaders.append(k, v);
   }
-  const body =
-    res.status === 204 || res.status === 205 || res.status === 304 ? null : res.body;
+  const body: BodyInit | null =
+    res.status === 204 || res.status === 205 || res.status === 304 ? null : (res.body as BodyInit);
   return new Response(body, {
     status: res.status,
     headers: responseHeaders,
