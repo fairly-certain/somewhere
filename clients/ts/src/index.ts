@@ -37,11 +37,13 @@ export {
   ContiguousCursorTracker,
   fullJitterBackoffMs,
   parseSseChunk,
+  sleepAbortable,
   subscribeEvents,
   subscribeViewFeed,
   type BackoffOptions,
   type ContiguousWatermark,
   type SomewhereStreamEvent,
+  type StreamConnectionStatus,
   type RawSseFrame,
   type SubscribeEventsOptions,
 } from "./stream.ts";

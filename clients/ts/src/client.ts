@@ -19,6 +19,7 @@ import {
   type ProviderEconomics,
 } from "@somewhere/provider-sdk";
 import {
+  sleepAbortable,
   subscribeEvents,
   subscribeViewFeed,
   type SomewhereStreamEvent,
@@ -92,6 +93,10 @@ export interface JournalSpendReport {
   currency: string;
   totalEstimatedUsd: number;
   entries: JournalSpendEntry[];
+  /** True when one or more backing Views failed so the estimate may be incomplete. */
+  degraded?: boolean;
+  /** Human-readable warnings explaining partial failures that degraded the estimate. */
+  warnings?: string[];
 }
 
 export interface ViewPage<TRow = Record<string, unknown>> {
@@ -538,7 +543,12 @@ export class SomewhereClient {
   async submitIntent(
     capability: string,
     args: Record<string, JsonValue>,
-    opts?: CallOptions & { key?: string; pollMs?: number },
+    opts?: CallOptions & {
+      key?: string;
+      pollMs?: number;
+      maxPollMs?: number;
+      onProgress?: (op: SomewhereOperation) => void;
+    },
   ): Promise<SomewhereOperation> {
     const [authority, schema] = await Promise.all([
       this.authority(opts),
@@ -561,7 +571,10 @@ export class SomewhereClient {
     }
 
     let op = await this.jsonRequest<SomewhereOperation>("POST", "/v1/intents", intent, opts);
-    const pollMs = opts?.pollMs ?? 50;
+    opts?.onProgress?.(op);
+    const initialPollMs = Math.max(1, opts?.pollMs ?? 50);
+    const maxPollMs = Math.max(initialPollMs, opts?.maxPollMs ?? 500);
+    let currentPollMs = initialPollMs;
     const deadline = Date.now() + this.timeoutMs;
     while (!isTerminalState(op.state)) {
       if (opts?.signal?.aborted) {
@@ -570,19 +583,28 @@ export class SomewhereClient {
           `waiting for operation ${op.id} (${capability}) was cancelled`,
         );
       }
-      if (Date.now() > deadline) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
         throw new SomewhereClientError(
           "SW_OPERATION_TIMEOUT",
           `operation ${op.id} (${capability}) did not settle within ${this.timeoutMs}ms (state=${op.state})`,
         );
       }
-      await Bun.sleep(pollMs);
+      await sleepAbortable(Math.min(currentPollMs, remainingMs), opts?.signal);
+      if (opts?.signal?.aborted) {
+        throw new SomewhereClientError(
+          "SW_REQUEST_ABORTED",
+          `waiting for operation ${op.id} (${capability}) was cancelled`,
+        );
+      }
+      currentPollMs = Math.min(maxPollMs, currentPollMs * 2);
       op = await this.jsonRequest<SomewhereOperation>(
         "GET",
         `/v1/operations/${encodeURIComponent(op.id)}`,
         undefined,
         opts,
       );
+      opts?.onProgress?.(op);
     }
 
     if (op.state !== "succeeded") {
@@ -632,11 +654,18 @@ export class SomewhereClient {
    * provider's observed rate card. Works for every provider even without a vendor billing API.
    */
   async estimateJournalSpend(now: Date = new Date(), opts?: CallOptions): Promise<JournalSpendReport> {
+    const warnings: string[] = [];
     const [providers, ops] = await Promise.all([
-      this.listProviders(opts).catch(() => [] as ProviderViewRow[]),
-      this.view<Record<string, unknown>>("operations", undefined, opts).catch(
-        () => [] as Record<string, unknown>[],
-      ),
+      this.listProviders(opts).catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        warnings.push(`providers view unavailable; rate cards defaulted to $0.00/h (${msg})`);
+        return [] as ProviderViewRow[];
+      }),
+      this.view<Record<string, unknown>>("operations", undefined, opts).catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        warnings.push(`operations view unavailable; runtime spans omitted (${msg})`);
+        return [] as Record<string, unknown>[];
+      }),
     ]);
     const byProvider = new Map<string, ProviderViewRow>();
     for (const p of providers) {
@@ -701,11 +730,16 @@ export class SomewhereClient {
       totalEstimatedUsd += estimatedUsd;
       entries.push({ machine, provider, runningHours, hourlyUsd, estimatedUsd, billingModel });
     }
-    return {
+    const report: JournalSpendReport = {
       currency: "USD",
       totalEstimatedUsd: Number(totalEstimatedUsd.toFixed(4)),
       entries,
     };
+    if (warnings.length > 0) {
+      report.degraded = true;
+      report.warnings = warnings;
+    }
+    return report;
   }
 
   /** Lists machines currently observed in `swd`'s `machines` View (handles both live `{ current }` rows and flat rows). */

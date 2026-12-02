@@ -22,9 +22,12 @@ import {
   fullJitterBackoffMs,
   parseCursor,
   parseSseChunk,
+  sleepAbortable,
   SuspendablePool,
   UnixSocketTransport,
+  type SomewhereOperation,
   type SomewhereStreamEvent,
+  type StreamConnectionStatus,
 } from "../src/index.ts";
 
 function startTestUnixServer(
@@ -707,6 +710,299 @@ describe("SwdError export alias", () => {
     expect(err.code).toBe("SW_DAEMON_UNAVAILABLE");
     expect(err.status).toBe(503);
     expect(err.hint).toBe("start swd");
+  });
+});
+
+describe("@somewhere/client perceived latency, coyote time, and graceful degradation", () => {
+  test("submitIntent ramps polling with capped exponential backoff and invokes onProgress", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "forge-client-poll-"));
+    const pollTimestamps: number[] = [];
+    let pollCount = 0;
+
+    const srv = await startTestUnixServer(dir, (req, res) => {
+      const path = (req.url ?? "").split("?", 1)[0];
+      res.writeHead(200, { "content-type": "application/json" });
+      if (path === "/v1/daemon") {
+        res.end(JSON.stringify({ arguments: { daemon: "dmn_poll_1" } }));
+        return;
+      }
+      if (path === "/v1/views/registry") {
+        res.end(
+          JSON.stringify({
+            cursor: "dmn_poll_1:1:1",
+            rows: [{ capability: "machine.start.v1", schema_in: "sha256:start" }],
+          }),
+        );
+        return;
+      }
+      if (path === "/v1/intents") {
+        res.end(
+          JSON.stringify({
+            id: "op_poll_1",
+            state: "accepted",
+            capability: "machine.start.v1",
+          }),
+        );
+        return;
+      }
+      if (path === "/v1/operations/op_poll_1") {
+        pollTimestamps.push(Date.now());
+        pollCount += 1;
+        const state = pollCount < 4 ? "running" : "succeeded";
+        res.end(
+          JSON.stringify({
+            id: "op_poll_1",
+            state,
+            capability: "machine.start.v1",
+            result: state === "succeeded" ? { state: "running" } : undefined,
+          }),
+        );
+        return;
+      }
+      res.end("{}");
+    });
+
+    try {
+      const client = new SomewhereClient({ socketPath: srv.socketPath });
+      const seenStates: string[] = [];
+      const op = await client.submitIntent(
+        "machine.start.v1",
+        { machine: "m1" },
+        {
+          pollMs: 15,
+          maxPollMs: 60,
+          onProgress: (progressOp: SomewhereOperation) => {
+            seenStates.push(progressOp.state);
+          },
+        },
+      );
+      expect(op.state).toBe("succeeded");
+      expect(seenStates).toEqual(["accepted", "running", "running", "running", "succeeded"]);
+      expect(pollTimestamps).toHaveLength(4);
+      // Backoff ramps 15ms -> 30ms -> 60ms -> 60ms, so later gaps exceed early gaps.
+      const gap1 = pollTimestamps[1]! - pollTimestamps[0]!;
+      const gap3 = pollTimestamps[3]! - pollTimestamps[2]!;
+      expect(gap3).toBeGreaterThanOrEqual(gap1);
+    } finally {
+      await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("submitIntent honors AbortSignal immediately during poll sleep", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "forge-client-abort-"));
+    let getCalls = 0;
+
+    const srv = await startTestUnixServer(dir, (req, res) => {
+      const path = (req.url ?? "").split("?", 1)[0];
+      res.writeHead(200, { "content-type": "application/json" });
+      if (path === "/v1/daemon") {
+        res.end(JSON.stringify({ arguments: { daemon: "dmn_abort_1" } }));
+        return;
+      }
+      if (path === "/v1/views/registry") {
+        res.end(
+          JSON.stringify({
+            cursor: "dmn_abort_1:1:1",
+            rows: [{ capability: "machine.start.v1", schema_in: "sha256:start" }],
+          }),
+        );
+        return;
+      }
+      if (path === "/v1/intents") {
+        res.end(
+          JSON.stringify({
+            id: "op_abort_1",
+            state: "running",
+            capability: "machine.start.v1",
+          }),
+        );
+        return;
+      }
+      if (path === "/v1/operations/op_abort_1") {
+        getCalls += 1;
+        res.end(JSON.stringify({ id: "op_abort_1", state: "running", capability: "machine.start.v1" }));
+        return;
+      }
+      res.end("{}");
+    });
+
+    try {
+      const client = new SomewhereClient({ socketPath: srv.socketPath });
+      const ac = new AbortController();
+      const start = Date.now();
+      const timer = setTimeout(() => ac.abort(), 30);
+      try {
+        await expect(
+          client.submitIntent(
+            "machine.start.v1",
+            { machine: "m1" },
+            { pollMs: 5_000, maxPollMs: 5_000, signal: ac.signal },
+          ),
+        ).rejects.toMatchObject({ code: "SW_REQUEST_ABORTED" });
+      } finally {
+        clearTimeout(timer);
+      }
+      const elapsed = Date.now() - start;
+      expect(elapsed).toBeLessThan(500);
+      expect(getCalls).toBe(0);
+
+      // Direct check on portable sleepAbortable helper.
+      const sleepAc = new AbortController();
+      const sStart = Date.now();
+      setTimeout(() => sleepAc.abort(), 10);
+      await sleepAbortable(5_000, sleepAc.signal);
+      expect(Date.now() - sStart).toBeLessThan(500);
+    } finally {
+      await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("subscribeEvents emits connected, reconnecting, and disconnected coyote-time status transitions", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "forge-client-status-"));
+    let attempt = 0;
+
+    const srv = await startTestUnixServer(dir, (_req, res) => {
+      attempt += 1;
+      if (attempt === 1) {
+        // Connect, deliver one event, then drop EOF so client enters reconnecting.
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(`id: dmn_s:1:1\nevent: entry\ndata: {"n":1}\n\n`);
+        res.end();
+        return;
+      }
+      if (attempt === 2) {
+        // Transient 503 during reconnect.
+        res.writeHead(503, { "content-type": "text/plain" });
+        res.end("restarting");
+        return;
+      }
+      // Recover on third attempt and stay open until Stream.take(2) closes the stream.
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`id: dmn_s:1:2\nevent: entry\ndata: {"n":2}\n\n`);
+    });
+
+    try {
+      const client = new SomewhereClient({ socketPath: srv.socketPath });
+      const statuses: StreamConnectionStatus[] = [];
+      const stream = client.eventsStream({
+        backoff: { baseDelayMs: 5, maxDelayMs: 10, rng: () => 0.5 },
+        onStatus: (st) => statuses.push(st),
+      });
+
+      const received = await Effect.runPromise(Stream.runCollect(Stream.take(stream, 2)));
+      expect(received).toHaveLength(2);
+      expect(statuses.map((s) => s.state)).toEqual([
+        "connected",
+        "reconnecting",
+        "reconnecting",
+        "connected",
+        "disconnected",
+      ]);
+      expect(statuses[1]?.attempt).toBe(1);
+      expect(statuses[2]?.attempt).toBe(2);
+      expect(statuses[2]?.error).toBeInstanceOf(SomewhereClientError);
+
+      // Exhausting maxReconnects emits disconnected with the terminal error.
+      const failStatuses: StreamConnectionStatus[] = [];
+      const offlineClient = new SomewhereClient({ socketPath: join(dir, "missing.sock") });
+      await expect(
+        Effect.runPromise(
+          Stream.runCollect(
+            offlineClient.eventsStream({
+              maxReconnects: 1,
+              backoff: { baseDelayMs: 5, maxDelayMs: 5, rng: () => 0.5 },
+              onStatus: (st) => failStatuses.push(st),
+            }),
+          ),
+        ),
+      ).rejects.toThrow();
+      expect(failStatuses.map((s) => s.state)).toEqual(["reconnecting", "disconnected"]);
+      expect(failStatuses[0]?.attempt).toBe(1);
+      expect(failStatuses[1]?.error).toBeDefined();
+    } finally {
+      await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("estimateJournalSpend surfaces degraded + warnings on partial View failure instead of silent $0.00", async () => {
+    const now = new Date("2026-12-02T12:00:00Z");
+
+    // 1. Healthy views omit degraded and warnings for backwards compatibility.
+    const healthyClient = new SomewhereClient({
+      bundleRpc: async (_method, params) => {
+        if (params.view === "providers") {
+          return {
+            cursor: "dmn_1:1:1",
+            rows: [{ instance: "boat", kind: "boat", cost: { per_hour: 0.5, currency: "USD" } }],
+          };
+        }
+        if (params.view === "operations") {
+          return {
+            cursor: "dmn_1:1:1",
+            rows: [
+              {
+                state: "succeeded",
+                capability: "machine.start.v1",
+                settled_at: "2026-12-02T10:00:00Z",
+                arguments: { machine: "boat/dev", instance: "boat" },
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      },
+    });
+    const healthy = await healthyClient.estimateJournalSpend(now);
+    expect(healthy.totalEstimatedUsd).toBe(1);
+    expect(healthy.entries).toHaveLength(1);
+    expect(healthy.degraded).toBeUndefined();
+    expect(healthy.warnings).toBeUndefined();
+
+    // 2. Partial failure (providers View fails while operations succeeds) flags degraded + warning.
+    const partialClient = new SomewhereClient({
+      bundleRpc: async (_method, params) => {
+        if (params.view === "providers") {
+          throw new SomewhereClientError("SW_DAEMON_UNAVAILABLE", "providers view offline");
+        }
+        if (params.view === "operations") {
+          return {
+            cursor: "dmn_1:1:1",
+            rows: [
+              {
+                state: "succeeded",
+                capability: "machine.start.v1",
+                settled_at: "2026-12-02T10:00:00Z",
+                arguments: { machine: "boat/dev", instance: "boat" },
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      },
+    });
+    const partial = await partialClient.estimateJournalSpend(now);
+    expect(partial.totalEstimatedUsd).toBe(0);
+    expect(partial.entries).toHaveLength(1);
+    expect(partial.degraded).toBe(true);
+    expect(partial.warnings).toHaveLength(1);
+    expect(partial.warnings?.[0]).toContain("providers view unavailable");
+
+    // 3. Both views fail -> degraded + two warnings so callers distinguish error from zero spend.
+    const downClient = new SomewhereClient({
+      bundleRpc: async () => {
+        throw new SomewhereClientError("SW_DAEMON_UNAVAILABLE", "swd unreachable");
+      },
+    });
+    const down = await downClient.estimateJournalSpend(now);
+    expect(down.totalEstimatedUsd).toBe(0);
+    expect(down.entries).toHaveLength(0);
+    expect(down.degraded).toBe(true);
+    expect(down.warnings).toHaveLength(2);
+    expect(down.warnings?.some((w) => w.includes("providers view unavailable"))).toBe(true);
+    expect(down.warnings?.some((w) => w.includes("operations view unavailable"))).toBe(true);
   });
 });
 

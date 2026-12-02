@@ -292,6 +292,13 @@ export type SomewhereStreamEvent =
       readonly reason: "frame" | "http_410";
     };
 
+export interface StreamConnectionStatus {
+  readonly state: "connected" | "reconnecting" | "disconnected";
+  readonly attempt?: number;
+  readonly delayMs?: number;
+  readonly error?: unknown;
+}
+
 export interface SubscribeEventsOptions {
   readonly after?: string;
   readonly view?: string;
@@ -300,22 +307,27 @@ export interface SubscribeEventsOptions {
   readonly backoff?: BackoffOptions;
   /** Optional resnapshot callback invoked when `Follow::Behind` (`410` or resnapshot frame) occurs. */
   readonly onResnapshot?: (event: Extract<SomewhereStreamEvent, { kind: "resnapshot" }>) => void | Promise<void>;
+  /**
+   * Optional connection lifecycle callback for coyote-time UI indicators (`connected`,
+   * `reconnecting` with attempt/delay/error, and `disconnected`).
+   */
+  readonly onStatus?: (status: StreamConnectionStatus) => void;
   /** Stop cleanly when the transport closes with EOF instead of reconnecting (useful in tests / batch replays). */
   readonly stopOnEof?: boolean;
 }
 
-function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted || ms <= 0) return Promise.resolve();
+export function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted || ms <= 0) return Promise.resolve();
   return new Promise<void>((resolve) => {
     const onAbort = () => {
       clearTimeout(timer);
       resolve();
     };
     const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
+      signal?.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -354,12 +366,23 @@ export function subscribeEvents(
       const ac = new AbortController();
       const signal = ac.signal;
       let activeClose: (() => void) | undefined;
+      let disconnectedEmitted = false;
+      const emitDisconnected = (extra?: { attempt?: number; error?: unknown }) => {
+        if (disconnectedEmitted) return;
+        disconnectedEmitted = true;
+        opts?.onStatus?.({
+          state: "disconnected",
+          ...(extra?.attempt !== undefined ? { attempt: extra.attempt } : {}),
+          ...(extra?.error !== undefined ? { error: extra.error } : {}),
+        });
+      };
 
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => {
           ac.abort();
           activeClose?.();
           activeClose = undefined;
+          emitDisconnected();
         }),
       );
 
@@ -380,11 +403,20 @@ export function subscribeEvents(
             } catch (err) {
               if (signal.aborted) break;
               if (reconnectAttempt >= maxReconnects) {
-                throw err instanceof SomewhereClientError
-                  ? err
-                  : new SomewhereClientError("SW_STREAM_FAILED", String(err), { cause: err });
+                const failure =
+                  err instanceof SomewhereClientError
+                    ? err
+                    : new SomewhereClientError("SW_STREAM_FAILED", String(err), { cause: err });
+                emitDisconnected({ attempt: reconnectAttempt, error: failure });
+                throw failure;
               }
               const delay = fullJitterBackoffMs(reconnectAttempt++, opts?.backoff);
+              opts?.onStatus?.({
+                state: "reconnecting",
+                attempt: reconnectAttempt,
+                delayMs: delay,
+                error: err,
+              });
               await sleepAbortable(delay, signal);
               continue;
             }
@@ -426,20 +458,30 @@ export function subscribeEvents(
             if (conn.status !== 200) {
               conn.close();
               activeClose = undefined;
+              const httpErr = new SomewhereClientError(
+                `SW_STREAM_HTTP_${conn.status}`,
+                `swd event stream answered HTTP ${conn.status}: ${(conn.bodyText ?? "").trim()}`,
+                { status: conn.status },
+              );
               if (reconnectAttempt >= maxReconnects) {
-                throw new SomewhereClientError(
-                  `SW_STREAM_HTTP_${conn.status}`,
-                  `swd event stream answered HTTP ${conn.status}: ${(conn.bodyText ?? "").trim()}`,
-                  { status: conn.status },
-                );
+                emitDisconnected({ attempt: reconnectAttempt, error: httpErr });
+                throw httpErr;
               }
               const delay = fullJitterBackoffMs(reconnectAttempt++, opts?.backoff);
+              opts?.onStatus?.({
+                state: "reconnecting",
+                attempt: reconnectAttempt,
+                delayMs: delay,
+                error: httpErr,
+              });
               await sleepAbortable(delay, signal);
               continue;
             }
 
             reconnectAttempt = 0;
+            opts?.onStatus?.({ state: "connected" });
             let carry = "";
+            let streamErr: unknown;
             try {
               for await (const chunk of conn.chunks) {
                 if (signal.aborted) break;
@@ -486,10 +528,14 @@ export function subscribeEvents(
               }
             } catch (err) {
               if (signal.aborted) break;
+              streamErr = err;
               if (reconnectAttempt >= maxReconnects) {
-                throw err instanceof SomewhereClientError
-                  ? err
-                  : new SomewhereClientError("SW_STREAM_DISCONNECTED", String(err), { cause: err });
+                const failure =
+                  err instanceof SomewhereClientError
+                    ? err
+                    : new SomewhereClientError("SW_STREAM_DISCONNECTED", String(err), { cause: err });
+                emitDisconnected({ attempt: reconnectAttempt, error: failure });
+                throw failure;
               }
             } finally {
               conn.close();
@@ -499,22 +545,28 @@ export function subscribeEvents(
             if (signal.aborted || opts?.stopOnEof) break;
             if (reconnectAttempt >= maxReconnects) break;
             const delay = fullJitterBackoffMs(reconnectAttempt++, opts?.backoff);
+            opts?.onStatus?.({
+              state: "reconnecting",
+              attempt: reconnectAttempt,
+              delayMs: delay,
+              ...(streamErr !== undefined ? { error: streamErr } : {}),
+            });
             await sleepAbortable(delay, signal);
           }
 
+          emitDisconnected();
           Queue.endUnsafe(queue);
         } catch (err) {
           if (signal.aborted) {
+            emitDisconnected();
             Queue.endUnsafe(queue);
           } else {
-            Queue.failCauseUnsafe(
-              queue,
-              Cause.fail(
-                err instanceof SomewhereClientError
-                  ? err
-                  : new SomewhereClientError("SW_STREAM_FAILED", String(err), { cause: err }),
-              ),
-            );
+            const failure =
+              err instanceof SomewhereClientError
+                ? err
+                : new SomewhereClientError("SW_STREAM_FAILED", String(err), { cause: err });
+            emitDisconnected({ attempt: reconnectAttempt, error: failure });
+            Queue.failCauseUnsafe(queue, Cause.fail(failure));
           }
         }
       })();
