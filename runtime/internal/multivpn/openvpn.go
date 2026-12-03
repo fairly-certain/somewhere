@@ -42,6 +42,7 @@ type OpenVPNTunnel struct {
 	// pendingChallenge stores server CRV1 state_id when answering a dynamic 2FA challenge.
 	pendingChallenge string
 	pendingKind      string // "auth_otp", "crv1", or "private_key"
+	runtimeCfgPath   string
 	cancel           context.CancelFunc
 }
 
@@ -123,21 +124,34 @@ func startManagedOpenVPN(ctx context.Context, profile ProfileConfig) (Tunnel, er
 	if err := os.MkdirAll(sockDir, 0o700); err != nil {
 		return nil, fmt.Errorf("vpn %q: create state dir: %w", profile.ID, err)
 	}
-	// Keep Unix socket path short (< 100 bytes) for macOS/Linux sun_path limits.
-	mgmtSock := filepath.Join(os.TempDir(), fmt.Sprintf("sw-ovpn-%s-%s.sock", profile.ID, randomHex(4)))
+	// Resolve remote hostnames ahead of time with a public-DNS fallback so a circular
+	// or stale split-DNS rule (e.g. Tailscale routing the VPN's own domain into a dead
+	// gateway) never traps OpenVPN in an infinite RESOLVE loop.
+	launchCfg, runtimeCfg, err := prepareOpenVPNRuntimeConfig(ctx, cfgPath, sockDir, resolveRemoteHost)
+	if err != nil {
+		return nil, fmt.Errorf("vpn %q: prepare runtime config: %w", profile.ID, err)
+	}
+	// Keep Unix socket path well under macOS/Linux sun_path limits (~104 bytes);
+	// macOS os.TempDir() (/var/folders/...) is already ~50 bytes long.
+	mgmtSockDir := "/tmp"
+	if info, statErr := os.Stat(mgmtSockDir); statErr != nil || !info.IsDir() {
+		mgmtSockDir = os.TempDir()
+	}
+	mgmtSock := filepath.Join(mgmtSockDir, fmt.Sprintf("sw-ovpn-%s.sock", randomHex6()))
 	_ = os.Remove(mgmtSock)
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	args := []string{
-		"--config", cfgPath,
+		"--config", launchCfg,
 		"--management", mgmtSock, "unix",
 		"--management-query-passwords",
 		"--management-hold",
 		"--auth-nocache",
+		"--resolv-retry", "15",
 		"--verb", "3",
 	}
 	var errBuf strings.Builder
-	outCapture := &cappedWriter{b: &errBuf, limit: 16384}
+	outCapture := &cappedWriter{b: &errBuf, limit: 32768}
 	procDone := make(chan error, 1)
 	go func() {
 		_, runErr := (runner.ExecRunner{}).Run(runCtx, runner.Command{
@@ -150,9 +164,10 @@ func startManagedOpenVPN(ctx context.Context, profile ProfileConfig) (Tunnel, er
 	}()
 
 	t := &OpenVPNTunnel{
-		profile:  profile,
-		mgmtSock: mgmtSock,
-		cancel:   cancel,
+		profile:        profile,
+		mgmtSock:       mgmtSock,
+		runtimeCfgPath: runtimeCfg,
+		cancel:         cancel,
 		status: TunnelStatus{
 			ID:              profile.ID,
 			Driver:          DriverOpenVPN,
@@ -171,6 +186,9 @@ func startManagedOpenVPN(ctx context.Context, profile ProfileConfig) (Tunnel, er
 	if err != nil {
 		cancel()
 		_ = os.Remove(mgmtSock)
+		if runtimeCfg != "" {
+			_ = os.Remove(runtimeCfg)
+		}
 		detail := formatOpenVPNFailure(outCapture.String(), err.Error(), bin)
 		return nil, fmt.Errorf("vpn %q: openvpn management socket failed (%s): %w", profile.ID, detail, err)
 	}
@@ -178,6 +196,126 @@ func startManagedOpenVPN(ctx context.Context, profile ProfileConfig) (Tunnel, er
 	go t.runManagementLoop(conn)
 	go t.waitProcess(procDone, outCapture, bin)
 	return t, nil
+}
+
+// resolveRemoteHost resolves an OpenVPN server hostname using the host resolver first
+// (short timeout), falling back to direct public DNS (1.1.1.1, 9.9.9.9, 8.8.8.8) if
+// the host's split-DNS resolver times out or is unreachable.
+func resolveRemoteHost(ctx context.Context, host string) (string, error) {
+	if ip := net.ParseIP(host); ip != nil {
+		return host, nil
+	}
+	sysCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	addrs, err := net.DefaultResolver.LookupHost(sysCtx, host)
+	cancel()
+	if err == nil && len(addrs) > 0 {
+		return pickIPv4First(addrs), nil
+	}
+	for _, server := range []string{"1.1.1.1:53", "9.9.9.9:53", "8.8.8.8:53"} {
+		r := &net.Resolver{
+			PreferGo: true,
+			Dial: func(dctx context.Context, network, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(dctx, network, server)
+			},
+		}
+		fbCtx, fbCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		addrs, err = r.LookupHost(fbCtx, host)
+		fbCancel()
+		if err == nil && len(addrs) > 0 {
+			return pickIPv4First(addrs), nil
+		}
+	}
+	return "", fmt.Errorf("resolve %q: %w", host, err)
+}
+
+func pickIPv4First(addrs []string) string {
+	for _, a := range addrs {
+		if ip := net.ParseIP(a); ip != nil && ip.To4() != nil {
+			return a
+		}
+	}
+	return addrs[0]
+}
+
+// prepareOpenVPNRuntimeConfig rewrites `remote <hostname>` directives to resolved IP
+// literals when the host resolver fails (e.g. circular split-DNS), and ensures OpenVPN 2.6+
+// accepts legacy `--cipher` algorithms during NCP negotiation. Returns (pathToUse, tempPathToClean).
+func prepareOpenVPNRuntimeConfig(
+	ctx context.Context,
+	cfgPath, stateDir string,
+	resolve func(context.Context, string) (string, error),
+) (string, string, error) {
+	rawBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return "", "", err
+	}
+	lines := strings.Split(string(rawBytes), "\n")
+	changed := false
+	hasDataCiphers := false
+	legacyCipher := ""
+	inBlock := false
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "<") && !strings.HasPrefix(trimmed, "</") && strings.HasSuffix(trimmed, ">") {
+			inBlock = true
+			continue
+		}
+		if strings.HasPrefix(trimmed, "</") {
+			inBlock = false
+			continue
+		}
+		if inBlock || trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) == 0 {
+			continue
+		}
+		switch strings.ToLower(fields[0]) {
+		case "remote":
+			if len(fields) >= 2 && net.ParseIP(fields[1]) == nil {
+				if ip, resErr := resolve(ctx, fields[1]); resErr == nil && ip != "" && ip != fields[1] {
+					fields[1] = ip
+					lines[i] = strings.Join(fields, " ")
+					changed = true
+				}
+			}
+		case "data-ciphers":
+			hasDataCiphers = true
+		case "cipher":
+			if len(fields) >= 2 {
+				legacyCipher = fields[1]
+			}
+		}
+	}
+	if legacyCipher != "" && !hasDataCiphers {
+		lines = append(lines, "data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:"+legacyCipher)
+		changed = true
+	}
+	if !changed {
+		return cfgPath, "", nil
+	}
+	f, err := os.CreateTemp(stateDir, "runtime-*.ovpn")
+	if err != nil {
+		return "", "", err
+	}
+	runtimePath := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(runtimePath)
+		return "", "", err
+	}
+	if _, err := f.WriteString(strings.Join(lines, "\n")); err != nil {
+		_ = f.Close()
+		_ = os.Remove(runtimePath)
+		return "", "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(runtimePath)
+		return "", "", err
+	}
+	return runtimePath, runtimePath, nil
 }
 
 func dialOpenVPNMgmt(ctx context.Context, sockPath string) (net.Conn, error) {
@@ -226,6 +364,14 @@ func (o *OpenVPNTunnel) handleMgmtLine(line string) {
 		o.handleAuthPrompt(line)
 	case strings.HasPrefix(line, ">PASSWORD:Need 'Private Key'"):
 		o.handlePrivateKeyPrompt()
+	case strings.HasPrefix(line, ">FATAL:"):
+		detail := strings.TrimSpace(strings.TrimPrefix(line, ">FATAL:"))
+		o.mu.Lock()
+		if !o.closed && o.status.State != StateAuthFailed && detail != "" {
+			o.status.Problem = detail
+			o.status.UpdatedAt = time.Now().UTC()
+		}
+		o.mu.Unlock()
 	case strings.HasPrefix(line, ">PASSWORD:Verification Failed"):
 		o.mu.Lock()
 		o.status.State = StateAuthFailed
@@ -280,7 +426,7 @@ func (o *OpenVPNTunnel) handleAuthPrompt(line string) {
 		o.pendingChallenge = stateID
 		o.pendingKind = "crv1"
 		o.status.State = StateNeedsCode
-		o.status.AttemptID = "ovpn-" + randomHex(6)
+		o.status.AttemptID = "ovpn-" + randomHex6()
 		o.status.ChallengePrompt = prompt
 		o.status.Problem = ""
 		o.status.UpdatedAt = time.Now().UTC()
@@ -306,7 +452,7 @@ func (o *OpenVPNTunnel) handleAuthPrompt(line string) {
 		o.mu.Lock()
 		o.pendingKind = "auth_otp"
 		o.status.State = StateNeedsCode
-		o.status.AttemptID = "ovpn-" + randomHex(6)
+		o.status.AttemptID = "ovpn-" + randomHex6()
 		o.status.ChallengePrompt = "Enter your 2FA verification code for " + o.profile.ID
 		o.status.Problem = ""
 		o.status.UpdatedAt = time.Now().UTC()
@@ -336,7 +482,7 @@ func (o *OpenVPNTunnel) handlePrivateKeyPrompt() {
 	o.mu.Lock()
 	o.pendingKind = "private_key"
 	o.status.State = StateNeedsCode
-	o.status.AttemptID = "ovpn-" + randomHex(6)
+	o.status.AttemptID = "ovpn-" + randomHex6()
 	o.status.ChallengePrompt = "Enter private key passphrase for " + o.profile.ID
 	o.status.UpdatedAt = time.Now().UTC()
 	o.mu.Unlock()
@@ -433,6 +579,9 @@ func (o *OpenVPNTunnel) waitProcess(done <-chan error, out *cappedWriter, bin st
 	o.mu.Unlock()
 	if o.mgmtSock != "" {
 		_ = os.Remove(o.mgmtSock)
+	}
+	if o.runtimeCfgPath != "" {
+		_ = os.Remove(o.runtimeCfgPath)
 	}
 }
 
@@ -568,6 +717,7 @@ func (o *OpenVPNTunnel) Close() error {
 	cancel := o.cancel
 	conn := o.mgmtConn
 	sock := o.mgmtSock
+	rtCfg := o.runtimeCfgPath
 	o.mu.Unlock()
 
 	if conn != nil {
@@ -579,6 +729,9 @@ func (o *OpenVPNTunnel) Close() error {
 	}
 	if sock != "" {
 		_ = os.Remove(sock)
+	}
+	if rtCfg != "" {
+		_ = os.Remove(rtCfg)
 	}
 	return nil
 }
@@ -609,10 +762,10 @@ func (c *cappedWriter) String() string {
 	return c.b.String()
 }
 
-func randomHex(n int) string {
-	b := make([]byte, n)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+func randomHex6() string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }
 
 func firstNonEmpty(vals ...string) string {

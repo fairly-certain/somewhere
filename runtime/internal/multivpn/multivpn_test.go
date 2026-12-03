@@ -630,3 +630,39 @@ func TestOpenVPNAutoMFAPromptsWhenPasswordEmptyAndFormatsUTUNError(t *testing.T)
 		t.Fatalf("expected actionable multi-helper hint, got %q", msg)
 	}
 }
+
+func TestPrepareOpenVPNRuntimeConfigResolvesRemoteAndLegacyCipher(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	src := filepath.Join(dir, "config.ovpn")
+	raw := "client\nremote vpn.example.com 1194 udp\ncipher AES-256-CBC\n<ca>\nremote do-not-touch\n</ca>\n"
+	if err := os.WriteFile(src, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	launchPath, tempPath, err := prepareOpenVPNRuntimeConfig(context.Background(), src, dir, func(_ context.Context, host string) (string, error) {
+		if host != "vpn.example.com" {
+			t.Fatalf("unexpected resolve host %q", host)
+		}
+		return "203.0.113.42", nil
+	})
+	if err != nil {
+		t.Fatalf("prepareOpenVPNRuntimeConfig: %v", err)
+	}
+	if tempPath == "" || launchPath != tempPath {
+		t.Fatalf("expected rewritten runtime config path, got launch=%q temp=%q", launchPath, tempPath)
+	}
+	got, err := os.ReadFile(launchPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(got)
+	for _, want := range []string{
+		"remote 203.0.113.42 1194 udp",
+		"remote do-not-touch",
+		"data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-256-CBC",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("runtime config missing %q:\n%s", want, text)
+		}
+	}
+}
