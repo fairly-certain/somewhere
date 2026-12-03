@@ -237,7 +237,7 @@ func NewRootCommand(deps Dependencies) *cobra.Command {
 	providerCmd := newProviderCommand(options, daemon)
 	providerCmd.AddCommand(newProviderAllowanceCommand(options, daemon))
 	coreCommands := []*cobra.Command{
-		newInitCommand(options),
+		newInitCommand(options, daemon),
 		newUpCommand(options, daemon, deps.DevRunner),
 		newDownCommand(options, daemon),
 		newStatusCommand(options, daemon),

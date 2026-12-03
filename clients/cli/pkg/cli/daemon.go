@@ -565,8 +565,26 @@ func (a systemdAgent) load(ctx context.Context) ([]string, bool, error) {
 	// The socket starts at once; the service starts at the next login, or with the next
 	// connection before it.
 	for _, args := range [][]string{{"daemon-reload"}, {"enable", "--now", daemonSocketUnit}, {"enable", daemonServiceUnit}} {
-		if _, err := a.s.systemctl(ctx, args...); err != nil {
-			return units, false, clierror.New("SW_DAEMON_INSTALL_FAILED", "systemctl --user "+strings.Join(args, " ")+" failed").WithCause(err)
+		if _, stderr, err := a.s.systemctlOutput(ctx, args...); err != nil {
+			if isSystemdUserBusUnavailable(stderr, err) {
+				_, _ = a.s.writeApprovals()
+				detail := strings.TrimSpace(stderr)
+				if detail == "" {
+					detail = err.Error()
+				}
+				fgCmd := a.s.link() + " --foreground"
+				return units, false, clierror.New(
+					"SW_DAEMON_NO_SYSTEMD_BUS",
+					fmt.Sprintf("systemd user bus is unavailable (%s); installed %s, but systemd could not activate %s", detail, a.s.link(), daemonSocketUnit),
+				).WithCause(err).
+					WithHint(fmt.Sprintf("No systemd user session is running (common in headless SSH, containers, or CI). Start swd directly instead: `%s` (socket: %s), or enable user lingering with `loginctl enable-linger $USER` on a systemd host.", fgCmd, a.s.socket)).
+					WithSuggestions(fgCmd, "loginctl enable-linger $USER")
+			}
+			msg := "systemctl --user " + strings.Join(args, " ") + " failed"
+			if stderr != "" {
+				msg += ": " + stderr
+			}
+			return units, false, clierror.New("SW_DAEMON_INSTALL_FAILED", msg).WithCause(err)
 		}
 	}
 	return units, false, nil
@@ -600,10 +618,43 @@ func (a systemdAgent) unload(ctx context.Context) ([]string, error) {
 	return removed, nil
 }
 
-// systemctl runs systemctl --user with args and returns its trimmed output.
+// systemctl runs systemctl --user with args and returns its trimmed stdout.
 func (s daemonSetup) systemctl(ctx context.Context, args ...string) (string, error) {
+	stdout, _, err := s.systemctlOutput(ctx, args...)
+	return stdout, err
+}
+
+// systemctlOutput runs systemctl --user with args and returns trimmed stdout and stderr.
+func (s daemonSetup) systemctlOutput(ctx context.Context, args ...string) (string, string, error) {
 	result, err := s.run.Run(ctx, runner.Command{Name: "systemctl", Args: append([]string{"--user"}, args...)})
-	return strings.TrimSpace(string(result.Stdout)), err
+	return strings.TrimSpace(string(result.Stdout)), strings.TrimSpace(string(result.Stderr)), err
+}
+
+// isSystemdUserBusUnavailable reports whether a failed `systemctl --user` error indicates
+// there is no running systemd user D-Bus session (headless SSH, container, CI, or WSL).
+func isSystemdUserBusUnavailable(stderr string, err error) bool {
+	combined := strings.ToLower(strings.TrimSpace(stderr))
+	if err != nil {
+		if combined != "" {
+			combined += " "
+		}
+		combined += strings.ToLower(err.Error())
+	}
+	for _, marker := range []string{
+		"failed to connect to bus",
+		"failed to connect to user scope bus",
+		"cannot connect to bus",
+		"no medium found",
+		"not been booted with systemd",
+		"dbus_session_bus_address",
+		"xdg_runtime_dir",
+		"system has not been booted with systemd",
+	} {
+		if strings.Contains(combined, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // unitState is one systemctl --user query answer, such as active or enabled; a failed

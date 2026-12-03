@@ -15,6 +15,7 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
@@ -68,16 +69,19 @@ type detectedStack struct {
 }
 
 type initResult struct {
-	ManifestPath  string          `json:"manifest_path" yaml:"manifest_path"`
-	LineCount     int             `json:"line_count" yaml:"line_count"`
-	Stack         detectedStack   `json:"stack" yaml:"stack"`
-	Runtime       detectedRuntime `json:"runtime" yaml:"runtime"`
-	MCPRegistered bool            `json:"mcp_registered" yaml:"mcp_registered"`
-	MCPConfigPath string          `json:"mcp_config_path,omitempty" yaml:"mcp_config_path,omitempty"`
-	MCPBinary     string          `json:"mcp_binary,omitempty" yaml:"mcp_binary,omitempty"`
+	ManifestPath       string          `json:"manifest_path" yaml:"manifest_path"`
+	LineCount          int             `json:"line_count" yaml:"line_count"`
+	Stack              detectedStack   `json:"stack" yaml:"stack"`
+	Runtime            detectedRuntime `json:"runtime" yaml:"runtime"`
+	DaemonInstalled    bool            `json:"daemon_installed" yaml:"daemon_installed"`
+	DaemonRunning      bool            `json:"daemon_running" yaml:"daemon_running"`
+	ProviderConfigured bool            `json:"provider_configured" yaml:"provider_configured"`
+	MCPRegistered      bool            `json:"mcp_registered" yaml:"mcp_registered"`
+	MCPConfigPath      string          `json:"mcp_config_path,omitempty" yaml:"mcp_config_path,omitempty"`
+	MCPBinary          string          `json:"mcp_binary,omitempty" yaml:"mcp_binary,omitempty"`
 }
 
-func newInitCommand(options *globalOptions) *cobra.Command {
+func newInitCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	var (
 		dir         string
 		force       bool
@@ -99,14 +103,17 @@ func newInitCommand(options *globalOptions) *cobra.Command {
 			optionalConfigAnnotation: "true",
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			probeClient := daemon.clientForCmd(cmd)
 			res, err := executeInit(defaultInitHooks, initRequest{
-				Dir:         dir,
-				Force:       force,
-				MCP:         mcpFlag,
-				MCPExplicit: cmd.Flags().Changed("mcp"),
-				RegisterMCP: registerMCP,
-				MCPConfig:   mcpConfig,
-				RuntimePref: runtimePref,
+				Dir:          dir,
+				Force:        force,
+				MCP:          mcpFlag,
+				MCPExplicit:  cmd.Flags().Changed("mcp"),
+				RegisterMCP:  registerMCP,
+				MCPConfig:    mcpConfig,
+				RuntimePref:  runtimePref,
+				DaemonSocket: daemon.socket,
+				DaemonClient: &probeClient,
 			})
 			if err != nil {
 				return printRefusal(cmd, options.format, err)
@@ -117,18 +124,7 @@ func newInitCommand(options *globalOptions) *cobra.Command {
 			if structured(options.format) {
 				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
-			out := cmd.OutOrStdout()
-			_, _ = fmt.Fprintf(out, "Wrote %s (%d lines)\n", res.ManifestPath, res.LineCount)
-			_, _ = fmt.Fprintf(out, "Runtime: %s (%s)\n", res.Runtime.Kind, res.Runtime.Detail)
-			if res.MCPRegistered {
-				_, _ = fmt.Fprintf(out, "MCP: registered %s mcp serve --profile coding in %s\n", res.MCPBinary, res.MCPConfigPath)
-			}
-			cliName := cmpOr(cmd.Root().Name(), "sw")
-			if res.Runtime.Available {
-				_, _ = fmt.Fprintf(out, "Next: %s up --plan | %s up | %s doctor\n", cliName, cliName, cliName)
-			} else {
-				_, _ = fmt.Fprintf(out, "Next: start a local runtime and run `%s doctor`, then `%s up`\n", cliName, cliName)
-			}
+			renderInitResult(cmd.OutOrStdout(), cmpOr(cmd.Root().Name(), "sw"), res)
 			return nil
 		},
 	}
@@ -141,14 +137,85 @@ func newInitCommand(options *globalOptions) *cobra.Command {
 	return cmd
 }
 
+func renderInitResult(out interface{ Write([]byte) (int, error) }, cliName string, res initResult) {
+	_, _ = fmt.Fprintf(out, "Wrote %s (%d lines)\n", res.ManifestPath, res.LineCount)
+	_, _ = fmt.Fprintf(out, "Runtime: %s (%s)\n", res.Runtime.Kind, res.Runtime.Detail)
+	if res.MCPRegistered {
+		_, _ = fmt.Fprintf(out, "MCP: registered %s mcp serve --profile coding in %s\n", res.MCPBinary, res.MCPConfigPath)
+	}
+	switch {
+	case !res.Runtime.Available && !res.DaemonInstalled:
+		_, _ = fmt.Fprintf(out, "Daemon: not installed (swd socket not found)\n")
+		_, _ = fmt.Fprintf(out, "Next: start a local runtime, run `%s daemon install` and `%s doctor`, then `%s up`\n", cliName, cliName, cliName)
+	case !res.Runtime.Available:
+		_, _ = fmt.Fprintf(out, "Next: start a local runtime and run `%s doctor`, then `%s up`\n", cliName, cliName)
+	case !res.DaemonInstalled:
+		_, _ = fmt.Fprintf(out, "Daemon: not installed (swd socket not found)\n")
+		_, _ = fmt.Fprintf(out, "Next: %s daemon install && %s doctor && %s up\n", cliName, cliName, cliName)
+	case !res.DaemonRunning:
+		_, _ = fmt.Fprintf(out, "Daemon: installed, not answering\n")
+		_, _ = fmt.Fprintf(out, "Next: %s daemon status | %s daemon install && %s up\n", cliName, cliName, cliName)
+	case !res.ProviderConfigured:
+		_, _ = fmt.Fprintf(out, "Provider: %s is not configured in swd yet\n", res.Runtime.Kind)
+		_, _ = fmt.Fprintf(out, "Next: %s provider add %s (or %s daemon install && %s doctor), then %s up\n", cliName, res.Runtime.Kind, cliName, cliName, cliName)
+	default:
+		_, _ = fmt.Fprintf(out, "Next: %s up --plan | %s up | %s doctor\n", cliName, cliName, cliName)
+	}
+}
+
 type initRequest struct {
-	Dir         string
-	Force       bool
-	MCP         bool
-	MCPExplicit bool
-	RegisterMCP bool
-	MCPConfig   string
-	RuntimePref string
+	Dir          string
+	Force        bool
+	MCP          bool
+	MCPExplicit  bool
+	RegisterMCP  bool
+	MCPConfig    string
+	RuntimePref  string
+	DaemonSocket string
+	DaemonClient *daemonClient
+}
+
+func probeInitDaemonReadiness(hooks initPlatformHooks, req initRequest, runtimeKind string) (installed, running, providerReady bool) {
+	sock := strings.TrimSpace(req.DaemonSocket)
+	if sock == "" && req.DaemonClient != nil {
+		sock = strings.TrimSpace(req.DaemonClient.socket)
+	}
+	if sock == "" {
+		sock = contract.DefaultSocket()
+	}
+	statFn := hooks.statPath
+	if statFn == nil {
+		statFn = os.Stat
+	}
+	if _, err := statFn(sock); err != nil {
+		return false, false, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	var client daemonClient
+	if req.DaemonClient != nil {
+		client = *req.DaemonClient
+	} else {
+		client = (daemonPaths{socket: sock}).clientForCmd(nil)
+	}
+	client.retry = 0
+	client.requestTimeout = 500 * time.Millisecond
+	rows, err := readProviderRows(ctx, daemonAccess{client: client})
+	if err != nil {
+		if cliErrorCode(err) == "SW_DAEMON_NOT_INSTALLED" {
+			return false, false, false
+		}
+		return true, false, false
+	}
+	for _, row := range rows {
+		if row.Health != contract.ProviderRowHealthOk {
+			continue
+		}
+		if runtimeKind == "" || row.Kind == runtimeKind || row.Instance == runtimeKind || isLocalComputeProvider(row.Kind) {
+			return true, true, true
+		}
+	}
+	return true, true, false
 }
 
 func executeInit(hooks initPlatformHooks, req initRequest) (initResult, error) {
@@ -184,12 +251,16 @@ func executeInit(hooks initPlatformHooks, req initRequest) (initResult, error) {
 	}
 
 	rt := detectZeroPrivRuntime(hooks, home, strings.ToLower(strings.TrimSpace(req.RuntimePref)))
+	daemonInstalled, daemonRunning, providerConfigured := probeInitDaemonReadiness(hooks, req, rt.Kind)
 
 	res := initResult{
-		ManifestPath: manifestPath,
-		LineCount:    strings.Count(strings.TrimRight(content, "\n"), "\n") + 1,
-		Stack:        stack,
-		Runtime:      rt,
+		ManifestPath:       manifestPath,
+		LineCount:          strings.Count(strings.TrimRight(content, "\n"), "\n") + 1,
+		Stack:              stack,
+		Runtime:            rt,
+		DaemonInstalled:    daemonInstalled,
+		DaemonRunning:      daemonRunning,
+		ProviderConfigured: providerConfigured,
 	}
 
 	wantMCP := req.RegisterMCP || req.MCPConfig != "" || (req.MCP && (req.MCPExplicit || hasAgentConfigDir(hooks, home)))

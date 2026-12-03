@@ -28,7 +28,49 @@ func (c daemonClient) followWithChildAsk(ctx context.Context, id, authority stri
 	return settled, decisionRow{}, err
 }
 
+func decodeDecisionRow(raw json.RawMessage) (decisionRow, bool) {
+	var wrapped struct {
+		Current *decisionRow `json:"current"`
+	}
+	if json.Unmarshal(raw, &wrapped) == nil && wrapped.Current != nil && wrapped.Current.Operation != "" {
+		return *wrapped.Current, true
+	}
+	var row decisionRow
+	if json.Unmarshal(raw, &row) == nil && row.Operation != "" {
+		return row, true
+	}
+	return decisionRow{}, false
+}
+
+// findPendingAskForTree inspects the decisions View once for an unhandled descendant ask
+// under root, and also reports whether root itself has a direct pending ask.
+func (c daemonClient) findPendingAskForTree(ctx context.Context, root string, handled map[waitingAttempt]bool) (child decisionRow, hasChild bool, hasRoot bool) {
+	view, err := c.view(ctx, "decisions")
+	if err != nil {
+		return decisionRow{}, false, false
+	}
+	for _, raw := range view.Rows {
+		row, ok := decodeDecisionRow(raw)
+		if !ok || row.AnswerKey == "" {
+			continue
+		}
+		if row.Operation == root && !handled[waitingAttempt{row.Operation, row.AnswerKey}] {
+			hasRoot = true
+			continue
+		}
+		if !hasChild && row.TreeRoot == root && row.Operation != root &&
+			!handled[waitingAttempt{row.Operation, row.AnswerKey}] {
+			child = row
+			hasChild = true
+		}
+	}
+	return child, hasChild, hasRoot
+}
+
 func (c daemonClient) awaitChildAsk(ctx context.Context, root string, handled map[waitingAttempt]bool) decisionRow {
+	if row, ok, _ := c.findPendingAskForTree(ctx, root, handled); ok {
+		return row
+	}
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
 	for {
@@ -36,17 +78,8 @@ func (c daemonClient) awaitChildAsk(ctx context.Context, root string, handled ma
 		case <-ctx.Done():
 			return decisionRow{}
 		case <-tick.C:
-			view, err := c.view(ctx, "decisions")
-			if err != nil {
-				continue
-			}
-			for _, raw := range view.Rows {
-				var row decisionRow
-				if json.Unmarshal(raw, &row) == nil && row.TreeRoot == root &&
-					row.Operation != "" && row.Operation != root && row.AnswerKey != "" &&
-					!handled[waitingAttempt{row.Operation, row.AnswerKey}] {
-					return row
-				}
+			if row, ok, _ := c.findPendingAskForTree(ctx, root, handled); ok {
+				return row
 			}
 		}
 	}

@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -164,10 +165,7 @@ func inferLocalProjectCheckoutRoot(dir string) (syncDir string, hasManifest bool
 func verifyRemoteWorkspaceClean(cmd *cobra.Command, options *globalOptions, access daemonAccess, row viewMachine, expectedRoots []string) error {
 	ctx := cmd.Context()
 	if row.Observed != "" && row.Observed != "running" {
-		return clierror.New(
-			"SW_DOWN_DIRTY_WORKSPACE",
-			fmt.Sprintf("refusing to destroy workspace %s because it is %s and its repositories cannot be inspected without waking it; wake it first or re-run with --force", row.Machine, row.Observed),
-		).WithHint("Wake the machine to verify clean git status before destroying, or pass `--force` to destroy anyway.")
+		return stoppedWorkspaceDestroyError(row.Machine, row.Observed)
 	}
 	if !daemonOffersCapability(ctx, access, capability.WorkspaceGitObserveV1) {
 		return clierror.New(
@@ -189,12 +187,42 @@ func verifyRemoteWorkspaceClean(cmd *cobra.Command, options *globalOptions, acce
 		"roots":   roots,
 	})
 	if err != nil {
+		if isStoppedMachineError(err) {
+			return stoppedWorkspaceDestroyError(row.Machine, "stopped")
+		}
 		return clierror.New(
 			"SW_DOWN_DIRTY_WORKSPACE",
 			fmt.Sprintf("refusing to destroy remote workspace %s because workspace.git.observe.v1 failed (%v); sync your work or re-run with --force", row.Machine, err),
 		).WithHint("Sync or commit/push remote edits, or pass `--force` to destroy anyway.")
 	}
 	return inspectStrictGitObserveResult(op.Result, row, expectedRoots)
+}
+
+func stoppedWorkspaceDestroyError(machine, state string) error {
+	return clierror.New(
+		"SW_DOWN_WORKSPACE_STOPPED",
+		fmt.Sprintf("cannot inspect workspace %s for unsynced changes because it is %s; wake it first or re-run with --force to destroy it", machine, state),
+	).WithHint("Wake the machine to verify clean git status before destroying, or pass `--force` to destroy the stopped workspace anyway.")
+}
+
+func cliErrorCode(err error) string {
+	var typed *clierror.Error
+	if errors.As(err, &typed) {
+		return typed.Code
+	}
+	return ""
+}
+
+func isStoppedMachineError(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch cliErrorCode(err) {
+	case "SW_MACHINE_NOT_RUNNING", "SW_MACHINE_STOPPED", "SW_OUTPUT_STOPPED":
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "is stopped") || strings.Contains(lower, "not running")
 }
 
 func dirtyWorkspaceError(machine, detail string) error {

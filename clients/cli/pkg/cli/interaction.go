@@ -114,32 +114,41 @@ type waitEntry struct {
 	Interaction *contract.Interaction `json:"interaction"`
 }
 
-// asked is the attempt a wait entry asks a person to answer, and whether it asks: the
-// interaction's attempt, or the attempt of a Decision's ask, whose wait has no
-// interaction.
-func (w waitEntry) asked() (string, bool) {
+// askedTarget extracts both the target Operation ID (when a subject carries
+// `attempt:<op_ID>/<attempt>` or `op:<op_ID>`) and the attempt key from a wait entry,
+// falling back to fallbackOp when no distinct child Operation ID is named.
+func (w waitEntry) askedTarget(fallbackOp string) (string, string, bool) {
 	if w.Kind != "admitted" || w.Intent != "wait" {
-		return "", false
+		return "", "", false
 	}
-	if w.Interaction != nil {
-		return w.Interaction.Attempt, true
-	}
+	targetOp := fallbackOp
 	for _, s := range w.Subjects {
 		if rest, ok := strings.CutPrefix(s.Subject, "attempt:"); ok {
-			_, key, _ := strings.Cut(rest, "/")
-			return key, true
+			opPart, key, hasSlash := strings.Cut(rest, "/")
+			if hasSlash && strings.HasPrefix(opPart, "op_") {
+				targetOp = opPart
+			}
+			if w.Interaction != nil {
+				return targetOp, w.Interaction.Attempt, true
+			}
+			return targetOp, key, true
+		}
+		if rest, ok := strings.CutPrefix(s.Subject, "op:"); ok && strings.HasPrefix(rest, "op_") {
+			targetOp = rest
 		}
 	}
-	return "", false
+	if w.Interaction != nil {
+		return targetOp, w.Interaction.Attempt, true
+	}
+	return "", "", false
 }
 
-// read decodes data as a wait entry and returns what it asks, if it asks anything; an
-// entry it cannot decode asks nothing.
-func (w *waitEntry) read(data json.RawMessage) (string, bool) {
+// readTarget decodes data as a wait entry and returns its target Operation ID and attempt key.
+func (w *waitEntry) readTarget(data json.RawMessage, fallbackOp string) (string, string, bool) {
 	if json.Unmarshal(data, w) != nil {
-		return "", false
+		return "", "", false
 	}
-	return w.asked()
+	return w.askedTarget(fallbackOp)
 }
 
 // errAsked stops a follow at a wait on a person.
@@ -161,8 +170,9 @@ func (c daemonClient) followAnsweringPlan(ctx context.Context, id, authority str
 				}
 			}
 			var wait waitEntry
-			if key, ok := wait.read(data); ok && !handled[waitingAttempt{id, key}] {
-				awaiting.key, interaction = key, wait.Interaction
+			if targetOp, key, ok := wait.readTarget(data, id); ok && !handled[waitingAttempt{targetOp, key}] {
+				awaiting = waitingAttempt{operation: targetOp, key: key}
+				interaction = wait.Interaction
 				return errAsked
 			}
 			return nil
@@ -174,6 +184,16 @@ func (c daemonClient) followAnsweringPlan(ctx context.Context, id, authority str
 		}
 		if !errors.Is(err, errAsked) {
 			return settled, err
+		}
+		// When a composite parent Operation (such as machine.create.v1 / sw up) emits a
+		// wait entry while blocking on a child stage's Decision ask, resolve the actual
+		// asking child Operation from the decisions View so prompts and SW_APPROVAL_REQUIRED
+		// hints always name the child Operation ID rather than the parent.
+		if awaiting.operation == id {
+			if childRow, hasChild, hasRoot := c.findPendingAskForTree(ctx, id, handled); hasChild && !hasRoot {
+				awaiting = waitingAttempt{operation: childRow.Operation, key: childRow.AnswerKey}
+				interaction = childRow.Interaction
+			}
 		}
 		handled[awaiting] = true
 		op, err := c.operation(ctx, awaiting.operation)

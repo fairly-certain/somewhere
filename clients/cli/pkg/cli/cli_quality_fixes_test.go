@@ -110,8 +110,11 @@ func TestVerifyRemoteWorkspaceCleanFailsFastWhenStopped(t *testing.T) {
 		Machine:  "firecracker/stopped-box",
 		Observed: "stopped",
 	}, nil)
-	if errorCode(err) != "SW_DOWN_DIRTY_WORKSPACE" {
-		t.Fatalf("stopped machine destroy guard: got %v (code=%q), want SW_DOWN_DIRTY_WORKSPACE", err, errorCode(err))
+	if errorCode(err) != "SW_DOWN_WORKSPACE_STOPPED" {
+		t.Fatalf("stopped machine destroy guard: got %v (code=%q), want SW_DOWN_WORKSPACE_STOPPED", err, errorCode(err))
+	}
+	if strings.Contains(err.Error(), "SW_DOWN_DIRTY_WORKSPACE") {
+		t.Fatalf("stopped workspace must not be mislabeled as SW_DOWN_DIRTY_WORKSPACE: %v", err)
 	}
 	if !strings.Contains(err.Error(), "stopped") {
 		t.Fatalf("expected stopped state in error message, got %q", err.Error())
