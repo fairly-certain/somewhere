@@ -80,9 +80,58 @@ func StartOpenVPN(ctx context.Context, profile ProfileConfig) (Tunnel, error) {
 	}, nil
 }
 
-// findOpenVPNBinary resolves the openvpn executable from PATH and common Homebrew/system
-// directories (macOS launchd agents do not inherit /opt/homebrew/sbin on PATH).
-func findOpenVPNBinary() (string, error) {
+func isExecutableFile(path string) bool {
+	cleaned := filepath.Clean(path)
+	if !filepath.IsAbs(cleaned) {
+		return false
+	}
+	info, err := os.Stat(cleaned) // #nosec G703 -- cleaned absolute path to configured or known openvpn binary
+	return err == nil && !info.IsDir() && info.Mode()&0o111 != 0
+}
+
+// findOpenVPNBinary resolves the OpenVPN executable in strict precedence order:
+//  1. Explicit profile override (`override`) or `SOMEWHERE_OPENVPN_BIN` env var.
+//  2. Bundled `sw-openvpn` (exe-adjacent, ~/.local/bin, /usr/local/libexec/sw-vpn, PATH).
+//  3. Legacy helper `/usr/local/libexec/sw-vpn/openvpn` or system/Homebrew `openvpn`.
+func findOpenVPNBinary(override string) (string, error) {
+	if explicit := strings.TrimSpace(override); explicit != "" {
+		cleaned := filepath.Clean(explicit)
+		if isExecutableFile(cleaned) {
+			return cleaned, nil
+		}
+		return "", fmt.Errorf("configured openvpn_binary %q must be an absolute executable path", explicit)
+	}
+	if envBin := strings.TrimSpace(os.Getenv("SOMEWHERE_OPENVPN_BIN")); envBin != "" {
+		cleaned := filepath.Clean(envBin)
+		if isExecutableFile(cleaned) {
+			return cleaned, nil
+		}
+		return "", fmt.Errorf("SOMEWHERE_OPENVPN_BIN %q must be an absolute executable path", envBin)
+	}
+
+	var bundled []string
+	if exe, err := os.Executable(); err == nil {
+		bundled = append(bundled, filepath.Join(filepath.Dir(exe), "sw-openvpn"))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		bundled = append(bundled, filepath.Join(home, ".local", "bin", "sw-openvpn"))
+	}
+	bundled = append(bundled,
+		"/usr/local/libexec/sw-vpn/sw-openvpn",
+		"/opt/somewhere/bin/sw-openvpn",
+	)
+	for _, cand := range bundled {
+		if isExecutableFile(cand) {
+			return cand, nil
+		}
+	}
+	if bin, err := exec.LookPath("sw-openvpn"); err == nil {
+		return bin, nil
+	}
+
+	if isExecutableFile("/usr/local/libexec/sw-vpn/openvpn") {
+		return "/usr/local/libexec/sw-vpn/openvpn", nil
+	}
 	if bin, err := exec.LookPath("openvpn"); err == nil {
 		return bin, nil
 	}
@@ -91,20 +140,19 @@ func findOpenVPNBinary() (string, error) {
 		"/opt/homebrew/bin/openvpn",
 		"/usr/local/sbin/openvpn",
 		"/usr/local/bin/openvpn",
-		"/usr/local/libexec/sw-vpn/openvpn",
 		"/usr/sbin/openvpn",
 		"/usr/bin/openvpn",
 		"/sbin/openvpn",
 	}
 	for _, cand := range candidates {
-		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+		if isExecutableFile(cand) {
 			return cand, nil
 		}
 	}
 	if runtime.GOOS == "darwin" {
-		return "", errors.New("openvpn binary not found (install with: brew install openvpn)")
+		return "", errors.New("sw-openvpn / openvpn binary not found (install bundled sw-openvpn or: brew install openvpn)")
 	}
-	return "", errors.New("openvpn binary not found on PATH or standard system paths (install openvpn)")
+	return "", errors.New("sw-openvpn / openvpn binary not found on PATH or standard system paths")
 }
 
 func startManagedOpenVPN(ctx context.Context, profile ProfileConfig) (Tunnel, error) {
@@ -112,7 +160,11 @@ func startManagedOpenVPN(ctx context.Context, profile ProfileConfig) (Tunnel, er
 	if _, err := os.Stat(cfgPath); err != nil {
 		return nil, fmt.Errorf("vpn %q: openvpn config %s: %w", profile.ID, cfgPath, err)
 	}
-	bin, err := findOpenVPNBinary()
+	routingMode, err := NormalizeRoutingMode(profile.RoutingMode)
+	if err != nil {
+		return nil, fmt.Errorf("vpn %q: %w", profile.ID, err)
+	}
+	bin, err := findOpenVPNBinary(profile.OpenVPNBinary)
 	if err != nil {
 		return nil, fmt.Errorf("vpn %q: %w", profile.ID, err)
 	}
@@ -124,10 +176,9 @@ func startManagedOpenVPN(ctx context.Context, profile ProfileConfig) (Tunnel, er
 	if err := os.MkdirAll(sockDir, 0o700); err != nil {
 		return nil, fmt.Errorf("vpn %q: create state dir: %w", profile.ID, err)
 	}
-	// Resolve remote hostnames ahead of time with a public-DNS fallback so a circular
-	// or stale split-DNS rule (e.g. Tailscale routing the VPN's own domain into a dead
-	// gateway) never traps OpenVPN in an infinite RESOLVE loop.
-	launchCfg, runtimeCfg, err := prepareOpenVPNRuntimeConfig(ctx, cfgPath, sockDir, resolveRemoteHost)
+	// Resolve remote hostnames ahead of time with a public-DNS fallback and enforce
+	// split-mode route isolation so an imported .ovpn cannot hijack host routes or Tailscale.
+	launchCfg, runtimeCfg, err := prepareOpenVPNRuntimeConfig(ctx, cfgPath, sockDir, routingMode, resolveRemoteHost)
 	if err != nil {
 		return nil, fmt.Errorf("vpn %q: prepare runtime config: %w", profile.ID, err)
 	}
@@ -172,6 +223,7 @@ func startManagedOpenVPN(ctx context.Context, profile ProfileConfig) (Tunnel, er
 			ID:              profile.ID,
 			Driver:          DriverOpenVPN,
 			State:           StateConnecting,
+			RoutingMode:     routingMode,
 			Endpoint:        profile.Remote,
 			Domains:         append([]string(nil), profile.Domains...),
 			Routes:          append([]string(nil), profile.Routes...),
@@ -239,13 +291,20 @@ func pickIPv4First(addrs []string) string {
 }
 
 // prepareOpenVPNRuntimeConfig rewrites `remote <hostname>` directives to resolved IP
-// literals when the host resolver fails (e.g. circular split-DNS), and ensures OpenVPN 2.6+
-// accepts legacy `--cipher` algorithms during NCP negotiation. Returns (pathToUse, tempPathToClean).
+// literals when the host resolver fails (e.g. circular split-DNS), ensures OpenVPN 2.6+
+// accepts legacy `--cipher` algorithms during NCP negotiation, and enforces split-mode
+// route isolation (stripping `redirect-gateway`/`redirect-private`/`block-outside-dns`
+// and filtering server-pushed default routes unless `routingMode == RoutingFullTunnel`).
+// Returns (pathToUse, tempPathToClean).
 func prepareOpenVPNRuntimeConfig(
 	ctx context.Context,
-	cfgPath, stateDir string,
+	cfgPath, stateDir, routingMode string,
 	resolve func(context.Context, string) (string, error),
 ) (string, string, error) {
+	mode, err := NormalizeRoutingMode(routingMode)
+	if err != nil {
+		return "", "", err
+	}
 	rawBytes, err := os.ReadFile(cfgPath)
 	if err != nil {
 		return "", "", err
@@ -253,6 +312,8 @@ func prepareOpenVPNRuntimeConfig(
 	lines := strings.Split(string(rawBytes), "\n")
 	changed := false
 	hasDataCiphers := false
+	hasRouteNoPull := false
+	existingPullFilters := map[string]bool{}
 	legacyCipher := ""
 	inBlock := false
 	for i, line := range lines {
@@ -287,11 +348,35 @@ func prepareOpenVPNRuntimeConfig(
 			if len(fields) >= 2 {
 				legacyCipher = fields[1]
 			}
+		case "route-nopull":
+			hasRouteNoPull = true
+		case "pull-filter":
+			if len(fields) >= 3 && strings.EqualFold(fields[1], "ignore") {
+				target := strings.Trim(fields[2], `"'`)
+				existingPullFilters[strings.ToLower(target)] = true
+			}
+		case "redirect-gateway", "redirect-private", "block-outside-dns":
+			if mode != RoutingFullTunnel {
+				lines[i] = "# stripped by somewhere (" + mode + "): " + trimmed
+				changed = true
+			}
 		}
 	}
 	if legacyCipher != "" && !hasDataCiphers {
 		lines = append(lines, "data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:"+legacyCipher)
 		changed = true
+	}
+	if mode != RoutingFullTunnel {
+		for _, ignored := range []string{"redirect-gateway", "redirect-private", "route-ipv6", "ifconfig-ipv6"} {
+			if !existingPullFilters[ignored] {
+				lines = append(lines, fmt.Sprintf(`pull-filter ignore %q`, ignored))
+				changed = true
+			}
+		}
+		if mode == RoutingProxyOnly && !hasRouteNoPull {
+			lines = append(lines, "route-nopull")
+			changed = true
+		}
 	}
 	if !changed {
 		return cfgPath, "", nil
@@ -543,16 +628,15 @@ func (o *OpenVPNTunnel) SubmitCode(attemptID, code string) error {
 }
 
 func (o *OpenVPNTunnel) loadAuth() openvpnAuth {
-	path := strings.TrimSpace(o.profile.AuthFile)
-	if path == "" {
-		return openvpnAuth{}
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return openvpnAuth{}
-	}
 	var out openvpnAuth
-	_ = json.Unmarshal(raw, &out)
+	if path := strings.TrimSpace(o.profile.AuthFile); path != "" {
+		if raw, err := os.ReadFile(path); err == nil {
+			_ = json.Unmarshal(raw, &out)
+		}
+	}
+	if o.profile.RuntimePassword != "" {
+		out.Password = o.profile.RuntimePassword
+	}
 	return out
 }
 
@@ -598,6 +682,16 @@ func detectOpenVPNLogProblem(raw, bin string) string {
 			bin = "openvpn"
 		}
 		return fmt.Sprintf("OpenVPN needs CAP_NET_ADMIN or root to open /dev/net/tun. Run once: sudo sw admin vpn multi-helper install (or sudo setcap cap_net_admin+ep %s)", bin)
+	}
+	if strings.Contains(lower, "tls key negotiation failed") ||
+		strings.Contains(lower, "tls handshake failed") {
+		return "OpenVPN TLS handshake timed out — verify network connectivity, UDP/TCP port reachability, and server firewall rules"
+	}
+	if strings.Contains(lower, "resolve: cannot resolve host address") {
+		return "OpenVPN could not resolve the VPN server hostname — check host DNS or stale Tailscale Split DNS routes"
+	}
+	if strings.Contains(lower, "auth_failed") {
+		return "OpenVPN authentication failed — verify username, password/password_binding, and 2FA code/otp_binding"
 	}
 	return ""
 }

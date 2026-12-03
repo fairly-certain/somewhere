@@ -27,6 +27,7 @@ type vpnProfileRow struct {
 	ID              string   `json:"id" yaml:"id"`
 	Driver          string   `json:"driver" yaml:"driver"`
 	Placement       string   `json:"placement,omitempty" yaml:"placement,omitempty"`
+	RoutingMode     string   `json:"routing_mode,omitempty" yaml:"routing_mode,omitempty"`
 	Default         bool     `json:"default,omitempty" yaml:"default,omitempty"`
 	State           string   `json:"state" yaml:"state"`
 	SwitchedOff     bool     `json:"switched_off,omitempty" yaml:"switched_off,omitempty"`
@@ -36,6 +37,9 @@ type vpnProfileRow struct {
 	SyntheticPrefix string   `json:"synthetic_prefix,omitempty" yaml:"synthetic_prefix,omitempty"`
 	SocksAddr       string   `json:"socks_addr,omitempty" yaml:"socks_addr,omitempty"`
 	HTTPAddr        string   `json:"http_addr,omitempty" yaml:"http_addr,omitempty"`
+	MFAMode         string   `json:"mfa_mode,omitempty" yaml:"mfa_mode,omitempty"`
+	OTPBinding      string   `json:"otp_binding,omitempty" yaml:"otp_binding,omitempty"`
+	PasswordBinding string   `json:"password_binding,omitempty" yaml:"password_binding,omitempty"`
 	Problem         string   `json:"problem,omitempty" yaml:"problem,omitempty"`
 }
 
@@ -115,7 +119,7 @@ func renderVPNProfileTable(w io.Writer, profiles []vpnProfileRow) error {
 		return err
 	}
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-	if _, err := fmt.Fprintln(tw, "NAME\tDRIVER\tPLACEMENT\tSTATE\tDOMAINS\tPROXY"); err != nil {
+	if _, err := fmt.Fprintln(tw, "NAME\tDRIVER\tROUTING\tPLACEMENT\tSTATE\tAUTH\tDOMAINS\tPROXY"); err != nil {
 		return err
 	}
 	for _, p := range profiles {
@@ -126,6 +130,21 @@ func renderVPNProfileTable(w io.Writer, profiles []vpnProfileRow) error {
 		state := p.State
 		if state == "" {
 			state = "configured"
+		}
+		routing := p.RoutingMode
+		if routing == "" {
+			routing = "split_gateway"
+		}
+		auth := "-"
+		switch {
+		case p.OTPBinding != "" && p.PasswordBinding != "":
+			auth = "otp:" + p.OTPBinding + ",pw:" + p.PasswordBinding
+		case p.OTPBinding != "":
+			auth = "otp:" + p.OTPBinding
+		case p.PasswordBinding != "":
+			auth = "pw:" + p.PasswordBinding
+		case p.MFAMode != "" && p.MFAMode != "auto":
+			auth = p.MFAMode
 		}
 		domains := "-"
 		if len(p.Domains) > 0 {
@@ -144,7 +163,7 @@ func renderVPNProfileTable(w io.Writer, profiles []vpnProfileRow) error {
 		if placement == "" {
 			placement = "userspace"
 		}
-		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", name, p.Driver, placement, state, domains, proxy); err != nil {
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", name, p.Driver, routing, placement, state, auth, domains, proxy); err != nil {
 			return err
 		}
 	}

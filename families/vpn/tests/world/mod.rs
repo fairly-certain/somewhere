@@ -558,6 +558,7 @@ pub(crate) fn reach(placement: Placement, guards: bool, cli: bool, world: &Arc<W
         default_vpn: "work".into(),
         multi_gateway: None,
         profile_store: Some(Arc::new(profiles::FakeProfileStore(world.clone()))),
+        secrets: None,
     }
 }
 

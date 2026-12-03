@@ -230,6 +230,13 @@ func (m *Manager) SubmitCode(id, attemptID, code string) (TunnelStatus, error) {
 
 // Up starts one VPN profile independently without disturbing any other active VPN.
 func (m *Manager) Up(ctx context.Context, id string) (TunnelStatus, error) {
+	return m.UpWithPassword(ctx, id, "")
+}
+
+// UpWithPassword starts one VPN profile with an optional ephemeral password resolved
+// from a secret binding. The password is only passed to the driver copy in memory and
+// never stored on the manager's persisted ProfileConfig.
+func (m *Manager) UpWithPassword(ctx context.Context, id, password string) (TunnelStatus, error) {
 	m.mu.Lock()
 	entry, ok := m.vpns[id]
 	if !ok {
@@ -250,6 +257,7 @@ func (m *Manager) Up(ctx context.Context, id string) (TunnelStatus, error) {
 		return TunnelStatus{}, fmt.Errorf("vpn %q: no driver registered for %q", id, entry.profile.Driver)
 	}
 	profile := entry.profile
+	profile.RuntimePassword = password
 	entry.state = StateConnecting
 	entry.problem = ""
 	entry.updatedAt = time.Now().UTC()
@@ -375,9 +383,13 @@ func (m *Manager) Status(id string) (TunnelStatus, error) {
 }
 
 func (m *Manager) snapshotLocked(entry *managedVPN) TunnelStatus {
+	routingMode, _ := NormalizeRoutingMode(entry.profile.RoutingMode)
 	if entry.tunnel != nil {
 		st := entry.tunnel.Status()
 		st.Default = entry.profile.ID == m.defaultID
+		if st.RoutingMode == "" {
+			st.RoutingMode = routingMode
+		}
 		st.Domains = append([]string(nil), entry.profile.Domains...)
 		st.Routes = append([]string(nil), entry.profile.Routes...)
 		st.SyntheticPrefix = entry.profile.SyntheticPrefix
@@ -397,6 +409,7 @@ func (m *Manager) snapshotLocked(entry *managedVPN) TunnelStatus {
 		Driver:          entry.profile.Driver,
 		State:           entry.state,
 		Default:         entry.profile.ID == m.defaultID,
+		RoutingMode:     routingMode,
 		Endpoint:        entry.profile.Remote,
 		Domains:         append([]string(nil), entry.profile.Domains...),
 		Routes:          append([]string(nil), entry.profile.Routes...),

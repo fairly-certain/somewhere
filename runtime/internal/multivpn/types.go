@@ -45,6 +45,28 @@ const (
 	StateFailed       TunnelState = "failed"
 )
 
+// RoutingMode controls how an OpenVPN/tunnel profile interacts with host routing tables.
+const (
+	RoutingSplitGateway = "split_gateway"
+	RoutingProxyOnly    = "proxy_only"
+	RoutingFullTunnel   = "full_tunnel"
+)
+
+// NormalizeRoutingMode canonicalizes a routing mode string, defaulting empty values to
+// split_gateway so imported .ovpn configs cannot silently hijack host default routes.
+func NormalizeRoutingMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "split_gateway", "split-gateway":
+		return RoutingSplitGateway, nil
+	case "proxy_only", "proxy-only":
+		return RoutingProxyOnly, nil
+	case "full_tunnel", "full-tunnel":
+		return RoutingFullTunnel, nil
+	default:
+		return "", fmt.Errorf("unsupported routing_mode %q (want split_gateway, proxy_only, or full_tunnel)", raw)
+	}
+}
+
 var validProfileID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
 // ProfileConfig describes one named VPN profile.
@@ -54,6 +76,8 @@ type ProfileConfig struct {
 	ConfigFile      string     `json:"config_file,omitempty" yaml:"config_file,omitempty"`
 	Target          string     `json:"target,omitempty" yaml:"target,omitempty"`
 	Protocol        string     `json:"protocol,omitempty" yaml:"protocol,omitempty"`
+	RoutingMode     string     `json:"routing_mode,omitempty" yaml:"routing_mode,omitempty"`
+	OpenVPNBinary   string     `json:"openvpn_binary,omitempty" yaml:"openvpn_binary,omitempty"`
 	StateDir        string     `json:"state_dir,omitempty" yaml:"state_dir,omitempty"`
 	ControlSocket   string     `json:"control_socket,omitempty" yaml:"control_socket,omitempty"`
 	Domains         []string   `json:"domains,omitempty" yaml:"domains,omitempty"`
@@ -69,6 +93,9 @@ type ProfileConfig struct {
 	MTU             int        `json:"mtu,omitempty" yaml:"mtu,omitempty"`
 	Priority        int        `json:"priority,omitempty" yaml:"priority,omitempty"`
 	Enabled         bool       `json:"enabled" yaml:"enabled"`
+	// RuntimePassword carries an ephemeral password resolved from a secret binding for
+	// one connect attempt. It is never serialized or persisted on disk.
+	RuntimePassword string `json:"-" yaml:"-"`
 }
 
 // Validate checks that a profile's ID, driver, domains, and CIDRs are well-formed.
@@ -80,6 +107,9 @@ func (p ProfileConfig) Validate() error {
 	case DriverWireGuard, DriverTailscale, DriverOpenConnect, DriverOpenVPN, DriverHostInterface:
 	default:
 		return fmt.Errorf("vpn %q: unsupported driver %q (want wireguard, tailscale, openconnect, openvpn, or host-interface)", p.ID, p.Driver)
+	}
+	if _, err := NormalizeRoutingMode(p.RoutingMode); err != nil {
+		return fmt.Errorf("vpn %q: %w", p.ID, err)
 	}
 	for _, route := range p.Routes {
 		if _, err := netip.ParsePrefix(strings.TrimSpace(route)); err != nil {
@@ -100,6 +130,7 @@ type TunnelStatus struct {
 	Driver          DriverKind  `json:"driver"`
 	State           TunnelState `json:"state"`
 	Default         bool        `json:"default,omitempty"`
+	RoutingMode     string      `json:"routing_mode,omitempty"`
 	Endpoint        string      `json:"endpoint,omitempty"`
 	Addresses       []string    `json:"addresses,omitempty"`
 	Domains         []string    `json:"domains,omitempty"`

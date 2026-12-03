@@ -64,6 +64,53 @@ impl VpnMfaMode {
     }
 }
 
+/// How a VPN profile handles host vs. split-tunnel routing.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    sw_verb::schemars::JsonSchema,
+)]
+#[schemars(crate = "sw_verb::schemars")]
+#[serde(rename_all = "snake_case")]
+pub enum VpnRoutingMode {
+    /// Strip `redirect-gateway` / IPv6 default routes so host routing and Tailscale stay intact.
+    #[default]
+    #[serde(alias = "split-gateway")]
+    SplitGateway,
+    /// Add `route-nopull` so zero kernel routes are modified; traffic routes via local proxies/gateway.
+    #[serde(alias = "proxy-only")]
+    ProxyOnly,
+    /// Explicit opt-in preserving server-pushed full-tunnel `redirect-gateway` routes.
+    #[serde(alias = "full-tunnel")]
+    FullTunnel,
+}
+
+impl VpnRoutingMode {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SplitGateway => "split_gateway",
+            Self::ProxyOnly => "proxy_only",
+            Self::FullTunnel => "full_tunnel",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "proxy_only" | "proxy-only" => Self::ProxyOnly,
+            "full_tunnel" | "full-tunnel" => Self::FullTunnel,
+            _ => Self::SplitGateway,
+        }
+    }
+}
+
 /// Non-secret metadata extracted from a `.ovpn` or WireGuard `.conf` file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedVpnConfig {
@@ -254,6 +301,27 @@ pub fn validate_profile_id(raw: &str) -> Result<String, String> {
     Ok(id)
 }
 
+/// Validates a named secret binding reference (`^[a-z0-9][a-z0-9._-]{0,63}$`).
+pub fn validate_binding_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim().to_owned();
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 || name.contains("..") {
+        return Err(format!(
+            "invalid secret binding name {name:?}: use 1..=64 lowercase letters, digits, '-', '_' or '.'"
+        ));
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        || !bytes.iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(*b, b'-' | b'_' | b'.')
+        })
+    {
+        return Err(format!(
+            "invalid secret binding name {name:?}: must start with lowercase letter or digit and use only [a-z0-9._-]"
+        ));
+    }
+    Ok(name)
+}
+
 /// Wire-safe summary of one managed VPN profile folded into `sw://views/vpn`.
 ///
 /// Never carries raw passwords, private keys, or `.ovpn`/`.conf` bodies.
@@ -266,6 +334,8 @@ pub struct StoredProfileRow {
     pub state: String,
     pub switched_off: bool,
     pub enabled: bool,
+    #[serde(default)]
+    pub routing_mode: VpnRoutingMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -284,6 +354,10 @@ pub struct StoredProfileRow {
     pub http_addr: Option<String>,
     #[serde(default)]
     pub mfa_mode: VpnMfaMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otp_binding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_binding: Option<String>,
     #[serde(default)]
     pub has_config_file: bool,
     #[serde(default)]
@@ -318,11 +392,16 @@ pub struct ProfileUpsertRequest {
     pub config_file: Option<String>,
     pub target: Option<String>,
     pub protocol: Option<String>,
+    pub routing_mode: Option<VpnRoutingMode>,
     pub username: Option<String>,
     pub password: Option<String>,
     pub passphrase: Option<String>,
     pub clear_credentials: bool,
     pub mfa_mode: Option<VpnMfaMode>,
+    pub otp_binding: Option<String>,
+    pub clear_otp_binding: bool,
+    pub password_binding: Option<String>,
+    pub clear_password_binding: bool,
     pub domains: Vec<String>,
     pub routes: Vec<String>,
     pub dns: Vec<String>,
@@ -344,10 +423,13 @@ impl fmt::Debug for ProfileUpsertRequest {
             .field("config_file", &self.config_file)
             .field("target", &self.target)
             .field("protocol", &self.protocol)
+            .field("routing_mode", &self.routing_mode)
             .field("username", &self.username)
             .field("has_password", &self.password.is_some())
             .field("has_passphrase", &self.passphrase.is_some())
             .field("mfa_mode", &self.mfa_mode)
+            .field("otp_binding", &self.otp_binding)
+            .field("password_binding", &self.password_binding)
             .field("domains", &self.domains)
             .field("routes", &self.routes)
             .field("dns", &self.dns)
@@ -356,12 +438,15 @@ impl fmt::Debug for ProfileUpsertRequest {
     }
 }
 
-/// Request passed to [`VpnProfileStore::connect`]. Redacts the one-shot 2FA code in `Debug`.
+/// Request passed to [`VpnProfileStore::connect`]. Redacts the one-shot 2FA code and
+/// ephemeral password override in `Debug`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProfileConnectRequest {
     pub id: String,
     pub attempt_id: Option<String>,
     pub code: Option<String>,
+    /// Transient in-memory password resolved from `password_binding` (never written to disk).
+    pub password_override: Option<String>,
 }
 
 impl fmt::Debug for ProfileConnectRequest {
@@ -370,6 +455,7 @@ impl fmt::Debug for ProfileConnectRequest {
             .field("id", &self.id)
             .field("attempt_id", &self.attempt_id)
             .field("has_code", &self.code.is_some())
+            .field("has_password_override", &self.password_override.is_some())
             .finish()
     }
 }

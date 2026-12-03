@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use sw_family_vpn::{
     ProfileConnectRequest, ProfileUpsertRequest, StoredProfileRow, VpnMfaMode, VpnProfileStore,
+    VpnRoutingMode,
 };
 use sw_kernel::EffectFuture;
 
@@ -45,6 +46,13 @@ impl VpnProfileStore for FakeProfileStore {
             if req.make_default || def.is_empty() {
                 *def = req.id.clone();
             }
+            let password_binding = if req.clear_password_binding {
+                None
+            } else {
+                req.password_binding
+            };
+            let has_credentials =
+                req.username.is_some() || req.password.is_some() || password_binding.is_some();
             let row = StoredProfileRow {
                 id: req.id.clone(),
                 driver: req.driver,
@@ -53,6 +61,7 @@ impl VpnProfileStore for FakeProfileStore {
                 state: "disconnected".into(),
                 switched_off: false,
                 enabled: req.enabled,
+                routing_mode: req.routing_mode.unwrap_or(VpnRoutingMode::SplitGateway),
                 remote: req.target.clone(),
                 protocol: req.protocol.clone(),
                 domains: req.domains,
@@ -62,8 +71,14 @@ impl VpnProfileStore for FakeProfileStore {
                 socks_addr: req.socks_listen,
                 http_addr: req.http_listen,
                 mfa_mode: req.mfa_mode.unwrap_or(VpnMfaMode::Auto),
+                otp_binding: if req.clear_otp_binding {
+                    None
+                } else {
+                    req.otp_binding
+                },
+                password_binding,
                 has_config_file: req.config_content.is_some() || req.config_file.is_some(),
-                has_credentials: req.username.is_some() || req.password.is_some(),
+                has_credentials,
                 username: req.username,
                 attempt_id: None,
                 challenge_prompt: None,

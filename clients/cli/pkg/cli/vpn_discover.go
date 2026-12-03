@@ -94,7 +94,7 @@ func renderDiscoveredVPNTable(w io.Writer, rows []discoveredVPNRow) error {
 // importCommand is `sw admin vpn import`: imports a discovered VPN by ID/name, an explicit
 // `.ovpn`/`.conf` file path, or all discovered VPNs (`--all`) into swd's private 0600 store.
 func (v *vpnOptions) importCommand(options *globalOptions) *cobra.Command {
-	var idFlag, driverFlag, usernameFlag, mfaFlag string
+	var idFlag, driverFlag, usernameFlag, mfaFlag, routingModeFlag, otpBindingFlag, passwordBindingFlag string
 	var domains, routes, dns []string
 	var makeDefault, importAll bool
 	cmd := &cobra.Command{
@@ -108,10 +108,10 @@ func (v *vpnOptions) importCommand(options *globalOptions) *cobra.Command {
 					WithHint("Run `sw admin vpn discover` to list existing VPNs on this host.")
 			}
 			if importAll {
-				return v.importAllDiscovered(cmd, options, usernameFlag, mfaFlag)
+				return v.importAllDiscovered(cmd, options, usernameFlag, mfaFlag, routingModeFlag)
 			}
 			target := strings.TrimSpace(args[0])
-			payload, err := v.buildImportPayload(cmd, target, idFlag, driverFlag, usernameFlag, mfaFlag, domains, routes, dns, makeDefault)
+			payload, err := v.buildImportPayload(cmd, target, idFlag, driverFlag, usernameFlag, mfaFlag, routingModeFlag, otpBindingFlag, passwordBindingFlag, domains, routes, dns, makeDefault)
 			if err != nil {
 				return printRefusal(cmd, options.format, err)
 			}
@@ -130,6 +130,9 @@ func (v *vpnOptions) importCommand(options *globalOptions) *cobra.Command {
 	cmd.Flags().StringVar(&driverFlag, "driver", "", "VPN driver override (openvpn, wireguard, openconnect, tailscale)")
 	cmd.Flags().StringVar(&usernameFlag, "username", "", "Optional username to store in 0600 auth file")
 	cmd.Flags().StringVar(&mfaFlag, "mfa", "", "2FA mode (auto, none, otp_prompt, static_challenge)")
+	cmd.Flags().StringVar(&routingModeFlag, "routing-mode", "", "Routing mode: split_gateway (default), proxy_only, or full_tunnel")
+	cmd.Flags().StringVar(&otpBindingFlag, "otp-binding", "", "Optional named secret binding (kind=otp) for automatic 2FA codes")
+	cmd.Flags().StringVar(&passwordBindingFlag, "password-binding", "", "Optional named secret binding for dynamic password resolution")
 	cmd.Flags().StringSliceVar(&domains, "domain", nil, "Split-tunnel domain suffix (repeatable)")
 	cmd.Flags().StringSliceVar(&routes, "route", nil, "Split-tunnel CIDR route (repeatable)")
 	cmd.Flags().StringSliceVar(&dns, "dns", nil, "DNS server IP (repeatable)")
@@ -138,7 +141,7 @@ func (v *vpnOptions) importCommand(options *globalOptions) *cobra.Command {
 	return cmd
 }
 
-func (v *vpnOptions) importAllDiscovered(cmd *cobra.Command, options *globalOptions, username, mfa string) error {
+func (v *vpnOptions) importAllDiscovered(cmd *cobra.Command, options *globalOptions, username, mfa, routingMode string) error {
 	disc, err := submitSimpleOperation[discoveredVPNResult](cmd, v.daemon, capability.VpnProfilesDiscoverV1, map[string]any{})
 	if err != nil {
 		return printRefusal(cmd, options.format, err)
@@ -158,6 +161,9 @@ func (v *vpnOptions) importAllDiscovered(cmd *cobra.Command, options *globalOpti
 			payload["mfa_mode"] = mfa
 		} else if item.MFAMode != "" {
 			payload["mfa_mode"] = item.MFAMode
+		}
+		if routingMode != "" {
+			payload["routing_mode"] = routingMode
 		}
 		if username != "" {
 			payload["username"] = username
@@ -180,7 +186,7 @@ func (v *vpnOptions) importAllDiscovered(cmd *cobra.Command, options *globalOpti
 
 func (v *vpnOptions) buildImportPayload(
 	cmd *cobra.Command,
-	target, idFlag, driverFlag, usernameFlag, mfaFlag string,
+	target, idFlag, driverFlag, usernameFlag, mfaFlag, routingModeFlag, otpBindingFlag, passwordBindingFlag string,
 	domains, routes, dns []string,
 	makeDefault bool,
 ) (map[string]any, error) {
@@ -239,6 +245,15 @@ func (v *vpnOptions) buildImportPayload(
 	}
 	if mfa != "" {
 		payload["mfa_mode"] = mfa
+	}
+	if routingModeFlag != "" {
+		payload["routing_mode"] = strings.ToLower(strings.TrimSpace(routingModeFlag))
+	}
+	if otpBindingFlag != "" {
+		payload["otp_binding"] = strings.TrimSpace(otpBindingFlag)
+	}
+	if passwordBindingFlag != "" {
+		payload["password_binding"] = strings.TrimSpace(passwordBindingFlag)
 	}
 	if usernameFlag != "" {
 		payload["username"] = usernameFlag

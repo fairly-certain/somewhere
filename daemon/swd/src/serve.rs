@@ -522,18 +522,17 @@ fn compose(
     .map_err(composition_error)?;
     // After the machines family, which folds the readiness View the vpn checklist updates.
     if extras.vpn_family() {
-        let mode_options = crate::vpn::mode_options(config)?;
-        let configured = mode_options.mode != sw_family_vpn::VpnMode::None;
-        sw_family_vpn::register_with_conditions(
+        let s = Some(scoped_secrets.clone());
+        crate::vpn::register(
             &mut composer,
-            sw_family_vpn::Settings {
-                follow: configured && extras.follow_vpn(configured),
-            },
-            crate::vpn::reach(config, config_path, &paths.home, clock.clone(), runner)?,
-            mode_options,
-            Arc::new(crate::network_work::VpnConditionEmitter),
-        )
-        .map_err(composition_error)?;
+            config,
+            config_path,
+            &paths.home,
+            clock.clone(),
+            runner,
+            s,
+            |c| extras.follow_vpn(c),
+        )?;
     }
     crate::pipelines::register(
         &mut composer,

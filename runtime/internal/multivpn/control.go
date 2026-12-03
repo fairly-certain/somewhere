@@ -17,6 +17,7 @@ type controlRequest struct {
 	Profile   *ProfileConfig `json:"profile,omitempty"`
 	AttemptID string         `json:"attempt_id,omitempty"`
 	Code      string         `json:"code,omitempty"`
+	Password  string         `json:"password,omitempty"`
 }
 
 // ServeControl serves the manager's HTTP control API over a Unix domain socket:
@@ -98,7 +99,7 @@ func ServeControlWithOwner(ctx context.Context, socketPath string, clientUID int
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"status": st})
 		case "up", "start", "on", "connect":
-			st, err := manager.Up(r.Context(), target)
+			st, err := manager.UpWithPassword(r.Context(), target, req.Password)
 			if err != nil {
 				writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 				return

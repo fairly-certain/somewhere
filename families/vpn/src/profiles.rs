@@ -95,6 +95,8 @@ pub struct LiveProfileStatus {
     #[serde(default)]
     pub mfa_mode: String,
     #[serde(default)]
+    pub routing_mode: String,
+    #[serde(default)]
     pub attempt_id: String,
     #[serde(default)]
     pub challenge_prompt: String,
@@ -150,6 +152,16 @@ impl MultiGateway {
     pub async fn control(&self, action: &str, vpn: &str) -> Result<Value, String> {
         self.post_control(json!({"action": action, "vpn": vpn}), action)
             .await
+    }
+
+    /// Starts `vpn`, optionally passing a transient in-memory password resolved from a
+    /// `password_binding` (never written to disk or echoed in responses).
+    pub async fn control_up(&self, vpn: &str, password: Option<&str>) -> Result<Value, String> {
+        let mut payload = json!({"action": "up", "vpn": vpn});
+        if let Some(pass) = password.filter(|s| !s.is_empty()) {
+            payload["password"] = json!(pass);
+        }
+        self.post_control(payload, "up").await
     }
 
     /// Hot-upserts one profile into a running `sw-vpnd multi` manager.

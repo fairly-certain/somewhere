@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
-use sw_compute::{Clock, ProcessRunner};
+use sw_compute::{Clock, ProcessRunner, SecretReader};
 use sw_family_vpn::{
     Gateway, Host, ModeOptions, MultiGateway, NativeGateway, NativeHostSteps, Placement, Reach,
     RemoteGateway, VpnDriver, VpnMode, VpnProfileSpec,
@@ -224,6 +224,7 @@ pub fn reach(
     home: &Path,
     clock: Arc<dyn Clock>,
     runner: Arc<dyn ProcessRunner>,
+    secrets: Option<Arc<dyn SecretReader>>,
 ) -> Result<Reach, SwdError> {
     let placement =
         placement_of(config.vpn.placement.as_deref()).map_err(|message| SwdError::Config {
@@ -334,7 +335,35 @@ pub fn reach(
         default_vpn,
         multi_gateway,
         profile_store: Some(profile_store),
+        secrets,
     })
+}
+
+/// Registers the VPN family with conditions onto `composer` when enabled.
+#[allow(clippy::too_many_arguments)]
+pub fn register(
+    composer: &mut sw_core::Composer,
+    config: &Config,
+    config_path: &Path,
+    home: &Path,
+    clock: Arc<dyn Clock>,
+    runner: Arc<dyn ProcessRunner>,
+    secrets: Option<Arc<dyn SecretReader>>,
+    follow_vpn: impl FnOnce(bool) -> bool,
+) -> Result<(), SwdError> {
+    let mode_options = mode_options(config)?;
+    let configured = mode_options.mode != VpnMode::None;
+    let reach = reach(config, config_path, home, clock, runner, secrets)?;
+    sw_family_vpn::register_with_conditions(
+        composer,
+        sw_family_vpn::Settings {
+            follow: configured && follow_vpn(configured),
+        },
+        reach,
+        mode_options,
+        Arc::new(crate::network_work::VpnConditionEmitter),
+    )
+    .map_err(|e| SwdError::Failed(format!("composition: {e}")))
 }
 
 #[cfg(feature = "harness")]

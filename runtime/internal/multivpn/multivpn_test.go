@@ -635,18 +635,21 @@ func TestPrepareOpenVPNRuntimeConfigResolvesRemoteAndLegacyCipher(t *testing.T) 
 	t.Parallel()
 	dir := t.TempDir()
 	src := filepath.Join(dir, "config.ovpn")
-	raw := "client\nremote vpn.example.com 1194 udp\ncipher AES-256-CBC\n<ca>\nremote do-not-touch\n</ca>\n"
+	raw := "client\nremote vpn.example.com 1194 udp\nredirect-gateway def1 bypass-dhcp\nblock-outside-dns\ncipher AES-256-CBC\n<ca>\nremote do-not-touch\nredirect-gateway inside-block\n</ca>\n"
 	if err := os.WriteFile(src, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	launchPath, tempPath, err := prepareOpenVPNRuntimeConfig(context.Background(), src, dir, func(_ context.Context, host string) (string, error) {
+	resolver := func(_ context.Context, host string) (string, error) {
 		if host != "vpn.example.com" {
 			t.Fatalf("unexpected resolve host %q", host)
 		}
 		return "203.0.113.42", nil
-	})
+	}
+
+	// Default / split_gateway strips redirect-gateway and adds pull-filters (without route-nopull).
+	launchPath, tempPath, err := prepareOpenVPNRuntimeConfig(context.Background(), src, dir, "", resolver)
 	if err != nil {
-		t.Fatalf("prepareOpenVPNRuntimeConfig: %v", err)
+		t.Fatalf("prepareOpenVPNRuntimeConfig split_gateway: %v", err)
 	}
 	if tempPath == "" || launchPath != tempPath {
 		t.Fatalf("expected rewritten runtime config path, got launch=%q temp=%q", launchPath, tempPath)
@@ -659,10 +662,89 @@ func TestPrepareOpenVPNRuntimeConfigResolvesRemoteAndLegacyCipher(t *testing.T) 
 	for _, want := range []string{
 		"remote 203.0.113.42 1194 udp",
 		"remote do-not-touch",
+		"redirect-gateway inside-block",
+		"# stripped by somewhere (split_gateway): redirect-gateway def1 bypass-dhcp",
+		"# stripped by somewhere (split_gateway): block-outside-dns",
 		"data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-256-CBC",
+		`pull-filter ignore "redirect-gateway"`,
+		`pull-filter ignore "route-ipv6"`,
+		`pull-filter ignore "ifconfig-ipv6"`,
 	} {
 		if !strings.Contains(text, want) {
-			t.Fatalf("runtime config missing %q:\n%s", want, text)
+			t.Fatalf("split_gateway runtime config missing %q:\n%s", want, text)
 		}
+	}
+	if strings.Contains(text, "\nroute-nopull") {
+		t.Fatalf("split_gateway should not inject route-nopull:\n%s", text)
+	}
+
+	// proxy_only adds route-nopull in addition to stripping redirect-gateway.
+	proxyLaunch, _, err := prepareOpenVPNRuntimeConfig(context.Background(), src, dir, RoutingProxyOnly, resolver)
+	if err != nil {
+		t.Fatalf("prepareOpenVPNRuntimeConfig proxy_only: %v", err)
+	}
+	proxyText, err := os.ReadFile(proxyLaunch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(proxyText), "\nroute-nopull") {
+		t.Fatalf("proxy_only missing route-nopull:\n%s", string(proxyText))
+	}
+
+	// full_tunnel preserves redirect-gateway and does not filter it.
+	fullLaunch, _, err := prepareOpenVPNRuntimeConfig(context.Background(), src, dir, RoutingFullTunnel, resolver)
+	if err != nil {
+		t.Fatalf("prepareOpenVPNRuntimeConfig full_tunnel: %v", err)
+	}
+	fullBytes, err := os.ReadFile(fullLaunch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullText := string(fullBytes)
+	if !strings.Contains(fullText, "\nredirect-gateway def1 bypass-dhcp\n") {
+		t.Fatalf("full_tunnel must preserve redirect-gateway:\n%s", fullText)
+	}
+	if strings.Contains(fullText, `pull-filter ignore "redirect-gateway"`) {
+		t.Fatalf("full_tunnel must not add pull-filter ignore redirect-gateway:\n%s", fullText)
+	}
+}
+
+func TestFindOpenVPNBinaryPrecedenceAndRuntimePasswordNotSerialized(t *testing.T) {
+	dir := t.TempDir()
+	fakeBin := filepath.Join(dir, "sw-openvpn")
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got, err := findOpenVPNBinary(fakeBin)
+	if err != nil || got != fakeBin {
+		t.Fatalf("expected explicit override %q, got %q err=%v", fakeBin, got, err)
+	}
+	if _, err := findOpenVPNBinary(filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("expected error for missing explicit openvpn_binary")
+	}
+
+	t.Setenv("SOMEWHERE_OPENVPN_BIN", fakeBin)
+	got, err = findOpenVPNBinary("")
+	if err != nil || got != fakeBin {
+		t.Fatalf("expected env override %q, got %q err=%v", fakeBin, got, err)
+	}
+
+	// RuntimePassword must never serialize to JSON or disk, yet must feed loadAuth().
+	prof := ProfileConfig{
+		ID:              "work",
+		Driver:          DriverOpenVPN,
+		RoutingMode:     RoutingSplitGateway,
+		RuntimePassword: "ephemeral-secret-pw",
+	}
+	encoded, err := json.Marshal(prof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "ephemeral-secret-pw") {
+		t.Fatalf("RuntimePassword leaked into JSON: %s", string(encoded))
+	}
+	tun := &OpenVPNTunnel{profile: prof}
+	if gotAuth := tun.loadAuth(); gotAuth.Password != "ephemeral-secret-pw" {
+		t.Fatalf("expected RuntimePassword in loadAuth(), got %+v", gotAuth)
 	}
 }

@@ -213,6 +213,35 @@ impl VpnDriver {
     }
 }
 
+/// How a VPN profile manages host vs. isolated routing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VpnRoutingMode {
+    /// Strip server-pushed `redirect-gateway` / IPv6 default routes so host routing and
+    /// Tailscale are never hijacked; route only split domains and CIDRs.
+    #[default]
+    #[serde(alias = "split-gateway")]
+    SplitGateway,
+    /// Ignore all server-pushed routes (`route-nopull`) and expose access through local
+    /// proxy or isolated gateway listeners only.
+    #[serde(alias = "proxy-only")]
+    ProxyOnly,
+    /// Explicit opt-in preserving server-pushed `redirect-gateway` full-tunnel routes.
+    #[serde(alias = "full-tunnel")]
+    FullTunnel,
+}
+
+impl VpnRoutingMode {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SplitGateway => "split_gateway",
+            Self::ProxyOnly => "proxy_only",
+            Self::FullTunnel => "full_tunnel",
+        }
+    }
+}
+
 fn default_enabled() -> bool {
     true
 }
@@ -234,6 +263,18 @@ pub struct VpnProfile {
     /// OpenConnect protocol (`anyconnect`, `gp`, `nc`, `fortinet`, `pulse`).
     #[serde(default)]
     pub protocol: Option<String>,
+    /// Host vs. split routing mode (`split_gateway` default, `proxy_only`, or `full_tunnel`).
+    #[serde(default)]
+    pub routing_mode: VpnRoutingMode,
+    /// Optional named secret binding (`kind = "otp"`) resolved automatically on 2FA challenge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otp_binding: Option<String>,
+    /// Optional named secret binding resolved dynamically for VPN password auth (never persisted in `auth.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_binding: Option<String>,
+    /// Optional explicit path override for the `openvpn` / `sw-openvpn` executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openvpn_binary: Option<String>,
     /// Private domain suffixes routed through this VPN (simultaneously with other VPNs).
     #[serde(default)]
     pub domains: Vec<String>,
@@ -268,6 +309,10 @@ impl Default for VpnProfile {
             target: None,
             config_file: None,
             protocol: None,
+            routing_mode: VpnRoutingMode::SplitGateway,
+            otp_binding: None,
+            password_binding: None,
+            openvpn_binary: None,
             domains: Vec::new(),
             routes: Vec::new(),
             dns: Vec::new(),
@@ -427,6 +472,18 @@ pub(crate) fn validate_vpns(vpns: &BTreeMap<String, VpnProfile>) -> Result<(), C
             return Err(ConfigError::validation(format!(
                 "vpns.{id}.http_listen {addr:?} collides with another VPN profile"
             )));
+        }
+        for (field, binding) in [
+            ("otp_binding", p.otp_binding.as_deref()),
+            ("password_binding", p.password_binding.as_deref()),
+        ] {
+            if let Some(name) = binding.map(str::trim).filter(|s| !s.is_empty())
+                && !crate::secrets::valid_secret_binding_name(name)
+            {
+                return Err(ConfigError::validation(format!(
+                    "vpns.{id}.{field}: invalid secret binding name {name:?}"
+                )));
+            }
         }
     }
     Ok(())
@@ -675,5 +732,39 @@ vpns:
             },
         );
         assert!(validate_vpns(&dup_domain).is_err());
+    }
+
+    #[test]
+    fn parses_routing_mode_and_validates_secret_bindings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[vpns.work]
+driver = "openvpn"
+routing_mode = "proxy_only"
+otp_binding = "work-vpn-otp"
+password_binding = "work-vpn-pw"
+openvpn_binary = "/usr/local/libexec/sw-vpn/sw-openvpn"
+"#,
+        )
+        .expect("write");
+        let cfg = crate::load(&path).expect("load");
+        cfg.validate().expect("valid");
+        let work = &cfg.vpns["work"];
+        assert_eq!(work.routing_mode, VpnRoutingMode::ProxyOnly);
+        assert_eq!(work.otp_binding.as_deref(), Some("work-vpn-otp"));
+        assert_eq!(work.password_binding.as_deref(), Some("work-vpn-pw"));
+
+        let mut bad = BTreeMap::new();
+        bad.insert(
+            "work".into(),
+            VpnProfile {
+                otp_binding: Some("../escape".into()),
+                ..VpnProfile::default()
+            },
+        );
+        assert!(validate_vpns(&bad).is_err());
     }
 }

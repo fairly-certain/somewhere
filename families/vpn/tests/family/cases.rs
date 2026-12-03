@@ -350,6 +350,7 @@ fn reach(
         default_vpn: "work".into(),
         multi_gateway: None,
         profile_store: None,
+        secrets: None,
     }
 }
 

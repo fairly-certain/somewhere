@@ -11,83 +11,18 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use sw_compute::Clock;
 use sw_family_vpn::{
     LiveProfileStatus, MultiGateway, ProfileConnectRequest, ProfileUpsertRequest, StoredProfileRow,
-    VpnDriver, VpnMfaMode, VpnProfileStore, parse_ovpn_config, parse_wireguard_config,
-    validate_profile_id,
+    VpnDriver, VpnMfaMode, VpnProfileStore, VpnRoutingMode, parse_ovpn_config,
+    parse_wireguard_config, validate_profile_id,
 };
 use sw_kernel::EffectFuture;
 use tokio::sync::Mutex;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct MultiConfigFile {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    default: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    http_proxy: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    socks_proxy: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    control_sock: String,
-    #[serde(default)]
-    profiles: Vec<StoredConfigProfile>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredConfigProfile {
-    id: String,
-    driver: VpnDriver,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    config_file: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    target: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    protocol: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    state_dir: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    control_socket: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    domains: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    routes: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    dns: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    synthetic_prefix: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    socks_listen: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    http_listen: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    auth_file: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    mfa_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    remote: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    mtu: Option<u16>,
-    #[serde(default)]
-    priority: i32,
-    #[serde(default = "default_true")]
-    enabled: bool,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct AuthFile {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    username: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    password: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    passphrase: String,
-}
+use crate::vpn_profiles_io::{
+    MultiConfigFile, StoredConfigProfile, load_multi_config, read_auth_file, save_multi_config,
+};
 
 /// Local filesystem + `sw-vpnd multi` store for managed multi-VPN profiles.
 #[derive(Debug)]
@@ -140,32 +75,11 @@ impl HostVpnProfileStore {
     }
 
     fn load_file(&self) -> Result<MultiConfigFile, String> {
-        let text = match std::fs::read_to_string(&self.vpns_yaml) {
-            Ok(t) => t,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(MultiConfigFile::default());
-            }
-            Err(err) => return Err(format!("read {}: {err}", self.vpns_yaml.display())),
-        };
-        if text.trim().is_empty() {
-            return Ok(MultiConfigFile::default());
-        }
-        serde_saphyr::from_str(&text)
-            .or_else(|_| serde_json::from_str(&text))
-            .map_err(|err| format!("parse {}: {err}", self.vpns_yaml.display()))
+        load_multi_config(&self.vpns_yaml)
     }
 
     fn save_file(&self, cfg: &MultiConfigFile) -> Result<(), String> {
-        let body = serde_json::to_string_pretty(cfg)
-            .map_err(|err| format!("serialize vpns.yaml: {err}"))?;
-        crate::approvals::replace_private(&self.vpns_yaml, format!("{body}\n").as_bytes())
-            .map_err(|err| format!("write {}: {err}", self.vpns_yaml.display()))
-    }
-
-    fn read_auth(&self, path: Option<&str>) -> Option<AuthFile> {
-        let p = path.filter(|s| !s.is_empty())?;
-        let text = std::fs::read_to_string(p).ok()?;
-        serde_json::from_str(&text).ok()
+        save_multi_config(&self.vpns_yaml, cfg)
     }
 }
 
@@ -180,10 +94,11 @@ impl HostVpnProfileStore {
         prof: &StoredConfigProfile,
         live: Option<&LiveProfileStatus>,
     ) -> StoredProfileRow {
-        let auth = self.read_auth(prof.auth_file.as_deref());
-        let has_credentials = auth.as_ref().is_some_and(|a| {
-            !a.username.is_empty() || !a.password.is_empty() || !a.passphrase.is_empty()
-        });
+        let auth = read_auth_file(prof.auth_file.as_deref());
+        let has_credentials = prof.password_binding.is_some()
+            || auth.as_ref().is_some_and(|a| {
+                !a.username.is_empty() || !a.password.is_empty() || !a.passphrase.is_empty()
+            });
         let username = auth.as_ref().and_then(|a| non_empty_opt(&a.username));
         let has_config_file = prof
             .config_file
@@ -194,6 +109,11 @@ impl HostVpnProfileStore {
             .or_else(|| prof.mfa_mode.clone())
             .as_deref()
             .map_or(VpnMfaMode::Auto, VpnMfaMode::parse);
+        let routing_mode = live
+            .and_then(|l| non_empty_opt(&l.routing_mode))
+            .or_else(|| prof.routing_mode.clone())
+            .as_deref()
+            .map_or(VpnRoutingMode::SplitGateway, VpnRoutingMode::parse);
         let state = live
             .and_then(|l| non_empty_opt(&l.state))
             .unwrap_or_else(|| "disconnected".into());
@@ -214,6 +134,7 @@ impl HostVpnProfileStore {
             switched_off: state == "off",
             state,
             enabled: prof.enabled,
+            routing_mode,
             remote,
             protocol: prof.protocol.clone(),
             domains: prof.domains.clone(),
@@ -227,6 +148,8 @@ impl HostVpnProfileStore {
                 .and_then(|l| non_empty_opt(&l.http_addr))
                 .or_else(|| prof.http_listen.clone()),
             mfa_mode,
+            otp_binding: prof.otp_binding.clone(),
+            password_binding: prof.password_binding.clone(),
             has_config_file,
             has_credentials,
             username,
@@ -252,9 +175,8 @@ impl HostVpnProfileStore {
         if req.username.is_none() && req.password.is_none() && req.passphrase.is_none() {
             return Ok(existing.and_then(|e| e.auth_file.clone()));
         }
-        let mut prev = self
-            .read_auth(existing.and_then(|e| e.auth_file.as_deref()))
-            .unwrap_or_default();
+        let mut prev =
+            read_auth_file(existing.and_then(|e| e.auth_file.as_deref())).unwrap_or_default();
         prev.username = req.username.clone().unwrap_or(prev.username);
         prev.password = req.password.clone().unwrap_or(prev.password);
         prev.passphrase = req.passphrase.clone().unwrap_or(prev.passphrase);
@@ -462,12 +384,33 @@ impl VpnProfileStore for HostVpnProfileStore {
                 .or_else(|| parsed.as_ref().and_then(|p| p.mtu))
                 .or_else(|| ex.and_then(|e| e.mtu));
 
+            let routing_mode = req
+                .routing_mode
+                .or_else(|| {
+                    ex.and_then(|e| e.routing_mode.as_deref())
+                        .map(VpnRoutingMode::parse)
+                })
+                .unwrap_or(VpnRoutingMode::SplitGateway);
+            let otp_binding = if req.clear_otp_binding {
+                None
+            } else {
+                req.otp_binding
+                    .or_else(|| ex.and_then(|e| e.otp_binding.clone()))
+            };
+            let password_binding = if req.clear_password_binding {
+                None
+            } else {
+                req.password_binding
+                    .or_else(|| ex.and_then(|e| e.password_binding.clone()))
+            };
+
             let stored = StoredConfigProfile {
                 id: id.clone(),
                 driver: req.driver,
                 config_file: config_file_path,
                 target: req.target.or_else(|| ex.and_then(|e| e.target.clone())),
                 protocol,
+                routing_mode: Some(routing_mode.as_str().to_owned()),
                 state_dir: Some(prof_dir.display().to_string()),
                 control_socket: ex.and_then(|e| e.control_socket.clone()),
                 domains,
@@ -484,6 +427,9 @@ impl VpnProfileStore for HostVpnProfileStore {
                     .or_else(|| ex.and_then(|e| e.http_listen.clone())),
                 auth_file,
                 mfa_mode: Some(inferred_mfa.as_str().to_owned()),
+                otp_binding,
+                password_binding,
+                openvpn_binary: ex.and_then(|e| e.openvpn_binary.clone()),
                 remote,
                 mtu,
                 priority: req.priority,
@@ -572,7 +518,9 @@ impl VpnProfileStore for HostVpnProfileStore {
                         let _ = self.multi_gateway.upsert_profile(val).await;
                     }
                 }
-                self.multi_gateway.control("up", &req.id).await?;
+                self.multi_gateway
+                    .control_up(&req.id, req.password_override.as_deref())
+                    .await?;
             }
 
             let rows = self.list_rows(&cfg).await;
@@ -680,11 +628,16 @@ mod tests {
                 config_file: None,
                 target: None,
                 protocol: None,
+                routing_mode: Some(VpnRoutingMode::ProxyOnly),
                 username: Some("alice".into()),
                 password: Some("super-secret-pass".into()),
                 passphrase: None,
                 clear_credentials: false,
                 mfa_mode: None,
+                otp_binding: Some("work-vpn-otp".into()),
+                clear_otp_binding: false,
+                password_binding: None,
+                clear_password_binding: false,
                 domains: vec!["internal.corp".into()],
                 routes: vec!["10.42.0.0/16".into()],
                 dns: Vec::new(),
@@ -702,6 +655,8 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(row.id, "corp");
         assert_eq!(row.remote.as_deref(), Some("vpn.corp.example:1194"));
+        assert_eq!(row.routing_mode, VpnRoutingMode::ProxyOnly);
+        assert_eq!(row.otp_binding.as_deref(), Some("work-vpn-otp"));
         assert_eq!(row.mfa_mode, VpnMfaMode::StaticChallenge);
         assert!(row.has_config_file);
         assert!(row.has_credentials);

@@ -13,40 +13,34 @@ use jiff::SignedDuration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sw_compose::FamilyRegistrar as Composer;
-use sw_kernel_types::{
-    Code, EffectCall, InteractionKind, InteractionReply, InteractionRequest, Place, SecretPath,
-    ViewUpdate,
-};
+use sw_kernel_types::{EffectCall, ViewUpdate};
 use sw_verb::schemars::JsonSchema;
 use sw_verb::{
-    Answer, Asks, Described, IdempotentWrite, Interactive, NoArguments, Plain, Ran, RepeatableRead,
-    Verb, complete, declare,
+    Described, IdempotentWrite, NoArguments, Plain, Ran, RepeatableRead, Verb, complete, declare,
 };
 
 use crate::connect::{CODE_EXPIRY, CONNECT_LIMIT};
-use crate::failure::{VpnFailure, reason};
+use crate::failure::VpnFailure;
+pub(crate) use crate::profile_connect::ConnectProfile;
 use crate::profile_store::{
-    ProfileConnectRequest, ProfileDeleted, ProfileIdArguments, ProfileStateResult, ProfileSwitched,
-    ProfileUpsertRequest, ProfileUpserted, ProfilesObserved, StoredProfileRow, VpnMfaMode,
-    VpnProfileStore, validate_profile_id,
+    ProfileDeleted, ProfileIdArguments, ProfileStateResult, ProfileSwitched, ProfileUpsertRequest,
+    ProfileUpserted, ProfilesObserved, StoredProfileRow, VpnMfaMode, VpnProfileStore,
+    VpnRoutingMode, validate_binding_name, validate_profile_id,
 };
 use crate::profiles::VpnDriver;
 use crate::{ADAPTER, Family, RegisterError, VPN_VIEW, name, workflow};
-
-const PROFILE_POLL: SignedDuration = SignedDuration::from_secs(1);
-const PROFILE_CODE_CHECK: SignedDuration = SignedDuration::from_secs(5);
 
 fn default_true() -> bool {
     true
 }
 
-fn require_store(family: &Family) -> Result<&Arc<dyn VpnProfileStore>, VpnFailure> {
+pub(crate) fn require_store(family: &Family) -> Result<&Arc<dyn VpnProfileStore>, VpnFailure> {
     family.reach.profile_store.as_ref().ok_or_else(|| {
         VpnFailure::Control("VPN profile management is not enabled on this daemon".into())
     })
 }
 
-fn view_rows(profiles: &[StoredProfileRow]) -> Vec<Value> {
+pub(crate) fn view_rows(profiles: &[StoredProfileRow]) -> Vec<Value> {
     profiles.iter().map(StoredProfileRow::to_view_row).collect()
 }
 
@@ -112,6 +106,9 @@ pub(crate) struct ProfileUpsertArguments {
     /// Optional transport/protocol (`udp`, `tcp`, `anyconnect`, `gp`, `pulse`, `fortinet`).
     #[serde(default)]
     pub(crate) protocol: Option<String>,
+    /// Routing isolation mode (`split_gateway` default, `proxy_only`, or `full_tunnel`).
+    #[serde(default)]
+    pub(crate) routing_mode: Option<VpnRoutingMode>,
     /// Optional username for auth-user-pass / OpenConnect.
     #[serde(default)]
     pub(crate) username: Option<String>,
@@ -127,6 +124,18 @@ pub(crate) struct ProfileUpsertArguments {
     /// Two-factor authentication mode (`auto`, `none`, `otp_prompt`, `static_challenge`).
     #[serde(default)]
     pub(crate) mfa_mode: Option<VpnMfaMode>,
+    /// Optional named secret binding (`kind = "otp"`) resolved automatically on 2FA challenge.
+    #[serde(default)]
+    pub(crate) otp_binding: Option<String>,
+    /// Clear any previously configured `otp_binding` when true.
+    #[serde(default)]
+    pub(crate) clear_otp_binding: bool,
+    /// Optional named secret binding resolved dynamically for password auth (never saved to disk).
+    #[serde(default)]
+    pub(crate) password_binding: Option<String>,
+    /// Clear any previously configured `password_binding` when true.
+    #[serde(default)]
+    pub(crate) clear_password_binding: bool,
     /// Split-tunnel domain suffixes routed through this VPN.
     #[serde(default)]
     pub(crate) domains: Vec<String>,
@@ -192,11 +201,16 @@ impl Verb for UpsertProfile {
             ("config_file", "Optional existing .ovpn or .conf path on disk to import."),
             ("target", "Optional remote server host or URL."),
             ("protocol", "Optional transport or VPN protocol (udp, tcp, anyconnect, gp, pulse, fortinet)."),
+            ("routing_mode", "Host vs. split routing mode: split_gateway (default), proxy_only, or full_tunnel."),
             ("username", "Optional username for auth-user-pass or OpenConnect."),
             ("password", "Optional password stored in 0600 private storage (never echoed)."),
             ("passphrase", "Optional private key passphrase stored in 0600 private storage."),
             ("clear_credentials", "When true, remove saved credentials for this profile."),
             ("mfa_mode", "2FA mode: auto, none, otp_prompt, or static_challenge."),
+            ("otp_binding", "Optional named secret binding (kind=otp) resolved automatically on 2FA challenge."),
+            ("clear_otp_binding", "When true, remove any configured otp_binding."),
+            ("password_binding", "Optional named secret binding resolved dynamically for password auth."),
+            ("clear_password_binding", "When true, remove any configured password_binding."),
             ("domains", "Split-tunnel domains routed through this VPN."),
             ("routes", "Split-tunnel CIDR prefixes routed through this VPN."),
             ("dns", "Custom DNS servers for this VPN."),
@@ -217,6 +231,14 @@ impl Verb for UpsertProfile {
     ) -> Result<Ran<ProfileUpserted>, VpnFailure> {
         let store = require_store(&self.family)?;
         let id = validate_profile_id(&args.id).map_err(VpnFailure::RuleArguments)?;
+        let otp_binding = trimmed_opt(args.otp_binding)
+            .map(|b| validate_binding_name(&b))
+            .transpose()
+            .map_err(VpnFailure::RuleArguments)?;
+        let password_binding = trimmed_opt(args.password_binding)
+            .map(|b| validate_binding_name(&b))
+            .transpose()
+            .map_err(VpnFailure::RuleArguments)?;
         let req = ProfileUpsertRequest {
             id,
             driver: args.driver,
@@ -224,11 +246,16 @@ impl Verb for UpsertProfile {
             config_file: trimmed_opt(args.config_file),
             target: trimmed_opt(args.target),
             protocol: trimmed_opt(args.protocol),
+            routing_mode: args.routing_mode,
             username: trimmed_opt(args.username),
             password: args.password.filter(|s| !s.is_empty()),
             passphrase: args.passphrase.filter(|s| !s.is_empty()),
             clear_credentials: args.clear_credentials,
             mfa_mode: args.mfa_mode,
+            otp_binding,
+            clear_otp_binding: args.clear_otp_binding,
+            password_binding,
+            clear_password_binding: args.clear_password_binding,
             domains: args.domains,
             routes: args.routes,
             dns: args.dns,
@@ -243,18 +270,22 @@ impl Verb for UpsertProfile {
         let (profile, profiles) = store.upsert(req).await.map_err(VpnFailure::Control)?;
         let rows = view_rows(&profiles);
         let summary = format!(
-            "saved {} VPN profile {} ({})",
+            "saved {} VPN profile {} ({}, {})",
             profile.driver.as_str(),
             profile.id,
+            profile.routing_mode.as_str(),
             profile.mfa_mode.as_str()
         );
         // Never record passwords, passphrases, or raw config text in native audit metadata.
         let native = json!({
             "id": profile.id,
             "driver": profile.driver.as_str(),
+            "routing_mode": profile.routing_mode.as_str(),
             "has_config_file": profile.has_config_file,
             "has_credentials": profile.has_credentials,
             "mfa_mode": profile.mfa_mode.as_str(),
+            "otp_binding": profile.otp_binding,
+            "password_binding": profile.password_binding,
             "domains": profile.domains.len(),
             "routes": profile.routes.len(),
         });
@@ -317,141 +348,6 @@ impl Verb for DeleteProfile {
             json!({"id": id, "deleted": deleted}),
             summary,
         ))
-    }
-}
-
-/// `vpn.profile.connect.v1` (interactive: raises `code_entry` when the VPN asks for 2FA).
-pub(crate) struct ConnectProfile {
-    pub(crate) family: Arc<Family>,
-}
-
-impl Verb for ConnectProfile {
-    const NAME: &'static str = "vpn.profile.connect.v1";
-    type Input = ProfileIdArguments;
-    type Output = ProfileStateResult;
-    type Class = IdempotentWrite;
-    type Failure = VpnFailure;
-    type Mode = Asks;
-
-    fn describe() -> Described {
-        Described::new(
-            "Connect a named multi-VPN profile, asking the person for a one-shot 2FA code when required.",
-            "Connect any configured OpenVPN, WireGuard, OpenConnect, or Tailscale profile.",
-        )
-        .prerequisite("the named VPN profile is configured in the vpn View", None)
-        .example(json!({"id": "work"}))
-        .arguments(&[("id", "VPN profile ID to connect.")])
-    }
-
-    async fn run(
-        &self,
-        _input: ProfileIdArguments,
-        _call: EffectCall<'_>,
-    ) -> Result<Ran<ProfileStateResult>, VpnFailure> {
-        Err(VpnFailure::ConnectOnlyAsked)
-    }
-}
-
-impl Interactive for ConnectProfile {
-    fn undriven(&self) -> Option<VpnFailure> {
-        Some(VpnFailure::ConnectOnlyAsked)
-    }
-
-    async fn step(
-        &self,
-        args: ProfileIdArguments,
-        _call: EffectCall<'_>,
-        latest: Option<&InteractionReply>,
-    ) -> Result<Answer<ProfileStateResult>, VpnFailure> {
-        let store = require_store(&self.family)?;
-        let id = validate_profile_id(&args.id).map_err(VpnFailure::RuleArguments)?;
-        let req = match latest {
-            Some(InteractionReply {
-                code: Some(secret),
-                request,
-                ..
-            }) => ProfileConnectRequest {
-                id: id.clone(),
-                attempt_id: request.clone(),
-                code: Some(secret.expose().to_owned()),
-            },
-            _ => ProfileConnectRequest {
-                id: id.clone(),
-                attempt_id: None,
-                code: None,
-            },
-        };
-        let (mut profile, mut profiles) = store.connect(req).await.map_err(VpnFailure::Control)?;
-        let deadline = self.family.reach.clock.now() + CONNECT_LIMIT;
-        loop {
-            match profile.state.as_str() {
-                "connected" => {
-                    let rows = view_rows(&profiles);
-                    let summary = format!("VPN profile {} is connected.", profile.id);
-                    let native = json!({"id": profile.id, "state": "connected"});
-                    return Ok(Answer::Done(Ran::new(
-                        ProfileStateResult {
-                            profile,
-                            profiles,
-                            rows,
-                        },
-                        native,
-                        summary,
-                    )));
-                }
-                "needs_code" => {
-                    let purpose = profile.challenge_prompt.clone().unwrap_or_else(|| {
-                        format!("Enter the 2FA verification code for VPN '{}'.", profile.id)
-                    });
-                    return Ok(Answer::Ask(InteractionRequest {
-                        kind: InteractionKind::CodeEntry,
-                        subject: format!("vpn:{}", profile.id),
-                        account: Some(profile.id.clone()),
-                        purpose,
-                        place: Place::App,
-                        consumer: Some("sw-vpnd".into()),
-                        secret_path: SecretPath::RequestBodyOnce,
-                        request: profile.attempt_id.clone(),
-                        expiry: CODE_EXPIRY,
-                        check: Some(PROFILE_CODE_CHECK),
-                    }));
-                }
-                "authentication_failed" | "failed" => {
-                    let msg = profile
-                        .problem
-                        .clone()
-                        .unwrap_or_else(|| format!("VPN profile {} failed to connect", profile.id));
-                    return Err(VpnFailure::CannotConnect {
-                        reason: reason::SW_VPN_NOT_CONNECTED,
-                        code: Code::AuthenticationFailed,
-                        message: msg,
-                    });
-                }
-                "connecting" => {
-                    if self.family.reach.clock.now() >= deadline {
-                        return Err(VpnFailure::CannotConnect {
-                            reason: reason::SW_VPN_CONNECT_TIMEOUT,
-                            code: Code::Timeout,
-                            message: format!(
-                                "VPN profile {} did not finish connecting in time",
-                                profile.id
-                            ),
-                        });
-                    }
-                    self.family.reach.clock.sleep(PROFILE_POLL).await;
-                    profile = store.poll_profile(&id).await.map_err(VpnFailure::Control)?;
-                    if profile.state == "connected" {
-                        profiles = store.list().await.map_err(VpnFailure::Control)?;
-                    }
-                }
-                other => {
-                    let msg = profile.problem.clone().unwrap_or_else(|| {
-                        format!("VPN profile {} ended in state {other}", profile.id)
-                    });
-                    return Err(VpnFailure::Control(msg));
-                }
-            }
-        }
     }
 }
 

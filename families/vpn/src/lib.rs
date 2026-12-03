@@ -45,6 +45,7 @@ pub mod mode;
 mod observe;
 mod output;
 pub mod placement;
+mod profile_connect;
 pub mod profile_discover;
 pub mod profile_store;
 mod profile_verbs;
@@ -64,7 +65,7 @@ use std::sync::Arc;
 use jiff::SignedDuration;
 use serde_json::json;
 use sw_compose::{FamilyRegistrar as Composer, StartRead};
-use sw_compute::{Clock, ProcessRunner};
+use sw_compute::{Clock, ProcessRunner, SecretReader};
 use sw_kernel_types::{
     CapabilityName, FoldSpec, InvalidCapability, LeaseDecl, Mode, Rate, Recurrence, RegistryError,
     ResourceKind, SourceBudget, ViewDecl,
@@ -83,8 +84,8 @@ pub use profile_discover::{
 };
 pub use profile_store::{
     DiscoverProfilesResult, ParsedVpnConfig, ProfileConnectRequest, ProfileUpsertRequest,
-    StoredProfileRow, VpnMfaMode, VpnProfileStore, parse_ovpn_config, parse_wireguard_config,
-    validate_profile_id,
+    StoredProfileRow, VpnMfaMode, VpnProfileStore, VpnRoutingMode, parse_ovpn_config,
+    parse_wireguard_config, validate_binding_name, validate_profile_id,
 };
 pub use profiles::{LiveProfileStatus, MultiGateway, VpnDriver, VpnProfileSpec};
 pub use state::{GatewayState, Known};
@@ -161,6 +162,8 @@ pub struct Reach {
     pub multi_gateway: Option<MultiGateway>,
     /// Composition-root store for user-managed multi-VPN profiles (`vpns.yaml` + `0600` configs).
     pub profile_store: Option<Arc<dyn VpnProfileStore>>,
+    /// Context-scoped secret reader for resolving VPN `otp_binding` / `password_binding` references.
+    pub secrets: Option<Arc<dyn SecretReader>>,
 }
 
 /// What the family's handlers share: what they reach and what they know of the gateway.
