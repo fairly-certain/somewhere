@@ -37,7 +37,18 @@ const (
 
 // NamespaceName returns the canonical Linux network namespace name for a VPN profile.
 func NamespaceName(profileID string) string {
-	clean := strings.ToLower(strings.TrimSpace(profileID))
+	var b strings.Builder
+	prevDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(profileID)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	clean := strings.Trim(b.String(), "-")
 	if clean == "" {
 		clean = "default"
 	}

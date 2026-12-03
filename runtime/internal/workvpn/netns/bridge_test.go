@@ -7,9 +7,13 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 )
 
 func tempBridgeSocket(t *testing.T) string {
@@ -138,5 +142,60 @@ func TestBridgeUDPDNSRelay(t *testing.T) {
 	}
 	if string(reply[:n]) != "resp:dns-query" {
 		t.Fatalf("got %q, want resp:dns-query", string(reply[:n]))
+	}
+}
+
+type fakeNetnsRunner struct {
+	calls [][]string
+}
+
+func (f *fakeNetnsRunner) Run(_ context.Context, cmd runner.Command) (runner.Result, error) {
+	line := append([]string{cmd.Name}, cmd.Args...)
+	f.calls = append(f.calls, line)
+	return runner.Result{}, nil
+}
+
+func (*fakeNetnsRunner) Replace(runner.Command) error { return nil }
+
+func TestNamespaceLifecycleAndExecArgs(t *testing.T) {
+	t.Parallel()
+	if got := NamespaceName("Work_VPN 01"); got != "sw-vpn-gw-work-vpn-01" {
+		t.Fatalf("NamespaceName=%q, want sw-vpn-gw-work-vpn-01", got)
+	}
+	if mode := DetectIsolationMode(); mode == "" {
+		t.Fatal("DetectIsolationMode returned empty mode")
+	}
+	_ = HasNetnsSupport()
+
+	bin, args := ExecArgs("work", "sw-vpnd", "netns-bridge")
+	if runtime.GOOS != "linux" {
+		if bin != "sw-vpnd" {
+			t.Fatalf("non-linux ExecArgs=%q %v", bin, args)
+		}
+		return
+	}
+	if bin != "ip" || !reflect.DeepEqual(args, []string{"netns", "exec", "sw-vpn-gw-work", "sw-vpnd", "netns-bridge"}) {
+		t.Fatalf("ExecArgs=%q %v", bin, args)
+	}
+
+	fake := &fakeNetnsRunner{}
+	ns, err := SetupNamespace(context.Background(), fake, "work")
+	if err != nil {
+		t.Fatalf("SetupNamespace: %v", err)
+	}
+	if ns != "sw-vpn-gw-work" {
+		t.Fatalf("ns=%q, want sw-vpn-gw-work", ns)
+	}
+	if err := TeardownNamespace(context.Background(), fake, "work"); err != nil {
+		t.Fatalf("TeardownNamespace: %v", err)
+	}
+	want := [][]string{
+		{"ip", "netns", "list"},
+		{"ip", "netns", "add", "sw-vpn-gw-work"},
+		{"ip", "netns", "exec", "sw-vpn-gw-work", "ip", "link", "set", "lo", "up"},
+		{"ip", "netns", "delete", "sw-vpn-gw-work"},
+	}
+	if !reflect.DeepEqual(fake.calls, want) {
+		t.Fatalf("calls=%v, want %v", fake.calls, want)
 	}
 }

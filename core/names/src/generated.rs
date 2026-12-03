@@ -271,27 +271,27 @@ pub const READINESS_CHECK_MACHINE_V1: &str = "readiness.check.machine.v1";
 pub const READINESS_CHECK_VPN_V1: &str = "readiness.check.vpn.v1";
 /// Quarantine or unquarantine a release version in the updates View to block fleet convergence.
 pub const RELEASE_QUARANTINE_V1: &str = "release.quarantine.v1";
-/// Create or update a named secret binding pointing to an item in a configured secret provider (stores metadata only, never values).
+/// Create or update a named secret binding pointing to a password-manager item (metadata only).
 pub const SECRETS_BIND_V1: &str = "secrets.bind.v1";
 /// List configured named secret bindings (metadata only; never returns secret values).
 pub const SECRETS_BINDINGS_OBSERVE_V1: &str = "secrets.bindings.observe.v1";
 /// Check the shared secrets file permissions and exported variable names.
 pub const SECRETS_CHECK_V1: &str = "secrets.check.v1";
-/// Remove a configured secret provider from ~/.config/somewhere/secrets.toml (refuses if active bindings still reference it).
+/// Remove an unused secret provider from ~/.config/somewhere/secrets.toml.
 pub const SECRETS_PROVIDER_DELETE_V1: &str = "secrets.provider.delete.v1";
-/// List non-secret item metadata (titles, IDs, vault, and whether OTP is present) inside a configured secret provider; never returns values.
+/// List non-secret item titles, vaults, and OTP presence in a configured secret provider.
 pub const SECRETS_PROVIDER_ITEMS_V1: &str = "secrets.provider.items.v1";
-/// Configure or update a named password-manager / secret provider (persisted in ~/.config/somewhere/secrets.toml without modifying config.toml).
+/// Configure or update a named secret provider in ~/.config/somewhere/secrets.toml.
 pub const SECRETS_PROVIDER_UPSERT_V1: &str = "secrets.provider.upsert.v1";
-/// Inspect configured secret providers (1Password, Bitwarden, Keychain, Secret Service, env-file) and their live health.
+/// Inspect configured secret providers (1Password, Bitwarden, Keychain, Secret Service, env-file) and live health.
 pub const SECRETS_PROVIDERS_OBSERVE_V1: &str = "secrets.providers.observe.v1";
-/// Run a host command with named secret bindings injected as ephemeral environment variables, scrubbing resolved secret values from stdout and stderr.
+/// Run a host command with named secret bindings injected into env and scrubbed from output.
 pub const SECRETS_RUN_V1: &str = "secrets.run.v1";
 /// Extract exported secret assignments from zsh startup files into secrets.env (0600).
 pub const SECRETS_SYNC_V1: &str = "secrets.sync.v1";
 /// Verify that a named secret binding resolves inside swd without returning its value.
 pub const SECRETS_TEST_V1: &str = "secrets.test.v1";
-/// Remove a named secret binding from host configuration (never deletes items from the password manager).
+/// Remove a named secret binding from host configuration without modifying the password manager.
 pub const SECRETS_UNBIND_V1: &str = "secrets.unbind.v1";
 /// Run one package.json script in a machine's repository and bind the inputs it tested.
 pub const TEST_RUN_V1: &str = "test.run.v1";

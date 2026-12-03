@@ -96,6 +96,21 @@ func TestBridgeDialsThroughMultiVPNManagerAndBuildsWorkVPNConfig(t *testing.T) {
 	if err != nil || string(got) != "via-tsgateway-ok" || stub.dialed != "git.corp.example:443" {
 		t.Fatalf("got %q dialed=%q err=%v", string(got), stub.dialed, err)
 	}
+
+	st := bridge.Status()
+	if st.SyntheticPrefix != "198.19.0.0/16" || st.ActiveProfile != "corp" || len(st.SplitDNSDomains) != 2 {
+		t.Fatalf("unexpected bridge status: %+v", st)
+	}
+	p, err := ParsePlacement("local-macos")
+	if err != nil || p != PlacementLocalMacOS {
+		t.Fatalf("ParsePlacement(local-macos)=(%q, %v)", p, err)
+	}
+	if _, err := ParsePlacement("invalid-place"); err == nil {
+		t.Fatal("expected ParsePlacement error for invalid placement")
+	}
+	if got := LocalPlacementForOS(); got != PlacementLocalLinux && got != PlacementLocalMacOS && got != PlacementOff {
+		t.Fatalf("unexpected LocalPlacementForOS: %q", got)
+	}
 }
 
 func TestAuditSplitDNSDetectsStaleUnapprovedAndFullTunnelConflicts(t *testing.T) {

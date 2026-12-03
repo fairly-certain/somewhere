@@ -277,27 +277,27 @@ const (
 	ReadinessCheckVpnV1 = "readiness.check.vpn.v1"
 	// ReleaseQuarantineV1 is release.quarantine.v1: Quarantine or unquarantine a release version in the updates View to block fleet convergence.
 	ReleaseQuarantineV1 = "release.quarantine.v1"
-	// SecretsBindV1 is secrets.bind.v1: Create or update a named secret binding pointing to an item in a configured secret provider (stores metadata only, never values).
+	// SecretsBindV1 is secrets.bind.v1: Create or update a named secret binding pointing to a password-manager item (metadata only).
 	SecretsBindV1 = "secrets.bind.v1"
 	// SecretsBindingsObserveV1 is secrets.bindings.observe.v1: List configured named secret bindings (metadata only; never returns secret values).
 	SecretsBindingsObserveV1 = "secrets.bindings.observe.v1"
 	// SecretsCheckV1 is secrets.check.v1: Check the shared secrets file permissions and exported variable names.
 	SecretsCheckV1 = "secrets.check.v1"
-	// SecretsProviderDeleteV1 is secrets.provider.delete.v1: Remove a configured secret provider from ~/.config/somewhere/secrets.toml (refuses if active bindings still reference it).
+	// SecretsProviderDeleteV1 is secrets.provider.delete.v1: Remove an unused secret provider from ~/.config/somewhere/secrets.toml.
 	SecretsProviderDeleteV1 = "secrets.provider.delete.v1"
-	// SecretsProviderItemsV1 is secrets.provider.items.v1: List non-secret item metadata (titles, IDs, vault, and whether OTP is present) inside a configured secret provider; never returns values.
+	// SecretsProviderItemsV1 is secrets.provider.items.v1: List non-secret item titles, vaults, and OTP presence in a configured secret provider.
 	SecretsProviderItemsV1 = "secrets.provider.items.v1"
-	// SecretsProviderUpsertV1 is secrets.provider.upsert.v1: Configure or update a named password-manager / secret provider (persisted in ~/.config/somewhere/secrets.toml without modifying config.toml).
+	// SecretsProviderUpsertV1 is secrets.provider.upsert.v1: Configure or update a named secret provider in ~/.config/somewhere/secrets.toml.
 	SecretsProviderUpsertV1 = "secrets.provider.upsert.v1"
-	// SecretsProvidersObserveV1 is secrets.providers.observe.v1: Inspect configured secret providers (1Password, Bitwarden, Keychain, Secret Service, env-file) and their live health.
+	// SecretsProvidersObserveV1 is secrets.providers.observe.v1: Inspect configured secret providers (1Password, Bitwarden, Keychain, Secret Service, env-file) and live health.
 	SecretsProvidersObserveV1 = "secrets.providers.observe.v1"
-	// SecretsRunV1 is secrets.run.v1: Run a host command with named secret bindings injected as ephemeral environment variables, scrubbing resolved secret values from stdout and stderr.
+	// SecretsRunV1 is secrets.run.v1: Run a host command with named secret bindings injected into env and scrubbed from output.
 	SecretsRunV1 = "secrets.run.v1"
 	// SecretsSyncV1 is secrets.sync.v1: Extract exported secret assignments from zsh startup files into secrets.env (0600).
 	SecretsSyncV1 = "secrets.sync.v1"
 	// SecretsTestV1 is secrets.test.v1: Verify that a named secret binding resolves inside swd without returning its value.
 	SecretsTestV1 = "secrets.test.v1"
-	// SecretsUnbindV1 is secrets.unbind.v1: Remove a named secret binding from host configuration (never deletes items from the password manager).
+	// SecretsUnbindV1 is secrets.unbind.v1: Remove a named secret binding from host configuration without modifying the password manager.
 	SecretsUnbindV1 = "secrets.unbind.v1"
 	// TestRunV1 is test.run.v1: Run one package.json script in a machine's repository and bind the inputs it tested.
 	TestRunV1 = "test.run.v1"
