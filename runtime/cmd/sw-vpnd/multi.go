@@ -107,6 +107,7 @@ func runMulti(ctx context.Context, args []string) error {
 		return fmt.Errorf("invalid multi-vpn config %s: %w", *configPath, err)
 	}
 	mgr := multivpn.NewManager()
+	multivpn.SetBridgeDialer(netns.DialViaBridge)
 	defer func() { _ = mgr.Close() }()
 	for _, profile := range cfg.Profiles {
 		if err := mgr.Add(profile); err != nil {

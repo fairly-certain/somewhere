@@ -100,6 +100,7 @@ func NewBridge(manager *multivpn.Manager, opts Options) (*Bridge, error) {
 	if manager == nil {
 		return nil, errors.New("tsgateway: multivpn manager is required")
 	}
+	multivpn.SetBridgeDialer(netns.DialViaBridge)
 	if strings.TrimSpace(opts.Hostname) == "" {
 		opts.Hostname = "sw-vpn-gw"
 	}

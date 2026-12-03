@@ -17,11 +17,23 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
-	"github.com/fairly-certain/somewhere/runtime/internal/workvpn/netns"
 )
+
+var defaultBridgeDialer atomic.Pointer[BridgeDialFunc]
+
+// SetBridgeDialer registers the default cross-netns Unix bridge dialer used when
+// ProfileConfig.DialBridgeSocket is set without a per-profile DialBridge callback.
+func SetBridgeDialer(fn BridgeDialFunc) {
+	if fn == nil {
+		defaultBridgeDialer.Store(nil)
+		return
+	}
+	defaultBridgeDialer.Store(&fn)
+}
 
 type openvpnAuth struct {
 	Username   string `json:"username,omitempty"`
@@ -779,7 +791,16 @@ func (o *OpenVPNTunnel) DialContext(ctx context.Context, network, address string
 		return nil, fmt.Errorf("vpn %q is closed", o.profile.ID)
 	}
 	if bridgeSock != "" {
-		return netns.DialViaBridge(ctx, bridgeSock, network, address)
+		dialBridge := o.profile.DialBridge
+		if dialBridge == nil {
+			if ptr := defaultBridgeDialer.Load(); ptr != nil {
+				dialBridge = *ptr
+			}
+		}
+		if dialBridge == nil {
+			return nil, fmt.Errorf("vpn %q: dial_bridge_socket %q set without a registered bridge dialer", o.profile.ID, bridgeSock)
+		}
+		return dialBridge(ctx, bridgeSock, network, address)
 	}
 	if socksAddr != "" {
 		if network != "tcp" && network != "tcp4" && network != "tcp6" {

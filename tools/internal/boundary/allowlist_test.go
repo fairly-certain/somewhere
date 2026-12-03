@@ -82,10 +82,11 @@ var notDomains = map[string]string{
 // domainEdges are the imports between domain packages that existed when the check was
 // added. Each is a root package; none reaches another domain's internals.
 var domainEdges = map[string]string{
-	"internal/baserefresh -> internal/gateway": "existing",
-	"internal/baserefresh -> internal/build":   "reviewed 2026-11-09: refresh build lanes use the build package's memory slot arithmetic (base rethink step 2, option H)",
-	"internal/baserefresh -> pkg/updater":      "existing",
-	"internal/workvpn -> pkg/updater":          "reviewed 2026-11-27: gateway.upgrade.v1 verifies signed release manifests and appends rollback evidence via updater's canonical manifest/evidence helpers (Stage 6)",
+	"internal/baserefresh -> internal/gateway":        "existing",
+	"internal/baserefresh -> internal/build":          "reviewed 2026-11-09: refresh build lanes use the build package's memory slot arithmetic (base rethink step 2, option H)",
+	"internal/baserefresh -> pkg/updater":             "existing",
+	"internal/workvpn -> pkg/updater":                 "reviewed 2026-11-27: gateway.upgrade.v1 verifies signed release manifests and appends rollback evidence via updater's canonical manifest/evidence helpers (Stage 6)",
+	"internal/workvpn/tsgateway -> internal/multivpn": "reviewed 2026-12-03: workvpn/tsgateway bridges multivpn.Manager into the optional Tailscale Split-Tunnel Gateway",
 }
 
 // contractImporters are the packages other than the adapters that import the wire types
