@@ -115,9 +115,22 @@ impl Verb for BindSecret {
 
     fn describe() -> Described {
         Described::new(
-            "Create or update a named secret binding pointing to an item in a configured secret provider (stores metadata only, never values).",
-            "Bind a logical name such as `work-vpn-otp` or `staging-db` to a password-manager item so VPN, brokered access, and agents can reference it safely.",
+            "Create or update a named secret binding pointing to a password-manager item (metadata only).",
+            "Bind a logical name such as `work-vpn-otp` to a provider item so VPN and agents can reference it safely.",
         )
+        .prerequisite("the referenced secret provider exists in secrets_providers", None)
+        .arguments(&[
+            ("name", "Logical binding name (lowercase letters, digits, '-', '_', '.')."),
+            ("provider", "Configured secret provider ID."),
+            ("item", "Password-manager item title or ID."),
+            ("field", "Optional item field label."),
+            ("fields", "Optional logical-key to item-field map."),
+            ("vault", "Optional vault override."),
+            ("kind", "Binding kind: secret, otp, username_password, ssh_key, or cert_bundle."),
+            ("policy", "Approval policy: ask (default), allow, or deny."),
+            ("tags", "Optional non-secret tags."),
+            ("context", "Optional Context override."),
+        ])
         .example(json!({
             "name": "work-vpn-otp",
             "provider": "work-op",
@@ -249,9 +262,14 @@ impl Verb for UnbindSecret {
 
     fn describe() -> Described {
         Described::new(
-            "Remove a named secret binding from host configuration (never deletes items from the password manager).",
+            "Remove a named secret binding from host configuration without modifying the password manager.",
             "Remove an obsolete secret binding name from Somewhere.",
         )
+        .prerequisite("none; idempotent when the binding is already absent", None)
+        .arguments(&[
+            ("name", "Logical binding name to remove."),
+            ("context", "Optional Context override."),
+        ])
         .example(json!({ "name": "work-vpn-otp" }))
         .cli(CliHint {
             path: Some(vec!["secrets".into(), "unbind".into()]),
@@ -340,8 +358,13 @@ impl Verb for TestSecret {
     fn describe() -> Described {
         Described::new(
             "Verify that a named secret binding resolves inside swd without returning its value.",
-            "Confirm a password-manager binding (such as an OTP or API token) is unlocked and reachable without exposing secret bytes.",
+            "Confirm a binding (such as an OTP or token) is unlocked and reachable without exposing bytes.",
         )
+        .prerequisite("the binding exists in secrets_bindings and its provider is ready", None)
+        .arguments(&[
+            ("name", "Logical binding name to verify."),
+            ("context", "Optional Context override."),
+        ])
         .example(json!({ "name": "work-vpn-otp" }))
         .cli(CliHint {
             path: Some(vec!["secrets".into(), "test".into()]),
@@ -444,9 +467,17 @@ impl Verb for RunWithSecrets {
 
     fn describe() -> Described {
         Described::new(
-            "Run a host command with named secret bindings injected as ephemeral environment variables, scrubbing resolved secret values from stdout and stderr.",
-            "Execute a command that requires a secret or OTP without ever exposing the raw secret to the agent or shell history.",
+            "Run a host command with named secret bindings injected into env and scrubbed from output.",
+            "Execute a command needing a secret or OTP without exposing raw secret values to the agent.",
         )
+        .prerequisite("referenced bindings exist in secrets_bindings and their providers are ready", None)
+        .arguments(&[
+            ("argv", "Command and positional arguments (no shell interpolation)."),
+            ("secrets", "Map of environment variable name to secret binding name."),
+            ("cwd", "Optional working directory."),
+            ("timeout_seconds", "Optional command timeout in seconds (1–600)."),
+            ("context", "Optional Context override."),
+        ])
         .example(json!({
             "argv": ["psql", "-c", "select 1"],
             "secrets": { "PGPASSWORD": "staging-db" }

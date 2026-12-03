@@ -87,9 +87,20 @@ impl Verb for UpsertProvider {
 
     fn describe() -> Described {
         Described::new(
-            "Configure or update a named password-manager / secret provider (persisted in ~/.config/somewhere/secrets.toml without modifying config.toml).",
-            "Connect a password manager (1Password, Bitwarden, Keychain, Secret Service, or env-file) so bindings can reference it.",
+            "Configure or update a named secret provider in ~/.config/somewhere/secrets.toml.",
+            "Never directly: invoked by sw secrets providers add or Desktop Settings (person-configured password-manager setup).",
         )
+        .prerequisite("none", None)
+        .arguments(&[
+            ("id", "Provider ID (1–32 lowercase letters, digits, '-', '_')."),
+            ("kind", "Backend kind: 1password, bitwarden, keychain, secret-service, or env-file."),
+            ("vault", "Optional default vault or folder name."),
+            ("auth_mode", "Optional auth mode: desktop-biometric, service-account, or cli-session."),
+            ("account", "Optional provider account shorthand."),
+            ("path", "Env-file path when kind is env-file."),
+            ("service_prefix", "Optional service prefix for Keychain or Secret Service."),
+            ("context", "Optional Context override."),
+        ])
         .example(json!({
             "id": "work-op",
             "kind": "1password",
@@ -193,9 +204,14 @@ impl Verb for DeleteProvider {
 
     fn describe() -> Described {
         Described::new(
-            "Remove a configured secret provider from ~/.config/somewhere/secrets.toml (refuses if active bindings still reference it).",
-            "Disconnect an unused password-manager provider from Somewhere.",
+            "Remove an unused secret provider from ~/.config/somewhere/secrets.toml.",
+            "Never directly: invoked by sw secrets providers remove or Desktop Settings.",
         )
+        .prerequisite("no active secret binding references this provider", None)
+        .arguments(&[
+            ("id", "Configured secret provider ID to remove."),
+            ("context", "Optional Context override."),
+        ])
         .example(json!({ "id": "work-op" }))
         .cli(CliHint {
             path: Some(vec!["secrets".into(), "providers".into(), "remove".into()]),
@@ -283,9 +299,15 @@ impl Verb for ListProviderItems {
 
     fn describe() -> Described {
         Described::new(
-            "List non-secret item metadata (titles, IDs, vault, and whether OTP is present) inside a configured secret provider; never returns values.",
-            "Search available password-manager item titles when creating a new named secret binding.",
+            "List non-secret item titles, vaults, and OTP presence in a configured secret provider.",
+            "Never directly: invoked by sw secrets providers items or Desktop Settings item picker.",
         )
+        .prerequisite("the secret provider exists and supports metadata item listing", None)
+        .arguments(&[
+            ("provider", "Configured secret provider ID."),
+            ("query", "Optional case-insensitive title substring filter."),
+            ("context", "Optional Context override."),
+        ])
         .example(json!({ "provider": "work-op", "query": "vpn" }))
         .cli(CliHint {
             path: Some(vec!["secrets".into(), "providers".into(), "items".into()]),

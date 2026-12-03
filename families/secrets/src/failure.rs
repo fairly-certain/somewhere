@@ -13,7 +13,7 @@ pub mod reason {
             /// A configured secret provider CLI is missing, unreachable, or misconfigured.
             SW_SECRET_PROVIDER_UNAVAILABLE: transient => "Read the secrets_providers View (`sw secrets providers`) to inspect provider health and install or sign in to the configured password manager.",
             /// A configured secret provider is currently locked and needs biometric or master unlock.
-            SW_SECRET_PROVIDER_LOCKED: transient => "Unlock the password manager (for example 1Password desktop or `bw unlock`), then retry the same call.",
+            SW_SECRET_PROVIDER_LOCKED: transient => "Unlock the password manager (for example 1Password desktop or `bw unlock`), then retry the same call with the same key.",
             /// The named secret binding does not exist in the caller's Context.
             SW_SECRET_BINDING_NOT_FOUND: permanent => "Read the secrets_bindings View (`sw secrets bindings`) for available binding names, or create one with `secrets.bind.v1`.",
             /// A binding resolved to a different secret kind than the caller requested.
@@ -21,9 +21,9 @@ pub mod reason {
             /// The binding's policy is set to `deny`.
             SW_SECRET_DENIED: permanent => "The binding policy is `deny`; update its policy with `secrets.bind.v1` or in config.toml if access should be permitted.",
             /// Could not persist a secret binding change to host configuration.
-            SW_SECRET_CONFIG_FAILED: transient => "Check permissions on ~/.config/somewhere/config.toml, then retry the same call.",
+            SW_SECRET_CONFIG_FAILED: transient => "Check permissions on ~/.config/somewhere/secrets.toml, then retry the same call with the same key.",
             /// A command executed via `secrets.run.v1` failed to spawn or could not run.
-            SW_SECRET_RUN_FAILED: transient => "Check that the requested command exists on the host PATH and retry with the same key.",
+            SW_SECRET_RUN_FAILED: transient => "Check that the requested command exists on the host PATH, then retry the same call with the same key.",
         }
     }
 

@@ -59,9 +59,11 @@ impl Verb for ObserveProviders {
 
     fn describe() -> Described {
         Described::new(
-            "Inspect configured secret providers (1Password, Bitwarden, Keychain, Secret Service, env-file) and their live health.",
-            "Read which password managers are configured, unlocked, and capable of OTP or secret resolution before binding or testing secrets.",
+            "Inspect configured secret providers (1Password, Bitwarden, Keychain, Secret Service, env-file) and live health.",
+            "Check which password managers are configured, unlocked, and capable of OTP or secret resolution.",
         )
+        .prerequisite("none", None)
+        .arguments(&[("context", "Optional Context name filter.")])
         .example(json!({}))
         .cli(CliHint {
             path: Some(vec!["secrets".into(), "providers".into()]),
@@ -111,8 +113,10 @@ impl Verb for ObserveBindings {
     fn describe() -> Described {
         Described::new(
             "List configured named secret bindings (metadata only; never returns secret values).",
-            "Discover which named secret or OTP bindings exist in this Context before referencing them in VPN, brokered access, or workspace.run.v1.",
+            "Discover named secret or OTP bindings before referencing them in VPN, secrets.run.v1, or workspace.run.v1.",
         )
+        .prerequisite("none", None)
+        .arguments(&[("context", "Optional Context name filter.")])
         .example(json!({}))
         .cli(CliHint {
             path: Some(vec!["secrets".into(), "bindings".into()]),

@@ -56,9 +56,9 @@ pub mod reason {
         /// Tailscale Split DNS routes point to an offline, unknown, or non-active gateway IP.
         SW_VPN_SPLIT_DNS_STALE => "Run vpn.gateway.reconcile.v1 (or sw vpn gateway reconcile) to update or clear stale Tailscale Split DNS routes.",
         /// The gateway's synthetic subnet route is advertised but not approved in Tailscale.
-        SW_VPN_ROUTE_UNAPPROVED => "Approve the gateway's synthetic subnet route in Tailscale admin or ACL autoApprovers.",
+        SW_VPN_ROUTE_UNAPPROVED => "Approve the gateway synthetic subnet route in Tailscale admin or ACL autoApprovers, then re-audit with vpn.gateway.reconcile.v1.",
         /// A local full-tunnel VPN route is shadowing Tailscale while split-tunneling is enabled.
-        SW_VPN_FULL_TUNNEL_CONFLICT => "Switch the conflicting VPN profile to routing_mode=split_gateway or disconnect the full-tunnel interface.",
+        SW_VPN_FULL_TUNNEL_CONFLICT => "Switch the conflicting VPN profile via vpn.profile.upsert.v1 (routing_mode=split_gateway) or disconnect it via vpn.profile.disconnect.v1.",
     }
 }
 

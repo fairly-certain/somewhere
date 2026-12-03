@@ -13,7 +13,7 @@
   },
   "SW_VPN_FULL_TUNNEL_CONFLICT": {
     "class": "unregistered",
-    "hint": "Switch the conflicting VPN profile to routing_mode=split_gateway or disconnect the full-tunnel interface."
+    "hint": "Switch the conflicting VPN profile via vpn.profile.upsert.v1 (routing_mode=split_gateway) or disconnect it via vpn.profile.disconnect.v1."
   },
   "SW_VPN_GATEWAY_INCOMPATIBLE": {
     "class": "unregistered",
@@ -37,7 +37,7 @@
   },
   "SW_VPN_ROUTE_UNAPPROVED": {
     "class": "unregistered",
-    "hint": "Approve the gateway's synthetic subnet route in Tailscale admin or ACL autoApprovers."
+    "hint": "Approve the gateway synthetic subnet route in Tailscale admin or ACL autoApprovers, then re-audit with vpn.gateway.reconcile.v1."
   },
   "SW_VPN_RULES_UNREACHABLE": {
     "class": "unregistered",

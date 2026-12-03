@@ -1231,6 +1231,7 @@ mod next_actions {
         "ownership",
         "provider",
         "readiness",
+        "secrets",
         "vpn",
     ];
 

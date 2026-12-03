@@ -208,7 +208,8 @@ func optimisedBinaryReportsItsBuildAndRegistry(t *testing.T, forged, profile str
 	// The work VPN family on its adapter, for the placement a home without vpn.placement
 	// has: the cloud gateway, with its setup steps, and the resolver guards on a Mac.
 	vpn := []string{
-		"gateway.upgrade.v1", "readiness.check.vpn.v1", "vpn.connect.v1", "vpn.gateway.upgrade.v1", "vpn.observe.v1", "vpn.off.v1", "vpn.on.v1",
+		"gateway.upgrade.v1", "readiness.check.vpn.v1", "vpn.connect.v1", "vpn.gateway.reconcile.v1", "vpn.gateway.upgrade.v1", "vpn.observe.v1", "vpn.off.v1", "vpn.on.v1",
+		"vpn.packs.observe.v1",
 		"vpn.profile.connect.v1", "vpn.profile.delete.v1", "vpn.profile.disconnect.v1", "vpn.profile.switch-default.v1", "vpn.profile.upsert.v1",
 		"vpn.profiles.discover.v1", "vpn.profiles.observe.v1",
 		"vpn.rule.change.v1", "vpn.rules.observe.v1", "vpn.setup.cloud-machine.v1", "vpn.setup.gateway.v1",
@@ -239,6 +240,7 @@ func optimisedBinaryReportsItsBuildAndRegistry(t *testing.T, forged, profile str
 		"network":        {"network.verify.v1"},
 		"pipelines":      {"pipelines.observe.v1"},
 		"pools":          {"pool.borrow.v1", "pool.fill.read.v1", "pool.fill.v1", "pool.grants.read.v1", "pool.observe.v1", "pool.reset.v1", "pool.return.v1"},
+		"secrets":        {"secrets.bind.v1", "secrets.bindings.observe.v1", "secrets.provider.delete.v1", "secrets.provider.items.v1", "secrets.provider.upsert.v1", "secrets.providers.observe.v1", "secrets.run.v1", "secrets.test.v1", "secrets.unbind.v1"},
 		"tickets":        {"tickets.resolve.v1", "tickets.snapshots.observe.v1"},
 		"vpn":            vpn,
 		"vpn-boat":       {"vpn.boat.enrol.v1", "vpn.boat.key.v1", "vpn.boat.oauth.v1", "vpn.boat.prune.v1", "vpn.boat.remove.v1", "vpn.boat.status.v1"},
