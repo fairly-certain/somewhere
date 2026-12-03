@@ -253,7 +253,12 @@ fn resolve_economics(
             freshness.record_economics(id, econ.clone());
             (Some(econ), None, None, false)
         }
-        EconOutcome::AuthError(msg) => (None, Some(msg), None, false),
+        EconOutcome::AuthError(msg) => (
+            None,
+            Some(msg.clone()),
+            Some(format!("economics degraded (credentials error): {msg}")),
+            false,
+        ),
         EconOutcome::TransientError(msg) => match freshness.cached_economics(id) {
             Some(cached) => (
                 Some(cached),
@@ -366,7 +371,7 @@ impl Observe {
                 let freshness = &self.family.freshness;
                 Box::pin(async move {
                     let id = instance.id.to_string();
-                    let (health, mut detail, machines_checked, resources, observed_running) =
+                    let (mut health, mut detail, machines_checked, resources, observed_running) =
                         resolve_machines(freshness, &id, machines_ref);
                     let ledger = ledgers_ref
                         .get(&id)
@@ -378,6 +383,9 @@ impl Observe {
                         resolve_economics(freshness, &id, econ_outcome);
                     if let Some(note) = econ_note {
                         detail = append_detail(detail, note);
+                    }
+                    if auth_error.is_some() && health == Health::Ok {
+                        health = Health::Partial;
                     }
                     let cost = instance.placement.cost.clone().or_else(|| {
                         economics
@@ -667,7 +675,7 @@ mod tests {
             out.quota_mismatches
         );
 
-        // 4. Auth error clears economics and surfaces auth_error instead of serving stale cache.
+        // 4. Auth error clears economics and surfaces both auth_error and degraded diagnostic note.
         let (econ, auth, note, stale) = resolve_economics(
             &tracker,
             "cloud",
@@ -675,8 +683,54 @@ mod tests {
         );
         assert_eq!(econ, None);
         assert_eq!(auth.as_deref(), Some("401 unauthorized"));
-        assert_eq!(note, None);
+        assert!(
+            note.as_deref()
+                .is_some_and(|s| s.contains("degraded") && s.contains("401 unauthorized")),
+            "expected degraded credentials note on auth error, got {note:?}"
+        );
         assert!(!stale);
+    }
+
+    #[test]
+    fn is_auth_error_distinguishes_http_auth_statuses_from_incidental_numbers() {
+        use sw_compute::ProviderError;
+        use sw_kernel_types::Reason;
+
+        let transient = |msg: &str| ProviderError::Failed {
+            reason: Reason::new("SW_PROVIDER_TRANSIENT"),
+            message: msg.into(),
+        };
+
+        for msg in [
+            "HTTP 401 Unauthorized: token expired",
+            "HTTP/1.1 403",
+            "upstream returned 403",
+            "status=401",
+            "status: 403",
+            "401 expired",
+            "403: access denied",
+            "invalid api key",
+            "credentials expired",
+        ] {
+            assert!(
+                is_auth_error(&transient(msg)),
+                "expected auth error for {msg:?}"
+            );
+        }
+
+        for msg in [
+            "request timed out after 403ms",
+            "connection to sandbox-403 reset by peer",
+            "dial tcp 10.0.0.1:8403: connection refused",
+            "request id 140199 timed out",
+            "read truncated after 403 bytes",
+            "http 4030 gateway error",
+        ] {
+            assert!(
+                !is_auth_error(&transient(msg)),
+                "transient message casually containing digits must not be classified as auth error: {msg:?}"
+            );
+        }
     }
 
     #[test]

@@ -42,6 +42,60 @@ pub struct ProviderAlert {
     pub message: String,
 }
 
+/// Whether `lower` mentions HTTP status 401 or 403 in an HTTP/status context rather than an
+/// incidental number such as `"403ms"`, `"port 8403"`, `"sandbox-403"`, or `"403 bytes"`.
+fn has_http_auth_status(lower: &str) -> bool {
+    const CODES: [&str; 2] = ["401", "403"];
+    const CUES: [&str; 24] = [
+        "http ",
+        "http/1.0 ",
+        "http/1.1 ",
+        "http/2 ",
+        "http/2.0 ",
+        "http/3 ",
+        "status ",
+        "status: ",
+        "status:",
+        "status=",
+        "status code ",
+        "status_code ",
+        "status_code: ",
+        "status_code:",
+        "status_code=",
+        "code ",
+        "code: ",
+        "code:",
+        "code=",
+        "returned ",
+        "responded ",
+        "responded with ",
+        "error ",
+        "error: ",
+    ];
+
+    let bytes = lower.as_bytes();
+    let ends_at_boundary = |end: usize| bytes.get(end).is_none_or(|b| !b.is_ascii_alphanumeric());
+
+    for code in CODES {
+        if let Some(rest) = lower.strip_prefix(code)
+            && (rest.is_empty() || rest.starts_with(' ') || rest.starts_with(':'))
+        {
+            return true;
+        }
+        for cue in CUES {
+            let mut offset = 0;
+            while let Some(pos) = lower[offset..].find(cue) {
+                let start = offset + pos + cue.len();
+                if lower[start..].starts_with(code) && ends_at_boundary(start + code.len()) {
+                    return true;
+                }
+                offset = offset + pos + 1;
+            }
+        }
+    }
+    false
+}
+
 /// Whether `err` represents an auth/credential error (`401`/`403`/expired credentials).
 pub fn is_auth_error(err: &ProviderError) -> bool {
     if err.reason() == provider_reason::SW_PROVIDER_CREDENTIALS_EXPIRED
@@ -49,10 +103,13 @@ pub fn is_auth_error(err: &ProviderError) -> bool {
     {
         return true;
     }
-    let lower = err.to_string().to_ascii_lowercase();
-    [
-        "401",
-        "403",
+    let message = match err {
+        ProviderError::Refused(r) => r.message.as_str(),
+        ProviderError::OutcomeUnknown { cause, .. } => cause.as_str(),
+        ProviderError::Failed { message, .. } => message.as_str(),
+    };
+    let lower = message.trim().to_ascii_lowercase();
+    if [
         "unauthorized",
         "forbidden",
         "credentials expired",
@@ -62,6 +119,10 @@ pub fn is_auth_error(err: &ProviderError) -> bool {
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+    {
+        return true;
+    }
+    has_http_auth_status(&lower)
 }
 
 /// Deterministic canonical digest of `rows`, sorted by instance and excluding

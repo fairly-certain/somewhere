@@ -638,6 +638,29 @@ async fn auth_error_with_running_sandboxes_alerts_billing_unmanageable_and_prese
     assert_eq!(row["current"]["reason"], SW_BILLING_UNMANAGEABLE.as_str());
     assert_eq!(row["current"]["known_running"], 2);
 
+    // P0-8: The providers View itself must surface degraded health ("partial") and diagnostic
+    // detail alongside the SW_BILLING_UNMANAGEABLE notification, never `health: "ok", detail: null`.
+    let providers = view_page(&rig.daemon, sw_family_compute::PROVIDERS_VIEW).await;
+    let prow = providers
+        .rows
+        .iter()
+        .find(|r| r["current"]["instance"] == "cloud")
+        .unwrap_or_else(|| panic!("missing cloud provider row: {:?}", providers.rows));
+    assert_eq!(
+        prow["current"]["health"], "partial",
+        "expired economics credentials must degrade provider health from ok to partial: {prow}"
+    );
+    assert!(
+        prow["current"]["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("economics degraded") && d.contains("401")),
+        "expected degraded economics diagnostic in provider detail: {prow}"
+    );
+    assert!(
+        prow["current"].get("economics").is_none(),
+        "stale economics must be cleared on auth error: {prow}"
+    );
+
     rig.daemon.stop();
 }
 
