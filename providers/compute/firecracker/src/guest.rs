@@ -6,7 +6,7 @@
 //! The request's standard input bytes reach the command's. The guest's `~/.local/bin`, where
 //! its Forge companion lives, leads the `PATH`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -17,19 +17,17 @@ use std::time::Duration;
 
 use serde_json::json;
 use sw_compute::{
-    ExecChunk, ExecControl, ExecIo, ExecSession, ExecStream, Executor, LookupContext, MachineState,
-    OperationContext, ProviderError, ProviderRefusal, RunOutput, RunReply, RunRequest,
-    TerminalSize, reason,
+    ExecControl, ExecIo, ExecSession, Executor, LookupContext, MachineState, OperationContext,
+    ProviderError, ProviderRefusal, RunOutput, RunReply, RunRequest, TerminalSize, reason,
 };
 use sw_guest_protocol::PROTOCOL_VERSION;
 use sw_guest_protocol::client::{ClientError, execute_via_runtime};
-use sw_guest_protocol::interactive::{
-    Event, InteractiveReader, InteractiveWriter, open_via_runtime,
-};
+use sw_guest_protocol::interactive::{InteractiveWriter, open_via_runtime};
 use sw_guest_protocol::request::{Request, Window};
 use sw_kernel_types::{Disposition, EffectFuture, Observation as KernelObservation};
 
 use crate::client::RuntimeError;
+use crate::guest_stream::InteractiveGuestStream;
 use crate::instance::{Firecracker, state};
 use crate::wire::Observation;
 
@@ -220,173 +218,6 @@ fn blocking_with<T: Send + 'static>(
     Blocking(state)
 }
 
-#[derive(Debug)]
-struct StreamQueue {
-    items: VecDeque<Result<ExecChunk, ProviderError>>,
-    closed: bool,
-    waker: Option<Waker>,
-}
-
-struct StreamCloseGuard {
-    name: String,
-    queue: Arc<Mutex<StreamQueue>>,
-    finished: bool,
-}
-
-impl Drop for StreamCloseGuard {
-    fn drop(&mut self) {
-        if self.finished {
-            return;
-        }
-        let waker = {
-            let mut guard = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            if !guard.closed {
-                guard.items.push_back(Err(ProviderError::Failed {
-                    reason: reason::SW_PROVIDER_FAILED,
-                    message: format!(
-                        "guest stream reader for {} terminated unexpectedly",
-                        self.name
-                    ),
-                }));
-                guard.closed = true;
-            }
-            guard.waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-}
-
-fn spawn_stream_pump_with(
-    name: String,
-    mut next_item: impl FnMut() -> Option<Result<ExecChunk, ProviderError>> + Send + 'static,
-    spawn: impl FnOnce(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>,
-) -> Result<Arc<Mutex<StreamQueue>>, ProviderError> {
-    let queue = Arc::new(Mutex::new(StreamQueue {
-        items: VecDeque::new(),
-        closed: false,
-        waker: None,
-    }));
-    let shared = Arc::clone(&queue);
-    let err_name = name.clone();
-    spawn(Box::new(move || {
-        let mut close_guard = StreamCloseGuard {
-            name,
-            queue: Arc::clone(&shared),
-            finished: false,
-        };
-        loop {
-            let next = next_item();
-            let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
-            let waker = guard.waker.take();
-            match next {
-                Some(item) => {
-                    let done = matches!(item, Ok(ExecChunk::Exit(_)) | Err(_));
-                    guard.items.push_back(item);
-                    if done {
-                        guard.closed = true;
-                        close_guard.finished = true;
-                    }
-                    drop(guard);
-                    if let Some(waker) = waker {
-                        waker.wake();
-                    }
-                    if done {
-                        break;
-                    }
-                }
-                None => {
-                    guard.closed = true;
-                    close_guard.finished = true;
-                    drop(guard);
-                    if let Some(waker) = waker {
-                        waker.wake();
-                    }
-                    break;
-                }
-            }
-        }
-    }))
-    .map_err(|err| ProviderError::Failed {
-        reason: reason::SW_PROVIDER_FAILED,
-        message: format!("could not spawn guest stream reader for {err_name}: {err}"),
-    })?;
-    Ok(queue)
-}
-
-struct InteractiveGuestStream {
-    queue: Arc<Mutex<StreamQueue>>,
-    abort: InteractiveWriter,
-}
-
-impl InteractiveGuestStream {
-    fn spawn(
-        name: String,
-        timeout: jiff::SignedDuration,
-        mut reader: InteractiveReader,
-        abort: InteractiveWriter,
-    ) -> Result<Self, ProviderError> {
-        let err_name = name.clone();
-        let queue = spawn_stream_pump_with(
-            name,
-            move || match reader.next_event() {
-                Ok(Some(Event::Stdout(bytes))) => Some(Ok(ExecChunk::Stdout(bytes))),
-                Ok(Some(Event::Stderr(bytes))) => Some(Ok(ExecChunk::Stderr(bytes))),
-                Ok(Some(Event::Exit(code))) => Some(Ok(ExecChunk::Exit(code))),
-                Ok(None) => None,
-                Err(err) => Some(Err(map_client_error(&err_name, timeout, err))),
-            },
-            |body| {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "owned by InteractiveGuestStream; Drop calls InteractiveWriter::abort to shut down the socket and exit the reader thread"
-                )]
-                std::thread::Builder::new()
-                    .name("fc-guest-read".to_owned())
-                    .spawn(body)
-                    .map(|_| ())
-            },
-        );
-        match queue {
-            Ok(queue) => Ok(Self { queue, abort }),
-            Err(err) => {
-                abort.abort();
-                Err(err)
-            }
-        }
-    }
-}
-
-impl Drop for InteractiveGuestStream {
-    fn drop(&mut self) {
-        self.abort.abort();
-    }
-}
-
-struct NextChunk(Arc<Mutex<StreamQueue>>);
-
-impl Future for NextChunk {
-    type Output = Option<Result<ExecChunk, ProviderError>>;
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(item) = guard.items.pop_front() {
-            Poll::Ready(Some(item))
-        } else if guard.closed {
-            Poll::Ready(None)
-        } else {
-            guard.waker = Some(cx.waker().clone());
-            Poll::Pending
-        }
-    }
-}
-
-impl ExecStream for InteractiveGuestStream {
-    fn next(&mut self) -> EffectFuture<'_, Option<Result<ExecChunk, ProviderError>>> {
-        Box::pin(NextChunk(Arc::clone(&self.queue)))
-    }
-}
-
 struct InteractiveGuestControl {
     name: String,
     timeout: jiff::SignedDuration,
@@ -443,7 +274,11 @@ impl ExecControl for InteractiveGuestControl {
     }
 }
 
-fn map_client_error(name: &str, timeout: jiff::SignedDuration, err: ClientError) -> ProviderError {
+pub(crate) fn map_client_error(
+    name: &str,
+    timeout: jiff::SignedDuration,
+    err: ClientError,
+) -> ProviderError {
     match err {
         ClientError::Timeout => ProviderError::Failed {
             reason: reason::SW_PROVIDER_TIMEOUT,
@@ -896,48 +731,5 @@ mod tests {
             ),
             "{spawn_err:?}"
         );
-    }
-
-    #[test]
-    fn interactive_stream_pump_terminates_on_reader_panic_and_spawn_failure() {
-        // 1. Spawn failure returns a ProviderError immediately.
-        let spawn_err = spawn_stream_pump_with(
-            "vm-1".into(),
-            || None,
-            |_body| Err(std::io::Error::other("EAGAIN")),
-        )
-        .expect_err("spawn failure must surface error");
-        assert_eq!(spawn_err.reason(), reason::SW_PROVIDER_FAILED);
-        assert!(spawn_err.to_string().contains("EAGAIN"), "{spawn_err}");
-
-        // 2. A panic inside the reader thread pushes an error chunk, closes the queue, and wakes
-        //    NextChunk instead of hanging forever.
-        let mut emitted = false;
-        let queue = spawn_stream_pump_with(
-            "vm-panic".into(),
-            move || {
-                if !emitted {
-                    emitted = true;
-                    Some(Ok(ExecChunk::Stdout(b"partial".to_vec())))
-                } else {
-                    panic!("simulated reader panic");
-                }
-            },
-            |body| std::thread::Builder::new().spawn(body).map(|_| ()),
-        )
-        .expect("reader thread spawns");
-
-        let first = block_on(NextChunk(Arc::clone(&queue)));
-        assert!(matches!(first, Some(Ok(ExecChunk::Stdout(ref b))) if b == b"partial"));
-        let second = block_on(NextChunk(Arc::clone(&queue)));
-        match second {
-            Some(Err(err)) => {
-                assert_eq!(err.reason(), reason::SW_PROVIDER_FAILED);
-                assert!(err.to_string().contains("vm-panic"), "{err}");
-            }
-            other => panic!("expected ProviderError after reader panic, got {other:?}"),
-        }
-        let third = block_on(NextChunk(queue));
-        assert!(third.is_none(), "queue must close after reader panic");
     }
 }

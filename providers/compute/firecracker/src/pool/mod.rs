@@ -15,10 +15,11 @@
 //! Every method blocks; callers run them off async workers.
 
 pub(crate) mod dial;
+mod reaper;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -27,6 +28,7 @@ use sw_compute::Clock;
 use sw_guest_protocol::mux::MuxClient;
 
 pub(crate) use dial::{Dial, DialError, RuntimeDial};
+use reaper::ReaperHandle;
 
 /// How long dialling and the session handshake may take.
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -80,6 +82,7 @@ pub(crate) struct SessionLease {
     slot: Arc<MachineSlot>,
     client: Arc<MuxClient>,
     clock: Arc<dyn Clock>,
+    pool: Weak<MuxPool>,
 }
 
 impl fmt::Debug for SessionLease {
@@ -98,14 +101,25 @@ impl SessionLease {
 
 impl Drop for SessionLease {
     fn drop(&mut self) {
-        let mut state = locked(&self.slot.state);
-        state.in_use = state.in_use.saturating_sub(1);
-        if let SlotKind::Live {
-            client, idle_since, ..
-        } = &mut state.kind
-            && Arc::ptr_eq(client, &self.client)
+        let became_idle = {
+            let mut state = locked(&self.slot.state);
+            state.in_use = state.in_use.saturating_sub(1);
+            if let SlotKind::Live {
+                client, idle_since, ..
+            } = &mut state.kind
+                && Arc::ptr_eq(client, &self.client)
+            {
+                *idle_since = self.clock.now();
+                state.in_use == 0
+            } else {
+                false
+            }
+        };
+        if became_idle
+            && let Some(pool) = self.pool.upgrade()
+            && !pool.reaper_running.load(Ordering::Acquire)
         {
-            *idle_since = self.clock.now();
+            pool.ensure_reaper();
         }
     }
 }
@@ -236,13 +250,27 @@ pub(crate) struct MuxPool {
     idle: SignedDuration,
     slots: Mutex<HashMap<String, Arc<MachineSlot>>>,
     /// Ends the reaper when dropped; none while no reaper runs.
-    reaper: Mutex<Option<mpsc::Sender<()>>>,
+    reaper: Mutex<Option<ReaperHandle>>,
+    /// Lock-free hint mirroring `reaper.is_some()` so warm leases and releases self-heal if a
+    /// previous reaper exited or failed to spawn.
+    reaper_running: AtomicBool,
+    next_reaper_id: AtomicU64,
+    /// Number of times spawning the idle reaper thread failed.
+    reaper_spawn_failures: AtomicU64,
 }
 
 impl fmt::Debug for MuxPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MuxPool")
             .field("machines", &self.slots().len())
+            .field(
+                "reaper_running",
+                &self.reaper_running.load(Ordering::Relaxed),
+            )
+            .field(
+                "reaper_spawn_failures",
+                &self.reaper_spawn_failures.load(Ordering::Relaxed),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -259,6 +287,9 @@ impl MuxPool {
             idle: IDLE,
             slots: Mutex::new(HashMap::new()),
             reaper: Mutex::new(None),
+            reaper_running: AtomicBool::new(false),
+            next_reaper_id: AtomicU64::new(0),
+            reaper_spawn_failures: AtomicU64::new(0),
         }
     }
 
@@ -302,40 +333,47 @@ impl MuxPool {
     /// without dialling or re-observing the runtime. Refuses with [`PoolError::Stopping`] while
     /// a stop or delete teardown barrier is active.
     pub(crate) fn try_lease_warm_for(
-        &self,
+        self: &Arc<Self>,
         key: &BootKey,
     ) -> Result<Option<SessionLease>, PoolError> {
         self.try_lease_warm_matching(&key.machine_id, Some(&key.boot))
     }
 
     pub(super) fn try_lease_warm_matching(
-        &self,
+        self: &Arc<Self>,
         machine_id: &str,
         expected_boot: Option<&str>,
     ) -> Result<Option<SessionLease>, PoolError> {
         let Some(slot) = self.slots().get(machine_id).cloned() else {
             return Ok(None);
         };
-        let mut state = locked(&slot.state);
-        if state.barriers > 0 {
-            return Err(PoolError::Stopping(format!(
-                "machine {machine_id} is stopping or being deleted"
-            )));
-        }
-        match &state.kind {
-            SlotKind::Live { boot, client, .. }
-                if expected_boot.is_none_or(|want| boot == want) && !client.is_closed() =>
-            {
-                let client = Arc::clone(client);
-                state.in_use += 1;
-                Ok(Some(SessionLease {
-                    slot: Arc::clone(&slot),
-                    client,
-                    clock: Arc::clone(&self.clock),
-                }))
+        let lease = {
+            let mut state = locked(&slot.state);
+            if state.barriers > 0 {
+                return Err(PoolError::Stopping(format!(
+                    "machine {machine_id} is stopping or being deleted"
+                )));
             }
-            _ => Ok(None),
+            match &state.kind {
+                SlotKind::Live { boot, client, .. }
+                    if expected_boot.is_none_or(|want| boot == want) && !client.is_closed() =>
+                {
+                    let client = Arc::clone(client);
+                    state.in_use += 1;
+                    Some(SessionLease {
+                        slot: Arc::clone(&slot),
+                        client,
+                        clock: Arc::clone(&self.clock),
+                        pool: Arc::downgrade(self),
+                    })
+                }
+                _ => None,
+            }
+        };
+        if lease.is_some() && !self.reaper_running.load(Ordering::Acquire) {
+            self.ensure_reaper();
         }
+        Ok(lease)
     }
 
     /// Whether `key` currently holds an open [`SlotKind::Live`] session with no active teardown
@@ -379,10 +417,15 @@ impl MuxPool {
                 SlotKind::Live { boot, client, .. } if *boot == key.boot && !client.is_closed() => {
                     let client = Arc::clone(client);
                     state.in_use += 1;
+                    drop(state);
+                    if !self.reaper_running.load(Ordering::Acquire) {
+                        self.ensure_reaper();
+                    }
                     return Ok(Lease::V2(SessionLease {
                         slot: Arc::clone(&slot),
                         client,
                         clock: Arc::clone(&self.clock),
+                        pool: Arc::downgrade(self),
                     }));
                 }
                 SlotKind::V1Only { boot } if *boot == key.boot => return Ok(Lease::V1Only),
@@ -412,7 +455,7 @@ impl MuxPool {
     }
 
     fn wait_for_dial(
-        &self,
+        self: &Arc<Self>,
         slot: &Arc<MachineSlot>,
         attempt: &Arc<InFlightDial>,
         key: &BootKey,
@@ -438,10 +481,15 @@ impl MuxPool {
                     && !client.is_closed()
                 {
                     state.in_use += 1;
+                    drop(state);
+                    if !self.reaper_running.load(Ordering::Acquire) {
+                        self.ensure_reaper();
+                    }
                     Ok(Lease::V2(SessionLease {
                         slot: Arc::clone(slot),
                         client,
                         clock: Arc::clone(&self.clock),
+                        pool: Arc::downgrade(self),
                     }))
                 } else {
                     Err(PoolError::Transport(
@@ -515,6 +563,7 @@ impl MuxPool {
                             slot: Arc::clone(slot),
                             client,
                             clock: Arc::clone(&self.clock),
+                            pool: Arc::downgrade(self),
                         }))
                     }
                     Err(err) => {
@@ -603,82 +652,16 @@ impl MuxPool {
         let old = {
             let mut state = locked(&slot.state);
             let old = std::mem::take(&mut state.kind);
-            if state.barriers == 0 {
+            // Keep the slot in the map if another caller already cloned its Arc (strong_count > 2:
+            // one in `slots` plus our local clone) so a concurrent dial cannot install into a
+            // detached slot invisible to the reaper.
+            if state.barriers == 0 && Arc::strong_count(&slot) <= 2 {
                 slots.remove(machine_id);
             }
             old
         };
         drop(slots);
         drop(old);
-    }
-
-    /// Closes each session idle for [`IDLE`] since its last call released it. Answers how many
-    /// sessions (or in-flight dials) remain active.
-    pub(crate) fn reap(&self) -> usize {
-        let now = self.clock.now();
-        let slots: Vec<_> = self.slots().values().cloned().collect();
-        let mut live = 0;
-        for slot in slots {
-            let Ok(mut state) = slot.state.try_lock() else {
-                live += 1;
-                continue;
-            };
-            let drop_kind = match &state.kind {
-                SlotKind::Live {
-                    client, idle_since, ..
-                } => {
-                    if state.in_use == 0
-                        && Arc::strong_count(client) == 1
-                        && now.duration_since(*idle_since) >= self.idle
-                    {
-                        std::mem::take(&mut state.kind)
-                    } else {
-                        live += 1;
-                        SlotKind::Empty
-                    }
-                }
-                SlotKind::Dialing { .. } => {
-                    live += 1;
-                    SlotKind::Empty
-                }
-                SlotKind::Empty | SlotKind::V1Only { .. } => SlotKind::Empty,
-            };
-            drop(state);
-            drop(drop_kind);
-        }
-        live
-    }
-
-    /// Starts the reaper unless one runs. It ends when the pool is dropped or no session is
-    /// left; the next session starts another.
-    fn ensure_reaper(self: &Arc<Self>) {
-        let mut reaper = locked(&self.reaper);
-        if reaper.is_some() {
-            return;
-        }
-        let (stop, wait) = mpsc::channel::<()>();
-        let pool: Weak<Self> = Arc::downgrade(self);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "debt(spawn): the pool's idle reaper; it ends within one tick of the pool's drop (its stop channel disconnects) or when no session is left, and holds the pool only weakly"
-        )]
-        let spawned = std::thread::Builder::new()
-            .name("fc-pool-reaper".into())
-            .spawn(move || {
-                while let Err(RecvTimeoutError::Timeout) = wait.recv_timeout(REAP_EVERY) {
-                    let Some(pool) = pool.upgrade() else { break };
-                    if pool.reap() == 0 {
-                        let mut reaper = locked(&pool.reaper);
-                        if pool.reap() == 0 {
-                            *reaper = None;
-                            break;
-                        }
-                    }
-                }
-            });
-        if spawned.is_ok() {
-            *reaper = Some(stop);
-        }
     }
 
     #[cfg(test)]
@@ -690,5 +673,7 @@ impl MuxPool {
     }
 }
 
+#[cfg(test)]
+mod reaper_tests;
 #[cfg(test)]
 mod tests;

@@ -31,7 +31,7 @@ impl MuxPool {
     }
 
     pub(crate) fn try_lease_warm(
-        &self,
+        self: &Arc<Self>,
         machine_id: &str,
     ) -> Result<Option<SessionLease>, PoolError> {
         self.try_lease_warm_matching(machine_id, None)
@@ -40,10 +40,10 @@ impl MuxPool {
 
 /// How one guest connection behaves.
 #[derive(Clone, Copy)]
-struct Behaviour {
-    v1: bool,
+pub(super) struct Behaviour {
+    pub(super) v1: bool,
     /// Hang up, without a reply, on a call to this method on the first connection.
-    hang_up_on: Option<&'static str>,
+    pub(super) hang_up_on: Option<&'static str>,
 }
 
 /// Serves one session: answers `fs.read` with the connection's index as `total_bytes` and
@@ -101,15 +101,15 @@ fn serve(
 }
 
 /// Dials in-process guests over socket pairs.
-struct FakeDial {
+pub(super) struct FakeDial {
     behaviour: Behaviour,
-    dials: AtomicUsize,
+    pub(super) dials: AtomicUsize,
     calls: Arc<Mutex<Vec<String>>>,
     guests: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl FakeDial {
-    fn new(behaviour: Behaviour) -> Arc<Self> {
+    pub(super) fn new(behaviour: Behaviour) -> Arc<Self> {
         Arc::new(Self {
             behaviour,
             dials: AtomicUsize::new(0),
@@ -119,7 +119,7 @@ impl FakeDial {
     }
 
     /// Waits for every guest connection to end: each one the pool dropped has closed.
-    fn join_guests(&self) {
+    pub(super) fn join_guests(&self) {
         for guest in std::mem::take(&mut *locked(&self.guests)) {
             guest.join().unwrap();
         }
@@ -166,14 +166,14 @@ impl Dial for Arc<FakeDial> {
     }
 }
 
-fn pool_of(dial: Box<dyn Dial>) -> (Arc<MuxPool>, Arc<sw_compute::ManualClock>) {
+pub(super) fn pool_of(dial: Box<dyn Dial>) -> (Arc<MuxPool>, Arc<sw_compute::ManualClock>) {
     let clock = Arc::new(sw_compute::ManualClock::new(
         "2026-11-26T09:00:00Z".parse().unwrap(),
     ));
     (Arc::new(MuxPool::new(dial, clock.clone())), clock)
 }
 
-fn key(boot: &str) -> BootKey {
+pub(super) fn key(boot: &str) -> BootKey {
     BootKey {
         machine_id: "face0000000000000000000000000078".into(),
         boot: boot.into(),
@@ -188,7 +188,7 @@ fn target(boot: &str) -> Target {
     }
 }
 
-fn read_call(
+pub(super) fn read_call(
     pool: &Arc<MuxPool>,
     boot: &str,
 ) -> Result<Outcome<ReadResponse>, sw_compute::ProviderError> {
@@ -201,14 +201,14 @@ fn read_call(
     )
 }
 
-fn total(outcome: Outcome<ReadResponse>) -> u64 {
+pub(super) fn total(outcome: Outcome<ReadResponse>) -> u64 {
     match outcome {
         Outcome::Reply(reply) => reply.total_bytes,
         Outcome::Fallback => panic!("the call fell back"),
     }
 }
 
-const V2: Behaviour = Behaviour {
+pub(super) const V2: Behaviour = Behaviour {
     v1: false,
     hang_up_on: None,
 };
@@ -590,54 +590,4 @@ fn teardown_barrier_evicts_and_blocks_concurrent_sessions() {
     assert_eq!(total(read_call(&pool, "attempt-2").unwrap()), 1);
     drop(pool);
     dial.join_guests();
-}
-
-#[test]
-fn try_lease_warm_reuses_live_session_and_respects_teardown_and_v1() {
-    let dial = FakeDial::new(V2);
-    let (pool, _) = pool_of(Box::new(Arc::clone(&dial)));
-    let id = key("attempt-1").machine_id;
-    assert!(
-        pool.try_lease_warm(&id).unwrap().is_none(),
-        "empty slot returns None"
-    );
-
-    // Dial once through exchange, then reuse via try_lease_warm with zero extra dials.
-    assert_eq!(total(read_call(&pool, "attempt-1").unwrap()), 0);
-    assert_eq!(dial.dials.load(Ordering::SeqCst), 1);
-    let lease = pool
-        .try_lease_warm(&id)
-        .unwrap()
-        .expect("live v2 session is returned without dialling");
-    let reply = lease
-        .client()
-        .invoke(&ReadRequest::default(), Some(Duration::from_secs(5)))
-        .unwrap();
-    assert_eq!(reply.total_bytes, 0);
-    assert_eq!(dial.dials.load(Ordering::SeqCst), 1);
-    drop(lease);
-
-    // Teardown barrier refuses try_lease_warm immediately.
-    let guard = pool.begin_teardown(&id);
-    assert!(matches!(
-        pool.try_lease_warm(&id),
-        Err(PoolError::Stopping(_))
-    ));
-    drop(guard);
-    assert!(pool.try_lease_warm(&id).unwrap().is_none());
-    drop(pool);
-    dial.join_guests();
-
-    // V1Only slot never claims to be warm.
-    let v1_dial = FakeDial::new(Behaviour {
-        v1: true,
-        hang_up_on: None,
-    });
-    let (v1_pool, _) = pool_of(Box::new(Arc::clone(&v1_dial)));
-    assert!(matches!(
-        read_call(&v1_pool, "attempt-1").unwrap(),
-        Outcome::Fallback
-    ));
-    assert!(v1_pool.try_lease_warm(&id).unwrap().is_none());
-    v1_dial.join_guests();
 }

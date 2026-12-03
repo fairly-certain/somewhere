@@ -47,7 +47,9 @@ mod captures;
 mod captures_metadata_tests;
 mod client;
 mod guest;
+mod guest_stream;
 mod guest_version;
+pub mod host;
 mod instance;
 mod members;
 mod metadata;
@@ -55,6 +57,10 @@ mod pool;
 mod ready;
 mod wire_fs;
 mod workspace_fs;
+pub use host::{
+    ActiveVmAccounting, CHECKS as HOST_CHECKS, CapacityError, active_vm_accounting,
+    capacity_from_meminfo, parse_meminfo,
+};
 pub use ready::STEP_RUNTIME;
 pub mod wire;
 
@@ -210,12 +216,10 @@ fn build(
         socket: socket.clone(),
     };
     let guest_socket = socket.clone();
+    let host_runtime = Runtime::new(http.clone(), socket.clone(), deps.clock.clone());
     instance.ready = Some(Arc::new(ready::Checklist {
         runtime: Runtime::new(http.clone(), socket.clone(), deps.clock.clone()),
     }));
-    instance.economics = Some(Arc::new(sw_compute::LocalFreeEconomics::new(Some(
-        "Local Firecracker microVMs on this host ($0/h, bounded by host memory).".into(),
-    ))));
     let metadata_path = parsed.metadata_path;
     let initial_metadata = metadata::load_persisted(metadata_path.as_deref());
     let provider = Arc::new(instance::Firecracker {
@@ -241,6 +245,13 @@ fn build(
             deps.clock.clone(),
         )),
     });
+    let host = Arc::new(host::Host::new(
+        host_runtime,
+        deps.clock.clone(),
+        Arc::downgrade(&provider),
+    ));
+    instance.host = Some(host.clone());
+    instance.economics = Some(host);
     instance.workspace_fs = Some(Arc::new(workspace_fs::FirecrackerFs::new(
         provider.clone(),
         sw_compute::ExecutorFsFallback::new(provider.clone()).with_clock(deps.clock.clone()),
