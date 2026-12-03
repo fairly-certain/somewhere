@@ -355,6 +355,8 @@ const (
 	VpnOffV1 = "vpn.off.v1"
 	// VpnOnV1 is vpn.on.v1: Turn the default or named VPN back on.
 	VpnOnV1 = "vpn.on.v1"
+	// VpnPacksObserveV1 is vpn.packs.observe.v1: List Context-scoped BP2 VPN packs, domain rules, templates, and binding status.
+	VpnPacksObserveV1 = "vpn.packs.observe.v1"
 	// VpnProfileConnectV1 is vpn.profile.connect.v1: Connect a named VPN profile using secret bindings or one-shot 2FA.
 	VpnProfileConnectV1 = "vpn.profile.connect.v1"
 	// VpnProfileDeleteV1 is vpn.profile.delete.v1: Disconnect and delete a named VPN profile and its private config/credentials files.
@@ -607,6 +609,7 @@ var All = []string{
 	VpnObserveV1,
 	VpnOffV1,
 	VpnOnV1,
+	VpnPacksObserveV1,
 	VpnProfileConnectV1,
 	VpnProfileDeleteV1,
 	VpnProfileDisconnectV1,

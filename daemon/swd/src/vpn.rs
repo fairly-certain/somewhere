@@ -225,6 +225,7 @@ pub fn reach(
     clock: Arc<dyn Clock>,
     runner: Arc<dyn ProcessRunner>,
     secrets: Option<Arc<dyn SecretReader>>,
+    roles: Option<sw_extensions::Roles>,
 ) -> Result<Reach, SwdError> {
     let placement =
         placement_of(config.vpn.placement.as_deref()).map_err(|message| SwdError::Config {
@@ -321,6 +322,10 @@ pub fn reach(
         home,
         runner.clone(),
     ));
+    let pack_source = roles.map(|r| {
+        Arc::new(crate::vpn_packs::HostVpnPackSource::new(r, config))
+            as Arc<dyn sw_family_vpn::VpnPackSource>
+    });
     Ok(Reach {
         placement,
         gateway,
@@ -341,6 +346,7 @@ pub fn reach(
         profile_store: Some(profile_store),
         secrets,
         gateway_controller: Some(gateway_controller),
+        pack_source,
     })
 }
 
@@ -354,11 +360,12 @@ pub fn register(
     clock: Arc<dyn Clock>,
     runner: Arc<dyn ProcessRunner>,
     secrets: Option<Arc<dyn SecretReader>>,
+    roles: Option<sw_extensions::Roles>,
     follow_vpn: impl FnOnce(bool) -> bool,
 ) -> Result<(), SwdError> {
     let mode_options = mode_options(config)?;
     let configured = mode_options.mode != VpnMode::None;
-    let reach = reach(config, config_path, home, clock, runner, secrets)?;
+    let reach = reach(config, config_path, home, clock, runner, secrets, roles)?;
     sw_family_vpn::register_with_conditions(
         composer,
         sw_family_vpn::Settings {

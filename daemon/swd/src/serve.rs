@@ -522,7 +522,6 @@ fn compose(
     .map_err(composition_error)?;
     // After the machines family, which folds the readiness View the vpn checklist updates.
     if extras.vpn_family() {
-        let s = Some(scoped_secrets.clone());
         crate::vpn::register(
             &mut composer,
             config,
@@ -530,7 +529,8 @@ fn compose(
             &paths.home,
             clock.clone(),
             runner,
-            s,
+            Some(scoped_secrets.clone()),
+            Some(bundle_setup.roles.clone()),
             |c| extras.follow_vpn(c),
         )?;
     }

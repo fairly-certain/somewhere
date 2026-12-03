@@ -562,6 +562,7 @@ pub(crate) fn reach(placement: Placement, guards: bool, cli: bool, world: &Arc<W
         profile_store: Some(Arc::new(profiles::FakeProfileStore(world.clone()))),
         secrets: None,
         gateway_controller: Some(Arc::new(profiles::FakeGatewayController(world.clone()))),
+        pack_source: None,
     }
 }
 

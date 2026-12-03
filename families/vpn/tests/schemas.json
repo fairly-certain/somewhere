@@ -56,6 +56,14 @@
     "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"
   },
   {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "vpn.packs.observe.v1",
+    "output": "{\"properties\":{\"context\":{\"type\":\"string\"},\"packs\":{\"type\":\"array\"},\"rows\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:7f41d3e48f6a700fc75c145eac2cf12ae11221f2755af44e2ef51e564a2d1fc2"
+  },
+  {
     "class": "idempotent_write",
     "input": "{\"additionalProperties\":false,\"properties\":{\"id\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"id\"],\"type\":\"object\"}",
     "input_digest": "sha256:edf9aab1fda640465c91e2a89ac6059b04e1f643957c3dd8e010e8075b5c5f95",

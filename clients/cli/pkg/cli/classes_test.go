@@ -299,6 +299,7 @@ var commandClasses = map[string]commandClass{
 	"vpn multi-start":                     classLocal,
 	"vpn off":                             classDaemon,
 	"vpn on":                              classDaemon,
+	"vpn packs":                           classDaemon,
 	"vpn placement":                       classDaemon,
 	"vpn rules":                           classDaemon,
 	"vpn rules sync":                      classDaemon,

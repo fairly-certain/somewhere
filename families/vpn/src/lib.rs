@@ -45,6 +45,7 @@ mod jcs;
 pub mod mode;
 mod observe;
 mod output;
+pub mod pack_templates;
 pub mod placement;
 mod profile_connect;
 pub mod profile_discover;
@@ -82,6 +83,10 @@ pub use gateway_reconcile::{
 };
 pub use host::{HostSteps, NativeHostSteps, RootWork, StepError};
 pub use mode::{ModeOptions, ProbeOutcome, TargetProber, TcpProber, VpnMode};
+pub use pack_templates::{
+    PACKS_OBSERVE, VpnPackBindingStatus, VpnPackProfileSummary, VpnPackRuleSummary, VpnPackSource,
+    VpnPackSummary,
+};
 pub use placement::Placement;
 pub use profile_discover::{
     DiscoveredProfileRow, has_ovpn_external_files, inline_ovpn_external_files, is_wireguard_config,
@@ -171,6 +176,8 @@ pub struct Reach {
     pub secrets: Option<Arc<dyn SecretReader>>,
     /// Host controller for Split-Tunnel Gateway drift audit and Tailscale Split DNS reconciliation.
     pub gateway_controller: Option<Arc<dyn VpnGatewayController>>,
+    /// Context-scoped BP2 `vpn_pack_role` source (optional; empty when no packs are enrolled).
+    pub pack_source: Option<Arc<dyn VpnPackSource>>,
 }
 
 /// What the family's handlers share: what they reach and what they know of the gateway.

@@ -56,6 +56,7 @@ pub mod serve_role_ingress;
 pub mod testing;
 pub mod text;
 pub mod ticket_role;
+pub mod vpn_pack_role;
 pub mod wire;
 
 pub use refuse::Refuser;

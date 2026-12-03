@@ -73,6 +73,7 @@ pub mod vpn_boat;
 pub mod vpn_discover;
 mod vpn_gateway;
 pub mod vpn_ops;
+mod vpn_packs;
 pub mod vpn_profiles;
 mod vpn_profiles_io;
 pub mod vpn_web;

@@ -11,6 +11,7 @@ use sw_bundle::code_role::CodeRole;
 use sw_bundle::ingress_role::IngressRole;
 use sw_bundle::registry_role::RegistryRole;
 use sw_bundle::ticket_role::TicketRole;
+use sw_bundle::vpn_pack_role::VpnPackRole;
 use sw_kernel::describe::CliHint;
 use sw_kernel::notify::NotificationRule;
 use sw_kernel::{CapabilityName, Completeness, FoldSpec, SchemaDoc, ViewDecl, ViewUpdate};
@@ -96,6 +97,7 @@ pub struct ManifestExtensions {
     pub code_role: Option<CodeRole>,
     pub registry_role: Option<RegistryRole>,
     pub ingress_role: Option<IngressRole>,
+    pub vpn_pack_role: Option<VpnPackRole>,
     pub host_permissions: Option<HostPermissions>,
     pub config_schema: Option<Value>,
     pub cli_hints: BTreeMap<String, CliHint>,
@@ -225,6 +227,14 @@ pub(crate) fn parse(
             refuse(
                 "SW_MANIFEST_INCOMPLETE",
                 format!("{reference}: ingress_role: {e}"),
+            )
+        })?);
+    }
+    if let Some(val) = raw.get("vpn_pack_role").filter(|v| !v.is_null()) {
+        ext.vpn_pack_role = Some(VpnPackRole::read(bundle_id, val).map_err(|e| {
+            refuse(
+                "SW_MANIFEST_INCOMPLETE",
+                format!("{reference}: vpn_pack_role: {e}"),
             )
         })?);
     }
@@ -489,6 +499,11 @@ impl crate::manifest::Manifest {
     /// The ingress provider role the manifest declares, when it declares one.
     pub fn ingress_role(&self) -> Option<&IngressRole> {
         self.extensions.ingress_role.as_ref()
+    }
+
+    /// The declarative VPN pack role the manifest declares, when it declares one.
+    pub fn vpn_pack_role(&self) -> Option<&VpnPackRole> {
+        self.extensions.vpn_pack_role.as_ref()
     }
 
     /// Declarative `FoldSpec` views declared by this bundle.

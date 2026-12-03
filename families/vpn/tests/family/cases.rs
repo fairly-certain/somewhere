@@ -352,6 +352,7 @@ fn reach(
         profile_store: None,
         secrets: None,
         gateway_controller: None,
+        pack_source: None,
     }
 }
 

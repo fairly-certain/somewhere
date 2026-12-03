@@ -349,6 +349,8 @@ pub const VPN_OBSERVE_V1: &str = "vpn.observe.v1";
 pub const VPN_OFF_V1: &str = "vpn.off.v1";
 /// Turn the default or named VPN back on.
 pub const VPN_ON_V1: &str = "vpn.on.v1";
+/// List Context-scoped BP2 VPN packs, domain rules, templates, and binding status.
+pub const VPN_PACKS_OBSERVE_V1: &str = "vpn.packs.observe.v1";
 /// Connect a named VPN profile using secret bindings or one-shot 2FA.
 pub const VPN_PROFILE_CONNECT_V1: &str = "vpn.profile.connect.v1";
 /// Disconnect and delete a named VPN profile and its private config/credentials files.
@@ -600,6 +602,7 @@ pub const ALL: &[&str] = &[
     VPN_OBSERVE_V1,
     VPN_OFF_V1,
     VPN_ON_V1,
+    VPN_PACKS_OBSERVE_V1,
     VPN_PROFILE_CONNECT_V1,
     VPN_PROFILE_DELETE_V1,
     VPN_PROFILE_DISCONNECT_V1,

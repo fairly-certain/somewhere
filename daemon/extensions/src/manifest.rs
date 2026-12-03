@@ -52,6 +52,7 @@ pub const SUPPORTED_HOST_FEATURES: &[&str] = &[
     "multi_role",
     "reconcilable_write",
     "host_callbacks",
+    "vpn_pack_role",
 ];
 
 /// A checked manifest: the contract's document, its digest, the schema documents its
@@ -302,7 +303,8 @@ impl Manifest {
             || self.extensions.ticket_role.is_some()
             || self.extensions.code_role.is_some()
             || self.extensions.registry_role.is_some()
-            || self.extensions.ingress_role.is_some();
+            || self.extensions.ingress_role.is_some()
+            || self.extensions.vpn_pack_role.is_some();
         let has_surface = !m.provides.is_empty()
             || !m.claim_types.is_empty()
             || !m.named_walks.is_empty()

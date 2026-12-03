@@ -6,12 +6,13 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use sw_compute::{
     Clock, ManualClock, ProcessError, ProcessOutput, ProcessRequest, ProcessRunner, ResolvedSecret,
-    SecretBytes, SecretKind, SecretReader,
+    SecretBindingMeta, SecretBytes, SecretKind, SecretPolicy, SecretReader,
 };
 use sw_core::{Composer, Daemon, DriverConfig, Open, Started, driver};
 use sw_family_vpn::{
     GatewayHostSnapshot, GatewayPlacement, Host, Placement, ProfileConnectRequest,
     ProfileUpsertRequest, Reach, Settings, StoredProfileRow, VpnGatewayController, VpnMfaMode,
+    VpnPackBindingStatus, VpnPackProfileSummary, VpnPackRuleSummary, VpnPackSource, VpnPackSummary,
     VpnProfileStore, VpnRoutingMode, register,
 };
 use sw_kernel::policy::{Layer, LayerName, Policy, Saved, SavedPattern};
@@ -258,6 +259,20 @@ impl SecretReader for FakeSecretReader {
             }
         })
     }
+
+    fn binding_meta(&self, _context: &str, binding: &str) -> Option<SecretBindingMeta> {
+        let Ok((kind, _)) = self.values.get(binding)? else {
+            return None;
+        };
+        Some(SecretBindingMeta {
+            name: binding.to_owned(),
+            context: None,
+            provider: "fake-op".into(),
+            kind: *kind,
+            policy: SecretPolicy::Ask,
+            tags: Vec::new(),
+        })
+    }
 }
 
 fn person() -> Principal {
@@ -310,6 +325,15 @@ fn open_rig_with_gateway(
     secrets: Arc<dyn SecretReader>,
     gateway_controller: Option<Arc<dyn VpnGatewayController>>,
 ) -> (tempfile::TempDir, Daemon) {
+    open_rig_full(store, secrets, gateway_controller, None)
+}
+
+fn open_rig_full(
+    store: Arc<RecordingProfileStore>,
+    secrets: Arc<dyn SecretReader>,
+    gateway_controller: Option<Arc<dyn VpnGatewayController>>,
+    pack_source: Option<Arc<dyn VpnPackSource>>,
+) -> (tempfile::TempDir, Daemon) {
     let dir = tempfile::tempdir().expect("tempdir");
     let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(
         "2026-12-03T12:00:00Z".parse().expect("ts"),
@@ -329,6 +353,7 @@ fn open_rig_with_gateway(
         profile_store: Some(store),
         secrets: Some(secrets),
         gateway_controller,
+        pack_source,
     };
     let mut composer = Composer::new();
     register(&mut composer, Settings { follow: false }, reach).expect("register");
@@ -650,5 +675,105 @@ async fn gateway_reconcile_audits_drift_and_patches_split_dns_via_secret_binding
     assert_eq!(
         patches[0].1.get("corp.example").map(Vec::as_slice),
         Some(&["100.84.141.88".to_owned()][..])
+    );
+}
+
+#[derive(Debug)]
+struct ScopedFakePackSource {
+    by_context: BTreeMap<String, Vec<VpnPackSummary>>,
+}
+
+impl VpnPackSource for ScopedFakePackSource {
+    fn packs_for_context(&self, context: &str) -> Vec<VpnPackSummary> {
+        self.by_context.get(context).cloned().unwrap_or_default()
+    }
+}
+
+#[tokio::test]
+async fn vpn_packs_observe_is_empty_without_packs_and_checks_binding_status_per_context() {
+    let store = Arc::new(RecordingProfileStore::default());
+    let mut values = BTreeMap::new();
+    values.insert(
+        "work-vpn-otp".into(),
+        Ok((SecretKind::Otp, "123456".into())),
+    );
+    let mut by_context = BTreeMap::new();
+    by_context.insert(
+        "default".into(),
+        vec![VpnPackSummary {
+            bundle: "acme-org-pack".into(),
+            rules: vec![VpnPackRuleSummary {
+                domain: "corp.example".into(),
+                action: "proxy".into(),
+                reason: Some("Internal Git & portals".into()),
+            }],
+            profiles: vec![VpnPackProfileSummary {
+                id: "corp-vpn".into(),
+                label: "Corp Remote Access".into(),
+                driver: "openvpn".into(),
+                routing_mode: Some("split-gateway".into()),
+                mfa_mode: Some("auto".into()),
+                otp_binding: Some("work-vpn-otp".into()),
+                password_binding: None,
+                domains: vec!["corp.example".into()],
+                routes: Vec::new(),
+            }],
+            recommended_bindings: vec![
+                VpnPackBindingStatus {
+                    name: "work-vpn-otp".into(),
+                    kind: "otp".into(),
+                    purpose: "2FA code".into(),
+                    configured: false,
+                },
+                VpnPackBindingStatus {
+                    name: "tailscale-dns-oauth".into(),
+                    kind: "username_password".into(),
+                    purpose: "Tailscale Split DNS sync".into(),
+                    configured: false,
+                },
+            ],
+        }],
+    );
+
+    // 1. Clean host (no pack_source) returns empty packs with zero errors.
+    let (_d1, clean_daemon) = open_rig_full(
+        store.clone(),
+        Arc::new(FakeSecretReader {
+            values: values.clone(),
+        }),
+        None,
+        None,
+    );
+    let clean_id = submit(
+        &clean_daemon,
+        intent("packs-clean", "vpn.packs.observe.v1", json!({})),
+    )
+    .await;
+    let (clean_state, clean_out) = wait_settled(&clean_daemon, clean_id).await;
+    assert_eq!(clean_state, TerminalKind::Succeeded);
+    assert_eq!(clean_out["packs"], json!([]));
+
+    // 2. Pack enrolled in default context surfaces rules + configured/missing binding flags.
+    let (_d2, pack_daemon) = open_rig_full(
+        store,
+        Arc::new(FakeSecretReader { values }),
+        None,
+        Some(Arc::new(ScopedFakePackSource { by_context })),
+    );
+    let pack_id = submit(
+        &pack_daemon,
+        intent("packs-enrolled", "vpn.packs.observe.v1", json!({})),
+    )
+    .await;
+    let (pack_state, pack_out) = wait_settled(&pack_daemon, pack_id).await;
+    assert_eq!(pack_state, TerminalKind::Succeeded);
+    assert_eq!(pack_out["packs"][0]["bundle"], json!("acme-org-pack"));
+    assert_eq!(
+        pack_out["packs"][0]["recommended_bindings"][0]["configured"],
+        json!(true)
+    );
+    assert_eq!(
+        pack_out["packs"][0]["recommended_bindings"][1]["configured"],
+        json!(false)
     );
 }

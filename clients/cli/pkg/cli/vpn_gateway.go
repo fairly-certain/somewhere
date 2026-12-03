@@ -218,3 +218,90 @@ func renderGatewayReconcile(w io.Writer, res gatewayReconcileResult) error {
 	}
 	return tw.Flush()
 }
+
+type vpnPackRuleSummary struct {
+	Domain string `json:"domain" yaml:"domain"`
+	Action string `json:"action" yaml:"action"`
+	Reason string `json:"reason,omitempty" yaml:"reason,omitempty"`
+}
+
+type vpnPackProfileSummary struct {
+	ID              string   `json:"id" yaml:"id"`
+	Label           string   `json:"label" yaml:"label"`
+	Driver          string   `json:"driver" yaml:"driver"`
+	RoutingMode     string   `json:"routing_mode,omitempty" yaml:"routing_mode,omitempty"`
+	MFAMode         string   `json:"mfa_mode,omitempty" yaml:"mfa_mode,omitempty"`
+	OTPBinding      string   `json:"otp_binding,omitempty" yaml:"otp_binding,omitempty"`
+	PasswordBinding string   `json:"password_binding,omitempty" yaml:"password_binding,omitempty"`
+	Domains         []string `json:"domains,omitempty" yaml:"domains,omitempty"`
+	Routes          []string `json:"routes,omitempty" yaml:"routes,omitempty"`
+}
+
+type vpnPackBindingStatus struct {
+	Name       string `json:"name" yaml:"name"`
+	Kind       string `json:"kind" yaml:"kind"`
+	Purpose    string `json:"purpose" yaml:"purpose"`
+	Configured bool   `json:"configured" yaml:"configured"`
+}
+
+type vpnPackSummary struct {
+	Bundle              string                  `json:"bundle" yaml:"bundle"`
+	Rules               []vpnPackRuleSummary    `json:"rules,omitempty" yaml:"rules,omitempty"`
+	Profiles            []vpnPackProfileSummary `json:"profiles,omitempty" yaml:"profiles,omitempty"`
+	RecommendedBindings []vpnPackBindingStatus  `json:"recommended_bindings,omitempty" yaml:"recommended_bindings,omitempty"`
+}
+
+type vpnPacksResult struct {
+	Context string           `json:"context" yaml:"context"`
+	Packs   []vpnPackSummary `json:"packs" yaml:"packs"`
+}
+
+// packsCommand is `sw vpn packs`: lists Context-scoped BP2 vpn_pack_role packs,
+// split-tunnel domain rules, profile templates, and configured/missing secret bindings.
+func (v *vpnOptions) packsCommand(options *globalOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:         "packs",
+		Short:       "List enrolled BP2 VPN packs, domain rules, templates, and recommended secret bindings",
+		Args:        cobra.NoArgs,
+		Annotations: gatewayAnnotations,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			res, err := submitSimpleOperation[vpnPacksResult](cmd, v.daemon, capability.VpnPacksObserveV1, map[string]any{})
+			if err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+			if structured(options.format) {
+				return output.Encode(cmd.OutOrStdout(), options.format, res)
+			}
+			return renderVPNPacks(cmd.OutOrStdout(), res)
+		},
+	}
+}
+
+func renderVPNPacks(w io.Writer, res vpnPacksResult) error {
+	if len(res.Packs) == 0 {
+		_, err := fmt.Fprintf(w, "No VPN packs enrolled in context %s.\n", res.Context)
+		return err
+	}
+	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "PACK\tRULES\tTEMPLATES\tBINDINGS"); err != nil {
+		return err
+	}
+	for _, p := range res.Packs {
+		var bindings []string
+		for _, b := range p.RecommendedBindings {
+			state := "missing"
+			if b.Configured {
+				state = "ok"
+			}
+			bindings = append(bindings, fmt.Sprintf("%s(%s:%s)", b.Name, b.Kind, state))
+		}
+		bindCol := "-"
+		if len(bindings) > 0 {
+			bindCol = strings.Join(bindings, ", ")
+		}
+		if _, err := fmt.Fprintf(tw, "%s\t%d\t%d\t%s\n", p.Bundle, len(p.Rules), len(p.Profiles), bindCol); err != nil {
+			return err
+		}
+	}
+	return tw.Flush()
+}

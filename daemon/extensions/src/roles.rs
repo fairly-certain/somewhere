@@ -14,6 +14,7 @@ use sw_bundle::code_role::{CodeRole, DynCodeHost};
 use sw_bundle::ingress_role::{DynIngressProvider, IngressRole};
 use sw_bundle::registry_role::{DynArtifactRegistry, RegistryRole};
 use sw_bundle::ticket_role::{DynTicketSource, TicketRole};
+use sw_bundle::vpn_pack_role::VpnPackRole;
 use sw_bundle::{
     Forbidden, RemoteArtifactRegistry, RemoteCodeHost, RemoteIngressProvider, RemoteTicketSource,
     RoleSession, RoleSessionOptions,
@@ -44,6 +45,7 @@ struct RoleState {
     code: BTreeMap<(String, ContextId), Arc<dyn DynCodeHost>>,
     registries: BTreeMap<(String, ContextId), Arc<dyn DynArtifactRegistry>>,
     ingress: BTreeMap<(String, ContextId), Arc<dyn DynIngressProvider>>,
+    vpn_packs: BTreeMap<String, VpnPackRole>,
 }
 
 impl std::fmt::Debug for RoleState {
@@ -132,6 +134,17 @@ impl Roles {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .sessions
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Returns all installed declarative [`VpnPackRole`]s sorted by bundle ID.
+    pub fn vpn_packs(&self) -> Vec<VpnPackRole> {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .vpn_packs
             .values()
             .cloned()
             .collect()
@@ -466,7 +479,16 @@ fn register_entry(state: &mut RoleState, installed: &Installed, forbidden: &Forb
     let code = installed.manifest.code_role().cloned();
     let registry = installed.manifest.registry_role().cloned();
     let ingress = installed.manifest.ingress_role().cloned();
+    let vpn_pack = installed.manifest.vpn_pack_role().cloned();
     let id = installed.manifest.id().to_owned();
+    match vpn_pack {
+        Some(role) => {
+            state.vpn_packs.insert(id.clone(), role);
+        }
+        None => {
+            state.vpn_packs.remove(&id);
+        }
+    }
     if ticket.is_none() && code.is_none() && registry.is_none() && ingress.is_none() {
         state.templates.remove(&id);
         state.tickets.retain(|(b, _), _| b != &id);
