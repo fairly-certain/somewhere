@@ -1,25 +1,36 @@
 //! The fake guest (R2 commit 15): commands in a running fake machine, answered from the
-//! answers its instance's configuration names, as the evaluation's task worlds set them.
+//! answers its instance's configuration names, as the evaluation's task worlds set them, or
+//! backed by a real host temporary directory when `guest_root` is configured.
+//!
 //! A command is answered by the first answer whose every `when` argument is one of the
-//! command's, with that answer's JSON on standard output and its status, 0 unless it names
-//! one. A facts read no answer matches prints the guest's own facts, as Go's evaluation
-//! world wrote them; `sh -c 'exit N'` exits N, as a shell does; any other command prints
-//! `{}`. A machine that is not running answers that it is not, and nothing runs, as a real
-//! guest does.
+//! command's. By default `answer` is JSON-serialized to standard output; setting `raw: true`,
+//! `stdout`, or `raw_bytes` emits unquoted raw bytes instead (and optional `stderr`). A facts
+//! read no answer matches prints the guest's own facts, as Go's evaluation world wrote them;
+//! when `guest_root` is configured (per machine or per instance), unmatched commands execute
+//! against that real directory via `Deps::process` so `workspace.read.v1`, `workspace.patch.v1`
+//! (`verify` + `revert_on_verify_failure`), live route files, and symlink confinement run
+//! against real bytes; otherwise `sh -c 'exit N'` exits N, as a shell does, and any other
+//! command prints `{}`. A machine that is not running answers that it is not, and nothing runs,
+//! as a real guest does.
 
 use std::collections::VecDeque;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::Digest as _;
 use sw_compute::{
-    ExecChunk, ExecControl, ExecSession, ExecStream, ProviderError, ProviderRefusal, RunOutput,
-    RunReply, RunRequest, TerminalSize,
+    Action, ExecChunk, ExecControl, ExecSession, ExecStream, ProcessError, ProcessRequest,
+    ProcessRunner, ProviderError, ProviderRefusal, RunDir, RunOutput, RunReply, RunRequest,
+    TerminalSize, reason,
 };
 use sw_kernel_types::EffectFuture;
 
 use crate::Fake;
+
+/// Maximum bytes captured per stream when executing against a real `guest_root`.
+const GUEST_ROOT_OUTPUT_CAP: usize = 4 << 20;
 
 /// One configured answer: the arguments a command must carry, what it prints and how it
 /// exits.
@@ -28,7 +39,23 @@ use crate::Fake;
 pub(crate) struct Answer {
     #[serde(default)]
     pub(crate) when: Vec<String>,
-    pub(crate) answer: Value,
+    #[serde(default)]
+    pub(crate) answer: Option<Value>,
+    /// When true, a string `answer` is written to stdout as raw UTF-8 bytes without JSON
+    /// quoting.
+    #[serde(default)]
+    pub(crate) raw: bool,
+    /// Optional raw UTF-8 stdout bytes (never JSON-quoted); takes precedence over `answer`
+    /// unless `raw_bytes` is also set.
+    #[serde(default)]
+    pub(crate) stdout: Option<String>,
+    /// Optional arbitrary binary stdout bytes (never JSON-quoted); takes precedence over
+    /// `stdout` and `answer`.
+    #[serde(default)]
+    pub(crate) raw_bytes: Option<Vec<u8>>,
+    /// Optional raw stderr bytes.
+    #[serde(default)]
+    pub(crate) stderr: Option<String>,
     #[serde(default)]
     pub(crate) status: i32,
 }
@@ -37,19 +64,101 @@ impl Answer {
     fn matches(&self, argv: &[String]) -> bool {
         self.when.iter().all(|arg| argv.contains(arg))
     }
+
+    fn render(&self) -> (i32, Vec<u8>, Vec<u8>) {
+        let stdout = if let Some(bytes) = &self.raw_bytes {
+            bytes.clone()
+        } else if let Some(text) = &self.stdout {
+            text.as_bytes().to_vec()
+        } else if let Some(val) = &self.answer {
+            if self.raw {
+                match val {
+                    Value::String(s) => s.as_bytes().to_vec(),
+                    other => other.to_string().into_bytes(),
+                }
+            } else {
+                val.to_string().into_bytes()
+            }
+        } else {
+            Vec::new()
+        };
+        let stderr = self
+            .stderr
+            .as_deref()
+            .map_or_else(Vec::new, |s| s.as_bytes().to_vec());
+        (self.status, stdout, stderr)
+    }
+}
+
+/// Immediate guest resolution before any optional async `guest_root` host execution.
+enum GuestPlan {
+    Immediate(RunReply),
+    RunInRoot {
+        home: PathBuf,
+        runner: Option<Arc<dyn ProcessRunner>>,
+    },
+}
+
+fn guest_home_for(state: &crate::state::State, name: &str) -> Option<PathBuf> {
+    if let Some(root) = state.machine_guest_roots.get(name) {
+        return Some(root.clone());
+    }
+    let root = state.guest_root.as_ref()?;
+    let per_machine = root.join(name);
+    if per_machine.is_dir() {
+        Some(per_machine)
+    } else {
+        Some(root.clone())
+    }
+}
+
+fn resolve_cwd(home: &Path, dir: &RunDir) -> Result<PathBuf, ProviderError> {
+    match dir {
+        RunDir::Home => Ok(home.to_path_buf()),
+        RunDir::UnderHome(rel) => {
+            let rel_path = Path::new(rel.as_str());
+            if rel_path.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            }) {
+                return Err(ProviderError::from(
+                    ProviderRefusal::new(
+                        reason::SW_PROVIDER_ACTION_UNSUPPORTED,
+                        format!("guest path {:?} escapes guest_root", rel.as_str()),
+                    )
+                    .action(Action::EXEC),
+                ));
+            }
+            Ok(home.join(rel_path))
+        }
+    }
+}
+
+fn attach_terminal_control(session: &mut ExecSession, request: &RunRequest) {
+    if let Some(terminal) = &request.terminal {
+        let shared = Arc::new(Mutex::new(FakeInteractiveState {
+            pending: VecDeque::new(),
+            closed: true,
+            last_size: Some(terminal.size),
+        }));
+        session.control = Some(Box::new(FakeInteractiveControl(shared)));
+    }
 }
 
 impl Fake {
-    /// The guest's answer to `request` in a listed machine: not running, or what the command
-    /// printed and how it exited.
-    pub(crate) fn answer(&self, request: &RunRequest) -> Result<RunReply, ProviderError> {
+    /// Plans how the guest answers `request` while holding the lock, returning either an
+    /// immediate reply or the `guest_root` + runner needed to execute asynchronously after
+    /// dropping the lock.
+    fn plan_answer(&self, request: &RunRequest) -> Result<GuestPlan, ProviderError> {
         let state = self.lock();
         let machine = request.machine.as_str();
         let name = machine.rsplit('/').next().unwrap_or(machine);
         let Some(resource) = state.resources.get(name) else {
             return Err(ProviderError::from(
                 ProviderRefusal::new(
-                    sw_compute::reason::SW_PROVIDER_TARGET_ABSENT,
+                    reason::SW_PROVIDER_TARGET_ABSENT,
                     format!("the fake lists no machine {machine}"),
                 )
                 .action(request.action())
@@ -57,16 +166,16 @@ impl Fake {
             ));
         };
         if resource.state != sw_compute::MachineState::Running {
-            return Ok(RunReply::NotRunning {
+            return Ok(GuestPlan::Immediate(RunReply::NotRunning {
                 state: resource.state.clone(),
-            });
+            }));
         }
         let argv = &request.argv;
         let matched_answer = state
             .guest
             .iter()
             .find(|a| a.matches(argv))
-            .map(|a| (a.status, a.answer.to_string()));
+            .map(Answer::render);
         if request.terminal.is_some()
             && matched_answer.is_none()
             && exit_of(argv).is_none()
@@ -77,38 +186,140 @@ impl Fake {
                 closed: false,
                 last_size: request.terminal.as_ref().map(|t| t.size),
             }));
-            return Ok(RunReply::Ran(ExecSession::interactive(
-                Box::new(FakeInteractiveStream(Arc::clone(&shared))),
-                Box::new(FakeInteractiveControl(shared)),
+            return Ok(GuestPlan::Immediate(RunReply::Ran(
+                ExecSession::interactive(
+                    Box::new(FakeInteractiveStream(Arc::clone(&shared))),
+                    Box::new(FakeInteractiveControl(shared)),
+                ),
             )));
         }
-        let (status, printed) = match matched_answer {
-            Some(pair) => pair,
-            None if is_facts(argv) => (0, facts(name, argv, state.checkouts.get(name)).to_string()),
-            None => match stdin_digest_of(argv, request.stdin.as_deref()) {
-                Some(reply) => (0, reply),
-                None => match exit_of(argv) {
-                    Some(status) => (status, String::new()),
-                    None => (0, "{}".to_owned()),
-                },
-            },
+        if let Some((status, stdout, stderr)) = matched_answer {
+            let mut session: ExecSession = RunOutput {
+                status,
+                stdout,
+                stderr,
+                truncated: false,
+            }
+            .into();
+            attach_terminal_control(&mut session, request);
+            return Ok(GuestPlan::Immediate(RunReply::Ran(session)));
+        }
+        if is_facts(argv) {
+            let mut session: ExecSession = RunOutput {
+                status: 0,
+                stdout: facts(name, argv, state.checkouts.get(name))
+                    .to_string()
+                    .into_bytes(),
+                stderr: Vec::new(),
+                truncated: false,
+            }
+            .into();
+            attach_terminal_control(&mut session, request);
+            return Ok(GuestPlan::Immediate(RunReply::Ran(session)));
+        }
+        if let Some(reply) = stdin_digest_of(argv, request.stdin.as_deref()) {
+            let mut session: ExecSession = RunOutput {
+                status: 0,
+                stdout: reply.into_bytes(),
+                stderr: Vec::new(),
+                truncated: false,
+            }
+            .into();
+            attach_terminal_control(&mut session, request);
+            return Ok(GuestPlan::Immediate(RunReply::Ran(session)));
+        }
+        if let Some(home) = guest_home_for(&state, name) {
+            return Ok(GuestPlan::RunInRoot {
+                home,
+                runner: state.process.clone(),
+            });
+        }
+        let (status, stdout) = match exit_of(argv) {
+            Some(status) => (status, Vec::new()),
+            None => (0, b"{}".to_vec()),
         };
         let mut session: ExecSession = RunOutput {
             status,
-            stdout: printed.into_bytes(),
+            stdout,
             stderr: Vec::new(),
             truncated: false,
         }
         .into();
-        if let Some(terminal) = &request.terminal {
-            let shared = Arc::new(Mutex::new(FakeInteractiveState {
-                pending: VecDeque::new(),
-                closed: true,
-                last_size: Some(terminal.size),
-            }));
-            session.control = Some(Box::new(FakeInteractiveControl(shared)));
+        attach_terminal_control(&mut session, request);
+        Ok(GuestPlan::Immediate(RunReply::Ran(session)))
+    }
+
+    /// The guest's answer to `request` in a listed machine: not running, configured answer,
+    /// facts, or real command execution inside `guest_root`.
+    pub(crate) fn answer_async(
+        &self,
+        request: RunRequest,
+    ) -> EffectFuture<'_, Result<RunReply, ProviderError>> {
+        match self.plan_answer(&request) {
+            Ok(GuestPlan::Immediate(reply)) => Box::pin(std::future::ready(Ok(reply))),
+            Err(err) => Box::pin(std::future::ready(Err(err))),
+            Ok(GuestPlan::RunInRoot { home, runner }) => Box::pin(async move {
+                if request.argv.is_empty() {
+                    let mut session: ExecSession = RunOutput {
+                        status: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        truncated: false,
+                    }
+                    .into();
+                    attach_terminal_control(&mut session, &request);
+                    return Ok(RunReply::Ran(session));
+                }
+                let Some(runner) = runner else {
+                    return Err(ProviderError::Failed {
+                        reason: reason::SW_PROVIDER_CONFIGURATION,
+                        message: "fake guest_root execution requires Deps::process (ProcessRunner)"
+                            .to_owned(),
+                    });
+                };
+                let cwd = resolve_cwd(&home, &request.dir)?;
+                let mut args = Vec::with_capacity(request.env.len() + request.argv.len() + 6);
+                args.push(format!("HOME={}", home.display()));
+                for (k, v) in &request.env {
+                    if !k.is_empty() && !k.contains('=') && !k.starts_with('-') {
+                        args.push(format!("{k}={v}"));
+                    }
+                }
+                args.push("sh".to_owned());
+                args.push("-c".to_owned());
+                args.push(r#"cd -- "$1" || exit 127; shift; exec "$@""#.to_owned());
+                args.push("sw-fake-guest".to_owned());
+                args.push(cwd.display().to_string());
+                args.extend(request.argv.clone());
+                let proc_req = ProcessRequest {
+                    program: PathBuf::from("env"),
+                    args,
+                    stdin: request.stdin.clone(),
+                    timeout: request.timeout,
+                    output_cap: GUEST_ROOT_OUTPUT_CAP,
+                };
+                let output = runner.run(proc_req).await.map_err(|err| match err {
+                    ProcessError::Timeout { .. } => ProviderError::refused(
+                        reason::SW_PROVIDER_TIMEOUT,
+                        Action::EXEC,
+                        err.to_string(),
+                    ),
+                    ProcessError::Spawn { .. } | ProcessError::Io { .. } => ProviderError::Failed {
+                        reason: reason::SW_PROVIDER_FAILED,
+                        message: err.to_string(),
+                    },
+                })?;
+                let mut session: ExecSession = RunOutput {
+                    status: output.status,
+                    stdout: output.stdout,
+                    stderr: output.stderr,
+                    truncated: output.truncated > 0,
+                }
+                .into();
+                attach_terminal_control(&mut session, &request);
+                Ok(RunReply::Ran(session))
+            }),
         }
-        Ok(RunReply::Ran(session))
     }
 }
 

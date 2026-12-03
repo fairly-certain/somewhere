@@ -1,17 +1,39 @@
-//! Economics, TTL ceiling, account-scope privacy, and eventual-consistency post-delete
-//! simulation state for the deterministic fake provider.
+//! Economics, TTL ceiling, account-scope privacy, economics fault injection, and
+//! eventual-consistency post-delete simulation state for the deterministic fake provider.
 
-use std::task::Poll;
-
+use jiff::SignedDuration;
+use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use sw_compute::{
-    Action, BillingModel, Economics, EconomicsSource, PriceTier, ProviderEconomics, ProviderError,
-    Resource,
+    Action, BillingModel, Economics, EconomicsSource, FaultKind, PriceTier, ProviderEconomics,
+    ProviderError, ProviderRefusal, Resource, reason,
 };
 use sw_kernel_types::EffectFuture;
 
 use crate::Fake;
-use crate::calls::polled;
+
+/// Fault injection knob for `Economics::observe`, configurable via `forge.yaml`
+/// (`economics_fault`), programmatically via [`Fake::set_economics_fault`], or via
+/// `sw_compute::Faults::inject` with `action: "economics"`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EconomicsFault {
+    /// Never completes (`Poll::Pending`), allowing callers to trigger `ECON_OBSERVE_TIMEOUT`
+    /// and verify stale-cache preservation.
+    Hang,
+    /// Sleeps `delay_ms` milliseconds on the fake's clock before returning economics.
+    Delay { delay_ms: u64 },
+    /// Fails with `SW_PROVIDER_CREDENTIALS_EXPIRED`.
+    AuthError {
+        #[serde(default)]
+        message: Option<String>,
+    },
+    /// Fails with `SW_PROVIDER_FAILED` (transient provider error).
+    TransientError {
+        #[serde(default)]
+        message: Option<String>,
+    },
+}
 
 /// Simulated SDK-contract behaviour carried on the fake provider's state.
 #[derive(Debug, Clone)]
@@ -27,6 +49,8 @@ pub(crate) struct SdkSim {
     pub(crate) post_delete_stale_reads: u32,
     /// Transiently lingering deleted resources with remaining stale poll count.
     pub(crate) stale_deleted: Vec<(Resource, u32)>,
+    /// Optional standing fault applied to `Economics::observe` (cleared by `Faults::clear`).
+    pub(crate) economics_fault: Option<EconomicsFault>,
 }
 
 impl Default for SdkSim {
@@ -38,6 +62,7 @@ impl Default for SdkSim {
             last_ttl_seconds: None,
             post_delete_stale_reads: 0,
             stale_deleted: Vec::new(),
+            economics_fault: None,
         }
     }
 }
@@ -140,19 +165,96 @@ impl Fake {
     pub fn last_ttl_seconds(&self) -> Option<u64> {
         self.lock().sim.last_ttl_seconds
     }
+
+    /// Configures a standing fault for `Economics::observe` (or clears it with `None`).
+    pub fn set_economics_fault(&self, fault: Option<EconomicsFault>) {
+        self.lock().sim.economics_fault = fault;
+    }
+}
+
+enum ObservePlan {
+    Immediate(Box<Result<ProviderEconomics, ProviderError>>),
+    Hang,
+    Delay {
+        clock: std::sync::Arc<dyn sw_compute::Clock>,
+        delay_ms: u64,
+    },
+}
+
+fn auth_error(message: String) -> ProviderError {
+    ProviderError::from(
+        ProviderRefusal::new(reason::SW_PROVIDER_CREDENTIALS_EXPIRED, message)
+            .action(Action::new("economics")),
+    )
+}
+
+fn transient_error(message: String) -> ProviderError {
+    ProviderError::Failed {
+        reason: reason::SW_PROVIDER_FAILED,
+        message,
+    }
 }
 
 impl Economics for Fake {
     fn observe(&self) -> EffectFuture<'_, Result<ProviderEconomics, ProviderError>> {
-        polled(
-            self,
-            Box::new(move |state| {
-                state.sync();
-                if let Err(refused) = state.credentials(Action::new("economics")) {
-                    return Poll::Ready(Err(refused));
+        let plan = {
+            let mut state = self.lock();
+            state.sync();
+            let action = Action::new("economics");
+            if let Err(refused) = state.credentials(action.clone()) {
+                ObservePlan::Immediate(Box::new(Err(refused)))
+            } else if let Some(fault) = state.take_fault(&action, "") {
+                match fault {
+                    FaultKind::HangBefore | FaultKind::HangAfter | FaultKind::HangListing => {
+                        ObservePlan::Hang
+                    }
+                    FaultKind::FailRead | FaultKind::LoseAnswer => ObservePlan::Immediate(
+                        Box::new(Err(transient_error("economics observation failed".into()))),
+                    ),
+                    FaultKind::ExpireCredentials { error } => {
+                        ObservePlan::Immediate(Box::new(Err(auth_error(error))))
+                    }
+                    FaultKind::KillProcess { .. } => ObservePlan::Immediate(Box::new(Err(
+                        transient_error("economics observation interrupted".into()),
+                    ))),
                 }
-                Poll::Ready(Ok(state.sim.economics_for(&state.name)))
-            }),
-        )
+            } else if let Some(fault) = state.sim.economics_fault.clone() {
+                match fault {
+                    EconomicsFault::Hang => ObservePlan::Hang,
+                    EconomicsFault::Delay { delay_ms } => ObservePlan::Delay {
+                        clock: state.clock.clone(),
+                        delay_ms,
+                    },
+                    EconomicsFault::AuthError { message } => {
+                        ObservePlan::Immediate(Box::new(Err(auth_error(
+                            message.unwrap_or_else(|| "economics credentials expired".into()),
+                        ))))
+                    }
+                    EconomicsFault::TransientError { message } => ObservePlan::Immediate(Box::new(
+                        Err(transient_error(message.unwrap_or_else(|| {
+                            "economics observation transiently failed".into()
+                        }))),
+                    )),
+                }
+            } else {
+                ObservePlan::Immediate(Box::new(Ok(state.sim.economics_for(&state.name))))
+            }
+        };
+
+        Box::pin(async move {
+            match plan {
+                ObservePlan::Immediate(result) => *result,
+                ObservePlan::Hang => std::future::pending().await,
+                ObservePlan::Delay { clock, delay_ms } => {
+                    let span =
+                        SignedDuration::from_millis(i64::try_from(delay_ms).unwrap_or(i64::MAX));
+                    clock.sleep(span).await;
+                    let mut state = self.lock();
+                    state.sync();
+                    state.credentials(Action::new("economics"))?;
+                    Ok(state.sim.economics_for(&state.name))
+                }
+            }
+        })
     }
 }

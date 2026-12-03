@@ -493,8 +493,7 @@ impl Executor for Fake {
         let verb = match Program::of(&request.argv) {
             Program::Recorded(verb) => verb,
             Program::Answered => {
-                let answer = self.answer(&request);
-                return Box::pin(std::future::ready(answer));
+                return self.answer_async(request);
             }
         };
         let op = op.clone();

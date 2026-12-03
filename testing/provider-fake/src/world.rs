@@ -117,8 +117,18 @@ impl World<'_> {
 
     /// Makes a running machine named `machine`, unless the fake holds one.
     pub fn make_running(&mut self, machine: &str) {
+        self.make_running_with_metadata(machine, BTreeMap::new());
+    }
+
+    /// Makes a running machine named `machine` with `metadata`, unless the fake holds one.
+    pub fn make_running_with_metadata(
+        &mut self,
+        machine: &str,
+        metadata: BTreeMap<String, String>,
+    ) {
         if !self.0.resources.contains_key(machine) {
-            let resource = self.0.new_resource(machine, MachineState::Running);
+            let mut resource = self.0.new_resource(machine, MachineState::Running);
+            resource.metadata = metadata;
             self.0.resources.insert(machine.to_owned(), resource);
         }
     }

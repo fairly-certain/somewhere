@@ -4,15 +4,16 @@
 //! provider performs it when its ready time comes on the clock.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 use sw_compute::{
     Action, AllocationReceipt, AllocationRequest, CaptureId, CaptureReceipt, CaptureRequest, Clock,
-    Fault, FaultKind, LifecycleAction, MachineState, ProviderError, ProviderRefusal, Resource,
-    ResourceGeneration, ResourceId, RestoreInto, Standing, TransitionReceipt, TransitionRequest,
-    Verb, reason,
+    Fault, FaultKind, LifecycleAction, MachineState, ProcessRunner, ProviderError, ProviderRefusal,
+    Resource, ResourceGeneration, ResourceId, RestoreInto, Standing, TransitionReceipt,
+    TransitionRequest, Verb, reason,
 };
 use sw_kernel_types::{Attempt, CapabilityName, OperationId};
 
@@ -324,6 +325,14 @@ pub(crate) struct State {
     pub(crate) start_failure: Option<(String, String)>,
     /// What a command in a running machine's guest prints, by the arguments it carries.
     pub(crate) guest: Vec<crate::guest::Answer>,
+    /// Optional host process runner from `Deps`, used when `guest_root` backs commands on a real
+    /// temporary filesystem.
+    pub(crate) process: Option<Arc<dyn ProcessRunner>>,
+    /// Optional default host directory backing the fake guest's `$HOME` (or per-machine
+    /// subdirectories `<guest_root>/<machine>` when present).
+    pub(crate) guest_root: Option<PathBuf>,
+    /// Optional explicit host directory per machine bare name.
+    pub(crate) machine_guest_roots: BTreeMap<String, PathBuf>,
     /// What each machine's guest has checked out, by machine name, which its facts read
     /// reports.
     pub(crate) checkouts: BTreeMap<String, Vec<Value>>,
@@ -390,6 +399,9 @@ impl State {
             repositories: None,
             start_failure: None,
             guest: Vec::new(),
+            process: None,
+            guest_root: None,
+            machine_guest_roots: BTreeMap::new(),
             checkouts: BTreeMap::new(),
             trees: crate::world::Trees::default(),
             cannot_say: None,
@@ -818,7 +830,8 @@ impl State {
                         name,
                         spec,
                         metadata,
-                        ..
+                        reap_action,
+                        lease_until,
                     } => {
                         if self.resources.contains_key(name) {
                             return Err(ProviderError::from(
@@ -832,7 +845,8 @@ impl State {
                         }
                         let mut resource = self.new_resource(name, MachineState::Stopped);
                         resource.channel = spec.channel.clone();
-                        resource.metadata = metadata.clone();
+                        resource.metadata =
+                            merge_lifecycle_metadata(metadata, *lease_until, *reap_action);
                         self.resources.insert(name.clone(), resource.clone());
                         self.record(work, action.as_str(), name);
                         Ok(CaptureReceipt {
@@ -929,7 +943,8 @@ impl State {
                 spec,
                 metadata,
                 ttl_seconds,
-                ..
+                reap_action,
+                lease_until,
             } => {
                 if let Some(ttl) = ttl_seconds {
                     self.sim.last_ttl_seconds = Some(*ttl);
@@ -966,7 +981,7 @@ impl State {
                     provenance: None,
                     channel: spec.channel.clone(),
                     address: None,
-                    metadata: metadata.clone(),
+                    metadata: merge_lifecycle_metadata(metadata, *lease_until, *reap_action),
                 };
                 self.resources.insert(name.clone(), resource.clone());
                 let ledgered = if action == "allocate" {
@@ -1034,6 +1049,25 @@ impl State {
             .filter(|&at| at > self.now)
             .min()
     }
+}
+
+pub(crate) fn merge_lifecycle_metadata(
+    metadata: &BTreeMap<String, String>,
+    lease_until: Option<Timestamp>,
+    reap_action: Option<sw_compute::ReapAction>,
+) -> BTreeMap<String, String> {
+    let mut merged = metadata.clone();
+    if let Some(lease) = lease_until {
+        merged
+            .entry("sw.lease_until".to_owned())
+            .or_insert_with(|| lease.to_string());
+    }
+    if let Some(action) = reap_action {
+        merged
+            .entry("sw.reap_action".to_owned())
+            .or_insert_with(|| action.as_str().to_owned());
+    }
+    merged
 }
 
 pub(crate) fn platform() -> sw_compute::Platform {

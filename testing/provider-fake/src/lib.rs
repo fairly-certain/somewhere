@@ -40,17 +40,19 @@ mod ready;
 mod state;
 mod world;
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use jiff::Timestamp;
 use serde::Deserialize;
 use sw_compute::{
     Allocation, Clock, Constraints, Factory, Instance, InstanceConfig, InstanceId, Isolation,
-    MachineState, Persistence, ProviderError, ProviderKind, ProviderRefusal, Resource, Verb,
-    reason,
+    MachineState, Persistence, ProcessRunner, ProviderError, ProviderKind, ProviderRefusal,
+    Resource, Verb, reason,
 };
 use sw_kernel_types::{Chain, ProviderClass, SchemaDoc};
 
+pub use economics::EconomicsFault;
 pub use ready::READY_STEP;
 pub use state::{
     Attempts, Deletes, EffectFilter, Lookups, Profile, REMOTE_ALLOCATION, REMOTE_BUILD,
@@ -218,6 +220,25 @@ impl Fake {
         }
     }
 
+    /// Attaches a host [`ProcessRunner`] so commands executed under a configured `guest_root`
+    /// run against a real temporary directory on disk.
+    pub fn set_process_runner(&self, runner: Arc<dyn ProcessRunner>) {
+        self.lock().process = Some(runner);
+    }
+
+    /// Sets the default host directory backing the fake guest's `$HOME` (or per-machine
+    /// `<root>/<machine>` subdirectories when present).
+    pub fn set_guest_root(&self, root: impl Into<PathBuf>) {
+        self.lock().guest_root = Some(root.into());
+    }
+
+    /// Sets an explicit host directory backing one machine's guest `$HOME`.
+    pub fn set_machine_guest_root(&self, machine: impl Into<String>, root: impl Into<PathBuf>) {
+        self.lock()
+            .machine_guest_roots
+            .insert(machine.into(), root.into());
+    }
+
     /// The instance over this provider: every verb, the readiness checklist, and the fault
     /// points in a build with `faults`.
     pub fn instance(&self, id: InstanceId, factory: &Factory) -> Instance {
@@ -312,6 +333,7 @@ impl sw_compute::Faults for Fake {
         state.faults.clear();
         state.hang_listing = false;
         state.expired = None;
+        state.sim.economics_fault = None;
     }
 
     fn measure_idle(&self, resource: &str, since: Option<Timestamp>) -> bool {
@@ -353,6 +375,9 @@ struct Configuration {
     /// What commands in a running machine's guest print (crate::guest).
     #[serde(default)]
     guest: Vec<crate::guest::Answer>,
+    /// Optional host directory backing real filesystem execution for guest commands (crate::guest).
+    #[serde(default)]
+    guest_root: Option<String>,
     /// Each machine's repositories as files (crate::world).
     #[serde(default)]
     checkouts: Vec<crate::world::TreeConfig>,
@@ -372,6 +397,9 @@ struct Configuration {
     account_scope: Option<String>,
     #[serde(default)]
     post_delete_stale_reads: Option<u32>,
+    /// Optional standing fault applied to `Economics::observe` (crate::economics).
+    #[serde(default)]
+    economics_fault: Option<EconomicsFault>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -401,9 +429,13 @@ struct SeedConfig {
     state: Option<String>,
     #[serde(default)]
     generation: Option<u64>,
+    #[serde(default)]
+    guest_root: Option<String>,
+    #[serde(default)]
+    metadata: std::collections::BTreeMap<String, String>,
 }
 
-const SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"properties":{"profile":{"type":"string"},"resources":{"type":"array"},"repositories":{"type":"array"},"start_failure":{"type":"object"},"guest":{"type":"array"},"checkouts":{"type":"array"},"class":{"enum":["authoritative","evidence_only"]},"cannot_say":{"type":"object"},"billing_model":{"enum":["local_free","included_pool","payg"]},"server_ttl_exempt":{"type":"boolean"},"account_scope":{"type":"string"},"post_delete_stale_reads":{"type":"integer","minimum":0}}}"#;
+const SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"properties":{"profile":{"type":"string"},"resources":{"type":"array"},"repositories":{"type":"array"},"start_failure":{"type":"object"},"guest":{"type":"array"},"guest_root":{"type":"string"},"checkouts":{"type":"array"},"class":{"enum":["authoritative","evidence_only"]},"cannot_say":{"type":"object"},"billing_model":{"enum":["local_free","included_pool","payg"]},"server_ttl_exempt":{"type":"boolean"},"account_scope":{"type":"string"},"post_delete_stale_reads":{"type":"integer","minimum":0},"economics_fault":{"type":"object"}}}"#;
 
 fn configuration_error(id: &InstanceId, problem: impl std::fmt::Display) -> ProviderError {
     ProviderError::from(ProviderRefusal::new(
@@ -430,18 +462,34 @@ pub(crate) fn build(
             ));
         }
     };
+    let mut machine_guest_roots = std::collections::BTreeMap::new();
+    let mut seed_metadata = std::collections::BTreeMap::new();
     let seeds: Vec<Seed> = parsed
         .resources
         .into_iter()
-        .map(|s| Seed {
-            name: s.name,
-            state: s.state.as_deref().map_or(MachineState::Stopped, state),
-            generation: s.generation.unwrap_or(1),
+        .map(|s| {
+            if let Some(root) = s.guest_root {
+                machine_guest_roots.insert(s.name.clone(), PathBuf::from(root));
+            }
+            if !s.metadata.is_empty() {
+                seed_metadata.insert(s.name.clone(), s.metadata);
+            }
+            Seed {
+                name: s.name,
+                state: s.state.as_deref().map_or(MachineState::Stopped, state),
+                generation: s.generation.unwrap_or(1),
+            }
         })
         .collect();
     let fake = Fake::new(config.id.as_str(), profile, deps.clock.clone(), &seeds);
     {
         let mut state = fake.lock();
+        for (name, metadata) in seed_metadata {
+            if let Some(resource) = state.resources.get_mut(&name) {
+                resource.metadata = metadata;
+            }
+        }
+        state.process = deps.process.clone();
         state.repositories = parsed.repositories;
         state.start_failure = parsed.start_failure.map(|f| (f.reason, f.message));
         state.cannot_say = parsed.cannot_say.map(|c| crate::state::CannotSay {
@@ -449,6 +497,8 @@ pub(crate) fn build(
             lookups: c.lookups,
         });
         state.guest = parsed.guest;
+        state.guest_root = parsed.guest_root.map(PathBuf::from);
+        state.machine_guest_roots = machine_guest_roots;
         for checkout in parsed.checkouts {
             state.trees.add(checkout);
         }
@@ -465,6 +515,9 @@ pub(crate) fn build(
         }
         if let Some(polls) = parsed.post_delete_stale_reads {
             state.sim.post_delete_stale_reads = polls;
+        }
+        if let Some(fault) = parsed.economics_fault {
+            state.sim.economics_fault = Some(fault);
         }
     }
     let class = match parsed.class.as_deref() {

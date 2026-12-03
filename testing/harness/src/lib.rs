@@ -300,6 +300,11 @@ impl Client {
         self.send("POST", path, Some(body))
     }
 
+    /// `DELETE path`.
+    pub fn delete(&self, path: &str) -> Result<Answer, String> {
+        self.send("DELETE", path, None)
+    }
+
     /// The daemon View's one row: the daemon's ID and its current epoch.
     pub fn daemon(&self) -> Result<(String, u64), String> {
         let view = self.get("/v1/daemon")?;
