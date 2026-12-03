@@ -109,6 +109,9 @@ fn dev_introspection_path_filter_blocks_encoded_and_raw_dev_paths() {
     for always_blocked in [
         "/.env",
         "/%2eenv",
+        "/%2e%2e/.env",
+        "/app/../.env",
+        "/a/b/../../.env",
         "/.git/config",
         "/@fs/etc/passwd",
         "/__sw_oidc/jwks.json",

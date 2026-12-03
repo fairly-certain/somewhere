@@ -17,7 +17,8 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use sw_compute::Clock;
-use sw_family_ingress::{HostRewrite as IngressHostRewrite, ShareScope};
+use sw_family_ingress::HostRewrite as IngressHostRewrite;
+pub(crate) use sw_family_ingress::{is_blocked_dev_path_for_scope, normalize_path_for_filter};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -29,104 +30,10 @@ use super::routes::HostRewrite;
 use super::serve::{CONNECT_TIMEOUT, HEADER_TIMEOUT, Pool, connect, forward_stream, within};
 use super::share::StoredShare;
 
-/// Sensitive secret, filesystem, admin, and internal control paths blocked on ALL shares when
-/// `block_dev_paths` is enabled (both `tailnet` and `public`).
-const BLOCKED_SENSITIVE_PREFIXES: &[&str] = &[
-    "/.env",
-    "/.git",
-    "/@fs",
-    "/__open-in-editor",
-    "/__debug",
-    "/__sw_wake",
-    "/__sw_grant",
-    "/__sw_oidc",
-    "/actuator",
-    "/swagger",
-    "/swagger-ui",
-    "/graphiql",
-    "/debug/pprof",
-    "/phpinfo",
-    "/_profiler",
-    "/rails/info",
-];
-
-/// Vite/React HMR browser runtime shims: allowed on `tailnet` shares so dev SPAs boot cleanly
-/// on phones/tablets without disabling the sensitive-path filter, and blocked on `public` shares.
-const BLOCKED_PUBLIC_HMR_PREFIXES: &[&str] = &["/__vite_ping", "/@vite", "/@id", "/@react-refresh"];
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Decodes `%XX` hex escapes and collapses repeated `/` so encoded traversal/dev paths like
-/// `/%2eenv` or `//actuator/env` cannot bypass [`is_blocked_dev_path`].
-pub(crate) fn normalize_path_for_filter(raw: &str) -> String {
-    let without_query = raw.split('?').next().unwrap_or(raw);
-    let bytes = without_query.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            decoded.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        decoded.push(bytes[i]);
-        i += 1;
-    }
-    let text = String::from_utf8_lossy(&decoded).to_ascii_lowercase();
-    let mut normalized = String::with_capacity(text.len());
-    let mut prev_slash = false;
-    for ch in text.chars() {
-        let ch = if ch == '\\' { '/' } else { ch };
-        if ch == '/' {
-            if !prev_slash {
-                normalized.push('/');
-            }
-            prev_slash = true;
-        } else {
-            normalized.push(ch);
-            prev_slash = false;
-        }
-    }
-    if normalized.is_empty() {
-        "/".into()
-    } else {
-        normalized
-    }
-}
-
-fn matches_prefixes(path: &str, prefixes: &[&str]) -> bool {
-    prefixes.iter().any(|prefix| {
-        path == *prefix
-            || path.starts_with(&format!("{prefix}/"))
-            || (*prefix == "/.env" && path.starts_with("/.env."))
-    })
-}
-
-/// Returns true when `raw_path` matches a blocked dev-introspection or secret-bearing path for
-/// `scope` (`tailnet` permits Vite browser runtime shims while still blocking sensitive paths;
-/// `public` blocks both).
-pub(crate) fn is_blocked_dev_path_for_scope(raw_path: &str, scope: ShareScope) -> bool {
-    let path = normalize_path_for_filter(raw_path);
-    if matches_prefixes(&path, BLOCKED_SENSITIVE_PREFIXES) {
-        return true;
-    }
-    matches!(scope, ShareScope::Public) && matches_prefixes(&path, BLOCKED_PUBLIC_HMR_PREFIXES)
-}
-
 /// Strict (public-scope) check matching every sensitive and HMR dev-introspection prefix.
 #[cfg(test)]
 pub(crate) fn is_blocked_dev_path(raw_path: &str) -> bool {
-    is_blocked_dev_path_for_scope(raw_path, ShareScope::Public)
+    is_blocked_dev_path_for_scope(raw_path, sw_family_ingress::ShareScope::Public)
 }
 
 fn plain(status: StatusCode, text: impl Into<String>) -> Response<Body> {
