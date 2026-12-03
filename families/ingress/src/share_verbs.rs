@@ -133,20 +133,30 @@ impl Verb for Share {
         } else {
             provider.to_owned()
         };
+        let requested_service = args
+            .service
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let requested_port = args.port;
         let req = ShareRequest {
             attempt_key: format!("{}:{:?}", call.attempt.operation, call.attempt.restart),
             machine: args.machine.trim().to_owned(),
-            service: args
-                .service
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty()),
-            port: args.port,
+            service: requested_service.clone(),
+            port: requested_port,
             provider,
             scope: args.scope,
             ttl_seconds: args.ttl_seconds,
             block_dev_paths: args.block_dev_paths,
         };
-        let outcome = self.runtime.share(req).await?;
+        let outcome = self.runtime.share(req).await.map_err(|err| match err {
+            IngressError::RouteUndeclared { machine, port: 0 } if requested_port.is_none() => {
+                IngressError::ServiceRouteUndeclared {
+                    machine,
+                    service: requested_service,
+                }
+            }
+            other => other,
+        })?;
         let summary = format!(
             "shared {}/{} at {} via {} until {}",
             outcome.share.machine,

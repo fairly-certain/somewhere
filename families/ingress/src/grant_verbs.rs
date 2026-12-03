@@ -113,9 +113,9 @@ fn normalize_paths(raw: &[String]) -> Result<Vec<String>, IngressError> {
         if trimmed.is_empty() {
             continue;
         }
-        if !trimmed.starts_with('/') || trimmed.contains("..") {
+        if !trimmed.starts_with('/') || crate::path_filter::contains_path_traversal(trimmed) {
             return Err(IngressError::Failed(format!(
-                "grant path_prefix {trimmed:?} must start with '/' and contain no '..'"
+                "grant path_prefix {trimmed:?} must start with '/' and contain no '..' or encoded traversal"
             )));
         }
         if seen.insert(trimmed.to_owned()) {
@@ -195,21 +195,31 @@ impl Verb for Grant {
             .filter(|s| !s.is_empty());
         let methods = normalize_methods(&args.methods)?;
         let path_prefixes = normalize_paths(&args.path_prefixes)?;
+        let requested_service = args
+            .service
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let requested_port = args.port;
         let req = GrantRequest {
             attempt_key: format!("{}:{:?}", call.attempt.operation, call.attempt.restart),
             machine: args.machine.trim().to_owned(),
-            service: args
-                .service
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty()),
-            port: args.port,
+            service: requested_service.clone(),
+            port: requested_port,
             agent_principal: args.agent_principal.trim().to_owned(),
             methods,
             path_prefixes,
             ttl_seconds: args.ttl_seconds,
             persona,
         };
-        let outcome = self.runtime.grant(req).await?;
+        let outcome = self.runtime.grant(req).await.map_err(|err| match err {
+            IngressError::RouteUndeclared { machine, port: 0 } if requested_port.is_none() => {
+                IngressError::ServiceRouteUndeclared {
+                    machine,
+                    service: requested_service,
+                }
+            }
+            other => other,
+        })?;
         let summary = format!(
             "granted {} scoped {} access on {}/{} until {}",
             outcome.grant.agent_principal,

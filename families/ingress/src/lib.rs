@@ -12,6 +12,7 @@
 pub mod failure;
 pub mod fork_share;
 pub mod grant_verbs;
+pub mod path_filter;
 pub mod persona_verbs;
 pub mod share_verbs;
 pub mod types;
@@ -35,6 +36,10 @@ pub use failure::{
     reason::{self, CLASSES, HINTS},
 };
 pub use grant_verbs::{DEFAULT_GRANT_TTL_SECONDS, MAX_GRANT_TTL_SECONDS, MIN_GRANT_TTL_SECONDS};
+pub use path_filter::{
+    BLOCKED_PUBLIC_HMR_PREFIXES, BLOCKED_SENSITIVE_PREFIXES, contains_path_traversal,
+    is_blocked_dev_path_for_scope, normalize_path_for_filter, path_matches_prefix,
+};
 pub use persona_verbs::{
     DEFAULT_PERSONA_TTL_SECONDS, MAX_PERSONA_TTL_SECONDS, MIN_PERSONA_TTL_SECONDS, PERSONAS_VIEW,
 };
@@ -882,6 +887,191 @@ mod tests {
             assert_eq!(
                 public_unfiltered.get("ingress_block_dev_paths"),
                 Some(&json!(false))
+            );
+        }
+    }
+
+    #[derive(Debug)]
+    struct MissingRouteRuntime;
+
+    impl IngressRuntime for MissingRouteRuntime {
+        fn observe(
+            &self,
+            _reread: bool,
+        ) -> sw_kernel_types::EffectFuture<'_, Result<IngressSnapshot, IngressError>> {
+            Box::pin(async { Err(IngressError::Unavailable("stub".into())) })
+        }
+
+        fn pin(
+            &self,
+            machine: &str,
+            port: u16,
+            _force: bool,
+        ) -> sw_kernel_types::EffectFuture<'_, Result<PinOutcome, IngressError>> {
+            let machine = machine.to_owned();
+            Box::pin(async move { Err(IngressError::RouteUndeclared { machine, port }) })
+        }
+
+        fn unpin(
+            &self,
+            _port: u16,
+        ) -> sw_kernel_types::EffectFuture<'_, Result<UnpinOutcome, IngressError>> {
+            Box::pin(async { Err(IngressError::Unavailable("stub".into())) })
+        }
+
+        fn share(
+            &self,
+            req: ShareRequest,
+        ) -> sw_kernel_types::EffectFuture<'_, Result<ShareOutcome, IngressError>> {
+            Box::pin(async move {
+                Err(IngressError::RouteUndeclared {
+                    machine: req.machine,
+                    port: req.port.unwrap_or(0),
+                })
+            })
+        }
+
+        fn grant(
+            &self,
+            req: GrantRequest,
+        ) -> sw_kernel_types::EffectFuture<'_, Result<GrantOutcome, IngressError>> {
+            Box::pin(async move {
+                Err(IngressError::RouteUndeclared {
+                    machine: req.machine,
+                    port: req.port.unwrap_or(0),
+                })
+            })
+        }
+    }
+
+    struct TestCall {
+        attempt: sw_kernel_types::Attempt,
+        daemon: sw_kernel_types::DaemonIdentity,
+        capability: CapabilityName,
+        key: sw_kernel_types::IntentKey,
+        context: sw_kernel_types::ContextId,
+        args: Value,
+    }
+
+    impl TestCall {
+        fn new(cap: &str) -> Self {
+            Self {
+                attempt: sw_kernel_types::Attempt {
+                    operation: sw_kernel_types::OperationId::from_parts(
+                        jiff::Timestamp::UNIX_EPOCH,
+                        1,
+                    ),
+                    restart: sw_kernel_types::RestartCount::ZERO,
+                    fence: serde_json::from_value(json!(1)).unwrap(),
+                },
+                daemon: sw_kernel_types::DaemonIdentity {
+                    id: sw_kernel_types::DaemonId::from_parts(jiff::Timestamp::UNIX_EPOCH, 1),
+                    earlier: Vec::new(),
+                },
+                capability: CapabilityName::new(cap).unwrap(),
+                key: sw_kernel_types::IntentKey::new("test-key").unwrap(),
+                context: sw_kernel_types::ContextId::default(),
+                args: json!({}),
+            }
+        }
+
+        fn call(&self) -> sw_kernel_types::EffectCall<'_> {
+            sw_kernel_types::EffectCall {
+                attempt: &self.attempt,
+                daemon: &self.daemon,
+                capability: &self.capability,
+                arguments: &self.args,
+                provider: ADAPTER,
+                fences: &[],
+                children: &[],
+                key: &self.key,
+                accepted: jiff::Timestamp::UNIX_EPOCH,
+                leases: &[],
+                steps: &[],
+                missing: &[],
+                delegation: None,
+                context: &self.context,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn share_and_grant_route_refusal_names_service_instead_of_port_0() {
+        let runtime: Arc<dyn IngressRuntime> = Arc::new(MissingRouteRuntime);
+        let share = share_verbs::Share {
+            runtime: runtime.clone(),
+        };
+        let grant = grant_verbs::Grant { runtime };
+        let share_call = TestCall::new(SHARE);
+        let grant_call = TestCall::new(GRANT);
+
+        // Selecting a missing service by name must name the service, not "port 0".
+        let share_args: share_verbs::ShareArguments =
+            serde_json::from_value(json!({"machine": "docker/web", "service": "api"})).unwrap();
+        let err = share.run(share_args, share_call.call()).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("service api") && !msg.contains("port 0"),
+            "unexpected share refusal message: {msg}"
+        );
+        let eff: sw_kernel_types::EffectError = err.into();
+        assert_eq!(eff.reason, reason::SW_INGRESS_ROUTE_UNDECLARED);
+
+        let grant_args: grant_verbs::GrantArguments = serde_json::from_value(json!({
+            "machine": "docker/web",
+            "service": "api",
+            "agent_principal": "agent:claude/r1"
+        }))
+        .unwrap();
+        let err = grant.run(grant_args, grant_call.call()).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("service api") && !msg.contains("port 0"),
+            "unexpected grant refusal message: {msg}"
+        );
+        let eff: sw_kernel_types::EffectError = err.into();
+        assert_eq!(eff.reason, reason::SW_INGRESS_ROUTE_UNDECLARED);
+
+        // Selecting neither service nor port must say "no web routes", not "port 0".
+        let grant_default: grant_verbs::GrantArguments = serde_json::from_value(json!({
+            "machine": "docker/web",
+            "agent_principal": "agent:claude/r1"
+        }))
+        .unwrap();
+        let err = grant
+            .run(grant_default, grant_call.call())
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no web routes") && !msg.contains("port 0"),
+            "unexpected default grant refusal message: {msg}"
+        );
+
+        // Selecting an explicit port still names that port.
+        let share_port: share_verbs::ShareArguments =
+            serde_json::from_value(json!({"machine": "docker/web", "port": 3000})).unwrap();
+        let err = share.run(share_port, share_call.call()).await.unwrap_err();
+        assert!(err.to_string().contains("port 3000"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn grant_rejects_encoded_and_literal_path_traversal_prefixes() {
+        let runtime: Arc<dyn IngressRuntime> = Arc::new(MissingRouteRuntime);
+        let grant = grant_verbs::Grant { runtime };
+        let grant_call = TestCall::new(GRANT);
+
+        for bad in ["/%2e%2e/.env", "/app/../secret", "/a/b/../../.env"] {
+            let args: grant_verbs::GrantArguments = serde_json::from_value(json!({
+                "machine": "docker/web",
+                "agent_principal": "agent:claude/r1",
+                "path_prefixes": [bad]
+            }))
+            .unwrap();
+            let err = grant.run(args, grant_call.call()).await.unwrap_err();
+            assert!(
+                err.to_string().contains("path_prefix"),
+                "expected path_prefix rejection for {bad:?}, got {err}"
             );
         }
     }

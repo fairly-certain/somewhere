@@ -60,6 +60,11 @@ pub enum IngressError {
     MachineNotRunning { machine: String, state: String },
     #[error("{machine} declares no web route on port {port}")]
     RouteUndeclared { machine: String, port: u16 },
+    #[error("{}", format_service_route_undeclared(machine, service.as_deref()))]
+    ServiceRouteUndeclared {
+        machine: String,
+        service: Option<String>,
+    },
     #[error("share TTL {0}s must be between 60 and 86400 seconds (1m to 24h)")]
     TtlInvalid(u64),
     #[error("no active share with id {0}")]
@@ -76,6 +81,13 @@ pub enum IngressError {
     Failed(String),
 }
 
+fn format_service_route_undeclared(machine: &str, service: Option<&str>) -> String {
+    match service {
+        Some(svc) => format!("{machine} declares no web route for service {svc}"),
+        None => format!("{machine} declares no web routes"),
+    }
+}
+
 impl From<IngressError> for EffectError {
     fn from(error: IngressError) -> Self {
         use sw_kernel_types::reason as kernel;
@@ -88,7 +100,9 @@ impl From<IngressError> for EffectError {
             IngressError::MachineNotRunning { .. } => {
                 (reason::SW_INGRESS_MACHINE_NOT_RUNNING, true)
             }
-            IngressError::RouteUndeclared { .. } => (reason::SW_INGRESS_ROUTE_UNDECLARED, false),
+            IngressError::RouteUndeclared { .. } | IngressError::ServiceRouteUndeclared { .. } => {
+                (reason::SW_INGRESS_ROUTE_UNDECLARED, false)
+            }
             IngressError::TtlInvalid(_) => (reason::SW_INGRESS_TTL_INVALID, false),
             IngressError::ShareNotFound(_) => (reason::SW_INGRESS_SHARE_NOT_FOUND, false),
             IngressError::GrantNotFound(_) => (reason::SW_INGRESS_GRANT_NOT_FOUND, false),
