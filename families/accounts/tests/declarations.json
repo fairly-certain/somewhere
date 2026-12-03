@@ -6,7 +6,7 @@
     "checkpoint": false,
     "compensation": "None",
     "composite": "None",
-    "describe": "Describe { summary: \"Check every account Forge uses, GitLab, Jenkins and the rest, into the accounts View.\", use_when: Some(\"Never directly: the daemon reads it on its schedule; read sw://views/accounts.\"), avoid_when: None, prerequisites: [], example: Some(Object {}), arguments: {} }",
+    "describe": "Describe { summary: \"Check every account Somewhere uses, GitLab, Jenkins and the rest, into the accounts View.\", use_when: Some(\"Never directly: the daemon reads it on its schedule; read sw://views/accounts.\"), avoid_when: None, prerequisites: [], example: Some(Object {}), arguments: {} }",
     "effect": "repeatable_read",
     "evidence": false,
     "fixed_resources": [],

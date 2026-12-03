@@ -235,7 +235,7 @@ fn export_describe() -> Describe {
         use_when: Some("A checkpoint must leave the host, for a backup tool to carry off or a restore into another home. Read the ownership View for the machine's last sealed checkpoint first.".into()),
         avoid_when: Some("Reverting a machine on this host: its capture is already here.".into()),
         prerequisites: Vec::new(),
-        example: Some(json!({"checkpoint": "op_01JBQB3C4D5E6F7G8H9J0K1M2N", "directory": "/home/me/forge-checkpoints"})),
+        example: Some(json!({"checkpoint": "op_01JBQB3C4D5E6F7G8H9J0K1M2N", "directory": "/home/me/somewhere-checkpoints"})),
         arguments: sw_kernel_types::describe::arguments(&[
             ("checkpoint", "The sealed machine.checkpoint.v1 Operation, as the ownership View's checkpoint column names it."),
             ("directory", "An absolute local directory: the export is written in a directory named for the checkpoint inside it."),
@@ -250,7 +250,7 @@ fn import_describe() -> Describe {
         use_when: Some("Restoring a machine from an export on another home, once that daemon's ownership is established.".into()),
         avoid_when: Some("An export that does not verify: restore an earlier one instead.".into()),
         prerequisites: Vec::new(),
-        example: Some(json!({"export": "/home/me/forge-checkpoints/op_01JBQB3C4D5E6F7G8H9J0K1M2N", "instance": "docker"})),
+        example: Some(json!({"export": "/home/me/somewhere-checkpoints/op_01JBQB3C4D5E6F7G8H9J0K1M2N", "instance": "docker"})),
         arguments: sw_kernel_types::describe::arguments(&[
             ("export", "The export's own directory, named for its checkpoint."),
             ("instance", "The provider instance to load the capture into; the host's own when absent."),

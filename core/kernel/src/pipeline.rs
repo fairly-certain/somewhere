@@ -452,7 +452,7 @@ fn denied(decision: &Decision, policy: &crate::policy::Policy) -> Refusal {
             format!("the delegation names the ceiling {ceiling}, which this daemon does not hold"),
         )
         .with_hint(format!(
-            "A ceiling is the rule file ceilings/{ceiling}.yaml beside forge.yaml, read when forged starts."
+            "A ceiling is the rule file ceilings/{ceiling}.yaml beside config.toml, read when swd starts."
         )),
         Some(crate::delegation::CeilingAt::Outside { ceiling, detail }) => Refusal::new(
             Code::DecisionDenied,

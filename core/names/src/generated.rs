@@ -11,13 +11,13 @@ pub const ACCESS_GRANT_V1: &str = "access.grant.v1";
 pub const ACCESS_OBSERVE_V1: &str = "access.observe.v1";
 /// End a machine's grant of one destination: the broker refuses its next request.
 pub const ACCESS_REVOKE_V1: &str = "access.revoke.v1";
-/// Check every account Forge uses, GitLab, Jenkins and the rest, into the accounts View.
+/// Check every account Somewhere uses, GitLab, Jenkins and the rest, into the accounts View.
 pub const ACCOUNTS_OBSERVE_V1: &str = "accounts.observe.v1";
 /// Store an account's values in its configured store, asking the person for its secret once.
 pub const ACCOUNTS_SET_V1: &str = "accounts.set.v1";
 /// Download every SHA-256-pinned guest artifact missing from the host store and verify its digest.
 pub const ARTIFACTS_FETCH_V1: &str = "artifacts.fetch.v1";
-/// Install, restart, or remove the systemd user unit serving host artifacts read-only on the Forge bridge.
+/// Install, restart, or remove the systemd user unit serving host artifacts read-only on the Somewhere bridge.
 pub const ARTIFACTS_SERVE_V1: &str = "artifacts.serve.v1";
 /// Inspect which SHA-256-pinned guest downloads are present in the host artifact store.
 pub const ARTIFACTS_STATUS_V1: &str = "artifacts.status.v1";
@@ -51,7 +51,7 @@ pub const FLEET_CONVERGE_V1: &str = "fleet.converge.v1";
 pub const GATEWAY_START_V1: &str = "gateway.start.v1";
 /// Probe the direct company-network route and, if needed, the SSH gateway.
 pub const GATEWAY_STATUS_V1: &str = "gateway.status.v1";
-/// Close Forge's SSH gateway master.
+/// Close Somewhere's SSH gateway master.
 pub const GATEWAY_STOP_V1: &str = "gateway.stop.v1";
 /// Verify and apply a signed sw-vpnd release or rollback on the cloud gateway.
 pub const GATEWAY_UPGRADE_V1: &str = "gateway.upgrade.v1";
@@ -173,7 +173,7 @@ pub const MACHINE_FORWARD_V1: &str = "machine.forward.v1";
 pub const MACHINE_IDLE_SWEEP_V1: &str = "machine.idle-sweep.v1";
 /// Provision an existing machine for a branch: credentials, repositories, build and services.
 pub const MACHINE_PROVISION_V1: &str = "machine.provision.v1";
-/// Remove the old per-user Apple web proxy LaunchAgent; forged itself serves the web proxy.
+/// Remove the old per-user Apple web proxy LaunchAgent; swd itself serves the web proxy.
 pub const MACHINE_PROXY_INSTALL_V1: &str = "machine.proxy.install.v1";
 /// Recurring background poll that refreshes the loopback web proxy's bound ports and guest routes every 30 seconds.
 pub const MACHINE_PROXY_POLL_V1: &str = "machine.proxy.poll.v1";
@@ -229,7 +229,7 @@ pub const MACHINE_START_V1: &str = "machine.start.v1";
 pub const MACHINE_STOP_V1: &str = "machine.stop.v1";
 /// Resolve a running machine's preview URL for a guest port.
 pub const MACHINE_URL_V1: &str = "machine.url.v1";
-/// Install, restart, or remove the systemd user unit serving host Git mirrors read-only on the Forge bridge.
+/// Install, restart, or remove the systemd user unit serving host Git mirrors read-only on the Somewhere bridge.
 pub const MIRROR_SERVE_V1: &str = "mirror.serve.v1";
 /// Verify guest reachability and fold reach.v1 rows into conditions View.
 pub const NETWORK_VERIFY_V1: &str = "network.verify.v1";

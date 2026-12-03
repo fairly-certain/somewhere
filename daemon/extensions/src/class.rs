@@ -305,7 +305,7 @@ pub(crate) fn declaration(
         })
     };
     let input = schema(
-        r#"{"type":"object","additionalProperties":false,"required":["bundle","generation","class"],"properties":{"bundle":{"type":"string","minLength":1,"description":"The installed provider bundle's ID, as the modules View names it."},"generation":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$","description":"The bundle Generation the raise holds for: the modules View's digest of the installed build."},"class":{"type":"string","enum":["authoritative","evidence_only"],"description":"authoritative, which the kernel holds to every lookup, or evidence_only."},"chain":{"type":"array","items":{"type":"string","minLength":1},"description":"The supervisors after forged extension host that adopt what the kind runs by a stable identity across a restart; one at least for authoritative."},"report":{"type":"string","description":"The digest of the passing sw provider conform report of this Generation, as its install record names it; required for authoritative."}}}"#,
+        r#"{"type":"object","additionalProperties":false,"required":["bundle","generation","class"],"properties":{"bundle":{"type":"string","minLength":1,"description":"The installed provider bundle's ID, as the modules View names it."},"generation":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$","description":"The bundle Generation the raise holds for: the modules View's digest of the installed build."},"class":{"type":"string","enum":["authoritative","evidence_only"],"description":"authoritative, which the kernel holds to every lookup, or evidence_only."},"chain":{"type":"array","items":{"type":"string","minLength":1},"description":"The supervisors after swd extension host that adopt what the kind runs by a stable identity across a restart; one at least for authoritative."},"report":{"type":"string","description":"The digest of the passing sw provider conform report of this Generation, as its install record names it; required for authoritative."}}}"#,
     )?;
     let output = schema(
         r#"{"type":"object","properties":{"bundle":{"type":"string"},"generation":{"type":"string"},"class":{"type":"string"},"chain":{"type":"array","items":{"type":"string"}},"takes_effect":{"type":"string"}}}"#,
@@ -336,7 +336,7 @@ pub(crate) fn declaration(
             ("bundle", "The installed provider bundle's ID."),
             ("generation", "The bundle Generation the raise holds for."),
             ("class", "authoritative or evidence_only."),
-            ("chain", "The supervisors after forged extension host, for authoritative."),
+            ("chain", "The supervisors after swd extension host, for authoritative."),
             ("report", "The conformance report's digest, for authoritative."),
         ]),
         cli: None,

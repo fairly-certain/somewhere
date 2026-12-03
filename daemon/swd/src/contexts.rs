@@ -291,11 +291,11 @@ fn describe() -> Describe {
     Describe {
         summary: "Observe configured workspace contexts and resolve the active context into the contexts View.".into(),
         use_when: Some(
-            "Never directly: forged populates this view at start and on context reads; read sw://views/contexts.".into(),
+            "Never directly: swd populates this view at start and on context reads; read sw://views/contexts.".into(),
         ),
         avoid_when: None,
         prerequisites: vec![Prerequisite {
-            name: "forge.yaml loaded by forged".into(),
+            name: "config.toml loaded by swd".into(),
             detail: None,
         }],
         example: Some(json!({})),

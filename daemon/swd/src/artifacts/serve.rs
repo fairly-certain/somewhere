@@ -116,7 +116,7 @@ impl Execute for ArtifactsServe {
             if cfg!(not(target_os = "linux")) {
                 return Err(err_failed(
                     REASON_SERVE_UNSUPPORTED,
-                    "serving artefacts needs a Linux host with systemd user units and the Forge bridge"
+                    "serving artefacts needs a Linux host with systemd user units and the Somewhere bridge"
                         .into(),
                 ));
             }
@@ -152,7 +152,7 @@ impl Execute for ArtifactsServe {
                 let ip: Ipv4Addr = args.address.as_deref().unwrap_or("").trim().parse().map_err(|_| {
                     err_failed(
                         REASON_SERVE_FAILED,
-                        "the Forge bridge address must be an IPv4 address; set firecracker.host_address"
+                        "the Somewhere bridge address must be an IPv4 address; set firecracker.host_address"
                             .into(),
                     )
                 })?;
@@ -247,14 +247,14 @@ pub(crate) fn register(
     serve_decl.timeout = SignedDuration::from_mins(2);
     serve_decl.publishes = vec!["operation".into()];
     serve_decl.describe = Describe {
-        summary: "Install, restart, or remove the systemd user unit serving host artifacts read-only on the Forge bridge.".into(),
+        summary: "Install, restart, or remove the systemd user unit serving host artifacts read-only on the Somewhere bridge.".into(),
         use_when: Some("Never directly: invoked by sw host artifacts serve to manage the bridge artifact unit.".into()),
         avoid_when: None,
         prerequisites: Vec::new(),
         example: Some(json!({"address": "172.31.240.1"})),
         arguments: BTreeMap::from([
             ("remove".into(), "Stop and remove the systemd user unit; the store stays on disk.".into()),
-            ("address".into(), "Forge bridge IPv4 address (firecracker.host_address).".into()),
+            ("address".into(), "Somewhere bridge IPv4 address (firecracker.host_address).".into()),
         ]),
         cli: Some(CliHint {
             path: Some(vec!["host".into(), "artifacts".into(), "serve".into()]),

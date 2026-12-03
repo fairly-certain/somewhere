@@ -116,11 +116,11 @@ fn check_describe() -> Describe {
             "Never directly: the daemon checks for updates on its schedule; read sw://views/updates.".into(),
         ),
         avoid_when: Some("To install an update: the host updater stages and applies it.".into()),
-        prerequisites: prerequisite("updates.manifest_url in forge.yaml, or a manifest the host updater cached"),
+        prerequisites: prerequisite("updates.manifest_url in config.toml, or a manifest the host updater cached"),
         example: Some(json!({"channel": "stable"})),
         arguments: sw_kernel::describe::arguments(&[(
             "channel",
-            "The channel to check, stable, beta, canary or local; updates.channel in forge.yaml when omitted.",
+            "The channel to check, stable, beta, canary or local; updates.channel in config.toml when omitted.",
         )]),
         cli: None,
     }
@@ -130,7 +130,7 @@ fn register_describe() -> Describe {
     Describe {
         summary: "Record a thin client's presence, its version and how it updates itself, and fold its row, with whether it is compatible and any newer release for it, into the updates View.".into(),
         use_when: Some(
-            "Never directly: thin Forge UI clients register presence on connect; read sw://views/updates.".into(),
+            "Never directly: thin Somewhere UI clients register presence on connect; read sw://views/updates.".into(),
         ),
         avoid_when: None,
         prerequisites: prerequisite("a thin client connected to this daemon's socket"),
@@ -147,7 +147,7 @@ fn register_describe() -> Describe {
             ("client_kind", "Its kind, as the manifest's clients catalog names it, such as mac-app."),
             ("version", "The client's own version, such as 0.42.0."),
             ("platform", "Its platform, such as darwin-arm64."),
-            ("update_driver", "How it updates itself, such as sparkle, or forge when the host updater replaces it."),
+            ("update_driver", "How it updates itself, such as sparkle, or somewhere when the host updater replaces it."),
             ("api_version", "The contract_version the client speaks."),
         ]),
         cli: None,

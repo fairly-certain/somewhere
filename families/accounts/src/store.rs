@@ -345,7 +345,7 @@ impl OnePassword {
         }
         serde_json::from_slice(&output.stdout)
             .map(Found::Item)
-            .map_err(|_| unreadable("op returned an item Forge cannot read".into()))
+            .map_err(|_| unreadable("op returned an item Somewhere cannot read".into()))
     }
 }
 

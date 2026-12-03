@@ -88,7 +88,7 @@ pub(crate) enum WorkspaceFailure {
         "the workspace moved past the step to Generation {generation} without a snapshot to read"
     )]
     ChainBroken { generation: u64 },
-    #[error("{} changed since the step outside Forge; nothing was restored", .paths.join(", "))]
+    #[error("{} changed since the step outside Somewhere; nothing was restored", .paths.join(", "))]
     ChangedOutside { paths: Vec<String> },
     /// The batch's problem as a model reads it, and the problem itself, whose fields the
     /// message carries again as one `patch_problem:` JSON line a client parses.

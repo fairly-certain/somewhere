@@ -309,7 +309,7 @@
       "as_written": null,
       "viewed": null
     },
-    "describe": "Describe { summary: \"Read one provider instance's machines into the machines View.\", use_when: Some(\"The machines View is stale, or a machine changed outside Forge.\"), avoid_when: None, prerequisites: [], example: Some(Object {\"instance\": String(\"local\")}), arguments: {\"instance\": \"The provider instance to read, by ID; the host's own when absent.\"} }",
+    "describe": "Describe { summary: \"Read one provider instance's machines into the machines View.\", use_when: Some(\"The machines View is stale, or a machine changed outside Somewhere.\"), avoid_when: None, prerequisites: [], example: Some(Object {\"instance\": String(\"local\")}), arguments: {\"instance\": \"The provider instance to read, by ID; the host's own when absent.\"} }",
     "effect": "repeatable_read",
     "evidence": false,
     "fixed_resources": [],
@@ -485,7 +485,7 @@
       "as_written": null,
       "viewed": null
     },
-    "describe": "Describe { summary: \"Write a sealed checkpoint to a local directory: a store snapshot, the capture's bytes and a sealed manifest.\", use_when: Some(\"A checkpoint must leave the host, for a backup tool to carry off or a restore into another home. Read the ownership View for the machine's last sealed checkpoint first.\"), avoid_when: Some(\"Reverting a machine on this host: its capture is already here.\"), prerequisites: [], example: Some(Object {\"checkpoint\": String(\"op_01JBQB3C4D5E6F7G8H9J0K1M2N\"), \"directory\": String(\"/home/me/forge-checkpoints\")}), arguments: {\"checkpoint\": \"The sealed machine.checkpoint.v1 Operation, as the ownership View's checkpoint column names it.\", \"directory\": \"An absolute local directory: the export is written in a directory named for the checkpoint inside it.\"} }",
+    "describe": "Describe { summary: \"Write a sealed checkpoint to a local directory: a store snapshot, the capture's bytes and a sealed manifest.\", use_when: Some(\"A checkpoint must leave the host, for a backup tool to carry off or a restore into another home. Read the ownership View for the machine's last sealed checkpoint first.\"), avoid_when: Some(\"Reverting a machine on this host: its capture is already here.\"), prerequisites: [], example: Some(Object {\"checkpoint\": String(\"op_01JBQB3C4D5E6F7G8H9J0K1M2N\"), \"directory\": String(\"/home/me/somewhere-checkpoints\")}), arguments: {\"checkpoint\": \"The sealed machine.checkpoint.v1 Operation, as the ownership View's checkpoint column names it.\", \"directory\": \"An absolute local directory: the export is written in a directory named for the checkpoint inside it.\"} }",
     "effect": "idempotent_write",
     "evidence": false,
     "fixed_resources": [],
@@ -528,7 +528,7 @@
       "as_written": null,
       "viewed": null
     },
-    "describe": "Describe { summary: \"Verify a checkpoint export and load its capture into an instance, answering the from a create names.\", use_when: Some(\"Restoring a machine from an export on another home, once that daemon's ownership is established.\"), avoid_when: Some(\"An export that does not verify: restore an earlier one instead.\"), prerequisites: [], example: Some(Object {\"export\": String(\"/home/me/forge-checkpoints/op_01JBQB3C4D5E6F7G8H9J0K1M2N\"), \"instance\": String(\"docker\")}), arguments: {\"export\": \"The export's own directory, named for its checkpoint.\", \"instance\": \"The provider instance to load the capture into; the host's own when absent.\"} }",
+    "describe": "Describe { summary: \"Verify a checkpoint export and load its capture into an instance, answering the from a create names.\", use_when: Some(\"Restoring a machine from an export on another home, once that daemon's ownership is established.\"), avoid_when: Some(\"An export that does not verify: restore an earlier one instead.\"), prerequisites: [], example: Some(Object {\"export\": String(\"/home/me/somewhere-checkpoints/op_01JBQB3C4D5E6F7G8H9J0K1M2N\"), \"instance\": String(\"docker\")}), arguments: {\"export\": \"The export's own directory, named for its checkpoint.\", \"instance\": \"The provider instance to load the capture into; the host's own when absent.\"} }",
     "effect": "idempotent_write",
     "evidence": false,
     "fixed_resources": [],

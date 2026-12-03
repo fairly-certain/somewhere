@@ -248,7 +248,7 @@ pub fn register(composer: &mut Composer, runner: Arc<dyn ProcessRunner>) -> Resu
                 "backend".into(),
                 "Machine backend to check readiness for.".into(),
             ),
-            ("config_path".into(), "Optional path to forge.yaml.".into()),
+            ("config_path".into(), "Optional path to config.toml.".into()),
         ]),
         cli: Some(CliHint {
             path: Some(vec!["host".into(), "setup".into()]),
@@ -281,7 +281,7 @@ pub fn register(composer: &mut Composer, runner: Arc<dyn ProcessRunner>) -> Resu
                 "Identifier of the host setup step to run.".into(),
             ),
             ("backend".into(), "Machine backend to prepare.".into()),
-            ("config_path".into(), "Optional path to forge.yaml.".into()),
+            ("config_path".into(), "Optional path to config.toml.".into()),
             (
                 "refresh_db".into(),
                 "Refresh the QA database snapshot during setup.".into(),

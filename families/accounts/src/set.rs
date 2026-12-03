@@ -220,7 +220,7 @@ impl Interactive for AccountsSet {
                     subject: format!("account:{account}"),
                     account: Some(account.into()),
                     purpose: format!(
-                        "Forge keeps the {field} for {account} in your {} store and checks it with the service. Enter it here; it goes once to the store and is never written to Forge's log.{again}",
+                        "Somewhere keeps the {field} for {account} in your {} store and checks it with the service. Enter it here; it goes once to the store and is never written to Somewhere's log.{again}",
                         reach.store.name()
                     ),
                     place: Place::App,

@@ -614,8 +614,7 @@ pub fn register_with_roles(
     observe.describe = Describe {
         summary: "Refresh cached ticket snapshots for tickets referenced in live claims.".into(),
         use_when: Some(
-            "Never directly: scheduled by forged; read machine-summary or work Views instead."
-                .into(),
+            "Never directly: scheduled by swd; read machine-summary or work Views instead.".into(),
         ),
         avoid_when: None,
         prerequisites: Vec::new(),

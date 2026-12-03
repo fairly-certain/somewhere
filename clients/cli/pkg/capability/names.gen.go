@@ -17,13 +17,13 @@ const (
 	AccessObserveV1 = "access.observe.v1"
 	// AccessRevokeV1 is access.revoke.v1: End a machine's grant of one destination: the broker refuses its next request.
 	AccessRevokeV1 = "access.revoke.v1"
-	// AccountsObserveV1 is accounts.observe.v1: Check every account Forge uses, GitLab, Jenkins and the rest, into the accounts View.
+	// AccountsObserveV1 is accounts.observe.v1: Check every account Somewhere uses, GitLab, Jenkins and the rest, into the accounts View.
 	AccountsObserveV1 = "accounts.observe.v1"
 	// AccountsSetV1 is accounts.set.v1: Store an account's values in its configured store, asking the person for its secret once.
 	AccountsSetV1 = "accounts.set.v1"
 	// ArtifactsFetchV1 is artifacts.fetch.v1: Download every SHA-256-pinned guest artifact missing from the host store and verify its digest.
 	ArtifactsFetchV1 = "artifacts.fetch.v1"
-	// ArtifactsServeV1 is artifacts.serve.v1: Install, restart, or remove the systemd user unit serving host artifacts read-only on the Forge bridge.
+	// ArtifactsServeV1 is artifacts.serve.v1: Install, restart, or remove the systemd user unit serving host artifacts read-only on the Somewhere bridge.
 	ArtifactsServeV1 = "artifacts.serve.v1"
 	// ArtifactsStatusV1 is artifacts.status.v1: Inspect which SHA-256-pinned guest downloads are present in the host artifact store.
 	ArtifactsStatusV1 = "artifacts.status.v1"
@@ -57,7 +57,7 @@ const (
 	GatewayStartV1 = "gateway.start.v1"
 	// GatewayStatusV1 is gateway.status.v1: Probe the direct company-network route and, if needed, the SSH gateway.
 	GatewayStatusV1 = "gateway.status.v1"
-	// GatewayStopV1 is gateway.stop.v1: Close Forge's SSH gateway master.
+	// GatewayStopV1 is gateway.stop.v1: Close Somewhere's SSH gateway master.
 	GatewayStopV1 = "gateway.stop.v1"
 	// GatewayUpgradeV1 is gateway.upgrade.v1: Verify and apply a signed sw-vpnd release or rollback on the cloud gateway.
 	GatewayUpgradeV1 = "gateway.upgrade.v1"
@@ -179,7 +179,7 @@ const (
 	MachineIdleSweepV1 = "machine.idle-sweep.v1"
 	// MachineProvisionV1 is machine.provision.v1: Provision an existing machine for a branch: credentials, repositories, build and services.
 	MachineProvisionV1 = "machine.provision.v1"
-	// MachineProxyInstallV1 is machine.proxy.install.v1: Remove the old per-user Apple web proxy LaunchAgent; forged itself serves the web proxy.
+	// MachineProxyInstallV1 is machine.proxy.install.v1: Remove the old per-user Apple web proxy LaunchAgent; swd itself serves the web proxy.
 	MachineProxyInstallV1 = "machine.proxy.install.v1"
 	// MachineProxyPollV1 is machine.proxy.poll.v1: Recurring background poll that refreshes the loopback web proxy's bound ports and guest routes every 30 seconds.
 	MachineProxyPollV1 = "machine.proxy.poll.v1"
@@ -235,7 +235,7 @@ const (
 	MachineStopV1 = "machine.stop.v1"
 	// MachineUrlV1 is machine.url.v1: Resolve a running machine's preview URL for a guest port.
 	MachineUrlV1 = "machine.url.v1"
-	// MirrorServeV1 is mirror.serve.v1: Install, restart, or remove the systemd user unit serving host Git mirrors read-only on the Forge bridge.
+	// MirrorServeV1 is mirror.serve.v1: Install, restart, or remove the systemd user unit serving host Git mirrors read-only on the Somewhere bridge.
 	MirrorServeV1 = "mirror.serve.v1"
 	// NetworkVerifyV1 is network.verify.v1: Verify guest reachability and fold reach.v1 rows into conditions View.
 	NetworkVerifyV1 = "network.verify.v1"

@@ -1021,7 +1021,7 @@
       "case": "revert: changed outside Forge",
       "error": {
         "code": "failed",
-        "message": "src/a.txt changed since the step outside Forge; nothing was restored",
+        "message": "src/a.txt changed since the step outside Somewhere; nothing was restored",
         "reason": "SW_WORKSPACE_CHANGED_OUTSIDE",
         "retryable": false
       }

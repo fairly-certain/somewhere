@@ -237,7 +237,7 @@ impl Unverified {
                 "AWS rejected this session; run sw aws login, then sw aws sync --all.".into(),
             ),
             Sts::Unreachable => SessionState::Unreachable(
-                "Forge cannot reach STS to verify the AWS credentials; check network access."
+                "Somewhere cannot reach STS to verify the AWS credentials; check network access."
                     .into(),
             ),
         };
@@ -284,7 +284,7 @@ impl Session {
                 "Somewhere copies a temporary AWS session into your machines. Set aws.profile to the session profile, and aws.login_command to the helper that asks for your MFA code, in config.toml.".to_owned()
             }
             SessionState::Unreachable(_) => format!(
-                "Forge could not check the session in {}. Check that the credentials source and the network are reachable; logging in again will not help until they are.",
+                "Somewhere could not check the session in {}. Check that the credentials source and the network are reachable; logging in again will not help until they are.",
                 self.profile
             ),
             SessionState::Missing(_) | SessionState::Invalid(_) | SessionState::Expired { .. } => {
@@ -364,12 +364,12 @@ impl AwsSource {
         let unreachable = || {
             if self.ssh.is_some() {
                 SourceRead::Unreachable(
-                    "Forge cannot reach the AWS credentials source over SSH; check the connection."
+                    "Somewhere cannot reach the AWS credentials source over SSH; check the connection."
                         .into(),
                 )
             } else {
                 SourceRead::Unreachable(
-                    "Forge cannot read the AWS credentials file on this host; check Python 3 and the file's permissions."
+                    "Somewhere cannot read the AWS credentials file on this host; check Python 3 and the file's permissions."
                         .into(),
                 )
             }
@@ -413,7 +413,7 @@ impl AwsSource {
 /// Reads the script's JSON, refusing permanent keys and incomplete profiles.
 fn decode(stdout: &[u8]) -> SourceRead {
     match serde_json::from_slice::<Credentials>(stdout) {
-        Err(_) => SourceRead::Invalid("Forge cannot read the selected AWS profile.".into()),
+        Err(_) => SourceRead::Invalid("Somewhere cannot read the selected AWS profile.".into()),
         Ok(c) if c.access_key.is_empty() || c.secret_key.is_empty() || c.token.is_empty() => {
             SourceRead::Invalid(
                 "The selected profile must hold temporary access keys and a session token; run sw aws login."

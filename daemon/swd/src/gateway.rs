@@ -35,7 +35,7 @@ sw_verb::variants! {
     StartVerb = "gateway.start.v1", IdempotentWrite,
         Described::new("Use the direct route when available, otherwise open the SSH gateway through the Mac.", GUIDANCE);
     StopVerb = "gateway.stop.v1", IdempotentWrite,
-        Described::new("Close Forge's SSH gateway master.", GUIDANCE);
+        Described::new("Close Somewhere's SSH gateway master.", GUIDANCE);
 }
 
 pub const STATUS_CAPABILITY: &str = StatusVerb::NAME;

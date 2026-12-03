@@ -159,7 +159,7 @@ impl Interactive for AwsLogin {
                     )
                 } else {
                     format!(
-                        "Forge copies a temporary AWS session into your machines, and the session in {profile} is {state}."
+                        "Somewhere copies a temporary AWS session into your machines, and the session in {profile} is {state}."
                     )
                 };
                 Ok(Answer::Ask(InteractionRequest {
@@ -167,7 +167,7 @@ impl Interactive for AwsLogin {
                     subject: format!("aws:{profile}"),
                     account: Some("aws".into()),
                     purpose: format!(
-                        "{lead} Run sw aws login in a terminal: the login helper asks for your MFA code there, and Forge never sees it."
+                        "{lead} Run sw aws login in a terminal: the login helper asks for your MFA code there, and Somewhere never sees it."
                     ),
                     place: Place::Terminal,
                     consumer: None,
@@ -253,7 +253,7 @@ impl Interactive for GcloudLogin {
                 let lead = if again {
                     "The sign-in you reported did not leave gcloud signed in, so it is asked again."
                 } else {
-                    "Forge starts, stops and reads the cloud gateway's machine with gcloud, which is not signed in."
+                    "Somewhere starts, stops and reads the cloud gateway's machine with gcloud, which is not signed in."
                 };
                 Ok(Answer::Ask(InteractionRequest {
                     kind: InteractionKind::BrowserSignIn,

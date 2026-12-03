@@ -263,7 +263,7 @@ pub fn register(
         (
             INSTALL_CAPABILITY,
             Op::Install,
-            "Remove the old per-user Apple web proxy LaunchAgent; forged itself serves the web proxy.",
+            "Remove the old per-user Apple web proxy LaunchAgent; swd itself serves the web proxy.",
             Some("install"),
             EMPTY_INPUT,
         ),

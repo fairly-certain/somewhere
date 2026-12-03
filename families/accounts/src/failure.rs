@@ -46,7 +46,7 @@ pub(crate) enum AccountsFailure {
     Unreadable(#[from] Unreadable),
     #[error(r#"the arguments are {{"account": ID, "values": {{name: value}}, "secret": field}}"#)]
     SetArguments,
-    #[error("no account {account:?} is known to Forge")]
+    #[error("no account {account:?} is known to Somewhere")]
     UnknownAccount { account: String },
     #[error("{account} has no field {field:?}")]
     NoField { account: String, field: String },

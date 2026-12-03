@@ -195,7 +195,7 @@ pub(crate) fn undo(
         }),
         UndoAt::Irreversible { remains } => {
             let message = format!(
-                "{} cannot be undone by Forge: {} declares no compensation.",
+                "{} cannot be undone by Somewhere: {} declares no compensation.",
                 record.id, record.capability
             );
             let hint = format!(
@@ -213,7 +213,7 @@ pub(crate) fn undo(
             record,
             reason::SW_UNDO_NO_EFFECT,
             format!("{} has no effect to compensate: {why}.", record.id),
-            "Nothing it did remains for Forge to reverse.".into(),
+            "Nothing it did remains for Somewhere to reverse.".into(),
             "none".into(),
         )),
         UndoAt::Underivable { by, why } => Err(Refusal::new(

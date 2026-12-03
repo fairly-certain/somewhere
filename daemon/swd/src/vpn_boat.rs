@@ -56,7 +56,7 @@ pub const STATUS_CAPABILITY: &str = StatusVerb::NAME;
 const REASON_FAILED: Reason = Reason::new("SW_VPN_BOAT_FAILED");
 const REASON_INVALID: Reason = sw_kernel::reason::SW_INTENT_ARGUMENTS;
 
-const SANDBOX_INPUT: &str = r#"{"type":"object","properties":{"sandbox":{"type":"string","description":"Boat sandbox name to enrol, inspect, or remove"},"target":{"type":"string","description":"Optional work VPN gateway Tailscale DNS target"},"config_path":{"type":"string","description":"Optional path to forge.yaml"}},"required":["sandbox"],"additionalProperties":false}"#;
+const SANDBOX_INPUT: &str = r#"{"type":"object","properties":{"sandbox":{"type":"string","description":"Boat sandbox name to enrol, inspect, or remove"},"target":{"type":"string","description":"Optional work VPN gateway Tailscale DNS target"},"config_path":{"type":"string","description":"Optional path to config.toml"}},"required":["sandbox"],"additionalProperties":false}"#;
 const KEY_INPUT: &str = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
 const OAUTH_INPUT: &str = r#"{"type":"object","properties":{"client_id":{"type":"string","description":"Tailscale OAuth client ID for Boat sandbox enrolment"}},"required":["client_id"],"additionalProperties":false}"#;
 const PRUNE_INPUT: &str = r#"{"type":"object","properties":{"dry_run":{"type":"boolean","description":"List stale Boat sandbox devices without deleting them"}},"additionalProperties":false}"#;
@@ -154,7 +154,7 @@ impl Execute for Handler {
             match self.op {
                 Op::Key | Op::OAuth => Err(err_failed(
                     REASON_FAILED,
-                    "secret-bearing Boat credentials must run through forged's interaction flow"
+                    "secret-bearing Boat credentials must run through swd's interaction flow"
                         .into(),
                 )),
                 Op::Enrol | Op::Status | Op::Remove => {
@@ -223,7 +223,7 @@ impl Execute for Handler {
                         kind: InteractionKind::CodeEntry,
                         subject: "vpn-boat:key".into(),
                         account: Some("tag:forge-boat".into()),
-                        purpose: "Enter the reusable tag:forge-boat Tailscale auth key; it travels once to the Keychain and is never written to Forge's log.".into(),
+                        purpose: "Enter the reusable tag:forge-boat Tailscale auth key; it travels once to the Keychain and is never written to Somewhere's log.".into(),
                         place: Place::App,
                         consumer: Some("vpn-boat".into()),
                         secret_path: SecretPath::RequestBodyOnce,
@@ -259,7 +259,7 @@ impl Execute for Handler {
                         kind: InteractionKind::CodeEntry,
                         subject: "vpn-boat:oauth".into(),
                         account: Some(args.client_id.clone()),
-                        purpose: "Enter the Tailscale OAuth client secret for Boat sandboxes; it travels once to the Keychain and is never written to Forge's log.".into(),
+                        purpose: "Enter the Tailscale OAuth client secret for Boat sandboxes; it travels once to the Keychain and is never written to Somewhere's log.".into(),
                         place: Place::App,
                         consumer: Some("vpn-boat".into()),
                         secret_path: SecretPath::RequestBodyOnce,
@@ -392,7 +392,7 @@ pub fn register(composer: &mut Composer, runner: Arc<dyn ProcessRunner>) -> Resu
                     "target".into(),
                     "Optional work VPN gateway Tailscale DNS target.".into(),
                 ),
-                ("config_path".into(), "Optional path to forge.yaml.".into()),
+                ("config_path".into(), "Optional path to config.toml.".into()),
             ]),
             Op::Key => BTreeMap::new(),
             Op::OAuth => BTreeMap::from([(

@@ -456,7 +456,7 @@ fn describe_bundle_sync() -> Describe {
             name: "the modules View or updates View names the bundle".into(),
             detail: Some("Read sw://views/updates or sw://views/modules first.".into()),
         }],
-        example: Some(json!({"bundle": "forge-provider-hetzner", "version": "1.2.0", "dry_run": true})),
+        example: Some(json!({"bundle": "sw-provider-hetzner", "version": "1.2.0", "dry_run": true})),
         arguments: sw_kernel::describe::arguments(&[
             ("bundle", "Bundle identifier to synchronize."),
             ("version", "Target bundle version."),

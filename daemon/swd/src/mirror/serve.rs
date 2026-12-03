@@ -88,7 +88,8 @@ fn parse_bridge_v4(address: &str) -> Result<(Ipv4Addr, String, String), EffectEr
     let ip: Ipv4Addr = address.trim().parse().map_err(|_| {
         err_failed(
             REASON_FAILED,
-            "the Forge bridge address must be an IPv4 address; set firecracker.host_address".into(),
+            "the Somewhere bridge address must be an IPv4 address; set firecracker.host_address"
+                .into(),
         )
     })?;
     let [a, b, c, _] = ip.octets();
@@ -143,7 +144,7 @@ impl MirrorServe {
         if cfg!(not(target_os = "linux")) {
             return Err(err_failed(
                 REASON_UNSUPPORTED,
-                "serving mirrors needs a Linux host with systemd user units and the Forge bridge"
+                "serving mirrors needs a Linux host with systemd user units and the Somewhere bridge"
                     .into(),
             ));
         }
@@ -304,14 +305,14 @@ pub(crate) fn register(
     decl.timeout = SERVE_TIMEOUT;
     decl.publishes = vec!["operation".into()];
     decl.describe = Describe {
-        summary: "Install, restart, or remove the systemd user unit serving host Git mirrors read-only on the Forge bridge.".into(),
+        summary: "Install, restart, or remove the systemd user unit serving host Git mirrors read-only on the Somewhere bridge.".into(),
         use_when: Some("Never directly: invoked by sw host mirror serve to manage the bridge git-daemon unit.".into()),
         avoid_when: None,
         prerequisites: Vec::new(),
         example: Some(json!({"address": "172.31.240.1"})),
         arguments: BTreeMap::from([
             ("remove".into(), "Stop and remove the systemd user unit; mirrors stay on disk.".into()),
-            ("address".into(), "Forge bridge IPv4 address (firecracker.host_address).".into()),
+            ("address".into(), "Somewhere bridge IPv4 address (firecracker.host_address).".into()),
         ]),
         cli: Some(CliHint {
             path: Some(vec!["host".into(), "mirror".into(), "serve".into()]),

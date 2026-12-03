@@ -126,7 +126,7 @@ pub(crate) fn of(capability: &str) -> Describe {
         crate::INVENTORY => {
             d.summary = "Read one provider instance's machines into the machines View.".into();
             d.use_when =
-                Some("The machines View is stale, or a machine changed outside Forge.".into());
+                Some("The machines View is stale, or a machine changed outside Somewhere.".into());
             d.example = Some(json!({"instance": "local"}));
             d.arguments = arguments(&[(
                 "instance",

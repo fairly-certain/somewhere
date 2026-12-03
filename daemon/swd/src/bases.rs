@@ -26,9 +26,9 @@ pub const SELECT_CAPABILITY: &str = "machine.base.select.v1"; // ast-grep-ignore
 const REASON_UNSUPPORTED: Reason = Reason::new("SW_BASE_UNSUPPORTED");
 const REASON_FAILED: Reason = Reason::new("SW_BASE_FAILED");
 
-const STATUS_INPUT: &str = r#"{"type":"object","properties":{"check_remotes":{"type":"boolean","description":"Also compare local base inputs against remote Git branches"},"config_path":{"type":"string","description":"Optional path to forge.yaml"}},"additionalProperties":false}"#;
-const HISTORY_INPUT: &str = r#"{"type":"object","properties":{"config_path":{"type":"string","description":"Optional path to forge.yaml"}},"additionalProperties":false}"#;
-const SELECT_INPUT: &str = r#"{"type":"object","properties":{"generation_id":{"type":"string","description":"Sealed base generation identifier to activate"},"config_path":{"type":"string","description":"Optional path to forge.yaml"}},"required":["generation_id"],"additionalProperties":false}"#;
+const STATUS_INPUT: &str = r#"{"type":"object","properties":{"check_remotes":{"type":"boolean","description":"Also compare local base inputs against remote Git branches"},"config_path":{"type":"string","description":"Optional path to config.toml"}},"additionalProperties":false}"#;
+const HISTORY_INPUT: &str = r#"{"type":"object","properties":{"config_path":{"type":"string","description":"Optional path to config.toml"}},"additionalProperties":false}"#;
+const SELECT_INPUT: &str = r#"{"type":"object","properties":{"generation_id":{"type":"string","description":"Sealed base generation identifier to activate"},"config_path":{"type":"string","description":"Optional path to config.toml"}},"required":["generation_id"],"additionalProperties":false}"#;
 const SUMMARY_OUTPUT: &str = r#"{"type":"object","properties":{"generation_id":{"type":"string"},"source_kind":{"type":"string"},"state":{"type":"string"}}}"#;
 const HISTORY_OUTPUT: &str = r#"{"type":"object","properties":{"history":{"type":"array"}}}"#;
 
@@ -314,17 +314,17 @@ pub fn register(composer: &mut Composer, runner: Arc<dyn ProcessRunner>) -> Resu
                         "check_remotes".into(),
                         "Also compare local base inputs against remote Git branches.".into(),
                     ),
-                    ("config_path".into(), "Optional path to forge.yaml.".into()),
+                    ("config_path".into(), "Optional path to config.toml.".into()),
                 ]),
                 Op::History => {
-                    BTreeMap::from([("config_path".into(), "Optional path to forge.yaml.".into())])
+                    BTreeMap::from([("config_path".into(), "Optional path to config.toml.".into())])
                 }
                 Op::Select => BTreeMap::from([
                     (
                         "generation_id".into(),
                         "Sealed base generation identifier to activate.".into(),
                     ),
-                    ("config_path".into(), "Optional path to forge.yaml.".into()),
+                    ("config_path".into(), "Optional path to config.toml.".into()),
                 ]),
             },
             cli: Some(CliHint {

@@ -194,17 +194,17 @@ pub fn declaration(
     decl.publishes = vec!["modules".into(), "operation".into()];
     decl.describe = Describe {
         summary: "Upgrade or roll back an installed bundle generation with signature verification, conformance gating, in-flight drain, and health-probed hot-swap.".into(),
-        use_when: Some("Never directly: invoked by sw provider update and Forge Doctor remediations to hot-swap or roll back a bundle generation safely.".into()),
+        use_when: Some("Never directly: invoked by sw provider update and Somewhere Doctor remediations to hot-swap or roll back a bundle generation safely.".into()),
         avoid_when: Some("When reading bundle state: read sw://views/modules instead.".into()),
         prerequisites: vec![Prerequisite {
-            name: "bundle_registries configured in forge.yaml, or .previous/ backup for rollback".into(),
+            name: "bundle_registries configured in config.toml, or .previous/ backup for rollback".into(),
             detail: Some("sw provider update and kernel.module.upgrade.v1 verify signatures and conformance before swapping".into()),
         }],
-        example: Some(json!({"bundle": "forge-doctor", "action": "upgrade"})),
+        example: Some(json!({"bundle": "sw-doctor", "action": "upgrade"})),
         arguments: sw_kernel::describe::arguments(&[
             ("bundle", "Bundle ID to upgrade or roll back."),
             ("action", "upgrade (default) or rollback."),
-            ("registry", "Optional named registry from forge.yaml bundle_registries."),
+            ("registry", "Optional named registry from config.toml bundle_registries."),
             ("reference", "Optional OCI/mirror/file reference overriding desired config."),
             ("version", "Optional target version."),
             ("digest", "Optional expected bundle_generation sha256:<64-hex>."),

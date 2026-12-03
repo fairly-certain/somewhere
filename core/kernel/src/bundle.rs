@@ -796,7 +796,7 @@ fn generation_of(
         refused(
             reason::SW_MODULE_UNKNOWN,
             message,
-            "Read the modules View and the bundles installed beside forge.yaml.",
+            "Read the modules View and the bundles installed beside config.toml.",
         )
     };
     let digest = match &arguments.digest {
@@ -1041,7 +1041,7 @@ pub(crate) fn capabilities(
     let described = |summary: &str, use_when: &str| crate::describe::Describe {
         summary: summary.into(),
         use_when: Some(use_when.into()),
-        example: Some(json!({"bundle": "forge-test-connector"})),
+        example: Some(json!({"bundle": "sw-test-connector"})),
         arguments: crate::describe::arguments(&[
             ("bundle", "The bundle's ID, as the modules View lists it."),
             (

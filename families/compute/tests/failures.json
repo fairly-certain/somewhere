@@ -1914,7 +1914,7 @@
             }
           ],
           "code": "no-compensation",
-          "hint": "Nothing it did remains for Forge to reverse.",
+          "hint": "Nothing it did remains for Somewhere to reverse.",
           "message": "{LATE} has no effect to compensate: the apply admitted nothing, so there is nothing to release.",
           "reason": "SW_UNDO_NO_EFFECT",
           "retryable": false,

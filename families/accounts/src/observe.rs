@@ -28,7 +28,7 @@ impl Verb for ObserveAccounts {
 
     fn describe() -> Described {
         Described::new(
-            "Check every account Forge uses, GitLab, Jenkins and the rest, into the accounts View.",
+            "Check every account Somewhere uses, GitLab, Jenkins and the rest, into the accounts View.",
             "Never directly: the daemon reads it on its schedule; read sw://views/accounts.",
         )
         .example(json!({}))

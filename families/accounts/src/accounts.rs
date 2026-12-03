@@ -135,19 +135,19 @@ impl Service {
     fn help(self) -> Option<&'static str> {
         Some(match self {
             Service::Gitlab => {
-                "Forge reads GitLab pipelines to find branch builds. Create a personal access token with the read_api scope in GitLab, under Preferences, Access tokens."
+                "Somewhere reads GitLab pipelines to find branch builds. Create a personal access token with the read_api scope in GitLab, under Preferences, Access tokens."
             }
             Service::Jenkins => {
                 "Somewhere authenticates configured service integrations as you. Create an API token in Jenkins under your name, Configure, API Token."
             }
             Service::Github => {
-                "Forge uses the GitHub CLI's sign-in for repositories and pull requests. gh keeps its own token; GH_TOKEN in the environment wins over it."
+                "Somewhere uses the GitHub CLI's sign-in for repositories and pull requests. gh keeps its own token; GH_TOKEN in the environment wins over it."
             }
             Service::Youtrack => {
-                "Forge uses the YouTrack CLI's sign-in for issues. The CLI keeps a permanent token for each instance; YOUTRACK_TOKEN in the environment wins over it."
+                "Somewhere uses the YouTrack CLI's sign-in for issues. The CLI keeps a permanent token for each instance; YOUTRACK_TOKEN in the environment wins over it."
             }
             Service::Gcloud => {
-                "Forge starts, stops and reads the cloud gateway's machine with gcloud, signed in as the Google account that owns its project. Only the cloud gateway needs it; a gateway on this Mac does not."
+                "Somewhere starts, stops and reads the cloud gateway's machine with gcloud, signed in as the Google account that owns its project. Only the cloud gateway needs it; a gateway on this Mac does not."
             }
             Service::Tailscale => {
                 "The work VPN gateway joins the tailnet and cleans up its node with a Tailscale OAuth client, created in the Tailscale admin console under Settings, OAuth clients."
@@ -335,7 +335,7 @@ fn problem(service: Service, state: &AccountState, message: &str) -> Value {
         return json!({
             "code": "failed",
             "message": message,
-            "hint": format!("Forge could not reach {title}. Check the network or the work VPN, then check again."),
+            "hint": format!("Somewhere could not reach {title}. Check the network or the work VPN, then check again."),
         });
     }
     let (hint, action) = match service.kind() {
@@ -348,7 +348,7 @@ fn problem(service: Service, state: &AccountState, message: &str) -> Value {
         ),
         Kind::Token => (
             service.help().map_or_else(
-                || format!("Enter the {title} values, which Forge keeps in your chosen store and checks with {title}."),
+                || format!("Enter the {title} values, which Somewhere keeps in your chosen store and checks with {title}."),
                 str::to_owned,
             ),
             json!({"kind": "settings", "title": format!("Set up {title}"), "account": id, "args": ["accounts", "set", id]}),
@@ -641,7 +641,7 @@ impl Reach {
                 id: user.login,
                 url: format!("https://{host}"),
             }),
-            Err(_) => AccountState::Failed("gh returned a user Forge cannot read.".into()),
+            Err(_) => AccountState::Failed("gh returned a user Somewhere cannot read.".into()),
         }
     }
 
@@ -767,7 +767,7 @@ fn answered<T: for<'de> Deserialize<'de>>(
             answer.status
         ))),
         Ok(answer) => serde_json::from_slice(&answer.body).map_err(|_| {
-            AccountState::Failed("The service answered with JSON Forge cannot read.".into())
+            AccountState::Failed("The service answered with JSON Somewhere cannot read.".into())
         }),
     }
 }

@@ -191,7 +191,7 @@ impl Verb for GitObserve {
     fn describe() -> Described {
         Described::new(
             "Observes Git clones, worktrees, branches, dirty counts and upstream state on running machines into the claims View.",
-            "Never directly: forged runs this on its 30 s schedule and after workspace edits; read the claims View or machine-summary View instead.",
+            "Never directly: swd runs this on its 30 s schedule and after workspace edits; read the claims View or machine-summary View instead.",
         )
         .arguments(&[
             (

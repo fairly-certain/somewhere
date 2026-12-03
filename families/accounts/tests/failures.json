@@ -137,7 +137,7 @@
                 }
               ],
               "code": "failed",
-              "hint": "Forge uses the YouTrack CLI's sign-in for issues. The CLI keeps a permanent token for each instance; YOUTRACK_TOKEN in the environment wins over it.",
+              "hint": "Somewhere uses the YouTrack CLI's sign-in for issues. The CLI keeps a permanent token for each instance; YOUTRACK_TOKEN in the environment wins over it.",
               "message": "The YouTrack CLI, youtrack, is not installed."
             },
             "state": "missing",
@@ -171,7 +171,7 @@
                 }
               ],
               "code": "failed",
-              "hint": "Forge starts, stops and reads the cloud gateway's machine with gcloud, signed in as the Google account that owns its project. Only the cloud gateway needs it; a gateway on this Mac does not.",
+              "hint": "Somewhere starts, stops and reads the cloud gateway's machine with gcloud, signed in as the Google account that owns its project. Only the cloud gateway needs it; a gateway on this Mac does not.",
               "message": "The Google Cloud login for example@example.com has expired."
             },
             "state": "expired",
@@ -387,7 +387,7 @@
                 }
               ],
               "code": "failed",
-              "hint": "Forge uses the YouTrack CLI's sign-in for issues. The CLI keeps a permanent token for each instance; YOUTRACK_TOKEN in the environment wins over it.",
+              "hint": "Somewhere uses the YouTrack CLI's sign-in for issues. The CLI keeps a permanent token for each instance; YOUTRACK_TOKEN in the environment wins over it.",
               "message": "The YouTrack CLI, youtrack, is not installed."
             },
             "state": "missing",
@@ -421,7 +421,7 @@
                 }
               ],
               "code": "failed",
-              "hint": "Forge starts, stops and reads the cloud gateway's machine with gcloud, signed in as the Google account that owns its project. Only the cloud gateway needs it; a gateway on this Mac does not.",
+              "hint": "Somewhere starts, stops and reads the cloud gateway's machine with gcloud, signed in as the Google account that owns its project. Only the cloud gateway needs it; a gateway on this Mac does not.",
               "message": "The Google Cloud login for example@example.com has expired."
             },
             "state": "expired",
@@ -637,7 +637,7 @@
                 }
               ],
               "code": "failed",
-              "hint": "Forge uses the YouTrack CLI's sign-in for issues. The CLI keeps a permanent token for each instance; YOUTRACK_TOKEN in the environment wins over it.",
+              "hint": "Somewhere uses the YouTrack CLI's sign-in for issues. The CLI keeps a permanent token for each instance; YOUTRACK_TOKEN in the environment wins over it.",
               "message": "The YouTrack CLI, youtrack, is not installed."
             },
             "state": "missing",
@@ -671,7 +671,7 @@
                 }
               ],
               "code": "failed",
-              "hint": "Forge starts, stops and reads the cloud gateway's machine with gcloud, signed in as the Google account that owns its project. Only the cloud gateway needs it; a gateway on this Mac does not.",
+              "hint": "Somewhere starts, stops and reads the cloud gateway's machine with gcloud, signed in as the Google account that owns its project. Only the cloud gateway needs it; a gateway on this Mac does not.",
               "message": "The Google Cloud login for example@example.com has expired."
             },
             "state": "expired",
@@ -887,7 +887,7 @@
                 }
               ],
               "code": "failed",
-              "hint": "Forge uses the YouTrack CLI's sign-in for issues. The CLI keeps a permanent token for each instance; YOUTRACK_TOKEN in the environment wins over it.",
+              "hint": "Somewhere uses the YouTrack CLI's sign-in for issues. The CLI keeps a permanent token for each instance; YOUTRACK_TOKEN in the environment wins over it.",
               "message": "The YouTrack CLI, youtrack, is not installed."
             },
             "state": "missing",
@@ -919,7 +919,7 @@
                 }
               ],
               "code": "failed",
-              "hint": "Forge starts, stops and reads the cloud gateway's machine with gcloud, signed in as the Google account that owns its project. Only the cloud gateway needs it; a gateway on this Mac does not.",
+              "hint": "Somewhere starts, stops and reads the cloud gateway's machine with gcloud, signed in as the Google account that owns its project. Only the cloud gateway needs it; a gateway on this Mac does not.",
               "message": "No Google Cloud login is active."
             },
             "state": "expired",
@@ -1338,7 +1338,7 @@
     "case": "set, an unknown account",
     "error": {
       "code": "failed",
-      "message": "no account \"nowhere\" is known to Forge",
+      "message": "no account \"nowhere\" is known to Somewhere",
       "reason": "SW_INTENT_ARGUMENTS",
       "retryable": false
     }
@@ -1347,7 +1347,7 @@
     "case": "set, an unknown account, fallback",
     "error": {
       "code": "failed",
-      "message": "no account \"nowhere\" is known to Forge",
+      "message": "no account \"nowhere\" is known to Somewhere",
       "reason": "SW_INTENT_ARGUMENTS",
       "retryable": false
     }
@@ -1588,7 +1588,7 @@
       "expiry": "10m",
       "kind": "CodeEntry",
       "place": "App",
-      "purpose": "Forge keeps the Access token (read_api) for gitlab in your 1password store and checks it with the service. Enter it here; it goes once to the store and is never written to Forge's log.",
+      "purpose": "Somewhere keeps the Access token (read_api) for gitlab in your 1password store and checks it with the service. Enter it here; it goes once to the store and is never written to Somewhere's log.",
       "request": "gitlab/token",
       "secret_path": "RequestBodyOnce",
       "subject": "account:gitlab"
@@ -1603,7 +1603,7 @@
       "expiry": "10m",
       "kind": "CodeEntry",
       "place": "App",
-      "purpose": "Forge keeps the Access token (read_api) for gitlab in your 1password store and checks it with the service. Enter it here; it goes once to the store and is never written to Forge's log.",
+      "purpose": "Somewhere keeps the Access token (read_api) for gitlab in your 1password store and checks it with the service. Enter it here; it goes once to the store and is never written to Somewhere's log.",
       "request": "gitlab/token",
       "secret_path": "RequestBodyOnce",
       "subject": "account:gitlab"
@@ -1618,7 +1618,7 @@
       "expiry": "10m",
       "kind": "CodeEntry",
       "place": "App",
-      "purpose": "Forge keeps the Access token (read_api) for gitlab in your 1password store and checks it with the service. Enter it here; it goes once to the store and is never written to Forge's log. The earlier answer did not reach the store, so it is asked again.",
+      "purpose": "Somewhere keeps the Access token (read_api) for gitlab in your 1password store and checks it with the service. Enter it here; it goes once to the store and is never written to Somewhere's log. The earlier answer did not reach the store, so it is asked again.",
       "request": "gitlab/token",
       "secret_path": "RequestBodyOnce",
       "subject": "account:gitlab"
@@ -1766,7 +1766,7 @@
               }
             ],
             "code": "failed",
-            "hint": "Forge starts, stops and reads the cloud gateway's machine with gcloud, signed in as the Google account that owns its project. Only the cloud gateway needs it; a gateway on this Mac does not.",
+            "hint": "Somewhere starts, stops and reads the cloud gateway's machine with gcloud, signed in as the Google account that owns its project. Only the cloud gateway needs it; a gateway on this Mac does not.",
             "message": "The Google Cloud login for example@example.com has expired."
           },
           "state": "expired",
@@ -1815,7 +1815,7 @@
               }
             ],
             "code": "failed",
-            "hint": "Forge starts, stops and reads the cloud gateway's machine with gcloud, signed in as the Google account that owns its project. Only the cloud gateway needs it; a gateway on this Mac does not.",
+            "hint": "Somewhere starts, stops and reads the cloud gateway's machine with gcloud, signed in as the Google account that owns its project. Only the cloud gateway needs it; a gateway on this Mac does not.",
             "message": "No Google Cloud login is active."
           },
           "state": "expired",
@@ -1853,7 +1853,7 @@
       "expiry": "15m",
       "kind": "Mfa",
       "place": "Terminal",
-      "purpose": "Forge copies a temporary AWS session into your machines, and the session in gate is expired. Run sw aws login in a terminal: the login helper asks for your MFA code there, and Forge never sees it.",
+      "purpose": "Somewhere copies a temporary AWS session into your machines, and the session in gate is expired. Run sw aws login in a terminal: the login helper asks for your MFA code there, and Somewhere never sees it.",
       "request": "gate",
       "secret_path": "StaysWithTool",
       "subject": "aws:gate"
@@ -1868,7 +1868,7 @@
       "expiry": "15m",
       "kind": "Mfa",
       "place": "Terminal",
-      "purpose": "Forge copies a temporary AWS session into your machines, and the session in gate is expired. Run sw aws login in a terminal: the login helper asks for your MFA code there, and Forge never sees it.",
+      "purpose": "Somewhere copies a temporary AWS session into your machines, and the session in gate is expired. Run sw aws login in a terminal: the login helper asks for your MFA code there, and Somewhere never sees it.",
       "request": "gate",
       "secret_path": "StaysWithTool",
       "subject": "aws:gate"
@@ -1883,7 +1883,7 @@
       "expiry": "15m",
       "kind": "Mfa",
       "place": "Terminal",
-      "purpose": "The login you reported left the session in gate expired, so it is asked again. Run sw aws login in a terminal: the login helper asks for your MFA code there, and Forge never sees it.",
+      "purpose": "The login you reported left the session in gate expired, so it is asked again. Run sw aws login in a terminal: the login helper asks for your MFA code there, and Somewhere never sees it.",
       "request": "gate",
       "secret_path": "StaysWithTool",
       "subject": "aws:gate"
@@ -1898,7 +1898,7 @@
       "expiry": "15m",
       "kind": "Mfa",
       "place": "Terminal",
-      "purpose": "Forge copies a temporary AWS session into your machines, and the session in gate is expired. Run sw aws login in a terminal: the login helper asks for your MFA code there, and Forge never sees it.",
+      "purpose": "Somewhere copies a temporary AWS session into your machines, and the session in gate is expired. Run sw aws login in a terminal: the login helper asks for your MFA code there, and Somewhere never sees it.",
       "request": "gate",
       "secret_path": "StaysWithTool",
       "subject": "aws:gate"
@@ -1931,7 +1931,7 @@
       "expiry": "15m",
       "kind": "Mfa",
       "place": "Terminal",
-      "purpose": "Forge copies a temporary AWS session into your machines, and the session in gate is missing. Run sw aws login in a terminal: the login helper asks for your MFA code there, and Forge never sees it.",
+      "purpose": "Somewhere copies a temporary AWS session into your machines, and the session in gate is missing. Run sw aws login in a terminal: the login helper asks for your MFA code there, and Somewhere never sees it.",
       "request": "gate",
       "secret_path": "StaysWithTool",
       "subject": "aws:gate"
@@ -2078,7 +2078,7 @@
       "expiry": "15m",
       "kind": "BrowserSignIn",
       "place": "Browser",
-      "purpose": "Forge starts, stops and reads the cloud gateway's machine with gcloud, which is not signed in. Run sw accounts login gcloud in a terminal: your browser opens Google's sign-in page, where you sign in as example@example.com, the Google account that owns the cloud gateway's project. Enter that account's password there, not your computer's.",
+      "purpose": "Somewhere starts, stops and reads the cloud gateway's machine with gcloud, which is not signed in. Run sw accounts login gcloud in a terminal: your browser opens Google's sign-in page, where you sign in as example@example.com, the Google account that owns the cloud gateway's project. Enter that account's password there, not your computer's.",
       "request": "example@example.com",
       "secret_path": "StaysWithTool",
       "subject": "gcloud"
@@ -2093,7 +2093,7 @@
       "expiry": "15m",
       "kind": "BrowserSignIn",
       "place": "Browser",
-      "purpose": "Forge starts, stops and reads the cloud gateway's machine with gcloud, which is not signed in. Run sw accounts login gcloud in a terminal: your browser opens Google's sign-in page, where you sign in as example@example.com, the Google account that owns the cloud gateway's project. Enter that account's password there, not your computer's.",
+      "purpose": "Somewhere starts, stops and reads the cloud gateway's machine with gcloud, which is not signed in. Run sw accounts login gcloud in a terminal: your browser opens Google's sign-in page, where you sign in as example@example.com, the Google account that owns the cloud gateway's project. Enter that account's password there, not your computer's.",
       "request": "example@example.com",
       "secret_path": "StaysWithTool",
       "subject": "gcloud"
@@ -2123,7 +2123,7 @@
       "expiry": "15m",
       "kind": "BrowserSignIn",
       "place": "Browser",
-      "purpose": "Forge starts, stops and reads the cloud gateway's machine with gcloud, which is not signed in. Run sw accounts login gcloud in a terminal: your browser opens Google's sign-in page, where you sign in as the Google account that owns the cloud gateway's project. Enter that account's password there, not your computer's.",
+      "purpose": "Somewhere starts, stops and reads the cloud gateway's machine with gcloud, which is not signed in. Run sw accounts login gcloud in a terminal: your browser opens Google's sign-in page, where you sign in as the Google account that owns the cloud gateway's project. Enter that account's password there, not your computer's.",
       "request": null,
       "secret_path": "StaysWithTool",
       "subject": "gcloud"
@@ -2138,7 +2138,7 @@
       "expiry": "15m",
       "kind": "BrowserSignIn",
       "place": "Browser",
-      "purpose": "Forge starts, stops and reads the cloud gateway's machine with gcloud, which is not signed in. Run sw accounts login gcloud in a terminal: your browser opens Google's sign-in page, where you sign in as the Google account that owns the cloud gateway's project. Enter that account's password there, not your computer's.",
+      "purpose": "Somewhere starts, stops and reads the cloud gateway's machine with gcloud, which is not signed in. Run sw accounts login gcloud in a terminal: your browser opens Google's sign-in page, where you sign in as the Google account that owns the cloud gateway's project. Enter that account's password there, not your computer's.",
       "request": null,
       "secret_path": "StaysWithTool",
       "subject": "gcloud"
@@ -2733,7 +2733,7 @@
     "case": "secrets, set: a secret in account (echoed on main)",
     "error": {
       "code": "failed",
-      "message": "no account \"glpat-echo-account\" is known to Forge",
+      "message": "no account \"glpat-echo-account\" is known to Somewhere",
       "reason": "SW_INTENT_ARGUMENTS",
       "retryable": false
     }
@@ -2742,7 +2742,7 @@
     "case": "secrets, set: a secret in account (echoed on main), fallback",
     "error": {
       "code": "failed",
-      "message": "no account \"glpat-echo-account\" is known to Forge",
+      "message": "no account \"glpat-echo-account\" is known to Somewhere",
       "reason": "SW_INTENT_ARGUMENTS",
       "retryable": false
     }
@@ -2865,7 +2865,7 @@
               }
             ],
             "code": "failed",
-            "hint": "Forge reads GitLab pipelines to find branch builds. Create a personal access token with the read_api scope in GitLab, under Preferences, Access tokens.",
+            "hint": "Somewhere reads GitLab pipelines to find branch builds. Create a personal access token with the read_api scope in GitLab, under Preferences, Access tokens.",
             "message": "Rejected by the service."
           },
           "state": "rejected",

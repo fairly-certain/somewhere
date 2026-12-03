@@ -141,7 +141,7 @@ fn describe() -> Describe {
     Describe {
         summary: "Snooze a pending cross-device decision across the fleet by recording a snooze:<operation> row in the updates View.".into(),
         use_when: Some(
-            "Never directly: invoked when an operator snoozes a decision in the Forge Web UI or client; read sw://views/updates.".into(),
+            "Never directly: invoked when an operator snoozes a decision in the Somewhere Web UI or client; read sw://views/updates.".into(),
         ),
         avoid_when: Some("The decision has already been approved, denied, or settled.".into()),
         prerequisites: vec![Prerequisite {

@@ -237,7 +237,7 @@ pub(crate) fn capability() -> Result<CapabilityDecl, RegistryError> {
             ),
             (
                 "ceiling",
-                "The ceiling's name: the rule file ceilings/<name>.yaml beside forge.yaml.",
+                "The ceiling's name: the rule file ceilings/<name>.yaml beside config.toml.",
             ),
             (
                 "expires",
@@ -488,7 +488,7 @@ pub(crate) fn admit(core: &Core, intent: &Intent, now: Timestamp) -> Result<(), 
             format!("no ceiling is named {}", arguments.ceiling),
         )
         .with_hint(format!(
-            "A ceiling is a rule file of layer ceiling at ceilings/{}.yaml beside forge.yaml, read when forged starts.",
+            "A ceiling is a rule file of layer ceiling at ceilings/{}.yaml beside config.toml, read when swd starts.",
             arguments.ceiling
         )));
     }

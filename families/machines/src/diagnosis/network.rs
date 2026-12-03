@@ -145,7 +145,7 @@ pub fn network(inputs: &NetworkInputs) -> Diagnosis {
         "Connect the work VPN",
         sw_names::VPN_CONNECT_V1,
         "idempotent_write",
-        "The person enters the code where they act; Forge never takes it.",
+        "The person enters the code where they act; Somewhere never takes it.",
     );
     connect.prerequisites = vec!["the VPN gateway is set up".into()];
     let (unresolved, unreachable): (Vec<&str>, Vec<&str>) = match &inputs.routes {
