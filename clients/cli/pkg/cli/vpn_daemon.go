@@ -49,7 +49,7 @@ func (v *vpnOptions) connectThroughDaemon(cmd *cobra.Command, daemon daemonPaths
 			return contract.VPNStatus{}, err
 		}
 		op, _, _, err := access.submitRoot(ctx, vpnConnectCapability, key, false, map[string]any{})
-		if holder, _, pending := pendingRefusal(err); pending {
+		if holder, pending := pendingRefusal(err); pending {
 			id = holder
 		} else if err != nil {
 			return contract.VPNStatus{}, refusedAt(err)
@@ -86,6 +86,76 @@ func (v *vpnOptions) connectThroughDaemon(cmd *cobra.Command, daemon daemonPaths
 		return contract.VPNStatus{}, err
 	}
 	return vpnSettled(settled)
+}
+
+// connectProfileThroughDaemon connects one named multi-VPN profile via swd's
+// vpn.profile.connect.v1 Operation, prompting privately for a one-shot 2FA code
+// whenever the VPN driver asks for CodeEntry.
+func (v *vpnOptions) connectProfileThroughDaemon(cmd *cobra.Command, daemon daemonPaths, profileID string, source codeSource) (vpnProfileRow, error) {
+	ctx := cmd.Context()
+	access, err := daemon.open(cmd)
+	if err != nil {
+		return vpnProfileRow{}, err
+	}
+	client := access.client
+	authority, err := client.authority(ctx)
+	if err != nil {
+		return vpnProfileRow{}, refusedAt(err)
+	}
+	var id string
+	if row, found, err := client.pendingAsk(ctx, capability.VpnProfileConnectV1); err != nil {
+		return vpnProfileRow{}, refusedAt(err)
+	} else if found && (profileID == "" || (row.Interaction != nil && row.Interaction.Subject == "vpn:"+profileID)) {
+		id = row.Operation
+	} else {
+		key, err := newIntentKey()
+		if err != nil {
+			return vpnProfileRow{}, err
+		}
+		op, _, _, err := access.submitRoot(ctx, capability.VpnProfileConnectV1, key, false, map[string]any{"id": profileID})
+		if holder, pending := pendingRefusal(err); pending {
+			id = holder
+		} else if err != nil {
+			return vpnProfileRow{}, refusedAt(err)
+		} else {
+			id = op.ID
+		}
+	}
+	codes := 0
+	settled, err := client.followAnsweringPlan(ctx, id, authority, nil, func(op contract.Operation, attempt string, interaction *contract.Interaction) error {
+		if interaction == nil {
+			return v.answerAsk(cmd, client, op, attempt, source)
+		}
+		if source.attempt != "" && source.attempt != attempt {
+			return vpnFailure{contract.ErrorCodeAttemptSuperseded, errors.New("the code request has changed; check the status before sending another code"), nil}
+		}
+		if codes > 0 && (source.stdin || source.file != "") {
+			return vpnFailure{contract.ErrorCodeAuthenticationFailed, errors.New("server requested another fresh code; run connect again"), nil}
+		}
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "sw: %s\n", interaction.Purpose)
+		code, err := readCode(cmd, source)
+		if err != nil {
+			return vpnFailure{contract.ErrorCodeCodeRequired, err, nil}
+		}
+		codes++
+		err = client.answer(ctx, op.ID, attempt, map[string]any{"code": string(code)})
+		clear(code)
+		var refused *daemonRefusal
+		if errors.As(err, &refused) && refused.detail.Code == contract.ErrorCodeAttemptSuperseded {
+			return vpnFailure{contract.ErrorCodeAttemptSuperseded, errors.New("the code request has changed; check the status before sending another code"), nil}
+		}
+		return refusedAt(err)
+	})
+	if err != nil {
+		return vpnProfileRow{}, err
+	}
+	var out struct {
+		Profile vpnProfileRow `json:"profile"`
+	}
+	if err := settledResult(settled, &out); err != nil {
+		return vpnProfileRow{}, err
+	}
+	return out.Profile, nil
 }
 
 // answerAsk answers the Decision's ask a write by the person waits on, in the terminal;

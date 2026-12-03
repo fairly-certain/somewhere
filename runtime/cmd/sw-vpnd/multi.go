@@ -8,11 +8,26 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/user"
 	"path/filepath"
+	"strconv"
 
 	"github.com/fairly-certain/somewhere/runtime/internal/multivpn"
 	"gopkg.in/yaml.v3"
 )
+
+func resolveMultiHome() (string, int, error) {
+	if os.Geteuid() == 0 {
+		if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" && sudoUser != "root" {
+			if u, err := user.Lookup(sudoUser); err == nil {
+				uid, _ := strconv.Atoi(u.Uid)
+				return u.HomeDir, uid, nil
+			}
+		}
+	}
+	home, err := os.UserHomeDir()
+	return home, -1, err
+}
 
 // runMulti runs the simultaneous userspace multi-VPN daemon (`sw-vpnd multi`).
 func runMulti(ctx context.Context, args []string) error {
@@ -21,15 +36,20 @@ func runMulti(ctx context.Context, args []string) error {
 	socketPath := fs.String("socket", "", "Unix control socket path (overrides config)")
 	httpProxy := fs.String("http-proxy", "", "HTTP CONNECT proxy listen address (overrides config)")
 	socksProxy := fs.String("socks-proxy", "", "SOCKS5 proxy listen address (overrides config)")
+	noAutostart := fs.Bool("no-autostart", false, "Register profiles without auto-starting tunnels on boot")
+	clientUID := fs.Int("client-uid", -1, "Owner UID for the control socket when running as root (defaults to SUDO_UID)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	defaultHome, sudoUID, homeErr := resolveMultiHome()
+	if *clientUID < 0 && sudoUID >= 0 {
+		*clientUID = sudoUID
+	}
 	if *configPath == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return err
+		if homeErr != nil {
+			return homeErr
 		}
-		*configPath = filepath.Join(home, ".config", "somewhere", "vpns.yaml")
+		*configPath = filepath.Join(defaultHome, ".config", "somewhere", "vpns.yaml")
 	}
 	var cfg multivpn.MultiConfig
 	raw, err := os.ReadFile(*configPath)
@@ -52,11 +72,10 @@ func runMulti(ctx context.Context, args []string) error {
 		cfg.SocksProxy = *socksProxy
 	}
 	if cfg.ControlSock == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return err
+		if homeErr != nil {
+			return homeErr
 		}
-		cfg.ControlSock = filepath.Join(home, ".local", "state", "somewhere", "vpns", "control.sock")
+		cfg.ControlSock = filepath.Join(defaultHome, ".local", "state", "somewhere", "vpns", "control.sock")
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -68,7 +87,7 @@ func runMulti(ctx context.Context, args []string) error {
 		if err := mgr.Add(profile); err != nil {
 			return err
 		}
-		if profile.Enabled {
+		if profile.Enabled && !*noAutostart {
 			if _, err := mgr.Up(ctx, profile.ID); err != nil {
 				_, _ = fmt.Fprintf(os.Stderr, "vpn %s failed to start: %v\n", profile.ID, err)
 			}
@@ -96,7 +115,7 @@ func runMulti(ctx context.Context, args []string) error {
 		}
 		go func() { errCh <- multivpn.ServeSOCKS5(ctx, ln, mgr.DialContext) }()
 	}
-	go func() { errCh <- multivpn.ServeControl(ctx, cfg.ControlSock, mgr) }()
+	go func() { errCh <- multivpn.ServeControlWithOwner(ctx, cfg.ControlSock, *clientUID, mgr) }()
 
 	select {
 	case <-ctx.Done():

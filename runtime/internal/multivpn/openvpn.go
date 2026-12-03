@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -78,14 +79,41 @@ func StartOpenVPN(ctx context.Context, profile ProfileConfig) (Tunnel, error) {
 	}, nil
 }
 
+// findOpenVPNBinary resolves the openvpn executable from PATH and common Homebrew/system
+// directories (macOS launchd agents do not inherit /opt/homebrew/sbin on PATH).
+func findOpenVPNBinary() (string, error) {
+	if bin, err := exec.LookPath("openvpn"); err == nil {
+		return bin, nil
+	}
+	candidates := []string{
+		"/opt/homebrew/sbin/openvpn",
+		"/opt/homebrew/bin/openvpn",
+		"/usr/local/sbin/openvpn",
+		"/usr/local/bin/openvpn",
+		"/usr/local/libexec/sw-vpn/openvpn",
+		"/usr/sbin/openvpn",
+		"/usr/bin/openvpn",
+		"/sbin/openvpn",
+	}
+	for _, cand := range candidates {
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return cand, nil
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		return "", errors.New("openvpn binary not found (install with: brew install openvpn)")
+	}
+	return "", errors.New("openvpn binary not found on PATH or standard system paths (install openvpn)")
+}
+
 func startManagedOpenVPN(ctx context.Context, profile ProfileConfig) (Tunnel, error) {
 	cfgPath := strings.TrimSpace(profile.ConfigFile)
 	if _, err := os.Stat(cfgPath); err != nil {
 		return nil, fmt.Errorf("vpn %q: openvpn config %s: %w", profile.ID, cfgPath, err)
 	}
-	bin, err := exec.LookPath("openvpn")
+	bin, err := findOpenVPNBinary()
 	if err != nil {
-		return nil, fmt.Errorf("vpn %q: openvpn binary not found on PATH: %w", profile.ID, err)
+		return nil, fmt.Errorf("vpn %q: %w", profile.ID, err)
 	}
 
 	sockDir := profile.StateDir
@@ -109,12 +137,14 @@ func startManagedOpenVPN(ctx context.Context, profile ProfileConfig) (Tunnel, er
 		"--verb", "3",
 	}
 	var errBuf strings.Builder
+	outCapture := &cappedWriter{b: &errBuf, limit: 16384}
 	procDone := make(chan error, 1)
 	go func() {
 		_, runErr := (runner.ExecRunner{}).Run(runCtx, runner.Command{
 			Name:   bin,
 			Args:   args,
-			Stderr: &cappedWriter{b: &errBuf, limit: 8192},
+			Stdout: outCapture,
+			Stderr: outCapture,
 		})
 		procDone <- runErr
 	}()
@@ -141,15 +171,12 @@ func startManagedOpenVPN(ctx context.Context, profile ProfileConfig) (Tunnel, er
 	if err != nil {
 		cancel()
 		_ = os.Remove(mgmtSock)
-		detail := strings.TrimSpace(errBuf.String())
-		if detail != "" {
-			return nil, fmt.Errorf("vpn %q: openvpn management socket failed: %w (%s)", profile.ID, err, detail)
-		}
-		return nil, fmt.Errorf("vpn %q: openvpn management socket failed: %w", profile.ID, err)
+		detail := formatOpenVPNFailure(outCapture.String(), err.Error(), bin)
+		return nil, fmt.Errorf("vpn %q: openvpn management socket failed (%s): %w", profile.ID, detail, err)
 	}
 	t.mgmtConn = conn
 	go t.runManagementLoop(conn)
-	go t.waitProcess(procDone, &errBuf)
+	go t.waitProcess(procDone, outCapture, bin)
 	return t, nil
 }
 
@@ -204,7 +231,7 @@ func (o *OpenVPNTunnel) handleMgmtLine(line string) {
 		o.status.State = StateAuthFailed
 		o.status.AttemptID = ""
 		o.status.ChallengePrompt = ""
-		o.status.Problem = "OpenVPN authentication failed — check credentials or enter a fresh 2FA code"
+		o.status.Problem = "OpenVPN authentication failed — check credentials, enter a fresh 2FA code, or switch 2FA mode in Edit"
 		o.status.UpdatedAt = time.Now().UTC()
 		o.mu.Unlock()
 	}
@@ -235,7 +262,9 @@ func (o *OpenVPNTunnel) handleStateLine(line string) {
 			o.status.State = StateConnecting
 		}
 	case "EXITING":
-		if !o.closed && o.status.State != StateAuthFailed {
+		// Defer terminal failed/disconnected classification to waitProcess so
+		// stdout/stderr diagnostics (e.g. utun permission errors) are captured first.
+		if o.closed {
 			o.status.State = StateDisconnected
 		}
 	}
@@ -261,7 +290,19 @@ func (o *OpenVPNTunnel) handleAuthPrompt(line string) {
 
 	auth := o.loadAuth()
 	mfa := strings.ToLower(strings.TrimSpace(o.profile.MFAMode))
-	if mfa == "otp_prompt" || mfa == "static_challenge" {
+	// Prompt for a one-shot 2FA/OTP code when explicitly configured, OR in auto mode
+	// when a username is saved with no static password (common for OTP-as-password VPNs).
+	needsOTP := mfa == "otp_prompt" || mfa == "static_challenge" ||
+		((mfa == "" || mfa == "auto") && auth.Username != "" && auth.Password == "")
+	if needsOTP {
+		if auth.Username == "" {
+			o.mu.Lock()
+			o.status.State = StateAuthFailed
+			o.status.Problem = "OpenVPN requires a username — click Edit on this profile to save your VPN username"
+			o.status.UpdatedAt = time.Now().UTC()
+			o.mu.Unlock()
+			return
+		}
 		o.mu.Lock()
 		o.pendingKind = "auth_otp"
 		o.status.State = StateNeedsCode
@@ -281,7 +322,7 @@ func (o *OpenVPNTunnel) handleAuthPrompt(line string) {
 
 	o.mu.Lock()
 	o.status.State = StateAuthFailed
-	o.status.Problem = "OpenVPN requested Auth credentials but none are saved for this profile"
+	o.status.Problem = "OpenVPN requires a username — click Edit on this profile to save your VPN username"
 	o.status.UpdatedAt = time.Now().UTC()
 	o.mu.Unlock()
 }
@@ -369,20 +410,23 @@ func (o *OpenVPNTunnel) loadAuth() openvpnAuth {
 	return out
 }
 
-func (o *OpenVPNTunnel) waitProcess(done <-chan error, errBuf *strings.Builder) {
+func (o *OpenVPNTunnel) waitProcess(done <-chan error, out *cappedWriter, bin string) {
 	err := <-done
 	o.mu.Lock()
 	if !o.closed {
 		if err != nil && o.status.State != StateAuthFailed {
 			o.status.State = StateFailed
-			msg := strings.TrimSpace(errBuf.String())
-			if msg != "" {
-				o.status.Problem = msg
-			} else {
-				o.status.Problem = err.Error()
-			}
+			o.status.AttemptID = ""
+			o.status.ChallengePrompt = ""
+			o.status.Problem = formatOpenVPNFailure(out.String(), err.Error(), bin)
 		} else if o.status.State != StateAuthFailed {
-			o.status.State = StateDisconnected
+			raw := out.String()
+			if problem := detectOpenVPNLogProblem(raw, bin); problem != "" {
+				o.status.State = StateFailed
+				o.status.Problem = problem
+			} else {
+				o.status.State = StateDisconnected
+			}
 		}
 		o.status.UpdatedAt = time.Now().UTC()
 	}
@@ -390,6 +434,50 @@ func (o *OpenVPNTunnel) waitProcess(done <-chan error, errBuf *strings.Builder) 
 	if o.mgmtSock != "" {
 		_ = os.Remove(o.mgmtSock)
 	}
+}
+
+func detectOpenVPNLogProblem(raw, bin string) string {
+	lower := strings.ToLower(raw)
+	if strings.Contains(lower, "operation not permitted") ||
+		strings.Contains(lower, "cannot open tun/tap") ||
+		strings.Contains(lower, "opening utun") && strings.Contains(lower, "failed") ||
+		strings.Contains(lower, "cannot allocate tun/tap") {
+		if runtime.GOOS == "darwin" {
+			return "OpenVPN needs root privileges to open a macOS utun device. Run once in Terminal: sudo sw admin vpn multi-helper install"
+		}
+		if bin == "" {
+			bin = "openvpn"
+		}
+		return fmt.Sprintf("OpenVPN needs CAP_NET_ADMIN or root to open /dev/net/tun. Run once: sudo sw admin vpn multi-helper install (or sudo setcap cap_net_admin+ep %s)", bin)
+	}
+	return ""
+}
+
+func formatOpenVPNFailure(raw, fallback, bin string) string {
+	if specific := detectOpenVPNLogProblem(raw, bin); specific != "" {
+		return specific
+	}
+	lines := strings.Split(strings.TrimSpace(raw), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "error") ||
+			strings.Contains(lower, "failed") ||
+			strings.Contains(lower, "fatal") ||
+			strings.Contains(lower, "auth_failed") ||
+			strings.Contains(lower, "exiting due to") {
+			return line
+		}
+	}
+	for i := len(lines) - 1; i >= 0; i-- {
+		if line := strings.TrimSpace(lines[i]); line != "" {
+			return line
+		}
+	}
+	return strings.TrimSpace(fallback)
 }
 
 func parseCRV1Challenge(crv string) (stateID, prompt string) {
@@ -513,6 +601,12 @@ func (c *cappedWriter) Write(p []byte) (int, error) {
 		}
 	}
 	return len(p), nil
+}
+
+func (c *cappedWriter) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.b.String()
 }
 
 func randomHex(n int) string {

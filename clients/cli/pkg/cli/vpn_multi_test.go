@@ -322,3 +322,19 @@ func TestVPNSwitchDefaultAndDirectListAgainstMultiControlSocket(t *testing.T) {
 		t.Fatalf("expected client-b* as default in:\n%s", listOut)
 	}
 }
+
+func TestMultiVPNPlistDocumentContainsExpectedFlags(t *testing.T) {
+	t.Parallel()
+	plist := multiVPNPlistDocument("/usr/local/libexec/sw-vpn/sw-vpnd-multi", "/Users/alice/.config/somewhere/vpns.yaml", "/Users/alice/.local/state/somewhere/vpns/control.sock", 501)
+	for _, want := range []string{
+		"<string>" + multiVPNHelperLabel + "</string>",
+		"<string>--no-autostart</string>",
+		"<string>--client-uid</string>",
+		"<string>501</string>",
+		"/opt/homebrew/sbin",
+	} {
+		if !strings.Contains(plist, want) {
+			t.Fatalf("plist missing %q:\n%s", want, plist)
+		}
+	}
+}

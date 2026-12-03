@@ -325,6 +325,7 @@ impl HostVpnProfileStore {
         )]
         let mut cmd = tokio::process::Command::new(&bin);
         cmd.arg("multi")
+            .arg("--no-autostart")
             .arg("--config")
             .arg(&self.vpns_yaml)
             .arg("--socket")
@@ -435,21 +436,15 @@ impl VpnProfileStore for HostVpnProfileStore {
 
             let domains = merge_unique(
                 req.domains,
-                parsed
-                    .as_ref()
-                    .map(|p| p.domains.clone())
-                    .unwrap_or_default(),
+                parsed.as_ref().map_or_else(Vec::new, |p| p.domains.clone()),
             );
             let routes = merge_unique(
                 req.routes,
-                parsed
-                    .as_ref()
-                    .map(|p| p.routes.clone())
-                    .unwrap_or_default(),
+                parsed.as_ref().map_or_else(Vec::new, |p| p.routes.clone()),
             );
             let dns = merge_unique(
                 req.dns,
-                parsed.as_ref().map(|p| p.dns.clone()).unwrap_or_default(),
+                parsed.as_ref().map_or_else(Vec::new, |p| p.dns.clone()),
             );
             let ex = existing.as_ref();
             let remote = req
@@ -567,12 +562,15 @@ impl VpnProfileStore for HostVpnProfileStore {
                     .submit_code(&req.id, req.attempt_id.as_deref(), code)
                     .await?;
             } else {
-                // Ensure the running multi-VPN daemon has the latest stored profile config.
-                if let Ok(live_map) = self.multi_gateway.list().await
-                    && !live_map.contains_key(&req.id)
-                    && let Ok(val) = serde_json::to_value(&stored)
-                {
-                    let _ = self.multi_gateway.upsert_profile(val).await;
+                // Ensure the running multi-VPN daemon has the latest stored profile config
+                // before connecting (skip overwriting an already active/waiting session).
+                if let Ok(live_map) = self.multi_gateway.list().await {
+                    let keep_existing = live_map
+                        .get(&req.id)
+                        .is_some_and(|st| st.state == "connected" || st.state == "needs_code");
+                    if !keep_existing && let Ok(val) = serde_json::to_value(&stored) {
+                        let _ = self.multi_gateway.upsert_profile(val).await;
+                    }
                 }
                 self.multi_gateway.control("up", &req.id).await?;
             }

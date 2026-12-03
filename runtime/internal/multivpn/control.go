@@ -24,7 +24,14 @@ type controlRequest struct {
 //   - GET  /v1/health  -> overall health + count of connected VPNs
 //   - POST /v1/control -> actions: status, up/start, down/off/stop, switch-default
 func ServeControl(ctx context.Context, socketPath string, manager *Manager) error {
-	if err := os.MkdirAll(filepath.Dir(socketPath), 0o700); err != nil {
+	return ServeControlWithOwner(ctx, socketPath, -1, manager)
+}
+
+// ServeControlWithOwner is ServeControl that, when running as root with clientUID >= 0,
+// hands ownership of the control socket (0600) to clientUID so unprivileged swd can dial it.
+func ServeControlWithOwner(ctx context.Context, socketPath string, clientUID int, manager *Manager) error {
+	sockDir := filepath.Dir(socketPath)
+	if err := os.MkdirAll(sockDir, 0o700); err != nil {
 		return err
 	}
 	_ = os.Remove(socketPath)
@@ -36,6 +43,12 @@ func ServeControl(ctx context.Context, socketPath string, manager *Manager) erro
 	if err := os.Chmod(socketPath, 0o600); err != nil {
 		_ = ln.Close()
 		return err
+	}
+	if os.Geteuid() == 0 && clientUID >= 0 {
+		if err := os.Chown(socketPath, clientUID, -1); err != nil {
+			_ = ln.Close()
+			return err
+		}
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/vpns", func(w http.ResponseWriter, _ *http.Request) {

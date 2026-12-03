@@ -236,10 +236,13 @@ func (m *Manager) Up(ctx context.Context, id string) (TunnelStatus, error) {
 		m.mu.Unlock()
 		return TunnelStatus{}, fmt.Errorf("%w: %s", ErrUnknownVPN, id)
 	}
-	if entry.tunnel != nil && entry.state == StateConnected {
-		st := m.snapshotLocked(entry)
-		m.mu.Unlock()
-		return st, nil
+	if entry.tunnel != nil {
+		curState := m.liveStateLocked(entry)
+		if curState == StateConnected || curState == StateNeedsCode || curState == StateConnecting {
+			st := m.snapshotLocked(entry)
+			m.mu.Unlock()
+			return st, nil
+		}
 	}
 	factory, ok := m.factories[entry.profile.Driver]
 	if !ok {
@@ -421,6 +424,13 @@ func (m *Manager) Close() error {
 	return errors.Join(errs...)
 }
 
+func (m *Manager) liveStateLocked(entry *managedVPN) TunnelState {
+	if entry.tunnel != nil {
+		return entry.tunnel.Status().State
+	}
+	return entry.state
+}
+
 // Route selects the best active VPN for host (either a domain name or IP literal).
 // Resolution order:
 //  1. Longest matching domain suffix across active VPNs (tie-break: higher Priority, then ID).
@@ -435,7 +445,7 @@ func (m *Manager) Route(host string) (string, Tunnel, error) {
 		var best *managedVPN
 		bestBits := -1
 		for _, entry := range m.vpns {
-			if entry.tunnel == nil || entry.state != StateConnected {
+			if entry.tunnel == nil || m.liveStateLocked(entry) != StateConnected {
 				continue
 			}
 			for _, p := range entry.prefixes {
@@ -452,7 +462,7 @@ func (m *Manager) Route(host string) (string, Tunnel, error) {
 		var best *managedVPN
 		bestLen := -1
 		for _, entry := range m.vpns {
-			if entry.tunnel == nil || entry.state != StateConnected {
+			if entry.tunnel == nil || m.liveStateLocked(entry) != StateConnected {
 				continue
 			}
 			for _, suffix := range entry.domains {
@@ -467,7 +477,7 @@ func (m *Manager) Route(host string) (string, Tunnel, error) {
 		}
 	}
 
-	if def, ok := m.vpns[m.defaultID]; ok && def.tunnel != nil && def.state == StateConnected {
+	if def, ok := m.vpns[m.defaultID]; ok && def.tunnel != nil && m.liveStateLocked(def) == StateConnected {
 		return def.profile.ID, def.tunnel, nil
 	}
 	return "", nil, fmt.Errorf("%w for %q", ErrNoRoute, host)
@@ -508,7 +518,7 @@ func (m *Manager) DialVia(ctx context.Context, id, network, address string) (net
 	var state TunnelState
 	if ok {
 		tunnel = entry.tunnel
-		state = entry.state
+		state = m.liveStateLocked(entry)
 	}
 	m.mu.RUnlock()
 	if !ok {

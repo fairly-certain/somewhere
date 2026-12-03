@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -570,5 +571,62 @@ func TestParseCRV1ChallengeAndMgmtTransitions(t *testing.T) {
 	st = tun.Status()
 	if st.State != StateConnected || len(st.Addresses) != 1 || st.Addresses[0] != "10.8.0.5" {
 		t.Fatalf("expected connected with IP 10.8.0.5, got %+v", st)
+	}
+}
+
+func TestOpenVPNAutoMFAPromptsWhenPasswordEmptyAndFormatsUTUNError(t *testing.T) {
+	t.Parallel()
+	authPath := filepath.Join(t.TempDir(), "auth.json")
+	if err := os.WriteFile(authPath, []byte(`{"username":"alice"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	clientConn, serverConn := net.Pipe()
+	defer func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	}()
+	var gotLines strings.Builder
+	doneRead := make(chan struct{})
+	go func() {
+		defer close(doneRead)
+		buf := make([]byte, 512)
+		for {
+			n, err := serverConn.Read(buf)
+			if n > 0 {
+				gotLines.Write(buf[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	tun := &OpenVPNTunnel{
+		profile:  ProfileConfig{ID: "work", Driver: DriverOpenVPN, MFAMode: "auto", AuthFile: authPath},
+		mgmtConn: clientConn,
+		status:   TunnelStatus{ID: "work", Driver: DriverOpenVPN, State: StateConnecting},
+	}
+	tun.handleMgmtLine(">PASSWORD:Need 'Auth' username/password")
+	st := tun.Status()
+	if st.State != StateNeedsCode || st.AttemptID == "" {
+		t.Fatalf("expected needs_code for auto MFA with empty password, got %+v", st)
+	}
+	if err := tun.SubmitCode(st.AttemptID, "123456"); err != nil {
+		t.Fatalf("SubmitCode: %v", err)
+	}
+	_ = clientConn.Close()
+	<-doneRead
+	sent := gotLines.String()
+	if !strings.Contains(sent, `username "Auth" "alice"`) || !strings.Contains(sent, `password "Auth" "123456"`) {
+		t.Fatalf("unexpected mgmt auth lines: %q", sent)
+	}
+
+	msg := formatOpenVPNFailure(
+		"2026-12-03 14:08:12 Opening utun8 failed (connect(AF_SYS_CONTROL)): Operation not permitted (errno=1)\n",
+		"exit status 1",
+		"/opt/homebrew/sbin/openvpn",
+	)
+	if !strings.Contains(msg, "sudo sw admin vpn multi-helper install") {
+		t.Fatalf("expected actionable multi-helper hint, got %q", msg)
 	}
 }

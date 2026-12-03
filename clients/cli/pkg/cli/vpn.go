@@ -106,7 +106,7 @@ func newVPNCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	}
 	command.AddCommand(v.placementCommand(options), v.setupCommand(), v.useCommand(), v.loginCommand(),
 		v.listCommand(options), v.discoverCommand(options), v.importCommand(options),
-		v.switchDefaultCommand(options), v.multiStartCommand(),
+		v.switchDefaultCommand(options), v.multiStartCommand(), v.multiHelperCommand(options),
 		v.switchCommand(options, capabilityVPNOff), v.switchCommand(options, capabilityVPNOn))
 	return command
 }
@@ -308,9 +308,48 @@ func (v *vpnOptions) installCommand() *cobra.Command {
 func (v *vpnOptions) controlCommand(options *globalOptions, action string) *cobra.Command {
 	var source codeSource
 	var bootstrap bool
-	command := &cobra.Command{Use: action, Short: map[string]string{"connect": "Connect to work, asking privately for a fresh code when needed", "disconnect": "Pause the work VPN without shutting down the gateway", "control-status": "Read structured VPN state through Tailscale SSH"}[action], Args: cobra.NoArgs, Annotations: gatewayAnnotations, RunE: func(cmd *cobra.Command, _ []string) error {
+	var profileFlag string
+	use := action
+	argsCheck := cobra.NoArgs
+	if action == "connect" || action == "disconnect" {
+		use = action + " [profile]"
+		argsCheck = cobra.MaximumNArgs(1)
+	}
+	command := &cobra.Command{Use: use, Short: map[string]string{
+		"connect":        "Connect a VPN profile (or work gateway), asking privately for a 2FA code when needed",
+		"disconnect":     "Disconnect a VPN profile (or pause the work VPN gateway)",
+		"control-status": "Read structured VPN state through Tailscale SSH",
+	}[action], Args: argsCheck, Annotations: gatewayAnnotations, RunE: func(cmd *cobra.Command, args []string) error {
 		if source.file != "" && source.stdin {
 			return errors.New("--code-file and --code-stdin cannot be combined")
+		}
+		profileID := strings.TrimSpace(profileFlag)
+		if len(args) > 0 && profileID == "" {
+			profileID = strings.TrimSpace(args[0])
+		}
+		if action == "connect" && profileID != "" {
+			prof, err := v.connectProfileThroughDaemon(cmd, v.daemon, profileID, source)
+			if err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+			if structured(options.format) {
+				return output.Encode(cmd.OutOrStdout(), options.format, prof)
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Connected VPN profile %s (%s).\n", prof.ID, prof.Driver)
+			return err
+		}
+		if action == "disconnect" && profileID != "" {
+			res, err := submitSimpleOperation[struct {
+				Profile vpnProfileRow `json:"profile"`
+			}](cmd, v.daemon, capability.VpnProfileDisconnectV1, map[string]any{"id": profileID})
+			if err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+			if structured(options.format) {
+				return output.Encode(cmd.OutOrStdout(), options.format, res.Profile)
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Disconnected VPN profile %s.\n", profileID)
+			return err
 		}
 		if action == "connect" {
 			status, err := v.connectThroughDaemon(cmd, v.daemon, source)
@@ -326,11 +365,11 @@ func (v *vpnOptions) controlCommand(options *globalOptions, action string) *cobr
 		if action == "disconnect" {
 			capName = capability.VpnDisconnectV1
 		}
-		args := v.commonDaemonArgs()
+		argsMap := v.commonDaemonArgs()
 		if bootstrap {
-			args["bootstrap_iap"] = true
+			argsMap["bootstrap_iap"] = true
 		}
-		status, err := submitSimpleOperation[contract.VPNStatus](cmd, v.daemon, capName, args)
+		status, err := submitSimpleOperation[contract.VPNStatus](cmd, v.daemon, capName, argsMap)
 		if err == nil {
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(status)
 		}
@@ -340,6 +379,9 @@ func (v *vpnOptions) controlCommand(options *globalOptions, action string) *cobr
 		return err
 	}}
 	command.Flags().BoolVar(&bootstrap, "bootstrap-iap", false, "Use temporary authenticated IAP for initial or emergency control; closes access on return")
+	if action == "connect" || action == "disconnect" {
+		command.Flags().StringVar(&profileFlag, "profile", "", "Named multi-VPN profile ID (see `sw admin vpn list`)")
+	}
 	if action == "connect" {
 		command.Flags().StringVar(&source.file, "code-file", "", "Read one fresh code from a private file when requested; otherwise prompt in the terminal")
 		command.Flags().BoolVar(&source.stdin, "code-stdin", false, "Read one fresh code from stdin when requested, for apps; stdin must not be a terminal")

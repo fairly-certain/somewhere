@@ -210,21 +210,21 @@ type waitingAttempt struct {
 	key       string
 }
 
-// pendingRefusal reads the Operation and attempt a decision-pending refusal names.
-func pendingRefusal(err error) (string, string, bool) {
+// pendingRefusal reads the Operation ID a decision-pending refusal names.
+func pendingRefusal(err error) (string, bool) {
 	var refused *daemonRefusal
 	if !errors.As(err, &refused) || refused.detail.Code != contract.ErrorCodeDecisionPending || refused.detail.Actions == nil {
-		return "", "", false
+		return "", false
 	}
 	for _, action := range *refused.detail.Actions {
 		if action.Kind != contract.ErrorActionKindInteraction || action.Operation == nil || action.Arguments == nil {
 			continue
 		}
-		if attempt, ok := (*action.Arguments)["attempt"].(string); ok {
-			return *action.Operation, attempt, true
+		if _, ok := (*action.Arguments)["attempt"].(string); ok {
+			return *action.Operation, true
 		}
 	}
-	return "", "", false
+	return "", false
 }
 
 // errAskPending is an Operation waiting on a Decision's ask that this command cannot
