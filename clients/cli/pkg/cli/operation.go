@@ -287,6 +287,9 @@ interaction's code request is not sent from here: the code would stay in the she
 			if reply == "always" && found && row.SavePattern != nil {
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Saving the approval %s\n", *row.SavePattern)
 			}
+			if reply == "reject" {
+				return renderOperationRecord(cmd, options, op)
+			}
 			return renderOperation(cmd, options, op)
 		},
 	}
@@ -320,7 +323,7 @@ prints its journal entries as they arrive.`,
 			}
 			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Cancel of %s admitted as %s; it is %s\n", id, key, op.State)
 			if !wait || terminal(op.State) {
-				return renderOperation(cmd, options, op)
+				return renderOperationRecord(cmd, options, op)
 			}
 			authority, err := access.client.authority(ctx)
 			if err == nil {
@@ -332,7 +335,7 @@ prints its journal entries as they arrive.`,
 			if options.format == output.JSONL {
 				return nil
 			}
-			return renderOperation(cmd, options, op)
+			return renderOperationRecord(cmd, options, op)
 		},
 	}
 	command.Flags().BoolVar(&wait, "wait", false, "Follow the Operation until it settles")
@@ -364,7 +367,7 @@ state is the one the abandon left.`,
 			if err != nil {
 				return printRefusal(cmd, options.format, refusedAt(err))
 			}
-			return renderOperation(cmd, options, op)
+			return renderOperationRecord(cmd, options, op)
 		},
 	}
 	command.Flags().StringVar(&consequence, "consequence", "", "What abandoning it leaves behind (required)")
@@ -550,22 +553,42 @@ func (c daemonClient) operationIntent(ctx context.Context, id, capability, key s
 	return op, withRefusalOperation(err, id)
 }
 
-// renderOperation prints an Operation: its record for -o json or yaml, as one line for
-// -o jsonl, else one line of text.
-func renderOperation(cmd *cobra.Command, options *globalOptions, op contract.Operation) error {
-	if structured(options.format) || options.format == output.JSONL {
-		return output.Encode(cmd.OutOrStdout(), jsonForStream(options.format), op)
+// renderOperationRecord prints an Operation without translating a failed/cancelled state
+// into a non-zero exit (used by cancel/abandon/reject where that state is the intended outcome).
+func renderOperationRecord(cmd *cobra.Command, options *globalOptions, op contract.Operation) error {
+	if options.format == output.Quiet {
+		return nil
+	}
+	if encodedData(options.format) || options.format == output.JSONL {
+		return encodeOutput(cmd.OutOrStdout(), jsonForStream(options.format), op)
 	}
 	_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\n", op.ID, op.Capability, op.State)
 	return err
 }
 
+// renderOperation prints an Operation and returns a non-zero error whenever the Operation
+// settled in a failed, faulted, or outcome_unknown state so callers like `sw open --forward`
+// or `sw machine forward` never exit 0 on a failed Operation.
+func renderOperation(cmd *cobra.Command, options *globalOptions, op contract.Operation) error {
+	if err := renderOperationRecord(cmd, options, op); err != nil {
+		return err
+	}
+	switch op.State {
+	case contract.OperationStateFailed, contract.OperationStateFaulted, contract.OperationStateOutcomeUnknown:
+		return operationFailureError(op)
+	case contract.OperationStateAccepted, contract.OperationStateRunning, contract.OperationStateWaiting,
+		contract.OperationStateCompleting, contract.OperationStateSucceeded, contract.OperationStateCancelled:
+	}
+	return nil
+}
+
 // printRefusal prints err as the contract's error document on stdout when the output is
-// structured or a stream, as forge fleet wake does, so a caller reading -o json gets JSON
-// either way. It returns err, so the exit status still says the command failed.
+// JSON, YAML, or JSONL (never under -q / --output quiet), so a caller reading -o json
+// gets JSON either way while quiet mode leaks 0 bytes to stdout. It returns err, so the
+// exit status still says the command failed.
 func printRefusal(cmd *cobra.Command, format output.Format, err error) error {
-	if err != nil && (structured(format) || format == output.JSONL) {
-		_ = encodeStructuredError(cmd.OutOrStdout(), jsonForStream(format), structuredError(err))
+	if err != nil && (encodedData(format) || format == output.JSONL) {
+		_ = encodeOutput(cmd.OutOrStdout(), jsonForStream(format), structuredError(err))
 	}
 	return err
 }
@@ -577,7 +600,7 @@ func encodeRaw(out io.Writer, format output.Format, raw json.RawMessage) error {
 	if err := json.Unmarshal(raw, &document); err != nil {
 		return err
 	}
-	return output.Encode(out, jsonForStream(format), document)
+	return encodeOutput(out, jsonForStream(format), document)
 }
 
 // streamEntries prints each journal entry as it arrives under -o jsonl, and nothing

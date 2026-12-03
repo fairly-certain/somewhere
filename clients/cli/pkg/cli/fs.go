@@ -274,7 +274,7 @@ func newFSReadCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 // writeFSRead prints what forge fs read read: the record, or the content alone.
 func writeFSRead(cmd *cobra.Command, options *globalOptions, rec fsReadRecord) error {
 	if structured(options.format) {
-		return output.Encode(cmd.OutOrStdout(), options.format, rec)
+		return encodeOutput(cmd.OutOrStdout(), options.format, rec)
 	}
 	_, err := io.WriteString(cmd.OutOrStdout(), rec.Content)
 	return err
@@ -395,7 +395,7 @@ func newFSWriteCommand(options *globalOptions, daemon daemonPaths) *cobra.Comman
 // writeFSWrite prints what forge fs write wrote.
 func writeFSWrite(cmd *cobra.Command, options *globalOptions, rec fsWriteRecord) error {
 	if structured(options.format) {
-		return output.Encode(cmd.OutOrStdout(), options.format, rec)
+		return encodeOutput(cmd.OutOrStdout(), options.format, rec)
 	}
 	if !options.quiet && options.format != output.Quiet {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "wrote %d bytes to %s:%s\n", rec.Bytes, rec.Machine, rec.Path)
@@ -575,7 +575,7 @@ func newFSPatchCommand(options *globalOptions, daemon daemonPaths) *cobra.Comman
 // writeFSPatch prints what forge fs patch changed.
 func writeFSPatch(cmd *cobra.Command, options *globalOptions, rec fsPatchRecord) error {
 	if structured(options.format) {
-		return output.Encode(cmd.OutOrStdout(), options.format, rec)
+		return encodeOutput(cmd.OutOrStdout(), options.format, rec)
 	}
 	if !options.quiet && options.format != output.Quiet {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "patched %s:%s (%s)\n", rec.Machine, rec.Path, rec.Mode)
@@ -748,7 +748,7 @@ func newFSSearchCommand(options *globalOptions, daemon daemonPaths) *cobra.Comma
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, out)
+				return encodeOutput(cmd.OutOrStdout(), options.format, out)
 			}
 			for _, m := range out.Matches {
 				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s:%d:%s\n", m.Path, m.Line, m.Text); err != nil {
@@ -820,7 +820,7 @@ func newFSOutlineCommand(options *globalOptions, daemon daemonPaths) *cobra.Comm
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, out)
+				return encodeOutput(cmd.OutOrStdout(), options.format, out)
 			}
 			for _, f := range out.Files {
 				lines := uint64(0)
@@ -896,7 +896,7 @@ func newFSCapsuleCommand(options *globalOptions, daemon daemonPaths) *cobra.Comm
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, out)
+				return encodeOutput(cmd.OutOrStdout(), options.format, out)
 			}
 			w := cmd.OutOrStdout()
 			title := out.Root
@@ -982,7 +982,7 @@ func newFSEvalCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 				return err
 			}
 			if structured(options.format) {
-				if err := output.Encode(cmd.OutOrStdout(), options.format, out); err != nil {
+				if err := encodeOutput(cmd.OutOrStdout(), options.format, out); err != nil {
 					return err
 				}
 			} else {
@@ -1129,7 +1129,7 @@ func newFSRunCommand(options *globalOptions, daemon daemonPaths) *cobra.Command 
 				return err
 			}
 			if structured(options.format) {
-				if err := output.Encode(cmd.OutOrStdout(), options.format, out); err != nil {
+				if err := encodeOutput(cmd.OutOrStdout(), options.format, out); err != nil {
 					return err
 				}
 			} else {
@@ -1178,7 +1178,7 @@ func newFSRunCommand(options *globalOptions, daemon daemonPaths) *cobra.Command 
 // writeFSList prints what forge fs ls listed: the record, or a table.
 func writeFSList(cmd *cobra.Command, options *globalOptions, rec fsListRecord) error {
 	if structured(options.format) {
-		return output.Encode(cmd.OutOrStdout(), options.format, rec)
+		return encodeOutput(cmd.OutOrStdout(), options.format, rec)
 	}
 	table := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
 	_, _ = fmt.Fprintln(table, "TYPE\tMODE\tSIZE\tNAME")

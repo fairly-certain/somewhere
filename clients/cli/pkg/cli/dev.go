@@ -13,7 +13,6 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/internal/edgeio"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 )
 
@@ -124,7 +123,7 @@ func newDevUpCommand(options *globalOptions, daemon daemonPaths, commandRunner r
 				}
 			}
 			if options != nil && structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			if res.DryRun {
 				_, err = fmt.Fprintf(cmd.OutOrStdout(), "action=up target=%s repo_dir=%s state=%s\n", res.Target, res.RepoDir, res.StateFile)
@@ -156,7 +155,7 @@ func newDevSyncCommand(options *globalOptions, daemon daemonPaths, commandRunner
 				return err
 			}
 			if options != nil && structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			if res.DryRun {
 				base := res.BaseSHA
@@ -297,7 +296,7 @@ func newDevPullBranchCommand(options *globalOptions, daemon daemonPaths, command
 				}
 			}
 			if options != nil && structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			if res.DryRun {
 				branchDisplay := res.Branch

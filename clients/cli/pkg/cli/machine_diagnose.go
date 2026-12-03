@@ -56,7 +56,7 @@ func newMachineDiagnose(options *globalOptions, daemon daemonPaths) *cobra.Comma
 			}
 			result := diagnosisResult{Schema: MachineDiagnosisSchema, Machine: args[0], Profile: profile, Actions: []factsAction{action}, View: view.raw}
 			if structured(options.format) || options.format == output.JSONL {
-				err = output.Encode(cmd.OutOrStdout(), jsonForStream(options.format), result)
+				err = encodeOutput(cmd.OutOrStdout(), jsonForStream(options.format), result)
 			} else if options.format != output.Quiet {
 				err = printPacket(cmd.OutOrStdout(), result.Actions, result.View)
 			}

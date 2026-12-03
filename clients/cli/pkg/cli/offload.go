@@ -391,7 +391,7 @@ func newOffloadAdviseCommand(options *globalOptions, daemon daemonPaths, command
 			}
 			res := offloadAdviseResult{Request: req, Advice: advice}
 			if options != nil && structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			if options != nil && options.format == output.Quiet {
 				return nil

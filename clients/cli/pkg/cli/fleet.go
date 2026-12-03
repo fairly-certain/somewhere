@@ -164,8 +164,11 @@ A machine marked unaccounted is live work the daemon never started, such as one 
 			}
 			localName := localHostName(options.config)
 			snapshot, sources := view.sourcedSnapshot(localName, version.Current().Version, time.Now())
+			if options.format == output.Quiet {
+				return nil
+			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, fleetSnapshotContract(snapshot))
+				return encodeOutput(cmd.OutOrStdout(), options.format, fleetSnapshotContract(snapshot))
 			}
 			owners, err := access.ownerNames(cmd.Context(), view.owners(sources))
 			if err != nil {
@@ -232,8 +235,11 @@ func localFleet(cmd *cobra.Command, options *globalOptions, factory FleetFactory
 	if len(snapshot.Hosts) == 0 {
 		return clierror.New("SW_FLEET_LOCAL_UNAVAILABLE", "this host produced no fleet record")
 	}
+	if options.format == output.Quiet {
+		return nil
+	}
 	if structured(options.format) {
-		return output.Encode(cmd.OutOrStdout(), options.format, snapshot.Hosts[0])
+		return encodeOutput(cmd.OutOrStdout(), options.format, snapshot.Hosts[0])
 	}
 	return renderFleet(cmd, options, snapshot, nil)
 }
@@ -262,8 +268,8 @@ the same command run again with the same key follows the Operation that key alre
 		Annotations: map[string]string{streamsAnnotation: "true"},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			printed, err := runFleetAction(cmd, options, daemon, action, args[0], host, key, noWait)
-			if err != nil && !printed && structured(options.format) {
-				_ = encodeStructuredError(cmd.OutOrStdout(), options.format, structuredError(err))
+			if err != nil && !printed && encodedData(options.format) {
+				_ = encodeOutput(cmd.OutOrStdout(), options.format, structuredError(err))
 			}
 			return err
 		},
@@ -313,7 +319,7 @@ func runFleetAction(cmd *cobra.Command, options *globalOptions, daemon daemonPat
 	}
 	if noWait {
 		if structured(options.format) || options.format == output.JSONL {
-			return true, output.Encode(out, jsonForStream(options.format), op)
+			return true, encodeOutput(out, jsonForStream(options.format), op)
 		}
 		return false, nil
 	}
@@ -337,7 +343,7 @@ func runFleetAction(cmd *cobra.Command, options *globalOptions, daemon daemonPat
 	}
 	printed := structured(options.format)
 	if printed {
-		if err := output.Encode(out, options.format, settled); err != nil {
+		if err := encodeOutput(out, options.format, settled); err != nil {
 			return false, err
 		}
 	}

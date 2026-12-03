@@ -90,7 +90,7 @@ func newProviderAllowanceCommand(options *globalOptions, daemon daemonPaths) *co
 				rows = append(rows, row)
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, rows)
+				return encodeOutput(cmd.OutOrStdout(), options.format, rows)
 			}
 			if options.format == output.Quiet {
 				return nil

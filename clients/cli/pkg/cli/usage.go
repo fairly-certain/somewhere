@@ -64,6 +64,9 @@ func installUsageErrors(root *cobra.Command) {
 			cmd.Args = cobra.ArbitraryArgs
 			cmd.RunE = func(cmd *cobra.Command, args []string) error {
 				if len(args) == 0 {
+					if isQuietCmd(cmd) {
+						return nil
+					}
 					return cmd.Help()
 				}
 				if args[0] == "help" {
@@ -187,4 +190,19 @@ func unknownCommandError(cmd *cobra.Command, name string) error {
 	}
 	return clierror.New("SW_UNKNOWN_COMMAND", fmt.Sprintf("unknown command %q for %q", name, cmd.CommandPath())).
 		WithSuggestions(append(suggestions, cmd.CommandPath()+" --help")...)
+}
+
+func isQuietCmd(cmd *cobra.Command) bool {
+	if cmd == nil {
+		return false
+	}
+	if q, err := cmd.Flags().GetBool("quiet"); err == nil && q {
+		return true
+	}
+	if outFlag, err := cmd.Flags().GetString("output"); err == nil {
+		if parsed, parseErr := output.Parse(outFlag); parseErr == nil && parsed == output.Quiet {
+			return true
+		}
+	}
+	return false
 }

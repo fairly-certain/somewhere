@@ -17,7 +17,6 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/internal/tui/repositorypicker"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/guestinfo"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 	"github.com/spf13/cobra"
 )
@@ -151,7 +150,7 @@ func newMachineOpen(options *globalOptions, daemon daemonPaths, picker Repositor
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, result)
+				return encodeOutput(cmd.OutOrStdout(), options.format, result)
 			}
 			message := fmt.Sprintf("Completed %s for %s (%s)\n", result.Action, result.Path, result.Machine)
 			if result.Action == "editor" {

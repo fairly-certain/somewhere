@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
 
@@ -158,7 +157,7 @@ func newIngressShareCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 					return err
 				}
 				if structured(options.format) {
-					return output.Encode(cmd.OutOrStdout(), options.format, res)
+					return encodeOutput(cmd.OutOrStdout(), options.format, res)
 				}
 				return renderIngressForkShare(cmd.OutOrStdout(), res)
 			}
@@ -172,7 +171,7 @@ func newIngressShareCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			return renderIngressShare(cmd.OutOrStdout(), res.Share)
 		},
@@ -222,7 +221,7 @@ func newIngressRevokeCommand(options *globalOptions, daemon daemonPaths) *cobra.
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			if res.Revoked {
 				_, err = fmt.Fprintf(cmd.OutOrStdout(), "revoked ingress share %s\n", res.ShareID)

@@ -8,7 +8,6 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/internal/dashboard"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
 
@@ -73,7 +72,7 @@ func newMachineTitle(options *globalOptions, daemon daemonPaths) *cobra.Command 
 				Title:    title,
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, result)
+				return encodeOutput(cmd.OutOrStdout(), options.format, result)
 			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", result.Name, result.Title)
 			return err

@@ -247,7 +247,7 @@ func runLifecycle(cmd *cobra.Command, options *globalOptions, daemon daemonPaths
 	_, _ = fmt.Fprintf(errOut, "%s %s: %s %s (%s, key %s)\n", verb, op.ID, operation, target, capName, key)
 	if f.noWait {
 		if structured(options.format) || options.format == output.JSONL {
-			return output.Encode(out, jsonForStream(options.format), op)
+			return encodeOutput(out, jsonForStream(options.format), op)
 		}
 		return nil
 	}
@@ -336,7 +336,7 @@ func renderLifecycle(cmd *cobra.Command, format output.Format, result cliLifecyc
 		}
 	}
 	if structured(format) {
-		return output.Encode(cmd.OutOrStdout(), format, result)
+		return encodeOutput(cmd.OutOrStdout(), format, result)
 	}
 	var line strings.Builder
 	if result.Branch != "" {

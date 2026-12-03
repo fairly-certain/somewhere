@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
 
@@ -143,7 +142,7 @@ func newIngressGrantCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 			}
 			res.RedeemURL = buildIngressGrantRedeemURL(res.Grant, res.RedeemPath, res.Token)
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			return renderIngressGrant(cmd.OutOrStdout(), res)
 		},
@@ -219,7 +218,7 @@ func newIngressGrantRevokeCommand(options *globalOptions, daemon daemonPaths) *c
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			if res.Revoked {
 				_, err = fmt.Fprintf(cmd.OutOrStdout(), "revoked ingress grant %s\n", res.GrantID)

@@ -77,7 +77,7 @@ func newStatusCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 				return nil
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, report)
+				return encodeOutput(cmd.OutOrStdout(), options.format, report)
 			}
 			return renderStatusReport(cmd, options, report)
 		},

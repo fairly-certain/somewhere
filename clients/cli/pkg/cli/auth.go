@@ -436,7 +436,7 @@ func newAuthStatus(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			}
 			results, statusErr := daemonAgentAuthStatus(cmd.Context(), access, localHostName(options.config), name, all)
 			if structured(options.format) {
-				if err := output.Encode(cmd.OutOrStdout(), options.format, struct {
+				if err := encodeOutput(cmd.OutOrStdout(), options.format, struct {
 					Host   agentTokenStatus  `json:"host" yaml:"host"`
 					Guests []agentAuthResult `json:"guests" yaml:"guests"`
 				}{host, results}); err != nil {
@@ -528,7 +528,7 @@ func renderAgentAuth(cmd *cobra.Command, options *globalOptions, results []agent
 		return nil
 	}
 	if structured(options.format) {
-		return output.Encode(cmd.OutOrStdout(), options.format, results)
+		return encodeOutput(cmd.OutOrStdout(), options.format, results)
 	}
 	writer := output.NewHumanTable(cmd.OutOrStdout(), options.noColor, "MACHINE", "AGENT", "STATE", "DETAIL")
 	for _, result := range results {

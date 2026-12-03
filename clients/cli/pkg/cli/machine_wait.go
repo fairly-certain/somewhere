@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
 
@@ -107,7 +106,7 @@ func newMachineWait(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				Checks:           checks,
 			}
 			if structured(options.format) {
-				if encErr := output.Encode(cmd.OutOrStdout(), options.format, res); encErr != nil {
+				if encErr := encodeOutput(cmd.OutOrStdout(), options.format, res); encErr != nil {
 					return encErr
 				}
 			} else {

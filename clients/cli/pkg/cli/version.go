@@ -18,7 +18,7 @@ func newVersionCommand(options *globalOptions, info version.Info) *cobra.Command
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			switch options.format {
 			case output.JSON, output.YAML:
-				return output.Encode(cmd.OutOrStdout(), options.format, info)
+				return encodeOutput(cmd.OutOrStdout(), options.format, info)
 			case output.Quiet:
 				_, err := fmt.Fprintln(cmd.OutOrStdout(), info.Version)
 				return err

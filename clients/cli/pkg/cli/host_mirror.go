@@ -8,7 +8,6 @@ import (
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
 
@@ -101,7 +100,7 @@ func newHostMirrorServe(options *globalOptions, daemon daemonPaths) *cobra.Comma
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, result)
+				return encodeOutput(cmd.OutOrStdout(), options.format, result)
 			}
 			if result.Removed {
 				_, err = fmt.Fprintf(cmd.OutOrStdout(), "Removed %s; the mirrors stay on disk.\n", gitMirrorUnit)

@@ -115,7 +115,7 @@ func newInitCommand(options *globalOptions) *cobra.Command {
 				return nil
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			out := cmd.OutOrStdout()
 			_, _ = fmt.Fprintf(out, "Wrote %s (%d lines)\n", res.ManifestPath, res.LineCount)

@@ -156,7 +156,7 @@ func newMachineServiceControl(options *globalOptions, daemon daemonPaths) *cobra
 			}
 			results, err := runDaemonServiceControl(cmd.Context(), access, localHostName(options.config), args[0], args[1], component, lines)
 			if structured(options.format) {
-				if encodeErr := output.Encode(cmd.OutOrStdout(), options.format, results); encodeErr != nil {
+				if encodeErr := encodeOutput(cmd.OutOrStdout(), options.format, results); encodeErr != nil {
 					return encodeErr
 				}
 				return err

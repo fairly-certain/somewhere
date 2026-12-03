@@ -15,7 +15,6 @@ import (
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
 
@@ -124,7 +123,7 @@ func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 					SHA256:      digest,
 				}
 				if structured(options.format) {
-					return output.Encode(cmd.OutOrStdout(), options.format, res)
+					return encodeOutput(cmd.OutOrStdout(), options.format, res)
 				}
 				_, err = fmt.Fprintf(cmd.OutOrStdout(), "uploaded %s -> %s:%s (%d bytes, sha256:%s)\n",
 					srcPath, cmpOr(row.ProviderInstance, row.Fleet.Provider)+"/"+row.Fleet.Name, dstPath, res.Bytes, res.SHA256[:12])
@@ -161,7 +160,7 @@ func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				SHA256:      digest,
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "downloaded %s:%s -> %s (%d bytes, sha256:%s)\n",
 				cmpOr(row.ProviderInstance, row.Fleet.Provider)+"/"+row.Fleet.Name, srcPath, localDst, res.Bytes, res.SHA256[:12])

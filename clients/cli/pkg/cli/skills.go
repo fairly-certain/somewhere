@@ -65,7 +65,7 @@ func newSkillsList(options *globalOptions) *cobra.Command {
 				for _, skill := range set {
 					rows = append(rows, row{Name: skill.Name, Description: skill.Description, Compatibility: skill.Compatibility, Files: len(skill.Files)})
 				}
-				return output.Encode(cmd.OutOrStdout(), options.format, rows)
+				return encodeOutput(cmd.OutOrStdout(), options.format, rows)
 			}
 			if options.format == output.Quiet {
 				for _, skill := range set {
@@ -94,7 +94,7 @@ func newSkillsLint(options *globalOptions) *cobra.Command {
 			}
 			problems := LintSkills(set)
 			if encodedData(options.format) {
-				if err := output.Encode(cmd.OutOrStdout(), options.format, problems); err != nil {
+				if err := encodeOutput(cmd.OutOrStdout(), options.format, problems); err != nil {
 					return err
 				}
 			} else {
@@ -131,7 +131,7 @@ func newSkillsInstall(options *globalOptions) *cobra.Command {
 			}
 			entries, installErr := skills.Install(home, set)
 			if encodedData(options.format) {
-				if err := output.Encode(cmd.OutOrStdout(), options.format, entries); err != nil {
+				if err := encodeOutput(cmd.OutOrStdout(), options.format, entries); err != nil {
 					return err
 				}
 			} else {
@@ -162,7 +162,7 @@ func newSkillsStatus(options *globalOptions) *cobra.Command {
 			}
 			entries := skills.Status(home, set)
 			if encodedData(options.format) {
-				if err := output.Encode(cmd.OutOrStdout(), options.format, entries); err != nil {
+				if err := encodeOutput(cmd.OutOrStdout(), options.format, entries); err != nil {
 					return err
 				}
 			} else {

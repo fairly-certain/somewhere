@@ -14,7 +14,6 @@ import (
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 )
 
@@ -31,7 +30,7 @@ func newDevStatusCommand(options *globalOptions, commandRunner runner.Runner) *c
 				return err
 			}
 			if options != nil && structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			if !res.Bound {
 				_, err = fmt.Fprintf(cmd.OutOrStdout(), "unbound (state file: %s)\n", res.StateFile)
@@ -91,7 +90,7 @@ func newDevDownCommand(options *globalOptions, daemon daemonPaths, commandRunner
 				return err
 			}
 			if options != nil && structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			if !res.Bound {
 				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "remote-dev: no sandbox bound to this worktree")
@@ -148,7 +147,7 @@ func newDevGCCommand(options *globalOptions, daemon daemonPaths, commandRunner r
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			res, err := performDevGC(cmd, daemon, commandRunner, provider, dryRun)
 			if options != nil && structured(options.format) {
-				if encodeErr := output.Encode(cmd.OutOrStdout(), options.format, res); encodeErr != nil && err == nil {
+				if encodeErr := encodeOutput(cmd.OutOrStdout(), options.format, res); encodeErr != nil && err == nil {
 					return encodeErr
 				}
 				return err
@@ -339,7 +338,7 @@ func newDevSnapshotRefreshCommand(options *globalOptions, daemon daemonPaths, co
 				}
 			}
 			if options != nil && structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			out := cmd.OutOrStdout()
 			if res.DryRun {

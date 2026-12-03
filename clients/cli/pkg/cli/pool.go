@@ -13,7 +13,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 )
 
 // forge pool fills the pools pools.yaml configures, lends a free member to a delegated agent
@@ -97,7 +96,7 @@ clean checkpoint.`,
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, result)
+				return encodeOutput(cmd.OutOrStdout(), options.format, result)
 			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Returned %s: the pool resets the member before it lends it again\n", args[0])
 			return err
@@ -219,7 +218,7 @@ func borrowMember(cmd *cobra.Command, options *globalOptions, daemon daemonPaths
 		}
 		borrowed := map[string]any{"pool": pool, "member": machine, "borrow": result["taskId"]}
 		if structured(options.format) {
-			return output.Encode(cmd.OutOrStdout(), options.format, borrowed)
+			return encodeOutput(cmd.OutOrStdout(), options.format, borrowed)
 		}
 		_, err = fmt.Fprintf(cmd.OutOrStdout(), "Borrowed %s from %s under %v: return it with sw pool return %v\n", machine, pool, result["taskId"], result["taskId"])
 		return err

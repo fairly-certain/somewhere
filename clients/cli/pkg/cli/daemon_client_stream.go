@@ -270,7 +270,7 @@ func (c daemonClient) stream(ctx context.Context, id, after string, entry func(k
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return cursor, ctxErr
 	}
-	return cursor, c.unreachable(err)
+	return cursor, c.unreachableForMethod(http.MethodGet, err)
 }
 
 // frame handles one event: an entry is passed on, and ends the stream when it is the

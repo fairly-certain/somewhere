@@ -761,7 +761,7 @@ func stopDaemonMachineForDelete(ctx context.Context, access daemonAccess, row vi
 
 func renderDestruction(cmd *cobra.Command, format output.Format, result cliDestroyResult) error {
 	if structured(format) {
-		return output.Encode(cmd.OutOrStdout(), format, result)
+		return encodeOutput(cmd.OutOrStdout(), format, result)
 	}
 	if err := renderAnalysis(cmd, format, result.Analysis); err != nil {
 		return err
@@ -776,7 +776,7 @@ func renderDestruction(cmd *cobra.Command, format output.Format, result cliDestr
 
 func renderAnalysis(cmd *cobra.Command, format output.Format, analysis cliDestructionAnalysis) error {
 	if structured(format) {
-		return output.Encode(cmd.OutOrStdout(), format, analysis)
+		return encodeOutput(cmd.OutOrStdout(), format, analysis)
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "machine: %s\n", analysis.Machine)
 	if analysis.Mount != "" {

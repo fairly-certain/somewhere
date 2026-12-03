@@ -11,7 +11,6 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/internal/dashboard"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
 
@@ -99,7 +98,7 @@ func newHostSetup(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				return printRefusal(cmd, options.format, err)
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, plan)
+				return encodeOutput(cmd.OutOrStdout(), options.format, plan)
 			}
 			return renderSetupPlan(cmd.OutOrStdout(), plan)
 		}

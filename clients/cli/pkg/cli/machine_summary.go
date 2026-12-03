@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
 
@@ -415,7 +414,7 @@ func newMachineShow(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				}
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, summary)
+				return encodeOutput(cmd.OutOrStdout(), options.format, summary)
 			}
 			out := cmd.OutOrStdout()
 			_, _ = fmt.Fprintf(out, "machine: %s (%s, %s)\n", row.Fleet.Name, row.Observed, orDash(row.Fleet.Provider))

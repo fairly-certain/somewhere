@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
 
@@ -93,7 +92,7 @@ func newMachineURL(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				}
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, result)
+				return encodeOutput(cmd.OutOrStdout(), options.format, result)
 			}
 			_, err = fmt.Fprintln(cmd.OutOrStdout(), result.URL)
 			if err != nil {

@@ -8,7 +8,6 @@ import (
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/assets"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
 
@@ -33,7 +32,7 @@ func newMachineSyncAgentTools(options *globalOptions, daemon daemonPaths) *cobra
 				},
 				func(results []cliAgentToolsSyncResult) error {
 					if structured(options.format) {
-						return output.Encode(cmd.OutOrStdout(), options.format, results)
+						return encodeOutput(cmd.OutOrStdout(), options.format, results)
 					}
 					writer := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
 					_, _ = fmt.Fprintln(writer, "MACHINE\tOUTCOME\tVERSION\tDETAIL")

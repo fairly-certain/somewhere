@@ -427,7 +427,7 @@ func newIngressURLCommand(options *globalOptions, daemon daemonPaths) *cobra.Com
 				out.Opened = opened
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, out)
+				return encodeOutput(cmd.OutOrStdout(), options.format, out)
 			}
 			_, err = fmt.Fprintln(cmd.OutOrStdout(), out.URL)
 			return err
@@ -518,7 +518,7 @@ func newIngressPinCommand(options *globalOptions, daemon daemonPaths) *cobra.Com
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			return renderIngressPin(cmd.OutOrStdout(), res)
 		},
@@ -572,7 +572,7 @@ func newIngressUnpinCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			return renderIngressUnpin(cmd.OutOrStdout(), res)
 		},
@@ -595,7 +595,7 @@ func runIngressStatus(cmd *cobra.Command, options *globalOptions, daemon daemonP
 		return err
 	}
 	if structured(options.format) {
-		return output.Encode(cmd.OutOrStdout(), options.format, res)
+		return encodeOutput(cmd.OutOrStdout(), options.format, res)
 	}
 	return renderIngressStatus(cmd.OutOrStdout(), res)
 }
@@ -682,10 +682,6 @@ func decodeIngressResult(op contract.Operation, out any) error {
 }
 
 func renderIngressStatus(w io.Writer, res ingressObserved) error {
-	if !res.Serving {
-		_, err := fmt.Fprintln(w, "Local ingress proxy: not serving")
-		return err
-	}
 	muxPort := 0
 	muxLabel := "disabled"
 	if res.MuxPort != nil && *res.MuxPort > 0 {
@@ -702,8 +698,24 @@ func renderIngressStatus(w io.Writer, res ingressObserved) error {
 		}
 		portsLabel = strings.Join(parts, ", ")
 	}
-	if _, err := fmt.Fprintf(w, "Local ingress proxy: serving\nMux port:            %s\nBound ports:         %s\n", muxLabel, portsLabel); err != nil {
-		return err
+	if !res.Serving {
+		if _, err := fmt.Fprintln(w, "Local ingress proxy: not serving"); err != nil {
+			return err
+		}
+		if res.MuxPort != nil || res.MuxConflict != "" {
+			if _, err := fmt.Fprintf(w, "Mux port:            %s\n", muxLabel); err != nil {
+				return err
+			}
+		}
+		if len(res.Ports) > 0 {
+			if _, err := fmt.Fprintf(w, "Bound ports:         %s\n", portsLabel); err != nil {
+				return err
+			}
+		}
+	} else {
+		if _, err := fmt.Fprintf(w, "Local ingress proxy: serving\nMux port:            %s\nBound ports:         %s\n", muxLabel, portsLabel); err != nil {
+			return err
+		}
 	}
 	if len(res.Conflicts) > 0 {
 		if _, err := fmt.Fprintln(w, "\nPort conflicts:"); err != nil {
@@ -747,8 +759,11 @@ func renderIngressStatus(w io.Writer, res ingressObserved) error {
 		}
 		return renderIngressEndpointsTable(w, res.Rows, muxPort, "", nil)
 	}
-	_, err := fmt.Fprintln(w, "\nEndpoints: none")
-	return err
+	if res.Serving {
+		_, err := fmt.Fprintln(w, "\nEndpoints: none")
+		return err
+	}
+	return nil
 }
 
 func renderIngressEndpointsTable(w io.Writer, rows []ingressServiceEndpoint, muxPort int, localAuthority string, peerLabels map[string]string) error {

@@ -13,7 +13,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/skills"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/skills/generate"
 )
@@ -49,7 +48,7 @@ func newSkillsSync(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			if dir != "" {
 				entries, syncErr := skills.SyncDir(dir, set)
 				if encodedData(options.format) {
-					if err := output.Encode(cmd.OutOrStdout(), options.format, map[string]any{
+					if err := encodeOutput(cmd.OutOrStdout(), options.format, map[string]any{
 						"generation": reg.Generation,
 						"files":      len(files),
 						"dir":        dir,
@@ -71,7 +70,7 @@ func newSkillsSync(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			}
 			entries, installErr := skills.Install(resolvedHome, set)
 			if encodedData(options.format) {
-				if err := output.Encode(cmd.OutOrStdout(), options.format, entries); err != nil {
+				if err := encodeOutput(cmd.OutOrStdout(), options.format, entries); err != nil {
 					return err
 				}
 			} else {

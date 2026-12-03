@@ -9,7 +9,6 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/internal/routes"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
 
@@ -60,7 +59,7 @@ func newAppleProxyCommand(options *globalOptions, daemon daemonPaths) *cobra.Com
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, result)
+				return encodeOutput(cmd.OutOrStdout(), options.format, result)
 			}
 			return render(cmd.OutOrStdout(), result)
 		}}
@@ -167,7 +166,7 @@ a machine its http://<machine>.sw.localhost:<port>/ links. swd then reads the fi
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, map[string]any{"machine": read.Machine, "routes": declaredRoutes, "proxy": status})
+				return encodeOutput(cmd.OutOrStdout(), options.format, map[string]any{"machine": read.Machine, "routes": declaredRoutes, "proxy": status})
 			}
 			declared := make([]string, 0, len(declaredRoutes))
 			for _, route := range declaredRoutes {

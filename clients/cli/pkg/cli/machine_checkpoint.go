@@ -8,7 +8,6 @@ import (
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
 
@@ -163,7 +162,7 @@ func runCheckpointCreate(cmd *cobra.Command, options *globalOptions, daemon daem
 	_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "%s %s: %s (key %s)\n", verb, op.ID, capabilityCheckpoint, key)
 	if f.noWait {
 		if structured(options.format) {
-			return output.Encode(out, options.format, op)
+			return encodeOutput(out, options.format, op)
 		}
 		return nil
 	}
@@ -189,7 +188,7 @@ func runCheckpointCreate(cmd *cobra.Command, options *globalOptions, daemon daem
 				payload["sealed"] = sealed
 			}
 		}
-		return output.Encode(out, options.format, payload)
+		return encodeOutput(out, options.format, payload)
 	}
 	return renderCheckpointCreateResult(out, fallbackMachine, settled.ID, machineRes)
 }
@@ -252,7 +251,7 @@ func runFollowedIntent(cmd *cobra.Command, options *globalOptions, daemon daemon
 	_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "%s %s: %s (key %s)\n", verb, op.ID, capName, key)
 	if f.noWait {
 		if structured(options.format) {
-			return output.Encode(out, options.format, op)
+			return encodeOutput(out, options.format, op)
 		}
 		return nil
 	}
@@ -268,7 +267,7 @@ func runFollowedIntent(cmd *cobra.Command, options *globalOptions, daemon daemon
 		return printRefusal(cmd, options.format, err)
 	}
 	if structured(options.format) {
-		return output.Encode(out, options.format, result)
+		return encodeOutput(out, options.format, result)
 	}
 	return render(out, result)
 }

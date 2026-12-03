@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
 
@@ -113,7 +112,7 @@ func newIngressPersonaCommand(options *globalOptions, daemon daemonPaths) *cobra
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			return renderIngressPersonaSet(cmd.OutOrStdout(), res)
 		},
@@ -154,7 +153,7 @@ func newIngressPersonaClearCommand(options *globalOptions, daemon daemonPaths) *
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			if res.Cleared {
 				_, err = fmt.Fprintf(cmd.OutOrStdout(), "cleared dev persona binding for %s\n", res.Machine)
@@ -194,7 +193,7 @@ func newIngressPersonasCommand(options *globalOptions, daemon daemonPaths) *cobr
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			return renderIngressPersonasObserved(cmd.OutOrStdout(), res)
 		},

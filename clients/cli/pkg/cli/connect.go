@@ -93,7 +93,7 @@ func newConnectCommand(options *globalOptions, daemon daemonPaths) *cobra.Comman
 		if err != nil {
 			return err
 		}
-		return output.Encode(cmd.OutOrStdout(), output.JSON, session)
+		return encodeOutput(cmd.OutOrStdout(), output.JSON, session)
 	}}
 	cmd.Flags().StringVar(&host, "host", "", "SSH destination of the host that runs the machine (required)")
 	cmd.Flags().StringVar(&action, "action", "start", "start, status or stop")

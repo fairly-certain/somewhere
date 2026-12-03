@@ -11,7 +11,6 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 	"github.com/spf13/cobra"
 )
@@ -96,8 +95,8 @@ func newAccountsCommand(options *globalOptions, daemon daemonPaths) *cobra.Comma
 				return reportAccount(cmd, options, row)
 			}
 		}
-		if structured(options.format) {
-			_ = encodeStructuredError(cmd.OutOrStdout(), options.format, structuredError(err))
+		if encodedData(options.format) {
+			_ = encodeOutput(cmd.OutOrStdout(), options.format, structuredError(err))
 		}
 		return err
 	}}
@@ -276,7 +275,7 @@ func readAccountValues(cmd *cobra.Command, spec accountSpec, fields []string, fr
 
 func reportAccount(cmd *cobra.Command, options *globalOptions, account contract.Account) error {
 	if structured(options.format) {
-		return output.Encode(cmd.OutOrStdout(), options.format, account)
+		return encodeOutput(cmd.OutOrStdout(), options.format, account)
 	}
 	if err := accountRows(cmd.OutOrStdout(), []contract.Account{account}); err != nil {
 		return err

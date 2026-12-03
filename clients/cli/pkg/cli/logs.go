@@ -122,43 +122,77 @@ func sinceInstant(text string, now time.Time) (time.Time, error) {
 
 // output reads machine's raw-output stream with query, handing each frame to frame, until
 // the stream ends; it returns the cursors after the last batch. A follow that falls behind
-// reads on from the behind frame's cursors; an error frame is the daemon's refusal.
+// reads on from the behind frame's cursors; a follow interrupted by a transient daemon
+// restart (EOF or unavailable socket) reconnects and resumes from the last cursors; an
+// error frame is the daemon's refusal.
 func (c daemonClient) output(ctx context.Context, machine string, query url.Values, follow bool, frame func(contract.OutputFrame) error) (map[string]contract.OutputCursor, error) {
 	var cursors map[string]contract.OutputCursor
+	var lost time.Time
+	backoff := 50 * time.Millisecond
 	for {
-		behind, err := c.outputOnce(ctx, machine, query, func(f contract.OutputFrame) error {
+		behind, gotFrame, err := c.outputOnce(ctx, machine, query, func(f contract.OutputFrame) error {
 			if f.Cursors != nil {
 				cursors = *f.Cursors
 			}
 			return frame(f)
 		})
-		if err != nil || !behind || !follow {
+		if gotFrame {
+			lost = time.Time{}
+			backoff = 50 * time.Millisecond
+		}
+		if !follow {
 			return cursors, err
 		}
-		text, err := json.Marshal(cursors)
-		if err != nil {
+		if err != nil && !c.retryable(err) {
 			return cursors, err
 		}
-		query.Set("cursor", string(text))
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return cursors, ctxErr
+		}
+		if len(cursors) > 0 {
+			text, marshalErr := json.Marshal(cursors)
+			if marshalErr != nil {
+				return cursors, marshalErr
+			}
+			query.Set("cursor", string(text))
+		}
+		if behind && err == nil {
+			continue
+		}
+		// Transient daemon restart EOF (err == nil) or retryable disconnect during --follow:
+		// wait briefly and resume from the last cursors up to c.retry.
+		if lost.IsZero() {
+			lost = time.Now()
+		}
+		if c.retry <= 0 || time.Since(lost) > c.retry {
+			return cursors, err
+		}
+		select {
+		case <-ctx.Done():
+			return cursors, ctx.Err()
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, 200*time.Millisecond)
 	}
 }
 
-// outputOnce reads one stream and reports whether it ended behind.
-func (c daemonClient) outputOnce(ctx context.Context, machine string, query url.Values, frame func(contract.OutputFrame) error) (bool, error) {
+// outputOnce reads one stream and reports whether it ended behind and whether any frame arrived.
+func (c daemonClient) outputOnce(ctx context.Context, machine string, query url.Values, frame func(contract.OutputFrame) error) (bool, bool, error) {
 	path := "/v1/output/" + url.PathEscape(machine) + "?" + query.Encode()
 	response, err := c.send(ctx, http.MethodGet, path, nil)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
 		data, _ := io.ReadAll(io.LimitReader(response.Body, 1<<16))
 		var refused contract.ErrorResponse
 		if json.Unmarshal(data, &refused) == nil && refused.Error.Message != "" {
-			return false, (&daemonRefusal{status: response.StatusCode, detail: refused.Error}).asCLIError()
+			return false, false, (&daemonRefusal{status: response.StatusCode, detail: refused.Error}).asCLIError()
 		}
-		return false, fmt.Errorf("swd answered the output of %s with %d", machine, response.StatusCode)
+		return false, false, fmt.Errorf("swd answered the output of %s with %d", machine, response.StatusCode)
 	}
+	gotFrame := false
 	scanner := bufio.NewScanner(response.Body)
 	scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
 	for scanner.Scan() {
@@ -167,32 +201,33 @@ func (c daemonClient) outputOnce(ctx context.Context, machine string, query url.
 		}
 		var f contract.OutputFrame
 		if err := json.Unmarshal(scanner.Bytes(), &f); err != nil {
-			return false, fmt.Errorf("swd sent an output frame sw cannot read: %w", err)
+			return false, gotFrame, fmt.Errorf("swd sent an output frame sw cannot read: %w", err)
 		}
+		gotFrame = true
 		switch f.Kind {
 		case contract.OutputFrameKindError:
 			if f.Error == nil {
-				return false, fmt.Errorf("the output of %s failed", machine)
+				return false, gotFrame, fmt.Errorf("the output of %s failed", machine)
 			}
-			return false, (&daemonRefusal{status: http.StatusOK, detail: *f.Error}).asCLIError()
+			return false, gotFrame, (&daemonRefusal{status: http.StatusOK, detail: *f.Error}).asCLIError()
 		case contract.OutputFrameKindBehind:
 			if err := frame(f); err != nil {
-				return false, err
+				return false, gotFrame, err
 			}
-			return true, nil
+			return true, gotFrame, nil
 		case contract.OutputFrameKindLine, contract.OutputFrameKindCursor:
 		}
 		if err := frame(f); err != nil {
-			return false, err
+			return false, gotFrame, err
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return false, ctxErr
+			return false, gotFrame, ctxErr
 		}
-		return false, c.unreachable(err)
+		return false, gotFrame, c.unreachableForMethod(http.MethodGet, err)
 	}
-	return false, nil
+	return false, gotFrame, nil
 }
 
 // logPrinter prints line frames: component | message, the prefix right-padded to the
@@ -302,7 +337,7 @@ func followOperationLogs(ctx context.Context, cmd *cobra.Command, options *globa
 			lines = lines[len(lines)-tailLines:]
 		}
 		if structured(options.format) {
-			return output.Encode(cmd.OutOrStdout(), options.format, op)
+			return encodeOutput(cmd.OutOrStdout(), options.format, op)
 		}
 		for _, line := range lines {
 			if _, err := fmt.Fprintln(cmd.OutOrStdout(), line); err != nil {

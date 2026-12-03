@@ -30,7 +30,6 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 )
 
@@ -189,7 +188,7 @@ func newProviderSearchCommand(options *globalOptions) *cobra.Command {
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, hits)
+				return encodeOutput(cmd.OutOrStdout(), options.format, hits)
 			}
 			if len(hits) == 0 {
 				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No matching bundles found.")
@@ -218,7 +217,7 @@ func newProviderOutdatedCommand(options *globalOptions) *cobra.Command {
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, entries)
+				return encodeOutput(cmd.OutOrStdout(), options.format, entries)
 			}
 			if len(entries) == 0 {
 				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No installed or configured bundles to check.")
@@ -286,9 +285,9 @@ func newProviderUpdateCommand(options *globalOptions, daemon daemonPaths) *cobra
 			}
 			if structured(options.format) {
 				if len(results) == 1 && bundleID != "" {
-					return output.Encode(cmd.OutOrStdout(), options.format, results[0])
+					return encodeOutput(cmd.OutOrStdout(), options.format, results[0])
 				}
-				return output.Encode(cmd.OutOrStdout(), options.format, results)
+				return encodeOutput(cmd.OutOrStdout(), options.format, results)
 			}
 			for _, res := range results {
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Updated %s to %s (%s, class=%s).\n", res.Bundle, res.Version, res.ToGeneration, res.Class)
@@ -317,7 +316,7 @@ func newProviderRollbackCommand(options *globalOptions, daemon daemonPaths) *cob
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Rolled back %s to %s (%s).\n", res.Bundle, res.Version, res.ToGeneration)
 			return nil
@@ -338,7 +337,7 @@ func newProviderLockCommand(options *globalOptions) *cobra.Command {
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, report)
+				return encodeOutput(cmd.OutOrStdout(), options.format, report)
 			}
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Wrote %s (%d bundle(s)).\n", report.Path, report.Bundles)
 			return nil

@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/role"
 	"github.com/spf13/cobra"
 )
@@ -65,7 +64,7 @@ func newConfigShow(options *globalOptions, resolve ConfigResolver, resolveOption
 			}
 			report := configShowReport{Files: resolved.Files, Settings: config.Describe(resolved)}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, report)
+				return encodeOutput(cmd.OutOrStdout(), options.format, report)
 			}
 			out := cmd.OutOrStdout()
 			_, _ = fmt.Fprintf(out, "files: %s\n", listOrNone(report.Files))
@@ -98,7 +97,7 @@ func newConfigExplain(options *globalOptions, resolve ConfigResolver, resolveOpt
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, setting)
+				return encodeOutput(cmd.OutOrStdout(), options.format, setting)
 			}
 			return renderExplain(cmd.OutOrStdout(), setting)
 		},
@@ -251,7 +250,7 @@ func newConfigValidate(options *globalOptions, resolve ConfigResolver, resolveOp
 				report.Warnings = unknownGenerationWarnings(cmd.Context(), resolved.Config)
 			}
 			if structured(options.format) {
-				if encodeErr := output.Encode(cmd.OutOrStdout(), options.format, report); encodeErr != nil {
+				if encodeErr := encodeOutput(cmd.OutOrStdout(), options.format, report); encodeErr != nil {
 					return encodeErr
 				}
 				return err

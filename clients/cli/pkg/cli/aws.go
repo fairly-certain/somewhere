@@ -949,12 +949,12 @@ Once the session is valid, an aws.login.v1 Operation waiting for login is answer
 			arguments["machine"] = args[0]
 		}
 		result, err := syncAWS(cmd, daemon, arguments)
-		if structured(options.format) && options.format != output.Quiet {
+		if encodedData(options.format) {
 			if err != nil {
-				_ = encodeStructuredError(cmd.OutOrStdout(), options.format, structuredError(err))
+				_ = encodeOutput(cmd.OutOrStdout(), options.format, structuredError(err))
 				return err
 			}
-			if encodeErr := output.Encode(cmd.OutOrStdout(), options.format, result); encodeErr != nil {
+			if encodeErr := encodeOutput(cmd.OutOrStdout(), options.format, result); encodeErr != nil {
 				return encodeErr
 			}
 		} else if err != nil {
@@ -1009,7 +1009,7 @@ func renderAWS(cmd *cobra.Command, options *globalOptions, results []awsStatus) 
 		return nil
 	}
 	if structured(options.format) {
-		return output.Encode(cmd.OutOrStdout(), options.format, results)
+		return encodeOutput(cmd.OutOrStdout(), options.format, results)
 	}
 	writer := output.NewHumanTable(cmd.OutOrStdout(), options.noColor, "MACHINE", "PROFILE", "STATE", "DETAIL")
 	for _, status := range results {

@@ -101,7 +101,7 @@ func newHostSyncAgentTools(options *globalOptions, run runner.Runner) *cobra.Com
 				}
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, result)
+				return encodeOutput(cmd.OutOrStdout(), options.format, result)
 			}
 			if options.format == output.Quiet {
 				return nil

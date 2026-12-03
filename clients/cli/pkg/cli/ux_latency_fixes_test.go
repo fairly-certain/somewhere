@@ -349,21 +349,21 @@ func TestStaticCommandSkipsRegistryDialAndConcurrentSchemaFetch(t *testing.T) {
 		t.Fatalf("static command 'status' must skip mountRegistryCommands dial, got %d calls", regCalls.Load())
 	}
 
-	// 2. Root --help mounts registry and fetches schemas concurrently.
-	rootHelp := NewRootCommand(Dependencies{
+	// 2. Dynamic extension command mounts registry and fetches schemas concurrently.
+	rootExt := NewRootCommand(Dependencies{
 		DaemonSocket:      sock,
 		MountRegistry:     true,
-		RegistryCachePath: filepath.Join(dir, "cache-help.json"),
-		StartupArgs:       []string{"--help"},
+		RegistryCachePath: filepath.Join(dir, "cache-ext.json"),
+		StartupArgs:       []string{"ext-one"},
 	})
 	if regCalls.Load() == 0 {
-		t.Fatalf("root --help must mount registry commands")
+		t.Fatalf("dynamic command must mount registry commands")
 	}
 	if maxInFlight.Load() < 2 {
 		t.Fatalf("expected concurrent schema fetches (maxInFlight >= 2), got %d", maxInFlight.Load())
 	}
-	if findChildCommand(rootHelp, "ext-one") == nil || findChildCommand(rootHelp, "ext-three") == nil {
-		t.Fatalf("expected dynamic extension commands mounted on root --help")
+	if findChildCommand(rootExt, "ext-one") == nil || findChildCommand(rootExt, "ext-three") == nil {
+		t.Fatalf("expected dynamic extension commands mounted")
 	}
 }
 

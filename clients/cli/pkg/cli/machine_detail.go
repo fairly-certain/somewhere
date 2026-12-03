@@ -218,7 +218,7 @@ func newMachineDetail(options *globalOptions, daemon daemonPaths) *cobra.Command
 			if err != nil {
 				return err
 			}
-			return output.Encode(cmd.OutOrStdout(), output.JSON, result)
+			return encodeOutput(cmd.OutOrStdout(), output.JSON, result)
 		},
 	}
 }

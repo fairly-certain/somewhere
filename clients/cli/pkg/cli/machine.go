@@ -67,7 +67,7 @@ func newMachineSSHConfig(options *globalOptions, service MachineService) *cobra.
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, result)
+				return encodeOutput(cmd.OutOrStdout(), options.format, result)
 			}
 			if !result.Needed {
 				_, err = fmt.Fprintf(cmd.OutOrStdout(), "no SSH configuration is needed for the %s backend\n", result.Backend)
@@ -109,7 +109,7 @@ func newMachineVerifyIsolation(options *globalOptions, daemon daemonPaths) *cobr
 				return err
 			}
 			if structured(options.format) {
-				if renderErr := output.Encode(cmd.OutOrStdout(), options.format, results); renderErr != nil {
+				if renderErr := encodeOutput(cmd.OutOrStdout(), options.format, results); renderErr != nil {
 					return renderErr
 				}
 				return err
@@ -306,8 +306,11 @@ func newMachineList(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			case coverage.Freshness != contract.CoverageEntryFreshnessCurrent:
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "sw: swd's newest read of this host is late; these machines are as of %s\n", observedAt(*coverage))
 			}
+			if options.format == output.Quiet {
+				return unread
+			}
 			if structured(options.format) {
-				if err := output.Encode(cmd.OutOrStdout(), options.format, machines); err != nil {
+				if err := encodeOutput(cmd.OutOrStdout(), options.format, machines); err != nil {
 					return err
 				}
 				return unread
@@ -402,7 +405,7 @@ func newMachineInspect(options *globalOptions, daemon daemonPaths) *cobra.Comman
 				BaseSummary: row.Fleet.BaseSummary,
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, item)
+				return encodeOutput(cmd.OutOrStdout(), options.format, item)
 			}
 			location := "mount: " + item.Mount
 			if item.Mount == "" {

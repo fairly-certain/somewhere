@@ -100,6 +100,18 @@ func newDownCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				})
 			}
 
+			confirmPrompt := fmt.Sprintf("Permanently destroy workspace %s (%s)?", row.Machine, providerName)
+			if force {
+				confirmPrompt = fmt.Sprintf("Permanently destroy workspace %s (%s) WITH --force (skipping dirty-workspace checks)?", row.Machine, providerName)
+			}
+			cliName := cmpOr(cmd.Root().Name(), "sw")
+			confirmHint := fmt.Sprintf("Re-run with `%s down %s --destroy --yes` to skip interactive confirmation.", cliName, row.Fleet.Name)
+			// Under --non-interactive without --yes, fail closed immediately BEFORE
+			// submitting workspace.git.observe.v1 or detaching any background work.
+			if !yes && isNonInteractiveCmd(cmd) {
+				return printRefusal(cmd, options.format, confirmDestructiveAction(cmd, options.format, false, confirmPrompt, confirmHint))
+			}
+
 			progress := newTTYProgress(cmd, options.format)
 			defer progress.Clear()
 
@@ -118,12 +130,6 @@ func newDownCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			}
 
 			progress.Clear()
-			confirmPrompt := fmt.Sprintf("Permanently destroy workspace %s (%s)?", row.Machine, providerName)
-			if force {
-				confirmPrompt = fmt.Sprintf("Permanently destroy workspace %s (%s) WITH --force (skipping dirty-workspace checks)?", row.Machine, providerName)
-			}
-			cliName := cmpOr(cmd.Root().Name(), "sw")
-			confirmHint := fmt.Sprintf("Re-run with `%s down %s --destroy --yes` to skip interactive confirmation.", cliName, row.Fleet.Name)
 			if err := confirmDestructiveAction(cmd, options.format, yes, confirmPrompt, confirmHint); err != nil {
 				return printRefusal(cmd, options.format, err)
 			}
@@ -272,7 +278,7 @@ func renderDownResult(cmd *cobra.Command, options *globalOptions, res downResult
 		return nil
 	}
 	if structured(options.format) {
-		return output.Encode(cmd.OutOrStdout(), options.format, res)
+		return encodeOutput(cmd.OutOrStdout(), options.format, res)
 	}
 	out := cmd.OutOrStdout()
 	if res.ResidualRatePerDay > 0 {

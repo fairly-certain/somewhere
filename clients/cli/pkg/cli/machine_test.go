@@ -241,9 +241,9 @@ func TestHostDoctorReportsMachineVersionDrift(t *testing.T) {
 	f.rows[0].Fleet.SwVersion = "v1.0.0"
 	f.machinesCoverage = []contract.CoverageEntry{{Source: "local", Status: contract.CoverageEntryStatusChecked, Freshness: contract.CoverageEntryFreshnessCurrent}}
 	var stdout bytes.Buffer
-	command := newMachineDoctor(&globalOptions{format: output.Quiet}, daemonPaths{socket: f.socket, intents: f.intents}, "v1.0.0", role.Host)
+	command := newMachineDoctor(&globalOptions{format: output.JSON}, daemonPaths{socket: f.socket, intents: f.intents}, "v1.0.0", role.Host)
 	command.SetOut(&stdout)
-	if err := command.Execute(); err != nil || !strings.Contains(stdout.String(), `"host_version":"v1.0.0"`) || !strings.Contains(stdout.String(), `"status":"current"`) {
+	if err := command.Execute(); err != nil || !strings.Contains(stdout.String(), `"host_version": "v1.0.0"`) || !strings.Contains(stdout.String(), `"status": "current"`) {
 		t.Fatalf("stdout=%q err=%v", stdout.String(), err)
 	}
 }

@@ -454,10 +454,10 @@ func runUpClaimTarget(
 			return nil
 		}
 		if structured(options.format) {
-			return output.Encode(cmd.OutOrStdout(), options.format, op)
+			return encodeOutput(cmd.OutOrStdout(), options.format, op)
 		}
 		if op.Result != nil {
-			return output.Encode(cmd.OutOrStdout(), output.JSON, *op.Result)
+			return encodeOutput(cmd.OutOrStdout(), output.JSON, *op.Result)
 		}
 		_, err = fmt.Fprintf(cmd.OutOrStdout(), "Planned %s (op=%s)\n", target, op.ID)
 		return err
@@ -545,7 +545,7 @@ func renderUpPlan(cmd *cobra.Command, options *globalOptions, plan config.SwPlan
 		return nil
 	}
 	if structured(options.format) {
-		return output.Encode(cmd.OutOrStdout(), options.format, plan)
+		return encodeOutput(cmd.OutOrStdout(), options.format, plan)
 	}
 	out := cmd.OutOrStdout()
 	cliName := "sw"
@@ -676,7 +676,7 @@ func renderUpResult(cmd *cobra.Command, options *globalOptions, res upResult) er
 		return nil
 	}
 	if structured(options.format) {
-		return output.Encode(cmd.OutOrStdout(), options.format, res)
+		return encodeOutput(cmd.OutOrStdout(), options.format, res)
 	}
 	out := cmd.OutOrStdout()
 	cliName := "sw"

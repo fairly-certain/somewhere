@@ -78,7 +78,7 @@ func newOffloadRunCommand(options *globalOptions, daemon daemonPaths, commandRun
 				return printRefusal(cmd, options.format, err)
 			}
 			if options != nil && structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			if options != nil && options.format == output.Quiet {
 				return nil
@@ -283,7 +283,7 @@ func newOffloadStatusCommand(options *globalOptions, commandRunner runner.Runner
 				return printRefusal(cmd, options.format, err)
 			}
 			if options != nil && structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			if options != nil && options.format == output.Quiet {
 				return nil
@@ -319,7 +319,7 @@ func newOffloadDownCommand(options *globalOptions, daemon daemonPaths, commandRu
 				return printRefusal(cmd, options.format, err)
 			}
 			if options != nil && structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			if options != nil && options.format == output.Quiet {
 				return nil

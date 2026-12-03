@@ -8,7 +8,6 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
 
@@ -151,7 +150,7 @@ func newSecretsProvidersCommand(options *globalOptions, daemon daemonPaths) *cob
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			if len(res.Providers) == 0 {
 				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No secret providers configured. Add one with `sw secrets providers add <id> --kind 1password`.")
@@ -212,7 +211,7 @@ func newSecretsProviderAddCommand(options *globalOptions, daemon daemonPaths) *c
 				return err
 			}
 			if structured(options.format) && op.Result != nil {
-				return output.Encode(cmd.OutOrStdout(), options.format, *op.Result)
+				return encodeOutput(cmd.OutOrStdout(), options.format, *op.Result)
 			}
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Configured secret provider %s (%s)\n", positional[0], kind)
 			return nil
@@ -243,7 +242,7 @@ func newSecretsProviderRemoveCommand(options *globalOptions, daemon daemonPaths)
 				return err
 			}
 			if structured(options.format) && op.Result != nil {
-				return output.Encode(cmd.OutOrStdout(), options.format, *op.Result)
+				return encodeOutput(cmd.OutOrStdout(), options.format, *op.Result)
 			}
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Removed secret provider %s\n", positional[0])
 			return nil
@@ -274,7 +273,7 @@ func newSecretsProviderItemsCommand(options *globalOptions, daemon daemonPaths) 
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			if len(res.Items) == 0 {
 				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No matching items.")
@@ -317,7 +316,7 @@ func newSecretsBindingsCommand(options *globalOptions, daemon daemonPaths) *cobr
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			if len(res.Bindings) == 0 {
 				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No secret bindings configured.")
@@ -367,7 +366,7 @@ func newSecretsBindCommand(options *globalOptions, daemon daemonPaths) *cobra.Co
 				return err
 			}
 			if structured(options.format) && op.Result != nil {
-				return output.Encode(cmd.OutOrStdout(), options.format, *op.Result)
+				return encodeOutput(cmd.OutOrStdout(), options.format, *op.Result)
 			}
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Bound secret %s -> %s (%s)\n", positional[0], provider, item)
 			return nil
@@ -400,7 +399,7 @@ func newSecretsUnbindCommand(options *globalOptions, daemon daemonPaths) *cobra.
 				return err
 			}
 			if structured(options.format) && op.Result != nil {
-				return output.Encode(cmd.OutOrStdout(), options.format, *op.Result)
+				return encodeOutput(cmd.OutOrStdout(), options.format, *op.Result)
 			}
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Removed secret binding %s\n", positional[0])
 			return nil
@@ -427,7 +426,7 @@ func newSecretsTestCommand(options *globalOptions, daemon daemonPaths) *cobra.Co
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			if res.TTLSeconds != nil {
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "ok: %s (%s, ttl %ds)\n", res.Name, res.Kind, *res.TTLSeconds)
@@ -478,7 +477,7 @@ func newSecretsRunCommand(options *globalOptions, daemon daemonPaths) *cobra.Com
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, res)
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			if res.Stdout != "" {
 				_, _ = fmt.Fprint(cmd.OutOrStdout(), res.Stdout)
@@ -516,7 +515,7 @@ func newSecretsOperation(options *globalOptions, daemon daemonPaths, use, short,
 			operationErr = clierror.New("SW_SECRETS_PERMISSIONS_UNSAFE", "secrets.env permissions must be 0600")
 		}
 		if structured(options.format) {
-			if err := output.Encode(cmd.OutOrStdout(), options.format, status); err != nil {
+			if err := encodeOutput(cmd.OutOrStdout(), options.format, status); err != nil {
 				return err
 			}
 			return operationErr

@@ -287,8 +287,11 @@ func gatewaySuffix(mode string) string {
 }
 
 func renderMachineDoctor(cmd *cobra.Command, options *globalOptions, result cliVersionDriftResult) error {
+	if options.format == output.Quiet {
+		return nil
+	}
 	if structured(options.format) {
-		return output.Encode(cmd.OutOrStdout(), options.format, result)
+		return encodeOutput(cmd.OutOrStdout(), options.format, result)
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "host Somewhere: %s (role: %s, backend: %s%s)\n", result.HostVersion, result.Role, orDash(result.Backend), gatewaySuffix(result.Gateway))
 	okCount := 0

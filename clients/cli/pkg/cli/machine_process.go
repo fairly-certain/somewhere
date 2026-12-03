@@ -9,7 +9,6 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/internal/reference"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/guestinfo"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
 
@@ -159,7 +158,7 @@ func newMachineTop(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				if !all && len(results) == 1 {
 					payload = results[0]
 				}
-				if err := output.Encode(cmd.OutOrStdout(), options.format, payload); err != nil {
+				if err := encodeOutput(cmd.OutOrStdout(), options.format, payload); err != nil {
 					return err
 				}
 			} else {
@@ -234,7 +233,7 @@ func newMachineKill(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			}
 			result := cliKillResult{Machine: display, KillResult: killed}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, result)
+				return encodeOutput(cmd.OutOrStdout(), options.format, result)
 			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s: sent SIG%s to %d %s\n", result.Machine, result.Signal, result.PID, guestinfo.DescribeProcess(result.Command, result.Role))
 			return err

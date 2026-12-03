@@ -13,7 +13,6 @@ import (
 	"strings"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 	"github.com/spf13/cobra"
 )
@@ -93,7 +92,7 @@ has changes made inside the machine, or commits the host branch lacks, and names
 			}
 			result.Machine, result.Repository = row.Fleet.Name, entry.Path
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, result)
+				return encodeOutput(cmd.OutOrStdout(), options.format, result)
 			}
 			commits := "the commit was already there"
 			if result.Bundled {

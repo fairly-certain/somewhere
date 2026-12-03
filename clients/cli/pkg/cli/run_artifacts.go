@@ -270,7 +270,7 @@ func runModeLabel(workload string) string {
 
 func renderRunWorkloadReceipt(cmd *cobra.Command, options *globalOptions, r runWorkloadReceipt) error {
 	if structured(options.format) {
-		return output.Encode(cmd.OutOrStdout(), options.format, r)
+		return encodeOutput(cmd.OutOrStdout(), options.format, r)
 	}
 	if options.format == output.Quiet {
 		return nil

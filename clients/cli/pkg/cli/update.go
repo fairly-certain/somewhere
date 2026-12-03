@@ -163,7 +163,7 @@ func newRollbackCommand(options *globalOptions, service UpdateService) *cobra.Co
 func writeUpdateResult(w io.Writer, format output.Format, value any, quiet, text string) error {
 	switch format {
 	case output.JSON, output.YAML:
-		return output.Encode(w, format, value)
+		return encodeOutput(w, format, value)
 	case output.Quiet:
 		_, err := fmt.Fprintln(w, quiet)
 		return err

@@ -61,7 +61,7 @@ func newMachineFacts(options *globalOptions, daemon daemonPaths) *cobra.Command 
 				return printRefusal(cmd, options.format, err)
 			}
 			if structured(options.format) || options.format == output.JSONL {
-				if err := output.Encode(cmd.OutOrStdout(), jsonForStream(options.format), result); err != nil {
+				if err := encodeOutput(cmd.OutOrStdout(), jsonForStream(options.format), result); err != nil {
 					return err
 				}
 			} else if options.format != output.Quiet {

@@ -5,7 +5,6 @@ import (
 	"io"
 	"strings"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
 
@@ -39,7 +38,7 @@ A running older daemon gives way, and the next connection starts the new build.`
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, result)
+				return encodeOutput(cmd.OutOrStdout(), options.format, result)
 			}
 			return writeDaemonInstall(cmd.OutOrStdout(), result)
 		},
@@ -62,7 +61,7 @@ func newDaemonStatusCommand(options *globalOptions) *cobra.Command {
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, status)
+				return encodeOutput(cmd.OutOrStdout(), options.format, status)
 			}
 			return writeDaemonStatus(cmd.OutOrStdout(), status)
 		},
@@ -84,7 +83,7 @@ func newDaemonUninstallCommand(options *globalOptions) *cobra.Command {
 			}
 			result := map[string]any{"removed": removed, "kept": []string{setup.store(), setup.logPath(), setup.approvalsPath(), setup.link(), setup.builds()}}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, result)
+				return encodeOutput(cmd.OutOrStdout(), options.format, result)
 			}
 			out := cmd.OutOrStdout()
 			_, _ = fmt.Fprintf(out, "Stopped swd and removed %s.\n", orNone(removed))

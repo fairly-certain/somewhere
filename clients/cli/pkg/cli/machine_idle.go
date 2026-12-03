@@ -7,7 +7,6 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/internal/dashboard"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
 
@@ -26,8 +25,8 @@ Target accepts <name> (when unique) or <instance>/<name> (for example boat/my-vm
 		Annotations: map[string]string{streamsAnnotation: "true"},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			printed, err := runFleetAction(cmd, options, daemon, dashboard.ActionWake, args[0], host, key, noWait)
-			if err != nil && !printed && structured(options.format) {
-				_ = encodeStructuredError(cmd.OutOrStdout(), options.format, structuredError(err))
+			if err != nil && !printed && encodedData(options.format) {
+				_ = encodeOutput(cmd.OutOrStdout(), options.format, structuredError(err))
 			}
 			return err
 		},
@@ -53,8 +52,8 @@ Target accepts <name> (when unique) or <instance>/<name> (for example boat/my-vm
 		Annotations: map[string]string{streamsAnnotation: "true"},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			printed, err := runFleetAction(cmd, options, daemon, dashboard.ActionSleep, args[0], host, key, noWait)
-			if err != nil && !printed && structured(options.format) {
-				_ = encodeStructuredError(cmd.OutOrStdout(), options.format, structuredError(err))
+			if err != nil && !printed && encodedData(options.format) {
+				_ = encodeOutput(cmd.OutOrStdout(), options.format, structuredError(err))
 			}
 			return err
 		},
@@ -114,7 +113,7 @@ workers and companion services typically need 8192 MiB; 4096 may not be enough.`
 				}
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, result)
+				return encodeOutput(cmd.OutOrStdout(), options.format, result)
 			}
 			restarted := ""
 			if result.Restarted {

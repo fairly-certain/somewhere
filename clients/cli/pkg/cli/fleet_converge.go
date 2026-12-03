@@ -390,7 +390,7 @@ func submitAndFollowFleetIntent(
 	_, _ = fmt.Fprintf(announce, "%s %s: %s (%s, key %s)\n", verb, op.ID, label, capName, key)
 	if noWait || terminal(op.State) {
 		if structured(options.format) || options.format == output.JSONL {
-			return true, output.Encode(out, jsonForStream(options.format), op)
+			return true, encodeOutput(out, jsonForStream(options.format), op)
 		}
 		return false, nil
 	}
@@ -412,7 +412,7 @@ func submitAndFollowFleetIntent(
 	}
 	printed := structured(options.format)
 	if printed {
-		if err := output.Encode(out, options.format, settled); err != nil {
+		if err := encodeOutput(out, options.format, settled); err != nil {
 			return false, err
 		}
 	}
@@ -447,7 +447,7 @@ func newFleetConvergeCommand(options *globalOptions, daemon daemonPaths) *cobra.
 					return printRefusal(cmd, options.format, err)
 				}
 				if structured(options.format) || options.format == output.JSONL {
-					return output.Encode(cmd.OutOrStdout(), jsonForStream(options.format), snapshot)
+					return encodeOutput(cmd.OutOrStdout(), jsonForStream(options.format), snapshot)
 				}
 				return renderConvergenceTree(cmd.OutOrStdout(), options.noColor, snapshot)
 			}
@@ -516,7 +516,7 @@ func newFleetConvergeCommand(options *globalOptions, daemon daemonPaths) *cobra.
 					plan["signature"] = sig
 				}
 				if structured(options.format) || options.format == output.JSONL {
-					return output.Encode(cmd.OutOrStdout(), jsonForStream(options.format), plan)
+					return encodeOutput(cmd.OutOrStdout(), jsonForStream(options.format), plan)
 				}
 				_, err = fmt.Fprintf(cmd.OutOrStdout(), "Dry-run plan for %s (%s): target %s\n", capability.FleetConvergeV1, intentKey, targetVersion)
 				return err
@@ -619,7 +619,7 @@ func newFleetDecisionsCommand(options *globalOptions, daemon daemonPaths) *cobra
 			_, _, snoozes := decodeUpdatesConvergence(updatesRead, time.Now())
 			pending, snoozedCount := decodeFleetDecisions(decisionsRead, snoozes)
 			if structured(options.format) || options.format == output.JSONL {
-				return output.Encode(cmd.OutOrStdout(), jsonForStream(options.format), map[string]any{
+				return encodeOutput(cmd.OutOrStdout(), jsonForStream(options.format), map[string]any{
 					"cursor":                 decisionsRead.Cursor,
 					"decisions":              nonNilSlice(pending),
 					"snoozes":                nonNilSlice(snoozes),

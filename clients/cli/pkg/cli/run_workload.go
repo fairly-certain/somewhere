@@ -74,7 +74,7 @@ func renderLocalRunList(cmd *cobra.Command, options *globalOptions, flags runWor
 		doc.Workloads = []string{}
 	}
 	if structured(options.format) {
-		return output.Encode(cmd.OutOrStdout(), options.format, doc)
+		return encodeOutput(cmd.OutOrStdout(), options.format, doc)
 	}
 	if options.format == output.Quiet {
 		return nil

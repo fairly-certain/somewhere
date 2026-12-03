@@ -494,7 +494,7 @@ func syncOneOrAll[T any](all bool, args []string, one func(string) (T, error), e
 
 func renderSyncResults(cmd *cobra.Command, format output.Format, results []cliSyncResult) error {
 	if structured(format) {
-		return output.Encode(cmd.OutOrStdout(), format, results)
+		return encodeOutput(cmd.OutOrStdout(), format, results)
 	}
 	writer := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
 	_, _ = fmt.Fprintln(writer, "MACHINE\tOUTCOME\tVERSION\tVERIFIED\tDESTINATION")
@@ -510,7 +510,7 @@ func renderSyncResults(cmd *cobra.Command, format output.Format, results []cliSy
 
 func renderDocsSyncResults(cmd *cobra.Command, format output.Format, results []cliDocsSyncResult) error {
 	if structured(format) {
-		return output.Encode(cmd.OutOrStdout(), format, results)
+		return encodeOutput(cmd.OutOrStdout(), format, results)
 	}
 	writer := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
 	_, _ = fmt.Fprintln(writer, "MACHINE\tOUTCOME\tUPDATED\tALIAS\tBYTES\tSKILLS\tDESTINATION")

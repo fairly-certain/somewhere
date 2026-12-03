@@ -10,7 +10,6 @@ import (
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/role"
 	"github.com/spf13/cobra"
 )
@@ -127,7 +126,7 @@ func newContextListCommand(options *globalOptions) *cobra.Command {
 				})
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, rows)
+				return encodeOutput(cmd.OutOrStdout(), options.format, rows)
 			}
 			out := cmd.OutOrStdout()
 			if len(rows) == 0 {
@@ -185,7 +184,7 @@ func newContextUseCommand(options *globalOptions) *cobra.Command {
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, map[string]string{
+				return encodeOutput(cmd.OutOrStdout(), options.format, map[string]string{
 					"context": name,
 					"path":    writtenPath,
 				})
@@ -234,7 +233,7 @@ func newContextCreateCommand(options *globalOptions) *cobra.Command {
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, map[string]any{
+				return encodeOutput(cmd.OutOrStdout(), options.format, map[string]any{
 					"name":        name,
 					"config_path": configPath,
 					"default":     setDefault,
@@ -296,7 +295,7 @@ func newContextStatusCommand(options *globalOptions) *cobra.Command {
 				report.WorkspaceDir = resolved.Config.WorkspaceDir
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, report)
+				return encodeOutput(cmd.OutOrStdout(), options.format, report)
 			}
 			w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
 			_, _ = fmt.Fprintf(w, "context:\t%s\n", report.Name)

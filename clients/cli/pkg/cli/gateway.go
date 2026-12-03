@@ -7,7 +7,6 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
 
@@ -77,7 +76,7 @@ func newGatewayCommand(options *globalOptions, daemon daemonPaths, backendName f
 				status.Mode = gatewayModeDown
 			}
 			if structured(options.format) {
-				if err := output.Encode(cmd.OutOrStdout(), options.format, status); err != nil {
+				if err := encodeOutput(cmd.OutOrStdout(), options.format, status); err != nil {
 					return err
 				}
 				return operationErr

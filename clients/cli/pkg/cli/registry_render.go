@@ -87,7 +87,7 @@ func runDynamicCapability(cmd *cobra.Command, options *globalOptions, daemon dae
 		payload = *settled.Result
 	}
 	if structured(options.format) {
-		return output.Encode(cmd.OutOrStdout(), options.format, payload)
+		return encodeOutput(cmd.OutOrStdout(), options.format, payload)
 	}
 	if len(columns) == 0 && settled.Capability == capability.PlacementPlanV1 && settled.Result != nil {
 		if handled, err := renderPlacementPlanForDaemon(cmd.Context(), access.client, cmd.OutOrStdout(), *settled.Result); handled || err != nil {

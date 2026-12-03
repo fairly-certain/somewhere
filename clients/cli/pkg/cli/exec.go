@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
 
@@ -174,7 +173,7 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 						Cwd:        resolvedCwd,
 						LogFile:    savedLog,
 					}
-					if encErr := output.Encode(cmd.OutOrStdout(), options.format, record); encErr != nil {
+					if encErr := encodeOutput(cmd.OutOrStdout(), options.format, record); encErr != nil {
 						return encErr
 					}
 				} else if budget.active() {

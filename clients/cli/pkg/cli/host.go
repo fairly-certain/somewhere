@@ -63,7 +63,7 @@ func newHostResources(options *globalOptions, daemon daemonPaths) *cobra.Command
 			if !structured(format) {
 				format = output.JSON
 			}
-			return output.Encode(cmd.OutOrStdout(), format, report)
+			return encodeOutput(cmd.OutOrStdout(), format, report)
 		},
 	}
 }

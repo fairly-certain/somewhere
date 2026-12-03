@@ -94,7 +94,7 @@ func submitPeerWrite(cmd *cobra.Command, options *globalOptions, daemon daemonPa
 		return refusedAt(err)
 	}
 	if structured(options.format) {
-		if err := output.Encode(cmd.OutOrStdout(), options.format, settled); err != nil {
+		if err := encodeOutput(cmd.OutOrStdout(), options.format, settled); err != nil {
 			return err
 		}
 	}

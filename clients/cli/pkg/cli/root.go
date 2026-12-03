@@ -208,6 +208,9 @@ func NewRootCommand(deps Dependencies) *cobra.Command {
 		Version:       info.Version,
 		Args:          cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if options.format == output.Quiet {
+				return nil
+			}
 			return cmd.Help()
 		},
 		PersistentPreRunE: persistentPreRun(options, deps),
@@ -318,8 +321,8 @@ func NewRootCommand(deps Dependencies) *cobra.Command {
 }
 
 // shouldSkipRegistryMount reports whether startup can skip mountRegistryCommands's
-// synchronous swd dial because the first positional argument already resolves to a
-// built-in static command (unless root --help, help, or shell completion is requested).
+// synchronous swd dial because the invocation targets a built-in static command or
+// static root utility (--version, --help, help <static-cmd>, completion).
 func shouldSkipRegistryMount(root *cobra.Command, deps Dependencies) bool {
 	if root == nil {
 		return false
@@ -338,15 +341,15 @@ func shouldSkipRegistryMount(root *cobra.Command, deps Dependencies) bool {
 	flags.SetOutput(io.Discard)
 	cloneCommandFlags(flags, []*cobra.Command{root}, root)
 
-	// Check for root --help / -h before the first positional argument.
+	// Check for static root flags (--help / -h / --version) before the first positional argument.
 	var positionals []string
 	for i := 0; i < len(rawArgs); i++ {
 		s := rawArgs[i]
 		switch {
 		case s == "--":
 			i = len(rawArgs)
-		case (s == "-h" || s == "--help") && len(positionals) == 0:
-			return false
+		case (s == "-h" || s == "--help" || s == "--version") && len(positionals) == 0:
+			return true
 		case strings.HasPrefix(s, "--") && !strings.Contains(s, "=") && !flagHasNoOptDefVal(s[2:], flags):
 			i++
 		case strings.HasPrefix(s, "-") && !strings.Contains(s, "=") && len(s) == 2 && !shortFlagHasNoOptDefVal(s[1:], flags):
@@ -359,8 +362,14 @@ func shouldSkipRegistryMount(root *cobra.Command, deps Dependencies) bool {
 		return false
 	}
 	first := positionals[0]
-	if first == "help" || first == "completion" || strings.HasPrefix(first, "__complete") {
+	if strings.HasPrefix(first, "__complete") {
 		return false
+	}
+	if first == "completion" {
+		return true
+	}
+	if first == "help" {
+		return len(positionals) == 1 || findChildCommand(root, positionals[1]) != nil
 	}
 	if findChildCommand(root, first) == nil {
 		return false

@@ -19,7 +19,7 @@ import (
 // for structured output, otherwise the URLs and how to reach it remotely.
 func renderDashboardStart(w io.Writer, format output.Format, start dashboardStart, local net.Addr) error {
 	if structured(format) {
-		return output.Encode(w, format, start)
+		return encodeOutput(w, format, start)
 	}
 	_, _ = fmt.Fprintf(w, "sw dashboard listening on %s (refresh %s)\n", start.URL, start.Refresh)
 	if start.TailnetURL != "" {

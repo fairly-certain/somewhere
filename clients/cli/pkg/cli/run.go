@@ -189,7 +189,7 @@ func newRunCommand(options *globalOptions, daemon daemonPaths, picker ScriptPick
 				return err
 			}
 			if structured(options.format) {
-				return output.Encode(cmd.OutOrStdout(), options.format, result)
+				return encodeOutput(cmd.OutOrStdout(), options.format, result)
 			}
 			if shouldPrintStatusBanner(options, cmd.OutOrStdout()) {
 				_, err = fmt.Fprintf(cmd.ErrOrStderr(), "sw: %s completed in %s\n", result.Script, result.Repository)
@@ -478,7 +478,7 @@ func sanitizeScriptDescription(value string) string {
 
 func renderPackageScripts(cmd *cobra.Command, format output.Format, target cliScriptTarget) error {
 	if structured(format) {
-		return output.Encode(cmd.OutOrStdout(), format, target)
+		return encodeOutput(cmd.OutOrStdout(), format, target)
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s • %s • %s • dependencies: %s\n", target.Machine, target.Repository, target.PackageManager, target.DependencyState)
 	if target.DependencyDetails != "" {

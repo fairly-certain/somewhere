@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
 
@@ -75,7 +74,7 @@ func newMachineBase(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			return printRefusal(cmd, options.format, err)
 		}
 		if structured(options.format) {
-			return output.Encode(cmd.OutOrStdout(), options.format, result)
+			return encodeOutput(cmd.OutOrStdout(), options.format, result)
 		}
 		summary, err := decodeBaseSummary(result)
 		if err != nil {
@@ -95,7 +94,7 @@ func newMachineBase(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			return printRefusal(cmd, options.format, err)
 		}
 		if structured(options.format) {
-			return output.Encode(cmd.OutOrStdout(), options.format, payload.History)
+			return encodeOutput(cmd.OutOrStdout(), options.format, payload.History)
 		}
 		for i, raw := range payload.History {
 			item, err := decodeBaseSummary(raw)
@@ -120,7 +119,7 @@ func newMachineBase(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			return printRefusal(cmd, options.format, err)
 		}
 		if structured(options.format) {
-			return output.Encode(cmd.OutOrStdout(), options.format, result)
+			return encodeOutput(cmd.OutOrStdout(), options.format, result)
 		}
 		summary, err := decodeBaseSummary(result)
 		if err != nil {
