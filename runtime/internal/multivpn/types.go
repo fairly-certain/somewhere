@@ -71,28 +71,29 @@ var validProfileID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
 // ProfileConfig describes one named VPN profile.
 type ProfileConfig struct {
-	ID              string     `json:"id" yaml:"id"`
-	Driver          DriverKind `json:"driver" yaml:"driver"`
-	ConfigFile      string     `json:"config_file,omitempty" yaml:"config_file,omitempty"`
-	Target          string     `json:"target,omitempty" yaml:"target,omitempty"`
-	Protocol        string     `json:"protocol,omitempty" yaml:"protocol,omitempty"`
-	RoutingMode     string     `json:"routing_mode,omitempty" yaml:"routing_mode,omitempty"`
-	OpenVPNBinary   string     `json:"openvpn_binary,omitempty" yaml:"openvpn_binary,omitempty"`
-	StateDir        string     `json:"state_dir,omitempty" yaml:"state_dir,omitempty"`
-	ControlSocket   string     `json:"control_socket,omitempty" yaml:"control_socket,omitempty"`
-	Domains         []string   `json:"domains,omitempty" yaml:"domains,omitempty"`
-	Routes          []string   `json:"routes,omitempty" yaml:"routes,omitempty"`
-	DNS             []string   `json:"dns,omitempty" yaml:"dns,omitempty"`
-	SyntheticPrefix string     `json:"synthetic_prefix,omitempty" yaml:"synthetic_prefix,omitempty"`
-	SocksListen     string     `json:"socks_listen,omitempty" yaml:"socks_listen,omitempty"`
-	HTTPListen      string     `json:"http_listen,omitempty" yaml:"http_listen,omitempty"`
-	AuthKey         string     `json:"auth_key,omitempty" yaml:"auth_key,omitempty"`
-	AuthFile        string     `json:"auth_file,omitempty" yaml:"auth_file,omitempty"`
-	MFAMode         string     `json:"mfa_mode,omitempty" yaml:"mfa_mode,omitempty"`
-	Remote          string     `json:"remote,omitempty" yaml:"remote,omitempty"`
-	MTU             int        `json:"mtu,omitempty" yaml:"mtu,omitempty"`
-	Priority        int        `json:"priority,omitempty" yaml:"priority,omitempty"`
-	Enabled         bool       `json:"enabled" yaml:"enabled"`
+	ID               string     `json:"id" yaml:"id"`
+	Driver           DriverKind `json:"driver" yaml:"driver"`
+	ConfigFile       string     `json:"config_file,omitempty" yaml:"config_file,omitempty"`
+	Target           string     `json:"target,omitempty" yaml:"target,omitempty"`
+	Protocol         string     `json:"protocol,omitempty" yaml:"protocol,omitempty"`
+	RoutingMode      string     `json:"routing_mode,omitempty" yaml:"routing_mode,omitempty"`
+	OpenVPNBinary    string     `json:"openvpn_binary,omitempty" yaml:"openvpn_binary,omitempty"`
+	StateDir         string     `json:"state_dir,omitempty" yaml:"state_dir,omitempty"`
+	ControlSocket    string     `json:"control_socket,omitempty" yaml:"control_socket,omitempty"`
+	DialBridgeSocket string     `json:"dial_bridge_socket,omitempty" yaml:"dial_bridge_socket,omitempty"`
+	Domains          []string   `json:"domains,omitempty" yaml:"domains,omitempty"`
+	Routes           []string   `json:"routes,omitempty" yaml:"routes,omitempty"`
+	DNS              []string   `json:"dns,omitempty" yaml:"dns,omitempty"`
+	SyntheticPrefix  string     `json:"synthetic_prefix,omitempty" yaml:"synthetic_prefix,omitempty"`
+	SocksListen      string     `json:"socks_listen,omitempty" yaml:"socks_listen,omitempty"`
+	HTTPListen       string     `json:"http_listen,omitempty" yaml:"http_listen,omitempty"`
+	AuthKey          string     `json:"auth_key,omitempty" yaml:"auth_key,omitempty"`
+	AuthFile         string     `json:"auth_file,omitempty" yaml:"auth_file,omitempty"`
+	MFAMode          string     `json:"mfa_mode,omitempty" yaml:"mfa_mode,omitempty"`
+	Remote           string     `json:"remote,omitempty" yaml:"remote,omitempty"`
+	MTU              int        `json:"mtu,omitempty" yaml:"mtu,omitempty"`
+	Priority         int        `json:"priority,omitempty" yaml:"priority,omitempty"`
+	Enabled          bool       `json:"enabled" yaml:"enabled"`
 	// RuntimePassword carries an ephemeral password resolved from a secret binding for
 	// one connect attempt. It is never serialized or persisted on disk.
 	RuntimePassword string `json:"-" yaml:"-"`

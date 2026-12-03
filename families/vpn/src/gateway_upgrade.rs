@@ -518,6 +518,7 @@ mod tests {
             multi_gateway: None,
             profile_store: None,
             secrets: None,
+            gateway_controller: None,
         };
         let options = ModeOptions {
             signed_gateway_upgrade: signed,

@@ -57,7 +57,10 @@ pub use secrets::{
     SecretProviderKind, SecretsConfig, valid_secret_binding_name, valid_secret_provider_id,
 };
 pub use updates::Updates;
-pub use vpn::{DEFAULT_VPN_ID, Vpn, VpnDriver, VpnPool, VpnProfile, VpnRoutingMode};
+pub use vpn::{
+    DEFAULT_VPN_ID, Vpn, VpnDriver, VpnGatewayConfig, VpnGatewayPlacement, VpnPool, VpnProfile,
+    VpnRoutingMode,
+};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

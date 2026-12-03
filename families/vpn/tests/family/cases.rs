@@ -351,6 +351,7 @@ fn reach(
         multi_gateway: None,
         profile_store: None,
         secrets: None,
+        gateway_controller: None,
     }
 }
 

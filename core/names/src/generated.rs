@@ -333,6 +333,8 @@ pub const VPN_DISCONNECT_V1: &str = "vpn.disconnect.v1";
 pub const VPN_GATEWAY_CLOSE_BOOTSTRAP_V1: &str = "vpn.gateway.close-bootstrap.v1";
 /// Cleanly stop and delete the cloud work VPN gateway VM while retaining its disk.
 pub const VPN_GATEWAY_DOWN_V1: &str = "vpn.gateway.down.v1";
+/// Audit or reconcile optional Tailscale Split-Tunnel Gateway placement and Split DNS.
+pub const VPN_GATEWAY_RECONCILE_V1: &str = "vpn.gateway.reconcile.v1";
 /// Inspect work VPN gateway infrastructure, health, and setup checklist.
 pub const VPN_GATEWAY_STATUS_V1: &str = "vpn.gateway.status.v1";
 /// Reuse, start, or recreate the work VPN gateway with its retained boot disk.
@@ -347,7 +349,7 @@ pub const VPN_OBSERVE_V1: &str = "vpn.observe.v1";
 pub const VPN_OFF_V1: &str = "vpn.off.v1";
 /// Turn the default or named VPN back on.
 pub const VPN_ON_V1: &str = "vpn.on.v1";
-/// Connect a named multi-VPN profile, asking the person for a one-shot 2FA code when required.
+/// Connect a named VPN profile using secret bindings or one-shot 2FA.
 pub const VPN_PROFILE_CONNECT_V1: &str = "vpn.profile.connect.v1";
 /// Disconnect and delete a named VPN profile and its private config/credentials files.
 pub const VPN_PROFILE_DELETE_V1: &str = "vpn.profile.delete.v1";
@@ -590,6 +592,7 @@ pub const ALL: &[&str] = &[
     VPN_DISCONNECT_V1,
     VPN_GATEWAY_CLOSE_BOOTSTRAP_V1,
     VPN_GATEWAY_DOWN_V1,
+    VPN_GATEWAY_RECONCILE_V1,
     VPN_GATEWAY_STATUS_V1,
     VPN_GATEWAY_UP_V1,
     VPN_GATEWAY_UPGRADE_V1,

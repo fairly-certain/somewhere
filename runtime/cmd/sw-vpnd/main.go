@@ -30,9 +30,9 @@ func runMain() int {
 }
 
 func run(ctx context.Context, args []string) error {
-	usage := errors.New("usage: sw-vpnd version|events|serve|native [SETTINGS]|multi [FLAGS]|request|install|policy|enrol|proxy|reconfigure|health|web|rules [replace | add|remove|exclude|unexclude NAME]|web-pair NAME|web-devices|web-revoke ID|web-alerts enable|disable|test")
-	arity := map[string]int{"native": -1, "multi": -1, "rules": -1, "web-pair": 2, "web-revoke": 2, "web-alerts": 2}
-	if len(args) == 0 || (arity[args[0]] == 0 && len(args) != 1) || (arity[args[0]] > 0 && len(args) != arity[args[0]]) || (arity[args[0]] < 0 && args[0] != "multi" && len(args) > 3) {
+	usage := errors.New("usage: sw-vpnd version|events|serve|native [SETTINGS]|multi [FLAGS]|netns-bridge [FLAGS]|request|install|policy|enrol|proxy|reconfigure|health|web|rules [replace | add|remove|exclude|unexclude NAME]|web-pair NAME|web-devices|web-revoke ID|web-alerts enable|disable|test")
+	arity := map[string]int{"native": -1, "multi": -1, "netns-bridge": -1, "rules": -1, "web-pair": 2, "web-revoke": 2, "web-alerts": 2}
+	if len(args) == 0 || (arity[args[0]] == 0 && len(args) != 1) || (arity[args[0]] > 0 && len(args) != arity[args[0]]) || (arity[args[0]] < 0 && args[0] != "multi" && args[0] != "netns-bridge" && len(args) > 3) {
 		return usage
 	}
 	if strings.HasPrefix(args[0], "web-") {
@@ -41,6 +41,8 @@ func run(ctx context.Context, args []string) error {
 	switch args[0] {
 	case "multi":
 		return runMulti(ctx, args[1:])
+	case "netns-bridge":
+		return runNetnsBridge(ctx, args[1:])
 	case "native":
 		return runNative(ctx, args[1:])
 	case "events":

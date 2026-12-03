@@ -17,6 +17,14 @@
   },
   {
     "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"clear\":{\"default\":false,\"type\":\"boolean\"},\"domains\":{\"default\":[],\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"dry_run\":{\"default\":false,\"type\":\"boolean\"},\"oauth_binding\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"placement\":{\"anyOf\":[{\"oneOf\":[{\"const\":\"off\",\"type\":\"string\"},{\"const\":\"local-linux\",\"type\":\"string\"},{\"const\":\"local-macos\",\"type\":\"string\"},{\"const\":\"remote\",\"type\":\"string\"}]},{\"type\":\"null\"}],\"default\":null},\"target_ip\":{\"default\":null,\"type\":[\"string\",\"null\"]}},\"type\":\"object\"}",
+    "input_digest": "sha256:fba55b4a169d711a38de944c0eb89c878c52be73b5abc03a3bdaeb632f8e837d",
+    "name": "vpn.gateway.reconcile.v1",
+    "output": "{\"properties\":{\"audit\":{\"type\":\"object\"},\"cleared_domains\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"dry_run\":{\"type\":\"boolean\"},\"placement\":{\"oneOf\":[{\"const\":\"off\",\"type\":\"string\"},{\"const\":\"local-linux\",\"type\":\"string\"},{\"const\":\"local-macos\",\"type\":\"string\"},{\"const\":\"remote\",\"type\":\"string\"}]},\"rows\":{\"type\":\"array\"},\"updated_domains\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:3c0607e49e8163f49608e55bc52acb9d8c01cce294f0bcaa97eb3bf4deaf3f9a"
+  },
+  {
+    "class": "idempotent_write",
     "input": "{\"additionalProperties\":false,\"properties\":{\"binary\":{\"type\":\"string\"}},\"required\":[\"binary\"],\"type\":\"object\"}",
     "input_digest": "sha256:ce812bc6da44234f1847a3d45848f7fc6ede628de85ec3bcbec19d208d72c027",
     "name": "vpn.gateway.upgrade.v1",

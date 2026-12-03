@@ -10,8 +10,9 @@ use sw_compute::{
 };
 use sw_core::{Composer, Daemon, DriverConfig, Open, Started, driver};
 use sw_family_vpn::{
-    Host, Placement, ProfileConnectRequest, ProfileUpsertRequest, Reach, Settings,
-    StoredProfileRow, VpnMfaMode, VpnProfileStore, VpnRoutingMode, register,
+    GatewayHostSnapshot, GatewayPlacement, Host, Placement, ProfileConnectRequest,
+    ProfileUpsertRequest, Reach, Settings, StoredProfileRow, VpnGatewayController, VpnMfaMode,
+    VpnProfileStore, VpnRoutingMode, register,
 };
 use sw_kernel::policy::{Layer, LayerName, Policy, Saved, SavedPattern};
 use sw_kernel::{
@@ -304,9 +305,10 @@ fn intent(key: &str, cap: &str, arguments: Value) -> Intent {
     }
 }
 
-fn open_rig(
+fn open_rig_with_gateway(
     store: Arc<RecordingProfileStore>,
     secrets: Arc<dyn SecretReader>,
+    gateway_controller: Option<Arc<dyn VpnGatewayController>>,
 ) -> (tempfile::TempDir, Daemon) {
     let dir = tempfile::tempdir().expect("tempdir");
     let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(
@@ -326,6 +328,7 @@ fn open_rig(
         multi_gateway: None,
         profile_store: Some(store),
         secrets: Some(secrets),
+        gateway_controller,
     };
     let mut composer = Composer::new();
     register(&mut composer, Settings { follow: false }, reach).expect("register");
@@ -344,6 +347,13 @@ fn open_rig(
     )
     .expect("open driver");
     (dir, daemon)
+}
+
+fn open_rig(
+    store: Arc<RecordingProfileStore>,
+    secrets: Arc<dyn SecretReader>,
+) -> (tempfile::TempDir, Daemon) {
+    open_rig_with_gateway(store, secrets, None)
 }
 
 async fn submit(daemon: &Daemon, req: Intent) -> OperationId {
@@ -499,4 +509,146 @@ async fn connect_falls_back_to_manual_code_entry_when_otp_binding_is_locked() {
         &["999888"]
     );
     assert!(!output.to_string().contains("999888"));
+}
+
+type SplitDnsPatchCall = (String, BTreeMap<String, Vec<String>>);
+
+#[derive(Debug)]
+struct RecordingGatewayController {
+    dns_status: Mutex<String>,
+    persisted: Mutex<Vec<(GatewayPlacement, Option<String>)>>,
+    patches: Mutex<Vec<SplitDnsPatchCall>>,
+}
+
+impl VpnGatewayController for RecordingGatewayController {
+    fn read_snapshot(&self) -> EffectFuture<'_, Result<GatewayHostSnapshot, String>> {
+        Box::pin(async move {
+            Ok(GatewayHostSnapshot {
+                placement: GatewayPlacement::Off,
+                active_gateway_ip: None,
+                advertised_prefix: Some("198.19.0.0/16".into()),
+                tailscale_status_json: r#"{
+                    "Self":{"HostName":"linux-box","TailscaleIPs":["100.64.0.10"],"Online":true},
+                    "Peer":{
+                        "dead":{"HostName":"old-gw","TailscaleIPs":["100.84.141.77"],"Online":false},
+                        "live":{"HostName":"sw-vpn-gw","TailscaleIPs":["100.84.141.88"],"Online":true,"PrimaryRoutes":["198.19.0.0/16"]}
+                    }
+                }"#
+                .into(),
+                dns_status_text: self.dns_status.lock().expect("lock").clone(),
+                has_full_tunnel_shadow: false,
+            })
+        })
+    }
+
+    fn persist_placement(
+        &self,
+        placement: GatewayPlacement,
+        target_ip: Option<String>,
+    ) -> EffectFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.persisted
+                .lock()
+                .expect("lock")
+                .push((placement, target_ip));
+            Ok(())
+        })
+    }
+
+    fn patch_split_dns(
+        &self,
+        oauth_client_id: String,
+        _oauth_client_secret: String,
+        patch: BTreeMap<String, Vec<String>>,
+    ) -> EffectFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let mut next = String::from("Split DNS:\n");
+            for (domain, ips) in &patch {
+                if !ips.is_empty() {
+                    next.push_str(&format!("  {domain} -> {}\n", ips.join(", ")));
+                }
+            }
+            *self.dns_status.lock().expect("lock") = next;
+            self.patches
+                .lock()
+                .expect("lock")
+                .push((oauth_client_id, patch));
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn gateway_reconcile_audits_drift_and_patches_split_dns_via_secret_binding() {
+    let store = Arc::new(RecordingProfileStore::default());
+    let controller = Arc::new(RecordingGatewayController {
+        dns_status: Mutex::new("Split DNS:\n  corp.example -> 100.84.141.77\n".into()),
+        persisted: Mutex::new(Vec::new()),
+        patches: Mutex::new(Vec::new()),
+    });
+    let mut values = BTreeMap::new();
+    values.insert(
+        "tailscale-dns-oauth".into(),
+        Ok((
+            SecretKind::Secret,
+            "k123456:tskey-client-super-secret-val".into(),
+        )),
+    );
+    let (_dir, daemon) = open_rig_with_gateway(
+        store,
+        Arc::new(FakeSecretReader { values }),
+        Some(controller.clone()),
+    );
+
+    // 1. Dry-run detects SW_VPN_SPLIT_DNS_STALE without mutating anything.
+    let audit_id = submit(
+        &daemon,
+        intent(
+            "gw-audit-1",
+            "vpn.gateway.reconcile.v1",
+            json!({ "dry_run": true }),
+        ),
+    )
+    .await;
+    let (audit_state, audit_out) = wait_settled(&daemon, audit_id).await;
+    assert_eq!(audit_state, TerminalKind::Succeeded);
+    assert_eq!(audit_out["audit"]["healthy"], json!(false));
+    assert_eq!(audit_out["audit"]["stale_domains"], json!(["corp.example"]));
+    assert_eq!(
+        audit_out["audit"]["findings"][0]["reason"],
+        json!("SW_VPN_SPLIT_DNS_STALE")
+    );
+    assert!(controller.patches.lock().expect("lock").is_empty());
+
+    // 2. Reconcile to local-linux updates Split DNS via SecretReader and never leaks OAuth secret.
+    let rec_id = submit(
+        &daemon,
+        intent(
+            "gw-rec-1",
+            "vpn.gateway.reconcile.v1",
+            json!({
+                "placement": "local-linux",
+                "target_ip": "100.84.141.88",
+                "domains": ["corp.example"]
+            }),
+        ),
+    )
+    .await;
+    let (rec_state, rec_out) = wait_settled(&daemon, rec_id).await;
+    assert_eq!(rec_state, TerminalKind::Succeeded);
+    assert_eq!(rec_out["audit"]["healthy"], json!(true));
+    assert_eq!(rec_out["updated_domains"], json!(["corp.example"]));
+    assert!(
+        !rec_out
+            .to_string()
+            .contains("tskey-client-super-secret-val")
+    );
+
+    let patches = controller.patches.lock().expect("lock");
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0].0, "k123456");
+    assert_eq!(
+        patches[0].1.get("corp.example").map(Vec::as_slice),
+        Some(&["100.84.141.88".to_owned()][..])
+    );
 }

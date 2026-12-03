@@ -339,6 +339,8 @@ const (
 	VpnGatewayCloseBootstrapV1 = "vpn.gateway.close-bootstrap.v1"
 	// VpnGatewayDownV1 is vpn.gateway.down.v1: Cleanly stop and delete the cloud work VPN gateway VM while retaining its disk.
 	VpnGatewayDownV1 = "vpn.gateway.down.v1"
+	// VpnGatewayReconcileV1 is vpn.gateway.reconcile.v1: Audit or reconcile optional Tailscale Split-Tunnel Gateway placement and Split DNS.
+	VpnGatewayReconcileV1 = "vpn.gateway.reconcile.v1"
 	// VpnGatewayStatusV1 is vpn.gateway.status.v1: Inspect work VPN gateway infrastructure, health, and setup checklist.
 	VpnGatewayStatusV1 = "vpn.gateway.status.v1"
 	// VpnGatewayUpV1 is vpn.gateway.up.v1: Reuse, start, or recreate the work VPN gateway with its retained boot disk.
@@ -353,7 +355,7 @@ const (
 	VpnOffV1 = "vpn.off.v1"
 	// VpnOnV1 is vpn.on.v1: Turn the default or named VPN back on.
 	VpnOnV1 = "vpn.on.v1"
-	// VpnProfileConnectV1 is vpn.profile.connect.v1: Connect a named multi-VPN profile, asking the person for a one-shot 2FA code when required.
+	// VpnProfileConnectV1 is vpn.profile.connect.v1: Connect a named VPN profile using secret bindings or one-shot 2FA.
 	VpnProfileConnectV1 = "vpn.profile.connect.v1"
 	// VpnProfileDeleteV1 is vpn.profile.delete.v1: Disconnect and delete a named VPN profile and its private config/credentials files.
 	VpnProfileDeleteV1 = "vpn.profile.delete.v1"
@@ -597,6 +599,7 @@ var All = []string{
 	VpnDisconnectV1,
 	VpnGatewayCloseBootstrapV1,
 	VpnGatewayDownV1,
+	VpnGatewayReconcileV1,
 	VpnGatewayStatusV1,
 	VpnGatewayUpV1,
 	VpnGatewayUpgradeV1,

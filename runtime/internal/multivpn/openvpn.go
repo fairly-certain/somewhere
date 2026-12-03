@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
+	"github.com/fairly-certain/somewhere/runtime/internal/workvpn/netns"
 )
 
 type openvpnAuth struct {
@@ -764,16 +765,21 @@ func probeOpenVPNSocket(ctx context.Context, socketPath string) (bool, string) {
 	return true, ""
 }
 
-// DialContext forwards TCP connections through profile.SocksListen when configured,
-// or dials directly via OS routing when a direct OpenVPN tunnel is connected.
+// DialContext forwards connections through the cross-netns Unix dial bridge when
+// DialBridgeSocket is configured (Linux local-linux isolation), through profile.SocksListen
+// when configured, or directly via OS routing when a direct OpenVPN tunnel is connected.
 func (o *OpenVPNTunnel) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	o.mu.RLock()
 	closed := o.closed
+	bridgeSock := strings.TrimSpace(o.profile.DialBridgeSocket)
 	socksAddr := o.profile.SocksListen
 	hasConfig := strings.TrimSpace(o.profile.ConfigFile) != ""
 	o.mu.RUnlock()
 	if closed {
 		return nil, fmt.Errorf("vpn %q is closed", o.profile.ID)
+	}
+	if bridgeSock != "" {
+		return netns.DialViaBridge(ctx, bridgeSock, network, address)
 	}
 	if socksAddr != "" {
 		if network != "tcp" && network != "tcp4" && network != "tcp6" {

@@ -328,6 +328,7 @@ const P1_INGRESS: &[&str] = &[
     "ingress.share.v1",
     "ingress.shares.sweep.v1",
     "ingress.unpin.v1",
+    "vpn.gateway.reconcile.v1",
     "vpn.profile.connect.v1",
     "vpn.profile.delete.v1",
     "vpn.profile.disconnect.v1",

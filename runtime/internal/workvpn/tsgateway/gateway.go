@@ -1,0 +1,273 @@
+// Package tsgateway provides the optional, anywhere-deployable Tailscale Split-Tunnel
+// Gateway on top of multivpn.Manager and workvpn/native.Gateway. Any host (Linux via
+// netns dial bridge, macOS via utun/userspace, or a remote VM) can opt into serving
+// split DNS (:53) and the 198.19.0.0/16 synthetic proxy over tsnet to the tailnet.
+package tsgateway
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+
+	"tailscale.com/tsnet"
+
+	"github.com/fairly-certain/somewhere/runtime/internal/multivpn"
+	"github.com/fairly-certain/somewhere/runtime/internal/workvpn"
+	"github.com/fairly-certain/somewhere/runtime/internal/workvpn/native"
+	"github.com/fairly-certain/somewhere/runtime/internal/workvpn/netns"
+)
+
+// Placement names where the optional Tailscale Split-Tunnel Gateway runs.
+type Placement string
+
+const (
+	PlacementOff        Placement = "off"
+	PlacementLocalLinux Placement = "local-linux"
+	PlacementLocalMacOS Placement = "local-macos"
+	PlacementRemote     Placement = "remote"
+)
+
+// ParsePlacement normalizes a gateway placement string (defaulting empty to off).
+func ParsePlacement(raw string) (Placement, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "off", "none":
+		return PlacementOff, nil
+	case "local-linux", "local_linux":
+		return PlacementLocalLinux, nil
+	case "local-macos", "local_macos", "native":
+		return PlacementLocalMacOS, nil
+	case "remote":
+		return PlacementRemote, nil
+	default:
+		return "", fmt.Errorf("unknown gateway placement %q (use off, local-linux, local-macos, or remote)", raw)
+	}
+}
+
+// LocalPlacementForOS returns the canonical local gateway placement for the current OS.
+func LocalPlacementForOS() Placement {
+	if runtime.GOOS == "darwin" {
+		return PlacementLocalMacOS
+	}
+	return PlacementLocalLinux
+}
+
+// Options configures one optional Tailscale Split-Tunnel Gateway backed by multivpn.Manager.
+type Options struct {
+	Hostname        string
+	StateDir        string
+	AuthKey         string
+	ProfileID       string
+	SyntheticPrefix string
+	DNSUpstream     string
+	Domains         []string
+	Log             io.Writer
+}
+
+// Status summarizes the live state of the optional Tailscale Split-Tunnel Gateway.
+type Status struct {
+	Enabled         bool                `json:"enabled"`
+	Placement       Placement           `json:"placement"`
+	Hostname        string              `json:"hostname,omitempty"`
+	TailnetIP       string              `json:"tailnet_ip,omitempty"`
+	SyntheticPrefix string              `json:"synthetic_prefix,omitempty"`
+	ActiveProfile   string              `json:"active_profile,omitempty"`
+	IsolationMode   netns.IsolationMode `json:"isolation_mode,omitempty"`
+	SplitDNSDomains []string            `json:"split_dns_domains,omitempty"`
+}
+
+// Bridge plugs a multivpn.Manager into native.Gateway so any active VPN profile
+// (OpenVPN in Linux netns, WireGuard/gVisor, OpenConnect, etc.) can be shared
+// cleanly as a split-tunnel gateway over Tailscale without duplicating DNS/proxy code.
+type Bridge struct {
+	manager *multivpn.Manager
+	opts    Options
+
+	mu        sync.RWMutex
+	tailnetIP string
+	running   bool
+}
+
+// NewBridge creates a Tailscale Split-Tunnel Gateway bridge over manager.
+func NewBridge(manager *multivpn.Manager, opts Options) (*Bridge, error) {
+	if manager == nil {
+		return nil, errors.New("tsgateway: multivpn manager is required")
+	}
+	if strings.TrimSpace(opts.Hostname) == "" {
+		opts.Hostname = "sw-vpn-gw"
+	}
+	if strings.TrimSpace(opts.SyntheticPrefix) == "" {
+		opts.SyntheticPrefix = workvpn.DefaultSyntheticPrefix
+	}
+	if _, err := netip.ParsePrefix(opts.SyntheticPrefix); err != nil {
+		return nil, fmt.Errorf("tsgateway: invalid synthetic prefix %q: %w", opts.SyntheticPrefix, err)
+	}
+	if strings.TrimSpace(opts.DNSUpstream) == "" {
+		opts.DNSUpstream = "1.1.1.1"
+	}
+	if _, err := netip.ParseAddr(opts.DNSUpstream); err != nil {
+		return nil, fmt.Errorf("tsgateway: invalid dns upstream %q: %w", opts.DNSUpstream, err)
+	}
+	return &Bridge{manager: manager, opts: opts}, nil
+}
+
+// Dial routes upstream DNS/TCP traffic through either the pinned VPN profile or
+// multivpn.Manager's domain/CIDR router.
+func (b *Bridge) Dial(ctx context.Context, network, address string) (net.Conn, error) {
+	if id := strings.TrimSpace(b.opts.ProfileID); id != "" {
+		return b.manager.DialVia(ctx, id, network, address)
+	}
+	return b.manager.DialContext(ctx, network, address)
+}
+
+// WorkVPNConfig builds the validated workvpn.Config from the bridge's current options
+// and active multivpn profile domains.
+func (b *Bridge) WorkVPNConfig() workvpn.Config {
+	domains := b.effectiveDomains()
+	routes := b.effectiveRoutes()
+	if dnsIP, err := netip.ParseAddr(b.opts.DNSUpstream); err == nil && dnsIP.Is4() {
+		covered := false
+		for _, r := range routes {
+			if p, pErr := netip.ParsePrefix(r); pErr == nil && p.Contains(dnsIP) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			routes = append(routes, dnsIP.String()+"/32")
+		}
+	}
+	return workvpn.Config{
+		Username:        "sw-vpnd",
+		Routes:          routes,
+		DNSServer:       b.opts.DNSUpstream,
+		DNSDomains:      domains,
+		DirectDNSServer: workvpn.DefaultDirectDNSServer,
+		SyntheticPrefix: b.opts.SyntheticPrefix,
+		ProxyDomains:    domains,
+	}
+}
+
+func (b *Bridge) effectiveRoutes() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, st := range b.manager.List() {
+		if b.opts.ProfileID != "" && st.ID != b.opts.ProfileID {
+			continue
+		}
+		for _, r := range st.Routes {
+			cleaned := strings.TrimSpace(r)
+			if cleaned != "" && !seen[cleaned] {
+				seen[cleaned] = true
+				out = append(out, cleaned)
+			}
+		}
+	}
+	return out
+}
+
+func (b *Bridge) effectiveDomains() []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(raw string) {
+		d := strings.ToLower(strings.Trim(strings.TrimSpace(raw), "."))
+		if d != "" && !seen[d] {
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	for _, d := range b.opts.Domains {
+		add(d)
+	}
+	for _, st := range b.manager.List() {
+		if b.opts.ProfileID != "" && st.ID != b.opts.ProfileID {
+			continue
+		}
+		for _, d := range st.Domains {
+			add(d)
+		}
+	}
+	return out
+}
+
+// Status returns the current point-in-time gateway status.
+func (b *Bridge) Status() Status {
+	b.mu.RLock()
+	ip := b.tailnetIP
+	running := b.running
+	b.mu.RUnlock()
+	placement := PlacementOff
+	if running {
+		placement = LocalPlacementForOS()
+	}
+	return Status{
+		Enabled:         running,
+		Placement:       placement,
+		Hostname:        b.opts.Hostname,
+		TailnetIP:       ip,
+		SyntheticPrefix: b.opts.SyntheticPrefix,
+		ActiveProfile:   b.opts.ProfileID,
+		IsolationMode:   netns.DetectIsolationMode(),
+		SplitDNSDomains: b.effectiveDomains(),
+	}
+}
+
+// Run starts the host-namespace tsnet server, advertises the synthetic prefix, and
+// serves DNS (:53) + synthetic TCP proxying through b.Dial until ctx ends.
+func (b *Bridge) Run(ctx context.Context, ready func(netip.Addr)) error {
+	stateDir := strings.TrimSpace(b.opts.StateDir)
+	if stateDir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		stateDir = filepath.Join(home, ".local", "state", "somewhere", "vpns", "tsgateway")
+	}
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return err
+	}
+	synthetic, err := netip.ParsePrefix(b.opts.SyntheticPrefix)
+	if err != nil {
+		return err
+	}
+	node := &tsnet.Server{
+		Hostname: b.opts.Hostname,
+		Dir:      filepath.Join(stateDir, "tsnet"),
+		AuthKey:  strings.TrimSpace(b.opts.AuthKey),
+	}
+	defer func() {
+		b.mu.Lock()
+		b.running = false
+		b.tailnetIP = ""
+		b.mu.Unlock()
+		_ = node.Close()
+	}()
+
+	gw := &native.Gateway{
+		Config:    b.WorkVPNConfig(),
+		Node:      node,
+		Advertise: []netip.Prefix{synthetic},
+		Dial:      b.Dial,
+		Addresses: filepath.Join(stateDir, "addresses.json"),
+		Rules:     b.WorkVPNConfig,
+	}
+	b.mu.Lock()
+	b.running = true
+	b.mu.Unlock()
+
+	return gw.Run(ctx, func(addr netip.Addr) {
+		b.mu.Lock()
+		b.tailnetIP = addr.String()
+		b.mu.Unlock()
+		if ready != nil {
+			ready(addr)
+		}
+	})
+}

@@ -7,14 +7,33 @@ import (
 	"flag"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/user"
 	"path/filepath"
 	"strconv"
 
 	"github.com/fairly-certain/somewhere/runtime/internal/multivpn"
+	"github.com/fairly-certain/somewhere/runtime/internal/workvpn/netns"
+	"github.com/fairly-certain/somewhere/runtime/internal/workvpn/tsgateway"
 	"gopkg.in/yaml.v3"
 )
+
+// runNetnsBridge serves the cross-namespace Unix dial bridge (`sw-vpnd netns-bridge`).
+// Run inside `ip netns exec sw-vpn-gw-<profile>` so the host-namespace gateway can dial
+// into the isolated VPN network namespace without touching host routes.
+func runNetnsBridge(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("netns-bridge", flag.ContinueOnError)
+	socketPath := fs.String("socket", "", "Absolute path for the 0600 Unix dial-bridge socket")
+	clientUID := fs.Int("client-uid", -1, "Owner UID for the bridge socket when running as root")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *socketPath == "" {
+		return errors.New("sw-vpnd netns-bridge requires --socket <path>")
+	}
+	return netns.ServeBridge(ctx, *socketPath, *clientUID, nil)
+}
 
 func resolveMultiHome() (string, int, error) {
 	if os.Geteuid() == 0 {
@@ -38,6 +57,12 @@ func runMulti(ctx context.Context, args []string) error {
 	socksProxy := fs.String("socks-proxy", "", "SOCKS5 proxy listen address (overrides config)")
 	noAutostart := fs.Bool("no-autostart", false, "Register profiles without auto-starting tunnels on boot")
 	clientUID := fs.Int("client-uid", -1, "Owner UID for the control socket when running as root (defaults to SUDO_UID)")
+	tsGateway := fs.Bool("ts-gateway", false, "Enable optional Tailscale Split-Tunnel Gateway (tsnet DNS :53 + synthetic proxy)")
+	tsHostname := fs.String("ts-hostname", "sw-vpn-gw", "Tailnet hostname for the optional Split-Tunnel Gateway")
+	tsStateDir := fs.String("ts-state-dir", "", "State directory for the optional Split-Tunnel Gateway")
+	tsProfile := fs.String("ts-profile", "", "Pin optional Split-Tunnel Gateway to one VPN profile ID (empty = route across all active profiles)")
+	tsSynthetic := fs.String("ts-synthetic-prefix", "", "Synthetic IPv4 CIDR prefix advertised by the gateway (default 198.19.0.0/16)")
+	tsDNS := fs.String("ts-dns-upstream", "", "Upstream DNS server reachable inside the VPN tunnel")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -99,7 +124,7 @@ func runMulti(ctx context.Context, args []string) error {
 		}
 	}
 
-	errCh := make(chan error, 3)
+	errCh := make(chan error, 4)
 	var lc net.ListenConfig
 	if cfg.HTTPProxy != "" {
 		ln, err := lc.Listen(ctx, "tcp", cfg.HTTPProxy)
@@ -114,6 +139,29 @@ func runMulti(ctx context.Context, args []string) error {
 			return fmt.Errorf("listen socks proxy %s: %w", cfg.SocksProxy, err)
 		}
 		go func() { errCh <- multivpn.ServeSOCKS5(ctx, ln, mgr.DialContext) }()
+	}
+	if *tsGateway {
+		stateDir := *tsStateDir
+		if stateDir == "" && defaultHome != "" {
+			stateDir = filepath.Join(defaultHome, ".local", "state", "somewhere", "vpns", "tsgateway")
+		}
+		bridge, err := tsgateway.NewBridge(mgr, tsgateway.Options{
+			Hostname:        *tsHostname,
+			StateDir:        stateDir,
+			AuthKey:         os.Getenv("TS_AUTHKEY"),
+			ProfileID:       *tsProfile,
+			SyntheticPrefix: *tsSynthetic,
+			DNSUpstream:     *tsDNS,
+			Log:             os.Stderr,
+		})
+		if err != nil {
+			return fmt.Errorf("configure optional tailscale split-tunnel gateway: %w", err)
+		}
+		go func() {
+			errCh <- bridge.Run(ctx, func(addr netip.Addr) {
+				_, _ = fmt.Fprintf(os.Stderr, "sw-vpnd tsgateway ready on %s (hostname=%s)\n", addr, *tsHostname)
+			})
+		}()
 	}
 	go func() { errCh <- multivpn.ServeControlWithOwner(ctx, cfg.ControlSock, *clientUID, mgr) }()
 

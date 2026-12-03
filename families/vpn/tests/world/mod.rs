@@ -157,6 +157,7 @@ pub(crate) struct World {
     pub(crate) record_error: Mutex<Option<String>>,
     pub(crate) profiles: Mutex<BTreeMap<String, sw_family_vpn::StoredProfileRow>>,
     pub(crate) default_profile: Mutex<String>,
+    pub(crate) gateway_placement: Mutex<sw_family_vpn::GatewayPlacement>,
 }
 
 impl Default for World {
@@ -192,6 +193,7 @@ impl Default for World {
             record_error: Mutex::new(None),
             profiles: Mutex::new(BTreeMap::new()),
             default_profile: Mutex::new(String::new()),
+            gateway_placement: Mutex::new(sw_family_vpn::GatewayPlacement::Off),
         }
     }
 }
@@ -559,6 +561,7 @@ pub(crate) fn reach(placement: Placement, guards: bool, cli: bool, world: &Arc<W
         multi_gateway: None,
         profile_store: Some(Arc::new(profiles::FakeProfileStore(world.clone()))),
         secrets: None,
+        gateway_controller: Some(Arc::new(profiles::FakeGatewayController(world.clone()))),
     }
 }
 

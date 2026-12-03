@@ -11,6 +11,10 @@
     "class": "unregistered",
     "hint": "Read the vpn View for the gateway's health; sw vpn status shows it to the person."
   },
+  "SW_VPN_FULL_TUNNEL_CONFLICT": {
+    "class": "unregistered",
+    "hint": "Switch the conflicting VPN profile to routing_mode=split_gateway or disconnect the full-tunnel interface."
+  },
   "SW_VPN_GATEWAY_INCOMPATIBLE": {
     "class": "unregistered",
     "hint": "The person upgrades the gateway with vpn.gateway.upgrade.v1, as sw vpn setup does."
@@ -31,6 +35,10 @@
     "class": "unregistered",
     "hint": "Read the vpn View for the placement; the person sets vpn.placement to remote or native in config.toml and runs sw vpn setup."
   },
+  "SW_VPN_ROUTE_UNAPPROVED": {
+    "class": "unregistered",
+    "hint": "Approve the gateway's synthetic subnet route in Tailscale admin or ACL autoApprovers."
+  },
   "SW_VPN_RULES_UNREACHABLE": {
     "class": "unregistered",
     "hint": "Read the vpn View for the gateway's health, then read the rules View again."
@@ -50,6 +58,10 @@
   "SW_VPN_SETUP_UNAVAILABLE": {
     "class": "unregistered",
     "hint": "Read the vpn View for the placement; the person sets vpn.placement in config.toml and runs sw vpn setup."
+  },
+  "SW_VPN_SPLIT_DNS_STALE": {
+    "class": "unregistered",
+    "hint": "Run vpn.gateway.reconcile.v1 (or sw vpn gateway reconcile) to update or clear stale Tailscale Split DNS routes."
   },
   "SW_VPN_SWITCH": {
     "class": "unregistered",

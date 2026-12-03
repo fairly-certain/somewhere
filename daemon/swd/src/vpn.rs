@@ -317,6 +317,10 @@ pub fn reach(
         clock.clone(),
         companion_dirs,
     ));
+    let gateway_controller = Arc::new(crate::vpn_gateway::HostVpnGatewayController::new(
+        home,
+        runner.clone(),
+    ));
     Ok(Reach {
         placement,
         gateway,
@@ -336,6 +340,7 @@ pub fn reach(
         multi_gateway,
         profile_store: Some(profile_store),
         secrets,
+        gateway_controller: Some(gateway_controller),
     })
 }
 

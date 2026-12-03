@@ -15,6 +15,56 @@ use serde_json::Value;
 
 use crate::ConfigError;
 
+/// Where the optional Tailscale Split-Tunnel Gateway runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VpnGatewayPlacement {
+    /// No Tailscale Split-Tunnel Gateway active (default — 100% opt-in).
+    #[default]
+    #[serde(alias = "none")]
+    Off,
+    /// Run the split-tunnel gateway locally on Linux (isolated `netns` + host `tsnet`).
+    #[serde(alias = "local_linux")]
+    LocalLinux,
+    /// Run the split-tunnel gateway locally on macOS (`utun`/userspace + host `tsnet`).
+    #[serde(alias = "local_macos", alias = "native")]
+    LocalMacos,
+    /// Run the split-tunnel gateway on a remote host or cloud VM.
+    Remote,
+}
+
+impl VpnGatewayPlacement {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::LocalLinux => "local-linux",
+            Self::LocalMacos => "local-macos",
+            Self::Remote => "remote",
+        }
+    }
+}
+
+/// Optional Tailscale Split-Tunnel Gateway configuration under `vpn.gateway`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpnGatewayConfig {
+    /// Where the split-tunnel gateway runs (`off` default, `local-linux`, `local-macos`, or `remote`).
+    #[serde(default)]
+    pub placement: VpnGatewayPlacement,
+    /// Optional tailnet hostname for the gateway node (default `sw-vpn-gw`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    /// Optional VPN profile ID backing the gateway (empty = route across all active profiles).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Optional named secret binding for Tailscale OAuth DNS reconciliation (e.g. `tailscale-dns-oauth`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_oauth_binding: Option<String>,
+    /// Local Linux isolation preference (`netns` default, `fwmark`, or `host`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<String>,
+}
+
 /// Synthetic address pool tuning under `vpn.pool`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VpnPool {
@@ -57,6 +107,9 @@ pub struct Vpn {
     /// Local loopback DNS listen address when `tailnet_share: false` (default `127.0.0.1:5353`).
     #[serde(default)]
     pub local_dns_addr: Option<String>,
+    /// Optional anywhere-deployable Tailscale Split-Tunnel Gateway configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<VpnGatewayConfig>,
 }
 
 impl Vpn {
@@ -172,6 +225,30 @@ pub(crate) fn validate_vpn(vpn: &Vpn) -> Result<(), ConfigError> {
         if !valid_host_port(target) {
             return Err(ConfigError::validation(format!(
                 "vpn.probe_targets: invalid host:port target {target:?}"
+            )));
+        }
+    }
+    if let Some(gw) = &vpn.gateway {
+        if let Some(binding) = gw
+            .tailscale_oauth_binding
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !crate::secrets::valid_secret_binding_name(binding)
+        {
+            return Err(ConfigError::validation(format!(
+                "vpn.gateway.tailscale_oauth_binding: invalid secret binding name {binding:?}"
+            )));
+        }
+        if let Some(iso) = gw
+            .isolation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !matches!(iso, "netns" | "fwmark" | "host")
+        {
+            return Err(ConfigError::validation(format!(
+                "vpn.gateway.isolation: unknown mode {iso:?} (use netns, fwmark, or host)"
             )));
         }
     }

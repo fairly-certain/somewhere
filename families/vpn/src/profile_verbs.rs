@@ -479,6 +479,7 @@ pub(crate) fn register_profiles(
         }),
     )?);
     crate::profile_discover::register_discover(composer, family)?;
+    crate::gateway_reconcile::register_reconcile(composer, family)?;
     let t30 = SignedDuration::from_secs(30);
     let l2m = SignedDuration::from_mins(2);
     register_write_cap(

@@ -71,6 +71,7 @@ mod variant_registration;
 pub mod vpn;
 pub mod vpn_boat;
 pub mod vpn_discover;
+mod vpn_gateway;
 pub mod vpn_ops;
 pub mod vpn_profiles;
 mod vpn_profiles_io;

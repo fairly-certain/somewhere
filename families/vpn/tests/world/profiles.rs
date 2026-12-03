@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use sw_family_vpn::{
-    ProfileConnectRequest, ProfileUpsertRequest, StoredProfileRow, VpnMfaMode, VpnProfileStore,
-    VpnRoutingMode,
+    GatewayHostSnapshot, GatewayPlacement, ProfileConnectRequest, ProfileUpsertRequest,
+    StoredProfileRow, VpnGatewayController, VpnMfaMode, VpnProfileStore, VpnRoutingMode,
 };
 use sw_kernel::EffectFuture;
 
@@ -179,5 +179,44 @@ impl VpnProfileStore for FakeProfileStore {
             let all = list_sorted(&map, &def);
             Ok((id, all))
         })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct FakeGatewayController(pub(crate) Arc<World>);
+
+impl VpnGatewayController for FakeGatewayController {
+    fn read_snapshot(&self) -> EffectFuture<'_, Result<GatewayHostSnapshot, String>> {
+        Box::pin(async move {
+            let placement = *locked(&self.0.gateway_placement);
+            Ok(GatewayHostSnapshot {
+                placement,
+                active_gateway_ip: None,
+                advertised_prefix: Some("198.19.0.0/16".into()),
+                tailscale_status_json: r#"{"Self":{"HostName":"dev","TailscaleIPs":["100.64.0.1"],"Online":true},"Peer":{}}"#.into(),
+                dns_status_text: String::new(),
+                has_full_tunnel_shadow: false,
+            })
+        })
+    }
+
+    fn persist_placement(
+        &self,
+        placement: GatewayPlacement,
+        _target_ip: Option<String>,
+    ) -> EffectFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            *locked(&self.0.gateway_placement) = placement;
+            Ok(())
+        })
+    }
+
+    fn patch_split_dns(
+        &self,
+        _oauth_client_id: String,
+        _oauth_client_secret: String,
+        _patch: BTreeMap<String, Vec<String>>,
+    ) -> EffectFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
     }
 }

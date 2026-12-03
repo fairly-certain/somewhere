@@ -126,6 +126,7 @@ impl laws::World for Observed {
             "off": *locked(&w.off),
             "profiles": *locked(&w.profiles),
             "default_profile": *locked(&w.default_profile),
+            "gateway_placement": locked(&w.gateway_placement).as_str(),
         })
     }
 }
@@ -328,6 +329,10 @@ fn profile_delete() -> Row {
     )])
 }
 
+fn gateway_reconcile() -> Row {
+    Row::Write(vec![Case::new(json!({"placement": "local-linux"}))])
+}
+
 /// The rows of the local placement where they differ from [`ENTRIES`].
 const LOCAL: &[Entry] = &[("vpn.setup.v1", setup, as_it_is)];
 
@@ -363,6 +368,7 @@ const ENTRIES: &[Entry] = &[
     ("vpn.connect.v1", connect, disconnected),
     ("vpn.profiles.observe.v1", read, as_it_is),
     ("vpn.profiles.discover.v1", read, as_it_is),
+    ("vpn.gateway.reconcile.v1", gateway_reconcile, as_it_is),
     ("vpn.profile.upsert.v1", profile_upsert, as_it_is),
     ("vpn.profile.connect.v1", profile_connect, seed_profile),
     (

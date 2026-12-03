@@ -37,6 +37,7 @@ mod conditions;
 pub mod connect;
 mod failure;
 pub mod gateway;
+pub mod gateway_reconcile;
 pub mod gateway_upgrade;
 pub mod host;
 mod input;
@@ -75,6 +76,10 @@ use sw_verb::{Invalid, Variant, Verb, complete, declare};
 pub use conditions::{CONDITIONS_VIEW, ConditionEmitter};
 pub use failure::reason::{self, HINTS};
 pub use gateway::{Gateway, GatewayError, NativeGateway, RemoteGateway};
+pub use gateway_reconcile::{
+    GATEWAY_RECONCILE, GatewayHostSnapshot, GatewayPlacement, SplitDnsAudit, SplitDnsFinding,
+    VpnGatewayController, audit_split_dns, parse_tailscale_dns_status,
+};
 pub use host::{HostSteps, NativeHostSteps, RootWork, StepError};
 pub use mode::{ModeOptions, ProbeOutcome, TargetProber, TcpProber, VpnMode};
 pub use placement::Placement;
@@ -164,6 +169,8 @@ pub struct Reach {
     pub profile_store: Option<Arc<dyn VpnProfileStore>>,
     /// Context-scoped secret reader for resolving VPN `otp_binding` / `password_binding` references.
     pub secrets: Option<Arc<dyn SecretReader>>,
+    /// Host controller for Split-Tunnel Gateway drift audit and Tailscale Split DNS reconciliation.
+    pub gateway_controller: Option<Arc<dyn VpnGatewayController>>,
 }
 
 /// What the family's handlers share: what they reach and what they know of the gateway.
