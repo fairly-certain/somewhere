@@ -514,6 +514,60 @@ async fn oversized_artifact_emits_head_tail_preview_and_view_read_reads_evidence
             .is_some_and(|r| !r.is_empty()),
         "{ev_res}"
     );
+
+    // Reading `/steps` on an oversized (>45 KiB) artifact must be capped within budget with an
+    // explicit truncation notice instead of dumping the full step inline.
+    let (status, steps_read) = post_mcp(
+        &rig,
+        Some("all"),
+        "tools/call",
+        json!({"name": "view.read", "arguments": {"view": ev_uri, "arguments": {"selector": "/steps"}}}),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "{steps_read}");
+    let steps_res = &steps_read["result"];
+    assert_eq!(steps_res["isError"], false, "{steps_read}");
+    let steps_text = steps_res["content"][0]["text"].as_str().expect("text");
+    assert!(
+        steps_text.len() < 16 << 10,
+        "evidence /steps inline text must be bounded, got {} bytes",
+        steps_text.len()
+    );
+    assert!(
+        steps_res["structuredContent"]["omissions"]["bytes"]
+            .as_u64()
+            .is_some_and(|b| b > 0),
+        "omissions.bytes must record truncated inline bytes: {steps_res}"
+    );
+    assert!(
+        steps_res["structuredContent"]["omissions"]["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("exceeded") && d.contains("/steps/0/stdout")),
+        "omissions.detail must explain truncation and narrower selector: {steps_res}"
+    );
+    assert_eq!(
+        steps_res["structuredContent"]["coverage"][0]["complete"],
+        json!(false),
+        "{steps_res}"
+    );
+
+    // Reading `/steps/0/stdout` directly still returns normal paged string chunks with continuation.
+    let (status, stdout_read) = post_mcp(
+        &rig,
+        Some("all"),
+        "tools/call",
+        json!({"name": "view.read", "arguments": {"view": ev_uri, "arguments": {"selector": "/steps/0/stdout"}}}),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "{stdout_read}");
+    let stdout_res = &stdout_read["result"];
+    assert_eq!(stdout_res["isError"], false, "{stdout_read}");
+    assert!(
+        stdout_res["structuredContent"]["omissions"]["continuation"].is_string(),
+        "direct string selector should paginate via continuation: {stdout_res}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -622,4 +676,71 @@ async fn task_input_required_populates_ask_prompt_and_choices() {
         .as_array()
         .expect("choices enum");
     assert!(!choices.is_empty(), "{form}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_surface_hygiene_instructions_branding_and_8mib_limit() {
+    let rig = rig().await;
+
+    // 1. `server/discover` under `--profile all` omits org-specific `qa-namespaces`.
+    let (status, discover) =
+        post_mcp(&rig, Some("all"), "server/discover", json!({}), json!({})).await;
+    assert_eq!(status, 200, "{discover}");
+    let instructions = discover["result"]["instructions"]
+        .as_str()
+        .expect("instructions");
+    assert!(!instructions.contains("qa-namespaces"), "{instructions}");
+    assert!(!instructions.contains("Forge"), "{instructions}");
+
+    // 2. Live HTTP error responses use Somewhere / swd branding (not Forge / forged).
+    let mut stream = UnixStream::connect(&rig.socket).await.expect("connect");
+    stream
+        .write_all(b"GET /v1/daemon HTTP/1.1\r\nHost: swd\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.expect("read");
+    let text = String::from_utf8(raw).expect("utf8");
+    assert!(text.contains("Somewhere API"), "{text}");
+    assert!(!text.contains("Forge"), "{text}");
+
+    let mut stream = UnixStream::connect(&rig.socket).await.expect("connect");
+    stream
+        .write_all(
+            b"GET /v1/nonexistent HTTP/1.1\r\nHost: swd\r\nX-Sw-API: 1\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("write");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.expect("read");
+    let text = String::from_utf8(raw).expect("utf8");
+    assert!(text.contains("Reach swd"), "{text}");
+    assert!(!text.contains("forged"), "{text}");
+
+    // 3. Oversized (>8 MiB) MCP HTTP request returns structured JSON-RPC error mentioning 8 MiB.
+    let pad = "a".repeat((8 << 20) + 128);
+    let oversized_body = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{{"pad":"{pad}"}}}}"#
+    );
+    let mut stream = UnixStream::connect(&rig.socket).await.expect("connect");
+    let req = format!(
+        "POST /v1/mcp HTTP/1.1\r\nHost: swd\r\nConnection: close\r\nX-Sw-API: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        oversized_body.len()
+    );
+    stream.write_all(req.as_bytes()).await.expect("write head");
+    let _ = stream.write_all(oversized_body.as_bytes()).await;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.expect("read");
+    let text = String::from_utf8(raw).expect("utf8");
+    let (head, payload) = text.split_once("\r\n\r\n").expect("head and body");
+    assert!(head.contains("413"), "expected 413 status, got: {head}");
+    let parsed: Value = serde_json::from_str(payload).expect("JSON-RPC error body");
+    assert_eq!(parsed["jsonrpc"], json!("2.0"), "{parsed}");
+    assert_eq!(parsed["error"]["code"], json!(-32600), "{parsed}");
+    assert!(
+        parsed["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("8 MiB")),
+        "error must mention 8 MiB limit: {parsed}"
+    );
 }

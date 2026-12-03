@@ -2246,35 +2246,38 @@ impl Kernel {
                     }),
             ),
         };
-        let rows = crate::evidence::rows(&artifact, &selector, budget.bytes.unwrap_or(8192))
-            .map_err(|e| {
-                // The members a reader can select instead, from the document's top.
-                let members: Vec<String> = match &artifact.body {
-                    serde_json::Value::Object(m) => m
-                        .keys()
-                        .take(12)
-                        .map(|k| format!("/{}", k.replace('~', "~0").replace('/', "~1")))
-                        .collect(),
-                    serde_json::Value::Array(items) if !items.is_empty() => {
-                        vec![format!("/0 to /{}", items.len() - 1)]
-                    }
-                    serde_json::Value::Null
-                    | serde_json::Value::Bool(_)
-                    | serde_json::Value::Number(_)
-                    | serde_json::Value::String(_)
-                    | serde_json::Value::Array(_) => Vec::new(),
-                };
-                let next = if members.is_empty() {
-                    format!("Read sw://evidence/{reference} with no selector for the whole document.")
-                } else {
-                    format!(
-                        "Its document's members are {}: read sw://evidence/{reference} with one of them as the selector, or with none for the whole document.",
-                        members.join(", ")
-                    )
-                };
-                Refusal::new(Code::Failed, reason::SW_EVIDENCE_SELECTOR, e.to_string())
-                    .with_hint(next)
-            })?;
+        let budget_bytes = budget.bytes.unwrap_or(8192);
+        let mut rows = crate::evidence::rows(&artifact, &selector, budget_bytes).map_err(|e| {
+            // The members a reader can select instead, from the document's top.
+            let members: Vec<String> = match &artifact.body {
+                serde_json::Value::Object(m) => m
+                    .keys()
+                    .take(12)
+                    .map(|k| format!("/{}", k.replace('~', "~0").replace('/', "~1")))
+                    .collect(),
+                serde_json::Value::Array(items) if !items.is_empty() => {
+                    vec![format!("/0 to /{}", items.len() - 1)]
+                }
+                serde_json::Value::Null
+                | serde_json::Value::Bool(_)
+                | serde_json::Value::Number(_)
+                | serde_json::Value::String(_)
+                | serde_json::Value::Array(_) => Vec::new(),
+            };
+            let next = if members.is_empty() {
+                format!("Read sw://evidence/{reference} with no selector for the whole document.")
+            } else {
+                format!(
+                    "Its document's members are {}: read sw://evidence/{reference} with one of them as the selector, or with none for the whole document.",
+                    members.join(", ")
+                )
+            };
+            Refusal::new(Code::Failed, reason::SW_EVIDENCE_SELECTOR, e.to_string()).with_hint(next)
+        })?;
+        let truncated: Vec<Option<(usize, Option<String>)>> = rows
+            .iter_mut()
+            .map(|row| crate::views::bound_evidence_row(row, budget_bytes))
+            .collect();
         let at = cursor(&self.core);
         let size = |row: &crate::evidence::EvidenceRow| {
             serde_json::to_string(row)
@@ -2284,10 +2287,35 @@ impl Kernel {
         };
         let cut = crate::fold::cut(&rows, size, |_| false, budget, at, request.offset);
         let mut omissions = cut.omissions;
+        let mut kept_omitted = 0usize;
+        let mut hint_selector: Option<String> = None;
+        for &i in &cut.kept {
+            if let Some(Some((omitted, hint))) = truncated.get(i) {
+                kept_omitted = kept_omitted.saturating_add(*omitted);
+                if hint_selector.is_none() {
+                    hint_selector.clone_from(hint);
+                }
+            }
+        }
         if omissions.continuation.is_some() {
             omissions.detail = Some(format!(
                 "Parts of {reference} past the budget; read on from the continuation."
             ));
+        }
+        if kept_omitted > 0 {
+            omissions.bytes = omissions.bytes.saturating_add(kept_omitted);
+            let notice = match hint_selector {
+                Some(sel) => format!(
+                    "Inline evidence exceeded the {budget_bytes}-byte budget ({kept_omitted} bytes omitted); read sw://evidence/{reference}?selector={sel} for chunked output."
+                ),
+                None => format!(
+                    "Inline evidence exceeded the {budget_bytes}-byte budget ({kept_omitted} bytes omitted); read sw://evidence/{reference} with a narrower selector for chunked output."
+                ),
+            };
+            omissions.detail = Some(match omissions.detail.take() {
+                Some(existing) => format!("{existing} {notice}"),
+                None => notice,
+            });
         }
         let fold = sw_digest::digest::<sw_digest::Fold>(
             &json!({"view": crate::evidence::VIEW, "fold": "kernel.v1"}).to_string(),
@@ -2307,7 +2335,7 @@ impl Kernel {
                 source: artifact.operation.to_string(),
                 status: CoverageStatus::Checked,
                 freshness: crate::fold::Freshness::Current,
-                complete: omissions.continuation.is_none(),
+                complete: omissions.continuation.is_none() && kept_omitted == 0,
                 observed_at: Some(artifact.retained_at),
                 received_at: None,
                 detail: served_from_cache

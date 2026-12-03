@@ -70,8 +70,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{Extension, State};
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Extension, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -583,7 +583,7 @@ impl Mcp {
 /// rest where it is needed.
 const INSTRUCTIONS: &str = "Somewhere runs work on machines and services as Operations. Work in two steps. \
 First read the View that names your target with the view.read tool: {\"view\": \"machines\"} for a machine, \
-{\"view\": \"qa-namespaces\"} for a QA namespace, or {\"view\": \"<name>\", \"describe\": true} for a View's arguments. \
+{\"view\": \"providers\"} for compute providers, or {\"view\": \"<name>\", \"describe\": true} for a View's arguments. \
 Then call the capability with the target exactly as the View shows it, such as machine.start.v1 {\"machine\": \"apple/int-9313\"}. \
 Each result's text begins with the op_ ID of the Operation it ran: record your conclusion on it with \
 kernel.operation.note.v1 {\"operation\": \"<op_ID>\", \"text\": \"...\", \"revision\": 0}, naming the Operations and evidence it rests on. \
@@ -716,12 +716,15 @@ async fn post_mcp(
     Extension(caller): Extension<Caller>,
     explicit: Option<Extension<ExplicitContext>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
-    if body.len() > MAX_BODY {
-        let error = RpcError::new(CODE_INVALID_REQUEST, "a message is at most 8 MiB");
-        return answer(StatusCode::BAD_REQUEST, &respond(None, Err(&error)));
-    }
+    let body = match axum::body::to_bytes(body, MAX_BODY).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            let error = RpcError::new(CODE_INVALID_REQUEST, "a message is at most 8 MiB");
+            return answer(StatusCode::PAYLOAD_TOO_LARGE, &respond(None, Err(&error)));
+        }
+    };
     let parsed: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(e) => {
@@ -769,6 +772,7 @@ async fn post_mcp(
 pub fn router(mcp: Arc<Mcp>) -> Router {
     Router::new()
         .route("/v1/mcp", post(post_mcp))
+        .layer(DefaultBodyLimit::disable())
         .with_state(mcp)
 }
 
@@ -826,6 +830,7 @@ mod tests {
         assert!(INSTRUCTIONS.starts_with("Somewhere runs work"));
         assert!(INSTRUCTIONS.contains("Work in two steps"));
         assert!(!INSTRUCTIONS.contains("Forge"));
+        assert!(!INSTRUCTIONS.contains("qa-namespaces"));
         assert!(!CODING_INSTRUCTIONS.contains("Forge"));
         assert!(INSTRUCTIONS.len() < 4096, "{}", INSTRUCTIONS.len());
     }

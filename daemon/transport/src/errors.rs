@@ -91,7 +91,7 @@ pub const HINTS: &[Hint] = &[
     ),
     hint(
         "SW_REQUEST_ROUTE_UNKNOWN",
-        "Reach forged through sw mcp serve, call or read, which speak its routes.",
+        "Reach swd through sw mcp serve, call or read, which speak its routes.",
     ),
     hint(
         "SW_INTENT_OTHER_AUTHORITY",
@@ -325,5 +325,17 @@ mod tests {
         );
         let error = error_response(&r(Code::LeaseHeld, "SW_LEASE_HELD"), Map::new()).unwrap();
         assert_eq!(error.error.code, wire::ErrorCode::LeaseHeld);
+    }
+
+    #[test]
+    fn transport_hints_use_somewhere_and_swd_branding() {
+        for h in HINTS {
+            assert!(
+                !h.next.contains("Forge") && !h.next.contains("forged"),
+                "stale branding in hint for {}: {}",
+                h.reason,
+                h.next
+            );
+        }
     }
 }

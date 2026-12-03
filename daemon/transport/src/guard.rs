@@ -98,7 +98,7 @@ pub async fn guard(
         return refused(
             reason::SW_REQUEST_HEADER,
             Code::Failed,
-            "local Forge API requests need the X-Sw-API header and no Origin",
+            "local Somewhere API requests need the X-Sw-API header and no Origin",
         );
     }
     let peer = match connection.0 {
