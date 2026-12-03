@@ -21,47 +21,354 @@ type secretsStatus struct {
 	Missing []string `json:"missing,omitempty" yaml:"missing,omitempty"`
 }
 
+type secretProviderHealth struct {
+	ID          string `json:"id" yaml:"id"`
+	Kind        string `json:"kind" yaml:"kind"`
+	State       string `json:"state" yaml:"state"`
+	Vault       string `json:"vault,omitempty" yaml:"vault,omitempty"`
+	Detail      string `json:"detail,omitempty" yaml:"detail,omitempty"`
+	Remediation string `json:"remediation,omitempty" yaml:"remediation,omitempty"`
+}
+
+type secretProvidersResult struct {
+	Providers []secretProviderHealth `json:"providers" yaml:"providers"`
+}
+
+type secretBindingRow struct {
+	ID       string   `json:"id" yaml:"id"`
+	Name     string   `json:"name" yaml:"name"`
+	Provider string   `json:"provider" yaml:"provider"`
+	Item     string   `json:"item" yaml:"item"`
+	Field    string   `json:"field,omitempty" yaml:"field,omitempty"`
+	Kind     string   `json:"kind" yaml:"kind"`
+	Policy   string   `json:"policy" yaml:"policy"`
+	Context  string   `json:"context,omitempty" yaml:"context,omitempty"`
+	Tags     []string `json:"tags,omitempty" yaml:"tags,omitempty"`
+}
+
+type secretBindingsResult struct {
+	Bindings []secretBindingRow `json:"bindings" yaml:"bindings"`
+}
+
+type secretTestResult struct {
+	Name        string `json:"name" yaml:"name"`
+	OK          bool   `json:"ok" yaml:"ok"`
+	Kind        string `json:"kind" yaml:"kind"`
+	NonEmpty    bool   `json:"non_empty" yaml:"non_empty"`
+	TTLSeconds  *int   `json:"ttl_seconds,omitempty" yaml:"ttl_seconds,omitempty"`
+	HasUsername *bool  `json:"has_username,omitempty" yaml:"has_username,omitempty"`
+}
+
+type secretRunResult struct {
+	OK           bool     `json:"ok" yaml:"ok"`
+	ExitCode     int      `json:"exit_code" yaml:"exit_code"`
+	Stdout       string   `json:"stdout" yaml:"stdout"`
+	Stderr       string   `json:"stderr" yaml:"stderr"`
+	Truncated    *bool    `json:"truncated,omitempty" yaml:"truncated,omitempty"`
+	BindingsUsed []string `json:"bindings_used" yaml:"bindings_used"`
+}
+
 func newSecretsCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
-	command := &cobra.Command{Use: "secrets", Short: "Synchronize and inspect the shared machine secrets file through swd", Args: cobra.NoArgs}
+	command := &cobra.Command{Use: "secrets", Short: "Manage secret providers, named bindings, and host secrets through swd", Args: cobra.NoArgs}
 	command.AddCommand(
+		newSecretsProvidersCommand(options, daemon),
+		newSecretsBindingsCommand(options, daemon),
+		newSecretsBindCommand(options, daemon),
+		newSecretsUnbindCommand(options, daemon),
+		newSecretsTestCommand(options, daemon),
+		newSecretsRunCommand(options, daemon),
 		newSecretsOperation(options, daemon, "sync", "Extract exported secret assignments from zsh startup files", capability.SecretsSyncV1),
 		newSecretsOperation(options, daemon, "check", "Check shared secrets names and file permissions", capability.SecretsCheckV1),
 	)
 	return command
 }
 
+func submitSecretOp(cmd *cobra.Command, daemon daemonPaths, capName string, args map[string]any) (contract.Operation, error) {
+	access, err := daemon.open(cmd)
+	if err != nil {
+		return contract.Operation{}, err
+	}
+	key, err := newIntentKey()
+	if err != nil {
+		return contract.Operation{}, err
+	}
+	op, _, authority, err := access.submitRoot(cmd.Context(), capName, key, false, args)
+	if err != nil {
+		return contract.Operation{}, refusedAt(err)
+	}
+	if !terminal(op.State) {
+		op, err = followWithApproval(cmd.Context(), cmd, access.client, op.ID, authority, nil)
+		if err != nil {
+			return contract.Operation{}, refusedAt(err)
+		}
+	}
+	if op.State != contract.OperationStateSucceeded {
+		return op, operationFailureError(op)
+	}
+	return op, nil
+}
+
+func decodeOpResult(op contract.Operation, dst any) error {
+	if op.Result == nil {
+		return nil
+	}
+	raw, err := json.Marshal(*op.Result)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+func newSecretsProvidersCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	return &cobra.Command{
+		Use:   "providers",
+		Short: "Inspect configured secret providers and live health",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			args := map[string]any{}
+			if strings.TrimSpace(options.contextName) != "" {
+				args["context"] = strings.TrimSpace(options.contextName)
+			}
+			op, err := submitSecretOp(cmd, daemon, capability.SecretsProvidersObserveV1, args)
+			if err != nil {
+				return err
+			}
+			var res secretProvidersResult
+			if err := decodeOpResult(op, &res); err != nil {
+				return err
+			}
+			if structured(options.format) {
+				return output.Encode(cmd.OutOrStdout(), options.format, res)
+			}
+			if len(res.Providers) == 0 {
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No secret providers configured in config.toml.")
+				return nil
+			}
+			for _, p := range res.Providers {
+				line := fmt.Sprintf("%-18s %-14s %-15s", p.ID, p.Kind, p.State)
+				if p.Vault != "" {
+					line += " vault=" + p.Vault
+				}
+				if p.Detail != "" {
+					line += " (" + p.Detail + ")"
+				}
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), line)
+			}
+			return nil
+		},
+	}
+}
+
+func newSecretsBindingsCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	return &cobra.Command{
+		Use:   "bindings",
+		Short: "List named secret bindings (metadata only, never values)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			args := map[string]any{}
+			if strings.TrimSpace(options.contextName) != "" {
+				args["context"] = strings.TrimSpace(options.contextName)
+			}
+			op, err := submitSecretOp(cmd, daemon, capability.SecretsBindingsObserveV1, args)
+			if err != nil {
+				return err
+			}
+			var res secretBindingsResult
+			if err := decodeOpResult(op, &res); err != nil {
+				return err
+			}
+			if structured(options.format) {
+				return output.Encode(cmd.OutOrStdout(), options.format, res)
+			}
+			if len(res.Bindings) == 0 {
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No secret bindings configured.")
+				return nil
+			}
+			for _, b := range res.Bindings {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%-22s %-14s %-10s %-6s item=%q\n", b.Name, b.Provider, b.Kind, b.Policy, b.Item)
+			}
+			return nil
+		},
+	}
+}
+
+func newSecretsBindCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	var provider, item, field, vault, kind, policy string
+	var tags []string
+	cmd := &cobra.Command{
+		Use:   "bind <name>",
+		Short: "Create or update a named secret binding (metadata only)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, positional []string) error {
+			args := map[string]any{
+				"name":     positional[0],
+				"provider": provider,
+				"item":     item,
+			}
+			if field != "" {
+				args["field"] = field
+			}
+			if vault != "" {
+				args["vault"] = vault
+			}
+			if kind != "" {
+				args["kind"] = kind
+			}
+			if policy != "" {
+				args["policy"] = policy
+			}
+			if len(tags) > 0 {
+				args["tags"] = tags
+			}
+			if strings.TrimSpace(options.contextName) != "" {
+				args["context"] = strings.TrimSpace(options.contextName)
+			}
+			op, err := submitSecretOp(cmd, daemon, capability.SecretsBindV1, args)
+			if err != nil {
+				return err
+			}
+			if structured(options.format) && op.Result != nil {
+				return output.Encode(cmd.OutOrStdout(), options.format, *op.Result)
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Bound secret %s -> %s (%s)\n", positional[0], provider, item)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&provider, "provider", "", "Configured secret provider ID")
+	cmd.Flags().StringVar(&item, "item", "", "Item title, ID, or variable name inside the provider")
+	cmd.Flags().StringVar(&field, "field", "", "Optional field label within the item")
+	cmd.Flags().StringVar(&vault, "vault", "", "Optional vault override")
+	cmd.Flags().StringVar(&kind, "kind", "secret", "Secret kind: secret, otp, username_password, ssh_key, cert_bundle")
+	cmd.Flags().StringVar(&policy, "policy", "ask", "Approval policy: ask, allow, or deny")
+	cmd.Flags().StringSliceVar(&tags, "tag", nil, "Optional tags")
+	_ = cmd.MarkFlagRequired("provider")
+	_ = cmd.MarkFlagRequired("item")
+	return cmd
+}
+
+func newSecretsUnbindCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	return &cobra.Command{
+		Use:   "unbind <name>",
+		Short: "Remove a named secret binding from host configuration",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, positional []string) error {
+			args := map[string]any{"name": positional[0]}
+			if strings.TrimSpace(options.contextName) != "" {
+				args["context"] = strings.TrimSpace(options.contextName)
+			}
+			op, err := submitSecretOp(cmd, daemon, capability.SecretsUnbindV1, args)
+			if err != nil {
+				return err
+			}
+			if structured(options.format) && op.Result != nil {
+				return output.Encode(cmd.OutOrStdout(), options.format, *op.Result)
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Removed secret binding %s\n", positional[0])
+			return nil
+		},
+	}
+}
+
+func newSecretsTestCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	return &cobra.Command{
+		Use:   "test <name>",
+		Short: "Verify a named secret binding resolves inside swd without printing its value",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, positional []string) error {
+			args := map[string]any{"name": positional[0]}
+			if strings.TrimSpace(options.contextName) != "" {
+				args["context"] = strings.TrimSpace(options.contextName)
+			}
+			op, err := submitSecretOp(cmd, daemon, capability.SecretsTestV1, args)
+			if err != nil {
+				return err
+			}
+			var res secretTestResult
+			if err := decodeOpResult(op, &res); err != nil {
+				return err
+			}
+			if structured(options.format) {
+				return output.Encode(cmd.OutOrStdout(), options.format, res)
+			}
+			if res.TTLSeconds != nil {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "ok: %s (%s, ttl %ds)\n", res.Name, res.Kind, *res.TTLSeconds)
+			} else {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "ok: %s (%s)\n", res.Name, res.Kind)
+			}
+			return nil
+		},
+	}
+}
+
+func newSecretsRunCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	var secretSpecs []string
+	var cwd string
+	var timeoutSec int
+	cmd := &cobra.Command{
+		Use:   "run --secret ENV=BINDING -- <command> [args...]",
+		Short: "Run a host command with secret bindings injected into env and scrubbed from output",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, positional []string) error {
+			bindings := make(map[string]string, len(secretSpecs))
+			for _, spec := range secretSpecs {
+				envVar, binding, ok := strings.Cut(spec, "=")
+				if !ok || strings.TrimSpace(envVar) == "" || strings.TrimSpace(binding) == "" {
+					return clierror.New("SW_INTENT_ARGUMENTS", fmt.Sprintf("invalid --secret %q; expected ENV_VAR=binding-name", spec))
+				}
+				bindings[strings.TrimSpace(envVar)] = strings.TrimSpace(binding)
+			}
+			args := map[string]any{
+				"argv":    positional,
+				"secrets": bindings,
+			}
+			if cwd != "" {
+				args["cwd"] = cwd
+			}
+			if timeoutSec > 0 {
+				args["timeout_seconds"] = timeoutSec
+			}
+			if strings.TrimSpace(options.contextName) != "" {
+				args["context"] = strings.TrimSpace(options.contextName)
+			}
+			op, err := submitSecretOp(cmd, daemon, capability.SecretsRunV1, args)
+			if err != nil {
+				return err
+			}
+			var res secretRunResult
+			if err := decodeOpResult(op, &res); err != nil {
+				return err
+			}
+			if structured(options.format) {
+				return output.Encode(cmd.OutOrStdout(), options.format, res)
+			}
+			if res.Stdout != "" {
+				_, _ = fmt.Fprint(cmd.OutOrStdout(), res.Stdout)
+			}
+			if res.Stderr != "" {
+				_, _ = fmt.Fprint(cmd.ErrOrStderr(), res.Stderr)
+			}
+			if res.ExitCode != 0 {
+				return clierror.New("SW_SECRET_RUN_FAILED", fmt.Sprintf("command exited with code %d", res.ExitCode))
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringArrayVar(&secretSpecs, "secret", nil, "Inject binding into env as ENV_VAR=binding-name (repeatable)")
+	cmd.Flags().StringVar(&cwd, "cwd", "", "Working directory")
+	cmd.Flags().IntVar(&timeoutSec, "timeout", 60, "Timeout in seconds")
+	_ = cmd.MarkFlagRequired("secret")
+	return cmd
+}
+
 func newSecretsOperation(options *globalOptions, daemon daemonPaths, use, short, capName string) *cobra.Command {
 	return &cobra.Command{Use: use, Short: short, Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
-		access, err := daemon.open(cmd)
+		op, err := submitSecretOp(cmd, daemon, capName, map[string]any{})
 		if err != nil {
 			return err
-		}
-		key, err := newIntentKey()
-		if err != nil {
-			return err
-		}
-		op, _, authority, err := access.submitRoot(cmd.Context(), capName, key, false, map[string]any{})
-		if err != nil {
-			return refusedAt(err)
-		}
-		if !terminal(op.State) {
-			op, err = followWithApproval(cmd.Context(), cmd, access.client, op.ID, authority, nil)
-			if err != nil {
-				return refusedAt(err)
-			}
-		}
-		if op.State != contract.OperationStateSucceeded {
-			return operationFailureError(op)
 		}
 		var status secretsStatus
-		if op.Result != nil {
-			raw, marshalErr := json.Marshal(*op.Result)
-			if marshalErr != nil {
-				return marshalErr
-			}
-			if unmarshalErr := json.Unmarshal(raw, &status); unmarshalErr != nil {
-				return unmarshalErr
-			}
+		if err := decodeOpResult(op, &status); err != nil {
+			return err
 		}
 		var operationErr error
 		if !status.Exists {

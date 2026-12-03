@@ -46,6 +46,7 @@ pub(super) struct Workspaces {
     pub(super) checkouts: BTreeMap<InstanceId, Arc<dyn sw_family_workspace::Checkout>>,
     pub(super) claim_types: sw_claims::ClaimTypeRegistry,
     pub(super) follow_git: bool,
+    pub(super) secrets: Option<Arc<dyn sw_compute::SecretReader>>,
 }
 
 /// Registers the workspace family, answering the transport's fast reads when it registered
@@ -63,6 +64,7 @@ pub(super) fn register(
             claim_types: Some(workspaces.claim_types),
             workspace_root: Some("$HOME/workspace:$HOME/stack:$HOME/projects".into()),
             follow_git: workspaces.follow_git,
+            secrets: workspaces.secrets,
         },
     )
     .map_err(composition_error)?;

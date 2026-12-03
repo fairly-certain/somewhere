@@ -13,7 +13,89 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{ConfigError, Vpn};
+use crate::ConfigError;
+
+/// Synthetic address pool tuning under `vpn.pool`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpnPool {
+    /// `lru` (default) or `error`.
+    #[serde(default)]
+    pub eviction: String,
+    /// Pool utilization warning threshold in percent (1..=100; default 80).
+    #[serde(default)]
+    pub warn_percent: Option<u8>,
+}
+
+/// The CLI's `vpn` section: mode, placement, remote gateway target, guard scope,
+/// synthetic prefix, pool tuning, tailnet sharing and external probe targets.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Vpn {
+    /// `none`, `external`, or `managed`. Omitted implies `managed` when `placement` is set,
+    /// and `none` otherwise.
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub placement: Option<String>,
+    /// Remote cloud gateway Tailscale DNS name (legacy alias for `remote_target`).
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub remote_target: Option<String>,
+    #[serde(default)]
+    pub synthetic_prefix: Option<String>,
+    #[serde(default)]
+    pub guards: Option<String>,
+    #[serde(default)]
+    pub rules_file: Option<String>,
+    #[serde(default)]
+    pub pool: Option<VpnPool>,
+    #[serde(default)]
+    pub probe_targets: Vec<String>,
+    /// Whether the native gateway joins Tailscale via tsnet (default `true`; `false` enables local-only mode).
+    #[serde(default)]
+    pub tailnet_share: Option<bool>,
+    /// Local loopback DNS listen address when `tailnet_share: false` (default `127.0.0.1:5353`).
+    #[serde(default)]
+    pub local_dns_addr: Option<String>,
+}
+
+impl Vpn {
+    /// Effective VPN mode: explicit `vpn.mode`, or `managed` when legacy `vpn.placement`
+    /// is set, or `none` when neither is configured.
+    pub fn effective_mode(&self) -> &str {
+        if let Some(mode) = self
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return mode;
+        }
+        if self
+            .placement
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return "managed";
+        }
+        "none"
+    }
+
+    /// Effective resolver guard scope: `strict-only` (default), `all`, or `off`.
+    pub fn effective_guards(&self) -> &str {
+        self.guards
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("strict-only")
+    }
+
+    /// Effective tailnet sharing setting for native mode (`true` by default).
+    pub fn effective_tailnet_share(&self) -> bool {
+        self.tailnet_share.unwrap_or(true)
+    }
+}
 
 fn valid_ipv4_prefix(raw: &str) -> bool {
     let Some((addr, bits)) = raw.trim().split_once('/') else {

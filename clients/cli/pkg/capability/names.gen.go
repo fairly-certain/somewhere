@@ -277,10 +277,22 @@ const (
 	ReadinessCheckVpnV1 = "readiness.check.vpn.v1"
 	// ReleaseQuarantineV1 is release.quarantine.v1: Quarantine or unquarantine a release version in the updates View to block fleet convergence.
 	ReleaseQuarantineV1 = "release.quarantine.v1"
+	// SecretsBindV1 is secrets.bind.v1: Create or update a named secret binding pointing to an item in a configured secret provider (stores metadata only, never values).
+	SecretsBindV1 = "secrets.bind.v1"
+	// SecretsBindingsObserveV1 is secrets.bindings.observe.v1: List configured named secret bindings (metadata only; never returns secret values).
+	SecretsBindingsObserveV1 = "secrets.bindings.observe.v1"
 	// SecretsCheckV1 is secrets.check.v1: Check the shared secrets file permissions and exported variable names.
 	SecretsCheckV1 = "secrets.check.v1"
+	// SecretsProvidersObserveV1 is secrets.providers.observe.v1: Inspect configured secret providers (1Password, Bitwarden, Keychain, Secret Service, env-file) and their live health.
+	SecretsProvidersObserveV1 = "secrets.providers.observe.v1"
+	// SecretsRunV1 is secrets.run.v1: Run a host command with named secret bindings injected as ephemeral environment variables, scrubbing resolved secret values from stdout and stderr.
+	SecretsRunV1 = "secrets.run.v1"
 	// SecretsSyncV1 is secrets.sync.v1: Extract exported secret assignments from zsh startup files into secrets.env (0600).
 	SecretsSyncV1 = "secrets.sync.v1"
+	// SecretsTestV1 is secrets.test.v1: Verify that a named secret binding resolves inside swd without returning its value.
+	SecretsTestV1 = "secrets.test.v1"
+	// SecretsUnbindV1 is secrets.unbind.v1: Remove a named secret binding from host configuration (never deletes items from the password manager).
+	SecretsUnbindV1 = "secrets.unbind.v1"
 	// TestRunV1 is test.run.v1: Run one package.json script in a machine's repository and bind the inputs it tested.
 	TestRunV1 = "test.run.v1"
 	// TicketsResolveV1 is tickets.resolve.v1: Normalize a ticket key, reference, or URL and cache its snapshot.
@@ -548,8 +560,14 @@ var All = []string{
 	ReadinessCheckMachineV1,
 	ReadinessCheckVpnV1,
 	ReleaseQuarantineV1,
+	SecretsBindV1,
+	SecretsBindingsObserveV1,
 	SecretsCheckV1,
+	SecretsProvidersObserveV1,
+	SecretsRunV1,
 	SecretsSyncV1,
+	SecretsTestV1,
+	SecretsUnbindV1,
 	TestRunV1,
 	TicketsResolveV1,
 	TicketsSnapshotsObserveV1,

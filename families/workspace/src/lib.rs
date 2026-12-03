@@ -299,6 +299,9 @@ pub struct Settings {
     pub workspace_root: Option<String>,
     /// Whether the daemon follows the 30 s recurring Git observer schedule.
     pub follow_git: bool,
+    /// Optional host secret reader used by `workspace.run.v1` to resolve named bindings into
+    /// ephemeral step environment variables (scrubbing resolved bytes from returned output).
+    pub secrets: Option<Arc<dyn sw_compute::SecretReader>>,
 }
 
 impl std::fmt::Debug for Settings {
@@ -425,7 +428,12 @@ pub fn register_with_fast_reads(
         }))?);
     }
     let fast = if file_verbs {
-        fs::register(composer, host.as_str(), &instances)?;
+        fs::register(
+            composer,
+            host.as_str(),
+            &instances,
+            settings.secrets.clone(),
+        )?;
         Some(FastReads::new(instances))
     } else {
         None

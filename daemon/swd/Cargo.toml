@@ -54,6 +54,7 @@ sw-family-machines = { path = "../../families/machines" }
 sw-family-network = { path = "../../families/network" }
 # Pools of warm machines a delegated agent run borrows (track D's D3), from pools.yaml.
 sw-family-pools = { path = "../../families/pools" }
+sw-family-secrets = { path = "../../families/secrets" }
 sw-family-vpn = { path = "../../families/vpn" }
 sw-family-work = { path = "../../families/work" }
 sw-family-workspace = { path = "../../families/workspace" }
@@ -87,6 +88,7 @@ ssh-key.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

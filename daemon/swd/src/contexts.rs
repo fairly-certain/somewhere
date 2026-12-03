@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use jiff::SignedDuration;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use sw_compute::{ProcessError, SecretReader};
+#[cfg(test)]
+use sw_compute::SecretReader;
 use sw_config::{Config, ContextConfig, resolve_context};
 use sw_core::{Composer, StartRead};
 use sw_family_access::{Access, Answer, Ask};
@@ -307,98 +308,11 @@ tokio::task_local! {
     static BROKER_SECRET_CONTEXT: ContextId;
 }
 
-/// Context-aware [`SecretReader`] wrapper that scopes secret resolution by `(ContextId, account)`
-/// so credentials in one Context (e.g. `"personal"`) are never read by another (e.g. `"work"`).
-#[derive(Debug)]
-pub struct ContextScopedSecrets {
-    inner: crate::gcp_token::HostSecrets,
-    contexts: BTreeMap<String, ContextConfig>,
+pub(crate) fn active_broker_context() -> Option<ContextId> {
+    BROKER_SECRET_CONTEXT.try_with(Clone::clone).ok()
 }
 
-impl ContextScopedSecrets {
-    pub fn new(
-        inner: crate::gcp_token::HostSecrets,
-        contexts: BTreeMap<String, ContextConfig>,
-    ) -> Self {
-        Self { inner, contexts }
-    }
-
-    async fn read_for_context(
-        &self,
-        ctx: Option<ContextId>,
-        name: &str,
-    ) -> Result<Vec<u8>, ProcessError> {
-        let Some(ctx) = ctx.filter(|c| !c.is_default()) else {
-            return self.inner.secret(name).await;
-        };
-        let cfg = self.contexts.get(ctx.as_str());
-        let ns = cfg
-            .map(|c| c.effective_accounts_namespace(ctx.as_str()))
-            .unwrap_or_else(|| ctx.as_str());
-        if let Some((account, field)) = name.split_once('/') {
-            // Slash-separated `{ns}/{account}/{field}` is injective because namespaces never
-            // contain `/` (unlike `{ns}-{account}` which collides across hyphens).
-            let candidate = format!("{ns}/{account}/{field}");
-            if let Ok(val) = self.inner.secret(&candidate).await {
-                return Ok(val);
-            }
-        } else if name.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) {
-            // Canonical injective key: `SOMEWHERE_CTX__{encoded_ns}__{name}` (never contains `__`
-            // inside `encoded_ns`, so `(ns, name)` maps bijectively).
-            let encoded = sw_config::encode_namespace_env(ns);
-            let mut candidates = vec![format!("SOMEWHERE_CTX__{encoded}__{name}")];
-            // Friendly `SOMEWHERE_CTX_{NS}_{name}` is ALSO injective strictly when `ns` is pure ASCII
-            // alphanumeric (no `-` or `_`): the `SOMEWHERE_CTX_` prefix prevents colliding with
-            // unprefixed host variables (such as context `github` + `TOKEN` vs host `GITHUB_TOKEN`),
-            // and hyphenated namespaces like `acme-prod` only use `SOMEWHERE_CTX__ACME_H_PROD__...`.
-            if !ns.is_empty() && ns.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                let upper = ns.to_ascii_uppercase();
-                candidates.push(format!("SOMEWHERE_CTX_{upper}_{name}"));
-            }
-            for candidate in candidates {
-                if let Ok(val) = self.inner.secret(&candidate).await {
-                    return Ok(val);
-                }
-            }
-        }
-        // Fail closed for ALL non-default contexts unless explicitly opted in via
-        // `inherit_host_secrets: true`.
-        if cfg.is_some_and(|c| c.inherit_host_secrets) {
-            return self.inner.secret(name).await;
-        }
-        Err(ProcessError::Spawn {
-            program: name.to_owned(),
-            message: format!(
-                "no secret {name:?} configured for context {:?} (namespace {ns:?})",
-                ctx.as_str()
-            ),
-        })
-    }
-}
-
-impl SecretReader for ContextScopedSecrets {
-    fn secret<'a>(&'a self, name: &'a str) -> EffectFuture<'a, Result<Vec<u8>, ProcessError>> {
-        Box::pin(async move {
-            let active = BROKER_SECRET_CONTEXT.try_with(Clone::clone).ok();
-            self.read_for_context(active, name).await
-        })
-    }
-
-    fn secret_in_context<'a>(
-        &'a self,
-        context: &'a str,
-        name: &'a str,
-    ) -> EffectFuture<'a, Result<Vec<u8>, ProcessError>> {
-        Box::pin(async move {
-            let ctx = context
-                .parse::<ContextId>()
-                .ok()
-                .filter(|c| !c.is_default())
-                .or_else(|| BROKER_SECRET_CONTEXT.try_with(Clone::clone).ok());
-            self.read_for_context(ctx, name).await
-        })
-    }
-}
+pub use crate::secrets::ContextScopedSecrets;
 
 /// Per-`(ContextId, destination)` isolation state held by [`crate::access::Brokered`].
 #[derive(Debug, Default)]

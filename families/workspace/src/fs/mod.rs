@@ -270,6 +270,7 @@ pub(crate) fn register(
     composer: &mut Composer,
     host: &str,
     instances: &Instances,
+    secrets: Option<Arc<dyn sw_compute::SecretReader>>,
 ) -> Result<(), RegisterError> {
     let selectors = instances.selectors();
     let reads = |o: &mut Options| {
@@ -308,6 +309,7 @@ pub(crate) fn register(
     }))?);
     let run = Run {
         instances: instances.clone(),
+        secrets,
     };
     composer.capability(complete(declare(run, host).options(|o| {
         o.admits = Some(selectors.clone());

@@ -266,6 +266,7 @@ async fn git_worktree_added_outside_forge_appears_in_claims_view() {
             claim_types: Some(claim_types.clone()),
             workspace_root: Some(ws_root.display().to_string()),
             follow_git: false,
+            secrets: None,
         },
     )
     .expect("register workspace family");

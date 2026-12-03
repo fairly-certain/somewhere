@@ -217,6 +217,7 @@ pub fn lists(vpn: bool) -> Vec<&'static [Hint]> {
         sw_family_claims::HINTS,
         sw_family_ingress::HINTS,
         sw_family_pools::HINTS,
+        sw_family_secrets::reason::HINTS,
         sw_family_work::HINTS,
         sw_family_workspace::HINTS,
         sw_family_compute::HINTS,

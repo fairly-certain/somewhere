@@ -121,6 +121,9 @@ pub struct ContextConfig {
     pub workspace_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub idle_probe_ports: Vec<u16>,
+    /// Context-scoped secret providers and named bindings (`contexts.<name>.secrets`).
+    #[serde(default, skip_serializing_if = "crate::SecretsConfig::is_empty")]
+    pub secrets: crate::SecretsConfig,
 }
 
 fn non_empty(raw: Option<&str>) -> Option<&str> {

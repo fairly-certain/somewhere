@@ -36,6 +36,7 @@ members = [
     "families/machines",
     "families/network",
     "families/pools",
+    "families/secrets",
     "families/vpn",
     "families/work",
     "families/workspace",

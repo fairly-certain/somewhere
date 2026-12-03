@@ -178,7 +178,16 @@ const D1_FORK: &[&str] = &[
     "machine.stage.identity.v1",
 ];
 const P4_TERMINAL_FORWARD: &[&str] = &["machine.exec.v1", "machine.forward.v1", "machine.url.v1"];
-const P8_SECRETS: &[&str] = &["secrets.check.v1", "secrets.sync.v1"];
+const P8_SECRETS: &[&str] = &[
+    "secrets.bind.v1",
+    "secrets.bindings.observe.v1",
+    "secrets.check.v1",
+    "secrets.providers.observe.v1",
+    "secrets.run.v1",
+    "secrets.sync.v1",
+    "secrets.test.v1",
+    "secrets.unbind.v1",
+];
 const P8_TITLE_RESIZE: &[&str] = &["machine.resize.v1"];
 const P7_MIRROR_ARTIFACTS: &[&str] = &[
     "artifacts.fetch.v1",

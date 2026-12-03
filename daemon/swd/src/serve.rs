@@ -407,13 +407,17 @@ fn compose(
     // module's start grants each one, and its process's socket opens in its private
     // directory. Its machines take no channel unless access.yaml names a destination.
     let bundle_destinations = bundle_setup.bundle_destinations;
+    let scoped_secrets = crate::secrets::register_and_scope(
+        &mut composer,
+        config,
+        paths,
+        runner.clone(),
+        clock.clone(),
+    )?;
     let reading_access = clock.clone();
     let access = Arc::new(sw_family_access::Access::new(
         destinations,
-        Arc::new(crate::access::ContextScopedSecrets::new(
-            crate::access::secrets(config, &paths.home, runner.clone())?,
-            config.contexts.clone(),
-        )),
+        scoped_secrets.clone(),
         Arc::new(move || reading_access.now()),
     ));
     crate::contexts::bind_access_contexts(&access, config);
@@ -544,6 +548,7 @@ fn compose(
         checkouts,
         claim_types: claim_types.clone(),
         follow_git: extras.follow_mirrors(),
+        secrets: Some(scoped_secrets),
     };
     let fast = workspace::register(&mut composer, workspaces)?;
     let (web_proxy, ticket_snapshots) = crate::host_services::register(

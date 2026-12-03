@@ -1,0 +1,299 @@
+//! Native OS keyring providers: macOS Keychain (`/usr/bin/security`) and Linux Freedesktop
+//! Secret Service (`secret-tool` / GNOME Keyring / KWallet).
+
+use std::sync::Arc;
+
+#[cfg(target_os = "linux")]
+use sw_compute::ProcessError;
+use sw_compute::{ProcessRunner, ResolvedSecret, SecretBytes};
+use sw_config::{SecretBindingConfig, SecretBindingKind, SecretProviderConfig};
+use sw_kernel_types::EffectFuture;
+
+use super::{classify_process_err, first_stderr_line, map_kind, req};
+use crate::failure::SecretError;
+use crate::provider::{ProviderCaps, ProviderHealth, ProviderState, SecretProvider};
+
+#[derive(Debug)]
+pub(crate) struct KeychainProvider {
+    id: String,
+    config: SecretProviderConfig,
+    runner: Arc<dyn ProcessRunner>,
+}
+
+impl KeychainProvider {
+    pub(crate) fn new(
+        id: String,
+        config: SecretProviderConfig,
+        runner: Arc<dyn ProcessRunner>,
+    ) -> Self {
+        Self { id, config, runner }
+    }
+
+    fn service_name(&self, binding: &SecretBindingConfig) -> String {
+        match self
+            .config
+            .service_prefix
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(prefix) => format!("{prefix}{}", binding.item),
+            None => binding.item.clone(),
+        }
+    }
+}
+
+impl SecretProvider for KeychainProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> &'static str {
+        "keychain"
+    }
+
+    fn capabilities(&self) -> ProviderCaps {
+        ProviderCaps {
+            read: cfg!(target_os = "macos"),
+            otp: false,
+            biometric: cfg!(target_os = "macos"),
+        }
+    }
+
+    fn health<'a>(&'a self) -> EffectFuture<'a, ProviderHealth> {
+        Box::pin(async move {
+            #[cfg(not(target_os = "macos"))]
+            {
+                ProviderHealth {
+                    id: self.id.clone(),
+                    kind: self.kind().into(),
+                    state: ProviderState::Unsupported,
+                    capabilities: self.capabilities(),
+                    vault: None,
+                    detail: Some("macOS Keychain is only available on macOS".into()),
+                    remediation: Some(
+                        "On Linux, use kind = \"secret-service\", \"1password\", \"bitwarden\", or \"env-file\"."
+                            .into(),
+                    ),
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let (state, detail, remediation) = match self
+                    .runner
+                    .run(req("/usr/bin/security", vec!["default-keychain".into()]))
+                    .await
+                {
+                    Ok(out) if out.status == 0 => (ProviderState::Ready, None, None),
+                    Ok(out) => (
+                        ProviderState::Locked,
+                        Some(first_stderr_line(&out)),
+                        Some("Unlock the macOS login Keychain and retry.".into()),
+                    ),
+                    Err(err) => (ProviderState::Error, Some(err.to_string()), None),
+                };
+                ProviderHealth {
+                    id: self.id.clone(),
+                    kind: self.kind().into(),
+                    state,
+                    capabilities: self.capabilities(),
+                    vault: None,
+                    detail,
+                    remediation,
+                }
+            }
+        })
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        binding: &'a SecretBindingConfig,
+    ) -> EffectFuture<'a, Result<ResolvedSecret, SecretError>> {
+        Box::pin(async move {
+            if binding.kind == SecretBindingKind::Otp {
+                return Err(SecretError::KindMismatch {
+                    binding: binding.item.clone(),
+                    expected: "secret",
+                    actual: "otp",
+                });
+            }
+            if !cfg!(target_os = "macos") {
+                return Err(SecretError::ProviderUnavailable {
+                    provider: self.id.clone(),
+                    message: "macOS Keychain is not available on this OS".into(),
+                });
+            }
+            let mut args = vec![
+                "find-generic-password".into(),
+                "-s".into(),
+                self.service_name(binding),
+            ];
+            if let Some(account) = binding
+                .field
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                args.extend(["-a".into(), account.to_owned()]);
+            }
+            args.push("-w".into());
+            let out = self
+                .runner
+                .run(req("/usr/bin/security", args))
+                .await
+                .map_err(|e| classify_process_err(&self.id, &e))?;
+            if out.status != 0 {
+                return Err(SecretError::ProviderUnavailable {
+                    provider: self.id.clone(),
+                    message: first_stderr_line(&out),
+                });
+            }
+            let value = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            Ok(ResolvedSecret {
+                bytes: SecretBytes::from_string(value),
+                kind: map_kind(binding.kind),
+                ttl_seconds: None,
+                username: None,
+            })
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SecretServiceProvider {
+    id: String,
+    config: SecretProviderConfig,
+    runner: Arc<dyn ProcessRunner>,
+}
+
+impl SecretServiceProvider {
+    pub(crate) fn new(
+        id: String,
+        config: SecretProviderConfig,
+        runner: Arc<dyn ProcessRunner>,
+    ) -> Self {
+        Self { id, config, runner }
+    }
+}
+
+impl SecretProvider for SecretServiceProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> &'static str {
+        "secret-service"
+    }
+
+    fn capabilities(&self) -> ProviderCaps {
+        ProviderCaps {
+            read: cfg!(target_os = "linux"),
+            otp: false,
+            biometric: false,
+        }
+    }
+
+    fn health<'a>(&'a self) -> EffectFuture<'a, ProviderHealth> {
+        Box::pin(async move {
+            #[cfg(not(target_os = "linux"))]
+            {
+                ProviderHealth {
+                    id: self.id.clone(),
+                    kind: self.kind().into(),
+                    state: ProviderState::Unsupported,
+                    capabilities: self.capabilities(),
+                    vault: None,
+                    detail: Some("Freedesktop Secret Service is only available on Linux".into()),
+                    remediation: Some(
+                        "On macOS, use kind = \"keychain\", \"1password\", \"bitwarden\", or \"env-file\"."
+                            .into(),
+                    ),
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let (state, detail, remediation) = match self
+                    .runner
+                    .run(req("secret-tool", vec!["--version".into()]))
+                    .await
+                {
+                    Ok(out) if out.status == 0 => (ProviderState::Ready, None, None),
+                    Ok(out) => (ProviderState::Error, Some(first_stderr_line(&out)), None),
+                    Err(ProcessError::Spawn { .. }) => (
+                        ProviderState::MissingCli,
+                        Some("`secret-tool` (libsecret-tools) is not installed".into()),
+                        Some("Install `libsecret-tools` (`secret-tool`) on Linux.".into()),
+                    ),
+                    Err(err) => (ProviderState::Error, Some(err.to_string()), None),
+                };
+                ProviderHealth {
+                    id: self.id.clone(),
+                    kind: self.kind().into(),
+                    state,
+                    capabilities: self.capabilities(),
+                    vault: None,
+                    detail,
+                    remediation,
+                }
+            }
+        })
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        binding: &'a SecretBindingConfig,
+    ) -> EffectFuture<'a, Result<ResolvedSecret, SecretError>> {
+        Box::pin(async move {
+            if binding.kind == SecretBindingKind::Otp {
+                return Err(SecretError::KindMismatch {
+                    binding: binding.item.clone(),
+                    expected: "secret",
+                    actual: "otp",
+                });
+            }
+            if !cfg!(target_os = "linux") {
+                return Err(SecretError::ProviderUnavailable {
+                    provider: self.id.clone(),
+                    message: "Freedesktop Secret Service is not available on this OS".into(),
+                });
+            }
+            let service = match self
+                .config
+                .service_prefix
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(prefix) => format!("{prefix}{}", binding.item),
+                None => binding.item.clone(),
+            };
+            let mut args = vec!["lookup".into(), "service".into(), service];
+            if let Some(account) = binding
+                .field
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                args.extend(["account".into(), account.to_owned()]);
+            }
+            let out = self
+                .runner
+                .run(req("secret-tool", args))
+                .await
+                .map_err(|e| classify_process_err(&self.id, &e))?;
+            if out.status != 0 {
+                return Err(SecretError::ProviderUnavailable {
+                    provider: self.id.clone(),
+                    message: first_stderr_line(&out),
+                });
+            }
+            let value = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            Ok(ResolvedSecret {
+                bytes: SecretBytes::from_string(value),
+                kind: map_kind(binding.kind),
+                ttl_seconds: None,
+                username: None,
+            })
+        })
+    }
+}

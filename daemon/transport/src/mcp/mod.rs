@@ -559,6 +559,7 @@ Batch exploration into one workspace.eval.v1 script with the ws SDK: ws.list, ws
 Edit with workspace.patch.v1: edits carry expected_sha256; verify: [{\"command\": [\"eslint\", \"{touched}\"]}] checks the patched files under the same Lease, revert_on_verify_failure rolls back a failed check, and best_effort applies each file's edits on their own, listing refused files in failed_edits. \
 Build and test with workspace.run.v1 steps; parallel: true runs independent steps at once. workspace.revert.v1 undoes a patch by the operation its result names. \
 For host pressure and active compute pools before heavy runs, read view.read {\"view\": \"compute-brief\"} (or call compute.advise.v1). \
+For credentials or OTP codes, never ask for raw secrets in chat: read view.read {\"view\": \"secrets_bindings\"} and pass binding names in workspace.run.v1 secrets (resolved on the host and scrubbed from output). \
 Results are plain text: file contents verbatim, one match or symbol per line, each step's output under its own header.";
 
 fn respond(id: Option<Value>, answer: Result<&Value, &RpcError>) -> Value {

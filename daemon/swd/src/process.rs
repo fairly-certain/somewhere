@@ -79,94 +79,116 @@ impl Drop for Group {
     }
 }
 
+async fn run_inner(
+    request: ProcessRequest,
+    cwd: Option<&str>,
+    env: &[(String, &str)],
+) -> Result<ProcessOutput, ProcessError> {
+    let program = request.program.display().to_string();
+    let io = |e: std::io::Error| ProcessError::Io {
+        program: program.clone(),
+        message: e.to_string(),
+    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(process): the Runner starts a command in its own process group"
+    )]
+    let mut command = tokio::process::Command::new(&request.program);
+    command
+        .args(&request.args)
+        .stdin(if request.stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true);
+    if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        command.current_dir(dir);
+    }
+    for (k, v) in env {
+        command.env(k, v);
+    }
+    let mut child = crate::spawn_tokio(&mut command).map_err(|e| ProcessError::Spawn {
+        program: program.clone(),
+        message: e.to_string(),
+    })?;
+    let group = Group::running(child.id());
+    let stdin = child.stdin.take();
+    let input = request.stdin;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let cap = request.output_cap;
+    let work = async {
+        let write_in = async move {
+            if let (Some(input), Some(mut stdin)) = (input, stdin) {
+                match stdin.write_all(&input).await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                    Err(e) => return Err(e),
+                }
+                // Drop stdin immediately so EOF reaches the child while stdout/stderr drain.
+                drop(stdin);
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        let out = async {
+            match stdout {
+                Some(s) => capped(s, cap).await,
+                None => Ok((Vec::new(), 0)),
+            }
+        };
+        let err = async {
+            match stderr {
+                Some(s) => capped(s, cap).await,
+                None => Ok((Vec::new(), 0)),
+            }
+        };
+        let (wrote, out, err, status) = tokio::join!(write_in, out, err, child.wait());
+        wrote?;
+        Ok::<_, std::io::Error>((out?, err?, status?))
+    };
+    let timeout = Duration::try_from(request.timeout).unwrap_or(Duration::ZERO);
+    let ran = tokio::time::timeout(timeout, work).await;
+    match ran {
+        Ok(Ok(((stdout, a), (stderr, b), status))) => {
+            group.finished();
+            Ok(ProcessOutput {
+                status: status.code().unwrap_or(-1),
+                stdout,
+                stderr,
+                truncated: a + b,
+            })
+        }
+        Ok(Err(e)) => Err(io(e)),
+        Err(_) => {
+            group.kill();
+            Err(ProcessError::Timeout {
+                program,
+                timeout: request.timeout,
+            })
+        }
+    }
+}
+
+/// Runs `request` inside its own process group with optional working directory and ephemeral
+/// environment variables (for example resolved secret bindings in `secrets.run.v1`).
+pub async fn run_with_env(
+    request: ProcessRequest,
+    cwd: Option<&str>,
+    env: &[(String, &str)],
+) -> Result<ProcessOutput, ProcessError> {
+    run_inner(request, cwd, env).await
+}
+
 impl ProcessRunner for Runner {
     fn run(
         &self,
         request: ProcessRequest,
     ) -> EffectFuture<'_, Result<ProcessOutput, ProcessError>> {
-        Box::pin(async move {
-            let program = request.program.display().to_string();
-            let io = |e: std::io::Error| ProcessError::Io {
-                program: program.clone(),
-                message: e.to_string(),
-            };
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "home(process): the Runner starts a command in its own process group"
-            )]
-            let mut command = tokio::process::Command::new(&request.program);
-            command
-                .args(&request.args)
-                .stdin(if request.stdin.is_some() {
-                    Stdio::piped()
-                } else {
-                    Stdio::null()
-                })
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .process_group(0)
-                .kill_on_drop(true);
-            let mut child = crate::spawn_tokio(&mut command).map_err(|e| ProcessError::Spawn {
-                program: program.clone(),
-                message: e.to_string(),
-            })?;
-            let group = Group::running(child.id());
-            let stdin = child.stdin.take();
-            let input = request.stdin;
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
-            let cap = request.output_cap;
-            let work = async {
-                let write_in = async move {
-                    if let (Some(input), Some(mut stdin)) = (input, stdin) {
-                        match stdin.write_all(&input).await {
-                            Ok(()) => {}
-                            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
-                            Err(e) => return Err(e),
-                        }
-                        // Drop stdin immediately so EOF reaches the child while stdout/stderr drain.
-                        drop(stdin);
-                    }
-                    Ok::<_, std::io::Error>(())
-                };
-                let out = async {
-                    match stdout {
-                        Some(s) => capped(s, cap).await,
-                        None => Ok((Vec::new(), 0)),
-                    }
-                };
-                let err = async {
-                    match stderr {
-                        Some(s) => capped(s, cap).await,
-                        None => Ok((Vec::new(), 0)),
-                    }
-                };
-                let (wrote, out, err, status) = tokio::join!(write_in, out, err, child.wait());
-                wrote?;
-                Ok::<_, std::io::Error>((out?, err?, status?))
-            };
-            let timeout = Duration::try_from(request.timeout).unwrap_or(Duration::ZERO);
-            let ran = tokio::time::timeout(timeout, work).await;
-            match ran {
-                Ok(Ok(((stdout, a), (stderr, b), status))) => {
-                    group.finished();
-                    Ok(ProcessOutput {
-                        status: status.code().unwrap_or(-1),
-                        stdout,
-                        stderr,
-                        truncated: a + b,
-                    })
-                }
-                Ok(Err(e)) => Err(io(e)),
-                Err(_) => {
-                    group.kill();
-                    Err(ProcessError::Timeout {
-                        program,
-                        timeout: request.timeout,
-                    })
-                }
-            }
-        })
+        Box::pin(run_inner(request, None, &[]))
     }
 }
 

@@ -180,7 +180,12 @@ var Groups = []Group{
 	{
 		Name: "sw-accounts", Title: "Somewhere accounts, brokered access and AWS",
 		Purpose:  "Check the accounts Somewhere uses, grant a machine a configured service through swd's broker with the secret kept on the host, log in to AWS or Google Cloud and copy the AWS session into machines through swd. Use when a token, a login or an AWS session is missing or expired, or when a machine's git, npm or API call needs the person's credential.",
-		Prefixes: []string{"accounts.", "access.", "aws.", "gcloud.", "secrets."},
+		Prefixes: []string{"accounts.", "access.", "aws.", "gcloud."},
+	},
+	{
+		Name: "sw-secrets", Title: "Somewhere secret providers and named bindings",
+		Purpose:  "Inspect configured password managers (1Password, Bitwarden, Keychain, Secret Service, env-file), list and manage non-secret named bindings, verify secret resolution without exposing values, and run commands with secret bindings injected into env and scrubbed from output. Use whenever a workflow, VPN, or command needs credentials or OTP codes instead of asking for raw secrets.",
+		Prefixes: []string{"secrets."},
 	},
 	{
 		Name: "sw-daemon", Title: "Somewhere daemon and host maintenance",

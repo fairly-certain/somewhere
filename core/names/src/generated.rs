@@ -271,10 +271,22 @@ pub const READINESS_CHECK_MACHINE_V1: &str = "readiness.check.machine.v1";
 pub const READINESS_CHECK_VPN_V1: &str = "readiness.check.vpn.v1";
 /// Quarantine or unquarantine a release version in the updates View to block fleet convergence.
 pub const RELEASE_QUARANTINE_V1: &str = "release.quarantine.v1";
+/// Create or update a named secret binding pointing to an item in a configured secret provider (stores metadata only, never values).
+pub const SECRETS_BIND_V1: &str = "secrets.bind.v1";
+/// List configured named secret bindings (metadata only; never returns secret values).
+pub const SECRETS_BINDINGS_OBSERVE_V1: &str = "secrets.bindings.observe.v1";
 /// Check the shared secrets file permissions and exported variable names.
 pub const SECRETS_CHECK_V1: &str = "secrets.check.v1";
+/// Inspect configured secret providers (1Password, Bitwarden, Keychain, Secret Service, env-file) and their live health.
+pub const SECRETS_PROVIDERS_OBSERVE_V1: &str = "secrets.providers.observe.v1";
+/// Run a host command with named secret bindings injected as ephemeral environment variables, scrubbing resolved secret values from stdout and stderr.
+pub const SECRETS_RUN_V1: &str = "secrets.run.v1";
 /// Extract exported secret assignments from zsh startup files into secrets.env (0600).
 pub const SECRETS_SYNC_V1: &str = "secrets.sync.v1";
+/// Verify that a named secret binding resolves inside swd without returning its value.
+pub const SECRETS_TEST_V1: &str = "secrets.test.v1";
+/// Remove a named secret binding from host configuration (never deletes items from the password manager).
+pub const SECRETS_UNBIND_V1: &str = "secrets.unbind.v1";
 /// Run one package.json script in a machine's repository and bind the inputs it tested.
 pub const TEST_RUN_V1: &str = "test.run.v1";
 /// Normalize a ticket key, reference, or URL and cache its snapshot.
@@ -541,8 +553,14 @@ pub const ALL: &[&str] = &[
     READINESS_CHECK_MACHINE_V1,
     READINESS_CHECK_VPN_V1,
     RELEASE_QUARANTINE_V1,
+    SECRETS_BIND_V1,
+    SECRETS_BINDINGS_OBSERVE_V1,
     SECRETS_CHECK_V1,
+    SECRETS_PROVIDERS_OBSERVE_V1,
+    SECRETS_RUN_V1,
     SECRETS_SYNC_V1,
+    SECRETS_TEST_V1,
+    SECRETS_UNBIND_V1,
     TEST_RUN_V1,
     TICKETS_RESOLVE_V1,
     TICKETS_SNAPSHOTS_OBSERVE_V1,

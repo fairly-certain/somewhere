@@ -393,8 +393,8 @@ pub trait UnixHttp: Send + Sync + fmt::Debug {
     }
 }
 
-/// Reads one named secret, such as an API token, from where the person keeps it. A provider
-/// never reads a credential any other way.
+/// Reads one named secret, such as an API token or OTP binding, from where the person keeps it.
+/// A provider or family never reads a credential any other way.
 pub trait SecretReader: Send + Sync + fmt::Debug {
     fn secret<'a>(&'a self, name: &'a str) -> EffectFuture<'a, Result<Vec<u8>, ProcessError>>;
 
@@ -406,6 +406,30 @@ pub trait SecretReader: Send + Sync + fmt::Debug {
     ) -> EffectFuture<'a, Result<Vec<u8>, ProcessError>> {
         let _ = context;
         self.secret(name)
+    }
+
+    /// Resolves a named secret binding (or legacy secret reference) in `context`, returning a
+    /// zeroize-on-drop [`crate::ResolvedSecret`] that never implements `Serialize`.
+    fn resolve_binding<'a>(
+        &'a self,
+        context: &'a str,
+        binding: &'a str,
+        expected: Option<crate::SecretKind>,
+    ) -> EffectFuture<'a, Result<crate::ResolvedSecret, ProcessError>> {
+        Box::pin(async move {
+            let bytes = self.secret_in_context(context, binding).await?;
+            let mut resolved = crate::ResolvedSecret::plain(bytes);
+            if let Some(kind) = expected {
+                resolved.kind = kind;
+            }
+            Ok(resolved)
+        })
+    }
+
+    /// Returns non-secret metadata for a named binding in `context`, when known.
+    fn binding_meta(&self, context: &str, binding: &str) -> Option<crate::SecretBindingMeta> {
+        let _ = (context, binding);
+        None
     }
 }
 

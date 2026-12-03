@@ -46,6 +46,7 @@ mod pressure;
 mod preview;
 mod ready;
 mod run;
+pub mod secrets;
 mod traits;
 pub mod workspace_fs;
 mod workspace_fs_fallback;
@@ -76,6 +77,10 @@ pub use ready::{ReadinessReading, Ready};
 pub use run::{
     ExecChunk, ExecControl, ExecIo, ExecSession, ExecStream, GuestPath, InvalidGuestPath, RunDir,
     RunOutput, RunReply, RunRequest, Terminal, TerminalSize, TtyAttach,
+};
+pub use secrets::{
+    REDACTED, ResolvedSecret, SecretBindingMeta, SecretBytes, SecretKind, SecretPolicy,
+    SecretScrubber,
 };
 pub use traits::{
     AllocationPlan, AllocationReceipt, AllocationRequest, Allocator, AttemptKey, CaptureId,

@@ -57,6 +57,7 @@ pub mod pipelines;
 pub mod pools;
 pub mod process;
 pub mod readiness;
+pub mod secrets;
 pub mod serve;
 mod signals;
 pub mod space;

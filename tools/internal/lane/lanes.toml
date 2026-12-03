@@ -68,6 +68,7 @@ paths = [
     "lint/",
     "sgconfig.yml",
     "_typos.toml",
+    ".gitleaks.toml",
     "deny.toml",
     ".github/",
     "docs/contributing/",

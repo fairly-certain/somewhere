@@ -6,12 +6,13 @@
 use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Poll;
 
 use jiff::SignedDuration;
 use serde_json::json;
 use sw_compute::workspace_fs::{ExecStep, StepResult, WarmExecRequest};
-use sw_compute::{OperationContext, RunDir};
+use sw_compute::{OperationContext, RunDir, SecretReader, SecretScrubber};
 use sw_kernel_types::{EffectCall, RestartCount};
 use sw_verb::{Described, NonReplayable, Plain, Ran, Verb};
 
@@ -211,6 +212,7 @@ pub(super) async fn execute_steps(
 /// `workspace.run.v1`.
 pub(crate) struct Run {
     pub(crate) instances: Instances,
+    pub(crate) secrets: Option<Arc<dyn SecretReader>>,
 }
 
 impl Verb for Run {
@@ -260,6 +262,10 @@ impl Verb for Run {
                         "Lines of context kept on each side of every grep match (default 2, max 20).",
                     ),
                     ("env", "Variables added to every step's environment."),
+                    (
+                        "secrets",
+                        "Map of ENV_VAR -> named secret binding (from sw://views/secrets_bindings) resolved on the host, injected into step env, and scrubbed from returned stdout/stderr.",
+                    ),
                     ("timeout_seconds", "The whole run's limit: 600 by default, 1200 at most."),
                     ("max_output_bytes", "Output kept per stream and step: 32768 by default."),
                     (
@@ -326,7 +332,30 @@ impl Verb for Run {
         };
         let context_lines =
             usize::try_from(arguments.context_lines.unwrap_or(2).min(20)).unwrap_or(2);
-        let executed = execute_steps(
+        let mut env = arguments.env;
+        let mut scrubber = SecretScrubber::new();
+        if !arguments.secrets.is_empty() {
+            let Some(reader) = &self.secrets else {
+                return Err(WorkspaceFailure::Arguments(
+                    "secret bindings are not configured on this daemon".into(),
+                ));
+            };
+            let ctx = call.context.as_str();
+            for (var_name, binding_name) in &arguments.secrets {
+                let resolved = reader
+                    .resolve_binding(ctx, binding_name.trim(), None)
+                    .await
+                    .map_err(|e| WorkspaceFailure::Arguments(e.to_string()))?;
+                let val = resolved.bytes.as_str().map_err(|_| {
+                    WorkspaceFailure::Arguments(format!(
+                        "secret binding {binding_name:?} is not valid UTF-8"
+                    ))
+                })?;
+                scrubber.add_secret(&resolved.bytes);
+                env.insert(var_name.clone(), val.to_owned());
+            }
+        }
+        let mut executed = execute_steps(
             &reached,
             &op,
             StepExecution {
@@ -340,7 +369,7 @@ impl Verb for Run {
                 omit_stderr_on_success: arguments.omit_stderr_on_success,
                 grep,
                 context_lines,
-                env: arguments.env,
+                env,
                 max_output_bytes: arguments
                     .max_output_bytes
                     .unwrap_or(OUTPUT_BYTES)
@@ -349,6 +378,12 @@ impl Verb for Run {
             },
         )
         .await?;
+        if !scrubber.is_empty() {
+            for step in &mut executed.steps {
+                step.stdout = scrubber.scrub(&step.stdout);
+                step.stderr = scrubber.scrub(&step.stderr);
+            }
+        }
         let exit_code = executed.exit_code;
         let mode = if arguments.parallel && count > 1 {
             " in parallel"

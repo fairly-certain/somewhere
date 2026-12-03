@@ -1,0 +1,518 @@
+//! Integration and zero-leak security tests for `sw-family-secrets`.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "integration tests write fixture secrets.env files in a tempdir"
+)]
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use jiff::Timestamp;
+use serde_json::json;
+use sw_compute::{
+    ManualClock, ProcessError, ProcessOutput, ProcessRequest, ProcessRunner, SecretBytes,
+    SecretKind, SecretReader,
+};
+use sw_config::{
+    ContextConfig, SecretBindingConfig, SecretBindingKind, SecretBindingPolicy,
+    SecretProviderConfig, SecretProviderKind, SecretsConfig,
+};
+use sw_family_secrets::{
+    Family, ProviderState, SecretCommandOutput, SecretCommandRunner, SecretError,
+    SecretsConfigStore, SecretsRegistry,
+};
+use sw_kernel_types::EffectFuture;
+
+#[derive(Debug, Default)]
+struct FakeRunner {
+    replies: Mutex<Vec<Result<ProcessOutput, ProcessError>>>,
+    seen: Mutex<Vec<ProcessRequest>>,
+}
+
+impl FakeRunner {
+    fn with_replies(replies: Vec<Result<ProcessOutput, ProcessError>>) -> Arc<Self> {
+        Arc::new(Self {
+            replies: Mutex::new(replies),
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn ok(stdout: &str) -> Result<ProcessOutput, ProcessError> {
+        Ok(ProcessOutput {
+            status: 0,
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+            truncated: 0,
+        })
+    }
+
+    fn err_status(stderr: &str) -> Result<ProcessOutput, ProcessError> {
+        Ok(ProcessOutput {
+            status: 1,
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+            truncated: 0,
+        })
+    }
+}
+
+impl ProcessRunner for FakeRunner {
+    fn run<'a>(
+        &'a self,
+        request: ProcessRequest,
+    ) -> EffectFuture<'a, Result<ProcessOutput, ProcessError>> {
+        Box::pin(async move {
+            self.seen.lock().expect("seen lock").push(request);
+            let mut guard = self.replies.lock().expect("replies lock");
+            if guard.is_empty() {
+                return Err(ProcessError::Spawn {
+                    program: "fake".into(),
+                    message: "no scripted reply".into(),
+                });
+            }
+            guard.remove(0)
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct MemoryConfigStore {
+    edits: Mutex<Vec<String>>,
+}
+
+impl SecretsConfigStore for MemoryConfigStore {
+    fn upsert_binding(
+        &self,
+        context: Option<&str>,
+        name: &str,
+        _binding: &SecretBindingConfig,
+    ) -> Result<(), String> {
+        self.edits
+            .lock()
+            .expect("edits lock")
+            .push(format!("upsert:{}:{name}", context.unwrap_or("default")));
+        Ok(())
+    }
+
+    fn remove_binding(&self, context: Option<&str>, name: &str) -> Result<bool, String> {
+        self.edits
+            .lock()
+            .expect("edits lock")
+            .push(format!("remove:{}:{name}", context.unwrap_or("default")));
+        Ok(true)
+    }
+}
+
+#[derive(Debug)]
+struct EchoingCommandRunner;
+
+impl SecretCommandRunner for EchoingCommandRunner {
+    fn run<'a>(
+        &'a self,
+        argv: &'a [String],
+        _cwd: Option<&'a str>,
+        env: Vec<(String, SecretBytes)>,
+        _timeout_seconds: u64,
+    ) -> EffectFuture<'a, Result<SecretCommandOutput, String>> {
+        Box::pin(async move {
+            // Deliberately echo injected secret values on BOTH stdout and stderr to prove
+            // `secrets.run.v1` scrubs every resolved secret before returning to the caller.
+            let mut stdout = format!("cmd={}", argv.join(" "));
+            let mut stderr = String::new();
+            for (k, v) in &env {
+                let s = v.as_str().unwrap_or("");
+                stdout.push_str(&format!(" {k}={s}"));
+                stderr.push_str(&format!("leaked:{s}\n"));
+            }
+            Ok(SecretCommandOutput {
+                exit_code: 0,
+                stdout,
+                stderr,
+            })
+        })
+    }
+}
+
+fn sample_host_config(env_file: &std::path::Path) -> SecretsConfig {
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        "work-op".into(),
+        SecretProviderConfig {
+            kind: SecretProviderKind::OnePassword,
+            vault: Some("Work".into()),
+            ..SecretProviderConfig::default()
+        },
+    );
+    providers.insert(
+        "personal-bw".into(),
+        SecretProviderConfig {
+            kind: SecretProviderKind::Bitwarden,
+            ..SecretProviderConfig::default()
+        },
+    );
+    providers.insert(
+        "local-env".into(),
+        SecretProviderConfig {
+            kind: SecretProviderKind::EnvFile,
+            path: Some(env_file.display().to_string()),
+            ..SecretProviderConfig::default()
+        },
+    );
+
+    let mut bindings = BTreeMap::new();
+    bindings.insert(
+        "work-vpn-otp".into(),
+        SecretBindingConfig {
+            provider: "work-op".into(),
+            item: "Corp OpenVPN".into(),
+            kind: SecretBindingKind::Otp,
+            policy: SecretBindingPolicy::Ask,
+            tags: vec!["vpn".into()],
+            ..SecretBindingConfig::default()
+        },
+    );
+    bindings.insert(
+        "bw-db".into(),
+        SecretBindingConfig {
+            provider: "personal-bw".into(),
+            item: "Staging DB".into(),
+            kind: SecretBindingKind::UsernamePassword,
+            policy: SecretBindingPolicy::Allow,
+            ..SecretBindingConfig::default()
+        },
+    );
+    bindings.insert(
+        "env-api".into(),
+        SecretBindingConfig {
+            provider: "local-env".into(),
+            item: "API_TOKEN".into(),
+            kind: SecretBindingKind::Secret,
+            policy: SecretBindingPolicy::Allow,
+            ..SecretBindingConfig::default()
+        },
+    );
+    bindings.insert(
+        "forbidden-secret".into(),
+        SecretBindingConfig {
+            provider: "local-env".into(),
+            item: "API_TOKEN".into(),
+            kind: SecretBindingKind::Secret,
+            policy: SecretBindingPolicy::Deny,
+            ..SecretBindingConfig::default()
+        },
+    );
+
+    SecretsConfig {
+        providers,
+        bindings,
+    }
+}
+
+#[tokio::test]
+async fn resolves_1password_otp_bitwarden_pair_and_env_file_without_leaking_in_debug() {
+    let dir = tempfile::tempdir().unwrap();
+    let env_file = dir.path().join("secrets.env");
+    std::fs::write(&env_file, "export API_TOKEN=\"tok_secret_987654\"\n").unwrap();
+
+    let runner = FakeRunner::with_replies(vec![
+        FakeRunner::ok("482910\n"),
+        FakeRunner::ok(r#"{"login":{"username":"dbadmin","password":"pg_super_secret_pw"}}"#),
+    ]);
+    let clock = Arc::new(ManualClock::new(
+        Timestamp::from_second(1_700_000_020).unwrap(),
+    ));
+    let registry = SecretsRegistry::new(
+        sample_host_config(&env_file),
+        &BTreeMap::new(),
+        dir.path().to_path_buf(),
+        runner.clone(),
+        clock,
+    );
+
+    let otp = registry
+        .resolve_named("default", "work-vpn-otp", Some(SecretKind::Otp))
+        .await
+        .unwrap();
+    assert_eq!(otp.bytes.as_str().unwrap(), "482910");
+    assert_eq!(otp.ttl_seconds, Some(20));
+    assert!(!format!("{otp:?}").contains("482910"));
+
+    let db = registry
+        .resolve_named("default", "bw-db", Some(SecretKind::UsernamePassword))
+        .await
+        .unwrap();
+    assert_eq!(db.username.as_deref(), Some("dbadmin"));
+    assert_eq!(db.bytes.as_str().unwrap(), "pg_super_secret_pw");
+    assert!(!format!("{db:?}").contains("pg_super_secret_pw"));
+
+    let env_secret = registry
+        .secret_in_context("default", "binding:env-api")
+        .await
+        .unwrap();
+    assert_eq!(env_secret, b"tok_secret_987654");
+
+    // Verify 1Password CLI call passed --vault and --otp, never any secret in argv.
+    let seen = runner.seen.lock().unwrap();
+    assert_eq!(seen[0].program.to_string_lossy(), "op");
+    assert!(seen[0].args.contains(&"--otp".to_owned()));
+    assert!(seen[0].args.contains(&"Work".to_owned()));
+}
+
+#[tokio::test]
+async fn enforces_context_boundaries_deny_policy_and_kind_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let env_file = dir.path().join("secrets.env");
+    std::fs::write(&env_file, "API_TOKEN=tok_host_only_12345\n").unwrap();
+
+    let mut contexts = BTreeMap::new();
+    contexts.insert(
+        "work".into(),
+        ContextConfig {
+            inherit_host_secrets: false,
+            ..ContextConfig::default()
+        },
+    );
+
+    let runner = FakeRunner::with_replies(Vec::new());
+    let clock = Arc::new(ManualClock::new(
+        Timestamp::from_second(1_700_000_000).unwrap(),
+    ));
+    let registry = SecretsRegistry::new(
+        sample_host_config(&env_file),
+        &contexts,
+        dir.path().to_path_buf(),
+        runner,
+        clock,
+    );
+
+    let err = registry
+        .resolve_named("work", "env-api", None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SecretError::ContextViolation { .. }));
+
+    let denied = registry
+        .resolve_named("default", "forbidden-secret", None)
+        .await
+        .unwrap_err();
+    assert!(matches!(denied, SecretError::Denied { .. }));
+
+    let mismatch = registry
+        .resolve_named("default", "env-api", Some(SecretKind::Otp))
+        .await
+        .unwrap_err();
+    assert!(matches!(mismatch, SecretError::KindMismatch { .. }));
+}
+
+#[tokio::test]
+async fn provider_health_reports_locked_and_missing_cli_accurately() {
+    let dir = tempfile::tempdir().unwrap();
+    let env_file = dir.path().join("secrets.env");
+    std::fs::write(&env_file, "API_TOKEN=ok\n").unwrap();
+
+    // Providers iterate in BTreeMap key order: local-env (no runner), personal-bw, work-op
+    let runner = FakeRunner::with_replies(vec![
+        FakeRunner::ok(r#"{"status":"locked"}"#),
+        FakeRunner::err_status("error: not signed in"),
+    ]);
+    let clock = Arc::new(ManualClock::new(
+        Timestamp::from_second(1_700_000_000).unwrap(),
+    ));
+    let registry = SecretsRegistry::new(
+        sample_host_config(&env_file),
+        &BTreeMap::new(),
+        dir.path().to_path_buf(),
+        runner,
+        clock,
+    );
+
+    let health = registry.observe_providers(None).await;
+    assert_eq!(health.len(), 3);
+    assert_eq!(health[0].id, "local-env");
+    assert_eq!(health[0].state, ProviderState::Ready);
+    assert_eq!(health[1].id, "personal-bw");
+    assert_eq!(health[1].state, ProviderState::Locked);
+    assert_eq!(health[2].id, "work-op");
+    assert_eq!(health[2].state, ProviderState::Unauthenticated);
+}
+
+#[tokio::test]
+async fn daemon_end_to_end_bind_test_and_run_never_leak_secret_bytes() {
+    use sw_compute::Clock;
+    use sw_core::Composer;
+    use sw_core::driver::{self, DriverConfig, Open, Started};
+    use sw_kernel::policy::{Layer, LayerName, Policy, Saved, SavedPattern};
+    use sw_kernel::{
+        CapabilityName, FoldSpec, Intent, IntentKey, KernelConfig, OperationState, Principal,
+        RngIds, Submitted, Terminal,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let env_file = dir.path().join("secrets.env");
+    std::fs::write(&env_file, "export MY_DB_PASS=ultra_secret_password_99\n").unwrap();
+
+    let runner = FakeRunner::with_replies(Vec::new());
+    let clock = Arc::new(ManualClock::new(
+        Timestamp::from_second(1_700_000_000).unwrap(),
+    ));
+    let registry = Arc::new(SecretsRegistry::new(
+        sample_host_config(&env_file),
+        &BTreeMap::new(),
+        dir.path().to_path_buf(),
+        runner,
+        clock.clone(),
+    ));
+    let config_store = Arc::new(MemoryConfigStore::default());
+
+    let mut composer = Composer::new();
+    sw_family_secrets::register(
+        &mut composer,
+        Family {
+            registry,
+            config_store: config_store.clone(),
+            command_runner: Arc::new(EchoingCommandRunner),
+        },
+    )
+    .unwrap();
+    let composition = composer.compose(1).unwrap();
+    let policy = Policy {
+        layers: vec![Layer::shipped("test").unwrap()],
+        ceilings: BTreeMap::new(),
+        saved: Saved::new(
+            "approvals",
+            vec![SavedPattern {
+                scope: LayerName::User,
+                principal: "*@*".into(),
+                action: "secrets.*".into(),
+                resources: vec!["*".into()],
+                context: Default::default(),
+            }],
+        )
+        .unwrap(),
+        evaluator: FoldSpec {
+            view: "evaluator".into(),
+            key: "/k".into(),
+            replace: false,
+            stale_seconds: None,
+            unavailable_seconds: None,
+        }
+        .digest()
+        .unwrap(),
+    };
+    let clock_dyn: Arc<dyn Clock> = clock.clone();
+    let Started { daemon, .. } = driver::open(
+        &composition,
+        Open {
+            path: &dir.path().join("swd.db"),
+            policy,
+            kernel: KernelConfig::default(),
+            ids: Box::new(RngIds::seeded(42)),
+            clock: clock_dyn,
+            runtime: tokio::runtime::Handle::current(),
+            driver: DriverConfig::default(),
+        },
+    )
+    .unwrap();
+
+    let person: Principal = "example@gate".parse().unwrap();
+    let run_verb = |key: &str, cap: &str, args: serde_json::Value| {
+        let daemon = daemon.clone();
+        let person = person.clone();
+        let key = key.to_owned();
+        let cap = cap.to_owned();
+        async move {
+            let op_id = match daemon
+                .submit(Intent {
+                    principal: person,
+                    delegation: None,
+                    parent: None,
+                    key: IntentKey::new(&key).unwrap(),
+                    capability: CapabilityName::new(&cap).unwrap(),
+                    arguments: args,
+                    expires: None,
+                    preconditions: Vec::new(),
+                    context: Default::default(),
+                })
+                .await
+                .unwrap()
+            {
+                Submitted::Accepted { operation, .. } => operation,
+                other => panic!("{cap} not accepted: {other:?}"),
+            };
+            let mut changes = daemon.feed().changes();
+            for _ in 0..500 {
+                let read = daemon.operation(op_id).await.unwrap().unwrap();
+                if matches!(read.record.state, OperationState::Settled(_)) {
+                    return read;
+                }
+                let _ = changes.changed().await;
+            }
+            panic!("{cap} never settled");
+        }
+    };
+
+    // 1. Bind a new secret.
+    let bind_op = run_verb(
+        "k-bind-1",
+        sw_family_secrets::BIND,
+        json!({
+            "name": "my-db",
+            "provider": "local-env",
+            "item": "MY_DB_PASS",
+            "kind": "secret",
+            "policy": "allow"
+        }),
+    )
+    .await;
+    assert_eq!(
+        bind_op.record.state,
+        OperationState::Settled(Terminal::Succeeded)
+    );
+    assert!(!format!("{:?}", bind_op.record).contains("ultra_secret_password_99"));
+
+    // 2. Test the binding: succeeds and NEVER leaks the secret value.
+    let test_op = run_verb(
+        "k-test-1",
+        sw_family_secrets::TEST,
+        json!({ "name": "my-db" }),
+    )
+    .await;
+    assert_eq!(
+        test_op.record.state,
+        OperationState::Settled(Terminal::Succeeded)
+    );
+    let test_text = format!("{:?}", test_op.journal);
+    assert!(!test_text.contains("ultra_secret_password_99"));
+
+    // 3. Run command that intentionally echoes the injected secret on stdout + stderr:
+    //    output MUST be completely scrubbed!
+    let run_op = run_verb(
+        "k-run-1",
+        sw_family_secrets::RUN,
+        json!({
+            "argv": ["env-check"],
+            "secrets": { "PGPASSWORD": "my-db" }
+        }),
+    )
+    .await;
+    assert_eq!(
+        run_op.record.state,
+        OperationState::Settled(Terminal::Succeeded)
+    );
+    let run_text = format!("{:?}", run_op.journal);
+    assert!(run_text.contains("[REDACTED]"));
+    assert!(!run_text.contains("ultra_secret_password_99"));
+
+    // 4. Unbind cleanly.
+    let unbind_op = run_verb(
+        "k-unbind-1",
+        sw_family_secrets::UNBIND,
+        json!({ "name": "my-db" }),
+    )
+    .await;
+    assert_eq!(
+        unbind_op.record.state,
+        OperationState::Settled(Terminal::Succeeded)
+    );
+    assert_eq!(config_store.edits.lock().unwrap().len(), 2);
+}

@@ -233,6 +233,8 @@ scoped! {
         #[serde(default)]
         env: BTreeMap<String, String>,
         #[serde(default)]
+        secrets: BTreeMap<String, String>,
+        #[serde(default)]
         #[schemars(schema_with = "sw_verb::schema::integer")]
         timeout_seconds: Option<u64>,
         #[serde(default)]

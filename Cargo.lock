@@ -3235,6 +3235,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "sw-family-secrets"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+ "serde",
+ "serde_json",
+ "sw-compose",
+ "sw-compute",
+ "sw-config",
+ "sw-core",
+ "sw-kernel",
+ "sw-kernel-types",
+ "sw-verb",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "sw-family-vpn"
 version = "0.1.0"
 dependencies = [
@@ -3622,6 +3641,7 @@ dependencies = [
  "sw-family-machines",
  "sw-family-network",
  "sw-family-pools",
+ "sw-family-secrets",
  "sw-family-vpn",
  "sw-family-work",
  "sw-family-workspace",
@@ -3638,6 +3658,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
 ]
