@@ -11,7 +11,7 @@ use sw_contract as wire;
 use sw_core::{Answered, Daemon, OperationRead};
 use sw_kernel::delegation::Acting;
 use sw_kernel::{
-    Budget, Code, Continuation, Intent, OperationId, Principal, Refusal, Scope, Submitted,
+    Budget, Code, Intent, OperationId, Principal, Refusal, Scope, Submitted,
     reason as kernel_reason,
 };
 use tokio::net::UnixListener;
@@ -640,26 +640,9 @@ impl Api for Transport {
         query: GetViewQuery,
         sw_delegation: Option<wire::DecisionId>,
     ) -> GetViewResponse {
-        // A continuation reads on from its offset; a plain cursor, such as a resnapshot
-        // frame names, reads the View from its first row.
-        let offset = match &query.cursor {
-            None => 0,
-            Some(cursor) => match cursor.to_string().parse::<Continuation>() {
-                Ok(continuation) => continuation.offset,
-                Err(_) if cursor.to_string().parse::<sw_kernel::Cursor>().is_ok() => 0,
-                Err(e) => {
-                    return refuse!(
-                        GetViewResponse,
-                        Refusal::new(
-                            Code::Failed,
-                            sw_kernel::Reason::new("SW_REQUEST_CURSOR"),
-                            format!(
-                                "{e}: a View reads on from the omissions' continuation of the page before, cursor+offset"
-                            )
-                        )
-                    );
-                }
-            },
+        let offset = match crate::views_args::parse_cursor_offset(query.cursor.as_ref()) {
+            Ok(offset) => offset,
+            Err(refusal) => return refuse!(GetViewResponse, refusal),
         };
         let operation = match &query.operation {
             None => None,

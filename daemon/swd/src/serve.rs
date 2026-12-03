@@ -953,23 +953,8 @@ async fn lifetime(
     if !recovery.headroom.admits() {
         tracing::warn!(headroom = %recovery.headroom, "daemon.headroom: the store's volume is below its floor; nothing new is admitted until space is freed, and accepted work settles");
     }
-    let Serving {
-        owner,
-        listener,
-        log,
-        readiness,
-        memory,
-        brokered,
-        terminals,
-        preview_urls,
-        web_proxy,
-        fast,
-        pressure,
-        startup_intents,
-        allowed_contexts,
-    } = serving;
-    reconcile_startup_intents(startup_intents.as_ref(), &daemon, &recovery).await;
-    let listener = tokio::net::UnixListener::from_std(listener)
+    reconcile_startup_intents(serving.startup_intents.as_ref(), &daemon, &recovery).await;
+    let listener = tokio::net::UnixListener::from_std(serving.listener)
         .map_err(|e| SwdError::Socket(e.to_string()))?;
     // The signal handlers, installed before either socket answers (F196).
     let watcher = crate::signals::give_way_on_signal(daemon.clone(), clock.clone());
@@ -979,12 +964,17 @@ async fn lifetime(
     background.spawn(crate::memory::return_freed_pages());
     spawn_memory_monitor(
         &mut background,
-        memory,
+        serving.memory,
         daemon.clone(),
         clock.clone(),
         flags.no_schedules,
     );
-    crate::host_pressure::spawn(&mut background, pressure, &daemon, flags.no_schedules);
+    crate::host_pressure::spawn(
+        &mut background,
+        serving.pressure,
+        &daemon,
+        flags.no_schedules,
+    );
     let shutdown = |mut stopped: tokio::sync::watch::Receiver<bool>| async move {
         let _ = stopped.wait_for(|s| *s).await;
     };
@@ -1001,13 +991,13 @@ async fn lifetime(
     // The contract's socket serves only once the control socket is bound, so a client that
     // reaches the daemon also reaches its control socket.
     let transport = Transport::new(daemon.clone())
-        .with_log(log)
+        .with_log(serving.log)
         .with_fleet(peers.federation.clone())
-        .with_readiness(Arc::new(readiness))
-        .with_terminals(terminals)
-        .with_preview_urls(preview_urls)
-        .with_shared_allowed_contexts(allowed_contexts);
-    let app = sw_transport::app(workspace::serving(transport, fast), owner);
+        .with_readiness(Arc::new(serving.readiness))
+        .with_terminals(serving.terminals)
+        .with_preview_urls(serving.preview_urls)
+        .with_shared_allowed_contexts(serving.allowed_contexts);
+    let app = sw_transport::app(workspace::serving(transport, serving.fast), serving.owner);
     // The peer routes on the tailnet listener, and the greetings of enrolled peers.
     if let Some(incoming) = peers.incoming {
         let federation = peers.federation.clone();
@@ -1027,7 +1017,7 @@ async fn lifetime(
     catalogue::submit_startup_reads(&daemon, reads.at_start, reads.schedules).await;
     // Brokered access loads the grants the log holds, starts forge-broker and follows the
     // machines View for the sockets it opens.
-    if let Some(b) = brokered {
+    if let Some(b) = serving.brokered {
         background.spawn(b.run(daemon.clone()));
     }
     // A module whose host held something when the daemon stopped is started again as the
@@ -1038,30 +1028,14 @@ async fn lifetime(
         extensions.start_providers(&daemon).await;
     }
     // The web proxy serves until the driver exits, its tasks owned by this future.
-    let exit = web_proxy
+    let exit = serving
+        .web_proxy
         .serve_while(join_driver(thread))
         .await?
         .unwrap_or_else(|_| Exit::Failed("the driver thread panicked".into()));
     let _ = stop.send(true);
     signals.abort();
-    // Bound server drain after driver exit so stalled client connections cannot prevent socket
-    // cleanup and process termination.
-    let mut server_drain = std::pin::pin!(clock.sleep(jiff::SignedDuration::from_secs(2)));
-    loop {
-        tokio::select! {
-            joined = servers.join_next() => {
-                if joined.is_none() {
-                    break;
-                }
-            }
-            () = &mut server_drain => {
-                tracing::warn!("daemon.shutdown: server drain timed out; aborting remaining connections");
-                servers.abort_all();
-                while servers.join_next().await.is_some() {}
-                break;
-            }
-        }
-    }
+    crate::signals::drain_servers(&mut servers, clock).await;
     background.abort_all();
     while background.join_next().await.is_some() {}
     Ok(exit)

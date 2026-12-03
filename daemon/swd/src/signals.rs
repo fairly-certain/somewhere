@@ -35,6 +35,27 @@ pub(crate) fn give_way_deadline() -> SignedDuration {
     parse_give_way_deadline(raw.as_deref())
 }
 
+/// Drains HTTP/control servers after driver shutdown with a bounded grace period so a
+/// stalled client connection cannot block socket cleanup and daemon exit.
+pub(crate) async fn drain_servers(servers: &mut tokio::task::JoinSet<()>, clock: &Arc<dyn Clock>) {
+    let mut deadline = std::pin::pin!(clock.sleep(SignedDuration::from_secs(2)));
+    loop {
+        tokio::select! {
+            joined = servers.join_next() => {
+                if joined.is_none() {
+                    break;
+                }
+            }
+            () = &mut deadline => {
+                tracing::warn!("daemon.shutdown: server drain timed out; aborting remaining connections");
+                servers.abort_all();
+                while servers.join_next().await.is_some() {}
+                break;
+            }
+        }
+    }
+}
+
 struct UnixSignals {
     term: tokio::signal::unix::Signal,
     int: tokio::signal::unix::Signal,

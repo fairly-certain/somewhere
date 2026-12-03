@@ -2274,10 +2274,7 @@ impl Kernel {
             };
             Refusal::new(Code::Failed, reason::SW_EVIDENCE_SELECTOR, e.to_string()).with_hint(next)
         })?;
-        let truncated: Vec<Option<(usize, Option<String>)>> = rows
-            .iter_mut()
-            .map(|row| crate::views::bound_evidence_row(row, budget_bytes))
-            .collect();
+        let truncated = crate::evidence_bound::bound_rows(&mut rows, budget_bytes);
         let at = cursor(&self.core);
         let size = |row: &crate::evidence::EvidenceRow| {
             serde_json::to_string(row)
@@ -2287,36 +2284,13 @@ impl Kernel {
         };
         let cut = crate::fold::cut(&rows, size, |_| false, budget, at, request.offset);
         let mut omissions = cut.omissions;
-        let mut kept_omitted = 0usize;
-        let mut hint_selector: Option<String> = None;
-        for &i in &cut.kept {
-            if let Some(Some((omitted, hint))) = truncated.get(i) {
-                kept_omitted = kept_omitted.saturating_add(*omitted);
-                if hint_selector.is_none() {
-                    hint_selector.clone_from(hint);
-                }
-            }
-        }
-        if omissions.continuation.is_some() {
-            omissions.detail = Some(format!(
-                "Parts of {reference} past the budget; read on from the continuation."
-            ));
-        }
-        if kept_omitted > 0 {
-            omissions.bytes = omissions.bytes.saturating_add(kept_omitted);
-            let notice = match hint_selector {
-                Some(sel) => format!(
-                    "Inline evidence exceeded the {budget_bytes}-byte budget ({kept_omitted} bytes omitted); read sw://evidence/{reference}?selector={sel} for chunked output."
-                ),
-                None => format!(
-                    "Inline evidence exceeded the {budget_bytes}-byte budget ({kept_omitted} bytes omitted); read sw://evidence/{reference} with a narrower selector for chunked output."
-                ),
-            };
-            omissions.detail = Some(match omissions.detail.take() {
-                Some(existing) => format!("{existing} {notice}"),
-                None => notice,
-            });
-        }
+        let complete = crate::evidence_bound::record_omissions(
+            &mut omissions,
+            &truncated,
+            &cut.kept,
+            reference,
+            budget_bytes,
+        );
         let fold = sw_digest::digest::<sw_digest::Fold>(
             &json!({"view": crate::evidence::VIEW, "fold": "kernel.v1"}).to_string(),
         )
@@ -2335,7 +2309,7 @@ impl Kernel {
                 source: artifact.operation.to_string(),
                 status: CoverageStatus::Checked,
                 freshness: crate::fold::Freshness::Current,
-                complete: omissions.continuation.is_none() && kept_omitted == 0,
+                complete,
                 observed_at: Some(artifact.retained_at),
                 received_at: None,
                 detail: served_from_cache

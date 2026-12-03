@@ -54,6 +54,7 @@ pub mod delegation;
 pub mod describe;
 mod entry;
 mod error;
+mod evidence_bound;
 pub mod export;
 #[cfg(feature = "faults")]
 pub mod faults;
