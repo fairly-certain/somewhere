@@ -668,7 +668,13 @@ impl Api for Transport {
                 Err(refusal) => return refuse!(GetViewResponse, refusal),
             },
         };
+        let arguments = views::query_arguments(&query);
         if name == "daemon" {
+            if let Err(refusal) =
+                views::validate_query_arguments(&self.daemon, "daemon", &arguments).await
+            {
+                return refuse!(GetViewResponse, refusal);
+            }
             return self.daemon_view().await;
         }
         let delegation = sw_delegation
@@ -697,7 +703,7 @@ impl Api for Transport {
         let read = views::Query {
             name,
             operation,
-            arguments: views::query_arguments(&query),
+            arguments,
             budget,
             offset,
             context: caller.context.clone(),

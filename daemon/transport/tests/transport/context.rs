@@ -1229,3 +1229,193 @@ async fn mcp_and_acp_enforce_allowed_contexts_and_refuse_conflicting_headers() {
     let _ = stop.send(());
     started.daemon.stop();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strict_view_query_validation_rejects_unknown_params_on_http_and_mcp() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let uid = std::fs::metadata(dir.path()).expect("meta").uid();
+    let clock = Arc::new(ManualClock::new(
+        "2026-11-28T01:00:00Z".parse().expect("ts"),
+    ));
+    let mut composer = Composer::new();
+    composer.adapter("echo");
+    let mut decl = CapabilityDecl::new(
+        CapabilityName::new("echo.ping.v1").expect("cap"),
+        SchemaDoc::parse(
+            r#"{"type":"object","required":["message"],"properties":{"message":{"type":"string"}}}"#,
+        )
+        .expect("in"),
+        SchemaDoc::parse(r#"{"type":"object"}"#).expect("out"),
+        Effect::RepeatableRead(Arc::new(EchoExec)),
+        "echo",
+    );
+    decl.describe.summary = "Echo one message back.".into();
+    composer.capability(decl);
+    composer.fold(sw_kernel::ViewDecl::new(
+        sw_kernel::FoldSpec {
+            view: "machines".into(),
+            key: "/name".into(),
+            replace: true,
+            stale_seconds: None,
+            unavailable_seconds: None,
+        },
+        CapabilityName::new("echo.ping.v1").expect("cap"),
+        "/machines",
+    ));
+
+    let comp = composer.compose(1).expect("compose");
+    let started = driver::open(
+        &comp,
+        Open {
+            path: &dir.path().join("store.db"),
+            policy: allow_all(),
+            kernel: KernelConfig {
+                served_beside: sw_transport::VIEWS.iter().map(|v| (*v).into()).collect(),
+                ..KernelConfig::default()
+            },
+            ids: Box::new(RngIds::seeded(88)),
+            clock,
+            runtime: tokio::runtime::Handle::current(),
+            driver: DriverConfig::default(),
+        },
+    )
+    .expect("open");
+
+    let socket = dir.path().join("sw-view-args.sock");
+    let listener = UnixListener::bind(&socket).expect("bind");
+    let router = app(
+        Transport::new(started.daemon.clone()),
+        Owner {
+            uid,
+            principal: Principal::Person("example@mac".into()),
+        },
+    );
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(sw_transport::serve(listener, router, async move {
+        let _ = stopped.await;
+    }));
+
+    // 1. Unknown query param on HTTP `/v1/views/machines?bogus=1` returns 400 SW_REQUEST_QUERY.
+    let (s, err) = http(&socket, "GET", "/v1/views/machines?bogus=1", &[], None).await;
+    assert_eq!(s, 400, "{err}");
+    assert_eq!(err["error"]["reason"], json!("SW_REQUEST_QUERY"), "{err}");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("bogus") && m.contains("machines")),
+        "{err}"
+    );
+
+    // 2. Unknown query param on HTTP `/v1/views/daemon?bogus=1` also returns 400 SW_REQUEST_QUERY.
+    let (s, err) = http(&socket, "GET", "/v1/views/daemon?bogus=1", &[], None).await;
+    assert_eq!(s, 400, "{err}");
+    assert_eq!(err["error"]["reason"], json!("SW_REQUEST_QUERY"), "{err}");
+
+    // 3. Unknown View name still returns 404 SW_VIEW_UNKNOWN even with extra query params.
+    let (s, err) = http(&socket, "GET", "/v1/views/doesnotexist?bogus=1", &[], None).await;
+    assert_eq!(s, 404, "{err}");
+    assert_eq!(err["error"]["reason"], json!("SW_VIEW_UNKNOWN"), "{err}");
+
+    // 4. Legitimate documented query params continue to work.
+    for path in [
+        "/v1/views/operations?limit=10&states=running&after_seq=0",
+        "/v1/views/machines?machine=local/m1&refresh=true",
+        "/v1/views/registry?terms=ping&domain=echo",
+        "/v1/views/generations?context=work",
+    ] {
+        let (s, ok) = http(&socket, "GET", path, &[], None).await;
+        assert_eq!(s, 200, "expected 200 for {path}, got: {ok}");
+    }
+
+    // 5. MCP `view.read` with an unknown arg returns a structured SW_REQUEST_QUERY error.
+    let (s, resp) = http(
+        &socket,
+        "POST",
+        "/v1/mcp",
+        &[
+            ("MCP-Protocol-Version", sw_transport::mcp::REVISION),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "view.read"),
+        ],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "_meta": {"io.modelcontextprotocol/protocolVersion": sw_transport::mcp::REVISION},
+                "name": "view.read",
+                "arguments": {"view": "machines", "arguments": {"bogus": "1"}}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp}");
+    assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
+    assert_eq!(
+        resp["result"]["_meta"]["dev.fairlycertain.somewhere/error"]["reason"],
+        json!("SW_REQUEST_QUERY"),
+        "{resp}"
+    );
+    assert!(
+        resp["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("bogus")),
+        "{resp}"
+    );
+
+    // 6. MCP `resources/read` with an unknown arg is rejected with SW_REQUEST_QUERY.
+    let (s, resp) = http(
+        &socket,
+        "POST",
+        "/v1/mcp",
+        &[
+            ("MCP-Protocol-Version", sw_transport::mcp::REVISION),
+            ("Mcp-Method", "resources/read"),
+            ("Mcp-Name", "sw://views/machines?bogus=1"),
+        ],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "resources/read",
+            "params": {
+                "_meta": {"io.modelcontextprotocol/protocolVersion": sw_transport::mcp::REVISION},
+                "uri": "sw://views/machines?bogus=1"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp}");
+    assert_eq!(
+        resp["error"]["data"]["reason"],
+        json!("SW_REQUEST_QUERY"),
+        "{resp}"
+    );
+
+    // 7. MCP `view.read` with legitimate args (`limit`, `refresh`) succeeds.
+    let (s, resp) = http(
+        &socket,
+        "POST",
+        "/v1/mcp",
+        &[
+            ("MCP-Protocol-Version", sw_transport::mcp::REVISION),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "view.read"),
+        ],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "tools/call",
+            "params": {
+                "_meta": {"io.modelcontextprotocol/protocolVersion": sw_transport::mcp::REVISION},
+                "name": "view.read",
+                "arguments": {"view": "operations", "arguments": {"limit": "10"}}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp}");
+    assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+
+    let _ = stop.send(());
+    started.daemon.stop();
+}

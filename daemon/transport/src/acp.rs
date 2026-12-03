@@ -358,6 +358,12 @@ async fn handle_session_prompt(
                 args.insert(k.clone(), s);
             }
         }
+        if let Err(refusal) =
+            crate::views::validate_query_arguments(&acp.daemon, &view_name, &args).await
+        {
+            return crate::errors::raw(StatusCode::BAD_REQUEST, &refusal);
+        }
+        args.remove("refresh");
         return match acp
             .daemon
             .view(ViewRequest {

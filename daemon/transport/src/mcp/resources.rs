@@ -303,6 +303,9 @@ impl Mcp {
         reader: &views::Reader,
         read: views::Query,
     ) -> Result<Value, RpcError> {
+        views::validate_query_arguments(&self.daemon, &read.name, &read.arguments)
+            .await
+            .map_err(|refusal| RpcError::refused(&refusal))?;
         let view = match local.daemon_view().await {
             crate::routes::GetViewResponse::Status200(view) => {
                 serde_json::to_value(view).map_err(|e| super::internal(e.to_string()))?
