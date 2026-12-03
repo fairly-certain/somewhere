@@ -624,6 +624,9 @@ func submitAndFollowIngress(
 	if err != nil {
 		return contract.Operation{}, false, printRefusal(cmd, options.format, err)
 	}
+	if capName != capabilityIngressObserve && capName != capabilityIngressPersonasObserve {
+		access = access.withWriteIntent()
+	}
 	op, accepted, authority, err := access.submitRoot(cmd.Context(), capName, key, explicit, arguments)
 	if err != nil {
 		return contract.Operation{}, false, printRefusal(cmd, options.format, refusedAt(err))

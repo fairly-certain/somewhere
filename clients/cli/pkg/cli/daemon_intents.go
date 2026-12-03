@@ -60,6 +60,13 @@ func newDaemonAccess(socket, intents string, report io.Writer) daemonAccess {
 	return daemonAccess{intents: intents, report: report, client: newDaemonClient(socket)}
 }
 
+// withWriteIntent returns a copy whose client preserves write-safe daemon-unavailable
+// hints across all pre-flight GETs and follow calls performed by a write command.
+func (d daemonAccess) withWriteIntent() daemonAccess {
+	d.client = d.client.withWriteIntent()
+	return d
+}
+
 // defaultIntentDir is intents/ beside the daemon's store and socket.
 func defaultIntentDir() string {
 	home, _ := os.UserHomeDir()
@@ -131,6 +138,7 @@ func (d daemonAccess) reconcile(ctx context.Context) error {
 	if err != nil || len(pending) == 0 {
 		return err
 	}
+	d = d.withWriteIntent()
 	now, err := d.client.freshAuthority(ctx)
 	if err != nil {
 		return err
@@ -163,11 +171,41 @@ func errIntentKeyUsed(key string, op contract.Operation) error {
 		WithHint("Choose another --key, or leave it out for a fresh one.")
 }
 
+// intentArgumentsMatch reports whether an existing Operation's arguments match incoming
+// arguments by canonical JSON digest. The auto-populated optimistic-concurrency
+// `resource_generation` precondition is ignored ONLY when both maps carry it, so a
+// --key retry of `fleet wake` after the machine's Generation moved still follows the
+// original Operation, while any differing user argument (port, share_id, machine, etc.)
+// is rejected as SW_INTENT_KEY_USED.
+func intentArgumentsMatch(existing *map[string]any, incoming map[string]any) bool {
+	if existing == nil {
+		return false
+	}
+	a := make(map[string]any, len(*existing))
+	for k, v := range *existing {
+		a[k] = v
+	}
+	b := make(map[string]any, len(incoming))
+	for k, v := range incoming {
+		b[k] = v
+	}
+	_, hasGenA := a["resource_generation"]
+	_, hasGenB := b["resource_generation"]
+	if hasGenA && hasGenB {
+		delete(a, "resource_generation")
+		delete(b, "resource_generation")
+	}
+	da, errA := kernel.DigestOf(a)
+	db, errB := kernel.DigestOf(b)
+	return errA == nil && errB == nil && da == db
+}
+
 // submitRoot sends a root Intent for capability with arguments under key, persisting it
 // first, and returns the Operation it names, whether it was accepted now, and the
 // authority that holds it. With explicit, a key the daemon already holds for the same
-// capability and machine names that Operation without sending anything.
+// capability and canonical arguments names that Operation without sending anything.
 func (d daemonAccess) submitRoot(ctx context.Context, capability, key string, explicit bool, arguments map[string]any) (contract.Operation, bool, string, error) {
+	d = d.withWriteIntent()
 	authority, err := d.client.authority(ctx)
 	if err != nil {
 		return contract.Operation{}, false, "", err
@@ -178,7 +216,7 @@ func (d daemonAccess) submitRoot(ctx context.Context, capability, key string, ex
 			return contract.Operation{}, false, "", err
 		}
 		if found {
-			if op.Capability != capability || op.Arguments == nil || (*op.Arguments)["machine"] != arguments["machine"] {
+			if op.Capability != capability || !intentArgumentsMatch(op.Arguments, arguments) {
 				return contract.Operation{}, false, "", errIntentKeyUsed(key, op)
 			}
 			return op, false, authority, nil

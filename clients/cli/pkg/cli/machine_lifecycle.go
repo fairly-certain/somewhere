@@ -233,6 +233,7 @@ func runLifecycle(cmd *cobra.Command, options *globalOptions, daemon daemonPaths
 	if err != nil {
 		return err
 	}
+	access = access.withWriteIntent()
 	ctx, capName := cmd.Context(), lifecycleCapabilities[operation]
 	op, accepted, authority, err := access.submitRoot(ctx, capName, key, explicit, f.arguments(target))
 	if err != nil {

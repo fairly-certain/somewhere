@@ -16,6 +16,7 @@ type providerAllowanceRow struct {
 	Kind                 string   `json:"kind" yaml:"kind"`
 	BillingModel         string   `json:"billing_model" yaml:"billing_model"`
 	RateUSDPerHour       float64  `json:"rate_usd_per_hour" yaml:"rate_usd_per_hour"`
+	RateUnknown          bool     `json:"rate_unknown,omitempty" yaml:"rate_unknown,omitempty"`
 	MaxLeaseHours        float64  `json:"max_lease_hours" yaml:"max_lease_hours"`
 	Shards               int      `json:"shards" yaml:"shards"`
 	EstimatedRunCostUSD  float64  `json:"estimated_run_cost_usd" yaml:"estimated_run_cost_usd"`
@@ -62,7 +63,7 @@ func newProviderAllowanceCommand(options *globalOptions, daemon daemonPaths) *co
 			})
 			rows := make([]providerAllowanceRow, 0, len(providers))
 			for _, p := range providers {
-				rate := providerHourlyRate(p)
+				rate, known := providerHourlyRateKnown(p)
 				billing := "-"
 				if p.Economics != nil && p.Economics.BillingModel != "" {
 					billing = string(p.Economics.BillingModel)
@@ -76,6 +77,7 @@ func newProviderAllowanceCommand(options *globalOptions, daemon daemonPaths) *co
 					Kind:                p.Kind,
 					BillingModel:        billing,
 					RateUSDPerHour:      rate,
+					RateUnknown:         !known,
 					MaxLeaseHours:       maxLeaseHours,
 					Shards:              shards,
 					EstimatedRunCostUSD: rate * maxLeaseHours * float64(shards),
@@ -118,8 +120,14 @@ func renderProviderAllowanceTable(cmd *cobra.Command, rows []providerAllowanceRo
 		} else if r.BillingModel == string(contract.ProviderEconomicsBillingModelLocalFree) {
 			allow = "unlimited (local_free)"
 		}
-		_, _ = fmt.Fprintf(w, "%s\t%s\t$%.3f/hr\t$%.3f (%.2fh x %d)\t%d\t%s\n",
-			r.Instance, r.BillingModel, r.RateUSDPerHour, r.EstimatedRunCostUSD, r.MaxLeaseHours, r.Shards, r.ActiveReservations, allow)
+		rateCell := fmt.Sprintf("$%.3f/hr", r.RateUSDPerHour)
+		estCell := fmt.Sprintf("$%.3f (%.2fh x %d)", r.EstimatedRunCostUSD, r.MaxLeaseHours, r.Shards)
+		if r.RateUnknown {
+			rateCell = "unknown"
+			estCell = "unknown"
+		}
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%s\n",
+			r.Instance, r.BillingModel, rateCell, estCell, r.ActiveReservations, allow)
 	}
 	return w.Flush()
 }

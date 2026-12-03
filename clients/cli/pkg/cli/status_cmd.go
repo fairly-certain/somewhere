@@ -16,10 +16,11 @@ import (
 )
 
 type statusWorkspaceRow struct {
-	Machine   string  `json:"machine" yaml:"machine"`
-	Provider  string  `json:"provider" yaml:"provider"`
-	State     string  `json:"state" yaml:"state"`
-	RatePerHr float64 `json:"rate_usd_per_hour" yaml:"rate_usd_per_hour"`
+	Machine     string  `json:"machine" yaml:"machine"`
+	Provider    string  `json:"provider" yaml:"provider"`
+	State       string  `json:"state" yaml:"state"`
+	RatePerHr   float64 `json:"rate_usd_per_hour" yaml:"rate_usd_per_hour"`
+	RateUnknown bool    `json:"rate_unknown,omitempty" yaml:"rate_unknown,omitempty"`
 }
 
 type statusServiceRow struct {
@@ -30,13 +31,14 @@ type statusServiceRow struct {
 }
 
 type statusReport struct {
-	Context       string               `json:"context" yaml:"context"`
-	BurnRatePerHr float64              `json:"burn_rate_usd_per_hour" yaml:"burn_rate_usd_per_hour"`
-	HostPressure  *hostPressure        `json:"host_pressure,omitempty" yaml:"host_pressure,omitempty"`
-	Workspaces    []statusWorkspaceRow `json:"workspaces" yaml:"workspaces"`
-	Services      []statusServiceRow   `json:"services,omitempty" yaml:"services,omitempty"`
-	Peers         []string             `json:"peers,omitempty" yaml:"peers,omitempty"`
-	Warnings      []string             `json:"warnings,omitempty" yaml:"warnings,omitempty"`
+	Context         string               `json:"context" yaml:"context"`
+	BurnRatePerHr   float64              `json:"burn_rate_usd_per_hour" yaml:"burn_rate_usd_per_hour"`
+	BurnRateUnknown bool                 `json:"burn_rate_unknown,omitempty" yaml:"burn_rate_unknown,omitempty"`
+	HostPressure    *hostPressure        `json:"host_pressure,omitempty" yaml:"host_pressure,omitempty"`
+	Workspaces      []statusWorkspaceRow `json:"workspaces" yaml:"workspaces"`
+	Services        []statusServiceRow   `json:"services,omitempty" yaml:"services,omitempty"`
+	Peers           []string             `json:"peers,omitempty" yaml:"peers,omitempty"`
+	Warnings        []string             `json:"warnings,omitempty" yaml:"warnings,omitempty"`
 }
 
 func isViewUnknownErr(err error) bool {
@@ -104,8 +106,6 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh bool)
 		providersErr error
 		condView     viewRead
 		condErr      error
-		claimsView   viewRead
-		claimsErr    error
 		briefView    viewRead
 		briefErr     error
 		peers        []contract.Peer
@@ -113,7 +113,7 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh bool)
 		wg           sync.WaitGroup
 	)
 
-	wg.Add(6)
+	wg.Add(5)
 	go func() {
 		defer wg.Done()
 		machines, machinesErr = access.machinesWithOptions(ctx, opts)
@@ -125,10 +125,6 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh bool)
 	go func() {
 		defer wg.Done()
 		condView, condErr = access.client.view(ctx, "conditions")
-	}()
-	go func() {
-		defer wg.Done()
-		claimsView, claimsErr = access.client.view(ctx, viewClaims)
 	}()
 	go func() {
 		defer wg.Done()
@@ -149,9 +145,6 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh bool)
 	if condErr != nil && !isViewUnknownErr(condErr) {
 		report.Warnings = append(report.Warnings, fmt.Sprintf("conditions view unavailable: %v", refusedAt(condErr)))
 	}
-	if claimsErr != nil && !isViewUnknownErr(claimsErr) {
-		report.Warnings = append(report.Warnings, fmt.Sprintf("claims view unavailable: %v", refusedAt(claimsErr)))
-	}
 	if briefErr != nil && !isViewUnknownErr(briefErr) {
 		report.Warnings = append(report.Warnings, fmt.Sprintf("compute-brief view unavailable: %v", refusedAt(briefErr)))
 	}
@@ -159,18 +152,44 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh bool)
 		report.Warnings = append(report.Warnings, fmt.Sprintf("peers view unavailable: %v", refusedAt(peersErr)))
 	}
 
+	claimsView, claimsErr := readStatusServiceClaims(ctx, access.client, machines.rows)
+	if claimsErr != nil && !isViewUnknownErr(claimsErr) {
+		report.Warnings = append(report.Warnings, fmt.Sprintf("claims view unavailable: %v", refusedAt(claimsErr)))
+	}
+
+	warnedUnknownProv := map[string]bool{}
 	for _, row := range machines.rows {
 		provRow, found := matchProviderRow(providers, row)
+		provLabel := cmpOr(row.ProviderInstance, row.Fleet.Provider)
 		rate := 0.0
-		if row.Observed == "running" && found {
-			rate = providerHourlyRate(provRow)
+		rateUnknown := false
+		if row.Observed == "running" {
+			if found {
+				var known bool
+				rate, known = providerHourlyRateKnown(provRow)
+				if !known {
+					rateUnknown = true
+				}
+			} else if !isLocalComputeProvider(cmpOr(row.Fleet.Provider, row.ProviderInstance)) {
+				rateUnknown = true
+			}
 		}
-		report.BurnRatePerHr += rate
+		if rateUnknown {
+			report.BurnRateUnknown = true
+			warnKey := cmpOr(provLabel, row.Machine)
+			if !warnedUnknownProv[warnKey] {
+				warnedUnknownProv[warnKey] = true
+				report.Warnings = append(report.Warnings, fmt.Sprintf("provider %s economics unavailable (burn rate unknown)", warnKey))
+			}
+		} else {
+			report.BurnRatePerHr += rate
+		}
 		report.Workspaces = append(report.Workspaces, statusWorkspaceRow{
-			Machine:   row.Machine,
-			Provider:  cmpOr(row.ProviderInstance, row.Fleet.Provider),
-			State:     row.Observed,
-			RatePerHr: rate,
+			Machine:     row.Machine,
+			Provider:    provLabel,
+			State:       row.Observed,
+			RatePerHr:   rate,
+			RateUnknown: rateUnknown,
 		})
 	}
 	sort.Slice(report.Workspaces, func(i, j int) bool {
@@ -190,6 +209,80 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh bool)
 		sort.Strings(report.Peers)
 	}
 	return report, nil
+}
+
+const (
+	statusMaxClaimSubjects = 32
+	statusClaimPageRows    = 200
+)
+
+// readStatusServiceClaims fetches bounded, subject-filtered claims pages only for
+// machines present in status (prioritizing running workspaces) instead of scanning
+// the entire unbounded claims View.
+func readStatusServiceClaims(ctx context.Context, client daemonClient, rows []viewMachine) (viewRead, error) {
+	if len(rows) == 0 {
+		return viewRead{}, nil
+	}
+	seen := make(map[string]bool, len(rows))
+	var subjects []string
+	// Prioritize running machines first so stopped archives cannot crowd out active ones.
+	for _, wantRunning := range []bool{true, false} {
+		for _, r := range rows {
+			if (r.Observed == "running") != wantRunning {
+				continue
+			}
+			subj := strings.TrimSpace(r.Machine)
+			if subj == "" || seen[subj] {
+				continue
+			}
+			seen[subj] = true
+			subjects = append(subjects, subj)
+			if len(subjects) >= statusMaxClaimSubjects {
+				break
+			}
+		}
+		if len(subjects) >= statusMaxClaimSubjects {
+			break
+		}
+	}
+	if len(subjects) == 0 {
+		return viewRead{}, nil
+	}
+
+	type claimBatch struct {
+		rows []json.RawMessage
+		err  error
+	}
+	results := make([]claimBatch, len(subjects))
+	sem := make(chan struct{}, 6)
+	var wg sync.WaitGroup
+	for i, subj := range subjects {
+		wg.Add(1)
+		go func(idx int, s string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			page, err := client.viewPageWithArgs(ctx, viewClaims, map[string]string{"subject": s}, statusClaimPageRows)
+			results[idx] = claimBatch{rows: page.Rows, err: err}
+		}(i, subj)
+	}
+	wg.Wait()
+
+	var combined viewRead
+	var firstErr error
+	for _, res := range results {
+		if res.err != nil {
+			if firstErr == nil {
+				firstErr = res.err
+			}
+			continue
+		}
+		combined.Rows = append(combined.Rows, res.rows...)
+	}
+	if len(combined.Rows) == 0 && firstErr != nil {
+		return viewRead{}, firstErr
+	}
+	return combined, firstErr
 }
 
 func collectServiceReadinessFromViews(condView viewRead, hasCond bool, claimsView viewRead, hasClaims bool) []statusServiceRow {
@@ -252,7 +345,7 @@ func collectServiceReadinessFromViews(condView viewRead, hasCond bool, claimsVie
 					obj = row.Current.Object
 				}
 			}
-			if !strings.Contains(typ, "service") {
+			if !strings.Contains(typ, "service") && typ != "serves" {
 				continue
 			}
 			svcName := ""
@@ -331,7 +424,14 @@ func renderStatusReport(cmd *cobra.Command, options *globalOptions, r statusRepo
 	if cmd != nil && cmd.Root() != nil && strings.TrimSpace(cmd.Root().Name()) != "" {
 		cliName = cmd.Root().Name()
 	}
-	_, _ = fmt.Fprintf(out, "Context: %s  Burn rate: $%.2f/hr\n", r.Context, r.BurnRatePerHr)
+	switch {
+	case r.BurnRateUnknown && r.BurnRatePerHr > 0:
+		_, _ = fmt.Fprintf(out, "Context: %s  Burn rate: $%.2f/hr (+ unknown)\n", r.Context, r.BurnRatePerHr)
+	case r.BurnRateUnknown:
+		_, _ = fmt.Fprintf(out, "Context: %s  Burn rate: unknown\n", r.Context)
+	default:
+		_, _ = fmt.Fprintf(out, "Context: %s  Burn rate: $%.2f/hr\n", r.Context, r.BurnRatePerHr)
+	}
 	if r.HostPressure != nil {
 		if (options != nil && options.verbose) || !isNominalHostPressure(r.HostPressure) {
 			_, _ = fmt.Fprintf(out, "HostPressure: band=%s cpu_load=%.2f mem_available=%dMiB heavy_jobs=%d\n",
@@ -352,7 +452,11 @@ func renderStatusReport(cmd *cobra.Command, options *globalOptions, r statusRepo
 	} else {
 		table := output.NewHumanTable(out, noColor, "WORKSPACE", "PROVIDER", "STATE", "RATE/HR")
 		for _, ws := range r.Workspaces {
-			table.AddRow(ws.Machine, ws.Provider, ws.State, fmt.Sprintf("$%.2f/hr", ws.RatePerHr))
+			rateCell := fmt.Sprintf("$%.2f/hr", ws.RatePerHr)
+			if ws.RateUnknown {
+				rateCell = "unknown"
+			}
+			table.AddRow(ws.Machine, ws.Provider, ws.State, rateCell)
 		}
 		if err := table.Render(); err != nil {
 			return err

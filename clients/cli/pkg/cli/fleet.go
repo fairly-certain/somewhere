@@ -291,6 +291,7 @@ func runFleetAction(cmd *cobra.Command, options *globalOptions, daemon daemonPat
 	if err != nil {
 		return false, err
 	}
+	access = access.withWriteIntent()
 	ctx := cmd.Context()
 	capability := fleetCapabilities[action]
 	op, row, accepted, authority, err := access.submitAction(ctx, localHostName(options.config), action, name, host, key, explicit)
@@ -364,6 +365,7 @@ func runFleetAction(cmd *cobra.Command, options *globalOptions, daemon daemonPat
 // it answers with is the owner's, followed here from the replica. It returns the Operation,
 // the row, whether the Operation is new and the daemon the client follows it through.
 func (d daemonAccess) submitAction(ctx context.Context, localName, action, name, host, key string, explicit bool) (contract.Operation, viewMachine, bool, string, error) {
+	d = d.withWriteIntent()
 	view, err := d.machines(ctx)
 	if err != nil {
 		return contract.Operation{}, viewMachine{}, false, "", err

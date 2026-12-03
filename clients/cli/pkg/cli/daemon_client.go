@@ -45,18 +45,31 @@ import (
 // answer again before it gives up, since a socket-activated restart is a few seconds.
 const daemonRetryWait = 60 * time.Second
 
+// Default HTTP client timeouts for local Unix-socket RPCs to swd.
+// Non-streaming RPCs/views enforce daemonRequestTimeout per request (extended when
+// a view query passes wait=<seconds>); SSE and raw-output streams omit the total
+// request timeout and rely on daemonResponseHeaderTimeout for initial headers.
+// Tests may shorten these package vars and restore them via t.Cleanup.
+var (
+	daemonDialTimeout           = 5 * time.Second
+	daemonResponseHeaderTimeout = 20 * time.Second
+	daemonRequestTimeout        = 15 * time.Second
+)
+
 // daemonClient reaches forged on its Unix socket. registry holds the registry View's input
 // schema digests by capability once read, for the client's life; skew tracks the daemon's
 // advertised API range so a version-skew sync notice is emitted at most once to stderr.
 type daemonClient struct {
-	socket      string
-	http        *http.Client
-	retry       time.Duration
-	registry    *registryRows
-	auth        *daemonAuthorityCache
-	errOut      io.Writer
-	skew        *daemonSkewState
-	contextName string
+	socket         string
+	http           *http.Client
+	retry          time.Duration
+	requestTimeout time.Duration
+	writeIntent    bool
+	registry       *registryRows
+	auth           *daemonAuthorityCache
+	errOut         io.Writer
+	skew           *daemonSkewState
+	contextName    string
 }
 
 type registryRows struct {
@@ -77,17 +90,21 @@ type daemonSkewState struct {
 }
 
 func newDaemonClient(socket string) daemonClient {
+	dialTimeout := daemonDialTimeout
+	headerTimeout := daemonResponseHeaderTimeout
 	return daemonClient{
-		socket:   socket,
-		retry:    daemonRetryWait,
-		registry: &registryRows{},
-		auth:     &daemonAuthorityCache{},
-		errOut:   os.Stderr,
-		skew:     &daemonSkewState{},
+		socket:         socket,
+		retry:          daemonRetryWait,
+		requestTimeout: daemonRequestTimeout,
+		registry:       &registryRows{},
+		auth:           &daemonAuthorityCache{},
+		errOut:         os.Stderr,
+		skew:           &daemonSkewState{},
 		http: &http.Client{Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+				return (&net.Dialer{Timeout: dialTimeout}).DialContext(ctx, "unix", socket)
 			},
+			ResponseHeaderTimeout: headerTimeout,
 		}},
 	}
 }
@@ -99,6 +116,14 @@ func (c daemonClient) withErrOut(w io.Writer) daemonClient {
 
 func (c daemonClient) withContext(name string) daemonClient {
 	c.contextName = strings.TrimSpace(name)
+	return c
+}
+
+// withWriteIntent returns a copy of the client that preserves write-safe
+// daemon-unavailable hints even on pre-flight GET requests (authority, lookup,
+// schema negotiation, or machine resolution) executed as part of a write command.
+func (c daemonClient) withWriteIntent() daemonClient {
+	c.writeIntent = true
 	return c
 }
 
@@ -310,14 +335,15 @@ func (c daemonClient) unreachable(err error) error {
 }
 
 // unreachableForMethod reports a request that did not reach the daemon, tailoring the hint
-// for read-only GET calls versus write calls that take an Intent key.
+// for read-only GET calls versus write calls (or pre-flight GETs within a write command)
+// that take an Intent key.
 func (c daemonClient) unreachableForMethod(method string, err error) error {
 	c.invalidateAuthority()
 	if _, statErr := os.Stat(c.socket); errors.Is(statErr, os.ErrNotExist) {
 		return errDaemonNotInstalled(c.socket)
 	}
 	hint := daemonUnavailableHint
-	if method == http.MethodGet {
+	if method == http.MethodGet && !c.writeIntent {
 		hint = daemonUnavailableReadHint
 	}
 	return clierror.New("SW_DAEMON_UNAVAILABLE", "swd is not answering on "+c.socket).WithCause(err).
@@ -338,11 +364,15 @@ const daemonUnavailableReadHint = "Run the command again: the next connection st
 // send is one request with the API header. A request that never reached the daemon is
 // SW_DAEMON_NOT_INSTALLED or SW_DAEMON_UNAVAILABLE, wrapping the dial error.
 func (c daemonClient) send(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
+	return c.sendWithParent(ctx, ctx, method, path, body)
+}
+
+func (c daemonClient) sendWithParent(parentCtx, reqCtx context.Context, method, path string, body []byte) (*http.Response, error) {
 	var reader io.Reader = http.NoBody
 	if body != nil {
 		reader = bytes.NewReader(body)
 	}
-	request, err := http.NewRequestWithContext(ctx, method, "http://forged"+path, reader) // #nosec G704 -- Unix-socket client bound strictly to local swd socket.
+	request, err := http.NewRequestWithContext(reqCtx, method, "http://forged"+path, reader) // #nosec G704 -- Unix-socket client bound strictly to local swd socket.
 	if err != nil {
 		return nil, err
 	}
@@ -355,12 +385,39 @@ func (c daemonClient) send(ctx context.Context, method, path string, body []byte
 	}
 	response, err := c.http.Do(request) // #nosec G704 -- Unix-socket transport ignores host and dials c.socket exclusively.
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := parentCtx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
 		return nil, c.unreachableForMethod(method, err)
 	}
 	return response, nil
+}
+
+func requestTimeoutForPath(base time.Duration, path string) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	if _, rawQuery, ok := strings.Cut(path, "?"); ok {
+		if values, err := url.ParseQuery(rawQuery); err == nil {
+			if rawWait := strings.TrimSpace(values.Get("wait")); rawWait != "" {
+				if secs, err := strconv.Atoi(rawWait); err == nil && secs > 0 {
+					needed := time.Duration(secs)*time.Second + 10*time.Second
+					if needed > base {
+						return needed
+					}
+				}
+			}
+		}
+	}
+	return base
+}
+
+func isTimeoutErr(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 const (
@@ -370,6 +427,9 @@ const (
 )
 
 func isTransientSafeReadErr(err error) (bool, time.Duration) {
+	if isTimeoutErr(err) {
+		return false, 0
+	}
 	var typed *clierror.Error
 	if errors.As(err, &typed) && typed.Code == "SW_DAEMON_UNAVAILABLE" {
 		return true, 0
@@ -424,13 +484,22 @@ func (c daemonClient) do(ctx context.Context, method, path string, body []byte, 
 }
 
 func (c daemonClient) doOnce(ctx context.Context, method, path string, body []byte, out any) (int, error) {
-	response, err := c.send(ctx, method, path, body)
+	reqCtx := ctx
+	if timeout := requestTimeoutForPath(c.requestTimeout, path); timeout > 0 {
+		var cancel context.CancelFunc
+		reqCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	response, err := c.sendWithParent(ctx, reqCtx, method, path, body)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = response.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(response.Body, 8<<20))
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return response.StatusCode, ctxErr
+		}
 		return response.StatusCode, c.unreachableForMethod(method, err)
 	}
 	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusAccepted {
@@ -518,6 +587,35 @@ func (c daemonClient) viewWithArgs(ctx context.Context, name string, args map[st
 		}
 	}
 	return viewRead{}, clierror.New("SW_VIEW_MOVING", "the "+name+" View changed under every read of its pages; try again")
+}
+
+// viewPageWithArgs reads at most one bounded page of the named View without following
+// continuation cursors, so callers inspecting filtered slices never trigger unbounded
+// multi-page scans.
+func (c daemonClient) viewPageWithArgs(ctx context.Context, name string, args map[string]string, maxRows int) (viewRead, error) {
+	if maxRows <= 0 {
+		maxRows = 200
+	}
+	query := url.Values{"rows": {strconv.Itoa(maxRows)}, "bytes": {"262144"}}
+	for k, v := range args {
+		if k == "" || v == "" {
+			continue
+		}
+		query.Set(k, v)
+	}
+	var page struct {
+		Cursor   string                   `json:"cursor"`
+		Coverage []contract.CoverageEntry `json:"coverage"`
+		Rows     []json.RawMessage        `json:"rows"`
+	}
+	if _, err := c.do(ctx, http.MethodGet, "/v1/views/"+url.PathEscape(name)+"?"+query.Encode(), nil, &page); err != nil {
+		return viewRead{}, err
+	}
+	return viewRead{
+		Cursor:   page.Cursor,
+		Coverage: page.Coverage,
+		Rows:     page.Rows,
+	}, nil
 }
 
 func (c daemonClient) viewOnce(ctx context.Context, name string, args map[string]string) (viewRead, bool, error) {

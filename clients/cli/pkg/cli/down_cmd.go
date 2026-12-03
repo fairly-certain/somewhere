@@ -62,6 +62,7 @@ func newDownCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			if err != nil {
 				return printRefusal(cmd, options.format, err)
 			}
+			access = access.withWriteIntent()
 			row, err := resolveWorkspaceMachineRow(cmd.Context(), access, options, targetArg, dir)
 			if err != nil {
 				return printRefusal(cmd, options.format, err)

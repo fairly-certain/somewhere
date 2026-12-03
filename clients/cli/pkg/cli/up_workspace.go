@@ -362,16 +362,28 @@ func lookupProviderRate(ctx context.Context, access daemonAccess, preferred stri
 }
 
 func providerHourlyRate(row contract.ProviderRow) float64 {
+	rate, _ := providerHourlyRateKnown(row)
+	return rate
+}
+
+// providerHourlyRateKnown returns the hourly rate in USD and whether the provider's
+// economics are known. Local providers with ok/unset health are known free ($0.00/hr);
+// non-local or degraded providers whose Economics and Cost are absent return (0, false)
+// so callers report unknown economics rather than a misleading $0.00/hr.
+func providerHourlyRateKnown(row contract.ProviderRow) (float64, bool) {
 	if row.Economics != nil {
 		if row.Economics.BillingModel == contract.ProviderEconomicsBillingModelLocalFree {
-			return 0
+			return 0, true
 		}
 		if tier := defaultPriceTier(row); tier != nil {
-			return tier.RunningUsdPerHour
+			return tier.RunningUsdPerHour, true
 		}
 	}
 	if row.Cost != nil {
-		return row.Cost.PerHour
+		return row.Cost.PerHour, true
 	}
-	return 0
+	if isLocalComputeProvider(row.Kind) && (row.Health == "" || row.Health == contract.ProviderRowHealthOk) {
+		return 0, true
+	}
+	return 0, false
 }

@@ -503,6 +503,7 @@ func submitAndFollowUp(
 			return contract.Operation{}, err
 		}
 	}
+	access = access.withWriteIntent()
 	op, _, authority, err := access.submitRoot(cmd.Context(), capName, key, explicit, args)
 	if err != nil {
 		return contract.Operation{}, refusedAt(err)
