@@ -9,16 +9,28 @@
 
 use std::sync::Arc;
 
+use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use sw_kernel_types::{ChildOutcome, ChildSpec, Dispatched, EffectCall, IntentKey, Planned};
+use sw_kernel_types::{
+    Await, ChildOutcome, ChildSpec, Dispatched, EffectCall, IntentKey, InteractionReply, Planned,
+    WaitSubject,
+};
 use sw_verb::schemars::JsonSchema;
-use sw_verb::{Described, IdempotentWrite, Plain, Ran, RepeatableRead, Verb};
+use sw_verb::{
+    Answer, Asks, Described, IdempotentWrite, Interactive, Plain, Ran, RepeatableRead, Verb,
+};
 
 use crate::failure::PoolFailure;
 use crate::output::{FillRead, Filled, Made};
 use crate::standing::Member;
 use crate::{Family, child, rows_of, succeeded};
+
+/// Fallback re-check interval while a `pool.fill.read.v1` waits for an earlier live
+/// `pool.fill.v1` on the same pool. When the earlier fill succeeds,
+/// `capability:pool.fill.v1:<pool>:settled` wakes the waiter immediately; this bound covers an
+/// earlier fill that settles failed or cancelled.
+pub(crate) const FILL_WAIT_RETRY: SignedDuration = SignedDuration::from_secs(5);
 
 /// Its Rust name is part of a refusal a client reads: serde names the struct when the
 /// arguments are a sequence of the wrong length ("expected struct PoolArguments with ..."),
@@ -69,7 +81,7 @@ impl Verb for Read {
     type Output = FillRead;
     type Class = RepeatableRead;
     type Failure = PoolFailure;
-    type Mode = Plain;
+    type Mode = Asks;
 
     fn describe() -> Described {
         Described::new(
@@ -83,11 +95,60 @@ impl Verb for Read {
     async fn run(
         &self,
         args: PoolArguments,
-        _call: EffectCall<'_>,
+        call: EffectCall<'_>,
     ) -> Result<Ran<FillRead>, PoolFailure> {
+        match self.step(args, call, None).await? {
+            Answer::Done(ran) => Ok(ran),
+            _ => Err(PoolFailure::OnlyTheDriver),
+        }
+    }
+}
+
+impl Interactive for Read {
+    async fn step(
+        &self,
+        args: PoolArguments,
+        call: EffectCall<'_>,
+        _latest: Option<&InteractionReply>,
+    ) -> Result<Answer<FillRead>, PoolFailure> {
         let pool = self.family.pool(&args.pool)?.clone();
         let daemon = self.family.daemon()?;
-        let members = self.family.ledger(daemon).await?.members(&pool.name);
+        let ledger = self.family.ledger(daemon).await?;
+
+        // Serialize concurrent `pool.fill.v1` operations on the same pool in durable journal
+        // acceptance order (`ledger.fills` is ordered by `cursor`). Only the earliest live fill
+        // for `pool.name` proceeds past its `read` child; later fills await its settlement on
+        // `capability:pool.fill.v1:<pool>:settled` (with a bounded timer fallback if the earlier
+        // fill fails or is cancelled), then re-read the updated ledger before planning forks.
+        let parent = daemon
+            .operation(call.attempt.operation)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|op| op.parent)
+            .map(|id| id.to_string());
+        if let Some(parent_id) = parent.as_deref()
+            && let Some(pos) = ledger.fills.iter().position(|f| f.id == parent_id)
+            && let Some(earlier) = ledger.fills[..pos]
+                .iter()
+                .find(|f| f.ended.is_none() && f.text("pool") == Some(pool.name.as_str()))
+        {
+            let now = daemon.now();
+            let until = now.checked_add(FILL_WAIT_RETRY).unwrap_or(now);
+            let on = format!("capability:{}:{}:settled", crate::FILL, pool.name)
+                .parse::<WaitSubject>()
+                .unwrap_or(WaitSubject::Time(until));
+            return Ok(Answer::Await(Await {
+                on,
+                until,
+                purpose: Some(format!(
+                    "waiting for earlier pool.fill.v1 {} on {} to settle",
+                    earlier.id, pool.name
+                )),
+            }));
+        }
+
+        let members = ledger.members(&pool.name);
         let listed: Vec<String> = rows_of(daemon, "machines")
             .await?
             .unwrap_or_default()
@@ -129,7 +190,11 @@ impl Verb for Read {
             found.missing.len()
         );
         let native = json!({"pool": found.pool});
-        Ok(Ran::new(FillRead { fill: found }, native, summary))
+        Ok(Answer::Done(Ran::new(
+            FillRead { fill: found },
+            native,
+            summary,
+        )))
     }
 }
 

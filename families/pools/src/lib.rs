@@ -2,9 +2,10 @@
 //! machines that a delegated agent run borrows and gives back, each put back to its own clean
 //! checkpoint, with every grant it was given revoked, before the next run borrows it.
 //!
-//! - **`pool.fill.v1`**, a composite that holds the pool's Lease: its read finds the members
-//!   the pool lacks, one `machine.fork.v1` of the pool's source makes them, and each is
-//!   stopped, sealed with `machine.checkpoint.v1` and started again, so each member has a
+//! - **`pool.fill.v1`**, a composite serialized per pool in journal acceptance order at
+//!   `pool.fill.read.v1`: its read awaits any earlier live fill for the same pool, then finds
+//!   the members the pool lacks, one `machine.fork.v1` of the pool's source makes them, and each
+//!   is stopped, sealed with `machine.checkpoint.v1` and started again, so each member has a
 //!   clean checkpoint of its own to revert to.
 //! - **`pool.borrow.v1`**, an idempotent write that holds the member's exclusive sub-Lease
 //!   under the machine's owner, the environment owner Lease, for as long as it is in flight.
@@ -49,9 +50,8 @@ use sw_compose::{
     FamilyDaemon as Daemon, FamilyDaemonSlot as DaemonSlot, FamilyRegistrar as Composer, StartRead,
 };
 use sw_kernel_types::{
-    Budget, CapabilityName, Composite, DeriveLease, FoldSpec, FollowUpDecl, InvalidCapability,
-    LeaseDecl, LeaseOn, Mode, Rate, Recurrence, RegistryError, ResourceKind, SourceBudget,
-    ViewDecl, ViewRequest, WaitPolicy,
+    Budget, CapabilityName, Composite, FoldSpec, FollowUpDecl, InvalidCapability, LeaseDecl, Mode,
+    Rate, Recurrence, RegistryError, SourceBudget, ViewDecl, ViewRequest, WaitPolicy,
 };
 use sw_verb::{Invalid, Verb, complete, declare};
 
@@ -225,26 +225,6 @@ pub(crate) fn succeeded<'a>(
     })
 }
 
-/// The Lease of one pool's fills, `pool:<name>`: one fill at a time.
-fn pool_lease(ttl: SignedDuration) -> LeaseDecl {
-    let derive = DeriveLease(Arc::new(
-        |arguments: &Value, _: &dyn sw_kernel_types::MachineNames| {
-            arguments
-                .get("pool")
-                .and_then(Value::as_str)
-                .map(|p| format!("pool:{p}"))
-        },
-    ));
-    LeaseDecl::on(
-        ResourceKind::Workflow,
-        Mode::ExclusiveWrite,
-        LeaseOn::Derived(derive),
-        ttl,
-    )
-    .naming("pool:<pool>")
-    .waiting()
-}
-
 /// How long a read, a return or a composite's own effect may run.
 const SHORT: SignedDuration = SignedDuration::from_mins(1);
 /// How long a borrow's Lease lasts between the runs of its effect, each of which renews it.
@@ -297,7 +277,6 @@ pub fn register(composer: &mut Composer, settings: Settings) -> Result<(), Regis
     composer.capability(complete(declare(fill::Compose, ADAPTER).options(|o| {
         o.timeout = SHORT;
         o.resource = Some("/pool".into());
-        o.leases = vec![pool_lease(SignedDuration::from_hours(2))];
         o.composite = Some(Composite {
             plan: Arc::new(fill::plan),
             policy: WaitPolicy::FailFast,

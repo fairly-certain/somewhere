@@ -86,22 +86,6 @@
     "checkpoint": false,
     "compensation": "None",
     "composite": "Some(Composite { policy: FailFast, cleanup: false, .. })",
-    "derivations": {
-      "lease 0": {
-        "array": null,
-        "member only": null,
-        "neither": null,
-        "null": null,
-        "pool": "pool:eval",
-        "pool a number": null,
-        "pool and member": "pool:eval",
-        "pool empty": "pool:",
-        "pool mixed case": "pool:Eval-POOL",
-        "pool null": null,
-        "pool odd": "pool:a/b c#:%20",
-        "pool spaced": "pool:  eval\t"
-      }
-    },
     "describe": "Describe { summary: \"Make the members a pool lacks: fork the pool's source into each, then seal each member's own clean checkpoint and start it.\", use_when: Some(\"A pool was configured or grown in pools.yaml, or a broken member was deleted, and the pool View shows fewer members than its size.\"), avoid_when: None, prerequisites: [Prerequisite { name: \"a stopped source, or a seal of it\", detail: Some(\"The pool's source machine is stopped, or pools.yaml names a seal of it as the pool's checkpoint.\") }], example: Some(Object {\"pool\": String(\"eval\")}), arguments: {\"pool\": \"The pool's name in pools.yaml, such as eval.\"} }",
     "effect": "idempotent_write",
     "evidence": false,
@@ -110,9 +94,7 @@
     "input": "sha256:0cb1808a25cffea5aee238e8df7991f50e1f3d5cf3f61c00f2017698aaee3476",
     "instance": null,
     "interruptible": false,
-    "leases": [
-      "LeaseDecl { kind: Workflow, mode: ExclusiveWrite, on: Derived, ttl: 2h, names: \"pool:<pool>\", waits: true, owned: false }"
-    ],
+    "leases": [],
     "name": "pool.fill.v1",
     "origin": "None",
     "output": "sha256:30ba73535175457bda0db6cb42182a3e6887801ee3da6958aa58ec71e6224897",

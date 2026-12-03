@@ -557,8 +557,8 @@ async fn a_run_borrows_a_member_alone_across_a_restart_and_its_return_resets_it(
             .awaiting
     })
     .await;
-    // The pool's next read shows it leased.
-    rig.clock.advance(SignedDuration::from_secs(61));
+    // The pool's next read shows it leased (60s interval + up to 3s jitter).
+    rig.clock.advance(SignedDuration::from_secs(65));
     daemon.tick();
     until(daemon, "the pool View shows the member leased", || async {
         member(daemon, "eval-1").await["state"] == "leased"
@@ -1014,6 +1014,415 @@ async fn a_revoked_delegation_wakes_and_ends_a_lent_borrow_immediately_without_p
         || async { member(daemon, "eval-2").await["state"] == "free" },
     )
     .await;
+
+    daemon.stop();
+    if let Some(thread) = rig.thread.take() {
+        thread.join().expect("the driver ends");
+    }
+}
+
+/// Builds a `Composer` with a registered compute instance so `Family::qualified` produces
+/// qualified `<kind>/<name>` member names (e.g. `fake/eval-1`), plus an exclusive source
+/// lease on `machine.fork.v1` to prove concurrent `pool.fill.v1` calls serialize cleanly.
+fn open_qualified(
+    path: &std::path::Path,
+    clock: Arc<ManualClock>,
+    calls: &Calls,
+    seed: u64,
+    instance_id: &str,
+    kind: &str,
+    pool_def: Pool,
+) -> Rig {
+    let factory = sw_compute::Factory {
+        kind: sw_compute::ProviderKind::new(kind).expect("a kind"),
+        schema: SchemaDoc::parse(r#"{"type":"object"}"#).expect("a schema"),
+        verbs: std::collections::BTreeSet::new(),
+        class: sw_kernel::ProviderClass::EvidenceOnly,
+        constraints: sw_compute::Constraints {
+            architectures: vec!["x86_64".into()],
+            isolation: sw_compute::Isolation::Container,
+            persistence: sw_compute::Persistence::Persistent,
+            max_memory_mib: None,
+            allocation: sw_compute::Allocation::Allocate,
+            hosts: Vec::new(),
+            channel: false,
+        },
+        build: Arc::new(|_, _, _| unreachable!("built by hand")),
+    };
+    let mut composer = Composer::new();
+    composer.instance(sw_compute::Instance::new(
+        sw_compute::InstanceId::new(instance_id).expect("an ID"),
+        &factory,
+    ));
+    composer.adapter("stub");
+    for capability in [
+        "machine.fork.v1",
+        "machine.stop.v1",
+        "machine.start.v1",
+        "machine.checkpoint.v1",
+        "machine.revert.v1",
+        "access.grant.v1",
+        "access.revoke.v1",
+        "access.observe.v1",
+    ] {
+        let mut decl = stand_in(capability, calls);
+        if capability == "machine.fork.v1" {
+            // Non-waiting exclusive lease on the source machine, matching real fork contention
+            // when two fills race on the same source.
+            decl.leases = vec![LeaseDecl::machine(
+                Mode::ExclusiveWrite,
+                "/machine",
+                SignedDuration::from_mins(10),
+            )];
+            decl.resource = Some("/machine".into());
+        }
+        composer.capability(decl);
+    }
+    composer.fold(ViewDecl {
+        fold: FoldSpec {
+            view: "access".into(),
+            key: "/key".into(),
+            replace: false,
+            stale_seconds: None,
+            unavailable_seconds: None,
+        },
+        capability: CapabilityName::new("access.observe.v1").expect("a name"),
+        rows: "/rows".into(),
+        updates: vec![
+            ViewUpdate::rows(
+                CapabilityName::new("access.grant.v1").expect("a name"),
+                "/grants",
+            ),
+            ViewUpdate::rows(
+                CapabilityName::new("access.revoke.v1").expect("a name"),
+                "/grants",
+            ),
+        ],
+        resources: None,
+        completeness: None,
+        source: None,
+        dynamic: None,
+        index: None,
+        partition: Default::default(),
+    });
+    let pools = Pools::new(vec![pool_def], &|_| true).expect("the pools");
+    register(
+        &mut composer,
+        Settings {
+            pools,
+            follow: true,
+        },
+    )
+    .expect("the family registers");
+    let composition = composer.compose(1).expect("the composition");
+    let clock_dyn: Arc<dyn Clock> = clock.clone();
+    let Started { daemon, thread, .. } = driver::open(
+        &composition,
+        Open {
+            path,
+            policy: policy(),
+            kernel: KernelConfig::default(),
+            ids: Box::new(RngIds::seeded(seed)),
+            clock: clock_dyn,
+            runtime: tokio::runtime::Handle::current(),
+            driver: DriverConfig::default(),
+        },
+    )
+    .expect("the driver opens");
+    Rig {
+        daemon,
+        clock,
+        schedules: composition.schedules,
+        thread: Some(thread),
+    }
+}
+
+/// Regression for P0-5a: borrowing a qualified pool member (`fake/eval-1`) by its bare name
+/// (`eval-1`) must still be tracked as `leased` in the pool View and MUST trigger a full
+/// `pool.reset.v1` (grant revoke + checkpoint revert) on `pool.return.v1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn borrowing_a_qualified_member_by_bare_name_reports_leased_and_resets_on_return() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let clock = Arc::new(ManualClock::new(
+        "2026-11-14T09:00:00Z".parse().expect("an instant"),
+    ));
+    let calls: Calls = Arc::default();
+    let mut rig = open_qualified(
+        &dir.path().join("swd.db"),
+        clock.clone(),
+        &calls,
+        51,
+        "fake",
+        "fake",
+        Pool {
+            name: "eval".into(),
+            instance: "fake".into(),
+            source: "fake/seed".into(),
+            checkpoint: None,
+            size: 2,
+        },
+    );
+    let daemon = &rig.daemon;
+    let fill = accepted(
+        daemon,
+        intent(
+            person(),
+            "fill-qualified",
+            "pool.fill.v1",
+            json!({"pool": "eval"}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        settled(daemon, fill).await,
+        OperationState::Settled(Terminal::Succeeded)
+    );
+    for (_, answer) in daemon.submit_schedules(&rig.schedules).await {
+        answer.expect("the pool's read is followed");
+    }
+    until(daemon, "qualified members appear free", || async {
+        member(daemon, "fake/eval-1").await["state"] == "free"
+    })
+    .await;
+
+    let expires = clock.now() + SignedDuration::from_hours(4);
+    let one = delegate(daemon, "run-bare", expires).await;
+    let two = delegate(daemon, "run-bare-2", expires).await;
+
+    // Borrow `fake/eval-1` using its bare name `eval-1`.
+    let borrow = accepted(
+        daemon,
+        delegated(
+            "run-bare",
+            &one,
+            "borrow-bare-1",
+            "pool.borrow.v1",
+            json!({"pool": "eval", "member": "eval-1"}),
+        ),
+    )
+    .await;
+    until(daemon, "the bare-name borrow lends its member", || async {
+        daemon
+            .operation(borrow)
+            .await
+            .expect("a read")
+            .expect("recorded")
+            .record
+            .awaiting
+    })
+    .await;
+
+    rig.clock.advance(SignedDuration::from_secs(65));
+    daemon.tick();
+    until(
+        daemon,
+        "the pool View shows fake/eval-1 as leased",
+        || async { member(daemon, "fake/eval-1").await["state"] == "leased" },
+    )
+    .await;
+
+    // A second run attempting to borrow by qualified name `fake/eval-1` is refused because the
+    // member is already leased under the bare-name borrow.
+    let second = accepted(
+        daemon,
+        delegated(
+            "run-bare-2",
+            &two,
+            "borrow-qualified-2",
+            "pool.borrow.v1",
+            json!({"pool": "eval", "member": "fake/eval-1"}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        settled(daemon, second).await,
+        OperationState::Settled(Terminal::Failed(
+            sw_family_pools::reason::SW_POOL_MEMBER_LEASED
+        ))
+    );
+
+    // Grant access on `fake/eval-1`, then return the bare-name borrow.
+    let grant = accepted(
+        daemon,
+        delegated(
+            "run-bare",
+            &one,
+            "grant-bare-1",
+            "access.grant.v1",
+            json!({"machine": "fake/eval-1", "destination": "gitlab"}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        settled(daemon, grant).await,
+        OperationState::Settled(Terminal::Succeeded)
+    );
+    let returned = accepted(
+        daemon,
+        delegated(
+            "run-bare",
+            &one,
+            "return-bare-1",
+            "pool.return.v1",
+            json!({"borrow": borrow.to_string()}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        settled(daemon, returned).await,
+        OperationState::Settled(Terminal::Succeeded)
+    );
+    assert_eq!(
+        settled(daemon, borrow).await,
+        OperationState::Settled(Terminal::Succeeded)
+    );
+
+    // Return MUST trigger pool.reset.v1, revoking grants and reverting fake/eval-1, then free it.
+    until(
+        daemon,
+        "fake/eval-1 is reset and free again with resets == 1",
+        || async {
+            let row = member(daemon, "fake/eval-1").await;
+            row["state"] == "free" && row["resets"] == 1
+        },
+    )
+    .await;
+    let reverts = calls_of(&calls, "machine.revert.v1");
+    assert_eq!(reverts.len(), 1, "expected one revert: {reverts:?}");
+    assert_eq!(reverts[0]["machine"], "fake/eval-1");
+    let revokes = calls_of(&calls, "access.revoke.v1");
+    assert_eq!(revokes.len(), 1, "expected one revoke: {revokes:?}");
+    assert_eq!(revokes[0]["machine"], "fake/eval-1");
+
+    daemon.stop();
+    if let Some(thread) = rig.thread.take() {
+        thread.join().expect("the driver ends");
+    }
+}
+
+/// Regression for P0-5b: firing 3 concurrent `pool.fill.v1` calls against an empty pool
+/// (and then 3 more against the now-full pool) must serialize cleanly so every single call
+/// settles `Succeeded`, the source machine is forked only once with zero `SW_LEASE_HELD`,
+/// and zero operations stay stuck in `running`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_pool_fills_serialize_cleanly_on_empty_and_full_pools() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let clock = Arc::new(ManualClock::new(
+        "2026-11-14T09:00:00Z".parse().expect("an instant"),
+    ));
+    let calls: Calls = Arc::default();
+    let mut rig = open_qualified(
+        &dir.path().join("swd.db"),
+        clock.clone(),
+        &calls,
+        52,
+        "fake",
+        "fake",
+        Pool {
+            name: "eval".into(),
+            instance: "fake".into(),
+            source: "fake/seed".into(),
+            checkpoint: None,
+            size: 2,
+        },
+    );
+    let daemon = &rig.daemon;
+
+    // 1. Fire 3 concurrent fills against an empty pool.
+    let mut empty_fills = Vec::new();
+    for i in 0..3 {
+        empty_fills.push(
+            accepted(
+                daemon,
+                intent(
+                    person(),
+                    &format!("fill-empty-{i}"),
+                    "pool.fill.v1",
+                    json!({"pool": "eval"}),
+                ),
+            )
+            .await,
+        );
+    }
+    let mut made_counts = Vec::new();
+    for id in &empty_fills {
+        assert_eq!(
+            settled(daemon, *id).await,
+            OperationState::Settled(Terminal::Succeeded),
+            "empty-pool concurrent fill {id} must succeed"
+        );
+        let rec = daemon
+            .operation(*id)
+            .await
+            .expect("a read")
+            .expect("recorded")
+            .record;
+        let made = rec.result.expect("result").output["fill"]["made"]
+            .as_u64()
+            .expect("made count");
+        made_counts.push(made);
+    }
+    assert_eq!(
+        made_counts,
+        vec![2, 0, 0],
+        "first fill creates both members; subsequent serialized fills see the full pool"
+    );
+    assert_eq!(
+        calls_of(&calls, "machine.fork.v1").len(),
+        1,
+        "concurrent fills must fork the source machine at most once"
+    );
+
+    // 2. Fire 3 concurrent fills against the now-full pool.
+    let mut full_fills = Vec::new();
+    for i in 0..3 {
+        full_fills.push(
+            accepted(
+                daemon,
+                intent(
+                    person(),
+                    &format!("fill-full-{i}"),
+                    "pool.fill.v1",
+                    json!({"pool": "eval"}),
+                ),
+            )
+            .await,
+        );
+    }
+    for id in &full_fills {
+        assert_eq!(
+            settled(daemon, *id).await,
+            OperationState::Settled(Terminal::Succeeded),
+            "full-pool concurrent fill {id} must succeed with no stuck running op"
+        );
+        let rec = daemon
+            .operation(*id)
+            .await
+            .expect("a read")
+            .expect("recorded")
+            .record;
+        assert_eq!(rec.result.expect("result").output["fill"]["made"], 0);
+    }
+    assert_eq!(
+        calls_of(&calls, "machine.fork.v1").len(),
+        1,
+        "full-pool fills must never fork again"
+    );
+
+    // Confirm zero live/stuck `pool.fill.v1` or `pool.fill.read.v1` ops remain.
+    let all_fills = daemon
+        .operations_of(vec![
+            CapabilityName::new("pool.fill.v1").expect("a name"),
+            CapabilityName::new("pool.fill.read.v1").expect("a name"),
+        ])
+        .await
+        .expect("operations_of");
+    let stuck: Vec<_> = all_fills
+        .iter()
+        .filter(|op| matches!(op.state, OperationState::Live(_)))
+        .map(|op| (op.id, op.capability.as_str(), op.state.clone()))
+        .collect();
+    assert!(stuck.is_empty(), "found stuck live fill ops: {stuck:?}");
 
     daemon.stop();
     if let Some(thread) = rig.thread.take() {

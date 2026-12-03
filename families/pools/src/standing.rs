@@ -72,7 +72,7 @@ impl Record {
         }
     }
 
-    fn text(&self, member: &str) -> Option<&str> {
+    pub(crate) fn text(&self, member: &str) -> Option<&str> {
         self.arguments.get(member).and_then(Value::as_str)
     }
 
@@ -103,6 +103,18 @@ pub struct Member {
     pub machine: String,
     pub instance: String,
     pub checkpoint: String,
+}
+
+impl Member {
+    /// Whether `name` names this member: either its full machine name (`<kind>/<name>`) or its
+    /// bare machine name (`<name>`). A name qualified with a different prefix does not match.
+    pub fn matches(&self, name: &str) -> bool {
+        self.machine == name
+            || self
+                .machine
+                .rsplit_once('/')
+                .is_some_and(|(_, bare)| bare == name)
+    }
 }
 
 /// Where a member stands.
@@ -197,11 +209,15 @@ impl Ledger {
         members
     }
 
-    /// The member `machine` of `pool`, if a fill made it.
+    /// The member `machine` of `pool`, if a fill made it. Accepts either the qualified
+    /// `<kind>/<name>` or the bare `<name>`.
     pub fn member(&self, pool: &str, machine: &str) -> Option<Member> {
-        self.members(pool)
-            .into_iter()
+        let members = self.members(pool);
+        members
+            .iter()
             .find(|m| m.machine == machine)
+            .or_else(|| members.iter().find(|m| m.matches(machine)))
+            .cloned()
     }
 
     /// The newest borrow of `member` that lent it, leaving out `except`.
@@ -210,7 +226,7 @@ impl Ledger {
             .iter()
             .filter(|b| Some(b.id.as_str()) != except)
             .filter(|b| b.text("pool") == Some(member.pool.as_str()))
-            .filter(|b| b.text("member") == Some(member.machine.as_str()))
+            .filter(|b| b.text("member").is_some_and(|m| member.matches(m)))
             .rfind(|b| b.lent())
     }
 
@@ -270,7 +286,11 @@ impl Ledger {
     fn resets_of(&self, member: &Member) -> usize {
         self.resets
             .iter()
-            .filter(|r| r.text("member") == Some(member.machine.as_str()) && r.succeeded())
+            .filter(|r| {
+                r.text("pool").is_none_or(|p| p == member.pool.as_str())
+                    && r.text("member").is_some_and(|m| member.matches(m))
+                    && r.succeeded()
+            })
             .count()
     }
 
@@ -507,6 +527,58 @@ mod tests {
             .expect("the pool's row");
         assert_eq!(summary["free"], 2);
         assert_eq!(summary["members"], 2);
+    }
+
+    #[test]
+    fn a_qualified_member_borrowed_by_bare_name_is_tracked_leased_and_resets_on_return() {
+        let mut ledger = Ledger::of([filled()]);
+        let one = ledger
+            .member("eval", "eval-1")
+            .expect("lookup by bare name");
+        assert_eq!(one.machine, "docker/eval-1");
+        assert!(one.matches("docker/eval-1"));
+        assert!(one.matches("eval-1"));
+        assert!(
+            !one.matches("fake/eval-1"),
+            "another qualifier must not match"
+        );
+
+        // Borrow by bare name `eval-1` while member is `docker/eval-1`.
+        ledger.borrows.push(borrow("op_b1", "eval-1", None));
+        assert_eq!(ledger.at(&one, None).word(), "leased");
+        let (rows, due) = ledger.rows(&pools());
+        assert!(due.is_empty());
+        let row = rows
+            .iter()
+            .find(|r| r["machine"] == "docker/eval-1")
+            .expect("member row");
+        assert_eq!(row["state"], "leased");
+        let summary = rows.iter().find(|r| r["kind"] == "pool").expect("pool row");
+        assert_eq!(summary["leased"], 1);
+        assert_eq!(summary["free"], 1);
+
+        // Once the bare-name borrow settles, standing reports resetting and queues reset with
+        // the canonical qualified machine name `docker/eval-1`.
+        ledger.borrows[0] = borrow("op_b1", "eval-1", Some((TerminalKind::Succeeded, None)));
+        assert_eq!(ledger.at(&one, None).word(), "resetting");
+        let (_, due) = ledger.rows(&pools());
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].member, "docker/eval-1");
+        assert_eq!(due[0].borrow, "op_b1");
+
+        // Completed reset transitions the member back to free and increments reset count.
+        ledger
+            .resets
+            .push(reset("op_r1", "op_b1", Some(TerminalKind::Succeeded)));
+        assert_eq!(ledger.at(&one, None), MemberAt::Free);
+        let (rows, due) = ledger.rows(&pools());
+        assert!(due.is_empty());
+        let row = rows
+            .iter()
+            .find(|r| r["machine"] == "docker/eval-1")
+            .expect("member row");
+        assert_eq!(row["state"], "free");
+        assert_eq!(row["resets"], 1);
     }
 
     fn pools() -> Pools {

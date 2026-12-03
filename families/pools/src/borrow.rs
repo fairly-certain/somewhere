@@ -280,8 +280,15 @@ impl Verb for Return {
                 borrower: borrow.principal.clone(),
             });
         }
-        let member = borrow.arguments.get("member").cloned().unwrap_or_default();
+        let raw_member = borrow.arguments.get("member").cloned().unwrap_or_default();
         let pool = borrow.arguments.get("pool").cloned().unwrap_or_default();
+        let member = match (pool.as_str(), raw_member.as_str()) {
+            (Some(pool_name), Some(member_name)) => ledger
+                .member(pool_name, member_name)
+                .map(|m| serde_json::Value::String(m.machine))
+                .unwrap_or(raw_member),
+            _ => raw_member,
+        };
         let settled = borrow.ended.is_some();
         let summary = if settled {
             format!(
