@@ -8,8 +8,12 @@
  *   - `Somewhere.Service`: background stack service with guest health readiness check
  */
 import { createHash } from "node:crypto";
-import type { GuestRunner, JsonValue, NetworkInstance } from "../../provider-sdk/src/index.ts";
-import { SomewhereClientError, type ProviderViewRow } from "@somewhere/client";
+import {
+  sleepAbortable,
+  SomewhereClientError,
+  type JsonValue,
+  type ProviderViewRow,
+} from "@somewhere/client";
 import {
   estimateMachineCost,
   reconcileResource,
@@ -117,13 +121,43 @@ export interface VpnProps {
 }
 
 export interface VpnOutput {
-  [key: string]: JsonValue;
+  [key: string]: JsonValue | undefined;
   machine: string;
   profile: string;
   verifiedHosts: string[];
   mode?: string;
   attemptKey?: string;
   tailnetResource?: string;
+}
+
+export interface GuestRunner {
+  runInGuest(guest: string, argv: string[]): Promise<{ status: number; stdout: string; stderr: string }>;
+}
+
+export interface NetworkServiceTarget {
+  service: string;
+  host: string;
+  port: number;
+  protocol: "https" | "http" | "tcp" | "ssh" | string;
+  dns: "private" | "public" | string;
+}
+
+export interface NetworkInstance {
+  describe(): { kind: string; [key: string]: unknown };
+  establish(
+    attemptKey: string,
+    request: { guest: string; scope: string; services: NetworkServiceTarget[] },
+    guest: GuestRunner,
+  ): Promise<Array<{ id: string; [key: string]: unknown }>>;
+  verify(
+    request: { guest: string; scope: string; services: NetworkServiceTarget[] },
+    guest: GuestRunner,
+  ): Promise<Array<{ service: string; holds: boolean; evidence: string; [key: string]: unknown }>>;
+  release(
+    attemptKey: string,
+    request: { guest: string; scope: string },
+    guest: GuestRunner,
+  ): Promise<unknown>;
 }
 
 export type VpnDriverFactory = (opts: {
@@ -530,6 +564,31 @@ export function buildServiceStartScript(id: string, props: ServiceProps): {
   return { name, pidFile, logFile, startScript };
 }
 
+/**
+ * Polls a guest health-check command until it returns exit status 0 or exhausts `attempts`.
+ * Uses portable `setTimeout`-based `sleepAbortable` so it works identically in Node.js and Bun.
+ */
+export async function waitForServiceHealth(
+  execFn: (machine: string, argv: string[]) => Promise<{ status: number }>,
+  machine: string,
+  checkArgv: string[],
+  opts?: { attempts?: number; intervalMs?: number; signal?: AbortSignal },
+): Promise<boolean> {
+  const attempts = Math.max(1, opts?.attempts ?? 15);
+  const intervalMs = Math.max(0, opts?.intervalMs ?? 250);
+  for (let i = 0; i < attempts; i++) {
+    if (opts?.signal?.aborted) return false;
+    const probe = await execFn(machine, checkArgv);
+    if (probe.status === 0) {
+      return true;
+    }
+    if (i + 1 < attempts) {
+      await sleepAbortable(intervalMs, opts?.signal);
+    }
+  }
+  return false;
+}
+
 const serviceHandler: ResourceHandler<ServiceProps, ServiceOutput> = {
   type: "Somewhere.Service",
   normalizeProps(props) {
@@ -588,15 +647,12 @@ const serviceHandler: ResourceHandler<ServiceProps, ServiceOutput> = {
 
     let healthy = true;
     if (checkArgv) {
-      healthy = false;
-      for (let i = 0; i < 15; i++) {
-        const probe = await ctx.client.exec(machine, checkArgv);
-        if (probe.status === 0) {
-          healthy = true;
-          break;
-        }
-        await Bun.sleep(250);
-      }
+      healthy = await waitForServiceHealth(
+        (m, argv) => ctx.client.exec(m, argv),
+        machine,
+        checkArgv,
+        { attempts: 15, intervalMs: 250 },
+      );
       if (!healthy) {
         throw new SomewhereClientError(
           "SW_SERVICE_UNHEALTHY",

@@ -8,14 +8,18 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
-  canonicalDigest,
   ForgeAlchemyStateStore,
+  type AlchemyStateRecord,
+} from "../../provider-sdk/src/state.ts";
+import {
+  canonicalDigest,
   formatEconomicsSummary,
   selectPriceTier,
-  type AlchemyStateRecord,
+  SomewhereClient,
+  SomewhereClientError,
   type JsonValue,
-} from "../../provider-sdk/src/index.ts";
-import { SomewhereClient, type ProviderViewRow } from "@somewhere/client";
+  type ProviderViewRow,
+} from "@somewhere/client";
 
 export type ReconcileAction = "create" | "update" | "noop" | "delete";
 
@@ -56,7 +60,10 @@ export interface ResourceContext {
   readonly dryRun: boolean;
 }
 
-export interface ResourceHandler<TProps, TOut extends Record<string, JsonValue>> {
+export interface ResourceHandler<
+  TProps,
+  TOut extends Record<string, JsonValue | undefined>,
+> {
   readonly type: string;
   /** Computes a deterministic representation of `props` for change detection. */
   normalizeProps(props: TProps): JsonValue;
@@ -76,15 +83,21 @@ interface StoredResourceMeta {
   type: string;
   propsDigest: string;
   order: number;
-  output: Record<string, JsonValue>;
+  output: Record<string, JsonValue | undefined>;
 }
 
-const REGISTRY = new Map<string, ResourceHandler<unknown, Record<string, JsonValue>>>();
+const REGISTRY = new Map<string, ResourceHandler<unknown, Record<string, JsonValue | undefined>>>();
 
-export function registerResourceHandler<TProps, TOut extends Record<string, JsonValue>>(
+export function registerResourceHandler<
+  TProps,
+  TOut extends Record<string, JsonValue | undefined>,
+>(
   handler: ResourceHandler<TProps, TOut>,
 ): void {
-  REGISTRY.set(handler.type, handler as unknown as ResourceHandler<unknown, Record<string, JsonValue>>);
+  REGISTRY.set(
+    handler.type,
+    handler as unknown as ResourceHandler<unknown, Record<string, JsonValue | undefined>>,
+  );
 }
 
 export interface CapturedResource {
@@ -107,7 +120,8 @@ interface ActiveRun {
   readonly phase: "diff" | "up" | "compile";
   readonly client: SomewhereClient;
   readonly store?: ForgeAlchemyStateStore;
-  readonly providers: readonly ProviderViewRow[];
+  providers: ProviderViewRow[];
+  providersRefreshed: boolean;
   readonly maxUsdPerHour?: number;
   readonly entries: PlanEntry[];
   readonly seenIds: Set<string>;
@@ -126,7 +140,10 @@ export function requireActiveRun(resourceType: string): ActiveRun {
 }
 
 /** Reconciles one declarative resource inside the currently executing Stack run. */
-export async function reconcileResource<TProps, TOut extends Record<string, JsonValue>>(
+export async function reconcileResource<
+  TProps,
+  TOut extends Record<string, JsonValue | undefined>,
+>(
   handler: ResourceHandler<TProps, TOut>,
   id: string,
   props: TProps,
@@ -156,7 +173,17 @@ export async function reconcileResource<TProps, TOut extends Record<string, Json
     dryRun: run.phase === "diff",
   };
 
-  const estimatedCost = handler.estimateCost?.(props, run.providers);
+  let estimatedCost = handler.estimateCost?.(props, run.providers);
+  if (handler.estimateCost && estimatedCost === undefined && !run.providersRefreshed) {
+    run.providersRefreshed = true;
+    const refreshed = await run.client
+      .listProviders({ refresh: true, waitSeconds: 10 })
+      .catch(() => undefined);
+    if (refreshed && refreshed.length > 0) {
+      run.providers = refreshed;
+      estimatedCost = handler.estimateCost(props, run.providers);
+    }
+  }
 
   // Unchanged resource -> noop
   if (priorMeta && priorMeta.type === handler.type && priorMeta.propsDigest === propsDigest) {
@@ -217,7 +244,7 @@ export function estimateMachineCost(
   if (providers.length === 0) return undefined;
   const wanted = props.provider && props.provider !== "auto" ? props.provider : undefined;
   const match = wanted
-    ? providers.find((p) => p.instance === wanted || p.kind === wanted)
+    ? (providers.find((p) => p.instance === wanted) ?? providers.find((p) => p.kind === wanted))
     : providers.find((p) => p.primary) ?? providers[0];
   if (!match) return undefined;
 
@@ -298,13 +325,86 @@ export interface StackRunOptions {
   maxUsdPerHour?: number;
 }
 
+export interface StackCliOptions {
+  client?: SomewhereClient;
+  stdout?: Pick<NodeJS.WriteStream, "write">;
+  stderr?: Pick<NodeJS.WriteStream, "write">;
+}
+
 export interface Blueprint<TOutputs = Record<string, unknown>> {
   readonly name: string;
   diff(opts?: StackRunOptions): Promise<StackReport<TOutputs>>;
   up(opts?: StackRunOptions): Promise<StackReport<TOutputs>>;
   down(opts?: StackRunOptions): Promise<StackReport<Record<string, never>>>;
-  runCli(argv?: string[]): Promise<StackReport<unknown>>;
+  runCli(argv?: string[], opts?: StackCliOptions): Promise<StackReport<unknown> | undefined>;
   [COMPILE_STACK_SYMBOL]?: () => Promise<CompiledStackCapture<TOutputs>>;
+}
+
+/** Formats a blueprint CLI error cleanly without a raw runtime stack trace. */
+export function formatCliError(err: unknown, jsonOut: boolean): string {
+  let code = "SW_BLUEPRINT_FAILED";
+  let message: string;
+  let hint: string | undefined;
+
+  if (err instanceof SomewhereClientError) {
+    code = err.code || code;
+    message = err.message;
+    hint = err.hint;
+  } else if (err instanceof Error) {
+    const match = err.message.match(/^(SW_[A-Z0-9_]+):\s*(.*)$/s);
+    if (match) {
+      code = match[1]!;
+      message = match[2]!.trim();
+    } else {
+      message = err.message;
+    }
+  } else {
+    message = String(err);
+  }
+
+  if (jsonOut) {
+    return (
+      JSON.stringify(
+        {
+          error: {
+            code,
+            message,
+            ...(hint ? { hint } : {}),
+          },
+        },
+        null,
+        2,
+      ) + "\n"
+    );
+  }
+  const lines = [`error [${code}]: ${message}`];
+  if (hint) {
+    lines.push(`  hint: ${hint}`);
+  }
+  return lines.join("\n") + "\n";
+}
+
+function enrichDaemonError(err: unknown): SomewhereClientError {
+  const defaultHint =
+    "Start swd (for example `sw daemon start`) or check SOMEWHERE_SOCKET / --socket.";
+  if (err instanceof SomewhereClientError) {
+    if (
+      !err.hint &&
+      (err.code === "SW_DAEMON_NOT_INSTALLED" || err.code === "SW_DAEMON_UNAVAILABLE")
+    ) {
+      return new SomewhereClientError(err.code, err.message, {
+        status: err.status,
+        hint: defaultHint,
+        cause: err,
+      });
+    }
+    return err;
+  }
+  return new SomewhereClientError(
+    "SW_DAEMON_UNAVAILABLE",
+    `swd is unreachable: ${err instanceof Error ? err.message : String(err)}`,
+    { hint: defaultHint, cause: err },
+  );
 }
 
 /**
@@ -322,7 +422,11 @@ export function Stack<TOutputs = Record<string, unknown>>(
     });
 
   const openClient = (opts?: StackRunOptions): SomewhereClient =>
-    opts?.client ?? new SomewhereClient({ socketPath: opts?.socketPath });
+    opts?.client ??
+    new SomewhereClient({
+      socketPath: opts?.socketPath,
+      context: opts?.context ?? options.state?.context,
+    });
 
   const loadStoredResources = async (
     store: ForgeAlchemyStateStore,
@@ -339,6 +443,32 @@ export function Stack<TOutputs = Record<string, unknown>>(
     return list;
   };
 
+  const loadProviders = async (
+    client: SomewhereClient,
+  ): Promise<{ providers: ProviderViewRow[]; refreshed: boolean }> => {
+    let providers: ProviderViewRow[];
+    try {
+      providers = await client.listProviders();
+    } catch (err) {
+      if (err instanceof SomewhereClientError && err.code === "SW_VIEW_UNKNOWN") {
+        return { providers: [], refreshed: true };
+      }
+      throw enrichDaemonError(err);
+    }
+    if (providers.length === 0) {
+      try {
+        const refreshed = await client.listProviders({ refresh: true, waitSeconds: 10 });
+        return { providers: refreshed, refreshed: true };
+      } catch (err) {
+        if (err instanceof SomewhereClientError && err.code === "SW_VIEW_UNKNOWN") {
+          return { providers: [], refreshed: true };
+        }
+        throw enrichDaemonError(err);
+      }
+    }
+    return { providers, refreshed: false };
+  };
+
   const execute = async (
     phase: "diff" | "up",
     opts?: StackRunOptions,
@@ -346,7 +476,7 @@ export function Stack<TOutputs = Record<string, unknown>>(
     const store = openStore(opts);
     await store.init();
     const client = openClient(opts);
-    const providers = await client.listProviders().catch(() => [] as ProviderViewRow[]);
+    const { providers, refreshed } = await loadProviders(client);
 
     const run: ActiveRun = {
       stack: name,
@@ -354,6 +484,7 @@ export function Stack<TOutputs = Record<string, unknown>>(
       client,
       store,
       providers,
+      providersRefreshed: refreshed,
       maxUsdPerHour: opts?.maxUsdPerHour ?? options.budget?.maxUsdPerHour,
       entries: [],
       seenIds: new Set<string>(),
@@ -448,7 +579,12 @@ export function Stack<TOutputs = Record<string, unknown>>(
     };
   };
 
-  const runCli = async (argv: string[] = process.argv.slice(2)): Promise<StackReport<unknown>> => {
+  const runCli = async (
+    argv: string[] = process.argv.slice(2),
+    cliOpts?: StackCliOptions,
+  ): Promise<StackReport<unknown> | undefined> => {
+    const stdout = cliOpts?.stdout ?? process.stdout;
+    const stderr = cliOpts?.stderr ?? process.stderr;
     const flagValue = (flag: string): string | undefined => {
       const idx = argv.indexOf(flag);
       return idx !== -1 ? argv[idx + 1] : undefined;
@@ -462,17 +598,30 @@ export function Stack<TOutputs = Record<string, unknown>>(
     const stateDir = flagValue("--state-dir") ?? process.env.SOMEWHERE_ALCHEMY_STATE_DIR;
     const context = flagValue("--context") ?? process.env.SOMEWHERE_CONTEXT;
 
-    const report =
-      action === "up"
-        ? await execute("up", { socketPath, stateDir, context })
-        : action === "down"
-          ? await down({ socketPath, stateDir, context })
-          : await execute("diff", { socketPath, stateDir, context });
+    let report: StackReport<unknown>;
+    try {
+      const runOpts: StackRunOptions = {
+        client: cliOpts?.client,
+        socketPath,
+        stateDir,
+        context,
+      };
+      report =
+        action === "up"
+          ? await execute("up", runOpts)
+          : action === "down"
+            ? await down(runOpts)
+            : await execute("diff", runOpts);
+    } catch (err) {
+      stderr.write(formatCliError(err, jsonOut));
+      process.exitCode = 1;
+      return undefined;
+    }
 
     if (jsonOut) {
-      process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+      stdout.write(JSON.stringify(report, null, 2) + "\n");
     } else {
-      process.stdout.write(`Stack: ${report.stack} (${report.action})\n`);
+      stdout.write(`Stack: ${report.stack} (${report.action})\n`);
       for (const e of report.entries) {
         const symbol =
           e.action === "create"
@@ -483,16 +632,16 @@ export function Stack<TOutputs = Record<string, unknown>>(
                 ? "-"
                 : "=";
         const costTag = e.estimatedCost ? ` — ${e.estimatedCost.summary}` : "";
-        process.stdout.write(
+        stdout.write(
           `  ${symbol} [${e.action}] ${e.type} ${e.id}${e.reason ? ` (${e.reason})` : ""}${costTag}\n`,
         );
       }
       if (report.costSummary) {
-        process.stdout.write(
+        stdout.write(
           `Estimated compute cost: $${report.costSummary.estimatedPerHourUsd.toFixed(3)}/h ${report.costSummary.currency}\n`,
         );
         for (const w of report.costSummary.warnings) {
-          process.stdout.write(`  ! warning: ${w}\n`);
+          stdout.write(`  ! warning: ${w}\n`);
         }
       }
     }
@@ -506,6 +655,7 @@ export function Stack<TOutputs = Record<string, unknown>>(
       phase: "compile",
       client: openClient(),
       providers: [],
+      providersRefreshed: true,
       entries: [],
       seenIds: new Set<string>(),
       compileResources,

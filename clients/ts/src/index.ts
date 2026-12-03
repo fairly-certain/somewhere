@@ -49,7 +49,26 @@ export {
 } from "./stream.ts";
 
 export {
+  canonicalDigest,
+  canonicalizeValue,
+  formatEconomicsSummary,
+  selectPriceTier,
+  type BillingModel,
+  type DataJurisdiction,
+  type DataLocality,
+  type DataResidency,
+  type EconomicsSource,
+  type JsonValue,
+  type PriceTier,
+  type ProviderAllowance,
+  type ProviderEconomics,
+  type ProviderQuotas,
+  type QuotaWindow,
+} from "./digest.ts";
+
+export {
   SomewhereClient,
+  parseOperationIdTimestampMs,
   type AlignedViewSpec,
   type AlignedViewsResult,
   type CallOptions,

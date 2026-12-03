@@ -1,14 +1,17 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import * as Chunk from "effect/Chunk";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
 import {
   BundleProtocol2Transport,
+  canonicalDigest,
   ContiguousCursorTracker,
   CONTRACT_VERSION,
   cursorsEqual,
@@ -21,7 +24,9 @@ import {
   formatCursor,
   fullJitterBackoffMs,
   parseCursor,
+  parseOperationIdTimestampMs,
   parseSseChunk,
+  selectPriceTier,
   sleepAbortable,
   SuspendablePool,
   UnixSocketTransport,
@@ -609,9 +614,9 @@ describe("@somewhere/client Law 7: ContiguousCursorTracker & cancel-safe Effect.
           }),
         ),
       );
-      await Bun.sleep(30);
+      await sleepAbortable(30);
       await Effect.runPromise(Fiber.interrupt(fiber));
-      await Bun.sleep(30);
+      await sleepAbortable(30);
       expect(closedConnections).toBeGreaterThanOrEqual(1);
     } finally {
       await srv.close();
@@ -654,12 +659,12 @@ describe("@somewhere/client Law 4: priority-boosted Slot.suspend() pool", () => 
     });
 
     // Queue a new root arrival while parent is suspended and child is running.
-    await Bun.sleep(10);
+    await sleepAbortable(10);
     const secondRootPromise = pool.run(async () => {
       trace.push("root2:start");
       return "root2";
     });
-    await Bun.sleep(10);
+    await sleepAbortable(10);
     expect(pool.queuedRootCount).toBe(1);
 
     // Let child finish; resuming parent MUST run before root2!
@@ -1003,6 +1008,307 @@ describe("@somewhere/client perceived latency, coyote time, and graceful degrada
     expect(down.warnings).toHaveLength(2);
     expect(down.warnings?.some((w) => w.includes("providers view unavailable"))).toBe(true);
     expect(down.warnings?.some((w) => w.includes("operations view unavailable"))).toBe(true);
+  });
+
+  test("estimateJournalSpend accurately parses real swd operations rows (ULID ids, result.output.machine, leases, pagination)", async () => {
+    const encodeUlidOp = (ms: number, suffix = "0000000000000000"): string => {
+      const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+      let n = ms;
+      let ts = "";
+      for (let i = 0; i < 10; i++) {
+        ts = alphabet[n % 32]! + ts;
+        n = Math.floor(n / 32);
+      }
+      return `op_${ts}${suffix}`;
+    };
+
+    const t0 = Date.parse("2026-12-03T10:00:00.000Z");
+    const t1 = Date.parse("2026-12-03T12:00:00.000Z"); // +2h
+    const t2 = Date.parse("2026-12-03T12:30:00.000Z");
+    const t3 = Date.parse("2026-12-03T13:30:00.000Z"); // +1h
+    const now = new Date("2026-12-03T14:00:00.000Z");
+
+    expect(parseOperationIdTimestampMs(encodeUlidOp(t0))).toBe(t0);
+    expect(parseOperationIdTimestampMs("not-an-op")).toBeUndefined();
+
+    const seenAfterSeq: Array<string | undefined> = [];
+    const client = new SomewhereClient({
+      bundleRpc: async (_method, params) => {
+        if (params.view === "providers") {
+          return {
+            cursor: "dmn_real:1:50",
+            rows: [
+              {
+                current: {
+                  instance: "boat",
+                  kind: "boat",
+                  cost: { per_hour: 0.018, currency: "USD" },
+                  economics: {
+                    currency: "USD",
+                    billing_model: "included_pool",
+                    source: "api",
+                    tiers: [
+                      { size: "small", vcpu: 2, memory_mib: 4096, running_usd_per_hour: 0.018 },
+                      { size: "default", vcpu: 4, memory_mib: 8192, running_usd_per_hour: 0.036 },
+                    ],
+                  },
+                },
+              },
+              {
+                current: {
+                  instance: "local",
+                  kind: "firecracker",
+                  primary: true,
+                  // Rust skips serializing empty `tiers` Vec
+                  economics: {
+                    currency: "USD",
+                    billing_model: "local_free",
+                    source: "provider_default",
+                  },
+                },
+              },
+            ],
+          };
+        }
+        if (params.view === "operations") {
+          const viewArgs = (params.arguments ?? {}) as Record<string, string>;
+          seenAfterSeq.push(viewArgs.after_seq);
+          if (!viewArgs.after_seq) {
+            return {
+              cursor: "dmn_real:1:50",
+              arguments: { after_seq: 0, scan_seq: 20, has_more: true },
+              rows: [
+                // Dry-run create must be ignored
+                {
+                  id: encodeUlidOp(t0 - 60_000, "0000000000000001"),
+                  seq: 10,
+                  capability: "machine.create.v1",
+                  state: "succeeded",
+                  result: {
+                    state: "succeeded",
+                    output: {
+                      machine: {
+                        result: { machine: "boat/dry", action: "would-create", dry_run: true },
+                      },
+                    },
+                  },
+                },
+                // Real swd machine.start.v1 row (no settled_at, no arguments!)
+                {
+                  id: encodeUlidOp(t0, "0000000000000002"),
+                  seq: 12,
+                  capability: "machine.start.v1",
+                  state: "succeeded",
+                  leases: [
+                    { id: "ls_1", resource: { kind: "workflow", id: "boat/dev", generation: 1 } },
+                  ],
+                  result: {
+                    state: "succeeded",
+                    output: {
+                      machine: {
+                        name: "boat/dev",
+                        instance: "boat",
+                        changed: true,
+                        state: "running",
+                        row: {
+                          machine: "boat/dev",
+                          provider_instance: "boat",
+                          memory_mib: 8192,
+                          observed: "running",
+                        },
+                      },
+                    },
+                  },
+                },
+                // Real swd machine.stop.v1 row 2 hours later
+                {
+                  id: encodeUlidOp(t1, "0000000000000003"),
+                  seq: 18,
+                  capability: "machine.stop.v1",
+                  state: "succeeded",
+                  leases: [
+                    { id: "ls_2", resource: { kind: "workflow", id: "boat/dev", generation: 1 } },
+                  ],
+                  result: {
+                    state: "succeeded",
+                    output: {
+                      machine: {
+                        name: "boat/dev",
+                        instance: "boat",
+                        changed: true,
+                        state: "stopped",
+                      },
+                    },
+                  },
+                },
+                // Local free machine with omitted economics.tiers must not throw
+                {
+                  id: encodeUlidOp(t0, "0000000000000004"),
+                  seq: 20,
+                  capability: "machine.start.v1",
+                  state: "succeeded",
+                  result: {
+                    state: "succeeded",
+                    output: {
+                      machine: {
+                        name: "local/box",
+                        instance: "local",
+                        state: "running",
+                      },
+                    },
+                  },
+                },
+              ],
+            };
+          }
+          // Page 2: machine started then deleted with bare name in output.machine.machine
+          return {
+            cursor: "dmn_real:1:50",
+            arguments: { after_seq: 20, scan_seq: 30, has_more: false },
+            rows: [
+              {
+                id: encodeUlidOp(t2, "0000000000000005"),
+                seq: 25,
+                capability: "machine.start.v1",
+                state: "succeeded",
+                result: {
+                  state: "succeeded",
+                  output: {
+                    machine: {
+                      name: "boat/ephemeral",
+                      instance: "boat",
+                      state: "running",
+                      row: { machine: "boat/ephemeral", provider_instance: "boat", memory_mib: 4096 },
+                    },
+                  },
+                },
+              },
+              {
+                id: encodeUlidOp(t3, "0000000000000006"),
+                seq: 30,
+                capability: "machine.delete.v1",
+                state: "succeeded",
+                result: {
+                  state: "succeeded",
+                  output: {
+                    machine: { machine: "ephemeral", deleted: true },
+                  },
+                },
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      },
+    });
+
+    const report = await client.estimateJournalSpend(now);
+    expect(seenAfterSeq).toEqual([undefined, "20"]);
+    expect(report.degraded).toBeUndefined();
+
+    const dev = report.entries.find((e) => e.machine === "boat/dev");
+    expect(dev).toEqual({
+      machine: "boat/dev",
+      provider: "boat",
+      runningHours: 2,
+      hourlyUsd: 0.036,
+      estimatedUsd: 0.072,
+      billingModel: "included_pool",
+    });
+
+    const eph = report.entries.find((e) => e.machine === "boat/ephemeral");
+    expect(eph).toEqual({
+      machine: "boat/ephemeral",
+      provider: "boat",
+      runningHours: 1,
+      hourlyUsd: 0.018,
+      estimatedUsd: 0.018,
+      billingModel: "included_pool",
+    });
+
+    const local = report.entries.find((e) => e.machine === "local/box");
+    expect(local?.estimatedUsd).toBe(0);
+    expect(local?.billingModel).toBe("local_free");
+    expect(report.entries.some((e) => e.machine === "boat/dry")).toBe(false);
+    expect(report.totalEstimatedUsd).toBe(0.09);
+  });
+
+  test("listProviders({ refresh: true }) passes max_age and wait parameters to swd", async () => {
+    const seenUrls: string[] = [];
+    const dir = mkdtempSync(join(tmpdir(), "forge-client-prov-refresh-"));
+    const srv = await startTestUnixServer(dir, (req, res) => {
+      seenUrls.push(req.url ?? "");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          cursor: "dmn_p:1:1",
+          rows: [{ current: { instance: "boat", kind: "boat", health: "ok" } }],
+        }),
+      );
+    });
+    try {
+      const client = new SomewhereClient({ socketPath: srv.socketPath });
+      const rows = await client.listProviders({ refresh: true, waitSeconds: 7 });
+      expect(rows).toHaveLength(1);
+      expect(seenUrls[0]).toContain("max_age=0");
+      expect(seenUrls[0]).toContain("wait=7");
+    } finally {
+      await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("plain Node.js 22+/26 imports @somewhere/client directly in strip-only mode", () => {
+    const probe = spawnSync("node", ["--version"], { encoding: "utf8" });
+    if (probe.status !== 0) {
+      return; // Node not installed in this environment
+    }
+    const major = Number((probe.stdout.trim().match(/^v(\d+)/) ?? [])[1] ?? 0);
+    if (major < 22) {
+      return;
+    }
+
+    const clientEntry = resolve(dirname(fileURLToPath(import.meta.url)), "../src/index.ts");
+    const script = `
+      import * as mod from ${JSON.stringify(clientEntry)};
+      const digest = mod.canonicalDigest({ b: 1, a: [true, null, "ok"] });
+      if (!digest.startsWith("sha256:") || digest.length !== 71) throw new Error("bad digest: " + digest);
+      const parsed = mod.parseCursor("dmn_node:2:42");
+      if (!parsed || parsed.seq !== 42) throw new Error("bad cursor");
+      const tier = mod.selectPriceTier({ currency: "USD", billing_model: "local_free", source: "provider_default" });
+      if (tier !== undefined) throw new Error("expected undefined tier");
+      const client = new mod.SomewhereClient({
+        bundleRpc: async (_m, params) => {
+          if (params.view === "providers") {
+            return { rows: [{ current: { instance: "boat", kind: "boat", cost: { per_hour: 0.5, currency: "USD" } } }] };
+          }
+          if (params.view === "operations") {
+            return {
+              rows: [{
+                id: "op_01KBE800000000000000000000",
+                state: "succeeded",
+                capability: "machine.start.v1",
+                result: { output: { machine: { name: "boat/n1", instance: "boat", state: "running" } } }
+              }]
+            };
+          }
+          return { rows: [] };
+        }
+      });
+      const ts = mod.parseOperationIdTimestampMs("op_01KBE800000000000000000000");
+      const report = await client.estimateJournalSpend(new Date(ts + 3_600_000));
+      if (report.totalEstimatedUsd !== 0.5) throw new Error("expected 0.5, got " + report.totalEstimatedUsd);
+      console.log(JSON.stringify({ ok: true, digest, total: report.totalEstimatedUsd }));
+    `;
+    const run = spawnSync("node", ["--input-type=module", "-e", script], { encoding: "utf8" });
+    if (run.status !== 0) {
+      throw new Error(`plain node import failed (exit ${run.status}):\n${run.stderr}\n${run.stdout}`);
+    }
+    const out = JSON.parse(run.stdout.trim()) as { ok: boolean; digest: string; total: number };
+    expect(out.ok).toBe(true);
+    expect(out.digest).toBe(canonicalDigest({ a: [true, null, "ok"], b: 1 }));
+    expect(out.total).toBe(0.5);
+    expect(selectPriceTier({ currency: "USD", billing_model: "local_free", source: "provider_default" })).toBeUndefined();
   });
 });
 

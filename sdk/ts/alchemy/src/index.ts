@@ -4,7 +4,9 @@
  */
 export {
   CONTRACT_VERSION,
+  canonicalDigest,
   defaultDaemonSocket,
+  sleepAbortable,
   SW_API_HEADER,
   SomewhereClient,
   SomewhereClientError,
@@ -13,6 +15,7 @@ export {
   type SomewhereOperation,
   type JournalSpendEntry,
   type JournalSpendReport,
+  type JsonValue,
   type MachineRow,
   type ProviderViewRow,
 } from "@somewhere/client";
@@ -20,6 +23,7 @@ export {
 export {
   defaultStateRoot,
   estimateMachineCost,
+  formatCliError,
   reconcileResource,
   registerResourceHandler,
   resolveStateRoot,
@@ -32,6 +36,7 @@ export {
   type ReconcileAction,
   type ResourceContext,
   type ResourceHandler,
+  type StackCliOptions,
   type StackCostSummary,
   type StackOptions,
   type StackReport,
@@ -54,6 +59,7 @@ export {
 export {
   Somewhere,
   registerVpnDriver,
+  waitForServiceHealth,
   type ExecOutput,
   type ExecProps,
   type FileOutput,

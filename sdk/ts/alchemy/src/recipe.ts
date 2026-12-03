@@ -3,7 +3,7 @@
  * `forge_conditions::Recipe` JSON document (`core/conditions/src/model.rs`).
  */
 import { dirname } from "node:path";
-import type { JsonValue } from "../../provider-sdk/src/index.ts";
+import type { JsonValue } from "@somewhere/client";
 import {
   COMPILE_STACK_SYMBOL,
   type Blueprint,

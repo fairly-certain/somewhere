@@ -18,7 +18,7 @@ async function acmeWorkload(machine: MachineRef) {
     verifyHosts: ["git.example.test"],
   });
   await Somewhere.Grant("grant-git", { machine, service: "gitlab" });
-  return { machine: machine.qualifiedName };
+  return { machine: typeof machine === "string" ? machine : machine.qualifiedName };
 }
 
 const sampleBoatRow: ProviderViewRow = {

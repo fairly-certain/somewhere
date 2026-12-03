@@ -395,6 +395,7 @@ describe("starter.env.ts and corporate workload blueprints across providers", ()
           return {
             id: "op_create_bare",
             state: "succeeded",
+            capability: cap,
             result: { machine: String(args.machine), state: "stopped" },
           };
         }
@@ -403,6 +404,7 @@ describe("starter.env.ts and corporate workload blueprints across providers", ()
           return {
             id: "op_start_bare",
             state: "succeeded",
+            capability: cap,
             result: { machine: "snap-box", state: "running" },
           };
         }

@@ -17,7 +17,7 @@ import {
   selectPriceTier,
   type JsonValue,
   type ProviderEconomics,
-} from "@somewhere/provider-sdk";
+} from "./digest.ts";
 import {
   sleepAbortable,
   subscribeEvents,
@@ -104,6 +104,7 @@ export interface ViewPage<TRow = Record<string, unknown>> {
   readonly cursor?: string;
   readonly parsedCursor?: ParsedCursor;
   readonly rows: TRow[];
+  readonly arguments?: Record<string, unknown>;
   readonly omissions?: {
     readonly continuation?: string;
     readonly [key: string]: unknown;
@@ -171,6 +172,39 @@ export interface SomewhereClientOptions {
 export interface CallOptions {
   context?: string;
   signal?: AbortSignal;
+}
+
+const CROCKFORD_B32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/**
+ * Decodes the 48-bit Unix epoch millisecond timestamp embedded in a prefixed Crockford ULID
+ * Operation ID (for example `op_01JBQ8M7A4C6E8G0J274N6Q8S0`).
+ */
+export function parseOperationIdTimestampMs(id: unknown): number | undefined {
+  if (typeof id !== "string") return undefined;
+  const trimmed = id.trim();
+  const ulid = trimmed.startsWith("op_") ? trimmed.slice(3) : trimmed;
+  if (ulid.length !== 26) return undefined;
+  let ms = 0;
+  for (let i = 0; i < 10; i++) {
+    const val = CROCKFORD_B32.indexOf(ulid[i]!.toUpperCase());
+    if (val < 0) return undefined;
+    ms = ms * 32 + val;
+  }
+  if (!Number.isSafeInteger(ms) || ms <= 0 || ms > 0xffff_ffff_ffff) return undefined;
+  return ms;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function asNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 function isTerminalState(state: string): boolean {
@@ -275,6 +309,7 @@ export class SomewhereClient {
     let continuation = opts?.cursor ?? "";
     let pageCursor: string | undefined;
     let lastOmissions: ViewPage<TRow>["omissions"];
+    let lastArguments: Record<string, unknown> | undefined;
     const ctx = this.resolveContext(opts?.context);
 
     for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
@@ -290,6 +325,7 @@ export class SomewhereClient {
       const page = await this.jsonRequest<{
         cursor?: string;
         rows?: TRow[];
+        arguments?: Record<string, unknown>;
         omissions?: { continuation?: string; [key: string]: unknown };
       }>("GET", `/v1/views/${encodeURIComponent(name)}?${qs.toString()}`, undefined, opts);
 
@@ -310,6 +346,9 @@ export class SomewhereClient {
       const batch = page.rows ?? [];
       rows.push(...batch);
       lastOmissions = page.omissions;
+      if (page.arguments && typeof page.arguments === "object") {
+        lastArguments = page.arguments;
+      }
       const next = page.omissions?.continuation ?? "";
       if (!next || batch.length === 0) break;
       continuation = next;
@@ -320,6 +359,7 @@ export class SomewhereClient {
       cursor: pageCursor,
       parsedCursor: pageCursor ? parseCursor(pageCursor) : undefined,
       rows,
+      ...(lastArguments ? { arguments: lastArguments } : {}),
       omissions: lastOmissions,
     };
   }
@@ -625,8 +665,23 @@ export class SomewhereClient {
   }
 
   /** Lists configured provider instances and their economics from `swd`'s `providers` View. */
-  async listProviders(opts?: CallOptions): Promise<ProviderViewRow[]> {
-    const rawRows = await this.view<Record<string, unknown>>("providers", undefined, opts);
+  async listProviders(
+    opts?: CallOptions & {
+      /** When true, asks `swd` to re-observe providers before returning (`max_age=0`). */
+      refresh?: boolean;
+      /** Maximum acceptable observation age in seconds (`max_age`). */
+      maxAgeSeconds?: number;
+      /** Seconds to wait for an on-demand refresh (`wait`, default 10 when refreshing). */
+      waitSeconds?: number;
+    },
+  ): Promise<ProviderViewRow[]> {
+    let viewArgs: Record<string, string> | undefined;
+    if (opts?.refresh || opts?.maxAgeSeconds !== undefined) {
+      const maxAge = Math.max(0, Math.floor(opts.maxAgeSeconds ?? 0));
+      const wait = Math.max(0, Math.floor(opts.waitSeconds ?? 10));
+      viewArgs = { max_age: String(maxAge), wait: String(wait) };
+    }
+    const rawRows = await this.view<Record<string, unknown>>("providers", viewArgs, opts);
     const out: ProviderViewRow[] = [];
     for (const raw of rawRows) {
       const cur = (raw.current && typeof raw.current === "object" ? raw.current : raw) as Record<
@@ -648,6 +703,42 @@ export class SomewhereClient {
     return out;
   }
 
+  private async readAllOperations(opts?: CallOptions): Promise<Record<string, unknown>[]> {
+    const allRows: Record<string, unknown>[] = [];
+    let afterSeq = 0;
+    const maxPages = 50;
+    for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
+      const viewArgs = afterSeq > 0 ? { after_seq: String(afterSeq) } : undefined;
+      let page: ViewPage<Record<string, unknown>> | undefined;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          page = await this.viewPage<Record<string, unknown>>("operations", viewArgs, opts);
+          break;
+        } catch (err) {
+          if (
+            !opts?.signal?.aborted &&
+            err instanceof SomewhereClientError &&
+            err.code === "SW_VIEW_CURSOR_SKEW" &&
+            attempt < 3
+          ) {
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (!page) break;
+      allRows.push(...page.rows);
+      const pageArgs = page.arguments;
+      const hasMore = pageArgs?.has_more === true;
+      const scanSeq = typeof pageArgs?.scan_seq === "number" ? pageArgs.scan_seq : 0;
+      if (!hasMore || scanSeq <= afterSeq) {
+        break;
+      }
+      afterSeq = scanSeq;
+    }
+    return allRows;
+  }
+
   /**
    * Estimates cumulative compute spend from `swd`'s `operations` journal (`machine.start.v1` /
    * `machine.create.v1` paired with `machine.stop.v1` / `machine.delete.v1`) multiplied by each
@@ -661,20 +752,29 @@ export class SomewhereClient {
         warnings.push(`providers view unavailable; rate cards defaulted to $0.00/h (${msg})`);
         return [] as ProviderViewRow[];
       }),
-      this.view<Record<string, unknown>>("operations", undefined, opts).catch((err: unknown) => {
+      this.readAllOperations(opts).catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         warnings.push(`operations view unavailable; runtime spans omitted (${msg})`);
         return [] as Record<string, unknown>[];
       }),
     ]);
     const byProvider = new Map<string, ProviderViewRow>();
+    let primaryProvider: string | undefined;
     for (const p of providers) {
       byProvider.set(p.instance, p);
       if (!byProvider.has(p.kind)) byProvider.set(p.kind, p);
+      if (p.primary && !primaryProvider) primaryProvider = p.instance;
     }
 
-    type SpanEvent = { atMs: number; kind: "start" | "stop"; provider: string; memoryMiB?: number };
+    type SpanEvent = {
+      atMs: number;
+      kind: "start" | "stop";
+      provider?: string;
+      memoryMiB?: number;
+    };
     const perMachine = new Map<string, SpanEvent[]>();
+    const bareEvents: Array<{ bare: string; event: SpanEvent }> = [];
+
     for (const raw of ops) {
       const op = (raw.current && typeof raw.current === "object" ? raw.current : raw) as Record<
         string,
@@ -685,17 +785,116 @@ export class SomewhereClient {
       const isStart = cap === "machine.start.v1" || cap === "machine.create.v1";
       const isStop = cap === "machine.stop.v1" || cap === "machine.delete.v1";
       if (!isStart && !isStop) continue;
-      const tsRaw = String(op.settled_at ?? op.ended_at ?? op.updated_at ?? op.created_at ?? "");
-      const atMs = Date.parse(tsRaw);
+
+      const tsRaw = op.settled_at ?? op.ended_at ?? op.updated_at ?? op.created_at;
+      let atMs = typeof tsRaw === "string" && tsRaw.trim() ? Date.parse(tsRaw) : Number.NaN;
+      if (!Number.isFinite(atMs)) {
+        atMs = parseOperationIdTimestampMs(op.id) ?? Number.NaN;
+      }
       if (!Number.isFinite(atMs)) continue;
-      const args = (op.arguments ?? {}) as Record<string, unknown>;
-      const machine = String(args.machine ?? op.resource ?? "");
-      if (!machine) continue;
-      const provider = String(args.instance ?? args.provider ?? machine.split("/")[0] ?? "local");
-      const memoryMiB = typeof args.memory_mib === "number" ? args.memory_mib : undefined;
-      const list = perMachine.get(machine) ?? [];
-      list.push({ atMs, kind: isStart ? "start" : "stop", provider, memoryMiB });
-      perMachine.set(machine, list);
+
+      const args = asRecord(op.arguments);
+      const resultObj = asRecord(op.result);
+      const outputObj = asRecord(resultObj?.output);
+      const outMachineRaw = outputObj?.machine;
+      const outMachineObj = asRecord(outMachineRaw);
+      const outMachineRow = asRecord(outMachineObj?.row);
+      const outMachineFleet = asRecord(outMachineRow?.fleet);
+      const outMachineResult = asRecord(outMachineObj?.result);
+
+      if (cap === "machine.create.v1") {
+        if (
+          args?.dry_run === true ||
+          outMachineResult?.dry_run === true ||
+          outMachineResult?.action === "would-create"
+        ) {
+          continue;
+        }
+        const createdState =
+          asNonEmptyString(outMachineResult?.state) ??
+          asNonEmptyString(outMachineObj?.state) ??
+          asNonEmptyString(outMachineRow?.observed);
+        if (createdState === "stopped") {
+          continue;
+        }
+      }
+
+      let leaseMachine: string | undefined;
+      if (Array.isArray(op.leases)) {
+        for (const item of op.leases) {
+          const lease = asRecord(item);
+          const resource = asRecord(lease?.resource);
+          const kind = asNonEmptyString(resource?.kind);
+          const rid = asNonEmptyString(resource?.id);
+          if (!rid || kind === "busy") continue;
+          if (rid.startsWith("checkpoint:") || rid.startsWith("spend:")) continue;
+          leaseMachine = rid;
+          if (rid.includes("/")) break;
+        }
+      }
+
+      const machineCandidates = [
+        asNonEmptyString(outMachineObj?.name),
+        asNonEmptyString(outMachineRow?.machine),
+        asNonEmptyString(outMachineResult?.machine),
+        leaseMachine,
+        asNonEmptyString(args?.machine),
+        asNonEmptyString(outMachineObj?.machine),
+        asNonEmptyString(outMachineRaw),
+        asNonEmptyString(resultObj?.machine),
+        asNonEmptyString(op.resource),
+      ].filter((v): v is string => Boolean(v));
+      const machineRaw =
+        machineCandidates.find((c) => c.includes("/")) ?? machineCandidates[0];
+      if (!machineRaw) continue;
+
+      const explicitProvider =
+        asNonEmptyString(args?.instance) ??
+        asNonEmptyString(args?.provider) ??
+        asNonEmptyString(outMachineObj?.instance) ??
+        asNonEmptyString(outMachineRow?.provider_instance) ??
+        asNonEmptyString(outMachineFleet?.provider) ??
+        asNonEmptyString(outMachineResult?.instance) ??
+        asNonEmptyString(outMachineResult?.provider);
+      const machinePrefix = machineRaw.includes("/") ? machineRaw.split("/")[0] : undefined;
+      const provider = explicitProvider ?? machinePrefix;
+      const memoryMiB =
+        typeof args?.memory_mib === "number"
+          ? args.memory_mib
+          : typeof outMachineRow?.memory_mib === "number"
+            ? outMachineRow.memory_mib
+            : typeof outMachineResult?.memory_mib === "number"
+              ? outMachineResult.memory_mib
+              : undefined;
+
+      const event: SpanEvent = {
+        atMs,
+        kind: isStart ? "start" : "stop",
+        provider,
+        memoryMiB,
+      };
+      if (!machineRaw.includes("/") && !explicitProvider) {
+        bareEvents.push({ bare: machineRaw, event });
+      } else {
+        const machineKey =
+          !machineRaw.includes("/") && explicitProvider
+            ? `${explicitProvider}/${machineRaw}`
+            : machineRaw;
+        const list = perMachine.get(machineKey) ?? [];
+        list.push(event);
+        perMachine.set(machineKey, list);
+      }
+    }
+
+    // Coalesce bare machine events (e.g. legacy or lease-less `machine.delete.v1` returning a
+    // bare machine name) onto a uniquely matching qualified `<provider>/<bare>` machine key.
+    for (const { bare, event } of bareEvents) {
+      const suffix = `/${bare}`;
+      const matches = [...perMachine.keys()].filter((k) => k.endsWith(suffix));
+      const targetKey = matches.length === 1 ? matches[0]! : bare;
+      const list = perMachine.get(targetKey) ?? [];
+      list.push(event);
+      perMachine.set(targetKey, list);
     }
 
     const entries: JournalSpendEntry[] = [];
@@ -705,10 +904,12 @@ export class SomewhereClient {
       events.sort((a, b) => a.atMs - b.atMs);
       let runningMs = 0;
       let openStart: number | undefined;
-      let provider = "local";
+      let provider: string | undefined = machine.includes("/") ? machine.split("/")[0] : undefined;
       let memoryMiB: number | undefined;
       for (const ev of events) {
-        provider = ev.provider;
+        if (ev.provider && (!provider || byProvider.has(ev.provider))) {
+          provider = ev.provider;
+        }
         if (ev.memoryMiB !== undefined) memoryMiB = ev.memoryMiB;
         if (ev.kind === "start" && openStart === undefined) {
           openStart = ev.atMs;
@@ -717,10 +918,11 @@ export class SomewhereClient {
           openStart = undefined;
         }
       }
+      const resolvedProvider = provider ?? primaryProvider ?? "local";
       if (openStart !== undefined) {
         runningMs += Math.max(0, nowMs - openStart);
       }
-      const pRow = byProvider.get(provider);
+      const pRow = byProvider.get(resolvedProvider);
       const tier = pRow?.economics ? selectPriceTier(pRow.economics, memoryMiB) : undefined;
       const hourlyUsd = tier?.running_usd_per_hour ?? pRow?.cost?.per_hour ?? 0;
       const billingModel =
@@ -728,7 +930,14 @@ export class SomewhereClient {
       const runningHours = Number((runningMs / 3_600_000).toFixed(4));
       const estimatedUsd = Number((runningHours * hourlyUsd).toFixed(4));
       totalEstimatedUsd += estimatedUsd;
-      entries.push({ machine, provider, runningHours, hourlyUsd, estimatedUsd, billingModel });
+      entries.push({
+        machine,
+        provider: resolvedProvider,
+        runningHours,
+        hourlyUsd,
+        estimatedUsd,
+        billingModel,
+      });
     }
     const report: JournalSpendReport = {
       currency: "USD",

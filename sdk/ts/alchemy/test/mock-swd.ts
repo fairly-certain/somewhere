@@ -5,8 +5,7 @@
  */
 import http from "node:http";
 import { join } from "node:path";
-import { canonicalDigest, type JsonValue } from "../../provider-sdk/src/index.ts";
-import { CONTRACT_VERSION, SW_API_HEADER } from "@somewhere/client";
+import { canonicalDigest, CONTRACT_VERSION, SW_API_HEADER, type JsonValue } from "@somewhere/client";
 
 export interface RecordedIntent {
   key: string;
