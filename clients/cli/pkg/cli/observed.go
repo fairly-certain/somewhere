@@ -389,11 +389,13 @@ func settledResult(op contract.Operation, into any) error {
 		Machine json.RawMessage       `json:"machine"`
 		Error   *contract.ErrorDetail `json:"error"`
 	}
+	var rawResult []byte
 	if op.Result != nil {
 		data, err := json.Marshal(*op.Result)
 		if err != nil {
 			return err
 		}
+		rawResult = data
 		if err := json.Unmarshal(data, &result); err != nil {
 			return err
 		}
@@ -404,6 +406,9 @@ func settledResult(op contract.Operation, into any) error {
 		}
 		return clierror.New("SW_OPERATION_FAILED", fmt.Sprintf("%s ended %s", op.ID, op.State)).
 			WithOperation(op.ID)
+	}
+	if len(result.Machine) == 0 && len(rawResult) > 0 {
+		return json.Unmarshal(rawResult, into)
 	}
 	return json.Unmarshal(result.Machine, into)
 }

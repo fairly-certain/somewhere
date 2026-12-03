@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 )
 
 // startMultiVPNFakeDaemon serves a minimal forged HTTP-over-Unix socket handling
@@ -336,5 +337,31 @@ func TestMultiVPNPlistDocumentContainsExpectedFlags(t *testing.T) {
 		if !strings.Contains(plist, want) {
 			t.Fatalf("plist missing %q:\n%s", want, plist)
 		}
+	}
+}
+
+func TestSettledResultDecodesTopLevelTypedOutputWithoutMachineWrapper(t *testing.T) {
+	t.Parallel()
+	resMap := map[string]any{
+		"profile": map[string]any{
+			"id":     "work",
+			"driver": "openvpn",
+			"state":  "connected",
+		},
+		"summary": "VPN profile work is connected.",
+	}
+	op := contract.Operation{
+		ID:     "op_test_1",
+		State:  contract.OperationStateSucceeded,
+		Result: &resMap,
+	}
+	var out struct {
+		Profile vpnProfileRow `json:"profile"`
+	}
+	if err := settledResult(op, &out); err != nil {
+		t.Fatalf("settledResult: %v", err)
+	}
+	if out.Profile.ID != "work" || out.Profile.State != "connected" {
+		t.Fatalf("unexpected decoded profile: %+v", out.Profile)
 	}
 }
