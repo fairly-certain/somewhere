@@ -38,6 +38,7 @@ mod effects;
 mod guest;
 mod ready;
 mod state;
+mod state_ops;
 mod world;
 
 use std::path::PathBuf;

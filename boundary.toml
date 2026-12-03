@@ -277,7 +277,7 @@ slack = 25
 "providers/compute/docker/src/engine.rs" = { limit = 649, reason = "over 600 when the ratchet began" }
 "providers/compute/docker/src/export.rs" = { limit = 785, reason = "over 600 when the ratchet began" }
 "providers/compute/docker/src/instance.rs" = { limit = 1055, reason = "over 600 when the ratchet began" }
-"testing/provider-fake/src/state.rs" = { limit = 904, reason = "over 600 when the ratchet began" }
+"testing/provider-fake/src/state.rs" = { limit = 663, reason = "over 600 when the ratchet began" }
 "providers/compute/firecracker/src/captures.rs" = { limit = 766, reason = "over 600 when the ratchet began" }
 "testing/scenario/src/agents.rs" = { limit = 1057, reason = "over 600 when the ratchet began" }
 "testing/scenario/src/capabilities.rs" = { limit = 791, reason = "over 600 when the ratchet began" }
