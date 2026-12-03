@@ -10,5 +10,5 @@ Verify a checkpoint export and load its capture into an instance, answering the 
   - `instance` string: The provider instance to load the capture into; the host's own when absent.
 
 ```sh
-sw mcp call machine.checkpoint.import.v1 '{"export":"/home/me/forge-checkpoints/op_01JBQB3C4D5E6F7G8H9J0K1M2N","instance":"docker"}' --key <key>
+sw mcp call machine.checkpoint.import.v1 '{"export":"/home/me/somewhere-checkpoints/op_01JBQB3C4D5E6F7G8H9J0K1M2N","instance":"docker"}' --key <key>
 ```

@@ -247,15 +247,15 @@ type Prerequisite struct {
 	Detail string `json:"detail,omitempty"`
 }
 
-// Parse reads forged --print-registry's output.
+// Parse reads swd --print-registry's output.
 func Parse(r io.Reader) (Registry, error) {
 	var reg Registry
 	decoder := json.NewDecoder(r)
 	if err := decoder.Decode(&reg); err != nil {
-		return Registry{}, fmt.Errorf("the registry forged printed: %w", err)
+		return Registry{}, fmt.Errorf("the registry swd printed: %w", err)
 	}
 	if len(reg.Rows) == 0 {
-		return Registry{}, errors.New("the registry forged printed has no rows")
+		return Registry{}, errors.New("the registry swd printed has no rows")
 	}
 	return reg, nil
 }
@@ -915,7 +915,7 @@ func shellQuoted(text string) string { return strings.ReplaceAll(text, "'", `'\'
 
 // viewURI is a View named in Describe text: sw://views/<name>, its query up to the
 // first space, comma, semicolon or closing parenthesis.
-var viewURI = regexp.MustCompile(`sw://views/([a-z0-9-]+)(\?[^\s,;)]*)?`)
+var viewURI = regexp.MustCompile(`sw://views/([a-z0-9_-]+)(\?[^\s,;)]*)?`)
 
 // viewsIn are the View reads text names, as the commands that make them, in order.
 func viewsIn(text string) []string {

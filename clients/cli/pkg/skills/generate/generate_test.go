@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -661,5 +662,84 @@ func TestBundleCapabilitiesIsolatedFromBuiltinGroupsAndMarkdownSanitized(t *test
 	}
 	if probs := skills.Validate(loaded); len(probs) > 0 {
 		t.Fatalf("generated skills failed validation: %v", probs)
+	}
+}
+
+func TestViewURIUnderscorePreserved(t *testing.T) {
+	reg := generate.Registry{
+		Generation: 7,
+		Rows: []generate.Row{
+			{
+				Capability: "workspace.run.v1",
+				Effect:     "non_replayable",
+				Summary:    "Run commands inside a machine.",
+				Selection: generate.Selection{
+					UseWhen: "Running commands with secret bindings from sw://views/secrets_bindings?provider=1password.",
+				},
+				Arguments: map[string]string{
+					"secrets": "Map of ENV_VAR -> named secret binding (from sw://views/secrets_bindings) resolved on the host.",
+				},
+				Schema:  json.RawMessage(`{"type":"object","properties":{"secrets":{"type":"object"}}}`),
+				Example: json.RawMessage(`{}`),
+			},
+		},
+	}
+
+	files, err := generate.Files(reg)
+	if err != nil {
+		t.Fatalf("Files failed: %v", err)
+	}
+	ref := string(files["sw-workspace/references/workspace.run.v1.md"])
+	if !strings.Contains(ref, "`sw mcp read secrets_bindings`") {
+		t.Fatalf("expected intact underscored View read in sw-workspace/references/workspace.run.v1.md:\n%s", ref)
+	}
+	if !strings.Contains(ref, "`sw mcp read secrets_bindings --arg provider=1password`") {
+		t.Fatalf("expected intact underscored View read with query arg in sw-workspace/references/workspace.run.v1.md:\n%s", ref)
+	}
+	if strings.Contains(ref, "`sw mcp read secrets`_bindings") {
+		t.Fatalf("underscored View name was split by viewURI regex:\n%s", ref)
+	}
+}
+
+func TestCommittedSkillsHaveNoStaleForgeOrBrokenViewReads(t *testing.T) {
+	skillsDir := filepath.Join("..", "..", "assets", "skills")
+	stalePatterns := []struct {
+		name string
+		re   *regexp.Regexp
+	}{
+		{name: "forge.yaml", re: regexp.MustCompile(`\bforge\.yaml\b`)},
+		{name: "Forge's", re: regexp.MustCompile(`\bForge's\b`)},
+		{name: "Forge", re: regexp.MustCompile(`\bForge\b`)},
+		{name: "forged", re: regexp.MustCompile(`\bforged\b`)},
+		{name: "forge-checkpoints", re: regexp.MustCompile(`\bforge-checkpoints\b`)},
+		{name: "broken underscored view read", re: regexp.MustCompile("`sw mcp read [a-z0-9-]+`_")},
+	}
+
+	var checked int
+	err := filepath.WalkDir(skillsDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() || filepath.Ext(path) != ".md" {
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		checked++
+		rel, _ := filepath.Rel(skillsDir, path)
+		for _, pat := range stalePatterns {
+			if match := pat.re.FindString(string(raw)); match != "" {
+				t.Errorf("%s contains stale %s artifact %q", rel, pat.name, match)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walking %s: %v", skillsDir, err)
+	}
+	if checked == 0 {
+		t.Fatalf("no generated skill markdown files found under %s", skillsDir)
 	}
 }

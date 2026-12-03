@@ -10,5 +10,5 @@ Write a sealed checkpoint to a local directory: a store snapshot, the capture's 
   - `directory` string, required: An absolute local directory: the export is written in a directory named for the checkpoint inside it.
 
 ```sh
-sw mcp call machine.checkpoint.export.v1 '{"checkpoint":"op_01JBQB3C4D5E6F7G8H9J0K1M2N","directory":"/home/me/forge-checkpoints"}' --key <key>
+sw mcp call machine.checkpoint.export.v1 '{"checkpoint":"op_01JBQB3C4D5E6F7G8H9J0K1M2N","directory":"/home/me/somewhere-checkpoints"}' --key <key>
 ```

@@ -20,7 +20,7 @@ Run a command, or ordered or parallel steps such as typecheck, lint and test, in
   - `repositories` array
   - `repository` string
   - `root` string
-  - `secrets` object: Map of ENV_VAR -> named secret binding (from `sw mcp read secrets`_bindings) resolved on the host, injected into step env, and scrubbed from returned stdout/stderr.
+  - `secrets` object: Map of ENV_VAR -> named secret binding (from `sw mcp read secrets_bindings`) resolved on the host, injected into step env, and scrubbed from returned stdout/stderr.
   - `stderr_tail_lines` integer: Trailing stderr lines kept on each step; tail_lines when absent.
   - `stdout_tail_lines` integer: Trailing stdout lines kept on each step; tail_lines when absent.
   - `steps` array: Instead of command, steps: each a command, with env, timeout_seconds and a directory under the scope.
