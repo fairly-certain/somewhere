@@ -243,7 +243,8 @@ function readAttempt(labels?: Record<string, string>): string | undefined {
 }
 
 function sandboxToResource(sb: BoatSandbox, defaultMemMiB: number): Resource {
-  const addr = sb.address ?? sb.ip ?? undefined;
+  const rawAddr = sb.address ?? sb.ip ?? undefined;
+  const addr = rawAddr ? stripHostedUrlToken(rawAddr).cleanUrl : undefined;
   const meta = cleanLabels(sb.labels);
   return {
     id: sb.id,
@@ -519,15 +520,20 @@ class BoatInstance implements ComputeInstance {
     return current;
   }
 
-  private async exposeConfiguredPorts(sb: BoatSandbox, signal?: AbortSignal): Promise<HostedPortInfo[]> {
+  private async exposeConfiguredPorts(
+    sb: BoatSandbox,
+    signal?: AbortSignal,
+    idempotencyPrefix?: string,
+  ): Promise<{ hosted: HostedPortInfo[]; errors: Array<{ port: number; error: string }> }> {
     const ports = this.config.expose_ports;
-    if (!ports?.length || mapBoatState(sb.state).kind !== "running") return [];
+    if (!ports?.length || mapBoatState(sb.state).kind !== "running") return { hosted: [], errors: [] };
     const results = await Promise.allSettled(
-      ports.map(async (port): Promise<HostedPortInfo | undefined> => {
+      ports.map(async (port): Promise<HostedPortInfo> => {
         const res = await this.net.http(DESTINATION, {
           method: "POST",
           path: `/sandboxes/${encodeURIComponent(sb.id)}/host`,
           json: { port, title: `${sb.name}:${port}` },
+          headers: { "Idempotency-Key": `${idempotencyPrefix ?? sb.id}:host:${port}` },
           signal,
         });
         if (res.status >= 200 && res.status < 300) {
@@ -537,17 +543,24 @@ class BoatInstance implements ComputeInstance {
             const { cleanUrl, tokenProtected } = stripHostedUrlToken(rawUrl);
             return { port, url: cleanUrl, token_protected: tokenProtected };
           }
+          throw new Error(`boat.dev /host for port ${port} returned no URL`);
         }
-        return undefined;
+        throw new Error(`boat.dev /host for port ${port} returned HTTP ${res.status}: ${parseError(res).message ?? res.text()}`);
       }),
     );
     const hosted: HostedPortInfo[] = [];
-    for (const settled of results) {
-      if (settled.status === "fulfilled" && settled.value) {
+    const errors: Array<{ port: number; error: string }> = [];
+    for (let i = 0; i < results.length; i++) {
+      const settled = results[i]!;
+      const port = ports[i]!;
+      if (settled.status === "fulfilled") {
         hosted.push(settled.value);
+      } else {
+        const reason = settled.reason;
+        errors.push({ port, error: reason instanceof Error ? reason.message : String(reason) });
       }
     }
-    return hosted;
+    return { hosted, errors };
   }
 
   private async settleAndEnrich(
@@ -555,17 +568,26 @@ class BoatInstance implements ComputeInstance {
     labels: Record<string, string> | undefined,
     signal?: AbortSignal,
     expectedKind?: "running" | "stopped",
+    idempotencyPrefix?: string,
   ): Promise<{ resource: Resource; native: JsonValue }> {
     if (labels) rawSb.labels = { ...labels, ...(rawSb.labels ?? {}) };
     const sb = await this.waitForSandboxSettled(rawSb, signal, expectedKind);
     if (labels) sb.labels = { ...labels, ...(sb.labels ?? {}) };
-    const hosted = await this.exposeConfiguredPorts(sb, signal);
+    const { hosted, errors } = await this.exposeConfiguredPorts(sb, signal, idempotencyPrefix);
     const resource = sandboxToResource(sb, this.defaultMemMiB);
+    const nativeObj: Record<string, JsonValue> = { ...(sb as unknown as Record<string, JsonValue>) };
+    if (typeof nativeObj.address === "string") {
+      nativeObj.address = stripHostedUrlToken(nativeObj.address).cleanUrl;
+    }
     if (hosted.length > 0) {
       resource.address = hosted[0]!.url;
-      return { resource, native: { ...(sb as unknown as Record<string, JsonValue>), hosted_ports: hosted as unknown as JsonValue } };
+      nativeObj.hosted_ports = hosted as unknown as JsonValue;
     }
-    return { resource, native: sb as unknown as JsonValue };
+    if (errors.length > 0) {
+      nativeObj.hosted_port_errors = errors as unknown as JsonValue;
+      nativeObj.port_exposure_status = hosted.length > 0 ? "partial" : "failed";
+    }
+    return { resource, native: nativeObj };
   }
 
   async allocate(cx: AllocateContext, request: AllocateRequest): Promise<AllocationReceipt> {
@@ -579,7 +601,7 @@ class BoatInstance implements ComputeInstance {
             .withAction("create")
             .withResource(name);
         }
-        const { resource, native } = await this.settleAndEnrich(byKey, undefined, cx.signal);
+        const { resource, native } = await this.settleAndEnrich(byKey, undefined, cx.signal, undefined, cx.key);
         return { action: "create", resource, repeated: true, native };
       }
     } catch (err) {
@@ -590,7 +612,7 @@ class BoatInstance implements ComputeInstance {
     const payload: Record<string, unknown> = {
       name,
       type: memoryMiBToBoatType(request.spec.memory_mib, this.config.size),
-      ttlSeconds: Math.max(60, Math.round(cx.ttlSeconds ?? this.defaultTtlSeconds)),
+      ttlSeconds: this.resolveTtlSeconds(cx, request.lease_until),
       labels,
       ...(this.config.from ? { from: this.config.from } : {}),
     };
@@ -598,7 +620,7 @@ class BoatInstance implements ComputeInstance {
     const res = await this.sendWrite("create", cx.key, "POST", "/sandboxes", payload, cx.signal);
     if (res.status === 201 || res.status === 200 || res.status === 202) {
       const data = res.json<{ sandbox?: BoatSandbox } & BoatSandbox>();
-      const { resource, native } = await this.settleAndEnrich(data.sandbox ?? data, labels, cx.signal);
+      const { resource, native } = await this.settleAndEnrich(data.sandbox ?? data, labels, cx.signal, undefined, cx.key);
       return { action: "create", resource, repeated: isReplayed(res), native };
     }
     const errBody = parseError(res);
@@ -1168,7 +1190,7 @@ class BoatInstance implements ComputeInstance {
       if (res.status === 200 || res.status === 201 || res.status === 202) {
         const rawSb = unwrapSandbox(res.json<unknown>());
         if (!rawSb) throw new OutcomeUnknown("restore", "boat.dev returned an empty sandbox body on restore");
-        const { resource, native } = await this.settleAndEnrich(rawSb, labels, cx.signal);
+        const { resource, native } = await this.settleAndEnrich(rawSb, labels, cx.signal, undefined, cx.key);
         return { action: "restore", capture: request.capture, resource, repeated: isReplayed(res), native };
       }
       const errBody = parseError(res);
@@ -1449,7 +1471,13 @@ class BoatInstance implements ComputeInstance {
     if (!found) {
       throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no sandbox ${machine}`).withAction("preview").withResource(machine);
     }
-    const res = await this.net.http(DESTINATION, { method: "POST", path: `/sandboxes/${encodeURIComponent(found.id)}/host`, json: { port, title: `${found.name}:${port}` }, signal: cx.signal });
+    const res = await this.net.http(DESTINATION, {
+      method: "POST",
+      path: `/sandboxes/${encodeURIComponent(found.id)}/host`,
+      json: { port, title: `${found.name}:${port}` },
+      headers: { "Idempotency-Key": `preview:${this.instanceId}:${found.id}:${port}` },
+      signal: cx.signal,
+    });
     if (res.status < 200 || res.status >= 300) {
       throw new Refusal(Reason.SW_PROVIDER_FAILED, `boat.dev /host returned HTTP ${res.status}`).withAction("preview").withResource(machine);
     }

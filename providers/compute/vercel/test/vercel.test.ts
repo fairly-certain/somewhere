@@ -13,6 +13,7 @@ import {
   SW_META_OWNER_DAEMON,
   SW_META_REAP_ACTION,
   formatEconomicsSummary,
+  OutcomeUnknown,
   Reason,
   Refusal,
   selectPriceTier,
@@ -285,5 +286,90 @@ describe("provider-vercel manifest, lifecycle, and economics", () => {
       await mock.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("never coerces null/signalled command exitCode to 0 and returns unavailable coverage on inventory failures", async () => {
+    const rawResp = (status: number, text: string): HttpResponse => ({
+      status,
+      headers: [],
+      body: new TextEncoder().encode(text),
+      text: () => text,
+      json: <T>() => JSON.parse(text) as T,
+      header: () => undefined,
+    });
+
+    const runningSb = {
+      name: "vm-sig",
+      status: "running",
+      currentSessionId: "sess_1",
+      vcpus: 2,
+      memory: 4096,
+      metadata: { "sw.managed": "true", "sw.instance": "vercel-f" },
+    };
+
+    let invMode = "bad-envelope";
+    let waitBody: Record<string, unknown> = { command: { id: "cmd_1", exitCode: null } };
+
+    const fakeNet = {
+      async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+        if (req.method === "GET" && req.path.startsWith("/v2/sandboxes?")) {
+          if (invMode === "bad-envelope") return rawResp(200, JSON.stringify({ data: [runningSb] }));
+          if (invMode === "truncated") return rawResp(200, '{"sandboxes":[');
+          if (invMode === "500") return rawResp(500, '{"error":"vercel api outage"}');
+          return rawResp(200, JSON.stringify({ sandboxes: [runningSb] }));
+        }
+        if (req.method === "POST" && req.path.includes("/sessions/sess_1/cmd")) {
+          return rawResp(200, JSON.stringify({ command: { id: "cmd_1" } }));
+        }
+        if (req.method === "GET" && req.path.includes("/cmd/cmd_1/logs")) {
+          return rawResp(200, "");
+        }
+        if (req.method === "GET" && req.path.includes("/cmd/cmd_1")) {
+          return rawResp(200, JSON.stringify(waitBody));
+        }
+        return rawResp(404, '{"error":"unhandled"}');
+      },
+    } as unknown as Net;
+
+    const app = createVercelProvider();
+    const inst = await app.spec.configure(
+      { team_id: "team_1", project_id: "prj_1", vcpus: 2 },
+      { instance: "vercel-f", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
+    );
+    const readCx = { instance: "vercel-f", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal };
+
+    // 1. Inventory envelope & 500 safety -> structured unavailable coverage (never bare Error or empty complete:true).
+    for (const m of ["bad-envelope", "truncated", "500"]) {
+      invMode = m;
+      const page = await inst.list(readCx, { names: [] });
+      expect(page.resources).toEqual([]);
+      expect(page.coverage).toMatchObject([{ scope: "inventory", status: "unavailable", complete: false }]);
+      expect(page.coverage[0]?.detail).toBeTruthy();
+    }
+
+    invMode = "ok";
+    const fx = (key: string) => ({
+      attempt: { operation: key, restart: 0, fence: 1 },
+      key,
+      daemon: {},
+      capability: "exec",
+      signal: new AbortController().signal,
+    });
+    const sink = { stdout: async () => {}, stderr: async () => {}, truncated: () => {} };
+
+    // 2. Null exitCode without signal -> OutcomeUnknown (never Ran.exited(0)).
+    waitBody = { command: { id: "cmd_1", exitCode: null, status: "killed" } };
+    await expect(
+      inst.run!(fx("k-null"), { machine: "vm-sig", argv: ["sleep", "5"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" }, sink),
+    ).rejects.toBeInstanceOf(OutcomeUnknown);
+
+    // 3. Signalled exitCode (SIGKILL) -> non-zero 137 (never 0).
+    waitBody = { command: { id: "cmd_1", exitCode: null, signal: "SIGKILL" } };
+    const sigRan = await inst.run!(
+      fx("k-sig"),
+      { machine: "vm-sig", argv: ["sleep", "5"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" },
+      sink,
+    );
+    expect(sigRan).toEqual({ kind: "exited", status: 137 });
   });
 });

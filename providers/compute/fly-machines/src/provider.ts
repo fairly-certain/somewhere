@@ -208,7 +208,14 @@ class FlyMachines implements ComputeInstance {
       currency: "USD",
       billing_model: "payg" as const,
       source: "provider_default" as const,
-      tiers: [],
+      as_of: "2026-11-28",
+      tiers: [
+        { size: "shared-cpu-1x", vcpu: 1, memory_mib: 256, running_usd_per_hour: 0.0027, stopped_usd_per_day: 0, available: true },
+        { size: "shared-cpu-2x", vcpu: 2, memory_mib: 1024, running_usd_per_hour: 0.0091, stopped_usd_per_day: 0, available: true },
+        { size: "shared-cpu-4x", vcpu: 4, memory_mib: 4096, running_usd_per_hour: 0.0323, stopped_usd_per_day: 0, available: true },
+        { size: "performance-2x", vcpu: 2, memory_mib: 4096, running_usd_per_hour: 0.0861, stopped_usd_per_day: 0, available: true },
+        { size: "performance-4x", vcpu: 4, memory_mib: 8192, running_usd_per_hour: 0.1722, stopped_usd_per_day: 0, available: true },
+      ],
       notes: "Fly bills for the enrolled Machines and any attached storage. Check your Fly account for rates and allowances.",
     };
   }

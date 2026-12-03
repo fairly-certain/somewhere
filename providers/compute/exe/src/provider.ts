@@ -6,6 +6,7 @@
  * injected by the broker).
  */
 import { createHash } from "node:crypto";
+import { posix } from "node:path";
 import {
   admitRestoreInto,
   admitVerb,
@@ -23,9 +24,12 @@ import {
   SW_META_REAP_ACTION,
   FoundResult,
   inferResidencyFromRegion,
+  invalidUpstreamEnvelope,
   isOwnedMachine,
+  mapUpstreamHttpError,
   NetError,
   OutcomeUnknown,
+  parseUpstreamJson,
   Ran,
   readBenchmarkNote,
   readForgeMeta,
@@ -148,6 +152,14 @@ function slugify(raw: string, maxLen = 20): string {
 }
 
 /** Formats a DNS-safe exe.dev VM name (lowercase alphanumeric + hyphen). */
+/** Validates a relative `under_home` working directory so it cannot escape `$HOME`. */
+export function isAllowedUnderHome(underHome: string): boolean {
+  if (typeof underHome !== "string" || underHome.length === 0 || underHome.includes("\0")) return false;
+  if (underHome.startsWith("/") || underHome.startsWith("~")) return false;
+  const cwd = `/root/${underHome}`;
+  return posix.normalize(cwd) === cwd && (cwd === "/root" || cwd.startsWith("/root/"));
+}
+
 export function normalizeExeVmName(raw: string): string {
   const cleaned = raw.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
   const prefixed = /^[a-z]/.test(cleaned) ? cleaned : `fg-${cleaned}`;
@@ -488,10 +500,21 @@ class ExeInstance implements ComputeInstance {
   private async listAllVms(signal?: AbortSignal): Promise<{ all: ExeVm[]; owned: ExeVm[]; snapshots: ExeVm[] }> {
     const res = await this.execApi("inventory", "ls --json", { signal });
     if (res.status !== 200) {
-      throw new Refusal(Reason.SW_PROVIDER_FAILED, `exe.dev ls --json failed (${res.status}): ${parseExeError(res)}`);
+      throw mapUpstreamHttpError(res, { provider: "exe", action: "inventory", isWrite: false });
     }
-    const parsed = res.json<{ vms?: ExeVm[] }>();
-    const all = Array.isArray(parsed.vms) ? parsed.vms : [];
+    const parsed = parseUpstreamJson<unknown>(res, {
+      provider: "exe",
+      action: "inventory",
+      isWrite: false,
+    });
+    if (!parsed || typeof parsed !== "object" || !Array.isArray((parsed as { vms?: unknown }).vms)) {
+      throw invalidUpstreamEnvelope(res, "{ vms: [...] }", {
+        provider: "exe",
+        action: "inventory",
+        isWrite: false,
+      });
+    }
+    const all = (parsed as { vms: ExeVm[] }).vms;
     return {
       all,
       owned: all.filter((v) => this.isOwned(v)),
@@ -542,13 +565,21 @@ class ExeInstance implements ComputeInstance {
   }
 
   async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
-    const { owned } = await this.listAllVms(cx.signal);
-    const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
-    const filtered = wanted ? owned.filter((v) => wanted.has(vmLogicalName(v)) || wanted.has(v.vm_name)) : owned;
-    return {
-      resources: filtered.map((v) => this.toResource(v)),
-      coverage: [{ scope: "inventory", status: "checked", complete: true }],
-    };
+    try {
+      const { owned } = await this.listAllVms(cx.signal);
+      const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
+      const filtered = wanted ? owned.filter((v) => wanted.has(vmLogicalName(v)) || wanted.has(v.vm_name)) : owned;
+      return {
+        resources: filtered.map((v) => this.toResource(v)),
+        coverage: [{ scope: "inventory", status: "checked", complete: true }],
+      };
+    } catch (err) {
+      if (err instanceof Refusal && err.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED) throw err;
+      return {
+        resources: [],
+        coverage: [{ scope: "inventory", status: "unavailable", complete: false, detail: err instanceof Error ? err.message : String(err) }],
+      };
+    }
   }
 
   async allocate(cx: AllocateContext, request: AllocateRequest): Promise<AllocationReceipt> {
@@ -841,6 +872,16 @@ class ExeInstance implements ComputeInstance {
     const envPrefix = Object.entries(envMap).map(([k, v]) => `${k}=${shellQuote(v)}`).join(" ");
     const cmdParts = request.argv.map(shellQuote).join(" ");
     const baseCmd = envPrefix ? `env ${envPrefix} ${cmdParts}` : cmdParts;
+    if (typeof request.dir === "object" && "under_home" in request.dir) {
+      if (!isAllowedUnderHome(request.dir.under_home)) {
+        throw new Refusal(
+          Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
+          `invalid working directory under_home: ${request.dir.under_home}`,
+        )
+          .withAction("exec")
+          .withResource(request.machine);
+      }
+    }
     const cdPrefix =
       request.dir === "home"
         ? 'cd "${HOME:-.}" && '

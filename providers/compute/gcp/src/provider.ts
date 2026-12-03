@@ -1379,7 +1379,7 @@ class GcpComputeInstance implements ComputeInstance {
         return {
           holds: false,
           detail: "Google Compute Engine rejected the OAuth bearer token (401 unauthorized)",
-          fix: "Run `gcloud auth login` (or `forge gcloud login`) to refresh host Google Cloud credentials.",
+          fix: "Run `gcloud auth login` (or `sw admin accounts login gcloud`) to refresh host Google Cloud credentials.",
         };
       }
       if (res.status !== 200) {

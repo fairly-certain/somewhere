@@ -1,10 +1,15 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { HttpResponse, Net } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 import {
   attemptKeyToRequestId,
   createGcpProvider,
   DEFAULT_GCP_BASE,
   sanitizeGceLabel,
 } from "../src/provider.ts";
+import { startMockGcp } from "./mock-gcp.ts";
 
 describe("provider-gcp manifest, UUIDv4 requestId, and GCE labels", () => {
   test("declares gcp-compute HTTPS destination with gcp_bearer credential", () => {
@@ -37,5 +42,129 @@ describe("provider-gcp manifest, UUIDv4 requestId, and GCE labels", () => {
     expect(uuid).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     expect(attemptKeyToRequestId("0123456789abcdef0123456789abcdef")).toBe(uuid);
     expect(sanitizeGceLabel("GCP.Prod/Eu-West")).toBe("gcp-prod-eu-west");
+  });
+
+  test("full GCE lifecycle against mock-gcp: checkReady, allocate, list, start, stop, capture, restore, retire, delete, lookup, and 401 remediation", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sw-gcp-lifecycle-"));
+    const stateDir = join(dir, "state");
+    const mock = await startMockGcp(dir, 0);
+    try {
+      const makeNet = (token: string): Net =>
+        ({
+          async http(
+            _dest: string,
+            req: { method: string; path: string; json?: unknown; headers?: Record<string, string> },
+          ): Promise<HttpResponse> {
+            const resp = await fetch(`${mock.baseUrl}${req.path}`, {
+              method: req.method,
+              headers: {
+                Authorization: `Bearer ${token}`,
+                ...(req.json !== undefined ? { "Content-Type": "application/json" } : {}),
+                ...(req.headers ?? {}),
+              },
+              body: req.json !== undefined ? JSON.stringify(req.json) : undefined,
+              tls: { rejectUnauthorized: false },
+            } as RequestInit);
+            const buf = new Uint8Array(await resp.arrayBuffer());
+            const hdrs: Array<[string, string]> = [];
+            resp.headers.forEach((v, k) => hdrs.push([k, v]));
+            return {
+              status: resp.status,
+              headers: hdrs,
+              body: buf,
+              text: () => Buffer.from(buf).toString("utf8"),
+              json: <T>() => JSON.parse(Buffer.from(buf).toString("utf8")) as T,
+              header: (name: string) => resp.headers.get(name) ?? undefined,
+            };
+          },
+        }) as unknown as Net;
+
+      const app = createGcpProvider({ base: mock.baseUrl });
+      const clock = { now: () => new Date("2026-11-28T00:00:00Z"), isManual: () => true };
+      const inst = await app.spec.configure(
+        { project: "demo-proj", zone: "europe-west1-b", state_dir: stateDir },
+        { instance: "gcp-test", clock, net: makeNet(mock.token) },
+      );
+
+      // 1. Readiness with valid token holds; with invalid token prints `sw admin accounts login gcloud` remediation.
+      const readyOk = await inst.checkReady!("api");
+      expect(readyOk.holds).toBe(true);
+
+      const badAuthInst = await app.spec.configure(
+        { project: "demo-proj", zone: "europe-west1-b", state_dir: stateDir },
+        { instance: "gcp-test", clock, net: makeNet("ya29.wrong_token") },
+      );
+      const readyBad = await badAuthInst.checkReady!("api");
+      expect(readyBad.holds).toBe(false);
+      expect(readyBad.fix).toContain("sw admin accounts login gcloud");
+      expect(readyBad.fix).not.toContain("forge gcloud login");
+
+      const readCx = { instance: "gcp-test", clock, signal: new AbortController().signal };
+      const fx = (key: string) => ({
+        attempt: { operation: key, restart: 0, fence: 1 },
+        key,
+        daemon: { id: "dmn_gcp" },
+        capability: "test",
+        signal: new AbortController().signal,
+        metadata: {},
+      });
+
+      // 2. Allocate -> list -> start -> stop
+      const alloc = await inst.allocate!(fx("k-gcp-alloc"), { name: "gce-vm-1", spec: { memory_mib: 4096 } });
+      expect(alloc.resource.name).toBe("gce-vm-1");
+      expect(alloc.resource.state.kind).toBe("stopped");
+
+      const inv1 = await inst.list(readCx, { names: [] });
+      expect(inv1.resources.map((r) => r.name)).toEqual(["gce-vm-1"]);
+
+      const started = await inst.start!(fx("k-gcp-start"), {
+        resource: "gce-vm-1",
+        generation: alloc.resource.generation,
+      });
+      expect(started.resource.state.kind).toBe("running");
+      expect(started.changed).toBe(true);
+
+      const stopped = await inst.stop!(fx("k-gcp-stop"), {
+        resource: "gce-vm-1",
+        generation: started.resource.generation,
+      });
+      expect(stopped.resource.state.kind).toBe("stopped");
+      expect(stopped.changed).toBe(true);
+
+      // 3. Capture -> restore into new -> retire
+      const cap = await inst.capture!(fx("k-gcp-cap"), {
+        resource: "gce-vm-1",
+        generation: stopped.resource.generation,
+      });
+      expect(cap.capture).toMatch(/^snap-/);
+
+      const restored = await inst.restore!(fx("k-gcp-restore"), {
+        capture: cap.capture,
+        into: { new: { name: "gce-vm-2", spec: { memory_mib: 4096 } } },
+      });
+      expect(restored.resource.name).toBe("gce-vm-2");
+
+      const retired = await inst.retire!(fx("k-gcp-retire"), {
+        capture: cap.capture,
+        resource: "gce-vm-1",
+      });
+      expect(retired.action).toBe("retire");
+
+      // 4. Lookup replays allocate cleanly, then delete both VMs
+      const allocLook = await inst.lookup!(fx("k-gcp-alloc"), {
+        verb: "allocate",
+        request: { name: "gce-vm-1", spec: { memory_mib: 4096 } },
+      });
+      expect(allocLook.kind).toBe("completed");
+
+      await inst.delete!(fx("k-gcp-del-1"), { id: alloc.resource.id, generation: stopped.resource.generation });
+      await inst.delete!(fx("k-gcp-del-2"), { id: restored.resource.id, generation: restored.resource.generation });
+
+      const invEnd = await inst.list(readCx, { names: [] });
+      expect(invEnd.resources).toEqual([]);
+    } finally {
+      await mock.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -17,9 +17,12 @@ import {
   SW_META_ATTEMPT,
   FoundResult,
   inferResidencyFromRegion,
+  invalidUpstreamEnvelope,
   isOwnedMachine,
+  mapUpstreamHttpError,
   NetError,
   OutcomeUnknown,
+  parseUpstreamJson,
   Ran,
   readBenchmarkNote,
   readForgeMeta,
@@ -307,12 +310,22 @@ class VercelInstance implements ComputeInstance {
       signal,
     });
     if (res.notModified) return { owned: [], all: [], etag: res.etag, notModified: true };
-    if (res.status === 401) {
-      throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "Vercel rejected VERCEL_TOKEN (HTTP 401)").withAction("inventory");
+    if (res.status !== 200) {
+      throw mapUpstreamHttpError(res.response, { provider: "vercel", action: "inventory", isWrite: false });
     }
-    if (res.status !== 200) throw new Error(parseError(res.response).message);
-    const payload = res.response.json<{ sandboxes?: VercelSandboxRecord[] }>();
-    const all = (payload.sandboxes ?? []).map((sb) => {
+    const payload = parseUpstreamJson<unknown>(res.response, {
+      provider: "vercel",
+      action: "inventory",
+      isWrite: false,
+    });
+    if (!payload || typeof payload !== "object" || !Array.isArray((payload as { sandboxes?: unknown }).sandboxes)) {
+      throw invalidUpstreamEnvelope(res.response, "{ sandboxes: [...] }", {
+        provider: "vercel",
+        action: "inventory",
+        isWrite: false,
+      });
+    }
+    const all = (payload as { sandboxes: VercelSandboxRecord[] }).sandboxes.map((sb) => {
       const cachedRoutes = this.routesByName.get(sb.name);
       const cachedMeta = !sb.metadata ? this.metadataByName.get(sb.name) : undefined;
       return {
@@ -427,22 +440,30 @@ class VercelInstance implements ComputeInstance {
   }
 
   async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
-    const { owned, etag, notModified } = await this.listSandboxes(cx.signal, query.if_none_match);
-    if (notModified) {
+    try {
+      const { owned, etag, notModified } = await this.listSandboxes(cx.signal, query.if_none_match);
+      if (notModified) {
+        return {
+          resources: [],
+          coverage: [{ scope: "inventory", status: "checked", complete: true }],
+          ...(etag ? { etag } : {}),
+          not_modified: true,
+        };
+      }
+      const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
+      const filtered = wanted ? owned.filter((sb) => wanted.has(sb.name)) : owned;
       return {
-        resources: [],
+        resources: filtered.map((sb) => sandboxToResource(sb, this.defaultMemMiB)),
         coverage: [{ scope: "inventory", status: "checked", complete: true }],
         ...(etag ? { etag } : {}),
-        not_modified: true,
+      };
+    } catch (err) {
+      if (err instanceof Refusal && err.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED) throw err;
+      return {
+        resources: [],
+        coverage: [{ scope: "inventory", status: "unavailable", complete: false, detail: err instanceof Error ? err.message : String(err) }],
       };
     }
-    const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
-    const filtered = wanted ? owned.filter((sb) => wanted.has(sb.name)) : owned;
-    return {
-      resources: filtered.map((sb) => sandboxToResource(sb, this.defaultMemMiB)),
-      coverage: [{ scope: "inventory", status: "checked", complete: true }],
-      ...(etag ? { etag } : {}),
-    };
   }
 
   async allocate(cx: AllocateContext, request: AllocateRequest): Promise<AllocationReceipt> {
@@ -731,7 +752,48 @@ class VercelInstance implements ComputeInstance {
       }
       throw new OutcomeUnknown("exec", err instanceof Error ? err.message : String(err));
     }
-    const exitCode = waitRes.json<{ command?: { exitCode?: number } }>().command?.exitCode ?? 0;
+    if (waitRes.status !== 200) {
+      const mapped = mapUpstreamHttpError(waitRes, {
+        provider: "vercel",
+        action: "exec",
+        resource: machineName ?? sessionId,
+        isWrite: true,
+        bytesSent: true,
+      });
+      if (mapped instanceof OutcomeUnknown || mapped instanceof Refusal) throw mapped;
+      throw new OutcomeUnknown("exec", mapped.message);
+    }
+    const waitPayload = parseUpstreamJson<{
+      command?: { exitCode?: number | null; signal?: number | string | null; status?: string };
+    }>(waitRes, {
+      provider: "vercel",
+      action: "exec",
+      resource: machineName ?? sessionId,
+      isWrite: true,
+    });
+    const cmdInfo = waitPayload.command;
+    let exitCode: number;
+    if (typeof cmdInfo?.signal === "number" && Number.isInteger(cmdInfo.signal) && cmdInfo.signal > 0) {
+      exitCode = 128 + cmdInfo.signal;
+    } else if (typeof cmdInfo?.signal === "string" && cmdInfo.signal.trim().length > 0) {
+      const sigMap: Record<string, number> = {
+        SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6,
+        SIGBUS: 7, SIGFPE: 8, SIGKILL: 9, SIGSEGV: 11, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15,
+      };
+      const normalized = cmdInfo.signal.trim().toUpperCase();
+      const sigNum = sigMap[normalized] ?? sigMap[`SIG${normalized}`];
+      if (sigNum === undefined) {
+        throw new OutcomeUnknown("exec", `Vercel command terminated by signal ${cmdInfo.signal}`);
+      }
+      exitCode = 128 + sigNum;
+    } else if (typeof cmdInfo?.exitCode === "number" && Number.isInteger(cmdInfo.exitCode)) {
+      exitCode = cmdInfo.exitCode;
+    } else {
+      throw new OutcomeUnknown(
+        "exec",
+        `Vercel /cmd wait returned no exitCode (exitCode=${String(cmdInfo?.exitCode)}, status=${cmdInfo?.status ?? "unknown"})`,
+      );
+    }
     const logRes = await this.net.http(DESTINATION, {
       method: "GET",
       path: `/v2/sandboxes/sessions/${encodeURIComponent(sessionId)}/cmd/${encodeURIComponent(cid)}/logs${this.qs()}`,

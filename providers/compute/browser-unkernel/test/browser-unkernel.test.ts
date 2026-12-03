@@ -193,4 +193,58 @@ describe("browser-unkernel compute provider", () => {
     h.clientToServer.end();
     await h.done;
   });
+
+  test("never coerces signalled or null exit_code to Ran.exited(0)", async () => {
+    const spaces = [
+      { id: "browser/tab-1", name: "tab-1", state: "running", visibility: "visible", distro: "alpine", boot_ms: 200 },
+    ];
+    let execResponse: Record<string, unknown> = { exit_code: null, signal: 9, stdout_b64: "", stderr_b64: "" };
+    const h = startHarness((req) => {
+      if (req.request.path === "/v1/spaces") {
+        return { status: 200, body: { spaces, count: spaces.length } };
+      }
+      if (req.request.path === "/v1/spaces/tab-1/exec") {
+        return { status: 200, body: execResponse };
+      }
+      return { status: 404, body: { error: "not_found" } };
+    });
+
+    h.send({ id: 1, method: "hello", params: { protocol: { min: 2, max: 2 } } });
+    await h.waitForId(1);
+    h.send({ id: 2, method: "instance.configure", params: { instance: "browser", configuration: {} } });
+    await h.waitForId(2);
+
+    const runWith = (id: number, key: string) => {
+      h.send({
+        id,
+        method: "executor.run",
+        params: {
+          instance: "browser",
+          op: {
+            attempt: { operation: key, restart: 0, fence: 1 },
+            key: deriveAttemptKey(key, 0),
+            daemon: { id: "dmn_01TEST" },
+            capability: "workspace.run.v1",
+          },
+          request: { machine: "tab-1", argv: ["sleep", "10"], dir: "home", timeout: "PT10S" },
+        },
+      });
+      return h.waitForId(id);
+    };
+
+    // 1. Numeric signal (SIGKILL=9) with exit_code: null -> non-zero POSIX signalled status (137), never 0.
+    execResponse = { exit_code: null, signal: 9, stdout_b64: "", stderr_b64: "" };
+    const sigRes = await runWith(20, "op_SIGKILL");
+    expect(sigRes.error).toBeUndefined();
+    expect(sigRes.result).toEqual({ ran: { exit: 137, truncated: false } });
+
+    // 2. Null exit_code with no signal -> OutcomeUnknown error (SW_OUTCOME_UNKNOWN), never exit 0.
+    execResponse = { exit_code: null, signal: null, stdout_b64: "", stderr_b64: "" };
+    const nullRes = await runWith(21, "op_NULL");
+    expect(nullRes.error).toBeDefined();
+    expect((nullRes.error as { data?: Record<string, unknown> } | undefined)?.data?.code).toBe("outcome_unknown");
+
+    h.clientToServer.end();
+    await h.done;
+  });
 });

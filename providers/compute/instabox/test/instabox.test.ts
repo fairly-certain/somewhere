@@ -209,10 +209,40 @@ describe("instabox provider", () => {
     expect(await inst.accountIdentity!(readCx())).toEqual({ kind: "instabox", accountId: "org_mock" });
   });
 
-  test("economics prices a paid workspace per vCPU and GiB", async () => {
+  test("economics prices a paid workspace per vCPU and GiB and populates data_locality", async () => {
     const inst = await instance({}, { tier: "pro", maxMachines: 500 });
     const econ = await inst.economics!(readCx());
     expect(econ.billing_model).toBe("payg");
     expect(econ.tiers[0]?.running_usd_per_hour).toBe(0.034);
+    expect(econ.data_locality).toEqual({ residency: "us", jurisdiction: "us_entity" });
+  });
+
+  test("list() returns structured unavailable coverage on 5xx, transport errors, truncated JSON, and unexpected 200 envelopes", async () => {
+    const rawResp = (status: number, text: string): HttpResponse => ({
+      status,
+      headers: [],
+      body: new TextEncoder().encode(text),
+      text: () => text,
+      json: <T>() => JSON.parse(text) as T,
+      header: () => undefined,
+    });
+    let mode = "500";
+    const flakyNet = {
+      async http(): Promise<HttpResponse> {
+        if (mode === "throw") throw new Error("connection reset");
+        if (mode === "500") return rawResp(500, '{"error":{"message":"backend outage"}}');
+        if (mode === "truncated") return rawResp(200, '{"machines":[');
+        return rawResp(200, '{"data":[]}');
+      },
+    } as unknown as Net;
+    const app = createInstaboxProvider({ apiBase: DEFAULT_INSTABOX_API_BASE, operationPollMs: 0 });
+    const inst = await app.spec.configure({}, { instance: INSTANCE, clock, net: flakyNet });
+    for (const m of ["throw", "500", "truncated", "bad-envelope"]) {
+      mode = m;
+      const page = await inst.list(readCx(), { names: [] });
+      expect(page.resources).toEqual([]);
+      expect(page.coverage).toMatchObject([{ scope: "inventory", status: "unavailable", complete: false }]);
+      expect(page.coverage[0]?.detail).toBeTruthy();
+    }
   });
 });

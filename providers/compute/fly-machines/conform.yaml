@@ -1,0 +1,12 @@
+# Conformance configuration for the Fly Machines TypeScript compute provider.
+# Set FLY_API_TOKEN in the environment and configure an enrolled Fly app + machine
+# IDs/versions; sw passes the token to forge-broker so the provider process never
+# holds the raw API token.
+configuration:
+  app: somewhere-conform
+  machines:
+    - id: 1857156b526dd8
+      version: 01HEPA330HZ37A78TK080NAK1M
+
+credentials:
+  fly-machines-api: FLY_API_TOKEN

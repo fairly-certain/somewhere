@@ -141,3 +141,12 @@ test("recovery waits while the old state and an unexpired lease are both visible
   expect(await instance.lookup(cx, attempt)).toMatchObject({ kind: "pending" });
   expect(api.requests.every((request) => request.startsWith("GET "))).toBe(true);
 });
+
+test("economics() reports non-empty Fly Machines price tiers", async () => {
+  const { provider } = fixture();
+  const instance = await provider();
+  const econ = await instance.economics();
+  expect(econ.billing_model).toBe("payg");
+  expect(econ.tiers.length).toBeGreaterThan(0);
+  expect(econ.tiers.every((t) => t.memory_mib > 0 && t.running_usd_per_hour > 0)).toBe(true);
+});

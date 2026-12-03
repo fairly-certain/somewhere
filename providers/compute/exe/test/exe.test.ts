@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   createExeProvider,
   encodeExeComment,
+  isAllowedUnderHome,
   isTagScopedKeyError,
   normalizeExeVmName,
   parseExeComment,
@@ -1039,6 +1040,67 @@ describe("provider-exe manifest, framing, and lifecycle", () => {
       expect(cap2.capture).toContain("fgsnap-exe-");
       expect(recordedExecs.some((c) => c.startsWith("ssh "))).toBe(false);
       expect(recordedExecs.some((c) => c.startsWith("pause fgsnap-exe-"))).toBe(true);
+    } finally {
+      mock.stop();
+    }
+  });
+
+  test("rejects traversal/absolute under_home paths in run() and degrades unreachable or malformed inventory to unavailable coverage", async () => {
+    expect(isAllowedUnderHome("repo")).toBe(true);
+    expect(isAllowedUnderHome("work/app/src")).toBe(true);
+    expect(isAllowedUnderHome("../etc")).toBe(false);
+    expect(isAllowedUnderHome("sub/../../etc")).toBe(false);
+    expect(isAllowedUnderHome("/etc/passwd")).toBe(false);
+    expect(isAllowedUnderHome("~/escape")).toBe(false);
+    expect(isAllowedUnderHome("")).toBe(false);
+    expect(isAllowedUnderHome("a\0b")).toBe(false);
+
+    const token = "exe1.hardening-token";
+    const mock = startMockExeServer({ token, region: "fra" });
+    try {
+      const app = createExeProvider({ base: mock.baseUrl });
+      const inst = await app.spec.configure(
+        { cpu: 2, memory_gib: 8, disk_gib: 25, region: "fra" },
+        makeSetupCtx("exe", makeNet(mock.baseUrl, token)),
+      );
+      const alloc = await inst.allocate!(makeEffectCtx("k-cwd-alloc"), { name: "cwd-box", spec: {} });
+      await inst.start!(makeEffectCtx("k-cwd-start"), { resource: "cwd-box", generation: alloc.resource.generation });
+
+      const sink: RunOutputWriter = { stdout: async () => {}, stderr: async () => {}, truncated: () => {} };
+      const cmdsBefore = mock.commands.length;
+      for (const badDir of ["../etc", "sub/../escape", "/etc", "~/other"]) {
+        await expect(
+          inst.run!(
+            makeEffectCtx(`k-cwd-bad-${badDir}`),
+            { machine: "cwd-box", argv: ["pwd"], dir: { under_home: badDir }, timeoutMs: 5_000, timeoutRaw: "PT5S" },
+            sink,
+          ),
+        ).rejects.toMatchObject({ reason: "SW_PROVIDER_ACTION_UNSUPPORTED" });
+      }
+      // Refused before any ssh command was sent.
+      expect(mock.commands.slice(cmdsBefore).some((c) => c.startsWith("ssh "))).toBe(false);
+
+      // Unreachable, 500, truncated JSON, and malformed 200 envelope -> coverage unavailable (never SW_OUTCOME_UNKNOWN or checked empty).
+      let invMode = "throw";
+      const flakyNet = {
+        async http(): Promise<HttpResponse> {
+          if (invMode === "throw") throw new Error("ECONNREFUSED exe.dev");
+          if (invMode === "500") return makeFakeHttpResponse(500, "internal error");
+          if (invMode === "truncated") return makeFakeHttpResponse(200, '{"vms":[');
+          return makeFakeHttpResponse(200, '{"data":[]}');
+        },
+      } as unknown as Net;
+      const flakyInst = await app.spec.configure(
+        { cpu: 2, memory_gib: 8, disk_gib: 25, region: "fra" },
+        makeSetupCtx("exe", flakyNet),
+      );
+      for (const m of ["throw", "500", "truncated", "bad-envelope"]) {
+        invMode = m;
+        const page = await flakyInst.list(makeReadCtx("exe"), { names: [] });
+        expect(page.resources).toEqual([]);
+        expect(page.coverage).toMatchObject([{ scope: "inventory", status: "unavailable", complete: false }]);
+        expect(page.coverage[0]?.detail).toBeTruthy();
+      }
     } finally {
       mock.stop();
     }

@@ -966,4 +966,129 @@ describe("provider-boat manifest and configuration", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("sends Idempotency-Key on /host, surfaces partial/total port-exposure failures, honors lease_until in allocate(), and redacts _token on sandboxToResource address", async () => {
+    const fixedNow = new Date("2026-11-28T10:00:00Z");
+    const seenHostHeaders: Array<Record<string, string> | undefined> = [];
+    let seenAllocTtl: number | undefined;
+    let hostMode: "partial" | "total-fail" | "preview-ok" = "partial";
+
+    const fakeNet = {
+      async http(
+        _dest: string,
+        req: { method: string; path: string; json?: Record<string, unknown>; headers?: Record<string, string> },
+      ): Promise<HttpResponse> {
+        const mk = (status: number, body: unknown): HttpResponse => {
+          const text = JSON.stringify(body);
+          return {
+            status,
+            headers: [],
+            body: new TextEncoder().encode(text),
+            text: () => text,
+            json: <T>() => body as T,
+            header: () => undefined,
+          };
+        };
+        if (req.method === "GET" && req.path.startsWith("/sandboxes")) {
+          return mk(200, {
+            sandboxes: [
+              {
+                id: "bx_tok",
+                name: "boat-tok",
+                state: "running",
+                memoryGB: 4,
+                address: "https://bx-tok-3000.on.boat.dev?_token=leak_me_not",
+                labels: { "sw.managed": "true", "sw.instance": "boat-h" },
+              },
+            ],
+          });
+        }
+        if (req.method === "POST" && req.path === "/sandboxes") {
+          seenAllocTtl = req.json?.ttlSeconds as number | undefined;
+          return mk(201, {
+            id: "bx_h1",
+            name: String(req.json?.name ?? "boat-h1"),
+            state: "running",
+            memoryGB: 4,
+            address: "https://bx-h1-3000.on.boat.dev?_token=secret_alloc_tok",
+          });
+        }
+        if (req.method === "POST" && req.path.endsWith("/host")) {
+          seenHostHeaders.push(req.headers);
+          const port = Number(req.json?.port ?? 3000);
+          if (hostMode === "total-fail" || (hostMode === "partial" && port === 4000)) {
+            return mk(500, { error: "edge_down", message: `port ${port} failed` });
+          }
+          return mk(200, { ok: true, url: `https://bx-${port}.on.boat.dev?_token=host_secret` });
+        }
+        return mk(404, { error: "not_found" });
+      },
+    } as unknown as Net;
+
+    const app = createBoatProvider();
+    const inst = await app.spec.configure(
+      { size: "small", expose_ports: [3000, 4000] },
+      { instance: "boat-h", clock: { now: () => fixedNow, isManual: () => true }, net: fakeNet },
+    );
+
+    // 1. Inventory redacts _token on sandboxToResource address.
+    const listed = await inst.list(
+      { instance: "boat-h", clock: { now: () => fixedNow, isManual: () => true }, signal: new AbortController().signal },
+      { names: [] },
+    );
+    expect(listed.resources[0]?.address).toBe("https://bx-tok-3000.on.boat.dev");
+    expect(JSON.stringify(listed)).not.toContain("leak_me_not");
+
+    // 2. allocate() honors lease_until (45 min = 2700s), sends Idempotency-Key on /host, and surfaces partial port errors.
+    hostMode = "partial";
+    const partialAlloc = await inst.allocate!(
+      {
+        attempt: { operation: "op-lease", restart: 0, fence: 1 },
+        key: "k-lease-1",
+        daemon: {},
+        capability: "machine.create.v1",
+        signal: new AbortController().signal,
+        metadata: {},
+      },
+      { name: "boat-lease", spec: { memory_mib: 4096 }, lease_until: "2026-11-28T10:45:00Z" },
+    );
+    expect(seenAllocTtl).toBe(2700);
+    expect(seenHostHeaders.length).toBe(2);
+    expect(seenHostHeaders.every((h) => Boolean(h?.["Idempotency-Key"]))).toBe(true);
+    const partialNative = partialAlloc.native as Record<string, unknown>;
+    expect(partialNative.port_exposure_status).toBe("partial");
+    expect(partialNative.hosted_port_errors).toEqual([
+      expect.objectContaining({ port: 4000 }),
+    ]);
+
+    // 3. Total port-exposure failure surfaces port_exposure_status="failed" and hosted_port_errors (and redacts _token).
+    hostMode = "total-fail";
+    const failAlloc = await inst.allocate!(
+      {
+        attempt: { operation: "op-fail", restart: 0, fence: 1 },
+        key: "k-fail-ports",
+        daemon: {},
+        capability: "machine.create.v1",
+        signal: new AbortController().signal,
+        metadata: {},
+      },
+      { name: "boat-total-fail", spec: { memory_mib: 4096 } },
+    );
+    expect(failAlloc.resource.address).toBe("https://bx-h1-3000.on.boat.dev");
+    expect(JSON.stringify(failAlloc)).not.toContain("secret_alloc_tok");
+    const failNative = failAlloc.native as Record<string, unknown>;
+    expect(failNative.port_exposure_status).toBe("failed");
+    expect((failNative.hosted_port_errors as unknown[]).length).toBe(2);
+
+    // 4. preview() sends Idempotency-Key on POST /host.
+    seenHostHeaders.length = 0;
+    hostMode = "preview-ok";
+    const preview = await inst.preview!(
+      { instance: "boat-h", clock: { now: () => fixedNow, isManual: () => true }, signal: new AbortController().signal },
+      "boat-tok",
+      3000,
+    );
+    expect(preview.url).toBe("https://bx-3000.on.boat.dev");
+    expect(seenHostHeaders[0]?.["Idempotency-Key"]).toBe("preview:boat-h:bx_tok:3000");
+  });
 });

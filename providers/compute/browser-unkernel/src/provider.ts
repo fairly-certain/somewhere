@@ -11,6 +11,7 @@ import {
   FoundResult,
   NetError,
   OutcomeUnknown,
+  parseUpstreamJson,
   Ran,
   Reason,
   Refusal,
@@ -197,14 +198,34 @@ export class BrowserUnkernelInstance implements ComputeInstance {
         `browser bridge exec returned HTTP ${res.status}: ${res.text()}`,
       );
     }
-    const ran = res.json<{
-      exit_code?: number;
+    const ran = parseUpstreamJson<{
+      exit_code?: number | null;
+      signal?: number | string | null;
       stdout_b64?: string;
       stderr_b64?: string;
-    }>();
+    }>(res, { provider: "browser-unkernel", action: "exec", resource: request.machine, isWrite: true });
     if (ran.stdout_b64) await output.stdout(Buffer.from(ran.stdout_b64, "base64"));
     if (ran.stderr_b64) await output.stderr(Buffer.from(ran.stderr_b64, "base64"));
-    return Ran.exited(ran.exit_code ?? 0);
+    if (typeof ran.signal === "number" && Number.isInteger(ran.signal) && ran.signal > 0) {
+      return Ran.exited(128 + ran.signal);
+    }
+    if (typeof ran.signal === "string" && ran.signal.trim().length > 0) {
+      const sigMap: Record<string, number> = {
+        SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6,
+        SIGBUS: 7, SIGFPE: 8, SIGKILL: 9, SIGSEGV: 11, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15,
+      };
+      const normalized = ran.signal.trim().toUpperCase();
+      const sigNum = sigMap[normalized] ?? sigMap[`SIG${normalized}`];
+      if (sigNum !== undefined) return Ran.exited(128 + sigNum);
+      throw new OutcomeUnknown("exec", `browser tab command terminated by signal ${ran.signal}`);
+    }
+    if (typeof ran.exit_code === "number" && Number.isInteger(ran.exit_code)) {
+      return Ran.exited(ran.exit_code);
+    }
+    throw new OutcomeUnknown(
+      "exec",
+      `browser bridge returned no exit_code (exit_code=${String(ran.exit_code)}, signal=${String(ran.signal)})`,
+    );
   }
 
   async preview(_cx: ReadContext, machine: string, port: number): Promise<PreviewAccess> {

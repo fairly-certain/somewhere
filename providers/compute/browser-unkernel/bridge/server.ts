@@ -251,11 +251,17 @@ const server = Bun.serve<WsData>({
             { argv: body.argv, cwd: body.cwd ?? "/workspace", stdin },
             body.timeout_ms ?? 30_000,
           )) as { exit_code?: number | null; signal?: number | null; stdout?: string; stderr?: string };
+          const exitCode = typeof result.exit_code === "number" ? result.exit_code : null;
+          const signal =
+            (typeof result.signal === "number" && result.signal > 0) ||
+            (typeof result.signal === "string" && result.signal.trim().length > 0)
+              ? result.signal
+              : null;
           return jsonResponse({
             space: `browser/${space.id}`,
             wall_ms: Math.round(performance.now() - t0),
-            exit_code: result.exit_code ?? 0,
-            signal: result.signal ?? null,
+            exit_code: exitCode,
+            signal,
             stdout: result.stdout ?? "",
             stderr: result.stderr ?? "",
             stdout_b64: Buffer.from(result.stdout ?? "", "utf8").toString("base64"),

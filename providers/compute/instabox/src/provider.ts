@@ -23,9 +23,13 @@ import {
   defineComputeProvider,
   SW_META_ATTEMPT,
   FoundResult,
+  invalidUpstreamEnvelope,
   isOwnedMachine,
+  mapUpstreamHttpError,
   NetError,
   OutcomeUnknown,
+  parseUpstreamJson,
+  ProviderFailure,
   Ran,
   readBenchmarkNote,
   readForgeMeta,
@@ -268,7 +272,7 @@ async function orUnknown<T>(action: string, fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
   } catch (err) {
-    if (err instanceof Refusal || err instanceof OutcomeUnknown) throw err;
+    if (err instanceof Refusal || err instanceof OutcomeUnknown || err instanceof ProviderFailure) throw err;
     throw new OutcomeUnknown(action, err instanceof Error ? err.message : String(err));
   }
 }
@@ -375,10 +379,24 @@ class InstaboxInstance implements ComputeInstance {
     for (let page = 0; page < 100; page++) {
       const q: string = cursor ? `?limit=100&cursor=${encodeURIComponent(cursor)}` : "?limit=100";
       const res = await this.api("inventory", { method: "GET", path: `/v1/machines${q}`, signal });
-      if (res.status !== 200) throw new Error(`list machines: ${describeError(res)}`);
-      const body = res.json<{ machines: InstaboxMachine[]; nextCursor: string | null }>();
-      all.push(...(body.machines ?? []).filter((m) => m.state !== "deleted"));
-      cursor = body.nextCursor;
+      if (res.status !== 200) {
+        throw mapUpstreamHttpError(res, { provider: "instabox", action: "inventory", isWrite: false });
+      }
+      const parsed = parseUpstreamJson<unknown>(res, {
+        provider: "instabox",
+        action: "inventory",
+        isWrite: false,
+      });
+      if (!parsed || typeof parsed !== "object" || !Array.isArray((parsed as { machines?: unknown }).machines)) {
+        throw invalidUpstreamEnvelope(res, "{ machines: [...] }", {
+          provider: "instabox",
+          action: "inventory",
+          isWrite: false,
+        });
+      }
+      const body = parsed as { machines: InstaboxMachine[]; nextCursor?: string | null };
+      all.push(...body.machines.filter((m) => m.state !== "deleted"));
+      cursor = body.nextCursor ?? null;
       if (!cursor) break;
     }
     const owned = all.filter((m) =>
@@ -474,10 +492,18 @@ class InstaboxInstance implements ComputeInstance {
   }
 
   async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
-    const { owned } = await this.listMachines(cx.signal);
-    const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
-    const filtered = wanted ? owned.filter((m) => wanted.has(machineForgeName(m)) || wanted.has(m.id)) : owned;
-    return { resources: filtered.map(machineToResource), coverage: [{ scope: "inventory", status: "checked", complete: true }] };
+    try {
+      const { owned } = await this.listMachines(cx.signal);
+      const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
+      const filtered = wanted ? owned.filter((m) => wanted.has(machineForgeName(m)) || wanted.has(m.id)) : owned;
+      return { resources: filtered.map(machineToResource), coverage: [{ scope: "inventory", status: "checked", complete: true }] };
+    } catch (err) {
+      if (err instanceof Refusal && err.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED) throw err;
+      return {
+        resources: [],
+        coverage: [{ scope: "inventory", status: "unavailable", complete: false, detail: err instanceof Error ? err.message : String(err) }],
+      };
+    }
   }
 
   // ---- allocate / delete ---------------------------------------------------
@@ -930,6 +956,7 @@ class InstaboxInstance implements ComputeInstance {
       as_of: "2026-11-28",
       observed_at: cx.clock.now().toISOString(),
       tiers,
+      data_locality: { residency: "us", jurisdiction: "us_entity" },
       quotas: {
         active_sandboxes: { used, limit: cap, remaining: Math.max(0, cap - used) },
         ...(usage?.limits?.maxSnapshots ? { saved_snapshots: { used: usage.snapshots ?? 0, limit: usage.limits.maxSnapshots, remaining: Math.max(0, usage.limits.maxSnapshots - (usage.snapshots ?? 0)) } } : {}),
