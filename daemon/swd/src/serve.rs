@@ -972,7 +972,7 @@ async fn lifetime(
     let listener = tokio::net::UnixListener::from_std(listener)
         .map_err(|e| SwdError::Socket(e.to_string()))?;
     // The signal handlers, installed before either socket answers (F196).
-    let watcher = crate::signals::give_way_on_signal(daemon.clone());
+    let watcher = crate::signals::give_way_on_signal(daemon.clone(), clock.clone());
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let mut servers = tokio::task::JoinSet::new();
     let mut background = tokio::task::JoinSet::new();
@@ -1044,7 +1044,24 @@ async fn lifetime(
         .unwrap_or_else(|_| Exit::Failed("the driver thread panicked".into()));
     let _ = stop.send(true);
     signals.abort();
-    while servers.join_next().await.is_some() {}
+    // Bound server drain after driver exit so stalled client connections cannot prevent socket
+    // cleanup and process termination.
+    let mut server_drain = std::pin::pin!(clock.sleep(jiff::SignedDuration::from_secs(2)));
+    loop {
+        tokio::select! {
+            joined = servers.join_next() => {
+                if joined.is_none() {
+                    break;
+                }
+            }
+            () = &mut server_drain => {
+                tracing::warn!("daemon.shutdown: server drain timed out; aborting remaining connections");
+                servers.abort_all();
+                while servers.join_next().await.is_some() {}
+                break;
+            }
+        }
+    }
     background.abort_all();
     while background.join_next().await.is_some() {}
     Ok(exit)
