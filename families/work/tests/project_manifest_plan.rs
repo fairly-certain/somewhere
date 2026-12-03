@@ -1077,3 +1077,179 @@ fn compiled_with_requires_manifest_matches_shared_golden_fixture_and_workspace_p
         "exact lowercase local-free provider 'docker' alone must not trigger PlanTrust"
     );
 }
+
+struct FailingExecHandler {
+    status: i32,
+    stderr: String,
+    log: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+impl Execute for FailingExecHandler {
+    fn execute<'a>(
+        &'a self,
+        call: EffectCall<'a>,
+    ) -> EffectFuture<'a, Result<Receipt, EffectError>> {
+        let args = call.arguments.clone();
+        self.log
+            .lock()
+            .expect("log")
+            .push((sw_names::MACHINE_EXEC_V1.to_owned(), args));
+        let mut out = Map::new();
+        out.insert("machine".into(), json!("docker/app-1"));
+        out.insert("status".into(), json!(self.status));
+        out.insert("stderr".into(), json!(self.stderr));
+        out.insert("truncated".into(), json!(false));
+        out.insert("interactive".into(), json!(false));
+        let status = self.status;
+        Box::pin(async move {
+            Ok(Receipt {
+                provider: "test".into(),
+                native: json!({"status": status}),
+                output: out,
+                summary: format!("docker/app-1 exited with status {status}."),
+                resource_generation: None,
+            })
+        })
+    }
+}
+
+/// Regression for P0-4: when a workspace `setup` step (`machine.exec.v1`) exits with a non-zero
+/// status (e.g. 127 `npm: not found`), `plan.apply.v1` must fail the step, halt downstream
+/// service steps, and surface both the exit status and stderr tail cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nonzero_setup_exec_exit_status_fails_plan_apply_and_blocks_downstream_services() {
+    let manifest = parse_project_manifest(
+        Path::new("/repo/bad-setup/somewhere.toml"),
+        r#"
+[workspace]
+name = "bad-setup"
+setup = "npm ci"
+
+[services.web]
+cmd = ["npm", "start"]
+port = 3000
+"#,
+    )
+    .expect("parse manifest");
+
+    let ctx = ContextId::default();
+    let plan = compile_project_manifest_to_plan(&manifest, "docker/app-1", &ctx)
+        .expect("compile manifest");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock = Arc::new(ManualClock::new(
+        "2026-11-28T04:00:00Z".parse().expect("ts"),
+    ));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let approvals = Arc::new(MemoryApprovals::default());
+
+    let mut composer = Composer::new();
+    composer.approvals(approvals);
+    sw_family_work::register(&mut composer, &sw_family_work::Settings::default())
+        .expect("register work");
+    composer.adapter("test");
+    let any = SchemaDoc::parse(r#"{"type":"object"}"#).expect("schema");
+    composer.capability(CapabilityDecl::new(
+        CapabilityName::new(sw_names::MACHINE_EXEC_V1).expect("cap"),
+        any.clone(),
+        any.clone(),
+        Effect::NonReplayable(Arc::new(FailingExecHandler {
+            status: 127,
+            stderr: "sh: 1: npm: not found\n".into(),
+            log: log.clone(),
+        })),
+        "test",
+    ));
+    for (cap, class) in [
+        (sw_names::MACHINE_SERVICE_ENSURE_V1, "reconcilable"),
+        (sw_names::MACHINE_SERVICE_STOP_V1, "reconcilable"),
+        (sw_names::MACHINE_SERVICE_READY_V1, "read"),
+    ] {
+        let handler = Arc::new(RecordingHandler {
+            cap,
+            log: log.clone(),
+        });
+        let effect = match class {
+            "reconcilable" => Effect::ReconcilableWrite(handler),
+            _ => Effect::RepeatableRead(handler),
+        };
+        let mut decl = CapabilityDecl::new(
+            CapabilityName::new(cap).expect("cap"),
+            any.clone(),
+            any.clone(),
+            effect,
+            "test",
+        );
+        if class == "reconcilable" {
+            decl.recovery.histories = vec![InterruptedHistory::own(
+                0,
+                json!({}),
+                DispositionKind::Absent,
+            )];
+            decl.recovery.cannot_perform = Some(CannotPerform::ScriptedLookups);
+        }
+        composer.capability(decl);
+    }
+    let comp = composer.compose(1).expect("compose");
+    let started = driver::open(
+        &comp,
+        Open {
+            path: &dir.path().join("setup-fail.db"),
+            policy: shipped_with_local_approvals(),
+            kernel: KernelConfig::default(),
+            ids: Box::new(RngIds::seeded(209)),
+            clock,
+            runtime: tokio::runtime::Handle::current(),
+            driver: DriverConfig::default(),
+        },
+    )
+    .expect("open");
+    let daemon = started.daemon.clone();
+    let person: Principal = "alice@laptop".parse().expect("person");
+
+    let op_id = daemon
+        .submit(Intent {
+            principal: person,
+            delegation: None,
+            parent: None,
+            key: IntentKey::new("setup-nonzero-1").expect("key"),
+            capability: CapabilityName::new(PLAN_APPLY).expect("cap"),
+            arguments: serde_json::to_value(&plan).expect("plan json"),
+            expires: None,
+            preconditions: Vec::new(),
+            context: ctx,
+        })
+        .await
+        .expect("submit plan")
+        .operation();
+
+    let rec = wait_settled(&daemon, op_id).await;
+    let res = rec.result.expect("settled result");
+    assert_eq!(
+        res.state,
+        TerminalKind::Failed,
+        "plan.apply.v1 must fail when setup machine.exec.v1 exits 127"
+    );
+    let err = res.error.expect("error detail");
+    assert_eq!(err.reason, sw_kernel::reason::SW_CHILD_FAILED);
+    assert!(
+        err.message.contains("127") && err.message.contains("npm: not found"),
+        "expected exit code 127 and stderr tail in failure message, got: {}",
+        err.message
+    );
+
+    let executed: Vec<String> = log
+        .lock()
+        .expect("log")
+        .iter()
+        .map(|(cap, _)| cap.clone())
+        .collect();
+    assert_eq!(
+        executed,
+        vec![sw_names::MACHINE_EXEC_V1.to_owned()],
+        "downstream service steps must not execute after failed setup step: {executed:?}"
+    );
+
+    daemon.stop();
+    let _ = started.thread.join();
+}

@@ -13,7 +13,7 @@ mod ir;
 mod trust;
 mod verify;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use jiff::SignedDuration;
@@ -69,6 +69,51 @@ fn step_holds_false(output: &serde_json::Map<String, Value>) -> bool {
     output.get("holds").and_then(Value::as_bool) == Some(false)
 }
 
+fn step_exec_nonzero_status(
+    capability: &str,
+    output: &serde_json::Map<String, Value>,
+) -> Option<i64> {
+    if capability != sw_names::MACHINE_EXEC_V1 {
+        return None;
+    }
+    output
+        .get("status")
+        .and_then(Value::as_i64)
+        .filter(|&code| code != 0)
+}
+
+fn step_output_failed(capability: &str, output: &serde_json::Map<String, Value>) -> bool {
+    step_holds_false(output) || step_exec_nonzero_status(capability, output).is_some()
+}
+
+fn exec_output_tail(output: &serde_json::Map<String, Value>) -> String {
+    const MAX_BYTES: usize = 512;
+    let raw = output
+        .get("stderr")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            output
+                .get("stdout")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("");
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.len() <= MAX_BYTES {
+        trimmed.to_owned()
+    } else {
+        let mut start = trimmed.len() - MAX_BYTES;
+        while !trimmed.is_char_boundary(start) {
+            start += 1;
+        }
+        format!("...{}", trimmed[start..].trim_start())
+    }
+}
+
 fn plan_rollback_children(
     validated: &ValidatedPlan,
     dispatched_by_key: &BTreeMap<&str, &Dispatched>,
@@ -81,11 +126,10 @@ fn plan_rollback_children(
         let Some(cleanup) = &step.cleanup else {
             continue;
         };
-        if dispatched_by_key
-            .get(step.id.as_str())
-            .and_then(|d| d.settled)
-            != Some(TerminalKind::Succeeded)
-        {
+        if !dispatched_by_key.get(step.id.as_str()).is_some_and(|d| {
+            d.settled == Some(TerminalKind::Succeeded)
+                && !step_output_failed(&step.capability, &d.output)
+        }) {
             continue;
         }
         let ckey = cleanup_key_for(idx);
@@ -139,7 +183,12 @@ fn build_child_plan(arguments: &Value, dispatched: &[Dispatched]) -> Planned {
         return Planned::default();
     };
 
-    let user_ids: BTreeSet<&str> = validated.plan.steps.iter().map(|s| s.id.as_str()).collect();
+    let step_cap_by_id: BTreeMap<&str, &str> = validated
+        .plan
+        .steps
+        .iter()
+        .map(|s| (s.id.as_str(), s.capability.as_str()))
+        .collect();
     let mut dispatched_by_key: BTreeMap<&str, &Dispatched> = BTreeMap::new();
     let mut settled_outputs: BTreeMap<String, Value> = BTreeMap::new();
     let mut live_user_keys: Vec<IntentKey> = Vec::new();
@@ -149,10 +198,10 @@ fn build_child_plan(arguments: &Value, dispatched: &[Dispatched]) -> Planned {
     for child in dispatched {
         let key = child.key.as_str();
         dispatched_by_key.insert(key, child);
-        if user_ids.contains(key) {
+        if let Some(&cap) = step_cap_by_id.get(key) {
             all_dispatched_user_keys.push(child.key.clone());
             match child.settled {
-                Some(TerminalKind::Succeeded) if step_holds_false(&child.output) => {
+                Some(TerminalKind::Succeeded) if step_output_failed(cap, &child.output) => {
                     any_user_failed = true;
                 }
                 Some(TerminalKind::Succeeded) => {
@@ -282,8 +331,10 @@ fn build_child_plan(arguments: &Value, dispatched: &[Dispatched]) -> Planned {
             continue;
         }
         let all_deps_succeeded = step.after.iter().all(|dep| {
+            let dep_cap = step_cap_by_id.get(dep.as_str()).copied().unwrap_or("");
             dispatched_by_key.get(dep.as_str()).is_some_and(|d| {
-                d.settled == Some(TerminalKind::Succeeded) && !step_holds_false(&d.output)
+                d.settled == Some(TerminalKind::Succeeded)
+                    && !step_output_failed(dep_cap, &d.output)
             })
         });
         if !all_deps_succeeded {
@@ -480,16 +531,29 @@ impl Verb for PlanApply {
         if trust_digest.is_some() {
             trust::verify_trust_outcome(&children_by_key)?;
         }
+        let step_cap_by_id: BTreeMap<&str, &str> = validated
+            .plan
+            .steps
+            .iter()
+            .map(|s| (s.id.as_str(), s.capability.as_str()))
+            .collect();
         let mut settled_outputs: BTreeMap<String, Value> = BTreeMap::new();
         let mut cleanups_ran = 0usize;
         for child in call.children {
             if child.key.as_str().starts_with("cleanup:") {
                 cleanups_ran += 1;
-            } else if child.state == TerminalKind::Succeeded && !step_holds_false(&child.output) {
-                settled_outputs.insert(
-                    child.key.as_str().to_owned(),
-                    Value::Object(child.output.clone()),
-                );
+            } else {
+                let cap = step_cap_by_id
+                    .get(child.key.as_str())
+                    .copied()
+                    .unwrap_or("");
+                if child.state == TerminalKind::Succeeded && !step_output_failed(cap, &child.output)
+                {
+                    settled_outputs.insert(
+                        child.key.as_str().to_owned(),
+                        Value::Object(child.output.clone()),
+                    );
+                }
             }
         }
 
@@ -526,6 +590,18 @@ impl Verb for PlanApply {
                     return Err(WorkFailure::PlanStepFailed(format!(
                         "step {:?} ({}) readiness for slot {:?} reported holds=false: {detail} (executed {cleanups_ran} rollback cleanup(s))",
                         step.id, outcome.operation, slot
+                    )));
+                }
+                if let Some(status) = step_exec_nonzero_status(&step.capability, &outcome.output) {
+                    let tail = exec_output_tail(&outcome.output);
+                    let detail = if tail.is_empty() {
+                        format!("exited with status {status}")
+                    } else {
+                        format!("exited with status {status}: {tail}")
+                    };
+                    return Err(WorkFailure::PlanStepFailed(format!(
+                        "step {:?} ({}) {detail} (executed {cleanups_ran} rollback cleanup(s))",
+                        step.id, outcome.operation
                     )));
                 }
             }
