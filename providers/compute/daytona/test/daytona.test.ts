@@ -14,6 +14,9 @@ import {
   SW_META_REAP_ACTION,
   formatEconomicsSummary,
   OutcomeUnknown,
+  ProviderFailure,
+  Reason,
+  Refusal,
   selectPriceTier,
   type HttpResponse,
   type Net,
@@ -532,5 +535,136 @@ describe("provider-daytona manifest, routing, and economics", () => {
       await mock.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("maps 5xx and truncated 2xx writes to OutcomeUnknown, preserves 429 Retry-After, guards inventory envelopes, and scopes retire() to owned snapshots", async () => {
+    const rawResp = (status: number, text: string, headers: Array<[string, string]> = []): HttpResponse => ({
+      status,
+      headers,
+      body: new TextEncoder().encode(text),
+      text: () => text,
+      json: <T>() => JSON.parse(text) as T,
+      header: (name: string) => headers.find(([k]) => k.toLowerCase() === name.toLowerCase())?.[1],
+    });
+
+    const sb = {
+      id: "sb-f-1",
+      name: "dt-box",
+      state: "stopped",
+      generation: 1,
+      memory: 1,
+      labels: { "sw.instance": "daytona-f", "sw.name": "dt-box" },
+    };
+    let mode = "list-bad-envelope";
+    const deletedSnapshots: string[] = [];
+
+    const fakeNet = {
+      async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+        if (req.method === "GET" && req.path.startsWith("/operations/")) return rawResp(404, '{"message":"not found"}');
+        if (req.method === "GET" && req.path === "/sandbox") {
+          if (mode === "list-bad-envelope") return rawResp(200, JSON.stringify({ data: [sb] }));
+          if (mode === "list-truncated") return rawResp(200, '{"items":[');
+          if (mode === "list-500") return rawResp(500, '{"error":"db down"}');
+          if (mode === "alloc-500" || mode === "alloc-truncated" || mode === "alloc-429") return rawResp(200, JSON.stringify({ items: [] }));
+          return rawResp(200, JSON.stringify({ items: [sb] }));
+        }
+        if (req.method === "POST" && req.path === "/sandbox") {
+          if (mode === "alloc-500") return rawResp(500, '{"error":"internal crash"}');
+          if (mode === "alloc-truncated") return rawResp(201, '{"id":"sb-cut","state":');
+          if (mode === "alloc-429") {
+            return rawResp(429, '{"message":"rate limit exceeded"}', [
+              ["Retry-After", "23"],
+              ["X-RateLimit-Remaining", "0"],
+            ]);
+          }
+        }
+        if (req.method === "POST" && req.path === "/sandbox/sb-f-1/start") {
+          if (mode === "start-502") return rawResp(502, "bad gateway");
+          if (mode === "start-truncated") return rawResp(200, '{"sandbox":');
+        }
+        if (req.method === "DELETE" && req.path === "/sandbox/sb-f-1") {
+          return rawResp(503, '{"error":"unavailable"}');
+        }
+        if (req.method === "GET" && req.path === "/snapshots") {
+          return rawResp(
+            200,
+            JSON.stringify({
+              items: [
+                { id: "snap-shared", name: "daytona-small" },
+                { id: "snap-owned", name: "forge-daytona-f-abc123" },
+              ],
+            }),
+          );
+        }
+        if (req.method === "DELETE" && req.path.startsWith("/snapshots/")) {
+          deletedSnapshots.push(req.path);
+          return rawResp(204, "");
+        }
+        return rawResp(404, '{"message":"unhandled"}');
+      },
+    } as unknown as Net;
+
+    const app = createDaytonaProvider({ pollIntervalMs: 5 });
+    const inst = await app.spec.configure(
+      { size: "small" },
+      { instance: "daytona-f", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
+    );
+    const readCx = { instance: "daytona-f", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal };
+    const fx = (key: string) => ({
+      attempt: { operation: key, restart: 0, fence: 1 },
+      key,
+      daemon: {},
+      capability: "test",
+      signal: new AbortController().signal,
+      metadata: {},
+    });
+
+    // 1. Inventory envelope safety: unexpected 200 shape, truncated JSON, and 500 -> unavailable (never checked/complete:true).
+    for (const m of ["list-bad-envelope", "list-truncated", "list-500"]) {
+      mode = m;
+      const page = await inst.list(readCx, { names: [] });
+      expect(page.resources).toEqual([]);
+      expect(page.coverage).toMatchObject([{ scope: "inventory", status: "unavailable", complete: false }]);
+      expect(page.coverage[0]?.detail).toBeTruthy();
+    }
+
+    // 2. 5xx & truncated 2xx writes -> OutcomeUnknown (never Refusal or SyntaxError).
+    mode = "alloc-500";
+    await expect(inst.allocate!(fx("k-a500"), { name: "m1", spec: {} })).rejects.toBeInstanceOf(OutcomeUnknown);
+    mode = "alloc-truncated";
+    await expect(inst.allocate!(fx("k-at"), { name: "m1", spec: {} })).rejects.toBeInstanceOf(OutcomeUnknown);
+
+    // 3. HTTP 429 preserves Retry-After in message, hint, and upstream quotaHeaders.
+    mode = "alloc-429";
+    let err429: unknown;
+    try {
+      await inst.allocate!(fx("k-429"), { name: "m1", spec: {} });
+    } catch (e) {
+      err429 = e;
+    }
+    expect(err429).toBeInstanceOf(ProviderFailure);
+    expect((err429 as ProviderFailure).message).toContain("retry-after=23");
+    expect((err429 as ProviderFailure).hint).toContain("retry-after: 23");
+    expect((err429 as ProviderFailure).upstream?.quotaHeaders?.["retry-after"]).toBe("23");
+
+    mode = "start-502";
+    await expect(inst.start!(fx("k-s502"), { resource: "dt-box" })).rejects.toBeInstanceOf(OutcomeUnknown);
+    mode = "start-truncated";
+    await expect(inst.start!(fx("k-st"), { resource: "dt-box" })).rejects.toBeInstanceOf(OutcomeUnknown);
+    mode = "del-503";
+    await expect(inst.delete!(fx("k-d503"), { id: "sb-f-1", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
+
+    // 4. retire() refuses arbitrary shared org snapshots & foreign instance snapshots, allows owned forge-* snapshot.
+    await expect(inst.retire!(fx("k-ret-shared"), { capture: "daytona-small", resource: "dt-box" })).rejects.toMatchObject({
+      reason: Reason.SW_PROVIDER_TARGET_ABSENT,
+    } satisfies Partial<Refusal>);
+    await expect(inst.retire!(fx("k-ret-foreign"), { capture: "forge-other-inst-deadbeef", resource: "dt-box" })).rejects.toMatchObject({
+      reason: Reason.SW_PROVIDER_TARGET_ABSENT,
+    } satisfies Partial<Refusal>);
+    expect(deletedSnapshots).toEqual([]);
+
+    const retired = await inst.retire!(fx("k-ret-owned"), { capture: "forge-daytona-f-abc123", resource: "dt-box" });
+    expect(retired.action).toBe("retire");
+    expect(deletedSnapshots).toEqual(["/snapshots/snap-owned"]);
   });
 });

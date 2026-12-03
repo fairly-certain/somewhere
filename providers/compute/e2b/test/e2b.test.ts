@@ -13,6 +13,10 @@ import {
   SW_META_OWNER_DAEMON,
   SW_META_REAP_ACTION,
   formatEconomicsSummary,
+  OutcomeUnknown,
+  ProviderFailure,
+  Reason,
+  Refusal,
   selectPriceTier,
   type HttpResponse,
   type Net,
@@ -288,5 +292,141 @@ describe("provider-e2b manifest, ConnectRPC framing, and lifecycle", () => {
       await mock.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("handles 5xx/truncated writes, 429 Retry-After, inventory envelope errors, paused vs running quotas, configurable concurrency limit, pre-restore DELETE errors, and memory_mib constraints", async () => {
+    const rawResp = (status: number, text: string, headers: Array<[string, string]> = []): HttpResponse => ({
+      status,
+      headers,
+      body: new TextEncoder().encode(text),
+      text: () => text,
+      json: <T>() => JSON.parse(text) as T,
+      header: (name: string) => headers.find(([k]) => k.toLowerCase() === name.toLowerCase())?.[1],
+    });
+
+    const pausedSb = {
+      sandboxID: "e2b-paused-1",
+      state: "paused",
+      generation: 1,
+      memoryMB: 512,
+      metadata: { "sw.instance": "e2b-f", "sw.name": "m-paused" },
+    };
+    const runningSb = {
+      sandboxID: "e2b-run-1",
+      state: "running",
+      generation: 1,
+      memoryMB: 512,
+      metadata: { "sw.instance": "e2b-f", "sw.name": "m-run" },
+    };
+
+    let mode = "list-bad-envelope";
+    let postSandboxesCalls = 0;
+
+    const fakeNet = {
+      async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+        if (req.method === "GET" && req.path.startsWith("/operations/")) return rawResp(404, '{"message":"not found"}');
+        if (req.method === "GET" && (req.path.startsWith("/v2/sandboxes") || req.path === "/sandboxes")) {
+          if (mode === "list-bad-envelope") return rawResp(200, JSON.stringify({ data: [runningSb] }));
+          if (mode === "list-truncated") return rawResp(200, '[{"sandboxID":');
+          if (mode === "list-500") return rawResp(500, '{"error":"upstream down"}');
+          if (mode === "quota") return rawResp(200, JSON.stringify([runningSb, pausedSb, { ...pausedSb, sandboxID: "e2b-paused-2", metadata: { "sw.instance": "e2b-f", "sw.name": "m-paused-2" } }]));
+          if (mode === "alloc-500" || mode === "alloc-truncated" || mode === "alloc-429") return rawResp(200, "[]");
+          return rawResp(200, JSON.stringify([runningSb, pausedSb]));
+        }
+        if (req.method === "POST" && req.path === "/sandboxes") {
+          postSandboxesCalls++;
+          if (mode === "alloc-500") return rawResp(500, '{"error":"boom"}');
+          if (mode === "alloc-truncated") return rawResp(201, '{"sandboxID":"e2b-cut"');
+          if (mode === "alloc-429") {
+            return rawResp(429, '{"error":"too many sandboxes"}', [["Retry-After", "19"]]);
+          }
+        }
+        if (req.method === "DELETE" && req.path === "/sandboxes/e2b-paused-1") {
+          if (mode === "restore-del-500") return rawResp(500, '{"error":"delete failed"}');
+          if (mode === "del-502") return rawResp(502, "bad gateway");
+        }
+        if (req.method === "POST" && req.path === "/sandboxes/e2b-paused-1/resume") {
+          if (mode === "start-503") return rawResp(503, '{"error":"overloaded"}');
+          if (mode === "start-truncated") return rawResp(200, '{"sandboxID":');
+        }
+        return rawResp(404, '{"message":"unhandled"}');
+      },
+    } as unknown as Net;
+
+    const app = createE2bProvider();
+    const { schemas } = app.manifest();
+    const cfgSchema = Object.values(schemas)[0] as { properties?: Record<string, { maximum?: number }> };
+    expect(cfgSchema.properties?.max_memory_mib?.maximum).toBe(8192);
+    expect(cfgSchema.properties?.max_concurrent_sandboxes).toBeDefined();
+
+    const inst = await app.spec.configure(
+      { template: "base", max_concurrent_sandboxes: 100 },
+      { instance: "e2b-f", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
+    );
+    const readCx = { instance: "e2b-f", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal };
+    const fx = (key: string) => ({
+      attempt: { operation: key, restart: 0, fence: 1 },
+      key,
+      daemon: {},
+      capability: "test",
+      signal: new AbortController().signal,
+      metadata: {},
+    });
+
+    // 1. Inventory safety: unexpected 200 shape, truncated JSON, and 500 -> unavailable coverage.
+    for (const m of ["list-bad-envelope", "list-truncated", "list-500"]) {
+      mode = m;
+      const page = await inst.list(readCx, { names: [] });
+      expect(page.resources).toEqual([]);
+      expect(page.coverage).toMatchObject([{ scope: "inventory", status: "unavailable", complete: false }]);
+      expect(page.coverage[0]?.detail).toBeTruthy();
+    }
+
+    // 2. Active concurrency quota counts ONLY running sandboxes (not paused), and honors max_concurrent_sandboxes.
+    mode = "quota";
+    const econ = await inst.economics!(readCx);
+    expect(econ.quotas?.active_sandboxes).toEqual({ used: 1, limit: 100, remaining: 99 });
+    expect(econ.quotas?.can_start).toBe(true);
+
+    // 3. spec.memory_mib exceeding template/configured max is refused before calling E2B.
+    postSandboxesCalls = 0;
+    await expect(inst.allocate!(fx("k-mem"), { name: "too-big", spec: { memory_mib: 4096 } })).rejects.toMatchObject({
+      reason: Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
+    } satisfies Partial<Refusal>);
+    expect(postSandboxesCalls).toBe(0);
+
+    // 4. 5xx & truncated 2xx writes -> OutcomeUnknown; 429 preserves Retry-After.
+    mode = "alloc-500";
+    await expect(inst.allocate!(fx("k-a500"), { name: "m1", spec: {} })).rejects.toBeInstanceOf(OutcomeUnknown);
+    mode = "alloc-truncated";
+    await expect(inst.allocate!(fx("k-at"), { name: "m1", spec: {} })).rejects.toBeInstanceOf(OutcomeUnknown);
+    mode = "alloc-429";
+    let err429: unknown;
+    try {
+      await inst.allocate!(fx("k-429"), { name: "m1", spec: {} });
+    } catch (e) {
+      err429 = e;
+    }
+    expect(err429).toBeInstanceOf(ProviderFailure);
+    expect((err429 as ProviderFailure).message).toContain("retry-after=19");
+    expect((err429 as ProviderFailure).upstream?.quotaHeaders?.["retry-after"]).toBe("19");
+
+    mode = "start-503";
+    await expect(inst.start!(fx("k-s503"), { resource: "m-paused" })).rejects.toBeInstanceOf(OutcomeUnknown);
+    mode = "start-truncated";
+    await expect(inst.start!(fx("k-st"), { resource: "m-paused" })).rejects.toBeInstanceOf(OutcomeUnknown);
+    mode = "del-502";
+    await expect(inst.delete!(fx("k-d502"), { id: "e2b-paused-1", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
+
+    // 5. In-place restore surfaces pre-restore DELETE error instead of silently leaking the old sandbox.
+    mode = "restore-del-500";
+    postSandboxesCalls = 0;
+    await expect(
+      inst.restore!(fx("k-rest-del"), {
+        capture: "e2b-f::snap-1",
+        into: { in_place: { resource: "m-paused", generation: 1 } },
+      }),
+    ).rejects.toBeInstanceOf(OutcomeUnknown);
+    expect(postSandboxesCalls).toBe(0);
   });
 });

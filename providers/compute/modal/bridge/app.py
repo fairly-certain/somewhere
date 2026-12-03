@@ -169,13 +169,14 @@ def api():
             region=region or None,
         )
         tunnels_map: dict[str, str] = {}
+        tunnel_error: str | None = None
         if ports:
             try:
                 tuns = sb.tunnels(timeout=10)
                 for p, t in tuns.items():
                     tunnels_map[str(p)] = t.url
-            except Exception:
-                pass
+            except Exception as exc:
+                tunnel_error = f"failed to inspect Modal tunnels: {exc}"
 
         rev = next_rev()
         rec = {
@@ -185,10 +186,16 @@ def api():
             "state": "running",
             "cpu": cpu,
             "memory_mib": memory_mib,
+            "timeout_seconds": timeout_s,
+            "image": body.get("image") or "debian-slim",
+            "encrypted_ports": ports,
+            "gpu": gpu,
+            "region": region,
             "generation": rev,
             "labels": labels,
             "snapshot_image_id": body.get("from_snapshot_id"),
             "tunnels": tunnels_map,
+            "tunnel_error": tunnel_error,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
         save_record(rec)
@@ -214,12 +221,23 @@ def api():
             try:
                 sb = modal.Sandbox.from_id(rec["modal_id"])
                 snap = sb.snapshot_filesystem()
-                rec["snapshot_image_id"] = snap.object_id
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"snapshot_filesystem failed before stop; sandbox left running to prevent data loss: {exc}",
+                )
+            rec["snapshot_image_id"] = snap.object_id
+            save_record(rec)
+            try:
                 sb.terminate()
-            except Exception:
-                pass
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"terminate failed after filesystem snapshot {snap.object_id}: {exc}",
+                )
             rec["state"] = "stopped"
             rec["tunnels"] = {}
+            rec["tunnel_error"] = None
             rec["generation"] = next_rev()
             save_record(rec)
         resp = {"sandbox": rec, "changed": changed}
@@ -228,8 +246,9 @@ def api():
         return resp
 
     @web.post("/v1/sandboxes/{rec_id}/start")
-    def start_sandbox(
+    async def start_sandbox(
         rec_id: str,
+        request: Request,
         authorization: str | None = Header(default=None),
         idempotency_key: str | None = Header(default=None),
     ):
@@ -240,17 +259,47 @@ def api():
         rec = load_record(rec_id)
         if not rec:
             raise HTTPException(status_code=404, detail="sandbox not found")
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
         changed = rec.get("state") != "running"
         if changed:
-            img = _resolve_image(None, rec.get("snapshot_image_id"))
+            snap_id = rec.get("snapshot_image_id")
+            if not snap_id and rec.get("modal_id"):
+                raise HTTPException(
+                    status_code=500,
+                    detail="stopped sandbox has no persisted filesystem snapshot; refusing to recreate fresh base image",
+                )
+            ports = [int(p) for p in (body.get("encrypted_ports") or rec.get("encrypted_ports") or [])]
+            timeout_s = int(body.get("timeout_seconds") or rec.get("timeout_seconds") or 300)
+            img = _resolve_image(rec.get("image"), snap_id)
             sb = modal.Sandbox.create(
                 app=_sandbox_app(),
                 image=img,
                 cpu=float(rec.get("cpu") or 1.0),
                 memory=int(rec.get("memory_mib") or 1024),
-                timeout=300,
+                timeout=timeout_s,
+                encrypted_ports=ports or None,
+                gpu=rec.get("gpu") or None,
+                region=rec.get("region") or None,
             )
+            tunnels_map: dict[str, str] = {}
+            tunnel_error: str | None = None
+            if ports:
+                try:
+                    tuns = sb.tunnels(timeout=10)
+                    for p, t in tuns.items():
+                        tunnels_map[str(p)] = t.url
+                except Exception as exc:
+                    tunnel_error = f"failed to restore Modal tunnels on start: {exc}"
             rec["modal_id"] = sb.object_id
+            rec["encrypted_ports"] = ports
+            rec["timeout_seconds"] = timeout_s
+            rec["tunnels"] = tunnels_map
+            rec["tunnel_error"] = tunnel_error
             rec["state"] = "running"
             rec["generation"] = next_rev()
             save_record(rec)

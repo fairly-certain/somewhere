@@ -13,6 +13,8 @@ import {
   SW_META_OWNER_DAEMON,
   SW_META_REAP_ACTION,
   formatEconomicsSummary,
+  OutcomeUnknown,
+  ProviderFailure,
   selectPriceTier,
   type HttpResponse,
   type Net,
@@ -265,5 +267,129 @@ describe("provider-modal manifest, bridge lifecycle, and economics", () => {
       await mock.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("maps 5xx/truncated writes to OutcomeUnknown, preserves 429 Retry-After, guards inventory envelopes, and restores tunnels on start()", async () => {
+    const rawResp = (status: number, text: string, headers: Array<[string, string]> = []): HttpResponse => ({
+      status,
+      headers,
+      body: new TextEncoder().encode(text),
+      text: () => text,
+      json: <T>() => JSON.parse(text) as T,
+      header: (name: string) => headers.find(([k]) => k.toLowerCase() === name.toLowerCase())?.[1],
+    });
+
+    const stoppedSb = {
+      id: "sb-m-1",
+      name: "m-box",
+      state: "stopped",
+      generation: 2,
+      memory_mib: 1024,
+      labels: { "sw.instance": "modal-f" },
+      tunnels: {},
+    };
+    const runningSb = {
+      id: "sb-m-1",
+      name: "m-box",
+      state: "running",
+      generation: 3,
+      memory_mib: 1024,
+      labels: { "sw.instance": "modal-f" },
+      tunnels: { "30000": "https://restored-tunnel.w.modal.host" },
+    };
+
+    let mode = "list-bad-envelope";
+    let startPayloadSeen: unknown;
+
+    const fakeNet = {
+      async http(_dest: string, req: { method: string; path: string; json?: unknown }): Promise<HttpResponse> {
+        if (req.method === "GET" && req.path.startsWith("/v1/operations/")) return rawResp(404, '{"detail":"not found"}');
+        if (req.method === "GET" && req.path.startsWith("/v1/sandboxes")) {
+          if (mode === "list-bad-envelope") return rawResp(200, JSON.stringify({ data: [stoppedSb] }));
+          if (mode === "list-truncated") return rawResp(200, '{"sandboxes":[');
+          if (mode === "list-500") return rawResp(500, '{"detail":"modal dict unavailable"}');
+          if (mode === "alloc-500" || mode === "alloc-truncated" || mode === "alloc-429") return rawResp(200, JSON.stringify({ sandboxes: [] }));
+          if (mode === "stop-500") return rawResp(200, JSON.stringify({ sandboxes: [runningSb] }));
+          return rawResp(200, JSON.stringify({ sandboxes: [stoppedSb] }));
+        }
+        if (req.method === "POST" && req.path === "/v1/sandboxes") {
+          if (mode === "alloc-500") return rawResp(500, '{"detail":"bridge error"}');
+          if (mode === "alloc-truncated") return rawResp(201, '{"id":"sb-cut"');
+          if (mode === "alloc-429") return rawResp(429, '{"detail":"rate limited"}', [["Retry-After", "31"]]);
+        }
+        if (req.method === "POST" && req.path === "/v1/sandboxes/sb-m-1/stop") {
+          return rawResp(500, '{"detail":"snapshot_filesystem failed before stop"}');
+        }
+        if (req.method === "POST" && req.path === "/v1/sandboxes/sb-m-1/start") {
+          startPayloadSeen = req.json;
+          if (mode === "start-truncated") return rawResp(200, '{"sandbox":');
+          if (mode === "start-restore-tunnels") return rawResp(200, JSON.stringify({ sandbox: runningSb, changed: true }));
+        }
+        if (req.method === "DELETE" && req.path === "/v1/sandboxes/sb-m-1") {
+          return rawResp(502, "bad gateway");
+        }
+        return rawResp(404, '{"detail":"unhandled"}');
+      },
+    } as unknown as Net;
+
+    const app = createModalProvider({ base: "https://acme--forge-modal-bridge-api.modal.run" });
+    const inst = await app.spec.configure(
+      { size: "small", expose_ports: [30000] },
+      { instance: "modal-f", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
+    );
+    const readCx = { instance: "modal-f", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal };
+    const fx = (key: string) => ({
+      attempt: { operation: key, restart: 0, fence: 1 },
+      key,
+      daemon: {},
+      capability: "test",
+      signal: new AbortController().signal,
+      metadata: {},
+    });
+
+    // 1. Inventory envelope safety: bad shape, truncated JSON, 500 -> unavailable coverage.
+    for (const m of ["list-bad-envelope", "list-truncated", "list-500"]) {
+      mode = m;
+      const page = await inst.list(readCx, { names: [] });
+      expect(page.resources).toEqual([]);
+      expect(page.coverage).toMatchObject([{ scope: "inventory", status: "unavailable", complete: false }]);
+      expect(page.coverage[0]?.detail).toBeTruthy();
+    }
+
+    // Stopped sandbox must not advertise stale tunnel address.
+    mode = "normal";
+    const listedStopped = await inst.list(readCx, { names: [] });
+    expect(listedStopped.resources[0]?.address).toBeUndefined();
+
+    // 2. 5xx & truncated 2xx writes -> OutcomeUnknown; 429 preserves Retry-After.
+    mode = "alloc-500";
+    await expect(inst.allocate!(fx("k-a500"), { name: "m1", spec: {} })).rejects.toBeInstanceOf(OutcomeUnknown);
+    mode = "alloc-truncated";
+    await expect(inst.allocate!(fx("k-at"), { name: "m1", spec: {} })).rejects.toBeInstanceOf(OutcomeUnknown);
+    mode = "alloc-429";
+    let err429: unknown;
+    try {
+      await inst.allocate!(fx("k-429"), { name: "m1", spec: {} });
+    } catch (e) {
+      err429 = e;
+    }
+    expect(err429).toBeInstanceOf(ProviderFailure);
+    expect((err429 as ProviderFailure).message).toContain("retry-after=31");
+    expect((err429 as ProviderFailure).upstream?.quotaHeaders?.["retry-after"]).toBe("31");
+
+    // 3. stop() snapshot_filesystem failure (500) surfaces OutcomeUnknown (never silent success/Refusal).
+    mode = "stop-500";
+    await expect(inst.stop!(fx("k-stop-500"), { resource: "m-box" })).rejects.toBeInstanceOf(OutcomeUnknown);
+
+    mode = "start-truncated";
+    await expect(inst.start!(fx("k-st"), { resource: "m-box" })).rejects.toBeInstanceOf(OutcomeUnknown);
+    mode = "del-502";
+    await expect(inst.delete!(fx("k-d502"), { id: "sb-m-1", generation: 2 })).rejects.toBeInstanceOf(OutcomeUnknown);
+
+    // 4. start() forwards encrypted_ports & timeout_seconds and surfaces restored tunnel URL.
+    mode = "start-restore-tunnels";
+    const started = await inst.start!(fx("k-start-tun"), { resource: "m-box" });
+    expect(startPayloadSeen).toEqual({ encrypted_ports: [30000], timeout_seconds: 300 });
+    expect(started.resource.address).toBe("https://restored-tunnel.w.modal.host");
   });
 });

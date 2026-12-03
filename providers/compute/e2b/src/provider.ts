@@ -10,6 +10,7 @@ import {
   admitRestoreInto,
   admitVerb,
   buildForgeMetadata,
+  constraintsRefuse,
   defaultLookupByAttempt,
   defineComputeProvider,
   fetchOperationState,
@@ -18,9 +19,13 @@ import {
   SW_META_INSTANCE,
   FoundResult,
   inferResidencyFromRegion,
+  invalidUpstreamEnvelope,
   isOwnedMachine,
+  mapUpstreamHttpError,
   NetError,
   OutcomeUnknown,
+  parseUpstreamJson,
+  ProviderFailure,
   Ran,
   readBenchmarkNote,
   readForgeMeta,
@@ -86,6 +91,7 @@ export interface E2bConfig {
   allow_public_traffic?: boolean;
   expose_ports?: number[];
   max_memory_mib?: number;
+  max_concurrent_sandboxes?: number;
   benchmark_history_path?: string;
 }
 
@@ -206,7 +212,7 @@ function readAttempt(meta?: Record<string, string>): string | undefined {
   return readForgeMeta(meta, SW_META_ATTEMPT) ?? meta?.[LEGACY_ATTEMPT_META];
 }
 
-function sandboxToResource(sb: E2bSandbox, exposePorts?: number[]): Resource {
+function sandboxToResource(sb: E2bSandbox, exposePorts?: number[], defaultMemMiB = 512): Resource {
   const state = mapE2bState(sb.state);
   const meta = cleanMetadata(sb.metadata);
   return {
@@ -216,7 +222,7 @@ function sandboxToResource(sb: E2bSandbox, exposePorts?: number[]): Resource {
     generation: sb.generation ?? 1,
     state,
     platform: { os: "linux", arch: "amd64" },
-    memory_mib: sb.memoryMB ?? 512,
+    memory_mib: sb.memoryMB ?? defaultMemMiB,
     actions: ["start", "stop"],
     ...(exposePorts?.length && state.kind === "running"
       ? { address: `https://${exposePorts[0]}-${sb.sandboxID}.${sb.domain || "e2b.app"}` }
@@ -225,20 +231,11 @@ function sandboxToResource(sb: E2bSandbox, exposePorts?: number[]): Resource {
   };
 }
 
-function parseError(res: HttpResponse): string {
-  try {
-    const b = res.json<{ message?: string; error?: string }>();
-    return b.message ?? b.error ?? `HTTP ${res.status}`;
-  } catch {
-    return res.text() || `HTTP ${res.status}`;
-  }
-}
-
 async function orUnknown<T>(action: string, fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
   } catch (err) {
-    if (err instanceof Refusal || err instanceof OutcomeUnknown) throw err;
+    if (err instanceof Refusal || err instanceof OutcomeUnknown || err instanceof ProviderFailure) throw err;
     throw new OutcomeUnknown(action, err instanceof Error ? err.message : String(err));
   }
 }
@@ -280,8 +277,22 @@ class E2bInstance implements ComputeInstance {
     return undefined;
   }
 
+  private effectiveMaxMemoryMiB(): number {
+    const knownTier = E2B_TIERS.find((t) => t.size === (this.config.template ?? "base"));
+    const baseMax = knownTier?.memory_mib ?? 8192;
+    if (this.config.max_memory_mib !== undefined) {
+      return Math.min(8192, this.config.max_memory_mib);
+    }
+    return baseMax;
+  }
+
+  private defaultMemoryMiB(): number {
+    const knownTier = E2B_TIERS.find((t) => t.size === (this.config.template ?? "base"));
+    return knownTier?.memory_mib ?? Math.min(this.config.max_memory_mib ?? 512, 8192);
+  }
+
   private fallbackResource(name: string): Resource {
-    return { id: name, name, generation: 0, state: State.stopped(), platform: { os: "linux", arch: "amd64" }, memory_mib: 512, actions: ["start", "stop"] };
+    return { id: name, name, generation: 0, state: State.stopped(), platform: { os: "linux", arch: "amd64" }, memory_mib: this.defaultMemoryMiB(), actions: ["start", "stop"] };
   }
 
   private resolveMetadata(cx: AllocateContext | EffectContext, name: string, request?: AllocateRequest): Record<string, string> {
@@ -329,10 +340,11 @@ class E2bInstance implements ComputeInstance {
     action: string,
     opts: { method: string; path: string; json?: unknown; headers?: Record<string, string>; timeoutMs?: number; signal?: AbortSignal },
   ): Promise<HttpResponse> {
+    const isWrite = opts.method.toUpperCase() !== "GET" && opts.method.toUpperCase() !== "HEAD";
     return orUnknown(action, async () => {
       const res = await this.net.http(DEST_API, opts);
       if (res.status === 401) {
-        throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "E2B rejected E2B_API_KEY (HTTP 401)").withAction(action);
+        throw mapUpstreamHttpError(res, { provider: "e2b", action, isWrite });
       }
       return res;
     });
@@ -353,21 +365,32 @@ class E2bInstance implements ComputeInstance {
   private async listSandboxes(
     signal?: AbortSignal,
     ifNoneMatch?: string,
-  ): Promise<{ owned: E2bSandbox[]; total: number; etag?: string; notModified?: boolean }> {
+  ): Promise<{ owned: E2bSandbox[]; total: number; runningCount: number; etag?: string; notModified?: boolean }> {
     let res = await fetchWithEtag(this.net, DEST_API, { method: "GET", path: "/v2/sandboxes?state=running,paused", ifNoneMatch, signal });
-    if (res.notModified) return { owned: [], total: 0, etag: res.etag, notModified: true };
-    if (res.status === 401) {
-      throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "E2B rejected E2B_API_KEY (HTTP 401)").withAction("inventory");
+    if (res.notModified) return { owned: [], total: 0, runningCount: 0, etag: res.etag, notModified: true };
+    if (res.status === 401 || res.status === 403) {
+      throw mapUpstreamHttpError(res.response, { provider: "e2b", action: "inventory", isWrite: false });
     }
     if (res.status !== 200) {
       res = await fetchWithEtag(this.net, DEST_API, { method: "GET", path: "/sandboxes", ifNoneMatch, signal });
-      if (res.notModified) return { owned: [], total: 0, etag: res.etag, notModified: true };
-      if (res.status === 401) {
-        throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "E2B rejected E2B_API_KEY (HTTP 401)").withAction("inventory");
+      if (res.notModified) return { owned: [], total: 0, runningCount: 0, etag: res.etag, notModified: true };
+      if (res.status !== 200) {
+        throw mapUpstreamHttpError(res.response, { provider: "e2b", action: "inventory", isWrite: false });
       }
-      if (res.status !== 200) throw new Error(parseError(res.response));
     }
-    const all = res.response.json<E2bSandbox[]>();
+    const payload = parseUpstreamJson<unknown>(res.response, {
+      provider: "e2b",
+      action: "inventory",
+      isWrite: false,
+    });
+    if (!Array.isArray(payload)) {
+      throw invalidUpstreamEnvelope(res.response, "JSON array of sandboxes", {
+        provider: "e2b",
+        action: "inventory",
+        isWrite: false,
+      });
+    }
+    const all = payload as E2bSandbox[];
     for (const sb of all) this.rememberToken(sb);
     const owned = all.filter((sb) =>
       isOwnedMachine(
@@ -375,7 +398,8 @@ class E2bInstance implements ComputeInstance {
         { instanceId: this.instanceId, requireManagedLabel: false },
       ),
     );
-    return { owned, total: all.length, etag: res.etag };
+    const runningCount = all.filter((sb) => mapE2bState(sb.state).kind === "running").length;
+    return { owned, total: all.length, runningCount, etag: res.etag };
   }
 
   private async getEnvdToken(sandboxID: string, signal?: AbortSignal): Promise<string | undefined> {
@@ -391,21 +415,46 @@ class E2bInstance implements ComputeInstance {
   }
 
   async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
-    const { owned, etag, notModified } = await this.listSandboxes(cx.signal, query.if_none_match);
-    if (notModified) {
-      return { resources: [], coverage: [{ scope: "inventory", status: "checked", complete: true }], ...(etag ? { etag } : {}), not_modified: true };
+    try {
+      const { owned, etag, notModified } = await this.listSandboxes(cx.signal, query.if_none_match);
+      if (notModified) {
+        return { resources: [], coverage: [{ scope: "inventory", status: "checked", complete: true }], ...(etag ? { etag } : {}), not_modified: true };
+      }
+      const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
+      const filtered = wanted ? owned.filter((sb) => wanted.has(sandboxForgeName(sb))) : owned;
+      return {
+        resources: filtered.map((sb) => sandboxToResource(sb, this.config.expose_ports, this.defaultMemoryMiB())),
+        coverage: [{ scope: "inventory", status: "checked", complete: true }],
+        ...(etag ? { etag } : {}),
+      };
+    } catch (err) {
+      if (err instanceof Refusal && err.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED) throw err;
+      return {
+        resources: [],
+        coverage: [{ scope: "inventory", status: "unavailable", complete: false, detail: err instanceof Error ? err.message : String(err) }],
+      };
     }
-    const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
-    const filtered = wanted ? owned.filter((sb) => wanted.has(sandboxForgeName(sb))) : owned;
-    return {
-      resources: filtered.map((sb) => sandboxToResource(sb, this.config.expose_ports)),
-      coverage: [{ scope: "inventory", status: "checked", complete: true }],
-      ...(etag ? { etag } : {}),
-    };
   }
 
   async allocate(cx: AllocateContext, request: AllocateRequest): Promise<AllocationReceipt> {
     const name = request.name ?? `e2b-${cx.key.slice(0, 12)}`;
+    const broken = constraintsRefuse(
+      {
+        architectures: ["amd64"],
+        isolation: "vm",
+        persistence: "persistent",
+        max_memory_mib: this.effectiveMaxMemoryMiB(),
+        allocation: "allocate",
+      },
+      request.spec,
+    );
+    if (broken) {
+      throw new Refusal(Reason.SW_PROVIDER_ACTION_UNSUPPORTED, `cannot allocate ${name}: ${broken}`)
+        .withAction("create")
+        .withResource(name)
+        .withConstraint(broken);
+    }
+
     try {
       const { owned } = await this.listSandboxes(cx.signal);
       const byKey = owned.find((sb) => readAttempt(sb.metadata) === cx.key);
@@ -416,7 +465,7 @@ class E2bInstance implements ComputeInstance {
             .withAction("create")
             .withResource(name);
         }
-        return { action: "create", resource: sandboxToResource(byKey, this.config.expose_ports), repeated: true, native: sanitizeSandboxForReceipt(byKey) };
+        return { action: "create", resource: sandboxToResource(byKey, this.config.expose_ports, this.defaultMemoryMiB()), repeated: true, native: sanitizeSandboxForReceipt(byKey) };
       }
       const existing = owned.find((sb) => sandboxForgeName(sb) === name);
       if (existing) admitVerb("allocate", name, { kind: "listed", state: mapE2bState(existing.state) });
@@ -440,27 +489,43 @@ class E2bInstance implements ComputeInstance {
       signal: cx.signal,
     });
     if (res.status === 200 || res.status === 201) {
-      const sb = res.json<E2bSandbox>();
+      const sb = parseUpstreamJson<E2bSandbox>(res, {
+        provider: "e2b",
+        action: "create",
+        resource: name,
+        isWrite: true,
+      });
+      if (!sb || typeof sb !== "object" || typeof sb.sandboxID !== "string") {
+        throw invalidUpstreamEnvelope(res, "sandbox object with string sandboxID", {
+          provider: "e2b",
+          action: "create",
+          resource: name,
+          isWrite: true,
+        });
+      }
       sb.metadata = { ...metadata, ...(sb.metadata ?? {}) };
       sb.state = sb.state ?? "running";
       this.rememberToken(sb);
       this.recentAllocations.set(name, { sandboxID: sb.sandboxID, at: Date.now() });
       return {
         action: "create",
-        resource: sandboxToResource(sb, this.config.expose_ports),
+        resource: sandboxToResource(sb, this.config.expose_ports, this.defaultMemoryMiB()),
         repeated: res.header("idempotent-replayed") === "true",
         native: sanitizeSandboxForReceipt(sb),
       };
     }
-    if (res.status === 409) {
-      throw new Refusal(Reason.SW_PROVIDER_RESOURCE_EXISTS, parseError(res))
-        .withAction("create")
-        .withResource(name)
-        .withConstraint(verbStartsFrom("allocate"));
+    const mapped = mapUpstreamHttpError(res, {
+      provider: "e2b",
+      action: "create",
+      resource: name,
+      conflictKind: "resource",
+      isWrite: true,
+      bytesSent: true,
+    });
+    if (res.status === 409 && mapped instanceof Refusal) {
+      mapped.withConstraint(verbStartsFrom("allocate"));
     }
-    throw new Refusal(Reason.SW_PROVIDER_FAILED, `create ${name} failed (${res.status}): ${parseError(res)}`)
-      .withAction("create")
-      .withResource(name);
+    throw mapped;
   }
 
   async delete(cx: EffectContext, request: DeleteRequest): Promise<AllocationReceipt> {
@@ -513,14 +578,15 @@ class E2bInstance implements ComputeInstance {
       this.envdTokens.delete(target.sandboxID);
       this.recentAllocations.delete(targetName);
       this.runningCache.delete(targetName);
-      return { action: "delete", resource: sandboxToResource(target, this.config.expose_ports), repeated: res.header("idempotent-replayed") === "true", native: sanitizeSandboxForReceipt(target) };
+      return { action: "delete", resource: sandboxToResource(target, this.config.expose_ports, this.defaultMemoryMiB()), repeated: res.header("idempotent-replayed") === "true", native: sanitizeSandboxForReceipt(target) };
     }
-    if (res.status === 404) {
-      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, parseError(res)).withAction("delete").withResource(targetName);
-    }
-    throw new Refusal(Reason.SW_PROVIDER_FAILED, `delete ${targetName} failed (${res.status}): ${parseError(res)}`)
-      .withAction("delete")
-      .withResource(targetName);
+    throw mapUpstreamHttpError(res, {
+      provider: "e2b",
+      action: "delete",
+      resource: targetName,
+      isWrite: true,
+      bytesSent: true,
+    });
   }
 
   private async transition(action: LifecycleAction, cx: EffectContext, target: Target): Promise<TransitionReceipt> {
@@ -566,7 +632,16 @@ class E2bInstance implements ComputeInstance {
       const wantState = action === "stop" ? "paused" : "running";
       let updated: E2bSandbox =
         res.body.byteLength > 0
-          ? { ...found!, ...res.json<Partial<E2bSandbox>>(), state: wantState }
+          ? {
+              ...found!,
+              ...parseUpstreamJson<Partial<E2bSandbox>>(res, {
+                provider: "e2b",
+                action,
+                resource: target.resource,
+                isWrite: true,
+              }),
+              state: wantState,
+            }
           : { ...found!, state: wantState, generation: (found!.generation ?? 1) + 1 };
       for (let attempt = 0; attempt < 15; attempt++) {
         const chk = await this.net.http(DEST_API, { method: "GET", path: `/sandboxes/${encodeURIComponent(found!.sandboxID)}`, signal: cx.signal });
@@ -582,15 +657,19 @@ class E2bInstance implements ComputeInstance {
       this.rememberToken(updated);
       return {
         action,
-        resource: sandboxToResource(updated, this.config.expose_ports),
+        resource: sandboxToResource(updated, this.config.expose_ports, this.defaultMemoryMiB()),
         changed: true,
         repeated: res.header("idempotent-replayed") === "true",
         native: sanitizeSandboxForReceipt(updated),
       };
     }
-    throw new Refusal(Reason.SW_PROVIDER_FAILED, `${action} ${target.resource} failed (${res.status}): ${parseError(res)}`)
-      .withAction(action)
-      .withResource(target.resource);
+    throw mapUpstreamHttpError(res, {
+      provider: "e2b",
+      action,
+      resource: target.resource,
+      isWrite: true,
+      bytesSent: true,
+    });
   }
 
   start(cx: EffectContext, target: Target): Promise<TransitionReceipt> {
@@ -635,11 +714,24 @@ class E2bInstance implements ComputeInstance {
       }
       throw new OutcomeUnknown("exec", err instanceof Error ? err.message : String(err));
     }
-    if (res.status === 401) {
-      throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "E2B envd rejected credentials (401)").withAction("exec");
+    if (res.status === 401 || res.status === 403 || res.status === 429) {
+      throw mapUpstreamHttpError(res, {
+        provider: "e2b",
+        action: "exec",
+        resource: machineName ?? sandboxID,
+        isWrite: true,
+      });
     }
     if (res.status !== 200) {
-      throw new OutcomeUnknown("exec", `E2B envd Start returned HTTP ${res.status}: ${parseError(res)}`);
+      const mapped = mapUpstreamHttpError(res, {
+        provider: "e2b",
+        action: "exec",
+        resource: machineName ?? sandboxID,
+        isWrite: true,
+        bytesSent: true,
+      });
+      if (mapped instanceof OutcomeUnknown) throw mapped;
+      throw new OutcomeUnknown("exec", mapped.message);
     }
     const parsed = parseConnectProcessFrames(res.body);
     return { exitCode: parsed.exitCode, stdout: parsed.stdout, stderr: parsed.stderr };
@@ -774,27 +866,37 @@ class E2bInstance implements ComputeInstance {
     }
 
     if (res.status === 200 || res.status === 201) {
-      const snapId = res.json<{ snapshotID?: string }>().snapshotID;
+      const snapBody = parseUpstreamJson<{ snapshotID?: string }>(res, {
+        provider: "e2b",
+        action: "checkpoint",
+        resource: target.resource,
+        isWrite: true,
+      });
+      const snapId = snapBody.snapshotID;
       if (!snapId) throw new OutcomeUnknown("checkpoint", "E2B returned no snapshotID");
       const scoped = scopeCapture(this.instanceId, snapId);
       return {
         action: "checkpoint",
         capture: scoped,
-        resource: sandboxToResource(found!, this.config.expose_ports),
+        resource: sandboxToResource(found!, this.config.expose_ports, this.defaultMemoryMiB()),
         repeated: res.header("idempotent-replayed") === "true",
         native: { capture: scoped, snapshotID: snapId } as unknown as JsonValue,
       };
     }
-    throw new Refusal(Reason.SW_PROVIDER_FAILED, `capture ${target.resource} failed (${res.status}): ${parseError(res)}`)
-      .withAction("checkpoint")
-      .withResource(target.resource);
+    throw mapUpstreamHttpError(res, {
+      provider: "e2b",
+      action: "checkpoint",
+      resource: target.resource,
+      isWrite: true,
+      bytesSent: true,
+    });
   }
 
   async restore(cx: EffectContext, request: RestoreRequest): Promise<CaptureReceipt> {
     const prev = await orUnknown("restore", () => this.fetchOperation(cx.key, cx.signal));
     if (prev.found && prev.source === "endpoint" && prev.operation.status >= 200 && prev.operation.status < 300) {
       const sb = prev.operation.response as E2bSandbox;
-      return { action: "restore", capture: request.capture, resource: sandboxToResource(sb, this.config.expose_ports), repeated: true, native: sanitizeSandboxForReceipt(sb) };
+      return { action: "restore", capture: request.capture, resource: sandboxToResource(sb, this.config.expose_ports, this.defaultMemoryMiB()), repeated: true, native: sanitizeSandboxForReceipt(sb) };
     }
 
     const rawSnapId = unscopeCaptureOrRefuse(this.instanceId, request.capture, "restore");
@@ -812,20 +914,29 @@ class E2bInstance implements ComputeInstance {
           .withAction("restore")
           .withResource(targetName);
       }
-      await this.apiHttp("restore", {
+      const delRes = await this.apiHttp("restore", {
         method: "DELETE",
         path: `/sandboxes/${encodeURIComponent(existing!.sandboxID)}`,
         headers: { "Idempotency-Key": `${cx.key}-del` },
         timeoutMs: 60_000,
         signal: cx.signal,
       });
+      if (delRes.status !== 200 && delRes.status !== 202 && delRes.status !== 204 && delRes.status !== 404) {
+        throw mapUpstreamHttpError(delRes, {
+          provider: "e2b",
+          action: "restore",
+          resource: targetName,
+          isWrite: true,
+          bytesSent: true,
+        });
+      }
       this.envdTokens.delete(existing!.sandboxID);
       preserveId = existing!.sandboxID;
     } else {
       targetName = request.into.new.name;
       const byKey = owned.find((sb) => readAttempt(sb.metadata) === cx.key);
       if (byKey) {
-        return { action: "restore", capture: request.capture, resource: sandboxToResource(byKey, this.config.expose_ports), repeated: true, native: sanitizeSandboxForReceipt(byKey) };
+        return { action: "restore", capture: request.capture, resource: sandboxToResource(byKey, this.config.expose_ports, this.defaultMemoryMiB()), repeated: true, native: sanitizeSandboxForReceipt(byKey) };
       }
       const existing = owned.find((sb) => sandboxForgeName(sb) === targetName);
       admitRestoreInto(request.into, existing ? { kind: "listed", state: mapE2bState(existing.state) } : { kind: "unlisted" });
@@ -846,7 +957,20 @@ class E2bInstance implements ComputeInstance {
       signal: cx.signal,
     });
     if (res.status === 200 || res.status === 201) {
-      const sb = res.json<E2bSandbox>();
+      const sb = parseUpstreamJson<E2bSandbox>(res, {
+        provider: "e2b",
+        action: "restore",
+        resource: targetName,
+        isWrite: true,
+      });
+      if (!sb || typeof sb !== "object" || typeof sb.sandboxID !== "string") {
+        throw invalidUpstreamEnvelope(res, "sandbox object with string sandboxID", {
+          provider: "e2b",
+          action: "restore",
+          resource: targetName,
+          isWrite: true,
+        });
+      }
       sb.metadata = { ...metadata, ...(sb.metadata ?? {}) };
       if (!preserveId) sb.state = sb.state ?? "running";
       this.rememberToken(sb);
@@ -854,17 +978,18 @@ class E2bInstance implements ComputeInstance {
       return {
         action: "restore",
         capture: request.capture,
-        resource: sandboxToResource(sb, this.config.expose_ports),
+        resource: sandboxToResource(sb, this.config.expose_ports, this.defaultMemoryMiB()),
         repeated: res.header("idempotent-replayed") === "true",
         native: sanitizeSandboxForReceipt(sb),
       };
     }
-    if (res.status === 404) {
-      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, parseError(res)).withAction("restore").withResource(request.capture);
-    }
-    throw new Refusal(Reason.SW_PROVIDER_FAILED, `restore ${request.capture} failed (${res.status}): ${parseError(res)}`)
-      .withAction("restore")
-      .withResource(targetName);
+    throw mapUpstreamHttpError(res, {
+      provider: "e2b",
+      action: "restore",
+      resource: res.status === 404 ? request.capture : targetName,
+      isWrite: true,
+      bytesSent: true,
+    });
   }
 
   async retire(cx: EffectContext, ref: CaptureRef): Promise<CaptureReceipt> {
@@ -883,12 +1008,13 @@ class E2bInstance implements ComputeInstance {
     if (res.status === 200 || res.status === 202 || res.status === 204) {
       return { action: "retire", capture: ref.capture, resource, repeated: res.header("idempotent-replayed") === "true", native: { snapshotID: ref.capture } };
     }
-    if (res.status === 404) {
-      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, parseError(res)).withAction("retire").withResource(ref.capture);
-    }
-    throw new Refusal(Reason.SW_PROVIDER_FAILED, `retire ${ref.capture} failed (${res.status}): ${parseError(res)}`)
-      .withAction("retire")
-      .withResource(ref.capture);
+    throw mapUpstreamHttpError(res, {
+      provider: "e2b",
+      action: "retire",
+      resource: ref.capture,
+      isWrite: true,
+      bytesSent: true,
+    });
   }
 
   async lookup(cx: LookupContext, attempted: Attempted): Promise<Found> {
@@ -947,12 +1073,13 @@ class E2bInstance implements ComputeInstance {
   }
 
   async economics(cx: ReadContext): Promise<ProviderEconomics> {
-    let activeCount = 0;
+    let runningCount = 0;
     try {
-      activeCount = (await this.listSandboxes(cx.signal)).total;
+      runningCount = (await this.listSandboxes(cx.signal)).runningCount;
     } catch {
       // Static rate card fallback.
     }
+    const concurrencyLimit = this.config.max_concurrent_sandboxes ?? 20;
     const allTiers: PriceTier[] = E2B_TIERS.map((t) => ({
       size: t.size,
       vcpu: t.vcpu,
@@ -978,7 +1105,14 @@ class E2bInstance implements ComputeInstance {
       observed_at: cx.clock.now().toISOString(),
       tiers: pinned.length > 0 ? pinned : allTiers,
       data_locality: { ...(region ? { region } : {}), residency: inferResidencyFromRegion(region) ?? "us", jurisdiction: "us_entity" },
-      quotas: { active_sandboxes: { used: activeCount, limit: 20, remaining: Math.max(0, 20 - activeCount) }, can_start: true },
+      quotas: {
+        active_sandboxes: {
+          used: runningCount,
+          limit: concurrencyLimit,
+          remaining: Math.max(0, concurrencyLimit - runningCount),
+        },
+        can_start: runningCount < concurrencyLimit,
+      },
       notes: notesParts.join(" · "),
     };
   }
@@ -1037,7 +1171,8 @@ export function createE2bProvider(options?: {
         timeout_seconds: { type: "integer", minimum: 30, maximum: 86400 },
         allow_public_traffic: { type: "boolean" },
         expose_ports: { type: "array", items: { type: "integer", minimum: 1, maximum: 65535 } },
-        max_memory_mib: { type: "integer", minimum: 512, maximum: 16384 },
+        max_memory_mib: { type: "integer", minimum: 512, maximum: 8192 },
+        max_concurrent_sandboxes: { type: "integer", minimum: 1, maximum: 10000 },
         benchmark_history_path: { type: "string", minLength: 1 },
       },
     },

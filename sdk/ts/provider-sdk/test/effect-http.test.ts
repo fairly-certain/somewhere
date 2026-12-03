@@ -26,10 +26,12 @@ import {
   deterministicRequestId,
   disableDistilledRetries,
   extractOutcomeUnknown,
+  invalidUpstreamEnvelope,
   mapUpstreamHttpError,
   Net,
   OutcomeUnknown,
   parseCloudError,
+  parseUpstreamJson,
   pollOperation,
   ProviderFailure,
   Reason,
@@ -811,5 +813,62 @@ describe("Shared pollOperation, parseCloudError, and verbatim mapUpstreamHttpErr
     expect((err504 as ProviderFailure).hint).toBeTruthy();
     expect(err504.message).toContain("upstream gateway timeout");
     expect(err504.message).toContain("amzn-504");
+
+    // 500 on mutating write -> OutcomeUnknown (not Refusal or ProviderFailure).
+    const err500Write = mapUpstreamHttpError(
+      { status: 500, headers: { "x-request-id": "req-500-w" }, body: '{"error":"db commit timeout"}' },
+      { provider: "daytona", action: "create", isWrite: true, bytesSent: true },
+    );
+    expect(err500Write).toBeInstanceOf(OutcomeUnknown);
+    expect((err500Write as OutcomeUnknown).action).toBe("create");
+    expect(err500Write.message).toContain("HTTP 500");
+    expect(err500Write.message).toContain("db commit timeout");
+    expect(err500Write.toDetail().upstream?.status).toBe(500);
+
+    // 429 preserves Retry-After and rate-limit headers in message, hint, and upstream details.
+    const err429 = mapUpstreamHttpError(
+      {
+        status: 429,
+        headers: [
+          ["Retry-After", "17"],
+          ["X-RateLimit-Remaining", "0"],
+        ],
+        body: '{"message":"too many requests"}',
+      },
+      { provider: "e2b", action: "create", isWrite: true },
+    );
+    expect(err429).toBeInstanceOf(ProviderFailure);
+    expect(err429.message).toContain("retry-after=17");
+    expect((err429 as ProviderFailure).hint).toContain("retry-after: 17");
+    expect(err429.toDetail().upstream?.quotaHeaders?.["retry-after"]).toBe("17");
+
+    // Truncated 2xx JSON on write -> OutcomeUnknown; on read -> ProviderFailure(SW_PROVIDER_READ_FAILED).
+    expect(() =>
+      parseUpstreamJson(
+        { status: 201, headers: [], body: '{"id":"sb_1","st' },
+        { provider: "daytona", action: "create", isWrite: true },
+      ),
+    ).toThrow(OutcomeUnknown);
+    let readParseErr: unknown;
+    try {
+      parseUpstreamJson(
+        { status: 200, headers: [], body: '{"items":[' },
+        { provider: "daytona", action: "inventory", isWrite: false },
+      );
+    } catch (e) {
+      readParseErr = e;
+    }
+    expect(readParseErr).toBeInstanceOf(ProviderFailure);
+    expect((readParseErr as ProviderFailure).reason).toBe(Reason.SW_PROVIDER_READ_FAILED);
+
+    // Unexpected 200 envelope -> ProviderFailure(SW_PROVIDER_READ_FAILED) on read, OutcomeUnknown on write.
+    const badInvEnv = invalidUpstreamEnvelope(
+      { status: 200, headers: [], body: '{"data":[]}' },
+      "array or { items: [...] }",
+      { provider: "daytona", action: "inventory", isWrite: false },
+    );
+    expect(badInvEnv).toBeInstanceOf(ProviderFailure);
+    expect((badInvEnv as ProviderFailure).reason).toBe(Reason.SW_PROVIDER_READ_FAILED);
+    expect(badInvEnv.message).toContain('{"data":[]}');
   });
 });

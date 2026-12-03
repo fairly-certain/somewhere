@@ -173,6 +173,16 @@ export async function startMockModal(certDir: string, port = 0, options?: MockMo
         const want = sub === "start" ? "running" : "stopped";
         const changed = sb.state !== want;
         sb.state = want;
+        if (want === "stopped") {
+          sb.tunnels = {};
+        } else if (want === "running") {
+          const reqPorts: number[] = Array.isArray(jsonBody.encrypted_ports) ? jsonBody.encrypted_ports : [];
+          if (reqPorts.length > 0) {
+            const restored: Record<string, string> = {};
+            for (const p of reqPorts) restored[String(p)] = `https://ta-${sb.id}-${p}.w.modal.host`;
+            sb.tunnels = restored;
+          }
+        }
         if (changed) sb.generation = ++revision;
         const payload = { sandbox: { ...sb }, changed };
         if (idemKey) ops.set(idemKey, { key: idemKey, method: "POST", path, status: 200, response: payload });

@@ -19,9 +19,13 @@ import {
   SW_META_ATTEMPT,
   FoundResult,
   inferResidencyFromRegion,
+  invalidUpstreamEnvelope,
   isOwnedMachine,
+  mapUpstreamHttpError,
   NetError,
   OutcomeUnknown,
+  parseUpstreamJson,
+  ProviderFailure,
   Ran,
   readBenchmarkNote,
   readForgeMeta,
@@ -122,6 +126,7 @@ interface ModalSandboxRecord {
   labels?: Record<string, string>;
   snapshot_image_id?: string | null;
   tunnels?: Record<string, string>;
+  tunnel_error?: string | null;
 }
 
 interface ModalOperation {
@@ -174,17 +179,6 @@ function sandboxToResource(sb: ModalSandboxRecord, defaultMemMiB: number, expose
   };
 }
 
-function parseError(res: HttpResponse): string {
-  try {
-    const b = res.json<{ detail?: unknown; message?: string; error?: string }>();
-    if (typeof b.detail === "string") return b.detail;
-    if (b.detail !== undefined) return JSON.stringify(b.detail);
-    return b.message ?? b.error ?? `HTTP ${res.status}`;
-  } catch {
-    return res.text() || `HTTP ${res.status}`;
-  }
-}
-
 function extractModalWorkspaceId(baseUrl: string): string | undefined {
   try {
     const parsed = new URL(baseUrl);
@@ -201,7 +195,7 @@ async function orUnknown<T>(action: string, fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
   } catch (err) {
-    if (err instanceof Refusal || err instanceof OutcomeUnknown) throw err;
+    if (err instanceof Refusal || err instanceof OutcomeUnknown || err instanceof ProviderFailure) throw err;
     throw new OutcomeUnknown(action, err instanceof Error ? err.message : String(err));
   }
 }
@@ -262,10 +256,11 @@ class ModalInstance implements ComputeInstance {
     action: string,
     opts: { method: string; path: string; json?: unknown; headers?: Record<string, string>; timeoutMs?: number; signal?: AbortSignal },
   ): Promise<HttpResponse> {
+    const isWrite = opts.method.toUpperCase() !== "GET" && opts.method.toUpperCase() !== "HEAD";
     return orUnknown(action, async () => {
       const res = await this.net.http(DESTINATION, opts);
       if (res.status === 401) {
-        throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "Modal bridge rejected MODAL_BRIDGE_TOKEN (HTTP 401)").withAction(action);
+        throw mapUpstreamHttpError(res, { provider: "modal", action, isWrite });
       }
       return res;
     });
@@ -294,12 +289,22 @@ class ModalInstance implements ComputeInstance {
       signal,
     });
     if (res.notModified) return { sandboxes: [], etag: res.etag, notModified: true };
-    if (res.status === 401) {
-      throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "Modal bridge rejected MODAL_BRIDGE_TOKEN (401)").withAction("inventory");
+    if (res.status !== 200) {
+      throw mapUpstreamHttpError(res.response, { provider: "modal", action: "inventory", isWrite: false });
     }
-    if (res.status !== 200) throw new Error(parseError(res.response));
-    const payload = res.response.json<{ sandboxes?: ModalSandboxRecord[] }>();
-    const owned = (payload.sandboxes ?? []).filter((sb) =>
+    const payload = parseUpstreamJson<unknown>(res.response, {
+      provider: "modal",
+      action: "inventory",
+      isWrite: false,
+    });
+    if (!payload || typeof payload !== "object" || !Array.isArray((payload as { sandboxes?: unknown }).sandboxes)) {
+      throw invalidUpstreamEnvelope(res.response, "{ sandboxes: [...] }", {
+        provider: "modal",
+        action: "inventory",
+        isWrite: false,
+      });
+    }
+    const owned = (payload as { sandboxes: ModalSandboxRecord[] }).sandboxes.filter((sb) =>
       isOwnedMachine(
         { name: sb.name, id: sb.id, metadata: sb.labels },
         { instanceId: this.instanceId, requireManagedLabel: false },
@@ -309,22 +314,30 @@ class ModalInstance implements ComputeInstance {
   }
 
   async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
-    const { sandboxes, etag, notModified } = await this.listSandboxes(cx.signal, query.if_none_match);
-    if (notModified) {
+    try {
+      const { sandboxes, etag, notModified } = await this.listSandboxes(cx.signal, query.if_none_match);
+      if (notModified) {
+        return {
+          resources: [],
+          coverage: [{ scope: "inventory", status: "checked", complete: true }],
+          ...(etag ? { etag } : {}),
+          not_modified: true,
+        };
+      }
+      const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
+      const filtered = wanted ? sandboxes.filter((sb) => wanted.has(sb.name)) : sandboxes;
       return {
-        resources: [],
+        resources: filtered.map((sb) => sandboxToResource(sb, this.defaultMemMiB, this.config.expose_ports)),
         coverage: [{ scope: "inventory", status: "checked", complete: true }],
         ...(etag ? { etag } : {}),
-        not_modified: true,
+      };
+    } catch (err) {
+      if (err instanceof Refusal && err.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED) throw err;
+      return {
+        resources: [],
+        coverage: [{ scope: "inventory", status: "unavailable", complete: false, detail: err instanceof Error ? err.message : String(err) }],
       };
     }
-    const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
-    const filtered = wanted ? sandboxes.filter((sb) => wanted.has(sb.name)) : sandboxes;
-    return {
-      resources: filtered.map((sb) => sandboxToResource(sb, this.defaultMemMiB, this.config.expose_ports)),
-      coverage: [{ scope: "inventory", status: "checked", complete: true }],
-      ...(etag ? { etag } : {}),
-    };
   }
 
   async allocate(cx: AllocateContext, request: AllocateRequest): Promise<AllocationReceipt> {
@@ -378,7 +391,20 @@ class ModalInstance implements ComputeInstance {
       signal: cx.signal,
     });
     if (res.status === 200 || res.status === 201) {
-      const sb = res.json<ModalSandboxRecord>();
+      const sb = parseUpstreamJson<ModalSandboxRecord>(res, {
+        provider: "modal",
+        action: "create",
+        resource: name,
+        isWrite: true,
+      });
+      if (!sb || typeof sb !== "object" || typeof sb.id !== "string") {
+        throw invalidUpstreamEnvelope(res, "sandbox object with string id", {
+          provider: "modal",
+          action: "create",
+          resource: name,
+          isWrite: true,
+        });
+      }
       sb.labels = { ...labels, ...(sb.labels ?? {}) };
       return {
         action: "create",
@@ -387,15 +413,18 @@ class ModalInstance implements ComputeInstance {
         native: sb as unknown as JsonValue,
       };
     }
-    if (res.status === 409) {
-      throw new Refusal(Reason.SW_PROVIDER_RESOURCE_EXISTS, parseError(res))
-        .withAction("create")
-        .withResource(name)
-        .withConstraint(verbStartsFrom("allocate"));
+    const mapped = mapUpstreamHttpError(res, {
+      provider: "modal",
+      action: "create",
+      resource: name,
+      conflictKind: "resource",
+      isWrite: true,
+      bytesSent: true,
+    });
+    if (res.status === 409 && mapped instanceof Refusal) {
+      mapped.withConstraint(verbStartsFrom("allocate"));
     }
-    throw new Refusal(Reason.SW_PROVIDER_FAILED, `create ${name} failed (${res.status}): ${parseError(res)}`)
-      .withAction("create")
-      .withResource(name);
+    throw mapped;
   }
 
   async delete(cx: EffectContext, request: DeleteRequest): Promise<AllocationReceipt> {
@@ -438,7 +467,15 @@ class ModalInstance implements ComputeInstance {
     });
     if (res.status === 200 || res.status === 202 || res.status === 204) {
       this.runningCache.delete(target.name);
-      const sb = res.body.byteLength > 0 ? res.json<ModalSandboxRecord>() : target;
+      const sb =
+        res.body.byteLength > 0
+          ? parseUpstreamJson<ModalSandboxRecord>(res, {
+              provider: "modal",
+              action: "delete",
+              resource: target.name,
+              isWrite: true,
+            })
+          : target;
       return {
         action: "delete",
         resource: sandboxToResource(sb, this.defaultMemMiB, this.config.expose_ports),
@@ -446,9 +483,13 @@ class ModalInstance implements ComputeInstance {
         native: sb as unknown as JsonValue,
       };
     }
-    throw new Refusal(Reason.SW_PROVIDER_FAILED, `delete ${target.name} failed (${res.status}): ${parseError(res)}`)
-      .withAction("delete")
-      .withResource(target.name);
+    throw mapUpstreamHttpError(res, {
+      provider: "modal",
+      action: "delete",
+      resource: target.name,
+      isWrite: true,
+      bytesSent: true,
+    });
   }
 
   private async transition(action: LifecycleAction, cx: EffectContext, target: Target): Promise<TransitionReceipt> {
@@ -477,25 +518,48 @@ class ModalInstance implements ComputeInstance {
     const res = await this.apiHttp(action, {
       method: "POST",
       path: `/v1/sandboxes/${encodeURIComponent(found!.id)}/${action}`,
-      json: {},
+      json:
+        action === "start"
+          ? {
+              encrypted_ports: this.config.expose_ports ?? [],
+              timeout_seconds: this.defaultTtlSeconds,
+            }
+          : {},
       headers: { "Idempotency-Key": opKey },
       timeoutMs: 90_000,
       signal: cx.signal,
     });
     if (res.status >= 200 && res.status < 300) {
-      const payload = res.json<{ sandbox: ModalSandboxRecord; changed: boolean }>();
+      const payload = parseUpstreamJson<{ sandbox?: ModalSandboxRecord; changed?: boolean }>(res, {
+        provider: "modal",
+        action,
+        resource: target.resource,
+        isWrite: true,
+      });
+      if (!payload || typeof payload !== "object" || !payload.sandbox || typeof payload.sandbox.id !== "string") {
+        throw invalidUpstreamEnvelope(res, "{ sandbox: {...}, changed: boolean }", {
+          provider: "modal",
+          action,
+          resource: target.resource,
+          isWrite: true,
+        });
+      }
       if (action === "stop") this.runningCache.delete(found!.name);
       return {
         action,
         resource: sandboxToResource(payload.sandbox, this.defaultMemMiB, this.config.expose_ports),
-        changed: payload.changed,
+        changed: Boolean(payload.changed),
         repeated: res.header("idempotent-replayed") === "true",
         native: payload as unknown as JsonValue,
       };
     }
-    throw new Refusal(Reason.SW_PROVIDER_FAILED, `${action} ${target.resource} failed (${res.status}): ${parseError(res)}`)
-      .withAction(action)
-      .withResource(target.resource);
+    throw mapUpstreamHttpError(res, {
+      provider: "modal",
+      action,
+      resource: target.resource,
+      isWrite: true,
+      bytesSent: true,
+    });
   }
 
   start(cx: EffectContext, target: Target): Promise<TransitionReceipt> {
@@ -575,13 +639,31 @@ class ModalInstance implements ComputeInstance {
       sandboxId = refreshed.id;
       res = await doExec(sandboxId);
     }
-    if (res.status === 401) {
-      throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "Modal bridge rejected token (401)").withAction("exec");
+    if (res.status === 401 || res.status === 403 || res.status === 429) {
+      throw mapUpstreamHttpError(res, {
+        provider: "modal",
+        action: "exec",
+        resource: request.machine,
+        isWrite: true,
+      });
     }
     if (res.status !== 200) {
-      throw new OutcomeUnknown("exec", `Modal bridge exec failed (${res.status}): ${parseError(res)}`);
+      const mapped = mapUpstreamHttpError(res, {
+        provider: "modal",
+        action: "exec",
+        resource: request.machine,
+        isWrite: true,
+        bytesSent: true,
+      });
+      if (mapped instanceof OutcomeUnknown) throw mapped;
+      throw new OutcomeUnknown("exec", mapped.message);
     }
-    const ran = res.json<{ exitCode?: number; stdout_b64?: string; stderr_b64?: string }>();
+    const ran = parseUpstreamJson<{ exitCode?: number; stdout_b64?: string; stderr_b64?: string }>(res, {
+      provider: "modal",
+      action: "exec",
+      resource: request.machine,
+      isWrite: true,
+    });
     if (ran.stdout_b64) await output.stdout(Buffer.from(ran.stdout_b64, "base64"));
     if (ran.stderr_b64) await output.stderr(Buffer.from(ran.stderr_b64, "base64"));
     return Ran.exited(ran.exitCode ?? 0);
@@ -620,7 +702,20 @@ class ModalInstance implements ComputeInstance {
       signal: cx.signal,
     });
     if (res.status === 200 || res.status === 201) {
-      const body = res.json<{ snapshot_id: string; sandbox: ModalSandboxRecord }>();
+      const body = parseUpstreamJson<{ snapshot_id?: string; sandbox?: ModalSandboxRecord }>(res, {
+        provider: "modal",
+        action: "checkpoint",
+        resource: target.resource,
+        isWrite: true,
+      });
+      if (!body || typeof body !== "object" || typeof body.snapshot_id !== "string" || !body.snapshot_id) {
+        throw invalidUpstreamEnvelope(res, "{ snapshot_id: string }", {
+          provider: "modal",
+          action: "checkpoint",
+          resource: target.resource,
+          isWrite: true,
+        });
+      }
       const scoped = scopeCapture(this.instanceId, body.snapshot_id);
       return {
         action: "checkpoint",
@@ -630,9 +725,13 @@ class ModalInstance implements ComputeInstance {
         native: { capture: scoped, snapshot_id: body.snapshot_id, sandbox: body.sandbox ?? found! } as unknown as JsonValue,
       };
     }
-    throw new Refusal(Reason.SW_PROVIDER_FAILED, `capture ${target.resource} failed (${res.status}): ${parseError(res)}`)
-      .withAction("checkpoint")
-      .withResource(target.resource);
+    throw mapUpstreamHttpError(res, {
+      provider: "modal",
+      action: "checkpoint",
+      resource: target.resource,
+      isWrite: true,
+      bytesSent: true,
+    });
   }
 
   async restore(cx: EffectContext, request: RestoreRequest): Promise<CaptureReceipt> {
@@ -660,12 +759,21 @@ class ModalInstance implements ComputeInstance {
           .withAction("restore")
           .withResource(targetName);
       }
-      await this.apiHttp("restore", {
+      const delRes = await this.apiHttp("restore", {
         method: "DELETE",
         path: `/v1/sandboxes/${encodeURIComponent(existing!.id)}`,
         headers: { "Idempotency-Key": `${cx.key}-del` },
         signal: cx.signal,
       });
+      if (delRes.status !== 200 && delRes.status !== 202 && delRes.status !== 204 && delRes.status !== 404) {
+        throw mapUpstreamHttpError(delRes, {
+          provider: "modal",
+          action: "restore",
+          resource: targetName,
+          isWrite: true,
+          bytesSent: true,
+        });
+      }
       memoryMib = existing?.memory_mib ?? this.defaultMemMiB;
       preserveId = existing!.id;
     } else {
@@ -693,7 +801,20 @@ class ModalInstance implements ComputeInstance {
       signal: cx.signal,
     });
     if (res.status === 200 || res.status === 201) {
-      const sb = res.json<ModalSandboxRecord>();
+      const sb = parseUpstreamJson<ModalSandboxRecord>(res, {
+        provider: "modal",
+        action: "restore",
+        resource: targetName,
+        isWrite: true,
+      });
+      if (!sb || typeof sb !== "object" || typeof sb.id !== "string") {
+        throw invalidUpstreamEnvelope(res, "sandbox object with string id", {
+          provider: "modal",
+          action: "restore",
+          resource: targetName,
+          isWrite: true,
+        });
+      }
       sb.labels = { ...labels, ...(sb.labels ?? {}) };
       return {
         action: "restore",
@@ -703,12 +824,13 @@ class ModalInstance implements ComputeInstance {
         native: sb as unknown as JsonValue,
       };
     }
-    if (res.status === 404) {
-      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, parseError(res)).withAction("restore").withResource(request.capture);
-    }
-    throw new Refusal(Reason.SW_PROVIDER_FAILED, `restore ${request.capture} failed (${res.status}): ${parseError(res)}`)
-      .withAction("restore")
-      .withResource(targetName);
+    throw mapUpstreamHttpError(res, {
+      provider: "modal",
+      action: "restore",
+      resource: res.status === 404 ? request.capture : targetName,
+      isWrite: true,
+      bytesSent: true,
+    });
   }
 
   async retire(cx: EffectContext, ref: CaptureRef): Promise<CaptureReceipt> {
@@ -727,12 +849,13 @@ class ModalInstance implements ComputeInstance {
     if (res.status === 200 || res.status === 204) {
       return { action: "retire", capture: ref.capture, resource, repeated: res.header("idempotent-replayed") === "true", native: { snapshot_id: rawSnapId } };
     }
-    if (res.status === 404) {
-      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, parseError(res)).withAction("retire").withResource(ref.capture);
-    }
-    throw new Refusal(Reason.SW_PROVIDER_FAILED, `retire ${ref.capture} failed (${res.status}): ${parseError(res)}`)
-      .withAction("retire")
-      .withResource(ref.capture);
+    throw mapUpstreamHttpError(res, {
+      provider: "modal",
+      action: "retire",
+      resource: ref.capture,
+      isWrite: true,
+      bytesSent: true,
+    });
   }
 
   async lookup(cx: LookupContext, attempted: Attempted): Promise<Found> {

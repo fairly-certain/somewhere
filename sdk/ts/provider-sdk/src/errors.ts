@@ -666,10 +666,10 @@ export function mapUpstreamHttpError(
     return ref;
   }
 
-  if (opts.isWrite && opts.bytesSent && (parsed.status === 502 || parsed.status === 503 || parsed.status === 504)) {
+  if (opts.isWrite && parsed.status !== undefined && parsed.status >= 500 && parsed.status < 600) {
     return new OutcomeUnknown(
       opts.action ?? "create",
-      formatVerbatimUpstreamMessage(`${label} ambiguous gateway response after write`, parsed),
+      formatVerbatimUpstreamMessage(`${label} ambiguous HTTP ${parsed.status} response after write`, parsed),
     ).withUpstream(upstream);
   }
 
@@ -698,10 +698,100 @@ export function mapUpstreamHttpError(
       ? `Upstream rate limit hit${retryAfter ? ` (retry-after: ${retryAfter})` : ""}; wait and retry or select an alternate provider.`
       : "Inspect the verbatim upstream error body and request ID, then retry or run diagnostics.";
 
+  const failureReason =
+    !opts.isWrite && opts.action === "inventory"
+      ? Reason.SW_PROVIDER_READ_FAILED
+      : Reason.SW_PROVIDER_FAILED;
+
   return new ProviderFailure(
-    Reason.SW_PROVIDER_FAILED,
+    failureReason,
     formatVerbatimUpstreamMessage(`${label} failed`, parsed),
   )
     .withHint(hint)
     .withUpstream(upstream);
+}
+
+/**
+ * Parses a JSON body from an upstream HTTP response.
+ *
+ * On truncated, empty, or malformed JSON:
+ * - For mutating writes (`opts.isWrite === true`), throws `OutcomeUnknown` with verbatim
+ *   upstream status/headers/body snippet so the daemon reconciles instead of leaking `SyntaxError`.
+ * - For reads (`!opts.isWrite`), throws `ProviderFailure(SW_PROVIDER_READ_FAILED)` with
+ *   verbatim upstream details.
+ */
+export function parseUpstreamJson<T>(
+  res: UpstreamErrorInput & { status: number },
+  opts: MapUpstreamErrorOptions = {},
+): T {
+  const parsedErr = parseCloudError(res);
+  const raw = parsedErr.rawBody;
+  if (!raw.trim()) {
+    const label = opts.provider ? `${opts.provider} upstream` : "upstream provider";
+    const upstream = toUpstreamDetails(parsedErr);
+    if (opts.isWrite) {
+      throw new OutcomeUnknown(
+        opts.action ?? "create",
+        formatVerbatimUpstreamMessage(`${label} returned empty JSON body after write`, parsedErr),
+      ).withUpstream(upstream);
+    }
+    throw new ProviderFailure(
+      Reason.SW_PROVIDER_READ_FAILED,
+      formatVerbatimUpstreamMessage(`${label} returned empty JSON body`, parsedErr),
+    ).withUpstream(upstream);
+  }
+  try {
+    return JSON.parse(raw) as T;
+  } catch (err) {
+    const label = opts.provider ? `${opts.provider} upstream` : "upstream provider";
+    const upstream = toUpstreamDetails(parsedErr);
+    const parseMsg = err instanceof Error ? err.message : String(err);
+    if (opts.isWrite) {
+      throw new OutcomeUnknown(
+        opts.action ?? "create",
+        formatVerbatimUpstreamMessage(
+          `${label} returned malformed/truncated JSON after write (${parseMsg})`,
+          parsedErr,
+        ),
+      ).withUpstream(upstream);
+    }
+    throw new ProviderFailure(
+      Reason.SW_PROVIDER_READ_FAILED,
+      formatVerbatimUpstreamMessage(
+        `${label} returned malformed/truncated JSON (${parseMsg})`,
+        parsedErr,
+      ),
+    ).withUpstream(upstream);
+  }
+}
+
+/**
+ * Constructs a structured `ProviderError` when an upstream 2xx JSON response does not
+ * match the expected envelope shape (e.g. `{ data: [...] }` instead of an array or
+ * `{ items: [...] }`), preventing silent coercion to an empty `complete: true` inventory.
+ */
+export function invalidUpstreamEnvelope(
+  res: UpstreamErrorInput,
+  expected: string,
+  opts: MapUpstreamErrorOptions = {},
+): ProviderError {
+  const parsed = parseCloudError(res);
+  const upstream = toUpstreamDetails(parsed);
+  const label = opts.provider ? `${opts.provider} upstream` : "upstream provider";
+  if (opts.isWrite) {
+    return new OutcomeUnknown(
+      opts.action ?? "create",
+      formatVerbatimUpstreamMessage(
+        `${label} returned unexpected response shape after write (expected ${expected})`,
+        parsed,
+      ),
+    ).withUpstream(upstream);
+  }
+  return new ProviderFailure(
+    Reason.SW_PROVIDER_READ_FAILED,
+    formatVerbatimUpstreamMessage(
+      `${label} returned unexpected response shape (expected ${expected})`,
+      parsed,
+    ),
+  ).withUpstream(upstream);
 }
