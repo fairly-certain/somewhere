@@ -73,7 +73,7 @@ Run `sw --help` for installed commands and `sw config explain KEY` for a setting
 
 Coding agents connect over MCP (`somewhere mcp serve --profile coding`) or the CLI (`sw fs ...`) to read, outline, search, batch-evaluate, atomically patch+verify, and run parallel commands inside running machines via the typed `workspace.*` capabilities without shell quoting overhead.
 
-Somewhere bundles Agent Skills generated from `swd`'s Describe View: `sw-workspace`, `sw-machines`, `sw-claims`, `sw-work`, `sw-compute`, `sw-vpn`, `sw-accounts`, `sw-daemon`, and `sw-agent`. Run `sw skills list` to inspect them. Guest guidance ships inside the CLI (`clients/cli/pkg/assets/provision/guest/guest-AGENTS.md`) and is synced into running guests with `sw machine sync-docs <machine>`.
+Somewhere bundles 11 Agent Skills generated from `swd`'s Describe View: `sw-workspace`, `sw-machines`, `sw-claims`, `sw-work`, `sw-compute`, `sw-ingress`, `sw-secrets`, `sw-vpn`, `sw-accounts`, `sw-daemon`, and `sw-agent`. Run `sw skills list` to inspect them. Guest guidance ships inside the CLI (`clients/cli/pkg/assets/provision/guest/guest-AGENTS.md`) and is synced into running guests with `sw machine sync-docs <machine>`.
 
 ## Documentation
 

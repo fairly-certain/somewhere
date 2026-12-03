@@ -8,7 +8,7 @@ Memory is the scarce resource on a laptop, so machines follow an orb-style sleep
 
 Each stop is an ordinary `machine.stop.v1` Operation, the one `sw fleet sleep` submits, under the daemon's principal and keyed `idle-sweep:<machine>:<generation>`. The sweep's own result lists every machine it considered and why it skipped one. `sw fleet` shows each machine's idle time and marks one the sweep will stop as "sleeping soon".
 
-Any `sw machine open`, `sw run`, `sw exec`, or `sw machine wake` starts a sleeping machine again before doing its work, so waking is never a separate step.
+Any `sw machine open`, `sw run`, or `sw machine wake` starts a sleeping machine again before doing its work, so waking is never a separate step. `sw exec` never wakes a stopped machine; start it first with `sw machine start` (or `sw machine wake`).
 
 ```sh
 sw fleet                            # idle time per machine; "sleeping soon" marks the next stops
@@ -66,7 +66,7 @@ Open the apps through their [browser links](#browser-links). Use the URLs in `sw
 or `sw machine inspect`.
 Run builds, tests, installs, dev servers and searches inside the machine with `sw run` or `sw exec`.
 
-`sw exec <machine> -- <command>` is the backend-neutral escape hatch for commands that are not declared package scripts. It resolves machine and repository paths, starts a stopped machine, forwards only `SOMEWHERE_MACHINE` and `SOMEWHERE_TICKET`, puts the guest's `~/.local/bin` first on `PATH`, and preserves process streams, exact arguments, and exit status. Use `--repo` for a repository path under `~/stack` or `--cwd` for a clean absolute guest path; use `sh -lc` explicitly only when shell behavior is required.
+`sw exec <machine> -- <command>` is the backend-neutral escape hatch for commands that are not declared package scripts. It resolves machine and repository paths, requires a running machine (never wakes a stopped machine — start it first with `sw machine start` or `sw machine wake`), forwards only `SOMEWHERE_MACHINE` and `SOMEWHERE_TICKET`, puts the guest's `~/.local/bin` first on `PATH`, and preserves process streams, exact arguments, and exit status. Use `--repo` for a repository path under `~/stack` or `--cwd` for a clean absolute guest path; use `sh -lc` explicitly only when shell behavior is required.
 See [the exec reference](../cli/exec.md) for its process, output, and automation contract.
 
 Use [local service management](../guest/local-services.md) for current local setup.

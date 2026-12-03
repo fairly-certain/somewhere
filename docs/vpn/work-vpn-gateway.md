@@ -46,12 +46,12 @@ For native, `setup`:
    sudo's own prompt. `make install-local` puts `sw-vpn-helper`, and the
    OpenVPN from `make openvpn`, beside `somewhere` for it.
 4. Installs the gateway's LaunchAgent (`dev.fairlycertain.somewhere.vpn-native`), which runs
-   `sw vpn native run` at login and logs to `~/Library/Logs/sw-vpn-native.log`.
+   `sw-vpnd native` (or `sw-machined vpn native run`) at login and logs to `~/Library/Logs/sw-vpn-native.log`.
    The gateway joins the tailnet as the tagged node `sw-gateway` and keeps its state
    in `~/.local/state/somewhere/vpn-native`, beside the profile.
 5. Sets `vpn.placement`, points the tailnet's split DNS for the work domains at the
    gateway, and rewrites this Mac's resolver guards. Split DNS needs the OAuth client
-   from `sw vpn native oauth`, with DNS write.
+   from `sw-machined vpn native oauth`, with DNS write.
 
 For remote, `setup` checks the cloud machine and its service; it never starts the
 machine, because that costs money. Start it with `sw vpn up`.
@@ -62,7 +62,7 @@ points DNS at the new one. Leaving native also stops its gateway, which deletes 
 tailnet node; leaving remote leaves the cloud machine running, so stop it with
 `sw vpn down`.
 
-Remove native with `sw vpn native agent --uninstall` and
+Remove native with `sw-machined vpn native agent --uninstall` and
 `sudo sw-vpn-helper uninstall`.
 
 ### Installing the root helper

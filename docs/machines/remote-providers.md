@@ -115,7 +115,7 @@ Before capturing a reusable golden snapshot on any remote VM, run your workload'
 
 ## 7. Supported remote compute and network providers
 
-Somewhere ships eight `@somewhere/provider-sdk` compute bundles under `providers/compute/` plus two network/VPN gateway bundles under `providers/network/` (`vpn-boat`, `vpn-gcp`). To author a new provider kind, follow the [TypeScript provider SDK guide](../../sdk/ts/provider-sdk/GUIDE.md) or the [Rust `sw-sdk` guide](../../sdk/rust/GUIDE.md).
+Somewhere ships twelve `@somewhere/provider-sdk` compute bundles under `providers/compute/` (the eight full-lifecycle remote cloud providers below, `fly-machines` for existing Fly apps, and local bundles `podman`, `boxlite`, and `browser-unkernel`), plus two network/VPN gateway bundles under `providers/network/` (`vpn-boat`, `vpn-gcp`) and three ingress bundles under `providers/ingress/`. To author a new provider kind, follow the [TypeScript provider SDK guide](../../sdk/ts/provider-sdk/GUIDE.md) or the [Rust `sw-sdk` guide](../../sdk/rust/GUIDE.md).
 
 | Provider | Bundle | Isolation | Stop / start persistence | Preview URL | Billing model | Reference rate |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -146,7 +146,7 @@ sw provider install providers/compute/daytona
 
 Store credentials in `~/.config/somewhere/secrets.env` (`0600`, never committed or printed):
 
-- **Google Compute Engine (`gcp`):** Authenticated via `sw-broker`'s `gcp_bearer` source (`sw gcloud login`); set `project` and `zone` in `~/.config/somewhere/config.toml`.
+- **Google Compute Engine (`gcp`):** Authenticated via `sw-broker`'s `gcp_bearer` source (`sw admin accounts login gcloud`); set `project` and `zone` in `~/.config/somewhere/config.toml`.
 - **exe.dev (`exe`):** `EXE_DEV_API_KEY` (injected by `sw-broker` on `https://exe.dev/exec`).
 - **Daytona:** `DAYTONA_API_KEY` (EU accounts route toolbox traffic through `https://proxy.app-eu.daytona.io/toolbox`; snapshot retirement requires the `delete:snapshots` API key scope).
 - **Vercel Sandbox:** `VERCEL_TOKEN` (set `team_id` and `project_id` in the instance config in `~/.config/somewhere/config.toml`; non-secret identifiers).

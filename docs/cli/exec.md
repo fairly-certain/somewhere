@@ -19,14 +19,12 @@ Without `--repo` or `--cwd`, the command runs at the guest workspace root.
   interpret redirection: the guest runs `sh -c 'PATH="$HOME/.local/bin:$PATH"; exec "$@"'` with your arguments as
   positional parameters, so the guest `somewhere`/`sw` companion is on `PATH` and every argument arrives verbatim. Use
   `sh -lc '...'` explicitly when shell behavior is intentional.
-- A stopped machine is started first (`sw machine wake` does the same on its own); a machine the provider
-  reports as stopping is refused with `SW_MACHINE_UNAVAILABLE`.
+- The target machine must already be running; `sw exec` never wakes a stopped machine (start it first with
+  `sw machine start` or `sw machine wake`). Stopped, stopping, snapshot, or otherwise unavailable states are refused.
 - Stdin, stdout, and stderr pass through. A guest exit status such as 7 becomes Somewhere's exit status 7, so the
   command composes with scripts and CI.
 - `--output quiet` suppresses Somewhere's diagnostic line. JSON and YAML are rejected because arbitrary command
   output cannot be wrapped without changing its byte stream.
-- A stopped machine is started before execution. Snapshot and
-  otherwise unavailable states are rejected.
 - The working directory must exist. `--cwd` accepts only a clean absolute guest path; `--repo` and `--cwd` are
   mutually exclusive.
 - Only `SOMEWHERE_MACHINE` and, for tagged machines, `SOMEWHERE_TICKET` are forwarded. Host credentials and `HERDR_*`

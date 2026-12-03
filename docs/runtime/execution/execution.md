@@ -88,7 +88,7 @@ It does not accept a host executable, host directory or vsock path from the
 caller. Long commands have no fixed execution timeout after readiness. Their
 context, disconnect and explicit guest signals control cancellation.
 
-The hidden `sw internal guest-exec --machine ID` transport uses the same API.
+The hidden `sw-machined internal guest-exec --machine ID` transport uses the same API.
 Its explicit `--vsock` mode remains a private diagnostic tool. It grants no host
 privilege and is not a substitute for runtime access.
 
