@@ -745,7 +745,8 @@ func typescript(b planner, in Inputs, c change) {
 		return
 	}
 	testDirs := tsTestTargets(files)
-	if len(testDirs) == 0 {
+	typecheckDirs := tsTypecheckTargets(files, in.Exists)
+	if len(testDirs) == 0 && len(typecheckDirs) == 0 {
 		return
 	}
 	chain := ""
@@ -759,14 +760,16 @@ func typescript(b planner, in Inputs, c change) {
 			Args:  []string{in.Tools.Bun, "install", "--frozen-lockfile", "--offline"},
 		})
 	}
-	b.say("TypeScript: %s changed: bun test over %s, about 1 s", listed(files), listed(testDirs))
-	b.add(Step{
-		Group: First,
-		Chain: chain,
-		Why:   "TypeScript tests for the changed SDKs, providers and blueprints",
-		Args:  append([]string{in.Tools.Bun, "test"}, testDirs...),
-	})
-	for _, pkgDir := range tsTypecheckTargets(files, in.Exists) {
+	if len(testDirs) > 0 {
+		b.say("TypeScript: %s changed: bun test over %s, about 1 s", listed(files), listed(testDirs))
+		b.add(Step{
+			Group: First,
+			Chain: chain,
+			Why:   "TypeScript tests for the changed SDKs, providers and blueprints",
+			Args:  append([]string{in.Tools.Bun, "test"}, testDirs...),
+		})
+	}
+	for _, pkgDir := range typecheckDirs {
 		b.add(Step{
 			Group: First,
 			Chain: chain,
@@ -786,10 +789,28 @@ func tsTypecheckTargets(files []string, exists func(string) bool) []string {
 		seen[dir] = true
 	}
 	for _, f := range files {
-		if strings.HasPrefix(f, "providers/ingress/") {
+		switch {
+		case strings.HasPrefix(f, "clients/ts/"):
+			add("clients/ts")
+		case strings.HasPrefix(f, "sdk/ts/"):
+			rest := strings.TrimPrefix(f, "sdk/ts/")
+			if pkg, _, ok := strings.Cut(rest, "/"); ok && pkg != "" {
+				add("sdk/ts/" + pkg)
+			}
+		case strings.HasPrefix(f, "providers/compute/"):
+			rest := strings.TrimPrefix(f, "providers/compute/")
+			if pkg, _, ok := strings.Cut(rest, "/"); ok && pkg != "" {
+				add("providers/compute/" + pkg)
+			}
+		case strings.HasPrefix(f, "providers/ingress/"):
 			rest := strings.TrimPrefix(f, "providers/ingress/")
 			if pkg, _, ok := strings.Cut(rest, "/"); ok && pkg != "" {
 				add("providers/ingress/" + pkg)
+			}
+		case strings.HasPrefix(f, "providers/network/"):
+			rest := strings.TrimPrefix(f, "providers/network/")
+			if pkg, _, ok := strings.Cut(rest, "/"); ok && pkg != "" {
+				add("providers/network/" + pkg)
 			}
 		}
 	}

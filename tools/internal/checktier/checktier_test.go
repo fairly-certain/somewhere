@@ -745,6 +745,83 @@ func TestTypeScriptChangesArePlacedAndRunBunTest(t *testing.T) {
 	}
 }
 
+func TestTypeScriptTypecheckTargetsCoverComputeProvidersClientAndSDKs(t *testing.T) {
+	cases := []struct {
+		name     string
+		changed  []string
+		exists   func(string) bool
+		wantDirs []string
+	}{
+		{
+			name:     "compute provider TS bundle",
+			changed:  []string{"providers/compute/boat/src/provider.ts"},
+			exists:   func(p string) bool { return p == "bun.lock" || p == "providers/compute/boat/tsconfig.json" },
+			wantDirs: []string{"providers/compute/boat"},
+		},
+		{
+			name:     "compute provider without tsconfig is skipped",
+			changed:  []string{"providers/compute/docker/src/socket.rs"},
+			exists:   func(p string) bool { return p == "bun.lock" },
+			wantDirs: nil,
+		},
+		{
+			name:     "network provider TS bundle",
+			changed:  []string{"providers/network/vpn-boat/src/provider.ts"},
+			exists:   func(p string) bool { return p == "bun.lock" || p == "providers/network/vpn-boat/tsconfig.json" },
+			wantDirs: []string{"providers/network/vpn-boat"},
+		},
+		{
+			name:     "ingress provider TS bundle",
+			changed:  []string{"providers/ingress/dns01-wildcard/src/provider.ts"},
+			exists:   func(p string) bool { return p == "bun.lock" || p == "providers/ingress/dns01-wildcard/tsconfig.json" },
+			wantDirs: []string{"providers/ingress/dns01-wildcard"},
+		},
+		{
+			name:     "clients/ts package",
+			changed:  []string{"clients/ts/src/client.ts"},
+			exists:   func(p string) bool { return p == "bun.lock" || p == "clients/ts/tsconfig.json" },
+			wantDirs: []string{"clients/ts"},
+		},
+		{
+			name:    "sdk/ts packages",
+			changed: []string{"sdk/ts/alchemy/src/engine.ts", "sdk/ts/provider-sdk/src/digest.ts"},
+			exists: func(p string) bool {
+				return p == "bun.lock" || p == "sdk/ts/alchemy/tsconfig.json" || p == "sdk/ts/provider-sdk/tsconfig.json"
+			},
+			wantDirs: []string{"sdk/ts/alchemy", "sdk/ts/provider-sdk"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tsTypecheckTargets(tc.changed, tc.exists)
+			if !slices.Equal(got, tc.wantDirs) {
+				t.Fatalf("tsTypecheckTargets(%v) = %v, want %v", tc.changed, got, tc.wantDirs)
+			}
+
+			plan := Choose(Smoke, Inputs{
+				Base:    "origin/main",
+				Changed: tc.changed,
+				Exists:  tc.exists,
+				GOOS:    "linux",
+				Tools:   Tools{GolangciLint: "v2", Typos: "1", AstGrep: "0.51.1", Shellcheck: true, Bun: "bun"},
+			})
+			var tscDirs []string
+			for _, s := range plan.Steps {
+				if slices.Equal(s.Args, []string{"bun", "x", "tsc", "--noEmit"}) {
+					if s.Group != First || s.Chain != typescriptChain {
+						t.Errorf("tsc step for %s has group=%s chain=%q, want First/%q", s.Dir, s.Group, s.Chain, typescriptChain)
+					}
+					tscDirs = append(tscDirs, s.Dir)
+				}
+			}
+			if !slices.Equal(tscDirs, tc.wantDirs) {
+				t.Errorf("scheduled tsc dirs = %v, want %v (steps: %v)", tscDirs, tc.wantDirs, commands(plan))
+			}
+		})
+	}
+}
+
 func TestGuestImagesArePlacedByImageLint(t *testing.T) {
 	p := choose(Targeted, "guest/images/apple-base/Containerfile")
 	has(t, p, "make image-lint")

@@ -150,6 +150,9 @@ var crateTargets = map[string]Target{
 	"sw-family-compute": {
 		GatesRun: []string{"^TestForgedRustOptimisedBinary", "^TestForgeDaemonStatus"},
 	},
+	"sw-family-secrets": {
+		GatesRun: []string{"^TestForgedRustOptimisedBinary", "^TestForgeDaemonStatus"},
+	},
 	"sw-family-vpn": {
 		GatesRun: []string{"^TestTheVPNSetupChecklists", "^TestForgedRustOptimisedBinary"},
 	},
