@@ -9,7 +9,9 @@ use sw_kernel_types::EffectFuture;
 
 use super::{classify_process_err, first_stderr_line, map_kind, req, totp_ttl};
 use crate::failure::SecretError;
-use crate::provider::{ProviderCaps, ProviderHealth, ProviderState, SecretProvider};
+use crate::provider::{
+    ProviderCaps, ProviderHealth, ProviderState, SecretItemMeta, SecretProvider,
+};
 
 #[derive(Debug)]
 pub(crate) struct BitwardenProvider {
@@ -79,8 +81,9 @@ impl SecretProvider for BitwardenProvider {
     fn capabilities(&self) -> ProviderCaps {
         ProviderCaps {
             read: true,
-            otp: true,
+            supports_otp: true,
             biometric: false,
+            list_items: true,
         }
     }
 
@@ -178,6 +181,77 @@ impl SecretProvider for BitwardenProvider {
                 }
             })?;
             extract_bw_secret(&self.id, binding, &item)
+        })
+    }
+
+    fn list_items<'a>(
+        &'a self,
+        query: Option<&'a str>,
+    ) -> EffectFuture<'a, Result<Vec<SecretItemMeta>, SecretError>> {
+        Box::pin(async move {
+            #[derive(Deserialize)]
+            struct Summary {
+                #[serde(default)]
+                id: String,
+                #[serde(default)]
+                name: String,
+                #[serde(default)]
+                login: Option<LoginSummary>,
+                #[serde(default)]
+                fields: Vec<FieldSummary>,
+            }
+            #[derive(Deserialize)]
+            struct LoginSummary {
+                #[serde(default)]
+                totp: Option<serde_json::Value>,
+            }
+            #[derive(Deserialize)]
+            struct FieldSummary {
+                #[serde(default)]
+                name: String,
+            }
+            let mut args = vec!["list".into(), "items".into()];
+            if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+                args.extend(["--search".into(), q.to_owned()]);
+            }
+            let out = self
+                .runner
+                .run(req("bw", args))
+                .await
+                .map_err(|e| classify_process_err(&self.id, &e))?;
+            if out.status != 0 {
+                return Err(bw_nonzero_error(&self.id, &out));
+            }
+            let items: Vec<Summary> = serde_json::from_slice(&out.stdout).map_err(|_| {
+                SecretError::ProviderUnavailable {
+                    provider: self.id.clone(),
+                    message: "Bitwarden returned unreadable item list JSON".into(),
+                }
+            })?;
+            Ok(items
+                .into_iter()
+                .take(100)
+                .map(|it| {
+                    let has_otp = it
+                        .login
+                        .as_ref()
+                        .and_then(|l| l.totp.as_ref())
+                        .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+                    let fields = it
+                        .fields
+                        .into_iter()
+                        .map(|f| f.name)
+                        .filter(|n| !n.is_empty())
+                        .collect();
+                    SecretItemMeta {
+                        id: it.id,
+                        title: it.name,
+                        vault: None,
+                        has_otp,
+                        fields,
+                    }
+                })
+                .collect())
         })
     }
 }

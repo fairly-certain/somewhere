@@ -25,6 +25,7 @@ mod providers;
 pub mod resolver;
 mod verbs_manage;
 mod verbs_observe;
+mod verbs_providers;
 
 use std::sync::Arc;
 
@@ -38,18 +39,24 @@ use sw_kernel_types::{
 use sw_verb::{Invalid, Verb, complete, declare};
 
 pub use failure::{SecretError, reason};
-pub use provider::{ProviderCaps, ProviderHealth, ProviderState, SecretProvider, open_provider};
+pub use provider::{
+    ProviderCaps, ProviderHealth, ProviderState, SecretItemMeta, SecretProvider, open_provider,
+};
 pub use resolver::{
     BindingRow, SecretCommandOutput, SecretCommandRunner, SecretsConfigStore, SecretsRegistry,
 };
 pub use verbs_manage::{BindOut, RunSecretOut, TestSecretOut, UnbindOut};
 pub use verbs_observe::{ObserveBindingsOut, ObserveProvidersOut};
+pub use verbs_providers::{ProviderDeleteOut, ProviderItemsOut, ProviderUpsertOut};
 
 /// Adapter and bulkhead name for the secrets family.
 pub const ADAPTER: &str = "secrets";
 
 /// Capability names and Views registered by `sw-family-secrets`.
 pub const PROVIDERS_OBSERVE: &str = verbs_observe::ObserveProviders::NAME;
+pub const PROVIDER_UPSERT: &str = verbs_providers::UpsertProvider::NAME;
+pub const PROVIDER_DELETE: &str = verbs_providers::DeleteProvider::NAME;
+pub const PROVIDER_ITEMS: &str = verbs_providers::ListProviderItems::NAME;
 pub const BINDINGS_OBSERVE: &str = verbs_observe::ObserveBindings::NAME;
 pub const BIND: &str = verbs_manage::BindSecret::NAME;
 pub const UNBIND: &str = verbs_manage::UnbindSecret::NAME;
@@ -112,6 +119,25 @@ fn named_secret_resource(
     Some(format!("secret:{ctx}/{name}"))
 }
 
+/// Derives kernel resource `secret-provider:<context>/<id>` for provider mutations.
+fn provider_secret_resource(
+    arguments: &Value,
+    _machines: &dyn sw_kernel_types::MachineNames,
+) -> Option<String> {
+    let id = arguments
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let ctx = arguments
+        .get("context")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    Some(format!("secret-provider:{ctx}/{id}"))
+}
+
 /// Derives kernel resource `secret:<context>/<bindings>` for `secrets.run.v1`.
 fn run_secret_resource(
     arguments: &Value,
@@ -152,6 +178,57 @@ pub fn register(composer: &mut Composer, family: Family) -> Result<(), RegisterE
             o.publishes = vec![PROVIDERS_VIEW.into(), "operation".into()];
         },
     ))?);
+
+    let upsert_provider = verbs_providers::UpsertProvider {
+        family: family.clone(),
+    };
+    composer.capability(complete(declare(upsert_provider, ADAPTER).options(|o| {
+        o.timeout = MANAGE_TIMEOUT;
+        o.resource = Some(ResourceAt::Derived(DeriveLease(Arc::new(
+            provider_secret_resource,
+        ))));
+        o.leases = vec![
+            LeaseDecl::on(
+                ResourceKind::Workflow,
+                Mode::ExclusiveWrite,
+                LeaseOn::Derived(DeriveLease(Arc::new(provider_secret_resource))),
+                MANAGE_TIMEOUT,
+            )
+            .naming("secret-provider:<context>/<id>")
+            .waiting()
+            .context_scoped(),
+        ];
+        o.publishes = vec![PROVIDERS_VIEW.into(), "operation".into()];
+    }))?);
+
+    let delete_provider = verbs_providers::DeleteProvider {
+        family: family.clone(),
+    };
+    composer.capability(complete(declare(delete_provider, ADAPTER).options(|o| {
+        o.timeout = MANAGE_TIMEOUT;
+        o.resource = Some(ResourceAt::Derived(DeriveLease(Arc::new(
+            provider_secret_resource,
+        ))));
+        o.leases = vec![
+            LeaseDecl::on(
+                ResourceKind::Workflow,
+                Mode::ExclusiveWrite,
+                LeaseOn::Derived(DeriveLease(Arc::new(provider_secret_resource))),
+                MANAGE_TIMEOUT,
+            )
+            .naming("secret-provider:<context>/<id>")
+            .waiting()
+            .context_scoped(),
+        ];
+        o.publishes = vec![PROVIDERS_VIEW.into(), "operation".into()];
+    }))?);
+
+    let list_items = verbs_providers::ListProviderItems {
+        family: family.clone(),
+    };
+    composer.capability(complete(declare(list_items, ADAPTER).options(|o| {
+        o.timeout = OBSERVE_TIMEOUT;
+    }))?);
 
     let observe_bindings = verbs_observe::ObserveBindings {
         family: family.clone(),
@@ -233,7 +310,10 @@ pub fn register(composer: &mut Composer, family: Family) -> Result<(), RegisterE
         },
         capability: cap_name(PROVIDERS_OBSERVE)?,
         rows: "/providers".into(),
-        updates: Vec::new(),
+        updates: vec![
+            ViewUpdate::rows(cap_name(PROVIDER_UPSERT)?, "/providers"),
+            ViewUpdate::rows(cap_name(PROVIDER_DELETE)?, "/providers"),
+        ],
         resources: None,
         completeness: None,
         source: None,

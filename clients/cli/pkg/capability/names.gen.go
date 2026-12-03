@@ -283,6 +283,12 @@ const (
 	SecretsBindingsObserveV1 = "secrets.bindings.observe.v1"
 	// SecretsCheckV1 is secrets.check.v1: Check the shared secrets file permissions and exported variable names.
 	SecretsCheckV1 = "secrets.check.v1"
+	// SecretsProviderDeleteV1 is secrets.provider.delete.v1: Remove a configured secret provider from ~/.config/somewhere/secrets.toml (refuses if active bindings still reference it).
+	SecretsProviderDeleteV1 = "secrets.provider.delete.v1"
+	// SecretsProviderItemsV1 is secrets.provider.items.v1: List non-secret item metadata (titles, IDs, vault, and whether OTP is present) inside a configured secret provider; never returns values.
+	SecretsProviderItemsV1 = "secrets.provider.items.v1"
+	// SecretsProviderUpsertV1 is secrets.provider.upsert.v1: Configure or update a named password-manager / secret provider (persisted in ~/.config/somewhere/secrets.toml without modifying config.toml).
+	SecretsProviderUpsertV1 = "secrets.provider.upsert.v1"
 	// SecretsProvidersObserveV1 is secrets.providers.observe.v1: Inspect configured secret providers (1Password, Bitwarden, Keychain, Secret Service, env-file) and their live health.
 	SecretsProvidersObserveV1 = "secrets.providers.observe.v1"
 	// SecretsRunV1 is secrets.run.v1: Run a host command with named secret bindings injected as ephemeral environment variables, scrubbing resolved secret values from stdout and stderr.
@@ -563,6 +569,9 @@ var All = []string{
 	SecretsBindV1,
 	SecretsBindingsObserveV1,
 	SecretsCheckV1,
+	SecretsProviderDeleteV1,
+	SecretsProviderItemsV1,
+	SecretsProviderUpsertV1,
 	SecretsProvidersObserveV1,
 	SecretsRunV1,
 	SecretsSyncV1,

@@ -49,8 +49,22 @@ impl ProviderState {
 #[schemars(crate = "sw_verb::schemars")]
 pub struct ProviderCaps {
     pub read: bool,
-    pub otp: bool,
+    pub supports_otp: bool,
     pub biometric: bool,
+    pub list_items: bool,
+}
+
+/// Non-secret metadata for one discoverable item inside a secret provider (for Desktop/CLI pickers).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(crate = "sw_verb::schemars")]
+pub struct SecretItemMeta {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<String>,
+    pub has_otp: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
 }
 
 /// Health observation for one configured secret provider (non-secret metadata only).
@@ -88,6 +102,14 @@ pub trait SecretProvider: Send + Sync + fmt::Debug {
         &'a self,
         binding: &'a SecretBindingConfig,
     ) -> EffectFuture<'a, Result<ResolvedSecret, SecretError>>;
+
+    /// Lists non-secret item metadata (titles, IDs, whether OTP is present — never values).
+    fn list_items<'a>(
+        &'a self,
+        _query: Option<&'a str>,
+    ) -> EffectFuture<'a, Result<Vec<SecretItemMeta>, SecretError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// Opens a configured secret provider over `runner`, `clock`, and `home`.

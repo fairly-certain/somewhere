@@ -81,6 +81,27 @@ struct MemoryConfigStore {
 }
 
 impl SecretsConfigStore for MemoryConfigStore {
+    fn upsert_provider(
+        &self,
+        context: Option<&str>,
+        id: &str,
+        _provider: &SecretProviderConfig,
+    ) -> Result<(), String> {
+        self.edits.lock().expect("edits lock").push(format!(
+            "upsert_provider:{}:{id}",
+            context.unwrap_or("default")
+        ));
+        Ok(())
+    }
+
+    fn remove_provider(&self, context: Option<&str>, id: &str) -> Result<bool, String> {
+        self.edits.lock().expect("edits lock").push(format!(
+            "remove_provider:{}:{id}",
+            context.unwrap_or("default")
+        ));
+        Ok(true)
+    }
+
     fn upsert_binding(
         &self,
         context: Option<&str>,
@@ -515,4 +536,116 @@ async fn daemon_end_to_end_bind_test_and_run_never_leak_secret_bytes() {
         OperationState::Settled(Terminal::Succeeded)
     );
     assert_eq!(config_store.edits.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn provider_items_returns_metadata_only_and_never_exposes_totp_seed() {
+    let dir = tempfile::tempdir().unwrap();
+    let env_file = dir.path().join("secrets.env");
+    std::fs::write(&env_file, "export FOO_KEY=secret_value_never_returned\n").unwrap();
+
+    let runner = FakeRunner::with_replies(vec![FakeRunner::ok(
+        r#"[{"id":"bw-1","name":"Corp VPN","login":{"totp":"JBSWY3DPEHPK3PXP"},"fields":[{"name":"pin"}]}]"#,
+    )]);
+    let clock = Arc::new(ManualClock::new(
+        Timestamp::from_second(1_700_000_020).unwrap(),
+    ));
+    let registry = SecretsRegistry::new(
+        sample_host_config(&env_file),
+        &BTreeMap::new(),
+        dir.path().to_path_buf(),
+        runner,
+        clock,
+    );
+
+    let bw_items = registry
+        .list_provider_items(None, "personal-bw", Some("vpn"))
+        .await
+        .unwrap();
+    assert_eq!(bw_items.len(), 1);
+    assert_eq!(bw_items[0].title, "Corp VPN");
+    assert!(bw_items[0].has_otp);
+    let serialized = serde_json::to_string(&bw_items).unwrap();
+    assert!(!serialized.contains("JBSWY3DPEHPK3PXP"));
+
+    let env_items = registry
+        .list_provider_items(None, "local-env", Some("foo"))
+        .await
+        .unwrap();
+    assert_eq!(env_items.len(), 1);
+    assert_eq!(env_items[0].title, "FOO_KEY");
+    let env_json = serde_json::to_string(&env_items).unwrap();
+    assert!(!env_json.contains("secret_value_never_returned"));
+}
+
+#[test]
+fn no_secrets_verb_output_schema_exposes_raw_secret_fields() {
+    use sw_core::Composer;
+
+    const FORBIDDEN_FIELDS: &[&str] = &[
+        "password",
+        "token",
+        "otp",
+        "totp",
+        "secret_value",
+        "private_key",
+        "passphrase",
+        "credential",
+    ];
+
+    fn walk_schema(cap: &str, value: &serde_json::Value) {
+        if let Some(obj) = value.as_object() {
+            if let Some(props) = obj.get("properties").and_then(serde_json::Value::as_object) {
+                for (key, child) in props {
+                    let lower = key.to_ascii_lowercase();
+                    assert!(
+                        !FORBIDDEN_FIELDS.contains(&lower.as_str()),
+                        "capability {cap} output schema exposes forbidden secret property {key:?}"
+                    );
+                    walk_schema(cap, child);
+                }
+            }
+            for child in obj.values() {
+                walk_schema(cap, child);
+            }
+        } else if let Some(arr) = value.as_array() {
+            for item in arr {
+                walk_schema(cap, item);
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let runner = FakeRunner::with_replies(Vec::new());
+    let clock = Arc::new(ManualClock::new(
+        Timestamp::from_second(1_700_000_000).unwrap(),
+    ));
+    let registry = Arc::new(SecretsRegistry::new(
+        SecretsConfig::default(),
+        &BTreeMap::new(),
+        dir.path().to_path_buf(),
+        runner,
+        clock,
+    ));
+    let mut composer = Composer::new();
+    sw_family_secrets::register(
+        &mut composer,
+        Family {
+            registry,
+            config_store: Arc::new(MemoryConfigStore::default()),
+            command_runner: Arc::new(EchoingCommandRunner),
+        },
+    )
+    .unwrap();
+    let composition = composer.compose(1).unwrap();
+    let mut checked = 0usize;
+    for decl in composition
+        .registry
+        .decls()
+        .filter(|d| d.name.as_str().starts_with("secrets."))
+    {
+        checked += 1;
+        walk_schema(decl.name.as_str(), decl.output.value());
+    }
+    assert_eq!(checked, 9);
 }

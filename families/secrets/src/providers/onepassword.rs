@@ -10,7 +10,9 @@ use sw_kernel_types::EffectFuture;
 
 use super::{classify_process_err, first_stderr_line, map_kind, req, totp_ttl};
 use crate::failure::SecretError;
-use crate::provider::{ProviderCaps, ProviderHealth, ProviderState, SecretProvider};
+use crate::provider::{
+    ProviderCaps, ProviderHealth, ProviderState, SecretItemMeta, SecretProvider,
+};
 
 #[derive(Debug)]
 pub(crate) struct OnePasswordProvider {
@@ -75,8 +77,9 @@ impl SecretProvider for OnePasswordProvider {
     fn capabilities(&self) -> ProviderCaps {
         ProviderCaps {
             read: true,
-            otp: true,
+            supports_otp: true,
             biometric: true,
+            list_items: true,
         }
     }
 
@@ -186,6 +189,84 @@ impl SecretProvider for OnePasswordProvider {
                 }
             })?;
             extract_op_secret(&self.id, binding, &item)
+        })
+    }
+
+    fn list_items<'a>(
+        &'a self,
+        query: Option<&'a str>,
+    ) -> EffectFuture<'a, Result<Vec<SecretItemMeta>, SecretError>> {
+        Box::pin(async move {
+            #[derive(Deserialize)]
+            struct Summary {
+                #[serde(default)]
+                id: String,
+                #[serde(default)]
+                title: String,
+                #[serde(default)]
+                vault: Option<VaultRef>,
+            }
+            #[derive(Deserialize)]
+            struct VaultRef {
+                #[serde(default)]
+                name: String,
+            }
+            let mut args = vec![
+                "item".into(),
+                "list".into(),
+                "--format".into(),
+                "json".into(),
+            ];
+            if let Some(vault) = self
+                .config
+                .vault
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                args.extend(["--vault".into(), vault.to_owned()]);
+            }
+            if let Some(acct) = self
+                .config
+                .account
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                args.extend(["--account".into(), acct.to_owned()]);
+            }
+            let out = self
+                .runner
+                .run(req("op", args))
+                .await
+                .map_err(|e| classify_process_err(&self.id, &e))?;
+            if out.status != 0 {
+                return Err(op_nonzero_error(&self.id, &out));
+            }
+            let items: Vec<Summary> = serde_json::from_slice(&out.stdout).map_err(|_| {
+                SecretError::ProviderUnavailable {
+                    provider: self.id.clone(),
+                    message: "1Password returned unreadable item list JSON".into(),
+                }
+            })?;
+            let needle = query.map(|q| q.trim().to_ascii_lowercase());
+            Ok(items
+                .into_iter()
+                .filter(|it| {
+                    needle
+                        .as_deref()
+                        .filter(|q| !q.is_empty())
+                        .is_none_or(|q| it.title.to_ascii_lowercase().contains(q))
+                })
+                .take(100)
+                .map(|it| SecretItemMeta {
+                    id: it.id,
+                    title: it.title,
+                    vault: it.vault.map(|v| v.name).filter(|n| !n.is_empty()),
+                    has_otp: false,
+                    fields: Vec::new(),
+                })
+                .collect())
         })
     }
 }

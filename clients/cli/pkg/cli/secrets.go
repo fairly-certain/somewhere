@@ -119,10 +119,23 @@ func decodeOpResult(op contract.Operation, dst any) error {
 	return json.Unmarshal(raw, dst)
 }
 
+type secretItemMeta struct {
+	ID     string   `json:"id" yaml:"id"`
+	Title  string   `json:"title" yaml:"title"`
+	Vault  string   `json:"vault,omitempty" yaml:"vault,omitempty"`
+	HasOTP bool     `json:"has_otp" yaml:"has_otp"`
+	Fields []string `json:"fields,omitempty" yaml:"fields,omitempty"`
+}
+
+type secretProviderItemsResult struct {
+	Provider string           `json:"provider" yaml:"provider"`
+	Items    []secretItemMeta `json:"items" yaml:"items"`
+}
+
 func newSecretsProvidersCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   "providers",
-		Short: "Inspect configured secret providers and live health",
+		Short: "Inspect or manage configured secret providers and live health",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			args := map[string]any{}
@@ -141,7 +154,7 @@ func newSecretsProvidersCommand(options *globalOptions, daemon daemonPaths) *cob
 				return output.Encode(cmd.OutOrStdout(), options.format, res)
 			}
 			if len(res.Providers) == 0 {
-				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No secret providers configured in config.toml.")
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No secret providers configured. Add one with `sw secrets providers add <id> --kind 1password`.")
 				return nil
 			}
 			for _, p := range res.Providers {
@@ -157,6 +170,132 @@ func newSecretsProvidersCommand(options *globalOptions, daemon daemonPaths) *cob
 			return nil
 		},
 	}
+	cmd.AddCommand(
+		newSecretsProviderAddCommand(options, daemon),
+		newSecretsProviderRemoveCommand(options, daemon),
+		newSecretsProviderItemsCommand(options, daemon),
+	)
+	return cmd
+}
+
+func newSecretsProviderAddCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	var kind, vault, authMode, account, filePath, servicePrefix string
+	cmd := &cobra.Command{
+		Use:   "add <id>",
+		Short: "Add or update a secret provider in ~/.config/somewhere/secrets.toml",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, positional []string) error {
+			args := map[string]any{
+				"id":   positional[0],
+				"kind": kind,
+			}
+			if vault != "" {
+				args["vault"] = vault
+			}
+			if authMode != "" {
+				args["auth_mode"] = authMode
+			}
+			if account != "" {
+				args["account"] = account
+			}
+			if filePath != "" {
+				args["path"] = filePath
+			}
+			if servicePrefix != "" {
+				args["service_prefix"] = servicePrefix
+			}
+			if strings.TrimSpace(options.contextName) != "" {
+				args["context"] = strings.TrimSpace(options.contextName)
+			}
+			op, err := submitSecretOp(cmd, daemon, capability.SecretsProviderUpsertV1, args)
+			if err != nil {
+				return err
+			}
+			if structured(options.format) && op.Result != nil {
+				return output.Encode(cmd.OutOrStdout(), options.format, *op.Result)
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Configured secret provider %s (%s)\n", positional[0], kind)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&kind, "kind", "", "Provider kind: 1password, bitwarden, keychain, secret-service, env-file")
+	cmd.Flags().StringVar(&vault, "vault", "", "Optional vault name (1Password)")
+	cmd.Flags().StringVar(&authMode, "auth-mode", "", "Optional auth mode: desktop-biometric, service-account, cli-session")
+	cmd.Flags().StringVar(&account, "account", "", "Optional account hint (1Password)")
+	cmd.Flags().StringVar(&filePath, "path", "", "Optional file path (env-file)")
+	cmd.Flags().StringVar(&servicePrefix, "service-prefix", "", "Optional service prefix (keychain/secret-service)")
+	_ = cmd.MarkFlagRequired("kind")
+	return cmd
+}
+
+func newSecretsProviderRemoveCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	return &cobra.Command{
+		Use:   "remove <id>",
+		Short: "Remove a secret provider from ~/.config/somewhere/secrets.toml",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, positional []string) error {
+			args := map[string]any{"id": positional[0]}
+			if strings.TrimSpace(options.contextName) != "" {
+				args["context"] = strings.TrimSpace(options.contextName)
+			}
+			op, err := submitSecretOp(cmd, daemon, capability.SecretsProviderDeleteV1, args)
+			if err != nil {
+				return err
+			}
+			if structured(options.format) && op.Result != nil {
+				return output.Encode(cmd.OutOrStdout(), options.format, *op.Result)
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Removed secret provider %s\n", positional[0])
+			return nil
+		},
+	}
+}
+
+func newSecretsProviderItemsCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	var query string
+	cmd := &cobra.Command{
+		Use:   "items <provider>",
+		Short: "Search non-secret item titles inside a configured secret provider",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, positional []string) error {
+			args := map[string]any{"provider": positional[0]}
+			if strings.TrimSpace(query) != "" {
+				args["query"] = strings.TrimSpace(query)
+			}
+			if strings.TrimSpace(options.contextName) != "" {
+				args["context"] = strings.TrimSpace(options.contextName)
+			}
+			op, err := submitSecretOp(cmd, daemon, capability.SecretsProviderItemsV1, args)
+			if err != nil {
+				return err
+			}
+			var res secretProviderItemsResult
+			if err := decodeOpResult(op, &res); err != nil {
+				return err
+			}
+			if structured(options.format) {
+				return output.Encode(cmd.OutOrStdout(), options.format, res)
+			}
+			if len(res.Items) == 0 {
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No matching items.")
+				return nil
+			}
+			for _, it := range res.Items {
+				otpTag := ""
+				if it.HasOTP {
+					otpTag = " [otp]"
+				}
+				if it.Vault != "" {
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s  (vault=%s)%s\n", it.Title, it.Vault, otpTag)
+				} else {
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s%s\n", it.Title, otpTag)
+				}
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&query, "query", "", "Optional substring filter on item titles")
+	return cmd
 }
 
 func newSecretsBindingsCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {

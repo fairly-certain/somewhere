@@ -55,8 +55,9 @@ impl SecretProvider for KeychainProvider {
     fn capabilities(&self) -> ProviderCaps {
         ProviderCaps {
             read: cfg!(target_os = "macos"),
-            otp: false,
+            supports_otp: false,
             biometric: cfg!(target_os = "macos"),
+            list_items: false,
         }
     }
 
@@ -188,8 +189,9 @@ impl SecretProvider for SecretServiceProvider {
     fn capabilities(&self) -> ProviderCaps {
         ProviderCaps {
             read: cfg!(target_os = "linux"),
-            otp: false,
+            supports_otp: false,
             biometric: false,
+            list_items: false,
         }
     }
 

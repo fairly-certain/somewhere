@@ -249,25 +249,38 @@ impl SecretScrubber {
         Self::default()
     }
 
-    /// Registers a resolved secret for redaction.
+    /// Registers a resolved secret for redaction (raw, trimmed, and for secrets >= 6 bytes also
+    /// standard base64 and RFC 3986 percent-encoded variants so `curl -v` or URL echoes are
+    /// scrubbed too).
     pub fn add_secret(&mut self, secret: &SecretBytes) {
         let Ok(text) = secret.as_str() else {
             return;
         };
         let trimmed = text.trim();
-        for candidate in [text, trimmed] {
-            if candidate.len() >= 4
-                && !self
-                    .needles
-                    .iter()
-                    .any(|existing| existing.as_bytes() == candidate.as_bytes())
-            {
-                self.needles
-                    .push(SecretBytes::new(candidate.as_bytes().to_vec()));
+        self.push_needle(text);
+        self.push_needle(trimmed);
+        if trimmed.len() >= 6 {
+            let b64 = encode_base64(trimmed.as_bytes());
+            self.push_needle(&b64);
+            let pct = percent_encode(trimmed);
+            if pct != trimmed {
+                self.push_needle(&pct);
             }
         }
         self.needles
             .sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.0.cmp(&b.0)));
+    }
+
+    fn push_needle(&mut self, candidate: &str) {
+        if candidate.len() >= 4
+            && !self
+                .needles
+                .iter()
+                .any(|existing| existing.as_bytes() == candidate.as_bytes())
+        {
+            self.needles
+                .push(SecretBytes::new(candidate.as_bytes().to_vec()));
+        }
     }
 
     /// Returns `true` when no secrets are registered.
@@ -303,6 +316,43 @@ impl fmt::Debug for SecretScrubber {
     }
 }
 
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map(u32::from).unwrap_or(0);
+        let b2 = chunk.get(2).copied().map(u32::from).unwrap_or(0);
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn percent_encode(input: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,18 +378,21 @@ mod tests {
     }
 
     #[test]
-    fn scrubber_redacts_longest_first_and_trims_newlines() {
+    fn scrubber_redacts_longest_first_trims_newlines_and_encoded_variants() {
         let mut scrubber = SecretScrubber::new();
         scrubber.add_secret(&SecretBytes::from_string("tok_short".into()));
-        scrubber.add_secret(&SecretBytes::from_string("tok_short_extended\n".into()));
-        let line = "Authorization: Bearer tok_short_extended and tok_short ok";
-        let scrubbed = scrubber.scrub(line);
+        scrubber.add_secret(&SecretBytes::from_string("tok/special+secret\n".into()));
+        let b64 = encode_base64(b"tok/special+secret");
+        let pct = percent_encode("tok/special+secret");
+        let line = format!("Bearer tok/special+secret raw=tok_short b64={b64} url={pct}");
+        let scrubbed = scrubber.scrub(&line);
         assert_eq!(
             scrubbed,
-            "Authorization: Bearer [REDACTED] and [REDACTED] ok"
+            "Bearer [REDACTED] raw=[REDACTED] b64=[REDACTED] url=[REDACTED]"
         );
         assert!(!scrubbed.contains("tok_short"));
-        assert_eq!(format!("{scrubber:?}"), "SecretScrubber { count: 3 }");
+        assert!(!scrubbed.contains(&b64));
+        assert!(!scrubbed.contains(&pct));
     }
 
     #[test]

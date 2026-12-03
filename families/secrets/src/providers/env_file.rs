@@ -8,7 +8,9 @@ use sw_kernel_types::EffectFuture;
 
 use super::map_kind;
 use crate::failure::SecretError;
-use crate::provider::{ProviderCaps, ProviderHealth, ProviderState, SecretProvider};
+use crate::provider::{
+    ProviderCaps, ProviderHealth, ProviderState, SecretItemMeta, SecretProvider,
+};
 
 #[derive(Debug)]
 pub(crate) struct EnvFileProvider {
@@ -49,8 +51,9 @@ impl SecretProvider for EnvFileProvider {
     fn capabilities(&self) -> ProviderCaps {
         ProviderCaps {
             read: true,
-            otp: false,
+            supports_otp: false,
             biometric: false,
+            list_items: true,
         }
     }
 
@@ -107,6 +110,59 @@ impl SecretProvider for EnvFileProvider {
                 ttl_seconds: None,
                 username: None,
             })
+        })
+    }
+
+    fn list_items<'a>(
+        &'a self,
+        query: Option<&'a str>,
+    ) -> EffectFuture<'a, Result<Vec<SecretItemMeta>, SecretError>> {
+        Box::pin(async move {
+            let text = match std::fs::read_to_string(&self.path) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => {
+                    return Err(SecretError::ProviderUnavailable {
+                        provider: self.id.clone(),
+                        message: format!("read {}: {e}", self.path.display()),
+                    });
+                }
+            };
+            let needle = query.map(|q| q.trim().to_ascii_lowercase());
+            let mut seen = std::collections::BTreeSet::new();
+            for raw in text.lines() {
+                let line = raw.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let rest = line
+                    .strip_prefix("export")
+                    .filter(|r| r.starts_with(char::is_whitespace))
+                    .map(str::trim_start)
+                    .unwrap_or(line);
+                if let Some((key, _)) = rest.split_once('=') {
+                    let k = key.trim();
+                    if !k.is_empty()
+                        && needle
+                            .as_deref()
+                            .filter(|q| !q.is_empty())
+                            .is_none_or(|q| k.to_ascii_lowercase().contains(q))
+                    {
+                        seen.insert(k.to_owned());
+                    }
+                }
+            }
+            Ok(seen
+                .into_iter()
+                .take(100)
+                .map(|name| SecretItemMeta {
+                    id: name.clone(),
+                    title: name,
+                    vault: Some(self.path.display().to_string()),
+                    has_otp: false,
+                    fields: Vec::new(),
+                })
+                .collect())
         })
     }
 }

@@ -1,5 +1,7 @@
-//! Composition-root wiring for `sw-family-secrets`: durable `config.toml` binding edits and
-//! host command execution with env-only secret injection.
+//! Composition-root wiring for `sw-family-secrets`: context-scoped [`SecretReader`],
+//! dedicated `0600` `~/.config/somewhere/secrets.toml` sidecar persistence (never touching
+//! hand-edited comments in `config.toml`), legacy `[accounts]` provider auto-synthesis, and
+//! process-group command execution with env-only secret injection.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -7,17 +9,52 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use jiff::SignedDuration;
+use serde::{Deserialize, Serialize};
 use sw_compute::{
     Clock, ProcessError, ProcessRequest, ProcessRunner, ResolvedSecret, SecretBindingMeta,
     SecretBytes, SecretKind, SecretReader,
 };
-use sw_config::{Config, ContextConfig, SecretBindingConfig};
+use sw_config::{
+    Config, ContextConfig, SecretBindingConfig, SecretProviderConfig, SecretProviderKind,
+    SecretsConfig,
+};
 use sw_family_secrets::{
     Family, SecretCommandOutput, SecretCommandRunner, SecretsConfigStore, SecretsRegistry,
 };
 use sw_kernel::{ContextId, EffectFuture};
 
 const MAX_CAPTURED_BYTES: usize = 256 << 10;
+/// Daemon-managed non-secret providers and bindings sidecar beside `config.toml`.
+pub const SIDECAR_FILE: &str = "secrets.toml";
+
+/// Sidecar document stored at `~/.config/somewhere/secrets.toml` (`0600`).
+/// Never contains secret values — only provider configs and binding pointers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SecretsSidecar {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    providers: BTreeMap<String, SecretProviderConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    bindings: BTreeMap<String, SecretBindingConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    contexts: BTreeMap<String, SecretsConfig>,
+}
+
+fn sidecar_path(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(SIDECAR_FILE)
+}
+
+fn load_sidecar(path: &Path) -> SecretsSidecar {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return SecretsSidecar::default();
+    };
+    if text.trim().is_empty() {
+        return SecretsSidecar::default();
+    }
+    toml::from_str(&text).unwrap_or_default()
+}
 
 /// Context-aware [`SecretReader`] wrapper that scopes secret resolution by `(ContextId, account)`
 /// and resolves named bindings through [`SecretsRegistry`] before falling back to legacy env/store.
@@ -189,8 +226,8 @@ pub fn register_and_scope(
     Ok(scoped)
 }
 
-/// Builds the live [`SecretsRegistry`] and [`Family`] wired to `config_path`, `home`, `runner`,
-/// and `clock`.
+/// Builds the live [`SecretsRegistry`] and [`Family`] merging `config.toml`, legacy `[accounts]`,
+/// and the daemon-managed `secrets.toml` sidecar.
 pub fn family(
     config: &Config,
     config_path: &Path,
@@ -198,96 +235,86 @@ pub fn family(
     runner: Arc<dyn ProcessRunner>,
     clock: Arc<dyn Clock>,
 ) -> (Arc<SecretsRegistry>, Family) {
+    let sidecar_file = sidecar_path(config_path);
+    let sidecar = load_sidecar(&sidecar_file);
+
+    let mut merged_host = config.secrets.clone();
+    for (id, p) in sidecar.providers {
+        merged_host.providers.insert(id, p);
+    }
+    for (name, b) in sidecar.bindings {
+        merged_host.bindings.insert(name, b);
+    }
+    // Auto-synthesize a default provider from legacy `[accounts]` when no explicit providers exist.
+    if merged_host.providers.is_empty() && config.accounts.store == "1password" {
+        let vault = config.accounts.op_vault.trim();
+        merged_host.providers.insert(
+            "default-1password".into(),
+            SecretProviderConfig {
+                kind: SecretProviderKind::OnePassword,
+                vault: (!vault.is_empty()).then(|| vault.to_owned()),
+                ..SecretProviderConfig::default()
+            },
+        );
+    }
+
+    let mut merged_contexts = config.contexts.clone();
+    for (ctx_name, ctx_sec) in sidecar.contexts {
+        let entry = merged_contexts.entry(ctx_name).or_default();
+        for (id, p) in ctx_sec.providers {
+            entry.secrets.providers.insert(id, p);
+        }
+        for (name, b) in ctx_sec.bindings {
+            entry.secrets.bindings.insert(name, b);
+        }
+    }
+
     let registry = Arc::new(SecretsRegistry::new(
-        config.secrets.clone(),
-        &config.contexts,
+        merged_host,
+        &merged_contexts,
         home.to_path_buf(),
         runner,
         clock,
     ));
     let fam = Family {
         registry: registry.clone(),
-        config_store: Arc::new(HostSecretConfigStore::new(config_path.to_path_buf())),
+        config_store: Arc::new(SidecarSecretStore::new(sidecar_file)),
         command_runner: Arc::new(HostSecretCommandRunner),
     };
     (registry, fam)
 }
 
-/// Persists non-secret `[secrets.bindings.<name>]` entries into the host `config.toml`
-/// (or YAML config) atomically via [`sw_store::durable::replace`].
+/// Persists daemon-managed provider and binding edits into `~/.config/somewhere/secrets.toml`
+/// (`0600`) via [`sw_store::durable::replace`], keeping `config.toml` and its comments untouched.
 #[derive(Debug)]
-struct HostSecretConfigStore {
-    config_path: PathBuf,
+struct SidecarSecretStore {
+    path: PathBuf,
     write_lock: Mutex<()>,
 }
 
-impl HostSecretConfigStore {
-    fn new(config_path: PathBuf) -> Self {
+impl SidecarSecretStore {
+    fn new(path: PathBuf) -> Self {
         Self {
-            config_path,
+            path,
             write_lock: Mutex::new(()),
         }
     }
 
-    fn is_toml(&self) -> bool {
-        self.config_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_none_or(|ext| ext.eq_ignore_ascii_case("toml"))
-    }
-
-    fn mutate_toml<F>(&self, mutate: F) -> Result<bool, String>
+    fn mutate<F>(&self, f: F) -> Result<bool, String>
     where
-        F: FnOnce(&mut toml::Table) -> Result<bool, String>,
+        F: FnOnce(&mut SecretsSidecar) -> bool,
     {
         let _guard = self.write_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let existing = match std::fs::read_to_string(&self.config_path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(format!("read {}: {e}", self.config_path.display())),
-        };
-        let mut doc: toml::Table = if existing.trim().is_empty() {
-            toml::Table::new()
-        } else {
-            toml::from_str(&existing)
-                .map_err(|e| format!("parse {}: {e}", self.config_path.display()))?
-        };
-        let changed = mutate(&mut doc)?;
-        if !changed {
+        let mut doc = load_sidecar(&self.path);
+        if !f(&mut doc) {
             return Ok(false);
         }
-        let rendered = toml::to_string_pretty(&doc)
-            .map_err(|e| format!("serialize {}: {e}", self.config_path.display()))?;
-        write_private(&self.config_path, rendered.as_bytes())?;
-        Ok(true)
-    }
-
-    fn mutate_yaml<F>(&self, mutate: F) -> Result<bool, String>
-    where
-        F: FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<bool, String>,
-    {
-        let _guard = self.write_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let existing = match std::fs::read_to_string(&self.config_path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(format!("read {}: {e}", self.config_path.display())),
-        };
-        let mut root: serde_json::Map<String, serde_json::Value> = if existing.trim().is_empty() {
-            serde_json::Map::new()
-        } else {
-            let v: serde_json::Value = serde_saphyr::from_str(&existing)
-                .map_err(|e| format!("parse {}: {e}", self.config_path.display()))?;
-            v.as_object()
-                .cloned()
-                .ok_or_else(|| format!("{} is not a mapping", self.config_path.display()))?
-        };
-        let changed = mutate(&mut root)?;
-        if !changed {
-            return Ok(false);
-        }
-        let rendered = serde_saphyr::to_string(&serde_json::Value::Object(root))
-            .map_err(|e| format!("serialize {}: {e}", self.config_path.display()))?;
-        write_private(&self.config_path, rendered.as_bytes())?;
+        let header =
+            "# Managed by swd (secrets.provider.* / secrets.bind.v1); non-secret metadata only.\n";
+        let body = toml::to_string_pretty(&doc)
+            .map_err(|e| format!("serialize {}: {e}", self.path.display()))?;
+        let rendered = format!("{header}{body}");
+        write_private(&self.path, rendered.as_bytes())?;
         Ok(true)
     }
 }
@@ -303,31 +330,44 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn toml_table_entry<'a>(
-    table: &'a mut toml::Table,
-    key: &str,
-) -> Result<&'a mut toml::Table, String> {
-    let entry = table
-        .entry(key.to_owned())
-        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-    entry
-        .as_table_mut()
-        .ok_or_else(|| format!("{key} in host config is not a table"))
-}
+impl SecretsConfigStore for SidecarSecretStore {
+    fn upsert_provider(
+        &self,
+        context: Option<&str>,
+        id: &str,
+        provider: &SecretProviderConfig,
+    ) -> Result<(), String> {
+        let ctx = context.filter(|c| !c.is_empty() && *c != "default");
+        let _ = self.mutate(|doc| {
+            match ctx {
+                Some(c) => {
+                    doc.contexts
+                        .entry(c.to_owned())
+                        .or_default()
+                        .providers
+                        .insert(id.to_owned(), provider.clone());
+                }
+                None => {
+                    doc.providers.insert(id.to_owned(), provider.clone());
+                }
+            }
+            true
+        })?;
+        Ok(())
+    }
 
-fn json_obj_entry<'a>(
-    map: &'a mut serde_json::Map<String, serde_json::Value>,
-    key: &str,
-) -> Result<&'a mut serde_json::Map<String, serde_json::Value>, String> {
-    let entry = map
-        .entry(key.to_owned())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    entry
-        .as_object_mut()
-        .ok_or_else(|| format!("{key} in host config is not a mapping"))
-}
+    fn remove_provider(&self, context: Option<&str>, id: &str) -> Result<bool, String> {
+        let ctx = context.filter(|c| !c.is_empty() && *c != "default");
+        self.mutate(|doc| match ctx {
+            Some(c) => doc
+                .contexts
+                .get_mut(c)
+                .and_then(|s| s.providers.remove(id))
+                .is_some(),
+            None => doc.providers.remove(id).is_some(),
+        })
+    }
 
-impl SecretsConfigStore for HostSecretConfigStore {
     fn upsert_binding(
         &self,
         context: Option<&str>,
@@ -335,90 +375,39 @@ impl SecretsConfigStore for HostSecretConfigStore {
         binding: &SecretBindingConfig,
     ) -> Result<(), String> {
         let ctx = context.filter(|c| !c.is_empty() && *c != "default");
-        if self.is_toml() {
-            let value = toml::Value::try_from(binding)
-                .map_err(|e| format!("encode secret binding {name:?}: {e}"))?;
-            let _ = self.mutate_toml(|doc| {
-                let secrets = match ctx {
-                    Some(c) => {
-                        let contexts = toml_table_entry(doc, "contexts")?;
-                        let ctx_tbl = toml_table_entry(contexts, c)?;
-                        toml_table_entry(ctx_tbl, "secrets")?
-                    }
-                    None => toml_table_entry(doc, "secrets")?,
-                };
-                let bindings = toml_table_entry(secrets, "bindings")?;
-                bindings.insert(name.to_owned(), value);
-                Ok(true)
-            })?;
-        } else {
-            let value = serde_json::to_value(binding)
-                .map_err(|e| format!("encode secret binding {name:?}: {e}"))?;
-            let _ = self.mutate_yaml(|doc| {
-                let secrets = match ctx {
-                    Some(c) => {
-                        let contexts = json_obj_entry(doc, "contexts")?;
-                        let ctx_obj = json_obj_entry(contexts, c)?;
-                        json_obj_entry(ctx_obj, "secrets")?
-                    }
-                    None => json_obj_entry(doc, "secrets")?,
-                };
-                let bindings = json_obj_entry(secrets, "bindings")?;
-                bindings.insert(name.to_owned(), value);
-                Ok(true)
-            })?;
-        }
+        let _ = self.mutate(|doc| {
+            match ctx {
+                Some(c) => {
+                    doc.contexts
+                        .entry(c.to_owned())
+                        .or_default()
+                        .bindings
+                        .insert(name.to_owned(), binding.clone());
+                }
+                None => {
+                    doc.bindings.insert(name.to_owned(), binding.clone());
+                }
+            }
+            true
+        })?;
         Ok(())
     }
 
     fn remove_binding(&self, context: Option<&str>, name: &str) -> Result<bool, String> {
         let ctx = context.filter(|c| !c.is_empty() && *c != "default");
-        if self.is_toml() {
-            self.mutate_toml(|doc| {
-                let secrets = match ctx {
-                    Some(c) => doc
-                        .get_mut("contexts")
-                        .and_then(toml::Value::as_table_mut)
-                        .and_then(|t| t.get_mut(c))
-                        .and_then(toml::Value::as_table_mut)
-                        .and_then(|t| t.get_mut("secrets"))
-                        .and_then(toml::Value::as_table_mut),
-                    None => doc.get_mut("secrets").and_then(toml::Value::as_table_mut),
-                };
-                let removed = secrets
-                    .and_then(|s| s.get_mut("bindings"))
-                    .and_then(toml::Value::as_table_mut)
-                    .and_then(|b| b.remove(name))
-                    .is_some();
-                Ok(removed)
-            })
-        } else {
-            self.mutate_yaml(|doc| {
-                let secrets = match ctx {
-                    Some(c) => doc
-                        .get_mut("contexts")
-                        .and_then(serde_json::Value::as_object_mut)
-                        .and_then(|t| t.get_mut(c))
-                        .and_then(serde_json::Value::as_object_mut)
-                        .and_then(|t| t.get_mut("secrets"))
-                        .and_then(serde_json::Value::as_object_mut),
-                    None => doc
-                        .get_mut("secrets")
-                        .and_then(serde_json::Value::as_object_mut),
-                };
-                let removed = secrets
-                    .and_then(|s| s.get_mut("bindings"))
-                    .and_then(serde_json::Value::as_object_mut)
-                    .and_then(|b| b.remove(name))
-                    .is_some();
-                Ok(removed)
-            })
-        }
+        self.mutate(|doc| match ctx {
+            Some(c) => doc
+                .contexts
+                .get_mut(c)
+                .and_then(|s| s.bindings.remove(name))
+                .is_some(),
+            None => doc.bindings.remove(name).is_some(),
+        })
     }
 }
 
 /// Runs a host command for `secrets.run.v1` with resolved secrets injected into the child
-/// environment only (never argv), under a strict deadline.
+/// environment only (never argv), inside its own process group with a strict deadline.
 #[derive(Debug)]
 struct HostSecretCommandRunner;
 

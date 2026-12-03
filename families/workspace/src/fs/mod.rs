@@ -35,7 +35,7 @@ use serde_json::Value;
 use sw_compose::FamilyRegistrar as Composer;
 use sw_compute::{GuestPath, MachineState, RunDir, WorkspaceFs, WorkspaceFsReply};
 use sw_kernel_types::{
-    DeriveLease, LeaseDecl, LeaseOn, MachineNames, Mode as LeaseMode, ResourceKind,
+    DeriveLease, LeaseDecl, LeaseOn, MachineNames, Mode as LeaseMode, ResourceAt, ResourceKind,
 };
 use sw_verb::{Options, complete, declare};
 
@@ -265,6 +265,33 @@ fn at_rest(machine: &str, state: &MachineState) -> WorkspaceFailure {
     }
 }
 
+/// Derives the kernel Decision resource for `workspace.run.v1`:
+/// - When `secrets` is non-empty, derives `secret:<sorted-bindings>` so a saved approval on
+///   `/machine` never bypasses approval for consuming secret bindings.
+/// - Otherwise returns the canonical machine name (matching `Some("/machine".into())`).
+fn run_decision_resource(arguments: &Value, names: &dyn MachineNames) -> Option<String> {
+    if let Some(obj) = arguments.get("secrets").and_then(Value::as_object)
+        && !obj.is_empty()
+    {
+        let mut bindings: Vec<&str> = obj
+            .values()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !bindings.is_empty() {
+            bindings.sort_unstable();
+            bindings.dedup();
+            return Some(format!("secret:{}", bindings.join("+")));
+        }
+    }
+    arguments
+        .get("machine")
+        .and_then(Value::as_str)
+        .filter(|m| !m.trim().is_empty())
+        .map(|m| names.machine(m))
+}
+
 /// Registers the file verbs on `host`.
 pub(crate) fn register(
     composer: &mut Composer,
@@ -314,7 +341,9 @@ pub(crate) fn register(
     composer.capability(complete(declare(run, host).options(|o| {
         o.admits = Some(selectors.clone());
         o.leases = vec![writer_lease(false)];
-        o.resource = Some("/machine".into());
+        o.resource = Some(ResourceAt::Derived(DeriveLease(Arc::new(
+            run_decision_resource,
+        ))));
         o.timeout = crate::COMMAND_TIMEOUT + SignedDuration::from_mins(5);
     }))?);
     let eval = Eval {
@@ -441,6 +470,24 @@ mod tests {
         assert_eq!(
             run.resource_in(&eval_write, &AsWritten).as_deref(),
             Some("ws:local/int-1#app,web")
+        );
+    }
+
+    #[test]
+    fn workspace_run_derives_secret_resource_only_when_secrets_are_requested() {
+        let plain = serde_json::json!({"machine": "local/int-1", "command": ["echo", "ok"]});
+        assert_eq!(
+            run_decision_resource(&plain, &AsWritten).as_deref(),
+            Some("local/int-1")
+        );
+        let with_secrets = serde_json::json!({
+            "machine": "local/int-1",
+            "command": ["env"],
+            "secrets": { "B": "z-token", "A": "a-otp" }
+        });
+        assert_eq!(
+            run_decision_resource(&with_secrets, &AsWritten).as_deref(),
+            Some("secret:a-otp+z-token")
         );
     }
 }

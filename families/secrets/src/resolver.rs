@@ -19,7 +19,7 @@ use sw_kernel_types::EffectFuture;
 use sw_verb::schemars::JsonSchema;
 
 use crate::failure::SecretError;
-use crate::provider::{ProviderHealth, SecretProvider, open_provider};
+use crate::provider::{ProviderHealth, SecretItemMeta, SecretProvider, open_provider};
 
 /// Non-secret row published into the `secrets_bindings` View.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -39,8 +39,18 @@ pub struct BindingRow {
     pub tags: Vec<String>,
 }
 
-/// Persistence seam implemented by `swd` to save binding edits into `config.toml` durably.
+/// Persistence seam implemented by `swd` to save secret provider and binding edits durably
+/// without touching user comments in `config.toml`.
 pub trait SecretsConfigStore: Send + Sync + fmt::Debug {
+    fn upsert_provider(
+        &self,
+        context: Option<&str>,
+        id: &str,
+        provider: &SecretProviderConfig,
+    ) -> Result<(), String>;
+
+    fn remove_provider(&self, context: Option<&str>, id: &str) -> Result<bool, String>;
+
     fn upsert_binding(
         &self,
         context: Option<&str>,
@@ -139,6 +149,94 @@ impl SecretsRegistry {
             return true;
         }
         guard.host.providers.contains_key(provider_id)
+    }
+
+    /// Inserts or updates a provider in memory after durable sidecar write succeeds.
+    pub fn apply_provider_upsert(
+        &self,
+        context: Option<&str>,
+        id: String,
+        provider: SecretProviderConfig,
+    ) {
+        let mut guard = self.state.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(ctx) = context.filter(|c| !c.is_empty() && *c != "default") {
+            let entry = guard
+                .contexts
+                .entry(ctx.to_owned())
+                .or_insert_with(|| (SecretsConfig::default(), false));
+            entry.0.providers.insert(id, provider);
+        } else {
+            guard.host.providers.insert(id, provider);
+        }
+    }
+
+    /// Removes a provider in memory after durable sidecar write succeeds.
+    pub fn apply_provider_remove(&self, context: Option<&str>, id: &str) -> bool {
+        let mut guard = self.state.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(ctx) = context.filter(|c| !c.is_empty() && *c != "default") {
+            guard
+                .contexts
+                .get_mut(ctx)
+                .and_then(|(cfg, _)| cfg.providers.remove(id))
+                .is_some()
+        } else {
+            guard.host.providers.remove(id).is_some()
+        }
+    }
+
+    /// Returns true if any binding in `context` (or host) still references `provider_id`.
+    #[must_use]
+    pub fn provider_in_use(&self, context: Option<&str>, provider_id: &str) -> bool {
+        let guard = self.state.read().unwrap_or_else(|p| p.into_inner());
+        if let Some(ctx) = context.filter(|c| !c.is_empty() && *c != "default") {
+            return guard
+                .contexts
+                .get(ctx)
+                .is_some_and(|(cfg, _)| cfg.bindings.values().any(|b| b.provider == provider_id));
+        }
+        guard
+            .host
+            .bindings
+            .values()
+            .any(|b| b.provider == provider_id)
+            || guard.contexts.values().any(|(cfg, _)| {
+                !cfg.providers.contains_key(provider_id)
+                    && cfg.bindings.values().any(|b| b.provider == provider_id)
+            })
+    }
+
+    /// Lists non-secret item metadata (titles, IDs, `has_otp`) from one configured provider.
+    pub async fn list_provider_items(
+        &self,
+        context: Option<&str>,
+        provider_id: &str,
+        query: Option<&str>,
+    ) -> Result<Vec<SecretItemMeta>, SecretError> {
+        let cfg = {
+            let guard = self.state.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(ctx) = context.filter(|c| !c.is_empty() && *c != "default") {
+                guard
+                    .contexts
+                    .get(ctx)
+                    .and_then(|(c, _)| c.providers.get(provider_id))
+                    .or_else(|| guard.host.providers.get(provider_id))
+                    .cloned()
+            } else {
+                guard.host.providers.get(provider_id).cloned()
+            }
+        }
+        .ok_or_else(|| SecretError::ProviderUnavailable {
+            provider: provider_id.to_owned(),
+            message: "provider is not configured".into(),
+        })?;
+        let provider = open_provider(
+            provider_id.to_owned(),
+            cfg,
+            self.home.clone(),
+            self.runner.clone(),
+            self.clock.clone(),
+        );
+        provider.list_items(query).await
     }
 
     /// Inserts or updates a binding in memory after durable config write succeeds.
