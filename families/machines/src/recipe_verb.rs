@@ -360,7 +360,7 @@ pub(crate) fn register(
     composer.capability(sw_verb::complete(sw_verb::declare(verb, host).options(
         |o| {
             o.leases = vec![crate::handlers::machine_lease(instances, RUN_TIMEOUT)];
-            o.resource = Some("/machine".into());
+            o.resource = Some(crate::handlers::machine_resource(instances));
             o.timeout = RUN_TIMEOUT + SignedDuration::from_mins(5);
             o.publishes = vec!["operation".into()];
             o.evidence = true;

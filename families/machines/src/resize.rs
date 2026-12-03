@@ -230,7 +230,7 @@ pub(crate) fn register(
         |o| {
             o.bulkhead = Some(crate::bulkheads(instances));
             o.leases = vec![crate::handlers::machine_lease(instances, TIMEOUT)];
-            o.resource = Some("/machine".into());
+            o.resource = Some(crate::handlers::machine_resource(instances));
             o.publishes = vec!["operation".into()];
             o.timeout = TIMEOUT;
         },

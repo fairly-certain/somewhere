@@ -276,6 +276,7 @@ pub(crate) fn register(
     composer.capability(sw_verb::complete(sw_verb::declare(verb, host).options(
         |o| {
             o.bulkhead = Some(crate::bulkheads(instances));
+            o.resource = Some(crate::handlers::machine_resource(instances));
             o.bulk = vec!["stdout".into(), "stderr".into()];
             o.publishes = vec!["operation".into()];
             o.timeout = SignedDuration::from_secs(i64::try_from(MAX_TIMEOUT).unwrap_or(86_400));

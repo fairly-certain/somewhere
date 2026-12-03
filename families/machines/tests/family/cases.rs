@@ -1691,6 +1691,150 @@ fn with_no_instance_the_family_registers_nothing() {
     assert!(composition.views.is_empty());
     assert!(composition.at_start.is_empty());
 }
+
+/// Regression for #15: `machine.revert.v1` targeting a nonexistent machine must fail with
+/// `SW_MACHINE_NOT_FOUND` rather than `SW_CHECKPOINT_UNSEALED`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revert_on_nonexistent_machine_fails_with_machine_not_found() {
+    let provider = Machines::new(&[("int-1", "stopped")]);
+    let rig = rig(&provider);
+    let daemon = &rig.daemon;
+
+    let op = accepted(
+        daemon,
+        asked(
+            "revert-missing",
+            "machine.revert.v1",
+            json!({"machine": "does-not-exist", "instance": "local"}),
+        ),
+    )
+    .await;
+    let OperationState::Settled(Terminal::Failed(reason)) = settled(daemon, op).await else {
+        panic!("revert on a nonexistent machine must fail");
+    };
+    let error = daemon
+        .operation(op)
+        .await
+        .expect("a read")
+        .expect("recorded")
+        .record
+        .result
+        .and_then(|r| r.error)
+        .expect("an error");
+    assert_eq!(
+        reason,
+        sw_kernel::reason::SW_CHILD_FAILED,
+        "composite revert wraps child failure: {reason} ({})",
+        error.message
+    );
+    assert!(
+        error.message.contains("SW_MACHINE_NOT_FOUND")
+            && !error.message.contains("SW_CHECKPOINT_UNSEALED"),
+        "expected SW_MACHINE_NOT_FOUND (not SW_CHECKPOINT_UNSEALED) in error detail: {}",
+        error.message
+    );
+    daemon.stop();
+}
+
+/// Regression for P0-4 (#07): `machine.create.v1`, `machine.exec.v1`, and
+/// `machine.service.{ensure,ready,stop,inspect}.v1` must all derive the exact same canonical
+/// resource scope whether invoked with `<instance>/<name>` (e.g. `local-docker/app-1`),
+/// `<kind>/<name>` (`docker/app-1`), or bare `<name>` (`app-1`), so `always` approvals stick.
+#[test]
+fn machine_verbs_derive_consistent_canonical_resource_scope_across_instance_kind_and_bare_names() {
+    let provider = Machines::new(&[("app-1", "running")]);
+    let mut composer = Composer::new();
+    let factory = sw_compute::Factory {
+        kind: sw_compute::ProviderKind::new("docker").expect("kind"),
+        schema: sw_kernel::SchemaDoc::parse(r#"{"type":"object"}"#).expect("schema"),
+        verbs: std::collections::BTreeSet::new(),
+        class: sw_kernel::ProviderClass::EvidenceOnly,
+        constraints: sw_compute::Constraints {
+            architectures: vec!["x86_64".into()],
+            isolation: sw_compute::Isolation::Container,
+            persistence: sw_compute::Persistence::Persistent,
+            max_memory_mib: None,
+            allocation: sw_compute::Allocation::Allocate,
+            hosts: Vec::new(),
+            channel: false,
+        },
+        build: Arc::new(|_, _, _| unreachable!("built by hand")),
+    };
+    let mut inst = sw_compute::Instance::new(
+        sw_compute::InstanceId::new("local-docker").expect("id"),
+        &factory,
+    );
+    inst.inventory = Some(provider.clone());
+    inst.allocator = Some(provider.clone());
+    inst.lifecycle = Some(provider.clone());
+    inst.executor = Some(provider.clone());
+    composer.instance(inst);
+    register(
+        &mut composer,
+        &Settings {
+            host: "gate".into(),
+            idle_timeout: None,
+            managed_guests: Default::default(),
+            idle_probe: Default::default(),
+            programs: Default::default(),
+            profiles: Default::default(),
+            channels: None,
+            terminals: None,
+            forwarder: None,
+            resizer: None,
+        },
+    )
+    .expect("registers");
+    let composition = composer.compose(1).expect("composes");
+
+    let cases = [
+        json!({"machine": "local-docker/app-1", "instance": "local-docker"}),
+        json!({"machine": "local-docker/app-1"}),
+        json!({"machine": "docker/app-1"}),
+        json!({"machine": "app-1"}),
+    ];
+
+    // Mirror `core/kernel`'s `resources_in()` derivation across every machine verb used in `sw up`
+    // and lifecycle flows: owned-lease resource if present, otherwise `decl.resource`.
+    let derive_approval_resource = |decl: &sw_kernel::CapabilityDecl, args: &Value| {
+        let owned = decl
+            .resource
+            .as_ref()
+            .and_then(|_| decl.leases.iter().find(|l| l.owned))
+            .and_then(|lease| lease.resource_in(args, &sw_kernel::AsWritten));
+        owned.or_else(|| {
+            decl.resource
+                .as_ref()
+                .and_then(|at| at.find(args, &sw_kernel::AsWritten))
+        })
+    };
+
+    for cap in [
+        sw_names::MACHINE_CREATE_V1,
+        sw_names::MACHINE_START_V1,
+        sw_names::MACHINE_STOP_V1,
+        sw_names::MACHINE_DELETE_V1,
+        sw_names::MACHINE_EXEC_V1,
+        sw_names::MACHINE_SERVICE_ENSURE_V1,
+        sw_names::MACHINE_SERVICE_READY_V1,
+        sw_names::MACHINE_SERVICE_STOP_V1,
+        sw_names::MACHINE_SERVICE_INSPECT_V1,
+        sw_names::MACHINE_URL_V1,
+    ] {
+        let decl = composition
+            .registry
+            .get(&sw_kernel::CapabilityName::new(cap).expect("cap"))
+            .unwrap_or_else(|| panic!("{cap} registered"));
+        for args in &cases {
+            let derived = derive_approval_resource(decl, args);
+            assert_eq!(
+                derived.as_deref(),
+                Some("docker/app-1"),
+                "{cap} derived inconsistent approval resource for {args}: {derived:?}"
+            );
+        }
+    }
+}
 /// How long a wait for the daemon's next commit may last before the test fails. Each wait is
 /// on this process's own driver, so the bound only ends a hang; no wait runs it out.
 const COMMIT_WAIT: Duration = Duration::from_secs(10);

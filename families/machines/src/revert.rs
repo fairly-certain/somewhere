@@ -521,7 +521,7 @@ pub(crate) fn register(
 
     composer.capability(sw_verb::complete(sw_verb::declare(Compose, host).options(
         |o| {
-            o.resource = Some("/machine".into());
+            o.resource = Some(crate::handlers::machine_resource(instances));
             o.publishes = vec!["operation".into()];
             o.timeout = SHORT_TIMEOUT;
             o.pins = Some(sw_kernel_types::Pin::Holds("/checkpoint".into()));

@@ -507,7 +507,7 @@ pub(crate) fn register(
     };
     composer.capability(complete(declare(inspect, host).options(|o| {
         o.bulkhead = Some(crate::bulkheads(instances));
-        o.resource = Some("/machine".into());
+        o.resource = Some(crate::handlers::machine_resource(instances));
         o.timeout = ACTUATOR_TIMEOUT;
         o.publishes = vec!["operation".into()];
     }))?);
@@ -530,7 +530,7 @@ pub(crate) fn register(
             .options(|o| {
                 o.bulkhead = Some(crate::bulkheads(instances));
                 o.leases = vec![slot_lease(instances, SLOT_LEASE_TTL)];
-                o.resource = Some("/machine".into());
+                o.resource = Some(crate::handlers::machine_resource(instances));
                 o.timeout = ACTUATOR_TIMEOUT + SignedDuration::from_secs(30);
                 o.publishes = vec!["claims".into(), "operation".into()];
             })
@@ -554,7 +554,7 @@ pub(crate) fn register(
             .options(|o| {
                 o.bulkhead = Some(crate::bulkheads(instances));
                 o.leases = vec![slot_lease(instances, SLOT_LEASE_TTL)];
-                o.resource = Some("/machine".into());
+                o.resource = Some(crate::handlers::machine_resource(instances));
                 o.timeout = ACTUATOR_TIMEOUT + SignedDuration::from_secs(30);
                 o.publishes = vec!["claims".into(), "operation".into()];
             })
@@ -566,7 +566,7 @@ pub(crate) fn register(
     };
     composer.capability(complete(declare(ready, host).options(|o| {
         o.bulkhead = Some(crate::bulkheads(instances));
-        o.resource = Some("/machine".into());
+        o.resource = Some(crate::handlers::machine_resource(instances));
         o.timeout = ACTUATOR_TIMEOUT;
         o.publishes = vec![sw_conditions::CONDITIONS_VIEW.into(), "operation".into()];
     }))?);

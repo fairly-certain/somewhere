@@ -113,8 +113,20 @@ pub(crate) struct ObservedInventory {
 /// Lease, the owner it creates and the resource fold agree before and after the View lists
 /// a machine (finding F44).
 pub(crate) fn machine_lease_on(instances: &Arc<Instances>) -> sw_kernel_types::LeaseOn {
+    sw_kernel_types::LeaseOn::Derived(derive_canonical_machine(instances))
+}
+
+/// The machine's canonical resource identity for policy Decisions and saved approvals (finding
+/// F44): matches [`machine_lease_on`] so capabilities without an owned machine Lease (such as
+/// `machine.exec.v1` and `machine.service.*`) derive the exact same canonical `<kind>/<name>`
+/// resource scope for `<instance>/<name>`, `<kind>/<name>`, and bare `<name>`.
+pub(crate) fn machine_resource(instances: &Arc<Instances>) -> sw_kernel_types::ResourceAt {
+    sw_kernel_types::ResourceAt::Derived(derive_canonical_machine(instances))
+}
+
+fn derive_canonical_machine(instances: &Arc<Instances>) -> sw_kernel_types::DeriveLease {
     let instances = instances.clone();
-    sw_kernel_types::LeaseOn::Derived(sw_kernel_types::DeriveLease(Arc::new(
+    sw_kernel_types::DeriveLease(Arc::new(
         move |arguments: &Value, machines: &dyn sw_kernel_types::MachineNames| {
             let named = arguments
                 .get("machine")
@@ -127,7 +139,7 @@ pub(crate) fn machine_lease_on(instances: &Arc<Instances>) -> sw_kernel_types::L
             let instance = arguments.get("instance").and_then(Value::as_str);
             Some(instances.canonical(named, instance).unwrap_or(viewed))
         },
-    )))
+    ))
 }
 
 /// An exclusive Lease on the machine a write's arguments name, by its one name.

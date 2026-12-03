@@ -53,7 +53,7 @@ where
     Ok(sw_verb::complete(
         sw_verb::declare(verb, provider).options(|o| {
             o.leases = vec![crate::handlers::machine_lease(instances, timeout)];
-            o.resource = Some("/machine".into());
+            o.resource = Some(crate::handlers::machine_resource(instances));
             o.timeout = timeout + SignedDuration::from_mins(5);
             o.evidence = true;
             o.interruptible = true;

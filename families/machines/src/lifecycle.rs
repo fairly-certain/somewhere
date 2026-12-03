@@ -578,7 +578,7 @@ pub(crate) fn register(
                 crate::handlers::machine_lease_on(instances),
                 WORKFLOW_TTL,
             )];
-            o.resource = Some("/machine".into());
+            o.resource = Some(crate::handlers::machine_resource(instances));
             o.timeout = COMPOSE_TIMEOUT;
             o.composite = Some(Composite {
                 plan: Arc::new(move |arguments: &Value, dispatched: &[Dispatched]| {

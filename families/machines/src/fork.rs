@@ -597,7 +597,7 @@ pub(crate) fn register(
     let planner = instances.clone();
     composer.capability(sw_verb::complete(sw_verb::declare(fork, host).options(
         |o| {
-            o.resource = Some("/machine".into());
+            o.resource = Some(crate::handlers::machine_resource(instances));
             o.timeout = SHORT;
             o.pins = Some(Pin::Holds("/checkpoint".into()));
             o.composite = Some(Composite {

@@ -30,7 +30,9 @@ use crate::verb::{Failure, Out, described, of_receipt, passed, ran};
 mod contexts;
 mod instances;
 
-pub(crate) use instances::{Idleness, Instances, Served, machine_lease, machine_lease_on, refused};
+pub(crate) use instances::{
+    Idleness, Instances, Served, machine_lease, machine_lease_on, machine_resource, refused,
+};
 
 /// A write's arguments.
 #[derive(Debug, Deserialize, JsonSchema)]

@@ -575,7 +575,7 @@ pub(crate) fn register(
         |o| {
             o.bulkhead = Some(crate::bulkheads(instances));
             o.leases = vec![machine_lease(instances, UPGRADE_TIMEOUT)];
-            o.resource = Some("/machine".into());
+            o.resource = Some(crate::handlers::machine_resource(instances));
             o.publishes = vec![crate::VIEW.into(), "operation".into()];
             o.timeout = UPGRADE_TIMEOUT + SignedDuration::from_mins(2);
         },

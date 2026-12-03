@@ -450,7 +450,7 @@ pub(crate) fn register(
     composer.capability(sw_verb::complete(sw_verb::declare(verb, host).options(
         |o| {
             o.bulkhead = Some(crate::bulkheads(instances));
-            o.resource = Some("/machine".into());
+            o.resource = Some(crate::handlers::machine_resource(instances));
             o.publishes = vec!["operation".into()];
             o.timeout = crate::READ_TIMEOUT;
         },

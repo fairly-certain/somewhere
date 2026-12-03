@@ -64,19 +64,35 @@ impl Read {
                 (checkpoint.clone(), read.seal, machine, instance)
             }
             (None, Some(machine)) => {
-                let canonical = self
-                    .instances
-                    .canonical(machine, args.instance.as_deref())
-                    .unwrap_or_else(|| machine.clone());
-                let last = daemon
+                let (id, served, named) =
+                    self.instances.target(machine, args.instance.as_deref())?;
+                let canonical = format!("{}/{}", served.kind, named.name);
+                let last = match daemon
                     .checkpoint(&canonical)
                     .await
                     .map_err(|e| unsealed(e.to_string()))?
-                    .ok_or_else(|| {
-                        unsealed(format!(
+                {
+                    Some(last) => last,
+                    None => {
+                        if let Some(inventory) = &served.inventory
+                            && let Ok(page) = inventory
+                                .observe(InventoryQuery {
+                                    names: vec![named.name.clone()],
+                                    ..InventoryQuery::default()
+                                })
+                                .await
+                            && page.find(&named.name).is_none()
+                        {
+                            return Err(refused(
+                                reason::SW_MACHINE_NOT_FOUND,
+                                format!("{canonical} was not found on {id}"),
+                            ));
+                        }
+                        return Err(unsealed(format!(
                             "{canonical} has no sealed checkpoint; seal one with machine.checkpoint.v1 while it is stopped"
-                        ))
-                    })?;
+                        )));
+                    }
+                };
                 let seal = sw_kernel_types::checkpoint::Seal {
                     resource: last.resource,
                     boundary: last.boundary,
