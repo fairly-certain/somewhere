@@ -159,6 +159,19 @@ impl Cancel {
         }
     }
 
+    pub(crate) fn force_kill(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some((group, watch)) = active {
+            fsys::kill_group(group, libc::SIGKILL);
+            watch.mark_cancelled();
+        }
+    }
+
     pub(crate) fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
     }

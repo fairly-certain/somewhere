@@ -196,6 +196,7 @@ struct Shared {
     socket: UnixStream,
     outbox: Outbox,
     calls: Mutex<HashMap<u32, Arc<Cancel>>>,
+    calls_changed: Condvar,
     slots: Slots,
 }
 
@@ -254,10 +255,11 @@ impl Shared {
     }
 
     fn forget(&self, stream: u32) {
-        self.calls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&stream);
+        let mut calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
+        calls.remove(&stream);
+        if calls.is_empty() {
+            self.calls_changed.notify_all();
+        }
     }
 
     fn cancel_all(&self) {
@@ -270,6 +272,43 @@ impl Shared {
             .collect();
         for cancel in running {
             cancel.cancel();
+        }
+    }
+
+    fn force_kill_all(&self) {
+        let running: Vec<Arc<Cancel>> = self
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for cancel in running {
+            cancel.force_kill();
+        }
+    }
+
+    /// Cancels every active call (`SIGTERM`), waits up to `grace` for steps to exit cleanly, and
+    /// escalates stubborn step process groups to `SIGKILL` before waiting for reaping so shutting
+    /// down the worker never leaves orphaned step processes behind.
+    fn shutdown_calls(&self, grace: Duration) {
+        self.cancel_all();
+        let mut calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
+        if !calls.is_empty() {
+            let (guard, _) = self
+                .calls_changed
+                .wait_timeout_while(calls, grace, |c| !c.is_empty())
+                .unwrap_or_else(|e| e.into_inner());
+            calls = guard;
+        }
+        if !calls.is_empty() {
+            drop(calls);
+            self.force_kill_all();
+            let calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self
+                .calls_changed
+                .wait_timeout_while(calls, Duration::from_secs(3), |c| !c.is_empty())
+                .unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -298,13 +337,14 @@ impl Shared {
     }
 }
 
-/// Ensures the writer thread wakes and running calls are cancelled even if the reader unwinds.
-struct WorkerCleanup<'a>(&'a Shared);
+/// Ensures the writer thread wakes and running calls are cancelled and escalated (`SIGTERM` ->
+/// `SIGKILL`) before the worker exits, even if the reader unwinds.
+struct WorkerCleanup<'a>(&'a Shared, Duration);
 
 impl Drop for WorkerCleanup<'_> {
     fn drop(&mut self) {
         self.0.close();
-        self.0.cancel_all();
+        self.0.shutdown_calls(self.1);
     }
 }
 
@@ -314,6 +354,15 @@ pub(crate) fn serve(socket: UnixStream, login: Login) {
 }
 
 fn serve_with_deadline(socket: UnixStream, login: Login, write_deadline: Duration) {
+    serve_with_options(socket, login, write_deadline, exec_warm::TERM_GRACE);
+}
+
+fn serve_with_options(
+    socket: UnixStream,
+    login: Login,
+    write_deadline: Duration,
+    term_grace: Duration,
+) {
     let Ok(writer) = socket.try_clone() else {
         return;
     };
@@ -325,6 +374,7 @@ fn serve_with_deadline(socket: UnixStream, login: Login, write_deadline: Duratio
         socket: closer,
         outbox: Outbox::default(),
         calls: Mutex::new(HashMap::new()),
+        calls_changed: Condvar::new(),
         slots: Slots::default(),
     });
     let mut reader = socket;
@@ -335,7 +385,7 @@ fn serve_with_deadline(socket: UnixStream, login: Login, write_deadline: Duratio
         }) else {
             return;
         };
-        let cleanup = WorkerCleanup(&shared);
+        let cleanup = WorkerCleanup(&shared, term_grace);
         let mut assembler = Assembler::new();
         loop {
             let message = v2::read_frame(&mut reader).and_then(|(h, d)| assembler.push(h, d));
@@ -469,6 +519,7 @@ mod tests {
             socket: ours,
             outbox: Outbox::default(),
             calls: Mutex::new(HashMap::new()),
+            calls_changed: Condvar::new(),
             slots: Slots::default(),
         });
         let writer_shared = Arc::clone(&shared);

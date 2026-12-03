@@ -390,12 +390,11 @@ fn hot_swap_preserves_boot_id_and_sibling_processes_on_sigterm() {
         "v1 did not exit cleanly on SIGTERM: {status}"
     );
 
-    // v1 closed its listening socket before exiting.
+    // v1 closed and unlinked its listening socket before exiting.
     let closed_err = UnixStream::connect(&socket).unwrap_err();
-    assert_eq!(closed_err.kind(), ErrorKind::ConnectionRefused);
+    assert_eq!(closed_err.kind(), ErrorKind::NotFound);
 
-    // Unlink old socket path and start v2 from the swapped binary.
-    std::fs::remove_file(&socket).unwrap();
+    // Start v2 directly on the same socket path without manual unlink.
     let v2_agent = spawn_agent(&live_bin, &socket, &work_dir);
     assert_ne!(v2_agent.id(), v1_pid);
 
@@ -464,7 +463,7 @@ fn sigterm_closes_active_v2_session_and_socket_without_killing_siblings() {
     drop(client);
 
     let closed_err = UnixStream::connect(&socket).unwrap_err();
-    assert_eq!(closed_err.kind(), ErrorKind::ConnectionRefused);
+    assert_eq!(closed_err.kind(), ErrorKind::NotFound);
     assert_eq!(sibling.try_wait().unwrap(), None);
     assert!(pid_alive(sibling_pid), "sibling died on v2 SIGTERM");
 }

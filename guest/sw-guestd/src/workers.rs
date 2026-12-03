@@ -15,8 +15,8 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use sw_guest_protocol::v2::{self, CANCEL, FAILURE, Failure, RESULT};
 
 /// How long one frame write to a workspace worker may block before the worker is treated as
@@ -40,6 +40,9 @@ pub(crate) struct Worker {
     routes: Mutex<HashMap<u32, Route>>,
     next: AtomicU32,
     dead: AtomicBool,
+    pid: Option<libc::pid_t>,
+    exited: Mutex<bool>,
+    exited_changed: Condvar,
 }
 
 static WORKERS: Mutex<BTreeMap<String, Arc<Worker>>> = Mutex::new(BTreeMap::new());
@@ -155,6 +158,7 @@ fn spawn(user: &str) -> Result<Arc<Worker>, Failure> {
         });
     }
     let child = command.spawn().map_err(unavailable)?;
+    let pid = child.id() as libc::pid_t;
     drop(command);
     let reader = ours.try_clone().map_err(unavailable)?;
     let worker = Arc::new(Worker {
@@ -162,6 +166,9 @@ fn spawn(user: &str) -> Result<Arc<Worker>, Failure> {
         routes: Mutex::new(HashMap::new()),
         next: AtomicU32::new(1),
         dead: AtomicBool::new(false),
+        pid: Some(pid),
+        exited: Mutex::new(false),
+        exited_changed: Condvar::new(),
     });
     let relay = Arc::clone(&worker);
     let name = user.to_owned();
@@ -182,6 +189,9 @@ impl Worker {
             routes: Mutex::new(HashMap::new()),
             next: AtomicU32::new(1),
             dead: AtomicBool::new(false),
+            pid: None,
+            exited: Mutex::new(true),
+            exited_changed: Condvar::new(),
         })
     }
 
@@ -274,5 +284,87 @@ impl Worker {
             route.sink.frame(route.stream, FAILURE, &failure, true);
         }
         let _ = child.wait();
+        *self.exited.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.exited_changed.notify_all();
+    }
+
+    fn close_socket(&self) {
+        self.dead.store(true, Ordering::SeqCst);
+        let _ = self
+            .writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutdown(Shutdown::Both);
+    }
+
+    fn wait_exit_until(&self, deadline: Instant) -> bool {
+        let mut exited = self.exited.lock().unwrap_or_else(|e| e.into_inner());
+        while !*exited {
+            let Some(remaining) = deadline.checked_duration_since(now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, timeout) = self
+                .exited_changed
+                .wait_timeout_while(exited, remaining, |done| !*done)
+                .unwrap_or_else(|e| e.into_inner());
+            exited = guard;
+            if timeout.timed_out() {
+                return *exited;
+            }
+        }
+        true
+    }
+
+    fn force_kill_and_wait(&self) {
+        let mut exited = self.exited.lock().unwrap_or_else(|e| e.into_inner());
+        if !*exited && let Some(pid) = self.pid {
+            // SAFETY: kill takes only integers; the worker child is still unreaped (`!*exited`),
+            // so its PID has not been reused.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        while !*exited {
+            exited = self
+                .exited_changed
+                .wait(exited)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "debt(time): worker shutdown deadline on the guest's monotonic clock"
+)]
+fn now() -> Instant {
+    Instant::now()
+}
+
+/// Detaches every active workspace worker and closes its socket so it immediately cancels and
+/// escalates (`SIGTERM` -> `SIGKILL`) any running v2 steps before exiting.
+pub(crate) fn begin_shutdown() -> Vec<Arc<Worker>> {
+    let workers: Vec<Arc<Worker>> = {
+        let mut map = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *map).into_values().collect()
+    };
+    for worker in &workers {
+        worker.close_socket();
+    }
+    workers
+}
+
+/// Waits for every worker returned by [`begin_shutdown`] to finish escalating and reaping its
+/// active steps and exit, force-killing any wedged worker past `grace` plus a reap margin.
+pub(crate) fn wait_shutdown(workers: Vec<Arc<Worker>>, grace: Duration) {
+    if workers.is_empty() {
+        return;
+    }
+    let deadline = now() + grace + Duration::from_secs(2);
+    for worker in &workers {
+        if !worker.wait_exit_until(deadline) {
+            worker.force_kill_and_wait();
+        }
     }
 }

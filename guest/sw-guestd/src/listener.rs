@@ -8,6 +8,7 @@ use crate::sys::{self, check};
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
@@ -19,8 +20,17 @@ const GET_LOCAL_CID: libc::c_ulong = 0x7b9;
 pub(crate) enum Listener {
     /// Admits only the host context.
     Vsock(OwnedFd),
-    /// Admits only peers with this process's effective user ID.
-    Unix(OwnedFd),
+    /// Admits only peers with this process's effective user ID, and unlinks its socket file on
+    /// clean shutdown.
+    Unix { fd: OwnedFd, path: PathBuf },
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        if let Listener::Unix { path, .. } = self {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// The guest's own vsock context ID.
@@ -210,15 +220,23 @@ pub(crate) fn listen_vsock(port: u32) -> io::Result<Listener> {
 
 pub(crate) fn listen_unix(path: &str) -> io::Result<Listener> {
     let listener = std::os::unix::net::UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    listener.set_nonblocking(true)?;
-    Ok(Listener::Unix(listener.into()))
+    if let Err(err) =
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .and_then(|()| listener.set_nonblocking(true))
+    {
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(Listener::Unix {
+        fd: listener.into(),
+        path: PathBuf::from(path),
+    })
 }
 
 impl Listener {
     pub(crate) fn fd(&self) -> RawFd {
         match self {
-            Listener::Vsock(fd) | Listener::Unix(fd) => fd.as_raw_fd(),
+            Listener::Vsock(fd) | Listener::Unix { fd, .. } => fd.as_raw_fd(),
         }
     }
 
@@ -232,7 +250,7 @@ impl Listener {
                 (&mut address as *mut libc::sockaddr_vm).cast(),
                 &mut length as *mut libc::socklen_t,
             ),
-            Listener::Unix(_) => (std::ptr::null_mut(), std::ptr::null_mut()),
+            Listener::Unix { .. } => (std::ptr::null_mut(), std::ptr::null_mut()),
         };
         // SAFETY: the pointers are a live sockaddr_vm and its length, or both null, as accept4
         // allows.
@@ -249,7 +267,7 @@ impl Listener {
         let admitted = match self {
             Listener::Vsock(_) => address.svm_cid == VMADDR_CID_HOST,
             // SAFETY: geteuid takes no arguments, cannot fail and touches no memory.
-            Listener::Unix(_) => peer_uid(&fd) == Some(unsafe { libc::geteuid() }),
+            Listener::Unix { .. } => peer_uid(&fd) == Some(unsafe { libc::geteuid() }),
         };
         Ok(admitted.then_some(fd))
     }
@@ -373,6 +391,9 @@ pub(crate) fn serve(listener: Listener, version: &'static str) -> io::Result<()>
         for session in &active {
             session.begin_cancel();
         }
+        // Close workspace worker sockets in parallel with session teardown so v2 steps start
+        // their SIGTERM -> TERM_GRACE -> SIGKILL escalation immediately.
+        let mut stopping_workers = crate::workers::begin_shutdown();
         let mut sessions = agent.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if !sessions.is_empty() {
             let (guard, _) = agent
@@ -395,6 +416,11 @@ pub(crate) fn serve(listener: Listener, version: &'static str) -> io::Result<()>
                     .unwrap_or_else(|e| e.into_inner());
             }
         }
+        drop(sessions);
+        // Drain any worker started by a v2 session before it finished closing, then wait for
+        // every worker to finish escalating and reaping its active steps.
+        stopping_workers.extend(crate::workers::begin_shutdown());
+        crate::workers::wait_shutdown(stopping_workers, crate::session::TERM_GRACE);
         result
     })
 }

@@ -674,3 +674,203 @@ fn expose_local_unix_streams_bidirectionally_and_leaks_zero_fds() {
     assert!(status.success(), "expected clean exit on SIGTERM: {status}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[expect(
+    unsafe_code,
+    reason = "test: kill(pid, 0) probes whether a step process escaped shutdown"
+)]
+fn pid_alive(pid: i32) -> bool {
+    // On Linux, `kill(pid, 0)` still returns 0 for an already-killed zombie (`State: Z` or `X`)
+    // waiting asynchronously for PID 1 / a subreaper to reap it after its pipes closed.
+    if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status"))
+        && status
+            .lines()
+            .any(|line| line.starts_with("State:\tZ") || line.starts_with("State:\tX"))
+    {
+        return false;
+    }
+    // SAFETY: kill with signal 0 performs only existence/permission checks.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+fn wait_for_close_write(watch: &OwnedFd, target: &Path) {
+    let file = target.file_name().unwrap().as_bytes();
+    let mut ready = [PollFd::new(watch, PollFlags::IN)];
+    let timeout = Timespec {
+        tv_sec: 10,
+        tv_nsec: 0,
+    };
+    let mut buffer = [MaybeUninit::uninit(); 512];
+    loop {
+        assert_eq!(
+            poll(&mut ready, Some(&timeout)).unwrap(),
+            1,
+            "timed out waiting for {target:?}"
+        );
+        let mut events = inotify::Reader::new(watch, &mut buffer);
+        while let Ok(event) = events.next() {
+            if event
+                .file_name()
+                .is_some_and(|name| name.to_bytes() == file)
+            {
+                return;
+            }
+        }
+    }
+}
+
+#[test]
+fn agent_sigterm_escalates_stubborn_v2_step_to_sigkill_with_zero_orphans() {
+    let Some(mut agent) = start("sigterm-v2-escalate") else {
+        return;
+    };
+    let work = agent.base.join("work");
+    let step_pid_file = work.join("step.pid");
+    let child_pid_file = work.join("child.pid");
+    let term_seen_file = work.join("term.seen");
+    let script = format!(
+        "trap 'echo got-term > \"{}\"' TERM; \
+         echo $$ > '{}'; \
+         sh -c \"trap '' TERM; echo \\$\\$ > '{}'; exec sleep 60\" & \
+         child=$!; \
+         while kill -0 \"$child\" 2>/dev/null; do wait \"$child\"; done",
+        term_seen_file.display(),
+        step_pid_file.display(),
+        child_pid_file.display(),
+    );
+
+    let watch = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)
+        .expect("create step watch");
+    inotify::add_watch(&watch, &work, inotify::WatchFlags::CLOSE_WRITE)
+        .expect("watch work directory");
+
+    let stream = UnixStream::connect(&agent.socket).unwrap();
+    let mut reader = stream.try_clone().unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let ready = MuxClient::handshake(
+        &mut reader,
+        &mut writer,
+        &MuxClient::session_request(&user(), ""),
+    )
+    .unwrap();
+    let client = MuxClient::from_parts(
+        reader,
+        writer,
+        ready,
+        Some(Box::new(move || {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        })),
+    )
+    .unwrap();
+
+    let req = exec(&work, &script);
+    let _in_flight = client.start("exec.warm", "", &req.encode()).unwrap();
+
+    // Wait via inotify for `child.pid` to be written and closed — guaranteed to happen only after
+    // both `step.pid` is written AND the grandchild has installed `trap '' TERM`.
+    wait_for_close_write(&watch, &child_pid_file);
+    let step_pid: i32 = std::fs::read_to_string(&step_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let child_pid: i32 = std::fs::read_to_string(&child_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(step_pid > 1 && child_pid > 1);
+    assert!(
+        pid_alive(step_pid),
+        "step shell should be alive before SIGTERM"
+    );
+    assert!(
+        pid_alive(child_pid),
+        "step grandchild should be alive before SIGTERM"
+    );
+
+    // Send SIGTERM to sw-guestd and wait for clean exit: it must deliver SIGTERM, wait through
+    // the grace window (letting the trap handler flush `term.seen`), escalate the stubborn v2 step
+    // process group to SIGKILL, and reap it before exiting.
+    send_sigterm(agent.child.id());
+    let status = agent.child.wait().unwrap();
+    assert!(status.success(), "expected clean exit on SIGTERM: {status}");
+    assert_eq!(
+        std::fs::read_to_string(&term_seen_file)
+            .expect("SIGTERM grace window must let trap handler flush term.seen")
+            .trim(),
+        "got-term"
+    );
+    assert!(
+        !pid_alive(step_pid),
+        "stubborn v2 step (pid {step_pid}) survived agent SIGTERM"
+    );
+    assert!(
+        !pid_alive(child_pid),
+        "trap '' TERM v2 step grandchild (pid {child_pid}) survived agent SIGTERM as orphan"
+    );
+    drop(client);
+}
+
+#[test]
+fn listen_unix_unlinks_socket_on_clean_exit_allowing_immediate_restart() {
+    let Some(mut first) = start("unix-unlink") else {
+        return;
+    };
+    let socket = first.socket.clone();
+    let work = first.base.join("work");
+    assert!(socket.exists(), "listener socket must exist while running");
+
+    let ping = v1(
+        &socket,
+        &Request {
+            protocol: 1,
+            method: "ping".into(),
+            ..Request::default()
+        },
+    );
+    assert_eq!(ping.len(), 1);
+    assert_eq!(ping[0].0, READY);
+
+    // SIGTERM stops the first agent cleanly and unlinks the Unix socket path.
+    send_sigterm(first.child.id());
+    let status = first.child.wait().unwrap();
+    assert!(status.success(), "expected clean exit on SIGTERM: {status}");
+    assert!(
+        !socket.exists(),
+        "--listen-unix socket {socket:?} must be unlinked on clean exit"
+    );
+
+    // Immediately restart sw-guestd on the exact same socket path without manual unlink.
+    let watch = watch_listener(&socket);
+    let mut second = Command::new(env!("CARGO_BIN_EXE_sw-guestd"))
+        .arg("--listen-unix")
+        .arg(&socket)
+        .arg("--allow-root")
+        .arg(&work)
+        .spawn()
+        .unwrap();
+    wait_for_listener(&watch, &socket);
+
+    let ping2 = v1(
+        &socket,
+        &Request {
+            protocol: 1,
+            method: "ping".into(),
+            ..Request::default()
+        },
+    );
+    assert_eq!(ping2.len(), 1);
+    assert_eq!(ping2[0].0, READY);
+
+    send_sigterm(second.id());
+    let status2 = second.wait().unwrap();
+    assert!(status2.success(), "second agent clean exit: {status2}");
+    assert!(
+        !socket.exists(),
+        "second agent must also unlink {socket:?} on clean exit"
+    );
+}
