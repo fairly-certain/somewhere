@@ -30,6 +30,23 @@ use crate::profile_store::{
 use crate::profiles::VpnDriver;
 use crate::{ADAPTER, Family, RegisterError, VPN_VIEW, name, workflow};
 
+const REDACTED_SECRET_MARKER: &str = "[REDACTED]";
+
+/// Redacts sensitive credential and private-key fields from `vpn.profile.upsert.v1` arguments
+/// before the kernel writes them to the SQLite journal, Views, or ATIF exports.
+pub(crate) fn redact_upsert_journal_arguments(args: &mut Value) {
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    for key in ["password", "passphrase", "config_content"] {
+        if let Some(val) = obj.get_mut(key)
+            && val.as_str().is_some_and(|s| !s.is_empty())
+        {
+            *val = Value::String(REDACTED_SECRET_MARKER.to_owned());
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -230,6 +247,14 @@ impl Verb for UpsertProfile {
         _call: EffectCall<'_>,
     ) -> Result<Ran<ProfileUpserted>, VpnFailure> {
         let store = require_store(&self.family)?;
+        if args.password.as_deref() == Some(REDACTED_SECRET_MARKER)
+            || args.passphrase.as_deref() == Some(REDACTED_SECRET_MARKER)
+            || args.config_content.as_deref() == Some(REDACTED_SECRET_MARKER)
+        {
+            return Err(VpnFailure::RuleArguments(
+                "VPN credentials were withheld from the journal and lost across restart; re-submit the profile credentials".into(),
+            ));
+        }
         let id = validate_profile_id(&args.id).map_err(VpnFailure::RuleArguments)?;
         let otp_binding = trimmed_opt(args.otp_binding)
             .map(|b| validate_binding_name(&b))
@@ -483,15 +508,22 @@ pub(crate) fn register_profiles(
     crate::pack_templates::register_packs(composer, family)?;
     let t30 = SignedDuration::from_secs(30);
     let l2m = SignedDuration::from_mins(2);
-    register_write_cap(
-        composer,
-        UpsertProfile {
-            family: family.clone(),
-        },
-        "vpn-profiles",
-        l2m,
-        t30,
-    )?;
+    composer.capability(complete(
+        declare(
+            UpsertProfile {
+                family: family.clone(),
+            },
+            ADAPTER,
+        )
+        .options(|o| {
+            o.timeout = t30;
+            o.leases = workflow("vpn-profiles", l2m);
+            o.publishes = vec![VPN_VIEW.into(), "operation".into()];
+            o.redact_journal = Some(sw_kernel_types::ArgumentsRedact(Arc::new(
+                redact_upsert_journal_arguments,
+            )));
+        }),
+    )?);
     register_write_cap(
         composer,
         DeleteProfile {

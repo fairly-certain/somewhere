@@ -317,6 +317,9 @@ fn record_refused_wait_for_child(
     if let Some(redact) = decl.as_ref().and_then(|d| d.redact.as_ref()) {
         (redact.0)(&mut intent.arguments);
     }
+    if let Some(redact) = decl.as_ref().and_then(|d| d.redact_journal.as_ref()) {
+        (redact.0)(&mut intent.arguments);
+    }
     let effect = decl
         .as_ref()
         .map_or(EffectClass::NonReplayable, |d| d.class());

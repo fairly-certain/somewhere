@@ -71,6 +71,7 @@ pub fn declaration(decl: &CapabilityDecl) -> Value {
         recovery,
         admits,
         redact,
+        redact_journal,
         policy_facts,
         child_of,
     } = decl;
@@ -121,6 +122,11 @@ pub fn declaration(decl: &CapabilityDecl) -> Value {
         && let Some(members) = row.as_object_mut()
     {
         members.insert("redact".into(), json!(true));
+    }
+    if redact_journal.is_some()
+        && let Some(members) = row.as_object_mut()
+    {
+        members.insert("redact_journal".into(), json!(true));
     }
     if policy_facts.is_some()
         && let Some(members) = row.as_object_mut()

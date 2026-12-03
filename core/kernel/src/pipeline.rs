@@ -14,7 +14,7 @@ mod arguments;
 mod borrow;
 mod borrow_settle;
 
-use arguments::{brief, spill};
+use arguments::{brief, compact_journal_arguments, spill, take_live_arguments};
 pub(crate) use arguments::{compact_arguments, hydrate_arguments, hydrate_result_output, merge};
 pub(crate) use borrow::{
     LeasePlan, OwnerPlan, Planned, WaitTarget, check_host_invoke_lease, is_fenced_for_completion,
@@ -687,11 +687,12 @@ fn intent_recorded(
         (None, Some(d)) => Some(d.expires),
         (at, None) => at,
     };
-    let arguments = compact_arguments(
+    let arguments = compact_journal_arguments(
         core,
         tx,
         operation,
         &intent.arguments,
+        decl,
         crate::entry::EntryKind::Intent,
         now,
     )?;
@@ -1102,17 +1103,18 @@ impl Recorded {
                 .then(|| workspaces.generation(&resource.id))
         });
         let steps = crate::workspace::handed(core, tx, &leases, decl.reads_snapshots)?;
-        let mut arguments = hydrate_arguments(tx, &record.arguments)?;
+        let mut arguments = take_live_arguments(core, tx, record.id, &record.arguments)?;
         let (kind, attempt) = match begin {
             Begin::Run { restart, attempt } => {
                 let mut entries = Vec::new();
                 for pending in &record.pending {
                     merge(&mut arguments, &pending.arguments);
-                    let stored = compact_arguments(
+                    let stored = compact_journal_arguments(
                         core,
                         tx,
                         record.id,
                         &arguments,
+                        &decl,
                         crate::entry::EntryKind::Admitted,
                         now,
                     )?;

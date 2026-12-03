@@ -499,8 +499,11 @@ impl Core {
                 self.unreadable.remove(&op);
                 self.insert_record(op, record);
                 self.retention.fold_starts.insert(op, start);
-                if settled && !self.retention.settled_queued.contains(&op) {
-                    self.retention.just_settled.push(op);
+                if settled {
+                    self.ephemeral_arguments.remove(&op);
+                    if !self.retention.settled_queued.contains(&op) {
+                        self.retention.just_settled.push(op);
+                    }
                 }
             }
             Err(unreadable) => {

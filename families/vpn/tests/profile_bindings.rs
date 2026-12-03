@@ -53,11 +53,14 @@ impl Host for FixedHost {
     }
 }
 
+type UpsertedSecretTuple = (Option<String>, Option<String>, Option<String>);
+
 #[derive(Debug, Default)]
 struct RecordingProfileStore {
     profiles: Mutex<BTreeMap<String, StoredProfileRow>>,
     submitted_codes: Mutex<Vec<String>>,
     submitted_passwords: Mutex<Vec<String>>,
+    upserted_secrets: Mutex<Vec<UpsertedSecretTuple>>,
 }
 
 impl VpnProfileStore for RecordingProfileStore {
@@ -78,6 +81,11 @@ impl VpnProfileStore for RecordingProfileStore {
         req: ProfileUpsertRequest,
     ) -> EffectFuture<'_, Result<(StoredProfileRow, Vec<StoredProfileRow>), String>> {
         Box::pin(async move {
+            self.upserted_secrets.lock().expect("lock").push((
+                req.password.clone(),
+                req.passphrase.clone(),
+                req.config_content.clone(),
+            ));
             let mut map = self.profiles.lock().expect("lock");
             let password_binding = if req.clear_password_binding {
                 None
@@ -776,4 +784,102 @@ async fn vpn_packs_observe_is_empty_without_packs_and_checks_binding_status_per_
         pack_out["packs"][0]["recommended_bindings"][1]["configured"],
         json!(false)
     );
+}
+
+#[tokio::test]
+async fn upsert_redacts_secrets_from_sqlite_journal_and_views_while_delivering_to_store() {
+    let store = Arc::new(RecordingProfileStore::default());
+    let (dir, daemon) = open_rig(
+        store.clone(),
+        Arc::new(FakeSecretReader {
+            values: BTreeMap::new(),
+        }),
+    );
+
+    let canary_pw = "test-vpn-password-fixture";
+    let canary_pass = "test-vpn-passphrase-fixture";
+    let canary_cfg = "remote vpn.example 1194\n# test-vpn-config-fixture\n";
+
+    let upsert_id = submit(
+        &daemon,
+        intent(
+            "upsert-secret-redaction",
+            "vpn.profile.upsert.v1",
+            json!({
+                "id": "redteam",
+                "driver": "openvpn",
+                "target": "vpn.example:1194",
+                "username": "redteam-user",
+                "password": canary_pw,
+                "passphrase": canary_pass,
+                "config_content": canary_cfg,
+            }),
+        ),
+    )
+    .await;
+    let (state, output) = wait_settled(&daemon, upsert_id).await;
+    assert_eq!(state, TerminalKind::Succeeded);
+    assert_eq!(output["profile"]["has_credentials"], json!(true));
+
+    // The live handler MUST receive the real plaintext credentials to write into 0600 storage.
+    let delivered = store.upserted_secrets.lock().expect("lock").clone();
+    assert_eq!(
+        delivered,
+        vec![(
+            Some(canary_pw.to_owned()),
+            Some(canary_pass.to_owned()),
+            Some(canary_cfg.to_owned()),
+        )]
+    );
+
+    // The recorded Operation record & View arguments MUST hold "[REDACTED]", never plaintext.
+    let op_read = daemon
+        .operation(upsert_id)
+        .await
+        .expect("read op")
+        .expect("recorded");
+    let op_args = op_read.record.arguments.to_string();
+    for canary in [canary_pw, canary_pass, canary_cfg] {
+        assert!(
+            !op_args.contains(canary),
+            "Operation arguments leaked canary {canary:?}: {op_args}"
+        );
+    }
+    assert_eq!(op_read.record.arguments["password"], json!("[REDACTED]"));
+    assert_eq!(op_read.record.arguments["passphrase"], json!("[REDACTED]"));
+    assert_eq!(
+        op_read.record.arguments["config_content"],
+        json!("[REDACTED]")
+    );
+
+    // Neither swd.db nor swd.db-wal may contain a single byte of any canary string.
+    for suffix in ["swd.db", "swd.db-wal"] {
+        let path = dir.path().join(suffix);
+        if let Ok(bytes) = std::fs::read(&path) {
+            let lossy = String::from_utf8_lossy(&bytes);
+            for canary in [canary_pw, canary_pass, canary_cfg] {
+                assert!(
+                    !lossy.contains(canary),
+                    "{suffix} leaked plaintext canary {canary:?}"
+                );
+            }
+        }
+    }
+
+    // Replaying the redacted marker directly (e.g. after a crash before run) fails cleanly.
+    let replay_id = submit(
+        &daemon,
+        intent(
+            "upsert-redacted-replay",
+            "vpn.profile.upsert.v1",
+            json!({
+                "id": "redteam",
+                "driver": "openvpn",
+                "password": "[REDACTED]",
+            }),
+        ),
+    )
+    .await;
+    let (replay_state, _) = wait_settled(&daemon, replay_id).await;
+    assert_eq!(replay_state, TerminalKind::Failed);
 }

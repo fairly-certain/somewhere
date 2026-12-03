@@ -28,6 +28,43 @@ fn refuse(code: Code, reason: crate::Reason, message: impl Into<String>) -> Abor
     Abort::Refused(Box::new(Refusal::new(code, reason, message)))
 }
 
+/// Applies `decl.redact_journal` to a cloned copy of `arguments` (when present) before compacting
+/// into the journal, stashing the live unredacted copy in `core.ephemeral_arguments` on `Intent`.
+pub(crate) fn compact_journal_arguments(
+    core: &mut Core,
+    tx: &mut Txn<'_, Full>,
+    operation: OperationId,
+    arguments: &Value,
+    decl: &crate::registry::CapabilityDecl,
+    kind: crate::entry::EntryKind,
+    now: Timestamp,
+) -> Result<Value, Abort> {
+    if let Some(redact) = &decl.redact_journal {
+        if kind == crate::entry::EntryKind::Intent {
+            core.ephemeral_arguments
+                .insert(operation, arguments.clone());
+        }
+        let mut redacted = arguments.clone();
+        (redact.0)(&mut redacted);
+        compact_arguments(core, tx, operation, &redacted, kind, now)
+    } else {
+        compact_arguments(core, tx, operation, arguments, kind, now)
+    }
+}
+
+/// Takes in-memory ephemeral arguments (for `redact_journal` capabilities) when present, falling
+/// back to hydrating the stored journal arguments.
+pub(crate) fn take_live_arguments(
+    core: &mut Core,
+    tx: &Txn<'_, Full>,
+    operation: OperationId,
+    stored: &Value,
+) -> Result<Value, Abort> {
+    core.ephemeral_arguments
+        .remove(&operation)
+        .map_or_else(|| hydrate_arguments(tx, stored), Ok)
+}
+
 /// Keeps `arguments` inline when small; when larger than `INLINE_ARGUMENTS_BUDGET` (up to
 /// `MAX_RETAINED_ARGUMENTS`), retains the full JSON as an Operation-owned artifact and stores
 /// a compact object preserving small top-level routing/lease fields plus `_arguments_artifact`.

@@ -583,6 +583,10 @@ pub struct CapabilityDecl {
     pub admits: Option<ArgumentsCheck>,
     /// Redacts sensitive members from its arguments before admission hashes, checks, or persists them.
     pub redact: Option<ArgumentsRedact>,
+    /// Redacts sensitive members from its arguments before writing them to the journal or
+    /// retained artifacts, while keeping the live unredacted arguments in RAM only until the
+    /// effect begins (lost across process restarts, never written to `swd.db` or ATIF exports).
+    pub redact_journal: Option<ArgumentsRedact>,
     /// Derives policy facts from validated arguments before Decide and preview evaluation.
     pub policy_facts: Option<ArgumentsFacts>,
     /// Restricts admission to child Intents whose live parent has the named capability.
@@ -666,6 +670,7 @@ impl CapabilityDecl {
             recovery: crate::revision::RecoveryDecl::default(),
             admits: None,
             redact: None,
+            redact_journal: None,
             policy_facts: None,
             child_of: None,
         }

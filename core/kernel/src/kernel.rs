@@ -334,6 +334,10 @@ pub(crate) struct Core {
     /// takes it. Never journaled: a process loss loses them.
     pub(crate) answers:
         BTreeMap<OperationId, (crate::attempt::AttemptNo, crate::interaction::Secret)>,
+    /// Live unredacted arguments for capabilities that declare `redact_journal`, held strictly
+    /// in RAM until `begin_effect` hands them over (or until the Operation settles). Never
+    /// journaled: a process loss drops them cleanly.
+    pub(crate) ephemeral_arguments: BTreeMap<OperationId, Value>,
     pub(crate) views: Views,
     /// The one notification router, when the composition declares rules.
     pub(crate) router: Option<crate::notify::Router>,
@@ -1253,6 +1257,7 @@ impl Kernel {
             operation_intents: operation_intents_layer()?,
             approvals: crate::approval::layer()?,
             answers: BTreeMap::new(),
+            ephemeral_arguments: BTreeMap::new(),
             views,
             router,
             bundle_notifications,
