@@ -3,20 +3,25 @@
 # (evals/README.md, "Tier 0"). No model runs and nothing is billed beyond the machine itself.
 #
 #   evals/scripts/tier0-workspace-bench.sh --machine <machine> [--root <dir under ~> | --repo <repo>]
-#       [--out <scorecard.jsonl>] [--environment <label>] [--keep] [--dry-run]
+#       [--out <scorecard.jsonl>] [--warmup <N>] [--repeat <M>] [--environment <label>]
+#       [--probe-file <path>] [--probe-pattern <pattern>] [--keep] [--dry-run]
 #
 # With --root (the default, forge-eval/tier0-<timestamp>), it seeds the public ts-desk-app
 # fixture into that directory under the machine's home, runs every probe, and removes the
 # directory again unless --keep is given. With --repo it runs only the read-only probes
 # against an existing checkout and never writes to it.
 #
-# Probes, each timed: capsule (workspace.capsule.v1 when the daemon has it), outline, read,
-# search, eval in JavaScript and Python, eval rollback of a throwing --write script, run
-# --parallel with three distinct step outputs, patch with a failing verify and
-# revert_on_verify_failure, patch with a passing verify, and the fixture's whole suite.
+# Probes, each timed across --warmup N (default 1) discarded runs and --repeat M (default 3)
+# measured samples (recording step_ms=p50_ms alongside p50_ms, p95_ms, min_ms and max_ms):
+# mcp_discover (server/discover + tools/list --profile coding), capsule (workspace.capsule.v1
+# when the daemon has it), outline, read, search, eval in JavaScript and Python, eval rollback
+# of a throwing --write script, run --parallel with three distinct step outputs, patch with a
+# failing verify and revert_on_verify_failure, patch with a passing verify (single-shot), and
+# the fixture's whole suite.
 #
-# It appends one forge-eval.live.v1 row to --out (default evals/results/tier0.jsonl) and
-# exits non-zero when any probe failed. --dry-run prints the commands without running them.
+# It appends one forge-eval.live.v1 row to --out (default
+# ${XDG_STATE_HOME:-$HOME/.local/state}/somewhere/eval/tier0.jsonl, outside the repository)
+# and exits non-zero when any probe failed. --dry-run prints the commands without running them.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -27,15 +32,17 @@ SOMEWHERE_BIN=${SOMEWHERE_BIN:-sw}
 machine=""
 root=""
 repo=""
-out="$evals_dir/results/tier0.jsonl"
+out="${XDG_STATE_HOME:-$HOME/.local/state}/somewhere/eval/tier0.jsonl"
 environment=""
+warmup=1
+repeat=3
 keep=0
 dry_run=0
 probe_file="README.md"
 probe_pattern="import"
 
 usage() {
-  sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   exit "${1:-2}"
 }
 
@@ -45,6 +52,8 @@ while [[ $# -gt 0 ]]; do
     --root) root=$2; shift 2 ;;
     --repo) repo=$2; shift 2 ;;
     --out) out=$2; shift 2 ;;
+    --warmup) warmup=$2; shift 2 ;;
+    --repeat) repeat=$2; shift 2 ;;
     --environment) environment=$2; shift 2 ;;
     --probe-file) probe_file=$2; shift 2 ;;
     --probe-pattern) probe_pattern=$2; shift 2 ;;
@@ -57,6 +66,8 @@ done
 
 [[ -n "$machine" ]] || { echo "name the machine with --machine" >&2; usage; }
 [[ -z "$root" || -z "$repo" ]] || { echo "give --root or --repo, not both" >&2; exit 2; }
+[[ "$warmup" =~ ^[0-9]+$ ]] || { echo "--warmup must be a non-negative integer, got: $warmup" >&2; exit 2; }
+[[ "$repeat" =~ ^[1-9][0-9]*$ ]] || { echo "--repeat must be a positive integer, got: $repeat" >&2; exit 2; }
 if [[ -z "$repo" && -z "$root" ]]; then
   root="forge-eval/tier0-$(date -u +%Y%m%dT%H%M%SZ)"
 fi
@@ -90,42 +101,105 @@ now_ms() {
 work=$(mktemp -d "${TMPDIR:-/tmp}/forge-eval-tier0.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
-declare -A step_ms=()
+declare -A step_ms=() p50_ms=() p95_ms=() min_ms=() max_ms=()
 declare -a failures=() skipped=()
 tool_exec_ms=0
+stat_min=0
+stat_p50=0
+stat_p95=0
+stat_max=0
 
-# probe <name> <assertion> -- <command...>: runs the command, times it, and checks its output
-# with the assertion, a function of the captured output file. The probe fails when the
-# command exits non-zero (unless the assertion begins with '!', which expects failure) or
-# the assertion does not hold.
-probe() {
-  local name=$1 assertion=$2
-  shift 3
-  local log="$work/${name//[^A-Za-z0-9_.-]/_}.out" status=0 started ended
+# Compute nearest-rank min/p50/p95/max from integer millisecond samples.
+compute_stats() {
+  local -a sorted=()
+  mapfile -t sorted < <(printf '%s\n' "$@" | sort -n)
+  local n=${#sorted[@]}
+  local idx50=$(( (50 * n + 99) / 100 - 1 ))
+  local idx95=$(( (95 * n + 99) / 100 - 1 ))
+  if (( idx50 < 0 )); then idx50=0; fi
+  if (( idx50 >= n )); then idx50=$((n - 1)); fi
+  if (( idx95 < 0 )); then idx95=0; fi
+  if (( idx95 >= n )); then idx95=$((n - 1)); fi
+  stat_min=${sorted[0]}
+  stat_p50=${sorted[$idx50]}
+  stat_p95=${sorted[$idx95]}
+  stat_max=${sorted[$((n - 1))]}
+}
+
+# run_probe <warmup_runs> <repeat_runs> <name> <assertion> -- <command...>
+# Runs <warmup_runs> discarded iterations followed by <repeat_runs> measured samples. The
+# probe fails when any iteration exits non-zero (unless assertion begins with '!') or the
+# assertion does not hold.
+run_probe() {
+  local warmups=$1 repeats=$2 name=$3 assertion=$4
+  shift 5
+  local log="$work/${name//[^A-Za-z0-9_.-]/_}.out"
   if [[ $dry_run -eq 1 ]]; then
-    printf '[dry-run] %s:' "$name"
+    printf '[dry-run] %s (warmup=%d repeat=%d):' "$name" "$warmups" "$repeats"
     printf ' %q' "$@"
     printf '\n'
     step_ms[$name]=0
+    p50_ms[$name]=0
+    p95_ms[$name]=0
+    min_ms[$name]=0
+    max_ms[$name]=0
     return 0
   fi
-  started=$(now_ms)
-  "$@" >"$log" 2>&1 || status=$?
-  ended=$(now_ms)
-  step_ms[$name]=$((ended - started))
-  tool_exec_ms=$((tool_exec_ms + ended - started))
+
   local expect_fail=0
   if [[ $assertion == !* ]]; then
     expect_fail=1
     assertion=${assertion#!}
   fi
-  if { [[ $expect_fail -eq 0 && $status -ne 0 ]] || [[ $expect_fail -eq 1 && $status -eq 0 ]]; } || ! "$assertion" "$log"; then
-    failures+=("$name")
-    printf 'FAIL %-22s %6d ms (exit %d)\n' "$name" "${step_ms[$name]}" "$status"
-    sed -n '1,20p' "$log" | sed 's/^/    /' || true
-    return 0
+
+  local i status started ended elapsed
+  local -a samples=()
+  local total=$((warmups + repeats))
+  for (( i = 1; i <= total; i++ )); do
+    status=0
+    started=$(now_ms)
+    "$@" >"$log" 2>&1 || status=$?
+    ended=$(now_ms)
+    elapsed=$((ended - started))
+    if { [[ $expect_fail -eq 0 && $status -ne 0 ]] || [[ $expect_fail -eq 1 && $status -eq 0 ]]; } || ! "$assertion" "$log"; then
+      failures+=("$name")
+      step_ms[$name]=$elapsed
+      p50_ms[$name]=$elapsed
+      p95_ms[$name]=$elapsed
+      min_ms[$name]=$elapsed
+      max_ms[$name]=$elapsed
+      printf 'FAIL %-22s %6d ms (exit %d, iter %d/%d)\n' "$name" "$elapsed" "$status" "$i" "$total"
+      sed -n '1,20p' "$log" | sed 's/^/    /' || true
+      return 0
+    fi
+    if (( i > warmups )); then
+      samples+=("$elapsed")
+    fi
+  done
+
+  compute_stats "${samples[@]}"
+  step_ms[$name]=$stat_p50
+  p50_ms[$name]=$stat_p50
+  p95_ms[$name]=$stat_p95
+  min_ms[$name]=$stat_min
+  max_ms[$name]=$stat_max
+  tool_exec_ms=$((tool_exec_ms + stat_p50))
+  if (( repeats > 1 )); then
+    printf 'ok   %-22s p50 %5d ms  p95 %5d ms  (min %d / max %d, n=%d)\n' \
+      "$name" "$stat_p50" "$stat_p95" "$stat_min" "$stat_max" "$repeats"
+  else
+    printf 'ok   %-22s %6d ms\n' "$name" "$stat_p50"
   fi
-  printf 'ok   %-22s %6d ms\n' "$name" "${step_ms[$name]}"
+}
+
+# Repeatable probe: honors --warmup and --repeat.
+probe() {
+  run_probe "$warmup" "$repeat" "$@"
+}
+
+# Single-shot probe: setup, teardown, or state-mutating probes that run once.
+probe_once() {
+  run_probe 0 1 "$@"
 }
 
 skip() {
@@ -133,8 +207,23 @@ skip() {
   printf 'skip %-22s (%s)\n' "$1" "$2"
 }
 
+# Sends server/discover + tools/list through `sw mcp serve --profile coding`.
+mcp_discover_probe() {
+  printf '%s\n%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+    | "$SOMEWHERE_BIN" mcp serve --profile coding
+}
+
 # Assertions over a probe's captured output.
 any_output() { [[ -s "$1" ]]; }
+has_mcp_discovery() {
+  jq -se '
+    length >= 2
+    and (.[0].id == 1 and (.[0].result | type == "object") and (.[0].error == null))
+    and (.[1].id == 2 and (.[1].result.tools | type == "array") and ((.[1].result.tools | length) > 0) and (.[1].error == null))
+  ' "$1" >/dev/null 2>&1
+}
 has_desks() { grep -q 'createReturnsDesk' "$1"; }
 has_cue_player() { grep -q 'createCuePlayer' "$1"; }
 has_six_desk_hits() { [[ $(grep -c 'src/desks/' "$1") -ge 6 ]]; }
@@ -152,21 +241,23 @@ verified_ok() {
 original_format() { grep -q 'Math.floor(ms / 1000)' "$1"; }
 suite_green() { grep -Eq '(# |ℹ )fail 0' "$1"; }
 
-echo "tier0: $machine (${repo:+repo $repo}${root:+root ~/$root}), environment $environment"
+echo "tier0: $machine (${repo:+repo $repo}${root:+root ~/$root}), environment $environment, warmup=$warmup repeat=$repeat"
 started_all=$(now_ms)
 
 # Setup: seed the fixture under the root.
 setup_ms=0
 if [[ -n "$root" ]]; then
   setup_started=$(now_ms)
-  probe "seed:mkdir" always -- "$SOMEWHERE_BIN" fs run "$machine" -- mkdir -p -- "$root"
+  probe_once "seed:mkdir" always -- "$SOMEWHERE_BIN" fs run "$machine" -- mkdir -p -- "$root"
   while IFS= read -r -d '' file; do
     rel=${file#"$fixture"/}
-    probe "seed:$rel" always -- "$SOMEWHERE_BIN" fs write "$machine" "$rel" "${scope[@]}" --from "$file"
+    probe_once "seed:$rel" always -- "$SOMEWHERE_BIN" fs write "$machine" "$rel" "${scope[@]}" --from "$file"
   done < <(find "$fixture" -type f -not -path '*/node_modules/*' -print0 | sort -z)
   setup_ms=$(( $(now_ms) - setup_started ))
   for k in "${!step_ms[@]}"; do
-    [[ $k == seed:* ]] && unset "step_ms[$k]"
+    if [[ $k == seed:* ]]; then
+      unset "step_ms[$k]" "p50_ms[$k]" "p95_ms[$k]" "min_ms[$k]" "max_ms[$k]"
+    fi
   done
   tool_exec_ms=0
   read_path="src/shared/cue.ts"
@@ -174,6 +265,13 @@ if [[ -n "$root" ]]; then
 else
   read_path=$probe_file
   read_check=any_output
+fi
+
+# MCP discovery probe: server/discover + tools/list --profile coding.
+if [[ $dry_run -eq 1 ]] || "$SOMEWHERE_BIN" mcp serve --help >/dev/null 2>&1; then
+  probe mcp_discover has_mcp_discovery -- mcp_discover_probe
+else
+  skip mcp_discover "$SOMEWHERE_BIN has no mcp serve subcommand"
 fi
 
 # capsule: only when the daemon has workspace.capsule.v1.
@@ -217,18 +315,17 @@ if [[ -n "$root" ]]; then
     edits: [{path: "src/shared/format.ts", op: "replace_exact", target: "// Formatting helpers", replacement: "// Formatting helpers (tier0)"}],
     verify: [{command: ["node", "--test", "test/noisy.test.mjs"]}],
     revert_on_verify_failure: true}')
-  probe patch_verify_ok verified_ok -- "$SOMEWHERE_BIN" mcp call workspace.patch.v1 "$good_patch"
-  verify_started=$(now_ms)
+  probe_once patch_verify_ok verified_ok -- "$SOMEWHERE_BIN" mcp call workspace.patch.v1 "$good_patch"
   probe verify_suite suite_green -- "$SOMEWHERE_BIN" fs run "$machine" "${scope[@]}" --tail 15 -- \
     node --test --test-reporter=tap test/desks.test.mjs test/shared.test.mjs test/noisy.test.mjs
-  verify_ms=$(( $(now_ms) - verify_started ))
+  verify_ms=${p50_ms[verify_suite]:-0}
 else
   skip patch "--repo runs read-only probes"
   verify_ms=0
 fi
 
 if [[ -n "$root" && $keep -eq 0 ]]; then
-  probe cleanup always -- "$SOMEWHERE_BIN" fs run "$machine" -- rm -rf -- "$root"
+  probe_once cleanup always -- "$SOMEWHERE_BIN" fs run "$machine" -- rm -rf -- "$root"
 fi
 
 wall_ms=$(( $(now_ms) - started_all ))
@@ -236,8 +333,16 @@ passed=true
 [[ ${#failures[@]} -eq 0 ]] || passed=false
 
 steps_json='{}'
+p50_json='{}'
+p95_json='{}'
+min_json='{}'
+max_json='{}'
 for k in "${!step_ms[@]}"; do
   steps_json=$(jq -c --arg k "$k" --argjson v "${step_ms[$k]}" '. + {($k): $v}' <<<"$steps_json")
+  p50_json=$(jq -c --arg k "$k" --argjson v "${p50_ms[$k]}" '. + {($k): $v}' <<<"$p50_json")
+  p95_json=$(jq -c --arg k "$k" --argjson v "${p95_ms[$k]}" '. + {($k): $v}' <<<"$p95_json")
+  min_json=$(jq -c --arg k "$k" --argjson v "${min_ms[$k]}" '. + {($k): $v}' <<<"$min_json")
+  max_json=$(jq -c --arg k "$k" --argjson v "${max_ms[$k]}" '. + {($k): $v}' <<<"$max_json")
 done
 fail_list=$(printf '%s\n' "${failures[@]:-}" | jq -R . | jq -sc 'map(select(. != ""))')
 skip_list=$(printf '%s\n' "${skipped[@]:-}" | jq -R . | jq -sc 'map(select(. != ""))')
@@ -246,12 +351,16 @@ row=$(jq -cn \
   --arg env "$environment" --arg machine "$machine" --arg date "$(date -u +%Y-%m-%d)" \
   --arg commit "$(git -C "$evals_dir" rev-parse --short HEAD 2>/dev/null || echo unknown)" \
   --argjson passed "$passed" --argjson wall "$wall_ms" --argjson items "${#step_ms[@]}" \
+  --argjson warmup "$warmup" --argjson repeat "$repeat" \
   --argjson setup "$setup_ms" --argjson exec "$tool_exec_ms" --argjson verify "$verify_ms" \
   --argjson errors "${#failures[@]}" --argjson steps "$steps_json" \
+  --argjson p50 "$p50_json" --argjson p95 "$p95_json" \
+  --argjson min "$min_json" --argjson max "$max_json" \
   --argjson failed "$fail_list" --argjson skipped "$skip_list" \
   '{schema: "forge-eval.live.v1", suite: "pr-fast", task: "tier0-workspace-bench", environment: $env,
     model: "none", surface: "cli", commit: $commit, date: $date, passed: $passed, wall_ms: $wall,
-    items: $items, step_ms: $steps,
+    items: $items, warmup: $warmup, repeat: $repeat,
+    step_ms: $steps, p50_ms: $p50, p95_ms: $p95, min_ms: $min, max_ms: $max,
     notes: ("machine " + $machine + (if ($failed | length) > 0 then "; failed " + ($failed | join(",")) else "" end)
             + (if ($skipped | length) > 0 then "; skipped " + ($skipped | join(",")) else "" end)),
     workspace: {sandbox_setup_ms: $setup, tool_exec_ms: $exec, verify_wall_ms: $verify,

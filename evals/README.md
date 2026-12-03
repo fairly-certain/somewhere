@@ -68,10 +68,14 @@ fails when any probe fails, when any scripted task is not correct, or when the s
 more cloud sandboxes running than it found.
 
 Tier 0 alone, against a fixture it seeds under `~/forge-eval/` and removes afterwards, or
-read-only against an existing checkout:
+read-only against an existing checkout (defaults to `--warmup 1 --repeat 3`, probes MCP
+`server/discover` + `tools/list --profile coding`, records `p50_ms`/`p95_ms`/`min_ms`/`max_ms`
+alongside `step_ms`, and appends to
+`${XDG_STATE_HOME:-$HOME/.local/state}/somewhere/eval/tier0.jsonl` outside the repository):
 
 ```bash
 evals/scripts/tier0-workspace-bench.sh --machine firecracker/int-9327
+evals/scripts/tier0-workspace-bench.sh --machine firecracker/int-9327 --warmup 0 --repeat 1
 evals/scripts/tier0-workspace-bench.sh --machine firecracker/int-9327 --repo frontends/frontend \
   --probe-file package.json --probe-pattern useScannerFocus
 ```
