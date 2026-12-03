@@ -367,30 +367,142 @@ fn current_euid() -> Option<u32> {
 }
 
 #[cfg(unix)]
+const DEFAULT_OVERFLOW_UID: u32 = 65534;
+
+#[cfg(unix)]
+fn is_trusted_system_socket_path(path: &Path) -> bool {
+    matches!(
+        path.to_str(),
+        Some("/var/run/docker.sock" | "/run/docker.sock")
+    )
+}
+
+/// Parses `/proc/self/uid_map` lines (`<inside> <outside> <length>`) and returns `Some(overflow_uid)`
+/// when the process runs inside a Linux user namespace where host UID 0 is not mapped to inside
+/// UID 0 (for example, `bwrap` Tier-1 confinement with `1000 0 1` or `1000 1000 1`, or `unshare -r`
+/// with `0 1000 1`). In such a namespace, host root-owned files such as `/var/run/docker.sock`
+/// stat with `st_uid == overflow_uid` (`65534` by default).
+#[cfg(unix)]
+fn parse_unmapped_root_uid(uid_map: &str, overflow_uid: u32) -> Option<u32> {
+    let mut saw_entry = false;
+    let mut maps_root_to_zero = false;
+    for line in uid_map.lines() {
+        let mut cols = line.split_whitespace();
+        let (Some(inside), Some(outside), Some(len)) = (cols.next(), cols.next(), cols.next())
+        else {
+            continue;
+        };
+        let (Ok(inside), Ok(outside), Ok(len)) = (
+            inside.parse::<u32>(),
+            outside.parse::<u32>(),
+            len.parse::<u32>(),
+        ) else {
+            continue;
+        };
+        saw_entry = true;
+        if inside == 0 && outside == 0 && len > 0 {
+            maps_root_to_zero = true;
+        }
+    }
+    (saw_entry && !maps_root_to_zero).then_some(overflow_uid)
+}
+
+#[cfg(target_os = "linux")]
+fn unmapped_root_uid() -> Option<u32> {
+    let uid_map = std::fs::read_to_string("/proc/self/uid_map").ok()?;
+    let overflow_uid = std::fs::read_to_string("/proc/sys/kernel/overflowuid")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_OVERFLOW_UID);
+    parse_unmapped_root_uid(&uid_map, overflow_uid)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn unmapped_root_uid() -> Option<u32> {
+    None
+}
+
+#[cfg(unix)]
 fn owner_allowed(uid: u32, current_uid: Option<u32>) -> bool {
     uid == 0 || current_uid == Some(uid)
 }
 
+/// Checks whether a socket (or symlink to it) at `path` has an allowed owner UID.
+///
+/// Outside a user namespace, only root (`0`) and `current_uid` are admitted. Inside a Linux user
+/// namespace where host root is unmapped (`unmapped_root_uid == Some(overflow_uid)`), the kernel
+/// reports host root-owned system sockets (`/var/run/docker.sock`, `/run/docker.sock`) as
+/// `overflow_uid` (`65534`); allow that overflow UID strictly on those trusted system socket paths
+/// while continuing to reject other foreign UIDs and non-system paths.
 #[cfg(unix)]
-fn is_trusted_unix_socket_for_uid(path: &Path, current_uid: Option<u32>) -> bool {
+fn owner_allowed_for_path(
+    uid: u32,
+    current_uid: Option<u32>,
+    path: &Path,
+    unmapped_root_uid: Option<u32>,
+) -> bool {
+    owner_allowed(uid, current_uid)
+        || (is_trusted_system_socket_path(path) && unmapped_root_uid == Some(uid))
+}
+
+#[cfg(unix)]
+fn socket_mode_and_owner_allowed(
+    uid: u32,
+    mode: u32,
+    current_uid: Option<u32>,
+    path: &Path,
+    unmapped_root_uid: Option<u32>,
+) -> bool {
+    if owner_allowed(uid, current_uid) {
+        return true;
+    }
+    // When ownership is admitted via the user-namespace overflow UID, require both a trusted
+    // system socket path and a non-world-writable socket mode (`o-w`).
+    is_trusted_system_socket_path(path) && unmapped_root_uid == Some(uid) && (mode & 0o002) == 0
+}
+
+#[cfg(unix)]
+fn is_trusted_unix_socket_in_context(
+    path: &Path,
+    current_uid: Option<u32>,
+    unmapped_root_uid: Option<u32>,
+) -> bool {
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
     let Ok(link_meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    if link_meta.file_type().is_symlink() {
-        if !owner_allowed(link_meta.uid(), current_uid) {
+    let socket_meta = if link_meta.file_type().is_symlink() {
+        if !owner_allowed_for_path(link_meta.uid(), current_uid, path, unmapped_root_uid) {
             return false;
         }
         let Ok(target_meta) = std::fs::metadata(path) else {
             return false;
         };
-        if !target_meta.file_type().is_socket() || !owner_allowed(target_meta.uid(), current_uid) {
+        if !target_meta.file_type().is_socket() {
             return false;
         }
-    } else if !link_meta.file_type().is_socket() || !owner_allowed(link_meta.uid(), current_uid) {
+        target_meta
+    } else {
+        if !link_meta.file_type().is_socket() {
+            return false;
+        }
+        link_meta
+    };
+    if !socket_mode_and_owner_allowed(
+        socket_meta.uid(),
+        socket_meta.mode(),
+        current_uid,
+        path,
+        unmapped_root_uid,
+    ) {
         return false;
     }
     std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
+#[cfg(unix)]
+fn is_trusted_unix_socket_for_uid(path: &Path, current_uid: Option<u32>) -> bool {
+    is_trusted_unix_socket_in_context(path, current_uid, unmapped_root_uid())
 }
 
 #[cfg(unix)]
@@ -687,5 +799,126 @@ mod tests {
         }
         assert!(owner_allowed(uid, current_euid()));
         assert!(owner_allowed(0, current_euid()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn userns_unmapped_root_overflow_uid_detection_and_path_gating() {
+        // Initial user namespace (host root mapped 1:1): overflow UID is NOT treated as root.
+        assert_eq!(
+            parse_unmapped_root_uid("         0          0 4294967295\n", 65534),
+            None
+        );
+        // Privileged multi-UID container mapping host root to inside 0: not unmapped.
+        assert_eq!(parse_unmapped_root_uid("0 0 65536\n", 65534), None);
+        // Empty or unparseable uid_map fails closed.
+        assert_eq!(parse_unmapped_root_uid("", 65534), None);
+        assert_eq!(parse_unmapped_root_uid("not a map\n", 65534), None);
+
+        // Tier-1 bwrap confinement (`1000 0 1` or `1000 1000 1`) and `unshare -r` (`0 1000 1`):
+        // host root (0) is unmapped, so host root-owned sockets stat as overflow UID 65534.
+        assert_eq!(
+            parse_unmapped_root_uid("      1000          0          1\n", 65534),
+            Some(65534)
+        );
+        assert_eq!(
+            parse_unmapped_root_uid("      1000       1000          1\n", 65534),
+            Some(65534)
+        );
+        assert_eq!(
+            parse_unmapped_root_uid("         0       1000          1\n", 65534),
+            Some(65534)
+        );
+
+        let var_run = Path::new("/var/run/docker.sock");
+        let run = Path::new("/run/docker.sock");
+        let user_path = Path::new("/home/alice/.docker/run/docker.sock");
+        let tmp_path = Path::new("/tmp/docker.sock");
+
+        // Inside userns (unmapped_root_uid = Some(65534)), overflow UID 65534 is admitted ONLY on
+        // trusted root-owned system socket paths with non-world-writable mode (e.g. 0o660).
+        assert!(owner_allowed_for_path(
+            65534,
+            Some(1000),
+            var_run,
+            Some(65534)
+        ));
+        assert!(owner_allowed_for_path(65534, Some(1000), run, Some(65534)));
+        assert!(socket_mode_and_owner_allowed(
+            65534,
+            0o140660,
+            Some(1000),
+            var_run,
+            Some(65534)
+        ));
+        assert!(socket_mode_and_owner_allowed(
+            65534,
+            0o140600,
+            Some(1000),
+            run,
+            Some(65534)
+        ));
+
+        // World-writable socket owned by overflow UID is still rejected even on trusted path.
+        assert!(
+            !socket_mode_and_owner_allowed(65534, 0o140666, Some(1000), var_run, Some(65534)),
+            "world-writable overflow-UID socket must be rejected"
+        );
+
+        // Random other non-root UID (e.g. 1001) is rejected even on trusted paths inside userns.
+        assert!(!owner_allowed_for_path(
+            1001,
+            Some(1000),
+            var_run,
+            Some(65534)
+        ));
+        assert!(!socket_mode_and_owner_allowed(
+            1001,
+            0o140660,
+            Some(1000),
+            var_run,
+            Some(65534)
+        ));
+
+        // Non-system paths NEVER admit overflow UID 65534, even inside userns.
+        assert!(!owner_allowed_for_path(
+            65534,
+            Some(1000),
+            user_path,
+            Some(65534)
+        ));
+        assert!(!owner_allowed_for_path(
+            65534,
+            Some(1000),
+            tmp_path,
+            Some(65534)
+        ));
+
+        // Outside userns (unmapped_root_uid = None), UID 65534 (`nobody`) is rejected everywhere.
+        assert!(!owner_allowed_for_path(65534, Some(1000), var_run, None));
+        assert!(!socket_mode_and_owner_allowed(
+            65534,
+            0o140660,
+            Some(1000),
+            var_run,
+            None
+        ));
+
+        // Verify live untrusted socket under tempdir is rejected even when unmapped_root_uid matches
+        // its UID, because tempdir is not a trusted system socket path.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("docker.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path).expect("bind");
+        let actual_uid = {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::metadata(&sock_path).expect("meta").uid()
+        };
+        let foreign_uid = actual_uid.wrapping_add(1).max(1);
+        if actual_uid != 0 {
+            assert!(
+                !is_trusted_unix_socket_in_context(&sock_path, Some(foreign_uid), Some(actual_uid)),
+                "non-system socket must not be admitted via unmapped_root_uid"
+            );
+        }
     }
 }
