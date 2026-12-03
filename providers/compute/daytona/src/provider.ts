@@ -682,7 +682,8 @@ class DaytonaInstance implements ComputeInstance {
       signal: cx.signal,
     });
     if (res.status === 200 || res.status === 201 || res.status === 202 || res.status === 204) {
-      const raw = res.body.byteLength > 0 ? res.json<{ sandbox?: DaytonaSandbox } & Partial<DaytonaSandbox>>() : found!;
+      const raw: ({ sandbox?: DaytonaSandbox } & Partial<DaytonaSandbox>) =
+        res.body.byteLength > 0 ? res.json<{ sandbox?: DaytonaSandbox } & Partial<DaytonaSandbox>>() : found!;
       const settled = await this.waitState(raw.sandbox ?? (raw.id ? (raw as DaytonaSandbox) : found!), desired, cx.signal);
       this.cacheSandbox(settled);
       const { resource, native } = this.enrich(settled, desired === "running" ? await this.exposeConfiguredPorts(settled, cx.signal) : []);
@@ -1035,7 +1036,7 @@ class DaytonaInstance implements ComputeInstance {
     }
     if (!opRes.found || opRes.source !== "endpoint") {
       if (attempted.verb === "run") return FoundResult.unknown(`Daytona holds no command ledger for key ${cx.key}`);
-      if (opRes.revision !== undefined) return FoundResult.absent(`Daytona at revision ${opRes.revision} holds no write under key ${cx.key}`);
+      if (!opRes.found && opRes.revision !== undefined) return FoundResult.absent(`Daytona at revision ${opRes.revision} holds no write under key ${cx.key}`);
       return await defaultLookupByAttempt(this, cx, attempted, {
         instanceId: this.instanceId,
         matchAttempt: (r, key) => readAttempt(r.metadata) === key,

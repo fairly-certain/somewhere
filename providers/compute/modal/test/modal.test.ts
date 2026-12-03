@@ -87,6 +87,7 @@ describe("provider-modal manifest, bridge lifecycle, and economics", () => {
         daemon: {},
         capability: "test",
         signal: new AbortController().signal,
+        metadata: {},
       });
 
       const alloc = await inst.allocate!(cx("k-alloc"), { name: "m1", spec: {} });
@@ -241,12 +242,12 @@ describe("provider-modal manifest, bridge lifecycle, and economics", () => {
       expect(inv.resources[0]?.metadata).toMatchObject(meta);
 
       const allocLook = await inst.lookup!(
-        { attempt: { operation: "op-m1", restart: 0, fence: 1 }, key: "k-modal-alloc", daemon: { id: "dmn_m1" }, signal: new AbortController().signal },
+        { attempt: { operation: "op-m1", restart: 0, fence: 1 }, key: "k-modal-alloc", daemon: { id: "dmn_m1" }, capability: "test", signal: new AbortController().signal },
         { verb: "allocate", request: { name: "modal-owned", spec: {} } },
       );
       expect(allocLook.kind).toBe("completed");
       const absentLook = await inst.lookup!(
-        { attempt: { operation: "op-m-miss", restart: 0, fence: 1 }, key: "k-modal-miss", daemon: { id: "dmn_m1" }, signal: new AbortController().signal },
+        { attempt: { operation: "op-m-miss", restart: 0, fence: 1 }, key: "k-modal-miss", daemon: { id: "dmn_m1" }, capability: "test", signal: new AbortController().signal },
         { verb: "allocate", request: { name: "missing", spec: {} } },
       );
       expect(absentLook.kind).toBe("absent");
@@ -256,8 +257,8 @@ describe("provider-modal manifest, bridge lifecycle, and economics", () => {
         { id: alloc.resource.id, generation: alloc.resource.generation },
       );
       const delLook = await inst.lookup!(
-        { attempt: { operation: "op-m-del", restart: 0, fence: 1 }, key: "k-modal-del", daemon: { id: "dmn_m1" }, signal: new AbortController().signal },
-        { verb: "delete", request: { id: alloc.resource.id } },
+        { attempt: { operation: "op-m-del", restart: 0, fence: 1 }, key: "k-modal-del", daemon: { id: "dmn_m1" }, capability: "test", signal: new AbortController().signal },
+        { verb: "delete", request: { id: alloc.resource.id, generation: alloc.resource.generation } },
       );
       expect(delLook.kind).toBe("completed");
     } finally {

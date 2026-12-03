@@ -212,7 +212,7 @@ class VercelInstance implements ComputeInstance {
     this.defaultTtlSeconds = Math.max(10, Math.round((config.timeout_ms ?? DEFAULT_TTL_SECONDS * 1000) / 1000));
   }
 
-  async accountIdentity(): Promise<AccountIdentity | undefined> {
+  async accountIdentity(_cx?: ReadContext): Promise<AccountIdentity | undefined> {
     const teamId = this.config.team_id?.trim();
     return teamId ? { kind: "vercel", accountId: teamId } : undefined;
   }
@@ -1014,7 +1014,7 @@ class VercelInstance implements ComputeInstance {
     }
     if (!opRes.found || opRes.source !== "endpoint") {
       if (attempted.verb === "run") return FoundResult.unknown(`Vercel holds no command replay record under key ${cx.key}`);
-      if (opRes.revision !== undefined) return FoundResult.absent(`Vercel at revision ${opRes.revision} holds no write under key ${cx.key}`);
+      if (!opRes.found && opRes.revision !== undefined) return FoundResult.absent(`Vercel at revision ${opRes.revision} holds no write under key ${cx.key}`);
       return await defaultLookupByAttempt(this, cx, attempted, { instanceId: this.instanceId });
     }
 

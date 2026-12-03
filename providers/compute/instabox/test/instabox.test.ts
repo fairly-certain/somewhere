@@ -31,7 +31,7 @@ function netFor(mock: RunningMock): Net {
       const resp = await fetch(`${mock.base}${req.path}`, {
         method: req.method,
         headers: { "X-API-Key": mock.apiKey, ...(req.json !== undefined ? { "Content-Type": "application/json" } : {}), ...(req.headers ?? {}) },
-        body: req.body ?? (req.json !== undefined ? JSON.stringify(req.json) : undefined),
+        body: req.body ? Buffer.from(req.body) : (req.json !== undefined ? JSON.stringify(req.json) : undefined),
       });
       const buf = new Uint8Array(await resp.arrayBuffer());
       const hdrs: Array<[string, string]> = [];

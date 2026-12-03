@@ -18,36 +18,48 @@ import {
   SW_META_MANAGED,
   SW_META_OWNER_DAEMON,
   SW_META_REAP_ACTION,
+  type AllocateContext,
   type EffectContext,
   type HttpResponse,
   type LookupContext,
   type Net,
   type ReadContext,
   type RunOutputWriter,
+  type SetupContext,
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
+
+const TEST_CLOCK = { now: () => new Date("2026-11-25T22:00:00Z"), isManual: () => true };
+
+function makeSetupCtx(instance: string, net: Net): SetupContext {
+  return { instance, clock: TEST_CLOCK, net };
+}
 
 function makeNet(baseUrl: string, token: string): Net {
   return {
-    async http(_dest, req): Promise<HttpResponse> {
+    async http(_dest: string, req: { method: string; path: string; headers?: Array<[string, string]> | Record<string, string>; json?: unknown; body?: string | Uint8Array | AsyncIterable<Uint8Array>; signal?: AbortSignal }): Promise<HttpResponse> {
       const headers = new Headers(req.headers ?? {});
       headers.set("Authorization", `Bearer ${token}`);
-      let body: string | Uint8Array | undefined;
+      let body: ConstructorParameters<typeof Response>[0] | undefined;
       if (req.json !== undefined) {
         headers.set("Content-Type", "application/json");
         body = JSON.stringify(req.json);
-      } else if (req.body !== undefined) {
+      } else if (typeof req.body === "string") {
         body = req.body;
+      } else if (req.body instanceof Uint8Array) {
+        body = Buffer.from(req.body);
       }
       const res = await fetch(`${baseUrl}${req.path}`, {
         method: req.method,
         headers,
-        body: body as BodyInit | undefined,
+        body: body as RequestInit["body"],
         signal: req.signal,
       });
       const buf = new Uint8Array(await res.arrayBuffer());
+      const hdrs: Array<[string, string]> = [];
+      res.headers.forEach((v, k) => hdrs.push([k, v]));
       return {
         status: res.status,
-        headers: Object.fromEntries(res.headers.entries()),
+        headers: hdrs,
         body: buf,
         text() {
           return Buffer.from(buf).toString("utf8");
@@ -60,18 +72,29 @@ function makeNet(baseUrl: string, token: string): Net {
         },
       };
     },
-  };
+  } as unknown as Net;
 }
 
 function makeReadCtx(instance: string): ReadContext {
   return {
     instance,
-    clock: { now: () => new Date("2026-11-25T22:00:00Z"), isManual: () => true },
+    clock: TEST_CLOCK,
     signal: new AbortController().signal,
   };
 }
 
-function makeEffectCtx(key: string): EffectContext {
+function makeEffectCtx(key: string): AllocateContext {
+  return {
+    attempt: { operation: "op_test", restart: 0, fence: 0 },
+    key,
+    daemon: { id: "dmn_test" },
+    capability: "test.v1",
+    signal: new AbortController().signal,
+    metadata: {},
+  };
+}
+
+function makeLookupCtx(key: string): LookupContext {
   return {
     attempt: { operation: "op_test", restart: 0, fence: 0 },
     key,
@@ -81,20 +104,11 @@ function makeEffectCtx(key: string): EffectContext {
   };
 }
 
-function makeLookupCtx(key: string): LookupContext {
-  return {
-    attempt: { operation: "op_test", restart: 0, fence: 0 },
-    key,
-    daemon: { id: "dmn_test" },
-    signal: new AbortController().signal,
-  };
-}
-
 function makeFakeHttpResponse(status: number, bodyText: string): HttpResponse {
   const buf = new Uint8Array(Buffer.from(bodyText, "utf8"));
   return {
     status,
-    headers: {},
+    headers: [],
     body: buf,
     text() {
       return bodyText;
@@ -159,7 +173,7 @@ describe("provider-exe manifest, framing, and lifecycle", () => {
       const app = createExeProvider({ base: mock.baseUrl });
       const inst = await app.spec.configure(
         { cpu: 2, memory_gib: 8, disk_gib: 25, region: "fra" },
-        { instance: "exe", net: makeNet(mock.baseUrl, token) },
+        makeSetupCtx("exe", makeNet(mock.baseUrl, token)),
       );
 
       const alloc = await inst.allocate!(makeEffectCtx("k-alloc-1"), {
@@ -335,7 +349,7 @@ describe("provider-exe manifest, framing, and lifecycle", () => {
       const app = createExeProvider({ base: mock.baseUrl });
       const inst = await app.spec.configure(
         { cpu: 2, memory_gib: 8, disk_gib: 25, region: "fra" },
-        { instance: "exe", net: makeNet(mock.baseUrl, token) },
+        makeSetupCtx("exe", makeNet(mock.baseUrl, token)),
       );
 
       // First allocate hits 422 on `--tag=...`, then retries without `--tag` and succeeds.
@@ -415,7 +429,7 @@ describe("provider-exe manifest, framing, and lifecycle", () => {
       // Instance without config.tag learns the key's scoped tag from the create response.
       const instLearned = await app.spec.configure(
         { cpu: 2, memory_gib: 8, disk_gib: 25, region: "fra" },
-        { instance: "exe", net: makeNet(mock.baseUrl, token) },
+        makeSetupCtx("exe", makeNet(mock.baseUrl, token)),
       );
       const created = await instLearned.allocate!(makeEffectCtx("k-learned-1"), {
         name: "learned-box",
@@ -429,7 +443,7 @@ describe("provider-exe manifest, framing, and lifecycle", () => {
       // A fresh instance configured with `tag: "team-forge"` (e.g. after restart) still matches and deletes it.
       const instConfigured = await app.spec.configure(
         { cpu: 2, memory_gib: 8, disk_gib: 25, region: "fra", tag: "team-forge" },
-        { instance: "exe", net: makeNet(mock.baseUrl, token) },
+        makeSetupCtx("exe", makeNet(mock.baseUrl, token)),
       );
       const pageFreshInstance = await instConfigured.list(makeReadCtx("exe"), { names: [] });
       expect(pageFreshInstance.resources.map((r) => r.id)).toEqual(["learned-box"]);
@@ -453,7 +467,7 @@ describe("provider-exe manifest, framing, and lifecycle", () => {
       const app = createExeProvider({ base: mock.baseUrl });
       const inst = await app.spec.configure(
         { cpu: 2, memory_gib: 8, disk_gib: 25, region: "fra" },
-        { instance: "exe", net: makeNet(mock.baseUrl, token) },
+        makeSetupCtx("exe", makeNet(mock.baseUrl, token)),
       );
       const alloc = await inst.allocate!(makeEffectCtx("k-alloc-large"), {
         name: "large-box",
@@ -540,7 +554,7 @@ describe("provider-exe manifest, framing, and lifecycle", () => {
       const app = createExeProvider({ base: mock.baseUrl });
       const baseInst = await app.spec.configure(
         { cpu: 2, memory_gib: 8, disk_gib: 25, region: "fra", tag: "forge" },
-        { instance: "exe", net: makeNet(mock.baseUrl, token) },
+        makeSetupCtx("exe", makeNet(mock.baseUrl, token)),
       );
       const src = await baseInst.allocate!(makeEffectCtx("k-src-alloc"), { name: "seed-box", spec: { memory_mib: 4096 } });
       await baseInst.start!(makeEffectCtx("k-src-start"), { resource: "seed-box", generation: src.resource.generation });
@@ -557,7 +571,7 @@ describe("provider-exe manifest, framing, and lifecycle", () => {
       // must still own, list, start, run on, and delete the cloned VM under its own name.
       const warmInst = await app.spec.configure(
         { cpu: 2, memory_gib: 8, disk_gib: 25, region: "fra", tag: "forge", from: cap.capture },
-        { instance: "exe-forge-dev", net: makeNet(mock.baseUrl, token) },
+        makeSetupCtx("exe-forge-dev", makeNet(mock.baseUrl, token)),
       );
       const econ = await warmInst.economics!(makeReadCtx("exe-forge-dev"));
       expect(econ.notes).toContain(`from ${cap.capture}`);
@@ -598,7 +612,7 @@ describe("provider-exe manifest, framing, and lifecycle", () => {
       const app = createExeProvider({ base: mock.baseUrl });
       const inst = await app.spec.configure(
         { cpu: 2, memory_gib: 8, disk_gib: 25, region: "fra" },
-        { instance: "exe", net: makeNet(mock.baseUrl, token) },
+        makeSetupCtx("exe", makeNet(mock.baseUrl, token)),
       );
 
       // 1. economics() sets server_ttl_exempt: true (flat-rate $0.000/h, no server-side TTL).
@@ -686,7 +700,7 @@ describe("provider-exe manifest, framing, and lifecycle", () => {
       expect(afterDelLook.kind).toBe("absent");
       const delLook = await inst.lookup!(makeLookupCtx("k-exe-del"), {
         verb: "delete",
-        request: { id: "orig-box" },
+        request: { id: "orig-box", generation: alloc.resource.generation },
       });
       expect(delLook.kind).toBe("completed");
     } finally {
@@ -705,11 +719,11 @@ describe("provider-exe manifest, framing, and lifecycle", () => {
       const app = createExeProvider({ base: mock.baseUrl });
       const baseInst = await app.spec.configure(
         { cpu: 2, memory_gib: 8, disk_gib: 25, region: "fra", tag: "forge" },
-        { instance: "exe", net: makeNet(mock.baseUrl, token) },
+        makeSetupCtx("exe", makeNet(mock.baseUrl, token)),
       );
       const devInst = await app.spec.configure(
         { cpu: 2, memory_gib: 8, disk_gib: 25, region: "fra", tag: "forge" },
-        { instance: "exe-forge-dev", net: makeNet(mock.baseUrl, token) },
+        makeSetupCtx("exe-forge-dev", makeNet(mock.baseUrl, token)),
       );
 
       // Seed a cloned VM tagged with exe-forge-dev's instance tag + shared "forge" tag,
@@ -751,11 +765,11 @@ describe("provider-exe manifest, framing, and lifecycle", () => {
       const app = createExeProvider({ base: mock.baseUrl });
       const baseInst = await app.spec.configure(
         { cpu: 2, memory_gib: 8, disk_gib: 25, region: "fra", tag: "forge" },
-        { instance: "exe", net: makeNet(mock.baseUrl, token) },
+        makeSetupCtx("exe", makeNet(mock.baseUrl, token)),
       );
       const devInst = await app.spec.configure(
         { cpu: 2, memory_gib: 8, disk_gib: 25, region: "fra", tag: "forge", from: snapName },
-        { instance: "exe-forge-dev", net: makeNet(mock.baseUrl, token) },
+        makeSetupCtx("exe-forge-dev", makeNet(mock.baseUrl, token)),
       );
 
       // Even if baseInst creates its own VM first under the tag-scoped key (and would have
@@ -846,7 +860,7 @@ describe("provider-exe manifest, framing, and lifecycle", () => {
       const app = createExeProvider({ base: mock.baseUrl });
       const baseInst = await app.spec.configure(
         { cpu: 2, memory_gib: 8, disk_gib: 25, region: "fra", tag: "forge" },
-        { instance: "exe", net: makeNet(mock.baseUrl, token) },
+        makeSetupCtx("exe", makeNet(mock.baseUrl, token)),
       );
 
       // Even after a restart (no session metadataByVm/scopedKeyCreatedVms), `exe` must NOT
@@ -866,7 +880,7 @@ describe("provider-exe manifest, framing, and lifecycle", () => {
       const baseNet = makeNet(mock.baseUrl, token);
       const inst = await app.spec.configure(
         { cpu: 2, memory_gib: 8, disk_gib: 25, region: "fra" },
-        { instance: "exe", net: baseNet },
+        makeSetupCtx("exe", baseNet),
       );
 
       const alloc = await inst.allocate!(makeEffectCtx("k-sync-alloc"), {
@@ -915,18 +929,18 @@ describe("provider-exe manifest, framing, and lifecycle", () => {
       expect(restarted.resource.state.kind).toBe("running");
 
       let sshFailureAttempted = false;
-      const failingSshNet: Net = {
-        async http(dest, req) {
+      const failingSshNet = {
+        async http(dest: string, req: { method: string; path: string; body?: string | Uint8Array | AsyncIterable<Uint8Array> }) {
           if (req.method === "POST" && req.path === "/exec" && typeof req.body === "string" && req.body.startsWith("ssh sync-box ")) {
             sshFailureAttempted = true;
             throw new Error("ssh tunnel unreachable");
           }
           return baseNet.http(dest, req);
         },
-      };
+      } as unknown as Net;
       const instWithFlakySsh = await app.spec.configure(
         { cpu: 2, memory_gib: 8, disk_gib: 25, region: "fra" },
-        { instance: "exe", net: failingSshNet },
+        makeSetupCtx("exe", failingSshNet),
       );
 
       const markFlaky = mock.commands.length;
@@ -952,8 +966,8 @@ describe("provider-exe manifest, framing, and lifecycle", () => {
 
       const recordedExecs: string[] = [];
       let forceCpRunning = true;
-      const interceptNet: Net = {
-        async http(dest, req) {
+      const interceptNet = {
+        async http(dest: string, req: { method: string; path: string; body?: string | Uint8Array | AsyncIterable<Uint8Array> }): Promise<HttpResponse> {
           if (req.method === "POST" && req.path === "/exec" && typeof req.body === "string") {
             recordedExecs.push(req.body.trim());
             if (forceCpRunning && req.body.startsWith("cp ")) {
@@ -977,7 +991,7 @@ describe("provider-exe manifest, framing, and lifecycle", () => {
               const buf = new Uint8Array(0);
               return {
                 status: 200,
-                headers: {},
+                headers: [],
                 body: buf,
                 text: () => "",
                 json: <T>() => ({}) as T,
@@ -987,11 +1001,11 @@ describe("provider-exe manifest, framing, and lifecycle", () => {
           }
           return baseNet.http(dest, req);
         },
-      };
+      } as unknown as Net;
 
       const inst = await app.spec.configure(
         { cpu: 2, memory_gib: 8, disk_gib: 25, region: "fra" },
-        { instance: "exe", net: interceptNet },
+        makeSetupCtx("exe", interceptNet),
       );
 
       const alloc = await inst.allocate!(makeEffectCtx("k-cap-sync-alloc"), {

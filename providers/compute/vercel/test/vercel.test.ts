@@ -113,6 +113,7 @@ describe("provider-vercel manifest, lifecycle, and economics", () => {
         daemon: {},
         capability: "test",
         signal: new AbortController().signal,
+        metadata: {},
       });
 
       const alloc = await inst.allocate!(cx("k-alloc"), { name: "vm-1", spec: {} });
@@ -247,12 +248,12 @@ describe("provider-vercel manifest, lifecycle, and economics", () => {
 
       // Crash recovery via defaultLookupByAttempt without /operations ledger.
       const allocLook = await inst.lookup!(
-        { attempt: { operation: "op-v1", restart: 0, fence: 1 }, key: "k-vercel-alloc", daemon: { id: "dmn_v1" }, signal: new AbortController().signal },
+        { attempt: { operation: "op-v1", restart: 0, fence: 1 }, key: "k-vercel-alloc", daemon: { id: "dmn_v1" }, capability: "test", signal: new AbortController().signal },
         { verb: "allocate", request: { name: "owned-vm", spec: {} } },
       );
       expect(allocLook.kind).toBe("completed");
       const missLook = await inst.lookup!(
-        { attempt: { operation: "op-v-miss", restart: 0, fence: 1 }, key: "k-vercel-miss", daemon: { id: "dmn_v1" }, signal: new AbortController().signal },
+        { attempt: { operation: "op-v-miss", restart: 0, fence: 1 }, key: "k-vercel-miss", daemon: { id: "dmn_v1" }, capability: "test", signal: new AbortController().signal },
         { verb: "allocate", request: { name: "missing-vm", spec: {} } },
       );
       expect(missLook.kind).toBe("absent");
@@ -262,7 +263,7 @@ describe("provider-vercel manifest, lifecycle, and economics", () => {
         { resource: "owned-vm" },
       );
       const startLook = await inst.lookup!(
-        { attempt: { operation: "op-v2", restart: 0, fence: 1 }, key: "k-vercel-start", daemon: { id: "dmn_v1" }, signal: new AbortController().signal },
+        { attempt: { operation: "op-v2", restart: 0, fence: 1 }, key: "k-vercel-start", daemon: { id: "dmn_v1" }, capability: "test", signal: new AbortController().signal },
         { verb: "start", request: { resource: "owned-vm" } },
       );
       expect(startLook.kind).toBe("completed");
@@ -276,8 +277,8 @@ describe("provider-vercel manifest, lifecycle, and economics", () => {
         { id: "owned-vm", generation: stopped.resource.generation },
       );
       const delLook = await inst.lookup!(
-        { attempt: { operation: "op-v4", restart: 0, fence: 1 }, key: "k-vercel-del", daemon: { id: "dmn_v1" }, signal: new AbortController().signal },
-        { verb: "delete", request: { id: "owned-vm" } },
+        { attempt: { operation: "op-v4", restart: 0, fence: 1 }, key: "k-vercel-del", daemon: { id: "dmn_v1" }, capability: "test", signal: new AbortController().signal },
+        { verb: "delete", request: { id: "owned-vm", generation: stopped.resource.generation } },
       );
       expect(delLook.kind).toBe("completed");
     } finally {

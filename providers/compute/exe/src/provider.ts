@@ -1096,7 +1096,7 @@ class ExeInstance implements ComputeInstance {
       return FoundResult.unknown(`could not read exe.dev operation ${cx.key}: ${err instanceof Error ? err.message : String(err)}`);
     }
     if (!opRes.found || opRes.source !== "endpoint") {
-      if (opRes.revision !== undefined) {
+      if (!opRes.found && opRes.revision !== undefined) {
         return attempted.verb === "run"
           ? FoundResult.unknown(`exe.dev holds no command replay record under key ${cx.key}`)
           : FoundResult.absent(`exe.dev at revision ${opRes.revision} holds no write under key ${cx.key}`);

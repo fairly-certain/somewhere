@@ -901,7 +901,7 @@ class E2bInstance implements ComputeInstance {
     }
     if (!opRes.found || opRes.source !== "endpoint") {
       if (attempted.verb === "run") return FoundResult.unknown(`E2B holds no command replay record for key ${cx.key}`);
-      if (opRes.revision !== undefined) return FoundResult.absent(`E2B at revision ${opRes.revision} holds no write under key ${cx.key}`);
+      if (!opRes.found && opRes.revision !== undefined) return FoundResult.absent(`E2B at revision ${opRes.revision} holds no write under key ${cx.key}`);
       return await defaultLookupByAttempt(this, cx, attempted, {
         instanceId: this.instanceId,
         matchAttempt: (r, key) => readAttempt(r.metadata) === key,

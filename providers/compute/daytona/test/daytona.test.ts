@@ -134,7 +134,7 @@ describe("provider-daytona manifest, routing, and economics", () => {
         { instance: "daytona-test", clock: { now: () => new Date(), isManual: () => false }, net: realNet },
       );
       const alloc = await inst.allocate!(
-        { attempt: { operation: "op1", restart: 0, fence: 1 }, key: "k-1", daemon: {}, capability: "machine.create.v1", signal: new AbortController().signal },
+        { attempt: { operation: "op1", restart: 0, fence: 1 }, key: "k-1", daemon: {}, capability: "machine.create.v1", signal: new AbortController().signal, metadata: {} },
         { name: "m1", spec: {} },
       );
       expect(alloc.resource.name).toBe("m1");
@@ -154,7 +154,7 @@ describe("provider-daytona manifest, routing, and economics", () => {
         "m1",
         30000,
       );
-      expect(preview.url).toBe(started.resource.address);
+      expect(preview.url).toBe(started.resource.address!);
       expect(preview.token_protected).toBe(true);
       expect(preview.headers?.["X-Daytona-Preview-Token"]).toMatch(/^tok_dt/);
 
@@ -509,12 +509,12 @@ describe("provider-daytona manifest, routing, and economics", () => {
       expect(inv.resources[0]?.metadata).toMatchObject(meta);
 
       const allocLook = await inst.lookup!(
-        { attempt: { operation: "op-dt1", restart: 0, fence: 1 }, key: "k-dt-alloc", daemon: { id: "dmn_dt" }, signal: new AbortController().signal },
+        { attempt: { operation: "op-dt1", restart: 0, fence: 1 }, key: "k-dt-alloc", daemon: { id: "dmn_dt" }, capability: "test", signal: new AbortController().signal },
         { verb: "allocate", request: { name: "dt-owned", spec: {} } },
       );
       expect(allocLook.kind).toBe("completed");
       const absentLook = await inst.lookup!(
-        { attempt: { operation: "op-dt-miss", restart: 0, fence: 1 }, key: "k-dt-miss", daemon: { id: "dmn_dt" }, signal: new AbortController().signal },
+        { attempt: { operation: "op-dt-miss", restart: 0, fence: 1 }, key: "k-dt-miss", daemon: { id: "dmn_dt" }, capability: "test", signal: new AbortController().signal },
         { verb: "allocate", request: { name: "dt-missing", spec: {} } },
       );
       expect(absentLook.kind).toBe("absent");
@@ -524,8 +524,8 @@ describe("provider-daytona manifest, routing, and economics", () => {
         { id: alloc.resource.id, generation: alloc.resource.generation },
       );
       const delLook = await inst.lookup!(
-        { attempt: { operation: "op-dt-del", restart: 0, fence: 1 }, key: "k-dt-del", daemon: { id: "dmn_dt" }, signal: new AbortController().signal },
-        { verb: "delete", request: { id: alloc.resource.id } },
+        { attempt: { operation: "op-dt-del", restart: 0, fence: 1 }, key: "k-dt-del", daemon: { id: "dmn_dt" }, capability: "test", signal: new AbortController().signal },
+        { verb: "delete", request: { id: alloc.resource.id, generation: alloc.resource.generation } },
       );
       expect(delLook.kind).toBe("completed");
     } finally {

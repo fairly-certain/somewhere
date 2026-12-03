@@ -1272,7 +1272,7 @@ class BoatInstance implements ComputeInstance {
       if (attempted.verb === "run") {
         return FoundResult.unknown(`boat.dev holds no command record under key ${cx.key}; a command is never re-run from lookup`);
       }
-      if (result.revision !== undefined) {
+      if (!result.found && result.revision !== undefined) {
         return FoundResult.absent(`boat.dev at revision ${result.revision} holds no write under key ${cx.key}`);
       }
       if (attempted.verb === "capture") {

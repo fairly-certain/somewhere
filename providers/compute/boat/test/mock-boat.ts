@@ -46,6 +46,7 @@ export interface MockBoatOptions {
   disableOperationsLedger?: boolean;
   accountId?: string;
   ignoreLabelFilter?: boolean;
+  token?: string;
 }
 
 export interface RunningMockBoat {
@@ -147,7 +148,7 @@ export function generateSelfSignedCert(dir: string): { key: string; cert: string
 
 export async function startMockBoat(dir: string, port = 0, options?: MockBoatOptions): Promise<RunningMockBoat> {
   const { key, cert, caPath } = generateSelfSignedCert(dir);
-  const token = "boat_test_" + randomBytes(16).toString("hex");
+  const token = options?.token ?? ("boat_test_" + randomBytes(16).toString("hex"));
   writeFileSync(join(dir, "token"), token + "\n", { mode: 0o600 });
 
   let revision = 1;

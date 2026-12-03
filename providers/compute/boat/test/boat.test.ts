@@ -107,7 +107,7 @@ describe("provider-boat manifest and configuration", () => {
         const text = JSON.stringify(body);
         return {
           status: 200,
-          headers: {},
+          headers: [],
           body: new TextEncoder().encode(text),
           text: () => text,
           json: <T = unknown>() => body as T,
@@ -149,7 +149,7 @@ describe("provider-boat manifest and configuration", () => {
           const text = JSON.stringify(body);
           return {
             status,
-            headers: {},
+            headers: [],
             body: new TextEncoder().encode(text),
             text: () => text,
             json: <T = unknown>() => body as T,
@@ -188,10 +188,12 @@ describe("provider-boat manifest and configuration", () => {
     );
     const alloc = await inst.allocate(
       {
-        instance: "boat",
+        attempt: { operation: "op-alloc-1", restart: 0, fence: 1 },
         key: "k-alloc-1",
-        clock: { now: () => new Date(), isManual: () => false },
+        daemon: {},
+        capability: "machine.create.v1",
         signal: new AbortController().signal,
+        metadata: {},
       },
       { name: "boat-wait", spec: { memory_mib: 4096 } },
     );
@@ -200,9 +202,10 @@ describe("provider-boat manifest and configuration", () => {
 
     const started = await inst.start(
       {
-        instance: "boat",
+        attempt: { operation: "op-start-1", restart: 0, fence: 1 },
         key: "k-start-1",
-        clock: { now: () => new Date(), isManual: () => false },
+        daemon: {},
+        capability: "machine.start.v1",
         signal: new AbortController().signal,
       },
       { resource: "boat-wait" },
@@ -227,7 +230,7 @@ describe("provider-boat manifest and configuration", () => {
           const text = JSON.stringify(body);
           return {
             status,
-            headers: {},
+            headers: [],
             body: new TextEncoder().encode(text),
             text: () => text,
             json: <T = unknown>() => body as T,
@@ -259,6 +262,7 @@ describe("provider-boat manifest and configuration", () => {
         daemon: {},
         capability: "machine.create.v1",
         signal: new AbortController().signal,
+        metadata: {},
       },
       { name: "boat-web", spec: { memory_mib: 8192 } },
     );
@@ -314,7 +318,7 @@ describe("provider-boat manifest and configuration", () => {
           const text = JSON.stringify(body);
           return {
             status: 200,
-            headers: {},
+            headers: [],
             body: new TextEncoder().encode(text),
             text: () => text,
             json: <T = unknown>() => body as T,
@@ -373,9 +377,9 @@ describe("provider-boat manifest and configuration", () => {
       { instance: "boat", clock: { now: () => new Date("2026-11-24T00:00:00Z"), isManual: () => true }, net: fakeNet },
     );
     const ran = await inst.run!(
-      { instance: "boat", key: "k-exec-timeout", clock: { now: () => new Date("2026-11-24T00:00:00Z"), isManual: () => true }, signal: new AbortController().signal },
-      { machine: "m1", argv: ["echo", "ok"], dir: "home", timeoutMs: 120_000 },
-      { stdout: async () => {}, stderr: async () => {} },
+      { attempt: { operation: "op-exec-timeout", restart: 0, fence: 1 }, key: "k-exec-timeout", daemon: {}, capability: "exec", signal: new AbortController().signal },
+      { machine: "m1", argv: ["echo", "ok"], dir: "home", timeoutMs: 120_000, timeoutRaw: "PT120S" },
+      { stdout: async () => {}, stderr: async () => {}, truncated: () => {} },
     );
     expect(ran.kind).toBe("exited");
     expect(seenTimeoutMs).toBeGreaterThanOrEqual(135_000);
@@ -390,7 +394,7 @@ describe("provider-boat manifest and configuration", () => {
           const text = JSON.stringify(body);
           return {
             status: 200,
-            headers: {},
+            headers: [],
             body: new TextEncoder().encode(text),
             text: () => text,
             json: <T>() => body as T,
@@ -412,13 +416,14 @@ describe("provider-boat manifest and configuration", () => {
     payload.fill(65);
     const outChunks: string[] = [];
     const ran = await inst.run!(
-      { instance: "boat", key: "k-big-stdin", clock: { now: () => new Date(), isManual: () => true }, signal: new AbortController().signal },
-      { machine: "m1", argv: ["sh", "-s"], dir: "home", stdin: payload, timeoutMs: 60_000 },
+      { attempt: { operation: "op-big-stdin", restart: 0, fence: 1 }, key: "k-big-stdin", daemon: {}, capability: "exec", signal: new AbortController().signal },
+      { machine: "m1", argv: ["sh", "-s"], dir: "home", stdin: payload, timeoutMs: 60_000, timeoutRaw: "PT60S" },
       {
         stdout: async (c) => {
           outChunks.push(typeof c === "string" ? c : Buffer.from(c).toString("utf8"));
         },
         stderr: async () => {},
+        truncated: () => {},
       },
     );
     expect(ran).toEqual({ kind: "exited", status: 0 });
@@ -446,7 +451,7 @@ describe("provider-boat manifest and configuration", () => {
           const text = JSON.stringify(body);
           return {
             status: 200,
-            headers: {},
+            headers: [],
             body: new TextEncoder().encode(text),
             text: () => text,
             json: <T>() => body as T,
@@ -491,13 +496,14 @@ describe("provider-boat manifest and configuration", () => {
 
     const outChunks: string[] = [];
     const ran = await inst.run!(
-      { instance: "boat", key: "k-parallel-stdin", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal },
-      { machine: "m1", argv: ["sha256sum"], dir: "home", stdin: payload, timeoutMs: 60_000 },
+      { attempt: { operation: "op-parallel-stdin", restart: 0, fence: 1 }, key: "k-parallel-stdin", daemon: {}, capability: "exec", signal: new AbortController().signal },
+      { machine: "m1", argv: ["sha256sum"], dir: "home", stdin: payload, timeoutMs: 60_000, timeoutRaw: "PT60S" },
       {
         stdout: async (c) => {
           outChunks.push(typeof c === "string" ? c : Buffer.from(c).toString("utf8"));
         },
         stderr: async () => {},
+        truncated: () => {},
       },
     );
     expect(ran).toEqual({ kind: "exited", status: 0 });
@@ -520,7 +526,7 @@ describe("provider-boat manifest and configuration", () => {
           const text = JSON.stringify(body);
           return {
             status,
-            headers: {},
+            headers: [],
             body: new TextEncoder().encode(text),
             text: () => text,
             json: <T = unknown>() => body as T,
@@ -559,6 +565,7 @@ describe("provider-boat manifest and configuration", () => {
         daemon: {},
         capability: "machine.create.v1",
         signal: new AbortController().signal,
+        metadata: {},
       },
       { name: "boat-multi", spec: { memory_mib: 8192 } },
     );
@@ -581,7 +588,7 @@ describe("provider-boat manifest and configuration", () => {
           const text = JSON.stringify(body);
           return {
             status: 200,
-            headers: {},
+            headers: [],
             body: new TextEncoder().encode(text),
             text: () => text,
             json: <T>() => body as T,
@@ -621,8 +628,8 @@ describe("provider-boat manifest and configuration", () => {
     const outs: string[] = [];
     const errs: string[] = [];
     const ran = await inst.run!(
-      { instance: "boat", key: "k-long-build", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal },
-      { machine: "m1", argv: ["echo", "build"], dir: "home", timeoutMs: LONG_EXEC_THRESHOLD_MS + 60_000 },
+      { attempt: { operation: "op-long-build", restart: 0, fence: 1 }, key: "k-long-build", daemon: {}, capability: "exec", signal: new AbortController().signal },
+      { machine: "m1", argv: ["echo", "build"], dir: "home", timeoutMs: LONG_EXEC_THRESHOLD_MS + 60_000, timeoutRaw: "PT300S" },
       {
         stdout: async (c) => {
           outs.push(typeof c === "string" ? c : Buffer.from(c).toString("utf8"));
@@ -630,6 +637,7 @@ describe("provider-boat manifest and configuration", () => {
         stderr: async (c) => {
           errs.push(typeof c === "string" ? c : Buffer.from(c).toString("utf8"));
         },
+        truncated: () => {},
       },
     );
     expect(ran).toEqual({ kind: "exited", status: 0 });
@@ -648,7 +656,7 @@ describe("provider-boat manifest and configuration", () => {
           const text = JSON.stringify(body);
           return {
             status,
-            headers: {},
+            headers: [],
             body: new TextEncoder().encode(text),
             text: () => text,
             json: <T>() => body as T,
@@ -685,7 +693,7 @@ describe("provider-boat manifest and configuration", () => {
       { instance: "boat", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
     );
     const stopped = await inst.stop(
-      { instance: "boat", key: "k-stop-settle", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal },
+      { attempt: { operation: "op-stop-settle", restart: 0, fence: 1 }, key: "k-stop-settle", daemon: {}, capability: "machine.stop.v1", signal: new AbortController().signal },
       { resource: "m1" },
     );
     expect(stopped.resource.state).toEqual({ kind: "stopped" });
@@ -701,7 +709,7 @@ describe("provider-boat manifest and configuration", () => {
           const text = JSON.stringify(body);
           return {
             status: 200,
-            headers: {},
+            headers: [],
             body: new TextEncoder().encode(text),
             text: () => text,
             json: <T>() => body as T,
@@ -730,9 +738,10 @@ describe("provider-boat manifest and configuration", () => {
     const errs: string[] = [];
     const ran = await inst.run!(
       {
-        instance: "boat",
+        attempt: { operation: "op-real-detached", restart: 0, fence: 1 },
         key: `k-real-detached-${Date.now()}`,
-        clock: { now: () => new Date(), isManual: () => false },
+        daemon: {},
+        capability: "exec",
         signal: new AbortController().signal,
       },
       {
@@ -740,6 +749,7 @@ describe("provider-boat manifest and configuration", () => {
         argv: ["bash", "-lc", "echo line-1; sleep 0.2; echo line-2; echo err-1 >&2; exit 7"],
         dir: "home",
         timeoutMs: LONG_EXEC_THRESHOLD_MS + 60_000,
+        timeoutRaw: "PT300S",
       },
       {
         stdout: async (c) => {
@@ -748,6 +758,7 @@ describe("provider-boat manifest and configuration", () => {
         stderr: async (c) => {
           errs.push(typeof c === "string" ? c : Buffer.from(c).toString("utf8"));
         },
+        truncated: () => {},
       },
     );
     expect(ran).toEqual({ kind: "exited", status: 7 });
@@ -766,7 +777,7 @@ describe("provider-boat manifest and configuration", () => {
           const text = JSON.stringify(body);
           return {
             status,
-            headers: {},
+            headers: [],
             body: new TextEncoder().encode(text),
             text: () => text,
             json: <T>() => body as T,
@@ -810,19 +821,19 @@ describe("provider-boat manifest and configuration", () => {
       { instance: "boat", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
     );
     const first = await inst.allocate(
-      { instance: "boat", key: "k-idem-1", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal },
+      { attempt: { operation: "op-idem-1", restart: 0, fence: 1 }, key: "k-idem-1", daemon: {}, capability: "machine.create.v1", signal: new AbortController().signal, metadata: {} },
       { name: "m-idem", spec: { memory_mib: 8192 } },
     );
     expect(first.repeated).toBe(false);
     const second = await inst.allocate(
-      { instance: "boat", key: "k-idem-1", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal },
+      { attempt: { operation: "op-idem-1", restart: 0, fence: 1 }, key: "k-idem-1", daemon: {}, capability: "machine.create.v1", signal: new AbortController().signal, metadata: {} },
       { name: "m-idem", spec: { memory_mib: 8192 } },
     );
     expect(second.repeated).toBe(true);
     expect(postCount).toBe(1);
 
     const startLookup = await inst.lookup(
-      { instance: "boat", key: "k-start-recover", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal },
+      { attempt: { operation: "op-start-recover", restart: 0, fence: 1 }, key: "k-start-recover", daemon: {}, capability: "machine.start.v1", signal: new AbortController().signal },
       { verb: "start", request: { resource: "m-idem" } },
     );
     expect(startLookup.kind).toBe("completed");
@@ -831,8 +842,8 @@ describe("provider-boat manifest and configuration", () => {
     }
 
     const runLookup = await inst.lookup(
-      { instance: "boat", key: "k-run-unknown", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal },
-      { verb: "run", request: { machine: "m-idem" } },
+      { attempt: { operation: "op-run-unknown", restart: 0, fence: 1 }, key: "k-run-unknown", daemon: {}, capability: "exec", signal: new AbortController().signal },
+      { verb: "run", request: { machine: "m-idem", argv: ["true"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" } },
     );
     expect(runLookup.kind).toBe("unknown");
   });
@@ -931,12 +942,12 @@ describe("provider-boat manifest and configuration", () => {
       expect(inv.resources[0]?.metadata).toMatchObject(meta);
 
       const allocLook = await inst.lookup!(
-        { attempt: { operation: "op-boat-1", restart: 0, fence: 1 }, key: "k-boat-alloc", daemon: { id: "dmn_boat_1" }, signal: new AbortController().signal },
+        { attempt: { operation: "op-boat-1", restart: 0, fence: 1 }, key: "k-boat-alloc", daemon: { id: "dmn_boat_1" }, capability: "test", signal: new AbortController().signal },
         { verb: "allocate", request: { name: "boat-owned", spec: {} } },
       );
       expect(allocLook.kind).toBe("completed");
       const absentLook = await inst.lookup!(
-        { attempt: { operation: "op-boat-miss", restart: 0, fence: 1 }, key: "k-boat-miss", daemon: { id: "dmn_boat_1" }, signal: new AbortController().signal },
+        { attempt: { operation: "op-boat-miss", restart: 0, fence: 1 }, key: "k-boat-miss", daemon: { id: "dmn_boat_1" }, capability: "test", signal: new AbortController().signal },
         { verb: "allocate", request: { name: "boat-missing", spec: {} } },
       );
       expect(absentLook.kind).toBe("absent");
@@ -946,8 +957,8 @@ describe("provider-boat manifest and configuration", () => {
         { id: alloc.resource.id, generation: alloc.resource.generation },
       );
       const delLook = await inst.lookup!(
-        { attempt: { operation: "op-boat-del", restart: 0, fence: 1 }, key: "k-boat-del", daemon: { id: "dmn_boat_1" }, signal: new AbortController().signal },
-        { verb: "delete", request: { id: alloc.resource.id } },
+        { attempt: { operation: "op-boat-del", restart: 0, fence: 1 }, key: "k-boat-del", daemon: { id: "dmn_boat_1" }, capability: "test", signal: new AbortController().signal },
+        { verb: "delete", request: { id: alloc.resource.id, generation: alloc.resource.generation } },
       );
       expect(delLook.kind).toBe("completed");
     } finally {

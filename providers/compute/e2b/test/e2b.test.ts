@@ -116,6 +116,7 @@ describe("provider-e2b manifest, ConnectRPC framing, and lifecycle", () => {
         daemon: {},
         capability: "test",
         signal: new AbortController().signal,
+        metadata: {},
       });
 
       const alloc = await inst.allocate!(cx("k-alloc"), { name: "m1", spec: {} });
@@ -132,7 +133,7 @@ describe("provider-e2b manifest, ConnectRPC framing, and lifecycle", () => {
         "m1",
         30000,
       );
-      expect(preview.url).toBe(started.resource.address);
+      expect(preview.url).toBe(started.resource.address!);
       expect(preview.url).not.toContain("traffic");
 
       const outs: string[] = [];
@@ -264,12 +265,12 @@ describe("provider-e2b manifest, ConnectRPC framing, and lifecycle", () => {
       expect(inv.resources[0]?.metadata).toMatchObject(meta);
 
       const allocLook = await inst.lookup!(
-        { attempt: { operation: "op-e1", restart: 0, fence: 1 }, key: "k-e2b-alloc", daemon: { id: "dmn_e2b" }, signal: new AbortController().signal },
+        { attempt: { operation: "op-e1", restart: 0, fence: 1 }, key: "k-e2b-alloc", daemon: { id: "dmn_e2b" }, capability: "test", signal: new AbortController().signal },
         { verb: "allocate", request: { name: "e2b-owned", spec: {} } },
       );
       expect(allocLook.kind).toBe("completed");
       const absentLook = await inst.lookup!(
-        { attempt: { operation: "op-e-miss", restart: 0, fence: 1 }, key: "k-e2b-miss", daemon: { id: "dmn_e2b" }, signal: new AbortController().signal },
+        { attempt: { operation: "op-e-miss", restart: 0, fence: 1 }, key: "k-e2b-miss", daemon: { id: "dmn_e2b" }, capability: "test", signal: new AbortController().signal },
         { verb: "allocate", request: { name: "missing", spec: {} } },
       );
       expect(absentLook.kind).toBe("absent");
@@ -279,8 +280,8 @@ describe("provider-e2b manifest, ConnectRPC framing, and lifecycle", () => {
         { id: alloc.resource.id, generation: alloc.resource.generation },
       );
       const delLook = await inst.lookup!(
-        { attempt: { operation: "op-e-del", restart: 0, fence: 1 }, key: "k-e2b-del", daemon: { id: "dmn_e2b" }, signal: new AbortController().signal },
-        { verb: "delete", request: { id: alloc.resource.id } },
+        { attempt: { operation: "op-e-del", restart: 0, fence: 1 }, key: "k-e2b-del", daemon: { id: "dmn_e2b" }, capability: "test", signal: new AbortController().signal },
+        { verb: "delete", request: { id: alloc.resource.id, generation: alloc.resource.generation } },
       );
       expect(delLook.kind).toBe("completed");
     } finally {
