@@ -10,6 +10,7 @@
 mod cleanup;
 mod compile;
 mod ir;
+mod outcome;
 mod trust;
 mod verify;
 
@@ -38,6 +39,7 @@ pub use ir::{
     PlanTrust, PlanVpnRequirement, StepCleanup, StepOutcomeSummary, SwPlanV1, ValidatedPlan,
     requires_trust_approval, resolve_step_arguments, validate_plan,
 };
+use outcome::{check_step_failure, step_output_failed};
 pub use trust::{PROJECT_APPROVE, ProjectApproveOutput, TRUST_APPROVE_KEY, format_trust_resource};
 use verify::{WorkCleanupVerify, verify_effect_classes};
 
@@ -63,55 +65,6 @@ const PREFLIGHT_KEY: &str = "preflight:verify";
 
 fn cleanup_key_for(idx: usize) -> String {
     format!("cleanup:{idx}")
-}
-
-fn step_holds_false(output: &serde_json::Map<String, Value>) -> bool {
-    output.get("holds").and_then(Value::as_bool) == Some(false)
-}
-
-fn step_exec_nonzero_status(
-    capability: &str,
-    output: &serde_json::Map<String, Value>,
-) -> Option<i64> {
-    if capability != sw_names::MACHINE_EXEC_V1 {
-        return None;
-    }
-    output
-        .get("status")
-        .and_then(Value::as_i64)
-        .filter(|&code| code != 0)
-}
-
-fn step_output_failed(capability: &str, output: &serde_json::Map<String, Value>) -> bool {
-    step_holds_false(output) || step_exec_nonzero_status(capability, output).is_some()
-}
-
-fn exec_output_tail(output: &serde_json::Map<String, Value>) -> String {
-    const MAX_BYTES: usize = 512;
-    let raw = output
-        .get("stderr")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            output
-                .get("stdout")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or("");
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if trimmed.len() <= MAX_BYTES {
-        trimmed.to_owned()
-    } else {
-        let mut start = trimmed.len() - MAX_BYTES;
-        while !trimmed.is_char_boundary(start) {
-            start += 1;
-        }
-        format!("...{}", trimmed[start..].trim_start())
-    }
 }
 
 fn plan_rollback_children(
@@ -557,53 +510,12 @@ impl Verb for PlanApply {
             }
         }
 
-        // Propagate any step failure (or readiness holds=false) ONLY AFTER all reverse-topological
-        // cleanups have settled.
+        // Propagate any step failure (readiness holds=false or non-zero exec status) ONLY AFTER
+        // all reverse-topological cleanups have settled.
         for &idx in &validated.topo_indices {
             let step = &validated.plan.steps[idx];
             if let Some(outcome) = children_by_key.get(step.id.as_str()) {
-                if outcome.state != TerminalKind::Succeeded {
-                    let detail = outcome
-                        .error
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("step effect failed");
-                    return Err(WorkFailure::PlanStepFailed(format!(
-                        "step {:?} ({}) ended {}: {detail} (executed {cleanups_ran} rollback cleanup(s))",
-                        step.id,
-                        outcome.operation,
-                        outcome.state.as_str()
-                    )));
-                }
-                if step_holds_false(&outcome.output) {
-                    let slot = outcome
-                        .output
-                        .get("slot")
-                        .and_then(Value::as_str)
-                        .unwrap_or(step.id.as_str());
-                    let detail = outcome
-                        .output
-                        .get("evidence")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("readiness condition reported holds=false");
-                    return Err(WorkFailure::PlanStepFailed(format!(
-                        "step {:?} ({}) readiness for slot {:?} reported holds=false: {detail} (executed {cleanups_ran} rollback cleanup(s))",
-                        step.id, outcome.operation, slot
-                    )));
-                }
-                if let Some(status) = step_exec_nonzero_status(&step.capability, &outcome.output) {
-                    let tail = exec_output_tail(&outcome.output);
-                    let detail = if tail.is_empty() {
-                        format!("exited with status {status}")
-                    } else {
-                        format!("exited with status {status}: {tail}")
-                    };
-                    return Err(WorkFailure::PlanStepFailed(format!(
-                        "step {:?} ({}) {detail} (executed {cleanups_ran} rollback cleanup(s))",
-                        step.id, outcome.operation
-                    )));
-                }
+                check_step_failure(step, outcome, cleanups_ran)?;
             }
         }
 
