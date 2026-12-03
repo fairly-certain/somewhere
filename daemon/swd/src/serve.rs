@@ -232,6 +232,7 @@ pub struct Composed {
     fast: Option<Arc<dyn sw_transport::FastReads>>,
     pressure: Arc<crate::host_pressure::HostPressureTracker>,
     pub(crate) startup_intents: Option<StartupIntents>,
+    allowed_contexts: sw_transport::AllowedContexts,
 }
 
 /// Composes `forged` without joining a tailnet (for offline/integration tests).
@@ -550,7 +551,11 @@ fn compose(
         secrets: Some(scoped_secrets),
     };
     let fast = workspace::register(&mut composer, workspaces)?;
-    let (web_proxy, ticket_snapshots) = crate::host_services::register(
+    let crate::host_services::HostServices {
+        web_proxy,
+        ticket_snapshots,
+        allowed_contexts,
+    } = crate::host_services::register(
         &mut composer,
         mirror_runner,
         clock.clone(),
@@ -665,6 +670,7 @@ fn compose(
         fast,
         pressure,
         startup_intents: snapshot_startup_intents(startup_intents_slot.get().cloned())?,
+        allowed_contexts,
     })
 }
 
@@ -767,6 +773,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
         fast,
         pressure,
         startup_intents,
+        allowed_contexts,
     } = compose(extras, &clock, &config, &paths, running, tailnet)?;
     // A daemon that runs bundles pins the built-in bundle's Generation on every Operation
     // of a registered capability; one that runs none keeps its tuple as it was.
@@ -852,7 +859,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
             fast,
             pressure,
             startup_intents,
-            allowed_contexts: crate::contexts::allowed_set(&config),
+            allowed_contexts,
         },
         extras,
         &clock,
@@ -903,7 +910,7 @@ struct Serving {
     fast: Option<Arc<dyn sw_transport::FastReads>>,
     pressure: Arc<crate::host_pressure::HostPressureTracker>,
     startup_intents: Option<StartupIntents>,
-    allowed_contexts: Option<std::collections::BTreeSet<sw_kernel::ContextId>>,
+    allowed_contexts: sw_transport::AllowedContexts,
 }
 
 /// The federation and, under `--tailnet`, the connections its listener accepts.
@@ -999,7 +1006,7 @@ async fn lifetime(
         .with_readiness(Arc::new(readiness))
         .with_terminals(terminals)
         .with_preview_urls(preview_urls)
-        .with_allowed_contexts(allowed_contexts);
+        .with_shared_allowed_contexts(allowed_contexts);
     let app = sw_transport::app(workspace::serving(transport, fast), owner);
     // The peer routes on the tailnet listener, and the greetings of enrolled peers.
     if let Some(incoming) = peers.incoming {

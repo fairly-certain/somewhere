@@ -147,6 +147,7 @@ struct ObserveArgs {
 struct ObserveContexts {
     config_path: PathBuf,
     fallback_config: Config,
+    allowed_contexts: sw_transport::AllowedContexts,
 }
 
 fn context_row(
@@ -195,13 +196,15 @@ impl ObserveContexts {
         call_context: &ContextId,
     ) -> Result<Receipt, EffectError> {
         let cfg = if self.config_path.is_file() {
-            crate::config::load(&self.config_path).map_err(|e| EffectError {
+            let loaded = crate::config::load(&self.config_path).map_err(|e| EffectError {
                 code: Code::Failed,
                 reason: Reason::new(e.reason),
                 message: e.message,
                 chain: Vec::new(),
                 retryable: false,
-            })?
+            })?;
+            self.allowed_contexts.replace(allowed_set(&loaded));
+            loaded
         } else {
             self.fallback_config.clone()
         };
@@ -540,11 +543,13 @@ pub(crate) async fn read_broker_view(daemon: &sw_core::Daemon, name: &str) -> Ve
     read_broker_view_in_context(daemon, name, ContextId::default()).await
 }
 
-/// Registers `host.contexts.observe.v1` and the `contexts` View on adapter `"forged"`.
+/// Registers `host.contexts.observe.v1` and the `contexts` View on adapter `"forged"`,
+/// updating `allowed_contexts` whenever `config.toml` is re-read from disk.
 pub(crate) fn register(
     composer: &mut Composer,
     paths: &Paths,
     config: &Config,
+    allowed_contexts: sw_transport::AllowedContexts,
 ) -> Result<(), SwdError> {
     let bad = |e: &dyn std::fmt::Display| SwdError::Failed(format!("the contexts View: {e}"));
     let cap_name = CapabilityName::new(CAPABILITY).map_err(|e| bad(&e))?;
@@ -555,6 +560,7 @@ pub(crate) fn register(
         Effect::RepeatableRead(Arc::new(ObserveContexts {
             config_path: paths.config.clone(),
             fallback_config: config.clone(),
+            allowed_contexts,
         })),
         sw_core::DAEMON_PROVIDER,
     );
@@ -613,9 +619,11 @@ contexts:
         )
         .unwrap();
         let cfg = crate::config::load(&cfg_path).unwrap();
+        let allowed = sw_transport::AllowedContexts::new(allowed_set(&cfg));
         let obs = ObserveContexts {
-            config_path: cfg_path,
+            config_path: cfg_path.clone(),
             fallback_config: cfg,
+            allowed_contexts: allowed.clone(),
         };
         let receipt = obs.observe(None, &ContextId::default()).expect("observe");
         assert_eq!(receipt.output["active"], json!("personal"));
@@ -629,6 +637,22 @@ contexts:
         assert_eq!(rows[1]["active"], json!(false));
         assert_eq!(rows[1]["vpn"]["profile"], json!("work"));
         assert_eq!(rows[1]["providers"], json!(["local"]));
+
+        // Removing "work" from config.toml and observing again updates AllowedContexts live.
+        let snap = allowed.snapshot().expect("allowed set");
+        assert!(snap.contains(&"work".parse().unwrap()));
+        std::fs::write(
+            &cfg_path,
+            "default_context: personal\ncontexts:\n  personal:\n    vpn:\n      mode: none\n",
+        )
+        .unwrap();
+        let _ = obs
+            .observe(None, &ContextId::default())
+            .expect("re-observe");
+        let snap2 = allowed.snapshot().expect("updated allowed set");
+        assert!(!snap2.contains(&"work".parse().unwrap()));
+        assert!(snap2.contains(&"personal".parse().unwrap()));
+        assert!(snap2.contains(&ContextId::default()));
     }
 
     #[test]
@@ -637,6 +661,7 @@ contexts:
         let obs = ObserveContexts {
             config_path: dir.path().join("missing.yaml"),
             fallback_config: Config::default(),
+            allowed_contexts: sw_transport::AllowedContexts::default(),
         };
         let receipt = obs.observe(None, &ContextId::default()).expect("observe");
         assert_eq!(receipt.output["active"], json!("default"));

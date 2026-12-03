@@ -11,6 +11,12 @@ use crate::SwdError;
 use crate::config::Config;
 use crate::serve::Paths;
 
+pub(crate) struct HostServices {
+    pub(crate) web_proxy: Arc<crate::web_proxy::WebProxy>,
+    pub(crate) ticket_snapshots: Arc<crate::tickets::TicketSnapshots>,
+    pub(crate) allowed_contexts: sw_transport::AllowedContexts,
+}
+
 pub(crate) fn register(
     composer: &mut Composer,
     runner: Arc<dyn ProcessRunner>,
@@ -19,13 +25,7 @@ pub(crate) fn register(
     config: &Config,
     extras: &dyn crate::serve::Extras,
     roles: sw_extensions::Roles,
-) -> Result<
-    (
-        Arc<crate::web_proxy::WebProxy>,
-        Arc<crate::tickets::TicketSnapshots>,
-    ),
-    SwdError,
-> {
+) -> Result<HostServices, SwdError> {
     let follow_mirrors = extras.follow_mirrors();
     let serve_web_proxy = extras.serve_web_proxy();
     let convergence_hooks = extras.convergence_hooks();
@@ -134,7 +134,8 @@ pub(crate) fn register(
         ticket_settings,
         Some(roles.clone()),
     )?;
-    crate::contexts::register(composer, paths, config)?;
+    let allowed_contexts = sw_transport::AllowedContexts::new(crate::contexts::allowed_set(config));
+    crate::contexts::register(composer, paths, config, allowed_contexts.clone())?;
     crate::bundle_registry::register_with_roles(
         composer,
         paths,
@@ -150,5 +151,9 @@ pub(crate) fn register(
         follow_mirrors,
         convergence_hooks,
     )?;
-    Ok((web_proxy, ticket_snapshots))
+    Ok(HostServices {
+        web_proxy,
+        ticket_snapshots,
+        allowed_contexts,
+    })
 }

@@ -6,9 +6,10 @@
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
-use sw_kernel::{Budget, Code, ContextId, Continuation, OperationId};
+use sw_kernel::{Budget, Code, Continuation, OperationId, Refusal};
 
 use super::{Mcp, Request, RpcError, core_error, not_found};
+use crate::context::ExplicitContext;
 use crate::views;
 
 const VIEWS: &str = "sw://views/";
@@ -125,34 +126,44 @@ impl Mcp {
         }))
     }
 
-    /// The read a `sw://` URI names, defaulting its Context to `default_context`.
+    /// The read a `sw://` URI names, validating any `_context`/`context` parameter against
+    /// `explicit_context` and the daemon's configured Context allow-list.
     pub(super) fn parse(
         &self,
         uri: &str,
-        default_context: &ContextId,
+        explicit_context: &ExplicitContext,
     ) -> Result<views::Query, RpcError> {
         let (rest, text) = uri.split_once('?').unwrap_or((uri, ""));
         let mut arguments = query(text);
         let ctx_arg = arguments.remove("_context");
         let ctx_plain = arguments.remove("context");
-        let context = match (ctx_arg, ctx_plain) {
+        let raw_ctx = match (ctx_arg, ctx_plain) {
             (Some(a), Some(b)) => {
                 let ca =
-                    crate::context::parse_context(&a).map_err(|r| RpcError::invalid(r.message))?;
+                    crate::context::parse_context(&a).map_err(|r| RpcError::invalid_refusal(&r))?;
                 let cb =
-                    crate::context::parse_context(&b).map_err(|r| RpcError::invalid(r.message))?;
+                    crate::context::parse_context(&b).map_err(|r| RpcError::invalid_refusal(&r))?;
                 if ca != cb {
-                    return Err(RpcError::invalid(format!(
-                        "conflicting context arguments: _context={a:?} and context={b:?}"
-                    )));
+                    let refusal = Refusal::new(
+                        Code::Failed,
+                        crate::context::SW_REQUEST_CONTEXT,
+                        format!("conflicting context arguments: _context={a:?} and context={b:?}"),
+                    );
+                    return Err(RpcError::invalid_refusal(&refusal));
                 }
-                ca
+                Some(a)
             }
-            (Some(raw), None) | (None, Some(raw)) => {
-                crate::context::parse_context(&raw).map_err(|r| RpcError::invalid(r.message))?
-            }
-            (None, None) => default_context.clone(),
+            (Some(raw), None) | (None, Some(raw)) => Some(raw),
+            (None, None) => None,
         };
+        let allowed = self.allowed_contexts();
+        let (context, _) = crate::context::resolve_and_validate_context(
+            explicit_context,
+            raw_ctx.as_deref(),
+            None,
+            allowed.as_deref(),
+        )
+        .map_err(|refusal| RpcError::invalid_refusal(&refusal))?;
         let mut budget = Budget {
             rows: Some(100),
             bytes: Some(8 << 10),
@@ -231,9 +242,18 @@ impl Mcp {
             .and_then(Value::as_str)
             .filter(|u| !u.is_empty())
             .ok_or_else(|| RpcError::invalid("resources/read names its uri"))?;
-        let read = match self.parse(uri, &r.context) {
+        let read = match self.parse(uri, &r.explicit_context) {
             Ok(read) => read,
             Err(error) => {
+                if error
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(Value::as_str)
+                    == Some(crate::context::SW_REQUEST_CONTEXT.as_str())
+                {
+                    return Err(error);
+                }
                 let which = self.which().await;
                 return Err(RpcError::invalid(format!("{} {which}", error.message)));
             }

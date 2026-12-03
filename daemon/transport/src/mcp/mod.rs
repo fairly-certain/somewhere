@@ -80,6 +80,7 @@ use serde_json::{Map, Value, json};
 use sw_core::Daemon;
 use sw_kernel::{Code, ContextId, Refusal};
 
+use crate::context::{AllowedContexts, ExplicitContext};
 use crate::errors;
 use crate::guard::Caller;
 use crate::views::{self, Reader};
@@ -222,6 +223,8 @@ pub struct Mcp {
     keys: AtomicU64,
     /// The routes this export is served beside, which serve the `daemon` View.
     local: Option<crate::server::Transport>,
+    /// Configured Context allow-list shared with HTTP and ACP routes.
+    allowed_contexts: AllowedContexts,
 }
 
 impl Mcp {
@@ -234,14 +237,28 @@ impl Mcp {
             wait: CALL_WAIT,
             keys: AtomicU64::new(0),
             local: None,
+            allowed_contexts: AllowedContexts::default(),
         }
     }
 
-    /// The export served beside `transport`'s routes, reading the `daemon` View as they do.
+    /// The export served beside `transport`'s routes, reading the `daemon` View as they do
+    /// and enforcing the same configured Context allow-list.
     #[must_use]
     pub fn beside(mut self, transport: crate::server::Transport) -> Self {
+        self.allowed_contexts = transport.allowed_contexts.clone();
         self.local = Some(transport);
         self
+    }
+
+    /// Restricts MCP Context selectors (`_meta`, `_context`, URI `context`) to `allowed`.
+    #[must_use]
+    pub fn with_allowed_contexts(mut self, allowed: AllowedContexts) -> Self {
+        self.allowed_contexts = allowed;
+        self
+    }
+
+    pub(super) fn allowed_contexts(&self) -> Option<Arc<std::collections::BTreeSet<ContextId>>> {
+        self.allowed_contexts.snapshot()
     }
 
     /// A key for a call that names none: unique within this daemon's epoch.
@@ -308,6 +325,13 @@ impl RpcError {
         Self::new(CODE_REFUSED, text_of(refusal)).with(data)
     }
 
+    /// A refusal surfaced as JSON-RPC invalid params (`-32602`) with its typed error in `data`.
+    pub(crate) fn invalid_refusal(refusal: &Refusal) -> Self {
+        let refusal = &*errors::complete(refusal);
+        let data = serde_json::to_value(refusal).unwrap_or(Value::Null);
+        Self::invalid(text_of(refusal)).with(data)
+    }
+
     fn body(&self) -> Value {
         let mut out = json!({"code": self.code, "message": self.message});
         if let Some(data) = &self.data {
@@ -371,6 +395,7 @@ pub(crate) struct Request {
     params: Value,
     profile: Profile,
     context: ContextId,
+    explicit_context: ExplicitContext,
     progress_tx: Option<tokio::sync::mpsc::Sender<Value>>,
 }
 
@@ -427,6 +452,19 @@ impl Mcp {
         raw: &[u8],
         progress_tx: Option<tokio::sync::mpsc::Sender<Value>>,
     ) -> (Option<Value>, i64) {
+        let explicit = ExplicitContext((!context.is_default()).then_some(context));
+        self.handle_with_explicit_context(reader, profile, explicit, raw, progress_tx)
+            .await
+    }
+
+    pub(super) async fn handle_with_explicit_context(
+        &self,
+        reader: Reader,
+        profile: Profile,
+        explicit_context: ExplicitContext,
+        raw: &[u8],
+        progress_tx: Option<tokio::sync::mpsc::Sender<Value>>,
+    ) -> (Option<Value>, i64) {
         let message: Message = match serde_json::from_slice(raw) {
             Ok(m) => m,
             Err(e) => {
@@ -447,7 +485,7 @@ impl Mcp {
             return (None, 0);
         }
         match self
-            .dispatch(reader, profile, context, &message, progress_tx)
+            .dispatch(reader, profile, explicit_context, &message, progress_tx)
             .await
         {
             Ok(result) => (Some(respond(message.id, Ok(&result))), 0),
@@ -459,7 +497,7 @@ impl Mcp {
         &self,
         reader: Reader,
         profile: Profile,
-        session_context: ContextId,
+        explicit_context: ExplicitContext,
         message: &Message,
         progress_tx: Option<tokio::sync::mpsc::Sender<Value>>,
     ) -> Result<Value, RpcError> {
@@ -486,18 +524,21 @@ impl Mcp {
         if !message.params.is_object() && !message.params.is_null() {
             return Err(RpcError::invalid("the params are not an object"));
         }
-        let context = match meta.context.as_deref() {
-            Some(raw) => {
-                crate::context::parse_context(raw).map_err(|r| RpcError::invalid(r.message))?
-            }
-            None => session_context,
-        };
+        let allowed = self.allowed_contexts();
+        let (context, explicit_context) = crate::context::resolve_and_validate_context(
+            &explicit_context,
+            meta.context.as_deref(),
+            None,
+            allowed.as_deref(),
+        )
+        .map_err(|refusal| RpcError::invalid_refusal(&refusal))?;
         let request = Request {
             reader,
             meta,
             params: message.params.clone(),
             profile,
             context,
+            explicit_context,
             progress_tx,
         };
         match message.method.as_str() {
@@ -673,6 +714,7 @@ fn answer(status: StatusCode, body: &Value) -> Response {
 async fn post_mcp(
     State(mcp): State<Arc<Mcp>>,
     Extension(caller): Extension<Caller>,
+    explicit: Option<Extension<ExplicitContext>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -708,11 +750,14 @@ async fn post_mcp(
             );
         }
     };
+    let http_ctx = explicit.map(|Extension(c)| c).unwrap_or_else(|| {
+        ExplicitContext((!caller.context.is_default()).then(|| caller.context.clone()))
+    });
     if progress::wants_stream(&headers, &parsed) {
-        return progress::stream_response(mcp, reader, profile, caller.context, body);
+        return progress::stream_response(mcp, reader, profile, http_ctx, body);
     }
     match mcp
-        .handle_as_in_context(reader, profile, caller.context, &body)
+        .handle_with_explicit_context(reader, profile, http_ctx, &body, None)
         .await
     {
         (Some(out), code) => answer(status_of(code), &out),

@@ -24,7 +24,7 @@ use sw_kernel::{
     Principal, Submitted, TerminalKind, ViewRequest,
 };
 
-use crate::context::{ExplicitContext, merge_context};
+use crate::context::{AllowedContexts, ExplicitContext, resolve_and_validate_context};
 use crate::guard::Caller;
 
 /// The ACP revision this adapter speaks.
@@ -47,6 +47,7 @@ pub struct Acp {
     version: String,
     keys: AtomicU64,
     sessions: Mutex<BTreeMap<String, ContextId>>,
+    allowed_contexts: AllowedContexts,
 }
 
 impl Acp {
@@ -57,7 +58,14 @@ impl Acp {
             version: version.into(),
             keys: AtomicU64::new(0),
             sessions: Mutex::default(),
+            allowed_contexts: AllowedContexts::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_allowed_contexts(mut self, allowed: AllowedContexts) -> Self {
+        self.allowed_contexts = allowed;
+        self
     }
 
     fn bind_session(&self, session_id: &str, context: ContextId) {
@@ -234,10 +242,12 @@ async fn handle_session_new(
             );
         }
     };
-    let context = match merge_context(http_ctx, payload_ctx, None) {
-        Ok(ctx) => ctx,
-        Err(refusal) => return crate::errors::raw(StatusCode::BAD_REQUEST, &refusal),
-    };
+    let allowed = acp.allowed_contexts.snapshot();
+    let (context, _) =
+        match resolve_and_validate_context(http_ctx, payload_ctx, None, allowed.as_deref()) {
+            Ok(ctx) => ctx,
+            Err(refusal) => return crate::errors::raw(StatusCode::BAD_REQUEST, &refusal),
+        };
     let cwd = params
         .get("cwd")
         .and_then(Value::as_str)
@@ -327,7 +337,13 @@ async fn handle_session_prompt(
         }
     };
     let bound = acp.session_context(parsed.session_id.as_deref());
-    let context = match merge_context(http_ctx, parsed.context.as_deref(), bound.as_ref()) {
+    let allowed = acp.allowed_contexts.snapshot();
+    let (context, _) = match resolve_and_validate_context(
+        http_ctx,
+        parsed.context.as_deref(),
+        bound.as_ref(),
+        allowed.as_deref(),
+    ) {
         Ok(ctx) => ctx,
         Err(refusal) => return crate::errors::raw(StatusCode::BAD_REQUEST, &refusal),
     };
@@ -501,7 +517,13 @@ async fn handle_session_cancel(
         }
     };
     let bound = acp.session_context(parsed.session_id.as_deref());
-    let context = match merge_context(http_ctx, parsed.context.as_deref(), bound.as_ref()) {
+    let allowed = acp.allowed_contexts.snapshot();
+    let (context, _) = match resolve_and_validate_context(
+        http_ctx,
+        parsed.context.as_deref(),
+        bound.as_ref(),
+        allowed.as_deref(),
+    ) {
         Ok(ctx) => ctx,
         Err(refusal) => return crate::errors::raw(StatusCode::BAD_REQUEST, &refusal),
     };

@@ -452,7 +452,8 @@ async fn http_sse_acp_and_mcp_enforce_end_to_end_context_isolation() {
         json!("work")
     );
 
-    let (s, mcp_override) = http(
+    // Conflicting X-Sw-Context ("work") + `_context: "personal"` is refused rather than silently overridden.
+    let (s, mcp_conflict) = http(
         &rig.socket,
         "POST",
         "/v1/mcp",
@@ -469,9 +470,44 @@ async fn http_sse_acp_and_mcp_enforce_end_to_end_context_isolation() {
         })),
     )
     .await;
-    assert_eq!(s, 200, "{mcp_override}");
+    assert_eq!(s, 200, "{mcp_conflict}");
     assert_eq!(
-        mcp_override["result"]["structuredContent"]["context"],
+        mcp_conflict["error"]["code"],
+        json!(-32602),
+        "{mcp_conflict}"
+    );
+    assert_eq!(
+        mcp_conflict["error"]["data"]["reason"],
+        json!("SW_REQUEST_CONTEXT"),
+        "{mcp_conflict}"
+    );
+
+    // Without an explicit X-Sw-Context header, per-call `_context` selects the Context cleanly.
+    let mcp_no_ctx_headers = [
+        ("MCP-Protocol-Version", sw_transport::mcp::REVISION),
+        ("Mcp-Method", "tools/call"),
+        ("Mcp-Name", "echo.ping.v1"),
+    ];
+    let (s, mcp_personal) = http(
+        &rig.socket,
+        "POST",
+        "/v1/mcp",
+        &mcp_no_ctx_headers,
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "_meta": {"io.modelcontextprotocol/protocolVersion": sw_transport::mcp::REVISION},
+                "name": "echo.ping.v1",
+                "arguments": {"message": "mcp-p", "_context": "personal"}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{mcp_personal}");
+    assert_eq!(
+        mcp_personal["result"]["structuredContent"]["context"],
         json!("personal")
     );
 
@@ -872,6 +908,322 @@ async fn transport_closes_terminal_mcp_cancel_and_replicated_cross_context_gaps(
         denied_export["error"]["reason"],
         json!("SW_OPERATION_UNKNOWN"),
         "{denied_export}"
+    );
+
+    let _ = stop.send(());
+    started.daemon.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_and_acp_enforce_allowed_contexts_and_refuse_conflicting_headers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let uid = std::fs::metadata(dir.path()).expect("meta").uid();
+    let clock = Arc::new(ManualClock::new(
+        "2026-11-28T01:00:00Z".parse().expect("ts"),
+    ));
+    let mut composer = Composer::new();
+    composer.adapter("echo");
+    let mut decl = CapabilityDecl::new(
+        CapabilityName::new("echo.ping.v1").expect("cap"),
+        SchemaDoc::parse(
+            r#"{"type":"object","required":["message"],"properties":{"message":{"type":"string"}}}"#,
+        )
+        .expect("in"),
+        SchemaDoc::parse(r#"{"type":"object"}"#).expect("out"),
+        Effect::RepeatableRead(Arc::new(EchoExec)),
+        "echo",
+    );
+    decl.describe.summary = "Echo one message back.".into();
+    composer.capability(decl);
+
+    let comp = composer.compose(1).expect("compose");
+    let started = driver::open(
+        &comp,
+        Open {
+            path: &dir.path().join("store.db"),
+            policy: allow_all(),
+            kernel: KernelConfig {
+                served_beside: sw_transport::VIEWS.iter().map(|v| (*v).into()).collect(),
+                ..KernelConfig::default()
+            },
+            ids: Box::new(RngIds::seeded(77)),
+            clock,
+            runtime: tokio::runtime::Handle::current(),
+            driver: DriverConfig::default(),
+        },
+    )
+    .expect("open");
+
+    let allowed = sw_transport::AllowedContexts::new(Some(std::collections::BTreeSet::from([
+        "work".parse().expect("work"),
+        "personal".parse().expect("personal"),
+    ])));
+    let socket = dir.path().join("sw-ctx-allow.sock");
+    let listener = UnixListener::bind(&socket).expect("bind");
+    let router = app(
+        Transport::new(started.daemon.clone()).with_shared_allowed_contexts(allowed.clone()),
+        Owner {
+            uid,
+            principal: Principal::Person("example@mac".into()),
+        },
+    );
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(sw_transport::serve(listener, router, async move {
+        let _ = stopped.await;
+    }));
+
+    // (a) Unconfigured `_context` rejected on MCP tools/call, view.read, resources/read, and ACP.
+    let (s, resp) = http(
+        &socket,
+        "POST",
+        "/v1/mcp",
+        &[
+            ("MCP-Protocol-Version", sw_transport::mcp::REVISION),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "echo.ping.v1"),
+        ],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "_meta": {"io.modelcontextprotocol/protocolVersion": sw_transport::mcp::REVISION},
+                "name": "echo.ping.v1",
+                "arguments": {"message": "hi", "_context": "unconfigured"}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp}");
+    assert_eq!(resp["error"]["code"], json!(-32602), "{resp}");
+    assert_eq!(
+        resp["error"]["data"]["reason"],
+        json!("SW_REQUEST_CONTEXT"),
+        "{resp}"
+    );
+
+    let (s, resp) = http(
+        &socket,
+        "POST",
+        "/v1/mcp",
+        &[
+            ("MCP-Protocol-Version", sw_transport::mcp::REVISION),
+            ("Mcp-Method", "resources/read"),
+            ("Mcp-Name", "sw://views/generations?_context=unconfigured"),
+        ],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "resources/read",
+            "params": {
+                "_meta": {"io.modelcontextprotocol/protocolVersion": sw_transport::mcp::REVISION},
+                "uri": "sw://views/generations?_context=unconfigured"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp}");
+    assert_eq!(resp["error"]["code"], json!(-32602), "{resp}");
+    assert_eq!(
+        resp["error"]["data"]["reason"],
+        json!("SW_REQUEST_CONTEXT"),
+        "{resp}"
+    );
+
+    let (s, resp) = http(
+        &socket,
+        "POST",
+        "/v1/mcp",
+        &[
+            ("MCP-Protocol-Version", sw_transport::mcp::REVISION),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "view.read"),
+        ],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "_meta": {"io.modelcontextprotocol/protocolVersion": sw_transport::mcp::REVISION},
+                "name": "view.read",
+                "arguments": {"view": "generations", "_context": "unconfigured"}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp}");
+    assert_eq!(resp["error"]["code"], json!(-32602), "{resp}");
+    assert_eq!(
+        resp["error"]["data"]["reason"],
+        json!("SW_REQUEST_CONTEXT"),
+        "{resp}"
+    );
+
+    let (s, acp_denied) = http(
+        &socket,
+        "POST",
+        "/v1/acp",
+        &[],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/new",
+            "params": {"context": "unconfigured"}
+        })),
+    )
+    .await;
+    assert_eq!(s, 400, "{acp_denied}");
+    assert_eq!(
+        acp_denied["error"]["reason"],
+        json!("SW_REQUEST_CONTEXT"),
+        "{acp_denied}"
+    );
+
+    // (b) Conflicting X-Sw-Context header vs MCP `_context` rejected on tools/call & resources/read.
+    let (s, resp) = http(
+        &socket,
+        "POST",
+        "/v1/mcp",
+        &[
+            ("MCP-Protocol-Version", sw_transport::mcp::REVISION),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "echo.ping.v1"),
+            (CONTEXT_HEADER, "work"),
+        ],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "_meta": {"io.modelcontextprotocol/protocolVersion": sw_transport::mcp::REVISION},
+                "name": "echo.ping.v1",
+                "arguments": {"message": "hi", "_context": "personal"}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp}");
+    assert_eq!(resp["error"]["code"], json!(-32602), "{resp}");
+    assert_eq!(
+        resp["error"]["data"]["reason"],
+        json!("SW_REQUEST_CONTEXT"),
+        "{resp}"
+    );
+
+    let (s, resp) = http(
+        &socket,
+        "POST",
+        "/v1/mcp",
+        &[
+            ("MCP-Protocol-Version", sw_transport::mcp::REVISION),
+            ("Mcp-Method", "resources/read"),
+            ("Mcp-Name", "sw://views/generations?_context=personal"),
+            (CONTEXT_HEADER, "work"),
+        ],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "resources/read",
+            "params": {
+                "_meta": {"io.modelcontextprotocol/protocolVersion": sw_transport::mcp::REVISION},
+                "uri": "sw://views/generations?_context=personal"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp}");
+    assert_eq!(resp["error"]["code"], json!(-32602), "{resp}");
+    assert_eq!(
+        resp["error"]["data"]["reason"],
+        json!("SW_REQUEST_CONTEXT"),
+        "{resp}"
+    );
+
+    // (c) Configured `_context` matching X-Sw-Context succeeds on tools/call & resources/read.
+    let (s, resp) = http(
+        &socket,
+        "POST",
+        "/v1/mcp",
+        &[
+            ("MCP-Protocol-Version", sw_transport::mcp::REVISION),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "echo.ping.v1"),
+            (CONTEXT_HEADER, "work"),
+        ],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "_meta": {"io.modelcontextprotocol/protocolVersion": sw_transport::mcp::REVISION},
+                "name": "echo.ping.v1",
+                "arguments": {"message": "ok", "_context": "work"}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp}");
+    assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+    assert_eq!(
+        resp["result"]["structuredContent"]["context"],
+        json!("work")
+    );
+
+    let (s, resp) = http(
+        &socket,
+        "POST",
+        "/v1/mcp",
+        &[
+            ("MCP-Protocol-Version", sw_transport::mcp::REVISION),
+            ("Mcp-Method", "resources/read"),
+            ("Mcp-Name", "sw://views/generations?_context=work"),
+            (CONTEXT_HEADER, "work"),
+        ],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "resources/read",
+            "params": {
+                "_meta": {"io.modelcontextprotocol/protocolVersion": sw_transport::mcp::REVISION},
+                "uri": "sw://views/generations?_context=work"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp}");
+    assert!(resp.get("error").is_none(), "{resp}");
+
+    // (d) Live allow-list update removing "personal" immediately takes effect across HTTP & MCP.
+    allowed.replace(Some(std::collections::BTreeSet::from(["work"
+        .parse()
+        .expect("work")])));
+    let (s, resp) = http(
+        &socket,
+        "POST",
+        "/v1/mcp",
+        &[
+            ("MCP-Protocol-Version", sw_transport::mcp::REVISION),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "echo.ping.v1"),
+        ],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "_meta": {"io.modelcontextprotocol/protocolVersion": sw_transport::mcp::REVISION},
+                "name": "echo.ping.v1",
+                "arguments": {"message": "stale", "_context": "personal"}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{resp}");
+    assert_eq!(resp["error"]["code"], json!(-32602), "{resp}");
+    assert_eq!(
+        resp["error"]["data"]["reason"],
+        json!("SW_REQUEST_CONTEXT"),
+        "{resp}"
     );
 
     let _ = stop.send(());

@@ -47,7 +47,7 @@ pub mod terminal;
 pub mod ui;
 pub mod views;
 
-pub use context::{CONTEXT_HEADER, ExplicitContext};
+pub use context::{AllowedContexts, CONTEXT_HEADER, ExplicitContext};
 pub use fast::{FastAnswer, FastCall, FastReads};
 pub use guard::{Caller, Connection, Owner, Peer};
 pub use preview::{PreviewUrlAnswer, PreviewUrls};

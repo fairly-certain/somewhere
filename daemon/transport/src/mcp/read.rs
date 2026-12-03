@@ -84,6 +84,8 @@ enum Unread {
     NoView(String),
     /// Its arguments do not read, as a `resources/read` URI would not.
     Malformed(String),
+    /// Context selection failed validation (invalid syntax, conflict, or unconfigured).
+    Context(RpcError),
 }
 
 impl Mcp {
@@ -134,22 +136,25 @@ impl Mcp {
 
     /// `tools/call` of the View tool: a page of the View, or its description. An unknown
     /// View or a missing argument is a tool error naming the Views and what each takes.
-    pub(super) async fn call_view_tool(&self, r: &Request) -> Value {
+    /// Context validation refusals (`SW_REQUEST_CONTEXT`) surface as JSON-RPC invalid-params
+    /// errors matching `tools/call` and `resources/read`.
+    pub(super) async fn call_view_tool(&self, r: &Request) -> Result<Value, RpcError> {
         let arguments = r.params.get("arguments").cloned().unwrap_or(Value::Null);
-        let call = match self.view_call(&arguments, &r.context) {
+        let call = match self.view_call(&arguments, &r.explicit_context) {
             Ok(call) => call,
             Err(Unread::NoView(text)) => {
-                return view_error(format!("{text} {}", self.which().await), None);
+                return Ok(view_error(format!("{text} {}", self.which().await), None));
             }
-            Err(Unread::Malformed(text)) => return view_error(text, None),
+            Err(Unread::Malformed(text)) => return Ok(view_error(text, None)),
+            Err(Unread::Context(error)) => return Err(error),
         };
-        match call {
+        Ok(match call {
             ViewCall::Read(query) => match self.read_view(r, query).await {
                 Ok(page) => self.read_result(&page),
                 Err(error) => error,
             },
             ViewCall::Describe(query) => self.describe_view(r, query).await,
-        }
+        })
     }
 
     /// What `arguments` ask: the View by name or as its `sw://` URI, its arguments under
@@ -158,7 +163,7 @@ impl Mcp {
     fn view_call(
         &self,
         arguments: &Value,
-        default_context: &sw_kernel::ContextId,
+        explicit_context: &crate::context::ExplicitContext,
     ) -> Result<ViewCall, Unread> {
         let (Some(members), Some(view)) = (
             arguments.as_object(),
@@ -185,6 +190,16 @@ impl Mcp {
             .filter(|(name, _)| ![VIEW, DESCRIBE, ARGUMENTS].contains(&name.as_str()));
         let mut pairs: BTreeMap<String, String> = BTreeMap::new();
         for (name, value) in given.chain(beside) {
+            if matches!(name.as_str(), "_context" | "context")
+                && !matches!(value, Value::String(_) | Value::Null)
+            {
+                let refusal = Refusal::new(
+                    sw_kernel::Code::Failed,
+                    crate::context::SW_REQUEST_CONTEXT,
+                    format!("{name} must be a string"),
+                );
+                return Err(Unread::Context(RpcError::invalid_refusal(&refusal)));
+            }
             let value = match value {
                 Value::String(text) => text.clone(),
                 Value::Null => continue,
@@ -205,9 +220,18 @@ impl Mcp {
             uri.push(if uri.contains('?') { '&' } else { '?' });
             uri.push_str(&query.finish());
         }
-        let query = self
-            .parse(&uri, default_context)
-            .map_err(|e| Unread::Malformed(e.message))?;
+        let query = self.parse(&uri, explicit_context).map_err(|e| {
+            if e.data
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(Value::as_str)
+                == Some(crate::context::SW_REQUEST_CONTEXT.as_str())
+            {
+                Unread::Context(e)
+            } else {
+                Unread::Malformed(e.message)
+            }
+        })?;
         Ok(if describe {
             ViewCall::Describe(query)
         } else {

@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -33,22 +33,57 @@ const MAX_INSPECT_BODY: usize = 8 << 20;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExplicitContext(pub Option<ContextId>);
 
+/// Shared dynamic handle for the configured Context allow-list (`None` when unrestricted).
+#[derive(Debug, Clone, Default)]
+pub struct AllowedContexts(Arc<RwLock<Option<Arc<BTreeSet<ContextId>>>>>);
+
+impl AllowedContexts {
+    /// Builds a handle from an optional set of configured Contexts (always including `"default"`).
+    #[must_use]
+    pub fn new(contexts: Option<BTreeSet<ContextId>>) -> Self {
+        let normalized = contexts.map(|mut set| {
+            set.insert(ContextId::default());
+            Arc::new(set)
+        });
+        Self(Arc::new(RwLock::new(normalized)))
+    }
+
+    /// Returns a cheap snapshot of the currently active Context allow-list, if restricted.
+    #[must_use]
+    pub fn snapshot(&self) -> Option<Arc<BTreeSet<ContextId>>> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Atomically replaces the active Context allow-list (always including `"default"` when `Some`).
+    pub fn replace(&self, contexts: Option<BTreeSet<ContextId>>) {
+        let normalized = contexts.map(|mut set| {
+            set.insert(ContextId::default());
+            Arc::new(set)
+        });
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = normalized;
+    }
+}
+
 impl crate::Transport {
     /// Restricts explicit request Contexts to `contexts` (always including `"default"`) when `Some`.
     #[must_use]
     pub fn with_allowed_contexts(mut self, contexts: Option<BTreeSet<ContextId>>) -> Self {
-        self.allowed_contexts = contexts.map(|mut set| {
-            set.insert(ContextId::default());
-            Arc::new(set)
-        });
+        self.allowed_contexts = AllowedContexts::new(contexts);
+        self
+    }
+
+    /// Shares a live-updatable Context allow-list handle across HTTP, MCP, and ACP routes.
+    #[must_use]
+    pub fn with_shared_allowed_contexts(mut self, allowed: AllowedContexts) -> Self {
+        self.allowed_contexts = allowed;
         self
     }
 }
 
-pub(crate) fn apply_layer(
-    router: axum::Router,
-    allowed: Option<Arc<BTreeSet<ContextId>>>,
-) -> axum::Router {
+pub(crate) fn apply_layer(router: axum::Router, allowed: AllowedContexts) -> axum::Router {
     router.layer(axum::middleware::from_fn_with_state(
         allowed,
         resolve_request_context_with_allowed,
@@ -59,22 +94,84 @@ fn bad_context(message: impl Into<String>) -> Refusal {
     Refusal::new(Code::Failed, SW_REQUEST_CONTEXT, message)
 }
 
-/// Extracts and removes an optional `"_context"` member from MCP tool arguments, defaulting
-/// to `default` when absent.
+/// Validates that `context` is listed in `allowed` when an allow-list is configured.
+pub fn check_allowed_context(
+    context: &ContextId,
+    allowed: Option<&BTreeSet<ContextId>>,
+) -> Result<(), Refusal> {
+    if let Some(set) = allowed
+        && !set.contains(context)
+    {
+        return Err(bad_context(format!(
+            "context {:?} is not configured in config.toml",
+            context.as_str()
+        )));
+    }
+    Ok(())
+}
+
+/// Unified Context resolution and validation shared across HTTP, MCP, and ACP.
+///
+/// Combines an optional outer [`ExplicitContext`] (e.g. `X-Sw-Context` / `?context=`),
+/// an optional inner selector (e.g. MCP `_context`, `_meta` context, URI `context`, or ACP
+/// payload `context`), and an optional session-bound Context (ACP). Rejects invalid syntax,
+/// mismatches between any specified sources, and any Context outside `allowed`.
+pub fn resolve_and_validate_context(
+    outer: &ExplicitContext,
+    inner: Option<&str>,
+    session: Option<&ContextId>,
+    allowed: Option<&BTreeSet<ContextId>>,
+) -> Result<(ContextId, ExplicitContext), Refusal> {
+    let inner_ctx = inner.map(parse_context).transpose()?;
+    let explicit = match (&outer.0, inner_ctx) {
+        (Some(o), Some(i)) if *o != i => {
+            return Err(bad_context(format!(
+                "conflicting context: request context is {:?} but argument context is {:?}",
+                o.as_str(),
+                i.as_str()
+            )));
+        }
+        (Some(o), _) => Some(o.clone()),
+        (None, Some(i)) => Some(i),
+        (None, None) => None,
+    };
+    if let (Some(bound), Some(req)) = (session, &explicit)
+        && bound != req
+    {
+        return Err(bad_context(format!(
+            "session is bound to context {:?} and cannot be used from context {:?}",
+            bound.as_str(),
+            req.as_str()
+        )));
+    }
+    if let Some(ctx) = &explicit {
+        check_allowed_context(ctx, allowed)?;
+    }
+    let resolved = explicit
+        .clone()
+        .or_else(|| session.cloned())
+        .unwrap_or_default();
+    if session.is_some() {
+        check_allowed_context(&resolved, allowed)?;
+    }
+    Ok((resolved, ExplicitContext(explicit)))
+}
+
+/// Extracts and removes an optional `"_context"` member from MCP tool arguments, validating
+/// it against both `explicit` (refusing conflicts with `X-Sw-Context` / `_meta` context) and
+/// `allowed` (refusing unconfigured Contexts).
 pub(crate) fn extract_mcp_context(
     arguments: &mut Value,
-    default: &ContextId,
+    explicit: &ExplicitContext,
+    allowed: Option<&BTreeSet<ContextId>>,
 ) -> Result<ContextId, Refusal> {
-    let Some(raw) = arguments.as_object_mut().and_then(|m| m.remove("_context")) else {
-        return Ok(default.clone());
+    let raw_arg = match arguments.as_object_mut().and_then(|m| m.remove("_context")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s),
+        Some(_) => return Err(bad_context("_context must be a string")),
     };
-    if raw.is_null() {
-        return Ok(default.clone());
-    }
-    let Some(s) = raw.as_str() else {
-        return Err(bad_context("_context must be a string"));
-    };
-    parse_context(s)
+    let (resolved, _) = resolve_and_validate_context(explicit, raw_arg.as_deref(), None, allowed)?;
+    Ok(resolved)
 }
 
 /// Parses and validates a single raw Context identifier.
@@ -123,29 +220,7 @@ pub fn merge_context(
     payload: Option<&str>,
     session: Option<&ContextId>,
 ) -> Result<ContextId, Refusal> {
-    let payload_ctx = payload.map(parse_context).transpose()?;
-    let explicit = match (&http.0, payload_ctx) {
-        (Some(h), Some(p)) if *h != p => {
-            return Err(bad_context(format!(
-                "conflicting context: request context is {:?} but payload context is {:?}",
-                h.as_str(),
-                p.as_str()
-            )));
-        }
-        (Some(h), _) => Some(h.clone()),
-        (None, Some(p)) => Some(p),
-        (None, None) => None,
-    };
-    if let (Some(bound), Some(req)) = (session, &explicit)
-        && bound != req
-    {
-        return Err(bad_context(format!(
-            "session is bound to context {:?} and cannot be used from context {:?}",
-            bound.as_str(),
-            req.as_str()
-        )));
-    }
-    Ok(explicit.or_else(|| session.cloned()).unwrap_or_default())
+    resolve_and_validate_context(http, payload, session, None).map(|(ctx, _)| ctx)
 }
 
 /// Extracts and strips any `context=` parameter from `uri`'s query string so generated
@@ -203,13 +278,13 @@ fn is_intent_post(method: &Method, path: &str) -> bool {
 /// `"context"` on Intent POST bodies, storing the validated [`ContextId`] on [`Caller`] and
 /// [`ExplicitContext`] in request extensions.
 pub async fn resolve_request_context(request: Request, next: Next) -> Response {
-    resolve_request_context_with_allowed(State(None), request, next).await
+    resolve_request_context_with_allowed(State(AllowedContexts::default()), request, next).await
 }
 
 /// Same as [`resolve_request_context`], additionally refusing explicit Context names that are
 /// not listed in `allowed` when the daemon configured a fixed set of known Contexts.
 pub(crate) async fn resolve_request_context_with_allowed(
-    State(allowed): State<Option<Arc<BTreeSet<ContextId>>>>,
+    State(allowed): State<AllowedContexts>,
     mut request: Request,
     next: Next,
 ) -> Response {
@@ -275,16 +350,11 @@ pub(crate) async fn resolve_request_context_with_allowed(
         Err(refusal) => return errors::raw(StatusCode::BAD_REQUEST, &refusal),
     };
     let resolved = explicit.0.clone().unwrap_or_default();
-    if let (Some(set), Some(explicit_ctx)) = (&allowed, &explicit.0)
-        && !set.contains(explicit_ctx)
+    let allowed_snapshot = allowed.snapshot();
+    if let Some(explicit_ctx) = &explicit.0
+        && let Err(refusal) = check_allowed_context(explicit_ctx, allowed_snapshot.as_deref())
     {
-        return errors::raw(
-            StatusCode::BAD_REQUEST,
-            &bad_context(format!(
-                "context {:?} is not configured in config.toml",
-                explicit_ctx.as_str()
-            )),
-        );
+        return errors::raw(StatusCode::BAD_REQUEST, &refusal);
     }
     if let Some(caller) = request.extensions_mut().get_mut::<Caller>() {
         caller.context = resolved;
@@ -455,5 +525,62 @@ mod tests {
         );
         assert!(merge_context(&ExplicitContext(Some(personal)), None, Some(&work)).is_err());
         assert!(merge_context(&ExplicitContext(None), Some("personal"), Some(&work)).is_err());
+    }
+
+    #[test]
+    fn resolve_and_validate_context_enforces_allow_list_and_conflicts() {
+        let work: ContextId = "work".parse().unwrap();
+        let personal: ContextId = "personal".parse().unwrap();
+        let allowed = BTreeSet::from([ContextId::default(), work.clone()]);
+
+        // Unconfigured context is rejected when allow-list is set.
+        let err = resolve_and_validate_context(
+            &ExplicitContext(None),
+            Some("personal"),
+            None,
+            Some(&allowed),
+        )
+        .unwrap_err();
+        assert_eq!(err.reason, SW_REQUEST_CONTEXT);
+        assert!(err.message.contains("not configured"), "{}", err.message);
+
+        // Conflicting outer header vs inner argument is rejected even if both are allowed.
+        let both = BTreeSet::from([ContextId::default(), work.clone(), personal.clone()]);
+        let err = resolve_and_validate_context(
+            &ExplicitContext(Some(work.clone())),
+            Some("personal"),
+            None,
+            Some(&both),
+        )
+        .unwrap_err();
+        assert_eq!(err.reason, SW_REQUEST_CONTEXT);
+        assert!(err.message.contains("conflicting"), "{}", err.message);
+
+        // Matching outer header + inner argument in allow-list succeeds.
+        let (ctx, explicit) = resolve_and_validate_context(
+            &ExplicitContext(Some(work.clone())),
+            Some("work"),
+            None,
+            Some(&allowed),
+        )
+        .unwrap();
+        assert_eq!(ctx, work);
+        assert_eq!(explicit, ExplicitContext(Some(work.clone())));
+
+        // extract_mcp_context strips `_context` and enforces both rules.
+        let mut args = serde_json::json!({"message": "hi", "_context": "work"});
+        let extracted = extract_mcp_context(
+            &mut args,
+            &ExplicitContext(Some(work.clone())),
+            Some(&allowed),
+        )
+        .unwrap();
+        assert_eq!(extracted, work);
+        assert!(args.get("_context").is_none());
+
+        let mut bad_args = serde_json::json!({"message": "hi", "_context": "rogue"});
+        let err =
+            extract_mcp_context(&mut bad_args, &ExplicitContext(None), Some(&allowed)).unwrap_err();
+        assert_eq!(err.reason, SW_REQUEST_CONTEXT);
     }
 }

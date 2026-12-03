@@ -595,7 +595,7 @@ impl Mcp {
             .ok_or_else(|| RpcError::invalid("tools/call names its tool as name"))?
             .to_owned();
         if name == super::read::VIEW_TOOL {
-            return Ok(self.call_view_tool(r).await);
+            return self.call_view_tool(r).await;
         }
         let visible = ViewRequest {
             view: sw_kernel::describe::VIEW.into(),
@@ -623,8 +623,13 @@ impl Mcp {
         if arguments.is_null() {
             arguments = json!({});
         }
-        let context = crate::context::extract_mcp_context(&mut arguments, &r.context)
-            .map_err(|refusal| RpcError::invalid(refusal.message))?;
+        let allowed = self.allowed_contexts();
+        let context = crate::context::extract_mcp_context(
+            &mut arguments,
+            &r.explicit_context,
+            allowed.as_deref(),
+        )
+        .map_err(|refusal| RpcError::invalid_refusal(&refusal))?;
         let named = match arguments
             .as_object_mut()
             .and_then(|m| m.remove(ARGUMENT_KEY))

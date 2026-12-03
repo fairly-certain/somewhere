@@ -10,9 +10,9 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
-use sw_kernel::ContextId;
 
 use super::{Mcp, Profile};
+use crate::context::ExplicitContext;
 use crate::views::Reader;
 
 type HandleFuture = Pin<Box<dyn Future<Output = (Option<Value>, i64)> + Send>>;
@@ -97,12 +97,12 @@ pub(super) fn stream_response(
     mcp: Arc<Mcp>,
     reader: Reader,
     profile: Profile,
-    context: ContextId,
+    explicit_context: ExplicitContext,
     body: Bytes,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     let handle = Box::pin(async move {
-        mcp.handle_with_progress(reader, profile, context, &body, Some(tx))
+        mcp.handle_with_explicit_context(reader, profile, explicit_context, &body, Some(tx))
             .await
     });
     let stream = futures_util::stream::unfold(
