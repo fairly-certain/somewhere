@@ -77,6 +77,19 @@ pub struct Family {
     pub command_runner: Arc<dyn SecretCommandRunner>,
 }
 
+/// The Context a verb acts in: the trimmed explicit argument, else the Operation's own.
+/// `None` is the default (host) scope.
+pub(crate) fn effective_context<'a>(
+    explicit: Option<&'a str>,
+    ambient: &'a str,
+) -> Option<&'a str> {
+    let ctx = explicit
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .unwrap_or(ambient);
+    (!ctx.is_empty() && ctx != "default").then_some(ctx)
+}
+
 /// Why the family could not register.
 #[derive(Debug, thiserror::Error)]
 pub enum RegisterError {
@@ -345,4 +358,18 @@ pub fn register(composer: &mut Composer, family: Family) -> Result<(), RegisterE
     });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_context;
+
+    /// Observe once passed a padded name through untrimmed and matched no Context.
+    #[test]
+    fn effective_context_trims_padding_and_folds_default() {
+        assert_eq!(effective_context(Some(" work "), "default"), Some("work"));
+        assert_eq!(effective_context(Some(" default "), "work"), None);
+        assert_eq!(effective_context(Some("  "), "work"), Some("work"));
+        assert_eq!(effective_context(None, "default"), None);
+    }
 }

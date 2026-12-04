@@ -11,10 +11,10 @@ use sw_verb::schema::open;
 use sw_verb::schemars::JsonSchema;
 use sw_verb::{Described, Plain, Ran, RepeatableRead, Verb};
 
-use crate::Family;
 use crate::failure::SecretsFailure;
 use crate::provider::ProviderHealth;
 use crate::resolver::BindingRow;
+use crate::{Family, effective_context};
 
 /// Optional context filter for `secrets.providers.observe.v1` and `secrets.bindings.observe.v1`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -77,14 +77,7 @@ impl Verb for ObserveProviders {
         args: ObserveArgs,
         call: EffectCall<'_>,
     ) -> Result<Ran<ObserveProvidersOut>, SecretsFailure> {
-        let ctx = args
-            .context
-            .as_deref()
-            .filter(|c| !c.trim().is_empty())
-            .or_else(|| {
-                let c = call.context.as_str();
-                (!c.is_empty() && c != "default").then_some(c)
-            });
+        let ctx = effective_context(args.context.as_deref(), call.context.as_str());
         let providers = self.family.registry.observe_providers(ctx).await;
         let ready = providers
             .iter()
@@ -135,14 +128,7 @@ impl Verb for ObserveBindings {
         args: ObserveArgs,
         call: EffectCall<'_>,
     ) -> Result<Ran<ObserveBindingsOut>, SecretsFailure> {
-        let ctx = args
-            .context
-            .as_deref()
-            .filter(|c| !c.trim().is_empty())
-            .or_else(|| {
-                let c = call.context.as_str();
-                (!c.is_empty() && c != "default").then_some(c)
-            });
+        let ctx = effective_context(args.context.as_deref(), call.context.as_str());
         let bindings = self.family.registry.list_bindings(ctx);
         let summary = format!("{} named secret binding(s) configured.", bindings.len());
         let native = json!({ "count": bindings.len() });

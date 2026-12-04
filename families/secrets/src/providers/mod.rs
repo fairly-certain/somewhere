@@ -12,8 +12,7 @@ pub(crate) use onepassword::OnePasswordProvider;
 pub(crate) use os_keyring::{KeychainProvider, SecretServiceProvider};
 
 use jiff::SignedDuration;
-use sw_compute::{Clock, ProcessError, ProcessOutput, ProcessRequest, SecretKind};
-use sw_config::SecretBindingKind;
+use sw_compute::{Clock, ProcessError, ProcessOutput, ProcessRequest};
 
 use crate::failure::SecretError;
 
@@ -86,16 +85,6 @@ pub(super) fn totp_ttl(clock: &dyn Clock) -> Option<u32> {
     }
     let rem = 30 - (secs % 30);
     u32::try_from(rem).ok()
-}
-
-pub(super) fn map_kind(kind: SecretBindingKind) -> SecretKind {
-    match kind {
-        SecretBindingKind::Secret => SecretKind::Secret,
-        SecretBindingKind::Otp => SecretKind::Otp,
-        SecretBindingKind::UsernamePassword => SecretKind::UsernamePassword,
-        SecretBindingKind::SshKey => SecretKind::SshKey,
-        SecretBindingKind::CertBundle => SecretKind::CertBundle,
-    }
 }
 
 pub(super) fn classify_process_err(provider: &str, err: &ProcessError) -> SecretError {

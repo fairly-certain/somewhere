@@ -9,9 +9,9 @@ use sw_compute::{ProcessRunner, ResolvedSecret, SecretBytes};
 use sw_config::{SecretBindingConfig, SecretBindingKind, SecretProviderConfig};
 use sw_kernel_types::EffectFuture;
 
-use super::{classify_process_err, first_stderr_line, map_kind, req};
+use super::{classify_process_err, first_stderr_line, req};
 use crate::failure::SecretError;
-use crate::provider::{ProviderCaps, ProviderHealth, ProviderState, SecretProvider};
+use crate::provider::{ProviderCaps, ProviderHealth, ProviderState, SecretProvider, compute_kind};
 
 #[derive(Debug)]
 pub(crate) struct KeychainProvider {
@@ -158,7 +158,7 @@ impl SecretProvider for KeychainProvider {
             let value = String::from_utf8_lossy(&out.stdout).trim().to_owned();
             Ok(ResolvedSecret {
                 bytes: SecretBytes::from_string(value),
-                kind: map_kind(binding.kind),
+                kind: compute_kind(binding.kind),
                 ttl_seconds: None,
                 username: None,
             })
@@ -334,7 +334,7 @@ impl SecretProvider for SecretServiceProvider {
             let value = String::from_utf8_lossy(&out.stdout).trim().to_owned();
             Ok(ResolvedSecret {
                 bytes: SecretBytes::from_string(value),
-                kind: map_kind(binding.kind),
+                kind: compute_kind(binding.kind),
                 ttl_seconds: None,
                 username: None,
             })

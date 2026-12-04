@@ -12,14 +12,15 @@ use sw_compute::{
     SecretPolicy, SecretReader,
 };
 use sw_config::{
-    ContextConfig, SecretBindingConfig, SecretBindingKind, SecretBindingPolicy,
-    SecretProviderConfig, SecretsConfig,
+    ContextConfig, SecretBindingConfig, SecretBindingPolicy, SecretProviderConfig, SecretsConfig,
 };
 use sw_kernel_types::EffectFuture;
 use sw_verb::schemars::JsonSchema;
 
 use crate::failure::SecretError;
-use crate::provider::{ProviderHealth, SecretItemMeta, SecretProvider, open_provider};
+use crate::provider::{
+    ProviderHealth, SecretItemMeta, SecretProvider, compute_kind, open_provider,
+};
 
 /// Non-secret row published into the `secrets_bindings` View.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -426,7 +427,7 @@ impl SecretsRegistry {
                 binding: binding_name.to_owned(),
             });
         }
-        let actual_kind = config_kind_to_compute(binding.kind);
+        let actual_kind = compute_kind(binding.kind);
         if let Some(wanted) = expected
             && wanted != actual_kind
         {
@@ -459,7 +460,7 @@ impl SecretsRegistry {
         Some(SecretBindingMeta {
             name: binding_name.to_owned(),
             provider: b.provider.clone(),
-            kind: config_kind_to_compute(b.kind),
+            kind: compute_kind(b.kind),
             policy: config_policy_to_compute(b.policy),
             context: ctx_label,
             tags: b.tags.clone(),
@@ -528,16 +529,6 @@ fn binding_row(context: Option<&str>, name: &str, b: &SecretBindingConfig) -> Bi
         policy: b.policy.as_str().to_owned(),
         context: context.map(str::to_owned),
         tags: b.tags.clone(),
-    }
-}
-
-fn config_kind_to_compute(kind: SecretBindingKind) -> SecretKind {
-    match kind {
-        SecretBindingKind::Secret => SecretKind::Secret,
-        SecretBindingKind::Otp => SecretKind::Otp,
-        SecretBindingKind::UsernamePassword => SecretKind::UsernamePassword,
-        SecretBindingKind::SshKey => SecretKind::SshKey,
-        SecretBindingKind::CertBundle => SecretKind::CertBundle,
     }
 }
 

@@ -6,10 +6,9 @@ use sw_compute::{ResolvedSecret, SecretBytes};
 use sw_config::{SecretBindingConfig, SecretBindingKind, SecretProviderConfig};
 use sw_kernel_types::EffectFuture;
 
-use super::map_kind;
 use crate::failure::SecretError;
 use crate::provider::{
-    ProviderCaps, ProviderHealth, ProviderState, SecretItemMeta, SecretProvider,
+    ProviderCaps, ProviderHealth, ProviderState, SecretItemMeta, SecretProvider, compute_kind,
 };
 
 #[derive(Debug)]
@@ -148,7 +147,7 @@ impl SecretProvider for EnvFileProvider {
             };
             Ok(ResolvedSecret {
                 bytes: SecretBytes::from_string(val),
-                kind: map_kind(binding.kind),
+                kind: compute_kind(binding.kind),
                 ttl_seconds: None,
                 username: None,
             })

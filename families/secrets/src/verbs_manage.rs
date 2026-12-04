@@ -16,21 +16,13 @@ use sw_verb::schema::open;
 use sw_verb::schemars::JsonSchema;
 use sw_verb::{Described, IdempotentWrite, NonReplayable, Plain, Ran, RepeatableRead, Verb};
 
-use crate::Family;
 use crate::failure::SecretsFailure;
 use crate::resolver::BindingRow;
+use crate::{Family, effective_context};
 
 const DEFAULT_RUN_TIMEOUT_SECONDS: u64 = 60;
 const MAX_RUN_TIMEOUT_SECONDS: u64 = 600;
 const MAX_OUTPUT_CHARS: usize = 32 * 1024;
-
-fn effective_context<'a>(explicit: Option<&'a str>, call: &'a EffectCall<'a>) -> Option<&'a str> {
-    if let Some(ctx) = explicit.map(str::trim).filter(|c| !c.is_empty()) {
-        return (ctx != "default").then_some(ctx);
-    }
-    let c = call.context.as_str();
-    (!c.is_empty() && c != "default").then_some(c)
-}
 
 fn parse_kind(raw: Option<&str>) -> Result<SecretBindingKind, SecretsFailure> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
@@ -163,7 +155,7 @@ impl Verb for BindSecret {
                 "item must not be empty".into(),
             ));
         }
-        let ctx = effective_context(args.context.as_deref(), &call);
+        let ctx = effective_context(args.context.as_deref(), call.context.as_str());
         if !self.family.registry.has_provider(ctx, &provider) {
             return Err(SecretsFailure::InvalidArguments(format!(
                 "unknown secret provider {provider:?}; configure [secrets.providers.{provider}] in config.toml first"
@@ -289,7 +281,7 @@ impl Verb for UnbindSecret {
                 "invalid binding name {name:?}"
             )));
         }
-        let ctx = effective_context(args.context.as_deref(), &call);
+        let ctx = effective_context(args.context.as_deref(), call.context.as_str());
         let removed_disk = self
             .family
             .config_store
@@ -384,7 +376,8 @@ impl Verb for TestSecret {
                 "invalid binding name {name:?}"
             )));
         }
-        let ctx = effective_context(args.context.as_deref(), &call).unwrap_or("default");
+        let ctx =
+            effective_context(args.context.as_deref(), call.context.as_str()).unwrap_or("default");
         let resolved = self.family.registry.resolve_named(ctx, &name, None).await?;
         let non_empty = !resolved.bytes.is_empty();
         let out = TestSecretOut {
@@ -504,7 +497,8 @@ impl Verb for RunWithSecrets {
                 "secrets must name at least one ENV_VAR -> binding mapping".into(),
             ));
         }
-        let ctx = effective_context(args.context.as_deref(), &call).unwrap_or("default");
+        let ctx =
+            effective_context(args.context.as_deref(), call.context.as_str()).unwrap_or("default");
         let mut env_pairs = Vec::with_capacity(args.secrets.len());
         let mut scrubber = SecretScrubber::new();
         let mut bindings_used = Vec::with_capacity(args.secrets.len());

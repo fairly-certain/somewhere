@@ -12,17 +12,9 @@ use sw_verb::schema::open;
 use sw_verb::schemars::JsonSchema;
 use sw_verb::{Described, IdempotentWrite, Plain, Ran, RepeatableRead, Verb};
 
-use crate::Family;
 use crate::failure::SecretsFailure;
 use crate::provider::{ProviderHealth, SecretItemMeta};
-
-fn effective_context<'a>(explicit: Option<&'a str>, call: &'a EffectCall<'a>) -> Option<&'a str> {
-    if let Some(ctx) = explicit.map(str::trim).filter(|c| !c.is_empty()) {
-        return (ctx != "default").then_some(ctx);
-    }
-    let c = call.context.as_str();
-    (!c.is_empty() && c != "default").then_some(c)
-}
+use crate::{Family, effective_context};
 
 fn parse_provider_kind(raw: &str) -> Result<SecretProviderKind, SecretsFailure> {
     match raw.trim() {
@@ -145,7 +137,7 @@ impl Verb for UpsertProvider {
             path: non_empty_trimmed(args.path),
             service_prefix: non_empty_trimmed(args.service_prefix),
         };
-        let ctx = effective_context(args.context.as_deref(), &call);
+        let ctx = effective_context(args.context.as_deref(), call.context.as_str());
         self.family
             .config_store
             .upsert_provider(ctx, &id, &cfg)
@@ -241,7 +233,7 @@ impl Verb for DeleteProvider {
                 "invalid provider ID {id:?}"
             )));
         }
-        let ctx = effective_context(args.context.as_deref(), &call);
+        let ctx = effective_context(args.context.as_deref(), call.context.as_str());
         if self.family.registry.provider_in_use(ctx, &id) {
             return Err(SecretsFailure::InvalidArguments(format!(
                 "secret provider {id:?} is still referenced by one or more bindings; unbind them first"
@@ -337,7 +329,7 @@ impl Verb for ListProviderItems {
                 "invalid provider ID {provider:?}"
             )));
         }
-        let ctx = effective_context(args.context.as_deref(), &call);
+        let ctx = effective_context(args.context.as_deref(), call.context.as_str());
         let items = self
             .family
             .registry

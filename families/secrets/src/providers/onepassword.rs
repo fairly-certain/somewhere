@@ -8,10 +8,10 @@ use sw_compute::{Clock, ProcessError, ProcessOutput, ProcessRunner, ResolvedSecr
 use sw_config::{SecretBindingConfig, SecretBindingKind, SecretProviderConfig};
 use sw_kernel_types::EffectFuture;
 
-use super::{classify_process_err, first_stderr_line, map_kind, req, req_list, totp_ttl};
+use super::{classify_process_err, first_stderr_line, req, req_list, totp_ttl};
 use crate::failure::SecretError;
 use crate::provider::{
-    ProviderCaps, ProviderHealth, ProviderState, SecretItemMeta, SecretProvider,
+    ProviderCaps, ProviderHealth, ProviderState, SecretItemMeta, SecretProvider, compute_kind,
 };
 
 #[derive(Debug)]
@@ -519,7 +519,7 @@ fn extract_op_secret(
     };
     Ok(ResolvedSecret {
         bytes: SecretBytes::from_string(secret_val.to_owned()),
-        kind: map_kind(binding.kind),
+        kind: compute_kind(binding.kind),
         ttl_seconds: None,
         username,
     })

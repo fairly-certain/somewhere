@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use sw_compute::{Clock, ProcessRunner, ResolvedSecret};
-use sw_config::{SecretBindingConfig, SecretProviderConfig, SecretProviderKind};
+use sw_compute::{Clock, ProcessRunner, ResolvedSecret, SecretKind};
+use sw_config::{SecretBindingConfig, SecretBindingKind, SecretProviderConfig, SecretProviderKind};
 use sw_kernel_types::EffectFuture;
 use sw_verb::schemars::JsonSchema;
 
@@ -109,6 +109,17 @@ pub trait SecretProvider: Send + Sync + fmt::Debug {
         _query: Option<&'a str>,
     ) -> EffectFuture<'a, Result<Vec<SecretItemMeta>, SecretError>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// Maps a configured binding kind onto the compute layer's [`SecretKind`].
+pub(crate) fn compute_kind(kind: SecretBindingKind) -> SecretKind {
+    match kind {
+        SecretBindingKind::Secret => SecretKind::Secret,
+        SecretBindingKind::Otp => SecretKind::Otp,
+        SecretBindingKind::UsernamePassword => SecretKind::UsernamePassword,
+        SecretBindingKind::SshKey => SecretKind::SshKey,
+        SecretBindingKind::CertBundle => SecretKind::CertBundle,
     }
 }
 
