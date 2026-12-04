@@ -7,7 +7,7 @@
 //! two `10.0.0.0/8` corporate networks) because userspace stacks isolate each tunnel.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -68,7 +68,7 @@ pub struct VpnGatewayConfig {
 /// Synthetic address pool tuning under `vpn.pool`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VpnPool {
-    /// `lru` (default) or `error`.
+    /// `lru` (default) or `none`.
     #[serde(default)]
     pub eviction: String,
     /// Pool utilization warning threshold in percent (1..=100; default 80).
@@ -150,17 +150,22 @@ impl Vpn {
     }
 }
 
-fn valid_ipv4_prefix(raw: &str) -> bool {
-    let Some((addr, bits)) = raw.trim().split_once('/') else {
+/// Whether `raw` is a canonical IPv4 network of /16 to /24 inside 198.18.0.0/15, the range
+/// the synthetic pool draws from. The CLI holds the same rule (`validSyntheticPrefix` in
+/// `clients/cli/pkg/config/validate.go`), so both readers of the file agree.
+fn valid_synthetic_prefix(raw: &str) -> bool {
+    let Some(cidr) = parse_cidr(raw) else {
         return false;
     };
-    let Ok(_ip) = addr.parse::<Ipv4Addr>() else {
-        return false;
+    let pool = Cidr {
+        addr: u128::from(u32::from(Ipv4Addr::new(198, 18, 0, 0))),
+        len: 15,
+        width: 32,
     };
-    let Ok(len) = bits.parse::<u8>() else {
-        return false;
-    };
-    (8..=30).contains(&len)
+    cidr.width == 32
+        && (16..=24).contains(&cidr.len)
+        && cidr.addr.trailing_zeros() >= u32::from(32 - cidr.len)
+        && cidrs_overlap(cidr, pool)
 }
 
 fn valid_host_port(raw: &str) -> bool {
@@ -200,17 +205,17 @@ pub(crate) fn validate_vpn(vpn: &Vpn) -> Result<(), ConfigError> {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        && !valid_ipv4_prefix(prefix)
+        && !valid_synthetic_prefix(prefix)
     {
         return Err(ConfigError::validation(format!(
-            "vpn.synthetic_prefix: invalid IPv4 CIDR {prefix:?} (expected prefix length /8../30)"
+            "vpn.synthetic_prefix: {prefix:?} must be a canonical /16 to /24 inside 198.18.0.0/15"
         )));
     }
     if let Some(pool) = &vpn.pool {
         let eviction = pool.eviction.trim();
-        if !eviction.is_empty() && !matches!(eviction, "lru" | "error") {
+        if !eviction.is_empty() && !matches!(eviction, "lru" | "none") {
             return Err(ConfigError::validation(format!(
-                "vpn.pool.eviction: unknown policy {eviction:?} (use lru or error)"
+                "vpn.pool.eviction: unknown policy {eviction:?} (use lru or none)"
             )));
         }
         if let Some(pct) = pool.warn_percent
@@ -454,31 +459,38 @@ pub(crate) fn parse_vpns(
     Ok(out)
 }
 
-fn parse_ipv4_cidr(raw: &str) -> Option<(u32, u8)> {
-    let (addr, bits) = raw.trim().split_once('/')?;
-    let ip: Ipv4Addr = addr.parse().ok()?;
-    let len: u8 = bits.parse().ok()?;
-    if len > 32 {
-        return None;
-    }
-    let mask = if len == 0 { 0 } else { !0u32 << (32 - len) };
-    Some((u32::from(ip) & mask, len))
+/// An IPv4 or IPv6 CIDR: the address as written, its prefix length and the family's width.
+#[derive(Clone, Copy)]
+struct Cidr {
+    addr: u128,
+    len: u8,
+    width: u8,
 }
 
-fn ipv4_cidrs_overlap(a: (u32, u8), b: (u32, u8)) -> bool {
-    let min_len = a.1.min(b.1);
-    let mask = if min_len == 0 {
-        0
-    } else {
-        !0u32 << (32 - min_len)
+fn parse_cidr(raw: &str) -> Option<Cidr> {
+    let (addr, bits) = raw.trim().split_once('/')?;
+    let (addr, width) = match addr.parse::<IpAddr>().ok()? {
+        IpAddr::V4(ip) => (u128::from(u32::from(ip)), 32),
+        IpAddr::V6(ip) => (u128::from(ip), 128),
     };
-    (a.0 & mask) == (b.0 & mask)
+    // Digits alone: `u8`'s parser would also take a sign.
+    if !bits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let len: u8 = bits.parse().ok()?;
+    (len <= width).then_some(Cidr { addr, len, width })
+}
+
+/// Whether two CIDRs of one family share an address. An IPv4 and an IPv6 CIDR never do.
+fn cidrs_overlap(a: Cidr, b: Cidr) -> bool {
+    let host_bits = u32::from(a.width - a.len.min(b.len));
+    a.width == b.width && (a.addr ^ b.addr).checked_shr(host_bits).unwrap_or(0) == 0
 }
 
 struct OwnedPrefix {
     id: String,
     raw: String,
-    cidr: Option<(u32, u8)>,
+    cidr: Cidr,
 }
 
 /// Validates every configured VPN profile (placements, non-overlapping synthetic
@@ -506,13 +518,13 @@ pub(crate) fn validate_vpns(vpns: &BTreeMap<String, VpnProfile>) -> Result<(), C
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let parsed = parse_ipv4_cidr(pref);
+            let Some(parsed) = parse_cidr(pref) else {
+                return Err(ConfigError::validation(format!(
+                    "vpns.{id}.synthetic_prefix: invalid CIDR {pref:?}"
+                )));
+            };
             for other in &prefixes {
-                let collides = match (parsed, other.cidr) {
-                    (Some(a), Some(b)) => ipv4_cidrs_overlap(a, b),
-                    _ => other.raw == pref,
-                };
-                if collides {
+                if cidrs_overlap(parsed, other.cidr) {
                     return Err(ConfigError::validation(format!(
                         "vpns.{id}.synthetic_prefix {pref:?} overlaps vpns.{} ({:?})",
                         other.id, other.raw
@@ -734,6 +746,14 @@ vpn:
                 }),
                 ..Vpn::default()
             },
+            // `error` was never a policy the CLI or the runtime knew.
+            Vpn {
+                pool: Some(crate::VpnPool {
+                    eviction: "error".into(),
+                    warn_percent: None,
+                }),
+                ..Vpn::default()
+            },
             Vpn {
                 pool: Some(crate::VpnPool {
                     eviction: "lru".into(),
@@ -748,6 +768,99 @@ vpn:
         ];
         for bad in &cases {
             assert!(validate_vpn(bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    /// The CLI refuses each of these (`validSyntheticPrefix`); the daemon's reader took any
+    /// IPv4 CIDR of /8 to /30, host bits and all.
+    #[test]
+    fn synthetic_prefix_is_a_canonical_16_to_24_inside_the_benchmarking_range() {
+        let with = |prefix: &str| Vpn {
+            synthetic_prefix: Some(prefix.into()),
+            ..Vpn::default()
+        };
+        for good in [
+            "198.18.0.0/16",
+            "198.19.0.0/16",
+            "198.19.255.0/24",
+            "198.18.128.0/17",
+        ] {
+            validate_vpn(&with(good)).unwrap_or_else(|e| panic!("{good}: {e}"));
+        }
+        for bad in [
+            "10.0.0.0/16",    // outside 198.18.0.0/15
+            "198.20.0.0/16",  // just past it
+            "198.18.0.0/15",  // too wide
+            "198.18.0.0/25",  // too narrow
+            "198.19.1.1/24",  // host bits set
+            "198.19.0.0/+16", // not a prefix length
+            "198.19.0.0",     // no length
+            "2001:db8::/32",  // not IPv4
+            "::/0",
+        ] {
+            assert!(validate_vpn(&with(bad)).is_err(), "accepted {bad}");
+        }
+        let none = Vpn {
+            pool: Some(crate::VpnPool {
+                eviction: "none".into(),
+                warn_percent: None,
+            }),
+            ..Vpn::default()
+        };
+        validate_vpn(&none).expect("`none` is the CLI's other eviction policy");
+    }
+
+    /// A prefix that did not parse as IPv4 was kept as text and compared by string, so a
+    /// malformed one passed and two overlapping IPv6 prefixes were never seen to overlap.
+    #[test]
+    fn profile_prefixes_must_parse_and_ipv6_overlaps_are_refused() {
+        let profiles = |prefixes: &[&str]| -> BTreeMap<String, VpnProfile> {
+            prefixes
+                .iter()
+                .enumerate()
+                .map(|(i, prefix)| {
+                    let profile = VpnProfile {
+                        driver: VpnDriver::WireGuard,
+                        synthetic_prefix: Some((*prefix).into()),
+                        ..VpnProfile::default()
+                    };
+                    (format!("vpn-{i}"), profile)
+                })
+                .collect()
+        };
+        for malformed in [
+            "not-a-cidr",
+            "198.19.1.0",
+            "198.19.1.0/33",
+            "fd00::/129",
+            "fd00::/x",
+        ] {
+            let err = validate_vpns(&profiles(&[malformed])).expect_err(malformed);
+            assert!(
+                err.to_string().contains("invalid CIDR"),
+                "{malformed}: {err}"
+            );
+        }
+        for overlapping in [
+            ["fd00:1::/32", "fd00:1:2::/48"],
+            ["fd00:1:2::/48", "fd00:1::/32"],
+            ["fd00::/64", "fd00::/64"],
+            ["::/0", "fd00::/8"],
+            ["198.19.0.0/16", "198.19.1.0/24"],
+        ] {
+            let err = validate_vpns(&profiles(&overlapping)).expect_err("overlap");
+            assert!(
+                err.to_string().contains("overlaps"),
+                "{overlapping:?}: {err}"
+            );
+        }
+        for disjoint in [
+            ["fd00:1::/48", "fd00:2::/48"],
+            // One family never overlaps the other, whatever the bits.
+            ["0.0.0.0/8", "::/8"],
+            ["198.19.1.0/24", "198.19.2.0/24"],
+        ] {
+            validate_vpns(&profiles(&disjoint)).unwrap_or_else(|e| panic!("{disjoint:?}: {e}"));
         }
     }
 
