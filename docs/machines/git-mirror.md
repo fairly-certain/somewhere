@@ -29,8 +29,8 @@ schedule; swd reads it when it starts. Ask for a refresh early through the capab
 the host:
 
 ```sh
-sw host mirror refresh     # clone absent mirrors, fetch the others, name what moved
-sw host mirror status      # each mirror's state, default head and last fetch; no network
+sw admin mcp call gitlab.mirror.refresh.v1 '{}'  # clone absent mirrors, fetch the others, name what moved
+sw host mirror status                            # each mirror's state, default head and last fetch; no network
 ```
 
 A refresh in which one repository fails reports that repository as `failed` and continues with

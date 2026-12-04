@@ -1310,6 +1310,158 @@ describe("@somewhere/client perceived latency, coyote time, and graceful degrada
     expect(out.total).toBe(0.5);
     expect(selectPriceTier({ currency: "USD", billing_model: "local_free", source: "provider_default" })).toBeUndefined();
   });
+
+  test("estimateJournalSpend handles verbatim live /v1/views/operations rows without arguments or result.output wrapper", async () => {
+    const encodeLiveUlidOp = (ms: number, suffix = "0000000000000000"): string => {
+      const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+      let n = ms;
+      let ts = "";
+      for (let i = 0; i < 10; i++) {
+        ts = alphabet[n % 32]! + ts;
+        n = Math.floor(n / 32);
+      }
+      return `op_${ts}${suffix}`;
+    };
+    const t0 = Date.UTC(2026, 11, 4, 1, 0, 0);
+    const t1 = t0 + 2 * 3_600_000;
+    const t2 = t0 + 3 * 3_600_000;
+    const client = new SomewhereClient({
+      bundleRpc: async (_m, params) => {
+        if (params.view === "providers") {
+          return {
+            rows: [
+              {
+                current: {
+                  instance: "fake",
+                  kind: "fake",
+                  cost: { per_hour: 0.4, currency: "USD" },
+                },
+              },
+            ],
+          };
+        }
+        if (params.view === "operations") {
+          return {
+            rows: [
+              // Verbatim live swd shape for machine.start.v1 (no arguments, leases: [], result.machine object)
+              {
+                id: encodeLiveUlidOp(t0, "0000000000000001"),
+                seq: 10,
+                capability: "machine.start.v1",
+                state: "succeeded",
+                leases: [],
+                result: {
+                  changed: true,
+                  machine: {
+                    changed: true,
+                    instance: "fake",
+                    name: "fake/f01-box",
+                    state: "running",
+                    row: { machine: "fake/f01-box", provider_instance: "fake", observed: "running" },
+                  },
+                },
+              },
+              // Verbatim live swd shape for machine.stop.v1 2 hours later
+              {
+                id: encodeLiveUlidOp(t1, "0000000000000002"),
+                seq: 11,
+                capability: "machine.stop.v1",
+                state: "succeeded",
+                leases: [],
+                result: {
+                  changed: true,
+                  machine: {
+                    changed: true,
+                    instance: "fake",
+                    name: "fake/f01-box",
+                    state: "stopped",
+                  },
+                },
+              },
+              // Verbatim live swd shape for machine.create.v1 (result.result.machine)
+              {
+                id: encodeLiveUlidOp(t1, "0000000000000003"),
+                seq: 12,
+                capability: "machine.create.v1",
+                state: "succeeded",
+                leases: [],
+                result: {
+                  result: {
+                    machine: "fake/created-box",
+                    instance: "fake",
+                    action: "created",
+                    state: "running",
+                  },
+                },
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      },
+    });
+
+    const report = await client.estimateJournalSpend(new Date(t2));
+    const started = report.entries.find((e) => e.machine === "fake/f01-box");
+    const created = report.entries.find((e) => e.machine === "fake/created-box");
+    expect(started).toBeDefined();
+    expect(started?.runningHours).toBeCloseTo(2, 4);
+    expect(started?.estimatedUsd).toBeCloseTo(0.8, 4);
+    expect(created).toBeDefined();
+    expect(created?.runningHours).toBeCloseTo(1, 4);
+    expect(created?.estimatedUsd).toBeCloseTo(0.4, 4);
+    expect(report.totalEstimatedUsd).toBeCloseTo(1.2, 4);
+  });
+
+  test("ensureMachine parses live daemon result.machine object without calling extra machine.start.v1", async () => {
+    const submitted: string[] = [];
+    const client = new SomewhereClient({
+      bundleRpc: async (method, params) => {
+        if (method === "host.view") {
+          if (params.view === "daemon") {
+            return { arguments: { daemon: "dmn_live_1" } };
+          }
+          if (params.view === "registry") {
+            return {
+              rows: [
+                { capability: "machine.create.v1", schema_in: "sha256:create" },
+                { capability: "machine.start.v1", schema_in: "sha256:start" },
+              ],
+            };
+          }
+          if (params.view === "machines") {
+            return { rows: [] };
+          }
+          if (params.view === "providers") {
+            return { rows: [{ current: { instance: "fake", kind: "fake" } }] };
+          }
+          return { rows: [] };
+        }
+        if (method === "host.invoke") {
+          submitted.push(String(params.capability));
+          return {
+            id: "op_01KBE800000000000000000099",
+            capability: params.capability,
+            state: "succeeded",
+            result: {
+              machine: {
+                name: "fake/live-box",
+                instance: "fake",
+                state: "running",
+                row: { machine: "fake/live-box", observed: "running" },
+              },
+            },
+          };
+        }
+        return {};
+      },
+    });
+
+    const ensured = await client.ensureMachine({ name: "live-box", provider: "fake" });
+    expect(ensured.machine).toBe("fake/live-box");
+    expect(ensured.state).toBe("running");
+    expect(submitted).toEqual(["machine.create.v1"]);
+  });
 });
 
 // Keep Chunk referenced only if needed; ensure zero unused import warnings.

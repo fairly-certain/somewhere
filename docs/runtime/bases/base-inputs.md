@@ -142,7 +142,7 @@ that includes the materialiser. Run the hidden command as the guest's ordinary
 account, without sudo:
 
 ```sh
-sw internal materialize-base-inputs "$guest_input_directory" \
+sw-machined internal materialize-base-inputs "$guest_input_directory" \
   --sha256 "$approved_input_manifest_sha256" --target "$HOME/stack"
 ```
 
@@ -180,7 +180,7 @@ remove-and-rename fallback.
 A current companion can check an installed tree without changing its selection:
 
 ```sh
-sw internal verify-materialized-base-inputs "$guest_input_directory" \
+sw-machined internal verify-materialized-base-inputs "$guest_input_directory" \
   --sha256 "$approved_input_manifest_sha256" --target "$HOME/stack"
 ```
 

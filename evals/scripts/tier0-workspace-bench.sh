@@ -210,8 +210,8 @@ skip() {
 # Sends server/discover + tools/list through `sw mcp serve --profile coding`.
 mcp_discover_probe() {
   printf '%s\n%s\n' \
-    '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}' \
-    '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+    '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
     | "$SOMEWHERE_BIN" mcp serve --profile coding
 }
 
@@ -220,8 +220,8 @@ any_output() { [[ -s "$1" ]]; }
 has_mcp_discovery() {
   jq -se '
     length >= 2
-    and (.[0].id == 1 and (.[0].result | type == "object") and (.[0].error == null))
-    and (.[1].id == 2 and (.[1].result.tools | type == "array") and ((.[1].result.tools | length) > 0) and (.[1].error == null))
+    and (([.[] | select(.id == 1)] | first) as $d | ($d != null and ($d.result | type == "object") and ($d.error == null)))
+    and (([.[] | select(.id == 2)] | first) as $t | ($t != null and ($t.result.tools | type == "array") and (($t.result.tools | length) > 0) and ($t.error == null)))
   ' "$1" >/dev/null 2>&1
 }
 has_desks() { grep -q 'createReturnsDesk' "$1"; }

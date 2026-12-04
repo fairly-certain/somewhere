@@ -31,16 +31,32 @@ case "$sub1 $sub2" in
       echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"boom"}}'
       exit 0
     fi
-    # Verify --profile coding was passed and both JSON-RPC requests arrive on stdin.
+    # Verify --profile coding was passed and both JSON-RPC requests carry MCP 2026-07-28 _meta.
     [[ " $* " == *" --profile coding "* ]] || { echo "missing --profile coding: $*" >&2; exit 2; }
+    responses=()
     while IFS= read -r line; do
       [[ -n "$line" ]] || continue
+      req_id=$(printf '%s' "$line" | jq -r '.id // "null"')
+      proto=$(printf '%s' "$line" | jq -r '.params._meta["io.modelcontextprotocol/protocolVersion"] // ""')
+      if [[ "$proto" != "2026-07-28" ]]; then
+        responses+=("{\"jsonrpc\":\"2.0\",\"id\":${req_id},\"error\":{\"code\":-32020,\"message\":\"Header mismatch: the MCP-Protocol-Version header is missing\"}}")
+        continue
+      fi
       if [[ "$line" == *'"server/discover"'* ]]; then
-        echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}'
+        responses+=('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2026-07-28","capabilities":{"tools":{}}}}')
       elif [[ "$line" == *'"tools/list"'* ]]; then
-        echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"workspace.read.v1"},{"name":"workspace.patch.v1"}]}}'
+        responses+=('{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"workspace.read.v1"},{"name":"workspace.patch.v1"}]}}')
       fi
     done
+    if [[ "${FAKE_SW_REVERSE_MCP:-0}" == "1" ]]; then
+      for ((i = ${#responses[@]} - 1; i >= 0; i--)); do
+        printf '%s\n' "${responses[$i]}"
+      done
+    else
+      for resp in "${responses[@]}"; do
+        printf '%s\n' "$resp"
+      done
+    fi
     exit 0
     ;;
   "mcp read")
@@ -217,6 +233,22 @@ if [[ "$status" -ne 0 ]] && jq -e '.passed == false and (.notes | contains("mcp_
 else
   cat "$case4/stdout.log" >&2
   fail "case4 expected failure on broken mcp_discover (status=$status)"
+fi
+
+# Case 5: Out-of-order JSON-RPC responses (id=2 before id=1) still satisfy has_mcp_discovery.
+case5="$tmp_root/case5"
+mkdir -p "$case5"
+if SOMEWHERE_BIN="$fake_sw" FAKE_SW_LOG="$case5/calls.log" FAKE_SW_REVERSE_MCP=1 \
+  "$bench" --machine fake/m5 --repo app --warmup 0 --repeat 1 --out "$case5/out.jsonl" >"$case5/stdout.log" 2>&1; then
+  if jq -e '.passed == true' "$case5/out.jsonl" >/dev/null; then
+    pass "out-of-order JSON-RPC responses match by .id"
+  else
+    cat "$case5/out.jsonl" >&2
+    fail "case5 expected passed=true"
+  fi
+else
+  cat "$case5/stdout.log" >&2
+  fail "case5 exited non-zero on out-of-order MCP responses"
 fi
 
 echo "tier0-workspace-bench_test: $passed passed, $failed failed"

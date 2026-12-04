@@ -207,6 +207,30 @@ function asNonEmptyString(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function extractOperationMachineAndState(rawResult: unknown): {
+  machine?: string;
+  state?: string;
+} {
+  const resultObj = asRecord(rawResult);
+  const payload = asRecord(resultObj?.output) ?? resultObj;
+  const machineRaw = payload?.machine;
+  const machineObj = asRecord(machineRaw);
+  const machineRow = asRecord(machineObj?.row);
+  const machineResult = asRecord(machineObj?.result) ?? asRecord(payload?.result);
+  const machine =
+    asNonEmptyString(machineObj?.name) ??
+    asNonEmptyString(machineRow?.machine) ??
+    asNonEmptyString(machineResult?.machine) ??
+    asNonEmptyString(machineObj?.machine) ??
+    asNonEmptyString(machineRaw);
+  const state =
+    asNonEmptyString(machineObj?.state) ??
+    asNonEmptyString(machineRow?.observed) ??
+    asNonEmptyString(machineResult?.state) ??
+    asNonEmptyString(payload?.state);
+  return { machine, state };
+}
+
 function isTerminalState(state: string): boolean {
   return (
     state === "succeeded" ||
@@ -796,11 +820,12 @@ export class SomewhereClient {
       const args = asRecord(op.arguments);
       const resultObj = asRecord(op.result);
       const outputObj = asRecord(resultObj?.output);
-      const outMachineRaw = outputObj?.machine;
+      const payload = outputObj ?? resultObj;
+      const outMachineRaw = payload?.machine;
       const outMachineObj = asRecord(outMachineRaw);
       const outMachineRow = asRecord(outMachineObj?.row);
       const outMachineFleet = asRecord(outMachineRow?.fleet);
-      const outMachineResult = asRecord(outMachineObj?.result);
+      const outMachineResult = asRecord(outMachineObj?.result) ?? asRecord(payload?.result);
 
       if (cap === "machine.create.v1") {
         if (
@@ -855,7 +880,8 @@ export class SomewhereClient {
         asNonEmptyString(outMachineRow?.provider_instance) ??
         asNonEmptyString(outMachineFleet?.provider) ??
         asNonEmptyString(outMachineResult?.instance) ??
-        asNonEmptyString(outMachineResult?.provider);
+        asNonEmptyString(outMachineResult?.provider) ??
+        asNonEmptyString(payload?.instance);
       const machinePrefix = machineRaw.includes("/") ? machineRaw.split("/")[0] : undefined;
       const provider = explicitProvider ?? machinePrefix;
       const memoryMiB =
@@ -1109,8 +1135,9 @@ export class SomewhereClient {
       if (opts.noCredentials) args.no_credentials = true;
       if (opts.noAgentCredentials) args.no_agent_credentials = true;
       const op = await this.submitIntent("machine.create.v1", args, callOpts);
-      qualified = (op.result?.machine as string | undefined) ?? undefined;
-      state = (op.result?.state as string | undefined) ?? undefined;
+      const createdMeta = extractOperationMachineAndState(op.result);
+      qualified = createdMeta.machine;
+      state = createdMeta.state;
 
       const createdRow = (await this.listMachines(callOpts)).find((m) => matchesTarget(m, qualified));
       if (createdRow) {
@@ -1136,8 +1163,9 @@ export class SomewhereClient {
     const targetMachine = qualifyName(qualified);
     if (state !== "running") {
       const startOp = await this.submitIntent("machine.start.v1", { machine: targetMachine }, callOpts);
-      qualified = qualifyName((startOp.result?.machine as string | undefined) ?? targetMachine);
-      state = "running";
+      const startedMeta = extractOperationMachineAndState(startOp.result);
+      qualified = qualifyName(startedMeta.machine ?? targetMachine);
+      state = startedMeta.state ?? "running";
     }
 
     return {
