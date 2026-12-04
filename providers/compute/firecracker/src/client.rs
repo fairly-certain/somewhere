@@ -51,12 +51,17 @@ pub enum RuntimeError {
     #[error("{what}: the deadline passed before the runtime answered")]
     Deadline { what: &'static str },
     /// The runtime answered with a refusal.
-    #[error("{what}: the runtime refused with {status} {code}: {message}")]
+    #[error(
+        "{what}: the runtime refused with {status} {code}: {message}{}",
+        format_refusal_context(step.as_deref(), detail.as_deref())
+    )]
     Refused {
         what: &'static str,
         status: u16,
         code: String,
         message: String,
+        step: Option<String>,
+        detail: Option<String>,
     },
     /// An answer this kind cannot read.
     #[error("{what}: the runtime's answer cannot be read: {detail}")]
@@ -527,6 +532,18 @@ impl Runtime {
     }
 }
 
+/// Formats optional `step` and `detail` context from `sw-machined`'s error JSON.
+fn format_refusal_context(step: Option<&str>, detail: Option<&str>) -> String {
+    let step = step.map(str::trim).filter(|s| !s.is_empty());
+    let detail = detail.map(str::trim).filter(|s| !s.is_empty());
+    match (step, detail) {
+        (Some(step), Some(detail)) => format!(" ({step}: {detail})"),
+        (Some(step), None) => format!(" ({step})"),
+        (None, Some(detail)) => format!(" ({detail})"),
+        (None, None) => String::new(),
+    }
+}
+
 /// An answer as `T`, or the runtime's refusal.
 fn decode<T: DeserializeOwned>(
     what: &'static str,
@@ -539,12 +556,16 @@ fn decode<T: DeserializeOwned>(
                 .chars()
                 .take(200)
                 .collect(),
+            step: None,
+            detail: None,
         });
         return Err(RuntimeError::Refused {
             what,
             status: answer.status,
             code: refusal.code,
             message: refusal.message,
+            step: refusal.step.filter(|s| !s.trim().is_empty()),
+            detail: refusal.detail.filter(|s| !s.trim().is_empty()),
         });
     }
     serde_json::from_slice(&answer.body).map_err(|e| RuntimeError::Unreadable {
@@ -562,5 +583,88 @@ mod tests {
         assert_eq!(query("eyJhZnRlciI6IjNj-_"), "eyJhZnRlciI6IjNj-_");
         assert_eq!(query("a=b&c"), "a%3Db%26c");
         assert_eq!(query(""), "");
+    }
+
+    #[test]
+    fn refusal_surfaces_step_and_detail_when_present() {
+        let response = HttpResponse {
+            status: 409,
+            headers: Vec::new(),
+            body: br#"{
+                "code": "published-clone-incomplete",
+                "message": "generation clone did not finish",
+                "step": "first-boot",
+                "detail": "insufficient uncommitted host RAM: 1024 MiB available, 4096 MiB requested"
+            }"#
+            .to_vec(),
+        };
+        let err = decode::<serde_json::Value>("clone application base", &response)
+            .expect_err("non-200 must decode as Refused");
+        assert_eq!(
+            err,
+            RuntimeError::Refused {
+                what: "clone application base",
+                status: 409,
+                code: "published-clone-incomplete".into(),
+                message: "generation clone did not finish".into(),
+                step: Some("first-boot".into()),
+                detail: Some(
+                    "insufficient uncommitted host RAM: 1024 MiB available, 4096 MiB requested"
+                        .into()
+                ),
+            }
+        );
+        assert_eq!(
+            err.to_string(),
+            "clone application base: the runtime refused with 409 published-clone-incomplete: generation clone did not finish (first-boot: insufficient uncommitted host RAM: 1024 MiB available, 4096 MiB requested)"
+        );
+    }
+
+    #[test]
+    fn refusal_without_step_or_detail_keeps_existing_format() {
+        let response = HttpResponse {
+            status: 404,
+            headers: Vec::new(),
+            body: br#"{"code": "machine-not-found", "message": "no such machine"}"#.to_vec(),
+        };
+        let err = decode::<serde_json::Value>("start", &response)
+            .expect_err("non-200 must decode as Refused");
+        assert_eq!(
+            err,
+            RuntimeError::Refused {
+                what: "start",
+                status: 404,
+                code: "machine-not-found".into(),
+                message: "no such machine".into(),
+                step: None,
+                detail: None,
+            }
+        );
+        assert_eq!(
+            err.to_string(),
+            "start: the runtime refused with 404 machine-not-found: no such machine"
+        );
+
+        let only_detail = HttpResponse {
+            status: 409,
+            headers: Vec::new(),
+            body: br#"{"code": "published-clone-incomplete", "message": "failed", "step": "", "detail": "host busy"}"#.to_vec(),
+        };
+        let err = decode::<serde_json::Value>("clone", &only_detail).expect_err("refusal");
+        assert_eq!(
+            err.to_string(),
+            "clone: the runtime refused with 409 published-clone-incomplete: failed (host busy)"
+        );
+
+        let only_step = HttpResponse {
+            status: 409,
+            headers: Vec::new(),
+            body: br#"{"code": "published-clone-incomplete", "message": "failed", "step": "first-boot"}"#.to_vec(),
+        };
+        let err = decode::<serde_json::Value>("clone", &only_step).expect_err("refusal");
+        assert_eq!(
+            err.to_string(),
+            "clone: the runtime refused with 409 published-clone-incomplete: failed (first-boot)"
+        );
     }
 }

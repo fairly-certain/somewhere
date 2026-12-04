@@ -156,6 +156,15 @@ export const DAYTONA_TIERS: Record<DaytonaSize, { snapshot: string; vcpu: number
   large: { snapshot: "daytona-large", vcpu: 4, memory_gib: 8, disk_gib: 10, rate: Number((4 * 0.0504 + 8 * 0.0162 + 5 * 0.000108).toFixed(4)), stopped_day: Number((5 * 0.000108 * 24).toFixed(4)) },
 };
 
+export function selectDaytonaSize(requestedMemoryMiB?: number, fallback: DaytonaSize = "small"): DaytonaSize {
+  if (requestedMemoryMiB === undefined || !Number.isFinite(requestedMemoryMiB) || requestedMemoryMiB <= 0) {
+    return fallback;
+  }
+  if (requestedMemoryMiB <= 1024) return "small";
+  if (requestedMemoryMiB <= 4096) return "medium";
+  return "large";
+}
+
 function slugifyInstance(instanceId: string): string {
   return (instanceId.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "daytona").slice(0, 20);
 }
@@ -568,24 +577,27 @@ class DaytonaInstance implements ComputeInstance {
       if (err instanceof Refusal) throw err;
     }
 
-    const tier = DAYTONA_TIERS[this.defaultSize];
+    const requestedMemoryMiB =
+      request.spec.memory_mib ??
+      (this.config.memory_gib !== undefined ? this.config.memory_gib * 1024 : undefined);
+    const tier = DAYTONA_TIERS[selectDaytonaSize(requestedMemoryMiB, this.defaultSize)];
+    const snapshot = this.config.snapshot ?? tier.snapshot;
     const labels = this.resolveLabels(cx, name, request);
     const autoStopMinutes =
       cx.ttlSeconds !== undefined
         ? Math.max(1, Math.ceil(cx.ttlSeconds / 60))
         : (this.config.auto_stop_minutes ?? DEFAULT_AUTO_STOP_MINUTES);
 
+    // Daytona's POST /sandbox rejects `cpu`, `memory`, and `disk` whenever
+    // `snapshot` is specified ("Cannot specify Sandbox resources when using a
+    // snapshot."), so sizing is selected via the snapshot tier alone.
     const payload: Record<string, unknown> = {
       name,
-      snapshot: this.config.snapshot ?? tier.snapshot,
+      snapshot,
       labels,
       autoStopInterval: autoStopMinutes,
       ...(this.config.region ? { target: this.config.region } : {}),
-      ...(this.config.cpu !== undefined ? { cpu: this.config.cpu } : {}),
-      ...(this.config.disk_gib !== undefined ? { disk: this.config.disk_gib } : {}),
     };
-    if (this.config.memory_gib !== undefined) payload.memory = this.config.memory_gib;
-    else if (request.spec.memory_mib !== undefined) payload.memory = Math.max(1, Math.min(8, Math.ceil(request.spec.memory_mib / 1024)));
 
     const res = await this.apiHttp("create", {
       method: "POST",

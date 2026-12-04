@@ -138,20 +138,30 @@ export async function startMockDaytona(certDir: string, port = 0, options?: Mock
       if (dup) {
         return send(409, { message: `${name} already exists` });
       }
+      if (jsonBody.snapshot && (jsonBody.cpu !== undefined || jsonBody.memory !== undefined || jsonBody.disk !== undefined)) {
+        return send(400, { message: "Cannot specify Sandbox resources when using a snapshot." });
+      }
       if (jsonBody.snapshot && String(jsonBody.snapshot).startsWith("forge-") && !snapshots.has(jsonBody.snapshot)) {
         return send(404, { message: `snapshot ${jsonBody.snapshot} not found` });
       }
       const id = typeof jsonBody.preserveId === "string" && jsonBody.preserveId ? jsonBody.preserveId : `dt-${seq++}`;
       revision++;
+      const snapshot = String(jsonBody.snapshot ?? "daytona-small");
+      const tierDefaults =
+        snapshot === "daytona-large"
+          ? { cpu: 4, memory: 8, disk: 10 }
+          : snapshot === "daytona-medium"
+            ? { cpu: 2, memory: 4, disk: 8 }
+            : { cpu: 1, memory: 1, disk: 3 };
       const sb: MockSandbox = {
         id,
         name,
         state: "stopped",
         target: jsonBody.target ?? "eu",
-        snapshot: jsonBody.snapshot ?? "daytona-small",
-        cpu: jsonBody.cpu ?? 1,
-        memory: jsonBody.memory ?? 1,
-        disk: jsonBody.disk ?? 3,
+        snapshot,
+        cpu: jsonBody.cpu ?? tierDefaults.cpu,
+        memory: jsonBody.memory ?? tierDefaults.memory,
+        disk: jsonBody.disk ?? tierDefaults.disk,
         autoStopInterval: typeof jsonBody.autoStopInterval === "number" ? jsonBody.autoStopInterval : undefined,
         generation: revision,
         labels: { ...(jsonBody.labels ?? {}) },

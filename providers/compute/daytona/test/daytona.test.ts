@@ -792,4 +792,100 @@ describe("provider-daytona manifest, routing, and economics", () => {
     expect(delDone.action).toBe("delete");
     expect(delDone.repeated).toBe(true);
   });
+
+  test("allocate() selects snapshot tier from memory_mib/config and never sends cpu/memory/disk alongside snapshot", async () => {
+    const jsonResp = (status: number, body: unknown): HttpResponse => {
+      const text = JSON.stringify(body);
+      return {
+        status,
+        headers: [],
+        body: new TextEncoder().encode(text),
+        text: () => text,
+        json: <T>() => JSON.parse(text) as T,
+        header: () => undefined,
+      };
+    };
+
+    const runAllocate = async (
+      config: Parameters<ReturnType<typeof createDaytonaProvider>["spec"]["configure"]>[0],
+      spec: { memory_mib?: number },
+    ): Promise<Record<string, unknown>> => {
+      const seenPayloads: Array<Record<string, unknown>> = [];
+      const fakeNet = {
+        async http(_dest: string, req: { method: string; path: string; json?: unknown }): Promise<HttpResponse> {
+          if (req.method === "GET" && req.path === "/sandbox") return jsonResp(200, { items: [] });
+          if (req.method === "POST" && req.path === "/sandbox") {
+            const payload = (req.json ?? {}) as Record<string, unknown>;
+            seenPayloads.push(payload);
+            return jsonResp(200, {
+              id: "sb-tier-1",
+              name: String(payload.name ?? "m1"),
+              state: "stopped",
+              snapshot: payload.snapshot,
+              generation: 1,
+              labels: payload.labels ?? {},
+            });
+          }
+          return jsonResp(404, { message: `unhandled ${req.method} ${req.path}` });
+        },
+      } as unknown as Net;
+      const app = createDaytonaProvider({ pollIntervalMs: 5 });
+      const inst = await app.spec.configure(config, {
+        instance: "daytona-tier",
+        clock: { now: () => new Date(), isManual: () => false },
+        net: fakeNet,
+      });
+      await inst.allocate!(
+        {
+          attempt: { operation: "op-tier", restart: 0, fence: 1 },
+          key: "k-tier",
+          daemon: {},
+          capability: "machine.create.v1",
+          signal: new AbortController().signal,
+          metadata: {},
+        },
+        { name: "m1", spec },
+      );
+      expect(seenPayloads).toHaveLength(1);
+      return seenPayloads[0]!;
+    };
+
+    // 1. memory_mib: 4096 -> daytona-medium, no cpu/memory/disk keys.
+    const med = await runAllocate({ size: "small" }, { memory_mib: 4096 });
+    expect(med.snapshot).toBe("daytona-medium");
+    expect("cpu" in med).toBe(false);
+    expect("memory" in med).toBe(false);
+    expect("disk" in med).toBe(false);
+
+    // 2. memory_mib: 1024 -> daytona-small, no cpu/memory/disk keys.
+    const small = await runAllocate({ size: "large" }, { memory_mib: 1024 });
+    expect(small.snapshot).toBe("daytona-small");
+    expect("cpu" in small).toBe(false);
+    expect("memory" in small).toBe(false);
+    expect("disk" in small).toBe(false);
+
+    // 3. memory_mib: 8192 -> daytona-large, no cpu/memory/disk keys.
+    const large = await runAllocate({ size: "small" }, { memory_mib: 8192 });
+    expect(large.snapshot).toBe("daytona-large");
+    expect("cpu" in large).toBe(false);
+    expect("memory" in large).toBe(false);
+    expect("disk" in large).toBe(false);
+
+    // 4. config.memory_gib without request.spec.memory_mib selects matching tier and omits resource overrides.
+    const fromConfigMem = await runAllocate({ cpu: 2, memory_gib: 4, disk_gib: 10 }, {});
+    expect(fromConfigMem.snapshot).toBe("daytona-medium");
+    expect("cpu" in fromConfigMem).toBe(false);
+    expect("memory" in fromConfigMem).toBe(false);
+    expect("disk" in fromConfigMem).toBe(false);
+
+    // 5. Explicit config.snapshot is preserved and never sends cpu/memory/disk even with request/config resources.
+    const pinned = await runAllocate(
+      { snapshot: "custom-org-snap", cpu: 4, memory_gib: 8, disk_gib: 20 },
+      { memory_mib: 4096 },
+    );
+    expect(pinned.snapshot).toBe("custom-org-snap");
+    expect("cpu" in pinned).toBe(false);
+    expect("memory" in pinned).toBe(false);
+    expect("disk" in pinned).toBe(false);
+  });
 });

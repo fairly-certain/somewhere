@@ -389,6 +389,10 @@ pub struct StopReceipt {
 pub struct ApiError {
     pub code: String,
     pub message: String,
+    #[serde(default)]
+    pub step: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
 /// One published application base receipt from `GET /v1/application-base`.
