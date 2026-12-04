@@ -138,13 +138,21 @@ func executeOffloadRun(cmd *cobra.Command, daemon daemonPaths, r runner.Runner, 
 			}
 			advice.Decision = "remote"
 		}
-		inst := p.instance
+		inst := advice.Instance
 		if inst == "" {
-			inst = advice.Instance
+			inst = p.instance
 		}
 		target := inst + "/offload-ephemeral"
-		if advice.Decision == "reuse_bound" && req.BoundTarget != "" {
+		switch {
+		case advice.Decision == "reuse_bound" && req.BoundTarget != "":
 			target = req.BoundTarget
+		case advice.Decision == "local":
+			target = inst
+			if target == "" {
+				target = "local"
+			}
+		case inst == "":
+			target = ""
 		}
 		return offloadRunResult{
 			Action:       "run",

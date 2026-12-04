@@ -3,6 +3,7 @@ package skills
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -14,6 +15,38 @@ var LinkDirs = []string{
 	".cursor/skills",
 	".config/opencode/skills",
 	".pi/agent/skills",
+}
+
+// discoverLinkDirs returns LinkDirs plus any alternate Claude Code profile skill
+// directories present in home (~/.claude-*/skills and $CLAUDE_CONFIG_DIR/skills
+// when inside home).
+func discoverLinkDirs(home string) []string {
+	dirs := append([]string(nil), LinkDirs...)
+	addUnique := func(rel string) {
+		rel = filepath.ToSlash(filepath.Clean(rel))
+		if !slices.Contains(dirs, rel) {
+			dirs = append(dirs, rel)
+		}
+	}
+	if custom := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); custom != "" {
+		if absHome, err := filepath.Abs(home); err == nil {
+			if absCustom, err := filepath.Abs(custom); err == nil {
+				if rel, err := filepath.Rel(absHome, absCustom); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					if info, err := os.Lstat(absCustom); err == nil && info.IsDir() {
+						addUnique(filepath.Join(rel, "skills"))
+					}
+				}
+			}
+		}
+	}
+	if entries, err := os.ReadDir(home); err == nil {
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".claude-") && e.IsDir() && e.Type()&os.ModeSymlink == 0 {
+				addUnique(filepath.Join(e.Name(), "skills"))
+			}
+		}
+	}
+	return dirs
 }
 
 // linkTarget is the relative symlink target an agent's skills directory holds so

@@ -167,3 +167,37 @@ func TestNestedHarnessLinksAndUninstall(t *testing.T) {
 		t.Fatalf("user-owned real directory in .cursor/skills was removed: %v", err)
 	}
 }
+
+func TestAlternateClaudeProfileDirsLinkedAndUninstalled(t *testing.T) {
+	set := []Skill{{Frontmatter: Frontmatter{Name: "sw-test"}, Files: map[string][]byte{"SKILL.md": []byte("hello\n")}}}
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".custom-claude"))
+	for _, dir := range []string{".claude", ".claude-personal", ".claude-work", ".custom-claude"} {
+		if err := os.MkdirAll(filepath.Join(home, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	entries, err := Install(home, set)
+	if err != nil {
+		t.Fatalf("Install failed: %v", err)
+	}
+	for _, wantKey := range []string{".claude/skills", ".claude-personal/skills", ".claude-work/skills", ".custom-claude/skills"} {
+		if got := entries[0].Links[wantKey]; got != "linked" {
+			t.Fatalf("expected %s to be linked, got %q (all=%v)", wantKey, got, entries[0].Links)
+		}
+		if _, err := os.Stat(filepath.Join(home, wantKey, "sw-test", "SKILL.md")); err != nil {
+			t.Fatalf("%s symlink unreadable: %v", wantKey, err)
+		}
+	}
+
+	removed, err := Uninstall(home, set)
+	if err != nil {
+		t.Fatalf("Uninstall failed: %v", err)
+	}
+	for _, wantKey := range []string{".claude/skills", ".claude-personal/skills", ".claude-work/skills", ".custom-claude/skills"} {
+		if got := removed[0].Links[wantKey]; got != "removed" {
+			t.Fatalf("expected %s to be removed, got %q", wantKey, got)
+		}
+	}
+}

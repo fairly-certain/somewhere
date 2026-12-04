@@ -22,6 +22,7 @@ import (
 type offloadAdviseRequest struct {
 	Workload      string   `json:"workload,omitempty" yaml:"workload,omitempty"`
 	Command       string   `json:"command,omitempty" yaml:"command,omitempty"`
+	Instance      string   `json:"instance,omitempty" yaml:"instance,omitempty"`
 	Mode          string   `json:"mode,omitempty" yaml:"mode,omitempty"`
 	MemoryMiB     int64    `json:"memory_mib,omitempty" yaml:"memory_mib,omitempty"`
 	Tags          []string `json:"tags,omitempty" yaml:"tags,omitempty"`
@@ -328,6 +329,7 @@ func buildAdviseRequest(ctx context.Context, r runner.Runner, workload string, c
 	return offloadAdviseRequest{
 		Workload:      workload,
 		Command:       cmdHead,
+		Instance:      strings.TrimSpace(instance),
 		Mode:          mode,
 		MemoryMiB:     spec.MemoryMiB,
 		Tags:          spec.Tags,

@@ -285,6 +285,30 @@ workloads:
 		t.Fatalf("unexpected approved dry-run result: %+v err=%v", approvedRes, err)
 	}
 
+	// 3b. --instance is forwarded to compute.advise.v1, and local dry-run target is never "<inst>/offload-ephemeral".
+	nextPayload = map[string]any{"decision": "remote", "instance": "boat", "billing_model": "included_pool"}
+	stdout, _, err = runCLIWithFake(t, f, &devHybridRunner{}, "offload", "run", "--instance", "boat", "--dry-run", "-o", "json", "--", "go", "test", "./...")
+	if err != nil {
+		t.Fatalf("offload run --instance boat --dry-run: %v", err)
+	}
+	lastAdvise := f.sent[len(f.sent)-1].Arguments
+	if lastAdvise["instance"] != "boat" {
+		t.Fatalf("expected instance=boat forwarded to compute.advise.v1, got %+v", lastAdvise)
+	}
+	var pinnedRes offloadRunResult
+	if err := json.Unmarshal([]byte(stdout), &pinnedRes); err != nil || pinnedRes.Decision != "remote" || pinnedRes.Target != "boat/offload-ephemeral" {
+		t.Fatalf("unexpected pinned dry-run result: %+v err=%v", pinnedRes, err)
+	}
+	nextPayload = map[string]any{"decision": "local", "instance": "local", "billing_model": "local_free"}
+	stdout, _, err = runCLIWithFake(t, f, &devHybridRunner{}, "offload", "run", "--dry-run", "-o", "json", "--", "go", "test", "./...")
+	if err != nil {
+		t.Fatalf("offload run local --dry-run: %v", err)
+	}
+	var localDry offloadRunResult
+	if err := json.Unmarshal([]byte(stdout), &localDry); err != nil || localDry.Target != "local" {
+		t.Fatalf("local dry-run must report target=local (not /offload-ephemeral): %+v err=%v", localDry, err)
+	}
+
 	// 4. Status and down work over the shared worktree binding state file.
 	if err := saveDevState(filepath.Join(repoDir, ".git", devStateFileName), devState{
 		Target:       "boat-dev/rdev-shared",

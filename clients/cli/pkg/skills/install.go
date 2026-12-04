@@ -55,6 +55,7 @@ func Install(home string, skills []Skill) ([]Entry, error) {
 	}
 	var entries []Entry
 	var failures []error
+	linkDirs := discoverLinkDirs(home)
 	for _, skill := range skills {
 		dir := filepath.Join(canonical, skill.Name)
 		entry := Entry{Name: skill.Name, Path: dir, Links: map[string]string{}}
@@ -74,7 +75,7 @@ func Install(home string, skills []Skill) ([]Entry, error) {
 			}
 		}
 		entry.State = StateCurrent
-		for _, linkDir := range LinkDirs {
+		for _, linkDir := range linkDirs {
 			entry.Links[linkDir] = linkSkill(home, linkDir, skill.Name)
 		}
 		entries = append(entries, entry)
@@ -89,10 +90,11 @@ func Uninstall(home string, skills []Skill) ([]Entry, error) {
 	canonical := filepath.Join(home, CanonicalDir)
 	entries := make([]Entry, 0, len(skills))
 	var failures []error
+	linkDirs := discoverLinkDirs(home)
 	for _, skill := range skills {
 		dir := filepath.Join(canonical, skill.Name)
 		entry := Entry{Name: skill.Name, Path: dir, Links: map[string]string{}}
-		for _, linkDir := range LinkDirs {
+		for _, linkDir := range linkDirs {
 			entry.Links[linkDir] = unlinkSkill(home, linkDir, skill.Name)
 		}
 		info, err := os.Lstat(dir)

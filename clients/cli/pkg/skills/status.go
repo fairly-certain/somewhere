@@ -11,11 +11,12 @@ import (
 
 // Status compares the skills installed under home with the given set.
 func Status(home string, skills []Skill) []Entry {
+	linkDirs := discoverLinkDirs(home)
 	entries := make([]Entry, 0, len(skills))
 	for _, skill := range skills {
 		dir := filepath.Join(home, CanonicalDir, skill.Name)
 		entry := Entry{Name: skill.Name, Path: dir, State: stateOf(dir, skill), Links: map[string]string{}}
-		for _, linkDir := range LinkDirs {
+		for _, linkDir := range linkDirs {
 			entry.Links[linkDir] = linkState(home, linkDir, skill.Name)
 		}
 		entries = append(entries, entry)
