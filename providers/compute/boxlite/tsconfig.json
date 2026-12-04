@@ -1,5 +1,10 @@
 {
   "extends": "../../../sdk/ts/provider-sdk/tsconfig.json",
-  "include": ["src/**/*.ts", "test/**/*.ts"],
+  "compilerOptions": {
+    "paths": {
+      "@boxlite-ai/boxlite": ["./bridge/node_modules/@boxlite-ai/boxlite", "./bridge/boxlite-ai.d.ts"]
+    }
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts", "bridge/*.ts", "bridge/*.d.ts"],
   "exclude": ["test/conform.ts"]
 }

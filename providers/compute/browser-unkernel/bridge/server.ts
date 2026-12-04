@@ -216,12 +216,13 @@ const server = Bun.serve<WsData>({
     }
 
     const spaceMatch = /^\/v1\/spaces\/([^/]+)\/(.+)$/.exec(pathname);
-    if (spaceMatch) {
-      const space = resolveSpace(decodeURIComponent(spaceMatch[1]));
+    if (spaceMatch && spaceMatch[1] !== undefined && spaceMatch[2] !== undefined) {
+      const spaceId = spaceMatch[1];
       const action = spaceMatch[2];
+      const space = resolveSpace(decodeURIComponent(spaceId));
       if (!space) {
         return jsonResponse(
-          { error: "SW_PROVIDER_TARGET_ABSENT", message: `no connected browser space '${spaceMatch[1]}'` },
+          { error: "SW_PROVIDER_TARGET_ABSENT", message: `no connected browser space '${spaceId}'` },
           404,
         );
       }
@@ -250,7 +251,7 @@ const server = Bun.serve<WsData>({
             "exec",
             { argv: body.argv, cwd: body.cwd ?? "/workspace", stdin },
             body.timeout_ms ?? 30_000,
-          )) as { exit_code?: number | null; signal?: number | null; stdout?: string; stderr?: string };
+          )) as { exit_code?: number | null; signal?: number | string | null; stdout?: string; stderr?: string };
           const exitCode = typeof result.exit_code === "number" ? result.exit_code : null;
           const signal =
             (typeof result.signal === "number" && result.signal > 0) ||

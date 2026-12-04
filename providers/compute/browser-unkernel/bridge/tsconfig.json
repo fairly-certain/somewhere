@@ -1,0 +1,7 @@
+{
+  "extends": "../../../../sdk/ts/provider-sdk/tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "DOM"]
+  },
+  "include": ["./*.ts"]
+}

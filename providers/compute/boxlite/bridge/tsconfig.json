@@ -1,0 +1,9 @@
+{
+  "extends": "../../../../sdk/ts/provider-sdk/tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@boxlite-ai/boxlite": ["./node_modules/@boxlite-ai/boxlite", "./boxlite-ai.d.ts"]
+    }
+  },
+  "include": ["./*.ts", "./*.d.ts"]
+}
