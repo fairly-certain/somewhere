@@ -2799,15 +2799,28 @@ async fn offload_run_deletes_ephemeral_machine_and_releases_placement_when_creat
         "failed machine.create.v1 must settle offload.run.v1 as Failed, got {:?}",
         done.state
     );
+    let attempted = attempted_creates
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert!(
+        !attempted.is_empty()
+            && attempted.iter().all(|m| {
+                m.strip_prefix("exe-eu/").is_some_and(|name| {
+                    !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                })
+            }),
+        "ephemeral offload machine names must contain only lowercase [a-z0-9-] after instance prefix: {attempted:?}"
+    );
     assert_eq!(
         deleted
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone(),
-        attempted_creates
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone(),
+        attempted,
         "failed machine.create.v1 must still trigger idempotent machine.delete.v1 to clean up leaked provider resources"
     );
     let ledgers = rows(&daemon, "placements").await;
@@ -2822,4 +2835,168 @@ async fn offload_run_deletes_ephemeral_machine_and_releases_placement_when_creat
 
     daemon.stop();
     let _ = thread.join();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compute_advise_lightweight_go_command_fits_daytona_small_tier_under_budget() {
+    let daytona_econ = ScriptedEconomics::ok(ProviderEconomics {
+        currency: "USD".into(),
+        billing_model: BillingModel::Payg,
+        source: EconomicsSource::Api,
+        as_of: None,
+        observed_at: Some("2026-12-05T00:00:00Z".into()),
+        tiers: vec![
+            PriceTier {
+                size: "small".into(),
+                vcpu: 1,
+                memory_mib: 1024,
+                running_usd_per_hour: 0.0666,
+                stopped_usd_per_day: Some(0.0),
+                available: Some(true),
+                unavailable_reason: None,
+            },
+            PriceTier {
+                size: "medium".into(),
+                vcpu: 2,
+                memory_mib: 4096,
+                running_usd_per_hour: 0.1659,
+                stopped_usd_per_day: Some(0.0078),
+                available: Some(true),
+                unavailable_reason: None,
+            },
+            PriceTier {
+                size: "large".into(),
+                vcpu: 4,
+                memory_mib: 8192,
+                running_usd_per_hour: 0.3317,
+                stopped_usd_per_day: Some(0.013),
+                available: Some(true),
+                unavailable_reason: None,
+            },
+        ],
+        allowance: None,
+        quotas: None,
+        account_scope: Some("daytona-acct".into()),
+        server_ttl_exempt: false,
+        data_locality: None,
+        notes: None,
+    });
+
+    let instances = vec![
+        make_instance("local", Some(16384), None, vec![], false, None, None, None),
+        make_instance(
+            "daytona",
+            Some(16384),
+            None,
+            vec![],
+            false,
+            None,
+            Some(daytona_econ),
+            None,
+        ),
+    ];
+    let rig = open_compute_rig(instances, BTreeSet::new(), "local");
+    let d = &rig.daemon;
+    observe_all_inventory_and_providers(d, &["local", "daytona"], 2).await;
+
+    // 1. Lightweight `command_class: "go"` without `memory_mib` defaults to 1024 MiB
+    //    and fits Daytona's `small` tier ($0.0666/h) under `$0.15/h`.
+    let op_go_class = accepted(
+        d,
+        intent(
+            "adv-daytona-go-class",
+            "compute.advise.v1",
+            json!({
+                "command_class": "go",
+                "instance": "daytona",
+                "mode": "remote",
+                "allow_payg": true,
+                "budget_per_hour": 0.15
+            }),
+        ),
+    )
+    .await;
+    let res_go_class = settled(d, op_go_class).await.result.expect("go class");
+    assert_eq!(
+        res_go_class.output["decision"], "remote",
+        "expected daytona remote selection, got {:?}",
+        res_go_class.output
+    );
+    assert_eq!(res_go_class.output["instance"], "daytona");
+    assert!(
+        res_go_class.output["estimated_hourly_usd"]
+            .as_f64()
+            .is_some_and(|rate| rate <= 0.15),
+        "expected small-tier hourly rate <= 0.15, got {:?}",
+        res_go_class.output
+    );
+
+    // 2. Full ad-hoc command `go test ./...` without `memory_mib` also fits under `$0.15/h`.
+    let op_go_cmd = accepted(
+        d,
+        intent(
+            "adv-daytona-go-cmd",
+            "compute.advise.v1",
+            json!({
+                "command": "go test ./...",
+                "instance": "daytona",
+                "mode": "remote",
+                "allow_payg": true,
+                "budget_per_hour": 0.15
+            }),
+        ),
+    )
+    .await;
+    let res_go_cmd = settled(d, op_go_cmd).await.result.expect("go cmd");
+    assert_eq!(res_go_cmd.output["decision"], "remote");
+    assert_eq!(res_go_cmd.output["instance"], "daytona");
+
+    // 3. Heavy `cargo` command still infers 8192 MiB (`large`, $0.3317/h) and exceeds `$0.15/h`.
+    let op_cargo = accepted(
+        d,
+        intent(
+            "adv-daytona-cargo-budget",
+            "compute.advise.v1",
+            json!({
+                "command_class": "cargo",
+                "instance": "daytona",
+                "mode": "remote",
+                "allow_payg": true,
+                "budget_per_hour": 0.15
+            }),
+        ),
+    )
+    .await;
+    let res_cargo = settled(d, op_cargo).await.result.expect("cargo budget");
+    assert_eq!(res_cargo.output["decision"], "refused");
+    assert!(
+        res_cargo.output["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("budget")),
+        "expected budget refusal for 8192 MiB cargo workload, got {:?}",
+        res_cargo.output
+    );
+
+    // 4. Explicit `memory_mib: 4096` overrides lightweight default (`medium`, $0.1659/h > $0.15/h).
+    let op_explicit = accepted(
+        d,
+        intent(
+            "adv-daytona-go-explicit-4096",
+            "compute.advise.v1",
+            json!({
+                "command_class": "go",
+                "memory_mib": 4096,
+                "instance": "daytona",
+                "mode": "remote",
+                "allow_payg": true,
+                "budget_per_hour": 0.15
+            }),
+        ),
+    )
+    .await;
+    let res_explicit = settled(d, op_explicit).await.result.expect("explicit 4096");
+    assert_eq!(res_explicit.output["decision"], "refused");
+
+    rig.daemon.stop();
+    let _ = rig.thread.join();
 }

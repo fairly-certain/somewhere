@@ -125,34 +125,99 @@ pub(crate) struct AdviceMade {
     pub(crate) next_actions: Vec<String>,
 }
 
-pub(crate) fn infer_memory_mib(args: &AdviseArguments, cmd_head: &str) -> u64 {
-    if let Some(m) = args.memory_mib.filter(|&m| m > 0) {
+pub(crate) fn infer_default_memory_mib(
+    explicit_memory_mib: Option<u64>,
+    workload: Option<&str>,
+    cmd_head: Option<&str>,
+    estimated_duration_secs: Option<u32>,
+) -> u64 {
+    if let Some(m) = explicit_memory_mib.filter(|&m| m > 0) {
         return m;
     }
-    let workload = args
-        .workload
-        .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let workload = workload.unwrap_or_default().to_ascii_lowercase();
     if workload.contains("full") {
         return 32768;
     }
-    let head = cmd_head.strip_prefix("./").unwrap_or(cmd_head);
+    let raw_head = cmd_head.unwrap_or_default().trim();
+    let exe = raw_head.split_ascii_whitespace().next().unwrap_or_default();
+    let exe = exe.strip_prefix("./").unwrap_or(exe).to_ascii_lowercase();
     if workload.contains("android")
         || workload.contains("e2e")
         || workload.contains("core")
-        || head.starts_with("gradlew")
-        || head.starts_with("gradle")
+        || workload.contains("gradle")
+        || matches!(exe.as_str(), "gradle" | "gradlew")
     {
         return 16384;
     }
     if workload.contains("small")
-        || workload.contains("check")
-        || args.estimated_duration_secs.is_some_and(|s| s < 15)
+        || workload.contains("quick")
+        || workload.contains("unit")
+        || estimated_duration_secs.is_some_and(|s| s < 15)
     {
+        return 1024;
+    }
+    if matches!(
+        exe.as_str(),
+        "go" | "python"
+            | "python3"
+            | "pytest"
+            | "node"
+            | "npm"
+            | "pnpm"
+            | "yarn"
+            | "bun"
+            | "deno"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "dash"
+            | "fish"
+            | "echo"
+            | "printf"
+            | "ls"
+            | "pwd"
+            | "cat"
+            | "true"
+            | "false"
+            | "git"
+    ) {
+        return 1024;
+    }
+    if workload.contains("check") {
         return 4096;
     }
-    8192
+    if matches!(
+        exe.as_str(),
+        "cargo"
+            | "cargo-nextest"
+            | "nextest"
+            | "rustc"
+            | "make"
+            | "gmake"
+            | "bazel"
+            | "buck2"
+            | "cmake"
+            | "mvn"
+            | "mvnw"
+            | "xcodebuild"
+            | "swift"
+            | "dotnet"
+    ) || workload.contains("cargo")
+        || workload.contains("rust")
+        || workload.contains("build")
+    {
+        return 8192;
+    }
+    1024
+}
+
+pub(crate) fn infer_memory_mib(args: &AdviseArguments, cmd_head: &str) -> u64 {
+    infer_default_memory_mib(
+        args.memory_mib,
+        args.workload.as_deref(),
+        Some(cmd_head),
+        args.estimated_duration_secs,
+    )
 }
 
 pub(crate) fn infer_shape(args: &AdviseArguments, cmd_head: &str) -> Option<WorkloadShape> {
@@ -254,7 +319,9 @@ pub(crate) fn summarize_rejections(candidates: &[Candidate]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::summarize_rejections;
+    use super::{
+        AdviseArguments, infer_default_memory_mib, infer_memory_mib, summarize_rejections,
+    };
     use crate::placement::{Candidate, ReasonCode, Rejection};
 
     fn rejected(instance: &str, codes: &[ReasonCode]) -> Candidate {
@@ -315,5 +382,97 @@ mod tests {
             summarize_rejections(&all_mismatch),
             "No provider instance fits: boat (tag_mismatch); exe (tag_mismatch)."
         );
+    }
+
+    #[test]
+    fn infer_memory_mib_defaults_lightweight_commands_to_1024_and_preserves_heavy_tiers() {
+        for cmd in [
+            "go",
+            "go test",
+            "python",
+            "python3",
+            "pytest",
+            "node",
+            "npm test",
+            "pnpm test",
+            "bun test",
+            "sh",
+            "bash",
+            "echo",
+        ] {
+            let args = AdviseArguments::default();
+            assert_eq!(
+                infer_memory_mib(&args, cmd),
+                1024,
+                "lightweight command {cmd:?} should default to 1024 MiB"
+            );
+        }
+
+        for workload in ["small", "quick-check", "unit-tests"] {
+            let args = AdviseArguments {
+                workload: Some(workload.into()),
+                ..AdviseArguments::default()
+            };
+            assert_eq!(
+                infer_memory_mib(&args, ""),
+                1024,
+                "lightweight workload {workload:?} should default to 1024 MiB"
+            );
+        }
+
+        // Unspecified general ad-hoc command defaults to 1024 MiB.
+        assert_eq!(infer_default_memory_mib(None, None, None, None), 1024);
+
+        // Heavy build/test commands keep 8192 MiB.
+        for cmd in [
+            "cargo",
+            "cargo test",
+            "rustc",
+            "make smoke",
+            "bazel test",
+            "cmake",
+            "mvn test",
+        ] {
+            let args = AdviseArguments::default();
+            assert_eq!(
+                infer_memory_mib(&args, cmd),
+                8192,
+                "heavy command {cmd:?} should infer 8192 MiB"
+            );
+        }
+
+        // Gradle / android / e2e / core keep 16384 MiB.
+        for (workload, cmd) in [
+            (None, "gradle test"),
+            (None, "./gradlew assemble"),
+            (Some("android-build"), ""),
+            (Some("e2e"), ""),
+            (Some("core"), ""),
+        ] {
+            let args = AdviseArguments {
+                workload: workload.map(str::to_owned),
+                ..AdviseArguments::default()
+            };
+            assert_eq!(
+                infer_memory_mib(&args, cmd),
+                16384,
+                "workload={workload:?} cmd={cmd:?} should infer 16384 MiB"
+            );
+        }
+
+        // Full workloads keep 32768 MiB.
+        let full = AdviseArguments {
+            workload: Some("full-suite".into()),
+            ..AdviseArguments::default()
+        };
+        assert_eq!(infer_memory_mib(&full, "go test"), 32768);
+
+        // Explicit memory_mib is 100% respected without override.
+        let explicit = AdviseArguments {
+            workload: Some("full".into()),
+            memory_mib: Some(2048),
+            ..AdviseArguments::default()
+        };
+        assert_eq!(infer_memory_mib(&explicit, "cargo test"), 2048);
     }
 }

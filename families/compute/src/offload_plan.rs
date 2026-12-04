@@ -4,7 +4,7 @@
 use serde_json::{Map, Value, json};
 use sw_kernel_types::{CapabilityName, ChildSpec, Dispatched, IntentKey, Planned, TerminalKind};
 
-use crate::advise_types::AdviseMode;
+use crate::advise_types::{AdviseMode, infer_default_memory_mib};
 use crate::allowance::DEFAULT_LEASE_MINUTES;
 use crate::offload::{OffloadRunArguments, sanitize_command_argv};
 use crate::offload_artifacts::{execs_succeeded_zero, hash_artifacts_specs, resolve_exec_cwd};
@@ -72,13 +72,38 @@ pub(crate) fn cleanup_machine_keys(count: usize) -> Vec<String> {
     }
 }
 
+fn normalize_machine_suffix(raw: Option<&str>) -> String {
+    let lower = raw.unwrap_or_default().to_ascii_lowercase();
+    let stripped = lower.strip_prefix("op_").unwrap_or(&lower);
+    let mut slug = String::with_capacity(stripped.len().min(48));
+    let mut prev_hyphen = false;
+    for ch in stripped.chars() {
+        if slug.len() >= 48 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            prev_hyphen = false;
+        } else if !prev_hyphen && !slug.is_empty() {
+            slug.push('-');
+            prev_hyphen = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "run".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 pub(crate) fn target_machines(
     args: &OffloadRunArguments,
     instance: &str,
     reserve_op: Option<&str>,
 ) -> Vec<String> {
     let shards = args.shards.unwrap_or(1).max(1);
-    let suffix = reserve_op.unwrap_or("run");
+    let suffix = normalize_machine_suffix(reserve_op);
     (0..shards)
         .map(|idx| match &args.machine {
             Some(m) => m.clone(),
@@ -129,31 +154,7 @@ fn advise_arguments(args: &OffloadRunArguments, cmd_head: Option<&str>) -> Value
 }
 
 fn infer_plan_memory_mib(args: &OffloadRunArguments, cmd_head: Option<&str>) -> u64 {
-    if let Some(mem) = args.memory_mib.filter(|&m| m > 0) {
-        return mem;
-    }
-    let workload = args
-        .workload
-        .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if workload.contains("full") {
-        return 32768;
-    }
-    let head = cmd_head.unwrap_or_default();
-    let head = head.strip_prefix("./").unwrap_or(head);
-    if workload.contains("android")
-        || workload.contains("e2e")
-        || workload.contains("core")
-        || head.starts_with("gradlew")
-        || head.starts_with("gradle")
-    {
-        return 16384;
-    }
-    if workload.contains("small") || workload.contains("check") {
-        return 4096;
-    }
-    8192
+    infer_default_memory_mib(args.memory_mib, args.workload.as_deref(), cmd_head, None)
 }
 
 fn plan_arguments(
@@ -634,5 +635,89 @@ pub(crate) fn plan_offload(arguments: &Value, dispatched: &[Dispatched]) -> Plan
         children,
         stages: Some(total_stages),
         wait_for: handled_wait_for,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{infer_plan_memory_mib, target_machines};
+    use crate::offload::OffloadRunArguments;
+
+    fn assert_valid_ephemeral_machine_name(qualified: &str, instance: &str) {
+        let prefix = format!("{instance}/");
+        let name = qualified
+            .strip_prefix(&prefix)
+            .unwrap_or_else(|| panic!("expected prefix {prefix:?}, got {qualified:?}"));
+        assert!(
+            !name.is_empty() && name.len() <= 63,
+            "ephemeral machine name {name:?} has invalid length"
+        );
+        assert!(
+            name.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+            "ephemeral machine name {name:?} must contain only [a-z0-9-]"
+        );
+        assert!(
+            name.as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
+            "ephemeral machine name {name:?} must start with [a-z0-9]"
+        );
+        assert!(
+            !name.ends_with('-'),
+            "ephemeral machine name {name:?} must not end with '-'"
+        );
+    }
+
+    #[test]
+    fn target_machines_normalizes_reserve_op_into_valid_lowercase_slug() {
+        let args = OffloadRunArguments::default();
+        let single = target_machines(&args, "daytona", Some("op_01M91N8XM4QV6Y9WT8RGQH3NCM"));
+        assert_eq!(single, vec!["daytona/offload-01m91n8xm4qv6y9wt8rgqh3ncm"]);
+        assert_valid_ephemeral_machine_name(&single[0], "daytona");
+
+        let sharded = OffloadRunArguments {
+            shards: Some(2),
+            ..OffloadRunArguments::default()
+        };
+        let multi = target_machines(&sharded, "daytona", Some("OP_Foo__Bar!Baz-"));
+        assert_eq!(
+            multi,
+            vec![
+                "daytona/offload-foo-bar-baz-0",
+                "daytona/offload-foo-bar-baz-1",
+            ]
+        );
+        for m in &multi {
+            assert_valid_ephemeral_machine_name(m, "daytona");
+        }
+
+        // Empty / punctuation-only / op_-only suffixes fall back to "run".
+        for raw in [None, Some(""), Some("op_"), Some("___---!!!")] {
+            let fallback = target_machines(&args, "daytona", raw);
+            assert_eq!(fallback, vec!["daytona/offload-run"]);
+            assert_valid_ephemeral_machine_name(&fallback[0], "daytona");
+        }
+    }
+
+    #[test]
+    fn infer_plan_memory_mib_matches_advise_tiers() {
+        let base = OffloadRunArguments::default();
+        assert_eq!(infer_plan_memory_mib(&base, Some("go test")), 1024);
+        assert_eq!(infer_plan_memory_mib(&base, Some("pytest")), 1024);
+        assert_eq!(infer_plan_memory_mib(&base, Some("cargo test")), 8192);
+        assert_eq!(infer_plan_memory_mib(&base, Some("./gradlew test")), 16384);
+
+        let full = OffloadRunArguments {
+            workload: Some("full".into()),
+            ..OffloadRunArguments::default()
+        };
+        assert_eq!(infer_plan_memory_mib(&full, Some("go test")), 32768);
+
+        let explicit = OffloadRunArguments {
+            memory_mib: Some(4096),
+            ..OffloadRunArguments::default()
+        };
+        assert_eq!(infer_plan_memory_mib(&explicit, Some("go test")), 4096);
     }
 }
