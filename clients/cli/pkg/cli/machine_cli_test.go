@@ -489,6 +489,7 @@ func TestRemoteMachineInspectAndDetailUseProviderDefaults(t *testing.T) {
 }
 
 func TestDoctorSurfacesAllReadinessSubjectsAndFixes(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	f := startExecFakeDaemon(t)
 	fixArgs := []string{"forge vpn connect"}
 	detail := "faulted after 5 resumes"
