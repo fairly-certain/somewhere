@@ -16,6 +16,17 @@ use crate::provider::ProviderHealth;
 use crate::resolver::BindingRow;
 use crate::{Family, effective_context};
 
+/// Context filter for the observe verbs: trims padding and preserves an explicit
+/// `"default"` so `list_bindings` / `observe_providers` stay host-only instead of
+/// returning every Context.
+fn observe_context<'a>(explicit: Option<&'a str>, ambient: &'a str) -> Option<&'a str> {
+    let explicit = explicit.map(str::trim).filter(|c| !c.is_empty());
+    match explicit {
+        Some("default") => Some("default"),
+        other => effective_context(other, ambient),
+    }
+}
+
 /// Optional context filter for `secrets.providers.observe.v1` and `secrets.bindings.observe.v1`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[schemars(crate = "sw_verb::schemars")]
@@ -77,7 +88,7 @@ impl Verb for ObserveProviders {
         args: ObserveArgs,
         call: EffectCall<'_>,
     ) -> Result<Ran<ObserveProvidersOut>, SecretsFailure> {
-        let ctx = effective_context(args.context.as_deref(), call.context.as_str());
+        let ctx = observe_context(args.context.as_deref(), call.context.as_str());
         let providers = self.family.registry.observe_providers(ctx).await;
         let ready = providers
             .iter()
@@ -128,10 +139,25 @@ impl Verb for ObserveBindings {
         args: ObserveArgs,
         call: EffectCall<'_>,
     ) -> Result<Ran<ObserveBindingsOut>, SecretsFailure> {
-        let ctx = effective_context(args.context.as_deref(), call.context.as_str());
+        let ctx = observe_context(args.context.as_deref(), call.context.as_str());
         let bindings = self.family.registry.list_bindings(ctx);
         let summary = format!("{} named secret binding(s) configured.", bindings.len());
         let native = json!({ "count": bindings.len() });
         Ok(Ran::new(ObserveBindingsOut { bindings }, native, summary))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::observe_context;
+
+    #[test]
+    fn observe_context_preserves_explicit_default_as_host_only() {
+        assert_eq!(observe_context(Some("default"), "work"), Some("default"));
+        assert_eq!(observe_context(Some(" default "), "work"), Some("default"));
+        assert_eq!(observe_context(Some(" work "), "default"), Some("work"));
+        assert_eq!(observe_context(Some("  "), "work"), Some("work"));
+        assert_eq!(observe_context(None, "default"), None);
+        assert_eq!(observe_context(None, "work"), Some("work"));
     }
 }

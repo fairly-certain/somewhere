@@ -737,3 +737,146 @@ async fn onepassword_health_classifies_real_cli_integration_errors_and_uses_acco
         "1Password health must use `op account list`, not `op whoami`"
     );
 }
+
+#[tokio::test]
+async fn observe_bindings_explicit_default_returns_host_only_from_named_context() {
+    use sw_compute::Clock;
+    use sw_core::Composer;
+    use sw_core::driver::{self, DriverConfig, Open, Started};
+    use sw_kernel::policy::{Layer, LayerName, Policy, Saved, SavedPattern};
+    use sw_kernel::{
+        CapabilityName, FoldSpec, Intent, IntentKey, KernelConfig, OperationState, Principal,
+        RngIds, Submitted, Terminal,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let env_file = dir.path().join("secrets.env");
+    std::fs::write(&env_file, "HOST_SECRET=1\nWORK_SECRET=2\n").unwrap();
+
+    let host_cfg = sample_host_config(&env_file);
+    let mut work_bindings = BTreeMap::new();
+    work_bindings.insert(
+        "work-only".into(),
+        SecretBindingConfig {
+            provider: "local-env".into(),
+            item: "WORK_SECRET".into(),
+            field: None,
+            kind: SecretBindingKind::Secret,
+            policy: SecretBindingPolicy::Allow,
+            ..SecretBindingConfig::default()
+        },
+    );
+    let mut contexts = BTreeMap::new();
+    contexts.insert(
+        "work".into(),
+        ContextConfig {
+            secrets: SecretsConfig {
+                providers: BTreeMap::new(),
+                bindings: work_bindings,
+            },
+            inherit_host_secrets: true,
+            ..ContextConfig::default()
+        },
+    );
+
+    let clock = Arc::new(ManualClock::new(
+        Timestamp::from_second(1_700_000_000).unwrap(),
+    ));
+    let registry = Arc::new(SecretsRegistry::new(
+        host_cfg,
+        &contexts,
+        dir.path().to_path_buf(),
+        FakeRunner::with_replies(Vec::new()),
+        clock.clone(),
+    ));
+    let mut composer = Composer::new();
+    sw_family_secrets::register(
+        &mut composer,
+        Family {
+            registry,
+            config_store: Arc::new(MemoryConfigStore::default()),
+            command_runner: Arc::new(EchoingCommandRunner),
+        },
+    )
+    .unwrap();
+    let composition = composer.compose(1).unwrap();
+    let policy = Policy {
+        layers: vec![Layer::shipped("test").unwrap()],
+        ceilings: BTreeMap::new(),
+        saved: Saved::new(
+            "approvals",
+            vec![SavedPattern {
+                scope: LayerName::User,
+                principal: "*@*".into(),
+                action: "secrets.*".into(),
+                resources: vec!["*".into()],
+                context: Default::default(),
+            }],
+        )
+        .unwrap(),
+        evaluator: FoldSpec {
+            view: "evaluator".into(),
+            key: "/k".into(),
+            replace: false,
+            stale_seconds: None,
+            unavailable_seconds: None,
+        }
+        .digest()
+        .unwrap(),
+    };
+    let clock_dyn: Arc<dyn Clock> = clock;
+    let Started { daemon, .. } = driver::open(
+        &composition,
+        Open {
+            path: &dir.path().join("swd.db"),
+            policy,
+            kernel: KernelConfig::default(),
+            ids: Box::new(RngIds::seeded(7)),
+            clock: clock_dyn,
+            runtime: tokio::runtime::Handle::current(),
+            driver: DriverConfig::default(),
+        },
+    )
+    .unwrap();
+
+    let person: Principal = "example@gate".parse().unwrap();
+    let op_id = match daemon
+        .submit(Intent {
+            principal: person,
+            delegation: None,
+            parent: None,
+            key: IntentKey::new("k-observe-default").unwrap(),
+            capability: CapabilityName::new(sw_family_secrets::BINDINGS_OBSERVE).unwrap(),
+            arguments: json!({ "context": " default " }),
+            expires: None,
+            preconditions: Vec::new(),
+            context: sw_kernel_types::ContextId::new("work").unwrap(),
+        })
+        .await
+        .unwrap()
+    {
+        Submitted::Accepted { operation, .. } => operation,
+        other => panic!("not accepted: {other:?}"),
+    };
+    let mut changes = daemon.feed().changes();
+    let read = loop {
+        let r = daemon.operation(op_id).await.unwrap().unwrap();
+        if matches!(r.record.state, OperationState::Settled(_)) {
+            break r;
+        }
+        let _ = changes.changed().await;
+    };
+    assert_eq!(
+        read.record.state,
+        OperationState::Settled(Terminal::Succeeded)
+    );
+    let journal = format!("{:?}", read.journal);
+    assert!(
+        journal.contains("env-api"),
+        "missing host binding: {journal}"
+    );
+    assert!(
+        !journal.contains("work-only"),
+        "explicit default must not return named-context bindings: {journal}"
+    );
+}
