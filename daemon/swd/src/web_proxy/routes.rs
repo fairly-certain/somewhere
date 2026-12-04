@@ -4,6 +4,7 @@
 //! machine's other routes.
 
 use serde::Serialize;
+pub(crate) use sw_family_ingress::HostRewrite;
 
 /// The neutral guest routes file under the guest user's home (F200 resolved).
 pub(crate) const GUEST_PATH: &str = ".config/somewhere/routes";
@@ -14,22 +15,8 @@ pub(crate) const MAX_FILE_BYTES: usize = 16 << 10;
 /// At most this many routes a machine.
 pub(crate) const MAX_ROUTES: usize = 32;
 
-/// How the proxy forwards `Host` (and matching `Origin` / `Location`) headers to the guest.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum HostRewrite {
-    /// Forward the browser's `Host` header unchanged (default).
-    #[default]
-    Preserve,
-    /// Rewrite upstream `Host` to `localhost:<port>` and translate matching `Origin` and
-    /// `Location` headers so strict `localhost`-only dev servers work under `*.sw.localhost`.
-    Localhost,
-}
-
-impl HostRewrite {
-    fn is_preserve(&self) -> bool {
-        matches!(self, Self::Preserve)
-    }
+fn is_preserve(rewrite: &HostRewrite) -> bool {
+    matches!(rewrite, HostRewrite::Preserve)
 }
 
 /// One web service a guest declares: a label, the guest port it listens on, and optional host
@@ -38,7 +25,7 @@ impl HostRewrite {
 pub(crate) struct Route {
     pub(crate) name: String,
     pub(crate) port: u16,
-    #[serde(skip_serializing_if = "HostRewrite::is_preserve")]
+    #[serde(skip_serializing_if = "is_preserve")]
     pub(crate) host_rewrite: HostRewrite,
 }
 

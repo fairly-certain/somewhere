@@ -82,8 +82,6 @@ pub(crate) struct ParsedHost {
     pub(crate) realm: Option<String>,
     /// Normalized lowercase hostname without port or trailing dot (for `Set-Cookie` domain guard).
     pub(crate) hostname: String,
-    #[allow(dead_code)]
-    pub(crate) legacy: bool,
 }
 
 /// Normalizes a `Host` header value to a lowercase hostname without port or trailing dot.
@@ -147,7 +145,6 @@ pub(crate) fn parse_direct_host(host: &str) -> Option<ParsedHost> {
             peer,
             realm,
             hostname,
-            legacy: false,
         });
     }
     let machine = hostname.strip_suffix(".localhost")?;
@@ -160,7 +157,6 @@ pub(crate) fn parse_direct_host(host: &str) -> Option<ParsedHost> {
         peer: None,
         realm: None,
         hostname,
-        legacy: true,
     })
 }
 
@@ -212,7 +208,6 @@ pub(crate) fn parse_mux_host(host: &str) -> Option<(ParsedHost, MuxTarget)> {
             peer,
             realm,
             hostname,
-            legacy: false,
         },
         target,
     ))
@@ -352,7 +347,6 @@ mod tests {
                 peer: None,
                 realm: Some("acme".into()),
                 hostname: "int-9327.acme.sw.localhost".into(),
-                legacy: false,
             })
         );
         assert_eq!(
@@ -362,7 +356,6 @@ mod tests {
                 peer: Some("linux-ws".into()),
                 realm: Some("acme".into()),
                 hostname: "int-9327.linux-ws.acme.sw.localhost".into(),
-                legacy: false,
             })
         );
         assert_eq!(
@@ -400,7 +393,6 @@ mod tests {
                     peer: None,
                     realm: None,
                     hostname: "web--int-9327.sw.localhost".into(),
-                    legacy: false,
                 },
                 MuxTarget::Service("web".into()),
             ))
@@ -413,7 +405,6 @@ mod tests {
                     peer: None,
                     realm: Some("acme".into()),
                     hostname: "30000--int-9327.acme.sw.localhost".into(),
-                    legacy: false,
                 },
                 MuxTarget::Port(30000),
             ))
@@ -426,7 +417,6 @@ mod tests {
                     peer: Some("linux-ws".into()),
                     realm: Some("acme".into()),
                     hostname: "web--int-9327.linux-ws.acme.sw.localhost".into(),
-                    legacy: false,
                 },
                 MuxTarget::Service("web".into()),
             ))
@@ -442,7 +432,6 @@ mod tests {
                     peer: None,
                     realm: None,
                     hostname: "bad--int-9327.sw.localhost".into(),
-                    legacy: false,
                 },
                 MuxTarget::Service("bad".into()),
             ))

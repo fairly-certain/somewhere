@@ -1,95 +1,9 @@
-//! CIDR route and `synthetic_prefix` validation for persisted VPN profiles, mirroring
-//! `runtime/internal/multivpn/types.go`.
+//! CIDR route and `synthetic_prefix` validation for persisted VPN profiles, delegating CIDR
+//! parsing and overlap detection to [`sw_family_vpn::cidr::CidrPrefix`].
+
+use sw_family_vpn::cidr::CidrPrefix;
 
 use super::StoredConfigProfile;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CidrPrefix {
-    V4 { network: u32, bits: u8 },
-    V6 { network: u128, bits: u8 },
-}
-
-impl CidrPrefix {
-    fn parse(raw: &str) -> Result<Self, String> {
-        let trimmed = raw.trim();
-        let (addr_str, prefix_str) = trimmed
-            .split_once('/')
-            .ok_or_else(|| format!("missing '/<prefix>' in {raw:?}"))?;
-        if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("invalid prefix length in {raw:?}"));
-        }
-        let addr: std::net::IpAddr = addr_str
-            .parse()
-            .map_err(|e| format!("invalid IP address in {raw:?}: {e}"))?;
-        let bits: u8 = prefix_str
-            .parse()
-            .map_err(|_| format!("invalid prefix length in {raw:?}"))?;
-        match addr {
-            std::net::IpAddr::V4(v4) => {
-                if bits > 32 {
-                    return Err(format!("IPv4 prefix length {bits} exceeds 32 in {raw:?}"));
-                }
-                let mask = if bits == 0 { 0 } else { !0u32 << (32 - bits) };
-                Ok(Self::V4 {
-                    network: u32::from(v4) & mask,
-                    bits,
-                })
-            }
-            std::net::IpAddr::V6(v6) => {
-                if bits > 128 {
-                    return Err(format!("IPv6 prefix length {bits} exceeds 128 in {raw:?}"));
-                }
-                let mask = if bits == 0 { 0 } else { !0u128 << (128 - bits) };
-                Ok(Self::V6 {
-                    network: u128::from(v6) & mask,
-                    bits,
-                })
-            }
-        }
-    }
-
-    fn overlaps(self, other: Self) -> bool {
-        match (self, other) {
-            (
-                Self::V4 {
-                    network: a,
-                    bits: ab,
-                },
-                Self::V4 {
-                    network: b,
-                    bits: bb,
-                },
-            ) => {
-                let min_bits = ab.min(bb);
-                let mask = if min_bits == 0 {
-                    0
-                } else {
-                    !0u32 << (32 - min_bits)
-                };
-                (a & mask) == (b & mask)
-            }
-            (
-                Self::V6 {
-                    network: a,
-                    bits: ab,
-                },
-                Self::V6 {
-                    network: b,
-                    bits: bb,
-                },
-            ) => {
-                let min_bits = ab.min(bb);
-                let mask = if min_bits == 0 {
-                    0
-                } else {
-                    !0u128 << (128 - min_bits)
-                };
-                (a & mask) == (b & mask)
-            }
-            _ => false,
-        }
-    }
-}
 
 pub(super) fn validate_profile_cidrs(
     id: &str,

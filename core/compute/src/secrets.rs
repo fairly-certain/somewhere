@@ -282,13 +282,13 @@ impl SecretScrubber {
         let b64_std_no_pad = b64_std.trim_end_matches('=');
         self.push_needle(&b64_std);
         self.push_needle(b64_std_no_pad);
-        self.push_wrapped_b64_variants(&b64_std, b64_std_no_pad);
+        self.push_wrapped_b64_needle(b64_std_no_pad);
 
         let b64_url = encode_base64_url(bytes);
         let b64_url_no_pad = b64_url.trim_end_matches('=');
         self.push_needle(&b64_url);
         self.push_needle(b64_url_no_pad);
-        self.push_wrapped_b64_variants(&b64_url, b64_url_no_pad);
+        self.push_wrapped_b64_needle(b64_url_no_pad);
 
         let hex_lower = encode_hex(bytes, false);
         let hex_upper = encode_hex(bytes, true);
@@ -307,20 +307,6 @@ impl SecretScrubber {
         let reversed: String = value.chars().rev().collect();
         if reversed != value {
             self.push_needle(&reversed);
-        }
-    }
-
-    fn push_wrapped_b64_variants(&mut self, padded: &str, unpadded: &str) {
-        self.push_wrapped_b64_needle(unpadded);
-        for cols in [76usize, 64usize] {
-            if padded.len() > cols {
-                self.push_needle(&wrap_lines(padded, cols, "\n"));
-                self.push_needle(&wrap_lines(padded, cols, "\r\n"));
-            }
-            if unpadded.len() > cols {
-                self.push_needle(&wrap_lines(unpadded, cols, "\n"));
-                self.push_needle(&wrap_lines(unpadded, cols, "\r\n"));
-            }
         }
     }
 
@@ -417,23 +403,6 @@ fn encode_base64(input: &[u8]) -> String {
 fn encode_base64_url(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     encode_base64_with_table(input, TABLE)
-}
-
-fn wrap_lines(input: &str, cols: usize, sep: &str) -> String {
-    if cols == 0 || input.len() <= cols {
-        return input.to_owned();
-    }
-    let chunks = input.len().div_ceil(cols);
-    let mut out = String::with_capacity(input.len() + chunks.saturating_sub(1) * sep.len());
-    for (idx, chunk) in input.as_bytes().chunks(cols).enumerate() {
-        if idx > 0 {
-            out.push_str(sep);
-        }
-        if let Ok(part) = std::str::from_utf8(chunk) {
-            out.push_str(part);
-        }
-    }
-    out
 }
 
 fn encode_hex(input: &[u8], upper: bool) -> String {
@@ -545,6 +514,15 @@ fn scrub_line_wrapped_base64(text: &str, needles: &[SecretBytes]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wrap_lines(input: &str, cols: usize, sep: &str) -> String {
+        input
+            .as_bytes()
+            .chunks(cols)
+            .map(|c| std::str::from_utf8(c).expect("ascii base64"))
+            .collect::<Vec<_>>()
+            .join(sep)
+    }
 
     #[test]
     fn secret_bytes_never_exposes_value_in_debug_or_display() {

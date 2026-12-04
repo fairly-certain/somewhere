@@ -54,9 +54,6 @@ pub(crate) enum Change {
     Close(u16),
     /// Serve the loopback mux listener on this port.
     OpenMux(u16, Vec<TcpListener>),
-    /// Stop accepting on the loopback mux listener.
-    #[allow(dead_code)]
-    CloseMux,
 }
 
 /// What the proxy last read of one machine.

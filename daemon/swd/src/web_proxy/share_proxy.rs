@@ -17,7 +17,6 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use sw_compute::Clock;
-use sw_family_ingress::HostRewrite as IngressHostRewrite;
 pub(crate) use sw_family_ingress::{is_blocked_dev_path_for_scope, normalize_path_for_filter};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
@@ -26,7 +25,6 @@ use tokio::task::JoinSet;
 use super::host::ParsedHost;
 use super::persona_auth::strip_trusted_headers;
 use super::proxy::WebProxy;
-use super::routes::HostRewrite;
 use super::serve::{CONNECT_TIMEOUT, HEADER_TIMEOUT, Pool, connect, forward_stream, within};
 use super::share::StoredShare;
 
@@ -48,13 +46,6 @@ fn plain(status: StatusCode, text: impl Into<String>) -> Response<Body> {
         HeaderValue::from_static("nosniff"),
     );
     response
-}
-
-fn map_rewrite(rewrite: IngressHostRewrite) -> HostRewrite {
-    match rewrite {
-        IngressHostRewrite::Preserve => HostRewrite::Preserve,
-        IngressHostRewrite::Localhost => HostRewrite::Localhost,
-    }
 }
 
 pub(super) async fn run_guarded_listener(
@@ -160,14 +151,13 @@ async fn handle_share_request(
         peer: None,
         realm: None,
         hostname: share_hostname,
-        legacy: false,
     };
     match forward_stream(
         req,
         &host,
         &parsed,
         share.port,
-        map_rewrite(share.host_rewrite),
+        share.host_rewrite,
         peer,
         stream,
         &pool,

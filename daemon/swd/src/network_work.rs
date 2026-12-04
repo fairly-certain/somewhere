@@ -180,10 +180,6 @@ struct GuestExecutorEntry {
     executor: Arc<dyn Executor>,
 }
 
-tokio::task_local! {
-    static ACTIVE_GUEST_OP: OperationContext;
-}
-
 /// Adapts all configured compute instances' [`Executor`]s into a single [`GuestRunner`]
 /// so `network.verify.v1` runs connectivity probes from inside the target guest.
 pub struct InstanceGuestRunner {
@@ -228,14 +224,6 @@ impl InstanceGuestRunner {
         }))
     }
 
-    /// Runs `f` with `op` bound as the active [`OperationContext`] for [`GuestRunner::run_in_guest`].
-    pub async fn with_operation_context<F: std::future::Future>(
-        op: OperationContext,
-        f: F,
-    ) -> F::Output {
-        ACTIVE_GUEST_OP.scope(op, f).await
-    }
-
     /// Runs `argv` inside `guest` using an explicit [`OperationContext`] from the caller.
     pub async fn run_in_guest_with_context(
         &self,
@@ -255,9 +243,6 @@ impl InstanceGuestRunner {
     }
 
     fn operation_context(&self) -> OperationContext {
-        if let Ok(active) = ACTIVE_GUEST_OP.try_with(Clone::clone) {
-            return active;
-        }
         let n = self.seq.fetch_add(1, Ordering::Relaxed);
         let (now, identity, epoch_fence) = match self.daemon.as_ref().and_then(DaemonSlot::get) {
             Some(d) => (

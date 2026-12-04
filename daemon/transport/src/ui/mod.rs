@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::Router;
 use axum::extract::{Path, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -536,9 +536,6 @@ async fn api_quarantine(
     )
     .await
 }
-
-#[allow(dead_code)]
-fn _unused_headers(_: &HeaderMap) {}
 
 #[cfg(test)]
 mod tests {

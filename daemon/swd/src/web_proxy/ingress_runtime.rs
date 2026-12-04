@@ -12,11 +12,10 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sw_compute::OperationContext;
 use sw_family_ingress::{
-    Exposure, GrantOutcome, GrantRequest, GrantRevokeOutcome, GrantSweepOutcome,
-    HostRewrite as IngressHostRewrite, IngressError, IngressRuntime, IngressSnapshot,
-    PersonaClearOutcome, PersonaSetOutcome, PersonaSetRequest, PersonasSnapshot, PinOutcome,
-    PortConflict, PortPin, RevokeOutcome, ServiceEndpoint, ShareOutcome, ShareRequest,
-    SweepOutcome, UnpinOutcome,
+    Exposure, GrantOutcome, GrantRequest, GrantRevokeOutcome, GrantSweepOutcome, IngressError,
+    IngressRuntime, IngressSnapshot, PersonaClearOutcome, PersonaSetOutcome, PersonaSetRequest,
+    PersonasSnapshot, PinOutcome, PortConflict, PortPin, RevokeOutcome, ServiceEndpoint,
+    ShareOutcome, ShareRequest, SweepOutcome, UnpinOutcome,
 };
 use sw_kernel::{
     Attempt, CapabilityName, DaemonId, DaemonIdentity, EffectFuture, Fence, OperationId,
@@ -43,13 +42,6 @@ pub(crate) enum PinResolution {
     Unpinned,
     /// A pin exists, but failed resolution (stale Generation, stopped machine, missing route).
     Refused(Refusal),
-}
-
-fn map_rewrite(rewrite: HostRewrite) -> IngressHostRewrite {
-    match rewrite {
-        HostRewrite::Preserve => IngressHostRewrite::Preserve,
-        HostRewrite::Localhost => IngressHostRewrite::Localhost,
-    }
 }
 
 /// Loads persisted bare `localhost:<port>` pins from `path`. Missing or unreadable files yield
@@ -379,7 +371,7 @@ impl WebProxy {
                     service: route.name.clone(),
                     port: route.port,
                     protocol: "http".into(),
-                    host_rewrite: map_rewrite(route.host_rewrite),
+                    host_rewrite: route.host_rewrite,
                     state: known.state.clone(),
                     pinned_localhost,
                     exposure: Exposure::LocalOnly,

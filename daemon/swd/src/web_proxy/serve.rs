@@ -182,10 +182,6 @@ impl WebProxy {
                         }
                         tracing::info!(port, "web-proxy.open-mux");
                     }
-                    Change::CloseMux => {
-                        mux_closers.clear();
-                        tracing::info!("web-proxy.close-mux");
-                    }
                 }
             }
         };
@@ -259,7 +255,6 @@ async fn handle(
                         peer: None,
                         realm: None,
                         hostname: "localhost".into(),
-                        legacy: false,
                     },
                     Some(port),
                     None,
@@ -385,7 +380,6 @@ async fn handle(
                     peer: None,
                     realm: None,
                     hostname: "localhost".into(),
-                    legacy: false,
                 },
                 Ok((target, port, rewrite)),
             ),
