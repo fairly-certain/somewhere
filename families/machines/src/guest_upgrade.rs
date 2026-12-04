@@ -58,8 +58,6 @@ printf '%s\n' "$deadline_s" > "$marker"
     if command -v systemctl >/dev/null 2>&1; then
       if systemctl is-active --quiet sw-guestd.service 2>/dev/null; then
         systemctl restart sw-guestd.service || true
-      elif systemctl is-active --quiet sw-guestd.service 2>/dev/null; then
-        systemctl restart sw-guestd.service || true
       fi
     fi
     rm -f "$marker"
@@ -68,8 +66,6 @@ printf '%s\n' "$deadline_s" > "$marker"
 mv -f "$staged" "$dest"
 if command -v systemctl >/dev/null 2>&1; then
   if systemctl is-active --quiet sw-guestd.service 2>/dev/null; then
-    systemctl restart sw-guestd.service
-  elif systemctl is-active --quiet sw-guestd.service 2>/dev/null; then
     systemctl restart sw-guestd.service
   fi
 fi"#;
@@ -85,8 +81,6 @@ chmod 0755 "$tmp"
 mv -f "$tmp" "$dest"
 if command -v systemctl >/dev/null 2>&1; then
   if systemctl is-active --quiet sw-guestd.service 2>/dev/null; then
-    systemctl restart sw-guestd.service
-  elif systemctl is-active --quiet sw-guestd.service 2>/dev/null; then
     systemctl restart sw-guestd.service
   fi
 fi
