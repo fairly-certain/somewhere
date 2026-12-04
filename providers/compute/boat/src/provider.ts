@@ -20,14 +20,17 @@ import {
   formatBenchmarkNote,
   FoundResult,
   inferResidencyFromRegion,
+  invalidUpstreamEnvelope,
   isOwnedMachine,
   NetError,
   OutcomeUnknown,
+  parseUpstreamJson,
   Ran,
   readBenchmarkNote,
   readForgeMeta,
   Reason,
   Refusal,
+  requireExitStatus,
   shellQuote,
   sleepAbortable,
   State,
@@ -113,6 +116,42 @@ export function stripHostedUrlToken(rawUrl: string): { cleanUrl: string; tokenPr
       tokenProtected: rawUrl.includes("_token="),
     };
   }
+}
+
+const URL_TOKEN_KEYS = new Set([
+  "address",
+  "url",
+  "hostedUrl",
+  "hosted_url",
+  "launchUrl",
+  "launch_url",
+  "previewUrl",
+  "preview_url",
+]);
+
+/** Recursively strips `_token` query parameters from URL/address fields in receipt `native` payloads. */
+export function sanitizeSandboxForReceipt(value: unknown): JsonValue {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string") {
+    return value.includes("_token=") ? stripHostedUrlToken(value).cleanUrl : value;
+  }
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeSandboxForReceipt(item));
+  }
+  if (typeof value === "object") {
+    const out: Record<string, JsonValue> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === undefined) continue;
+      if (typeof v === "string" && (URL_TOKEN_KEYS.has(k) || v.includes("_token="))) {
+        out[k] = stripHostedUrlToken(v).cleanUrl;
+      } else {
+        out[k] = sanitizeSandboxForReceipt(v);
+      }
+    }
+    return out;
+  }
+  return String(value);
 }
 
 export { formatBenchmarkNote as formatBenchmarkPerfNote };
@@ -264,7 +303,7 @@ function sandboxToResource(sb: BoatSandbox, defaultMemMiB: number): Resource {
 
 function parseError(res: HttpResponse): BoatErrorBody {
   try {
-    return res.json<BoatErrorBody>();
+    return JSON.parse(res.text()) as BoatErrorBody;
   } catch {
     return { message: res.text() || `HTTP ${res.status}` };
   }
@@ -302,7 +341,11 @@ class BoatInstance implements ComputeInstance {
     try {
       const res = await this.net.http(DESTINATION, { method: "GET", path: "/limits", timeoutMs: 10_000, signal: cx.signal });
       if (res.status === 200) {
-        const b = res.json<{ accountId?: string; organizationId?: string; orgId?: string; teamId?: string; userId?: string }>();
+        const b = parseUpstreamJson<{ accountId?: string; organizationId?: string; orgId?: string; teamId?: string; userId?: string }>(res, {
+          provider: "boat",
+          action: "inventory",
+          isWrite: false,
+        });
         const acct = b.accountId?.trim() || b.organizationId?.trim() || b.orgId?.trim() || b.teamId?.trim() || b.userId?.trim();
         if (acct) return { kind: "boat", accountId: acct };
       }
@@ -372,8 +415,39 @@ class BoatInstance implements ComputeInstance {
       const body = parseError(res.response);
       throw new Error(body.message ?? body.error ?? `HTTP ${res.status}`);
     }
-    const payload = res.response.json<{ revision?: number; sandboxes?: BoatSandbox[]; items?: BoatSandbox[] }>();
-    const all = payload.sandboxes ?? payload.items ?? [];
+    const payload = parseUpstreamJson<{ revision?: number; sandboxes?: unknown; items?: unknown }>(res.response, {
+      provider: "boat",
+      action: "inventory",
+      isWrite: false,
+    });
+    const rawList = Array.isArray(payload.sandboxes)
+      ? payload.sandboxes
+      : Array.isArray(payload.items)
+        ? payload.items
+        : undefined;
+    if (!rawList) {
+      throw invalidUpstreamEnvelope(res.response, "object with sandboxes or items array", {
+        provider: "boat",
+        action: "inventory",
+        isWrite: false,
+      });
+    }
+    const all: BoatSandbox[] = [];
+    for (const entry of rawList) {
+      if (
+        !entry ||
+        typeof entry !== "object" ||
+        typeof (entry as Partial<BoatSandbox>).id !== "string" ||
+        typeof (entry as Partial<BoatSandbox>).name !== "string"
+      ) {
+        throw invalidUpstreamEnvelope(res.response, "sandbox objects with string id and name", {
+          provider: "boat",
+          action: "inventory",
+          isWrite: false,
+        });
+      }
+      all.push(entry as BoatSandbox);
+    }
     const owned = all.filter((sb) =>
       isOwnedMachine(
         { name: sb.name, id: sb.id, metadata: sb.labels },
@@ -387,7 +461,11 @@ class BoatInstance implements ComputeInstance {
     return !name.startsWith("forge-") || name.startsWith(snapshotPrefixFor(this.instanceId));
   }
 
-  private async getSavedSnapshot(name: string, signal?: AbortSignal): Promise<{ found: true; snapshot: BoatSavedSnapshot } | { found: false }> {
+  private async getSavedSnapshot(
+    name: string,
+    signal?: AbortSignal,
+    isWrite = false,
+  ): Promise<{ found: true; snapshot: BoatSavedSnapshot } | { found: false }> {
     const res = await this.net.http(DESTINATION, { method: "GET", path: `/saved-snapshots/${encodeURIComponent(name)}`, signal });
     if (res.status === 401) throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "boat.dev rejected the bearer token (401 unauthorized)");
     if (res.status === 404) return { found: false };
@@ -395,7 +473,9 @@ class BoatInstance implements ComputeInstance {
       const body = parseError(res);
       throw new Error(body.message ?? body.error ?? `HTTP ${res.status}`);
     }
-    const snap = unwrapSavedSnapshot(res.json<unknown>());
+    const snap = unwrapSavedSnapshot(
+      parseUpstreamJson<unknown>(res, { provider: "boat", action: "checkpoint", resource: name, isWrite }),
+    );
     return snap ? { found: true, snapshot: snap } : { found: false };
   }
 
@@ -407,7 +487,7 @@ class BoatInstance implements ComputeInstance {
         throw new OutcomeUnknown("checkpoint", `saved snapshot ${name} is still saving after ${SAVED_SNAPSHOT_WAIT_MS / 1000}s`);
       }
       await sleepAbortable(SAVED_SNAPSHOT_POLL_MS, signal);
-      const got = await this.getSavedSnapshot(name, signal);
+      const got = await this.getSavedSnapshot(name, signal, true);
       if (!got.found) throw new OutcomeUnknown("checkpoint", `saved snapshot ${name} disappeared while saving`);
       snap = got.snapshot;
     }
@@ -510,7 +590,7 @@ class BoatInstance implements ComputeInstance {
       try {
         const res = await this.net.http(DESTINATION, { method: "GET", path: `/sandboxes/${encodeURIComponent(current.id)}`, signal });
         if (res.status === 200) {
-          const got = unwrapSandbox(res.json<unknown>());
+          const got = unwrapSandbox(parseUpstreamJson<unknown>(res, { provider: "boat", isWrite: true }));
           if (got) current = got;
         }
       } catch {
@@ -537,7 +617,10 @@ class BoatInstance implements ComputeInstance {
           signal,
         });
         if (res.status >= 200 && res.status < 300) {
-          const payload = res.json<{ url?: string; host?: { url?: string }; hostedUrl?: string }>();
+          const payload = parseUpstreamJson<{ url?: string; host?: { url?: string }; hostedUrl?: string }>(res, {
+            provider: "boat",
+            isWrite: false,
+          });
           const rawUrl = payload.url ?? payload.host?.url ?? payload.hostedUrl;
           if (typeof rawUrl === "string" && rawUrl.length > 0) {
             const { cleanUrl, tokenProtected } = stripHostedUrlToken(rawUrl);
@@ -575,10 +658,7 @@ class BoatInstance implements ComputeInstance {
     if (labels) sb.labels = { ...labels, ...(sb.labels ?? {}) };
     const { hosted, errors } = await this.exposeConfiguredPorts(sb, signal, idempotencyPrefix);
     const resource = sandboxToResource(sb, this.defaultMemMiB);
-    const nativeObj: Record<string, JsonValue> = { ...(sb as unknown as Record<string, JsonValue>) };
-    if (typeof nativeObj.address === "string") {
-      nativeObj.address = stripHostedUrlToken(nativeObj.address).cleanUrl;
-    }
+    const nativeObj = sanitizeSandboxForReceipt(sb) as Record<string, JsonValue>;
     if (hosted.length > 0) {
       resource.address = hosted[0]!.url;
       nativeObj.hosted_ports = hosted as unknown as JsonValue;
@@ -619,8 +699,22 @@ class BoatInstance implements ComputeInstance {
 
     const res = await this.sendWrite("create", cx.key, "POST", "/sandboxes", payload, cx.signal);
     if (res.status === 201 || res.status === 200 || res.status === 202) {
-      const data = res.json<{ sandbox?: BoatSandbox } & BoatSandbox>();
-      const { resource, native } = await this.settleAndEnrich(data.sandbox ?? data, labels, cx.signal, undefined, cx.key);
+      const raw = parseUpstreamJson<unknown>(res, {
+        provider: "boat",
+        action: "create",
+        resource: name,
+        isWrite: true,
+      });
+      const sb = unwrapSandbox(raw);
+      if (!sb || typeof sb.state !== "string") {
+        throw invalidUpstreamEnvelope(res, "sandbox object with string id, name, and state", {
+          provider: "boat",
+          action: "create",
+          resource: name,
+          isWrite: true,
+        });
+      }
+      const { resource, native } = await this.settleAndEnrich(sb, labels, cx.signal, undefined, cx.key);
       return { action: "create", resource, repeated: isReplayed(res), native };
     }
     const errBody = parseError(res);
@@ -662,7 +756,12 @@ class BoatInstance implements ComputeInstance {
           .withAction("delete")
           .withResource(request.id);
       }
-      return { action: "delete", resource: sandboxToResource(sb, this.defaultMemMiB), repeated: true, native: sb as unknown as JsonValue };
+      return {
+        action: "delete",
+        resource: sandboxToResource(sb, this.defaultMemMiB),
+        repeated: true,
+        native: sanitizeSandboxForReceipt(sb),
+      };
     }
 
     const sandboxes = await orUnknown("delete", async () => (await this.listSandboxes(cx.signal)).sandboxes);
@@ -683,9 +782,20 @@ class BoatInstance implements ComputeInstance {
       "X-Ascii-Confirm-Delete": target.id,
     });
     if (res.status === 200 || res.status === 202) {
-      const body = res.json<{ sandbox?: BoatSandbox } & Partial<BoatSandbox>>();
-      const sb = body.sandbox ?? (body.id ? (body as BoatSandbox) : target);
-      return { action: "delete", resource: sandboxToResource(sb, this.defaultMemMiB), repeated: isReplayed(res), native: body as unknown as JsonValue };
+      const body = parseUpstreamJson<{ sandbox?: BoatSandbox } & Partial<BoatSandbox>>(res, {
+        provider: "boat",
+        action: "delete",
+        resource: target.name,
+        isWrite: true,
+      });
+      const unwrapped = unwrapSandbox(body);
+      const sb = unwrapped && typeof unwrapped.state === "string" ? unwrapped : target;
+      return {
+        action: "delete",
+        resource: sandboxToResource(sb, this.defaultMemMiB),
+        repeated: isReplayed(res),
+        native: sanitizeSandboxForReceipt(body),
+      };
     }
     const errBody = parseError(res);
     if (res.status === 404) {
@@ -712,7 +822,13 @@ class BoatInstance implements ComputeInstance {
           .withResource(target.resource);
       }
       const payload = prev.operation.response as { sandbox: BoatSandbox; changed: boolean };
-      return { action, resource: sandboxToResource(payload.sandbox, this.defaultMemMiB), changed: payload.changed, repeated: true, native: payload as unknown as JsonValue };
+      return {
+        action,
+        resource: sandboxToResource(payload.sandbox, this.defaultMemMiB),
+        changed: payload.changed,
+        repeated: true,
+        native: sanitizeSandboxForReceipt(payload),
+      };
     }
 
     const sandboxes = await orUnknown(action, async () => (await this.listSandboxes(cx.signal)).sandboxes);
@@ -728,27 +844,52 @@ class BoatInstance implements ComputeInstance {
     const wantKind = action === "start" ? "running" : "stopped";
     const res = await this.sendWrite(action, cx.key, "POST", `/sandboxes/${encodeURIComponent(found!.id)}/${endpointAction}`, undefined, cx.signal);
     if (res.status === 200 || res.status === 202) {
-      const payload = res.json<{ sandbox?: BoatSandbox; changed?: boolean }>();
-      let sb = payload.sandbox;
+      const payload = parseUpstreamJson<{ sandbox?: BoatSandbox; changed?: boolean }>(res, {
+        provider: "boat",
+        action,
+        resource: target.resource,
+        isWrite: true,
+      });
+      let sb = unwrapSandbox(payload);
       if (!sb) {
-        const getRes = await this.net.http(DESTINATION, { method: "GET", path: `/sandboxes/${encodeURIComponent(found!.id)}`, signal: cx.signal });
-        if (getRes.status === 200) sb = unwrapSandbox(getRes.json<unknown>());
+        const getRes = await orUnknown(action, () =>
+          this.net.http(DESTINATION, { method: "GET", path: `/sandboxes/${encodeURIComponent(found!.id)}`, signal: cx.signal }),
+        );
+        if (getRes.status === 200) {
+          sb = unwrapSandbox(
+            parseUpstreamJson<unknown>(getRes, { provider: "boat", action, resource: target.resource, isWrite: true }),
+          );
+        }
       }
       sb = await this.waitForSandboxSettled(sb ?? { ...found!, state: action === "start" ? "running" : "archived" }, cx.signal, wantKind);
-      return { action, resource: sandboxToResource(sb, this.defaultMemMiB), changed: payload.changed ?? true, repeated: isReplayed(res), native: payload as unknown as JsonValue };
+      return {
+        action,
+        resource: sandboxToResource(sb, this.defaultMemMiB),
+        changed: payload.changed ?? true,
+        repeated: isReplayed(res),
+        native: sanitizeSandboxForReceipt(payload),
+      };
     }
     const errBody = parseError(res);
     if (res.status === 400 || res.status === 409) {
       let latest = found!;
       try {
         const getRes = await this.net.http(DESTINATION, { method: "GET", path: `/sandboxes/${encodeURIComponent(found!.id)}`, signal: cx.signal });
-        if (getRes.status === 200) latest = unwrapSandbox(getRes.json<unknown>()) ?? latest;
+        if (getRes.status === 200) {
+          latest = unwrapSandbox(parseUpstreamJson<unknown>(getRes, { provider: "boat", action, isWrite: false })) ?? latest;
+        }
       } catch {
         // fall through to standing check
       }
       latest = await this.waitForSandboxSettled(latest, cx.signal, wantKind);
       if (mapBoatState(latest.state).kind === wantKind) {
-        return { action, resource: sandboxToResource(latest, this.defaultMemMiB), changed: false, repeated: false, native: latest as unknown as JsonValue };
+        return {
+          action,
+          resource: sandboxToResource(latest, this.defaultMemMiB),
+          changed: false,
+          repeated: false,
+          native: sanitizeSandboxForReceipt(latest),
+        };
       }
     }
     if (res.status === 404) {
@@ -801,8 +942,15 @@ class BoatInstance implements ComputeInstance {
     if (res.status !== 200) {
       throw new OutcomeUnknown("exec", parseError(res).message ?? `command failed with HTTP ${res.status}`);
     }
-    const ran = res.json<{ exitCode?: number; exit_code?: number; status?: number; stdout?: string; stderr?: string }>();
-    return { kind: "ran", exitCode: ran.exitCode ?? ran.exit_code ?? ran.status ?? 0, stdout: ran.stdout ?? "", stderr: ran.stderr ?? "" };
+    const ran = parseUpstreamJson<{ exitCode?: unknown; exit_code?: unknown; status?: unknown; signal?: unknown; stdout?: string; stderr?: string }>(res, {
+      provider: "boat",
+      action: "exec",
+      resource: machineName ?? sandboxId,
+      isWrite: true,
+    });
+    const rawExit = ran.exitCode !== undefined ? ran.exitCode : ran.exit_code !== undefined ? ran.exit_code : ran.status;
+    const exitCode = requireExitStatus(rawExit, "boat /commands", { signal: ran.signal });
+    return { kind: "ran", exitCode, stdout: ran.stdout ?? "", stderr: ran.stderr ?? "" };
   }
 
   private async stageLargeStdin(
@@ -968,8 +1116,8 @@ class BoatInstance implements ComputeInstance {
       const errBytes = errB64 ? Buffer.from(errB64, "base64") : new Uint8Array(0);
       const died = rcRaw === "DIED";
       const done = rcRaw !== "" && !died;
-      const rc = done ? Number.parseInt(rcRaw, 10) : undefined;
-      return { done, died, rc: Number.isFinite(rc) ? rc : 0, outBytes, errBytes };
+      const rc = done && /^-?\d+$/.test(rcRaw) ? Number.parseInt(rcRaw, 10) : undefined;
+      return { done, died, rc, outBytes, errBytes };
     };
 
     try {
@@ -1006,7 +1154,7 @@ class BoatInstance implements ComputeInstance {
             more = tail.outBytes.byteLength >= DETACHED_READ_SLICE_BYTES || tail.errBytes.byteLength >= DETACHED_READ_SLICE_BYTES;
           }
           await this.execSingleCommand(sandboxId, `${cx.key}-clean`, `rm -rf ${qDir};${cleanupExtra}`, 15, undefined, machineName).catch(() => {});
-          return Ran.exited(snap.rc ?? 0);
+          return Ran.exited(requireExitStatus(snap.rc, "boat detached exec"));
         }
         if (Date.now() >= deadline) {
           await killAndCleanup("timeout");
@@ -1093,7 +1241,7 @@ class BoatInstance implements ComputeInstance {
           capture: settled?.name ?? snapName,
           resource: await this.resolveCaptureResource(target.resource, settled?.sourceSandboxId ?? settled?.sandbox_id ?? target.resource, target.generation ?? 1, cx.signal),
           repeated: true,
-          native: (settled ?? prev.operation.response) as unknown as JsonValue,
+          native: sanitizeSandboxForReceipt(settled ?? prev.operation.response),
         };
       }
       const existingSnap = await this.getSavedSnapshot(snapName, cx.signal);
@@ -1104,7 +1252,7 @@ class BoatInstance implements ComputeInstance {
           capture: settled.name,
           resource: await this.resolveCaptureResource(target.resource, settled.sourceSandboxId ?? settled.sandbox_id ?? target.resource, target.generation ?? 1, cx.signal),
           repeated: true,
-          native: settled as unknown as JsonValue,
+          native: sanitizeSandboxForReceipt(settled),
         };
       }
       return undefined;
@@ -1122,9 +1270,21 @@ class BoatInstance implements ComputeInstance {
 
     const res = await this.sendWrite("checkpoint", cx.key, "POST", "/saved-snapshots", { sandboxId: found!.id, name: snapName }, cx.signal);
     if (res.status === 200 || res.status === 201 || res.status === 202) {
-      const snap = unwrapSavedSnapshot(res.json<unknown>()) ?? { name: snapName, status: "ready", sourceSandboxId: found!.id };
+      const rawSnap = parseUpstreamJson<unknown>(res, {
+        provider: "boat",
+        action: "checkpoint",
+        resource: target.resource,
+        isWrite: true,
+      });
+      const snap = unwrapSavedSnapshot(rawSnap) ?? { name: snapName, status: "ready", sourceSandboxId: found!.id };
       const settled = await this.waitForSavedSnapshot(snap.name, snap, cx.signal);
-      return { action: "checkpoint", capture: settled.name, resource: sandboxToResource(found!, this.defaultMemMiB), repeated: isReplayed(res), native: settled as unknown as JsonValue };
+      return {
+        action: "checkpoint",
+        capture: settled.name,
+        resource: sandboxToResource(found!, this.defaultMemMiB),
+        repeated: isReplayed(res),
+        native: sanitizeSandboxForReceipt(settled),
+      };
     }
     const errBody = parseError(res);
     if (res.status === 409 && errBody.error === "sandbox_running") admitVerb("capture", target.resource, { kind: "listed", state: State.running() });
@@ -1148,7 +1308,13 @@ class BoatInstance implements ComputeInstance {
       }
       const sb = unwrapSandbox(prev.operation.response);
       if (sb) {
-        return { action: "restore", capture: request.capture, resource: sandboxToResource(sb, this.defaultMemMiB), repeated: true, native: sb as unknown as JsonValue };
+        return {
+          action: "restore",
+          capture: request.capture,
+          resource: sandboxToResource(sb, this.defaultMemMiB),
+          repeated: true,
+          native: sanitizeSandboxForReceipt(sb),
+        };
       }
     }
 
@@ -1168,7 +1334,13 @@ class BoatInstance implements ComputeInstance {
       const targetName = request.into.new.name;
       const alreadyCreated = sandboxes.find((sb) => sb.name === targetName && readAttempt(sb.labels) === cx.key);
       if (alreadyCreated) {
-        return { action: "restore", capture: request.capture, resource: sandboxToResource(alreadyCreated, this.defaultMemMiB), repeated: true, native: alreadyCreated as unknown as JsonValue };
+        return {
+          action: "restore",
+          capture: request.capture,
+          resource: sandboxToResource(alreadyCreated, this.defaultMemMiB),
+          repeated: true,
+          native: sanitizeSandboxForReceipt(alreadyCreated),
+        };
       }
       const existing = sandboxes.find((sb) => sb.name === targetName);
       admitRestoreInto(request.into, existing ? { kind: "listed", state: mapBoatState(existing.state) } : { kind: "unlisted" });
@@ -1188,8 +1360,21 @@ class BoatInstance implements ComputeInstance {
         cx.signal,
       );
       if (res.status === 200 || res.status === 201 || res.status === 202) {
-        const rawSb = unwrapSandbox(res.json<unknown>());
-        if (!rawSb) throw new OutcomeUnknown("restore", "boat.dev returned an empty sandbox body on restore");
+        const raw = parseUpstreamJson<unknown>(res, {
+          provider: "boat",
+          action: "restore",
+          resource: targetName,
+          isWrite: true,
+        });
+        const rawSb = unwrapSandbox(raw);
+        if (!rawSb || typeof rawSb.state !== "string") {
+          throw invalidUpstreamEnvelope(res, "sandbox object with string id, name, and state", {
+            provider: "boat",
+            action: "restore",
+            resource: targetName,
+            isWrite: true,
+          });
+        }
         const { resource, native } = await this.settleAndEnrich(rawSb, labels, cx.signal, undefined, cx.key);
         return { action: "restore", capture: request.capture, resource, repeated: isReplayed(res), native };
       }
@@ -1217,8 +1402,21 @@ class BoatInstance implements ComputeInstance {
 
     const res = await this.sendWrite("restore", cx.key, "POST", `/saved-snapshots/${encodeURIComponent(request.capture)}/restore`, { name: targetName, in_place: true, generation }, cx.signal);
     if (res.status === 200 || res.status === 201) {
-      const sb = unwrapSandbox(res.json<unknown>()) ?? existing!;
-      return { action: "restore", capture: request.capture, resource: sandboxToResource(sb, this.defaultMemMiB), repeated: isReplayed(res), native: sb as unknown as JsonValue };
+      const raw = parseUpstreamJson<unknown>(res, {
+        provider: "boat",
+        action: "restore",
+        resource: targetName,
+        isWrite: true,
+      });
+      const unwrapped = unwrapSandbox(raw);
+      const sb = unwrapped && typeof unwrapped.state === "string" ? unwrapped : existing!;
+      return {
+        action: "restore",
+        capture: request.capture,
+        resource: sandboxToResource(sb, this.defaultMemMiB),
+        repeated: isReplayed(res),
+        native: sanitizeSandboxForReceipt(sb),
+      };
     }
     const errBody = parseError(res);
     if (res.status === 409 && errBody.error === "generation_changed") {
@@ -1251,7 +1449,7 @@ class BoatInstance implements ComputeInstance {
         capture: snap?.name ?? ref.capture,
         resource: await this.resolveCaptureResource(ref.resource, ref.resource, 0, cx.signal),
         repeated: true,
-        native: (snap ?? prev.operation.response) as unknown as JsonValue,
+        native: sanitizeSandboxForReceipt(snap ?? prev.operation.response),
       };
     }
 
@@ -1265,14 +1463,19 @@ class BoatInstance implements ComputeInstance {
 
     const res = await this.sendWrite("retire", cx.key, "DELETE", `/saved-snapshots/${encodeURIComponent(ref.capture)}`, undefined, cx.signal);
     if (res.status === 200 || res.status === 202) {
-      const body = res.json<unknown>();
+      const body = parseUpstreamJson<unknown>(res, {
+        provider: "boat",
+        action: "retire",
+        resource: ref.capture,
+        isWrite: true,
+      });
       const snap = unwrapSavedSnapshot(body);
       return {
         action: "retire",
         capture: snap?.name ?? ref.capture,
         resource: await this.resolveCaptureResource(ref.resource, ref.resource, 0, cx.signal),
         repeated: isReplayed(res),
-        native: (snap ?? body) as unknown as JsonValue,
+        native: sanitizeSandboxForReceipt(snap ?? body),
       };
     }
     const errBody = parseError(res);
@@ -1309,7 +1512,13 @@ class BoatInstance implements ComputeInstance {
               attempted.request.generation ?? 1,
               cx.signal,
             );
-            return FoundResult.completedCaptured({ action: "checkpoint", capture: snap.name, resource, repeated: true, native: snap as unknown as JsonValue });
+            return FoundResult.completedCaptured({
+              action: "checkpoint",
+              capture: snap.name,
+              resource,
+              repeated: true,
+              native: sanitizeSandboxForReceipt(snap),
+            });
           }
           return FoundResult.absent(`boat.dev holds no saved snapshot ${snapName}`);
         } catch {
@@ -1333,27 +1542,64 @@ class BoatInstance implements ComputeInstance {
       case "allocate":
       case "delete": {
         const sb = unwrapSandbox(op.response)!;
-        return FoundResult.completedAllocated({ action: attempted.verb === "allocate" ? "create" : "delete", resource: sandboxToResource(sb, this.defaultMemMiB), repeated: true, native: sb as unknown as JsonValue });
+        return FoundResult.completedAllocated({
+          action: attempted.verb === "allocate" ? "create" : "delete",
+          resource: sandboxToResource(sb, this.defaultMemMiB),
+          repeated: true,
+          native: sanitizeSandboxForReceipt(sb),
+        });
       }
       case "start":
       case "stop": {
         const payload = op.response as { sandbox: BoatSandbox; changed: boolean };
-        return FoundResult.completedMoved({ action: attempted.verb, resource: sandboxToResource(payload.sandbox, this.defaultMemMiB), changed: payload.changed, repeated: true, native: payload as unknown as JsonValue });
+        return FoundResult.completedMoved({
+          action: attempted.verb,
+          resource: sandboxToResource(payload.sandbox, this.defaultMemMiB),
+          changed: payload.changed,
+          repeated: true,
+          native: sanitizeSandboxForReceipt(payload),
+        });
       }
       case "run": {
-        const ran = op.response as { exitCode?: number; exit_code?: number; status?: number };
-        const status = ran.exitCode ?? ran.exit_code ?? ran.status ?? 0;
-        return FoundResult.completedReceipt({ provider: this.instanceId, native: ran as unknown as JsonValue, output: { status }, summary: `exec ${attempted.request.machine} exited ${status}` });
+        const ran =
+          op.response && typeof op.response === "object"
+            ? (op.response as { exitCode?: unknown; exit_code?: unknown; status?: unknown; signal?: unknown })
+            : undefined;
+        const rawExit = ran?.exitCode !== undefined ? ran.exitCode : ran?.exit_code !== undefined ? ran.exit_code : ran?.status;
+        let status: number;
+        try {
+          status = requireExitStatus(rawExit, "boat lookup exec", { signal: ran?.signal });
+        } catch (err) {
+          return FoundResult.unknown(err instanceof Error ? err.message : String(err));
+        }
+        return FoundResult.completedReceipt({
+          provider: this.instanceId,
+          native: sanitizeSandboxForReceipt(ran),
+          output: { status },
+          summary: `exec ${attempted.request.machine} exited ${status}`,
+        });
       }
       case "capture": {
         const snap = unwrapSavedSnapshot(op.response)!;
         const targetName = snap.sandbox_name ?? attempted.request.resource;
         const resource = await this.resolveCaptureResource(targetName, snap.sourceSandboxId ?? snap.sandbox_id ?? targetName, 0, cx.signal);
-        return FoundResult.completedCaptured({ action: "checkpoint", capture: snap.name, resource, repeated: true, native: snap as unknown as JsonValue });
+        return FoundResult.completedCaptured({
+          action: "checkpoint",
+          capture: snap.name,
+          resource,
+          repeated: true,
+          native: sanitizeSandboxForReceipt(snap),
+        });
       }
       case "restore": {
         const sb = unwrapSandbox(op.response)!;
-        return FoundResult.completedCaptured({ action: "restore", capture: attempted.request.capture, resource: sandboxToResource(sb, this.defaultMemMiB), repeated: true, native: sb as unknown as JsonValue });
+        return FoundResult.completedCaptured({
+          action: "restore",
+          capture: attempted.request.capture,
+          resource: sandboxToResource(sb, this.defaultMemMiB),
+          repeated: true,
+          native: sanitizeSandboxForReceipt(sb),
+        });
       }
       case "retire": {
         const snap = unwrapSavedSnapshot(op.response);
@@ -1362,7 +1608,7 @@ class BoatInstance implements ComputeInstance {
           capture: snap?.name ?? attempted.request.capture,
           resource: { id: attempted.request.resource, name: attempted.request.resource, generation: 0, state: State.stopped(), platform: { os: "linux", arch: "amd64" }, memory_mib: this.defaultMemMiB, actions: ["start", "stop"] },
           repeated: true,
-          native: (snap ?? op.response) as unknown as JsonValue,
+          native: sanitizeSandboxForReceipt(snap ?? op.response),
         });
       }
     }
@@ -1375,7 +1621,7 @@ class BoatInstance implements ComputeInstance {
       const body = parseError(res);
       throw new Error(body.message ?? body.error ?? `GET /limits failed with HTTP ${res.status}`);
     }
-    const lim = res.json<{
+    const lim = parseUpstreamJson<{
       overagePrices?: { vmHourDollars?: number; savedSnapshotDayDollars?: number };
       wallet?: { balanceDollars?: number };
       sandboxPlanDollars?: number;
@@ -1392,13 +1638,17 @@ class BoatInstance implements ComputeInstance {
         day?: { used: number; limit: number; remaining?: number };
       };
       machineTypes?: Array<{ type: string; available: boolean; reason?: string | null }>;
-    }>();
+    }>(res, { provider: "boat", action: "inventory", isWrite: false });
 
     let savedSnapCount = 0;
     try {
       const snapsRes = await this.net.http(DESTINATION, { method: "GET", path: "/saved-snapshots", signal: cx.signal });
       if (snapsRes.status === 200) {
-        const sj = snapsRes.json<{ snapshots?: unknown[] }>();
+        const sj = parseUpstreamJson<{ snapshots?: unknown[] }>(snapsRes, {
+          provider: "boat",
+          action: "inventory",
+          isWrite: false,
+        });
         savedSnapCount = Array.isArray(sj.snapshots) ? sj.snapshots.length : 0;
       }
     } catch {
@@ -1481,7 +1731,12 @@ class BoatInstance implements ComputeInstance {
     if (res.status < 200 || res.status >= 300) {
       throw new Refusal(Reason.SW_PROVIDER_FAILED, `boat.dev /host returned HTTP ${res.status}`).withAction("preview").withResource(machine);
     }
-    const payload = res.json<{ url?: string; host?: { url?: string }; hostedUrl?: string }>();
+    const payload = parseUpstreamJson<{ url?: string; host?: { url?: string }; hostedUrl?: string }>(res, {
+      provider: "boat",
+      action: "preview",
+      resource: machine,
+      isWrite: true,
+    });
     const rawUrl = payload.url ?? payload.host?.url ?? payload.hostedUrl;
     if (typeof rawUrl !== "string" || rawUrl.length === 0) {
       throw new Refusal(Reason.SW_PROVIDER_FAILED, `boat.dev /host returned no preview URL`).withAction("preview").withResource(machine);

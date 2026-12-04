@@ -31,6 +31,7 @@ import {
   readForgeMeta,
   Reason,
   Refusal,
+  requireExitStatus,
   scopeCapture,
   shellQuote,
   State,
@@ -658,7 +659,7 @@ class ModalInstance implements ComputeInstance {
       if (mapped instanceof OutcomeUnknown) throw mapped;
       throw new OutcomeUnknown("exec", mapped.message);
     }
-    const ran = parseUpstreamJson<{ exitCode?: number; stdout_b64?: string; stderr_b64?: string }>(res, {
+    const ran = parseUpstreamJson<{ exitCode?: unknown; signal?: unknown; stdout_b64?: string; stderr_b64?: string }>(res, {
       provider: "modal",
       action: "exec",
       resource: request.machine,
@@ -666,7 +667,7 @@ class ModalInstance implements ComputeInstance {
     });
     if (ran.stdout_b64) await output.stdout(Buffer.from(ran.stdout_b64, "base64"));
     if (ran.stderr_b64) await output.stderr(Buffer.from(ran.stderr_b64, "base64"));
-    return Ran.exited(ran.exitCode ?? 0);
+    return Ran.exited(requireExitStatus(ran.exitCode, "modal /exec", { signal: ran.signal }));
   }
 
   async capture(cx: EffectContext, target: Target): Promise<CaptureReceipt> {

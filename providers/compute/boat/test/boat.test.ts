@@ -13,6 +13,7 @@ import {
   SW_META_OWNER_DAEMON,
   SW_META_REAP_ACTION,
   formatEconomicsSummary,
+  OutcomeUnknown,
   selectPriceTier,
   type HttpResponse,
   type Net,
@@ -1090,5 +1091,213 @@ describe("provider-boat manifest and configuration", () => {
     );
     expect(preview.url).toBe("https://bx-3000.on.boat.dev");
     expect(seenHostHeaders[0]?.["Idempotency-Key"]).toBe("preview:boat-h:bx_tok:3000");
+  });
+
+  test("G06: run() and lookup() never coerce null/missing/non-integer exit status to 0", async () => {
+    const mk = (status: number, body: unknown): HttpResponse => {
+      const text = JSON.stringify(body);
+      return {
+        status,
+        headers: [],
+        body: new TextEncoder().encode(text),
+        text: () => text,
+        json: <T>() => JSON.parse(text) as T,
+        header: () => undefined,
+      };
+    };
+    const app = createBoatProvider();
+    const clock = { now: () => new Date("2026-12-04T00:00:00Z"), isManual: () => true };
+
+    for (const badBody of [
+      { exitCode: null, stdout: "partial\n", stderr: "" },
+      { stdout: "partial\n", stderr: "" },
+      { exitCode: "3", stdout: "", stderr: "" },
+      { exitCode: 3.7, stdout: "", stderr: "" },
+    ]) {
+      const fakeNet = {
+        async http(_d: string, req: { method: string; path: string }): Promise<HttpResponse> {
+          if (req.method === "GET" && req.path.startsWith("/sandboxes")) {
+            return mk(200, {
+              sandboxes: [{ id: "bx_1", name: "m1", state: "running", labels: { "sw.instance": "boat" } }],
+            });
+          }
+          if (req.method === "GET" && req.path.startsWith("/operations/")) {
+            return mk(200, { key: "k-lookup", method: "POST", path: "/sandboxes/bx_1/commands", status: 200, response: badBody });
+          }
+          return mk(200, badBody);
+        },
+      } as unknown as Net;
+      const inst = await app.spec.configure({}, { instance: "boat", clock, net: fakeNet });
+      await expect(
+        inst.run!(
+          { attempt: { operation: "op-1", restart: 0, fence: 1 }, key: "k-1", daemon: {}, capability: "exec", signal: new AbortController().signal },
+          { machine: "m1", argv: ["true"], dir: "home", timeoutMs: 60_000, timeoutRaw: "PT60S" },
+          { stdout: async () => {}, stderr: async () => {}, truncated: () => {} },
+        ),
+      ).rejects.toBeInstanceOf(OutcomeUnknown);
+
+      const found = await inst.lookup!(
+        { attempt: { operation: "op-1", restart: 0, fence: 1 }, key: "k-lookup", daemon: {}, capability: "exec", signal: new AbortController().signal },
+        { verb: "run", request: { machine: "m1", argv: ["true"], dir: "home", timeoutMs: 60_000, timeoutRaw: "PT60S" } },
+      );
+      expect(found.kind).toBe("unknown");
+    }
+  });
+
+  test("G07: truncated 2xx write bodies and shapeless 202 envelopes throw OutcomeUnknown", async () => {
+    const mkRaw = (status: number, raw: string): HttpResponse => ({
+      status,
+      headers: [],
+      body: new TextEncoder().encode(raw),
+      text: () => raw,
+      json: <T>() => JSON.parse(raw) as T,
+      header: () => undefined,
+    });
+    const app = createBoatProvider();
+    const clock = { now: () => new Date("2026-12-04T00:00:00Z"), isManual: () => true };
+    const cx = (key: string) => ({
+      attempt: { operation: `op-${key}`, restart: 0, fence: 1 },
+      key,
+      daemon: {},
+      capability: "machine",
+      signal: new AbortController().signal,
+      metadata: {},
+    });
+    const stoppedBox = { id: "bx_1", name: "m1", state: "stopped", generation: 3, labels: { "sw.instance": "boat" } };
+
+    // allocate truncated 202
+    {
+      const fakeNet = {
+        async http(_d: string, req: { method: string; path: string }): Promise<HttpResponse> {
+          if (req.method === "GET") return mkRaw(200, JSON.stringify({ sandboxes: [] }));
+          return mkRaw(202, '{"ok":true,"sandbox":{"id":"bx_1"');
+        },
+      } as unknown as Net;
+      const inst = await app.spec.configure({}, { instance: "boat", clock, net: fakeNet });
+      await expect(inst.allocate!(cx("k1"), { name: "m1", spec: {} })).rejects.toBeInstanceOf(OutcomeUnknown);
+    }
+
+    // allocate shapeless 202
+    {
+      const fakeNet = {
+        async http(_d: string, req: { method: string; path: string }): Promise<HttpResponse> {
+          if (req.method === "GET") return mkRaw(200, JSON.stringify({ sandboxes: [] }));
+          return mkRaw(202, JSON.stringify({ ok: true, type: "sandbox.created" }));
+        },
+      } as unknown as Net;
+      const inst = await app.spec.configure({}, { instance: "boat", clock, net: fakeNet });
+      await expect(inst.allocate!(cx("k2"), { name: "m1", spec: {} })).rejects.toBeInstanceOf(OutcomeUnknown);
+    }
+
+    // delete truncated 200
+    {
+      const fakeNet = {
+        async http(_d: string, req: { method: string; path: string }): Promise<HttpResponse> {
+          if (req.method === "GET" && req.path.startsWith("/operations/")) return mkRaw(404, "{}");
+          if (req.method === "GET") return mkRaw(200, JSON.stringify({ sandboxes: [stoppedBox] }));
+          return mkRaw(200, '{"id":"bx_1","name":"m1"');
+        },
+      } as unknown as Net;
+      const inst = await app.spec.configure({}, { instance: "boat", clock, net: fakeNet });
+      await expect(inst.delete!(cx("k3"), { id: "bx_1", generation: 3 })).rejects.toBeInstanceOf(OutcomeUnknown);
+    }
+
+    // start truncated 200
+    {
+      const fakeNet = {
+        async http(_d: string, req: { method: string; path: string }): Promise<HttpResponse> {
+          if (req.method === "GET" && req.path.startsWith("/operations/")) return mkRaw(404, "{}");
+          if (req.method === "GET") return mkRaw(200, JSON.stringify({ sandboxes: [stoppedBox] }));
+          return mkRaw(200, '{"sandbox":{"id":"bx_1"');
+        },
+      } as unknown as Net;
+      const inst = await app.spec.configure({}, { instance: "boat", clock, net: fakeNet });
+      await expect(inst.start!(cx("k4"), { resource: "m1", generation: 3 })).rejects.toBeInstanceOf(OutcomeUnknown);
+    }
+  });
+
+  test("G09: malformed 200 inventory envelope reports unavailable/incomplete instead of complete empty", async () => {
+    const app = createBoatProvider();
+    const clock = { now: () => new Date("2026-12-04T00:00:00Z"), isManual: () => true };
+    for (const body of [{ ok: true, revision: 7 }, { sandboxes: null, revision: 7 }, { sandboxes: ["not-an-object"] }]) {
+      const raw = JSON.stringify(body);
+      const fakeNet = {
+        async http(): Promise<HttpResponse> {
+          return { status: 200, headers: [], body: new TextEncoder().encode(raw), text: () => raw, json: <T>() => JSON.parse(raw) as T, header: () => undefined };
+        },
+      } as unknown as Net;
+      const inst = await app.spec.configure({}, { instance: "boat", clock, net: fakeNet });
+      const page = await inst.list({ instance: "boat", clock, signal: new AbortController().signal }, { names: [] });
+      expect(page.coverage[0]?.status).toBe("unavailable");
+      expect(page.coverage[0]?.complete).toBe(false);
+    }
+  });
+
+  test("G10: _token is stripped across delete, restore, start, and lookup replay receipts", async () => {
+    const mk = (status: number, body: unknown): HttpResponse => {
+      const text = JSON.stringify(body);
+      return {
+        status,
+        headers: [],
+        body: new TextEncoder().encode(text),
+        text: () => text,
+        json: <T>() => JSON.parse(text) as T,
+        header: () => undefined,
+      };
+    };
+    const leaky = {
+      id: "bx_1",
+      name: "boat-s-1",
+      state: "stopped",
+      generation: 3,
+      address: "https://bx-1-3000.on.boat.dev?_token=leak_me",
+      labels: { "sw.instance": "boat-s" },
+    };
+    const fakeNet = {
+      async http(_d: string, req: { method: string; path: string }): Promise<HttpResponse> {
+        if (req.method === "GET" && req.path.startsWith("/sandboxes")) return mk(200, { sandboxes: [leaky] });
+        if (req.method === "GET" && req.path === "/operations/k-del") {
+          return mk(200, { key: "k-del", method: "DELETE", path: "/sandboxes/bx_1", status: 200, response: leaky });
+        }
+        if (req.method === "GET" && req.path === "/operations/k-res") {
+          return mk(200, { key: "k-res", method: "POST", path: "/saved-snapshots/forge-boat-s-abc/restore", status: 200, response: leaky });
+        }
+        if (req.method === "GET" && req.path === "/operations/k-start") {
+          return mk(200, { key: "k-start", method: "POST", path: "/sandboxes/bx_1/resume", status: 200, response: { sandbox: leaky, changed: true } });
+        }
+        if (req.method === "DELETE" && req.path === "/sandboxes/bx_1") {
+          return mk(200, { sandbox: leaky });
+        }
+        return mk(404, {});
+      },
+    } as unknown as Net;
+
+    const app = createBoatProvider();
+    const clock = { now: () => new Date("2026-12-04T00:00:00Z"), isManual: () => true };
+    const inst = await app.spec.configure({}, { instance: "boat-s", clock, net: fakeNet });
+    const cx = (key: string) => ({
+      attempt: { operation: `op-${key}`, restart: 0, fence: 1 },
+      key,
+      daemon: {},
+      capability: "machine",
+      signal: new AbortController().signal,
+    });
+
+    const delReplay = await inst.delete!(cx("k-del"), { id: "bx_1", generation: 3 });
+    const delFresh = await inst.delete!(cx("k-del-fresh"), { id: "bx_1", generation: 3 });
+    const resReplay = await inst.restore!(cx("k-res"), {
+      capture: "forge-boat-s-abc",
+      into: { in_place: { resource: "boat-s-1", generation: 3 } },
+    });
+    const startReplay = await inst.start!(cx("k-start"), { resource: "boat-s-1", generation: 3 });
+    const lookupDel = await inst.lookup!(
+      { attempt: { operation: "op-l", restart: 0, fence: 1 }, key: "k-del", daemon: {}, capability: "delete", signal: new AbortController().signal },
+      { verb: "delete", request: { id: "bx_1", generation: 3 } },
+    );
+
+    for (const item of [delReplay, delFresh, resReplay, startReplay, lookupDel]) {
+      expect(JSON.stringify(item)).not.toContain("leak_me");
+      expect(JSON.stringify(item)).not.toContain("_token");
+    }
   });
 });

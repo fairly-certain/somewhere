@@ -667,4 +667,129 @@ describe("provider-daytona manifest, routing, and economics", () => {
     expect(retired.action).toBe("retire");
     expect(deletedSnapshots).toEqual(["/snapshots/snap-owned"]);
   });
+
+  test("G06: execToolbox rejects null/missing/non-integer exitCode with OutcomeUnknown", async () => {
+    const mk = (status: number, body: unknown): HttpResponse => {
+      const text = JSON.stringify(body);
+      return {
+        status,
+        headers: [],
+        body: new TextEncoder().encode(text),
+        text: () => text,
+        json: <T>() => JSON.parse(text) as T,
+        header: () => undefined,
+      };
+    };
+    const app = createDaytonaProvider();
+    for (const badExec of [{ exitCode: null, result: "" }, { result: "" }, { exitCode: "0", result: "" }, { exitCode: 1.5, result: "" }]) {
+      const net = {
+        async http(dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+          if (dest === "daytona-api" && req.method === "GET" && req.path === "/sandbox") {
+            return mk(200, [{ id: "sb-1", state: "started", labels: { "sw.instance": "dt", "sw.name": "m1" } }]);
+          }
+          return mk(200, badExec);
+        },
+      } as unknown as Net;
+      const inst = await app.spec.configure({}, { instance: "dt", clock: { now: () => new Date(), isManual: () => false }, net });
+      await expect(
+        inst.run!(
+          { attempt: { operation: "op-1", restart: 0, fence: 1 }, key: "k-1", daemon: {}, capability: "exec", signal: new AbortController().signal },
+          { machine: "m1", argv: ["true"], dir: "home", timeoutMs: 30_000, timeoutRaw: "PT30S" },
+          { stdout: async () => {}, stderr: async () => {}, truncated: () => {} },
+        ),
+      ).rejects.toBeInstanceOf(OutcomeUnknown);
+    }
+  });
+
+  test("G07: truncated 200 poll body during allocate/start/stop throws OutcomeUnknown", async () => {
+    const mkRaw = (status: number, raw: string): HttpResponse => ({
+      status,
+      headers: [],
+      body: new TextEncoder().encode(raw),
+      text: () => raw,
+      json: <T>() => JSON.parse(raw) as T,
+      header: () => undefined,
+    });
+    const app = createDaytonaProvider({ pollIntervalMs: 5 });
+    const net = {
+      async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+        if (req.method === "GET" && req.path === "/sandbox") return mkRaw(200, "[]");
+        if (req.method === "GET" && req.path.startsWith("/operations/")) return mkRaw(404, "{}");
+        if (req.method === "POST" && req.path === "/sandbox") {
+          return mkRaw(201, JSON.stringify({ id: "sb-poll", state: "creating", labels: { "sw.instance": "dt", "sw.name": "m1" } }));
+        }
+        if (req.method === "GET" && req.path === "/sandbox/sb-poll") {
+          return mkRaw(200, '{"id":"sb-poll","state":"started"');
+        }
+        return mkRaw(404, "{}");
+      },
+    } as unknown as Net;
+    const inst = await app.spec.configure({}, { instance: "dt", clock: { now: () => new Date(), isManual: () => false }, net });
+    await expect(
+      inst.allocate!(
+        { attempt: { operation: "op-p", restart: 0, fence: 1 }, key: "k-poll", daemon: {}, capability: "create", signal: new AbortController().signal, metadata: {} },
+        { name: "m1", spec: {} },
+      ),
+    ).rejects.toBeInstanceOf(OutcomeUnknown);
+  });
+
+  test("G11: delete replay and lookup re-probe sandbox absence before returning completed", async () => {
+    const mk = (status: number, body: unknown): HttpResponse => {
+      const text = JSON.stringify(body);
+      return {
+        status,
+        headers: [],
+        body: new TextEncoder().encode(text),
+        text: () => text,
+        json: <T>() => JSON.parse(text) as T,
+        header: () => undefined,
+      };
+    };
+    const sb = { id: "sb-stuck", state: "stopped", generation: 1, labels: { "sw.instance": "dt", "sw.name": "m1" } };
+    let stillAlive = true;
+    const opLedger = new Map<string, unknown>();
+    const app = createDaytonaProvider({ pollIntervalMs: 5, deleteWaitTimeoutMs: 40, deleteRetryAfterPolls: 2 });
+    const net = {
+      async http(_dest: string, req: { method: string; path: string; headers?: Record<string, string> }): Promise<HttpResponse> {
+        if (req.method === "GET" && req.path === "/sandbox") {
+          return mk(200, stillAlive ? [sb] : []);
+        }
+        if (req.method === "GET" && req.path === "/sandbox/sb-stuck") {
+          return stillAlive ? mk(200, sb) : mk(404, { message: "not found" });
+        }
+        if (req.method === "DELETE" && req.path === "/sandbox/sb-stuck") {
+          const key = req.headers?.["Idempotency-Key"] ?? "k-del";
+          opLedger.set(key, { key, method: "DELETE", path: "/sandbox/sb-stuck", status: 200, response: sb });
+          return mk(200, sb);
+        }
+        if (req.method === "GET" && req.path.startsWith("/operations/")) {
+          const key = decodeURIComponent(req.path.slice("/operations/".length));
+          const op = opLedger.get(key);
+          return op ? mk(200, op) : mk(404, {});
+        }
+        return mk(404, {});
+      },
+    } as unknown as Net;
+
+    const inst = await app.spec.configure({}, { instance: "dt", clock: { now: () => new Date(), isManual: () => false }, net });
+    const delCx = { attempt: { operation: "op-del", restart: 0, fence: 1 }, key: "k-del", daemon: {}, capability: "delete", signal: new AbortController().signal };
+
+    // 1. Initial delete times out because sandbox remains present.
+    await expect(inst.delete!(delCx, { id: "sb-stuck", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
+
+    // 2. Lookup MUST NOT return completed while sandbox is still present.
+    const foundWhileAlive = await inst.lookup!(delCx, { verb: "delete", request: { id: "sb-stuck", generation: 1 } });
+    expect(foundWhileAlive.kind).toBe("unknown");
+
+    // 3. Replaying delete() while still present MUST NOT return completed.
+    await expect(inst.delete!(delCx, { id: "sb-stuck", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
+
+    // 4. Once sandbox actually disappears, both lookup() and replay delete() confirm completed.
+    stillAlive = false;
+    const foundGone = await inst.lookup!(delCx, { verb: "delete", request: { id: "sb-stuck", generation: 1 } });
+    expect(foundGone.kind).toBe("completed");
+    const delDone = await inst.delete!(delCx, { id: "sb-stuck", generation: 1 });
+    expect(delDone.action).toBe("delete");
+    expect(delDone.repeated).toBe(true);
+  });
 });

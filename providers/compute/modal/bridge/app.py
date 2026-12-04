@@ -350,6 +350,11 @@ def api():
         out = p.stdout.read()
         err = p.stderr.read()
         rc = p.wait()
+        if not isinstance(rc, int) or isinstance(rc, bool):
+            raise HTTPException(
+                status_code=502,
+                detail=f"modal exec did not return an integer exit code (got {rc!r})",
+            )
         return {
             "exitCode": rc,
             "stdout_b64": base64.b64encode(out).decode(),

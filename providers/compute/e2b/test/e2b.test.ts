@@ -429,4 +429,141 @@ describe("provider-e2b manifest, ConnectRPC framing, and lifecycle", () => {
     ).rejects.toBeInstanceOf(OutcomeUnknown);
     expect(postSandboxesCalls).toBe(0);
   });
+
+  test("G06: execEnvd throws OutcomeUnknown on nullExit, noEnd, connectError, endError, string exitCode, or truncated stream", async () => {
+    const mk = (status: number, body: Uint8Array | string): HttpResponse => {
+      const bytes = typeof body === "string" ? new TextEncoder().encode(body) : body;
+      const text = typeof body === "string" ? body : Buffer.from(body).toString("utf8");
+      return { status, headers: [], body: bytes, text: () => text, json: <T>() => JSON.parse(text) as T, header: () => undefined };
+    };
+    const app = createE2bProvider();
+    const streams: Array<[string, Uint8Array]> = [
+      ["nullExit", encodeConnectFrame({ event: { end: { exitCode: null } } })],
+      ["noEnd", encodeConnectFrame({ event: { data: { stdout: Buffer.from("hi").toString("base64") } } })],
+      ["connectError", encodeConnectFrame({ error: { code: "internal", message: "sandbox killed" } }, 0x02)],
+      ["endError", encodeConnectFrame({ event: { end: { exitCode: 0, error: "OOM killed" } } })],
+      ["stringExit", encodeConnectFrame({ event: { end: { exitCode: "3" } } })],
+      ["truncatedFrame", encodeConnectFrame({ event: { end: { exitCode: 0 } } }).slice(0, 8)],
+    ];
+
+    for (const [, streamBody] of streams) {
+      const net = {
+        async http(dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+          if (dest === "e2b-api" && req.method === "GET") {
+            return mk(
+              200,
+              JSON.stringify([
+                { sandboxID: "e2b-1", state: "running", metadata: { "sw.instance": "e2b", "sw.name": "m1" }, envdAccessToken: "tok" },
+              ]),
+            );
+          }
+          return mk(200, streamBody);
+        },
+      } as unknown as Net;
+      const inst = await app.spec.configure({}, { instance: "e2b", clock: { now: () => new Date(), isManual: () => false }, net });
+      await expect(
+        inst.run!(
+          { attempt: { operation: "op-1", restart: 0, fence: 1 }, key: "k-1", daemon: {}, capability: "exec", signal: new AbortController().signal },
+          { machine: "m1", argv: ["true"], dir: "home", timeoutMs: 30_000, timeoutRaw: "PT30S" },
+          { stdout: async () => {}, stderr: async () => {}, truncated: () => {} },
+        ),
+      ).rejects.toBeInstanceOf(OutcomeUnknown);
+    }
+  });
+
+  test("G12: in-place restore recovers via -del operation ledger when retry follows pre-DELETE + create 5xx", async () => {
+    const mk = (status: number, body: unknown): HttpResponse => {
+      const text = JSON.stringify(body);
+      return {
+        status,
+        headers: [],
+        body: new TextEncoder().encode(text),
+        text: () => text,
+        json: <T>() => JSON.parse(text) as T,
+        header: () => undefined,
+      };
+    };
+    const sandboxes = new Map<string, Record<string, unknown>>([
+      [
+        "e2b-old",
+        {
+          sandboxID: "e2b-old",
+          templateID: "base",
+          state: "paused",
+          generation: 1,
+          metadata: { "sw.instance": "e2b-r", "sw.name": "m-inplace" },
+        },
+      ],
+    ]);
+    const ops = new Map<string, Record<string, unknown>>();
+    let failCreate = true;
+    let createPosts = 0;
+    let seenPreserveId: string | undefined;
+
+    const net = {
+      async http(_dest: string, req: { method: string; path: string; headers?: Record<string, string>; json?: Record<string, unknown> }): Promise<HttpResponse> {
+        if (req.method === "GET" && req.path.startsWith("/operations/")) {
+          const key = decodeURIComponent(req.path.slice("/operations/".length));
+          const op = ops.get(key);
+          return op ? mk(200, op) : mk(404, {});
+        }
+        if (req.method === "GET" && (req.path.startsWith("/v2/sandboxes") || req.path === "/sandboxes")) {
+          return mk(200, [...sandboxes.values()]);
+        }
+        if (req.method === "DELETE" && req.path === "/sandboxes/e2b-old") {
+          const old = sandboxes.get("e2b-old");
+          sandboxes.delete("e2b-old");
+          const key = req.headers?.["Idempotency-Key"];
+          if (key) ops.set(key, { key, method: "DELETE", path: "/sandboxes/e2b-old", status: 200, response: old ?? {} });
+          return mk(204, {});
+        }
+        if (req.method === "POST" && req.path === "/sandboxes") {
+          createPosts++;
+          seenPreserveId = typeof req.json?.preserveId === "string" ? req.json.preserveId : undefined;
+          if (failCreate) {
+            failCreate = false;
+            return mk(500, { error: "create exploded" });
+          }
+          const created = {
+            sandboxID: seenPreserveId ?? "e2b-new",
+            templateID: String(req.json?.templateID ?? "snap-retry"),
+            state: "paused",
+            generation: 2,
+            metadata: req.json?.metadata ?? {},
+          };
+          sandboxes.set(created.sandboxID, created);
+          const key = req.headers?.["Idempotency-Key"];
+          if (key) ops.set(key, { key, method: "POST", path: "/sandboxes", status: 201, response: created });
+          return mk(201, created);
+        }
+        return mk(404, {});
+      },
+    } as unknown as Net;
+
+    const app = createE2bProvider();
+    const clock = { now: () => new Date("2026-12-04T00:00:00Z"), isManual: () => true };
+    const cx = {
+      attempt: { operation: "op-r", restart: 0, fence: 1 },
+      key: "k-r-retry",
+      daemon: {},
+      capability: "restore",
+      signal: new AbortController().signal,
+    };
+    const req = { capture: "e2b-r::snap-retry", into: { in_place: { resource: "m-inplace", generation: 1 } } } as const;
+
+    // Attempt 1: DELETE succeeds, create POST returns 500 -> OutcomeUnknown.
+    const inst1 = await app.spec.configure({ template: "base" }, { instance: "e2b-r", clock, net });
+    await expect(inst1.restore!(cx, req)).rejects.toBeInstanceOf(OutcomeUnknown);
+    expect(sandboxes.has("e2b-old")).toBe(false);
+    expect(createPosts).toBe(1);
+
+    // Attempt 2 on a fresh instance (simulating process restart!) under the same cx.key recovers via `${cx.key}-del`.
+    const inst2 = await app.spec.configure({ template: "base" }, { instance: "e2b-r", clock, net });
+    const receipt = await inst2.restore!(cx, req);
+    expect(receipt.action).toBe("restore");
+    expect(receipt.resource.id).toBe("e2b-old");
+    expect(seenPreserveId).toBe("e2b-old");
+    expect(createPosts).toBe(2);
+    expect(sandboxes.has("e2b-old")).toBe(true);
+  });
 });

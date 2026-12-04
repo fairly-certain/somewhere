@@ -392,4 +392,45 @@ describe("provider-modal manifest, bridge lifecycle, and economics", () => {
     expect(startPayloadSeen).toEqual({ encrypted_ports: [30000], timeout_seconds: 300 });
     expect(started.resource.address).toBe("https://restored-tunnel.w.modal.host");
   });
+
+  test("G06: run() rejects null, omitted, string, and float exitCode with OutcomeUnknown", async () => {
+    const mk = (status: number, body: unknown): HttpResponse => {
+      const text = JSON.stringify(body);
+      return {
+        status,
+        headers: [],
+        body: new TextEncoder().encode(text),
+        text: () => text,
+        json: <T>() => JSON.parse(text) as T,
+        header: () => undefined,
+      };
+    };
+    const app = createModalProvider();
+    for (const badExec of [
+      { exitCode: null, stdout_b64: "", stderr_b64: "" },
+      { stdout_b64: "", stderr_b64: "" },
+      { exitCode: "3", stdout_b64: "", stderr_b64: "" },
+      { exitCode: 3.7, stdout_b64: "", stderr_b64: "" },
+    ]) {
+      const net = {
+        async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+          if (req.method === "GET" && req.path.startsWith("/v1/sandboxes")) {
+            return mk(200, { sandboxes: [{ id: "sb-m-1", name: "m1", state: "running", labels: { "sw.instance": "modal" } }] });
+          }
+          return mk(200, badExec);
+        },
+      } as unknown as Net;
+      const inst = await app.spec.configure(
+        {},
+        { instance: "modal", clock: { now: () => new Date(), isManual: () => false }, net },
+      );
+      await expect(
+        inst.run!(
+          { attempt: { operation: "op-1", restart: 0, fence: 1 }, key: "k-1", daemon: {}, capability: "exec", signal: new AbortController().signal },
+          { machine: "m1", argv: ["true"], dir: "home", timeoutMs: 30_000, timeoutRaw: "PT30S" },
+          { stdout: async () => {}, stderr: async () => {}, truncated: () => {} },
+        ),
+      ).rejects.toBeInstanceOf(OutcomeUnknown);
+    }
+  });
 });

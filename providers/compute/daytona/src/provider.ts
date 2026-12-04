@@ -32,6 +32,7 @@ import {
   readForgeMeta,
   Reason,
   Refusal,
+  requireExitStatus,
   shellQuote,
   sleepAbortable,
   State,
@@ -250,7 +251,11 @@ class DaytonaInstance implements ComputeInstance {
     try {
       const res = await this.net.http(DEST_API, { method: "GET", path: "/organizations", timeoutMs: 10_000, signal: cx.signal });
       if (res.status === 200) {
-        const raw = res.json<Array<{ id?: string }> | { id?: string; items?: Array<{ id?: string }>; organizations?: Array<{ id?: string }> }>();
+        const raw = parseUpstreamJson<Array<{ id?: string }> | { id?: string; items?: Array<{ id?: string }>; organizations?: Array<{ id?: string }> }>(res, {
+          provider: "daytona",
+          action: "inventory",
+          isWrite: false,
+        });
         const first = Array.isArray(raw) ? raw[0] : Array.isArray(raw.items) ? raw.items[0] : Array.isArray(raw.organizations) ? raw.organizations[0] : raw;
         const orgId = first?.id?.trim();
         if (orgId) return { kind: "daytona", accountId: orgId };
@@ -373,37 +378,63 @@ class DaytonaInstance implements ComputeInstance {
   private async probeSandbox(
     id: string,
     signal?: AbortSignal,
+    opts?: { isWrite?: boolean; action?: string },
   ): Promise<{ kind: "absent" } | { kind: "present"; sandbox: DaytonaSandbox } | { kind: "transient"; status: number }> {
     const res = await this.net.http(DEST_API, { method: "GET", path: `/sandbox/${encodeURIComponent(id)}`, signal });
     if (res.status === 401) throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "Daytona rejected DAYTONA_API_KEY (401)");
     if (res.status === 404) return { kind: "absent" };
-    if (res.status === 200) return { kind: "present", sandbox: res.json<DaytonaSandbox>() };
+    if (res.status === 200) {
+      const sandbox = parseUpstreamJson<DaytonaSandbox>(res, {
+        provider: "daytona",
+        action: opts?.action ?? "inventory",
+        resource: id,
+        isWrite: opts?.isWrite ?? false,
+      });
+      if (!sandbox || typeof sandbox !== "object" || typeof sandbox.id !== "string") {
+        throw invalidUpstreamEnvelope(res, "sandbox object with string id", {
+          provider: "daytona",
+          action: opts?.action ?? "inventory",
+          resource: id,
+          isWrite: opts?.isWrite ?? false,
+        });
+      }
+      return { kind: "present", sandbox };
+    }
     return { kind: "transient", status: res.status };
   }
 
-  private async getSandbox(id: string, signal?: AbortSignal): Promise<DaytonaSandbox | undefined> {
-    const probe = await this.probeSandbox(id, signal);
+  private async getSandbox(
+    id: string,
+    signal?: AbortSignal,
+    opts?: { isWrite?: boolean; action?: string },
+  ): Promise<DaytonaSandbox | undefined> {
+    const probe = await this.probeSandbox(id, signal, opts);
     return probe.kind === "present" ? probe.sandbox : undefined;
   }
 
-  private async waitSettled(sb: DaytonaSandbox, signal?: AbortSignal): Promise<DaytonaSandbox> {
+  private async waitSettled(sb: DaytonaSandbox, signal?: AbortSignal, action = "create"): Promise<DaytonaSandbox> {
     let current = sb;
     const deadline = Date.now() + 120_000;
     while (mapDaytonaState(current.state).kind === "moving" && Date.now() < deadline) {
       await sleepAbortable(this.pollIntervalMs, signal);
-      const refreshed = await this.getSandbox(current.id, signal);
+      const refreshed = await this.getSandbox(current.id, signal, { isWrite: true, action });
       if (refreshed) current = refreshed;
     }
     return current;
   }
 
-  private async waitState(sb: DaytonaSandbox, want: "running" | "stopped", signal?: AbortSignal): Promise<DaytonaSandbox> {
+  private async waitState(
+    sb: DaytonaSandbox,
+    want: "running" | "stopped",
+    signal?: AbortSignal,
+    action: LifecycleAction = want === "running" ? "start" : "stop",
+  ): Promise<DaytonaSandbox> {
     let current = sb;
     const deadline = Date.now() + 120_000;
     while (mapDaytonaState(current.state).kind !== want && Date.now() < deadline) {
       if (mapDaytonaState(current.state).kind === "broken") break;
       await sleepAbortable(this.pollIntervalMs, signal);
-      const refreshed = await this.getSandbox(current.id, signal);
+      const refreshed = await this.getSandbox(current.id, signal, { isWrite: true, action });
       if (refreshed) current = refreshed;
     }
     return current;
@@ -421,7 +452,7 @@ class DaytonaInstance implements ComputeInstance {
       let goneFromGet = false;
       let presentState: string | undefined;
       try {
-        const probe = await this.probeSandbox(id, signal);
+        const probe = await this.probeSandbox(id, signal, { isWrite: true, action: "delete" });
         if (probe.kind === "absent") goneFromGet = true;
         else if (probe.kind === "present") {
           presentState = (probe.sandbox.state ?? "").toLowerCase();
@@ -478,7 +509,11 @@ class DaytonaInstance implements ComputeInstance {
       try {
         const res = await this.net.http(DEST_API, { method: "GET", path: `/sandbox/${encodeURIComponent(sb.id)}/ports/${port}/preview-url`, signal });
         if (res.status === 200) {
-          const data = res.json<{ url?: string; token?: string }>();
+          const data = parseUpstreamJson<{ url?: string; token?: string }>(res, {
+            provider: "daytona",
+            action: "preview",
+            isWrite: false,
+          });
           if (typeof data.url === "string" && data.url.length > 0) {
             out.push({ port, url: data.url.replace(/\/+$/, ""), token_protected: Boolean(data.token) });
           }
@@ -624,6 +659,7 @@ class DaytonaInstance implements ComputeInstance {
           .withAction("delete")
           .withResource(request.id);
       }
+      await this.waitDeleted(sb.id, cx.key, cx.signal);
       return { action: "delete", resource: sandboxToResource(sb, this.defaultMemMiB), repeated: true, native: sb as unknown as JsonValue };
     }
 
@@ -635,7 +671,7 @@ class DaytonaInstance implements ComputeInstance {
         .withResource(request.id);
     }
     if (mapDaytonaState(target.state).kind !== "stopped" && mapDaytonaState(target.state).kind !== "broken") {
-      const fresh = await this.getSandbox(target.id, cx.signal);
+      const fresh = await this.getSandbox(target.id, cx.signal, { isWrite: true, action: "delete" });
       if (fresh) target = fresh;
     }
     const targetName = sandboxForgeName(target);
@@ -823,13 +859,14 @@ class DaytonaInstance implements ComputeInstance {
       outErr.httpStatus = res.status;
       throw outErr;
     }
-    const body = parseUpstreamJson<{ exitCode?: number; result?: string; stdout?: string; stderr?: string }>(res, {
+    const body = parseUpstreamJson<{ exitCode?: unknown; signal?: unknown; result?: string; stdout?: string; stderr?: string }>(res, {
       provider: "daytona",
       action: "exec",
       resource: machineName ?? sandboxId,
       isWrite: true,
     });
-    return { exitCode: body.exitCode ?? 0, result: body.result ?? "", stdout: body.stdout, stderr: body.stderr };
+    const exitCode = requireExitStatus(body.exitCode, "daytona toolbox exec", { signal: body.signal });
+    return { exitCode, result: body.result ?? "", stdout: body.stdout, stderr: body.stderr };
   }
 
   async run(cx: EffectContext, request: RunRequest, output: RunOutputWriter): Promise<RanResult> {
@@ -1177,10 +1214,35 @@ class DaytonaInstance implements ComputeInstance {
         : FoundResult.absent(`Daytona refused ${op.method} ${op.path} with HTTP ${op.status}`);
     }
     switch (attempted.verb) {
-      case "allocate":
+      case "allocate": {
+        const sb = op.response as DaytonaSandbox;
+        return FoundResult.completedAllocated({ action: "create", resource: sandboxToResource(sb, this.defaultMemMiB), repeated: true, native: sb as unknown as JsonValue });
+      }
       case "delete": {
         const sb = op.response as DaytonaSandbox;
-        return FoundResult.completedAllocated({ action: attempted.verb === "allocate" ? "create" : "delete", resource: sandboxToResource(sb, this.defaultMemMiB), repeated: true, native: sb as unknown as JsonValue });
+        const targetId = sb?.id ?? attempted.request.id;
+        try {
+          const probe = await this.probeSandbox(targetId, cx.signal, { isWrite: false, action: "delete" });
+          if (probe.kind === "present" && !isDestroyedState(probe.sandbox.state)) {
+            return FoundResult.unknown(
+              `Daytona sandbox ${targetId} is still present in state ${probe.sandbox.state} after DELETE`,
+            );
+          }
+          if (probe.kind === "transient") {
+            return FoundResult.unknown(
+              `could not confirm Daytona sandbox ${targetId} deletion (GET /sandbox/${targetId} returned HTTP ${probe.status})`,
+            );
+          }
+          const stillListed = (await this.listSandboxes(cx.signal)).sandboxes.some((s) => s.id === targetId);
+          if (stillListed) {
+            return FoundResult.unknown(`Daytona sandbox ${targetId} is still listed in inventory after DELETE`);
+          }
+        } catch (err) {
+          return FoundResult.unknown(
+            `could not confirm Daytona sandbox ${targetId} deletion: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        return FoundResult.completedAllocated({ action: "delete", resource: sandboxToResource(sb, this.defaultMemMiB), repeated: true, native: sb as unknown as JsonValue });
       }
       case "start":
       case "stop": {
@@ -1246,7 +1308,12 @@ class DaytonaInstance implements ComputeInstance {
     if (res.status < 200 || res.status >= 300) {
       throw new Refusal(Reason.SW_PROVIDER_FAILED, `Daytona preview-url returned HTTP ${res.status}`).withAction("preview").withResource(machine);
     }
-    const parsed = res.json<{ url?: string; token?: string }>();
+    const parsed = parseUpstreamJson<{ url?: string; token?: string }>(res, {
+      provider: "daytona",
+      action: "preview",
+      resource: machine,
+      isWrite: false,
+    });
     if (!parsed.url) {
       throw new Refusal(Reason.SW_PROVIDER_FAILED, `Daytona preview-url returned no url`).withAction("preview").withResource(machine);
     }

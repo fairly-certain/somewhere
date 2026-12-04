@@ -19,6 +19,7 @@ import {
   SW_META_MANAGED,
   SW_META_OWNER_DAEMON,
   SW_META_REAP_ACTION,
+  OutcomeUnknown,
   type AllocateContext,
   type EffectContext,
   type HttpResponse,
@@ -1104,5 +1105,84 @@ describe("provider-exe manifest, framing, and lifecycle", () => {
     } finally {
       mock.stop();
     }
+  });
+
+  test("G06: unframed, truncated, empty-exit, or non-numeric SSH exec responses throw OutcomeUnknown (never exit 0)", async () => {
+    const VM = { vm_name: "box-a", status: "running", generation: 1, comment: "fg|v1|exe|att-1|box-a", tags: [], region: "fra" };
+    const frame = (marker: string, out: Buffer, code: string | number) =>
+      `<<FG_OUT_S_${marker}>>${out.toString("base64")}<<FG_OUT_E_${marker}>>` +
+      `<<FG_ERR_S_${marker}>><<FG_ERR_E_${marker}>><<FG_EXIT_${marker}:${code}>>`;
+
+    const cases: Array<[string, string]> = [
+      ["unframed ssh error", "ssh: connect to host box-a port 22: Connection refused\n"],
+      ["truncated frame", frame("m1", Buffer.from("x".repeat(200)), 7).slice(0, 40)],
+      ["empty exit marker", frame("m1", Buffer.from("partial"), "")],
+      ["non-numeric exit marker", frame("m1", Buffer.alloc(0), "boom")],
+    ];
+
+    const app = createExeProvider();
+    for (const [, sshBody] of cases) {
+      let truncatedCalled = false;
+      const net = {
+        async http(_d: string, o: { path: string; body?: string | Uint8Array }): Promise<HttpResponse> {
+          const body = typeof o.body === "string" ? o.body : Buffer.from(o.body ?? "").toString();
+          if (o.path.startsWith("/v1/operations/")) return makeFakeHttpResponse(404, '{"revision":1}');
+          if (body.startsWith("ls --json")) return makeFakeHttpResponse(200, JSON.stringify({ vms: [VM] }));
+          if (body.startsWith("ssh ")) return makeFakeHttpResponse(200, sshBody);
+          return makeFakeHttpResponse(200, "{}");
+        },
+      } as unknown as Net;
+      const inst = await app.spec.configure({ region: "fra" }, makeSetupCtx("exe", net));
+      await expect(
+        inst.run!(
+          makeEffectCtx("m1"),
+          { machine: "box-a", argv: ["true"], dir: "home", env: {}, timeoutMs: 5000, timeoutRaw: "PT5S" },
+          {
+            stdout: async () => {},
+            stderr: async () => {},
+            truncated: () => {
+              truncatedCalled = true;
+            },
+          },
+        ),
+      ).rejects.toBeInstanceOf(OutcomeUnknown);
+      if (!sshBody.includes("<<FG_EXIT_")) {
+        expect(truncatedCalled).toBe(true);
+      }
+    }
+  });
+
+  test("G07: truncated/empty/HTML 2xx write bodies on allocate, capture, and restore throw OutcomeUnknown", async () => {
+    const VM = { vm_name: "box-a", status: "running", generation: 1, comment: "fg|v1|exe|att-1|box-a", tags: [], region: "fra" };
+    const app = createExeProvider();
+    const makeInst = async (writeBody: string, vms: unknown[] = [VM], cfg: Record<string, unknown> = { region: "fra" }) => {
+      const net = {
+        async http(_d: string, o: { path: string; body?: string | Uint8Array }): Promise<HttpResponse> {
+          const body = typeof o.body === "string" ? o.body : Buffer.from(o.body ?? "").toString();
+          if (o.path.startsWith("/v1/operations/")) return makeFakeHttpResponse(404, '{"revision":1}');
+          if (body.startsWith("ls --json")) return makeFakeHttpResponse(200, JSON.stringify({ vms }));
+          if (body.startsWith("new ") || body.startsWith("cp ")) return makeFakeHttpResponse(200, writeBody);
+          return makeFakeHttpResponse(200, "{}");
+        },
+      } as unknown as Net;
+      return app.spec.configure(cfg, makeSetupCtx("exe", net));
+    };
+
+    const allocCtx = (key: string): AllocateContext => ({
+      ...makeEffectCtx(key),
+      metadata: {},
+    });
+
+    await expect((await makeInst('{"vm_name": "fg-box')).allocate!(allocCtx("k1"), { name: "w-box", spec: {} })).rejects.toBeInstanceOf(OutcomeUnknown);
+    await expect((await makeInst("")).allocate!(allocCtx("k2"), { name: "w-box", spec: {} })).rejects.toBeInstanceOf(OutcomeUnknown);
+    await expect((await makeInst("<html>502</html>")).allocate!(allocCtx("k3"), { name: "w-box", spec: {} })).rejects.toBeInstanceOf(OutcomeUnknown);
+    await expect((await makeInst('{"vm_name": "fg-clone', [VM], { region: "fra", from: "seed" })).allocate!(allocCtx("k4"), { name: "w-box", spec: {} })).rejects.toBeInstanceOf(OutcomeUnknown);
+    await expect((await makeInst('{"vm_name": "fgsnap', [{ ...VM, status: "paused" }])).capture!(makeEffectCtx("k5"), { resource: "box-a", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
+    await expect(
+      (await makeInst('{"vm_name": "fg-restored', [VM, { ...VM, vm_name: "fgsnap-exe-abc", status: "paused" }])).restore!(makeEffectCtx("k6"), {
+        capture: "exe::fgsnap-exe-abc",
+        into: { new: { name: "restored", spec: {} } },
+      }),
+    ).rejects.toBeInstanceOf(OutcomeUnknown);
   });
 });

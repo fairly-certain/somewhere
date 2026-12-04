@@ -31,6 +31,7 @@ import {
   readForgeMeta,
   Reason,
   Refusal,
+  requireExitStatus,
   scopeCapture,
   shellQuote,
   sleepAbortable,
@@ -140,44 +141,62 @@ export function encodeConnectFrame(payload: unknown, flags = 0): Uint8Array {
 
 /** Parses ConnectRPC server-stream response frames from `process.Process/Start`. */
 export function parseConnectProcessFrames(raw: Uint8Array): {
-  exitCode: number;
+  exitCode: number | undefined;
+  rawExitCode: unknown;
   stdout: Buffer;
   stderr: Buffer;
   error?: string;
+  ended: boolean;
+  truncated: boolean;
 } {
   const buf = Buffer.from(raw);
   const stdoutParts: Buffer[] = [];
   const stderrParts: Buffer[] = [];
-  let exitCode = 0;
+  let exitCode: number | undefined = undefined;
+  let rawExitCode: unknown = undefined;
   let error: string | undefined;
+  let ended = false;
+  let truncated = false;
   let pos = 0;
   while (pos + 5 <= buf.byteLength) {
     const flags = buf.readUInt8(pos);
     const len = buf.readUInt32BE(pos + 1);
     pos += 5;
-    if (pos + len > buf.byteLength) break;
+    if (pos + len > buf.byteLength) {
+      truncated = true;
+      break;
+    }
     const chunk = buf.subarray(pos, pos + len).toString("utf8");
     pos += len;
     try {
       const msg = JSON.parse(chunk) as {
-        error?: { message?: string };
-        event?: { data?: { stdout?: string; stderr?: string }; end?: { exitCode?: number; error?: string } };
+        error?: { code?: string; message?: string };
+        event?: { data?: { stdout?: string; stderr?: string }; end?: { exitCode?: unknown; error?: string } };
       };
       if ((flags & 0x02) !== 0) {
-        if (msg.error?.message) error = msg.error.message;
+        if (msg.error) {
+          error = msg.error.message || msg.error.code || JSON.stringify(msg.error);
+        }
         continue;
       }
       if (msg.event?.data?.stdout) stdoutParts.push(Buffer.from(msg.event.data.stdout, "base64"));
       if (msg.event?.data?.stderr) stderrParts.push(Buffer.from(msg.event.data.stderr, "base64"));
       if (msg.event?.end) {
-        if (typeof msg.event.end.exitCode === "number") exitCode = msg.event.end.exitCode;
+        ended = true;
+        rawExitCode = msg.event.end.exitCode;
+        if (typeof msg.event.end.exitCode === "number" && Number.isInteger(msg.event.end.exitCode)) {
+          exitCode = msg.event.end.exitCode;
+        }
         if (msg.event.end.error) error = msg.event.end.error;
       }
     } catch {
-      // Ignore malformed trailing frames.
+      truncated = true;
     }
   }
-  return { exitCode, stdout: Buffer.concat(stdoutParts), stderr: Buffer.concat(stderrParts), error };
+  if (pos < buf.byteLength) {
+    truncated = true;
+  }
+  return { exitCode, rawExitCode, stdout: Buffer.concat(stdoutParts), stderr: Buffer.concat(stderrParts), error, ended, truncated };
 }
 
 /** Strips sensitive per-sandbox tokens before storing native payloads in receipts. */
@@ -246,6 +265,7 @@ class E2bInstance implements ComputeInstance {
   private readonly trafficTokens = new Map<string, string>();
   private readonly recentAllocations = new Map<string, { sandboxID: string; at: number }>();
   private readonly runningCache = new Map<string, string>();
+  private readonly inPlaceRestoreDeletes = new Map<string, { targetName: string; sandboxID: string }>();
 
   constructor(
     private readonly instanceId: string,
@@ -328,7 +348,12 @@ class E2bInstance implements ComputeInstance {
     }
     const res = await this.net.http(DEST_API, { method: "GET", path: `/sandboxes/${encodeURIComponent(rec.sandboxID)}`, signal });
     if (res.status !== 200) return undefined;
-    const sb = res.json<E2bSandbox>();
+    const sb = parseUpstreamJson<E2bSandbox>(res, {
+      provider: "e2b",
+      action: "inventory",
+      resource: name,
+      isWrite: false,
+    });
     const metaInst = readForgeMeta(sb.metadata, SW_META_INSTANCE);
     if (metaInst && metaInst !== this.instanceId) return undefined;
     sb.metadata = { [SW_META_INSTANCE]: this.instanceId, [NAME_META]: name, ...(sb.metadata ?? {}) };
@@ -407,7 +432,12 @@ class E2bInstance implements ComputeInstance {
     if (cached) return cached;
     const res = await this.net.http(DEST_API, { method: "GET", path: `/sandboxes/${encodeURIComponent(sandboxID)}`, signal });
     if (res.status === 200) {
-      const sb = res.json<E2bSandbox>();
+      const sb = parseUpstreamJson<E2bSandbox>(res, {
+        provider: "e2b",
+        action: "exec",
+        resource: sandboxID,
+        isWrite: false,
+      });
       this.rememberToken(sb);
       return sb.envdAccessToken;
     }
@@ -555,7 +585,12 @@ class E2bInstance implements ComputeInstance {
     if (mapE2bState(target.state).kind === "running") {
       const fresh = await this.net.http(DEST_API, { method: "GET", path: `/sandboxes/${encodeURIComponent(target.sandboxID)}`, signal: cx.signal });
       if (fresh.status === 200) {
-        const live = fresh.json<E2bSandbox>();
+        const live = parseUpstreamJson<E2bSandbox>(fresh, {
+          provider: "e2b",
+          action: "delete",
+          resource: target.sandboxID,
+          isWrite: false,
+        });
         target = { ...target, ...live, metadata: { ...(target.metadata ?? {}), ...(live.metadata ?? {}) } };
       }
     }
@@ -646,7 +681,12 @@ class E2bInstance implements ComputeInstance {
       for (let attempt = 0; attempt < 15; attempt++) {
         const chk = await this.net.http(DEST_API, { method: "GET", path: `/sandboxes/${encodeURIComponent(found!.sandboxID)}`, signal: cx.signal });
         if (chk.status === 200) {
-          const live = chk.json<E2bSandbox>();
+          const live = parseUpstreamJson<E2bSandbox>(chk, {
+            provider: "e2b",
+            action,
+            resource: target.resource,
+            isWrite: true,
+          });
           if ((live.state ?? "").toLowerCase() === wantState) {
             updated = { ...updated, ...live, metadata: { ...(updated.metadata ?? {}), ...(live.metadata ?? {}) } };
             break;
@@ -734,7 +774,17 @@ class E2bInstance implements ComputeInstance {
       throw new OutcomeUnknown("exec", mapped.message);
     }
     const parsed = parseConnectProcessFrames(res.body);
-    return { exitCode: parsed.exitCode, stdout: parsed.stdout, stderr: parsed.stderr };
+    if (parsed.error) {
+      throw new OutcomeUnknown("exec", `E2B envd stream error: ${parsed.error}`);
+    }
+    if (!parsed.ended || parsed.truncated) {
+      throw new OutcomeUnknown(
+        "exec",
+        `E2B envd stream ended without a valid process end event (ended=${parsed.ended}, truncated=${parsed.truncated})`,
+      );
+    }
+    const exitCode = requireExitStatus(parsed.rawExitCode, "e2b envd exec", { error: parsed.error });
+    return { exitCode, stdout: parsed.stdout, stderr: parsed.stderr };
   }
 
   async run(cx: EffectContext, request: RunRequest, output: RunOutputWriter): Promise<RanResult> {
@@ -907,31 +957,78 @@ class E2bInstance implements ComputeInstance {
 
     if ("in_place" in request.into) {
       targetName = request.into.in_place.resource;
-      const existing = owned.find((sb) => sandboxForgeName(sb) === targetName);
-      admitRestoreInto(request.into, existing ? { kind: "listed", state: mapE2bState(existing.state) } : { kind: "unlisted" });
-      if (existing && (existing.generation ?? 1) !== request.into.in_place.generation) {
-        throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${targetName} is at generation ${existing.generation ?? 1}, not ${request.into.in_place.generation}`)
-          .withAction("restore")
-          .withResource(targetName);
-      }
-      const delRes = await this.apiHttp("restore", {
-        method: "DELETE",
-        path: `/sandboxes/${encodeURIComponent(existing!.sandboxID)}`,
-        headers: { "Idempotency-Key": `${cx.key}-del` },
-        timeoutMs: 60_000,
-        signal: cx.signal,
-      });
-      if (delRes.status !== 200 && delRes.status !== 202 && delRes.status !== 204 && delRes.status !== 404) {
-        throw mapUpstreamHttpError(delRes, {
-          provider: "e2b",
+      const byKey = owned.find((sb) => readAttempt(sb.metadata) === cx.key);
+      if (byKey) {
+        this.inPlaceRestoreDeletes.delete(cx.key);
+        return {
           action: "restore",
-          resource: targetName,
-          isWrite: true,
-          bytesSent: true,
-        });
+          capture: request.capture,
+          resource: sandboxToResource(byKey, this.config.expose_ports, this.defaultMemoryMiB()),
+          repeated: true,
+          native: sanitizeSandboxForReceipt(byKey),
+        };
       }
-      this.envdTokens.delete(existing!.sandboxID);
-      preserveId = existing!.sandboxID;
+      const existing = owned.find((sb) => sandboxForgeName(sb) === targetName);
+      if (!existing) {
+        // Recover from a prior attempt that already deleted the target before POST /sandboxes failed.
+        let priorDeletedId: string | undefined;
+        const delOp = await orUnknown("restore", () => this.fetchOperation(`${cx.key}-del`, cx.signal));
+        if (
+          delOp.found &&
+          delOp.source === "endpoint" &&
+          delOp.operation.method === "DELETE" &&
+          delOp.operation.status >= 200 &&
+          delOp.operation.status < 300
+        ) {
+          const delSb =
+            delOp.operation.response && typeof delOp.operation.response === "object"
+              ? (delOp.operation.response as Partial<E2bSandbox>)
+              : undefined;
+          const pathMatch = /^\/sandboxes\/([^/?#]+)/.exec(delOp.operation.path);
+          const candidateId =
+            (typeof delSb?.sandboxID === "string" && delSb.sandboxID) ||
+            (pathMatch?.[1] ? decodeURIComponent(pathMatch[1]) : undefined);
+          if (candidateId && (!delSb?.metadata || sandboxForgeName(delSb as E2bSandbox) === targetName)) {
+            priorDeletedId = candidateId;
+          }
+        }
+        if (!priorDeletedId) {
+          const memDel = this.inPlaceRestoreDeletes.get(cx.key);
+          if (memDel && memDel.targetName === targetName) {
+            priorDeletedId = memDel.sandboxID;
+          }
+        }
+        if (!priorDeletedId) {
+          admitRestoreInto(request.into, { kind: "unlisted" });
+        }
+        preserveId = priorDeletedId;
+      } else {
+        admitRestoreInto(request.into, { kind: "listed", state: mapE2bState(existing.state) });
+        if ((existing.generation ?? 1) !== request.into.in_place.generation) {
+          throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${targetName} is at generation ${existing.generation ?? 1}, not ${request.into.in_place.generation}`)
+            .withAction("restore")
+            .withResource(targetName);
+        }
+        const delRes = await this.apiHttp("restore", {
+          method: "DELETE",
+          path: `/sandboxes/${encodeURIComponent(existing.sandboxID)}`,
+          headers: { "Idempotency-Key": `${cx.key}-del` },
+          timeoutMs: 60_000,
+          signal: cx.signal,
+        });
+        if (delRes.status !== 200 && delRes.status !== 202 && delRes.status !== 204 && delRes.status !== 404) {
+          throw mapUpstreamHttpError(delRes, {
+            provider: "e2b",
+            action: "restore",
+            resource: targetName,
+            isWrite: true,
+            bytesSent: true,
+          });
+        }
+        this.envdTokens.delete(existing.sandboxID);
+        this.inPlaceRestoreDeletes.set(cx.key, { targetName, sandboxID: existing.sandboxID });
+        preserveId = existing.sandboxID;
+      }
     } else {
       targetName = request.into.new.name;
       const byKey = owned.find((sb) => readAttempt(sb.metadata) === cx.key);
@@ -974,6 +1071,7 @@ class E2bInstance implements ComputeInstance {
       sb.metadata = { ...metadata, ...(sb.metadata ?? {}) };
       if (!preserveId) sb.state = sb.state ?? "running";
       this.rememberToken(sb);
+      this.inPlaceRestoreDeletes.delete(cx.key);
       if (!preserveId) this.recentAllocations.set(targetName, { sandboxID: sb.sandboxID, at: Date.now() });
       return {
         action: "restore",

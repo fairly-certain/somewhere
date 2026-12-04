@@ -35,6 +35,7 @@ import {
   readForgeMeta,
   Reason,
   Refusal,
+  requireExitStatus,
   scopeCapture,
   shellQuote,
   State,
@@ -311,7 +312,7 @@ export function isTagScopedKeyError(res: HttpResponse): boolean {
 export function parseFramedExeOutput(
   raw: string,
   marker: string,
-): { exitCode: number; stdout: Buffer; stderr: Buffer; framed: boolean } {
+): { exitCode: number | undefined; stdout: Buffer; stderr: Buffer; framed: boolean } {
   const outStart = `<<FG_OUT_S_${marker}>>`;
   const outEnd = `<<FG_OUT_E_${marker}>>`;
   const errStart = `<<FG_ERR_S_${marker}>>`;
@@ -327,15 +328,18 @@ export function parseFramedExeOutput(
     const outB64 = raw.slice(osIdx + outStart.length, oeIdx).replace(/\s+/g, "");
     const errB64 = raw.slice(esIdx + errStart.length, eeIdx).replace(/\s+/g, "");
     const cEnd = raw.indexOf(">>", cIdx + codePrefix.length);
-    const parsed = Number.parseInt(cEnd > cIdx ? raw.slice(cIdx + codePrefix.length, cEnd).trim() : "0", 10);
-    return {
-      exitCode: Number.isFinite(parsed) ? parsed : 0,
-      stdout: outB64 ? Buffer.from(outB64, "base64") : Buffer.alloc(0),
-      stderr: errB64 ? Buffer.from(errB64, "base64") : Buffer.alloc(0),
-      framed: true,
-    };
+    if (cEnd > cIdx) {
+      const codeRaw = raw.slice(cIdx + codePrefix.length, cEnd).trim();
+      const parsed = /^-?\d+$/.test(codeRaw) ? Number.parseInt(codeRaw, 10) : undefined;
+      return {
+        exitCode: parsed,
+        stdout: outB64 ? Buffer.from(outB64, "base64") : Buffer.alloc(0),
+        stderr: errB64 ? Buffer.from(errB64, "base64") : Buffer.alloc(0),
+        framed: true,
+      };
+    }
   }
-  return { exitCode: 0, stdout: Buffer.from(raw, "utf8"), stderr: Buffer.alloc(0), framed: false };
+  return { exitCode: undefined, stdout: Buffer.from(raw, "utf8"), stderr: Buffer.alloc(0), framed: false };
 }
 
 async function orUnknown<T>(action: string, fn: () => Promise<T>): Promise<T> {
@@ -375,7 +379,11 @@ class ExeInstance implements ComputeInstance {
     try {
       const who = await this.execApi("account", "whoami --json", { timeoutMs: 10_000, signal: cx.signal });
       if (who.status === 200) {
-        const parsed = who.json<{ id?: string; user_id?: string; account_id?: string; email?: string }>();
+        const parsed = parseUpstreamJson<{ id?: string; user_id?: string; account_id?: string; email?: string }>(who, {
+          provider: "exe",
+          action: "inventory",
+          isWrite: false,
+        });
         const opaqueId = parsed.id?.trim() || parsed.user_id?.trim() || parsed.account_id?.trim();
         if (opaqueId) return { kind: "exe", accountId: opaqueId };
         if (parsed.email?.trim()) {
@@ -626,7 +634,20 @@ class ExeInstance implements ComputeInstance {
       const fromSnap = fromRaw.includes("::") ? fromRaw.slice(fromRaw.indexOf("::") + 2) : fromRaw;
       const cpRes = await this.execApi("create", `cp ${fromSnap} ${vmName} --json`, { idempotencyKey: cx.key, timeoutMs: 120_000, signal: cx.signal });
       if (cpRes.status === 200 || cpRes.status === 201) {
-        const cloned = cpRes.json<ExeVm>();
+        const cloned = parseUpstreamJson<ExeVm>(cpRes, {
+          provider: "exe",
+          action: "create",
+          resource: logicalName,
+          isWrite: true,
+        });
+        if (!cloned || typeof cloned !== "object" || Array.isArray(cloned)) {
+          throw invalidUpstreamEnvelope(cpRes, "JSON object describing cloned VM", {
+            provider: "exe",
+            action: "create",
+            resource: logicalName,
+            isWrite: true,
+          });
+        }
         const resolvedVmName = cloned.vm_name || vmName;
         const appliedCustomTags = await this.labelClonedVm("create", resolvedVmName, comment, metadata, cx.signal);
         this.scopedKeyCreatedVms.add(resolvedVmName);
@@ -668,7 +689,20 @@ class ExeInstance implements ComputeInstance {
       res = await this.execApi("create", buildCreateCommand(false), { idempotencyKey: cx.key, timeoutMs: 90_000, signal: cx.signal });
     }
     if (res.status === 200 || res.status === 201) {
-      const created = res.json<ExeVm>();
+      const created = parseUpstreamJson<ExeVm>(res, {
+        provider: "exe",
+        action: "create",
+        resource: logicalName,
+        isWrite: true,
+      });
+      if (!created || typeof created !== "object" || Array.isArray(created)) {
+        throw invalidUpstreamEnvelope(res, "JSON object describing created VM", {
+          provider: "exe",
+          action: "create",
+          resource: logicalName,
+          isWrite: true,
+        });
+      }
       const resolvedVmName = created.vm_name || vmName;
       this.metadataByVm.set(resolvedVmName, metadata);
       if (!usedTagFlag) {
@@ -734,7 +768,14 @@ class ExeInstance implements ComputeInstance {
       this.metadataByVm.delete(target.vm_name);
       let body: JsonValue = target as unknown as JsonValue;
       try {
-        if (res.body.byteLength > 0) body = res.json<JsonValue>();
+        if (res.body.byteLength > 0) {
+          body = parseUpstreamJson<JsonValue>(res, {
+            provider: "exe",
+            action: "delete",
+            resource: targetName,
+            isWrite: false,
+          });
+        }
       } catch {
         // Keep target snapshot on non-JSON response.
       }
@@ -793,7 +834,12 @@ class ExeInstance implements ComputeInstance {
       const updated: ExeVm = { ...found!, status: action === "stop" ? "paused" : "running", generation: (found!.generation ?? 1) + 1 };
       try {
         if (res.body.byteLength > 0) {
-          const parsed = res.json<{ status?: string; generation?: number; vm?: ExeVm }>();
+          const parsed = parseUpstreamJson<{ status?: string; generation?: number; vm?: ExeVm }>(res, {
+            provider: "exe",
+            action,
+            resource: target.resource,
+            isWrite: false,
+          });
           if (parsed.vm) {
             return { action, resource: this.toResource(parsed.vm), changed: true, repeated: res.header("idempotent-replayed") === "true", native: parsed.vm as unknown as JsonValue };
           }
@@ -974,7 +1020,14 @@ class ExeInstance implements ComputeInstance {
     const parsed = parseFramedExeOutput(await this.sshExecRaw(vmName, script, timeoutMs, signal), marker);
     if (parsed.stdout.byteLength > 0) await output.stdout(parsed.stdout);
     if (parsed.stderr.byteLength > 0) await output.stderr(parsed.stderr);
-    return Ran.exited(parsed.exitCode);
+    if (!parsed.framed) {
+      output.truncated();
+      throw new OutcomeUnknown(
+        "exec",
+        `exe.dev SSH exec on ${vmName} returned an unframed or truncated response without an exit marker`,
+      );
+    }
+    return Ran.exited(requireExitStatus(parsed.exitCode, `exe.dev SSH exec on ${vmName}`));
   }
 
   async capture(cx: EffectContext, target: Target): Promise<CaptureReceipt> {
@@ -1015,7 +1068,20 @@ class ExeInstance implements ComputeInstance {
         .withAction("checkpoint")
         .withResource(target.resource);
     }
-    const snapVm = cpRes.json<ExeVm>();
+    const snapVm = parseUpstreamJson<ExeVm>(cpRes, {
+      provider: "exe",
+      action: "checkpoint",
+      resource: target.resource,
+      isWrite: true,
+    });
+    if (!snapVm || typeof snapVm !== "object" || Array.isArray(snapVm)) {
+      throw invalidUpstreamEnvelope(cpRes, "JSON object describing captured snapshot VM", {
+        provider: "exe",
+        action: "checkpoint",
+        resource: target.resource,
+        isWrite: true,
+      });
+    }
     if (snapVm.status && mapExeState(snapVm.status).kind === "running") {
       await this.syncGuestBestEffort(snapVmName, cx.signal);
     }
@@ -1088,7 +1154,20 @@ class ExeInstance implements ComputeInstance {
         .withAction("restore")
         .withResource(logicalName);
     }
-    const restored = cpRes.json<ExeVm>();
+    const restored = parseUpstreamJson<ExeVm>(cpRes, {
+      provider: "exe",
+      action: "restore",
+      resource: logicalName,
+      isWrite: true,
+    });
+    if (!restored || typeof restored !== "object" || Array.isArray(restored)) {
+      throw invalidUpstreamEnvelope(cpRes, "JSON object describing restored VM", {
+        provider: "exe",
+        action: "restore",
+        resource: logicalName,
+        isWrite: true,
+      });
+    }
     const resolvedVmName = restored.vm_name || vmName;
     const metadata = this.resolveMetadata(cx);
     const comment = encodeExeComment(this.instanceId, cx.key, logicalName, metadata);
@@ -1216,7 +1295,13 @@ class ExeInstance implements ComputeInstance {
     if (!observedRegion) {
       try {
         const who = await this.execApi("economics", "whoami --json", { signal: cx.signal });
-        if (who.status === 200) observedRegion = who.json<{ region?: string }>().region;
+        if (who.status === 200) {
+          observedRegion = parseUpstreamJson<{ region?: string }>(who, {
+            provider: "exe",
+            action: "inventory",
+            isWrite: false,
+          }).region;
+        }
       } catch {
         // Best-effort region probe.
       }
