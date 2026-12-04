@@ -67,6 +67,7 @@ impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> {
                     next: self.next,
                     skipped: self.skipped.clone(),
                     index: BTreeMap::new(),
+                    subject_index: Default::default(),
                     verified_at: BTreeMap::new(),
                 },
             );

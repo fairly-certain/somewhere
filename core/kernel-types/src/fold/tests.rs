@@ -4,7 +4,7 @@ use proptest::prelude::*;
 use serde_json::json;
 
 use super::*;
-use crate::cursor::Epoch;
+use crate::cursor::{Cursor, Epoch};
 use crate::id::DaemonId;
 
 fn at(minutes: i64) -> Timestamp {
@@ -517,4 +517,141 @@ fn cached_row_sizes_match_canonical_len_and_cut_1000_rows_in_single_digit_ms() {
         .view(&spec, cursor(), Budget::FLEET, 0, at(120))
         .unwrap();
     assert!(stale.omissions.rows > 900);
+}
+
+#[test]
+fn view_filtered_subject_index_avoids_full_scan_and_stays_in_sync_across_mutations() {
+    let spec = FoldSpec {
+        view: "claims".into(),
+        key: "/id".into(),
+        replace: false,
+        stale_seconds: None,
+        unavailable_seconds: None,
+    };
+    let mut fold: KeyedLatest<String, Value> = KeyedLatest::new(spec.spec());
+    let rows: Vec<(String, Value)> = (0..4_000)
+        .map(|i| {
+            let subject = format!("fake/int-{:04}", i % 100);
+            let id = format!("clm_{i:05}");
+            (
+                id.clone(),
+                json!({
+                    "id": id,
+                    "subject": subject,
+                    "predicate": if i % 2 == 0 { "service" } else { "label" },
+                    "object": format!("val-{i}"),
+                }),
+            )
+        })
+        .collect();
+    fold.apply(SourceRead {
+        source: "claims".into(),
+        observed_at: at(0),
+        received_at: at(0),
+        status: CoverageStatus::Checked,
+        complete: true,
+        rows,
+        detail: None,
+        evidence: None,
+    });
+
+    // Miss query returns 0 rows immediately via secondary index without scanning all 4,000 rows.
+    let miss_args = BTreeMap::from([("subject".into(), "fake/int-9999".into())]);
+    let miss = fold
+        .view_filtered(&spec, cursor(), Budget::FLEET, 0, &miss_args, at(10))
+        .unwrap();
+    assert!(miss.rows.is_empty());
+    assert_eq!(miss.omissions.rows, 0);
+
+    // Subject index is populated and contains exact 40 matching keys per subject in `seen` order.
+    let idx = fold.subject_index();
+    assert_eq!(
+        idx.get("fake/int-0042").map(Vec::len),
+        Some(40),
+        "each of 100 subjects has 40 claims"
+    );
+    assert!(idx.get("fake/int-9999").is_none());
+
+    // Hit query returns only matching rows; compound filter (subject + predicate) narrows further.
+    let hit_args = BTreeMap::from([
+        ("subject".into(), "FAKE/INT-0042".into()),
+        ("predicate".into(), "service".into()),
+    ]);
+    let hit = fold
+        .view_filtered(
+            &spec,
+            cursor(),
+            Budget {
+                rows: Some(200),
+                bytes: Some(262_144),
+            },
+            0,
+            &hit_args,
+            at(10),
+        )
+        .unwrap();
+    assert_eq!(hit.rows.len(), 40);
+    assert!(
+        hit.rows
+            .iter()
+            .all(|r| r["current"]["subject"] == "fake/int-0042"
+                && r["current"]["predicate"] == "service")
+    );
+
+    // Key filter direct lookup hits 1 row in O(log N).
+    let key_args = BTreeMap::from([("key".into(), "clm_03999".into())]);
+    let by_key = fold
+        .view_filtered(&spec, cursor(), Budget::FLEET, 0, &key_args, at(10))
+        .unwrap();
+    assert_eq!(by_key.rows.len(), 1);
+    assert_eq!(by_key.rows[0]["key"], "clm_03999");
+
+    // Mutating a row invalidates the secondary index so newly added subjects become visible.
+    fold.apply(SourceRead {
+        source: "claims".into(),
+        observed_at: at(20),
+        received_at: at(20),
+        status: CoverageStatus::Checked,
+        complete: false,
+        rows: vec![(
+            "clm_new".into(),
+            json!({
+                "id": "clm_new",
+                "subject": "fake/int-9999",
+                "predicate": "service",
+                "object": "web",
+            }),
+        )],
+        detail: None,
+        evidence: None,
+    });
+    let after_add = fold
+        .view_filtered(&spec, cursor(), Budget::FLEET, 0, &miss_args, at(25))
+        .unwrap();
+    assert_eq!(after_add.rows.len(), 1);
+    assert_eq!(after_add.rows[0]["key"], "clm_new");
+
+    // Repeated 100-subject fan-out queries across 4,001 claims all match accurately.
+    for s in 0..100 {
+        let args = BTreeMap::from([("subject".into(), format!("fake/int-{s:04}"))]);
+        let page = fold
+            .view_filtered(
+                &spec,
+                cursor(),
+                Budget {
+                    rows: Some(200),
+                    bytes: Some(262_144),
+                },
+                0,
+                &args,
+                at(25),
+            )
+            .unwrap();
+        assert_eq!(page.rows.len(), 40);
+    }
+
+    // Serialization and equality ignore the derived subject index cache.
+    let roundtrip: KeyedLatest<String, Value> =
+        serde_json::from_str(&serde_json::to_string(&fold).unwrap()).unwrap();
+    assert_eq!(fold, roundtrip);
 }

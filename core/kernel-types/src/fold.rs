@@ -16,15 +16,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sw_digest::{Digest, Fold};
 
-use crate::cursor::{Cursor, Seq};
+use crate::cursor::Seq;
 use crate::evidence::{EvidenceRef, ReadEvidence};
 
+mod index;
 mod page;
+use index::SubjectIndexCache;
+use page::CachedSize;
 pub use page::{
     Budget, Continuation, Cut, LatestRow, Omissions, ParseContinuationError, ViewPage,
     canonical_value_len, cut,
 };
-use page::{CachedSize, is_meta_view_arg, row_matches_filter};
 
 /// What happened when a source was read (fixtures decision 6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -162,6 +164,10 @@ pub struct KeyedLatest<K: Ord, V> {
     /// and never serialized so persisted snapshot formats stay unchanged.
     #[serde(skip)]
     pub(crate) index: BTreeMap<String, BTreeSet<K>>,
+    /// Lazy secondary index for `subject=` View filters, invalidated on every mutation and
+    /// excluded from serialization and equality.
+    #[serde(skip)]
+    pub(crate) subject_index: SubjectIndexCache<K>,
     /// In-memory last-verified timestamps per source for zero-churn unchanged recurring reads.
     /// Excluded from serialization and log-rebuild equality so persisted folds remain exact
     /// while live coverage and row freshness stay current across unchanged cycles.
@@ -188,6 +194,7 @@ impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> {
             next: 0,
             skipped: Vec::new(),
             index: BTreeMap::new(),
+            subject_index: SubjectIndexCache::default(),
             verified_at: BTreeMap::new(),
         }
     }
@@ -291,6 +298,7 @@ impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> {
             self.rows
                 .retain(|key, row| row.source != read.source || returned.contains(key));
         }
+        self.subject_index.clear();
     }
 
     /// Folds the rows a write's result, the entry `written`, returned: each row it names is
@@ -379,6 +387,9 @@ impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> {
                 changed += 1;
             }
         }
+        if changed > 0 {
+            self.subject_index.clear();
+        }
         changed
     }
 
@@ -453,6 +464,9 @@ impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> {
         let drop_count = self.rows.len().saturating_sub(max_rows);
         for (_, _, key) in order.into_iter().take(drop_count) {
             self.rows.remove(&key);
+        }
+        if drop_count > 0 {
+            self.subject_index.clear();
         }
         drop_count
     }
@@ -539,7 +553,7 @@ impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> {
             .collect()
     }
 
-    fn freshness(&self, observed: Option<Timestamp>, now: Timestamp) -> Freshness {
+    pub(super) fn freshness(&self, observed: Option<Timestamp>, now: Timestamp) -> Freshness {
         match (observed, self.spec.stale) {
             (None, _) => Freshness::Unknown,
             (Some(at), Some(stale)) if now.duration_since(at) > stale => Freshness::Stale,
@@ -629,102 +643,6 @@ impl FoldSpec {
             rows: keyed,
             detail: None,
             evidence: None,
-        })
-    }
-}
-
-impl KeyedLatest<String, Value> {
-    /// The fold at `cursor` under `budget`, from `offset` rows into its order.
-    pub fn view(
-        &self,
-        spec: &FoldSpec,
-        cursor: Cursor,
-        budget: Budget,
-        offset: usize,
-        now: Timestamp,
-    ) -> Result<ViewPage, sw_digest::CanonicalError> {
-        self.view_filtered(spec, cursor, budget, offset, &BTreeMap::new(), now)
-    }
-
-    /// The fold at `cursor` under `budget`, applying `arguments` filters before cutting to the
-    /// budget so targeted lookups (such as `machine=firecracker/int-8847`) are never paginated out.
-    pub fn view_filtered(
-        &self,
-        spec: &FoldSpec,
-        cursor: Cursor,
-        budget: Budget,
-        offset: usize,
-        arguments: &BTreeMap<String, String>,
-        now: Timestamp,
-    ) -> Result<ViewPage, sw_digest::CanonicalError> {
-        let fold = spec.digest()?;
-        let active_filters: Vec<(&str, &str)> = arguments
-            .iter()
-            .filter(|(k, v)| !is_meta_view_arg(k) && !v.is_empty())
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        let rows: Vec<(LatestRow<'_>, &CachedSize)> = self
-            .rows(now)
-            .into_iter()
-            .map(|(key, row, freshness)| {
-                (
-                    LatestRow {
-                        key,
-                        source: &row.source,
-                        current: &row.current,
-                        previous: row.previous.as_ref(),
-                        changes: row.changes,
-                        runs: row.runs,
-                        observed_at: row.observed_at,
-                        received_at: row.received_at,
-                        freshness,
-                        evidence: row.evidence.as_ref(),
-                    },
-                    &row.cached_size,
-                )
-            })
-            .filter(|(row, _)| {
-                active_filters
-                    .iter()
-                    .all(|(k, v)| row_matches_filter(row, k, v))
-            })
-            .collect();
-        let page = cut(
-            &rows,
-            |(row, cached)| {
-                let base = cached.get().unwrap_or_else(|| {
-                    let computed = row.canonical_size_at(Freshness::Current);
-                    cached.set(computed);
-                    computed
-                });
-                base.saturating_add_signed(page::freshness_len_delta(row.freshness))
-            },
-            |(row, _)| row.unknown(),
-            budget,
-            cursor,
-            offset,
-        );
-        Ok(ViewPage {
-            view: spec.view.clone(),
-            fold,
-            cursor,
-            budget,
-            rows: page
-                .kept
-                .iter()
-                .filter_map(|&i| {
-                    rows.get(i)
-                        .and_then(|(row, _)| serde_json::to_value(row).ok())
-                })
-                .collect(),
-            coverage: self.coverage(now),
-            omissions: page.omissions,
-            skipped: self.skipped.clone(),
-            scope: None,
-            current: None,
-            contradictions: Vec::new(),
-            evidence: Vec::new(),
-            arguments: None,
         })
     }
 }
