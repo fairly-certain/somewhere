@@ -143,8 +143,9 @@ func newComputeBriefCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 				return err
 			}
 			manifestPath, manifest, manifestErr := discoverLocalManifestSummary("")
+			ctxName, unboundNonDefault := activeContextNoteFor(cmd, daemon, "")
 			return printObserved(cmd, options.format, view, func(w io.Writer) error {
-				return renderComputeBriefTable(w, view.Cursor, briefs, manifestPath, manifest, manifestErr)
+				return renderComputeBriefTable(w, view.Cursor, briefs, manifestPath, manifest, manifestErr, ctxName, unboundNonDefault)
 			})
 		},
 	}
@@ -204,7 +205,20 @@ func renderComputeBriefTable(
 	manifestPath string,
 	manifest *workloadManifest,
 	manifestErr error,
+	ctxName string,
+	unboundNonDefault bool,
 ) error {
+	if ctxLabel := strings.TrimSpace(ctxName); ctxLabel != "" {
+		if unboundNonDefault {
+			if _, err := fmt.Fprintf(w, "CONTEXT: %s (non-default context active in unbound repo; switch with 'sw context use default' if unintended)\n", ctxLabel); err != nil {
+				return err
+			}
+		} else {
+			if _, err := fmt.Fprintf(w, "CONTEXT: %s\n", ctxLabel); err != nil {
+				return err
+			}
+		}
+	}
 	if len(briefs) == 0 {
 		if _, err := fmt.Fprintln(w, "no compute-brief telemetry available"); err != nil {
 			return err

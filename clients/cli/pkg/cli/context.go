@@ -72,6 +72,33 @@ func loadContextConfig(options *globalOptions) (config.Config, error) {
 	return config.Load(opts)
 }
 
+// activeContextNote resolves the active context name for cwd without mutating
+// any configuration or state, and reports whether a non-default context is
+// active in a directory with no project manifest (somewhere.toml or
+// somewhere.env.ts).
+func activeContextNote(cwd string) (ctxName string, unboundNonDefault bool) {
+	return activeContextNoteFor(nil, daemonPaths{}, cwd)
+}
+
+func activeContextNoteFor(cmd *cobra.Command, daemon daemonPaths, cwd string) (ctxName string, unboundNonDefault bool) {
+	workDir := strings.TrimSpace(cwd)
+	if workDir == "" {
+		workDir, _ = os.Getwd()
+	}
+	ctxName = strings.TrimSpace(daemon.resolveContextAtDir(cmd, workDir))
+	if ctxName == "" {
+		ctxName = "default"
+	}
+	if ctxName == "default" {
+		return ctxName, false
+	}
+	discovered, err := config.DiscoverProjectManifest(workDir)
+	if err == nil && discovered != nil {
+		return ctxName, false
+	}
+	return ctxName, true
+}
+
 func newContextCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:         "context",

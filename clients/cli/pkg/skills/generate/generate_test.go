@@ -74,19 +74,30 @@ func generated(t *testing.T, reg generate.Registry) map[string][]byte {
 func TestASkillDescribesWhatAnAgentCalls(t *testing.T) {
 	files := generated(t, registry())
 	machines, vpn, agent := string(files["sw-machines/SKILL.md"]), string(files["sw-vpn/SKILL.md"]), string(files["sw-agent/SKILL.md"])
+	startRef := string(files["sw-machines/references/machine.start.v1.md"])
+	stopRef := string(files["sw-machines/references/machine.stop.v1.md"])
 	for _, want := range []string{
-		"\n### machine.start.v1\n",
-		"- Use when: It is stopped; then read `sw mcp read readiness --arg subject=machine:<provider>/<name>`.\n",
-		"- Prerequisite, the machine is in the machines View: Read `sw mcp read machines`.\n",
-		"- Effect: reconcilable_write; holds a resource Lease.\n",
-		"- Avoid when: The person's work in it still runs.\n",
-		"sw mcp call machine.start.v1 '{\"machine\":\"apple/int-9313\"}' --key <key>\n",
+		"- [`machine.start.v1`](references/machine.start.v1.md): Wake a stopped machine.\n",
 		"- `machine`: Its provider/name, as the machines View names it.\n",
-		"  - `machine` string, required\n",
 	} {
 		if !strings.Contains(machines, want) {
 			t.Errorf("the machines skill lacks %q", want)
 		}
+	}
+	for _, want := range []string{
+		"# machine.start.v1\n",
+		"- Use when: It is stopped; then read `sw mcp read readiness --arg subject=machine:<provider>/<name>`.\n",
+		"- Prerequisite, the machine is in the machines View: Read `sw mcp read machines`.\n",
+		"- Effect: reconcilable_write; holds a resource Lease.\n",
+		"sw mcp call machine.start.v1 '{\"machine\":\"apple/int-9313\"}' --key <key>\n",
+		"  - `machine` string, required\n",
+	} {
+		if !strings.Contains(startRef, want) {
+			t.Errorf("the machine.start.v1 reference lacks %q", want)
+		}
+	}
+	if !strings.Contains(stopRef, "- Avoid when: The person's work in it still runs.\n") {
+		t.Errorf("the machine.stop.v1 reference lacks Avoid when:\n%s", stopRef)
 	}
 	if strings.Contains(machines, "machine.stage.base.v1") || strings.Contains(vpn, "resolver-guards") {
 		t.Error("a capability the daemon dispatches itself is described")
@@ -104,6 +115,9 @@ func TestASkillDescribesWhatAnAgentCalls(t *testing.T) {
 		t.Error("the description does not list the capabilities an agent calls")
 	}
 	for path, data := range files {
+		if !strings.HasSuffix(path, "/SKILL.md") {
+			continue
+		}
 		if !bytes.HasPrefix(data, []byte("---\n"+generate.Header+" registry Generation 3, describe sha256:")) {
 			t.Errorf("%s does not open with the generated header", path)
 		}
@@ -139,24 +153,27 @@ func TestASkillPastTheBudgetIsAnIndexAndAFilePerCapability(t *testing.T) {
 	reg := registry()
 	long := strings.Repeat("Read its facts first. ", 60)
 	for i := range 20 {
-		r := reg.Rows[0]
-		r.Capability = fmt.Sprintf("machine.extra%02d.v1", i)
-		r.Selection.AvoidWhen = long
-		reg.Rows = append(reg.Rows, r)
+		reg.Rows = append(reg.Rows, generate.Row{
+			Capability: fmt.Sprintf("vpn.extra%02d.v1", i),
+			Effect:     "reconcilable_write",
+			Summary:    "Extra VPN step.",
+			Selection:  generate.Selection{UseWhen: "Needed.", AvoidWhen: long},
+			Example:    json.RawMessage(`{}`),
+		})
 	}
 	files := generated(t, reg)
-	index := string(files["sw-machines/SKILL.md"])
+	index := string(files["sw-vpn/SKILL.md"])
 	if len(index) > generate.Budget || strings.Contains(index, "### ") || strings.Contains(index, long) {
 		t.Fatalf("the index is %d bytes and holds the capabilities' sections", len(index))
 	}
-	if !strings.Contains(index, "- [`machine.start.v1`](references/machine.start.v1.md): Wake a stopped machine.\n") {
-		t.Error("the index does not link machine.start.v1's file")
+	if !strings.Contains(index, "- [`vpn.off.v1`](references/vpn.off.v1.md): Turn the work VPN off.\n") {
+		t.Error("the index does not link vpn.off.v1's file")
 	}
-	ref := string(files["sw-machines/references/machine.start.v1.md"])
-	if !strings.HasPrefix(ref, "# machine.start.v1\n\nWake a stopped machine.\n") || !strings.Contains(ref, "sw mcp call machine.start.v1 '{\"machine\":\"apple/int-9313\"}' --key <key>") {
-		t.Errorf("machine.start.v1's file:\n%s", ref)
+	ref := string(files["sw-vpn/references/vpn.off.v1.md"])
+	if !strings.HasPrefix(ref, "# vpn.off.v1\n\nTurn the work VPN off.\n") || !strings.Contains(ref, "sw mcp call vpn.off.v1 '{}' --key <key>") {
+		t.Errorf("vpn.off.v1's file:\n%s", ref)
 	}
-	if _, ok := files["sw-vpn/references/vpn.off.v1.md"]; ok {
+	if _, ok := files["sw-agent/references/kernel.operation.cancel.v1.md"]; ok {
 		t.Error("a skill within the budget is split")
 	}
 	set, err := generate.Load(files)
@@ -166,7 +183,7 @@ func TestASkillPastTheBudgetIsAnIndexAndAFilePerCapability(t *testing.T) {
 	for _, p := range skills.Validate(set) {
 		t.Error(p)
 	}
-	if len(skills.Invocations(set)) == 0 || !strings.Contains(fmt.Sprint(skills.Invocations(set)), "references/machine.start.v1.md") {
+	if len(skills.Invocations(set)) == 0 || !strings.Contains(fmt.Sprint(skills.Invocations(set)), "references/vpn.off.v1.md") {
 		t.Error("the commands of a capability's file are not linted")
 	}
 }
@@ -245,11 +262,14 @@ func TestGuestNamespaceIsClaimedByForgeMachines(t *testing.T) {
 	if strings.Contains(machines, "guest.upgrade.v1") {
 		t.Fatalf("Never-directly guest.upgrade.v1 should be omitted from callable machines skill:\n%s", machines)
 	}
-	// A callable guest.* capability is rendered under sw-machines.
+	// A callable guest.* capability is rendered under sw-machines (split into index + references/).
 	reg.Rows[len(reg.Rows)-1].Selection.UseWhen = "When upgrading the guest agent."
 	files = generated(t, reg)
-	if !strings.Contains(string(files["sw-machines/SKILL.md"]), "### guest.upgrade.v1") {
-		t.Fatalf("sw-machines skill did not claim guest.upgrade.v1:\n%s", string(files["sw-machines/SKILL.md"]))
+	if !strings.Contains(string(files["sw-machines/SKILL.md"]), "[`guest.upgrade.v1`](references/guest.upgrade.v1.md)") {
+		t.Fatalf("sw-machines skill index did not claim guest.upgrade.v1:\n%s", string(files["sw-machines/SKILL.md"]))
+	}
+	if !strings.Contains(string(files["sw-machines/references/guest.upgrade.v1.md"]), "# guest.upgrade.v1") {
+		t.Fatalf("sw-machines references did not render guest.upgrade.v1:\n%s", string(files["sw-machines/references/guest.upgrade.v1.md"]))
 	}
 }
 
@@ -628,8 +648,11 @@ func TestBundleCapabilitiesIsolatedFromBuiltinGroupsAndMarkdownSanitized(t *test
 	}
 
 	machinesSkill := string(files["sw-machines/SKILL.md"])
-	if !strings.Contains(machinesSkill, "### machine.start.v1") {
-		t.Fatalf("expected built-in machine.start.v1 in sw-machines/SKILL.md:\n%s", machinesSkill)
+	if !strings.Contains(machinesSkill, "[`machine.start.v1`](references/machine.start.v1.md)") {
+		t.Fatalf("expected built-in machine.start.v1 link in sw-machines/SKILL.md:\n%s", machinesSkill)
+	}
+	if !strings.Contains(string(files["sw-machines/references/machine.start.v1.md"]), "# machine.start.v1") {
+		t.Fatalf("expected built-in machine.start.v1 reference in sw-machines/references/:\n%s", string(files["sw-machines/references/machine.start.v1.md"]))
 	}
 	if strings.Contains(machinesSkill, "machine.custom.v1") || strings.Contains(machinesSkill, "Operator override") {
 		t.Fatalf("third-party bundle capability leaked into first-party sw-machines/SKILL.md:\n%s", machinesSkill)
@@ -741,5 +764,128 @@ func TestCommittedSkillsHaveNoStaleForgeOrBrokenViewReads(t *testing.T) {
 	}
 	if checked == 0 {
 		t.Fatalf("no generated skill markdown files found under %s", skillsDir)
+	}
+}
+
+func TestComputeIngressAndMachinesSkillsUseProgressiveSplitAndDomainCheatSheets(t *testing.T) {
+	if generate.Revision != "2026-12-04.1" {
+		t.Fatalf("Revision = %q, want 2026-12-04.1", generate.Revision)
+	}
+	reg := generate.Registry{
+		Generation: 5,
+		Rows: []generate.Row{
+			{
+				Capability: "compute.advise.v1",
+				Effect:     "repeatable_read",
+				Summary:    "Advise local, bound-sandbox, included-pool, or PAYG placement.",
+				Selection:  generate.Selection{UseWhen: "Choosing local vs remote compute."},
+				Example:    json.RawMessage(`{"workload":"check"}`),
+				Schema:     json.RawMessage(`{"type":"object","properties":{"workload":{"type":"string"}}}`),
+			},
+			{
+				Capability: "ingress.pin.v1",
+				Effect:     "reconcilable_write",
+				Summary:    "Pin a machine port to localhost.",
+				Selection:  generate.Selection{UseWhen: "Binding a local port."},
+				Example:    json.RawMessage(`{"machine":"firecracker/demo","port":3000}`),
+				Schema:     json.RawMessage(`{"type":"object","properties":{"machine":{"type":"string"},"port":{"type":"integer"}},"required":["machine","port"]}`),
+			},
+			{
+				Capability: "machine.start.v1",
+				Effect:     "reconcilable_write",
+				Summary:    "Wake a stopped machine.",
+				Selection:  generate.Selection{UseWhen: "Starting a stopped machine."},
+				Example:    json.RawMessage(`{"machine":"firecracker/demo"}`),
+				Schema:     json.RawMessage(`{"type":"object","properties":{"machine":{"type":"string"}},"required":["machine"]}`),
+			},
+		},
+	}
+
+	files := generated(t, reg)
+
+	cases := []struct {
+		skill string
+		cap   string
+		wants []string
+	}{
+		{
+			skill: "sw-compute",
+			cap:   "compute.advise.v1",
+			wants: []string{
+				"sw compute brief",
+				"sw mcp read providers",
+				"sw offload advise --mode remote [--residency eu] [--instance <id>] -- <cmd>",
+				"sw offload run --dry-run --mode remote -- <cmd>",
+				"sw dev up --provider <instance>",
+				"sw dev run -- <cmd>",
+				"sw dev down",
+				"--allow-payg --budget-per-hour <usd>",
+			},
+		},
+		{
+			skill: "sw-ingress",
+			cap:   "ingress.pin.v1",
+			wants: []string{
+				"sw open --port <p>",
+				"sw machine url <target> --open",
+				"sw admin ingress share <target> --port <p> --provider tailscale-serve|cloudflare-tunnel --scope tailnet|public --ttl 30m",
+				"sw admin ingress revoke <share-id>",
+				"sw mcp read endpoints",
+				"sw context status",
+				"sw context list",
+				"sw context use default",
+			},
+		},
+		{
+			skill: "sw-machines",
+			cap:   "machine.start.v1",
+			wants: []string{
+				"sw ls",
+				"sw status",
+				"sw up --plan",
+				"sw up [--provider <instance>]",
+				"sw exec <target> -- <cmd>",
+				"sw down",
+				"sw machine create <name> --instance <profile>",
+				"sw machine sync-repo <target> .",
+				"sw machine destroy <target> --yes --force",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		indexPath := tc.skill + "/SKILL.md"
+		refPath := tc.skill + "/references/" + tc.cap + ".md"
+		index := string(files[indexPath])
+		if index == "" {
+			t.Fatalf("missing %s", indexPath)
+		}
+		if strings.Contains(index, "\n### ") {
+			t.Errorf("%s should be split into index + references/*.md, not inline ### sections:\n%s", indexPath, index)
+		}
+		if !strings.Contains(index, fmt.Sprintf("[`%s`](references/%s.md)", tc.cap, tc.cap)) {
+			t.Errorf("%s missing reference link for %s:\n%s", indexPath, tc.cap, index)
+		}
+		if ref := string(files[refPath]); !strings.HasPrefix(ref, "# "+tc.cap+"\n") {
+			t.Errorf("%s missing capability header:\n%s", refPath, ref)
+		}
+		_, howToAct, ok := strings.Cut(index, "## How to act\n")
+		if !ok {
+			t.Fatalf("%s missing How to act section", indexPath)
+		}
+		howToAct, _, _ = strings.Cut(howToAct, "\n## ")
+		for _, want := range tc.wants {
+			if !strings.Contains(howToAct, want) {
+				t.Errorf("%s How to act missing %q:\n%s", indexPath, want, howToAct)
+			}
+		}
+	}
+
+	set, err := generate.Load(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range skills.Validate(set) {
+		t.Error(p)
 	}
 }

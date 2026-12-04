@@ -77,6 +77,12 @@ func newOffloadRunCommand(options *globalOptions, daemon daemonPaths, commandRun
 			if err != nil {
 				return printRefusal(cmd, options.format, err)
 			}
+			var ctxName string
+			var unboundNonDefault bool
+			if res.DryRun {
+				ctxName, unboundNonDefault = activeContextNoteFor(cmd, daemon, "")
+				res.Context = ctxName
+			}
 			if options != nil && structured(options.format) {
 				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
@@ -84,7 +90,7 @@ func newOffloadRunCommand(options *globalOptions, daemon daemonPaths, commandRun
 				return nil
 			}
 			if res.DryRun {
-				return renderOffloadDryRun(cmd.OutOrStdout(), res)
+				return renderOffloadDryRun(cmd.OutOrStdout(), res, ctxName, unboundNonDefault)
 			}
 			return nil
 		},
@@ -264,18 +270,33 @@ func executeOffloadRun(cmd *cobra.Command, daemon daemonPaths, r runner.Runner, 
 	return res, nil
 }
 
-func renderOffloadDryRun(w io.Writer, res offloadRunResult) error {
-	_, err := fmt.Fprintf(
+func renderOffloadDryRun(w io.Writer, res offloadRunResult, ctxName string, unboundNonDefault bool) error {
+	ctxLabel := strings.TrimSpace(ctxName)
+	if ctxLabel == "" {
+		ctxLabel = "default"
+	}
+	if _, err := fmt.Fprintf(
 		w,
-		"action=%s decision=%s strategy=%s instance=%s target=%s reason=%s\n",
+		"action=%s decision=%s strategy=%s instance=%s target=%s context=%s reason=%s\n",
 		res.Action,
 		res.Decision,
 		res.Strategy,
 		res.Instance,
 		res.Target,
+		ctxLabel,
 		res.Reason,
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	if unboundNonDefault {
+		_, err := fmt.Fprintf(
+			w,
+			"warning: non-default context %q active in unbound repo; switch with 'sw context use default' if unintended\n",
+			ctxLabel,
+		)
+		return err
+	}
+	return nil
 }
 
 func newOffloadStatusCommand(options *globalOptions, commandRunner runner.Runner) *cobra.Command {

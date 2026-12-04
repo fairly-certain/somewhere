@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 )
 
 func runCLICommand(t *testing.T, args ...string) (string, string, error) {
@@ -259,4 +261,197 @@ func TestContextCreateAndUseRefreshLiveDaemonContextsBestEffort(t *testing.T) {
 	if useObserved != 2 {
 		t.Fatalf("expected 2 host.contexts.observe.v1 calls after context create + use, got %d", useObserved)
 	}
+}
+
+func TestActiveContextNoteAndUnboundNonDefaultSurfacing(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SOMEWHERE_CONTEXT", "")
+
+	unboundDir := t.TempDir()
+	boundDir := t.TempDir()
+	minimalToml := "[workspace]\nname = \"demo\"\n"
+	if err := os.WriteFile(filepath.Join(boundDir, "somewhere.toml"), []byte(minimalToml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default context (no active-context file): never warns even without somewhere.toml.
+	if name, warn := activeContextNote(unboundDir); name != "default" || warn {
+		t.Fatalf("default context in unbound dir: got (%q, %v), want (\"default\", false)", name, warn)
+	}
+
+	// 2. Active context = "vsware": warns in unbound dir, silent when somewhere.toml exists.
+	if _, err := config.WriteActiveContext(config.ConfigDir(home), "vsware"); err != nil {
+		t.Fatal(err)
+	}
+	if name, warn := activeContextNote(unboundDir); name != "vsware" || !warn {
+		t.Fatalf("vsware in unbound dir: got (%q, %v), want (\"vsware\", true)", name, warn)
+	}
+	if name, warn := activeContextNote(boundDir); name != "vsware" || warn {
+		t.Fatalf("vsware in bound dir: got (%q, %v), want (\"vsware\", false)", name, warn)
+	}
+
+	// 3. Explicit active context = "default": silent in unbound dir.
+	if _, err := config.WriteActiveContext(config.ConfigDir(home), "default"); err != nil {
+		t.Fatal(err)
+	}
+	if name, warn := activeContextNote(unboundDir); name != "default" || warn {
+		t.Fatalf("explicit default in unbound dir: got (%q, %v), want (\"default\", false)", name, warn)
+	}
+}
+
+func TestComputeBriefOffloadDryRunAndUpPlanSurfaceActiveContext(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SOMEWHERE_CONTEXT", "")
+
+	unboundRepo, _ := initDevTestRepo(t)
+	boundRepo, _ := initDevTestRepo(t)
+	if err := os.WriteFile(filepath.Join(boundRepo, "somewhere.toml"), []byte("[workspace]\nname = \"demo\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	setActiveCtx := func(name string) {
+		t.Helper()
+		if _, err := config.WriteActiveContext(config.ConfigDir(home), name); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// --- sw compute brief ---
+	t.Run("compute brief", func(t *testing.T) {
+		f := newFakeForged(t)
+		f.extraHandler = func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method == http.MethodGet && r.URL.Path == "/v1/views/compute-brief" {
+				f.write(w, http.StatusOK, map[string]any{
+					"contract_version": 8,
+					"view":             "compute-brief",
+					"cursor":           f.authority + ":1:1",
+					"coverage":         []any{},
+					"rows": []any{computeBrief{
+						Host:   hostPressure{Band: "quiet", CPULoadRatio: 0.1, MemAvailableMiB: 8192},
+						Policy: briefPolicy{AutoOffloadTiers: []string{"included_pool"}, PaygRequiresApprove: true},
+					}},
+					"omissions": map[string]any{"rows": 0},
+				})
+				return true
+			}
+			return false
+		}
+
+		setActiveCtx("vsware")
+		t.Chdir(unboundRepo)
+		out, _, err := f.run(t, "compute", "brief")
+		if err != nil {
+			t.Fatalf("compute brief (vsware unbound): %v", err)
+		}
+		wantWarn := "CONTEXT: vsware (non-default context active in unbound repo; switch with 'sw context use default' if unintended)"
+		if !strings.Contains(out, wantWarn) {
+			t.Fatalf("expected unbound context warning %q in:\n%s", wantWarn, out)
+		}
+
+		t.Chdir(boundRepo)
+		out, _, err = f.run(t, "compute", "brief")
+		if err != nil {
+			t.Fatalf("compute brief (vsware bound): %v", err)
+		}
+		if !strings.Contains(out, "CONTEXT: vsware\n") || strings.Contains(out, "unbound repo") {
+			t.Fatalf("expected clean CONTEXT: vsware without warning in bound repo:\n%s", out)
+		}
+
+		setActiveCtx("default")
+		t.Chdir(unboundRepo)
+		out, _, err = f.run(t, "compute", "brief")
+		if err != nil {
+			t.Fatalf("compute brief (default unbound): %v", err)
+		}
+		if !strings.Contains(out, "CONTEXT: default\n") || strings.Contains(out, "unbound repo") {
+			t.Fatalf("expected clean CONTEXT: default without warning:\n%s", out)
+		}
+	})
+
+	// --- sw offload run --dry-run ---
+	t.Run("offload run --dry-run", func(t *testing.T) {
+		f := setupComputeFakeForged(t)
+		f.flatResult = func(op *contract.Operation) (map[string]any, bool) {
+			if op.Capability == capability.ComputeAdviseV1 {
+				return map[string]any{
+					"decision":      "remote",
+					"instance":      "boat-dev",
+					"billing_model": "included_pool",
+					"reason":        "remote requested",
+				}, true
+			}
+			return nil, false
+		}
+
+		setActiveCtx("vsware")
+		t.Chdir(unboundRepo)
+		out, _, err := runCLIWithFake(t, f, &devHybridRunner{}, "offload", "run", "--dry-run", "--mode", "remote", "--", "go", "test")
+		if err != nil {
+			t.Fatalf("offload run --dry-run (vsware unbound): %v", err)
+		}
+		if !strings.Contains(out, "context=vsware") || !strings.Contains(out, "unbound repo") || !strings.Contains(out, "sw context use default") {
+			t.Fatalf("expected context=vsware and unbound warning in:\n%s", out)
+		}
+
+		t.Chdir(boundRepo)
+		out, _, err = runCLIWithFake(t, f, &devHybridRunner{}, "offload", "run", "--dry-run", "--mode", "remote", "--", "go", "test")
+		if err != nil {
+			t.Fatalf("offload run --dry-run (vsware bound): %v", err)
+		}
+		if !strings.Contains(out, "context=vsware") || strings.Contains(out, "unbound repo") {
+			t.Fatalf("expected context=vsware without warning in bound repo:\n%s", out)
+		}
+
+		setActiveCtx("default")
+		t.Chdir(unboundRepo)
+		out, _, err = runCLIWithFake(t, f, &devHybridRunner{}, "offload", "run", "--dry-run", "--mode", "remote", "--", "go", "test")
+		if err != nil {
+			t.Fatalf("offload run --dry-run (default unbound): %v", err)
+		}
+		if !strings.Contains(out, "context=default") || strings.Contains(out, "unbound repo") {
+			t.Fatalf("expected context=default without warning:\n%s", out)
+		}
+	})
+
+	// --- sw up --plan ---
+	t.Run("up --plan", func(t *testing.T) {
+		f := startTwelveVerbFakeDaemon(t)
+		f.views["providers"] = []map[string]any{
+			{"current": map[string]any{
+				"instance":     "local",
+				"kind":         "firecracker",
+				"health":       "ok",
+				"capabilities": []any{capability.MachineCreateV1},
+				"economics":    map[string]any{"billing_model": "local_free"},
+			}},
+		}
+
+		setActiveCtx("vsware")
+		out, _, err := f.run(nil, "up", "--dir", unboundRepo, "--plan")
+		if err != nil {
+			t.Fatalf("up --plan (vsware unbound): %v", err)
+		}
+		if !strings.Contains(out, "Context: vsware\n") || !strings.Contains(out, "unbound repo") || !strings.Contains(out, "sw context use default") {
+			t.Fatalf("expected Context: vsware and unbound warning in:\n%s", out)
+		}
+
+		out, _, err = f.run(nil, "up", "--dir", boundRepo, "--plan")
+		if err != nil {
+			t.Fatalf("up --plan (vsware bound): %v", err)
+		}
+		if !strings.Contains(out, "Context: vsware\n") || strings.Contains(out, "unbound repo") {
+			t.Fatalf("expected Context: vsware without warning in bound repo:\n%s", out)
+		}
+
+		setActiveCtx("default")
+		out, _, err = f.run(nil, "up", "--dir", unboundRepo, "--plan")
+		if err != nil {
+			t.Fatalf("up --plan (default unbound): %v", err)
+		}
+		if !strings.Contains(out, "Context: default\n") || strings.Contains(out, "unbound repo") {
+			t.Fatalf("expected Context: default without warning:\n%s", out)
+		}
+	})
 }

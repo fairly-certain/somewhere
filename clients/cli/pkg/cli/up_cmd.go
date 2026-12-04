@@ -182,7 +182,7 @@ func runUpProjectManifest(
 	}
 
 	if planOnly {
-		ctxName := daemon.resolveContextAtDir(cmd, workDir)
+		ctxName, unboundNonDefault := activeContextNoteFor(cmd, daemon, workDir)
 		alignedManifest := alignManifestGuestPaths(*manifest, discovered.Root)
 		planTarget := machineSlug
 		if preferredProvider != "" && preferredProvider != "auto" && !strings.Contains(planTarget, "/") {
@@ -201,7 +201,7 @@ func runUpProjectManifest(
 				planRate = resolvedRate
 			}
 		}
-		return renderUpPlan(cmd, options, plan, planTarget, planProvider, planRate)
+		return renderUpPlan(cmd, options, plan, planTarget, planProvider, planRate, ctxName, unboundNonDefault)
 	}
 
 	startedAt := time.Now()
@@ -353,6 +353,7 @@ func runUpAdHoc(
 	}
 
 	if planOnly {
+		ctxName, unboundNonDefault := activeContextNoteFor(cmd, daemon, workDir)
 		planTarget := chosen.Instance + "/" + wsName
 		plan := config.SwPlanV1{
 			Version: config.SwPlanVersion,
@@ -371,7 +372,7 @@ func runUpAdHoc(
 				},
 			},
 		}
-		return renderUpPlan(cmd, options, plan, planTarget, chosen.Instance, 0)
+		return renderUpPlan(cmd, options, plan, planTarget, chosen.Instance, 0, ctxName, unboundNonDefault)
 	}
 
 	startedAt := time.Now()
@@ -540,7 +541,7 @@ func submitAndFollowUp(
 	return settled, nil
 }
 
-func renderUpPlan(cmd *cobra.Command, options *globalOptions, plan config.SwPlanV1, target, provider string, rate float64) error {
+func renderUpPlan(cmd *cobra.Command, options *globalOptions, plan config.SwPlanV1, target, provider string, rate float64, ctxName string, unboundNonDefault bool) error {
 	if options.format == output.Quiet {
 		return nil
 	}
@@ -553,6 +554,11 @@ func renderUpPlan(cmd *cobra.Command, options *globalOptions, plan config.SwPlan
 		cliName = cmd.Root().Name()
 	}
 	_, _ = fmt.Fprintf(out, "Plan: %s (target: %s, provider: %s, est. $%.2f/hr)\n", plan.PlanID, cmpOr(target, "-"), cmpOr(provider, "auto"), rate)
+	ctxLabel := cmpOr(strings.TrimSpace(ctxName), "default")
+	_, _ = fmt.Fprintf(out, "Context: %s\n", ctxLabel)
+	if unboundNonDefault {
+		_, _ = fmt.Fprintf(out, "Warning: non-default context %q active in unbound repo; switch with 'sw context use default' if unintended\n", ctxLabel)
+	}
 	if plan.Trust != nil {
 		var gates []string
 		if len(plan.Trust.Destinations) > 0 {

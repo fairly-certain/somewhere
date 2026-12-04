@@ -67,6 +67,7 @@ type offloadRunResult struct {
 	Workload     string               `json:"workload,omitempty" yaml:"workload,omitempty"`
 	Instance     string               `json:"instance,omitempty" yaml:"instance,omitempty"`
 	Target       string               `json:"target,omitempty" yaml:"target,omitempty"`
+	Context      string               `json:"context,omitempty" yaml:"context,omitempty"`
 	BillingModel string               `json:"billing_model,omitempty" yaml:"billing_model,omitempty"`
 	Placement    string               `json:"placement,omitempty" yaml:"placement,omitempty"`
 	Shards       int                  `json:"shards,omitempty" yaml:"shards,omitempty"`
