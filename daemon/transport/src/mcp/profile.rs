@@ -105,16 +105,17 @@ A long Operation returns as a task whose taskId is the Operation; an ask you can
 /// What `server/discover` tells a model under the coding profile: where the code is, and a
 /// cheat sheet for the verbs that save it round trips.
 pub(super) const CODING_INSTRUCTIONS: &str = "Somewhere coding tools work in a running machine's checkout. \
-Name the machine as the machines View shows it (view.read {\"view\": \"machines\"}) and the repository by its path under ~/stack, such as services/api. \
-Orient with workspace.capsule.v1: the repository's ecosystems, recommended commands, scripts, hints and top entries. \
-Navigate with workspace.outline.v1 (symbols with line ranges, one per line) and workspace.search.v1, then read only the lines you need with workspace.read.v1 (start_line, end_line); its sha256 guards your edits. \
-Batch exploration into one workspace.eval.v1 script with the ws SDK: ws.list, ws.search, ws.read, ws.readMany, ws.outline, ws.json, ws.run; return a small value. With write: true, ws.write and ws.replace roll back together if the script throws. \
-Edit with workspace.patch.v1: edits carry expected_sha256; verify: [{\"command\": [\"eslint\", \"{touched}\"]}] checks the patched files under the same Lease, revert_on_verify_failure rolls back a failed check, and best_effort applies each file's edits on their own, listing refused files in failed_edits. \
-Build and test with workspace.run.v1 steps; parallel: true runs independent steps at once. workspace.revert.v1 undoes a patch by the operation its result names. \
-Before heavy runs, always read view.read {\"view\": \"compute-brief\"} first (10x smaller than providers) for host pressure, active pools, remaining allowance/quotas, and PAYG approval rules, and view.read {\"view\": \"contexts\"} for active work/personal context; never spend on payg providers without explicit user approval. \
-For remote repo execution, use sw dev up --provider <instance>, sw dev run -- <cmd>, and sw dev down (or sw offload advise/run). \
-For credentials or OTP codes, never ask for raw secrets in chat: read view.read {\"view\": \"secrets_bindings\"} and pass binding names in workspace.run.v1 secrets (resolved on the host and scrubbed from output). \
-Results are plain text: file contents verbatim, one match or symbol per line, each step's output under its own header.";
+Name the machine from view.read {\"view\": \"machines\"} and the repo path under ~/stack (e.g. services/api). \
+Orient with workspace.capsule.v1 (ecosystems, recommended commands, scripts, hints, top entries). \
+Navigate with workspace.outline.v1 (symbols/lines) and workspace.search.v1, then read needed lines with workspace.read.v1 (start_line, end_line; sha256 guards edits). \
+Batch exploration in one workspace.eval.v1 script: ws.list, ws.search, ws.read, ws.readMany, ws.outline, ws.json, ws.run; with write: true, ws.write/ws.replace roll back together on throw. \
+Edit with workspace.patch.v1 (expected_sha256; verify: [{\"command\": [\"eslint\", \"{touched}\"]}], revert_on_verify_failure, best_effort listing failed_edits). \
+Run checks with workspace.run.v1 (parallel: true); undo with workspace.revert.v1. \
+Before heavy runs or personal repos, read view.read {\"view\": \"compute-brief\"} (10x smaller than providers: host pressure, pools, quotas, PAYG rules) and view.read {\"view\": \"contexts\"} (or sw context status) for active work/personal context; never spend on payg providers without explicit user approval. \
+Offload/remote: sw offload advise --mode remote -- <cmd> (or sw offload run); sw dev up --provider <instance>, sw dev run -- <cmd>, sw dev down. \
+Preview/HTTPS share: sw open --port <p>; sw admin ingress share <target> --port <p> --provider tailscale-serve|cloudflare-tunnel --scope tailnet|public --ttl 30m (public shares require explicit human approval). \
+Secrets/OTP: never ask for raw secrets; read view.read {\"view\": \"secrets_bindings\"} and pass binding names in workspace.run.v1 secrets (host-resolved, scrubbed). \
+Results are plain text: verbatim files, one match/symbol per line, step headers.";
 
 /// The profile the request's header names, `all` when it names none.
 pub(super) fn profile_of(headers: &HeaderMap) -> Result<Profile, RpcError> {

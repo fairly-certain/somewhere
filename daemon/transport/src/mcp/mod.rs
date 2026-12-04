@@ -743,10 +743,14 @@ mod tests {
         for needle in [
             "payg",
             "explicit user approval",
+            "sw context status",
+            "sw offload advise --mode remote -- <cmd>",
             "sw dev up --provider <instance>",
             "sw dev run -- <cmd>",
             "sw dev down",
-            "sw offload advise/run",
+            "sw open --port <p>",
+            "sw admin ingress share <target> --port <p> --provider tailscale-serve|cloudflare-tunnel --scope tailnet|public --ttl 30m",
+            "public shares require explicit human approval",
         ] {
             assert!(
                 CODING_INSTRUCTIONS.contains(needle),

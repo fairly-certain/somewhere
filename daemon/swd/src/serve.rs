@@ -25,14 +25,14 @@ mod bundles;
 mod catalogue;
 mod policy;
 mod preview;
+mod startup_intents;
 mod workspace;
 
 pub use bootstrap::Paths;
 use bootstrap::{
-    StartupIntents, Tailnet, build_runtime, check_store_row, composition_error,
-    compute_allowance_policy, install_logging, join_driver, machine_durability_options, out,
-    owner_principal, place_export, protocol, rebuild_catalogue, reconcile_startup_intents,
-    registry_rows, snapshot_startup_intents, spawn_memory_monitor,
+    Tailnet, build_runtime, check_store_row, composition_error, compute_allowance_policy,
+    install_logging, join_driver, machine_durability_options, out, owner_principal, place_export,
+    protocol, rebuild_catalogue, registry_rows, spawn_memory_monitor,
 };
 
 /// What a binary adds to the composition: the harness adds the fake kind, its clock and its
@@ -234,7 +234,7 @@ pub struct Composed {
     web_proxy: Arc<crate::web_proxy::WebProxy>,
     fast: Option<Arc<dyn sw_transport::FastReads>>,
     pressure: Arc<crate::host_pressure::HostPressureTracker>,
-    pub(crate) startup_intents: Option<StartupIntents>,
+    pub(crate) startup_intents: Option<startup_intents::StartupIntents>,
     allowed_contexts: sw_transport::AllowedContexts,
 }
 
@@ -673,7 +673,7 @@ fn compose(
         web_proxy,
         fast,
         pressure,
-        startup_intents: snapshot_startup_intents(startup_intents_slot.get().cloned())?,
+        startup_intents: startup_intents::snapshot(startup_intents_slot.get().cloned())?,
         allowed_contexts,
     })
 }
@@ -914,7 +914,7 @@ struct Serving {
     /// The workspace family's reads, served outside any Operation.
     fast: Option<Arc<dyn sw_transport::FastReads>>,
     pressure: Arc<crate::host_pressure::HostPressureTracker>,
-    startup_intents: Option<StartupIntents>,
+    startup_intents: Option<startup_intents::StartupIntents>,
     allowed_contexts: sw_transport::AllowedContexts,
 }
 
@@ -958,7 +958,6 @@ async fn lifetime(
     if !recovery.headroom.admits() {
         tracing::warn!(headroom = %recovery.headroom, "daemon.headroom: the store's volume is below its floor; nothing new is admitted until space is freed, and accepted work settles");
     }
-    reconcile_startup_intents(serving.startup_intents.as_ref(), &daemon, &recovery).await;
     let listener = tokio::net::UnixListener::from_std(serving.listener)
         .map_err(|e| SwdError::Socket(e.to_string()))?;
     // The signal handlers, installed before either socket answers (F196).
@@ -1032,6 +1031,7 @@ async fn lifetime(
         // Every provider bundle with a configured instance starts with the daemon.
         extensions.start_providers(&daemon).await;
     }
+    startup_intents::spawn(&mut background, serving.startup_intents, &daemon, recovery);
     // The web proxy serves until the driver exits, its tasks owned by this future.
     let exit = serving
         .web_proxy
@@ -2101,7 +2101,7 @@ mod next_actions {
             .push((interrupted_op, sw_kernel::EffectClass::ReconcilableWrite));
 
         // Execute the exact startup reconciliation hook called by `lifetime(...)`.
-        let resolutions = rt.block_on(reconcile_startup_intents(
+        let resolutions = rt.block_on(startup_intents::reconcile_startup_intents(
             startup_intents.as_ref(),
             &started.daemon,
             &recovery,
@@ -2196,7 +2196,7 @@ mod next_actions {
                 effective_reap_action: Some(ReapAction::Stop),
             })
             .expect("rec err-lookup");
-        let err_intents = snapshot_startup_intents(Some(
+        let err_intents = startup_intents::snapshot(Some(
             startup_intents
                 .as_ref()
                 .expect("reconciler")
@@ -2204,7 +2204,7 @@ mod next_actions {
                 .clone(),
         ))
         .expect("snapshot err-lookup");
-        let err_resolutions = rt.block_on(reconcile_startup_intents(
+        let err_resolutions = rt.block_on(startup_intents::reconcile_startup_intents(
             err_intents.as_ref(),
             &started.daemon,
             &recovery,
