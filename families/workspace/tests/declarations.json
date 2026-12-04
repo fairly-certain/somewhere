@@ -439,7 +439,7 @@
         "mixed case": "ws:Apple/INT-9313#Services/API",
         "neither": null,
         "no machine": null,
-        "no repository": null,
+        "no repository": "ws:int-9313#~",
         "null": null,
         "odd names": null,
         "padded": "ws:  int-9313\t#app"

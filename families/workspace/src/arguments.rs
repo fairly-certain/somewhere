@@ -43,20 +43,44 @@ pub(crate) struct Request {
 }
 
 impl Request {
-    /// The request `arguments` hold, checked as every capability checks it.
+    /// The request `arguments` hold, checked as `edit` and `combine` check it.
     pub(crate) fn of(arguments: &Value) -> Result<Request, String> {
         let request: Request =
             serde_json::from_value(arguments.clone()).map_err(|e| e.to_string())?;
         request.checked()
     }
 
+    /// The request `arguments` hold for `workspace.revert.v1`, allowing neither `repository`
+    /// nor `root` to mean the guest home directory (matching `workspace.patch.v1`).
+    pub(crate) fn of_revert(arguments: &Value) -> Result<Request, String> {
+        if !arguments.is_object() {
+            return Err("workspace.revert.v1 arguments must be a JSON object".into());
+        }
+        let request: Request =
+            serde_json::from_value(arguments.clone()).map_err(|e| e.to_string())?;
+        request.checked_revert()
+    }
+
     /// The request with a machine named and every repository a path under the guest's home,
     /// or a root under it in place of the repository.
     pub(crate) fn checked(self) -> Result<Request, String> {
+        self.checked_with_home_default(false)
+    }
+
+    /// Checks a revert request: like [`Request::checked`], except omitting both `repository`
+    /// and `root` defaults to the guest home directory (`~`), aligning with `workspace.patch.v1`.
+    pub(crate) fn checked_revert(self) -> Result<Request, String> {
+        self.checked_with_home_default(true)
+    }
+
+    fn checked_with_home_default(self, allow_home_default: bool) -> Result<Request, String> {
         if self.machine.trim().is_empty() {
             return Err("the arguments need a machine".into());
         }
         match (self.repository.is_empty(), &self.root) {
+            (true, None) if allow_home_default => {
+                self.scope().dir().map_err(|e| e.to_string())?;
+            }
             (true, None) => return Err("missing field `repository`".into()),
             (false, Some(_)) => return Err("name the repository or the root, not both".into()),
             (true, Some(_)) => {
@@ -108,7 +132,7 @@ impl Request {
     /// `ws:<machine>#<repositories>`, the machine as `names` names it; `ws:<machine>#~/<root>`
     /// for a root, as a patch under it names its workspace.
     pub(crate) fn workspace(&self, names: &dyn MachineNames) -> String {
-        if self.root.is_some() {
+        if self.root.is_some() || self.repository.is_empty() {
             return self.scope().workspace(names);
         }
         format!(
@@ -310,6 +334,17 @@ mod tests {
         assert!(both.is_err_and(|e| e.contains("not both")));
         let neither = Request::of(&serde_json::json!({"machine": "int-1"}));
         assert_eq!(neither.err().as_deref(), Some("missing field `repository`"));
+        let revert_home = Request::of_revert(&serde_json::json!({
+            "machine": "fake/int-9313",
+            "operation": "op_01TEST"
+        }))
+        .expect("revert without repository or root defaults to home scope");
+        assert_eq!(revert_home.label(), "~");
+        assert_eq!(revert_home.workspace(&AsWritten), "ws:fake/int-9313#~");
+        assert_eq!(
+            revert_home.scope().dir().expect("dir"),
+            sw_compute::RunDir::Home
+        );
         let outside = Request::of(&serde_json::json!({"machine": "int-1", "root": "/etc"}));
         assert!(outside.is_err(), "an absolute root is refused");
         let repo = Request::of(&serde_json::json!({"machine": "int-1", "repository": "app"}))

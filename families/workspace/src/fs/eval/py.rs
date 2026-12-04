@@ -4,7 +4,15 @@ import hashlib, json, os, pathlib, re, subprocess, sys, traceback
 
 ROOT = pathlib.Path.cwd().resolve()
 ALLOW_WRITE = os.environ.get("SOMEWHERE_EVAL_WRITE") == "1"
-CODE = os.environ.get("SOMEWHERE_EVAL_CODE", "")
+def _load_eval_code():
+    raw_count = os.environ.get("SOMEWHERE_EVAL_CODE_CHUNKS", "")
+    if raw_count.isdigit() and int(raw_count) > 0:
+        return "".join(
+            os.environ.get(f"SOMEWHERE_EVAL_CODE_{i}", "")
+            for i in range(int(raw_count))
+        )
+    return os.environ.get("SOMEWHERE_EVAL_CODE", "")
+CODE = _load_eval_code()
 SENTINEL = "\n__SW_EVAL_ENVELOPE__"
 SKIP_DIRS = {"node_modules", ".git", "dist", "build", "target", ".next", ".turbo", "coverage"}
 _USER_STDOUT_CAP = 16 * 1024

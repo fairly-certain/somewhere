@@ -239,15 +239,25 @@ impl Interactive for Revert {
         call: EffectCall<'_>,
         _latest: Option<&InteractionReply>,
     ) -> Result<Answer<Stepped>, WorkspaceFailure> {
-        let request = checked(arguments.0)?;
+        if !call.arguments.is_object() {
+            return Err(WorkspaceFailure::Arguments(
+                "workspace.revert.v1 arguments must be a JSON object".into(),
+            ));
+        }
+        let request = arguments
+            .0
+            .checked_revert()
+            .map_err(WorkspaceFailure::Arguments)?;
         let operation = request.operation.clone().unwrap_or_default();
         let (workspace, bound) = writer(&call)?;
         // A patch step's snapshot holds the bytes it replaced and the digests it left, so it
         // is restored through the workspace calls with no git state read around it. A root
-        // holds patch steps alone, and an instance with no checkout has no edit step to read
-        // a tree for, so either is refused here with the step's standing.
+        // (or the default home scope) holds patch steps alone, and an instance with no checkout
+        // has no edit step to read a tree for, so either is refused here with the step's standing.
         let scope = request.scope();
-        let patches_only = request.root.is_some() || !self.instances.checks_out(&scope);
+        let patches_only = request.root.is_some()
+            || request.repository.is_empty()
+            || !self.instances.checks_out(&scope);
         if patches_only {
             // A machine this daemon does not reach is refused as such, before its steps.
             self.instances.fs(&scope)?;

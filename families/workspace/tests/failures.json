@@ -103,7 +103,7 @@
       "case": "workspace.revert.v1: arguments that are a sequence",
       "error": {
         "code": "failed",
-        "message": "missing field `repository`",
+        "message": "workspace.revert.v1 arguments must be a JSON object",
         "reason": "SW_WORKSPACE_ARGUMENTS",
         "retryable": false
       }
@@ -130,8 +130,8 @@
       "case": "workspace.revert.v1: no repository",
       "error": {
         "code": "failed",
-        "message": "missing field `repository`",
-        "reason": "SW_WORKSPACE_ARGUMENTS",
+        "message": " committed no step to ws:local/int-9313#app",
+        "reason": "SW_WORKSPACE_STEP_UNKNOWN",
         "retryable": false
       }
     },
@@ -1498,7 +1498,7 @@
         "ws:apple/int-9313#b/c",
         null,
         null,
-        null
+        "ws:local/int-9313#~"
       ]
     }
   ]

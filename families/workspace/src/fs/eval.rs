@@ -45,8 +45,34 @@ const EVAL_CAPTURE_BYTES: u64 = 128 << 10;
 const INLINE_PAYLOAD_BUDGET: usize = 24 << 10;
 /// Maximum script source length accepted (256 KiB).
 const MAX_CODE_BYTES: usize = 256 << 10;
+/// Maximum bytes placed into any single `SOMEWHERE_EVAL_CODE*` environment variable so scripts up
+/// to [`MAX_CODE_BYTES`] never trip Linux's 128 KiB `MAX_ARG_STRLEN` (`E2BIG`) limit.
+const CODE_CHUNK_MAX_BYTES: usize = 60 << 10;
 /// Sentinel prefix separating script stdout from the harness JSON envelope.
 const ENVELOPE_SENTINEL: &str = "\n__SW_EVAL_ENVELOPE__";
+
+/// Encodes `code` into `env` without exceeding [`CODE_CHUNK_MAX_BYTES`] in any single variable.
+fn encode_eval_code_env(code: &str, env: &mut BTreeMap<String, String>) {
+    if code.len() <= CODE_CHUNK_MAX_BYTES {
+        env.insert("SOMEWHERE_EVAL_CODE".into(), code.to_owned());
+        return;
+    }
+    let mut start = 0usize;
+    let mut chunk_idx = 0usize;
+    while start < code.len() {
+        let mut end = (start + CODE_CHUNK_MAX_BYTES).min(code.len());
+        while end > start && !code.is_char_boundary(end) {
+            end -= 1;
+        }
+        env.insert(
+            format!("SOMEWHERE_EVAL_CODE_{chunk_idx}"),
+            code[start..end].to_owned(),
+        );
+        start = end;
+        chunk_idx += 1;
+    }
+    env.insert("SOMEWHERE_EVAL_CODE_CHUNKS".into(), chunk_idx.to_string());
+}
 
 #[derive(Debug, Deserialize)]
 struct EvalEnvelope {
@@ -146,7 +172,7 @@ impl Verb for Eval {
             EvalLanguage::Python => vec!["python3".into(), "-c".into(), PY_HARNESS.into()],
         };
         let mut env = BTreeMap::new();
-        env.insert("SOMEWHERE_EVAL_CODE".into(), arguments.code);
+        encode_eval_code_env(&arguments.code, &mut env);
         env.insert(
             "SOMEWHERE_EVAL_WRITE".into(),
             if arguments.write { "1" } else { "0" }.into(),
@@ -174,6 +200,22 @@ impl Verb for Eval {
             None => (String::new(), String::new(), -1),
         };
         let stderr = strip_ansi(&raw_stderr);
+        if !raw_stdout.contains(ENVELOPE_SENTINEL) && exit_code < 0 {
+            let detail = if stderr.trim().is_empty() {
+                format!("eval runtime failed to start (status {exit_code})")
+            } else {
+                format!(
+                    "eval runtime failed to start (status {exit_code}): {}",
+                    stderr.trim()
+                )
+            };
+            return Err(WorkspaceFailure::Provider(
+                sw_compute::ProviderError::Failed {
+                    reason: sw_compute::reason::SW_PROVIDER_FAILED,
+                    message: detail,
+                },
+            ));
+        }
         let parsed = parse_eval_output(&raw_stdout, &stderr, reply.ok, exit_code);
         let (mut stdout, ok, mut result, touched, after_digests, mut error, rolled_back) = (
             parsed.stdout,
@@ -429,6 +471,70 @@ mod tests {
             assert!(parsed.ok, "Python chatty eval failed: {:?}", parsed.error);
             assert_eq!(parsed.result, Some(json!({"done": true})));
             assert!(parsed.stdout.contains("stdout capped"));
+        }
+    }
+
+    #[test]
+    fn large_180kib_eval_script_chunks_env_under_64kib_and_executes_in_js_and_python() {
+        let mut js_code = String::from("// ");
+        js_code.push_str(&"é".repeat(90 * 1024)); // ~180 KiB multi-byte UTF-8 (> 128 KiB MAX_ARG_STRLEN)
+        js_code.push_str("\nreturn { len: 180, ok: true };");
+        assert!(js_code.len() > 150 * 1024 && js_code.len() <= MAX_CODE_BYTES);
+
+        let mut js_env = BTreeMap::new();
+        encode_eval_code_env(&js_code, &mut js_env);
+        assert!(
+            js_env.contains_key("SOMEWHERE_EVAL_CODE_CHUNKS"),
+            "large code must use chunked env vars: {:?}",
+            js_env.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !js_env.contains_key("SOMEWHERE_EVAL_CODE"),
+            "large code must not put >64 KiB into SOMEWHERE_EVAL_CODE"
+        );
+        for (k, v) in &js_env {
+            assert!(
+                k.len() + 1 + v.len() <= 64 * 1024,
+                "env var {k} exceeded 64 KiB ({} B)",
+                v.len()
+            );
+        }
+        if let Ok(out) = std::process::Command::new("node")
+            .args(["-e", JS_HARNESS])
+            .envs(&js_env)
+            .env("SOMEWHERE_EVAL_WRITE", "0")
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let parsed = parse_eval_output(&stdout, &stderr, out.status.success(), 0);
+            assert!(parsed.ok, "180 KiB JS eval failed: {:?}", parsed.error);
+            assert_eq!(parsed.result, Some(json!({"len": 180, "ok": true})));
+        }
+
+        let mut py_code = String::from("# ");
+        py_code.push_str(&"p".repeat(180 * 1024));
+        py_code.push_str("\nws.emit({'len': 180, 'ok': True})\n");
+        let mut py_env = BTreeMap::new();
+        encode_eval_code_env(&py_code, &mut py_env);
+        for (k, v) in &py_env {
+            assert!(
+                k.len() + 1 + v.len() <= 64 * 1024,
+                "env var {k} exceeded 64 KiB ({} B)",
+                v.len()
+            );
+        }
+        if let Ok(out) = std::process::Command::new("python3")
+            .args(["-c", PY_HARNESS])
+            .envs(&py_env)
+            .env("SOMEWHERE_EVAL_WRITE", "0")
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let parsed = parse_eval_output(&stdout, &stderr, out.status.success(), 0);
+            assert!(parsed.ok, "180 KiB Python eval failed: {:?}", parsed.error);
+            assert_eq!(parsed.result, Some(json!({"len": 180, "ok": true})));
         }
     }
 }

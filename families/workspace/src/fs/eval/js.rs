@@ -9,7 +9,15 @@ const { execFileSync } = require('node:child_process');
 
 const ROOT = process.cwd();
 const ALLOW_WRITE = process.env.SOMEWHERE_EVAL_WRITE === '1';
-const CODE = process.env.SOMEWHERE_EVAL_CODE || '';
+const CODE = (() => {
+  const count = Number(process.env.SOMEWHERE_EVAL_CODE_CHUNKS || '0');
+  if (Number.isInteger(count) && count > 0) {
+    let out = '';
+    for (let i = 0; i < count; i++) out += process.env[`SOMEWHERE_EVAL_CODE_${i}`] || '';
+    return out;
+  }
+  return process.env.SOMEWHERE_EVAL_CODE || '';
+})();
 const SENTINEL = '\n__SW_EVAL_ENVELOPE__';
 const USER_STDOUT_CAP = 16 * 1024;
 const MAX_RESULT_BYTES = 48 * 1024;

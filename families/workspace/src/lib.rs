@@ -278,6 +278,23 @@ fn writer_lease() -> LeaseDecl {
     .waiting()
 }
 
+/// The writer Lease for `workspace.revert.v1`, which defaults to the guest home directory
+/// (`ws:<machine>#~`) when both `repository` and `root` are omitted.
+fn revert_writer_lease() -> LeaseDecl {
+    LeaseDecl::on(
+        ResourceKind::Workspace,
+        Mode::ExclusiveWrite,
+        LeaseOn::Derived(DeriveLease(Arc::new(|arguments, names| {
+            Request::of_revert(arguments)
+                .ok()
+                .map(|r| r.workspace(names))
+        }))),
+        LEASE,
+    )
+    .naming("the workspace's one writer")
+    .waiting()
+}
+
 /// What the composition root tells the family.
 #[derive(Clone, Default)]
 pub struct Settings {
@@ -424,6 +441,7 @@ pub fn register_with_fast_reads(
         };
         composer.capability(complete(declare(revert, host.as_str()).options(|o| {
             step(o);
+            o.leases = vec![revert_writer_lease()];
             o.reads_snapshots = true;
         }))?);
     }

@@ -1186,3 +1186,45 @@ async fn the_fast_path_answers_a_capsule_with_nothing_logged() {
         "nothing was written to the log"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revert_restores_patch_in_default_home_scope_without_repository_or_root() {
+    let rig = rig().await;
+    // Patch a file in default home scope (neither repository nor root passed).
+    let patch_op = rig
+        .submit(
+            "home-patch",
+            PATCH,
+            json!({
+                "machine": "local/int-9313",
+                "edits": [{
+                    "path": "scratch.txt",
+                    "op": "write_file",
+                    "content": "created in home scope\n",
+                    "overwrite": true
+                }]
+            }),
+        )
+        .await;
+    let patch_out = rig.succeeded(patch_op).await;
+    assert_eq!(patch_out["applied"], json!(true));
+    assert_eq!(patch_out["root"], json!("~"));
+
+    // Revert with ONLY {machine, operation} — no repository, no root.
+    let revert_op = rig
+        .submit(
+            "home-revert",
+            REVERT,
+            json!({
+                "machine": "local/int-9313",
+                "operation": patch_op.to_string(),
+            }),
+        )
+        .await;
+    let revert_out = rig.succeeded(revert_op).await;
+    assert_eq!(revert_out["reverted"], json!(patch_op.to_string()));
+    assert!(
+        !rig.fs.lock().files.contains_key("scratch.txt"),
+        "reverted home-scope file must be removed"
+    );
+}
