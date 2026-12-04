@@ -29,7 +29,7 @@ use super::share_proxy::normalize_path_for_filter;
 
 pub(crate) const REDEEM_PATH: &str = "/__sw_grant";
 pub(crate) const GRANT_COOKIE_NAME: &str = "__sw_grant";
-const GRANT_HEADER_NAME: &str = "x-somewhere-grant";
+pub(crate) const GRANT_HEADER_NAME: &str = "x-somewhere-grant";
 const PRINCIPAL_HEADER_NAME: &str = "x-somewhere-grant-principal";
 const GRANT_ID_HEADER_NAME: &str = "x-somewhere-grant-id";
 
@@ -133,6 +133,29 @@ fn is_grant_token(s: &str) -> bool {
     s.starts_with("swg_") || s.starts_with("sws_")
 }
 
+/// The grant token an `Authorization: Bearer` header carries, if it carries one.
+fn bearer_grant_token(headers: &HeaderMap) -> Option<&str> {
+    let auth = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    auth.strip_prefix("Bearer ")
+        .or_else(|| auth.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|s| is_grant_token(s))
+}
+
+/// The `;`-separated pairs of one `Cookie` header line, trimmed.
+fn cookie_pairs(line: &HeaderValue) -> impl Iterator<Item = &[u8]> {
+    let pairs = line.as_bytes().split(|b| *b == b';');
+    pairs
+        .map(<[u8]>::trim_ascii)
+        .filter(|pair| !pair.is_empty())
+}
+
+/// Whether one trimmed `Cookie` pair is the `__sw_grant` session cookie.
+fn is_grant_cookie(pair: &[u8]) -> bool {
+    let name = pair.strip_prefix(GRANT_COOKIE_NAME.as_bytes());
+    name.is_some_and(|rest| rest.starts_with(b"="))
+}
+
 fn extract_grant_token(headers: &HeaderMap) -> Option<String> {
     if let Some(val) = headers
         .get(GRANT_HEADER_NAME)
@@ -142,16 +165,7 @@ fn extract_grant_token(headers: &HeaderMap) -> Option<String> {
     {
         return Some(val.to_owned());
     }
-    if let Some(auth) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        && let Some(tok) = auth
-            .trim()
-            .strip_prefix("Bearer ")
-            .or_else(|| auth.trim().strip_prefix("bearer "))
-            .map(str::trim)
-            .filter(|s| is_grant_token(s))
-    {
+    if let Some(tok) = bearer_grant_token(headers) {
         return Some(tok.to_owned());
     }
     for cookie_hdr in headers.get_all(header::COOKIE) {
@@ -173,7 +187,9 @@ fn extract_grant_token(headers: &HeaderMap) -> Option<String> {
 fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
     let query = query?;
     for pair in query.split('&') {
-        let (k, v) = pair.split_once('=')?;
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
         if k == key && !v.is_empty() {
             return Some(v.to_owned());
         }
@@ -181,36 +197,37 @@ fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
     None
 }
 
-/// Strips any grant token header / `__sw_grant` cookie from `headers` before forwarding upstream,
-/// and stamps `X-Somewhere-Grant-Principal` + `X-Somewhere-Grant-Id`.
+/// Strips the grant credential from `headers` so no upstream ever sees it: the
+/// `X-Somewhere-Grant` header, an `Authorization` Bearer that is a grant token (`swg_` or
+/// `sws_`), and the `__sw_grant` cookie. A request that carries none of them is left as it was.
+pub(crate) fn strip_grant_credentials(headers: &mut HeaderMap) {
+    headers.remove(GRANT_HEADER_NAME);
+    if bearer_grant_token(headers).is_some() {
+        headers.remove(header::AUTHORIZATION);
+    }
+    let lines: Vec<HeaderValue> = headers.get_all(header::COOKIE).iter().cloned().collect();
+    if !lines.iter().flat_map(cookie_pairs).any(is_grant_cookie) {
+        return;
+    }
+    headers.remove(header::COOKIE);
+    for line in &lines {
+        let kept: Vec<&[u8]> = cookie_pairs(line).filter(|p| !is_grant_cookie(p)).collect();
+        if !kept.is_empty()
+            && let Ok(val) = HeaderValue::from_bytes(&kept.join(&b"; "[..]))
+        {
+            headers.append(header::COOKIE, val);
+        }
+    }
+}
+
+/// Strips the grant credential from `headers` before forwarding upstream, and stamps
+/// `X-Somewhere-Grant-Principal` + `X-Somewhere-Grant-Id`.
 pub(crate) fn sanitize_upstream_grant_headers(
     headers: &mut HeaderMap,
     grant_id: &str,
     agent_principal: &str,
 ) {
-    headers.remove(GRANT_HEADER_NAME);
-    let should_strip_auth = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.contains("swg_"));
-    if should_strip_auth {
-        headers.remove(header::AUTHORIZATION);
-    }
-    let kept_cookies: Vec<String> = headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|line| line.split(';'))
-        .map(str::trim)
-        .filter(|pair| !pair.is_empty() && !pair.starts_with(&format!("{GRANT_COOKIE_NAME}=")))
-        .map(str::to_owned)
-        .collect();
-    headers.remove(header::COOKIE);
-    if !kept_cookies.is_empty()
-        && let Ok(val) = HeaderValue::from_str(&kept_cookies.join("; "))
-    {
-        headers.insert(header::COOKIE, val);
-    }
+    strip_grant_credentials(headers);
     if let Ok(val) = HeaderValue::from_str(agent_principal) {
         headers.insert(HeaderName::from_static(PRINCIPAL_HEADER_NAME), val);
     }

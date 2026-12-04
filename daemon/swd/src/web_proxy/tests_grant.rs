@@ -8,6 +8,7 @@ use sw_family_ingress::GrantRequest;
 
 use super::grant::{
     GRANT_COOKIE_NAME, GrantIntercept, GrantManager, REDEEM_PATH, sanitize_upstream_grant_headers,
+    strip_grant_credentials,
 };
 use super::tests::{LOCAL, files, machine_with_gen, world};
 
@@ -222,4 +223,62 @@ async fn grant_redeems_cookie_enforces_method_path_generation_and_never_persists
     let swept = mgr.sweep();
     assert_eq!(swept.revoked_ids, vec![issued.grant.grant_id]);
     assert!(swept.rows.is_empty());
+}
+
+/// A redeemed session presents an `sws_` token, so a Bearer check for `swg_` alone forwarded
+/// the live session credential to the guest.
+#[test]
+fn sanitising_strips_a_bearer_of_either_grant_token_kind_and_leaves_other_credentials() {
+    for token in ["swg_bootstrap", "sws_session"] {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        headers.insert("x-somewhere-grant", HeaderValue::from_static("swg_header"));
+        sanitize_upstream_grant_headers(&mut headers, "grant_1", "agent:a");
+        assert!(headers.get(header::AUTHORIZATION).is_none(), "{token}");
+        assert!(headers.get("x-somewhere-grant").is_none(), "{token}");
+        assert_eq!(headers.get("x-somewhere-grant-id").unwrap(), "grant_1");
+    }
+
+    // The guest's own credentials pass through untouched, bytes and all.
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_static("Bearer app_token_mentioning_swg_"),
+    );
+    let cookie = HeaderValue::from_bytes(b"a=1;b=\xc3\xa9").unwrap();
+    headers.insert(header::COOKIE, cookie.clone());
+    strip_grant_credentials(&mut headers);
+    assert_eq!(
+        headers.get(header::AUTHORIZATION).unwrap(),
+        "Bearer app_token_mentioning_swg_"
+    );
+    assert_eq!(headers.get(header::COOKIE).unwrap(), cookie);
+}
+
+/// A valueless query pair before `token` used to end the search, so the redemption was
+/// refused as carrying no token at all.
+#[tokio::test]
+async fn redemption_reads_the_token_past_a_valueless_query_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _, clock) = world(Vec::new(), false);
+    let mgr = GrantManager::new(
+        Arc::new(base.with_loopback_guests()),
+        clock,
+        dir.path().join("ingress-grants.json"),
+        "workstation".into(),
+    );
+    let uri: Uri = format!("{REDEEM_PATH}?debug&token=swg_unknown")
+        .parse()
+        .unwrap();
+    let GrantIntercept::Answered(resp) = mgr
+        .intercept("int-4a", 30000, &Method::GET, &uri, &HeaderMap::new())
+        .await
+    else {
+        panic!("redemption always answers");
+    };
+    // 401: the token was read and is unknown. 400 would mean it was never found.
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }

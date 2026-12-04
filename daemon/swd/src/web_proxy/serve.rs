@@ -22,13 +22,14 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
+use super::grant::{GRANT_HEADER_NAME, strip_grant_credentials};
 use super::host::{
     ParsedHost, is_bare_localhost, origin_form, parse_direct_host, parse_mux_host,
     rewrite_location_from_localhost, rewrite_request_for_localhost, strip_broad_cookie_domains,
     strip_hop_by_hop, upgrading,
 };
 use super::ingress_runtime::PinResolution;
-use super::persona_auth::apply_proxy_auth;
+use super::persona_auth::{apply_proxy_auth, strip_trusted_headers};
 use super::proxy::{Change, MuxTarget, Refusal, WebProxy};
 use super::routes::HostRewrite;
 use super::upstream::{
@@ -234,9 +235,14 @@ async fn handle(
     proxy: &WebProxy,
     mode: ListenerMode,
     peer: SocketAddr,
-    request: Request<Incoming>,
+    mut request: Request<Incoming>,
     pool: &Pool,
 ) -> Response<Body> {
+    // A client never supplies swd's own identity headers, whichever upstream answers: the local
+    // machine, a peer tunnel or a cloud sandbox. The presented grant token goes with them and
+    // comes back below for the local grant intercept alone.
+    let presented_grant = request.headers().get(GRANT_HEADER_NAME).cloned();
+    strip_trusted_headers(request.headers_mut());
     let host = request
         .headers()
         .get(header::HOST)
@@ -447,7 +453,9 @@ async fn handle(
             return answer(StatusCode::BAD_GATEWAY, why);
         }
     };
-    let mut request = request;
+    if let Some(token) = presented_grant {
+        request.headers_mut().insert(GRANT_HEADER_NAME, token);
+    }
     let auth = apply_proxy_auth(proxy, &host, &parsed.machine, guest_port, &mut request).await;
     if let Some(resp) = auth {
         return resp;
@@ -592,6 +600,8 @@ where
     origin_form(&mut request);
     let headers = request.headers_mut();
     strip_hop_by_hop(headers, upgrade);
+    // No guest, local or a peer's, ever sees a grant credential, presented or authorised.
+    strip_grant_credentials(headers);
     // The browser is the only client: what it claims to forward for is replaced.
     if let Ok(value) = HeaderValue::from_str(&peer.ip().to_string()) {
         headers.insert("x-forwarded-for", value);

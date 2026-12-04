@@ -258,7 +258,9 @@ pub(crate) async fn forward_cloud_http(
 
     let method = reqwest::Method::from_bytes(request.method().as_str().as_bytes())
         .map_err(|e| format!("invalid HTTP method: {e}"))?;
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
+    // No cloud sandbox ever sees a grant credential.
+    super::grant::strip_grant_credentials(&mut parts.headers);
     let body_bytes = body
         .collect()
         .await

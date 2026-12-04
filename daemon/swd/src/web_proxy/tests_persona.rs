@@ -332,6 +332,27 @@ personas:
         plain_agent_raw.contains("x-somewhere-grant-principal: agent:claude/session-plain"),
         "{plain_agent_raw}"
     );
+    assert!(
+        !plain_agent_raw.contains(&plain_grant.token),
+        "the guest must never see the grant cookie: {plain_agent_raw}"
+    );
+    // The same grant presented as `X-Somewhere-Grant` or a Bearer is still read by the local
+    // intercept, and is still stripped before the guest sees the request.
+    for credential in ["X-Somewhere-Grant: ", "Authorization: Bearer "] {
+        let raw = send_raw(
+            proxy_addr,
+            &format!(
+                "GET /echo HTTP/1.1\r\nHost: {mux_host}\r\n{credential}{}\r\nConnection: close\r\n\r\n",
+                plain_grant.token
+            ),
+        )
+        .await;
+        assert!(
+            raw.contains("x-somewhere-grant-principal: agent:claude/session-plain"),
+            "{credential}: {raw}"
+        );
+        assert!(!raw.contains(&plain_grant.token), "{credential}: {raw}");
+    }
 
     // 6. Agent grant WITH `readonly` (`agent_allowed: true`) receives `readonly` JWT + `grant_id`,
     //    completely isolated from the human's `admin` persona!
@@ -436,8 +457,10 @@ personas:
 
     let mut h = HeaderMap::new();
     h.insert("x-somewhere-jwt", HeaderValue::from_static("spoof"));
+    h.insert("x-somewhere-grant", HeaderValue::from_static("swg_spoof"));
     strip_trusted_headers(&mut h);
     assert!(h.get("x-somewhere-jwt").is_none());
+    assert!(h.get("x-somewhere-grant").is_none());
 
     let mut cookie_hdr = HeaderMap::new();
     cookie_hdr.insert(

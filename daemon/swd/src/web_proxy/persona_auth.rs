@@ -7,7 +7,7 @@ use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use serde_json::{Value, json};
 
-use super::grant::{GrantIntercept, sanitize_upstream_grant_headers};
+use super::grant::{GRANT_HEADER_NAME, GrantIntercept, sanitize_upstream_grant_headers};
 use super::persona::{OIDC_DISCOVERY_PATH, OIDC_JWKS_PATH, OIDC_USERINFO_PATH};
 use super::proxy::WebProxy;
 
@@ -20,6 +20,7 @@ const TRUSTED_INBOUND_HEADERS: &[&str] = &[
     "x-somewhere-acting-principal",
     "x-somewhere-grant-principal",
     "x-somewhere-grant-id",
+    GRANT_HEADER_NAME,
 ];
 
 fn json_response(status: StatusCode, body: Value) -> Response<Body> {
@@ -39,7 +40,8 @@ fn json_response(status: StatusCode, body: Value) -> Response<Body> {
 }
 
 /// Strips every client-supplied `X-Somewhere-*` trusted-proxy identity header so callers can never
-/// spoof JWTs, personas, subjects, roles, or grant metadata.
+/// spoof JWTs, personas, subjects, roles, or grant metadata, and the grant token header so no
+/// upstream ever reads the token.
 pub(crate) fn strip_trusted_headers(headers: &mut HeaderMap) {
     for name in TRUSTED_INBOUND_HEADERS {
         headers.remove(*name);
@@ -47,7 +49,8 @@ pub(crate) fn strip_trusted_headers(headers: &mut HeaderMap) {
 }
 
 /// Runs the full Phase 4A + 4B proxy authentication/identity pipeline on an incoming request:
-/// 1. Strips untrusted inbound `X-Somewhere-*` identity headers (spoof prevention).
+/// 1. Expects the caller to have stripped the untrusted inbound `X-Somewhere-*` identity
+///    headers (spoof prevention) on every path, this one included.
 /// 2. Answers local `/__sw_oidc/.well-known/openid-configuration` and `/__sw_oidc/jwks.json`.
 /// 3. Enforces Phase 4A grants (`/__sw_grant`, method/path/TTL/Generation) when presented.
 /// 4. Resolves the effective Phase 4B persona (strictly isolating agent grants from human
@@ -60,8 +63,6 @@ pub(super) async fn apply_proxy_auth(
     guest_port: u16,
     request: &mut Request<Incoming>,
 ) -> Option<Response<Body>> {
-    strip_trusted_headers(request.headers_mut());
-
     let path = request.uri().path().to_owned();
     if let Some(personas) = proxy.personas.get() {
         if path == OIDC_DISCOVERY_PATH {

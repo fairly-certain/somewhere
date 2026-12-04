@@ -266,6 +266,87 @@ async fn unknown_peer_or_realm_fails_closed_instead_of_routing_to_local_machine(
     );
 }
 
+/// The peer-tunnel and cloud paths skip the local auth pipeline, so the strip must not live
+/// only there: a client could otherwise hand a peer's guest or a cloud sandbox a forged
+/// `X-Somewhere-*` identity, or leak a grant credential to it.
+#[tokio::test]
+async fn peer_and_cloud_upstreams_never_see_client_identity_headers_or_grant_credentials() {
+    // One upstream for both paths: it answers with the request head it received.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{head}",
+                    head.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let (base, _, _) = world(Vec::new(), false);
+    let proxy = Arc::new(base.with_loopback_guests());
+    proxy.attach_peer_dialer(Arc::new(FakePeerDialer {
+        peer_label: "linux-ws".into(),
+        owner_id: "dmn_linux".into(),
+        backend_port: port,
+        expected_generation: None,
+        calls: Mutex::new(Vec::new()),
+    }));
+    proxy.attach_cloud_resolver(Arc::new(FakeCloudResolver {
+        machine: "boat-box".into(),
+        target: CloudTarget {
+            url: reqwest::Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap(),
+            headers: Vec::new(),
+        },
+    }));
+
+    for host in ["int-remote.linux-ws.sw.localhost", "boat-box.sw.localhost"] {
+        let reply = through(proxy.clone(), port, |at| async move {
+            raw_http(
+                at,
+                &format!(
+                    "GET /app HTTP/1.1\r\nHost: {host}:{port}\r\n\
+                     X-Somewhere-JWT: forged.jwt.token\r\n\
+                     X-Somewhere-Persona: superadmin\r\n\
+                     X-Somewhere-Grant-Principal: agent:forged\r\n\
+                     X-Somewhere-Grant: swg_header_token\r\n\
+                     Authorization: Bearer sws_bearer_token\r\n\
+                     Cookie: app=keepme; __sw_grant=sws_cookie_token\r\n\
+                     Connection: close\r\n\r\n"
+                ),
+            )
+            .await
+        })
+        .await;
+        assert!(reply.starts_with("HTTP/1.1 200 OK"), "{host}: {reply}");
+        let (_, upstream_saw) = reply.split_once("\r\n\r\n").unwrap();
+        assert!(upstream_saw.starts_with("get /app"), "{host}: {reply}");
+        for forbidden in [
+            "x-somewhere-jwt",
+            "x-somewhere-persona",
+            "x-somewhere-grant",
+            "swg_header_token",
+            "sws_bearer_token",
+            "sws_cookie_token",
+        ] {
+            assert!(
+                !upstream_saw.contains(forbidden),
+                "{host} upstream saw {forbidden}: {upstream_saw}"
+            );
+        }
+        assert!(
+            upstream_saw.contains("app=keepme"),
+            "{host}: {upstream_saw}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn cloud_upstream_injects_auth_pins_host_strips_cookies_and_never_follows_3xx_with_credentials()
  {
