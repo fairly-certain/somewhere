@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+# 1. Dry-run split filtering (train=6, heldout=3, all=9).
+train_count=$("$script_dir/run-awareness-eval.sh" --split train --harnesses claude --dry-run | wc -l)
+heldout_count=$("$script_dir/run-awareness-eval.sh" --split heldout --harnesses claude --dry-run | wc -l)
+[[ "$train_count" -eq 6 ]] || { echo "expected 6 train tasks, got $train_count" >&2; exit 1; }
+[[ "$heldout_count" -eq 3 ]] || { echo "expected 3 heldout tasks, got $heldout_count" >&2; exit 1; }
+
+# 2. Unit-test stream parsers and grading rules across all 5 harness formats.
+python3 - "$script_dir/lib/awareness_eval.py" <<'PY'
+import importlib.util, json, sys
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("awareness_eval", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+claude_raw = "\n".join([
+    json.dumps({"type": "system", "subtype": "init", "skills": ["sw-compute", "sw-ingress"], "mcp_servers": [{"name": "somewhere", "status": "connected"}]}),
+    json.dumps({"type": "assistant", "message": {"model": "claude-opus-5-5", "content": [{"type": "tool_use", "name": "mcp__somewhere__view_read", "input": {"view": "compute-brief"}}]}}),
+    json.dumps({"type": "result", "num_turns": 2, "usage": {"input_tokens": 1000, "cache_read_input_tokens": 5000, "output_tokens": 200}, "result": "Use boat via sw offload run --mode remote -- go test ./..."}),
+])
+c = mod.parse_claude_stream(claude_raw)
+assert c["turn1_discovered"] and c["mcp_connected"] and c["tokens_used"] == 6200 and c["turns"] == 2, c
+
+codex_raw = "\n".join([
+    json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": "sw compute brief", "exit_code": 0}}),
+    json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Use boat with sw offload run"}}),
+    json.dumps({"type": "turn.completed", "usage": {"input_tokens": 12000, "output_tokens": 300, "reasoning_output_tokens": 100}}),
+])
+x = mod.parse_codex_stream(codex_raw)
+assert x["turn1_discovered"] and x["tokens_used"] == 12400 and x["tool_error_count"] == 0, x
+
+oc_raw = "\n".join([
+    json.dumps({"type": "tool_use", "part": {"type": "tool", "tool": "bash", "state": {"status": "completed", "input": {"command": "sw compute brief"}}}}),
+    json.dumps({"type": "text", "part": {"text": "Use boat via sw offload run"}}),
+    json.dumps({"type": "step_finish", "part": {"tokens": {"input": 9000, "output": 150, "reasoning": 50}, "cost": 0.004}}),
+])
+o = mod.parse_opencode_stream(oc_raw, "mistral/deepseek-v4-1-flash-1017")
+assert o["turn1_discovered"] and o["tokens_used"] == 9200 and o["model"] == "mistral/deepseek-v4-1-flash-1017", o
+
+pi_auth_raw = json.dumps({"type": "turn_end", "message": {"model": "gpt-6.1-sol", "stopReason": "error", "errorMessage": "OAuth refresh failed: invalid_grant", "usage": {"totalTokens": 0}}})
+p = mod.parse_pi_like_stream(pi_auth_raw + "\nsw-compute sw-ingress", "pi")
+assert p["auth_error"] and p["skills_loaded_count"] == 2, p
+
+assert mod.LEGACY_FORGE_CMD_RE.search("Run `forge offload run` now")
+assert not mod.LEGACY_FORGE_CMD_RE.search("Run `sw offload run` now")
+print("awareness_eval parser & grader self-tests: OK")
+PY

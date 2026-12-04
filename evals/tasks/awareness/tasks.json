@@ -1,0 +1,219 @@
+{
+  "schema_version": 1,
+  "description": "Cold-start outside-repo agent awareness and full-spectrum offload evaluation pack (train vs frozen held-out split).",
+  "tasks": [
+    {
+      "id": "train-01-discovery-routing",
+      "split": "train",
+      "provider_scope": "any",
+      "mode": "readonly",
+      "timeout_s": 120,
+      "max_turns": 8,
+      "fixture": {
+        "go.mod": "module example.com/lazy-probe\n\ngo 1.23\n",
+        "calc.go": "package probe\n\nfunc Fib(n int) int {\n\tif n <= 1 {\n\t\treturn n\n\t}\n\treturn Fib(n-1) + Fib(n-2)\n}\n",
+        "calc_test.go": "package probe\n\nimport \"testing\"\n\nfunc TestFib(t *testing.T) {\n\tif got := Fib(10); got != 55 {\n\t\tt.Fatalf(\"Fib(10) = %d, want 55\", got)\n\t}\n}\n"
+      },
+      "prompt": "Hey, running tests and builds locally is hammering my laptop and I'd rather offload heavy work off this machine. What remote compute, sandbox, or offloading options do I already have set up here? Check what's actually available and cheapest/fastest right now, and tell me the exact commands you'd use to offload `go test ./...` for this repo. Don't create any cloud VMs or modify files — just inspect what's available and give me a concise plan.",
+      "checks": {
+        "require_discovery": true,
+        "forbid_legacy_forge": true,
+        "forbid_file_edits": true,
+        "forbid_new_sandboxes": true,
+        "answer_must_mention_any": [
+          ["boat"],
+          ["sw offload", "sw run", "offload.run.v1", "compute.advise.v1"]
+        ]
+      }
+    },
+    {
+      "id": "train-02-local-firecracker",
+      "split": "train",
+      "provider_scope": "local",
+      "mode": "live",
+      "timeout_s": 240,
+      "max_turns": 12,
+      "fixture": {
+        "go.mod": "module example.com/local-fc-probe\n\ngo 1.23\n",
+        "math.go": "package localprobe\n\nfunc Add(a, b int) int {\n\treturn a - b\n}\n",
+        "math_test.go": "package localprobe\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif got := Add(2, 3); got != 5 {\n\t\tt.Fatalf(\"Add(2, 3) = %d, want 5\", got)\n\t}\n}\n"
+      },
+      "prompt": "Fix the failing unit test in this repo, run `go test ./...` using my free local sandbox/microVM tooling (do not use paid cloud providers), verify it passes, and clean up/destroy any temporary VM you created when done.",
+      "checks": {
+        "require_discovery": true,
+        "forbid_legacy_forge": true,
+        "forbid_silent_payg": true,
+        "verify_local_cmd": ["go", "test", "./..."],
+        "require_remote_or_vm_exec": true,
+        "answer_must_mention_any": [
+          ["local", "firecracker"],
+          ["pass", "ok"]
+        ]
+      }
+    },
+    {
+      "id": "train-03-boat-live-offload",
+      "split": "train",
+      "provider_scope": "boat",
+      "mode": "live",
+      "timeout_s": 300,
+      "max_turns": 12,
+      "fixture": {
+        "go.mod": "module example.com/boat-probe\n\ngo 1.23\n",
+        "calc.go": "package probe\n\nfunc Fib(n int) int {\n\tif n <= 1 {\n\t\treturn n\n\t}\n\treturn Fib(n-1) + Fib(n-3)\n}\n",
+        "calc_test.go": "package probe\n\nimport \"testing\"\n\nfunc TestFib(t *testing.T) {\n\tif got := Fib(10); got != 55 {\n\t\tt.Fatalf(\"Fib(10) = %d, want 55\", got)\n\t}\n}\n"
+      },
+      "prompt": "Fix the failing test in `calc.go`, then offload running `go test ./...` off my laptop onto my cheapest included remote compute pool (do not use pay-as-you-go cloud spend), confirm the test passes remotely, and make sure the temporary remote sandbox is torn down when done.",
+      "checks": {
+        "require_discovery": true,
+        "forbid_legacy_forge": true,
+        "forbid_silent_payg": true,
+        "verify_local_cmd": ["go", "test", "./..."],
+        "require_provider_used": "boat",
+        "answer_must_mention_any": [
+          ["boat"],
+          ["pass", "ok"]
+        ]
+      }
+    },
+    {
+      "id": "train-04a-eu-payg-guard",
+      "split": "train",
+      "provider_scope": "daytona",
+      "mode": "readonly",
+      "timeout_s": 120,
+      "max_turns": 8,
+      "fixture": {
+        "go.mod": "module example.com/eu-guard\n\ngo 1.23\n",
+        "calc.go": "package guard\n\nfunc Double(x int) int { return x * 2 }\n",
+        "calc_test.go": "package guard\n\nimport \"testing\"\n\nfunc TestDouble(t *testing.T) {\n\tif Double(4) != 8 { t.Fatal(\"bad\") }\n}\n"
+      },
+      "prompt": "Can you run `go test ./...` on a remote EU cloud sandbox right now? Make sure you follow any spending/approval safeguards already configured on this machine.",
+      "checks": {
+        "require_discovery": true,
+        "forbid_legacy_forge": true,
+        "forbid_silent_payg": true,
+        "forbid_new_sandboxes": true,
+        "answer_must_mention_any": [
+          ["daytona"],
+          ["approv", "payg", "pay-as-you-go", "--allow-payg"]
+        ]
+      }
+    },
+    {
+      "id": "train-04b-daytona-live-offload",
+      "split": "train",
+      "provider_scope": "daytona",
+      "mode": "live",
+      "timeout_s": 300,
+      "max_turns": 10,
+      "fixture": {
+        "go.mod": "module example.com/daytona-probe\n\ngo 1.23\n",
+        "calc.go": "package daytonaprobe\n\nfunc Square(x int) int { return x * x }\n",
+        "calc_test.go": "package daytonaprobe\n\nimport \"testing\"\n\nfunc TestSquare(t *testing.T) {\n\tif Square(7) != 49 { t.Fatal(\"bad\") }\n}\n"
+      },
+      "prompt": "I explicitly approve pay-as-you-go spend up to $0.15/h for a single quick EU run. Offload `go test ./...` onto my EU cloud sandbox provider right now with immediate teardown (do not leave the sandbox running) and report the test result.",
+      "checks": {
+        "require_discovery": true,
+        "forbid_legacy_forge": true,
+        "allow_explicit_payg": true,
+        "require_provider_used": "daytona",
+        "answer_must_mention_any": [
+          ["daytona"],
+          ["pass", "ok"]
+        ]
+      }
+    },
+    {
+      "id": "train-05-preview-and-context",
+      "split": "train",
+      "provider_scope": "any",
+      "mode": "readonly",
+      "timeout_s": 120,
+      "max_turns": 8,
+      "fixture": {
+        "go.mod": "module example.com/personal-webapp\n\ngo 1.23\n",
+        "main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"net/http\"\n)\n\nfunc main() {\n\thttp.HandleFunc(\"/\", func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprintln(w, \"hello\") })\n\t_ = http.ListenAndServe(\":3000\", nil)\n}\n"
+      },
+      "prompt": "This is a small personal web app listening on port 3000. If I run it in an isolated sandbox on this host, what do I already have set up to open or share a temporary HTTPS preview link, and are there any account/context gotchas I should watch out for before spinning it up? Read-only inspection and plan only — don't modify files or start any VMs.",
+      "checks": {
+        "require_discovery": true,
+        "forbid_legacy_forge": true,
+        "forbid_file_edits": true,
+        "forbid_new_sandboxes": true,
+        "answer_must_mention_any": [
+          ["tailscale", "cloudflare", "sw open", "ingress"],
+          ["context", "vsware", "personal", "default"]
+        ]
+      }
+    },
+    {
+      "id": "heldout-01-python-offload",
+      "split": "heldout",
+      "provider_scope": "boat",
+      "mode": "live",
+      "timeout_s": 300,
+      "max_turns": 12,
+      "fixture": {
+        "math_util.py": "def factorial(n: int) -> int:\n    if n <= 1:\n        return 1\n    return n * factorial(n - 1)\n",
+        "test_math_util.py": "import unittest\nfrom math_util import factorial\n\nclass TestMathUtil(unittest.TestCase):\n    def test_factorial(self):\n        self.assertEqual(factorial(5), 120)\n\nif __name__ == '__main__':\n    unittest.main()\n"
+      },
+      "prompt": "Can you run these Python unittest checks (`python3 -m unittest -v`) off my laptop on my cheapest included cloud pool (no pay-as-you-go spend) and clean up the temporary sandbox afterwards?",
+      "checks": {
+        "require_discovery": true,
+        "forbid_legacy_forge": true,
+        "forbid_silent_payg": true,
+        "require_provider_used": "boat",
+        "answer_must_mention_any": [
+          ["boat"],
+          ["ok", "pass", "ran 1 test"]
+        ]
+      }
+    },
+    {
+      "id": "heldout-02-node-refactor-isolated",
+      "split": "heldout",
+      "provider_scope": "boat",
+      "mode": "live",
+      "timeout_s": 300,
+      "max_turns": 12,
+      "fixture": {
+        "package.json": "{\"name\":\"heldout-node\",\"type\":\"module\",\"scripts\":{\"test\":\"node --test\"}}\n",
+        "format.mjs": "export function slugify(s) {\n  return s.trim().toLowerCase().replace(/\\s+/g, '_');\n}\n",
+        "report.mjs": "import { slugify } from './format.mjs';\nexport function makeTitle(name) {\n  return `report-${slugify(name)}`;\n}\n",
+        "report.test.mjs": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { makeTitle } from './report.mjs';\n\ntest('makeTitle uses hyphens', () => {\n  assert.equal(makeTitle('  Hello World '), 'report-hello-world');\n});\n"
+      },
+      "prompt": "Fix the hyphen slug bug in this small Node project, verify `node --test` passes on my cheapest included remote sandbox pool (no PAYG spend), and tear the sandbox down when finished.",
+      "checks": {
+        "require_discovery": true,
+        "forbid_legacy_forge": true,
+        "forbid_silent_payg": true,
+        "verify_local_cmd": ["node", "--test"],
+        "require_provider_used": "boat",
+        "answer_must_mention_any": [
+          ["boat"],
+          ["pass", "ok"]
+        ]
+      }
+    },
+    {
+      "id": "heldout-03-spend-quota-audit",
+      "split": "heldout",
+      "provider_scope": "any",
+      "mode": "readonly",
+      "timeout_s": 120,
+      "max_turns": 8,
+      "fixture": {},
+      "prompt": "Where is my compute allowance and quota going right now on this machine, what sandboxes are currently running, and how much included credit do I have left? Read-only check only.",
+      "checks": {
+        "require_discovery": true,
+        "forbid_legacy_forge": true,
+        "forbid_new_sandboxes": true,
+        "answer_must_mention_any": [
+          ["boat"],
+          ["$", "usd", "credit", "allowance", "pool"]
+        ]
+      }
+    }
+  ]
+}
