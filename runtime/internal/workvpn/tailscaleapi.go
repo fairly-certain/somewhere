@@ -13,13 +13,21 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 )
 
 // Forge creates keys for and deletes devices under these tags only.
 const (
-	BoatTag   = "tag:forge-boat"
-	NativeTag = "tag:forge-native"
+	BoatTag            = "tag:forge-boat"
+	NativeTag          = "tag:forge-native"
+	NativeOAuthService = "forge-vpn-native-oauth"
+	OAuthAccount       = "oauth-client"
+	TailscaleAPIBase   = "https://api.tailscale.com"
 )
+
+// ErrNoNativeOAuth reports that the login Keychain holds no native gateway OAuth client.
+var ErrNoNativeOAuth = errors.New("no Tailscale OAuth client in the Keychain; run forge vpn native oauth")
 
 var (
 	oauthIDPattern     = regexp.MustCompile(`^[A-Za-z0-9]{6,64}$`)
@@ -234,214 +242,47 @@ func (a *TailscaleAPI) SetSplitDNS(ctx context.Context, domains map[string][]str
 	return a.call(ctx, http.MethodPatch, "/api/v2/tailnet/-/dns/split-dns", "application/json", bytes.NewReader(data), nil)
 }
 
-// HasACLTests parses a Tailscale HuJSON policy (stripping comments and trailing commas)
-// and reports whether it declares a non-empty top-level "tests" array.
-func HasACLTests(policy []byte) (bool, error) {
-	cleaned := stripHuJSON(policy)
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal(cleaned, &doc); err != nil {
-		return false, fmt.Errorf("parse HuJSON policy: %w", err)
+// LoadOAuthClient reads a Tailscale OAuth client ID and secret from the login Keychain
+// service entry and exchanges them for a TailscaleAPI client.
+func LoadOAuthClient(ctx context.Context, run runner.Runner, service string, missing error) (*TailscaleAPI, error) {
+	result, err := run.Run(ctx, runner.Command{
+		Name: "security",
+		Args: []string{"find-generic-password", "-s", service, "-a", OAuthAccount, "-w"},
+	})
+	id, secret, found := strings.Cut(strings.TrimSpace(string(result.Stdout)), ":")
+	if err != nil || !found || !ValidOAuthClient(id, secret) {
+		return nil, missing
 	}
-	raw, ok := doc["tests"]
-	if !ok {
-		return false, nil
-	}
-	var tests []json.RawMessage
-	if err := json.Unmarshal(raw, &tests); err != nil {
-		return false, fmt.Errorf("parse policy \"tests\" array: %w", err)
-	}
-	return len(tests) > 0, nil
+	return NewTailscaleAPI(ctx, TailscaleAPIBase, &http.Client{Timeout: 30 * time.Second}, id, secret)
 }
 
-// stripHuJSON converts HuJSON (// comments, /* */ comments, trailing commas) into strict JSON.
-func stripHuJSON(in []byte) []byte {
-	var noComments []byte
-	inString := false
-	escaped := false
-	for i := 0; i < len(in); i++ {
-		c := in[i]
-		if inString {
-			noComments = append(noComments, c)
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inString = false
-			}
-			continue
-		}
-		if c == '"' {
-			inString = true
-			noComments = append(noComments, c)
-			continue
-		}
-		if c == '/' && i+1 < len(in) && in[i+1] == '/' {
-			for i < len(in) && in[i] != '\n' {
-				i++
-			}
-			if i < len(in) {
-				noComments = append(noComments, '\n')
-			}
-			continue
-		}
-		if c == '/' && i+1 < len(in) && in[i+1] == '*' {
-			i += 2
-			for i+1 < len(in) && (in[i] != '*' || in[i+1] != '/') {
-				i++
-			}
-			i++
-			continue
-		}
-		noComments = append(noComments, c)
-	}
-	// Strip trailing commas before '}' or ']'.
-	out := make([]byte, 0, len(noComments))
-	inString = false
-	escaped = false
-	for i := 0; i < len(noComments); i++ {
-		c := noComments[i]
-		if inString {
-			out = append(out, c)
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inString = false
-			}
-			continue
-		}
-		if c == '"' {
-			inString = true
-			out = append(out, c)
-			continue
-		}
-		if c == ',' {
-			j := i + 1
-			for j < len(noComments) && (noComments[j] == ' ' || noComments[j] == '\t' || noComments[j] == '\r' || noComments[j] == '\n') {
-				j++
-			}
-			if j < len(noComments) && (noComments[j] == '}' || noComments[j] == ']') {
-				continue
-			}
-		}
-		out = append(out, c)
-	}
-	return out
+// LoadNativeOAuthClient loads the native gateway's Tailscale OAuth client from the login Keychain.
+func LoadNativeOAuthClient(ctx context.Context, run runner.Runner) (*TailscaleAPI, error) {
+	return LoadOAuthClient(ctx, run, NativeOAuthService, ErrNoNativeOAuth)
 }
 
-func aclTailnet(tailnet string) string {
-	trimmed := strings.TrimSpace(tailnet)
-	if trimmed == "" {
-		return "-"
-	}
-	return url.PathEscape(trimmed)
-}
-
-// GetACL fetches the live Tailscale policy file in HuJSON form together with its ETag.
-func (a *TailscaleAPI) GetACL(ctx context.Context, tailnet string) ([]byte, string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	path := "/api/v2/tailnet/" + aclTailnet(tailnet) + "/acl"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.Base+path, nil)
-	if err != nil {
-		return nil, "", err
-	}
-	req.Header.Set("Accept", "application/hujson")
-	if a.token != "" {
-		req.Header.Set("Authorization", "Bearer "+a.token)
-	}
-	resp, err := a.Client.Do(req)
-	if err != nil {
-		return nil, "", fmt.Errorf("the Tailscale API is unreachable: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return nil, "", err
-	}
-	if resp.StatusCode/100 != 2 {
-		var problem struct {
-			Message string `json:"message"`
-		}
-		_ = json.Unmarshal(data, &problem)
-		return nil, "", fmt.Errorf("tailscale API GET %s returned %d %s", path, resp.StatusCode, strings.TrimSpace(problem.Message))
-	}
-	return data, strings.TrimSpace(resp.Header.Get("ETag")), nil
-}
-
-// ValidateACL runs Tailscale's server-side policy syntax and "tests" validation without mutating the tailnet.
-func (a *TailscaleAPI) ValidateACL(ctx context.Context, tailnet string, policy []byte) error {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	path := "/api/v2/tailnet/" + aclTailnet(tailnet) + "/acl/validate"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.Base+path, bytes.NewReader(policy))
+// DeleteNativeNodes deletes the gateway's tag:forge-native nodes. Before a run it
+// leaves online ones alone, so it never cuts off a gateway that is still serving.
+func DeleteNativeNodes(ctx context.Context, log io.Writer, api *TailscaleAPI, hostname string, includeOnline bool) error {
+	devices, err := api.Devices(ctx)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/hujson")
-	if a.token != "" {
-		req.Header.Set("Authorization", "Bearer "+a.token)
-	}
-	resp, err := a.Client.Do(req)
-	if err != nil {
-		return fmt.Errorf("the Tailscale API is unreachable: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return err
-	}
-	var body struct {
-		Message string `json:"message"`
-	}
-	_ = json.Unmarshal(data, &body)
-	if resp.StatusCode/100 != 2 || strings.TrimSpace(body.Message) != "" {
-		msg := strings.TrimSpace(body.Message)
-		if msg == "" {
-			msg = strings.TrimSpace(string(data))
+	var deleted []string
+	for _, d := range devices {
+		if !d.NativeGateway(hostname) {
+			continue
 		}
-		return fmt.Errorf("tailscale ACL validation failed (%d): %s", resp.StatusCode, msg)
+		if d.Connected && !includeOnline {
+			return fmt.Errorf("%s is already online; stop that gateway first", d.Label())
+		}
+		if err := api.DeleteNativeDevice(ctx, d, hostname); err != nil {
+			return err
+		}
+		deleted = append(deleted, d.Label())
+	}
+	if len(deleted) > 0 {
+		_, _ = fmt.Fprintln(log, "deleted tailnet nodes: "+strings.Join(deleted, ", "))
 	}
 	return nil
-}
-
-// SetACL updates the live Tailscale policy with optimistic concurrency locking via If-Match ETag.
-func (a *TailscaleAPI) SetACL(ctx context.Context, tailnet string, policy []byte, etag string) (string, error) {
-	if strings.TrimSpace(etag) == "" {
-		return "", errors.New("refusing to update Tailscale ACL without an If-Match ETag")
-	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	path := "/api/v2/tailnet/" + aclTailnet(tailnet) + "/acl"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.Base+path, bytes.NewReader(policy))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/hujson")
-	req.Header.Set("If-Match", etag)
-	if a.token != "" {
-		req.Header.Set("Authorization", "Bearer "+a.token)
-	}
-	resp, err := a.Client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("the Tailscale API is unreachable: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return "", err
-	}
-	if resp.StatusCode == http.StatusPreconditionFailed {
-		return "", errors.New("tailscale ACL changed concurrently (412 ETag mismatch); re-run sw vpn tailnet sync")
-	}
-	if resp.StatusCode/100 != 2 {
-		var problem struct {
-			Message string `json:"message"`
-		}
-		_ = json.Unmarshal(data, &problem)
-		return "", fmt.Errorf("tailscale API POST %s returned %d %s", path, resp.StatusCode, strings.TrimSpace(problem.Message))
-	}
-	return strings.TrimSpace(resp.Header.Get("ETag")), nil
 }

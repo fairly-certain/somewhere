@@ -323,6 +323,69 @@ func TestDevSnapshotRefreshRequiresInstance(t *testing.T) {
 	}
 }
 
+func TestDevSnapshotRefreshWireSequenceAndDevStatusJSONError(t *testing.T) {
+	repoDir, headSHA := initDevTestRepo(t)
+	t.Chdir(repoDir)
+
+	cfgPath := filepath.Join(t.TempDir(), "forge.yaml")
+	cfgYAML := "instances:\n  - id: boat\n    kind: boat\n  - id: boat-dev\n    kind: boat\n    configuration:\n      from: old-snap\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	f := setupComputeFakeForged(t)
+	f.capabilities = append(f.capabilities, capability.MachineCreateV1, capability.MachineStopV1, capability.MachineCheckpointV1)
+	f.flatResult = func(op *contract.Operation) (map[string]any, bool) {
+		if op.Capability == capability.MachineCheckpointV1 {
+			return map[string]any{"checkpoint": "snap-new-1"}, true
+		}
+		return map[string]any{"ok": true}, true
+	}
+
+	stdout, _, err := runCLIWithFake(t, f, &devHybridRunner{}, "--config", cfgPath, "dev", "snapshot", "refresh", "--instance", "boat-dev", "-o", "json")
+	if err != nil {
+		t.Fatalf("dev snapshot refresh failed: %v", err)
+	}
+	wantCaps := []string{
+		capability.MachineCreateV1,
+		capability.MachineStopV1,
+		capability.MachineCheckpointV1,
+		capability.MachineDeleteV1,
+	}
+	if len(f.sent) != len(wantCaps) {
+		t.Fatalf("got %d intents, want %d: %+v", len(f.sent), len(wantCaps), f.sent)
+	}
+	for i, want := range wantCaps {
+		if f.sent[i].Capability != want {
+			t.Fatalf("intent[%d] = %s, want %s", i, f.sent[i].Capability, want)
+		}
+	}
+	wantTarget := "boat/forge-dev-snap-" + headSHA[:8]
+	createArgs := f.sent[0].Arguments
+	if createArgs["machine"] != wantTarget || createArgs["instance"] != "boat" {
+		t.Fatalf("machine.create.v1 args = %+v, want machine=%q instance=%q", createArgs, wantTarget, "boat")
+	}
+	if _, hasProvider := createArgs["provider"]; hasProvider {
+		t.Fatalf("machine.create.v1 must not send provider: %+v", createArgs)
+	}
+	if f.sent[1].Arguments["machine"] != wantTarget || f.sent[2].Arguments["machine"] != wantTarget {
+		t.Fatalf("stop/checkpoint args must name %q: stop=%+v cp=%+v", wantTarget, f.sent[1].Arguments, f.sent[2].Arguments)
+	}
+	var snapRes devSnapshotRefreshResult
+	if err := json.Unmarshal([]byte(stdout), &snapRes); err != nil || snapRes.NewSnapshot != "snap-new-1" || !snapRes.TempDestroyed {
+		t.Fatalf("unexpected snapshot refresh result: %+v err=%v", snapRes, err)
+	}
+
+	// Structured JSON error parity for dev status/down outside a Git repo.
+	t.Chdir(t.TempDir())
+	for _, sub := range []string{"status", "down"} {
+		out, _, err := runCLIWithFake(t, f, &devHybridRunner{}, "dev", sub, "-o", "json")
+		if err == nil || !strings.Contains(out, "SW_DEV_NOT_GIT") {
+			t.Fatalf("dev %s -o json outside git repo: err=%v stdout=%q", sub, err, out)
+		}
+	}
+}
+
 func TestFindDevScriptUpward(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

@@ -461,7 +461,7 @@ func detectExplicitDockerHost(hooks initPlatformHooks) (detectedRuntime, bool) {
 		return detectedRuntime{}, false
 	}
 	sock, hasUnix := strings.CutPrefix(trimmed, "unix://")
-	if !hasUnix || !strings.HasPrefix(sock, "/") {
+	if !hasUnix || !strings.HasPrefix(sock, "/") || len(sock) < 2 {
 		return detectedRuntime{
 			Kind:      "docker",
 			Available: false,
@@ -532,7 +532,11 @@ func dockerFallbackSocketsForLinux(hooks initPlatformHooks, home string) []strin
 		out = append(out, filepath.Join(strings.TrimSpace(xdg), "docker.sock"))
 	}
 	if home != "" {
-		out = append(out, filepath.Join(home, ".docker", "run", "docker.sock"))
+		out = append(out,
+			filepath.Join(home, ".docker", "run", "docker.sock"),
+			filepath.Join(home, ".orbstack", "run", "docker.sock"),
+			filepath.Join(home, ".colima", "default", "docker.sock"),
+		)
 	}
 	out = append(out, "/var/run/docker.sock")
 	if home != "" {
@@ -546,8 +550,8 @@ func dockerFallbackSocketsForDarwin(home string) []string {
 	if home != "" {
 		out = append(out,
 			filepath.Join(home, ".docker", "run", "docker.sock"),
-			filepath.Join(home, ".colima", "default", "docker.sock"),
 			filepath.Join(home, ".orbstack", "run", "docker.sock"),
+			filepath.Join(home, ".colima", "default", "docker.sock"),
 		)
 	}
 	out = append(out, "/var/run/docker.sock")

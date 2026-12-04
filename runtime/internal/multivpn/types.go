@@ -121,8 +121,8 @@ func (p ProfileConfig) Validate() error {
 			return fmt.Errorf("vpn %q: invalid route CIDR %q: %w", p.ID, route, err)
 		}
 	}
-	if p.SyntheticPrefix != "" {
-		if _, err := netip.ParsePrefix(strings.TrimSpace(p.SyntheticPrefix)); err != nil {
+	if raw := strings.TrimSpace(p.SyntheticPrefix); raw != "" {
+		if _, err := netip.ParsePrefix(raw); err != nil {
 			return fmt.Errorf("vpn %q: invalid synthetic_prefix %q: %w", p.ID, p.SyntheticPrefix, err)
 		}
 	}

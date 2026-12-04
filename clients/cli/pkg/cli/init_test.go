@@ -232,6 +232,19 @@ func TestInitZeroPrivilegeStackDetection(t *testing.T) {
 			t.Fatalf("non-unix DOCKER_HOST must fail closed: %+v", rtTCP)
 		}
 
+		// Bare root unix:/// DOCKER_HOST fails closed as unsupported (matching Rust).
+		hooksRootUnix := hooksBadDH
+		hooksRootUnix.lookupEnv = func(k string) (string, bool) {
+			if k == "DOCKER_HOST" {
+				return "unix:///", true
+			}
+			return "", false
+		}
+		rtRootUnix := detectZeroPrivRuntime(hooksRootUnix, home, "auto")
+		if rtRootUnix.Available || !strings.Contains(rtRootUnix.Detail, "not a supported local unix:/// socket") {
+			t.Fatalf("unix:/// DOCKER_HOST must report unsupported socket: %+v", rtRootUnix)
+		}
+
 		// Dead/unconnectable socket (live connect probe fails) must report unavailable!
 		hooksDeadDial := hooks
 		hooksDeadDial.lookupEnv = func(k string) (string, bool) {
@@ -333,6 +346,41 @@ func TestInitZeroPrivilegeStackDetection(t *testing.T) {
 		}
 		if !res.MCPRegistered || res.MCPConfigPath != mcpOut || !filepath.IsAbs(res.MCPBinary) {
 			t.Fatalf("unexpected init result: %+v", res)
+		}
+	})
+
+	t.Run("Docker fallback socket order matches Rust on Linux and Darwin", func(t *testing.T) {
+		home := "/home/alice"
+		hooks := initPlatformHooks{
+			lookupEnv: func(k string) (string, bool) {
+				if k == "XDG_RUNTIME_DIR" {
+					return "/run/user/1000", true
+				}
+				return "", false
+			},
+		}
+		wantLinux := []string{
+			"/run/user/1000/docker.sock",
+			filepath.Join(home, ".docker", "run", "docker.sock"),
+			filepath.Join(home, ".orbstack", "run", "docker.sock"),
+			filepath.Join(home, ".colima", "default", "docker.sock"),
+			"/var/run/docker.sock",
+			filepath.Join(home, ".rd", "docker.sock"),
+		}
+		gotLinux := dockerFallbackSocketsForLinux(hooks, home)
+		if strings.Join(gotLinux, ",") != strings.Join(wantLinux, ",") {
+			t.Fatalf("linux sockets = %v, want %v", gotLinux, wantLinux)
+		}
+		wantDarwin := []string{
+			filepath.Join(home, ".docker", "run", "docker.sock"),
+			filepath.Join(home, ".orbstack", "run", "docker.sock"),
+			filepath.Join(home, ".colima", "default", "docker.sock"),
+			"/var/run/docker.sock",
+			filepath.Join(home, ".rd", "docker.sock"),
+		}
+		gotDarwin := dockerFallbackSocketsForDarwin(home)
+		if strings.Join(gotDarwin, ",") != strings.Join(wantDarwin, ",") {
+			t.Fatalf("darwin sockets = %v, want %v", gotDarwin, wantDarwin)
 		}
 	})
 }

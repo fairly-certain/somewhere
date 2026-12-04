@@ -10,7 +10,8 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 )
 
-func resolveSomewhereBinary() string {
+// ResolveSomewhereBinary locates the somewhere/sw CLI binary beside the current executable or on PATH.
+func ResolveSomewhereBinary() string {
 	if self, err := os.Executable(); err == nil {
 		for _, name := range []string{"somewhere", "sw"} {
 			candidate := filepath.Join(filepath.Dir(self), name)
@@ -59,7 +60,7 @@ func gatewayMode(ctx context.Context, r runner.Runner, settings Settings) (strin
 	if settings.Backend != "" {
 		args = append([]string{"--backend", settings.Backend}, args...)
 	}
-	gateway, err := r.Run(ctx, runner.Command{Name: resolveSomewhereBinary(), Args: args})
+	gateway, err := r.Run(ctx, runner.Command{Name: ResolveSomewhereBinary(), Args: args})
 	if err != nil {
 		return "", err
 	}

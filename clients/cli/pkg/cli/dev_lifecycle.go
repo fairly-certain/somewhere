@@ -14,23 +14,31 @@ import (
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 )
 
-func newDevStatusCommand(options *globalOptions, commandRunner runner.Runner) *cobra.Command {
+func newBoundSandboxStatusCommand(options *globalOptions, commandRunner runner.Runner, short string) *cobra.Command {
 	var target, repoDir string
 	cmd := &cobra.Command{
 		Use:         "status",
-		Short:       "Show the current worktree's bound remote sandbox",
+		Short:       short,
 		Args:        cobra.NoArgs,
 		Annotations: devCommandAnnotations(),
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			var format output.Format
+			if options != nil {
+				format = options.format
+			}
 			res, err := readDevStatus(cmd.Context(), commandRunner, target, repoDir)
 			if err != nil {
-				return err
+				return printRefusal(cmd, format, err)
 			}
-			if options != nil && structured(options.format) {
-				return encodeOutput(cmd.OutOrStdout(), options.format, res)
+			if structured(format) {
+				return encodeOutput(cmd.OutOrStdout(), format, res)
+			}
+			if format == output.Quiet {
+				return nil
 			}
 			if !res.Bound {
 				_, err = fmt.Fprintf(cmd.OutOrStdout(), "unbound (state file: %s)\n", res.StateFile)
@@ -76,24 +84,31 @@ func readDevStatus(ctx context.Context, r runner.Runner, targetOverride, repoDir
 	return res, nil
 }
 
-func newDevDownCommand(options *globalOptions, daemon daemonPaths, commandRunner runner.Runner) *cobra.Command {
+func newBoundSandboxDownCommand(options *globalOptions, daemon daemonPaths, commandRunner runner.Runner, short, unboundPrefix string) *cobra.Command {
 	var target string
 	var dryRun bool
 	cmd := &cobra.Command{
 		Use:         "down",
-		Short:       "Destroy the bound remote sandbox and remove its local binding",
+		Short:       short,
 		Args:        cobra.NoArgs,
 		Annotations: devCommandAnnotations(),
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			var format output.Format
+			if options != nil {
+				format = options.format
+			}
 			res, err := performDevDown(cmd, daemon, commandRunner, target, dryRun)
 			if err != nil {
-				return err
+				return printRefusal(cmd, format, err)
 			}
-			if options != nil && structured(options.format) {
-				return encodeOutput(cmd.OutOrStdout(), options.format, res)
+			if structured(format) {
+				return encodeOutput(cmd.OutOrStdout(), format, res)
+			}
+			if format == output.Quiet {
+				return nil
 			}
 			if !res.Bound {
-				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "remote-dev: no sandbox bound to this worktree")
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "%s: no sandbox bound to this worktree\n", unboundPrefix)
 				return nil
 			}
 			if res.DryRun {
@@ -274,7 +289,7 @@ func newDevSnapshotCommand(options *globalOptions, daemon daemonPaths, commandRu
 }
 
 func newDevSnapshotRefreshCommand(options *globalOptions, daemon daemonPaths, commandRunner runner.Runner) *cobra.Command {
-	var instance, baseInstance, blueprint, repoDir string
+	var instance, baseInstance, repoDir string
 	var dryRun bool
 	cmd := &cobra.Command{
 		Use:         "refresh",
@@ -309,24 +324,35 @@ func newDevSnapshotRefreshCommand(options *globalOptions, daemon daemonPaths, co
 				PreviousSnapshot: prevSnap,
 				DryRun:           dryRun,
 				Steps: []string{
-					fmt.Sprintf("machine.create.v1 %s (blueprint %s)", tempTarget, blueprint),
+					fmt.Sprintf("machine.create.v1 %s (instance %s)", tempTarget, base),
 					fmt.Sprintf("sync HEAD %s into %s", shortHead, orDefault(repoDir, devDefaultRepoDir)),
+					fmt.Sprintf("machine.stop.v1 %s", tempTarget),
 					fmt.Sprintf("machine.checkpoint.v1 %s", tempTarget),
 					fmt.Sprintf("machine.delete.v1 %s", tempTarget),
 				},
 			}
 			if !dryRun {
 				if _, err := submitSimpleOperation[map[string]any](cmd, daemon, capability.MachineCreateV1, map[string]any{
-					"provider": base,
-					"name":     "forge-dev-snap-" + shortHead,
+					"machine":  tempTarget,
+					"instance": base,
 				}); err != nil {
 					return err
 				}
-				cp, cpErr := submitSimpleOperation[map[string]any](cmd, daemon, capability.MachineCheckpointV1, map[string]any{
+				_, stopErr := submitSimpleOperation[map[string]any](cmd, daemon, capability.MachineStopV1, map[string]any{
 					"machine": tempTarget,
 				})
+				var cp map[string]any
+				var cpErr error
+				if stopErr == nil {
+					cp, cpErr = submitSimpleOperation[map[string]any](cmd, daemon, capability.MachineCheckpointV1, map[string]any{
+						"machine": tempTarget,
+					})
+				}
 				delErr := deleteMachineViaDaemon(cmd, daemon, tempTarget)
 				res.TempDestroyed = delErr == nil
+				if stopErr != nil {
+					return stopErr
+				}
 				if cpErr != nil {
 					return cpErr
 				}
@@ -356,7 +382,6 @@ func newDevSnapshotRefreshCommand(options *globalOptions, daemon daemonPaths, co
 	}
 	cmd.Flags().StringVar(&instance, "instance", "", "Target provider instance profile in ~/.config/somewhere/config.toml to update (required)")
 	cmd.Flags().StringVar(&baseInstance, "base-instance", "", "Base provider instance for the temporary build VM")
-	cmd.Flags().StringVar(&blueprint, "blueprint", devDefaultBP, "Blueprint to provision toolchains inside the build VM")
 	cmd.Flags().StringVar(&repoDir, "repo-dir", "", "Checkout directory inside the sandbox (default: /workspace/somewhere)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Print the refresh plan without creating VMs or modifying config.toml")
 	return cmd

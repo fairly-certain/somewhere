@@ -317,8 +317,6 @@
       .then(function () { refresh(true); });
   }
 
-  document.addEventListener("forge:fleet-refresh", function () { refresh(true); });
-
   stamp(fleet);
   schedule();
 })();

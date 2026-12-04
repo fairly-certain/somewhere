@@ -84,21 +84,22 @@ type workloadOverlay struct {
 }
 
 type workloadSpec struct {
-	Description   string            `json:"description,omitempty" yaml:"description,omitempty"`
-	Command       string            `json:"command" yaml:"command"`
-	Strategy      string            `json:"strategy,omitempty" yaml:"strategy,omitempty"`
-	MemoryMiB     int64             `json:"memory_mib,omitempty" yaml:"memory_mib,omitempty"`
-	Tags          []string          `json:"tags,omitempty" yaml:"tags,omitempty"`
-	Shape         string            `json:"shape,omitempty" yaml:"shape,omitempty"`
-	Residency     string            `json:"residency,omitempty" yaml:"residency,omitempty"`
-	NeedsVPN      bool              `json:"needs_vpn,omitempty" yaml:"needs_vpn,omitempty"`
-	Shards        int               `json:"shards,omitempty" yaml:"shards,omitempty"`
-	LeaseMinutes  int               `json:"lease_minutes,omitempty" yaml:"lease_minutes,omitempty"`
-	RepoDir       string            `json:"repo_dir,omitempty" yaml:"repo_dir,omitempty"`
-	PreservePaths []string          `json:"preserve_paths,omitempty" yaml:"preserve_paths,omitempty"`
-	Overlays      []workloadOverlay `json:"overlays,omitempty" yaml:"overlays,omitempty"`
-	Artifacts     []string          `json:"artifacts,omitempty" yaml:"artifacts,omitempty"`
-	PullDest      string            `json:"pull_dest,omitempty" yaml:"pull_dest,omitempty"`
+	Description           string            `json:"description,omitempty" yaml:"description,omitempty"`
+	Command               string            `json:"command" yaml:"command"`
+	Strategy              string            `json:"strategy,omitempty" yaml:"strategy,omitempty"`
+	MemoryMiB             int64             `json:"memory_mib,omitempty" yaml:"memory_mib,omitempty"`
+	Tags                  []string          `json:"tags,omitempty" yaml:"tags,omitempty"`
+	Shape                 string            `json:"shape,omitempty" yaml:"shape,omitempty"`
+	Residency             string            `json:"residency,omitempty" yaml:"residency,omitempty"`
+	NeedsVPN              bool              `json:"needs_vpn,omitempty" yaml:"needs_vpn,omitempty"`
+	Shards                int               `json:"shards,omitempty" yaml:"shards,omitempty"`
+	EstimatedDurationSecs int               `json:"estimated_duration_secs,omitempty" yaml:"estimated_duration_secs,omitempty"`
+	LeaseMinutes          int               `json:"lease_minutes,omitempty" yaml:"lease_minutes,omitempty"`
+	RepoDir               string            `json:"repo_dir,omitempty" yaml:"repo_dir,omitempty"`
+	PreservePaths         []string          `json:"preserve_paths,omitempty" yaml:"preserve_paths,omitempty"`
+	Overlays              []workloadOverlay `json:"overlays,omitempty" yaml:"overlays,omitempty"`
+	Artifacts             []string          `json:"artifacts,omitempty" yaml:"artifacts,omitempty"`
+	PullDest              string            `json:"pull_dest,omitempty" yaml:"pull_dest,omitempty"`
 }
 
 type workloadManifest struct {

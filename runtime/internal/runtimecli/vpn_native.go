@@ -23,12 +23,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// The native gateway's OAuth client creates ephemeral tag:forge-native keys and deletes
-// the gateway's own node. Like the Boat client, it lives in the login Keychain.
-const nativeOAuthService = "forge-vpn-native-oauth"
-
-var errNoNativeOAuth = errors.New("no Tailscale OAuth client in the Keychain; run forge vpn native oauth")
-
 // nativeCommand runs the native placement: the gateway as a process on this computer,
 // with its own tailnet node. See docs/vpn/work-vpn-gateway.md.
 func (v *vpnOptions) nativeCommand() *cobra.Command {
@@ -45,10 +39,10 @@ func (v *vpnOptions) nativeCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		if err := storeOAuthClient(cmd.Context(), run, nativeOAuthService, "Forge work VPN native gateway OAuth client", id, secret); err != nil {
+		if err := storeOAuthClient(cmd.Context(), run, workvpn.NativeOAuthService, "Forge work VPN native gateway OAuth client", id, secret); err != nil {
 			return err
 		}
-		_, err = fmt.Fprintln(cmd.OutOrStdout(), "Stored in the login Keychain as "+nativeOAuthService+".")
+		_, err = fmt.Fprintln(cmd.OutOrStdout(), "Stored in the login Keychain as "+workvpn.NativeOAuthService+".")
 		return err
 	}}
 
@@ -62,8 +56,8 @@ func (v *vpnOptions) nativeCommand() *cobra.Command {
 		}
 		// Codes arrive through the control socket from forge vpn connect or the Mac app.
 		options := native.Options{Log: cmd.ErrOrStderr(), SettingsPath: path}
-		api, err := loadNativeOAuthClient(cmd.Context(), run, errNoNativeOAuth)
-		if errors.Is(err, errNoNativeOAuth) {
+		api, err := workvpn.LoadNativeOAuthClient(cmd.Context(), run)
+		if errors.Is(err, workvpn.ErrNoNativeOAuth) {
 			_, _ = fmt.Fprintln(cmd.ErrOrStderr(), err.Error()+"; joining with TS_AUTHKEY or a login URL instead")
 			return native.Serve(cmd.Context(), settings, options, cmd.OutOrStdout())
 		}
@@ -71,7 +65,7 @@ func (v *vpnOptions) nativeCommand() *cobra.Command {
 			return err
 		}
 		// A node left by a crash would push the new one to a suffixed name.
-		if err := deleteNativeNodes(cmd.Context(), cmd.ErrOrStderr(), api, settings.Hostname, false); err != nil {
+		if err := workvpn.DeleteNativeNodes(cmd.Context(), cmd.ErrOrStderr(), api, settings.Hostname, false); err != nil {
 			return err
 		}
 		key, err := api.NativeAuthKey(cmd.Context(), settings.Hostname)
@@ -84,10 +78,10 @@ func (v *vpnOptions) nativeCommand() *cobra.Command {
 		// access token, so the cleanup logs in again on a context of its own.
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(cmd.Context()), 30*time.Second)
 		defer cancel()
-		if api, err = loadNativeOAuthClient(cleanup, run, errNoNativeOAuth); err != nil {
+		if api, err = workvpn.LoadNativeOAuthClient(cleanup, run); err != nil {
 			return errors.Join(serveErr, err)
 		}
-		return errors.Join(serveErr, deleteNativeNodes(cleanup, cmd.ErrOrStderr(), api, settings.Hostname, true))
+		return errors.Join(serveErr, workvpn.DeleteNativeNodes(cleanup, cmd.ErrOrStderr(), api, settings.Hostname, true))
 	}}
 
 	command.AddCommand(oauth, serve, helperCommand(), v.nativeProfileCommand(), v.nativeAgentCommand())
@@ -114,32 +108,6 @@ func helperCommand() *cobra.Command {
 		}})
 	}
 	return command
-}
-
-// deleteNativeNodes deletes the gateway's tag:forge-native nodes. Before a run it
-// leaves online ones alone, so it never cuts off a gateway that is still serving.
-func deleteNativeNodes(ctx context.Context, log io.Writer, api *workvpn.TailscaleAPI, hostname string, includeOnline bool) error {
-	devices, err := api.Devices(ctx)
-	if err != nil {
-		return err
-	}
-	var deleted []string
-	for _, d := range devices {
-		if !d.NativeGateway(hostname) {
-			continue
-		}
-		if d.Connected && !includeOnline {
-			return fmt.Errorf("%s is already online; stop that gateway first", d.Label())
-		}
-		if err := api.DeleteNativeDevice(ctx, d, hostname); err != nil {
-			return err
-		}
-		deleted = append(deleted, d.Label())
-	}
-	if len(deleted) > 0 {
-		_, _ = fmt.Fprintln(log, "deleted tailnet nodes: "+strings.Join(deleted, ", "))
-	}
-	return nil
 }
 
 // nativeProfileCommand copies the cloud gateway's checked profile to this Mac for the

@@ -38,7 +38,6 @@ type Options struct {
 	Components []string
 	Cursors    map[string]Cursor
 	Filter     string
-	Builds     string
 }
 
 // Validate checks component names and filter bounds before opening a log stream.

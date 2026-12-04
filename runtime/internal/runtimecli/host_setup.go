@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -167,25 +166,8 @@ func prepareHost(cmd *cobra.Command, kind string, cfg config.Config, request Set
 	return prepareFirecrackerHost(cmd.Context(), runner.ExecRunner{}, self, cfg, request)
 }
 
-func resolveSomewhereBinary() string {
-	if self, err := os.Executable(); err == nil {
-		for _, name := range []string{"somewhere", "sw"} {
-			candidate := filepath.Join(filepath.Dir(self), name)
-			if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
-				return candidate
-			}
-		}
-	}
-	for _, name := range []string{"somewhere", "sw"} {
-		if found, err := exec.LookPath(name); err == nil {
-			return found
-		}
-	}
-	return "somewhere"
-}
-
 func applySharedSetup(cmd *cobra.Command, step string, refresh bool) error {
-	cliBin := resolveSomewhereBinary()
+	cliBin := onboarding.ResolveSomewhereBinary()
 	switch step {
 	case "credentials":
 		_, err := (runner.ExecRunner{}).Run(cmd.Context(), runner.Command{Name: cliBin, Args: []string{"secrets", "sync"}, Stdout: cmd.OutOrStdout(), Stderr: cmd.ErrOrStderr()})

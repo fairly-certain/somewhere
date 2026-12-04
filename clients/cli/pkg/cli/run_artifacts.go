@@ -296,14 +296,6 @@ func renderRunWorkloadReceipt(cmd *cobra.Command, options *globalOptions, r runW
 	return err
 }
 
-func resultBoolField(res *map[string]any, key string) bool {
-	if res == nil {
-		return false
-	}
-	v, _ := (*res)[key].(bool)
-	return v
-}
-
 func extractNonZeroExitStatus(out offloadRunResult, raw *map[string]any) (int, bool) {
 	if out.ExitStatus != nil && *out.ExitStatus != 0 {
 		return *out.ExitStatus, true

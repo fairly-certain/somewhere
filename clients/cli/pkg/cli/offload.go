@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,19 +19,20 @@ import (
 )
 
 type offloadAdviseRequest struct {
-	Workload      string   `json:"workload,omitempty" yaml:"workload,omitempty"`
-	Command       string   `json:"command,omitempty" yaml:"command,omitempty"`
-	Instance      string   `json:"instance,omitempty" yaml:"instance,omitempty"`
-	Mode          string   `json:"mode,omitempty" yaml:"mode,omitempty"`
-	MemoryMiB     int64    `json:"memory_mib,omitempty" yaml:"memory_mib,omitempty"`
-	Tags          []string `json:"tags,omitempty" yaml:"tags,omitempty"`
-	Shards        int      `json:"shards,omitempty" yaml:"shards,omitempty"`
-	WorkloadShape string   `json:"workload_shape,omitempty" yaml:"workload_shape,omitempty"`
-	Residency     string   `json:"residency,omitempty" yaml:"residency,omitempty"`
-	NeedsVPN      bool     `json:"needs_vpn,omitempty" yaml:"needs_vpn,omitempty"`
-	AllowPayg     bool     `json:"allow_payg,omitempty" yaml:"allow_payg,omitempty"`
-	BudgetPerHour *float64 `json:"budget_per_hour,omitempty" yaml:"budget_per_hour,omitempty"`
-	BoundTarget   string   `json:"bound_target,omitempty" yaml:"bound_target,omitempty"`
+	Workload              string   `json:"workload,omitempty" yaml:"workload,omitempty"`
+	Command               string   `json:"command,omitempty" yaml:"command,omitempty"`
+	Instance              string   `json:"instance,omitempty" yaml:"instance,omitempty"`
+	Mode                  string   `json:"mode,omitempty" yaml:"mode,omitempty"`
+	MemoryMiB             int64    `json:"memory_mib,omitempty" yaml:"memory_mib,omitempty"`
+	Tags                  []string `json:"tags,omitempty" yaml:"tags,omitempty"`
+	Shards                int      `json:"shards,omitempty" yaml:"shards,omitempty"`
+	EstimatedDurationSecs int      `json:"estimated_duration_secs,omitempty" yaml:"estimated_duration_secs,omitempty"`
+	WorkloadShape         string   `json:"workload_shape,omitempty" yaml:"workload_shape,omitempty"`
+	Residency             string   `json:"residency,omitempty" yaml:"residency,omitempty"`
+	NeedsVPN              bool     `json:"needs_vpn,omitempty" yaml:"needs_vpn,omitempty"`
+	AllowPayg             bool     `json:"allow_payg,omitempty" yaml:"allow_payg,omitempty"`
+	BudgetPerHour         *float64 `json:"budget_per_hour,omitempty" yaml:"budget_per_hour,omitempty"`
+	BoundTarget           string   `json:"bound_target,omitempty" yaml:"bound_target,omitempty"`
 }
 
 type offloadAdvice struct {
@@ -99,8 +99,8 @@ func newOffloadCommand(options *globalOptions, daemon daemonPaths, commandRunner
 		newOffloadAdviseCommand(options, daemon, commandRunner),
 		newOffloadRunCommand(options, daemon, commandRunner, false),
 		newOffloadRunCommand(options, daemon, commandRunner, true),
-		newOffloadStatusCommand(options, commandRunner),
-		newOffloadDownCommand(options, daemon, commandRunner),
+		newBoundSandboxStatusCommand(options, commandRunner, "Show the current worktree's bound remote offload/dev sandbox"),
+		newBoundSandboxDownCommand(options, daemon, commandRunner, "Destroy the bound remote offload/dev sandbox and clear its local binding", "offload"),
 	)
 	return cmd
 }
@@ -122,6 +122,9 @@ func resolveWorkloadSpec(manifestPath, workload string) (workloadSpec, error) {
 	spec, ok := manifest.Workloads[workload]
 	if !ok {
 		return workloadSpec{}, clierror.New("SW_OFFLOAD_WORKLOAD_NOT_FOUND", fmt.Sprintf("workload %q not found in .somewhere/workloads.yaml", workload))
+	}
+	if strings.TrimSpace(spec.RepoDir) == "" && strings.TrimSpace(manifest.RepoDir) != "" {
+		spec.RepoDir = manifest.RepoDir
 	}
 	return spec, nil
 }
@@ -176,12 +179,11 @@ func callComputeAdvise(cmd *cobra.Command, daemon daemonPaths, req offloadAdvise
 }
 
 // settledFlatResult decodes a settled Operation whose receipt output is flattened
-// directly at the top level of op.Result, checking "machine" only as a fallback.
+// directly at the top level of op.Result.
 func settledFlatResult(op contract.Operation, into any) error {
 	var data []byte
 	var result struct {
-		Machine json.RawMessage       `json:"machine"`
-		Error   *contract.ErrorDetail `json:"error"`
+		Error *contract.ErrorDetail `json:"error"`
 	}
 	if op.Result != nil {
 		var err error
@@ -199,9 +201,6 @@ func settledFlatResult(op contract.Operation, into any) error {
 		}
 		return clierror.New("SW_OPERATION_FAILED", fmt.Sprintf("%s ended %s", op.ID, op.State)).
 			WithOperation(op.ID)
-	}
-	if trimmed := bytes.TrimSpace(result.Machine); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
-		return json.Unmarshal(result.Machine, into)
 	}
 	if len(data) == 0 {
 		return json.Unmarshal(nil, into)
@@ -328,19 +327,20 @@ func buildAdviseRequest(ctx context.Context, r runner.Runner, workload string, c
 		}
 	}
 	return offloadAdviseRequest{
-		Workload:      workload,
-		Command:       cmdHead,
-		Instance:      strings.TrimSpace(instance),
-		Mode:          mode,
-		MemoryMiB:     spec.MemoryMiB,
-		Tags:          spec.Tags,
-		Shards:        effShards,
-		WorkloadShape: spec.Shape,
-		Residency:     effResidency,
-		NeedsVPN:      spec.NeedsVPN,
-		AllowPayg:     allowPayg,
-		BudgetPerHour: budget,
-		BoundTarget:   boundTarget,
+		Workload:              workload,
+		Command:               cmdHead,
+		Instance:              strings.TrimSpace(instance),
+		Mode:                  mode,
+		MemoryMiB:             spec.MemoryMiB,
+		Tags:                  spec.Tags,
+		Shards:                effShards,
+		EstimatedDurationSecs: spec.EstimatedDurationSecs,
+		WorkloadShape:         spec.Shape,
+		Residency:             effResidency,
+		NeedsVPN:              spec.NeedsVPN,
+		AllowPayg:             allowPayg,
+		BudgetPerHour:         budget,
+		BoundTarget:           boundTarget,
 	}
 }
 

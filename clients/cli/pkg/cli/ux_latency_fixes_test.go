@@ -362,7 +362,7 @@ func TestStaticCommandSkipsRegistryDialAndConcurrentSchemaFetch(t *testing.T) {
 	if maxInFlight.Load() < 2 {
 		t.Fatalf("expected concurrent schema fetches (maxInFlight >= 2), got %d", maxInFlight.Load())
 	}
-	if findChildCommand(rootExt, "ext-one") == nil || findChildCommand(rootExt, "ext-three") == nil {
+	if findDirectChild(rootExt, "ext-one") == nil || findDirectChild(rootExt, "ext-three") == nil {
 		t.Fatalf("expected dynamic extension commands mounted")
 	}
 }

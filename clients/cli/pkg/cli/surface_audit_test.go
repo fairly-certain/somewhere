@@ -2,6 +2,7 @@ package cli
 
 import (
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/role"
@@ -16,6 +17,10 @@ import (
 // tokens.
 func TestCLISurfaceZeroLegacyForgeOrCustomerTokens(t *testing.T) {
 	forbidden := regexp.MustCompile(`(?i)\bforged?\b|forge\.yaml|forge\.toml|forge-bundle|\bmis\b`)
+	// tag:forge-boat is the live Tailscale ACL tag enforced by workvpn, swd, and providers/network/vpn-boat.
+	stripAllowed := func(s string) string {
+		return strings.ReplaceAll(s, "tag:forge-boat", "")
+	}
 
 	for _, binary := range []string{"sw", "somewhere"} {
 		t.Run(binary, func(t *testing.T) {
@@ -37,13 +42,13 @@ func TestCLISurfaceZeroLegacyForgeOrCustomerTokens(t *testing.T) {
 					{"Long", cmd.Long},
 					{"Example", cmd.Example},
 				} {
-					if m := forbidden.FindString(field.value); m != "" {
+					if m := forbidden.FindString(stripAllowed(field.value)); m != "" {
 						t.Errorf("%s [%s] matched %q in %q", path, field.name, m, field.value)
 					}
 				}
 				checkFlags := func(scope string, fs *pflag.FlagSet) {
 					fs.VisitAll(func(f *pflag.Flag) {
-						if m := forbidden.FindString(f.Usage); m != "" {
+						if m := forbidden.FindString(stripAllowed(f.Usage)); m != "" {
 							t.Errorf("%s [%s flag --%s] matched %q in %q", path, scope, f.Name, m, f.Usage)
 						}
 					})

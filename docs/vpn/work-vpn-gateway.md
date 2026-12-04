@@ -405,12 +405,12 @@ relying on it.
 
 ### Boat sandboxes
 
-Each Boat sandbox joins the tailnet itself as `tag:sw-boat`, named `boat-` plus its
+Each Boat sandbox joins the tailnet itself as `tag:forge-boat`, named `boat-` plus its
 ID without `bx_`. The tailnet policy gives that tag gateway DNS and the work routes only.
 
 One-time setup: in the Tailscale admin console, under **Settings → OAuth clients**
 (**Trust credentials** in newer consoles), create a client with the scopes
-**Devices → Core: Write** and **Keys → Auth Keys: Write**, and the tag `tag:sw-boat`.
+**Devices → Core: Write** and **Keys → Auth Keys: Write**, and the tag `tag:forge-boat`.
 Then, in your own terminal:
 
 ```sh
@@ -418,7 +418,7 @@ sw vpn boat oauth          # client ID, then the secret at a hidden prompt
 ```
 
 Somewhere stores it in the login Keychain as `sw-vpn-boat-oauth`. For each enrolment it
-creates a single-use, pre-approved `tag:sw-boat` key that expires after 10 minutes.
+creates a single-use, pre-approved `tag:forge-boat` key that expires after 10 minutes.
 Without an OAuth client, `enrol` falls back to a reusable key stored with
 `sw vpn boat key`, and Somewhere cannot delete devices.
 
@@ -460,7 +460,7 @@ A re-enrolment deletes the sandbox's earlier device.
 `prune`, which `enrol` also runs first, deletes Somewhere Boat devices that are expired, or
 offline for over 15 minutes with no sandbox in `boat list --all`. It keeps online devices
 unless they are expired, so sandboxes in another Boat organisation are not cut off. Somewhere
-deletes only devices tagged exactly `tag:sw-boat` and named `boat-` plus an ID. If
+deletes only devices tagged exactly `tag:forge-boat` and named `boat-` plus an ID. If
 `boat list` reports more pages than it returns, `prune` stops without deleting.
 
 The saved snapshot still holds the source's Tailscale state; the check stops it from
@@ -513,7 +513,7 @@ reads the same View.
 ## Tailnet access policy
 
 The tailnet runs the organization pack's `vpn/tailnet-policy.hujson`.
-It limits work access to untagged devices and `tag:sw-boat` VMs.
+It limits work access to untagged devices and `tag:forge-boat` VMs.
 The gateway is `tag:sw-vpn`. It also gives Somewhere `accept` SSH to the gateway,
 because check mode periodically asks for a browser sign-in and would stall `sw vpn watch`.
 

@@ -57,8 +57,8 @@ func TestDeleteNativeNodesSkipsOnlineBeforeRunAndDeletesOffline(t *testing.T) {
 		t.Fatalf("NewTailscaleAPI: %v", err)
 	}
 	var log bytes.Buffer
-	if err := deleteNativeNodes(context.Background(), &log, api, "forge-gateway", false); err != nil {
-		t.Fatalf("deleteNativeNodes: %v", err)
+	if err := workvpn.DeleteNativeNodes(context.Background(), &log, api, "forge-gateway", false); err != nil {
+		t.Fatalf("DeleteNativeNodes: %v", err)
 	}
 	if len(deleted) != 1 || deleted[0] != "n1" {
 		t.Fatalf("deleted = %v, want [n1]", deleted)

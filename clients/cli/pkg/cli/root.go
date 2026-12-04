@@ -369,9 +369,9 @@ func shouldSkipRegistryMount(root *cobra.Command, deps Dependencies) bool {
 		return true
 	}
 	if first == "help" {
-		return len(positionals) == 1 || findChildCommand(root, positionals[1]) != nil
+		return len(positionals) == 1 || findDirectChild(root, positionals[1]) != nil
 	}
-	if findChildCommand(root, first) == nil {
+	if findDirectChild(root, first) == nil {
 		return false
 	}
 	target, remaining, ancestors := cobraFindTarget(root, rawArgs)

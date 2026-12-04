@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -27,29 +26,9 @@ import (
 const (
 	defaultGatewayTarget = "sw-work-vpn.example.ts.net"
 	resolverMarker       = "# Managed by Forge work VPN"
-	oauthAccount         = "oauth-client"
-	tailscaleAPIBase     = "https://api.tailscale.com"
 )
 
-func stepSlug(name string) string {
-	var b strings.Builder
-	hyphen := false
-	for _, r := range strings.ToLower(name) {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9' && b.Len() > 0:
-			if hyphen && b.Len() > 0 {
-				b.WriteByte('-')
-			}
-			b.WriteRune(r)
-			hyphen = false
-		default:
-			hyphen = true
-		}
-	}
-	return b.String()
-}
-
-func setupSubject(step string) string { return "vpn-setup:" + stepSlug(step) }
+func setupSubject(step string) string { return "vpn-setup:" + kernel.StepSlug(step) }
 
 func copyAction(command string) *kernel.Action {
 	return &kernel.Action{Kind: kernel.ActionCopy, Title: "Copy " + command, Args: []string{command}}
@@ -231,24 +210,11 @@ func storeOAuthClient(ctx context.Context, run runner.Runner, service, label, id
 	if !workvpn.ValidOAuthClient(id, secret) {
 		return errors.New("this is not a Tailscale OAuth client ID and secret (tskey-client-...)")
 	}
-	line := fmt.Sprintf("add-generic-password -U -s %s -a %s -l %q -w %s:%s\n", service, oauthAccount, label, id, secret)
+	line := fmt.Sprintf("add-generic-password -U -s %s -a %s -l %q -w %s:%s\n", service, workvpn.OAuthAccount, label, id, secret)
 	if _, err := run.Run(ctx, runner.Command{Name: "security", Args: []string{"-i"}, Stdin: strings.NewReader(line), DiscardOutput: true}); err != nil {
 		return errors.New("the Keychain did not accept the OAuth client") //nolint:gocritic // debt(cause): secret travels on stdin
 	}
 	return nil
-}
-
-func loadOAuthClientFor(ctx context.Context, run runner.Runner, service string, missing error) (*workvpn.TailscaleAPI, error) {
-	result, err := run.Run(ctx, runner.Command{Name: "security", Args: []string{"find-generic-password", "-s", service, "-a", oauthAccount, "-w"}})
-	id, secret, found := strings.Cut(strings.TrimSpace(string(result.Stdout)), ":")
-	if err != nil || !found || !workvpn.ValidOAuthClient(id, secret) {
-		return nil, missing
-	}
-	return workvpn.NewTailscaleAPI(ctx, tailscaleAPIBase, &http.Client{Timeout: 30 * time.Second}, id, secret)
-}
-
-func loadNativeOAuthClient(ctx context.Context, run runner.Runner, missing error) (*workvpn.TailscaleAPI, error) {
-	return loadOAuthClientFor(ctx, run, nativeOAuthService, missing)
 }
 
 // guardFilesForScope selects the /etc/resolver guard files for scope:

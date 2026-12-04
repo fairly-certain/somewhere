@@ -3,6 +3,7 @@ package kernel
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 )
 
 // Selection is a capability's selection guidance.
@@ -184,3 +185,22 @@ const (
 	FormatATIF     = "atif"
 	FormatOTLPJSON = "otlp-json"
 )
+
+// StepSlug formats a step name as a lower-case hyphen-separated capability or subject segment.
+func StepSlug(name string) string {
+	var b strings.Builder
+	hyphen := false
+	for _, r := range strings.ToLower(name) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9' && b.Len() > 0:
+			if hyphen && b.Len() > 0 {
+				b.WriteByte('-')
+			}
+			b.WriteRune(r)
+			hyphen = false
+		default:
+			hyphen = true
+		}
+	}
+	return b.String()
+}

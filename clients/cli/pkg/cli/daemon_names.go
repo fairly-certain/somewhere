@@ -1,9 +1,8 @@
 package cli
 
 import (
-	"strings"
-
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
 )
 
 // The capabilities the CLI submits and the Views it reads, by the names forged registers
@@ -77,24 +76,7 @@ const (
 	readinessSubjectVPN = "vpn"
 )
 
-// stepSlug is a step's name as a capability segment: lower case, words joined by hyphens.
-func stepSlug(name string) string {
-	var b strings.Builder
-	hyphen := false
-	for _, r := range strings.ToLower(name) {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9' && b.Len() > 0:
-			if hyphen && b.Len() > 0 {
-				b.WriteByte('-')
-			}
-			b.WriteRune(r)
-			hyphen = false
-		default:
-			hyphen = true
-		}
-	}
-	return b.String()
-}
-
 // readinessCapability is the check capability of a readiness step.
-func readinessCapability(step string) string { return "readiness.check." + stepSlug(step) + ".v1" }
+func readinessCapability(step string) string {
+	return "readiness.check." + kernel.StepSlug(step) + ".v1"
+}

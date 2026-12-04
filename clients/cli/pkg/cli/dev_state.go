@@ -25,7 +25,6 @@ const (
 	devDefaultRepoDir  = "/workspace/somewhere"
 	devDefaultProvider = "boat-dev"
 	devDefaultPullBase = "main"
-	devDefaultBP       = "blueprints/somewhere-dev.env.ts"
 )
 
 type devState struct {

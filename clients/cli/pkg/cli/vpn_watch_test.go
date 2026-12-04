@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"strings"
 	"testing"
 	"time"
@@ -15,20 +14,6 @@ func TestWatchAlertsOnlyForStatesThatNeedAPerson(t *testing.T) {
 	}
 	if watchAlert("disconnected", false) != "" || watchAlert("disconnected", true) == "" {
 		t.Fatal("a requested disconnect must not alert; an unexpected one must")
-	}
-}
-
-func TestPrintHealthShowsProblemsAndRecentFailures(t *testing.T) {
-	var out bytes.Buffer
-	h := &vpnHealth{VPNDNS: "ok", Problems: []string{"forge-vpn-proxy is failed"}, Proxy: &vpnProxyStats{Started: time.Now(), Proxied: 3, Failed: 1, Recent: []vpnProxyFailure{{Time: time.Now(), Host: "app.example.com", Port: 443, Reason: "work DNS failed"}}}}
-	if err := printHealth(&out, h); err != nil {
-		t.Fatal(err)
-	}
-	text := out.String()
-	for _, want := range []string{"problems: forge-vpn-proxy is failed", "3 proxied, 1 failed", "app.example.com:443 work DNS failed"} {
-		if !strings.Contains(text, want) {
-			t.Errorf("output lacks %q:\n%s", want, text)
-		}
 	}
 }
 

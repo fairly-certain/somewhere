@@ -118,12 +118,20 @@ secrets = ["NPM_TOKEN"]
 			t.Fatalf("expected local runner invoked once, got %+v", recFail.calls)
 		}
 
-		// 2. decision == "ask_approval" fails non-zero.
+		// 2. decision == "ask_approval" fails non-zero (daemon fails offload.run.v1 with SW_PLACEMENT_ALLOWANCE).
 		fAsk := startTwelveVerbFakeDaemon(t)
-		fAsk.opResult = map[string]any{"decision": "ask_approval", "instance": "boat", "reason": "payg requires --allow-payg"}
+		fAsk.intentHook = func(in contract.Intent) (contract.OperationState, map[string]any) {
+			return contract.OperationStateFailed, map[string]any{
+				"error": map[string]any{
+					"code":    "failed",
+					"reason":  "SW_PLACEMENT_ALLOWANCE",
+					"message": "offload requires explicit PAYG approval before running",
+				},
+			}
+		}
 		_, _, err = fAsk.run(&recordingRunner{}, "run", "--dir", dir, "check")
-		if err == nil || !strings.Contains(err.Error(), "SW_OFFLOAD_APPROVAL_REQUIRED") {
-			t.Fatalf("expected SW_OFFLOAD_APPROVAL_REQUIRED, got %v", err)
+		if err == nil || !strings.Contains(err.Error(), "SW_PLACEMENT_ALLOWANCE") {
+			t.Fatalf("expected SW_PLACEMENT_ALLOWANCE, got %v", err)
 		}
 
 		// 3. Remote exit_status != 0 propagates exact exit code (both succeeded result and failed operation message).

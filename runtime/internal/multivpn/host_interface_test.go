@@ -108,4 +108,13 @@ func TestMultiConfigValidateRejectsOverlappingSyntheticPrefixesAndCollidingDomai
 	if err := mgr.Add(overlapCIDR.Profiles[1]); err == nil || !strings.Contains(err.Error(), "overlaps") {
 		t.Fatalf("Manager.Add should reject overlapping synthetic_prefix, got %v", err)
 	}
+
+	whitespaceOnly := ProfileConfig{ID: "ws", Driver: DriverOpenVPN, SyntheticPrefix: "   \t "}
+	if err := whitespaceOnly.Validate(); err != nil {
+		t.Fatalf("whitespace-only synthetic_prefix should be treated as empty, got %v", err)
+	}
+	paddedPrefix := ProfileConfig{ID: "padded", Driver: DriverOpenVPN, SyntheticPrefix: "  198.19.3.0/24  "}
+	if err := paddedPrefix.Validate(); err != nil {
+		t.Fatalf("trimmed valid synthetic_prefix rejected: %v", err)
+	}
 }

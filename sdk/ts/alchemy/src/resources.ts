@@ -605,13 +605,13 @@ const serviceHandler: ResourceHandler<ServiceProps, ServiceOutput> = {
     };
   },
   preview(id, props) {
-    const name = props.name ?? id;
+    const { name, pidFile } = buildServiceStartScript(id, props);
     return {
       machine: resolveMachineName(props.machine),
       name,
       port: props.port ?? 0,
       healthy: false,
-      pidFile: `/tmp/forge-svc-${name}.pid`,
+      pidFile,
       stopCmd: props.stopCmd ?? [],
     };
   },

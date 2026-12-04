@@ -431,4 +431,34 @@ describe("starter.env.ts and corporate workload blueprints across providers", ()
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Service.preview sanitizes name and pidFile identically to create", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "forge-alchemy-svc-preview-"));
+    const swd = await startMockForged(dir);
+    try {
+      const client = new SomewhereClient({ socketPath: swd.socketPath });
+      const stateDir = join(dir, "state");
+      let previewOut: { name: string; pidFile: string } | undefined;
+
+      const bp = Stack("svc-preview", { state: Somewhere.state({ rootDir: stateDir }) }, async () => {
+        const vm = await Somewhere.Machine("vm", { name: "dev-box", provider: "firecracker" });
+        const svc = await Somewhere.Service("my/api service", {
+          machine: vm,
+          cmd: ["node", "server.js"],
+          port: 8080,
+        });
+        previewOut = { name: svc.name, pidFile: svc.pidFile };
+        return previewOut;
+      });
+
+      await bp.diff({ client });
+      expect(previewOut).toEqual({
+        name: "my-api-service",
+        pidFile: "/tmp/forge-svc-my-api-service.pid",
+      });
+    } finally {
+      await swd.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

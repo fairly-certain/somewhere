@@ -174,7 +174,7 @@ func TestW2R12AbstractDomainCacheAndLegacySpellings(t *testing.T) {
 			RegistryCachePath: cachePath,
 			StartupArgs:       []string{"--context", "beta", "alpha-only"},
 		})
-		if findChildCommand(cmd, "alpha-only") != nil {
+		if findDirectChild(cmd, "alpha-only") != nil {
 			t.Fatal("untagged cache must refresh online for 'beta' and drop alpha-only even when cursors match")
 		}
 		updatedRaw, err := os.ReadFile(cachePath)

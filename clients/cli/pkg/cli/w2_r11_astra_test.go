@@ -123,7 +123,7 @@ func TestW2R11NFASubsetConstructionAndFlagAllocator(t *testing.T) {
 			RegistryCachePath: sharedCache,
 			StartupArgs:       cliArgs,
 		})
-		if findChildCommand(cmd, "beta-only") == nil {
+		if findDirectChild(cmd, "beta-only") == nil {
 			t.Fatal("remounting beta with shared RegistryCachePath must invalidate alpha entries and mount beta-only")
 		}
 		cmd.SetArgs(cliArgs)
@@ -244,7 +244,7 @@ func TestW2R11NFASubsetConstructionAndFlagAllocator(t *testing.T) {
 			RegistryCachePath: filepath.Join(t.TempDir(), "registry-collide.json"),
 			StartupArgs:       []string{"ext-collide"},
 		})
-		extCmd := findChildCommand(probeRoot, "ext-collide")
+		extCmd := findDirectChild(probeRoot, "ext-collide")
 		if extCmd == nil {
 			t.Fatal("expected ext-collide to mount")
 		}

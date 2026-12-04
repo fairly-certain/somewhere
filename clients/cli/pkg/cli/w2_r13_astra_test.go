@@ -188,7 +188,7 @@ func TestW2R13StackTablesEqArityAndLegacyFlags(t *testing.T) {
 			RegistryCachePath: filepath.Join(t.TempDir(), "registry-r13-slash.json"),
 			StartupArgs:       cliArgs,
 		})
-		extCmd := findChildCommand(cmd, "ext-slash")
+		extCmd := findDirectChild(cmd, "ext-slash")
 		if extCmd == nil {
 			t.Fatal("expected ext-slash to mount")
 		}

@@ -592,14 +592,6 @@ func dispatchDurableOffloadRun(
 
 	var out offloadRunResult
 	_ = settledFlatResult(settled, &out)
-	if out.Decision == "ask_approval" || resultBoolField(settled.Result, "needs_approval") {
-		detail := strings.TrimSpace(out.Reason)
-		if detail == "" {
-			detail = fmt.Sprintf("offload to %s requires explicit approval", cmpOr(out.Instance, "remote provider"))
-		}
-		return printRefusal(cmd, options.format, clierror.New("SW_OFFLOAD_APPROVAL_REQUIRED", detail).
-			WithHint("Re-run with `--allow-payg` or `--budget-per-hour <usd>` to approve remote spend."))
-	}
 
 	scope := "isolated (only declared artifacts returned)"
 	localInplace := false

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,97 +17,6 @@ import (
 )
 
 const watchLabel = "dev.fairlycertain.somewhere.vpn-watch"
-
-type vpnDNSFailure struct {
-	Time   time.Time `json:"time"`
-	Stage  string    `json:"stage"`
-	Host   string    `json:"host"`
-	Client string    `json:"client,omitempty"`
-	Reason string    `json:"reason"`
-}
-
-type vpnDNSStats struct {
-	AssignFailed     uint64          `json:"assign_failed"`
-	UpstreamFailed   uint64          `json:"upstream_failed"`
-	BlockedNeedsCode uint64          `json:"blocked_needs_code"`
-	Recent           []vpnDNSFailure `json:"recent,omitempty"`
-}
-
-type vpnProxyFailure struct {
-	Time   time.Time `json:"time"`
-	Host   string    `json:"host"`
-	Port   int       `json:"port,omitempty"`
-	Reason string    `json:"reason"`
-}
-
-type vpnProxyStats struct {
-	Started time.Time         `json:"started"`
-	Proxied uint64            `json:"proxied"`
-	Failed  uint64            `json:"failed"`
-	Recent  []vpnProxyFailure `json:"recent,omitempty"`
-}
-
-type vpnHealth struct {
-	VPNDNS      string               `json:"vpn_dns"`
-	Problems    []string             `json:"problems,omitempty"`
-	AddressPool *vpnAddressPoolStats `json:"address_pool,omitempty"`
-	DNS         *vpnDNSStats         `json:"dns,omitempty"`
-	Proxy       *vpnProxyStats       `json:"proxy,omitempty"`
-}
-
-func printHealth(w io.Writer, h *vpnHealth) error {
-	state := "ok"
-	if len(h.Problems) > 0 {
-		state = "problems: " + strings.Join(h.Problems, "; ")
-	}
-	if _, err := fmt.Fprintf(w, "health: %s\nwork DNS through VPN: %s\n", state, h.VPNDNS); err != nil {
-		return err
-	}
-	if h.AddressPool != nil {
-		p := h.AddressPool
-		if _, err := fmt.Fprintf(w, "address pool (%s): %d/%d (%d%%, %d active, %d evicted)\n", p.Prefix, p.Used, p.Capacity, p.UtilizationPct, p.ActiveFlows, p.Evictions); err != nil {
-			return err
-		}
-	}
-	if h.DNS != nil && (h.DNS.AssignFailed > 0 || h.DNS.UpstreamFailed > 0 || h.DNS.BlockedNeedsCode > 0) {
-		if _, err := fmt.Fprintf(w, "dns errors: %d assign, %d upstream, %d blocked (needs-code)\n", h.DNS.AssignFailed, h.DNS.UpstreamFailed, h.DNS.BlockedNeedsCode); err != nil {
-			return err
-		}
-		recentDNS := h.DNS.Recent
-		if len(recentDNS) > 5 {
-			recentDNS = recentDNS[len(recentDNS)-5:]
-		}
-		for _, f := range recentDNS {
-			from := ""
-			if f.Client != "" {
-				from = " (from " + f.Client + ")"
-			}
-			if _, err := fmt.Fprintf(w, "  %s [%s] %s%s: %s\n", f.Time.Local().Format(time.TimeOnly), f.Stage, f.Host, from, f.Reason); err != nil {
-				return err
-			}
-		}
-	}
-	if h.Proxy == nil {
-		return nil
-	}
-	if _, err := fmt.Fprintf(w, "proxy since %s: %d proxied, %d failed\n", h.Proxy.Started.Local().Format(time.DateTime), h.Proxy.Proxied, h.Proxy.Failed); err != nil {
-		return err
-	}
-	recent := h.Proxy.Recent
-	if len(recent) > 5 {
-		recent = recent[len(recent)-5:]
-	}
-	for _, f := range recent {
-		target := f.Host
-		if f.Port != 0 {
-			target = fmt.Sprintf("%s:%d", f.Host, f.Port)
-		}
-		if _, err := fmt.Fprintf(w, "  %s %s %s\n", f.Time.Local().Format(time.TimeOnly), target, f.Reason); err != nil {
-			return err
-		}
-	}
-	return nil
-}
 
 func vpnAlertFor(state string, desired bool) string {
 	switch state {

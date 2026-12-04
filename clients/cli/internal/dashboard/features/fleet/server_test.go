@@ -88,6 +88,27 @@ func TestPageRendersHostsMachinesAndErrors(t *testing.T) {
 	}
 }
 
+func TestFleetTemplateGuardsWebAndAPILinksIndependently(t *testing.T) {
+	snap := Snapshot{GeneratedAt: time.Date(2026, 9, 6, 20, 0, 0, 0, time.UTC), Hosts: []Host{
+		{Name: "h", Local: true, Machines: []Machine{
+			{Name: "api-only", State: "running", MISURL: "http://api-only.localhost:8080/mis/"},
+			{Name: "web-only", State: "running", FrontendURL: "http://web-only.localhost:30000/"},
+		}},
+	}}
+	server := newTestServer(t, &fakeFleet{snapshot: snap}, time.Minute)
+	get(t, server, "/api/fleet")
+	body := get(t, server, "/fragment/fleet").Body.String()
+	if !strings.Contains(body, `<a href="http://api-only.localhost:8080/mis/" target="_blank" rel="noopener">api</a>`) {
+		t.Fatalf("expected MISURL-only machine to render api link:\n%s", body)
+	}
+	if strings.Contains(body, `href=""`) {
+		t.Fatalf("FrontendURL-only machine must not render empty api href:\n%s", body)
+	}
+	if !strings.Contains(body, `<a href="http://web-only.localhost:30000/" target="_blank" rel="noopener">web</a>`) {
+		t.Fatalf("expected FrontendURL-only machine to render web link:\n%s", body)
+	}
+}
+
 func TestFragmentAPIStaticAndHealth(t *testing.T) {
 	source := &fakeFleet{snapshot: sampleSnapshot()}
 	server := newTestServer(t, source, time.Minute)

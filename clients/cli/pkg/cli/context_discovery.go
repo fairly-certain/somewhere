@@ -2,7 +2,6 @@ package cli
 
 import (
 	"io"
-	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -62,7 +61,7 @@ func cobraFindTarget(root *cobra.Command, args []string) (*cobra.Command, []stri
 		if len(commands) == 0 {
 			return c, innerArgs, ancestors
 		}
-		child := findChildCommand(c, commands[0])
+		child := findDirectChild(c, commands[0])
 		if child == nil {
 			return c, innerArgs, ancestors
 		}
@@ -152,15 +151,6 @@ func cloneDynamicUniversalFlags(dst *pflag.FlagSet) {
 	if dst.Lookup("no-wait") == nil {
 		dst.Bool("no-wait", false, "")
 	}
-}
-
-func findChildCommand(parent *cobra.Command, name string) *cobra.Command {
-	for _, child := range parent.Commands() {
-		if child.Name() == name || slices.Contains(child.Aliases, name) {
-			return child
-		}
-	}
-	return nil
 }
 
 func cloneCommandFlags(dst *pflag.FlagSet, ancestors []*cobra.Command, leaf *cobra.Command) {

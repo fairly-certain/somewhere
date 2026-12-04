@@ -53,3 +53,25 @@ func TestVPNBoatCommandsRouteThroughForged(t *testing.T) {
 		}
 	}
 }
+
+func TestVPNBoatHelpUsesForgeBoatTag(t *testing.T) {
+	t.Parallel()
+	root := NewRootCommand(Dependencies{})
+	vpnCmd := findDirectChild(root, "vpn")
+	if vpnCmd == nil {
+		t.Fatal("missing vpn command")
+	}
+	boatCmd := findDirectChild(vpnCmd, "boat")
+	if boatCmd == nil {
+		t.Fatal("missing vpn boat command")
+	}
+	for _, name := range []string{"key", "enrol"} {
+		sub := findDirectChild(boatCmd, name)
+		if sub == nil {
+			t.Fatalf("missing vpn boat %s command", name)
+		}
+		if !strings.Contains(sub.Short, "tag:forge-boat") || strings.Contains(sub.Short, "tag:sw-boat") {
+			t.Fatalf("vpn boat %s Short = %q, want tag:forge-boat", name, sub.Short)
+		}
+	}
+}

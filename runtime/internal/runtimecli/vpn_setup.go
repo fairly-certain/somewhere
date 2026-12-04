@@ -382,7 +382,7 @@ func (v *vpnOptions) activeSteps(log io.Writer, name placement.Name) []setupStep
 				if err != nil {
 					return failed(err)
 				}
-				api, err := loadNativeOAuthClient(ctx, runner.ExecRunner{}, errNoNativeOAuth)
+				api, err := workvpn.LoadNativeOAuthClient(ctx, runner.ExecRunner{})
 				if err != nil {
 					return failed(err)
 				}
@@ -406,7 +406,7 @@ func (v *vpnOptions) activeSteps(log io.Writer, name placement.Name) []setupStep
 				if err != nil {
 					return err
 				}
-				api, err := loadNativeOAuthClient(ctx, runner.ExecRunner{}, errNoNativeOAuth)
+				api, err := workvpn.LoadNativeOAuthClient(ctx, runner.ExecRunner{})
 				if err != nil {
 					return err
 				}

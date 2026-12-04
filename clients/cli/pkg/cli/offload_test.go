@@ -2,6 +2,9 @@ package cli
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -23,16 +26,17 @@ func setupComputeFakeForged(t *testing.T) *fakeForged {
 	f := newFakeForged(t)
 	f.capabilities = append(f.capabilities, capability.ComputeAdviseV1, capability.OffloadRunV1, capability.MachineDeleteV1)
 	props := f.document["properties"].(map[string]any)
-	for _, k := range []string{"workload", "command_class", "command", "workload_shape", "residency", "jurisdiction", "region", "bound_target", "mode", "instance", "machine"} {
+	for _, k := range []string{"workload", "command_class", "command", "workload_shape", "residency", "jurisdiction", "region", "bound_target", "mode", "instance", "machine", "checkout_dir"} {
 		props[k] = map[string]any{"type": "string"}
 	}
-	for _, k := range []string{"memory_mib", "shards", "estimated_duration_secs", "lease_minutes"} {
+	for _, k := range []string{"memory_mib", "shards", "estimated_duration_secs", "lease_minutes", "timeout_seconds"} {
 		props[k] = map[string]any{"type": "integer"}
 	}
 	for _, k := range []string{"needs_vpn", "allow_payg", "keep", "force"} {
 		props[k] = map[string]any{"type": "boolean"}
 	}
 	props["tags"] = map[string]any{"type": "array"}
+	props["artifacts"] = map[string]any{"type": "array"}
 	props["budget_per_hour"] = map[string]any{"type": "number"}
 	f.document["required"] = []any{}
 	digest, err := kernel.DigestOf(f.document)
@@ -126,6 +130,7 @@ workloads:
     memory_mib: 16384
     tags: [android]
     shape: long_build
+    estimated_duration_secs: 240
     residency: eu
 `
 	if err := os.WriteFile(filepath.Join(repoDir, ".somewhere", "workloads.yaml"), []byte(manifestYAML), 0o644); err != nil {
@@ -170,7 +175,7 @@ workloads:
 		t.Fatalf("expected 1 %s intent, got %+v", capability.ComputeAdviseV1, f.sent)
 	}
 	sentArgs := f.sent[0].Arguments
-	if sentArgs["workload"] != "android-apk" || sentArgs["command"] != "./gradlew assembleRelease" || sentArgs["residency"] != "eu" {
+	if sentArgs["workload"] != "android-apk" || sentArgs["command"] != "./gradlew assembleRelease" || sentArgs["residency"] != "eu" || sentArgs["estimated_duration_secs"] != float64(240) {
 		t.Fatalf("unexpected compute.advise.v1 arguments: %+v", sentArgs)
 	}
 
@@ -337,6 +342,86 @@ workloads:
 	if isAdvisorUnavailableError(errors.New("unrelated failure")) {
 		t.Fatal("unrelated error should not be treated as advisor unavailable")
 	}
+
+	// 5. Preflight PAYG approval prompts interactively and submits offload.run.v1 with allow_payg=true.
+	fPayg := setupComputeFakeForged(t)
+	fPayg.flatResult = func(op *contract.Operation) (map[string]any, bool) {
+		switch op.Capability {
+		case capability.ComputeAdviseV1:
+			return map[string]any{"decision": "ask_approval", "instance": "modal", "billing_model": "payg", "needs_approval": true}, true
+		case capability.OffloadRunV1:
+			return map[string]any{"decision": "remote", "instance": "modal", "billing_model": "payg", "released": true}, true
+		default:
+			return nil, false
+		}
+	}
+	openTerminal = func() (io.ReadCloser, bool) { return io.NopCloser(strings.NewReader("y\n")), true }
+	stdout, _, err = runCLIWithFake(t, fPayg, &devHybridRunner{}, "offload", "run", "check", "-o", "json")
+	if err != nil {
+		t.Fatalf("interactive PAYG approval offload run failed: %v", err)
+	}
+	var paygRes offloadRunResult
+	if err := json.Unmarshal([]byte(stdout), &paygRes); err != nil || paygRes.Decision != "remote" || paygRes.Instance != "modal" {
+		t.Fatalf("unexpected interactive PAYG run result: %+v err=%v", paygRes, err)
+	}
+	if len(fPayg.sent) != 2 || fPayg.sent[0].Capability != capability.ComputeAdviseV1 || fPayg.sent[1].Capability != capability.OffloadRunV1 {
+		t.Fatalf("expected compute.advise.v1 then offload.run.v1, got %+v", fPayg.sent)
+	}
+	if fPayg.sent[1].Arguments["allow_payg"] != true {
+		t.Fatalf("expected allow_payg=true after interactive approval, got %+v", fPayg.sent[1].Arguments)
+	}
+
+	// 6. checkout_dir, artifacts, timeout_seconds are forwarded, pulled artifacts materialized, and --preserve is removed.
+	artifactPayload := []byte("built-binary\n")
+	sum := sha256.Sum256(artifactPayload)
+	pullDir := filepath.Join(t.TempDir(), "pulled")
+	fArt := setupComputeFakeForged(t)
+	fArt.flatResult = func(op *contract.Operation) (map[string]any, bool) {
+		switch op.Capability {
+		case capability.ComputeAdviseV1:
+			return map[string]any{"decision": "remote", "instance": "boat-dev", "billing_model": "included_pool"}, true
+		case capability.OffloadRunV1:
+			return map[string]any{
+				"decision":      "remote",
+				"instance":      "boat-dev",
+				"billing_model": "included_pool",
+				"released":      true,
+				"output_artifacts": []any{
+					map[string]any{
+						"path":           "bin/out.txt",
+						"sha256":         "sha256:" + hex.EncodeToString(sum[:]),
+						"content_base64": base64.StdEncoding.EncodeToString(artifactPayload),
+					},
+				},
+			}, true
+		default:
+			return nil, false
+		}
+	}
+	_, _, err = runCLIWithFake(
+		t, fArt, &devHybridRunner{},
+		"offload", "run", "--repo-dir", "/workspace/custom", "--pull", "bin/out.txt", "--dest", pullDir, "--timeout", "123", "--allow-payg", "-o", "json", "--", "echo", "hi",
+	)
+	if err != nil {
+		t.Fatalf("offload run with repo-dir/pull/timeout failed: %v", err)
+	}
+	if len(fArt.sent) != 1 || fArt.sent[0].Capability != capability.OffloadRunV1 {
+		t.Fatalf("expected direct offload.run.v1 when --allow-payg is set, got %+v", fArt.sent)
+	}
+	artArgs := fArt.sent[0].Arguments
+	if artArgs["checkout_dir"] != "/workspace/custom" || artArgs["timeout_seconds"] != float64(123) {
+		t.Fatalf("expected checkout_dir and timeout_seconds forwarded, got %+v", artArgs)
+	}
+	if gotArts, _ := artArgs["artifacts"].([]any); len(gotArts) != 1 || gotArts[0] != "bin/out.txt" {
+		t.Fatalf("expected artifacts forwarded, got %+v", artArgs["artifacts"])
+	}
+	gotContent, err := os.ReadFile(filepath.Join(pullDir, "bin", "out.txt"))
+	if err != nil || string(gotContent) != string(artifactPayload) {
+		t.Fatalf("expected materialized artifact in %s, got %q err=%v", pullDir, string(gotContent), err)
+	}
+	if _, _, err := runCLIWithFake(t, fArt, &devHybridRunner{}, "offload", "run", "--preserve", "target", "--", "echo", "hi"); err == nil {
+		t.Fatal("expected removed --preserve flag to be rejected")
+	}
 }
 
 func TestSettledFlatResultAndComputeBriefRowDecoding(t *testing.T) {
@@ -354,19 +439,6 @@ func TestSettledFlatResultAndComputeBriefRowDecoding(t *testing.T) {
 	var advice offloadAdvice
 	if err := settledFlatResult(flatOp, &advice); err != nil || advice.Decision != "refused" || advice.NextAction != "placement.plan.v1" {
 		t.Fatalf("settledFlatResult(flat): %+v err=%v", advice, err)
-	}
-
-	wrappedOp := contract.Operation{
-		ID:    "op_wrapped",
-		State: contract.OperationStateSucceeded,
-		Result: &map[string]any{
-			"state":   "succeeded",
-			"machine": map[string]any{"decision": "local", "reason": "wrapped"},
-		},
-	}
-	advice = offloadAdvice{}
-	if err := settledFlatResult(wrappedOp, &advice); err != nil || advice.Decision != "local" || advice.Reason != "wrapped" {
-		t.Fatalf("settledFlatResult(wrapped): %+v err=%v", advice, err)
 	}
 
 	failedWithDetail := contract.Operation{

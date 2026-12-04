@@ -70,7 +70,7 @@ func (b boatClient) storeOAuth(ctx context.Context, id, secret string) error {
 }
 
 func (b boatClient) api(ctx context.Context) (*workvpn.TailscaleAPI, error) {
-	return loadOAuthClientFor(ctx, b.run, boatOAuthService, errNoOAuth)
+	return workvpn.LoadOAuthClient(ctx, b.run, boatOAuthService, errNoOAuth)
 }
 
 func (b boatClient) sandboxes(ctx context.Context) (map[string]bool, error) {

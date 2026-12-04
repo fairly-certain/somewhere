@@ -50,8 +50,8 @@ func newDevCommand(options *globalOptions, daemon daemonPaths, commandRunner run
 		newDevExecCommand(options, daemon, commandRunner),
 		newDevFanoutCommand(commandRunner),
 		newDevMatrixCommand(commandRunner),
-		newDevStatusCommand(options, commandRunner),
-		newDevDownCommand(options, daemon, commandRunner),
+		newBoundSandboxStatusCommand(options, commandRunner, "Show the current worktree's bound remote sandbox"),
+		newBoundSandboxDownCommand(options, daemon, commandRunner, "Destroy the bound remote sandbox and remove its local binding", "remote-dev"),
 		newDevGCCommand(options, daemon, commandRunner),
 		newDevSnapshotCommand(options, daemon, commandRunner),
 	)

@@ -19,7 +19,6 @@ const (
 	DefaultRefresh    = fleetview.DefaultRefresh
 	StatusOK          = fleetview.StatusOK
 	StatusUnreachable = fleetview.StatusUnreachable
-	StatusNoSomewhere = fleetview.StatusNoSomewhere
 	StatusProvider    = fleetview.StatusProvider
 	StatusEmpty       = fleetview.StatusEmpty
 	ActionWake        = fleetview.ActionWake
@@ -29,13 +28,10 @@ const (
 )
 
 type (
-	Snapshotter   = fleetview.Snapshotter
 	Actor         = fleetview.Actor
 	FleetSnapshot = fleetview.Snapshot
 	FleetHost     = fleetview.Host
 	FleetMachine  = fleetview.Machine
-	FleetHealth   = fleetview.Health
-	FleetTopProc  = fleetview.TopProcess
 	ActionResult  = fleetview.ActionResult
 	MachineRecord = machines.Machine
 	MachineDetail = machines.Detail
@@ -57,7 +53,7 @@ type Workbench interface {
 }
 type Options struct {
 	Context      context.Context
-	Fleet        Snapshotter
+	Fleet        fleetview.Snapshotter
 	Actions      Actor
 	Refresh      time.Duration
 	Version      string

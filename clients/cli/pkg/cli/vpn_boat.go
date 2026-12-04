@@ -105,8 +105,8 @@ func (v *vpnOptions) boatCommand() *cobra.Command {
 		return err
 	}}
 
-	key := &cobra.Command{Use: "key", Short: "Store a reusable tag:sw-boat auth key, used only when no OAuth client is stored", Args: cobra.NoArgs, Annotations: skip, RunE: func(cmd *cobra.Command, _ []string) error {
-		value, err := readTTY(cmd, "tag:sw-boat auth key: ", true)
+	key := &cobra.Command{Use: "key", Short: "Store a reusable tag:forge-boat auth key, used only when no OAuth client is stored", Args: cobra.NoArgs, Annotations: skip, RunE: func(cmd *cobra.Command, _ []string) error {
+		value, err := readTTY(cmd, "tag:forge-boat auth key: ", true)
 		if err != nil {
 			return err
 		}
@@ -120,7 +120,7 @@ func (v *vpnOptions) boatCommand() *cobra.Command {
 		return err
 	}}
 
-	enrol := &cobra.Command{Use: "enrol SANDBOX", Short: "Install Tailscale, the copied-identity check and the DNS guard, then join as tag:sw-boat", Args: cobra.ExactArgs(1), Annotations: skip, RunE: func(cmd *cobra.Command, args []string) error {
+	enrol := &cobra.Command{Use: "enrol SANDBOX", Short: "Install Tailscale, the copied-identity check and the DNS guard, then join as tag:forge-boat", Args: cobra.ExactArgs(1), Annotations: skip, RunE: func(cmd *cobra.Command, args []string) error {
 		id, err := sandbox(args)
 		if err != nil {
 			return err
