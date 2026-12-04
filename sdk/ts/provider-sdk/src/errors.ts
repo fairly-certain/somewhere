@@ -795,3 +795,111 @@ export function invalidUpstreamEnvelope(
     ),
   ).withUpstream(upstream);
 }
+
+const POSIX_SIGNALS: Readonly<Record<string, number>> = {
+  HUP: 1,
+  INT: 2,
+  QUIT: 3,
+  ILL: 4,
+  TRAP: 5,
+  ABRT: 6,
+  BUS: 7,
+  FPE: 8,
+  KILL: 9,
+  USR1: 10,
+  SEGV: 11,
+  USR2: 12,
+  PIPE: 13,
+  ALRM: 14,
+  TERM: 15,
+  CHLD: 17,
+  CONT: 18,
+  STOP: 19,
+  TSTP: 20,
+};
+
+function parseSignalNumber(signal: unknown): number | undefined {
+  if (typeof signal === "number" && Number.isInteger(signal) && signal > 0) {
+    return signal;
+  }
+  if (typeof signal === "string") {
+    const trimmed = signal.trim().toUpperCase();
+    if (!trimmed) return undefined;
+    const stripped = trimmed.startsWith("SIG") ? trimmed.slice(3) : trimmed;
+    const named = POSIX_SIGNALS[stripped];
+    if (named !== undefined) return named;
+    if (/^\d+$/.test(stripped)) {
+      const n = Number(stripped);
+      if (Number.isInteger(n) && n > 0) return n;
+    }
+  }
+  return undefined;
+}
+
+export interface RequireExitStatusOptions {
+  /** Action for the thrown OutcomeUnknown (defaults to `"exec"`). */
+  readonly action?: Action;
+  /** Optional signal reported alongside or instead of an integer exit code (number or POSIX signal name). */
+  readonly signal?: unknown;
+  /** Optional runtime/stream error string; when non-empty, always throws OutcomeUnknown. */
+  readonly error?: string;
+  /** Optional upstream error metadata attached to OutcomeUnknown. */
+  readonly upstream?: UpstreamErrorDetails;
+}
+
+/**
+ * Validates that an exec response reported a concrete integer exit status (or recognized
+ * POSIX termination signal mapped to `128 + sig`).
+ *
+ * Never coerces `null`, `undefined`, `NaN`, floats, strings, or errored/truncated streams to `0`;
+ * throws `OutcomeUnknown` so callers never mistake an undecidable command outcome for exit-0 success.
+ */
+export function requireExitStatus(
+  raw: unknown,
+  context: string,
+  opts: RequireExitStatusOptions = {},
+): number {
+  const action = opts.action ?? "exec";
+  if (typeof opts.error === "string" && opts.error.trim().length > 0) {
+    const err = new OutcomeUnknown(action, `${context}: stream error (${opts.error.trim()})`);
+    return ((): never => {
+      throw opts.upstream ? err.withUpstream(opts.upstream) : err;
+    })();
+  }
+  if (opts.signal !== undefined && opts.signal !== null) {
+    const sigNum = parseSignalNumber(opts.signal);
+    if (sigNum !== undefined) {
+      return 128 + sigNum;
+    }
+    if (typeof opts.signal === "string" && opts.signal.trim().length > 0) {
+      const err = new OutcomeUnknown(action, `${context}: terminated by unrecognized signal ${JSON.stringify(opts.signal)}`);
+      throw opts.upstream ? err.withUpstream(opts.upstream) : err;
+    }
+    if (typeof opts.signal === "number" && opts.signal !== 0) {
+      const err = new OutcomeUnknown(action, `${context}: terminated by invalid signal ${String(opts.signal)}`);
+      throw opts.upstream ? err.withUpstream(opts.upstream) : err;
+    }
+  }
+  if (typeof raw === "number" && Number.isInteger(raw)) {
+    return raw;
+  }
+  const rendered =
+    raw === undefined
+      ? "undefined"
+      : typeof raw === "number" && !Number.isFinite(raw)
+        ? String(raw)
+        : (() => {
+            try {
+              return JSON.stringify(raw);
+            } catch {
+              return String(raw);
+            }
+          })();
+  const sigNote =
+    opts.signal !== undefined && opts.signal !== null ? `, signal=${String(opts.signal)}` : "";
+  const err = new OutcomeUnknown(
+    action,
+    `${context}: missing or non-integer exit status (got ${rendered}${sigNote})`,
+  );
+  throw opts.upstream ? err.withUpstream(opts.upstream) : err;
+}

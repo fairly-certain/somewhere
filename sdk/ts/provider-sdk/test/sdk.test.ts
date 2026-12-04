@@ -20,9 +20,11 @@ import {
   formatCanonicalNumber,
   FoundResult,
   Net,
+  OutcomeUnknown,
   Ran,
   Reason,
   Refusal,
+  requireExitStatus,
   State,
   writeManifest,
   type ComputeInstance,
@@ -587,5 +589,29 @@ describe("Protocol 2 stdio RPC transport", () => {
 
     clientToServer.end();
     await serverDone;
+  });
+});
+
+describe("requireExitStatus", () => {
+  test("accepts finite integer exit codes including 0 and non-zero", () => {
+    expect(requireExitStatus(0, "test")).toBe(0);
+    expect(requireExitStatus(1, "test")).toBe(1);
+    expect(requireExitStatus(137, "test")).toBe(137);
+    expect(requireExitStatus(255, "test")).toBe(255);
+  });
+
+  test("maps explicit POSIX signal numbers and names to 128 + signal", () => {
+    expect(requireExitStatus(null, "test", { signal: 9 })).toBe(137);
+    expect(requireExitStatus(undefined, "test", { signal: "SIGKILL" })).toBe(137);
+    expect(requireExitStatus(null, "test", { signal: "TERM" })).toBe(143);
+    expect(requireExitStatus(null, "test", { signal: "15" })).toBe(143);
+  });
+
+  test("throws OutcomeUnknown on null, undefined, NaN, Infinity, floats, strings, objects, and stream errors", () => {
+    for (const bad of [null, undefined, NaN, Infinity, -Infinity, 3.7, "0", "3", true, {}, []]) {
+      expect(() => requireExitStatus(bad, "test")).toThrow(OutcomeUnknown);
+    }
+    expect(() => requireExitStatus(0, "test", { error: "OOM killed" })).toThrow(OutcomeUnknown);
+    expect(() => requireExitStatus(null, "test", { signal: "UNKNOWN_SIG" })).toThrow(OutcomeUnknown);
   });
 });
