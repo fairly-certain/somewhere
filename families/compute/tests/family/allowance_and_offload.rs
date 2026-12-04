@@ -3046,7 +3046,15 @@ async fn cloud_providers_without_explicit_capacity_mib_are_plannable_and_honor_p
             unavailable_reason: None,
         }],
         allowance: None,
-        quotas: None,
+        quotas: Some(Quotas {
+            active_sandboxes: Some(QuotaWindow {
+                used: 0,
+                limit: 100,
+                remaining: Some(100),
+                overage_usd_per_unit: None,
+            }),
+            ..Quotas::default()
+        }),
         account_scope: Some("scope-daytona".into()),
         server_ttl_exempt: false,
         data_locality: None,

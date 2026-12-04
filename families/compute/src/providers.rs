@@ -135,17 +135,16 @@ pub(crate) fn configuration(instance: &Instance) -> Option<String> {
     })
 }
 
-/// Elastic sandbox concurrency multiplier used when a remote cloud provider declares
-/// concrete memory tiers (`economics.tiers`) without an explicit `placement.capacity_mib`
-/// or `quotas.active_sandboxes.limit`. Keeps ledger admission atomic while allowing
-/// multi-shard offloads on cloud providers such as Daytona and Modal out of the box.
-const DEFAULT_ELASTIC_CLOUD_SLOTS: u64 = 16;
-
+/// Derives total capacity in MiB for a non-local cloud provider when `placement.capacity_mib`
+/// is unset: `max_available_tier_mib * quotas.active_sandboxes.limit`. Requires an explicit
+/// provider-reported `active_sandboxes` slot limit so providers without a stated concurrency
+/// bound (such as bare test fixtures) remain `capacity_unknown`.
 pub(crate) fn derived_cloud_capacity_mib(economics: Option<&ProviderEconomics>) -> Option<u64> {
     let econ = economics?;
     if econ.billing_model == sw_compute::BillingModel::LocalFree {
         return None;
     }
+    let slots = econ.quotas.as_ref()?.active_sandboxes.as_ref()?.limit;
     let max_tier_mib = econ
         .tiers
         .iter()
@@ -153,11 +152,6 @@ pub(crate) fn derived_cloud_capacity_mib(economics: Option<&ProviderEconomics>) 
         .map(|t| t.memory_mib)
         .filter(|&m| m > 0)
         .max()?;
-    let slots = econ
-        .quotas
-        .as_ref()
-        .and_then(|q| q.active_sandboxes.as_ref())
-        .map_or(DEFAULT_ELASTIC_CLOUD_SLOTS, |w| w.limit);
     Some(max_tier_mib.saturating_mul(slots))
 }
 
@@ -910,17 +904,14 @@ mod tests {
         };
         assert_eq!(derived_cloud_capacity_mib(Some(&boat)), Some(16384 * 100));
 
-        // Elastic PAYG provider (Daytona/Modal-style) with tiers and no slot limit uses DEFAULT_ELASTIC_CLOUD_SLOTS.
-        let mut elastic = boat.clone();
-        elastic.billing_model = BillingModel::Payg;
-        elastic.quotas = None;
-        assert_eq!(
-            derived_cloud_capacity_mib(Some(&elastic)),
-            Some(16384 * DEFAULT_ELASTIC_CLOUD_SLOTS)
-        );
+        // Without an explicit active_sandboxes quota (e.g. bare fake provider), capacity stays unknown.
+        let mut without_quota = boat.clone();
+        without_quota.billing_model = BillingModel::Payg;
+        without_quota.quotas = None;
+        assert_eq!(derived_cloud_capacity_mib(Some(&without_quota)), None);
 
-        // Empty tiers still stays unknown so bare fake providers continue to report capacity_unknown.
-        let mut bare = elastic.clone();
+        // Empty tiers still stays unknown even with quotas.
+        let mut bare = boat.clone();
         bare.tiers.clear();
         assert_eq!(derived_cloud_capacity_mib(Some(&bare)), None);
     }
