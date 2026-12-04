@@ -232,23 +232,6 @@ pub fn register(composer: &mut FamilyRegistrar, settings: Settings) -> Result<()
 }
 
 /// Registers the family over the instances registered so far with an optional person-level
-/// default [`sw_kernel_types::ComputeAllowance`] enforced when no delegation overrides it
-/// (and intersected with any delegation allowance so delegations never exceed the person's cap).
-pub fn register_with_allowance(
-    composer: &mut FamilyRegistrar,
-    settings: Settings,
-    default_allowance: Option<sw_kernel_types::ComputeAllowance>,
-) -> Result<(), RegisterError> {
-    register_inner(
-        composer,
-        settings,
-        Arc::new(providers::ProviderFreshnessTracker::new()),
-        default_allowance.map(PersonAllowancePolicy::from),
-        Arc::new(DailySpendTracker::open(None)),
-    )
-}
-
-/// Registers the family over the instances registered so far with an optional person-level
 /// [`PersonAllowancePolicy`] carrying separate per-run, UTC-day, and hard lease ceilings.
 pub fn register_with_policy(
     composer: &mut FamilyRegistrar,

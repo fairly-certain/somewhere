@@ -254,15 +254,6 @@ impl ContextBindings {
         self.machine_contexts.get(principal).map(String::as_str)
     }
 
-    pub(crate) fn check_principal(&self, principal: &str, destination: &str) -> Result<(), String> {
-        check_context_access(
-            &self.contexts,
-            self.context_of(principal),
-            principal,
-            destination,
-        )
-    }
-
     pub(crate) fn check_principal_in_context(
         &self,
         context: &ContextId,
@@ -284,20 +275,6 @@ impl ContextBindings {
             self.context_of(principal)
         };
         check_context_access(&self.contexts, effective, principal, destination)
-    }
-
-    pub(crate) fn check_machine(
-        &self,
-        machines: &BTreeMap<String, String>,
-        machine: &str,
-        destination: &str,
-    ) -> Result<(), String> {
-        let resolved = resolve_machine(machines, machine).map(|(principal, _)| principal);
-        let principal = resolved.as_deref().unwrap_or(machine);
-        let bound = self
-            .context_of(principal)
-            .or_else(|| self.machine_contexts.get(machine).map(String::as_str));
-        check_context_access(&self.contexts, bound, principal, destination)
     }
 
     pub(crate) fn resolve_machine_context(

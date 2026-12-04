@@ -44,16 +44,6 @@ impl Credential {
         }
     }
 
-    /// The header's name, as a refusal of a request that carries it names it.
-    pub fn header_name(&self) -> &str {
-        match self {
-            Credential::Header(name) => name,
-            Credential::Bearer | Credential::GcpBearer | Credential::Basic { .. } => {
-                "Authorization"
-            }
-        }
-    }
-
     /// How long a fetched secret for this credential stays cached before the broker asks the
     /// host secret reader again; `None` keeps it for the daemon's lifetime.
     pub fn ttl(&self) -> Option<SignedDuration> {

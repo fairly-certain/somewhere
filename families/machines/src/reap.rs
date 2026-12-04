@@ -156,21 +156,10 @@ pub enum ReapDecision {
 }
 
 impl ReapDecision {
-    pub fn is_reap(&self) -> bool {
-        matches!(self, Self::Reap(_))
-    }
-
     pub fn action(&self) -> Option<ReapAction> {
         match self {
             Self::Reap(action) => Some(*action),
             Self::Skip(_) => None,
-        }
-    }
-
-    pub fn skip_reason(&self) -> Option<&ReapSkipReason> {
-        match self {
-            Self::Skip(reason) => Some(reason),
-            Self::Reap(_) => None,
         }
     }
 }

@@ -157,11 +157,6 @@ impl DeletionTombstones {
         }
     }
 
-    /// Configured grace window duration.
-    pub fn grace(&self) -> SignedDuration {
-        self.grace
-    }
-
     /// Records a succeeded deletion of `resource_id_or_name` on `instance` at `deleted_at`.
     pub fn record_deleted(
         &self,
@@ -287,23 +282,6 @@ impl DeletionTombstones {
         })
     }
 
-    /// Looks up an active tombstone entry for `resource_id_or_name` on `instance`, if any.
-    pub fn get(&self, instance: &str, resource_id_or_name: &str) -> Option<TombstoneEntry> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state
-            .entries
-            .iter()
-            .find(|((inst, key), record)| {
-                inst == instance && record.matches_identifier(key, resource_id_or_name)
-            })
-            .map(|((inst, key), record)| TombstoneEntry {
-                instance: inst.clone(),
-                resource_key: key.clone(),
-                deleted_at: record.deleted_at,
-                grace_until: record.grace_until,
-            })
-    }
-
     /// Returns all active tombstones recorded for `instance`.
     pub fn active_for_instance(&self, instance: &str) -> Vec<TombstoneEntry> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -413,18 +391,6 @@ impl DeletionTombstones {
             .unwrap_or_else(PoisonError::into_inner)
             .alerts
             .clone()
-    }
-
-    /// Drains and returns all accumulated resurrection alerts.
-    pub fn drain_alerts(&self) -> Vec<ResurrectionAlert> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        std::mem::take(&mut state.alerts)
-    }
-
-    /// Clears all active tombstones for `instance`.
-    pub fn clear_instance(&self, instance: &str) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.entries.retain(|(inst, _), _| inst != instance);
     }
 }
 

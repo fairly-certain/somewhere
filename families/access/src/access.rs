@@ -91,10 +91,6 @@ impl Access {
         let _ = ready.wait_for(|r| *r).await;
     }
 
-    pub fn is_loaded(&self) -> bool {
-        *self.ready.borrow()
-    }
-
     /// Registers or replaces a context access policy.
     pub fn bind_context(&self, policy: ContextPolicy) {
         self.state().contexts.bind_context(policy);
@@ -147,25 +143,6 @@ impl Access {
             .contexts
             .context_of(principal)
             .map(str::to_owned)
-    }
-
-    /// Checks whether `principal` is allowed to access `destination` under bound contexts.
-    pub fn check_principal_context(
-        &self,
-        principal: &str,
-        destination: &str,
-    ) -> Result<(), String> {
-        self.state()
-            .contexts
-            .check_principal(principal, destination)
-    }
-
-    /// Checks whether `machine` is allowed to access `destination` under bound contexts.
-    pub fn check_machine_context(&self, machine: &str, destination: &str) -> Result<(), String> {
-        let state = self.state();
-        state
-            .contexts
-            .check_machine(&state.machines, machine, destination)
     }
 
     /// Resolves and checks the effective `ContextId` for a machine grant or revoke.
