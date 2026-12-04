@@ -232,6 +232,8 @@ class DaytonaInstance implements ComputeInstance {
   private readonly deleteWaitTimeoutMs: number;
   private readonly deleteRetryAfterPolls: number;
   private readonly runningCache = new Map<string, { id: string; dest: string }>();
+  private readonly knownIdByName = new Map<string, string>();
+  private readonly knownLabelsById = new Map<string, Record<string, string>>();
 
   constructor(
     private readonly instanceId: string,
@@ -296,13 +298,82 @@ class DaytonaInstance implements ComputeInstance {
     return base;
   }
 
+  private isOwnedSandbox(sb: DaytonaSandbox): boolean {
+    return isOwnedMachine(
+      { name: sandboxForgeName(sb), id: sb.id, metadata: sb.labels },
+      { instanceId: this.instanceId, requireManagedLabel: false },
+    );
+  }
+
   private cacheSandbox(sb: DaytonaSandbox): void {
     const name = sandboxForgeName(sb);
+    if (isDestroyedState(sb.state)) {
+      this.forgetSandbox(name, sb.id);
+      return;
+    }
+    this.knownIdByName.set(name, sb.id);
+    if (sb.labels && Object.keys(sb.labels).length > 0) {
+      this.knownLabelsById.set(sb.id, { ...sb.labels });
+    }
     if (mapDaytonaState(sb.state).kind === "running") {
       this.runningCache.set(name, { id: sb.id, dest: selectToolboxDestination(sb, this.config.region) });
     } else {
       this.runningCache.delete(name);
     }
+  }
+
+  private forgetSandbox(name?: string, id?: string): void {
+    if (name) {
+      this.runningCache.delete(name);
+      this.knownIdByName.delete(name);
+    }
+    if (id) {
+      this.knownLabelsById.delete(id);
+      for (const [k, v] of this.knownIdByName) {
+        if (v === id) {
+          this.knownIdByName.delete(k);
+          this.runningCache.delete(k);
+        }
+      }
+    }
+  }
+
+  private hydrateSandbox(sb: DaytonaSandbox, fallbackName?: string): DaytonaSandbox {
+    const cachedLabels = this.knownLabelsById.get(sb.id);
+    if (cachedLabels) {
+      sb.labels = { ...cachedLabels, ...(sb.labels ?? {}) };
+    }
+    if (fallbackName && !sb.labels?.[NAME_LABEL]) {
+      sb.labels = { ...(sb.labels ?? {}), [NAME_LABEL]: fallbackName };
+    }
+    return sb;
+  }
+
+  private async lookupCachedSandboxByName(
+    name: string,
+    signal: AbortSignal | undefined,
+    opts: { isWrite: boolean; action: string },
+  ): Promise<DaytonaSandbox | undefined> {
+    const cachedId = this.knownIdByName.get(name) ?? this.runningCache.get(name)?.id;
+    if (!cachedId) return undefined;
+    const direct = opts.isWrite
+      ? await orUnknown(opts.action, () => this.getSandbox(cachedId, signal, opts))
+      : await this.getSandbox(cachedId, signal, opts);
+    if (!direct || isDestroyedState(direct.state)) {
+      this.forgetSandbox(name, cachedId);
+      return undefined;
+    }
+    this.hydrateSandbox(direct, name);
+    if (!this.isOwnedSandbox(direct)) {
+      this.forgetSandbox(name, cachedId);
+      return undefined;
+    }
+    if (sandboxForgeName(direct) !== name) {
+      this.runningCache.delete(name);
+      this.knownIdByName.delete(name);
+      return undefined;
+    }
+    return direct;
   }
 
   private apiHttp(
@@ -367,12 +438,7 @@ class DaytonaInstance implements ComputeInstance {
       throw mapUpstreamHttpError(res.response, { provider: "daytona", action: "inventory", isWrite: false });
     }
     const all = this.parseSandboxListEnvelope(res.response).filter((sb) => !isDestroyedState(sb.state));
-    const owned = all.filter((sb) =>
-      isOwnedMachine(
-        { name: sandboxForgeName(sb), id: sb.id, metadata: sb.labels },
-        { instanceId: this.instanceId, requireManagedLabel: false },
-      ),
-    );
+    const owned = all.filter((sb) => this.isOwnedSandbox(sb));
     return { sandboxes: owned, allCount: all.length, etag: res.etag };
   }
 
@@ -568,6 +634,7 @@ class DaytonaInstance implements ComputeInstance {
             .withResource(name);
         }
         const settled = await this.waitSettled(byKey, cx.signal);
+        this.cacheSandbox(settled);
         const { resource, native } = this.enrich(settled, await this.exposeConfiguredPorts(settled, cx.signal));
         return { action: "create", resource, repeated: true, native };
       }
@@ -625,6 +692,7 @@ class DaytonaInstance implements ComputeInstance {
       created.labels = { ...labels, ...(created.labels ?? {}) };
       const settled = await this.waitSettled(created, cx.signal);
       settled.labels = { ...labels, ...(settled.labels ?? {}) };
+      this.cacheSandbox(settled);
       const { resource, native } = this.enrich(settled, await this.exposeConfiguredPorts(settled, cx.signal));
       return { action: "create", resource, repeated: res.header("idempotent-replayed") === "true", native };
     }
@@ -663,20 +731,36 @@ class DaytonaInstance implements ComputeInstance {
           .withAction("delete")
           .withResource(request.id);
       }
+      this.forgetSandbox(sandboxForgeName(sb), sb.id);
       await this.waitDeleted(sb.id, cx.key, cx.signal);
       return { action: "delete", resource: sandboxToResource(sb, this.defaultMemMiB), repeated: true, native: sb as unknown as JsonValue };
     }
 
     const sandboxes = await orUnknown("delete", async () => (await this.listSandboxes(cx.signal)).sandboxes);
     let target = sandboxes.find((sb) => sb.id === request.id);
+    let fromDirectGet = false;
+    if (!target) {
+      const direct = await orUnknown("delete", () =>
+        this.getSandbox(request.id, cx.signal, { isWrite: true, action: "delete" }),
+      );
+      if (direct && !isDestroyedState(direct.state)) {
+        this.hydrateSandbox(direct);
+        if (this.isOwnedSandbox(direct)) {
+          target = direct;
+          fromDirectGet = true;
+        }
+      } else {
+        this.forgetSandbox(undefined, request.id);
+      }
+    }
     if (!target) {
       throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no sandbox with ID ${request.id}`)
         .withAction("delete")
         .withResource(request.id);
     }
-    if (mapDaytonaState(target.state).kind !== "stopped" && mapDaytonaState(target.state).kind !== "broken") {
+    if (!fromDirectGet && mapDaytonaState(target.state).kind !== "stopped" && mapDaytonaState(target.state).kind !== "broken") {
       const fresh = await this.getSandbox(target.id, cx.signal, { isWrite: true, action: "delete" });
-      if (fresh) target = fresh;
+      if (fresh) target = this.hydrateSandbox(fresh, sandboxForgeName(target));
     }
     const targetName = sandboxForgeName(target);
     admitVerb("delete", targetName, { kind: "listed", state: mapDaytonaState(target.state) });
@@ -694,7 +778,7 @@ class DaytonaInstance implements ComputeInstance {
       signal: cx.signal,
     });
     if (res.status === 200 || res.status === 202 || res.status === 204) {
-      this.runningCache.delete(targetName);
+      this.forgetSandbox(targetName, target.id);
       let body: DaytonaSandbox = target;
       if (res.body.byteLength > 0) {
         const parsed = parseUpstreamJson<DaytonaSandbox>(res, {
@@ -714,7 +798,7 @@ class DaytonaInstance implements ComputeInstance {
       };
     }
     if (res.status === 404) {
-      this.runningCache.delete(targetName);
+      this.forgetSandbox(targetName, target.id);
     }
     throw mapUpstreamHttpError(res, {
       provider: "daytona",
@@ -735,13 +819,19 @@ class DaytonaInstance implements ComputeInstance {
           .withResource(target.resource);
       }
       const payload = prev.operation.response as { sandbox: DaytonaSandbox; changed: boolean };
+      this.cacheSandbox(payload.sandbox);
       return { action, resource: sandboxToResource(payload.sandbox, this.defaultMemMiB), changed: payload.changed, repeated: true, native: payload as unknown as JsonValue };
     }
 
     const sandboxes = await orUnknown(action, async () => (await this.listSandboxes(cx.signal)).sandboxes);
     let found = sandboxes.find((sb) => sandboxForgeName(sb) === target.resource);
+    if (!found) {
+      found = await this.lookupCachedSandboxByName(target.resource, cx.signal, { isWrite: true, action });
+    }
     if (!found) admitVerb(action, target.resource, { kind: "unlisted" });
-    if (mapDaytonaState(found!.state).kind === "moving") found = await this.waitSettled(found!, cx.signal);
+    if (mapDaytonaState(found!.state).kind === "moving") {
+      found = this.hydrateSandbox(await this.waitSettled(found!, cx.signal), target.resource);
+    }
     const curState = mapDaytonaState(found!.state);
     admitVerb(action, target.resource, { kind: "listed", state: curState });
     if (target.generation !== undefined && (found!.generation ?? 1) !== target.generation) {
@@ -775,6 +865,7 @@ class DaytonaInstance implements ComputeInstance {
             })
           : found!;
       const settled = await this.waitState(raw.sandbox ?? (raw.id ? (raw as DaytonaSandbox) : found!), desired, cx.signal);
+      this.hydrateSandbox(settled, target.resource);
       this.cacheSandbox(settled);
       const { resource, native } = this.enrich(settled, desired === "running" ? await this.exposeConfiguredPorts(settled, cx.signal) : []);
       return { action, resource, changed: true, repeated: res.header("idempotent-replayed") === "true", native };
@@ -880,7 +971,10 @@ class DaytonaInstance implements ComputeInstance {
         if (cached) return { ...cached, fromCache: true };
       }
       const sandboxes = await orUnknown("exec", async () => (await this.listSandboxes(cx.signal)).sandboxes);
-      const found = sandboxes.find((sb) => sandboxForgeName(sb) === request.machine);
+      let found = sandboxes.find((sb) => sandboxForgeName(sb) === request.machine);
+      if (!found) {
+        found = await this.lookupCachedSandboxByName(request.machine, cx.signal, { isWrite: true, action: "exec" });
+      }
       if (!found) {
         this.runningCache.delete(request.machine);
         throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no sandbox ${request.machine}`)
@@ -981,7 +1075,10 @@ class DaytonaInstance implements ComputeInstance {
     }
 
     const sandboxes = await orUnknown("checkpoint", async () => (await this.listSandboxes(cx.signal)).sandboxes);
-    const found = sandboxes.find((sb) => sandboxForgeName(sb) === target.resource);
+    let found = sandboxes.find((sb) => sandboxForgeName(sb) === target.resource);
+    if (!found) {
+      found = await this.lookupCachedSandboxByName(target.resource, cx.signal, { isWrite: true, action: "checkpoint" });
+    }
     if (!found) admitVerb("capture", target.resource, { kind: "unlisted" });
     admitVerb("capture", target.resource, { kind: "listed", state: mapDaytonaState(found!.state) });
     if (target.generation !== undefined && (found!.generation ?? 1) !== target.generation) {
@@ -1039,6 +1136,7 @@ class DaytonaInstance implements ComputeInstance {
     const prev = await orUnknown("restore", () => this.fetchOperation(cx.key, cx.signal));
     if (prev.found && prev.source === "endpoint" && prev.operation.status >= 200 && prev.operation.status < 300) {
       const sb = prev.operation.response as DaytonaSandbox;
+      this.cacheSandbox(sb);
       return { action: "restore", capture: request.capture, resource: sandboxToResource(sb, this.defaultMemMiB), repeated: true, native: sb as unknown as JsonValue };
     }
 
@@ -1054,7 +1152,10 @@ class DaytonaInstance implements ComputeInstance {
 
     if ("in_place" in request.into) {
       targetName = request.into.in_place.resource;
-      const existing = sandboxes.find((sb) => sandboxForgeName(sb) === targetName);
+      let existing = sandboxes.find((sb) => sandboxForgeName(sb) === targetName);
+      if (!existing) {
+        existing = await this.lookupCachedSandboxByName(targetName, cx.signal, { isWrite: true, action: "restore" });
+      }
       admitRestoreInto(request.into, existing ? { kind: "listed", state: mapDaytonaState(existing.state) } : { kind: "unlisted" });
       if (existing && (existing.generation ?? 1) !== request.into.in_place.generation) {
         throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${targetName} is at generation ${existing.generation ?? 1}, not ${request.into.in_place.generation}`)
@@ -1076,7 +1177,7 @@ class DaytonaInstance implements ComputeInstance {
         signal: cx.signal,
       });
       if (delRes.status === 200 || delRes.status === 202 || delRes.status === 204 || delRes.status === 404) {
-        this.runningCache.delete(targetName);
+        this.forgetSandbox(targetName, existing!.id);
         await this.waitDeleted(existing!.id, `${cx.key}-del`, cx.signal);
       } else {
         throw mapUpstreamHttpError(delRes, {
@@ -1092,6 +1193,7 @@ class DaytonaInstance implements ComputeInstance {
       targetName = request.into.new.name;
       const byKey = sandboxes.find((sb) => readAttempt(sb.labels) === cx.key);
       if (byKey) {
+        this.cacheSandbox(byKey);
         return { action: "restore", capture: request.capture, resource: sandboxToResource(byKey, this.defaultMemMiB), repeated: true, native: byKey as unknown as JsonValue };
       }
       const existing = sandboxes.find((sb) => sandboxForgeName(sb) === targetName);
@@ -1132,6 +1234,7 @@ class DaytonaInstance implements ComputeInstance {
       created.labels = { ...labels, ...(created.labels ?? {}) };
       const settled = await this.waitSettled(created, cx.signal);
       settled.labels = { ...labels, ...(settled.labels ?? {}) };
+      this.cacheSandbox(settled);
       const { resource, native } = this.enrich(settled, await this.exposeConfiguredPorts(settled, cx.signal));
       return { action: "restore", capture: request.capture, resource, repeated: res.header("idempotent-replayed") === "true", native };
     }
@@ -1302,7 +1405,10 @@ class DaytonaInstance implements ComputeInstance {
 
   async preview(cx: ReadContext, machine: string, port: number): Promise<PreviewAccess> {
     const { sandboxes } = await this.listSandboxes(cx.signal);
-    const found = sandboxes.find((sb) => sandboxForgeName(sb) === machine);
+    let found = sandboxes.find((sb) => sandboxForgeName(sb) === machine);
+    if (!found) {
+      found = await this.lookupCachedSandboxByName(machine, cx.signal, { isWrite: false, action: "preview" });
+    }
     if (!found) {
       throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no sandbox ${machine}`)
         .withAction("preview")

@@ -41,6 +41,8 @@ interface MockOp {
 export interface MockDaytonaOptions {
   disableOperationsLedger?: boolean;
   orgId?: string;
+  omitFromList?: boolean;
+  initialState?: "started" | "stopped";
 }
 
 export interface RunningMockDaytona {
@@ -50,6 +52,8 @@ export interface RunningMockDaytona {
   caPath: string;
   seedSandbox(seed: { id?: string; name: string; state?: "started" | "stopped"; labels?: Record<string, string> }): void;
   getSandbox(id: string): MockSandbox | undefined;
+  setOmitFromList(omit: boolean): void;
+  deleteSandboxExternally(id: string): void;
   close(): Promise<void>;
 }
 
@@ -86,6 +90,7 @@ export async function startMockDaytona(certDir: string, port = 0, options?: Mock
   const ops = new Map<string, MockOp>();
   let revision = 1;
   let seq = 1;
+  let omitFromList = Boolean(options?.omitFromList);
 
   const server = https.createServer({ key, cert }, async (req, res) => {
     const chunks: Buffer[] = [];
@@ -123,7 +128,7 @@ export async function startMockDaytona(certDir: string, port = 0, options?: Mock
 
     // List sandboxes
     if (method === "GET" && path === "/api/sandbox") {
-      return send(200, { items: [...sandboxes.values()], nextCursor: null });
+      return send(200, { items: omitFromList ? [] : [...sandboxes.values()], nextCursor: null });
     }
 
     // Create sandbox
@@ -156,7 +161,7 @@ export async function startMockDaytona(certDir: string, port = 0, options?: Mock
       const sb: MockSandbox = {
         id,
         name,
-        state: "stopped",
+        state: options?.initialState ?? "stopped",
         target: jsonBody.target ?? "eu",
         snapshot,
         cpu: jsonBody.cpu ?? tierDefaults.cpu,
@@ -293,6 +298,12 @@ export async function startMockDaytona(certDir: string, port = 0, options?: Mock
     },
     getSandbox(id) {
       return sandboxes.get(id);
+    },
+    setOmitFromList(omit) {
+      omitFromList = omit;
+    },
+    deleteSandboxExternally(id) {
+      sandboxes.delete(id);
     },
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };

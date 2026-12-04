@@ -888,4 +888,286 @@ describe("provider-daytona manifest, routing, and economics", () => {
     expect("memory" in pinned).toBe(false);
     expect("disk" in pinned).toBe(false);
   });
+
+  test("handles eventual consistency when GET /sandbox lags behind POST /sandbox for start, exec, stop, and delete", async () => {
+    const runScenario = async (initialState: "stopped" | "started") => {
+      const dir = mkdtempSync(join(tmpdir(), `daytona-evc-${initialState}-`));
+      const mock = await startMockDaytona(dir, 0, { omitFromList: true, initialState });
+      try {
+        const app = createDaytonaProvider({
+          apiBase: mock.apiBase,
+          toolboxEuBase: mock.toolboxBase,
+          toolboxUsBase: mock.toolboxBase,
+          pollIntervalMs: 5,
+        });
+        const realNet = {
+          async http(dest: string, req: { method: string; path: string; json?: unknown; headers?: Record<string, string> }): Promise<HttpResponse> {
+            const base = dest === "daytona-api" ? mock.apiBase : mock.toolboxBase;
+            const resp = await fetch(`${base}${req.path}`, {
+              method: req.method,
+              headers: {
+                Authorization: `Bearer ${mock.token}`,
+                ...(req.json !== undefined ? { "Content-Type": "application/json" } : {}),
+                ...(req.headers ?? {}),
+              },
+              body: req.json !== undefined ? JSON.stringify(req.json) : undefined,
+              tls: { rejectUnauthorized: false },
+            } as RequestInit);
+            const buf = new Uint8Array(await resp.arrayBuffer());
+            const hdrs: Array<[string, string]> = [];
+            resp.headers.forEach((v, k) => hdrs.push([k, v]));
+            return {
+              status: resp.status,
+              headers: hdrs,
+              body: buf,
+              text: () => Buffer.from(buf).toString("utf8"),
+              json: <T>() => JSON.parse(Buffer.from(buf).toString("utf8")) as T,
+              header: (name: string) => resp.headers.get(name) ?? undefined,
+            };
+          },
+        } as unknown as Net;
+
+        const inst = await app.spec.configure(
+          { size: "small" },
+          { instance: "daytona-evc", clock: { now: () => new Date(), isManual: () => false }, net: realNet },
+        );
+        const fx = (key: string, capability: string) => ({
+          attempt: { operation: key, restart: 0, fence: 1 },
+          key,
+          daemon: {},
+          capability,
+          signal: new AbortController().signal,
+          metadata: {},
+        });
+
+        const alloc = await inst.allocate!(fx("k-alloc", "machine.create.v1"), { name: "evc-box", spec: {} });
+        expect(alloc.resource.name).toBe("evc-box");
+
+        // Confirm GET /sandbox is indeed omitting the newly created sandbox.
+        const inv = await inst.list(
+          { instance: "daytona-evc", clock: { now: () => new Date(), isManual: () => false }, signal: new AbortController().signal },
+          { names: [] },
+        );
+        expect(inv.resources).toHaveLength(0);
+
+        // Immediate start succeeds via direct GET /sandbox/{id} fallback.
+        const started = await inst.start!(fx("k-start", "machine.start.v1"), { resource: "evc-box" });
+        expect(started.resource.id).toBe(alloc.resource.id);
+        expect(started.resource.name).toBe("evc-box");
+        expect(started.resource.state.kind).toBe("running");
+        expect(started.changed).toBe(initialState === "stopped");
+
+        // Immediate exec succeeds cleanly.
+        const outs: string[] = [];
+        const ran = await inst.run!(
+          fx("k-exec", "exec"),
+          { machine: "evc-box", argv: ["sh", "-c", "printf hello-evc"], dir: "home", timeoutMs: 15_000, timeoutRaw: "PT15S" },
+          {
+            stdout: async (c) => { outs.push(typeof c === "string" ? c : Buffer.from(c).toString("utf8")); },
+            stderr: async () => {},
+            truncated: () => {},
+          },
+        );
+        expect(ran).toEqual({ kind: "exited", status: 0 });
+        expect(outs.join("")).toBe("hello-evc");
+
+        // Immediate stop succeeds via direct GET /sandbox/{id} fallback.
+        const stopped = await inst.stop!(fx("k-stop", "machine.stop.v1"), { resource: "evc-box" });
+        expect(stopped.resource.state.kind).toBe("stopped");
+
+        // Immediate delete succeeds via direct GET /sandbox/{id} fallback.
+        const deleted = await inst.delete!(fx("k-del", "machine.delete.v1"), {
+          id: alloc.resource.id,
+          generation: stopped.resource.generation,
+        });
+        expect(deleted.action).toBe("delete");
+        expect(deleted.resource.id).toBe(alloc.resource.id);
+        expect(mock.getSandbox(alloc.resource.id)).toBeUndefined();
+      } finally {
+        await mock.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+
+    await runScenario("stopped");
+    await runScenario("started");
+  });
+
+  test("run() falls back to cached ID + GET /sandbox/{id} and hydrates labels when GET /sandbox omits the sandbox", async () => {
+    const jsonResp = (status: number, body: unknown): HttpResponse => {
+      const text = JSON.stringify(body);
+      return {
+        status,
+        headers: [],
+        body: new TextEncoder().encode(text),
+        text: () => text,
+        json: <T>() => (body as T),
+        header: () => undefined,
+      };
+    };
+
+    let execAttempts = 0;
+    const fakeNet = {
+      async http(dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+        if (dest === "daytona-api") {
+          if (req.method === "GET" && req.path === "/sandbox") return jsonResp(200, { items: [] });
+          if (req.method === "POST" && req.path === "/sandbox") {
+            return jsonResp(200, {
+              id: "sb-evc-run",
+              name: "evc-run",
+              state: "running",
+              generation: 1,
+              labels: { "sw.instance": "daytona-evc", "sw.name": "evc-run" },
+            });
+          }
+          if (req.method === "GET" && req.path === "/sandbox/sb-evc-run") {
+            // Return sandbox without labels to verify label hydration from allocate cache.
+            return jsonResp(200, { id: "sb-evc-run", state: "running", generation: 1 });
+          }
+        }
+        if (dest === "daytona-toolbox-eu" && req.method === "POST" && req.path === "/sb-evc-run/process/execute") {
+          execAttempts++;
+          if (execAttempts === 1) {
+            // Force cache miss retry through resolveTarget(false) -> listSandboxes() -> getSandbox(cachedId).
+            return jsonResp(503, { message: "transient toolbox hiccup" });
+          }
+          return jsonResp(200, { exitCode: 0, stdout: "ok-after-fallback\n", stderr: "" });
+        }
+        return jsonResp(404, { message: `unhandled ${dest} ${req.method} ${req.path}` });
+      },
+    } as unknown as Net;
+
+    const app = createDaytonaProvider({ pollIntervalMs: 5 });
+    const inst = await app.spec.configure(
+      { size: "small" },
+      { instance: "daytona-evc", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
+    );
+    const fx = (key: string) => ({
+      attempt: { operation: key, restart: 0, fence: 1 },
+      key,
+      daemon: {},
+      capability: "test",
+      signal: new AbortController().signal,
+      metadata: {},
+    });
+
+    await inst.allocate!(fx("k-alloc-r"), { name: "evc-run", spec: {} });
+    const outs: string[] = [];
+    const ran = await inst.run!(
+      fx("k-exec-r"),
+      { machine: "evc-run", argv: ["echo", "ok"], dir: "home", timeoutMs: 15_000, timeoutRaw: "PT15S" },
+      {
+        stdout: async (c) => { outs.push(typeof c === "string" ? c : Buffer.from(c).toString("utf8")); },
+        stderr: async () => {},
+        truncated: () => {},
+      },
+    );
+    expect(execAttempts).toBe(2);
+    expect(ran).toEqual({ kind: "exited", status: 0 });
+    expect(outs.join("")).toBe("ok-after-fallback\n");
+  });
+
+  test("raises SW_PROVIDER_TARGET_ABSENT when both GET /sandbox and GET /sandbox/{id} are absent or foreign", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "daytona-absent-"));
+    const mock = await startMockDaytona(dir, 0, { omitFromList: true });
+    try {
+      mock.seedSandbox({
+        id: "dt-foreign",
+        name: "foreign-box",
+        state: "stopped",
+        labels: { [SW_META_MANAGED]: "true", [SW_META_INSTANCE]: "daytona-other", "sw.name": "foreign-box" },
+      });
+
+      const app = createDaytonaProvider({
+        apiBase: mock.apiBase,
+        toolboxEuBase: mock.toolboxBase,
+        toolboxUsBase: mock.toolboxBase,
+        pollIntervalMs: 5,
+      });
+      const realNet = {
+        async http(dest: string, req: { method: string; path: string; json?: unknown; headers?: Record<string, string> }): Promise<HttpResponse> {
+          const base = dest === "daytona-api" ? mock.apiBase : mock.toolboxBase;
+          const resp = await fetch(`${base}${req.path}`, {
+            method: req.method,
+            headers: {
+              Authorization: `Bearer ${mock.token}`,
+              ...(req.json !== undefined ? { "Content-Type": "application/json" } : {}),
+              ...(req.headers ?? {}),
+            },
+            body: req.json !== undefined ? JSON.stringify(req.json) : undefined,
+            tls: { rejectUnauthorized: false },
+          } as RequestInit);
+          const buf = new Uint8Array(await resp.arrayBuffer());
+          const hdrs: Array<[string, string]> = [];
+          resp.headers.forEach((v, k) => hdrs.push([k, v]));
+          return {
+            status: resp.status,
+            headers: hdrs,
+            body: buf,
+            text: () => Buffer.from(buf).toString("utf8"),
+            json: <T>() => JSON.parse(Buffer.from(buf).toString("utf8")) as T,
+            header: (name: string) => resp.headers.get(name) ?? undefined,
+          };
+        },
+      } as unknown as Net;
+
+      const inst = await app.spec.configure(
+        { size: "small" },
+        { instance: "daytona-abs", clock: { now: () => new Date(), isManual: () => false }, net: realNet },
+      );
+      const fx = (key: string) => ({
+        attempt: { operation: key, restart: 0, fence: 1 },
+        key,
+        daemon: {},
+        capability: "test",
+        signal: new AbortController().signal,
+        metadata: {},
+      });
+
+      // 1. Unknown machine raises SW_PROVIDER_TARGET_ABSENT on start, exec, and delete.
+      await expect(inst.start!(fx("k-s-miss"), { resource: "no-such-box" })).rejects.toMatchObject({
+        reason: Reason.SW_PROVIDER_TARGET_ABSENT,
+      } satisfies Partial<Refusal>);
+      await expect(
+        inst.run!(
+          fx("k-r-miss"),
+          { machine: "no-such-box", argv: ["true"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" },
+          { stdout: async () => {}, stderr: async () => {}, truncated: () => {} },
+        ),
+      ).rejects.toMatchObject({
+        reason: Reason.SW_PROVIDER_TARGET_ABSENT,
+      } satisfies Partial<Refusal>);
+      await expect(inst.delete!(fx("k-d-miss"), { id: "dt-missing", generation: 1 })).rejects.toMatchObject({
+        reason: Reason.SW_PROVIDER_TARGET_ABSENT,
+      } satisfies Partial<Refusal>);
+
+      // 2. Previously allocated sandbox deleted externally (404 on both GET /sandbox and GET /sandbox/{id}) raises SW_PROVIDER_TARGET_ABSENT.
+      const alloc = await inst.allocate!(fx("k-alloc-vanish"), { name: "vanishing-box", spec: {} });
+      mock.deleteSandboxExternally(alloc.resource.id);
+
+      await expect(inst.start!(fx("k-s-vanish"), { resource: "vanishing-box" })).rejects.toMatchObject({
+        reason: Reason.SW_PROVIDER_TARGET_ABSENT,
+      } satisfies Partial<Refusal>);
+      await expect(
+        inst.run!(
+          fx("k-r-vanish"),
+          { machine: "vanishing-box", argv: ["true"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" },
+          { stdout: async () => {}, stderr: async () => {}, truncated: () => {} },
+        ),
+      ).rejects.toMatchObject({
+        reason: Reason.SW_PROVIDER_TARGET_ABSENT,
+      } satisfies Partial<Refusal>);
+      await expect(inst.delete!(fx("k-d-vanish"), { id: alloc.resource.id, generation: alloc.resource.generation })).rejects.toMatchObject({
+        reason: Reason.SW_PROVIDER_TARGET_ABSENT,
+      } satisfies Partial<Refusal>);
+
+      // 3. Direct GET fallback in delete() still enforces instance ownership isolation.
+      await expect(inst.delete!(fx("k-d-foreign"), { id: "dt-foreign", generation: 1 })).rejects.toMatchObject({
+        reason: Reason.SW_PROVIDER_TARGET_ABSENT,
+      } satisfies Partial<Refusal>);
+    } finally {
+      await mock.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
