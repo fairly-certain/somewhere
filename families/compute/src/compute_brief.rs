@@ -44,7 +44,7 @@ impl ComputeBriefPacket {
         local_pressure: Option<Arc<dyn HostPressureSource>>,
     ) -> Result<Self, sw_digest::CanonicalError> {
         let fold = sw_digest::digest::<Fold>(
-            &json!({"view": COMPUTE_BRIEF_VIEW, "fold": "forge-family-compute.brief.v2"})
+            &json!({"view": COMPUTE_BRIEF_VIEW, "fold": "forge-family-compute.brief.v3"})
                 .to_string(),
         )?;
         Ok(Self {
@@ -316,6 +316,16 @@ fn format_payg_entry(row: &ProviderRow) -> String {
     }
 }
 
+fn is_unpriced_local_free(row: &ProviderRow) -> bool {
+    let is_local_residency = row.data_locality.as_ref().and_then(|d| d.residency)
+        == Some(sw_compute::DataResidency::Local);
+    let economics_degraded = row
+        .detail
+        .as_deref()
+        .is_some_and(|d| d.contains("economics degraded"));
+    is_local_residency && row.health == Health::Ok && !economics_degraded
+}
+
 fn build_payload(
     host: BriefHost,
     rows: &[(String, ProviderRow)],
@@ -339,19 +349,42 @@ fn build_payload(
             .economics
             .as_ref()
             .map(|e| e.billing_model)
-            .or_else(|| row.cost.as_ref().map(|_| BillingModel::Payg));
+            .or_else(|| row.cost.as_ref().map(|_| BillingModel::Payg))
+            .or_else(|| is_unpriced_local_free(row).then_some(BillingModel::LocalFree));
         match billing {
             Some(BillingModel::Payg) => {
                 payg_entries.push((row.instance.clone(), format_payg_entry(row)));
             }
-            Some(BillingModel::LocalFree) | None => {
+            Some(BillingModel::LocalFree) => {
                 let reserved = ledgers.get(&row.instance).map_or(0, |l| l.reserved_mib);
-                let avail = row
+                let cap_avail = row
                     .capacity
                     .known
                     .then(|| row.capacity.memory_mib.saturating_sub(reserved));
+                let host_avail = row
+                    .host_pressure
+                    .as_ref()
+                    .map(|hp| hp.mem_available_mib)
+                    .or_else(|| {
+                        (host.mem_total_mib > 0 || host.mem_available_mib > 0)
+                            .then_some(host.mem_available_mib)
+                    });
+                let avail = match (cap_avail, host_avail) {
+                    (Some(c), Some(h)) => Some(c.min(h)),
+                    (Some(c), None) => Some(c),
+                    (None, Some(h)) => Some(h),
+                    (None, None) => None,
+                };
                 let key = format!("0:local:{}", row.instance);
-                let running = (row.resources > 0).then(|| row.resources.to_string());
+                let running = row
+                    .economics
+                    .as_ref()
+                    .and_then(|e| e.quotas.as_ref())
+                    .and_then(|q| q.active_sandboxes.as_ref())
+                    .map_or_else(
+                        || (row.resources > 0).then(|| row.resources.to_string()),
+                        |w| (w.used > 0).then(|| w.used.to_string()),
+                    );
                 pools_by_key.insert(
                     key,
                     BriefPool {
@@ -376,6 +409,40 @@ fn build_payload(
                         profiles_omitted: 0,
                     },
                 );
+            }
+            None => {
+                let key = format!("2:unknown:{}", row.instance);
+                let running = (row.resources > 0).then(|| row.resources.to_string());
+                pools_by_key.insert(
+                    key,
+                    BriefPool {
+                        pool: row.instance.clone(),
+                        account_scope: None,
+                        owner: Some("local".into()),
+                        kind: row.kind.clone(),
+                        billing_model: "unknown".into(),
+                        residency: residency_of(row),
+                        available_mib: None,
+                        allowance_remaining_usd: None,
+                        allowance_limit_usd: None,
+                        running,
+                        starts_24h: None,
+                        paused_usd_h: None,
+                        profiles: vec![BriefProfile {
+                            id: row.instance.clone(),
+                            mem_mib: profile_mem_mib(row),
+                            usd_h: 0.0,
+                            tags: row.tags.clone(),
+                        }],
+                        profiles_omitted: 0,
+                    },
+                );
+                alerts.push(format!("economics_unavailable: {}", row.instance));
+                let entry = match residency_of(row) {
+                    Some(res) => format!("{} (unknown rate, {res})", row.instance),
+                    None => format!("{} (unknown rate)", row.instance),
+                };
+                payg_entries.push((row.instance.clone(), entry));
             }
             Some(BillingModel::IncludedPool) => {
                 let econ = row.economics.as_ref().expect("included_pool has economics");
@@ -440,6 +507,7 @@ fn build_payload(
         });
     }
 
+    sort_brief_alerts(&mut alerts);
     payg_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let payg_count = payg_entries.len();
     let payg_instances: Vec<String> = payg_entries.into_iter().take(6).map(|(_, s)| s).collect();
@@ -735,7 +803,20 @@ mod tests {
                     generation: 1,
                 },
                 cost: None,
-                economics: None,
+                economics: Some(ProviderEconomics {
+                    currency: "USD".into(),
+                    billing_model: BillingModel::LocalFree,
+                    source: EconomicsSource::ProviderDefault,
+                    as_of: None,
+                    observed_at: None,
+                    tiers: Vec::new(),
+                    allowance: None,
+                    quotas: None,
+                    account_scope: None,
+                    server_ttl_exempt: false,
+                    data_locality: None,
+                    notes: None,
+                }),
                 data_locality: Some(DataLocality {
                     residency: Some(DataResidency::Local),
                     region: Some("local".into()),
@@ -1175,14 +1256,14 @@ mod tests {
         let packet = ComputeBriefPacket::new(Arc::new(ProviderFreshnessTracker::new()), None)
             .expect("packet");
         let expected_fold = sw_digest::digest::<Fold>(
-            &json!({"view": COMPUTE_BRIEF_VIEW, "fold": "forge-family-compute.brief.v2"})
+            &json!({"view": COMPUTE_BRIEF_VIEW, "fold": "forge-family-compute.brief.v3"})
                 .to_string(),
         )
         .expect("fold");
         assert_eq!(packet.fold(), expected_fold);
         assert_eq!(
             packet.fold().to_string(),
-            "sha256:5507f1e66f1e54bb5cfb16dbefebd64bc14629c34c77b0fd5d17246c4840bb62",
+            "sha256:17825abc0b12e22b549d7a2c213c113620b493c3880186da3587f5340925f6d0",
             "fold digest changed; update pinned digest when bumping brief.vN"
         );
 
@@ -1204,8 +1285,162 @@ mod tests {
         let rendered = serde_json::to_string(&payload).expect("json");
         assert_eq!(
             rendered,
-            r#"{"host":{"band":"quiet","cpu_load_ratio":0.18,"mem_available_mib":41200,"mem_total_mib":57344,"active_heavy_jobs":0},"policy":{"auto_offload_tiers":["included_pool"],"payg_requires_approval":true},"active_pools":[{"pool":"local","owner":"local","kind":"firecracker","billing_model":"local_free","residency":"local","available_mib":57344,"profiles":[{"id":"local","mem_mib":57344,"tags":["local","firecracker"]}]},{"pool":"boat","account_scope":"boat-acct","owner":"local","kind":"boat","billing_model":"included_pool","residency":"us","allowance_remaining_usd":18.8,"allowance_limit_usd":20.0,"running":"0/100","starts_24h":"38/200","profiles":[{"id":"boat-dev","mem_mib":32768,"usd_h":0.036,"tags":["rust"]}]}],"alerts":["SW_BILLING_UNMANAGEABLE: scaleway"],"payg_summary":{"count":1,"instances":["scaleway (EUR 0.25/h, eu)"],"note":"User approval required before PAYG spend; inspect placement.plan.v1."},"next_actions":[{"capability":"compute.advise.v1","when":"Decide local vs remote"},{"capability":"placement.plan.v1","when":"Compare providers, PAYG, or residency"},{"capability":"sw offload run","when":"Run workload locally or remotely"}]}"#,
+            r#"{"host":{"band":"quiet","cpu_load_ratio":0.18,"mem_available_mib":41200,"mem_total_mib":57344,"active_heavy_jobs":0},"policy":{"auto_offload_tiers":["included_pool"],"payg_requires_approval":true},"active_pools":[{"pool":"local","owner":"local","kind":"firecracker","billing_model":"local_free","residency":"local","available_mib":41200,"profiles":[{"id":"local","mem_mib":57344,"tags":["local","firecracker"]}]},{"pool":"boat","account_scope":"boat-acct","owner":"local","kind":"boat","billing_model":"included_pool","residency":"us","allowance_remaining_usd":18.8,"allowance_limit_usd":20.0,"running":"0/100","starts_24h":"38/200","profiles":[{"id":"boat-dev","mem_mib":32768,"usd_h":0.036,"tags":["rust"]}]}],"alerts":["SW_BILLING_UNMANAGEABLE: scaleway"],"payg_summary":{"count":1,"instances":["scaleway (EUR 0.25/h, eu)"],"note":"User approval required before PAYG spend; inspect placement.plan.v1."},"next_actions":[{"capability":"compute.advise.v1","when":"Decide local vs remote"},{"capability":"placement.plan.v1","when":"Compare providers, PAYG, or residency"},{"capability":"sw offload run","when":"Run workload locally or remotely"}]}"#,
             "compute-brief canonical output changed; bump forge-family-compute.brief.vN and update this pinned fixture"
+        );
+    }
+
+    #[test]
+    fn local_free_uses_host_mem_available_and_active_sandbox_running_count() {
+        let host = BriefHost {
+            band: PressureBand::Moderate,
+            cpu_load_ratio: 0.42,
+            mem_available_mib: 13829,
+            mem_total_mib: 61031,
+            active_heavy_jobs: 0,
+        };
+        let mut local = local_row();
+        local.1.capacity.memory_mib = 61031;
+        local.1.resources = 4; // 1 running + 3 stopped
+        local.1.economics = Some(ProviderEconomics {
+            currency: "USD".into(),
+            billing_model: BillingModel::LocalFree,
+            source: EconomicsSource::Api,
+            as_of: None,
+            observed_at: Some("2026-12-04T01:00:00Z".into()),
+            tiers: Vec::new(),
+            allowance: None,
+            quotas: Some(Quotas {
+                active_sandboxes: Some(QuotaWindow {
+                    used: 1,
+                    limit: 4,
+                    remaining: Some(3),
+                    overage_usd_per_unit: None,
+                }),
+                can_start: Some(true),
+                ..Quotas::default()
+            }),
+            account_scope: None,
+            server_ttl_exempt: false,
+            data_locality: None,
+            notes: Some(
+                "Local Firecracker microVMs on this host ($0/h; 13829 MiB available of 61031 MiB, 1 running)."
+                    .into(),
+            ),
+        });
+
+        let payload = build_payload(host.clone(), &[local.clone()], &BTreeMap::new(), Vec::new());
+        let pool = payload
+            .active_pools
+            .iter()
+            .find(|p| p.pool == "local")
+            .expect("local pool");
+        assert_eq!(pool.billing_model, "local_free");
+        assert_eq!(pool.available_mib, Some(13829));
+        assert_eq!(pool.running.as_deref(), Some("1"));
+
+        // Reservation capping below host MemAvailable is still respected.
+        let mut ledgers = BTreeMap::new();
+        ledgers.insert(
+            "local".to_owned(),
+            Ledger {
+                reserved_mib: 50000,
+                generation: 1,
+                ..Ledger::empty("local")
+            },
+        );
+        let capped = build_payload(host.clone(), &[local.clone()], &ledgers, Vec::new());
+        assert_eq!(capped.active_pools[0].available_mib, Some(11031));
+
+        // 0 running + 3 stopped VMs must not claim running="3".
+        let mut all_stopped = local;
+        all_stopped.1.resources = 3;
+        all_stopped
+            .1
+            .economics
+            .as_mut()
+            .expect("econ")
+            .quotas
+            .as_mut()
+            .expect("quotas")
+            .active_sandboxes
+            .as_mut()
+            .expect("window")
+            .used = 0;
+        let stopped_payload = build_payload(host, &[all_stopped], &BTreeMap::new(), Vec::new());
+        assert_eq!(stopped_payload.active_pools[0].running, None);
+    }
+
+    #[test]
+    fn degraded_provider_without_economics_is_never_reported_local_free() {
+        let degraded_payg = (
+            "local".to_owned(),
+            ProviderRow {
+                instance: "payg".into(),
+                kind: "fake".into(),
+                primary: false,
+                configuration: None,
+                capabilities: vec!["machine.start.v1".into()],
+                constraints: None,
+                health: Health::Partial,
+                detail: Some(
+                    "economics degraded (credentials error): HTTP 401 Unauthorized: token expired"
+                        .into(),
+                ),
+                resources: 1,
+                capacity: ProviderCapacity {
+                    memory_mib: 32768,
+                    known: true,
+                    reserved_mib: 0,
+                    generation: 1,
+                },
+                cost: None,
+                economics: None,
+                data_locality: None,
+                host_pressure: None,
+                tags: Vec::new(),
+                catalog_only: false,
+                active: true,
+            },
+        );
+
+        let payload = build_payload(
+            quiet_host(),
+            &[degraded_payg],
+            &BTreeMap::new(),
+            vec!["SW_BILLING_UNMANAGEABLE: payg (1 running)".into()],
+        );
+        let pool = payload
+            .active_pools
+            .iter()
+            .find(|p| p.pool == "payg")
+            .expect("payg pool");
+        assert_eq!(pool.billing_model, "unknown");
+        assert_ne!(pool.billing_model, "local_free");
+        assert_eq!(pool.available_mib, None);
+        let json_str = serde_json::to_string(&payload).expect("json");
+        assert!(
+            !json_str.contains("\"usd_h\""),
+            "unknown-billing profile must omit usd_h: {json_str}"
+        );
+        assert!(
+            payload
+                .alerts
+                .iter()
+                .any(|a| a == "economics_unavailable: payg"),
+            "expected economics_unavailable alert, got {:?}",
+            payload.alerts
+        );
+        let payg = payload
+            .payg_summary
+            .as_ref()
+            .expect("payg_summary must be preserved for unknown billing");
+        assert_eq!(payg.count, 1);
+        assert_eq!(payg.instances, vec!["payg (unknown rate)"]);
+        assert!(
+            payg.note.contains("approval required"),
+            "PAYG approval warning must be preserved: {}",
+            payg.note
         );
     }
 
