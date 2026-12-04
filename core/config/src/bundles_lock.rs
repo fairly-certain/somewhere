@@ -64,7 +64,7 @@ fn is_sha256_prefixed(s: &str) -> bool {
 impl LockedBundle {
     /// Validates canonical field formats for one locked bundle entry.
     pub fn validate(&self, id: &str) -> Result<(), ConfigError> {
-        if id.trim().is_empty() || id.contains(['/', '\\', ' ']) {
+        if !crate::bundles::valid_id(id) {
             return Err(ConfigError::validation(format!(
                 "bundles.lock: invalid bundle ID {id:?}"
             )));
@@ -269,7 +269,7 @@ mod tests {
             },
             LockedBundle {
                 conformance_digest: Some("sha256:ABCD".into()),
-                ..good
+                ..good.clone()
             },
         ] {
             let mut lock = BundlesLock::default();
@@ -280,5 +280,13 @@ mod tests {
 
         let err = BundlesLock::parse(r#"{"schema_version": 2, "bundles": {}}"#).unwrap_err();
         assert_eq!(err.reason, "SW_CONFIG_VALIDATION_FAILED");
+
+        // A bundle ID names a directory: the lock holds the rule `bundles:` holds, so `.`,
+        // `..` and control characters are refused here too.
+        good.validate("forge-doctor").expect("a plain ID");
+        for id in ["", ".", "..", "a/b", "a\\b", "a b", "a\tb", "a\nb"] {
+            let err = good.validate(id).expect_err(id);
+            assert_eq!(err.reason, "SW_CONFIG_VALIDATION_FAILED", "{id:?}");
+        }
     }
 }

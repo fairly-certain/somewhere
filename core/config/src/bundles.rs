@@ -81,7 +81,8 @@ pub struct BundleDesiredConfig {
     pub settings: BTreeMap<String, Value>,
 }
 
-fn valid_id(id: &str) -> bool {
+/// Whether `id` names a bundle: it is one path component, and neither `.` nor `..`.
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && !id.contains(['/', '\\', ' '])
         && id != "."
