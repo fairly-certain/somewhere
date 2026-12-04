@@ -16,7 +16,7 @@ import {
   defineComputeProvider,
   fetchOperationState,
   fetchWithEtag,
-  SW_META_ATTEMPT,
+  cleanMetadata,
   FoundResult,
   inferResidencyFromRegion,
   invalidUpstreamEnvelope,
@@ -27,10 +27,9 @@ import {
   OutcomeUnknown,
   parseCloudError,
   parseUpstreamJson,
-  ProviderFailure,
   Ran,
   readBenchmarkNote,
-  readForgeMeta,
+  readAttempt,
   Reason,
   Refusal,
   requireExitStatus,
@@ -81,7 +80,6 @@ const DEST_TOOLBOX_EU = "daytona-toolbox-eu";
 const DEST_TOOLBOX_US = "daytona-toolbox-us";
 
 const NAME_LABEL = "sw.name";
-const LEGACY_ATTEMPT_LABEL = "sw.attempt-key";
 const DEFAULT_AUTO_STOP_MINUTES = 15;
 const DEFAULT_TTL_SECONDS = DEFAULT_AUTO_STOP_MINUTES * 60;
 
@@ -198,18 +196,8 @@ function sandboxForgeName(sb: DaytonaSandbox): string {
   return sb.labels?.[NAME_LABEL] ?? sb.name ?? sb.id;
 }
 
-function cleanLabels(raw?: Record<string, string>): Record<string, string> | undefined {
-  if (!raw) return undefined;
-  const entries = Object.entries(raw).filter(([k, v]) => k.length > 0 && typeof v === "string" && v.length > 0);
-  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
-}
-
-function readAttempt(labels?: Record<string, string>): string | undefined {
-  return readForgeMeta(labels, SW_META_ATTEMPT) ?? labels?.[LEGACY_ATTEMPT_LABEL];
-}
-
 function sandboxToResource(sb: DaytonaSandbox, defaultMemMiB: number, address?: string): Resource {
-  const meta = cleanLabels(sb.labels);
+  const meta = cleanMetadata(sb.labels);
   return {
     id: sb.id,
     name: sandboxForgeName(sb),

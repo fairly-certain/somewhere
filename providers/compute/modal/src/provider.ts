@@ -16,7 +16,7 @@ import {
   defineComputeProvider,
   fetchOperationState,
   fetchWithEtag,
-  SW_META_ATTEMPT,
+  cleanMetadata,
   FoundResult,
   inferResidencyFromRegion,
   invalidUpstreamEnvelope,
@@ -26,10 +26,9 @@ import {
   orUnknown,
   OutcomeUnknown,
   parseUpstreamJson,
-  ProviderFailure,
   Ran,
   readBenchmarkNote,
-  readForgeMeta,
+  readAttempt,
   Reason,
   Refusal,
   requireExitStatus,
@@ -99,7 +98,6 @@ function resolveDefaultModalBridgeBase(): string {
 
 export const DEFAULT_MODAL_BRIDGE_BASE = resolveDefaultModalBridgeBase();
 const DESTINATION = "modal";
-const LEGACY_ATTEMPT_LABEL = "sw.attempt-key";
 const DEFAULT_TTL_SECONDS = 300;
 
 export type ModalSize = "small" | "default" | "large" | "builder";
@@ -154,19 +152,9 @@ function mapModalState(raw: string): MachineState {
   return State.moving(raw || "pending");
 }
 
-function cleanLabels(raw?: Record<string, string>): Record<string, string> | undefined {
-  if (!raw) return undefined;
-  const entries = Object.entries(raw).filter(([k, v]) => k.length > 0 && typeof v === "string" && v.length > 0);
-  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
-}
-
-function readAttempt(labels?: Record<string, string>): string | undefined {
-  return readForgeMeta(labels, SW_META_ATTEMPT) ?? labels?.[LEGACY_ATTEMPT_LABEL];
-}
-
 function sandboxToResource(sb: ModalSandboxRecord, defaultMemMiB: number, exposePorts?: number[]): Resource {
   const firstTunnel = exposePorts?.length ? sb.tunnels?.[String(exposePorts[0])] : undefined;
-  const meta = cleanLabels(sb.labels);
+  const meta = cleanMetadata(sb.labels);
   return {
     id: sb.id,
     name: sb.name,

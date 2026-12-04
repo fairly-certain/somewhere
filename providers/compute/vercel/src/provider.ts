@@ -15,6 +15,7 @@ import {
   fetchOperationState,
   fetchWithEtag,
   SW_META_ATTEMPT,
+  cleanMetadata,
   FoundResult,
   inferResidencyFromRegion,
   invalidUpstreamEnvelope,
@@ -24,7 +25,6 @@ import {
   orUnknown,
   OutcomeUnknown,
   parseUpstreamJson,
-  ProviderFailure,
   Ran,
   readBenchmarkNote,
   readForgeMeta,
@@ -156,12 +156,6 @@ function mapVercelState(raw: string): MachineState {
   if (s === "stopped") return State.stopped();
   if (s === "failed" || s === "aborted") return State.broken(raw);
   return State.moving(raw || "pending");
-}
-
-function cleanMetadata(raw?: Record<string, string>): Record<string, string> | undefined {
-  if (!raw) return undefined;
-  const entries = Object.entries(raw).filter(([k, v]) => k.length > 0 && typeof v === "string" && v.length > 0);
-  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
 }
 
 function sandboxToResource(sb: VercelSandboxRecord, defaultMemMiB: number, address?: string): Resource {

@@ -7,6 +7,7 @@
  *   exclusively through the Forge broker (ready for AlchemyJS and cloud SDK clients).
  */
 import http from "node:http";
+import { resolveJsonPointer } from "./digest.ts";
 import type { Destination } from "./types.ts";
 import { Reason, Refusal } from "./errors.ts";
 
@@ -135,24 +136,6 @@ function makeResponse(status: number, headers: Array<[string, string]>, body: Ui
       return JSON.parse(Buffer.from(body).toString("utf8")) as T;
     },
   };
-}
-
-function resolvePointer(doc: unknown, pointer: string): unknown {
-  if (pointer === "") return doc;
-  if (!pointer.startsWith("/")) return undefined;
-  let cur: unknown = doc;
-  for (const raw of pointer.slice(1).split("/")) {
-    const part = raw.replace(/~1/g, "/").replace(/~0/g, "~");
-    if (cur === null || typeof cur !== "object") return undefined;
-    if (Array.isArray(cur)) {
-      const idx = Number(part);
-      if (!Number.isInteger(idx) || idx < 0 || idx >= cur.length) return undefined;
-      cur = cur[idx];
-    } else {
-      cur = (cur as Record<string, unknown>)[part];
-    }
-  }
-  return cur;
 }
 
 function normalizeHeaders(
@@ -453,7 +436,7 @@ export class Net {
     this.unixRpc = unixRpc;
     for (const dest of destinations) {
       if (dest.kind === "unix") {
-        const val = resolvePointer(configuration, dest.pointer);
+        const val = resolveJsonPointer(configuration, dest.pointer);
         const socketPath = typeof val === "string" ? val : dest.default;
         if (socketPath) {
           this.unixSockets.set(dest.name, socketPath);

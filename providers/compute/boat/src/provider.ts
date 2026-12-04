@@ -15,7 +15,7 @@ import {
   defineComputeProvider,
   fetchOperationState,
   fetchWithEtag,
-  SW_META_ATTEMPT,
+  cleanMetadata,
   SW_META_INSTANCE,
   formatBenchmarkNote,
   FoundResult,
@@ -28,7 +28,7 @@ import {
   parseUpstreamJson,
   Ran,
   readBenchmarkNote,
-  readForgeMeta,
+  readAttempt,
   Reason,
   Refusal,
   requireExitStatus,
@@ -76,7 +76,6 @@ import {
 
 export const DEFAULT_BOAT_BASE = "https://boat.dev/api/v1";
 const DESTINATION = "boat";
-const LEGACY_ATTEMPT_LABEL = "sw.attempt-key";
 const DEFAULT_TTL_SECONDS = 7200;
 
 export const INLINE_STDIN_MAX_BYTES = 48 * 1024;
@@ -272,20 +271,10 @@ function mapBoatState(raw: string): MachineState {
   return State.moving(raw);
 }
 
-function cleanLabels(raw?: Record<string, string>): Record<string, string> | undefined {
-  if (!raw) return undefined;
-  const entries = Object.entries(raw).filter(([k, v]) => k.length > 0 && typeof v === "string" && v.length > 0);
-  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
-}
-
-function readAttempt(labels?: Record<string, string>): string | undefined {
-  return readForgeMeta(labels, SW_META_ATTEMPT) ?? labels?.[LEGACY_ATTEMPT_LABEL];
-}
-
 function sandboxToResource(sb: BoatSandbox, defaultMemMiB: number): Resource {
   const rawAddr = sb.address ?? sb.ip ?? undefined;
   const addr = rawAddr ? stripHostedUrlToken(rawAddr).cleanUrl : undefined;
-  const meta = cleanLabels(sb.labels);
+  const meta = cleanMetadata(sb.labels);
   return {
     id: sb.id,
     name: sb.name,

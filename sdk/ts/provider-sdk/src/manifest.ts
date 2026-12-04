@@ -4,7 +4,7 @@
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { canonicalDigest, type JsonValue } from "./digest.ts";
+import { canonicalDigest, resolveJsonPointer, type JsonValue } from "./digest.ts";
 import { Reason, Refusal } from "./errors.ts";
 import type {
   ComputeInstance,
@@ -16,6 +16,8 @@ import type {
   PackageMetadata,
   Verb,
 } from "./types.ts";
+
+export { resolveJsonPointer };
 
 export const HOST_PROTOCOL = 2;
 
@@ -62,7 +64,7 @@ function credentialToJson(cred: Credential): JsonValue {
   }
 }
 
-function destinationToManifest(dest: Destination): JsonValue | undefined {
+export function destinationToManifest(dest: Destination): JsonValue | undefined {
   if (dest.kind === "unix") return undefined;
   const out: { [key: string]: JsonValue } = {
     name: dest.name,
@@ -109,24 +111,6 @@ function validatePointer(pointer: string): void {
   if (pointer !== "" && !pointer.startsWith("/")) {
     throw new Error(`${JSON.stringify(pointer)} is not a JSON Pointer`);
   }
-}
-
-export function resolveJsonPointer(doc: unknown, pointer: string): unknown {
-  if (pointer === "") return doc;
-  if (!pointer.startsWith("/")) return undefined;
-  let cur: unknown = doc;
-  for (const raw of pointer.slice(1).split("/")) {
-    const part = raw.replace(/~1/g, "/").replace(/~0/g, "~");
-    if (cur === null || typeof cur !== "object") return undefined;
-    if (Array.isArray(cur)) {
-      const idx = Number(part);
-      if (!Number.isInteger(idx) || idx < 0 || idx >= cur.length) return undefined;
-      cur = cur[idx];
-    } else {
-      cur = (cur as Record<string, unknown>)[part];
-    }
-  }
-  return cur;
 }
 
 /** Narrow kind constraints from an instance configuration, refusing any widening. */

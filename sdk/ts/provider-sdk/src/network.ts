@@ -9,9 +9,9 @@ import type { Readable, Writable } from "node:stream";
 import { Net } from "./broker.ts";
 import { canonicalDigest, type JsonValue } from "./digest.ts";
 import { protocolError, Reason, Refusal, toRpcError } from "./errors.ts";
-import { HOST_PROTOCOL, validateConfigSchema } from "./manifest.ts";
+import { destinationToManifest, HOST_PROTOCOL, validateConfigSchema } from "./manifest.ts";
 import { MAX_FRAME } from "./transport.ts";
-import type { Credential, Destination, PackageMetadata, SetupContext } from "./types.ts";
+import type { Destination, PackageMetadata, SetupContext } from "./types.ts";
 
 /** Fixed five verbs of the network path role (facts-and-offers.md, F2). */
 export type NetworkVerb = "inspect" | "establish" | "verify" | "release" | "lookup";
@@ -324,32 +324,6 @@ export function buildGuestProbeArgv(svc: ServiceTarget): string[] {
 
 function shellEscapeHost(host: string): string {
   return host.replace(/[^a-zA-Z0-9._:-]/g, "");
-}
-
-function credentialToJson(cred: Credential): JsonValue {
-  switch (cred.kind) {
-    case "bearer":
-      return "bearer";
-    case "gcp_bearer":
-      return "gcp_bearer";
-    case "header":
-      return { header: cred.name };
-    case "basic":
-      return { basic: { user: cred.user } };
-  }
-}
-
-function destinationToManifest(dest: Destination): JsonValue | undefined {
-  if (dest.kind === "unix") return undefined;
-  const out: { [key: string]: JsonValue } = {
-    name: dest.name,
-    base: dest.base.replace(/\/+$/, ""),
-    account: dest.account,
-    credential: credentialToJson(dest.credential),
-  };
-  if (dest.methods && dest.methods.length > 0) out.methods = dest.methods;
-  if (dest.paths && dest.paths.length > 0) out.paths = dest.paths;
-  return out;
 }
 
 function offerToJson(offer: Offer): JsonValue {

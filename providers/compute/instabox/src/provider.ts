@@ -30,7 +30,6 @@ import {
   orUnknown,
   OutcomeUnknown,
   parseUpstreamJson,
-  ProviderFailure,
   Ran,
   readBenchmarkNote,
   readForgeMeta,

@@ -428,3 +428,22 @@ export function deriveAttemptKey(operation: string, restart: number): string {
     .digest("hex")
     .slice(0, 32);
 }
+
+/** Resolves an RFC 6901 JSON Pointer against `doc`; `undefined` when any step is absent. */
+export function resolveJsonPointer(doc: unknown, pointer: string): unknown {
+  if (pointer === "") return doc;
+  if (!pointer.startsWith("/")) return undefined;
+  let cur: unknown = doc;
+  for (const raw of pointer.slice(1).split("/")) {
+    const part = raw.replace(/~1/g, "/").replace(/~0/g, "~");
+    if (cur === null || typeof cur !== "object") return undefined;
+    if (Array.isArray(cur)) {
+      const idx = Number(part);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= cur.length) return undefined;
+      cur = cur[idx];
+    } else {
+      cur = (cur as Record<string, unknown>)[part];
+    }
+  }
+  return cur;
+}

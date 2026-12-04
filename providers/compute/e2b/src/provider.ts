@@ -15,7 +15,7 @@ import {
   defineComputeProvider,
   fetchOperationState,
   fetchWithEtag,
-  SW_META_ATTEMPT,
+  cleanMetadata,
   SW_META_INSTANCE,
   FoundResult,
   inferResidencyFromRegion,
@@ -26,9 +26,9 @@ import {
   orUnknown,
   OutcomeUnknown,
   parseUpstreamJson,
-  ProviderFailure,
   Ran,
   readBenchmarkNote,
+  readAttempt,
   readForgeMeta,
   Reason,
   Refusal,
@@ -81,7 +81,6 @@ const DEST_ENVD = "e2b-envd";
 const ENVD_PORT = "49983";
 const DEFAULT_TTL_SECONDS = 300;
 const NAME_META = "sw.name";
-const LEGACY_ATTEMPT_META = "sw.attempt-key";
 
 export const INLINE_STDIN_MAX_BYTES = 32 * 1024;
 export const STAGE_STDIN_CHUNK_BYTES = 32 * 1024;
@@ -220,16 +219,6 @@ function mapE2bState(raw?: string): MachineState {
 
 function sandboxForgeName(sb: E2bSandbox): string {
   return sb.metadata?.[NAME_META] ?? sb.alias ?? sb.sandboxID;
-}
-
-function cleanMetadata(raw?: Record<string, string>): Record<string, string> | undefined {
-  if (!raw) return undefined;
-  const entries = Object.entries(raw).filter(([k, v]) => k.length > 0 && typeof v === "string" && v.length > 0);
-  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
-}
-
-function readAttempt(meta?: Record<string, string>): string | undefined {
-  return readForgeMeta(meta, SW_META_ATTEMPT) ?? meta?.[LEGACY_ATTEMPT_META];
 }
 
 function sandboxToResource(sb: E2bSandbox, exposePorts?: number[], defaultMemMiB = 512): Resource {

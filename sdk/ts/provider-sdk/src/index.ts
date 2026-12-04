@@ -106,11 +106,13 @@ export {
 
 export {
   buildForgeMetadata,
+  cleanMetadata,
   commentMatchesVmName,
   daemonIdentityIds,
   defaultLookupByAttempt,
   deriveAccountScope,
   extractOwnerDaemonId,
+  LEGACY_ATTEMPT_LABEL,
   SW_META_ACCOUNT_SCOPE,
   SW_META_ATTEMPT,
   SW_META_INSTANCE,
@@ -119,6 +121,7 @@ export {
   SW_META_OWNER_DAEMON,
   SW_META_REAP_ACTION,
   isOwnedMachine,
+  readAttempt,
   readForgeMeta,
   type BuildForgeMetadataInput,
   type CommentIdentity,

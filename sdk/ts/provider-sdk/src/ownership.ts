@@ -147,6 +147,21 @@ export function readForgeMeta(
   return undefined;
 }
 
+/** Attempt label written by provider bundles before `sw.attempt`; still read for idempotency. */
+export const LEGACY_ATTEMPT_LABEL = "sw.attempt-key";
+
+/** Reads the attempt key a resource was created under, from current or legacy labels. */
+export function readAttempt(metadata?: Record<string, string>): string | undefined {
+  return readForgeMeta(metadata, SW_META_ATTEMPT) ?? metadata?.[LEGACY_ATTEMPT_LABEL];
+}
+
+/** Drops empty keys and empty or non-string values; returns `undefined` when nothing is left. */
+export function cleanMetadata(raw?: Record<string, string>): Record<string, string> | undefined {
+  if (!raw) return undefined;
+  const entries = Object.entries(raw).filter(([k, v]) => k.length > 0 && typeof v === "string" && v.length > 0);
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
 export interface CommentIdentity {
   /** Machine name recorded inside a comment/description string. */
   recordedName?: string;

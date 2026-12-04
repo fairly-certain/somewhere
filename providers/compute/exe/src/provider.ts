@@ -76,8 +76,6 @@ import {
   type TransitionReceipt,
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 
-export { shellQuote };
-
 export const DEFAULT_EXE_BASE = "https://exe.dev";
 const DESTINATION = "exe";
 

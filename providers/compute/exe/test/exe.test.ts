@@ -21,7 +21,6 @@ import {
   SW_META_REAP_ACTION,
   OutcomeUnknown,
   type AllocateContext,
-  type EffectContext,
   type HttpResponse,
   type LookupContext,
   type Net,
