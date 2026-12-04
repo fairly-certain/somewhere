@@ -95,7 +95,7 @@ impl Kind for Docker {
                 None => Engine::new_with_source(
                     Arc::new(client),
                     SocketSource::lazy_default(),
-                    false,
+                    true,
                     setup.clock.clone(),
                 ),
             },
@@ -304,5 +304,64 @@ impl Exports for Docker {
         from: &std::path::Path,
     ) -> Result<ImportedCapture, ProviderError> {
         self.import_capture(cx, from).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use sw_compute::{HttpRequest, HttpResponse, ManualClock, ProcessError, UnixHttp};
+    use sw_kernel_types::EffectFuture;
+
+    use super::*;
+    use crate::socket::SocketError;
+
+    #[derive(Debug)]
+    struct StubVersionHttp;
+
+    impl UnixHttp for StubVersionHttp {
+        fn request(
+            &self,
+            request: HttpRequest,
+        ) -> EffectFuture<'_, Result<HttpResponse, ProcessError>> {
+            Box::pin(async move {
+                assert_eq!(request.socket, PathBuf::from(DEFAULT_SOCKET));
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: br#"{"Version":"29.9.2","ApiVersion":"1.56","MinAPIVersion":"1.44","Os":"linux","Arch":"amd64"}"#
+                        .to_vec(),
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn delegated_engine_bypasses_local_socket_probe_when_default_socket_is_unusable() {
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&probe_calls);
+        let source = SocketSource::lazy(Arc::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(SocketError::NoUsableSocket {
+                rejected: PathBuf::from(DEFAULT_SOCKET),
+            })
+        }));
+        let clock = Arc::new(ManualClock::new(jiff::Timestamp::UNIX_EPOCH));
+        let engine = Engine::new_with_source(Arc::new(StubVersionHttp), source, true, clock);
+        assert!(engine.is_delegated_to_http());
+        assert_eq!(engine.socket(), PathBuf::from(DEFAULT_SOCKET));
+        let version = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt")
+            .block_on(engine.version(None))
+            .expect("delegated engine must not fail on confined filesystem probe");
+        assert_eq!(version.api_version, "1.56");
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            0,
+            "delegated engine must not probe local filesystem sockets"
+        );
     }
 }

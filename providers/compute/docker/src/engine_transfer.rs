@@ -1,4 +1,4 @@
-//! Streaming image tarball import (`load`) endpoint for [`Engine`].
+//! Streaming image tarball export (`save`) and import (`load`) endpoints for [`Engine`].
 
 use std::path::Path;
 
@@ -9,6 +9,31 @@ use sw_compute::Transfer;
 use crate::engine::{ANSWER_LIMIT, Call, Engine, EngineError, WRITE_TIMEOUT};
 
 impl Engine {
+    /// `GET /images/{reference}/get`: the image's tarball, with its tag, streamed by the
+    /// client into the new file `into`, so it never sits in memory.
+    pub async fn save(
+        &self,
+        reference: &str,
+        into: &Path,
+        deadline: Option<Timestamp>,
+    ) -> Result<(), EngineError> {
+        self.exchange(
+            Call {
+                what: "image save",
+                method: "GET",
+                path: self.versioned(&format!("/images/{reference}/get")),
+                body: None,
+                default: WRITE_TIMEOUT,
+                limit: ANSWER_LIMIT,
+                transfer: Transfer::Download(into.to_path_buf()),
+            },
+            &[200],
+            deadline,
+        )
+        .await?;
+        Ok(())
+    }
+
     /// `POST /images/load?quiet=1` of a tarball `save` wrote, streamed by the client from the
     /// file `from`. The engine reads the tarball whatever content type the client names
     /// (recorded in `image-load`).

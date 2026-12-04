@@ -619,6 +619,73 @@ fn omitted_socket_initializes_degraded_and_recovers_lazily_when_docker_starts() 
     );
 }
 
+#[test]
+fn omitted_socket_subprocess_factory_delegates_to_http_without_local_probe() {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use sw_provider_docker::{DEFAULT_SOCKET, Docker};
+
+    #[derive(Debug)]
+    struct RecordingHttp {
+        inner: Arc<dyn UnixHttp>,
+        seen: Mutex<Vec<PathBuf>>,
+    }
+
+    impl UnixHttp for RecordingHttp {
+        fn request(
+            &self,
+            request: HttpRequest,
+        ) -> EffectFuture<'_, Result<HttpResponse, ProcessError>> {
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(request.socket.clone());
+            self.inner.request(request)
+        }
+    }
+
+    // Exercise the exact factory path used by `sw-kind-docker` inside bwrap (no
+    // `factory_with_socket_resolver` wrapper and `socket` omitted from configuration).
+    let clock = clock();
+    let http = Arc::new(RecordingHttp {
+        inner: FakeEngine::new(clock.clone()),
+        seen: Mutex::new(Vec::new()),
+    });
+    let mut reg = InstanceRegistry::new();
+    reg.register(sw_sdk::factory_with_exports::<Docker>().expect("sdk factory"))
+        .expect("registered");
+    let inst = reg
+        .configure(
+            &InstanceConfig {
+                id: InstanceId::new("docker-bwrap").expect("id"),
+                kind: ProviderKind::new("docker").expect("kind"),
+                configuration: config(),
+            },
+            &Deps {
+                clock: clock.clone(),
+                process: None,
+                http: Some(http.clone()),
+                secrets: None,
+            },
+        )
+        .expect("configured without explicit socket")
+        .clone();
+
+    let ready = inst.ready.as_ref().expect("ready");
+    let inventory = inst.inventory.as_ref().expect("inventory");
+
+    let check = now(ready.check("docker-engine")).expect("readiness check");
+    assert!(check.holds, "{check:?}");
+    let page = now(inventory.observe(InventoryQuery::default())).expect("inventory");
+    assert!(page.complete(), "{page:?}");
+    let seen = http.seen.lock().unwrap_or_else(PoisonError::into_inner);
+    assert!(!seen.is_empty());
+    assert!(
+        seen.iter().all(|s| s == &PathBuf::from(DEFAULT_SOCKET)),
+        "expected subprocess bundle to pass DEFAULT_SOCKET to host UnixHttp: {seen:?}"
+    );
+}
+
 pub(crate) fn config() -> Value {
     json!({
         "image": IMAGE,

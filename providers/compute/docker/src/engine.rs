@@ -138,7 +138,18 @@ impl Engine {
     }
 
     pub(crate) fn socket(&self) -> PathBuf {
-        self.source.current_path()
+        if self.delegated_to_http {
+            self.source
+                .cached_path()
+                .unwrap_or_else(|| PathBuf::from(crate::DEFAULT_SOCKET))
+        } else {
+            self.source.current_path()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_delegated_to_http(&self) -> bool {
+        self.delegated_to_http
     }
 
     fn timeout(&self, deadline: Option<Timestamp>, default: SignedDuration) -> SignedDuration {
@@ -630,31 +641,6 @@ impl Engine {
         )
         .await
         .map(|_| ())
-    }
-
-    /// `GET /images/{reference}/get`: the image's tarball, with its tag, streamed by the
-    /// client into the new file `into`, so it never sits in memory.
-    pub async fn save(
-        &self,
-        reference: &str,
-        into: &std::path::Path,
-        deadline: Option<Timestamp>,
-    ) -> Result<(), EngineError> {
-        self.exchange(
-            Call {
-                what: "image save",
-                method: "GET",
-                path: self.versioned(&format!("/images/{reference}/get")),
-                body: None,
-                default: WRITE_TIMEOUT,
-                limit: ANSWER_LIMIT,
-                transfer: Transfer::Download(into.to_path_buf()),
-            },
-            &[200],
-            deadline,
-        )
-        .await?;
-        Ok(())
     }
 
     /// `POST /containers/{id}/exec` with the JSON `body`.
