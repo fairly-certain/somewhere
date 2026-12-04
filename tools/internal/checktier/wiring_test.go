@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -249,6 +250,107 @@ func TestIngressAndNetworkProviderPackageScripts(t *testing.T) {
 	}
 }
 
+// TestTypeScriptPackagesHaveTsconfigCoverage enforces G14 (39-F03): every directory under
+// providers/, clients/ts, and sdk/ts/ containing TypeScript sources (.ts/.tsx) must be
+// covered by a tsconfig.json within its package, and every package.json directory owning
+// TypeScript sources (including nested providers/compute/*/bridge packages) must carry its
+// own tsconfig.json so smoke typechecking can never silently skip it.
+func TestTypeScriptPackagesHaveTsconfigCoverage(t *testing.T) {
+	root := wiringRepoRoot(t)
+	packageRoots := collectTSPackageRoots(t, root)
+	if len(packageRoots) == 0 {
+		t.Fatalf("found no TypeScript package roots under %s", root)
+	}
+
+	for _, pkgRoot := range packageRoots {
+		tsDirs := map[string]bool{}
+		err := filepath.WalkDir(pkgRoot, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() {
+				switch d.Name() {
+				case "node_modules", "dist", "target", ".git":
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if strings.HasSuffix(d.Name(), ".ts") || strings.HasSuffix(d.Name(), ".tsx") {
+				tsDirs[filepath.Dir(path)] = true
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", pkgRoot, err)
+		}
+
+		dirs := make([]string, 0, len(tsDirs))
+		for d := range tsDirs {
+			dirs = append(dirs, d)
+		}
+		sort.Strings(dirs)
+
+		for _, dir := range dirs {
+			relDir, _ := filepath.Rel(root, dir)
+			hasTsconfig := false
+			nearestPkg := ""
+			for cur := dir; ; cur = filepath.Dir(cur) {
+				if _, err := os.Stat(filepath.Join(cur, "tsconfig.json")); err == nil {
+					hasTsconfig = true
+				}
+				if nearestPkg == "" {
+					if _, err := os.Stat(filepath.Join(cur, "package.json")); err == nil {
+						nearestPkg = cur
+					}
+				}
+				if cur == pkgRoot || cur == filepath.Dir(cur) {
+					break
+				}
+			}
+			if !hasTsconfig {
+				relPkgRoot, _ := filepath.Rel(root, pkgRoot)
+				t.Errorf("%s contains TypeScript files but has no tsconfig.json within %s", relDir, relPkgRoot)
+			}
+			if nearestPkg != "" {
+				if _, err := os.Stat(filepath.Join(nearestPkg, "tsconfig.json")); err != nil {
+					relPkg, _ := filepath.Rel(root, nearestPkg)
+					t.Errorf("%s has package.json and TypeScript sources (%s) but is missing tsconfig.json", relPkg, relDir)
+				}
+			}
+		}
+	}
+}
+
+func collectTSPackageRoots(t *testing.T, root string) []string {
+	t.Helper()
+	var roots []string
+	clientsTS := filepath.Join(root, "clients", "ts")
+	if info, err := os.Stat(clientsTS); err == nil && info.IsDir() {
+		roots = append(roots, clientsTS)
+	}
+	for _, parent := range []string{
+		filepath.Join(root, "sdk", "ts"),
+		filepath.Join(root, "providers", "compute"),
+		filepath.Join(root, "providers", "ingress"),
+		filepath.Join(root, "providers", "network"),
+	} {
+		entries, err := os.ReadDir(parent)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			t.Fatalf("read %s: %v", parent, err)
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				roots = append(roots, filepath.Join(parent, entry.Name()))
+			}
+		}
+	}
+	sort.Strings(roots)
+	return roots
+}
+
 func extractSwitchCaseStrings(t *testing.T, path, funcName string) map[string]bool {
 	t.Helper()
 	fset := token.NewFileSet()
@@ -289,6 +391,8 @@ func TestWiringCheckScheduledInSmokeForCrossLaneFiles(t *testing.T) {
 		"providers/compute/docker/src/socket.rs",
 		"providers/compute/boxlite/package.json",
 		"providers/ingress/dns01-wildcard/package.json",
+		"clients/ts/src/client.ts",
+		"sdk/ts/provider-sdk/src/index.ts",
 		"families/ingress/src/lib.rs",
 		"daemon/swd/src/web_proxy/mod.rs",
 	} {

@@ -790,6 +790,35 @@ func TestTypeScriptTypecheckTargetsCoverComputeProvidersClientAndSDKs(t *testing
 			},
 			wantDirs: []string{"sdk/ts/alchemy", "sdk/ts/provider-sdk"},
 		},
+		{
+			name:    "nested bridge TS sub-package is typechecked alongside provider",
+			changed: []string{"providers/compute/boxlite/bridge/runtime.ts"},
+			exists: func(p string) bool {
+				return p == "bun.lock" ||
+					p == "providers/compute/boxlite/tsconfig.json" ||
+					p == "providers/compute/boxlite/bridge/package.json" ||
+					p == "providers/compute/boxlite/bridge/tsconfig.json"
+			},
+			wantDirs: []string{"providers/compute/boxlite", "providers/compute/boxlite/bridge"},
+		},
+		{
+			name:    "TS package missing tsconfig is not silently skipped",
+			changed: []string{"providers/compute/newprov/src/provider.ts"},
+			exists: func(p string) bool {
+				return p == "bun.lock" || p == "providers/compute/newprov/package.json"
+			},
+			wantDirs: []string{"providers/compute/newprov"},
+		},
+		{
+			name:    "nested bridge with package.json missing tsconfig is not silently skipped",
+			changed: []string{"providers/compute/newprov/bridge/server.ts"},
+			exists: func(p string) bool {
+				return p == "bun.lock" ||
+					p == "providers/compute/newprov/tsconfig.json" ||
+					p == "providers/compute/newprov/bridge/package.json"
+			},
+			wantDirs: []string{"providers/compute/newprov", "providers/compute/newprov/bridge"},
+		},
 	}
 
 	for _, tc := range cases {

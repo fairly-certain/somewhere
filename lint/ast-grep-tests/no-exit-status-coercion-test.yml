@@ -1,0 +1,27 @@
+id: no-exit-status-coercion
+valid:
+  - |
+    const exitCode = res.exitCode ?? 1;
+  - |
+    const exitCode = res?.exit_code ?? -1;
+  - |
+    const status = typeof out.status === "number" ? out.status : 1;
+  - |
+    const code = reply.code ?? 125;
+  - |
+    const bytes = res.bytes ?? 0;
+invalid:
+  - |
+    const status = res.exitCode ?? 0;
+  - |
+    const status = res.exit_code ?? 0;
+  - |
+    const status = res?.exitCode ?? 0;
+  - |
+    const status = out.code || 0;
+  - |
+    const status = reply.status ?? 0;
+  - |
+    const status = exitCode ?? 0;
+  - |
+    const status = exit_code || 0;

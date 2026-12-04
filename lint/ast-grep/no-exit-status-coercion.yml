@@ -1,0 +1,27 @@
+# Compute providers must fail closed on missing/null exit status rather than coercing
+# `exitCode ?? 0`, `exit_code ?? 0`, `code ?? 0`, or `status ?? 0` (and `|| 0` variants) to
+# exit code 0, which silently turns crashed or malformed exec replies into false successes
+# (G06 / 39-F02).
+id: no-exit-status-coercion
+language: typescript
+severity: error
+message: coercing missing exit status to 0 masks failed guest execs as success
+note: Fail closed with a non-zero status (e.g. `?? 1` or throw a ProviderError) instead of coercing `exitCode`/`exit_code`/`code`/`status` to 0.
+files:
+  - "providers/compute/*/src/**/*.ts"
+rule:
+  kind: binary_expression
+  all:
+    - any:
+        - pattern: $LEFT ?? 0
+        - pattern: $LEFT || 0
+    - has:
+        field: left
+        any:
+          - kind: identifier
+            regex: '^(exitCode|exit_code|code|status)$'
+          - kind: member_expression
+            has:
+              field: property
+              kind: property_identifier
+              regex: '^(exitCode|exit_code|code|status)$'

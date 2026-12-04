@@ -1,0 +1,13 @@
+# Compute providers must parse upstream JSON responses via `parseUpstreamJson` from
+# `@somewhere/provider-sdk` rather than calling bare `$RES.json()`, so malformed or
+# non-JSON error pages (HTML 502/504, empty bodies) surface typed ProviderError diagnostics
+# instead of unhandled SyntaxError crashes (G07).
+id: no-raw-res-json-in-providers
+language: typescript
+severity: error
+message: raw .json() call in compute provider bypasses parseUpstreamJson error handling
+note: Use parseUpstreamJson(res, context) from @somewhere/provider-sdk instead of calling .json() directly on upstream responses.
+files:
+  - "providers/compute/*/src/**/*.ts"
+rule:
+  pattern: $RES.json()

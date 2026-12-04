@@ -782,8 +782,17 @@ func typescript(b planner, in Inputs, c change) {
 
 func tsTypecheckTargets(files []string, exists func(string) bool) []string {
 	seen := map[string]bool{}
-	add := func(dir string) {
-		if exists != nil && !exists(dir+"/tsconfig.json") {
+	isTS := func(f string) bool {
+		return strings.HasSuffix(f, ".ts") || strings.HasSuffix(f, ".tsx")
+	}
+	hasTSPackage := func(dir, file string) bool {
+		if isTS(file) {
+			return true
+		}
+		return exists != nil && exists(dir+"/package.json")
+	}
+	add := func(dir string, required bool) {
+		if !required && exists != nil && !exists(dir+"/tsconfig.json") {
 			return
 		}
 		seen[dir] = true
@@ -791,26 +800,36 @@ func tsTypecheckTargets(files []string, exists func(string) bool) []string {
 	for _, f := range files {
 		switch {
 		case strings.HasPrefix(f, "clients/ts/"):
-			add("clients/ts")
+			add("clients/ts", hasTSPackage("clients/ts", f))
 		case strings.HasPrefix(f, "sdk/ts/"):
 			rest := strings.TrimPrefix(f, "sdk/ts/")
 			if pkg, _, ok := strings.Cut(rest, "/"); ok && pkg != "" {
-				add("sdk/ts/" + pkg)
+				dir := "sdk/ts/" + pkg
+				add(dir, hasTSPackage(dir, f))
 			}
 		case strings.HasPrefix(f, "providers/compute/"):
 			rest := strings.TrimPrefix(f, "providers/compute/")
-			if pkg, _, ok := strings.Cut(rest, "/"); ok && pkg != "" {
-				add("providers/compute/" + pkg)
+			if pkg, sub, ok := strings.Cut(rest, "/"); ok && pkg != "" {
+				dir := "providers/compute/" + pkg
+				add(dir, hasTSPackage(dir, f))
+				if strings.HasPrefix(sub, "bridge/") {
+					bridgeDir := dir + "/bridge"
+					if exists == nil || exists(bridgeDir+"/tsconfig.json") || exists(bridgeDir+"/package.json") {
+						add(bridgeDir, exists != nil && exists(bridgeDir+"/package.json"))
+					}
+				}
 			}
 		case strings.HasPrefix(f, "providers/ingress/"):
 			rest := strings.TrimPrefix(f, "providers/ingress/")
 			if pkg, _, ok := strings.Cut(rest, "/"); ok && pkg != "" {
-				add("providers/ingress/" + pkg)
+				dir := "providers/ingress/" + pkg
+				add(dir, hasTSPackage(dir, f))
 			}
 		case strings.HasPrefix(f, "providers/network/"):
 			rest := strings.TrimPrefix(f, "providers/network/")
 			if pkg, _, ok := strings.Cut(rest, "/"); ok && pkg != "" {
-				add("providers/network/" + pkg)
+				dir := "providers/network/" + pkg
+				add(dir, hasTSPackage(dir, f))
 			}
 		}
 	}
@@ -887,12 +906,12 @@ func hasRustRule12File(changed []string) bool {
 	return false
 }
 
-const wiringCheckPattern = "^Test(DockerSocketFallbackParity|ComputeProviderPackageScriptsAndCLIWiring|IngressAndNetworkProviderPackageScripts|RecurringCapabilitiesNotSubmittedByCLI)$"
+const wiringCheckPattern = "^Test(DockerSocketFallbackParity|ComputeProviderPackageScriptsAndCLIWiring|IngressAndNetworkProviderPackageScripts|TypeScriptPackagesHaveTsconfigCoverage|RecurringCapabilitiesNotSubmittedByCLI)$"
 
 // wiringChecks runs fast cross-lane parity tests whenever a change touches files whose
 // invariants span lanes (CLI init Docker discovery vs sw-kind-docker socket candidates;
-// compute/ingress/network provider bundles vs CLI metadata; recurring Rust capabilities vs CLI
-// root-intent submission).
+// compute/ingress/network provider bundles vs CLI metadata; TypeScript package tsconfig
+// coverage; recurring Rust capabilities vs CLI root-intent submission).
 func wiringChecks(b planner, in Inputs) {
 	var matched []string
 	for _, f := range in.Changed {
@@ -901,6 +920,8 @@ func wiringChecks(b planner, in Inputs) {
 			strings.HasPrefix(f, "providers/compute/") ||
 			strings.HasPrefix(f, "providers/ingress/") ||
 			strings.HasPrefix(f, "providers/network/") ||
+			strings.HasPrefix(f, "clients/ts/") ||
+			strings.HasPrefix(f, "sdk/ts/") ||
 			strings.HasPrefix(f, "clients/cli/pkg/cli/") ||
 			strings.HasPrefix(f, "clients/cli/pkg/capability/") ||
 			strings.HasPrefix(f, "families/") ||

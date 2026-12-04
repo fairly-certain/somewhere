@@ -1,0 +1,28 @@
+id: no-forge-cli-hints
+valid:
+  - |
+    package cli
+    const hint = "Run `sw daemon status` to inspect the daemon."
+  - |
+    package cli
+    const hint = `Try sw machine list or sw update --check.`
+  - |
+    package cli
+    // Comments mentioning historical forge daemon install are allowed.
+    const msg = "sw operation cancel"
+invalid:
+  - |
+    package cli
+    const hint = "Run `forge update` to upgrade."
+  - |
+    package cli
+    const hint = "Check `forge daemon status` for details."
+  - |
+    package cli
+    const hint = "Use forge machine list to inspect guests."
+  - |
+    package cli
+    const hint = `Run forge generations or forge operation list.`
+  - |
+    package cli
+    const hint = "Run forge status, forge up, or forge down."

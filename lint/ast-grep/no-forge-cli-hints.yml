@@ -1,0 +1,17 @@
+# Non-test CLI source must not emit stale `forge <verb>` operator hints; user-facing
+# commands and recovery guidance must name `sw` / `somewhere` (03-F01).
+id: no-forge-cli-hints
+language: go
+severity: error
+message: stale `forge <verb>` CLI hint in non-test Go code under clients/cli
+note: Use `sw <verb>` (or the active binary name) instead of the legacy `forge <verb>` name in operator-facing hints and error messages.
+files:
+  - "clients/cli/**/*.go"
+ignores:
+  - "clients/cli/**/*_test.go"
+rule:
+  any:
+    - kind: interpreted_string_literal
+      regex: '\bforge (update|generations|operation|daemon|machine|status|up|down)\b'
+    - kind: raw_string_literal
+      regex: '\bforge (update|generations|operation|daemon|machine|status|up|down)\b'

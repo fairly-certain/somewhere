@@ -1,0 +1,13 @@
+id: no-raw-res-json-in-providers
+valid:
+  - |
+    const body = await parseUpstreamJson<SandboxResponse>(res, "create sandbox");
+  - |
+    const parsed = JSON.parse(rawText);
+invalid:
+  - |
+    const body = await res.json();
+  - |
+    const data = (await fetch(url)).json();
+  - |
+    const payload = (await response.json()) as Record<string, unknown>;
