@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
 )
 
@@ -214,5 +215,48 @@ process.stdout.write(JSON.stringify(payload) + "\n");
 	}
 	if report.Outputs.Context != "acme" || report.Outputs.VPNProfile != "work" || report.Outputs.AccountsNamespace != "acme" {
 		t.Fatalf("unexpected acme env: %+v", report.Outputs)
+	}
+}
+
+func TestContextCreateAndUseRefreshLiveDaemonContextsBestEffort(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cfgPath := filepath.Join(home, ".config", "somewhere", "config.toml")
+
+	f := startTwelveVerbFakeDaemon(t)
+	f.registerStrictSchema(t, capability.HostContextsObserveV1, "repeatable_read", map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"properties":           map[string]any{},
+	})
+
+	if _, _, err := f.run(&recordingRunner{}, "--config", cfgPath, "context", "create", "demo", "--blueprint", "./demo.env.ts"); err != nil {
+		t.Fatalf("context create failed: %v", err)
+	}
+	f.mu.Lock()
+	createObserved := 0
+	for _, sent := range f.submitted {
+		if sent.Capability == capability.HostContextsObserveV1 {
+			createObserved++
+		}
+	}
+	f.mu.Unlock()
+	if createObserved != 1 {
+		t.Fatalf("expected 1 host.contexts.observe.v1 call after context create, got %d", createObserved)
+	}
+
+	if _, _, err := f.run(&recordingRunner{}, "--config", cfgPath, "context", "use", "demo"); err != nil {
+		t.Fatalf("context use failed: %v", err)
+	}
+	f.mu.Lock()
+	useObserved := 0
+	for _, sent := range f.submitted {
+		if sent.Capability == capability.HostContextsObserveV1 {
+			useObserved++
+		}
+	}
+	f.mu.Unlock()
+	if useObserved != 2 {
+		t.Fatalf("expected 2 host.contexts.observe.v1 calls after context create + use, got %d", useObserved)
 	}
 }

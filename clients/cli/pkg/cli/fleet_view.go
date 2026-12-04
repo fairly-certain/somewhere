@@ -637,8 +637,13 @@ func (v machinesView) owners(sources []string) []viewMachine {
 		}
 		for _, row := range v.rows {
 			if row.Source == source {
-				owner = row
-				break
+				if !row.Fleet.Unaccounted {
+					owner = row
+					break
+				}
+				if owner.Machine == "" {
+					owner = row
+				}
 			}
 		}
 		out = append(out, owner)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
@@ -47,9 +48,14 @@ func Encode(w io.Writer, format Format, value any) error {
 		encoder.SetIndent("", "  ")
 		return encoder.Encode(value)
 	case YAML:
+		var node yaml.Node
+		if err := node.Encode(value); err != nil {
+			return err
+		}
+		QuoteYAML11Scalars(&node)
 		encoder := yaml.NewEncoder(w)
 		encoder.SetIndent(2)
-		if err := encoder.Encode(value); err != nil {
+		if err := encoder.Encode(&node); err != nil {
 			_ = encoder.Close()
 			return err
 		}
@@ -58,5 +64,34 @@ func Encode(w io.Writer, format Format, value any) error {
 		return json.NewEncoder(w).Encode(value)
 	default:
 		return clierror.New("SW_OUTPUT_RENDERER_REQUIRED", fmt.Sprintf("%s output requires a command renderer", format))
+	}
+}
+
+var (
+	yaml11SexagesimalPattern = regexp.MustCompile(`^[+-]?[0-9]+(:[0-5]?[0-9])+(\.[0-9]*)?$`)
+	yaml11LegacyOctalPattern = regexp.MustCompile(`^[+-]?0[0-7]+$`)
+)
+
+// NeedsYAML11Quote reports whether s is a string scalar that YAML 1.1 parsers (such as
+// PyYAML or Ruby Psych) would coerce to a boolean, null, or number if emitted unquoted.
+func NeedsYAML11Quote(s string) bool {
+	switch strings.ToLower(s) {
+	case "y", "yes", "n", "no", "true", "false", "on", "off", "null", "~":
+		return true
+	}
+	return yaml11SexagesimalPattern.MatchString(s) || yaml11LegacyOctalPattern.MatchString(s)
+}
+
+// QuoteYAML11Scalars walks a yaml.Node tree and applies DoubleQuotedStyle to string
+// scalars that YAML 1.1 parsers would otherwise coerce to non-strings.
+func QuoteYAML11Scalars(node *yaml.Node) {
+	if node == nil {
+		return
+	}
+	if node.Kind == yaml.ScalarNode && node.Tag == "!!str" && NeedsYAML11Quote(node.Value) {
+		node.Style = yaml.DoubleQuotedStyle
+	}
+	for _, child := range node.Content {
+		QuoteYAML11Scalars(child)
 	}
 }

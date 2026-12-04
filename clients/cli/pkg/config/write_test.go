@@ -107,7 +107,7 @@ func TestARetiredKeyIsSkippedAndNamed(t *testing.T) {
 		t.Fatalf("resolved %+v, skipped %+v", resolved.Config.Fleet, resolved.Unknown)
 	}
 	skipped := resolved.Unknown[0]
-	if skipped.Key != "fleet.hosts" || skipped.Line != 3 || !strings.Contains(skipped.Retired, "forge daemon enroll") {
+	if skipped.Key != "fleet.hosts" || skipped.Line != 3 || !strings.Contains(skipped.Retired, "sw daemon enroll") {
 		t.Fatalf("skipped %+v", skipped)
 	}
 	if err := skipped.Err(); err.Code != "SW_CONFIG_KEY_RETIRED" || !strings.Contains(err.Error(), "fleet.hosts") {

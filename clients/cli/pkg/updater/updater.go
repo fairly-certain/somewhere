@@ -475,7 +475,7 @@ func (m *Manager) validateHost() error {
 	}
 	if !SupportedHost(m.HostOS, m.HostArch) {
 		return clierror.New("SW_UPDATE_HOST_REQUIRED", fmt.Sprintf("release management must run on a supported host (%s), not %s/%s", strings.Join(platforms, ", "), m.HostOS, m.HostArch)).
-			WithHint("Run Forge updates on the Mac or Linux host, then use forge machine sync-cli to install the guest companion")
+			WithHint("Run Somewhere updates on the Mac or Linux host, then use sw machine sync-cli to install the guest companion")
 	}
 	return nil
 }

@@ -350,7 +350,7 @@ func (m *Manager) pinnedStoreHint() string {
 	} else if target, err := filepath.EvalSymlinks(m.binPath("forged")); err == nil {
 		running = "the running build, " + target + ","
 	}
-	return "Let them finish under " + running + " which stays installed, or abandon them (forge generations; forge operation abandon), then install again. Nothing migrates."
+	return "Let them finish under " + running + " which stays installed, or abandon them (sw generations; sw operation abandon), then install again. Nothing migrates."
 }
 
 func extractPinnedOperations(detail string) []string {

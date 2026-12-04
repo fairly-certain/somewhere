@@ -42,7 +42,11 @@ func clearYAMLFlowStyle(node *yaml.Node) {
 	if node == nil {
 		return
 	}
-	node.Style = 0
+	if node.Kind == yaml.ScalarNode && node.Tag == "!!str" && output.NeedsYAML11Quote(node.Value) {
+		node.Style = yaml.DoubleQuotedStyle
+	} else {
+		node.Style = 0
+	}
 	for _, child := range node.Content {
 		clearYAMLFlowStyle(child)
 	}

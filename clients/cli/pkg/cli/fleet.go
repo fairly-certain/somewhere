@@ -573,7 +573,11 @@ func renderFleet(cmd *cobra.Command, options *globalOptions, snapshot dashboard.
 				if index < len(owners) {
 					o = owners[index]
 				}
-				cells = append(cells, cmpOr(o.owner, "-"), cmpOr(o.lastSeen, "-"))
+				ownerLabel := cmpOr(o.owner, "-")
+				if item.Unaccounted {
+					ownerLabel = "unaccounted"
+				}
+				cells = append(cells, ownerLabel, cmpOr(o.lastSeen, "-"))
 			}
 			writer.AddRow(cells...)
 		}

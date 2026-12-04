@@ -80,12 +80,13 @@ func TestMachineDestroySafeRunningAutoStopsAndDeletesAndHandlesNonManagedGuest(t
 		t.Fatalf("expected safe verdict on unmanaged guest, got:\n%s", stdout)
 	}
 
-	// Verify --yes (without --force) automatically stops a safe running machine on running-state refusal and retries delete.
+	// Verify --yes (without --force) automatically stops a safe running machine BEFORE calling
+	// machine.delete.v1 so providers requiring a stopped machine succeed on the first delete call.
 	stdout, _, err = f.run("", "machine", "destroy", "boat-app-small/ephemeral-1", "--yes")
 	if err != nil {
 		t.Fatalf("destroy --yes auto-stop-and-delete failed: %v\n%s", err, stdout)
 	}
-	if !strings.Contains(stdout, "deleted ephemeral-1") || f.deleteCalls != 2 {
-		t.Fatalf("expected stop-and-retry delete (2 delete calls), got calls=%d stdout=%q", f.deleteCalls, stdout)
+	if !strings.Contains(stdout, "deleted ephemeral-1") || f.deleteCalls != 1 || f.deleteErr != nil {
+		t.Fatalf("expected stop-before-delete (1 delete call after stop cleared running state), got calls=%d deleteErr=%v stdout=%q", f.deleteCalls, f.deleteErr, stdout)
 	}
 }

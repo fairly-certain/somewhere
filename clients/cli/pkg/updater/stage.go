@@ -191,8 +191,8 @@ func (m *Manager) drainStore(ctx context.Context, in transactionInput, check fun
 			m.recordState(in, StateError, extractPinnedOperations(coded.Message), &UpdateStateError{
 				Reason: reasonDrainTimeout, Message: fmt.Sprintf("Operations still pinned the running build after %s", m.drainTimeout()),
 			})
-			return waited, clierror.New(reasonDrainTimeout, fmt.Sprintf("Operations still pin the running forged build after %s", m.drainTimeout())).
-				WithHint("The release stays staged. Run forge update --wait-for-drain again once they finish, or abandon them (forge generations; forge operation abandon).").WithCause(err)
+			return waited, clierror.New(reasonDrainTimeout, fmt.Sprintf("Operations still pin the running swd build after %s", m.drainTimeout())).
+				WithHint("The release stays staged. Run sw update --wait-for-drain again once they finish, or abandon them (sw generations; sw operation abandon).").WithCause(err)
 		}
 		select {
 		case <-ctx.Done():
@@ -327,7 +327,7 @@ func (m *Manager) FinalizePrivileged(ctx context.Context) (Result, error) {
 	pendingDir, pendingErr := filepath.EvalSymlinks(pending.ReleaseDir)
 	if pendingErr != nil || filepath.Clean(pendingDir) != filepath.Clean(currentDir) {
 		return Result{}, clierror.New("SW_UPDATE_PRIVILEGED_STALE", fmt.Sprintf("the pending helpers belong to %s, which is not the current release", pending.Version)).
-			WithHint("Apply the staged release with forge update, then run " + PrivilegedFinalizeHint + ".")
+			WithHint("Apply the staged release with sw update, then run " + PrivilegedFinalizeHint + ".")
 	}
 	manifestRaw, err := os.ReadFile(filepath.Clean(filepath.Join(currentDir, ManifestFilename))) // #nosec G304 -- the current release.
 	if err != nil {

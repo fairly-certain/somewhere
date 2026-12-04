@@ -71,7 +71,7 @@ func (g GuestSettings) Document() []byte {
 	var mapped map[string]any
 	_ = root.Decode(&mapped)
 	var buffer bytes.Buffer
-	buffer.WriteString("# Written by forge machine provision from the host's configuration; guest Forge\n# reads it directly. Edit the host configuration and provision again to change it.\n")
+	buffer.WriteString("# Written by sw machine provision from the host's configuration; guest Somewhere\n# reads it directly. Edit the host configuration and provision again to change it.\n")
 	_ = toml.NewEncoder(&buffer).Encode(mapped)
 	return buffer.Bytes()
 }

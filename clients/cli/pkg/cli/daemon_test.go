@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -943,5 +944,65 @@ func TestSystemdUnitRoutesOutputToJournalSeparatelyFromForgedLog(t *testing.T) {
 	holds, detail := (systemdAgent{s}).restartPolicy(t.Context())
 	if holds || !strings.Contains(detail, "swd.log") || !strings.Contains(detail, "journalctl --user -u swd.service") {
 		t.Fatalf("start-limit-hit detail should name both swd.log and the journal: holds=%v detail=%q", holds, detail)
+	}
+}
+
+func TestDaemonUninstallSucceedsCleanlyOnHeadlessHostWithoutSystemdUserBus(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	noBusErr := runner.KeyedReply{
+		Result: runner.Result{Stderr: []byte("Failed to connect to user scope bus via local transport: No such file or directory\n")},
+		Err:    errors.New("exit status 1"),
+	}
+	fakeRun := &runner.Keyed{Replies: map[string]runner.KeyedReply{
+		"systemctl --user disable --now swd.socket swd.service": noBusErr,
+		"systemctl --user daemon-reload":                        noBusErr,
+	}}
+	var warn bytes.Buffer
+	s := daemonSetup{home: home, goos: "linux", run: fakeRun, warn: &warn}
+	written, err := s.writeUnits()
+	if err != nil || len(written) != 2 {
+		t.Fatalf("writeUnits: %v (%v)", written, err)
+	}
+
+	// First uninstall removes both unit files and exits cleanly despite no user bus.
+	removed, err := s.uninstall(t.Context())
+	if err != nil {
+		t.Fatalf("headless uninstall should succeed after removing unit files, got: %v", err)
+	}
+	if len(removed) != 2 {
+		t.Fatalf("expected 2 removed unit files, got %v", removed)
+	}
+	for _, path := range written {
+		if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("unit %s still exists after uninstall: %v", path, statErr)
+		}
+	}
+	if !strings.Contains(warn.String(), "--foreground") || !strings.Contains(warn.String(), "loginctl enable-linger") {
+		t.Fatalf("expected headless fallback note on stderr, got: %q", warn.String())
+	}
+
+	// Idempotent second uninstall with no units left also succeeds cleanly.
+	removed2, err := s.uninstall(t.Context())
+	if err != nil || len(removed2) != 0 {
+		t.Fatalf("idempotent headless uninstall failed: removed=%v err=%v", removed2, err)
+	}
+
+	// Genuine non-bus systemctl failure must still fail and include trimmed stderr.
+	otherErr := runner.KeyedReply{
+		Result: runner.Result{Stderr: []byte("Access denied by policy\n")},
+		Err:    errors.New("exit status 1"),
+	}
+	sErr := daemonSetup{
+		home: home,
+		goos: "linux",
+		run: &runner.Keyed{Replies: map[string]runner.KeyedReply{
+			"systemctl --user disable --now swd.socket swd.service": otherErr,
+			"systemctl --user daemon-reload":                        otherErr,
+		}},
+	}
+	_, err = sErr.uninstall(t.Context())
+	if reason(err) != "SW_DAEMON_UNINSTALL_FAILED" || !strings.Contains(err.Error(), "Access denied by policy") {
+		t.Fatalf("expected SW_DAEMON_UNINSTALL_FAILED with stderr, got: %v", err)
 	}
 }

@@ -353,10 +353,14 @@ func newMachineList(options *globalOptions, daemon daemonPaths) *cobra.Command {
 						age = formatDurationAge(now.Sub(*extra.Since))
 					}
 				}
+				state := item.State
+				if index < len(rows) && rows[index].Fleet.Unaccounted {
+					state += " (unaccounted)"
+				}
 				if showAll {
-					writer.AddRow(displayName, item.State, purpose, host, tickets, branches, item.Title, age)
+					writer.AddRow(displayName, state, purpose, host, tickets, branches, item.Title, age)
 				} else {
-					writer.AddRow(displayName, item.State, tickets, branches, item.Title, age)
+					writer.AddRow(displayName, state, tickets, branches, item.Title, age)
 				}
 			}
 			if err := writer.Render(); err != nil {

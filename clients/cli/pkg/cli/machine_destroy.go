@@ -589,12 +589,16 @@ func analyzeDaemonDestruction(ctx context.Context, access daemonAccess, localHos
 		LocalHost: localHost,
 	})
 	if execErr != nil {
+		var typed *clierror.Error
+		if errors.As(execErr, &typed) && typed.Code == "SW_APPROVAL_REQUIRED" {
+			return cliDestructionAnalysis{}, row, execErr
+		}
 		analysis.Issues = append(analysis.Issues, cliSafetyIssue{
 			Kind:   "unscannable",
 			Detail: "cannot inspect the machine's repositories: " + execErr.Error() + "; destroy only with --force if nothing in it matters",
 		})
 		analysis.Safe = false
-		return analysis, row, nil //nolint:nilerr // the failure is reported as a safety issue so --force can decide
+		return analysis, row, nil
 	}
 	if execRes.Status != 0 {
 		detail := strings.TrimSpace(execRes.Stderr)
@@ -671,15 +675,20 @@ func analyzeDaemonDestruction(ctx context.Context, access daemonAccess, localHos
 }
 
 func deleteDaemonMachine(ctx context.Context, access daemonAccess, row viewMachine, force bool) (bool, error) {
+	// Once destruction analysis passed on a running machine without --force, stop it cleanly
+	// BEFORE calling machine.delete.v1 so providers that require a stopped machine on non-force
+	// delete (such as Docker, Boat, or GCP) never fail with SW_PROVIDER_ACTION_UNSUPPORTED.
+	if !force && row.Observed == "running" {
+		if stopErr := stopDaemonMachineForDelete(ctx, access, row); stopErr != nil {
+			return false, stopErr
+		}
+		return submitDaemonDelete(ctx, access, row, false)
+	}
 	removed, err := submitDaemonDelete(ctx, access, row, force)
 	if err == nil {
 		return removed, nil
 	}
-	// Once destruction analysis passed on a running machine, providers whose delete verb
-	// requires a stopped machine (such as Boat, GCP, or Docker) return a running-state
-	// refusal unless stopped first. Stop cleanly once and retry delete so `--yes` works
-	// as a single-command safe teardown without needing `--force`.
-	if !force && row.Observed == "running" && isRunningStateDeleteRefusal(err) {
+	if !force && isRunningStateDeleteRefusal(err) {
 		if stopErr := stopDaemonMachineForDelete(ctx, access, row); stopErr != nil {
 			return false, stopErr
 		}

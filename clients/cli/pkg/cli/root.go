@@ -246,7 +246,7 @@ func NewRootCommand(deps Dependencies) *cobra.Command {
 		newLogsCommand(options, daemon),
 		newOpenCommand(options, daemon),
 		newFSCommand(options, daemon),
-		newContextCommand(options),
+		newContextCommand(options, daemon),
 		providerCmd,
 		newMachineDoctor(options, daemon, info.Version, currentRole),
 	}

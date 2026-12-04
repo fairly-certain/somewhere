@@ -414,3 +414,37 @@ func TestLogsFollowReconnectsOnTransientDaemonRestartEOF(t *testing.T) {
 		}())
 	}
 }
+
+func TestEncodeYAMLQuotesYAML11AmbiguousScalars(t *testing.T) {
+	payload := []map[string]any{
+		{"name": "yes", "branch": "no"},
+		{"name": "on", "branch": "off"},
+		{"name": "y", "branch": "n"},
+		{"name": "true", "branch": "false"},
+		{"name": "12:30", "branch": "0755"},
+		{"name": "plain-name", "branch": "main"},
+	}
+
+	var viaEncodeOutput bytes.Buffer
+	if err := encodeOutput(&viaEncodeOutput, output.YAML, payload); err != nil {
+		t.Fatalf("encodeOutput yaml: %v", err)
+	}
+	var viaOutputEncode bytes.Buffer
+	if err := output.Encode(&viaOutputEncode, output.YAML, payload); err != nil {
+		t.Fatalf("output.Encode yaml: %v", err)
+	}
+
+	for label, rendered := range map[string]string{
+		"encodeOutput":  viaEncodeOutput.String(),
+		"output.Encode": viaOutputEncode.String(),
+	} {
+		for _, wantQuoted := range []string{`"yes"`, `"no"`, `"on"`, `"off"`, `"y"`, `"n"`, `"true"`, `"false"`, `"12:30"`, `"0755"`} {
+			if !strings.Contains(rendered, wantQuoted) {
+				t.Fatalf("%s did not quote YAML 1.1 scalar %s:\n%s", label, wantQuoted, rendered)
+			}
+		}
+		if strings.Contains(rendered, `"plain-name"`) {
+			t.Fatalf("%s unnecessarily quoted plain string:\n%s", label, rendered)
+		}
+	}
+}

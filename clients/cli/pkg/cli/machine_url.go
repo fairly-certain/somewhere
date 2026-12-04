@@ -74,7 +74,10 @@ func newMachineURL(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			result, launchURL, usedServer := resolveServerPreviewURL(cmd.Context(), access.client, row, port, includeToken)
+			result, launchURL, usedServer, err := resolveServerPreviewURL(cmd.Context(), access.client, row, port, includeToken)
+			if err != nil {
+				return err
+			}
 			if !usedServer {
 				result, launchURL, err = resolveMachineURL(cmd.Context(), row, port, openBrowser, includeToken)
 				if err != nil {
@@ -115,14 +118,14 @@ func newMachineURL(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	return command
 }
 
-func resolveServerPreviewURL(ctx context.Context, client daemonClient, row viewMachine, port int, wantToken bool) (machineURLResult, string, bool) {
+func resolveServerPreviewURL(ctx context.Context, client daemonClient, row viewMachine, port int, wantToken bool) (machineURLResult, string, bool, error) {
 	reqBody, err := json.Marshal(map[string]any{
 		"machine":  row.Machine,
 		"port":     port,
 		"instance": row.ProviderInstance,
 	})
 	if err != nil {
-		return machineURLResult{}, "", false
+		return machineURLResult{}, "", false, err
 	}
 	var env struct {
 		Preview struct {
@@ -139,9 +142,16 @@ func resolveServerPreviewURL(ctx context.Context, client daemonClient, row viewM
 		} `json:"preview"`
 	}
 	status, err := client.do(ctx, http.MethodPost, "/v1/preview/url", reqBody, &env)
-	if err != nil || status == http.StatusNotFound || strings.TrimSpace(env.Preview.URL) == "" {
-		// Older daemon or test stub without /v1/preview/url: fall back to local View resolution.
-		return machineURLResult{}, "", false
+	if err != nil {
+		// Fall back to local View synthesis ONLY when the daemon lacks /v1/preview/url.
+		// Propagate real daemon refusals (such as HTTP 422 SW_MACHINE_NOT_RUNNING) directly.
+		if status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented {
+			return machineURLResult{}, "", false, nil
+		}
+		return machineURLResult{}, "", false, refusedAt(err)
+	}
+	if status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented || strings.TrimSpace(env.Preview.URL) == "" {
+		return machineURLResult{}, "", false, nil
 	}
 	p := env.Preview
 	launch := p.URL
@@ -161,10 +171,16 @@ func resolveServerPreviewURL(ctx context.Context, client daemonClient, row viewM
 		res.URL = p.LaunchURL
 		res.TokenIncluded = true
 	}
-	return res, launch, true
+	return res, launch, true, nil
 }
 
 func resolveMachineURL(ctx context.Context, row viewMachine, port int, wantOpen, wantToken bool) (machineURLResult, string, error) {
+	if state := strings.TrimSpace(cmpOr(row.Observed, row.Fleet.State)); state != "" && state != "running" {
+		return machineURLResult{}, "", clierror.New(
+			"SW_MACHINE_NOT_RUNNING",
+			fmt.Sprintf("machine %q is not running (state: %s)", cmpOr(row.Fleet.Name, row.Machine), state),
+		)
+	}
 	provider := row.Fleet.Provider
 	if provider == "" {
 		if kind, _, ok := strings.Cut(row.Machine, "/"); ok {

@@ -69,11 +69,30 @@ func TestFleetMarksTheMachinesTheLedgerListsUnaccounted(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, line := range strings.Split(stdout, "\n") {
-		if strings.Contains(line, "int-9299") && !strings.Contains(line, "(unaccounted)") {
-			t.Fatalf("int-9299 is not marked unaccounted:\n%s", stdout)
+		if strings.Contains(line, "int-9299") {
+			if !strings.Contains(line, "(unaccounted)") {
+				t.Fatalf("int-9299 is not marked unaccounted:\n%s", stdout)
+			}
+			if strings.Contains(line, "this daemon") {
+				t.Fatalf("unaccounted int-9299 must not show OWNER 'this daemon':\n%s", stdout)
+			}
 		}
 		if strings.Contains(line, "int-9313") && strings.Contains(line, "(unaccounted)") {
 			t.Fatalf("int-9313 is marked unaccounted:\n%s", stdout)
+		}
+	}
+
+	// sw machine list must also surface (unaccounted) on unaccounted machines.
+	listOut, _, err := f.run(t, "machine", "list", "--no-color")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(listOut, "\n") {
+		if strings.Contains(line, "int-9299") && !strings.Contains(line, "(unaccounted)") {
+			t.Fatalf("sw machine list omitted (unaccounted) for int-9299:\n%s", listOut)
+		}
+		if strings.Contains(line, "int-9313") && strings.Contains(line, "(unaccounted)") {
+			t.Fatalf("sw machine list falsely marked accounted int-9313 as unaccounted:\n%s", listOut)
 		}
 	}
 }

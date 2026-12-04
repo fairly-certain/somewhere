@@ -373,3 +373,84 @@ func TestMachineURLUsesServerPreviewEndpoint(t *testing.T) {
 		t.Fatalf("stdout must not leak _token: %q", out.String())
 	}
 }
+
+func TestMachineURLAndOpenPropagateDaemon422NotRunningRefusal(t *testing.T) {
+	dir := t.TempDir()
+	socket := filepath.Join(dir, "d.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	daemonSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/daemon":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"view": "daemon", "cursor": "dmn_test:1:1",
+				"rows": []any{map[string]any{"current": map[string]any{"daemon": "dmn_test", "epoch": 1}}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/views/machines":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"view": "machines", "cursor": "dmn_test:1:1",
+				"coverage": []any{map[string]any{"source": "fake", "status": "checked", "freshness": "current", "complete": true}},
+				"rows": []any{map[string]any{
+					"source": "fake",
+					"current": map[string]any{
+						"machine":           "fake/stopped-box",
+						"provider_instance": "fake",
+						"observed":          "stopped",
+						"fleet": map[string]any{
+							"name":     "stopped-box",
+							"provider": "fake",
+							"state":    "stopped",
+						},
+					},
+				}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/preview/url":
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    "failed",
+					"reason":  "SW_MACHINE_NOT_RUNNING",
+					"message": "machine fake/stopped-box is stopped",
+				},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"rows": []any{}, "coverage": []any{}})
+		}
+	})}
+	go func() { _ = daemonSrv.Serve(listener) }()
+	t.Cleanup(func() { _ = daemonSrv.Close() })
+
+	// 1) sw machine url must propagate SW_MACHINE_NOT_RUNNING and print no URL.
+	var urlOut, urlErr bytes.Buffer
+	urlCmd := NewRootCommand(Dependencies{Out: &urlOut, ErrOut: &urlErr, DaemonSocket: socket, IntentDir: filepath.Join(dir, "intents")})
+	urlCmd.SetArgs([]string{"machine", "url", "fake/stopped-box"})
+	if err := urlCmd.Execute(); errorCode(err) != "SW_MACHINE_NOT_RUNNING" {
+		t.Fatalf("sw machine url expected SW_MACHINE_NOT_RUNNING, got err=%v stdout=%q", err, urlOut.String())
+	}
+	if strings.Contains(urlOut.String(), "sw.localhost") {
+		t.Fatalf("sw machine url must not fabricate a URL for a stopped machine: %q", urlOut.String())
+	}
+
+	// 2) sw open must also propagate SW_MACHINE_NOT_RUNNING and print no URL.
+	var openOut, openErr bytes.Buffer
+	openCmd := NewRootCommand(Dependencies{Out: &openOut, ErrOut: &openErr, DaemonSocket: socket, IntentDir: filepath.Join(dir, "intents")})
+	openCmd.SetArgs([]string{"open", "30000", "--machine", "fake/stopped-box"})
+	if err := openCmd.Execute(); errorCode(err) != "SW_MACHINE_NOT_RUNNING" {
+		t.Fatalf("sw open expected SW_MACHINE_NOT_RUNNING, got err=%v stdout=%q", err, openOut.String())
+	}
+	if strings.Contains(openOut.String(), "sw.localhost") {
+		t.Fatalf("sw open must not fabricate a URL for a stopped machine: %q", openOut.String())
+	}
+
+	// 3) Local fallback resolveMachineURL also refuses non-running machines.
+	_, _, err = resolveMachineURL(context.Background(), viewMachine{
+		Machine:  "fake/stopped-box",
+		Observed: "stopped",
+		Fleet:    dashboard.FleetMachine{Name: "stopped-box", Provider: "fake", State: "stopped"},
+	}, 30000, false, false)
+	if errorCode(err) != "SW_MACHINE_NOT_RUNNING" {
+		t.Fatalf("resolveMachineURL expected SW_MACHINE_NOT_RUNNING for stopped row, got %v", err)
+	}
+}

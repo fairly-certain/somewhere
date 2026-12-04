@@ -44,10 +44,10 @@ type SkippedKey struct {
 // replaced it. A file that still sets one loads, and the key is reported and skipped, so
 // an update never stops on a file the earlier build wrote.
 var retiredKeys = map[string]string{
-	"fleet.hosts":            "the SSH fleet collection is deleted; enroll each host's daemon with forge daemon enroll, and forge fleet lists the enrolled daemons' machines",
-	"fleet.tailnet":          "forged reaches the tailnet through the host's tailscaled only; the Go daemon's embedded tsnet node is deleted",
-	"fleet.memory_limit_mib": "it tuned the Go daemon's runtime, which is deleted; the Rust forged has no Go runtime to limit",
-	"fleet.gc_percent":       "it tuned the Go daemon's collector, which is deleted; the Rust forged has no Go runtime to tune",
+	"fleet.hosts":            "the SSH fleet collection is deleted; enroll each host's daemon with sw daemon enroll, and sw fleet lists the enrolled daemons' machines",
+	"fleet.tailnet":          "swd reaches the tailnet through the host's tailscaled only; the Go daemon's embedded tsnet node is deleted",
+	"fleet.memory_limit_mib": "it tuned the Go daemon's runtime, which is deleted; the Rust swd has no Go runtime to limit",
+	"fleet.gc_percent":       "it tuned the Go daemon's collector, which is deleted; the Rust swd has no Go runtime to tune",
 }
 
 // Err is the report as a typed error: SW_CONFIG_KEY_UNKNOWN, naming the key, the

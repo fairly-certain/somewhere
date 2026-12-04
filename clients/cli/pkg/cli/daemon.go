@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/user"
@@ -100,6 +101,7 @@ type daemonSetup struct {
 	// drives them without waiting; nil is the real clock.
 	now   func() time.Time
 	after func(time.Duration) <-chan time.Time
+	warn  io.Writer
 }
 
 func (s daemonSetup) timeNow() time.Time {
@@ -591,8 +593,15 @@ func (a systemdAgent) load(ctx context.Context) ([]string, bool, error) {
 }
 
 func (a systemdAgent) stop(ctx context.Context) error {
-	if _, err := a.s.systemctl(ctx, "stop", daemonServiceUnit); err != nil {
-		return clierror.New("SW_DAEMON_INSTALL_FAILED", "systemctl --user stop "+daemonServiceUnit+" failed").WithCause(err)
+	if _, stderr, err := a.s.systemctlOutput(ctx, "stop", daemonServiceUnit); err != nil {
+		if isSystemdUserBusUnavailable(stderr, err) {
+			return nil
+		}
+		msg := "systemctl --user stop " + daemonServiceUnit + " failed"
+		if stderr != "" {
+			msg += ": " + stderr
+		}
+		return clierror.New("SW_DAEMON_INSTALL_FAILED", msg).WithCause(err)
 	}
 	return nil
 }
@@ -612,8 +621,18 @@ func (a systemdAgent) unload(ctx context.Context) ([]string, error) {
 			return removed, err
 		}
 	}
-	if _, err := a.s.systemctl(ctx, "daemon-reload"); err != nil {
-		return removed, clierror.New("SW_DAEMON_UNINSTALL_FAILED", "systemctl --user daemon-reload failed").WithCause(err)
+	if _, stderr, err := a.s.systemctlOutput(ctx, "daemon-reload"); err != nil {
+		if isSystemdUserBusUnavailable(stderr, err) {
+			if a.s.warn != nil {
+				_, _ = fmt.Fprintf(a.s.warn, "sw: systemd user bus is unavailable; removed unit files without daemon-reload (on headless hosts run `%s --foreground`, or enable user lingering with `loginctl enable-linger $USER`)\n", a.s.link())
+			}
+			return removed, nil
+		}
+		msg := "systemctl --user daemon-reload failed"
+		if stderr != "" {
+			msg += ": " + stderr
+		}
+		return removed, clierror.New("SW_DAEMON_UNINSTALL_FAILED", msg).WithCause(err)
 	}
 	return removed, nil
 }

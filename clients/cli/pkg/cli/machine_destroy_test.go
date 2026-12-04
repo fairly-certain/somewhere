@@ -3,13 +3,16 @@ package cli
 import (
 	"bytes"
 	"errors"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
 )
 
 func runGuestProbeAgainstHome(t *testing.T, guestHome string, customPath string) func(map[string]any) (int, string, string, *contract.ErrorDetail) {
@@ -618,4 +621,32 @@ func TestMachineDestroyFailClosedEdgeCases(t *testing.T) {
 			t.Fatalf("expected dirty-repository for myproj, got:\n%s", stdout)
 		}
 	})
+}
+
+func TestMachineDestroySurfacesApprovalRequiredFromSafetyProbeDirectly(t *testing.T) {
+	f := newFakeForged(t)
+	f.asking = true
+	f.rows[3].Observed = "running"
+	f.rows[3].Fleet.State = "running"
+	f.capabilities = append(f.capabilities, capability.MachineExecV1, capability.MachineStopV1, capability.MachineDeleteV1)
+	props, _ := f.document["properties"].(map[string]any)
+	props["argv"] = map[string]any{"type": "array"}
+	props["timeout_seconds"] = map[string]any{"type": "integer"}
+	digest, err := kernel.DigestOf(f.document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.schema = string(digest)
+	f.extraHandler = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/v1/views/claims" {
+			f.write(w, http.StatusOK, map[string]any{"view": "claims", "cursor": f.authority + ":1:9", "rows": []any{}, "coverage": []any{}})
+			return true
+		}
+		return false
+	}
+
+	stdout, stderr, err := f.run(t, "--non-interactive", "machine", "destroy", "int-7536", "--yes")
+	if errorCode(err) != "SW_APPROVAL_REQUIRED" {
+		t.Fatalf("expected SW_APPROVAL_REQUIRED directly (not wrapped as SW_MACHINE_UNSAFE), got: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+	}
 }

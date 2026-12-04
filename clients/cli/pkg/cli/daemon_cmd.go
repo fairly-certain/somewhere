@@ -77,6 +77,7 @@ func newDaemonUninstallCommand(options *globalOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			setup.warn = cmd.ErrOrStderr()
 			removed, err := setup.uninstall(cmd.Context())
 			if err != nil {
 				return err

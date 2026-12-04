@@ -185,14 +185,21 @@ func (c daemonClient) followAnsweringPlan(ctx context.Context, id, authority str
 		if !errors.Is(err, errAsked) {
 			return settled, err
 		}
-		// When a composite parent Operation (such as machine.create.v1 / sw up) emits a
-		// wait entry while blocking on a child stage's Decision ask, resolve the actual
-		// asking child Operation from the decisions View so prompts and SW_APPROVAL_REQUIRED
-		// hints always name the child Operation ID rather than the parent.
+		// When a composite parent Operation (such as machine.create.v1 / machine.revert.v1)
+		// emits a wait entry while blocking on a child stage's Decision ask — or when a fresh
+		// `sw operation follow` replays an already-answered parent wait entry while the parent
+		// is Waiting on a running child — consult the decisions View so prompts and
+		// SW_APPROVAL_REQUIRED hints always name the live asking Operation rather than a stale
+		// resolved parent decision.
 		if awaiting.operation == id {
-			if childRow, hasChild, hasRoot := c.findPendingAskForTree(ctx, id, handled); hasChild && !hasRoot {
+			childRow, hasChild, hasRoot, viewOK := c.findPendingAskForTree(ctx, id, handled)
+			switch {
+			case hasChild && !hasRoot:
 				awaiting = waitingAttempt{operation: childRow.Operation, key: childRow.AnswerKey}
 				interaction = childRow.Interaction
+			case viewOK && !hasRoot && !hasChild && interaction == nil:
+				handled[awaiting] = true
+				continue
 			}
 		}
 		handled[awaiting] = true

@@ -118,7 +118,10 @@ func newOpenCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				return executeOpenForward(cmd, options, access, row, resolvedPort, listenHost, listenPort, cmd.Flags().Changed("listen-port"), key, noWait)
 			}
 
-			result, launchURL, usedServer := resolveServerPreviewURL(cmd.Context(), access.client, row, resolvedPort, includeTok)
+			result, launchURL, usedServer, err := resolveServerPreviewURL(cmd.Context(), access.client, row, resolvedPort, includeTok)
+			if err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
 			if !usedServer {
 				result, launchURL, err = resolveMachineURL(cmd.Context(), row, resolvedPort, openBrowser, includeTok)
 				if err != nil {

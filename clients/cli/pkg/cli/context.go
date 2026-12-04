@@ -1,15 +1,20 @@
 package cli
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"text/tabwriter"
+	"time"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/role"
 	"github.com/spf13/cobra"
 )
@@ -67,7 +72,7 @@ func loadContextConfig(options *globalOptions) (config.Config, error) {
 	return config.Load(opts)
 }
 
-func newContextCommand(options *globalOptions) *cobra.Command {
+func newContextCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:         "context",
 		Short:       "List, switch, create, and inspect Somewhere workspace contexts",
@@ -76,11 +81,45 @@ func newContextCommand(options *globalOptions) *cobra.Command {
 	}
 	cmd.AddCommand(
 		newContextListCommand(options),
-		newContextUseCommand(options),
-		newContextCreateCommand(options),
+		newContextUseCommand(options, daemon),
+		newContextCreateCommand(options, daemon),
 		newContextStatusCommand(options),
 	)
 	return cmd
+}
+
+// refreshDaemonContextsBestEffort asks a running swd to re-observe config.toml via
+// host.contexts.observe.v1 so its live AllowedContexts allow-list immediately includes
+// newly created or activated contexts without restarting swd. Silently skips when swd
+// is offline so offline context management still succeeds.
+func refreshDaemonContextsBestEffort(ctx context.Context, daemon daemonPaths) {
+	socket := daemon.socket
+	if socket == "" {
+		socket = contract.DefaultSocket()
+	}
+	if _, err := os.Stat(socket); err != nil {
+		return
+	}
+	intents := daemon.intents
+	if intents == "" {
+		intents = defaultIntentDir()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	refreshCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	access := newDaemonAccess(socket, intents, io.Discard)
+	access.client.retry = 0
+	key, err := newIntentKey()
+	if err != nil {
+		return
+	}
+	op, _, authority, err := access.submitRoot(refreshCtx, capability.HostContextsObserveV1, key, false, map[string]any{})
+	if err != nil || terminal(op.State) {
+		return
+	}
+	_, _ = followWithApproval(refreshCtx, nil, access.client, op.ID, authority, nil)
 }
 
 func newContextListCommand(options *globalOptions) *cobra.Command {
@@ -155,7 +194,7 @@ func newContextListCommand(options *globalOptions) *cobra.Command {
 	}
 }
 
-func newContextUseCommand(options *globalOptions) *cobra.Command {
+func newContextUseCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	return &cobra.Command{
 		Use:         "use <name>",
 		Short:       "Persist the active workspace context in <config_dir>/active-context",
@@ -183,6 +222,7 @@ func newContextUseCommand(options *globalOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			refreshDaemonContextsBestEffort(cmd.Context(), daemon)
 			if structured(options.format) {
 				return encodeOutput(cmd.OutOrStdout(), options.format, map[string]string{
 					"context": name,
@@ -195,7 +235,7 @@ func newContextUseCommand(options *globalOptions) *cobra.Command {
 	}
 }
 
-func newContextCreateCommand(options *globalOptions) *cobra.Command {
+func newContextCreateCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	var (
 		blueprint         string
 		directory         string
@@ -232,6 +272,7 @@ func newContextCreateCommand(options *globalOptions) *cobra.Command {
 			if err := config.CreateContext(configPath, name, ctxCfg, setDefault); err != nil {
 				return err
 			}
+			refreshDaemonContextsBestEffort(cmd.Context(), daemon)
 			if structured(options.format) {
 				return encodeOutput(cmd.OutOrStdout(), options.format, map[string]any{
 					"name":        name,
