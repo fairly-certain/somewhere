@@ -351,12 +351,17 @@ type reportedArtifactRecord struct {
 //   - For local in-place runs (localInplace), every declared artifact must exist
 //     as a readable regular file inside baseDir without traversal.
 func verifyRunArtifacts(settled contract.Operation, declared []string, baseDir string, localInplace bool) ([]string, error) {
+	verified, _, err := verifyRunArtifactsWithOptions(settled, declared, baseDir, localInplace, false)
+	return verified, err
+}
+
+func verifyRunArtifactsWithOptions(settled contract.Operation, declared []string, baseDir string, localInplace, allowDigestOnly bool) ([]string, []string, error) {
 	allowed := make(map[string]bool, len(declared))
 	cleanDeclared := make([]string, 0, len(declared))
 	for _, d := range declared {
 		norm, err := normalizeDeclaredArtifactPath(d)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if !allowed[norm] {
 			allowed[norm] = true
@@ -369,25 +374,25 @@ func verifyRunArtifacts(settled contract.Operation, declared []string, baseDir s
 		if raw, exists := extractReportedWorkloadArtifacts(*settled.Result); exists {
 			items, ok := raw.([]any)
 			if !ok {
-				return nil, clierror.New("SW_RUN_ARTIFACT_INVALID", "daemon returned malformed artifacts list")
+				return nil, nil, clierror.New("SW_RUN_ARTIFACT_INVALID", "daemon returned malformed artifacts list")
 			}
 			for _, item := range items {
 				m, ok := item.(map[string]any)
 				if !ok {
-					return nil, clierror.New("SW_RUN_ARTIFACT_INVALID", "daemon returned malformed artifact entry")
+					return nil, nil, clierror.New("SW_RUN_ARTIFACT_INVALID", "daemon returned malformed artifact entry")
 				}
 				rel, _ := m["path"].(string)
 				norm, err := normalizeDeclaredArtifactPath(rel)
 				if err != nil {
-					return nil, clierror.New("SW_RUN_ARTIFACT_UNDECLARED", fmt.Sprintf("rejected unsafe artifact path %q: %v", rel, err))
+					return nil, nil, clierror.New("SW_RUN_ARTIFACT_UNDECLARED", fmt.Sprintf("rejected unsafe artifact path %q: %v", rel, err))
 				}
 				if !allowed[norm] {
-					return nil, clierror.New("SW_RUN_ARTIFACT_UNDECLARED", fmt.Sprintf("artifact %q was not declared in workload artifacts", rel))
+					return nil, nil, clierror.New("SW_RUN_ARTIFACT_UNDECLARED", fmt.Sprintf("artifact %q was not declared in workload artifacts", rel))
 				}
 				wantRaw, _ := m["sha256"].(string)
 				cleanWant := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(wantRaw), "sha256:"))
 				if !isValidSHA256Hex(cleanWant) {
-					return nil, clierror.New("SW_RUN_ARTIFACT_DIGEST", fmt.Sprintf("artifact %q is missing a valid SHA-256 digest", rel))
+					return nil, nil, clierror.New("SW_RUN_ARTIFACT_DIGEST", fmt.Sprintf("artifact %q is missing a valid SHA-256 digest", rel))
 				}
 				rec := reportedArtifactRecord{sha256Hex: cleanWant}
 				if b64, hasB64 := m["content_base64"].(string); hasB64 {
@@ -400,7 +405,7 @@ func verifyRunArtifacts(settled contract.Operation, declared []string, baseDir s
 	}
 
 	if len(cleanDeclared) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	absBase := strings.TrimSpace(baseDir)
@@ -408,46 +413,52 @@ func verifyRunArtifacts(settled contract.Operation, declared []string, baseDir s
 		var err error
 		absBase, err = os.Getwd()
 		if err != nil {
-			return nil, clierror.New("SW_RUN_ARTIFACT_MISSING", "cannot resolve artifact base directory").WithCause(err)
+			return nil, nil, clierror.New("SW_RUN_ARTIFACT_MISSING", "cannot resolve artifact base directory").WithCause(err)
 		}
 	}
 	absBase, err := filepath.Abs(absBase)
 	if err != nil {
-		return nil, clierror.New("SW_RUN_ARTIFACT_MISSING", "cannot resolve artifact base directory").WithCause(err)
+		return nil, nil, clierror.New("SW_RUN_ARTIFACT_MISSING", "cannot resolve artifact base directory").WithCause(err)
 	}
 	root, err := os.OpenRoot(absBase)
 	if err != nil {
-		return nil, clierror.New("SW_RUN_ARTIFACT_MISSING", "cannot open artifact base directory").WithCause(err)
+		return nil, nil, clierror.New("SW_RUN_ARTIFACT_MISSING", "cannot open artifact base directory").WithCause(err)
 	}
 	defer func() { _ = root.Close() }()
 
 	verified := make([]string, 0, len(cleanDeclared))
+	var digestOnly []string
 	for _, rel := range cleanDeclared {
 		rec, hasRec := reported[rel]
 		if !localInplace && !hasRec {
-			return nil, clierror.New("SW_RUN_ARTIFACT_DIGEST", fmt.Sprintf("daemon omitted expected SHA-256 artifact record for declared artifact %q", rel))
+			return nil, nil, clierror.New("SW_RUN_ARTIFACT_DIGEST", fmt.Sprintf("daemon omitted expected SHA-256 artifact record for declared artifact %q", rel))
 		}
 		targetPath := filepath.Join(absBase, filepath.FromSlash(rel))
 		checkRel, err := filepath.Rel(absBase, targetPath)
 		if err != nil || checkRel == ".." || strings.HasPrefix(checkRel, ".."+string(filepath.Separator)) {
-			return nil, clierror.New("SW_RUN_ARTIFACT_UNDECLARED", fmt.Sprintf("artifact %q escapes workspace root", rel))
+			return nil, nil, clierror.New("SW_RUN_ARTIFACT_UNDECLARED", fmt.Sprintf("artifact %q escapes workspace root", rel))
 		}
 		if err := checkArtifactPathComponentsNoSymlinks(absBase, rel); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if !localInplace && rec.hasContent {
 			if err := materializeVerifiedArtifactInRoot(root, rel, rec); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			verified = append(verified, rel)
 			continue
 		}
+		if !localInplace && allowDigestOnly {
+			digestOnly = append(digestOnly, rel)
+			verified = append(verified, rel)
+			continue
+		}
 		if err := readVerifiedArtifactInRoot(root, rel, hasRec, rec.sha256Hex); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		verified = append(verified, rel)
 	}
-	return verified, nil
+	return verified, digestOnly, nil
 }
 
 func normalizeDeclaredArtifactPath(raw string) (string, error) {

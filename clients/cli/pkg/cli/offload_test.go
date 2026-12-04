@@ -422,6 +422,42 @@ workloads:
 	if _, _, err := runCLIWithFake(t, fArt, &devHybridRunner{}, "offload", "run", "--preserve", "target", "--", "echo", "hi"); err == nil {
 		t.Fatal("expected removed --preserve flag to be rejected")
 	}
+
+	// 7. Digest-only remote artifacts (exceeding the daemon's 256 KiB inline limit) succeed with a stderr note instead of failing with SW_RUN_ARTIFACT_MISSING.
+	digestOnlyDir := filepath.Join(t.TempDir(), "digest-only")
+	fDigestOnly := setupComputeFakeForged(t)
+	fDigestOnly.flatResult = func(op *contract.Operation) (map[string]any, bool) {
+		switch op.Capability {
+		case capability.OffloadRunV1:
+			return map[string]any{
+				"decision":      "remote",
+				"instance":      "boat-dev",
+				"billing_model": "included_pool",
+				"released":      true,
+				"output_artifacts": []any{
+					map[string]any{
+						"path":   "target/release/swd",
+						"sha256": "sha256:" + hex.EncodeToString(sum[:]),
+					},
+				},
+			}, true
+		default:
+			return nil, false
+		}
+	}
+	_, stderrDigest, err := runCLIWithFake(
+		t, fDigestOnly, &devHybridRunner{},
+		"offload", "run", "--pull", "target/release/swd", "--dest", digestOnlyDir, "--allow-payg", "-o", "json", "--", "echo", "hi",
+	)
+	if err != nil {
+		t.Fatalf("digest-only remote artifact should succeed, got err=%v", err)
+	}
+	if !strings.Contains(stderrDigest, "target/release/swd") || !strings.Contains(stderrDigest, "digest only") {
+		t.Fatalf("expected stderr note for digest-only artifact, got %q", stderrDigest)
+	}
+	if _, statErr := os.Stat(filepath.Join(digestOnlyDir, "target", "release", "swd")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("digest-only artifact should not be fabricated on disk, statErr=%v", statErr)
+	}
 }
 
 func TestSettledFlatResultAndComputeBriefRowDecoding(t *testing.T) {

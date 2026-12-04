@@ -262,8 +262,12 @@ func executeOffloadRun(cmd *cobra.Command, daemon daemonPaths, r runner.Runner, 
 					return offloadRunResult{}, clierror.New("SW_RUN_ARTIFACT_MISSING", "cannot create artifact destination directory").WithCause(err)
 				}
 			}
-			if _, err := verifyRunArtifacts(settled, p.artifacts, dest, false); err != nil {
+			_, digestOnly, err := verifyRunArtifactsWithOptions(settled, p.artifacts, dest, false, true)
+			if err != nil {
 				return offloadRunResult{}, err
+			}
+			for _, rel := range digestOnly {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "note: artifact %s verified remotely (digest only; not pulled into %s)\n", rel, dest)
 			}
 		}
 		out.Strategy = p.strategy
