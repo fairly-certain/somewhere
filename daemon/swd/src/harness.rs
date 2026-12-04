@@ -158,6 +158,26 @@ struct KillHook {
     providers: Providers,
 }
 
+fn write_kept(path: &std::path::Path, kept: &mut Kept, providers: &Providers) {
+    kept.machines = locked(providers)
+        .iter()
+        .map(|(id, fake)| (id.clone(), fake.resources()))
+        .collect();
+    match serde_json::to_vec(kept) {
+        Ok(text) =>
+        {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "debt(files): the harness keeps its world across restarts and kills"
+            )]
+            if let Err(error) = std::fs::write(path, text) {
+                tracing::error!(%error, "the harness could not keep its world");
+            }
+        }
+        Err(error) => tracing::error!(%error, "the harness could not keep its world"),
+    }
+}
+
 impl sw_kernel::faults::FaultHook for KillHook {
     fn at(&mut self, boundary: &sw_kernel::faults::Boundary) -> sw_kernel::faults::FaultAction {
         let matched = self.kills.iter().enumerate().find(|(i, k)| {
@@ -169,23 +189,7 @@ impl sw_kernel::faults::FaultHook for KillHook {
             return sw_kernel::faults::FaultAction::Continue;
         };
         self.kept.fired.push(i);
-        self.kept.machines = locked(&self.providers)
-            .iter()
-            .map(|(id, fake)| (id.clone(), fake.resources()))
-            .collect();
-        match serde_json::to_vec(&self.kept) {
-            Ok(text) =>
-            {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "debt(files): the harness keeps its world before the kill"
-                )]
-                if let Err(error) = std::fs::write(&self.path, text) {
-                    tracing::error!(%error, "the harness could not keep its world before the kill");
-                }
-            }
-            Err(error) => tracing::error!(%error, "the harness could not keep its world"),
-        }
+        write_kept(&self.path, &mut self.kept, &self.providers);
         tracing::warn!(capability = %boundary.capability, after = %boundary.after, seq = boundary.seq.get(), "harness.kill");
         // A process loss: nothing more is written or answered, as SIGKILL leaves it. The
         // transaction that reached the boundary is durable; the evaluation starts the
@@ -554,6 +558,17 @@ impl Extras for Harness {
 
     fn pipeline_override(&self) -> Option<crate::pipelines::PipelineOverride> {
         Some(self.pipelines.clone())
+    }
+
+    /// Persist fake provider machines and Generations into `harness-kept.json` on clean
+    /// shutdown (SIGTERM / give-way) so restarting `swd-harness` on the same `--store` preserves
+    /// the provider world just as a fault-kill restart does.
+    fn on_exit(&self, _exit: &sw_core::Exit) {
+        if locked(&self.providers).is_empty() {
+            return;
+        }
+        let mut kept = self.kept.clone();
+        write_kept(&Self::kept_path(&self.store), &mut kept, &self.providers);
     }
 
     /// The control routes, and [`READY`] on standard error: the root asks for them once the
@@ -1086,5 +1101,107 @@ async fn write_entry(State(control): State<Control>, Json(body): Json<NewerEntry
     ) {
         Ok(seq) => (StatusCode::OK, Json(json!({"seq": seq.get()}))),
         Err(e) => refused(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sw_compute::{
+        Deps, InstanceConfig, InstanceId, LifecycleAction, MachineState, OperationContext,
+        ProviderKind, SystemClock, TransitionRequest,
+    };
+
+    #[tokio::test]
+    async fn clean_exit_persists_harness_kept_world_and_next_harness_restores_generation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = dir.path().join("swd.db");
+        let config = dir.path().join("forge.yaml");
+        std::fs::write(&config, "").expect("config");
+
+        let build_fake = |harness: &Harness| {
+            let kinds = harness.kinds().expect("kinds");
+            let factory = kinds.into_iter().next().expect("fake factory");
+            let deps = Deps {
+                clock: Arc::new(SystemClock),
+                process: None,
+                http: None,
+                secrets: None,
+            };
+            let inst_cfg = InstanceConfig {
+                id: InstanceId::new("fake").expect("id"),
+                kind: ProviderKind::new("fake").expect("kind"),
+                configuration: json!({"resources": [{"name": "int-9313"}]}),
+            };
+            let instance = (factory.build)(&factory, &inst_cfg, &deps).expect("build fake");
+            let fake = locked(&harness.providers)
+                .get("fake")
+                .cloned()
+                .expect("fake registered");
+            (instance, fake)
+        };
+
+        // Day 1: wake machine to Running at Generation 2, then exit cleanly (SIGTERM / GaveWay).
+        let day1 = Harness::new(store.clone(), &config);
+        let (inst1, fake1) = build_fake(&day1);
+        let initial = fake1
+            .resources()
+            .into_iter()
+            .find(|r| r.name == "int-9313")
+            .expect("seeded int-9313");
+        assert_eq!(initial.state, MachineState::Stopped);
+        let attempt = sw_kernel::faults::attempt(
+            sw_kernel::OperationId::from_parts(Timestamp::UNIX_EPOCH, 1),
+            sw_kernel::RestartCount::ZERO,
+            1,
+        );
+        let op = OperationContext::new(
+            attempt,
+            sw_kernel::DaemonIdentity::alone(sw_kernel::DaemonId::from_parts(
+                Timestamp::UNIX_EPOCH,
+                1,
+            )),
+            sw_kernel::CapabilityName::new("machine.start.v1").expect("cap"),
+            None,
+        );
+        inst1
+            .lifecycle
+            .as_ref()
+            .expect("lifecycle")
+            .transition(
+                &op,
+                TransitionRequest {
+                    resource: initial.name.clone(),
+                    action: LifecycleAction::Start,
+                    generation: Some(initial.generation),
+                },
+            )
+            .await
+            .expect("start int-9313");
+
+        let before = fake1.resources();
+        let before_row = before
+            .iter()
+            .find(|r| r.name == "int-9313")
+            .expect("int-9313");
+        assert_eq!(before_row.state, MachineState::Running);
+        assert!(before_row.generation.0 >= 2);
+
+        day1.on_exit(&sw_core::Exit::GaveWay);
+        assert!(
+            Harness::kept_path(&store).is_file(),
+            "clean exit must persist harness-kept.json"
+        );
+
+        // Day 2: new Harness on the same store restores Running state and exact Generation.
+        let day2 = Harness::new(store.clone(), &config);
+        let (_inst2, fake2) = build_fake(&day2);
+        let after = fake2.resources();
+        let after_row = after
+            .iter()
+            .find(|r| r.name == "int-9313")
+            .expect("int-9313");
+        assert_eq!(after_row.state, MachineState::Running);
+        assert_eq!(after_row.generation, before_row.generation);
     }
 }

@@ -22,6 +22,7 @@ use sw_compute::{
 use sw_family_machines::stages::{
     Deleted, LifecycleKind, LifecycleRequest, Provisioner, Stage, StageLookup, StageReport,
 };
+use sw_family_machines::{META_LEASE_UNTIL, META_REAP_ACTION};
 use sw_kernel::EffectFuture;
 use sw_provider_fake::{Fake, World};
 
@@ -107,7 +108,18 @@ fn report(world: &mut World<'_>, request: &LifecycleRequest, stage: Stage) -> Ma
     result.insert("database".into(), json!("inherited"));
     match stage {
         Stage::Machine => {
-            world.make_running(&request.machine);
+            let mut metadata = request.metadata.clone();
+            if let Some(lease) = request.lease_until {
+                metadata
+                    .entry(META_LEASE_UNTIL.to_owned())
+                    .or_insert_with(|| lease.to_string());
+            }
+            if let Some(reap_action) = request.reap_action {
+                metadata
+                    .entry(META_REAP_ACTION.to_owned())
+                    .or_insert_with(|| reap_action.as_str().to_owned());
+            }
+            world.make_running_with_metadata(&request.machine, metadata);
             result.insert("action".into(), json!("copied-stored-disk"));
         }
         Stage::Credentials => {
@@ -285,5 +297,86 @@ impl Provisioner for Lifecycle {
 
     fn absent<'a>(&'a self, machine: &'a str) -> EffectFuture<'a, Result<bool, ProviderError>> {
         Box::pin(async move { Ok(!self.fake.world().holds(machine)) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sw_compute::{Deps, InstanceConfig, InstanceId, ProviderKind, ReapAction, SystemClock};
+
+    #[test]
+    fn stage_machine_forwards_metadata_lease_until_and_reap_action_to_fake_world() {
+        let holder: Arc<Mutex<Option<Fake>>> = Arc::default();
+        let captured = holder.clone();
+        let factory = sw_provider_fake::factory_with(Arc::new(move |_id, fake| {
+            *captured.lock().unwrap() = Some(fake.clone());
+        }))
+        .expect("fake factory");
+        let deps = Deps {
+            clock: Arc::new(SystemClock),
+            process: None,
+            http: None,
+            secrets: None,
+        };
+        let cfg = InstanceConfig {
+            id: InstanceId::new("fake").expect("id"),
+            kind: ProviderKind::new("fake").expect("kind"),
+            configuration: json!({"resources": [{"name": "seed"}]}),
+        };
+        let _instance = (factory.build)(&factory, &cfg, &deps).expect("build fake");
+        let fake = holder.lock().unwrap().clone().expect("fake");
+
+        let lease: jiff::Timestamp = "2026-11-07T10:00:00Z".parse().expect("ts");
+        let mut metadata = BTreeMap::new();
+        metadata.insert("sw.managed".into(), "true".into());
+        metadata.insert(
+            "sw.owner_daemon".into(),
+            "dmn_01M6TKTQ70000000000000000DEAD".into(),
+        );
+        let request = LifecycleRequest {
+            machine: "created-1".into(),
+            operation: LifecycleKind::Create,
+            branch: None,
+            from: None,
+            seed: None,
+            resource_profile: None,
+            memory_mib: None,
+            offline: false,
+            no_credentials: false,
+            no_agent_credentials: false,
+            refresh_db: false,
+            resume: false,
+            repair: false,
+            metadata,
+            lease_until: Some(lease),
+            reap_action: Some(ReapAction::Delete),
+        };
+
+        let mut world = fake.world();
+        let _ = report(&mut world, &request, Stage::Machine);
+        drop(world);
+
+        let resources = fake.resources();
+        let created = resources
+            .iter()
+            .find(|r| r.name == "created-1")
+            .expect("created-1 in fake world");
+        assert_eq!(
+            created.metadata.get("sw.managed").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            created.metadata.get("sw.owner_daemon").map(String::as_str),
+            Some("dmn_01M6TKTQ70000000000000000DEAD")
+        );
+        assert_eq!(
+            created.metadata.get(META_LEASE_UNTIL).map(String::as_str),
+            Some("2026-11-07T10:00:00Z")
+        );
+        assert_eq!(
+            created.metadata.get(META_REAP_ACTION).map(String::as_str),
+            Some("delete")
+        );
     }
 }

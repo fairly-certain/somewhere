@@ -117,6 +117,9 @@ pub trait Extras {
         None
     }
 
+    /// Called on clean daemon exit (`Exit::GaveWay` / `Exit::Stopped`) before returning.
+    fn on_exit(&self, _exit: &Exit) {}
+
     /// Whether the daemon follows the recurring reads of the work VPN gateway and its
     /// checklist, given whether the configuration names `vpn.placement`. The harness follows
     /// them only when it does, so a gate never reaches a real gateway.
@@ -886,6 +889,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
     if bound_here && let Err(error) = std::fs::remove_file(&paths.socket) {
         tracing::warn!(%error, socket = %paths.socket.display(), "the socket was not removed");
     }
+    extras.on_exit(&exit);
     tracing::info!(exit = ?exit, "daemon.exit");
     Ok(exit)
 }
