@@ -5,6 +5,7 @@ import {
   SW_META_INSTANCE,
   SW_META_MANAGED,
   formatEconomicsSummary,
+  OutcomeUnknown,
   type HttpResponse,
   type Net,
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
@@ -243,6 +244,111 @@ describe("instabox provider", () => {
       expect(page.resources).toEqual([]);
       expect(page.coverage).toMatchObject([{ scope: "inventory", status: "unavailable", complete: false }]);
       expect(page.coverage[0]?.detail).toBeTruthy();
+    }
+  });
+
+  test("G08 & G07: 5xx and truncated 2xx/202 write and exec bodies throw OutcomeUnknown", async () => {
+    const rawResp = (status: number, text: string): HttpResponse => ({
+      status,
+      headers: [],
+      body: new TextEncoder().encode(text),
+      text: () => text,
+      json: <T>() => JSON.parse(text) as T,
+      header: () => undefined,
+    });
+    const stoppedMachine = {
+      id: "mc_stop",
+      name: "m-stop",
+      state: "stopped",
+      metadata: { [SW_META_INSTANCE]: INSTANCE, "sw.name": "m-stop" },
+    };
+    const runningMachine = {
+      id: "mc_run",
+      name: "m-run",
+      state: "running",
+      metadata: { [SW_META_INSTANCE]: INSTANCE, "sw.name": "m-run" },
+    };
+
+    let faultMode: "500" | "503" | "truncated" = "500";
+    const net = {
+      async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+        if (req.method === "GET" && req.path.startsWith("/v1/machines")) {
+          return rawResp(200, JSON.stringify({ machines: [stoppedMachine, runningMachine] }));
+        }
+        if (req.method === "GET" && req.path === "/v1/usage") {
+          return rawResp(200, JSON.stringify({ machines: 2, limits: { maxMachines: 100 } }));
+        }
+        if (faultMode === "500") return rawResp(500, '{"error":{"message":"internal error"}}');
+        if (faultMode === "503") return rawResp(503, '{"error":{"message":"service unavailable"}}');
+        return rawResp(req.path.endsWith("/exec") ? 200 : 202, '{"id":"op_1","state":');
+      },
+    } as unknown as Net;
+
+    const app = createInstaboxProvider({ apiBase: DEFAULT_INSTABOX_API_BASE, operationPollMs: 0 });
+    const inst = await app.spec.configure({}, { instance: INSTANCE, clock, net });
+
+    for (const m of ["500", "503", "truncated"] as const) {
+      faultMode = m;
+      await expect(inst.allocate!({ ...cx(`k-alloc-${m}`), metadata: {} }, { name: "m-new", spec: {} })).rejects.toBeInstanceOf(OutcomeUnknown);
+      await expect(inst.delete!(cx(`k-del-${m}`), { id: "mc_stop", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
+      await expect(inst.start!(cx(`k-start-${m}`), { resource: "m-stop", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
+      await expect(inst.stop!(cx(`k-stop-${m}`), { resource: "m-run", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
+      await expect(inst.capture!(cx(`k-cap-${m}`), { resource: "m-stop", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
+      await expect(inst.restore!(cx(`k-res-${m}`), { capture: `${INSTANCE}::sn_1`, into: { new: { name: "m-rest", spec: {} } } })).rejects.toBeInstanceOf(OutcomeUnknown);
+      if (m !== "truncated") {
+        await expect(inst.retire!(cx(`k-ret-${m}`), { capture: `${INSTANCE}::sn_1`, resource: "m-stop" })).rejects.toBeInstanceOf(OutcomeUnknown);
+      }
+      await expect(
+        inst.run!(
+          cx(`k-exec-${m}`),
+          { machine: "m-run", argv: ["true"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" },
+          { stdout: async () => {}, stderr: async () => {}, truncated: () => {} },
+        ),
+      ).rejects.toBeInstanceOf(OutcomeUnknown);
+    }
+  });
+
+  test("G06: run() rejects missing/null/non-integer exitCode with OutcomeUnknown", async () => {
+    const rawResp = (status: number, body: unknown): HttpResponse => {
+      const text = JSON.stringify(body);
+      return {
+        status,
+        headers: [],
+        body: new TextEncoder().encode(text),
+        text: () => text,
+        json: <T>() => JSON.parse(text) as T,
+        header: () => undefined,
+      };
+    };
+    const runningMachine = {
+      id: "mc_run",
+      name: "m-run",
+      state: "running",
+      metadata: { [SW_META_INSTANCE]: INSTANCE, "sw.name": "m-run" },
+    };
+    const app = createInstaboxProvider({ apiBase: DEFAULT_INSTABOX_API_BASE, operationPollMs: 0 });
+    for (const badBody of [
+      { stdout: "", stderr: "", timedOut: false, truncated: false },
+      { stdout: "", stderr: "", exitCode: null, timedOut: false, truncated: false },
+      { stdout: "", stderr: "", exitCode: "0", timedOut: false, truncated: false },
+      { stdout: "", stderr: "", exitCode: 1.5, timedOut: false, truncated: false },
+    ]) {
+      const net = {
+        async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+          if (req.method === "GET" && req.path.startsWith("/v1/machines")) {
+            return rawResp(200, { machines: [runningMachine] });
+          }
+          return rawResp(200, badBody);
+        },
+      } as unknown as Net;
+      const inst = await app.spec.configure({}, { instance: INSTANCE, clock, net });
+      await expect(
+        inst.run!(
+          cx("k-bad-exit"),
+          { machine: "m-run", argv: ["true"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" },
+          { stdout: async () => {}, stderr: async () => {}, truncated: () => {} },
+        ),
+      ).rejects.toBeInstanceOf(OutcomeUnknown);
     }
   });
 });

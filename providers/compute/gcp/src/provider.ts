@@ -13,8 +13,10 @@ import {
   ForgeAlchemyStateStore,
   FoundResult,
   inferResidencyFromRegion,
+  invalidUpstreamEnvelope,
   NetError,
   OutcomeUnknown,
+  parseUpstreamJson,
   Reason,
   Refusal,
   State,
@@ -237,13 +239,31 @@ function gceInstanceToResource(inst: GceInstance): Resource {
 
 function parseGceError(res: HttpResponse): { reason?: string; message: string } {
   try {
-    const body = res.json<GceErrorBody>();
+    const body = JSON.parse(res.text()) as GceErrorBody;
     const reason = body.error?.errors?.[0]?.reason ?? body.reason;
     const message = body.error?.message ?? body.message ?? `HTTP ${res.status}`;
     return { reason, message };
   } catch {
     return { message: res.text() || `HTTP ${res.status}` };
   }
+}
+
+function parseGceOperation(res: HttpResponse, action: Action, resource?: string): GceOperation {
+  const op = parseUpstreamJson<GceOperation>(res, {
+    provider: "gcp",
+    action,
+    resource,
+    isWrite: true,
+  });
+  if (!op || typeof op !== "object" || typeof op.name !== "string" || typeof op.status !== "string") {
+    throw invalidUpstreamEnvelope(res, "GCE operation object with string name and status", {
+      provider: "gcp",
+      action,
+      resource,
+      isWrite: true,
+    });
+  }
+  return op;
 }
 
 function isReplayed(res: HttpResponse): boolean {
@@ -314,7 +334,11 @@ class GcpComputeInstance implements ComputeInstance {
       const err = parseGceError(res);
       throw new Error(err.message);
     }
-    const payload = res.json<{ items?: GceInstance[]; etag?: string; revision?: number }>();
+    const payload = parseUpstreamJson<{ items?: GceInstance[]; etag?: string; revision?: number }>(res, {
+      provider: "gcp",
+      action: "inventory",
+      isWrite: false,
+    });
     const items = (payload.items ?? []).filter(
       (i) => i.labels?.[LABEL_INSTANCE] === this.instanceLabel,
     );
@@ -338,7 +362,11 @@ class GcpComputeInstance implements ComputeInstance {
       const err = parseGceError(res);
       throw new Error(err.message);
     }
-    const payload = res.json<{ items?: GceSnapshot[]; revision?: number }>();
+    const payload = parseUpstreamJson<{ items?: GceSnapshot[]; revision?: number }>(res, {
+      provider: "gcp",
+      action: "inventory",
+      isWrite: false,
+    });
     const items = (payload.items ?? []).filter(
       (s) => s.labels?.[LABEL_INSTANCE] === this.instanceLabel,
     );
@@ -368,7 +396,11 @@ class GcpComputeInstance implements ComputeInstance {
       const err = parseGceError(res);
       throw new Error(err.message);
     }
-    const payload = res.json<{ items?: GceOperation[]; revision?: number }>();
+    const payload = parseUpstreamJson<{ items?: GceOperation[]; revision?: number }>(res, {
+      provider: "gcp",
+      action: "inventory",
+      isWrite: false,
+    });
     const op = payload.items?.find((item) => item.clientOperationId === reqId);
     if (op) {
       return { found: true, op };
@@ -433,16 +465,21 @@ class GcpComputeInstance implements ComputeInstance {
     let current = op;
     const base = scope === "zone" ? this.zoneBase() : this.globalBase();
     for (let attempt = 0; attempt < 60 && current.status !== "DONE"; attempt++) {
-      const res = await this.net.http(DESTINATION, {
-        method: "POST",
-        path: `${base}/operations/${encodeURIComponent(current.name)}/wait`,
-        signal,
-      });
+      let res: HttpResponse;
+      try {
+        res = await this.net.http(DESTINATION, {
+          method: "POST",
+          path: `${base}/operations/${encodeURIComponent(current.name)}/wait`,
+          signal,
+        });
+      } catch (err) {
+        throw new OutcomeUnknown(action, err instanceof Error ? err.message : String(err));
+      }
       if (res.status !== 200) {
         const err = parseGceError(res);
         throw new OutcomeUnknown(action, `waiting for GCE operation ${current.name}: ${err.message}`);
       }
-      current = res.json<GceOperation>();
+      current = parseGceOperation(res, action, current.name);
     }
     if (current.status !== "DONE") {
       throw new OutcomeUnknown(action, `GCE operation ${current.name} did not finish in time`);
@@ -555,7 +592,7 @@ class GcpComputeInstance implements ComputeInstance {
       cx.signal,
     );
     if (res.status === 200 || res.status === 201) {
-      const op = await this.waitOperation("create", res.json<GceOperation>(), "zone", cx.signal);
+      const op = await this.waitOperation("create", parseGceOperation(res, "create", name), "zone", cx.signal);
       const replayed = isReplayed(res);
       let inst = op.forgeSnapshot?.instance as GceInstance | undefined;
       if (!inst) {
@@ -565,7 +602,12 @@ class GcpComputeInstance implements ComputeInstance {
           signal: cx.signal,
         });
         if (getRes.status === 200) {
-          inst = getRes.json<GceInstance>();
+          inst = parseUpstreamJson<GceInstance>(getRes, {
+            provider: "gcp",
+            action: "create",
+            resource: name,
+            isWrite: true,
+          });
         }
       }
       if (!inst) {
@@ -666,7 +708,7 @@ class GcpComputeInstance implements ComputeInstance {
       cx.signal,
     );
     if (res.status === 200) {
-      const op = await this.waitOperation("delete", res.json<GceOperation>(), "zone", cx.signal);
+      const op = await this.waitOperation("delete", parseGceOperation(res, "delete", target.name), "zone", cx.signal);
       const deleted = (op.forgeSnapshot?.instance as GceInstance | undefined) ?? target;
       await this.deleteState(target.name);
       return {
@@ -759,7 +801,7 @@ class GcpComputeInstance implements ComputeInstance {
       cx.signal,
     );
     if (res.status === 200) {
-      const op = await this.waitOperation(action, res.json<GceOperation>(), "zone", cx.signal);
+      const op = await this.waitOperation(action, parseGceOperation(res, action, target.resource), "zone", cx.signal);
       const snap = op.forgeSnapshot as { instance?: GceInstance; changed?: boolean } | undefined;
       let inst = snap?.instance;
       if (!inst) {
@@ -768,7 +810,14 @@ class GcpComputeInstance implements ComputeInstance {
           path: `${this.zoneBase()}/instances/${encodeURIComponent(found!.name)}`,
           signal: cx.signal,
         });
-        if (getRes.status === 200) inst = getRes.json<GceInstance>();
+        if (getRes.status === 200) {
+          inst = parseUpstreamJson<GceInstance>(getRes, {
+            provider: "gcp",
+            action,
+            resource: target.resource,
+            isWrite: true,
+          });
+        }
       }
       if (!inst) {
         throw new OutcomeUnknown(action, `instance ${target.resource} not visible after ${action}`);
@@ -846,7 +895,7 @@ class GcpComputeInstance implements ComputeInstance {
       cx.signal,
     );
     if (res.status === 200 || res.status === 201) {
-      const op = await this.waitOperation("checkpoint", res.json<GceOperation>(), "zone", cx.signal);
+      const op = await this.waitOperation("checkpoint", parseGceOperation(res, "checkpoint", target.resource), "zone", cx.signal);
       const snap = (op.forgeSnapshot?.snapshot as GceSnapshot | undefined) ?? {
         id: snapName,
         name: snapName,
@@ -971,7 +1020,7 @@ class GcpComputeInstance implements ComputeInstance {
         cx.signal,
       );
       if (res.status === 200 || res.status === 201) {
-        const op = await this.waitOperation("restore", res.json<GceOperation>(), "zone", cx.signal);
+        const op = await this.waitOperation("restore", parseGceOperation(res, "restore", targetName), "zone", cx.signal);
         let inst = op.forgeSnapshot?.instance as GceInstance | undefined;
         if (!inst) {
           const getRes = await this.net.http(DESTINATION, {
@@ -979,7 +1028,14 @@ class GcpComputeInstance implements ComputeInstance {
             path: `${this.zoneBase()}/instances/${encodeURIComponent(targetName)}`,
             signal: cx.signal,
           });
-          if (getRes.status === 200) inst = getRes.json<GceInstance>();
+          if (getRes.status === 200) {
+            inst = parseUpstreamJson<GceInstance>(getRes, {
+              provider: "gcp",
+              action: "restore",
+              resource: targetName,
+              isWrite: true,
+            });
+          }
         }
         if (!inst) {
           throw new OutcomeUnknown("restore", `restored instance ${targetName} not visible`);
@@ -1042,7 +1098,7 @@ class GcpComputeInstance implements ComputeInstance {
       cx.signal,
     );
     if (res.status === 200 || res.status === 201) {
-      const op = await this.waitOperation("restore", res.json<GceOperation>(), "zone", cx.signal);
+      const op = await this.waitOperation("restore", parseGceOperation(res, "restore", targetName), "zone", cx.signal);
       let inst = op.forgeSnapshot?.instance as GceInstance | undefined;
       if (!inst) {
         const getRes = await this.net.http(DESTINATION, {
@@ -1050,7 +1106,14 @@ class GcpComputeInstance implements ComputeInstance {
           path: `${this.zoneBase()}/instances/${encodeURIComponent(existing!.name)}`,
           signal: cx.signal,
         });
-        if (getRes.status === 200) inst = getRes.json<GceInstance>();
+        if (getRes.status === 200) {
+          inst = parseUpstreamJson<GceInstance>(getRes, {
+            provider: "gcp",
+            action: "restore",
+            resource: targetName,
+            isWrite: true,
+          });
+        }
       }
       if (!inst) {
         throw new OutcomeUnknown("restore", `instance ${targetName} not visible after restore`);
@@ -1157,7 +1220,7 @@ class GcpComputeInstance implements ComputeInstance {
       cx.signal,
     );
     if (res.status === 200) {
-      const op = await this.waitOperation("retire", res.json<GceOperation>(), "global", cx.signal);
+      const op = await this.waitOperation("retire", parseGceOperation(res, "retire", ref.capture), "global", cx.signal);
       const snap = (op.forgeSnapshot?.snapshot as GceSnapshot | undefined) ?? {
         id: ref.capture,
         name: ref.capture,

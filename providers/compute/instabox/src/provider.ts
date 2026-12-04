@@ -35,6 +35,7 @@ import {
   readForgeMeta,
   Reason,
   Refusal,
+  requireExitStatus,
   scopeCapture,
   shellQuote,
   sleepAbortable,
@@ -253,7 +254,7 @@ function nativeMachine(m: InstaboxMachine): JsonValue {
 
 function errorBody(res: HttpResponse): InstaboxError {
   try {
-    const b = res.json<{ error?: InstaboxError }>();
+    const b = JSON.parse(res.text()) as { error?: InstaboxError };
     if (b?.error) return b.error;
   } catch {
     // Non-JSON body.
@@ -312,10 +313,19 @@ class InstaboxInstance implements ComputeInstance {
     });
   }
 
-  /** Refuses with a typed reason for InstaBox errors that a retry will not fix. */
+  /** Maps non-2xx responses on mutating writes to typed Refusal / OutcomeUnknown / ProviderFailure. */
   private refuse(action: string, resource: string, res: HttpResponse): never {
     const e = errorBody(res);
     const detail = `${action} ${resource} failed (${res.status}): ${describeError(res)}`;
+    if (res.status >= 500) {
+      throw mapUpstreamHttpError(res, {
+        provider: "instabox",
+        action,
+        resource,
+        isWrite: true,
+        bytesSent: true,
+      });
+    }
     if (res.status === 404) throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, detail).withAction(action).withResource(resource);
     if (res.status === 409 && e.code === "idempotency_conflict") {
       throw new Refusal(Reason.SW_PROVIDER_KEY_CONFLICT, detail).withAction(action).withResource(resource);
@@ -328,13 +338,34 @@ class InstaboxInstance implements ComputeInstance {
     if (res.status === 400 || res.status === 403) {
       throw new Refusal(Reason.SW_PROVIDER_CONFIGURATION, detail).withAction(action).withResource(resource);
     }
-    const refusal = new Refusal(Reason.SW_PROVIDER_FAILED, detail).withAction(action).withResource(resource);
-    if (res.status === 429 || res.status === 503) {
-      // Free allows 3 starts a minute, and resuming a paused machine counts as one.
-      const after = Number(res.header("retry-after") ?? "") || e.retryAfterSeconds;
-      refusal.withHint(`InstaBox is rate limiting or out of capacity; nothing changed. Retry${after ? ` after ${after}s` : " shortly"}.`);
+    if (res.status === 429) {
+      throw mapUpstreamHttpError(res, {
+        provider: "instabox",
+        action,
+        resource,
+        isWrite: true,
+        bytesSent: true,
+      });
     }
-    throw refusal;
+    throw new Refusal(Reason.SW_PROVIDER_FAILED, detail).withAction(action).withResource(resource);
+  }
+
+  private parseOperationBody(res: HttpResponse, action: string, resource: string): InstaboxOperation {
+    const op = parseUpstreamJson<InstaboxOperation>(res, {
+      provider: "instabox",
+      action,
+      resource,
+      isWrite: true,
+    });
+    if (!op || typeof op !== "object" || typeof op.id !== "string" || typeof op.state !== "string") {
+      throw invalidUpstreamEnvelope(res, "operation object with string id and state", {
+        provider: "instabox",
+        action,
+        resource,
+        isWrite: true,
+      });
+    }
+    return op;
   }
 
   /** Polls an accepted Operation until it succeeds or fails. */
@@ -352,7 +383,7 @@ class InstaboxInstance implements ComputeInstance {
         signal,
       });
       if (res.status !== 200) throw new OutcomeUnknown(action, `reading operation ${cur.id}: ${describeError(res)}`);
-      cur = res.json<InstaboxOperation>();
+      cur = this.parseOperationBody(res, action, resource);
       if (cur.state !== "succeeded" && cur.state !== "failed" && this.operationPollMs > 0) {
         await sleepAbortable(this.operationPollMs, signal);
       }
@@ -365,11 +396,20 @@ class InstaboxInstance implements ComputeInstance {
     return cur;
   }
 
-  private async getMachine(id: string, signal?: AbortSignal): Promise<InstaboxMachine | undefined> {
-    const res = await this.api("inventory", { method: "GET", path: `/v1/machines/${encodeURIComponent(id)}`, signal });
+  private async getMachine(
+    id: string,
+    signal?: AbortSignal,
+    opts?: { isWrite?: boolean; action?: string },
+  ): Promise<InstaboxMachine | undefined> {
+    const res = await this.api(opts?.action ?? "inventory", { method: "GET", path: `/v1/machines/${encodeURIComponent(id)}`, signal });
     if (res.status === 404) return undefined;
     if (res.status !== 200) throw new Error(`GET machine ${id}: ${describeError(res)}`);
-    return res.json<InstaboxMachine>();
+    return parseUpstreamJson<InstaboxMachine>(res, {
+      provider: "instabox",
+      action: opts?.action ?? "inventory",
+      resource: id,
+      isWrite: opts?.isWrite ?? false,
+    });
   }
 
   /** Lists every machine of the workspace (all pages) and the ones this instance owns. */
@@ -407,7 +447,9 @@ class InstaboxInstance implements ComputeInstance {
 
   private async usage(signal?: AbortSignal): Promise<InstaboxUsage | undefined> {
     const res = await this.api("economics", { method: "GET", path: "/v1/usage", signal });
-    return res.status === 200 ? res.json<InstaboxUsage>() : undefined;
+    return res.status === 200
+      ? parseUpstreamJson<InstaboxUsage>(res, { provider: "instabox", action: "inventory", isWrite: false })
+      : undefined;
   }
 
   private machineCap(usage?: InstaboxUsage): number | undefined {
@@ -477,7 +519,11 @@ class InstaboxInstance implements ComputeInstance {
     try {
       const res = await this.net.http(DEST_API, { method: "GET", path: "/v1/me", timeoutMs: 10_000, signal: cx.signal });
       if (res.status === 200) {
-        const orgId = res.json<{ orgId?: string; org?: { id?: string } }>();
+        const orgId = parseUpstreamJson<{ orgId?: string; org?: { id?: string } }>(res, {
+          provider: "instabox",
+          action: "inventory",
+          isWrite: false,
+        });
         const id = orgId.org?.id ?? orgId.orgId;
         if (id) return { kind: "instabox", accountId: id };
       }
@@ -541,8 +587,8 @@ class InstaboxInstance implements ComputeInstance {
         .withConstraint(verbStartsFrom("allocate"));
     }
     if (res.status !== 202 && res.status !== 200 && res.status !== 201) this.refuse("create", name, res);
-    const done = await this.waitOperation("create", name, res.json<InstaboxOperation>(), cx.signal);
-    const machine = done.machine ?? (await this.getMachine(done.machineId, cx.signal));
+    const done = await this.waitOperation("create", name, this.parseOperationBody(res, "create", name), cx.signal);
+    const machine = done.machine ?? (await this.getMachine(done.machineId, cx.signal, { isWrite: true, action: "create" }));
     if (!machine) throw new OutcomeUnknown("create", `InstaBox reported ${done.machineId} created but it is not readable`);
     machine.metadata = { ...metadata, ...(machine.metadata ?? {}) };
     return { action: "create", resource: machineToResource(machine), repeated: res.header("idempotent-replayed") === "true", native: nativeMachine(machine) };
@@ -570,7 +616,7 @@ class InstaboxInstance implements ComputeInstance {
       return { action: "delete", resource: machineToResource(target), repeated: false, native: nativeMachine(target) };
     }
     if (res.status !== 202) this.refuse("delete", name, res);
-    await this.waitOperation("delete", name, res.json<InstaboxOperation>(), cx.signal);
+    await this.waitOperation("delete", name, this.parseOperationBody(res, "delete", name), cx.signal);
     this.forgetPorts(target.id);
     return {
       action: "delete",
@@ -609,8 +655,11 @@ class InstaboxInstance implements ComputeInstance {
       signal: cx.signal,
     });
     if (res.status !== 202 && res.status !== 200) this.refuse(action, target.resource, res);
-    const done = await this.waitOperation(action, target.resource, res.json<InstaboxOperation>(), cx.signal);
-    const live = done.machine ?? (await this.getMachine(machine.id, cx.signal)) ?? { ...machine, state: action === "stop" ? "suspended" : "running" };
+    const done = await this.waitOperation(action, target.resource, this.parseOperationBody(res, action, target.resource), cx.signal);
+    const live =
+      done.machine ??
+      (await this.getMachine(machine.id, cx.signal, { isWrite: true, action })) ??
+      { ...machine, state: action === "stop" ? "suspended" : "running" };
     live.metadata = { ...(machine.metadata ?? {}), ...(live.metadata ?? {}) };
     return { action, resource: machineToResource(live), changed: true, repeated: res.header("idempotent-replayed") === "true", native: nativeMachine(live) };
   }
@@ -658,7 +707,32 @@ class InstaboxInstance implements ComputeInstance {
       throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `InstaBox lists no machine ${label}`).withAction("exec").withResource(label);
     }
     if (res.status !== 200) throw new OutcomeUnknown("exec", `InstaBox exec returned ${res.status}: ${describeError(res)}`);
-    return res.json<InstaboxExecResult>();
+    const parsed = parseUpstreamJson<Partial<InstaboxExecResult> & { exitCode?: unknown; signal?: unknown }>(res, {
+      provider: "instabox",
+      action: "exec",
+      resource: label,
+      isWrite: true,
+    });
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw invalidUpstreamEnvelope(res, "exec result object", {
+        provider: "instabox",
+        action: "exec",
+        resource: label,
+        isWrite: true,
+      });
+    }
+    const timedOut = Boolean(parsed.timedOut);
+    const exitCode = timedOut
+      ? -1
+      : requireExitStatus(parsed.exitCode, "instabox /exec", { signal: parsed.signal });
+    return {
+      stdout: typeof parsed.stdout === "string" ? parsed.stdout : "",
+      stderr: typeof parsed.stderr === "string" ? parsed.stderr : "",
+      exitCode,
+      ...(typeof parsed.signal === "string" ? { signal: parsed.signal } : {}),
+      timedOut,
+      truncated: Boolean(parsed.truncated),
+    };
   }
 
   async run(cx: EffectContext, request: RunRequest, output: RunOutputWriter): Promise<RanResult> {
@@ -716,7 +790,10 @@ class InstaboxInstance implements ComputeInstance {
     if ("notRunning" in ran) return Ran.notRunning(ran.notRunning);
     if (ran.stdout) await output.stdout(ran.stdout);
     if (ran.stderr) await output.stderr(ran.stderr);
-    if (ran.truncated) await output.stderr("forge-instabox: InstaBox kept only the first 1 MiB of stdout and stderr\n");
+    if (ran.truncated) {
+      output.truncated();
+      await output.stderr("forge-instabox: InstaBox kept only the first 1 MiB of stdout and stderr\n");
+    }
     if (ran.timedOut) {
       throw new Refusal(Reason.SW_PROVIDER_TIMEOUT, `command on ${request.machine} ran past ${timeoutSeconds}s`).withAction("exec").withResource(request.machine);
     }
@@ -728,7 +805,11 @@ class InstaboxInstance implements ComputeInstance {
   private async listSnapshots(signal?: AbortSignal): Promise<InstaboxSnapshot[]> {
     const res = await this.api("checkpoint", { method: "GET", path: "/v1/snapshots", signal });
     if (res.status !== 200) throw new Error(`list snapshots: ${describeError(res)}`);
-    const body = res.json<{ snapshots?: InstaboxSnapshot[] } | InstaboxSnapshot[]>();
+    const body = parseUpstreamJson<{ snapshots?: InstaboxSnapshot[] } | InstaboxSnapshot[]>(res, {
+      provider: "instabox",
+      action: "checkpoint",
+      isWrite: false,
+    });
     return Array.isArray(body) ? body : (body.snapshots ?? []);
   }
 
@@ -740,7 +821,12 @@ class InstaboxInstance implements ComputeInstance {
       await sleepAbortable(Math.max(this.operationPollMs, 1), signal);
       const res = await this.api("checkpoint", { method: "GET", path: `/v1/snapshots/${encodeURIComponent(cur.id)}`, signal });
       if (res.status !== 200) throw new OutcomeUnknown("checkpoint", `reading snapshot ${cur.id}: ${describeError(res)}`);
-      cur = res.json<InstaboxSnapshot>();
+      cur = parseUpstreamJson<InstaboxSnapshot>(res, {
+        provider: "instabox",
+        action: "checkpoint",
+        resource: name,
+        isWrite: true,
+      });
     }
     if (cur.status !== "ready") {
       throw new Refusal(Reason.SW_PROVIDER_FAILED, `InstaBox snapshot of ${name} failed: ${cur.error ?? cur.status}`).withAction("checkpoint").withResource(name);
@@ -767,7 +853,7 @@ class InstaboxInstance implements ComputeInstance {
           signal: cx.signal,
         });
         if (moved.status !== 202 && moved.status !== 200) this.refuse("checkpoint", target.resource, moved);
-        const done = await this.waitOperation("checkpoint", target.resource, moved.json<InstaboxOperation>(), cx.signal);
+        const done = await this.waitOperation("checkpoint", target.resource, this.parseOperationBody(moved, "checkpoint", target.resource), cx.signal);
         machine = { ...machine, ...(done.machine ?? {}), metadata: machine.metadata, state: endpoint === "stop" ? "stopped" : "running" };
       }
     }
@@ -780,7 +866,13 @@ class InstaboxInstance implements ComputeInstance {
       signal: cx.signal,
     });
     if (res.status !== 200 && res.status !== 201 && res.status !== 202) this.refuse("checkpoint", target.resource, res);
-    const snap = await this.waitSnapshot(target.resource, res.json<InstaboxSnapshot>(), cx.signal);
+    const snapBody = parseUpstreamJson<InstaboxSnapshot>(res, {
+      provider: "instabox",
+      action: "checkpoint",
+      resource: target.resource,
+      isWrite: true,
+    });
+    const snap = await this.waitSnapshot(target.resource, snapBody, cx.signal);
     const capture = scopeCapture(this.instanceId, snap.id);
     return {
       action: "checkpoint",
@@ -813,8 +905,8 @@ class InstaboxInstance implements ComputeInstance {
         signal: cx.signal,
       });
       if (res.status !== 202 && res.status !== 200) this.refuse("restore", name, res);
-      const done = await this.waitOperation("restore", name, res.json<InstaboxOperation>(), cx.signal);
-      const live = done.machine ?? (await this.getMachine(machine.id, cx.signal)) ?? machine;
+      const done = await this.waitOperation("restore", name, this.parseOperationBody(res, "restore", name), cx.signal);
+      const live = done.machine ?? (await this.getMachine(machine.id, cx.signal, { isWrite: true, action: "restore" })) ?? machine;
       live.metadata = { ...(machine.metadata ?? {}), ...(live.metadata ?? {}) };
       return { action: "restore", capture: request.capture, resource: machineToResource(live), repeated: res.header("idempotent-replayed") === "true", native: nativeMachine(live) };
     }
@@ -835,8 +927,8 @@ class InstaboxInstance implements ComputeInstance {
       signal: cx.signal,
     });
     if (res.status !== 202 && res.status !== 200 && res.status !== 201) this.refuse("restore", name, res);
-    const done = await this.waitOperation("restore", name, res.json<InstaboxOperation>(), cx.signal);
-    const machine = done.machine ?? (await this.getMachine(done.machineId, cx.signal));
+    const done = await this.waitOperation("restore", name, this.parseOperationBody(res, "restore", name), cx.signal);
+    const machine = done.machine ?? (await this.getMachine(done.machineId, cx.signal, { isWrite: true, action: "restore" }));
     if (!machine) throw new OutcomeUnknown("restore", `InstaBox reported ${done.machineId} created but it is not readable`);
     machine.metadata = { ...metadata, ...(machine.metadata ?? {}) };
     return { action: "restore", capture: request.capture, resource: machineToResource(machine), repeated: res.header("idempotent-replayed") === "true", native: nativeMachine(machine) };
@@ -981,7 +1073,15 @@ class InstaboxInstance implements ComputeInstance {
     const access = this.config.preview_access ?? "private";
     const key = `${found.id}:${port}`;
     const listed = await this.api("preview", { method: "GET", path: `/v1/machines/${encodeURIComponent(found.id)}/ports`, signal: cx.signal });
-    const current = listed.status === 200 ? listed.json<{ ports?: PublicPort[] }>().ports?.find((p) => p.port === port) : undefined;
+    const current =
+      listed.status === 200
+        ? parseUpstreamJson<{ ports?: PublicPort[] }>(listed, {
+            provider: "instabox",
+            action: "preview",
+            resource: machine,
+            isWrite: false,
+          }).ports?.find((p) => p.port === port)
+        : undefined;
     let pub: PublicPort | undefined = current;
     const cached = this.portTokens.get(key);
     const needsPublish = !current || current.access !== access || (access === "private" && !cached);
@@ -993,7 +1093,12 @@ class InstaboxInstance implements ComputeInstance {
         signal: cx.signal,
       });
       if (res.status !== 200 && res.status !== 201) this.refuse("preview", machine, res);
-      pub = res.json<PublicPort>();
+      pub = parseUpstreamJson<PublicPort>(res, {
+        provider: "instabox",
+        action: "preview",
+        resource: machine,
+        isWrite: true,
+      });
       if (pub.token) this.portTokens.set(key, pub.token);
     }
     const token = access === "private" ? this.portTokens.get(key) : undefined;

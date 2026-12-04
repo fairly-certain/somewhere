@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { HttpResponse, Net } from "../../../../sdk/ts/provider-sdk/src/index.ts";
+import { OutcomeUnknown, type HttpResponse, type Net } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 import {
   attemptKeyToRequestId,
   createGcpProvider,
@@ -164,6 +164,74 @@ describe("provider-gcp manifest, UUIDv4 requestId, and GCE labels", () => {
       expect(invEnd.resources).toEqual([]);
     } finally {
       await mock.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("G07: truncated 2xx write and operations.wait bodies throw OutcomeUnknown", async () => {
+    const rawResp = (status: number, text: string): HttpResponse => ({
+      status,
+      headers: [],
+      body: new TextEncoder().encode(text),
+      text: () => text,
+      json: <T>() => JSON.parse(text) as T,
+      header: () => undefined,
+    });
+    const dir = mkdtempSync(join(tmpdir(), "gcp-g07-"));
+    try {
+      const stoppedInst = {
+        id: "1001",
+        name: "gce-vm-1",
+        status: "TERMINATED",
+        generation: 1,
+        labels: { "forge-instance": "gcp-g07" },
+        disks: [{ boot: true, source: "zones/us-central1-a/disks/gce-vm-1" }],
+      };
+      let mode: "write-truncated" | "wait-truncated" = "write-truncated";
+      const net = {
+        async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+          if (req.method === "GET" && req.path.includes("/operations?")) return rawResp(200, JSON.stringify({ items: [] }));
+          if (req.method === "GET" && req.path.includes("/instances?")) {
+            return rawResp(200, JSON.stringify({ items: [stoppedInst] }));
+          }
+          if (req.method === "GET" && req.path.includes("/snapshots?")) {
+            return rawResp(200, JSON.stringify({ items: [{ id: "s1", name: "snap-1", labels: { "forge-instance": "gcp-g07" } }] }));
+          }
+          if (req.method === "POST" && req.path.endsWith("/wait")) {
+            return rawResp(200, '{"name":"op-1","status":"DO');
+          }
+          if (mode === "wait-truncated") {
+            return rawResp(200, JSON.stringify({ name: "op-1", operationType: "insert", status: "RUNNING" }));
+          }
+          return rawResp(200, '{"name":"op-1","status":"DO');
+        },
+      } as unknown as Net;
+
+      const app = createGcpProvider();
+      const inst = await app.spec.configure(
+        { project: "p1", zone: "us-central1-a", state_dir: dir },
+        { instance: "gcp-g07", clock: { now: () => new Date(), isManual: () => false }, net },
+      );
+      const fx = (key: string) => ({
+        attempt: { operation: key, restart: 0, fence: 1 },
+        key,
+        daemon: {},
+        capability: "test",
+        signal: new AbortController().signal,
+        metadata: {},
+      });
+
+      mode = "write-truncated";
+      await expect(inst.allocate!(fx("k-ins"), { name: "gce-vm-new", spec: {} })).rejects.toBeInstanceOf(OutcomeUnknown);
+      await expect(inst.delete!(fx("k-del"), { id: "1001", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
+      await expect(inst.start!(fx("k-start"), { resource: "gce-vm-1", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
+      await expect(inst.capture!(fx("k-cap"), { resource: "gce-vm-1", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
+      await expect(inst.restore!(fx("k-res"), { capture: "snap-1", into: { new: { name: "gce-vm-2", spec: {} } } })).rejects.toBeInstanceOf(OutcomeUnknown);
+      await expect(inst.retire!(fx("k-ret"), { capture: "snap-1", resource: "gce-vm-1" })).rejects.toBeInstanceOf(OutcomeUnknown);
+
+      mode = "wait-truncated";
+      await expect(inst.allocate!(fx("k-wait"), { name: "gce-vm-wait", spec: {} })).rejects.toBeInstanceOf(OutcomeUnknown);
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

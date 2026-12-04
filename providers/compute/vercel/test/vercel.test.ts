@@ -13,6 +13,7 @@ import {
   SW_META_OWNER_DAEMON,
   SW_META_REAP_ACTION,
   formatEconomicsSummary,
+  NetError,
   OutcomeUnknown,
   Reason,
   Refusal,
@@ -371,5 +372,153 @@ describe("provider-vercel manifest, lifecycle, and economics", () => {
       sink,
     );
     expect(sigRan).toEqual({ kind: "exited", status: 137 });
+  });
+
+  test("G08 & G07: 5xx and truncated 2xx bodies on all mutating verbs throw OutcomeUnknown", async () => {
+    const mkRaw = (status: number, raw: string): HttpResponse => ({
+      status,
+      headers: [],
+      body: new TextEncoder().encode(raw),
+      text: () => raw,
+      json: <T>() => JSON.parse(raw) as T,
+      header: () => undefined,
+    });
+    const stoppedSb = {
+      name: "vm-stop",
+      status: "stopped",
+      currentSessionId: "sess_stop",
+      generation: 1,
+      metadata: { "sw.instance": "vercel-w", "sw.managed": "true" },
+    };
+    const runningSb = {
+      name: "vm-run",
+      status: "running",
+      currentSessionId: "sess_run",
+      generation: 1,
+      metadata: { "sw.instance": "vercel-w", "sw.managed": "true" },
+    };
+
+    let faultMode: "502" | "truncated" = "502";
+    const fakeNet = {
+      async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+        if (req.method === "GET" && req.path.startsWith("/v2/sandboxes/operations/")) return mkRaw(404, "{}");
+        if (req.method === "GET" && req.path.startsWith("/v2/sandboxes/snapshots")) {
+          return mkRaw(200, JSON.stringify({ snapshots: [{ id: "snap-1", status: "ready" }] }));
+        }
+        if (req.method === "GET" && req.path.includes("resume=true")) {
+          return faultMode === "502" ? mkRaw(502, '{"error":{"message":"bad gateway"}}') : mkRaw(200, '{"sandbox":{"name":"vm-stop"');
+        }
+        if (req.method === "GET" && req.path.startsWith("/v2/sandboxes?")) {
+          return mkRaw(200, JSON.stringify({ sandboxes: [stoppedSb, runningSb] }));
+        }
+        if (faultMode === "502") {
+          return mkRaw(502, '{"error":{"message":"bad gateway"}}');
+        }
+        return mkRaw(200, '{"truncated":');
+      },
+    } as unknown as Net;
+
+    const app = createVercelProvider();
+    const inst = await app.spec.configure(
+      { team_id: "team_1", project_id: "prj_1", vcpus: 2 },
+      { instance: "vercel-w", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
+    );
+    const fx = (key: string) => ({
+      attempt: { operation: key, restart: 0, fence: 1 },
+      key,
+      daemon: {},
+      capability: "test",
+      signal: new AbortController().signal,
+      metadata: {},
+    });
+
+    // G08: HTTP 502 on all 7 mutating verbs -> OutcomeUnknown
+    faultMode = "502";
+    await expect(inst.allocate!(fx("k-alloc-502"), { name: "vm-new", spec: {} })).rejects.toBeInstanceOf(OutcomeUnknown);
+    await expect(inst.restore!(fx("k-rest-502"), { capture: "vercel-w::snap-1", into: { new: { name: "vm-res", spec: {} } } })).rejects.toBeInstanceOf(OutcomeUnknown);
+    await expect(inst.delete!(fx("k-del-502"), { id: "vm-stop", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
+    await expect(inst.start!(fx("k-start-502"), { resource: "vm-stop", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
+    await expect(inst.stop!(fx("k-stop-502"), { resource: "vm-run", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
+    await expect(inst.capture!(fx("k-cap-502"), { resource: "vm-stop", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
+    await expect(inst.retire!(fx("k-ret-502"), { capture: "vercel-w::snap-1", resource: "vm-stop" })).rejects.toBeInstanceOf(OutcomeUnknown);
+
+    // G07: Truncated 2xx bodies on mutating writes -> OutcomeUnknown (never raw SyntaxError)
+    faultMode = "truncated";
+    await expect(inst.allocate!(fx("k-alloc-t"), { name: "vm-new", spec: {} })).rejects.toBeInstanceOf(OutcomeUnknown);
+    await expect(inst.delete!(fx("k-del-t"), { id: "vm-stop", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
+    await expect(inst.start!(fx("k-start-t"), { resource: "vm-stop", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
+    await expect(inst.capture!(fx("k-cap-t"), { resource: "vm-stop", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
+    await expect(inst.retire!(fx("k-ret-t"), { capture: "vercel-w::snap-1", resource: "vm-stop" })).rejects.toBeInstanceOf(OutcomeUnknown);
+    await expect(
+      inst.run!(
+        fx("k-exec-t"),
+        { machine: "vm-run", argv: ["true"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" },
+        { stdout: async () => {}, stderr: async () => {}, truncated: () => {} },
+      ),
+    ).rejects.toBeInstanceOf(OutcomeUnknown);
+  });
+
+  test("G13: /logs NetError (>4MiB) and non-200 status call output.truncated() while preserving Ran.exited(exitCode)", async () => {
+    const mk = (status: number, body: unknown): HttpResponse => {
+      const text = typeof body === "string" ? body : JSON.stringify(body);
+      return {
+        status,
+        headers: [],
+        body: new TextEncoder().encode(text),
+        text: () => text,
+        json: <T>() => JSON.parse(text) as T,
+        header: () => undefined,
+      };
+    };
+
+    let logsMode: "net-error" | "503" = "net-error";
+    const fakeNet = {
+      async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+        if (req.method === "GET" && req.path.startsWith("/v2/sandboxes?")) {
+          return mk(200, {
+            sandboxes: [
+              { name: "vm-logs", status: "running", currentSessionId: "sess_logs", generation: 1, metadata: { "sw.instance": "vercel-l", "sw.managed": "true" } },
+            ],
+          });
+        }
+        if (req.method === "POST" && req.path.includes("/cmd")) {
+          return mk(200, { command: { id: "cmd_1" } });
+        }
+        if (req.method === "GET" && req.path.includes("/cmd/cmd_1/logs")) {
+          if (logsMode === "net-error") {
+            throw new NetError("io", "vercel", "response body exceeded 4 MiB broker limit");
+          }
+          return mk(503, '{"error":{"message":"logs temporarily unavailable"}}');
+        }
+        if (req.method === "GET" && req.path.includes("/cmd/cmd_1")) {
+          return mk(200, { command: { id: "cmd_1", exitCode: 0, status: "completed" } });
+        }
+        return mk(404, {});
+      },
+    } as unknown as Net;
+
+    const app = createVercelProvider();
+    const inst = await app.spec.configure(
+      { team_id: "team_1", project_id: "prj_1", vcpus: 2 },
+      { instance: "vercel-l", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
+    );
+
+    for (const mode of ["net-error", "503"] as const) {
+      logsMode = mode;
+      let truncatedCount = 0;
+      const ran = await inst.run!(
+        { attempt: { operation: `op-${mode}`, restart: 0, fence: 1 }, key: `k-${mode}`, daemon: {}, capability: "exec", signal: new AbortController().signal },
+        { machine: "vm-logs", argv: ["echo", "big"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" },
+        {
+          stdout: async () => {},
+          stderr: async () => {},
+          truncated: () => {
+            truncatedCount++;
+          },
+        },
+      );
+      expect(ran).toEqual({ kind: "exited", status: 0 });
+      expect(truncatedCount).toBe(1);
+    }
   });
 });

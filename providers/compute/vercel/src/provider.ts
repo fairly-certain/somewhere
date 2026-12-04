@@ -23,11 +23,13 @@ import {
   NetError,
   OutcomeUnknown,
   parseUpstreamJson,
+  ProviderFailure,
   Ran,
   readBenchmarkNote,
   readForgeMeta,
   Reason,
   Refusal,
+  requireExitStatus,
   scopeCapture,
   shellQuote,
   sleepAbortable,
@@ -180,7 +182,7 @@ function sandboxToResource(sb: VercelSandboxRecord, defaultMemMiB: number, addre
 
 function parseError(res: HttpResponse): { code?: string; message: string } {
   try {
-    const b = res.json<{ error?: { code?: string; message?: string }; message?: string }>();
+    const b = JSON.parse(res.text()) as { error?: { code?: string; message?: string }; message?: string };
     return { code: b.error?.code, message: b.error?.message ?? b.message ?? `HTTP ${res.status}` };
   } catch {
     return { message: res.text() || `HTTP ${res.status}` };
@@ -191,7 +193,7 @@ async function orUnknown<T>(action: string, fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
   } catch (err) {
-    if (err instanceof Refusal || err instanceof OutcomeUnknown) throw err;
+    if (err instanceof Refusal || err instanceof OutcomeUnknown || err instanceof ProviderFailure) throw err;
     throw new OutcomeUnknown(action, err instanceof Error ? err.message : String(err));
   }
 }
@@ -337,7 +339,11 @@ class VercelInstance implements ComputeInstance {
     return { owned: all.filter((sb) => this.isOwned(sb)), all, etag: res.etag };
   }
 
-  private async getSandbox(name: string, signal?: AbortSignal): Promise<VercelSandboxRecord | undefined> {
+  private async getSandbox(
+    name: string,
+    signal?: AbortSignal,
+    opts?: { isWrite?: boolean; action?: string },
+  ): Promise<VercelSandboxRecord | undefined> {
     const res = await this.net.http(DESTINATION, {
       method: "GET",
       path: `/v2/sandboxes/${encodeURIComponent(name)}${this.qs({ projectId: this.config.project_id })}`,
@@ -347,14 +353,19 @@ class VercelInstance implements ComputeInstance {
       throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "Vercel rejected VERCEL_TOKEN (HTTP 401)");
     }
     if (res.status !== 200) return undefined;
-    const data = res.json<{ sandbox?: VercelSandboxRecord } & Partial<VercelSandboxRecord>>();
+    const data = parseUpstreamJson<{ sandbox?: VercelSandboxRecord } & Partial<VercelSandboxRecord>>(res, {
+      provider: "vercel",
+      action: opts?.action ?? "inventory",
+      resource: name,
+      isWrite: opts?.isWrite ?? false,
+    });
     const sb = data.sandbox ?? (data.name ? (data as VercelSandboxRecord) : undefined);
     if (!sb) return undefined;
     const cachedMeta = !sb.metadata ? this.metadataByName.get(sb.name) : undefined;
     return cachedMeta ? { ...sb, metadata: cachedMeta } : sb;
   }
 
-  private async waitSessionRunning(sessionId: string, signal?: AbortSignal): Promise<VercelSession | undefined> {
+  private async waitSessionRunning(sessionId: string, signal?: AbortSignal, action = "create"): Promise<VercelSession | undefined> {
     const deadline = Date.now() + 90_000;
     while (Date.now() < deadline) {
       const res = await this.net.http(DESTINATION, {
@@ -363,7 +374,12 @@ class VercelInstance implements ComputeInstance {
         signal,
       });
       if (res.status === 200) {
-        const data = res.json<{ session?: VercelSession } & Partial<VercelSession>>();
+        const data = parseUpstreamJson<{ session?: VercelSession } & Partial<VercelSession>>(res, {
+          provider: "vercel",
+          action,
+          resource: sessionId,
+          isWrite: true,
+        });
         const sess = data.session ?? (data.id ? (data as VercelSession) : undefined);
         const st = (sess?.status ?? "").toLowerCase();
         if (sess && (st === "running" || st === "failed" || st === "aborted" || st === "stopped")) return sess;
@@ -373,11 +389,16 @@ class VercelInstance implements ComputeInstance {
     return undefined;
   }
 
-  private async waitSandboxStatus(name: string, want: "running" | "stopped", signal?: AbortSignal): Promise<VercelSandboxRecord | undefined> {
+  private async waitSandboxStatus(
+    name: string,
+    want: "running" | "stopped",
+    signal?: AbortSignal,
+    action: LifecycleAction = want === "running" ? "start" : "stop",
+  ): Promise<VercelSandboxRecord | undefined> {
     const deadline = Date.now() + 90_000;
     let last: VercelSandboxRecord | undefined;
     while (Date.now() < deadline) {
-      const sb = await this.getSandbox(name, signal);
+      const sb = await this.getSandbox(name, signal, { isWrite: true, action });
       if (sb) {
         last = sb;
         const st = mapVercelState(sb.status);
@@ -406,12 +427,25 @@ class VercelInstance implements ComputeInstance {
       signal,
     });
     if (res.status === 200 || res.status === 201) {
-      const body = res.json<{ sandbox?: VercelSandboxRecord; session?: VercelSession; routes?: VercelRoute[] }>();
+      const body = parseUpstreamJson<{ sandbox?: VercelSandboxRecord; session?: VercelSession; routes?: VercelRoute[] }>(res, {
+        provider: "vercel",
+        action,
+        resource: name,
+        isWrite: true,
+      });
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        throw invalidUpstreamEnvelope(res, "JSON object describing created sandbox", {
+          provider: "vercel",
+          action,
+          resource: name,
+          isWrite: true,
+        });
+      }
       const routes = body.routes ?? [];
       if (routes.length > 0) this.routesByName.set(name, routes);
       this.metadataByName.set(name, metadata);
       this.knownOwnedNames.add(name);
-      const sess = body.session?.id ? await this.waitSessionRunning(body.session.id, signal) : undefined;
+      const sess = body.session?.id ? await this.waitSessionRunning(body.session.id, signal, action) : undefined;
       const vcpus = (payload.resources as { vcpus?: number } | undefined)?.vcpus ?? this.defaultVcpus;
       const sb: VercelSandboxRecord = {
         ...(body.sandbox ?? { name, status: sess?.status ?? defaultStatus }),
@@ -424,19 +458,18 @@ class VercelInstance implements ComputeInstance {
       };
       return { sb, body: { ...body, sandbox: sb }, routes, repeated: res.header("idempotent-replayed") === "true" };
     }
-    const err = parseError(res);
-    if (res.status === 409) {
-      throw new Refusal(Reason.SW_PROVIDER_RESOURCE_EXISTS, err.message)
-        .withAction(action)
-        .withResource(name)
-        .withConstraint(verbStartsFrom(action === "create" ? "allocate" : "restore"));
+    const mapped = mapUpstreamHttpError(res, {
+      provider: "vercel",
+      action,
+      resource: name,
+      conflictKind: "resource",
+      isWrite: true,
+      bytesSent: true,
+    });
+    if (res.status === 409 && mapped instanceof Refusal) {
+      mapped.withConstraint(verbStartsFrom(action === "create" ? "allocate" : "restore"));
     }
-    if (res.status === 404 && action === "restore") {
-      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, err.message).withAction("restore");
-    }
-    throw new Refusal(Reason.SW_PROVIDER_FAILED, `${action} ${name} failed (${res.status}): ${err.message}`)
-      .withAction(action)
-      .withResource(name);
+    throw mapped;
   }
 
   async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
@@ -573,7 +606,15 @@ class VercelInstance implements ComputeInstance {
       this.metadataByName.delete(target.name);
       this.knownOwnedNames.delete(target.name);
       this.runningCache.delete(target.name);
-      const body = res.body.byteLength > 0 ? res.json<{ sandbox?: VercelSandboxRecord }>() : { sandbox: target };
+      const body =
+        res.body.byteLength > 0
+          ? parseUpstreamJson<{ sandbox?: VercelSandboxRecord }>(res, {
+              provider: "vercel",
+              action: "delete",
+              resource: target.name,
+              isWrite: true,
+            })
+          : { sandbox: target };
       return {
         action: "delete",
         resource: sandboxToResource(body.sandbox ?? target, this.defaultMemMiB),
@@ -581,13 +622,13 @@ class VercelInstance implements ComputeInstance {
         native: body as unknown as JsonValue,
       };
     }
-    const err = parseError(res);
-    if (res.status === 404) {
-      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, err.message).withAction("delete").withResource(target.name);
-    }
-    throw new Refusal(Reason.SW_PROVIDER_FAILED, `delete ${target.name} failed (${res.status}): ${err.message}`)
-      .withAction("delete")
-      .withResource(target.name);
+    throw mapUpstreamHttpError(res, {
+      provider: "vercel",
+      action: "delete",
+      resource: target.name,
+      isWrite: true,
+      bytesSent: true,
+    });
   }
 
   private async transition(action: LifecycleAction, cx: EffectContext, target: Target): Promise<TransitionReceipt> {
@@ -646,7 +687,7 @@ class VercelInstance implements ComputeInstance {
       });
       if (res.status >= 200 && res.status < 300) {
         this.runningCache.delete(found!.name);
-        const settled = (await this.waitSandboxStatus(found!.name, "stopped", cx.signal)) ?? { ...found!, status: "stopped" };
+        const settled = (await this.waitSandboxStatus(found!.name, "stopped", cx.signal, "stop")) ?? { ...found!, status: "stopped" };
         return {
           action: "stop",
           resource: sandboxToResource(settled, this.defaultMemMiB),
@@ -655,9 +696,13 @@ class VercelInstance implements ComputeInstance {
           native: settled as unknown as JsonValue,
         };
       }
-      throw new Refusal(Reason.SW_PROVIDER_FAILED, `stop ${target.resource} failed (${res.status}): ${parseError(res).message}`)
-        .withAction("stop")
-        .withResource(target.resource);
+      throw mapUpstreamHttpError(res, {
+        provider: "vercel",
+        action: "stop",
+        resource: target.resource,
+        isWrite: true,
+        bytesSent: true,
+      });
     }
 
     const res = await this.apiHttp("start", {
@@ -668,12 +713,17 @@ class VercelInstance implements ComputeInstance {
       signal: cx.signal,
     });
     if (res.status >= 200 && res.status < 300) {
-      const body = res.json<{ sandbox?: VercelSandboxRecord; session?: VercelSession; routes?: VercelRoute[] }>();
+      const body = parseUpstreamJson<{ sandbox?: VercelSandboxRecord; session?: VercelSession; routes?: VercelRoute[] }>(res, {
+        provider: "vercel",
+        action: "start",
+        resource: target.resource,
+        isWrite: true,
+      });
       const routes = body.routes ?? this.routesByName.get(found!.name) ?? [];
       if (routes.length > 0) this.routesByName.set(found!.name, routes);
       const sessId = body.session?.id ?? body.sandbox?.currentSessionId;
-      if (sessId) await this.waitSessionRunning(sessId, cx.signal);
-      const settled = (await this.waitSandboxStatus(found!.name, "running", cx.signal)) ?? {
+      if (sessId) await this.waitSessionRunning(sessId, cx.signal, "start");
+      const settled = (await this.waitSandboxStatus(found!.name, "running", cx.signal, "start")) ?? {
         ...(body.sandbox ?? found!),
         status: "running",
         currentSessionId: sessId,
@@ -687,9 +737,13 @@ class VercelInstance implements ComputeInstance {
         native: settled as unknown as JsonValue,
       };
     }
-    throw new Refusal(Reason.SW_PROVIDER_FAILED, `start ${target.resource} failed (${res.status}): ${parseError(res).message}`)
-      .withAction("start")
-      .withResource(target.resource);
+    throw mapUpstreamHttpError(res, {
+      provider: "vercel",
+      action: "start",
+      resource: target.resource,
+      isWrite: true,
+      bytesSent: true,
+    });
   }
 
   start(cx: EffectContext, target: Target): Promise<TransitionReceipt> {
@@ -706,7 +760,7 @@ class VercelInstance implements ComputeInstance {
     timeoutMs: number,
     signal?: AbortSignal,
     machineName?: string,
-  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  ): Promise<{ exitCode: number; stdout: string; stderr: string; truncated: boolean }> {
     let startRes: HttpResponse;
     try {
       startRes = await this.net.http(DESTINATION, {
@@ -728,7 +782,13 @@ class VercelInstance implements ComputeInstance {
     if (startRes.status !== 200 && startRes.status !== 201) {
       throw new OutcomeUnknown("exec", `POST /cmd failed (${startRes.status}): ${parseError(startRes).message}`);
     }
-    const cid = startRes.json<{ command?: { id: string } }>().command?.id;
+    const startPayload = parseUpstreamJson<{ command?: { id?: string } }>(startRes, {
+      provider: "vercel",
+      action: "exec",
+      resource: machineName ?? sessionId,
+      isWrite: true,
+    });
+    const cid = startPayload.command?.id;
     if (!cid) throw new OutcomeUnknown("exec", "Vercel /cmd returned no command ID");
 
     let waitRes: HttpResponse;
@@ -764,7 +824,7 @@ class VercelInstance implements ComputeInstance {
       throw new OutcomeUnknown("exec", mapped.message);
     }
     const waitPayload = parseUpstreamJson<{
-      command?: { exitCode?: number | null; signal?: number | string | null; status?: string };
+      command?: { exitCode?: unknown; signal?: unknown; status?: string };
     }>(waitRes, {
       provider: "vercel",
       action: "exec",
@@ -772,50 +832,36 @@ class VercelInstance implements ComputeInstance {
       isWrite: true,
     });
     const cmdInfo = waitPayload.command;
-    let exitCode: number;
-    if (typeof cmdInfo?.signal === "number" && Number.isInteger(cmdInfo.signal) && cmdInfo.signal > 0) {
-      exitCode = 128 + cmdInfo.signal;
-    } else if (typeof cmdInfo?.signal === "string" && cmdInfo.signal.trim().length > 0) {
-      const sigMap: Record<string, number> = {
-        SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6,
-        SIGBUS: 7, SIGFPE: 8, SIGKILL: 9, SIGSEGV: 11, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15,
-      };
-      const normalized = cmdInfo.signal.trim().toUpperCase();
-      const sigNum = sigMap[normalized] ?? sigMap[`SIG${normalized}`];
-      if (sigNum === undefined) {
-        throw new OutcomeUnknown("exec", `Vercel command terminated by signal ${cmdInfo.signal}`);
-      }
-      exitCode = 128 + sigNum;
-    } else if (typeof cmdInfo?.exitCode === "number" && Number.isInteger(cmdInfo.exitCode)) {
-      exitCode = cmdInfo.exitCode;
-    } else {
-      throw new OutcomeUnknown(
-        "exec",
-        `Vercel /cmd wait returned no exitCode (exitCode=${String(cmdInfo?.exitCode)}, status=${cmdInfo?.status ?? "unknown"})`,
-      );
-    }
-    const logRes = await this.net.http(DESTINATION, {
-      method: "GET",
-      path: `/v2/sandboxes/sessions/${encodeURIComponent(sessionId)}/cmd/${encodeURIComponent(cid)}/logs${this.qs()}`,
-      timeoutMs: 30_000,
-      signal,
-    });
+    const exitCode = requireExitStatus(cmdInfo?.exitCode, "vercel /cmd wait", { signal: cmdInfo?.signal });
     let stdout = "";
     let stderr = "";
-    if (logRes.status === 200) {
-      for (const line of logRes.text().split("\n")) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        try {
-          const entry = JSON.parse(trimmed) as { data?: string; stream?: string };
-          if (entry.stream === "stderr") stderr += entry.data ?? "";
-          else stdout += entry.data ?? "";
-        } catch {
-          stdout += trimmed + "\n";
+    let truncated = false;
+    try {
+      const logRes = await this.net.http(DESTINATION, {
+        method: "GET",
+        path: `/v2/sandboxes/sessions/${encodeURIComponent(sessionId)}/cmd/${encodeURIComponent(cid)}/logs${this.qs()}`,
+        timeoutMs: 30_000,
+        signal,
+      });
+      if (logRes.status === 200) {
+        for (const line of logRes.text().split("\n")) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const entry = JSON.parse(trimmed) as { data?: string; stream?: string };
+            if (entry.stream === "stderr") stderr += entry.data ?? "";
+            else stdout += entry.data ?? "";
+          } catch {
+            stdout += trimmed + "\n";
+          }
         }
+      } else {
+        truncated = true;
       }
+    } catch {
+      truncated = true;
     }
-    return { exitCode, stdout, stderr };
+    return { exitCode, stdout, stderr, truncated };
   }
 
   async run(cx: EffectContext, request: RunRequest, output: RunOutputWriter): Promise<RanResult> {
@@ -879,7 +925,7 @@ class VercelInstance implements ComputeInstance {
       }
     }
 
-    let ran: { exitCode: number; stdout: string; stderr: string };
+    let ran: { exitCode: number; stdout: string; stderr: string; truncated: boolean };
     try {
       ran = await this.execShell(sessionId, cmd, request.timeoutMs, cx.signal, request.machine);
     } catch (err) {
@@ -895,6 +941,7 @@ class VercelInstance implements ComputeInstance {
     }
     if (ran.stdout) await output.stdout(ran.stdout);
     if (ran.stderr) await output.stderr(ran.stderr);
+    if (ran.truncated) output.truncated();
     return Ran.exited(ran.exitCode);
   }
 
@@ -943,7 +990,12 @@ class VercelInstance implements ComputeInstance {
       signal: cx.signal,
     });
     if (res.status >= 200 && res.status < 300) {
-      const body = res.json<{ snapshot?: VercelSnapshotRecord; id?: string }>();
+      const body = parseUpstreamJson<{ snapshot?: VercelSnapshotRecord; id?: string }>(res, {
+        provider: "vercel",
+        action: "checkpoint",
+        resource: target.resource,
+        isWrite: true,
+      });
       const snapId = body.snapshot?.id ?? body.id;
       if (!snapId) throw new OutcomeUnknown("checkpoint", "Vercel returned no snapshot ID");
       const scoped = scopeCapture(this.instanceId, snapId);
@@ -955,9 +1007,13 @@ class VercelInstance implements ComputeInstance {
         native: { capture: scoped, snapshot_id: snapId, response: body } as unknown as JsonValue,
       };
     }
-    throw new Refusal(Reason.SW_PROVIDER_FAILED, `capture ${target.resource} failed (${res.status}): ${parseError(res).message}`)
-      .withAction("checkpoint")
-      .withResource(target.resource);
+    throw mapUpstreamHttpError(res, {
+      provider: "vercel",
+      action: "checkpoint",
+      resource: target.resource,
+      isWrite: true,
+      bytesSent: true,
+    });
   }
 
   async restore(cx: EffectContext, request: RestoreRequest): Promise<CaptureReceipt> {
@@ -996,20 +1052,34 @@ class VercelInstance implements ComputeInstance {
         signal: cx.signal,
       });
       if (snapsRes.status === 200) {
-        const snaps = snapsRes.json<{ snapshots?: VercelSnapshotRecord[] }>().snapshots ?? [];
+        const snaps =
+          parseUpstreamJson<{ snapshots?: VercelSnapshotRecord[] }>(snapsRes, {
+            provider: "vercel",
+            action: "restore",
+            isWrite: false,
+          }).snapshots ?? [];
         if (!snaps.some((s) => s.id === rawSnapId && s.status !== "deleted")) {
           throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `snapshot ${request.capture} absent`)
             .withAction("restore")
             .withResource(request.capture);
         }
       }
-      await this.apiHttp("restore", {
+      const delRes = await this.apiHttp("restore", {
         method: "DELETE",
         path: `/v2/sandboxes/${encodeURIComponent(targetName)}${this.qs({ projectId: this.config.project_id })}`,
         headers: { "Idempotency-Key": `${cx.key}-del` },
         timeoutMs: 60_000,
         signal: cx.signal,
       });
+      if (delRes.status !== 200 && delRes.status !== 202 && delRes.status !== 204 && delRes.status !== 404) {
+        throw mapUpstreamHttpError(delRes, {
+          provider: "vercel",
+          action: "restore",
+          resource: targetName,
+          isWrite: true,
+          bytesSent: true,
+        });
+      }
       vcpus = existing?.vcpus ?? this.defaultVcpus;
       defaultStatus = "stopped";
     } else {
@@ -1054,16 +1124,24 @@ class VercelInstance implements ComputeInstance {
       signal: cx.signal,
     });
     if (res.status === 200 || res.status === 202 || res.status === 204) {
-      const body = res.body.byteLength > 0 ? res.json<unknown>() : { id: ref.capture };
+      const body =
+        res.body.byteLength > 0
+          ? parseUpstreamJson<unknown>(res, {
+              provider: "vercel",
+              action: "retire",
+              resource: ref.capture,
+              isWrite: true,
+            })
+          : { id: ref.capture };
       return { action: "retire", capture: ref.capture, resource, repeated: res.header("idempotent-replayed") === "true", native: body as JsonValue };
     }
-    const err = parseError(res);
-    if (res.status === 404) {
-      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, err.message).withAction("retire").withResource(ref.capture);
-    }
-    throw new Refusal(Reason.SW_PROVIDER_FAILED, `retire ${ref.capture} failed (${res.status}): ${err.message}`)
-      .withAction("retire")
-      .withResource(ref.capture);
+    throw mapUpstreamHttpError(res, {
+      provider: "vercel",
+      action: "retire",
+      resource: ref.capture,
+      isWrite: true,
+      bytesSent: true,
+    });
   }
 
   async lookup(cx: LookupContext, attempted: Attempted): Promise<Found> {
@@ -1135,7 +1213,12 @@ class VercelInstance implements ComputeInstance {
         signal: cx.signal,
       });
       if (snapRes.status === 200) {
-        const snaps = snapRes.json<{ snapshots?: VercelSnapshotRecord[] }>().snapshots ?? [];
+        const snaps =
+          parseUpstreamJson<{ snapshots?: VercelSnapshotRecord[] }>(snapRes, {
+            provider: "vercel",
+            action: "inventory",
+            isWrite: false,
+          }).snapshots ?? [];
         snapCount = snaps.filter((s) => s.status !== "deleted").length;
       }
     } catch {
@@ -1192,7 +1275,12 @@ class VercelInstance implements ComputeInstance {
         signal: cx.signal,
       });
       if (sessRes.status === 200) {
-        const data = sessRes.json<{ session?: VercelSession; routes?: VercelRoute[] } & Partial<VercelSession>>();
+        const data = parseUpstreamJson<{ session?: VercelSession; routes?: VercelRoute[] } & Partial<VercelSession>>(sessRes, {
+          provider: "vercel",
+          action: "preview",
+          resource: machine,
+          isWrite: false,
+        });
         routes = data.routes ?? data.session?.routes ?? [];
         if (routes.length > 0) this.routesByName.set(found.name, routes);
       }

@@ -3,9 +3,11 @@ import {
   defineComputeProvider,
   FoundResult,
   OutcomeUnknown,
+  parseUpstreamJson,
   ProviderFailure,
   Reason,
   Refusal,
+  requireExitStatus,
   type AllocateContext,
   type AllocateRequest,
   type AllocationReceipt,
@@ -74,8 +76,20 @@ class PodmanInstance {
         // Allow one inventory page or two base64-encoded output streams.
         limit: 256 * 1024,
       });
-      if (response.status === 200) return response.json<T>();
-      const error = response.json<{ reason: string; message: string; constraint?: string }>();
+      if (response.status === 200) {
+        return parseUpstreamJson<T>(response, {
+          provider: "podman",
+          action: effect?.action ?? "inventory",
+          resource: effect?.resource,
+          isWrite: Boolean(effect),
+        });
+      }
+      const error = parseUpstreamJson<{ reason: string; message: string; constraint?: string }>(response, {
+        provider: "podman",
+        action: effect?.action ?? "inventory",
+        resource: effect?.resource,
+        isWrite: Boolean(effect),
+      });
       if (response.status >= 500) throw new Error(error.message);
       const refused = new Refusal(error.reason, error.message);
       if (effect) refused.withAction(effect.action).withResource(effect.resource);
@@ -200,7 +214,7 @@ class PodmanInstance {
     await output.stdout(Buffer.from(result.stdout, "base64"));
     await output.stderr(Buffer.from(result.stderr, "base64"));
     if (result.truncated) output.truncated();
-    return {kind: "exited" as const, status: result.status};
+    return {kind: "exited" as const, status: requireExitStatus(result.status, "podman /v1/run")};
   }
 }
 

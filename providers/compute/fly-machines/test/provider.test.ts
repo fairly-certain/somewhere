@@ -27,7 +27,14 @@ function fixture() {
         throw new NetError("timeout", "fixture", "lost reply", 5000, true);
       }
       const body = await response.text();
-      return { status: response.status, json: () => JSON.parse(body) };
+      return {
+        status: response.status,
+        headers: [...response.headers.entries()],
+        body: new TextEncoder().encode(body),
+        text: () => body,
+        json: () => JSON.parse(body),
+        header: (name: string) => response.headers.get(name) ?? undefined,
+      };
     },
   } as unknown as Net;
   return {

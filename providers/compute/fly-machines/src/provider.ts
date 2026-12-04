@@ -4,6 +4,7 @@ import {
   FoundResult,
   NetError,
   OutcomeUnknown,
+  parseUpstreamJson,
   Reason,
   Refusal,
   State,
@@ -150,7 +151,12 @@ class FlyMachines implements ComputeInstance {
     });
     if (response.status === 404) return undefined;
     if (response.status !== 200) throw httpRefusal(response.status, "inventory", id);
-    const machine = response.json<FlyMachine & { instance_id?: string }>();
+    const machine = parseUpstreamJson<FlyMachine & { instance_id?: string }>(response, {
+      provider: "fly-machines",
+      action: "inventory",
+      resource: id,
+      isWrite: false,
+    });
     const version = machine?.version ?? machine?.instance_id;
     if (machine?.id !== id || !version || typeof machine.state !== "string" ||
         !machine.config || typeof machine.config !== "object" || Array.isArray(machine.config)) {
@@ -260,7 +266,12 @@ class FlyMachines implements ComputeInstance {
       signal: cx.signal,
     });
     if (acquired.status !== 201) throw httpRefusal(acquired.status, action, id);
-    const lease = acquired.json<{ data: FlyLease }>().data;
+    const lease = parseUpstreamJson<{ data?: FlyLease }>(acquired, {
+      provider: "fly-machines",
+      action,
+      resource: id,
+      isWrite: true,
+    }).data;
     if (!lease?.nonce || !Number.isSafeInteger(lease.expires_at)) {
       throw new Refusal(Reason.SW_PROVIDER_FAILED, `Fly returned an invalid Machine lease for ${id}`)
         .withAction(action).withResource(id);

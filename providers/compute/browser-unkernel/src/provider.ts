@@ -9,12 +9,14 @@
 import {
   defineComputeProvider,
   FoundResult,
+  invalidUpstreamEnvelope,
   NetError,
   OutcomeUnknown,
   parseUpstreamJson,
   Ran,
   Reason,
   Refusal,
+  requireExitStatus,
   shellQuote,
   State,
   type Attempted,
@@ -91,8 +93,19 @@ export class BrowserUnkernelInstance implements ComputeInstance {
     if (res.status !== 200) {
       throw new Error(`bridge /v1/spaces returned HTTP ${res.status}`);
     }
-    const body = res.json<{ spaces?: BridgeSpace[] }>();
-    return body.spaces ?? [];
+    const body = parseUpstreamJson<{ spaces?: unknown }>(res, {
+      provider: "browser-unkernel",
+      action: "inventory",
+      isWrite: false,
+    });
+    if (!body || typeof body !== "object" || !Array.isArray(body.spaces)) {
+      throw invalidUpstreamEnvelope(res, "{ spaces: [...] }", {
+        provider: "browser-unkernel",
+        action: "inventory",
+        isWrite: false,
+      });
+    }
+    return body.spaces as BridgeSpace[];
   }
 
   async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
@@ -199,33 +212,14 @@ export class BrowserUnkernelInstance implements ComputeInstance {
       );
     }
     const ran = parseUpstreamJson<{
-      exit_code?: number | null;
-      signal?: number | string | null;
+      exit_code?: unknown;
+      signal?: unknown;
       stdout_b64?: string;
       stderr_b64?: string;
     }>(res, { provider: "browser-unkernel", action: "exec", resource: request.machine, isWrite: true });
     if (ran.stdout_b64) await output.stdout(Buffer.from(ran.stdout_b64, "base64"));
     if (ran.stderr_b64) await output.stderr(Buffer.from(ran.stderr_b64, "base64"));
-    if (typeof ran.signal === "number" && Number.isInteger(ran.signal) && ran.signal > 0) {
-      return Ran.exited(128 + ran.signal);
-    }
-    if (typeof ran.signal === "string" && ran.signal.trim().length > 0) {
-      const sigMap: Record<string, number> = {
-        SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6,
-        SIGBUS: 7, SIGFPE: 8, SIGKILL: 9, SIGSEGV: 11, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15,
-      };
-      const normalized = ran.signal.trim().toUpperCase();
-      const sigNum = sigMap[normalized] ?? sigMap[`SIG${normalized}`];
-      if (sigNum !== undefined) return Ran.exited(128 + sigNum);
-      throw new OutcomeUnknown("exec", `browser tab command terminated by signal ${ran.signal}`);
-    }
-    if (typeof ran.exit_code === "number" && Number.isInteger(ran.exit_code)) {
-      return Ran.exited(ran.exit_code);
-    }
-    throw new OutcomeUnknown(
-      "exec",
-      `browser bridge returned no exit_code (exit_code=${String(ran.exit_code)}, signal=${String(ran.signal)})`,
-    );
+    return Ran.exited(requireExitStatus(ran.exit_code, "browser-unkernel /exec", { signal: ran.signal }));
   }
 
   async preview(_cx: ReadContext, machine: string, port: number): Promise<PreviewAccess> {
@@ -285,7 +279,11 @@ export class BrowserUnkernelInstance implements ComputeInstance {
       if (res.status !== 200) {
         return { holds: false, detail: `bridge /v1/health returned HTTP ${res.status}` };
       }
-      const data = res.json<{ spaces?: number }>();
+      const data = parseUpstreamJson<{ spaces?: number }>(res, {
+        provider: "browser-unkernel",
+        action: "inventory",
+        isWrite: false,
+      });
       return {
         holds: true,
         detail: `unkernel browser bridge reachable (${data.spaces ?? 0} tab(s) connected)`,

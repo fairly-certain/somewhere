@@ -3,9 +3,11 @@ import {
   defineComputeProvider,
   FoundResult,
   OutcomeUnknown,
+  parseUpstreamJson,
   ProviderFailure,
   Reason,
   Refusal,
+  requireExitStatus,
   type AllocateContext,
   type AllocateRequest,
   type AllocationReceipt,
@@ -73,8 +75,20 @@ class BoxLiteInstance {
         // JSON escaping can take six bytes for each output byte.
         limit: 256 * 1024,
       });
-      if (response.status === 200) return response.json<T>();
-      const error = response.json<{ reason: string; message: string }>();
+      if (response.status === 200) {
+        return parseUpstreamJson<T>(response, {
+          provider: "boxlite",
+          action: effect?.action ?? "inventory",
+          resource: effect?.resource,
+          isWrite: Boolean(effect),
+        });
+      }
+      const error = parseUpstreamJson<{ reason: string; message: string }>(response, {
+        provider: "boxlite",
+        action: effect?.action ?? "inventory",
+        resource: effect?.resource,
+        isWrite: Boolean(effect),
+      });
       if (response.status >= 500) throw new Error(error.message);
       const refused = new Refusal(error.reason, error.message);
       if (effect) refused.withAction(effect.action).withResource(effect.resource);
@@ -198,7 +212,7 @@ class BoxLiteInstance {
     await output.stdout(result.stdout);
     await output.stderr(result.stderr);
     if (result.truncated) output.truncated();
-    return {kind: "exited" as const, status: result.status};
+    return {kind: "exited" as const, status: requireExitStatus(result.status, "boxlite /v1/run")};
   }
 }
 
