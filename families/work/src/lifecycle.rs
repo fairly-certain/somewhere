@@ -5,18 +5,40 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sw_bundle::network_role::{OwnedResource, ServiceTarget};
 use sw_bundle::ticket_role::{DynTicketSource, TicketLink, TicketLookupResult};
-use sw_conditions::{AccessChecker, AccessDecision, ConditionRow, Recipe};
+use sw_conditions::{
+    AccessChecker, AccessDecision, ConditionRow, DEFAULT_SCOPE, Recipe, RecipeNeeds,
+};
 use sw_kernel_types::EffectFuture;
 
 /// Maximum automatic re-plans per waiting step before requiring human action
 /// (facts-and-offers.md, "Risks").
 pub const MAX_REPLANS: u32 = 2;
+
+/// Built-in org-neutral recipe name installed in [`StaticRecipeCatalog::default`].
+pub const DEFAULT_RECIPE_NAME: &str = "default";
+
+/// Returns the built-in org-neutral default recipe used when no organisation pack or explicit
+/// recipe overrides it.
+pub fn builtin_default_recipe() -> Recipe {
+    Recipe {
+        recipe: DEFAULT_RECIPE_NAME.into(),
+        version: 1,
+        scope: DEFAULT_SCOPE.into(),
+        capture: false,
+        inputs: BTreeMap::new(),
+        needs: RecipeNeeds::default(),
+        steps: Vec::new(),
+        ready: Vec::new(),
+        provides: Vec::new(),
+    }
+}
 
 /// Selects a recipe document from configuration rules (project/component -> recipe name).
 pub trait RecipeCatalog: Send + Sync + fmt::Debug {
@@ -29,7 +51,7 @@ pub trait RecipeCatalog: Send + Sync + fmt::Debug {
 }
 
 /// Static configuration-backed [`RecipeCatalog`].
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct StaticRecipeCatalog {
     pub recipes: BTreeMap<String, Recipe>,
     pub project_rules: BTreeMap<String, String>,
@@ -37,7 +59,25 @@ pub struct StaticRecipeCatalog {
     pub default_recipe: Option<String>,
 }
 
+impl Default for StaticRecipeCatalog {
+    fn default() -> Self {
+        Self::empty()
+            .with_recipe(builtin_default_recipe())
+            .with_default(DEFAULT_RECIPE_NAME)
+    }
+}
+
 impl StaticRecipeCatalog {
+    /// Creates an empty recipe catalog with no built-in default recipe.
+    pub fn empty() -> Self {
+        Self {
+            recipes: BTreeMap::new(),
+            project_rules: BTreeMap::new(),
+            component_rules: BTreeMap::new(),
+            default_recipe: None,
+        }
+    }
+
     pub fn with_recipe(mut self, recipe: Recipe) -> Self {
         self.recipes.insert(recipe.recipe.clone(), recipe);
         self
@@ -208,23 +248,62 @@ pub struct WorkRecord {
     pub updated_at: String,
 }
 
-/// Shared in-memory state table tracking active work items by ticket key.
-#[derive(Debug, Default)]
+type PersistFn = Arc<dyn Fn(&Path, &[u8]) + Send + Sync>;
+
+/// Shared state table tracking active work items by ticket key, optionally backed by a durable
+/// JSON state file on disk (and rehydrated from the kernel `workspaces` View across restarts).
+#[derive(Default)]
 pub struct WorkStore {
     entries: Mutex<BTreeMap<String, WorkRecord>>,
+    state_path: Option<PathBuf>,
+    persist: Option<PersistFn>,
+}
+
+impl fmt::Debug for WorkStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkStore")
+            .field("state_path", &self.state_path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl WorkStore {
+    /// Opens a file-backed [`WorkStore`] using a caller-supplied durable writer (such as
+    /// `sw_store::durable::replace`), loading any previously persisted records from `path`.
+    pub fn open_durable(
+        path: impl Into<PathBuf>,
+        persist: impl Fn(&Path, &[u8]) + Send + Sync + 'static,
+    ) -> Self {
+        let path = path.into();
+        let entries = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, WorkRecord>>(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            entries: Mutex::new(entries),
+            state_path: Some(path),
+            persist: Some(Arc::new(persist)),
+        }
+    }
+
     pub fn get(&self, ticket: &str) -> Option<WorkRecord> {
         self.entries
             .lock()
-            .ok()
-            .and_then(|g| g.get(ticket).cloned())
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(ticket)
+            .cloned()
     }
 
     pub fn upsert(&self, record: WorkRecord) {
-        if let Ok(mut g) = self.entries.lock() {
+        let snapshot = {
+            let mut g = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
             g.insert(record.ticket.clone(), record);
+            self.state_path.as_ref().map(|_| g.clone())
+        };
+        if let (Some(path), Some(persist), Some(map)) = (&self.state_path, &self.persist, snapshot)
+            && let Ok(bytes) = serde_json::to_vec(&map)
+        {
+            persist(path, &bytes);
         }
     }
 }

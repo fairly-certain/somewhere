@@ -39,7 +39,7 @@ pub use ir::{
     PlanTrust, PlanVpnRequirement, StepCleanup, StepOutcomeSummary, SwPlanV1, ValidatedPlan,
     requires_trust_approval, resolve_step_arguments, validate_plan,
 };
-use outcome::{check_step_failure, step_output_failed};
+use outcome::{CleanupSummary, check_step_failure, step_output_failed};
 pub use trust::{PROJECT_APPROVE, ProjectApproveOutput, TRUST_APPROVE_KEY, format_trust_resource};
 use verify::{WorkCleanupVerify, verify_effect_classes};
 
@@ -491,10 +491,19 @@ impl Verb for PlanApply {
             .map(|s| (s.id.as_str(), s.capability.as_str()))
             .collect();
         let mut settled_outputs: BTreeMap<String, Value> = BTreeMap::new();
-        let mut cleanups_ran = 0usize;
+        let mut cleanups = CleanupSummary::default();
         for child in call.children {
-            if child.key.as_str().starts_with("cleanup:") {
-                cleanups_ran += 1;
+            if let Some(idx_str) = child.key.as_str().strip_prefix("cleanup:") {
+                let step = idx_str
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|idx| validated.plan.steps.get(idx));
+                let step_id = step.map(|s| s.id.as_str());
+                let cleanup_cap = step
+                    .and_then(|s| s.cleanup.as_ref())
+                    .map(|c| c.capability.as_str())
+                    .unwrap_or("");
+                cleanups.record(step_id, cleanup_cap, child);
             } else {
                 let cap = step_cap_by_id
                     .get(child.key.as_str())
@@ -515,7 +524,7 @@ impl Verb for PlanApply {
         for &idx in &validated.topo_indices {
             let step = &validated.plan.steps[idx];
             if let Some(outcome) = children_by_key.get(step.id.as_str()) {
-                check_step_failure(step, outcome, cleanups_ran)?;
+                check_step_failure(step, outcome, &cleanups)?;
             }
         }
 

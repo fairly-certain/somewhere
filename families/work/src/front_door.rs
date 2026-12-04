@@ -25,7 +25,7 @@ use crate::lifecycle::{
     implements_claim_value,
 };
 use crate::verbs::WorkFailure;
-use crate::{OfferSource, WorkAccessChecker, read_condition_rows};
+use crate::{OfferSource, WorkAccessChecker, read_condition_rows, read_workspace_record};
 
 /// Shared runtime dependencies for the three front-door work verbs.
 #[derive(Debug, Clone)]
@@ -39,6 +39,19 @@ pub(crate) struct FrontDoor {
     pub code: Option<Arc<dyn DynCodeHost>>,
     pub code_for_context: Option<Arc<dyn crate::ContextCodeHost>>,
     pub store: Arc<WorkStore>,
+}
+
+impl FrontDoor {
+    /// Looks up a work record in the in-memory/file-backed [`WorkStore`], falling back to the
+    /// durable kernel `workspaces` View across daemon restarts.
+    async fn load_record(&self, ticket_key: &str) -> Option<WorkRecord> {
+        if let Some(rec) = self.store.get(ticket_key) {
+            return Some(rec);
+        }
+        let rehydrated = read_workspace_record(&self.daemon, ticket_key).await?;
+        self.store.upsert(rehydrated.clone());
+        Some(rehydrated)
+    }
 }
 
 fn services_from_recipe(recipe: &Recipe) -> Vec<ServiceTarget> {
@@ -368,8 +381,8 @@ impl Verb for Continue {
         let key = input.ticket.trim().to_ascii_uppercase();
         let mut record = self
             .ctx
-            .store
-            .get(&key)
+            .load_record(&key)
+            .await
             .ok_or_else(|| WorkFailure::UnknownWork(key.clone()))?;
         if record.replan_count >= MAX_REPLANS {
             return Err(WorkFailure::ReplanBoundExceeded(key));
@@ -510,8 +523,8 @@ impl Verb for Finish {
         let key = input.ticket.trim().to_ascii_uppercase();
         let mut record = self
             .ctx
-            .store
-            .get(&key)
+            .load_record(&key)
+            .await
             .ok_or_else(|| WorkFailure::UnknownWork(key.clone()))?;
 
         let uncommitted = self

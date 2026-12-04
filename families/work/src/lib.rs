@@ -33,9 +33,9 @@ use sw_kernel_types::{
 use sw_verb::{Invalid, Verb, complete, declare};
 
 pub use lifecycle::{
-    DeliverOutcome, MAX_REPLANS, NoopWorkspaceHooks, RecipeCatalog, StaticRecipeCatalog,
-    UncommittedReport, WorkRecord, WorkStore, WorkspaceHooks, deliver_change_link,
-    focuses_claim_value, implements_claim_value,
+    DEFAULT_RECIPE_NAME, DeliverOutcome, MAX_REPLANS, NoopWorkspaceHooks, RecipeCatalog,
+    StaticRecipeCatalog, UncommittedReport, WorkRecord, WorkStore, WorkspaceHooks,
+    builtin_default_recipe, deliver_change_link, focuses_claim_value, implements_claim_value,
 };
 pub use verbs::reason::{self, CLASSES, HINTS};
 
@@ -164,9 +164,54 @@ pub(crate) async fn read_condition_rows(daemon: &FamilyDaemonSlot) -> Vec<Condit
     rows
 }
 
+/// Rehydrates a durable [`WorkRecord`] for `ticket_key` from the kernel `workspaces` View.
+pub(crate) async fn read_workspace_record(
+    daemon: &FamilyDaemonSlot,
+    ticket_key: &str,
+) -> Option<WorkRecord> {
+    let handle = daemon.get()?;
+    let mut offset = 0usize;
+    loop {
+        let page = handle
+            .view(ViewRequest {
+                view: WORKSPACES_VIEW.into(),
+                offset,
+                ..ViewRequest::default()
+            })
+            .await
+            .ok()?;
+        let count = page.rows.len();
+        for entry in page.rows {
+            let payload = entry.get("current").cloned().unwrap_or(entry);
+            if let Ok(record) = serde_json::from_value::<WorkRecord>(payload)
+                && record.ticket.eq_ignore_ascii_case(ticket_key)
+            {
+                return Some(record);
+            }
+        }
+        if let Some(next) = page.omissions.continuation
+            && next.offset > offset
+            && count > 0
+        {
+            offset = next.offset;
+        } else {
+            return None;
+        }
+    }
+}
+
 /// Registers `work.plan.v1`, `work.start.v1`, `work.continue.v1`, `work.finish.v1`,
 /// the `plans` View, and the `workspaces` View.
 pub fn register(composer: &mut Composer, settings: &Settings) -> Result<(), RegisterError> {
+    register_with_store(composer, settings, Arc::new(WorkStore::default()))
+}
+
+/// Registers the work family with a caller-provided [`WorkStore`] (e.g. file-backed).
+pub fn register_with_store(
+    composer: &mut Composer,
+    settings: &Settings,
+    store: Arc<WorkStore>,
+) -> Result<(), RegisterError> {
     if let Some(reg) = &settings.claim_types {
         register_condition_types(reg)?;
     }
@@ -211,7 +256,7 @@ pub fn register(composer: &mut Composer, settings: &Settings) -> Result<(), Regi
         tickets: settings.tickets.clone(),
         code: settings.code.clone(),
         code_for_context: settings.code_for_context.clone(),
-        store: Arc::new(WorkStore::default()),
+        store,
     };
     composer.capability(complete(
         declare(front_door::Start { ctx: ctx.clone() }, ADAPTER).options(|o| {
