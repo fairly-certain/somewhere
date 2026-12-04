@@ -42,7 +42,7 @@ func TestFeatureCompositionAndActionApproval(t *testing.T) {
 	}
 	for _, path := range []string{"/", "/hosts/lab/machines/firecracker%2Fint-1", "/setup?host=lab", "/static/machines/main.js", "/static/logs/client.js", "/static/app.css", "/api/workbench/lab/int-1"} {
 		recorder := httptest.NewRecorder()
-		server.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+		server.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7070"+path, nil))
 		if recorder.Code != http.StatusOK {
 			t.Fatalf("%s returned %d: %s", path, recorder.Code, recorder.Body.String())
 		}
@@ -51,16 +51,17 @@ func TestFeatureCompositionAndActionApproval(t *testing.T) {
 		t.Fatal("passive reads changed a machine")
 	}
 	for _, scenario := range []struct {
-		method, origin, site string
-		approved             bool
-		status               int
+		method, host, origin, site string
+		approved                   bool
+		status                     int
 	}{
-		{http.MethodGet, "", "", false, http.StatusNotFound},
-		{http.MethodPost, "", "", false, http.StatusForbidden},
-		{http.MethodPost, "http://evil.invalid", "cross-site", true, http.StatusForbidden},
-		{http.MethodPost, "http://example.com", "same-origin", true, http.StatusOK},
+		{http.MethodGet, "127.0.0.1:7070", "", "", false, http.StatusNotFound},
+		{http.MethodPost, "127.0.0.1:7070", "", "", false, http.StatusForbidden},
+		{http.MethodPost, "127.0.0.1:7070", "http://evil.invalid", "cross-site", true, http.StatusForbidden},
+		{http.MethodPost, "rebind.example:7070", "http://rebind.example:7070", "same-origin", true, http.StatusForbidden},
+		{http.MethodPost, "127.0.0.1:7070", "http://127.0.0.1:7070", "same-origin", true, http.StatusOK},
 	} {
-		request := httptest.NewRequest(scenario.method, "http://example.com/api/workbench/lab/int-1/wake", nil)
+		request := httptest.NewRequest(scenario.method, "http://"+scenario.host+"/api/workbench/lab/int-1/wake", nil)
 		if scenario.approved {
 			request.Header.Set("X-Sw-Action", "1")
 		}
@@ -74,6 +75,58 @@ func TestFeatureCompositionAndActionApproval(t *testing.T) {
 	}
 	if source.mutations != 1 {
 		t.Fatalf("unapproved mutations=%d", source.mutations)
+	}
+}
+
+func TestDashboardRejectsDNSRebindingAndSetsSecurityHeaders(t *testing.T) {
+	source := &benchFixture{}
+	server, err := New(Options{Fleet: snapshots{}, Workbench: source})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// DNS-rebound GET /api/fleet must be refused with 403.
+	rebindGet := httptest.NewRecorder()
+	getReq := httptest.NewRequest(http.MethodGet, "http://rebind.example:7070/api/fleet", nil)
+	getReq.Header.Set("Origin", "http://rebind.example:7070")
+	server.ServeHTTP(rebindGet, getReq)
+	if rebindGet.Code != http.StatusForbidden {
+		t.Fatalf("DNS-rebound GET /api/fleet status=%d body=%s", rebindGet.Code, rebindGet.Body.String())
+	}
+
+	// DNS-rebound POST action with matching Origin and X-Sw-Action must be refused with 403.
+	rebindPost := httptest.NewRecorder()
+	postReq := httptest.NewRequest(http.MethodPost, "http://rebind.example:7070/api/workbench/lab/int-1/wake", nil)
+	postReq.Header.Set("Origin", "http://rebind.example:7070")
+	postReq.Header.Set("X-Sw-Action", "1")
+	server.ServeHTTP(rebindPost, postReq)
+	if rebindPost.Code != http.StatusForbidden || source.mutations != 0 {
+		t.Fatalf("DNS-rebound POST status=%d mutations=%d body=%s", rebindPost.Code, source.mutations, rebindPost.Body.String())
+	}
+
+	// Loopback GET / succeeds and includes CSP + security headers.
+	okRec := httptest.NewRecorder()
+	server.ServeHTTP(okRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7070/", nil))
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("loopback GET / status=%d", okRec.Code)
+	}
+	for header, want := range map[string]string{
+		"Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'",
+		"X-Frame-Options":         "DENY",
+		"X-Content-Type-Options":  "nosniff",
+		"Referrer-Policy":         "no-referrer",
+	} {
+		if got := okRec.Header().Get(header); got != want {
+			t.Fatalf("%s=%q, want %q", header, got, want)
+		}
+	}
+
+	// Explicitly allowed tailnet host is accepted, while other hosts remain forbidden.
+	server.AllowHosts("dash.tailnet.ts.net")
+	tailRec := httptest.NewRecorder()
+	server.ServeHTTP(tailRec, httptest.NewRequest(http.MethodGet, "https://dash.tailnet.ts.net/", nil))
+	if tailRec.Code != http.StatusOK {
+		t.Fatalf("allowlisted tailnet GET / status=%d", tailRec.Code)
 	}
 }
 func TestDashboardJavaScriptSyntax(t *testing.T) {
@@ -110,7 +163,7 @@ func TestNoContractIsServedUnderV1(t *testing.T) {
 	}
 	for _, path := range []string{"/v1/gateway", "/v1/vpn", "/v1/machines", "/v1/vpn/placement"} {
 		recorder := httptest.NewRecorder()
-		server.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+		server.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7070"+path, nil))
 		if recorder.Code == http.StatusOK && strings.Contains(recorder.Body.String(), `"contract_version"`) {
 			t.Fatalf("%s: %d %q", path, recorder.Code, recorder.Body.String())
 		}

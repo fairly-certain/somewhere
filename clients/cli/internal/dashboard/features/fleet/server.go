@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/internal/dashboard/httpui"
@@ -32,22 +33,25 @@ type Actor interface {
 
 // Options configure a Server.
 type Options struct {
-	Context context.Context // lifetime of background collections
-	Fleet   Snapshotter
-	Actions Actor         // nil renders the page without action buttons
-	Refresh time.Duration // browser poll interval and snapshot cache TTL; zero selects DefaultRefresh
-	Version string        // Forge version shown in the footer
-	Now     func() time.Time
+	Context      context.Context // lifetime of background collections
+	Fleet        Snapshotter
+	Actions      Actor         // nil renders the page without action buttons
+	Refresh      time.Duration // browser poll interval and snapshot cache TTL; zero selects DefaultRefresh
+	Version      string        // Forge version shown in the footer
+	Now          func() time.Time
+	AllowedHosts []string // extra non-loopback Host values permitted (configured listen/tailnet hosts)
 }
 
 // Server is an http.Handler for the dashboard.
 type Server struct {
-	mux       *http.ServeMux
-	cache     *cache
-	templates *template.Template
-	refresh   time.Duration
-	version   string
-	actions   Actor
+	mux          *http.ServeMux
+	cache        *cache
+	templates    *template.Template
+	refresh      time.Duration
+	version      string
+	actions      Actor
+	mu           sync.RWMutex
+	allowedHosts []string
 }
 
 // New builds the handler. It fails only when the embedded templates do not parse.
@@ -67,7 +71,15 @@ func New(options Options) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("dashboard: static assets: %w", err)
 	}
-	server := &Server{mux: http.NewServeMux(), cache: newCache(options.Fleet, refresh, options.Now), templates: templates, refresh: refresh, version: options.Version, actions: options.Actions}
+	server := &Server{
+		mux:          http.NewServeMux(),
+		cache:        newCache(options.Fleet, refresh, options.Now),
+		templates:    templates,
+		refresh:      refresh,
+		version:      options.Version,
+		actions:      options.Actions,
+		allowedHosts: append([]string(nil), options.AllowedHosts...),
+	}
 	server.cache.ctx = options.Context
 	httpui.RegisterStatic(server.mux)
 	server.mux.HandleFunc("POST /api/hosts/{host}/machines/{machine}/{action}", server.handleAction)
@@ -80,13 +92,32 @@ func New(options Options) (*Server, error) {
 	return server, nil
 }
 
+// AllowHosts appends explicitly allowed non-loopback hostnames.
+func (s *Server) AllowHosts(hosts ...string) {
+	s.mu.Lock()
+	s.allowedHosts = append(s.allowedHosts, hosts...)
+	s.mu.Unlock()
+}
+
+func (s *Server) extraAllowedHosts() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.allowedHosts) == 0 {
+		return nil
+	}
+	return append([]string(nil), s.allowedHosts...)
+}
+
 // Refresh is the effective poll interval and cache TTL.
 func (s *Server) Refresh() time.Duration { return s.refresh }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	s.mux.ServeHTTP(w, r)
+	httpui.SetSecurityHeaders(w)
+	extra := s.extraAllowedHosts()
+	if !httpui.CheckHost(w, r, extra) {
+		return
+	}
+	s.mux.ServeHTTP(w, httpui.WithAllowedHosts(r, extra))
 }
 
 func (s *Server) data(r *http.Request) pageData {

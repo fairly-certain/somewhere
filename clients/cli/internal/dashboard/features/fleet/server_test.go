@@ -55,7 +55,7 @@ func newTestServer(t *testing.T, source Snapshotter, refresh time.Duration) *Ser
 func get(t *testing.T, server http.Handler, path string) *httptest.ResponseRecorder {
 	t.Helper()
 	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7070"+path, nil))
 	return recorder
 }
 
@@ -196,7 +196,7 @@ func (f *fakeActor) ActOn(_ context.Context, host, machine, action string, pid i
 func post(t *testing.T, server http.Handler, path string, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
 	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodPost, path, nil)
+	request := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7070"+path, nil)
 	for key, value := range headers {
 		request.Header.Set(key, value)
 	}
@@ -259,6 +259,32 @@ func TestActionsRequireHeaderCallActorAndInvalidateCache(t *testing.T) {
 	}
 	if disabled := post(t, noActions, "/api/hosts/mac/machines/int-8920/wake", map[string]string{"X-Sw-Action": "1"}); disabled.Code != http.StatusNotImplemented {
 		t.Fatalf("disabled actions=%d", disabled.Code)
+	}
+}
+
+func TestFleetServerRejectsDNSRebinding(t *testing.T) {
+	source := &fakeFleet{snapshot: sampleSnapshot()}
+	actor := &fakeActor{}
+	server, err := New(Options{Fleet: source, Actions: actor, Refresh: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	getRec := httptest.NewRecorder()
+	getReq := httptest.NewRequest(http.MethodGet, "http://rebind.example:7070/api/fleet", nil)
+	getReq.Header.Set("Origin", "http://rebind.example:7070")
+	server.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusForbidden {
+		t.Fatalf("DNS-rebound GET /api/fleet=%d body=%s", getRec.Code, getRec.Body.String())
+	}
+
+	postRec := httptest.NewRecorder()
+	postReq := httptest.NewRequest(http.MethodPost, "http://rebind.example:7070/api/hosts/mac/machines/int-8920/wake", nil)
+	postReq.Header.Set("Origin", "http://rebind.example:7070")
+	postReq.Header.Set("X-Sw-Action", "1")
+	server.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusForbidden || len(actor.calls) != 0 {
+		t.Fatalf("DNS-rebound POST=%d calls=%v body=%s", postRec.Code, actor.calls, postRec.Body.String())
 	}
 }
 

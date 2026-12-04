@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/internal/dashboard"
@@ -71,7 +72,8 @@ The default browser opens when one is available (dashboard.open, --open/--no-ope
 			if address == "" {
 				address = dashboard.DefaultListen
 			}
-			if _, _, err := net.SplitHostPort(address); err != nil {
+			listenHost, _, splitErr := net.SplitHostPort(address)
+			if splitErr != nil {
 				return clierror.New("SW_DASHBOARD_LISTEN_INVALID", "--listen must be host:port such as 127.0.0.1:7070")
 			}
 			// An explicit --refresh wins without reading the configured value, so a
@@ -116,7 +118,14 @@ The default browser opens when one is available (dashboard.open, --open/--no-ope
 			actions := dashboardActions{daemon: daemon, report: cmd.ErrOrStderr(), localName: localName, kill: killActor}
 			reads := dashboardFleet{daemon: daemon, report: cmd.ErrOrStderr(), localName: localName, version: info.Version, localOnly: local, now: time.Now}
 			workbench := daemonWorkbench{daemon: daemon, report: cmd.ErrOrStderr(), localName: localName, options: options}
-			server, err := dashboard.New(dashboard.Options{Context: cmd.Context(), Fleet: reads, Actions: actions, Refresh: refresh, Version: info.Version, Workbench: workbench})
+			var allowedHosts []string
+			if listenHost != "" && listenHost != "0.0.0.0" && listenHost != "::" {
+				allowedHosts = append(allowedHosts, listenHost)
+			}
+			if joinTailnet && tailnetHostname != "" {
+				allowedHosts = append(allowedHosts, tailnetHostname)
+			}
+			server, err := dashboard.New(dashboard.Options{Context: cmd.Context(), Fleet: reads, Actions: actions, Refresh: refresh, Version: info.Version, Workbench: workbench, AllowedHosts: allowedHosts})
 			if err != nil {
 				return clierror.New("SW_DASHBOARD_INTERNAL", "cannot build the dashboard").WithCause(err)
 			}
@@ -139,6 +148,12 @@ The default browser opens when one is available (dashboard.open, --open/--no-ope
 					_ = listener.Close()
 					return clierror.New("SW_DASHBOARD_TAILNET_FAILED", "cannot listen on the tailnet").WithCause(err).
 						WithHint("Log in with the printed URL, or export TS_AUTHKEY from the Tailscale admin console")
+				}
+				if tailnetListener.Node != "" {
+					server.AllowHosts(tailnetListener.Node)
+				}
+				if parsed, parseErr := url.Parse(tailnetListener.URL); parseErr == nil && parsed.Hostname() != "" {
+					server.AllowHosts(parsed.Hostname())
 				}
 				start.TailnetURL = tailnetListener.URL
 				listeners = append(listeners, tailnetListener)

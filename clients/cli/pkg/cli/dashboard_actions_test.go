@@ -36,7 +36,7 @@ func TestTheDashboardWakesAndSleepsThroughTheDaemon(t *testing.T) {
 		t.Fatal(err)
 	}
 	post := func(path string) *httptest.ResponseRecorder {
-		request := httptest.NewRequest(http.MethodPost, path, nil)
+		request := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7070"+path, nil)
 		request.Header.Set("X-Sw-Action", "1")
 		response := httptest.NewRecorder()
 		server.ServeHTTP(response, request)
