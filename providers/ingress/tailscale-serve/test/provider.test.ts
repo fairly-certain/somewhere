@@ -45,7 +45,9 @@ describe("tailscale-serve ingress provider", () => {
     const app = createTailscaleServeProvider({ runner });
 
     const manifest = app.buildManifest();
-    expect(manifest.id).toBe("sw-ingress-tailscale-serve");
+    expect(manifest.bundle).toBe("sw-ingress-tailscale-serve");
+    expect(manifest.host).toBe("subprocess");
+    expect(manifest.host_protocol).toEqual({ min: 2, max: 2 });
     expect((manifest.ingress_role as { kind: string }).kind).toBe("tailscale-serve");
 
     const hello = await app.handleRpc("hello", {});

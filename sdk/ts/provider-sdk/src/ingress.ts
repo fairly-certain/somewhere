@@ -3,14 +3,15 @@
  * and `daemon/bundle/src/ingress_wire.rs`.
  *
  * Implements JSON-RPC stdio framing (`hello`, `probe`, `ingress.inspect`, `ingress.expose`,
- * `ingress.verify`, `ingress.revoke`, `ingress.lookup`) and `--write-manifest <dir>` bundle
- * manifest generation.
+ * `ingress.verify`, `ingress.revoke`, `ingress.lookup`) and `manifest <dir>` (or
+ * `--write-manifest <dir>`) bundle manifest generation.
  */
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import type { JsonValue } from "./digest.ts";
+import { canonicalDigest, type JsonValue } from "./digest.ts";
 import { Refusal, Reason, RPC_FAILED, RPC_METHOD_NOT_FOUND, toRpcError } from "./errors.ts";
+import { HOST_PROTOCOL } from "./manifest.ts";
 import type { PackageMetadata } from "./types.ts";
 
 export type IngressVerb = "inspect" | "expose" | "verify" | "revoke" | "lookup";
@@ -133,17 +134,38 @@ export function validateIngressDescribe(desc: IngressDescribe): void {
   }
 }
 
+/** An ingress bundle takes no typed configuration; its manifest still names a schema by digest. */
+export const INGRESS_CONFIG_SCHEMA: Record<string, JsonValue> = { type: "object" };
+
+/**
+ * Builds the full `BundleManifest` JSON (`core/contract/src/generated.rs`) for an ingress
+ * bundle, with `ingress_role` as `daemon/bundle/src/ingress_role.rs` reads it.
+ */
 export function buildIngressManifest(
   bundleId: string,
   version: string,
   desc: IngressDescribe,
+  publisher: string = bundleId,
 ): Record<string, JsonValue> {
   validateIngressDescribe(desc);
   return {
-    id: bundleId,
+    bundle: bundleId,
     version,
-    protocol: 2,
+    publisher,
+    host_protocol: { min: HOST_PROTOCOL, max: HOST_PROTOCOL },
+    platforms: ["any"],
+    host: "subprocess",
     provides: [],
+    requires: [],
+    optional: [],
+    configuration: canonicalDigest(INGRESS_CONFIG_SCHEMA),
+    permissions: [],
+    network: [],
+    secrets: [],
+    devices: [],
+    limits: {
+      in_flight: 2,
+    },
     ingress_role: {
       kind: desc.kind,
       verbs: [...desc.verbs],
@@ -165,6 +187,7 @@ export function defineIngressProvider(spec: IngressProviderSpec): IngressProvide
   validateIngressDescribe(desc);
 
   const version = spec.version ?? "0.1.0";
+  const publisher = spec.package?.publisher?.trim() || spec.bundleId;
   let instancePromise: Promise<IngressInstance> | null = null;
   const getInstance = (): Promise<IngressInstance> => {
     if (!instancePromise) {
@@ -245,17 +268,19 @@ export function defineIngressProvider(spec: IngressProviderSpec): IngressProvide
 
   const writeManifest = async (dir: string): Promise<void> => {
     await mkdir(dir, { recursive: true });
-    const manifest = buildIngressManifest(spec.bundleId, version, desc);
+    const manifest = buildIngressManifest(spec.bundleId, version, desc, publisher);
+    const schemas = { [canonicalDigest(INGRESS_CONFIG_SCHEMA)]: INGRESS_CONFIG_SCHEMA };
     await writeFile(join(dir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-    await writeFile(join(dir, "schemas.json"), "{}\n", "utf8");
+    await writeFile(join(dir, "schemas.json"), `${JSON.stringify(schemas, null, 2)}\n`, "utf8");
   };
 
   const runMain = async (argv: string[] = process.argv.slice(2)): Promise<void> => {
-    const manifestIdx = argv.indexOf("--write-manifest");
+    // `manifest <dir>` is the form `sw provider` and compute bundles use; `--write-manifest` stays.
+    const manifestIdx = argv[0] === "manifest" ? 0 : argv.indexOf("--write-manifest");
     if (manifestIdx >= 0) {
       const outDir = argv[manifestIdx + 1];
       if (!outDir) {
-        throw new Error("--write-manifest requires an output directory");
+        throw new Error(`${argv[manifestIdx]} requires an output directory`);
       }
       await writeManifest(outDir);
       return;
@@ -302,7 +327,7 @@ export function defineIngressProvider(spec: IngressProviderSpec): IngressProvide
 
   return {
     describe: () => ({ ...desc, verbs: [...desc.verbs], scopes: [...desc.scopes], owns: [...desc.owns] }),
-    buildManifest: () => buildIngressManifest(spec.bundleId, version, desc),
+    buildManifest: () => buildIngressManifest(spec.bundleId, version, desc, publisher),
     writeManifest,
     handleRpc,
     runMain,

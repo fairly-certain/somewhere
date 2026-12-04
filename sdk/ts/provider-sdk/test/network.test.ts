@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import {
   buildNetworkManifest,
@@ -323,5 +326,92 @@ describe("Protocol 2 network_role RPC server", () => {
 
     input.end();
     await done;
+  });
+});
+
+describe("network_role verb gating and manifest CLI", () => {
+  test("refuses network.verify when the verify verb is not declared", async () => {
+    const app = defineNetworkProvider({
+      kind: "sample-net",
+      configSchema: { type: "object", additionalProperties: false, properties: {} },
+      describe: sampleDescribe(),
+      configure: () => makeInMemoryInstance(),
+    });
+    // Definition refuses a describe without `verify`; the served verb set is read at serve
+    // time, so withdraw it afterwards to reach the gate its four sibling verbs already have.
+    app.spec.describe.verbs = app.spec.describe.verbs.filter((v) => v !== "verify");
+
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const received: Array<Record<string, unknown>> = [];
+    let buf = "";
+    output.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      while (buf.includes("\n")) {
+        const idx = buf.indexOf("\n");
+        received.push(JSON.parse(buf.slice(0, idx)) as Record<string, unknown>);
+        buf = buf.slice(idx + 1);
+      }
+    });
+    const runner = RecordingGuestRunner.succeeding();
+    const done = app.serve(input, output, runner);
+    const send = (msg: Record<string, unknown>) =>
+      input.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
+    const waitFor = async (id: number) => {
+      for (let i = 0; i < 100; i++) {
+        const found = received.find((m) => m.id === id);
+        if (found) return found;
+        await Bun.sleep(5);
+      }
+      throw new Error(`timeout waiting for id ${id}`);
+    };
+
+    send({ id: 1, method: "hello", params: { protocol: { min: 2, max: 2 } } });
+    await waitFor(1);
+    send({ id: 2, method: "instance.configure", params: { instance: "n1", configuration: {} } });
+    await waitFor(2);
+    send({
+      id: 3,
+      method: "network.verify",
+      params: {
+        instance: "n1",
+        request: {
+          guest: "g1",
+          services: [{ service: "git", host: "git.internal", port: 443, protocol: "https", dns: "private" }],
+        },
+      },
+    });
+    const refused = await waitFor(3);
+    expect(refused.result).toBeUndefined();
+    const data = (refused.error as Record<string, unknown>).data as Record<string, unknown>;
+    expect(data.reason).toBe(Reason.SW_PROVIDER_ACTION_UNSUPPORTED);
+    expect(data.message).toBe("verify verb not declared");
+    expect(runner.calls().length).toBe(0);
+
+    input.end();
+    await done;
+  });
+
+  test("runMain writes the bundle for `manifest <dir>` and for `--write-manifest <dir>`", async () => {
+    const app = defineNetworkProvider({
+      kind: "sample-net",
+      configSchema: { type: "object", additionalProperties: false, properties: {} },
+      describe: sampleDescribe(),
+      configure: () => makeInMemoryInstance(),
+    });
+    const root = mkdtempSync(join(tmpdir(), "sw-net-manifest-cli-"));
+    try {
+      // `manifest <dir>` is what `sw provider` runs (clients/cli/pkg/cli/provider.go).
+      await app.runMain(["manifest", join(root, "positional")]);
+      await app.runMain(["--write-manifest", join(root, "flag")]);
+      for (const name of ["manifest.json", "schemas.json"]) {
+        const positional = readFileSync(join(root, "positional", name), "utf8");
+        expect(positional).toBe(readFileSync(join(root, "flag", name), "utf8"));
+      }
+      const written = JSON.parse(readFileSync(join(root, "positional", "manifest.json"), "utf8"));
+      expect(written).toEqual(app.manifest().manifest);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

@@ -216,6 +216,6 @@ describe("providers/ingress/dns01-wildcard", () => {
 
     const app = createDns01WildcardProvider();
     expect(app.describe().kind).toBe("dns01-wildcard");
-    expect(app.buildManifest().id).toBe("sw-ingress-dns01-wildcard");
+    expect(app.buildManifest().bundle).toBe("sw-ingress-dns01-wildcard");
   });
 });

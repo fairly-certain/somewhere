@@ -597,6 +597,9 @@ export function defineNetworkProvider<
       }
 
       if (method === "network.verify") {
+        if (!verbSet.has("verify")) {
+          throw new Refusal(Reason.SW_PROVIDER_ACTION_UNSUPPORTED, "verify verb not declared");
+        }
         const inst = getInstance(params.instance);
         const request = params.request as unknown as NetworkVerifyRequest;
         const rows = await inst.verify(request, activeGuestRunner);
@@ -633,11 +636,12 @@ export function defineNetworkProvider<
   };
 
   const runMain = async (argv: string[] = process.argv.slice(2)): Promise<void> => {
-    const writeIdx = argv.indexOf("--write-manifest");
+    // `manifest <dir>` is the form `sw provider` and compute bundles use; `--write-manifest` stays.
+    const writeIdx = argv[0] === "manifest" ? 0 : argv.indexOf("--write-manifest");
     if (writeIdx !== -1) {
       const dir = argv[writeIdx + 1];
       if (!dir) {
-        process.stderr.write("usage: --write-manifest <dir>\n");
+        process.stderr.write(`usage: ${argv[writeIdx]} <dir>\n`);
         process.exitCode = 2;
         return;
       }

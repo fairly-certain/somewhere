@@ -162,6 +162,6 @@ describe("providers/ingress/cloudflare-tunnel", () => {
 
     const app = createCloudflareTunnelProvider();
     expect(app.describe().kind).toBe("cloudflare-tunnel");
-    expect(app.buildManifest().id).toBe("sw-ingress-cloudflare-tunnel");
+    expect(app.buildManifest().bundle).toBe("sw-ingress-cloudflare-tunnel");
   });
 });
