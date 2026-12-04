@@ -86,7 +86,7 @@ func TestInvocationsFindCommandsInCodeOnly(t *testing.T) {
 
 func TestInstallStatusAndLinks(t *testing.T) {
 	home := t.TempDir()
-	for _, dir := range []string{".claude", ".codex"} {
+	for _, dir := range []string{".claude", ".codex", ".cursor", ".config/opencode", ".pi/agent"} {
 		if err := os.MkdirAll(filepath.Join(home, dir), 0o755); err != nil {
 			t.Fatal(err)
 		}

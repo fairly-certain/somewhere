@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/guestinfo"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/role"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/skills"
 	"github.com/spf13/cobra"
 )
 
@@ -74,6 +76,11 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 		result.HostChecks = append(result.HostChecks, checks...)
 	} else if !isViewUnknownErr(readinessErr) {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("readiness view unavailable: %v", refusedAt(readinessErr)))
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		if check, ok := doctorAgentSkillsCheck(home); ok {
+			result.HostChecks = append(result.HostChecks, check)
+		}
 	}
 
 	if machinesErr != nil {
@@ -381,6 +388,30 @@ func doctorHasNonTrivialFault(result cliVersionDriftResult) bool {
 		}
 	}
 	return false
+}
+
+func doctorAgentSkillsCheck(home string) (cliHostCheck, bool) {
+	present, set := isManagedSkillsPresent(home)
+	if !present {
+		return cliHostCheck{}, false
+	}
+	entries := skills.Status(home, set)
+	ok, msg := skills.Summary(entries)
+	if ok {
+		return cliHostCheck{
+			Subject: "host",
+			Name:    "agent-skills",
+			Level:   "ok",
+			Message: msg,
+		}, true
+	}
+	return cliHostCheck{
+		Subject: "host",
+		Name:    "agent-skills",
+		Level:   "warn",
+		Message: msg,
+		Fix:     "sw agent setup",
+	}, true
 }
 
 func doctorPucaAvailable(cmd *cobra.Command, options *globalOptions) bool {

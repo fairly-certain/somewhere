@@ -19,10 +19,11 @@ import (
 func newSkillsCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	command := &cobra.Command{
 		Use:   "skills",
-		Short: "List, lint, install, and sync the agent skills shipped with Somewhere and active bundles",
+		Short: "List, lint, install, uninstall, and sync the agent skills shipped with Somewhere and active bundles",
 		Long: "Skills are Agent Skills (SKILL.md) directories embedded in this binary or synchronized dynamically " +
 			"from the running daemon's active Context registry. `install` writes embedded skills to ~/.agents/skills " +
-			"and links ~/.claude/skills and ~/.codex/skills to that copy. `sync` reads /v1/views/registry?context=<ctx> " +
+			"and links ~/.claude/skills, ~/.codex/skills, ~/.cursor/skills, ~/.config/opencode/skills, and ~/.pi/agent/skills " +
+			"when those harness directories exist in your home. `sync` reads /v1/views/registry?context=<ctx> " +
 			"(or --registry-json) and writes synchronized SKILL.md files for active Plane-2 bundles without rebuilding the CLI.",
 		Annotations: map[string]string{skipConfigAnnotation: "true"},
 	}
@@ -30,6 +31,7 @@ func newSkillsCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 		newSkillsList(options),
 		newSkillsLint(options),
 		newSkillsInstall(options),
+		newSkillsUninstall(options),
 		newSkillsStatus(options),
 		newSkillsGenerate(),
 		newSkillsSync(options, daemon),
@@ -147,6 +149,39 @@ func newSkillsInstall(options *globalOptions) *cobra.Command {
 	return command
 }
 
+func newSkillsUninstall(options *globalOptions) *cobra.Command {
+	home := ""
+	command := &cobra.Command{
+		Use: "uninstall", Short: "Remove Somewhere's installed embedded skills from this home directory", Args: cobra.NoArgs,
+		Long: "Removes Somewhere-managed skill directories under ~/.agents/skills and symlinks in per-agent " +
+			"skills directories that point to them, leaving user-authored skills and real directories untouched.",
+		Annotations: map[string]string{skipConfigAnnotation: "true"},
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			set, err := loadEmbeddedSkills()
+			if err != nil {
+				return err
+			}
+			if home, err = homeOrCurrent(home); err != nil {
+				return err
+			}
+			entries, uninstallErr := skills.Uninstall(home, set)
+			if encodedData(options.format) {
+				if err := encodeOutput(cmd.OutOrStdout(), options.format, entries); err != nil {
+					return err
+				}
+			} else {
+				renderSkillEntries(cmd, options.format, entries)
+			}
+			if uninstallErr != nil {
+				return clierror.New("SW_SKILLS_UNINSTALL_FAILED", "some skills could not be uninstalled").WithCause(uninstallErr)
+			}
+			return nil
+		},
+	}
+	command.Flags().StringVar(&home, "home", "", "Home directory to uninstall from (default: the current user's home)")
+	return command
+}
+
 func newSkillsStatus(options *globalOptions) *cobra.Command {
 	home := ""
 	command := &cobra.Command{
@@ -251,7 +286,10 @@ func describeLinks(links map[string]string) string {
 	}
 	parts := make([]string, 0, len(links))
 	for _, key := range slices.Sorted(maps.Keys(links)) {
-		parts = append(parts, strings.TrimSuffix(key, "/skills")+"="+links[key])
+		label := strings.TrimSuffix(key, "/skills")
+		label = strings.TrimPrefix(label, ".config/")
+		label = strings.TrimSuffix(label, "/agent")
+		parts = append(parts, label+"="+links[key])
 	}
 	return strings.Join(parts, " ")
 }

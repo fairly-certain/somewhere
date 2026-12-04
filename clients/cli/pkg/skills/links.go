@@ -6,19 +6,30 @@ import (
 	"strings"
 )
 
-// LinkDirs are the per-agent directories that receive symlinks into CanonicalDir.
-var LinkDirs = []string{".claude/skills", ".codex/skills"}
+// LinkDirs are the per-agent directories that receive symlinks into CanonicalDir
+// when their parent harness directory exists in the user's home.
+var LinkDirs = []string{
+	".claude/skills",
+	".codex/skills",
+	".cursor/skills",
+	".config/opencode/skills",
+	".pi/agent/skills",
+}
 
-// linkSkill points <home>/<linkDir>/<name> at the canonical copy with a
-// relative target, so the link also resolves when the home is reached through
-// a host mount. Returns a short status word for reporting.
-// linkTarget is the relative symlink an agent's skills directory holds.
-func linkTarget(name string) string { return filepath.Join("..", "..", CanonicalDir, name) }
+// linkTarget is the relative symlink target an agent's skills directory holds so
+// the link resolves both locally and when the home is reached through a mount.
+func linkTarget(home, linkDir, name string) string {
+	rel, err := filepath.Rel(filepath.Join(home, linkDir), filepath.Join(home, CanonicalDir, name))
+	if err != nil {
+		return filepath.Join("..", "..", CanonicalDir, name)
+	}
+	return rel
+}
 
 // linkState reports, without changing anything, whether the agent behind
 // linkDir sees the installed copy of skill name.
 func linkState(home, linkDir, name string) string {
-	agentDir := filepath.Join(home, filepath.Dir(linkDir)) // ~/.claude, ~/.codex
+	agentDir := filepath.Join(home, filepath.Dir(linkDir)) // e.g. ~/.claude, ~/.config/opencode
 	if info, err := os.Lstat(agentDir); err != nil || !info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
 		return "absent"
 	}
@@ -33,7 +44,7 @@ func linkState(home, linkDir, name string) string {
 		return "kept: a real directory is already there"
 	}
 	current, err := os.Readlink(filepath.Join(home, linkDir, name))
-	if err != nil || current != linkTarget(name) {
+	if err != nil || current != linkTarget(home, linkDir, name) {
 		return "wrong: points at " + current
 	}
 	return "linked"
@@ -64,8 +75,22 @@ func linkSkill(home, linkDir, name string) string {
 			return "error: " + err.Error()
 		}
 	}
-	if err := os.Symlink(linkTarget(name), link); err != nil {
+	if err := os.Symlink(linkTarget(home, linkDir, name), link); err != nil {
 		return "error: " + err.Error()
 	}
 	return "linked"
+}
+
+// unlinkSkill removes a per-agent symlink only when it points to Somewhere's
+// canonical copy, preserving user-created directories, shared mounts, and foreign links.
+func unlinkSkill(home, linkDir, name string) string {
+	state := linkState(home, linkDir, name)
+	if state != "linked" {
+		return state
+	}
+	link := filepath.Join(home, linkDir, name)
+	if err := os.Remove(link); err != nil {
+		return "error: " + err.Error()
+	}
+	return "removed"
 }

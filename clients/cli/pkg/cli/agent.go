@@ -17,8 +17,8 @@ import (
 // Decision goes through the policy like any write.
 
 func newAgentCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
-	command := &cobra.Command{Use: "agent", Short: "Delegate a ceiling to an agent run through swd", Args: cobra.NoArgs}
-	command.AddCommand(newAgentGrant(options, daemon))
+	command := &cobra.Command{Use: "agent", Short: "Configure global agent awareness and delegate ceilings to agent runs through swd", Args: cobra.NoArgs}
+	command.AddCommand(newAgentGrant(options, daemon), newAgentSetup(options))
 	return command
 }
 

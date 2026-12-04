@@ -96,3 +96,74 @@ func TestInstallKeepsTheOldCopyWhenTheSwapFails(t *testing.T) {
 		t.Fatalf("old copy lost: %q %v", data, err)
 	}
 }
+
+func TestNestedHarnessLinksAndUninstall(t *testing.T) {
+	set := []Skill{{Frontmatter: Frontmatter{Name: "sw-test"}, Files: map[string][]byte{"SKILL.md": []byte("hello\n")}}}
+	home := t.TempDir()
+	for _, parent := range []string{".claude", ".cursor", ".config/opencode", ".pi/agent"} {
+		if err := os.MkdirAll(filepath.Join(home, parent), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if AnyInstalled(home, set) {
+		t.Fatal("AnyInstalled must be false before install")
+	}
+
+	// Place a user-owned unrelated skill and a user-owned directory under .cursor/skills/sw-test.
+	userSkill := filepath.Join(home, CanonicalDir, "my-custom-skill")
+	if err := os.MkdirAll(userSkill, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	userCursorDir := filepath.Join(home, ".cursor", "skills", "sw-test")
+	if err := os.MkdirAll(userCursorDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := Install(home, set)
+	if err != nil {
+		t.Fatalf("Install failed: %v", err)
+	}
+	if !AnyInstalled(home, set) {
+		t.Fatal("AnyInstalled must be true after install")
+	}
+	links := entries[0].Links
+	if links[".claude/skills"] != "linked" || links[".config/opencode/skills"] != "linked" || links[".pi/agent/skills"] != "linked" {
+		t.Fatalf("expected nested harness symlinks to be linked: %v", links)
+	}
+	if links[".codex/skills"] != "absent" {
+		t.Fatalf("absent harness must not be created: %v", links)
+	}
+	if !strings.HasPrefix(links[".cursor/skills"], "kept:") {
+		t.Fatalf("user directory must be kept: %v", links)
+	}
+
+	// Verify depth-3 relative symlink actually resolves to SKILL.md.
+	ocTarget, err := os.Readlink(filepath.Join(home, ".config/opencode/skills/sw-test"))
+	if err != nil || ocTarget != filepath.Join("..", "..", "..", CanonicalDir, "sw-test") {
+		t.Fatalf("unexpected opencode symlink target: %q err=%v", ocTarget, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(home, ".config/opencode/skills/sw-test/SKILL.md")); err != nil || string(got) != "hello\n" {
+		t.Fatalf("opencode symlink does not resolve to SKILL.md: %q err=%v", got, err)
+	}
+
+	// Uninstall removes managed skill + managed symlinks, preserving user dirs and unrelated skills.
+	removed, err := Uninstall(home, set)
+	if err != nil {
+		t.Fatalf("Uninstall failed: %v", err)
+	}
+	if removed[0].State != StateRemoved {
+		t.Fatalf("expected StateRemoved, got %q", removed[0].State)
+	}
+	if removed[0].Links[".config/opencode/skills"] != "removed" || removed[0].Links[".claude/skills"] != "removed" {
+		t.Fatalf("expected managed symlinks removed: %v", removed[0].Links)
+	}
+	if AnyInstalled(home, set) {
+		t.Fatal("AnyInstalled must be false after uninstall")
+	}
+	if _, err := os.Stat(userSkill); err != nil {
+		t.Fatalf("unrelated user skill was removed: %v", err)
+	}
+	if _, err := os.Stat(userCursorDir); err != nil {
+		t.Fatalf("user-owned real directory in .cursor/skills was removed: %v", err)
+	}
+}

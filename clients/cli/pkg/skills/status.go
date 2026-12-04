@@ -64,6 +64,17 @@ func stateOf(dir string, skill Skill) State {
 	return StateCurrent
 }
 
+// AnyInstalled reports whether at least one skill from the set is currently
+// present in home's canonical skills directory (indicating the user opted in).
+func AnyInstalled(home string, skills []Skill) bool {
+	for _, skill := range skills {
+		if _, err := os.Lstat(filepath.Join(home, CanonicalDir, skill.Name)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // Summary condenses entries into one doctor-style line.
 func Summary(entries []Entry) (ok bool, message string) {
 	var stale []string

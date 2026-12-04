@@ -1,13 +1,16 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"os/user"
+	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/updater"
 	"github.com/spf13/cobra"
 )
@@ -73,6 +76,9 @@ func newUpdateCommand(options *globalOptions, service UpdateService) *cobra.Comm
 			}
 			if err != nil {
 				return err
+			}
+			if !result.Staged && !result.Deferred {
+				maybeRefreshGlobalSkillsAfterUpdate(cmd.Context(), cmd.ErrOrStderr(), result.ActivePath, updateHomeDir())
 			}
 			return writeUpdateResult(cmd.OutOrStdout(), options.format, result, result.Version, updateResultText(result))
 		},
@@ -153,8 +159,33 @@ func newRollbackCommand(options *globalOptions, service UpdateService) *cobra.Co
 			if err != nil {
 				return err
 			}
+			maybeRefreshGlobalSkillsAfterUpdate(cmd.Context(), cmd.ErrOrStderr(), result.ActivePath, updateHomeDir())
 			return writeUpdateResult(cmd.OutOrStdout(), options.format, result, result.Version, "Rolled back to Somewhere "+result.Version)
 		},
+	}
+}
+
+// maybeRefreshGlobalSkillsAfterUpdate keeps ~/.agents/skills/sw-* matched to the newly
+// activated binary when the user has already opted into global skills. It is best-effort
+// and never fails the update or writes to stdout.
+func maybeRefreshGlobalSkillsAfterUpdate(ctx context.Context, stderr io.Writer, activePath, home string) {
+	present, _ := isManagedSkillsPresent(home)
+	if !present || activePath == "" {
+		return
+	}
+	info, err := os.Stat(activePath)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
+		return
+	}
+	refreshCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, runErr := (runner.ExecRunner{}).Run(refreshCtx, runner.Command{
+		Name:          activePath,
+		Args:          []string{"skills", "install", "--home", home, "-o", "quiet"},
+		DiscardOutput: true,
+	})
+	if runErr != nil && stderr != nil {
+		_, _ = fmt.Fprintln(stderr, "note: global agent skills could not be refreshed automatically; run `sw agent setup`")
 	}
 }
 

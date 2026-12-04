@@ -28,6 +28,7 @@ const (
 	StateStale   State = "stale"
 	StateMissing State = "missing"
 	StateForeign State = "foreign" // something that is not a plain directory sits at the path
+	StateRemoved State = "removed"
 )
 
 // Entry is one skill's install state in a home directory.
@@ -75,6 +76,49 @@ func Install(home string, skills []Skill) ([]Entry, error) {
 		entry.State = StateCurrent
 		for _, linkDir := range LinkDirs {
 			entry.Links[linkDir] = linkSkill(home, linkDir, skill.Name)
+		}
+		entries = append(entries, entry)
+	}
+	return entries, errors.Join(failures...)
+}
+
+// Uninstall removes Somewhere-managed skill directories under CanonicalDir and
+// any per-agent symlinks pointing at them, leaving unrelated user skills and
+// non-symlink agent directories untouched.
+func Uninstall(home string, skills []Skill) ([]Entry, error) {
+	canonical := filepath.Join(home, CanonicalDir)
+	entries := make([]Entry, 0, len(skills))
+	var failures []error
+	for _, skill := range skills {
+		dir := filepath.Join(canonical, skill.Name)
+		entry := Entry{Name: skill.Name, Path: dir, Links: map[string]string{}}
+		for _, linkDir := range LinkDirs {
+			entry.Links[linkDir] = unlinkSkill(home, linkDir, skill.Name)
+		}
+		info, err := os.Lstat(dir)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			entry.State = StateMissing
+		case err != nil:
+			failures = append(failures, fmt.Errorf("%s: %w", skill.Name, err))
+			entry.State = StateForeign
+		case info.Mode()&os.ModeSymlink != 0:
+			if rmErr := os.Remove(dir); rmErr != nil {
+				failures = append(failures, fmt.Errorf("%s: %w", skill.Name, rmErr))
+				entry.State = StateForeign
+			} else {
+				entry.State = StateRemoved
+			}
+		case !info.IsDir():
+			failures = append(failures, fmt.Errorf("%s: %s is not a directory; refusing to remove it", skill.Name, dir))
+			entry.State = StateForeign
+		default:
+			if rmErr := os.RemoveAll(dir); rmErr != nil {
+				failures = append(failures, fmt.Errorf("%s: %w", skill.Name, rmErr))
+				entry.State = StateStale
+			} else {
+				entry.State = StateRemoved
+			}
 		}
 		entries = append(entries, entry)
 	}
