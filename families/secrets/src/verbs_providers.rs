@@ -155,7 +155,17 @@ impl Verb for UpsertProvider {
             .apply_provider_upsert(ctx, id.clone(), cfg);
         let providers = self.family.registry.observe_providers(ctx).await;
         let kind_str = kind.as_str().to_owned();
-        let summary = format!("Configured secret provider {id:?} ({kind_str}).");
+        let summary = match providers.iter().find(|p| p.id == id) {
+            Some(p) if p.state != crate::provider::ProviderState::Ready => {
+                let why = p
+                    .remediation
+                    .as_deref()
+                    .or(p.detail.as_deref())
+                    .unwrap_or("provider is not ready yet");
+                format!("Saved secret provider {id:?} ({kind_str}), but it needs attention: {why}")
+            }
+            _ => format!("Configured secret provider {id:?} ({kind_str})."),
+        };
         let native = json!({ "id": id, "kind": kind_str });
         Ok(Ran::new(
             ProviderUpsertOut {

@@ -94,6 +94,9 @@ pub(crate) enum VpnFailure {
     ConnectOnlyAsked,
     #[error("The VPN gateway refused: {0}")]
     Control(String),
+    /// A local VPN profile, helper, or Split-DNS configuration failure.
+    #[error("{0}")]
+    Local(String),
     /// A state this build does not know.
     #[error("{0}")]
     UnknownState(UnknownState),
@@ -193,7 +196,7 @@ impl From<VpnFailure> for EffectError {
             VpnFailure::ConnectOnlyAsked | VpnFailure::StepOnlyAsked => {
                 (Code::Failed, kernel::SW_EFFECT_FAILED)
             }
-            VpnFailure::Control(_) => (Code::Failed, reason::SW_VPN_CONTROL),
+            VpnFailure::Control(_) | VpnFailure::Local(_) => (Code::Failed, reason::SW_VPN_CONTROL),
             VpnFailure::CannotConnect { reason, code, .. } => (*code, reason.clone()),
             VpnFailure::ConnectTimeout(_) => (Code::Timeout, reason::SW_VPN_CONNECT_TIMEOUT),
             VpnFailure::Busy(_) => (Code::Failed, reason::SW_VPN_BUSY),

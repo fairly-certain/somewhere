@@ -139,6 +139,34 @@ impl ContextScopedSecrets {
     }
 }
 
+fn is_legacy_secret_ref(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.contains('/')
+        || trimmed == "gcloud"
+        || trimmed.starts_with("gcloud:")
+        || trimmed
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn normalize_secret_context(context: &str) -> (Option<ContextId>, String) {
+    let ctx = context
+        .parse::<ContextId>()
+        .ok()
+        .filter(|c| !c.is_default())
+        .or_else(crate::contexts::active_broker_context);
+    let ctx_str = ctx
+        .as_ref()
+        .filter(|c| !c.is_default())
+        .map(ContextId::as_str)
+        .unwrap_or("default")
+        .to_owned();
+    (ctx, ctx_str)
+}
+
 impl SecretReader for ContextScopedSecrets {
     fn secret<'a>(&'a self, name: &'a str) -> EffectFuture<'a, Result<Vec<u8>, ProcessError>> {
         Box::pin(async move {
@@ -153,11 +181,7 @@ impl SecretReader for ContextScopedSecrets {
         name: &'a str,
     ) -> EffectFuture<'a, Result<Vec<u8>, ProcessError>> {
         Box::pin(async move {
-            let ctx = context
-                .parse::<ContextId>()
-                .ok()
-                .filter(|c| !c.is_default())
-                .or_else(crate::contexts::active_broker_context);
+            let (ctx, _) = normalize_secret_context(context);
             self.read_for_context(ctx, name).await
         })
     }
@@ -169,22 +193,21 @@ impl SecretReader for ContextScopedSecrets {
         expected: Option<SecretKind>,
     ) -> EffectFuture<'a, Result<ResolvedSecret, ProcessError>> {
         Box::pin(async move {
-            let ctx = context
-                .parse::<ContextId>()
-                .ok()
-                .filter(|c| !c.is_default())
-                .or_else(crate::contexts::active_broker_context);
-            let ctx_str = ctx
-                .as_ref()
-                .filter(|c| !c.is_default())
-                .map(ContextId::as_str)
-                .unwrap_or("default");
+            let (ctx, ctx_str) = normalize_secret_context(context);
+            let clean = binding.strip_prefix("binding:").unwrap_or(binding);
             if let Some(bindings) = &self.bindings {
-                let clean = binding.strip_prefix("binding:").unwrap_or(binding);
                 if binding.starts_with("binding:")
-                    || bindings.binding_meta(ctx_str, clean).is_some()
+                    || bindings.binding_meta(&ctx_str, clean).is_some()
                 {
-                    return bindings.resolve_binding(ctx_str, clean, expected).await;
+                    return bindings.resolve_binding(&ctx_str, clean, expected).await;
+                }
+                if !is_legacy_secret_ref(binding) {
+                    return Err(ProcessError::Io {
+                        program: "secrets".into(),
+                        message: format!(
+                            "secret binding '{clean}' is not configured in context '{ctx_str}'; bind it in Secrets or via `sw secrets bind {clean} --provider <id> --item <item>`"
+                        ),
+                    });
                 }
             }
             let bytes = self.read_for_context(ctx, binding).await?;
@@ -197,9 +220,11 @@ impl SecretReader for ContextScopedSecrets {
     }
 
     fn binding_meta(&self, context: &str, binding: &str) -> Option<SecretBindingMeta> {
+        let (_, ctx_str) = normalize_secret_context(context);
+        let clean = binding.strip_prefix("binding:").unwrap_or(binding);
         self.bindings
             .as_ref()
-            .and_then(|b| b.binding_meta(context, binding))
+            .and_then(|b| b.binding_meta(&ctx_str, clean))
     }
 }
 

@@ -59,14 +59,56 @@ impl SecretProvider for EnvFileProvider {
 
     fn health<'a>(&'a self) -> EffectFuture<'a, ProviderHealth> {
         Box::pin(async move {
-            let (state, detail, remediation) = if self.path.exists() {
-                (ProviderState::Ready, None, None)
-            } else {
-                (
+            let (state, detail, remediation) = match std::fs::metadata(&self.path) {
+                Err(_) => (
                     ProviderState::Error,
                     Some(format!("{} does not exist", self.path.display())),
-                    Some("Create the 0600 secrets file or run `sw secrets sync`.".into()),
-                )
+                    Some(format!(
+                        "Create a private 0600 file at {} (e.g. `touch {} && chmod 600 {}`).",
+                        self.path.display(),
+                        self.path.display(),
+                        self.path.display()
+                    )),
+                ),
+                Ok(meta) if !meta.is_file() => (
+                    ProviderState::Error,
+                    Some(format!("{} is not a regular file", self.path.display())),
+                    Some("Point this env-file provider at a regular 0600 file.".into()),
+                ),
+                Ok(meta) => match std::fs::File::open(&self.path) {
+                    Err(err) => (
+                        ProviderState::Error,
+                        Some(format!("cannot read {}: {err}", self.path.display())),
+                        Some(format!(
+                            "Fix file ownership/permissions on {} (`chmod 600 {}`).",
+                            self.path.display(),
+                            self.path.display()
+                        )),
+                    ),
+                    Ok(_) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = meta.permissions().mode() & 0o777;
+                            if mode & 0o077 != 0 {
+                                (
+                                    ProviderState::Ready,
+                                    Some(format!(
+                                        "File permissions are {mode:04o}; tighten to 0600 for private secrets."
+                                    )),
+                                    Some(format!("Run `chmod 600 {}`.", self.path.display())),
+                                )
+                            } else {
+                                (ProviderState::Ready, None, None)
+                            }
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let _ = meta;
+                            (ProviderState::Ready, None, None)
+                        }
+                    }
+                },
             };
             ProviderHealth {
                 id: self.id.clone(),

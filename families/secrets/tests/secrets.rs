@@ -649,3 +649,91 @@ fn no_secrets_verb_output_schema_exposes_raw_secret_fields() {
     }
     assert_eq!(checked, 9);
 }
+
+#[tokio::test]
+async fn onepassword_health_classifies_real_cli_integration_errors_and_uses_account_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        "op-ok".into(),
+        SecretProviderConfig {
+            kind: SecretProviderKind::OnePassword,
+            ..SecretProviderConfig::default()
+        },
+    );
+    providers.insert(
+        "op-empty".into(),
+        SecretProviderConfig {
+            kind: SecretProviderKind::OnePassword,
+            ..SecretProviderConfig::default()
+        },
+    );
+    providers.insert(
+        "op-nofilter".into(),
+        SecretProviderConfig {
+            kind: SecretProviderKind::OnePassword,
+            ..SecretProviderConfig::default()
+        },
+    );
+
+    // BTreeMap iterates in key order: op-empty, op-nofilter, op-ok.
+    let runner = FakeRunner::with_replies(vec![
+        FakeRunner::ok("[]"),
+        FakeRunner::err_status("[ERROR] 2026/12/04 10:52:33 no account found for filter"),
+        FakeRunner::ok(
+            r#"[{"url":"my.1password.com","email":"user@example.com","user_uuid":"U1","account_uuid":"A1"}]"#,
+        ),
+    ]);
+    let clock = Arc::new(ManualClock::new(
+        Timestamp::from_second(1_700_000_000).unwrap(),
+    ));
+    let registry = SecretsRegistry::new(
+        SecretsConfig {
+            providers,
+            bindings: BTreeMap::new(),
+        },
+        &BTreeMap::new(),
+        dir.path().to_path_buf(),
+        runner.clone(),
+        clock,
+    );
+
+    let health = registry.observe_providers(None).await;
+    assert_eq!(health.len(), 3);
+
+    // op-empty: empty account list -> Unauthenticated with desktop integration remediation.
+    assert_eq!(health[0].id, "op-empty");
+    assert_eq!(health[0].state, ProviderState::Unauthenticated);
+    assert!(
+        health[0]
+            .remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("Integrate with 1Password CLI")
+    );
+
+    // op-nofilter: raw `[ERROR] timestamp` prefix stripped & classified as Unauthenticated with remediation.
+    assert_eq!(health[1].id, "op-nofilter");
+    assert_eq!(health[1].state, ProviderState::Unauthenticated);
+    assert!(
+        !health[1]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("[ERROR]"),
+        "detail should strip Go CLI log prefix: {:?}",
+        health[1].detail
+    );
+    assert!(health[1].remediation.is_some());
+
+    // op-ok: account list populated -> Ready without calling `op whoami`.
+    assert_eq!(health[2].id, "op-ok");
+    assert_eq!(health[2].state, ProviderState::Ready);
+
+    let seen = runner.seen.lock().unwrap();
+    assert!(
+        seen.iter()
+            .all(|r| r.args.first().map(String::as_str) == Some("account")),
+        "1Password health must use `op account list`, not `op whoami`"
+    );
+}

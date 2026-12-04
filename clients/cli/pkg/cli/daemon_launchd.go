@@ -28,7 +28,7 @@ const DaemonAgentLabel = "dev.fairlycertain.somewhere.swd"
 // macSearchPath is the PATH launchd agents get after their own directories, so forge,
 // container and the Homebrew tools they run are found: launchd's default PATH has none
 // of them.
-const macSearchPath = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+const macSearchPath = "/usr/local/bin:/usr/local/sbin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 // launchdAgent is forged's launchd agent in the user's gui domain, written to
 // ~/Library/LaunchAgents and loaded with launchctl, as the Apple proxy's agent is. Its

@@ -82,16 +82,22 @@ impl SecretProvider for KeychainProvider {
             {
                 let (state, detail, remediation) = match self
                     .runner
-                    .run(req("/usr/bin/security", vec!["default-keychain".into()]))
+                    .run(req("/usr/bin/security", vec!["show-keychain-info".into()]))
                     .await
                 {
                     Ok(out) if out.status == 0 => (ProviderState::Ready, None, None),
                     Ok(out) => (
                         ProviderState::Locked,
                         Some(first_stderr_line(&out)),
-                        Some("Unlock the macOS login Keychain and retry.".into()),
+                        Some(
+                            "Unlock the macOS login Keychain in Keychain Access and retry.".into(),
+                        ),
                     ),
-                    Err(err) => (ProviderState::Error, Some(err.to_string()), None),
+                    Err(err) => (
+                        ProviderState::Error,
+                        Some(err.to_string()),
+                        Some("Check macOS Keychain availability and retry.".into()),
+                    ),
                 };
                 ProviderHealth {
                     id: self.id.clone(),
@@ -214,19 +220,55 @@ impl SecretProvider for SecretServiceProvider {
             }
             #[cfg(target_os = "linux")]
             {
+                // `secret-tool` has no `--version` flag; a lookup for a sentinel service returns
+                // exit 0 (found) or exit 1 with empty stderr (not found, keyring reachable).
                 let (state, detail, remediation) = match self
                     .runner
-                    .run(req("secret-tool", vec!["--version".into()]))
+                    .run(req(
+                        "secret-tool",
+                        vec![
+                            "lookup".into(),
+                            "service".into(),
+                            "__somewhere_health_probe__".into(),
+                        ],
+                    ))
                     .await
                 {
                     Ok(out) if out.status == 0 => (ProviderState::Ready, None, None),
-                    Ok(out) => (ProviderState::Error, Some(first_stderr_line(&out)), None),
+                    Ok(out)
+                        if out.status == 1 && out.stderr.iter().all(u8::is_ascii_whitespace) =>
+                    {
+                        (ProviderState::Ready, None, None)
+                    }
+                    Ok(out) => {
+                        let msg = first_stderr_line(&out);
+                        let lower = msg.to_ascii_lowercase();
+                        if lower.contains("locked") {
+                            (
+                                ProviderState::Locked,
+                                Some(msg),
+                                Some("Unlock your desktop keyring (GNOME Keyring / KWallet) and retry.".into()),
+                            )
+                        } else {
+                            (
+                                ProviderState::Error,
+                                Some(msg),
+                                Some("Ensure a Freedesktop Secret Service keyring daemon (GNOME Keyring or KWallet) is running in your session.".into()),
+                            )
+                        }
+                    }
                     Err(ProcessError::Spawn { .. }) => (
                         ProviderState::MissingCli,
                         Some("`secret-tool` (libsecret-tools) is not installed".into()),
                         Some("Install `libsecret-tools` (`secret-tool`) on Linux.".into()),
                     ),
-                    Err(err) => (ProviderState::Error, Some(err.to_string()), None),
+                    Err(err) => (
+                        ProviderState::Error,
+                        Some(err.to_string()),
+                        Some(
+                            "Ensure a Freedesktop Secret Service keyring daemon is running.".into(),
+                        ),
+                    ),
                 };
                 ProviderHealth {
                     id: self.id.clone(),

@@ -17,8 +17,9 @@ use sw_config::SecretBindingKind;
 
 use crate::failure::SecretError;
 
-const PROVIDER_TIMEOUT: SignedDuration = SignedDuration::from_secs(20);
+const PROVIDER_TIMEOUT: SignedDuration = SignedDuration::from_secs(60);
 const PROVIDER_OUTPUT_CAP: usize = 256 << 10;
+const PROVIDER_LIST_OUTPUT_CAP: usize = 16 << 20;
 
 pub(super) fn req(program: &str, args: Vec<String>) -> ProcessRequest {
     ProcessRequest {
@@ -30,15 +31,52 @@ pub(super) fn req(program: &str, args: Vec<String>) -> ProcessRequest {
     }
 }
 
+pub(super) fn req_list(program: &str, args: Vec<String>) -> ProcessRequest {
+    ProcessRequest {
+        program: program.into(),
+        args,
+        stdin: None,
+        timeout: PROVIDER_TIMEOUT,
+        output_cap: PROVIDER_LIST_OUTPUT_CAP,
+    }
+}
+
+/// Strips leading Go/1Password CLI `[ERROR] YYYY/MM/DD HH:MM:SS ` log prefixes from a line.
+pub(super) fn strip_cli_log_prefix(line: &str) -> &str {
+    let trimmed = line.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("[ERROR]")
+        .or_else(|| trimmed.strip_prefix("[WARN]"))
+    else {
+        return trimmed;
+    };
+    let rest = rest.trim_start();
+    // Match `YYYY/MM/DD HH:MM:SS ` (19 chars + space).
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 20
+        && bytes[4] == b'/'
+        && bytes[7] == b'/'
+        && bytes[10] == b' '
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+    {
+        return rest[19..].trim_start();
+    }
+    rest
+}
+
 pub(super) fn first_stderr_line(output: &ProcessOutput) -> String {
-    String::from_utf8_lossy(&output.stderr)
+    let text = String::from_utf8_lossy(&output.stderr);
+    let lines: Vec<&str> = text
         .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("command exited without an error message")
-        .chars()
-        .take(240)
-        .collect()
+        .map(strip_cli_log_prefix)
+        .filter(|line| !line.is_empty())
+        .take(3)
+        .collect();
+    if lines.is_empty() {
+        return "command exited without an error message".into();
+    }
+    lines.join(" ").chars().take(320).collect()
 }
 
 pub(super) fn totp_ttl(clock: &dyn Clock) -> Option<u32> {
@@ -65,6 +103,12 @@ pub(super) fn classify_process_err(provider: &str, err: &ProcessError) -> Secret
         ProcessError::Spawn { program, .. } => SecretError::ProviderUnavailable {
             provider: provider.to_owned(),
             message: format!("{program} is not installed"),
+        },
+        ProcessError::Timeout { program, .. } => SecretError::ProviderLocked {
+            provider: provider.to_owned(),
+            message: format!(
+                "{program} timed out waiting for unlock or authorization; approve any prompt in the app and retry"
+            ),
         },
         other => SecretError::ProviderUnavailable {
             provider: provider.to_owned(),

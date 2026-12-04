@@ -686,6 +686,49 @@ async fn gateway_reconcile_audits_drift_and_patches_split_dns_via_secret_binding
     );
 }
 
+#[tokio::test]
+async fn gateway_reconcile_turning_off_succeeds_even_without_oauth_binding() {
+    let store = Arc::new(RecordingProfileStore::default());
+    let controller = Arc::new(RecordingGatewayController {
+        dns_status: Mutex::new("Split DNS:\n  corp.example -> 100.84.141.77\n".into()),
+        persisted: Mutex::new(Vec::new()),
+        patches: Mutex::new(Vec::new()),
+    });
+    let (_dir, daemon) = open_rig_with_gateway(
+        store,
+        Arc::new(FakeSecretReader {
+            values: BTreeMap::new(),
+        }),
+        Some(controller.clone()),
+    );
+
+    let off_id = submit(
+        &daemon,
+        intent(
+            "gw-off-no-oauth",
+            "vpn.gateway.reconcile.v1",
+            json!({ "placement": "off" }),
+        ),
+    )
+    .await;
+    let (state, out) = wait_settled(&daemon, off_id).await;
+    assert_eq!(
+        state,
+        TerminalKind::Succeeded,
+        "turning gateway off must succeed even when tailscale-dns-oauth is missing: {out}"
+    );
+    assert_eq!(out["placement"], json!("off"));
+    assert!(
+        out["cleared_domains"].is_null() || out["cleared_domains"] == json!([]),
+        "expected no cleared domains when OAuth is missing: {out}"
+    );
+    assert!(controller.patches.lock().expect("lock").is_empty());
+    assert_eq!(
+        controller.persisted.lock().expect("lock").as_slice(),
+        &[(GatewayPlacement::Off, None)]
+    );
+}
+
 #[derive(Debug)]
 struct ScopedFakePackSource {
     by_context: BTreeMap<String, Vec<VpnPackSummary>>,

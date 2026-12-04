@@ -7,7 +7,7 @@ use sw_compute::{Clock, ProcessError, ProcessOutput, ProcessRunner, ResolvedSecr
 use sw_config::{SecretBindingConfig, SecretBindingKind, SecretProviderConfig};
 use sw_kernel_types::EffectFuture;
 
-use super::{classify_process_err, first_stderr_line, map_kind, req, totp_ttl};
+use super::{classify_process_err, first_stderr_line, map_kind, req, req_list, totp_ttl};
 use crate::failure::SecretError;
 use crate::provider::{
     ProviderCaps, ProviderHealth, ProviderState, SecretItemMeta, SecretProvider,
@@ -168,7 +168,7 @@ impl SecretProvider for BitwardenProvider {
             let args = vec!["get".into(), "item".into(), binding.item.clone()];
             let out = self
                 .runner
-                .run(req("bw", args))
+                .run(req_list("bw", args))
                 .await
                 .map_err(|e| classify_process_err(&self.id, &e))?;
             if out.status != 0 {
@@ -216,7 +216,7 @@ impl SecretProvider for BitwardenProvider {
             }
             let out = self
                 .runner
-                .run(req("bw", args))
+                .run(req_list("bw", args))
                 .await
                 .map_err(|e| classify_process_err(&self.id, &e))?;
             if out.status != 0 {

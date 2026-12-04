@@ -9,6 +9,7 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
 
@@ -193,6 +194,9 @@ func newSecretsProvidersCommand(options *globalOptions, daemon daemonPaths) *cob
 			if err := decodeOpResult(op, &res); err != nil {
 				return err
 			}
+			if options.format == output.Quiet {
+				return nil
+			}
 			if structured(options.format) {
 				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
@@ -205,8 +209,12 @@ func newSecretsProvidersCommand(options *globalOptions, daemon daemonPaths) *cob
 				if p.Vault != "" {
 					line += " vault=" + p.Vault
 				}
-				if p.Detail != "" {
-					line += " (" + p.Detail + ")"
+				note := strings.TrimSpace(p.Remediation)
+				if note == "" {
+					note = strings.TrimSpace(p.Detail)
+				}
+				if note != "" {
+					line += " (" + note + ")"
 				}
 				_, _ = fmt.Fprintln(cmd.OutOrStdout(), line)
 			}
@@ -359,6 +367,9 @@ func newSecretsBindingsCommand(options *globalOptions, daemon daemonPaths) *cobr
 			if err := decodeOpResult(op, &res); err != nil {
 				return err
 			}
+			if options.format == output.Quiet {
+				return nil
+			}
 			if structured(options.format) {
 				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
@@ -377,6 +388,7 @@ func newSecretsBindingsCommand(options *globalOptions, daemon daemonPaths) *cobr
 func newSecretsBindCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	var provider, item, field, vault, kind, policy string
 	var tags []string
+	var fieldMapSpecs []string
 	cmd := &cobra.Command{
 		Use:   "bind <name>",
 		Short: "Create or update a named secret binding (metadata only)",
@@ -389,6 +401,19 @@ func newSecretsBindCommand(options *globalOptions, daemon daemonPaths) *cobra.Co
 			}
 			if field != "" {
 				args["field"] = field
+			}
+			if len(fieldMapSpecs) > 0 {
+				fields := make(map[string]string, len(fieldMapSpecs))
+				for _, spec := range fieldMapSpecs {
+					k, v, ok := strings.Cut(spec, "=")
+					k = strings.TrimSpace(k)
+					v = strings.TrimSpace(v)
+					if !ok || k == "" || v == "" {
+						return clierror.New("SW_INTENT_ARGUMENTS", fmt.Sprintf("invalid --field-map %q; expected key=field-label", spec))
+					}
+					fields[k] = v
+				}
+				args["fields"] = fields
 			}
 			if vault != "" {
 				args["vault"] = vault
@@ -409,6 +434,9 @@ func newSecretsBindCommand(options *globalOptions, daemon daemonPaths) *cobra.Co
 			if err != nil {
 				return err
 			}
+			if options.format == output.Quiet {
+				return nil
+			}
 			if structured(options.format) && op.Result != nil {
 				return encodeOutput(cmd.OutOrStdout(), options.format, *op.Result)
 			}
@@ -419,6 +447,7 @@ func newSecretsBindCommand(options *globalOptions, daemon daemonPaths) *cobra.Co
 	cmd.Flags().StringVar(&provider, "provider", "", "Configured secret provider ID")
 	cmd.Flags().StringVar(&item, "item", "", "Item title, ID, or variable name inside the provider")
 	cmd.Flags().StringVar(&field, "field", "", "Optional field label within the item")
+	cmd.Flags().StringSliceVar(&fieldMapSpecs, "field-map", nil, "Optional structured field mapping key=label (e.g. client_id=username,client_secret=credential)")
 	cmd.Flags().StringVar(&vault, "vault", "", "Optional vault override")
 	cmd.Flags().StringVar(&kind, "kind", "secret", "Secret kind: secret, otp, username_password, ssh_key, cert_bundle")
 	cmd.Flags().StringVar(&policy, "policy", "ask", "Approval policy: ask, allow, or deny")
@@ -442,8 +471,18 @@ func newSecretsUnbindCommand(options *globalOptions, daemon daemonPaths) *cobra.
 			if err != nil {
 				return err
 			}
+			if options.format == output.Quiet {
+				return nil
+			}
 			if structured(options.format) && op.Result != nil {
 				return encodeOutput(cmd.OutOrStdout(), options.format, *op.Result)
+			}
+			var res struct {
+				Removed bool `json:"removed"`
+			}
+			if decodeOpResult(op, &res) == nil && !res.Removed {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Secret binding %s was not configured\n", positional[0])
+				return nil
 			}
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Removed secret binding %s\n", positional[0])
 			return nil
@@ -469,8 +508,17 @@ func newSecretsTestCommand(options *globalOptions, daemon daemonPaths) *cobra.Co
 			if err := decodeOpResult(op, &res); err != nil {
 				return err
 			}
+			if options.format == output.Quiet {
+				if !res.OK || !res.NonEmpty {
+					return clierror.New("SW_SECRET_EMPTY", fmt.Sprintf("secret binding %q resolved empty", res.Name))
+				}
+				return nil
+			}
 			if structured(options.format) {
 				return encodeOutput(cmd.OutOrStdout(), options.format, res)
+			}
+			if !res.OK || !res.NonEmpty {
+				return clierror.New("SW_SECRET_EMPTY", fmt.Sprintf("secret binding %q resolved empty (%s)", res.Name, res.Kind))
 			}
 			if res.TTLSeconds != nil {
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "ok: %s (%s, ttl %ds)\n", res.Name, res.Kind, *res.TTLSeconds)

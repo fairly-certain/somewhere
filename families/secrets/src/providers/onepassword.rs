@@ -8,7 +8,7 @@ use sw_compute::{Clock, ProcessError, ProcessOutput, ProcessRunner, ResolvedSecr
 use sw_config::{SecretBindingConfig, SecretBindingKind, SecretProviderConfig};
 use sw_kernel_types::EffectFuture;
 
-use super::{classify_process_err, first_stderr_line, map_kind, req, totp_ttl};
+use super::{classify_process_err, first_stderr_line, map_kind, req, req_list, totp_ttl};
 use crate::failure::SecretError;
 use crate::provider::{
     ProviderCaps, ProviderHealth, ProviderState, SecretItemMeta, SecretProvider,
@@ -65,6 +65,110 @@ struct OpField {
     value: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct OpAccount {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    user_uuid: String,
+    #[serde(default)]
+    account_uuid: String,
+    #[serde(default)]
+    shorthand: String,
+}
+
+impl OpAccount {
+    fn matches_filter(&self, filter: &str) -> bool {
+        let wanted = filter.trim();
+        if wanted.is_empty() {
+            return true;
+        }
+        let url_shorthand = self
+            .url
+            .strip_prefix("https://")
+            .unwrap_or(&self.url)
+            .split('.')
+            .next()
+            .unwrap_or("");
+        self.url.eq_ignore_ascii_case(wanted)
+            || self.account_uuid.eq_ignore_ascii_case(wanted)
+            || self.user_uuid.eq_ignore_ascii_case(wanted)
+            || (!self.shorthand.is_empty() && self.shorthand.eq_ignore_ascii_case(wanted))
+            || (!url_shorthand.is_empty() && url_shorthand.eq_ignore_ascii_case(wanted))
+    }
+
+    fn display_hint(&self) -> String {
+        if !self.shorthand.is_empty() {
+            self.shorthand.clone()
+        } else if !self.url.is_empty() {
+            self.url.clone()
+        } else if !self.email.is_empty() {
+            self.email.clone()
+        } else {
+            self.account_uuid.clone()
+        }
+    }
+}
+
+fn classify_op_stderr(
+    raw_msg: String,
+    configured_account: Option<&str>,
+) -> (ProviderState, Option<String>, Option<String>) {
+    let lower = raw_msg.to_ascii_lowercase();
+    if lower.contains("no accounts configured")
+        || lower.contains("not signed in")
+        || lower.contains("sign in")
+    {
+        (
+            ProviderState::Unauthenticated,
+            Some("1Password CLI has no active account connection yet.".into()),
+            Some(
+                "Open 1Password → Settings → Developer → enable \"Integrate with 1Password CLI\" (restart 1Password if an update is pending), or run `op signin`."
+                    .into(),
+            ),
+        )
+    } else if lower.contains("no account found") || lower.contains("found no accounts for filter") {
+        let detail = match configured_account {
+            Some(acct) => format!(
+                "1Password CLI did not recognise account {acct:?}. Use the account shorthand, sign-in URL, or UUID from `op account list`, or leave Account blank."
+            ),
+            None => "1Password CLI could not find an enabled account.".into(),
+        };
+        (
+            ProviderState::Unauthenticated,
+            Some(detail),
+            Some(
+                "Open 1Password → Settings → Developer → enable \"Integrate with 1Password CLI\" (restart 1Password if an update is pending), or leave Account blank."
+                    .into(),
+            ),
+        )
+    } else if lower.contains("locked")
+        || lower.contains("biometric")
+        || lower.contains("authorization")
+        || lower.contains("cancelled")
+        || lower.contains("canceled")
+    {
+        (
+            ProviderState::Locked,
+            Some(raw_msg),
+            Some(
+                "Unlock the 1Password app and approve the biometric/CLI prompt, then retry.".into(),
+            ),
+        )
+    } else {
+        (
+            ProviderState::Error,
+            Some(raw_msg),
+            Some(
+                "Check that the 1Password app is unlocked and CLI integration is enabled in Settings → Developer."
+                    .into(),
+            ),
+        )
+    }
+}
+
 impl SecretProvider for OnePasswordProvider {
     fn id(&self) -> &str {
         &self.id
@@ -78,50 +182,104 @@ impl SecretProvider for OnePasswordProvider {
         ProviderCaps {
             read: true,
             supports_otp: true,
-            biometric: true,
+            biometric: cfg!(target_os = "macos"),
             list_items: true,
         }
     }
 
     fn health<'a>(&'a self) -> EffectFuture<'a, ProviderHealth> {
         Box::pin(async move {
-            let mut args = vec!["whoami".into()];
-            if let Some(acct) = self
+            let configured_account = self
                 .config
                 .account
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty());
+            // Service-account auth mode uses `OP_SERVICE_ACCOUNT_TOKEN` directly; verify via
+            // `op vault list` without requiring local desktop accounts.
+            if self.config.auth_mode.as_deref() == Some("service-account")
+                && std::env::var_os("OP_SERVICE_ACCOUNT_TOKEN").is_none_or(|v| v.is_empty())
             {
-                args.extend(["--account".into(), acct.to_owned()]);
+                return ProviderHealth {
+                    id: self.id.clone(),
+                    kind: self.kind().into(),
+                    state: ProviderState::Unauthenticated,
+                    capabilities: self.capabilities(),
+                    vault: self.config.vault.clone(),
+                    detail: Some("OP_SERVICE_ACCOUNT_TOKEN is not set in swd's environment.".into()),
+                    remediation: Some(
+                        "Export OP_SERVICE_ACCOUNT_TOKEN for swd or switch auth mode to desktop-biometric."
+                            .into(),
+                    ),
+                };
             }
+
+            // `op account list --format=json` verifies CLI integration and configured accounts
+            // without failing lazily like `op whoami` under desktop app integration, and without
+            // triggering repeated Touch ID prompts during background refreshes.
+            let args = vec![
+                "account".into(),
+                "list".into(),
+                "--format".into(),
+                "json".into(),
+            ];
             let (state, detail, remediation) = match self.runner.run(req("op", args)).await {
-                Ok(out) if out.status == 0 => (ProviderState::Ready, None, None),
-                Ok(out) => {
-                    let msg = first_stderr_line(&out);
-                    let lower = msg.to_ascii_lowercase();
-                    if lower.contains("not signed in") || lower.contains("sign in") {
-                        (
+                Ok(out) if out.status == 0 => {
+                    match serde_json::from_slice::<Vec<OpAccount>>(&out.stdout) {
+                        Ok(accounts) if accounts.is_empty() => (
                             ProviderState::Unauthenticated,
-                            Some(msg),
-                            Some("Sign in to 1Password CLI (`op signin`) or enable 1Password desktop CLI integration.".into()),
-                        )
-                    } else if lower.contains("locked") || lower.contains("biometric") {
-                        (
-                            ProviderState::Locked,
-                            Some(msg),
-                            Some("Unlock 1Password desktop and retry.".into()),
-                        )
-                    } else {
-                        (ProviderState::Error, Some(msg), None)
+                            Some("No 1Password accounts are connected to the CLI yet.".into()),
+                            Some(
+                                "Open 1Password → Settings → Developer → enable \"Integrate with 1Password CLI\" (restart 1Password if an update is pending), or run `op signin`."
+                                    .into(),
+                            ),
+                        ),
+                        Ok(accounts) => {
+                            if let Some(acct) = configured_account
+                                && !accounts.iter().any(|a| a.matches_filter(acct))
+                            {
+                                let hints: Vec<String> = accounts
+                                    .iter()
+                                    .map(OpAccount::display_hint)
+                                    .filter(|s| !s.is_empty())
+                                    .collect();
+                                let available = if hints.is_empty() {
+                                    "run `op account list`".to_owned()
+                                } else {
+                                    hints.join(", ")
+                                };
+                                (
+                                    ProviderState::Unauthenticated,
+                                    Some(format!(
+                                        "Account {acct:?} was not found in 1Password CLI."
+                                    )),
+                                    Some(format!(
+                                        "Set Account to one of your connected accounts ({available}), or leave Account blank."
+                                    )),
+                                )
+                            } else {
+                                (ProviderState::Ready, None, None)
+                            }
+                        }
+                        Err(_) => (ProviderState::Ready, None, None),
                     }
                 }
+                Ok(out) => classify_op_stderr(first_stderr_line(&out), configured_account),
                 Err(ProcessError::Spawn { .. }) => (
                     ProviderState::MissingCli,
                     Some("`op` CLI is not installed on PATH".into()),
-                    Some("Install the 1Password CLI (`op`) and enable desktop integration or set OP_SERVICE_ACCOUNT_TOKEN.".into()),
+                    Some("Install the 1Password CLI (`brew install --cask 1password-cli`) and enable desktop integration in 1Password → Settings → Developer.".into()),
                 ),
-                Err(err) => (ProviderState::Error, Some(err.to_string()), None),
+                Err(ProcessError::Timeout { .. }) => (
+                    ProviderState::Locked,
+                    Some("Timed out waiting for 1Password CLI.".into()),
+                    Some("Unlock 1Password and approve any authorization prompt, then retry.".into()),
+                ),
+                Err(err) => (
+                    ProviderState::Error,
+                    Some(err.to_string()),
+                    Some("Verify that 1Password is unlocked and CLI integration is enabled.".into()),
+                ),
             };
             ProviderHealth {
                 id: self.id.clone(),
@@ -237,11 +395,17 @@ impl SecretProvider for OnePasswordProvider {
             }
             let out = self
                 .runner
-                .run(req("op", args))
+                .run(req_list("op", args))
                 .await
                 .map_err(|e| classify_process_err(&self.id, &e))?;
             if out.status != 0 {
                 return Err(op_nonzero_error(&self.id, &out));
+            }
+            if out.truncated > 0 {
+                return Err(SecretError::ProviderUnavailable {
+                    provider: self.id.clone(),
+                    message: "1Password item list exceeded the 16 MiB response cap; configure a default vault on this provider to narrow results".into(),
+                });
             }
             let items: Vec<Summary> = serde_json::from_slice(&out.stdout).map_err(|_| {
                 SecretError::ProviderUnavailable {
@@ -273,17 +437,22 @@ impl SecretProvider for OnePasswordProvider {
 
 fn op_nonzero_error(provider: &str, out: &ProcessOutput) -> SecretError {
     let msg = first_stderr_line(out);
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("locked") || lower.contains("biometric") || lower.contains("not signed in") {
-        SecretError::ProviderLocked {
+    let (state, detail, remediation) = classify_op_stderr(msg, None);
+    let human = match (detail, remediation) {
+        (Some(d), Some(r)) => format!("{d} {r}"),
+        (Some(d), None) => d,
+        (None, Some(r)) => r,
+        (None, None) => "1Password CLI returned an error".into(),
+    };
+    match state {
+        ProviderState::Locked | ProviderState::Unauthenticated => SecretError::ProviderLocked {
             provider: provider.to_owned(),
-            message: msg,
-        }
-    } else {
-        SecretError::ProviderUnavailable {
+            message: human,
+        },
+        _ => SecretError::ProviderUnavailable {
             provider: provider.to_owned(),
-            message: msg,
-        }
+            message: human,
+        },
     }
 }
 

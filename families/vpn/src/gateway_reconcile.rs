@@ -467,27 +467,45 @@ impl Verb for ReconcileGateway {
         cleared_domains.sort();
         cleared_domains.dedup();
 
+        let mut skipped_cleanup_note: Option<String> = None;
+
         if !args.dry_run {
-            if args.placement.is_some() || target_ip.is_some() || args.clear {
+            let binding_name = oauth_binding.as_deref().unwrap_or("tailscale-dns-oauth");
+            let persist = args.placement.is_some() || target_ip.is_some() || args.clear;
+            let creds = if patch.is_empty() {
+                None
+            } else {
+                match self
+                    .resolve_oauth_binding(call.context.as_str(), binding_name)
+                    .await
+                {
+                    Ok(c) => Some(c),
+                    Err(_) if desired_placement == GatewayPlacement::Off && !args.clear => {
+                        let remaining = cleared_domains.len();
+                        cleared_domains.clear();
+                        skipped_cleanup_note = Some(format!(
+                            "Split-tunnel gateway turned off. {remaining} stale Tailscale Split DNS entry(s) still exist; bind '{binding_name}' in Secrets to clear them automatically."
+                        ));
+                        None
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            if persist {
                 controller
                     .persist_placement(desired_placement, effective_ip.clone())
                     .await
-                    .map_err(VpnFailure::Control)?;
+                    .map_err(VpnFailure::Local)?;
             }
-            if !patch.is_empty() {
-                let binding_name = oauth_binding.as_deref().unwrap_or("tailscale-dns-oauth");
-                let (client_id, client_secret) = self
-                    .resolve_oauth_binding(call.context.as_str(), binding_name)
-                    .await?;
+            if let Some((client_id, client_secret)) = creds {
                 controller
                     .patch_split_dns(client_id, client_secret, patch)
                     .await
-                    .map_err(VpnFailure::Control)?;
-                // Refresh audit after applying Split DNS patch.
+                    .map_err(VpnFailure::Local)?;
                 let after = controller
                     .read_snapshot()
                     .await
-                    .map_err(VpnFailure::Control)?;
+                    .map_err(VpnFailure::Local)?;
                 let after_dns = parse_tailscale_dns_status(&after.dns_status_text);
                 audit = audit_split_dns(
                     &after.tailscale_status_json,
@@ -511,19 +529,21 @@ impl Verb for ReconcileGateway {
                 "findings": audit.findings,
             }
         });
-        let summary = if args.dry_run {
-            if audit.healthy {
-                format!(
-                    "Split-Tunnel Gateway ({}) is healthy.",
-                    desired_placement.as_str()
-                )
-            } else {
-                format!(
-                    "Split-Tunnel Gateway ({}) audit found {} issue(s).",
-                    desired_placement.as_str(),
-                    audit.findings.len()
-                )
-            }
+        let summary = if let Some(note) = skipped_cleanup_note {
+            note
+        } else if args.dry_run && audit.healthy {
+            format!(
+                "Split-Tunnel Gateway ({}) is healthy.",
+                desired_placement.as_str()
+            )
+        } else if args.dry_run {
+            format!(
+                "Split-Tunnel Gateway ({}) audit found {} issue(s).",
+                desired_placement.as_str(),
+                audit.findings.len()
+            )
+        } else if desired_placement == GatewayPlacement::Off && cleared_domains.is_empty() {
+            "Split-tunnel gateway turned off.".into()
         } else {
             format!(
                 "Reconciled Split-Tunnel Gateway placement={} (updated={}, cleared={}).",
@@ -562,20 +582,20 @@ impl ReconcileGateway {
         binding: &str,
     ) -> Result<(String, String), VpnFailure> {
         let secrets = self.family.reach.secrets.as_ref().ok_or_else(|| {
-            VpnFailure::Control(format!(
-                "Split DNS update requires secret binding '{binding}', but no secret reader is configured"
+            VpnFailure::Local(format!(
+                "Updating Tailscale Split DNS requires secret binding '{binding}', but no secret reader is configured."
             ))
         })?;
         let resolved = secrets
             .resolve_binding(context, binding, None)
             .await
             .map_err(|err| {
-                VpnFailure::Control(format!(
-                    "resolve Tailscale OAuth secret binding '{binding}': {err}"
+                VpnFailure::Local(format!(
+                    "Tailscale OAuth secret binding '{binding}' could not be resolved: {err}"
                 ))
             })?;
         let raw = resolved.bytes.as_str().map(str::trim).map_err(|_| {
-            VpnFailure::Control(format!("secret binding '{binding}' is not valid UTF-8"))
+            VpnFailure::Local(format!("Secret binding '{binding}' is not valid UTF-8."))
         })?;
         if let Some(user) = resolved
             .username
@@ -585,14 +605,14 @@ impl ReconcileGateway {
         {
             return Ok((user.to_owned(), raw.to_owned()));
         }
-        if let Some((id, secret)) = raw.split_once(':')
-            && !id.trim().is_empty()
-            && !secret.trim().is_empty()
+        if let Some((id, secret)) = raw
+            .split_once(':')
+            .filter(|(i, s)| !i.trim().is_empty() && !s.trim().is_empty())
         {
             return Ok((id.trim().to_owned(), secret.trim().to_owned()));
         }
-        Err(VpnFailure::Control(format!(
-            "secret binding '{binding}' must hold username+password or 'client_id:client_secret'"
+        Err(VpnFailure::Local(format!(
+            "Secret binding '{binding}' must hold username+password or 'client_id:client_secret'."
         )))
     }
 }

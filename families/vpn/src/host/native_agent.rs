@@ -125,7 +125,7 @@ pub(crate) async fn fix_gateway_agent(host: &NativeHostSteps) -> Result<(), Step
             "\t<key>EnvironmentVariables</key>\n",
             "\t<dict>\n",
             "\t\t<key>PATH</key>\n",
-            "\t\t<string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>\n",
+            "\t\t<string>/usr/local/bin:/usr/local/sbin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin</string>\n",
             "\t</dict>\n",
             "\t<key>RunAtLoad</key>\n",
             "\t<true/>\n",

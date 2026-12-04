@@ -129,7 +129,7 @@ impl Interactive for ConnectProfile {
                 }
             }
         };
-        let (mut profile, mut profiles) = store.connect(req).await.map_err(VpnFailure::Control)?;
+        let (mut profile, mut profiles) = store.connect(req).await.map_err(VpnFailure::Local)?;
         let deadline = self.family.reach.clock.now() + CONNECT_LIMIT;
         let mut tried_otp_binding = latest.is_some();
         loop {
@@ -239,7 +239,7 @@ impl Interactive for ConnectProfile {
                     let msg = profile.problem.clone().unwrap_or_else(|| {
                         format!("VPN profile {} ended in state {other}", profile.id)
                     });
-                    return Err(VpnFailure::Control(msg));
+                    return Err(VpnFailure::Local(msg));
                 }
             }
         }

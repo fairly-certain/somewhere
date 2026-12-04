@@ -202,11 +202,38 @@ impl MultiGateway {
             .map_err(|e| format!("multi-vpn socket unreachable: {e}"))?;
         let text = String::from_utf8_lossy(&resp.body).into_owned();
         if resp.status != 200 {
-            return Err(format!(
-                "multi-vpn {label} failed ({}): {}",
-                resp.status,
-                text.trim()
-            ));
+            let raw_err = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .and_then(|e| {
+                            e.as_str()
+                                .or_else(|| e.get("message").and_then(Value::as_str))
+                        })
+                        .map(str::to_owned)
+                })
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| text.trim().to_owned());
+            let lower = raw_err.to_ascii_lowercase();
+            if lower.contains("openvpn") && lower.contains("not found") {
+                return Err(
+                    "OpenVPN is not reachable by the VPN helper. Install OpenVPN (`brew install openvpn`) and refresh the helper (`sudo sw admin vpn multi-helper install`)."
+                        .into(),
+                );
+            }
+            if lower.contains("wg") && lower.contains("not found") {
+                return Err(
+                    "WireGuard CLI (`wg`) is not reachable by the VPN helper. Install WireGuard tools (`brew install wireguard-tools`) and refresh the helper."
+                        .into(),
+                );
+            }
+            if raw_err.is_empty() {
+                return Err(format!(
+                    "Local VPN helper failed during {label} (HTTP {}).",
+                    resp.status
+                ));
+            }
+            return Err(raw_err);
         }
         serde_json::from_str(&text).map_err(|e| format!("multi-vpn {label} invalid JSON: {e}"))
     }
