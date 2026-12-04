@@ -108,6 +108,21 @@ async fn run_inner(
     if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
         command.current_dir(dir);
     }
+    // On macOS Sequoia+, launchd agents are blocked by Sandbox/TCC from reading
+    // 1Password's Group Container settings.json, causing `op` to assume desktop app
+    // integration is off and fail with "You are not currently signed in". Setting
+    // `OP_BIOMETRIC_UNLOCK_ENABLED=true` lets `op` use 1Password's Mach XPC helper
+    // directly without touching the Group Container file.
+    #[cfg(target_os = "macos")]
+    if request.program.file_name().and_then(|n| n.to_str()) == Some("op")
+        && std::env::var_os("OP_BIOMETRIC_UNLOCK_ENABLED").is_none()
+        && std::env::var_os("OP_SERVICE_ACCOUNT_TOKEN").is_none()
+        && !env
+            .iter()
+            .any(|(k, _)| k == "OP_BIOMETRIC_UNLOCK_ENABLED" || k == "OP_SERVICE_ACCOUNT_TOKEN")
+    {
+        command.env("OP_BIOMETRIC_UNLOCK_ENABLED", "true");
+    }
     for (k, v) in env {
         command.env(k, v);
     }
