@@ -570,6 +570,7 @@ impl VpnGatewayController for RecordingGatewayController {
                 .into(),
                 dns_status_text: self.dns_status.lock().expect("lock").clone(),
                 has_full_tunnel_shadow: false,
+                bridge: Default::default(),
             })
         })
     }
@@ -925,4 +926,52 @@ async fn upsert_redacts_secrets_from_sqlite_journal_and_views_while_delivering_t
     .await;
     let (replay_state, _) = wait_settled(&daemon, replay_id).await;
     assert_eq!(replay_state, TerminalKind::Failed);
+}
+
+#[tokio::test]
+async fn gateway_reconcile_test_oauth_verifies_binding_without_mutating() {
+    let store = Arc::new(RecordingProfileStore::default());
+    let mut values = BTreeMap::new();
+    values.insert(
+        "tailscale-dns-oauth".to_owned(),
+        Ok((SecretKind::UsernamePassword, "ts-cid:ts-csec".into())),
+    );
+    let gw = Arc::new(RecordingGatewayController {
+        dns_status: Mutex::new(String::new()),
+        persisted: Mutex::new(Vec::new()),
+        patches: Mutex::new(Vec::new()),
+    });
+    let (_dir, daemon) = open_rig_with_gateway(
+        store,
+        Arc::new(FakeSecretReader { values }),
+        Some(gw.clone()),
+    );
+
+    let ok_id = submit(
+        &daemon,
+        intent(
+            "gateway-test-oauth-ok",
+            "vpn.gateway.reconcile.v1",
+            json!({ "dry_run": true, "test_oauth": true }),
+        ),
+    )
+    .await;
+    let (state, result) = wait_settled(&daemon, ok_id).await;
+    assert_eq!(state, TerminalKind::Succeeded);
+    assert_eq!(result["oauth_test"]["ok"], json!(true));
+    assert!(gw.patches.lock().expect("lock").is_empty());
+
+    let missing_id = submit(
+        &daemon,
+        intent(
+            "gateway-test-oauth-missing",
+            "vpn.gateway.reconcile.v1",
+            json!({ "dry_run": true, "test_oauth": true, "oauth_binding": "missing-oauth" }),
+        ),
+    )
+    .await;
+    let (state, result) = wait_settled(&daemon, missing_id).await;
+    assert_eq!(state, TerminalKind::Succeeded);
+    assert_eq!(result["oauth_test"]["ok"], json!(false));
+    assert!(gw.patches.lock().expect("lock").is_empty());
 }

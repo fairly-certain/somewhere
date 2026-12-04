@@ -485,6 +485,7 @@ fn extract_op_secret(
             .filter(|v| !v.is_empty())
             .or_else(|| find_op_field(item, "password"))
             .or_else(|| find_op_field(item, "credential"))
+            .or_else(|| find_op_field(item, "client_secret"))
             .or_else(|| find_op_field(item, "token"))
     };
     let Some(secret_val) = value else {
@@ -511,6 +512,7 @@ fn extract_op_secret(
                     .and_then(|f| f.value.as_deref())
             })
             .or_else(|| find_op_field(item, "username"))
+            .or_else(|| find_op_field(item, "client_id"))
             .map(str::to_owned)
     } else {
         None

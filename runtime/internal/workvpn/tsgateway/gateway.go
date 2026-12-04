@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"tailscale.com/tsnet"
 
@@ -77,10 +78,12 @@ type Status struct {
 	Placement       Placement           `json:"placement"`
 	Hostname        string              `json:"hostname,omitempty"`
 	TailnetIP       string              `json:"tailnet_ip,omitempty"`
+	AuthURL         string              `json:"auth_url,omitempty"`
 	SyntheticPrefix string              `json:"synthetic_prefix,omitempty"`
 	ActiveProfile   string              `json:"active_profile,omitempty"`
 	IsolationMode   netns.IsolationMode `json:"isolation_mode,omitempty"`
 	SplitDNSDomains []string            `json:"split_dns_domains,omitempty"`
+	LastError       string              `json:"last_error,omitempty"`
 }
 
 // Bridge plugs a multivpn.Manager into native.Gateway so any active VPN profile
@@ -91,7 +94,10 @@ type Bridge struct {
 	opts    Options
 
 	mu        sync.RWMutex
+	domains   []string
 	tailnetIP string
+	authURL   string
+	lastError string
 	running   bool
 }
 
@@ -116,7 +122,18 @@ func NewBridge(manager *multivpn.Manager, opts Options) (*Bridge, error) {
 	if _, err := netip.ParseAddr(opts.DNSUpstream); err != nil {
 		return nil, fmt.Errorf("tsgateway: invalid dns upstream %q: %w", opts.DNSUpstream, err)
 	}
-	return &Bridge{manager: manager, opts: opts}, nil
+	return &Bridge{
+		manager: manager,
+		opts:    opts,
+		domains: append([]string(nil), opts.Domains...),
+	}, nil
+}
+
+// SetDomains updates the configured Split-DNS domain list on a live bridge.
+func (b *Bridge) SetDomains(domains []string) {
+	b.mu.Lock()
+	b.domains = append([]string(nil), domains...)
+	b.mu.Unlock()
 }
 
 // Dial routes upstream DNS/TCP traffic through either the pinned VPN profile or
@@ -184,7 +201,10 @@ func (b *Bridge) effectiveDomains() []string {
 			out = append(out, d)
 		}
 	}
-	for _, d := range b.opts.Domains {
+	b.mu.RLock()
+	configured := append([]string(nil), b.domains...)
+	b.mu.RUnlock()
+	for _, d := range configured {
 		add(d)
 	}
 	for _, st := range b.manager.List() {
@@ -202,6 +222,8 @@ func (b *Bridge) effectiveDomains() []string {
 func (b *Bridge) Status() Status {
 	b.mu.RLock()
 	ip := b.tailnetIP
+	authURL := b.authURL
+	lastErr := b.lastError
 	running := b.running
 	b.mu.RUnlock()
 	placement := PlacementOff
@@ -213,10 +235,12 @@ func (b *Bridge) Status() Status {
 		Placement:       placement,
 		Hostname:        b.opts.Hostname,
 		TailnetIP:       ip,
+		AuthURL:         authURL,
 		SyntheticPrefix: b.opts.SyntheticPrefix,
 		ActiveProfile:   b.opts.ProfileID,
 		IsolationMode:   netns.DetectIsolationMode(),
 		SplitDNSDomains: b.effectiveDomains(),
+		LastError:       lastErr,
 	}
 }
 
@@ -243,10 +267,13 @@ func (b *Bridge) Run(ctx context.Context, ready func(netip.Addr)) error {
 		Dir:      filepath.Join(stateDir, "tsnet"),
 		AuthKey:  strings.TrimSpace(b.opts.AuthKey),
 	}
+	pollCtx, stopPoll := context.WithCancel(ctx)
 	defer func() {
+		stopPoll()
 		b.mu.Lock()
 		b.running = false
 		b.tailnetIP = ""
+		b.authURL = ""
 		b.mu.Unlock()
 		_ = node.Close()
 	}()
@@ -261,14 +288,53 @@ func (b *Bridge) Run(ctx context.Context, ready func(netip.Addr)) error {
 	}
 	b.mu.Lock()
 	b.running = true
+	b.lastError = ""
 	b.mu.Unlock()
 
-	return gw.Run(ctx, func(addr netip.Addr) {
+	go b.pollAuthURL(pollCtx, node)
+
+	err = gw.Run(ctx, func(addr netip.Addr) {
+		stopPoll()
 		b.mu.Lock()
 		b.tailnetIP = addr.String()
+		b.authURL = ""
+		b.lastError = ""
 		b.mu.Unlock()
 		if ready != nil {
 			ready(addr)
 		}
 	})
+	if err != nil && !errors.Is(err, context.Canceled) {
+		b.mu.Lock()
+		b.lastError = err.Error()
+		b.mu.Unlock()
+	}
+	return err
+}
+
+func (b *Bridge) pollAuthURL(ctx context.Context, node *tsnet.Server) {
+	ticker := time.NewTicker(400 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			lc, err := node.LocalClient()
+			if err != nil {
+				continue
+			}
+			st, err := lc.StatusWithoutPeers(ctx)
+			if err != nil || st == nil {
+				continue
+			}
+			if url := strings.TrimSpace(st.AuthURL); url != "" {
+				b.mu.Lock()
+				if b.tailnetIP == "" {
+					b.authURL = url
+				}
+				b.mu.Unlock()
+			}
+		}
+	}
 }

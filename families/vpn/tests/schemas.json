@@ -17,11 +17,11 @@
   },
   {
     "class": "idempotent_write",
-    "input": "{\"additionalProperties\":false,\"properties\":{\"clear\":{\"default\":false,\"type\":\"boolean\"},\"domains\":{\"default\":[],\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"dry_run\":{\"default\":false,\"type\":\"boolean\"},\"oauth_binding\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"placement\":{\"anyOf\":[{\"oneOf\":[{\"const\":\"off\",\"type\":\"string\"},{\"const\":\"local-linux\",\"type\":\"string\"},{\"const\":\"local-macos\",\"type\":\"string\"},{\"const\":\"remote\",\"type\":\"string\"}]},{\"type\":\"null\"}],\"default\":null},\"target_ip\":{\"default\":null,\"type\":[\"string\",\"null\"]}},\"type\":\"object\"}",
-    "input_digest": "sha256:fba55b4a169d711a38de944c0eb89c878c52be73b5abc03a3bdaeb632f8e837d",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"clear\":{\"default\":false,\"type\":\"boolean\"},\"domains\":{\"default\":[],\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"dry_run\":{\"default\":false,\"type\":\"boolean\"},\"oauth_binding\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"placement\":{\"anyOf\":[{\"oneOf\":[{\"const\":\"off\",\"type\":\"string\"},{\"const\":\"local-linux\",\"type\":\"string\"},{\"const\":\"local-macos\",\"type\":\"string\"},{\"const\":\"remote\",\"type\":\"string\"}]},{\"type\":\"null\"}],\"default\":null},\"target_ip\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"test_oauth\":{\"default\":false,\"type\":\"boolean\"}},\"type\":\"object\"}",
+    "input_digest": "sha256:4ee8311f54b1dd1bef5aad685fae132a98b5206a7963381969e5d866dba08756",
     "name": "vpn.gateway.reconcile.v1",
-    "output": "{\"properties\":{\"audit\":{\"type\":\"object\"},\"cleared_domains\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"dry_run\":{\"type\":\"boolean\"},\"placement\":{\"oneOf\":[{\"const\":\"off\",\"type\":\"string\"},{\"const\":\"local-linux\",\"type\":\"string\"},{\"const\":\"local-macos\",\"type\":\"string\"},{\"const\":\"remote\",\"type\":\"string\"}]},\"rows\":{\"type\":\"array\"},\"updated_domains\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}},\"type\":\"object\"}",
-    "output_digest": "sha256:3c0607e49e8163f49608e55bc52acb9d8c01cce294f0bcaa97eb3bf4deaf3f9a"
+    "output": "{\"properties\":{\"audit\":{\"type\":\"object\"},\"bridge\":{\"type\":\"object\"},\"cleared_domains\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"dry_run\":{\"type\":\"boolean\"},\"oauth_test\":{\"type\":\"object\"},\"placement\":{\"oneOf\":[{\"const\":\"off\",\"type\":\"string\"},{\"const\":\"local-linux\",\"type\":\"string\"},{\"const\":\"local-macos\",\"type\":\"string\"},{\"const\":\"remote\",\"type\":\"string\"}]},\"rows\":{\"type\":\"array\"},\"updated_domains\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:8206f36739cc48a979087f38203117829e27f50a537a02ac8c8ebb0f8cf0d0c4"
   },
   {
     "class": "idempotent_write",

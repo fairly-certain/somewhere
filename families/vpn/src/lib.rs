@@ -38,7 +38,9 @@ mod conditions;
 pub mod connect;
 mod failure;
 pub mod gateway;
+mod gateway_audit;
 pub mod gateway_reconcile;
+pub mod gateway_types;
 pub mod gateway_upgrade;
 pub mod host;
 mod input;
@@ -79,8 +81,9 @@ pub use conditions::{CONDITIONS_VIEW, ConditionEmitter};
 pub use failure::reason::{self, HINTS};
 pub use gateway::{Gateway, GatewayError, NativeGateway, RemoteGateway};
 pub use gateway_reconcile::{
-    GATEWAY_RECONCILE, GatewayHostSnapshot, GatewayPlacement, SplitDnsAudit, SplitDnsFinding,
-    VpnGatewayController, audit_split_dns, parse_tailscale_dns_status,
+    GATEWAY_RECONCILE, GatewayBridgeStatus, GatewayHostSnapshot, GatewayPlacement, OAuthTestStatus,
+    SplitDnsAudit, SplitDnsFinding, VpnGatewayController, audit_split_dns,
+    parse_tailscale_dns_status,
 };
 pub use host::{HostSteps, NativeHostSteps, RootWork, StepError};
 pub use mode::{ModeOptions, ProbeOutcome, TargetProber, TcpProber, VpnMode};

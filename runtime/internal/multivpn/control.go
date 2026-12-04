@@ -4,12 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"time"
 )
+
+// GatewayHandler exposes optional Split-Tunnel Gateway lifecycle controls over the
+// sw-vpnd multi control socket.
+type GatewayHandler interface {
+	StatusAny() any
+	StartJSON(ctx context.Context, raw json.RawMessage) (any, error)
+	StopAny() any
+}
 
 type controlRequest struct {
 	Action    string         `json:"action"`
@@ -31,6 +40,12 @@ func ServeControl(ctx context.Context, socketPath string, manager *Manager) erro
 // ServeControlWithOwner is ServeControl that, when running as root with clientUID >= 0,
 // hands ownership of the control socket (0600) to clientUID so unprivileged swd can dial it.
 func ServeControlWithOwner(ctx context.Context, socketPath string, clientUID int, manager *Manager) error {
+	return ServeControlWithGateway(ctx, socketPath, clientUID, manager, nil)
+}
+
+// ServeControlWithGateway serves the manager's HTTP control API plus optional
+// `/v1/gateway` endpoints for dynamically toggling the Split-Tunnel Gateway bridge.
+func ServeControlWithGateway(ctx context.Context, socketPath string, clientUID int, manager *Manager, gateway GatewayHandler) error {
 	sockDir := filepath.Dir(socketPath)
 	if err := os.MkdirAll(sockDir, 0o700); err != nil {
 		return err
@@ -72,6 +87,37 @@ func ServeControlWithOwner(ctx context.Context, socketPath string, clientUID int
 			"total":     len(list),
 			"default":   manager.DefaultID(),
 		})
+	})
+	mux.HandleFunc("GET /v1/gateway", func(w http.ResponseWriter, _ *http.Request) {
+		if gateway == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "placement": "off"})
+			return
+		}
+		writeJSON(w, http.StatusOK, gateway.StatusAny())
+	})
+	mux.HandleFunc("POST /v1/gateway/start", func(w http.ResponseWriter, r *http.Request) {
+		if gateway == nil {
+			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "split-tunnel gateway bridge is not available in this helper"})
+			return
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		st, err := gateway.StartJSON(r.Context(), body)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	})
+	mux.HandleFunc("POST /v1/gateway/stop", func(w http.ResponseWriter, _ *http.Request) {
+		if gateway == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "placement": "off"})
+			return
+		}
+		writeJSON(w, http.StatusOK, gateway.StopAny())
 	})
 	mux.HandleFunc("POST /v1/control", func(w http.ResponseWriter, r *http.Request) {
 		var req controlRequest

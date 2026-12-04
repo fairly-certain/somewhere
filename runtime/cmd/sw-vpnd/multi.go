@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"net"
-	"net/netip"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -141,30 +140,26 @@ func runMulti(ctx context.Context, args []string) error {
 		}
 		go func() { errCh <- multivpn.ServeSOCKS5(ctx, ln, mgr.DialContext) }()
 	}
+	stateDir := *tsStateDir
+	if stateDir == "" && defaultHome != "" {
+		stateDir = filepath.Join(defaultHome, ".local", "state", "somewhere", "vpns", "tsgateway")
+	}
+	gwMgr := tsgateway.NewManager(mgr, tsgateway.Options{
+		Hostname:        *tsHostname,
+		StateDir:        stateDir,
+		AuthKey:         os.Getenv("TS_AUTHKEY"),
+		ProfileID:       *tsProfile,
+		SyntheticPrefix: *tsSynthetic,
+		DNSUpstream:     *tsDNS,
+		Log:             os.Stderr,
+	})
+	defer gwMgr.Stop()
 	if *tsGateway {
-		stateDir := *tsStateDir
-		if stateDir == "" && defaultHome != "" {
-			stateDir = filepath.Join(defaultHome, ".local", "state", "somewhere", "vpns", "tsgateway")
-		}
-		bridge, err := tsgateway.NewBridge(mgr, tsgateway.Options{
-			Hostname:        *tsHostname,
-			StateDir:        stateDir,
-			AuthKey:         os.Getenv("TS_AUTHKEY"),
-			ProfileID:       *tsProfile,
-			SyntheticPrefix: *tsSynthetic,
-			DNSUpstream:     *tsDNS,
-			Log:             os.Stderr,
-		})
-		if err != nil {
+		if _, err := gwMgr.Start(ctx, tsgateway.StartRequest{}); err != nil {
 			return fmt.Errorf("configure optional tailscale split-tunnel gateway: %w", err)
 		}
-		go func() {
-			errCh <- bridge.Run(ctx, func(addr netip.Addr) {
-				_, _ = fmt.Fprintf(os.Stderr, "sw-vpnd tsgateway ready on %s (hostname=%s)\n", addr, *tsHostname)
-			})
-		}()
 	}
-	go func() { errCh <- multivpn.ServeControlWithOwner(ctx, cfg.ControlSock, *clientUID, mgr) }()
+	go func() { errCh <- multivpn.ServeControlWithGateway(ctx, cfg.ControlSock, *clientUID, mgr, gwMgr) }()
 
 	select {
 	case <-ctx.Done():

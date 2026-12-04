@@ -196,6 +196,7 @@ impl VpnGatewayController for FakeGatewayController {
                 tailscale_status_json: r#"{"Self":{"HostName":"dev","TailscaleIPs":["100.64.0.1"],"Online":true},"Peer":{}}"#.into(),
                 dns_status_text: String::new(),
                 has_full_tunnel_shadow: false,
+                bridge: Default::default(),
             })
         })
     }

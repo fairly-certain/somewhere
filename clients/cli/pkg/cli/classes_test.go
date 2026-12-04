@@ -288,6 +288,7 @@ var commandClasses = map[string]commandClass{
 	"vpn down":                            classDaemon,
 	"vpn gateway reconcile":               classDaemon,
 	"vpn gateway status":                  classDaemon,
+	"vpn gateway test":                    classDaemon,
 	"vpn gateway use":                     classDaemon,
 	"vpn import":                          classDaemon,
 	"vpn install":                         classDaemon,

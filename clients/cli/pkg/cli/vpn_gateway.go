@@ -27,12 +27,29 @@ type splitDNSAudit struct {
 	Findings            []splitDNSFinding `json:"findings,omitempty" yaml:"findings,omitempty"`
 }
 
+type gatewayBridgeStatus struct {
+	Running   bool   `json:"running" yaml:"running"`
+	TailnetIP string `json:"tailnet_ip,omitempty" yaml:"tailnet_ip,omitempty"`
+	AuthURL   string `json:"auth_url,omitempty" yaml:"auth_url,omitempty"`
+	Hostname  string `json:"hostname,omitempty" yaml:"hostname,omitempty"`
+	LastError string `json:"last_error,omitempty" yaml:"last_error,omitempty"`
+}
+
+type gatewayOAuthTest struct {
+	OK              bool   `json:"ok" yaml:"ok"`
+	Binding         string `json:"binding" yaml:"binding"`
+	Message         string `json:"message" yaml:"message"`
+	SplitDNSDomains *int   `json:"split_dns_domains,omitempty" yaml:"split_dns_domains,omitempty"`
+}
+
 type gatewayReconcileResult struct {
-	Placement      string        `json:"placement" yaml:"placement"`
-	DryRun         bool          `json:"dry_run" yaml:"dry_run"`
-	UpdatedDomains []string      `json:"updated_domains,omitempty" yaml:"updated_domains,omitempty"`
-	ClearedDomains []string      `json:"cleared_domains,omitempty" yaml:"cleared_domains,omitempty"`
-	Audit          splitDNSAudit `json:"audit" yaml:"audit"`
+	Placement      string               `json:"placement" yaml:"placement"`
+	DryRun         bool                 `json:"dry_run" yaml:"dry_run"`
+	UpdatedDomains []string             `json:"updated_domains,omitempty" yaml:"updated_domains,omitempty"`
+	ClearedDomains []string             `json:"cleared_domains,omitempty" yaml:"cleared_domains,omitempty"`
+	Audit          splitDNSAudit        `json:"audit" yaml:"audit"`
+	Bridge         *gatewayBridgeStatus `json:"bridge,omitempty" yaml:"bridge,omitempty"`
+	OAuthTest      *gatewayOAuthTest    `json:"oauth_test,omitempty" yaml:"oauth_test,omitempty"`
 }
 
 func (v *vpnOptions) gatewayCommand(options *globalOptions) *cobra.Command {
@@ -43,9 +60,46 @@ func (v *vpnOptions) gatewayCommand(options *globalOptions) *cobra.Command {
 	}
 	cmd.AddCommand(
 		v.gatewayStatusCommand(options),
+		v.gatewayTestCommand(options),
 		v.gatewayUseCommand(options),
 		v.gatewayReconcileCommand(options),
 	)
+	return cmd
+}
+
+func (v *vpnOptions) gatewayTestCommand(options *globalOptions) *cobra.Command {
+	var oauthBinding string
+	cmd := &cobra.Command{
+		Use:         "test",
+		Short:       "Verify Tailscale OAuth secret binding and read Split DNS without making changes",
+		Args:        cobra.NoArgs,
+		Annotations: gatewayAnnotations,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			payload := map[string]any{
+				"dry_run":    true,
+				"test_oauth": true,
+			}
+			if oauthBinding != "" {
+				payload["oauth_binding"] = strings.TrimSpace(oauthBinding)
+			}
+			res, err := submitSimpleOperation[gatewayReconcileResult](cmd, v.daemon, capability.VpnGatewayReconcileV1, payload)
+			if err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+			if structured(options.format) {
+				if err := output.Encode(cmd.OutOrStdout(), options.format, res); err != nil {
+					return err
+				}
+			} else if err := renderGatewayReconcile(cmd.OutOrStdout(), res); err != nil {
+				return err
+			}
+			if res.OAuthTest != nil && !res.OAuthTest.OK {
+				return clierror.New("SW_VPN_OAUTH_TEST_FAILED", res.OAuthTest.Message)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&oauthBinding, "oauth-binding", "", "Secret binding carrying Tailscale OAuth credentials (default tailscale-dns-oauth)")
 	return cmd
 }
 
@@ -98,7 +152,7 @@ func (v *vpnOptions) gatewayUseCommand(options *globalOptions) *cobra.Command {
 			}
 			payload := map[string]any{
 				"placement": placement,
-				"clear":     clearDNS || placement == "off",
+				"clear":     clearDNS,
 				"dry_run":   dryRun,
 			}
 			if len(domains) > 0 {
@@ -176,6 +230,35 @@ func renderGatewayReconcile(w io.Writer, res gatewayReconcileResult) error {
 	}
 	if _, err := fmt.Fprintf(w, "Gateway placement: %s (%s)\n", res.Placement, health); err != nil {
 		return err
+	}
+	if res.OAuthTest != nil {
+		status := "FAIL"
+		if res.OAuthTest.OK {
+			status = "OK"
+		}
+		if _, err := fmt.Fprintf(w, "OAuth test (%s): %s — %s\n", res.OAuthTest.Binding, status, res.OAuthTest.Message); err != nil {
+			return err
+		}
+	}
+	if res.Bridge != nil {
+		if res.Bridge.Running && res.Bridge.TailnetIP != "" {
+			if _, err := fmt.Fprintf(w, "Local bridge: running (%s)\n", res.Bridge.TailnetIP); err != nil {
+				return err
+			}
+		} else if res.Bridge.AuthURL != "" {
+			if _, err := fmt.Fprintf(w, "Local bridge: sign in required -> %s\n", res.Bridge.AuthURL); err != nil {
+				return err
+			}
+		} else if res.Bridge.Running {
+			if _, err := fmt.Fprintln(w, "Local bridge: starting"); err != nil {
+				return err
+			}
+		}
+		if res.Bridge.LastError != "" {
+			if _, err := fmt.Fprintf(w, "Local bridge error: %s\n", res.Bridge.LastError); err != nil {
+				return err
+			}
+		}
 	}
 	if res.Audit.ActiveGatewayIP != "" {
 		state := "offline"

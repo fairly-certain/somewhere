@@ -4,311 +4,30 @@
 //! Works identically across Linux (`local-linux`), macOS (`local-macos`), remote gateways
 //! (`remote`), or disabled (`off`). Never echoes OAuth credentials or tokens.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
-use std::net::{IpAddr, Ipv4Addr};
+use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sw_compose::FamilyRegistrar as Composer;
-use sw_kernel_types::{EffectCall, EffectFuture, ViewUpdate};
+use sw_kernel_types::{EffectCall, ViewUpdate};
 use sw_verb::schema::{array, object, open};
 use sw_verb::schemars::JsonSchema;
 use sw_verb::{Described, IdempotentWrite, Plain, Ran, Verb, complete, declare};
 
-use crate::failure::{VpnFailure, reason};
+use crate::failure::VpnFailure;
+pub use crate::gateway_audit::{audit_split_dns, parse_tailscale_dns_status};
+pub use crate::gateway_types::{
+    GatewayBridgeStatus, GatewayHostSnapshot, GatewayPlacement, OAuthTestStatus, SplitDnsAudit,
+    SplitDnsFinding, VpnGatewayController,
+};
 use crate::profile_store::validate_binding_name;
 use crate::{ADAPTER, Family, RegisterError, VPN_VIEW, name, workflow};
 
 /// Canonical capability name for Split-Tunnel Gateway audit and reconciliation.
 pub const GATEWAY_RECONCILE: &str = ReconcileGateway::NAME;
-
-/// Where the optional Tailscale Split-Tunnel Gateway runs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[schemars(crate = "sw_verb::schemars")]
-#[serde(rename_all = "kebab-case")]
-pub enum GatewayPlacement {
-    /// Disabled (default — 100% opt-in).
-    #[default]
-    #[serde(alias = "none")]
-    Off,
-    /// Local Linux host (`sw-vpn-gw` netns + host `tsnet` dial bridge).
-    #[serde(alias = "local_linux")]
-    LocalLinux,
-    /// Local macOS host (`utun`/userspace + host `tsnet`).
-    #[serde(alias = "local_macos", alias = "native")]
-    LocalMacos,
-    /// Remote host or cloud VM.
-    Remote,
-}
-
-impl GatewayPlacement {
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::LocalLinux => "local-linux",
-            Self::LocalMacos => "local-macos",
-            Self::Remote => "remote",
-        }
-    }
-}
-
-/// One typed Split-DNS or route-isolation drift finding.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SplitDnsFinding {
-    pub reason: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub domain: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<String>,
-    pub message: String,
-}
-
-/// Result of auditing local Tailscale peer status and Split DNS routes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SplitDnsAudit {
-    pub healthy: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_gateway_ip: Option<String>,
-    pub active_gateway_online: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub stale_domains: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub findings: Vec<SplitDnsFinding>,
-}
-
-/// Snapshot of host-level Tailscale and gateway state read by the composition root.
-#[derive(Debug, Clone, Default)]
-pub struct GatewayHostSnapshot {
-    pub placement: GatewayPlacement,
-    pub active_gateway_ip: Option<String>,
-    pub advertised_prefix: Option<String>,
-    pub tailscale_status_json: String,
-    pub dns_status_text: String,
-    pub has_full_tunnel_shadow: bool,
-}
-
-/// Composition-root adapter for reading local Tailscale state, persisting gateway
-/// placement, and patching Tailscale Split DNS with secret-brokered OAuth credentials.
-pub trait VpnGatewayController: Send + Sync + fmt::Debug {
-    fn read_snapshot(&self) -> EffectFuture<'_, Result<GatewayHostSnapshot, String>>;
-
-    fn persist_placement(
-        &self,
-        placement: GatewayPlacement,
-        target_ip: Option<String>,
-    ) -> EffectFuture<'_, Result<(), String>>;
-
-    fn patch_split_dns(
-        &self,
-        oauth_client_id: String,
-        oauth_client_secret: String,
-        patch: BTreeMap<String, Vec<String>>,
-    ) -> EffectFuture<'_, Result<(), String>>;
-}
-
-/// Parses `tailscale dns status` text output into a map of domain -> nameserver IPs.
-#[must_use]
-pub fn parse_tailscale_dns_status(raw: &str) -> BTreeMap<String, Vec<String>> {
-    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut in_split = false;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("split dns") || lower.contains("split-dns") {
-            in_split = true;
-            continue;
-        }
-        if !in_split {
-            continue;
-        }
-        if trimmed.is_empty()
-            || (!line.starts_with(' ') && !line.starts_with('\t') && trimmed.ends_with(':'))
-        {
-            if !out.is_empty() {
-                in_split = false;
-            }
-            continue;
-        }
-        let split_pair = trimmed.split_once("->").or_else(|| trimmed.split_once(':'));
-        let Some((lhs, rhs)) = split_pair else {
-            continue;
-        };
-        let domain = lhs
-            .trim()
-            .trim_matches(['.', '-', ' '])
-            .to_ascii_lowercase();
-        if domain.is_empty() || domain.chars().any(char::is_whitespace) {
-            continue;
-        }
-        for tok in rhs.split([',', ' ', '\t']) {
-            let clean = tok.trim();
-            if clean.parse::<IpAddr>().is_ok() {
-                out.entry(domain.clone())
-                    .or_default()
-                    .push(clean.to_owned());
-            }
-        }
-    }
-    out
-}
-
-fn is_tailscale_cgnat(ip: &str) -> bool {
-    let Ok(addr) = ip.parse::<Ipv4Addr>() else {
-        return false;
-    };
-    let octets = addr.octets();
-    octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
-}
-
-/// Audits `tailscale status --json` and `tailscale dns status` for stale Split DNS IPs,
-/// unapproved synthetic routes, and host full-tunnel conflicts.
-#[must_use]
-pub fn audit_split_dns(
-    tailscale_status_json: &str,
-    split_dns: &BTreeMap<String, Vec<String>>,
-    expected_domains: &[String],
-    active_gateway_ip: Option<&str>,
-    advertised_prefix: Option<&str>,
-    has_full_tunnel_shadow: bool,
-) -> SplitDnsAudit {
-    let active_ip = active_gateway_ip
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let mut online_by_ip: BTreeSet<String> = BTreeSet::new();
-    let mut known_by_ip: BTreeMap<String, String> = BTreeMap::new();
-    let mut approved_routes: BTreeSet<String> = BTreeSet::new();
-
-    if let Ok(doc) = serde_json::from_str::<Value>(tailscale_status_json) {
-        let mut record_peer = |peer: &Value, is_self: bool| {
-            let host = peer
-                .get("HostName")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let online = is_self || peer.get("Online").and_then(Value::as_bool).unwrap_or(false);
-            if let Some(ips) = peer.get("TailscaleIPs").and_then(Value::as_array) {
-                for ip in ips.iter().filter_map(Value::as_str) {
-                    known_by_ip.insert(ip.to_owned(), host.clone());
-                    if online {
-                        online_by_ip.insert(ip.to_owned());
-                    }
-                }
-            }
-            if let Some(routes) = peer.get("PrimaryRoutes").and_then(Value::as_array) {
-                for r in routes.iter().filter_map(Value::as_str) {
-                    approved_routes.insert(r.trim().to_owned());
-                }
-            }
-        };
-        if let Some(self_peer) = doc.get("Self") {
-            record_peer(self_peer, true);
-        }
-        if let Some(peers) = doc.get("Peer").and_then(Value::as_object) {
-            for peer in peers.values() {
-                record_peer(peer, false);
-            }
-        }
-    }
-
-    let active_gateway_online = active_ip
-        .as_deref()
-        .is_some_and(|ip| online_by_ip.contains(ip));
-    let mut findings = Vec::new();
-    let mut stale_set = BTreeSet::new();
-
-    for (domain, servers) in split_dns {
-        for ip in servers {
-            if !is_tailscale_cgnat(ip) {
-                continue;
-            }
-            if let Some(active) = active_ip.as_deref()
-                && ip != active
-            {
-                stale_set.insert(domain.clone());
-                findings.push(SplitDnsFinding {
-                    reason: reason::SW_VPN_SPLIT_DNS_STALE.as_str().to_owned(),
-                    domain: Some(domain.clone()),
-                    target: Some(ip.clone()),
-                    message: format!(
-                        "Split DNS for {domain} points to {ip} instead of active gateway {active}"
-                    ),
-                });
-                continue;
-            }
-            if !known_by_ip.is_empty() && !online_by_ip.contains(ip) {
-                stale_set.insert(domain.clone());
-                let detail = known_by_ip.get(ip).filter(|h| !h.is_empty()).map_or_else(
-                    || "unknown tailnet node".into(),
-                    |h| format!("offline tailnet node {h}"),
-                );
-                findings.push(SplitDnsFinding {
-                    reason: reason::SW_VPN_SPLIT_DNS_STALE.as_str().to_owned(),
-                    domain: Some(domain.clone()),
-                    target: Some(ip.clone()),
-                    message: format!("Split DNS for {domain} points to {ip} ({detail})"),
-                });
-            }
-        }
-    }
-
-    if let Some(active) = active_ip.as_deref() {
-        for raw in expected_domains {
-            let domain = raw.trim().trim_matches('.').to_ascii_lowercase();
-            if domain.is_empty() {
-                continue;
-            }
-            let matched = split_dns
-                .get(&domain)
-                .is_some_and(|ips| ips.iter().any(|ip| ip == active));
-            if !matched && !stale_set.contains(&domain) {
-                stale_set.insert(domain.clone());
-                findings.push(SplitDnsFinding {
-                    reason: reason::SW_VPN_SPLIT_DNS_STALE.as_str().to_owned(),
-                    domain: Some(domain.clone()),
-                    target: Some(active.to_owned()),
-                    message: format!(
-                        "Expected split-DNS domain {domain} is not routed to active gateway {active}"
-                    ),
-                });
-            }
-        }
-    }
-
-    if let Some(pref) = advertised_prefix.map(str::trim).filter(|s| !s.is_empty())
-        && active_ip.is_some()
-        && !known_by_ip.is_empty()
-        && !approved_routes.contains(pref)
-    {
-        findings.push(SplitDnsFinding {
-            reason: reason::SW_VPN_ROUTE_UNAPPROVED.as_str().to_owned(),
-            domain: None,
-            target: Some(pref.to_owned()),
-            message: format!("Gateway synthetic subnet {pref} is not approved in Tailscale"),
-        });
-    }
-
-    if has_full_tunnel_shadow {
-        findings.push(SplitDnsFinding {
-            reason: reason::SW_VPN_FULL_TUNNEL_CONFLICT.as_str().to_owned(),
-            domain: None,
-            target: None,
-            message: "A local full-tunnel VPN route (0.0.0.0/1 + 128.0.0.0/1) is shadowing Tailscale while split-tunneling is enabled".into(),
-        });
-    }
-
-    SplitDnsAudit {
-        healthy: findings.is_empty(),
-        active_gateway_ip: active_ip,
-        active_gateway_online,
-        stale_domains: stale_set.into_iter().collect(),
-        findings,
-    }
-}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(crate = "sw_verb::schemars")]
@@ -332,6 +51,9 @@ pub(crate) struct ReconcileGatewayArguments {
     /// Audit only without mutating placement or Tailscale Split DNS.
     #[serde(default)]
     pub(crate) dry_run: bool,
+    /// Verify the Tailscale OAuth secret binding and read Split DNS without mutating anything.
+    #[serde(default)]
+    pub(crate) test_oauth: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -345,6 +67,12 @@ pub(crate) struct ReconcileGatewayOutput {
     pub(crate) cleared_domains: Vec<String>,
     #[schemars(schema_with = "object")]
     pub(crate) audit: SplitDnsAudit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "object")]
+    pub(crate) bridge: Option<GatewayBridgeStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "object")]
+    pub(crate) oauth_test: Option<OAuthTestStatus>,
     #[schemars(schema_with = "array")]
     pub(crate) rows: Vec<Value>,
 }
@@ -365,7 +93,7 @@ impl Verb for ReconcileGateway {
     fn describe() -> Described {
         Described::new(
             "Audit or reconcile optional Tailscale Split-Tunnel Gateway placement and Split DNS.",
-            "Switch gateway placement (off, local-linux, local-macos, remote) or fix stale Tailscale Split DNS.",
+            "Switch gateway placement (off, local-linux, local-macos, remote), test Tailscale OAuth, or fix stale Tailscale Split DNS.",
         )
         .prerequisite("Tailscale status is readable on this host (and an OAuth binding is set for DNS writes)", None)
         .example(json!({"dry_run": true}))
@@ -376,6 +104,7 @@ impl Verb for ReconcileGateway {
             ("clear", "When true, clear Split DNS entries for the targeted or stale domains."),
             ("oauth_binding", "Named secret binding with Tailscale OAuth client credentials."),
             ("dry_run", "When true, audit Split DNS drift without making changes."),
+            ("test_oauth", "When true, verify the OAuth binding against Tailscale Split DNS (read-only)."),
         ])
     }
 
@@ -422,10 +151,100 @@ impl Verb for ReconcileGateway {
             .map_err(VpnFailure::Control)?;
         let split_dns = parse_tailscale_dns_status(&snap.dns_status_text);
         let desired_placement = args.placement.unwrap_or(snap.placement);
+        let mut bridge = snap.bridge.clone();
+        let binding_name = oauth_binding.as_deref().unwrap_or("tailscale-dns-oauth");
+
+        if args.test_oauth {
+            let effective_ip = target_ip
+                .clone()
+                .or_else(|| snap.active_gateway_ip.clone())
+                .or_else(|| bridge.tailnet_ip.clone());
+            let audit = audit_split_dns(
+                &snap.tailscale_status_json,
+                &split_dns,
+                &args.domains,
+                effective_ip.as_deref(),
+                snap.advertised_prefix.as_deref(),
+                snap.has_full_tunnel_shadow,
+            );
+            let oauth_test = match self
+                .resolve_oauth_binding(call.context.as_str(), binding_name)
+                .await
+            {
+                Ok((cid, csec)) => match controller.test_oauth(cid, csec).await {
+                    Ok(count) => OAuthTestStatus {
+                        ok: true,
+                        binding: binding_name.to_owned(),
+                        message: format!(
+                            "Tailscale OAuth verified via '{binding_name}' ({count} Split DNS domain(s) on tailnet)."
+                        ),
+                        split_dns_domains: Some(count),
+                    },
+                    Err(err) => OAuthTestStatus {
+                        ok: false,
+                        binding: binding_name.to_owned(),
+                        message: err,
+                        split_dns_domains: None,
+                    },
+                },
+                Err(err) => OAuthTestStatus {
+                    ok: false,
+                    binding: binding_name.to_owned(),
+                    message: err.to_string(),
+                    split_dns_domains: None,
+                },
+            };
+            let summary = oauth_test.message.clone();
+            let row = build_gateway_row(desired_placement, &audit, &bridge, Some(&oauth_test));
+            let native = json!({
+                "placement": desired_placement.as_str(),
+                "dry_run": true,
+                "healthy": audit.healthy,
+                "oauth_ok": oauth_test.ok,
+            });
+            return Ok(Ran::new(
+                ReconcileGatewayOutput {
+                    placement: desired_placement,
+                    dry_run: true,
+                    updated_domains: Vec::new(),
+                    cleared_domains: Vec::new(),
+                    audit,
+                    bridge: Some(bridge),
+                    oauth_test: Some(oauth_test),
+                    rows: vec![row],
+                },
+                native,
+                summary,
+            ));
+        }
+
+        let mut bridge_sync_note: Option<String> = None;
+        if !args.dry_run && (args.placement.is_some() || args.clear) {
+            let bridge_domains: Vec<String> = if !args.domains.is_empty() {
+                args.domains.clone()
+            } else {
+                split_dns.keys().cloned().collect()
+            };
+            match controller
+                .sync_bridge(desired_placement, bridge_domains)
+                .await
+            {
+                Ok(st) => bridge = st,
+                Err(err) => {
+                    if desired_placement != GatewayPlacement::Off {
+                        bridge_sync_note = Some(format!("Local gateway bridge note: {err}"));
+                    }
+                }
+            }
+        }
+
         let effective_ip = if desired_placement == GatewayPlacement::Off || args.clear {
             None
         } else {
-            target_ip.clone().or_else(|| snap.active_gateway_ip.clone())
+            target_ip
+                .clone()
+                .or_else(|| bridge.tailnet_ip.clone())
+                .or_else(|| snap.active_gateway_ip.clone())
         };
 
         let mut audit = audit_split_dns(
@@ -470,7 +289,6 @@ impl Verb for ReconcileGateway {
         let mut skipped_cleanup_note: Option<String> = None;
 
         if !args.dry_run {
-            let binding_name = oauth_binding.as_deref().unwrap_or("tailscale-dns-oauth");
             let persist = args.placement.is_some() || target_ip.is_some() || args.clear;
             let creds = if patch.is_empty() {
                 None
@@ -506,6 +324,7 @@ impl Verb for ReconcileGateway {
                     .read_snapshot()
                     .await
                     .map_err(VpnFailure::Local)?;
+                bridge = after.bridge.clone();
                 let after_dns = parse_tailscale_dns_status(&after.dns_status_text);
                 audit = audit_split_dns(
                     &after.tailscale_status_json,
@@ -518,18 +337,14 @@ impl Verb for ReconcileGateway {
             }
         }
 
-        let row = json!({
-            "kind": "gateway_split_dns",
-            "gateway_split_dns": {
-                "placement": desired_placement.as_str(),
-                "healthy": audit.healthy,
-                "active_gateway_ip": audit.active_gateway_ip,
-                "active_gateway_online": audit.active_gateway_online,
-                "stale_domains": audit.stale_domains,
-                "findings": audit.findings,
-            }
-        });
+        let row = build_gateway_row(desired_placement, &audit, &bridge, None);
         let summary = if let Some(note) = skipped_cleanup_note {
+            note
+        } else if let Some(auth_url) = bridge.auth_url.as_deref() {
+            format!(
+                "Split-tunnel gateway started — sign in to Tailscale ({auth_url}) to finish joining your tailnet, then click Reconcile."
+            )
+        } else if let Some(note) = bridge_sync_note {
             note
         } else if args.dry_run && audit.healthy {
             format!(
@@ -559,6 +374,7 @@ impl Verb for ReconcileGateway {
             "findings": audit.findings.len(),
             "updated_domains": updated_domains.len(),
             "cleared_domains": cleared_domains.len(),
+            "bridge_running": bridge.running,
         });
         Ok(Ran::new(
             ReconcileGatewayOutput {
@@ -567,12 +383,39 @@ impl Verb for ReconcileGateway {
                 updated_domains,
                 cleared_domains,
                 audit,
+                bridge: Some(bridge),
+                oauth_test: None,
                 rows: vec![row],
             },
             native,
             summary,
         ))
     }
+}
+
+fn build_gateway_row(
+    placement: GatewayPlacement,
+    audit: &SplitDnsAudit,
+    bridge: &GatewayBridgeStatus,
+    oauth_test: Option<&OAuthTestStatus>,
+) -> Value {
+    json!({
+        "kind": "gateway_split_dns",
+        "gateway_split_dns": {
+            "placement": placement.as_str(),
+            "healthy": audit.healthy,
+            "active_gateway_ip": audit.active_gateway_ip,
+            "active_gateway_online": audit.active_gateway_online,
+            "stale_domains": audit.stale_domains,
+            "findings": audit.findings,
+            "bridge_running": bridge.running,
+            "bridge_tailnet_ip": bridge.tailnet_ip,
+            "bridge_auth_url": bridge.auth_url,
+            "bridge_hostname": bridge.hostname,
+            "bridge_error": bridge.last_error,
+            "oauth_test": oauth_test,
+        }
+    })
 }
 
 impl ReconcileGateway {
