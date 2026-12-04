@@ -506,6 +506,10 @@ fn register_entry(state: &mut RoleState, installed: &Installed, forbidden: &Forb
         forbidden: forbidden.clone(),
         context_isolated: installed.manifest.is_context_isolated(),
     };
+    let trust_changed = state
+        .templates
+        .get(&id)
+        .is_some_and(|t| t.trust != installed.trust);
     state.templates.insert(id.clone(), tpl.clone());
     let mut contexts: Vec<ContextId> = state
         .sessions
@@ -513,10 +517,92 @@ fn register_entry(state: &mut RoleState, installed: &Installed, forbidden: &Forb
         .filter(|(b, _)| b == &id)
         .map(|(_, c)| c.clone())
         .collect();
+    // A hot upgrade that changes the trust tier must not keep sessions built for the old one:
+    // each holds the old `third_party` flag, so they go and are rebuilt below.
+    if trust_changed {
+        state.sessions.retain(|(b, _), _| b != &id);
+    }
     if contexts.is_empty() {
         contexts.push(ContextId::default());
     }
     for ctx in contexts {
         let _ = ensure_context_entry(state, &id, &ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::manifest::Manifest;
+
+    fn installed(trust: Trust) -> Installed {
+        let cfg_schema = json!({"type": "object"});
+        let cfg_digest = sw_digest::digest::<sw_digest::Schema>(&cfg_schema.to_string())
+            .expect("digest")
+            .to_string();
+        let manifest = json!({
+            "bundle": "tier-pack",
+            "version": "1.0.0",
+            "publisher": "acme",
+            "host": "subprocess",
+            "host_protocol": {"min": 2, "max": 2},
+            "platforms": ["linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64"],
+            "configuration": cfg_digest,
+            "secrets": [],
+            "devices": [],
+            "permissions": [],
+            "network": [],
+            "optional": [],
+            "requires": [],
+            "limits": {"in_flight": 1},
+            "code_role": {"kind": "tier-git", "verbs": ["resolve"], "class": "evidence_only"},
+            "provides": []
+        });
+        let schemas = BTreeMap::from([(cfg_digest, cfg_schema)]);
+        Installed {
+            manifest: Manifest::read(&manifest.to_string(), &schemas).expect("manifest"),
+            executable: "/nonexistent/tier-pack".into(),
+            executable_sha256: "0".repeat(64),
+            trust,
+            generation: sw_digest::digest::<BundleKind>("{}").expect("generation"),
+            limits: crate::scope::Limits::default(),
+            dir: "/nonexistent".into(),
+            signer: None,
+            conformance: None,
+        }
+    }
+
+    /// The session's `third_party` flag is what bounds and labels an untrusted bundle's
+    /// output. A session kept across a trust change went on serving under the old tier.
+    #[test]
+    fn a_hot_upgrade_that_changes_the_trust_tier_rebuilds_the_bundles_sessions() {
+        let third_party = |roles: &Roles| {
+            let session = roles
+                .session_in("tier-pack", &ContextId::default())
+                .expect("session");
+            format!("{session:?}").contains("third_party: true")
+        };
+        let forbidden = Forbidden::default();
+        let roles = Roles::from_installed(
+            &[installed(Trust::Trusted)],
+            &BTreeMap::new(),
+            forbidden.clone(),
+        );
+        assert!(!third_party(&roles));
+
+        roles.refresh_bundle(&installed(Trust::Untrusted), &forbidden);
+        assert!(
+            third_party(&roles),
+            "the trusted session outlived the downgrade"
+        );
+        assert!(roles.code_host("tier-git").is_some());
+
+        roles.refresh_bundle(&installed(Trust::Trusted), &forbidden);
+        assert!(
+            !third_party(&roles),
+            "the untrusted session outlived the upgrade"
+        );
     }
 }
