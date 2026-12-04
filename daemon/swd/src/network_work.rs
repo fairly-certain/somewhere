@@ -4,6 +4,7 @@
 //! `vpn.observe.v1` into the kernel's `conditions` View (`gateway.reach.v1` / `host.reach.v1`).
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,7 +25,7 @@ use sw_core::{Composer, DaemonSlot};
 use sw_family_network::{ConfiguredNetwork, HostGatewayKind, HostRoutesKind, WireGuardKind};
 use sw_family_vpn::ConditionEmitter;
 use sw_family_work::{
-    AllowAllAccess, OfferSource, RecipeCatalog, StaticOffers, StaticRecipeCatalog,
+    AllowAllAccess, OfferSource, RecipeCatalog, StaticOffers, StaticRecipeCatalog, WorkStore,
 };
 use sw_kernel::{
     Attempt, Budget, CapabilityName, DaemonId, DaemonIdentity, EffectFuture, OperationId,
@@ -404,6 +405,26 @@ impl sw_family_work::ContextCodeHost for RolesCodeHost {
     }
 }
 
+/// Opens the durable [`WorkStore`] persisted at `<state_dir>/work-state.json` via
+/// `sw_store::durable::replace` so `work.start.v1` records survive daemon restarts.
+pub(crate) fn open_work_store(state_dir: &Path) -> Arc<WorkStore> {
+    Arc::new(WorkStore::open_durable(
+        state_dir.join("work-state.json"),
+        |path, bytes| {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(err) = sw_store::durable::replace(path, bytes) {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to persist work-state.json"
+                );
+            }
+        },
+    ))
+}
+
 /// Registers the built-in network path family (`network.verify.v1` + `conditions` View),
 /// one network path offer per enabled VPN profile (`WireGuardKind` for `wireguard` profiles,
 /// `HostGatewayKind` for gateway-backed profiles), and the work planning/lifecycle family
@@ -413,6 +434,7 @@ pub fn register(
     config: &Config,
     claim_types: ClaimTypeRegistry,
     roles: sw_extensions::Roles,
+    state_dir: &Path,
 ) -> Result<(), SwdError> {
     let paths = build_paths(config);
     let guest_runner = InstanceGuestRunner::from_composer(composer);
@@ -423,8 +445,9 @@ pub fn register(
     };
     let offers: Arc<dyn OfferSource> = Arc::new(StaticOffers(network_settings.offers()));
     let recipes: Arc<dyn RecipeCatalog> = Arc::new(StaticRecipeCatalog::default());
+    let work_store = open_work_store(state_dir);
     sw_family_network::register(composer, &network_settings).map_err(composition_error)?;
-    sw_family_work::register(
+    sw_family_work::register_with_store(
         composer,
         &sw_family_work::Settings {
             offers,
@@ -434,6 +457,7 @@ pub fn register(
             claim_types: Some(claim_types),
             ..sw_family_work::Settings::default()
         },
+        work_store,
     )
     .map_err(composition_error)?;
     composer.classes(sw_family_network::CLASSES);
@@ -690,5 +714,45 @@ mod tests {
             op.attempt.operation,
             OperationId::from_parts(Timestamp::UNIX_EPOCH, 1)
         );
+    }
+
+    #[test]
+    fn open_work_store_persists_records_across_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("state");
+        let record = sw_family_work::WorkRecord {
+            ticket: "SW-42".into(),
+            subject: "machine/dev-1".into(),
+            scope: DEFAULT_SCOPE.into(),
+            placement: "local".into(),
+            path_offer: None,
+            path_instance: None,
+            recipe: sw_family_work::DEFAULT_RECIPE_NAME.into(),
+            recipe_digest: "sha256:abc".into(),
+            plan_digest: "sha256:def".into(),
+            state: "active".into(),
+            ready: true,
+            owned_resources: Vec::new(),
+            cleanup_pending: Vec::new(),
+            replan_count: 0,
+            without: Vec::new(),
+            preferences: Vec::new(),
+            focus_owner: None,
+            uncommitted: None,
+            retention: None,
+            implements_claim: sw_family_work::implements_claim_value("machine/dev-1", "SW-42"),
+            focuses_claim: None,
+            updated_at: "2026-12-04T00:00:00Z".into(),
+        };
+
+        let store = open_work_store(&state_dir);
+        store.upsert(record.clone());
+        assert!(
+            state_dir.join("work-state.json").is_file(),
+            "work-state.json must be persisted under state_dir"
+        );
+
+        let reopened = open_work_store(&state_dir);
+        assert_eq!(reopened.get("SW-42"), Some(record));
     }
 }

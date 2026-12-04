@@ -21,6 +21,7 @@ pub mod error;
 pub mod fleet_convergence;
 mod fleet_convergence_types;
 pub mod http;
+mod intent_support;
 pub mod intents;
 pub mod operations;
 pub mod output;

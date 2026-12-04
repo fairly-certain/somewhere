@@ -252,7 +252,7 @@ slack = 25
 
 [file_size.exceptions]
 "clients/core/src/fake.rs" = { limit = 1467, reason = "over 600 when the ratchet began" }
-"clients/core/src/intents.rs" = { limit = 687, reason = "over 600 when the ratchet began" }
+"clients/core/src/intents.rs" = { limit = 652, reason = "over 600 when the ratchet began" }
 "testing/conformance/src/lib.rs" = { limit = 2972, reason = "moved from core/compute/src/conformance.rs; over 600 when the ratchet began" }
 "core/kernel/src/bundle.rs" = { limit = 935, reason = "over 600 when the ratchet began" }
 "core/kernel/src/delegation.rs" = { limit = 846, reason = "over 600 when the ratchet began" }

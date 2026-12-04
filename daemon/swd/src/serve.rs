@@ -596,6 +596,7 @@ fn compose(
         config,
         claim_types.clone(),
         bundle_setup.roles.clone(),
+        &paths.state,
     )?;
     let federation = Arc::new(Federation::new(
         composer.daemon(),

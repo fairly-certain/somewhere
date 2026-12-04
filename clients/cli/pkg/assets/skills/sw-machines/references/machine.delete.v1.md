@@ -12,6 +12,7 @@ Delete a machine once nothing on it would be lost, or despite that with force.
   - `force` boolean: Delete even when the destruction analysis finds work that would be lost.
   - `instance` string
   - `resource_generation` integer
+  - `stop_first` boolean: Stop a running machine cleanly before deleting it without setting force.
 
 ```sh
 sw mcp call machine.delete.v1 '{"machine":"apple/int-9313"}' --key <key>

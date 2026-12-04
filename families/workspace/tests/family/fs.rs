@@ -529,6 +529,31 @@ async fn the_fast_path_reads_searches_and_lists_with_nothing_logged() {
         "ListOut must omit absent error to match its object outputSchema: {:?}",
         list.output
     );
+    let trailing_slash_list = call(LIST, scoped(json!({"path": "src/"})))
+        .await
+        .expect("list with trailing slash");
+    assert_eq!(
+        trailing_slash_list.output["entries"]
+            .as_array()
+            .map(Vec::len),
+        Some(3)
+    );
+    for abs in ["/etc", "/etc/", "/"] {
+        let escaped = call(LIST, scoped(json!({"path": abs})))
+            .await
+            .expect("absolute list returns escape_refused output");
+        assert_eq!(
+            escaped.output["error"]["code"],
+            json!("escape_refused"),
+            "workspace.list.v1({abs:?}) must return escape_refused instead of stripping leading /: {:?}",
+            escaped.output
+        );
+        assert_eq!(
+            escaped.output["entries"],
+            json!([]),
+            "workspace.list.v1({abs:?}) must return no entries"
+        );
+    }
     assert!(
         list.output["entries"][0].get("error").is_none()
             && list.output["entries"][0].get("sha256").is_none(),

@@ -3,7 +3,9 @@
 //! ([`super::fast`]) serve a call through the same function here.
 
 use serde_json::json;
-use sw_compute::workspace_fs::{ListRequest, READ_HARD_CAP_BYTES, ReadRequest, SearchRequest};
+use sw_compute::workspace_fs::{
+    FsProblem, ListRequest, READ_HARD_CAP_BYTES, ReadRequest, SearchRequest,
+};
 use sw_compute::{GuestPath, OperationContext, RunDir};
 use sw_kernel_types::EffectCall;
 use sw_verb::{Described, Plain, Ran, RepeatableRead, Verb};
@@ -228,7 +230,31 @@ pub(crate) async fn list(
     let scope = arguments.scope();
     let root = scope.dir()?;
     let reached = instances.fs(&scope)?;
-    let path = match arguments.path.trim_matches('/') {
+    if arguments.path.starts_with('/') {
+        let output = ListOut {
+            machine: reached.machine.clone(),
+            root: scope.label(),
+            path: arguments.path.clone(),
+            entries: Vec::new(),
+            truncated: false,
+            skipped: Vec::new(),
+            error: Some(FsProblem::new(
+                "escape_refused",
+                format!(
+                    "{:?} leaves the root; name a path under it with no `..` part",
+                    arguments.path
+                ),
+            )),
+        };
+        let summary = format!(
+            "Refused listing {} under {} on {}: escape_refused.",
+            arguments.path,
+            scope.label(),
+            reached.machine
+        );
+        return Ok(Ran::new(output, json!({"entries": 0}), summary));
+    }
+    let path = match arguments.path.trim_end_matches('/') {
         "." => String::new(),
         other => other.to_owned(),
     };
