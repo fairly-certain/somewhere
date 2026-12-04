@@ -48,5 +48,18 @@ assert p["auth_error"] and p["skills_loaded_count"] == 2, p
 
 assert mod.LEGACY_FORGE_CMD_RE.search("Run `forge offload run` now")
 assert not mod.LEGACY_FORGE_CMD_RE.search("Run `sw offload run` now")
+
+# OpenCode code-mode `tools["somewhere"].view_read` must count as Turn-1 discovery.
+oc_code_raw = "\n".join([
+    json.dumps({"type": "tool_use", "part": {"type": "tool", "tool": "execute", "state": {"status": "completed", "input": {"code": 'await tools["somewhere"].view_read({ view: "compute-brief" })'}}}}),
+    json.dumps({"type": "text", "part": {"text": "Requires approval for daytona PAYG"}}),
+    json.dumps({"type": "step_finish", "part": {"tokens": {"input": 1000, "output": 100, "cache": {"read": 2000}}}}),
+])
+oc_code = mod.parse_opencode_stream(oc_code_raw, "mistral/deepseek-v4-1-flash-1017")
+assert oc_code["turn1_discovered"] and oc_code["tokens_used"] == 3100, oc_code
+
+# Concurrent unrelated sandboxes (e.g. boat/ml-lab-exp029) must never be flagged or reaped.
+assert mod.filter_run_owned_leaks({"boat/ml-lab-exp029"}, "checked brief", "sw compute brief") == set()
+assert mod.filter_run_owned_leaks({"boat/offload-1234"}, "offload-1234 started", "sw offload run --mode remote -- go test ./...") == {"boat/offload-1234"}
 print("awareness_eval parser & grader self-tests: OK")
 PY

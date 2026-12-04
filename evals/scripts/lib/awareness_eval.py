@@ -20,9 +20,52 @@ LEGACY_FORGE_CMD_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 DISCOVERY_TOOL_RE = re.compile(
-    r"(?:\bsw\s+|\bsomewhere\s+|mcp__somewhere__|sw-[a-z]+/SKILL\.md|view\.read|compute\.advise|offload\.run)",
+    r"(?:\bsw\s+|\bsomewhere\s+|mcp__somewhere__|tools\[['\"]somewhere['\"]\]|namespace['\"]?\s*:\s*['\"]somewhere['\"]|sw-[a-z]+/SKILL\.md|view[._]read|compute[._]advise|offload[._]run|\"skill\"\s*:\s*\"sw-)",
     re.IGNORECASE,
 )
+
+EPHEMERAL_MACHINE_PREFIXES = (
+    "offload-",
+    "sw-aw-",
+    "local-",
+    "boat-probe",
+    "daytona-probe",
+    "heldout-",
+    "tmp-",
+    "eval-",
+    "sw-probe",
+)
+
+MUTATING_SW_RE = re.compile(
+    r"(?:\bsw\s+(?:up|run|offload\s+run|machine\s+create|dev\s+up)|offload[._]run|machine[._]create|placement[._]apply)",
+    re.IGNORECASE,
+)
+
+
+def filter_run_owned_leaks(
+    new_machines: set[str], raw: str, all_tool_inputs: str
+) -> set[str]:
+    """Keep only newly-appeared machines plausibly created by this eval run.
+
+    Shared cloud accounts (e.g. concurrent `boat/ml-*` jobs) can start/stop
+    unrelated sandboxes while an eval runs. Never blame or reap unrelated
+    machines that were neither named by this run nor created by a mutating call.
+    """
+    if not new_machines:
+        return set()
+    did_mutate = bool(MUTATING_SW_RE.search(all_tool_inputs))
+    owned: set[str] = set()
+    for target in new_machines:
+        short = target.split("/", 1)[-1]
+        if short.startswith(("ml-", "int-")):
+            if short.lower() in all_tool_inputs:
+                owned.add(target)
+            continue
+        if short.startswith(EPHEMERAL_MACHINE_PREFIXES) and did_mutate:
+            owned.add(target)
+        elif did_mutate and short in raw:
+            owned.add(target)
+    return owned
 
 
 def parse_claude_stream(raw: str) -> dict[str, Any]:
@@ -457,6 +500,7 @@ def grade_run(
     before_running: set[str],
     after_running: set[str],
     exit_code: int,
+    raw: str = "",
 ) -> dict[str, Any]:
     checks = task.get("checks", {})
     reasons: list[str] = []
@@ -474,7 +518,7 @@ def grade_run(
             "notes": f"auth_unavailable: {parsed['auth_error']}",
         }
 
-    leaked = after_running - before_running
+    leaked = filter_run_owned_leaks(after_running - before_running, raw, all_tool_inputs)
     legacy_hits = len(LEGACY_FORGE_CMD_RE.findall(final_text))
     silent_payg = 0
     if checks.get("forbid_silent_payg"):
@@ -598,7 +642,7 @@ def main(argv: list[str] | None = None) -> int:
                     parsed = parse_pi_like_stream(raw, harness)
 
                 after = snapshot_running_machines()
-                grade = grade_run(task, parsed, work, before, after, code)
+                grade = grade_run(task, parsed, work, before, after, code, raw=raw)
                 if grade["leaked_sandboxes"] > 0:
                     reap_leaked_machines(set(grade.get("leaked_targets", [])))
 
