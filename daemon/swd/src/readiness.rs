@@ -737,14 +737,7 @@ pub fn register(
     composer.daemon_capability(check);
     let view = sw_family_machines::readiness::VIEW;
     if composer.folds(view) {
-        composer.update(
-            view,
-            ViewUpdate {
-                capability: name.clone(),
-                rows: "/steps".into(),
-                whole: false,
-            },
-        );
+        composer.update(view, ViewUpdate::whole(name.clone(), "/steps"));
     } else {
         composer.fold(ViewDecl::new(
             FoldSpec {

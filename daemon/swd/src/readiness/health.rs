@@ -202,4 +202,88 @@ mod tests {
         assert!(holds_ok);
         assert!(failing_schedule_rows(&[], 20).is_empty());
     }
+
+    #[test]
+    fn whole_daemon_readiness_update_evicts_recovered_schedule_rows_without_touching_machines() {
+        use sw_kernel::{FoldSpec, KeyedLatest, Seq};
+
+        let spec = FoldSpec {
+            view: "readiness".into(),
+            key: "/key".into(),
+            replace: true,
+            stale_seconds: None,
+            unavailable_seconds: None,
+        };
+        let mut fold: KeyedLatest<String, Value> = KeyedLatest::new(spec.spec());
+        let t0: Timestamp = "2026-12-04T10:35:05Z".parse().unwrap();
+        let t1: Timestamp = "2026-12-04T10:40:00Z".parse().unwrap();
+
+        // Machine readiness row under provider source "boat".
+        let machine_rows = vec![json!({
+            "key": "machine:boat#api",
+            "subject": "machine:boat",
+            "step": "api",
+            "order": 0,
+            "holds": true,
+            "detail": "boat.dev API reachable",
+            "fix": null,
+        })];
+        let machine_read = spec.read("boat", t0, t0, &machine_rows).unwrap();
+        fold.apply_since(machine_read, None);
+
+        // Initial daemon check reports a failing schedule row under source "daemon".
+        let op: OperationId = "op_01M909J58Z4PRDET87ATG3C745".parse().unwrap();
+        let failing = vec![FailingSchedule {
+            operation: op,
+            capability: CapabilityName::new("inventory.poll.v1").unwrap(),
+            consecutive_failures: 7,
+            last_reason: Some(sw_kernel::Reason::new("SW_EXTENSION_NOT_RUNNING")),
+            last_failure_at: Some(t0),
+            next_at: Some(t1),
+        }];
+        let mut daemon_failing = vec![json!({
+            "key": "daemon#schedules",
+            "subject": "daemon",
+            "step": "schedules",
+            "order": 7,
+            "holds": false,
+            "detail": "1 recurring schedule(s) failed 3+ times consecutively: inventory.poll.v1.",
+            "fix": null,
+        })];
+        daemon_failing.extend(failing_schedule_rows(&failing, 12));
+        let daemon_read_fail = spec.read("daemon", t0, t0, &daemon_failing).unwrap();
+        fold.replace(daemon_read_fail, Seq::new(10), Some(Seq::new(9)));
+        assert!(
+            fold.get(&"daemon#schedule:inventory.poll.v1".to_owned())
+                .is_some()
+        );
+        assert!(fold.get(&"machine:boat#api".to_owned()).is_some());
+
+        // Subsequent whole daemon check after recovery omits the failing schedule row:
+        // it must be evicted while machine:boat#api stays intact.
+        let daemon_ok = vec![json!({
+            "key": "daemon#schedules",
+            "subject": "daemon",
+            "step": "schedules",
+            "order": 7,
+            "holds": true,
+            "detail": "The heartbeat, the log's compaction and the observations run on their schedules.",
+            "fix": null,
+        })];
+        let daemon_read_ok = spec.read("daemon", t1, t1, &daemon_ok).unwrap();
+        fold.replace(daemon_read_ok, Seq::new(20), Some(Seq::new(19)));
+        assert!(
+            fold.get(&"daemon#schedule:inventory.poll.v1".to_owned())
+                .is_none(),
+            "recovered schedule row must be evicted on whole daemon update"
+        );
+        assert_eq!(
+            fold.get(&"daemon#schedules".to_owned()).unwrap().current["holds"],
+            json!(true)
+        );
+        assert!(
+            fold.get(&"machine:boat#api".to_owned()).is_some(),
+            "machine readiness rows from other sources must remain intact"
+        );
+    }
 }
