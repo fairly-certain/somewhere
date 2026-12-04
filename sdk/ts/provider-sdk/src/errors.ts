@@ -176,6 +176,22 @@ export class ProviderFailure extends Error {
 
 export type ProviderError = Refusal | OutcomeUnknown | ProviderFailure;
 
+/**
+ * Runs an async provider action, rethrowing typed provider errors (`Refusal`, `OutcomeUnknown`,
+ * `ProviderFailure`) unchanged and wrapping any unexpected transport/runtime failure in
+ * `OutcomeUnknown(action, ...)`.
+ */
+export async function orUnknown<T>(action: Action, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof Refusal || err instanceof OutcomeUnknown || err instanceof ProviderFailure) {
+      throw err;
+    }
+    throw new OutcomeUnknown(action, err instanceof Error ? err.message : String(err));
+  }
+}
+
 export function protocolError(message: string): ProviderFailure {
   return new ProviderFailure(Reason.SW_EXTENSION_PROTOCOL, message);
 }

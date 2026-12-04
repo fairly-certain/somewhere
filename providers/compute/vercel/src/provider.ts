@@ -21,6 +21,7 @@ import {
   isOwnedMachine,
   mapUpstreamHttpError,
   NetError,
+  orUnknown,
   OutcomeUnknown,
   parseUpstreamJson,
   ProviderFailure,
@@ -186,15 +187,6 @@ function parseError(res: HttpResponse): { code?: string; message: string } {
     return { code: b.error?.code, message: b.error?.message ?? b.message ?? `HTTP ${res.status}` };
   } catch {
     return { message: res.text() || `HTTP ${res.status}` };
-  }
-}
-
-async function orUnknown<T>(action: string, fn: () => Promise<T>): Promise<T> {
-  try {
-    return await fn();
-  } catch (err) {
-    if (err instanceof Refusal || err instanceof OutcomeUnknown || err instanceof ProviderFailure) throw err;
-    throw new OutcomeUnknown(action, err instanceof Error ? err.message : String(err));
   }
 }
 

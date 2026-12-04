@@ -38,6 +38,7 @@ export {
   constraintsRefuse,
   invalidUpstreamEnvelope,
   mapUpstreamHttpError,
+  orUnknown,
   OutcomeUnknown,
   parseCloudError,
   parseUpstreamJson,

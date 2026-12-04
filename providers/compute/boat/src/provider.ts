@@ -23,6 +23,7 @@ import {
   invalidUpstreamEnvelope,
   isOwnedMachine,
   NetError,
+  orUnknown,
   OutcomeUnknown,
   parseUpstreamJson,
   Ran,
@@ -311,15 +312,6 @@ function parseError(res: HttpResponse): BoatErrorBody {
 
 function isReplayed(res: HttpResponse): boolean {
   return res.header("idempotent-replayed") === "true";
-}
-
-async function orUnknown<T>(action: Action, fn: () => Promise<T>): Promise<T> {
-  try {
-    return await fn();
-  } catch (err) {
-    if (err instanceof Refusal || err instanceof OutcomeUnknown) throw err;
-    throw new OutcomeUnknown(action, err instanceof Error ? err.message : String(err));
-  }
 }
 
 class BoatInstance implements ComputeInstance {

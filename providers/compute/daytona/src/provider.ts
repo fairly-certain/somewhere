@@ -23,6 +23,7 @@ import {
   isOwnedMachine,
   mapUpstreamHttpError,
   NetError,
+  orUnknown,
   OutcomeUnknown,
   parseCloudError,
   parseUpstreamJson,
@@ -212,15 +213,6 @@ function sandboxToResource(sb: DaytonaSandbox, defaultMemMiB: number, address?: 
     ...(address ? { address } : {}),
     ...(meta ? { metadata: meta } : {}),
   };
-}
-
-async function orUnknown<T>(action: string, fn: () => Promise<T>): Promise<T> {
-  try {
-    return await fn();
-  } catch (err) {
-    if (err instanceof Refusal || err instanceof OutcomeUnknown || err instanceof ProviderFailure) throw err;
-    throw new OutcomeUnknown(action, err instanceof Error ? err.message : String(err));
-  }
 }
 
 class DaytonaInstance implements ComputeInstance {

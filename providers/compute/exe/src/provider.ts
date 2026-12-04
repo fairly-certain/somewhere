@@ -28,6 +28,7 @@ import {
   isOwnedMachine,
   mapUpstreamHttpError,
   NetError,
+  orUnknown,
   OutcomeUnknown,
   parseUpstreamJson,
   Ran,
@@ -340,15 +341,6 @@ export function parseFramedExeOutput(
     }
   }
   return { exitCode: undefined, stdout: Buffer.from(raw, "utf8"), stderr: Buffer.alloc(0), framed: false };
-}
-
-async function orUnknown<T>(action: string, fn: () => Promise<T>): Promise<T> {
-  try {
-    return await fn();
-  } catch (err) {
-    if (err instanceof Refusal || err instanceof OutcomeUnknown) throw err;
-    throw new OutcomeUnknown(action, err instanceof Error ? err.message : String(err));
-  }
 }
 
 class ExeInstance implements ComputeInstance {

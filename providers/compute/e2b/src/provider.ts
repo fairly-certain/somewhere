@@ -23,6 +23,7 @@ import {
   isOwnedMachine,
   mapUpstreamHttpError,
   NetError,
+  orUnknown,
   OutcomeUnknown,
   parseUpstreamJson,
   ProviderFailure,
@@ -248,15 +249,6 @@ function sandboxToResource(sb: E2bSandbox, exposePorts?: number[], defaultMemMiB
       : {}),
     ...(meta ? { metadata: meta } : {}),
   };
-}
-
-async function orUnknown<T>(action: string, fn: () => Promise<T>): Promise<T> {
-  try {
-    return await fn();
-  } catch (err) {
-    if (err instanceof Refusal || err instanceof OutcomeUnknown || err instanceof ProviderFailure) throw err;
-    throw new OutcomeUnknown(action, err instanceof Error ? err.message : String(err));
-  }
 }
 
 class E2bInstance implements ComputeInstance {
