@@ -140,9 +140,10 @@ fn message(status: &proxy::Status) -> String {
     let mut line = if !status.serving {
         "this daemon does not serve the web proxy".to_owned()
     } else if status.ports.is_empty() {
-        match status.mux_port {
-            Some(mux) => format!("serving <machine>.sw.localhost on 127.0.0.1 mux port {mux}"),
-            None => "no local machine declares a web route".to_owned(),
+        match (status.mux_port, &status.mux_conflict) {
+            (Some(mux), _) => format!("serving <machine>.sw.localhost on 127.0.0.1 mux port {mux}"),
+            (None, Some(_)) => "serving no port".to_owned(),
+            (None, None) => "no local machine declares a web route".to_owned(),
         }
     } else {
         let mut base = format!(
@@ -159,6 +160,9 @@ fn message(status: &proxy::Status) -> String {
             "; cannot bind {} (in use by another process)",
             ports(&mut status.conflicts.iter().map(|c| c.port))
         ));
+    }
+    if let Some(error) = &status.mux_conflict {
+        line.push_str(&format!("; cannot bind the mux port ({error})"));
     }
     line
 }
@@ -347,11 +351,19 @@ pub fn register(
     Ok((proxy, route_reader))
 }
 
-/// The readiness step `web-proxy`: it holds unless a declared port is held by another
-/// process.
+/// The readiness step `web-proxy`: it holds unless a declared port or the mux port is held
+/// by another process.
 pub(crate) fn readiness(proxy: &WebProxy) -> (bool, String) {
     let status = proxy.status();
     let warning = unreachable_warning(&status);
+    if let Some(error) = &status.mux_conflict {
+        return (
+            false,
+            format!(
+                "The web proxy cannot bind its mux port ({error}), so no <port>--<machine>.sw.localhost URL answers. Stop the process that holds it or set SOMEWHERE_WEB_PROXY_MUX_PORT; swd binds it at its next read, within 30 seconds.{warning}"
+            ),
+        );
+    }
     if status.conflicts.is_empty() {
         return (
             true,

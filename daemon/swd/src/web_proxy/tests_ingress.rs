@@ -164,6 +164,32 @@ async fn serving_mux_listener_binds_and_reports_mux_port_even_when_direct_port_c
     assert!(body.starts_with("M web--int-mux.sw.localhost"), "{body}");
 }
 
+/// A mux port another process holds used to read as ready, under the line "no local machine
+/// declares a web route", while every mux URL was refused.
+#[tokio::test]
+async fn a_mux_port_in_use_fails_readiness_and_is_named_in_the_status_line() {
+    let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy = holder.local_addr().unwrap().port();
+    let (base, _, _) = world(Vec::new(), true);
+    let proxy = Arc::new(base.with_mux_port(Some(busy)));
+    let status = proxy.refresh(&files(&[]), false).await;
+    assert!(status.mux_port.is_none() && status.conflicts.is_empty());
+    assert!(status.mux_conflict.is_some());
+
+    let line = super::message(&status);
+    assert!(line.contains("cannot bind the mux port"), "{line}");
+    assert!(!line.contains("no local machine declares"), "{line}");
+    let (holds, detail) = super::readiness(&proxy);
+    assert!(!holds, "{detail}");
+    assert!(detail.contains("mux port"), "{detail}");
+
+    // Freed, the mux port binds at the next read and the step holds again.
+    drop(holder);
+    let status = proxy.refresh(&files(&[]), false).await;
+    assert_eq!(status.mux_port, Some(busy));
+    assert!(super::readiness(&proxy).0);
+}
+
 #[tokio::test]
 async fn route_with_host_localhost_rewrites_host_origin_and_location_headers() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
