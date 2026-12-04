@@ -3,29 +3,47 @@
 For agent logins in VMs, see [agent logins in VMs](agent-auth.md) (`sw auth setup`, `sw auth login`).
 Tool registration and login sync are separate operations.
 
-For Somewhere's own daemon capabilities and Views, `somewhere mcp serve` exposes `swd`'s MCP server directly over stdio (`sw mcp call|read|evidence` from the shell), and `sw skills` generates the Agent Skills tree from the `registry` View.
+For Somewhere's own daemon capabilities and Views, `somewhere mcp serve` exposes `swd`'s MCP server directly over stdio (`sw mcp call|read|evidence` from the shell), and `sw skills` manages the Agent Skills tree (`~/.agents/skills/sw-*`).
+
+## Global agent awareness (`sw agent setup`)
+
+To make coding agents aware of Somewhere across every repository without bloating their context window, install Somewhere's Agent Skills globally:
+
+```sh
+sw agent setup --dry-run
+sw agent setup
+```
+
+`sw agent setup` follows progressive disclosure:
+
+- **Default (Skills + CLI, recommended):** Installs Somewhere's embedded Agent Skills into `~/.agents/skills/sw-*` and links detected per-harness skill directories (`~/.claude/skills`, `~/.codex/skills`, `~/.cursor/skills`, `~/.config/opencode/skills`, `~/.pi/agent/skills`). Agents see only ~600–800 tokens of lightweight YAML descriptions at startup, load a domain's `SKILL.md` on demand, and invoke `sw` CLI commands directly. Works in every harness, offline, with zero Node.js or Python dependencies.
+- **Opt-in narrow MCP (`--mcp`):** Pass `sw agent setup --mcp` to also register the `somewhere` MCP server (`somewhere mcp serve --profile coding`, exposing only the 10 workspace + View tools rather than the full ~100-tool catalog) across installed harnesses (Claude Code including alternate profiles, Codex, OpenCode, Cursor, pi, and oh-my-pi). Override with `--mcp-profile ops` or `--mcp-profile all`, or target specific harnesses with `--clients claude,codex`. Legacy `forge` entries running `mcp serve` are migrated automatically while unrelated servers are preserved.
+- **Clean removal (`--uninstall`):** `sw agent setup --uninstall` (or `sw skills uninstall` for skills alone) removes Somewhere-managed skills, symlinks, and `somewhere` MCP entries without touching unrelated user skills or servers.
+- **Automatic freshness:** Once global skills are installed, `sw update` (and `sw rollback`) refresh `~/.agents/skills/sw-*` automatically from the newly activated binary, and `sw doctor` reports drift (`host/agent-skills`) with `fix: sw agent setup`. Run `sw skills sync` when you want to refresh skills directly from a live `swd` daemon (including installed external packs).
+
+## Chrome DevTools MCP and full host sync
 
 Somewhere pins Chrome DevTools MCP in `toolchain.chrome_devtools_mcp` in
 `clients/cli/pkg/assets/default-config.yaml`. The host configuration can override it with an exact
 stable version (`x.y.z`), or `SOMEWHERE_CHROME_DEVTOOLS_MCP_VERSION`. Provisioning, host sync and machine
 sync use the same installer. There is no automatic upgrade during an agent session.
 
-Sync the current user's tools on a Linux or macOS host:
+Sync the current user's tools (including Chrome DevTools MCP) on a Linux or macOS host:
 
 ```sh
 sw host sync-agent-tools --dry-run
 sw host sync-agent-tools
 ```
 
-This registers both `chrome-devtools` and `somewhere` (`<somewhere> mcp serve`) for all five clients across
-that user's host projects, preserving other servers and settings. When the active Somewhere binary is
+This registers both `chrome-devtools` and `somewhere` (`<somewhere> mcp serve --profile coding` by default; override with `--mcp-profile ops|all`) for all five clients across
+that user's host projects, migrating legacy `forge` (`mcp serve`) entries while preserving other servers and settings. When the active Somewhere binary is
 installed via `~/.local/bin/somewhere`, host sync records that stable launcher path so client
 registrations survive upgrades. It does not access a machine provider or update guests. The host
 needs Node.js, npm, Python 3.11 or newer, and a supported Chrome installation. It can use an
 existing mise default when npm or Node is absent from PATH. Install the clients and browser
-separately. `--dry-run` reports the configured version, launcher path and `somewhere` binary without
+separately. `--dry-run` reports the configured version, launcher path, MCP profile, and `somewhere` binary without
 staging files, downloading packages or editing configuration. Installer progress goes to stderr;
-`--output json` and `--output yaml` report the version, launcher path, binary path and dry-run
+`--output json` and `--output yaml` report the version, launcher path, binary path, MCP profile, and dry-run
 state on stdout.
 
 Sync guest machines separately:
