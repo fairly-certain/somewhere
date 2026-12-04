@@ -1356,7 +1356,7 @@
     "case": "set, a field the account lacks",
     "error": {
       "code": "failed",
-      "message": "gitlab has no field \"colour\"",
+      "message": "gitlab has no field with that name; allowed fields are: url",
       "reason": "SW_INTENT_ARGUMENTS",
       "retryable": false
     }
@@ -1365,7 +1365,7 @@
     "case": "set, a field the account lacks, fallback",
     "error": {
       "code": "failed",
-      "message": "gitlab has no field \"colour\"",
+      "message": "gitlab has no field with that name; allowed fields are: url",
       "reason": "SW_INTENT_ARGUMENTS",
       "retryable": false
     }
@@ -1392,7 +1392,7 @@
     "case": "set, a secret field the account lacks",
     "error": {
       "code": "failed",
-      "message": "gitlab has no secret field \"url\"",
+      "message": "gitlab has no secret field with that name (pass the field name, never the secret value); allowed secret fields are: token",
       "reason": "SW_INTENT_ARGUMENTS",
       "retryable": false
     }
@@ -1401,7 +1401,7 @@
     "case": "set, a secret field the account lacks, fallback",
     "error": {
       "code": "failed",
-      "message": "gitlab has no secret field \"url\"",
+      "message": "gitlab has no secret field with that name (pass the field name, never the secret value); allowed secret fields are: token",
       "reason": "SW_INTENT_ARGUMENTS",
       "retryable": false
     }
@@ -2697,7 +2697,7 @@
     "case": "secrets, set: a secret as a field name (echoed on main)",
     "error": {
       "code": "failed",
-      "message": "gitlab has no field \"glpat-echo-field-name\"",
+      "message": "gitlab has no field with that name; allowed fields are: url",
       "reason": "SW_INTENT_ARGUMENTS",
       "retryable": false
     }
@@ -2706,7 +2706,7 @@
     "case": "secrets, set: a secret as a field name (echoed on main), fallback",
     "error": {
       "code": "failed",
-      "message": "gitlab has no field \"glpat-echo-field-name\"",
+      "message": "gitlab has no field with that name; allowed fields are: url",
       "reason": "SW_INTENT_ARGUMENTS",
       "retryable": false
     }
@@ -2715,7 +2715,7 @@
     "case": "secrets, set: a secret in secret (echoed on main)",
     "error": {
       "code": "failed",
-      "message": "gitlab has no secret field \"glpat-echo-secret-name\"",
+      "message": "gitlab has no secret field with that name (pass the field name, never the secret value); allowed secret fields are: token",
       "reason": "SW_INTENT_ARGUMENTS",
       "retryable": false
     }
@@ -2724,7 +2724,7 @@
     "case": "secrets, set: a secret in secret (echoed on main), fallback",
     "error": {
       "code": "failed",
-      "message": "gitlab has no secret field \"glpat-echo-secret-name\"",
+      "message": "gitlab has no secret field with that name (pass the field name, never the secret value); allowed secret fields are: token",
       "reason": "SW_INTENT_ARGUMENTS",
       "retryable": false
     }

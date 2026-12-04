@@ -48,14 +48,20 @@ pub(crate) enum AccountsFailure {
     SetArguments,
     #[error("no account {account:?} is known to Somewhere")]
     UnknownAccount { account: String },
-    #[error("{account} has no field {field:?}")]
-    NoField { account: String, field: String },
+    #[error("{}", no_field_message(account, allowed))]
+    NoField {
+        account: String,
+        allowed: Vec<&'static str>,
+    },
     #[error(
         "{field} is secret, and an Intent's arguments are kept in the log; name it as secret and answer the request for it"
     )]
     SecretInArguments { field: String },
-    #[error("{account} has no secret field {field:?}")]
-    NoSecretField { account: String, field: String },
+    #[error("{}", no_secret_field_message(account, allowed))]
+    NoSecretField {
+        account: String,
+        allowed: Vec<&'static str>,
+    },
     #[error("no values given")]
     NoValues,
     /// `accounts.set.v1` with a secret, run outside the kernel's driver.
@@ -91,6 +97,28 @@ pub(crate) enum AccountsFailure {
     SecretsConflict { name: String },
     #[error("cannot access the shared secrets file: {0}")]
     SecretsSyncFailed(String),
+}
+
+fn no_field_message(account: &str, allowed: &[&'static str]) -> String {
+    if allowed.is_empty() {
+        format!("{account} has no field that can be set in values")
+    } else {
+        format!(
+            "{account} has no field with that name; allowed fields are: {}",
+            allowed.join(", ")
+        )
+    }
+}
+
+fn no_secret_field_message(account: &str, allowed: &[&'static str]) -> String {
+    if allowed.is_empty() {
+        format!("{account} has no secret field")
+    } else {
+        format!(
+            "{account} has no secret field with that name (pass the field name, never the secret value); allowed secret fields are: {}",
+            allowed.join(", ")
+        )
+    }
 }
 
 impl From<AccountsFailure> for EffectError {

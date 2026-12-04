@@ -476,19 +476,50 @@ async fn an_unanswered_login_expires_and_a_secret_goes_once_to_the_store() {
         OperationState::Settled(Terminal::Failed(sw_kernel::reason::SW_INTERACTION_EXPIRED))
     );
 
-    let refused = daemon
+    match daemon
         .submit(intent(
             "set-in-arguments",
             "accounts.set.v1",
             json!({"account": "gitlab", "values": {"token": "glpat-in-the-log"}}),
         ))
         .await
-        .expect("submitted");
-    if let Submitted::Accepted { operation, .. } = refused {
-        assert_eq!(
-            settled(daemon, operation).await,
-            OperationState::Settled(Terminal::Failed(sw_kernel::reason::SW_INTENT_ARGUMENTS))
-        );
+    {
+        Err(sw_core::CoreError::Refused(r)) => {
+            assert_eq!(r.reason, sw_kernel::reason::SW_INTENT_ARGUMENTS);
+            assert!(!r.message.contains("glpat-in-the-log"), "{}", r.message);
+        }
+        Ok(Submitted::Accepted { operation, .. }) => {
+            assert_eq!(
+                settled(daemon, operation).await,
+                OperationState::Settled(Terminal::Failed(sw_kernel::reason::SW_INTENT_ARGUMENTS))
+            );
+        }
+        other => panic!("unexpected submit outcome: {other:?}"),
+    }
+
+    match daemon
+        .submit(intent(
+            "set-canary-in-secret",
+            "accounts.set.v1",
+            json!({"account": "gitlab", "secret": "SW_REDTEAM_ACCT_13579"}),
+        ))
+        .await
+    {
+        Err(sw_core::CoreError::Refused(r)) => {
+            assert_eq!(r.reason, sw_kernel::reason::SW_INTENT_ARGUMENTS);
+            assert!(
+                !r.message.contains("SW_REDTEAM_ACCT_13579"),
+                "refusal must not echo secret canary: {}",
+                r.message
+            );
+        }
+        Ok(Submitted::Accepted { operation, .. }) => {
+            assert_eq!(
+                settled(daemon, operation).await,
+                OperationState::Settled(Terminal::Failed(sw_kernel::reason::SW_INTENT_ARGUMENTS))
+            );
+        }
+        other => panic!("unexpected submit outcome: {other:?}"),
     }
 
     let set = accepted(
@@ -532,6 +563,8 @@ async fn an_unanswered_login_expires_and_a_secret_goes_once_to_the_store() {
     let stored = stored(&rig.dir);
     assert!(!stored.contains("glpat-answered-once"));
     assert!(!stored.contains("glpat-from-environment"));
+    assert!(!stored.contains("glpat-in-the-log"));
+    assert!(!stored.contains("SW_REDTEAM_ACCT_13579"));
 }
 
 /// How long a wait for the daemon's next commit may last before the test fails. Each wait is

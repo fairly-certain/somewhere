@@ -57,12 +57,7 @@ const SECRETS: &[&str] = &[
 /// - a name in `secret` that is no secret field: "gitlab has no secret field ...";
 /// - an `account` that is no account: "no account ... is known to Forge";
 /// - 1Password's refusal whose first line echoes the item it was given, the secret in it.
-const KNOWN_ECHOES: &[&str] = &[
-    "glpat-echo-field-name",
-    "glpat-echo-secret-name",
-    "glpat-echo-account",
-    "glpat-echo-store",
-];
+const KNOWN_ECHOES: &[&str] = &["glpat-echo-account", "glpat-echo-store"];
 
 fn snapshot_path() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/failures.json")

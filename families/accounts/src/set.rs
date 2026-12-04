@@ -16,9 +16,10 @@ use std::sync::Arc;
 
 use jiff::SignedDuration;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use sw_kernel_types::{
     EffectCall, InteractionKind, InteractionReply, InteractionRequest, Place, Secret, SecretPath,
+    SourceRefused,
 };
 use sw_verb::schemars::JsonSchema;
 use sw_verb::{Answer, Asks, Described, IdempotentWrite, Interactive, Ran, Unreadable, Verb};
@@ -28,6 +29,119 @@ use crate::accounts::{Field, Service};
 use crate::failure::AccountsFailure;
 use crate::output::Machine;
 use crate::values::Values;
+
+/// Replacement marker written in place of any secret-bearing argument before journaling.
+pub(crate) const REDACTED_SECRET_MARKER: &str = "[REDACTED]";
+
+/// Scrubs any secret-bearing or unallowlisted `secret` / `values` entries from
+/// `accounts.set.v1` arguments before the kernel writes them to SQLite, Views, or ATIF exports.
+pub(crate) fn redact_set_journal_arguments(args: &mut Value) {
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    let service = obj
+        .get("account")
+        .and_then(Value::as_str)
+        .and_then(Service::of);
+    let fields = service.map(|s| s.fields(None)).unwrap_or_default();
+
+    // Scrub `secret` unless it is an exact allowlisted secret field name for this account.
+    if let Some(secret_val) = obj.get_mut("secret") {
+        let is_allowed_secret_name = secret_val
+            .as_str()
+            .is_some_and(|name| fields.iter().any(|f| f.secret && f.name == name));
+        if !is_allowed_secret_name && !secret_val.is_null() {
+            *secret_val = Value::String(REDACTED_SECRET_MARKER.to_owned());
+        }
+    }
+
+    // Scrub `values` entries that target a secret field or an unknown field name.
+    if let Some(values_val) = obj.get_mut("values")
+        && let Some(values_map) = values_val.as_object_mut()
+    {
+        let mut sanitized = Map::new();
+        for (k, v) in std::mem::take(values_map) {
+            match fields.iter().find(|f| f.name == k) {
+                Some(f) if !f.secret => {
+                    sanitized.insert(k, v);
+                }
+                Some(_) => {
+                    sanitized.insert(k, Value::String(REDACTED_SECRET_MARKER.to_owned()));
+                }
+                None => {
+                    sanitized.insert(
+                        REDACTED_SECRET_MARKER.to_owned(),
+                        Value::String(REDACTED_SECRET_MARKER.to_owned()),
+                    );
+                }
+            }
+        }
+        *values_map = sanitized;
+    }
+
+    // Scrub any unexpected top-level keys (such as `token`, `password`, or `value`).
+    for (key, val) in obj.iter_mut() {
+        if !matches!(key.as_str(), "account" | "values" | "secret") {
+            *val = Value::String(REDACTED_SECRET_MARKER.to_owned());
+        }
+    }
+}
+
+/// Pre-admission check for `accounts.set.v1` so secret values placed in `secret` or `values`
+/// are refused before any Intent is journaled.
+pub(crate) fn admit_set_arguments(arguments: &Value) -> Result<(), SourceRefused> {
+    let Ok(read) = serde_json::from_value::<Arguments>(arguments.clone()) else {
+        return Ok(());
+    };
+    let Some(service) = Service::of(&read.account) else {
+        return Ok(());
+    };
+    let fields = service.fields(None);
+    for name in read.values.keys() {
+        match fields.iter().find(|f| f.name == name) {
+            None => {
+                let allowed: Vec<&'static str> = fields
+                    .iter()
+                    .filter(|f| !f.secret)
+                    .map(|f| f.name)
+                    .collect();
+                let failure = AccountsFailure::NoField {
+                    account: read.account,
+                    allowed,
+                };
+                return Err(SourceRefused::new(
+                    sw_kernel_types::reason::SW_INTENT_ARGUMENTS,
+                    failure.to_string(),
+                ));
+            }
+            Some(f) if f.secret => {
+                let failure = AccountsFailure::SecretInArguments {
+                    field: name.clone(),
+                };
+                return Err(SourceRefused::new(
+                    sw_kernel_types::reason::SW_INTENT_ARGUMENTS,
+                    failure.to_string(),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(secret_name) = read.secret.as_deref()
+        && !fields.iter().any(|f| f.secret && f.name == secret_name)
+    {
+        let allowed: Vec<&'static str> =
+            fields.iter().filter(|f| f.secret).map(|f| f.name).collect();
+        let failure = AccountsFailure::NoSecretField {
+            account: read.account,
+            allowed,
+        };
+        return Err(SourceRefused::new(
+            sw_kernel_types::reason::SW_INTENT_ARGUMENTS,
+            failure.to_string(),
+        ));
+    }
+    Ok(())
+}
 
 /// How long a request for an account's secret stays open.
 pub(crate) const SECRET_EXPIRY: SignedDuration = SignedDuration::from_mins(10);
@@ -65,13 +179,20 @@ pub(crate) fn change(
         account: read.account.clone(),
     })?;
     let fields = service.fields(gcloud_account);
+    let plain_allowed: Vec<&'static str> = fields
+        .iter()
+        .filter(|f| !f.secret)
+        .map(|f| f.name)
+        .collect();
+    let secret_allowed: Vec<&'static str> =
+        fields.iter().filter(|f| f.secret).map(|f| f.name).collect();
     let mut values = Values::new();
     for (name, value) in read.values {
         match fields.iter().find(|f| f.name == name) {
             None => {
                 return Err(AccountsFailure::NoField {
                     account: read.account,
-                    field: name,
+                    allowed: plain_allowed,
                 });
             }
             Some(f) if f.secret => {
@@ -89,7 +210,7 @@ pub(crate) fn change(
                 .cloned()
                 .ok_or_else(|| AccountsFailure::NoSecretField {
                     account: read.account.clone(),
-                    field: name.clone(),
+                    allowed: secret_allowed,
                 })?,
         ),
     };
@@ -318,5 +439,72 @@ mod tests {
             SecretAt::of(Some(&field), Some(&lost)),
             SecretAt::Lost
         ));
+    }
+
+    #[test]
+    fn canary_in_secret_or_values_is_redacted_before_journal_and_never_echoed_in_errors() {
+        const CANARY: &str = "SW_REDTEAM_ACCT_13579";
+
+        // 1. Canary passed in `secret` argument.
+        let mut secret_args = json!({"account": "gitlab", "secret": CANARY});
+        let admit_err = admit_set_arguments(&secret_args)
+            .expect_err("canary in secret must be refused pre-admission");
+        assert!(
+            !admit_err.message.contains(CANARY),
+            "admit refusal must never echo canary: {}",
+            admit_err.message
+        );
+        assert!(
+            admit_err
+                .message
+                .contains("allowed secret fields are: token"),
+            "admit refusal should list allowed secret fields: {}",
+            admit_err.message
+        );
+        let parsed: Arguments = serde_json::from_value(secret_args.clone()).expect("args");
+        let change_err = change(parsed, None)
+            .expect_err("canary in secret must be refused by change()")
+            .to_string();
+        assert!(
+            !change_err.contains(CANARY),
+            "change() error must never echo canary: {change_err}"
+        );
+        redact_set_journal_arguments(&mut secret_args);
+        let serialized = serde_json::to_string(&secret_args).expect("json");
+        assert!(
+            !serialized.contains(CANARY),
+            "redacted journal args must contain 0 occurrences of canary: {serialized}"
+        );
+        assert_eq!(secret_args["secret"], json!(REDACTED_SECRET_MARKER));
+
+        // 2. Canary passed in `values` under secret field name or unknown key.
+        let mut values_secret = json!({"account": "gitlab", "values": {"token": CANARY}});
+        assert!(admit_set_arguments(&values_secret).is_err());
+        redact_set_journal_arguments(&mut values_secret);
+        let serialized_vs = serde_json::to_string(&values_secret).expect("json");
+        assert!(!serialized_vs.contains(CANARY), "{serialized_vs}");
+
+        let mut values_unknown = json!({"account": "gitlab", "values": {CANARY: CANARY}});
+        let unknown_err = admit_set_arguments(&values_unknown)
+            .expect_err("unknown field in values must be refused pre-admission");
+        assert!(
+            !unknown_err.message.contains(CANARY),
+            "{}",
+            unknown_err.message
+        );
+        redact_set_journal_arguments(&mut values_unknown);
+        let serialized_vu = serde_json::to_string(&values_unknown).expect("json");
+        assert!(!serialized_vu.contains(CANARY), "{serialized_vu}");
+
+        // 3. Valid allowlisted field names are preserved cleanly for normal operation.
+        let mut valid = json!({
+            "account": "gitlab",
+            "values": {"url": "https://gitlab.example.com"},
+            "secret": "token"
+        });
+        assert!(admit_set_arguments(&valid).is_ok());
+        redact_set_journal_arguments(&mut valid);
+        assert_eq!(valid["secret"], json!("token"));
+        assert_eq!(valid["values"]["url"], json!("https://gitlab.example.com"));
     }
 }

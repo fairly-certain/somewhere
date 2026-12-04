@@ -43,6 +43,7 @@
     "when_busy": "Reject"
   },
   {
+    "admits": true,
     "adopts": false,
     "bulk": [],
     "bulkhead": "None",
@@ -72,6 +73,7 @@
     "reads_snapshots": false,
     "recovery": "RecoveryDecl { semantic: 0, histories: [], cannot_perform: None }",
     "recovery_budget": "10m",
+    "redact_journal": true,
     "releases": false,
     "resource": "Some(Member(\"/account\"))",
     "restart_limit": 5,

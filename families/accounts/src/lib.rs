@@ -188,6 +188,12 @@ pub fn register(
         )];
         o.resource = Some("/account".into());
         o.publishes = vec![ACCOUNTS_VIEW.into(), "operation".into()];
+        o.admits = Some(sw_kernel_types::ArgumentsCheck(Arc::new(
+            set::admit_set_arguments,
+        )));
+        o.redact_journal = Some(sw_kernel_types::ArgumentsRedact(Arc::new(
+            set::redact_set_journal_arguments,
+        )));
     }))?);
 
     let aws_login = login::AwsLogin {
