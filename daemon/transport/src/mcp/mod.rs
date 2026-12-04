@@ -573,7 +573,7 @@ fn check_headers(headers: &HeaderMap, body: &Value) -> Result<(), RpcError> {
         )));
     }
     let name = match method {
-        "tools/call" | "prompts/get" => params.get("name").and_then(Value::as_str),
+        "tools/call" => params.get("name").and_then(Value::as_str),
         "resources/read" => params.get("uri").and_then(Value::as_str),
         _ => return Ok(()),
     }

@@ -580,15 +580,6 @@ impl Manifest {
         }
     }
 
-    /// Removes claim types and named walks owned exclusively by `digest` from `registry`, if
-    /// present.
-    pub fn unregister_claims(
-        registry: Option<&sw_claims::ClaimTypeRegistry>,
-        digest: &Digest<BundleKind>,
-    ) {
-        Self::unregister_claims_by_owner(registry, &digest.to_string());
-    }
-
     /// Each capability's renderer, where it names one.
     pub fn renderers(&self) -> BTreeMap<CapabilityName, String> {
         self.manifest

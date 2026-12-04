@@ -235,10 +235,6 @@ impl RoleSession {
         &self.shared.bundle
     }
 
-    pub fn is_third_party(&self) -> bool {
-        self.shared.third_party
-    }
-
     pub fn serving(&self) -> bool {
         self.shared.link.borrow().is_some()
     }

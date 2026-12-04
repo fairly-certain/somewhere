@@ -59,7 +59,6 @@ pub const HELLO: &str = "hello";
 pub const PROBE: &str = "probe";
 pub const INVOKE: &str = "invoke";
 pub const CANCEL: &str = "cancel";
-pub const PROGRESS: &str = "progress";
 pub const ASK: &str = "ask";
 pub const HOST_VIEW: &str = "host.view";
 pub const HOST_INVOKE: &str = "host.invoke";

@@ -48,43 +48,6 @@ pub mod method {
     pub const INGRESS_VERIFY: &str = "ingress.verify";
     pub const INGRESS_REVOKE: &str = "ingress.revoke";
     pub const INGRESS_LOOKUP: &str = "ingress.lookup";
-
-    /// The five request methods of `ingress_role`.
-    pub const INGRESS_METHODS: [&str; 5] = [
-        INGRESS_INSPECT,
-        INGRESS_EXPOSE,
-        INGRESS_VERIFY,
-        INGRESS_REVOKE,
-        INGRESS_LOOKUP,
-    ];
-
-    /// The five request methods of `ticket_role`.
-    pub const TICKET_METHODS: [&str; 5] = [
-        TICKET_RESOLVE,
-        TICKET_READ,
-        TICKET_SEARCH,
-        TICKET_LINK,
-        TICKET_LOOKUP,
-    ];
-
-    /// The six request methods of `code_role`.
-    pub const CODE_METHODS: [&str; 6] = [
-        CODE_RESOLVE,
-        CODE_BRANCH,
-        CODE_PROPOSE,
-        CODE_CHANGES,
-        CODE_PIPELINES,
-        CODE_LOOKUP,
-    ];
-
-    /// The five wire methods (four requests + one streaming notification) of `registry_role`.
-    pub const REGISTRY_METHODS: [&str; 5] = [
-        REGISTRY_RESOLVE,
-        REGISTRY_OBSERVE,
-        REGISTRY_PUBLISH,
-        REGISTRY_PUBLISH_PART,
-        REGISTRY_LOOKUP,
-    ];
 }
 
 /// Derives a deterministic [`OperationId`] for a role write's `attempt_key` (used for

@@ -115,28 +115,12 @@ impl Roles {
         register_entry(&mut guard, installed, forbidden);
     }
 
-    /// Returns the default-Context [`RoleSession`] for `bundle`, if it declares any pack role.
-    pub fn session(&self, bundle: &str) -> Option<RoleSession> {
-        self.session_in(bundle, &ContextId::default())
-    }
-
     /// Returns the [`RoleSession`] for `bundle` in `context` (creating a Context-scoped
     /// session on demand for Context-isolated bundles so sibling Contexts never overwrite
     /// each other's live link).
     pub fn session_in(&self, bundle: &str, context: &ContextId) -> Option<RoleSession> {
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
         ensure_context_entry(&mut guard, bundle, context)
-    }
-
-    /// Returns all currently instantiated role sessions across bundles and Contexts.
-    pub fn sessions(&self) -> Vec<RoleSession> {
-        self.state
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .sessions
-            .values()
-            .cloned()
-            .collect()
     }
 
     /// Returns all installed declarative [`VpnPackRole`]s sorted by bundle ID.
@@ -170,11 +154,6 @@ impl Roles {
         guard.tickets.get(&key).cloned()
     }
 
-    /// Returns the first registered bundle-backed [`DynTicketSource`] in the default Context.
-    pub fn any_ticket_source(&self) -> Option<Arc<dyn DynTicketSource>> {
-        self.any_ticket_source_in(&ContextId::default())
-    }
-
     /// Returns a bundle-backed [`DynTicketSource`] scoped to `context`, preferring one whose
     /// session is actively serving in `context`.
     pub fn any_ticket_source_in(&self, context: &ContextId) -> Option<Arc<dyn DynTicketSource>> {
@@ -204,11 +183,6 @@ impl Roles {
         let key = effective_key(&guard, &bundle_id, context)?;
         ensure_context_entry(&mut guard, &bundle_id, &key.1)?;
         guard.code.get(&key).cloned()
-    }
-
-    /// Returns the first registered bundle-backed [`DynCodeHost`] in the default Context.
-    pub fn any_code_host(&self) -> Option<Arc<dyn DynCodeHost>> {
-        self.any_code_host_in(&ContextId::default())
     }
 
     /// Returns a bundle-backed [`DynCodeHost`] scoped to `context`, preferring one whose
@@ -267,11 +241,6 @@ impl Roles {
         guard.registries.get(&key).cloned()
     }
 
-    /// Returns the first registered bundle-backed [`DynArtifactRegistry`] in the default Context.
-    pub fn any_artifact_registry(&self) -> Option<Arc<dyn DynArtifactRegistry>> {
-        self.any_artifact_registry_in(&ContextId::default())
-    }
-
     /// Returns a bundle-backed [`DynArtifactRegistry`] scoped to `context`, preferring one whose
     /// session is actively serving in `context`.
     pub fn any_artifact_registry_in(
@@ -308,32 +277,6 @@ impl Roles {
         let key = effective_key(&guard, &bundle_id, context)?;
         ensure_context_entry(&mut guard, &bundle_id, &key.1)?;
         guard.ingress.get(&key).cloned()
-    }
-
-    /// Returns a bundle-backed [`DynIngressProvider`] scoped to `context`, preferring one whose
-    /// session is actively serving in `context`.
-    pub fn any_ingress_provider_in(
-        &self,
-        context: &ContextId,
-    ) -> Option<Arc<dyn DynIngressProvider>> {
-        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let candidates: Vec<String> = guard
-            .templates
-            .iter()
-            .filter(|(_, t)| t.ingress.is_some())
-            .map(|(id, _)| id.clone())
-            .collect();
-        pick_in_context(&mut guard, &candidates, context, |s, k| {
-            s.ingress.get(k).cloned()
-        })
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.state
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .templates
-            .is_empty()
     }
 }
 
