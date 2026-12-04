@@ -5,8 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   Net,
+  NetError,
+  Reason,
   RecordingGuestRunner,
+  Refusal,
   runNetworkConformance,
+  type HttpResponse,
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 import {
   createVpnGcpProvider,
@@ -107,7 +111,7 @@ describe("providers/network/vpn-gcp", () => {
         {
           instance: "vpn-gcp",
           net: broker.net,
-          clock: { now: () => new Date() },
+          clock: { now: () => new Date(), isManual: () => false },
         },
       );
 
@@ -184,7 +188,7 @@ describe("providers/network/vpn-gcp", () => {
         {
           instance: "vpn-gcp",
           net: broker.net,
-          clock: { now: () => new Date() },
+          clock: { now: () => new Date(), isManual: () => false },
         },
       );
       const runner = RecordingGuestRunner.succeeding();
@@ -210,7 +214,7 @@ describe("providers/network/vpn-gcp", () => {
         runner,
       );
       expect(reestablished.length).toBe(1);
-      expect(vm.status).toBe("RUNNING");
+      expect(vm.status as string).toBe("RUNNING");
       expect(vm.disks[0]!.autoDelete).toBe(false);
     } finally {
       await broker.close();
@@ -235,5 +239,56 @@ describe("providers/network/vpn-gcp", () => {
         credential: "gcp_bearer",
       },
     ]);
+  });
+
+  test("maps broker NetError and upstream HTTP failures onto declared provider reasons", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "forge-vpn-gcp-test-"));
+    const inspectOver = async (respond: () => Promise<HttpResponse>): Promise<Refusal> => {
+      const instance = await createVpnGcpProvider().configure(
+        { project: "test-project", zone: "europe-west1-b", state_dir: stateDir },
+        {
+          instance: "vpn-gcp",
+          net: { http: respond } as unknown as Net,
+          clock: { now: () => new Date(), isManual: () => false },
+        },
+      );
+      const err = await instance.inspect("g1").then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(Refusal);
+      return err as Refusal;
+    };
+    try {
+      const timeout = await inspectOver(async () => {
+        throw new NetError("timeout", "sw-broker", "broker exchange timed out", 30_000);
+      });
+      expect(timeout.reason).toBe(Reason.SW_PROVIDER_TIMEOUT);
+      expect(timeout.message).toBe("broker exchange timed out");
+
+      for (const kind of ["io", "spawn"] as const) {
+        const failed = await inspectOver(async () => {
+          throw new NetError(kind, "sw-broker", `broker ${kind} failure`);
+        });
+        expect(failed.reason).toBe(Reason.SW_PROVIDER_FAILED);
+      }
+
+      const body = new TextEncoder().encode(JSON.stringify({ error: { message: "backend error" } }));
+      const upstream = await inspectOver(async () => ({
+        status: 503,
+        headers: [],
+        body,
+        header: () => undefined,
+        text: () => new TextDecoder().decode(body),
+        json: <T = unknown>() => JSON.parse(new TextDecoder().decode(body)) as T,
+      }));
+      expect(upstream.reason).toBe(Reason.SW_PROVIDER_FAILED);
+
+      // Every reason thrown must be one the daemon's wire knows.
+      const known = new Set<string>(Object.values(Reason));
+      for (const r of [timeout, upstream]) expect(known.has(r.reason)).toBe(true);
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
   });
 });

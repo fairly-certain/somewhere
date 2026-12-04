@@ -318,10 +318,10 @@ export class VpnGcpInstance implements NetworkInstance {
       });
     } catch (err) {
       if (err instanceof NetError) {
-        if (err.kind === "credential" || err.kind === "denied") {
-          throw new Refusal(Reason.SW_PROVIDER_CONFIGURATION, err.message);
-        }
-        throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, err.message);
+        throw new Refusal(
+          err.kind === "timeout" ? Reason.SW_PROVIDER_TIMEOUT : Reason.SW_PROVIDER_FAILED,
+          err.message,
+        );
       }
       throw err;
     }
@@ -341,7 +341,7 @@ export class VpnGcpInstance implements NetworkInstance {
             : `/compute/v1/projects/${this.cfg.project}/zones/${this.cfg.zone}/operations/${encodeURIComponent(cur.name)}`;
       const resp = await this.gceReq("GET", path);
       if (resp.status >= 400) {
-        throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, apiErrorMessage(resp));
+        throw new Refusal(Reason.SW_PROVIDER_FAILED, apiErrorMessage(resp));
       }
       cur = parseJson<GceOperation>(resp);
       if (cur.status !== "DONE") {
@@ -351,13 +351,13 @@ export class VpnGcpInstance implements NetworkInstance {
     }
     if (cur.status !== "DONE") {
       throw new Refusal(
-        Reason.SW_PROVIDER_UNAVAILABLE,
+        Reason.SW_PROVIDER_FAILED,
         `GCE operation ${cur.name} did not complete in time (status=${cur.status ?? "UNKNOWN"})`,
       );
     }
     if (cur.error?.errors && cur.error.errors.length > 0) {
       const msg = cur.error.errors.map((e) => e.message ?? e.code ?? "error").join("; ");
-      throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, `GCE operation failed: ${msg}`);
+      throw new Refusal(Reason.SW_PROVIDER_FAILED, `GCE operation failed: ${msg}`);
     }
   }
 
@@ -368,7 +368,7 @@ export class VpnGcpInstance implements NetworkInstance {
     );
     if (resp.status === 404) return [];
     if (resp.status >= 400) {
-      throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, apiErrorMessage(resp));
+      throw new Refusal(Reason.SW_PROVIDER_FAILED, apiErrorMessage(resp));
     }
     const body = parseJson<{ items?: GceInstance[] }>(resp);
     return (body.items ?? []).filter(isManagedGatewayVm);
@@ -381,7 +381,7 @@ export class VpnGcpInstance implements NetworkInstance {
     );
     if (resp.status === 404) return undefined;
     if (resp.status >= 400) {
-      throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, apiErrorMessage(resp));
+      throw new Refusal(Reason.SW_PROVIDER_FAILED, apiErrorMessage(resp));
     }
     return parseJson<GceInstance>(resp);
   }
@@ -393,7 +393,7 @@ export class VpnGcpInstance implements NetworkInstance {
     );
     if (resp.status === 404) return undefined;
     if (resp.status >= 400) {
-      throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, apiErrorMessage(resp));
+      throw new Refusal(Reason.SW_PROVIDER_FAILED, apiErrorMessage(resp));
     }
     return parseJson<GceDisk>(resp);
   }
@@ -423,7 +423,7 @@ export class VpnGcpInstance implements NetworkInstance {
         },
       );
       if (createResp.status >= 400 && createResp.status !== 409) {
-        throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, apiErrorMessage(createResp));
+        throw new Refusal(Reason.SW_PROVIDER_FAILED, apiErrorMessage(createResp));
       }
       if (createResp.status < 400) {
         await this.waitOperation("global", parseJson<GceOperation>(createResp));
@@ -431,7 +431,7 @@ export class VpnGcpInstance implements NetworkInstance {
       netResp = await this.gceReq("GET", netPath);
     }
     if (netResp.status >= 400) {
-      throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, apiErrorMessage(netResp));
+      throw new Refusal(Reason.SW_PROVIDER_FAILED, apiErrorMessage(netResp));
     }
     network = parseJson<GceNetwork>(netResp);
     if (network.autoCreateSubnetworks) {
@@ -461,7 +461,7 @@ export class VpnGcpInstance implements NetworkInstance {
         },
       );
       if (createResp.status >= 400 && createResp.status !== 409) {
-        throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, apiErrorMessage(createResp));
+        throw new Refusal(Reason.SW_PROVIDER_FAILED, apiErrorMessage(createResp));
       }
       if (createResp.status < 400) {
         await this.waitOperation("region", parseJson<GceOperation>(createResp));
@@ -469,7 +469,7 @@ export class VpnGcpInstance implements NetworkInstance {
       subResp = await this.gceReq("GET", subPath);
     }
     if (subResp.status >= 400) {
-      throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, apiErrorMessage(subResp));
+      throw new Refusal(Reason.SW_PROVIDER_FAILED, apiErrorMessage(subResp));
     }
     const subnet = parseJson<GceSubnetwork>(subResp);
     const subnetSelfLink =
@@ -496,7 +496,7 @@ export class VpnGcpInstance implements NetworkInstance {
         },
       );
       if (createResp.status >= 400 && createResp.status !== 409) {
-        throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, apiErrorMessage(createResp));
+        throw new Refusal(Reason.SW_PROVIDER_FAILED, apiErrorMessage(createResp));
       }
       if (createResp.status < 400) {
         await this.waitOperation("global", parseJson<GceOperation>(createResp));
@@ -504,7 +504,7 @@ export class VpnGcpInstance implements NetworkInstance {
       fwResp = await this.gceReq("GET", fwPath);
     }
     if (fwResp.status >= 400) {
-      throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, apiErrorMessage(fwResp));
+      throw new Refusal(Reason.SW_PROVIDER_FAILED, apiErrorMessage(fwResp));
     }
     const firewall = parseJson<GceFirewall>(fwResp);
     const firewallSelfLink =
@@ -544,7 +544,7 @@ export class VpnGcpInstance implements NetworkInstance {
         },
       );
       if (createResp.status >= 400 && createResp.status !== 409) {
-        throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, apiErrorMessage(createResp));
+        throw new Refusal(Reason.SW_PROVIDER_FAILED, apiErrorMessage(createResp));
       }
       if (createResp.status < 400) {
         await this.waitOperation("zone", parseJson<GceOperation>(createResp));
@@ -552,7 +552,7 @@ export class VpnGcpInstance implements NetworkInstance {
       disk = await this.getDisk(diskName);
     }
     if (!disk) {
-      throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, `retained boot disk ${diskName} missing after create`);
+      throw new Refusal(Reason.SW_PROVIDER_FAILED, `retained boot disk ${diskName} missing after create`);
     }
     return disk;
   }
@@ -563,7 +563,7 @@ export class VpnGcpInstance implements NetworkInstance {
       `/compute/v1/projects/${this.cfg.project}/zones/${this.cfg.zone}/instances/${encodeURIComponent(vmName)}/setDiskAutoDelete?autoDelete=false&deviceName=${encodeURIComponent(deviceName)}`,
     );
     if (resp.status >= 400) {
-      throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, apiErrorMessage(resp));
+      throw new Refusal(Reason.SW_PROVIDER_FAILED, apiErrorMessage(resp));
     }
     await this.waitOperation("zone", parseJson<GceOperation>(resp));
   }
@@ -609,7 +609,7 @@ export class VpnGcpInstance implements NetworkInstance {
             `/compute/v1/projects/${this.cfg.project}/zones/${this.cfg.zone}/instances/${encodeURIComponent(vm.name)}/start`,
           );
           if (startResp.status >= 400) {
-            throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, apiErrorMessage(startResp));
+            throw new Refusal(Reason.SW_PROVIDER_FAILED, apiErrorMessage(startResp));
           }
           await this.waitOperation("zone", parseJson<GceOperation>(startResp));
         }
@@ -632,7 +632,7 @@ export class VpnGcpInstance implements NetworkInstance {
     const disk = await this.ensureRetainedDisk(diskName, attemptKey);
     if (disk.users && disk.users.length > 0) {
       throw new Refusal(
-        Reason.SW_PROVIDER_CONFLICT,
+        Reason.SW_PROVIDER_KEY_CONFLICT,
         `gateway disk ${diskName} is already attached to another instance`,
       );
     }
@@ -697,7 +697,7 @@ export class VpnGcpInstance implements NetworkInstance {
       },
     );
     if (createResp.status >= 400 && createResp.status !== 409) {
-      throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, apiErrorMessage(createResp));
+      throw new Refusal(Reason.SW_PROVIDER_FAILED, apiErrorMessage(createResp));
     }
     if (createResp.status < 400) {
       await this.waitOperation("zone", parseJson<GceOperation>(createResp));
@@ -705,7 +705,7 @@ export class VpnGcpInstance implements NetworkInstance {
 
     const created = await this.getInstance(vmName);
     if (!created) {
-      throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, `gateway VM ${vmName} missing after create`);
+      throw new Refusal(Reason.SW_PROVIDER_FAILED, `gateway VM ${vmName} missing after create`);
     }
     if (created.disks?.[0]?.autoDelete) {
       await this.setBootAutoDeleteFalse(vmName, diskName);
@@ -752,7 +752,7 @@ export class VpnGcpInstance implements NetworkInstance {
       const checked = await this.getInstance(vm.name);
       if (checked?.disks?.[0]?.autoDelete) {
         throw new Refusal(
-          Reason.SW_PROVIDER_CONFLICT,
+          Reason.SW_PROVIDER_KEY_CONFLICT,
           `refusing to delete ${vm.name}: boot disk still has autoDelete=true`,
         );
       }
@@ -763,7 +763,7 @@ export class VpnGcpInstance implements NetworkInstance {
           `/compute/v1/projects/${this.cfg.project}/zones/${this.cfg.zone}/instances/${encodeURIComponent(vm.name)}/stop`,
         );
         if (stopResp.status >= 400 && stopResp.status !== 404) {
-          throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, apiErrorMessage(stopResp));
+          throw new Refusal(Reason.SW_PROVIDER_FAILED, apiErrorMessage(stopResp));
         }
         if (stopResp.status < 400) {
           await this.waitOperation("zone", parseJson<GceOperation>(stopResp));
@@ -775,7 +775,7 @@ export class VpnGcpInstance implements NetworkInstance {
         `/compute/v1/projects/${this.cfg.project}/zones/${this.cfg.zone}/instances/${encodeURIComponent(vm.name)}`,
       );
       if (delResp.status >= 400 && delResp.status !== 404) {
-        throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, apiErrorMessage(delResp));
+        throw new Refusal(Reason.SW_PROVIDER_FAILED, apiErrorMessage(delResp));
       }
       if (delResp.status < 400) {
         await this.waitOperation("zone", parseJson<GceOperation>(delResp));

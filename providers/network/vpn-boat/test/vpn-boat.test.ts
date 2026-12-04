@@ -5,8 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   Net,
+  NetError,
+  Reason,
   RecordingGuestRunner,
+  Refusal,
   runNetworkConformance,
+  type HttpResponse,
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 import {
   BOAT_TAG,
@@ -121,7 +125,7 @@ describe("providers/network/vpn-boat", () => {
         {
           instance: "vpn-boat",
           net: broker.net,
-          clock: { now: () => new Date() },
+          clock: { now: () => new Date(), isManual: () => false },
         },
       );
 
@@ -297,5 +301,108 @@ describe("providers/network/vpn-boat", () => {
     expect(r2.status).toBe(200);
     expect(tokenCalls).toBe(1);
     expect(seenAuth).toEqual(["Bearer ts-oauth-tok", "Bearer ts-oauth-tok"]);
+  });
+
+  /** Configures an instance over a `Net` whose every exchange is `respond`. */
+  async function instanceOver(respond: () => Promise<HttpResponse>, stateDir: string) {
+    return createVpnBoatProvider().configure(
+      { tailnet: "-", state_dir: stateDir },
+      {
+        instance: "vpn-boat",
+        net: { http: respond } as unknown as Net,
+        clock: { now: () => new Date(), isManual: () => false },
+      },
+    );
+  }
+
+  async function refusalOf(run: Promise<unknown>): Promise<Refusal> {
+    const err = await run.then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(Refusal);
+    return err as Refusal;
+  }
+
+  test("maps broker NetError and upstream HTTP failures onto declared provider reasons", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "forge-vpn-boat-test-"));
+    try {
+      const timedOut = await instanceOver(async () => {
+        throw new NetError("timeout", "sw-broker", "broker exchange timed out", 30_000);
+      }, stateDir);
+      const timeout = await refusalOf(timedOut.inspect("g1"));
+      expect(timeout.reason).toBe(Reason.SW_PROVIDER_TIMEOUT);
+      expect(timeout.message).toBe("broker exchange timed out");
+
+      for (const kind of ["io", "spawn"] as const) {
+        const broken = await instanceOver(async () => {
+          throw new NetError(kind, "sw-broker", `broker ${kind} failure`);
+        }, stateDir);
+        const failed = await refusalOf(broken.inspect("g1"));
+        expect(failed.reason).toBe(Reason.SW_PROVIDER_FAILED);
+      }
+
+      const body = new TextEncoder().encode(JSON.stringify({ message: "tailnet unavailable" }));
+      const upstream500 = await instanceOver(
+        async () => ({
+          status: 500,
+          headers: [],
+          body,
+          header: () => undefined,
+          text: () => new TextDecoder().decode(body),
+          json: <T = unknown>() => JSON.parse(new TextDecoder().decode(body)) as T,
+        }),
+        stateDir,
+      );
+      const upstream = await refusalOf(upstream500.inspect("g1"));
+      expect(upstream.reason).toBe(Reason.SW_PROVIDER_FAILED);
+
+      // Every reason thrown must be one the daemon's wire knows.
+      const known = new Set<string>(Object.values(Reason));
+      for (const r of [timeout, upstream]) expect(known.has(r.reason)).toBe(true);
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  test("createTailscaleHostNet refuses missing or rejected credentials with SW_PROVIDER_CONFIGURATION", async () => {
+    const names = ["TAILSCALE_API_TOKEN", "TAILSCALE_OAUTH_CLIENT_ID", "TAILSCALE_OAUTH_CLIENT_SECRET"];
+    const saved = names.map((n) => process.env[n]);
+    for (const n of names) delete process.env[n];
+    try {
+      const neverFetch = (async () => {
+        throw new Error("no request may leave without credentials");
+      }) as unknown as typeof fetch;
+      const missing = await refusalOf(
+        createTailscaleHostNet({ secretsPaths: [], fetchImpl: neverFetch }).http("tailscale", {
+          method: "GET",
+          path: "/api/v2/tailnet/-/devices",
+        }),
+      );
+      expect(missing.reason).toBe(Reason.SW_PROVIDER_CONFIGURATION);
+      expect(missing.message).toContain("Tailscale credentials missing");
+
+      const responses = [
+        new Response("denied", { status: 401 }),
+        new Response(JSON.stringify({ expires_in: 3600 }), { status: 200 }),
+      ];
+      const oauthFetch = (async () => responses.shift()!) as unknown as typeof fetch;
+      const net = createTailscaleHostNet({
+        oauthClientId: "k-test-id",
+        oauthClientSecret: "tskey-client-secret",
+        secretsPaths: [],
+        fetchImpl: oauthFetch,
+      });
+      const rejected = await refusalOf(net.http("tailscale", { method: "GET", path: "/x" }));
+      expect(rejected.reason).toBe(Reason.SW_PROVIDER_CONFIGURATION);
+      expect(rejected.message).toContain("HTTP 401");
+      const omitted = await refusalOf(net.http("tailscale", { method: "GET", path: "/x" }));
+      expect(omitted.reason).toBe(Reason.SW_PROVIDER_CONFIGURATION);
+      expect(omitted.message).toContain("omitted access_token");
+    } finally {
+      names.forEach((n, i) => {
+        if (saved[i] !== undefined) process.env[n] = saved[i];
+      });
+    }
   });
 });

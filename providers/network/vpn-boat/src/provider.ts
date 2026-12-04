@@ -321,10 +321,10 @@ export class VpnBoatInstance implements NetworkInstance {
       });
     } catch (err) {
       if (err instanceof NetError) {
-        if (err.kind === "credential" || err.kind === "denied") {
-          throw new Refusal(Reason.SW_PROVIDER_CONFIGURATION, err.message);
-        }
-        throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, err.message);
+        throw new Refusal(
+          err.kind === "timeout" ? Reason.SW_PROVIDER_TIMEOUT : Reason.SW_PROVIDER_FAILED,
+          err.message,
+        );
       }
       throw err;
     }
@@ -336,7 +336,7 @@ export class VpnBoatInstance implements NetworkInstance {
       `/api/v2/tailnet/${encodeURIComponent(this.tailnet)}/devices?fields=all`,
     );
     if (resp.status >= 400) {
-      throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, apiErrorMessage(resp));
+      throw new Refusal(Reason.SW_PROVIDER_FAILED, apiErrorMessage(resp));
     }
     const body = parseJson<{ devices?: TailnetDevice[] }>(resp);
     return body.devices ?? [];
@@ -362,12 +362,12 @@ export class VpnBoatInstance implements NetworkInstance {
       },
     );
     if (resp.status >= 400) {
-      throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, apiErrorMessage(resp));
+      throw new Refusal(Reason.SW_PROVIDER_FAILED, apiErrorMessage(resp));
     }
     const body = parseJson<{ key?: string }>(resp);
     if (!body.key || !body.key.startsWith("tskey-auth-")) {
       throw new Refusal(
-        Reason.SW_PROVIDER_UNAVAILABLE,
+        Reason.SW_PROVIDER_FAILED,
         "Tailscale API returned an invalid auth key",
       );
     }
@@ -377,13 +377,13 @@ export class VpnBoatInstance implements NetworkInstance {
   private async deleteBoatDevice(device: TailnetDevice): Promise<void> {
     if (!isBoatDevice(device) || !device.nodeId) {
       throw new Refusal(
-        Reason.SW_PROVIDER_CONFLICT,
+        Reason.SW_PROVIDER_KEY_CONFLICT,
         `refusing to delete ${device.name}: not a Forge Boat device (${BOAT_TAG})`,
       );
     }
     const resp = await this.tsReq("DELETE", `/api/v2/device/${encodeURIComponent(device.nodeId)}`);
     if (resp.status >= 400 && resp.status !== 404) {
-      throw new Refusal(Reason.SW_PROVIDER_UNAVAILABLE, apiErrorMessage(resp));
+      throw new Refusal(Reason.SW_PROVIDER_FAILED, apiErrorMessage(resp));
     }
   }
 
@@ -465,7 +465,7 @@ export class VpnBoatInstance implements NetworkInstance {
     const enrolOut = await guest.runInGuest(request.guest, ["sh", "-c", script]);
     if (enrolOut.status !== 0) {
       throw new Refusal(
-        Reason.SW_PROVIDER_UNAVAILABLE,
+        Reason.SW_PROVIDER_FAILED,
         `Boat guest tailnet enrolment failed (exit ${enrolOut.status}): ${enrolOut.stderr.trim() || enrolOut.stdout.trim()}`,
       );
     }
@@ -484,7 +484,7 @@ export class VpnBoatInstance implements NetworkInstance {
     }
     if (!enrolled) {
       throw new Refusal(
-        Reason.SW_PROVIDER_UNAVAILABLE,
+        Reason.SW_PROVIDER_FAILED,
         `tailnet device ${hostname} (${BOAT_TAG}) not observed after guest enrolment`,
       );
     }
@@ -675,8 +675,8 @@ export function createTailscaleHostNet(opts?: TailscaleHostNetOptions): Net {
     const clientId = resolveSecret(opts?.oauthClientId, "TAILSCALE_OAUTH_CLIENT_ID");
     const clientSecret = resolveSecret(opts?.oauthClientSecret, "TAILSCALE_OAUTH_CLIENT_SECRET");
     if (!clientId || !clientSecret) {
-      throw new NetError(
-        "credential",
+      throw new Refusal(
+        Reason.SW_PROVIDER_CONFIGURATION,
         "Tailscale credentials missing: set TAILSCALE_OAUTH_CLIENT_ID + TAILSCALE_OAUTH_CLIENT_SECRET (or TAILSCALE_API_TOKEN) in ~/.config/somewhere/secrets.env",
       );
     }
@@ -691,14 +691,17 @@ export function createTailscaleHostNet(opts?: TailscaleHostNetOptions): Net {
       body: form.toString(),
     });
     if (!resp.ok) {
-      throw new NetError(
-        "credential",
+      throw new Refusal(
+        Reason.SW_PROVIDER_CONFIGURATION,
         `Tailscale OAuth token exchange failed with HTTP ${resp.status}`,
       );
     }
     const body = (await resp.json()) as { access_token?: string; expires_in?: number };
     if (!body.access_token) {
-      throw new NetError("credential", "Tailscale OAuth token response omitted access_token");
+      throw new Refusal(
+        Reason.SW_PROVIDER_CONFIGURATION,
+        "Tailscale OAuth token response omitted access_token",
+      );
     }
     const ttlMs = Math.max(60_000, ((body.expires_in ?? 3600) - 60) * 1000);
     cachedToken = { token: body.access_token, expiresAtMs: Date.now() + ttlMs };
@@ -706,7 +709,16 @@ export function createTailscaleHostNet(opts?: TailscaleHostNetOptions): Net {
   }
 
   return {
-    async http(_dest, req) {
+    async http(
+      _dest: string,
+      req: {
+        method: string;
+        path: string;
+        headers?: Record<string, string>;
+        body?: string;
+        signal?: AbortSignal;
+      },
+    ) {
       const token = await bearerToken();
       const url = `${base}${req.path.startsWith("/") ? req.path : `/${req.path}`}`;
       const headers: Record<string, string> = {
