@@ -141,7 +141,7 @@ func TestTheKeyReadsTheCBuildAndTheCompiler(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, kv := range [][2]string{{"RUSTC_WRAPPER", "sccache"}, {"CARGO_BUILD_JOBS", "4"}, {"CARGO_TARGET_DIR", "/elsewhere"}} {
+	for _, kv := range [][2]string{{"RUSTC_WRAPPER", "sccache"}, {"RUSTC_WRAPPER", "kache"}, {"CARGO_BUILD_JOBS", "4"}, {"CARGO_TARGET_DIR", "/elsewhere"}} {
 		t.Setenv(kv[0], kv[1])
 		if keyOf(t, tc, root, "").Hex != base.Hex {
 			t.Errorf("%s changed the key", kv[0])
@@ -174,6 +174,10 @@ func TestTheKeyReadsCargoConfigurationButNotTheWrapper(t *testing.T) {
 	write("[build]\nrustc-wrapper = \"sccache\"\njobs = 4\n\n[alias]\nb = \"build\"\n\n[env] # forge sccache-setup\nSCCACHE_DIR = \"/c\"\nSCCACHE_CACHE_SIZE = \"40G\" # forge sccache-setup\nSCCACHE_IGNORE_SERVER_IO_ERROR = \"1\"\n\n[build] # forge sccache-setup\nrustc-wrapper = \"sccache\" # forge sccache-setup\n")
 	if keyOf(t, tc, root, "").Hex != base.Hex {
 		t.Error("a rustc wrapper, its sccache settings, a job count and an alias changed the key")
+	}
+	write("[build]\nrustc-wrapper = \"kache\"\njobs = 4\n\n[env]\nKACHE_DIR = \"/c\"\n")
+	if keyOf(t, tc, root, "").Hex != base.Hex {
+		t.Error("kache rustc-wrapper and KACHE_ settings changed the key")
 	}
 	// The same setting in two files, as an agent worktree reads the committed configuration
 	// in its own checkout and in the primary checkout above it, is keyed once: a worktree has

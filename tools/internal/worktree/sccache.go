@@ -172,6 +172,17 @@ func (r repo) configureSccache(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if path, wrapper, set := userKache(r.env.CargoHome); set {
+		res, runErr := (runner.ExecRunner{}).Run(ctx, runner.Command{Name: wrapper, Args: []string{"--version"}})
+		if runErr != nil {
+			return fmt.Sprintf("kache: WARNING: %s makes %s the rustc wrapper, but it does not run (%v), so every Cargo build fails; reinstall kache or unset [build] rustc-wrapper", path, wrapper, runErr), nil
+		}
+		ver := strings.TrimSpace(string(res.Stdout))
+		if ver == "" {
+			ver = "kache"
+		}
+		return fmt.Sprintf("kache: %s makes %s the rustc wrapper of every Cargo build of this user", path, ver), nil
+	}
 	if path, set := userSccache(r.env.CargoHome); set {
 		have, why := r.sccacheOnPath(ctx, pin)
 		if why != "" {
@@ -210,6 +221,9 @@ func (r repo) sccacheBroken(ctx context.Context) (string, string, error) {
 	}
 	if user, set := userSccache(r.env.CargoHome); set && r.legacySccacheConfigIsOurs() {
 		return path, user + " makes sccache the wrapper of every build, so it is redundant", nil
+	}
+	if user, _, set := userKache(r.env.CargoHome); set && r.legacySccacheConfigIsOurs() {
+		return path, user + " makes kache the wrapper of every build, so it is redundant", nil
 	}
 	return "", "", nil
 }

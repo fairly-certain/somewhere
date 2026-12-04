@@ -183,7 +183,11 @@ func TestTheKeyReadsTheWrappersAndTheCompiler(t *testing.T) {
 	if got := keyEnv(env); !slices.Equal(got, want) {
 		t.Fatalf("keyEnv %v, want %v", got, want)
 	}
-	for _, v := range []string{"RUSTC_WRAPPER=sccache", "RUSTC_WRAPPER=/home/u/.cargo/bin/sccache", "CARGO_BUILD_RUSTC_WRAPPER=sccache", "RUSTC_WRAPPER="} {
+	for _, v := range []string{
+		"RUSTC_WRAPPER=sccache", "RUSTC_WRAPPER=/home/u/.cargo/bin/sccache", "CARGO_BUILD_RUSTC_WRAPPER=sccache",
+		"RUSTC_WRAPPER=kache", "RUSTC_WRAPPER=/home/u/.cargo/bin/kache", "CARGO_BUILD_RUSTC_WRAPPER=kache",
+		"RUSTC_WRAPPER=",
+	} {
 		if got := keyEnv([]string{v}); len(got) != 0 {
 			t.Errorf("%s is keyed: %v", v, got)
 		}
@@ -192,8 +196,13 @@ func TestTheKeyReadsTheWrappersAndTheCompiler(t *testing.T) {
 	if err != nil || len(keyed) != 2 {
 		t.Errorf("a configuration's wrappers: %v, %v", keyed, err)
 	}
-	if cached, err := fileSettings("[build]\nrustc-wrapper = \"sccache\"\n"); err != nil || len(cached) != 0 {
-		t.Errorf("sccache in a configuration: %v, %v", cached, err)
+	for _, cfg := range []string{
+		"[build]\nrustc-wrapper = \"sccache\"\n",
+		"[build]\nrustc-wrapper = \"kache\"\n[env]\nKACHE_DIR = \"/c\"\n",
+	} {
+		if cached, err := fileSettings(cfg); err != nil || len(cached) != 0 {
+			t.Errorf("caching wrapper in configuration %q: %v, %v", cfg, cached, err)
+		}
 	}
 	for _, text := range []string{"include = \"other.toml\"\n", "[[include]]\npath = \"other.toml\"\n"} {
 		if _, err := fileSettings(text); !errors.Is(err, errConfigInclude) {

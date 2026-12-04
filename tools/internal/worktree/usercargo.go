@@ -614,22 +614,38 @@ func UnsetSccache(env Env, req SccacheSetupRequest) error {
 	return nil
 }
 
-// userSccache says whether the user's Cargo configuration makes sccache the rustc wrapper.
-func userSccache(cargoHome string) (string, bool) {
+// userWrapper returns the user's Cargo config path and the configured [build] rustc-wrapper value.
+func userWrapper(cargoHome string) (string, string) {
 	if cargoHome == "" {
-		return "", false
+		return "", ""
 	}
 	path := userCargoConfig(cargoHome)
 	data, err := os.ReadFile(path) // #nosec G304 -- the user's own Cargo configuration.
 	if err != nil {
-		return path, false
+		return path, ""
 	}
 	m, err := decodeTOML(data)
 	if err != nil {
-		return path, false
+		return path, ""
 	}
 	b, _ := m["build"].(map[string]any)
-	return path, b != nil && b["rustc-wrapper"] == "sccache"
+	if b == nil {
+		return path, ""
+	}
+	w, _ := b["rustc-wrapper"].(string)
+	return path, strings.TrimSpace(w)
+}
+
+// userSccache says whether the user's Cargo configuration makes sccache the rustc wrapper.
+func userSccache(cargoHome string) (string, bool) {
+	path, wrapper := userWrapper(cargoHome)
+	return path, wrapper != "" && filepath.Base(wrapper) == "sccache"
+}
+
+// userKache says whether the user's Cargo configuration makes kache the rustc wrapper.
+func userKache(cargoHome string) (string, string, bool) {
+	path, wrapper := userWrapper(cargoHome)
+	return path, wrapper, wrapper != "" && filepath.Base(wrapper) == "kache"
 }
 
 // SccacheStatus is one line on the user's sccache setup, for sccache-setup-check, and whether

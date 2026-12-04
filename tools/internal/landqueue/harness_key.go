@@ -444,7 +444,7 @@ func wrapperVar(name string) bool {
 
 // cachingWrappers are the rustc wrappers that hand back what rustc would make, and so do not
 // change a build's output: the key leaves them out, so every worktree shares a key.
-var cachingWrappers = []string{"", "sccache"}
+var cachingWrappers = []string{"", "sccache", "kache"}
 
 // cachingWrapper says whether a wrapper's value, from the environment or a configuration line
 // with its comment, names a caching wrapper.
@@ -603,17 +603,16 @@ func fileSettings(text string) ([]string, error) {
 		if full == "include" || table == "include" {
 			return nil, errConfigInclude
 		}
-		// A caching wrapper (sccache) is left out, so every worktree shares a key; any other
-		// wrapper is keyed.
+		// A caching wrapper (sccache or kache) is left out, so every worktree shares a key; any
+		// other wrapper is keyed.
 		if _, value, _ := strings.Cut(line, "="); full == "build.rustc-wrapper" && cachingWrapper(value) {
 			continue
 		}
 		if ignoredTable(full) || (strings.HasPrefix(full, "build.") && slices.Contains(ignoredBuild, strings.TrimPrefix(full, "build."))) {
 			continue
 		}
-		// The wrapper's own settings, which make sccache-setup puts in [env], change
-		// how rustc runs, not what it makes.
-		if strings.HasPrefix(full, "env.SCCACHE_") {
+		// The wrapper's own settings in [env] change how the cache runs, not what rustc makes.
+		if strings.HasPrefix(full, "env.SCCACHE_") || strings.HasPrefix(full, "env.KACHE_") {
 			continue
 		}
 		out = append(out, table+": "+line)
