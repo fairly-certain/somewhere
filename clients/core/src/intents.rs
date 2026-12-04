@@ -58,6 +58,37 @@ fn parse_arguments(arguments: &str) -> Result<Value> {
     Ok(value)
 }
 
+/// RAII guard marking an Intent key as actively in flight while its POST is underway so
+/// concurrent `reconcile()` calls never race with a live submission.
+struct InFlightGuard<'a> {
+    inner: &'a Inner,
+    key: String,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn acquire(inner: &'a Inner, key: &str) -> Self {
+        inner
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string());
+        Self {
+            inner,
+            key: key.to_string(),
+        }
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.inner
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
 impl Inner {
     /// Submits a root Intent, persisting it first.
     pub fn submit(
@@ -128,6 +159,7 @@ impl Inner {
             expires_ms: Some(now.saturating_add(self.cfg.receipt_ttl_ms as i64)),
             detail: None,
         };
+        let _in_flight = InFlightGuard::acquire(self, &record.key);
         self.store().put(&record)?;
         tracing::info!(key = %record.key, capability, authority = %record.authority, "persisted the Intent; sending");
         Ok(self.send(record, true))
@@ -209,6 +241,7 @@ impl Inner {
         first: bool,
         arguments: Option<&str>,
     ) -> Submission {
+        let _in_flight = InFlightGuard::acquire(self, &record.key);
         let target = match &record.parent {
             None => "/v1/intents".to_string(),
             Some(op) => format!("/v1/operations/{}/intents", escape(op)),
@@ -524,7 +557,14 @@ impl Inner {
     }
 
     fn reconcile_sent(&self) -> Result<Vec<ReconcileResult>> {
-        let sent = self.store().in_state(IntentState::Sent)?;
+        let sent: Vec<IntentRecord> = {
+            let in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            self.store()
+                .in_state(IntentState::Sent)?
+                .into_iter()
+                .filter(|record| !in_flight.contains(&record.key))
+                .collect()
+        };
         if sent.is_empty() {
             return Ok(Vec::new());
         }

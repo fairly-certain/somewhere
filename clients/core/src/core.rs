@@ -2,7 +2,7 @@
 //! records the six calls return. Intents, Views and Operations are in their own modules as
 //! methods on `Inner`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -299,6 +299,9 @@ pub struct Inner {
     pub streams: Mutex<Vec<Weak<StreamShared>>>,
     /// Set while a reconciliation runs, so its own requests do not start another.
     pub reconciling: AtomicBool,
+    /// Keys of Intents currently being transmitted in this process so concurrent
+    /// `reconcile()` calls never treat an actively in-flight Intent as lost.
+    pub in_flight: Mutex<HashSet<String>>,
     keys: Mutex<StdRng>,
 }
 
@@ -348,6 +351,7 @@ impl Inner {
             schemas: Mutex::new(HashMap::new()),
             streams: Mutex::new(Vec::new()),
             reconciling: AtomicBool::new(false),
+            in_flight: Mutex::new(HashSet::new()),
             keys: Mutex::new(keys),
         }))
     }

@@ -1,7 +1,10 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
+	"net"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -126,5 +129,29 @@ func TestOperationAnswerTakesOneReplyAndNeedsAPendingAsk(t *testing.T) {
 	}
 	if len(f.sent) != 0 {
 		t.Fatalf("sent %+v", f.sent)
+	}
+}
+
+func TestOperationIntentUsesWriteSafeDaemonUnavailableHint(t *testing.T) {
+	// Create a Unix socket file whose listener is closed/stopped so dial returns ECONNREFUSED
+	// while the socket path still exists (triggering SW_DAEMON_UNAVAILABLE).
+	sock := filepath.Join(t.TempDir(), "sw-api.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Close the underlying fd without unlinking by keeping a raw socket file or blocking accept.
+	// Closing a UnixListener in Go unlinks the socket unless SetUnlinkOnClose(false) is set.
+	ln.(*net.UnixListener).SetUnlinkOnClose(false)
+	_ = ln.Close()
+
+	client := newDaemonClient(sock)
+	client.retry = 0
+	_, err = client.operationIntent(context.Background(), "op_01JBQ8M7A4C6E8G0J274N6Q8WT", "kernel.operation.cancel.v1", "cancel-op_01JBQ8M7A4C6E8G0J274N6Q8WT", map[string]any{})
+	if errorCode(err) != "SW_DAEMON_UNAVAILABLE" {
+		t.Fatalf("expected SW_DAEMON_UNAVAILABLE, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "same Intent key") {
+		t.Fatalf("expected write-safe 'same Intent key' hint, got:\n%v", err)
 	}
 }

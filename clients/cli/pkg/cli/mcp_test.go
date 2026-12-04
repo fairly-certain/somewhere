@@ -341,3 +341,60 @@ func TestMCPCommandsForwardContextHeader(t *testing.T) {
 		}
 	}
 }
+
+func TestRelayMCPHandlesExact8MiBAndSurvivesOversizedLine(t *testing.T) {
+	f := newFakeMCP(t)
+
+	sizedLine := func(id, totalBytes int) string {
+		head := `{"jsonrpc":"2.0","id":` + string(rune('0'+id)) + `,"method":"server/discover","params":{"pad":"`
+		tail := `"}}`
+		padLen := totalBytes - len(head) - len(tail)
+		if padLen < 0 {
+			t.Fatalf("invalid target size %d", totalBytes)
+		}
+		return head + strings.Repeat("a", padLen) + tail + "\n"
+	}
+
+	input := rpcLine(1, "server/discover", map[string]any{}) +
+		sizedLine(2, maxMCPMessageBytes) +
+		sizedLine(3, maxMCPMessageBytes+1) +
+		rpcLine(4, "server/discover", map[string]any{})
+
+	var stdout, stderr bytes.Buffer
+	command := NewRootCommand(Dependencies{
+		In: strings.NewReader(input), Out: &stdout, ErrOut: &stderr, DaemonSocket: f.socket, IntentDir: t.TempDir(),
+	})
+	command.SetArgs([]string{"mcp", "serve", "--profile", "ops"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("mcp serve failed on 8MiB/8MiB+1 input: %v\nstderr=%s", err, stderr.String())
+	}
+
+	byID := map[float64]map[string]any{}
+	for _, rawLine := range strings.Split(strings.TrimSpace(stdout.String()), "\n") {
+		if strings.TrimSpace(rawLine) == "" {
+			continue
+		}
+		var resp map[string]any
+		if err := json.Unmarshal([]byte(rawLine), &resp); err != nil {
+			t.Fatalf("invalid JSON-RPC response %q: %v", rawLine, err)
+		}
+		if id, ok := resp["id"].(float64); ok {
+			byID[id] = resp
+		}
+	}
+
+	if len(byID) != 4 {
+		t.Fatalf("expected 4 JSON-RPC answers (1, 2, 3, 4), got %d:\n%s", len(byID), stdout.String())
+	}
+	for _, okID := range []float64{1, 2, 4} {
+		resp := byID[okID]
+		if resp == nil || resp["error"] != nil {
+			t.Fatalf("request id=%v should succeed, got %v", okID, resp)
+		}
+	}
+	over := byID[3]
+	errObj, _ := over["error"].(map[string]any)
+	if errObj == nil || errObj["code"] != float64(-32600) || !strings.Contains(errObj["message"].(string), "8 MiB") {
+		t.Fatalf("8MiB+1 request id=3 should return -32600 naming 8 MiB, got %v", over)
+	}
+}

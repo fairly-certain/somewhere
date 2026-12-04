@@ -1,11 +1,13 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 )
 
@@ -108,5 +110,72 @@ func TestSecretsCommandsAcceptNoArguments(t *testing.T) {
 	}
 	if len(f.secretsCalls) != 0 {
 		t.Fatalf("calls=%v", f.secretsCalls)
+	}
+}
+
+func TestSecretsStatusDecodesCanonicalRustSchemaStrictly(t *testing.T) {
+	// Golden payload matching families/accounts/src/secrets.rs::SecretsStatus.
+	raw := `{"path":"/home/dev/.config/somewhere/secrets.env","exists":true,"secure_permissions":true,"mode":"0600","names":["REPRO_SECRET"],"missing_recommended":["GITHUB_TOKEN","GITLAB_ACCESS_TOKEN"]}`
+	dec := json.NewDecoder(bytes.NewBufferString(raw))
+	dec.DisallowUnknownFields()
+	var decoded secretsStatus
+	if err := dec.Decode(&decoded); err != nil {
+		t.Fatalf("strict decode of Rust SecretsStatus failed: %v", err)
+	}
+	if !decoded.Exists || !decoded.Secure || decoded.Mode != "0600" || strings.Join(decoded.Missing, ",") != "GITHUB_TOKEN,GITLAB_ACCESS_TOKEN" {
+		t.Fatalf("unexpected decoded status: %+v", decoded)
+	}
+}
+
+func TestSecretsRunHydratesSpilledOutputArtifact(t *testing.T) {
+	f := startTwelveVerbFakeDaemon(t)
+	f.registerStrictSchema(t, capability.SecretsRunV1, "effectful", map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"properties": map[string]any{
+			"argv":            map[string]any{"type": "array"},
+			"secrets":         map[string]any{"type": "object"},
+			"cwd":             map[string]any{"type": "string"},
+			"timeout_seconds": map[string]any{"type": "integer"},
+			"context":         map[string]any{"type": "string"},
+		},
+	})
+	largeStdout := strings.Repeat("x\n", 20000) // 40 KiB > 32 KiB inline budget
+	f.opResult = map[string]any{"output_artifact": "ev_large_secret_run"}
+	f.evidenceObjects["ev_large_secret_run"] = map[string]any{
+		"ok":            true,
+		"exit_code":     0,
+		"stdout":        largeStdout,
+		"stderr":        "",
+		"bindings_used": []any{"repro-secret"},
+	}
+
+	stdout, _, err := f.run(&recordingRunner{}, "secrets", "run", "-o", "json", "--secret", "FOO=repro-secret", "--", "sh", "-c", "yes x | head -c 40000")
+	if err != nil {
+		t.Fatalf("sw secrets run -o json failed: %v", err)
+	}
+	var got secretRunResult
+	if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+		t.Fatalf("unmarshal json stdout: %v\nstdout=%q", err, stdout)
+	}
+	if !got.OK || got.ExitCode != 0 || len(got.Stdout) != len(largeStdout) || strings.Join(got.BindingsUsed, ",") != "repro-secret" {
+		t.Fatalf("spilled result lost fields: ok=%v exit=%d stdout_len=%d bindings=%v", got.OK, got.ExitCode, len(got.Stdout), got.BindingsUsed)
+	}
+
+	// Plain mode preserves full stdout and returns non-zero error when spilled exit_code != 0.
+	f.evidenceObjects["ev_large_secret_run"] = map[string]any{
+		"ok":            false,
+		"exit_code":     7,
+		"stdout":        largeStdout,
+		"stderr":        "boom\n",
+		"bindings_used": []any{"repro-secret"},
+	}
+	plainOut, plainErr, err := f.run(&recordingRunner{}, "secrets", "run", "--secret", "FOO=repro-secret", "--", "sh", "-c", "exit 7")
+	var typed *clierror.Error
+	if !errors.As(err, &typed) || typed.Code != "SW_SECRET_RUN_FAILED" {
+		t.Fatalf("expected SW_SECRET_RUN_FAILED, got %v", err)
+	}
+	if len(plainOut) != len(largeStdout) || plainErr != "boom\n" {
+		t.Fatalf("plain spilled output mismatch: stdout_len=%d stderr=%q", len(plainOut), plainErr)
 	}
 }

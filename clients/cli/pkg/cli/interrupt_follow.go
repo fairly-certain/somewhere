@@ -218,10 +218,21 @@ func confirmDestructiveAction(cmd *cobra.Command, format output.Format, yes bool
 	defer func() { _ = tty.Close() }()
 
 	stderr := cmd.ErrOrStderr()
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	reader := bufio.NewReader(tty)
 	for {
+		if ctx.Err() != nil {
+			return clierror.New("SW_OPERATION_CANCELLED", "operation cancelled").WithExitCode(exitOperationCancelled)
+		}
 		_, _ = fmt.Fprintf(stderr, "sw: %s [y/N] ", prompt)
-		line, readErr := reader.ReadString('\n')
+		line, readErr := readTerminalLineContext(ctx, tty, reader)
+		if errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) || ctx.Err() != nil {
+			_, _ = fmt.Fprintln(stderr)
+			return clierror.New("SW_OPERATION_CANCELLED", "operation cancelled").WithExitCode(exitOperationCancelled)
+		}
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			return readErr
 		}
@@ -236,5 +247,34 @@ func confirmDestructiveAction(cmd *cobra.Command, format output.Format, yes bool
 			}
 			_, _ = fmt.Fprintf(stderr, "sw: unrecognized input %q; please enter y or n.\n", strings.TrimSpace(line))
 		}
+	}
+}
+
+type terminalLineResult struct {
+	line string
+	err  error
+}
+
+// readTerminalLineContext reads a newline-delimited response from reader while observing
+// ctx cancellation (for example SIGINT routed through RunSignalContext). On cancellation
+// it forces any blocking read deadline/close and returns ctx.Err() immediately.
+func readTerminalLineContext(ctx context.Context, tty io.ReadCloser, reader *bufio.Reader) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	resCh := make(chan terminalLineResult, 1)
+	go func() {
+		line, err := reader.ReadString('\n')
+		resCh <- terminalLineResult{line: line, err: err}
+	}()
+	select {
+	case res := <-resCh:
+		return res.line, res.err
+	case <-ctx.Done():
+		if deadliner, ok := tty.(interface{ SetReadDeadline(time.Time) error }); ok {
+			_ = deadliner.SetReadDeadline(time.Now())
+		}
+		_ = tty.Close()
+		return "", ctx.Err()
 	}
 }

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -14,10 +15,10 @@ import (
 type secretsStatus struct {
 	Path    string   `json:"path" yaml:"path"`
 	Exists  bool     `json:"exists" yaml:"exists"`
-	Secure  bool     `json:"secure" yaml:"secure"`
+	Secure  bool     `json:"secure_permissions" yaml:"secure_permissions"`
 	Mode    string   `json:"mode,omitempty" yaml:"mode,omitempty"`
 	Names   []string `json:"names" yaml:"names"`
-	Missing []string `json:"missing,omitempty" yaml:"missing,omitempty"`
+	Missing []string `json:"missing_recommended,omitempty" yaml:"missing_recommended,omitempty"`
 }
 
 type secretProviderHealth struct {
@@ -103,6 +104,49 @@ func submitSecretOp(cmd *cobra.Command, daemon daemonPaths, capName string, args
 	}
 	if op.State != contract.OperationStateSucceeded {
 		return op, operationFailureError(op)
+	}
+	return access.client.hydrateSpilledOpResult(cmd.Context(), capName, op)
+}
+
+// hydrateSpilledOpResult rehydrates op.Result when swd spilled the verb output past the
+// inline budget into `output_artifact` (or a spilled evidence entry in `artifacts`).
+func (c daemonClient) hydrateSpilledOpResult(ctx context.Context, capName string, op contract.Operation) (contract.Operation, error) {
+	if op.Result == nil {
+		return op, nil
+	}
+	fields := *op.Result
+	if ref, _ := fields["output_artifact"].(string); ref != "" {
+		obj, err := c.readEvidenceObject(ctx, ref)
+		if err != nil {
+			return contract.Operation{}, fmt.Errorf("read output of %s: %w", capName, err)
+		}
+		op.Result = &obj
+		return op, nil
+	}
+	if rawArtifacts, ok := fields["artifacts"].([]any); ok && len(rawArtifacts) > 0 {
+		nonMeta := 0
+		for k := range fields {
+			if k != "artifacts" && k != "truncated" && k != "diagnostic_artifact" {
+				nonMeta++
+			}
+		}
+		if nonMeta == 0 {
+			for i := len(rawArtifacts) - 1; i >= 0; i-- {
+				ref, _, _, found := extractArtifactPointer(rawArtifacts[i])
+				if !found {
+					continue
+				}
+				obj, err := c.readEvidenceObject(ctx, ref)
+				if err != nil {
+					return contract.Operation{}, fmt.Errorf("read output of %s: %w", capName, err)
+				}
+				if len(obj) == 0 || isFlightRecorderObject(obj) {
+					continue
+				}
+				op.Result = &obj
+				return op, nil
+			}
+		}
 	}
 	return op, nil
 }

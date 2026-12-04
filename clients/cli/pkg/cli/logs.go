@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
@@ -128,15 +129,24 @@ func sinceInstant(text string, now time.Time) (time.Time, error) {
 func (c daemonClient) output(ctx context.Context, machine string, query url.Values, follow bool, frame func(contract.OutputFrame) error) (map[string]contract.OutputCursor, error) {
 	var cursors map[string]contract.OutputCursor
 	var lost time.Time
+	everConnected := false
+	reconnecting := false
 	backoff := 50 * time.Millisecond
 	for {
-		behind, gotFrame, err := c.outputOnce(ctx, machine, query, func(f contract.OutputFrame) error {
+		behind, connected, gotFrame, err := c.outputOnce(ctx, machine, query, func(f contract.OutputFrame) error {
 			if f.Cursors != nil {
 				cursors = *f.Cursors
 			}
 			return frame(f)
 		})
+		if connected {
+			everConnected = true
+		}
 		if gotFrame {
+			if reconnecting {
+				_, _ = fmt.Fprintf(c.errorWriter(), "sw: reconnected to swd on %s; resuming log stream\n", c.socket)
+				reconnecting = false
+			}
 			lost = time.Time{}
 			backoff = 50 * time.Millisecond
 		}
@@ -160,11 +170,29 @@ func (c daemonClient) output(ctx context.Context, machine string, query url.Valu
 			continue
 		}
 		// Transient daemon restart EOF (err == nil) or retryable disconnect during --follow:
-		// wait briefly and resume from the last cursors up to c.retry.
+		// narrate once on stderr when entering the reconnect window, then retry up to c.retry.
 		if lost.IsZero() {
 			lost = time.Now()
+			if c.retry > 0 {
+				reconnecting = true
+				waitLabel := c.retry.Round(time.Second)
+				if waitLabel <= 0 {
+					waitLabel = c.retry
+				}
+				_, _ = fmt.Fprintf(c.errorWriter(), "sw: lost connection to swd on %s; waiting up to %s to resume...\n", c.socket, waitLabel)
+			}
 		}
 		if c.retry <= 0 || time.Since(lost) > c.retry {
+			var typed *clierror.Error
+			isNotInstalled := errors.As(err, &typed) && typed.Code == "SW_DAEMON_NOT_INSTALLED"
+			if everConnected && (err == nil || isNotInstalled) {
+				out := clierror.New("SW_DAEMON_UNAVAILABLE", "lost connection to swd on "+c.socket+" (daemon stopped)").
+					WithHint(daemonUnavailableReadHint)
+				if err != nil {
+					out = out.WithCause(err)
+				}
+				return cursors, out
+			}
 			return cursors, err
 		}
 		select {
@@ -176,21 +204,22 @@ func (c daemonClient) output(ctx context.Context, machine string, query url.Valu
 	}
 }
 
-// outputOnce reads one stream and reports whether it ended behind and whether any frame arrived.
-func (c daemonClient) outputOnce(ctx context.Context, machine string, query url.Values, frame func(contract.OutputFrame) error) (bool, bool, error) {
+// outputOnce reads one stream and reports whether it ended behind, whether the HTTP stream
+// connected, and whether any frame arrived.
+func (c daemonClient) outputOnce(ctx context.Context, machine string, query url.Values, frame func(contract.OutputFrame) error) (bool, bool, bool, error) {
 	path := "/v1/output/" + url.PathEscape(machine) + "?" + query.Encode()
 	response, err := c.send(ctx, http.MethodGet, path, nil)
 	if err != nil {
-		return false, false, err
+		return false, false, false, err
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
 		data, _ := io.ReadAll(io.LimitReader(response.Body, 1<<16))
 		var refused contract.ErrorResponse
 		if json.Unmarshal(data, &refused) == nil && refused.Error.Message != "" {
-			return false, false, (&daemonRefusal{status: response.StatusCode, detail: refused.Error}).asCLIError()
+			return false, false, false, (&daemonRefusal{status: response.StatusCode, detail: refused.Error}).asCLIError()
 		}
-		return false, false, fmt.Errorf("swd answered the output of %s with %d", machine, response.StatusCode)
+		return false, false, false, fmt.Errorf("swd answered the output of %s with %d", machine, response.StatusCode)
 	}
 	gotFrame := false
 	scanner := bufio.NewScanner(response.Body)
@@ -201,33 +230,33 @@ func (c daemonClient) outputOnce(ctx context.Context, machine string, query url.
 		}
 		var f contract.OutputFrame
 		if err := json.Unmarshal(scanner.Bytes(), &f); err != nil {
-			return false, gotFrame, fmt.Errorf("swd sent an output frame sw cannot read: %w", err)
+			return false, true, gotFrame, fmt.Errorf("swd sent an output frame sw cannot read: %w", err)
 		}
 		gotFrame = true
 		switch f.Kind {
 		case contract.OutputFrameKindError:
 			if f.Error == nil {
-				return false, gotFrame, fmt.Errorf("the output of %s failed", machine)
+				return false, true, gotFrame, fmt.Errorf("the output of %s failed", machine)
 			}
-			return false, gotFrame, (&daemonRefusal{status: http.StatusOK, detail: *f.Error}).asCLIError()
+			return false, true, gotFrame, (&daemonRefusal{status: http.StatusOK, detail: *f.Error}).asCLIError()
 		case contract.OutputFrameKindBehind:
 			if err := frame(f); err != nil {
-				return false, gotFrame, err
+				return false, true, gotFrame, err
 			}
-			return true, gotFrame, nil
+			return true, true, gotFrame, nil
 		case contract.OutputFrameKindLine, contract.OutputFrameKindCursor:
 		}
 		if err := frame(f); err != nil {
-			return false, gotFrame, err
+			return false, true, gotFrame, err
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return false, gotFrame, ctxErr
+			return false, true, gotFrame, ctxErr
 		}
-		return false, gotFrame, c.unreachableForMethod(http.MethodGet, err)
+		return false, true, gotFrame, c.unreachableForMethod(http.MethodGet, err)
 	}
-	return false, gotFrame, nil
+	return false, true, gotFrame, nil
 }
 
 // logPrinter prints line frames: component | message, the prefix right-padded to the

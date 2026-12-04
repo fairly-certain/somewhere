@@ -526,6 +526,7 @@ journal entries as they arrive. Under -o json, yaml or jsonl a refusal prints th
 // operationIntent posts an Operation Intent for capability to the Operation id under key,
 // with arguments, and returns the Operation the daemon answers with.
 func (c daemonClient) operationIntent(ctx context.Context, id, capability, key string, arguments map[string]any) (contract.Operation, error) {
+	c = c.withWriteIntent()
 	if !intentKeyPattern.MatchString(key) {
 		return contract.Operation{}, clierror.New("SW_INTENT_KEY", fmt.Sprintf("%q makes no Intent key", key))
 	}

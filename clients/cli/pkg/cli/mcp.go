@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -155,6 +156,161 @@ func (c daemonClient) mcpPost(ctx context.Context, body []byte, relay mcpRelay) 
 	return response.StatusCode, bytes.TrimSpace(data), err
 }
 
+// maxMCPMessageBytes is the inclusive maximum JSON-RPC message length accepted by both
+// swd's HTTP MCP export (MAX_BODY = 8 << 20) and the stdio relay.
+const maxMCPMessageBytes = 8 << 20
+
+// extractJSONRPCID performs best-effort extraction of the top-level "id" member from a
+// truncated JSON-RPC prefix so oversized messages still receive a correlated -32600 error.
+func extractJSONRPCID(prefix []byte) json.RawMessage {
+	dec := json.NewDecoder(bytes.NewReader(prefix))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return json.RawMessage("null")
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return json.RawMessage("null")
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			break
+		}
+		if key == "id" {
+			valTok, err := dec.Token()
+			if err != nil {
+				break
+			}
+			switch v := valTok.(type) {
+			case string:
+				if encoded, err := json.Marshal(v); err == nil {
+					return encoded
+				}
+			case json.Number:
+				return json.RawMessage(v.String())
+			case nil:
+				return json.RawMessage("null")
+			}
+			return json.RawMessage("null")
+		}
+		// Skip value for any other top-level key.
+		valTok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		if d, ok := valTok.(json.Delim); ok && (d == '{' || d == '[') {
+			depth := 1
+			for depth > 0 {
+				t, err := dec.Token()
+				if err != nil {
+					return json.RawMessage("null")
+				}
+				if delim, ok := t.(json.Delim); ok {
+					switch delim {
+					case '{', '[':
+						depth++
+					case '}', ']':
+						depth--
+					}
+				}
+			}
+		}
+	}
+	return json.RawMessage("null")
+}
+
+// readBoundedMCPLine reads one newline-delimited message from reader with an inclusive
+// maxBytes payload limit (excluding trailing \r\n). If a line exceeds maxBytes, it drains
+// to the next newline without allocating the full payload, returns oversized=true along
+// with a bounded prefix for ID extraction, and keeps the stream positioned for the next line.
+func readBoundedMCPLine(reader *bufio.Reader, maxBytes int) ([]byte, bool, error) {
+	const idPrefixBytes = 4096
+	var buf []byte
+	oversized := false
+	for {
+		frag, err := reader.ReadSlice('\n')
+		switch {
+		case err == nil:
+			if oversized {
+				return buf, true, nil
+			}
+			trimmed := bytes.TrimSuffix(frag, []byte{'\n'})
+			if len(buf)+len(trimmed) == 0 {
+				return nil, false, nil
+			}
+			if len(buf) == 0 {
+				trimmed = bytes.TrimSuffix(trimmed, []byte{'\r'})
+				if len(trimmed) > maxBytes {
+					n := min(len(trimmed), idPrefixBytes)
+					return bytes.Clone(trimmed[:n]), true, nil
+				}
+				return bytes.Clone(trimmed), false, nil
+			}
+			if len(buf)+len(trimmed) > maxBytes+1 {
+				if len(buf) > idPrefixBytes {
+					buf = buf[:idPrefixBytes]
+				}
+				return buf, true, nil
+			}
+			buf = append(buf, trimmed...)
+			buf = bytes.TrimSuffix(buf, []byte{'\r'})
+			if len(buf) > maxBytes {
+				if len(buf) > idPrefixBytes {
+					buf = buf[:idPrefixBytes]
+				}
+				return buf, true, nil
+			}
+			return buf, false, nil
+		case errors.Is(err, bufio.ErrBufferFull):
+			if !oversized {
+				if len(buf)+len(frag) > maxBytes+1 {
+					if len(buf) < idPrefixBytes {
+						need := min(idPrefixBytes-len(buf), len(frag))
+						buf = append(buf, frag[:need]...)
+					} else {
+						buf = buf[:idPrefixBytes]
+					}
+					oversized = true
+				} else {
+					buf = append(buf, frag...)
+				}
+			}
+		case errors.Is(err, io.EOF):
+			if oversized {
+				return buf, true, io.EOF
+			}
+			if len(buf) == 0 && len(frag) == 0 {
+				return nil, false, io.EOF
+			}
+			if len(buf)+len(frag) > maxBytes+1 {
+				if len(buf) < idPrefixBytes {
+					need := min(idPrefixBytes-len(buf), len(frag))
+					buf = append(buf, frag[:need]...)
+				} else {
+					buf = buf[:idPrefixBytes]
+				}
+				return buf, true, io.EOF
+			}
+			buf = append(buf, frag...)
+			buf = bytes.TrimSuffix(buf, []byte{'\r'})
+			if len(buf) > maxBytes {
+				if len(buf) > idPrefixBytes {
+					buf = buf[:idPrefixBytes]
+				}
+				return buf, true, io.EOF
+			}
+			return buf, false, io.EOF
+		default:
+			return nil, false, err
+		}
+	}
+}
+
 // relayMCP relays stdin to the MCP endpoint until stdin ends, each request on its own so a
 // long call does not hold the others, and waits for those in flight.
 func relayMCP(ctx context.Context, in io.Reader, out io.Writer, client daemonClient, relay mcpRelay) error {
@@ -168,11 +324,35 @@ func relayMCP(ctx context.Context, in io.Reader, out io.Writer, client daemonCli
 		defer mu.Unlock()
 		_, _ = out.Write(append(line, '\n'))
 	}
-	scanner := bufio.NewScanner(in)
-	scanner.Buffer(make([]byte, 0, 64<<10), 8<<20)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
+	reader := bufio.NewReaderSize(in, 64<<10)
+	var readErr error
+	for {
+		rawLine, oversized, err := readBoundedMCPLine(reader, maxMCPMessageBytes)
+		if err != nil && !errors.Is(err, io.EOF) {
+			readErr = err
+			break
+		}
+		if oversized {
+			idVal := extractJSONRPCID(rawLine)
+			text, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      idVal,
+				"error": map[string]any{
+					"code":    -32600,
+					"message": "a message is at most 8 MiB",
+				},
+			})
+			write(text)
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			continue
+		}
+		line := bytes.TrimSpace(rawLine)
 		if len(line) == 0 {
+			if errors.Is(err, io.EOF) {
+				break
+			}
 			continue
 		}
 		body := bytes.Clone(line)
@@ -190,6 +370,9 @@ func relayMCP(ctx context.Context, in io.Reader, out io.Writer, client daemonCli
 				cancel()
 			}
 			mu.Unlock()
+			if errors.Is(err, io.EOF) {
+				break
+			}
 			continue
 		}
 		requestCtx, cancel := context.WithCancel(ctx)
@@ -208,20 +391,23 @@ func relayMCP(ctx context.Context, in io.Reader, out io.Writer, client daemonCli
 				mu.Unlock()
 				cancel()
 			}()
-			status, answer, err := client.mcpPost(requestCtx, body, relay)
+			status, answer, postErr := client.mcpPost(requestCtx, body, relay)
 			switch {
-			case id == "" || (err != nil && requestCtx.Err() != nil):
+			case id == "" || (postErr != nil && requestCtx.Err() != nil):
 				// A notification is never answered, nor a request the client cancelled.
-			case err != nil:
-				text, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32603, "message": err.Error()}})
+			case postErr != nil:
+				text, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32603, "message": postErr.Error()}})
 				write(text)
 			case status != http.StatusAccepted && len(answer) > 0:
 				write(answer)
 			}
 		}()
+		if errors.Is(err, io.EOF) {
+			break
+		}
 	}
 	wg.Wait()
-	return scanner.Err()
+	return readErr
 }
 
 func newMCPCall(daemon daemonPaths) *cobra.Command {

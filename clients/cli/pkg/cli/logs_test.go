@@ -2,8 +2,11 @@ package cli
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -164,4 +167,57 @@ func TestLogColoursAreStableAndSinceTakesADuration(t *testing.T) {
 
 func outputLine(component, message string) contract.OutputFrame {
 	return contract.OutputFrame{Kind: contract.OutputFrameKindLine, Component: &component, Message: &message}
+}
+
+func TestLogsFollowEmitsImmediateReconnectNoticeAndCleanStopReason(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "sw-api.sock")
+	listener, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.Header().Set("Connection", "close")
+		w.WriteHeader(http.StatusOK)
+		line, _ := json.Marshal(outputLine("api", "before-stop"))
+		_, _ = w.Write(append(line, '\n'))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		// Simulate clean daemon stop: close listener and unlink socket mid-stream.
+		_ = listener.Close()
+		_ = os.Remove(sock)
+	})}
+	go func() { _ = srv.Serve(listener) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = listener.Close()
+	})
+
+	var stderr bytes.Buffer
+	client := newDaemonClient(sock)
+	client.errOut = &stderr
+	client.retry = 250 * time.Millisecond
+
+	var seen []string
+	start := time.Now()
+	_, runErr := client.output(context.Background(), "apple/m1", url.Values{"components": {"api"}, "follow": {"true"}}, true, func(f contract.OutputFrame) error {
+		if f.Message != nil {
+			seen = append(seen, *f.Message)
+		}
+		return nil
+	})
+	elapsed := time.Since(start)
+	if len(seen) != 1 || seen[0] != "before-stop" {
+		t.Fatalf("seen=%v, want [before-stop]", seen)
+	}
+	if !strings.Contains(stderr.String(), "lost connection to swd") {
+		t.Fatalf("expected immediate reconnect notice on stderr, got %q (elapsed %v)", stderr.String(), elapsed)
+	}
+	if strings.Count(stderr.String(), "lost connection to swd") != 1 {
+		t.Fatalf("expected exactly one reconnect notice per episode, got %q", stderr.String())
+	}
+	if errorCode(runErr) != "SW_DAEMON_UNAVAILABLE" {
+		t.Fatalf("expected SW_DAEMON_UNAVAILABLE (not SW_DAEMON_NOT_INSTALLED) after live stream disconnect, got %v", runErr)
+	}
 }

@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
@@ -93,6 +94,57 @@ func newIntentKey() (string, error) {
 
 func (d daemonAccess) intentPath(key string) string { return filepath.Join(d.intents, key+".json") }
 
+func (d daemonAccess) intentLockPath(key string) string {
+	return filepath.Join(d.intents, key+".lock")
+}
+
+// tryLockIntent acquires a non-blocking exclusive advisory flock on intents/<key>.lock.
+// It returns (unlock, true, nil) when acquired, or (nil, false, nil) when another live
+// process holds the lock (for example an in-flight writer). Calling unlock removes the
+// .lock file if the paired .json file is gone, then unlocks and closes the descriptor.
+func (d daemonAccess) tryLockIntent(key string) (func(), bool, error) {
+	if err := os.MkdirAll(d.intents, 0o700); err != nil {
+		return nil, false, err
+	}
+	lockPath := d.intentLockPath(key)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600) // #nosec G304 -- the CLI's own state directory.
+	if err != nil {
+		return nil, false, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	unlocked := false
+	unlock := func() {
+		if unlocked {
+			return
+		}
+		unlocked = true
+		if _, statErr := os.Stat(d.intentPath(key)); errors.Is(statErr, os.ErrNotExist) {
+			_ = os.Remove(lockPath)
+		}
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}
+	return unlock, true, nil
+}
+
+// lockIntent acquires an exclusive advisory flock for an in-flight root Intent write.
+func (d daemonAccess) lockIntent(key string) (func(), error) {
+	unlock, ok, err := d.tryLockIntent(key)
+	if err != nil {
+		return nil, clierror.New("SW_INTENT_PERSIST_FAILED", "cannot lock the Intent before sending it").WithCause(err)
+	}
+	if !ok {
+		return nil, clierror.New("SW_INTENT_IN_FLIGHT", fmt.Sprintf("the Intent %s is already in flight in another process", key))
+	}
+	return unlock, nil
+}
+
 func (d daemonAccess) persist(in contract.Intent) error {
 	data, err := json.MarshalIndent(pendingIntent{Intent: in, Written: time.Now().UTC()}, "", "  ")
 	if err != nil {
@@ -108,46 +160,82 @@ func (d daemonAccess) forget(key string) {
 	_ = os.Remove(d.intentPath(key))
 }
 
-// pending is every persisted root Intent, oldest first.
-func (d daemonAccess) pending() ([]pendingIntent, error) {
+type lockedPendingIntent struct {
+	pending pendingIntent
+	unlock  func()
+}
+
+// pendingLocked returns every orphaned persisted root Intent (skipping any whose advisory
+// lock is currently held by a live writer), oldest first, keeping each lock held until its
+// caller finishes reconciling it.
+func (d daemonAccess) pendingLocked() ([]lockedPendingIntent, error) {
 	names, err := filepath.Glob(filepath.Join(d.intents, "*.json"))
-	if err != nil {
+	if err != nil || len(names) == 0 {
 		return nil, err
 	}
-	var out []pendingIntent
+	var out []lockedPendingIntent
+	releaseAll := func() {
+		for _, item := range out {
+			item.unlock()
+		}
+	}
 	for _, name := range names {
+		key := strings.TrimSuffix(filepath.Base(name), ".json")
+		unlock, acquired, err := d.tryLockIntent(key)
+		if err != nil {
+			releaseAll()
+			return nil, err
+		}
+		if !acquired {
+			// Another live process currently owns this in-flight Intent; leave it alone.
+			continue
+		}
 		data, err := os.ReadFile(name) // #nosec G304 -- the CLI's own state directory.
 		if err != nil {
+			unlock()
+			if errors.Is(err, os.ErrNotExist) {
+				// The writer completed and removed the file right before we acquired the lock.
+				continue
+			}
+			releaseAll()
 			return nil, err
 		}
 		var p pendingIntent
 		if err := json.Unmarshal(data, &p); err != nil || p.Intent.Key == "" {
 			_, _ = fmt.Fprintf(d.report, "sw: %s is not a persisted Intent; left as it is\n", name)
+			unlock()
 			continue
 		}
-		out = append(out, p)
+		out = append(out, lockedPendingIntent{pending: p, unlock: unlock})
 	}
-	slices.SortFunc(out, func(a, b pendingIntent) int { return a.Written.Compare(b.Written) })
+	slices.SortFunc(out, func(a, b lockedPendingIntent) int { return a.pending.Written.Compare(b.pending.Written) })
 	return out, nil
 }
 
-// reconcile settles every persisted root Intent whose answer was lost, by key at its
-// recorded authority, and reports each. It sends nothing.
+// reconcile settles every orphaned persisted root Intent whose answer was lost, by key at
+// its recorded authority, and reports each. Intents actively held by another live process
+// are skipped untouched. It sends nothing.
 func (d daemonAccess) reconcile(ctx context.Context) error {
-	pending, err := d.pending()
+	pending, err := d.pendingLocked()
 	if err != nil || len(pending) == 0 {
 		return err
 	}
+	defer func() {
+		for _, item := range pending {
+			item.unlock()
+		}
+	}()
 	d = d.withWriteIntent()
 	now, err := d.client.freshAuthority(ctx)
 	if err != nil {
 		return err
 	}
-	for _, p := range pending {
-		in := p.Intent
+	for _, item := range pending {
+		in := item.pending.Intent
 		if in.Authority != now {
 			_, _ = fmt.Fprintf(d.report, "sw: reconciliation_required: the Intent %s belongs to %s, and %s answers on the socket now; it was not sent, and %s is kept\n",
 				in.Key, in.Authority, now, d.intentPath(in.Key))
+			item.unlock()
 			continue
 		}
 		op, found, err := d.client.lookup(ctx, in.Key)
@@ -160,6 +248,7 @@ func (d daemonAccess) reconcile(ctx context.Context) error {
 			_, _ = fmt.Fprintf(d.report, "sw: the Intent %s (%s) was never accepted by %s; it was not sent again\n", in.Key, in.Capability, now)
 		}
 		d.forget(in.Key)
+		item.unlock()
 	}
 	return nil
 }
@@ -238,6 +327,11 @@ func (d daemonAccess) submitRoot(ctx context.Context, capability, key string, ex
 		ContractVersion: contract.ContractVersionV9, Key: key, Capability: capability, Authority: authority,
 		Schema: schema, Arguments: arguments, PayloadDigest: string(payload),
 	}
+	unlock, err := d.lockIntent(key)
+	if err != nil {
+		return contract.Operation{}, false, "", err
+	}
+	defer unlock()
 	if err := d.persist(in); err != nil {
 		return contract.Operation{}, false, "", err
 	}
