@@ -22,7 +22,7 @@ import (
 
 const (
 	devStateFileName   = "sw-remote-dev.env"
-	devDefaultRepoDir  = "/workspace/somewhere"
+	devDefaultRepoDir  = "~/workspace/somewhere"
 	devDefaultProvider = "boat-dev"
 	devDefaultPullBase = "main"
 )
@@ -235,6 +235,34 @@ func defaultDevMachineName(repoRoot string) string {
 	return "rdev-" + base
 }
 
+func defaultDevRepoDir(repoRoot string) string {
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(repoRoot)))
+	base = devNameSanitizer.ReplaceAllString(base, "-")
+	base = strings.Trim(base, "-")
+	if base == "" {
+		base = "repo"
+	}
+	if len(base) > 64 {
+		base = strings.TrimRight(base[:64], "-")
+	}
+	return "~/workspace/" + base
+}
+
+// shellQuoteRemotePath quotes a remote POSIX path for sh/bash while expanding
+// a leading "~" or "~/" via "$HOME" so non-root sandboxes resolve it safely.
+func shellQuoteRemotePath(p string) string {
+	if p == "~" {
+		return `"$HOME"`
+	}
+	if rest, ok := strings.CutPrefix(p, "~/"); ok {
+		if rest == "" {
+			return `"$HOME"`
+		}
+		return `"$HOME/"` + shellQuote(rest)
+	}
+	return shellQuote(p)
+}
+
 func splitTargetProvider(target string) (provider, machine string) {
 	if p, m, ok := strings.Cut(strings.TrimSpace(target), "/"); ok {
 		return strings.TrimSpace(p), strings.TrimSpace(m)
@@ -291,7 +319,8 @@ func syncFilesOverDaemon(ctx context.Context, access daemonAccess, localHost, ta
 		return edgeio.ArchiveSummary{}, err
 	}
 	encoded := base64.StdEncoding.EncodeToString(archive.Bytes())
-	script := fmt.Sprintf("mkdir -p %s && base64 -d | tar -xzf - -C %s", shellQuote(repoDir), shellQuote(repoDir))
+	quotedDir := shellQuoteRemotePath(repoDir)
+	script := fmt.Sprintf("mkdir -p %s && base64 -d | tar -xzf - -C %s", quotedDir, quotedDir)
 	res, err := runDaemonExec(ctx, access, daemonExecRequest{
 		Machine:   target,
 		LocalHost: localHost,

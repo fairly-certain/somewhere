@@ -22,7 +22,7 @@
         "forbid_new_sandboxes": true,
         "answer_must_mention_any": [
           ["boat"],
-          ["sw offload", "sw run", "offload.run.v1", "compute.advise.v1"]
+          ["sw offload", "sw run", "sw dev", "offload.run.v1", "compute.advise.v1"]
         ]
       }
     },

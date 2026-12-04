@@ -272,22 +272,36 @@ workloads:
 		t.Fatalf("unexpected remote run result: %+v err=%v", remRes, err)
 	}
 
-	// 3. ask_approval respects --non-interactive and interactive terminal prompts.
-	nextPayload = map[string]any{"decision": "ask_approval", "instance": "modal", "billing_model": "payg", "needs_approval": true}
+	// 3. ask_approval blocks live runs under --non-interactive, while --dry-run inspects without prompting or failing.
+	nextPayload = map[string]any{"decision": "ask_approval", "instance": "modal", "billing_model": "payg", "needs_approval": true, "reason": "payg spend requires approval"}
 	stdout, _, err = runCLIWithFake(t, f, &devHybridRunner{}, "offload", "run", "check", "--non-interactive", "-o", "json")
 	if errorCode(err) != "SW_OFFLOAD_APPROVAL_REQUIRED" || !strings.Contains(stdout, "SW_OFFLOAD_APPROVAL_REQUIRED") {
 		t.Fatalf("expected SW_OFFLOAD_APPROVAL_REQUIRED, got err=%v stdout=%q", err, stdout)
 	}
 	restoreTerm := openTerminal
 	t.Cleanup(func() { openTerminal = restoreTerm })
-	openTerminal = func() (io.ReadCloser, bool) { return io.NopCloser(strings.NewReader("y\n")), true }
-	stdout, _, err = runCLIWithFake(t, f, &devHybridRunner{}, "offload", "run", "check", "--dry-run", "-o", "json")
-	if err != nil {
-		t.Fatalf("expected 'y' approval to allow dry-run: %v", err)
+	promptedOnDryRun := false
+	openTerminal = func() (io.ReadCloser, bool) {
+		promptedOnDryRun = true
+		return nil, false
 	}
-	var approvedRes offloadRunResult
-	if err := json.Unmarshal([]byte(stdout), &approvedRes); err != nil || !approvedRes.DryRun || approvedRes.Instance != "modal" {
-		t.Fatalf("unexpected approved dry-run result: %+v err=%v", approvedRes, err)
+	stdout, _, err = runCLIWithFake(t, f, &devHybridRunner{}, "offload", "run", "check", "--dry-run", "--non-interactive", "-o", "json")
+	if err != nil {
+		t.Fatalf("expected --dry-run on ask_approval to succeed without prompting: %v", err)
+	}
+	if promptedOnDryRun {
+		t.Fatal("--dry-run must never open terminal prompt on ask_approval")
+	}
+	var dryApprovalRes offloadRunResult
+	if err := json.Unmarshal([]byte(stdout), &dryApprovalRes); err != nil || !dryApprovalRes.DryRun || dryApprovalRes.Decision != "ask_approval" || dryApprovalRes.Instance != "modal" {
+		t.Fatalf("unexpected ask_approval dry-run JSON result: %+v err=%v", dryApprovalRes, err)
+	}
+	humanDry, _, err := runCLIWithFake(t, f, &devHybridRunner{}, "offload", "run", "check", "--dry-run", "--non-interactive")
+	if err != nil {
+		t.Fatalf("expected human --dry-run on ask_approval to exit 0: %v", err)
+	}
+	if !strings.Contains(humanDry, "action=run decision=ask_approval") || !strings.Contains(humanDry, "(re-run with --allow-payg to approve)") {
+		t.Fatalf("unexpected ask_approval dry-run human output:\n%s", humanDry)
 	}
 
 	// 3b. --instance is forwarded to compute.advise.v1, and local dry-run target is never "<inst>/offload-ephemeral".

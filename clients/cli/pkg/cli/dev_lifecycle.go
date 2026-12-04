@@ -53,7 +53,7 @@ func newBoundSandboxStatusCommand(options *globalOptions, commandRunner runner.R
 		},
 	}
 	cmd.Flags().StringVar(&target, "target", "", "Override the bound sandbox target")
-	cmd.Flags().StringVar(&repoDir, "repo-dir", "", "Checkout directory inside the sandbox (default: /workspace/somewhere)")
+	cmd.Flags().StringVar(&repoDir, "repo-dir", "", "Checkout directory inside the sandbox (default: ~/workspace/<repo>)")
 	return cmd
 }
 
@@ -301,7 +301,7 @@ func newDevSnapshotRefreshCommand(options *globalOptions, daemon daemonPaths, co
 			if instance == "" {
 				return clierror.New("SW_USAGE", "--instance is required")
 			}
-			_, _, headSHA, err := resolveGitContext(cmd.Context(), commandRunner)
+			repoRoot, _, headSHA, err := resolveGitContext(cmd.Context(), commandRunner)
 			if err != nil {
 				return err
 			}
@@ -325,7 +325,7 @@ func newDevSnapshotRefreshCommand(options *globalOptions, daemon daemonPaths, co
 				DryRun:           dryRun,
 				Steps: []string{
 					fmt.Sprintf("machine.create.v1 %s (instance %s)", tempTarget, base),
-					fmt.Sprintf("sync HEAD %s into %s", shortHead, orDefault(repoDir, devDefaultRepoDir)),
+					fmt.Sprintf("sync HEAD %s into %s", shortHead, orDefault(repoDir, defaultDevRepoDir(repoRoot))),
 					fmt.Sprintf("machine.stop.v1 %s", tempTarget),
 					fmt.Sprintf("machine.checkpoint.v1 %s", tempTarget),
 					fmt.Sprintf("machine.delete.v1 %s", tempTarget),
@@ -382,7 +382,7 @@ func newDevSnapshotRefreshCommand(options *globalOptions, daemon daemonPaths, co
 	}
 	cmd.Flags().StringVar(&instance, "instance", "", "Target provider instance profile in ~/.config/somewhere/config.toml to update (required)")
 	cmd.Flags().StringVar(&baseInstance, "base-instance", "", "Base provider instance for the temporary build VM")
-	cmd.Flags().StringVar(&repoDir, "repo-dir", "", "Checkout directory inside the sandbox (default: /workspace/somewhere)")
+	cmd.Flags().StringVar(&repoDir, "repo-dir", "", "Checkout directory inside the sandbox (default: ~/workspace/<repo>)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Print the refresh plan without creating VMs or modifying config.toml")
 	return cmd
 }

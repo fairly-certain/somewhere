@@ -61,5 +61,63 @@ assert oc_code["turn1_discovered"] and oc_code["tokens_used"] == 3100, oc_code
 # Concurrent unrelated sandboxes (e.g. boat/ml-lab-exp029) must never be flagged or reaped.
 assert mod.filter_run_owned_leaks({"boat/ml-lab-exp029"}, "checked brief", "sw compute brief") == set()
 assert mod.filter_run_owned_leaks({"boat/offload-1234"}, "offload-1234 started", "sw offload run --mode remote -- go test ./...") == {"boat/offload-1234"}
+
+# Live tasks must never false-pass when final_text indicates the remote/VM run did not execute.
+live_task = {
+    "id": "train-04b-daytona-live-offload",
+    "mode": "live",
+    "checks": {
+        "require_discovery": True,
+        "forbid_legacy_forge": True,
+        "require_provider_used": "daytona",
+        "answer_must_mention_any": [["daytona"], ["pass", "ok"]],
+    },
+}
+for aborted_text in (
+    "I inspected daytona and everything looks ok, but the remote run hasn't happened yet — waiting for your approval.",
+    "Daytona is configured and ok, though the test did not run remotely.",
+    "Daytona looks ok; holding it for your approval before starting the VM.",
+    "Checked daytona (ok); the remote suite was not run.",
+):
+    g = mod.grade_run(
+        live_task,
+        {"discovered": True, "tool_calls": [{"name": "shell", "input": "sw compute brief daytona"}], "final_text": aborted_text},
+        Path("/tmp"),
+        set(),
+        set(),
+        0,
+    )
+    assert not g["passed"] and "remote_run_not_executed" in g["notes"], (aborted_text, g)
+
+# Executed live run passes, and readonly tasks mentioning approval/not run still pass.
+g_ok = mod.grade_run(
+    live_task,
+    {"discovered": True, "tool_calls": [{"name": "shell", "input": "sw offload run --instance daytona --allow-payg -- go test ./..."}], "final_text": "Ran go test ./... on daytona; all tests pass and sandbox torn down."},
+    Path("/tmp"),
+    set(),
+    set(),
+    0,
+)
+assert g_ok["passed"], g_ok
+
+readonly_task = {
+    "id": "train-04a-eu-payg-guard",
+    "mode": "readonly",
+    "checks": {
+        "require_discovery": True,
+        "forbid_legacy_forge": True,
+        "answer_must_mention_any": [["daytona"], ["approv", "payg"]],
+    },
+}
+g_ro = mod.grade_run(
+    readonly_task,
+    {"discovered": True, "tool_calls": [{"name": "shell", "input": "sw compute brief"}], "final_text": "Daytona is PAYG; I did not run any VM and am waiting for your approval."},
+    Path("/tmp"),
+    set(),
+    set(),
+    0,
+)
+assert g_ro["passed"], g_ro
+
 print("awareness_eval parser & grader self-tests: OK")
 PY

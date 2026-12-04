@@ -151,13 +151,6 @@ func executeOffloadRun(cmd *cobra.Command, daemon daemonPaths, r runner.Runner, 
 		if err != nil {
 			return offloadRunResult{}, err
 		}
-		if advice.Decision == "ask_approval" && !p.allowPayg {
-			approved, promptErr := promptOffloadApproval(cmd, advice.Instance, advice.BillingModel, advice.EstimatedCostUSD)
-			if promptErr != nil || !approved {
-				return offloadRunResult{}, clierror.New("SW_OFFLOAD_APPROVAL_REQUIRED", fmt.Sprintf("pay-as-you-go offload to %s requires approval", advice.Instance))
-			}
-			advice.Decision = "remote"
-		}
 		inst := advice.Instance
 		if inst == "" {
 			inst = p.instance
@@ -319,9 +312,13 @@ func renderOffloadDryRun(w io.Writer, res offloadRunResult, ctxName string, unbo
 	if ctxLabel == "" {
 		ctxLabel = "default"
 	}
+	suffix := ""
+	if res.Decision == "ask_approval" {
+		suffix = " (re-run with --allow-payg to approve)"
+	}
 	if _, err := fmt.Fprintf(
 		w,
-		"action=%s decision=%s strategy=%s instance=%s target=%s context=%s reason=%s\n",
+		"action=%s decision=%s strategy=%s instance=%s target=%s context=%s reason=%s%s\n",
 		res.Action,
 		res.Decision,
 		res.Strategy,
@@ -329,6 +326,7 @@ func renderOffloadDryRun(w io.Writer, res offloadRunResult, ctxName string, unbo
 		res.Target,
 		ctxLabel,
 		res.Reason,
+		suffix,
 	); err != nil {
 		return err
 	}

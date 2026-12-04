@@ -8,15 +8,18 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/guestinfo"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/role"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/skills"
 	"github.com/spf13/cobra"
 )
@@ -79,6 +82,9 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 	}
 	if home, err := os.UserHomeDir(); err == nil {
 		if check, ok := doctorAgentSkillsCheck(home); ok {
+			result.HostChecks = append(result.HostChecks, check)
+		}
+		if check, ok := doctorAgentMCPCheck(ctx, home); ok {
 			result.HostChecks = append(result.HostChecks, check)
 		}
 	}
@@ -412,6 +418,281 @@ func doctorAgentSkillsCheck(home string) (cliHostCheck, bool) {
 		Message: msg,
 		Fix:     "sw agent setup",
 	}, true
+}
+
+type configuredAgentMCP struct {
+	client   string
+	path     string
+	command  string
+	args     []string
+	parseErr string
+}
+
+func doctorAgentMCPCheck(ctx context.Context, home string) (cliHostCheck, bool) {
+	entries := readConfiguredAgentMCPEntries(home)
+	if len(entries) == 0 {
+		return cliHostCheck{}, false
+	}
+
+	type probeGroup struct {
+		key     string
+		command string
+		args    []string
+		clients []string
+	}
+	groupIndex := map[string]int{}
+	var groups []probeGroup
+	var failures []string
+	var allClients []string
+	seenClient := map[string]bool{}
+
+	for _, entry := range entries {
+		if !seenClient[entry.client] {
+			seenClient[entry.client] = true
+			allClients = append(allClients, entry.client)
+		}
+		if entry.parseErr != "" {
+			failures = append(failures, fmt.Sprintf("%s: %s", entry.client, entry.parseErr))
+			continue
+		}
+		keyBytes, _ := json.Marshal(append([]string{entry.command}, entry.args...))
+		key := string(keyBytes)
+		if idx, exists := groupIndex[key]; exists {
+			groups[idx].clients = appendUniquePath(groups[idx].clients, entry.client)
+			continue
+		}
+		groupIndex[key] = len(groups)
+		groups = append(groups, probeGroup{
+			key:     key,
+			command: entry.command,
+			args:    entry.args,
+			clients: []string{entry.client},
+		})
+	}
+
+	for _, group := range groups {
+		if err := probeAgentMCPCommand(ctx, group.command, group.args); err != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", strings.Join(group.clients, ", "), err))
+		}
+	}
+
+	if len(failures) == 0 {
+		return cliHostCheck{
+			Subject: "host",
+			Name:    "agent-mcp",
+			Level:   "ok",
+			Message: fmt.Sprintf("%d client config(s) verified (%s)", len(entries), strings.Join(allClients, ", ")),
+		}, true
+	}
+	return cliHostCheck{
+		Subject: "host",
+		Name:    "agent-mcp",
+		Level:   "fail",
+		Message: strings.Join(failures, "; "),
+		Fix:     "sw agent setup --mcp",
+	}, true
+}
+
+func readConfiguredAgentMCPEntries(home string) []configuredAgentMCP {
+	targets := discoverGlobalAgentMCPTargets(home, nil)
+	var entries []configuredAgentMCP
+	for _, target := range targets {
+		raw, err := os.ReadFile(target.Path) // #nosec G304 -- user home config path validated within home
+		if err != nil {
+			continue
+		}
+		entry, ok := parseSomewhereMCPEntry(target, raw)
+		if ok {
+			entries = append(entries, entry)
+		}
+	}
+	return entries
+}
+
+func parseSomewhereMCPEntry(target agentMCPTarget, raw []byte) (configuredAgentMCP, bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return configuredAgentMCP{}, false
+	}
+
+	var rawEntry any
+	switch target.Format {
+	case "codex_toml":
+		doc := map[string]any{}
+		if _, err := toml.Decode(trimmed, &doc); err != nil {
+			return configuredAgentMCP{}, false
+		}
+		servers, ok := doc["mcp_servers"].(map[string]any)
+		if !ok {
+			return configuredAgentMCP{}, false
+		}
+		rawEntry, ok = servers["somewhere"]
+		if !ok {
+			return configuredAgentMCP{}, false
+		}
+	default:
+		doc := map[string]any{}
+		if err := json.Unmarshal([]byte(stripJSONCCommentsAndCommas(trimmed)), &doc); err != nil {
+			return configuredAgentMCP{}, false
+		}
+		rootKey := "mcpServers"
+		if target.Format == "opencode_json" {
+			rootKey = "mcp"
+		}
+		servers, ok := doc[rootKey].(map[string]any)
+		if !ok {
+			return configuredAgentMCP{}, false
+		}
+		rawEntry, ok = servers["somewhere"]
+		if !ok {
+			return configuredAgentMCP{}, false
+		}
+	}
+
+	m, ok := rawEntry.(map[string]any)
+	if !ok {
+		return configuredAgentMCP{
+			client:   target.Client,
+			path:     target.Path,
+			parseErr: "malformed somewhere MCP entry",
+		}, true
+	}
+	if enabled, ok := m["enabled"].(bool); ok && !enabled {
+		return configuredAgentMCP{}, false
+	}
+
+	var command string
+	var args []string
+	if target.Format == "opencode_json" {
+		if cmdSlice := stringSliceFromAny(m["command"]); len(cmdSlice) > 0 {
+			command = cmdSlice[0]
+			args = cmdSlice[1:]
+		} else if cmdStr, ok := m["command"].(string); ok {
+			command = cmdStr
+			args = stringSliceFromAny(m["args"])
+		}
+	} else {
+		command, _ = m["command"].(string)
+		args = stringSliceFromAny(m["args"])
+	}
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return configuredAgentMCP{
+			client:   target.Client,
+			path:     target.Path,
+			parseErr: "missing command in somewhere MCP entry",
+		}, true
+	}
+	return configuredAgentMCP{
+		client:  target.Client,
+		path:    target.Path,
+		command: command,
+		args:    args,
+	}, true
+}
+
+func stringSliceFromAny(v any) []string {
+	raw, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		if s, ok := item.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func probeAgentMCPCommand(ctx context.Context, command string, args []string) error {
+	resolved, err := exec.LookPath(command)
+	if err != nil {
+		return fmt.Errorf("binary %q not found or not executable: %w", command, err)
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	discoverReq := fmt.Sprintf(
+		`{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":%q,"io.modelcontextprotocol/clientCapabilities":{}}}}`,
+		contract.MCPRevision,
+	)
+	viewReadReq := fmt.Sprintf(
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"view.read","arguments":{"view":"compute-brief"},"_meta":{"io.modelcontextprotocol/protocolVersion":%q,"progressToken":1}}}`,
+		contract.MCPRevision,
+	)
+
+	res, runErr := (runner.ExecRunner{}).Run(probeCtx, runner.Command{
+		Name:  resolved,
+		Args:  args,
+		Stdin: strings.NewReader(discoverReq + "\n" + viewReadReq + "\n"),
+	})
+	if probeCtx.Err() != nil {
+		return fmt.Errorf("probe timed out: %w", probeCtx.Err())
+	}
+
+	var got1, got2 bool
+	for _, rawLine := range strings.Split(string(res.Stdout), "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "event:") || strings.HasPrefix(line, "data:") {
+			return fmt.Errorf("raw SSE framing leaked on stdio")
+		}
+		var msg map[string]any
+		if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			return fmt.Errorf("invalid JSON-RPC response on stdio: %w", err)
+		}
+		if jsonRPCIDEquals(msg["id"], 1) {
+			if msg["error"] != nil {
+				return fmt.Errorf("server/discover returned error: %s", formatJSONRPCError(msg["error"]))
+			}
+			got1 = true
+		} else if jsonRPCIDEquals(msg["id"], 2) {
+			if msg["error"] != nil {
+				return fmt.Errorf("view.read returned error: %s", formatJSONRPCError(msg["error"]))
+			}
+			got2 = true
+		}
+	}
+
+	if runErr != nil {
+		errText := strings.TrimSpace(string(res.Stderr))
+		if len(errText) > 120 {
+			errText = errText[:120] + "..."
+		}
+		if errText != "" {
+			return fmt.Errorf("probe exited with error (%w): %s", runErr, errText)
+		}
+		return fmt.Errorf("probe exited with error: %w", runErr)
+	}
+	if !got1 {
+		return fmt.Errorf("missing JSON-RPC response for server/discover (id=1)")
+	}
+	if !got2 {
+		return fmt.Errorf("missing JSON-RPC response for view.read (id=2)")
+	}
+	return nil
+}
+
+func jsonRPCIDEquals(v any, want int) bool {
+	n, ok := v.(float64)
+	return ok && n == float64(want)
+}
+
+func formatJSONRPCError(v any) string {
+	if m, ok := v.(map[string]any); ok {
+		if msg, ok := m["message"].(string); ok && strings.TrimSpace(msg) != "" {
+			return msg
+		}
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Sprint(v)
+	}
+	return string(b)
 }
 
 func doctorPucaAvailable(cmd *cobra.Command, options *globalOptions) bool {

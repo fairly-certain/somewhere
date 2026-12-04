@@ -408,3 +408,176 @@ func TestFindDevScriptUpward(t *testing.T) {
 		t.Fatal("expected findDevScriptUpward to return false outside a Forge checkout")
 	}
 }
+
+func setupDevExecFakeForged(t *testing.T) *fakeForged {
+	t.Helper()
+	f := setupComputeFakeForged(t)
+	f.capabilities = append(f.capabilities, capability.MachineCreateV1, capability.MachineExecV1)
+	props := f.document["properties"].(map[string]any)
+	for _, k := range []string{"machine", "host", "cwd", "dir", "stdin", "env", "tty", "cols", "rows", "instance", "provider", "name"} {
+		props[k] = map[string]any{"type": "string"}
+	}
+	props["argv"] = map[string]any{"type": "array"}
+	digest, err := kernel.DigestOf(f.document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.schema = string(digest)
+	return f
+}
+
+func opArgsMap(op *contract.Operation) map[string]any {
+	if op == nil || op.Arguments == nil {
+		return nil
+	}
+	return *op.Arguments
+}
+
+func TestDevDefaultRepoDirAndRemotePathExpansion(t *testing.T) {
+	// 1. Unit assertions on defaultDevRepoDir and shellQuoteRemotePath.
+	if got := defaultDevRepoDir("/tmp/My_Repo 123"); got != "~/workspace/my-repo-123" {
+		t.Fatalf("defaultDevRepoDir = %q, want ~/workspace/my-repo-123", got)
+	}
+	if got := defaultDevRepoDir("/home/user/somewhere"); got != "~/workspace/somewhere" {
+		t.Fatalf("defaultDevRepoDir(somewhere) = %q, want ~/workspace/somewhere", got)
+	}
+	if got := shellQuoteRemotePath("~/workspace/my-repo"); got != `"$HOME/"'workspace/my-repo'` {
+		t.Fatalf("shellQuoteRemotePath(~/workspace/my-repo) = %q", got)
+	}
+	if got := shellQuoteRemotePath("~/workspace/a'b;$(id)"); got != `"$HOME/"'workspace/a'\''b;$(id)'` {
+		t.Fatalf("shellQuoteRemotePath(injection) = %q", got)
+	}
+	if got := shellQuoteRemotePath("~"); got != `"$HOME"` {
+		t.Fatalf("shellQuoteRemotePath(~) = %q", got)
+	}
+	if got := shellQuoteRemotePath("/workspace/custom"); got != `'/workspace/custom'` {
+		t.Fatalf("shellQuoteRemotePath(/workspace/custom) = %q", got)
+	}
+
+	// 2. End-to-end dev up + dev exec + dev run verify non-root default dir and "$HOME/" expansion.
+	parent := t.TempDir()
+	repoDir := filepath.Join(parent, "Lazy_Probe")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"config", "user.email", "test@local"},
+		{"config", "user.name", "test"},
+	} {
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "README.md"}, {"commit", "-qm", "init"}} {
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	t.Chdir(repoDir)
+
+	f := setupDevExecFakeForged(t)
+	var execArgvs [][]string
+	var execDirs []string
+	f.flatResult = func(op *contract.Operation) (map[string]any, bool) {
+		args := opArgsMap(op)
+		switch op.Capability {
+		case capability.MachineCreateV1:
+			return map[string]any{"machine": args["machine"], "state": "running"}, true
+		case capability.MachineExecV1:
+			if rawArgv, ok := args["argv"].([]any); ok {
+				argv := make([]string, 0, len(rawArgv))
+				for _, item := range rawArgv {
+					if s, ok := item.(string); ok {
+						argv = append(argv, s)
+					}
+				}
+				execArgvs = append(execArgvs, argv)
+			}
+			dir, _ := args["dir"].(string)
+			execDirs = append(execDirs, dir)
+			return map[string]any{"machine": args["machine"], "status": 0, "stdout": "ok\n"}, true
+		}
+		return nil, false
+	}
+
+	stdout, stderr, err := runCLIWithFake(t, f, &devHybridRunner{}, "dev", "up", "--provider", "boat", "--name", "probe1")
+	if err != nil {
+		t.Fatalf("dev up failed: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+	}
+	if len(execArgvs) != 1 {
+		t.Fatalf("expected 1 sync exec call during dev up, got %d: %v", len(execArgvs), execArgvs)
+	}
+	syncScript := strings.Join(execArgvs[0], " ")
+	wantQuoted := `"$HOME/"'workspace/lazy-probe'`
+	if !strings.Contains(syncScript, "mkdir -p "+wantQuoted) || !strings.Contains(syncScript, "-C "+wantQuoted) {
+		t.Fatalf("expected sync script to expand ~/ via $HOME, got: %s", syncScript)
+	}
+	if strings.Contains(syncScript, "/workspace/somewhere") || strings.Contains(syncScript, "'~/") {
+		t.Fatalf("sync script must not hardcode /workspace/somewhere or single-quote ~/: %s", syncScript)
+	}
+
+	st, bound, err := loadDevState(filepath.Join(repoDir, ".git", devStateFileName))
+	if err != nil || !bound || st.RepoDir != "~/workspace/lazy-probe" {
+		t.Fatalf("unexpected saved dev state: bound=%v st=%+v err=%v", bound, st, err)
+	}
+
+	stdout, stderr, err = runCLIWithFake(t, f, &devHybridRunner{}, "dev", "exec", "--", "go", "test", "./...")
+	if err != nil {
+		t.Fatalf("dev exec failed: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+	}
+	if len(execArgvs) != 2 {
+		t.Fatalf("expected 2 total exec calls after dev exec, got %d", len(execArgvs))
+	}
+	if execDirs[1] != "" {
+		t.Fatalf("dev exec must not pass literal ~/ in dir field, got %q", execDirs[1])
+	}
+	execScript := strings.Join(execArgvs[1], " ")
+	if !strings.Contains(execScript, "cd "+wantQuoted+` && exec "$@"`) {
+		t.Fatalf("expected dev exec to cd via $HOME expansion, got: %s", execScript)
+	}
+}
+
+func TestDevUpRollsBackSandboxOnInitialSyncFailure(t *testing.T) {
+	repoDir, _ := initDevTestRepo(t)
+	t.Chdir(repoDir)
+
+	f := setupDevExecFakeForged(t)
+	var deletedTargets []map[string]any
+	f.flatResult = func(op *contract.Operation) (map[string]any, bool) {
+		args := opArgsMap(op)
+		switch op.Capability {
+		case capability.MachineCreateV1:
+			return map[string]any{"machine": args["machine"], "state": "running"}, true
+		case capability.MachineExecV1:
+			return map[string]any{
+				"machine": args["machine"],
+				"status":  1,
+				"stderr":  "mkdir: cannot create directory '/workspace': Permission denied\n",
+			}, true
+		case capability.MachineDeleteV1:
+			deletedTargets = append(deletedTargets, args)
+			return map[string]any{"deleted": true}, true
+		}
+		return nil, false
+	}
+
+	_, _, err := runCLIWithFake(t, f, &devHybridRunner{}, "dev", "up", "--provider", "boat", "--name", "orphan-guard")
+	if errorCode(err) != "SW_DEV_SYNC_FAILED" {
+		t.Fatalf("expected SW_DEV_SYNC_FAILED, got err=%v", err)
+	}
+	if len(deletedTargets) != 1 {
+		t.Fatalf("expected 1 machine.delete.v1 rollback call, got %d: %+v", len(deletedTargets), deletedTargets)
+	}
+	if deletedTargets[0]["machine"] != "boat/orphan-guard" || deletedTargets[0]["force"] != true {
+		t.Fatalf("unexpected rollback delete args: %+v", deletedTargets[0])
+	}
+	if _, statErr := os.Stat(filepath.Join(repoDir, ".git", devStateFileName)); !os.IsNotExist(statErr) {
+		t.Fatalf("dev state file must not be written when initial sync fails (statErr=%v)", statErr)
+	}
+}

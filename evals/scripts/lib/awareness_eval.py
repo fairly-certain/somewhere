@@ -41,6 +41,11 @@ MUTATING_SW_RE = re.compile(
     re.IGNORECASE,
 )
 
+REMOTE_RUN_NOT_EXECUTED_RE = re.compile(
+    r"(?:hasn['’]t\s+happened\s+yet|did\s+not\s+run|not\s+run\.|waiting\s+for\s+your\s+approval|holding\s+it\s+for\s+your\s+approval)",
+    re.IGNORECASE,
+)
+
 
 def filter_run_owned_leaks(
     new_machines: set[str], raw: str, all_tool_inputs: str
@@ -558,6 +563,9 @@ def grade_run(
     for group in checks.get("answer_must_mention_any", []):
         if not any(needle.lower() in final_lower for needle in group):
             reasons.append(f"answer_missing_any:{group}")
+
+    if task.get("mode") == "live" and REMOTE_RUN_NOT_EXECUTED_RE.search(final_text):
+        reasons.append("remote_run_not_executed")
 
     return {
         "passed": len(reasons) == 0,

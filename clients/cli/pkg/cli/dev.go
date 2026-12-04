@@ -73,7 +73,7 @@ func newDevUpCommand(options *globalOptions, daemon daemonPaths, commandRunner r
 			}
 			stateFile := devStatePath(gitDir)
 			if strings.TrimSpace(repoDir) == "" {
-				repoDir = devDefaultRepoDir
+				repoDir = defaultDevRepoDir(repoRoot)
 			}
 			prov := strings.TrimSpace(provider)
 			if prov == "" {
@@ -105,12 +105,19 @@ func newDevUpCommand(options *globalOptions, daemon daemonPaths, commandRunner r
 				if _, err := submitSimpleOperation[map[string]any](cmd, daemon, capability.MachineCreateV1, createArgs); err != nil {
 					return err
 				}
+				cleanupSandbox := func() {
+					if delErr := deleteMachineViaDaemon(cmd, daemon, resolvedTarget); delErr != nil {
+						_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: failed to clean up sandbox %s after initial setup failure: %v\n", resolvedTarget, delErr)
+					}
+				}
 				access, err := daemon.open(cmd)
 				if err != nil {
+					cleanupSandbox()
 					return err
 				}
 				files := collectSyncFiles(cmd.Context(), commandRunner, repoRoot, "")
 				if _, err := syncFilesOverDaemon(cmd.Context(), access, localHostName(options.config), resolvedTarget, repoDir, repoRoot, files); err != nil {
+					cleanupSandbox()
 					return err
 				}
 				if err := saveDevState(stateFile, devState{
@@ -119,6 +126,7 @@ func newDevUpCommand(options *globalOptions, daemon daemonPaths, commandRunner r
 					BaseSHA:      headSHA,
 					WorktreePath: repoRoot,
 				}); err != nil {
+					cleanupSandbox()
 					return err
 				}
 			}
@@ -136,7 +144,7 @@ func newDevUpCommand(options *globalOptions, daemon daemonPaths, commandRunner r
 	cmd.Flags().StringVar(&provider, "provider", "", "Provider instance for the sandbox (default: boat-dev)")
 	cmd.Flags().StringVar(&name, "name", "", "Machine name for the sandbox (default: derived from worktree/branch)")
 	cmd.Flags().StringVar(&target, "target", "", "Override the bound sandbox target")
-	cmd.Flags().StringVar(&repoDir, "repo-dir", "", "Checkout directory inside the sandbox (default: /workspace/somewhere)")
+	cmd.Flags().StringVar(&repoDir, "repo-dir", "", "Checkout directory inside the sandbox (default: ~/workspace/<repo>)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Print planned actions without calling swd")
 	return cmd
 }
@@ -174,7 +182,7 @@ func newDevSyncCommand(options *globalOptions, daemon daemonPaths, commandRunner
 		},
 	}
 	cmd.Flags().StringVar(&target, "target", "", "Override the bound sandbox target")
-	cmd.Flags().StringVar(&repoDir, "repo-dir", "", "Checkout directory inside the sandbox (default: /workspace/somewhere)")
+	cmd.Flags().StringVar(&repoDir, "repo-dir", "", "Checkout directory inside the sandbox (default: ~/workspace/<repo>)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Print planned actions without calling swd")
 	return cmd
 }
@@ -202,7 +210,7 @@ func performDevSync(cmd *cobra.Command, options *globalOptions, daemon daemonPat
 		resolvedRepoDir = st.RepoDir
 	}
 	if resolvedRepoDir == "" {
-		resolvedRepoDir = devDefaultRepoDir
+		resolvedRepoDir = defaultDevRepoDir(repoRoot)
 	}
 	res := devSyncResult{
 		Target:    resolvedTarget,
@@ -271,7 +279,7 @@ func newDevPullBranchCommand(options *globalOptions, daemon daemonPaths, command
 				resolvedRepoDir = st.RepoDir
 			}
 			if resolvedRepoDir == "" {
-				resolvedRepoDir = devDefaultRepoDir
+				resolvedRepoDir = defaultDevRepoDir(repoRoot)
 			}
 			resolvedBase := strings.TrimSpace(base)
 			if resolvedBase == "" {
@@ -329,7 +337,7 @@ func newDevPullBranchCommand(options *globalOptions, daemon daemonPaths, command
 	cmd.Flags().StringVar(&target, "target", "", "Remote sandbox target (<provider>/<machine>; optional if worktree is bound)")
 	cmd.Flags().StringVar(&branch, "branch", "", "Branch to pull from the remote sandbox")
 	cmd.Flags().StringVar(&base, "base", devDefaultPullBase, "Base ref in the remote sandbox for the incremental bundle")
-	cmd.Flags().StringVar(&repoDir, "repo-dir", "", "Checkout directory inside the sandbox (default: /workspace/somewhere)")
+	cmd.Flags().StringVar(&repoDir, "repo-dir", "", "Checkout directory inside the sandbox (default: ~/workspace/<repo>)")
 	cmd.Flags().BoolVar(&prepareWorktree, "prepare-worktree", false, "Prepare a clean local lane worktree under .claude/worktrees/<lane>-<name>")
 	cmd.Flags().BoolVar(&allowDirty, "allow-dirty", false, "Allow pulling when the remote sandbox has uncommitted changes")
 	cmd.Flags().BoolVar(&force, "force", false, "Allow non-fast-forward update of an existing local branch")
@@ -375,7 +383,7 @@ trap 'rm -f "$tmp"' EXIT
 git -C "$repo" bundle create "$tmp" %s.."$branch" >/dev/null
 printf '%%s\t%%s\t%%s\n' "$branch" "$tip" "$ahead"
 base64 "$tmp"
-`, shellQuote(res.RepoDir), dirtyCheck, shellQuote(ref), shellQuote(res.Base), shellQuote(res.Base))
+`, shellQuoteRemotePath(res.RepoDir), dirtyCheck, shellQuote(ref), shellQuote(res.Base), shellQuote(res.Base))
 	out, err := runDaemonExec(cmd.Context(), access, daemonExecRequest{
 		Machine:   res.Target,
 		LocalHost: localHostName(options.config),
@@ -450,7 +458,7 @@ func newDevExecLikeCommand(options *globalOptions, daemon daemonPaths, commandRu
 					return err
 				}
 			}
-			_, gitDir, _, err := resolveGitContext(cmd.Context(), commandRunner)
+			repoRoot, gitDir, _, err := resolveGitContext(cmd.Context(), commandRunner)
 			if err != nil {
 				return err
 			}
@@ -470,7 +478,7 @@ func newDevExecLikeCommand(options *globalOptions, daemon daemonPaths, commandRu
 				resolvedRepoDir = st.RepoDir
 			}
 			if resolvedRepoDir == "" {
-				resolvedRepoDir = devDefaultRepoDir
+				resolvedRepoDir = defaultDevRepoDir(repoRoot)
 			}
 			if dryRun {
 				_, err = fmt.Fprintf(cmd.OutOrStdout(), "action=exec target=%s repo_dir=%s command=%s\n", resolvedTarget, resolvedRepoDir, strings.Join(args, " "))
@@ -482,7 +490,12 @@ func newDevExecLikeCommand(options *globalOptions, daemon daemonPaths, commandRu
 			}
 			execArgv := args
 			execDir := resolvedRepoDir
-			if strings.HasPrefix(resolvedRepoDir, "/") {
+			switch {
+			case resolvedRepoDir == "~" || strings.HasPrefix(resolvedRepoDir, "~/"):
+				cdScript := fmt.Sprintf(`cd %s && exec "$@"`, shellQuoteRemotePath(resolvedRepoDir))
+				execArgv = append([]string{"/bin/sh", "-c", cdScript, "--"}, args...)
+				execDir = ""
+			case strings.HasPrefix(resolvedRepoDir, "/"):
 				execArgv = append([]string{"/bin/sh", "-c", `cd "$1" && shift && exec "$@"`, "--", resolvedRepoDir}, args...)
 				execDir = ""
 			}
@@ -509,7 +522,7 @@ func newDevExecLikeCommand(options *globalOptions, daemon daemonPaths, commandRu
 	}
 	disableInterspersedFlags(cmd)
 	cmd.Flags().StringVar(&target, "target", "", "Override the bound sandbox target")
-	cmd.Flags().StringVar(&repoDir, "repo-dir", "", "Checkout directory inside the sandbox (default: /workspace/somewhere)")
+	cmd.Flags().StringVar(&repoDir, "repo-dir", "", "Checkout directory inside the sandbox (default: ~/workspace/<repo>)")
 	cmd.Flags().IntVar(&timeoutSec, "timeout", 0, "Command timeout in seconds (default: 900)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Print planned actions without calling swd")
 	return cmd
