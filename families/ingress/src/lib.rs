@@ -212,74 +212,24 @@ pub fn register(
     settings: Settings,
     runtime: Arc<dyn IngressRuntime>,
 ) -> Result<(), RegisterError> {
-    register_inner(
-        composer, settings, runtime, false, false, false, false, false,
-    )
+    register_inner(composer, settings, runtime, false)
 }
 
-/// Registers one-shot `ingress.observe.v1`, recurring `ingress.poll.v1`, `ingress.pin.v1`,
-/// `ingress.unpin.v1`, and the `endpoints` View over `runtime`.
-pub fn register_with_poll(
-    composer: &mut Composer,
-    settings: Settings,
-    runtime: Arc<dyn IngressRuntime>,
-) -> Result<(), RegisterError> {
-    register_inner(
-        composer, settings, runtime, true, false, false, false, false,
-    )
-}
-
-/// Registers the Phase 3A ingress family — including `ingress.share.v1`,
-/// `ingress.revoke.v1`, recurring `ingress.shares.sweep.v1`, and the `shares` View.
-pub fn register_with_shares(
-    composer: &mut Composer,
-    settings: Settings,
-    runtime: Arc<dyn IngressRuntime>,
-) -> Result<(), RegisterError> {
-    register_inner(composer, settings, runtime, true, true, false, false, false)
-}
-
-/// Registers the Phase 3B ingress family — adding the `ingress.fork-share.v1` composite.
-pub fn register_with_fork_share(
-    composer: &mut Composer,
-    settings: Settings,
-    runtime: Arc<dyn IngressRuntime>,
-) -> Result<(), RegisterError> {
-    register_inner(composer, settings, runtime, true, true, true, false, false)
-}
-
-/// Registers the full Phase 3B + 4A ingress family — adding `ingress.fork-share.undo.v1`
-/// compensation, `ingress.grant.v1`, `ingress.grant.revoke.v1`, recurring `ingress.grants.sweep.v1`,
-/// and the `grants` View.
-pub fn register_with_grants(
-    composer: &mut Composer,
-    settings: Settings,
-    runtime: Arc<dyn IngressRuntime>,
-) -> Result<(), RegisterError> {
-    register_inner(composer, settings, runtime, true, true, true, true, false)
-}
-
-/// Registers the full Phase 3B + 4A + 4B ingress family — adding dev SSO / persona switching
-/// (`ingress.personas.observe.v1`, `ingress.persona.set.v1`, `ingress.persona.clear.v1`, and the
-/// `personas` View).
+/// Registers the full ingress family — `endpoints`, `shares`, `grants`, and `personas` Views plus
+/// all observe/poll/pin/share/fork-share/grant/persona capabilities and recurring sweepers.
 pub fn register_with_personas(
     composer: &mut Composer,
     settings: Settings,
     runtime: Arc<dyn IngressRuntime>,
 ) -> Result<(), RegisterError> {
-    register_inner(composer, settings, runtime, true, true, true, true, true)
+    register_inner(composer, settings, runtime, true)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn register_inner(
     composer: &mut Composer,
     settings: Settings,
     runtime: Arc<dyn IngressRuntime>,
-    with_poll: bool,
-    with_shares: bool,
-    with_fork_share: bool,
-    with_grants: bool,
-    with_personas: bool,
+    full: bool,
 ) -> Result<(), RegisterError> {
     composer.adapter(ADAPTER);
     composer.capability(complete(
@@ -315,7 +265,7 @@ fn register_inner(
         }),
     )?);
     let mut updates = Vec::new();
-    if with_poll {
+    if full {
         // Recurring background observer started once by the daemon via `composer.follow`.
         composer.capability(complete(
             declare(
@@ -362,7 +312,7 @@ fn register_inner(
         index: None,
         partition: Default::default(),
     });
-    if with_shares {
+    if full {
         composer.capability(complete(
             declare(
                 share_verbs::Share {
@@ -431,45 +381,35 @@ fn register_inner(
             index: None,
             partition: Default::default(),
         });
-        if with_fork_share {
-            let undo_comp = if with_grants {
-                composer.capability(complete(
-                    declare(fork_share::ForkShareUndo, ADAPTER).options(|o| {
-                        o.timeout = SignedDuration::from_mins(2);
-                        o.composite = Some(Composite {
-                            plan: Arc::new(fork_share::undo_plan),
-                            policy: WaitPolicy::AllSettled,
-                            cleanup: None,
-                        });
-                    }),
-                )?);
-                Some(Compensation {
-                    capability: name(FORK_SHARE_UNDO)?,
-                    reverse: Arc::new(fork_share::reverse_fork_share),
-                })
-            } else {
-                None
-            };
-            composer.capability(complete(declare(fork_share::ForkShare, ADAPTER).options(
-                |o| {
-                    o.timeout = SignedDuration::from_mins(5);
-                    o.resource = Some("/machine".into());
-                    o.policy_facts = Some(share_policy_facts());
-                    o.publishes = vec![SHARES_VIEW.into(), VIEW.into(), "operation".into()];
-                    o.composite = Some(Composite {
-                        plan: Arc::new(fork_share::plan),
-                        policy: WaitPolicy::FailFast,
-                        cleanup: None,
-                    });
-                    o.compensation = undo_comp;
-                },
-            ))?);
-        }
-    }
-    if with_grants {
+        composer.capability(complete(
+            declare(fork_share::ForkShareUndo, ADAPTER).options(|o| {
+                o.timeout = SignedDuration::from_mins(2);
+                o.composite = Some(Composite {
+                    plan: Arc::new(fork_share::undo_plan),
+                    policy: WaitPolicy::AllSettled,
+                    cleanup: None,
+                });
+            }),
+        )?);
+        let undo_comp = Some(Compensation {
+            capability: name(FORK_SHARE_UNDO)?,
+            reverse: Arc::new(fork_share::reverse_fork_share),
+        });
+        composer.capability(complete(declare(fork_share::ForkShare, ADAPTER).options(
+            |o| {
+                o.timeout = SignedDuration::from_mins(5);
+                o.resource = Some("/machine".into());
+                o.policy_facts = Some(share_policy_facts());
+                o.publishes = vec![SHARES_VIEW.into(), VIEW.into(), "operation".into()];
+                o.composite = Some(Composite {
+                    plan: Arc::new(fork_share::plan),
+                    policy: WaitPolicy::FailFast,
+                    cleanup: None,
+                });
+                o.compensation = undo_comp;
+            },
+        ))?);
         register_grants(composer, settings, runtime.clone())?;
-    }
-    if with_personas {
         persona_verbs::register_personas(composer, runtime)?;
     }
     if settings.follow {
@@ -478,14 +418,12 @@ fn register_inner(
             capability: name(OBSERVE)?,
             arguments: json!({}),
         });
-        if with_poll {
+        if full {
             composer.follow(StartRead {
                 name: "ingress".into(),
                 capability: name(POLL)?,
                 arguments: json!({}),
             });
-        }
-        if with_shares {
             composer.follow(StartRead {
                 name: "ingress-shares-sweep".into(),
                 capability: name(SHARES_SWEEP)?,
@@ -829,7 +767,7 @@ mod tests {
     fn registers_capabilities_and_endpoints_view_cleanly() {
         let mut composer = Composer::default();
         let runtime = Arc::new(FakeRuntime::new());
-        register_with_grants(&mut composer, Settings { follow: true }, runtime).unwrap();
+        register_with_personas(&mut composer, Settings { follow: true }, runtime).unwrap();
         assert_eq!(OBSERVE, "ingress.observe.v1");
         assert_eq!(POLL, "ingress.poll.v1");
         assert_eq!(PIN, "ingress.pin.v1");
