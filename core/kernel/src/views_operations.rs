@@ -23,7 +23,6 @@ const KNOWN_STATES: &[&str] = &[
     "accepted",
     "running",
     "waiting",
-    "cancelling",
     "completing",
     "succeeded",
     "failed",
