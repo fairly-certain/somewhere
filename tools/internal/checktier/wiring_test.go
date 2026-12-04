@@ -26,50 +26,71 @@ func wiringRepoRoot(t *testing.T) string {
 }
 
 // TestDockerSocketFallbackParity catches drift between `sw init` Docker socket discovery
-// (clients/cli/pkg/cli/init_cmd.go, interfaces lane) and `sw-kind-docker` socket resolution
-// (providers/compute/docker/src/socket.rs, providers lane). Caught after 89a9fdf added
-// Rancher Desktop (`~/.rd/docker.sock`) only in `sw init` without updating `sw-kind-docker`.
+// (clients/cli/pkg/cli/init_cmd.go, interfaces lane), `sw-kind-docker` socket resolution
+// (providers/compute/docker/src/socket.rs, providers lane), and host-side bundle confinement
+// (daemon/bundle/src/docker_socket.rs, core lane). Caught after 89a9fdf added Rancher Desktop
+// only in `sw init`, and after Linux/Darwin order drifted between Go and Rust (288ed52).
 func TestDockerSocketFallbackParity(t *testing.T) {
 	root := wiringRepoRoot(t)
 	initPath := filepath.Join(root, "clients", "cli", "pkg", "cli", "init_cmd.go")
 	rustPath := filepath.Join(root, "providers", "compute", "docker", "src", "socket.rs")
+	bundlePath := filepath.Join(root, "daemon", "bundle", "src", "docker_socket.rs")
 
-	initSockets := extractGoDockerFallbackSockets(t, initPath)
-	rustSockets := extractRustDockerFallbackSockets(t, rustPath)
-	if len(initSockets) == 0 {
-		t.Fatalf("found no Docker fallback sockets in %s", initPath)
-	}
-	if len(rustSockets) == 0 {
-		t.Fatalf("found no Docker fallback sockets in %s", rustPath)
-	}
+	linuxInit := extractGoDockerFallbackSockets(t, initPath, "dockerFallbackSocketsForLinux")
+	darwinInit := extractGoDockerFallbackSockets(t, initPath, "dockerFallbackSocketsForDarwin")
+	rustSockets := extractRustDockerFallbackSockets(t, rustPath, "pub fn socket_candidates(")
+	bundleSockets := extractRustDockerFallbackSockets(t, bundlePath, "pub fn docker_socket_candidates(")
 
-	var missing []string
-	for _, sock := range initSockets {
-		if !slices.Contains(rustSockets, sock) {
-			missing = append(missing, sock)
+	if len(linuxInit) == 0 || len(darwinInit) == 0 || len(rustSockets) == 0 || len(bundleSockets) == 0 {
+		t.Fatalf("empty Docker fallback socket list: linux=%v darwin=%v rust=%v bundle=%v", linuxInit, darwinInit, rustSockets, bundleSockets)
+	}
+	if !slices.Equal(linuxInit, rustSockets) {
+		t.Fatalf(
+			"Docker fallback socket parity broken on Linux: clients/cli/pkg/cli/init_cmd.go probes %v "+
+				"but providers/compute/docker/src/socket.rs probes %v; keep both lists and their priority order identical",
+			linuxInit, rustSockets,
+		)
+	}
+	var expectedDarwin []string
+	for _, s := range rustSockets {
+		if s != "docker.sock" {
+			expectedDarwin = append(expectedDarwin, s)
 		}
 	}
-	if len(missing) > 0 {
+	if !slices.Equal(darwinInit, expectedDarwin) {
 		t.Fatalf(
-			"Docker fallback socket parity broken: clients/cli/pkg/cli/init_cmd.go discovers %v "+
-				"but providers/compute/docker/src/socket.rs (socket_candidates) only probes %v; "+
-				"update both lanes so `sw init` never advertises a socket `sw-kind-docker` cannot connect to",
-			missing, rustSockets,
+			"Docker fallback socket parity broken on Darwin: clients/cli/pkg/cli/init_cmd.go probes %v "+
+				"but providers/compute/docker/src/socket.rs probes %v; keep both lists and their priority order identical",
+			darwinInit, expectedDarwin,
+		)
+	}
+	if !slices.Equal(bundleSockets, rustSockets) {
+		t.Fatalf(
+			"Docker fallback socket parity broken between core and provider: daemon/bundle/src/docker_socket.rs probes %v "+
+				"but providers/compute/docker/src/socket.rs probes %v; keep both lists and their priority order identical",
+			bundleSockets, rustSockets,
 		)
 	}
 }
 
-func extractGoDockerFallbackSockets(t *testing.T, path string) []string {
+func extractGoDockerFallbackSockets(t *testing.T, path, fnName string) []string {
 	t.Helper()
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, path, nil, 0)
 	if err != nil {
 		t.Fatalf("parse %s: %v", path, err)
 	}
+	var out []string
 	seen := map[string]bool{}
+	add := func(s string) {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || (fn.Name.Name != "dockerFallbackSocketsForLinux" && fn.Name.Name != "dockerFallbackSocketsForDarwin") {
+		if !ok || fn.Name.Name != fnName {
 			continue
 		}
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
@@ -90,60 +111,56 @@ func extractGoDockerFallbackSockets(t *testing.T, path string) []string {
 				if len(parts) > 0 {
 					joined := strings.Join(parts, "/")
 					if strings.HasSuffix(joined, "docker.sock") {
-						seen[joined] = true
+						add(joined)
 					}
 				}
 			case *ast.BasicLit:
 				if node.Kind == token.STRING {
 					if unquoted, err := strconv.Unquote(node.Value); err == nil && unquoted == "/var/run/docker.sock" {
-						seen[unquoted] = true
+						add(unquoted)
 					}
 				}
 			}
 			return true
 		})
 	}
-	out := make([]string, 0, len(seen))
-	for s := range seen {
-		out = append(out, s)
-	}
-	sort.Strings(out)
 	return out
 }
 
-func extractRustDockerFallbackSockets(t *testing.T, path string) []string {
+func extractRustDockerFallbackSockets(t *testing.T, path, signature string) []string {
 	t.Helper()
 	raw, err := os.ReadFile(path) // #nosec G304 -- repo-relative test input.
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)
 	}
 	src := string(raw)
-	start := strings.Index(src, "pub fn socket_candidates(")
+	start := strings.Index(src, signature)
 	if start < 0 {
-		t.Fatalf("could not locate pub fn socket_candidates in %s", path)
+		t.Fatalf("could not locate %s in %s", signature, path)
 	}
 	rest := src[start:]
 	end := strings.Index(rest, "\n}\n")
 	if end < 0 {
-		t.Fatalf("could not locate end of socket_candidates in %s", path)
+		t.Fatalf("could not locate end of %s in %s", signature, path)
 	}
 	body := rest[:end]
 
+	var out []string
 	seen := map[string]bool{}
-	joinRe := regexp.MustCompile(`\.join\("([^"]+)"\)`)
-	for _, match := range joinRe.FindAllStringSubmatch(body, -1) {
-		if strings.HasSuffix(match[1], "docker.sock") {
-			seen[match[1]] = true
+	add := func(s string) {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
 		}
 	}
-	if strings.Contains(body, "DEFAULT_SOCKET") || strings.Contains(body, "/var/run/docker.sock") {
-		seen["/var/run/docker.sock"] = true
+	tokenRe := regexp.MustCompile(`\.join\("([^"]*docker\.sock)"\)|PathBuf::from\((?:DEFAULT_(?:DOCKER_)?SOCKET|"/var/run/docker\.sock")\)`)
+	for _, match := range tokenRe.FindAllStringSubmatch(body, -1) {
+		if match[1] != "" {
+			add(match[1])
+		} else {
+			add("/var/run/docker.sock")
+		}
 	}
-	out := make([]string, 0, len(seen))
-	for s := range seen {
-		out = append(out, s)
-	}
-	sort.Strings(out)
 	return out
 }
 
