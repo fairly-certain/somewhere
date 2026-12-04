@@ -23,7 +23,7 @@ class AgentToolsTest(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.env = {key: value for key, value in os.environ.items()
-                    if key not in ("CODEX_HOME", "PI_CODING_AGENT_DIR", "XDG_CONFIG_HOME", "SOMEWHERE_MCP_BINARY")}
+                    if key not in ("CODEX_HOME", "PI_CODING_AGENT_DIR", "XDG_CONFIG_HOME", "SOMEWHERE_MCP_BINARY", "SOMEWHERE_MCP_PROFILE")}
         self.env.update(HOME=str(self.home), PATH=f"{self.bin}:{os.environ['PATH']}",
                         SOMEWHERE_CHROME_DEVTOOLS_MCP_VERSION="1.2.3")
         self.stub("npm", """
@@ -82,8 +82,10 @@ print(os.environ.get('MCP_VERSION', '1.2.3') if '--version' in sys.argv else jso
             servers = json.loads((self.home / relative).read_text())[key]
             self.assertIn(str(launcher), servers["chrome-devtools"]["command"])
             self.assertNotIn("forge", servers)
+            self.assertNotIn("somewhere", servers)
         codex_servers = tomllib.loads((self.home / ".codex/config.toml").read_text())["mcp_servers"]
         self.assertNotIn("forge", codex_servers)
+        self.assertNotIn("somewhere", codex_servers)
         # Runtime flags, browser discovery and forwarding are checked through the launcher.
         browser = self.home / ".cache/ms-playwright/chromium-999/chrome-linux64/chrome"
         browser.parent.mkdir(parents=True)
@@ -165,67 +167,86 @@ print(os.environ.get('MCP_VERSION', '1.2.3') if '--version' in sys.argv else jso
                 self.assertEqual(config.read_text(), source)
                 self.assertEqual(other.read_text(), '{"keep": true}\n')
 
-    def test_host_mode_registers_forge_mcp_across_all_clients_idempotently(self):
-        self.stub("forge", "import sys\n")
-        forge_bin = str(self.bin / "forge")
-        self.env["SOMEWHERE_MCP_BINARY"] = forge_bin
+    def test_host_mode_registers_somewhere_mcp_across_all_clients_idempotently(self):
+        self.stub("somewhere", "import sys\n")
+        sw_bin = str(self.bin / "somewhere")
+        self.env["SOMEWHERE_MCP_BINARY"] = sw_bin
 
-        (self.home / ".claude.json").write_text('{"theme": "dark", "mcpServers": {"other": {"command": "keep"}}}\n')
+        (self.home / ".claude.json").write_text(json.dumps({
+            "theme": "dark",
+            "mcpServers": {
+                "other": {"command": "keep"},
+                "forge": {"command": "/old/forge", "args": ["mcp", "serve"], "type": "stdio"},
+            },
+        }) + "\n")
         (self.home / ".pi/agent").mkdir(parents=True)
-        (self.home / ".pi/agent/mcp.json").write_text('{"mcpServers": {"other": {"command": "keep"}}}\n')
+        (self.home / ".pi/agent/mcp.json").write_text('{"mcpServers": {"other": {"command": "keep"}, "forge": {"command": "/usr/bin/my-foundry", "args": ["serve"]}}}\n')
         (self.home / ".omp/agent").mkdir(parents=True)
         (self.home / ".omp/agent/mcp.json").write_text('{"mcpServers": {"other": {"command": "keep"}}}\n')
         (self.home / ".config/opencode").mkdir(parents=True)
-        (self.home / ".config/opencode/opencode.json").write_text('{"model": "keep", "mcp": {"other": {"type": "local", "command": ["keep"]}}}\n')
+        (self.home / ".config/opencode/opencode.json").write_text(json.dumps({
+            "model": "keep",
+            "mcp": {
+                "other": {"type": "local", "command": ["keep"]},
+                "forge": {"type": "local", "command": ["/old/forge", "mcp", "serve"], "enabled": True},
+            },
+        }) + "\n")
         codex_config = self.home / ".codex/config.toml"
         codex_config.parent.mkdir(parents=True)
         codex_config.write_text(
             'model_reasoning_effort = "high"\n'
             '[mcp_servers.other]\ncommand = "keep"\nargs = []\n\n'
-            '[mcp_servers.forge]\n'
-            '# User disabled forge MCP locally.\n'
+            '[mcp_servers.forge]\ncommand = "/old/forge"\nargs = ["mcp", "serve"]\n\n'
+            '[mcp_servers.somewhere]\n'
+            '# User disabled somewhere MCP locally.\n'
             'enabled = false\n'
             'startup_timeout_sec = 45\n'
-            'command = "/old/forge"\n'
+            'command = "/old/somewhere"\n'
             'args = [\n  "old",\n]\n'
-            '[mcp_servers.forge.env]\nCUSTOM = "keep"\n\n'
+            '[mcp_servers.somewhere.env]\nCUSTOM = "keep"\n\n'
             '[mcp_servers.tail]\nurl = "https://example.test"\n'
         )
 
         result = self.run_sync()
-        self.assertIn(f"Forge MCP ({forge_bin} mcp serve)", result.stdout)
+        self.assertIn(f"Somewhere MCP ({sw_bin} mcp serve --profile coding)", result.stdout)
         launcher = str(self.home / ".local/bin/forge-chrome-devtools-mcp")
+        want_args = ["mcp", "serve", "--profile", "coding"]
 
         claude = json.loads((self.home / ".claude.json").read_text())
         self.assertEqual(claude["theme"], "dark")
         self.assertEqual(claude["mcpServers"]["other"], {"command": "keep"})
+        self.assertNotIn("forge", claude["mcpServers"])
         self.assertEqual(claude["mcpServers"]["chrome-devtools"], {"command": launcher, "args": [], "type": "stdio"})
-        self.assertEqual(claude["mcpServers"]["forge"], {"command": forge_bin, "args": ["mcp", "serve"], "type": "stdio"})
+        self.assertEqual(claude["mcpServers"]["somewhere"], {"command": sw_bin, "args": want_args, "type": "stdio"})
 
         pi = json.loads((self.home / ".pi/agent/mcp.json").read_text())
         self.assertEqual(pi["mcpServers"]["other"], {"command": "keep"})
-        self.assertEqual(pi["mcpServers"]["forge"], {"command": forge_bin, "args": ["mcp", "serve"]})
+        # Unrelated "forge" entry (not running `mcp serve`) must survive.
+        self.assertEqual(pi["mcpServers"]["forge"], {"command": "/usr/bin/my-foundry", "args": ["serve"]})
+        self.assertEqual(pi["mcpServers"]["somewhere"], {"command": sw_bin, "args": want_args})
 
         omp = json.loads((self.home / ".omp/agent/mcp.json").read_text())
         self.assertEqual(omp["mcpServers"]["other"], {"command": "keep"})
-        self.assertEqual(omp["mcpServers"]["forge"], {"command": forge_bin, "args": ["mcp", "serve"], "type": "stdio"})
+        self.assertEqual(omp["mcpServers"]["somewhere"], {"command": sw_bin, "args": want_args, "type": "stdio"})
 
         opencode = json.loads((self.home / ".config/opencode/opencode.json").read_text())
         self.assertEqual(opencode["model"], "keep")
         self.assertEqual(opencode["mcp"]["other"], {"type": "local", "command": ["keep"]})
+        self.assertNotIn("forge", opencode["mcp"])
         self.assertEqual(opencode["mcp"]["chrome-devtools"], {"type": "local", "command": [launcher], "enabled": True})
-        self.assertEqual(opencode["mcp"]["forge"], {"type": "local", "command": [forge_bin, "mcp", "serve"], "enabled": True})
+        self.assertEqual(opencode["mcp"]["somewhere"], {"type": "local", "command": [sw_bin, *want_args], "enabled": True})
 
         codex_text = codex_config.read_text()
-        self.assertIn("# User disabled forge MCP locally.\n", codex_text)
+        self.assertIn("# User disabled somewhere MCP locally.\n", codex_text)
         codex_parsed = tomllib.loads(codex_text)
         self.assertEqual(codex_parsed["model_reasoning_effort"], "high")
         self.assertEqual(codex_parsed["mcp_servers"]["other"], {"command": "keep", "args": []})
         self.assertEqual(codex_parsed["mcp_servers"]["tail"], {"url": "https://example.test"})
         self.assertEqual(codex_parsed["mcp_servers"]["chrome-devtools"], {"command": launcher, "args": []})
-        self.assertEqual(codex_parsed["mcp_servers"]["forge"], {
-            "command": forge_bin,
-            "args": ["mcp", "serve"],
+        self.assertNotIn("forge", codex_parsed["mcp_servers"])
+        self.assertEqual(codex_parsed["mcp_servers"]["somewhere"], {
+            "command": sw_bin,
+            "args": want_args,
             "enabled": False,
             "startup_timeout_sec": 45,
             "env": {"CUSTOM": "keep"},
@@ -251,45 +272,54 @@ print(os.environ.get('MCP_VERSION', '1.2.3') if '--version' in sys.argv else jso
         self.run_sync()
         self.assertEqual(codex_config.read_text(), first_codex)
 
-    def test_host_mode_rejects_invalid_forge_binary_and_inline_codex_without_writes(self):
-        self.stub("forge", "import sys\n")
-        forge_bin = str(self.bin / "forge")
+        # SOMEWHERE_MCP_PROFILE=all uses ["mcp", "serve"]; invalid profiles fail cleanly.
+        self.env["SOMEWHERE_MCP_PROFILE"] = "all"
+        self.run_sync()
+        claude_all = json.loads((self.home / ".claude.json").read_text())
+        self.assertEqual(claude_all["mcpServers"]["somewhere"]["args"], ["mcp", "serve"])
+        self.env["SOMEWHERE_MCP_PROFILE"] = "bogus"
+        self.run_sync(success=False)
+
+    def test_host_mode_rejects_invalid_somewhere_binary_and_inline_codex_without_writes(self):
+        self.stub("somewhere", "import sys\n")
+        sw_bin = str(self.bin / "somewhere")
         non_exec = self.root / "not-executable"
         non_exec.write_text("#!/bin/sh\n")
         non_exec.chmod(0o600)
         claude = self.home / ".claude.json"
         claude.write_text('{"keep": true}\n')
         for bad in (
-            "forge",
-            str(self.root / "missing-forge"),
+            "somewhere",
+            str(self.root / "missing-somewhere"),
             str(non_exec),
-            f"{forge_bin}\n",
-            f" {forge_bin}",
-            f"{forge_bin} ",
+            f"{sw_bin}\n",
+            f" {sw_bin}",
+            f"{sw_bin} ",
             "   ",
         ):
             with self.subTest(bad=bad):
                 self.env["SOMEWHERE_MCP_BINARY"] = bad
                 self.run_sync(success=False)
                 self.assertEqual(claude.read_text(), '{"keep": true}\n')
-        self.env["SOMEWHERE_MCP_BINARY"] = forge_bin
+        self.env["SOMEWHERE_MCP_BINARY"] = sw_bin
         codex_config = self.home / ".codex/config.toml"
         codex_config.parent.mkdir(parents=True, exist_ok=True)
-        inline_forge = '[mcp_servers]\nforge = { command = "old" }\n'
-        codex_config.write_text(inline_forge)
+        inline_somewhere = '[mcp_servers]\nsomewhere = { command = "old" }\n'
+        codex_config.write_text(inline_somewhere)
         self.run_sync(success=False)
-        self.assertEqual(codex_config.read_text(), inline_forge)
+        self.assertEqual(codex_config.read_text(), inline_somewhere)
         self.assertEqual(claude.read_text(), '{"keep": true}\n')
 
     def test_host_sync_runs_without_mise_when_node_and_npm_are_on_path(self):
         (self.bin / "mise").unlink()
         (self.bin / "python3").symlink_to(sys.executable)
-        self.stub("forge", "import sys\n")
-        self.env["SOMEWHERE_MCP_BINARY"] = str(self.bin / "forge")
+        self.stub("somewhere", "import sys\n")
+        self.env["SOMEWHERE_MCP_BINARY"] = str(self.bin / "somewhere")
         self.env["PATH"] = f"{self.bin}:/usr/bin:/bin"
         self.run_sync()
         claude = json.loads((self.home / ".claude.json").read_text())
-        self.assertEqual(claude["mcpServers"]["forge"]["command"], str(self.bin / "forge"))
+        self.assertEqual(claude["mcpServers"]["somewhere"]["command"], str(self.bin / "somewhere"))
+        self.assertEqual(claude["mcpServers"]["somewhere"]["args"], ["mcp", "serve", "--profile", "coding"])
 
     def test_with_offload_hook_installs_hook_and_registers_claude_idempotently(self):
         self.stub("forge", "import sys\n")

@@ -58,7 +58,7 @@ func TestHostAgentToolsSyncExecutionAndDryRun(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if result.Version != "1.2.3" || result.DryRun != scenario.dryRun || result.Launcher != filepath.Join(home, ".local/bin/forge-chrome-devtools-mcp") || result.ForgeBinary != wantForge {
+				if result.Version != "1.2.3" || result.DryRun != scenario.dryRun || result.Launcher != filepath.Join(home, ".local/bin/forge-chrome-devtools-mcp") || result.ForgeBinary != wantForge || result.MCPProfile != "coding" {
 					t.Fatalf("result=%+v wantForge=%q", result, wantForge)
 				}
 			}
@@ -74,8 +74,8 @@ func TestHostAgentToolsSyncExecutionAndDryRun(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(calls) != 1 || calls[0].Env["SOMEWHERE_CHROME_DEVTOOLS_MCP_VERSION"] != "1.2.3" || calls[0].Env["SOMEWHERE_MCP_BINARY"] != wantForge {
-				t.Fatalf("installer did not receive configured pin and forge binary: %+v", calls)
+			if len(calls) != 1 || calls[0].Env["SOMEWHERE_CHROME_DEVTOOLS_MCP_VERSION"] != "1.2.3" || calls[0].Env["SOMEWHERE_MCP_BINARY"] != wantForge || calls[0].Env["SOMEWHERE_MCP_PROFILE"] != "coding" {
+				t.Fatalf("installer did not receive configured pin, binary and mcp profile: %+v", calls)
 			}
 			if calls[0].Stdout != &stderr || calls[0].Stderr != &stderr {
 				t.Fatal("installer progress must not corrupt structured stdout")
@@ -283,5 +283,29 @@ func TestHostAgentToolsWithOffloadHookAndAssetParity(t *testing.T) {
 		if len(calls) != 1 || calls[0].Env["SOMEWHERE_WITH_OFFLOAD_HOOK"] != "1" {
 			t.Fatalf("expected SOMEWHERE_WITH_OFFLOAD_HOOK=1, got calls=%+v", calls)
 		}
+	}
+
+	// Verify --mcp-profile override and invalid profile rejection.
+	fake := &runner.Fake{}
+	var stdout bytes.Buffer
+	options := &globalOptions{format: output.JSON, config: config.Config{Toolchain: config.Toolchain{ChromeDevToolsMCP: "1.2.3"}}}
+	cmd := newHostSyncAgentTools(options, fake)
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&bytes.Buffer{})
+	cmd.SetArgs([]string{"--mcp-profile", "all"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("--mcp-profile all failed: %v", err)
+	}
+	calls, _ := fake.Snapshot()
+	if len(calls) != 1 || calls[0].Env["SOMEWHERE_MCP_PROFILE"] != "all" {
+		t.Fatalf("expected SOMEWHERE_MCP_PROFILE=all, got %+v", calls)
+	}
+
+	badCmd := newHostSyncAgentTools(options, &runner.Fake{})
+	badCmd.SetOut(&bytes.Buffer{})
+	badCmd.SetErr(&bytes.Buffer{})
+	badCmd.SetArgs([]string{"--mcp-profile", "invalid"})
+	if err := badCmd.Execute(); err == nil || !strings.Contains(err.Error(), "SW_MCP_PROFILE_INVALID") {
+		t.Fatalf("expected SW_MCP_PROFILE_INVALID, got %v", err)
 	}
 }

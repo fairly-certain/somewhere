@@ -88,8 +88,33 @@ def validate_forge_binary(raw):
         raise ValueError("SOMEWHERE_MCP_BINARY must not contain leading or trailing whitespace")
     path = Path(raw)
     if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
-        raise ValueError("SOMEWHERE_MCP_BINARY must be an absolute path to an executable forge binary")
+        raise ValueError("SOMEWHERE_MCP_BINARY must be an absolute path to an executable somewhere binary")
     return raw
+
+
+def validate_mcp_profile(raw):
+    profile = (raw or "").strip() or "coding"
+    if profile not in ("coding", "ops", "all"):
+        raise ValueError("SOMEWHERE_MCP_PROFILE must be coding, ops, or all")
+    return profile
+
+
+def mcp_server_args(profile):
+    if profile == "all":
+        return ["mcp", "serve"]
+    return ["mcp", "serve", "--profile", profile]
+
+
+def is_legacy_forge_mcp_entry(entry):
+    if not isinstance(entry, dict):
+        return False
+    cmd = entry.get("command")
+    if isinstance(cmd, list) and len(cmd) >= 3 and cmd[1] == "mcp" and cmd[2] == "serve":
+        return True
+    args = entry.get("args")
+    if isinstance(args, list) and len(args) >= 2 and args[0] == "mcp" and args[1] == "serve":
+        return True
+    return False
 
 
 def format_codex_value(key, value):
@@ -154,13 +179,17 @@ def update_codex_table(block, entry):
     return header + "".join(out)
 
 
-def codex_registration(source, entries):
+def codex_registration(source, entries, drop_legacy_forge=False):
     """Change only command and args in our dedicated TOML tables, checking the parsed result independently."""
     # `codex mcp add` rewrites the full MCP map, dropping unknown keys and defaults.
     before = tomllib.loads(source)
     servers = before.setdefault("mcp_servers", {})
     if not isinstance(servers, dict):
         raise ValueError("Codex mcp_servers must be a table")
+    remove_names = set()
+    if drop_legacy_forge and is_legacy_forge_mcp_entry(servers.get("forge")):
+        del servers["forge"]
+        remove_names.add("forge")
     managed = dict(entries)
     for name, entry in entries:
         existing = servers.get(name)
@@ -187,6 +216,11 @@ def codex_registration(source, entries):
     cursor = 0
     replaced = set()
     for index, (start, keys) in enumerate(headers):
+        if len(keys) >= 2 and keys[0] == "mcp_servers" and keys[1] in remove_names:
+            end = headers[index + 1][0] if index + 1 < len(headers) else len(source)
+            chunks.append(source[cursor:start])
+            cursor = end
+            continue
         if len(keys) != 2 or keys[0] != "mcp_servers" or keys[1] not in managed:
             continue
         name = keys[1]
@@ -291,6 +325,8 @@ def main(version):
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("MCP version must be an exact stable version (x.y.z)")
     forge_binary = validate_forge_binary(os.environ.get("SOMEWHERE_MCP_BINARY", ""))
+    mcp_profile = validate_mcp_profile(os.environ.get("SOMEWHERE_MCP_PROFILE", ""))
+    mcp_args = mcp_server_args(mcp_profile)
     with_offload_hook = os.environ.get("SOMEWHERE_WITH_OFFLOAD_HOOK", "").strip().lower() in ("1", "true", "yes")
     node = shutil.which("node")
     if not node or not shutil.which("npm"):
@@ -304,21 +340,21 @@ def main(version):
         opencode = opencode.with_suffix(".jsonc")
     claude_entries = {
         "chrome-devtools": {"command": str(launcher), "args": [], "type": "stdio"},
-        **({"forge": {"command": forge_binary, "args": ["mcp", "serve"], "type": "stdio"}} if forge_binary else {}),
+        **({"somewhere": {"command": forge_binary, "args": mcp_args, "type": "stdio"}} if forge_binary else {}),
     }
     definitions = [
         *((path, "mcpServers", claude_entries) for path in claude_config_paths()),
         (pi_home / "mcp.json", "mcpServers", {
             "chrome-devtools": {"command": str(launcher), "args": []},
-            **({"forge": {"command": forge_binary, "args": ["mcp", "serve"]}} if forge_binary else {}),
+            **({"somewhere": {"command": forge_binary, "args": mcp_args}} if forge_binary else {}),
         }),
         (HOME / ".omp/agent/mcp.json", "mcpServers", {
             "chrome-devtools": {"command": str(launcher), "args": [], "type": "stdio"},
-            **({"forge": {"command": forge_binary, "args": ["mcp", "serve"], "type": "stdio"}} if forge_binary else {}),
+            **({"somewhere": {"command": forge_binary, "args": mcp_args, "type": "stdio"}} if forge_binary else {}),
         }),
         (opencode, "mcp", {
             "chrome-devtools": {"type": "local", "command": [str(launcher)], "enabled": True},
-            **({"forge": {"type": "local", "command": [forge_binary, "mcp", "serve"], "enabled": True}} if forge_binary else {}),
+            **({"somewhere": {"type": "local", "command": [forge_binary, *mcp_args], "enabled": True}} if forge_binary else {}),
         }),
     ]
     updates = []
@@ -327,15 +363,17 @@ def main(version):
         servers = data.setdefault(key, {})
         if not isinstance(servers, dict):
             raise ValueError(f"{path}: {key} must be an object")
-        # Forge owns these registrations; other server definitions and client settings survive.
+        # Somewhere owns these registrations; other server definitions and client settings survive.
         for name, entry in managed_entries.items():
             servers[name] = entry
+        if forge_binary and is_legacy_forge_mcp_entry(servers.get("forge")):
+            del servers["forge"]
         updates.append((path, json.dumps(data, indent=2, ensure_ascii=False) + "\n"))
     codex_entries = [("chrome-devtools", {"command": str(launcher), "args": []})]
     if forge_binary:
-        codex_entries.append(("forge", {"command": forge_binary, "args": ["mcp", "serve"]}))
+        codex_entries.append(("somewhere", {"command": forge_binary, "args": mcp_args}))
     config = codex_home / "config.toml"
-    updates.append((config, codex_registration(config.read_text() if config.exists() else "", codex_entries)))
+    updates.append((config, codex_registration(config.read_text() if config.exists() else "", codex_entries, drop_legacy_forge=bool(forge_binary))))
     offload_hook_target = HOME / ".local/bin/sw-offload-hook"
     offload_hook_content = None
     if with_offload_hook:
@@ -374,7 +412,7 @@ def main(version):
     if offload_hook_content is not None:
         write_local(offload_hook_target, offload_hook_content, 0o755)
     if forge_binary:
-        print(f"Chrome DevTools MCP {version} and Forge MCP ({forge_binary} mcp serve): registered for Claude Code, Codex, OpenCode, pi and oh-my-pi")
+        print(f"Chrome DevTools MCP {version} and Somewhere MCP ({forge_binary} {' '.join(mcp_args)}): registered for Claude Code, Codex, OpenCode, pi and oh-my-pi")
     else:
         print(f"Chrome DevTools MCP {version}: registered for Claude Code, Codex, OpenCode, pi and oh-my-pi")
 
