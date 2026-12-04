@@ -135,6 +135,32 @@ pub(crate) fn configuration(instance: &Instance) -> Option<String> {
     })
 }
 
+/// Elastic sandbox concurrency multiplier used when a remote cloud provider declares
+/// concrete memory tiers (`economics.tiers`) without an explicit `placement.capacity_mib`
+/// or `quotas.active_sandboxes.limit`. Keeps ledger admission atomic while allowing
+/// multi-shard offloads on cloud providers such as Daytona and Modal out of the box.
+const DEFAULT_ELASTIC_CLOUD_SLOTS: u64 = 16;
+
+pub(crate) fn derived_cloud_capacity_mib(economics: Option<&ProviderEconomics>) -> Option<u64> {
+    let econ = economics?;
+    if econ.billing_model == sw_compute::BillingModel::LocalFree {
+        return None;
+    }
+    let max_tier_mib = econ
+        .tiers
+        .iter()
+        .filter(|t| t.available != Some(false))
+        .map(|t| t.memory_mib)
+        .filter(|&m| m > 0)
+        .max()?;
+    let slots = econ
+        .quotas
+        .as_ref()
+        .and_then(|q| q.active_sandboxes.as_ref())
+        .map_or(DEFAULT_ELASTIC_CLOUD_SLOTS, |w| w.limit);
+    Some(max_tier_mib.saturating_mul(slots))
+}
+
 async fn capacity_of(
     instance: &Instance,
     economics: Option<&ProviderEconomics>,
@@ -155,7 +181,7 @@ async fn capacity_of(
             .map(|hp| hp.mem_total_mib)
             .filter(|&mib| mib > 0);
     }
-    None
+    derived_cloud_capacity_mib(economics)
 }
 
 fn is_running_machine_row(row: &Value) -> bool {
@@ -820,5 +846,82 @@ mod tests {
                 .is_some_and(|d| d.contains("degraded") && d.contains("view store busy")),
             "expected degraded note, got {detail:?}"
         );
+    }
+
+    #[test]
+    fn derived_cloud_capacity_uses_available_tiers_and_active_sandbox_quotas() {
+        use sw_compute::{BillingModel, EconomicsSource, PriceTier, QuotaWindow, Quotas};
+
+        // None or LocalFree without host pressure remain unknown (None).
+        assert_eq!(derived_cloud_capacity_mib(None), None);
+        let local_free = ProviderEconomics::local_free(None);
+        assert_eq!(derived_cloud_capacity_mib(Some(&local_free)), None);
+
+        // IncludedPool (Boat-style) with tiers (one unavailable) and active_sandboxes quota.
+        let boat = ProviderEconomics {
+            currency: "USD".into(),
+            billing_model: BillingModel::IncludedPool,
+            source: EconomicsSource::Api,
+            as_of: None,
+            observed_at: None,
+            tiers: vec![
+                PriceTier {
+                    size: "small".into(),
+                    vcpu: 2,
+                    memory_mib: 4096,
+                    running_usd_per_hour: 0.018,
+                    stopped_usd_per_day: Some(0.0),
+                    available: Some(true),
+                    unavailable_reason: None,
+                },
+                PriceTier {
+                    size: "large".into(),
+                    vcpu: 8,
+                    memory_mib: 16384,
+                    running_usd_per_hour: 0.072,
+                    stopped_usd_per_day: Some(0.0),
+                    available: Some(true),
+                    unavailable_reason: None,
+                },
+                PriceTier {
+                    size: "xlarge".into(),
+                    vcpu: 16,
+                    memory_mib: 32768,
+                    running_usd_per_hour: 0.144,
+                    stopped_usd_per_day: Some(0.0),
+                    available: Some(false),
+                    unavailable_reason: Some("plan limit".into()),
+                },
+            ],
+            allowance: None,
+            quotas: Some(Quotas {
+                active_sandboxes: Some(QuotaWindow {
+                    used: 1,
+                    limit: 100,
+                    remaining: Some(99),
+                    overage_usd_per_unit: None,
+                }),
+                ..Quotas::default()
+            }),
+            data_locality: None,
+            notes: None,
+            account_scope: None,
+            server_ttl_exempt: false,
+        };
+        assert_eq!(derived_cloud_capacity_mib(Some(&boat)), Some(16384 * 100));
+
+        // Elastic PAYG provider (Daytona/Modal-style) with tiers and no slot limit uses DEFAULT_ELASTIC_CLOUD_SLOTS.
+        let mut elastic = boat.clone();
+        elastic.billing_model = BillingModel::Payg;
+        elastic.quotas = None;
+        assert_eq!(
+            derived_cloud_capacity_mib(Some(&elastic)),
+            Some(16384 * DEFAULT_ELASTIC_CLOUD_SLOTS)
+        );
+
+        // Empty tiers still stays unknown so bare fake providers continue to report capacity_unknown.
+        let mut bare = elastic.clone();
+        bare.tiers.clear();
+        assert_eq!(derived_cloud_capacity_mib(Some(&bare)), None);
     }
 }

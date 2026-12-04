@@ -111,6 +111,9 @@ fn advise_arguments(args: &OffloadRunArguments, cmd_head: Option<&str>) -> Value
     if let Some(mode) = args.mode {
         map.insert("mode".into(), json!(mode));
     }
+    if let Some(inst) = &args.instance {
+        map.insert("instance".into(), json!(inst));
+    }
     if let Some(allow) = args.allow_payg {
         map.insert("allow_payg".into(), json!(allow));
     }

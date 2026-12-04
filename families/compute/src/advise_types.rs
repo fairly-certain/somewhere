@@ -53,6 +53,8 @@ pub(crate) struct AdviseArguments {
     #[serde(default)]
     pub bound_target: Option<String>,
     #[serde(default)]
+    pub instance: Option<String>,
+    #[serde(default)]
     #[schemars(with = "AdviseMode")]
     pub mode: Option<AdviseMode>,
     #[serde(default)]
@@ -183,7 +185,7 @@ pub(crate) fn is_trivial_command(args: &AdviseArguments, cmd_head: &str) -> bool
     )
 }
 
-pub(crate) fn describe_args() -> [(&'static str, &'static str); 16] {
+pub(crate) fn describe_args() -> [(&'static str, &'static str); 17] {
     [
         ("workload", "Workload label (e.g. rust-check)."),
         ("command_class", "Classified command token."),
@@ -204,6 +206,7 @@ pub(crate) fn describe_args() -> [(&'static str, &'static str); 16] {
         ("region", "Region slug or prefix."),
         ("needs_vpn", "Requires corporate VPN."),
         ("bound_target", "Bound sandbox (<instance>/<machine>)."),
+        ("instance", "Explicit provider instance override."),
         ("mode", "auto, local, or remote."),
         ("allow_payg", "Allow PAYG spend (default false)."),
         ("budget_per_hour", "Max hourly spend."),

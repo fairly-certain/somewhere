@@ -2980,3 +2980,150 @@ async fn offload_cancel_drains_live_create_failed_delete_fails_closed_and_cleanu
         let _ = thread.join();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_providers_without_explicit_capacity_mib_are_plannable_and_honor_pinned_instance() {
+    use sw_compute::{PriceTier, QuotaWindow, Quotas};
+
+    let mut boat = included_pool_instance("boat");
+    boat.placement.capacity_mib = None;
+    boat.economics = Some(Arc::new(StaticEcon(ProviderEconomics {
+        currency: "USD".into(),
+        billing_model: BillingModel::IncludedPool,
+        source: EconomicsSource::Api,
+        as_of: None,
+        observed_at: Some("2026-11-28T00:00:00Z".into()),
+        tiers: vec![
+            PriceTier {
+                size: "default".into(),
+                vcpu: 4,
+                memory_mib: 8192,
+                running_usd_per_hour: 0.036,
+                stopped_usd_per_day: Some(0.0),
+                available: Some(true),
+                unavailable_reason: None,
+            },
+            PriceTier {
+                size: "large".into(),
+                vcpu: 8,
+                memory_mib: 16384,
+                running_usd_per_hour: 0.072,
+                stopped_usd_per_day: Some(0.0),
+                available: Some(true),
+                unavailable_reason: None,
+            },
+        ],
+        allowance: None,
+        quotas: Some(Quotas {
+            active_sandboxes: Some(QuotaWindow {
+                used: 0,
+                limit: 100,
+                remaining: Some(100),
+                overage_usd_per_unit: None,
+            }),
+            ..Quotas::default()
+        }),
+        account_scope: Some("scope-boat".into()),
+        server_ttl_exempt: false,
+        data_locality: None,
+        notes: None,
+    })));
+    let mut daytona = payg_instance("daytona", 0.067);
+    daytona.placement.capacity_mib = None;
+    daytona.economics = Some(Arc::new(StaticEcon(ProviderEconomics {
+        currency: "USD".into(),
+        billing_model: BillingModel::Payg,
+        source: EconomicsSource::ProviderDefault,
+        as_of: None,
+        observed_at: Some("2026-11-28T00:00:00Z".into()),
+        tiers: vec![PriceTier {
+            size: "large".into(),
+            vcpu: 4,
+            memory_mib: 8192,
+            running_usd_per_hour: 0.067,
+            stopped_usd_per_day: Some(0.0),
+            available: Some(true),
+            unavailable_reason: None,
+        }],
+        allowance: None,
+        quotas: None,
+        account_scope: Some("scope-daytona".into()),
+        server_ttl_exempt: false,
+        data_locality: None,
+        notes: None,
+    })));
+    let local = local_instance(PressureBand::Quiet);
+
+    let rig = open_rig(vec![local, boat, daytona], "local", None);
+    let d = &rig.daemon;
+    observe_providers(d, &["local", "boat", "daytona"]).await;
+
+    let run_advise = |intent_id: &'static str, args: Value| async move {
+        let op = accepted(d, person_intent(intent_id, "compute.advise.v1", args)).await;
+        let done = settled(d, op).await;
+        assert_eq!(
+            done.state,
+            sw_kernel::OperationState::Settled(Terminal::Succeeded),
+            "{done:?}"
+        );
+        Value::Object(done.result.expect("result").output)
+    };
+
+    // 1. Remote auto-routing selects Boat using derived cloud capacity (not capacity_unknown).
+    let remote = run_advise(
+        "cloud-cap-remote",
+        json!({
+            "command": "go test ./...",
+            "mode": "remote",
+        }),
+    )
+    .await;
+    assert_eq!(remote["decision"], "remote", "{remote}");
+    assert_eq!(remote["instance"], "boat", "{remote}");
+
+    // 2. Pinning --instance boat in auto mode (even on a trivial command) routes to boat, not local.
+    let pinned_boat = run_advise(
+        "cloud-cap-pinned-boat",
+        json!({
+            "command": "git status",
+            "instance": "boat",
+            "mode": "auto",
+        }),
+    )
+    .await;
+    assert_eq!(pinned_boat["decision"], "remote", "{pinned_boat}");
+    assert_eq!(pinned_boat["instance"], "boat", "{pinned_boat}");
+
+    // 3. Pinning PAYG instance without allow_payg asks for approval (not capacity_unknown).
+    let pinned_payg = run_advise(
+        "cloud-cap-pinned-payg",
+        json!({
+            "command": "go test ./...",
+            "instance": "daytona",
+            "allow_payg": false,
+        }),
+    )
+    .await;
+    assert_eq!(pinned_payg["decision"], "ask_approval", "{pinned_payg}");
+    assert_eq!(pinned_payg["instance"], "daytona", "{pinned_payg}");
+
+    // 4. Pinning an unknown instance refuses clearly instead of falling back to local.
+    let pinned_missing = run_advise(
+        "cloud-cap-pinned-missing",
+        json!({
+            "command": "go test ./...",
+            "instance": "does-not-exist",
+        }),
+    )
+    .await;
+    assert_eq!(pinned_missing["decision"], "refused", "{pinned_missing}");
+    assert!(
+        pinned_missing["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("does-not-exist")),
+        "{pinned_missing}"
+    );
+
+    rig.daemon.stop();
+    let _ = rig.thread.join();
+}

@@ -43,13 +43,21 @@ impl<'a> DecisionCtx<'a> {
         locality: Option<Locality>,
         prefer_remote: Option<bool>,
     ) -> Requirements {
+        let providers = self
+            .args
+            .instance
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|inst| vec![inst.to_owned()])
+            .unwrap_or_default();
         Requirements {
             architecture: None,
             memory_mib: self.memory_mib,
             persistence: None,
             isolation: None,
             capabilities: Vec::new(),
-            providers: Vec::new(),
+            providers,
             locality,
             budget_per_hour: self.args.budget_per_hour,
             residency: self.args.residency,

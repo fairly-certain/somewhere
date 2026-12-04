@@ -174,32 +174,66 @@ impl AdviseRead {
 }
 
 fn decide(ctx: &DecisionCtx<'_>, mode: AdviseMode) -> Result<AdviceMade, ComputeFailure> {
-    // 1. Reuse existing bound sandbox if healthy and matching constraints.
-    if let Some(advice) = ctx.try_reuse_bound(mode) {
+    let pinned = ctx
+        .args
+        .instance
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // 1. Reuse existing bound sandbox if healthy and matching constraints (unless another instance is pinned).
+    if pinned.is_none()
+        && let Some(advice) = ctx.try_reuse_bound(mode)
+    {
         return Ok(advice);
     }
 
-    // 2. Trivial < 15s commands short-circuit to local unless remote forced.
-    if let Some(advice) = ctx.try_trivial_local(mode) {
+    // 2. Trivial < 15s commands short-circuit to local unless remote or an explicit instance is forced.
+    if pinned.is_none()
+        && let Some(advice) = ctx.try_trivial_local(mode)
+    {
         return Ok(advice);
     }
 
-    // 3. Filter rows according to mode, then plan without silent PAYG fallback.
-    let scoped_rows: Vec<FleetProvider> = match mode {
-        AdviseMode::Local => ctx
-            .fleet_rows
-            .iter()
-            .filter(|r| is_local_row(&r.row))
-            .cloned()
-            .collect(),
-        AdviseMode::Remote => ctx
-            .fleet_rows
-            .iter()
-            .filter(|r| !is_local_row(&r.row))
-            .cloned()
-            .collect(),
-        AdviseMode::Auto => ctx.fleet_rows.to_vec(),
-    };
+    // 3. Filter rows according to mode (and explicit --instance override), then plan without silent PAYG fallback.
+    let scoped_rows: Vec<FleetProvider> = ctx
+        .fleet_rows
+        .iter()
+        .filter(|r| match mode {
+            AdviseMode::Local => is_local_row(&r.row),
+            AdviseMode::Remote => !is_local_row(&r.row),
+            AdviseMode::Auto => true,
+        })
+        .filter(|r| pinned.is_none_or(|inst| r.row.instance == inst))
+        .cloned()
+        .collect();
+    if let Some(inst) = pinned
+        && scoped_rows.is_empty()
+    {
+        return Ok(AdviceMade {
+            decision: "refused".into(),
+            instance: Some(inst.to_owned()),
+            owner: None,
+            billing_model: None,
+            account_scope: None,
+            estimated_hourly_usd: None,
+            estimated_cost_usd: None,
+            host_pressure: ctx.hp_summary.clone(),
+            reason: format!(
+                "Pinned provider instance {inst} is not configured or not eligible for mode {}.",
+                match mode {
+                    AdviseMode::Auto => "auto",
+                    AdviseMode::Local => "local",
+                    AdviseMode::Remote => "remote",
+                }
+            ),
+            needs_approval: false,
+            plan_digest: None,
+            fallback: None,
+            next_action: crate::PLAN.into(),
+            next_actions: vec![crate::PLAN.into(), "sw compute brief".into()],
+        });
+    }
     let prefer_remote = match mode {
         AdviseMode::Remote => Some(true),
         AdviseMode::Local => Some(false),
