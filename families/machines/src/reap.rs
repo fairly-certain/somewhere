@@ -404,53 +404,50 @@ impl Reap {
         served: &Served,
         machine: &str,
         resource: Resource,
-    ) -> Result<(bool, bool), EffectError> {
+    ) -> Result<(bool, bool, Option<String>, Option<u64>), EffectError> {
         let no_del = || {
             refused(
                 reason::SW_MACHINE_INSTANCE_UNKNOWN,
                 format!("the {id} instance deletes no machines"),
             )
         };
+        let (ext0, gen0) = (resource.external_id.clone(), Some(resource.generation.0));
         match &served.provisioning {
             Provisioning::Verbs(verbs) => {
                 let target = if resource.state == MachineState::Running {
                     let stopped = verbs.lifecycle.transition(op, stop_req(machine)).await?;
                     match verbs.listed(machine).await? {
-                        None => return Ok((true, false)),
-                        Some(listed)
-                            if matches!(
-                                listed.state,
-                                MachineState::Running | MachineState::Moving { .. }
-                            ) && matches!(
-                                stopped.resource.state,
-                                MachineState::Stopped | MachineState::Broken { .. }
-                            ) =>
+                        None => return Ok((true, false, ext0, gen0)),
+                        Some(l)
+                            if l.state != MachineState::Stopped
+                                && stopped.resource.state == MachineState::Stopped =>
                         {
                             stopped.resource
                         }
-                        Some(listed) => listed,
+                        Some(l) => l,
                     }
                 } else {
                     resource
                 };
+                let (ext, g) = (target.external_id.or(ext0), Some(target.generation.0));
                 let allocator = verbs.allocator.as_ref().ok_or_else(no_del)?;
                 let plan = allocator.plan(AllocationRequest::Delete {
                     id: target.id,
                     generation: target.generation,
                 })?;
                 match allocator.apply(op, plan).await {
-                    Ok(_) => Ok((true, false)),
+                    Ok(_) => Ok((true, false, ext, g)),
                     Err(ProviderError::Refused(r))
                         if r.reason == prov::SW_PROVIDER_TARGET_ABSENT =>
                     {
-                        Ok((false, true))
+                        Ok((false, true, ext, g))
                     }
                     Err(err) => Err(err.into()),
                 }
             }
             Provisioning::Program(program) => {
-                let deleted = program.delete(op, machine, true).await?;
-                Ok((deleted.deleted, !deleted.deleted))
+                let d = program.delete(op, machine, true).await?;
+                Ok((d.deleted, !d.deleted, ext0, gen0))
             }
             Provisioning::None => Err(no_del()),
         }
@@ -548,8 +545,8 @@ impl Verb for Reap {
             .unwrap_or_else(|| "local".to_owned());
 
         let mut effective_lease = requested_lease;
-        let (changed, already_absent, aliases) = match live {
-            None => (false, true, Vec::new()),
+        let (changed, already_absent, aliases, del_ext, del_gen) = match live {
+            None => (false, true, Vec::new(), None, None),
             Some(resource) => {
                 effective_lease = self.verify_live_guards(
                     &resource,
@@ -564,22 +561,22 @@ impl Verb for Reap {
                 }
                 match action {
                     ReapAction::Stop if resource.state == MachineState::Stopped => {
-                        (false, false, aliases)
+                        (false, false, aliases, None, None)
                     }
                     ReapAction::Stop => {
                         let lc = served.lifecycle.as_ref().ok_or_else(|| {
                             unknown(format!("the {id} instance transitions no machines"))
                         })?;
                         let done = lc.transition(&op, stop_req(&name.name)).await?;
-                        (done.changed, false, aliases)
+                        (done.changed, false, aliases, None, None)
                     }
                     ReapAction::Delete => {
                         self.instances
                             .stage_pending_context_aliases(&id, &qualified, &aliases)?;
-                        let (c, a) = self
+                        let (c, a, ext, g) = self
                             .delete_resource(&op, &id, served, &name.name, resource)
                             .await?;
-                        (c, a, aliases)
+                        (c, a, aliases, ext, g)
                     }
                 }
             }
@@ -591,10 +588,15 @@ impl Verb for Reap {
                 .await?;
             let mut refs: Vec<&str> = vec![qualified.as_str()];
             refs.extend(aliases.iter().map(String::as_str));
-            self.instances
-                .freshness
-                .tombstones
-                .record_deleted_with_aliases(id.as_str(), &name.name, &refs, now);
+            let ts = &self.instances.freshness.tombstones;
+            ts.record_deleted_incarnation(
+                id.as_str(),
+                &name.name,
+                &refs,
+                del_ext.as_deref(),
+                del_gen,
+                now,
+            );
         }
 
         let result = ReapResult {

@@ -6,20 +6,18 @@
 //! - **Tier 3**: per-`(instance, query)` runtime-agnostic async [`Singleflight`] coalescer.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, Waker};
 
 use jiff::Timestamp;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use sw_compose::{ActivityPhase, ActivitySink, OperationActivity};
-use sw_compute::{InventoryPage, InventoryQuery, MachineState, ProviderError};
+use sw_compute::{InventoryPage, MachineState, ProviderError};
 use sw_kernel_types::schedule::AdaptiveDelay;
 use sw_kernel_types::{OperationId, TerminalKind};
 
 use crate::row::MachineRow;
+pub use crate::singleflight::{InventoryFlightKey, Singleflight};
 use crate::tombstone::DeletionTombstones;
 
 /// Adaptive backoff schedule (seconds) while an instance has moving/in-flight resources.
@@ -186,7 +184,13 @@ impl MachineActivityStore {
         st.touch(instance, &bare, at);
         st.in_flight_by_op.insert(operation, tr.clone());
         st.in_flight_by_machine
-            .insert((instance.to_owned(), bare), tr);
+            .insert((instance.to_owned(), bare.clone()), tr);
+        drop(st);
+        if kind == TransitionKind::Creating
+            && let Some(tombstones) = &self.tombstones
+        {
+            tombstones.clear_resource(instance, &bare);
+        }
     }
 
     pub fn settle_transition(&self, operation: OperationId, terminal: TerminalKind, at: Timestamp) {
@@ -207,11 +211,18 @@ impl MachineActivityStore {
             removed
         };
         if let Some(tr) = removed
-            && tr.kind == TransitionKind::Deleting
             && terminal == TerminalKind::Succeeded
             && let Some(tombstones) = &self.tombstones
         {
-            tombstones.record_deleted(&tr.instance, &tr.machine, at);
+            match tr.kind {
+                TransitionKind::Deleting => {
+                    tombstones.record_deleted(&tr.instance, &tr.machine, at);
+                }
+                TransitionKind::Creating => {
+                    tombstones.clear_resource(&tr.instance, &tr.machine);
+                }
+                TransitionKind::Starting | TransitionKind::Stopping => {}
+            }
         }
     }
 
@@ -318,11 +329,18 @@ impl ActivitySink for MachineActivityStore {
                     self.settle_transition(event.operation, terminal, event.at);
                 } else if let Some((inst, machine)) = target {
                     self.record_activity(&inst, &machine, event.at);
-                    if transition == Some(TransitionKind::Deleting)
-                        && terminal == TerminalKind::Succeeded
+                    if terminal == TerminalKind::Succeeded
                         && let Some(tombstones) = &self.tombstones
                     {
-                        tombstones.record_deleted(&inst, &machine, event.at);
+                        match transition {
+                            Some(TransitionKind::Deleting) => {
+                                tombstones.record_deleted(&inst, &machine, event.at);
+                            }
+                            Some(TransitionKind::Creating) => {
+                                tombstones.clear_resource(&inst, &machine);
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -385,157 +403,6 @@ fn strip_ephemeral_fields(value: &mut Value) {
         }
         Value::Array(items) => items.iter_mut().for_each(strip_ephemeral_fields),
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
-    }
-}
-
-/// Normalized key for per-`(instance, query)` singleflight coalescing.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct InventoryFlightKey {
-    pub instance: String,
-    pub names: Vec<String>,
-    pub if_none_match: Option<String>,
-}
-
-impl InventoryFlightKey {
-    pub fn of(instance: &str, query: &InventoryQuery) -> Self {
-        let mut names = query.names.clone();
-        names.sort();
-        names.dedup();
-        Self {
-            instance: instance.to_owned(),
-            names,
-            if_none_match: query.if_none_match.clone(),
-        }
-    }
-}
-
-#[derive(Debug)]
-enum FlightSlot<V, E> {
-    Running { wakers: Vec<Waker> },
-    Done(Result<V, E>),
-    Aborted,
-}
-
-#[derive(Debug)]
-struct Flight<V, E>(Mutex<FlightSlot<V, E>>);
-
-impl<V, E> Flight<V, E> {
-    fn complete(&self, next: FlightSlot<V, E>) {
-        let wakers = match std::mem::replace(&mut *lock(&self.0), next) {
-            FlightSlot::Running { wakers } => wakers,
-            FlightSlot::Done(_) | FlightSlot::Aborted => Vec::new(),
-        };
-        for waker in wakers {
-            waker.wake();
-        }
-    }
-}
-
-struct LeaderGuard<'a, K: Ord + Clone, V, E> {
-    table: &'a Mutex<BTreeMap<K, Arc<Flight<V, E>>>>,
-    key: K,
-    flight: Arc<Flight<V, E>>,
-    completed: bool,
-}
-
-impl<K: Ord + Clone, V, E> Drop for LeaderGuard<'_, K, V, E> {
-    fn drop(&mut self) {
-        if !self.completed {
-            let mut map = lock(self.table);
-            if map
-                .get(&self.key)
-                .is_some_and(|e| Arc::ptr_eq(e, &self.flight))
-            {
-                map.remove(&self.key);
-            }
-            drop(map);
-            self.flight.complete(FlightSlot::Aborted);
-        }
-    }
-}
-
-struct WaitFlight<V, E>(Arc<Flight<V, E>>);
-
-impl<V: Clone, E: Clone> Future for WaitFlight<V, E> {
-    type Output = Option<Result<V, E>>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match &mut *lock(&self.0.0) {
-            FlightSlot::Running { wakers } => {
-                wakers.push(cx.waker().clone());
-                Poll::Pending
-            }
-            FlightSlot::Done(outcome) => Poll::Ready(Some(outcome.clone())),
-            FlightSlot::Aborted => Poll::Ready(None),
-        }
-    }
-}
-
-/// Runtime-agnostic async singleflight coalescer sharing 1 upstream call across N callers.
-#[derive(Debug)]
-pub struct Singleflight<K: Ord, V, E> {
-    in_flight: Mutex<BTreeMap<K, Arc<Flight<V, E>>>>,
-}
-
-impl<K: Ord, V, E> Default for Singleflight<K, V, E> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<K: Ord, V, E> Singleflight<K, V, E> {
-    pub fn new() -> Self {
-        Self {
-            in_flight: Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    pub async fn run<F, Fut>(&self, key: K, mut work: F) -> Result<V, E>
-    where
-        K: Clone,
-        V: Clone,
-        E: Clone,
-        F: FnMut() -> Fut,
-        Fut: Future<Output = Result<V, E>>,
-    {
-        loop {
-            let entry = {
-                let mut map = lock(&self.in_flight);
-                if let Some(existing) = map.get(&key) {
-                    Err(existing.clone())
-                } else {
-                    let flight = Arc::new(Flight(Mutex::new(FlightSlot::Running {
-                        wakers: Vec::new(),
-                    })));
-                    map.insert(key.clone(), flight.clone());
-                    Ok(flight)
-                }
-            };
-            match entry {
-                Ok(flight) => {
-                    let mut guard = LeaderGuard {
-                        table: &self.in_flight,
-                        key: key.clone(),
-                        flight: flight.clone(),
-                        completed: false,
-                    };
-                    let outcome = work().await;
-                    let mut map = lock(&self.in_flight);
-                    if map.get(&key).is_some_and(|e| Arc::ptr_eq(e, &flight)) {
-                        map.remove(&key);
-                    }
-                    drop(map);
-                    guard.completed = true;
-                    flight.complete(FlightSlot::Done(outcome.clone()));
-                    return outcome;
-                }
-                Err(existing) => {
-                    if let Some(outcome) = WaitFlight(existing).await {
-                        return outcome;
-                    }
-                }
-            }
-        }
     }
 }
 

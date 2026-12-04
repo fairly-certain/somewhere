@@ -456,6 +456,12 @@ impl<S> StageHandler<S> {
                 return Err(err);
             }
         };
+        if self.stage == Stage::Machine && resolved.request.operation == LifecycleKind::Create {
+            self.instances
+                .freshness
+                .tombstones
+                .clear_resource(resolved.instance.as_str(), &resolved.request.machine);
+        }
         record_created_context(&self.instances, self.stage, &resolved, call.context)?;
         Ok(resolved.ran(report).receipt())
     }

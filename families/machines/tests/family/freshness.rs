@@ -978,3 +978,138 @@ fn tier0_activity_store_tracks_all_capabilities_and_projects_in_flight_states() 
     });
     assert_ne!(store.last_activity("boat-dev", "dev-1"), Some(later));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_then_immediate_recreate_same_name_appears_immediately_without_tombstone_suppression()
+ {
+    let t0: Timestamp = "2026-12-04T01:00:00Z".parse().expect("ts");
+    let mut initial = make_resource("recreate-1", MachineState::Stopped, 1);
+    initial.external_id = Some("ext-old-container".into());
+    let provider = FakeCloud::new(vec![initial]);
+
+    let rig = open_rig(&provider, t0);
+    let inv_op = start_inventory_schedule(&rig).await;
+    let _ = wait_next_read_count(&rig.daemon, inv_op, 1).await;
+    assert_eq!(view_page(&rig.daemon, "machines").await.rows.len(), 1);
+
+    // 1. Delete recreate-1 via machine.delete.v1.
+    let del_submit = rig
+        .daemon
+        .submit(Intent {
+            principal: "example@gate".parse::<Principal>().expect("principal"),
+            delegation: None,
+            parent: None,
+            key: IntentKey::new("del-recreate-1").expect("key"),
+            capability: CapabilityName::new(sw_names::MACHINE_DELETE_V1).expect("cap"),
+            arguments: json!({"machine": "cloud/recreate-1", "instance": "cloud"}),
+            expires: None,
+            preconditions: Vec::new(),
+            context: Default::default(),
+        })
+        .await
+        .expect("submit delete");
+    assert_eq!(
+        wait_settled(&rig.daemon, del_submit.operation()).await,
+        OperationState::Settled(Terminal::Succeeded)
+    );
+
+    // 2. Immediately recreate the exact same name within the 60s grace window.
+    rig.clock.advance(SignedDuration::from_secs(2));
+    let create_submit = rig
+        .daemon
+        .submit(Intent {
+            principal: "example@gate".parse::<Principal>().expect("principal"),
+            delegation: None,
+            parent: None,
+            key: IntentKey::new("create-recreate-1").expect("key"),
+            capability: CapabilityName::new(sw_names::MACHINE_CREATE_V1).expect("cap"),
+            arguments: json!({"machine": "recreate-1", "instance": "cloud"}),
+            expires: None,
+            preconditions: Vec::new(),
+            context: Default::default(),
+        })
+        .await
+        .expect("submit create");
+    assert_eq!(
+        wait_settled(&rig.daemon, create_submit.operation()).await,
+        OperationState::Settled(Terminal::Succeeded)
+    );
+
+    // 3. Poll immediately (still well inside the 60s grace window): recreated row MUST be visible.
+    rig.clock.advance(SignedDuration::from_secs(3));
+    rig.daemon
+        .deliver(
+            inv_op,
+            sw_kernel::OperationIntent::Trigger {
+                key: IntentKey::new("poll-after-recreate").expect("key"),
+            },
+            "example@gate".parse::<Principal>().expect("principal"),
+        )
+        .await
+        .expect("trigger");
+    let _ = wait_next_read_count(&rig.daemon, inv_op, 2).await;
+
+    let page = view_page(&rig.daemon, "machines").await;
+    assert_eq!(
+        page.rows.len(),
+        1,
+        "recreated machine must appear immediately in machines View: {:?}",
+        page.rows
+    );
+    assert_eq!(page.rows[0]["current"]["machine"], "cloud/recreate-1");
+    assert!(rig.handles.tombstones.alerts().is_empty());
+
+    // 4. Advance past 60s grace window: must NEVER fire a false SW_DELETE_RESURRECTED alert.
+    rig.clock.advance(SignedDuration::from_secs(65));
+    rig.daemon
+        .deliver(
+            inv_op,
+            sw_kernel::OperationIntent::Trigger {
+                key: IntentKey::new("poll-recreate-past-grace").expect("key"),
+            },
+            "example@gate".parse::<Principal>().expect("principal"),
+        )
+        .await
+        .expect("trigger");
+    let _ = wait_next_read_count(&rig.daemon, inv_op, 3).await;
+    assert!(rig.handles.tombstones.alerts().is_empty());
+
+    rig.daemon.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_running_machine_with_stop_first_succeeds_without_force() {
+    let t0: Timestamp = "2026-12-04T01:00:00Z".parse().expect("ts");
+    let provider = FakeCloud::new(vec![make_resource("run-1", MachineState::Running, 1)]);
+    let rig = open_rig(&provider, t0);
+
+    let del_submit = rig
+        .daemon
+        .submit(Intent {
+            principal: "example@gate".parse::<Principal>().expect("principal"),
+            delegation: None,
+            parent: None,
+            key: IntentKey::new("del-stop-first").expect("key"),
+            capability: CapabilityName::new(sw_names::MACHINE_DELETE_V1).expect("cap"),
+            arguments: json!({
+                "machine": "cloud/run-1",
+                "instance": "cloud",
+                "stop_first": true
+            }),
+            expires: None,
+            preconditions: Vec::new(),
+            context: Default::default(),
+        })
+        .await
+        .expect("submit delete with stop_first");
+    assert_eq!(
+        wait_settled(&rig.daemon, del_submit.operation()).await,
+        OperationState::Settled(Terminal::Succeeded)
+    );
+    assert!(
+        provider.lock().resources.is_empty(),
+        "running machine should have been stopped and deleted cleanly without force"
+    );
+
+    rig.daemon.stop();
+}

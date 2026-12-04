@@ -37,6 +37,10 @@ pub(super) struct DeleteArguments {
     instance: Option<String>,
     #[serde(default)]
     force: bool,
+    /// Stop a running machine cleanly before deleting it without setting `force`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    stop_first: Option<bool>,
     /// The create this delete reverses, when an undo made it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
@@ -61,6 +65,7 @@ struct DeleteTarget {
     provisioning: Provisioning,
     machine: String,
     force: bool,
+    stop_first: bool,
     compensates: Option<String>,
 }
 
@@ -125,6 +130,7 @@ impl Delete {
             provisioning: served.provisioning.clone(),
             machine: name.name,
             force: delete.force,
+            stop_first: delete.stop_first.unwrap_or(false),
             compensates: delete.compensates,
         })
     }
@@ -132,24 +138,28 @@ impl Delete {
 
 impl DeleteTarget {
     /// Deletes the machine through the instance's verbs (decision 5): the allocator deletes a
-    /// stopped or broken machine, and a running one with force asked is stopped first. The
-    /// state decides, and a refusal names it before any effect.
+    /// stopped or broken machine, and a running one with `stop_first` or `force` asked is
+    /// stopped first. The state decides, and a refusal names it before any effect.
     async fn delete_on_verbs(
         &self,
         instances: &Instances,
         verbs: &Verbs,
         op: &OperationContext,
-    ) -> Result<(Deleted, Vec<String>), EffectError> {
+    ) -> Result<(Deleted, Vec<String>, Option<String>, Option<u64>), EffectError> {
         let machine = self.machine.as_str();
-        let removal = Removal::of(machine, verbs.listed(machine).await?, self.force)
-            .map_err(ProviderError::from)?;
-        let initial_aliases = match &removal {
+        let removal = Removal::of(
+            machine,
+            verbs.listed(machine).await?,
+            self.force || self.stop_first,
+        )
+        .map_err(ProviderError::from)?;
+        let (initial_aliases, initial_ext, initial_gen) = match &removal {
             Removal::Delete(r) | Removal::StopFirst(r) => {
                 let mut a = vec![r.id.0.clone()];
                 if let Some(ext) = &r.external_id {
                     a.push(ext.clone());
                 }
-                a
+                (a, r.external_id.clone(), Some(r.generation.0))
             }
         };
         instances.stage_pending_context_aliases(
@@ -168,7 +178,7 @@ impl DeleteTarget {
                 };
                 let stopped_receipt = verbs.lifecycle.transition(op, stop).await?;
                 let Some(listed) = verbs.listed(machine).await? else {
-                    return Ok((self.gone(), initial_aliases));
+                    return Ok((self.gone(), initial_aliases, initial_ext, initial_gen));
                 };
                 // Cloud list endpoints (for example Daytona's /sandbox) can briefly lag
                 // behind a just-completed stop transition; if the stop receipt already
@@ -210,6 +220,8 @@ impl DeleteTarget {
         {
             aliases.push(ext.clone());
         }
+        let deleted_ext = resource.external_id.clone().or(initial_ext);
+        let deleted_gen = Some(resource.generation.0);
         instances.stage_pending_context_aliases(&self.instance, &self.qualified, &aliases)?;
         let plan = allocator.plan(AllocationRequest::Delete {
             id: resource.id,
@@ -225,6 +237,8 @@ impl DeleteTarget {
                 observed: false,
             },
             aliases,
+            deleted_ext,
+            deleted_gen,
         ))
     }
 
@@ -257,7 +271,7 @@ impl Delete {
         let op = OperationContext::of(&call, None);
         let target = self.target(delete);
         let target = target?;
-        let (deleted, aliases) = match &target.provisioning {
+        let (deleted, aliases, deleted_ext, deleted_gen) = match &target.provisioning {
             Provisioning::Verbs(verbs) => {
                 match target.delete_on_verbs(&self.instances, verbs, &op).await {
                     Ok(deleted) => deleted,
@@ -284,6 +298,8 @@ impl Delete {
             }
             Provisioning::Program(program) => {
                 let mut prog_aliases = Vec::new();
+                let mut prog_ext: Option<String> = None;
+                let mut prog_gen: Option<u64> = None;
                 let has_inventory = self
                     .instances
                     .by_id
@@ -312,8 +328,10 @@ impl Delete {
                         .find(|r| r.name == target.machine)
                     {
                         prog_aliases.push(res.id.0);
+                        prog_gen = Some(res.generation.0);
                         if let Some(ext) = res.external_id {
-                            prog_aliases.push(ext);
+                            prog_aliases.push(ext.clone());
+                            prog_ext = Some(ext);
                         }
                     }
                 } else {
@@ -346,6 +364,8 @@ impl Delete {
                 (
                     program.delete(&op, &target.machine, target.force).await?,
                     prog_aliases,
+                    prog_ext,
+                    prog_gen,
                 )
             }
             Provisioning::None => return Err(no_lifecycle(&target.instance)),
@@ -358,7 +378,22 @@ impl Delete {
                 &aliases,
             )
             .await?;
-        Ok(target.receipt(&deleted, self.listed(&op, &target).await))
+        let listed = self.listed(&op, &target).await;
+        let now = self.now.as_ref().and_then(|f| f()).unwrap_or(call.accepted);
+        let mut refs: Vec<&str> = vec![target.qualified.as_str()];
+        refs.extend(aliases.iter().map(String::as_str));
+        self.instances
+            .freshness
+            .tombstones
+            .record_deleted_incarnation(
+                target.instance.as_str(),
+                &target.machine,
+                &refs,
+                deleted_ext.as_deref(),
+                deleted_gen,
+                now,
+            );
+        Ok(target.receipt(&deleted, listed))
     }
 }
 
@@ -372,6 +407,10 @@ impl Verb for Delete {
 
     fn describe() -> Described {
         let mut d = crate::describe::of(Self::NAME);
+        d.arguments.insert(
+            "stop_first".into(),
+            "Stop a running machine cleanly before deleting it without setting force.".into(),
+        );
         d.arguments.insert(
             "resource_generation".into(),
             "The machine's Generation as you read it; refused if it moved since.".into(),

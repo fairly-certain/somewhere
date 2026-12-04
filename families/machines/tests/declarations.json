@@ -905,12 +905,12 @@
         }
       }
     },
-    "describe": "Describe { summary: \"Delete a machine once nothing on it would be lost, or despite that with force.\", use_when: Some(\"The person asks to delete a named machine.\"), avoid_when: Some(\"A start failed: a failure is never a reason to delete; report it.\"), prerequisites: [Prerequisite { name: \"the machine is in the machines View\", detail: Some(\"Read sw://views/machines and name the machine exactly as its row does.\") }], example: Some(Object {\"machine\": String(\"apple/int-9313\")}), arguments: {\"compensates\": \"The create Operation this delete reverses, which an undo names.\", \"force\": \"Delete even when the destruction analysis finds work that would be lost.\", \"instance\": \"The provider instance ID; the host's own when absent.\", \"machine\": \"Its provider/name, as the machines View names it.\", \"resource_generation\": \"The machine's Generation as you read it; refused if it moved since.\"}, cli: Some(CliHint { path: Some([\"machine\", \"delete\"]), positional: [\"machine\"], columns: [] }) }",
+    "describe": "Describe { summary: \"Delete a machine once nothing on it would be lost, or despite that with force.\", use_when: Some(\"The person asks to delete a named machine.\"), avoid_when: Some(\"A start failed: a failure is never a reason to delete; report it.\"), prerequisites: [Prerequisite { name: \"the machine is in the machines View\", detail: Some(\"Read sw://views/machines and name the machine exactly as its row does.\") }], example: Some(Object {\"machine\": String(\"apple/int-9313\")}), arguments: {\"compensates\": \"The create Operation this delete reverses, which an undo names.\", \"force\": \"Delete even when the destruction analysis finds work that would be lost.\", \"instance\": \"The provider instance ID; the host's own when absent.\", \"machine\": \"Its provider/name, as the machines View names it.\", \"resource_generation\": \"The machine's Generation as you read it; refused if it moved since.\", \"stop_first\": \"Stop a running machine cleanly before deleting it without setting force.\"}, cli: Some(CliHint { path: Some([\"machine\", \"delete\"]), positional: [\"machine\"], columns: [] }) }",
     "effect": "reconcilable_write",
     "evidence": false,
     "fixed_resources": [],
     "follow_up": false,
-    "input": "sha256:81a2cd5e0e0df6293968273f5d38a81da761039b3a24ddb4a221e26cf4d57411",
+    "input": "sha256:e30f27115fd97a0541c4ff0d718dce000c9d7f57c9c7772bc2c955f6a044a2ea",
     "instance": null,
     "interruptible": false,
     "leases": [

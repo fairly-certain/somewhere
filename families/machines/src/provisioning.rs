@@ -427,22 +427,23 @@ impl Verbs {
 
 /// How a delete on an instance's verbs goes on from the machine's standing (decision 5). A
 /// kind deletes a stopped or broken machine only, so the family stops a running one first
-/// when the caller asked for force, and refuses it otherwise.
+/// when the caller asked for `stop_first` or `force`, and refuses it otherwise.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Removal {
     /// Stopped or broken: the allocator deletes it.
     Delete(Resource),
-    /// Running, with force asked: the family stops it, then the allocator deletes it.
+    /// Running, with `stop_first` or `force` asked: the family stops it, then the allocator deletes it.
     StopFirst(Resource),
 }
 
 impl Removal {
     /// The removal of `machine` as `listed`, or the refusal before any effect, naming its
-    /// state: an unlisted machine, a running one without force, and a paused or moving one.
+    /// state: an unlisted machine, a running one without `stop_first`/`force`, and a paused or
+    /// moving one.
     pub(crate) fn of(
         machine: &str,
         listed: Option<Resource>,
-        force: bool,
+        allow_stop_first: bool,
     ) -> Result<Removal, ProviderRefusal> {
         let Some(resource) = listed else {
             return Err(ProviderRefusal::new(
@@ -452,7 +453,7 @@ impl Removal {
             .action(Action::DELETE)
             .resource(machine));
         };
-        if resource.state == MachineState::Running && force {
+        if resource.state == MachineState::Running && allow_stop_first {
             return Ok(Removal::StopFirst(resource));
         }
         match Verb::Delete.admit(machine, &Standing::Listed(resource.state.clone())) {

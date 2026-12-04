@@ -113,8 +113,8 @@
   },
   {
     "class": "reconcilable_write",
-    "input": "{\"additionalProperties\":false,\"properties\":{\"compensates\":{\"type\":\"string\"},\"force\":{\"type\":\"boolean\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"resource_generation\":{\"type\":\"integer\"}},\"required\":[\"machine\"],\"type\":\"object\"}",
-    "input_digest": "sha256:81a2cd5e0e0df6293968273f5d38a81da761039b3a24ddb4a221e26cf4d57411",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"compensates\":{\"type\":\"string\"},\"force\":{\"type\":\"boolean\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"resource_generation\":{\"type\":\"integer\"},\"stop_first\":{\"type\":\"boolean\"}},\"required\":[\"machine\"],\"type\":\"object\"}",
+    "input_digest": "sha256:e30f27115fd97a0541c4ff0d718dce000c9d7f57c9c7772bc2c955f6a044a2ea",
     "name": "machine.delete.v1",
     "output": "{\"properties\":{\"machine\":{\"type\":\"object\"}},\"type\":\"object\"}",
     "output_digest": "sha256:b533073d6730017f830bea805d6994c68c7b21c0a0790a718934872d6136bd32"

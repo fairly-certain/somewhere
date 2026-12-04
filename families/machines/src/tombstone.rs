@@ -72,6 +72,12 @@ struct TombstoneRecord {
     deleted_at: Timestamp,
     grace_until: Timestamp,
     aliases: BTreeSet<String>,
+    /// External provider ID of the deleted incarnation, when known. A listed row with a
+    /// different `external_id` is a freshly recreated resource and must never be suppressed.
+    external_id: Option<String>,
+    /// Resource generation of the deleted incarnation, when known. A listed row with a
+    /// strictly newer generation is a newer incarnation and must never be suppressed.
+    generation: Option<u64>,
 }
 
 impl TombstoneRecord {
@@ -91,13 +97,30 @@ impl TombstoneRecord {
     }
 
     fn matches_row(&self, primary: &str, row: &MachineRow) -> bool {
-        self.matches_identifier(primary, &row.resource.id)
+        let name_matches = self.matches_identifier(primary, &row.resource.id)
             || self.matches_identifier(primary, &row.fleet.name)
             || self.matches_identifier(primary, &row.machine)
             || row
                 .external_id
                 .as_deref()
-                .is_some_and(|ext| self.matches_identifier(primary, ext))
+                .is_some_and(|ext| self.matches_identifier(primary, ext));
+        if !name_matches {
+            return false;
+        }
+        if let (Some(deleted_ext), Some(row_ext)) =
+            (self.external_id.as_deref(), row.external_id.as_deref())
+            && !deleted_ext.is_empty()
+            && !row_ext.is_empty()
+            && deleted_ext != row_ext
+        {
+            return false;
+        }
+        if let Some(deleted_gen) = self.generation
+            && row.resource.generation > deleted_gen
+        {
+            return false;
+        }
+        true
     }
 }
 
@@ -158,6 +181,27 @@ impl DeletionTombstones {
         aliases: &[&str],
         deleted_at: Timestamp,
     ) -> TombstoneEntry {
+        self.record_deleted_incarnation(
+            instance,
+            resource_id_or_name,
+            aliases,
+            None,
+            None,
+            deleted_at,
+        )
+    }
+
+    /// Records a succeeded deletion scoped to the deleted incarnation's `external_id` and
+    /// `generation` so a freshly recreated machine with the same name is never suppressed.
+    pub fn record_deleted_incarnation(
+        &self,
+        instance: &str,
+        resource_id_or_name: &str,
+        aliases: &[&str],
+        external_id: Option<&str>,
+        generation: Option<u64>,
+        deleted_at: Timestamp,
+    ) -> TombstoneEntry {
         let primary = normalize_key(resource_id_or_name);
         let grace_until = deleted_at.checked_add(self.grace).unwrap_or(deleted_at);
         let mut alias_set = BTreeSet::new();
@@ -173,13 +217,35 @@ impl DeletionTombstones {
                 }
             }
         }
+        let external_id = external_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let key = (instance.to_owned(), primary.clone());
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (final_external_id, final_generation) = if external_id.is_none() && generation.is_none()
+        {
+            // Preserve incarnation fencing already recorded by the delete handler when
+            // the settlement hook subsequently records a bare `(instance, name)` tombstone.
+            if let Some(existing) = state.entries.get(&key)
+                && existing.deleted_at <= deleted_at
+            {
+                alias_set.extend(existing.aliases.iter().cloned());
+                (existing.external_id.clone(), existing.generation)
+            } else {
+                (None, None)
+            }
+        } else {
+            (external_id, generation)
+        };
         state.entries.insert(
-            (instance.to_owned(), primary.clone()),
+            key,
             TombstoneRecord {
                 deleted_at,
                 grace_until,
                 aliases: alias_set,
+                external_id: final_external_id,
+                generation: final_generation,
             },
         );
         TombstoneEntry {
@@ -188,6 +254,27 @@ impl DeletionTombstones {
             deleted_at,
             grace_until,
         }
+    }
+
+    /// Clears any active tombstone matching `resource_id_or_name` on `instance` (for example
+    /// when a machine with the same name is being recreated).
+    pub fn clear_resource(&self, instance: &str, resource_id_or_name: &str) -> bool {
+        let primary = normalize_key(resource_id_or_name);
+        if primary.is_empty() && resource_id_or_name.is_empty() {
+            return false;
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = state.entries.len();
+        state.entries.retain(|(inst, key), record| {
+            if inst != instance {
+                return true;
+            }
+            let matches = key == &primary
+                || record.matches_identifier(key, resource_id_or_name)
+                || (!primary.is_empty() && record.matches_identifier(key, &primary));
+            !matches
+        });
+        state.entries.len() < before
     }
 
     /// Returns whether `resource_id_or_name` on `instance` is currently suppressed at `now`.
@@ -504,5 +591,76 @@ mod tests {
         assert_eq!(gone.cleared, vec!["dev-2"]);
         assert!(gone.resurrected.is_empty());
         assert!(tombstones.active_for_instance("cloud-1").is_empty());
+    }
+
+    #[test]
+    fn recreated_machine_with_new_external_id_or_generation_is_never_suppressed() {
+        let tombstones = DeletionTombstones::new();
+        let t0: Timestamp = "2026-12-04T01:00:00Z".parse().expect("ts");
+
+        // Delete incarnation (ext-old, gen 1), followed by settlement hook calling record_deleted.
+        tombstones.record_deleted_incarnation(
+            "cloud-1",
+            "dev-1",
+            &["res_dev-1", "ext-old"],
+            Some("ext-old"),
+            Some(1),
+            t0,
+        );
+        tombstones.record_deleted("cloud-1", "dev-1", t0 + SignedDuration::from_secs(1));
+
+        // Same incarnation still appears -> suppressed within grace.
+        let mut old_row = row("dev-1");
+        old_row.external_id = Some("ext-old".into());
+        old_row.resource.generation = 1;
+        let stale =
+            tombstones.reconcile_rows("cloud-1", vec![old_row], t0 + SignedDuration::from_secs(5));
+        assert!(stale.rows.is_empty());
+        assert_eq!(stale.suppressed, vec!["dev-1"]);
+        assert!(stale.resurrected.is_empty());
+
+        // Recreated incarnation with a brand-new external_id appears immediately and clears
+        // the old tombstone cleanly without emitting SW_DELETE_RESURRECTED.
+        let mut recreated = row("dev-1");
+        recreated.external_id = Some("ext-new".into());
+        recreated.resource.generation = 1;
+        let fresh = tombstones.reconcile_rows(
+            "cloud-1",
+            vec![recreated],
+            t0 + SignedDuration::from_secs(10),
+        );
+        assert_eq!(fresh.rows.len(), 1);
+        assert_eq!(fresh.rows[0].external_id.as_deref(), Some("ext-new"));
+        assert!(fresh.suppressed.is_empty());
+        assert!(fresh.resurrected.is_empty());
+        assert_eq!(fresh.cleared, vec!["dev-1"]);
+        assert!(tombstones.active_for_instance("cloud-1").is_empty());
+
+        // Strictly newer generation with same external_id is also never suppressed.
+        tombstones.record_deleted_incarnation(
+            "cloud-1",
+            "dev-2",
+            &[],
+            Some("ext-2"),
+            Some(2),
+            t0 + SignedDuration::from_secs(20),
+        );
+        let mut newer_gen = row("dev-2");
+        newer_gen.external_id = Some("ext-2".into());
+        newer_gen.resource.generation = 3;
+        let fresh_gen = tombstones.reconcile_rows(
+            "cloud-1",
+            vec![newer_gen],
+            t0 + SignedDuration::from_secs(25),
+        );
+        assert_eq!(fresh_gen.rows.len(), 1);
+        assert!(fresh_gen.suppressed.is_empty());
+        assert!(fresh_gen.resurrected.is_empty());
+        assert_eq!(fresh_gen.cleared, vec!["dev-2"]);
+
+        // Explicit clear_resource clears an active tombstone immediately.
+        tombstones.record_deleted("cloud-1", "dev-3", t0 + SignedDuration::from_secs(30));
+        assert!(tombstones.clear_resource("cloud-1", "cloud/dev-3"));
+        assert!(!tombstones.is_suppressed("cloud-1", "dev-3", t0 + SignedDuration::from_secs(35)));
     }
 }

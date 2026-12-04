@@ -101,6 +101,7 @@ pub mod retire;
 pub mod revert;
 pub mod row;
 pub mod service_verbs;
+mod singleflight;
 pub mod stages;
 mod target;
 pub mod tombstone;
