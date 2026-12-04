@@ -295,3 +295,80 @@ fn program_for_bwrap_tier1_and_tier2_produce_expected_args_when_bwrap_present() 
     assert!(t2_args.contains(&"--unshare-all".to_owned()), "{t2_args:?}");
     assert!(t2_args.contains(&"--ro-bind".to_owned()), "{t2_args:?}");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bwrap_masks_host_docker_socket_while_host_side_proxy_reaches_it() {
+    let Some(bwrap_bin) = bwrap() else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut c = confine(dir.path());
+    let private = c.state.join("p");
+    std::fs::create_dir_all(&private).expect("private dir");
+
+    // Host Docker socket outside the hidden state/runtime dirs (e.g. /tmp/.../docker.sock).
+    let host_sock = dir.path().join("host-docker.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&host_sock).expect("bind host socket");
+    c.sockets.push(host_sock.clone());
+
+    // Inside bwrap, the host socket is masked by `--ro-bind /dev/null <socket>` (not a Unix
+    // socket, cannot be connected directly by the confined bundle).
+    let probe = private.join("probe.sh");
+    std::fs::write(
+        &probe,
+        format!(
+            "#!/bin/sh\nif [ -S '{}' ]; then exit 42; fi\nexit 0\n",
+            host_sock.display()
+        ),
+    )
+    .expect("write probe");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    let args = c.bwrap_args(&private, &probe, Network::Unshared);
+    let output = std::process::Command::new(&bwrap_bin)
+        .args(&args)
+        .output()
+        .expect("run bwrap");
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if box_failed(stderr.lines().next().unwrap_or_default()) {
+            // Host sandbox environment forbids nested user namespaces; still verify args masked it.
+            let rendered: Vec<String> = args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let canonical = host_sock.canonicalize().expect("canonical");
+            assert!(
+                rendered.windows(3).any(|w| w[0] == "--ro-bind"
+                    && w[1] == "/dev/null"
+                    && w[2] == canonical.to_string_lossy()),
+                "bwrap args must mask host socket with /dev/null: {rendered:?}"
+            );
+            return;
+        }
+        panic!(
+            "confined probe saw raw socket or failed: status={:?} stderr={stderr}",
+            output.status
+        );
+    }
+
+    // Meanwhile, the unconfined host side (swd's deps.http proxy) resolves and connects cleanly.
+    let env = sw_bundle::docker_socket::DockerSocketEnv {
+        docker_host: Some(format!("unix://{}", host_sock.display())),
+        xdg_runtime_dir: None,
+        home: None,
+    };
+    let resolved = sw_bundle::docker_socket::resolve_docker_socket_with(&env, |_| false, |_| false)
+        .expect("host resolves socket");
+    assert_eq!(resolved, host_sock);
+    assert!(
+        std::os::unix::net::UnixStream::connect(&resolved).is_ok(),
+        "unconfined host proxy must connect to resolved Unix socket"
+    );
+    drop(listener);
+}

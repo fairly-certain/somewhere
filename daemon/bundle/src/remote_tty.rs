@@ -22,6 +22,7 @@ use sw_compute::{
 };
 use sw_kernel_types::EffectFuture;
 
+use crate::docker_socket::{SocketResolutionError, resolve_allowed_socket};
 use crate::remote::{Class, Shared, bounded};
 use crate::remote_stdin::{DispatchedRun, dispatch_run};
 use crate::wire::{self, WireOp};
@@ -204,12 +205,6 @@ async fn attach_upgraded_pty(
     attach: TtyAttach,
     deadline: Timestamp,
 ) -> Result<ExecSession, ProviderError> {
-    if shared.forbidden.refuses(&attach.socket) {
-        return Err(wire::protocol_error(format!(
-            "{} is the daemon's own; no bundle reaches it",
-            attach.socket.display()
-        )));
-    }
     let Some(configured) = shared.configured(instance) else {
         return Err(ProviderRefusal::new(
             reason::SW_PROVIDER_CONFIGURATION,
@@ -218,12 +213,19 @@ async fn attach_upgraded_pty(
         .action(Action::EXEC)
         .into());
     };
-    if !configured.sockets.contains(&attach.socket) {
-        return Err(wire::protocol_error(format!(
-            "{} is not a socket the {instance} instance's configuration names",
-            attach.socket.display()
-        )));
-    }
+    let socket = resolve_allowed_socket(
+        instance,
+        &configured.sockets,
+        &attach.socket,
+        &shared.forbidden,
+    )
+    .map_err(|err| match err {
+        SocketResolutionError::Refused(why) => wire::protocol_error(why),
+        SocketResolutionError::Unavailable { message, .. } => ProviderError::Failed {
+            reason: reason::SW_PROVIDER_FAILED,
+            message,
+        },
+    })?;
     let Some(http) = configured.http.clone() else {
         return Err(ProviderError::Failed {
             reason: reason::SW_PROVIDER_FAILED,
@@ -232,7 +234,7 @@ async fn attach_upgraded_pty(
     };
     let upgraded = http
         .upgrade(HttpRequest {
-            socket: attach.socket.clone(),
+            socket: socket.clone(),
             method: "POST".into(),
             path: attach.start_path,
             headers: vec![
@@ -250,14 +252,14 @@ async fn attach_upgraded_pty(
     let control = AttachedPtyControl {
         stream: upgraded.stream.clone(),
         http: http.clone(),
-        socket: attach.socket.clone(),
+        socket: socket.clone(),
         resize_path: attach.resize_path,
     };
     let stream = AttachedPtyStream {
         stream: upgraded.stream,
         http,
         clock: configured.clock.clone(),
-        socket: attach.socket,
+        socket,
         inspect_path: attach.inspect_path,
         deadline,
         finished: false,

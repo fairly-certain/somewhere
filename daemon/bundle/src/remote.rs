@@ -37,9 +37,11 @@ use sw_compute::{
 use sw_kernel_types::{Disposition, EffectFuture, OperationId, Reason};
 use tokio::sync::{OwnedSemaphorePermit, watch};
 
+pub use crate::docker_socket::Forbidden;
+use crate::docker_socket::{SocketResolutionError, resolve_allowed_socket};
 use crate::frame::{CallError, Conn, Detail, FAILED, Incoming, Listen, RpcError};
 use crate::limit::{Busy, Calls, Limit, READ_WAIT};
-use crate::role::Provider;
+use crate::role::{AllowedSocket, Provider};
 use crate::wire::{
     self, Asked, Bytes, HTTP_LIMIT, PART, Part, WireDisposition, WireHttp, WireHttpAnswer,
     WireLookup, WireOp, WirePart, WireProcessError, WireStdin, WireTransfer, method,
@@ -55,28 +57,12 @@ pub const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const NOT_RUNNING: Reason = Reason::new("SW_EXTENSION_NOT_RUNNING");
 pub const BUSY: Reason = Reason::new("SW_EXTENSION_BUSY");
 
-/// The daemon's own paths no `deps.http` request reaches, whatever a configuration says.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Forbidden {
-    /// The daemon's API socket.
-    pub socket: Option<PathBuf>,
-    /// The daemon's state directory, and everything under it.
-    pub state: Option<PathBuf>,
-}
-
-impl Forbidden {
-    pub(crate) fn refuses(&self, socket: &Path) -> bool {
-        self.socket.as_deref() == Some(socket)
-            || self.state.as_deref().is_some_and(|s| socket.starts_with(s))
-    }
-}
-
 /// One instance as the session configures it on each process, and serves its exchanges.
 pub(crate) struct Configured {
     configuration: Value,
     pub(crate) http: Option<Arc<dyn UnixHttp>>,
     pub(crate) clock: Arc<dyn Clock>,
-    pub(crate) sockets: Vec<PathBuf>,
+    pub(crate) sockets: Vec<AllowedSocket>,
 }
 
 /// The process the session serves through, while it serves.
@@ -368,7 +354,7 @@ fn build(
             configuration: config.configuration.clone(),
             http: deps.http.clone(),
             clock: deps.clock.clone(),
-            sockets: provider.sockets(&config.configuration),
+            sockets: provider.allowed_sockets(&config.configuration),
         }),
     );
     // A process that serves already configures this instance again at its next call, so an
@@ -844,41 +830,43 @@ impl Shared {
                 ..Detail::default()
             })),
         };
-        let checked = (|| -> Result<_, String> {
-            let instance: InstanceId = serde_json::from_value(request.params["instance"].clone())
-                .map_err(|e| format!("deps.http names no instance: {e}"))?;
+        let checked = (|| -> Result<_, SocketResolutionError> {
+            let deny = SocketResolutionError::Refused;
+            let instance: InstanceId =
+                serde_json::from_value(request.params["instance"].clone())
+                    .map_err(|e| deny(format!("deps.http names no instance: {e}")))?;
             let call = request.params["call"]
                 .as_i64()
-                .ok_or("deps.http names no call")?;
+                .ok_or_else(|| deny("deps.http names no call".into()))?;
             let wire: WireHttp = serde_json::from_value(request.params["request"].clone())
-                .map_err(|e| format!("deps.http's request does not decode: {e}"))?;
+                .map_err(|e| deny(format!("deps.http's request does not decode: {e}")))?;
             let flights = lock(&self.flights);
             let flight = flights
                 .get(&(link.epoch, call))
                 .filter(|f| f.instance == instance)
-                .ok_or_else(|| format!("no call {call} of the {instance} instance is in flight"))?;
+                .ok_or_else(|| {
+                    deny(format!(
+                        "no call {call} of the {instance} instance is in flight"
+                    ))
+                })?;
             let configured = self
                 .configured(&instance)
-                .ok_or_else(|| format!("the {instance} instance is not configured"))?;
-            if self.forbidden.refuses(&wire.socket) {
-                return Err(format!(
-                    "{} is the daemon's own; no bundle reaches it",
-                    wire.socket.display()
-                ));
-            }
-            if !configured.sockets.contains(&wire.socket) {
-                return Err(format!(
-                    "{} is not a socket the {instance} instance's configuration names",
-                    wire.socket.display()
-                ));
-            }
+                .ok_or_else(|| deny(format!("the {instance} instance is not configured")))?;
+            let socket = resolve_allowed_socket(
+                &instance,
+                &configured.sockets,
+                &wire.socket,
+                &self.forbidden,
+            )?;
             if wire.limit > HTTP_LIMIT {
-                return Err(format!("its limit {} passes 1 GiB", wire.limit));
+                return Err(deny(format!("its limit {} passes 1 GiB", wire.limit)));
             }
-            let handle = |h: &str, want: Direction| -> Result<PathBuf, String> {
+            let handle = |h: &str, want: Direction| -> Result<PathBuf, SocketResolutionError> {
                 match flight.transfers.get(h) {
                     Some((path, d)) if *d == want => Ok(path.clone()),
-                    _ => Err(format!("{h:?} is not a live transfer handle of this call")),
+                    _ => Err(deny(format!(
+                        "{h:?} is not a live transfer handle of this call"
+                    ))),
                 }
             };
             let transfer = match &wire.transfer {
@@ -890,10 +878,11 @@ impl Shared {
                     sw_compute::Transfer::Download(handle(h, Direction::Download)?)
                 }
             };
-            let http = configured
-                .http
-                .clone()
-                .ok_or_else(|| format!("the {instance} instance has no client for Unix sockets"))?;
+            let http = configured.http.clone().ok_or_else(|| {
+                deny(format!(
+                    "the {instance} instance has no client for Unix sockets"
+                ))
+            })?;
             // A timeout past the call's deadline is cut to it: the process reckons time from
             // the daemon's clock as its last request carried it.
             let mut timeout = wire.timeout();
@@ -905,7 +894,7 @@ impl Shared {
                 http,
                 configured.clock.clone(),
                 HttpRequest {
-                    socket: wire.socket,
+                    socket,
                     method: wire.method,
                     path: wire.path,
                     headers: wire.headers,
@@ -920,8 +909,13 @@ impl Shared {
         })();
         let (http, clock, exchange, mut ended, call) = match checked {
             Ok(checked) => checked,
-            Err(why) => {
+            Err(SocketResolutionError::Refused(why)) => {
                 let _ = link.conn.answer(request.id, Err(refused(why)));
+                return;
+            }
+            Err(SocketResolutionError::Unavailable { program, message }) => {
+                let answer = WireHttpAnswer::Unanswered(WireProcessError::Io { program, message });
+                let _ = link.conn.answer(request.id, Ok(json!(answer)));
                 return;
             }
         };

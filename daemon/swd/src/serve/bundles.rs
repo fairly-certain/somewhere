@@ -126,7 +126,7 @@ pub(super) fn register_extensions(
             .sessions()
             .find(|s| s.provider().kind.as_str() == spec.kind)
         {
-            served_sockets.extend(session.provider().sockets(&spec.configuration));
+            served_sockets.extend(session.provider().confined_sockets(&spec.configuration));
         }
     }
     let bundle_settings: BTreeMap<String, Value> = config

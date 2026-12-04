@@ -7,13 +7,14 @@
 //! as a [`Provider`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sw_compute::{Constraints, Factory, ProviderKind, Verb};
 use sw_kernel_types::{ProviderClass, SchemaDoc};
 
+use crate::docker_socket::{DEFAULT_DOCKER_SOCKET, DockerSocketEnv, docker_socket_candidates};
 use crate::wire::{PROTOCOL, verb_name};
 
 /// Why a role cannot be read or written.
@@ -239,19 +240,71 @@ impl Provider {
         }
         Ok(constraints)
     }
+}
 
-    /// The sockets an instance with `configuration` may reach through `deps.http`.
-    pub fn sockets(&self, configuration: &Value) -> Vec<PathBuf> {
+/// One socket rule resolved for a configured instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AllowedSocket {
+    /// The socket path the bundle names in `deps.http` (either explicitly configured or the
+    /// manifest default).
+    pub(crate) path: PathBuf,
+    /// True when the instance omitted an explicit `socket` and the rule defaulted to the Docker
+    /// engine socket (`/var/run/docker.sock`), so the unconfined host daemon resolves the live
+    /// Docker socket (honoring `DOCKER_HOST`, rootless `$XDG_RUNTIME_DIR/docker.sock`, Docker
+    /// Desktop, OrbStack, Colima, `/var/run/docker.sock`, Rancher Desktop).
+    pub(crate) auto_docker: bool,
+}
+
+impl Provider {
+    /// The sockets an instance with `configuration` may reach through `deps.http`, with whether
+    /// an omitted Docker default should resolve lazily on the host.
+    pub(crate) fn allowed_sockets(&self, configuration: &Value) -> Vec<AllowedSocket> {
         self.sockets
             .iter()
             .filter_map(|rule| {
-                configuration
-                    .pointer(&rule.pointer)
-                    .and_then(Value::as_str)
-                    .map(PathBuf::from)
-                    .or_else(|| rule.default.clone())
+                if let Some(explicit) = configuration.pointer(&rule.pointer).and_then(Value::as_str)
+                {
+                    Some(AllowedSocket {
+                        path: PathBuf::from(explicit),
+                        auto_docker: false,
+                    })
+                } else {
+                    rule.default.clone().map(|default| AllowedSocket {
+                        auto_docker: default == Path::new(DEFAULT_DOCKER_SOCKET),
+                        path: default,
+                    })
+                }
             })
             .collect()
+    }
+
+    /// The sockets an instance with `configuration` may reach through `deps.http`.
+    pub fn sockets(&self, configuration: &Value) -> Vec<PathBuf> {
+        self.allowed_sockets(configuration)
+            .into_iter()
+            .map(|s| s.path)
+            .collect()
+    }
+
+    /// Every host socket path that should be masked inside the bundle's sandbox (`bwrap` /
+    /// `sandbox-exec`) so confined providers must go through `deps.http`: includes the configured
+    /// sockets plus host Docker discovery candidates when `socket` is omitted.
+    pub fn confined_sockets(&self, configuration: &Value) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut push = |path: PathBuf| {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        };
+        for allowed in self.allowed_sockets(configuration) {
+            push(allowed.path);
+            if allowed.auto_docker {
+                for candidate in docker_socket_candidates(&DockerSocketEnv::from_process()) {
+                    push(candidate);
+                }
+            }
+        }
+        out
     }
 
     /// The capture a seal keeps in `native`, by the role's rule.
@@ -403,5 +456,39 @@ mod tests {
         let mut missing_required = member(&["inventory"], "evidence_only");
         missing_required.as_object_mut().unwrap().remove("kind");
         assert!(provider(missing_required).is_err());
+    }
+
+    #[test]
+    fn omitted_docker_socket_enables_host_discovery_and_confinement_while_explicit_stays_verbatim()
+    {
+        let mut docker_member = member(&["inventory"], "evidence_only");
+        docker_member["kind"] = json!("docker");
+        docker_member["sockets"] =
+            json!([{"pointer": "/socket", "default": DEFAULT_DOCKER_SOCKET}]);
+        let role = provider(docker_member).expect("docker role");
+
+        let omitted = role.allowed_sockets(&json!({}));
+        assert_eq!(
+            omitted,
+            [AllowedSocket {
+                path: PathBuf::from(DEFAULT_DOCKER_SOCKET),
+                auto_docker: true,
+            }]
+        );
+        let confined = role.confined_sockets(&json!({}));
+        assert!(confined.contains(&PathBuf::from(DEFAULT_DOCKER_SOCKET)));
+
+        let explicit = role.allowed_sockets(&json!({"socket": "/tmp/pinned.sock"}));
+        assert_eq!(
+            explicit,
+            [AllowedSocket {
+                path: PathBuf::from("/tmp/pinned.sock"),
+                auto_docker: false,
+            }]
+        );
+        assert_eq!(
+            role.confined_sockets(&json!({"socket": "/tmp/pinned.sock"})),
+            [PathBuf::from("/tmp/pinned.sock")]
+        );
     }
 }

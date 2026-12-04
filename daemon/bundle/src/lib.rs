@@ -27,6 +27,7 @@
 )]
 
 pub mod code_role;
+pub mod docker_socket;
 pub mod faults;
 pub mod frame;
 pub mod host_wire;
