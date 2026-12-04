@@ -79,6 +79,9 @@ func (f *fakeToolchain) Run(_ context.Context, c runner.Command) (runner.Result,
 	case line == "sccache --version":
 		// The user's Cargo configuration may name it; the wrapper preflight asks.
 		return runner.Result{Stdout: []byte("sccache 0.19.0\n")}, nil
+	case line == "kache --version":
+		// The user's Cargo configuration may name it; the wrapper preflight asks.
+		return runner.Result{Stdout: []byte("kache 2.5.0\n")}, nil
 	case strings.HasPrefix(line, "cargo build"), strings.HasPrefix(line, "cargo test"):
 		f.builds = append(f.builds, c)
 		if v, ok := c.Env["SOMEWHERE_VERSION"]; ok {
