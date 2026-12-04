@@ -8,7 +8,10 @@ use crate::workspace_fs::{
     ReadRequest, ReadResult, WorkspaceFsReply,
 };
 
-use super::{Call, MAX_CONCURRENT, NO_LINKS, check_path, io_problem, ran, tagged, try_map_bounded};
+use super::{
+    Call, MAX_CONCURRENT, NO_LINKS, ROOT_CD_FAILED_EXIT, ROOT_ESCAPE_EXIT, ROOT_NOT_DIR_EXIT,
+    check_path, io_problem, ran, tagged, try_map_bounded,
+};
 
 /// A NUL byte in this prefix marks a file binary, as git and rg judge it.
 const BINARY_PROBE: usize = 8000;
@@ -46,6 +49,15 @@ pub(super) async fn load(
         5 => problem("not_regular", "is not a regular file"),
         6 => problem("permission_denied", "cannot be read by the guest user"),
         7 => problem("escape_refused", "traverses or names a symbolic link"),
+        ROOT_ESCAPE_EXIT => Err(FsProblem::new(
+            "escape_refused",
+            "workspace root traverses or names a symbolic link",
+        )),
+        ROOT_NOT_DIR_EXIT => Err(FsProblem::new(
+            "not_directory",
+            "workspace root is not a directory",
+        )),
+        ROOT_CD_FAILED_EXIT => Err(FsProblem::new("not_found", "workspace root does not exist")),
         _ => Err(io_problem(path, &output)),
     }))
 }

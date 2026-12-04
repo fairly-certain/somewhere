@@ -13,8 +13,8 @@ use crate::workspace_fs::{
 
 use super::read::{is_binary, line_starts, load};
 use super::{
-    Call, MAX_CONCURRENT, NO_LINKS, check_path, hex_digest, map_bounded_drain_on_err, meta, ran,
-    tagged, try_map_bounded,
+    Call, MAX_CONCURRENT, NO_LINKS, ROOT_ESCAPE_EXIT, check_path, hex_digest,
+    map_bounded_drain_on_err, meta, ran, tagged, try_map_bounded,
 };
 
 const MAX_REPORTED_LINES: usize = 50;
@@ -326,7 +326,7 @@ async fn commit(
         let problem = match output {
             Ok(Ok(output)) if output.succeeded() => None,
             Ok(Ok(output)) => Some(match output.status {
-                7 => error(
+                7 | ROOT_ESCAPE_EXIT => error(
                     "escape_refused",
                     &path,
                     format!("{path} traverses or names a symbolic link"),

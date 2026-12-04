@@ -25,7 +25,7 @@ use jiff::SignedDuration;
 use crate::deps::{Clock, SystemClock};
 use crate::error::{ProviderError, reason};
 use crate::identity::MachineState;
-use crate::run::{GuestPath, RunDir, RunOutput, RunReply, RunRequest};
+use crate::run::{RunDir, RunOutput, RunReply, RunRequest};
 use crate::traits::{Executor, OperationContext};
 use crate::workspace_fs::{
     FsFuture, FsProblem, ListReply, ListRequest, PatchReply, PatchRequest, ReadReply, ReadRequest,
@@ -39,6 +39,26 @@ pub(crate) const NO_LINKS: &str = r#"no_links(){ acc='.'; rest=$1; while [ -n "$
 /// POSIX `sh` helper: returns non-zero if any parent directory component of `$1` is a symlink.
 pub(crate) const NO_PARENT_LINKS: &str =
     r#"no_parent_links(){ case "$1" in */*) no_links "${1%/*}";; *) return 0;; esac; };"#;
+
+/// Exit status returned by the root-confinement prelude when any component of the workspace
+/// `root` / `repository` is a symbolic link.
+pub(crate) const ROOT_ESCAPE_EXIT: i32 = 77;
+/// Exit status returned by the root-confinement prelude when the workspace `root` exists on disk
+/// but is not a directory.
+pub(crate) const ROOT_NOT_DIR_EXIT: i32 = 78;
+/// Exit status returned by the root-confinement prelude when `cd` into the workspace `root` fails.
+pub(crate) const ROOT_CD_FAILED_EXIT: i32 = 79;
+
+/// Sentinel written to stderr when a `warm_exec` target directory traverses a symbolic link.
+const WARM_ESCAPE_MARKER: &[u8] = b"SW_ROOT_ESCAPE\n";
+
+/// POSIX `sh` prelude that validates every path component of `$1` from `RunDir::Home` before
+/// changing directory into it, refusing any symbolic link component with [`ROOT_ESCAPE_EXIT`].
+const ROOT_PRELUDE: &str = r#"_sw_root=$1; shift; _sw_acc='.'; _sw_rest=$_sw_root; while [ -n "$_sw_rest" ]; do case "$_sw_rest" in */*) _sw_seg=${_sw_rest%%/*}; _sw_rest=${_sw_rest#*/};; *) _sw_seg=$_sw_rest; _sw_rest='';; esac; [ -z "$_sw_seg" ] || [ "$_sw_seg" = '.' ] && continue; _sw_acc="$_sw_acc/$_sw_seg"; [ -L "$_sw_acc" ] && exit 77; done; if [ -e "./$_sw_root" ] && [ ! -d "./$_sw_root" ]; then exit 78; fi; cd -- "./$_sw_root" || exit 79;"#;
+
+/// POSIX `sh` wrapper for `warm_exec` when the target directory is under `$HOME`: validates every
+/// component of `$1` before `cd` and `exec "$@"`.
+const WARM_DIR_WRAPPER: &str = r#"_sw_root=$1; shift; _sw_acc='.'; _sw_rest=$_sw_root; while [ -n "$_sw_rest" ]; do case "$_sw_rest" in */*) _sw_seg=${_sw_rest%%/*}; _sw_rest=${_sw_rest#*/};; *) _sw_seg=$_sw_rest; _sw_rest='';; esac; [ -z "$_sw_seg" ] || [ "$_sw_seg" = '.' ] && continue; _sw_acc="$_sw_acc/$_sw_seg"; [ -L "$_sw_acc" ] && { printf 'SW_ROOT_ESCAPE\n' >&2; exit 77; }; done; cd -- "./$_sw_root" || exit 127; exec "$@""#;
 
 /// Serves [`WorkspaceFs`] over an instance's [`Executor`].
 #[derive(Clone)]
@@ -235,7 +255,7 @@ impl Call<'_> {
     pub(crate) async fn probe_running(&self) -> Result<Ran, ProviderError> {
         self.argv(
             vec!["true".to_owned()],
-            None,
+            Some(RunDir::Home),
             BTreeMap::new(),
             None,
             self.timeout,
@@ -244,6 +264,9 @@ impl Call<'_> {
     }
 
     /// Runs `script` under `sh -c` with `args` as its positional parameters, in the root.
+    /// When `self.root` is under `$HOME`, runs from `RunDir::Home` and validates every component
+    /// of `self.root` with [`ROOT_PRELUDE`] before `cd`ing into it so a symlinked `root` or
+    /// `repository` can never escape the workspace home.
     pub(crate) async fn sh(
         &self,
         name: &str,
@@ -251,15 +274,30 @@ impl Call<'_> {
         args: impl IntoIterator<Item = String>,
         stdin: Option<Vec<u8>>,
     ) -> Result<Ran, ProviderError> {
-        let mut argv = vec![
-            "sh".to_owned(),
-            "-c".to_owned(),
-            script.to_owned(),
-            name.to_owned(),
-        ];
+        let mut argv = match self.root {
+            RunDir::Home => vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                script.to_owned(),
+                name.to_owned(),
+            ],
+            RunDir::UnderHome(rel) => vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                format!("{ROOT_PRELUDE} {script}"),
+                name.to_owned(),
+                rel.as_str().to_owned(),
+            ],
+        };
         argv.extend(args);
-        self.argv(argv, None, BTreeMap::new(), stdin, self.timeout)
-            .await
+        self.argv(
+            argv,
+            Some(RunDir::Home),
+            BTreeMap::new(),
+            stdin,
+            self.timeout,
+        )
+        .await
     }
 
     pub(crate) async fn argv(
@@ -338,39 +376,6 @@ fn capped_text(data: &[u8], limit: usize) -> (String, bool) {
         String::from_utf8_lossy(data.get(..cut).unwrap_or_default()).into_owned(),
         true,
     )
-}
-
-/// Why a step's `directory` under the root is refused before the step runs: a part of it
-/// that is a symbolic link, which would take the step outside the root. None for a step
-/// with no directory, or one with no link on its way.
-async fn confined(
-    call: &Call<'_>,
-    directory: Option<&GuestPath>,
-) -> Result<Result<Option<FsProblem>, MachineState>, ProviderError> {
-    let Some(directory) = directory else {
-        return Ok(Ok(None));
-    };
-    let script = format!(r#"{NO_LINKS} no_links "$1" || exit 7"#);
-    let output = match call
-        .sh(
-            "forge-step-dir",
-            &script,
-            [directory.as_str().to_owned()],
-            None,
-        )
-        .await?
-    {
-        Ok(output) => output,
-        Err(state) => return Ok(Err(state)),
-    };
-    Ok(Ok(match output.status {
-        0 => None,
-        7 => Some(FsProblem::new(
-            "escape_refused",
-            format!("the step's directory {directory} traverses a symbolic link"),
-        )),
-        _ => Some(io_problem("checking the step's directory", &output)),
-    }))
 }
 
 impl ExecutorFsFallback {
@@ -467,39 +472,59 @@ impl ExecutorFsFallback {
                 }
                 (Ok(dir), Some(_)) => {
                     probed = true;
-                    let ran = match confined(&call, step.directory.as_ref()).await? {
-                        Ok(None) => Ok(call
-                            .argv(step.argv.clone(), Some(dir), env, None, timeout)
-                            .await),
-                        Ok(Some(problem)) => Err(problem),
-                        Err(state) => Ok(Ok(Err(state))),
+                    let (exec_argv, under_rel) = match &dir {
+                        RunDir::Home => (step.argv.clone(), None),
+                        RunDir::UnderHome(rel) => {
+                            let mut wrapped = Vec::with_capacity(step.argv.len() + 5);
+                            wrapped.push("sh".to_owned());
+                            wrapped.push("-c".to_owned());
+                            wrapped.push(WARM_DIR_WRAPPER.to_owned());
+                            wrapped.push("forge-warm".to_owned());
+                            wrapped.push(rel.as_str().to_owned());
+                            wrapped.extend(step.argv.iter().cloned());
+                            (wrapped, Some(rel.clone()))
+                        }
                     };
+                    let ran = call
+                        .argv(exec_argv, Some(RunDir::Home), env, None, timeout)
+                        .await;
                     match ran {
-                        Err(problem) => Err(problem),
-                        Ok(ran) => match ran {
-                            Ok(Ok(output)) => Ok(output),
-                            Ok(Err(state)) => {
-                                if reply.steps.is_empty() {
-                                    return Ok(WorkspaceFsReply::NotRunning(state));
-                                }
-                                result.error = Some(FsProblem::new(
-                                    "not_running",
-                                    format!("the machine stopped ({state}) before this step ran"),
-                                ));
-                                result.duration_ms = self.millis_since(step_start);
-                                reply.ok = false;
-                                reply.steps.push(result);
-                                break;
+                        Ok(Ok(output)) => {
+                            if let Some(rel) = under_rel
+                                && output.status == ROOT_ESCAPE_EXIT
+                                && output.stderr == WARM_ESCAPE_MARKER
+                            {
+                                Err(FsProblem::new(
+                                    "escape_refused",
+                                    format!(
+                                        "workspace directory {rel} traverses or names a symbolic link"
+                                    ),
+                                ))
+                            } else {
+                                Ok(output)
                             }
-                            Err(ProviderError::Failed {
-                                reason: why,
-                                message,
-                            }) if why == reason::SW_PROVIDER_TIMEOUT => {
-                                result.timed_out = true;
-                                Err(FsProblem::new("timeout", message))
+                        }
+                        Ok(Err(state)) => {
+                            if reply.steps.is_empty() {
+                                return Ok(WorkspaceFsReply::NotRunning(state));
                             }
-                            Err(other) => Err(FsProblem::new("io", other.to_string())),
-                        },
+                            result.error = Some(FsProblem::new(
+                                "not_running",
+                                format!("the machine stopped ({state}) before this step ran"),
+                            ));
+                            result.duration_ms = self.millis_since(step_start);
+                            reply.ok = false;
+                            reply.steps.push(result);
+                            break;
+                        }
+                        Err(ProviderError::Failed {
+                            reason: why,
+                            message,
+                        }) if why == reason::SW_PROVIDER_TIMEOUT => {
+                            result.timed_out = true;
+                            Err(FsProblem::new("timeout", message))
+                        }
+                        Err(other) => Err(FsProblem::new("io", other.to_string())),
                     }
                 }
             };

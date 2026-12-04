@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::error::ProviderError;
 use crate::workspace_fs::{FsProblem, SearchMatch, SearchReply, SearchRequest, WorkspaceFsReply};
 
-use super::{Call, io_problem, ran};
+use super::{Call, ROOT_CD_FAILED_EXIT, ROOT_ESCAPE_EXIT, ROOT_NOT_DIR_EXIT, io_problem, ran};
 
 const DEFAULT_MATCHES: u64 = 200;
 const MAX_MATCHES: u64 = 5000;
@@ -68,6 +68,27 @@ pub(super) async fn search(
         ".".into(),
     ]);
     let output = ran!(call.sh("forge-search", RG, args, None).await?);
+    match output.status {
+        ROOT_ESCAPE_EXIT => {
+            reply.error = Some(FsProblem::new(
+                "escape_refused",
+                "workspace root traverses or names a symbolic link",
+            ));
+            return Ok(WorkspaceFsReply::Ok(reply));
+        }
+        ROOT_NOT_DIR_EXIT => {
+            reply.error = Some(FsProblem::new(
+                "not_a_directory",
+                "workspace root is not a directory",
+            ));
+            return Ok(WorkspaceFsReply::Ok(reply));
+        }
+        ROOT_CD_FAILED_EXIT => {
+            reply.error = Some(FsProblem::new("not_found", "workspace root does not exist"));
+            return Ok(WorkspaceFsReply::Ok(reply));
+        }
+        _ => {}
+    }
     let (found, files, output_truncated) = match output.status {
         NO_RG => {
             reply.engine = "grep".into();

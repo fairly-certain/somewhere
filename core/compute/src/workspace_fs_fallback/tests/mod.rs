@@ -383,3 +383,4 @@ fn stat_and_list_describe_without_following_or_descending_skipped_names() {
 
 mod edits;
 mod hardening;
+mod root_confinement;

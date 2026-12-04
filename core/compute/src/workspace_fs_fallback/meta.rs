@@ -5,7 +5,10 @@ use crate::error::ProviderError;
 use crate::identity::MachineState;
 use crate::workspace_fs::{FsMeta, FsProblem, ListReply, ListRequest, WorkspaceFsReply};
 
-use super::{Call, NO_LINKS, NO_PARENT_LINKS, check_path, io_problem, ran};
+use super::{
+    Call, NO_LINKS, NO_PARENT_LINKS, ROOT_CD_FAILED_EXIT, ROOT_ESCAPE_EXIT, ROOT_NOT_DIR_EXIT,
+    check_path, io_problem, ran,
+};
 
 const MAX_DEPTH: u64 = 16;
 const DEFAULT_ENTRIES: u64 = 1000;
@@ -18,16 +21,16 @@ const DEFAULT_SKIP: &[&str] = &[".git", "node_modules"];
 /// its SHA-256. Each operand is prefixed with `./` so `-` is never treated as an option/stdin.
 const STAT_BODY: &str = r#"sha=$1; shift; for raw do if ! no_parent_links "$raw"; then printf 'E\n'; continue; fi; p="./$raw"; if [ -e "$p" ] || [ -L "$p" ]; then s=$(stat -c '%F|%s|%a|%Y' -- "$p" 2>/dev/null) || s='?'; h=; if [ "$sha" = 1 ] && [ -f "$p" ] && [ ! -L "$p" ]; then h=$(sha256sum < "$p" 2>/dev/null | cut -c1-64); fi; printf '%s|%s\n' "$s" "$h"; else printf -- '-\n'; fi; done"#;
 
-/// `stat -c %F`'s words in the kinds a reply names.
+/// `stat -c %F` / BSD `stat -f %HT`'s words in the kinds a reply names.
 fn kind(word: &str) -> &'static str {
     match word {
-        "regular file" | "regular empty file" => "file",
-        "directory" => "directory",
-        "symbolic link" => "symlink",
-        "fifo" => "fifo",
-        "socket" => "socket",
-        "character special file" => "char_device",
-        "block special file" => "block_device",
+        "regular file" | "regular empty file" | "Regular File" => "file",
+        "directory" | "Directory" => "directory",
+        "symbolic link" | "Symbolic Link" => "symlink",
+        "fifo" | "Fifo File" => "fifo",
+        "socket" | "Socket" => "socket",
+        "character special file" | "Character Device" => "char_device",
+        "block special file" | "Block Device" => "block_device",
         _ => "other",
     }
 }
@@ -86,6 +89,15 @@ pub(super) async fn stat(
         Ok(output) => output,
         Err(state) => return Ok(Err(state)),
     };
+    if output.status == ROOT_ESCAPE_EXIT {
+        for item in items.iter_mut().filter(|m| m.error.is_none()) {
+            item.error = Some(FsProblem::new(
+                "escape_refused",
+                "workspace root traverses or names a symbolic link",
+            ));
+        }
+        return Ok(Ok(items));
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     let mut lines = text.lines();
     for item in items.iter_mut().filter(|m| m.error.is_none()) {
@@ -113,18 +125,25 @@ pub(super) async fn stat(
 /// Exits 4 when the target directory is missing, 5 when it is not a directory, and 7 when any
 /// component of the target directory is a symlink; then lists it with `find -P` emitting
 /// NUL-delimited (`\0`) `E|type|size|mode|mtime|path` or `S|path` records.
-const LIST_BODY: &str = r#"raw=$1; d=$2; shift 2; if [ -n "$raw" ]; then no_links "$raw" || exit 7; fi; if [ ! -e "$d" ]; then exit 4; elif [ ! -d "$d" ]; then exit 5; fi; exec find -P "$d" "$@""#;
-
-/// Formats each `find` batch entry as a NUL-delimited record so filenames containing newlines
-/// never split or corrupt the listing.
-const STAT_RECORD: &str = r#"for f do s=$(stat -c '%F|%s|%a|%Y' -- "$f" 2>/dev/null) || continue; printf 'E|%s|%s\0' "$s" "$f"; done"#;
+///
+/// Probes GNU `stat --printf` once up front so Linux/GNU guests emit NUL-delimited records in one
+/// batched `stat` process per `find` chunk (zero per-entry shell forks). Guests without GNU
+/// `stat --printf` fall back to BSD `stat -f` or a POSIX `stat -c` loop.
+const LIST_BODY: &str = r#"raw=$1; d=$2; shift 2; if [ -n "$raw" ]; then no_links "$raw" || exit 7; fi; if [ ! -e "$d" ]; then exit 4; elif [ ! -d "$d" ]; then exit 5; fi; if stat --printf '' -- . >/dev/null 2>&1; then exec find -P "$d" "$@" -exec stat --printf 'E|%F|%s|%a|%Y|%n\0' -- {} +; elif stat -f '%HT' -- . >/dev/null 2>&1; then exec find -P "$d" "$@" -exec sh -c 'for f do s=$(stat -f "%HT|%z|%Lp|%m" -- "$f" 2>/dev/null) || continue; printf "E|%s|%s\0" "$s" "$f"; done' _ {} +; else exec find -P "$d" "$@" -exec sh -c 'for f do s=$(stat -c "%F|%s|%a|%Y" -- "$f" 2>/dev/null) || continue; printf "E|%s|%s\0" "$s" "$f"; done' _ {} +; fi"#;
 
 pub(super) async fn list(
     call: &Call<'_>,
     request: &ListRequest,
 ) -> Result<WorkspaceFsReply<ListReply>, ProviderError> {
-    let dir = request.path.trim_end_matches('/');
     let mut reply = ListReply::default();
+    // Check for absolute paths before trimming trailing slashes so "/" or "/etc" is always
+    // refused with `escape_refused` instead of being silently rewritten to a relative path.
+    if request.path.starts_with('/') {
+        ran!(call.probe_running().await?);
+        reply.error = check_path(&request.path).err();
+        return Ok(WorkspaceFsReply::Ok(reply));
+    }
+    let dir = request.path.trim_end_matches('/');
     if !dir.is_empty()
         && let Err(problem) = check_path(dir)
     {
@@ -166,9 +185,8 @@ pub(super) async fn list(
             args.extend(["-name".into(), name.clone()]);
         }
         args.extend([")".into(), "-prune".into()]);
-        args.extend(["-exec", "printf", "S|%s\\0", "{}", ";", "-o"].map(String::from));
+        args.extend(["-exec", "printf", "S|%s\\0", "{}", "+", "-o"].map(String::from));
     }
-    args.extend(["-exec", "sh", "-c", STAT_RECORD, "_", "{}", "+"].map(String::from));
     let script = format!("{NO_LINKS} {LIST_BODY}");
     let output = ran!(call.sh("forge-list", &script, args, None).await?);
     match output.status {
@@ -185,6 +203,21 @@ pub(super) async fn list(
                 "escape_refused",
                 format!("{dir} traverses or names a symbolic link"),
             ))
+        }
+        ROOT_ESCAPE_EXIT => {
+            reply.error = Some(FsProblem::new(
+                "escape_refused",
+                "workspace root traverses or names a symbolic link",
+            ))
+        }
+        ROOT_NOT_DIR_EXIT => {
+            reply.error = Some(FsProblem::new(
+                "not_directory",
+                "workspace root is not a directory",
+            ))
+        }
+        ROOT_CD_FAILED_EXIT => {
+            reply.error = Some(FsProblem::new("not_found", "workspace root does not exist"))
         }
         _ if output.stdout.is_empty() => reply.error = Some(io_problem(dir, &output)),
         _ => {}

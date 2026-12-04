@@ -113,6 +113,15 @@ fn guest_home_for(state: &crate::state::State, name: &str) -> Option<PathBuf> {
 }
 
 fn resolve_cwd(home: &Path, dir: &RunDir) -> Result<PathBuf, ProviderError> {
+    let escape = |rel: &str, detail: &str| {
+        ProviderError::from(
+            ProviderRefusal::new(
+                reason::SW_PROVIDER_ACTION_UNSUPPORTED,
+                format!("guest path {rel:?} {detail}"),
+            )
+            .action(Action::EXEC),
+        )
+    };
     match dir {
         RunDir::Home => Ok(home.to_path_buf()),
         RunDir::UnderHome(rel) => {
@@ -123,15 +132,40 @@ fn resolve_cwd(home: &Path, dir: &RunDir) -> Result<PathBuf, ProviderError> {
                     Component::ParentDir | Component::RootDir | Component::Prefix(_)
                 )
             }) {
-                return Err(ProviderError::from(
-                    ProviderRefusal::new(
-                        reason::SW_PROVIDER_ACTION_UNSUPPORTED,
-                        format!("guest path {:?} escapes guest_root", rel.as_str()),
-                    )
-                    .action(Action::EXEC),
+                return Err(escape(rel.as_str(), "escapes guest_root"));
+            }
+            // Walk every path component under `home` without following symlinks so a symlinked
+            // workspace root or repository (`evil_root -> ../outside`, `dir_escape -> /etc`) can
+            // never escape `guest_root`.
+            let mut cur = home.to_path_buf();
+            for component in rel_path.components() {
+                let Component::Normal(segment) = component else {
+                    continue;
+                };
+                cur.push(segment);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(escape(
+                            rel.as_str(),
+                            "traverses or names a symbolic link and escapes guest_root",
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(_) => break,
+                }
+            }
+            let target = home.join(rel_path);
+            if let (Ok(canon_home), Ok(canon_target)) =
+                (std::fs::canonicalize(home), std::fs::canonicalize(&target))
+                && !canon_target.starts_with(&canon_home)
+            {
+                return Err(escape(
+                    rel.as_str(),
+                    "resolves outside guest_root after canonicalization",
                 ));
             }
-            Ok(home.join(rel_path))
+            Ok(target)
         }
     }
 }
@@ -476,4 +510,47 @@ fn facts(name: &str, argv: &[String], checkouts: Option<&Vec<Value>>) -> Value {
         document["freshness"]["checkout"] = json!(commit);
     }
     document
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sw_compute::GuestPath;
+
+    #[test]
+    fn resolve_cwd_refuses_symlinked_root_and_repository_escapes() {
+        let base = std::env::temp_dir().join(format!("sw-fake-guest-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("guest_root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(home.join("stack/real_repo")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        std::os::unix::fs::symlink(&outside, home.join("evil_root")).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("stack/evilrepo")).unwrap();
+        std::os::unix::fs::symlink("/etc", home.join("dir_escape")).unwrap();
+
+        // Legitimate home and nested directories pass.
+        assert_eq!(resolve_cwd(&home, &RunDir::Home).unwrap(), home);
+        assert_eq!(
+            resolve_cwd(
+                &home,
+                &RunDir::UnderHome(GuestPath::new("stack/real_repo").unwrap())
+            )
+            .unwrap(),
+            home.join("stack/real_repo")
+        );
+
+        // Symlinked root, symlinked repository, nested path under symlink, and /etc symlink are refused.
+        for escaping in ["evil_root", "evil_root/sub", "stack/evilrepo", "dir_escape"] {
+            let err = resolve_cwd(&home, &RunDir::UnderHome(GuestPath::new(escaping).unwrap()))
+                .expect_err(&format!("{escaping} must be refused"));
+            assert!(
+                err.to_string().contains("symbolic link") || err.to_string().contains("escapes"),
+                "unexpected error for {escaping}: {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
