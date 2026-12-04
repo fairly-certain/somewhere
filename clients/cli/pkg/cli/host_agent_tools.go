@@ -77,7 +77,7 @@ func newHostSyncAgentTools(options *globalOptions, run runner.Runner) *cobra.Com
 			}
 			result := hostAgentToolsResult{
 				Version:     options.config.Toolchain.ChromeDevToolsMCP,
-				Launcher:    filepath.Join(home, ".local", "bin", "forge-chrome-devtools-mcp"),
+				Launcher:    filepath.Join(home, ".local", "bin", "sw-chrome-devtools-mcp"),
 				ForgeBinary: forgeBinary,
 				MCPProfile:  mcpProfile,
 				DryRun:      dryRun,

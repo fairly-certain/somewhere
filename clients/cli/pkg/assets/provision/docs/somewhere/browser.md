@@ -13,7 +13,7 @@ Read this guide for this task. Read `~/stack/AGENTS.md` for shared rules.
   provide an absolute path, such as `~/stack/shots/<name>.png`.
 - `stack shot <url> [name]` saves a full-page PNG to `~/stack/shots/`; read the image to verify layout.
 - Somewhere registers `chrome-devtools` at user scope for Claude Code, Codex, OpenCode, pi and oh-my-pi.
-  They all call `~/.local/bin/forge-chrome-devtools-mcp`, using the version pinned by the host's
+  They all call `~/.local/bin/sw-chrome-devtools-mcp`, using the version pinned by the host's
   `toolchain.chrome_devtools_mcp`. Each session launches a headless browser with a temporary isolated
   profile; authenticate using the local test account instructions above. Use it for console errors,
   network inspection and performance traces. Claude Code also has the Playwright MCP.

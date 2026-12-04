@@ -68,7 +68,11 @@ print(os.environ.get('MCP_VERSION', '1.2.3') if '--version' in sys.argv else jso
         opencode = self.home / ".config/opencode/opencode.jsonc"
         opencode.parent.mkdir(parents=True)
         opencode.write_text('{/* comment */ "model": "keep", "mcp": {"other": {"url": "https://example.test/a//b",},},}')
+        legacy_launcher = self.home / ".local/bin/forge-chrome-devtools-mcp"
+        legacy_launcher.parent.mkdir(parents=True, exist_ok=True)
+        legacy_launcher.write_text("#!/bin/sh\n")
         self.run_sync()
+        self.assertFalse(legacy_launcher.exists())
         self.assertEqual(shared.read_text(), original)
         pi = json.loads((self.home / ".pi/agent/mcp.json").read_text())
         self.assertTrue(pi["otherSetting"])
@@ -76,7 +80,7 @@ print(os.environ.get('MCP_VERSION', '1.2.3') if '--version' in sys.argv else jso
         code = json.loads(opencode.read_text())
         self.assertEqual(code["model"], "keep")
         self.assertEqual(code["mcp"]["other"]["url"], "https://example.test/a//b")
-        launcher = self.home / ".local/bin/forge-chrome-devtools-mcp"
+        launcher = self.home / ".local/bin/sw-chrome-devtools-mcp"
         for relative, key in [(".claude.json", "mcpServers"), (".omp/agent/mcp.json", "mcpServers"),
                               (".pi/agent/mcp.json", "mcpServers"), (".config/opencode/opencode.jsonc", "mcp")]:
             servers = json.loads((self.home / relative).read_text())[key]
@@ -106,7 +110,7 @@ print(os.environ.get('MCP_VERSION', '1.2.3') if '--version' in sys.argv else jso
     def test_failures_preserve_previous_installation(self):
         for failure in ("invalid config", "download", "wrong version", "floating pin"):
             with self.subTest(failure=failure):
-                launcher = self.home / ".local/bin/forge-chrome-devtools-mcp"
+                launcher = self.home / ".local/bin/sw-chrome-devtools-mcp"
                 launcher.parent.mkdir(parents=True, exist_ok=True)
                 launcher.write_text("previous launcher")
                 config = self.home / ".claude.json"
@@ -140,7 +144,7 @@ print(os.environ.get('MCP_VERSION', '1.2.3') if '--version' in sys.argv else jso
         self.assertTrue(text.endswith(suffix))
         servers = tomllib.loads(text)["mcp_servers"]
         self.assertEqual(servers["chrome-devtools"], {
-            "command": str(self.home / ".local/bin/forge-chrome-devtools-mcp"),
+            "command": str(self.home / ".local/bin/sw-chrome-devtools-mcp"),
             "args": [],
             "enabled": False,
             "env": {"CUSTOM_CHROME": "keep"},
@@ -209,7 +213,7 @@ print(os.environ.get('MCP_VERSION', '1.2.3') if '--version' in sys.argv else jso
 
         result = self.run_sync()
         self.assertIn(f"Somewhere MCP ({sw_bin} mcp serve --profile coding)", result.stdout)
-        launcher = str(self.home / ".local/bin/forge-chrome-devtools-mcp")
+        launcher = str(self.home / ".local/bin/sw-chrome-devtools-mcp")
         want_args = ["mcp", "serve", "--profile", "coding"]
 
         claude = json.loads((self.home / ".claude.json").read_text())

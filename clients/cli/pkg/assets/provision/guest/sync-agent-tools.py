@@ -331,7 +331,8 @@ def main(version):
     node = shutil.which("node")
     if not node or not shutil.which("npm"):
         raise RuntimeError("Node.js and npm must be installed before syncing agent tools")
-    launcher = HOME / ".local/bin/forge-chrome-devtools-mcp"
+    launcher = HOME / ".local/bin/sw-chrome-devtools-mcp"
+    legacy_launcher = HOME / ".local/bin/forge-chrome-devtools-mcp"
     codex_home = Path(os.environ.get("CODEX_HOME", HOME / ".codex"))
     pi_home = Path(os.environ.get("PI_CODING_AGENT_DIR", HOME / ".pi/agent"))
     xdg = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
@@ -409,6 +410,7 @@ def main(version):
     for path, value in updates:
         write_local(path, value)
     write_local(launcher, content, 0o755)
+    legacy_launcher.unlink(missing_ok=True)
     if offload_hook_content is not None:
         write_local(offload_hook_target, offload_hook_content, 0o755)
     if forge_binary:

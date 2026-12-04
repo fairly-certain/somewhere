@@ -58,7 +58,7 @@ func TestHostAgentToolsSyncExecutionAndDryRun(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if result.Version != "1.2.3" || result.DryRun != scenario.dryRun || result.Launcher != filepath.Join(home, ".local/bin/forge-chrome-devtools-mcp") || result.ForgeBinary != wantForge || result.MCPProfile != "coding" {
+				if result.Version != "1.2.3" || result.DryRun != scenario.dryRun || result.Launcher != filepath.Join(home, ".local/bin/sw-chrome-devtools-mcp") || result.ForgeBinary != wantForge || result.MCPProfile != "coding" {
 					t.Fatalf("result=%+v wantForge=%q", result, wantForge)
 				}
 			}
