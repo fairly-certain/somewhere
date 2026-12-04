@@ -33,13 +33,17 @@ impl Mcp {
                 // structuredContent intact as the read's declared output schema requires.
                 let text = workspace_text::render(name, &answer.summary, &output)
                     .unwrap_or(answer.summary);
-                Some(json!({
+                let mut out = json!({
                     "resultType": "complete",
                     "isError": false,
                     "structuredContent": output,
                     "content": [text_block(text)],
                     "_meta": self.meta(Map::from_iter([(META_FAST.to_owned(), json!(true))])),
-                }))
+                });
+                if name.starts_with("workspace.") {
+                    super::results::enforce_workspace_inline_budget(&mut out);
+                }
+                Some(out)
             }
             Fast::Refused(refusal) => {
                 let mut out = tool_error(

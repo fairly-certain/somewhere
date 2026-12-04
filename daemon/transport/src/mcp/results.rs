@@ -73,9 +73,90 @@ pub(super) fn tool_error(
     json!({"resultType": "complete", "isError": true, "content": content, "_meta": meta})
 }
 
+/// Hard inline JSON response budget (38 KiB = 38,912 bytes) for `workspace.*` MCP tool results.
+pub(super) const MAX_INLINE_RESULT_BYTES: usize = 38 << 10;
+
+/// Headroom reserved for the outer JSON-RPC 2.0 envelope (`{"jsonrpc":"2.0","id":...,"result":...}`)
+/// so the complete HTTP/JSON-RPC response stays within [`MAX_INLINE_RESULT_BYTES`].
+const JSONRPC_ENVELOPE_RESERVE: usize = 128;
+
 /// Bounded preview sizes emitted when a spilled artifact exceeds [`Mcp::INLINE_HYDRATE_LIMIT`].
 const PREVIEW_HEAD_BYTES: usize = 4 << 10;
 const PREVIEW_TAIL_BYTES: usize = 8 << 10;
+
+/// Counts bytes written by `serde_json::to_writer` without allocating.
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn json_byte_len(value: &Value) -> usize {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value).map_or(usize::MAX, |()| counter.0)
+}
+
+/// Enforces the 38 KiB inline cap on the serialized MCP tool result for `workspace.*` verbs.
+///
+/// Small workspace results that fit comfortably within the 38 KiB total budget keep
+/// `structuredContent` intact. When `structuredContent` would push the serialized response past
+/// the cap, `structuredContent` is omitted (the plain-text block already renders compact text
+/// with full 64-hex `sha256:` digests). If JSON-escaped plain text plus links still exceeds the
+/// budget, `content[0]["text"]` is trimmed cleanly on a UTF-8 boundary so the total serialized
+/// MCP response is always `<= 38 KiB` (`38_912` bytes).
+pub(super) fn enforce_workspace_inline_budget(out: &mut Value) {
+    let budget = MAX_INLINE_RESULT_BYTES.saturating_sub(JSONRPC_ENVELOPE_RESERVE);
+    if json_byte_len(out) <= budget {
+        return;
+    }
+    if let Some(obj) = out.as_object_mut() {
+        obj.remove("structuredContent");
+    }
+    if json_byte_len(out) <= budget {
+        return;
+    }
+    const SUFFIX: &str = "\n[truncated to 38 KiB]";
+    for _ in 0..8 {
+        let current_len = json_byte_len(out);
+        if current_len <= budget {
+            break;
+        }
+        let excess = current_len - budget;
+        let Some(text) = out
+            .pointer("/content/0/text")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            break;
+        };
+        let has_suffix = text.ends_with(SUFFIX);
+        let body = text.strip_suffix(SUFFIX).unwrap_or(&text);
+        let extra_suffix = if has_suffix { 0 } else { SUFFIX.len() };
+        let target_raw = body
+            .len()
+            .saturating_sub(excess.max(1))
+            .saturating_sub(extra_suffix);
+        let mut cut = target_raw.min(body.len());
+        while cut > 0 && !body.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let trimmed = body.get(..cut).unwrap_or_default().trim_end();
+        let next = format!("{trimmed}{SUFFIX}");
+        if let Some(slot) = out.pointer_mut("/content/0/text") {
+            *slot = Value::String(next);
+        }
+        if cut == 0 {
+            break;
+        }
+    }
+}
 
 /// Spilled artifact metadata when the full retained output exceeds [`Mcp::INLINE_HYDRATE_LIMIT`].
 struct OversizedArtifact {
@@ -283,6 +364,9 @@ impl Mcp {
         content.extend(self.evidence_links(read));
         out["content"] = Value::Array(content);
         out["_meta"] = self.meta(meta);
+        if is_workspace {
+            enforce_workspace_inline_budget(&mut out);
+        }
         out
     }
 }
@@ -352,5 +436,163 @@ mod tests {
         let unicode = "é".repeat(10_000);
         let preview = head_tail_preview(&unicode, 101, 101);
         assert!(preview.contains("bytes omitted"));
+    }
+
+    #[test]
+    fn workspace_inline_budget_keeps_small_structured_content_and_caps_large_outputs_to_38_kib() {
+        let cap = MAX_INLINE_RESULT_BYTES;
+        let wrap_rpc = |result: &Value| {
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": result,
+            }))
+            .expect("serialize")
+            .len()
+        };
+
+        // 1. Small workspace.read.v1 stays well under 38 KiB and keeps structuredContent intact.
+        let small_data = json!({
+            "machine": "apple/int-9313",
+            "root": "~",
+            "items": [{
+                "path": "src/a.ts",
+                "exists": true,
+                "sha256": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "start_line": 1,
+                "end_line": 1,
+                "total_lines": 1,
+                "content": "export const x = 1;\n"
+            }],
+            "total_bytes": 20
+        });
+        let small_text =
+            workspace_text::render(sw_names::WORKSPACE_READ_V1, "", &small_data).expect("renders");
+        let mut small_out = json!({
+            "resultType": "complete",
+            "isError": false,
+            "structuredContent": small_data,
+            "content": [text_block(small_text)],
+            "_meta": {"dev.fairlycertain.somewhere/fast": true},
+        });
+        enforce_workspace_inline_budget(&mut small_out);
+        assert!(small_out.get("structuredContent").is_some());
+        assert!(wrap_rpc(&small_out) <= cap);
+
+        // 2. Large 200-match and 5,000-match workspace.search.v1 drop structuredContent and stay <= 38 KiB.
+        for count in [200usize, 5_000usize] {
+            let matches: Vec<Value> = (0..count)
+                .map(|i| {
+                    json!({
+                        "path": format!("packages/pkg{:02}/src/components/mod_{i:04}.ts", i % 50),
+                        "line": 1,
+                        "column": 24,
+                        "text": format!("export const marker{i:04} = \"PERFNEEDLE38_LONG_MATCH_LINE_CONTENT\";"),
+                        "context_before": [],
+                        "context_after": [],
+                    })
+                })
+                .collect();
+            let data = json!({
+                "machine": "apple/int-9313",
+                "root": "~",
+                "matches": matches,
+                "match_count": count,
+                "truncated": false,
+                "files_searched": count,
+                "engine": "rg",
+            });
+            let text =
+                workspace_text::render(sw_names::WORKSPACE_SEARCH_V1, "Found matches", &data)
+                    .expect("renders");
+            let mut out = json!({
+                "resultType": "complete",
+                "isError": false,
+                "structuredContent": data,
+                "content": [text_block(text)],
+                "_meta": {"dev.fairlycertain.somewhere/fast": true},
+            });
+            assert!(
+                wrap_rpc(&out) > cap,
+                "precondition: {count} matches exceeded 38 KiB"
+            );
+            enforce_workspace_inline_budget(&mut out);
+            let total = wrap_rpc(&out);
+            assert!(
+                total <= cap,
+                "search({count}): serialized JSON-RPC {total} bytes must be <= {cap}"
+            );
+            assert!(
+                out.get("structuredContent").is_none(),
+                "search({count}): oversized structuredContent must be omitted"
+            );
+        }
+
+        // 3. Large 2 MiB workspace.read.v1, 60-file outline, and depth-4 list all stay <= 38 KiB.
+        let big_read = json!({
+            "machine": "apple/int-9313",
+            "root": "~",
+            "items": [{
+                "path": "src/big.ts",
+                "exists": true,
+                "sha256": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "start_line": 1,
+                "end_line": 40_000,
+                "total_lines": 40_000,
+                "content": "export const line = \"é—quoted\\n\";\n".repeat(40_000)
+            }],
+            "total_bytes": 1_400_000
+        });
+        let big_outline = json!({
+            "machine": "apple/int-9313",
+            "root": "~",
+            "files": (0..60).map(|f| json!({
+                "path": format!("packages/pkg_{f:02}/src/index.ts"),
+                "language": "typescript",
+                "symbols": (0..30).map(|s| json!({
+                    "kind": "function",
+                    "name": format!("exportedHelper_{f}_{s}"),
+                    "line": s * 5 + 1,
+                    "signature": format!("export async function exportedHelper_{f}_{s}(input: string): Promise<number>")
+                })).collect::<Vec<_>>()
+            })).collect::<Vec<_>>()
+        });
+        let big_list = json!({
+            "machine": "apple/int-9313",
+            "root": "~",
+            "path": "",
+            "entries": (0..1_500).map(|i| json!({
+                "path": format!("packages/pkg{:02}/src/mod_{i:04}.ts", i % 50),
+                "exists": true,
+                "kind": "file",
+                "size": 128,
+                "mode": 420,
+                "mtime_ms": 1_700_000_000_000i64
+            })).collect::<Vec<_>>(),
+            "truncated": true,
+            "skipped": [".git", "node_modules"]
+        });
+
+        for (cap_name, payload) in [
+            (sw_names::WORKSPACE_READ_V1, big_read),
+            (sw_names::WORKSPACE_OUTLINE_V1, big_outline),
+            (sw_names::WORKSPACE_LIST_V1, big_list),
+        ] {
+            let text = workspace_text::render(cap_name, "summary", &payload).expect("renders");
+            let mut out = json!({
+                "resultType": "complete",
+                "isError": false,
+                "structuredContent": payload,
+                "content": [text_block(text)],
+                "_meta": {"dev.fairlycertain.somewhere/fast": true},
+            });
+            enforce_workspace_inline_budget(&mut out);
+            let total = wrap_rpc(&out);
+            assert!(
+                total <= cap,
+                "{cap_name}: serialized JSON-RPC {total} bytes must be <= {cap}"
+            );
+            assert!(out.get("structuredContent").is_none());
+        }
     }
 }
