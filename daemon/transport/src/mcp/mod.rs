@@ -718,6 +718,44 @@ mod tests {
     }
 
     #[test]
+    fn both_instruction_profiles_steer_to_compute_brief_and_contexts() {
+        for (name, instructions) in [
+            ("INSTRUCTIONS", INSTRUCTIONS),
+            ("CODING_INSTRUCTIONS", CODING_INSTRUCTIONS),
+        ] {
+            assert!(
+                instructions.contains(r#"{"view": "compute-brief"}"#),
+                "{name} must steer to compute-brief: {instructions}"
+            );
+            assert!(
+                instructions.contains(r#"{"view": "contexts"}"#),
+                "{name} must steer to contexts: {instructions}"
+            );
+            assert!(
+                !instructions.contains(r#"{"view": "providers"}"#),
+                "{name} must not steer directly to the bulky providers view: {instructions}"
+            );
+            assert!(
+                instructions.contains("PAYG"),
+                "{name} must mention PAYG rules: {instructions}"
+            );
+        }
+        for needle in [
+            "payg",
+            "explicit user approval",
+            "sw dev up --provider <instance>",
+            "sw dev run -- <cmd>",
+            "sw dev down",
+            "sw offload advise/run",
+        ] {
+            assert!(
+                CODING_INSTRUCTIONS.contains(needle),
+                "CODING_INSTRUCTIONS missing {needle}: {CODING_INSTRUCTIONS}"
+            );
+        }
+    }
+
+    #[test]
     fn the_coding_instructions_carry_the_cheat_sheet_within_claude_codes_limit() {
         for needle in [
             "workspace.capsule.v1",

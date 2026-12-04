@@ -94,7 +94,8 @@ impl Profile {
 /// rest where it is needed.
 pub(super) const INSTRUCTIONS: &str = "Somewhere runs work on machines and services as Operations. Work in two steps. \
 First read the View that names your target with the view.read tool: {\"view\": \"machines\"} for a machine, \
-{\"view\": \"providers\"} for compute providers, or {\"view\": \"<name>\", \"describe\": true} for a View's arguments. \
+{\"view\": \"compute-brief\"} for host pressure, compute pools, quotas, and PAYG rules (prefer over providers, which is 10x larger), \
+{\"view\": \"contexts\"} for the active workspace context, or {\"view\": \"<name>\", \"describe\": true} for a View's arguments. \
 Then call the capability with the target exactly as the View shows it, such as machine.start.v1 {\"machine\": \"apple/int-9313\"}. \
 Each result's text begins with the op_ ID of the Operation it ran: record your conclusion on it with \
 kernel.operation.note.v1 {\"operation\": \"<op_ID>\", \"text\": \"...\", \"revision\": 0}, naming the Operations and evidence it rests on. \
@@ -110,7 +111,8 @@ Navigate with workspace.outline.v1 (symbols with line ranges, one per line) and 
 Batch exploration into one workspace.eval.v1 script with the ws SDK: ws.list, ws.search, ws.read, ws.readMany, ws.outline, ws.json, ws.run; return a small value. With write: true, ws.write and ws.replace roll back together if the script throws. \
 Edit with workspace.patch.v1: edits carry expected_sha256; verify: [{\"command\": [\"eslint\", \"{touched}\"]}] checks the patched files under the same Lease, revert_on_verify_failure rolls back a failed check, and best_effort applies each file's edits on their own, listing refused files in failed_edits. \
 Build and test with workspace.run.v1 steps; parallel: true runs independent steps at once. workspace.revert.v1 undoes a patch by the operation its result names. \
-For host pressure and active compute pools before heavy runs, read view.read {\"view\": \"compute-brief\"} (or call compute.advise.v1). \
+Before heavy runs, always read view.read {\"view\": \"compute-brief\"} first (10x smaller than providers) for host pressure, active pools, remaining allowance/quotas, and PAYG approval rules, and view.read {\"view\": \"contexts\"} for active work/personal context; never spend on payg providers without explicit user approval. \
+For remote repo execution, use sw dev up --provider <instance>, sw dev run -- <cmd>, and sw dev down (or sw offload advise/run). \
 For credentials or OTP codes, never ask for raw secrets in chat: read view.read {\"view\": \"secrets_bindings\"} and pass binding names in workspace.run.v1 secrets (resolved on the host and scrubbed from output). \
 Results are plain text: file contents verbatim, one match or symbol per line, each step's output under its own header.";
 
