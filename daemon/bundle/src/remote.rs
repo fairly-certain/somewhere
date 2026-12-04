@@ -764,6 +764,7 @@ impl Shared {
                         written,
                         class,
                         self.provider.bundle.clone(),
+                        clock,
                     )),
                 ));
             }

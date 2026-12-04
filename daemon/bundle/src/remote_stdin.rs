@@ -10,16 +10,17 @@
 
 use std::sync::{Arc, Mutex};
 
+use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use sw_compute::{
-    Action, ExecChunk, ExecControl, ExecIo, ExecSession, ExecStream, Executor, InstanceId,
+    Action, Clock, ExecChunk, ExecControl, ExecIo, ExecSession, ExecStream, Executor, InstanceId,
     LookupContext, OperationContext, ProviderError, ProviderRefusal, RunReply, RunRequest,
     TerminalSize, reason,
 };
 use sw_kernel_types::{Disposition, EffectFuture};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
-use crate::remote::{Class, First, Remote, RunOutput, Shared, lock};
+use crate::remote::{Class, First, Remote, RunOutput, Shared, bounded, lock};
 use crate::wire::{self, Asked, Bytes, PART, WireOp, WireStdin, method};
 
 pub(crate) enum DispatchedRun {
@@ -59,6 +60,10 @@ pub(crate) async fn dispatch_run(
 /// non-PTY streaming `executor.run` call to a remote bundle (64 MiB).
 const MAX_STREAMED_STDIN_BYTES: usize = 64 << 20;
 
+/// Maximum time a deferred non-PTY streaming run waits without any stdin chunk or EOF before
+/// failing fast so an abandoned client never holds a driver bulkhead permit indefinitely.
+const STDIN_IDLE_TIMEOUT: SignedDuration = SignedDuration::from_secs(30);
+
 struct StdinBuffer {
     bytes: Vec<u8>,
     tx: Option<oneshot::Sender<Vec<u8>>>,
@@ -73,31 +78,37 @@ impl Drop for StdinBuffer {
     }
 }
 
-struct BufferedStdinControl(Arc<Mutex<StdinBuffer>>);
+struct BufferedStdinControl {
+    buffer: Arc<Mutex<StdinBuffer>>,
+    activity: Arc<Notify>,
+}
 
 impl ExecControl for BufferedStdinControl {
     fn write_stdin(&self, bytes: Vec<u8>) -> EffectFuture<'_, Result<(), ProviderError>> {
         Box::pin(async move {
-            let mut state = lock(&self.0);
-            if state.tx.is_none() {
-                return Err(ProviderError::Failed {
-                    reason: reason::SW_PROVIDER_FAILED,
-                    message: "standard input is already closed".into(),
-                });
+            {
+                let mut state = lock(&self.buffer);
+                if state.tx.is_none() {
+                    return Err(ProviderError::Failed {
+                        reason: reason::SW_PROVIDER_FAILED,
+                        message: "standard input is already closed".into(),
+                    });
+                }
+                if state.bytes.len().saturating_add(bytes.len()) > MAX_STREAMED_STDIN_BYTES {
+                    return Err(ProviderError::Refused(Box::new(
+                        ProviderRefusal::new(
+                            reason::SW_PROVIDER_FAILED,
+                            format!(
+                                "streamed standard input exceeds the {} MiB limit",
+                                MAX_STREAMED_STDIN_BYTES >> 20
+                            ),
+                        )
+                        .action(Action::EXEC),
+                    )));
+                }
+                state.bytes.extend_from_slice(&bytes);
             }
-            if state.bytes.len().saturating_add(bytes.len()) > MAX_STREAMED_STDIN_BYTES {
-                return Err(ProviderError::Refused(Box::new(
-                    ProviderRefusal::new(
-                        reason::SW_PROVIDER_FAILED,
-                        format!(
-                            "streamed standard input exceeds the {} MiB limit",
-                            MAX_STREAMED_STDIN_BYTES >> 20
-                        ),
-                    )
-                    .action(Action::EXEC),
-                )));
-            }
-            state.bytes.extend_from_slice(&bytes);
+            self.activity.notify_one();
             Ok(())
         })
     }
@@ -108,7 +119,7 @@ impl ExecControl for BufferedStdinControl {
 
     fn close_stdin(&self) -> EffectFuture<'_, Result<(), ProviderError>> {
         Box::pin(async move {
-            let mut state = lock(&self.0);
+            let mut state = lock(&self.buffer);
             if let Some(tx) = state.tx.take() {
                 let bytes = std::mem::take(&mut state.bytes);
                 let _ = tx.send(bytes);
@@ -118,8 +129,67 @@ impl ExecControl for BufferedStdinControl {
     }
 }
 
+fn stdin_wait_timeout(machine: &str, span: SignedDuration, idle: bool) -> ProviderError {
+    let secs = span.as_secs().max(1);
+    let message = if idle {
+        format!(
+            "timed out waiting for streamed stdin on {machine}: no input or EOF arrived within {secs} s"
+        )
+    } else {
+        format!(
+            "timed out waiting for streamed stdin on {machine}: overall timeout of {secs} s exceeded"
+        )
+    };
+    ProviderError::Failed {
+        reason: reason::SW_PROVIDER_TIMEOUT,
+        message,
+    }
+}
+
+/// Waits for `rx` (buffered stdin EOF), resetting the `idle_timeout` whenever `activity` fires
+/// on a `write_stdin` chunk and bounding total wait by `total_timeout`.
+async fn await_stdin(
+    rx: oneshot::Receiver<Vec<u8>>,
+    activity: &Notify,
+    clock: &dyn Clock,
+    total_timeout: SignedDuration,
+    idle_timeout: SignedDuration,
+    machine: &str,
+) -> Result<Vec<u8>, ProviderError> {
+    let total_deadline = clock
+        .now()
+        .checked_add(total_timeout)
+        .unwrap_or(Timestamp::MAX);
+    tokio::pin!(rx);
+    enum Step {
+        Done(Vec<u8>),
+        Activity,
+    }
+    loop {
+        let remaining = total_deadline.duration_since(clock.now());
+        if !remaining.is_positive() {
+            return Err(stdin_wait_timeout(machine, total_timeout, false));
+        }
+        let step = idle_timeout.min(remaining);
+        let outcome = bounded(clock, step, async {
+            tokio::select! {
+                biased;
+                res = &mut rx => Step::Done(res.unwrap_or_default()),
+                () = activity.notified() => Step::Activity,
+            }
+        })
+        .await;
+        match outcome {
+            Some(Step::Done(bytes)) => return Ok(bytes),
+            Some(Step::Activity) => continue,
+            None => return Err(stdin_wait_timeout(machine, step, step == idle_timeout)),
+        }
+    }
+}
+
 struct PendingRemoteRun {
     rx: oneshot::Receiver<Vec<u8>>,
+    activity: Arc<Notify>,
     shared: Arc<Shared>,
     instance: InstanceId,
     wire_op: WireOp,
@@ -152,17 +222,45 @@ impl DeferredRunStream {
                 DeferredRunState::WaitingStdin(pending) => {
                     let PendingRemoteRun {
                         rx,
+                        activity,
                         shared,
                         instance,
                         wire_op,
                         class,
                         mut request,
                     } = *pending;
-                    let stdin_bytes = rx.await.unwrap_or_default();
+                    let machine = request.machine.clone();
+                    let Some(configured) = shared.configured(&instance) else {
+                        return Some(Err(ProviderRefusal::new(
+                            reason::SW_PROVIDER_CONFIGURATION,
+                            format!("the {instance} instance is not configured in this daemon"),
+                        )
+                        .action(Action::EXEC)
+                        .into()));
+                    };
+                    let clock = configured.clock.clone();
+                    let now = clock.now();
+                    let requested = now.checked_add(request.timeout).unwrap_or(Timestamp::MAX);
+                    let total_deadline = wire_op
+                        .deadline
+                        .map_or(requested, |limit| limit.min(requested));
+                    let total_timeout = total_deadline.duration_since(now);
+                    let stdin_bytes = match await_stdin(
+                        rx,
+                        &activity,
+                        clock.as_ref(),
+                        total_timeout,
+                        STDIN_IDLE_TIMEOUT,
+                        &machine,
+                    )
+                    .await
+                    {
+                        Ok(bytes) => bytes,
+                        Err(err) => return Some(Err(err)),
+                    };
                     if !stdin_bytes.is_empty() {
                         request.stdin = Some(stdin_bytes);
                     }
-                    let machine = request.machine.clone();
                     match dispatch_run(&shared, &instance, wire_op, class, request).await {
                         Ok(DispatchedRun::Output(output)) => {
                             self.state = DeferredRunState::Running(output);
@@ -208,13 +306,18 @@ pub(crate) fn buffered_stdin_session(
     request: RunRequest,
 ) -> ExecSession {
     let (tx, rx) = oneshot::channel();
-    let control = BufferedStdinControl(Arc::new(Mutex::new(StdinBuffer {
-        bytes: Vec::new(),
-        tx: Some(tx),
-    })));
+    let activity = Arc::new(Notify::new());
+    let control = BufferedStdinControl {
+        buffer: Arc::new(Mutex::new(StdinBuffer {
+            bytes: Vec::new(),
+            tx: Some(tx),
+        })),
+        activity: Arc::clone(&activity),
+    };
     let stream = DeferredRunStream {
         state: DeferredRunState::WaitingStdin(Box::new(PendingRemoteRun {
             rx,
+            activity,
             shared,
             instance,
             wire_op,
@@ -284,5 +387,119 @@ impl Executor for Remote {
             request.stdin = None;
             self.lookup(at, Asked::Run(request)).await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sw_compute::ManualClock;
+
+    #[tokio::test]
+    async fn await_stdin_times_out_when_abandoned_without_eof() {
+        let clock = Arc::new(ManualClock::new(Timestamp::UNIX_EPOCH));
+        let (tx, rx) = oneshot::channel();
+        let activity = Arc::new(Notify::new());
+        let control = BufferedStdinControl {
+            buffer: Arc::new(Mutex::new(StdinBuffer {
+                bytes: Vec::new(),
+                tx: Some(tx),
+            })),
+            activity: Arc::clone(&activity),
+        };
+
+        let mut wait = Box::pin(await_stdin(
+            rx,
+            &activity,
+            clock.as_ref(),
+            SignedDuration::from_secs(300),
+            STDIN_IDLE_TIMEOUT,
+            "boat/ml-doubt-seq",
+        ));
+        assert!(crate::remote::tests::waits(&mut wait).await);
+
+        // Advance past STDIN_IDLE_TIMEOUT (30 s) without any write or EOF.
+        clock.advance(STDIN_IDLE_TIMEOUT);
+        let err = wait.await.expect_err("abandoned stdin wait must time out");
+        assert!(
+            matches!(&err, ProviderError::Failed { reason, .. } if *reason == reason::SW_PROVIDER_TIMEOUT),
+            "expected SW_PROVIDER_TIMEOUT, got {err:?}"
+        );
+        drop(control);
+    }
+
+    #[tokio::test]
+    async fn await_stdin_resets_idle_timer_on_chunk_activity_and_enforces_total_timeout() {
+        let clock = Arc::new(ManualClock::new(Timestamp::UNIX_EPOCH));
+        let (tx, rx) = oneshot::channel();
+        let activity = Arc::new(Notify::new());
+        let control = BufferedStdinControl {
+            buffer: Arc::new(Mutex::new(StdinBuffer {
+                bytes: Vec::new(),
+                tx: Some(tx),
+            })),
+            activity: Arc::clone(&activity),
+        };
+
+        let mut wait = Box::pin(await_stdin(
+            rx,
+            &activity,
+            clock.as_ref(),
+            SignedDuration::from_secs(75),
+            STDIN_IDLE_TIMEOUT,
+            "boat/ml-doubt-seq",
+        ));
+        assert!(crate::remote::tests::waits(&mut wait).await);
+
+        // Chunks arriving every 20 s keep the idle timer alive past 30 s total.
+        clock.advance(SignedDuration::from_secs(20));
+        control.write_stdin(b"part1-".to_vec()).await.unwrap();
+        assert!(crate::remote::tests::waits(&mut wait).await);
+
+        clock.advance(SignedDuration::from_secs(20));
+        control.write_stdin(b"part2".to_vec()).await.unwrap();
+        assert!(crate::remote::tests::waits(&mut wait).await);
+
+        // EOF delivers the full assembled stdin.
+        control.close_stdin().await.unwrap();
+        let bytes = wait.await.expect("chunked upload should complete");
+        assert_eq!(bytes, b"part1-part2");
+    }
+
+    #[tokio::test]
+    async fn await_stdin_enforces_overall_timeout_even_with_chunk_activity() {
+        let clock = Arc::new(ManualClock::new(Timestamp::UNIX_EPOCH));
+        let (tx, rx) = oneshot::channel();
+        let activity = Arc::new(Notify::new());
+        let control = BufferedStdinControl {
+            buffer: Arc::new(Mutex::new(StdinBuffer {
+                bytes: Vec::new(),
+                tx: Some(tx),
+            })),
+            activity: Arc::clone(&activity),
+        };
+
+        let mut wait = Box::pin(await_stdin(
+            rx,
+            &activity,
+            clock.as_ref(),
+            SignedDuration::from_secs(45),
+            STDIN_IDLE_TIMEOUT,
+            "boat/ml-doubt-seq",
+        ));
+        assert!(crate::remote::tests::waits(&mut wait).await);
+
+        clock.advance(SignedDuration::from_secs(25));
+        control.write_stdin(b"chunk".to_vec()).await.unwrap();
+        assert!(crate::remote::tests::waits(&mut wait).await);
+
+        // Total elapsed reaches 45 s (overall timeout < 30 s idle window remaining).
+        clock.advance(SignedDuration::from_secs(20));
+        let err = wait.await.expect_err("overall timeout must fire");
+        assert!(
+            matches!(&err, ProviderError::Failed { reason, .. } if *reason == reason::SW_PROVIDER_TIMEOUT),
+            "expected SW_PROVIDER_TIMEOUT, got {err:?}"
+        );
+        drop(control);
     }
 }

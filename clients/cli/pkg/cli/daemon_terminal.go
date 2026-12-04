@@ -32,11 +32,20 @@ import (
 // reached a terminal state before the client opened /v1/terminal/{operation}.
 var errTerminalAlreadySettled = errors.New("terminal operation already settled")
 
+// terminalAttachTimeout caps how long streamTerminal waits for TerminalHub registration
+// while swd confirms the Operation is still non-terminal (e.g. queued behind a provider bulkhead).
+var terminalAttachTimeout = 30 * time.Second
+
+// terminalAttachFallbackTimeout caps attach polling when /v1/operations/{id} cannot confirm
+// that the Operation is live.
+var terminalAttachFallbackTimeout = 5 * time.Second
+
 // streamTerminal connects to GET /v1/terminal/{operation}, invokes onOpen once the
 // stream is attached (200 OK), and invokes onFrame for each decoded NDJSON TerminalFrame.
 func (c daemonClient) streamTerminal(ctx context.Context, opID string, onOpen func(), onFrame func(contract.TerminalFrame) error) error {
 	path := "/v1/terminal/" + url.PathEscape(opID)
-	deadline := time.Now().Add(5 * time.Second)
+	started := time.Now()
+	pollInterval := 25 * time.Millisecond
 	var response *http.Response
 	for {
 		resp, err := c.send(ctx, http.MethodGet, path, nil)
@@ -51,14 +60,25 @@ func (c daemonClient) streamTerminal(ctx context.Context, opID string, onOpen fu
 		_ = resp.Body.Close()
 		var refused contract.ErrorResponse
 		if json.Unmarshal(data, &refused) == nil && refused.Error.Reason != nil && *refused.Error.Reason == "SW_TERMINAL_NOT_FOUND" {
-			if op, opErr := c.operation(ctx, opID); opErr == nil && terminal(op.State) {
+			op, opErr := c.operation(ctx, opID)
+			if opErr == nil && terminal(op.State) {
 				return errTerminalAlreadySettled
 			}
-			if time.Now().Before(deadline) {
+			budget := terminalAttachFallbackTimeout
+			if opErr == nil {
+				budget = terminalAttachTimeout
+			}
+			if time.Since(started) < budget {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
-				case <-time.After(25 * time.Millisecond):
+				case <-time.After(pollInterval):
+					if pollInterval < 200*time.Millisecond {
+						pollInterval *= 2
+						if pollInterval > 200*time.Millisecond {
+							pollInterval = 200 * time.Millisecond
+						}
+					}
 					continue
 				}
 			}
@@ -616,7 +636,11 @@ func runDaemonExec(ctx context.Context, access daemonAccess, req daemonExecReque
 		}
 		exitCode, didAttach, attachErr := access.client.attachTerminal(ctx, op.ID, stdinReader, outWriter, errWriter, req.Interactive)
 		attached = didAttach
-		if attachErr != nil && ctx.Err() == nil {
+		if attachErr != nil {
+			cancelBestEffort(access, op.ID)
+			if ctx.Err() != nil {
+				return result, clierror.New("SW_EXEC_CANCELLED", "exec cancelled").WithOperation(op.ID).WithQuiet().WithExitCode(exitOperationCancelled)
+			}
 			return result, refusedAt(attachErr)
 		}
 		if ctx.Err() != nil {

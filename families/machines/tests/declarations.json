@@ -1001,7 +1001,7 @@
     "follow_up": false,
     "input": "sha256:e466f38fdc180f01c287f06f57bec418a7c8d4d72dd1b0e931aae0cabf47b693",
     "instance": null,
-    "interruptible": false,
+    "interruptible": true,
     "leases": [],
     "name": "machine.exec.v1",
     "origin": "None",

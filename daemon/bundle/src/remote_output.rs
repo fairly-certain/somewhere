@@ -3,12 +3,14 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
+use jiff::SignedDuration;
 use serde_json::Value;
-use sw_compute::{Action, ExecChunk, ExecStream, MachineState, ProviderError, reason};
+use sw_compute::{Action, Clock, ExecChunk, ExecStream, MachineState, ProviderError, reason};
 use sw_kernel_types::EffectFuture;
 
-use super::{Class, Written, decode};
+use super::{Class, Written, bounded, decode};
 use crate::frame::{CallError, StreamItem, StreamReceiver};
 use crate::wire::{self, Part, WireRan, method};
 
@@ -27,6 +29,7 @@ pub(crate) struct RunOutput {
     written: Option<Written>,
     class: Class,
     bundle: String,
+    clock: Arc<dyn Clock>,
     buffered: VecDeque<ExecChunk>,
     seq: u64,
     truncated: bool,
@@ -42,6 +45,7 @@ impl RunOutput {
         written: Written,
         class: Class,
         bundle: String,
+        clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             output: Some(output),
@@ -49,11 +53,32 @@ impl RunOutput {
             written: Some(written),
             class,
             bundle,
+            clock,
             buffered: VecDeque::new(),
             seq: 0,
             truncated: false,
             done: false,
             third_party: false,
+        }
+    }
+
+    fn remaining_budget(&self) -> Option<SignedDuration> {
+        self.class
+            .deadline()
+            .map(|deadline| deadline.duration_since(self.clock.now()))
+    }
+
+    fn timeout_error(&mut self) -> ProviderError {
+        self.done = true;
+        self.output = None;
+        // Dropping `written` unanswered notifies the bundle subprocess to cancel the call.
+        self.written = None;
+        ProviderError::Failed {
+            reason: reason::SW_PROVIDER_TIMEOUT,
+            message: format!(
+                "the {} command exceeded its execution deadline",
+                self.bundle
+            ),
         }
     }
 
@@ -163,29 +188,49 @@ impl RunOutput {
     /// Waits for the first part or the answer.
     pub(crate) async fn first(&mut self) -> Result<First, ProviderError> {
         loop {
-            if let Some(output) = self.output.as_mut() {
-                tokio::select! {
-                    biased;
-                    item = output.recv() => match item {
-                        Some(StreamItem::Item(part)) => {
-                            return self.chunk(part).map(|()| First::Output);
+            let clock = Arc::clone(&self.clock);
+            let budget = self.remaining_budget();
+            if let Some(remaining) = budget
+                && !remaining.is_positive()
+            {
+                return Err(self.timeout_error());
+            }
+            let step = async {
+                if let Some(output) = self.output.as_mut() {
+                    tokio::select! {
+                        biased;
+                        item = output.recv() => match item {
+                            Some(StreamItem::Item(part)) => {
+                                Some(self.chunk(part).map(|()| First::Output))
+                            }
+                            Some(StreamItem::Overflowed) => {
+                                self.truncated = true;
+                                self.output = None;
+                                Some(Ok(First::Output))
+                            }
+                            None => {
+                                self.output = None;
+                                None
+                            }
+                        },
+                        answer = &mut self.pending => {
+                            Some(self.answered(answer).map(|f| f.unwrap_or(First::Output)))
                         }
-                        Some(StreamItem::Overflowed) => {
-                            self.truncated = true;
-                            self.output = None;
-                            return Ok(First::Output);
-                        }
-                        None => {
-                            self.output = None;
-                        }
-                    },
-                    answer = &mut self.pending => {
-                        return Ok(self.answered(answer)?.unwrap_or(First::Output));
                     }
+                } else {
+                    let answer = (&mut self.pending).await;
+                    Some(self.answered(answer).map(|f| f.unwrap_or(First::Output)))
                 }
-            } else {
-                let answer = (&mut self.pending).await;
-                return Ok(self.answered(answer)?.unwrap_or(First::Output));
+            };
+            let result = match budget {
+                Some(remaining) => match bounded(clock.as_ref(), remaining, step).await {
+                    Some(res) => res,
+                    None => return Err(self.timeout_error()),
+                },
+                None => step.await,
+            };
+            if let Some(res) = result {
+                return res;
             }
         }
     }
@@ -198,15 +243,31 @@ impl RunOutput {
             if self.done {
                 return None;
             }
-            let step = if let Some(output) = self.output.as_mut() {
-                tokio::select! {
-                    biased;
-                    item = output.recv() => self.stream_item(item),
-                    answer = &mut self.pending => self.answered(answer).map(|_| ()),
+            let clock = Arc::clone(&self.clock);
+            let budget = self.remaining_budget();
+            if let Some(remaining) = budget
+                && !remaining.is_positive()
+            {
+                return Some(Err(self.timeout_error()));
+            }
+            let step_fut = async {
+                if let Some(output) = self.output.as_mut() {
+                    tokio::select! {
+                        biased;
+                        item = output.recv() => self.stream_item(item),
+                        answer = &mut self.pending => self.answered(answer).map(|_| ()),
+                    }
+                } else {
+                    let answer = (&mut self.pending).await;
+                    self.answered(answer).map(|_| ())
                 }
-            } else {
-                let answer = (&mut self.pending).await;
-                self.answered(answer).map(|_| ())
+            };
+            let step = match budget {
+                Some(remaining) => match bounded(clock.as_ref(), remaining, step_fut).await {
+                    Some(res) => res,
+                    None => return Some(Err(self.timeout_error())),
+                },
+                None => step_fut.await,
             };
             if let Err(error) = step {
                 self.done = true;

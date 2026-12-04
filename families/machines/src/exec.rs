@@ -35,6 +35,11 @@ pub const EXEC: &str = <Exec as sw_verb::Verb>::NAME;
 const DEFAULT_BATCH_TIMEOUT: u64 = 300;
 const DEFAULT_INTERACTIVE_TIMEOUT: u64 = 8 * 3600;
 const MAX_TIMEOUT: u64 = 24 * 3600;
+/// Grace added above a command's `timeout_seconds` for the operation's `OperationContext`
+/// deadline, giving provider-side timeout handling and guest cleanup room to settle first
+/// while preventing a wedged provider or orphaned streaming session from holding a bulkhead
+/// permit for 24 hours.
+const EXEC_DEADLINE_GRACE: u64 = 30;
 
 /// Composition-root bridge between a live interactive `machine.exec.v1` [`ExecSession`] and
 /// the transport's `/v1/terminal/{operation}` endpoint.
@@ -170,8 +175,6 @@ impl Verb for Exec {
                 format!("the {id} instance does not support executing guest commands"),
             )
         })?;
-        let op = OperationContext::of(&call, None);
-
         let interactive = input.terminal.is_some();
         let streaming = interactive || input.stream;
         let default_secs = if interactive {
@@ -183,11 +186,19 @@ impl Verb for Exec {
             .timeout_seconds
             .unwrap_or(default_secs)
             .clamp(1, MAX_TIMEOUT);
-        let mut request = RunRequest::home(
-            name.name.clone(),
-            input.argv,
-            SignedDuration::from_secs(i64::try_from(timeout_secs).unwrap_or(300)),
+        let clock = self.instances.clock();
+        let request_timeout = SignedDuration::from_secs(i64::try_from(timeout_secs).unwrap_or(300));
+        let outer_budget = SignedDuration::from_secs(
+            i64::try_from(
+                timeout_secs
+                    .saturating_add(EXEC_DEADLINE_GRACE)
+                    .min(MAX_TIMEOUT),
+            )
+            .unwrap_or(i64::try_from(MAX_TIMEOUT).unwrap_or(86_400)),
         );
+        let deadline = clock.now().checked_add(outer_budget).ok();
+        let op = OperationContext::of(&call, deadline);
+        let mut request = RunRequest::home(name.name.clone(), input.argv, request_timeout);
         if let Some(dir) = input.dir.as_deref().filter(|d| !d.is_empty()) {
             let path = GuestPath::new(dir)
                 .map_err(|e| refused(reason::SW_MACHINE_NAME_INVALID, e.to_string()))?;
@@ -279,6 +290,7 @@ pub(crate) fn register(
             o.resource = Some(crate::handlers::machine_resource(instances));
             o.bulk = vec!["stdout".into(), "stderr".into()];
             o.publishes = vec!["operation".into()];
+            o.interruptible = true;
             o.timeout = SignedDuration::from_secs(i64::try_from(MAX_TIMEOUT).unwrap_or(86_400));
         },
     ))?);
