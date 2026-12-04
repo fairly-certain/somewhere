@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -105,8 +106,19 @@ type mcpRelay struct {
 }
 
 // mcpPost sends one JSON-RPC message to the MCP endpoint with the Streamable HTTP headers
-// mirrored from it, and returns the status and the answer.
+// mirrored from it, and returns the status and the final JSON-RPC answer (unwrapping SSE if needed).
 func (c daemonClient) mcpPost(ctx context.Context, body []byte, relay mcpRelay) (int, []byte, error) {
+	var last []byte
+	status, err := c.mcpPostStream(ctx, body, relay, func(msg []byte) {
+		last = bytes.Clone(msg)
+	})
+	return status, last, err
+}
+
+// mcpPostStream sends one JSON-RPC message to the MCP endpoint and invokes emit for each
+// JSON-RPC payload returned: once for application/json responses, or once per SSE `message`
+// event (including streaming notifications/progress frames) for text/event-stream responses.
+func (c daemonClient) mcpPostStream(ctx context.Context, body []byte, relay mcpRelay, emit func([]byte)) (int, error) {
 	var m struct {
 		Method string `json:"method"`
 		Params struct {
@@ -120,7 +132,7 @@ func (c daemonClient) mcpPost(ctx context.Context, body []byte, relay mcpRelay) 
 	_ = json.Unmarshal(body, &m)
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://forged/v1/mcp", bytes.NewReader(body))
 	if err != nil {
-		return 0, nil, err
+		return 0, err
 	}
 	request.Header.Set(contract.APIHeader, "1")
 	request.Header.Set("Content-Type", "application/json")
@@ -147,13 +159,100 @@ func (c daemonClient) mcpPost(ctx context.Context, body []byte, relay mcpRelay) 
 	response, err := c.http.Do(request)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return 0, nil, ctxErr
+			return 0, ctxErr
 		}
-		return 0, nil, c.unreachable(err)
+		return 0, c.unreachable(err)
 	}
 	defer func() { _ = response.Body.Close() }()
-	data, err := io.ReadAll(io.LimitReader(response.Body, 8<<20))
-	return response.StatusCode, bytes.TrimSpace(data), err
+	if response.StatusCode == http.StatusAccepted {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		return response.StatusCode, nil
+	}
+	if isEventStreamContentType(response.Header.Get("Content-Type")) {
+		return response.StatusCode, readSSEMessages(response.Body, maxMCPMessageBytes, emit)
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, maxMCPMessageBytes))
+	if err != nil {
+		return response.StatusCode, err
+	}
+	if trimmed := bytes.TrimSpace(data); len(trimmed) > 0 && emit != nil {
+		emit(trimmed)
+	}
+	return response.StatusCode, nil
+}
+
+func isEventStreamContentType(header string) bool {
+	if header == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(header)
+	return err == nil && strings.EqualFold(mediaType, "text/event-stream")
+}
+
+// readSSEMessages unwraps a Streamable HTTP text/event-stream response into individual
+// single-line JSON-RPC payloads suitable for MCP stdio transport.
+func readSSEMessages(r io.Reader, maxEventBytes int, emit func([]byte)) error {
+	reader := bufio.NewReaderSize(r, 64<<10)
+	var dataBuf bytes.Buffer
+	hasData := false
+	flush := func() {
+		if !hasData {
+			return
+		}
+		payload := bytes.TrimSpace(dataBuf.Bytes())
+		dataBuf.Reset()
+		hasData = false
+		if len(payload) == 0 || emit == nil {
+			return
+		}
+		// MCP stdio requires newline-delimited JSON; compact multi-line data blocks.
+		if bytes.ContainsAny(payload, "\r\n") {
+			var compacted bytes.Buffer
+			if json.Compact(&compacted, payload) == nil {
+				emit(compacted.Bytes())
+				return
+			}
+		}
+		emit(payload)
+	}
+	for {
+		line, oversized, err := readBoundedMCPLine(reader, maxEventBytes)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		if oversized {
+			dataBuf.Reset()
+			hasData = false
+			if errors.Is(err, io.EOF) {
+				return fmt.Errorf("SSE event exceeded %d bytes", maxEventBytes)
+			}
+			continue
+		}
+		if len(line) == 0 {
+			flush()
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			continue
+		}
+		if bytes.HasPrefix(line, []byte("data:")) {
+			val := line[len("data:"):]
+			if len(val) > 0 && val[0] == ' ' {
+				val = val[1:]
+			}
+			if hasData {
+				dataBuf.WriteByte('\n')
+			}
+			if dataBuf.Len()+len(val) <= maxEventBytes {
+				dataBuf.Write(val)
+			}
+			hasData = true
+		}
+		if errors.Is(err, io.EOF) {
+			flush()
+			return nil
+		}
+	}
 }
 
 // maxMCPMessageBytes is the inclusive maximum JSON-RPC message length accepted by both
@@ -391,15 +490,19 @@ func relayMCP(ctx context.Context, in io.Reader, out io.Writer, client daemonCli
 				mu.Unlock()
 				cancel()
 			}()
-			status, answer, postErr := client.mcpPost(requestCtx, body, relay)
+			_, postErr := client.mcpPostStream(requestCtx, body, relay, func(msg []byte) {
+				if id == "" {
+					// A JSON-RPC notification is never answered.
+					return
+				}
+				write(msg)
+			})
 			switch {
 			case id == "" || (postErr != nil && requestCtx.Err() != nil):
 				// A notification is never answered, nor a request the client cancelled.
 			case postErr != nil:
 				text, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32603, "message": postErr.Error()}})
 				write(text)
-			case status != http.StatusAccepted && len(answer) > 0:
-				write(answer)
 			}
 		}()
 		if errors.Is(err, io.EOF) {

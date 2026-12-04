@@ -398,3 +398,75 @@ func TestRelayMCPHandlesExact8MiBAndSurvivesOversizedLine(t *testing.T) {
 		t.Fatalf("8MiB+1 request id=3 should return -32600 naming 8 MiB, got %v", over)
 	}
 }
+
+func TestRelayMCPUnwrapsSSEProgressAndFinalResponse(t *testing.T) {
+	// Spin up a dedicated SSE-speaking unix socket fake so we verify real HTTP Content-Type: text/event-stream handling.
+	dir, err := os.MkdirTemp("/tmp", "sw-mcp-sse-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "swd.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte(": keepalive\n\n"))
+			_, _ = w.Write([]byte("event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":2,\"progress\":1,\"total\":2}}\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			// Include a multi-line data block to ensure stdio receives single-line JSON.
+			_, _ = w.Write([]byte("event: message\ndata: {\"jsonrpc\":\"2.0\",\ndata: \"id\":2,\ndata: \"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	input := rpcLine(2, "tools/call", map[string]any{
+		"name":      "view.read",
+		"arguments": map[string]any{"view": "compute-brief"},
+		"_meta":     map[string]any{"io.modelcontextprotocol/protocolVersion": contract.MCPRevision, "progressToken": 2},
+	})
+	var stdout, stderr bytes.Buffer
+	command := NewRootCommand(Dependencies{
+		In: strings.NewReader(input), Out: &stdout, ErrOut: &stderr, DaemonSocket: sock, IntentDir: t.TempDir(),
+	})
+	command.SetArgs([]string{"mcp", "serve", "--profile", "coding"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("mcp serve SSE failed: %v\nstderr=%s", err, stderr.String())
+	}
+
+	rawLines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	if len(rawLines) != 2 {
+		t.Fatalf("expected 2 unwrapped JSON-RPC lines (progress + result), got %d:\n%s", len(rawLines), stdout.String())
+	}
+	for i, line := range rawLines {
+		if strings.HasPrefix(line, "event:") || strings.HasPrefix(line, "data:") {
+			t.Fatalf("line %d leaked raw SSE framing to stdio: %q", i, line)
+		}
+		var msg map[string]any
+		if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			t.Fatalf("line %d is not valid JSON-RPC: %v (%q)", i, err, line)
+		}
+	}
+	var progressMsg, finalMsg map[string]any
+	_ = json.Unmarshal([]byte(rawLines[0]), &progressMsg)
+	_ = json.Unmarshal([]byte(rawLines[1]), &finalMsg)
+	if progressMsg["method"] != "notifications/progress" {
+		t.Fatalf("expected first line to be notifications/progress, got %v", progressMsg)
+	}
+	if finalMsg["id"] != float64(2) || finalMsg["result"] == nil {
+		t.Fatalf("expected second line to be final id=2 result, got %v", finalMsg)
+	}
+}
