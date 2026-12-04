@@ -50,7 +50,7 @@ pub(crate) const ROOT_NOT_DIR_EXIT: i32 = 78;
 pub(crate) const ROOT_CD_FAILED_EXIT: i32 = 79;
 
 /// Sentinel written to stderr when a `warm_exec` target directory traverses a symbolic link.
-const WARM_ESCAPE_MARKER: &[u8] = b"SW_ROOT_ESCAPE\n";
+const WARM_ESCAPE_MARKER: &[u8] = b"__sw_root_escape__\n";
 
 /// POSIX `sh` prelude that validates every path component of `$1` from `RunDir::Home` before
 /// changing directory into it, refusing any symbolic link component with [`ROOT_ESCAPE_EXIT`].
@@ -58,7 +58,7 @@ const ROOT_PRELUDE: &str = r#"_sw_root=$1; shift; _sw_acc='.'; _sw_rest=$_sw_roo
 
 /// POSIX `sh` wrapper for `warm_exec` when the target directory is under `$HOME`: validates every
 /// component of `$1` before `cd` and `exec "$@"`.
-const WARM_DIR_WRAPPER: &str = r#"_sw_root=$1; shift; _sw_acc='.'; _sw_rest=$_sw_root; while [ -n "$_sw_rest" ]; do case "$_sw_rest" in */*) _sw_seg=${_sw_rest%%/*}; _sw_rest=${_sw_rest#*/};; *) _sw_seg=$_sw_rest; _sw_rest='';; esac; [ -z "$_sw_seg" ] || [ "$_sw_seg" = '.' ] && continue; _sw_acc="$_sw_acc/$_sw_seg"; [ -L "$_sw_acc" ] && { printf 'SW_ROOT_ESCAPE\n' >&2; exit 77; }; done; cd -- "./$_sw_root" || exit 127; exec "$@""#;
+const WARM_DIR_WRAPPER: &str = r#"_sw_root=$1; shift; _sw_acc='.'; _sw_rest=$_sw_root; while [ -n "$_sw_rest" ]; do case "$_sw_rest" in */*) _sw_seg=${_sw_rest%%/*}; _sw_rest=${_sw_rest#*/};; *) _sw_seg=$_sw_rest; _sw_rest='';; esac; [ -z "$_sw_seg" ] || [ "$_sw_seg" = '.' ] && continue; _sw_acc="$_sw_acc/$_sw_seg"; [ -L "$_sw_acc" ] && { printf '__sw_root_escape__\n' >&2; exit 77; }; done; cd -- "./$_sw_root" || exit 127; exec "$@""#;
 
 /// Serves [`WorkspaceFs`] over an instance's [`Executor`].
 #[derive(Clone)]
