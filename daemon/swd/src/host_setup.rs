@@ -11,12 +11,13 @@ use sw_compute::{ProcessRequest, ProcessRunner};
 use sw_core::Composer;
 use sw_kernel::describe::{CliHint, Describe};
 use sw_kernel::{
-    CapabilityDecl, CapabilityName, Code, Effect, EffectCall, EffectError, EffectFuture, Execute,
-    Reason, Receipt, SchemaDoc,
+    CapabilityDecl, CapabilityName, Effect, EffectCall, EffectError, EffectFuture, Execute, Reason,
+    Receipt, SchemaDoc,
 };
 
 use crate::SwdError;
 use crate::bases::machined_bin;
+use crate::error::err_failed;
 
 pub const ADAPTER: &str = "host-setup";
 pub const CHECK_CAPABILITY: &str = "host.setup.check.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): forged's own verb name
@@ -53,16 +54,6 @@ struct ApplyArgs {
     refresh_db: bool,
     #[serde(default)]
     options: BTreeMap<String, String>,
-}
-
-fn err_failed(reason: Reason, message: String) -> EffectError {
-    EffectError {
-        code: Code::Failed,
-        reason,
-        message,
-        chain: Vec::new(),
-        retryable: false,
-    }
 }
 
 struct SetupCheck {

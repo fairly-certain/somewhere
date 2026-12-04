@@ -1,6 +1,6 @@
 //! Why `forged` stops or refuses to start.
 
-use sw_kernel::Refusal;
+use sw_kernel::{Code, EffectError, Reason, Refusal};
 
 /// A reason `forged` ends with a failure, with its Forge reason.
 #[derive(Debug, thiserror::Error)]
@@ -63,5 +63,16 @@ impl From<sw_core::CoreError> for SwdError {
             sw_core::CoreError::Refused(refusal) => SwdError::Refused(refusal),
             other => SwdError::Failed(other.to_string()),
         }
+    }
+}
+
+/// A capability's failure that a retry does not mend, with its Forge reason.
+pub(crate) fn err_failed(reason: Reason, message: String) -> EffectError {
+    EffectError {
+        code: Code::Failed,
+        reason,
+        message,
+        chain: Vec::new(),
+        retryable: false,
     }
 }

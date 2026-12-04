@@ -15,7 +15,7 @@ use sw_compute::{Clock, ProcessRequest, ProcessRunner};
 use sw_core::Composer;
 use sw_kernel::describe::CliHint;
 use sw_kernel::{
-    CapabilityDecl, CapabilityName, Code, EffectCall, EffectError, EffectFuture, Execute, Reason,
+    CapabilityDecl, CapabilityName, EffectCall, EffectError, EffectFuture, Execute, Reason,
     Receipt, SchemaDoc,
 };
 use tokio::net::TcpStream;
@@ -23,6 +23,7 @@ use tokio::net::TcpStream;
 use sw_verb::{Described, IdempotentWrite, RepeatableRead, Variant};
 
 use crate::SwdError;
+use crate::error::err_failed;
 use crate::variant_registration::VariantRegistration;
 
 pub const ADAPTER: &str = "host-gateway";
@@ -119,16 +120,6 @@ struct GatewayService {
     runner: Arc<dyn ProcessRunner>,
     clock: Arc<dyn Clock>,
     state_root: PathBuf,
-}
-
-fn err_failed(reason: Reason, message: String) -> EffectError {
-    EffectError {
-        code: Code::Failed,
-        reason,
-        message,
-        chain: Vec::new(),
-        retryable: false,
-    }
 }
 
 fn state_dir_for(state_root: &Path, backend: &str) -> PathBuf {

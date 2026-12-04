@@ -21,12 +21,13 @@ use sw_core::{Composer, DaemonSlot, StartRead};
 use sw_family_claims::{ReferenceSnapshot, ReferenceSnapshots};
 use sw_kernel::describe::{CliHint, Describe};
 use sw_kernel::{
-    Budget, CapabilityDecl, CapabilityName, Code, ContextId, Effect, EffectCall, EffectError,
-    EffectFuture, Execute, Rate, Reason, Receipt, Recurrence, Retention, SchemaDoc, SourceBudget,
+    Budget, CapabilityDecl, CapabilityName, ContextId, Effect, EffectCall, EffectError,
+    EffectFuture, Execute, Rate, Receipt, Recurrence, Retention, SchemaDoc, SourceBudget,
     ViewRequest,
 };
 
 use crate::SwdError;
+use crate::error::err_failed;
 
 pub const ADAPTER: &str = "tickets";
 pub const RESOLVE_CAPABILITY: &str = "tickets.resolve.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): forged's ticket resolve verb
@@ -238,16 +239,6 @@ fn default_true() -> bool {
 struct ObserveArgs {
     #[serde(default)]
     tickets: Vec<String>,
-}
-
-fn err_failed(reason: Reason, message: String) -> EffectError {
-    EffectError {
-        code: Code::Failed,
-        reason,
-        message,
-        chain: Vec::new(),
-        retryable: false,
-    }
 }
 
 struct TicketResolve {

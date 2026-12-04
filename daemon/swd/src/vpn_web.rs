@@ -12,13 +12,14 @@ use sw_compute::{ProcessRequest, ProcessRunner};
 use sw_core::Composer;
 use sw_kernel::describe::CliHint;
 use sw_kernel::{
-    CapabilityDecl, CapabilityName, Code, EffectCall, EffectError, EffectFuture, Execute, Reason,
+    CapabilityDecl, CapabilityName, EffectCall, EffectError, EffectFuture, Execute, Reason,
     Receipt, SchemaDoc,
 };
 
 use sw_verb::{Described, IdempotentWrite, RepeatableRead, Variant};
 
 use crate::SwdError;
+use crate::error::err_failed;
 use crate::variant_registration::VariantRegistration;
 
 pub const ADAPTER: &str = "vpn-web";
@@ -85,16 +86,6 @@ struct AlertsArgs {
     action: String,
     #[serde(default)]
     target: Option<String>,
-}
-
-fn err_failed(reason: Reason, message: String) -> EffectError {
-    EffectError {
-        code: Code::Failed,
-        reason,
-        message,
-        chain: Vec::new(),
-        retryable: false,
-    }
 }
 
 fn resolve_target(raw: Option<String>) -> Result<String, EffectError> {

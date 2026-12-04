@@ -14,11 +14,12 @@ use sw_compute::{ProcessRequest, ProcessRunner};
 use sw_core::Composer;
 use sw_kernel::describe::{CliHint, Describe};
 use sw_kernel::{
-    CapabilityDecl, CapabilityName, Code, Effect, EffectCall, EffectError, EffectFuture, Execute,
-    Reason, Receipt, SchemaDoc,
+    CapabilityDecl, CapabilityName, Effect, EffectCall, EffectError, EffectFuture, Execute, Reason,
+    Receipt, SchemaDoc,
 };
 
 use crate::SwdError;
+use crate::error::err_failed;
 
 /// The capability name.
 pub const SERVE_CAPABILITY: &str = "mirror.serve.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): swd's own verb name
@@ -58,16 +59,6 @@ struct ServeResult {
 struct MirrorServe {
     runner: Arc<dyn ProcessRunner>,
     home: PathBuf,
-}
-
-fn err_failed(reason: Reason, message: String) -> EffectError {
-    EffectError {
-        code: Code::Failed,
-        reason,
-        message,
-        chain: Vec::new(),
-        retryable: false,
-    }
 }
 
 fn plain_abs(path: &Path) -> Result<String, EffectError> {

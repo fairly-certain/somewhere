@@ -204,28 +204,20 @@ pub(crate) fn guest_profile_for_context(
                 .is_some_and(|n| n == "somewhere" || n == "sw" || n == "forge")
                 && let Some(dir) = p.parent()
             {
-                for name in ["sw-machined", "sw-machined"] {
-                    let candidate = dir.join(name);
-                    if candidate.is_file() {
-                        return candidate;
-                    }
+                let candidate = dir.join("sw-machined");
+                if candidate.is_file() {
+                    return candidate;
                 }
             }
             p
         })
         .or_else(|| {
-            let sibling = std::env::current_exe().ok().and_then(|p| {
-                let dir = p.parent()?;
-                ["sw-machined", "sw-machined"]
-                    .into_iter()
-                    .map(|name| dir.join(name))
-                    .find(|candidate| candidate.is_file())
-            });
+            let sibling = std::env::current_exe()
+                .ok()
+                .and_then(|p| Some(p.parent()?.join("sw-machined")))
+                .filter(|candidate| candidate.is_file());
             sibling.or_else(|| {
-                ["sw-machined", "sw-machined"]
-                    .into_iter()
-                    .map(|name| home.join(".local/bin").join(name))
-                    .find(|installed| installed.is_file())
+                Some(home.join(".local/bin/sw-machined")).filter(|installed| installed.is_file())
             })
         });
     let cfg_override = members

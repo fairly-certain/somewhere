@@ -21,12 +21,13 @@ use sw_compute::{Clock, ProcessRunner};
 use sw_core::Composer;
 use sw_kernel::describe::{CliHint, Describe};
 use sw_kernel::{
-    CapabilityDecl, CapabilityName, Code, Effect, EffectCall, EffectError, EffectFuture, Execute,
-    Reason, Receipt, SchemaDoc,
+    CapabilityDecl, CapabilityName, Effect, EffectCall, EffectError, EffectFuture, Execute, Reason,
+    Receipt, SchemaDoc,
 };
 use tokio::sync::Semaphore;
 
 use crate::SwdError;
+pub(crate) use crate::error::err_failed;
 
 pub const ADAPTER: &str = "host-artifacts";
 pub const STATUS_CAPABILITY: &str = "artifacts.status.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): swd's own verb name
@@ -185,16 +186,6 @@ fn default_root(home: &Path) -> PathBuf {
         .join("share")
         .join("somewhere")
         .join("artifacts")
-}
-
-pub(crate) fn err_failed(reason: Reason, message: String) -> EffectError {
-    EffectError {
-        code: Code::Failed,
-        reason,
-        message,
-        chain: Vec::new(),
-        retryable: false,
-    }
 }
 
 pub(crate) fn to_output_map<T: Serialize>(

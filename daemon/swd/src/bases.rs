@@ -12,11 +12,12 @@ use sw_compute::{ProcessRequest, ProcessRunner};
 use sw_core::Composer;
 use sw_kernel::describe::{CliHint, Describe};
 use sw_kernel::{
-    CapabilityDecl, CapabilityName, Code, Effect, EffectCall, EffectError, EffectFuture, Execute,
-    Reason, Receipt, SchemaDoc,
+    CapabilityDecl, CapabilityName, Effect, EffectCall, EffectError, EffectFuture, Execute, Reason,
+    Receipt, SchemaDoc,
 };
 
 use crate::SwdError;
+use crate::error::err_failed;
 
 pub const ADAPTER: &str = "host-bases";
 pub const STATUS_CAPABILITY: &str = "machine.base.status.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): forged's own verb name
@@ -56,28 +57,52 @@ struct SelectArgs {
     config_path: Option<String>,
 }
 
-fn err_failed(reason: Reason, message: String) -> EffectError {
-    EffectError {
-        code: Code::Failed,
-        reason,
-        message,
-        chain: Vec::new(),
-        retryable: false,
-    }
-}
-
 pub(crate) fn machined_bin() -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        for name in ["sw-machined", "sw-machined"] {
-            let sibling = dir.join(name);
-            if sibling.is_file() {
-                return sibling;
-            }
+        let sibling = dir.join("sw-machined");
+        if sibling.is_file() {
+            return sibling;
         }
     }
     PathBuf::from("sw-machined")
+}
+
+/// Runs `sw-machined` with `args` and answers its trimmed standard output. A run that does
+/// not start, or that exits with a status other than zero, fails with `reason` and what the
+/// process wrote: its standard error, or its standard output when that is empty.
+pub(crate) async fn run_machined(
+    runner: &dyn ProcessRunner,
+    reason: Reason,
+    args: Vec<String>,
+    stdin: Option<Vec<u8>>,
+    timeout: SignedDuration,
+) -> Result<String, EffectError> {
+    let out = runner
+        .run(ProcessRequest {
+            program: machined_bin(),
+            args,
+            stdin,
+            timeout,
+            output_cap: 4 << 20,
+        })
+        .await
+        .map_err(|e| err_failed(reason.clone(), format!("sw-machined: {e}")))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    if out.status != 0 {
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(err_failed(
+            reason,
+            if detail.is_empty() {
+                format!("sw-machined exited with status {}", out.status)
+            } else {
+                detail
+            },
+        ));
+    }
+    Ok(stdout)
 }
 
 #[derive(Clone, Copy)]
@@ -100,31 +125,15 @@ impl Handler {
                 "base freshness and generation rollback require the local Firecracker host".into(),
             ));
         }
-        let out = self
-            .runner
-            .run(ProcessRequest {
-                program: machined_bin(),
-                args,
-                stdin: None,
-                timeout: SignedDuration::from_mins(2),
-                output_cap: 4 << 20,
-            })
-            .await
-            .map_err(|e| err_failed(REASON_FAILED, format!("sw-machined: {e}")))?;
-        if out.status != 0 {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            let detail = if !stderr.is_empty() { stderr } else { stdout };
-            return Err(err_failed(
-                REASON_FAILED,
-                if detail.is_empty() {
-                    format!("sw-machined exited with status {}", out.status)
-                } else {
-                    detail
-                },
-            ));
-        }
-        serde_json::from_slice(&out.stdout)
+        let stdout = run_machined(
+            self.runner.as_ref(),
+            REASON_FAILED,
+            args,
+            None,
+            SignedDuration::from_mins(2),
+        )
+        .await?;
+        serde_json::from_str(&stdout)
             .map_err(|e| err_failed(REASON_FAILED, format!("decoding sw-machined output: {e}")))
     }
 }

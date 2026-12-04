@@ -14,20 +14,21 @@ use std::sync::Arc;
 use jiff::SignedDuration;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use sw_compute::{ProcessRequest, ProcessRunner};
+use sw_compute::ProcessRunner;
 use sw_core::Composer;
 use sw_family_vpn::protocol::{Action, Request};
 use sw_family_vpn::{Gateway, NativeGateway, Placement, RemoteGateway};
 use sw_kernel::describe::CliHint;
 use sw_kernel::{
-    CapabilityDecl, CapabilityName, Code, EffectCall, EffectError, EffectFuture, Execute, Reason,
+    CapabilityDecl, CapabilityName, EffectCall, EffectError, EffectFuture, Execute, Reason,
     Receipt, SchemaDoc,
 };
 
 use sw_verb::{Described, IdempotentWrite, RepeatableRead, Variant};
 
 use crate::SwdError;
-use crate::bases::machined_bin;
+use crate::bases::run_machined;
+use crate::error::err_failed;
 use crate::variant_registration::{VariantRegistration, schema_arguments};
 
 pub const ADAPTER: &str = "vpn-ops";
@@ -170,16 +171,6 @@ struct GuardArgs {
     config_path: Option<String>,
 }
 
-fn err_failed(reason: Reason, message: String) -> EffectError {
-    EffectError {
-        code: Code::Failed,
-        reason,
-        message,
-        chain: Vec::new(),
-        retryable: false,
-    }
-}
-
 fn push_opt(argv: &mut Vec<String>, flag: &str, value: &Option<String>) {
     if let Some(v) = value.as_deref().filter(|s| !s.is_empty()) {
         argv.push(flag.to_owned());
@@ -241,31 +232,7 @@ impl Handler {
         args: Vec<String>,
         timeout: SignedDuration,
     ) -> Result<String, EffectError> {
-        let out = self
-            .runner
-            .run(ProcessRequest {
-                program: machined_bin(),
-                args,
-                stdin: None,
-                timeout,
-                output_cap: 4 << 20,
-            })
-            .await
-            .map_err(|e| err_failed(REASON_FAILED, format!("sw-machined: {e}")))?;
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        if out.status != 0 {
-            let detail = if !stderr.is_empty() { stderr } else { stdout };
-            return Err(err_failed(
-                REASON_FAILED,
-                if detail.is_empty() {
-                    format!("sw-machined exited with status {}", out.status)
-                } else {
-                    detail
-                },
-            ));
-        }
-        Ok(stdout)
+        run_machined(self.runner.as_ref(), REASON_FAILED, args, None, timeout).await
     }
 
     async fn run_control(&self, action: Action, args: ControlArgs) -> Result<Receipt, EffectError> {

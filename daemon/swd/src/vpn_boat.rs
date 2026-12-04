@@ -12,19 +12,20 @@ use std::sync::Arc;
 use jiff::SignedDuration;
 use serde::Deserialize;
 use serde_json::{Map, json};
-use sw_compute::{ProcessRequest, ProcessRunner};
+use sw_compute::ProcessRunner;
 use sw_core::Composer;
 use sw_kernel::describe::CliHint;
 use sw_kernel::{
-    CapabilityDecl, CapabilityName, Code, EffectCall, EffectError, EffectFuture, Execute,
-    Interacted, InteractionKind, InteractionReply, InteractionRequest, Place, Reason, Receipt,
-    SchemaDoc, SecretPath,
+    CapabilityDecl, CapabilityName, EffectCall, EffectError, EffectFuture, Execute, Interacted,
+    InteractionKind, InteractionReply, InteractionRequest, Place, Reason, Receipt, SchemaDoc,
+    SecretPath,
 };
 
 use sw_verb::{Described, IdempotentWrite, RepeatableRead, Variant};
 
 use crate::SwdError;
-use crate::bases::machined_bin;
+use crate::bases::run_machined;
+use crate::error::err_failed;
 use crate::variant_registration::VariantRegistration;
 
 pub const ADAPTER: &str = "vpn-boat";
@@ -85,16 +86,6 @@ struct PruneArgs {
     dry_run: bool,
 }
 
-fn err_failed(reason: Reason, message: String) -> EffectError {
-    EffectError {
-        code: Code::Failed,
-        reason,
-        message,
-        chain: Vec::new(),
-        retryable: false,
-    }
-}
-
 #[derive(Clone, Copy)]
 enum Op {
     Enrol,
@@ -117,31 +108,7 @@ impl Handler {
         stdin: Option<Vec<u8>>,
         timeout: SignedDuration,
     ) -> Result<String, EffectError> {
-        let out = self
-            .runner
-            .run(ProcessRequest {
-                program: machined_bin(),
-                args,
-                stdin,
-                timeout,
-                output_cap: 4 << 20,
-            })
-            .await
-            .map_err(|e| err_failed(REASON_FAILED, format!("sw-machined: {e}")))?;
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        if out.status != 0 {
-            let detail = if !stderr.is_empty() { stderr } else { stdout };
-            return Err(err_failed(
-                REASON_FAILED,
-                if detail.is_empty() {
-                    format!("sw-machined exited with status {}", out.status)
-                } else {
-                    detail
-                },
-            ));
-        }
-        Ok(stdout)
+        run_machined(self.runner.as_ref(), REASON_FAILED, args, stdin, timeout).await
     }
 }
 

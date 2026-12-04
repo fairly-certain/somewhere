@@ -225,7 +225,7 @@ impl Store {
         // are on the disk before the first commit anyone is answered for. The bundled SQLite's
         // unix VFS syncs the folder on its first sync of the WAL it opens, which already covers
         // this; the store does not rely on a VFS detail it does not own.
-        durable::sync_folder(folder(path))?;
+        durable::sync_folder(durable::folder_of(path))?;
         Ok((store, opening))
     }
 
@@ -723,12 +723,4 @@ fn rename_aside(path: &Path) -> Result<PathBuf, StoreError> {
     }
     durable::rename(path, &aside)?;
     Ok(aside)
-}
-
-/// The folder a store's file lives in.
-fn folder(path: &Path) -> &Path {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    }
 }

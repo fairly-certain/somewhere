@@ -22,7 +22,7 @@ use std::path::Path;
 use crate::StoreError;
 
 /// The folder a path lives in: its parent, or the current folder for a bare name.
-fn folder_of(path: &Path) -> &Path {
+pub(crate) fn folder_of(path: &Path) -> &Path {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),

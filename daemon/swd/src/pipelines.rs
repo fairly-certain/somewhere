@@ -19,12 +19,13 @@ use sw_kernel::describe::Describe;
 use sw_kernel::{
     Budget, CapabilityDecl, CapabilityName, Clause, Code, Completeness, ContextId, Effect,
     EffectCall, EffectError, EffectFuture, Execute, FoldSpec, NotificationRule, Predicate, Rate,
-    Reason, Receipt, Recurrence, Retention, RuleSource, SchemaDoc, Side, SourceBudget, ViewDecl,
+    Receipt, Recurrence, Retention, RuleSource, SchemaDoc, Side, SourceBudget, ViewDecl,
     ViewRequest,
 };
 
 use crate::SwdError;
 use crate::config::Config;
+use crate::error::err_failed;
 
 pub const ADAPTER: &str = "pipelines";
 pub const OBSERVE_CAPABILITY: &str = sw_names::PIPELINES_OBSERVE_V1;
@@ -143,16 +144,6 @@ fn normalize_pipeline_row(mut row: Value, default_provider: &str) -> Value {
         members.insert("key".into(), json!(key));
     }
     row
-}
-
-fn err_failed(reason: Reason, message: String) -> EffectError {
-    EffectError {
-        code: Code::Failed,
-        reason,
-        message,
-        chain: Vec::new(),
-        retryable: false,
-    }
 }
 
 struct PipelinesObserve {
