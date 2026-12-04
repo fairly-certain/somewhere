@@ -18,7 +18,12 @@ use super::{GRANT, GrantAt, by_decision};
 /// Every Operation ID in `core`, grants first so an expiring grant ends its run's
 /// Operations before the same step can start them.
 pub(crate) fn step_order(core: &Core) -> Vec<OperationId> {
-    let mut ids: Vec<OperationId> = core.records.keys().copied().collect();
+    let mut ids: Vec<OperationId> = core
+        .records
+        .iter()
+        .filter(|(_, r)| !r.settled())
+        .map(|(id, _)| *id)
+        .collect();
     ids.sort_by_key(|id| {
         core.records
             .get(id)

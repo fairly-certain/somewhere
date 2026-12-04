@@ -3290,12 +3290,12 @@ fn step(core: &mut Core, tx: &mut Txn<'_, Full>, now: Timestamp) -> Result<Stepp
         if core.running.contains_key(&op) || core.pending.iter().any(|(_, e)| e.operation == op) {
             continue;
         }
+        if core.records.get(&op).is_none_or(Operation::settled) {
+            continue;
+        }
         let Some(record) = core.records.get(&op).cloned() else {
             continue;
         };
-        if record.settled() {
-            continue;
-        }
         if kernel_owned(core, &record) {
             // The heartbeat and the compaction are the kernel's own recurring Operations,
             // and a resource's owner waits on its release: each runs in the kernel rather

@@ -287,6 +287,20 @@ pub async fn validate_query_arguments(
     if arguments.is_empty() {
         return Ok(());
     }
+    // Fast path: when every query key is already allowed by COMMON_META_ARGS or the static
+    // per-view allow-list, skip the two driver round-trips to `daemon.views()` and
+    // `daemon.view_arguments()`. Unknown View names still receive `SW_VIEW_UNKNOWN` (404) from
+    // `catalogue_view`, and any unrecognized argument falls through to the dynamic check below.
+    let static_specific = view_specific_args(view_name);
+    if arguments
+        .keys()
+        .all(|k| COMMON_META_ARGS.contains(&k.as_str()) || static_specific.contains(&k.as_str()))
+        && arguments
+            .get("refresh")
+            .is_none_or(|raw| parse_refresh_flag(raw).is_ok())
+    {
+        return Ok(());
+    }
     let is_known = matches!(view_name, "daemon" | "export" | "evidence")
         || daemon
             .views()
@@ -297,7 +311,7 @@ pub async fn validate_query_arguments(
     }
     let mut allowed: BTreeSet<String> = COMMON_META_ARGS
         .iter()
-        .chain(view_specific_args(view_name).iter())
+        .chain(static_specific.iter())
         .map(|s| (*s).to_owned())
         .collect();
     if let Ok(declared) = daemon.view_arguments().await {
