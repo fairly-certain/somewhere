@@ -290,16 +290,30 @@ impl Provider {
     /// `sandbox-exec`) so confined providers must go through `deps.http`: includes the configured
     /// sockets plus host Docker discovery candidates when `socket` is omitted.
     pub fn confined_sockets(&self, configuration: &Value) -> Vec<PathBuf> {
+        self.confined_sockets_under(configuration, &DockerSocketEnv::from_process())
+    }
+
+    /// [`Self::confined_sockets`] under `env`. `DOCKER_HOST` narrows discovery to its one
+    /// socket, so the default candidates are masked beside it: naming one socket must not
+    /// leave the host's other Docker sockets open to the sandbox.
+    fn confined_sockets_under(&self, configuration: &Value, env: &DockerSocketEnv) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut push = |path: PathBuf| {
             if !out.contains(&path) {
                 out.push(path);
             }
         };
+        let defaults = DockerSocketEnv {
+            docker_host: None,
+            ..env.clone()
+        };
         for allowed in self.allowed_sockets(configuration) {
             push(allowed.path);
             if allowed.auto_docker {
-                for candidate in docker_socket_candidates(&DockerSocketEnv::from_process()) {
+                for candidate in docker_socket_candidates(env)
+                    .into_iter()
+                    .chain(docker_socket_candidates(&defaults))
+                {
                     push(candidate);
                 }
             }
@@ -490,5 +504,44 @@ mod tests {
             role.confined_sockets(&json!({"socket": "/tmp/pinned.sock"})),
             [PathBuf::from("/tmp/pinned.sock")]
         );
+    }
+
+    /// `DOCKER_HOST` used to replace the candidate list, so the sandbox masked that one
+    /// socket and left `/var/run/docker.sock` and the per-user sockets reachable.
+    #[test]
+    fn docker_host_adds_its_socket_to_the_masked_set_and_never_unmasks_the_defaults() {
+        let mut docker_member = member(&["inventory"], "evidence_only");
+        docker_member["kind"] = json!("docker");
+        docker_member["sockets"] =
+            json!([{"pointer": "/socket", "default": DEFAULT_DOCKER_SOCKET}]);
+        let role = provider(docker_member).expect("docker role");
+        let env = DockerSocketEnv {
+            docker_host: None,
+            xdg_runtime_dir: Some(PathBuf::from("/run/user/1000")),
+            home: Some(PathBuf::from("/home/alice")),
+        };
+        let defaults = role.confined_sockets_under(&json!({}), &env);
+        assert!(defaults.contains(&PathBuf::from("/run/user/1000/docker.sock")));
+
+        for docker_host in ["unix:///custom/docker.sock", "tcp://127.0.0.1:2375"] {
+            let confined = role.confined_sockets_under(
+                &json!({}),
+                &DockerSocketEnv {
+                    docker_host: Some(docker_host.into()),
+                    ..env.clone()
+                },
+            );
+            for path in &defaults {
+                assert!(confined.contains(path), "{docker_host} unmasks {path:?}");
+            }
+        }
+        let custom = role.confined_sockets_under(
+            &json!({}),
+            &DockerSocketEnv {
+                docker_host: Some("unix:///custom/docker.sock".into()),
+                ..env
+            },
+        );
+        assert!(custom.contains(&PathBuf::from("/custom/docker.sock")));
     }
 }
