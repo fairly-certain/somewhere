@@ -74,7 +74,8 @@ exec "$pm" run "$@""#;
 
 /// Self-contained POSIX `sh` build-plan probe run as
 /// `sh -c BUILD_PLAN_SCRIPT sw-build-plan --plan <component> [--offline] [--only]`.
-pub(crate) const BUILD_PLAN_SCRIPT: &str = r#"set -eu
+pub(crate) const BUILD_PLAN_SCRIPT: &str = concat!(
+    r#"set -eu
 comp=""
 offline=false
 only=false
@@ -86,53 +87,9 @@ while [ $# -gt 0 ]; do
     *) shift ;;
   esac
 done
-json_escape() {
-  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/	/\\t/g' | tr '\n\r' '  '
-}
-find_dir() {
-  for root in "$HOME/workspace" "$HOME/projects" "$HOME/stack"; do
-    [ -d "$root" ] || continue
-    for cand in "$root/$comp" "$root/services/$comp" "$root/backends/$comp" "$root/frontends/$comp" "$root/apps/$comp" "$root/packages/$comp" "$root/libs/$comp"; do
-      if [ -d "$cand" ]; then
-        printf '%s' "$cand"
-        return 0
-      fi
-    done
-  done
-  return 1
-}
-dir=$(find_dir || true)
-if [ -z "$dir" ]; then
-  printf 'SW_STACK_COMPONENT_INVALID: component %s was not found under $HOME/workspace, $HOME/projects, or $HOME/stack\n' "$comp" >&2
-  exit 1
-fi
-kind="generic"
-tool=""
-cmd_json=""
-reason=""
-if [ -f "$dir/Cargo.toml" ]; then
-  kind="rust"; tool="cargo"; reason="detected Cargo.toml"
-  if [ "$offline" = "true" ]; then cmd_json='["cargo","build","--offline"]'; else cmd_json='["cargo","build"]'; fi
-elif [ -f "$dir/go.mod" ]; then
-  kind="go"; tool="go"; reason="detected go.mod"; cmd_json='["go","build","./..."]'
-elif [ -f "$dir/package.json" ]; then
-  kind="node"; reason="detected package.json"
-  if [ -f "$dir/pnpm-lock.yaml" ]; then tool="pnpm"; elif [ -f "$dir/yarn.lock" ]; then tool="yarn"; else tool="npm"; fi
-  cmd_json="[\"$tool\",\"run\",\"build\"]"
-elif [ -x "$dir/gradlew" ]; then
-  kind="gradle"; tool="java"; reason="detected gradlew"
-  if [ "$offline" = "true" ]; then cmd_json='["./gradlew","--no-daemon","build","--offline"]'; else cmd_json='["./gradlew","--no-daemon","build"]'; fi
-elif [ -f "$dir/pom.xml" ]; then
-  kind="maven"; tool="mvn"; reason="detected pom.xml"
-  if [ "$offline" = "true" ]; then cmd_json='["mvn","-o","compile"]'; else cmd_json='["mvn","compile"]'; fi
-elif [ -f "$dir/Makefile" ] || [ -f "$dir/GNUmakefile" ]; then
-  kind="make"; tool="make"; reason="detected Makefile"; cmd_json='["make","build"]'
-elif [ -f "$dir/pyproject.toml" ]; then
-  kind="python"; tool="python3"; reason="detected pyproject.toml"; cmd_json='["python3","-m","build"]'
-else
-  printf 'SW_STACK_COMPONENT_INVALID: no supported build file found in %s\n' "$dir" >&2
-  exit 1
-fi
+"#,
+    scripts::detect_build_system_sh!(),
+    r#"cmd_json="[$(printf '"%s",' $cmd | sed 's/,$//')]"
 missing_json=""
 if [ -n "$tool" ] && ! command -v "$tool" >/dev/null 2>&1; then
   missing_json="[\"$(json_escape "$comp: $tool is not installed on PATH")\"]"
@@ -143,7 +100,8 @@ esc_kind=$(json_escape "$kind")
 esc_reason=$(json_escape "$reason")
 printf '{"schema":"sw.build-plan/1","target":"%s","offline":%s,"only":%s,"steps":[{"component":"%s","kind":"%s","dir":"%s","command":%s,"reason":"%s"}],"missing":[%s],"limits":{}}\n' \
   "$esc_comp" "$offline" "$only" "$esc_comp" "$esc_kind" "$esc_dir" "$cmd_json" "$esc_reason" "$missing_json"
-"#;
+"#
+);
 
 /// Self-contained POSIX `sh` build-records reader run as
 /// `sh -c BUILD_RECORDS_SCRIPT sw-build-records --tail <lines>`.
