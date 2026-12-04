@@ -331,6 +331,30 @@ impl VpnProfileStore for HostVpnProfileStore {
                 _ => Default::default(),
             });
 
+            let domains = merge_unique(
+                req.domains.clone(),
+                parsed.as_ref().map_or_else(Vec::new, |p| p.domains.clone()),
+            );
+            let routes = merge_unique(
+                req.routes.clone(),
+                parsed.as_ref().map_or_else(Vec::new, |p| p.routes.clone()),
+            );
+            let dns = merge_unique(
+                req.dns.clone(),
+                parsed.as_ref().map_or_else(Vec::new, |p| p.dns.clone()),
+            );
+            let ex = existing.as_ref();
+            let synthetic_prefix = req
+                .synthetic_prefix
+                .clone()
+                .or_else(|| ex.and_then(|e| e.synthetic_prefix.clone()));
+
+            // Validate every requested & parsed route CIDR, synthetic_prefix CIDR, and
+            // cross-profile synthetic_prefix overlap BEFORE writing private config/auth files
+            // or vpns.yaml, mirroring `runtime/internal/multivpn/types.go`.
+            validate_profile_cidrs(&id, &req.routes, synthetic_prefix.as_deref(), &cfg.profiles)?;
+            validate_profile_cidrs(&id, &routes, synthetic_prefix.as_deref(), &cfg.profiles)?;
+
             let config_file_path = if let Some(text) = imported_text.as_deref() {
                 let dest = prof_dir.join(format!("config.{ext}"));
                 crate::approvals::replace_private(&dest, text.as_bytes())
@@ -356,19 +380,6 @@ impl VpnProfileStore for HostVpnProfileStore {
                 }
             };
 
-            let domains = merge_unique(
-                req.domains,
-                parsed.as_ref().map_or_else(Vec::new, |p| p.domains.clone()),
-            );
-            let routes = merge_unique(
-                req.routes,
-                parsed.as_ref().map_or_else(Vec::new, |p| p.routes.clone()),
-            );
-            let dns = merge_unique(
-                req.dns,
-                parsed.as_ref().map_or_else(Vec::new, |p| p.dns.clone()),
-            );
-            let ex = existing.as_ref();
             let remote = req
                 .target
                 .clone()
@@ -416,9 +427,7 @@ impl VpnProfileStore for HostVpnProfileStore {
                 domains,
                 routes,
                 dns,
-                synthetic_prefix: req
-                    .synthetic_prefix
-                    .or_else(|| ex.and_then(|e| e.synthetic_prefix.clone())),
+                synthetic_prefix,
                 socks_listen: req
                     .socks_listen
                     .or_else(|| ex.and_then(|e| e.socks_listen.clone())),
@@ -595,6 +604,11 @@ impl VpnProfileStore for HostVpnProfileStore {
         })
     }
 }
+
+#[path = "vpn_profiles_cidr.rs"]
+mod cidr;
+
+use cidr::validate_profile_cidrs;
 
 #[cfg(test)]
 mod tests {
