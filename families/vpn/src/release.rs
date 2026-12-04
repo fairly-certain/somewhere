@@ -8,8 +8,23 @@ use std::path::Path;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
-use crate::jcs;
+/// Computes lowercase hex SHA-256 of `bytes`.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Formats `sha256:<hex>` over `bytes`.
+pub(crate) fn prefixed_sha256(bytes: &[u8]) -> String {
+    format!("sha256:{}", sha256_hex(bytes))
+}
 
 /// OpenSSH signature namespace for Forge release manifests.
 pub(crate) const RELEASE_NAMESPACE: &str = "sw-release";
@@ -146,8 +161,8 @@ pub(crate) fn verify_signed_manifest(
     trust_roots: Option<&Value>,
     now: Timestamp,
 ) -> Result<VerifiedManifest, String> {
-    let canonical = jcs::canonicalize(manifest_json)?;
-    let manifest_digest = jcs::prefixed_sha256(canonical.as_bytes());
+    let canonical = sw_digest::canonicalize(manifest_json).map_err(|e| e.to_string())?;
+    let manifest_digest = prefixed_sha256(canonical.as_bytes());
     let manifest: ReleaseManifest =
         serde_json::from_str(&canonical).map_err(|e| format!("invalid release manifest: {e}"))?;
     validate_manifest(&manifest)?;

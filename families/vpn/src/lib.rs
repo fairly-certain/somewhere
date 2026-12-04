@@ -44,7 +44,6 @@ pub mod gateway_types;
 pub mod gateway_upgrade;
 pub mod host;
 mod input;
-mod jcs;
 pub mod mode;
 mod observe;
 mod output;

@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 sw-compose = { path = "../../core/compose" }
 sw-compute = { path = "../../core/compute" }
+sw-digest = { path = "../../core/digest" }
 sw-kernel-types = { path = "../../core/kernel-types" }
 sw-store = { path = "../../core/store" }
 sw-verb = { path = "../../core/verb" }

@@ -18,10 +18,9 @@ use crate::host::upgrade::{
     DEFAULT_HEALTH_TIMEOUT_MS, SignedUpgradeRequest, check_daemon_elf, read_go_build_info,
     run_signed_rollback, run_signed_upgrade,
 };
-use crate::jcs;
 use crate::output::Machine;
 use crate::placement::Placement;
-use crate::release::verify_signed_manifest;
+use crate::release::{prefixed_sha256, sha256_hex, verify_signed_manifest};
 use crate::state::Activity;
 
 /// The capability name.
@@ -226,7 +225,7 @@ impl Verb for GatewayUpgrade {
             let bin_path = clean_abs_path(bin_path)?;
             let data = std::fs::read(bin_path)
                 .map_err(|e| VpnFailure::Upgrade(StepError::Failed(format!("{bin_path}: {e}"))))?;
-            let actual_sha = jcs::sha256_hex(&data);
+            let actual_sha = sha256_hex(&data);
             if actual_sha != comp.binary_sha256 {
                 return Err(VpnFailure::Upgrade(StepError::Failed(format!(
                     "sw-vpnd binary SHA-256 mismatch: got {actual_sha}, manifest expected {}",
@@ -253,7 +252,7 @@ impl Verb for GatewayUpgrade {
             check_daemon_elf(&data).map_err(|e| VpnFailure::Upgrade(StepError::Failed(e)))?;
             let build =
                 read_go_build_info(&data).map_err(|e| VpnFailure::Upgrade(StepError::Failed(e)))?;
-            let digest = jcs::prefixed_sha256(&data);
+            let digest = prefixed_sha256(&data);
             let version = if build.version.is_empty() {
                 build.commit
             } else {
@@ -485,7 +484,7 @@ mod tests {
     }
 
     fn sign_manifest(key: &PrivateKey, manifest_raw: &str, namespace: &str) -> String {
-        let canon = jcs::canonicalize(manifest_raw).expect("canon");
+        let canon = sw_digest::canonicalize(manifest_raw).expect("canon");
         key.sign(namespace, HashAlg::Sha256, canon.as_bytes())
             .expect("sign")
             .to_pem(LineEnding::LF)
@@ -575,7 +574,7 @@ mod tests {
         let bin_path = dir.path().join("sw-vpnd");
         let bin_bytes = elf64_amd64_bytes();
         std::fs::write(&bin_path, &bin_bytes).expect("write bin");
-        let bin_sha = jcs::sha256_hex(&bin_bytes);
+        let bin_sha = sha256_hex(&bin_bytes);
         let evidence_path = dir.path().join("upgrade-evidence.jsonl");
 
         let (key, roots) = test_signing_key();

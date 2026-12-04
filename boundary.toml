@@ -79,7 +79,7 @@ sw-family-pools = ["sw-compose", "sw-compute", "sw-core", "sw-kernel", "sw-kerne
 # sw-core and sw-kernel are development edges only: integration tests open core's driver.
 sw-family-secrets = ["sw-compose", "sw-compute", "sw-config", "sw-core", "sw-kernel", "sw-kernel-types", "sw-verb"]
 # sw-store: native VPN setup writes settings, profile files, LaunchAgent plists and forge.yaml through sw_store::durable.
-sw-family-vpn = ["sw-compose", "sw-compute", "sw-core", "sw-kernel", "sw-kernel-types", "sw-store", "sw-verb"]
+sw-family-vpn = ["sw-compose", "sw-compute", "sw-core", "sw-digest", "sw-kernel", "sw-kernel-types", "sw-store", "sw-verb"]
 # The work family (Track F3): work.plan.v1, plan.apply.v1, project manifest compilation & trust gate, zero kind names (Rule 14).
 # sw-compute, sw-core and sw-kernel are development edges only.
 sw-family-work = ["sw-bundle", "sw-claims", "sw-compose", "sw-compute", "sw-conditions", "sw-config", "sw-core", "sw-digest", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
