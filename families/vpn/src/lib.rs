@@ -33,6 +33,7 @@
 )]
 
 mod checklist;
+pub mod cidr;
 mod conditions;
 pub mod connect;
 mod failure;

@@ -16,6 +16,8 @@ use sw_verb::schemars::JsonSchema;
 
 use crate::profiles::VpnDriver;
 
+pub use crate::cidr::{CidrPrefix, validate_routes, validate_synthetic_prefix};
+
 /// How a VPN profile handles two-factor / multi-factor authentication on connect.
 #[derive(
     Debug,

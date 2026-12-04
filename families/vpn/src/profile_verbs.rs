@@ -25,7 +25,8 @@ pub(crate) use crate::profile_connect::ConnectProfile;
 use crate::profile_store::{
     ProfileDeleted, ProfileIdArguments, ProfileStateResult, ProfileSwitched, ProfileUpsertRequest,
     ProfileUpserted, ProfilesObserved, StoredProfileRow, VpnMfaMode, VpnProfileStore,
-    VpnRoutingMode, validate_binding_name, validate_profile_id,
+    VpnRoutingMode, validate_binding_name, validate_profile_id, validate_routes,
+    validate_synthetic_prefix,
 };
 use crate::profiles::VpnDriver;
 use crate::{ADAPTER, Family, RegisterError, VPN_VIEW, name, workflow};
@@ -264,6 +265,15 @@ impl Verb for UpsertProfile {
             .map(|b| validate_binding_name(&b))
             .transpose()
             .map_err(VpnFailure::RuleArguments)?;
+        let routes = validate_routes(&args.routes).map_err(VpnFailure::RuleArguments)?;
+        let raw_synthetic = trimmed_opt(args.synthetic_prefix);
+        let synthetic_prefix = if raw_synthetic.is_some() {
+            let existing = store.list().await.map_err(VpnFailure::Control)?;
+            validate_synthetic_prefix(&id, raw_synthetic.as_deref(), &existing)
+                .map_err(VpnFailure::RuleArguments)?
+        } else {
+            None
+        };
         let req = ProfileUpsertRequest {
             id,
             driver: args.driver,
@@ -282,9 +292,9 @@ impl Verb for UpsertProfile {
             password_binding,
             clear_password_binding: args.clear_password_binding,
             domains: args.domains,
-            routes: args.routes,
+            routes,
             dns: args.dns,
-            synthetic_prefix: trimmed_opt(args.synthetic_prefix),
+            synthetic_prefix,
             socks_listen: trimmed_opt(args.socks_listen),
             http_listen: trimmed_opt(args.http_listen),
             mtu: args.mtu,
