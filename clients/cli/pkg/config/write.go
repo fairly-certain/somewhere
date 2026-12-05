@@ -81,17 +81,107 @@ func SelectImportedBase(path, expected, next string) error {
 	})
 }
 
+var hostBackendKeys = []struct {
+	kind string
+	keys []string
+}{
+	{kind: "firecracker", keys: []string{"socket", "arch", "imported_machine_ids"}},
+	{kind: "apple", keys: []string{"image"}},
+}
+
+// implicitHostBackendInstance mirrors sw_config::instances (core/config/src/lib.rs):
+// when no instances list is present, a backend = "firecracker"|"apple" setting or a
+// [firecracker] / [apple] section defines an implicit "local" instance carrying the
+// backend's recognized configuration keys.
+func implicitHostBackendInstance(root *yaml.Node) (string, *yaml.Node, bool) {
+	if root == nil || root.Kind != yaml.MappingNode {
+		return "", nil, false
+	}
+	var named string
+	sections := map[string]*yaml.Node{}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		k := root.Content[i].Value
+		v := root.Content[i+1]
+		switch k {
+		case "backend":
+			if v.Kind == yaml.ScalarNode && v.Tag != "!!null" {
+				named = strings.TrimSpace(v.Value)
+			}
+		case "firecracker", "apple":
+			if v.Kind == yaml.MappingNode {
+				sections[k] = v
+			}
+		}
+	}
+	var chosenKind string
+	var chosenKeys []string
+	for _, hb := range hostBackendKeys {
+		if named != "" {
+			if named == hb.kind {
+				chosenKind = hb.kind
+				chosenKeys = hb.keys
+				break
+			}
+		} else if _, ok := sections[hb.kind]; ok {
+			chosenKind = hb.kind
+			chosenKeys = hb.keys
+			break
+		}
+	}
+	if chosenKind == "" {
+		return "", nil, false
+	}
+	cfg := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Style: yaml.FlowStyle}
+	if sec := sections[chosenKind]; sec != nil {
+		allowed := map[string]bool{}
+		for _, k := range chosenKeys {
+			allowed[k] = true
+		}
+		for i := 0; i+1 < len(sec.Content); i += 2 {
+			k := sec.Content[i].Value
+			if allowed[k] {
+				cfg.Style = 0
+				cfg.Content = append(
+					cfg.Content,
+					&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: k},
+					cloneYAMLNode(sec.Content[i+1]),
+				)
+			}
+		}
+	}
+	return chosenKind, cfg, true
+}
+
+func cloneYAMLNode(n *yaml.Node) *yaml.Node {
+	if n == nil {
+		return nil
+	}
+	cp := *n
+	if len(n.Content) > 0 {
+		cp.Content = make([]*yaml.Node, len(n.Content))
+		for i, child := range n.Content {
+			cp.Content[i] = cloneYAMLNode(child)
+		}
+	}
+	return &cp
+}
+
 // UpsertInstance adds an instance entry to config.toml or config.yaml under the shared
 // configuration lock, change-detection, and writer-sidecar machinery. It returns true when
 // a new entry was added, false when an identical (id, kind) already exists, and an error
-// if instanceID is already registered with a different kind.
+// if instanceID is already registered with a different kind. When materializing an explicit
+// instances list on a file that previously relied on an implicit host backend (backend =
+// "firecracker"|"apple" or [firecracker]/[apple]), the implicit "local" host instance is
+// preserved in instances so swd does not drop it.
 func UpsertInstance(path, instanceID, kind string) (bool, error) {
 	added := false
 	err := Edit(path, func(root *yaml.Node) error {
 		var instances *yaml.Node
+		hadInstancesKey := false
 		for i := 0; i+1 < len(root.Content); i += 2 {
-			if root.Content[i].Value == "instances" {
+			if root.Content[i].Value == "instances" && root.Content[i+1].Tag != "!!null" {
 				instances = root.Content[i+1]
+				hadInstancesKey = true
 				break
 			}
 		}
@@ -104,6 +194,29 @@ func UpsertInstance(path, instanceID, kind string) (bool, error) {
 			)
 		} else if instances.Kind != yaml.SequenceNode {
 			return fmt.Errorf("%s: instances must be a sequence", path)
+		}
+		if !hadInstancesKey {
+			if implicitKind, implicitCfg, ok := implicitHostBackendInstance(root); ok {
+				if instanceID == "local" && kind != implicitKind {
+					return fmt.Errorf("%s already defines implicit host instance \"local\" with kind %q (cannot overwrite with %q)", path, implicitKind, kind)
+				}
+				instances.Content = append(instances.Content, &yaml.Node{
+					Kind: yaml.MappingNode,
+					Tag:  "!!map",
+					Content: []*yaml.Node{
+						{Kind: yaml.ScalarNode, Tag: "!!str", Value: "id"},
+						{Kind: yaml.ScalarNode, Tag: "!!str", Value: "local"},
+						{Kind: yaml.ScalarNode, Tag: "!!str", Value: "kind"},
+						{Kind: yaml.ScalarNode, Tag: "!!str", Value: implicitKind},
+						{Kind: yaml.ScalarNode, Tag: "!!str", Value: "configuration"},
+						implicitCfg,
+					},
+				})
+				if instanceID == "local" && kind == implicitKind {
+					added = true
+					return nil
+				}
+			}
 		}
 		for _, item := range instances.Content {
 			if item.Kind != yaml.MappingNode {
@@ -180,8 +293,9 @@ func HasConfiguredProvider(path string) (bool, error) {
 	return false, nil
 }
 
-// InstanceKind returns the configured kind for instanceID in path's instances list,
-// or ("", false, nil) when the file or instance does not exist.
+// InstanceKind returns the configured kind for instanceID in path's instances list (or
+// the implicit "local" host backend when instances is omitted), or ("", false, nil)
+// when the file or instance does not exist.
 func InstanceKind(path, instanceID string) (string, bool, error) {
 	_, doc, err := readDocument(path)
 	if err != nil {
@@ -191,10 +305,12 @@ func InstanceKind(path, instanceID string) (string, bool, error) {
 		return "", false, nil
 	}
 	root := doc.Content[0]
+	hasInstancesKey := false
 	for i := 0; i+1 < len(root.Content); i += 2 {
-		if root.Content[i].Value != "instances" {
+		if root.Content[i].Value != "instances" || root.Content[i+1].Tag == "!!null" {
 			continue
 		}
+		hasInstancesKey = true
 		instances := root.Content[i+1]
 		if instances.Kind != yaml.SequenceNode {
 			return "", false, nil
@@ -215,6 +331,11 @@ func InstanceKind(path, instanceID string) (string, bool, error) {
 			if id == instanceID {
 				return kind, true, nil
 			}
+		}
+	}
+	if !hasInstancesKey && instanceID == "local" {
+		if implicitKind, _, ok := implicitHostBackendInstance(root); ok {
+			return implicitKind, true, nil
 		}
 	}
 	return "", false, nil

@@ -169,4 +169,48 @@ func TestHasConfiguredProviderAndInstanceKind(t *testing.T) {
 	if err != nil || found || kind != "" {
 		t.Fatalf("InstanceKind(docker) = (%q, %v, %v), want ('', false, nil)", kind, found, err)
 	}
+
+	// Implicit host backend [firecracker] must report InstanceKind("local") == "firecracker",
+	// and UpsertInstance("boat", "boat") must preserve the implicit "local" firecracker entry
+	// (including its socket/arch keys) rather than dropping it when [[instances]] is created.
+	fcImplicitPath := filepath.Join(dir, "fc-implicit.toml")
+	fcImplicit := "[firecracker]\nsocket = \"/run/sw-machined/api.sock\"\narch = \"amd64\"\nmemory_mib = 8192\n"
+	if err := os.WriteFile(fcImplicitPath, []byte(fcImplicit), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if gotKind, ok, kErr := InstanceKind(fcImplicitPath, "local"); kErr != nil || !ok || gotKind != "firecracker" {
+		t.Fatalf("InstanceKind(implicit firecracker, local) = (%q, %v, %v), want (firecracker, true, nil)", gotKind, ok, kErr)
+	}
+	if _, conflictErr := UpsertInstance(fcImplicitPath, "local", "docker"); conflictErr == nil {
+		t.Fatalf("expected conflict overwriting implicit firecracker local with docker")
+	}
+	added, err := UpsertInstance(fcImplicitPath, "boat", "boat")
+	if err != nil || !added {
+		t.Fatalf("UpsertInstance(boat) on implicit firecracker: added=%v err=%v", added, err)
+	}
+	if gotKind, ok, kErr := InstanceKind(fcImplicitPath, "local"); kErr != nil || !ok || gotKind != "firecracker" {
+		t.Fatalf("after adding boat, local instance = (%q, %v, %v), want preserved firecracker", gotKind, ok, kErr)
+	}
+	if gotKind, ok, kErr := InstanceKind(fcImplicitPath, "boat"); kErr != nil || !ok || gotKind != "boat" {
+		t.Fatalf("after adding boat, boat instance = (%q, %v, %v), want (boat, true, nil)", gotKind, ok, kErr)
+	}
+	rawAfter, err := os.ReadFile(fcImplicitPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawAfter), "/run/sw-machined/api.sock") {
+		t.Fatalf("expected preserved firecracker socket in materialized instances:\n%s", string(rawAfter))
+	}
+
+	// Malformed TOML must return an error from HasConfiguredProvider and InstanceKind.
+	brokenPath := filepath.Join(dir, "broken.toml")
+	if err := os.WriteFile(brokenPath, []byte("[instances\nbroken ="), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, bErr := HasConfiguredProvider(brokenPath); bErr == nil {
+		t.Fatalf("expected HasConfiguredProvider error on malformed TOML")
+	}
+	if _, _, bErr := InstanceKind(brokenPath, "local"); bErr == nil {
+		t.Fatalf("expected InstanceKind error on malformed TOML")
+	}
 }
