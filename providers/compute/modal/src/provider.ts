@@ -388,7 +388,13 @@ class ModalInstance implements ComputeInstance {
           .withAction("create")
           .withResource(name);
       }
-      return { action: "create", resource: sandboxToResource(byAttempt, this.defaultMemMiB, this.config.expose_ports), repeated: true, native: byAttempt as unknown as JsonValue };
+      // A fresh list read says this key's sandbox exists. Prove its exec channel before
+      // reporting running: the first attempt may have failed exactly on this probe.
+      const resource = sandboxToResource(byAttempt, this.defaultMemMiB, this.config.expose_ports);
+      if (resource.state.kind === "running") {
+        await this.awaitExecReady(byAttempt.id, resource.name, "create", cx.signal);
+      }
+      return { action: "create", resource, repeated: true, native: byAttempt as unknown as JsonValue };
     }
     const existing = existingList.find((sb) => sb.name === name);
     if (existing) admitVerb("allocate", name, { kind: "listed", state: mapModalState(existing.state) });
@@ -431,8 +437,8 @@ class ModalInstance implements ComputeInstance {
       sb.labels = { ...labels, ...(sb.labels ?? {}) };
       const resource = sandboxToResource(sb, this.defaultMemMiB, this.config.expose_ports);
       const repeated = res.header("idempotent-replayed") === "true";
-      // Probe on an `Idempotent-Replayed` answer too: the retry of a create whose first
-      // attempt failed its probe must not report running unproven.
+      // Probe whenever a live upstream answer says running, an `Idempotent-Replayed` one
+      // included. Only a receipt re-read from the operations ledger is reported as stored.
       if (resource.state.kind === "running") {
         await this.awaitExecReady(sb.id, resource.name, "create", cx.signal);
       }

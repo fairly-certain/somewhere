@@ -262,6 +262,49 @@ describe("provider-modal exec hardening: readiness probing", () => {
     expect(probes).toBe(1);
   });
 
+  test("a retried allocate that finds its sandbox by attempt key probes before reporting running", async () => {
+    let probes = 0;
+    let posts = 0;
+    let ready = false;
+    const listed = { ...sandbox("sb-att", "m1"), labels: { "sw.instance": INSTANCE, "sw.attempt": "k-retry" } };
+    const net = {
+      async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+        if (req.method === "GET" && req.path.startsWith("/v1/operations/")) return mkResp(404, { revision: 1 });
+        if (req.method === "GET" && req.path.startsWith("/v1/sandboxes")) return mkResp(200, { sandboxes: [listed] });
+        if (req.method === "POST" && req.path === "/v1/sandboxes") {
+          posts++;
+          return mkResp(409, { detail: "m1 already exists" });
+        }
+        if (req.method === "POST" && req.path === "/v1/sandboxes/sb-att/exec") {
+          probes++;
+          return ready ? execBody(0) : execBody(1, "exec agent not up");
+        }
+        return mkResp(404, { detail: "unhandled" });
+      },
+    } as unknown as Net;
+
+    const inst = await configure({ guestExecReadyPollMs: 1, guestExecReadyTimeoutMs: 40 }, net);
+    const alloc = () => inst.allocate!({ ...execCx("k-retry"), capability: "create" }, { name: "m1", spec: {} });
+
+    // Not ready: the retry is an unknown outcome, not an unproven "running".
+    let failed: unknown;
+    try {
+      await alloc();
+    } catch (err) {
+      failed = err;
+    }
+    expect(failed).toBeInstanceOf(OutcomeUnknown);
+    expect(probes).toBeGreaterThan(0);
+
+    ready = true;
+    const before = probes;
+    const receipt = await alloc();
+    expect(receipt.repeated).toBe(true);
+    expect(receipt.resource.state).toEqual({ kind: "running" });
+    expect(probes).toBe(before + 1);
+    expect(posts).toBe(0);
+  });
+
   test("start retries a failing probe until it succeeds", async () => {
     const probes: ExecCall[] = [];
     let attempt = 0;
