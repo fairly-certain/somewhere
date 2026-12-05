@@ -46,22 +46,23 @@ fn every_declaration_is_the_snapshot_committed() {
     };
     register(&mut composer, settings).expect("the family registers");
     let composition = composer.compose(1).expect("the composition");
-    let mut rows: Vec<Value> = composition
-        .registry
-        .decls()
-        .filter(|d| d.provider == sw_family_compute::ADAPTER)
-        .map(|d| sw_verb::snapshot::declaration(d))
-        .collect();
-    rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    assert_eq!(rows.len(), 7, "the family's seven capabilities");
-    // No member of the family's declarations is derived: its Leases are on the `/instance`
-    // member, and it names no resource. A derivation added later would print here.
+    // The family's Leases are on the `/instance` member. Its one derived member is the
+    // resource `offload.cleanup.v1`'s ask names, printed for these cases: what it answers
+    // for a machine that is not the placement's own sandbox is `null`, as admission refuses.
+    let placement = "op_01JBQB3C4D5E6F7G8H9J0K1M2N";
+    let sandbox = "local/offload-01jbqb3c4d5e6f7g8h9j0k1m2n";
+    let cleanup = |machines: Value| json!({"instance": "local", "placement": placement, "machines": machines});
     let cases = [
         ("missing", json!({"placement": "op_x"})),
         ("wrong type", json!({"instance": 7, "placement": "op_x"})),
         (
             "every member",
-            json!({"owner": "dmn_x", "instance": "local", "placement": "op_x"}),
+            json!({
+                "owner": "dmn_x",
+                "instance": "local",
+                "placement": placement,
+                "machines": [sandbox],
+            }),
         ),
         ("none", json!({})),
         ("empty", json!({"instance": ""})),
@@ -69,17 +70,53 @@ fn every_declaration_is_the_snapshot_committed() {
         ("spaces", json!({"instance": "a b"})),
         ("mixed case", json!({"instance": "Local"})),
         ("padded", json!({"instance": " local "})),
+        (
+            "shards",
+            cleanup(json!([format!("{sandbox}-0"), format!("{sandbox}-1")])),
+        ),
+        ("no machine", cleanup(json!([]))),
+        (
+            "a person's machine",
+            cleanup(json!(["firecracker/int-1234"])),
+        ),
+        (
+            "a person's machine among sandboxes",
+            cleanup(json!([sandbox, "boat/ml-lab-base"])),
+        ),
+        (
+            "another placement's sandbox",
+            cleanup(json!(["local/offload-01m6x65km0e1m3gkf9erynrnt9"])),
+        ),
+        (
+            "another instance's sandbox",
+            cleanup(json!(["exe-eu/offload-01jbqb3c4d5e6f7g8h9j0k1m2n"])),
+        ),
+        (
+            "a placement that is no Operation ID",
+            json!({"instance": "local", "placement": "run", "machines": ["local/offload-run"]}),
+        ),
     ];
-    for d in composition.registry.decls() {
-        if d.provider == sw_family_compute::ADAPTER {
+    let mut rows: Vec<Value> = composition
+        .registry
+        .decls()
+        .filter(|d| d.provider == sw_family_compute::ADAPTER)
+        .map(|d| {
+            let mut row = sw_verb::snapshot::declaration(d);
+            let derived = sw_verb::snapshot::derivations(d, &cases, &sw_kernel::AsWritten);
             assert_eq!(
-                sw_verb::snapshot::derivations(d, &cases, &sw_kernel::AsWritten),
-                None,
+                derived.is_some(),
+                d.name.as_str() == sw_family_compute::OFFLOAD_CLEANUP,
                 "{} derives a member",
                 d.name
             );
-        }
-    }
+            if let Some(derived) = derived {
+                row["derivations"] = derived;
+            }
+            row
+        })
+        .collect();
+    rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    assert_eq!(rows.len(), 7, "the family's seven capabilities");
     let mut text = serde_json::to_string_pretty(&rows).expect("the snapshot");
     text.push('\n');
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/declarations.json");

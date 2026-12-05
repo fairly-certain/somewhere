@@ -8,6 +8,7 @@ use crate::advise_types::{AdviseMode, infer_default_memory_mib};
 use crate::allowance::DEFAULT_LEASE_MINUTES;
 use crate::offload::{OffloadRunArguments, sanitize_command_argv};
 use crate::offload_artifacts::{execs_succeeded_zero, hash_artifacts_specs, resolve_exec_cwd};
+use crate::offload_machines::{add_reported_ephemerals, ephemeral_machine_stem};
 
 pub(crate) const KEY_ADVISE: &str = "advise";
 pub(crate) const KEY_PLAN: &str = "plan";
@@ -72,43 +73,18 @@ pub(crate) fn cleanup_machine_keys(count: usize) -> Vec<String> {
     }
 }
 
-fn normalize_machine_suffix(raw: Option<&str>) -> String {
-    let lower = raw.unwrap_or_default().to_ascii_lowercase();
-    let stripped = lower.strip_prefix("op_").unwrap_or(&lower);
-    let mut slug = String::with_capacity(stripped.len().min(48));
-    let mut prev_hyphen = false;
-    for ch in stripped.chars() {
-        if slug.len() >= 48 {
-            break;
-        }
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch);
-            prev_hyphen = false;
-        } else if !prev_hyphen && !slug.is_empty() {
-            slug.push('-');
-            prev_hyphen = true;
-        }
-    }
-    let trimmed = slug.trim_matches('-');
-    if trimmed.is_empty() {
-        "run".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 pub(crate) fn target_machines(
     args: &OffloadRunArguments,
     instance: &str,
     reserve_op: Option<&str>,
 ) -> Vec<String> {
     let shards = args.shards.unwrap_or(1).max(1);
-    let suffix = normalize_machine_suffix(reserve_op);
+    let stem = ephemeral_machine_stem(instance, reserve_op);
     (0..shards)
         .map(|idx| match &args.machine {
             Some(m) => m.clone(),
-            None if shards == 1 => format!("{instance}/offload-{suffix}"),
-            None => format!("{instance}/offload-{suffix}-{idx}"),
+            None if shards == 1 => stem.clone(),
+            None => format!("{stem}-{idx}"),
         })
         .collect()
 }
@@ -372,13 +348,12 @@ fn ephemeral_machines_from_dispatched(
             }
         }
     }
-    for d in dispatched {
-        if let Some(m) = d.output.get("ephemeral_machine").and_then(Value::as_str)
-            && !machines.iter().any(|x| x == m)
-        {
-            machines.push(m.to_owned());
-        }
-    }
+    add_reported_ephemerals(
+        &mut machines,
+        dispatched.iter().map(|d| &d.output),
+        instance,
+        reserve_op,
+    );
     machines
 }
 

@@ -9,11 +9,11 @@
   },
   {
     "class": "idempotent_write",
-    "input": "{\"additionalProperties\":false,\"properties\":{\"instance\":{\"type\":\"string\"},\"machines\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"owner\":{\"type\":\"string\"},\"placement\":{\"type\":\"string\"}},\"required\":[\"instance\",\"placement\"],\"type\":\"object\"}",
-    "input_digest": "sha256:465e6510ebfd920fa2a72ab5a18581b83d628b01cebc3c975f6698148dcf7744",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"instance\":{\"type\":\"string\"},\"machines\":{\"items\":{\"type\":\"string\"},\"minItems\":1,\"type\":\"array\"},\"owner\":{\"type\":\"string\"},\"placement\":{\"type\":\"string\"}},\"required\":[\"instance\",\"placement\",\"machines\"],\"type\":\"object\"}",
+    "input_digest": "sha256:b91cc778458f72ce655d35b8cae52d7241215900925979117815b14dee9b2093",
     "name": "offload.cleanup.v1",
-    "output": "{\"properties\":{\"instance\":{\"type\":\"string\"},\"owner\":{\"type\":[\"string\",\"null\"]},\"placement\":{\"type\":\"string\"},\"released\":{\"type\":\"boolean\"},\"steps\":{\"items\":{\"properties\":{\"capability\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"operation\":{\"type\":\"string\"},\"state\":{\"type\":\"string\"},\"status\":{\"format\":\"int32\",\"type\":[\"integer\",\"null\"]}},\"required\":[\"key\",\"capability\",\"operation\",\"state\"],\"type\":\"object\"},\"type\":\"array\"}},\"type\":\"object\"}",
-    "output_digest": "sha256:3aee0962d894acd61d88989ff0f3682618b24c87a370b6e375a3bc93803f3e2a"
+    "output": "{\"properties\":{\"instance\":{\"type\":\"string\"},\"machines\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"owner\":{\"type\":[\"string\",\"null\"]},\"placement\":{\"type\":\"string\"},\"released\":{\"type\":\"boolean\"},\"steps\":{\"items\":{\"properties\":{\"capability\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"operation\":{\"type\":\"string\"},\"state\":{\"type\":\"string\"},\"status\":{\"format\":\"int32\",\"type\":[\"integer\",\"null\"]}},\"required\":[\"key\",\"capability\",\"operation\",\"state\"],\"type\":\"object\"},\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:09256f56785ef5c83346ae3b29dbfc01290e53255231e0898e14b3746646d9df"
   },
   {
     "class": "idempotent_write",

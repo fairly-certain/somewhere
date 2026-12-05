@@ -22,12 +22,15 @@ use crate::failure::ComputeFailure;
 use crate::offload_artifacts::{
     OffloadArtifact, collect_verified_artifacts, is_hash_artifacts_key,
 };
+use crate::offload_cleanup_admission::machines_listed;
 use crate::offload_plan::{
     KEY_ADVISE, KEY_CLEANUP, KEY_RESERVE, is_cleanup_machine_key, is_create_key, is_execute_key,
 };
 use crate::requirements::ResidencyAsked;
 
 /// Input arguments for internal `offload.cleanup.v1` cancellation teardown composite.
+/// Admission holds `machines` to the ephemeral sandboxes of `placement` on `instance`
+/// ([`crate::offload_cleanup_admission`]).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[schemars(crate = "sw_verb::schemars")]
 #[serde(deny_unknown_fields)]
@@ -37,7 +40,7 @@ pub(crate) struct OffloadCleanupArguments {
     #[schemars(with = "String")]
     pub(crate) owner: Option<String>,
     pub(crate) placement: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(min = 1))]
     pub(crate) machines: Vec<String>,
 }
 
@@ -49,6 +52,8 @@ pub(crate) struct OffloadCleanupOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) owner: Option<String>,
     pub(crate) placement: String,
+    /// The ephemeral machines the cleanup deleted.
+    pub(crate) machines: Vec<String>,
     pub(crate) released: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) steps: Vec<OffloadStepSummary>,
@@ -417,19 +422,22 @@ impl Verb for OffloadCleanup {
 
     fn describe() -> Described {
         Described::new(
-            "Delete ephemeral offload sandboxes and release the associated placement reservation.",
-            "Never directly: offload.run.v1 dispatches multi-step cancellation teardown.",
+            "Delete the ephemeral sandboxes one offload placement made, then release that \
+             placement; the ask names the instance, the placement and each machine.",
+            "Never directly: offload.run.v1 dispatches it to tear down a cancelled run.",
         )
         .prerequisite(
             "cancelled offload reservation",
             Some(
-                "Dispatched automatically by offload.run.v1 cleanup when ephemeral machines exist.",
+                "Dispatched automatically by offload.run.v1 cleanup when ephemeral machines \
+                 exist. Any machine that is not an ephemeral sandbox of the placement is \
+                 refused SW_REQUEST_PLACEMENT.",
             ),
         )
         .example(json!({
             "instance": "exe-eu",
             "placement": "op_01JBQB3C4D5E6F7G8H9J0K1M2N",
-            "machines": ["exe-eu/offload-op_01JBQB3C4D5E6F7G8H9J0K1M2N"]
+            "machines": ["exe-eu/offload-01jbqb3c4d5e6f7g8h9j0k1m2n"]
         }))
         .arguments(&[
             (
@@ -437,10 +445,15 @@ impl Verb for OffloadCleanup {
                 "Provider instance ID owning the ephemeral machines and placement.",
             ),
             ("owner", "Optional daemon ID owning the placement ledger."),
-            ("placement", "Placement apply operation ID to release."),
+            (
+                "placement",
+                "Placement apply Operation ID (op_...) to release; its sandboxes alone may be deleted.",
+            ),
             (
                 "machines",
-                "Ephemeral machine names to delete before releasing the placement.",
+                "Ephemeral machines to delete first, at least one: only \
+                 <instance>/offload-<placement ID in lower case without op_>, or that name \
+                 with -<shard> for each shard.",
             ),
         ])
     }
@@ -470,21 +483,29 @@ impl Verb for OffloadCleanup {
             )));
         }
         let steps = summarize_steps(call.children);
+        let summary = format!(
+            "Offload cleanup on {}: deleted {}; placement {} {}.",
+            args.instance,
+            machines_listed(&args.machines),
+            args.placement,
+            if released { "released" } else { "not released" }
+        );
+        let native = json!({
+            "teardown": true,
+            "released": released,
+            "instance": args.instance,
+            "placement": args.placement,
+            "machines": args.machines,
+        });
         let output = OffloadCleanupOutput {
-            instance: args.instance.clone(),
+            instance: args.instance,
             owner: args.owner,
-            placement: args.placement.clone(),
+            placement: args.placement,
+            machines: args.machines,
             released,
             steps,
         };
-        Ok(Ran::new(
-            output,
-            json!({"teardown": true, "released": released, "instance": args.instance}),
-            format!(
-                "Teardown for offload placement {} on {} (released={released}).",
-                args.placement, args.instance
-            ),
-        ))
+        Ok(Ran::new(output, native, summary))
     }
 }
 

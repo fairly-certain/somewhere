@@ -140,7 +140,13 @@ async fn every_registered_verb_keeps_its_class() {
                 Case::new(json!({
                     "instance": "local",
                     "placement": admitted.to_string(),
-                    "machines": []
+                    "machines": [format!(
+                        "local/offload-{}",
+                        admitted
+                            .to_string()
+                            .trim_start_matches("op_")
+                            .to_ascii_lowercase()
+                    )]
                 }))
                 .in_receipt(
                     "a composite's own effect composes its result from its settled children",

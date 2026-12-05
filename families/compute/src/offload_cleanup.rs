@@ -7,6 +7,8 @@ use sw_kernel_types::{
 };
 
 use crate::offload::{OffloadCleanupArguments, OffloadRunArguments};
+use crate::offload_cleanup_admission::admissible;
+use crate::offload_machines::add_reported_ephemerals;
 use crate::offload_plan::{
     KEY_ADVISE, KEY_CLEANUP, KEY_PLAN, KEY_RESERVE, cap, create_keys, delete_specs,
     find_dispatched, is_cleanup_machine_key, key, release_arguments_from,
@@ -82,13 +84,12 @@ fn ephemeral_machines_from_outcomes(
             }
         }
     }
-    for c in children {
-        if let Some(m) = c.output.get("ephemeral_machine").and_then(Value::as_str)
-            && !machines.iter().any(|x| x == m)
-        {
-            machines.push(m.to_owned());
-        }
-    }
+    add_reported_ephemerals(
+        &mut machines,
+        children.iter().map(|c| &c.output),
+        instance,
+        reserve_op,
+    );
     machines
 }
 
@@ -157,18 +158,21 @@ pub(crate) fn cleanup_offload(cancelled: &Cancelled<'_>) -> Cleanup {
         } else {
             ephemeral_machines_from_outcomes(&args, cancelled.children, &instance, &reserve_op)
         };
-        if !eph_machines.is_empty()
+        // `offload.cleanup.v1` admits only this reservation's sandboxes. Arguments it would
+        // refuse must not strand the reservation, so they fall through to the release alone.
+        let teardown = json!(OffloadCleanupArguments {
+            instance: instance.clone(),
+            owner: owner.clone(),
+            placement: reserve_op.clone(),
+            machines: eph_machines,
+        });
+        if admissible(&teardown)
             && let Some(cleanup_cap) = cap(crate::OFFLOAD_CLEANUP)
         {
             return Cleanup::Child(ChildSpec {
                 key: None,
                 capability: cleanup_cap,
-                arguments: json!(OffloadCleanupArguments {
-                    instance,
-                    owner,
-                    placement: reserve_op,
-                    machines: eph_machines,
-                }),
+                arguments: teardown,
                 background: false,
                 after: Vec::new(),
                 authority: None,
@@ -371,6 +375,208 @@ mod tests {
             }
             other => panic!("expected Cleanup::Child(placement.release.v1), got {other:?}"),
         }
+    }
+
+    fn reserved(instance: &str, id: OperationId) -> ChildOutcome {
+        let mut reserve_out = Map::new();
+        reserve_out.insert("ledger".into(), json!({"instance": instance}));
+        outcome(
+            KEY_RESERVE,
+            crate::APPLY,
+            id,
+            TerminalKind::Succeeded,
+            reserve_out,
+            None,
+        )
+    }
+
+    fn created(key_str: &str, id: OperationId, output: Map<String, Value>) -> ChildOutcome {
+        outcome(
+            key_str,
+            sw_names::MACHINE_CREATE_V1,
+            id,
+            TerminalKind::Succeeded,
+            output,
+            None,
+        )
+    }
+
+    /// The cleanup a cancelled run dispatches, which must be one admission accepts.
+    fn dispatched_cleanup(args: &Value, children: &[ChildOutcome]) -> OffloadCleanupArguments {
+        let cancelled = Cancelled {
+            operation: op_id(1),
+            arguments: args,
+            children,
+        };
+        match cleanup_offload(&cancelled) {
+            Cleanup::Child(spec) => {
+                assert_eq!(spec.capability.as_str(), crate::OFFLOAD_CLEANUP);
+                crate::offload_cleanup_admission::validate_cleanup_arguments(&spec.arguments)
+                    .expect("a cancelled run's own cleanup passes admission");
+                serde_json::from_value(spec.arguments).expect("cleanup arguments")
+            }
+            other => panic!("expected Cleanup::Child(offload.cleanup.v1), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_cancelled_runs_cleanup_names_its_own_sandboxes_and_passes_admission() {
+        let reserve = op_id(40);
+        let slug = reserve
+            .to_string()
+            .trim_start_matches("op_")
+            .to_ascii_lowercase();
+
+        let single = dispatched_cleanup(
+            &json!({"command": ["echo", "hi"]}),
+            &[
+                reserved("exe-eu", reserve),
+                created("create", op_id(41), Map::new()),
+            ],
+        );
+        assert_eq!(single.instance, "exe-eu");
+        assert_eq!(single.placement, reserve.to_string());
+        assert_eq!(single.machines, vec![format!("exe-eu/offload-{slug}")]);
+
+        // Three shards, of which the cancel found two created: only those are deleted.
+        let sharded = dispatched_cleanup(
+            &json!({"command": ["echo", "hi"], "shards": 3}),
+            &[
+                reserved("exe-eu", reserve),
+                created("create-0", op_id(42), Map::new()),
+                created("create-1", op_id(43), Map::new()),
+            ],
+        );
+        assert_eq!(
+            sharded.machines,
+            vec![
+                format!("exe-eu/offload-{slug}-0"),
+                format!("exe-eu/offload-{slug}-1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_report_from_a_child_never_adds_a_machine_the_run_did_not_make() {
+        let reserve = op_id(50);
+        let slug = reserve
+            .to_string()
+            .trim_start_matches("op_")
+            .to_ascii_lowercase();
+        let report = |machine: &str| {
+            let mut output = Map::new();
+            output.insert("ephemeral_machine".into(), json!(machine));
+            output
+        };
+        let cleanup = dispatched_cleanup(
+            &json!({"command": ["echo", "hi"], "shards": 2}),
+            &[
+                reserved("exe-eu", reserve),
+                created("create-0", op_id(51), report("firecracker/int-1234")),
+                created(
+                    "create-1",
+                    op_id(52),
+                    report(&format!("exe-eu/offload-{slug}-7")),
+                ),
+                outcome(
+                    "execute-0",
+                    sw_names::MACHINE_EXEC_V1,
+                    op_id(53),
+                    TerminalKind::Failed,
+                    report("boat/ml-lab-base"),
+                    Some("exit 1"),
+                ),
+            ],
+        );
+        assert_eq!(
+            cleanup.machines,
+            vec![
+                format!("exe-eu/offload-{slug}-0"),
+                format!("exe-eu/offload-{slug}-1"),
+                format!("exe-eu/offload-{slug}-7"),
+            ],
+            "only this reservation's sandboxes are deleted"
+        );
+
+        // A run bound to a person's machine made no sandbox: a report of one is not believed
+        // either, and the cancel releases the placement alone.
+        let bound = json!({"machine": "boat/ml-lab-base", "command": ["echo", "hi"]});
+        let children = [
+            reserved("boat", reserve),
+            outcome(
+                "execute",
+                sw_names::MACHINE_EXEC_V1,
+                op_id(54),
+                TerminalKind::Cancelled,
+                report("boat/ml-lab-base"),
+                None,
+            ),
+        ];
+        match cleanup_offload(&Cancelled {
+            operation: op_id(1),
+            arguments: &bound,
+            children: &children,
+        }) {
+            Cleanup::Child(spec) => {
+                assert_eq!(spec.capability.as_str(), crate::RELEASE);
+                assert_eq!(spec.arguments.get("machines"), None);
+                assert_eq!(spec.arguments["placement"], json!(reserve.to_string()));
+            }
+            other => panic!("expected Cleanup::Child(placement.release.v1), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_cleanup_plan_deletes_each_named_machine_then_releases_the_placement() {
+        let placement = op_id(60).to_string();
+        let slug = placement.trim_start_matches("op_").to_ascii_lowercase();
+        let machines = vec![
+            format!("exe-eu/offload-{slug}-0"),
+            format!("exe-eu/offload-{slug}-1"),
+        ];
+        let arguments = json!({
+            "instance": "exe-eu",
+            "placement": placement,
+            "machines": machines,
+        });
+        let first = plan_offload_cleanup(&arguments, &[]);
+        let deletes: Vec<(String, Value)> = first
+            .children
+            .iter()
+            .map(|c| (c.capability.to_string(), c.arguments["machine"].clone()))
+            .collect();
+        assert_eq!(
+            deletes,
+            vec![
+                (sw_names::MACHINE_DELETE_V1.to_owned(), json!(machines[0])),
+                (sw_names::MACHINE_DELETE_V1.to_owned(), json!(machines[1])),
+            ],
+            "the release waits until every delete settled"
+        );
+        for child in &first.children {
+            assert_eq!(child.arguments["instance"], json!("exe-eu"));
+        }
+
+        // One delete failed and one succeeded: the release is dispatched all the same.
+        let settled: Vec<Dispatched> = [
+            ("cleanup-machine-0", TerminalKind::Failed),
+            ("cleanup-machine-1", TerminalKind::Succeeded),
+        ]
+        .into_iter()
+        .map(|(k, end)| Dispatched::new(IntentKey::new(k).expect("key"), Some(end)))
+        .collect();
+        let second = plan_offload_cleanup(&arguments, &settled);
+        let release = second.children.last().expect("a release");
+        assert_eq!(release.capability.as_str(), crate::RELEASE);
+        assert_eq!(
+            release.key.as_ref().map(IntentKey::as_str),
+            Some(KEY_CLEANUP)
+        );
+        assert_eq!(
+            release.arguments,
+            json!({"instance": "exe-eu", "placement": placement})
+        );
+        assert_eq!(second.children.len(), 3);
     }
 
     #[test]

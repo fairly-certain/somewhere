@@ -38,6 +38,8 @@ pub use failure::reason::{self, HINTS};
 mod offload;
 mod offload_artifacts;
 mod offload_cleanup;
+mod offload_cleanup_admission;
+mod offload_machines;
 mod offload_plan;
 mod output;
 pub mod placement;
@@ -421,6 +423,15 @@ fn register_inner(
     composer.capability(complete(
         declare(offload::OffloadCleanup, ADAPTER).options(|o| {
             o.timeout = SignedDuration::from_mins(10);
+            // `child_of` proves only that the parent is some live offload: the arguments
+            // check holds the machines to the placement's own ephemeral sandboxes.
+            o.admits = Some(sw_kernel_types::ArgumentsCheck(Arc::new(
+                offload_cleanup_admission::validate_cleanup_arguments,
+            )));
+            // The Decision's resource, so an ask names the placement and each machine.
+            o.resource = Some(sw_kernel_types::ResourceAt::Derived(
+                sw_kernel_types::DeriveLease(Arc::new(offload_cleanup_admission::cleanup_resource)),
+            ));
             o.child_of = Some(ChildOnly {
                 parent: offload_parent,
                 reason: reason::SW_REQUEST_PLACEMENT,

@@ -245,6 +245,12 @@ fn local_instance(band: PressureBand) -> Instance {
 }
 
 fn permissive_policy() -> Policy {
+    policy_approving_offload("offload.*")
+}
+
+/// [`permissive_policy`] with its saved offload approval narrowed to `offload_action`, so
+/// the shipped default layer still asks for every other offload capability.
+fn policy_approving_offload(offload_action: &str) -> Policy {
     const CEILING: &str = "layer: ceiling\nversion: 1\nstatements:\n  - {id: allow-compute, when: {action: 'placement.*'}, effect: allow}\n  - {id: allow-advise, when: {action: 'compute.*'}, effect: allow}\n  - {id: allow-offload, when: {action: 'offload.*'}, effect: allow}\n  - {id: allow-exec, when: {action: 'machine.*'}, effect: allow}\n";
     Policy {
         layers: vec![Layer::shipped("test").expect("shipped")],
@@ -279,7 +285,7 @@ fn permissive_policy() -> Policy {
                 SavedPattern {
                     scope: LayerName::User,
                     principal: "*@*".into(),
-                    action: "offload.*".into(),
+                    action: offload_action.into(),
                     resources: vec!["*".into()],
                     context: Default::default(),
                 },
@@ -370,6 +376,16 @@ fn open_rig_with_policy(
     exec: Option<Arc<StubExec>>,
     allowance: Option<PersonAllowancePolicy>,
 ) -> TestRig {
+    open_rig_under(instances, primary, exec, allowance, permissive_policy())
+}
+
+fn open_rig_under(
+    instances: Vec<Instance>,
+    primary: &str,
+    exec: Option<Arc<StubExec>>,
+    allowance: Option<PersonAllowancePolicy>,
+    policy: Policy,
+) -> TestRig {
     let dir = tempfile::tempdir().expect("tempdir");
     let clock = Arc::new(ManualClock::new(
         "2026-11-28T00:00:00Z".parse().expect("ts"),
@@ -456,7 +472,7 @@ fn open_rig_with_policy(
         &composition,
         Open {
             path: &dir.path().join("swd.db"),
-            policy: permissive_policy(),
+            policy,
             kernel: KernelConfig::default(),
             ids: Box::new(RngIds::seeded(101)),
             clock: clock.clone(),
@@ -1329,7 +1345,7 @@ async fn offload_cancel_drains_live_create_failed_delete_fails_closed_and_cleanu
                 json!({
                     "instance": "exe-eu",
                     "placement": "op_01M6X65KM0E1M3GKF9ERYNRNT9",
-                    "machines": ["exe-eu/offload-direct"]
+                    "machines": ["exe-eu/offload-01m6x65km0e1m3gkf9erynrnt9"]
                 }),
             ))
             .await
@@ -1338,6 +1354,11 @@ async fn offload_cancel_drains_live_create_failed_delete_fails_closed_and_cleanu
             panic!("expected CoreError::Refused, got {err:?}");
         };
         assert_eq!(refusal.reason.as_str(), "SW_REQUEST_PLACEMENT");
+        assert!(
+            refusal.message.contains("only be dispatched as a child of"),
+            "well-formed arguments at the root are refused for the missing parent: {}",
+            refusal.message
+        );
         rig.daemon.stop();
         let _ = rig.thread.join();
     }
@@ -2979,6 +3000,270 @@ async fn offload_cancel_drains_live_create_failed_delete_fails_closed_and_cleanu
         daemon.stop();
         let _ = thread.join();
     }
+}
+
+/// `offload.cleanup.v1` sent by hand under a live `offload.run.v1`: `child_of` passes, since
+/// the parent is an offload, so the arguments check alone stands between the sender and a
+/// machine a person made.
+async fn cleanup_under(
+    daemon: &Daemon,
+    parent: OperationId,
+    key: &str,
+    arguments: Value,
+) -> Result<Submitted, sw_core::CoreError> {
+    let mut intent = person_intent(key, sw_family_compute::OFFLOAD_CLEANUP, arguments);
+    intent.parent = Some(parent);
+    daemon.submit(intent).await
+}
+
+/// The ask of an `offload.cleanup.v1` that waits on a person, as the `decisions` View rows it.
+async fn cleanup_ask(daemon: &Daemon) -> Option<Value> {
+    daemon
+        .view(crate::world::whole("decisions"))
+        .await
+        .expect("the decisions View")
+        .rows
+        .into_iter()
+        .find(|r| r["action"] == sw_family_compute::OFFLOAD_CLEANUP)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offload_cleanup_admits_only_the_placements_sandboxes_and_its_ask_names_them() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    // The saved approval covers the run alone: the shipped default layer asks a person for
+    // the cleanup of a cancelled one, as it does on a person's own daemon.
+    let rig = open_rig_under(
+        vec![
+            local_instance(PressureBand::Saturated),
+            included_pool_instance("exe-eu"),
+        ],
+        "local",
+        Some(Arc::new(StubExec {
+            status: 0,
+            started: None,
+            gate: Some(gate.clone()),
+            seen: seen.clone(),
+        })),
+        None,
+        policy_approving_offload(sw_family_compute::OFFLOAD_RUN),
+    );
+    let daemon = &rig.daemon;
+    observe_providers(daemon, &["local", "exe-eu"]).await;
+
+    let run = accepted(
+        daemon,
+        person_intent(
+            "offload-live",
+            sw_family_compute::OFFLOAD_RUN,
+            json!({
+                "workload": "rust-check",
+                "command": ["cargo", "test"],
+                "mode": "remote",
+                "memory_mib": 4096,
+            }),
+        ),
+    )
+    .await;
+    until(daemon, "the run's command starts", || async {
+        !seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    })
+    .await;
+
+    let placement = crate::world::record(daemon, run)
+        .await
+        .children
+        .iter()
+        .find(|c| c.key.as_str() == "reserve")
+        .and_then(|c| c.id)
+        .expect("the run reserved a placement")
+        .to_string();
+    let sandbox = format!(
+        "exe-eu/offload-{}",
+        placement.trim_start_matches("op_").to_ascii_lowercase()
+    );
+    assert_eq!(
+        *rig.created_machines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+        vec![sandbox.clone()],
+        "the run names its one sandbox after its placement"
+    );
+
+    // (i) A cleanup sent by hand under the live run is refused for any machine that is not
+    // the placement's own sandbox, however well formed the rest is.
+    let foreign: [(&str, Value, &str); 6] = [
+        (
+            "firecracker",
+            json!(["firecracker/int-1234"]),
+            "SW_REQUEST_PLACEMENT",
+        ),
+        (
+            "persistent",
+            json!(["boat/ml-lab-base"]),
+            "SW_REQUEST_PLACEMENT",
+        ),
+        (
+            "mixed",
+            json!([sandbox, "firecracker/int-1234"]),
+            "SW_REQUEST_PLACEMENT",
+        ),
+        (
+            "made-up",
+            json!(["exe-eu/offload-direct"]),
+            "SW_REQUEST_PLACEMENT",
+        ),
+        (
+            "other-placement",
+            json!(["exe-eu/offload-01m6x65km0e1m3gkf9erynrnt9"]),
+            "SW_REQUEST_PLACEMENT",
+        ),
+        // No machine at all is not a cleanup: the schema refuses it before the check.
+        ("none", json!([]), "SW_ARGUMENTS_INVALID"),
+    ];
+    for (name, machines, reason) in foreign {
+        let refused = cleanup_under(
+            daemon,
+            run,
+            &format!("by-hand-{name}"),
+            json!({"instance": "exe-eu", "placement": placement, "machines": machines}),
+        )
+        .await
+        .expect_err("a cleanup of a machine the placement did not make is refused");
+        let sw_core::CoreError::Refused(refusal) = refused else {
+            panic!("{name}: expected CoreError::Refused, got {refused:?}");
+        };
+        assert_eq!(refusal.reason.as_str(), reason, "{name}");
+        if name == "firecracker" {
+            assert!(
+                refusal.message.contains("\"firecracker/int-1234\"")
+                    && refusal.message.contains(&placement)
+                    && refusal.message.contains(&sandbox),
+                "the refusal names the machine and what the cleanup may delete: {}",
+                refusal.message
+            );
+        }
+    }
+    // The sandbox's own name does not carry over to another instance or placement.
+    for (name, arguments) in [
+        (
+            "other-instance",
+            json!({"instance": "local", "placement": placement, "machines": [sandbox]}),
+        ),
+        (
+            "placement-not-an-id",
+            json!({"instance": "exe-eu", "placement": "run", "machines": ["exe-eu/offload-run"]}),
+        ),
+    ] {
+        let refused = cleanup_under(daemon, run, &format!("by-hand-{name}"), arguments)
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(&refused, sw_core::CoreError::Refused(r) if r.reason.as_str() == "SW_REQUEST_PLACEMENT"),
+            "{name}: {refused:?}"
+        );
+    }
+    assert!(
+        rig.deleted_machines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty(),
+        "a refused cleanup deletes nothing"
+    );
+    assert!(
+        !crate::world::record(daemon, run).await.settled(),
+        "a refused cleanup leaves the live run alone"
+    );
+
+    // (iii) Cancelling the run dispatches its own cleanup, whose ask names the instance, the
+    // placement and the machine before anything is deleted.
+    daemon
+        .deliver(
+            run,
+            OperationIntent::Cancel {
+                key: IntentKey::new("cancel-live").expect("key"),
+            },
+            "example@gate".parse().expect("principal"),
+        )
+        .await
+        .expect("cancel delivered");
+    until(daemon, "the cleanup asks a person", || async {
+        cleanup_ask(daemon).await.is_some()
+    })
+    .await;
+    let ask = cleanup_ask(daemon).await.expect("the cleanup's ask");
+    let target = format!("offload:exe-eu/{placement}(delete={sandbox})");
+    assert_eq!(ask["subject"], json!(format!("offload:{target}")));
+    assert_eq!(
+        ask["summary"],
+        json!(format!("offload.cleanup.v1: {target}.")),
+        "the ask names the instance, the placement and the machine to delete"
+    );
+    assert!(
+        rig.deleted_machines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty(),
+        "nothing is deleted before the person answers"
+    );
+
+    // (ii) Approved, the cleanup deletes exactly that sandbox and releases the placement.
+    let cleanup: OperationId = ask["operation"]
+        .as_str()
+        .expect("the ask's Operation")
+        .parse()
+        .expect("an Operation ID");
+    daemon
+        .deliver(
+            cleanup,
+            OperationIntent::Answer {
+                key: IntentKey::new(ask["answer_key"].as_str().expect("answer key")).expect("key"),
+                reply: Some(sw_kernel::Reply::Once),
+                code: None,
+            },
+            "example@gate".parse().expect("principal"),
+        )
+        .await
+        .expect("answered");
+    let done = settled(daemon, run).await;
+    assert_eq!(
+        done.state,
+        OperationState::Settled(Terminal::Cancelled),
+        "{:?}",
+        done.result
+    );
+    assert_eq!(
+        *rig.deleted_machines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+        vec![sandbox.clone()],
+        "the cleanup deletes the run's sandbox and nothing else"
+    );
+    let cleaned = settled(daemon, cleanup).await;
+    assert_eq!(cleaned.state, OperationState::Settled(Terminal::Succeeded));
+    let result = cleaned.result.as_ref().expect("the cleanup's result");
+    assert_eq!(result.output["machines"], json!([sandbox]));
+    assert_eq!(result.output["placement"], json!(placement));
+    assert_eq!(result.output["released"], json!(true));
+    assert_eq!(
+        result.summary,
+        format!("Offload cleanup on exe-eu: deleted {sandbox}; placement {placement} released.")
+    );
+    assert_eq!(
+        rows(daemon, "placements")
+            .await
+            .iter()
+            .find(|r| r["instance"] == "exe-eu")
+            .expect("ledger")["reserved_mib"],
+        0,
+        "the cleanup releases the placement"
+    );
+
+    rig.daemon.stop();
+    let _ = rig.thread.join();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

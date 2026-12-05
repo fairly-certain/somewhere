@@ -233,7 +233,7 @@ pub const MACHINE_URL_V1: &str = "machine.url.v1";
 pub const MIRROR_SERVE_V1: &str = "mirror.serve.v1";
 /// Verify guest reachability and fold reach.v1 rows into conditions View.
 pub const NETWORK_VERIFY_V1: &str = "network.verify.v1";
-/// Delete ephemeral offload sandboxes and release the associated placement reservation.
+/// Delete the ephemeral sandboxes one offload placement made, then release that placement; the ask names the instance, the placement and each machine.
 pub const OFFLOAD_CLEANUP_V1: &str = "offload.cleanup.v1";
 /// Run a self-contained or declared .somewhere/workloads.yaml workload locally or on a remote sandbox with atomic spend reservation and guaranteed teardown.
 pub const OFFLOAD_RUN_V1: &str = "offload.run.v1";
