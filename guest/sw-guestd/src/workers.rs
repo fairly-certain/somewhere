@@ -16,7 +16,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use sw_guest_protocol::v2::{self, CANCEL, FAILURE, Failure, RESULT};
 
 /// How long one frame write to a workspace worker may block before the worker is treated as
@@ -297,12 +297,10 @@ impl Worker {
             .shutdown(Shutdown::Both);
     }
 
-    fn wait_exit_until(&self, deadline: Instant) -> bool {
+    fn wait_exit_until(&self, deadline: crate::sys::Deadline) -> bool {
         let mut exited = self.exited.lock().unwrap_or_else(|e| e.into_inner());
         while !*exited {
-            let Some(remaining) = deadline.checked_duration_since(now()) else {
-                return false;
-            };
+            let remaining = deadline.remaining_or_zero();
             if remaining.is_zero() {
                 return false;
             }
@@ -334,14 +332,6 @@ impl Worker {
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "debt(time): worker shutdown deadline on the guest's monotonic clock"
-)]
-fn now() -> Instant {
-    Instant::now()
-}
-
 /// Detaches every active workspace worker and closes its socket so it immediately cancels and
 /// escalates (`SIGTERM` -> `SIGKILL`) any running v2 steps before exiting.
 pub(crate) fn begin_shutdown() -> Vec<Arc<Worker>> {
@@ -361,7 +351,7 @@ pub(crate) fn wait_shutdown(workers: Vec<Arc<Worker>>, grace: Duration) {
     if workers.is_empty() {
         return;
     }
-    let deadline = now() + grace + Duration::from_secs(2);
+    let deadline = crate::sys::Deadline::after(grace + Duration::from_secs(2));
     for worker in &workers {
         if !worker.wait_exit_until(deadline) {
             worker.force_kill_and_wait();

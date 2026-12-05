@@ -198,7 +198,24 @@ impl Apple {
                 self.remember(key, name.clone());
                 let cpus = spec.cpus.or(self.cpus);
                 let mut native = json!({"machine": name});
-                if let Some(seed_name) = spec.source.as_deref() {
+                // Fresh Macs run PhasedSeed with default `source = "base"` before any base seed
+                // disk has been published. Fall back to the configured OCI image only when no
+                // `"base"` publication exists on disk at all (`NotFound`); any existing (even
+                // corrupt) `"base"` publication or any explicit non-`"base"` seed fails closed.
+                let base_seed_fallback = spec.source.as_deref() == Some("base")
+                    && self.image.is_some()
+                    && self.seeds_dir.as_deref().is_none_or(|dir| {
+                        matches!(
+                            std::fs::symlink_metadata(dir.join("base").join("current")),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                        )
+                    });
+                let seed_source = if base_seed_fallback {
+                    None
+                } else {
+                    spec.source.as_deref()
+                };
+                if let Some(seed_name) = seed_source {
                     let Some(seeds_dir) = self.seeds_dir.as_deref() else {
                         return Err(ProviderRefusal::new(
                             reason::SW_PROVIDER_ACTION_UNSUPPORTED,
@@ -243,10 +260,8 @@ impl Apple {
                         .resource(name.as_str())
                         .into());
                     };
-                    self.tools
-                        .image(image)
-                        .await
-                        .map_err(|e| before(&action, e))?;
+                    // `container machine create` pulls uncached registry images natively on a
+                    // fresh host, whereas `container image inspect` fails on a cold image cache.
                     self.tools
                         .create_machine(&name, image, cpus, deadline)
                         .await
@@ -258,6 +273,9 @@ impl Apple {
                             }
                         })?;
                     native["image"] = json!(image);
+                    if base_seed_fallback {
+                        native["seed_fallback"] = json!("base");
+                    }
                 }
                 if let Some(mib) = spec.memory_mib {
                     self.tools
@@ -480,14 +498,20 @@ mod tests {
     #[derive(Debug)]
     struct FakeSeedRunner {
         home: PathBuf,
+        image_cached: bool,
         machines: Mutex<Vec<serde_json::Value>>,
         commands: Mutex<Vec<Vec<String>>>,
     }
 
     impl FakeSeedRunner {
         fn new(home: PathBuf) -> Arc<Self> {
+            Self::with_image_cache(home, true)
+        }
+
+        fn with_image_cache(home: PathBuf, image_cached: bool) -> Arc<Self> {
             Arc::new(Self {
                 home,
+                image_cached,
                 machines: Mutex::new(Vec::new()),
                 commands: Mutex::new(Vec::new()),
             })
@@ -515,12 +539,24 @@ mod tests {
                     stderr: Vec::new(),
                     truncated: 0,
                 },
-                ("container", ["image", "inspect", _]) => ProcessOutput {
-                    status: 0,
-                    stdout: b"{}\n".to_vec(),
-                    stderr: Vec::new(),
-                    truncated: 0,
-                },
+                ("container", ["image", "inspect", image]) => {
+                    if self.image_cached {
+                        ProcessOutput {
+                            status: 0,
+                            stdout: b"{}\n".to_vec(),
+                            stderr: Vec::new(),
+                            truncated: 0,
+                        }
+                    } else {
+                        ProcessOutput {
+                            status: 1,
+                            stdout: Vec::new(),
+                            stderr: format!("Error: notFound: image {image} not cached")
+                                .into_bytes(),
+                            truncated: 0,
+                        }
+                    }
+                }
                 ("container", ["machine", "ls", "--format", "json"]) => ProcessOutput {
                     status: 0,
                     stdout: serde_json::to_vec(&*self.machines.lock().unwrap()).unwrap(),
@@ -780,5 +816,178 @@ mod tests {
         block(provider.apply(&del_op, del_plan)).unwrap();
         let rec = block(provider.reconcile(&del_op.lookup(), &del_req)).unwrap();
         assert!(matches!(rec, Disposition::Completed { .. }), "{rec:?}");
+    }
+
+    fn test_provider(
+        runner: Arc<FakeSeedRunner>,
+        clock: Arc<ManualClock>,
+        home: PathBuf,
+        seeds_dir: Option<PathBuf>,
+        image: Option<&str>,
+    ) -> Apple {
+        Apple {
+            id: InstanceId::new("mac").unwrap(),
+            tools: Tools::new(runner, clock, PathBuf::from("/usr/local/bin/container")),
+            reserved: BTreeSet::from(["base".to_owned()]),
+            image: image.map(str::to_owned),
+            cpus: Some(4),
+            max_memory_mib: Some(16384),
+            user: Some("example".into()),
+            home: Some(home),
+            seeds_dir,
+            asked: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+
+    fn create_request(name: &str, source: Option<&str>) -> AllocationRequest {
+        AllocationRequest::Create {
+            name: Some(name.into()),
+            spec: Spec {
+                source: source.map(str::to_owned),
+                ..Spec::default()
+            },
+            purpose: None,
+            metadata: Default::default(),
+            ttl_seconds: None,
+            reap_action: None,
+            lease_until: None,
+        }
+    }
+
+    #[test]
+    fn allocate_base_source_falls_back_to_oci_image_when_unpublished() {
+        let dir = tempfile::tempdir().unwrap();
+        // Brand-new Mac: `seeds_dir` does not even exist yet and the OCI image is not cached locally.
+        let seeds_dir = dir.path().join("apple-seeds");
+        let clock = Arc::new(ManualClock::new("2026-11-21T10:00:00Z".parse().unwrap()));
+        let runner = FakeSeedRunner::with_image_cache(dir.path().to_path_buf(), false);
+        let provider = test_provider(
+            runner.clone(),
+            clock.clone(),
+            dir.path().to_path_buf(),
+            Some(seeds_dir),
+            Some("ubuntu:24.04"),
+        );
+
+        let req = create_request("dev-1", Some("base"));
+        let plan = provider.plan(req).unwrap();
+        let receipt = block(provider.apply(&op(&clock, 10), plan)).unwrap();
+        assert_eq!(receipt.resource.name, "dev-1");
+        assert_eq!(receipt.native["image"], json!("ubuntu:24.04"));
+        assert_eq!(receipt.native["seed_fallback"], json!("base"));
+
+        let cmds = runner.commands.lock().unwrap();
+        assert!(
+            cmds.iter().any(|argv| {
+                argv.iter().any(|a| a == "create")
+                    && argv.iter().any(|a| a == "dev-1")
+                    && argv.last().map(String::as_str) == Some("ubuntu:24.04")
+            }),
+            "expected container machine create with ubuntu:24.04, got {cmds:?}"
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|argv| argv.get(1).map(String::as_str) == Some("image")),
+            "cold-cache OCI fallback must not fail preflight on image inspect: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn allocate_base_source_fails_closed_when_published_base_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let seeds_dir = dir.path().join("apple-seeds");
+        std::fs::create_dir_all(seeds_dir.join("base")).unwrap();
+        // Corrupt published base: `current` exists on disk but points to an absent/corrupt version.
+        std::fs::write(seeds_dir.join("base/current"), "20261121t100000-corrupt\n").unwrap();
+
+        let clock = Arc::new(ManualClock::new("2026-11-21T10:00:00Z".parse().unwrap()));
+        let runner = FakeSeedRunner::new(dir.path().to_path_buf());
+        let provider = test_provider(
+            runner.clone(),
+            clock.clone(),
+            dir.path().to_path_buf(),
+            Some(seeds_dir.clone()),
+            Some("ubuntu:24.04"),
+        );
+
+        let req = create_request("dev-corrupt", Some("base"));
+        let plan = provider.plan(req).unwrap();
+        let err = block(provider.apply(&op(&clock, 11), plan)).expect_err("corrupt base refused");
+        assert_eq!(err.reason(), reason::SW_PROVIDER_TARGET_ABSENT, "{err:?}");
+        assert!(
+            !runner
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|argv| argv.iter().any(|a| a == "create")),
+            "must never fall back to create_machine over a corrupt base publication"
+        );
+
+        // A dangling symlink at `base/current` also exists on disk and must fail closed.
+        std::fs::remove_file(seeds_dir.join("base/current")).unwrap();
+        std::os::unix::fs::symlink(
+            seeds_dir.join("base/does-not-exist"),
+            seeds_dir.join("base/current"),
+        )
+        .unwrap();
+        let req2 = create_request("dev-dangling", Some("base"));
+        let plan2 = provider.plan(req2).unwrap();
+        let err2 =
+            block(provider.apply(&op(&clock, 12), plan2)).expect_err("dangling base refused");
+        assert_eq!(err2.reason(), reason::SW_PROVIDER_TARGET_ABSENT, "{err2:?}");
+    }
+
+    #[test]
+    fn allocate_custom_seed_never_falls_back_to_oci_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let seeds_dir = dir.path().join("apple-seeds");
+        std::fs::create_dir_all(&seeds_dir).unwrap();
+
+        let clock = Arc::new(ManualClock::new("2026-11-21T10:00:00Z".parse().unwrap()));
+        let runner = FakeSeedRunner::new(dir.path().to_path_buf());
+        let provider = test_provider(
+            runner.clone(),
+            clock.clone(),
+            dir.path().to_path_buf(),
+            Some(seeds_dir),
+            Some("ubuntu:24.04"),
+        );
+
+        let req = create_request("dev-custom", Some("custom-seed"));
+        let plan = provider.plan(req).unwrap();
+        let err = block(provider.apply(&op(&clock, 13), plan)).expect_err("missing custom seed");
+        assert_eq!(err.reason(), reason::SW_PROVIDER_TARGET_ABSENT, "{err:?}");
+        assert!(
+            !runner
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|argv| argv.iter().any(|a| a == "create")),
+            "must never fall back to create_machine for an explicit non-base seed"
+        );
+    }
+
+    #[test]
+    fn allocate_base_source_without_image_refuses_when_unpublished() {
+        let dir = tempfile::tempdir().unwrap();
+        let seeds_dir = dir.path().join("apple-seeds");
+        let clock = Arc::new(ManualClock::new("2026-11-21T10:00:00Z".parse().unwrap()));
+        let runner = FakeSeedRunner::new(dir.path().to_path_buf());
+        let provider = test_provider(
+            runner,
+            clock.clone(),
+            dir.path().to_path_buf(),
+            Some(seeds_dir),
+            None,
+        );
+
+        let req = create_request("dev-no-img", Some("base"));
+        let plan = provider.plan(req).unwrap();
+        let err = block(provider.apply(&op(&clock, 14), plan))
+            .expect_err("missing base without configured image");
+        assert_eq!(err.reason(), reason::SW_PROVIDER_TARGET_ABSENT, "{err:?}");
     }
 }

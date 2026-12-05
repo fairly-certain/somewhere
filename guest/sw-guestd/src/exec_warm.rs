@@ -181,14 +181,6 @@ fn elapsed_ms(start: Instant) -> u64 {
     start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "debt(time): step durations on the guest's monotonic clock"
-)]
-fn now() -> Instant {
-    Instant::now()
-}
-
 fn failed(argv: &[String], code: &str, message: String) -> StepResult {
     StepResult {
         argv: argv.to_vec(),
@@ -213,7 +205,7 @@ fn handle_with_grace(
     term_grace: Duration,
 ) -> Result<ExecResponse, Problem> {
     let root = path_guard::open_root(&login.home, &request.root)?;
-    let start = now();
+    let start = crate::sys::monotonic_now();
     let stop_on_error = request.stop_on_error.unwrap_or(true);
     let mut response = ExecResponse {
         ok: true,
@@ -329,7 +321,7 @@ fn run_step_with_grace(
     room: usize,
     term_grace: Duration,
 ) -> StepResult {
-    let start = now();
+    let start = crate::sys::monotonic_now();
     let argv = &step.argv;
     let (dir, pwd) = match step.directory.as_deref().filter(|d| !d.is_empty()) {
         None => match root.fd().try_clone() {

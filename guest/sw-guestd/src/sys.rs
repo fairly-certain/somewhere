@@ -130,10 +130,10 @@ impl Deadline {
     }
 }
 
-fn monotonic_now() -> Instant {
+pub(crate) fn monotonic_now() -> Instant {
     #[expect(
         clippy::disallowed_methods,
-        reason = "debt(time): the guest agent's deadlines read the guest's monotonic clock"
+        reason = "debt(time): the guest agent's monotonic clock for deadlines and step durations"
     )]
     Instant::now()
 }
