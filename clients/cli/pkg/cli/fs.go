@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"text/tabwriter"
-	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
@@ -922,7 +921,8 @@ func newFSCapsuleCommand(options *globalOptions, daemon daemonPaths) *cobra.Comm
 func newFSEvalCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	var repoName, rootDir, code, lang string
 	var allowWrite bool
-	var timeoutSec, maxOutputBytes int
+	var maxOutputBytes int
+	timeoutFlag := newDurationSecondsFlag(0, "")
 	command := &cobra.Command{
 		Use:   "eval <machine>",
 		Short: "Run a JS (Node.js) or Python Code-Mode script with the `ws` SDK inside a running machine",
@@ -959,7 +959,7 @@ func newFSEvalCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 			if allowWrite {
 				req["write"] = true
 			}
-			if timeoutSec > 0 {
+			if timeoutSec := timeoutFlag.seconds(); timeoutSec > 0 {
 				req["timeout_seconds"] = timeoutSec
 			}
 			if maxOutputBytes > 0 {
@@ -1017,7 +1017,7 @@ func newFSEvalCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 	command.Flags().StringVar(&code, "code", "", "Script source (if omitted, reads from stdin)")
 	command.Flags().StringVar(&lang, "lang", "js", "Runtime language: js (default) or python")
 	command.Flags().BoolVar(&allowWrite, "write", false, "Enable transactional ws.write/ws.replace under the ExclusiveWrite lease")
-	command.Flags().IntVar(&timeoutSec, "timeout", 0, "Optional script timeout in seconds (default 30, max 120)")
+	command.Flags().Var(timeoutFlag, "timeout", "Optional script timeout in seconds or a Go duration (e.g. 30s; default 30, max 120)")
 	command.Flags().IntVar(&maxOutputBytes, "max-output", 0, "Optional max output bytes kept")
 	return command
 }
@@ -1042,42 +1042,23 @@ func parseRunStepSpec(spec string) ([]string, error) {
 }
 
 // parseFSRunTimeoutSeconds parses --timeout as either plain integer seconds
-// (e.g. "3", "120") or Go duration syntax (e.g. "3s", "1m30s", "500ms").
-// Positive sub-second durations round up to 1 second so callers specifying
-// sub-second durations do not silently disable the timeout.
+// (e.g. "3", "120") or Go duration syntax (e.g. "3s", "1m30s", "500ms"),
+// returning SW_FS_RUN_INVALID for a malformed value. The parsing and rounding
+// logic is shared with durationSecondsFlag via parseDurationSeconds.
 func parseFSRunTimeoutSeconds(raw string) (int, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return 0, clierror.New("SW_FS_RUN_INVALID", "invalid --timeout \"\": expected integer seconds or Go duration (e.g. 30, 3s, 1m30s, 500ms)")
-	}
-	if sec, err := strconv.Atoi(trimmed); err == nil {
-		if sec < 0 {
-			return 0, clierror.New("SW_FS_RUN_INVALID", fmt.Sprintf("invalid --timeout %q: must be >= 0", raw))
-		}
-		return sec, nil
-	}
-	d, err := time.ParseDuration(trimmed)
+	secs, err := parseDurationSeconds(raw)
 	if err != nil {
-		return 0, clierror.New("SW_FS_RUN_INVALID", fmt.Sprintf("invalid --timeout %q: expected integer seconds or Go duration (e.g. 30, 3s, 1m30s, 500ms)", raw))
-	}
-	if d < 0 {
-		return 0, clierror.New("SW_FS_RUN_INVALID", fmt.Sprintf("invalid --timeout %q: must be >= 0", raw))
-	}
-	if d == 0 {
-		return 0, nil
-	}
-	secs := int((d + time.Second - 1) / time.Second)
-	if secs < 1 {
-		secs = 1
+		return 0, clierror.New("SW_FS_RUN_INVALID", err.Error())
 	}
 	return secs, nil
 }
 
 func newFSRunCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
-	var repoName, rootDir, grepPattern, timeoutRaw string
+	var repoName, rootDir, grepPattern string
 	var stepSpecs []string
 	var exclusiveWrite, parallel, rawANSI, keepStderr bool
 	var tailLines, stdoutTail, stderrTail, contextLines int
+	timeoutFlag := newDurationSecondsFlag(0, "SW_FS_RUN_INVALID")
 	command := &cobra.Command{
 		Use:   "run <machine> [-- <argv...>]",
 		Short: "Run a command or parallel steps inside a running machine via workspace.run.v1 without a login shell",
@@ -1087,13 +1068,7 @@ func newFSRunCommand(options *globalOptions, daemon daemonPaths) *cobra.Command 
 			if err != nil {
 				return err
 			}
-			var timeoutSec int
-			if cmd.Flags().Changed("timeout") {
-				timeoutSec, err = parseFSRunTimeoutSeconds(timeoutRaw)
-				if err != nil {
-					return err
-				}
-			}
+			timeoutSec := timeoutFlag.seconds()
 			hasCmd := len(args) > 1
 			hasSteps := len(stepSpecs) > 0
 			if hasCmd == hasSteps {
@@ -1251,7 +1226,7 @@ func newFSRunCommand(options *globalOptions, daemon daemonPaths) *cobra.Command 
 	command.Flags().StringVar(&grepPattern, "grep", "", "Keep only lines matching '|' separated case-insensitive substrings (e.g. 'not ok|FAIL|Error')")
 	command.Flags().IntVar(&contextLines, "context-lines", 2, "Lines of context kept around each --grep match (0..20)")
 	command.Flags().BoolVar(&exclusiveWrite, "exclusive-write", false, "Acquire the workspace exclusive writer lease while running")
-	command.Flags().StringVar(&timeoutRaw, "timeout", "", "Optional command timeout (integer seconds or Go duration, e.g. 30, 3s, 1m30s, 500ms)")
+	command.Flags().Var(timeoutFlag, "timeout", "Optional command timeout (integer seconds or Go duration, e.g. 30, 3s, 1m30s, 500ms)")
 	return command
 }
 

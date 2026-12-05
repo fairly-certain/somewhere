@@ -19,10 +19,11 @@ func newOffloadRunCommand(options *globalOptions, daemon daemonPaths, commandRun
 	var (
 		mode, instance, strategy, repoDir, manifestPath, pullDest, residency string
 		artifacts                                                            []string
-		shards, timeoutSec                                                   int
+		shards                                                               int
 		keep, allowPayg, dryRun                                              bool
 		budgetPerHour                                                        float64
 	)
+	timeoutFlag := newDurationSecondsFlag(0, "")
 	use := "run [workload] [flags] [-- <command>...]"
 	short := "Run a workload locally, on a bound sandbox, or on lease-stamped remote compute"
 	if forceOverlay {
@@ -84,7 +85,7 @@ func newOffloadRunCommand(options *globalOptions, daemon daemonPaths, commandRun
 				pullDest:      effectivePullDest,
 				residency:     strings.TrimSpace(residency),
 				shards:        shards,
-				timeoutSec:    timeoutSec,
+				timeoutSec:    timeoutFlag.seconds(),
 				keep:          keep,
 				allowPayg:     allowPayg,
 				budgetPerHour: budget,
@@ -122,7 +123,7 @@ func newOffloadRunCommand(options *globalOptions, daemon daemonPaths, commandRun
 	cmd.Flags().StringVar(&pullDest, "dest", "", "Local destination directory for pulled artifacts (default: ./dist)")
 	cmd.Flags().IntVar(&shards, "shards", 0, "Parallel shard count")
 	cmd.Flags().StringVar(&residency, "residency", "", "Required data-residency zone (for example eu, local, us)")
-	cmd.Flags().IntVar(&timeoutSec, "timeout", 0, "Command timeout in seconds (default: 900)")
+	cmd.Flags().Var(timeoutFlag, "timeout", "Command timeout in seconds or a Go duration (e.g. 15m; default: 900)")
 	cmd.Flags().BoolVar(&keep, "keep", false, "Keep ephemeral sandbox running after exit")
 	cmd.Flags().BoolVar(&allowPayg, "allow-payg", false, "Approve pay-as-you-go cloud spend")
 	cmd.Flags().Float64Var(&budgetPerHour, "budget-per-hour", 0, "Maximum hourly spend in provider currency")

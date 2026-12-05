@@ -42,7 +42,7 @@ func resolveMachineCPTimeout(timeoutSeconds int) int {
 
 func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	var modeText string
-	var timeoutSeconds int
+	timeoutFlag := newDurationSecondsFlag(0, "")
 	command := &cobra.Command{
 		Use:   "cp <source> <destination>",
 		Short: "Copy a file between this host and a running machine through swd",
@@ -52,6 +52,7 @@ func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			"Relative remote paths resolve under the guest user's home directory. Verifies SHA-256 on both upload and download.",
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			timeoutSeconds := timeoutFlag.seconds()
 			if cmd.Flags().Changed("timeout") && (timeoutSeconds < 1 || timeoutSeconds > maxMachineCPTimeoutSeconds) {
 				return clierror.New(
 					"SW_CP_TIMEOUT_INVALID",
@@ -168,7 +169,7 @@ func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 		},
 	}
 	command.Flags().StringVar(&modeText, "mode", "", "Octal file permissions on upload (defaults to local file mode)")
-	command.Flags().IntVar(&timeoutSeconds, "timeout", 0, "Command timeout in seconds (1..=86400; defaults to 300)")
+	command.Flags().Var(timeoutFlag, "timeout", "Command timeout in seconds or a Go duration (e.g. 10m; 1..=86400; defaults to 300)")
 	return command
 }
 

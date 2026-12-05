@@ -439,7 +439,7 @@ func newDevExecCommand(options *globalOptions, daemon daemonPaths, commandRunner
 
 func newDevExecLikeCommand(options *globalOptions, daemon daemonPaths, commandRunner runner.Runner, withSync bool) *cobra.Command {
 	var target, repoDir string
-	var timeoutSec int
+	timeoutFlag := newDurationSecondsFlag(0, "")
 	var dryRun bool
 	use := "exec [flags] -- <command> [args...]"
 	short := "Execute a command inside the bound remote sandbox without syncing"
@@ -523,14 +523,15 @@ func newDevExecLikeCommand(options *globalOptions, daemon daemonPaths, commandRu
 	disableInterspersedFlags(cmd)
 	cmd.Flags().StringVar(&target, "target", "", "Override the bound sandbox target")
 	cmd.Flags().StringVar(&repoDir, "repo-dir", "", "Checkout directory inside the sandbox (default: ~/workspace/<repo>)")
-	cmd.Flags().IntVar(&timeoutSec, "timeout", 0, "Command timeout in seconds (default: 900)")
+	cmd.Flags().Var(timeoutFlag, "timeout", "Command timeout in seconds or a Go duration (e.g. 15m; default: 900)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Print planned actions without calling swd")
 	return cmd
 }
 
 func newDevFanoutCommand(commandRunner runner.Runner) *cobra.Command {
 	var provider, pool, prefix, repoDir, preset, stressCmd string
-	var timeoutSec, runs, shards int
+	var runs, shards int
+	timeoutFlag := newDurationSecondsFlag(0, "")
 	var noSync, keep, dryRun bool
 	cmd := &cobra.Command{
 		Use:         "fanout [flags] [-- <cmd1> <cmd2>...]",
@@ -543,7 +544,7 @@ func newDevFanoutCommand(commandRunner runner.Runner) *cobra.Command {
 			scriptArgs = appendFlag(scriptArgs, "--pool", pool)
 			scriptArgs = appendFlag(scriptArgs, "--prefix", prefix)
 			scriptArgs = appendFlag(scriptArgs, "--repo-dir", repoDir)
-			scriptArgs = appendIntFlag(scriptArgs, "--timeout", timeoutSec)
+			scriptArgs = appendIntFlag(scriptArgs, "--timeout", timeoutFlag.seconds())
 			scriptArgs = appendFlag(scriptArgs, "--preset", preset)
 			scriptArgs = appendIntFlag(scriptArgs, "--runs", runs)
 			scriptArgs = appendIntFlag(scriptArgs, "--shards", shards)
@@ -563,7 +564,7 @@ func newDevFanoutCommand(commandRunner runner.Runner) *cobra.Command {
 	cmd.Flags().StringVar(&pool, "pool", "", "Borrow warm sandboxes from a configured Somewhere pool and return on exit")
 	cmd.Flags().StringVar(&prefix, "prefix", "", "Machine name prefix for ephemeral mode")
 	cmd.Flags().StringVar(&repoDir, "repo-dir", "", "Checkout directory inside each sandbox (default: /workspace/somewhere)")
-	cmd.Flags().IntVar(&timeoutSec, "timeout", 0, "Per-shard sw exec timeout in seconds (default: 900)")
+	cmd.Flags().Var(timeoutFlag, "timeout", "Per-shard sw exec timeout in seconds or a Go duration (e.g. 15m; default: 900)")
 	cmd.Flags().StringVar(&preset, "preset", "", "Built-in shard preset: smoke | targeted | stress")
 	cmd.Flags().IntVar(&runs, "runs", 0, "Total iterations for --preset stress (default: 200)")
 	cmd.Flags().IntVar(&shards, "shards", 0, "Number of parallel sandboxes for --preset stress (default: 10)")

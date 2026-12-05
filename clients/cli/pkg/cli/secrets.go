@@ -495,7 +495,7 @@ func newSecretsTestCommand(options *globalOptions, daemon daemonPaths) *cobra.Co
 func newSecretsRunCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	var secretSpecs []string
 	var cwd string
-	var timeoutSec int
+	timeoutFlag := newDurationSecondsFlag(60, "")
 	cmd := &cobra.Command{
 		Use:   "run --secret ENV=BINDING -- <command> [args...]",
 		Short: "Run a host command with secret bindings injected into env and scrubbed from output",
@@ -516,7 +516,7 @@ func newSecretsRunCommand(options *globalOptions, daemon daemonPaths) *cobra.Com
 			if cwd != "" {
 				args["cwd"] = cwd
 			}
-			if timeoutSec > 0 {
+			if timeoutSec := timeoutFlag.seconds(); timeoutSec > 0 {
 				args["timeout_seconds"] = timeoutSec
 			}
 			if strings.TrimSpace(options.contextName) != "" {
@@ -547,7 +547,7 @@ func newSecretsRunCommand(options *globalOptions, daemon daemonPaths) *cobra.Com
 	}
 	cmd.Flags().StringArrayVar(&secretSpecs, "secret", nil, "Inject binding into env as ENV_VAR=binding-name (repeatable)")
 	cmd.Flags().StringVar(&cwd, "cwd", "", "Working directory")
-	cmd.Flags().IntVar(&timeoutSec, "timeout", 60, "Timeout in seconds")
+	cmd.Flags().Var(timeoutFlag, "timeout", "Timeout in seconds or a Go duration (e.g. 30s)")
 	_ = cmd.MarkFlagRequired("secret")
 	return cmd
 }

@@ -15,7 +15,8 @@ import (
 func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	var repositoryName, cwd, resultFile, key, scriptPath, logFile string
 	var interactive, cleanEnv bool
-	var timeoutSeconds, tailLines, maxBytes int
+	var tailLines, maxBytes int
+	timeoutFlag := newDurationSecondsFlag(0, "")
 	command := &cobra.Command{
 		Use:   "exec <machine> [-- <command> [arguments...]]",
 		Short: "Run a command inside a running machine through swd",
@@ -116,7 +117,7 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				Argv:           argv,
 				Dir:            dir,
 				Stdin:          prepared.BatchStdin,
-				TimeoutSeconds: timeoutSeconds,
+				TimeoutSeconds: timeoutFlag.seconds(),
 				Interactive:    interactive,
 				Stream:         prepared.UseStream,
 				Key:            key,
@@ -208,7 +209,7 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	command.Flags().IntVar(&tailLines, "tail", 0, "Emit only the last N lines of stdout/stderr")
 	command.Flags().StringVar(&logFile, "log-file", "", "Write full stdout/stderr to this host file path")
 	command.Flags().IntVar(&maxBytes, "max-bytes", 0, "Spill output exceeding N bytes to a host log file and emit only the tail")
-	command.Flags().IntVar(&timeoutSeconds, "timeout", 0, "Command timeout in seconds (1..=86400)")
+	command.Flags().Var(timeoutFlag, "timeout", "Command timeout in seconds or a Go duration (e.g. 5m; 1..=86400)")
 	command.Flags().StringVar(&key, "key", "", "Intent key for machine.exec.v1")
 	command.Flags().StringVar(&resultFile, "result-file", "", "Also write a JSON record (exit code, machine, phase timings) to this host file; "+execResultsEnv+"=<dir> appends one per call")
 	command.ValidArgsFunction = func(cmd *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {

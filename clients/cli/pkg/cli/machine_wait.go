@@ -30,7 +30,7 @@ type machineWaitResult struct {
 func newMachineWait(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	port := 30000
 	var paths []string
-	timeoutSec := 120
+	timeoutFlag := newDurationSecondsFlag(120, "")
 	intervalSec := 2
 	host := ""
 
@@ -46,6 +46,7 @@ func newMachineWait(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			"warns on stderr when a remote service is only listening on loopback.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			timeoutSec := timeoutFlag.seconds()
 			if port < 1 || port > 65535 {
 				return clierror.New("SW_MACHINE_WAIT_PORT_INVALID", fmt.Sprintf("port %d must be between 1 and 65535", port))
 			}
@@ -130,7 +131,7 @@ func newMachineWait(options *globalOptions, daemon daemonPaths) *cobra.Command {
 
 	command.Flags().IntVar(&port, "port", 30000, "Default guest TCP port for relative --path checks")
 	command.Flags().StringSliceVar(&paths, "path", []string{"/"}, "HTTP path (e.g. / or /health) or full loopback URL to probe (repeatable)")
-	command.Flags().IntVar(&timeoutSec, "timeout", 120, "Maximum seconds to wait for all endpoints to respond 2xx/3xx (1..600)")
+	command.Flags().Var(timeoutFlag, "timeout", "Maximum seconds to wait for all endpoints to respond 2xx/3xx (integer seconds or Go duration; 1..600)")
 	command.Flags().IntVar(&intervalSec, "interval", 2, "Seconds between probe attempts (1..30)")
 	command.Flags().StringVar(&host, "host", "", "Host the machine is on, as sw fleet names it, when its name is on more than one")
 	return command
