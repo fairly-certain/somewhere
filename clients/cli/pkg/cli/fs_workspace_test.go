@@ -640,6 +640,7 @@ func TestFastReadDeclinedSubmitsWorkspaceIntentAndFlattenedPatchResultWorks(t *t
 }
 
 func TestFSRootSearchRunLargeWriteAndApprovalFailFast(t *testing.T) {
+	shortenAskPendingGraceForTest(t)
 	f := startWorkspaceIntentFakeDaemon(t)
 	var seenSearchArgs map[string]any
 	f.fastFunc = func(verb string, args map[string]any) (int, map[string]any) {

@@ -149,6 +149,7 @@ func TestDaemonInstallHeadlessFallbackWhenNoSystemdUserBus(t *testing.T) {
 }
 
 func TestCompositeOperationSurfacesActualChildApprovalID(t *testing.T) {
+	shortenAskPendingGraceForTest(t)
 	t.Run("parent wait entry resolves actual asking child Operation from decisions View", func(t *testing.T) {
 		f := newFakeForged(t)
 		const childID = "op_01JBQ8M7A4C6E8G0J274N6Q8C1"

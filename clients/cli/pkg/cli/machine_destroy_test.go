@@ -646,6 +646,7 @@ func TestMachineDestroyFailClosedEdgeCases(t *testing.T) {
 }
 
 func TestMachineDestroySurfacesApprovalRequiredFromSafetyProbeDirectly(t *testing.T) {
+	shortenAskPendingGraceForTest(t)
 	f := newFakeForged(t)
 	f.asking = true
 	f.rows[3].Observed = "running"

@@ -18,7 +18,18 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// shortenAskPendingGraceForTest shortens the grace before a follow re-reads an ask it
+// cannot answer. The fakes settle or keep an ask only on a request, never with time, so
+// the re-read finds the same state after 5ms as after the production 120ms.
+func shortenAskPendingGraceForTest(t *testing.T) {
+	t.Helper()
+	old := askPendingGraceWait
+	askPendingGraceWait = 5 * time.Millisecond
+	t.Cleanup(func() { askPendingGraceWait = old })
+}
+
 func TestFollowWithApprovalFailsFastHeadlessAndNonInteractive(t *testing.T) {
+	shortenAskPendingGraceForTest(t)
 	f := newFakeForged(t)
 	f.asking = true
 	f.capabilities = append(f.capabilities, kernel.CapabilityAnswer)

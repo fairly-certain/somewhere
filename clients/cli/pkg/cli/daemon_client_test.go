@@ -787,6 +787,7 @@ func TestFleetWakeIsAnIntentFollowedToItsResult(t *testing.T) {
 // sends the answer to this daemon, which relays it. With no terminal the ask stays
 // pending and the command says where to answer it.
 func TestARelayedWakeAsksInTheTerminalAndAnswersThroughThisDaemon(t *testing.T) {
+	shortenAskPendingGraceForTest(t)
 	f := newFakeForged(t)
 	f.asking = true
 	f.capabilities = append(f.capabilities, kernel.CapabilityAnswer)

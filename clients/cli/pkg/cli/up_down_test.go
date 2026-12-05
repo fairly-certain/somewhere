@@ -14,6 +14,7 @@ import (
 )
 
 func TestDownResidualRateAndDirtyRemoteGuard(t *testing.T) {
+	shortenAskPendingGraceForTest(t)
 	remoteMachineRows := []map[string]any{
 		{"source": "boat", "current": map[string]any{
 			"host": "local", "machine": "boat/demo", "provider_instance": "boat", "observed": "running",

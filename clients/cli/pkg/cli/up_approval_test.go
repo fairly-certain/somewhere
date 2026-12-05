@@ -15,6 +15,7 @@ import (
 )
 
 func TestWorkspacePlanReportsItsChildApproval(t *testing.T) {
+	shortenAskPendingGraceForTest(t)
 	f := newFakeForged(t)
 	f.capabilities = append(f.capabilities, capability.PlanApplyV1)
 	const childID = "op_01JBQ8M7A4C6E8G0J274N6Q8S8"

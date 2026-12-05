@@ -212,6 +212,7 @@ func TestMachineCreateMetadataFlagsAndValidation(t *testing.T) {
 }
 
 func TestMachineCreateSurfacesApprovalAndFailsFastNonInteractive(t *testing.T) {
+	shortenAskPendingGraceForTest(t)
 	f := newFakeForged(t)
 	f.asking = true
 	f.capabilities = append(f.capabilities, kernel.CapabilityAnswer)
