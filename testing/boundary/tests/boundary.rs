@@ -994,17 +994,35 @@ fn every_crate_root_allows_the_bans_in_tests() -> Result<()> {
 /// The packages, each with its enabled features, in a composition root's normal graph with
 /// its default features, as `cargo tree` resolves it for that package alone.
 fn root_graph(ws: &Workspace, root: &str, features: &[&str]) -> Result<Vec<(String, Vec<String>)>> {
-    graph(ws, root, features, "normal")
+    Ok(graph(ws, root, features, "normal")?
+        .into_iter()
+        .map(|(package, features)| (package.name, features))
+        .collect())
 }
 
-/// The packages, each with its enabled features, that `root`'s `edges` reach with
-/// `features`, as `cargo tree` resolves them for that package alone.
+/// A package of a resolved graph: its name and its version, since one graph may hold two
+/// versions of a name and each is its own build.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Resolved {
+    name: String,
+    version: String,
+}
+
+impl std::fmt::Display for Resolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.name, self.version)
+    }
+}
+
+/// The packages, each with its enabled features in name order, that `root`'s `edges` reach
+/// with `features`, as `cargo tree` resolves them for that package alone. A package built
+/// both for the host and for the target is listed once for each feature set it has.
 fn graph(
     ws: &Workspace,
     root: &str,
     features: &[&str],
     edges: &str,
-) -> Result<Vec<(String, Vec<String>)>> {
+) -> Result<Vec<(Resolved, Vec<String>)>> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut command = Command::new(cargo);
     command
@@ -1026,16 +1044,39 @@ fn graph(
         .lines()
         .filter_map(|line| {
             let (package, features) = line.split_once('|')?;
-            let name = package.split_whitespace().next()?.to_owned();
-            let features = features
+            let mut words = package.split_whitespace();
+            let package = Resolved {
+                name: words.next()?.to_owned(),
+                version: words.next()?.to_owned(),
+            };
+            let mut features: Vec<String> = features
                 .trim_end_matches(" (*)")
                 .split(',')
                 .filter(|f| !f.is_empty())
                 .map(str::to_owned)
                 .collect();
-            Some((name, features))
+            features.sort();
+            Some((package, features))
         })
         .collect())
+}
+
+/// The feature sets each package of a graph has: one for a package built once, more for
+/// one built for the host and for the target with different features.
+fn feature_sets(graph: Vec<(Resolved, Vec<String>)>) -> BTreeMap<Resolved, BTreeSet<Vec<String>>> {
+    let mut sets: BTreeMap<Resolved, BTreeSet<Vec<String>>> = BTreeMap::new();
+    for (package, features) in graph {
+        sets.entry(package).or_default().insert(features);
+    }
+    sets
+}
+
+/// `sets` as `[a,b] and [a]`, for a finding.
+fn listed(sets: &BTreeSet<Vec<String>>) -> String {
+    sets.iter()
+        .map(|features| format!("[{}]", features.join(",")))
+        .collect::<Vec<_>>()
+        .join(" and ")
 }
 
 /// Rule 7: nothing in forged's normal graph with its default features enables the `faults`
@@ -1106,38 +1147,65 @@ fn fault_injection_never_ships() -> Result<()> {
     report("rule 7, fault injection never ships", findings)
 }
 
-/// forged's harness tests reuse the harness binary's build. `cargo test -p swd --features
+/// swd's harness tests reuse the harness binary's build. `cargo test -p swd --features
 /// harness` resolves the features of swd's development dependencies with its own, and
 /// `cargo build -p swd --features harness --bin swd-harness` resolves them without. A feature
 /// only the development dependencies enable on a package both graphs hold gives that package
 /// two builds, and every crate above it two as well: `tokio/test-util` did, and each land
 /// compiled every crate over tokio twice in debug. The `harness` feature now enables it, and
-/// this holds the two graphs to the same features: a package of the binary's graph has the
-/// features it has in the tests' graph.
+/// this holds the two graphs to the same features, in two passes.
+///
+/// The target pass reads the graphs without build dependencies and procedural macros, where
+/// each package is built once: a package of the binary's graph has exactly the features it
+/// has in the tests' graph. The whole pass adds the build dependencies, where a package may
+/// be built for the host and for the target: each feature set a package has in the binary's
+/// graph is one it has in the tests'. `cargo tree` does not say which build a line is, so the
+/// whole pass cannot see a host build's split that a target build of the same package and
+/// version happens to cover; the target pass has no such gap.
 #[test]
 fn the_harness_tests_build_the_harness_binarys_packages_once() -> Result<()> {
     let ws = Workspace::load()?;
-    let binary = graph(&ws, "swd", &["harness"], "normal,build")?;
-    let tests: std::collections::BTreeSet<(String, Vec<String>)> =
-        graph(&ws, "swd", &["harness"], "normal,build,dev")?
-            .into_iter()
-            .collect();
+    let sets =
+        |edges: &str| -> Result<_> { Ok(feature_sets(graph(&ws, "swd", &["harness"], edges)?)) };
+    let mut findings = Vec::new();
+    let mut split = BTreeSet::new();
+    let fix = "add the tests' features to swd's harness feature, or both builds compile it and every crate over it";
+
+    let binary = sets("normal,no-proc-macro")?;
+    let tests = sets("normal,dev,no-proc-macro")?;
     ensure!(
-        tests.iter().any(|(p, _)| p == "sw-harness"),
+        tests.keys().any(|p| p.name == "sw-harness"),
         "the tests' graph should hold swd's development dependencies, or this check proves nothing"
     );
-    let findings: Vec<String> = binary
-        .into_iter()
-        .filter(|unit| !tests.contains(unit))
-        .map(|(package, features)| {
-            format!(
-                "{package} has the features [{}] in the harness binary's graph and others in the harness tests': add the tests' to swd's harness feature, or both builds compile it and every crate over it",
-                features.join(",")
-            )
-        })
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    for (package, of_binary) in &binary {
+        let of_tests = tests.get(package).cloned().unwrap_or_default();
+        ensure!(
+            of_binary.len() == 1 && of_tests.len() == 1,
+            "{package} has the features {} in the harness binary's target graph and {} in the tests': the target pass reads one build of each package, so it must be read another way",
+            listed(of_binary),
+            listed(&of_tests)
+        );
+        if *of_binary != of_tests {
+            split.insert(package.clone());
+            findings.push(format!(
+                "{package} has the features {} in the harness binary's graph and {} in the harness tests': {fix}",
+                listed(of_binary),
+                listed(&of_tests)
+            ));
+        }
+    }
+
+    let tests = sets("normal,build,dev")?;
+    for (package, of_binary) in sets("normal,build")? {
+        let of_tests = tests.get(&package).cloned().unwrap_or_default();
+        if !of_binary.is_subset(&of_tests) && !split.contains(&package) {
+            findings.push(format!(
+                "{package} has the features {} in the harness binary's graph with its build dependencies and {} in the harness tests': {fix}",
+                listed(&of_binary),
+                listed(&of_tests)
+            ));
+        }
+    }
     report(
         "the harness tests reuse the harness binary's build",
         findings,

@@ -29,11 +29,11 @@ required-features = ["harness"]
 # control socket. No dist build enables it, and rule 7 keeps faults out of forged's
 # default graph.
 #
-# tokio/test-util is here for the build, not for forged-harness, which never pauses tokio's
+# tokio/test-util is here for the build, not for swd-harness, which never pauses tokio's
 # clock: the tests below need it, and a feature only they enabled gave tokio, and every
 # crate over it, one build for `cargo test -p swd --features harness` and another for
 # `cargo build --bin swd-harness`. With it here both resolve the same features and share
-# one. Rule 7 keeps it out of forged's default graph, and sw-boundary holds the two graphs
+# one. Rule 7 keeps it out of swd's default graph, and sw-boundary holds the two graphs
 # equal (the_harness_tests_build_the_harness_binarys_packages_once).
 harness = ["dep:sw-provider-fake", "sw-provider-fake/faults", "sw-kernel/faults", "tokio/test-util"]
 
