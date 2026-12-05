@@ -26,6 +26,7 @@
     )
 )]
 
+mod lend;
 mod rules;
 mod saved;
 
@@ -37,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sw_digest::{Digest, Fold, Policy as PolicyKind};
 
+pub use lend::{Lend, Lender};
 pub use rules::{
     AskRule, LOGIN_PREFIX, Layer, LayerName, OnExpiry, Patterns, PolicyError, Saved, SavedContext,
     SavedPattern, Selector, Statement,
@@ -301,6 +303,20 @@ pub fn evaluate(
     id: DecisionId,
     now: Timestamp,
 ) -> Decision {
+    evaluate_lent(question, modules, policy, None, id, now)
+}
+
+/// [`evaluate`] for a question about an Intent the plan of `lender`, an approved Operation,
+/// dispatched: the lends of the policy's layers are applied after the saved approvals
+/// (`lend`). No lender, no lend: only the kernel names one, for a child it dispatched itself.
+pub fn evaluate_lent(
+    question: &Question,
+    modules: &[ModuleFacts],
+    policy: &Policy,
+    lender: Option<&Lender>,
+    id: DecisionId,
+    now: Timestamp,
+) -> Decision {
     let (facts, conflicts) = merge_facts(modules);
     let mut question = question.clone();
     question.facts = facts;
@@ -401,6 +417,10 @@ pub fn evaluate(
     let (row, applied) = apply_saved(&mut states, &policy.saved, multi);
     trace.layers.push(row);
     decision.saved = applied;
+    if let Some(lender) = lender {
+        let lent = lend::apply(&mut states, &policy.layers, lender, multi);
+        trace.layers.push(lent);
+    }
 
     let mut outcome = Effect::None;
     let mut asks = Vec::new();

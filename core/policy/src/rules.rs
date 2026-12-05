@@ -17,6 +17,7 @@ use sw_kernel_types::reason;
 use sw_kernel_types::state::Reply;
 
 use super::Effect;
+use crate::lend::Lend;
 
 /// Why a rule file or saved approvals file is refused. Its reason is `SW_POLICY_FILE`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -121,6 +122,11 @@ impl Patterns {
         self.globs
             .iter()
             .any(|g| principal_glob(g, principal, login))
+    }
+
+    /// The globs as written.
+    pub(crate) fn globs(&self) -> &[String] {
+        &self.globs
     }
 
     pub(crate) fn single(&self) -> Option<&str> {
@@ -306,6 +312,8 @@ struct RuleFileText {
     version: u32,
     #[serde(default)]
     statements: Vec<Statement>,
+    #[serde(default)]
+    lends: Vec<Lend>,
 }
 
 const RULE_VERSION: u32 = 1;
@@ -318,6 +326,7 @@ pub struct Layer {
     source: String,
     generation: Digest<Policy>,
     statements: Vec<Statement>,
+    lends: Vec<Lend>,
 }
 
 /// The shipped default layer.
@@ -340,6 +349,7 @@ impl Layer {
             source,
             generation,
             statements: file.statements,
+            lends: file.lends,
         })
     }
 
@@ -399,6 +409,11 @@ impl Layer {
     pub fn statements(&self) -> &[Statement] {
         &self.statements
     }
+
+    /// The approvals this layer lends from a parent Operation to its children (`crate::lend`).
+    pub fn lends(&self) -> &[Lend] {
+        &self.lends
+    }
 }
 
 fn validate(file: &RuleFileText) -> Result<(), String> {
@@ -425,7 +440,7 @@ fn validate(file: &RuleFileText) -> Result<(), String> {
         }
         statement(file.layer, s).map_err(|e| format!("statement {}: {e}", s.id))?;
     }
-    Ok(())
+    crate::lend::validate(file.layer, &file.lends)
 }
 
 fn statement(layer: LayerName, s: &Statement) -> Result<(), String> {

@@ -13,6 +13,16 @@
 # borrow settled: revoke its grants, revert it to its clean checkpoint and start it. A provider bundle's class is
 # raised only by a person who answers the ask each time (module.class.v1, K4): the ask offers no always, and an agent
 # run's request is denied. Any other question matches nothing here, and a final none is deny.
+#
+# The lend at the end is not a statement. An offload a person or a statement approved lends that
+# approval to the placement its own plan reserves and releases, so the person is not asked a
+# second time for the reservation, only while the offload's capability states the fact
+# allow_payg false: an offload that may spend pay-as-you-go, or one whose capability states no
+# such fact, lends nothing, and its reservation asks as any write does. Nothing else is lent:
+# the machines an offload makes, runs a command on and deletes, and the cleanup of a cancelled
+# one, are decided on their own, where the ask names the machine. A lend satisfies only an ask
+# a saved approval of this layer could (policy lend.rs): never a deny, never an ask that offers
+# no always, and never an ask the owner adds in policy.yaml for one of these steps.
 layer: default
 version: 1
 statements:
@@ -148,3 +158,13 @@ statements:
       deadline: 1h
       on_expiry: deny
     reason: "Untrusted repository [requires] or blueprint changes require an explicit digest-keyed approval before secrets, broker destinations, VPN, or paid providers are granted."
+
+lends:
+  - id: an-approved-offload-lends-its-approval-to-its-placement
+    parent: offload.run.v1
+    children:
+      - placement.apply.v1
+      - placement.release.v1
+    parent_facts:
+      allow_payg: "false"
+    reason: "Whoever approved an offload that cannot spend pay-as-you-go approved the reservation it makes and its release: the kernel lends the approval only to the steps the offload's own plan dispatches. The machines it makes, the command it runs on them and their deletion keep their own Decisions, which name the machine."
