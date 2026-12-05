@@ -24,8 +24,8 @@
 # + tools/call view.read with progressToken ensuring clean NDJSON without raw SSE framing),
 # capsule (workspace.capsule.v1
 # when the daemon has it), outline, read, read_many (one workspace.read.v1 call for the six
-# desk files, each returned sha256 checked against the fixture's own bytes, which catches a
-# provider that answers a batched read with another file's content), search, eval in
+# desk files, each returned sha256 and content checked against the fixture's own bytes, which
+# catches a provider that answers a batched read with another file's content), search, eval in
 # JavaScript and Python, eval rollback
 # of a throwing --write script, run --parallel with three distinct step outputs, patch with a
 # failing verify and revert_on_verify_failure, patch with a passing verify (single-shot), and
@@ -55,7 +55,7 @@ probe_pattern="import"
 transfer_mode=${EVAL_TRANSFER_MODE:-auto}
 
 usage() {
-  sed -n '2,35p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,36p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   exit "${1:-2}"
 }
 
@@ -212,13 +212,25 @@ run_probe() {
   fi
 }
 
+# While probe_skip_reason is set, probe and probe_once record a skip in place of a run: the
+# probes of a root that could not be seeded would only fail one after another.
+probe_skip_reason=""
+
 # Repeatable probe: honors --warmup and --repeat.
 probe() {
+  if [[ -n "$probe_skip_reason" ]]; then
+    skip "$1" "$probe_skip_reason"
+    return 0
+  fi
   run_probe "$warmup" "$repeat" "$@"
 }
 
 # Single-shot probe: setup, teardown, or state-mutating probes that run once.
 probe_once() {
+  if [[ -n "$probe_skip_reason" ]]; then
+    skip "$1" "$probe_skip_reason"
+    return 0
+  fi
   run_probe 0 1 "$@"
 }
 
@@ -270,14 +282,29 @@ host_sha256() {
     shasum -a 256 "$1" | cut -d' ' -f1
   fi
 }
-# read_many_consistent <log>: every requested path came back with the sha256 of the fixture
-# file of that name. A batched read that returns another file's bytes fails here.
+# read_many_probe: one workspace.read.v1 call for the six desk files. Its stderr goes to a
+# side file, so that a warning there cannot break the JSON the assertion reads; a failing
+# call prints it.
+read_many_probe() {
+  local status=0
+  "$SOMEWHERE_BIN" mcp call workspace.read.v1 "$read_many_json" 2>"$work/read_many.stderr" || status=$?
+  [[ $status -eq 0 ]] || cat "$work/read_many.stderr"
+  return "$status"
+}
+# read_many_consistent <log>: the call returned exactly the six requested paths, none
+# truncated, each with the sha256 of the fixture file of that name and with content that
+# hashes to it. A batched read that returns another file's bytes, or the right digest over
+# the wrong bytes, fails here.
 read_many_consistent() {
-  local path want got
+  local path want got content_sha
+  [[ $(jq -r '[.structuredContent.items[]?] | length' "$1" 2>/dev/null) == "${#read_many_paths[@]}" ]] || return 1
   for path in "${read_many_paths[@]}"; do
     want=$(host_sha256 "$fixture/$path")
-    got=$(jq -r --arg p "$path" '[.structuredContent.items[]? | select(.path == $p) | .sha256][0] // ""' "$1" 2>/dev/null) || return 1
+    got=$(jq -r --arg p "$path" '[.structuredContent.items[]? | select(.path == $p and .truncated != true) | .sha256][0] // ""' "$1" 2>/dev/null) || return 1
     [[ "${got#sha256:}" == "$want" ]] || return 1
+    jq -j --arg p "$path" '[.structuredContent.items[]? | select(.path == $p) | .content][0] // ""' "$1" >"$work/read_many.content" 2>/dev/null || return 1
+    content_sha=$(host_sha256 "$work/read_many.content")
+    [[ "$content_sha" == "$want" ]] || return 1
   done
 }
 has_cue_player() { grep -q 'createCuePlayer' "$1"; }
@@ -355,6 +382,11 @@ else
   skip mcp_sse_progress "$SOMEWHERE_BIN has no mcp serve subcommand"
 fi
 
+# A root that could not be seeded has nothing for the workspace probes to read.
+if [[ -n "$root" && ${#failures[@]} -gt 0 ]]; then
+  probe_skip_reason="the seed failed"
+fi
+
 # capsule: only when the daemon has workspace.capsule.v1.
 if [[ $dry_run -eq 1 ]] || "$SOMEWHERE_BIN" mcp read registry --arg capability=workspace.capsule.v1 >/dev/null 2>&1; then
   probe capsule any_output -- "$SOMEWHERE_BIN" mcp call workspace.capsule.v1 "$scope_json"
@@ -366,7 +398,7 @@ if [[ -n "$root" ]]; then
   probe outline has_desks -- "$SOMEWHERE_BIN" fs outline "$machine" src "${scope[@]}" --exclude-tests
   probe read "$read_check" -- "$SOMEWHERE_BIN" fs read "$machine" "$read_path" "${scope[@]}"
   read_many_json=$(jq -cn --argjson s "$scope_json" '$s + {items: [$ARGS.positional[] | {path: .}]}' --args "${read_many_paths[@]}")
-  probe read_many read_many_consistent -- "$SOMEWHERE_BIN" mcp call workspace.read.v1 "$read_many_json"
+  probe read_many read_many_consistent -- read_many_probe
   probe search has_six_desk_hits -- "$SOMEWHERE_BIN" fs search "$machine" createSession "${scope[@]}" -F --path src/desks
   probe eval_js has_six -- "$SOMEWHERE_BIN" fs eval "$machine" "${scope[@]}" \
     --code "return ws.list('src/desks', { ext: ['ts'] }).length;"
@@ -407,6 +439,7 @@ else
   verify_ms=0
 fi
 
+probe_skip_reason=""
 if [[ -n "$root" && $keep -eq 0 ]]; then
   probe_once cleanup always -- "$SOMEWHERE_BIN" fs run "$machine" -- rm -rf -- "$root"
 fi

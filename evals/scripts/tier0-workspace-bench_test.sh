@@ -78,18 +78,26 @@ case "$sub1 $sub2" in
         exit 0
         ;;
       workspace.read.v1)
-        # One item per requested path, with the sha256 of the fixture file of that name.
-        # FAKE_SW_CROSSWIRE=1 answers every path with the first path's bytes, as a provider
-        # whose batched reads cross over does.
+        # One item per requested path, with the bytes and the sha256 of the fixture file of
+        # that name. FAKE_SW_CROSSWIRE=1 answers every path with the first path's file, as a
+        # provider whose batched reads cross over does. FAKE_SW_WRONG_CONTENT=1 keeps the
+        # right sha256 over the first path's bytes. FAKE_SW_STDERR_WARNING=1 prints a
+        # warning on stderr beside a correct answer.
         fixture_dir="${FAKE_SW_FIXTURE:?}"
+        sha_of() {
+          if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
+        }
+        [[ "${FAKE_SW_STDERR_WARNING:-0}" == "1" ]] && echo "warning: a line that is not JSON" >&2
         first=""
         items="[]"
         while IFS= read -r path; do
           [[ -n "$first" ]] || first=$path
-          source_path=$path
-          [[ "${FAKE_SW_CROSSWIRE:-0}" == "1" ]] && source_path=$first
-          sha=$(sha256sum "$fixture_dir/$source_path" | cut -d' ' -f1)
-          items=$(jq -c --arg p "$path" --arg s "sha256:$sha" '. + [{path: $p, sha256: $s}]' <<<"$items")
+          sha_path=$path content_path=$path
+          [[ "${FAKE_SW_CROSSWIRE:-0}" == "1" ]] && sha_path=$first content_path=$first
+          [[ "${FAKE_SW_WRONG_CONTENT:-0}" == "1" ]] && content_path=$first
+          sha=$(sha_of "$fixture_dir/$sha_path")
+          items=$(jq -c --arg p "$path" --arg s "sha256:$sha" --rawfile c "$fixture_dir/$content_path" \
+            '. + [{path: $p, sha256: $s, content: $c, truncated: false}]' <<<"$items")
         done < <(jq -r '.items[].path' <<<"$payload")
         jq -cn --argjson items "$items" '{content: [{type: "text", text: "Read files"}], structuredContent: {items: $items}}'
         exit 0
@@ -360,8 +368,10 @@ status=0
 SOMEWHERE_BIN="$fake_sw" FAKE_SW_LOG="$case10/calls.log" FAKE_SW_NO_TAR=1 \
   "$bench" --machine fake/m10 --warmup 0 --repeat 1 --transfer-mode bulk --out "$case10/out.jsonl" >"$case10/stdout.log" 2>&1 || status=$?
 if [[ "$status" -ne 0 && $(fs_write_calls "$case10/calls.log") -eq 0 ]] \
-  && jq -e '.passed == false and (.notes | contains("seed:bulk"))' "$case10/out.jsonl" >/dev/null; then
-  pass "--transfer-mode bulk fails on a machine without tar and does not fall back"
+  && jq -e '.passed == false and (.notes | contains("failed seed:bulk")) and (.notes | contains("skipped"))
+    and (.notes | contains("read_many")) and (.step_ms | has("outline") | not) and (.step_ms | has("mcp_discover"))' "$case10/out.jsonl" >/dev/null \
+  && ! grep -q '^fs outline ' "$case10/calls.log" && grep -q 'rm -rf' "$case10/calls.log"; then
+  pass "--transfer-mode bulk fails on a machine without tar, skips the root's probes and still cleans up"
 else
   cat "$case10/stdout.log" >&2
   fail "case10 expected a recorded seed:bulk failure (status=$status)"
@@ -388,6 +398,31 @@ if [[ "$status" -ne 0 ]] && jq -e '.passed == false and (.notes | contains("fail
 else
   cat "$case12/stdout.log" >&2
   fail "case12 expected a recorded read_many failure (status=$status)"
+fi
+
+# Case 13: the right sha256 over the wrong bytes fails read_many too.
+case13="$tmp_root/case13"
+mkdir -p "$case13"
+status=0
+SOMEWHERE_BIN="$fake_sw" FAKE_SW_LOG="$case13/calls.log" FAKE_SW_WRONG_CONTENT=1 \
+  "$bench" --machine fake/m13 --warmup 0 --repeat 1 --out "$case13/out.jsonl" >"$case13/stdout.log" 2>&1 || status=$?
+if [[ "$status" -ne 0 ]] && jq -e '.passed == false and (.notes | contains("failed read_many"))' "$case13/out.jsonl" >/dev/null; then
+  pass "a batched read with the right sha256 over the wrong content fails read_many"
+else
+  cat "$case13/stdout.log" >&2
+  fail "case13 expected a recorded read_many failure (status=$status)"
+fi
+
+# Case 14: a warning on stderr beside a correct answer does not fail read_many.
+case14="$tmp_root/case14"
+mkdir -p "$case14"
+if SOMEWHERE_BIN="$fake_sw" FAKE_SW_LOG="$case14/calls.log" FAKE_SW_STDERR_WARNING=1 \
+  "$bench" --machine fake/m14 --warmup 0 --repeat 1 --out "$case14/out.jsonl" >"$case14/stdout.log" 2>&1 \
+  && jq -e '.passed == true and (.step_ms | has("read_many"))' "$case14/out.jsonl" >/dev/null; then
+  pass "a stderr warning beside a correct batched read does not fail read_many"
+else
+  cat "$case14/stdout.log" >&2
+  fail "case14 expected read_many to pass with a stderr warning"
 fi
 
 echo "tier0-workspace-bench_test: $passed passed, $failed failed"
