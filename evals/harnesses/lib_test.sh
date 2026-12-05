@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Hermetic self-tests for evals/harnesses/{lib,claude-mcp,host-baseline}.sh.
+# Hermetic self-tests for evals/harnesses/{lib,claude-mcp,opencode-mcp,host-baseline}.sh.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -113,5 +113,31 @@ jq -e '
   and .items == 9
 ' "$tmp/opencode.metrics.json" >/dev/null || { echo "FAIL: opencode metrics mismatch:" >&2; cat "$tmp/opencode.metrics.json" >&2; exit 1; }
 [[ "$(cat "$tmp/opencode.answer.md")" == $'Fixed all three.\nSuite: 19 pass.' ]] || { echo "FAIL: opencode answer is not the last message only:" >&2; cat "$tmp/opencode.answer.md" >&2; exit 1; }
+
+# 6. opencode-mcp.sh --smoke checks its programs and runs nothing.
+OPENCODE=true SOMEWHERE_BIN=true "$here/opencode-mcp.sh" --smoke >/dev/null || { echo "FAIL: opencode-mcp --smoke with programs present" >&2; exit 1; }
+if OPENCODE="$tmp/no-such-opencode" "$here/opencode-mcp.sh" --smoke 2>/dev/null; then
+  echo "FAIL: opencode-mcp --smoke passed without opencode" >&2; exit 1
+fi
+
+# 7. opencode-mcp.sh --dry-run prints the command, runs nothing, and writes a per-run config that
+#    denies every tool but the sw server's and replaces the global config directory.
+printf '#!/bin/sh\ntouch "%s/opencode-ran"\n' "$tmp" >"$tmp/fake-opencode"
+chmod +x "$tmp/fake-opencode"
+oc_dry=$(OPENCODE="$tmp/fake-opencode" "$here/opencode-mcp.sh" --task "$task_dir" --machine firecracker/test --root forge-eval/t --out "$tmp/oc-dry" --dry-run)
+[[ ! -e "$tmp/opencode-ran" && ! -e "$tmp/oc-dry/transcript.jsonl" ]] || { echo "FAIL: opencode-mcp --dry-run ran the agent" >&2; exit 1; }
+for want in "[dry-run]" "--standalone" "OPENCODE_CONFIG_DIR=$tmp/oc-dry/opencode-config" "OPENCODE_DISABLE_PROJECT_CONFIG=1" \
+  "OPENCODE_DISABLE_CLAUDE_CODE=1" "-u OPENCODE_CONFIG " "-m opencode-go/deepseek-v4.1-flash#high" "cd $tmp/oc-dry/opencode-work"; do
+  [[ "$oc_dry" == *"$want"* ]] || { echo "FAIL: opencode-mcp --dry-run is missing '$want': $oc_dry" >&2; exit 1; }
+done
+jq -e '
+  .permissions == [{action: "*", resource: "*", effect: "deny"}, {action: "sw_*", resource: "*", effect: "allow"}]
+  and (.mcp.servers | keys) == ["sw"]
+  and .mcp.servers.sw.command[1:] == ["mcp", "serve", "--profile", "coding"]
+  and .mcp.servers.sw.timeout.execution == 600000
+' "$tmp/oc-dry/opencode-config/opencode.json" >/dev/null || { echo "FAIL: opencode-mcp per-run config does not isolate host tools:" >&2; cat "$tmp/oc-dry/opencode-config/opencode.json" >&2; exit 1; }
+[[ -z "$(ls -A "$tmp/oc-dry/opencode-work")" ]] || { echo "FAIL: opencode-mcp working directory is not empty" >&2; exit 1; }
+oc_plain=$(OPENCODE_VARIANT='' OPENCODE="$tmp/fake-opencode" "$here/opencode-mcp.sh" --task "$task_dir" --machine firecracker/test --root forge-eval/t --out "$tmp/oc-dry2" --model mistral/deepseek-v4-1-flash-1017 --dry-run)
+[[ "$oc_plain" == *"-m mistral/deepseek-v4-1-flash-1017 "* ]] || { echo "FAIL: opencode-mcp appended a variant when OPENCODE_VARIANT is empty: $oc_plain" >&2; exit 1; }
 
 echo "harnesses/lib_test.sh: OK"

@@ -7,6 +7,7 @@ it. An adapter never grades and never writes a scorecard row.
 | Adapter | Agent | Surface | Reaches the code through |
 | --- | --- | --- | --- |
 | `claude-mcp.sh` | Claude Code (`claude -p`), `claude-opus-5-5` by default | `mcp` | `sw mcp serve`, with only the `mcp__sw__workspace_*` tools allowed |
+| `opencode-mcp.sh` | OpenCode (`opencode run`), `opencode-go/deepseek-v4.1-flash` at variant `high` by default | `mcp` | `sw mcp serve`, with every tool denied but `sw_*` and the global OpenCode config replaced |
 | `antigravity-cli.sh` | Antigravity, `gemini-4-neon` by default | `cli` | `sw fs <verb> <machine> --root <dir>` |
 | `host-baseline.sh` | Claude Code on a local copy | `host` | native Read, Edit, Grep and Bash: the Direct Host ceiling |
 
@@ -40,6 +41,17 @@ The Claude adapters derive `metrics.json` from the stream-json transcript (`lib.
 first-try patches, tokens and the reported cost. These are readings of the transcript, not
 measurements of the machine; the comment on `claude_stream_metrics` says how each is counted.
 
+`opencode-mcp.sh` runs `opencode --standalone run --format json`, so the per-run environment
+reaches a private server rather than the background service. `OPENCODE_CONFIG_DIR` points at a
+per-run `opencode-config/` that replaces `~/.config/opencode`: its `opencode.json` denies every
+tool, then allows `sw_*` from the one `sw` MCP server. `OPENCODE_DISABLE_PROJECT_CONFIG` and
+`OPENCODE_DISABLE_CLAUDE_CODE` keep project and Claude Code instructions out, and the agent
+starts in an empty `opencode-work/`. Provider auth stays in OpenCode's data directory. OpenCode
+2.4.1 still registers its `skill` tool; it lists no skills and refuses every call. Set
+`OPENCODE_VARIANT` to change the reasoning variant, or to empty for the model's default.
+`opencode_stream_metrics` reads the same `metrics.json` keys from its JSONL stream; its comment
+says how tokens, cost and `llm_thinking_ms` are counted.
+
 The Antigravity CLI's flags change between builds, and some builds open the desktop app on
 any flag, so `antigravity-cli.sh` never probes it. Its invocation is the template in
 `ANTIGRAVITY_CMD`, run with `sh -c` and given `PROMPT_FILE`, `MODEL` and `OUT_DIR`. The
@@ -48,6 +60,6 @@ the installed version before a live run.
 
 ## Add an adapter
 
-Copy `host-baseline.sh` or `claude-mcp.sh`, keep the contract above, source `lib.sh` for the
+Copy `host-baseline.sh`, `claude-mcp.sh` or `opencode-mcp.sh`, keep the contract above, source `lib.sh` for the
 argument parsing, support `--dry-run` and `--smoke`, keep it `shellcheck`-clean, and add a case
 for it in `scripts/run-task.sh`.
