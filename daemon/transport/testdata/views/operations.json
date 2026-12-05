@@ -1,0 +1,153 @@
+{
+ "arguments": {
+  "after_seq": 0,
+  "has_more": true,
+  "scan_cursor": "dmn_01JBQ8M7A4C6E8G0J274N6Q8S0:60:5092",
+  "scan_seq": 5092
+ },
+ "budget": {
+  "bytes": 8192,
+  "rows": 3
+ },
+ "contract_version": 9,
+ "coverage": [
+  {
+   "complete": false,
+   "detail": "scanned through seq 5092; pass after_seq=5092 to continue",
+   "freshness": "current",
+   "source": "kernel:dmn_01JBQ8M7A4C6E8G0J274N6Q8S0",
+   "status": "checked"
+  }
+ ],
+ "cursor": "dmn_01JBQ8M7A4C6E8G0J274N6Q8S0:60:691166",
+ "fold": "sha256:ec255175016667b153d3a9c229f3f826ae79cb4a9a520af9be32310b4273e2e5",
+ "omissions": {
+  "bytes": 0,
+  "rows": 0
+ },
+ "rows": [
+  {
+   "cancel_requested": false,
+   "capability": "kernel.module.start.v1",
+   "children": [],
+   "compensation": null,
+   "context": "work",
+   "cursor": "dmn_01JBQ8M7A4C6E8G0J274N6Q8S0:60:4873",
+   "effect": "idempotent_write",
+   "id": "op_01M8Q8MJP76WPWN6T3SGV6XAYQ",
+   "key": "cli-01M8Q8MJNY2AWJTBJRHR2T5R73",
+   "leases": [],
+   "notes": 0,
+   "owner": null,
+   "parent": null,
+   "pinned": {
+    "bundle": "sha256:02984c4c8979307e6d29c09a6a2a9ed96bc6b7d11c6abc5b4c0a688681c29412",
+    "configuration": 1,
+    "contract": 9,
+    "daemon_epoch": 4,
+    "policy": "sha256:3885bc45565659c19eea23a1844b34f45cf26be347d19bf80d6662eb88929624",
+    "recovery": "sha256:f63d26bd3190e4063d085a9e0cb659ea2db1b9c333955722da632640bab6065b",
+    "registry": 1,
+    "schema_in": "sha256:8cd2feab6d13716dc334427518a876c69c7daf53938a939e0d6ae4fb6c37ae13",
+    "schema_out": "sha256:caca4a6a35da5c47fc46e801b3f1e597e8ddc96067223ecf22a7b9af3745a9f1"
+   },
+   "principal": "dmn_01JBQ8M7A4C6E8G0J274N6Q8S0",
+   "restart_limit": 5,
+   "restarts": 0,
+   "result": {
+    "artifacts": [],
+    "module": {
+     "bundle": "work-pack",
+     "digest": "sha256:8dc268b46213c24f5235bf3b7fd6f025141709b0aea08bc3f46dce0afd3aace8",
+     "host": "subprocess",
+     "state": "ready",
+     "version": "0.1.0"
+    },
+    "state": "succeeded",
+    "summary": "work-pack is ready."
+   },
+   "seq": 4873,
+   "state": "succeeded",
+   "waiting": null
+  },
+  {
+   "cancel_requested": false,
+   "capability": "tickets.resolve.v1",
+   "children": [],
+   "compensation": null,
+   "context": "work",
+   "cursor": "dmn_01JBQ8M7A4C6E8G0J274N6Q8S0:60:4880",
+   "effect": "repeatable_read",
+   "id": "op_01M8Q8MKAZWAYX0AEZFRFETK6N",
+   "key": "cli-01M8Q8MJNY2AWJTBJRHR2T5R80",
+   "leases": [],
+   "notes": 0,
+   "owner": null,
+   "parent": null,
+   "pinned": {
+    "bundle": "sha256:02984c4c8979307e6d29c09a6a2a9ed96bc6b7d11c6abc5b4c0a688681c29412",
+    "configuration": 1,
+    "contract": 9,
+    "daemon_epoch": 4,
+    "policy": "sha256:3885bc45565659c19eea23a1844b34f45cf26be347d19bf80d6662eb88929624",
+    "recovery": "sha256:f63d26bd3190e4063d085a9e0cb659ea2db1b9c333955722da632640bab6065b",
+    "registry": 1,
+    "schema_in": "sha256:8cd2feab6d13716dc334427518a876c69c7daf53938a939e0d6ae4fb6c37ae13",
+    "schema_out": "sha256:caca4a6a35da5c47fc46e801b3f1e597e8ddc96067223ecf22a7b9af3745a9f1"
+   },
+   "principal": "person@devbox-linux",
+   "restart_limit": 5,
+   "restarts": 0,
+   "result": {
+    "artifacts": [],
+    "cached": false,
+    "reference": {
+     "canonical": "tracker:INT-9303",
+     "id": "INT-9303",
+     "source": "tracker"
+    },
+    "state": "succeeded",
+    "summary": "Resolved tracker:INT-9303.",
+    "url": "https://tracker.example/issue/INT-9303"
+   },
+   "seq": 4880,
+   "state": "succeeded",
+   "waiting": null
+  },
+  {
+   "cancel_requested": true,
+   "capability": "machine.create.v1",
+   "children": [
+    "op_01M8Q8NGFRS32XZQ1Q2VJCF4N0"
+   ],
+   "compensation": null,
+   "context": "work",
+   "cursor": "dmn_01JBQ8M7A4C6E8G0J274N6Q8S0:60:5092",
+   "effect": "idempotent_write",
+   "id": "op_01M8Q8NGFRS32XZQ1Q2VJCF4MZ",
+   "key": "cli-01M8Q8MJNY2AWJTBJRHR2T5R92",
+   "leases": [],
+   "notes": 0,
+   "owner": null,
+   "parent": null,
+   "pinned": {},
+   "principal": "person@devbox-linux",
+   "restart_limit": 5,
+   "restarts": 0,
+   "result": {
+    "artifacts": [],
+    "error": {
+     "code": "failed",
+     "message": "cancelled",
+     "reason": "SW_CANCELLED"
+    },
+    "state": "cancelled",
+    "summary": "cancelled"
+   },
+   "seq": 5092,
+   "state": "cancelled",
+   "waiting": null
+  }
+ ],
+ "view": "operations"
+}

@@ -1,0 +1,110 @@
+{
+ "budget": {
+  "bytes": 8192,
+  "rows": 100
+ },
+ "contract_version": 9,
+ "coverage": [
+  {
+   "complete": true,
+   "freshness": "current",
+   "observed_at": "2026-12-05T15:47:10.59Z",
+   "received_at": "2026-12-05T15:47:10.59Z",
+   "source": "providers",
+   "status": "checked"
+  }
+ ],
+ "cursor": "dmn_01JBQ8M7A4C6E8G0J274N6Q8S0:60:691166",
+ "fold": "sha256:fa1f0cf2140d680caa29c847c4d541be1a21614af75de547f87d00ccbdee2a45",
+ "omissions": {
+  "bytes": 0,
+  "rows": 0
+ },
+ "rows": [
+  {
+   "active_pools": [
+    {
+     "available_mib": 14867,
+     "billing_model": "local_free",
+     "kind": "firecracker",
+     "owner": "local",
+     "pool": "local",
+     "profiles": [
+      {
+       "id": "local",
+       "mem_mib": 61031
+      }
+     ],
+     "residency": "local",
+     "running": "1"
+    },
+    {
+     "account_scope": "4f0c9a7e2b1d8e6f3a5c7b9d0e2f4a6c8b0d2e4f6a8c0b2d4e6f8a0c2b4d6e8f",
+     "allowance_limit_usd": 20,
+     "allowance_remaining_usd": 18.8,
+     "billing_model": "included_pool",
+     "kind": "boat",
+     "owner": "local",
+     "pool": "boat",
+     "profiles": [
+      {
+       "id": "boat-dev",
+       "mem_mib": 32768,
+       "tags": [
+        "rust"
+       ],
+       "usd_h": 0.036
+      }
+     ],
+     "residency": "us",
+     "running": "0/100",
+     "starts_24h": "86/200"
+    }
+   ],
+   "alerts": [
+    "SW_BILLING_UNMANAGEABLE: scaleway"
+   ],
+   "host": {
+    "active_heavy_jobs": 0,
+    "band": "quiet",
+    "cpu_load_ratio": 0.44,
+    "mem_available_mib": 14867,
+    "mem_total_mib": 61031
+   },
+   "next_actions": [
+    {
+     "capability": "compute.advise.v1",
+     "when": "Decide local vs remote"
+    },
+    {
+     "capability": "placement.plan.v1",
+     "when": "Compare PAYG or residency"
+    },
+    {
+     "capability": "sw dev up --provider <instance> && sw dev run -- <cmd> && sw dev down",
+     "when": "Sync local git checkout remotely"
+    },
+    {
+     "capability": "sw offload run",
+     "when": "Self-contained or workloads.yaml (policy-gated)"
+    }
+   ],
+   "payg_summary": {
+    "count": 2,
+    "instances": [
+     "daytona ($0.07/h, eu)",
+     "modal ($0.17/h, us)"
+    ],
+    "note": "User approval required before PAYG spend; inspect placement.plan.v1."
+   },
+   "policy": {
+    "auto_offload_tiers": [
+     "included_pool"
+    ],
+    "payg_requires_approval": true,
+    "write_approval": "daemon_policy"
+   }
+  }
+ ],
+ "view": "compute-brief"
+}

@@ -691,20 +691,14 @@ async fn the_coding_profile_lists_the_workspace_verbs_on_one_page_with_coding_in
         "coding"
     );
 
-    // Under coding, workspace.* tools omit outputSchema while view.read retains it.
+    // Under coding, workspace.* tools and view.read omit outputSchema: their results carry
+    // no structuredContent.
     for tool in coding["result"]["tools"].as_array().expect("tools") {
         let name = tool["name"].as_str().expect("name");
-        if name == "view.read" {
-            assert!(
-                tool.get("outputSchema").is_some(),
-                "view.read must keep outputSchema under coding: {tool}"
-            );
-        } else {
-            assert!(
-                tool.get("outputSchema").is_none(),
-                "{name} must omit outputSchema under coding: {tool}"
-            );
-        }
+        assert!(
+            tool.get("outputSchema").is_none(),
+            "{name} must omit outputSchema under coding: {tool}"
+        );
     }
 
     // The whole registry lists more, the kernel's tools among them.

@@ -423,7 +423,7 @@ impl Mcp {
         let mut tools: Vec<Value> = Vec::new();
         let mut used = 0;
         if offset == 0 {
-            let lead = self.view_tool().await?;
+            let lead = self.view_tool(r.profile).await?;
             used += lead.to_string().len();
             tools.push(lead);
         }
@@ -516,7 +516,7 @@ impl Mcp {
         let mut read_at = None;
         if offset == 0 {
             if profile.lists(super::read::VIEW_TOOL) {
-                tools.push(self.view_tool().await?);
+                tools.push(self.view_tool(profile).await?);
             }
             let mut page = self.registry_page(r, 0, PAGE).await?;
             let cursor = page.cursor;

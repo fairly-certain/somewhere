@@ -62,6 +62,7 @@ mod results;
 mod schema;
 mod tasks;
 mod tools;
+mod view_text;
 mod workspace_text;
 
 pub use profile::Profile;

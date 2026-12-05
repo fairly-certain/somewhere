@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 use sw_kernel::{Budget, Refusal};
 
-use super::{META_ERROR, Mcp, Request, RpcError, text_of};
+use super::{META_ERROR, Mcp, Profile, Request, RpcError, text_of, view_text};
 use crate::views::{self, Query};
 
 /// The tool's name. A client spells it with its server's prefix, as opencode's
@@ -92,8 +92,9 @@ impl Mcp {
     /// The View tool, listed first: a short description, the Views the daemon serves with
     /// the arguments each requires in brackets, and the View page as its output. The names
     /// are a description rather than an enumeration, so a `sw://` URI a hint names reads
-    /// too.
-    pub(super) async fn view_tool(&self) -> Result<Value, RpcError> {
+    /// too. Under `Profile::Coding` the tool declares no output schema, as its results carry
+    /// no structured content.
+    pub(super) async fn view_tool(&self, profile: Profile) -> Result<Value, RpcError> {
         let names: Vec<String> = self
             .views()
             .await?
@@ -109,7 +110,7 @@ impl Mcp {
                 }
             })
             .collect();
-        Ok(json!({
+        let mut tool = json!({
             "name": VIEW_TOOL,
             "description": "Read a Somewhere View (such as machines or facts) or a retained evidence artifact via sw://evidence/<ref>. describe: true answers a View's arguments and row shape.",
             "inputSchema": {
@@ -131,7 +132,13 @@ impl Mcp {
                 },
             },
             "annotations": {"readOnlyHint": true},
-        }))
+        });
+        if view_text::omits_structured(profile)
+            && let Some(members) = tool.as_object_mut()
+        {
+            members.remove("outputSchema");
+        }
+        Ok(tool)
     }
 
     /// `tools/call` of the View tool: a page of the View, or its description. An unknown
@@ -150,7 +157,7 @@ impl Mcp {
         };
         Ok(match call {
             ViewCall::Read(query) => match self.read_view(r, query).await {
-                Ok(page) => self.read_result(&page),
+                Ok(page) => self.read_result(&page, r.profile),
                 Err(error) => error,
             },
             ViewCall::Describe(query) => self.describe_view(r, query).await,
@@ -270,7 +277,7 @@ impl Mcp {
             // The kernel's refusal of the read names the nearest View and every View's
             // arguments.
             return match self.read_view(r, query).await {
-                Ok(page) => self.read_result(&page),
+                Ok(page) => self.read_result(&page, r.profile),
                 Err(error) => error,
             };
         };
@@ -332,39 +339,56 @@ impl Mcp {
                 text.push_str(&why);
             }
         }
-        self.answer_view(ViewAnswer::Described, text, structured)
+        self.answer_view(ViewAnswer::Described, text, structured, r.profile)
     }
 
     /// A page as the tool's result: the View, how many rows and how to read on, then the
-    /// page itself.
-    fn read_result(&self, page: &Value) -> Value {
-        let name = page[VIEW].as_str().unwrap_or_default();
-        let rows = page["rows"].as_array().map_or(0, Vec::len);
-        let mut text = format!("The {name} View, {rows} rows");
-        if let Some(cursor) = page
-            .pointer("/omissions/continuation")
-            .and_then(Value::as_str)
-        {
-            text.push_str(&format!(
-                "; more follow: read on with \"arguments\": {{\"cursor\": \"{cursor}\"}}"
-            ));
-        }
-        text.push_str(".\n");
-        text.push_str(&page.to_string());
-        self.answer_view(ViewAnswer::Read, text, page.clone())
+    /// page itself; under `Profile::Coding`, a View `view_text` renders reads as its plain
+    /// text instead.
+    fn read_result(&self, page: &Value, profile: Profile) -> Value {
+        let mut meta = Map::new();
+        meta.insert(META_VIEW.into(), json!(ViewAnswer::Read.as_str()));
+        read_answer(page, profile, self.meta(meta))
     }
 
-    fn answer_view(&self, answer: ViewAnswer, text: String, structured: Value) -> Value {
+    fn answer_view(
+        &self,
+        answer: ViewAnswer,
+        text: String,
+        structured: Value,
+        profile: Profile,
+    ) -> Value {
         let mut meta = Map::new();
         meta.insert(META_VIEW.into(), json!(answer.as_str()));
-        json!({
-            "resultType": "complete",
-            "isError": false,
-            "structuredContent": structured,
-            "content": [{"type": "text", "text": text}],
-            "_meta": self.meta(meta),
-        })
+        view_answer(text, structured, profile, self.meta(meta))
     }
+}
+
+/// A page as the View tool's answer, with `meta` as its `_meta`.
+pub(super) fn read_answer(page: &Value, profile: Profile, meta: Value) -> Value {
+    let rendered = view_text::omits_structured(profile)
+        .then(|| view_text::render(page))
+        .flatten();
+    let text = rendered.unwrap_or_else(|| format!("{}\n{page}", view_text::header(page)));
+    view_answer(text, page.clone(), profile, meta)
+}
+
+/// A View tool answer: the text, and the structured content unless `profile` omits it, as
+/// the coding profile does so that a model pays for the page once.
+fn view_answer(text: String, structured: Value, profile: Profile, meta: Value) -> Value {
+    let mut out = json!({
+        "resultType": "complete",
+        "isError": false,
+        "structuredContent": structured,
+        "content": [{"type": "text", "text": text}],
+        "_meta": meta,
+    });
+    if view_text::omits_structured(profile)
+        && let Some(members) = out.as_object_mut()
+    {
+        members.remove("structuredContent");
+    }
+    out
 }
 
 /// A read the tool could not make, as a tool execution error: text naming the next action

@@ -1,0 +1,448 @@
+{
+ "budget": {
+  "bytes": 32768,
+  "rows": 4
+ },
+ "contract_version": 9,
+ "coverage": [
+  {
+   "complete": true,
+   "freshness": "current",
+   "observed_at": "2026-12-05T15:46:57.799Z",
+   "received_at": "2026-12-05T15:46:57.799Z",
+   "source": "local",
+   "status": "checked"
+  },
+  {
+   "complete": true,
+   "freshness": "current",
+   "observed_at": "2026-12-05T15:47:09.355Z",
+   "received_at": "2026-12-05T15:47:09.355Z",
+   "source": "boat",
+   "status": "checked"
+  },
+  {
+   "complete": false,
+   "detail": "modal API timed out",
+   "freshness": "stale",
+   "observed_at": "2026-12-05T15:40:00Z",
+   "received_at": "2026-12-05T15:40:00Z",
+   "source": "modal",
+   "status": "unreachable"
+  }
+ ],
+ "cursor": "dmn_01JBQ8M7A4C6E8G0J274N6Q8S0:60:691166",
+ "fold": "sha256:a15c749d4b8dff423329fd6cec7d5f65cb476a005a88c34c8a4783ae904a4b2c",
+ "omissions": {
+  "bytes": 7581,
+  "continuation": "dmn_01JBQ8M7A4C6E8G0J274N6Q8S0:60:691166+4",
+  "rows": 3
+ },
+ "rows": [
+  {
+   "changes": 996,
+   "current": {
+    "address": "172.30.240.4",
+    "can_sleep": false,
+    "can_wake": true,
+    "external_id": "562f843950cba728c71f52cf297deb68",
+    "fleet": {
+     "clone_source": {
+      "bootstrap_image_sha256": "de7736fe8316d8aa464a101776f90e7336f132c64bdf7e5407abedbe2202ba52",
+      "candidate_id": "a75d52f8d1294bd6d20cb82b48ecb2eb",
+      "generation_id": "0b25aa13cb70764f8e481dd5042dd4d6",
+      "publication_id": "00ea958bee6bfc87d19a1e07f11c1034",
+      "seal_id": "21ad9c707e6109196a6b6a2c80734389"
+     },
+     "name": "int-9301",
+     "provider": "firecracker",
+     "state": "stopped",
+     "ticket": "INT-9301"
+    },
+    "host": "devbox-linux",
+    "machine": "firecracker/int-9301",
+    "memory_mib": 12288,
+    "metadata": {
+     "sw.attempt": "c25689381ca0cded7397e382e30fd251",
+     "sw.managed": "true",
+     "sw.reap_action": "stop"
+    },
+    "observed": "stopped",
+    "platform": "linux-amd64",
+    "provenance": {
+     "bootstrap_image_sha256": "de7736fe8316d8aa464a101776f90e7336f132c64bdf7e5407abedbe2202ba52",
+     "candidate_id": "a75d52f8d1294bd6d20cb82b48ecb2eb",
+     "generation_id": "0b25aa13cb70764f8e481dd5042dd4d6",
+     "kind": "published_clone",
+     "publication_id": "00ea958bee6bfc87d19a1e07f11c1034",
+     "seal_id": "21ad9c707e6109196a6b6a2c80734389"
+    },
+    "provider_instance": "local",
+    "resource": {
+     "generation": 1796227517163,
+     "id": "res_firecracker_int-9301"
+    }
+   },
+   "freshness": "current",
+   "key": "res_firecracker_int-9301",
+   "last_seen": "2026-12-05T15:47:10.708Z",
+   "observed_at": "2026-12-05T15:46:57.799Z",
+   "origin": "dmn_01JBQ8M7A4C6E8G0J274N6Q8S0",
+   "owner": "dmn_01JBQ8M7A4C6E8G0J274N6Q8S0",
+   "owner_freshness": "current",
+   "previous": {
+    "address": "172.30.240.4",
+    "can_sleep": false,
+    "can_wake": true,
+    "external_id": "562f843950cba728c71f52cf297deb68",
+    "fleet": {
+     "clone_source": {
+      "bootstrap_image_sha256": "de7736fe8316d8aa464a101776f90e7336f132c64bdf7e5407abedbe2202ba52",
+      "candidate_id": "a75d52f8d1294bd6d20cb82b48ecb2eb",
+      "generation_id": "0b25aa13cb70764f8e481dd5042dd4d6",
+      "publication_id": "00ea958bee6bfc87d19a1e07f11c1034",
+      "seal_id": "21ad9c707e6109196a6b6a2c80734389"
+     },
+     "idle_since": "2026-12-01T13:32:13.753887275Z",
+     "name": "int-9301",
+     "provider": "firecracker",
+     "state": "running",
+     "ticket": "INT-9301"
+    },
+    "host": "devbox-linux",
+    "machine": "firecracker/int-9301",
+    "memory_mib": 12288,
+    "metadata": {
+     "sw.attempt": "c25689381ca0cded7397e382e30fd251",
+     "sw.managed": "true",
+     "sw.reap_action": "stop"
+    },
+    "observed": "running",
+    "platform": "linux-amd64",
+    "provenance": {
+     "bootstrap_image_sha256": "de7736fe8316d8aa464a101776f90e7336f132c64bdf7e5407abedbe2202ba52",
+     "candidate_id": "a75d52f8d1294bd6d20cb82b48ecb2eb",
+     "generation_id": "0b25aa13cb70764f8e481dd5042dd4d6",
+     "kind": "published_clone",
+     "publication_id": "00ea958bee6bfc87d19a1e07f11c1034",
+     "seal_id": "21ad9c707e6109196a6b6a2c80734389"
+    },
+    "provider_instance": "local",
+    "resource": {
+     "generation": 1796171502768,
+     "id": "res_firecracker_int-9301"
+    }
+   },
+   "reachable": true,
+   "received_at": "2026-12-05T15:46:57.799Z",
+   "runs": 3329,
+   "source": "local"
+  },
+  {
+   "changes": 996,
+   "current": {
+    "address": "172.30.240.5",
+    "can_sleep": false,
+    "can_wake": true,
+    "context": "work",
+    "external_id": "562f843950cba728c71f52cf297deb68",
+    "fleet": {
+     "clone_source": {
+      "bootstrap_image_sha256": "de7736fe8316d8aa464a101776f90e7336f132c64bdf7e5407abedbe2202ba52",
+      "candidate_id": "a75d52f8d1294bd6d20cb82b48ecb2eb",
+      "generation_id": "0b25aa13cb70764f8e481dd5042dd4d6",
+      "publication_id": "00ea958bee6bfc87d19a1e07f11c1034",
+      "seal_id": "21ad9c707e6109196a6b6a2c80734389"
+     },
+     "name": "int-9302",
+     "provider": "firecracker",
+     "state": "stopped",
+     "ticket": "INT-9302"
+    },
+    "host": "devbox-linux",
+    "machine": "firecracker/int-9302",
+    "memory_mib": 12288,
+    "metadata": {
+     "context": "work",
+     "sw.attempt": "c25689381ca0cded7397e382e30fd251",
+     "sw.context": "work",
+     "sw.managed": "true",
+     "sw.reap_action": "stop"
+    },
+    "observed": "stopped",
+    "platform": "linux-amd64",
+    "provenance": {
+     "bootstrap_image_sha256": "de7736fe8316d8aa464a101776f90e7336f132c64bdf7e5407abedbe2202ba52",
+     "candidate_id": "a75d52f8d1294bd6d20cb82b48ecb2eb",
+     "generation_id": "0b25aa13cb70764f8e481dd5042dd4d6",
+     "kind": "published_clone",
+     "publication_id": "00ea958bee6bfc87d19a1e07f11c1034",
+     "seal_id": "21ad9c707e6109196a6b6a2c80734389"
+    },
+    "provider_instance": "local",
+    "resource": {
+     "generation": 1796227517163,
+     "id": "res_firecracker_int-9302"
+    }
+   },
+   "freshness": "current",
+   "key": "res_firecracker_int-9302",
+   "last_seen": "2026-12-05T15:47:10.708Z",
+   "observed_at": "2026-12-05T15:46:57.799Z",
+   "origin": "dmn_01JBQ8M7A4C6E8G0J274N6Q8S0",
+   "owner": "dmn_01JBQ8M7A4C6E8G0J274N6Q8S0",
+   "owner_freshness": "current",
+   "previous": {
+    "address": "172.30.240.5",
+    "can_sleep": false,
+    "can_wake": true,
+    "context": "work",
+    "external_id": "562f843950cba728c71f52cf297deb68",
+    "fleet": {
+     "clone_source": {
+      "bootstrap_image_sha256": "de7736fe8316d8aa464a101776f90e7336f132c64bdf7e5407abedbe2202ba52",
+      "candidate_id": "a75d52f8d1294bd6d20cb82b48ecb2eb",
+      "generation_id": "0b25aa13cb70764f8e481dd5042dd4d6",
+      "publication_id": "00ea958bee6bfc87d19a1e07f11c1034",
+      "seal_id": "21ad9c707e6109196a6b6a2c80734389"
+     },
+     "idle_since": "2026-12-01T13:40:01.311801884Z",
+     "name": "int-9302",
+     "provider": "firecracker",
+     "state": "running",
+     "ticket": "INT-9302"
+    },
+    "host": "devbox-linux",
+    "machine": "firecracker/int-9302",
+    "memory_mib": 12288,
+    "metadata": {
+     "context": "work",
+     "sw.attempt": "c25689381ca0cded7397e382e30fd251",
+     "sw.context": "work",
+     "sw.managed": "true",
+     "sw.reap_action": "stop"
+    },
+    "observed": "running",
+    "platform": "linux-amd64",
+    "provenance": {
+     "bootstrap_image_sha256": "de7736fe8316d8aa464a101776f90e7336f132c64bdf7e5407abedbe2202ba52",
+     "candidate_id": "a75d52f8d1294bd6d20cb82b48ecb2eb",
+     "generation_id": "0b25aa13cb70764f8e481dd5042dd4d6",
+     "kind": "published_clone",
+     "publication_id": "00ea958bee6bfc87d19a1e07f11c1034",
+     "seal_id": "21ad9c707e6109196a6b6a2c80734389"
+    },
+    "provider_instance": "local",
+    "resource": {
+     "generation": 1796171502768,
+     "id": "res_firecracker_int-9302"
+    }
+   },
+   "reachable": true,
+   "received_at": "2026-12-05T15:46:57.799Z",
+   "runs": 3329,
+   "source": "local"
+  },
+  {
+   "changes": 996,
+   "current": {
+    "address": "172.30.240.6",
+    "can_sleep": true,
+    "can_wake": false,
+    "context": "work",
+    "external_id": "562f843950cba728c71f52cf297deb68",
+    "fleet": {
+     "clone_source": {
+      "bootstrap_image_sha256": "de7736fe8316d8aa464a101776f90e7336f132c64bdf7e5407abedbe2202ba52",
+      "candidate_id": "a75d52f8d1294bd6d20cb82b48ecb2eb",
+      "generation_id": "0b25aa13cb70764f8e481dd5042dd4d6",
+      "publication_id": "00ea958bee6bfc87d19a1e07f11c1034",
+      "seal_id": "21ad9c707e6109196a6b6a2c80734389"
+     },
+     "name": "int-9304",
+     "provider": "firecracker",
+     "state": "running",
+     "ticket": "INT-9304"
+    },
+    "host": "devbox-linux",
+    "machine": "firecracker/int-9304",
+    "memory_mib": 12288,
+    "metadata": {
+     "context": "work",
+     "sw.attempt": "c25689381ca0cded7397e382e30fd251",
+     "sw.context": "work",
+     "sw.managed": "true",
+     "sw.reap_action": "stop"
+    },
+    "observed": "running",
+    "platform": "linux-amd64",
+    "provenance": {
+     "bootstrap_image_sha256": "de7736fe8316d8aa464a101776f90e7336f132c64bdf7e5407abedbe2202ba52",
+     "candidate_id": "a75d52f8d1294bd6d20cb82b48ecb2eb",
+     "generation_id": "0b25aa13cb70764f8e481dd5042dd4d6",
+     "kind": "published_clone",
+     "publication_id": "00ea958bee6bfc87d19a1e07f11c1034",
+     "seal_id": "21ad9c707e6109196a6b6a2c80734389"
+    },
+    "provider_instance": "local",
+    "resource": {
+     "generation": 1796227517163,
+     "id": "res_firecracker_int-9304"
+    }
+   },
+   "freshness": "current",
+   "key": "res_firecracker_int-9304",
+   "last_seen": "2026-12-05T15:47:10.708Z",
+   "observed_at": "2026-12-05T15:46:57.799Z",
+   "origin": "dmn_01JBQ8M7A4C6E8G0J274N6Q8S0",
+   "owner": "dmn_01JBQ8M7A4C6E8G0J274N6Q8S0",
+   "owner_freshness": "current",
+   "previous": {
+    "address": "172.30.240.6",
+    "can_sleep": true,
+    "can_wake": false,
+    "context": "work",
+    "external_id": "562f843950cba728c71f52cf297deb68",
+    "fleet": {
+     "clone_source": {
+      "bootstrap_image_sha256": "de7736fe8316d8aa464a101776f90e7336f132c64bdf7e5407abedbe2202ba52",
+      "candidate_id": "a75d52f8d1294bd6d20cb82b48ecb2eb",
+      "generation_id": "0b25aa13cb70764f8e481dd5042dd4d6",
+      "publication_id": "00ea958bee6bfc87d19a1e07f11c1034",
+      "seal_id": "21ad9c707e6109196a6b6a2c80734389"
+     },
+     "name": "int-9304",
+     "provider": "firecracker",
+     "state": "running",
+     "ticket": "INT-9304"
+    },
+    "host": "devbox-linux",
+    "machine": "firecracker/int-9304",
+    "memory_mib": 12288,
+    "metadata": {
+     "context": "work",
+     "sw.attempt": "c25689381ca0cded7397e382e30fd251",
+     "sw.context": "work",
+     "sw.managed": "true",
+     "sw.reap_action": "stop"
+    },
+    "observed": "running",
+    "platform": "linux-amd64",
+    "provenance": {
+     "bootstrap_image_sha256": "de7736fe8316d8aa464a101776f90e7336f132c64bdf7e5407abedbe2202ba52",
+     "candidate_id": "a75d52f8d1294bd6d20cb82b48ecb2eb",
+     "generation_id": "0b25aa13cb70764f8e481dd5042dd4d6",
+     "kind": "published_clone",
+     "publication_id": "00ea958bee6bfc87d19a1e07f11c1034",
+     "seal_id": "21ad9c707e6109196a6b6a2c80734389"
+    },
+    "provider_instance": "local",
+    "resource": {
+     "generation": 1796171502768,
+     "id": "res_firecracker_int-9304"
+    }
+   },
+   "reachable": true,
+   "received_at": "2026-12-05T15:46:57.799Z",
+   "runs": 3329,
+   "source": "local"
+  },
+  {
+   "changes": 996,
+   "current": {
+    "address": "10.0.4.17",
+    "can_sleep": true,
+    "can_wake": false,
+    "external_id": "562f843950cba728c71f52cf297deb68",
+    "fleet": {
+     "clone_source": {
+      "bootstrap_image_sha256": "de7736fe8316d8aa464a101776f90e7336f132c64bdf7e5407abedbe2202ba52",
+      "candidate_id": "a75d52f8d1294bd6d20cb82b48ecb2eb",
+      "generation_id": "0b25aa13cb70764f8e481dd5042dd4d6",
+      "publication_id": "00ea958bee6bfc87d19a1e07f11c1034",
+      "seal_id": "21ad9c707e6109196a6b6a2c80734389"
+     },
+     "name": "dev-sandbox-7",
+     "provider": "boat",
+     "state": "running"
+    },
+    "host": "devbox-linux",
+    "machine": "boat/dev-sandbox-7",
+    "memory_mib": 12288,
+    "metadata": {
+     "sw.attempt": "c25689381ca0cded7397e382e30fd251",
+     "sw.managed": "true",
+     "sw.reap_action": "stop"
+    },
+    "observed": "running",
+    "platform": "linux-amd64",
+    "provenance": {
+     "bootstrap_image_sha256": "de7736fe8316d8aa464a101776f90e7336f132c64bdf7e5407abedbe2202ba52",
+     "candidate_id": "a75d52f8d1294bd6d20cb82b48ecb2eb",
+     "generation_id": "0b25aa13cb70764f8e481dd5042dd4d6",
+     "kind": "published_clone",
+     "publication_id": "00ea958bee6bfc87d19a1e07f11c1034",
+     "seal_id": "21ad9c707e6109196a6b6a2c80734389"
+    },
+    "provider_instance": "boat",
+    "resource": {
+     "generation": 1796227517163,
+     "id": "res_boat_dev-sandbox-7"
+    }
+   },
+   "freshness": "stale",
+   "key": "res_boat_dev-sandbox-7",
+   "last_seen": "2026-12-05T15:47:10.708Z",
+   "observed_at": "2026-12-05T15:46:57.799Z",
+   "origin": "dmn_01M8PEERZZ0000000000000000",
+   "owner": "dmn_01M8PEERZZ0000000000000000",
+   "owner_freshness": "current",
+   "previous": {
+    "address": "10.0.4.17",
+    "can_sleep": true,
+    "can_wake": false,
+    "external_id": "562f843950cba728c71f52cf297deb68",
+    "fleet": {
+     "clone_source": {
+      "bootstrap_image_sha256": "de7736fe8316d8aa464a101776f90e7336f132c64bdf7e5407abedbe2202ba52",
+      "candidate_id": "a75d52f8d1294bd6d20cb82b48ecb2eb",
+      "generation_id": "0b25aa13cb70764f8e481dd5042dd4d6",
+      "publication_id": "00ea958bee6bfc87d19a1e07f11c1034",
+      "seal_id": "21ad9c707e6109196a6b6a2c80734389"
+     },
+     "name": "dev-sandbox-7",
+     "provider": "boat",
+     "state": "starting"
+    },
+    "host": "devbox-linux",
+    "machine": "boat/dev-sandbox-7",
+    "memory_mib": 12288,
+    "metadata": {
+     "sw.attempt": "c25689381ca0cded7397e382e30fd251",
+     "sw.managed": "true",
+     "sw.reap_action": "stop"
+    },
+    "observed": "starting",
+    "platform": "linux-amd64",
+    "provenance": {
+     "bootstrap_image_sha256": "de7736fe8316d8aa464a101776f90e7336f132c64bdf7e5407abedbe2202ba52",
+     "candidate_id": "a75d52f8d1294bd6d20cb82b48ecb2eb",
+     "generation_id": "0b25aa13cb70764f8e481dd5042dd4d6",
+     "kind": "published_clone",
+     "publication_id": "00ea958bee6bfc87d19a1e07f11c1034",
+     "seal_id": "21ad9c707e6109196a6b6a2c80734389"
+    },
+    "provider_instance": "boat",
+    "resource": {
+     "generation": 1796171502768,
+     "id": "res_boat_dev-sandbox-7"
+    }
+   },
+   "reachable": false,
+   "received_at": "2026-12-05T15:46:57.799Z",
+   "runs": 3329,
+   "source": "boat"
+  }
+ ],
+ "view": "machines"
+}

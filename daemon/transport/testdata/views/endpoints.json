@@ -1,0 +1,82 @@
+{
+ "budget": {
+  "bytes": 8192,
+  "rows": 3
+ },
+ "contract_version": 9,
+ "coverage": [
+  {
+   "complete": true,
+   "freshness": "current",
+   "observed_at": "2026-12-05T15:46:58.764Z",
+   "received_at": "2026-12-05T15:46:58.764Z",
+   "source": "ingress",
+   "status": "checked"
+  }
+ ],
+ "cursor": "dmn_01JBQ8M7A4C6E8G0J274N6Q8S0:60:691166",
+ "fold": "sha256:3de775451f2c5dc993ceed36417e1ea135ff7b182ae33dd50f6422e8e10bd5e3",
+ "omissions": {
+  "bytes": 0,
+  "rows": 0
+ },
+ "rows": [
+  {
+   "changes": 0,
+   "current": {
+    "authority": "devbox-linux",
+    "exposure": "local-only",
+    "key": "devbox-linux/int-9304/frontend",
+    "machine": "int-9304",
+    "machine_generation": "res_firecracker_int-9304:1796485362757",
+    "pinned_localhost": false,
+    "port": 30000,
+    "protocol": "http",
+    "provider_instance": "local",
+    "service": "frontend",
+    "state": "running"
+   },
+   "freshness": "current",
+   "key": "devbox-linux/int-9304/frontend",
+   "last_seen": "2026-12-05T15:47:10.708Z",
+   "observed_at": "2026-12-05T15:46:58.764Z",
+   "origin": "dmn_01JBQ8M7A4C6E8G0J274N6Q8S0",
+   "owner": "dmn_01JBQ8M7A4C6E8G0J274N6Q8S0",
+   "owner_freshness": "current",
+   "previous": null,
+   "reachable": true,
+   "received_at": "2026-12-05T15:46:58.764Z",
+   "runs": 9,
+   "source": "ingress"
+  },
+  {
+   "changes": 0,
+   "current": {
+    "authority": "devbox-linux",
+    "exposure": "tailnet",
+    "key": "devbox-linux/int-9304/api",
+    "machine": "int-9304",
+    "machine_generation": "res_firecracker_int-9304:1796485362757",
+    "pinned_localhost": true,
+    "port": 8080,
+    "protocol": "http",
+    "provider_instance": "local",
+    "service": "api",
+    "state": "running"
+   },
+   "freshness": "current",
+   "key": "devbox-linux/int-9304/api",
+   "last_seen": "2026-12-05T15:47:10.708Z",
+   "observed_at": "2026-12-05T15:46:58.764Z",
+   "origin": "dmn_01JBQ8M7A4C6E8G0J274N6Q8S0",
+   "owner": "dmn_01JBQ8M7A4C6E8G0J274N6Q8S0",
+   "owner_freshness": "current",
+   "previous": null,
+   "reachable": true,
+   "received_at": "2026-12-05T15:46:58.764Z",
+   "runs": 9,
+   "source": "ingress"
+  }
+ ],
+ "view": "endpoints"
+}

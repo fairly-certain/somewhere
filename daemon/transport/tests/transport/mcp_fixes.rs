@@ -507,11 +507,14 @@ async fn oversized_artifact_emits_head_tail_preview_and_view_read_reads_evidence
     assert_eq!(status, 200, "{ev_read}");
     let ev_res = &ev_read["result"];
     assert_eq!(ev_res["isError"], false, "{ev_read}");
-    assert_eq!(ev_res["structuredContent"]["view"], json!("evidence"));
+    // Under Profile::Coding the page is the text alone: its header, then the page as JSON.
+    assert!(ev_res.get("structuredContent").is_none(), "{ev_res}");
+    let ev_text = ev_res["content"][0]["text"].as_str().expect("text");
+    let ev_page: Value = serde_json::from_str(ev_text.split_once('\n').expect("a page").1)
+        .expect("the evidence page as JSON");
+    assert_eq!(ev_page["view"], json!("evidence"));
     assert!(
-        ev_res["structuredContent"]["rows"]
-            .as_array()
-            .is_some_and(|r| !r.is_empty()),
+        ev_page["rows"].as_array().is_some_and(|r| !r.is_empty()),
         "{ev_res}"
     );
 
@@ -1097,8 +1100,9 @@ async fn coding_profile_omits_structured_content_and_output_schema_for_all_works
         (sw_names::WORKSPACE_REVERT_V1, "[reverted op_1"),
     ];
 
-    // 1. tools/list under Profile::Coding omits outputSchema for all 9 workspace verbs while
-    //    keeping view.read's outputSchema; Profile::All (default) keeps outputSchema on reads.
+    // 1. tools/list under Profile::Coding omits outputSchema for all 9 workspace verbs and for
+    //    view.read (whose coding results carry no structuredContent either); Profile::All
+    //    (default) keeps outputSchema on reads.
     let coding_tools = list_all_tools(&fast_rig, Some("coding")).await;
     for cap in all_verbs {
         let tool = coding_tools
@@ -1115,8 +1119,8 @@ async fn coding_profile_omits_structured_content_and_output_schema_for_all_works
         .find(|t| t["name"] == "view.read")
         .expect("view.read in coding tools/list");
     assert!(
-        view_tool.get("outputSchema").is_some(),
-        "view.read must keep outputSchema under Profile::Coding"
+        view_tool.get("outputSchema").is_none(),
+        "view.read must omit outputSchema under Profile::Coding: {view_tool}"
     );
 
     let full_tools = list_all_tools(&fast_rig, None).await;
@@ -1441,4 +1445,105 @@ async fn coding_profile_reduces_jsonrpc_response_bytes_on_realistic_read_and_cap
         "combined read+capsule: before={total_before} B -> after={total_after} B, saved={total_saved} B ({total_pct:.1}%)"
     );
     assert!(total_pct >= 45.0);
+}
+
+/// `view.read` under `Profile::Coding` answers text alone and lists no output schema; under
+/// `Profile::All` and `Profile::Ops` the tool and its answers are as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coding_profile_view_read_omits_structured_content_and_output_schema() {
+    let rig = workspace_rig(all_nine_workspace_specs(), true).await;
+
+    let view_tool = |tools: &[Value]| {
+        tools
+            .iter()
+            .find(|t| t["name"] == "view.read")
+            .cloned()
+            .expect("view.read listed")
+    };
+    let all = view_tool(&list_all_tools(&rig, None).await);
+    let ops = view_tool(&list_all_tools(&rig, Some("ops")).await);
+    let coding_tools = list_all_tools(&rig, Some("coding")).await;
+    let coding = view_tool(&coding_tools);
+    assert!(all.get("outputSchema").is_some(), "{all}");
+    assert_eq!(
+        ops, all,
+        "Profile::Ops lists view.read as Profile::All does"
+    );
+    let mut expected = all.clone();
+    expected
+        .as_object_mut()
+        .expect("a tool")
+        .remove("outputSchema");
+    assert_eq!(coding, expected, "Profile::Coding drops outputSchema alone");
+    let (all_bytes, coding_bytes) = (all.to_string().len(), coding.to_string().len());
+    let list_bytes: usize = coding_tools.iter().map(|t| t.to_string().len()).sum();
+    eprintln!(
+        "view.read tool: all={all_bytes} B coding={coding_bytes} B; coding tools={list_bytes} B"
+    );
+    assert!(coding_bytes < all_bytes);
+
+    // The rig serves the kernel's Views: operations renders as text under Profile::Coding,
+    // registry does not and keeps its header and JSON.
+    for view in ["operations", "registry"] {
+        for (profile, structured) in [(None, true), (Some("ops"), true), (Some("coding"), false)] {
+            let (status, resp) = post_mcp(
+                &rig,
+                profile,
+                "tools/call",
+                json!({"name": "view.read", "arguments": {"view": view}}),
+                json!({}),
+            )
+            .await;
+            assert_eq!(status, 200, "{resp}");
+            let result = &resp["result"];
+            assert_eq!(
+                result["isError"],
+                json!(false),
+                "{view} {profile:?}: {resp}"
+            );
+            assert_eq!(
+                result.get("structuredContent").is_some(),
+                structured,
+                "{view} {profile:?}: {resp}"
+            );
+            let text = result["content"][0]["text"].as_str().expect("text");
+            assert!(text.starts_with(&format!("The {view} View, ")), "{text}");
+            if structured {
+                let page = &result["structuredContent"];
+                assert_eq!(
+                    text,
+                    format!("{}\n{page}", text.lines().next().unwrap_or_default())
+                );
+            } else if view == "operations" {
+                assert!(!text.contains("\"contract_version\""), "{view}: {text}");
+            } else {
+                let page: Value = serde_json::from_str(text.split_once('\n').expect("a page").1)
+                    .expect("the page as JSON");
+                assert_eq!(page["view"], json!(view), "{text}");
+            }
+        }
+        let (status, resp) = post_mcp(
+            &rig,
+            Some("coding"),
+            "tools/call",
+            json!({"name": "view.read", "arguments": {"view": view, "describe": true}}),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, 200, "{resp}");
+        assert!(resp["result"].get("structuredContent").is_none(), "{resp}");
+        let (_, resp) = post_mcp(
+            &rig,
+            None,
+            "tools/call",
+            json!({"name": "view.read", "arguments": {"view": view, "describe": true}}),
+            json!({}),
+        )
+        .await;
+        assert_eq!(
+            resp["result"]["structuredContent"]["view"],
+            json!(view),
+            "{resp}"
+        );
+    }
 }
