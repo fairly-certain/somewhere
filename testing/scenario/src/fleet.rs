@@ -28,14 +28,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
 
 use jiff::SignedDuration;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sw_compute::{
     Action, Clock, Fault, FaultKind, Faults, Inventory, InventoryQuery, Lifecycle, LifecycleAction,
-    MachineState, OperationContext, TransitionRequest,
+    MachineState, OperationContext, SystemClock, TransitionRequest,
 };
 use sw_kernel::{
     CapabilityDecl, CapabilityName, Effect, EffectCall, EffectError, EffectFuture, EntryKind,
@@ -512,13 +511,9 @@ impl World {
 
     /// Times one call of the kernel's while a burst runs.
     pub(crate) fn timed<T>(&mut self, f: impl FnOnce(&mut World) -> T) -> T {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "debt(time): the scenario fleet times each step on the host's monotonic clock"
-        )]
-        let began = Instant::now();
+        let began = SystemClock.awake();
         let out = f(self);
-        let took = began.elapsed().as_secs_f64() * 1000.0;
+        let took = SystemClock.awake().saturating_sub(began).as_secs_f64() * 1000.0;
         if let Some(timings) = self.timings.as_mut() {
             timings.push(took);
         }

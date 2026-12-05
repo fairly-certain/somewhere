@@ -727,8 +727,9 @@ impl Property {
                         record.key, record.pinned.resource
                     ));
                 }
-                // ast-grep-ignore: no-capability-literal-rust -- debt(names): sw_names::MACHINE_START_V1 here reflows the condition onto three lines, past property.rs's size limit (boundary.toml, rule 12); replace it when the file shrinks
-                if record.capability.as_str() == "machine.start.v1" && record.parent.is_none() {
+                if record.capability.as_str() == sw_names::MACHINE_START_V1
+                    && record.parent.is_none()
+                {
                     *starts
                         .entry((record.principal.to_string(), record.key.as_str().to_owned()))
                         .or_default() += ledger.count(&EffectFilter {
@@ -831,11 +832,7 @@ fn arguments(w: &World, what: &str, stale: bool) -> (&'static str, Map<String, V
         .iter()
         .find_map(|n| n.fake.resource(what))
         .map_or(0, |m| m.generation.0);
-    let generation = if stale {
-        generation.saturating_sub(1)
-    } else {
-        generation
-    };
+    let generation = generation.saturating_sub(u64::from(stale));
     members.insert("machine".into(), json!(what));
     members.insert("resource_generation".into(), json!(generation));
     (sw_names::MACHINE_START_V1, members)
