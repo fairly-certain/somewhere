@@ -435,6 +435,20 @@ type hostOwner struct {
 	coverage                  *contract.CoverageEntry
 }
 
+// peerDisplayNames reads the daemon's peers View best-effort and maps each non-quarantined
+// enrolled peer's daemon ID to the first label of its display_name (e.g. "michels-macbook-pro").
+func peerDisplayNames(ctx context.Context, client daemonClient) map[string]string {
+	names := map[string]string{}
+	if _, peers, err := readPeers(ctx, client); err == nil {
+		for _, p := range peers {
+			if p.Quarantined == nil && deref(p.DisplayName) != "" {
+				names[p.Daemon], _, _ = strings.Cut(deref(p.DisplayName), ".")
+			}
+		}
+	}
+	return names
+}
+
 // ownerNames are, for each host in order, the name of the daemon that owns its machines,
 // keyed by the row's owner, and its last-seen age: "this daemon" only when the owner is
 // this daemon, else the first label of the enrolled peer's display name, else the last six
@@ -444,14 +458,7 @@ func (d daemonAccess) ownerNames(ctx context.Context, rows []viewMachine) ([]hos
 	if err != nil {
 		return nil, refusedAt(err)
 	}
-	names := map[string]string{}
-	if _, peers, err := readPeers(ctx, d.client); err == nil {
-		for _, p := range peers {
-			if p.Quarantined == nil && deref(p.DisplayName) != "" {
-				names[p.Daemon], _, _ = strings.Cut(deref(p.DisplayName), ".")
-			}
-		}
-	}
+	names := peerDisplayNames(ctx, d.client)
 	out := make([]hostOwner, 0, len(rows))
 	for _, row := range rows {
 		name := cmpOr(names[row.Owner], shortDaemon(row.Owner))

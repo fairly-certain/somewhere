@@ -81,6 +81,11 @@ func newVPNCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 					Gateway json.RawMessage `json:"gateway"`
 				}](cmd, v.daemon, infraCaps[op], args)
 				if err != nil {
+					if op == "status" && v.record == "" && isMissingVPNGatewayRecordErr(err) {
+						if handled, fallbackErr := v.renderVPNStatusWithoutGatewayRecord(cmd, options); handled {
+							return fallbackErr
+						}
+					}
 					if structured(options.format) {
 						_ = encodeStructuredError(cmd.OutOrStdout(), options.format, structuredVPNError(err))
 					}
@@ -109,6 +114,64 @@ func newVPNCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 		v.switchDefaultCommand(options), v.multiStartCommand(), v.multiHelperCommand(options),
 		v.switchCommand(options, capabilityVPNOff), v.switchCommand(options, capabilityVPNOn))
 	return command
+}
+
+func isMissingVPNGatewayRecordErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	hasNotExist := strings.Contains(msg, "no such file or directory") ||
+		strings.Contains(msg, "does not exist") ||
+		strings.Contains(msg, "cannot find the file")
+	hasGatewayRecord := strings.Contains(msg, "gcp.json") ||
+		strings.Contains(msg, "load gateway record")
+	return hasNotExist && hasGatewayRecord
+}
+
+type vpnFallbackStatus struct {
+	Gateway  string          `json:"gateway" yaml:"gateway"`
+	State    string          `json:"state" yaml:"state"`
+	Profiles []vpnProfileRow `json:"profiles,omitempty" yaml:"profiles,omitempty"`
+}
+
+func (v *vpnOptions) renderVPNStatusWithoutGatewayRecord(cmd *cobra.Command, options *globalOptions) (bool, error) {
+	profiles, err := v.vpnProfilesFromView(cmd, false)
+	if err != nil && !isViewUnknownErr(err) {
+		return false, nil
+	}
+	state := "unconfigured"
+	if len(profiles) > 0 {
+		state = "configured"
+		for _, p := range profiles {
+			if strings.EqualFold(p.State, "connected") {
+				state = "connected"
+				break
+			}
+		}
+	}
+	if structured(options.format) {
+		return true, output.Encode(cmd.OutOrStdout(), options.format, vpnFallbackStatus{
+			Gateway:  "unconfigured",
+			State:    state,
+			Profiles: profiles,
+		})
+	}
+	if len(profiles) > 0 {
+		if _, err := fmt.Fprintln(cmd.OutOrStdout(), "work-vpn gateway: unconfigured"); err != nil {
+			return true, err
+		}
+		return true, renderVPNProfileTable(cmd.OutOrStdout(), profiles)
+	}
+	_, err = fmt.Fprintln(cmd.OutOrStdout(), "vpn: unconfigured (no GCP work-vpn gateway record and no VPN profiles configured)")
+	if err != nil {
+		return true, err
+	}
+	_, err = fmt.Fprintln(cmd.OutOrStdout(), "hint: import a VPN profile with `sw vpn import <path>` or configure a GCP gateway with `sw vpn up --project <gcp-project>`.")
+	return true, err
 }
 
 func (v *vpnOptions) commonDaemonArgs() map[string]any {

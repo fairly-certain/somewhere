@@ -56,7 +56,7 @@ func newProviderListCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 				return printRefusal(cmd, options.format, err)
 			}
 			return printObserved(cmd, options.format, view, func(w io.Writer) error {
-				return renderProvidersViewTable(w, view)
+				return renderProvidersViewTableWithPeers(w, view, peerDisplayNames(cmd.Context(), daemon.clientForCmd(cmd)))
 			})
 		},
 	}
@@ -73,6 +73,10 @@ type providerDisplayRow struct {
 }
 
 func renderProvidersViewTable(w io.Writer, view observedView) error {
+	return renderProvidersViewTableWithPeers(w, view, nil)
+}
+
+func renderProvidersViewTableWithPeers(w io.Writer, view observedView, peerNames map[string]string) error {
 	entries := make([]providerDisplayRow, 0, len(view.Rows))
 	owners := make(map[string]struct{})
 	for _, raw := range view.Rows {
@@ -119,10 +123,10 @@ func renderProvidersViewTable(w io.Writer, view observedView) error {
 		}
 		return renderProvidersTable(w, rows)
 	}
-	return renderFleetProvidersTable(w, entries)
+	return renderFleetProvidersTable(w, entries, peerNames)
 }
 
-func renderFleetProvidersTable(w io.Writer, entries []providerDisplayRow) error {
+func renderFleetProvidersTable(w io.Writer, entries []providerDisplayRow, peerNames map[string]string) error {
 	if len(entries) == 0 {
 		_, err := fmt.Fprintln(w, "no providers configured")
 		return err
@@ -153,7 +157,11 @@ func renderFleetProvidersTable(w io.Writer, entries []providerDisplayRow) error 
 		}
 		owner := "local"
 		if remote {
-			owner = entry.Owner
+			ownerID := entry.Owner
+			if ownerID == "" {
+				ownerID, _, _ = strings.Cut(entry.Source, "/")
+			}
+			owner = cmpOr(peerNames[ownerID], ownerID)
 		}
 		health := string(row.Health)
 		if remote {

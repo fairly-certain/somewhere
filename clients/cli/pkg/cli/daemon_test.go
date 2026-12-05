@@ -441,6 +441,28 @@ func TestDaemonInstallRefusesABuildThatCannotReadTheStore(t *testing.T) {
 	}
 }
 
+func TestDaemonInstallSurfacesConfigValidationFailureInsteadOfBuildSchema(t *testing.T) {
+	h := newDaemonHome(t, "v1.4.0")
+	h.runner.Replies[h.offered+" --check-store"] = runner.KeyedReply{
+		Result: runner.Result{Stderr: []byte(`SW_CONFIG_VALIDATION_FAILED: /home/dev/.config/somewhere/config.toml: TOML parse error at line 12`), ExitCode: 1},
+		Err:    errors.New("exit status 1"),
+	}
+	_, err := h.setup.install(t.Context(), "")
+	if reason(err) != "SW_CONFIG_VALIDATION_FAILED" {
+		t.Fatalf("install returned %q (%v), want SW_CONFIG_VALIDATION_FAILED", reason(err), err)
+	}
+	if !strings.Contains(err.Error(), "config.toml") {
+		t.Fatalf("expected config error detail in message, got: %v", err)
+	}
+	var typed *clierror.Error
+	if !errors.As(err, &typed) || !strings.Contains(typed.Hint, "sw config validate") {
+		t.Fatalf("expected sw config validate hint, got: %+v", typed)
+	}
+	if _, statErr := os.Lstat(h.setup.link()); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("a build rejected for invalid config was linked: %v", statErr)
+	}
+}
+
 // A build that cannot read the store as a whole, as the Rust forged cannot read the Go
 // daemon's, is installed: its first start renames the store and its identity aside and
 // starts a new daemon, which install names. An opening it does not know is refused.

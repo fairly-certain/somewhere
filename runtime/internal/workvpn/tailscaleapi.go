@@ -27,7 +27,7 @@ const (
 )
 
 // ErrNoNativeOAuth reports that the login Keychain holds no native gateway OAuth client.
-var ErrNoNativeOAuth = errors.New("no Tailscale OAuth client in the Keychain; run forge vpn native oauth")
+var ErrNoNativeOAuth = errors.New("no Tailscale OAuth client in the Keychain; run sw vpn setup (or sw-machined vpn native oauth)")
 
 var (
 	oauthIDPattern     = regexp.MustCompile(`^[A-Za-z0-9]{6,64}$`)
@@ -51,7 +51,7 @@ type TailscaleAPI struct {
 
 // NewTailscaleAPIWithToken builds a TailscaleAPI client authenticated with an
 // explicit API key or short-lived OAuth access token (for example a policy_file-scoped
-// token passed to forge vpn tailnet sync).
+// token passed to sw vpn tailnet sync).
 func NewTailscaleAPIWithToken(base string, client *http.Client, token string) (*TailscaleAPI, error) {
 	trimmed := strings.TrimSpace(token)
 	if trimmed == "" {

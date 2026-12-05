@@ -859,7 +859,7 @@ func pushFileViaDaemonExec(ctx context.Context, access daemonAccess, localHost, 
 }
 
 func newMachineForward(options *globalOptions, daemon daemonPaths) *cobra.Command {
-	var listenHost, key string
+	var host, listenHost, key string
 	var listenPort, durationSeconds int
 	var noWait bool
 	command := &cobra.Command{
@@ -885,9 +885,22 @@ tokens) and proxies HTTP and WebSocket traffic on loopback; ensure the guest ser
 				return printRefusal(cmd, options.format, err)
 			}
 			localHost := localHostName(options.config)
-			qualified, _, err := resolveDaemonMachine(cmd.Context(), access, localHost, args[0])
-			if err != nil {
-				return printRefusal(cmd, options.format, err)
+			var qualified string
+			if host != "" {
+				view, viewErr := access.machines(cmd.Context())
+				if viewErr != nil {
+					return printRefusal(cmd, options.format, viewErr)
+				}
+				row, resErr := view.resolve(args[0], host, localHost)
+				if resErr != nil {
+					return printRefusal(cmd, options.format, resErr)
+				}
+				qualified = execTargetForRow(row)
+			} else {
+				qualified, _, err = resolveDaemonMachine(cmd.Context(), access, localHost, args[0])
+				if err != nil {
+					return printRefusal(cmd, options.format, err)
+				}
 			}
 			payload := map[string]any{
 				"machine":    qualified,
@@ -940,6 +953,7 @@ tokens) and proxies HTTP and WebSocket traffic on loopback; ensure the guest ser
 			return renderOperation(cmd, options, settled)
 		},
 	}
+	command.Flags().StringVar(&host, "host", "", "Host the machine is on, as sw fleet names it, when its name is on more than one")
 	command.Flags().StringVar(&listenHost, "listen-host", "127.0.0.1", "Loopback address to bind (127.0.0.1, ::1, or localhost)")
 	command.Flags().IntVar(&listenPort, "listen-port", 0, "Local loopback port to bind (0 for ephemeral; defaults to guest-port)")
 	command.Flags().IntVar(&durationSeconds, "duration", 0, "Optional lifetime in seconds (omitted holds until Ctrl-C)")

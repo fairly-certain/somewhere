@@ -382,6 +382,7 @@ type guestDestroyProbe struct {
 
 func newMachineDestroy(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	destroyOptions := cliDestroyOptions{}
+	var host string
 	command := &cobra.Command{
 		Use: "destroy <name>", Short: "Analyze and destroy one exact development machine through swd", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -394,7 +395,7 @@ func newMachineDestroy(options *globalOptions, daemon daemonPaths) *cobra.Comman
 			}
 			localHost := localHostName(options.config)
 			progress.Phase(1, 2, "Analyzing workspace safety for "+args[0])
-			analysis, row, err := analyzeDaemonDestruction(cmd.Context(), access, localHost, args[0])
+			analysis, row, err := analyzeDaemonDestruction(cmd.Context(), access, localHost, args[0], host)
 			progress.Clear()
 			if err != nil {
 				return err
@@ -477,6 +478,7 @@ func newMachineDestroy(options *globalOptions, daemon daemonPaths) *cobra.Comman
 	command.Flags().BoolVar(&destroyOptions.Force, "force", false, "Permit deletion despite reported safety issues")
 	command.Flags().BoolVar(&destroyOptions.Yes, "yes", false, "Skip only the interactive confirmation")
 	command.Flags().BoolVar(&destroyOptions.DryRun, "dry-run", false, "Run every read-only check without deleting")
+	command.Flags().StringVar(&host, "host", "", "Host the machine is on, as sw fleet names it, when its name is on more than one")
 	return command
 }
 
@@ -519,7 +521,7 @@ func resolveDestroyCheckoutRoots(ctx context.Context, access daemonAccess, row v
 	return out, nil
 }
 
-func analyzeDaemonDestruction(ctx context.Context, access daemonAccess, localHost, target string) (cliDestructionAnalysis, viewMachine, error) {
+func analyzeDaemonDestruction(ctx context.Context, access daemonAccess, localHost, target, host string) (cliDestructionAnalysis, viewMachine, error) {
 	bare := target
 	if _, after, ok := strings.Cut(target, "/"); ok {
 		bare = after
@@ -532,7 +534,7 @@ func analyzeDaemonDestruction(ctx context.Context, access daemonAccess, localHos
 	if err != nil {
 		return cliDestructionAnalysis{}, viewMachine{}, err
 	}
-	row, err := view.resolve(target, "", localHost)
+	row, err := view.resolve(target, host, localHost)
 	if err != nil {
 		var typed *clierror.Error
 		if errors.As(err, &typed) && typed.Code == "SW_RESOURCE_UNKNOWN" {

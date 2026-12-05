@@ -1,10 +1,15 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/role"
 )
 
@@ -175,5 +180,50 @@ func TestUpWorkspacePrefersDockerOverFirecrackerAndRefusesMissingExplicitProvide
 	_, _, matched = resolveWorkspaceProvider(context.Background(), access, "docker")
 	if matched {
 		t.Fatalf("expected matched=false when explicit provider docker is absent")
+	}
+}
+
+func TestDoctorPrintsSingleOSAccurateDaemonNotInstalledMessageOnCleanHome(t *testing.T) {
+	dir := t.TempDir()
+	missingSock := filepath.Join(dir, "swd.sock")
+
+	var stdout, stderr bytes.Buffer
+	cmd := NewRootCommand(Dependencies{
+		Out:          &stdout,
+		ErrOut:       &stderr,
+		DaemonSocket: missingSock,
+		IntentDir:    filepath.Join(dir, "intents"),
+		LoadConfig:   func(config.Options) (config.Config, error) { return config.Config{}, nil },
+	})
+	cmd.SetArgs([]string{"doctor"})
+	err := cmd.Execute()
+	if errorCode(err) != "SW_DAEMON_NOT_INSTALLED" {
+		t.Fatalf("doctor on clean home returned %q (%v), want SW_DAEMON_NOT_INSTALLED", errorCode(err), err)
+	}
+	combined := stdout.String() + "\n" + stderr.String() + "\n" + err.Error()
+	if count := strings.Count(combined, "SW_DAEMON_NOT_INSTALLED"); count != 1 {
+		t.Fatalf("expected SW_DAEMON_NOT_INSTALLED once (not 4x), got %d occurrences:\n%s", count, combined)
+	}
+
+	// Verify collectDaemonDoctor itself produces zero redundant readiness/aws warnings.
+	access := daemonAccess{client: newDaemonClient(missingSock)}
+	res, colErr := collectDaemonDoctor(context.Background(), access, "fresh-host", "dev", role.Host)
+	if errorCode(colErr) != "SW_DAEMON_NOT_INSTALLED" {
+		t.Fatalf("collectDaemonDoctor returned %v, want SW_DAEMON_NOT_INSTALLED", colErr)
+	}
+	if len(res.Warnings) != 0 {
+		t.Fatalf("expected no duplicate warnings when daemon is not installed, got: %v", res.Warnings)
+	}
+
+	// Verify OS-accurate init system hints for Linux (systemd) and macOS (launchd).
+	for goos, wantInit := range map[string]string{"linux": "systemd", "darwin": "launchd"} {
+		osErr := doctorDaemonNotInstalledError(errDaemonNotInstalled(missingSock), goos)
+		var typed *clierror.Error
+		if !errors.As(osErr, &typed) {
+			t.Fatalf("expected *clierror.Error for %s, got %T", goos, osErr)
+		}
+		if !strings.Contains(typed.Hint, "Run `sw daemon install` first") || !strings.Contains(typed.Hint, wantInit) {
+			t.Errorf("hint for %s = %q, want 'Run `sw daemon install` first' and %q", goos, typed.Hint, wantInit)
+		}
 	}
 }

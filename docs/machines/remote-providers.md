@@ -139,6 +139,8 @@ The [Fly Machines bundle](../../providers/compute/fly-machines/README.md) enrols
 Each bundle compiles to a standalone native binary and installs into `~/.config/somewhere/bundles/`:
 
 ```bash
+# Install workspace dependencies once at the repository root
+bun install --frozen-lockfile
 # Example: build, test, and install Daytona (repeat for boat, gcp, exe, vercel, e2b, instabox, modal)
 (cd providers/compute/daytona && bun test && bun run build)
 sw provider install providers/compute/daytona

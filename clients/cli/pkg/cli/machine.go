@@ -375,7 +375,8 @@ func newMachineList(options *globalOptions, daemon daemonPaths) *cobra.Command {
 }
 
 func newMachineInspect(options *globalOptions, daemon daemonPaths) *cobra.Command {
-	return &cobra.Command{
+	var host string
+	command := &cobra.Command{
 		Use: "inspect <name>", Short: "Inspect one exact development machine through swd", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			access, err := daemon.open(cmd)
@@ -386,7 +387,7 @@ func newMachineInspect(options *globalOptions, daemon daemonPaths) *cobra.Comman
 			if err != nil {
 				return err
 			}
-			row, err := view.resolve(args[0], "", localHostName(options.config))
+			row, err := view.resolve(args[0], host, localHostName(options.config))
 			if err != nil {
 				return err
 			}
@@ -424,6 +425,8 @@ func newMachineInspect(options *globalOptions, daemon daemonPaths) *cobra.Comman
 			return err
 		},
 	}
+	command.Flags().StringVar(&host, "host", "", "Host the machine is on, as sw fleet names it, when its name is on more than one")
+	return command
 }
 
 func defaultMachineUsername(provider string) string {

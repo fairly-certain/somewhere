@@ -3,11 +3,14 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
 )
 
 func TestReconcileSkipsLiveInFlightLockedIntentAndReconcilesOrphanedIntent(t *testing.T) {
@@ -83,5 +86,44 @@ func TestReconcileSkipsLiveInFlightLockedIntentAndReconcilesOrphanedIntent(t *te
 	}
 	if _, err := os.Stat(writer.intentPath(liveIntent.Key)); !os.IsNotExist(err) {
 		t.Fatalf("released intent file should be removed, stat err=%v", err)
+	}
+}
+
+func TestNegotiateClassifiesMissingRequiredArgAsArgumentsInvalid(t *testing.T) {
+	f := newFakeForged(t)
+	f.document = map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"memory_mib": map[string]any{"type": "integer"},
+			"region":     map[string]any{"type": "string"},
+		},
+		"required": []any{"memory_mib"},
+	}
+	sum, err := kernel.DigestOf(f.document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.schema = string(sum)
+	f.capabilities = []string{"placement.plan.v1"}
+
+	access := newDaemonAccess(f.socket, f.intents, &bytes.Buffer{})
+
+	// Missing required argument must be SW_ARGUMENTS_INVALID, not SW_SCHEMA_MISMATCH version skew.
+	_, err = access.negotiate(context.Background(), "placement.plan.v1", map[string]any{})
+	if errorCode(err) != "SW_ARGUMENTS_INVALID" {
+		t.Fatalf("missing required argument returned code %q (%v), want SW_ARGUMENTS_INVALID", errorCode(err), err)
+	}
+	if !strings.Contains(err.Error(), "memory_mib") {
+		t.Fatalf("expected missing field name in error, got: %v", err)
+	}
+	var typed *clierror.Error
+	if !errors.As(err, &typed) || !strings.Contains(typed.Hint, "--memory-mib") {
+		t.Fatalf("expected --memory-mib hint, got: %+v", typed)
+	}
+
+	// Undeclared property must still be classified as SW_SCHEMA_MISMATCH.
+	_, err = access.negotiate(context.Background(), "placement.plan.v1", map[string]any{"memory_mib": 2048, "unknown_field": true})
+	if errorCode(err) != "SW_SCHEMA_MISMATCH" {
+		t.Fatalf("undeclared property returned code %q (%v), want SW_SCHEMA_MISMATCH", errorCode(err), err)
 	}
 }

@@ -55,11 +55,11 @@ A copied generation records inherited provenance, not the machine's current file
   run `sw auth setup claude` or `sw auth sync <machine>` **on the host**, then restart Claude. Do not run
   `/login` or copy credential files: a copied OAuth login signs out the host. Codex, Pi, OMP and OpenCode OAuth are
   this machine's own logins; the user makes them with `sw auth login <machine> <agent>` on the host.
-- Machines sleep: the host stops a machine after 30 minutes with no Forge command, no attached tmux or SSH
+- Machines sleep: the host stops a machine after 30 minutes with no Somewhere command, no attached tmux or SSH
   client, no active proxied web session, and low load. Any host `sw machine open`, `sw run`,
   `sw exec` or `sw machine wake` starts it again. Keep a tmux client attached or a build running if a long
   unattended step must not be interrupted; on the host `sw fleet` shows each machine's idle time and "sleeping soon".
-  `forged`'s idle sweep (`machine.idle-sweep.v1`) does the stopping every five minutes, as an ordinary `machine.stop.v1`.
+  `swd`'s idle sweep (`machine.idle-sweep.v1`) does the stopping every five minutes, as an ordinary `machine.stop.v1`.
 - Machine memory limits depend on the provider and machine. On a Firecracker host, read
   `sw --backend firecracker machine inspect <machine> --output json` for its configured resources.
   Preserve existing limits during conversion. A process can be killed when
@@ -67,7 +67,7 @@ A copied generation records inherited provenance, not the machine's current file
   From the host, `sw machine top <machine>` shows the heaviest processes
   by role (`browser`, `postgres`, `memcached`, `agent`, `build`); `sw machine kill <machine> <pid>` sends SIGTERM to one of them.
 - Reach guest web apps from a browser on the host via `http://<machine>.sw.localhost:<port>/`.
-  The host's `forged` serves each port that `~/.config/somewhere/routes` declares at
+  The host's `swd` serves each port that `~/.config/somewhere/routes` declares at
   `http://<machine>.sw.localhost:<port>/` (and the legacy `http://<machine>.localhost:<port>/` alias), on the same port as in the machine.
   To expose another dev server (Storybook, a docs server, Mailpit), add
   `<service> <port>` outside the managed block and bind it to `0.0.0.0`; a rewrite keeps your lines. SSH uses `$SOMEWHERE_SSH_HOST` (`<machine>.forge.test` on Firecracker).

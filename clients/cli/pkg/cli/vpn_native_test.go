@@ -2,11 +2,13 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 )
 
 func runVPN(t *testing.T, placement string, args ...string) (string, error) {
@@ -98,5 +100,88 @@ func TestVPNCommandsRouteThroughForged(t *testing.T) {
 		if fake.hostOps[i].Capability != w {
 			t.Fatalf("op[%d] = %s, want %s", i, fake.hostOps[i].Capability, w)
 		}
+	}
+}
+
+func TestVPNStatusFallsBackToVPNViewWhenGCPGatewayRecordMissing(t *testing.T) {
+	f := startTwelveVerbFakeDaemon(t)
+	f.registerStrictSchema(t, capability.VpnGatewayStatusV1, "repeatable-read", map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"properties": map[string]any{
+			"structured":      map[string]any{"type": "boolean"},
+			"record":          map[string]any{"type": "string"},
+			"project":         map[string]any{"type": "string"},
+			"target":          map[string]any{"type": "string"},
+			"native_settings": map[string]any{"type": "string"},
+			"config_path":     map[string]any{"type": "string"},
+		},
+	})
+	f.intentHook = func(in contract.Intent) (contract.OperationState, map[string]any) {
+		if in.Capability == capability.VpnGatewayStatusV1 {
+			return contract.OperationStateFailed, map[string]any{
+				"message": "load gateway record: open /Users/dev/.config/somewhere/work-vpn/gcp.json: no such file or directory; provide --project for the first command",
+			}
+		}
+		return contract.OperationStateSucceeded, map[string]any{}
+	}
+
+	// Case 1: no VPN profiles configured -> clean "unconfigured" output, exit 0.
+	f.views["vpn"] = []map[string]any{}
+	stdout, _, err := f.run(nil, "vpn", "status")
+	if err != nil {
+		t.Fatalf("vpn status with missing gcp.json failed: %v", err)
+	}
+	if !strings.Contains(stdout, "unconfigured") {
+		t.Fatalf("expected unconfigured status, got:\n%s", stdout)
+	}
+
+	jsonOut, _, err := f.run(nil, "vpn", "status", "-o", "json")
+	if err != nil {
+		t.Fatalf("vpn status -o json with missing gcp.json failed: %v", err)
+	}
+	var unconf vpnFallbackStatus
+	if err := json.Unmarshal([]byte(jsonOut), &unconf); err != nil {
+		t.Fatalf("invalid json: %v\n%s", err, jsonOut)
+	}
+	if unconf.Gateway != "unconfigured" || unconf.State != "unconfigured" {
+		t.Fatalf("unexpected unconfigured json status: %+v", unconf)
+	}
+
+	// Case 2: configured OpenVPN/WireGuard profile in vpn View -> renders profiles cleanly.
+	f.views["vpn"] = []map[string]any{
+		{
+			"current": map[string]any{
+				"kind": "profile:corp",
+				"profile": map[string]any{
+					"id":      "corp",
+					"driver":  "wireguard",
+					"state":   "connected",
+					"default": true,
+					"domains": []string{"corp.internal"},
+				},
+			},
+		},
+	}
+	stdout, _, err = f.run(nil, "vpn", "status")
+	if err != nil {
+		t.Fatalf("vpn status with vpn view profile failed: %v", err)
+	}
+	for _, want := range []string{"work-vpn gateway: unconfigured", "corp*", "wireguard", "connected", "corp.internal"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("vpn status output missing %q:\n%s", want, stdout)
+		}
+	}
+
+	jsonOut, _, err = f.run(nil, "vpn", "status", "-o", "json")
+	if err != nil {
+		t.Fatalf("vpn status -o json with profile failed: %v", err)
+	}
+	var withProf vpnFallbackStatus
+	if err := json.Unmarshal([]byte(jsonOut), &withProf); err != nil {
+		t.Fatalf("invalid json: %v\n%s", err, jsonOut)
+	}
+	if withProf.Gateway != "unconfigured" || withProf.State != "connected" || len(withProf.Profiles) != 1 || withProf.Profiles[0].ID != "corp" {
+		t.Fatalf("unexpected profile json status: %+v", withProf)
 	}
 }

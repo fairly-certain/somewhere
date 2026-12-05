@@ -673,3 +673,66 @@ func TestMachineDestroySurfacesApprovalRequiredFromSafetyProbeDirectly(t *testin
 		t.Fatalf("expected SW_APPROVAL_REQUIRED directly (not wrapped as SW_MACHINE_UNSAFE), got: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
 	}
 }
+
+func TestMachineDestroyInspectAndForwardSupportHostFlag(t *testing.T) {
+	f := startTwelveVerbFakeDaemon(t)
+	f.views["machines"] = []map[string]any{
+		{
+			"key": "firecracker/dev", "source": "local", "owner": "dmn_local",
+			"current": map[string]any{
+				"host": "linux-host", "machine": "firecracker/dev", "provider_instance": "local",
+				"external_id": "fc-dev", "platform": "linux-amd64", "observed": "stopped",
+				"fleet": map[string]any{"name": "dev", "provider": "firecracker", "state": "stopped"},
+			},
+		},
+		{
+			"key": "apple/dev", "source": "dmn_peer/local", "owner": "dmn_peer",
+			"current": map[string]any{
+				"host": "macbook", "machine": "apple/dev", "provider_instance": "local",
+				"external_id": "ap-dev", "platform": "linux-arm64", "observed": "stopped",
+				"fleet": map[string]any{"name": "dev", "provider": "apple", "state": "stopped"},
+			},
+		},
+	}
+
+	// Without --host, inspect and destroy report SW_MACHINE_AMBIGUOUS for colliding local/peer host VMs.
+	if _, _, err := f.run(nil, "machine", "inspect", "dev"); errorCode(err) != "SW_MACHINE_AMBIGUOUS" {
+		t.Fatalf("machine inspect dev without --host = %v, want SW_MACHINE_AMBIGUOUS", err)
+	}
+	if _, _, err := f.run(nil, "machine", "destroy", "dev", "--dry-run", "--yes"); errorCode(err) != "SW_MACHINE_AMBIGUOUS" {
+		t.Fatalf("machine destroy dev without --host = %v, want SW_MACHINE_AMBIGUOUS", err)
+	}
+
+	// With --host macbook, inspect resolves apple/dev cleanly.
+	inspectOut, _, err := f.run(nil, "machine", "inspect", "dev", "--host", "macbook", "-o", "json")
+	if err != nil {
+		t.Fatalf("machine inspect dev --host macbook: %v", err)
+	}
+	if !strings.Contains(inspectOut, `"provider": "apple"`) || !strings.Contains(inspectOut, `"id": "ap-dev"`) {
+		t.Fatalf("expected apple/dev in inspect output, got:\n%s", inspectOut)
+	}
+
+	// With --host macbook, destroy --dry-run resolves apple/dev cleanly (reporting not-running safety issue rather than ambiguity).
+	destroyOut, _, err := f.run(nil, "machine", "destroy", "dev", "--host", "macbook", "--dry-run", "--yes", "--force")
+	if err != nil {
+		t.Fatalf("machine destroy dev --host macbook --dry-run: %v\n%s", err, destroyOut)
+	}
+
+	// With --host macbook, forward submits machine.forward.v1 for apple/dev.
+	f.enableCapability(capability.MachineForwardV1)
+	f.intentHook = func(in contract.Intent) (contract.OperationState, map[string]any) {
+		if in.Capability == capability.MachineForwardV1 {
+			return contract.OperationStateSucceeded, map[string]any{"machine": in.Arguments["machine"], "guest_port": in.Arguments["guest_port"]}
+		}
+		return contract.OperationStateSucceeded, map[string]any{}
+	}
+	if _, _, err := f.run(nil, "machine", "forward", "dev", "8080", "--host", "macbook", "--no-wait", "-o", "json"); err != nil {
+		t.Fatalf("machine forward dev --host macbook: %v", err)
+	}
+	if len(f.submitted) != 1 || f.submitted[0].Capability != capability.MachineForwardV1 || f.submitted[0].Arguments["machine"] != "apple/dev" {
+		t.Fatalf("expected machine.forward.v1 for apple/dev, got submitted=%+v", f.submitted)
+	}
+	if _, _, err := f.run(nil, "machine", "forward", "dev", "8080", "--host", "unknown-host"); errorCode(err) != "SW_FLEET_HOST_INVALID" {
+		t.Fatalf("machine forward with unknown --host = %v, want SW_FLEET_HOST_INVALID", err)
+	}
+}

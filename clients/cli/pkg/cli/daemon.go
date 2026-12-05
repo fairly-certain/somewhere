@@ -444,6 +444,10 @@ func (s daemonSetup) readable(ctx context.Context, path, build string) (storeOpe
 		return "", clierror.New("SW_DAEMON_BUILD_PINNED", fmt.Sprintf("%s cannot resume the Operations in flight in %s: %s", build, s.store(), reason)).
 			WithHint(s.pinnedRemedy())
 	}
+	if strings.Contains(reason, "SW_CONFIG_") {
+		return "", clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("%s rejected the configuration while checking %s: %s", build, s.store(), reason)).
+			WithHint("Fix the configuration error and re-run `sw config validate`, then retry `sw daemon install`.")
+	}
 	return "", clierror.New("SW_DAEMON_BUILD_SCHEMA", fmt.Sprintf("%s cannot read the store %s: %s", build, s.store(), reason)).
 		WithHint("Install a build at least as new as the one that wrote the store; the store is never downgraded.")
 }

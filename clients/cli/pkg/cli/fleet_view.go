@@ -76,6 +76,8 @@ type machinesView struct {
 	hosts map[string]dashboard.FleetHost
 	// summaries are the machine-summary named walk rows keyed by root subject ID.
 	summaries map[string]machineSummaryRow
+	// peerNames maps enrolled peer daemon IDs to the first label of their display_name.
+	peerNames map[string]string
 }
 
 // fleetReadOptions configures freshness query parameters forwarded to GET /v1/views/machines.
@@ -121,6 +123,9 @@ func (d daemonAccess) machinesWithOptions(ctx context.Context, opts fleetReadOpt
 	}
 	if summaries, _, sumErr := d.machineSummariesView(ctx, nil); sumErr == nil && len(summaries) > 0 {
 		view.summaries = summaries
+	}
+	if names := peerDisplayNames(ctx, d.client); len(names) > 0 {
+		view.peerNames = names
 	}
 	return view, nil
 }
@@ -211,15 +216,41 @@ func readHosts(read viewRead, by map[string]dashboard.FleetHost) error {
 
 // hostOf is the host name of a source.
 func (v machinesView) hostOf(instance, localName string) string {
+	origin, isPeer := "", false
+	if o, _, ok := strings.Cut(instance, "/"); ok {
+		origin, isPeer = o, true
+	}
+	peerName := ""
+	if isPeer {
+		peerName = v.peerNames[origin]
+	}
+	isRawDaemonLabel := func(candidate string) bool {
+		if candidate == "" {
+			return true
+		}
+		if !isPeer {
+			return false
+		}
+		return candidate == origin || strings.EqualFold(candidate, shortDaemon(origin)) || authorityEntry(candidate)
+	}
 	for _, row := range v.rows {
 		if row.Source == instance && row.Host != "" {
+			if peerName != "" && isRawDaemonLabel(row.Host) {
+				return peerName
+			}
 			return row.Host
 		}
 	}
 	if summary, ok := v.hosts[instance]; ok && summary.Name != "" {
+		if peerName != "" && isRawDaemonLabel(summary.Name) {
+			return peerName
+		}
 		return summary.Name
 	}
-	if origin, _, ok := strings.Cut(instance, "/"); ok {
+	if isPeer {
+		if peerName != "" {
+			return peerName
+		}
 		return shortDaemon(origin)
 	}
 	return localName
@@ -476,12 +507,117 @@ func (v machinesView) resolve(name, host, localName string) (viewMachine, error)
 		}
 		return viewMachine{}, ce
 	}
+	if host == "" {
+		if resolved, ok := resolveSharedRemoteCloudMachine(found); ok {
+			return resolved, nil
+		}
+	}
 	var names []string
 	for _, row := range found {
-		names = append(names, row.Machine+" on "+row.Host)
+		names = append(names, row.Machine+" on "+cmpOr(v.hostOf(row.Source, localName), row.Host))
 	}
 	return viewMachine{}, clierror.New("SW_MACHINE_AMBIGUOUS", name+" names "+strings.Join(names, " and ")).
 		WithHint("Name the host with --host, or the machine as provider/name.")
+}
+
+// isRemoteCloudMachine reports whether a machines View row belongs to a non-local
+// (cloud / remote) compute provider rather than a host-local hypervisor or container runtime.
+func isRemoteCloudMachine(row viewMachine) bool {
+	kind := strings.TrimSpace(row.Fleet.Provider)
+	if kind == "" {
+		if prefix, _, ok := strings.Cut(row.Machine, "/"); ok {
+			kind = strings.TrimSpace(prefix)
+		}
+	}
+	if kind == "" {
+		kind = strings.TrimSpace(row.ProviderInstance)
+	}
+	return kind != "" && !isLocalComputeProvider(kind)
+}
+
+// remoteCloudMachineKey returns the canonical cloud machine identity (provider/name)
+// for a non-local compute machine, used to recognize shared-account replicas across
+// federated daemons. Returns "" for local host VMs/containers.
+func remoteCloudMachineKey(row viewMachine) string {
+	if !isRemoteCloudMachine(row) {
+		return ""
+	}
+	if row.Machine != "" && strings.Contains(row.Machine, "/") {
+		return row.Machine
+	}
+	kind := strings.TrimSpace(row.Fleet.Provider)
+	if kind == "" {
+		kind = strings.TrimSpace(row.ProviderInstance)
+	}
+	name := strings.TrimSpace(row.Fleet.Name)
+	if name == "" {
+		name = strings.TrimSpace(row.Machine)
+	}
+	if kind == "" || name == "" {
+		return ""
+	}
+	return kind + "/" + name
+}
+
+// sameRemoteCloudMachine reports whether two rows represent the same shared-account
+// remote cloud machine replicated across federated daemons.
+func sameRemoteCloudMachine(a, b viewMachine) bool {
+	ka, kb := remoteCloudMachineKey(a), remoteCloudMachineKey(b)
+	if ka == "" || ka != kb {
+		return false
+	}
+	if a.ExternalID != "" && b.ExternalID != "" && a.ExternalID != b.ExternalID {
+		return false
+	}
+	return true
+}
+
+// isLocalMachineRow reports whether a machines View row belongs to this daemon rather
+// than a federated peer's replicated source.
+func isLocalMachineRow(row viewMachine) bool {
+	if row.Source != "" {
+		return !replicated(row.Source)
+	}
+	return row.Owner == "" || row.Owner == "local"
+}
+
+// resolveSharedRemoteCloudMachine collapses duplicate matches when multiple federated
+// daemons observe the same shared-account remote cloud machine (for example boat/foo
+// configured on both Linux and macOS peers). Local host VMs never collapse.
+func resolveSharedRemoteCloudMachine(found []viewMachine) (viewMachine, bool) {
+	if len(found) < 2 {
+		return viewMachine{}, false
+	}
+	first := found[0]
+	for _, row := range found[1:] {
+		if !sameRemoteCloudMachine(first, row) {
+			return viewMachine{}, false
+		}
+	}
+	var localMatches []viewMachine
+	var peerMatches []viewMachine
+	for _, row := range found {
+		if isLocalMachineRow(row) {
+			localMatches = append(localMatches, row)
+		} else {
+			peerMatches = append(peerMatches, row)
+		}
+	}
+	if len(localMatches) == 1 {
+		return localMatches[0], true
+	}
+	if len(localMatches) > 1 {
+		return viewMachine{}, false
+	}
+	for _, row := range peerMatches {
+		if row.OwnerFreshness == "current" {
+			return row, true
+		}
+	}
+	if len(peerMatches) > 0 {
+		return peerMatches[0], true
+	}
+	return viewMachine{}, false
 }
 
 // suggestMachineNames returns up to limit close machine names from v (optionally filtered to host)

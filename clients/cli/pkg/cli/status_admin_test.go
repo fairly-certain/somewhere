@@ -124,6 +124,72 @@ func TestStatusDisplaysCloudProviderConcurrency(t *testing.T) {
 	}
 }
 
+func TestStatusDeduplicatesFederatedSharedCloudMachinesAndBurnRate(t *testing.T) {
+	f := startTwelveVerbFakeDaemon(t)
+	f.views["machines"] = []map[string]any{
+		{"source": "dmn_peer/boat", "owner": "dmn_peer", "owner_freshness": "current", "current": map[string]any{
+			"host": "macbook", "machine": "boat/app", "provider_instance": "boat", "external_id": "bx_app1", "observed": "running",
+			"fleet": map[string]any{"name": "app", "provider": "boat", "state": "running"},
+		}},
+		{"source": "boat", "owner": "dmn_local", "owner_freshness": "current", "current": map[string]any{
+			"host": "linux", "machine": "boat/app", "provider_instance": "boat", "external_id": "bx_app1", "observed": "running",
+			"fleet": map[string]any{"name": "app", "provider": "boat", "state": "running"},
+		}},
+		{"source": "daytona", "owner": "dmn_local", "owner_freshness": "current", "current": map[string]any{
+			"host": "linux", "machine": "daytona/worker", "provider_instance": "daytona", "observed": "running",
+			"fleet": map[string]any{"name": "worker", "provider": "daytona", "state": "running"},
+		}},
+		{"source": "dmn_peer/daytona", "owner": "dmn_peer", "owner_freshness": "current", "current": map[string]any{
+			"host": "macbook", "machine": "daytona/worker", "provider_instance": "daytona", "observed": "running",
+			"fleet": map[string]any{"name": "worker", "provider": "daytona", "state": "running"},
+		}},
+		{"source": "local", "owner": "dmn_local", "current": map[string]any{
+			"host": "linux", "machine": "firecracker/dev", "provider_instance": "local", "observed": "running",
+			"fleet": map[string]any{"name": "dev", "provider": "firecracker", "state": "running"},
+		}},
+		{"source": "dmn_peer/local", "owner": "dmn_peer", "current": map[string]any{
+			"host": "macbook", "machine": "apple/dev", "provider_instance": "local", "observed": "running",
+			"fleet": map[string]any{"name": "dev", "provider": "apple", "state": "running"},
+		}},
+	}
+	f.views["providers"] = []map[string]any{
+		{"current": map[string]any{
+			"instance": "boat", "kind": "boat", "health": "ok",
+			"economics": map[string]any{
+				"billing_model": "payg",
+				"tiers":         []any{map[string]any{"size": "default", "running_usd_per_hour": 0.14}},
+			},
+		}},
+		{"current": map[string]any{
+			"instance": "daytona", "kind": "daytona", "health": "ok",
+			"economics": map[string]any{
+				"billing_model": "payg",
+				"tiers":         []any{map[string]any{"size": "default", "running_usd_per_hour": 0.17}},
+			},
+		}},
+	}
+
+	jsonOut, _, err := f.run(nil, "status", "-o", "json")
+	if err != nil {
+		t.Fatalf("status -o json failed: %v", err)
+	}
+	var report statusReport
+	if err := json.Unmarshal([]byte(jsonOut), &report); err != nil {
+		t.Fatalf("invalid status json: %v\n%s", err, jsonOut)
+	}
+	if len(report.Workspaces) != 4 {
+		t.Fatalf("expected 4 deduplicated workspaces (boat/app, daytona/worker, firecracker/dev, apple/dev), got %d: %+v", len(report.Workspaces), report.Workspaces)
+	}
+	if report.BurnRatePerHr < 0.309 || report.BurnRatePerHr > 0.311 {
+		t.Fatalf("expected burn rate $0.31/hr (not doubled), got %.4f", report.BurnRatePerHr)
+	}
+	for _, p := range report.Providers {
+		if p.Running != 1 {
+			t.Fatalf("expected deduplicated running count 1 for provider %s, got %+v", p.Provider, p)
+		}
+	}
+}
+
 func TestProviderAllowanceAndAdminClaimSubcommands(t *testing.T) {
 	f := startTwelveVerbFakeDaemon(t)
 	f.views["providers"] = []map[string]any{

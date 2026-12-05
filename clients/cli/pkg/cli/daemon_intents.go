@@ -398,10 +398,27 @@ func (d daemonAccess) negotiate(ctx context.Context, capability string, argument
 		return "", refusedAt(err)
 	}
 	if err := checkSchema(document, digest, arguments); err != nil {
+		var missing missingRequiredArgsError
+		if errors.As(err, &missing) {
+			flags := make([]string, 0, len(missing.missing))
+			for _, name := range missing.missing {
+				flags = append(flags, "--"+strings.ReplaceAll(name, "_", "-"))
+			}
+			return "", clierror.New("SW_ARGUMENTS_INVALID", capability+": "+err.Error()).
+				WithHint(fmt.Sprintf("Pass the required argument(s) (%s) or supply them via --input JSON; run with --help to see all options.", strings.Join(flags, ", ")))
+		}
 		return "", clierror.New("SW_SCHEMA_MISMATCH", capability+": "+err.Error()).
 			WithHint("This sw and the running swd disagree about the capability; install matching builds with `sw daemon install`.")
 	}
 	return digest, nil
+}
+
+type missingRequiredArgsError struct {
+	missing []string
+}
+
+func (e missingRequiredArgsError) Error() string {
+	return fmt.Sprintf("the input schema requires %s", strings.Join(e.missing, ", "))
 }
 
 // checkSchema checks a schema document against its digest and the arguments: every
@@ -421,11 +438,18 @@ func checkSchema(document contract.SchemaDocument, digest string, arguments map[
 		}
 	}
 	required, _ := document.Schema["required"].([]any)
+	var missing []string
 	for _, member := range required {
 		name, _ := member.(string)
-		if _, ok := arguments[name]; !ok {
-			return fmt.Errorf("the input schema requires %s", name)
+		if name == "" {
+			continue
 		}
+		if _, ok := arguments[name]; !ok {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		return missingRequiredArgsError{missing: missing}
 	}
 	return nil
 }

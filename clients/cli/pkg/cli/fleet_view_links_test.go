@@ -77,3 +77,155 @@ func TestMachinesViewResolveMatchesProviderInstance(t *testing.T) {
 		t.Fatalf("resolve(boat-app-full/9313) = %+v", row)
 	}
 }
+
+func TestMachinesViewResolvePrefersLocalForSharedCloudMachine(t *testing.T) {
+	localBoat := viewMachine{
+		Owner:            "dmn_local",
+		Source:           "boat",
+		Host:             "linux-workstation",
+		Machine:          "boat/my-sandbox",
+		ProviderInstance: "boat",
+		ExternalID:       "bx_123",
+		Fleet:            dashboard.FleetMachine{Name: "my-sandbox", Provider: "boat"},
+	}
+	peerBoat := viewMachine{
+		Owner:            "dmn_01M8W66JHC0PKSDS59VTH2D95J",
+		Source:           "dmn_01M8W66JHC0PKSDS59VTH2D95J/boat",
+		Host:             "michels-macbook-pro",
+		Machine:          "boat/my-sandbox",
+		ProviderInstance: "boat",
+		ExternalID:       "bx_123",
+		Fleet:            dashboard.FleetMachine{Name: "my-sandbox", Provider: "boat"},
+	}
+	localDaytona := viewMachine{
+		Owner:            "dmn_local",
+		Source:           "daytona",
+		Host:             "linux-workstation",
+		Machine:          "daytona/eval-1",
+		ProviderInstance: "daytona",
+		Fleet:            dashboard.FleetMachine{Name: "eval-1", Provider: "daytona"},
+	}
+	peerDaytona := viewMachine{
+		Owner:            "dmn_01M8W66JHC0PKSDS59VTH2D95J",
+		Source:           "dmn_01M8W66JHC0PKSDS59VTH2D95J/daytona",
+		Host:             "michels-macbook-pro",
+		Machine:          "daytona/eval-1",
+		ProviderInstance: "daytona",
+		Fleet:            dashboard.FleetMachine{Name: "eval-1", Provider: "daytona"},
+	}
+	localVM := viewMachine{
+		Owner:            "dmn_local",
+		Source:           "local",
+		Host:             "linux-workstation",
+		Machine:          "firecracker/dev",
+		ProviderInstance: "local",
+		Fleet:            dashboard.FleetMachine{Name: "dev", Provider: "firecracker"},
+	}
+	peerVM := viewMachine{
+		Owner:            "dmn_01M8W66JHC0PKSDS59VTH2D95J",
+		Source:           "dmn_01M8W66JHC0PKSDS59VTH2D95J/local",
+		Host:             "michels-macbook-pro",
+		Machine:          "apple/dev",
+		ProviderInstance: "local",
+		Fleet:            dashboard.FleetMachine{Name: "dev", Provider: "apple"},
+	}
+	diffAcctLocal := viewMachine{
+		Owner:            "dmn_local",
+		Source:           "boat",
+		Host:             "linux-workstation",
+		Machine:          "boat/same-name",
+		ProviderInstance: "boat",
+		ExternalID:       "bx_acct1",
+		Fleet:            dashboard.FleetMachine{Name: "same-name", Provider: "boat"},
+	}
+	diffAcctPeer := viewMachine{
+		Owner:            "dmn_01M8W66JHC0PKSDS59VTH2D95J",
+		Source:           "dmn_01M8W66JHC0PKSDS59VTH2D95J/boat",
+		Host:             "michels-macbook-pro",
+		Machine:          "boat/same-name",
+		ProviderInstance: "boat",
+		ExternalID:       "bx_acct2",
+		Fleet:            dashboard.FleetMachine{Name: "same-name", Provider: "boat"},
+	}
+
+	view := machinesView{
+		rows: []viewMachine{
+			peerBoat, localBoat,
+			peerDaytona, localDaytona,
+			localVM, peerVM,
+			diffAcctLocal, diffAcctPeer,
+		},
+		order: []string{
+			"dmn_01M8W66JHC0PKSDS59VTH2D95J/boat", "boat",
+			"dmn_01M8W66JHC0PKSDS59VTH2D95J/daytona", "daytona",
+			"local", "dmn_01M8W66JHC0PKSDS59VTH2D95J/local",
+		},
+	}
+
+	for _, query := range []string{"boat/my-sandbox", "my-sandbox"} {
+		row, err := view.resolve(query, "", "linux-workstation")
+		if err != nil {
+			t.Fatalf("resolve(%q) without --host failed: %v", query, err)
+		}
+		if row.Source != "boat" {
+			t.Fatalf("resolve(%q) picked %q, want local source \"boat\"", query, row.Source)
+		}
+	}
+	row, err := view.resolve("daytona/eval-1", "", "linux-workstation")
+	if err != nil || row.Source != "daytona" {
+		t.Fatalf("resolve(daytona/eval-1) = (%+v, %v), want local daytona", row, err)
+	}
+	// Explicit --host selects the federated peer copy.
+	peerRow, err := view.resolve("boat/my-sandbox", "michels-macbook-pro", "linux-workstation")
+	if err != nil || peerRow.Source != "dmn_01M8W66JHC0PKSDS59VTH2D95J/boat" {
+		t.Fatalf("resolve with explicit --host = (%+v, %v), want peer row", peerRow, err)
+	}
+	// Distinct local/peer host VMs remain ambiguous without --host.
+	if _, err := view.resolve("dev", "", "linux-workstation"); errorCode(err) != "SW_MACHINE_AMBIGUOUS" {
+		t.Fatalf("resolve(dev) across Firecracker and Apple = %v, want SW_MACHINE_AMBIGUOUS", err)
+	}
+	// Distinct cloud accounts (conflicting ExternalIDs) remain ambiguous without --host.
+	if _, err := view.resolve("boat/same-name", "", "linux-workstation"); errorCode(err) != "SW_MACHINE_AMBIGUOUS" {
+		t.Fatalf("resolve(boat/same-name) with distinct external IDs = %v, want SW_MACHINE_AMBIGUOUS", err)
+	}
+}
+
+func TestMachinesViewHostOfResolvesPeerDisplayName(t *testing.T) {
+	peerID := "dmn_01M8W66JHC0PKSDS59VTH2D95J"
+	view := machinesView{
+		peerNames: map[string]string{
+			peerID: "michels-macbook-pro",
+		},
+		rows: []viewMachine{
+			{Source: peerID + "/boat", Host: peerID},
+			{Source: peerID + "/daytona", Host: shortDaemon(peerID)},
+			{Source: peerID + "/named", Host: "mac-studio"},
+		},
+		hosts: map[string]dashboard.FleetHost{
+			peerID + "/hosts-ulid": {Name: peerID},
+		},
+		order: []string{
+			peerID + "/empty",
+			peerID + "/boat",
+			peerID + "/daytona",
+			peerID + "/named",
+			peerID + "/hosts-ulid",
+		},
+	}
+
+	if got := view.hostOf(peerID+"/empty", "linux"); got != "michels-macbook-pro" {
+		t.Errorf("hostOf(empty peer) = %q, want michels-macbook-pro", got)
+	}
+	if got := view.hostOf(peerID+"/boat", "linux"); got != "michels-macbook-pro" {
+		t.Errorf("hostOf(raw ULID host) = %q, want michels-macbook-pro", got)
+	}
+	if got := view.hostOf(peerID+"/daytona", "linux"); got != "michels-macbook-pro" {
+		t.Errorf("hostOf(shortDaemon host) = %q, want michels-macbook-pro", got)
+	}
+	if got := view.hostOf(peerID+"/hosts-ulid", "linux"); got != "michels-macbook-pro" {
+		t.Errorf("hostOf(hosts View raw ULID) = %q, want michels-macbook-pro", got)
+	}
+	if got := view.hostOf(peerID+"/named", "linux"); got != "mac-studio" {
+		t.Errorf("hostOf(explicit hostname) = %q, want mac-studio", got)
+	}
+}

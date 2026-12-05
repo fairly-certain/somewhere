@@ -161,13 +161,15 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh bool)
 		report.Warnings = append(report.Warnings, fmt.Sprintf("peers view unavailable: %v", refusedAt(peersErr)))
 	}
 
-	claimsView, claimsErr := readStatusServiceClaims(ctx, access.client, machines.rows)
+	statusRows := dedupeStatusMachineRows(machines.rows)
+
+	claimsView, claimsErr := readStatusServiceClaims(ctx, access.client, statusRows)
 	if claimsErr != nil && !isViewUnknownErr(claimsErr) {
 		report.Warnings = append(report.Warnings, fmt.Sprintf("claims view unavailable: %v", refusedAt(claimsErr)))
 	}
 
 	warnedUnknownProv := map[string]bool{}
-	for _, row := range machines.rows {
+	for _, row := range statusRows {
 		provRow, found := matchProviderRow(providers, row)
 		provLabel := cmpOr(row.ProviderInstance, row.Fleet.Provider)
 		rate := 0.0
@@ -207,7 +209,7 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh bool)
 
 	report.Services = collectServiceReadinessFromViews(condView, condErr == nil, claimsView, claimsErr == nil)
 	report.HostPressure = resolveStatusHostPressure(briefView, briefErr == nil, providers)
-	report.Providers = collectStatusProviderConcurrency(machines.rows, providers, briefView, briefErr == nil)
+	report.Providers = collectStatusProviderConcurrency(statusRows, providers, briefView, briefErr == nil)
 	if peersErr == nil {
 		for _, p := range peers {
 			label := cmpOr(deref(p.DisplayName), p.Node)
@@ -219,6 +221,42 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh bool)
 		sort.Strings(report.Peers)
 	}
 	return report, nil
+}
+
+// dedupeStatusMachineRows removes duplicate federated peer copies of the same
+// shared-account remote cloud machine (e.g. boat/foo or daytona/foo observed by
+// both local and peer daemons), preferring the local daemon's row so status does
+// not list a cloud machine twice or double-count its hourly burn rate.
+func dedupeStatusMachineRows(rows []viewMachine) []viewMachine {
+	if len(rows) <= 1 {
+		return rows
+	}
+	out := make([]viewMachine, 0, len(rows))
+	for _, candidate := range rows {
+		if !isRemoteCloudMachine(candidate) {
+			out = append(out, candidate)
+			continue
+		}
+		matchedIdx := -1
+		for i, existing := range out {
+			if sameRemoteCloudMachine(existing, candidate) {
+				matchedIdx = i
+				break
+			}
+		}
+		if matchedIdx < 0 {
+			out = append(out, candidate)
+			continue
+		}
+		existing := out[matchedIdx]
+		switch {
+		case isLocalMachineRow(candidate) && !isLocalMachineRow(existing):
+			out[matchedIdx] = candidate
+		case !isLocalMachineRow(existing) && candidate.OwnerFreshness == "current" && existing.OwnerFreshness != "current":
+			out[matchedIdx] = candidate
+		}
+	}
+	return out
 }
 
 const (

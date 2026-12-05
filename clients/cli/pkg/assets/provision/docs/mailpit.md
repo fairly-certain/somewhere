@@ -1,9 +1,9 @@
 # Local email capture with Mailpit
 
-Forge provisions Mailpit in every new VM and enables `forge-mailpit.service` at
+Somewhere provisions Mailpit in every new VM and enables `forge-mailpit.service` at
 boot. It is a local SMTP sink with a browser inbox, not an email delivery service.
 No relay/forwarding provider or real credentials are configured. Existing VMs need
-the updated provisioning bundle; updating host Forge alone does not install it.
+the updated provisioning bundle; updating host Somewhere alone does not install it.
 
 ## Open the inbox
 
@@ -60,7 +60,7 @@ Never enable Mailpit SMTP relay/forwarding or supply production credentials.
 
 ## Check and manage it
 
-Run inside the selected VM (from the host, prefix with `forge exec <machine> --`):
+Run inside the selected VM (from the host, prefix with `sw exec <machine> --`):
 
 ```sh
 ~/stack/mailpit.sh status

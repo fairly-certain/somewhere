@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +37,14 @@ func newMachineDoctor(options *globalOptions, daemon daemonPaths, hostVersion st
 				return err
 			}
 			result, invErr := collectDaemonDoctor(cmd.Context(), access, localHostName(options.config), hostVersion, currentRole)
+			if isDaemonNotInstalledErr(invErr) {
+				if structured(options.format) {
+					if renderErr := renderMachineDoctor(cmd, options, result); renderErr != nil {
+						return errors.Join(invErr, renderErr)
+					}
+				}
+				return invErr
+			}
 			if renderErr := renderMachineDoctor(cmd, options, result); renderErr != nil {
 				return errors.Join(invErr, renderErr)
 			}
@@ -44,11 +53,45 @@ func newMachineDoctor(options *globalOptions, daemon daemonPaths, hostVersion st
 	}
 }
 
+func isDaemonNotInstalledErr(err error) bool {
+	var typed *clierror.Error
+	return errors.As(err, &typed) && typed.Code == "SW_DAEMON_NOT_INSTALLED"
+}
+
+func daemonInitSystemForOS(goos string) string {
+	switch goos {
+	case "darwin":
+		return "launchd"
+	case "linux":
+		return "systemd"
+	default:
+		return "the init system"
+	}
+}
+
+func doctorDaemonNotInstalledError(err error, goos string) error {
+	msg := "swd is not installed"
+	var typed *clierror.Error
+	if errors.As(err, &typed) && typed.Message != "" {
+		msg = typed.Message
+	}
+	return clierror.New("SW_DAEMON_NOT_INSTALLED", msg).
+		WithHint(fmt.Sprintf("Run `sw daemon install` first; %s will then start swd automatically on the first connection.", daemonInitSystemForOS(goos)))
+}
+
 func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, hostVersion string, currentRole role.Role) (cliVersionDriftResult, error) {
 	result := cliVersionDriftResult{
 		HostVersion: hostVersion,
 		Role:        string(currentRole),
 		Machines:    []cliMachineVersion{},
+	}
+
+	if access.client.socket != "" {
+		if _, statErr := os.Stat(access.client.socket); errors.Is(statErr, os.ErrNotExist) {
+			notInstalledErr := doctorDaemonNotInstalledError(errDaemonNotInstalled(access.client.socket), runtime.GOOS)
+			result.InventoryError = notInstalledErr.Error()
+			return result, notInstalledErr
+		}
 	}
 
 	var (
@@ -75,9 +118,15 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 	}()
 	wg.Wait()
 
+	if isDaemonNotInstalledErr(machinesErr) {
+		notInstalledErr := doctorDaemonNotInstalledError(machinesErr, runtime.GOOS)
+		result.InventoryError = notInstalledErr.Error()
+		return result, notInstalledErr
+	}
+
 	if readinessErr == nil {
 		result.HostChecks = append(result.HostChecks, checks...)
-	} else if !isViewUnknownErr(readinessErr) {
+	} else if !isViewUnknownErr(readinessErr) && !isDaemonNotInstalledErr(readinessErr) {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("readiness view unavailable: %v", refusedAt(readinessErr)))
 	}
 	if home, err := os.UserHomeDir(); err == nil {
@@ -93,7 +142,7 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 		result.InventoryError = machinesErr.Error()
 		if awsErr == nil {
 			result.AWS = awsStatuses
-		} else if !isViewUnknownErr(awsErr) {
+		} else if !isViewUnknownErr(awsErr) && !isDaemonNotInstalledErr(awsErr) {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("aws view unavailable: %v", refusedAt(awsErr)))
 		}
 		return result, machinesErr

@@ -536,3 +536,44 @@ func TestProviderListRefreshSendsMaxAgeZeroWhenOperationsAbsent(t *testing.T) {
 		t.Fatalf("provider list --refresh did not send max_age=0&wait=15: last query = %q (all: %v)", last, got)
 	}
 }
+
+func TestProviderListResolvesPeerDisplayNameInHumanTableAndKeepsULIDInJSON(t *testing.T) {
+	origBenchDir := providerBenchmarkDir
+	providerBenchmarkDir = func() string { return "" }
+	t.Cleanup(func() { providerBenchmarkDir = origBenchDir })
+
+	peerID := "dmn_01M8W66JHC0PKSDS59VTH2D95J"
+	f := startTwelveVerbFakeDaemon(t)
+	f.views["providers"] = []map[string]any{
+		{
+			"key": "local", "source": "providers", "owner": "dmn_local", "reachable": true, "owner_freshness": "current",
+			"current": map[string]any{"instance": "local", "kind": "firecracker", "primary": true, "health": "ok", "capacity": map[string]any{"known": true, "memory_mib": 16384}},
+		},
+		{
+			"key": "apple", "source": peerID + "/providers", "owner": peerID, "reachable": true, "owner_freshness": "current",
+			"current": map[string]any{"instance": "apple", "kind": "apple", "primary": false, "health": "ok", "capacity": map[string]any{"known": true, "memory_mib": 24576}},
+		},
+	}
+	f.views["peers"] = []map[string]any{
+		{"daemon": peerID, "display_name": "michels-macbook-pro.tail1234.ts.net"},
+	}
+
+	tableOut, _, err := f.run(nil, "provider", "list")
+	if err != nil {
+		t.Fatalf("provider list table failed: %v", err)
+	}
+	if !strings.Contains(tableOut, "michels-macbook-pro") {
+		t.Fatalf("expected enrolled peer display name in provider list table:\n%s", tableOut)
+	}
+	if strings.Contains(tableOut, peerID) {
+		t.Fatalf("raw daemon ULID leaked into provider list human table:\n%s", tableOut)
+	}
+
+	jsonOut, _, err := f.run(nil, "provider", "list", "-o", "json")
+	if err != nil {
+		t.Fatalf("provider list json failed: %v", err)
+	}
+	if !strings.Contains(jsonOut, peerID) {
+		t.Fatalf("expected raw daemon ULID preserved in provider list JSON:\n%s", jsonOut)
+	}
+}
