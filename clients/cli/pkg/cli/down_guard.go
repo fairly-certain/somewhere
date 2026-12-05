@@ -195,6 +195,13 @@ func verifyRemoteWorkspaceClean(cmd *cobra.Command, options *globalOptions, acce
 			fmt.Sprintf("refusing to destroy remote workspace %s because workspace.git.observe.v1 failed (%v); sync your work or re-run with --force", row.Machine, err),
 		).WithHint("Sync or commit/push remote edits, or pass `--force` to destroy anyway.")
 	}
+	op, err = access.client.hydrateSpilledOpResult(cmd.Context(), capability.WorkspaceGitObserveV1, op)
+	if err != nil {
+		return clierror.New(
+			"SW_DOWN_DIRTY_WORKSPACE",
+			fmt.Sprintf("refusing to destroy remote workspace %s because workspace.git.observe.v1 output hydration failed (%v); sync your work or re-run with --force", row.Machine, err),
+		).WithHint("Sync or commit/push remote edits, or pass `--force` to destroy anyway.")
+	}
 	return inspectStrictGitObserveResult(op.Result, row, expectedRoots)
 }
 

@@ -23,9 +23,7 @@ import (
 // Caught live during Unified Ingress dogfooding (`ingress.observe.v1` fixed in d0ede46 and
 // `machine.proxy.status.v1` fixed in 75a4a33). New entries must NEVER be added; resolve the
 // tracked finding and delete its line here.
-var knownRecurringCLISubmitDebt = map[string]string{
-	"clients/cli/pkg/cli/down_guard.go:workspace.git.observe.v1": "F205: split workspace.git.observe.v1 (one-shot) from recurring workspace.git.poll.v1",
-}
+var knownRecurringCLISubmitDebt = map[string]string{}
 
 // TestRecurringCapabilitiesNotSubmittedByCLI prevents CLI commands from submitting any
 // `.recurring(...)` capability as a root Intent (`submitRoot`, `submitSimpleOperation`,
@@ -47,7 +45,7 @@ func TestRecurringCapabilitiesNotSubmittedByCLI(t *testing.T) {
 		"readiness.check.daemon.v1",
 		"tickets.snapshots.observe.v1",
 		"updates.check.v1",
-		"workspace.git.observe.v1",
+		"workspace.git.poll.v1",
 	} {
 		if _, ok := recurring[mustFind]; !ok {
 			t.Fatalf("recurring capability extractor missed %q (found: %v)", mustFind, sortedStringMapKeys(recurring))
@@ -59,6 +57,7 @@ func TestRecurringCapabilitiesNotSubmittedByCLI(t *testing.T) {
 		"ingress.observe.v1",
 		"inventory.observe.v1",
 		"machine.proxy.status.v1",
+		"workspace.git.observe.v1",
 	} {
 		if src, ok := recurring[mustBeOneShot]; ok {
 			t.Errorf("one-shot capability %q must not be recurring (found in %s)", mustBeOneShot, src)

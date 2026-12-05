@@ -42,7 +42,7 @@ pub mod git_observer;
 mod output;
 pub use failure::reason::HINTS;
 pub use git_observer::{
-    DEFAULT_WORKSPACE_ROOTS, GIT_OBSERVE, GIT_PROBE_SCRIPT, ParsedProbe, ProbeDiagnostic,
+    DEFAULT_WORKSPACE_ROOTS, GIT_OBSERVE, GIT_POLL, GIT_PROBE_SCRIPT, ParsedProbe, ProbeDiagnostic,
     match_issue_key, parse_probe, parse_probe_detailed, resolve_workspace_roots, vocabulary,
 };
 mod fs;
@@ -312,9 +312,10 @@ pub struct Settings {
     pub workspace_fs: BTreeMap<InstanceId, Arc<dyn WorkspaceFs>>,
     /// Shared claim type registry into which the Git observer registers its vocabulary.
     pub claim_types: Option<sw_claims::ClaimTypeRegistry>,
-    /// Guest workspace root directory scanned by `workspace.git.observe.v1`.
+    /// Guest workspace root directory scanned by `workspace.git.observe.v1` and
+    /// `workspace.git.poll.v1`.
     pub workspace_root: Option<String>,
-    /// Whether the daemon follows the 30 s recurring Git observer schedule.
+    /// Whether the daemon follows the 30 s recurring `workspace.git.poll.v1` schedule.
     pub follow_git: bool,
     /// Optional host secret reader used by `workspace.run.v1` to resolve named bindings into
     /// ephemeral step environment variables (scrubbing resolved bytes from returned output).

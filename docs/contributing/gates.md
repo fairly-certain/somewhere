@@ -178,12 +178,15 @@ own on 17 November 2026: `client-core` 27 s, `guestd-rust` 11 s, `statecharts` 3
 
 `smoke` and `targeted` run their steps in four groups (`tools/internal/checktier`, see the implementation in that package):
 
-1. `first`, one step at a time, cheapest first: `bash -n`, `shellcheck`, `ast-grep`, `typos`,
-   `cargo fmt --check` and `registers-lint`.
-2. `rust` and `go` at once, each one step at a time. `rust` holds `cargo check`, `clippy`, the
-   Rust tests, the sweep and `rust-boundary`; `go` holds `go build`, `vet`, the tests,
-   golangci-lint, `go-boundary` and the other operating system's `vet`. Only `rust` and `last`
-   call cargo, so Cargo's lock on the build directory never crosses groups.
+1. `first`, concurrently up to 4 at a time: `bash -n`, `shellcheck`, `ast-grep`, `typos`,
+   `cargo fmt --check`, `registers-lint`, paired shell tests, and chained TypeScript checks.
+2. `rust` and `go` at once. `rust` runs one step at a time (Cargo's target lock) and holds
+   `cargo check`, `clippy`, the Rust tests, the sweep and `rust-boundary`; `go` runs its critical
+   `go build` wave concurrently across only the Go modules affected by the change
+   (`clients/cli -> all`, `runtime -> runtime`, `tools -> tools`), then runs its collect wave
+   (`go vet`, per-module `go test`, cached `golangci-lint`, `wiringChecks`, `go-boundary` and
+   cross-OS `go vet`) concurrently up to 4 at a time. Only `rust` and `last` call cargo, so
+   Cargo's lock on the build directory never crosses groups.
 3. `last`, one step at a time: the other make targets, such as `swd-rust`, `doc-links` and
    `lint-planted`, and the scorecard chain.
 
@@ -232,6 +235,16 @@ Smoke with no change on 17 November 2026, one traced run each, before phase 7 at
 | `ast-grep`, alone first | 950 ms | 153 ms | Smoke leaves out the tracked files that passed the same rules |
 | `cargo check` and the Go compile, at once | 2,416 ms, all Go | 273 ms, Go | 17 commands were linked on every run; now only those a change reaches |
 | The run's wall time | 3,756 ms | 553 ms | |
+
+Measured again on 5 December 2026 (`9f928ee`, Hillclimb #4), comparing single-file local runs (`LOCAL=1 TMPDIR=/tmp SOMEWHERE_CHECKS_TRACE=1`) before and after concurrent `first`/`go` execution, module-scoped Go builds/lists, cached `golangci-lint`, parallel `ast-grep.sh` hashing, and single-pass JSON `cargo nextest list`:
+
+| Scenario | Before wall | After wall | Non-test overhead (Before -> After) | What changed |
+| --- | ---: | ---: | ---: | --- |
+| Docs-only `make check` | 127 ms | 94 ms | `sw-checks` 61 -> 18 ms | Skip `cargo metadata` & Rust preflights via `NeedsCrates` / `PlanNeedsRustPreflight`; parallel `git diff` + `ls-files` |
+| Docs-only `make smoke` | 452 ms | 263 ms | `sw-checks` 388 -> 190 ms | Parallel `first` (`ast-grep` + `typos`), parallel `xargs -P 8` hashing & cached rule tests in `ast-grep.sh --cache`, overlapped ratchet |
+| Go-only (`tools/`) `make smoke` (cached) | 9.48 s | 7.40 s | 3,327 -> 348 ms (-89.5%) | Scoped 1-module `go list` & `go build`, cached `golangci-lint` binary overlapped inside `go test` |
+| Go cross-module (`clients/cli`) `make smoke` | 98.00 s | 82.69 s | 15,304 -> 713 ms (-95.3%) | Parallel 3-module `go list` & `go build`; `runtime`/`tools` tests, `go vet`, and `golangci-lint` overlapped inside `clients/cli` tests |
+| Rust-only (`families/pools`) `make smoke` | 34.00 s | 18.95 s | `first` 710 -> 210 ms; `rust-test.sh` 2,667 -> 1,628 ms | Parallel `first`; single JSON `cargo nextest list` pass in `rust-test.sh` |
 
 The ast-grep scan is about 6 s of CPU over 2,651 files and 23 MB, 4.5 s of it the Rust files,
 so it is CPU-bound and slows with the host's load; the file list was never the cost.

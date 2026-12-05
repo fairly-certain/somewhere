@@ -14,13 +14,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use jiff::SignedDuration;
 use sw_compute::{
-    Constraints, Factory, GuestPath, Instance, InstanceId, ProviderError, ProviderKind, RunOutput,
+    Constraints, Executor, Factory, GuestPath, Instance, InstanceId, LookupContext,
+    OperationContext, ProviderError, ProviderKind, RunOutput, RunReply, RunRequest,
 };
 use sw_core::{Composer, Composition};
 use sw_family_workspace::{
     Checkout, Contents, PathState, Reached, ReadAt, Settings, TreeState, Writes, register,
 };
-use sw_kernel::{EffectFuture, SchemaDoc};
+use sw_kernel::{Disposition, EffectFuture, Observation, SchemaDoc};
 
 /// Which call of the checkout fails, and how.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,10 +251,43 @@ pub fn instance() -> Instance {
     Instance::new(InstanceId::new("local").expect("an ID"), &factory)
 }
 
+#[derive(Debug)]
+struct NoopExecutor;
+
+impl Executor for NoopExecutor {
+    fn run<'a>(
+        &'a self,
+        _op: &'a OperationContext,
+        _request: RunRequest,
+    ) -> EffectFuture<'a, Result<RunReply, ProviderError>> {
+        Box::pin(async {
+            Ok(RunReply::NotRunning {
+                state: sw_compute::MachineState::Stopped,
+            })
+        })
+    }
+
+    fn reconcile<'a>(
+        &'a self,
+        _lookup: &'a LookupContext,
+        _request: &'a RunRequest,
+    ) -> EffectFuture<'a, Result<Disposition, ProviderError>> {
+        Box::pin(async {
+            Ok(Disposition::Unknown {
+                observation: Observation {
+                    provider: "local".into(),
+                    native: serde_json::json!({}),
+                },
+            })
+        })
+    }
+}
+
 /// The family registered over `local`, whose checkout is `memory`.
 pub fn composition(memory: Arc<Memory>) -> Composition {
     let mut composer = Composer::new();
-    let instance = instance();
+    let mut instance = instance();
+    instance.executor = Some(Arc::new(NoopExecutor));
     let id = instance.id.clone();
     composer.instance(instance);
     let settings = Settings {

@@ -56,6 +56,14 @@ fn rows() -> Vec<(&'static str, Row)> {
             "workspace.capsule.v1",
             Row::Read(vec![Case::new(scope(json!({})))]),
         ),
+        (
+            "workspace.git.observe.v1",
+            Row::Read(vec![Case::new(json!({}))]),
+        ),
+        (
+            "workspace.git.poll.v1",
+            Row::Read(vec![Case::new(json!({}))]),
+        ),
     ]
 }
 

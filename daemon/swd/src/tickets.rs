@@ -598,10 +598,14 @@ pub fn register_with_roles(
             },
         },
     });
-    observe.triggered_by = [sw_family_claims::ASSERT, sw_family_workspace::GIT_OBSERVE]
-        .into_iter()
-        .filter_map(|c| CapabilityName::new(c).ok())
-        .collect();
+    observe.triggered_by = [
+        sw_family_claims::ASSERT,
+        sw_family_workspace::GIT_OBSERVE,
+        sw_family_workspace::GIT_POLL,
+    ]
+    .into_iter()
+    .filter_map(|c| CapabilityName::new(c).ok())
+    .collect();
     observe.describe = Describe {
         summary: "Refresh cached ticket snapshots for tickets referenced in live claims.".into(),
         use_when: Some(

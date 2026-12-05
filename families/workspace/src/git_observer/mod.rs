@@ -1,4 +1,5 @@
-//! Track E1 / GWR-0b Git observer (`workspace.git.observe.v1`) and default claim vocabulary
+//! Track E1 / GWR-0b Git observer (`workspace.git.observe.v1` one-shot and
+//! `workspace.git.poll.v1` recurring background schedule) and default claim vocabulary
 //! (docs/proposals/forge/core-platform/edges.md, "Freshness" and "Phases: E1").
 //!
 //! Paginates the `machines` View across all offsets, probes running machines concurrently with
@@ -36,8 +37,11 @@ pub use parse::{
     parse_probe_detailed, vocabulary,
 };
 
-/// The Git observer capability name.
+/// The one-shot Git observer capability name.
 pub const GIT_OBSERVE: &str = GitObserve::NAME;
+
+/// The recurring background Git observer capability name.
+pub const GIT_POLL: &str = GitPoll::NAME;
 
 /// Observer recurring interval (30 s baseline per edges.md).
 pub const OBSERVE_INTERVAL: SignedDuration = SignedDuration::from_secs(30);
@@ -116,10 +120,21 @@ pub(crate) struct GitTarget {
     pub executor: Arc<dyn Executor>,
 }
 
-pub(crate) struct GitObserve {
+#[derive(Clone)]
+pub(crate) struct GitObserverCore {
     pub daemon: FamilyDaemonSlot,
     pub targets: Vec<GitTarget>,
     pub workspace_roots: Vec<String>,
+}
+
+/// One-shot `workspace.git.observe.v1`: observes Git state once and settles immediately.
+pub(crate) struct GitObserve {
+    pub core: GitObserverCore,
+}
+
+/// Recurring `workspace.git.poll.v1`: daemon-internal 30 s background observer.
+pub(crate) struct GitPoll {
+    pub core: GitObserverCore,
 }
 
 struct ProbeTask {
@@ -180,33 +195,8 @@ where
     .await
 }
 
-impl Verb for GitObserve {
-    const NAME: &'static str = "workspace.git.observe.v1";
-    type Input = GitObserveInput;
-    type Output = GitObserveOutput;
-    type Class = RepeatableRead;
-    type Failure = WorkspaceFailure;
-    type Mode = Plain;
-
-    fn describe() -> Described {
-        Described::new(
-            "Observes Git clones, worktrees, branches, dirty counts and upstream state on running machines into the claims View.",
-            "Never directly: swd runs this on its 30 s schedule and after workspace edits; read the claims View or machine-summary View instead.",
-        )
-        .arguments(&[
-            (
-                "machine",
-                "Optional machine name (`provider/name`) or resource ID; observes every running machine when omitted.",
-            ),
-            (
-                "roots",
-                "Optional list of guest workspace root directories to scan (defaults to $HOME/workspace, $HOME/stack, and $HOME/projects).",
-            ),
-        ])
-        .example(json!({}))
-    }
-
-    async fn run(
+impl GitObserverCore {
+    async fn observe(
         &self,
         input: GitObserveInput,
         call: EffectCall<'_>,
@@ -453,6 +443,70 @@ impl Verb for GitObserve {
     }
 }
 
+const GIT_OBSERVE_ARGUMENTS: &[(&str, &str)] = &[
+    (
+        "machine",
+        "Optional machine name (`provider/name`) or resource ID; observes every running machine when omitted.",
+    ),
+    (
+        "roots",
+        "Optional list of guest workspace root directories to scan (defaults to $HOME/workspace, $HOME/stack, and $HOME/projects).",
+    ),
+];
+
+impl Verb for GitObserve {
+    const NAME: &'static str = "workspace.git.observe.v1";
+    type Input = GitObserveInput;
+    type Output = GitObserveOutput;
+    type Class = RepeatableRead;
+    type Failure = WorkspaceFailure;
+    type Mode = Plain;
+
+    fn describe() -> Described {
+        Described::new(
+            "Observe Git clones, worktrees, branches, dirty counts, and upstream state on running machines once and publish into the claims View.",
+            "Use to verify live Git cleanliness (dirty count, checked-out branch, ahead/behind) on a running machine before teardown or after edits without starting a background schedule.",
+        )
+        .arguments(GIT_OBSERVE_ARGUMENTS)
+        .example(json!({}))
+    }
+
+    async fn run(
+        &self,
+        input: GitObserveInput,
+        call: EffectCall<'_>,
+    ) -> Result<Ran<GitObserveOutput>, WorkspaceFailure> {
+        self.core.observe(input, call).await
+    }
+}
+
+impl Verb for GitPoll {
+    const NAME: &'static str = "workspace.git.poll.v1";
+    type Input = GitObserveInput;
+    type Output = GitObserveOutput;
+    type Class = RepeatableRead;
+    type Failure = WorkspaceFailure;
+    type Mode = Plain;
+
+    fn describe() -> Described {
+        Described::new(
+            "Recurring background poll that refreshes Git clones, worktrees, branches, dirty counts, and upstream state on running machines into the claims View.",
+            "Never directly: swd runs this on its 30 s schedule and after workspace edits; read the claims View or machine-summary View, or call one-shot workspace.git.observe.v1 instead.",
+        )
+        .avoid_when("Invoking interactively from CLI or MCP: submitting a recurring capability never settles; use workspace.git.observe.v1 or read the claims View.")
+        .arguments(GIT_OBSERVE_ARGUMENTS)
+        .example(json!({}))
+    }
+
+    async fn run(
+        &self,
+        input: GitObserveInput,
+        call: EffectCall<'_>,
+    ) -> Result<Ran<GitObserveOutput>, WorkspaceFailure> {
+        self.core.observe(input, call).await
+    }
+}
+
 pub(crate) fn register_observer(
     composer: &mut Composer,
     host: &str,
@@ -484,12 +538,22 @@ pub(crate) fn register_observer(
     .filter_map(|c| CapabilityName::new(c).ok())
     .collect();
 
-    let verb = GitObserve {
+    let core = GitObserverCore {
         daemon,
         targets,
         workspace_roots,
     };
-    composer.capability(complete(declare(verb, host).options(|o| {
+
+    // One-shot repeatable read safe for CLI (`sw down` clean-workspace guard) and MCP.
+    let observe_verb = GitObserve { core: core.clone() };
+    composer.capability(complete(declare(observe_verb, host).options(|o| {
+        o.timeout = OBSERVE_TIMEOUT;
+        o.publishes = vec!["claims".into(), "operation".into()];
+    }))?);
+
+    // Recurring background observer started once by the daemon via `composer.follow`.
+    let poll_verb = GitPoll { core };
+    composer.capability(complete(declare(poll_verb, host).options(|o| {
         o.recurring(Recurrence {
             interval: OBSERVE_INTERVAL,
             jitter: SignedDuration::from_secs(3),
@@ -510,7 +574,7 @@ pub(crate) fn register_observer(
     if follow {
         composer.follow(StartRead {
             name: "workspace-git".into(),
-            capability: CapabilityName::new(GIT_OBSERVE)?,
+            capability: CapabilityName::new(GIT_POLL)?,
             arguments: json!({}),
         });
     }

@@ -2,7 +2,11 @@ package cli
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -193,5 +197,89 @@ func TestDestroyProbeHonorsSomewhereManagedManifest(t *testing.T) {
 	dirty := runProbe()
 	if len(dirty.Uninspected) != 1 || dirty.Uninspected[0].Path != "stack/user-notes.txt" {
 		t.Fatalf("expected unlisted user-notes.txt to be flagged uninspected, got %+v", dirty.Uninspected)
+	}
+}
+
+func TestVerifyRemoteWorkspaceCleanHydratesSpilledOutputArtifact(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "swd.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	schemaRaw := []byte(`{"properties":{"machine":{"type":"string"},"roots":{"type":"array"}},"type":"object"}`)
+	schemaSum := sha256.Sum256(schemaRaw)
+	schemaDigest := "sha256:" + hex.EncodeToString(schemaSum[:])
+
+	var dirtyCount int
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/daemon", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"arguments": map[string]string{"daemon": "auth_test"}})
+	})
+	mux.HandleFunc("/v1/views/registry", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"authority": "auth_test",
+			"position":  1,
+			"rows": []map[string]any{
+				{"capability": "workspace.git.observe.v1", "schema_in": schemaDigest, "availability": map[string]any{"available": true}},
+			},
+		})
+	})
+	mux.HandleFunc("/v1/schemas/", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"digest": schemaDigest, "schema": json.RawMessage(schemaRaw)})
+	})
+	spilledResult := map[string]any{"output_artifact": "art_spilled_git_observe"}
+	opDoc := contract.Operation{
+		ID:        "op_git_obs_1",
+		Authority: contract.Authority{Daemon: "auth_test"},
+		State:     contract.OperationStateSucceeded,
+		Result:    &spilledResult,
+	}
+	mux.HandleFunc("/v1/intents", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(opDoc)
+	})
+	mux.HandleFunc("/v1/operations/op_git_obs_1", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(opDoc)
+	})
+	mux.HandleFunc("/v1/views/evidence", func(w http.ResponseWriter, r *http.Request) {
+		if got := r.URL.Query().Get("ref"); got != "art_spilled_git_observe" {
+			http.Error(w, "unexpected ref "+got, http.StatusNotFound)
+			return
+		}
+		subj := "sw:machine/boat/test-box/repo/app/checkout/main"
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"authority": "auth_test",
+			"position":  1,
+			"rows": []map[string]any{
+				{"selector": "/machines_observed", "value": 1},
+				{"selector": "/claims", "value": []map[string]any{
+					{"subject": subj, "machine": "boat/test-box", "type": "checked_out", "object": "sw:repo/app/branch/main"},
+					{"subject": subj, "machine": "boat/test-box", "type": "dirty", "object": dirtyCount},
+					{"subject": subj, "machine": "boat/test-box", "type": "ahead", "object": 0},
+				}},
+			},
+		})
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	access := newDaemonAccess(sock, t.TempDir(), &bytes.Buffer{})
+	cmd := &cobra.Command{Use: "down"}
+	cmd.SetContext(t.Context())
+	opts := &globalOptions{format: output.Table, nonInteractive: true}
+	row := viewMachine{Machine: "boat/test-box", Observed: "running"}
+
+	dirtyCount = 0
+	if err := verifyRemoteWorkspaceClean(cmd, opts, access, row, []string{"/workspace/app"}); err != nil {
+		t.Fatalf("clean spilled workspace.git.observe.v1 output should pass, got: %v", err)
+	}
+
+	dirtyCount = 2
+	err = verifyRemoteWorkspaceClean(cmd, opts, access, row, []string{"/workspace/app"})
+	if errorCode(err) != "SW_DOWN_DIRTY_WORKSPACE" {
+		t.Fatalf("dirty spilled workspace.git.observe.v1 output should fail with SW_DOWN_DIRTY_WORKSPACE, got %v (code=%q)", err, errorCode(err))
 	}
 }

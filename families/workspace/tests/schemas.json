@@ -33,6 +33,22 @@
   },
   {
     "class": "repeatable_read",
+    "input": "{\"properties\":{\"machine\":{\"type\":[\"string\",\"null\"]},\"roots\":{\"items\":{\"type\":\"string\"},\"type\":[\"array\",\"null\"]}},\"type\":\"object\"}",
+    "input_digest": "sha256:c091b312328f89c4c383f82868eade53eae3706544e13c6e7fe733c417f5fee8",
+    "name": "workspace.git.observe.v1",
+    "output": "{\"properties\":{\"claim_subjects\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"claims\":{\"items\":true,\"type\":\"array\"},\"machines_observed\":{\"format\":\"uint\",\"minimum\":0,\"type\":\"integer\"},\"probe_errors\":{\"type\":\"array\"}},\"required\":[\"machines_observed\",\"claims\",\"claim_subjects\"],\"type\":\"object\"}",
+    "output_digest": "sha256:677e24bead832421475fe3ff6b633f52de0a147f7d2f87648e3b9e782654abaa"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"properties\":{\"machine\":{\"type\":[\"string\",\"null\"]},\"roots\":{\"items\":{\"type\":\"string\"},\"type\":[\"array\",\"null\"]}},\"type\":\"object\"}",
+    "input_digest": "sha256:c091b312328f89c4c383f82868eade53eae3706544e13c6e7fe733c417f5fee8",
+    "name": "workspace.git.poll.v1",
+    "output": "{\"properties\":{\"claim_subjects\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"claims\":{\"items\":true,\"type\":\"array\"},\"machines_observed\":{\"format\":\"uint\",\"minimum\":0,\"type\":\"integer\"},\"probe_errors\":{\"type\":\"array\"}},\"required\":[\"machines_observed\",\"claims\",\"claim_subjects\"],\"type\":\"object\"}",
+    "output_digest": "sha256:677e24bead832421475fe3ff6b633f52de0a147f7d2f87648e3b9e782654abaa"
+  },
+  {
+    "class": "repeatable_read",
     "input": "{\"additionalProperties\":false,\"properties\":{\"depth\":{\"type\":\"integer\"},\"include_hidden\":{\"type\":\"boolean\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"max_entries\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"root\":{\"type\":\"string\"},\"skip\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}},\"required\":[\"machine\"],\"type\":\"object\"}",
     "input_digest": "sha256:127c9378c27f7e40108d0c5f83b20306f749152f8a9ee56a734a97b35ebc88ba",
     "name": "workspace.list.v1",

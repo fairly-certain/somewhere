@@ -241,7 +241,7 @@ const P8_VPN_BOAT: &[&str] = &[
 ];
 
 const E0_CLAIMS: &[&str] = &["claims.assert.v1", "claims.retract.v1"];
-const E1_GIT_OBSERVER: &[&str] = &["workspace.git.observe.v1"];
+const E1_GIT_OBSERVER: &[&str] = &["workspace.git.observe.v1", "workspace.git.poll.v1"];
 /// What Phase 2B of the fast agent workspace registers wherever an instance has workspace
 /// calls, its kind's or the executor fallback's: the typed file verbs.
 const P2B_WORKSPACE_FS: &[&str] = &[

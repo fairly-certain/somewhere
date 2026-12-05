@@ -417,8 +417,10 @@ const (
 	WorkspaceEditV1 = "workspace.edit.v1"
 	// WorkspaceEvalV1 is workspace.eval.v1: Run a short JavaScript (Node.js) or Python Code-Mode script inside a running machine with a pre-loaded typed `ws` SDK (list, search, read, readMany, outline, json, run, and transactional write/replace when write: true).
 	WorkspaceEvalV1 = "workspace.eval.v1"
-	// WorkspaceGitObserveV1 is workspace.git.observe.v1: Observes Git clones, worktrees, branches, dirty counts and upstream state on running machines into the claims View.
+	// WorkspaceGitObserveV1 is workspace.git.observe.v1: Observe Git clones, worktrees, branches, dirty counts, and upstream state on running machines once and publish into the claims View.
 	WorkspaceGitObserveV1 = "workspace.git.observe.v1"
+	// WorkspaceGitPollV1 is workspace.git.poll.v1: Recurring background poll that refreshes Git clones, worktrees, branches, dirty counts, and upstream state on running machines into the claims View.
+	WorkspaceGitPollV1 = "workspace.git.poll.v1"
 	// WorkspaceListV1 is workspace.list.v1: List a directory in a running machine, with each entry's kind, size, mode and modification time.
 	WorkspaceListV1 = "workspace.list.v1"
 	// WorkspaceOutlineV1 is workspace.outline.v1: Extract compact structural symbol outlines (exports, types, interfaces, classes, functions, components, line ranges and sha256 digests) across files or a directory in a running machine.
@@ -641,6 +643,7 @@ var All = []string{
 	WorkspaceEditV1,
 	WorkspaceEvalV1,
 	WorkspaceGitObserveV1,
+	WorkspaceGitPollV1,
 	WorkspaceListV1,
 	WorkspaceOutlineV1,
 	WorkspacePatchV1,

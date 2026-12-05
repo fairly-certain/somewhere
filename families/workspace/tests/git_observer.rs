@@ -5,11 +5,14 @@
 //! Track E1 gate test (docs/proposals/forge/core-platform/edges.md, "Phases: E1").
 //!
 //! Creates a real Git repository on disk, runs `git worktree add` outside Forge, runs the
-//! `workspace.git.observe.v1` observer over a local shell `Executor`, and verifies:
+//! one-shot `workspace.git.observe.v1` and recurring `workspace.git.poll.v1` observers over a
+//! local shell `Executor`, and verifies:
 //! - `contains`, `checked_out`, `path`, `dirty`, `ahead`, `behind`, and derived `implements.matched`
 //!   appear in the `claims` View (with writer stamped by the kernel)
 //! - removing the worktree drops its `contains` edge on the next observation
-//! - `workspace.git.observe.v1` declares its 30 s recurrence and `triggered_by` including `workspace.edit.v1`
+//! - `workspace.git.observe.v1` is non-recurring (settles immediately on root submission)
+//! - `workspace.git.poll.v1` declares its 30 s recurrence, `triggered_by` including
+//!   `workspace.edit.v1`, and `StartRead` follow registration when `follow_git: true`
 
 mod common;
 
@@ -27,7 +30,9 @@ use sw_compute::{
 };
 use sw_core::driver::{self, Open};
 use sw_core::{Composer, DriverConfig};
-use sw_family_workspace::{EDIT, GIT_OBSERVE, Settings, match_issue_key, parse_probe, register};
+use sw_family_workspace::{
+    EDIT, GIT_OBSERVE, GIT_POLL, Settings, match_issue_key, parse_probe, register,
+};
 use sw_kernel::policy::{Layer, Policy, Saved};
 use sw_kernel::{
     Budget, CapabilityDecl, CapabilityName, Disposition, DynamicFeed, Effect, EffectCall,
@@ -277,14 +282,27 @@ async fn git_worktree_added_outside_forge_appears_in_claims_view() {
         .get(&CapabilityName::new(GIT_OBSERVE).expect("cap"))
         .expect("git observe registered");
     assert!(
-        obs_decl.schedule.is_some(),
-        "30s recurring schedule declared"
+        obs_decl.schedule.is_none(),
+        "one-shot workspace.git.observe.v1 must not declare a recurring schedule"
     );
     assert!(
-        obs_decl
+        obs_decl.triggered_by.is_empty(),
+        "one-shot workspace.git.observe.v1 must not declare background triggers"
+    );
+
+    let poll_decl = composition
+        .registry
+        .get(&CapabilityName::new(GIT_POLL).expect("cap"))
+        .expect("git poll registered");
+    assert!(
+        poll_decl.schedule.is_some(),
+        "30s recurring schedule declared on workspace.git.poll.v1"
+    );
+    assert!(
+        poll_decl
             .triggered_by
             .contains(&CapabilityName::new(EDIT).expect("cap")),
-        "workspace.edit.v1 triggers workspace.git.observe.v1"
+        "workspace.edit.v1 triggers workspace.git.poll.v1"
     );
     assert!(
         claim_types.get_type("checked_out").is_some(),
@@ -349,6 +367,7 @@ async fn git_worktree_added_outside_forge_appears_in_claims_view() {
         })
         .await
         .expect("submit obs");
+    let mut obs1_settled = false;
     for _ in 0..20_000 {
         if let Some(read) = daemon.operation(obs1.operation()).await.expect("op")
             && read.record.settled()
@@ -357,10 +376,15 @@ async fn git_worktree_added_outside_forge_appears_in_claims_view() {
                 read.record.result.as_ref().expect("res").state,
                 TerminalKind::Succeeded
             );
+            obs1_settled = true;
             break;
         }
         tokio::task::yield_now().await;
     }
+    assert!(
+        obs1_settled,
+        "one-shot workspace.git.observe.v1 must settle immediately"
+    );
 
     let claims_page = daemon
         .view(ViewRequest {
@@ -423,17 +447,24 @@ async fn git_worktree_added_outside_forge_appears_in_claims_view() {
         })
         .await
         .expect("submit obs2");
+    let mut obs2_settled = false;
     for _ in 0..20_000 {
-        if daemon
-            .operation(obs2.operation())
-            .await
-            .expect("op")
-            .is_some_and(|r| r.record.settled())
+        if let Some(read) = daemon.operation(obs2.operation()).await.expect("op")
+            && read.record.settled()
         {
+            assert_eq!(
+                read.record.result.as_ref().expect("res").state,
+                TerminalKind::Succeeded
+            );
+            obs2_settled = true;
             break;
         }
         tokio::task::yield_now().await;
     }
+    assert!(
+        obs2_settled,
+        "second one-shot workspace.git.observe.v1 must settle immediately"
+    );
 
     let after_remove = daemon
         .view(ViewRequest {
@@ -722,7 +753,7 @@ async fn git_observer_paginates_probes_concurrently_scans_multi_root_and_surface
     for _ in 0..5_000 {
         if let Some(read) = daemon.operation(obs.operation()).await.expect("op") {
             last_state = Some(format!("{:?}", read.record.state));
-            if read.record.result.is_some() {
+            if read.record.settled() {
                 res = read.record.result;
                 break;
             }
@@ -731,7 +762,7 @@ async fn git_observer_paginates_probes_concurrently_scans_multi_root_and_surface
     }
     let res = res.unwrap_or_else(|| {
         panic!(
-            "obs did not complete first run: state={last_state:?}, total={}, in_flight={}, peak={}",
+            "one-shot workspace.git.observe.v1 did not settle: state={last_state:?}, total={}, in_flight={}, peak={}",
             exec.total.load(Ordering::SeqCst),
             exec.in_flight.load(Ordering::SeqCst),
             exec.peak.load(Ordering::SeqCst),
@@ -781,6 +812,287 @@ async fn git_observer_paginates_probes_concurrently_scans_multi_root_and_surface
     assert!(
         claim_subjects.contains("res_m054/repo/app/checkout/main"),
         "missing page-2 machine claim (pagination missed row 54)"
+    );
+
+    daemon.stop();
+    let _ = started.thread.join();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn git_observe_is_one_shot_and_git_poll_preserves_recurring_schedule() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws_root = dir.path().join("workspace");
+    let remote_dir = dir.path().join("origin.git");
+    let repo_dir = ws_root.join("app");
+    std::fs::create_dir_all(&remote_dir).expect("mkdir remote");
+    std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    git(&remote_dir, &["init", "--bare", "-b", "main"]);
+    git(&repo_dir, &["init", "-b", "main"]);
+    std::fs::write(repo_dir.join("README.md"), "clean\n").expect("write");
+    git(&repo_dir, &["add", "."]);
+    git(&repo_dir, &["commit", "-m", "initial"]);
+    git(
+        &repo_dir,
+        &[
+            "remote",
+            "add",
+            "origin",
+            remote_dir.to_str().expect("utf8"),
+        ],
+    );
+    git(&repo_dir, &["push", "-u", "origin", "main"]);
+
+    let clock = Arc::new(ManualClock::new(
+        "2026-12-05T10:00:00Z".parse().expect("ts"),
+    ));
+    let mut composer = Composer::new();
+    let mut instance = common::instance();
+    instance.executor = Some(Arc::new(LocalShellExecutor));
+    composer.instance(instance);
+    composer.adapter("local");
+
+    let schema = SchemaDoc::parse(r#"{"type":"object"}"#).expect("schema");
+    composer.capability(CapabilityDecl::new(
+        CapabilityName::new("inventory.observe.v1").expect("cap"),
+        schema.clone(),
+        schema,
+        Effect::RepeatableRead(Arc::new(StaticMachines(json!([{
+            "machine": "local/dev-1",
+            "provider_instance": "local",
+            "observed": "running",
+            "resource": {"id": "res_dev1", "generation": 1}
+        }])))),
+        "local",
+    ));
+    composer.fold(ViewDecl::new(
+        FoldSpec {
+            view: "machines".into(),
+            key: "/resource/id".into(),
+            replace: true,
+            stale_seconds: None,
+            unavailable_seconds: None,
+        },
+        CapabilityName::new("inventory.observe.v1").expect("cap"),
+        "/machines",
+    ));
+    composer.fold(ViewDecl {
+        dynamic: Some(DynamicFeed {
+            rows: "/claims".into(),
+            subjects: Some("/claim_subjects".into()),
+            principal_capabilities: Vec::new(),
+        }),
+        index: Some("/object_key".into()),
+        ..ViewDecl::new(
+            FoldSpec {
+                view: "claims".into(),
+                key: "/key".into(),
+                replace: true,
+                stale_seconds: None,
+                unavailable_seconds: None,
+            },
+            CapabilityName::new(GIT_OBSERVE).expect("cap"),
+            "/claims",
+        )
+    });
+
+    register(
+        &mut composer,
+        &Settings {
+            workspace_root: Some(ws_root.display().to_string()),
+            follow_git: true,
+            ..Settings::default()
+        },
+    )
+    .expect("register workspace family");
+
+    let composition = composer.compose(1).expect("compose");
+
+    // Verify follow_git schedules recurring `workspace.git.poll.v1`, never one-shot observe.
+    let git_schedule = composition
+        .schedules
+        .iter()
+        .find(|s| s.name == "workspace-git")
+        .expect("workspace-git schedule registered when follow_git=true");
+    assert_eq!(git_schedule.capability.as_str(), GIT_POLL);
+
+    let obs_decl = composition
+        .registry
+        .get(&CapabilityName::new(GIT_OBSERVE).expect("cap"))
+        .expect("git observe decl");
+    assert!(obs_decl.schedule.is_none());
+    assert!(obs_decl.triggered_by.is_empty());
+
+    let poll_decl = composition
+        .registry
+        .get(&CapabilityName::new(GIT_POLL).expect("cap"))
+        .expect("git poll decl");
+    assert!(poll_decl.schedule.is_some());
+    assert!(
+        poll_decl
+            .triggered_by
+            .contains(&CapabilityName::new(EDIT).expect("cap"))
+    );
+
+    let started = driver::open(
+        &composition,
+        Open {
+            path: &dir.path().join("split.db"),
+            policy: allow_all(),
+            kernel: KernelConfig::default(),
+            ids: Box::new(RngIds::seeded(42)),
+            clock,
+            runtime: tokio::runtime::Handle::current(),
+            driver: DriverConfig::default(),
+        },
+    )
+    .expect("open");
+    let daemon = started.daemon.clone();
+    let me = Principal::Daemon(daemon.info().id);
+
+    // Seed machines view so res_dev1 is observed running.
+    let inv = daemon
+        .submit(Intent {
+            principal: me.clone(),
+            delegation: None,
+            parent: None,
+            key: IntentKey::new("inv-split").expect("key"),
+            capability: CapabilityName::new("inventory.observe.v1").expect("cap"),
+            arguments: json!({}),
+            expires: None,
+            preconditions: Vec::new(),
+            context: Default::default(),
+        })
+        .await
+        .expect("submit inv");
+    for _ in 0..20_000 {
+        if daemon
+            .operation(inv.operation())
+            .await
+            .expect("op")
+            .is_some_and(|r| r.record.settled())
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    // 1. One-shot `workspace.git.observe.v1` settles immediately and returns the exact clean
+    //    snapshot `down_guard.go:verifyRemoteWorkspaceClean` expects.
+    let obs = daemon
+        .submit(Intent {
+            principal: me.clone(),
+            delegation: None,
+            parent: None,
+            key: IntentKey::new("down-guard-check").expect("key"),
+            capability: CapabilityName::new(GIT_OBSERVE).expect("cap"),
+            arguments: json!({
+                "machine": "local/dev-1",
+                "roots": [ws_root.display().to_string()]
+            }),
+            expires: None,
+            preconditions: Vec::new(),
+            context: Default::default(),
+        })
+        .await
+        .expect("submit one-shot observe");
+
+    let mut settled_obs = None;
+    for _ in 0..20_000 {
+        if let Some(read) = daemon.operation(obs.operation()).await.expect("op")
+            && read.record.settled()
+        {
+            settled_obs = Some(read.record);
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let settled_obs = settled_obs.expect("one-shot workspace.git.observe.v1 must settle");
+    let obs_result = settled_obs.result.expect("observe result");
+    assert_eq!(obs_result.state, TerminalKind::Succeeded);
+    let obs_output = if let Some(ev_ref) = obs_result.output_artifact {
+        let retained = daemon
+            .log_reader()
+            .await
+            .expect("log reader")
+            .retained(ev_ref)
+            .expect("read retained output artifact")
+            .expect("retained output artifact exists");
+        retained
+            .body
+            .as_object()
+            .cloned()
+            .expect("spilled output artifact is JSON object")
+    } else {
+        obs_result.output.clone()
+    };
+    assert_eq!(
+        obs_output.get("machines_observed"),
+        Some(&json!(1)),
+        "obs_output={obs_output:?}"
+    );
+    assert!(
+        obs_output.get("probe_errors").is_none(),
+        "empty probe_errors must be omitted on wire: {obs_output:?}"
+    );
+    let claims = obs_output
+        .get("claims")
+        .and_then(Value::as_array)
+        .expect("claims array");
+    assert!(claims.iter().any(|c| {
+        c["type"] == "dirty"
+            && c["subject"] == "res_dev1/repo/app/checkout/main"
+            && c["object"]["value"] == 0
+    }));
+    assert!(claims.iter().any(|c| {
+        c["type"] == "ahead"
+            && c["subject"] == "res_dev1/repo/app/checkout/main"
+            && c["object"]["value"] == 0
+    }));
+    assert!(claims.iter().any(|c| {
+        c["type"] == "checked_out"
+            && c["subject"] == "res_dev1/repo/app/checkout/main"
+            && c["object"]["subject"] == "res_dev1/repo/app/branch/main"
+    }));
+
+    // 2. Recurring `workspace.git.poll.v1` completes its first run and stays non-settled
+    //    (scheduled for the next 30 s tick).
+    let poll = daemon
+        .submit(Intent {
+            principal: me,
+            delegation: None,
+            parent: None,
+            key: IntentKey::new("git-poll-recurring").expect("key"),
+            capability: CapabilityName::new(GIT_POLL).expect("cap"),
+            arguments: json!({
+                "machine": "local/dev-1",
+                "roots": [ws_root.display().to_string()]
+            }),
+            expires: None,
+            preconditions: Vec::new(),
+            context: Default::default(),
+        })
+        .await
+        .expect("submit recurring poll");
+
+    let mut poll_record = None;
+    for _ in 0..20_000 {
+        if let Some(read) = daemon.operation(poll.operation()).await.expect("op")
+            && read.record.result.is_some()
+        {
+            poll_record = Some(read.record);
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let poll_record = poll_record.expect("recurring workspace.git.poll.v1 completes first tick");
+    assert_eq!(
+        poll_record.result.as_ref().expect("poll result").state,
+        TerminalKind::Succeeded
+    );
+    assert!(
+        !poll_record.settled(),
+        "recurring workspace.git.poll.v1 must remain scheduled (non-settled), state={:?}",
+        poll_record.state
     );
 
     daemon.stop();

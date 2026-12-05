@@ -411,8 +411,10 @@ pub const WORKSPACE_COMBINE_V1: &str = "workspace.combine.v1";
 pub const WORKSPACE_EDIT_V1: &str = "workspace.edit.v1";
 /// Run a short JavaScript (Node.js) or Python Code-Mode script inside a running machine with a pre-loaded typed `ws` SDK (list, search, read, readMany, outline, json, run, and transactional write/replace when write: true).
 pub const WORKSPACE_EVAL_V1: &str = "workspace.eval.v1";
-/// Observes Git clones, worktrees, branches, dirty counts and upstream state on running machines into the claims View.
+/// Observe Git clones, worktrees, branches, dirty counts, and upstream state on running machines once and publish into the claims View.
 pub const WORKSPACE_GIT_OBSERVE_V1: &str = "workspace.git.observe.v1";
+/// Recurring background poll that refreshes Git clones, worktrees, branches, dirty counts, and upstream state on running machines into the claims View.
+pub const WORKSPACE_GIT_POLL_V1: &str = "workspace.git.poll.v1";
 /// List a directory in a running machine, with each entry's kind, size, mode and modification time.
 pub const WORKSPACE_LIST_V1: &str = "workspace.list.v1";
 /// Extract compact structural symbol outlines (exports, types, interfaces, classes, functions, components, line ranges and sha256 digests) across files or a directory in a running machine.
@@ -634,6 +636,7 @@ pub const ALL: &[&str] = &[
     WORKSPACE_EDIT_V1,
     WORKSPACE_EVAL_V1,
     WORKSPACE_GIT_OBSERVE_V1,
+    WORKSPACE_GIT_POLL_V1,
     WORKSPACE_LIST_V1,
     WORKSPACE_OUTLINE_V1,
     WORKSPACE_PATCH_V1,
