@@ -420,7 +420,9 @@ pub(crate) fn commit_ephemeral_results(
     }
 }
 
-/// Returns `record.result` with any live ephemeral result output merged in for in-memory Views.
+/// Returns `record.result` with any live ephemeral result output merged in for single-Operation
+/// in-memory reads, clearing `output_artifact` so CLI hydration never overwrites live fields with
+/// the journal-scrubbed spilled artifact.
 pub(crate) fn result_with_ephemeral(
     core: &Core,
     record: &crate::operation::Operation,
@@ -428,6 +430,7 @@ pub(crate) fn result_with_ephemeral(
     let mut result = record.result.clone()?;
     if let Some(ephemeral) = core.ephemeral_results.get(&record.id) {
         result.output = ephemeral.clone();
+        result.output_artifact = None;
     }
     Some(result)
 }

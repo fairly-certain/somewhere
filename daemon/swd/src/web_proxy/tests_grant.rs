@@ -499,7 +499,12 @@ async fn ingress_grant_returns_live_token_while_redacting_sqlite_journal_and_exp
         "live caller must receive unredacted swg_ token, got: {live_token:?}"
     );
 
-    // 2. Live `operation` View also carries the unredacted one-time token in RAM.
+    // 2. Live `operation` View also carries the unredacted one-time token in RAM with
+    // `output_artifact` cleared, whereas bulk `operations` View stays scrubbed (`[REDACTED]`).
+    assert!(
+        live_result.output_artifact.is_none(),
+        "live ephemeral merge must clear output_artifact so CLI hydration preserves live token"
+    );
     let op_view = daemon
         .view(ViewRequest {
             view: "operation".into(),
@@ -517,6 +522,32 @@ async fn ingress_grant_returns_live_token_while_redacting_sqlite_journal_and_exp
         op_view.rows[0]["result"]["token"].as_str(),
         Some(live_token.as_str())
     );
+    assert!(op_view.rows[0]["result"]["output_artifact"].is_null());
+
+    let bulk_ops_view = daemon
+        .view(ViewRequest {
+            view: "operations".into(),
+            operation: None,
+            arguments: Default::default(),
+            budget: Default::default(),
+            offset: 0,
+            principal: None,
+            delegation: None,
+            context: Default::default(),
+        })
+        .await
+        .expect("operations view");
+    let bulk_json = serde_json::to_string(&bulk_ops_view).expect("serialize operations view");
+    assert!(
+        !bulk_json.contains("swg_"),
+        "bulk operations View must never leak raw swg_ tokens: {bulk_json}"
+    );
+    let matching_row = bulk_ops_view
+        .rows
+        .iter()
+        .find(|r| r["id"].as_str() == Some(&op_id.to_string()))
+        .expect("grant op in operations view");
+    assert_eq!(matching_row["result"]["token"].as_str(), Some("[REDACTED]"));
 
     // 3. Journal entry in `OperationRead.journal` is redacted.
     let journal_result = settled

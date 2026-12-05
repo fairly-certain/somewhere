@@ -34,6 +34,18 @@ const KNOWN_STATES: &[&str] = &[
 const DEFAULT_LIMIT: usize = 128;
 const MAX_LIMIT: usize = 512;
 
+/// An Operation record for the single-Operation `operation` View, merging any live RAM-only
+/// ephemeral output (`redact_result_journal`) for the caller addressing that `op_ID`.
+pub(crate) fn operation_row_live(core: &Core, record: &Operation) -> Value {
+    let mut row = crate::kernel::operation_row(core, record);
+    if let Some(live) = crate::pipeline_settle::result_with_ephemeral(core, record)
+        && let Some(map) = row.as_object_mut()
+    {
+        map.insert("result".into(), json!(live));
+    }
+    row
+}
+
 fn parse_after_seq(request: &ViewRequest) -> Result<u64, Refusal> {
     match request.arguments.get("after_seq") {
         None => Ok(0),

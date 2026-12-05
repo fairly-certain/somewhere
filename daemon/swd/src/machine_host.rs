@@ -25,8 +25,6 @@ pub(crate) fn firecracker_factory()
     }))
 }
 
-/// Injects Firecracker's durable metadata sidecar path after `configured` digest computation so
-/// capture-restore metadata survives provider reopens without altering placement digests.
 /// Injects default host user, seed paths, reserved `base`, and fallback OCI image on shipped
 /// Apple provider instances when not explicitly configured.
 pub(crate) fn inject_apple_defaults(
@@ -60,6 +58,8 @@ pub(crate) fn inject_apple_defaults(
     }
 }
 
+/// Injects Firecracker's durable metadata sidecar path after `configured` digest computation so
+/// capture-restore metadata survives provider reopens without altering placement digests.
 pub(crate) fn inject_fc_meta(
     firecracker: bool,
     spec: &sw_config::InstanceSpec,

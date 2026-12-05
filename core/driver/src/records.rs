@@ -29,6 +29,7 @@ pub(crate) fn read_operation(
         && let Some(result) = record.result.as_mut()
     {
         result.output = output.clone();
+        result.output_artifact = None;
     }
     Some(Box::new(OperationRead {
         record,

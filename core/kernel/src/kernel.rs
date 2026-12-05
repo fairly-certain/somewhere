@@ -3615,7 +3615,7 @@ fn step(core: &mut Core, tx: &mut Txn<'_, Full>, now: Timestamp) -> Result<Stepp
     Ok((started, handled, replan, false))
 }
 
-/// An Operation record as the `operation` and `operations` Views show it.
+/// An Operation record as the bulk `operations` View shows it (redacted `record.result` only).
 pub(crate) fn operation_row(core: &Core, record: &Operation) -> Value {
     let (state, waiting) = crate::views::operation_state_and_waiting(core, record);
     let last_seq = record.last_seq;
@@ -3646,7 +3646,7 @@ pub(crate) fn operation_row(core: &Core, record: &Operation) -> Value {
         "leases": record.leases,
         "compensation": record.compensation.map(|c| c.to_string()),
         "owner": record.owner.map(|o| o.to_string()),
-        "result": crate::pipeline_settle::result_with_ephemeral(core, record),
+        "result": record.result,
     });
     if !record.context.is_default()
         && let Some(map) = row.as_object_mut()
@@ -3743,7 +3743,7 @@ fn view(core: &Core, request: ViewRequest, now: Timestamp) -> Result<ViewPage, R
             page(
                 core,
                 "operation",
-                vec![operation_row(core, record)],
+                vec![crate::views_operations::operation_row_live(core, record)],
                 &request,
             )
         }
