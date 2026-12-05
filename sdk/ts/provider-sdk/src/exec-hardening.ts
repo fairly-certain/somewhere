@@ -1,0 +1,1149 @@
+/**
+ * Exec hardening primitives shared by cloud compute providers.
+ *
+ * Lifted from the boat.dev provider (bulk exec concurrency, guest exec readiness,
+ * verified stdin staging, detached draining) and the Daytona provider (name -> id +
+ * labels cache with a direct `GET /{id}` fallback for eventually consistent lists).
+ *
+ * Every primitive is transport-agnostic: a provider passes a {@link GuestExec}
+ * callback that runs one shell command in the guest over its own upstream wire
+ * contract, so adopting a primitive never changes what a provider sends upstream
+ * beyond the extra guest commands the primitive documents.
+ */
+import { createHash, randomBytes } from "node:crypto";
+import { OutcomeUnknown, Reason, Refusal, requireExitStatus } from "./errors.ts";
+import { shellQuote, sleepAbortable } from "./helpers.ts";
+import { Ran, type Action, type MachineState, type RanResult, type RunOutputWriter } from "./types.ts";
+
+/** Refusal reason for a provider-side or upstream exec concurrency / rate limit. */
+export const SW_PROVIDER_RATE_LIMITED = "SW_PROVIDER_RATE_LIMITED";
+
+export const DEFAULT_MAX_CONCURRENT_EXEC_GLOBAL = 12;
+export const DEFAULT_MAX_CONCURRENT_EXEC_PER_SANDBOX = 3;
+export const DEFAULT_EXEC_SEMAPHORE_WAIT_MS = 30_000;
+export const DEFAULT_GUEST_EXEC_READY_TIMEOUT_MS = 15_000;
+export const DEFAULT_GUEST_EXEC_READY_POLL_MS = 500;
+export const DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS = 5;
+export const DEFAULT_STAGE_STDIN_CHUNK_BYTES = 48 * 1024;
+export const DEFAULT_STAGE_STDIN_CONCURRENCY = 2;
+export const DEFAULT_DETACHED_POLL_INTERVAL_MS = 1500;
+export const DEFAULT_DETACHED_READ_SLICE_BYTES = 64 * 1024;
+export const DEFAULT_DETACHED_MAX_DRAIN_POLLS = 256;
+export const DEFAULT_EVENTUAL_CONSISTENCY_CACHE_MAX_ENTRIES = 4096;
+/** Guest directory staged stdin and detached job state live in by default. */
+export const DEFAULT_GUEST_TMP_DIR = "/tmp";
+/** The guest command {@link waitForExecReady} probes with by default. */
+export const EXEC_READY_PROBE_COMMAND = "/bin/true";
+
+function abortReason(signal: AbortSignal | undefined): Error {
+  return signal?.reason instanceof Error ? signal.reason : new Error("aborted");
+}
+
+function guestTmpDir(tmpDir: string): string {
+  if (!tmpDir.startsWith("/")) {
+    throw new RangeError(`guest tmpDir must be an absolute path, got ${JSON.stringify(tmpDir)}`);
+  }
+  return tmpDir.replace(/\/+$/, "");
+}
+
+function requirePositiveInteger(value: number, what: string): number {
+  if (!Number.isInteger(value) || value < 1) {
+    throw new RangeError(`${what} must be a positive integer, got ${value}`);
+  }
+  return value;
+}
+
+// ---------------------------------------------------------------------------
+// AsyncSemaphore
+// ---------------------------------------------------------------------------
+
+export interface SemaphoreAcquireOptions {
+  /** Longest time to queue for a permit. `0` (or less) fails at once when saturated. */
+  timeoutMs?: number;
+  /** Aborting rejects a queued acquire with the signal's reason and frees its queue slot. */
+  signal?: AbortSignal;
+  /** Builds the error thrown on a wait timeout; defaults to a plain `Error`. */
+  onTimeout?: () => Error;
+}
+
+/**
+ * Lightweight FIFO async semaphore with a bounded wait timeout and AbortSignal support.
+ *
+ * A released permit is handed directly to the oldest waiter, so a late arrival can
+ * never overtake the queue. `acquire` resolves to a one-shot idempotent releaser, so
+ * a permit is returned exactly once however often `finally` blocks call it.
+ */
+export class AsyncSemaphore {
+  private inFlight = 0;
+  private readonly waiters: Array<{
+    resolve: () => void;
+    reject: (err: Error) => void;
+    cleanup: () => void;
+  }> = [];
+
+  constructor(readonly limit: number) {
+    requirePositiveInteger(limit, "AsyncSemaphore limit");
+  }
+
+  /** Permits currently held. */
+  get active(): number {
+    return this.inFlight;
+  }
+
+  /** Acquires currently waiting for a permit. */
+  get queued(): number {
+    return this.waiters.length;
+  }
+
+  isIdle(): boolean {
+    return this.inFlight === 0 && this.waiters.length === 0;
+  }
+
+  async acquire(options?: SemaphoreAcquireOptions): Promise<() => void> {
+    if (options?.signal?.aborted) {
+      throw abortReason(options.signal);
+    }
+    if (this.inFlight < this.limit) {
+      this.inFlight++;
+      return this.makeReleaser();
+    }
+    const timeoutMs = options?.timeoutMs;
+    if (timeoutMs !== undefined && timeoutMs <= 0) {
+      throw options?.onTimeout?.() ?? new Error("semaphore acquire timed out");
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const onAbort = () => {
+        removeWaiter();
+        cleanup();
+        reject(abortReason(options?.signal));
+      };
+      const cleanup = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        options?.signal?.removeEventListener("abort", onAbort);
+      };
+      const waiter = { resolve, reject, cleanup };
+      const removeWaiter = () => {
+        const idx = this.waiters.indexOf(waiter);
+        if (idx >= 0) this.waiters.splice(idx, 1);
+      };
+
+      if (timeoutMs !== undefined) {
+        timer = setTimeout(() => {
+          removeWaiter();
+          cleanup();
+          reject(options?.onTimeout?.() ?? new Error(`semaphore acquire timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }
+      options?.signal?.addEventListener("abort", onAbort, { once: true });
+      this.waiters.push(waiter);
+    });
+
+    return this.makeReleaser();
+  }
+
+  /** Runs `fn` while holding one permit, releasing it however `fn` settles. */
+  async run<T>(fn: () => Promise<T>, options?: SemaphoreAcquireOptions): Promise<T> {
+    const release = await this.acquire(options);
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  private makeReleaser(): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = this.waiters.shift();
+      if (next) {
+        // Direct handoff: the permit passes to the oldest waiter without being freed.
+        next.cleanup();
+        next.resolve();
+      } else {
+        this.inFlight = Math.max(0, this.inFlight - 1);
+      }
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ExecConcurrencyGuard
+// ---------------------------------------------------------------------------
+
+/** Builds the `SW_PROVIDER_RATE_LIMITED` refusal used for exec saturation and upstream 429s. */
+export function rateLimitedRefusal(message: string, opts?: { action?: Action; resource?: string }): Refusal {
+  const refusal = new Refusal(SW_PROVIDER_RATE_LIMITED, message).withAction(opts?.action ?? "exec");
+  if (opts?.resource) refusal.withResource(opts.resource);
+  return refusal;
+}
+
+export interface ExecConcurrencyGuardOptions {
+  /** Human name of the upstream for refusal messages, e.g. `boat.dev`. */
+  provider: string;
+  /** Provider instance the global bound applies to, named in the global refusal. */
+  instanceId?: string;
+  /** In-flight guest execs allowed across the whole instance. */
+  maxGlobal?: number;
+  /** In-flight guest execs allowed against one sandbox. */
+  maxPerSandbox?: number;
+  /** Longest time one exec queues for both permits before `SW_PROVIDER_RATE_LIMITED`. */
+  waitMs?: number;
+}
+
+export interface ExecPermitOptions {
+  signal?: AbortSignal;
+  /** Label for the sandbox in refusals (usually the machine name); defaults to the sandbox id. */
+  resource?: string;
+  action?: Action;
+}
+
+/**
+ * Bounds guest exec concurrency per sandbox and across the provider instance.
+ *
+ * An exec takes its per-sandbox permit first and the global permit second, both
+ * against one shared deadline, and fails with `SW_PROVIDER_RATE_LIMITED` rather than
+ * queueing without bound. Wrap only the leaf upstream call: never hold a permit while
+ * acquiring another for the same sandbox, or a bulk helper will starve itself.
+ */
+export class ExecConcurrencyGuard {
+  readonly provider: string;
+  readonly instanceId: string | undefined;
+  readonly maxGlobal: number;
+  readonly maxPerSandbox: number;
+  readonly waitMs: number;
+  private readonly global: AsyncSemaphore;
+  private readonly perSandbox = new Map<string, AsyncSemaphore>();
+
+  constructor(options: ExecConcurrencyGuardOptions) {
+    this.provider = options.provider;
+    this.instanceId = options.instanceId;
+    this.maxGlobal = requirePositiveInteger(options.maxGlobal ?? DEFAULT_MAX_CONCURRENT_EXEC_GLOBAL, "maxGlobal");
+    this.maxPerSandbox = requirePositiveInteger(
+      options.maxPerSandbox ?? DEFAULT_MAX_CONCURRENT_EXEC_PER_SANDBOX,
+      "maxPerSandbox",
+    );
+    const waitMs = options.waitMs ?? DEFAULT_EXEC_SEMAPHORE_WAIT_MS;
+    if (!Number.isFinite(waitMs) || waitMs < 0) {
+      throw new RangeError(`waitMs must be a non-negative number, got ${waitMs}`);
+    }
+    this.waitMs = waitMs;
+    this.global = new AsyncSemaphore(this.maxGlobal);
+  }
+
+  /** Execs in flight across the instance. */
+  get globalActive(): number {
+    return this.global.active;
+  }
+
+  /** Execs queued for the global permit. */
+  get globalQueued(): number {
+    return this.global.queued;
+  }
+
+  /** Execs in flight against one sandbox. */
+  sandboxActive(sandboxId: string): number {
+    return this.perSandbox.get(sandboxId)?.active ?? 0;
+  }
+
+  /** Sandboxes with a live per-sandbox semaphore; idle ones are dropped. */
+  get trackedSandboxes(): number {
+    return this.perSandbox.size;
+  }
+
+  private semaphoreFor(sandboxId: string): AsyncSemaphore {
+    let sem = this.perSandbox.get(sandboxId);
+    if (!sem) {
+      sem = new AsyncSemaphore(this.maxPerSandbox);
+      this.perSandbox.set(sandboxId, sem);
+    }
+    return sem;
+  }
+
+  private prune(sandboxId: string, sem: AsyncSemaphore): void {
+    if (sem.isIdle() && this.perSandbox.get(sandboxId) === sem) {
+      this.perSandbox.delete(sandboxId);
+    }
+  }
+
+  /** Takes both permits; the returned one-shot releaser gives them back. */
+  async acquire(sandboxId: string, options?: ExecPermitOptions): Promise<() => void> {
+    const resource = options?.resource ?? sandboxId;
+    const action = options?.action ?? "exec";
+    const signal = options?.signal;
+    const deadline = Date.now() + this.waitMs;
+    const sem = this.semaphoreFor(sandboxId);
+    let releaseSandbox: (() => void) | undefined;
+    let releaseGlobal: (() => void) | undefined;
+    try {
+      releaseSandbox = await sem.acquire({
+        timeoutMs: Math.max(0, deadline - Date.now()),
+        signal,
+        onTimeout: () =>
+          rateLimitedRefusal(
+            `${this.provider} exec concurrency limit reached for ${resource} (${this.maxPerSandbox} in-flight per sandbox) after waiting ${this.waitMs}ms; retry once active commands finish or reduce parallel execs`,
+            { action, resource },
+          ),
+      });
+      releaseGlobal = await this.global.acquire({
+        timeoutMs: Math.max(0, deadline - Date.now()),
+        signal,
+        onTimeout: () =>
+          rateLimitedRefusal(
+            `${this.provider} global exec concurrency limit reached (${this.maxGlobal} in-flight across instance ${this.instanceId ?? "unknown"}) after waiting ${this.waitMs}ms; retry once active commands finish or reduce parallel execs`,
+            { action, resource },
+          ),
+      });
+    } catch (err) {
+      releaseSandbox?.();
+      this.prune(sandboxId, sem);
+      throw err;
+    }
+    const heldSandbox = releaseSandbox;
+    const heldGlobal = releaseGlobal;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      heldGlobal();
+      heldSandbox();
+      this.prune(sandboxId, sem);
+    };
+  }
+
+  /** Runs `fn` while holding both permits, releasing them however `fn` settles. */
+  async run<T>(sandboxId: string, fn: () => Promise<T>, options?: ExecPermitOptions): Promise<T> {
+    const release = await this.acquire(sandboxId, options);
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Guest exec callback
+// ---------------------------------------------------------------------------
+
+/** What one guest command did: it ran to an exit status, or the sandbox was not running. */
+export type GuestExecResult =
+  | { kind: "ran"; exitCode: number; stdout: string; stderr: string }
+  | { kind: "not_running"; state: MachineState };
+
+export interface GuestExecOptions {
+  /**
+   * Stable per-step suffix (`stdin-prep`, `exec-ready-0`, `poll-3`, ...). A provider
+   * with idempotency keys derives the step key from it, e.g. `${cx.key}-${tag}`.
+   */
+  tag: string;
+  /** Guest-side timeout for the command. */
+  timeoutSeconds: number;
+  /** Absent when the step must run even after the caller aborted (cleanup, kill). */
+  signal?: AbortSignal;
+  /** Transport timeout hint; set only by {@link waitForExecReady} to bound a probe. */
+  httpTimeoutMs?: number;
+}
+
+/**
+ * Runs one `/bin/sh` command in the guest. Implementations return `not_running`
+ * when the upstream says the sandbox is not running and throw `Refusal` /
+ * `OutcomeUnknown` for everything else.
+ */
+export type GuestExec = (command: string, options: GuestExecOptions) => Promise<GuestExecResult>;
+
+// ---------------------------------------------------------------------------
+// waitForExecReady
+// ---------------------------------------------------------------------------
+
+export interface WaitForExecReadyOptions {
+  exec: GuestExec;
+  /** Label for the sandbox in errors (usually the machine name). */
+  resource: string;
+  /** The verb being settled; names the `OutcomeUnknown` on failure. Default `start`. */
+  action?: Action;
+  signal?: AbortSignal;
+  /** Total budget for the probe loop. */
+  timeoutMs?: number;
+  /** Delay before the second probe. */
+  pollMs?: number;
+  /** Multiplier applied to the delay after each failed probe; `1` keeps it fixed. */
+  backoffFactor?: number;
+  /** Ceiling for the backed-off delay. Defaults to `pollMs` times 8. */
+  maxPollMs?: number;
+  /** Guest-side timeout of one probe, shortened as the budget runs out. */
+  probeTimeoutSeconds?: number;
+  /** Probe command; must exit 0 when the guest exec channel works. */
+  command?: string;
+  /**
+   * Whether a thrown error ends the wait at once instead of being retried. Defaults
+   * to refusals that a retry cannot cure: expired credentials, an absent target and
+   * an idempotency key conflict.
+   */
+  isFatal?: (err: unknown) => boolean;
+}
+
+export interface ExecReadyReport {
+  /** Probes sent, including the successful one. */
+  attempts: number;
+  elapsedMs: number;
+}
+
+function isFatalProbeError(err: unknown): boolean {
+  return (
+    err instanceof Refusal &&
+    (err.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED ||
+      err.reason === Reason.SW_PROVIDER_TARGET_ABSENT ||
+      err.reason === Reason.SW_PROVIDER_KEY_CONFLICT)
+  );
+}
+
+/**
+ * Probes the guest exec channel with a bounded `/bin/true` retry loop.
+ *
+ * A control plane can report `running` before the in-guest exec agent accepts
+ * commands. Call this before reporting `state=running` from create, start or
+ * restore, so the first real exec does not race the agent. It resolves once a
+ * probe exits 0 and throws `OutcomeUnknown` when the budget runs out or the caller
+ * aborts, because the machine exists but its readiness is unproven.
+ */
+export async function waitForExecReady(options: WaitForExecReadyOptions): Promise<ExecReadyReport> {
+  const action = options.action ?? "start";
+  const resource = options.resource;
+  const signal = options.signal;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_GUEST_EXEC_READY_TIMEOUT_MS;
+  const basePollMs = Math.max(0, options.pollMs ?? DEFAULT_GUEST_EXEC_READY_POLL_MS);
+  const backoffFactor = Math.max(1, options.backoffFactor ?? 1);
+  const maxPollMs = Math.max(basePollMs, options.maxPollMs ?? basePollMs * 8);
+  const probeSeconds = Math.max(1, options.probeTimeoutSeconds ?? DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS);
+  const command = options.command ?? EXEC_READY_PROBE_COMMAND;
+  const isFatal = options.isFatal ?? isFatalProbeError;
+
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
+  let attempt = 0;
+  let pollMs = basePollMs;
+  let lastError = "guest exec channel did not answer";
+
+  while (true) {
+    if (signal?.aborted) {
+      throw new OutcomeUnknown(action, `guest exec readiness probe aborted on ${resource}`);
+    }
+    const remainingMs = deadline - Date.now();
+    const timeoutSeconds = Math.max(1, Math.min(probeSeconds, Math.ceil(Math.max(1_000, remainingMs) / 1000)));
+    const httpTimeoutMs = Math.max(1_000, Math.min(timeoutSeconds * 1000 + 2_000, Math.max(1_000, remainingMs)));
+    try {
+      const res = await options.exec(command, {
+        tag: `exec-ready-${attempt++}`,
+        timeoutSeconds,
+        signal,
+        httpTimeoutMs,
+      });
+      if (res.kind === "ran" && res.exitCode === 0) {
+        return { attempts: attempt, elapsedMs: Date.now() - startedAt };
+      }
+      if (res.kind === "not_running") {
+        lastError = `sandbox exec not ready yet (state=${res.state.kind})`;
+      } else {
+        lastError = `${command} exited ${res.exitCode}${res.stderr.trim() ? `: ${res.stderr.trim()}` : ""}`;
+      }
+    } catch (err) {
+      if (signal?.aborted) {
+        throw new OutcomeUnknown(action, `guest exec readiness probe aborted on ${resource}`);
+      }
+      if (isFatal(err)) throw err;
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+
+    const leftMs = deadline - Date.now();
+    if (leftMs <= 0) {
+      throw new OutcomeUnknown(
+        action,
+        `guest exec channel on ${resource} did not become ready within ${Math.ceil(timeoutMs / 1000)}s after ${attempt} probe(s): ${lastError}`,
+      );
+    }
+    await sleepAbortable(Math.min(pollMs, leftMs), signal).catch(() => {});
+    pollMs = Math.min(maxPollMs, pollMs * backoffFactor);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Verified stdin staging
+// ---------------------------------------------------------------------------
+
+/** Lowercase hex SHA-256 of `bytes`. */
+export function sha256Hex(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+export interface StagedStdinPaths {
+  /** The assembled stdin file. */
+  remotePath: string;
+  /** Directory the chunk parts are written to before assembly. */
+  stagedDir: string;
+}
+
+/**
+ * Derives guest paths for one staging attempt. The nonce keeps two attempts under
+ * one idempotency key (a retry racing its predecessor) from sharing files.
+ */
+export function stagedStdinPaths(
+  instanceId: string,
+  key: string,
+  nonce?: string,
+  tmpDir: string = DEFAULT_GUEST_TMP_DIR,
+): StagedStdinPaths {
+  const salt = nonce ?? randomBytes(4).toString("hex");
+  const keyHash = createHash("sha256").update(`${instanceId}\0${key}\0${salt}`).digest("hex").slice(0, 16);
+  const remotePath = `${guestTmpDir(tmpDir)}/forge-stdin-${keyHash}`;
+  return { remotePath, stagedDir: `${remotePath}.d` };
+}
+
+export interface StagedFileExpectation {
+  /** Guest path of the staged file. */
+  remotePath: string;
+  expectedBytes: number;
+  /** Lowercase hex SHA-256 the file must have. */
+  expectedSha256: string;
+  /** Prefix of guest-side diagnostics, e.g. `forge-boat`. */
+  label: string;
+  /**
+   * Directory of `p<part>` chunk files. When set the command first concatenates
+   * them (in `LC_ALL=C` glob order) into `remotePath`, and removes the directory
+   * afterwards whatever the verdict.
+   */
+  stagedDir?: string;
+}
+
+function assertSha256Hex(value: string): void {
+  if (!/^[0-9a-f]{64}$/.test(value)) {
+    throw new RangeError(`expected a lowercase 64-hex SHA-256 digest, got ${JSON.stringify(value)}`);
+  }
+}
+
+function assertByteCount(value: number): void {
+  if (!Number.isInteger(value) || value < 0) {
+    throw new RangeError(`expected a non-negative integer byte count, got ${value}`);
+  }
+}
+
+function assertShellSafeLabel(label: string): void {
+  if (!/^[A-Za-z0-9._-]+$/.test(label)) {
+    throw new RangeError(`label must match [A-Za-z0-9._-]+, got ${JSON.stringify(label)}`);
+  }
+}
+
+/**
+ * Builds the guest command that checks a staged file's size (`wc -c`) and SHA-256
+ * (`sha256sum`, else `shasum -a 256`), and deletes it on a mismatch.
+ *
+ * Exit status: 0 with `BYTES=<n>` and `SHA=<hex>` on stdout when the file matches,
+ * 125 on a mismatch (file removed), 127 when the guest has neither digest tool
+ * (file removed).
+ */
+export function buildStagedFileVerifyCommand(expect: StagedFileExpectation): string {
+  assertSha256Hex(expect.expectedSha256);
+  assertByteCount(expect.expectedBytes);
+  assertShellSafeLabel(expect.label);
+  const dir = expect.stagedDir === undefined ? undefined : shellQuote(expect.stagedDir);
+  const discard = dir === undefined ? `rm -f "$t"` : `rm -rf ${dir} "$t"`;
+  return (
+    `t=${shellQuote(expect.remotePath)}; ` +
+    (dir === undefined ? "" : `LC_ALL=C cat ${dir}/p* > "$t" || exit $?; `) +
+    `sz=$(wc -c < "$t" | tr -d ' \\t\\r\\n'); ` +
+    `if command -v sha256sum >/dev/null 2>&1; then sha=$(sha256sum "$t" | awk '{print $1}'); ` +
+    `elif command -v shasum >/dev/null 2>&1; then sha=$(shasum -a 256 "$t" | awk '{print $1}'); ` +
+    `else ${discard}; echo "${expect.label}: neither sha256sum nor shasum available" >&2; exit 127; fi; ` +
+    `if [ "$sz" != '${expect.expectedBytes}' ] || [ "$sha" != '${expect.expectedSha256}' ]; then ` +
+    `${discard}; ` +
+    `echo "${expect.label}: staged stdin integrity mismatch: bytes=$sz (expected ${expect.expectedBytes}), sha256=$sha (expected ${expect.expectedSha256})" >&2; ` +
+    `exit 125; fi; ` +
+    (dir === undefined ? "" : `rm -rf ${dir}; `) +
+    `printf 'BYTES=%s\\nSHA=%s\\n' "$sz" "$sha"`
+  );
+}
+
+/** Reads the `BYTES=` / `SHA=` lines printed by {@link buildStagedFileVerifyCommand}. */
+export function parseStagedFileVerification(stdout: string): { bytes?: number; sha256?: string } {
+  let bytes: number | undefined;
+  let sha256: string | undefined;
+  for (const line of stdout.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("BYTES=")) {
+      const raw = trimmed.slice(6).trim();
+      if (/^\d+$/.test(raw)) bytes = Number.parseInt(raw, 10);
+    } else if (trimmed.startsWith("SHA=")) {
+      sha256 = trimmed.slice(4).trim().toLowerCase();
+    }
+  }
+  return { bytes, sha256 };
+}
+
+export interface VerifyStagedFileOptions extends StagedFileExpectation {
+  exec: GuestExec;
+  /** Label for the sandbox in errors (usually the machine name). */
+  resource: string;
+  signal?: AbortSignal;
+  /** Step tag for the verify command. Default `stdin-cat`. */
+  tag?: string;
+  timeoutSeconds?: number;
+}
+
+export type StagedFileVerdict =
+  | { kind: "verified"; bytes: number; sha256: string }
+  | { kind: "not_running"; state: MachineState };
+
+/**
+ * Verifies a staged file in the guest and refuses with `SW_PROVIDER_FAILED` when
+ * its size or digest differs, so a truncated or corrupted upload never reaches
+ * the command's stdin. The guest command removes the file itself on a mismatch;
+ * the host re-checks the reported values rather than trusting the exit status alone.
+ */
+export async function verifyStagedFile(options: VerifyStagedFileOptions): Promise<StagedFileVerdict> {
+  const ran = await options.exec(buildStagedFileVerifyCommand(options), {
+    tag: options.tag ?? "stdin-cat",
+    timeoutSeconds: options.timeoutSeconds ?? 60,
+    signal: options.signal,
+  });
+  if (ran.kind === "not_running") return ran;
+  if (ran.exitCode !== 0) {
+    throw new Refusal(
+      Reason.SW_PROVIDER_FAILED,
+      `failed to assemble and verify staged stdin on ${options.resource} (exit ${ran.exitCode}): ${ran.stderr.trim() || "unknown error"}`,
+    )
+      .withAction("exec")
+      .withResource(options.resource);
+  }
+  const got = parseStagedFileVerification(ran.stdout);
+  if (got.bytes !== options.expectedBytes || got.sha256 !== options.expectedSha256) {
+    throw new Refusal(
+      Reason.SW_PROVIDER_FAILED,
+      `staged stdin verification mismatch on ${options.resource}: got ${got.bytes ?? "missing"} bytes / sha256=${got.sha256 ?? "missing"}, expected ${options.expectedBytes} bytes / sha256=${options.expectedSha256}`,
+    )
+      .withAction("exec")
+      .withResource(options.resource);
+  }
+  return { kind: "verified", bytes: got.bytes, sha256: got.sha256 };
+}
+
+export interface StageStdinVerifiedOptions {
+  exec: GuestExec;
+  stdin: Uint8Array;
+  /** Provider instance id; salts the guest paths. */
+  instanceId: string;
+  /** Idempotency key of the run; salts the guest paths. */
+  key: string;
+  /** Label for the sandbox in errors (usually the machine name). */
+  resource: string;
+  /** Prefix of guest-side diagnostics, e.g. `forge-boat`. */
+  label: string;
+  signal?: AbortSignal;
+  /** Raw bytes per chunk before base64. */
+  chunkBytes?: number;
+  /** Chunk uploads in flight at once. Keep at or below the per-sandbox exec bound. */
+  concurrency?: number;
+  /** Fixes the path nonce; for tests. */
+  nonce?: string;
+  /** Absolute guest directory to stage under. Default `/tmp`. */
+  tmpDir?: string;
+}
+
+export type StagedStdin =
+  | { kind: "staged"; remotePath: string; digest: string; bytes: number }
+  | { kind: "not_running"; state: MachineState };
+
+/**
+ * Stages large stdin in the guest as base64 chunks, assembles it, and verifies the
+ * result with {@link verifyStagedFile}. On any failure the staged directory and
+ * file are removed (best effort, without the caller's signal) before the error
+ * propagates.
+ *
+ * Step tags: `stdin-prep`, `stdin-<part>`, `stdin-cat`, `stdin-clean`.
+ * Feed the staged file to the command with {@link buildStagedStdinRunCommand}.
+ */
+export async function stageStdinVerified(options: StageStdinVerifiedOptions): Promise<StagedStdin> {
+  const { exec, stdin, resource, signal } = options;
+  const chunkBytes = requirePositiveInteger(options.chunkBytes ?? DEFAULT_STAGE_STDIN_CHUNK_BYTES, "chunkBytes");
+  const concurrency = requirePositiveInteger(options.concurrency ?? DEFAULT_STAGE_STDIN_CONCURRENCY, "concurrency");
+  assertShellSafeLabel(options.label);
+  const { remotePath, stagedDir } = stagedStdinPaths(options.instanceId, options.key, options.nonce, options.tmpDir);
+  const digest = sha256Hex(stdin);
+
+  const chunks: Array<{ part: number; partPath: string; b64: string }> = [];
+  for (let offset = 0, part = 0; offset < stdin.byteLength; offset += chunkBytes, part++) {
+    const slice = stdin.subarray(offset, Math.min(stdin.byteLength, offset + chunkBytes));
+    chunks.push({
+      part,
+      partPath: `${stagedDir}/p${String(part).padStart(6, "0")}`,
+      b64: Buffer.from(slice).toString("base64"),
+    });
+  }
+
+  const prep = await exec(
+    `rm -rf ${shellQuote(stagedDir)} ${shellQuote(remotePath)} && mkdir -p ${shellQuote(stagedDir)}`,
+    { tag: "stdin-prep", timeoutSeconds: 30, signal },
+  );
+  if (prep.kind === "not_running") return prep;
+  if (prep.exitCode !== 0) {
+    throw new OutcomeUnknown(
+      "exec",
+      `failed to prepare stdin staging dir on ${resource} (exit ${prep.exitCode}): ${prep.stderr.trim()}`,
+    );
+  }
+
+  try {
+    let next = 0;
+    let notRunning: { kind: "not_running"; state: MachineState } | undefined;
+    const workers = Array.from({ length: Math.min(concurrency, chunks.length) }, async () => {
+      while (true) {
+        if (notRunning) return;
+        if (signal?.aborted) {
+          throw new OutcomeUnknown("exec", `stdin staging aborted on ${resource}`);
+        }
+        const cur = next++;
+        if (cur >= chunks.length) return;
+        const item = chunks[cur]!;
+        const res = await exec(`printf '%s' '${item.b64}' | base64 -d > ${shellQuote(item.partPath)}`, {
+          tag: `stdin-${item.part}`,
+          timeoutSeconds: 60,
+          signal,
+        });
+        if (res.kind === "not_running") {
+          notRunning = res;
+          return;
+        }
+        if (res.exitCode !== 0) {
+          throw new OutcomeUnknown(
+            "exec",
+            `failed to stage stdin chunk ${item.part} on ${resource} (exit ${res.exitCode}): ${res.stderr.trim()}`,
+          );
+        }
+      }
+    });
+    await Promise.all(workers);
+    if (notRunning) return notRunning;
+
+    const verdict = await verifyStagedFile({
+      exec,
+      resource,
+      signal,
+      remotePath,
+      stagedDir,
+      expectedBytes: stdin.byteLength,
+      expectedSha256: digest,
+      label: options.label,
+    });
+    if (verdict.kind === "not_running") return verdict;
+  } catch (err) {
+    await exec(`rm -rf ${shellQuote(stagedDir)} ${shellQuote(remotePath)}`, {
+      tag: "stdin-clean",
+      timeoutSeconds: 15,
+    }).catch(() => {});
+    throw err;
+  }
+  return { kind: "staged", remotePath, digest, bytes: stdin.byteLength };
+}
+
+export interface StagedStdinRunCommandOptions {
+  /** Guest path of the verified staged file. */
+  remotePath: string;
+  /** Lowercase hex SHA-256 the file had when staged. */
+  sha256: string;
+  /** The shell command to feed the file to on stdin. */
+  command: string;
+  /** Prefix of guest-side diagnostics, e.g. `forge-boat`. */
+  label: string;
+  /** Text after the label on a mismatch. Default `staged stdin checksum mismatch`. */
+  mismatchText?: string;
+}
+
+/**
+ * Wraps `command` so it reads the staged file on stdin. The wrapper re-checks the
+ * digest at run time (exit 125 and removal on a mismatch), since the file sat in
+ * `/tmp` between staging and running, and removes the file once the command exits.
+ */
+export function buildStagedStdinRunCommand(options: StagedStdinRunCommandOptions): string {
+  assertSha256Hex(options.sha256);
+  assertShellSafeLabel(options.label);
+  const text = options.mismatchText ?? "staged stdin checksum mismatch";
+  if (!/^[A-Za-z0-9 ._-]+$/.test(text)) {
+    throw new RangeError(`mismatchText must match [A-Za-z0-9 ._-]+, got ${JSON.stringify(text)}`);
+  }
+  return (
+    `t=${shellQuote(options.remotePath)}; ` +
+    `if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum "$t" | awk '{print $1}'); ` +
+    `else got=$(shasum -a 256 "$t" | awk '{print $1}'); fi; ` +
+    `if [ "$got" != '${options.sha256}' ]; then rm -f "$t"; echo "${options.label}: ${text}" >&2; exit 125; fi; ` +
+    `{ ${options.command}; } < "$t"; rc=$?; rm -f "$t"; exit $rc`
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Detached exec with output draining
+// ---------------------------------------------------------------------------
+
+export interface RunDetachedWithDrainOptions {
+  exec: GuestExec;
+  /** The shell command to run detached. */
+  command: string;
+  /** Provider instance id; salts the guest job directory. */
+  instanceId: string;
+  /** Idempotency key of the run; salts the guest job directory. */
+  key: string;
+  /** Label for the sandbox in errors (usually the machine name). */
+  resource: string;
+  /** Wall-clock budget of the command. */
+  timeoutMs: number;
+  output: RunOutputWriter;
+  signal?: AbortSignal;
+  /** Extra guest files removed with the job directory (a staged stdin file). */
+  cleanupPaths?: readonly string[];
+  pollIntervalMs?: number;
+  /** Bytes of each stream read per poll. */
+  readSliceBytes?: number;
+  /** Ceiling on the extra polls that drain output after the command exits. */
+  maxDrainPolls?: number;
+  /** Names the exit status source in errors. Default `detached exec`. */
+  exitContext?: string;
+  /** Fixes the job directory nonce; for tests. */
+  nonce?: string;
+  /** Absolute guest directory the job directory is created under. Default `/tmp`. */
+  tmpDir?: string;
+}
+
+/**
+ * Runs a command detached in the guest (`nohup` + `setsid`) and streams its output
+ * by polling, for execs that outlive one upstream request.
+ *
+ * It drains what remains after the command exits before reporting the status, and
+ * on a timeout it kills the process group, drains the final output, then refuses
+ * with `SW_PROVIDER_TIMEOUT`. An abort kills and cleans up without the caller's
+ * signal, so no job is left running.
+ *
+ * Step tags: `start`, `poll-<n>`, `abort`, `clean`, `clean-died`, `timeout-kill`,
+ * `timeout-drain`, `timeout-clean`.
+ */
+export async function runDetachedWithDrain(options: RunDetachedWithDrainOptions): Promise<RanResult> {
+  const { exec, command, resource, timeoutMs, output, signal } = options;
+  const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_DETACHED_POLL_INTERVAL_MS;
+  const readSliceBytes = requirePositiveInteger(
+    options.readSliceBytes ?? DEFAULT_DETACHED_READ_SLICE_BYTES,
+    "readSliceBytes",
+  );
+  const maxDrainPolls = options.maxDrainPolls ?? DEFAULT_DETACHED_MAX_DRAIN_POLLS;
+  const nonce = options.nonce ?? randomBytes(4).toString("hex");
+  const keyHash = createHash("sha256")
+    .update(`${options.instanceId}\0${options.key}\0${nonce}`)
+    .digest("hex")
+    .slice(0, 16);
+  const qDir = shellQuote(`${guestTmpDir(options.tmpDir ?? DEFAULT_GUEST_TMP_DIR)}/forge-job-${keyHash}`);
+  const cleanupExtra = (options.cleanupPaths ?? []).map((p) => ` rm -f ${shellQuote(p)};`).join("");
+  const runnerScript = `printf '%s' "$$" >${qDir}/pid; set +e; (${command}) >${qDir}/out 2>${qDir}/err; rc=$?; printf '%s' "$rc" >${qDir}/rc.tmp && mv ${qDir}/rc.tmp ${qDir}/rc`;
+  const startCmd =
+    `set -e; rm -rf ${qDir}; mkdir -p ${qDir}; : >${qDir}/out; : >${qDir}/err; ` +
+    `if command -v setsid >/dev/null 2>&1; then nohup setsid sh -c ${shellQuote(runnerScript)} </dev/null >/dev/null 2>&1 & ` +
+    `else nohup sh -c ${shellQuote(runnerScript)} </dev/null >/dev/null 2>&1 & fi; echo $! >${qDir}/pid`;
+
+  const started = await exec(startCmd, { tag: "start", timeoutSeconds: 30, signal });
+  if (started.kind === "not_running") return Ran.notRunning(started.state);
+  if (started.exitCode !== 0) {
+    throw new OutcomeUnknown(
+      "exec",
+      `failed to launch detached command on ${resource} (exit ${started.exitCode}): ${started.stderr.trim()}`,
+    );
+  }
+
+  let outOffset = 0;
+  let errOffset = 0;
+  let pollIdx = 0;
+  const deadline = Date.now() + timeoutMs;
+  // Signal the whole process group. `kill -SIG -"$p"` is the form dash, bash and busybox ash
+  // all accept; dash rejects `kill -SIG -- -"$p"` ("Illegal number: -"), which would leave
+  // only the runner shell signalled and orphan the command's process tree.
+  const signalGroup = (sig: "TERM" | "KILL"): string =>
+    `kill -${sig} -"$p" 2>/dev/null || kill -${sig} -- -"$p" 2>/dev/null || kill -${sig} "$p" 2>/dev/null || true`;
+  const stopScript =
+    `if [ -f ${qDir}/pid ]; then p=$(cat ${qDir}/pid); ${signalGroup("TERM")}; ` +
+    `sleep 0.5; ${signalGroup("KILL")}; fi`;
+
+  // Kill and cleanup steps run without the caller's signal: they must land after an abort.
+  const killDetached = async (tag: string): Promise<void> => {
+    await exec(stopScript, { tag, timeoutSeconds: 15 }).catch(() => {});
+  };
+  const cleanupDetached = async (tag: string): Promise<void> => {
+    await exec(`rm -rf ${qDir};${cleanupExtra}`, { tag, timeoutSeconds: 15 }).catch(() => {});
+  };
+  const killAndCleanup = async (tag: string): Promise<void> => {
+    await exec(`${stopScript}; rm -rf ${qDir};${cleanupExtra}`, { tag, timeoutSeconds: 15 }).catch(() => {});
+  };
+
+  const pollOnce = async (opts?: { signal?: AbortSignal; tag?: string; timeoutSeconds?: number }) => {
+    const pollCmd =
+      `if [ -f ${qDir}/rc ]; then r=$(cat ${qDir}/rc); ` +
+      `elif [ -f ${qDir}/pid ]; then p=$(cat ${qDir}/pid); if ! kill -0 "$p" 2>/dev/null; then if [ -f ${qDir}/rc ]; then r=$(cat ${qDir}/rc); else r="DIED"; fi; else r=""; fi; ` +
+      `else r=""; fi; ` +
+      `o=$(tail -c +${outOffset + 1} ${qDir}/out 2>/dev/null | head -c ${readSliceBytes} | base64 2>/dev/null | tr -d '\\n' || true); ` +
+      `e=$(tail -c +${errOffset + 1} ${qDir}/err 2>/dev/null | head -c ${readSliceBytes} | base64 2>/dev/null | tr -d '\\n' || true); ` +
+      `printf 'RC=%s\\nOUT=%s\\nERR=%s\\n' "$r" "$o" "$e"`;
+    const tag = opts?.tag ?? `poll-${pollIdx++}`;
+    // An explicit `signal: undefined` detaches the poll from the caller's signal.
+    const pollSignal = opts && "signal" in opts ? opts.signal : signal;
+    const res = await exec(pollCmd, { tag, timeoutSeconds: opts?.timeoutSeconds ?? 30, signal: pollSignal });
+    if (res.kind === "not_running") {
+      throw new OutcomeUnknown("exec", `${resource} stopped while detached command was running`);
+    }
+    if (res.exitCode !== 0) {
+      throw new OutcomeUnknown("exec", `detached command poll failed (exit ${res.exitCode}): ${res.stderr.trim()}`);
+    }
+    let rcRaw = "";
+    let outB64 = "";
+    let errB64 = "";
+    for (const line of res.stdout.split("\n")) {
+      if (line.startsWith("RC=")) rcRaw = line.slice(3).trim();
+      else if (line.startsWith("OUT=")) outB64 = line.slice(4).trim();
+      else if (line.startsWith("ERR=")) errB64 = line.slice(4).trim();
+    }
+    const outBytes = outB64 ? Buffer.from(outB64, "base64") : new Uint8Array(0);
+    const errBytes = errB64 ? Buffer.from(errB64, "base64") : new Uint8Array(0);
+    const died = rcRaw === "DIED";
+    const done = rcRaw !== "" && !died;
+    const rc = done && /^-?\d+$/.test(rcRaw) ? Number.parseInt(rcRaw, 10) : undefined;
+    return { done, died, rc, outBytes, errBytes };
+  };
+
+  const forward = async (snap: { outBytes: Uint8Array; errBytes: Uint8Array }): Promise<number> => {
+    if (snap.outBytes.byteLength > 0) {
+      outOffset += snap.outBytes.byteLength;
+      await output.stdout(snap.outBytes);
+    }
+    if (snap.errBytes.byteLength > 0) {
+      errOffset += snap.errBytes.byteLength;
+      await output.stderr(snap.errBytes);
+    }
+    return snap.outBytes.byteLength + snap.errBytes.byteLength;
+  };
+
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        await killAndCleanup("abort");
+        throw new OutcomeUnknown("exec", `command cancelled on ${resource}`);
+      }
+      const snap = await pollOnce();
+      await forward(snap);
+      if (snap.died) {
+        await cleanupDetached("clean-died");
+        throw new OutcomeUnknown(
+          "exec",
+          `detached command on ${resource} terminated unexpectedly without recording an exit status`,
+        );
+      }
+      if (snap.done) {
+        for (let drain = 0; drain < maxDrainPolls; drain++) {
+          if ((await forward(await pollOnce())) === 0) break;
+        }
+        await cleanupDetached("clean");
+        return Ran.exited(requireExitStatus(snap.rc, options.exitContext ?? "detached exec"));
+      }
+      if (Date.now() >= deadline) {
+        await killDetached("timeout-kill");
+        try {
+          await forward(await pollOnce({ signal: undefined, tag: "timeout-drain", timeoutSeconds: 15 }));
+        } catch {
+          // Best-effort final drain before surfacing SW_PROVIDER_TIMEOUT.
+        }
+        await cleanupDetached("timeout-clean");
+        throw new Refusal(
+          Reason.SW_PROVIDER_TIMEOUT,
+          `command on ${resource} exceeded timeout of ${Math.ceil(timeoutMs / 1000)}s`,
+        )
+          .withAction("exec")
+          .withResource(resource);
+      }
+      const remainingMs = deadline - Date.now();
+      if (remainingMs > 0) {
+        await sleepAbortable(Math.min(pollIntervalMs, remainingMs), signal);
+      }
+    }
+  } catch (err) {
+    if (signal?.aborted) await killAndCleanup("abort");
+    throw err;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// EventualConsistencyCache
+// ---------------------------------------------------------------------------
+
+export interface EventualConsistencyCacheOptions<T, C = void> {
+  /** Upstream id of a resource. */
+  idOf: (resource: T) => string;
+  /** Somewhere machine name of a resource. */
+  nameOf: (resource: T) => string;
+  /** Labels the upstream returned for a resource, if any. */
+  labelsOf: (resource: T) => Record<string, string> | undefined;
+  /** Stores merged labels on a resource; may mutate and return the same object. */
+  withLabels: (resource: T, labels: Record<string, string>) => T;
+  /**
+   * Direct `GET /{id}` read. Resolve `undefined` for a 404; throw for anything the
+   * caller should see (the cache never swallows errors).
+   */
+  fetchById: (id: string, context: C) => Promise<T | undefined>;
+  /** Whether a resource is destroyed and must be forgotten rather than cached. */
+  isGone?: (resource: T) => boolean;
+  /** Extra admission check on a hydrated direct read, e.g. ownership. */
+  accept?: (resource: T) => boolean;
+  /** Label that carries the machine name; filled from the looked-up name when absent. */
+  nameLabel?: string;
+  /** Names kept before the oldest is evicted. */
+  maxEntries?: number;
+}
+
+/**
+ * Name -> id and id -> labels cache for upstreams whose list endpoint lags behind
+ * their writes.
+ *
+ * A sandbox a provider has just created (or just transitioned) can be missing from
+ * `GET /list`, or be listed without its labels, for a short while. Remember every
+ * sandbox a write returns; when a later list misses a name, {@link resolveByName}
+ * reads it directly by its cached id and re-applies the cached labels, so the
+ * provider neither reports a live machine as absent nor loses ownership labels.
+ */
+export class EventualConsistencyCache<T, C = void> {
+  private readonly idByName = new Map<string, string>();
+  private readonly labelsById = new Map<string, Record<string, string>>();
+  private readonly maxEntries: number;
+
+  constructor(private readonly options: EventualConsistencyCacheOptions<T, C>) {
+    this.maxEntries = requirePositiveInteger(
+      options.maxEntries ?? DEFAULT_EVENTUAL_CONSISTENCY_CACHE_MAX_ENTRIES,
+      "maxEntries",
+    );
+  }
+
+  /** Names currently cached. */
+  get size(): number {
+    return this.idByName.size;
+  }
+
+  /** The cached upstream id for a name. */
+  idForName(name: string): string | undefined {
+    return this.idByName.get(name);
+  }
+
+  /** A copy of the cached labels for an upstream id. */
+  labelsForId(id: string): Record<string, string> | undefined {
+    const labels = this.labelsById.get(id);
+    return labels ? { ...labels } : undefined;
+  }
+
+  /** Records a resource a write or read returned; a destroyed one is forgotten instead. */
+  remember(resource: T): void {
+    const id = this.options.idOf(resource);
+    const name = this.options.nameOf(resource);
+    if (this.options.isGone?.(resource)) {
+      this.forget(name, id);
+      return;
+    }
+    // Re-insert so the map's insertion order tracks recency for eviction.
+    const previousId = this.idByName.get(name);
+    this.idByName.delete(name);
+    this.idByName.set(name, id);
+    if (previousId !== undefined && previousId !== id && !this.hasNameFor(previousId)) {
+      // The name moved to a new upstream id (delete + recreate): drop the orphaned labels.
+      this.labelsById.delete(previousId);
+    }
+    const labels = this.options.labelsOf(resource);
+    if (labels && Object.keys(labels).length > 0) {
+      this.labelsById.set(id, { ...labels });
+    }
+    while (this.idByName.size > this.maxEntries) {
+      const oldest = this.idByName.keys().next();
+      if (oldest.done) break;
+      const evictedId = this.idByName.get(oldest.value);
+      this.idByName.delete(oldest.value);
+      if (evictedId !== undefined && !this.hasNameFor(evictedId)) this.labelsById.delete(evictedId);
+    }
+  }
+
+  private hasNameFor(id: string): boolean {
+    for (const cached of this.idByName.values()) {
+      if (cached === id) return true;
+    }
+    return false;
+  }
+
+  /** Drops a name, an id (with every name that points at it), or both. */
+  forget(name?: string, id?: string): void {
+    if (name !== undefined) this.idByName.delete(name);
+    if (id !== undefined) {
+      this.labelsById.delete(id);
+      for (const [cachedName, cachedId] of this.idByName) {
+        if (cachedId === id) this.idByName.delete(cachedName);
+      }
+    }
+  }
+
+  clear(): void {
+    this.idByName.clear();
+    this.labelsById.clear();
+  }
+
+  /**
+   * Fills in what an eventually consistent read left out: cached labels sit under
+   * the labels the read returned, and the name label falls back to `fallbackName`.
+   */
+  hydrate(resource: T, fallbackName?: string): T {
+    let current = resource;
+    const cached = this.labelsById.get(this.options.idOf(current));
+    if (cached) {
+      current = this.options.withLabels(current, { ...cached, ...(this.options.labelsOf(current) ?? {}) });
+    }
+    const nameLabel = this.options.nameLabel;
+    if (fallbackName !== undefined && nameLabel !== undefined && !this.options.labelsOf(current)?.[nameLabel]) {
+      current = this.options.withLabels(current, {
+        ...(this.options.labelsOf(current) ?? {}),
+        [nameLabel]: fallbackName,
+      });
+    }
+    return current;
+  }
+
+  /**
+   * Direct-read fallback for a name the list did not return. Resolves the hydrated
+   * resource, or `undefined` (after forgetting the stale entry) when the id is
+   * unknown, gone, not accepted, or now belongs to another name.
+   */
+  async resolveByName(name: string, context: C): Promise<T | undefined> {
+    const cachedId = this.idByName.get(name);
+    if (cachedId === undefined) return undefined;
+    const direct = await this.options.fetchById(cachedId, context);
+    if (direct === undefined || this.options.isGone?.(direct)) {
+      this.forget(name, cachedId);
+      return undefined;
+    }
+    const hydrated = this.hydrate(direct, name);
+    if (this.options.accept && !this.options.accept(hydrated)) {
+      this.forget(name, cachedId);
+      return undefined;
+    }
+    if (this.options.nameOf(hydrated) !== name) {
+      this.idByName.delete(name);
+      return undefined;
+    }
+    return hydrated;
+  }
+
+  /** Finds `name` in a fresh list, falling back to {@link resolveByName} on a miss. */
+  async findByName(listed: readonly T[], name: string, context: C): Promise<T | undefined> {
+    const hit = listed.find((resource) => this.options.nameOf(resource) === name);
+    if (hit !== undefined) return hit;
+    return this.resolveByName(name, context);
+  }
+}
