@@ -13,6 +13,9 @@
 # FAKE_SW_CORRUPT_READ 1 makes `fs read` print bytes that are not base64 of a gzipped tar
 # FAKE_SW_MAX_ARG_BYTES `fs run` fails, as a provider with a command limit does, when its
 #                      argv is longer than this many bytes in total
+# FAKE_SW_FAIL_RUN_CONTAINING  `fs run` fails before it runs anything when its argv holds
+#                      this text: a call the provider lost
+# FAKE_SW_EVAL_LISTING what `fs eval` prints in place of the root's real file list
 set -euo pipefail
 
 home=${FAKE_GUEST_HOME:?}
@@ -47,6 +50,10 @@ case "$verb" in
         exit 1
       fi
     fi
+    if [[ -n "${FAKE_SW_FAIL_RUN_CONTAINING:-}" && "${argv[*]}" == *"$FAKE_SW_FAIL_RUN_CONTAINING"* ]]; then
+      echo "SW_PROVIDER_FAILED: the call did not reach the machine" >&2
+      exit 1
+    fi
     cd "$dir"
     PATH=${FAKE_GUEST_PATH:-$PATH} "${argv[@]}"
     ;;
@@ -62,8 +69,12 @@ case "$verb" in
     fi
     ;;
   eval)
+    if [[ -n "${FAKE_SW_EVAL_LISTING:-}" ]]; then
+      echo "$FAKE_SW_EVAL_LISTING"
+      exit 0
+    fi
     cd "$dir"
-    find . -type f -not -path '*/node_modules/*' -not -path '*/.git/*' | sed 's|^\./||' | sort | jq -R . | jq -sc .
+    find . -type f -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path './.sw-bulk-*' | sed 's|^\./||' | sort | jq -R . | jq -sc .
     ;;
   *) echo "fake sw: unexpected fs verb: $verb" >&2; exit 1 ;;
 esac

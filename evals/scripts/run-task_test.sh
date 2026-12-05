@@ -120,7 +120,7 @@ fi
 # Case 5: --keep leaves the tree on the machine without the transfer archive.
 run_case keep --keep
 kept=$(find "$case_dir/home/forge-eval" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-if [[ $status -eq 0 && -n "$kept" ]] && diff -r "$fixture" "$kept" >/dev/null \
+if [[ $status -eq 0 && -n "$kept" ]] && diff -r -x node_modules "$fixture" "$kept" >/dev/null \
   && jq -e '.passed == true and .transfer.readback_calls == 3' "$case_dir/out.jsonl" >/dev/null; then
   pass "--keep leaves the tree on the machine with no transfer file in it"
 else
@@ -145,6 +145,28 @@ if [[ $status -eq 2 && ! -s "$case_dir/calls.log" ]]; then
 else
   show
   fail "unknown mode (status=$status)"
+fi
+
+# Case 8: the per-file read-back refuses a path that climbs out of the work directory, and
+# an absolute one, before it writes anything there.
+for listing in '["../escaped.txt"]' '["src/../../escaped.txt"]' '["/tmp/escaped.txt"]'; do
+  FAKE_SW_EVAL_LISTING="$listing" run_case "unsafe-$passed-$failed" --transfer-mode per-file
+  if [[ $status -ne 0 && ! -e "$case_dir/out.jsonl" && ! -e "$case_dir/escaped.txt" && ! -e "$case_dir/run/escaped.txt" ]] \
+    && grep -q 'refusing the unsafe path' "$case_dir/stdout.log"; then
+    pass "the per-file read-back refuses the listed path $listing"
+  else
+    show
+    fail "unsafe listed path $listing (status=$status)"
+  fi
+done
+
+# Case 9: --dry-run with --transfer-mode per-file prints each seed call.
+run_case dry-run-per-file --dry-run --transfer-mode per-file
+if [[ $status -eq 0 && ! -s "$case_dir/calls.log" && $(grep -c '^\[dry-run\].* fs write ' "$case_dir/stdout.log") -eq $fixture_files ]]; then
+  pass "--dry-run --transfer-mode per-file prints one fs write per file and makes no call"
+else
+  show
+  fail "--dry-run per-file (status=$status)"
 fi
 
 echo "run-task_test: $passed passed, $failed failed"

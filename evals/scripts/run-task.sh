@@ -42,7 +42,7 @@ while [[ $# -gt 0 ]]; do
     --transfer-mode) transfer_mode=$2; shift 2 ;;
     --keep) keep=1; shift ;;
     --dry-run) dry_run=1; shift ;;
-    -h|--help) sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -71,9 +71,11 @@ if [[ -z "$environment" ]]; then
 fi
 mkdir -p "$run_dir"
 
+# run <command...>: runs it, or with --dry-run prints it. The print goes to stderr because
+# the callers send the command's own stdout to /dev/null.
 run() {
   if [[ $dry_run -eq 1 ]]; then
-    printf '[dry-run]'; printf ' %q' "$@"; printf '\n'
+    { printf '[dry-run]'; printf ' %q' "$@"; printf '\n'; } >&2
   else
     "$@"
   fi
