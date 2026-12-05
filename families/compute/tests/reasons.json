@@ -5,7 +5,7 @@
   },
   "SW_PLACEMENT_EXPIRED": {
     "class": "unregistered",
-    "hint": "Plan again with placement.plan.v1, then apply the plan its result names with placement.apply.v1."
+    "hint": "Plan again with placement.plan.v1 and send its apply member to placement.apply.v1 before the plan expires; an apply accepted in time that waits past the expiry is re-planned on the same instance, and the message names what no longer fits."
   },
   "SW_PLACEMENT_INSTANCE": {
     "class": "unregistered",

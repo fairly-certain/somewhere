@@ -75,7 +75,7 @@
     "case": "apply, unknown member",
     "error": {
       "code": "failed",
-      "message": "the arguments are not a placement: unknown field `extra`, expected one of `owner`, `instance`, `memory_mib`, `requirements`, `configuration`, `resource_generation`, `plan_digest`, `expires`, `spend_scope`, `lease_minutes`, `shards`",
+      "message": "the arguments are not a placement: unknown field `extra`, expected one of `owner`, `instance`, `memory_mib`, `requirements`, `configuration`, `resource_generation`, `plan_digest`, `expires`, `spend_scope`, `lease_minutes`, `shards`, `planned_cost`, `planned_payg`",
       "reason": "SW_REQUEST_PLACEMENT",
       "retryable": false
     }
@@ -120,7 +120,7 @@
     "case": "apply, short sequence",
     "error": {
       "code": "failed",
-      "message": "the arguments are not a placement: invalid length 2, expected struct Apply with 11 elements",
+      "message": "the arguments are not a placement: invalid length 2, expected struct Apply with 13 elements",
       "reason": "SW_REQUEST_PLACEMENT",
       "retryable": false
     }
@@ -846,7 +846,7 @@
     "case": "apply, expired",
     "error": {
       "code": "failed",
-      "message": "the plan expired at 2026-11-08T08:00:00Z before it was admitted; plan again",
+      "message": "the plan expired at 2026-11-08T08:00:00Z before its apply was accepted; plan again",
       "reason": "SW_PLACEMENT_EXPIRED",
       "retryable": false
     }
@@ -1892,11 +1892,11 @@
     "result": {
       "error": {
         "code": "failed",
-        "message": "the plan expired at 2026-11-08T08:00:00Z before it was admitted; plan again",
+        "message": "the plan expired at 2026-11-08T08:00:00Z before its apply was accepted; plan again",
         "reason": "SW_PLACEMENT_EXPIRED"
       },
       "output": {},
-      "summary": "the plan expired at 2026-11-08T08:00:00Z before it was admitted; plan again"
+      "summary": "the plan expired at 2026-11-08T08:00:00Z before its apply was accepted; plan again"
     }
   },
   {

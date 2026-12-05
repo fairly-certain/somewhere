@@ -9,11 +9,25 @@
 //!
 //! An apply admits the memory at the instance's own daemon, atomically: its exclusive Lease
 //! on the instance's placements refuses a second apply or release while one runs, and the
-//! handler, under that Lease, refuses a plan that expired, an instance this daemon does not
-//! own or configure, a configuration that moved, a placement Generation that moved since the
-//! plan read it, and requirements the instance no longer meets. Two plans read at the same
-//! Generation therefore never both admit. `placement.release.v1`, the apply's undo, returns
-//! the memory.
+//! handler, under that Lease, refuses a plan that expired before the apply was accepted, an
+//! instance this daemon does not own or configure, a configuration that moved, a placement
+//! Generation that moved since the plan read it, and requirements the instance no longer
+//! meets. Two plans read at the same Generation and applied before they expire therefore
+//! never both admit. `placement.release.v1`, the apply's undo, returns the memory.
+//!
+//! An apply accepted while its plan was fresh may wait past the expiry, on a person's
+//! approval or on the placement Lease. Within [`REPLAN_WINDOW`] of its acceptance its effect
+//! then re-plans at admission instead of refusing: pinned to the same owner, instance and
+//! configuration and to the plan's own requirements, it skips only the placement Generation
+//! check and judges the requirements again against the live ledger. The exclusive Lease
+//! makes that read atomic, so memory is never admitted twice; a re-planned apply may admit
+//! beside another plan read at the same Generation when both still fit, as two fresh plans
+//! read one after the other would. A re-plan admits pay-as-you-go only with
+//! `allow_payg: true` on an instance the plan read as pay-as-you-go
+//! ([`Apply::planned_payg`]), never at a price above the one the plan read
+//! ([`Apply::planned_cost`]), never switches instance, and when nothing fits is refused
+//! `SW_PLACEMENT_EXPIRED` with the reasons, reserving nothing. Past the window the apply is
+//! refused as expired.
 //!
 //! A placement's lifecycle is a typestate: [`Planned`] (the plan's apply arguments) is
 //! admitted into [`Admitted`] or refused as [`Refused`]; an admission is held as [`Held`] in
@@ -33,8 +47,8 @@
 //!   the View does not state holds nothing and is named as such.
 //! - An unknown capacity is rejected (`capacity_unknown`): admission needs a number to be
 //!   atomic. A budget rejects an unknown price (`cost_unknown`).
-//! - A plan expires two minutes after it was read. Its digest covers what it read and
-//!   decided, not when.
+//! - A plan expires two minutes after it was read, judged when its apply was accepted. Its
+//!   digest covers what it read and decided, not when.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -52,6 +66,19 @@ use crate::requirements::{Locality, Requirements, unreadable};
 
 /// How long a plan may be applied after it was read, a hypothesis.
 pub const PLAN_TTL: SignedDuration = SignedDuration::from_mins(2);
+
+/// How long after its apply was accepted an expired plan is still re-planned at admission, a
+/// hypothesis: long enough for a person to answer an approval, short enough that an apply
+/// reopened or resumed much later is refused as expired and planned again by its caller.
+pub const REPLAN_WINDOW: SignedDuration = SignedDuration::from_hours(1);
+
+/// Whether `row` bills pay-as-you-go: its economics say so, or, with none, it states a
+/// cost.
+pub fn bills_payg(row: &ProviderRow) -> bool {
+    row.economics.as_ref().map_or(row.cost.is_some(), |e| {
+        e.billing_model == sw_compute::BillingModel::Payg
+    })
+}
 
 /// Judges `row`, an instance `owner` owns, against `r`, with the ledger it was read at and
 /// what owned machines hold on it. `own` says whether `owner` is this daemon.
@@ -298,10 +325,7 @@ pub fn evaluate_with_alerts(
             );
         }
     }
-    let is_payg = row.economics.as_ref().map_or(row.cost.is_some(), |e| {
-        e.billing_model == sw_compute::BillingModel::Payg
-    });
-    if r.allow_payg == Some(false) && is_payg {
+    if r.allow_payg == Some(false) && bills_payg(row) {
         reject(
             ReasonCode::PaygDisallowed,
             format!(
@@ -531,6 +555,11 @@ pub fn compose_fleet_with_alerts(
         spend_scope: None,
         lease_minutes: None,
         shards: None,
+        planned_cost: c.cost.clone(),
+        // As `bills_payg` reads the row: a candidate with no economics carries the row's cost.
+        planned_payg: c.billing_model.map_or(c.cost.is_some(), |model| {
+            model == sw_compute::BillingModel::Payg
+        }),
     });
     Ok(Plan {
         contract_version,
@@ -1057,6 +1086,7 @@ mod tests {
             ledger,
             owned: Owned::on(&NO_OWNERS, &row.instance),
             operation,
+            accepted: None,
         }
     }
 
@@ -1245,6 +1275,425 @@ mod tests {
             .expect_err("unhealthy now");
         assert!(matches!(refused, Refused::Rejected { .. }));
         assert_eq!(refused.error().reason, reason::SW_PLACEMENT_REJECTED);
+    }
+
+    /// A plan for `memory` MiB on `row` read at `now()` under `extra` requirements, and the
+    /// time past its expiry its waiting apply runs at.
+    fn plan_on(row: &ProviderRow, memory: u64, extra: serde_json::Value) -> (Plan, Timestamp) {
+        let mut asked = json!({"memory_mib": memory});
+        if let (Some(asked), Some(extra)) = (asked.as_object_mut(), extra.as_object()) {
+            asked.extend(extra.clone());
+        }
+        let plan = compose(
+            Requirements::read(asked).expect("requirements"),
+            std::slice::from_ref(row),
+            HERE,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            now(),
+            7,
+        )
+        .expect("a plan");
+        let late = now()
+            .checked_add(PLAN_TTL)
+            .and_then(|t| t.checked_add(SignedDuration::from_mins(3)))
+            .expect("later");
+        (plan, late)
+    }
+
+    /// `check` for an apply accepted at `accepted`.
+    fn accepted_check<'a>(
+        row: &'a ProviderRow,
+        ledger: &'a Ledger,
+        operation: &'a str,
+        now: Timestamp,
+        accepted: Timestamp,
+    ) -> Check<'a> {
+        Check {
+            accepted: Some(accepted),
+            ..check(row, ledger, operation, now)
+        }
+    }
+
+    fn payg_row(instance: &str, per_hour: f64) -> ProviderRow {
+        let mut payg = row(instance, Some(8192));
+        payg.cost = Some(sw_compute::Cost {
+            per_hour,
+            currency: "USD".into(),
+        });
+        payg
+    }
+
+    #[test]
+    fn an_apply_accepted_before_expiry_is_replanned_when_it_runs_after() {
+        let fits = row("fits", Some(4096));
+        let (plan, late) = plan_on(&fits, 2048, json!({}));
+        let ledger = Ledger::empty("fits");
+        let admitted = planned(&plan)
+            .admit(&accepted_check(&fits, &ledger, "op", late, now()))
+            .expect("re-planned and admitted");
+        assert!(admitted.replanned());
+        assert_eq!(admitted.expires(), plan.expires);
+        let (held, next) = admitted.hold(ledger);
+        assert_eq!(held.reservation.memory_mib, 2048);
+        assert_eq!((next.generation, next.reserved_mib), (1, 2048));
+        // A fresh plan admits without a re-plan.
+        let fresh = planned(&plan)
+            .admit(&accepted_check(
+                &fits,
+                &Ledger::empty("fits"),
+                "op",
+                now(),
+                now(),
+            ))
+            .expect("fresh");
+        assert!(!fresh.replanned());
+    }
+
+    #[test]
+    fn a_replan_reads_the_live_ledger_and_refuses_when_capacity_no_longer_fits() {
+        let fits = row("fits", Some(6144));
+        let (plan, late) = plan_on(&fits, 2048, json!({}));
+        // Another placement was admitted while the apply waited: the Generation moved.
+        let (_, moved) = planned(&plan)
+            .admit(&check(&fits, &Ledger::empty("fits"), "op_other", now()))
+            .expect("the other admits")
+            .hold(Ledger::empty("fits"));
+        assert_eq!(moved.generation, 1);
+        // Fresh, the moved Generation still refuses.
+        assert_eq!(
+            planned(&plan).admit(&check(&fits, &moved, "op", now())),
+            Err(Refused::Generation { read: 0, now: 1 })
+        );
+        let admitted = planned(&plan)
+            .admit(&accepted_check(&fits, &moved, "op", late, now()))
+            .expect("4096 MiB still free");
+        assert!(admitted.replanned());
+        let (_, full) = admitted.hold(moved);
+        assert_eq!((full.generation, full.reserved_mib), (2, 4096));
+        // A third placement fills the rest; the waiting apply no longer fits.
+        let ledgers = BTreeMap::from([("fits".to_owned(), full.clone())]);
+        let third = compose(
+            requirements(2048),
+            std::slice::from_ref(&fits),
+            HERE,
+            &ledgers,
+            &BTreeMap::new(),
+            now(),
+            7,
+        )
+        .expect("a plan");
+        let (_, filled) = planned(&third)
+            .admit(&check(&fits, &full, "op_third", now()))
+            .expect("the third admits")
+            .hold(full);
+        assert_eq!((filled.generation, filled.reserved_mib), (3, 6144));
+        let refused = planned(&plan)
+            .admit(&accepted_check(&fits, &filled, "op_late", late, now()))
+            .expect_err("no memory left");
+        let Refused::Replan {
+            ref instance,
+            ref reasons,
+            at,
+        } = refused
+        else {
+            panic!("a re-plan refusal, got {refused:?}");
+        };
+        assert_eq!((instance.as_str(), at), ("fits", plan.expires));
+        assert_eq!(reasons[0].code, ReasonCode::Capacity);
+        assert_eq!(refused.error().reason, reason::SW_PLACEMENT_EXPIRED);
+        assert!(refused.to_string().contains("plan again"), "{refused}");
+    }
+
+    #[test]
+    fn a_replan_admits_payg_only_with_allow_payg_true_and_within_budget() {
+        let payg = payg_row("payg", 0.40);
+        let ledger = Ledger::empty("payg");
+        let refused_code = |extra: serde_json::Value, row: &ProviderRow| {
+            let (plan, late) = plan_on(&payg, 2048, extra);
+            planned(&plan)
+                .admit(&accepted_check(row, &ledger, "op", late, now()))
+                .map(|a| a.replanned())
+                .map_err(|refused| {
+                    assert_eq!(refused.error().reason, reason::SW_PLACEMENT_EXPIRED);
+                    match refused {
+                        Refused::Replan { reasons, .. } => {
+                            reasons.iter().map(|r| r.code).collect::<Vec<_>>()
+                        }
+                        other => panic!("a re-plan refusal, got {other:?}"),
+                    }
+                })
+        };
+        // Unset allow_payg plans pay-as-you-go fresh, but a re-plan treats it as false.
+        assert_eq!(
+            refused_code(json!({}), &payg),
+            Err(vec![ReasonCode::PaygDisallowed])
+        );
+        assert_eq!(
+            refused_code(json!({"allow_payg": true, "budget_per_hour": 0.5}), &payg),
+            Ok(true)
+        );
+        // The instance went pay-as-you-go while the apply waited.
+        let free = row("payg", Some(8192));
+        let (plan, late) = plan_on(&free, 2048, json!({"allow_payg": false}));
+        let refused = planned(&plan)
+            .admit(&accepted_check(&payg, &ledger, "op", late, now()))
+            .expect_err("payg disallowed");
+        assert!(
+            matches!(&refused, Refused::Replan { reasons, .. } if reasons.iter().any(|r| r.code == ReasonCode::PaygDisallowed)),
+            "{refused:?}"
+        );
+        // Its price rose over the budget while the apply waited.
+        let dear = payg_row("payg", 0.90);
+        assert_eq!(
+            refused_code(json!({"allow_payg": true, "budget_per_hour": 0.5}), &dear),
+            Err(vec![ReasonCode::Budget])
+        );
+    }
+
+    #[test]
+    fn a_replan_never_pays_more_than_the_plan_read() {
+        let ledger = Ledger::empty("payg");
+        // What a re-plan answers when the plan read `read` and the instance is `live` now.
+        let replan = |extra: serde_json::Value, read: &ProviderRow, live: &ProviderRow| {
+            let (plan, late) = plan_on(read, 2048, extra);
+            assert_eq!(
+                plan.apply.as_ref().and_then(|a| a.planned_cost.clone()),
+                read.cost,
+                "the apply carries the price the plan read"
+            );
+            planned(&plan)
+                .admit(&accepted_check(live, &ledger, "op", late, now()))
+                .map(|a| a.replanned())
+                .map_err(|refused| {
+                    assert_eq!(refused.error().reason, reason::SW_PLACEMENT_EXPIRED);
+                    assert!(refused.to_string().contains("plan again"), "{refused}");
+                    match refused {
+                        Refused::Replan { reasons, .. } => reasons
+                            .into_iter()
+                            .map(|r| (r.code, r.detail))
+                            .collect::<Vec<_>>(),
+                        other => panic!("a re-plan refusal, got {other:?}"),
+                    }
+                })
+        };
+        let cheap = payg_row("payg", 0.10);
+        let allowed = json!({"allow_payg": true});
+        // The same price, and a lower one, are admitted.
+        assert_eq!(replan(allowed.clone(), &cheap, &cheap), Ok(true));
+        assert_eq!(
+            replan(allowed.clone(), &cheap, &payg_row("payg", 0.05)),
+            Ok(true)
+        );
+        // A price that rose while the apply waited is refused with no budget set...
+        let refused = replan(allowed.clone(), &cheap, &payg_row("payg", 0.90)).expect_err("dearer");
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].0, ReasonCode::Budget);
+        assert!(
+            refused[0].1.contains("0.9") && refused[0].1.contains("0.1"),
+            "{refused:?}"
+        );
+        // ...and under a budget looser than the price the plan read.
+        let loose = json!({"allow_payg": true, "budget_per_hour": 1.0});
+        let refused = replan(loose, &cheap, &payg_row("payg", 0.90)).expect_err("dearer");
+        assert_eq!(refused[0].0, ReasonCode::Budget);
+        // A price in another currency, or one that is not a number, is refused.
+        let mut euros = payg_row("payg", 0.10);
+        euros.cost = Some(sw_compute::Cost {
+            per_hour: 0.10,
+            currency: "EUR".into(),
+        });
+        let refused = replan(allowed.clone(), &cheap, &euros).expect_err("another currency");
+        assert_eq!(refused[0].0, ReasonCode::Budget);
+        let refused =
+            replan(allowed.clone(), &cheap, &payg_row("payg", f64::NAN)).expect_err("not a number");
+        assert_eq!(refused[0].0, ReasonCode::Budget);
+        // A price that appeared where the plan read none is refused: nobody saw it.
+        let unpriced = row("payg", Some(8192));
+        let refused = replan(allowed.clone(), &unpriced, &cheap).expect_err("a price appeared");
+        assert_eq!(
+            refused.iter().map(|r| r.0).collect::<Vec<_>>(),
+            [ReasonCode::PaygDisallowed, ReasonCode::Budget],
+            "it turned pay-as-you-go, at a price nobody saw"
+        );
+        assert!(
+            refused[1].1.contains("the plan read no price"),
+            "{refused:?}"
+        );
+        // A price that is not a number where the plan read none is refused too.
+        let refused = replan(allowed.clone(), &unpriced, &payg_row("payg", f64::NAN))
+            .expect_err("not a number");
+        assert!(
+            refused.iter().any(|r| r.0 == ReasonCode::Budget),
+            "{refused:?}"
+        );
+        // A fresh plan and apply at the dearer price is still admitted: only a re-plan compares.
+        let dear = payg_row("payg", 0.90);
+        let (plan, _) = plan_on(&cheap, 2048, allowed);
+        assert!(
+            planned(&plan)
+                .admit(&accepted_check(&dear, &ledger, "op", now(), now()))
+                .is_ok_and(|a| !a.replanned())
+        );
+    }
+
+    #[test]
+    fn a_replan_never_moves_onto_payg_billing_the_plan_did_not_show() {
+        // The plan read an included pool at 0.036 an hour; the same price bills pay-as-you-go
+        // by the time the apply runs, and the requirements allow pay-as-you-go.
+        let economics = |billing_model| sw_compute::ProviderEconomics {
+            currency: "USD".into(),
+            billing_model,
+            source: sw_compute::EconomicsSource::ProviderDefault,
+            as_of: None,
+            observed_at: None,
+            tiers: vec![sw_compute::PriceTier {
+                size: "default".into(),
+                vcpu: 2,
+                memory_mib: 8192,
+                running_usd_per_hour: 0.036,
+                stopped_usd_per_day: None,
+                available: Some(true),
+                unavailable_reason: None,
+            }],
+            allowance: None,
+            quotas: None,
+            data_locality: None,
+            notes: None,
+            account_scope: None,
+            server_ttl_exempt: false,
+        };
+        let mut pool = row("boat", Some(8192));
+        pool.economics = Some(economics(sw_compute::BillingModel::IncludedPool));
+        let mut payg = pool.clone();
+        payg.economics = Some(economics(sw_compute::BillingModel::Payg));
+        let ledger = Ledger::empty("boat");
+        let (plan, late) = plan_on(&pool, 2048, json!({"allow_payg": true}));
+        let apply = plan.apply.as_ref().expect("an apply");
+        assert!(!apply.planned_payg);
+        assert_eq!(apply.planned_cost.as_ref().map(|c| c.per_hour), Some(0.036));
+        // Still an included pool: re-planned. Turned pay-as-you-go at the same price: refused.
+        assert!(
+            planned(&plan)
+                .admit(&accepted_check(&pool, &ledger, "op", late, now()))
+                .is_ok_and(|a| a.replanned())
+        );
+        let refused = planned(&plan)
+            .admit(&accepted_check(&payg, &ledger, "op", late, now()))
+            .expect_err("billing the plan did not show");
+        let Refused::Replan { ref reasons, .. } = refused else {
+            panic!("a re-plan refusal, got {refused:?}");
+        };
+        assert_eq!(
+            reasons.iter().map(|r| r.code).collect::<Vec<_>>(),
+            [ReasonCode::PaygDisallowed]
+        );
+        assert!(
+            reasons[0].detail.contains("the plan read it as not"),
+            "{reasons:?}"
+        );
+        // A plan that read pay-as-you-go says so, and an apply sent without the member is
+        // refused on a pay-as-you-go instance.
+        let (paying, late) = plan_on(&payg, 2048, json!({"allow_payg": true}));
+        assert!(paying.apply.as_ref().is_some_and(|a| a.planned_payg));
+        assert!(
+            planned(&paying)
+                .admit(&accepted_check(&payg, &ledger, "op", late, now()))
+                .is_ok_and(|a| a.replanned())
+        );
+        let mut bare = paying.apply.clone().expect("an apply");
+        bare.planned_payg = false;
+        assert!(matches!(
+            Planned(bare).admit(&accepted_check(&payg, &ledger, "op", late, now())),
+            Err(Refused::Replan { .. })
+        ));
+    }
+
+    #[test]
+    fn a_replan_refuses_an_instance_whose_billing_alert_fired_while_the_apply_waited() {
+        let fits = row("fits", Some(4096));
+        let (plan, late) = plan_on(&fits, 2048, json!({}));
+        let ledger = Ledger::empty("fits");
+        let alerts = BTreeSet::from(["fits".to_owned()]);
+        let refused = planned(&plan)
+            .admit_with_alerts(&accepted_check(&fits, &ledger, "op", late, now()), &alerts)
+            .expect_err("a billing alert");
+        assert!(
+            matches!(&refused, Refused::Replan { reasons, .. }
+                if reasons.iter().any(|r| r.code == ReasonCode::BillingUnmanageable)),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn an_apply_that_waited_longer_than_the_replan_window_is_refused_expired() {
+        let fits = row("fits", Some(4096));
+        let (plan, _) = plan_on(&fits, 2048, json!({}));
+        let ledger = Ledger::empty("fits");
+        let at = |waited: SignedDuration| now().checked_add(waited).expect("later");
+        let just_inside = at(REPLAN_WINDOW - SignedDuration::from_secs(1));
+        assert!(
+            planned(&plan)
+                .admit(&accepted_check(&fits, &ledger, "op", just_inside, now()))
+                .is_ok_and(|a| a.replanned())
+        );
+        // Reopened or resumed at the window's end, a day later, or accepted at the Unix epoch
+        // as a call with no acceptance time is: refused as expired, never re-planned.
+        for (ran, accepted) in [
+            (at(REPLAN_WINDOW), now()),
+            (at(SignedDuration::from_hours(72)), now()),
+            (at(SignedDuration::from_mins(3)), Timestamp::UNIX_EPOCH),
+        ] {
+            assert_eq!(
+                planned(&plan).admit(&accepted_check(&fits, &ledger, "op", ran, accepted)),
+                Err(Refused::Expired { at: plan.expires }),
+                "ran {ran}, accepted {accepted}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_apply_accepted_after_expiry_or_with_no_acceptance_time_is_refused_expired() {
+        let fits = row("fits", Some(4096));
+        let (plan, late) = plan_on(&fits, 2048, json!({}));
+        let ledger = Ledger::empty("fits");
+        for accepted in [None, Some(plan.expires), Some(late)] {
+            let check = Check {
+                accepted,
+                ..check(&fits, &ledger, "op", late)
+            };
+            let refused = planned(&plan).admit(&check).expect_err("expired");
+            assert_eq!(refused, Refused::Expired { at: plan.expires });
+            assert_eq!(refused.error().reason, reason::SW_PLACEMENT_EXPIRED);
+        }
+    }
+
+    #[test]
+    fn a_replan_still_refuses_a_moved_configuration_another_owner_or_a_gone_instance() {
+        let fits = row("fits", Some(4096));
+        let (plan, late) = plan_on(&fits, 2048, json!({}));
+        let ledger = Ledger::empty("fits");
+        let mut moved = accepted_check(&fits, &ledger, "op", late, now());
+        moved.configuration = Some("sha256:11");
+        assert_eq!(
+            planned(&plan).admit(&moved),
+            Err(Refused::Configuration {
+                read: "sha256:00".into(),
+                now: "sha256:11".into()
+            })
+        );
+        let mut elsewhere = accepted_check(&fits, &ledger, "op", late, now());
+        elsewhere.here = "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R0";
+        assert!(matches!(
+            planned(&plan).admit(&elsewhere),
+            Err(Refused::NotOwner { .. })
+        ));
+        let mut gone = accepted_check(&fits, &ledger, "op", late, now());
+        gone.row = None;
+        assert!(matches!(
+            planned(&plan).admit(&gone),
+            Err(Refused::NoInstance { .. })
+        ));
     }
 
     #[test]

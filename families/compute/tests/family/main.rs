@@ -17,5 +17,6 @@ mod offload;
 mod plan_digest;
 mod quota_freshness;
 mod reasons;
+mod replan;
 mod schemas;
 mod w1_r6_offload;

@@ -12,8 +12,9 @@ use crate::placement::Refused;
 /// classes for them, so the table names none: the kernel treats each as transient.
 pub mod reason {
     sw_verb::reasons! {
-        /// A plan expired before its owner admitted it.
-        SW_PLACEMENT_EXPIRED => "Plan again with placement.plan.v1, then apply the plan its result names with placement.apply.v1.",
+        /// A plan expired before its apply was accepted, or expired while the apply waited and
+        /// the re-plan on the same instance no longer fits.
+        SW_PLACEMENT_EXPIRED => "Plan again with placement.plan.v1 and send its apply member to placement.apply.v1 before the plan expires; an apply accepted in time that waits past the expiry is re-planned on the same instance, and the message names what no longer fits.",
         /// No provider instance of the name is configured at this daemon.
         SW_PLACEMENT_INSTANCE => "Read the providers View for the instances configured here, then plan again with placement.plan.v1.",
         /// Another daemon owns the instance.
@@ -70,7 +71,9 @@ impl From<ComputeFailure> for EffectError {
             ComputeFailure::Allowance(_) => (Code::Failed, reason::SW_PLACEMENT_ALLOWANCE, false),
             ComputeFailure::Refused(refused) => {
                 let (code, reason) = match refused {
-                    Refused::Expired { .. } => (Code::Failed, reason::SW_PLACEMENT_EXPIRED),
+                    Refused::Expired { .. } | Refused::Replan { .. } => {
+                        (Code::Failed, reason::SW_PLACEMENT_EXPIRED)
+                    }
                     Refused::NotOwner { .. } => (Code::Failed, reason::SW_PLACEMENT_OWNER),
                     Refused::NoInstance { .. } => (Code::Failed, reason::SW_PLACEMENT_INSTANCE),
                     Refused::Configuration { .. } | Refused::Generation { .. } => {

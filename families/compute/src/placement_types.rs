@@ -323,6 +323,16 @@ pub struct Apply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "crate::schema::positive")]
     pub shards: Option<u32>,
+    /// The selected instance's hourly price as the plan read it, where it was known. An apply
+    /// that waits past the plan's expiry is re-planned only at a price no higher than this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "sw_verb::schema::object")]
+    pub planned_cost: Option<sw_compute::Cost>,
+    /// Whether the selected instance billed pay-as-you-go when the plan read it. An apply that
+    /// waits past the plan's expiry is never re-planned onto pay-as-you-go billing the plan did
+    /// not show.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub planned_payg: bool,
 }
 
 /// A free member of a pool a plan prefers over a new machine (checkpoints-grants-pools.md,

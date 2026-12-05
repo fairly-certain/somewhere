@@ -25,8 +25,8 @@
   },
   {
     "class": "idempotent_write",
-    "input": "{\"additionalProperties\":false,\"properties\":{\"configuration\":{\"type\":\"string\"},\"expires\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"lease_minutes\":{\"minimum\":1,\"type\":\"integer\"},\"memory_mib\":{\"minimum\":1,\"type\":\"integer\"},\"owner\":{\"type\":\"string\"},\"plan_digest\":{\"type\":\"string\"},\"requirements\":{\"type\":\"object\"},\"resource_generation\":{\"minimum\":0,\"type\":\"integer\"},\"shards\":{\"minimum\":1,\"type\":\"integer\"},\"spend_scope\":{\"type\":\"string\"}},\"required\":[\"owner\",\"instance\",\"memory_mib\",\"requirements\",\"configuration\",\"resource_generation\",\"plan_digest\",\"expires\"],\"type\":\"object\"}",
-    "input_digest": "sha256:ef845262688d80df7b82961d21d47e1580b968435a74c877661603841422be64",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"configuration\":{\"type\":\"string\"},\"expires\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"lease_minutes\":{\"minimum\":1,\"type\":\"integer\"},\"memory_mib\":{\"minimum\":1,\"type\":\"integer\"},\"owner\":{\"type\":\"string\"},\"plan_digest\":{\"type\":\"string\"},\"planned_cost\":{\"type\":\"object\"},\"planned_payg\":{\"type\":\"boolean\"},\"requirements\":{\"type\":\"object\"},\"resource_generation\":{\"minimum\":0,\"type\":\"integer\"},\"shards\":{\"minimum\":1,\"type\":\"integer\"},\"spend_scope\":{\"type\":\"string\"}},\"required\":[\"owner\",\"instance\",\"memory_mib\",\"requirements\",\"configuration\",\"resource_generation\",\"plan_digest\",\"expires\"],\"type\":\"object\"}",
+    "input_digest": "sha256:eb82622f3131bba6586a16809e8a74e4cfeaf23bbde36bebd1b054b9f453e733",
     "name": "placement.apply.v1",
     "output": "{\"properties\":{\"ledger\":{\"type\":\"object\"},\"placement\":{\"type\":\"object\"},\"released\":{\"type\":\"boolean\"}},\"type\":\"object\"}",
     "output_digest": "sha256:bc6db08c6fa3beb361cbce20d0b7b3deeba9849df293b5ee8beb36a0c2f468a9"

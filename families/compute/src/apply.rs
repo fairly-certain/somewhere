@@ -30,8 +30,12 @@ fn recorded(
     released: bool,
     ledger: &Ledger,
     summary: String,
+    replanned: bool,
 ) -> Ran<Placed> {
-    let native = json!({"instance": ledger.instance, "generation": ledger.generation});
+    let mut native = json!({"instance": ledger.instance, "generation": ledger.generation});
+    if replanned {
+        native["replanned"] = json!(true);
+    }
     let output = Placed {
         placement: placement.clone(),
         released,
@@ -98,7 +102,7 @@ impl Verb for ApplyWrite {
             "Admit a placement plan atomically on its selected instance.",
             "Send a fresh placement.plan.v1 apply member unchanged.",
         )
-        .avoid_when("Plan expired or selected nothing.")
+        .avoid_when("Plan expired before sending, or selected nothing.")
         .prerequisite("fresh plan", Some("From placement.plan.v1."))
         .example(json!({
             "owner": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
@@ -122,6 +126,14 @@ impl Verb for ApplyWrite {
             ("spend_scope", "Atomic spend scope."),
             ("lease_minutes", "Lease minutes."),
             ("shards", "Reserved shard count."),
+            (
+                "planned_cost",
+                "The instance's hourly price as the plan read it; a re-plan after expiry never pays more.",
+            ),
+            (
+                "planned_payg",
+                "Whether the plan read the instance as pay-as-you-go; a re-plan after expiry never moves onto it.",
+            ),
         ])
     }
 
@@ -147,6 +159,7 @@ impl Verb for ApplyWrite {
                     ledger.reserved_mib,
                     ledger.generation
                 ),
+                false,
             ));
         }
         let rows = provider_rows(daemon).await?;
@@ -204,6 +217,46 @@ impl Verb for ApplyWrite {
                 daily_spend_micro_usd,
             },
         )?;
+        let record_spend = apply.lease_minutes.is_some()
+            || apply.shards.is_some()
+            || estimate.reserved_micro_usd.is_some()
+            || self.family.default_allowance.is_some()
+            || call
+                .delegation
+                .and_then(|d| d.compute_allowance.as_ref())
+                .is_some();
+        let spend = if record_spend {
+            let lease_secs = i64::try_from(estimate.lease_seconds).unwrap_or(i64::MAX);
+            SpendReservation {
+                spend_scope: Some(effective_spend_scope),
+                reserved_micro_usd: estimate.reserved_micro_usd,
+                shards: Some(estimate.shards),
+                expires_at: now.checked_add(SignedDuration::from_secs(lease_secs)).ok(),
+                daily_bucket_key: Some(daily_bucket_key.clone()),
+                daily_utc_date: Some(utc_date.clone()),
+            }
+        } else {
+            SpendReservation::default()
+        };
+        let active_ledger = ledger.active_at(now);
+        let configuration = instance.and_then(crate::providers::configuration);
+        let here = daemon.info().id.to_string();
+        let owned = owned(daemon).await?;
+        let alerts = active_billing_alerts(&self.family, daemon).await;
+        let check = Check {
+            now,
+            here: &here,
+            row,
+            configuration: configuration.as_deref(),
+            ledger: &active_ledger,
+            owned: Owned::on(&owned, &apply.instance),
+            operation: &operation,
+            accepted: Some(call.accepted),
+        };
+        let admitted = Planned(apply).admit_with_alerts(&check, &alerts)?;
+        // The day's pay-as-you-go spend is reserved only once the placement is admitted, and
+        // nothing awaits between here and the hold: a refusal or a dropped effect leaves no
+        // reservation behind.
         let is_payg = row
             .and_then(|r| r.economics.as_ref().map(|e| e.billing_model))
             .or_else(|| {
@@ -212,7 +265,7 @@ impl Verb for ApplyWrite {
                 .then_some(sw_compute::BillingModel::Payg)
             })
             == Some(sw_compute::BillingModel::Payg);
-        let reserved_tracker_micro = if is_payg
+        if is_payg
             && let Some(this_micro) = estimate.reserved_micro_usd
             && this_micro > 0
         {
@@ -240,61 +293,15 @@ impl Verb for ApplyWrite {
                     estimate.estimated_run_usd.unwrap_or(0.0)
                 )));
             }
-            Some(this_micro)
+        }
+        let replanned = admitted.replanned();
+        let replan_note = if replanned {
+            format!(
+                " Re-planned on the same instance: the plan expired at {} while the apply waited.",
+                admitted.expires()
+            )
         } else {
-            None
-        };
-        let record_spend = apply.lease_minutes.is_some()
-            || apply.shards.is_some()
-            || estimate.reserved_micro_usd.is_some()
-            || self.family.default_allowance.is_some()
-            || call
-                .delegation
-                .and_then(|d| d.compute_allowance.as_ref())
-                .is_some();
-        let spend = if record_spend {
-            let lease_secs = i64::try_from(estimate.lease_seconds).unwrap_or(i64::MAX);
-            SpendReservation {
-                spend_scope: Some(effective_spend_scope),
-                reserved_micro_usd: estimate.reserved_micro_usd,
-                shards: Some(estimate.shards),
-                expires_at: now.checked_add(SignedDuration::from_secs(lease_secs)).ok(),
-                daily_bucket_key: Some(daily_bucket_key.clone()),
-                daily_utc_date: Some(utc_date),
-            }
-        } else {
-            SpendReservation::default()
-        };
-        let active_ledger = ledger.active_at(now);
-        let configuration = instance.and_then(crate::providers::configuration);
-        let here = daemon.info().id.to_string();
-        let owned = match owned(daemon).await {
-            Ok(owned) => owned,
-            Err(err) => {
-                if reserved_tracker_micro.is_some() {
-                    self.family.daily_spend.refund_placement(&operation);
-                }
-                return Err(err);
-            }
-        };
-        let alerts = active_billing_alerts(&self.family, daemon).await;
-        let check = Check {
-            now,
-            here: &here,
-            row,
-            configuration: configuration.as_deref(),
-            ledger: &active_ledger,
-            owned: Owned::on(&owned, &apply.instance),
-            operation: &operation,
-        };
-        let admitted = match Planned(apply).admit_with_alerts(&check, &alerts) {
-            Ok(admitted) => admitted,
-            Err(err) => {
-                if reserved_tracker_micro.is_some() {
-                    self.family.daily_spend.refund_placement(&operation);
-                }
-                return Err(err.into());
-            }
+            String::new()
         };
         let (held, next) = admitted.hold_with_spend(ledger, Some(now), spend);
         Ok(recorded(
@@ -302,9 +309,10 @@ impl Verb for ApplyWrite {
             false,
             &next,
             format!(
-                "Admitted {} MiB on {}; {} MiB reserved at placement Generation {}.",
+                "Admitted {} MiB on {}; {} MiB reserved at placement Generation {}.{replan_note}",
                 held.reservation.memory_mib, next.instance, next.reserved_mib, next.generation
             ),
+            replanned,
         ))
     }
 }
@@ -383,7 +391,7 @@ impl Verb for ReleaseWrite {
                 (Reservation::new(operation, 0), summary)
             }
         };
-        Ok(recorded(&reservation, true, &next, summary))
+        Ok(recorded(&reservation, true, &next, summary, false))
     }
 }
 
