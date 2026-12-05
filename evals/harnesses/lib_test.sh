@@ -72,4 +72,46 @@ host_dry=$("$here/host-baseline.sh" --task "$task_dir" --out "$tmp/host-dry" --d
 jq -e '.mcpServers == {}' "$tmp/host-dry/mcp.json" >/dev/null || { echo "FAIL: host-baseline mcp.json is not empty" >&2; cat "$tmp/host-dry/mcp.json" >&2; exit 1; }
 [[ "$host_dry" == *"--strict-mcp-config"* ]] || { echo "FAIL: host-baseline missing --strict-mcp-config" >&2; exit 1; }
 
+# 5. opencode_stream_metrics on a trimmed, sanitised `opencode run --format json` transcript (taken
+#    from a live patch-verify-loop run): per-step tokens are summed without folding cache.read into
+#    tokens_in, reasoning counts as output, llm_thinking_ms excludes tool windows, and answer.md is
+#    the last message's text only (step one's narration is left out).
+cat >"$tmp/opencode.jsonl" <<'JSONL'
+{"type":"step_start","timestamp":1000,"sessionID":"ses_1","part":{"id":"p1","messageID":"m1","type":"step-start"}}
+{"type":"text","timestamp":1500,"sessionID":"ses_1","part":{"id":"p2","messageID":"m1","type":"text","text":"I'll start by orienting in the repo."}}
+{"type":"tool_use","timestamp":1900,"sessionID":"ses_1","part":{"id":"c1","messageID":"m1","type":"tool","tool":"sw_workspace_capsule_v1","state":{"status":"completed","input":{"machine":"firecracker/test","root":"forge-eval/t"},"output":"Capsule of ~/forge-eval/t on firecracker/test.","metadata":{"metadata":{"truncated":false}},"time":{"start":1200,"end":1900}}}}
+{"type":"step_finish","timestamp":1902,"sessionID":"ses_1","part":{"id":"p3","messageID":"m1","type":"step-finish","reason":"tool-calls","cost":0.00115532,"tokens":{"input":6981,"output":179,"reasoning":0,"cache":{"read":256,"write":0}}}}
+{"type":"step_start","timestamp":3000,"sessionID":"ses_1","part":{"id":"p4","messageID":"m2","type":"step-start"}}
+{"type":"tool_use","timestamp":5000,"sessionID":"ses_1","part":{"id":"c2","messageID":"m2","type":"tool","tool":"sw_workspace_patch_v1","state":{"status":"completed","input":{"edits":[],"verify":[{"command":["node","--test","test/regressions.test.mjs"]}],"revert_on_verify_failure":true},"output":"op_2 succeeded: Patched 3 files. Verification passed in 148 ms.\n[applied, generation 18]\n[verify ok, 148 ms]\n=== verify 1 (exit 0, 147 ms) === $ node --test test/regressions.test.mjs\nℹ duration_ms 105.2","time":{"start":3500,"end":5000}}}}
+{"type":"step_finish","timestamp":5002,"sessionID":"ses_1","part":{"id":"p5","messageID":"m2","type":"step-finish","reason":"tool-calls","cost":0.00140267,"tokens":{"input":5599,"output":536,"reasoning":363,"cache":{"read":7808,"write":0}}}}
+{"type":"step_start","timestamp":6000,"sessionID":"ses_1","part":{"id":"p6","messageID":"m3","type":"step-start"}}
+{"type":"tool_use","timestamp":6300,"sessionID":"ses_1","part":{"id":"c3","messageID":"m3","type":"tool","tool":"skill","state":{"status":"error","input":{"id":"x"},"error":"Unable to load skill x","time":{"start":6200,"end":6300}}}}
+{"type":"tool_use","timestamp":6400,"sessionID":"ses_1","part":{"id":"c4","messageID":"m3","type":"tool","tool":"sw_workspace_run_v1","state":{"status":"completed","input":{"command":["node","--test","test/*.test.mjs"]},"output":"op_3 succeeded\n[ok, 167 ms]\n=== step 1 (exit 0, 167 ms) ===","time":{"start":6100,"end":6400}}}}
+{"type":"tool_use","timestamp":6600,"sessionID":"ses_1","part":{"id":"c5","messageID":"m3","type":"tool","tool":"sw_workspace_eval_v1","state":{"status":"completed","input":{"code":"return 1"},"output":"op_4 succeeded\n[ok, 20 ms]\n--- result ---\n1","metadata":{"metadata":{"truncated":true}},"time":{"start":6500,"end":6600}}}}
+{"type":"step_finish","timestamp":6602,"sessionID":"ses_1","part":{"id":"p7","messageID":"m3","type":"step-finish","reason":"tool-calls","cost":0.00036064,"tokens":{"input":1450,"output":164,"reasoning":8,"cache":{"read":13312,"write":100}}}}
+{"type":"step_start","timestamp":7500,"sessionID":"ses_1","part":{"id":"p8","messageID":"m4","type":"step-start"}}
+{"type":"text","timestamp":8000,"sessionID":"ses_1","part":{"id":"p9","messageID":"m4","type":"text","text":"Fixed all three."}}
+{"type":"text","timestamp":8001,"sessionID":"ses_1","part":{"id":"p10","messageID":"m4","type":"text","text":"Suite: 19 pass."}}
+{"type":"step_finish","timestamp":8010,"sessionID":"ses_1","part":{"id":"p11","messageID":"m4","type":"step-finish","reason":"stop","cost":0.00021651,"tokens":{"input":505,"output":161,"reasoning":0,"cache":{"read":14720,"write":0}}}}
+JSONL
+
+opencode_stream_metrics "$tmp/opencode.jsonl" "$tmp/opencode.metrics.json" "$tmp/opencode.answer.md"
+jq -e '
+  .tool_exec_ms == 335
+  and .verify_wall_ms == 315
+  and .llm_thinking_ms == 4410
+  and .tool_error_count == 1
+  and .spill_to_disk_count == 1
+  and .jq_unpack_count == 0
+  and .patch_attempts == 1
+  and .patch_first_try_count == 1
+  and .patch_first_try_rate == 1
+  and .tokens_in == 14635
+  and .tokens_cached == 36096
+  and .tokens_out == 1411
+  and .estimated_usd == 0.003135
+  and .items == 9
+' "$tmp/opencode.metrics.json" >/dev/null || { echo "FAIL: opencode metrics mismatch:" >&2; cat "$tmp/opencode.metrics.json" >&2; exit 1; }
+[[ "$(cat "$tmp/opencode.answer.md")" == $'Fixed all three.\nSuite: 19 pass.' ]] || { echo "FAIL: opencode answer is not the last message only:" >&2; cat "$tmp/opencode.answer.md" >&2; exit 1; }
+
 echo "harnesses/lib_test.sh: OK"

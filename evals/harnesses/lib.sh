@@ -158,3 +158,118 @@ claude_stream_metrics() {
     } | with_entries(select(.value != null))
   ' "$stream" >"$metrics"
 }
+
+# opencode_stream_metrics <stream.jsonl> <metrics.json> <answer.md>: derives WorkspaceMetrics
+# (tools/internal/eval/workspace.go) and the final answer from an `opencode run --format json`
+# (OpenCode 2.x) transcript. That stream has one `step_start` / `step_finish` pair per model
+# call, each call's parts sharing its messageID; a `tool_use` event per finished tool call
+# (`part.tool`, `part.state.{status,input,output,error,time}`); and `text` events. Readings:
+#   answer.md             the text parts of the last assistant message that has text, joined;
+#                         narration from earlier steps is a different message and is left out
+#   tool_error_count      tool calls with state.status "error" (MCP isError lands here too)
+#   spill_to_disk_count   tool results OpenCode marked truncated, or whose text says the output
+#                         was saved/spilled to a file
+#   jq_unpack_count       bash/shell calls that pipe through jq (0 when host tools are denied)
+#   patch_attempts        workspace patch calls and built-in edit/multiedit/patch/apply_patch
+#   patch_first_try_count those not erroring; patch_first_try_rate = count / attempts
+#   tool_exec_ms          sum of server-reported workspace.{run,eval,patch.verify} durations,
+#                         the same `[ok, N ms]` / `[verify ok, N ms]` markers as Claude's
+#   verify_wall_ms        sum of workspace.patch verify durations + workspace.run test commands
+#   llm_thinking_ms       for each step, the time from the previous step_finish (the first
+#                         step: its own step_start) to its step_finish, less the union of its
+#                         tool calls' state.time windows, summed. step_start fires once the
+#                         response starts, so the gap before it is model latency; the reading
+#                         includes OpenCode's own small per-step overhead, misses the first
+#                         call's latency, and hides model streaming that overlaps a tool call
+#   tokens_in             sum over steps of tokens.input + tokens.cache.write; OpenCode's
+#                         tokens.input already excludes cache reads, which are reported apart
+#   tokens_cached         sum over steps of tokens.cache.read (each call's own cache read, as
+#                         Claude's cache_read_input_tokens counts them; never added to tokens_in)
+#   tokens_out            sum over steps of tokens.output + tokens.reasoning (reasoning is
+#                         reported apart from output, which Claude's output_tokens includes)
+#   estimated_usd         sum of step_finish.cost, only when a step reports a numeric cost
+#   items                 tool calls + model steps
+opencode_stream_metrics() {
+  local stream=$1 metrics=$2 answer=$3
+  jq -rs '
+    [.[] | select(.type == "text" and ((.part.text // "") != ""))] as $t |
+    if ($t | length) == 0 then ""
+    else ($t[-1].part.messageID) as $mid | [$t[] | select(.part.messageID == $mid) | .part.text] | join("\n")
+    end' "$stream" >"$answer"
+  jq -s '
+    def text: (.state.output // .state.error // "") | if type == "string" then . else tostring end;
+    def extract_first_ms($re):
+      ([scan($re) | .[-1] | tonumber] | first) // 0;
+    def run_or_eval_ms($txt):
+      ($txt | extract_first_ms("\\[(?:ok|failed(?:, exit -?[0-9]+)?), ([0-9]+) ms(?:,|\\])")) as $plain |
+      if $plain > 0 then $plain
+      else ($txt | extract_first_ms("\"duration_ms\":\\s*([0-9]+)"))
+      end;
+    def patch_verify_ms($txt):
+      ($txt | extract_first_ms("\\[verify (?:ok|failed(?:, exit -?[0-9]+)?), ([0-9]+) ms\\]")) as $plain |
+      if $plain > 0 then $plain
+      else ($txt | extract_first_ms("\"verify\":\\{\"duration_ms\":\\s*([0-9]+)"))
+      end;
+    def is_verify_cmd($input):
+      (($input.command // [] | if type == "array" then join(" ") else tostring end) + " " +
+       ($input.steps // [] | map(.command // [] | join(" ")) | join(" ")))
+      | test("--test|\\btest\\b|\\bvitest\\b|\\bjest\\b|\\bpytest\\b|\\bunittest\\b|\\bverify\\b"; "i");
+    # Length of the union of [start, end] intervals.
+    def union_ms:
+      sort_by(.[0]) |
+      reduce .[] as $i ({end: null, total: 0};
+        if .end == null or $i[0] > .end then {end: $i[1], total: (.total + ($i[1] - $i[0]))}
+        elif $i[1] > .end then {end: $i[1], total: (.total + ($i[1] - .end))}
+        else . end) | .total;
+    ([.[] | select(.type == "tool_use") | .part]) as $tools |
+    ([.[] | select(.type == "step_finish")]) as $finishes |
+    (reduce (.[] | select(.type == "step_start")) as $s ({}; .[$s.part.messageID] = $s.timestamp)) as $starts |
+    ([$finishes[].part.tokens // {}]) as $tok |
+    ([$finishes[].part.cost | select(type == "number")]) as $costs |
+    ([$tools[] | select(.tool | test("workspace_patch|^(edit|multiedit|patch|apply_patch)$"))]) as $patches |
+    ([
+      $tools[] | (text) as $txt |
+      if (.tool | test("workspace_patch")) then
+        (patch_verify_ms($txt)) as $ms | {tool: $ms, verify: $ms}
+      elif (.tool | test("workspace_run")) then
+        (run_or_eval_ms($txt)) as $ms |
+        {tool: $ms, verify: (if is_verify_cmd(.state.input // {}) then $ms else 0 end)}
+      elif (.tool | test("workspace_eval")) then
+        (run_or_eval_ms($txt)) as $ms | {tool: $ms, verify: 0}
+      else {tool: 0, verify: 0}
+      end
+    ]) as $timings |
+    ([$timings[].tool] | add // 0) as $tool_ms |
+    ([$timings[].verify] | add // 0) as $verify_ms |
+    ([
+      range(0; $finishes | length) as $k | $finishes[$k] |
+      .part.messageID as $mid | .timestamp as $f |
+      (if $k > 0 then $finishes[$k - 1].timestamp else ($starts[$mid] // null) end) as $s |
+      select($s != null and $f >= $s) |
+      ($f - $s) - ([$tools[] | select(.messageID == $mid) | .state.time // {} |
+        select(.start != null and .end != null) |
+        [([.start, $s] | max), ([.end, $f] | min)] | select(.[1] > .[0])] | union_ms)
+    ] | add // 0) as $llm_ms |
+    ($patches | length) as $pa |
+    ([$patches[] | select(.state.status != "error")] | length) as $pft |
+    {
+      tool_exec_ms: (if $tool_ms > 0 then $tool_ms else null end),
+      verify_wall_ms: (if $verify_ms > 0 then $verify_ms else null end),
+      llm_thinking_ms: (if $llm_ms > 0 then $llm_ms else null end),
+      tool_error_count: ([$tools[] | select(.state.status == "error")] | length),
+      spill_to_disk_count: ([$tools[] | select(
+        (.state.metadata.metadata.truncated == true) or (.state.metadata.truncated == true) or
+        (text | test("(saved|written|spilled) to .*(tool-results|\\.txt|\\.json)|Output too large"; "i")))] | length),
+      jq_unpack_count: ([$tools[] | select((.tool == "bash" or .tool == "shell") and
+        ((.state.input.command // "") | tostring | test("\\bjq\\b")))] | length),
+      patch_attempts: $pa,
+      patch_first_try_count: $pft,
+      patch_first_try_rate: (if $pa > 0 then (($pft / $pa) * 1000 | round / 1000) else null end),
+      tokens_in: (if ($tok | length) > 0 then ([$tok[] | (.input // 0) + (.cache.write // 0)] | add) else null end),
+      tokens_cached: (if ($tok | length) > 0 then ([$tok[] | .cache.read // 0] | add) else null end),
+      tokens_out: (if ($tok | length) > 0 then ([$tok[] | (.output // 0) + (.reasoning // 0)] | add) else null end),
+      estimated_usd: (if ($costs | length) > 0 then (($costs | add) * 1000000 | round / 1000000) else null end),
+      items: (($tools | length) + ($finishes | length))
+    } | with_entries(select(.value != null))
+  ' "$stream" >"$metrics"
+}
