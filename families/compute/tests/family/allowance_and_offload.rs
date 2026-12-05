@@ -3195,8 +3195,13 @@ async fn offload_cleanup_admits_only_the_placements_sandboxes_and_its_ask_names_
     })
     .await;
     let ask = cleanup_ask(daemon).await.expect("the cleanup's ask");
-    let target = format!("offload:exe-eu/{placement}(delete={sandbox})");
+    let target = format!("placement:exe-eu/{placement}(delete={sandbox})");
     assert_eq!(ask["subject"], json!(format!("offload:{target}")));
+    assert_eq!(
+        ask["save_pattern"],
+        json!(format!("offload.cleanup.v1 for example@gate on {target}")),
+        "an always reply saves an approval of this placement's cleanup and no other"
+    );
     assert_eq!(
         ask["summary"],
         json!(format!("offload.cleanup.v1: {target}.")),

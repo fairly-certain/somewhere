@@ -8,7 +8,12 @@
 //! so a cleanup can never delete a machine a person made, whoever sends it.
 //!
 //! The same arguments name the Decision's resource, so an ask reads the instance, the
-//! placement and each machine that will be deleted.
+//! placement and each machine that will be deleted. The resource names every machine, a long
+//! list by its shard indexes, so two cleanups of different machines never share a resource
+//! and a saved approval of one is never an approval of the other.
+//!
+//! The plan and the effect check the arguments again ([`checked`]): an Operation recorded
+//! before this check existed, and recovered after it, deletes nothing it would refuse now.
 
 use std::collections::BTreeSet;
 
@@ -20,9 +25,9 @@ use crate::offload::OffloadCleanupArguments;
 use crate::offload_machines::{ephemeral_machine_stem, is_offload_ephemeral};
 use crate::reason;
 
-/// The machines an ask names in full; a cleanup of more names these and counts the rest,
-/// which admission already held to the same placement's names.
-const NAMED_IN_ASK: usize = 8;
+/// The most machines an ask names by their whole names; a cleanup of more shards names the
+/// name they share once and then each shard's index.
+const NAMED_IN_FULL: usize = 8;
 
 /// The longest owner a cleanup carries: a daemon ID is far shorter.
 const MAX_OWNER_BYTES: usize = 128;
@@ -43,7 +48,7 @@ fn quoted(value: &str) -> String {
 }
 
 /// The arguments of a cleanup that may be admitted, or why they may not.
-fn checked(arguments: &Value) -> Result<OffloadCleanupArguments, String> {
+pub(crate) fn checked(arguments: &Value) -> Result<OffloadCleanupArguments, String> {
     let args = serde_json::from_value::<OffloadCleanupArguments>(arguments.clone())
         .map_err(|e| format!("offload cleanup arguments are malformed: {e}"))?;
     if InstanceId::new(args.instance.as_str()).is_err() {
@@ -63,7 +68,13 @@ fn checked(arguments: &Value) -> Result<OffloadCleanupArguments, String> {
             ));
         }
     }
-    if args.placement.parse::<OperationId>().is_err() {
+    // Only the spelling the kernel prints: the parser reads some IDs no Operation has, and
+    // the sandboxes are named after the placement as written.
+    let canonical = args
+        .placement
+        .parse::<OperationId>()
+        .is_ok_and(|id| id.to_string() == args.placement);
+    if !canonical {
         return Err(format!(
             "offload cleanup placement {} is not the ID of a placement.apply.v1 Operation",
             quoted(&args.placement)
@@ -112,29 +123,36 @@ pub(crate) fn validate_cleanup_arguments(arguments: &Value) -> Result<(), Source
         .map_err(|message| SourceRefused::new(reason::SW_REQUEST_PLACEMENT, message))
 }
 
-/// The machines of a cleanup as a person reads them: each name, or the first
-/// [`NAMED_IN_ASK`] and a count of the rest.
-pub(crate) fn machines_listed(machines: &[String]) -> String {
-    let named = machines
+/// The machines of a cleanup as a person reads them, every one named: each whole name, or
+/// past [`NAMED_IN_FULL`] shards the name they share and each shard's index,
+/// `<instance>/offload-<placement>-{0,1,2}`. Different machines never read the same.
+pub(crate) fn machines_listed(args: &OffloadCleanupArguments) -> String {
+    let stem = ephemeral_machine_stem(&args.instance, Some(&args.placement));
+    let shards: Option<Vec<&str>> = args
+        .machines
         .iter()
-        .take(NAMED_IN_ASK)
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .join(",");
-    match machines.len().saturating_sub(NAMED_IN_ASK) {
-        0 => named,
-        more => format!("{named},+{more} more of this placement"),
+        .map(|m| {
+            m.strip_prefix(&stem)
+                .and_then(|rest| rest.strip_prefix('-'))
+        })
+        .collect();
+    match shards {
+        Some(shards) if shards.len() > NAMED_IN_FULL => {
+            format!("{stem}-{{{}}}", shards.join(","))
+        }
+        _ => args.machines.join(","),
     }
 }
 
 /// What a cleanup tears down, as its Decision's resource and its ask name it:
-/// `offload:<instance>/<placement>(delete=<machine>,...)`.
+/// `placement:<instance>/<placement>(delete=<machines>)`. The kernel puts the capability's
+/// namespace before it, so an ask's subject reads `offload:placement:...`.
 pub(crate) fn cleanup_target(args: &OffloadCleanupArguments) -> String {
     format!(
-        "offload:{}/{}(delete={})",
+        "placement:{}/{}(delete={})",
         args.instance,
         args.placement,
-        machines_listed(&args.machines)
+        machines_listed(args)
     )
 }
 
@@ -276,6 +294,23 @@ mod tests {
                 }),
                 "is not the ID of a placement.apply.v1 Operation",
             ),
+            // IDs the parser reads and the kernel never prints: the first character past 7.
+            (
+                json!({
+                    "instance": "exe-eu",
+                    "placement": "op_81M6X65KM0E1M3GKF9ERYNRNT9",
+                    "machines": ["exe-eu/offload-81m6x65km0e1m3gkf9erynrnt9"],
+                }),
+                "is not the ID of a placement.apply.v1 Operation",
+            ),
+            (
+                json!({
+                    "instance": "exe-eu",
+                    "placement": "op_ZZZZZZZZZZZZZZZZZZZZZZZZZZ",
+                    "machines": ["exe-eu/offload-zzzzzzzzzzzzzzzzzzzzzzzzzz"],
+                }),
+                "is not the ID of a placement.apply.v1 Operation",
+            ),
             (
                 json!({
                     "instance": "exe-eu", "owner": "", "placement": PLACEMENT, "machines": [SINGLE],
@@ -330,34 +365,80 @@ mod tests {
         assert!(message.contains("firecracker/"), "{message}");
     }
 
+    fn shards(indexes: impl IntoIterator<Item = u32>) -> Value {
+        let machines: Vec<String> = indexes
+            .into_iter()
+            .map(|i| format!("{SINGLE}-{i}"))
+            .collect();
+        json!({"instance": "exe-eu", "placement": PLACEMENT, "machines": machines})
+    }
+
+    fn resource(arguments: &Value) -> String {
+        cleanup_resource(arguments, &AsWritten).expect("a resource")
+    }
+
     #[test]
     fn the_ask_names_the_instance_the_placement_and_every_machine() {
         assert_eq!(
-            cleanup_resource(&cleanup(&[SINGLE]), &AsWritten).as_deref(),
-            Some(
-                "offload:exe-eu/op_01M6X65KM0E1M3GKF9ERYNRNT9\
-                 (delete=exe-eu/offload-01m6x65km0e1m3gkf9erynrnt9)"
-            )
+            resource(&cleanup(&[SINGLE])),
+            "placement:exe-eu/op_01M6X65KM0E1M3GKF9ERYNRNT9\
+             (delete=exe-eu/offload-01m6x65km0e1m3gkf9erynrnt9)"
         );
-        let shards: Vec<String> = (0..3).map(|i| format!("{SINGLE}-{i}")).collect();
-        let named = cleanup_resource(
-            &json!({"instance": "exe-eu", "placement": PLACEMENT, "machines": shards}),
-            &AsWritten,
-        )
-        .expect("a resource");
-        for machine in &shards {
-            assert!(named.contains(machine.as_str()), "{named}");
-        }
-        assert!(
-            named.starts_with("offload:exe-eu/op_01M6X65KM0E1M3GKF9ERYNRNT9(delete="),
-            "{named}"
+        assert_eq!(
+            resource(&shards(0..3)),
+            format!("placement:exe-eu/{PLACEMENT}(delete={SINGLE}-0,{SINGLE}-1,{SINGLE}-2)")
         );
+        // Up to the limit each machine is named whole; past it the shared name is written
+        // once and every shard's index after it.
+        assert!(resource(&shards(0..8)).ends_with(&format!(",{SINGLE}-7)")));
+        assert_eq!(
+            resource(&shards(0..12)),
+            format!("placement:exe-eu/{PLACEMENT}(delete={SINGLE}-{{0,1,2,3,4,5,6,7,8,9,10,11}})")
+        );
+    }
 
-        // Past the named few the ask counts the rest, each held to the placement's names.
-        let many: Vec<String> = (0..20).map(|i| format!("{SINGLE}-{i}")).collect();
-        let listed = machines_listed(&many);
-        assert!(listed.contains(&format!("{SINGLE}-7")), "{listed}");
-        assert!(!listed.contains(&format!("{SINGLE}-8")), "{listed}");
-        assert!(listed.ends_with(",+12 more of this placement"), "{listed}");
+    #[test]
+    fn cleanups_of_different_machines_never_share_a_resource() {
+        // A saved approval is kept by resource: were the ninth machine left out of it, an
+        // approval of one cleanup would be an approval of the other.
+        let lists: Vec<Value> = vec![
+            shards(0..9),
+            shards((0..8).chain([99])),
+            shards((0..8).chain([9])),
+            shards(0..10),
+            shards((1..9).chain([0])),
+            shards(0..8),
+            shards(0..7),
+            cleanup(&[SINGLE]),
+            cleanup(&[SINGLE, &format!("{SINGLE}-0")]),
+            cleanup(&[
+                SINGLE,
+                &format!("{SINGLE}-0"),
+                &format!("{SINGLE}-1"),
+                &format!("{SINGLE}-2"),
+                &format!("{SINGLE}-3"),
+                &format!("{SINGLE}-4"),
+                &format!("{SINGLE}-5"),
+                &format!("{SINGLE}-6"),
+                &format!("{SINGLE}-7"),
+            ]),
+        ];
+        let resources: BTreeSet<String> = lists.iter().map(resource).collect();
+        assert_eq!(resources.len(), lists.len(), "{resources:#?}");
+        // Every machine of every list is in its resource, whole or by its index.
+        for arguments in &lists {
+            let named = resource(arguments);
+            for machine in arguments["machines"].as_array().expect("machines") {
+                let machine = machine.as_str().expect("a name");
+                let index = machine.strip_prefix(SINGLE).unwrap_or_default();
+                assert!(
+                    named.contains(machine)
+                        || named.contains(&format!("{{{},", &index[1..]))
+                        || named.contains(&format!(",{},", &index[1..]))
+                        || named.contains(&format!(",{}}}", &index[1..])),
+                    "{machine} is not named in {named}"
+                );
+            }
+        }
     }
 }

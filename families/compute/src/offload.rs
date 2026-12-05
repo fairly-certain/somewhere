@@ -22,7 +22,7 @@ use crate::failure::ComputeFailure;
 use crate::offload_artifacts::{
     OffloadArtifact, collect_verified_artifacts, is_hash_artifacts_key,
 };
-use crate::offload_cleanup_admission::machines_listed;
+use crate::offload_cleanup_admission::{checked, machines_listed};
 use crate::offload_plan::{
     KEY_ADVISE, KEY_CLEANUP, KEY_RESERVE, is_cleanup_machine_key, is_create_key, is_execute_key,
 };
@@ -465,6 +465,13 @@ impl Verb for OffloadCleanup {
     ) -> Result<Ran<OffloadCleanupOutput>, ComputeFailure> {
         let cleanup = child(call.children, KEY_CLEANUP);
         let released = cleanup.is_some_and(|c| c.state == TerminalKind::Succeeded);
+        // Admission checked these arguments, but an Operation recorded before it did may be
+        // recovered here: its plan dispatched nothing, and it fails saying why.
+        if let Err(refused) = checked(call.arguments) {
+            return Err(ComputeFailure::Effect(format!(
+                "{refused} (placement release succeeded={released})"
+            )));
+        }
         if let Some(failed_child) = call
             .children
             .iter()
@@ -486,7 +493,7 @@ impl Verb for OffloadCleanup {
         let summary = format!(
             "Offload cleanup on {}: deleted {}; placement {} {}.",
             args.instance,
-            machines_listed(&args.machines),
+            machines_listed(&args),
             args.placement,
             if released { "released" } else { "not released" }
         );

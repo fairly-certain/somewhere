@@ -7,7 +7,7 @@ use sw_kernel_types::{
 };
 
 use crate::offload::{OffloadCleanupArguments, OffloadRunArguments};
-use crate::offload_cleanup_admission::admissible;
+use crate::offload_cleanup_admission::{admissible, checked};
 use crate::offload_machines::add_reported_ephemerals;
 use crate::offload_plan::{
     KEY_ADVISE, KEY_CLEANUP, KEY_PLAN, KEY_RESERVE, cap, create_keys, delete_specs,
@@ -25,7 +25,9 @@ fn outcome_of<'a>(children: &'a [ChildOutcome], k: &str) -> Option<&'a ChildOutc
 /// and then dispatches `placement.release.v1` so placement release ALWAYS executes even if a
 /// machine deletion fails.
 pub(crate) fn plan_offload_cleanup(arguments: &Value, dispatched: &[Dispatched]) -> Planned {
-    let Ok(td) = serde_json::from_value::<OffloadCleanupArguments>(arguments.clone()) else {
+    // The same check as admission, not a bare parse: an Operation recorded before admission
+    // held the machines to the placement's sandboxes plans no delete when it is recovered.
+    let Ok(td) = checked(arguments) else {
         return Planned::default();
     };
     let mut children = Vec::new();
@@ -524,6 +526,54 @@ mod tests {
             }
             other => panic!("expected Cleanup::Child(placement.release.v1), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_cleanup_plan_dispatches_nothing_for_arguments_admission_refuses() {
+        let placement = op_id(70).to_string();
+        let slug = placement.trim_start_matches("op_").to_ascii_lowercase();
+        for machines in [
+            json!(["firecracker/int-1234"]),
+            json!(["boat/ml-lab-base"]),
+            json!([format!("exe-eu/offload-{slug}"), "firecracker/int-1234"]),
+            json!([]),
+        ] {
+            let arguments =
+                json!({"instance": "exe-eu", "placement": placement, "machines": machines});
+            let planned = plan_offload_cleanup(&arguments, &[]);
+            assert!(
+                planned.children.is_empty() && planned.wait_for.is_empty(),
+                "{arguments}: {:?}",
+                planned.children
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_owner_is_no_owner_and_the_cleanup_still_deletes_the_sandbox() {
+        let reserve = op_id(80);
+        let mut planned = Map::new();
+        planned.insert(
+            "selected".into(),
+            json!({"instance": "exe-eu", "owner": ""}),
+        );
+        let cleanup = dispatched_cleanup(
+            &json!({"command": ["echo", "hi"]}),
+            &[
+                outcome(
+                    KEY_PLAN,
+                    crate::PLAN,
+                    op_id(81),
+                    TerminalKind::Succeeded,
+                    planned,
+                    None,
+                ),
+                reserved("exe-eu", reserve),
+                created("create", op_id(82), Map::new()),
+            ],
+        );
+        assert_eq!(cleanup.owner, None);
+        assert_eq!(cleanup.machines.len(), 1);
     }
 
     #[test]

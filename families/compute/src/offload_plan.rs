@@ -320,13 +320,19 @@ pub(crate) fn reserve_instance_and_owner(
         .or_else(|| advise_output.and_then(|a| a.get("instance").and_then(Value::as_str)))
         .or(fallback_instance)?
         .to_owned();
+    // An empty owner is no owner: the release then runs at this daemon.
     let owner = plan_output
         .and_then(|p| {
             p.get("selected")
                 .and_then(|s| s.get("owner"))
                 .and_then(Value::as_str)
         })
-        .or_else(|| advise_output.and_then(|a| a.get("owner").and_then(Value::as_str)))
+        .filter(|owner| !owner.is_empty())
+        .or_else(|| {
+            advise_output
+                .and_then(|a| a.get("owner").and_then(Value::as_str))
+                .filter(|owner| !owner.is_empty())
+        })
         .map(str::to_owned);
     Some((instance, owner))
 }
@@ -615,7 +621,10 @@ pub(crate) fn plan_offload(arguments: &Value, dispatched: &[Dispatched]) -> Plan
 
 #[cfg(test)]
 mod tests {
-    use super::{infer_plan_memory_mib, target_machines};
+    use serde_json::json;
+    use sw_kernel_types::{Dispatched, IntentKey, TerminalKind};
+
+    use super::{ephemeral_machines_from_dispatched, infer_plan_memory_mib, target_machines};
     use crate::offload::OffloadRunArguments;
 
     fn assert_valid_ephemeral_machine_name(qualified: &str, instance: &str) {
@@ -673,6 +682,49 @@ mod tests {
             assert_eq!(fallback, vec!["daytona/offload-run"]);
             assert_valid_ephemeral_machine_name(&fallback[0], "daytona");
         }
+    }
+
+    #[test]
+    fn a_report_from_a_dispatched_child_adds_only_a_sandbox_of_the_reservation() {
+        let reserve = "op_01M91N8XM4QV6Y9WT8RGQH3NCM";
+        let stem = "daytona/offload-01m91n8xm4qv6y9wt8rgqh3ncm";
+        let reported = |key: &str, machine: &str| {
+            let mut child = Dispatched::new(
+                IntentKey::new(key).expect("key"),
+                Some(TerminalKind::Succeeded),
+            );
+            child
+                .output
+                .insert("ephemeral_machine".into(), json!(machine));
+            child
+        };
+        let dispatched = [
+            reported("create-0", "firecracker/int-1234"),
+            reported("create-1", &format!("{stem}-5")),
+            reported("execute-0", "boat/ml-lab-base"),
+            reported("execute-1", &format!("{stem}-1/../../boat/ml-lab-base")),
+        ];
+        let sharded = OffloadRunArguments {
+            shards: Some(2),
+            ..OffloadRunArguments::default()
+        };
+        assert_eq!(
+            ephemeral_machines_from_dispatched(&sharded, &dispatched, "daytona", reserve),
+            vec![
+                format!("{stem}-0"),
+                format!("{stem}-1"),
+                format!("{stem}-5"),
+            ],
+            "the teardown deletes the run's own sandboxes and no machine a child names"
+        );
+
+        // A run bound to a person's machine made none, and a report does not make it one.
+        let bound = OffloadRunArguments {
+            machine: Some("boat/ml-lab-base".into()),
+            ..OffloadRunArguments::default()
+        };
+        let report = [reported("execute", "boat/ml-lab-base")];
+        assert!(ephemeral_machines_from_dispatched(&bound, &report, "boat", reserve).is_empty());
     }
 
     #[test]
