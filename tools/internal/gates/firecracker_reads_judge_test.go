@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -117,13 +118,25 @@ func TestARuntimeReadIsRetriedOnlyOnA5xxOrATimeoutAndWithinItsBound(t *testing.T
 			t.Fatalf("a timed-out read: %s, %q, %v, %v", body, retried, err, stand.seen())
 		}
 	})
+	withFakeClock := func(r *fcRuntime) *[]time.Duration {
+		clock := time.Date(2026, 11, 15, 21, 0, 0, 0, time.UTC)
+		var waits []time.Duration
+		r.now = func() time.Time { return clock }
+		r.wait = func(_ context.Context, d time.Duration) error {
+			waits = append(waits, d)
+			clock = clock.Add(d)
+			return nil
+		}
+		return &waits
+	}
 	t.Run("bound spent", func(t *testing.T) {
 		r, stand := newReadStandIn(t, false, func(*http.Request, int) (int, any) {
 			return http.StatusInternalServerError, failedObservation
 		})
+		waits := withFakeClock(&r)
 		_, retried, err := r.read("/v1/observations")
-		if err == nil || !strings.Contains(retried, "failed 4 times") || !strings.Contains(retried, "spent its bound of 4 attempts") || len(stand.seen()) != 4 {
-			t.Fatalf("a read that always fails: %q, %v, %v", retried, err, stand.seen())
+		if err == nil || !strings.Contains(retried, "failed 4 times in 70ms") || !strings.Contains(retried, "spent its bound of 4 attempts") || len(stand.seen()) != 4 || !slices.Equal(*waits, []time.Duration{10 * time.Millisecond, 20 * time.Millisecond, 40 * time.Millisecond}) {
+			t.Fatalf("a read that always fails: %q, %v, waits=%v, %v", retried, err, *waits, stand.seen())
 		}
 		d := &fcDriver{killDriver: &killDriver{t: t}, runtime: r}
 		if notes := d.readNotes("Other machines' launch history: unchanged."); !strings.Contains(notes, "runtime read retried after the last row: GET /v1/observations failed 4 times") {
@@ -135,9 +148,9 @@ func TestARuntimeReadIsRetriedOnlyOnA5xxOrATimeoutAndWithinItsBound(t *testing.T
 			return http.StatusServiceUnavailable, failedObservation
 		})
 		r.bound = readBound{attempts: 10, first: 300 * time.Millisecond, total: 500 * time.Millisecond}
-		began := time.Now()
-		if _, _, err := r.read("/v1/observations"); err == nil || time.Since(began) > time.Second || len(stand.seen()) != 2 {
-			t.Fatalf("a read ran past its total bound: %v after %s, %v", err, time.Since(began), stand.seen())
+		waits := withFakeClock(&r)
+		if _, retried, err := r.read("/v1/observations"); err == nil || !strings.Contains(retried, "failed 2 times in 300ms") || len(stand.seen()) != 2 || !slices.Equal(*waits, []time.Duration{300 * time.Millisecond}) {
+			t.Fatalf("a read ran past its total bound: %q %v waits=%v seen=%v", retried, err, *waits, stand.seen())
 		}
 	})
 	t.Run("not a 5xx", func(t *testing.T) {

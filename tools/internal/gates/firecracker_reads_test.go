@@ -98,6 +98,27 @@ func (r fcRuntime) get(t *testing.T, path string, out any) {
 	}
 }
 
+func (r fcRuntime) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+func (r fcRuntime) pause(ctx context.Context, d time.Duration) error {
+	if r.wait != nil {
+		return r.wait(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // read answers the body of GET path. A 5xx answer or a timeout is tried again after a wait
 // that doubles, while attempts and time are left in the bound; any other failure is final at
 // once. retried describes a read that needed more than one attempt, and is in the log too.
@@ -106,17 +127,17 @@ func (r fcRuntime) read(path string) (body []byte, retried string, err error) {
 	if bound.attempts == 0 {
 		bound = runtimeReadBound
 	}
-	began := time.Now()
+	began := r.clock()
 	deadline := began.Add(bound.total)
 	wait := bound.first
 	var failures []string
 	for attempt := 1; ; attempt++ {
-		started := time.Now()
-		body, why, again := r.once(deadline, path)
-		took := time.Since(started).Round(time.Millisecond)
+		started := r.clock()
+		body, why, again := r.once(deadline.Sub(started), path)
+		took := r.clock().Sub(started).Round(time.Millisecond)
 		if why == "" {
 			if len(failures) > 0 {
-				retried = fmt.Sprintf("GET %s answered on attempt %d, %s after the first: %s", path, attempt, time.Since(began).Round(time.Millisecond), strings.Join(failures, "; "))
+				retried = fmt.Sprintf("GET %s answered on attempt %d, %s after the first: %s", path, attempt, r.clock().Sub(began).Round(time.Millisecond), strings.Join(failures, "; "))
 				r.reads.add(retried)
 			}
 			return body, retried, nil
@@ -125,20 +146,26 @@ func (r fcRuntime) read(path string) (body []byte, retried string, err error) {
 		if !again {
 			return nil, "", errors.New(strings.Join(failures, "; "))
 		}
-		if attempt >= bound.attempts || time.Now().Add(wait).After(deadline) {
-			retried = fmt.Sprintf("GET %s failed %d times in %s, which spent its bound of %d attempts in %s: %s", path, attempt, time.Since(began).Round(time.Millisecond), bound.attempts, bound.total, strings.Join(failures, "; "))
+		now := r.clock()
+		if attempt >= bound.attempts || now.Add(wait).After(deadline) {
+			retried = fmt.Sprintf("GET %s failed %d times in %s, which spent its bound of %d attempts in %s: %s", path, attempt, now.Sub(began).Round(time.Millisecond), bound.attempts, bound.total, strings.Join(failures, "; "))
 			r.reads.add(retried)
 			return nil, retried, errors.New(retried)
 		}
-		time.Sleep(wait) //nolint:forbidigo // debt(time): backs off between runtime read retries
+		ctx, cancel := context.WithTimeout(context.Background(), max(deadline.Sub(now), 0))
+		_ = r.pause(ctx, wait)
+		cancel()
 		wait *= 2
 	}
 }
 
-// once sends GET path once, by deadline at the latest, and answers its body, or why it
+// once sends GET path once, within timeout at the latest, and answers its body, or why it
 // failed and whether that may be tried again: a 5xx or a timeout.
-func (r fcRuntime) once(deadline time.Time, path string) ([]byte, string, bool) {
-	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+func (r fcRuntime) once(timeout time.Duration, path string) ([]byte, string, bool) {
+	if timeout <= 0 {
+		return nil, context.DeadlineExceeded.Error(), true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://sw-machined"+path, nil)
 	if err != nil {

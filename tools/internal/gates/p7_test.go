@@ -2,7 +2,6 @@ package gates_test
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
@@ -80,6 +79,20 @@ func TestP7ReadsTheKnownFailuresList(t *testing.T) {
 	}
 }
 
+func TestLeaseHolderAndIntentsClock(t *testing.T) {
+	t.Parallel()
+	if id, held := leaseHolder([]byte(`{"error":{"reason":"SW_LEASE_HELD","message":"machine:fake/int-9313 is held by op_01ABC"}}`)); !held || id != "op_01ABC" {
+		t.Fatalf("leaseHolder(held) = %q, %v", id, held)
+	}
+	if id, held := leaseHolder([]byte(`{"error":{"reason":"SW_EFFECT_FAILED","message":"failed"}}`)); held || id != "" {
+		t.Fatalf("leaseHolder(other) = %q, %v", id, held)
+	}
+	fixed := time.Date(2026, 11, 15, 21, 0, 0, 0, time.UTC)
+	if got := (&intents{now: func() time.Time { return fixed }}).clock(); !got.Equal(fixed) {
+		t.Fatalf("intents.clock() = %v, want %v", got, fixed)
+	}
+}
+
 // p7Report prints one measurement's line with its verdict against target, none when target
 // is zero. At a recorded size it appends the p95 to the scorecard as metric and fails the
 // test when the target is missed (quality-loop.md, Q4), unless the known-failures list holds
@@ -135,19 +148,80 @@ func p7Report(t *testing.T, metric, name string, samples []time.Duration, target
 // intents sends machine.start.v1 and machine.stop.v1 Intents to one daemon, each with its
 // schema digest read once from the harness's registry.
 type intents struct {
-	h         *gates.Harness
-	authority string
-	schemas   map[string]string
-	// heldRetries counts the Intents the daemon first answered SW_LEASE_HELD.
-	heldRetries int
+	h           *gates.Harness
+	authority   string
+	schemas     map[string]string
+	now         func() time.Time
+	client      *http.Client
+	heldRetries int // Intents the daemon first answered SW_LEASE_HELD.
 }
 
 func newIntents(t *testing.T, h *gates.Harness, authority string) *intents {
 	t.Helper()
-	return &intents{h: h, authority: authority, schemas: map[string]string{
-		"machine.start.v1": schemaIn(t, h, "machine.start.v1"),
-		"machine.stop.v1":  schemaIn(t, h, "machine.stop.v1"),
-	}}
+	return &intents{
+		h: h, authority: authority,
+		schemas: map[string]string{"machine.start.v1": schemaIn(t, h, "machine.start.v1"), "machine.stop.v1": schemaIn(t, h, "machine.stop.v1")},
+		client: &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", h.Socket)
+		}}},
+	}
+}
+
+func (s *intents) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+func leaseHolder(data []byte) (string, bool) {
+	var resp struct {
+		Error struct {
+			Reason  string `json:"reason"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(data, &resp) != nil || resp.Error.Reason != "SW_LEASE_HELD" {
+		return "", false
+	}
+	_, after, ok := strings.Cut(resp.Error.Message, " is held by ")
+	if !ok {
+		return "", true
+	}
+	id, _, _ := strings.Cut(after, " ")
+	return strings.TrimRight(id, ".,;:"), true
+}
+
+func (s *intents) waitOperationSettled(t *testing.T, op string, limit time.Duration) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), max(limit, 0))
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://forged/v1/operations/"+op+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Sw-API", "1")
+	resp, err := s.client.Do(req)
+	if err != nil {
+		t.Fatalf("GET /v1/operations/%s/events: %v", op, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("GET /v1/operations/%s/events: %d %s", op, resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	lines := bufio.NewScanner(resp.Body)
+	lines.Buffer(make([]byte, 0, 64<<10), 4<<20)
+	for name := ""; lines.Scan(); {
+		if line := lines.Text(); strings.HasPrefix(line, "event: ") {
+			name = strings.TrimPrefix(line, "event: ")
+		} else if line == "" && name != "" {
+			if name == "settled" {
+				return
+			}
+			name = ""
+		}
+	}
+	t.Fatalf("no settled entry of %s within %v (%v)", op, limit, lines.Err())
 }
 
 // send submits capability on machine under key, timing the request to its answer, and
@@ -166,20 +240,25 @@ func (s *intents) send(t *testing.T, capability, key, machine string) (contract.
 	// A held lease is the daemon's own answer when the machine's previous transition has
 	// not settled yet, and its hint is to retry the same key once it has. The rig does what
 	// the hint says, and times the accepted call.
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := s.clock().Add(30 * time.Second)
 	var (
 		status int
 		data   []byte
 		took   time.Duration
 	)
 	for {
-		started := time.Now()
+		started := s.clock()
 		status, data, err = s.h.Do(http.MethodPost, "/v1/intents", body)
-		took = time.Since(started)
-		if err == nil && status == http.StatusConflict && bytes.Contains(data, []byte(`"reason":"SW_LEASE_HELD"`)) && time.Now().Before(deadline) {
-			s.heldRetries++
-			time.Sleep(time.Millisecond) //nolint:forbidigo // debt(time): retries a send while the lease is held
-			continue
+		took = s.clock().Sub(started)
+		if err == nil && status == http.StatusConflict {
+			if holder, held := leaseHolder(data); held && s.clock().Before(deadline) {
+				if holder == "" {
+					t.Fatalf("%s %s answered SW_LEASE_HELD without naming the holder: %s", capability, key, data)
+				}
+				s.heldRetries++
+				s.waitOperationSettled(t, holder, deadline.Sub(s.clock()))
+				continue
+			}
 		}
 		break
 	}
@@ -348,7 +427,9 @@ func TestP7AStuckProviderNeitherBlocksTheViewsNorHoldsTheOtherInstancesWrites(t 
 		op, _ := send.send(t, "machine.start.v1", fmt.Sprintf("stuck-%d", i), fmt.Sprintf("stuck/int-s%03d", i))
 		held = append(held, op.ID)
 	}
-	time.Sleep(200 * time.Millisecond) //nolint:forbidigo // debt(time): lets the stuck provider hold its writes
+	for _, id := range held {
+		events.wait(t, id, "effect_begun", 5*time.Second)
+	}
 
 	var views []time.Duration
 	repeats := p7Pick(500, 100, 10)

@@ -204,6 +204,32 @@ func TestTheEventLogKeepsEachEventOnce(t *testing.T) {
 	}
 }
 
+// A bounded tail catch-up extends to now+settle, merges late events without duplicating live
+// ones, and falls back to history if the tail read fails.
+func TestEventLogTailCatchUpUsesClockAndMerges(t *testing.T) {
+	create, start := killEvent("create", "c1", instant(11).UnixNano()), killEvent("start", "c1", instant(21).UnixNano())
+	l := liveLog(t, instant(0), nil)
+	l.now, l.settle = func() time.Time { return instant(20) }, time.Second
+	l.add(create)
+	var gotFrom, gotUntil time.Time
+	l.tail = func(from, until time.Time) ([]dockerEvent, error) {
+		gotFrom, gotUntil = from, until
+		return []dockerEvent{create, start}, nil
+	}
+	if got, unjudged := l.since(t, instant(10)); unjudged != "" || !gotFrom.Equal(instant(10)) || !gotUntil.Equal(instant(21)) || len(got) != 2 {
+		t.Fatalf("tail catch-up: from=%v until=%v got=%+v unjudged=%q", gotFrom, gotUntil, got, unjudged)
+	}
+	read := 0
+	fb := liveLog(t, instant(0), func(_, _ time.Time) ([]dockerEvent, error) {
+		read++
+		return []dockerEvent{killEvent("create", "setup", instant(5).UnixNano()), create, start}, nil
+	})
+	fb.now, fb.settle, fb.tail = func() time.Time { return instant(20) }, time.Second, func(_, _ time.Time) ([]dockerEvent, error) { return nil, errors.New("eof") }
+	if got, unjudged := fb.since(t, instant(10)); unjudged != "" || read != 1 || len(got) != 2 {
+		t.Fatalf("tail failure fallback: read=%d got=%+v unjudged=%q", read, got, unjudged)
+	}
+}
+
 // killEvent is a container event of the gate's instance at the instant at, in nanoseconds.
 func killEvent(action, id string, at int64) dockerEvent {
 	var e dockerEvent

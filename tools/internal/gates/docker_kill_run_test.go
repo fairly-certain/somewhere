@@ -79,7 +79,13 @@ type eventLog struct {
 	gaps []eventGap
 	// history reads every event the engine still keeps from from to until, all its callers'.
 	history func(from, until time.Time) ([]dockerEvent, error)
-	// settle is how long since waits before it reads, so the engine's last events arrive.
+	// tail reads the instance's own events from from to until, flushing any in-flight engine
+	// events before since judges a row.
+	tail func(from, until time.Time) ([]dockerEvent, error)
+	// now overrides time.Now in unit tests.
+	now func() time.Time
+	// settle is how far ahead of now since extends its bounded tail read, so the engine's
+	// last events arrive before EOF.
 	settle time.Duration
 	// reading is closed when the stream is first read.
 	reading chan struct{}
@@ -125,6 +131,9 @@ func (e engine) follow(t *testing.T) *eventLog {
 	// No timeout: the stream lasts as long as the scenario.
 	client := &http.Client{Transport: dockerTransport()}
 	filter := e.labelled()
+	l.tail = func(from, until time.Time) ([]dockerEvent, error) {
+		return e.history(from, until, filter)
+	}
 	open := func(ctx context.Context, from int64) (io.ReadCloser, error) {
 		path := fmt.Sprintf("http://docker/v1.56/events?since=%d.%09d&filters=%s", from/int64(time.Second), from%int64(time.Second), filter)
 		request, err := http.NewRequestWithContext(ctx, http.MethodGet, path, nil)
@@ -180,7 +189,7 @@ func (l *eventLog) read(ctx context.Context, open func(context.Context, int64) (
 		return err
 	}
 	defer func() { _ = body.Close() }()
-	l.resumed(time.Now())
+	l.resumed(l.clock())
 	decoder := json.NewDecoder(body)
 	for {
 		var event dockerEvent
@@ -229,14 +238,31 @@ func (l *eventLog) add(event dockerEvent) {
 	l.newest = max(l.newest, event.TimeNano)
 }
 
+func (l *eventLog) clock() time.Time {
+	if l.now != nil {
+		return l.now()
+	}
+	return time.Now()
+}
+
 // since answers the events from from on, and why the row they judge is not judged, or empty.
-// It waits first, as the engine's own read with its end a second ahead did, so the events of
-// the engine's last answers have arrived. A window that meets a gap, or that ends while the
+// When tail is set it runs a bounded /events?until= catch-up for the instance, merging any
+// late events into the log before reading. A window that meets a gap, or that ends while the
 // stream is down, is answered from the engine's history (recover).
 func (l *eventLog) since(t *testing.T, from time.Time) ([]dockerEvent, string) {
 	t.Helper()
-	time.Sleep(l.settle) //nolint:forbidigo // debt(time): lets docker events settle before reading the log
-	until := time.Now()
+	until := l.clock().Add(l.settle)
+	var met []string
+	if l.tail != nil {
+		tailEvents, err := l.tail(from, until)
+		if err != nil {
+			met = append(met, fmt.Sprintf("the engine's tail read failed: %v", err))
+		} else {
+			for _, event := range tailEvents {
+				l.add(event)
+			}
+		}
+	}
 	l.mu.Lock()
 	var live []dockerEvent
 	for _, event := range l.events {
@@ -244,7 +270,6 @@ func (l *eventLog) since(t *testing.T, from time.Time) ([]dockerEvent, string) {
 			live = append(live, event)
 		}
 	}
-	var met []string
 	for _, gap := range l.gaps {
 		if !gap.from.After(until) && (gap.to.IsZero() || !gap.to.Before(from)) {
 			met = append(met, gap.why)

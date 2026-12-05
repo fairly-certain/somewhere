@@ -89,9 +89,11 @@ type fcRuntime struct {
 	history *historyMode
 	observe *filterMode
 	// reads logs the reads retried; bound is how a read is retried, runtimeReadBound when
-	// zero.
+	// zero. now and wait override real time and retry backoff in unit tests.
 	reads *readLog
 	bound readBound
+	now   func() time.Time
+	wait  func(context.Context, time.Duration) error
 }
 
 // historyMode is whether the runtime serves one machine's launch history, read once a run.
