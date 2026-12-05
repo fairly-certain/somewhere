@@ -143,7 +143,10 @@ async fn rig_with(catalogue: Option<Arc<dyn sw_core::Catalogue>>) -> Rig {
                 r#"{"type":"object","properties":{"machine":{"type":"string"}},"required":["machine"]}"#,
             )
             .expect("in"),
-            SchemaDoc::parse(r#"{"type":"object"}"#).expect("out"),
+            SchemaDoc::parse(
+                r#"{"type":"object","properties":{"capability":{"type":"string"},"arguments":{"type":"object"}}}"#,
+            )
+            .expect("out"),
             Effect::RepeatableRead(durable.clone()),
             "fake",
         );
@@ -688,6 +691,22 @@ async fn the_coding_profile_lists_the_workspace_verbs_on_one_page_with_coding_in
         "coding"
     );
 
+    // Under coding, workspace.* tools omit outputSchema while view.read retains it.
+    for tool in coding["result"]["tools"].as_array().expect("tools") {
+        let name = tool["name"].as_str().expect("name");
+        if name == "view.read" {
+            assert!(
+                tool.get("outputSchema").is_some(),
+                "view.read must keep outputSchema under coding: {tool}"
+            );
+        } else {
+            assert!(
+                tool.get("outputSchema").is_none(),
+                "{name} must omit outputSchema under coding: {tool}"
+            );
+        }
+    }
+
     // The whole registry lists more, the kernel's tools among them.
     let (_, all) = mcp_as(&rig, "all", "tools/list", json!({})).await;
     let total = all["result"]["_meta"]["dev.fairlycertain.somewhere/page"]["total"]
@@ -695,8 +714,17 @@ async fn the_coding_profile_lists_the_workspace_verbs_on_one_page_with_coding_in
         .expect("a total");
     assert!(total > listed.len() as u64, "{total} vs {listed:?}");
 
-    // Ops leaves no read out, only the workspace's authoring verbs.
+    // Ops leaves no read out, only the workspace's authoring verbs, and keeps outputSchema.
     let (_, ops) = mcp_as(&rig, "ops", "tools/list", json!({})).await;
+    let ops_tools = ops["result"]["tools"].as_array().expect("ops tools");
+    let ops_read = ops_tools
+        .iter()
+        .find(|t| t["name"] == "workspace.read.v1")
+        .expect("workspace.read.v1 in ops");
+    assert!(
+        ops_read.get("outputSchema").is_some(),
+        "workspace.read.v1 must keep outputSchema under ops: {ops_read}"
+    );
     let ops = names(&ops);
     assert!(ops.iter().any(|n| n == "workspace.read.v1"), "{ops:?}");
     assert!(ops.iter().any(|n| n.starts_with("kernel.")), "{ops:?}");
@@ -711,7 +739,8 @@ async fn the_coding_profile_lists_the_workspace_verbs_on_one_page_with_coding_in
     );
     assert!(instructions.len() < 4096);
 
-    // A fast read under the coding profile keeps its structured content beside the text.
+    // A fast read under the coding profile omits structuredContent so harnesses present the
+    // compact plain text directly, while Profile::All keeps structuredContent intact.
     let arguments = json!({"machine": "local/int-1", "repository": "app",
         "items": [{"path": "src/a.ts"}]});
     let (_, read) = mcp_as(
@@ -722,8 +751,24 @@ async fn the_coding_profile_lists_the_workspace_verbs_on_one_page_with_coding_in
     )
     .await;
     assert_eq!(read["result"]["isError"], false, "{read}");
-    assert_eq!(read["result"]["structuredContent"]["arguments"], arguments);
+    assert!(
+        read["result"].get("structuredContent").is_none(),
+        "fast workspace.read.v1 under coding must omit structuredContent: {read}"
+    );
     assert_eq!(read["result"]["content"][0]["text"], "Read 1 of 1 files.");
+
+    let (_, read_all) = mcp_as(
+        &rig,
+        "all",
+        "tools/call",
+        json!({"name": "workspace.read.v1", "arguments": arguments}),
+    )
+    .await;
+    assert_eq!(read_all["result"]["isError"], false, "{read_all}");
+    assert_eq!(
+        read_all["result"]["structuredContent"]["arguments"],
+        arguments
+    );
 
     let (status, refused) = mcp_as(&rig, "everything", "tools/list", json!({})).await;
     assert_eq!(status, 400, "{refused}");

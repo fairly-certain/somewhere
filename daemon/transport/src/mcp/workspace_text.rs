@@ -36,6 +36,13 @@ pub(super) fn renders(capability: &str) -> bool {
     VERBS.contains(&capability)
 }
 
+/// Whether `capability` omits `structuredContent` (and its matching `outputSchema` in
+/// `tools/list`) under `profile` so harnesses present the compact plain-text rendering directly
+/// without paying JSON-escaping token overhead.
+pub(super) fn omits_structured(profile: super::Profile, capability: &str) -> bool {
+    profile == super::Profile::Coding && renders(capability)
+}
+
 /// `output` of `capability` as plain text, headed by `summary` when it is not empty, bounded to
 /// [`MAX_RENDERED_BYTES`], or none for a capability this module does not render.
 pub(super) fn render(capability: &str, summary: &str, output: &Value) -> Option<String> {

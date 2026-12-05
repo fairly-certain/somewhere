@@ -21,8 +21,8 @@ use super::progress;
 use super::results::{operation_link, text_block, tool_error};
 use super::schema::{bare, input_schema, third_party_schema};
 use super::{
-    META_DECISION, META_KEY, META_OPERATION, META_PAGE, Mcp, Request, RpcError, core_error,
-    internal, operation_intent, text_of,
+    META_DECISION, META_KEY, META_OPERATION, META_PAGE, Mcp, Profile, Request, RpcError,
+    core_error, internal, operation_intent, text_of, workspace_text,
 };
 use crate::errors;
 use crate::views;
@@ -232,8 +232,13 @@ fn description(row: &Value, shared: &[Shared]) -> String {
 }
 
 /// The output schema of what a call's structured content is, declared for kernel tools and reads.
-fn output_schema(schema: Option<Value>, row: &Value) -> Option<Value> {
+/// Under `Profile::Coding`, rendered `workspace.*` tools omit `structuredContent` on `tools/call`
+/// and therefore omit `outputSchema` here as well to stay compliant with the MCP specification.
+fn output_schema(schema: Option<Value>, row: &Value, profile: Profile) -> Option<Value> {
     let capability = row["capability"].as_str().unwrap_or_default();
+    if workspace_text::omits_structured(profile, capability) {
+        return None;
+    }
     if records_on_operation(capability) {
         return Some(intent_outcome(capability));
     }
@@ -373,7 +378,7 @@ impl Mcp {
     /// each argument means, its output schema and its annotations. The registry row's own
     /// members, such as its schema digests and effect class, stay in the registry View,
     /// `sw://views/registry?capability=<name>`: a model reads the tool, not the row.
-    fn tool(&self, row: &Value, describe: Option<&Describe>) -> Value {
+    fn tool(&self, row: &Value, describe: Option<&Describe>, profile: Profile) -> Value {
         let capability = row["capability"].as_str().unwrap_or_default();
         let schema_in = row["schema_in"].as_str().unwrap_or_default();
         let schema_out = row["schema_out"].as_str().unwrap_or_default();
@@ -394,7 +399,7 @@ impl Mcp {
             },
             "annotations": annotations(row),
         });
-        if let Some(out) = output_schema(self.daemon.schema_by_digest(schema_out), row) {
+        if let Some(out) = output_schema(self.daemon.schema_by_digest(schema_out), row, profile) {
             tool["outputSchema"] = bare(out);
         }
         tool
@@ -436,7 +441,7 @@ impl Mcp {
             let describes = self.describes(r, names).await?;
             for row in &page.rows {
                 let name = row["capability"].as_str().unwrap_or_default();
-                let tool = self.tool(row, describes.get(name));
+                let tool = self.tool(row, describes.get(name), r.profile);
                 let size = tool.to_string().len();
                 if tools.len() > lead && used + size > bytes {
                     break 'pages;
@@ -530,7 +535,7 @@ impl Mcp {
                 let describes = self.describes(r, names).await?;
                 for row in rows {
                     let name = row["capability"].as_str().unwrap_or_default();
-                    tools.push(self.tool(row, describes.get(name)));
+                    tools.push(self.tool(row, describes.get(name), profile));
                 }
                 at += page.rows.len();
                 if page.rows.is_empty() || at >= total {
@@ -1343,16 +1348,70 @@ mod tests {
     fn only_a_kernel_tool_or_a_read_declares_an_output_schema() {
         let output = json!({"type": "object", "properties": {"exit_code": {"type": "integer"}}});
         let write = json!({"capability": "build.run.v1", "effect": "idempotent_write"});
-        assert_eq!(output_schema(Some(output.clone()), &write), None);
+        assert_eq!(
+            output_schema(Some(output.clone()), &write, Profile::All),
+            None
+        );
         let read = json!({"capability": "facts.observe.v1", "effect": "repeatable_read"});
-        assert_eq!(output_schema(Some(output.clone()), &read), Some(output));
-        assert_eq!(output_schema(Some(json!({"type": "object"})), &read), None);
+        assert_eq!(
+            output_schema(Some(output.clone()), &read, Profile::All),
+            Some(output.clone())
+        );
+        assert_eq!(
+            output_schema(Some(json!({"type": "object"})), &read, Profile::All),
+            None
+        );
         let note = json!({"capability": "kernel.operation.note.v1", "effect": "idempotent_write"});
-        let outcome = output_schema(None, &note).expect("a note's outcome");
+        let outcome = output_schema(None, &note, Profile::All).expect("a note's outcome");
         assert!(outcome["properties"]["revision"].is_object());
         assert!(outcome["properties"].get("reply").is_none());
         let undo = json!({"capability": "kernel.operation.undo.v1", "effect": "idempotent_write"});
-        assert_eq!(output_schema(None, &undo), None);
+        assert_eq!(output_schema(None, &undo, Profile::All), None);
+
+        // Under Profile::Coding, all rendered workspace.* verbs omit outputSchema so tools/list
+        // matches tools/call omitting structuredContent; Profile::All and Profile::Ops preserve it.
+        for cap in [
+            sw_names::WORKSPACE_READ_V1,
+            sw_names::WORKSPACE_OUTLINE_V1,
+            sw_names::WORKSPACE_SEARCH_V1,
+            sw_names::WORKSPACE_LIST_V1,
+            sw_names::WORKSPACE_CAPSULE_V1,
+        ] {
+            let row = json!({"capability": cap, "effect": "repeatable_read"});
+            assert_eq!(
+                output_schema(Some(output.clone()), &row, Profile::Coding),
+                None,
+                "{cap} must omit outputSchema under Profile::Coding"
+            );
+            assert_eq!(
+                output_schema(Some(output.clone()), &row, Profile::All),
+                Some(output.clone()),
+                "{cap} must keep outputSchema under Profile::All"
+            );
+            assert_eq!(
+                output_schema(Some(output.clone()), &row, Profile::Ops),
+                Some(output.clone()),
+                "{cap} must keep outputSchema under Profile::Ops"
+            );
+        }
+        for cap in [
+            sw_names::WORKSPACE_PATCH_V1,
+            sw_names::WORKSPACE_RUN_V1,
+            sw_names::WORKSPACE_EVAL_V1,
+            sw_names::WORKSPACE_REVERT_V1,
+        ] {
+            let row = json!({"capability": cap, "effect": "idempotent_write"});
+            assert_eq!(
+                output_schema(Some(output.clone()), &row, Profile::Coding),
+                None,
+                "{cap} must omit outputSchema under Profile::Coding"
+            );
+        }
+        // Non-rendered reads (e.g. facts.observe.v1) still keep outputSchema under Profile::Coding.
+        assert_eq!(
+            output_schema(Some(output.clone()), &read, Profile::Coding),
+            Some(output)
+        );
     }
 
     #[test]

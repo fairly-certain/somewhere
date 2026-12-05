@@ -266,7 +266,7 @@ impl Mcp {
     /// Workspace verbs render into plain text (`workspace_text`) across all profiles and
     /// omit the `kernel.operation.note.v1` footer (which is also suppressed whenever
     /// `profile == Profile::Coding`). `structuredContent` is kept intact for `All` and `Ops`,
-    /// and for reads under `Coding`.
+    /// and omitted for rendered `workspace.*` verbs under `Coding`.
     pub(super) async fn call_result(
         &self,
         read: &OperationRead,
@@ -322,8 +322,7 @@ impl Mcp {
         let capability = record.capability.as_str();
         let is_workspace = capability.starts_with("workspace.");
         let renders_workspace = workspace_text::renders(capability);
-        let is_read = record.effect == sw_kernel::EffectClass::RepeatableRead;
-        let coding_write = profile == Profile::Coding && renders_workspace && !is_read;
+        let omit_structured = workspace_text::omits_structured(profile, capability);
         if let Some(data) = data {
             if renders_workspace {
                 if let Some(body) = workspace_text::render(capability, "", &data)
@@ -336,7 +335,7 @@ impl Mcp {
                 text.push('\n');
                 text.push_str(&data.to_string());
             }
-            if !coding_write {
+            if !omit_structured {
                 out["structuredContent"] = data;
             }
         } else if let Some(OversizedArtifact {

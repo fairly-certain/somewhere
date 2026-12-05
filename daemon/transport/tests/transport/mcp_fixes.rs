@@ -21,7 +21,7 @@ use sw_kernel::{
     EffectFuture, Execute, IntentKey, KernelConfig, Planned, Receipt, RngIds, SchemaDoc,
     WaitPolicy,
 };
-use sw_transport::{Owner, StreamConfig, Transport};
+use sw_transport::{FastAnswer, FastCall, FastReads, Owner, StreamConfig, Transport};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
 
@@ -743,4 +743,702 @@ async fn mcp_surface_hygiene_instructions_branding_and_8mib_limit() {
             .is_some_and(|m| m.contains("8 MiB")),
         "error must mention 8 MiB limit: {parsed}"
     );
+}
+
+const WORKSPACE_OUT_SCHEMA: &str =
+    r#"{"type":"object","properties":{"machine":{"type":"string"},"root":{"type":"string"}}}"#;
+
+#[derive(Debug)]
+struct StaticFastReads {
+    entries: BTreeMap<String, (String, Value)>,
+}
+
+impl FastReads for StaticFastReads {
+    fn serves(&self, capability: &str) -> bool {
+        self.entries.contains_key(capability)
+    }
+
+    fn call(&self, call: FastCall) -> EffectFuture<'_, Result<FastAnswer, EffectError>> {
+        let cap = call.capability.as_str().to_owned();
+        let entry = self.entries.get(&cap).cloned();
+        Box::pin(async move {
+            let (summary, value) = entry.expect("served capability");
+            let output = value.as_object().cloned().unwrap_or_else(Map::new);
+            Ok(FastAnswer { output, summary })
+        })
+    }
+}
+
+async fn workspace_rig(specs: Vec<(&'static str, bool, String, Value)>, enable_fast: bool) -> Rig {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let uid = std::fs::metadata(dir.path()).expect("meta").uid();
+    let clock = Arc::new(ManualClock::new(
+        "2026-11-07T09:00:00Z".parse().expect("ts"),
+    ));
+    let policy = Policy {
+        layers: vec![
+            Layer::parse(
+                "test",
+                "layer: user\nversion: 1\nstatements:\n  - {id: allow-workspace, when: {action: ['workspace.*']}, effect: allow}\n",
+            )
+            .expect("policy"),
+        ],
+        ceilings: BTreeMap::new(),
+        saved: Saved::new("approvals", Vec::new()).expect("saved"),
+        evaluator: sw_digest::digest(r#"{"evaluator":"mcp-coding-plaintext"}"#).expect("digest"),
+    };
+
+    let mut instances = InstanceRegistry::new();
+    instances
+        .register(sw_provider_fake::factory().expect("fake factory"))
+        .expect("register");
+    let local = instances
+        .configure(
+            &InstanceConfig {
+                id: InstanceId::new("local").expect("id"),
+                kind: ProviderKind::new("fake").expect("kind"),
+                configuration: json!({"resources": []}),
+            },
+            &Deps::clock(clock.clone()),
+        )
+        .expect("configure")
+        .clone();
+
+    let mut composer = Composer::new();
+    composer.instance(local);
+    let mut fast_entries = BTreeMap::new();
+    for (name, is_read, summary, output) in specs {
+        let handler = Arc::new(StaticHandler {
+            summary: summary.clone(),
+            output: output.clone(),
+        });
+        let effect = if is_read {
+            fast_entries.insert(name.to_owned(), (summary, output));
+            Effect::RepeatableRead(handler)
+        } else {
+            Effect::IdempotentWrite(handler)
+        };
+        composer.capability(CapabilityDecl::new(
+            CapabilityName::new(name).expect("name"),
+            SchemaDoc::parse(OPEN_SCHEMA).expect("in"),
+            SchemaDoc::parse(WORKSPACE_OUT_SCHEMA).expect("out"),
+            effect,
+            "local",
+        ));
+    }
+
+    let composition = composer.compose(1).expect("compose");
+    let started = driver::open(
+        &composition,
+        Open {
+            path: &dir.path().join("swd.db"),
+            policy,
+            kernel: KernelConfig {
+                build: "swd test".into(),
+                ..KernelConfig::default()
+            },
+            ids: Box::new(RngIds::seeded(23)),
+            clock,
+            runtime: tokio::runtime::Handle::current(),
+            driver: DriverConfig::default(),
+        },
+    )
+    .expect("open");
+
+    let socket = dir.path().join("sw-api.sock");
+    let listener = UnixListener::bind(&socket).expect("bind");
+    let owner = Owner {
+        uid,
+        principal: "example@mac".parse().expect("principal"),
+    };
+    let mut transport = Transport::with_streams(started.daemon.clone(), StreamConfig::default());
+    if enable_fast {
+        transport = transport.with_fast_reads(Arc::new(StaticFastReads {
+            entries: fast_entries,
+        }));
+    }
+    let app = sw_transport::app(transport, owner);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(sw_transport::serve(listener, app, async move {
+        let _ = stopped.await;
+    }));
+    Rig {
+        _dir: dir,
+        socket,
+        _daemon: started.daemon,
+        _stop: stop,
+    }
+}
+
+async fn list_all_tools(rig: &Rig, profile: Option<&str>) -> Vec<Value> {
+    let mut tools = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..32 {
+        let params = match &cursor {
+            Some(c) => json!({"cursor": c}),
+            None => json!({}),
+        };
+        let (status, resp) = post_mcp(rig, profile, "tools/list", params, json!({})).await;
+        assert_eq!(status, 200, "{resp}");
+        let page = resp["result"]["tools"].as_array().expect("tools array");
+        tools.extend(page.iter().cloned());
+        match resp["result"].get("nextCursor").and_then(Value::as_str) {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    tools
+}
+
+fn all_nine_workspace_specs() -> Vec<(&'static str, bool, String, Value)> {
+    vec![
+        (
+            sw_names::WORKSPACE_READ_V1,
+            true,
+            "Read 1 of 1 files.".into(),
+            json!({
+                "machine": "local/int-1",
+                "root": "app",
+                "total_bytes": 42,
+                "items": [{
+                    "path": "src/a.ts",
+                    "exists": true,
+                    "sha256": FULL_SHA,
+                    "start_line": 1,
+                    "end_line": 2,
+                    "total_lines": 2,
+                    "truncated": false,
+                    "content": "export const greeting = \"hello\";\nexport const n = 1;\n",
+                }]
+            }),
+        ),
+        (
+            sw_names::WORKSPACE_OUTLINE_V1,
+            true,
+            "Outlined 1 file.".into(),
+            json!({
+                "machine": "local/int-1",
+                "root": "app",
+                "file_count": 1,
+                "truncated": false,
+                "files": [{
+                    "path": "src/a.ts",
+                    "lines": 20,
+                    "sha256": FULL_SHA,
+                    "imports": ["node:path"],
+                    "symbols": [{
+                        "kind": "function",
+                        "name": "greet",
+                        "line": 3,
+                        "end_line": 8,
+                        "exported": true,
+                        "signature": "export function greet(name: string): string"
+                    }]
+                }]
+            }),
+        ),
+        (
+            sw_names::WORKSPACE_SEARCH_V1,
+            true,
+            "Found 1 match.".into(),
+            json!({
+                "machine": "local/int-1",
+                "root": "app",
+                "match_count": 1,
+                "truncated": false,
+                "files_searched": 4,
+                "engine": "rg",
+                "matches": [{
+                    "path": "src/a.ts",
+                    "line": 3,
+                    "column": 17,
+                    "text": "export function greet(name: string): string {"
+                }]
+            }),
+        ),
+        (
+            sw_names::WORKSPACE_LIST_V1,
+            true,
+            "Listed 2 entries.".into(),
+            json!({
+                "machine": "local/int-1",
+                "root": "app",
+                "path": "src",
+                "truncated": false,
+                "skipped": ["node_modules"],
+                "entries": [
+                    {"path": "src/lib", "exists": true, "kind": "directory"},
+                    {"path": "src/a.ts", "exists": true, "kind": "file", "size": 256}
+                ]
+            }),
+        ),
+        (
+            sw_names::WORKSPACE_CAPSULE_V1,
+            true,
+            "Oriented in app on local/int-1.".into(),
+            json!({
+                "machine": "local/int-1",
+                "root": "app",
+                "ecosystems": ["node"],
+                "package_name": "desk-app",
+                "scripts": {"test": "vitest run", "typecheck": "tsc --noEmit"},
+                "recommended_commands": [
+                    {"kind": "test", "command": ["pnpm", "test"], "note": "package.json"}
+                ],
+                "hints": ["Run pnpm typecheck before committing."],
+                "top_entries": ["package.json", "src/"]
+            }),
+        ),
+        (
+            sw_names::WORKSPACE_PATCH_V1,
+            false,
+            "Patched 1 file.".into(),
+            json!({
+                "machine": "local/int-1",
+                "root": "app",
+                "workspace": "ws:local/int-1#app",
+                "generation": 2,
+                "step": "s1",
+                "operation": "op_1",
+                "applied": true,
+                "touched": ["src/a.ts"],
+                "after_digests": [{"path": "src/a.ts", "exists": true, "sha256": FULL_SHA}]
+            }),
+        ),
+        (
+            sw_names::WORKSPACE_RUN_V1,
+            false,
+            "Ran 1 step.".into(),
+            json!({
+                "machine": "local/int-1",
+                "root": "app",
+                "ok": true,
+                "exit_code": 0,
+                "duration_ms": 15,
+                "steps": [{
+                    "argv": ["pnpm", "test"],
+                    "exit_code": 0,
+                    "timed_out": false,
+                    "duration_ms": 15,
+                    "stdout": "2 passed\n",
+                    "stderr": "",
+                    "stdout_truncated": false,
+                    "stderr_truncated": false
+                }]
+            }),
+        ),
+        (
+            sw_names::WORKSPACE_EVAL_V1,
+            false,
+            "Evaluated script.".into(),
+            json!({
+                "machine": "local/int-1",
+                "root": "app",
+                "ok": true,
+                "stdout": "checked\n",
+                "stderr": "",
+                "result": {"ok": true},
+                "touched": ["src/a.ts"],
+                "after_digests": [{"path": "src/a.ts", "exists": true, "sha256": FULL_SHA}],
+                "rolled_back": false,
+                "duration_ms": 9
+            }),
+        ),
+        (
+            sw_names::WORKSPACE_REVERT_V1,
+            false,
+            "Restored 1 file.".into(),
+            json!({
+                "machine": "local/int-1",
+                "root": "app",
+                "workspace": "ws:local/int-1#app",
+                "generation": 3,
+                "step": "revert:op_1",
+                "touched": ["src/a.ts"],
+                "exit_code": 0,
+                "reverted": "op_1"
+            }),
+        ),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coding_profile_omits_structured_content_and_output_schema_for_all_workspace_verbs() {
+    let fast_rig = workspace_rig(all_nine_workspace_specs(), true).await;
+    let op_rig = workspace_rig(all_nine_workspace_specs(), false).await;
+
+    let read_verbs = [
+        sw_names::WORKSPACE_READ_V1,
+        sw_names::WORKSPACE_OUTLINE_V1,
+        sw_names::WORKSPACE_SEARCH_V1,
+        sw_names::WORKSPACE_LIST_V1,
+        sw_names::WORKSPACE_CAPSULE_V1,
+    ];
+    let all_verbs = [
+        sw_names::WORKSPACE_READ_V1,
+        sw_names::WORKSPACE_OUTLINE_V1,
+        sw_names::WORKSPACE_SEARCH_V1,
+        sw_names::WORKSPACE_LIST_V1,
+        sw_names::WORKSPACE_CAPSULE_V1,
+        sw_names::WORKSPACE_PATCH_V1,
+        sw_names::WORKSPACE_RUN_V1,
+        sw_names::WORKSPACE_EVAL_V1,
+        sw_names::WORKSPACE_REVERT_V1,
+    ];
+    let expected_snippets = [
+        (sw_names::WORKSPACE_READ_V1, FULL_SHA),
+        (sw_names::WORKSPACE_OUTLINE_V1, FULL_SHA),
+        (sw_names::WORKSPACE_SEARCH_V1, "src/a.ts:3:"),
+        (sw_names::WORKSPACE_LIST_V1, "src/a.ts (256 B)"),
+        (sw_names::WORKSPACE_CAPSULE_V1, "package_name: desk-app"),
+        (sw_names::WORKSPACE_PATCH_V1, FULL_SHA),
+        (sw_names::WORKSPACE_RUN_V1, "2 passed"),
+        (sw_names::WORKSPACE_EVAL_V1, FULL_SHA),
+        (sw_names::WORKSPACE_REVERT_V1, "[reverted op_1"),
+    ];
+
+    // 1. tools/list under Profile::Coding omits outputSchema for all 9 workspace verbs while
+    //    keeping view.read's outputSchema; Profile::All (default) keeps outputSchema on reads.
+    let coding_tools = list_all_tools(&fast_rig, Some("coding")).await;
+    for cap in all_verbs {
+        let tool = coding_tools
+            .iter()
+            .find(|t| t["name"] == cap)
+            .unwrap_or_else(|| panic!("{cap} missing from coding tools/list"));
+        assert!(
+            tool.get("outputSchema").is_none(),
+            "{cap} must omit outputSchema under Profile::Coding: {tool}"
+        );
+    }
+    let view_tool = coding_tools
+        .iter()
+        .find(|t| t["name"] == "view.read")
+        .expect("view.read in coding tools/list");
+    assert!(
+        view_tool.get("outputSchema").is_some(),
+        "view.read must keep outputSchema under Profile::Coding"
+    );
+
+    let full_tools = list_all_tools(&fast_rig, None).await;
+    for cap in read_verbs {
+        let tool = full_tools
+            .iter()
+            .find(|t| t["name"] == cap)
+            .unwrap_or_else(|| panic!("{cap} missing from default tools/list"));
+        assert!(
+            tool.get("outputSchema").is_some(),
+            "{cap} must keep outputSchema under default (Profile::All): {tool}"
+        );
+    }
+
+    // 2. Fast path (fast.rs): all 5 read verbs omit structuredContent under Profile::Coding and
+    //    keep structuredContent under default (Profile::All).
+    for cap in read_verbs {
+        let snippet = expected_snippets
+            .iter()
+            .find(|(c, _)| *c == cap)
+            .expect("snippet")
+            .1;
+        let (status, _, raw_coding) = post_mcp_raw(
+            &fast_rig,
+            Some("coding"),
+            None,
+            "tools/call",
+            json!({"name": cap, "arguments": {}}),
+            json!({}),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "{cap} fast coding: {raw_coding}");
+        assert!(
+            raw_coding.len() <= 38 << 10,
+            "{cap} fast coding response {} bytes > 38 KiB",
+            raw_coding.len()
+        );
+        let coding: Value = serde_json::from_str(&raw_coding).expect("json");
+        assert_eq!(coding["result"]["isError"], json!(false), "{coding}");
+        assert_eq!(
+            coding["result"]["_meta"]["dev.fairlycertain.somewhere/fast"],
+            json!(true),
+            "{cap} must run on fast path: {coding}"
+        );
+        assert!(
+            coding["result"].get("structuredContent").is_none(),
+            "{cap} fast path under Profile::Coding must omit structuredContent: {coding}"
+        );
+        let text = coding["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        assert!(
+            text.contains(snippet),
+            "{cap} fast path text missing {snippet:?}: {text}"
+        );
+
+        let (status, full) = post_mcp(
+            &fast_rig,
+            None,
+            "tools/call",
+            json!({"name": cap, "arguments": {}}),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, 200, "{cap} fast full: {full}");
+        assert!(
+            full["result"].get("structuredContent").is_some(),
+            "{cap} fast path under Profile::All must keep structuredContent: {full}"
+        );
+    }
+
+    // 3. Operation path (results.rs): ALL 9 rendered workspace verbs omit structuredContent under
+    //    Profile::Coding and keep structuredContent under default (Profile::All).
+    for (cap, snippet) in expected_snippets {
+        let (status, _, raw_coding) = post_mcp_raw(
+            &op_rig,
+            Some("coding"),
+            None,
+            "tools/call",
+            json!({"name": cap, "arguments": {}}),
+            json!({}),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "{cap} op coding: {raw_coding}");
+        assert!(
+            raw_coding.len() <= 38 << 10,
+            "{cap} op coding response {} bytes > 38 KiB",
+            raw_coding.len()
+        );
+        let coding: Value = serde_json::from_str(&raw_coding).expect("json");
+        assert_eq!(coding["result"]["isError"], json!(false), "{coding}");
+        assert!(
+            coding["result"]["_meta"]
+                .get("dev.fairlycertain.somewhere/fast")
+                .is_none(),
+            "{cap} expected on operation path: {coding}"
+        );
+        assert!(
+            coding["result"].get("structuredContent").is_none(),
+            "{cap} operation path under Profile::Coding must omit structuredContent: {coding}"
+        );
+        let text = coding["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        assert!(
+            text.contains(snippet),
+            "{cap} op path text missing {snippet:?}: {text}"
+        );
+
+        let (status, full) = post_mcp(
+            &op_rig,
+            None,
+            "tools/call",
+            json!({"name": cap, "arguments": {}}),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, 200, "{cap} op full: {full}");
+        assert!(
+            full["result"].get("structuredContent").is_some(),
+            "{cap} operation path under Profile::All must keep structuredContent: {full}"
+        );
+    }
+
+    // 4. Large (>50 KiB) fast read under Profile::Coding stays <= 38 KiB with full sha256 intact.
+    let huge_content = "export const row = \"quoted\\tvalue\";\n".repeat(1800);
+    let huge_rig = workspace_rig(
+        vec![(
+            sw_names::WORKSPACE_READ_V1,
+            true,
+            "Read 1 of 1 files.".into(),
+            json!({
+                "machine": "local/int-1",
+                "root": "app",
+                "total_bytes": huge_content.len(),
+                "items": [{
+                    "path": "src/huge.ts",
+                    "exists": true,
+                    "sha256": FULL_SHA,
+                    "start_line": 1,
+                    "end_line": 1800,
+                    "total_lines": 1800,
+                    "truncated": false,
+                    "content": huge_content,
+                }]
+            }),
+        )],
+        true,
+    )
+    .await;
+    let (status, _, raw_huge) = post_mcp_raw(
+        &huge_rig,
+        Some("coding"),
+        None,
+        "tools/call",
+        json!({"name": sw_names::WORKSPACE_READ_V1, "arguments": {}}),
+        json!({}),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(
+        raw_huge.len() <= 38 << 10,
+        "huge fast read under coding must stay <= 38 KiB, got {} bytes",
+        raw_huge.len()
+    );
+    let huge_json: Value = serde_json::from_str(&raw_huge).expect("json");
+    assert!(huge_json["result"].get("structuredContent").is_none());
+    let huge_text = huge_json["result"]["content"][0]["text"]
+        .as_str()
+        .expect("text");
+    assert!(huge_text.contains(FULL_SHA), "{huge_text}");
+    assert!(huge_text.ends_with("[truncated to 38 KiB]"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coding_profile_reduces_jsonrpc_response_bytes_on_realistic_read_and_capsule() {
+    let ts_source = (1..=80)
+        .map(|i| {
+            format!(
+                "{i:>6}\texport function computeDeskMetric_{i:02}(label: string = \"item-{i:02}\"): Record<string, string> {{\n\
+                 {:>6}\t  return {{ id: \"metric_{i:02}\", label, status: \"ok\" }};\n\
+                 {:>6}\t}}\n",
+                i + 80,
+                i + 160
+            )
+        })
+        .collect::<String>();
+    let read_payload = json!({
+        "machine": "boat/eval-desk-01",
+        "root": "ts-desk-app",
+        "total_bytes": ts_source.len(),
+        "items": [{
+            "path": "src/metrics/deskMetrics.ts",
+            "exists": true,
+            "sha256": FULL_SHA,
+            "start_line": 1,
+            "end_line": 240,
+            "total_lines": 240,
+            "truncated": false,
+            "content": ts_source,
+        }]
+    });
+    let capsule_payload = json!({
+        "machine": "boat/eval-desk-01",
+        "root": "ts-desk-app",
+        "ecosystems": ["node", "typescript"],
+        "package_name": "@desk/ts-desk-app",
+        "scripts": {
+            "build": "tsc -p tsconfig.build.json",
+            "dev": "vite --port 5173",
+            "format": "prettier --write .",
+            "lint": "eslint \"src/**/*.{ts,tsx}\"",
+            "test": "vitest run",
+            "test:watch": "vitest",
+            "typecheck": "tsc --noEmit"
+        },
+        "recommended_commands": [
+            {"kind": "install", "command": ["pnpm", "install", "--frozen-lockfile"], "note": "pnpm-lock.yaml"},
+            {"kind": "typecheck", "command": ["pnpm", "run", "typecheck"], "note": "package.json"},
+            {"kind": "lint", "command": ["pnpm", "run", "lint"], "note": "package.json"},
+            {"kind": "test", "command": ["pnpm", "run", "test"], "note": "package.json"},
+            {"kind": "build", "command": ["pnpm", "run", "build"], "note": "package.json"}
+        ],
+        "hints": [
+            "Prefer pnpm run typecheck and pnpm run test in parallel via workspace.run.v1.",
+            "Prettier uses 100-column printWidth; run eslint on touched files in patch verify."
+        ],
+        "top_entries": [
+            ".somewhere/", "README.md", "eslint.config.js", "package.json",
+            "pnpm-lock.yaml", "src/", "tests/", "tsconfig.json", "vitest.config.ts"
+        ],
+        "sub_manifests": ["packages/core/package.json", "packages/ui/package.json"]
+    });
+
+    let rig = workspace_rig(
+        vec![
+            (
+                sw_names::WORKSPACE_READ_V1,
+                true,
+                "Read 1 of 1 files.".into(),
+                read_payload,
+            ),
+            (
+                sw_names::WORKSPACE_CAPSULE_V1,
+                true,
+                "Oriented in ts-desk-app on boat/eval-desk-01: node, typescript; 7 scripts, 5 suggested commands and hints.".into(),
+                capsule_payload,
+            ),
+        ],
+        true,
+    )
+    .await;
+
+    let mut total_before = 0usize;
+    let mut total_after = 0usize;
+    for cap in [sw_names::WORKSPACE_READ_V1, sw_names::WORKSPACE_CAPSULE_V1] {
+        let (s_before, _, raw_before) = post_mcp_raw(
+            &rig,
+            Some("all"),
+            None,
+            "tools/call",
+            json!({"name": cap, "arguments": {}}),
+            json!({}),
+            None,
+        )
+        .await;
+        let (s_after, _, raw_after) = post_mcp_raw(
+            &rig,
+            Some("coding"),
+            None,
+            "tools/call",
+            json!({"name": cap, "arguments": {}}),
+            json!({}),
+            None,
+        )
+        .await;
+        assert_eq!(s_before, 200);
+        assert_eq!(s_after, 200);
+        let before_val: Value = serde_json::from_str(&raw_before).expect("before json");
+        let after_val: Value = serde_json::from_str(&raw_after).expect("after json");
+        assert!(before_val["result"].get("structuredContent").is_some());
+        assert!(after_val["result"].get("structuredContent").is_none());
+        let saved = raw_before.len().saturating_sub(raw_after.len());
+        let pct = (saved as f64) * 100.0 / (raw_before.len() as f64);
+        let structured_bytes = before_val["result"]["structuredContent"].to_string().len();
+        let text_bytes = after_val["result"]["content"][0]["text"]
+            .as_str()
+            .expect("plain text")
+            .len();
+        let visible_saved = structured_bytes.saturating_sub(text_bytes);
+        let visible_pct = (visible_saved as f64) * 100.0 / (structured_bytes as f64);
+        eprintln!(
+            "{cap}: rpc before={} B (Profile::All) -> after={} B (Profile::Coding), saved={} B ({pct:.1}%); model-visible structured={} B -> text={} B (saved={} B, {visible_pct:.1}%)",
+            raw_before.len(),
+            raw_after.len(),
+            saved,
+            structured_bytes,
+            text_bytes,
+            visible_saved,
+        );
+        assert!(
+            pct >= 40.0,
+            "{cap}: expected >= 40% JSON-RPC byte reduction, got {pct:.1}% ({} -> {})",
+            raw_before.len(),
+            raw_after.len()
+        );
+        if cap == sw_names::WORKSPACE_READ_V1 {
+            assert!(
+                text_bytes < structured_bytes,
+                "{cap}: plain text ({text_bytes} B) must be smaller than structuredContent JSON ({structured_bytes} B)"
+            );
+        }
+        total_before += raw_before.len();
+        total_after += raw_after.len();
+    }
+    let total_saved = total_before.saturating_sub(total_after);
+    let total_pct = (total_saved as f64) * 100.0 / (total_before as f64);
+    eprintln!(
+        "combined read+capsule: before={total_before} B -> after={total_after} B, saved={total_saved} B ({total_pct:.1}%)"
+    );
+    assert!(total_pct >= 45.0);
 }
