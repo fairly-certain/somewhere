@@ -169,7 +169,17 @@ func outputLine(component, message string) contract.OutputFrame {
 	return contract.OutputFrame{Kind: contract.OutputFrameKindLine, Component: &component, Message: &message}
 }
 
+// shortenLogsReconnectBackoffForTest makes a log follow's reconnects start 5ms apart, so a
+// test's reconnect window holds as many attempts as before in a fraction of the time.
+func shortenLogsReconnectBackoffForTest(t *testing.T) {
+	t.Helper()
+	old := logsReconnectBackoff
+	logsReconnectBackoff = 5 * time.Millisecond
+	t.Cleanup(func() { logsReconnectBackoff = old })
+}
+
 func TestLogsFollowEmitsImmediateReconnectNoticeAndCleanStopReason(t *testing.T) {
+	shortenLogsReconnectBackoffForTest(t)
 	sock := filepath.Join(t.TempDir(), "sw-api.sock")
 	listener, err := net.Listen("unix", sock)
 	if err != nil {
@@ -197,7 +207,9 @@ func TestLogsFollowEmitsImmediateReconnectNoticeAndCleanStopReason(t *testing.T)
 	var stderr bytes.Buffer
 	client := newDaemonClient(sock)
 	client.errOut = &stderr
-	client.retry = 250 * time.Millisecond
+	// Four reconnects (5, 10, 20 and 40ms apart) fit this window, one more than the three
+	// the production 50ms backoff fitted into the 250ms window this test used before.
+	client.retry = 60 * time.Millisecond
 
 	var seen []string
 	start := time.Now()

@@ -332,6 +332,7 @@ func TestIngressStatusRendersPinsMuxAndConflictsWhenNotServing(t *testing.T) {
 }
 
 func TestLogsFollowReconnectsOnTransientDaemonRestartEOF(t *testing.T) {
+	shortenLogsReconnectBackoffForTest(t)
 	dir, err := os.MkdirTemp("/tmp", "sw-logs-eof-")
 	if err != nil {
 		t.Fatal(err)

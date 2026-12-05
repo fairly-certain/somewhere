@@ -121,6 +121,10 @@ func sinceInstant(text string, now time.Time) (time.Time, error) {
 	return time.Time{}, clierror.New("SW_LOGS_SINCE", "--since is a duration such as 10m, or an RFC 3339 time such as 2026-11-04T09:00:00Z")
 }
 
+// logsReconnectBackoff is the first wait before a log follow reconnects, doubling up to
+// 200ms. Tests may shorten it and restore it via t.Cleanup.
+var logsReconnectBackoff = 50 * time.Millisecond
+
 // output reads machine's raw-output stream with query, handing each frame to frame, until
 // the stream ends; it returns the cursors after the last batch. A follow that falls behind
 // reads on from the behind frame's cursors; a follow interrupted by a transient daemon
@@ -131,7 +135,7 @@ func (c daemonClient) output(ctx context.Context, machine string, query url.Valu
 	var lost time.Time
 	everConnected := false
 	reconnecting := false
-	backoff := 50 * time.Millisecond
+	backoff := logsReconnectBackoff
 	for {
 		behind, connected, gotFrame, err := c.outputOnce(ctx, machine, query, func(f contract.OutputFrame) error {
 			if f.Cursors != nil {
@@ -148,7 +152,7 @@ func (c daemonClient) output(ctx context.Context, machine string, query url.Valu
 				reconnecting = false
 			}
 			lost = time.Time{}
-			backoff = 50 * time.Millisecond
+			backoff = logsReconnectBackoff
 		}
 		if !follow {
 			return cursors, err
