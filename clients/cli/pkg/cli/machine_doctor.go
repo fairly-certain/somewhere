@@ -148,6 +148,8 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 					if mv.Drift {
 						mv.Status = "drift"
 					}
+				} else if item.Provider != "" && !isLocalComputeProvider(item.Provider) {
+					mv.Status = "exec-fallback"
 				}
 			} else if itemVer != "" {
 				mv.Drift = itemVer != hostVer

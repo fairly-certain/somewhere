@@ -207,8 +207,32 @@ func startExecFakeDaemon(t *testing.T) *execFakeDaemon {
 	}
 
 	ops := map[string]*contract.Operation{}
-	eofCh := make(chan struct{})
-	var eofOnce sync.Once
+	opEOF := map[string]chan struct{}{}
+	opTermInputs := map[string][]contract.TerminalInput{}
+	getOpEOF := func(id string) chan struct{} {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		ch, ok := opEOF[id]
+		if !ok {
+			ch = make(chan struct{})
+			opEOF[id] = ch
+		}
+		return ch
+	}
+	closeOpEOF := func(id string) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		ch, ok := opEOF[id]
+		if !ok {
+			ch = make(chan struct{})
+			opEOF[id] = ch
+		}
+		select {
+		case <-ch:
+		default:
+			close(ch)
+		}
+	}
 	mux := http.NewServeMux()
 	writeJSON := func(w http.ResponseWriter, status int, v any) {
 		w.Header().Set("Content-Type", "application/json")
@@ -791,6 +815,7 @@ func startExecFakeDaemon(t *testing.T) *execFakeDaemon {
 		_, _ = w.Write([]byte("id: " + f.authority + ":1:2\nevent: settled\ndata: {}\n\n"))
 	})
 	mux.HandleFunc("POST /v1/terminal/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
 		var input contract.TerminalInput
 		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 			t.Errorf("decode terminal input: %v", err)
@@ -798,21 +823,23 @@ func startExecFakeDaemon(t *testing.T) *execFakeDaemon {
 		}
 		f.mu.Lock()
 		f.termInputs = append(f.termInputs, input)
+		opTermInputs[id] = append(opTermInputs[id], input)
 		f.mu.Unlock()
 		if input.Kind == contract.TerminalInputKindEOF {
-			eofOnce.Do(func() { close(eofCh) })
+			closeOpEOF(id)
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("GET /v1/terminal/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
+		ch := getOpEOF(id)
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		w.WriteHeader(http.StatusOK)
 		if flusher, ok := w.(http.Flusher); ok {
 			flusher.Flush()
 		}
 		select {
-		case <-eofCh:
+		case <-ch:
 		case <-r.Context().Done():
 		}
 		var frames []contract.TerminalFrame
@@ -820,6 +847,9 @@ func startExecFakeDaemon(t *testing.T) *execFakeDaemon {
 			frames = f.termFrames(id, func() []contract.TerminalInput {
 				f.mu.Lock()
 				defer f.mu.Unlock()
+				if perOp := opTermInputs[id]; len(perOp) > 0 {
+					return append([]contract.TerminalInput(nil), perOp...)
+				}
 				return append([]contract.TerminalInput(nil), f.termInputs...)
 			})
 		}

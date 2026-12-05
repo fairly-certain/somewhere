@@ -542,12 +542,78 @@ func fastCapsuleWorkspace(cmd *cobra.Command, access daemonAccess, args map[stri
 }
 
 // workspaceRun runs one workspace.run.v1 Intent and follows it to completion.
+// When the Operation fails (for example due to a provider timeout), any partial
+// steps/stdout/stderr carried in the settled Operation result are still decoded
+// and returned alongside the error so callers never discard partial output.
 func workspaceRun(cmd *cobra.Command, access daemonAccess, args map[string]any) (fsRunOutput, error) {
+	ctx := cmd.Context()
+	if _, err := access.client.schemaIn(ctx, capability.WorkspaceRunV1); err != nil {
+		var typed *clierror.Error
+		if errors.As(err, &typed) && typed.Code == "SW_CAPABILITY_UNKNOWN" {
+			return fsRunOutput{}, errFSFallback
+		}
+		return fsRunOutput{}, refusedAt(err)
+	}
+	key, err := newIntentKey()
+	if err != nil {
+		return fsRunOutput{}, err
+	}
+	op, _, authority, err := access.submitRoot(ctx, capability.WorkspaceRunV1, key, false, args)
+	if err != nil {
+		return fsRunOutput{}, refusedAt(err)
+	}
+	settled, err := followWorkspaceOp(cmd, access, op.ID, authority, capability.WorkspaceRunV1)
+	if err != nil {
+		return fsRunOutput{}, refusedAt(err)
+	}
+	if settled.State != contract.OperationStateSucceeded {
+		partial := decodePartialRunOutput(ctx, access.client, settled.Result)
+		return partial, operationFailureError(settled)
+	}
 	var out fsRunOutput
-	if err := workspaceIntent(cmd, access, capability.WorkspaceRunV1, args, &out); err != nil {
+	if err := decodeWorkspaceResult(ctx, access.client, settled.Result, capability.WorkspaceRunV1, &out); err != nil {
 		return fsRunOutput{}, err
 	}
 	return out, nil
+}
+
+// decodePartialRunOutput extracts any partial steps or stdout/stderr tail from a
+// non-succeeded Operation result so timeout/failure callers still surface output.
+func decodePartialRunOutput(ctx context.Context, client daemonClient, result *map[string]any) fsRunOutput {
+	if result == nil {
+		return fsRunOutput{}
+	}
+	var out fsRunOutput
+	if decodeWorkspaceResult(ctx, client, result, capability.WorkspaceRunV1, &out) == nil && len(out.Steps) > 0 {
+		return out
+	}
+	fields := *result
+	stdout, _ := hydrateExecStream(ctx, client, fields["stdout"], "/stdout")
+	stderr, _ := hydrateExecStream(ctx, client, fields["stderr"], "/stderr")
+	if errMap, ok := fields["error"].(map[string]any); ok {
+		if stdout == "" {
+			stdout, _ = hydrateExecStream(ctx, client, errMap["stdout"], "/stdout")
+		}
+		if stderr == "" {
+			stderr, _ = hydrateExecStream(ctx, client, errMap["stderr"], "/stderr")
+		}
+		if details, ok := errMap["details"].(map[string]any); ok {
+			if stdout == "" {
+				stdout, _ = hydrateExecStream(ctx, client, details["stdout"], "/stdout")
+			}
+			if stderr == "" {
+				stderr, _ = hydrateExecStream(ctx, client, details["stderr"], "/stderr")
+			}
+		}
+	}
+	if stdout != "" || stderr != "" {
+		out.Steps = []fsRunStepResult{{
+			ExitCode: 1,
+			Stdout:   stdout,
+			Stderr:   stderr,
+		}}
+	}
+	return out
 }
 
 // workspacePatch runs one workspace.patch.v1 batch as an Intent and follows it to its end,

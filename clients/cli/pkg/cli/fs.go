@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -287,6 +288,7 @@ type fsWriteRecord struct {
 	Path      string `json:"path" yaml:"path"`
 	Repo      string `json:"repo,omitempty" yaml:"repo,omitempty"`
 	Bytes     int    `json:"bytes" yaml:"bytes"`
+	SHA256    string `json:"sha256,omitempty" yaml:"sha256,omitempty"`
 	Written   bool   `json:"written" yaml:"written"`
 }
 
@@ -342,44 +344,27 @@ func newFSWriteCommand(options *globalOptions, daemon daemonPaths) *cobra.Comman
 					return err
 				}
 			}
-			encoded := base64.StdEncoding.EncodeToString(data)
-			mkdirFlag := "0"
-			if mkdir {
-				mkdirFlag = "1"
-			}
-			argv := []string{
-				"sh", "-c",
-				`set -e; [ "$2" = 1 ] && mkdir -p "$(dirname "$1")"; tmp="$1.sw.tmp.$$"; trap 'rm -f "$tmp"' EXIT; base64 -d > "$tmp"; [ -n "$3" ] && chmod "$3" "$tmp"; mv -f "$tmp" "$1"; trap - EXIT`,
-				"forge-fs-write", targetPath, mkdirFlag, mode,
-			}
-			req := daemonExecRequest{
-				Machine:   args[0],
-				Argv:      argv,
-				Dir:       dir,
-				LocalHost: localHostName(options.config),
-			}
-			if len(encoded) > maxInlineIntentPayload {
-				req.Stream = true
-				req.StdinReader = strings.NewReader(encoded)
-			} else {
-				req.Stdin = encoded
-			}
-			res, err := runDaemonExec(cmd.Context(), access, req)
+			uploaded, err := uploadVerifiedFileViaDaemonExec(cmd.Context(), access, verifiedUploadRequest{
+				Machine:      args[0],
+				Dir:          dir,
+				LocalHost:    localHostName(options.config),
+				TargetPath:   targetPath,
+				Mkdir:        mkdir,
+				Mode:         mode,
+				Data:         data,
+				Arg0:         "forge-fs-write",
+				FailCode:     "SW_FS_WRITE_FAILED",
+				MismatchCode: "SW_FS_WRITE_CHECKSUM_MISMATCH",
+			})
 			if err != nil {
 				return err
 			}
-			if res.Status != 0 {
-				msg := strings.TrimSpace(res.Stderr)
-				if msg == "" {
-					msg = fmt.Sprintf("cannot write %q (exit %d)", targetPath, res.Status)
-				}
-				return clierror.New("SW_FS_WRITE_FAILED", msg).WithExitCode(res.Status)
-			}
 			return writeFSWrite(cmd, options, fsWriteRecord{
-				Machine: res.Machine,
+				Machine: uploaded.Machine,
 				Path:    targetPath,
 				Repo:    resolvedRepo,
-				Bytes:   len(data),
+				Bytes:   uploaded.Bytes,
+				SHA256:  uploaded.SHA256,
 				Written: true,
 			})
 		},
@@ -1063,7 +1048,7 @@ func newFSRunCommand(options *globalOptions, daemon daemonPaths) *cobra.Command 
 		Short: "Run a command or parallel steps inside a running machine via workspace.run.v1 without a login shell",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, resolvedRepo, resolvedRoot, err := resolveFSScope(repoName, rootDir)
+			execDir, resolvedRepo, resolvedRoot, err := resolveFSScope(repoName, rootDir)
 			if err != nil {
 				return err
 			}
@@ -1125,33 +1110,86 @@ func newFSRunCommand(options *globalOptions, daemon daemonPaths) *cobra.Command 
 				req["timeout_seconds"] = timeoutSec
 			}
 			out, err := workspaceRun(cmd, access, req)
+			if errors.Is(err, errFSFallback) && hasCmd {
+				res, execErr := runDaemonExec(cmd.Context(), access, daemonExecRequest{
+					Machine:        args[0],
+					Argv:           args[1:],
+					Dir:            execDir,
+					TimeoutSeconds: timeoutSec,
+					LocalHost:      localHostName(options.config),
+				})
+				timedOut := isTimeoutError(execErr)
+				exitCode := res.Status
+				if execErr != nil && exitCode == 0 {
+					if timedOut {
+						exitCode = 124
+					} else {
+						exitCode = 1
+					}
+				}
+				step := fsRunStepResult{
+					ExitCode: exitCode,
+					Stdout:   res.Stdout,
+					Stderr:   res.Stderr,
+					TimedOut: timedOut,
+				}
+				if stdoutTail > 0 {
+					step.Stdout, _ = tailString(step.Stdout, stdoutTail)
+				} else if tailLines > 0 {
+					step.Stdout, _ = tailString(step.Stdout, tailLines)
+				}
+				if stderrTail > 0 {
+					step.Stderr, _ = tailString(step.Stderr, stderrTail)
+				} else if tailLines > 0 {
+					step.Stderr, _ = tailString(step.Stderr, tailLines)
+				}
+				out = fsRunOutput{
+					Machine:  cmpOr(res.Machine, machine),
+					Root:     cmpOr(resolvedRoot, resolvedRepo),
+					OK:       execErr == nil && res.Status == 0,
+					ExitCode: exitCode,
+					Steps:    []fsRunStepResult{step},
+				}
+				if execErr != nil {
+					if writeErr := writeFSRunOutput(cmd, options, out); writeErr != nil {
+						return writeErr
+					}
+					return normalizeFSRunError(execErr, timeoutSec)
+				}
+				err = nil
+			}
 			if err != nil {
+				if hasFSRunOutput(out) {
+					if writeErr := writeFSRunOutput(cmd, options, out); writeErr != nil {
+						return writeErr
+					}
+				}
+				return normalizeFSRunError(err, timeoutSec)
+			}
+			if err := writeFSRunOutput(cmd, options, out); err != nil {
 				return err
 			}
-			if structured(options.format) {
-				if err := encodeOutput(cmd.OutOrStdout(), options.format, out); err != nil {
-					return err
+			timedOut := false
+			for _, step := range out.Steps {
+				if step.TimedOut {
+					timedOut = true
+					break
 				}
-			} else {
-				for i, step := range out.Steps {
-					if len(out.Steps) > 1 {
-						_, _ = fmt.Fprintf(cmd.OutOrStdout(), "=== step %d (exit %d, %d ms) ===\n", i+1, step.ExitCode, step.DurationMs)
-					}
-					if step.Stdout != "" {
-						if _, err := io.WriteString(cmd.OutOrStdout(), step.Stdout); err != nil {
-							return err
-						}
-					}
-					if step.Stderr != "" {
-						if _, err := io.WriteString(cmd.ErrOrStderr(), step.Stderr); err != nil {
-							return err
-						}
-					}
+			}
+			if timedOut {
+				code := out.ExitCode
+				if code <= 0 {
+					code = 124
 				}
+				msg := fmt.Sprintf("command timed out after %d ms", out.DurationMs)
+				if timeoutSec > 0 {
+					msg = fmt.Sprintf("command timed out after %ds (%d ms)", timeoutSec, out.DurationMs)
+				}
+				return clierror.New("SW_FS_RUN_TIMEOUT", msg).WithExitCode(code)
 			}
 			if !out.OK {
 				code := out.ExitCode
-				if code == 0 {
+				if code <= 0 {
 					code = 1
 				}
 				return clierror.New("SW_FS_RUN_FAILED", fmt.Sprintf("command exited with status %d", code)).WithExitCode(code)
@@ -1173,6 +1211,87 @@ func newFSRunCommand(options *globalOptions, daemon daemonPaths) *cobra.Command 
 	command.Flags().BoolVar(&exclusiveWrite, "exclusive-write", false, "Acquire the workspace exclusive writer lease while running")
 	command.Flags().IntVar(&timeoutSec, "timeout", 0, "Optional command timeout in seconds")
 	return command
+}
+
+func hasFSRunOutput(out fsRunOutput) bool {
+	for _, step := range out.Steps {
+		if step.Stdout != "" || step.Stderr != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func writeFSRunOutput(cmd *cobra.Command, options *globalOptions, out fsRunOutput) error {
+	if structured(options.format) {
+		return encodeOutput(cmd.OutOrStdout(), options.format, out)
+	}
+	for i, step := range out.Steps {
+		if len(out.Steps) > 1 {
+			statusLabel := fmt.Sprintf("exit %d, %d ms", step.ExitCode, step.DurationMs)
+			if step.TimedOut {
+				statusLabel += ", TIMED OUT"
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "=== step %d (%s) ===\n", i+1, statusLabel)
+		}
+		if step.Stdout != "" {
+			if _, err := io.WriteString(cmd.OutOrStdout(), step.Stdout); err != nil {
+				return err
+			}
+		}
+		if step.Stderr != "" {
+			if _, err := io.WriteString(cmd.ErrOrStderr(), step.Stderr); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func isTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var typed *clierror.Error
+	if errors.As(err, &typed) {
+		code := strings.ToUpper(typed.Code)
+		if strings.Contains(code, "TIMEOUT") || strings.Contains(code, "TIMED_OUT") {
+			return true
+		}
+		msg := strings.ToLower(typed.Message)
+		if strings.Contains(msg, "timed out") || strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline exceeded") {
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "timed out") || strings.Contains(msg, "deadline exceeded")
+}
+
+func normalizeFSRunError(err error, timeoutSec int) error {
+	if err == nil {
+		return nil
+	}
+	if !isTimeoutError(err) {
+		return err
+	}
+	var typed *clierror.Error
+	if errors.As(err, &typed) {
+		code := strings.ToUpper(typed.Code)
+		if strings.Contains(code, "TIMEOUT") || strings.Contains(code, "TIMED_OUT") {
+			if typed.Status <= 1 {
+				return typed.WithExitCode(124)
+			}
+			return typed
+		}
+	}
+	msg := err.Error()
+	if timeoutSec > 0 && !strings.Contains(strings.ToLower(msg), "timed out") {
+		msg = fmt.Sprintf("command timed out after %ds: %s", timeoutSec, msg)
+	}
+	return clierror.New("SW_FS_RUN_TIMEOUT", msg).WithCause(err).WithExitCode(124)
 }
 
 // writeFSList prints what forge fs ls listed: the record, or a table.

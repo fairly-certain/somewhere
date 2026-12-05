@@ -32,6 +32,67 @@ import (
 // reached a terminal state before the client opened /v1/terminal/{operation}.
 var errTerminalAlreadySettled = errors.New("terminal operation already settled")
 
+// errTerminalOperationWaiting signals that the Operation paused in Waiting state
+// (typically on a Decision approval ask) before opening /v1/terminal/{operation}.
+var errTerminalOperationWaiting = errors.New("terminal operation waiting on approval")
+
+func isTerminalNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	var refused *daemonRefusal
+	if errors.As(err, &refused) && refused.reason() == "SW_TERMINAL_NOT_FOUND" {
+		return true
+	}
+	var typed *clierror.Error
+	return errors.As(err, &typed) && typed.Code == "SW_TERMINAL_NOT_FOUND"
+}
+
+func (c daemonClient) lookupOperation(ctx context.Context, opID string) (contract.Operation, bool) {
+	fetched, err := c.operation(ctx, opID)
+	if err != nil {
+		return contract.Operation{}, false
+	}
+	return fetched, true
+}
+
+// diagnoseTerminalAbsence inspects the Operation (and decisions View when waiting)
+// when /v1/terminal/{opID} reports SW_TERMINAL_NOT_FOUND, so headless callers surface
+// the operation's real failure or SW_APPROVAL_REQUIRED instead of a confusing
+// SW_TERMINAL_NOT_FOUND.
+func (c daemonClient) diagnoseTerminalAbsence(ctx context.Context, opID string) error {
+	fetched, ok := c.lookupOperation(ctx, opID)
+	if !ok {
+		return nil
+	}
+	if fetched.State == contract.OperationStateWaiting {
+		attempt := ""
+		targetOp := fetched
+		if view, vErr := c.view(ctx, "decisions"); vErr == nil {
+			for _, raw := range view.Rows {
+				row, decoded := decodeDecisionRow(raw)
+				if !decoded || row.AnswerKey == "" {
+					continue
+				}
+				if row.Operation == opID || row.TreeRoot == opID {
+					attempt = row.AnswerKey
+					if row.Operation != opID {
+						if childOp, found := c.lookupOperation(ctx, row.Operation); found {
+							targetOp = childOp
+						}
+					}
+					break
+				}
+			}
+		}
+		return errAskPending(targetOp, attempt)
+	}
+	if terminal(fetched.State) && fetched.State != contract.OperationStateSucceeded {
+		return operationFailureError(fetched)
+	}
+	return nil
+}
+
 // terminalAttachTimeout caps how long streamTerminal waits for TerminalHub registration
 // while swd confirms the Operation is still non-terminal (e.g. queued behind a provider bulkhead).
 var terminalAttachTimeout = 30 * time.Second
@@ -61,8 +122,13 @@ func (c daemonClient) streamTerminal(ctx context.Context, opID string, onOpen fu
 		var refused contract.ErrorResponse
 		if json.Unmarshal(data, &refused) == nil && refused.Error.Reason != nil && *refused.Error.Reason == "SW_TERMINAL_NOT_FOUND" {
 			op, opErr := c.operation(ctx, opID)
-			if opErr == nil && terminal(op.State) {
-				return errTerminalAlreadySettled
+			if opErr == nil {
+				if terminal(op.State) {
+					return errTerminalAlreadySettled
+				}
+				if op.State == contract.OperationStateWaiting {
+					return errTerminalOperationWaiting
+				}
 			}
 			budget := terminalAttachFallbackTimeout
 			if opErr == nil {
@@ -82,6 +148,17 @@ func (c daemonClient) streamTerminal(ctx context.Context, opID string, onOpen fu
 					continue
 				}
 			}
+			stateNote := "unknown"
+			if opErr == nil && op.State != "" {
+				stateNote = string(op.State)
+			}
+			return clierror.New(
+				"SW_TERMINAL_NOT_FOUND",
+				fmt.Sprintf("no active terminal session for %s after waiting %s (operation state: %s): %s",
+					opID, budget.Round(time.Millisecond), stateNote, cmpOr(strings.TrimSpace(refused.Error.Message), "terminal stream unavailable")),
+			).WithOperation(opID).WithHint(
+				fmt.Sprintf("Inspect the operation with `sw operation get %s` or machine health with `sw machine list`. For bulk file transfers on remote sandboxes, use `sw fs write --from` or `sw machine cp`.", opID),
+			)
 		}
 		if refused.Error.Message != "" {
 			return &daemonRefusal{status: resp.StatusCode, operation: opID, detail: refused.Error}
@@ -292,7 +369,16 @@ func (c daemonClient) attachTerminal(ctx context.Context, opID string, stdin io.
 		}
 		return nil
 	})
+	if errors.Is(streamErr, errTerminalOperationWaiting) {
+		if resolvedErr := c.diagnoseTerminalAbsence(ctx, opID); resolvedErr != nil {
+			return 0, false, resolvedErr
+		}
+		return 0, false, errTerminalOperationWaiting
+	}
 	if errors.Is(streamErr, errTerminalAlreadySettled) {
+		if resolvedErr := c.diagnoseTerminalAbsence(ctx, opID); resolvedErr != nil {
+			return 0, false, resolvedErr
+		}
 		if !tty && stdin != nil {
 			var probe [1]byte
 			if n, _ := stdin.Read(probe[:]); n > 0 {
@@ -320,19 +406,39 @@ func (c daemonClient) attachTerminal(ctx context.Context, opID string, stdin io.
 		}
 	}
 	if streamErr != nil {
+		if isTerminalNotFound(streamErr) {
+			if resolvedErr := c.diagnoseTerminalAbsence(ctx, opID); resolvedErr != nil {
+				return exitCode, false, resolvedErr
+			}
+		}
 		return exitCode, true, streamErr
 	}
-	if stdinErr != nil && !sawExit {
-		return exitCode, true, clierror.New(
-			"SW_EXEC_STDIN_NOT_DELIVERED",
-			"failed to deliver streamed stdin to the running command",
-		).WithOperation(opID).WithCause(stdinErr)
-	}
-	if stdinErr != nil && !tty && exitCode == 0 {
-		return exitCode, true, clierror.New(
-			"SW_EXEC_STDIN_NOT_DELIVERED",
-			"streamed stdin was rejected by the daemon before completion; refusing to report exit 0",
-		).WithOperation(opID).WithCause(stdinErr)
+	if stdinErr != nil {
+		if isTerminalNotFound(stdinErr) {
+			if resolvedErr := c.diagnoseTerminalAbsence(ctx, opID); resolvedErr != nil {
+				return exitCode, true, resolvedErr
+			}
+		}
+		if !sawExit {
+			ce := clierror.New(
+				"SW_EXEC_STDIN_NOT_DELIVERED",
+				"failed to deliver streamed stdin to the running command",
+			).WithOperation(opID).WithCause(stdinErr)
+			if isTerminalNotFound(stdinErr) {
+				ce = ce.WithHint(fmt.Sprintf("The remote terminal session closed before stdin finished streaming. Inspect the operation with `sw operation get %s` or use `sw fs write --from` / `sw machine cp` for large uploads.", opID))
+			}
+			return exitCode, true, ce
+		}
+		if !tty && exitCode == 0 {
+			ce := clierror.New(
+				"SW_EXEC_STDIN_NOT_DELIVERED",
+				"streamed stdin was rejected by the daemon before completion; refusing to report exit 0",
+			).WithOperation(opID).WithCause(stdinErr)
+			if isTerminalNotFound(stdinErr) {
+				ce = ce.WithHint(fmt.Sprintf("The remote command exited before stdin finished streaming. Inspect the operation with `sw operation get %s` or retry with chunked `sw fs write --from`.", opID))
+			}
+			return exitCode, true, ce
+		}
 	}
 	return exitCode, sawExit || true, nil
 }
@@ -621,7 +727,7 @@ func runDaemonExec(ctx context.Context, access daemonAccess, req daemonExecReque
 
 	attached := false
 	var streamOutBuf, streamErrBuf bytes.Buffer
-	if (req.Interactive || useStream) && !terminal(op.State) {
+	if (req.Interactive || useStream) && !terminal(op.State) && op.State != contract.OperationStateWaiting {
 		stdinReader := req.StdinReader
 		if useStream && stdinReader == nil {
 			stdinReader = strings.NewReader(req.Stdin)
@@ -636,20 +742,29 @@ func runDaemonExec(ctx context.Context, access daemonAccess, req daemonExecReque
 		}
 		exitCode, didAttach, attachErr := access.client.attachTerminal(ctx, op.ID, stdinReader, outWriter, errWriter, req.Interactive)
 		attached = didAttach
+		result.Stdout = streamOutBuf.String()
+		result.Stderr = streamErrBuf.String()
 		if attachErr != nil {
-			cancelBestEffort(access, op.ID)
+			var typed *clierror.Error
+			isApprovalWait := errors.Is(attachErr, errTerminalOperationWaiting) || (errors.As(attachErr, &typed) && typed.Code == "SW_APPROVAL_REQUIRED")
+			if !isApprovalWait {
+				cancelBestEffort(access, op.ID)
+			}
 			if ctx.Err() != nil {
 				return result, clierror.New("SW_EXEC_CANCELLED", "exec cancelled").WithOperation(op.ID).WithQuiet().WithExitCode(exitOperationCancelled)
 			}
-			return result, refusedAt(attachErr)
+			if errors.Is(attachErr, errTerminalOperationWaiting) {
+				// Fall through to followWithApproval so pending approval asks surface cleanly.
+			} else {
+				return result, refusedAt(attachErr)
+			}
+		} else {
+			if ctx.Err() != nil {
+				cancelBestEffort(access, op.ID)
+				return result, clierror.New("SW_EXEC_CANCELLED", "exec cancelled").WithOperation(op.ID).WithQuiet().WithExitCode(exitOperationCancelled)
+			}
+			result.Status = exitCode
 		}
-		if ctx.Err() != nil {
-			cancelBestEffort(access, op.ID)
-			return result, clierror.New("SW_EXEC_CANCELLED", "exec cancelled").WithOperation(op.ID).WithQuiet().WithExitCode(exitOperationCancelled)
-		}
-		result.Status = exitCode
-		result.Stdout = streamOutBuf.String()
-		result.Stderr = streamErrBuf.String()
 	}
 
 	if !terminal(op.State) {
@@ -663,6 +778,16 @@ func runDaemonExec(ctx context.Context, access daemonAccess, req daemonExecReque
 		}
 	}
 	if op.State != contract.OperationStateSucceeded {
+		// Best-effort hydrate any partial stdout/stderr captured before timeout or failure.
+		_ = hydrateExecResult(ctx, access.client, op, &result, attached)
+		if !attached {
+			if result.Stdout != "" && req.StdoutWriter != nil {
+				_, _ = io.WriteString(req.StdoutWriter, result.Stdout)
+			}
+			if result.Stderr != "" && req.StderrWriter != nil {
+				_, _ = io.WriteString(req.StderrWriter, result.Stderr)
+			}
+		}
 		return result, operationFailureError(op)
 	}
 	if err := hydrateExecResult(ctx, access.client, op, &result, attached); err != nil {

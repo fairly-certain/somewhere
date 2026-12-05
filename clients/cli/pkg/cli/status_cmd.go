@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -30,15 +31,23 @@ type statusServiceRow struct {
 	Owner     string `json:"owner,omitempty" yaml:"owner,omitempty"`
 }
 
+type statusProviderConcurrency struct {
+	Provider string `json:"provider" yaml:"provider"`
+	Kind     string `json:"kind,omitempty" yaml:"kind,omitempty"`
+	Running  int    `json:"running" yaml:"running"`
+	Limit    int    `json:"limit,omitempty" yaml:"limit,omitempty"`
+}
+
 type statusReport struct {
-	Context         string               `json:"context" yaml:"context"`
-	BurnRatePerHr   float64              `json:"burn_rate_usd_per_hour" yaml:"burn_rate_usd_per_hour"`
-	BurnRateUnknown bool                 `json:"burn_rate_unknown,omitempty" yaml:"burn_rate_unknown,omitempty"`
-	HostPressure    *hostPressure        `json:"host_pressure,omitempty" yaml:"host_pressure,omitempty"`
-	Workspaces      []statusWorkspaceRow `json:"workspaces" yaml:"workspaces"`
-	Services        []statusServiceRow   `json:"services,omitempty" yaml:"services,omitempty"`
-	Peers           []string             `json:"peers,omitempty" yaml:"peers,omitempty"`
-	Warnings        []string             `json:"warnings,omitempty" yaml:"warnings,omitempty"`
+	Context         string                      `json:"context" yaml:"context"`
+	BurnRatePerHr   float64                     `json:"burn_rate_usd_per_hour" yaml:"burn_rate_usd_per_hour"`
+	BurnRateUnknown bool                        `json:"burn_rate_unknown,omitempty" yaml:"burn_rate_unknown,omitempty"`
+	HostPressure    *hostPressure               `json:"host_pressure,omitempty" yaml:"host_pressure,omitempty"`
+	Providers       []statusProviderConcurrency `json:"providers,omitempty" yaml:"providers,omitempty"`
+	Workspaces      []statusWorkspaceRow        `json:"workspaces" yaml:"workspaces"`
+	Services        []statusServiceRow          `json:"services,omitempty" yaml:"services,omitempty"`
+	Peers           []string                    `json:"peers,omitempty" yaml:"peers,omitempty"`
+	Warnings        []string                    `json:"warnings,omitempty" yaml:"warnings,omitempty"`
 }
 
 func isViewUnknownErr(err error) bool {
@@ -198,6 +207,7 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh bool)
 
 	report.Services = collectServiceReadinessFromViews(condView, condErr == nil, claimsView, claimsErr == nil)
 	report.HostPressure = resolveStatusHostPressure(briefView, briefErr == nil, providers)
+	report.Providers = collectStatusProviderConcurrency(machines.rows, providers, briefView, briefErr == nil)
 	if peersErr == nil {
 		for _, p := range peers {
 			label := cmpOr(deref(p.DisplayName), p.Node)
@@ -406,6 +416,140 @@ func resolveStatusHostPressure(briefView viewRead, hasBrief bool, providers []co
 	return nil
 }
 
+func parseBriefRunningQuota(raw string) (used, limit int, ok bool) {
+	head, tail, hasSlash := strings.Cut(strings.TrimSpace(raw), "/")
+	if !hasSlash {
+		return 0, 0, false
+	}
+	u, err1 := strconv.Atoi(strings.TrimSpace(head))
+	l, err2 := strconv.Atoi(strings.TrimSpace(tail))
+	if err1 != nil || err2 != nil || u < 0 || l <= 0 {
+		return 0, 0, false
+	}
+	return u, l, true
+}
+
+// collectStatusProviderConcurrency gathers concise running/limit concurrency for
+// non-local cloud provider instances that have active/running sandboxes from the
+// machines, providers, and compute-brief views already read by status.
+func collectStatusProviderConcurrency(rows []viewMachine, providers []contract.ProviderRow, briefView viewRead, hasBrief bool) []statusProviderConcurrency {
+	byName := map[string]*statusProviderConcurrency{}
+	ensure := func(name, kind string) *statusProviderConcurrency {
+		entry, exists := byName[name]
+		if !exists {
+			entry = &statusProviderConcurrency{Provider: name, Kind: kind}
+			byName[name] = entry
+		} else if entry.Kind == "" && kind != "" {
+			entry.Kind = kind
+		}
+		return entry
+	}
+
+	for _, row := range rows {
+		kind := cmpOr(row.Fleet.Provider, row.ProviderInstance)
+		if isLocalComputeProvider(kind) || row.Observed != "running" {
+			continue
+		}
+		label := cmpOr(row.ProviderInstance, row.Fleet.Provider)
+		if label == "" {
+			continue
+		}
+		entry := ensure(label, kind)
+		entry.Running++
+	}
+
+	for _, p := range providers {
+		kind := cmpOr(p.Kind, p.Instance)
+		if isLocalComputeProvider(kind) {
+			continue
+		}
+		label := cmpOr(p.Instance, p.Kind)
+		if label == "" {
+			continue
+		}
+		if p.Economics != nil && p.Economics.Quotas != nil && p.Economics.Quotas.ActiveSandboxes != nil {
+			q := p.Economics.Quotas.ActiveSandboxes
+			existing, hasLocalRunning := byName[label]
+			if q.Used > 0 || hasLocalRunning {
+				entry := ensure(label, kind)
+				if q.Used > entry.Running {
+					entry.Running = q.Used
+				}
+				if q.Limit > 0 {
+					entry.Limit = q.Limit
+				}
+			} else if existing != nil && q.Limit > 0 {
+				existing.Limit = q.Limit
+			}
+		} else if existing, ok := byName[label]; ok && existing.Kind == "" {
+			existing.Kind = kind
+		}
+	}
+
+	if hasBrief {
+		obs := observedView{Rows: briefView.Rows}
+		if briefs, err := decodeComputeBriefRows(obs); err == nil {
+			for _, brief := range briefs {
+				for _, pool := range brief.ActivePools {
+					kind := cmpOr(pool.Kind, pool.Pool)
+					if isLocalComputeProvider(kind) || pool.Running == "" {
+						continue
+					}
+					used, limit, ok := parseBriefRunningQuota(pool.Running)
+					if !ok {
+						continue
+					}
+					matched := false
+					for _, prof := range pool.Profiles {
+						if existing, exists := byName[prof.ID]; exists {
+							matched = true
+							if used > existing.Running {
+								existing.Running = used
+							}
+							if existing.Limit == 0 {
+								existing.Limit = limit
+							}
+						}
+					}
+					if !matched {
+						label := cmpOr(pool.Pool, pool.Kind)
+						if existing, exists := byName[label]; exists {
+							if used > existing.Running {
+								existing.Running = used
+							}
+							if existing.Limit == 0 {
+								existing.Limit = limit
+							}
+						} else if used > 0 && label != "" {
+							entry := ensure(label, kind)
+							entry.Running = used
+							entry.Limit = limit
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if len(byName) == 0 {
+		return nil
+	}
+	out := make([]statusProviderConcurrency, 0, len(byName))
+	for _, entry := range byName {
+		if entry.Running <= 0 {
+			continue
+		}
+		out = append(out, *entry)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Provider < out[j].Provider
+	})
+	return out
+}
+
 func isNominalHostPressure(hp *hostPressure) bool {
 	if hp == nil {
 		return true
@@ -442,6 +586,17 @@ func renderStatusReport(cmd *cobra.Command, options *globalOptions, r statusRepo
 	}
 	if len(r.Peers) > 0 {
 		_, _ = fmt.Fprintf(out, "Peers: %s\n", strings.Join(r.Peers, ", "))
+	}
+	if len(r.Providers) > 0 {
+		parts := make([]string, 0, len(r.Providers))
+		for _, p := range r.Providers {
+			if p.Limit > 0 {
+				parts = append(parts, fmt.Sprintf("%s: %d/%d running", p.Provider, p.Running, p.Limit))
+			} else {
+				parts = append(parts, fmt.Sprintf("%s: %d running", p.Provider, p.Running))
+			}
+		}
+		_, _ = fmt.Fprintf(out, "Providers: %s\n", strings.Join(parts, ", "))
 	}
 	for _, warning := range r.Warnings {
 		_, _ = fmt.Fprintf(out, "warning: %s\n", warning)

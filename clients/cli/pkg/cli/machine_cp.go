@@ -190,45 +190,23 @@ func parseRemotePath(spec string) (machineName, path string, isRemote bool) {
 }
 
 func pushFileBytesViaDaemonExec(ctx context.Context, access daemonAccess, localHost, target string, data []byte, remotePath string, mode os.FileMode, wantSHA256 string, timeoutSeconds int) error {
+	_ = wantSHA256
 	execTimeout := resolveMachineCPTimeout(timeoutSeconds)
 	octalMode := fmt.Sprintf("%04o", mode.Perm())
-	script := `set -e; target="$1"; case "$target" in /*) ;; *) target="$HOME/$target" ;; esac; mkdir -p "$(dirname "$target")"; tmp="$target.sw-cp.$$"; cat > "$tmp"; if [ -n "$3" ]; then got=$(sha256sum "$tmp" | awk '{print $1}'); if [ "$got" != "$3" ]; then rm -f "$tmp"; echo "sha256 mismatch: got $got want $3" >&2; exit 1; fi; fi; chmod "$2" "$tmp"; mv -f "$tmp" "$target"`
-	if len(data) <= 1400 {
-		encoded := base64.StdEncoding.EncodeToString(data)
-		inlineScript := `set -e; target="$1"; case "$target" in /*) ;; *) target="$HOME/$target" ;; esac; mkdir -p "$(dirname "$target")"; tmp="$target.sw-cp.$$"; base64 -d > "$tmp"; if [ -n "$3" ]; then got=$(sha256sum "$tmp" | awk '{print $1}'); if [ "$got" != "$3" ]; then rm -f "$tmp"; echo "sha256 mismatch: got $got want $3" >&2; exit 1; fi; fi; chmod "$2" "$tmp"; mv -f "$tmp" "$target"`
-		res, execErr := runDaemonExec(ctx, access, daemonExecRequest{
-			Machine:        target,
-			Argv:           []string{"sh", "-c", inlineScript, "forge-cp", remotePath, octalMode, wantSHA256},
-			Stdin:          encoded,
-			TimeoutSeconds: execTimeout,
-			LocalHost:      localHost,
-		})
-		if execErr != nil {
-			return execErr
-		}
-		if res.Status != 0 {
-			return clierror.New("SW_CP_UPLOAD_FAILED", fmt.Sprintf("guest file write failed (exit %d): %s", res.Status, strings.TrimSpace(res.Stderr)))
-		}
-		return nil
-	}
-	var outBuf, errBuf bytes.Buffer
-	res, execErr := runDaemonExec(ctx, access, daemonExecRequest{
-		Machine:        target,
-		Argv:           []string{"sh", "-c", script, "forge-cp", remotePath, octalMode, wantSHA256},
-		TimeoutSeconds: execTimeout,
-		Stream:         true,
-		LocalHost:      localHost,
-		StdinReader:    bytes.NewReader(data),
-		StdoutWriter:   &outBuf,
-		StderrWriter:   &errBuf,
+	_, err := uploadVerifiedFileViaDaemonExec(ctx, access, verifiedUploadRequest{
+		Machine:            target,
+		LocalHost:          localHost,
+		TargetPath:         remotePath,
+		ExpandRelativeHome: true,
+		Mkdir:              true,
+		Mode:               octalMode,
+		Data:               data,
+		TimeoutSeconds:     execTimeout,
+		Arg0:               "forge-cp",
+		FailCode:           "SW_CP_UPLOAD_FAILED",
+		MismatchCode:       "SW_CP_CHECKSUM_MISMATCH",
 	})
-	if execErr != nil {
-		return execErr
-	}
-	if res.Status != 0 {
-		return clierror.New("SW_CP_UPLOAD_FAILED", fmt.Sprintf("guest file stream failed (exit %d): %s", res.Status, strings.TrimSpace(errBuf.String()+res.Stderr)))
-	}
-	return nil
+	return err
 }
 
 func pullFileViaDaemonExec(ctx context.Context, access daemonAccess, localHost, target, remotePath, localPath string, timeoutSeconds int) (int64, string, error) {

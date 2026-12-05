@@ -261,15 +261,28 @@ func errAskPending(op contract.Operation, attempt string) error {
 	if op.Decisions != nil && len(*op.Decisions) > 0 {
 		decisionID = (*op.Decisions)[len(*op.Decisions)-1]
 	}
+	capLabel := cmpOr(op.Capability, "this operation")
+	if strings.TrimSpace(attempt) == "" {
+		msg := fmt.Sprintf("swd requires approval before running %s (op_id=%s", capLabel, op.ID)
+		if decisionID != "" {
+			msg += ", decision_id=" + decisionID
+		}
+		msg += ")"
+		followCmd := fmt.Sprintf("sw operation follow %s", op.ID)
+		return clierror.New("SW_APPROVAL_REQUIRED", msg).
+			WithOperation(op.ID).
+			WithHint(fmt.Sprintf("Inspect pending approvals with `sw view decisions` or answer interactively with `%s`.", followCmd)).
+			WithSuggestions("sw view decisions", followCmd)
+	}
 	onceCmd := fmt.Sprintf("sw operation answer %s --attempt %s --once", op.ID, attempt)
 	alwaysCmd := fmt.Sprintf("sw operation answer %s --attempt %s --always", op.ID, attempt)
-	msg := fmt.Sprintf("swd requires approval before running %s (op_id=%s, attempt=%s", op.Capability, op.ID, attempt)
+	msg := fmt.Sprintf("swd requires approval before running %s (op_id=%s, attempt=%s", capLabel, op.ID, attempt)
 	if decisionID != "" {
 		msg += ", decision_id=" + decisionID
 	}
 	msg += ")"
 	return clierror.New("SW_APPROVAL_REQUIRED", msg).
 		WithOperation(op.ID).
-		WithHint(fmt.Sprintf("Approve once with `%s`, or approve and save with `%s` (or allow %s in saved-approvals.yaml beside ~/.config/somewhere/config.toml).", onceCmd, alwaysCmd, op.Capability)).
+		WithHint(fmt.Sprintf("Approve once with `%s`, or approve and save with `%s` (or allow %s in saved-approvals.yaml beside ~/.config/somewhere/config.toml).", onceCmd, alwaysCmd, capLabel)).
 		WithSuggestions(onceCmd, alwaysCmd)
 }

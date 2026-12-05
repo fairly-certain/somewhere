@@ -332,3 +332,253 @@ func TestRunDaemonExecCancelsOperationOnAttachTimeout(t *testing.T) {
 		t.Fatalf("expected runDaemonExec to send %s when terminal attach timed out so the operation is not orphaned", kernel.CapabilityCancel)
 	}
 }
+
+func TestAttachTerminalSurfacesRealFailureAndApprovalInsteadOfNotFound(t *testing.T) {
+	t.Run("already-failed op with non-empty stdin surfaces real op failure", func(t *testing.T) {
+		dir, err := os.MkdirTemp("/tmp", "ftf-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		socket := dir + "/d.sock"
+		ln, err := net.Listen("unix", socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/terminal/"):
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":{"code":"failed","reason":"SW_TERMINAL_NOT_FOUND","message":"no active terminal session"}}`))
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/operations/"):
+				_, _ = w.Write([]byte(`{"id":"op_fail1","state":"failed","result":{"error":{"code":"failed","reason":"SW_PROVIDER_UNAVAILABLE","message":"boat sandbox unreachable"}}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() { _ = srv.Close() })
+
+		client := newDaemonClient(socket)
+		var out, errOut bytes.Buffer
+		_, _, attachErr := client.attachTerminal(context.Background(), "op_fail1", strings.NewReader("payload"), &out, &errOut, false)
+		if attachErr == nil || !strings.Contains(attachErr.Error(), "SW_PROVIDER_UNAVAILABLE") {
+			t.Fatalf("expected real SW_PROVIDER_UNAVAILABLE instead of SW_TERMINAL_NOT_FOUND or SW_EXEC_STDIN_NOT_DELIVERED, got %v", attachErr)
+		}
+	})
+
+	t.Run("approval-paused op fails fast with SW_APPROVAL_REQUIRED without cancelling", func(t *testing.T) {
+		dir, err := os.MkdirTemp("/tmp", "ftw-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		socket := dir + "/d.sock"
+		ln, err := net.Listen("unix", socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+
+		var cancelSent atomic.Bool
+		schemaObj := map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"machine": map[string]any{"type": "string"},
+				"argv":    map[string]any{"type": "array"},
+				"stream":  map[string]any{"type": "boolean"},
+			},
+		}
+		schemaDigest, err := kernel.DigestOf(schemaObj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/daemon":
+				_, _ = w.Write([]byte(`{"view":"daemon","cursor":"dmn_1:1:1","arguments":{"daemon":"dmn_1"},"rows":[]}`))
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/views/registry"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"contract_version": 8, "view": "registry", "cursor": "dmn_1:1:1",
+					"coverage":  []any{},
+					"rows":      []map[string]any{{"capability": capability.MachineExecV1, "schema_in": string(schemaDigest), "schema_out": string(schemaDigest)}},
+					"omissions": map[string]any{"rows": 0},
+				})
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/schemas/"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"contract_version": 8, "digest": string(schemaDigest),
+					"dialect": "https://json-schema.org/draft/2020-12/schema", "schema": schemaObj,
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/intents":
+				_, _ = w.Write([]byte(`{"id":"op_wait1","capability":"machine.exec.v1","state":"running","authority":{"daemon":"dmn_1"}}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/terminal/op_wait1":
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":{"code":"failed","reason":"SW_TERMINAL_NOT_FOUND","message":"no active terminal session"}}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/operations/op_wait1":
+				_, _ = w.Write([]byte(`{"id":"op_wait1","capability":"machine.exec.v1","state":"waiting"}`))
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/views/decisions"):
+				_, _ = w.Write([]byte(`{"rows":[{"current":{"operation":"op_wait1","tree_root":"op_wait1","action":"machine.exec.v1","answer_key":"att_42","summary":"Allow machine.exec.v1?"}}]}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/operations/op_wait1/intents":
+				cancelSent.Store(true)
+				_, _ = w.Write([]byte(`{"operation":{"id":"op_wait1","state":"cancelled"}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() { _ = srv.Close() })
+
+		access := newDaemonAccess(socket, dir+"/intents", io.Discard)
+		_, runErr := runDaemonExec(context.Background(), access, daemonExecRequest{
+			Machine:     "boat/ml-lab",
+			Argv:        []string{"sh", "-c", "cat"},
+			Stream:      true,
+			StdinReader: strings.NewReader("payload"),
+		})
+		if runErr == nil || !strings.Contains(runErr.Error(), "SW_APPROVAL_REQUIRED") {
+			t.Fatalf("expected SW_APPROVAL_REQUIRED for approval-paused op, got %v", runErr)
+		}
+		if cancelSent.Load() {
+			t.Fatalf("must not cancel an operation that is waiting on approval")
+		}
+	})
+
+	t.Run("POST /v1/terminal SW_TERMINAL_NOT_FOUND checks settled op outcome", func(t *testing.T) {
+		dir, err := os.MkdirTemp("/tmp", "ftp-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		socket := dir + "/d.sock"
+		ln, err := net.Listen("unix", socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+
+		postHit := make(chan struct{}, 1)
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/terminal/"):
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":{"code":"failed","reason":"SW_TERMINAL_NOT_FOUND","message":"terminal session ended"}}`))
+				select {
+				case postHit <- struct{}{}:
+				default:
+				}
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/terminal/"):
+				w.Header().Set("Content-Type", "application/x-ndjson")
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+				select {
+				case <-postHit:
+				case <-r.Context().Done():
+					return
+				}
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/operations/"):
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"op_post1","state":"failed","result":{"error":{"code":"failed","reason":"SW_EXEC_TIMEOUT","message":"guest exec timed out"}}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() { _ = srv.Close() })
+
+		client := newDaemonClient(socket)
+		var out, errOut bytes.Buffer
+		_, _, attachErr := client.attachTerminal(context.Background(), "op_post1", strings.NewReader("payload"), &out, &errOut, false)
+		if attachErr == nil || !strings.Contains(attachErr.Error(), "SW_EXEC_TIMEOUT") {
+			t.Fatalf("expected settled SW_EXEC_TIMEOUT on POST SW_TERMINAL_NOT_FOUND, got %v", attachErr)
+		}
+	})
+}
+
+func TestRunDaemonExecHydratesPartialOutputOnFailedOperation(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "fth-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := dir + "/d.sock"
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	schemaObj := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"machine":         map[string]any{"type": "string"},
+			"argv":            map[string]any{"type": "array"},
+			"timeout_seconds": map[string]any{"type": "integer"},
+		},
+	}
+	schemaDigest, err := kernel.DigestOf(schemaObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/daemon":
+			_, _ = w.Write([]byte(`{"view":"daemon","cursor":"dmn_1:1:1","arguments":{"daemon":"dmn_1"},"rows":[]}`))
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/views/registry"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"contract_version": 8, "view": "registry", "cursor": "dmn_1:1:1",
+				"coverage":  []any{},
+				"rows":      []map[string]any{{"capability": capability.MachineExecV1, "schema_in": string(schemaDigest), "schema_out": string(schemaDigest)}},
+				"omissions": map[string]any{"rows": 0},
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/schemas/"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"contract_version": 8, "digest": string(schemaDigest),
+				"dialect": "https://json-schema.org/draft/2020-12/schema", "schema": schemaObj,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/intents":
+			_, _ = w.Write([]byte(`{"id":"op_to1","capability":"machine.exec.v1","state":"failed","authority":{"daemon":"dmn_1"},"result":{"machine":"boat/ml-lab","status":124,"stdout":"progress 50%\n","stderr":"timeout signal\n","error":{"code":"failed","reason":"SW_EXEC_TIMEOUT","message":"command timed out after 5s"}}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	var outBuf, errBuf bytes.Buffer
+	access := newDaemonAccess(socket, dir+"/intents", io.Discard)
+	res, runErr := runDaemonExec(context.Background(), access, daemonExecRequest{
+		Machine:        "boat/ml-lab",
+		Argv:           []string{"python3", "eval.py"},
+		TimeoutSeconds: 5,
+		StdoutWriter:   &outBuf,
+		StderrWriter:   &errBuf,
+	})
+	if runErr == nil || !strings.Contains(runErr.Error(), "SW_EXEC_TIMEOUT") {
+		t.Fatalf("expected SW_EXEC_TIMEOUT, got %v", runErr)
+	}
+	if res.Stdout != "progress 50%\n" || outBuf.String() != "progress 50%\n" {
+		t.Fatalf("expected partial stdout preserved, res=%q writer=%q", res.Stdout, outBuf.String())
+	}
+	if res.Stderr != "timeout signal\n" || errBuf.String() != "timeout signal\n" {
+		t.Fatalf("expected partial stderr preserved, res=%q writer=%q", res.Stderr, errBuf.String())
+	}
+}
+
+func TestNonInteractiveEnvHonoredOnMachineDestroy(t *testing.T) {
+	t.Setenv("SOMEWHERE_NON_INTERACTIVE", "1")
+	f := startExecFakeDaemon(t)
+	f.execHandler = func(_ map[string]any) (int, string, string, *contract.ErrorDetail) {
+		return 0, `{"repositories":[{"path":"services/api","present":true,"changed":0}]}`, "", nil
+	}
+	_, _, err := f.run("int-9054\n", "machine", "destroy", "int-9054")
+	if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_CONFIRMATION_REQUIRED") || f.deleteCalls != 0 {
+		t.Fatalf("expected SW_MACHINE_CONFIRMATION_REQUIRED under SOMEWHERE_NON_INTERACTIVE=1, got err=%v calls=%d", err, f.deleteCalls)
+	}
+}

@@ -185,6 +185,8 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 							res.Machine, len(res.Stdout), len(res.Stderr), res.OperationID)
 					}
 				}
+			} else if !encodedData(options.format) && budget.active() && (res.Stdout != "" || res.Stderr != "") {
+				_ = applyOutputBudget(res.Stdout, res.Stderr, res.OperationID, res.Status, budget, cmd.OutOrStdout(), cmd.ErrOrStderr())
 			}
 
 			if resultFile != "" || os.Getenv(execResultsEnv) != "" {

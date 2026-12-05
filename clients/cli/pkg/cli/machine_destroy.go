@@ -434,6 +434,9 @@ func newMachineDestroy(options *globalOptions, daemon daemonPaths) *cobra.Comman
 			if len(analysis.Issues) > 0 && !destroyOptions.Force {
 				return clierror.New("SW_MACHINE_UNSAFE", "refusing to destroy machine because safety checks failed")
 			}
+			if isNonInteractiveCmd(cmd) {
+				return clierror.New("SW_MACHINE_CONFIRMATION_REQUIRED", "interactive confirmation is unavailable under --non-interactive; review the analysis and re-run with --yes")
+			}
 			if structured(options.format) {
 				return clierror.New("SW_MACHINE_CONFIRMATION_REQUIRED", "interactive confirmation is unavailable with structured output; review the analysis and re-run with --yes")
 			}

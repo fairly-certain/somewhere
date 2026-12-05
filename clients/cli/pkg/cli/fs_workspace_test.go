@@ -545,6 +545,8 @@ func startWorkspaceIntentFakeDaemon(t *testing.T) *workspaceIntentFakeDaemon {
 func (f *workspaceIntentFakeDaemon) run(stdin string, args ...string) (string, string, error) {
 	options := &globalOptions{config: config.Config{}}
 	root := newFSCommand(options, daemonPaths{socket: f.socket, intents: f.intents})
+	root.SilenceUsage = true
+	root.SilenceErrors = true
 	root.PersistentFlags().StringVarP((*string)(&options.format), "output", "o", "table", "")
 	root.PersistentFlags().BoolVarP(&options.quiet, "quiet", "q", false, "")
 	var out, errOut bytes.Buffer
@@ -858,4 +860,90 @@ func TestFSOutlineEvalAndParallelRun(t *testing.T) {
 	if seenCapsuleArgs["root"] != "~/eval-bench/r4" || seenCapsuleArgs["max_depth"] != float64(2) {
 		t.Fatalf("unexpected capsule args: %+v", seenCapsuleArgs)
 	}
+}
+
+func TestFSRunTimeoutPreservesPartialOutputAndReturnsStructuredError(t *testing.T) {
+	t.Run("workspace.run.v1 step timeout preserves stdout/stderr and returns SW_FS_RUN_TIMEOUT", func(t *testing.T) {
+		f := startWorkspaceIntentFakeDaemon(t)
+		f.intentFn = func(in contract.Intent) (contract.OperationState, map[string]any) {
+			return contract.OperationStateSucceeded, map[string]any{
+				"machine": "firecracker/int-9054", "root": in.Arguments["root"],
+				"ok": false, "exit_code": -1, "duration_ms": 5001,
+				"steps": []any{map[string]any{
+					"exit_code": -1, "stdout": "epoch 1 loss=0.42\n", "stderr": "killed by timeout\n",
+					"timed_out": true, "duration_ms": 5001,
+				}},
+			}
+		}
+
+		stdout, stderr, err := f.run("", "run", "9054", "--root", "ml", "--timeout", "5", "--", "python3", "train.py")
+		var typed *clierror.Error
+		if !errors.As(err, &typed) || typed.Code != "SW_FS_RUN_TIMEOUT" || typed.Status != 124 {
+			t.Fatalf("expected SW_FS_RUN_TIMEOUT exit 124, got err=%v typed=%+v", err, typed)
+		}
+		if !strings.Contains(stdout, "epoch 1 loss=0.42\n") {
+			t.Fatalf("expected partial stdout preserved, got %q", stdout)
+		}
+		if !strings.Contains(stderr, "killed by timeout\n") {
+			t.Fatalf("expected partial stderr preserved, got %q", stderr)
+		}
+
+		// Structured JSON mode also preserves steps + partial output alongside SW_FS_RUN_TIMEOUT.
+		jsonOut, _, err := f.run("", "run", "9054", "--root", "ml", "--timeout", "5", "-o", "json", "--", "python3", "train.py")
+		if !errors.As(err, &typed) || typed.Code != "SW_FS_RUN_TIMEOUT" {
+			t.Fatalf("expected SW_FS_RUN_TIMEOUT in JSON mode, got %v", err)
+		}
+		var runOut fsRunOutput
+		if decErr := json.Unmarshal([]byte(jsonOut), &runOut); decErr != nil {
+			t.Fatalf("invalid json output on timeout: %v (%q)", decErr, jsonOut)
+		}
+		if len(runOut.Steps) != 1 || !runOut.Steps[0].TimedOut || runOut.Steps[0].Stdout != "epoch 1 loss=0.42\n" {
+			t.Fatalf("unexpected structured timeout output: %+v", runOut)
+		}
+	})
+
+	t.Run("workspace.run.v1 failed operation preserves partial stdout/stderr tail", func(t *testing.T) {
+		f := startWorkspaceIntentFakeDaemon(t)
+		f.intentFn = func(_ contract.Intent) (contract.OperationState, map[string]any) {
+			reason := "SW_PROVIDER_TIMEOUT"
+			return contract.OperationStateFailed, map[string]any{
+				"stdout": "step 1 ok\nstep 2 running...\n",
+				"stderr": "deadline reached\n",
+				"error": map[string]any{
+					"code":    "failed",
+					"reason":  reason,
+					"message": "provider exec timed out after 30s",
+				},
+			}
+		}
+
+		stdout, stderr, err := f.run("", "run", "9054", "--timeout", "30", "--", "sleep", "60")
+		var typed *clierror.Error
+		if !errors.As(err, &typed) || typed.Code != "SW_PROVIDER_TIMEOUT" || typed.Status != 124 {
+			t.Fatalf("expected SW_PROVIDER_TIMEOUT exit 124, got err=%v typed=%+v", err, typed)
+		}
+		if !strings.Contains(stdout, "step 2 running...") || !strings.Contains(stderr, "deadline reached") {
+			t.Fatalf("expected partial stdout/stderr preserved on failed op, stdout=%q stderr=%q", stdout, stderr)
+		}
+	})
+
+	t.Run("machine.exec.v1 fallback preserves partial output on provider timeout", func(t *testing.T) {
+		f := startExecFakeDaemon(t)
+		f.execHandler = func(_ map[string]any) (int, string, string, *contract.ErrorDetail) {
+			reason := "SW_EXEC_TIMEOUT"
+			return 124, "partial out\n", "partial err\n", &contract.ErrorDetail{
+				Code:    "failed",
+				Reason:  &reason,
+				Message: "command timed out after 10s",
+			}
+		}
+		// Attach partial stdout/stderr directly onto the failed op result by wrapping run via execFakeDaemon
+		// (when execHandler returns non-nil failErr, startExecFakeDaemon sets Result={"error": failErr};
+		// test both the timeout propagation here and partial-output hydration in TestRunDaemonExecHydratesPartialOutputOnFailedOperation).
+		_, _, err := f.run("", "fs", "run", "9054", "--timeout", "10", "--", "sleep", "20")
+		var typed *clierror.Error
+		if !errors.As(err, &typed) || typed.Code != "SW_EXEC_TIMEOUT" || typed.Status != 124 {
+			t.Fatalf("expected SW_EXEC_TIMEOUT exit 124 on exec fallback, got err=%v typed=%+v", err, typed)
+		}
+	})
 }

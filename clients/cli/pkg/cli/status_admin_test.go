@@ -61,6 +61,69 @@ func TestStatusReadinessBurnRateAndPeers(t *testing.T) {
 	}
 }
 
+func TestStatusDisplaysCloudProviderConcurrency(t *testing.T) {
+	f := startTwelveVerbFakeDaemon(t)
+	f.views["machines"] = []map[string]any{
+		{"source": "boat", "current": map[string]any{
+			"host": "local", "machine": "boat/worker-1", "provider_instance": "boat", "observed": "running",
+			"fleet": map[string]any{"name": "worker-1", "provider": "boat", "state": "running"},
+		}},
+		{"source": "local", "current": map[string]any{
+			"host": "local", "machine": "firecracker/int-9054", "provider_instance": "local", "observed": "running",
+			"fleet": map[string]any{"name": "int-9054", "provider": "firecracker", "state": "running"},
+		}},
+	}
+	f.views["providers"] = []map[string]any{
+		{"current": map[string]any{
+			"instance": "boat", "kind": "boat", "health": "ok",
+			"economics": map[string]any{
+				"billing_model": "payg",
+				"tiers":         []any{map[string]any{"size": "default", "running_usd_per_hour": 0.14}},
+				"quotas": map[string]any{
+					"active_sandboxes": map[string]any{"used": 3, "limit": 100},
+				},
+			},
+		}},
+		{"current": map[string]any{
+			"instance": "local", "kind": "firecracker", "health": "ok",
+			"economics": map[string]any{"billing_model": "local_free"},
+		}},
+	}
+	f.views["compute-brief"] = []map[string]any{
+		{"current": map[string]any{
+			"host": map[string]any{"band": "cool", "cpu_load_ratio": 0.2, "mem_available_mib": 16384, "active_heavy_jobs": 0},
+			"active_pools": []any{
+				map[string]any{"pool": "daytona", "kind": "daytona", "billing_model": "included_pool", "running": "2/10"},
+			},
+		}},
+	}
+
+	stdout, _, err := f.run(nil, "status")
+	if err != nil {
+		t.Fatalf("status failed: %v", err)
+	}
+	if !strings.Contains(stdout, "Providers: boat: 3/100 running, daytona: 2/10 running") {
+		t.Fatalf("expected cloud provider concurrency summary in status output, got:\n%s", stdout)
+	}
+	if strings.Contains(stdout, "firecracker:") {
+		t.Fatalf("local provider must not appear in cloud concurrency line:\n%s", stdout)
+	}
+
+	jsonOut, _, err := f.run(nil, "status", "-o", "json")
+	if err != nil {
+		t.Fatalf("status -o json failed: %v", err)
+	}
+	var report statusReport
+	if err := json.Unmarshal([]byte(jsonOut), &report); err != nil {
+		t.Fatalf("invalid status json: %v\n%s", err, jsonOut)
+	}
+	if len(report.Providers) != 2 ||
+		report.Providers[0] != (statusProviderConcurrency{Provider: "boat", Kind: "boat", Running: 3, Limit: 100}) ||
+		report.Providers[1] != (statusProviderConcurrency{Provider: "daytona", Kind: "daytona", Running: 2, Limit: 10}) {
+		t.Fatalf("unexpected report.Providers: %+v", report.Providers)
+	}
+}
+
 func TestProviderAllowanceAndAdminClaimSubcommands(t *testing.T) {
 	f := startTwelveVerbFakeDaemon(t)
 	f.views["providers"] = []map[string]any{

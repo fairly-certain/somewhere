@@ -55,6 +55,78 @@ func TestDoctorReadsGuestdVersionAndNormalizesPrefix(t *testing.T) {
 	}
 }
 
+func TestDoctorLabelsCloudWithoutGuestSwAsExecFallbackAndLocalAsMissing(t *testing.T) {
+	f := startTwelveVerbFakeDaemon(t)
+	f.views["machines"] = []map[string]any{
+		{
+			"key": "boat/ml-lab", "source": "boat",
+			"current": map[string]any{
+				"host": "local", "machine": "boat/ml-lab", "provider_instance": "boat",
+				"observed": "running", "guestd_version": "",
+				"fleet": map[string]any{"name": "ml-lab", "provider": "boat", "state": "running"},
+			},
+		},
+		{
+			"key": "daytona/eval-1", "source": "daytona",
+			"current": map[string]any{
+				"host": "local", "machine": "daytona/eval-1", "provider_instance": "daytona",
+				"observed": "running", "guestd_version": "",
+				"fleet": map[string]any{"name": "eval-1", "provider": "daytona", "state": "running"},
+			},
+		},
+		{
+			"key": "boat/with-sw", "source": "boat",
+			"current": map[string]any{
+				"host": "local", "machine": "boat/with-sw", "provider_instance": "boat",
+				"observed": "running", "guestd_version": "somewhere version dev",
+				"fleet": map[string]any{"name": "with-sw", "provider": "boat", "state": "running"},
+			},
+		},
+		{
+			"key": "firecracker/int-9054", "source": "local",
+			"current": map[string]any{
+				"host": "local", "machine": "firecracker/int-9054", "provider_instance": "local",
+				"observed": "running", "guestd_version": "",
+				"fleet": map[string]any{"name": "int-9054", "provider": "firecracker", "state": "running"},
+			},
+		},
+		{
+			"key": "apple/int-9313", "source": "local",
+			"current": map[string]any{
+				"host": "local", "machine": "apple/int-9313", "provider_instance": "local",
+				"observed": "running", "guestd_version": "",
+				"fleet": map[string]any{"name": "int-9313", "provider": "apple", "state": "running"},
+			},
+		},
+	}
+
+	access := daemonAccess{client: newDaemonClient(f.socket)}
+	res, err := collectDaemonDoctor(context.Background(), access, "workstation", "dev", role.Host)
+	if err != nil {
+		t.Fatalf("collectDaemonDoctor: %v", err)
+	}
+	byName := map[string]cliMachineVersion{}
+	for _, m := range res.Machines {
+		byName[m.Name] = m
+	}
+	want := map[string]string{
+		"boat/ml-lab":    "exec-fallback",
+		"daytona/eval-1": "exec-fallback",
+		"boat/with-sw":   "current",
+		"int-9054":       "missing",
+		"int-9313":       "missing",
+	}
+	for name, wantStatus := range want {
+		got, ok := byName[name]
+		if !ok {
+			t.Fatalf("missing machine %q in doctor result: %+v", name, res.Machines)
+		}
+		if got.Status != wantStatus {
+			t.Errorf("machine %q status = %q, want %q (full=%+v)", name, got.Status, wantStatus, got)
+		}
+	}
+}
+
 func TestUpWorkspacePrefersDockerOverFirecrackerAndRefusesMissingExplicitProvider(t *testing.T) {
 	f := startTwelveVerbFakeDaemon(t)
 	f.views["providers"] = []map[string]any{
