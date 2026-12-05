@@ -22,6 +22,16 @@ import {
   SW_META_MANAGED,
   SW_META_OWNER_DAEMON,
   SW_META_REAP_ACTION,
+  DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
+  DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS,
+  DEFAULT_GUEST_EXEC_READY_POLL_MS,
+  DEFAULT_GUEST_EXEC_READY_TIMEOUT_MS,
+  DEFAULT_MAX_CONCURRENT_EXEC_GLOBAL,
+  DEFAULT_MAX_CONCURRENT_EXEC_PER_SANDBOX,
+  ExecConcurrencyGuard,
+  sha256Hex,
+  verifyStagedFile,
+  waitForExecReady,
   FoundResult,
   inferResidencyFromRegion,
   invalidUpstreamEnvelope,
@@ -54,6 +64,7 @@ import {
   type DeleteRequest,
   type EffectContext,
   type Found,
+  type GuestExec,
   type HttpResponse,
   type InventoryPage,
   type InventoryQuery,
@@ -351,11 +362,16 @@ class ExeInstance implements ComputeInstance {
   private tagScopedKey = false;
   private readonly scopedKeyCreatedVms = new Set<string>();
   private readonly metadataByVm = new Map<string, Record<string, string>>();
+  private readonly execGuard: ExecConcurrencyGuard;
+  private readonly guestExecReadyTimeoutMs: number;
+  private readonly guestExecReadyPollMs: number;
+  private readonly guestExecProbeTimeoutSeconds: number;
 
   constructor(
     private readonly instanceId: string,
     private readonly config: ExeConfig,
     private readonly net: Net,
+    runtimeOptions: Required<Omit<ExeProviderOptions, "base">>,
   ) {
     this.defaultCpu = config.cpu ?? 2;
     this.defaultMemGiB = config.memory_gib ?? 8;
@@ -363,6 +379,16 @@ class ExeInstance implements ComputeInstance {
     this.defaultDiskGiB = config.disk_gib ?? 25;
     this.instTag = exeInstanceTag(instanceId);
     this.snapPrefix = exeSnapshotPrefix(instanceId);
+    this.execGuard = new ExecConcurrencyGuard({
+      provider: "exe.dev",
+      instanceId,
+      maxGlobal: runtimeOptions.maxConcurrentExecGlobal,
+      maxPerSandbox: runtimeOptions.maxConcurrentExecPerSandbox,
+      waitMs: runtimeOptions.execSemaphoreWaitMs,
+    });
+    this.guestExecReadyTimeoutMs = runtimeOptions.guestExecReadyTimeoutMs;
+    this.guestExecReadyPollMs = runtimeOptions.guestExecReadyPollMs;
+    this.guestExecProbeTimeoutSeconds = runtimeOptions.guestExecProbeTimeoutSeconds;
   }
 
   async accountIdentity(cx: ReadContext): Promise<AccountIdentity | undefined> {
@@ -649,6 +675,7 @@ class ExeInstance implements ComputeInstance {
           comment,
           tags: appliedCustomTags ? this.buildTags().split(",") : cloned.tags?.length ? cloned.tags : this.configuredTags(),
         };
+        await this.probeIfRunning(resolvedVmName, normalized.status, "create", cx.signal, logicalName);
         return { action: "create", resource: this.toResource(normalized, reqMemGiB * 1024), repeated: cpRes.header("idempotent-replayed") === "true", native: normalized as unknown as JsonValue };
       }
       if (cpRes.status === 409 || parseExeError(cpRes).toLowerCase().includes("already exists")) {
@@ -706,6 +733,7 @@ class ExeInstance implements ComputeInstance {
         comment: created.comment ?? comment,
         tags: created.tags?.length ? created.tags : usedTagFlag ? this.buildTags().split(",") : this.configuredTags(),
       };
+      await this.probeIfRunning(resolvedVmName, normalized.status, "create", cx.signal, logicalName);
       return { action: "create", resource: this.toResource(normalized, reqMemGiB * 1024), repeated: res.header("idempotent-replayed") === "true", native: normalized as unknown as JsonValue };
     }
     if (res.status === 409 || parseExeError(res).toLowerCase().includes("already exists")) {
@@ -821,7 +849,7 @@ class ExeInstance implements ComputeInstance {
       signal: cx.signal,
     });
     if (res.status === 200 || res.status === 201 || res.status === 204) {
-      const updated: ExeVm = { ...found!, status: action === "stop" ? "paused" : "running", generation: (found!.generation ?? 1) + 1 };
+      let finalVm: ExeVm = { ...found!, status: action === "stop" ? "paused" : "running", generation: (found!.generation ?? 1) + 1 };
       try {
         if (res.body.byteLength > 0) {
           const parsed = parseUpstreamJson<{ status?: string; generation?: number; vm?: ExeVm }>(res, {
@@ -831,15 +859,17 @@ class ExeInstance implements ComputeInstance {
             isWrite: false,
           });
           if (parsed.vm) {
-            return { action, resource: this.toResource(parsed.vm), changed: true, repeated: res.header("idempotent-replayed") === "true", native: parsed.vm as unknown as JsonValue };
+            finalVm = parsed.vm;
+          } else {
+            if (parsed.status) finalVm.status = parsed.status;
+            if (typeof parsed.generation === "number") finalVm.generation = parsed.generation;
           }
-          if (parsed.status) updated.status = parsed.status;
-          if (typeof parsed.generation === "number") updated.generation = parsed.generation;
         }
       } catch {
         // Keep optimistic transitioned VM state.
       }
-      return { action, resource: this.toResource(updated), changed: true, repeated: res.header("idempotent-replayed") === "true", native: updated as unknown as JsonValue };
+      await this.probeIfRunning(finalVm.vm_name, finalVm.status, action, cx.signal, target.resource);
+      return { action, resource: this.toResource(finalVm), changed: true, repeated: res.header("idempotent-replayed") === "true", native: finalVm as unknown as JsonValue };
     }
     throw new Refusal(Reason.SW_PROVIDER_FAILED, `${action} ${target.resource} failed (${res.status}): ${parseExeError(res)}`)
       .withAction(action)
@@ -872,18 +902,124 @@ class ExeInstance implements ComputeInstance {
     }
   }
 
-  private async sshExecRaw(vmName: string, shellScript: string, timeoutMs: number, signal?: AbortSignal): Promise<string> {
+  /**
+   * Sends one leaf guest-exec `POST /exec` command (a `ssh <vm> ...` body) under the
+   * exec concurrency guard. Control-plane commands (`new`, `ls`, `rm`, `pause`,
+   * `resume`, `cp`, `share`, `whoami`, `tag`, `comment`) never take a permit.
+   */
+  private async sshExecCommandLeaf(
+    vmName: string,
+    command: string,
+    timeoutMs: number,
+    signal: AbortSignal | undefined,
+    action: string,
+  ): Promise<HttpResponse> {
+    let release: () => void;
+    try {
+      release = await this.execGuard.acquire(vmName, { resource: vmName, action, signal });
+    } catch (err) {
+      // Saturation is a refusal; an abort while queued maps like execApi's transport errors.
+      if (err instanceof Refusal) throw err;
+      throw new OutcomeUnknown(action, err instanceof Error ? err.message : String(err));
+    }
+    try {
+      return await this.execApi(action, command, { timeoutMs, signal });
+    } finally {
+      release();
+    }
+  }
+
+  /** Leaf `ssh <vm> 'echo <b64> | base64 -d | sh'` exec of a raw shell script. */
+  private async sshExecLeaf(
+    vmName: string,
+    shellScript: string,
+    timeoutMs: number,
+    signal: AbortSignal | undefined,
+    action: string,
+    httpTimeoutMs?: number,
+  ): Promise<HttpResponse> {
     const scriptB64 = Buffer.from(shellScript, "utf8").toString("base64");
-    const res = await this.execApi("run", `ssh ${vmName} 'echo ${scriptB64} | base64 -d | sh'`, {
-      timeoutMs: Math.max(timeoutMs + 30_000, 60_000),
+    return this.sshExecCommandLeaf(
+      vmName,
+      `ssh ${vmName} 'echo ${scriptB64} | base64 -d | sh'`,
+      httpTimeoutMs ?? Math.max(timeoutMs + 30_000, 60_000),
       signal,
-    });
+      action,
+    );
+  }
+
+  private async sshExecRaw(vmName: string, shellScript: string, timeoutMs: number, signal?: AbortSignal): Promise<string> {
+    const res = await this.sshExecLeaf(vmName, shellScript, timeoutMs, signal, "run");
     if (res.status !== 200) {
       throw new Refusal(Reason.SW_PROVIDER_FAILED, `exe.dev ssh ${vmName} failed (${res.status}): ${parseExeError(res)}`)
         .withAction("run")
         .withResource(vmName);
     }
     return res.text();
+  }
+
+  /**
+   * A {@link GuestExec} over the SSH channel: wraps one command in the same framed
+   * script style as {@link finishRun} so a real exit status, stdout and stderr are
+   * recovered. A paused VM surfaces as `not_running` so readiness probes retry.
+   */
+  private guestExec(vmName: string): GuestExec {
+    return async (command, options) => {
+      const marker = options.tag.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 12) || "exec";
+      const script = [
+        `D=$(mktemp -d /tmp/fgexe.XXXXXX)`,
+        `trap 'rm -rf "$D"' EXIT`,
+        `( ${command} ) > "$D/out" 2> "$D/err"; RC=$?`,
+        `printf '<<FG_OUT_S_${marker}>>'; base64 < "$D/out" | tr -d '\\n'; printf '<<FG_OUT_E_${marker}>>'`,
+        `printf '<<FG_ERR_S_${marker}>>'; base64 < "$D/err" | tr -d '\\n'; printf '<<FG_ERR_E_${marker}>>'`,
+        `printf '<<FG_EXIT_${marker}:%d>>' "$RC"`,
+      ].join("; ");
+      const res = await this.sshExecLeaf(vmName, script, options.timeoutSeconds * 1000, options.signal, "exec", options.httpTimeoutMs);
+      if (res.status === 409) {
+        return { kind: "not_running", state: State.stopped() };
+      }
+      if (res.status !== 200) {
+        throw new Refusal(Reason.SW_PROVIDER_FAILED, `exe.dev ssh ${vmName} failed (${res.status}): ${parseExeError(res)}`)
+          .withAction("exec")
+          .withResource(vmName);
+      }
+      const parsed = parseFramedExeOutput(res.text(), marker);
+      if (!parsed.framed) {
+        throw new OutcomeUnknown("exec", `exe.dev SSH exec on ${vmName} returned an unframed response without an exit marker`);
+      }
+      return {
+        kind: "ran",
+        exitCode: parsed.exitCode ?? -1,
+        stdout: parsed.stdout.toString("utf8"),
+        stderr: parsed.stderr.toString("utf8"),
+      };
+    };
+  }
+
+  /** Probes the guest exec channel with `/bin/true` before reporting `state=running`. */
+  private async probeExecReady(vmName: string, action: string, signal: AbortSignal | undefined, resource: string): Promise<void> {
+    await waitForExecReady({
+      exec: this.guestExec(vmName),
+      resource,
+      action,
+      signal,
+      timeoutMs: this.guestExecReadyTimeoutMs,
+      pollMs: this.guestExecReadyPollMs,
+      probeTimeoutSeconds: this.guestExecProbeTimeoutSeconds,
+    });
+  }
+
+  /** Probes only when the settled state is running; never on stopped/paused results. */
+  private async probeIfRunning(
+    vmName: string,
+    status: string | undefined,
+    action: string,
+    signal: AbortSignal | undefined,
+    resource: string,
+  ): Promise<void> {
+    if (mapExeState(status).kind === "running") {
+      await this.probeExecReady(vmName, action, signal, resource);
+    }
   }
 
   async run(cx: EffectContext, request: RunRequest, output: RunOutputWriter): Promise<RanResult> {
@@ -952,10 +1088,13 @@ class ExeInstance implements ComputeInstance {
         return this.finishRun(vmName, script, marker, request.timeoutMs, output, cx.signal);
       }
 
-      // Stage large binary stdin in 8-way parallel single-encoded 45 KiB chunks.
+      // Stage large binary stdin in parallel single-encoded 45 KiB chunks, then
+      // assemble and verify the joined file. Chunk concurrency is capped at the
+      // per-sandbox exec bound so staging can never self-refuse or deadlock.
       const safeKey = cx.key.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 16) || "stdin";
       stagedPath = `/tmp/fgexe-in-${safeKey}.bin`;
       const stagedDir = `/tmp/fgexe-in-${safeKey}.d`;
+      const stageConcurrency = Math.min(STAGE_STDIN_CONCURRENCY, this.execGuard.maxPerSandbox);
       const chunks: Array<{ partPath: string; b64: string }> = [];
       for (let off = 0, idx = 0; off < request.stdin.byteLength; off += STAGE_STDIN_CHUNK_BYTES, idx++) {
         chunks.push({
@@ -966,13 +1105,19 @@ class ExeInstance implements ComputeInstance {
       await this.sshExecRaw(vmName, `rm -rf ${shellQuote(stagedDir)} ${shellQuote(stagedPath)} && mkdir -p ${shellQuote(stagedDir)}`, 30_000, cx.signal);
       try {
         let next = 0;
-        const workers = Array.from({ length: Math.min(STAGE_STDIN_CONCURRENCY, chunks.length) }, async () => {
+        const workers = Array.from({ length: Math.min(stageConcurrency, chunks.length) }, async () => {
           while (true) {
             if (cx.signal?.aborted) throw new OutcomeUnknown("run", "stdin staging aborted");
             const cur = next++;
             if (cur >= chunks.length) return;
             const item = chunks[cur]!;
-            const res = await this.execApi("run", `ssh ${vmName} 'printf %s ${item.b64} | base64 -d > ${item.partPath}'`, { timeoutMs: 60_000, signal: cx.signal });
+            const res = await this.sshExecCommandLeaf(
+              vmName,
+              `ssh ${vmName} 'printf %s ${item.b64} | base64 -d > ${item.partPath}'`,
+              60_000,
+              cx.signal,
+              "run",
+            );
             if (res.status !== 200) {
               throw new Refusal(Reason.SW_PROVIDER_FAILED, `exe.dev ssh ${vmName} stdin chunk ${cur} failed (${res.status}): ${parseExeError(res)}`)
                 .withAction("run")
@@ -981,7 +1126,17 @@ class ExeInstance implements ComputeInstance {
           }
         });
         await Promise.all(workers);
-        await this.sshExecRaw(vmName, `LC_ALL=C cat ${shellQuote(stagedDir)}/p* > ${shellQuote(stagedPath)} && rm -rf ${shellQuote(stagedDir)}`, 60_000, cx.signal);
+        const verdict = await verifyStagedFile({
+          exec: this.guestExec(vmName),
+          resource: vmName,
+          signal: cx.signal,
+          remotePath: stagedPath,
+          stagedDir,
+          expectedBytes: request.stdin.byteLength,
+          expectedSha256: sha256Hex(request.stdin),
+          label: "forge-exe",
+        });
+        if (verdict.kind === "not_running") return Ran.notRunning(verdict.state);
       } catch (err) {
         await this.sshExecRaw(vmName, `rm -rf ${shellQuote(stagedDir)} ${shellQuote(stagedPath)}`, 15_000).catch(() => {});
         throw err;
@@ -1171,6 +1326,7 @@ class ExeInstance implements ComputeInstance {
       tags: appliedCustomTags ? this.buildTags().split(",") : restored.tags?.length ? restored.tags : this.configuredTags(),
       generation: replaceExisting ? (replaceExisting.generation ?? 1) + 1 : (restored.generation ?? 1),
     };
+    await this.probeIfRunning(resolvedVmName, normalized.status, "restore", cx.signal, logicalName);
     return { action: "restore", capture: request.capture, resource: this.toResource(normalized), repeated: cpRes.header("idempotent-replayed") === "true", native: normalized as unknown as JsonValue };
   }
 
@@ -1359,8 +1515,35 @@ class ExeInstance implements ComputeInstance {
   }
 }
 
-export function createExeProvider(options?: { base?: string }): ComputeProviderApp<ExeConfig, ExeInstance> {
+export interface ExeProviderOptions {
+  base?: string;
+  /** In-flight guest execs allowed across the whole instance. */
+  maxConcurrentExecGlobal?: number;
+  /** In-flight guest execs allowed against one VM. Defaults to at least `STAGE_STDIN_CONCURRENCY`. */
+  maxConcurrentExecPerSandbox?: number;
+  /** Longest one guest exec queues for both permits before `SW_PROVIDER_RATE_LIMITED`. */
+  execSemaphoreWaitMs?: number;
+  /** Total budget for the guest exec readiness probe loop. */
+  guestExecReadyTimeoutMs?: number;
+  /** Delay before the second readiness probe. */
+  guestExecReadyPollMs?: number;
+  /** Guest-side timeout of one readiness probe. */
+  guestExecProbeTimeoutSeconds?: number;
+}
+
+export function createExeProvider(options?: ExeProviderOptions): ComputeProviderApp<ExeConfig, ExeInstance> {
   const base = (options?.base ?? DEFAULT_EXE_BASE).replace(/\/+$/, "");
+  const maxConcurrentExecPerSandbox =
+    options?.maxConcurrentExecPerSandbox ??
+    Math.max(DEFAULT_MAX_CONCURRENT_EXEC_PER_SANDBOX, STAGE_STDIN_CONCURRENCY);
+  const runtimeOptions: Required<Omit<ExeProviderOptions, "base">> = {
+    maxConcurrentExecGlobal: options?.maxConcurrentExecGlobal ?? DEFAULT_MAX_CONCURRENT_EXEC_GLOBAL,
+    maxConcurrentExecPerSandbox,
+    execSemaphoreWaitMs: options?.execSemaphoreWaitMs ?? DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
+    guestExecReadyTimeoutMs: options?.guestExecReadyTimeoutMs ?? DEFAULT_GUEST_EXEC_READY_TIMEOUT_MS,
+    guestExecReadyPollMs: options?.guestExecReadyPollMs ?? DEFAULT_GUEST_EXEC_READY_POLL_MS,
+    guestExecProbeTimeoutSeconds: options?.guestExecProbeTimeoutSeconds ?? DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS,
+  };
   return defineComputeProvider<ExeConfig, ExeInstance>({
     kind: "exe",
     package: { bundle: "sw-kind-exe", version: "0.1.0", publisher: "forge" },
@@ -1393,7 +1576,7 @@ export function createExeProvider(options?: { base?: string }): ComputeProviderA
       inFlight: 4,
     },
     configure(config, setup) {
-      return new ExeInstance(setup.instance, config ?? {}, setup.net);
+      return new ExeInstance(setup.instance, config ?? {}, setup.net, runtimeOptions);
     },
   });
 }
