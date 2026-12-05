@@ -1008,7 +1008,7 @@ describe("provider-daytona manifest, routing, and economics", () => {
 
     let execAttempts = 0;
     const fakeNet = {
-      async http(dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+      async http(dest: string, req: { method: string; path: string; json?: { command?: string } }): Promise<HttpResponse> {
         if (dest === "daytona-api") {
           if (req.method === "GET" && req.path === "/sandbox") return jsonResp(200, { items: [] });
           if (req.method === "POST" && req.path === "/sandbox") {
@@ -1026,6 +1026,8 @@ describe("provider-daytona manifest, routing, and economics", () => {
           }
         }
         if (dest === "daytona-toolbox-eu" && req.method === "POST" && req.path === "/sb-evc-run/process/execute") {
+          // allocate() probes the exec channel with /bin/true before reporting running; not a run() attempt.
+          if (req.json?.command === "/bin/true") return jsonResp(200, { exitCode: 0, result: "" });
           execAttempts++;
           if (execAttempts === 1) {
             // Force cache miss retry through resolveTarget(false) -> listSandboxes() -> getSandbox(cachedId).

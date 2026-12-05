@@ -12,8 +12,18 @@ import {
   admitRestoreInto,
   admitVerb,
   buildForgeMetadata,
+  buildStagedStdinRunCommand,
+  DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
+  DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS,
+  DEFAULT_GUEST_EXEC_READY_POLL_MS,
+  DEFAULT_GUEST_EXEC_READY_TIMEOUT_MS,
+  DEFAULT_MAX_CONCURRENT_EXEC_GLOBAL,
+  DEFAULT_MAX_CONCURRENT_EXEC_PER_SANDBOX,
+  DEFAULT_STAGE_STDIN_CONCURRENCY,
   defaultLookupByAttempt,
   defineComputeProvider,
+  EventualConsistencyCache,
+  ExecConcurrencyGuard,
   fetchOperationState,
   fetchWithEtag,
   cleanMetadata,
@@ -35,9 +45,12 @@ import {
   requireExitStatus,
   shellQuote,
   sleepAbortable,
+  stageStdinVerified,
   State,
   verbStartsFrom,
+  waitForExecReady,
   type AccountIdentity,
+  type Action,
   type AllocateContext,
   type AllocateRequest,
   type AllocationReceipt,
@@ -49,6 +62,7 @@ import {
   type DeleteRequest,
   type EffectContext,
   type Found,
+  type GuestExec,
   type HttpResponse,
   type InventoryPage,
   type InventoryQuery,
@@ -89,6 +103,7 @@ const DEFAULT_DELETE_RETRY_AFTER_POLLS = 10;
 
 export const INLINE_STDIN_MAX_BYTES = 32 * 1024;
 export const STAGE_STDIN_CHUNK_BYTES = 32 * 1024;
+const STDIN_STAGE_LABEL = "forge-daytona";
 
 export type DaytonaSize = "small" | "medium" | "large";
 
@@ -212,6 +227,39 @@ function sandboxToResource(sb: DaytonaSandbox, defaultMemMiB: number, address?: 
   };
 }
 
+/** Runtime tuning for one provider process; tests pass small values. */
+export interface DaytonaRuntimeOptions {
+  pollIntervalMs?: number;
+  deleteWaitTimeoutMs?: number;
+  deleteRetryAfterPolls?: number;
+  /** In-flight toolbox execs allowed across the instance. */
+  maxConcurrentExecGlobal?: number;
+  /** In-flight toolbox execs allowed against one sandbox. */
+  maxConcurrentExecPerSandbox?: number;
+  /** Longest time one exec queues for its permits before `SW_PROVIDER_RATE_LIMITED`. */
+  execSemaphoreWaitMs?: number;
+  /** Budget of the `/bin/true` readiness probe loop before reporting `running`. */
+  guestExecReadyTimeoutMs?: number;
+  guestExecReadyPollMs?: number;
+  guestExecProbeTimeoutSeconds?: number;
+}
+
+interface ToolboxExecResult {
+  exitCode: number;
+  result: string;
+  stdout?: string;
+  stderr?: string;
+}
+
+interface SandboxLookupContext {
+  signal: AbortSignal | undefined;
+  isWrite: boolean;
+  action: string;
+}
+
+/** Toolbox answers that mean the sandbox's exec channel is not up yet. */
+const TOOLBOX_NOT_RUNNING = /\bnot\s+(?:running|started|ready)\b|\bis\s+(?:stopped|starting|pending|creating)\b/i;
+
 class DaytonaInstance implements ComputeInstance {
   readonly defaultTtlSeconds: number;
   private readonly defaultMemMiB: number;
@@ -219,23 +267,53 @@ class DaytonaInstance implements ComputeInstance {
   private readonly pollIntervalMs: number;
   private readonly deleteWaitTimeoutMs: number;
   private readonly deleteRetryAfterPolls: number;
+  private readonly guestExecReadyTimeoutMs: number;
+  private readonly guestExecReadyPollMs: number;
+  private readonly guestExecProbeTimeoutSeconds: number;
+  private readonly execGuard: ExecConcurrencyGuard;
+  /** Name -> {id, toolbox destination} for sandboxes last seen running; a subset of `sandboxCache`. */
   private readonly runningCache = new Map<string, { id: string; dest: string }>();
-  private readonly knownIdByName = new Map<string, string>();
-  private readonly knownLabelsById = new Map<string, Record<string, string>>();
+  private readonly sandboxCache: EventualConsistencyCache<DaytonaSandbox, SandboxLookupContext>;
 
   constructor(
     private readonly instanceId: string,
     private readonly config: DaytonaConfig,
     private readonly net: Net,
     private readonly apiBase: string,
-    timing?: { pollIntervalMs?: number; deleteWaitTimeoutMs?: number; deleteRetryAfterPolls?: number },
+    runtime?: DaytonaRuntimeOptions,
   ) {
     this.defaultSize = config.size ?? "small";
     this.defaultMemMiB = Math.round((config.memory_gib ?? DAYTONA_TIERS[this.defaultSize].memory_gib) * 1024);
     this.defaultTtlSeconds = (config.auto_stop_minutes ?? DEFAULT_AUTO_STOP_MINUTES) * 60;
-    this.pollIntervalMs = timing?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
-    this.deleteWaitTimeoutMs = timing?.deleteWaitTimeoutMs ?? DEFAULT_DELETE_WAIT_TIMEOUT_MS;
-    this.deleteRetryAfterPolls = timing?.deleteRetryAfterPolls ?? DEFAULT_DELETE_RETRY_AFTER_POLLS;
+    this.pollIntervalMs = runtime?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    this.deleteWaitTimeoutMs = runtime?.deleteWaitTimeoutMs ?? DEFAULT_DELETE_WAIT_TIMEOUT_MS;
+    this.deleteRetryAfterPolls = runtime?.deleteRetryAfterPolls ?? DEFAULT_DELETE_RETRY_AFTER_POLLS;
+    this.guestExecReadyTimeoutMs = runtime?.guestExecReadyTimeoutMs ?? DEFAULT_GUEST_EXEC_READY_TIMEOUT_MS;
+    this.guestExecReadyPollMs = runtime?.guestExecReadyPollMs ?? DEFAULT_GUEST_EXEC_READY_POLL_MS;
+    this.guestExecProbeTimeoutSeconds = runtime?.guestExecProbeTimeoutSeconds ?? DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS;
+    this.execGuard = new ExecConcurrencyGuard({
+      provider: "Daytona",
+      instanceId,
+      maxGlobal: runtime?.maxConcurrentExecGlobal ?? DEFAULT_MAX_CONCURRENT_EXEC_GLOBAL,
+      maxPerSandbox: runtime?.maxConcurrentExecPerSandbox ?? DEFAULT_MAX_CONCURRENT_EXEC_PER_SANDBOX,
+      waitMs: runtime?.execSemaphoreWaitMs ?? DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
+    });
+    this.sandboxCache = new EventualConsistencyCache<DaytonaSandbox, SandboxLookupContext>({
+      idOf: (sb) => sb.id,
+      nameOf: sandboxForgeName,
+      labelsOf: (sb) => sb.labels,
+      withLabels: (sb, labels) => {
+        sb.labels = labels;
+        return sb;
+      },
+      fetchById: (id, lookup) =>
+        lookup.isWrite
+          ? orUnknown(lookup.action, () => this.getSandbox(id, lookup.signal, lookup))
+          : this.getSandbox(id, lookup.signal, lookup),
+      isGone: (sb) => isDestroyedState(sb.state),
+      accept: (sb) => this.isOwnedSandbox(sb),
+      nameLabel: NAME_LABEL,
+    });
   }
 
   async accountIdentity(cx: ReadContext): Promise<AccountIdentity | undefined> {
@@ -295,46 +373,29 @@ class DaytonaInstance implements ComputeInstance {
 
   private cacheSandbox(sb: DaytonaSandbox): void {
     const name = sandboxForgeName(sb);
-    if (isDestroyedState(sb.state)) {
-      this.forgetSandbox(name, sb.id);
-      return;
-    }
-    this.knownIdByName.set(name, sb.id);
-    if (sb.labels && Object.keys(sb.labels).length > 0) {
-      this.knownLabelsById.set(sb.id, { ...sb.labels });
-    }
-    if (mapDaytonaState(sb.state).kind === "running") {
+    this.sandboxCache.remember(sb);
+    if (!isDestroyedState(sb.state) && mapDaytonaState(sb.state).kind === "running") {
       this.runningCache.set(name, { id: sb.id, dest: selectToolboxDestination(sb, this.config.region) });
     } else {
       this.runningCache.delete(name);
+      this.pruneRunningCache();
     }
   }
 
   private forgetSandbox(name?: string, id?: string): void {
-    if (name) {
-      this.runningCache.delete(name);
-      this.knownIdByName.delete(name);
-    }
-    if (id) {
-      this.knownLabelsById.delete(id);
-      for (const [k, v] of this.knownIdByName) {
-        if (v === id) {
-          this.knownIdByName.delete(k);
-          this.runningCache.delete(k);
-        }
-      }
+    this.sandboxCache.forget(name, id);
+    this.pruneRunningCache();
+  }
+
+  /** Drops running entries whose name the cache no longer maps to the same id. */
+  private pruneRunningCache(): void {
+    for (const [name, entry] of this.runningCache) {
+      if (this.sandboxCache.idForName(name) !== entry.id) this.runningCache.delete(name);
     }
   }
 
   private hydrateSandbox(sb: DaytonaSandbox, fallbackName?: string): DaytonaSandbox {
-    const cachedLabels = this.knownLabelsById.get(sb.id);
-    if (cachedLabels) {
-      sb.labels = { ...cachedLabels, ...(sb.labels ?? {}) };
-    }
-    if (fallbackName && !sb.labels?.[NAME_LABEL]) {
-      sb.labels = { ...(sb.labels ?? {}), [NAME_LABEL]: fallbackName };
-    }
-    return sb;
+    return this.sandboxCache.hydrate(sb, fallbackName);
   }
 
   private async lookupCachedSandboxByName(
@@ -342,25 +403,8 @@ class DaytonaInstance implements ComputeInstance {
     signal: AbortSignal | undefined,
     opts: { isWrite: boolean; action: string },
   ): Promise<DaytonaSandbox | undefined> {
-    const cachedId = this.knownIdByName.get(name) ?? this.runningCache.get(name)?.id;
-    if (!cachedId) return undefined;
-    const direct = opts.isWrite
-      ? await orUnknown(opts.action, () => this.getSandbox(cachedId, signal, opts))
-      : await this.getSandbox(cachedId, signal, opts);
-    if (!direct || isDestroyedState(direct.state)) {
-      this.forgetSandbox(name, cachedId);
-      return undefined;
-    }
-    this.hydrateSandbox(direct, name);
-    if (!this.isOwnedSandbox(direct)) {
-      this.forgetSandbox(name, cachedId);
-      return undefined;
-    }
-    if (sandboxForgeName(direct) !== name) {
-      this.runningCache.delete(name);
-      this.knownIdByName.delete(name);
-      return undefined;
-    }
+    const direct = await this.sandboxCache.resolveByName(name, { signal, ...opts });
+    if (!direct) this.pruneRunningCache();
     return direct;
   }
 
@@ -623,6 +667,7 @@ class DaytonaInstance implements ComputeInstance {
         }
         const settled = await this.waitSettled(byKey, cx.signal);
         this.cacheSandbox(settled);
+        await this.ensureExecReady(settled, "create", cx.signal);
         const { resource, native } = this.enrich(settled, await this.exposeConfiguredPorts(settled, cx.signal));
         return { action: "create", resource, repeated: true, native };
       }
@@ -681,6 +726,7 @@ class DaytonaInstance implements ComputeInstance {
       const settled = await this.waitSettled(created, cx.signal);
       settled.labels = { ...labels, ...(settled.labels ?? {}) };
       this.cacheSandbox(settled);
+      await this.ensureExecReady(settled, "create", cx.signal);
       const { resource, native } = this.enrich(settled, await this.exposeConfiguredPorts(settled, cx.signal));
       return { action: "create", resource, repeated: res.header("idempotent-replayed") === "true", native };
     }
@@ -831,6 +877,7 @@ class DaytonaInstance implements ComputeInstance {
     const desired: "running" | "stopped" = action === "start" ? "running" : "stopped";
     if (curState.kind === desired) {
       this.cacheSandbox(found!);
+      if (desired === "running") await this.ensureExecReady(found!, action, cx.signal);
       const { resource, native } = this.enrich(found!, desired === "running" ? await this.exposeConfiguredPorts(found!, cx.signal) : []);
       return { action, resource, changed: false, repeated: false, native };
     }
@@ -855,6 +902,7 @@ class DaytonaInstance implements ComputeInstance {
       const settled = await this.waitState(raw.sandbox ?? (raw.id ? (raw as DaytonaSandbox) : found!), desired, cx.signal);
       this.hydrateSandbox(settled, target.resource);
       this.cacheSandbox(settled);
+      if (desired === "running") await this.ensureExecReady(settled, action, cx.signal);
       const { resource, native } = this.enrich(settled, desired === "running" ? await this.exposeConfiguredPorts(settled, cx.signal) : []);
       return { action, resource, changed: true, repeated: res.header("idempotent-replayed") === "true", native };
     }
@@ -882,14 +930,24 @@ class DaytonaInstance implements ComputeInstance {
     timeoutSec: number,
     signal?: AbortSignal,
     machineName?: string,
-  ): Promise<{ exitCode: number; result: string; stdout?: string; stderr?: string }> {
+    httpTimeoutMs?: number,
+  ): Promise<ToolboxExecResult> {
+    const resource = machineName ?? sandboxId;
+    let release: () => void;
+    try {
+      // The permit covers only the leaf toolbox call; callers never hold one across another exec.
+      release = await this.execGuard.acquire(sandboxId, { signal, resource, action: "exec" });
+    } catch (err) {
+      if (err instanceof Refusal) throw err;
+      throw new OutcomeUnknown("exec", err instanceof Error ? err.message : String(err));
+    }
     let res: HttpResponse;
     try {
       res = await this.net.http(dest, {
         method: "POST",
         path: `/${encodeURIComponent(sandboxId)}/process/execute`,
         json: { command, timeout: timeoutSec },
-        timeoutMs: Math.max(30_000, (timeoutSec + 15) * 1000),
+        timeoutMs: httpTimeoutMs ?? Math.max(30_000, (timeoutSec + 15) * 1000),
         signal,
       });
     } catch (err) {
@@ -899,6 +957,8 @@ class DaytonaInstance implements ComputeInstance {
           .withResource(machineName ?? sandboxId);
       }
       throw new OutcomeUnknown("exec", err instanceof Error ? err.message : String(err));
+    } finally {
+      release();
     }
     if (res.status === 401 || res.status === 403) {
       throw mapUpstreamHttpError(res, {
@@ -952,6 +1012,68 @@ class DaytonaInstance implements ComputeInstance {
     return { exitCode, result: body.result ?? "", stdout: body.stdout, stderr: body.stderr };
   }
 
+  /**
+   * Adapts {@link execToolbox} to the SDK's {@link GuestExec}. Daytona's toolbox may
+   * merge both streams into `result`; it stands in for stdout, and for stderr on a
+   * non-zero exit so diagnostics survive. With `mapNotRunning`, a toolbox HTTP error
+   * saying the sandbox is not running or not ready answers `not_running`.
+   */
+  private guestExec(
+    dest: string,
+    sandboxId: string,
+    machineName: string,
+    opts?: { mapNotRunning?: boolean },
+  ): GuestExec {
+    return async (command, options) => {
+      let ran: ToolboxExecResult;
+      try {
+        ran = await this.execToolbox(
+          dest,
+          sandboxId,
+          command,
+          options.timeoutSeconds,
+          options.signal,
+          machineName,
+          options.httpTimeoutMs,
+        );
+      } catch (err) {
+        if (
+          opts?.mapNotRunning &&
+          err instanceof OutcomeUnknown &&
+          (err as OutcomeUnknown & { httpStatus?: number }).httpStatus !== undefined &&
+          TOOLBOX_NOT_RUNNING.test(err.message)
+        ) {
+          return { kind: "not_running", state: State.moving("toolbox not ready") };
+        }
+        throw err;
+      }
+      return {
+        kind: "ran",
+        exitCode: ran.exitCode,
+        stdout: ran.stdout ?? ran.result,
+        stderr: ran.stderr ?? (ran.exitCode !== 0 ? ran.result : ""),
+      };
+    };
+  }
+
+  /**
+   * Proves the toolbox exec channel answers before a verb reports `running`. A no-op
+   * for any other state. Budget exhaustion throws `OutcomeUnknown(action, ...)`.
+   */
+  private async ensureExecReady(sb: DaytonaSandbox, action: Action, signal?: AbortSignal): Promise<void> {
+    if (isDestroyedState(sb.state) || mapDaytonaState(sb.state).kind !== "running") return;
+    const name = sandboxForgeName(sb);
+    await waitForExecReady({
+      exec: this.guestExec(selectToolboxDestination(sb, this.config.region), sb.id, name, { mapNotRunning: true }),
+      resource: name,
+      action,
+      signal,
+      timeoutMs: this.guestExecReadyTimeoutMs,
+      pollMs: this.guestExecReadyPollMs,
+      probeTimeoutSeconds: this.guestExecProbeTimeoutSeconds,
+    });
+  }
+
   async run(cx: EffectContext, request: RunRequest, output: RunOutputWriter): Promise<RanResult> {
     const resolveTarget = async (allowCache: boolean): Promise<{ id: string; dest: string; fromCache: boolean } | RanResult> => {
       if (allowCache) {
@@ -994,23 +1116,25 @@ class DaytonaInstance implements ComputeInstance {
         const b64 = Buffer.from(request.stdin).toString("base64");
         cmd = `printf '%s' '${b64}' | base64 -d | { ${cmd}; }`;
       } else {
-        const keyHash = createHash("sha256").update(`${this.instanceId}\0${cx.key}`).digest("hex").slice(0, 16);
-        const tmpPath = `/tmp/forge-stdin-${keyHash}`;
-        const wantSha = createHash("sha256").update(request.stdin).digest("hex");
-        for (let off = 0, part = 0; off < request.stdin.byteLength; off += STAGE_STDIN_CHUNK_BYTES, part++) {
-          const slice = request.stdin.subarray(off, Math.min(request.stdin.byteLength, off + STAGE_STDIN_CHUNK_BYTES));
-          const b64 = Buffer.from(slice).toString("base64");
-          const stRes = await this.execToolbox(
-            dest,
-            sandboxId,
-            `printf '%s' '${b64}' | base64 -d ${part === 0 ? ">" : ">>"} ${shellQuote(tmpPath)}`,
-            60,
-            cx.signal,
-            request.machine,
-          );
-          if (stRes.exitCode !== 0) throw new OutcomeUnknown("exec", `stdin chunk ${part} failed (exit ${stRes.exitCode})`);
-        }
-        cmd = `t=${shellQuote(tmpPath)}; got=$(sha256sum "$t" | awk '{print $1}'); if [ "$got" != '${wantSha}' ]; then rm -f "$t"; echo "forge-daytona: stdin checksum mismatch" >&2; exit 125; fi; { ${cmd}; } < "$t"; rc=$?; rm -f "$t"; exit $rc`;
+        const staged = await stageStdinVerified({
+          exec: this.guestExec(dest, sandboxId, request.machine),
+          stdin: request.stdin,
+          instanceId: this.instanceId,
+          key: cx.key,
+          resource: request.machine,
+          label: STDIN_STAGE_LABEL,
+          signal: cx.signal,
+          chunkBytes: STAGE_STDIN_CHUNK_BYTES,
+          concurrency: Math.min(DEFAULT_STAGE_STDIN_CONCURRENCY, this.execGuard.maxPerSandbox),
+        });
+        if (staged.kind === "not_running") return Ran.notRunning(staged.state);
+        cmd = buildStagedStdinRunCommand({
+          remotePath: staged.remotePath,
+          sha256: staged.digest,
+          command: cmd,
+          label: STDIN_STAGE_LABEL,
+          mismatchText: "stdin checksum mismatch",
+        });
       }
     }
 
@@ -1023,7 +1147,7 @@ class DaytonaInstance implements ComputeInstance {
       `rm -f ${outFile} ${errFile}; exit $__rc`;
 
     const timeoutSec = Math.max(1, Math.ceil(request.timeoutMs / 1000));
-    let ran: { exitCode: number; result: string; stdout?: string; stderr?: string };
+    let ran: ToolboxExecResult;
     try {
       ran = await this.execToolbox(dest, sandboxId, wrapped, timeoutSec, cx.signal, request.machine);
     } catch (err) {
@@ -1182,6 +1306,7 @@ class DaytonaInstance implements ComputeInstance {
       const byKey = sandboxes.find((sb) => readAttempt(sb.labels) === cx.key);
       if (byKey) {
         this.cacheSandbox(byKey);
+        await this.ensureExecReady(byKey, "restore", cx.signal);
         return { action: "restore", capture: request.capture, resource: sandboxToResource(byKey, this.defaultMemMiB), repeated: true, native: byKey as unknown as JsonValue };
       }
       const existing = sandboxes.find((sb) => sandboxForgeName(sb) === targetName);
@@ -1223,6 +1348,7 @@ class DaytonaInstance implements ComputeInstance {
       const settled = await this.waitSettled(created, cx.signal);
       settled.labels = { ...labels, ...(settled.labels ?? {}) };
       this.cacheSandbox(settled);
+      await this.ensureExecReady(settled, "restore", cx.signal);
       const { resource, native } = this.enrich(settled, await this.exposeConfiguredPorts(settled, cx.signal));
       return { action: "restore", capture: request.capture, resource, repeated: res.header("idempotent-replayed") === "true", native };
     }
@@ -1439,21 +1565,26 @@ class DaytonaInstance implements ComputeInstance {
   }
 }
 
-export function createDaytonaProvider(options?: {
-  apiBase?: string;
-  toolboxEuBase?: string;
-  toolboxUsBase?: string;
-  pollIntervalMs?: number;
-  deleteWaitTimeoutMs?: number;
-  deleteRetryAfterPolls?: number;
-}): ComputeProviderApp<DaytonaConfig, DaytonaInstance> {
+export function createDaytonaProvider(
+  options?: {
+    apiBase?: string;
+    toolboxEuBase?: string;
+    toolboxUsBase?: string;
+  } & DaytonaRuntimeOptions,
+): ComputeProviderApp<DaytonaConfig, DaytonaInstance> {
   const apiBase = (options?.apiBase ?? DEFAULT_DAYTONA_API_BASE).replace(/\/+$/, "");
   const toolboxEuBase = (options?.toolboxEuBase ?? DEFAULT_DAYTONA_TOOLBOX_EU_BASE).replace(/\/+$/, "");
   const toolboxUsBase = (options?.toolboxUsBase ?? DEFAULT_DAYTONA_TOOLBOX_US_BASE).replace(/\/+$/, "");
-  const timing = {
+  const runtime: DaytonaRuntimeOptions = {
     pollIntervalMs: options?.pollIntervalMs,
     deleteWaitTimeoutMs: options?.deleteWaitTimeoutMs,
     deleteRetryAfterPolls: options?.deleteRetryAfterPolls,
+    maxConcurrentExecGlobal: options?.maxConcurrentExecGlobal,
+    maxConcurrentExecPerSandbox: options?.maxConcurrentExecPerSandbox,
+    execSemaphoreWaitMs: options?.execSemaphoreWaitMs,
+    guestExecReadyTimeoutMs: options?.guestExecReadyTimeoutMs,
+    guestExecReadyPollMs: options?.guestExecReadyPollMs,
+    guestExecProbeTimeoutSeconds: options?.guestExecProbeTimeoutSeconds,
   };
 
   return defineComputeProvider<DaytonaConfig, DaytonaInstance>({
@@ -1491,7 +1622,7 @@ export function createDaytonaProvider(options?: {
       inFlight: 4,
     },
     configure(config, setup) {
-      return new DaytonaInstance(setup.instance, config ?? {}, setup.net, apiBase, timing);
+      return new DaytonaInstance(setup.instance, config ?? {}, setup.net, apiBase, runtime);
     },
   });
 }
