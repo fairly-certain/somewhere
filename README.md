@@ -23,7 +23,14 @@ installer="$(mktemp)" &&
 
 If the installer reports that the binaries are outside your PATH, run its printed `export PATH` command in the current shell.
 
-On Linux, Docker needs a configured instance, a digest-pinned workspace image and working Bubblewrap confinement. See [local Docker setup](docs/machines/linux-host.md#local-docker).
+Install and start the local `swd` user service once (which detects and bootstraps your local Apple container, Firecracker, or Docker runtime automatically):
+
+```sh
+sw daemon install
+sw doctor
+```
+
+On Linux with Docker, ensure Bubblewrap (`bwrap`) confinement is available. See [local Docker setup](docs/machines/linux-host.md#local-docker).
 
 Start an isolated environment from inside a repository:
 
