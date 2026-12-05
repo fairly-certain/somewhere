@@ -19,6 +19,7 @@ const (
 	viewComputeBrief = "compute-brief"
 	strategySync     = "sync"
 	strategyOverlay  = "overlay"
+	strategyNone     = "none"
 )
 
 type hostPressure struct {

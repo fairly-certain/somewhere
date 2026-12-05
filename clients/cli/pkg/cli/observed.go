@@ -320,11 +320,11 @@ var openTerminal = func() (io.ReadCloser, bool) {
 // which saves an always reply's approval in its own saved approvals.
 func askInTerminal(cmd *cobra.Command, client daemonClient, op contract.Operation, attempt string) error {
 	if isNonInteractiveCmd(cmd) {
-		return errAskPending(op, attempt)
+		return errAskPending(op, attempt, hintContextFor(cmd, client))
 	}
 	tty, ok := openTerminal()
 	if !ok {
-		return errAskPending(op, attempt)
+		return errAskPending(op, attempt, hintContextFor(cmd, client))
 	}
 	defer func() { _ = tty.Close() }()
 	stderr := cmd.ErrOrStderr()

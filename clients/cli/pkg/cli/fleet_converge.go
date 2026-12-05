@@ -403,7 +403,7 @@ func submitAndFollowFleetIntent(
 	}
 	settled, err := access.client.followAnsweringPlan(ctx, op.ID, authority, entry, func(waiting contract.Operation, attempt string, interaction *contract.Interaction) error {
 		if interaction != nil {
-			return errAskPending(waiting, attempt)
+			return errAskPending(waiting, attempt, hintContextFor(cmd, access.client))
 		}
 		return askInTerminal(cmd, access.client, waiting, attempt)
 	})

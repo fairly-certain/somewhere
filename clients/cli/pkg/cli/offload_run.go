@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -51,7 +52,11 @@ func newOffloadRunCommand(options *globalOptions, daemon daemonPaths, commandRun
 			if err != nil {
 				return printRefusal(cmd, options.format, err)
 			}
-			effectiveStrategy := strings.TrimSpace(strategy)
+			checkedStrategy, err := validateOffloadStrategy(strategy)
+			if err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+			effectiveStrategy := checkedStrategy
 			if forceOverlay {
 				effectiveStrategy = strategyOverlay
 			} else if effectiveStrategy == "" {
@@ -109,7 +114,7 @@ func newOffloadRunCommand(options *globalOptions, daemon daemonPaths, commandRun
 	cmd.Flags().StringVar(&mode, "mode", "", "Routing mode: auto, local, or remote")
 	cmd.Flags().StringVar(&instance, "instance", "", "Explicit provider instance override")
 	if !forceOverlay {
-		cmd.Flags().StringVar(&strategy, "strategy", "", "Sync strategy: sync or overlay")
+		cmd.Flags().StringVar(&strategy, "strategy", "", "Sync strategy: sync, overlay, or none")
 	}
 	cmd.Flags().StringVar(&repoDir, "repo-dir", "", "Checkout directory inside the sandbox")
 	cmd.Flags().StringVar(&manifestPath, "manifest", "", "Explicit path to .somewhere/workloads.yaml")
@@ -268,6 +273,17 @@ func executeOffloadRun(cmd *cobra.Command, daemon daemonPaths, r runner.Runner, 
 		return out, nil
 	}
 
+	// offload.run.v1 allocates and tears down ephemeral remote sandboxes inside swd
+	// without a client upload phase, so executing a command inside an unbound local
+	// Git checkout with strategy=sync (or overlay) would run in an empty sandbox.
+	// Detect that case before submitting offload.run.v1 and fail fast with
+	// SW_OFFLOAD_SYNC_REQUIRED pointing to `sw dev up/run/down` (or `--strategy none`).
+	repoRoot, inGitRepo := "", false
+	needsLocalSyncCheck := len(p.command) > 0 && req.BoundTarget == "" && p.strategy != strategyNone && p.mode != "local"
+	if needsLocalSyncCheck {
+		repoRoot, inGitRepo = detectLocalGitRepo(cmd.Context(), r)
+	}
+
 	allowPayg := p.allowPayg
 	if !allowPayg {
 		advice, err := callComputeAdvise(cmd, daemon, req)
@@ -280,6 +296,28 @@ func executeOffloadRun(cmd *cobra.Command, daemon daemonPaths, r runner.Runner, 
 				return offloadRunResult{}, clierror.New("SW_OFFLOAD_APPROVAL_REQUIRED", fmt.Sprintf("pay-as-you-go offload to %s requires approval", advice.Instance))
 			}
 			allowPayg = true
+		}
+		if inGitRepo && (advice.Decision == "remote" || advice.Decision == "ask_approval") {
+			inst := orDefault(p.instance, advice.Instance)
+			return offloadRunResult{}, errOffloadSyncRequired(inst, repoRoot, p.strategy, p.command)
+		}
+	} else if inGitRepo {
+		if p.mode == "remote" || p.instance != "" {
+			inst := p.instance
+			if inst == "" {
+				if advice, err := callComputeAdvise(cmd, daemon, req); err == nil {
+					inst = advice.Instance
+				}
+			}
+			return offloadRunResult{}, errOffloadSyncRequired(inst, repoRoot, p.strategy, p.command)
+		}
+		advice, err := callComputeAdvise(cmd, daemon, req)
+		if err != nil {
+			return offloadRunResult{}, err
+		}
+		if advice.Decision == "remote" || advice.Decision == "ask_approval" {
+			inst := orDefault(p.instance, advice.Instance)
+			return offloadRunResult{}, errOffloadSyncRequired(inst, repoRoot, p.strategy, p.command)
 		}
 	}
 
@@ -307,6 +345,64 @@ func executeOffloadRun(cmd *cobra.Command, daemon daemonPaths, r runner.Runner, 
 	return res, nil
 }
 
+func detectLocalGitRepo(ctx context.Context, r runner.Runner) (string, bool) {
+	if r == nil {
+		r = runner.ExecRunner{}
+	}
+	res, err := r.Run(ctx, runner.Command{Name: "git", Args: []string{"rev-parse", "--show-toplevel"}})
+	if err != nil {
+		return "", false
+	}
+	root := strings.TrimSpace(string(res.Stdout))
+	return root, root != ""
+}
+
+func shellArgForHint(value string) string {
+	if value == "" {
+		return "''"
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		safe := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '_' || c == '-' || c == '.' || c == '/' || c == ':' || c == '=' || c == '+'
+		if !safe {
+			return shellQuote(value)
+		}
+	}
+	return value
+}
+
+func formatShellArgsForHint(argv []string) string {
+	parts := make([]string, len(argv))
+	for i, arg := range argv {
+		parts[i] = shellArgForHint(arg)
+	}
+	return strings.Join(parts, " ")
+}
+
+func errOffloadSyncRequired(instance, repoRoot, strategy string, command []string) error {
+	inst := strings.TrimSpace(instance)
+	targetDesc := "an ephemeral remote sandbox"
+	if inst != "" {
+		targetDesc = fmt.Sprintf("an ephemeral %s sandbox", inst)
+	}
+	cmdText := formatShellArgsForHint(command)
+	var devCmd string
+	if inst != "" {
+		devCmd = fmt.Sprintf("sw dev up --provider %s && sw dev run -- %s && sw dev down", shellArgForHint(inst), cmdText)
+	} else {
+		devCmd = fmt.Sprintf("sw dev up && sw dev run -- %s && sw dev down", cmdText)
+	}
+	return clierror.New(
+		"SW_OFFLOAD_SYNC_REQUIRED",
+		fmt.Sprintf("%s does not upload local repository files from %s into %s (planned strategy=%s)", capability.OffloadRunV1, repoRoot, targetDesc, strategy),
+	).WithHint(
+		fmt.Sprintf("Sync and run in a remote dev sandbox instead: `%s` (or pass `--strategy none` if the command needs no local files).", devCmd),
+	).WithSuggestions(devCmd)
+}
+
 func renderOffloadDryRun(w io.Writer, res offloadRunResult, ctxName string, unboundNonDefault bool) error {
 	ctxLabel := strings.TrimSpace(ctxName)
 	if ctxLabel == "" {
@@ -329,6 +425,20 @@ func renderOffloadDryRun(w io.Writer, res offloadRunResult, ctxName string, unbo
 		suffix,
 	); err != nil {
 		return err
+	}
+	if res.Decision == "remote" && res.Strategy != strategyNone && strings.HasSuffix(res.Target, "/offload-ephemeral") {
+		providerFlag := ""
+		if strings.TrimSpace(res.Instance) != "" {
+			providerFlag = " --provider " + shellArgForHint(res.Instance)
+		}
+		if _, err := fmt.Fprintf(
+			w,
+			"note: ephemeral %s does not upload local files; for local checkouts use 'sw dev up%s && sw dev run -- <cmd> && sw dev down' (or pass --strategy none)\n",
+			capability.OffloadRunV1,
+			providerFlag,
+		); err != nil {
+			return err
+		}
 	}
 	if unboundNonDefault {
 		_, err := fmt.Fprintf(

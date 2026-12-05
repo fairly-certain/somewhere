@@ -35,6 +35,7 @@ func newOperationCommand(options *globalOptions, daemon daemonPaths) *cobra.Comm
 func newOperationFollow(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	return &cobra.Command{
 		Use:         "follow <operation>",
+		Aliases:     []string{"watch"},
 		Short:       "Follow a running swd Operation until it settles",
 		Args:        cobra.ExactArgs(1),
 		Annotations: map[string]string{streamsAnnotation: "true"},
@@ -238,15 +239,19 @@ func (c daemonClient) pendingFor(ctx context.Context, id string) (decisionRow, b
 }
 
 func newOperationAnswer(options *globalOptions, daemon daemonPaths) *cobra.Command {
-	var once, always, reject bool
+	var once, always, reject, wait bool
 	var attempt string
 	command := &cobra.Command{
-		Use: "answer <operation> --once|--always|--reject", Short: "Answer the ask an Operation waits on in the decisions queue: allow it once, allow it always, or reject it", Args: cobra.ExactArgs(1),
+		Use:         "answer <operation> --once|--always|--reject",
+		Annotations: map[string]string{streamsAnnotation: "true"},
+		Short:       "Answer the ask an Operation waits on in the decisions queue: allow it once, allow it always, or reject it",
+		Args:        cobra.ExactArgs(1),
 		Long: `Sends kernel.operation.answer.v1 to an Operation waiting on a Decision's ask, keyed by the attempt it answers,
 which by default is the open attempt its row in the decisions View names. --once allows this Intent, --always allows it
 and saves the approval the ask offers in the daemon's saved approvals, so the next identical Intent runs without asking,
 also after a restart, and --reject fails it. Only the person the ask is addressed to may answer it. An answer to an
-interaction's code request is not sent from here: the code would stay in the shell's history.`,
+interaction's code request is not sent from here: the code would stay in the shell's history. --wait follows the
+Operation (and any descendant asks) until it settles, and with -o jsonl prints its journal entries as they arrive.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			reply := ""
 			for _, choice := range []struct {
@@ -287,6 +292,32 @@ interaction's code request is not sent from here: the code would stay in the she
 			if reply == "always" && found && row.SavePattern != nil {
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Saving the approval %s\n", *row.SavePattern)
 			}
+			if wait && !terminal(op.State) {
+				authority, authErr := access.client.authority(ctx)
+				if authErr != nil {
+					return printRefusal(cmd, options.format, refusedAt(authErr))
+				}
+				op, err = followWithTwoStageInterrupt(
+					ctx,
+					cmd,
+					access.client,
+					id,
+					authority,
+					streamEntries(cmd, options.format),
+					func(waiting contract.Operation, nextAttempt string, interaction *contract.Interaction) error {
+						if interaction == nil {
+							return askInTerminal(cmd, access.client, waiting, nextAttempt)
+						}
+						return answerInteractionInTerminal(cmd, access.client, waiting, nextAttempt, interaction)
+					},
+				)
+				if err != nil {
+					return printRefusal(cmd, options.format, refusedAt(err))
+				}
+				if options.format == output.JSONL {
+					return nil
+				}
+			}
 			if reply == "reject" {
 				return renderOperationRecord(cmd, options, op)
 			}
@@ -297,6 +328,7 @@ interaction's code request is not sent from here: the code would stay in the she
 	command.Flags().BoolVar(&always, "always", false, "Allow it and save the approval the ask offers")
 	command.Flags().BoolVar(&reject, "reject", false, "Refuse it: the Operation fails")
 	command.Flags().StringVar(&attempt, "attempt", "", "The attempt to answer, such as attempt-2; by default the open one the decisions View names")
+	command.Flags().BoolVar(&wait, "wait", false, "Follow the Operation (and any descendant asks) until it settles")
 	return command
 }
 

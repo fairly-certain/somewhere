@@ -85,7 +85,7 @@ func (c daemonClient) diagnoseTerminalAbsence(ctx context.Context, opID string) 
 				}
 			}
 		}
-		return errAskPending(targetOp, attempt)
+		return errAskPending(targetOp, attempt, hintContextFor(nil, c))
 	}
 	if terminal(fetched.State) && fetched.State != contract.OperationStateSucceeded {
 		return operationFailureError(fetched)

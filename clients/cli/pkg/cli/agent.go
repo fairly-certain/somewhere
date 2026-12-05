@@ -125,7 +125,7 @@ func holdGrant(cmd *cobra.Command, client daemonClient, op contract.Operation) (
 				}
 				_, attempt, _ := strings.Cut(rest, "/")
 				if asked[attempt] {
-					return op, errAskPending(op, attempt)
+					return op, errAskPending(op, attempt, hintContextFor(cmd, client))
 				}
 				asked[attempt] = true
 				if err := askInTerminal(cmd, client, op, attempt); err != nil {

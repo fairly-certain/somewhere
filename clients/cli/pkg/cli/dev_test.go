@@ -581,3 +581,147 @@ func TestDevUpRollsBackSandboxOnInitialSyncFailure(t *testing.T) {
 		t.Fatalf("dev state file must not be written when initial sync fails (statErr=%v)", statErr)
 	}
 }
+
+func TestDevDefaultProviderFallback(t *testing.T) {
+	boolPtr := func(v bool) *bool { return &v }
+	floatPtr := func(v float64) *float64 { return &v }
+	makeRow := func(instance, kind string, health contract.ProviderRowHealth, model contract.ProviderEconomicsBillingModel, rate float64, canStart *bool, catalogOnly *bool) contract.ProviderRow {
+		tiers := []contract.PriceTier{{Size: "default", RunningUsdPerHour: rate}}
+		return contract.ProviderRow{
+			Instance:    instance,
+			Kind:        kind,
+			Health:      health,
+			CatalogOnly: catalogOnly,
+			Economics: &contract.ProviderEconomics{
+				BillingModel: model,
+				Tiers:        &tiers,
+				Quotas:       &contract.ProviderQuotas{CanStart: canStart},
+			},
+		}
+	}
+
+	t.Run("prefers healthy boat-dev when configured", func(t *testing.T) {
+		rows := []contract.ProviderRow{
+			makeRow("exe", "exe", contract.ProviderRowHealthOk, contract.ProviderEconomicsBillingModelIncludedPool, 0.0, nil, nil),
+			makeRow("boat", "boat", contract.ProviderRowHealthOk, contract.ProviderEconomicsBillingModelIncludedPool, 0.036, nil, nil),
+			makeRow("boat-dev", "boat", contract.ProviderRowHealthOk, contract.ProviderEconomicsBillingModelIncludedPool, 0.036, nil, nil),
+		}
+		if got := selectDevDefaultProvider(rows); got != "boat-dev" {
+			t.Fatalf("selectDevDefaultProvider = %q, want boat-dev", got)
+		}
+	})
+
+	t.Run("falls back to cheapest healthy included_pool when boat-dev is absent", func(t *testing.T) {
+		rows := []contract.ProviderRow{
+			makeRow("local", "firecracker", contract.ProviderRowHealthOk, contract.ProviderEconomicsBillingModelLocalFree, 0.0, nil, nil),
+			makeRow("modal", "modal", contract.ProviderRowHealthOk, contract.ProviderEconomicsBillingModelPayg, 0.010, nil, nil),
+			makeRow("boat-big", "boat", contract.ProviderRowHealthOk, contract.ProviderEconomicsBillingModelIncludedPool, 0.144, nil, nil),
+			makeRow("boat", "boat", contract.ProviderRowHealthOk, contract.ProviderEconomicsBillingModelIncludedPool, 0.036, nil, nil),
+		}
+		if got := selectDevDefaultProvider(rows); got != "boat" {
+			t.Fatalf("selectDevDefaultProvider = %q, want boat", got)
+		}
+	})
+
+	t.Run("skips unhealthy, blocked, catalog-only, and exhausted pools", func(t *testing.T) {
+		exhausted := makeRow("boat-empty", "boat", contract.ProviderRowHealthOk, contract.ProviderEconomicsBillingModelIncludedPool, 0.010, nil, nil)
+		exhausted.Economics.Allowance = &contract.ProviderAllowance{
+			IncludedTotalUsd:     floatPtr(20.0),
+			IncludedRemainingUsd: floatPtr(0.0),
+		}
+		rows := []contract.ProviderRow{
+			makeRow("boat-dev", "boat", contract.ProviderRowHealthUnavailable, contract.ProviderEconomicsBillingModelIncludedPool, 0.036, nil, nil),
+			makeRow("exe-blocked", "exe", contract.ProviderRowHealthOk, contract.ProviderEconomicsBillingModelIncludedPool, 0.0, boolPtr(false), nil),
+			makeRow("exe-catalog", "exe", contract.ProviderRowHealthOk, contract.ProviderEconomicsBillingModelIncludedPool, 0.0, nil, boolPtr(true)),
+			exhausted,
+			makeRow("boat", "boat", contract.ProviderRowHealthOk, contract.ProviderEconomicsBillingModelIncludedPool, 0.036, boolPtr(true), nil),
+		}
+		if got := selectDevDefaultProvider(rows); got != "boat" {
+			t.Fatalf("selectDevDefaultProvider = %q, want boat", got)
+		}
+	})
+
+	t.Run("falls back to devDefaultProvider when no included_pool is available", func(t *testing.T) {
+		rows := []contract.ProviderRow{
+			makeRow("local", "firecracker", contract.ProviderRowHealthOk, contract.ProviderEconomicsBillingModelLocalFree, 0.0, nil, nil),
+			makeRow("modal", "modal", contract.ProviderRowHealthOk, contract.ProviderEconomicsBillingModelPayg, 0.010, nil, nil),
+		}
+		if got := selectDevDefaultProvider(rows); got != devDefaultProvider {
+			t.Fatalf("selectDevDefaultProvider = %q, want %q", got, devDefaultProvider)
+		}
+	})
+
+	t.Run("dev up resolves cheapest healthy included_pool from providers view and forwards context", func(t *testing.T) {
+		repoDir, _ := initDevTestRepo(t)
+		t.Chdir(repoDir)
+
+		f := setupDevExecFakeForged(t)
+		var seenContextHeader string
+		f.extraHandler = func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method == http.MethodGet && r.URL.Path == "/v1/views/providers" {
+				seenContextHeader = r.Header.Get(contextHTTPHeader)
+				f.write(w, http.StatusOK, map[string]any{
+					"contract_version": 8,
+					"view":             "providers",
+					"cursor":           f.authority + ":1:1",
+					"coverage":         []any{},
+					"rows": []any{
+						map[string]any{
+							"key": "local",
+							"current": map[string]any{
+								"instance": "local",
+								"kind":     "firecracker",
+								"health":   "ok",
+								"economics": map[string]any{
+									"billing_model": "local_free",
+								},
+							},
+						},
+						map[string]any{
+							"key": "boat-big",
+							"current": map[string]any{
+								"instance": "boat-big",
+								"kind":     "boat",
+								"health":   "ok",
+								"economics": map[string]any{
+									"billing_model": "included_pool",
+									"tiers":         []any{map[string]any{"size": "default", "running_usd_per_hour": 0.144}},
+								},
+							},
+						},
+						map[string]any{
+							"key": "boat",
+							"current": map[string]any{
+								"instance": "boat",
+								"kind":     "boat",
+								"health":   "ok",
+								"economics": map[string]any{
+									"billing_model": "included_pool",
+									"tiers":         []any{map[string]any{"size": "default", "running_usd_per_hour": 0.036}},
+								},
+							},
+						},
+					},
+					"omissions": map[string]any{"rows": 0},
+				})
+				return true
+			}
+			return false
+		}
+
+		stdout, stderr, err := runCLIWithFake(t, f, &devHybridRunner{}, "--context", "custom", "dev", "up", "--name", "auto-box", "--dry-run", "-o", "json")
+		if err != nil {
+			t.Fatalf("dev up --dry-run failed: %v\nstderr=%s", err, stderr)
+		}
+		var upRes devUpResult
+		if err := json.Unmarshal([]byte(stdout), &upRes); err != nil {
+			t.Fatalf("unmarshal devUpResult: %v\n%s", err, stdout)
+		}
+		if upRes.Provider != "boat" || upRes.Target != "boat/auto-box" {
+			t.Fatalf("expected fallback to boat/auto-box, got %+v", upRes)
+		}
+		if seenContextHeader != "custom" {
+			t.Fatalf("expected %s=custom when querying providers view, got %q", contextHTTPHeader, seenContextHeader)
+		}
+	})
+}

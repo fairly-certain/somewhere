@@ -7,15 +7,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/fairly-certain/somewhere/clients/cli/internal/edgeio"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 	"github.com/spf13/cobra"
 )
@@ -334,6 +337,89 @@ func syncFilesOverDaemon(ctx context.Context, access daemonAccess, localHost, ta
 		return summary, clierror.New("SW_DEV_SYNC_FAILED", fmt.Sprintf("remote sync extraction failed (exit %d): %s", res.Status, strings.TrimSpace(res.Stderr)))
 	}
 	return summary, nil
+}
+
+func isStartableProviderRow(row contract.ProviderRow) bool {
+	if strings.TrimSpace(row.Instance) == "" {
+		return false
+	}
+	if row.CatalogOnly != nil && *row.CatalogOnly {
+		return false
+	}
+	if row.Health != contract.ProviderRowHealthOk {
+		return false
+	}
+	if row.Economics != nil && row.Economics.Quotas != nil && row.Economics.Quotas.CanStart != nil && !*row.Economics.Quotas.CanStart {
+		return false
+	}
+	return true
+}
+
+func isIncludedPoolExhausted(row contract.ProviderRow) bool {
+	if row.Economics == nil || row.Economics.Allowance == nil {
+		return false
+	}
+	a := row.Economics.Allowance
+	return a.IncludedTotalUsd != nil && *a.IncludedTotalUsd > 0 && a.IncludedRemainingUsd != nil && *a.IncludedRemainingUsd <= 0
+}
+
+// selectDevDefaultProvider prefers devDefaultProvider ("boat-dev") when configured and
+// healthy; otherwise it falls back to the cheapest healthy included_pool instance
+// (for example "boat" or "exe") so `sw dev up` works out of the box without forcing
+// callers to guess instance names.
+func selectDevDefaultProvider(rows []contract.ProviderRow) string {
+	for _, row := range rows {
+		if row.Instance == devDefaultProvider && isStartableProviderRow(row) && !isIncludedPoolExhausted(row) {
+			return devDefaultProvider
+		}
+	}
+	var candidates []contract.ProviderRow
+	for _, row := range rows {
+		if !isStartableProviderRow(row) {
+			continue
+		}
+		if row.Economics == nil || row.Economics.BillingModel != contract.ProviderEconomicsBillingModelIncludedPool {
+			continue
+		}
+		if isIncludedPoolExhausted(row) {
+			continue
+		}
+		candidates = append(candidates, row)
+	}
+	if len(candidates) == 0 {
+		return devDefaultProvider
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		rateI, knownI := providerHourlyRateKnown(candidates[i])
+		rateJ, knownJ := providerHourlyRateKnown(candidates[j])
+		if knownI != knownJ {
+			return knownI
+		}
+		if knownI && math.Abs(rateI-rateJ) > 1e-9 {
+			return rateI < rateJ
+		}
+		if candidates[i].Primary != candidates[j].Primary {
+			return candidates[i].Primary
+		}
+		return candidates[i].Instance < candidates[j].Instance
+	})
+	return candidates[0].Instance
+}
+
+// resolveDevDefaultProvider reads the daemon's providers View (read-only, context-scoped)
+// and resolves the default provider for `sw dev up`, falling back to devDefaultProvider
+// if the daemon or providers View is unavailable.
+func resolveDevDefaultProvider(cmd *cobra.Command, daemon daemonPaths) string {
+	ctx := context.Background()
+	if cmd != nil && cmd.Context() != nil {
+		ctx = cmd.Context()
+	}
+	access := daemonAccess{client: daemon.clientForCmd(cmd)}
+	rows, err := readProviderRows(ctx, access)
+	if err != nil || len(rows) == 0 {
+		return devDefaultProvider
+	}
+	return selectDevDefaultProvider(rows)
 }
 
 func deleteMachineViaDaemon(cmd *cobra.Command, daemon daemonPaths, target string) error {

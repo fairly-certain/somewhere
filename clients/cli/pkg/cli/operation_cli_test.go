@@ -1,14 +1,21 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
+	"net/http"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
 )
 
 // A refusal prints its message once. Under -o json, yaml or jsonl the operation commands
@@ -154,4 +161,246 @@ func TestOperationIntentUsesWriteSafeDaemonUnavailableHint(t *testing.T) {
 	if !strings.Contains(err.Error(), "same Intent key") {
 		t.Fatalf("expected write-safe 'same Intent key' hint, got:\n%v", err)
 	}
+}
+
+func TestOperationFollowWatchAlias(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "sw-api.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const opID = "op_01JBQ8M7A4C6E8G0J274N6Q8W1"
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/daemon", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"view": "daemon", "cursor": "dmn_1:1:1",
+			"arguments": map[string]string{"daemon": "dmn_1"},
+			"rows":      []any{map[string]any{"current": map[string]any{"daemon": "dmn_1", "epoch": 1}}},
+		})
+	})
+	mux.HandleFunc("GET /v1/views/decisions", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"view": "decisions", "cursor": "dmn_1:1:1", "rows": []any{}})
+	})
+	var calls atomic.Int32
+	mux.HandleFunc("GET /v1/operations/{id}", func(w http.ResponseWriter, r *http.Request) {
+		state := contract.OperationStateRunning
+		if calls.Add(1) >= 2 {
+			state = contract.OperationStateSucceeded
+		}
+		_ = json.NewEncoder(w).Encode(contract.Operation{
+			ID:         r.PathValue("id"),
+			Capability: capability.OffloadRunV1,
+			State:      state,
+		})
+	})
+	mux.HandleFunc("GET /v1/operations/{id}/events", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "id: dmn_1:1:2\nevent: settled\ndata: {\"kind\":\"settled\",\"state\":\"succeeded\"}\n\n")
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	var out, errOut bytes.Buffer
+	root := NewRootCommand(Dependencies{
+		Out:          &out,
+		ErrOut:       &errOut,
+		DaemonSocket: sock,
+		IntentDir:    filepath.Join(dir, "intents"),
+	})
+	root.SetArgs([]string{"operation", "watch", opID, "-o", "json"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("sw operation watch failed: %v\nstderr=%s", err, errOut.String())
+	}
+	var op contract.Operation
+	if err := json.Unmarshal(out.Bytes(), &op); err != nil || op.ID != opID || op.State != contract.OperationStateSucceeded {
+		t.Fatalf("unexpected operation watch output: %+v raw=%q err=%v", op, out.String(), err)
+	}
+}
+
+func TestOperationAnswerWaitFollowsAndSurfacesDescendantChildAsks(t *testing.T) {
+	const parentID = "op_01JBQ8M7A4C6E8G0J274N6Q8P9"
+	const childID = "op_01JBQ8M7A4C6E8G0J274N6Q8C9"
+
+	setupTreeServer := func(t *testing.T) (sock, intents string, answeredOps *[]string) {
+		t.Helper()
+		dir := t.TempDir()
+		sock = filepath.Join(dir, "sw-api.sock")
+		intents = filepath.Join(dir, "intents")
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parentAnswered, childAnswered atomic.Bool
+		var answered []string
+		answeredOps = &answered
+
+		schemaDoc := map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"reply": map[string]any{"type": "string"}},
+		}
+		schemaDigest, _ := kernel.DigestOf(schemaDoc)
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /v1/daemon", func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"view": "daemon", "cursor": "dmn_1:1:1",
+				"arguments": map[string]string{"daemon": "dmn_1"},
+				"rows":      []any{map[string]any{"current": map[string]any{"daemon": "dmn_1", "epoch": 1}}},
+			})
+		})
+		mux.HandleFunc("GET /v1/views/registry", func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"view": "registry", "cursor": "dmn_1:1:1",
+				"rows": []any{map[string]any{
+					"capability": kernel.CapabilityAnswer,
+					"schema_in":  string(schemaDigest),
+					"schema_out": string(schemaDigest),
+				}},
+			})
+		})
+		mux.HandleFunc("GET /v1/views/decisions", func(w http.ResponseWriter, _ *http.Request) {
+			rows := []any{}
+			if !parentAnswered.Load() {
+				rows = append(rows, map[string]any{
+					"operation":  parentID,
+					"tree_root":  parentID,
+					"action":     capability.OffloadRunV1,
+					"summary":    "allow offload.run.v1",
+					"answer_key": "attempt-parent-1",
+					"replies":    []string{"once", "reject"},
+				})
+			} else if !childAnswered.Load() {
+				rows = append(rows, map[string]any{
+					"operation":  childID,
+					"tree_root":  parentID,
+					"action":     capability.PlacementApplyV1,
+					"summary":    "allow child placement.apply.v1",
+					"answer_key": "attempt-child-1",
+					"replies":    []string{"once", "reject"},
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"view": "decisions", "cursor": "dmn_1:1:2", "rows": rows})
+		})
+		mux.HandleFunc("POST /v1/operations/{id}/intents", func(w http.ResponseWriter, r *http.Request) {
+			id := r.PathValue("id")
+			var in contract.Intent
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			answered = append(answered, id+":"+in.Key)
+			switch id {
+			case parentID:
+				parentAnswered.Store(true)
+				_ = json.NewEncoder(w).Encode(contract.Operation{
+					ID:         parentID,
+					Capability: capability.OffloadRunV1,
+					State:      contract.OperationStateRunning,
+				})
+			case childID:
+				childAnswered.Store(true)
+				_ = json.NewEncoder(w).Encode(contract.Operation{
+					ID:         childID,
+					Capability: capability.PlacementApplyV1,
+					State:      contract.OperationStateSucceeded,
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		mux.HandleFunc("GET /v1/operations/{id}", func(w http.ResponseWriter, r *http.Request) {
+			id := r.PathValue("id")
+			switch id {
+			case parentID:
+				state := contract.OperationStateWaiting
+				if childAnswered.Load() {
+					state = contract.OperationStateSucceeded
+				}
+				_ = json.NewEncoder(w).Encode(contract.Operation{
+					ID:         parentID,
+					Capability: capability.OffloadRunV1,
+					State:      state,
+				})
+			case childID:
+				state := contract.OperationStateWaiting
+				if childAnswered.Load() {
+					state = contract.OperationStateSucceeded
+				}
+				_ = json.NewEncoder(w).Encode(contract.Operation{
+					ID:         childID,
+					Capability: capability.PlacementApplyV1,
+					State:      state,
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		mux.HandleFunc("GET /v1/operations/{id}/events", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+			if childAnswered.Load() {
+				_, _ = io.WriteString(w, "id: dmn_1:1:4\nevent: settled\ndata: {\"kind\":\"settled\",\"state\":\"succeeded\"}\n\n")
+				if fl != nil {
+					fl.Flush()
+				}
+				return
+			}
+			// Parent blocks waiting on child approval until childAnswered is true.
+			<-r.Context().Done()
+		})
+		srv := &http.Server{Handler: mux}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() { _ = srv.Close() })
+		return sock, intents, answeredOps
+	}
+
+	t.Run("interactive --wait answers descendant child ask and settles", func(t *testing.T) {
+		restore := openTerminal
+		t.Cleanup(func() { openTerminal = restore })
+		openTerminal = func() (io.ReadCloser, bool) { return io.NopCloser(strings.NewReader("y\n")), true }
+
+		sock, intents, answeredOps := setupTreeServer(t)
+		var out, errOut bytes.Buffer
+		root := NewRootCommand(Dependencies{
+			Out:          &out,
+			ErrOut:       &errOut,
+			DaemonSocket: sock,
+			IntentDir:    intents,
+		})
+		root.SetArgs([]string{"operation", "answer", parentID, "--once", "--wait", "-o", "json"})
+		if err := root.Execute(); err != nil {
+			t.Fatalf("operation answer --wait interactive failed: %v\nstderr=%s", err, errOut.String())
+		}
+		var settled contract.Operation
+		if err := json.Unmarshal(out.Bytes(), &settled); err != nil || settled.State != contract.OperationStateSucceeded {
+			t.Fatalf("expected settled succeeded parent, got %+v raw=%q err=%v", settled, out.String(), err)
+		}
+		if len(*answeredOps) != 2 || (*answeredOps)[0] != parentID+":attempt-parent-1" || (*answeredOps)[1] != childID+":attempt-child-1" {
+			t.Fatalf("expected parent then child answered, got %v", *answeredOps)
+		}
+	})
+
+	t.Run("non-interactive --wait surfaces child ask instead of stalling", func(t *testing.T) {
+		oldGrace := askPendingGraceWait
+		askPendingGraceWait = 10 * time.Millisecond
+		t.Cleanup(func() { askPendingGraceWait = oldGrace })
+
+		sock, intents, _ := setupTreeServer(t)
+		var out, errOut bytes.Buffer
+		root := NewRootCommand(Dependencies{
+			Out:          &out,
+			ErrOut:       &errOut,
+			DaemonSocket: sock,
+			IntentDir:    intents,
+		})
+		root.SetArgs([]string{"--non-interactive", "operation", "answer", parentID, "--once", "--wait"})
+		err := root.Execute()
+		if errorCode(err) != "SW_APPROVAL_REQUIRED" {
+			t.Fatalf("expected SW_APPROVAL_REQUIRED for descendant child ask, got %v", err)
+		}
+		if !strings.Contains(err.Error(), childID) || !strings.Contains(err.Error(), "attempt-child-1") {
+			t.Fatalf("expected child op %s and attempt-child-1 in error, got: %v", childID, err)
+		}
+	})
 }

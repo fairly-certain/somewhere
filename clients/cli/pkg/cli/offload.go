@@ -307,6 +307,16 @@ func validateOffloadMode(mode string) (string, error) {
 	}
 }
 
+func validateOffloadStrategy(strategy string) (string, error) {
+	trimmed := strings.TrimSpace(strategy)
+	switch trimmed {
+	case "", strategySync, strategyOverlay, strategyNone:
+		return trimmed, nil
+	default:
+		return "", clierror.New("SW_USAGE", fmt.Sprintf("invalid --strategy %q (expected sync, overlay, or none)", strategy))
+	}
+}
+
 func buildAdviseRequest(ctx context.Context, r runner.Runner, workload string, command []string, spec workloadSpec, mode, instance, strategy, residency string, shards int, allowPayg bool, budget *float64) offloadAdviseRequest {
 	cmdHead := sanitizeCommandHead(command)
 	if cmdHead == "" {
@@ -404,7 +414,7 @@ func newOffloadAdviseCommand(options *globalOptions, daemon daemonPaths, command
 	}
 	cmd.Flags().StringVar(&mode, "mode", "", "Routing mode: auto, local, or remote")
 	cmd.Flags().StringVar(&instance, "instance", "", "Explicit provider instance override")
-	cmd.Flags().StringVar(&strategy, "strategy", "", "Sync strategy: sync or overlay")
+	cmd.Flags().StringVar(&strategy, "strategy", "", "Sync strategy: sync, overlay, or none")
 	cmd.Flags().IntVar(&shards, "shards", 0, "Parallel shard count (>1 implies fanout)")
 	cmd.Flags().StringVar(&residency, "residency", "", "Required data-residency zone (for example eu, local, us)")
 	cmd.Flags().BoolVar(&allowPayg, "allow-payg", false, "Allow pay-as-you-go providers when local/included_pool cannot fit")

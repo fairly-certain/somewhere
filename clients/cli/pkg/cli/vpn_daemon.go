@@ -162,7 +162,7 @@ func (v *vpnOptions) connectProfileThroughDaemon(cmd *cobra.Command, daemon daem
 // with the code on stdin no terminal can ask, so it stays pending.
 func (v *vpnOptions) answerAsk(cmd *cobra.Command, client daemonClient, op contract.Operation, attempt string, source codeSource) error {
 	if source.stdin {
-		return errAskPending(op, attempt)
+		return errAskPending(op, attempt, hintContextFor(cmd, client))
 	}
 	return askInTerminal(cmd, client, op, attempt)
 }

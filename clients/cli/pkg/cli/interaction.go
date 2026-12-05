@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
@@ -154,6 +155,52 @@ func (w *waitEntry) readTarget(data json.RawMessage, fallbackOp string) (string,
 // errAsked stops a follow at a wait on a person.
 var errAsked = errors.New("the Operation is waiting on a person")
 
+// askPendingGraceWait is the brief re-check delay before returning SW_APPROVAL_REQUIRED
+// in non-interactive mode so an ask that swd auto-resolves milliseconds later does not
+// race into a spurious approval refusal. Tests may shorten it.
+var askPendingGraceWait = 120 * time.Millisecond
+
+// isApprovalRequiredError reports whether err is a typed SW_APPROVAL_REQUIRED refusal.
+func isApprovalRequiredError(err error) bool {
+	var typed *clierror.Error
+	return errors.As(err, &typed) && typed.Code == "SW_APPROVAL_REQUIRED"
+}
+
+// waitAndCheckAskResolved sleeps briefly and re-reads the Operation and decisions View
+// once to confirm whether a waiting ask was auto-resolved by swd during the grace window.
+func (c daemonClient) waitAndCheckAskResolved(ctx context.Context, awaiting waitingAttempt, interaction *contract.Interaction) bool {
+	if askPendingGraceWait > 0 {
+		timer := time.NewTimer(askPendingGraceWait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+	}
+	fresh, err := c.operation(ctx, awaiting.operation)
+	if err == nil && fresh.State != contract.OperationStateWaiting {
+		return true
+	}
+	if interaction == nil && awaiting.key != "" {
+		view, vErr := c.view(ctx, "decisions")
+		if vErr == nil {
+			stillPending := false
+			for _, raw := range view.Rows {
+				row, ok := decodeDecisionRow(raw)
+				if ok && row.Operation == awaiting.operation && row.AnswerKey == awaiting.key {
+					stillPending = true
+					break
+				}
+			}
+			if !stillPending {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // followAnsweringPlan follows the Operation until it settles, calling entry with each
 // journal entry as it arrives and ask once for each pending approval or interaction on the
 // Operation or any of its descendants.
@@ -214,6 +261,12 @@ func (c daemonClient) followAnsweringPlan(ctx context.Context, id, authority str
 			continue
 		}
 		if err := ask(op, awaiting.key, interaction); err != nil {
+			if isApprovalRequiredError(err) && c.waitAndCheckAskResolved(ctx, awaiting, interaction) {
+				if freshRoot, rErr := c.operation(ctx, id); rErr == nil && terminal(freshRoot.State) {
+					return freshRoot, nil
+				}
+				continue
+			}
 			return op, err
 		}
 	}
@@ -226,7 +279,7 @@ func (c daemonClient) followAnsweringPlan(ctx context.Context, id, authority str
 func followWithApproval(ctx context.Context, cmd *cobra.Command, client daemonClient, id, authority string, entry func(kind string, data json.RawMessage) error) (contract.Operation, error) {
 	return client.followAnsweringPlan(ctx, id, authority, entry, func(waiting contract.Operation, attempt string, interaction *contract.Interaction) error {
 		if interaction != nil || cmd == nil {
-			return errAskPending(waiting, attempt)
+			return errAskPending(waiting, attempt, hintContextFor(cmd, client))
 		}
 		return askInTerminal(cmd, client, waiting, attempt)
 	})
@@ -254,12 +307,42 @@ func pendingRefusal(err error) (string, bool) {
 	return "", false
 }
 
+// hintContextFor returns the `--context` value that follow-up CLI hints (such as
+// `sw operation answer`) should include so agents never land in the wrong context and
+// hit SW_OPERATION_UNKNOWN. It returns any non-default active context on client, or
+// an explicit `--context` flag passed on cmd (including `--context default` when
+// overriding a non-default active-context file).
+func hintContextFor(cmd *cobra.Command, client daemonClient) string {
+	if ctxName := strings.TrimSpace(client.contextName); ctxName != "" && ctxName != "default" {
+		return ctxName
+	}
+	if cmd != nil {
+		root := cmd.Root()
+		flag := root.PersistentFlags().Lookup("context")
+		if flag == nil && root == cmd {
+			flag = cmd.Flags().Lookup("context")
+		}
+		if flag != nil && flag.Changed {
+			if ctxName := strings.TrimSpace(flag.Value.String()); ctxName != "" {
+				return ctxName
+			}
+		}
+	}
+	return ""
+}
+
 // errAskPending is an Operation waiting on a Decision's ask that this command cannot
 // answer interactively (non-TTY stdin, --non-interactive, or SOMEWHERE_NON_INTERACTIVE=1).
-func errAskPending(op contract.Operation, attempt string) error {
+// Whenever contextName is non-empty, follow-up hints include `--context <ctx>` so agents
+// never hit SW_OPERATION_UNKNOWN in the wrong context.
+func errAskPending(op contract.Operation, attempt, contextName string) error {
 	decisionID := ""
 	if op.Decisions != nil && len(*op.Decisions) > 0 {
 		decisionID = (*op.Decisions)[len(*op.Decisions)-1]
+	}
+	ctxFlag := ""
+	if trimmedCtx := strings.TrimSpace(contextName); trimmedCtx != "" {
+		ctxFlag = " --context " + shellArgForHint(trimmedCtx)
 	}
 	capLabel := cmpOr(op.Capability, "this operation")
 	if strings.TrimSpace(attempt) == "" {
@@ -268,14 +351,15 @@ func errAskPending(op contract.Operation, attempt string) error {
 			msg += ", decision_id=" + decisionID
 		}
 		msg += ")"
-		followCmd := fmt.Sprintf("sw operation follow %s", op.ID)
+		decisionsCmd := fmt.Sprintf("sw view decisions%s", ctxFlag)
+		followCmd := fmt.Sprintf("sw operation follow %s%s", op.ID, ctxFlag)
 		return clierror.New("SW_APPROVAL_REQUIRED", msg).
 			WithOperation(op.ID).
-			WithHint(fmt.Sprintf("Inspect pending approvals with `sw view decisions` or answer interactively with `%s`.", followCmd)).
-			WithSuggestions("sw view decisions", followCmd)
+			WithHint(fmt.Sprintf("Inspect pending approvals with `%s` or answer interactively with `%s`.", decisionsCmd, followCmd)).
+			WithSuggestions(decisionsCmd, followCmd)
 	}
-	onceCmd := fmt.Sprintf("sw operation answer %s --attempt %s --once", op.ID, attempt)
-	alwaysCmd := fmt.Sprintf("sw operation answer %s --attempt %s --always", op.ID, attempt)
+	onceCmd := fmt.Sprintf("sw operation answer %s%s --attempt %s --once", op.ID, ctxFlag, attempt)
+	alwaysCmd := fmt.Sprintf("sw operation answer %s%s --attempt %s --always", op.ID, ctxFlag, attempt)
 	msg := fmt.Sprintf("swd requires approval before running %s (op_id=%s, attempt=%s", capLabel, op.ID, attempt)
 	if decisionID != "" {
 		msg += ", decision_id=" + decisionID
@@ -283,6 +367,6 @@ func errAskPending(op contract.Operation, attempt string) error {
 	msg += ")"
 	return clierror.New("SW_APPROVAL_REQUIRED", msg).
 		WithOperation(op.ID).
-		WithHint(fmt.Sprintf("Approve once with `%s`, or approve and save with `%s` (or allow %s in saved-approvals.yaml beside ~/.config/somewhere/config.toml).", onceCmd, alwaysCmd, capLabel)).
+		WithHint(fmt.Sprintf("Approve once with `%s` (add `--wait` to follow until settlement), or approve and save with `%s` (or allow %s in saved-approvals.yaml beside ~/.config/somewhere/config.toml).", onceCmd, alwaysCmd, capLabel)).
 		WithSuggestions(onceCmd, alwaysCmd)
 }

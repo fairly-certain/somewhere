@@ -75,16 +75,16 @@ func newDevUpCommand(options *globalOptions, daemon daemonPaths, commandRunner r
 			if strings.TrimSpace(repoDir) == "" {
 				repoDir = defaultDevRepoDir(repoRoot)
 			}
-			prov := strings.TrimSpace(provider)
-			if prov == "" {
-				prov = devDefaultProvider
-			}
-			machineName := strings.TrimSpace(name)
-			if machineName == "" {
-				machineName = defaultDevMachineName(repoRoot)
-			}
 			resolvedTarget := strings.TrimSpace(target)
+			prov := strings.TrimSpace(provider)
+			machineName := strings.TrimSpace(name)
 			if resolvedTarget == "" {
+				if prov == "" {
+					prov = resolveDevDefaultProvider(cmd, daemon)
+				}
+				if machineName == "" {
+					machineName = defaultDevMachineName(repoRoot)
+				}
 				resolvedTarget = prov + "/" + machineName
 			} else {
 				prov, machineName = splitTargetProvider(resolvedTarget)
@@ -141,7 +141,7 @@ func newDevUpCommand(options *globalOptions, daemon daemonPaths, commandRunner r
 			return err
 		},
 	}
-	cmd.Flags().StringVar(&provider, "provider", "", "Provider instance for the sandbox (default: boat-dev)")
+	cmd.Flags().StringVar(&provider, "provider", "", "Provider instance for the sandbox (default: boat-dev, or cheapest healthy included_pool instance)")
 	cmd.Flags().StringVar(&name, "name", "", "Machine name for the sandbox (default: derived from worktree/branch)")
 	cmd.Flags().StringVar(&target, "target", "", "Override the bound sandbox target")
 	cmd.Flags().StringVar(&repoDir, "repo-dir", "", "Checkout directory inside the sandbox (default: ~/workspace/<repo>)")

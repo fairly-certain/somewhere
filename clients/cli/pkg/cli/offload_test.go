@@ -261,9 +261,9 @@ workloads:
 		t.Fatalf("expected local execution, ranLocal=%t res=%+v err=%v", ranLocal, localRes, err)
 	}
 
-	// 2. Remote execution submits offload.run.v1 to forged.
+	// 2. Remote execution with --strategy none submits offload.run.v1 to forged.
 	nextPayload = map[string]any{"decision": "remote", "instance": "boat-dev", "billing_model": "included_pool", "released": true}
-	stdout, _, err = runCLIWithFake(t, f, &devHybridRunner{}, "offload", "run", "check", "-o", "json")
+	stdout, _, err = runCLIWithFake(t, f, &devHybridRunner{}, "offload", "run", "check", "--strategy", "none", "-o", "json")
 	if err != nil {
 		t.Fatalf("offload run remote: %v", err)
 	}
@@ -370,7 +370,7 @@ workloads:
 		}
 	}
 	openTerminal = func() (io.ReadCloser, bool) { return io.NopCloser(strings.NewReader("y\n")), true }
-	stdout, _, err = runCLIWithFake(t, fPayg, &devHybridRunner{}, "offload", "run", "check", "-o", "json")
+	stdout, _, err = runCLIWithFake(t, fPayg, &devHybridRunner{}, "offload", "run", "check", "--strategy", "none", "-o", "json")
 	if err != nil {
 		t.Fatalf("interactive PAYG approval offload run failed: %v", err)
 	}
@@ -414,7 +414,7 @@ workloads:
 	}
 	_, _, err = runCLIWithFake(
 		t, fArt, &devHybridRunner{},
-		"offload", "run", "--repo-dir", "/workspace/custom", "--pull", "bin/out.txt", "--dest", pullDir, "--timeout", "123", "--allow-payg", "-o", "json", "--", "echo", "hi",
+		"offload", "run", "--strategy", "none", "--repo-dir", "/workspace/custom", "--pull", "bin/out.txt", "--dest", pullDir, "--timeout", "123", "--allow-payg", "-o", "json", "--", "echo", "hi",
 	)
 	if err != nil {
 		t.Fatalf("offload run with repo-dir/pull/timeout failed: %v", err)
@@ -461,7 +461,7 @@ workloads:
 	}
 	_, stderrDigest, err := runCLIWithFake(
 		t, fDigestOnly, &devHybridRunner{},
-		"offload", "run", "--pull", "target/release/swd", "--dest", digestOnlyDir, "--allow-payg", "-o", "json", "--", "echo", "hi",
+		"offload", "run", "--strategy", "none", "--pull", "target/release/swd", "--dest", digestOnlyDir, "--allow-payg", "-o", "json", "--", "echo", "hi",
 	)
 	if err != nil {
 		t.Fatalf("digest-only remote artifact should succeed, got err=%v", err)
@@ -516,4 +516,144 @@ func TestSettledFlatResultAndComputeBriefRowDecoding(t *testing.T) {
 	if err != nil || len(briefs) != 2 || briefs[0].Host.Band != "quiet" || !briefs[0].Policy.PaygRequiresApprove || briefs[1].Host.Band != "saturated" {
 		t.Fatalf("unexpected decoded briefs: %+v err=%v", briefs, err)
 	}
+}
+
+func TestOffloadRunSyncRequiredFailFast(t *testing.T) {
+	repoDir, headSHA := initDevTestRepo(t)
+	t.Chdir(repoDir)
+
+	newFake := func(decision, instance string) *fakeForged {
+		f := setupComputeFakeForged(t)
+		f.flatResult = func(op *contract.Operation) (map[string]any, bool) {
+			switch op.Capability {
+			case capability.ComputeAdviseV1:
+				return map[string]any{
+					"decision":      decision,
+					"instance":      instance,
+					"billing_model": "included_pool",
+					"reason":        "remote requested",
+				}, true
+			case capability.OffloadRunV1:
+				return map[string]any{
+					"decision":      decision,
+					"instance":      instance,
+					"billing_model": "included_pool",
+					"released":      true,
+				}, true
+			}
+			return nil, false
+		}
+		return f
+	}
+
+	assertNoOffloadSubmitted := func(t *testing.T, f *fakeForged) {
+		t.Helper()
+		for _, in := range f.sent {
+			if in.Capability == capability.OffloadRunV1 {
+				t.Fatalf("must fail fast before submitting offload.run.v1 (burned sandbox): sent=%+v", f.sent)
+			}
+		}
+	}
+
+	t.Run("unbound git repo with --mode remote fails fast with SW_OFFLOAD_SYNC_REQUIRED", func(t *testing.T) {
+		f := newFake("remote", "boat")
+		stdout, _, err := runCLIWithFake(t, f, &devHybridRunner{}, "offload", "run", "--mode", "remote", "-o", "json", "--", "python3", "-m", "unittest", "-v")
+		if errorCode(err) != "SW_OFFLOAD_SYNC_REQUIRED" {
+			t.Fatalf("got err=%v (code=%q), want SW_OFFLOAD_SYNC_REQUIRED", err, errorCode(err))
+		}
+		assertNoOffloadSubmitted(t, f)
+		wantHint := "sw dev up --provider boat && sw dev run -- python3 -m unittest -v && sw dev down"
+		if !strings.Contains(err.Error(), wantHint) || !strings.Contains(stdout, "SW_OFFLOAD_SYNC_REQUIRED") {
+			t.Fatalf("expected hint %q in err=%v and JSON stdout=%q", wantHint, err, stdout)
+		}
+	})
+
+	t.Run("unbound git repo with --mode auto advising remote fails fast", func(t *testing.T) {
+		f := newFake("remote", "boat")
+		_, _, err := runCLIWithFake(t, f, &devHybridRunner{}, "offload", "run", "--mode", "auto", "--", "python3", "-m", "unittest", "-v")
+		if errorCode(err) != "SW_OFFLOAD_SYNC_REQUIRED" {
+			t.Fatalf("got err=%v, want SW_OFFLOAD_SYNC_REQUIRED", err)
+		}
+		assertNoOffloadSubmitted(t, f)
+	})
+
+	t.Run("unbound git repo with --allow-payg still fails fast on remote", func(t *testing.T) {
+		f := newFake("remote", "boat")
+		_, _, err := runCLIWithFake(t, f, &devHybridRunner{}, "offload", "run", "--mode", "remote", "--allow-payg", "--instance", "boat", "--", "python3", "-m", "unittest", "-v")
+		if errorCode(err) != "SW_OFFLOAD_SYNC_REQUIRED" {
+			t.Fatalf("got err=%v, want SW_OFFLOAD_SYNC_REQUIRED", err)
+		}
+		assertNoOffloadSubmitted(t, f)
+		if !strings.Contains(err.Error(), "sw dev up --provider boat && sw dev run -- python3 -m unittest -v && sw dev down") {
+			t.Fatalf("unexpected hint: %v", err)
+		}
+	})
+
+	t.Run("unbound git repo with --strategy none proceeds to offload.run.v1", func(t *testing.T) {
+		f := newFake("remote", "boat")
+		stdout, _, err := runCLIWithFake(t, f, &devHybridRunner{}, "offload", "run", "--mode", "remote", "--strategy", "none", "-o", "json", "--", "echo", "hi")
+		if err != nil {
+			t.Fatalf("expected --strategy none to succeed, got %v", err)
+		}
+		var res offloadRunResult
+		if err := json.Unmarshal([]byte(stdout), &res); err != nil || res.Strategy != "none" || res.Decision != "remote" {
+			t.Fatalf("unexpected result: %+v err=%v", res, err)
+		}
+	})
+
+	t.Run("invalid --strategy is rejected with SW_USAGE", func(t *testing.T) {
+		f := newFake("remote", "boat")
+		_, _, err := runCLIWithFake(t, f, &devHybridRunner{}, "offload", "run", "--strategy", "bogus", "--", "echo", "hi")
+		if errorCode(err) != "SW_USAGE" || len(f.sent) != 0 {
+			t.Fatalf("expected SW_USAGE with 0 intents, got err=%v sent=%d", err, len(f.sent))
+		}
+	})
+
+	t.Run("dry-run on unbound ephemeral remote prints honest sync note", func(t *testing.T) {
+		f := newFake("remote", "boat")
+		out, _, err := runCLIWithFake(t, f, &devHybridRunner{}, "offload", "run", "--dry-run", "--mode", "remote", "--", "python3", "-m", "unittest", "-v")
+		if err != nil {
+			t.Fatalf("dry-run failed: %v", err)
+		}
+		if !strings.Contains(out, "action=run decision=remote strategy=sync") || !strings.Contains(out, "sw dev up --provider boat && sw dev run") {
+			t.Fatalf("expected dry-run sync note, got:\n%s", out)
+		}
+	})
+
+	t.Run("bound worktree reuse_bound proceeds to offload.run.v1", func(t *testing.T) {
+		stateFile := filepath.Join(repoDir, ".git", devStateFileName)
+		if err := saveDevState(stateFile, devState{
+			Target:       "boat/rdev-bound",
+			RepoDir:      "~/workspace/repo",
+			BaseSHA:      headSHA,
+			WorktreePath: repoDir,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Remove(stateFile) })
+
+		f := newFake("reuse_bound", "boat")
+		_, _, err := runCLIWithFake(t, f, &devHybridRunner{}, "offload", "run", "--mode", "auto", "-o", "json", "--", "python3", "-m", "unittest", "-v")
+		if err != nil {
+			t.Fatalf("bound reuse_bound should succeed, got %v", err)
+		}
+		var sawOffload bool
+		for _, in := range f.sent {
+			if in.Capability == capability.OffloadRunV1 && in.Arguments["machine"] == "boat/rdev-bound" {
+				sawOffload = true
+			}
+		}
+		if !sawOffload {
+			t.Fatalf("expected offload.run.v1 targeting bound machine, got %+v", f.sent)
+		}
+	})
+
+	t.Run("outside git repo proceeds to offload.run.v1", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		f := newFake("remote", "boat")
+		_, _, err := runCLIWithFake(t, f, &devHybridRunner{}, "offload", "run", "--mode", "remote", "-o", "json", "--", "echo", "hi")
+		if err != nil {
+			t.Fatalf("outside git repo should proceed to offload.run.v1, got %v", err)
+		}
+	})
 }
