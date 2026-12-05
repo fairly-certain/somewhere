@@ -100,6 +100,7 @@
     "origin": "None",
     "output": "sha256:4d4ab6a56b4489e526961aea95419466b0c393c2e8b08b8dcf581128b8234299",
     "pins": "None",
+    "policy_facts": true,
     "provider": "compute",
     "publishes": [
       "operation"

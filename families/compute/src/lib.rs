@@ -395,6 +395,18 @@ fn register_inner(
         o.admits = Some(sw_kernel_types::ArgumentsCheck(Arc::new(
             offload_artifacts::validate_offload_arguments,
         )));
+        o.policy_facts = Some(sw_kernel_types::ArgumentsFacts(Arc::new(
+            |arguments: &serde_json::Value| {
+                let allow_payg = arguments
+                    .get("allow_payg")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                std::collections::BTreeMap::from([(
+                    "allow_payg".to_owned(),
+                    serde_json::json!(allow_payg),
+                )])
+            },
+        )));
         o.timeout = SignedDuration::from_mins(30);
         o.interruptible = true;
         o.composite = Some(Composite {

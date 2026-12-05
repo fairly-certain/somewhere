@@ -35,16 +35,7 @@ const (
 // with pflag's "invalid syntax" on a command beside one that accepts it. Never add an entry:
 // register the flag with StringVar or DurationVar and parse a duration. Delete an entry when
 // its flag accepts durations.
-var knownIntegerTimeoutFlags = map[string]int{
-	"dev.go:newDevExecLikeCommand":        1,
-	"dev.go:newDevFanoutCommand":          1,
-	"exec.go:newExecCommand":              1,
-	"fs.go:newFSEvalCommand":              1,
-	"machine_cp.go:newMachineCP":          1,
-	"machine_wait.go:newMachineWait":      1,
-	"offload_run.go:newOffloadRunCommand": 1,
-	"secrets.go:newSecretsRunCommand":     1,
-}
+var knownIntegerTimeoutFlags = map[string]int{}
 
 // flagRegistrar is where a pflag registrar takes the flag's name, and how many arguments it
 // takes: a call with another count is some other method of the same name.
@@ -183,7 +174,7 @@ var knownUnhydratedOpResultReads = map[string]int{
 	"dashboard_workbench.go:daemonWorkbench.Setup":       2,
 	"fleet.go:actionResult":                              2,
 	"fs_workspace.go:patchProblemCode":                   2,
-	"host_mirror.go:submitSimpleOperation":               2,
+	"host_mirror.go:submitSimpleOperation":               1,
 	"ingress_cmd.go:decodeIngressResult":                 2,
 	"logs.go:followOperationLogs":                        2,
 	"machine_checkpoint.go:checkpointResult":             2,
@@ -197,11 +188,9 @@ var knownUnhydratedOpResultReads = map[string]int{
 	"provider_registry.go:invokeModuleUpgrade":           2,
 	"registry_render.go:operationFailureError":           2,
 	"registry_render.go:renderDynamicResult":             3,
-	"registry_render.go:runDynamicCapability":            4,
 	"run_artifacts.go:operationFailureErrorWithExitCode": 2,
 	"run_artifacts.go:verifyRunArtifactsWithOptions":     2,
 	"secrets.go:decodeOpResult":                          2,
-	"up_cmd.go:runUpClaimTarget":                         2,
 	"vpn_daemon.go:vpnSettled":                           2,
 	"vpn_rules.go:vpnOptions.changeRule":                 1,
 	"vpn_setup_daemon.go:printSetup":                     2,
@@ -213,10 +202,10 @@ var knownUnhydratedOpResultReads = map[string]int{
 // not one of them.
 var (
 	// hydratingHelpers read the raw Result because hydrating it is their job.
-	hydratingHelpers = []string{"daemonClient.hydrateSpilledOpResult", "hydrateOperationResult", "hydrateExecResult"}
+	hydratingHelpers = []string{"daemonClient.hydrateOperation", "daemonClient.hydrateOutputPointer", "daemonClient.settled", "withVerbOutput", "hydrateExecResult"}
 	// hydratedOpProducers answer an Operation whose Result is whole: a read of a variable
 	// whose last write before it is from one of them is a hydrated read (resultFlow.covered).
-	hydratedOpProducers = []string{"daemonClient.hydrateSpilledOpResult", "hydrateOperationResult", "submitSecretOp"}
+	hydratedOpProducers = []string{"daemonClient.hydrateOperation", "daemonClient.hydrateOutputPointer", "daemonClient.settled", "withVerbOutput", "submitSecretOp", "submitAndFollowUp", "daemonClient.followAnsweringPlan", "followWithTwoStageInterrupt", "daemonAccess.submitRoot", "daemonClient.follow"}
 	// hydratingConsumers take a raw Result and hydrate it themselves, each with the index of
 	// the argument that is the Result: passing Result straight there is a hydrated read.
 	hydratingConsumers = map[string]int{"decodeWorkspaceResult": 2, "decodePartialRunOutput": 2}
@@ -270,7 +259,7 @@ func TestCLIOpResultReadsHydrateSpilledArtifacts(t *testing.T) {
 	}
 	for _, problem := range ratchetProblems("knownUnhydratedOpResultReads", knownUnhydratedOpResultReads, found, where,
 		"swd spills an output past its inline budget into an evidence artifact, so a raw Result may hold none of the verb's fields (F205): "+
-			"hydrate first with `op, err = access.client.hydrateSpilledOpResult(ctx, capName, op)` (or hydrateOperationResult), "+
+			"hydrate first with `op, err = access.client.hydrateOperation(ctx, capName, op)` (or withVerbOutput), "+
 			"or decode through decodeWorkspaceResult") {
 		t.Error(problem)
 	}
@@ -853,16 +842,16 @@ type daemonClient struct{}
 type unrelated struct{ Result *map[string]any }
 
 type hydrator interface {
-	hydrateSpilledOpResult(ctx context.Context, capName string, op contract.Operation) (contract.Operation, error)
+	hydrateOperation(ctx context.Context, capName string, op contract.Operation) (contract.Operation, error)
 }
 
 type otherHelper struct{}
 
-func (otherHelper) hydrateSpilledOpResult(op contract.Operation) bool { return op.Result == nil }
+func (otherHelper) hydrateOperation(op contract.Operation) bool { return op.Result == nil }
 
 type otherProducer struct{}
 
-func (otherProducer) hydrateOperationResult(op contract.Operation) contract.Operation { return op }
+func (otherProducer) withVerbOutput(op contract.Operation) contract.Operation { return op }
 
 var shared contract.Operation
 
@@ -876,14 +865,14 @@ type alias = contract.Operation
 
 func submit() (contract.Operation, error) { return contract.Operation{}, nil }
 
-func (c daemonClient) hydrateSpilledOpResult(ctx context.Context, capName string, op contract.Operation) (contract.Operation, error) {
+func (c daemonClient) hydrateOperation(ctx context.Context, capName string, op contract.Operation) (contract.Operation, error) {
 	if op.Result == nil {
 		return op, nil
 	}
 	return op, nil
 }
 
-func hydrateOperationResult(ctx context.Context, c daemonClient, op contract.Operation) contract.Operation {
+func withVerbOutput(ctx context.Context, c daemonClient, op contract.Operation) contract.Operation {
 	return op
 }
 
@@ -919,7 +908,7 @@ func rawEmbedded(a embedding, b embeddingPointer, c defined, d alias) bool {
 func (c daemonClient) rawBeforeHydration(ctx context.Context) int {
 	op, _ := submit()
 	early := op.Result
-	op, err := c.hydrateSpilledOpResult(ctx, "sample.v1", op)
+	op, err := c.hydrateOperation(ctx, "sample.v1", op)
 	if err != nil || early == nil {
 		return 0
 	}
@@ -928,7 +917,7 @@ func (c daemonClient) rawBeforeHydration(ctx context.Context) int {
 
 func (c daemonClient) rawAfterOverwrite(ctx context.Context) bool {
 	op, _ := submit()
-	op, _ = c.hydrateSpilledOpResult(ctx, "sample.v1", op)
+	op, _ = c.hydrateOperation(ctx, "sample.v1", op)
 	op, _ = submit()
 	return op.Result == nil
 }
@@ -936,20 +925,20 @@ func (c daemonClient) rawAfterOverwrite(ctx context.Context) bool {
 func (c daemonClient) rawAfterOneBranch(ctx context.Context, cond bool) bool {
 	op, _ := submit()
 	if cond {
-		op, _ = c.hydrateSpilledOpResult(ctx, "sample.v1", op)
+		op, _ = c.hydrateOperation(ctx, "sample.v1", op)
 	}
 	return op.Result == nil
 }
 
 func (c daemonClient) rawAfterUncalledLiteral(ctx context.Context) bool {
 	op, _ := submit()
-	_ = func() { op, _ = c.hydrateSpilledOpResult(ctx, "sample.v1", op) }
+	_ = func() { op, _ = c.hydrateOperation(ctx, "sample.v1", op) }
 	return op.Result == nil
 }
 
 func (c daemonClient) rawOnTheLoopsNextTurn(ctx context.Context) (n int) {
 	op, _ := submit()
-	op, _ = c.hydrateSpilledOpResult(ctx, "sample.v1", op)
+	op, _ = c.hydrateOperation(ctx, "sample.v1", op)
 	for range 3 {
 		if op.Result != nil {
 			n++
@@ -961,7 +950,7 @@ func (c daemonClient) rawOnTheLoopsNextTurn(ctx context.Context) (n int) {
 
 func (c daemonClient) rawAfterItsAddressIsTaken(ctx context.Context, fill func(*contract.Operation)) bool {
 	op, _ := submit()
-	op, _ = c.hydrateSpilledOpResult(ctx, "sample.v1", op)
+	op, _ = c.hydrateOperation(ctx, "sample.v1", op)
 	fill(&op)
 	return op.Result == nil
 }
@@ -973,11 +962,11 @@ func rawFromAnotherPackagesHelper(ctx context.Context, c daemonClient) bool {
 }
 
 func rawFromAVariableNamedForAHelper(ctx context.Context, c daemonClient) bool {
-	hydrateOperationResult := func(context.Context, daemonClient, contract.Operation) contract.Operation {
+	withVerbOutput := func(context.Context, daemonClient, contract.Operation) contract.Operation {
 		return contract.Operation{}
 	}
 	op, _ := submit()
-	op = hydrateOperationResult(ctx, c, op)
+	op = withVerbOutput(ctx, c, op)
 	return op.Result == nil
 }
 
@@ -985,7 +974,7 @@ func (c daemonClient) rawAfterAnElseIfsInit(ctx context.Context, a, b bool) bool
 	op, _ := submit()
 	if a {
 		_ = 1
-	} else if op, _ = c.hydrateSpilledOpResult(ctx, "sample.v1", op); b {
+	} else if op, _ = c.hydrateOperation(ctx, "sample.v1", op); b {
 		_ = 2
 	}
 	return op.Result == nil
@@ -993,7 +982,7 @@ func (c daemonClient) rawAfterAnElseIfsInit(ctx context.Context, a, b bool) bool
 
 func (c daemonClient) rawBesideAForsPost(ctx context.Context) bool {
 	op, _ := submit()
-	for i := 0; i < 3; op, _ = c.hydrateSpilledOpResult(ctx, "sample.v1", op) {
+	for i := 0; i < 3; op, _ = c.hydrateOperation(ctx, "sample.v1", op) {
 		if op.Result != nil {
 			return true
 		}
@@ -1004,14 +993,14 @@ func (c daemonClient) rawBesideAForsPost(ctx context.Context) bool {
 
 func (c daemonClient) rawAfterAFieldIsWritten(ctx context.Context) bool {
 	op, _ := submit()
-	op, _ = c.hydrateSpilledOpResult(ctx, "sample.v1", op)
+	op, _ = c.hydrateOperation(ctx, "sample.v1", op)
 	op.State = ""
 	return op.Result == nil
 }
 
 func (c daemonClient) rawAfterAFieldsAddressIsTaken(ctx context.Context, fill func(*contract.OperationState)) bool {
 	op, _ := submit()
-	op, _ = c.hydrateSpilledOpResult(ctx, "sample.v1", op)
+	op, _ = c.hydrateOperation(ctx, "sample.v1", op)
 	fill(&op.State)
 	return op.Result == nil
 }
@@ -1021,7 +1010,7 @@ func (c daemonClient) rawPastAGoto(ctx context.Context, skip bool) bool {
 	if skip {
 		goto done
 	}
-	op, _ = c.hydrateSpilledOpResult(ctx, "sample.v1", op)
+	op, _ = c.hydrateOperation(ctx, "sample.v1", op)
 done:
 	return op.Result == nil
 }
@@ -1029,7 +1018,7 @@ done:
 func (c daemonClient) rawAfterALiteralsWrite(ctx context.Context) bool {
 	op, _ := submit()
 	reset := func() { op, _ = submit() }
-	op, _ = c.hydrateSpilledOpResult(ctx, "sample.v1", op)
+	op, _ = c.hydrateOperation(ctx, "sample.v1", op)
 	reset()
 	return op.Result == nil
 }
@@ -1037,48 +1026,48 @@ func (c daemonClient) rawAfterALiteralsWrite(ctx context.Context) bool {
 func (c daemonClient) rawThroughAPointerTakenEarlier(ctx context.Context) bool {
 	op, _ := submit()
 	p := &op
-	op, _ = c.hydrateSpilledOpResult(ctx, "sample.v1", op)
+	op, _ = c.hydrateOperation(ctx, "sample.v1", op)
 	*p, _ = submit()
 	return op.Result == nil
 }
 
 func (c daemonClient) rawBesideItsAddressInOneExpression(ctx context.Context, fill func(*contract.Operation) bool) bool {
 	op, _ := submit()
-	op, _ = c.hydrateSpilledOpResult(ctx, "sample.v1", op)
+	op, _ = c.hydrateOperation(ctx, "sample.v1", op)
 	return (op.Result == nil) == fill(&op)
 }
 
 func rawFromAnotherTypesMethodOfAProducersName(o otherProducer) bool {
 	op, _ := submit()
-	op = o.hydrateOperationResult(op)
+	op = o.withVerbOutput(op)
 	return op.Result == nil
 }
 
 func rawFromAnUnnamedInterfacesMethod(ctx context.Context, h interface {
-	hydrateSpilledOpResult(ctx context.Context, capName string, op contract.Operation) (contract.Operation, error)
+	hydrateOperation(ctx context.Context, capName string, op contract.Operation) (contract.Operation, error)
 }) bool {
 	op, _ := submit()
-	op, _ = h.hydrateSpilledOpResult(ctx, "sample.v1", op)
+	op, _ = h.hydrateOperation(ctx, "sample.v1", op)
 	return op.Result == nil
 }
 
 func rawFromALocalTypeNamedForTheReceiver(ctx context.Context, impl any) bool {
 	type daemonClient interface {
-		hydrateSpilledOpResult(ctx context.Context, capName string, op contract.Operation) (contract.Operation, error)
+		hydrateOperation(ctx context.Context, capName string, op contract.Operation) (contract.Operation, error)
 	}
 	op, _ := submit()
-	op, _ = impl.(daemonClient).hydrateSpilledOpResult(ctx, "sample.v1", op)
+	op, _ = impl.(daemonClient).hydrateOperation(ctx, "sample.v1", op)
 	return op.Result == nil
 }
 
 func rawFromAnInterfacesMethodOfAProducersName(ctx context.Context, h hydrator) bool {
 	op, _ := submit()
-	op, _ = h.hydrateSpilledOpResult(ctx, "sample.v1", op)
+	op, _ = h.hydrateOperation(ctx, "sample.v1", op)
 	return op.Result == nil
 }
 
 func (c daemonClient) rawInAVariableOfThePackage(ctx context.Context, overwrite func()) bool {
-	shared, _ = c.hydrateSpilledOpResult(ctx, "sample.v1", shared)
+	shared, _ = c.hydrateOperation(ctx, "sample.v1", shared)
 	overwrite()
 	return shared.Result == nil
 }
@@ -1092,7 +1081,7 @@ func rawInAnotherArgumentOfAConsumer(ctx context.Context, c daemonClient, whole 
 
 func (c daemonClient) hydratedRead(ctx context.Context) int {
 	op, _ := submit()
-	op, err := c.hydrateSpilledOpResult(ctx, "sample.v1", op)
+	op, err := c.hydrateOperation(ctx, "sample.v1", op)
 	if err != nil {
 		return 0
 	}
@@ -1104,19 +1093,19 @@ func (c daemonClient) hydratedRead(ctx context.Context) int {
 
 func hydratedDeclaration(ctx context.Context, c daemonClient) bool {
 	raw, _ := submit()
-	var op = hydrateOperationResult(ctx, c, raw)
+	var op = withVerbOutput(ctx, c, raw)
 	return op.Result == nil
 }
 
 func hydratedCall(ctx context.Context, c daemonClient) bool {
 	raw, _ := submit()
-	return hydrateOperationResult(ctx, c, raw).Result == nil
+	return withVerbOutput(ctx, c, raw).Result == nil
 }
 
 func hydratedInALiteral(ctx context.Context, c daemonClient) func() bool {
 	return func() bool {
 		op, _ := submit()
-		op = hydrateOperationResult(ctx, c, op)
+		op = withVerbOutput(ctx, c, op)
 		return op.Result == nil
 	}
 }
@@ -1124,7 +1113,7 @@ func hydratedInALiteral(ctx context.Context, c daemonClient) func() bool {
 func (c daemonClient) hydratedInAnElseIf(ctx context.Context, a bool) bool {
 	if a {
 		return false
-	} else if op, err := c.hydrateSpilledOpResult(ctx, "sample.v1", contract.Operation{}); err == nil {
+	} else if op, err := c.hydrateOperation(ctx, "sample.v1", contract.Operation{}); err == nil {
 		return op.Result == nil
 	}
 	return true
@@ -1172,7 +1161,7 @@ func unrelatedRead(o unrelated, detail contract.ErrorDetail) bool {
 		"sample.go:rawFromAnUnnamedInterfacesMethod":                1,
 		"sample.go:rawFromAnotherTypesMethodOfAProducersName":       1,
 		"sample.go:daemonClient.rawInAVariableOfThePackage":         1,
-		"sample.go:otherHelper.hydrateSpilledOpResult":              1,
+		"sample.go:otherHelper.hydrateOperation":                    1,
 	}
 	if fmt.Sprint(found) != fmt.Sprint(want) {
 		t.Fatalf("the scan found %v, want %v (%v)", found, want, where)
