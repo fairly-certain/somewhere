@@ -166,6 +166,10 @@ scoped! {
         language: EvalLanguage,
         #[serde(default)]
         write: bool,
+        #[serde(default = "default_true")]
+        strip_ansi: bool,
+        #[serde(default)]
+        omit_stderr_on_success: bool,
         #[serde(default)]
         #[schemars(schema_with = "sw_verb::schema::integer")]
         timeout_seconds: Option<u64>,

@@ -211,26 +211,30 @@ impl Rig {
             record.result
         );
         let result = record.result.expect("a result");
-        if result.output.contains_key("verify") || result.artifacts.is_empty() {
+        // A patch's output holds `verify`; a run's holds `steps`.
+        let whole = |map: &serde_json::Map<String, Value>| {
+            map.contains_key("verify") || map.contains_key("steps")
+        };
+        if whole(&result.output) || result.artifacts.is_empty() {
             return (result.output, false);
         }
         let reader = self.daemon.log_reader().await.expect("log reader");
         for artifact in result.artifacts.iter().rev() {
             if let Some(body) = reader.artifact(artifact.reference).expect("artifact read") {
                 if let Some(map) = body.get("output").and_then(Value::as_object)
-                    && map.contains_key("verify")
+                    && whole(map)
                 {
                     return (map.clone(), true);
                 }
                 if let Some(map) = body.as_object()
-                    && map.contains_key("verify")
+                    && whole(map)
                 {
                     return (map.clone(), true);
                 }
             }
         }
         panic!(
-            "no artifact contained verify output; output={:?} artifacts={:?}",
+            "no artifact contained verify or steps output; output={:?} artifacts={:?}",
             result.output, result.artifacts
         );
     }
@@ -994,6 +998,88 @@ async fn a_run_drops_a_passing_steps_stderr_and_tails_each_stream_on_its_own() {
         .await;
     let (reason, _) = rig.refused(empty_grep).await;
     assert_eq!(reason, "SW_WORKSPACE_ARGUMENTS");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_shrinks_a_passing_steps_ansi_stderr_by_default_and_keeps_a_failing_steps() {
+    let rig = rig().await;
+
+    // By default a passing step answers clean stdout and no stderr.
+    let pass = rig
+        .submit(
+            "run-noisy-default",
+            RUN,
+            scoped(json!({"command": ["noisy-ansi-pass"]})),
+        )
+        .await;
+    let out = rig.succeeded(pass).await;
+    assert_eq!(out["ok"], json!(true));
+    assert_eq!(out["steps"][0]["stdout"], json!("ok 16/16 tests passed\n"));
+    assert_eq!(out["steps"][0]["stderr"], json!(""));
+    let after_bytes = serde_json::to_vec(&out["steps"]).expect("steps json").len();
+
+    // Asked for the raw streams, the same step answers 200 coloured warning lines.
+    let raw = rig
+        .submit(
+            "run-noisy-raw",
+            RUN,
+            scoped(
+                json!({"command": ["noisy-ansi-pass"], "omit_stderr_on_success": false,
+                "strip_ansi": false}),
+            ),
+        )
+        .await;
+    let (out_raw, _) = rig.succeeded_hydrated(raw).await;
+    let raw_stderr = out_raw["steps"][0]["stderr"].as_str().expect("raw stderr");
+    assert!(
+        raw_stderr.contains("\u{001b}[33mwarn[200]:"),
+        "explicit false for both flags keeps the raw stream: {raw_stderr:?}"
+    );
+    assert_eq!(raw_stderr.lines().count(), 200);
+    let before_bytes = serde_json::to_vec(&out_raw["steps"])
+        .expect("steps json")
+        .len();
+    eprintln!("workspace.run.v1 passing step: before={before_bytes} B, after={after_bytes} B");
+    assert!(
+        before_bytes > 12_000 && after_bytes < 400 && after_bytes * 30 < before_bytes,
+        "expected a >30x smaller passing step (before={before_bytes} B, after={after_bytes} B)"
+    );
+
+    // A failing step keeps every line of its stderr, with the escapes stripped by default.
+    let fail = rig
+        .submit(
+            "run-noisy-fail",
+            RUN,
+            scoped(json!({"command": ["noisy-ansi-fail"]})),
+        )
+        .await;
+    let out_fail = rig.succeeded(fail).await;
+    assert_eq!(out_fail["ok"], json!(false));
+    assert_eq!(out_fail["exit_code"], json!(1));
+    assert_eq!(
+        out_fail["steps"][0]["stderr"],
+        json!("AssertionError: expected 2 to equal 3\n  at test/noisy.test.mjs:42\n"),
+        "a failing step's stderr is whole"
+    );
+
+    // Asked to omit stderr on success, a failing step still keeps it, raw when asked.
+    let fail_raw = rig
+        .submit(
+            "run-noisy-fail-raw",
+            RUN,
+            scoped(
+                json!({"command": ["noisy-ansi-fail"], "omit_stderr_on_success": true,
+                "strip_ansi": false}),
+            ),
+        )
+        .await;
+    let out_fail_raw = rig.succeeded(fail_raw).await;
+    assert_eq!(
+        out_fail_raw["steps"][0]["stderr"],
+        json!(
+            "\u{001b}[31mAssertionError: expected 2 to equal 3\u{001b}[0m\n\u{001b}[2m  at test/noisy.test.mjs:42\u{001b}[0m\n"
+        ),
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

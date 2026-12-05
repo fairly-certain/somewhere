@@ -129,6 +129,14 @@ impl Verb for Eval {
                         "write",
                         "False by default (read-only). Set true to enable transactional ws.write/ws.replace under the workspace ExclusiveWrite Lease.",
                     ),
+                    (
+                        "strip_ansi",
+                        "True by default: strip ANSI escape codes and carriage-return progress redraws from stdout and stderr.",
+                    ),
+                    (
+                        "omit_stderr_on_success",
+                        "False by default, since a script's stderr is its own console.error output: when true, drop stderr of a script that succeeds. A failing script's stderr is always kept.",
+                    ),
                     ("timeout_seconds", "Script timeout in seconds (default 30, max 120)."),
                     ("max_output_bytes", "Maximum stdout/stderr bytes kept before the inline limits of 8 KiB and 4 KiB (default 24576, at most 65536)."),
                 ],
@@ -199,7 +207,7 @@ impl Verb for Eval {
             Some(s) => (s.stdout, s.stderr, s.exit_code),
             None => (String::new(), String::new(), -1),
         };
-        let stderr = strip_ansi(&raw_stderr);
+        let stderr = clean(&raw_stderr, arguments.strip_ansi);
         if !raw_stdout.contains(ENVELOPE_SENTINEL) && exit_code < 0 {
             let detail = if stderr.trim().is_empty() {
                 format!("eval runtime failed to start (status {exit_code})")
@@ -216,7 +224,13 @@ impl Verb for Eval {
                 },
             ));
         }
-        let parsed = parse_eval_output(&raw_stdout, &stderr, reply.ok, exit_code);
+        let parsed = parse_eval_output(
+            &raw_stdout,
+            &stderr,
+            reply.ok,
+            exit_code,
+            arguments.strip_ansi,
+        );
         let (mut stdout, ok, mut result, touched, after_digests, mut error, rolled_back) = (
             parsed.stdout,
             parsed.ok,
@@ -227,7 +241,7 @@ impl Verb for Eval {
             parsed.rolled_back,
         );
         let keep = usize::try_from(max_output).unwrap_or(usize::MAX);
-        let mut stderr = stderr;
+        let mut stderr = kept_stderr(stderr, arguments.omit_stderr_on_success, ok, exit_code);
         for (stream, name, inline) in [
             (&mut stdout, "stdout", 8usize << 10),
             (&mut stderr, "stderr", 4 << 10),
@@ -330,11 +344,36 @@ struct ParsedEval {
     rolled_back: bool,
 }
 
-fn parse_eval_output(raw_stdout: &str, stderr: &str, reply_ok: bool, exit_code: i64) -> ParsedEval {
+/// `text` with its ANSI escapes and carriage-return redraws removed when `strip` is set.
+fn clean(text: &str, strip: bool) -> String {
+    if strip {
+        strip_ansi(text)
+    } else {
+        text.to_owned()
+    }
+}
+
+/// The stderr an eval answers: nothing for a script that succeeded when the caller asked to
+/// omit it, and always the whole of it for one that failed or exited non-zero.
+fn kept_stderr(stderr: String, omit_on_success: bool, ok: bool, exit_code: i64) -> String {
+    if omit_on_success && ok && exit_code == 0 {
+        String::new()
+    } else {
+        stderr
+    }
+}
+
+fn parse_eval_output(
+    raw_stdout: &str,
+    stderr: &str,
+    reply_ok: bool,
+    exit_code: i64,
+    strip: bool,
+) -> ParsedEval {
     match raw_stdout.rsplit_once(ENVELOPE_SENTINEL) {
         Some((prefix, json_tail)) => match serde_json::from_str::<EvalEnvelope>(json_tail) {
             Ok(env) => ParsedEval {
-                stdout: strip_ansi(prefix),
+                stdout: clean(prefix, strip),
                 ok: env.ok,
                 result: env.result,
                 touched: env.touched,
@@ -343,7 +382,7 @@ fn parse_eval_output(raw_stdout: &str, stderr: &str, reply_ok: bool, exit_code: 
                 rolled_back: env.rolled_back,
             },
             Err(parse_err) => ParsedEval {
-                stdout: strip_ansi(prefix),
+                stdout: clean(prefix, strip),
                 ok: false,
                 result: None,
                 touched: Vec::new(),
@@ -365,7 +404,7 @@ fn parse_eval_output(raw_stdout: &str, stderr: &str, reply_ok: bool, exit_code: 
                 "eval harness envelope missing from stdout (output may have been truncated or script exited early)".to_owned()
             };
             ParsedEval {
-                stdout: strip_ansi(raw_stdout),
+                stdout: clean(raw_stdout, strip),
                 ok: false,
                 result: None,
                 touched: Vec::new(),
@@ -383,7 +422,7 @@ mod tests {
 
     #[test]
     fn missing_or_truncated_envelope_never_reports_ok_true() {
-        let missing = parse_eval_output("lots of output", "", true, 0);
+        let missing = parse_eval_output("lots of output", "", true, 0, true);
         assert!(!missing.ok);
         assert!(
             missing
@@ -399,6 +438,7 @@ mod tests {
             "",
             true,
             0,
+            true,
         );
         assert!(!truncated.ok);
         assert_eq!(truncated.stdout, "prefix");
@@ -416,11 +456,50 @@ mod tests {
             "",
             true,
             0,
+            true,
         );
         assert!(valid.ok);
         assert_eq!(valid.stdout, "hello");
         assert_eq!(valid.result, Some(json!(42)));
         assert_eq!(valid.error, None);
+    }
+
+    #[test]
+    fn an_eval_strips_ansi_by_default_and_never_drops_a_failing_scripts_stderr() {
+        let noisy: String = (1..=200)
+            .map(|i| format!("\u{1b}[33mwarn[{i:03}]: deprecated call\u{1b}[0m\r\n"))
+            .collect();
+        let stripped = clean(&noisy, true);
+        assert!(!stripped.contains('\u{1b}') && !stripped.contains('\r'));
+        assert_eq!(stripped.lines().count(), 200);
+        assert_eq!(
+            (noisy.len(), stripped.len()),
+            (7400, 5400),
+            "ANSI and CR stripped"
+        );
+        assert_eq!(
+            clean(&noisy, false),
+            noisy,
+            "strip_ansi: false keeps it raw"
+        );
+
+        let raw = "\u{1b}[32mdone\u{1b}[0m\n__SW_EVAL_ENVELOPE__{\"ok\":true,\"result\":1}";
+        assert_eq!(parse_eval_output(raw, "", true, 0, true).stdout, "done");
+        assert_eq!(
+            parse_eval_output(raw, "", true, 0, false).stdout,
+            "\u{1b}[32mdone\u{1b}[0m"
+        );
+
+        // Kept by default on success; dropped only when asked, and never for a failure.
+        assert_eq!(kept_stderr(stripped.clone(), false, true, 0), stripped);
+        assert_eq!(kept_stderr(stripped.clone(), true, true, 0), "");
+        assert_eq!(kept_stderr(stripped.clone(), true, false, 0), stripped);
+        assert_eq!(kept_stderr(stripped.clone(), true, true, 1), stripped);
+        assert_eq!(kept_stderr(stripped.clone(), true, false, -1), stripped);
+
+        let defaults: EvalArguments =
+            serde_json::from_value(json!({"machine": "m", "code": "return 1;"})).expect("decodes");
+        assert!(defaults.strip_ansi && !defaults.omit_stderr_on_success);
     }
 
     #[test]
@@ -443,7 +522,7 @@ mod tests {
                 stdout.len(),
                 EVAL_CAPTURE_BYTES
             );
-            let parsed = parse_eval_output(&stdout, &stderr, out.status.success(), 0);
+            let parsed = parse_eval_output(&stdout, &stderr, out.status.success(), 0, true);
             assert!(parsed.ok, "JS chatty eval failed: {:?}", parsed.error);
             assert_eq!(parsed.result, Some(json!({"done": true})));
             assert!(parsed.stdout.contains("stdout capped"));
@@ -467,7 +546,7 @@ mod tests {
                 stdout.len(),
                 EVAL_CAPTURE_BYTES
             );
-            let parsed = parse_eval_output(&stdout, &stderr, out.status.success(), 0);
+            let parsed = parse_eval_output(&stdout, &stderr, out.status.success(), 0, true);
             assert!(parsed.ok, "Python chatty eval failed: {:?}", parsed.error);
             assert_eq!(parsed.result, Some(json!({"done": true})));
             assert!(parsed.stdout.contains("stdout capped"));
@@ -507,7 +586,7 @@ mod tests {
         {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
-            let parsed = parse_eval_output(&stdout, &stderr, out.status.success(), 0);
+            let parsed = parse_eval_output(&stdout, &stderr, out.status.success(), 0, true);
             assert!(parsed.ok, "180 KiB JS eval failed: {:?}", parsed.error);
             assert_eq!(parsed.result, Some(json!({"len": 180, "ok": true})));
         }
@@ -532,7 +611,7 @@ mod tests {
         {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
-            let parsed = parse_eval_output(&stdout, &stderr, out.status.success(), 0);
+            let parsed = parse_eval_output(&stdout, &stderr, out.status.success(), 0, true);
             assert!(parsed.ok, "180 KiB Python eval failed: {:?}", parsed.error);
             assert_eq!(parsed.result, Some(json!({"len": 180, "ok": true})));
         }
