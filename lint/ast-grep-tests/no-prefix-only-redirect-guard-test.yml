@@ -1,0 +1,37 @@
+id: no-prefix-only-redirect-guard
+valid:
+  - |
+    fn redirect(uri_next: Option<String>) -> String {
+        sanitize_next_redirect(uri_next)
+    }
+  - |
+    fn sanitize(next: Option<String>) -> String {
+        next.filter(|n| {
+            let lower = n.to_ascii_lowercase();
+            n.starts_with('/')
+                && !n.starts_with("//")
+                && !n.contains('\\')
+                && !lower.contains("%5c")
+                && !lower.starts_with("/%2f")
+                && !n.bytes().any(|b| b.is_ascii_control())
+        })
+        .unwrap_or_else(|| "/".into())
+    }
+  - |
+    fn abs_only(items: Vec<&str>) -> Vec<&str> {
+        items.into_iter().filter(|h| h.starts_with('/')).collect()
+    }
+invalid:
+  - |
+    fn bad_char(next: Option<String>) -> String {
+        next.filter(|n| n.starts_with('/') && !n.starts_with("//"))
+            .unwrap_or_else(|| "/".into())
+    }
+  - |
+    fn bad_str(next: Option<&str>) -> Option<&str> {
+        next.filter(|p| p.starts_with("/") && !p.starts_with("//"))
+    }
+  - |
+    fn bad_block(next: Option<&str>) -> Option<&str> {
+        next.filter(|p| { p.starts_with('/') && !p.starts_with("//") })
+    }

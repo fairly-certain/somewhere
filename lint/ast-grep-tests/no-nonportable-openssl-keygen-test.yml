@@ -1,0 +1,21 @@
+id: no-nonportable-openssl-keygen
+valid:
+  - |
+    const { key, cert, caPath } = generateSelfSignedCert(dir, { caCommonName: "Mock CA" });
+  - |
+    execFileSync("openssl", ["verify", "-CAfile", caPath, certPath], { encoding: "utf8" });
+  - |
+    Bun.spawn(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", keyPath, "-out", certPath]);
+  - |
+    const hasCurveMention = src.includes("ec_paramgen_curve");
+invalid:
+  - |
+    const cmd = "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout key.pem -out cert.pem";
+  - |
+    const script = `openssl req -x509 -newkey ed25519 -nodes -keyout ${keyPath} -out ${certPath} -days 1`;
+  - |
+    const tpl = `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out ${keyPath}`;
+  - |
+    execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]);
+  - |
+    Bun.spawn(["openssl", "req", "-x509", "-newkey", "ed25519", "-keyout", keyPath, "-out", certPath]);

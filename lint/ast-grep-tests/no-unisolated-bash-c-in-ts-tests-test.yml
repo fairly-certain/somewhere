@@ -1,0 +1,21 @@
+id: no-unisolated-bash-c-in-ts-tests
+valid:
+  - |
+    const proc = Bun.spawnSync(["bash", "--norc", "--noprofile", "-c", cmd], { env: cleanEnv });
+  - |
+    const proc = Bun.spawnSync(["bash", "--norc", "-c", cmd]);
+  - |
+    const proc = spawnSync("bash", ["--norc", "-c", cmd], { encoding: "utf8" });
+  - |
+    const proc = Bun.spawnSync(["sh", "-c", cmd]);
+  - |
+    const guestArgv = ["bash", "-lc", "echo login-shell"];
+invalid:
+  - |
+    const proc = Bun.spawnSync(["bash", "-c", cmd], { stdout: "pipe", stderr: "pipe" });
+  - |
+    const proc = Bun.spawn(['/bin/bash', '-c', script]);
+  - |
+    const proc = spawnSync("bash", ["-c", cmd], { encoding: "utf8" });
+  - |
+    const proc = childProcess.execFileSync("/usr/bin/bash", ["-c", cmd]);

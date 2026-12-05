@@ -223,6 +223,224 @@ func TestComputeProviderPackageScriptsAndCLIWiring(t *testing.T) {
 	}
 }
 
+// knownUnportableComputeShMocks lists pre-existing [lanes.providers] compute mocks that spawn
+// host "sh" without yet short-circuiting or rewriting "/bin/true" for macOS (where /usr/bin/true
+// exists and /bin/true is absent; fixed for daytona in 4a9d35e):
+//   - providers/compute/exe/test/mock-exe.ts:366 (`spawnSync("sh", ["-c", remoteShellCmd])`,
+//     hit by exe's `waitForExecReady` `/bin/true` probe)
+//   - providers/compute/modal/test/mock-modal.ts:166-168 (`Bun.spawnSync(argv)` with
+//     `["sh", "-c", "/bin/true"]` from modal's `waitForExecReady` probe)
+//   - providers/compute/vercel/test/mock-vercel.ts:190 (`Bun.spawnSync([String(jsonBody.command ?? "sh"), ...args])`)
+//
+// (Note: providers/compute/e2b/test/mock-e2b.ts:85 also spawns `[body.process.cmd, ...args]`
+// directly and receives `/bin/sh -c /bin/true` from e2b's `waitForExecReady`.)
+// Never add new entries here; remove entries as [lanes.providers] makes those mocks portable.
+var knownUnportableComputeShMocks = map[string]bool{
+	"providers/compute/exe/test/mock-exe.ts":       true,
+	"providers/compute/modal/test/mock-modal.ts":   true,
+	"providers/compute/vercel/test/mock-vercel.ts": true,
+}
+
+var (
+	providerSDKImportRe = regexp.MustCompile(`(?m)\b(?:import|export)\b[\s\S]*?\bfrom\s*["'](?:@somewhere/provider-sdk(?:/[^"']*)?|(?:\.\./)+sdk/ts/provider-sdk(?:/[^"']*)?)["']`)
+	mockDirectShSpawnRe = regexp.MustCompile(`\b(?:Bun\.)?spawn(?:Sync)?\s*\(\s*(?:\[\s*)?(?:["'](?:/(?:usr/)?bin/)?sh["']|[^\n;]*?\?\?\s*["'](?:/(?:usr/)?bin/)?sh["'])`)
+	mockArgvShLiteralRe = regexp.MustCompile(`\[\s*["'](?:/(?:usr/)?bin/)?sh["']\s*,`)
+	mockArgvSpawnRe     = regexp.MustCompile(`\b(?:Bun\.)?spawn(?:Sync)?\s*\(\s*argv\b`)
+)
+
+// TestComputeProviderSDKAndMockPortability enforces that:
+//  1. Every TypeScript compute provider (`providers/compute/<kind>/src/provider.ts`) imports
+//     from `@somewhere/provider-sdk` (package specifier or relative `sdk/ts/provider-sdk` path)
+//     so no provider hand-rolls raw Protocol 2 stdio framing or unbrokered HTTP.
+//  2. Every `providers/compute/<kind>/test/mock*.ts` that spawns host `"sh"` (`spawn`,
+//     `spawnSync`, `Bun.spawn`, `Bun.spawnSync`) handles `"/bin/true"` portably so macOS hosts
+//     (which have `/usr/bin/true` and no `/bin/true`) do not fail `waitForExecReady` probes
+//     (caught in daytona's mock on macOS and fixed in 4a9d35e).
+func TestComputeProviderSDKAndMockPortability(t *testing.T) {
+	root := wiringRepoRoot(t)
+	computeDir := filepath.Join(root, "providers", "compute")
+	entries, err := os.ReadDir(computeDir)
+	if err != nil {
+		t.Fatalf("read %s: %v", computeDir, err)
+	}
+
+	sawTSProvider := false
+	sawPortableShMock := false
+
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		kind := entry.Name()
+		dir := filepath.Join(computeDir, kind)
+
+		pkgPath := filepath.Join(dir, "package.json")
+		cargoPath := filepath.Join(dir, "Cargo.toml")
+		_, hasPkg := os.Stat(pkgPath)
+		_, hasCargo := os.Stat(cargoPath)
+
+		providerTS := filepath.Join(dir, "src", "provider.ts")
+		if raw, err := os.ReadFile(providerTS); err == nil { // #nosec G304 -- repo-relative test input.
+			sawTSProvider = true
+			if !providerImportsSDK(string(raw)) {
+				t.Errorf(
+					"providers/compute/%s/src/provider.ts must import from @somewhere/provider-sdk "+
+						"(or relative sdk/ts/provider-sdk) rather than hand-rolling Protocol 2 framing or HTTP",
+					kind,
+				)
+			}
+		} else if hasPkg == nil && hasCargo != nil {
+			t.Errorf("TypeScript compute provider providers/compute/%s is missing src/provider.ts", kind)
+		}
+
+		mocks, err := filepath.Glob(filepath.Join(dir, "test", "mock*.ts"))
+		if err != nil {
+			t.Fatalf("glob mocks in %s: %v", dir, err)
+		}
+		sort.Strings(mocks)
+		for _, mockPath := range mocks {
+			raw, err := os.ReadFile(mockPath) // #nosec G304 -- repo-relative test input.
+			if err != nil {
+				t.Fatalf("read %s: %v", mockPath, err)
+			}
+			rel, err := filepath.Rel(root, mockPath)
+			if err != nil {
+				t.Fatalf("rel %s: %v", mockPath, err)
+			}
+			rel = filepath.ToSlash(rel)
+
+			spawnsSh, handlesBinTrue := checkMockShPortability(string(raw))
+			if !spawnsSh {
+				continue
+			}
+			if handlesBinTrue {
+				sawPortableShMock = true
+				if knownUnportableComputeShMocks[rel] {
+					t.Logf("note: %s now handles /bin/true portably; remove it from knownUnportableComputeShMocks in tools/internal/checktier/wiring_test.go", rel)
+				}
+				continue
+			}
+			if !knownUnportableComputeShMocks[rel] {
+				t.Errorf(
+					"%s spawns host \"sh\" without handling \"/bin/true\" portably "+
+						"(macOS has /usr/bin/true and no /bin/true; short-circuit or rewrite \"/bin/true\" as in mock-boat.ts / mock-daytona.ts)",
+					rel,
+				)
+			}
+		}
+	}
+
+	if !sawTSProvider {
+		t.Fatal("found no TypeScript compute providers under providers/compute/*/src/provider.ts")
+	}
+	if !sawPortableShMock {
+		t.Fatal("expected at least one portable sh-spawning compute mock (e.g. mock-boat.ts, mock-daytona.ts)")
+	}
+}
+
+func providerImportsSDK(src string) bool {
+	return providerSDKImportRe.MatchString(stripTSComments(src))
+}
+
+func checkMockShPortability(src string) (spawnsSh, handlesBinTrue bool) {
+	code := stripTSComments(src)
+	spawnsSh = mockDirectShSpawnRe.MatchString(code) ||
+		(mockArgvShLiteralRe.MatchString(code) && mockArgvSpawnRe.MatchString(code))
+	handlesBinTrue = strings.Contains(code, `"/bin/true"`) || strings.Contains(code, `'/bin/true'`)
+	return spawnsSh, handlesBinTrue
+}
+
+// stripTSComments removes // line comments and /* ... */ block comments while preserving
+// single-, double-, and template-quoted string literals (so URLs like "https://..." are intact
+// and commented-out imports or "/bin/true" mentions cannot satisfy structural checks).
+func stripTSComments(src string) string {
+	var b strings.Builder
+	b.Grow(len(src))
+	for i := 0; i < len(src); {
+		ch := src[i]
+		if ch == '"' || ch == '\'' || ch == '`' {
+			quote := ch
+			b.WriteByte(ch)
+			i++
+			for i < len(src) {
+				c := src[i]
+				b.WriteByte(c)
+				i++
+				if c == '\\' && i < len(src) {
+					b.WriteByte(src[i])
+					i++
+					continue
+				}
+				if c == quote {
+					break
+				}
+			}
+			continue
+		}
+		if ch == '/' && i+1 < len(src) {
+			if src[i+1] == '/' {
+				i += 2
+				for i < len(src) && src[i] != '\n' {
+					i++
+				}
+				continue
+			}
+			if src[i+1] == '*' {
+				i += 2
+				for i+1 < len(src) && (src[i] != '*' || src[i+1] != '/') {
+					if src[i] == '\n' {
+						b.WriteByte('\n')
+					}
+					i++
+				}
+				if i+1 < len(src) {
+					i += 2
+				}
+				continue
+			}
+		}
+		b.WriteByte(ch)
+		i++
+	}
+	return b.String()
+}
+
+func TestComputeProviderSDKAndMockPortabilityHelpers(t *testing.T) {
+	if !providerImportsSDK(`import { defineComputeProvider } from "@somewhere/provider-sdk";`) {
+		t.Fatal("expected package @somewhere/provider-sdk import to match")
+	}
+	if !providerImportsSDK("import {\n  defineComputeProvider,\n} from \"../../../../sdk/ts/provider-sdk/src/index.ts\";") {
+		t.Fatal("expected relative sdk/ts/provider-sdk import to match")
+	}
+	if providerImportsSDK("// import { defineComputeProvider } from \"@somewhere/provider-sdk\";\nexport const x = 1;\n") {
+		t.Fatal("commented-out SDK import must not satisfy providerImportsSDK")
+	}
+
+	spawns, portable := checkMockShPortability(`
+		// Probe uses "/bin/true" in real provider
+		const url = "https://127.0.0.1";
+		const proc = Bun.spawn(["sh", "-c", rawCmd], { stdout: "pipe" });
+	`)
+	if !spawns || portable {
+		t.Fatalf("expected unportable sh mock (spawns=true, portable=false), got spawns=%v portable=%v", spawns, portable)
+	}
+
+	spawns, portable = checkMockShPortability(`
+		if (trimmedCmd === "/bin/true" || trimmedCmd === "true") {
+			return send(200, { exitCode: 0, result: "" });
+		}
+		const proc = spawnSync("sh", ["-c", cmd]);
+	`)
+	if !spawns || !portable {
+		t.Fatalf("expected portable sh mock (spawns=true, portable=true), got spawns=%v portable=%v", spawns, portable)
+	}
+
+	spawns, _ = checkMockShPortability(`export function mockFly() { return {}; }`)
+	if spawns {
+		t.Fatal("non-spawning mock must report spawns=false")
+	}
+}
+
 // TestIngressAndNetworkProviderPackageScripts verifies that every TypeScript provider bundle
 // under providers/ingress/* and providers/network/* declares bin, scripts.build, and scripts.test
 // in package.json (matching TestComputeProviderPackageScriptsAndCLIWiring).
@@ -403,6 +621,7 @@ func TestWiringCheckScheduledInSmokeForCrossLaneFiles(t *testing.T) {
 	for _, changed := range []string{
 		"clients/cli/pkg/cli/init_cmd.go",
 		"clients/cli/pkg/cli/machine.go",
+		"clients/cli/pkg/cli/provider.go",
 		"clients/cli/pkg/cli/ingress_cmd.go",
 		"clients/cli/pkg/cli/exec.go",
 		"clients/cli/pkg/cli/registry_render.go",
@@ -410,6 +629,8 @@ func TestWiringCheckScheduledInSmokeForCrossLaneFiles(t *testing.T) {
 		"clients/cli/pkg/contract/contract.gen.go",
 		"providers/compute/docker/src/socket.rs",
 		"providers/compute/boxlite/package.json",
+		"providers/compute/daytona/src/provider.ts",
+		"providers/compute/daytona/test/mock-daytona.ts",
 		"providers/ingress/dns01-wildcard/package.json",
 		"clients/ts/src/client.ts",
 		"sdk/ts/provider-sdk/src/index.ts",
@@ -438,6 +659,7 @@ func TestWiringCheckScheduledInSmokeForCrossLaneFiles(t *testing.T) {
 	for _, name := range []string{
 		"TestDockerSocketFallbackParity",
 		"TestComputeProviderPackageScriptsAndCLIWiring",
+		"TestComputeProviderSDKAndMockPortability",
 		"TestIngressAndNetworkProviderPackageScripts",
 		"TestTypeScriptPackagesHaveTsconfigCoverage",
 		"TestRecurringCapabilitiesNotSubmittedByCLI",

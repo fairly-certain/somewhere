@@ -1,0 +1,21 @@
+# Redirect-target filters must not rely solely on `.starts_with('/') && !.starts_with("//")`.
+# Under the WHATWG URL Standard, browsers normalize `\` to `/` when resolving a `Location`
+# header, so `/\evil.com` passes a prefix-only check and redirects off-origin to `https://evil.com`
+# (Bug 05-F04, fixed in 3f2715c). Use `sanitize_next_redirect`, which additionally rejects
+# backslashes, percent-encoded slashes/backslashes, and ASCII control characters.
+id: no-prefix-only-redirect-guard
+language: rust
+severity: error
+message: prefix-only .starts_with('/') && !.starts_with("//") redirect filter admits /\evil.com open redirects
+note: Use sanitize_next_redirect (which also rejects backslashes, encoded slashes/backslashes, and ASCII control characters) instead of a prefix-only filter.
+files:
+  - "core/**/*.rs"
+  - "daemon/**/*.rs"
+  - "families/**/*.rs"
+  - "providers/**/*.rs"
+rule:
+  any:
+    - pattern: $TARGET.filter(|$X| $X.starts_with('/') && !$X.starts_with("//"))
+    - pattern: $TARGET.filter(|$X| $X.starts_with("/") && !$X.starts_with("//"))
+    - pattern: $TARGET.filter(|$X| { $X.starts_with('/') && !$X.starts_with("//") })
+    - pattern: $TARGET.filter(|$X| { $X.starts_with("/") && !$X.starts_with("//") })

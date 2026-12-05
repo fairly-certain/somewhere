@@ -1085,19 +1085,20 @@ func hasRustRule12File(changed []string) bool {
 	return false
 }
 
-const wiringCheckPattern = "^Test(DockerSocketFallbackParity|ComputeProviderPackageScriptsAndCLIWiring|IngressAndNetworkProviderPackageScripts|TypeScriptPackagesHaveTsconfigCoverage|RecurringCapabilitiesNotSubmittedByCLI|CLITimeoutFlagsAcceptDurations|CLIOpResultReadsHydrateSpilledArtifacts)$"
+const wiringCheckPattern = "^Test(DockerSocketFallbackParity|ComputeProviderPackageScriptsAndCLIWiring|ComputeProviderSDKAndMockPortability|IngressAndNetworkProviderPackageScripts|TypeScriptPackagesHaveTsconfigCoverage|RecurringCapabilitiesNotSubmittedByCLI|CLITimeoutFlagsAcceptDurations|CLIOpResultReadsHydrateSpilledArtifacts)$"
 
 // wiringChecks runs fast cross-lane parity tests whenever a change touches files whose
 // invariants span lanes (CLI init Docker discovery vs sw-kind-docker socket candidates;
-// compute/ingress/network provider bundles vs CLI metadata; TypeScript package tsconfig
-// coverage; recurring Rust capabilities vs CLI root-intent submission), and the CLI's two
-// downward-only ratchets (cli_ratchet_test.go): no new numeric --timeout flag, and no new read
-// of an Operation's Result that no hydration covers.
+// compute/ingress/network provider bundles, SDK imports, and mock portability vs CLI metadata;
+// TypeScript package tsconfig coverage; recurring Rust capabilities vs CLI root-intent
+// submission), and the CLI's two downward-only ratchets (cli_ratchet_test.go): no new numeric
+// --timeout flag, and no new read of an Operation's Result that no hydration covers.
 func wiringChecks(b planner, in Inputs) {
 	var matched []string
 	for _, f := range in.Changed {
 		if f == "clients/cli/pkg/cli/init_cmd.go" ||
 			f == "clients/cli/pkg/cli/machine.go" ||
+			f == "clients/cli/pkg/cli/provider.go" ||
 			strings.HasPrefix(f, "providers/compute/") ||
 			strings.HasPrefix(f, "providers/ingress/") ||
 			strings.HasPrefix(f, "providers/network/") ||

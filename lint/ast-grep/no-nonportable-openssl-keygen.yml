@@ -1,0 +1,48 @@
+# Self-signed TLS certificates in TypeScript mocks and tests must use `generateSelfSignedCert`
+# from `@somewhere/provider-sdk/test-tls` (RSA-2048 normalized to PKCS#8) rather than invoking
+# `openssl` with `ec_paramgen_curve`, `-newkey ed25519`, or `-newkey ec`. macOS `/usr/bin/openssl`
+# (LibreSSL) emits explicit EC curve parameters that fail `Bun.serve` / `node:https` BoringSSL
+# with `OPENSSL_internal:DECODE_ERROR`, and older LibreSSL builds reject `-newkey ed25519`
+# (fixed across provider mocks in e29834a).
+id: no-nonportable-openssl-keygen
+language: typescript
+severity: error
+message: non-portable openssl EC/Ed25519 key generation breaks Bun.serve / node:https TLS on macOS
+note: Use generateSelfSignedCert from @somewhere/provider-sdk/test-tls instead of invoking openssl with ec_paramgen_curve, -newkey ed25519, or -newkey ec.
+files:
+  - "providers/**/*.ts"
+  - "sdk/**/*.ts"
+  - "clients/**/*.ts"
+rule:
+  any:
+    # Shell command string or template literal invoking openssl with non-portable EC/Ed25519 flags.
+    - any:
+        - kind: string
+        - kind: template_string
+      regex: '(?s)\bopenssl\b.*(\bec_paramgen_curve\b|-newkey\s+(ed25519\b|ec\b))'
+    # Argv array starting with "openssl" (e.g. Bun.spawn(["openssl", "req", "-newkey", "ed25519", ...])).
+    - kind: array
+      all:
+        - has:
+            kind: string
+            regex: '^["'']openssl["'']$'
+        - any:
+            - has:
+                kind: string
+                regex: 'ec_paramgen_curve:'
+            - regex: '(?s)["'']-newkey["'']\s*,\s*["''](ed25519|ec(:[^"'']*)?)["'']'
+    # Direct process spawn call ("openssl", ["req", "-newkey", "ec", ...]).
+    - kind: call_expression
+      has:
+        field: arguments
+        all:
+          - has:
+              kind: string
+              regex: '^["'']openssl["'']$'
+          - has:
+              kind: array
+              any:
+                - has:
+                    kind: string
+                    regex: 'ec_paramgen_curve:'
+                - regex: '(?s)["'']-newkey["'']\s*,\s*["''](ed25519|ec(:[^"'']*)?)["'']'

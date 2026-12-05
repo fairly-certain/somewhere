@@ -1,0 +1,61 @@
+# Spawning non-interactive `bash -c` in TypeScript tests without `--norc` fails over SSH on
+# macOS (and Debian/Ubuntu builds with `SSH_SOURCE_BASHRC`), where non-interactive `bash`
+# sources `~/.bashrc` and pollutes `stderr` whenever `SSH_CLIENT` or `SSH_CONNECTION` is set
+# in the inherited environment (fixed in daytona's exec-hardening tests in 4a9d35e).
+id: no-unisolated-bash-c-in-ts-tests
+language: typescript
+severity: error
+message: spawning non-interactive bash -c in TypeScript tests without --norc sources ~/.bashrc over SSH
+note: Pass "--norc" (and "--noprofile", plus strip SSH_CLIENT/SSH_CONNECTION/BASH_ENV from env when asserting clean stderr), e.g. ["bash", "--norc", "-c", cmd] or spawnSync("bash", ["--norc", "-c", cmd]).
+files:
+  - "providers/**/test/**/*.ts"
+  - "sdk/**/test/**/*.ts"
+# Pre-existing [lanes.providers] test files that still use `Bun.spawnSync(["bash", "-c", ...])`
+# (boat.test.ts:495,761; bulk-exec-hardening.test.ts:263,656; mock-instabox.ts:158). Remove an
+# entry once the providers lane adds `"--norc"` at those sites.
+ignores:
+  - "providers/compute/boat/test/boat.test.ts"
+  - "providers/compute/boat/test/bulk-exec-hardening.test.ts"
+  - "providers/compute/instabox/test/mock-instabox.ts"
+rule:
+  any:
+    # Array argv form, e.g. Bun.spawnSync(["bash", "-c", cmd]) or const argv = ["/bin/bash", "-c", cmd].
+    - kind: array
+      all:
+        - has:
+            nthChild: 1
+            kind: string
+            regex: '^["''](?:(?:/usr)?/bin/)?bash["'']$'
+        - has:
+            nthChild: 2
+            kind: string
+            regex: '^["'']-c["'']$'
+    # Node child_process form, e.g. spawnSync("bash", ["-c", cmd]) or execFileSync("/bin/bash", ["-c", cmd]).
+    - kind: call_expression
+      all:
+        - any:
+            - has:
+                field: function
+                kind: identifier
+                regex: '^(spawn|spawnSync|execFile|execFileSync)$'
+            - has:
+                field: function
+                kind: member_expression
+                has:
+                  field: property
+                  kind: property_identifier
+                  regex: '^(spawn|spawnSync|execFile|execFileSync)$'
+        - has:
+            field: arguments
+            all:
+              - has:
+                  nthChild: 1
+                  kind: string
+                  regex: '^["''](?:(?:/usr)?/bin/)?bash["'']$'
+              - has:
+                  nthChild: 2
+                  kind: array
+                  has:
+                    nthChild: 1
+                    kind: string
+                    regex: '^["'']-c["'']$'
