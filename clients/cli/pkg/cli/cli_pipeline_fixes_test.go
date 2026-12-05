@@ -51,6 +51,10 @@ func shortenSafeReadBackoffForTest(t *testing.T, d time.Duration) {
 
 func TestWedgedDaemonSocketFailsFastForReadCommands(t *testing.T) {
 	shortenDaemonTimeoutsForTest(t, 150*time.Millisecond)
+	// The wedged daemon accepts and never answers, so every case sits out the header or
+	// request timeout; 50ms proves the same fast failure. The dial keeps 150ms, since the
+	// dial is expected to succeed.
+	daemonResponseHeaderTimeout, daemonRequestTimeout = 50*time.Millisecond, 50*time.Millisecond
 
 	dir, err := os.MkdirTemp("/tmp", "sw-wedged-")
 	if err != nil {
