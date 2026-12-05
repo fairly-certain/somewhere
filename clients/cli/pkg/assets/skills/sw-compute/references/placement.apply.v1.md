@@ -4,7 +4,7 @@ Admit a placement plan atomically on its selected instance.
 
 - Effect: idempotent_write; undone by placement.release.v1; holds a workflow and workflow Lease.
 - Use when: Send a fresh placement.plan.v1 apply member unchanged.
-- Avoid when: Plan expired or selected nothing.
+- Avoid when: Plan expired before sending, or selected nothing.
 - Prerequisite, fresh plan: From placement.plan.v1.
 - Arguments:
   - `configuration` string, required: Instance configuration Generation.
@@ -16,6 +16,8 @@ Admit a placement plan atomically on its selected instance.
   - `requirements` object, required: Plan requirements.
   - `resource_generation` integer, required: Placement Generation.
   - `lease_minutes` integer: Lease minutes.
+  - `planned_cost` object: The instance's hourly price as the plan read it; a re-plan after expiry never pays more.
+  - `planned_payg` boolean: Whether the plan read the instance as pay-as-you-go; a re-plan after expiry never moves onto it.
   - `shards` integer: Reserved shard count.
   - `spend_scope` string: Atomic spend scope.
 

@@ -12,9 +12,11 @@ Run a short JavaScript (Node.js) or Python Code-Mode script inside a running mac
   - `instance` string
   - `language` string: Runtime language: "js" (default, Node.js) or "python".
   - `max_output_bytes` integer: Maximum stdout/stderr bytes kept before the inline limits of 8 KiB and 4 KiB (default 24576, at most 65536).
+  - `omit_stderr_on_success` boolean: False by default, since a script's stderr is its own console.error output: when true, drop stderr of a script that succeeds. A failing script's stderr is always kept.
   - `repositories` array
   - `repository` string
   - `root` string
+  - `strip_ansi` boolean: True by default: strip ANSI escape codes and carriage-return progress redraws from stdout and stderr.
   - `timeout_seconds` integer: Script timeout in seconds (default 30, max 120).
   - `write` boolean: False by default (read-only). Set true to enable transactional ws.write/ws.replace under the workspace ExclusiveWrite Lease.
 
