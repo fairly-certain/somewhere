@@ -162,13 +162,15 @@ func TestCompositeOperationSurfacesActualChildApprovalID(t *testing.T) {
 				for id := range f.ops {
 					parentID = id
 				}
+				// Read parentID under the lock: the events handler writes it concurrently.
+				parent := parentID
 				f.mu.Unlock()
 				f.write(w, http.StatusOK, map[string]any{
 					"view": "decisions",
 					"rows": []decisionRow{
 						{
 							Operation: childID,
-							TreeRoot:  parentID,
+							TreeRoot:  parent,
 							Action:    capability.MachineProvisionV1,
 							AnswerKey: childAttempt,
 						},
@@ -186,9 +188,11 @@ func TestCompositeOperationSurfacesActualChildApprovalID(t *testing.T) {
 				for id := range f.ops {
 					parentID = id
 				}
+				// Read parentID under the lock: the decisions handler writes it concurrently.
+				parent := parentID
 				f.mu.Unlock()
 				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = fmt.Fprintf(w, "id: 1\nevent: admitted\ndata: {\"kind\":\"admitted\",\"intent\":\"wait\",\"subjects\":[{\"subject\":\"attempt:%s/parent-wait\"}]}\n\n", parentID)
+				_, _ = fmt.Fprintf(w, "id: 1\nevent: admitted\ndata: {\"kind\":\"admitted\",\"intent\":\"wait\",\"subjects\":[{\"subject\":\"attempt:%s/parent-wait\"}]}\n\n", parent)
 				w.(http.Flusher).Flush()
 				<-r.Context().Done()
 			default:
@@ -206,19 +210,22 @@ func TestCompositeOperationSurfacesActualChildApprovalID(t *testing.T) {
 		cmd.SetErr(io.Discard)
 		access := newDaemonAccess(f.socket, f.intents, io.Discard)
 		_, err := submitAndFollowUp(cmd, &globalOptions{}, access, capability.MachineCreateV1, "", false, map[string]any{"machine": "docker/workspace"})
+		f.mu.Lock()
+		parent := parentID
+		f.mu.Unlock()
 		var typed *clierror.Error
 		if !errors.As(err, &typed) || typed.Code != "SW_APPROVAL_REQUIRED" {
 			t.Fatalf("expected SW_APPROVAL_REQUIRED, got %v", err)
 		}
 		if typed.Operation != childID {
-			t.Fatalf("SW_APPROVAL_REQUIRED Operation = %q, want child %q (not parent %q)", typed.Operation, childID, parentID)
+			t.Fatalf("SW_APPROVAL_REQUIRED Operation = %q, want child %q (not parent %q)", typed.Operation, childID, parent)
 		}
 		wantCmd := fmt.Sprintf("sw operation answer %s --attempt %s --once", childID, childAttempt)
 		if !strings.Contains(typed.Hint, wantCmd) {
 			t.Fatalf("hint must name child operation answer command %q, got: %q", wantCmd, typed.Hint)
 		}
-		if parentID != "" && strings.Contains(typed.Hint, parentID) {
-			t.Fatalf("hint must NOT name parent operation ID %q, got: %q", parentID, typed.Hint)
+		if parent != "" && strings.Contains(typed.Hint, parent) {
+			t.Fatalf("hint must NOT name parent operation ID %q, got: %q", parent, typed.Hint)
 		}
 	})
 
