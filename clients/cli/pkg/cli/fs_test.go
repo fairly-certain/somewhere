@@ -332,3 +332,82 @@ func TestFSWriteAndPatchAreWorkspacePatchSteps(t *testing.T) {
 		t.Fatalf("sent=%+v", last)
 	}
 }
+
+func TestParseFSRunTimeoutSeconds(t *testing.T) {
+	valid := []struct {
+		in   string
+		want int
+	}{
+		{"0", 0},
+		{"3", 3},
+		{"120", 120},
+		{"0s", 0},
+		{"3s", 3},
+		{"1m30s", 90},
+		{"2m", 120},
+		{"500ms", 1},
+		{"1500ms", 2},
+		{"250ms", 1},
+		{" 45s ", 45},
+	}
+	for _, tc := range valid {
+		got, err := parseFSRunTimeoutSeconds(tc.in)
+		if err != nil {
+			t.Fatalf("parseFSRunTimeoutSeconds(%q) unexpected error: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("parseFSRunTimeoutSeconds(%q) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+
+	invalid := []string{"", "   ", "-1", "-3s", "abc", "3x", "1.5"}
+	for _, raw := range invalid {
+		_, err := parseFSRunTimeoutSeconds(raw)
+		var typed *clierror.Error
+		if !errors.As(err, &typed) || typed.Code != "SW_FS_RUN_INVALID" {
+			t.Fatalf("parseFSRunTimeoutSeconds(%q) expected SW_FS_RUN_INVALID, got err=%v", raw, err)
+		}
+	}
+}
+
+func TestFSRunTimeoutAcceptsDurationAndSeconds(t *testing.T) {
+	cases := []struct {
+		flag string
+		want float64
+	}{
+		{"3", 3},
+		{"120", 120},
+		{"3s", 3},
+		{"1m30s", 90},
+		{"500ms", 1},
+	}
+	for _, tc := range cases {
+		f := startExecFakeDaemon(t)
+		f.execHandler = func(map[string]any) (int, string, string, *contract.ErrorDetail) {
+			return 0, "ok\n", "", nil
+		}
+		stdout, stderr, err := f.run("", "fs", "run", "9054", "--timeout", tc.flag, "--", "echo", "ok")
+		if err != nil {
+			t.Fatalf("fs run --timeout %s failed: %v stderr=%q", tc.flag, err, stderr)
+		}
+		if stdout != "ok\n" {
+			t.Fatalf("stdout=%q want %q", stdout, "ok\n")
+		}
+		if len(f.sent) != 1 {
+			t.Fatalf("expected 1 machine.exec.v1 call, got %d", len(f.sent))
+		}
+		if got := f.sent[0].Arguments["timeout_seconds"]; got != tc.want {
+			t.Fatalf("--timeout %s sent timeout_seconds=%v (%T), want %v", tc.flag, got, got, tc.want)
+		}
+	}
+
+	f := startExecFakeDaemon(t)
+	_, _, err := f.run("", "fs", "run", "9054", "--timeout", "not-a-duration", "--", "echo", "ok")
+	var typed *clierror.Error
+	if !errors.As(err, &typed) || typed.Code != "SW_FS_RUN_INVALID" {
+		t.Fatalf("expected SW_FS_RUN_INVALID for invalid --timeout, got err=%v", err)
+	}
+	if len(f.sent) != 0 {
+		t.Fatalf("invalid --timeout must fail before contacting daemon, got %d calls", len(f.sent))
+	}
+}

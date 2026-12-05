@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
@@ -1038,11 +1039,43 @@ func parseRunStepSpec(spec string) ([]string, error) {
 	return argv, nil
 }
 
+// parseFSRunTimeoutSeconds parses --timeout as either plain integer seconds
+// (e.g. "3", "120") or Go duration syntax (e.g. "3s", "1m30s", "500ms").
+// Positive sub-second durations round up to 1 second so callers specifying
+// sub-second durations do not silently disable the timeout.
+func parseFSRunTimeoutSeconds(raw string) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, clierror.New("SW_FS_RUN_INVALID", "invalid --timeout \"\": expected integer seconds or Go duration (e.g. 30, 3s, 1m30s, 500ms)")
+	}
+	if sec, err := strconv.Atoi(trimmed); err == nil {
+		if sec < 0 {
+			return 0, clierror.New("SW_FS_RUN_INVALID", fmt.Sprintf("invalid --timeout %q: must be >= 0", raw))
+		}
+		return sec, nil
+	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil {
+		return 0, clierror.New("SW_FS_RUN_INVALID", fmt.Sprintf("invalid --timeout %q: expected integer seconds or Go duration (e.g. 30, 3s, 1m30s, 500ms)", raw))
+	}
+	if d < 0 {
+		return 0, clierror.New("SW_FS_RUN_INVALID", fmt.Sprintf("invalid --timeout %q: must be >= 0", raw))
+	}
+	if d == 0 {
+		return 0, nil
+	}
+	secs := int((d + time.Second - 1) / time.Second)
+	if secs < 1 {
+		secs = 1
+	}
+	return secs, nil
+}
+
 func newFSRunCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
-	var repoName, rootDir, grepPattern string
+	var repoName, rootDir, grepPattern, timeoutRaw string
 	var stepSpecs []string
 	var exclusiveWrite, parallel, rawANSI, keepStderr bool
-	var timeoutSec, tailLines, stdoutTail, stderrTail, contextLines int
+	var tailLines, stdoutTail, stderrTail, contextLines int
 	command := &cobra.Command{
 		Use:   "run <machine> [-- <argv...>]",
 		Short: "Run a command or parallel steps inside a running machine via workspace.run.v1 without a login shell",
@@ -1051,6 +1084,13 @@ func newFSRunCommand(options *globalOptions, daemon daemonPaths) *cobra.Command 
 			execDir, resolvedRepo, resolvedRoot, err := resolveFSScope(repoName, rootDir)
 			if err != nil {
 				return err
+			}
+			var timeoutSec int
+			if cmd.Flags().Changed("timeout") {
+				timeoutSec, err = parseFSRunTimeoutSeconds(timeoutRaw)
+				if err != nil {
+					return err
+				}
 			}
 			hasCmd := len(args) > 1
 			hasSteps := len(stepSpecs) > 0
@@ -1209,7 +1249,7 @@ func newFSRunCommand(options *globalOptions, daemon daemonPaths) *cobra.Command 
 	command.Flags().StringVar(&grepPattern, "grep", "", "Keep only lines matching '|' separated case-insensitive substrings (e.g. 'not ok|FAIL|Error')")
 	command.Flags().IntVar(&contextLines, "context-lines", 2, "Lines of context kept around each --grep match (0..20)")
 	command.Flags().BoolVar(&exclusiveWrite, "exclusive-write", false, "Acquire the workspace exclusive writer lease while running")
-	command.Flags().IntVar(&timeoutSec, "timeout", 0, "Optional command timeout in seconds")
+	command.Flags().StringVar(&timeoutRaw, "timeout", "", "Optional command timeout (integer seconds or Go duration, e.g. 30, 3s, 1m30s, 500ms)")
 	return command
 }
 

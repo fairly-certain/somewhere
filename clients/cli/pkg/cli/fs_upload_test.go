@@ -2,34 +2,71 @@ package cli
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 )
 
+type guestShellFakeHooks struct {
+	mutateStdin  func(callIdx int, raw []byte) []byte
+	beforeExec   func(callIdx int, argv []string)
+	inFlight     atomic.Int32
+	peakInFlight atomic.Int32
+}
+
 // runGuestShellFake wires an execFakeDaemon so every machine.exec.v1 call (inline or
-// streamed) executes the real POSIX `sh -c ...` command inside guestHome. The optional
-// mutateStdin hook receives (callIndex, rawStdinBytes) and can truncate or corrupt the
-// stream before it reaches the guest shell.
+// streamed) executes the real POSIX `sh -c ...` command inside guestHome. It supports
+// concurrent streamed ops by resolving each opID to its exact sent intent index.
 func runGuestShellFake(t *testing.T, guestHome string, extraEnv []string, mutateStdin func(callIdx int, raw []byte) []byte) *execFakeDaemon {
 	t.Helper()
+	var hooks *guestShellFakeHooks
+	if mutateStdin != nil {
+		hooks = &guestShellFakeHooks{mutateStdin: mutateStdin}
+	}
+	f, _ := runGuestShellFakeWithHooks(t, guestHome, extraEnv, hooks)
+	return f
+}
+
+func runGuestShellFakeWithHooks(t *testing.T, guestHome string, extraEnv []string, hooks *guestShellFakeHooks) (*execFakeDaemon, *guestShellFakeHooks) {
+	t.Helper()
+	if hooks == nil {
+		hooks = &guestShellFakeHooks{}
+	}
 	f := startExecFakeDaemon(t)
 	execShell := func(args map[string]any, stdinBytes []byte, callIdx int) (int, string, string) {
+		cur := hooks.inFlight.Add(1)
+		for {
+			prev := hooks.peakInFlight.Load()
+			if cur <= prev || hooks.peakInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer hooks.inFlight.Add(-1)
+
 		rawArgv, _ := args["argv"].([]any)
 		argv := make([]string, len(rawArgv))
 		for i, a := range rawArgv {
 			argv[i], _ = a.(string)
 		}
-		if mutateStdin != nil && len(stdinBytes) > 0 {
-			stdinBytes = mutateStdin(callIdx, stdinBytes)
+		if hooks.beforeExec != nil {
+			hooks.beforeExec(callIdx, argv)
+		}
+		if hooks.mutateStdin != nil && len(stdinBytes) > 0 {
+			stdinBytes = hooks.mutateStdin(callIdx, stdinBytes)
 		}
 		cmd := exec.Command(argv[0], argv[1:]...) // #nosec G204 -- controlled test execution of CLI-generated sh -c upload scripts
 		cmd.Dir = guestHome
@@ -71,10 +108,13 @@ func runGuestShellFake(t *testing.T, guestHome string, extraEnv []string, mutate
 			}
 		}
 		f.mu.Lock()
-		callIdx := len(f.sent) - 1
+		r, _ := utf8.DecodeLastRuneInString(opID)
+		callIdx := int(r-'A') - 1
+		if callIdx < 0 || callIdx >= len(f.sent) {
+			callIdx = len(f.sent) - 1
+		}
 		args := f.sent[callIdx].Arguments
 		f.mu.Unlock()
-		_ = opID
 		code, stdout, stderr := execShell(args, raw, callIdx)
 		var frames []contract.TerminalFrame
 		if stdout != "" {
@@ -88,7 +128,7 @@ func runGuestShellFake(t *testing.T, guestHome string, extraEnv []string, mutate
 		frames = append(frames, contract.TerminalFrame{Kind: contract.TerminalFrameKindExit, Status: &code})
 		return frames
 	}
-	return f
+	return f, hooks
 }
 
 func makeBinaryPayload(size int) []byte {
@@ -104,23 +144,43 @@ func makeBinaryPayload(size int) []byte {
 	return out
 }
 
-func assertNoStagingFiles(t *testing.T, dir string) {
-	t.Helper()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
+// makeIncompressiblePayload generates deterministic high-entropy bytes via
+// SHA-256 counter mode so gzip cannot compress it and multi-chunk raw paths run.
+func makeIncompressiblePayload(size int) []byte {
+	out := make([]byte, size)
+	var counter [8]byte
+	for off := 0; off < size; off += sha256.Size {
+		binary.LittleEndian.PutUint64(counter[:], uint64(off/sha256.Size))
+		sum := sha256.Sum256(counter[:])
+		copy(out[off:], sum[:])
 	}
-	for _, e := range entries {
-		if strings.Contains(e.Name(), ".sw.tmp.") {
-			t.Fatalf("leftover staging temp file found in %s: %s", dir, e.Name())
+	if size > 16 {
+		out[0], out[1], out[2], out[3] = 0x00, 0xff, '\r', '\n'
+		out[size-4], out[size-3], out[size-2], out[size-1] = 0xfe, 0x00, '\n', 0x7f
+	}
+	return out
+}
+
+func assertNoStagingFiles(t *testing.T, dirs ...string) {
+	t.Helper()
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if strings.Contains(e.Name(), ".sw.tmp.") || strings.HasPrefix(e.Name(), ".sw-up-") {
+				t.Fatalf("leftover staging temp file found in %s: %s", dir, e.Name())
+			}
 		}
 	}
 }
 
 func TestFSWriteChunkedBinaryPayloadReassemblesAndVerifiesSHA256(t *testing.T) {
 	guestHome := t.TempDir()
+	guestTmp := t.TempDir()
 	hostDir := t.TempDir()
-	payload := makeBinaryPayload(fsWriteChunkBytes*2 + 73*1024 + 19) // > 1 MiB -> 3 chunks + finalize
+	payload := makeIncompressiblePayload(fsWriteChunkBytes*2 + 73*1024 + 19) // > 1 MiB incompressible -> 3 chunks + finalize
 	wantSHA := sha256HexBytes(payload)
 
 	localFile := filepath.Join(hostDir, "weights.tar.gz")
@@ -129,7 +189,7 @@ func TestFSWriteChunkedBinaryPayloadReassemblesAndVerifiesSHA256(t *testing.T) {
 	}
 	guestTarget := filepath.Join(guestHome, "nested", "weights.tar.gz")
 
-	f := runGuestShellFake(t, guestHome, nil, nil)
+	f, hooks := runGuestShellFakeWithHooks(t, guestHome, []string{"TMPDIR=" + guestTmp}, nil)
 	stdout, stderr, err := f.run("", "fs", "write", "9054", guestTarget, "--from", localFile, "--mode", "0755", "-o", "json")
 	if err != nil {
 		t.Fatalf("chunked fs write failed: %v stderr=%q", err, stderr)
@@ -144,6 +204,9 @@ func TestFSWriteChunkedBinaryPayloadReassemblesAndVerifiesSHA256(t *testing.T) {
 	// 3 chunk uploads + 1 finalize verification/rename call = 4 machine.exec.v1 calls.
 	if len(f.sent) != 4 {
 		t.Fatalf("expected 4 machine.exec.v1 calls (3 chunks + finalize), got %d", len(f.sent))
+	}
+	if peak := hooks.peakInFlight.Load(); peak > int32(fsWriteMaxChunkConcurrency) {
+		t.Fatalf("peak concurrent chunk execs = %d, exceeds bound %d", peak, fsWriteMaxChunkConcurrency)
 	}
 
 	gotBytes, err := os.ReadFile(guestTarget)
@@ -161,12 +224,266 @@ func TestFSWriteChunkedBinaryPayloadReassemblesAndVerifiesSHA256(t *testing.T) {
 	if info.Mode().Perm() != 0o755 {
 		t.Fatalf("guest mode = %04o, want 0755", info.Mode().Perm())
 	}
-	assertNoStagingFiles(t, filepath.Dir(guestTarget))
+	assertNoStagingFiles(t, filepath.Dir(guestTarget), guestTmp)
+}
+
+func TestFSWriteParallelStagingBoundsConcurrencyAtTwo(t *testing.T) {
+	guestHome := t.TempDir()
+	guestTmp := t.TempDir()
+	hostDir := t.TempDir()
+
+	oldChunk := fsWriteChunkBytes
+	fsWriteChunkBytes = 32 * 1024
+	t.Cleanup(func() { fsWriteChunkBytes = oldChunk })
+
+	payload := makeIncompressiblePayload(fsWriteChunkBytes*6 + 4096) // 7 raw chunks + finalize
+	wantSHA := sha256HexBytes(payload)
+	localFile := filepath.Join(hostDir, "parallel.bin")
+	if err := os.WriteFile(localFile, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	guestTarget := filepath.Join(guestHome, "parallel.bin")
+
+	var arrived atomic.Int32
+	release := make(chan struct{})
+	barrierCtx, cancelBarrier := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelBarrier()
+	hooks := &guestShellFakeHooks{
+		beforeExec: func(_ int, argv []string) {
+			if len(argv) >= 3 && strings.Contains(argv[2], ".sw-up-") && !strings.Contains(argv[2], "mv -f") {
+				switch arrived.Add(1) {
+				case 1:
+					select {
+					case <-release:
+					case <-barrierCtx.Done():
+					}
+				case 2:
+					close(release)
+				}
+			}
+		},
+	}
+	f, hooks := runGuestShellFakeWithHooks(t, guestHome, []string{"TMPDIR=" + guestTmp}, hooks)
+	_, stderr, err := f.run("", "fs", "write", "9054", guestTarget, "--from", localFile)
+	if err != nil {
+		t.Fatalf("parallel fs write failed: %v stderr=%q", err, stderr)
+	}
+	if peak := hooks.peakInFlight.Load(); peak != 2 {
+		t.Fatalf("expected peak concurrency = 2, got %d", peak)
+	}
+	got, err := os.ReadFile(guestTarget)
+	if err != nil || sha256HexBytes(got) != wantSHA || !bytes.Equal(got, payload) {
+		t.Fatalf("reassembled parallel payload mismatch: err=%v len=%d", err, len(got))
+	}
+	assertNoStagingFiles(t, guestHome, guestTmp)
+}
+
+func TestFSWriteTransparentGzipCompressionAndFallback(t *testing.T) {
+	if _, err := exec.LookPath("gzip"); err != nil {
+		t.Skip("gzip not available in test environment")
+	}
+
+	t.Run("compressible multi-chunk payload collapses into single gzip call", func(t *testing.T) {
+		guestHome := t.TempDir()
+		guestTmp := t.TempDir()
+		hostDir := t.TempDir()
+		// 2 MiB of repetitive JSON text compresses well below 512 KiB -> 1 call.
+		payload := []byte(strings.Repeat(`{"service":"somewhere","status":"ok","items":[1,2,3,4,5,6,7,8]}`+"\n", 32768))
+		wantSHA := sha256HexBytes(payload)
+		localFile := filepath.Join(hostDir, "corpus.jsonl")
+		if err := os.WriteFile(localFile, payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		guestTarget := filepath.Join(guestHome, "corpus.jsonl")
+
+		f, _ := runGuestShellFakeWithHooks(t, guestHome, []string{"TMPDIR=" + guestTmp}, nil)
+		stdout, stderr, err := f.run("", "fs", "write", "9054", guestTarget, "--from", localFile, "-o", "json")
+		if err != nil {
+			t.Fatalf("compressed fs write failed: %v stderr=%q", err, stderr)
+		}
+		var rec fsWriteRecord
+		if err := json.Unmarshal([]byte(stdout), &rec); err != nil {
+			t.Fatalf("invalid json: %v (%q)", err, stdout)
+		}
+		if rec.Bytes != len(payload) || rec.SHA256 != wantSHA {
+			t.Fatalf("unexpected record: %+v", rec)
+		}
+		if len(f.sent) != 1 {
+			t.Fatalf("expected compressible 2 MiB payload to upload in 1 gzip call, got %d calls", len(f.sent))
+		}
+		got, err := os.ReadFile(guestTarget)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("decompressed payload mismatch: err=%v gotLen=%d wantLen=%d", err, len(got), len(payload))
+		}
+		assertNoStagingFiles(t, guestHome, guestTmp)
+	})
+
+	t.Run("multi-chunk compressed payload stages in parallel and decompresses cleanly", func(t *testing.T) {
+		oldChunk := fsWriteChunkBytes
+		fsWriteChunkBytes = 16 * 1024
+		t.Cleanup(func() { fsWriteChunkBytes = oldChunk })
+
+		guestHome := t.TempDir()
+		guestTmp := t.TempDir()
+		hostDir := t.TempDir()
+		// Build a ~256 KiB moderately compressible payload (50% unique random blocks + 50% repeated text)
+		// so gzip saves >40% but compressed output still spans multiple 16 KiB chunks.
+		var buf bytes.Buffer
+		rnd := makeIncompressiblePayload(8 * 1024)
+		for i := range 8 {
+			buf.Write(rnd[i*1024 : (i+1)*1024])
+			buf.WriteString(strings.Repeat("export function deskHandler(id: string) { return id.trim(); }\n", 512))
+		}
+		payload := buf.Bytes()
+		wantSHA := sha256HexBytes(payload)
+		localFile := filepath.Join(hostDir, "mixed.txt")
+		if err := os.WriteFile(localFile, payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		guestTarget := filepath.Join(guestHome, "mixed.txt")
+
+		f, _ := runGuestShellFakeWithHooks(t, guestHome, []string{"TMPDIR=" + guestTmp}, nil)
+		_, stderr, err := f.run("", "fs", "write", "9054", guestTarget, "--from", localFile)
+		if err != nil {
+			t.Fatalf("multi-chunk compressed fs write failed: %v stderr=%q", err, stderr)
+		}
+		rawChunks := (len(payload) + fsWriteChunkBytes - 1) / fsWriteChunkBytes
+		if len(f.sent) >= rawChunks {
+			t.Fatalf("expected compressed upload to use fewer calls than raw (%d), got %d", rawChunks, len(f.sent))
+		}
+		got, err := os.ReadFile(guestTarget)
+		if err != nil || sha256HexBytes(got) != wantSHA || !bytes.Equal(got, payload) {
+			t.Fatalf("multi-chunk decompressed payload mismatch: err=%v len=%d", err, len(got))
+		}
+		assertNoStagingFiles(t, guestHome, guestTmp)
+	})
+
+	t.Run("missing gzip in guest falls back cleanly to raw chunks", func(t *testing.T) {
+		// Minimal PATH without gzip.
+		binDir := t.TempDir()
+		for _, tool := range []string{"sh", "bash", "cat", "base64", "wc", "tr", "mkdir", "dirname", "chmod", "mv", "rm", "sha256sum", "shasum", "python3"} {
+			if p, lookErr := exec.LookPath(tool); lookErr == nil {
+				_ = os.Symlink(p, filepath.Join(binDir, tool))
+			}
+		}
+
+		guestHome := t.TempDir()
+		guestTmp := t.TempDir()
+		hostDir := t.TempDir()
+		payload := []byte(strings.Repeat("compressible-line-for-gzip-fallback-test\n", 18000)) // ~738 KiB (> 512 KiB)
+		wantSHA := sha256HexBytes(payload)
+		localFile := filepath.Join(hostDir, "nogzip.txt")
+		if err := os.WriteFile(localFile, payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		guestTarget := filepath.Join(guestHome, "nogzip.txt")
+
+		f, _ := runGuestShellFakeWithHooks(t, guestHome, []string{"PATH=" + binDir, "TMPDIR=" + guestTmp}, nil)
+		_, stderr, err := f.run("", "fs", "write", "9054", guestTarget, "--from", localFile)
+		if err != nil {
+			t.Fatalf("gzip fallback fs write failed: %v stderr=%q", err, stderr)
+		}
+		got, err := os.ReadFile(guestTarget)
+		if err != nil || sha256HexBytes(got) != wantSHA || !bytes.Equal(got, payload) {
+			t.Fatalf("fallback payload mismatch: err=%v gotLen=%d wantLen=%d", err, len(got), len(payload))
+		}
+		assertNoStagingFiles(t, guestHome, guestTmp)
+	})
+}
+
+func TestFSWriteTildeHomeExpansion(t *testing.T) {
+	t.Run("fs write expands ~/path to guest HOME instead of literal ./~", func(t *testing.T) {
+		guestHome := t.TempDir()
+		guestTmp := t.TempDir()
+		payload := []byte("tilde-home-expansion-payload\n")
+
+		f, _ := runGuestShellFakeWithHooks(t, guestHome, []string{"TMPDIR=" + guestTmp}, nil)
+		_, stderr, err := f.run(string(payload), "fs", "write", "9054", "~/nested/test.bin")
+		if err != nil {
+			t.Fatalf("fs write ~/nested/test.bin failed: %v stderr=%q", err, stderr)
+		}
+		got, err := os.ReadFile(filepath.Join(guestHome, "nested", "test.bin"))
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("expected file at $HOME/nested/test.bin, err=%v got=%q", err, string(got))
+		}
+		if _, statErr := os.Stat(filepath.Join(guestHome, "~")); !os.IsNotExist(statErr) {
+			t.Fatalf("must not create literal ./~ directory inside guest cwd; stat err=%v", statErr)
+		}
+		assertNoStagingFiles(t, filepath.Join(guestHome, "nested"), guestTmp)
+	})
+
+	t.Run("multi-chunk fs write and machine cp expand ~/path cleanly", func(t *testing.T) {
+		guestHome := t.TempDir()
+		guestTmp := t.TempDir()
+		hostDir := t.TempDir()
+		payload := makeIncompressiblePayload(fsWriteChunkBytes + 64*1024)
+		wantSHA := sha256HexBytes(payload)
+		localFile := filepath.Join(hostDir, "tilde-big.bin")
+		if err := os.WriteFile(localFile, payload, 0o640); err != nil {
+			t.Fatal(err)
+		}
+
+		f, _ := runGuestShellFakeWithHooks(t, guestHome, []string{"TMPDIR=" + guestTmp}, nil)
+		_, stderr, err := f.run("", "fs", "write", "9054", "~/chunked.bin", "--from", localFile)
+		if err != nil {
+			t.Fatalf("chunked fs write ~/chunked.bin failed: %v stderr=%q", err, stderr)
+		}
+		got, err := os.ReadFile(filepath.Join(guestHome, "chunked.bin"))
+		if err != nil || sha256HexBytes(got) != wantSHA {
+			t.Fatalf("expected chunked file at $HOME/chunked.bin, err=%v", err)
+		}
+
+		_, stderr, err = f.run("", "machine", "cp", localFile, "9054:~/cp-tilde.bin")
+		if err != nil {
+			t.Fatalf("machine cp ~/cp-tilde.bin failed: %v stderr=%q", err, stderr)
+		}
+		gotCP, err := os.ReadFile(filepath.Join(guestHome, "cp-tilde.bin"))
+		if err != nil || sha256HexBytes(gotCP) != wantSHA {
+			t.Fatalf("expected cp file at $HOME/cp-tilde.bin, err=%v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(guestHome, "~")); !os.IsNotExist(statErr) {
+			t.Fatalf("must not create literal ./~ directory; stat err=%v", statErr)
+		}
+		assertNoStagingFiles(t, guestHome, guestTmp)
+	})
+
+	t.Run("guestTargetPrefix sh expansion covers ~, ~/sub, spaces, abs, and rel", func(t *testing.T) {
+		fakeHome := "/tmp/guest-home-test"
+		cases := []struct {
+			expandRel bool
+			in        string
+			want      string
+		}{
+			{false, "~", fakeHome},
+			{false, "~/test.bin", fakeHome + "/test.bin"},
+			{false, "~/dir with space/a.bin", fakeHome + "/dir with space/a.bin"},
+			{false, "/var/tmp/x.bin", "/var/tmp/x.bin"},
+			{false, "rel/path.bin", "rel/path.bin"},
+			{false, "~other/file.bin", "~other/file.bin"},
+			{true, "~", fakeHome},
+			{true, "~/test.bin", fakeHome + "/test.bin"},
+			{true, "/var/tmp/x.bin", "/var/tmp/x.bin"},
+			{true, "rel/path.bin", fakeHome + "/rel/path.bin"},
+		}
+		for _, tc := range cases {
+			script := guestTargetPrefix(tc.expandRel) + `printf '%s' "$target"`
+			cmd := exec.Command("sh", "-c", script, "test", tc.in) // #nosec G204 -- controlled shell unit test
+			cmd.Env = append(os.Environ(), "HOME="+fakeHome)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("sh failed for expandRel=%v in=%q: %v", tc.expandRel, tc.in, err)
+			}
+			if string(out) != tc.want {
+				t.Fatalf("expandRel=%v in=%q -> got %q, want %q", tc.expandRel, tc.in, string(out), tc.want)
+			}
+		}
+	})
 }
 
 func TestFSWriteTruncatedOrCorruptedGuestFailsNonZeroAndCleansStaging(t *testing.T) {
 	t.Run("single-stream truncated payload fails non-zero and leaves destination untouched", func(t *testing.T) {
 		guestHome := t.TempDir()
+		guestTmp := t.TempDir()
 		hostDir := t.TempDir()
 		payload := makeBinaryPayload(16 * 1024)
 		localFile := filepath.Join(hostDir, "part_237.bin")
@@ -175,9 +492,11 @@ func TestFSWriteTruncatedOrCorruptedGuestFailsNonZeroAndCleansStaging(t *testing
 		}
 		guestTarget := filepath.Join(guestHome, "part_237.bin")
 
-		f := runGuestShellFake(t, guestHome, nil, func(_ int, raw []byte) []byte {
-			// Truncate 4 base64 chars (= 3 decoded bytes) to simulate silent stream drop.
-			return raw[:len(raw)-4]
+		f, _ := runGuestShellFakeWithHooks(t, guestHome, []string{"TMPDIR=" + guestTmp}, &guestShellFakeHooks{
+			mutateStdin: func(_ int, raw []byte) []byte {
+				// Truncate 4 base64 chars (= 3 decoded bytes) to simulate silent stream drop.
+				return raw[:len(raw)-4]
+			},
 		})
 		_, _, err := f.run("", "fs", "write", "9054", guestTarget, "--from", localFile)
 		var typed *clierror.Error
@@ -187,30 +506,33 @@ func TestFSWriteTruncatedOrCorruptedGuestFailsNonZeroAndCleansStaging(t *testing
 		if _, statErr := os.Stat(guestTarget); !os.IsNotExist(statErr) {
 			t.Fatalf("corrupted upload must not commit destination file; stat err=%v", statErr)
 		}
-		assertNoStagingFiles(t, guestHome)
+		assertNoStagingFiles(t, guestHome, guestTmp)
 	})
 
-	t.Run("multi-chunk bit flip fails finalize sha256 verification and removes staging file", func(t *testing.T) {
+	t.Run("multi-chunk bit flip fails finalize sha256 verification and removes staging files", func(t *testing.T) {
 		guestHome := t.TempDir()
+		guestTmp := t.TempDir()
 		hostDir := t.TempDir()
-		payload := makeBinaryPayload(fsWriteChunkBytes + 128*1024) // 2 chunks + finalize
+		payload := makeIncompressiblePayload(fsWriteChunkBytes + 128*1024) // 2 chunks + finalize
 		localFile := filepath.Join(hostDir, "dataset.tar.gz")
 		if err := os.WriteFile(localFile, payload, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		guestTarget := filepath.Join(guestHome, "dataset.tar.gz")
 
-		f := runGuestShellFake(t, guestHome, nil, func(callIdx int, raw []byte) []byte {
-			if callIdx != 1 {
-				return raw
-			}
-			// Decode chunk 1, flip one bit (preserving exact byte length), re-encode.
-			dec, err := base64.StdEncoding.DecodeString(string(raw))
-			if err != nil || len(dec) == 0 {
-				return raw
-			}
-			dec[0] ^= 0x01
-			return []byte(base64.StdEncoding.EncodeToString(dec))
+		f, _ := runGuestShellFakeWithHooks(t, guestHome, []string{"TMPDIR=" + guestTmp}, &guestShellFakeHooks{
+			mutateStdin: func(callIdx int, raw []byte) []byte {
+				if callIdx != 1 {
+					return raw
+				}
+				// Decode chunk 1, flip one bit (preserving exact byte length), re-encode.
+				dec, err := base64.StdEncoding.DecodeString(string(raw))
+				if err != nil || len(dec) == 0 {
+					return raw
+				}
+				dec[0] ^= 0x01
+				return []byte(base64.StdEncoding.EncodeToString(dec))
+			},
 		})
 		_, _, err := f.run("", "fs", "write", "9054", guestTarget, "--from", localFile)
 		var typed *clierror.Error
@@ -220,43 +542,50 @@ func TestFSWriteTruncatedOrCorruptedGuestFailsNonZeroAndCleansStaging(t *testing
 		if _, statErr := os.Stat(guestTarget); !os.IsNotExist(statErr) {
 			t.Fatalf("corrupted chunked upload must not commit destination; stat err=%v", statErr)
 		}
-		assertNoStagingFiles(t, guestHome)
+		assertNoStagingFiles(t, guestHome, guestTmp)
 	})
 
-	t.Run("multi-chunk mid-stream truncation aborts immediately on failing chunk", func(t *testing.T) {
+	t.Run("multi-chunk mid-stream truncation aborts early and cleans all staging parts", func(t *testing.T) {
 		guestHome := t.TempDir()
+		guestTmp := t.TempDir()
 		hostDir := t.TempDir()
-		payload := makeBinaryPayload(fsWriteChunkBytes*2 + 64*1024) // would be 3 chunks + finalize
+		payload := makeIncompressiblePayload(fsWriteChunkBytes*4 + 64*1024) // 5 chunks + finalize
 		localFile := filepath.Join(hostDir, "trunc.bin")
 		if err := os.WriteFile(localFile, payload, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		guestTarget := filepath.Join(guestHome, "trunc.bin")
 
-		f := runGuestShellFake(t, guestHome, nil, func(callIdx int, raw []byte) []byte {
-			if callIdx == 0 {
-				return raw[:len(raw)-8]
-			}
-			return raw
+		f, _ := runGuestShellFakeWithHooks(t, guestHome, []string{"TMPDIR=" + guestTmp}, &guestShellFakeHooks{
+			mutateStdin: func(callIdx int, raw []byte) []byte {
+				if callIdx == 0 {
+					return raw[:len(raw)-8]
+				}
+				return raw
+			},
 		})
 		_, _, err := f.run("", "fs", "write", "9054", guestTarget, "--from", localFile)
 		var typed *clierror.Error
 		if !errors.As(err, &typed) || typed.Code != "SW_FS_WRITE_CHECKSUM_MISMATCH" || typed.Status == 0 {
-			t.Fatalf("expected SW_FS_WRITE_CHECKSUM_MISMATCH on chunk 0 truncation, got err=%v typed=%+v", err, typed)
+			t.Fatalf("expected SW_FS_WRITE_CHECKSUM_MISMATCH on chunk truncation, got err=%v typed=%+v", err, typed)
 		}
-		// Chunk 0 failed + best-effort cleanup = 2 calls (never uploaded chunks 1 & 2 or finalize).
-		if len(f.sent) != 2 {
-			t.Fatalf("expected early abort after chunk 0 + cleanup (2 calls), got %d calls", len(f.sent))
+		// Never reaches full 5 chunks + finalize (6 calls); cancels remaining chunks after failure + runs cleanup.
+		if len(f.sent) >= 6 {
+			t.Fatalf("expected early abort before uploading all 5 chunks + finalize, got %d calls", len(f.sent))
 		}
-		assertNoStagingFiles(t, guestHome)
+		if _, statErr := os.Stat(guestTarget); !os.IsNotExist(statErr) {
+			t.Fatalf("truncated upload must not commit destination; stat err=%v", statErr)
+		}
+		assertNoStagingFiles(t, guestHome, guestTmp)
 	})
 }
 
 func TestMachineCPChunkedBinaryUploadAndCorruptionRejection(t *testing.T) {
 	t.Run("chunked binary upload reassembles under guest HOME with mode and sha256", func(t *testing.T) {
 		guestHome := t.TempDir()
+		guestTmp := t.TempDir()
 		hostDir := t.TempDir()
-		payload := makeBinaryPayload(fsWriteChunkBytes*2 + 12345) // 3 chunks + finalize
+		payload := makeIncompressiblePayload(fsWriteChunkBytes*2 + 12345) // 3 chunks + finalize
 		wantSHA := sha256HexBytes(payload)
 
 		localFile := filepath.Join(hostDir, "checkpoint.tar.gz")
@@ -264,7 +593,7 @@ func TestMachineCPChunkedBinaryUploadAndCorruptionRejection(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		f := runGuestShellFake(t, guestHome, nil, nil)
+		f, _ := runGuestShellFakeWithHooks(t, guestHome, []string{"TMPDIR=" + guestTmp}, nil)
 		stdout, stderr, err := f.run("", "machine", "cp", localFile, "9054:uploads/checkpoint.tar.gz", "-o", "json")
 		if err != nil {
 			t.Fatalf("chunked machine cp failed: %v stderr=%q", err, stderr)
@@ -291,27 +620,30 @@ func TestMachineCPChunkedBinaryUploadAndCorruptionRejection(t *testing.T) {
 		if info.Mode().Perm() != 0o640 {
 			t.Fatalf("guest mode = %04o, want 0640", info.Mode().Perm())
 		}
-		assertNoStagingFiles(t, filepath.Dir(guestTarget))
+		assertNoStagingFiles(t, filepath.Dir(guestTarget), guestTmp)
 	})
 
 	t.Run("corrupted chunk fails with SW_CP_CHECKSUM_MISMATCH and removes staging file", func(t *testing.T) {
 		guestHome := t.TempDir()
+		guestTmp := t.TempDir()
 		hostDir := t.TempDir()
-		payload := makeBinaryPayload(fsWriteChunkBytes + 8192)
+		payload := makeIncompressiblePayload(fsWriteChunkBytes + 8192)
 		localFile := filepath.Join(hostDir, "corrupt.tar.gz")
 		if err := os.WriteFile(localFile, payload, 0o644); err != nil {
 			t.Fatal(err)
 		}
 
-		f := runGuestShellFake(t, guestHome, nil, func(callIdx int, raw []byte) []byte {
-			if callIdx == 1 {
-				dec, err := base64.StdEncoding.DecodeString(string(raw))
-				if err == nil && len(dec) > 0 {
-					dec[len(dec)-1] ^= 0xff
-					return []byte(base64.StdEncoding.EncodeToString(dec))
+		f, _ := runGuestShellFakeWithHooks(t, guestHome, []string{"TMPDIR=" + guestTmp}, &guestShellFakeHooks{
+			mutateStdin: func(callIdx int, raw []byte) []byte {
+				if callIdx == 1 {
+					dec, err := base64.StdEncoding.DecodeString(string(raw))
+					if err == nil && len(dec) > 0 {
+						dec[len(dec)-1] ^= 0xff
+						return []byte(base64.StdEncoding.EncodeToString(dec))
+					}
 				}
-			}
-			return raw
+				return raw
+			},
 		})
 		_, _, err := f.run("", "machine", "cp", localFile, "9054:uploads/corrupt.tar.gz")
 		var typed *clierror.Error
@@ -322,7 +654,7 @@ func TestMachineCPChunkedBinaryUploadAndCorruptionRejection(t *testing.T) {
 		if _, statErr := os.Stat(guestTarget); !os.IsNotExist(statErr) {
 			t.Fatalf("corrupted machine cp must not commit destination; stat err=%v", statErr)
 		}
-		assertNoStagingFiles(t, filepath.Dir(guestTarget))
+		assertNoStagingFiles(t, filepath.Dir(guestTarget), guestTmp)
 	})
 }
 
