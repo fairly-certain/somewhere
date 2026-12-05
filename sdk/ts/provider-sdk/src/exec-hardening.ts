@@ -890,14 +890,8 @@ export async function runDetachedWithDrain(options: RunDetachedWithDrainOptions)
     `if command -v setsid >/dev/null 2>&1; then nohup setsid sh -c ${shellQuote(runnerScript)} </dev/null >/dev/null 2>&1 & ` +
     `else nohup sh -c ${shellQuote(runnerScript)} </dev/null >/dev/null 2>&1 & fi; echo $! >${qDir}/pid`;
 
-  const started = await exec(startCmd, { tag: "start", timeoutSeconds: 30, signal });
-  if (started.kind === "not_running") return Ran.notRunning(started.state);
-  if (started.exitCode !== 0) {
-    throw new OutcomeUnknown(
-      "exec",
-      `failed to launch detached command on ${resource} (exit ${started.exitCode}): ${started.stderr.trim()}`,
-    );
-  }
+  // Already cancelled: launch nothing, so there is nothing to clean up.
+  if (signal?.aborted) throw new OutcomeUnknown("exec", `command cancelled on ${resource} before it was launched`);
 
   let outOffset = 0;
   let errOffset = 0;
@@ -969,7 +963,19 @@ export async function runDetachedWithDrain(options: RunDetachedWithDrainOptions)
     return snap.outBytes.byteLength + snap.errBytes.byteLength;
   };
 
+  // Set once any branch has removed the job dir, so the abort path never cleans up twice.
+  let cleaned = false;
   try {
+    // The launch runs inside the try: an abort that lands while it is in flight may already
+    // have started the job, so it must reach the kill-and-cleanup below like any later abort.
+    const started = await exec(startCmd, { tag: "start", timeoutSeconds: 30, signal });
+    if (started.kind === "not_running") return Ran.notRunning(started.state);
+    if (started.exitCode !== 0) {
+      throw new OutcomeUnknown(
+        "exec",
+        `failed to launch detached command on ${resource} (exit ${started.exitCode}): ${started.stderr.trim()}`,
+      );
+    }
     while (true) {
       // The catch below owns the abort path: it kills and cleans up exactly once.
       if (signal?.aborted) throw new OutcomeUnknown("exec", `command cancelled on ${resource}`);
@@ -979,6 +985,7 @@ export async function runDetachedWithDrain(options: RunDetachedWithDrainOptions)
         // "Died" means the runner shell is gone without an exit status. Its children may
         // outlive it, so signal the group before removing the job dir; a no-op if all are gone.
         await killAndCleanup("clean-died");
+        cleaned = true;
         throw new OutcomeUnknown(
           "exec",
           `detached command on ${resource} terminated unexpectedly without recording an exit status`,
@@ -989,6 +996,7 @@ export async function runDetachedWithDrain(options: RunDetachedWithDrainOptions)
           if ((await forward(await pollOnce())) === 0) break;
         }
         await cleanupDetached("clean");
+        cleaned = true;
         return Ran.exited(requireExitStatus(snap.rc, options.exitContext ?? "detached exec"));
       }
       if (Date.now() >= deadline) {
@@ -999,6 +1007,7 @@ export async function runDetachedWithDrain(options: RunDetachedWithDrainOptions)
           // Best-effort final drain before surfacing SW_PROVIDER_TIMEOUT.
         }
         await cleanupDetached("timeout-clean");
+        cleaned = true;
         throw new Refusal(
           Reason.SW_PROVIDER_TIMEOUT,
           `command on ${resource} exceeded timeout of ${Math.ceil(timeoutMs / 1000)}s`,
@@ -1013,7 +1022,7 @@ export async function runDetachedWithDrain(options: RunDetachedWithDrainOptions)
     }
   } catch (err) {
     if (!signal?.aborted) throw err;
-    await killAndCleanup("abort");
+    if (!cleaned) await killAndCleanup("abort");
     // An abort surfaces from wherever it lands (a poll, the sleep between polls) as the raw
     // signal reason. The job was started, so the caller must see an unknown outcome, not a
     // generic failure.
@@ -1212,8 +1221,9 @@ export class EventualConsistencyCache<T, C = void> {
       return undefined;
     }
     if (this.options.nameOf(hydrated) !== name) {
-      this.idByName.delete(name);
-      this.rememberedAt.delete(name);
+      // The id now carries another name: drop the stale one (and the labels, unless another
+      // cached name still points at this id).
+      this.dropName(name);
       return undefined;
     }
     return hydrated;

@@ -699,6 +699,10 @@ describe("verified stdin staging", () => {
     const tags: string[] = [];
     let inFlight = 0;
     let inFlightAtClean = -1;
+    let releaseSibling!: () => void;
+    const siblingGate = new Promise<void>((resolve) => {
+      releaseSibling = resolve;
+    });
     const err = await caught(
       stageStdinVerified({
         exec: async (_command, options) => {
@@ -711,8 +715,14 @@ describe("verified stdin staging", () => {
             return { kind: "ran", exitCode: 0, stdout: "", stderr: "" };
           }
           inFlight++;
-          // Chunk 0 fails fast while chunk 1 is still uploading.
-          await tick(options.tag === "stdin-0" ? 1 : 25);
+          if (options.tag === "stdin-0") {
+            // Chunk 0 fails while chunk 1 is still uploading. The sibling is released by a
+            // timer, which cannot run before the failure has propagated through the pending
+            // microtasks: the ordering does not depend on how long anything takes.
+            setTimeout(releaseSibling, 0);
+          } else {
+            await siblingGate;
+          }
           inFlight--;
           return { kind: "ran", exitCode: options.tag === "stdin-0" ? 28 : 0, stdout: "", stderr: "disk full" };
         },
@@ -1121,6 +1131,88 @@ describe("runDetachedWithDrain", () => {
     expect(duringPoll.tags[duringPoll.tags.length - 1]).toBe("abort");
   });
 
+  test("an abort that makes the launch itself reject still kills and cleans up; a pre-aborted run launches nothing", async () => {
+    const ok: GuestExecResult = { kind: "ran", exitCode: 0, stdout: "", stderr: "" };
+    // The upstream may have started the job before the aborted request rejected.
+    const ac = new AbortController();
+    const calls: ExecCall[] = [];
+    const err = await caught(
+      runDetachedWithDrain({
+        ...base,
+        exec: async (command, options) => {
+          calls.push({ command, ...options });
+          if (options.tag === "start") {
+            ac.abort(new Error("caller went away"));
+            throw ac.signal.reason;
+          }
+          return ok;
+        },
+        key: "k",
+        timeoutMs: 20_000,
+        output: collector().writer,
+        signal: ac.signal,
+        command: "true",
+      }),
+    );
+    expect(err).toBeInstanceOf(OutcomeUnknown);
+    expect(calls.map((c) => c.tag)).toEqual(["start", "abort"]);
+    expect(calls[1]!.signal).toBeUndefined();
+    expect(calls[1]!.command).toContain("rm -rf");
+
+    const pre = new AbortController();
+    pre.abort();
+    let execs = 0;
+    const errPre = await caught(
+      runDetachedWithDrain({
+        ...base,
+        exec: async () => (execs++, ok),
+        key: "k",
+        timeoutMs: 20_000,
+        output: collector().writer,
+        signal: pre.signal,
+        command: "true",
+      }),
+    );
+    expect(errPre).toBeInstanceOf(OutcomeUnknown);
+    expect((errPre as Error).message).toContain("before it was launched");
+    expect(execs).toBe(0);
+  });
+
+  test("an abort that lands after a branch already cleaned up does not clean up again", async () => {
+    const ok = (stdout = ""): GuestExecResult => ({ kind: "ran", exitCode: 0, stdout, stderr: "" });
+    const race = async (pollReply: string, timeoutMs: number, abortOnTag: string) => {
+      const ac = new AbortController();
+      const tags: string[] = [];
+      const err = await caught(
+        runDetachedWithDrain({
+          ...base,
+          pollIntervalMs: 1,
+          exec: async (_command, options) => {
+            tags.push(options.tag);
+            if (options.tag === abortOnTag) ac.abort();
+            return options.tag.startsWith("poll-") || options.tag === "timeout-drain" ? ok(pollReply) : ok();
+          },
+          key: "k",
+          timeoutMs,
+          output: collector().writer,
+          signal: ac.signal,
+          command: "true",
+        }),
+      );
+      return { err, tags };
+    };
+
+    // The caller cancels while the timeout path is killing the job.
+    const timedOut = await race("RC=\nOUT=\nERR=\n", 0, "timeout-kill");
+    expect((timedOut.err as Refusal).reason).toBe(Reason.SW_PROVIDER_TIMEOUT);
+    expect(timedOut.tags).toEqual(["start", "poll-0", "timeout-kill", "timeout-drain", "timeout-clean"]);
+
+    // The caller cancels while a dead job is being cleaned up.
+    const died = await race("RC=DIED\nOUT=\nERR=\n", 20_000, "clean-died");
+    expect(died.err).toBeInstanceOf(OutcomeUnknown);
+    expect(died.tags).toEqual(["start", "poll-0", "clean-died"]);
+  });
+
   test("a sandbox that is not running at launch is reported, and a failed launch is OutcomeUnknown", async () => {
     const io = collector();
     const notRunning = await runDetachedWithDrain({
@@ -1344,9 +1436,23 @@ describe("EventualConsistencyCache", () => {
     const upstream = new Map<string, Box>([["sb-1", { id: "sb-1", name: "sb-1", state: "started", labels: { [NAME_LABEL]: "renamed" } }]]);
     const { cache } = setup(upstream);
     cache.remember({ id: "sb-1", name: "sb-1", state: "started", labels: { [NAME_LABEL]: "m1", keep: "me" } });
+    cache.remember({ id: "sb-2", name: "sb-2", state: "started", labels: { [NAME_LABEL]: "m2", keep: "too" } });
     expect(await cache.resolveByName("m1", "x")).toBeUndefined();
     expect(cache.idForName("m1")).toBeUndefined();
-    expect(cache.labelsForId("sb-1")).toEqual({ [NAME_LABEL]: "m1", keep: "me" });
+    // Nothing points at sb-1 any more, so its labels must not stay for the life of the process.
+    expect(cache.labelsForId("sb-1")).toBeUndefined();
+    expect([cache.size, cache.idForName("m2")]).toEqual([1, "sb-2"]);
+    expect(cache.labelsForId("sb-2")).toEqual({ [NAME_LABEL]: "m2", keep: "too" });
+  });
+
+  test("a stale name is dropped without the labels another name for the same id still needs", async () => {
+    const upstream = new Map<string, Box>([["sb-1", { id: "sb-1", name: "sb-1", state: "started", labels: { [NAME_LABEL]: "current" } }]]);
+    const { cache } = setup(upstream);
+    cache.remember({ id: "sb-1", name: "sb-1", state: "started", labels: { [NAME_LABEL]: "stale", keep: "me" } });
+    cache.remember({ id: "sb-1", name: "sb-1", state: "started", labels: { [NAME_LABEL]: "current", keep: "me" } });
+    expect(await cache.resolveByName("stale", "x")).toBeUndefined();
+    expect([cache.idForName("stale"), cache.idForName("current")]).toEqual([undefined, "sb-1"]);
+    expect(cache.labelsForId("sb-1")).toEqual({ [NAME_LABEL]: "current", keep: "me" });
   });
 
   test("remembering a destroyed resource forgets it, and forget by id drops every name for it", () => {
