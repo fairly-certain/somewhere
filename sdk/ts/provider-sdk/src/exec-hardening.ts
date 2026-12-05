@@ -933,8 +933,12 @@ export function detachedLaunchCommandBytes(command: string, tmpDir?: string): nu
  * with `SW_PROVIDER_TIMEOUT`. An abort kills and cleans up without the caller's
  * signal, so no job is left running.
  *
- * Step tags: `start`, `poll-<n>`, `abort`, `clean`, `clean-died`, `timeout-kill`,
- * `timeout-drain`, `timeout-clean`.
+ * `cleanupPaths` are removed with the job directory. When nothing was launched (the run was
+ * already cancelled, or the launch step was refused) they are removed on their own, since no
+ * job is left to remove them.
+ *
+ * Step tags: `start`, `poll-<n>`, `abort`, `clean`, `clean-died`, `clean-unlaunched`,
+ * `timeout-kill`, `timeout-drain`, `timeout-clean`.
  */
 export async function runDetachedWithDrain(options: RunDetachedWithDrainOptions): Promise<RanResult> {
   const { exec, command, resource, timeoutMs, output, signal } = options;
@@ -953,8 +957,18 @@ export async function runDetachedWithDrain(options: RunDetachedWithDrainOptions)
   const cleanupExtra = (options.cleanupPaths ?? []).map((p) => ` rm -f ${shellQuote(p)};`).join("");
   const startCmd = buildDetachedLaunchCommand(qDir, command);
 
-  // Already cancelled: launch nothing, so there is nothing to clean up.
-  if (signal?.aborted) throw new OutcomeUnknown("exec", `command cancelled on ${resource} before it was launched`);
+  // Nothing was launched, so no job directory exists: remove only what the caller staged for
+  // the command. Without the caller's signal, like every other cleanup step.
+  const cleanupUnlaunched = async (): Promise<void> => {
+    if (cleanupExtra === "") return;
+    await exec(cleanupExtra.trimStart(), { tag: "clean-unlaunched", timeoutSeconds: 15 }).catch(() => {});
+  };
+
+  // Already cancelled: launch nothing.
+  if (signal?.aborted) {
+    await cleanupUnlaunched();
+    throw new OutcomeUnknown("exec", `command cancelled on ${resource} before it was launched`);
+  }
 
   let outOffset = 0;
   let errOffset = 0;
@@ -1031,7 +1045,15 @@ export async function runDetachedWithDrain(options: RunDetachedWithDrainOptions)
   try {
     // The launch runs inside the try: an abort that lands while it is in flight may already
     // have started the job, so it must reach the kill-and-cleanup below like any later abort.
-    const started = await exec(startCmd, { tag: "start", timeoutSeconds: 30, signal });
+    let started: GuestExecResult;
+    try {
+      started = await exec(startCmd, { tag: "start", timeoutSeconds: 30, signal });
+    } catch (err) {
+      // A refusal means the launch never ran. An abort is left to the catch below, which
+      // kills and cleans up in case the job did start.
+      if (err instanceof Refusal && !signal?.aborted) await cleanupUnlaunched();
+      throw err;
+    }
     if (started.kind === "not_running") return Ran.notRunning(started.state);
     if (started.exitCode !== 0) {
       throw new OutcomeUnknown(

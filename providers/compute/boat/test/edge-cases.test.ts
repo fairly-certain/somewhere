@@ -302,6 +302,22 @@ describe("provider-boat command size", () => {
     });
   });
 
+  // Neon re-check finding 1.
+  test("when boat.dev refuses a detached launch, what was staged for the command is removed", async () => {
+    const intercept = (req: Req) =>
+      req.headers?.["Idempotency-Key"] === "k-norun-start" ? mkResp(429, { error: "rate_limited", message: "slow down" }) : undefined;
+    await withRig({ intercept, provider: { longExecThresholdMs: 1_000 } }, async ({ mock, inst, commands }) => {
+      mock.seedSandbox({ name: "norun", state: "running", labels: owned });
+      const err = await caught(
+        inst.run!(fx("k-norun"), { machine: "norun", argv: bigArgv, dir: "home", timeoutMs: 20_000, timeoutRaw: "PT20S" }, collect().output),
+      );
+      expect(err).toBeInstanceOf(Refusal);
+      expect((err as Refusal).reason).toBe("SW_PROVIDER_RATE_LIMITED");
+      expect(commands[commands.length - 1]).toMatch(/^rm -f '\/tmp\/forge-stdin-[0-9a-f]{16}';$/);
+      for (const p of stagedPaths(commands)) expect(existsSync(p)).toBe(false);
+    });
+  });
+
   test("a size refusal from boat.dev itself is typed; any other 4xx stays an unknown outcome", async () => {
     const answers: Array<[number, unknown, "refused" | "unknown"]> = [
       [413, { error: "payload_too_large" }, "refused"],
@@ -313,6 +329,12 @@ describe("provider-boat command size", () => {
       [400, { error: "bad_request", message: "timeoutSeconds exceeds maximum of 600" }, "unknown"],
       [422, { error: "quota", message: "quota exceeded" }, "unknown"],
       [400, { error: "bad_request", message: "command timeout exceeds the maximum" }, "unknown"],
+      // Neon re-check finding 3: a unit written against its number, and "too long" said of a timeout.
+      [400, { error: "bad_request", message: "command exceeds 64KB" }, "refused"],
+      [422, { error: "unprocessable", message: "payload exceeds 128KiB" }, "refused"],
+      [400, { error: "bad_request", message: "argv limit is 65536 chars" }, "refused"],
+      [400, { error: "bad_request", message: "command timeout is too long" }, "unknown"],
+      [422, { error: "unprocessable", message: "command timeout is too large" }, "unknown"],
     ];
     for (const [status, bodyJson, want] of answers) {
       const net = {

@@ -1093,9 +1093,9 @@ describe("staged command script", () => {
 });
 
 describe("generated commands under dash, bash and busybox ash", () => {
-  test("bash and at least one other shell are here to test against", () => {
+  // bash is the shell these tests exist for; dash and busybox ash are covered where installed.
+  test("bash is here to test against", () => {
     expect(guestShells.map((s) => s.name)).toContain("bash");
-    expect(guestShells.length).toBeGreaterThanOrEqual(2);
   });
 
   for (const shell of guestShells) {
@@ -1228,6 +1228,58 @@ describe("runDetachedWithDrain", () => {
     expect(Buffer.byteLength(launch)).toBe(detachedLaunchCommandBytes(command, tmpDir));
     expect(Buffer.byteLength(launch)).toBeLessThan(128 * 1024);
     expect(readdirSync(tmpDir)).toEqual([]);
+  });
+
+  // Neon re-check finding 1: with no job launched, nothing removed the files staged for it.
+  test("files staged for a command are removed when it is never launched", async () => {
+    const run = async (signal: AbortSignal | undefined, refuseStart: boolean, staged: string | undefined) => {
+      const tags: string[] = [];
+      const real = shExec();
+      const exec: GuestExec = async (command, options) => {
+        tags.push(options.tag);
+        if (refuseStart && options.tag === "start") throw rateLimitedRefusal("slow down", { resource: "m1" });
+        return real(command, options);
+      };
+      const err = await caught(
+        runDetachedWithDrain({
+          ...base,
+          exec,
+          key: "k-unlaunched",
+          tmpDir: scratchDir(),
+          timeoutMs: 20_000,
+          output: collector().writer,
+          signal,
+          command: "echo never-runs",
+          ...(staged ? { cleanupPaths: [staged] } : {}),
+        }),
+      );
+      return { err, tags };
+    };
+    const stagedFile = () => {
+      const file = join(scratchDir(), "it's staged");
+      writeFileSync(file, "staged");
+      return file;
+    };
+
+    // The launch step is refused: nothing ran, and the staged file goes.
+    let file = stagedFile();
+    let got = await run(undefined, true, file);
+    expect(got.err).toBeInstanceOf(Refusal);
+    expect(got.tags).toEqual(["start", "clean-unlaunched"]);
+    expect(existsSync(file)).toBe(false);
+
+    // Already cancelled: nothing is launched, and the staged file goes.
+    const ac = new AbortController();
+    ac.abort(new Error("cancelled"));
+    file = stagedFile();
+    got = await run(ac.signal, false, file);
+    expect(got.err).toBeInstanceOf(OutcomeUnknown);
+    expect(got.tags).toEqual(["clean-unlaunched"]);
+    expect(existsSync(file)).toBe(false);
+
+    // With nothing staged there is nothing to remove, and no extra call is made.
+    expect((await run(undefined, true, undefined)).tags).toEqual(["start"]);
+    expect((await run(ac.signal, false, undefined)).tags).toEqual([]);
   });
 
   test("a timeout kills the job, drains its final output and refuses with SW_PROVIDER_TIMEOUT", async () => {

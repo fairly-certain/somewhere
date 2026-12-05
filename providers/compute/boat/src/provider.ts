@@ -127,13 +127,15 @@ const NAMED_DELETE_CONFLICTS: readonly string[] = ["generation_changed", "sandbo
 
 /**
  * Whether a boat.dev 400 or 422 body says the command was refused for its size. It must name
- * the command and its size both: `timeoutSeconds exceeds maximum of 600` and `quota exceeded`
- * are other refusals.
+ * the command and its size both, and not a time: `timeoutSeconds exceeds maximum of 600`,
+ * `quota exceeded` and `command timeout is too long` are other refusals.
  */
 function saysCommandTooLarge(said: string): boolean {
   if (!/command|payload|body|argv|argument/i.test(said)) return false;
+  // `command timeout is too long` is about time. A refusal this misses stays an unknown outcome.
+  if (/time[ _-]?out|duration|seconds/i.test(said)) return false;
   if (/too[ _-]?(?:large|long|big)/i.test(said)) return true;
-  return /exceed|max(?:imum)?|limit/i.test(said) && /bytes|size|length|characters|\bkib\b|\bkb\b/i.test(said);
+  return /exceed|max(?:imum)?|limit/i.test(said) && /bytes|size|length|char(?:acter)?s?\b|(?:\d|\b)[kmg]i?b\b/i.test(said);
 }
 const SAVED_SNAPSHOT_POLL_MS = 2_000;
 const SAVED_SNAPSHOT_WAIT_MS = 300_000;
