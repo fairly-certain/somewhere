@@ -672,7 +672,11 @@ func submitAndFollowIngress(
 }
 
 func decodeIngressResult(ctx context.Context, client daemonClient, op contract.Operation, out any) error {
-	op, _, _ = client.hydrateOutputPointer(ctx, op)
+	var err error
+	op, _, err = client.hydrateOutputPointer(ctx, op)
+	if err != nil && op.State == contract.OperationStateSucceeded {
+		return err
+	}
 	if op.Result == nil {
 		return clierror.New("SW_INGRESS_FAILED", fmt.Sprintf("operation %s settled without a result payload", op.ID)).WithOperation(op.ID)
 	}

@@ -78,6 +78,9 @@ func (c daemonClient) readEvidenceString(ctx context.Context, ref, selector stri
 // readEvidenceObject reads the top-level object members of evidence artifact ref, whole:
 // a member swd showed as a preview is read again from its own selector (evidence_read.go).
 func (c daemonClient) readEvidenceObject(ctx context.Context, ref string) (map[string]any, error) {
+	if c.http == nil {
+		return nil, clierror.New("SW_DAEMON_UNAVAILABLE", "swd client is not initialized")
+	}
 	parts, err := c.evidenceParts(ctx, ref, "/", evidenceReadBudgets[0])
 	if err != nil {
 		return nil, err

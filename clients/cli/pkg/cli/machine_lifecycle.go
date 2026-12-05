@@ -300,15 +300,32 @@ func runLifecycle(cmd *cobra.Command, options *globalOptions, daemon daemonPaths
 }
 
 func lifecycleResult(ctx context.Context, client daemonClient, op contract.Operation) (cliLifecycleResult, error) {
-	op, err := client.hydrateOperation(ctx, op, "machine")
-	if err != nil {
-		return cliLifecycleResult{}, err
-	}
 	var settled struct {
 		Machine struct {
 			Result cliLifecycleResult `json:"result"`
 		} `json:"machine"`
 		Error *contract.ErrorDetail `json:"error"`
+	}
+	if op.State != contract.OperationStateSucceeded {
+		op, _, _ = client.hydrateOutputPointer(ctx, op)
+		if op.Result != nil {
+			data, err := json.Marshal(*op.Result)
+			if err != nil {
+				return cliLifecycleResult{}, err
+			}
+			if err := json.Unmarshal(data, &settled); err != nil {
+				return cliLifecycleResult{}, err
+			}
+		}
+		if settled.Error != nil && settled.Error.Message != "" {
+			return settled.Machine.Result, (&daemonRefusal{operation: op.ID, detail: *settled.Error}).asCLIError()
+		}
+		return settled.Machine.Result, clierror.New("SW_OPERATION_"+strings.ToUpper(string(op.State)), fmt.Sprintf("%s ended %s", op.ID, op.State)).
+			WithOperation(op.ID)
+	}
+	op, err := client.hydrateOperation(ctx, op, "machine")
+	if err != nil {
+		return cliLifecycleResult{}, err
 	}
 	if op.Result != nil {
 		data, err := json.Marshal(*op.Result)
@@ -318,13 +335,6 @@ func lifecycleResult(ctx context.Context, client daemonClient, op contract.Opera
 		if err := json.Unmarshal(data, &settled); err != nil {
 			return cliLifecycleResult{}, err
 		}
-	}
-	if op.State != contract.OperationStateSucceeded {
-		if settled.Error != nil && settled.Error.Message != "" {
-			return settled.Machine.Result, (&daemonRefusal{operation: op.ID, detail: *settled.Error}).asCLIError()
-		}
-		return settled.Machine.Result, clierror.New("SW_OPERATION_"+strings.ToUpper(string(op.State)), fmt.Sprintf("%s ended %s", op.ID, op.State)).
-			WithOperation(op.ID)
 	}
 	return settled.Machine.Result, nil
 }

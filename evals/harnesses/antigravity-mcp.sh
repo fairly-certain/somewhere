@@ -6,14 +6,18 @@
 #                      [--model gemini-4-hydrogen-high] [--trial <n>] [--dry-run]
 #   antigravity-mcp.sh --smoke     # checks agy, sw and jq are installed; runs nothing
 #
-# Isolation: GEMINI_HOME points at a per-run directory (<run-dir>/gemini-home) whose
-# config/mcp_config.json defines only the `sw` stdio MCP server (`sw mcp serve --profile
-# $MCP_PROFILE`). `--settings <run-dir>/settings.json` (also mirrored under
-# gemini-home/antigravity-cli/settings.json) disables built-in host filesystem, shell, web, and
-# subagent tools, `--disable-slash-commands` blocks slash/skill expansion, and agy runs inside
-# an empty <run-dir>/agy-work working directory with stdin from /dev/null.
+# Isolation: HOME points at a per-run directory (<run-dir>/agy-home) with 0700 permissions whose
+# .gemini/config/mcp_config.json defines only the `sw` stdio MCP server (`sw mcp serve --profile
+# $MCP_PROFILE`) with an explicit env block preserving the real HOME, PATH, TMPDIR, XDG_* and
+# SOMEWHERE_* variables so `sw` reaches the real swd. If $HOME/.gemini/antigravity-cli exists,
+# it is symlinked into <run-dir>/agy-home/.gemini/antigravity-cli so cached OAuth credentials
+# remain available without copying or reading tokens. `--settings <run-dir>/settings.json` sets
+# `toolPermission: "request-review"` with `permissions.deny` blocking host file/shell/web tools
+# and `permissions.allow` permitting only `mcp(sw/*)`. `--disable-slash-commands` blocks
+# slash/skill expansion, and agy runs inside an empty <run-dir>/agy-work working directory with
+# stdin from /dev/null.
 #
-# Writes into <run-dir>: prompt.md, settings.json, gemini-home/config/mcp_config.json,
+# Writes into <run-dir>: prompt.md, settings.json, agy-home/.gemini/config/mcp_config.json,
 # transcript.jsonl, stderr.log, answer.md, metrics.json (WorkspaceMetrics plus items), and
 # meta.json. Exits with the agent's status.
 set -euo pipefail
@@ -35,47 +39,61 @@ if [[ $smoke -eq 1 ]]; then
 fi
 [[ -n "$machine" && -n "$root" ]] || { echo "antigravity-mcp needs --machine and --root" >&2; exit 2; }
 
-mkdir -p "$out/gemini-home/config" "$out/gemini-home/antigravity-cli" "$out/agy-work"
+mkdir -p "$out/agy-work"
 out=$(cd "$out" && pwd)
+agy_home="$out/agy-home"
+mkdir -p "$agy_home/.gemini/config"
+chmod 700 "$agy_home" "$agy_home/.gemini" "$agy_home/.gemini/config"
+if [[ -L "$agy_home/.gemini/antigravity-cli" ]]; then
+  rm -f "$agy_home/.gemini/antigravity-cli"
+fi
+if [[ -d "${HOME:-}/.gemini/antigravity-cli" && ! -e "$agy_home/.gemini/antigravity-cli" ]]; then
+  ln -s "$HOME/.gemini/antigravity-cli" "$agy_home/.gemini/antigravity-cli"
+fi
+
 {
   printf "You are working in the repository at ~/%s on the Somewhere machine \`%s\`.\n" "$root" "$machine"
   printf 'Use only the sw workspace tools, passing machine "%s" and root "%s" on every call.\n\n' "$machine" "$root"
   cat "$task_dir/$(task_field prompt)"
 } >"$out/prompt.md"
 
-jq -n --arg sw "$SOMEWHERE_BIN" --arg profile "$MCP_PROFILE" \
-  '{mcpServers: {sw: {command: $sw, args: ["mcp", "serve", "--profile", $profile]}}}' \
-  >"$out/gemini-home/config/mcp_config.json"
+mcp_env=$(jq -n --arg home "${HOME:-}" --arg path "${PATH:-}" '
+  ({HOME: $home, PATH: $path} | with_entries(select(.value != "")))
+  + (env | with_entries(
+      select(
+        (.key == "TMPDIR" or .key == "XDG_CONFIG_HOME" or .key == "XDG_STATE_HOME" or .key == "XDG_RUNTIME_DIR"
+         or (.key | startswith("SOMEWHERE_")))
+        and (.value != "")
+      )
+    ))
+')
+jq -n --arg sw "$SOMEWHERE_BIN" --arg profile "$MCP_PROFILE" --argjson env "$mcp_env" \
+  '{mcpServers: {sw: {command: $sw, args: ["mcp", "serve", "--profile", $profile], env: $env}}}' \
+  >"$agy_home/.gemini/config/mcp_config.json"
 
 jq -n '{
-  disabledTools: [
-    "read_file",
-    "write_file",
-    "edit_file",
-    "multi_edit",
-    "delete_file",
-    "list_dir",
-    "find_by_name",
-    "grep_search",
-    "run_command",
-    "manage_task",
-    "search_web",
-    "read_url_content",
-    "browser_subagent",
-    "invoke_subagent",
-    "define_subagent",
-    "manage_subagents",
-    "run_workflow",
-    "swarm",
-    "schedule"
-  ]
+  agentMode: "",
+  toolPermission: "request-review",
+  artifactReviewPolicy: "always-proceed",
+  permissions: {
+    deny: [
+      "read_file(*)",
+      "write_file(*)",
+      "command(*)",
+      "read_url(*)",
+      "execute_url(*)",
+      "download_url(*)"
+    ],
+    allow: [
+      "mcp(sw/*)"
+    ]
+  }
 }' >"$out/settings.json"
-cp "$out/settings.json" "$out/gemini-home/antigravity-cli/settings.json"
 
 timeout_s=$(task_timeout_seconds)
-cmd=(env "GEMINI_HOME=$out/gemini-home"
-  "$AGY" -p --model "$model" --output-format stream-json --mode auto
-  --dangerously-skip-permissions --disable-slash-commands
+cmd=(env "HOME=$agy_home"
+  "$AGY" --model "$model" --output-format stream-json
+  --disable-slash-commands
   --settings "$out/settings.json")
 if [[ -n "$timeout_s" && "$timeout_s" =~ ^[0-9]+$ && "$timeout_s" -gt 0 ]]; then
   cmd+=(--print-timeout "${timeout_s}s")
@@ -84,13 +102,13 @@ fi
 if [[ $dry_run -eq 1 ]]; then
   printf '[dry-run] cd %q &&' "$out/agy-work"; printf ' %q' "${cmd[@]}"
   # shellcheck disable=SC2016 # the $(cat ...) is printed for the reader, not expanded
-  printf ' "$(cat %q)" < /dev/null\n' "$out/prompt.md"
+  printf ' -p="$(cat %q)" < /dev/null\n' "$out/prompt.md"
   exit 0
 fi
 
 started=$(now_ms)
 status=0
-(cd "$out/agy-work" && run_with_timeout "$timeout_s" "${cmd[@]}" "$(cat "$out/prompt.md")") \
+(cd "$out/agy-work" && run_with_timeout "$timeout_s" "${cmd[@]}" "-p=$(cat "$out/prompt.md")") \
   </dev/null >"$out/transcript.jsonl" 2>"$out/stderr.log" || status=$?
 wall=$(( $(now_ms) - started ))
 antigravity_stream_metrics "$out/transcript.jsonl" "$out/metrics.json" "$out/answer.md"

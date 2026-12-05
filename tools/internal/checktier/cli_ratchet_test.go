@@ -187,7 +187,7 @@ var (
 	hydratedOpProducers = []string{"daemonClient.hydrateOperation", "daemonClient.hydrateOutputPointer", "daemonClient.settled", "withVerbOutput", "submitSecretOp", "submitAndFollowUp", "daemonClient.followAnsweringPlan", "followWithApproval", "followWrite", "followWithTwoStageInterrupt", "daemonAccess.submitRoot", "daemonClient.follow"}
 	// hydratingConsumers take a raw Result and hydrate it themselves, each with the index of
 	// the argument that is the Result: passing Result straight there is a hydrated read.
-	hydratingConsumers = map[string]int{"decodeWorkspaceResult": 2, "decodePartialRunOutput": 2, "decodeOpResult": 0}
+	hydratingConsumers = map[string]int{"decodeWorkspaceResult": 2, "decodePartialRunOutput": 2}
 )
 
 // TestCLIOpResultReadsHydrateSpilledArtifacts refuses a new read of a contract.Operation's

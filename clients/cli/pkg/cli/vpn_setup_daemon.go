@@ -201,7 +201,10 @@ func fileExists(path string) bool {
 // printSetup prints a settled vpn.setup.v1: the record under -o json or yaml, else each
 // step, and its failure as forge reports it.
 func printSetup(ctx context.Context, client daemonClient, cmd *cobra.Command, format output.Format, op contract.Operation) error {
-	op, _, _ = client.hydrateOutputPointer(ctx, op)
+	op, _, err := client.hydrateOutputPointer(ctx, op)
+	if err != nil && op.State == contract.OperationStateSucceeded {
+		return err
+	}
 	var result struct {
 		Machine struct {
 			Steps []struct {

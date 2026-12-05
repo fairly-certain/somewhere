@@ -216,7 +216,10 @@ func (w daemonWorkbench) Setup(ctx context.Context, host string) (dashboard.Setu
 	if op.State != contract.OperationStateSucceeded {
 		return dashboard.SetupPlan{}, operationFailureError(op)
 	}
-	op, _, _ = access.client.hydrateOutputPointer(ctx, op)
+	op, _, err = access.client.hydrateOutputPointer(ctx, op)
+	if err != nil {
+		return dashboard.SetupPlan{}, err
+	}
 	var plan dashboard.SetupPlan
 	if op.Result != nil {
 		data, err := json.Marshal(*op.Result)

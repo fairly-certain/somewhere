@@ -176,16 +176,22 @@ jq -e '.tokens_in == 10 and .tokens_out == 5 and .tokens_cached == 3 and .items 
   || { echo "FAIL: opencode-mcp metrics.json from a cut transcript:" >&2; cat "$tmp/oc-run/metrics.json" >&2; exit 1; }
 [[ "$(cat "$tmp/oc-run/answer.md")" == "All done." ]] || { echo "FAIL: opencode-mcp answer.md from a cut transcript" >&2; exit 1; }
 
-# 10. antigravity_stream_metrics on an agy stream-json transcript: server timings, patch first-try
-#     rate, spill detection, token counts, cost, and answer extraction (including cut fallback).
+# 10. antigravity_stream_metrics on a real-schema agy stream-json transcript (`init`, `step_update`,
+#     `result`): server timings, patch first-try rate, tool error (both DONE+error and ERROR states),
+#     spill detection, token counts, LLM thinking ms, and answer extraction.
 cat >"$tmp/agy.jsonl" <<'JSONL'
-{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a1","name":"mcp_sw_workspace_eval_v1","input":{"code":"return 1"}}]}}
-{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a1","is_error":false,"content":"op_1 succeeded\n[ok, 40 ms]\n--- result ---\n1"}]}}
-{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a2","name":"mcp_sw_workspace_patch_v1","input":{"edits":[]}},{"type":"tool_use","id":"a3","name":"mcp_sw_workspace_patch_v1","input":{"edits":[]}}]}}
-{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a2","is_error":true,"content":"stale_digest"},{"type":"tool_result","tool_use_id":"a3","is_error":false,"content":"op_3 succeeded\n[applied]\n[verify ok, 110 ms]"}]}}
-{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a4","name":"mcp_sw_workspace_run_v1","input":{"command":["node","--test","test/*.test.mjs"]}}]}}
-{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a4","is_error":false,"content":"op_4 succeeded\n[ok, 90 ms]\nOutput too large; saved to /tmp/tool-results/out.txt"}]}}
-{"type":"result","duration_ms":5000,"duration_api_ms":4200,"total_cost_usd":0.18,"usage":{"input_tokens":20,"cache_creation_input_tokens":800,"cache_read_input_tokens":3000,"output_tokens":250},"result":"hydrogen done"}
+{"event":"init","conversation_id":"conv-1","init":{"model":"gemini-4-hydrogen-high","cwd":"/tmp/agy-work","tools":["run_command","mcp_sw_workspace_eval_v1","mcp_sw_workspace_patch_v1","mcp_sw_workspace_run_v1"],"permission_mode":"request-review"}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":0,"state":"DONE","step_type":"user_input"}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":1,"state":"DONE","step_type":"agent_response","duration_seconds":1.5,"usage":{"input_tokens":400,"output_tokens":60,"thinking_tokens":20,"cache_read_tokens":0,"total_tokens":460}}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"mcp_sw_workspace_eval_v1","tool_info":{"name":"mcp_sw_workspace_eval_v1","parameters":{"code":"return 1"}}}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"mcp_sw_workspace_eval_v1","duration_seconds":0.06,"tool_info":{"name":"mcp_sw_workspace_eval_v1","parameters":{"code":"return 1"},"output":"op_1 succeeded\n[ok, 40 ms]\n--- result ---\n1"}}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":3,"state":"DONE","step_type":"agent_response","duration_seconds":1.2,"usage":{"input_tokens":220,"output_tokens":90,"thinking_tokens":40,"cache_read_tokens":1000,"total_tokens":310}}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":4,"state":"ERROR","step_type":"tool","tool_name":"mcp_sw_workspace_patch_v1","duration_seconds":0.05,"tool_info":{"name":"mcp_sw_workspace_patch_v1","parameters":{"edits":[]},"error":{"type":"TOOL_ERROR","message":"stale_digest"}}}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":5,"state":"DONE","step_type":"tool","tool_name":"mcp_sw_workspace_patch_v1","duration_seconds":0.14,"tool_info":{"name":"mcp_sw_workspace_patch_v1","parameters":{"edits":[]},"output":"op_3 succeeded\n[applied]\n[verify ok, 110 ms]"}}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":6,"state":"DONE","step_type":"tool","tool_name":"mcp_sw_workspace_run_v1","duration_seconds":0.12,"tool_info":{"name":"mcp_sw_workspace_run_v1","parameters":{"command":["node","--test","test/*.test.mjs"]},"output":"op_4 succeeded\n[ok, 90 ms]\nOutput too large; saved to /tmp/tool-results/out.txt"}}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":7,"state":"ACTIVE","step_type":"agent_response","text_delta":"hydrogen "}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":7,"state":"DONE","step_type":"agent_response","text_delta":"done\n","duration_seconds":1.5,"usage":{"input_tokens":200,"output_tokens":100,"thinking_tokens":30,"cache_read_tokens":2000,"total_tokens":300}}}
+{"event":"result","result":{"conversation_id":"conv-1","status":"SUCCESS","response":"hydrogen done","duration_seconds":5.0,"num_turns":1,"usage":{"input_tokens":820,"output_tokens":250,"thinking_tokens":90,"cache_read_tokens":3000,"total_tokens":1070}}}
 JSONL
 
 antigravity_stream_metrics "$tmp/agy.jsonl" "$tmp/agy.metrics.json" "$tmp/agy.answer.md"
@@ -202,7 +208,6 @@ jq -e '
   and .tokens_in == 820
   and .tokens_cached == 3000
   and .tokens_out == 250
-  and .estimated_usd == 0.18
   and .items == 7
 ' "$tmp/agy.metrics.json" >/dev/null || { echo "FAIL: antigravity metrics mismatch:" >&2; cat "$tmp/agy.metrics.json" >&2; exit 1; }
 [[ "$(cat "$tmp/agy.answer.md")" == "hydrogen done" ]] || { echo "FAIL: antigravity answer mismatch" >&2; exit 1; }
@@ -213,35 +218,61 @@ if AGY="$tmp/no-such-agy" "$here/antigravity-mcp.sh" --smoke 2>/dev/null; then
   echo "FAIL: antigravity-mcp --smoke passed without agy" >&2; exit 1
 fi
 
-# 12. antigravity-mcp.sh --dry-run isolates GEMINI_HOME, writes mcp_config.json + settings.json,
-#     defaults to gemini-4-hydrogen-high, and runs nothing.
+# 12. antigravity-mcp.sh --dry-run isolates HOME, writes mcp_config.json with real HOME/env +
+#     valid settings.json permissions, puts -p after all flags, defaults to gemini-4-hydrogen-high,
+#     and runs nothing.
 printf '#!/bin/sh\ntouch "%s/agy-ran"\n' "$tmp" >"$tmp/fake-agy"
 chmod +x "$tmp/fake-agy"
-agy_dry=$(AGY="$tmp/fake-agy" "$here/antigravity-mcp.sh" --task "$task_dir" --machine firecracker/test --root forge-eval/t --out "$tmp/agy-dry" --dry-run)
+mkdir -p "$tmp/real-home/.gemini/antigravity-cli"
+agy_dry=$(HOME="$tmp/real-home" XDG_RUNTIME_DIR="/run/user/9999" SOMEWHERE_TEST_ENV="yes" \
+  AGY="$tmp/fake-agy" "$here/antigravity-mcp.sh" --task "$task_dir" --machine firecracker/test --root forge-eval/t --out "$tmp/agy-dry" --dry-run)
 [[ ! -e "$tmp/agy-ran" && ! -e "$tmp/agy-dry/transcript.jsonl" ]] || { echo "FAIL: antigravity-mcp --dry-run ran the agent" >&2; exit 1; }
-for want in "[dry-run]" "GEMINI_HOME=$tmp/agy-dry/gemini-home" "--model gemini-4-hydrogen-high" \
-  "--output-format stream-json" "--mode auto" "--dangerously-skip-permissions" "--disable-slash-commands" \
-  "--settings $tmp/agy-dry/settings.json" "cd $tmp/agy-dry/agy-work"; do
+# shellcheck disable=SC2016 # literal substring check on dry-run output
+for want in "[dry-run]" "HOME=$tmp/agy-dry/agy-home" "--model gemini-4-hydrogen-high" \
+  "--output-format stream-json" "--disable-slash-commands" \
+  "--settings $tmp/agy-dry/settings.json" "cd $tmp/agy-dry/agy-work" '-p="$(cat '; do
   [[ "$agy_dry" == *"$want"* ]] || { echo "FAIL: antigravity-mcp --dry-run is missing '$want': $agy_dry" >&2; exit 1; }
 done
-jq -e '
+[[ "$agy_dry" != *"GEMINI_HOME="* ]] || { echo "FAIL: antigravity-mcp --dry-run should not set GEMINI_HOME: $agy_dry" >&2; exit 1; }
+[[ "$agy_dry" != *" -p --model"* ]] || { echo "FAIL: antigravity-mcp --dry-run passed -p before --model: $agy_dry" >&2; exit 1; }
+[[ -L "$tmp/agy-dry/agy-home/.gemini/antigravity-cli" ]] || { echo "FAIL: antigravity-mcp did not symlink antigravity-cli into agy-home" >&2; exit 1; }
+[[ "$(readlink "$tmp/agy-dry/agy-home/.gemini/antigravity-cli")" == "$tmp/real-home/.gemini/antigravity-cli" ]] \
+  || { echo "FAIL: antigravity-cli symlink target mismatch" >&2; exit 1; }
+jq -e --arg home "$tmp/real-home" '
   (.mcpServers | keys) == ["sw"]
   and .mcpServers.sw.args == ["mcp", "serve", "--profile", "coding"]
-' "$tmp/agy-dry/gemini-home/config/mcp_config.json" >/dev/null || { echo "FAIL: antigravity-mcp mcp_config.json mismatch:" >&2; cat "$tmp/agy-dry/gemini-home/config/mcp_config.json" >&2; exit 1; }
+  and .mcpServers.sw.env.HOME == $home
+  and .mcpServers.sw.env.XDG_RUNTIME_DIR == "/run/user/9999"
+  and .mcpServers.sw.env.SOMEWHERE_TEST_ENV == "yes"
+' "$tmp/agy-dry/agy-home/.gemini/config/mcp_config.json" >/dev/null || { echo "FAIL: antigravity-mcp mcp_config.json mismatch:" >&2; cat "$tmp/agy-dry/agy-home/.gemini/config/mcp_config.json" >&2; exit 1; }
 jq -e '
-  (.disabledTools | index("run_command")) != null
-  and (.disabledTools | index("read_file")) != null
-  and (.disabledTools | index("edit_file")) != null
-' "$tmp/agy-dry/settings.json" >/dev/null || { echo "FAIL: antigravity-mcp settings.json missing disabledTools:" >&2; cat "$tmp/agy-dry/settings.json" >&2; exit 1; }
+  has("disabledTools") == false
+  and .toolPermission == "request-review"
+  and (.permissions.deny | index("command(*)")) != null
+  and (.permissions.deny | index("read_file(*)")) != null
+  and (.permissions.deny | index("write_file(*)")) != null
+  and .permissions.allow == ["mcp(sw/*)"]
+' "$tmp/agy-dry/settings.json" >/dev/null || { echo "FAIL: antigravity-mcp settings.json permissions mismatch:" >&2; cat "$tmp/agy-dry/settings.json" >&2; exit 1; }
 [[ -z "$(ls -A "$tmp/agy-dry/agy-work")" ]] || { echo "FAIL: antigravity-mcp working directory is not empty" >&2; exit 1; }
 
 # 13. A real run of antigravity-mcp.sh against a fake agy whose transcript ends in a cut line:
-#     falls back to last assistant text for answer.md, writes meta.json/metrics.json, and exits
-#     with the agent's status.
+#     verifies -p=... is passed as the final argument, falls back to the last agent_response
+#     step's joined text_deltas for answer.md, aggregates step usage, writes meta.json/metrics.json,
+#     and exits with the agent's status.
 cat >"$tmp/fake-agy-run" <<'FAKE'
 #!/bin/sh
-printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Partial hydrogen answer."}]}}'
-printf '{"type":"result","duration_ms":2000'
+last=""
+for arg in "$@"; do
+  last=$arg
+done
+case "$last" in
+  -p=*) ;;
+  *) echo "expected final arg to start with -p=, got: $last" >&2; exit 99 ;;
+esac
+printf '%s\n' '{"event":"init","conversation_id":"conv-cut","init":{"model":"gemini-4-hydrogen-medium","cwd":"/tmp","tools":[],"permission_mode":"request-review"}}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-cut","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Partial "}}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-cut","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"hydrogen answer.","duration_seconds":1.25,"usage":{"input_tokens":50,"output_tokens":12,"thinking_tokens":4,"cache_read_tokens":10,"total_tokens":62}}}'
+printf '{"event":"result","result":{"duration_seconds":2.0'
 exit 4
 FAKE
 chmod +x "$tmp/fake-agy-run"
@@ -251,7 +282,7 @@ AGY="$tmp/fake-agy-run" "$here/antigravity-mcp.sh" --task "$task_dir" --machine 
 [[ $agy_status -eq 4 ]] || { echo "FAIL: antigravity-mcp exit status $agy_status is not the agent's 4" >&2; exit 1; }
 jq -e '.model == "gemini-4-hydrogen-medium" and .exit_status == 4 and .harness == "antigravity-mcp" and .surface == "mcp"' "$tmp/agy-run/meta.json" >/dev/null \
   || { echo "FAIL: antigravity-mcp meta.json mismatch:" >&2; cat "$tmp/agy-run/meta.json" >&2; exit 1; }
-jq -e '.items == 1 and .tool_error_count == 0' "$tmp/agy-run/metrics.json" >/dev/null \
+jq -e '.items == 1 and .tool_error_count == 0 and .llm_thinking_ms == 1250 and .tokens_in == 50 and .tokens_out == 12 and .tokens_cached == 10' "$tmp/agy-run/metrics.json" >/dev/null \
   || { echo "FAIL: antigravity-mcp metrics.json mismatch:" >&2; cat "$tmp/agy-run/metrics.json" >&2; exit 1; }
 [[ "$(cat "$tmp/agy-run/answer.md")" == "Partial hydrogen answer." ]] || { echo "FAIL: antigravity-mcp answer.md fallback mismatch:" >&2; cat "$tmp/agy-run/answer.md" >&2; exit 1; }
 

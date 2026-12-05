@@ -282,36 +282,50 @@ opencode_stream_metrics() {
 }
 
 # antigravity_stream_metrics <stream.jsonl> <metrics.json> <answer.md>: derives WorkspaceMetrics
-# (tools/internal/eval/workspace.go) and the final answer from an `agy -p --output-format
-# stream-json` NDJSON transcript. Handles both nested assistant/user message content blocks and
-# top-level tool_use/tool_result events, and falls back to the last assistant text message when
-# a cut/timed-out transcript has no final result event.
+# (tools/internal/eval/workspace.go) and the final answer from an `agy --output-format
+# stream-json -p=...` NDJSON transcript. Real agy streams emit `.event == "init" | "step_update"
+# | "result"`:
+#   - Tool executions: `.event == "step_update"` with `.step_update.step_type == "tool"` and
+#     terminal `.step_update.state` (`DONE` or `ERROR`), carrying `.step_update.tool_name`,
+#     `.step_update.tool_info.{name,parameters,output,error}`, and `.step_update.duration_seconds`.
+#   - Agent responses: `.event == "step_update"` with `.step_update.step_type == "agent_response"`,
+#     streaming `.step_update.text_delta` across `ACTIVE`/`DONE` events per `step_index`, and
+#     reporting per-step `duration_seconds` and `usage` on `DONE`.
+#   - Final result: `.event == "result"` with `.result.{response,status,error,duration_seconds,
+#     usage.{input_tokens,output_tokens,thinking_tokens,cache_read_tokens,total_tokens}}`.
+# Falls back to the last `agent_response` step's concatenated `text_delta` and summed per-step
+# usage when a cut/timed-out transcript has no final `result` event.
 antigravity_stream_metrics() {
   local stream=$1 metrics=$2 answer=$3
   json_lines "$stream" | jq -rs '
-    ([.[] | select(.type == "result")] | last | .result // "") as $res |
+    ([.[] | select(.event == "result")] | last | .result.response // "") as $res |
     if $res != "" then $res
     else
-      ([.[] | select(.type == "assistant") |
-        [(.message.content // .content // [])[]? | select(.type == "text") | .text // ""] |
-        join("\n") | select(. != "")] | last) // ""
+      ([.[] | select(.event == "step_update" and .step_update.step_type == "agent_response" and ((.step_update.text_delta // "") != "")) | .step_update]) as $deltas |
+      if ($deltas | length) == 0 then ""
+      else
+        ($deltas[-1].step_index) as $idx |
+        [$deltas[] | select(.step_index == $idx) | .text_delta] | join("")
+      end
     end' >"$answer"
   json_lines "$stream" | jq -s '
-    def uses:
-      [.[] |
-        if .type == "assistant" then (.message.content // .content // [])[]? | select(.type == "tool_use")
-        elif .type == "tool_use" then .
-        else empty end];
-    def results:
-      [.[] |
-        if .type == "user" then (.message.content // .content // [])[]? | select(.type == "tool_result")
-        elif .type == "tool_result" then .
-        else empty end];
-    def text:
-      (.content // .output // .error // "") |
+    def tools:
+      [.[] | select(.event == "step_update" and .step_update.step_type == "tool" and (.step_update.state == "DONE" or .step_update.state == "ERROR")) | .step_update];
+    def eff_name:
+      (.tool_info.name // .tool_name // "") as $n |
+      if $n == "call_mcp_tool" then (.tool_info.parameters.Name // .tool_info.parameters.name // $n)
+      else $n end;
+    def eff_params:
+      (.tool_info.name // .tool_name // "") as $n |
+      if $n == "call_mcp_tool" then (.tool_info.parameters.Arguments // .tool_info.parameters.arguments // {})
+      else (.tool_info.parameters // {}) end;
+    def tool_text:
+      (.tool_info.output // .tool_info.error.message // .tool_info.error // "") |
       if type == "string" then .
       elif type == "array" then ([.[]? | .text? // ""] | join("\n"))
       else tostring end;
+    def is_tool_err:
+      (.state == "ERROR") or (.tool_info.error != null);
     def extract_first_ms($re):
       ([scan($re) | .[-1] | tonumber] | first) // 0;
     def run_or_eval_ms($txt):
@@ -328,22 +342,31 @@ antigravity_stream_metrics() {
       (($input.command // [] | if type == "array" then join(" ") else tostring end) + " " +
        ($input.steps // [] | map(.command // [] | join(" ")) | join(" ")))
       | test("--test|\\btest\\b|\\bvitest\\b|\\bjest\\b|\\bpytest\\b|\\bunittest\\b|\\bverify\\b"; "i");
-    (uses) as $uses | (results) as $results |
-    (reduce $uses[] as $u ({}; .[$u.id] = $u)) as $use_by_id |
-    ([$uses[] | select((.name // "") | test("workspace_patch|workspace\\.patch|edit_file|multi_edit|Edit|MultiEdit"))]) as $patches |
-    ([$patches[].id]) as $pids |
-    ([$results[] | select(.is_error == true) | .tool_use_id]) as $errids |
-    ([.[] | select(.type == "result")] | last) as $r |
+    (tools) as $tools |
+    ([.[] | select(.event == "step_update" and .step_update.step_type == "agent_response") | .step_update.step_index] | unique | length) as $agent_turns |
+    ([.[] | select(.event == "step_update" and .step_update.step_type == "agent_response" and .step_update.state == "DONE") | .step_update.duration_seconds // 0] | add // 0) as $agent_s |
+    ([$tools[] | .duration_seconds // 0] | add // 0) as $tool_step_s |
+    ([.[] | select(.event == "result")] | last | .result) as $r |
+    ([.[] | select(.event == "step_update" and .step_update.state == "DONE" and .step_update.usage != null) | .step_update.usage]) as $step_usage |
+    (if $r.usage != null then $r.usage
+     elif ($step_usage | length) > 0 then {
+       input_tokens: ([$step_usage[] | .input_tokens // 0] | add),
+       output_tokens: ([$step_usage[] | .output_tokens // 0] | add),
+       cache_read_tokens: ([$step_usage[] | .cache_read_tokens // 0] | add)
+     }
+     else null end) as $usage |
+    ([$tools[] | select(eff_name | test("workspace_patch|workspace\\.patch|replace_file_content|multi_replace_file_content|edit_file|multi_edit|Edit|MultiEdit"))]) as $patches |
     ([
-      $results[] |
-      ($use_by_id[.tool_use_id] // {}) as $u |
-      (text) as $txt |
-      if ($u.name // "" | test("workspace_patch|workspace\\.patch")) then
+      $tools[] |
+      (eff_name) as $name |
+      (eff_params) as $params |
+      (tool_text) as $txt |
+      if ($name | test("workspace_patch|workspace\\.patch")) then
         (patch_verify_ms($txt)) as $ms | {tool: $ms, verify: $ms}
-      elif ($u.name // "" | test("workspace_run|workspace\\.run")) then
+      elif ($name | test("workspace_run|workspace\\.run")) then
         (run_or_eval_ms($txt)) as $ms |
-        {tool: $ms, verify: (if is_verify_cmd($u.input // {}) then $ms else 0 end)}
-      elif ($u.name // "" | test("workspace_eval|workspace\\.eval")) then
+        {tool: $ms, verify: (if is_verify_cmd($params) then $ms else 0 end)}
+      elif ($name | test("workspace_eval|workspace\\.eval")) then
         (run_or_eval_ms($txt)) as $ms | {tool: $ms, verify: 0}
       else
         {tool: 0, verify: 0}
@@ -352,25 +375,25 @@ antigravity_stream_metrics() {
     ([$timings[].tool] | add // 0) as $tool_ms |
     ([$timings[].verify] | add // 0) as $verify_ms |
     ($patches | length) as $pa |
-    ([$pids[] | select(. as $id | $errids | index($id) | not)] | length) as $pft |
-    (if (($r.duration_api_ms // 0) > 0) then ($r.duration_api_ms | round)
-     elif (($r.duration_ms // 0) > 0) then ([($r.duration_ms - $tool_ms), 0] | max | round)
+    ([$patches[] | select(is_tool_err | not)] | length) as $pft |
+    (if $agent_s > 0 then (($agent_s * 1000) | round)
+     elif (($r.duration_seconds // 0) > 0) then ([((($r.duration_seconds * 1000) - (if $tool_step_s > 0 then ($tool_step_s * 1000) else $tool_ms end))), 0] | max | round)
      else null end) as $llm_ms |
     {
       tool_exec_ms: (if $tool_ms > 0 then $tool_ms else null end),
       verify_wall_ms: (if $verify_ms > 0 then $verify_ms else null end),
       llm_thinking_ms: $llm_ms,
-      tool_error_count: ($errids | length),
-      spill_to_disk_count: ([$results[] | select(text | test("(saved|written|spilled) to .*(tool-results|\\.txt|\\.json)|Output too large"; "i"))] | length),
-      jq_unpack_count: ([$uses[] | select(((.name // "") | test("^(run_command|Bash|bash|shell)$")) and (((.input.command // .input.CommandLine // "") | tostring) | test("\\bjq\\b")))] | length),
+      tool_error_count: ([$tools[] | select(is_tool_err)] | length),
+      spill_to_disk_count: ([$tools[] | select(tool_text | test("(saved|written|spilled) to .*(tool-results|\\.txt|\\.json)|Output too large"; "i"))] | length),
+      jq_unpack_count: ([$tools[] | select((eff_name | test("^(run_command|Bash|bash|shell)$")) and (((eff_params.CommandLine // eff_params.command // "") | tostring) | test("\\bjq\\b")))] | length),
       patch_attempts: $pa,
       patch_first_try_count: $pft,
       patch_first_try_rate: (if $pa > 0 then (($pft / $pa) * 1000 | round / 1000) else null end),
-      tokens_in: (if $r.usage != null then (($r.usage.input_tokens // 0) + ($r.usage.cache_creation_input_tokens // 0)) else null end),
-      tokens_cached: ($r.usage.cache_read_input_tokens // null),
-      tokens_out: (if $r.usage != null and (($r.usage.output_tokens != null) or ($r.usage.reasoning_tokens != null)) then (($r.usage.output_tokens // 0) + ($r.usage.reasoning_tokens // 0)) else null end),
+      tokens_in: ($usage.input_tokens // null),
+      tokens_cached: ($usage.cache_read_tokens // null),
+      tokens_out: ($usage.output_tokens // null),
       estimated_usd: ($r.total_cost_usd // null),
-      items: (($uses | length) + ([.[] | select(.type == "assistant")] | length))
+      items: (($tools | length) + $agent_turns)
     } | with_entries(select(.value != null))
   ' >"$metrics"
 }

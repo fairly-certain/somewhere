@@ -171,7 +171,10 @@ func (v *vpnOptions) answerAsk(cmd *cobra.Command, client daemonClient, op contr
 // vpnSettled is a settled vpn.connect.v1 Operation's VPN status, or the failure it ended
 // with, carrying the contract code apps act on.
 func vpnSettled(ctx context.Context, client daemonClient, op contract.Operation) (contract.VPNStatus, error) {
-	op, _, _ = client.hydrateOutputPointer(ctx, op)
+	op, _, err := client.hydrateOutputPointer(ctx, op)
+	if err != nil && op.State == contract.OperationStateSucceeded {
+		return contract.VPNStatus{}, err
+	}
 	var result struct {
 		Machine json.RawMessage       `json:"machine"`
 		Error   *contract.ErrorDetail `json:"error"`

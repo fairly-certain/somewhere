@@ -535,3 +535,88 @@ func TestAnEmptyPointedDocumentLeavesThePointer(t *testing.T) {
 		t.Fatalf("with a pointer in the Result, the evidence list was scanned: %d reads", reads)
 	}
 }
+
+func TestFailedCheckpointAndLifecyclePreserveRefusalWithUnreadableArtifact(t *testing.T) {
+	f := startTwelveVerbFakeDaemon(t)
+	clients := map[string]daemonClient{
+		"live daemon with missing artifact": newDaemonClient(f.socket),
+		"zero-value daemonClient":           {},
+	}
+
+	for name, client := range clients {
+		t.Run(name, func(t *testing.T) {
+			cpResult := map[string]any{
+				"error":           map[string]any{"code": "failed", "reason": "SW_CHECKPOINT_PINNED", "message": "checkpoint is pinned"},
+				"output_artifact": "ev_missing_cp",
+				"artifacts":       []any{map[string]any{"reference": "ev_missing_cp"}},
+			}
+			cpOp := contract.Operation{ID: "op_cp_fail", State: contract.OperationStateFailed, Result: &cpResult}
+			if _, err := checkpointResult(t.Context(), client, cpOp, "retire"); err == nil || !strings.Contains(err.Error(), "SW_CHECKPOINT_PINNED") || !strings.Contains(err.Error(), "op_cp_fail") {
+				t.Fatalf("checkpointResult clobbered refusal: got %v, want SW_CHECKPOINT_PINNED naming op_cp_fail", err)
+			}
+
+			lcResult := map[string]any{
+				"error":           map[string]any{"code": "failed", "reason": "SW_MACHINE_EXISTS", "message": "machine already exists"},
+				"output_artifact": "ev_missing_lc",
+				"artifacts":       []any{map[string]any{"reference": "ev_missing_lc"}},
+			}
+			lcOp := contract.Operation{ID: "op_lc_fail", State: contract.OperationStateFailed, Result: &lcResult}
+			if _, err := lifecycleResult(t.Context(), client, lcOp); err == nil || !strings.Contains(err.Error(), "SW_MACHINE_EXISTS") || !strings.Contains(err.Error(), "op_lc_fail") {
+				t.Fatalf("lifecycleResult clobbered refusal: got %v, want SW_MACHINE_EXISTS naming op_lc_fail", err)
+			}
+		})
+	}
+}
+
+func TestSucceededDecodePathsFailClosedOnUnreadableOutputPointer(t *testing.T) {
+	f := startTwelveVerbFakeDaemon(t)
+	clients := map[string]daemonClient{
+		"live daemon with missing artifact": newDaemonClient(f.socket),
+		"zero-value daemonClient":           {},
+	}
+
+	for name, client := range clients {
+		t.Run(name, func(t *testing.T) {
+			spilled := map[string]any{"output_artifact": "ev_missing"}
+			succeeded := contract.Operation{ID: "op_ok", State: contract.OperationStateSucceeded, Result: &spilled}
+
+			var flat map[string]any
+			if err := settledFlatResult(t.Context(), client, succeeded, &flat); err == nil || !strings.Contains(err.Error(), "read output of op_ok") {
+				t.Fatalf("settledFlatResult succeeded with unreadable pointer: err=%v", err)
+			}
+
+			var ingress map[string]any
+			if err := decodeIngressResult(t.Context(), client, succeeded, &ingress); err == nil || !strings.Contains(err.Error(), "read output of op_ok") {
+				t.Fatalf("decodeIngressResult succeeded with unreadable pointer: err=%v", err)
+			}
+
+			if _, err := vpnSettled(t.Context(), client, succeeded); err == nil || !strings.Contains(err.Error(), "read output of op_ok") {
+				t.Fatalf("vpnSettled succeeded with unreadable pointer: err=%v", err)
+			}
+
+			cmd := &cobra.Command{}
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			if err := printSetup(t.Context(), client, cmd, output.Table, succeeded); err == nil || !strings.Contains(err.Error(), "read output of op_ok") {
+				t.Fatalf("printSetup succeeded with unreadable pointer: err=%v", err)
+			}
+
+			// Failed operations on the same helpers must preserve their refusal rather than
+			// returning the unreadable artifact error.
+			failedResult := map[string]any{
+				"error":           map[string]any{"code": "failed", "reason": "SW_TEST_REFUSAL", "message": "operation refused"},
+				"output_artifact": "ev_missing",
+			}
+			failed := contract.Operation{ID: "op_fail", State: contract.OperationStateFailed, Result: &failedResult}
+			if err := settledFlatResult(t.Context(), client, failed, &flat); err == nil || !strings.Contains(err.Error(), "SW_TEST_REFUSAL") {
+				t.Fatalf("settledFlatResult clobbered failed refusal: err=%v", err)
+			}
+			if _, err := vpnSettled(t.Context(), client, failed); err == nil || !strings.Contains(err.Error(), "SW_TEST_REFUSAL") {
+				t.Fatalf("vpnSettled clobbered failed refusal: err=%v", err)
+			}
+			if err := printSetup(t.Context(), client, cmd, output.Table, failed); err == nil || !strings.Contains(err.Error(), "SW_TEST_REFUSAL") {
+				t.Fatalf("printSetup clobbered failed refusal: err=%v", err)
+			}
+		})
+	}
+}

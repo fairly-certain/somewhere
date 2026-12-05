@@ -370,6 +370,9 @@ func (c daemonClient) send(ctx context.Context, method, path string, body []byte
 }
 
 func (c daemonClient) sendWithParent(parentCtx, reqCtx context.Context, method, path string, body []byte) (*http.Response, error) {
+	if c.http == nil {
+		return nil, clierror.New("SW_DAEMON_UNAVAILABLE", "swd client is not initialized")
+	}
 	var reader io.Reader = http.NoBody
 	if body != nil {
 		reader = bytes.NewReader(body)

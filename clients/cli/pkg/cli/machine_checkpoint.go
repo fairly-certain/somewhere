@@ -274,15 +274,12 @@ func runFollowedIntent(cmd *cobra.Command, options *globalOptions, daemon daemon
 }
 
 func checkpointResult(ctx context.Context, client daemonClient, op contract.Operation, member string) (map[string]any, error) {
-	op, err := client.hydrateOperation(ctx, op, member)
-	if err != nil {
-		return nil, err
-	}
-	var result map[string]any
-	if op.Result != nil {
-		result = *op.Result
-	}
 	if op.State != contract.OperationStateSucceeded {
+		op, _, _ = client.hydrateOutputPointer(ctx, op)
+		var result map[string]any
+		if op.Result != nil {
+			result = *op.Result
+		}
 		data, err := json.Marshal(result["error"])
 		var detail contract.ErrorDetail
 		if err == nil && json.Unmarshal(data, &detail) == nil && detail.Message != "" {
@@ -290,6 +287,14 @@ func checkpointResult(ctx context.Context, client daemonClient, op contract.Oper
 		}
 		return nil, clierror.New("SW_OPERATION_"+strings.ToUpper(string(op.State)), fmt.Sprintf("%s ended %s", op.ID, op.State)).
 			WithOperation(op.ID)
+	}
+	op, err := client.hydrateOperation(ctx, op, member)
+	if err != nil {
+		return nil, err
+	}
+	var result map[string]any
+	if op.Result != nil {
+		result = *op.Result
 	}
 	found, _ := result[member].(map[string]any)
 	return found, nil
