@@ -3,7 +3,7 @@
 //! is a typed refusal, never a wait without end.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -128,6 +128,7 @@ impl Input {
 
 pub(crate) struct Shared {
     pub(crate) tx: Sender<Input>,
+    pub(crate) stopped: AtomicBool,
     pub(crate) queued: AtomicUsize,
     pub(crate) capacity: usize,
     pub(crate) info: DaemonInfo,
@@ -297,6 +298,9 @@ impl Daemon {
     /// One View page of this daemon's own fold, which its own decisions read. Concurrent
     /// identical reads at the same log sequence coalesce via singleflight (F36 / F37).
     pub async fn view(&self, request: ViewRequest) -> Result<ViewPage, CoreError> {
+        if self.shared.stopped.load(Ordering::Acquire) {
+            return Err(CoreError::stopped());
+        }
         let seq = self
             .shared
             .feed

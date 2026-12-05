@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -218,6 +218,7 @@ pub fn start(
     let (tx, rx) = mpsc::channel();
     let shared = Arc::new(Shared {
         tx: tx.clone(),
+        stopped: AtomicBool::new(false),
         queued: AtomicUsize::new(0),
         capacity: config.queue,
         info,
@@ -341,6 +342,7 @@ impl Driver {
     /// Runs the loop, then closes the feed so every event stream ends.
     fn run(mut self) -> Exit {
         let exit = self.steps();
+        self.shared.stopped.store(true, Ordering::Release);
         self.shared.feed.close();
         exit
     }

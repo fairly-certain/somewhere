@@ -62,17 +62,25 @@ pub(crate) struct Singleflight {
 
 struct LeaderGuard<'a> {
     sf: &'a Singleflight,
-    key: SnapshotKey,
+    key: Option<SnapshotKey>,
     tx: Option<watch::Sender<Option<Result<ViewPage, ()>>>>,
+}
+
+impl LeaderGuard<'_> {
+    fn detach(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.sf
+                .in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key);
+        }
+    }
 }
 
 impl Drop for LeaderGuard<'_> {
     fn drop(&mut self) {
-        self.sf
-            .in_flight
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.key);
+        self.detach();
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(Some(Err(())));
         }
@@ -119,10 +127,11 @@ impl Singleflight {
             Err(tx) => {
                 let mut guard = LeaderGuard {
                     sf: self,
-                    key,
+                    key: Some(key),
                     tx: Some(tx),
                 };
                 let result = run().await;
+                guard.detach();
                 if let Some(tx) = guard.tx.take() {
                     match &result {
                         Ok(page) => {
@@ -133,7 +142,6 @@ impl Singleflight {
                         }
                     }
                 }
-                drop(guard);
                 result
             }
         }
