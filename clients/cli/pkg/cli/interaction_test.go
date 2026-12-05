@@ -310,13 +310,18 @@ func TestFollowAnsweringPlanGraceWaitRecoversAutoResolvedAsk(t *testing.T) {
 			t.Fatal(err)
 		}
 		const opID = "op_01JBQ8M7A4C6E8G0J274N6Q8R3"
-		var decisionPolls atomic.Int32
+		// The ask stays in the decisions View until the grace re-read, which is the first
+		// read of it after the follow has read the Operation twice: once before it asks,
+		// and once after the grace wait. Counting the reads of the View itself would not
+		// say which one that is, since the follow's watcher for a child's ask reads the
+		// View too, as often as it is scheduled to.
+		var opReads atomic.Int32
 		var cleared atomic.Bool
 
 		mux := http.NewServeMux()
 		mux.HandleFunc("GET /v1/views/decisions", func(w http.ResponseWriter, _ *http.Request) {
 			rows := []any{}
-			if decisionPolls.Add(1) <= 2 {
+			if opReads.Load() < 2 {
 				rows = append(rows, map[string]any{
 					"operation":  opID,
 					"tree_root":  opID,
@@ -334,6 +339,7 @@ func TestFollowAnsweringPlanGraceWaitRecoversAutoResolvedAsk(t *testing.T) {
 			if cleared.Load() {
 				state = contract.OperationStateSucceeded
 			}
+			opReads.Add(1)
 			_ = json.NewEncoder(w).Encode(contract.Operation{
 				ID:         r.PathValue("id"),
 				Capability: capability.OffloadRunV1,
