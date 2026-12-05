@@ -424,9 +424,12 @@ func isTimeoutErr(err error) bool {
 
 const (
 	safeReadMaxRetries       = 2
-	safeReadInitialBackoff   = 100 * time.Millisecond
 	safeReadMaxRetryAfterCap = time.Second
 )
+
+// safeReadInitialBackoff is the first wait before a safe read retries, doubling after.
+// Tests may shorten it and restore it via t.Cleanup.
+var safeReadInitialBackoff = 100 * time.Millisecond
 
 func isTransientSafeReadErr(err error) (bool, time.Duration) {
 	if isTimeoutErr(err) {

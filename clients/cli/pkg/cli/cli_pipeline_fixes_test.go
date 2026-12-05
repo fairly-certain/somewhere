@@ -39,6 +39,16 @@ func shortenDaemonTimeoutsForTest(t *testing.T, d time.Duration) {
 	})
 }
 
+// shortenSafeReadBackoffForTest shortens the wait before each safe-read retry, so a test
+// against a socket nobody answers still retries as many times but does not sit out the
+// backoff.
+func shortenSafeReadBackoffForTest(t *testing.T, d time.Duration) {
+	t.Helper()
+	orig := safeReadInitialBackoff
+	safeReadInitialBackoff = d
+	t.Cleanup(func() { safeReadInitialBackoff = orig })
+}
+
 func TestWedgedDaemonSocketFailsFastForReadCommands(t *testing.T) {
 	shortenDaemonTimeoutsForTest(t, 150*time.Millisecond)
 
@@ -166,6 +176,7 @@ func TestSSEStreamSurvivesBeyondNonStreamingRequestTimeout(t *testing.T) {
 
 func TestWriteIntentPreservesWriteSafeHintOnPreFlightGETFailure(t *testing.T) {
 	shortenDaemonTimeoutsForTest(t, 150*time.Millisecond)
+	shortenSafeReadBackoffForTest(t, time.Millisecond)
 
 	dir, err := os.MkdirTemp("/tmp", "sw-write-hint-")
 	if err != nil {

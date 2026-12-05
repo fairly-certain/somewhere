@@ -141,7 +141,9 @@ func TestQuietOutputConsistencyAndZeroLeakOnErrors(t *testing.T) {
 		}
 	}
 
-	// Quiet error paths must NOT leak JSON to stdout.
+	// Quiet error paths must NOT leak JSON to stdout. Their reads still retry against the
+	// dead socket, without sitting out the backoff.
+	shortenSafeReadBackoffForTest(t, time.Millisecond)
 	deadDir := t.TempDir()
 	deadSock := filepath.Join(deadDir, "dead.sock")
 	if err := os.WriteFile(deadSock, nil, 0o600); err != nil {
