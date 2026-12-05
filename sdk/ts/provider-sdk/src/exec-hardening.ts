@@ -941,7 +941,9 @@ export async function runDetachedWithDrain(options: RunDetachedWithDrainOptions)
       const snap = await pollOnce();
       await forward(snap);
       if (snap.died) {
-        await cleanupDetached("clean-died");
+        // "Died" means the runner shell is gone without an exit status. Its children may
+        // outlive it, so signal the group before removing the job dir; a no-op if all are gone.
+        await killAndCleanup("clean-died");
         throw new OutcomeUnknown(
           "exec",
           `detached command on ${resource} terminated unexpectedly without recording an exit status`,

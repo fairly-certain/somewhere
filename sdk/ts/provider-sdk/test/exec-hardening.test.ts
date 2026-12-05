@@ -1034,6 +1034,29 @@ describe("runDetachedWithDrain", () => {
     expect((died as Error).message).toContain("terminated unexpectedly without recording an exit status");
     expect(diedTags).toEqual(["start", "poll-0", "clean-died"]);
 
+    // The runner shell dying does not prove its children did: the cleanup step must signal
+    // the process group as well as remove the job dir, and must not depend on the caller's signal.
+    const diedCalls: ExecCall[] = [];
+    await caught(
+      runDetachedWithDrain({
+        ...base,
+        exec: async (command, options) => {
+          diedCalls.push({ command, ...options });
+          return options.tag.startsWith("poll-") ? ok("RC=DIED\nOUT=\nERR=\n") : ok();
+        },
+        key: "k",
+        timeoutMs: 1_000,
+        output: collector().writer,
+        signal: new AbortController().signal,
+        command: "true",
+      }),
+    );
+    const cleanDied = diedCalls.find((c) => c.tag === "clean-died")!;
+    expect(cleanDied.command).toContain(`kill -TERM -"$p"`);
+    expect(cleanDied.command).toContain(`kill -KILL -"$p"`);
+    expect(cleanDied.command).toContain("rm -rf");
+    expect(cleanDied.signal).toBeUndefined();
+
     const stopped = await run(() => ({ kind: "not_running", state: State.stopped() }), []);
     expect((stopped as Error).message).toContain("m1 stopped while detached command was running");
 
