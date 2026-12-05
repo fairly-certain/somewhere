@@ -11,6 +11,8 @@
 # FAKE_SW_LOG          every call appends "<verb> <subverb>" and its argument count here
 # FAKE_GUEST_PATH      the PATH argv runs with; leave tar out of it to play a machine without tar
 # FAKE_SW_CORRUPT_READ 1 makes `fs read` print bytes that are not base64 of a gzipped tar
+# FAKE_SW_MAX_ARG_BYTES `fs run` fails, as a provider with a command limit does, when its
+#                      argv is longer than this many bytes in total
 set -euo pipefail
 
 home=${FAKE_GUEST_HOME:?}
@@ -38,6 +40,13 @@ fi
 
 case "$verb" in
   run)
+    if [[ -n "${FAKE_SW_MAX_ARG_BYTES:-}" ]]; then
+      joined="${argv[*]}"
+      if [[ ${#joined} -gt $FAKE_SW_MAX_ARG_BYTES ]]; then
+        echo "SW_FS_RUN_FAILED: command exited with status 1" >&2
+        exit 1
+      fi
+    fi
     cd "$dir"
     PATH=${FAKE_GUEST_PATH:-$PATH} "${argv[@]}"
     ;;

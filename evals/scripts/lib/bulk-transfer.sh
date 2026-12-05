@@ -10,8 +10,9 @@
 #   bulk_seed <machine> <root> <local-dir> [exclude...]
 #       Sends local-dir to ~/<root> on the machine. A tree whose base64 gzipped tar is at most
 #       EVAL_BULK_ARGV_MAX_BYTES travels as the argv of one `sw fs run` call (strategy
-#       bulk-argv, 1 call). A larger tree goes up through `sw fs write` and is unpacked in
-#       place (strategy bulk-archive, 3 calls plus the uploader's chunks).
+#       bulk-argv, 1 call). A larger tree, or one whose one-call seed the provider refused,
+#       goes up through `sw fs write` and is unpacked in place (strategy bulk-archive, 3
+#       calls plus the uploader's chunks).
 #   bulk_readback <machine> <root> <local-dest> <remove-remote-archive: 0|1> [exclude...]
 #       Packs ~/<root> on the machine (1 call), reads the archive back (1 call) and unpacks it
 #       into local-dest. Only regular files and directories are accepted: an archive with a
@@ -30,8 +31,11 @@
 BULK_UNSUPPORTED=67
 # One argv string: Linux refuses a single argument of 128 KiB or more (MAX_ARG_STRLEN).
 : "${EVAL_BULK_ARG_BYTES:=98304}"
-# The whole base64 payload sent as argv. Beyond it the tree goes up as a file.
-: "${EVAL_BULK_ARGV_MAX_BYTES:=786432}"
+# The whole base64 payload sent as argv. Beyond it the tree goes up as a file. Measured on
+# 5 December 2026: Boat ran a 43,692-byte payload and failed a 65,536-byte one with exit -1
+# and no output, however it was chunked; Daytona and Firecracker ran 699,052 bytes. The
+# default stays under the smallest of those. The public task trees are about 9,000 bytes.
+: "${EVAL_BULK_ARGV_MAX_BYTES:=40960}"
 
 bulk_strategy=""
 bulk_calls=0
@@ -77,14 +81,19 @@ command -v tar >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 || exit 67
 set -e
 tar -xzof .sw-bulk-seed.tgz'
 
-# The script the machine runs inside the root to pack it. The archive is built as a file
-# first so that a failing tar fails the call, which a pipeline into base64 would hide.
+# The script the machine runs inside the root to pack it. The archive is built in a temporary
+# directory outside the root: an archive written into the directory tar is reading changes
+# that directory, and tar then fails with "file changed as we read it". It is a file and not
+# a pipeline into base64 so that a failing tar fails the call. Only the base64 text lands in
+# the root, after tar has finished, for `sw fs read` to fetch.
 _bulk_readback_script='command -v tar >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 && command -v base64 >/dev/null 2>&1 || exit 67
 set -e
-rm -f .sw-bulk-readback.tgz .sw-bulk-readback.b64
-tar -czf .sw-bulk-readback.tgz "$@" .
-base64 .sw-bulk-readback.tgz >.sw-bulk-readback.b64
-rm -f .sw-bulk-readback.tgz'
+rm -f .sw-bulk-readback.b64
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/sw-bulk-readback.XXXXXX")
+trap "rm -rf \"$tmp\"" EXIT
+tar -czf "$tmp/readback.tgz" "$@" .
+base64 "$tmp/readback.tgz" >"$tmp/readback.b64"
+mv "$tmp/readback.b64" .sw-bulk-readback.b64'
 
 bulk_seed() {
   local machine=$1 root=$2 src=$3
@@ -105,7 +114,9 @@ bulk_seed() {
   local payload
   payload=$(base64 <"$tmp/seed.tgz" | tr -d '\n')
 
+  local use_archive=1
   if [[ ${#payload} -le $EVAL_BULK_ARGV_MAX_BYTES ]]; then
+    use_archive=0
     bulk_strategy="bulk-argv"
     local -a chunks=()
     local offset
@@ -118,14 +129,20 @@ bulk_seed() {
     else
       bulk_calls=1
       _bulk_sw fs run "$machine" -- sh -c "$_bulk_seed_argv_script" sw-bulk-seed "$root" "${chunks[@]}" >/dev/null || status=$?
+      if [[ $status -ne 0 && $status -ne $BULK_UNSUPPORTED ]]; then
+        # A provider with a smaller command limit than EVAL_BULK_ARGV_MAX_BYTES fails here.
+        echo "bulk_seed: the one-call seed of ${#payload} base64 bytes failed (status $status); sending the archive as a file" >&2
+        use_archive=1 status=0
+      fi
     fi
-  else
+  fi
+  if [[ $use_archive -eq 1 ]]; then
     bulk_strategy="bulk-archive"
     if [[ ${BULK_DRY_RUN:-0} -eq 1 ]]; then
       printf '[dry-run] bulk seed %s -> %s:~/%s: %d base64 bytes exceed EVAL_BULK_ARGV_MAX_BYTES=%d; mkdir, %s fs write of the archive, one fs run to unpack\n' \
         "$src" "$machine" "$root" "${#payload}" "$EVAL_BULK_ARGV_MAX_BYTES" "${SOMEWHERE_BIN:-sw}"
     else
-      bulk_calls=3
+      bulk_calls=$((bulk_calls + 3))
       _bulk_sw fs run "$machine" -- mkdir -p -- "$root" >/dev/null \
         && _bulk_sw fs write "$machine" .sw-bulk-seed.tgz --root "$root" --from "$tmp/seed.tgz" >/dev/null \
         && _bulk_sw fs run "$machine" --root "$root" -- sh -c "$_bulk_seed_archive_script" >/dev/null \
@@ -187,11 +204,12 @@ bulk_readback() {
       status=4
     fi
   fi
-  # The archive goes with the root when the caller removes the root; otherwise remove it now,
-  # also after a failure, so a kept tree is the agent's tree and nothing else.
-  if [[ $remove_remote -eq 1 && $bulk_calls -ge 1 && $status -ne $BULK_UNSUPPORTED ]]; then
+  # The archive text goes with the root when the caller removes the root. Otherwise, and
+  # after any failure, remove it now: a kept tree, or the tree a per-file fallback reads next,
+  # must be the agent's tree and nothing else.
+  if [[ ( $remove_remote -eq 1 || $status -ne 0 ) && $bulk_calls -ge 1 && $status -ne $BULK_UNSUPPORTED ]]; then
     bulk_calls=$((bulk_calls + 1))
-    _bulk_sw fs run "$machine" --root "$root" -- rm -f .sw-bulk-readback.tgz .sw-bulk-readback.b64 >/dev/null 2>&1 || true
+    _bulk_sw fs run "$machine" --root "$root" -- rm -f .sw-bulk-readback.b64 >/dev/null 2>&1 || true
   fi
   rm -rf "$tmp"
   return "$status"

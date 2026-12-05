@@ -162,7 +162,7 @@ readback_per_file() {
   readback_strategy="per-file" readback_calls=1
   local listing rel
   listing=$("$SOMEWHERE_BIN" fs eval "$machine" --root "$root" \
-    --code "return ws.list('', { depth: 12, hidden: true }).filter((e) => e.kind === 'file' && !/(^|\\/)(node_modules|\\.git)\\//.test(e.path)).map((e) => e.path);")
+    --code "return ws.list('', { depth: 12, hidden: true }).filter((e) => e.kind === 'file' && !/(^|\\/)(node_modules|\\.git)\\//.test(e.path) && !/^\\.sw-bulk-/.test(e.path)).map((e) => e.path);")
   while IFS= read -r rel; do
     if [[ $rel == /* || $rel =~ (^|/)\.\.(/|$) ]]; then
       echo "run-task: refusing the unsafe path $rel from $machine" >&2

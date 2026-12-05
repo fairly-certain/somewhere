@@ -45,7 +45,7 @@ new_case() {
   mkdir -p "$case_dir/home"
   export FAKE_GUEST_HOME="$case_dir/home" FAKE_SW_LOG="$case_dir/calls.log"
   : >"$FAKE_SW_LOG"
-  unset FAKE_GUEST_PATH FAKE_SW_CORRUPT_READ
+  unset FAKE_GUEST_PATH FAKE_SW_CORRUPT_READ FAKE_SW_MAX_ARG_BYTES
 }
 calls() { wc -l <"$FAKE_SW_LOG" | tr -d ' '; }
 same_tree() { diff -r "$1" "$2" >/dev/null; }
@@ -64,7 +64,7 @@ fi
 # Case 2: a payload longer than one argument is split across arguments of the same call.
 new_case chunks
 status=0
-EVAL_BULK_ARG_BYTES=512 bulk_seed fake/m work/root "$src" node_modules || status=$?
+EVAL_BULK_ARG_BYTES=512 EVAL_BULK_ARGV_MAX_BYTES=786432 bulk_seed fake/m work/root "$src" node_modules || status=$?
 if [[ $status -eq 0 && $bulk_strategy == bulk-argv && $(calls) -eq 1 ]] && same_tree "$expected" "$FAKE_GUEST_HOME/work/root" \
   && [[ $(sed -n 's/.*argc=//p' "$FAKE_SW_LOG") -gt 12 ]]; then
   pass "a payload over EVAL_BULK_ARG_BYTES is chunked across the argv of one call"
@@ -192,6 +192,70 @@ if [[ $status -eq 0 && $(calls) -eq 0 && $out == *"[dry-run] bulk seed"* && $out
   pass "BULK_DRY_RUN prints both plans and makes no call"
 else
   fail "dry run (status=$status calls=$(calls))"
+fi
+
+# Case 13: the pack never writes its archive into the tree it is reading. GNU tar fails with
+# "file changed as we read it" when it does, but only when the timing is unlucky, so this
+# tar refuses every archive path that is relative or inside the working directory.
+new_case readback-outside-tree
+strict_bin="$case_dir/strict-bin"
+mkdir -p "$strict_bin"
+real_tar=$(command -v tar)
+cat >"$strict_bin/tar" <<STRICT_TAR
+#!/bin/sh
+if [ "\$1" = "-czf" ]; then
+  case "\$2" in
+    "\$PWD"/*) echo "tar: .: file changed as we read it" >&2; exit 1 ;;
+    /*) ;;
+    *) echo "tar: .: file changed as we read it" >&2; exit 1 ;;
+  esac
+fi
+exec "$real_tar" "\$@"
+STRICT_TAR
+chmod +x "$strict_bin/tar"
+mkdir -p "$FAKE_GUEST_HOME/work"
+cp -R "$expected" "$FAKE_GUEST_HOME/work/root"
+status=0
+FAKE_GUEST_PATH="$strict_bin:$PATH" bulk_readback fake/m work/root "$case_dir/dest" 0 node_modules .git 2>/dev/null || status=$?
+left=$(cd "$FAKE_GUEST_HOME/work/root" && find . -name '.sw-bulk-*' | sort | tr '\n' ' ')
+if [[ $status -eq 0 && $left == "./.sw-bulk-readback.b64 " ]] && same_tree "$expected" "$case_dir/dest"; then
+  pass "the pack builds its archive outside the tree and leaves only the base64 text in the root"
+else
+  fail "pack outside the tree (status=$status left=$left)"
+fi
+
+# Case 14: a pack that fails leaves no transfer file in the tree for a per-file fallback to read.
+new_case readback-failed-pack
+fail_bin="$case_dir/fail-bin"
+mkdir -p "$fail_bin"
+printf '#!/bin/sh\necho "tar: .: file changed as we read it" >&2\nexit 1\n' >"$fail_bin/tar"
+chmod +x "$fail_bin/tar"
+mkdir -p "$FAKE_GUEST_HOME/work"
+cp -R "$expected" "$FAKE_GUEST_HOME/work/root"
+status=0
+FAKE_GUEST_PATH="$fail_bin:$PATH" bulk_readback fake/m work/root "$case_dir/dest" 0 node_modules .git 2>/dev/null || status=$?
+if [[ $status -ne 0 && $status -ne $BULK_UNSUPPORTED && ! -e "$case_dir/dest" ]] && same_tree "$expected" "$FAKE_GUEST_HOME/work/root"; then
+  pass "a failed pack leaves the machine's tree untouched"
+else
+  fail "failed pack (status=$status)"
+fi
+
+# Case 15: a provider that refuses the one-call seed for its size gets the archive as a file.
+new_case argv-refused
+status=0
+FAKE_SW_MAX_ARG_BYTES=2048 bulk_seed fake/m work/root "$src" node_modules 2>"$case_dir/stderr.log" || status=$?
+if [[ $status -eq 0 && $bulk_strategy == bulk-archive && $bulk_calls -eq 4 && $(calls) -eq 4 ]] \
+  && same_tree "$expected" "$FAKE_GUEST_HOME/work/root" && grep -q 'sending the archive as a file' "$case_dir/stderr.log"; then
+  pass "a refused one-call seed falls through to bulk-archive and the tree arrives intact"
+else
+  fail "refused one-call seed (status=$status strategy=$bulk_strategy calls=$(calls))"
+fi
+
+# Case 16: the default argv limit stays under the smallest provider limit measured (Boat).
+if [[ $EVAL_BULK_ARGV_MAX_BYTES -le 43692 ]]; then
+  pass "the default EVAL_BULK_ARGV_MAX_BYTES is within Boat's measured command limit"
+else
+  fail "EVAL_BULK_ARGV_MAX_BYTES=$EVAL_BULK_ARGV_MAX_BYTES is over the 43,692 bytes Boat ran"
 fi
 
 echo "bulk-transfer_test: $passed passed, $failed failed"
