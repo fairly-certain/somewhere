@@ -823,6 +823,199 @@ func TestFSSyncGuestFailuresCleanStaging(t *testing.T) {
 
 // TestFSSyncBusyboxGuest runs the guest scripts with busybox sh, tar, gzip and
 // coreutils applets only, as on a minimal Alpine guest.
+// syncToolDir returns a PATH directory holding the tools the guest script uses,
+// with the named ones replaced by the given sh wrappers.
+func syncToolDir(t *testing.T, wrappers map[string]string) string {
+	t.Helper()
+	binDir := t.TempDir()
+	for _, tool := range []string{"sh", "cat", "base64", "wc", "tr", "mkdir", "dirname", "mv", "rm", "tar", "gzip", "sha256sum", "chmod", "stat", "kill"} {
+		if _, wrapped := wrappers[tool]; wrapped {
+			continue
+		}
+		if p, err := exec.LookPath(tool); err == nil {
+			if err := os.Symlink(p, filepath.Join(binDir, tool)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for tool, script := range wrappers {
+		if err := os.WriteFile(filepath.Join(binDir, tool), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil { // #nosec G306 -- test helper must be executable
+			t.Fatal(err)
+		}
+	}
+	return binDir
+}
+
+// A source tree may hold read-only directories, as a Go module cache does. The
+// staged copy of one must not stop the overlay moving its files out, nor stop
+// the staging being removed afterwards, whether the sync succeeds or fails.
+func TestFSSyncReadOnlySourceDirectories(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	newSource := func(t *testing.T, files map[string]syncTestFile) string {
+		t.Helper()
+		src := t.TempDir()
+		writeSyncTree(t, src, files)
+		ro := filepath.Join(src, "ro")
+		if err := os.Chmod(ro, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(ro, 0o755) }) // #nosec G302 -- restore test dir for cleanup
+		return src
+	}
+
+	t.Run("merges into an existing guest directory", func(t *testing.T) {
+		guestHome, guestTmp := t.TempDir(), t.TempDir()
+		target := filepath.Join(guestHome, "app")
+		writeSyncTree(t, target, map[string]syncTestFile{"ro/old.txt": {data: "old"}, "ro/keep.txt": {data: "keep"}})
+		src := newSource(t, map[string]syncTestFile{"ro/old.txt": {data: "new"}, "ro/added.txt": {data: "added"}, "top.txt": {data: "top"}})
+
+		f := runGuestShellFake(t, guestHome, []string{"TMPDIR=" + guestTmp}, nil)
+		if _, stderr, err := f.run("", "fs", "sync", "9054", src, "app"); err != nil {
+			t.Fatalf("sync of a tree with a read-only directory failed: %v stderr=%q", err, stderr)
+		}
+		got := snapshotSyncTree(t, target)
+		for rel, want := range map[string]string{"ro/old.txt": "new", "ro/added.txt": "added", "ro/keep.txt": "keep", "top.txt": "top"} {
+			if got[rel].Kind != "file" || got[rel].Data != want {
+				t.Errorf("%s = %+v, want file %q", rel, got[rel], want)
+			}
+		}
+		if got["ro"].Mode != 0o755 {
+			t.Errorf("the existing guest directory's mode changed to %v", got["ro"].Mode)
+		}
+		assertNoSyncLeftovers(t, guestHome, guestTmp)
+	})
+
+	t.Run("arrives read-only in a new guest directory", func(t *testing.T) {
+		guestHome, guestTmp := t.TempDir(), t.TempDir()
+		src := newSource(t, map[string]syncTestFile{"ro/a.txt": {data: "a"}})
+		f := runGuestShellFake(t, guestHome, []string{"TMPDIR=" + guestTmp}, nil)
+		if _, stderr, err := f.run("", "fs", "sync", "9054", src, "fresh"); err != nil {
+			t.Fatalf("sync failed: %v stderr=%q", err, stderr)
+		}
+		ro := filepath.Join(guestHome, "fresh", "ro")
+		t.Cleanup(func() { _ = os.Chmod(ro, 0o755) }) // #nosec G302 -- restore test dir for cleanup
+		got := snapshotSyncTree(t, filepath.Join(guestHome, "fresh"))
+		if got["ro"].Mode != 0o555 || got["ro/a.txt"].Data != "a" {
+			t.Fatalf("the read-only directory did not arrive as it was: %+v", got)
+		}
+		assertNoSyncLeftovers(t, guestHome, guestTmp)
+	})
+
+	t.Run("staging is removed when the overlay fails", func(t *testing.T) {
+		guestHome, guestTmp := t.TempDir(), t.TempDir()
+		target := filepath.Join(guestHome, "app")
+		// "ro/blocked" is a guest directory where the source has a file, so the overlay
+		// stops inside the read-only staged directory, with entries still in it.
+		writeSyncTree(t, target, map[string]syncTestFile{"ro/blocked/inner.txt": {data: "dir"}})
+		src := newSource(t, map[string]syncTestFile{"ro/blocked": {data: "file"}, "ro/z.txt": {data: "z"}})
+
+		f := runGuestShellFake(t, guestHome, []string{"TMPDIR=" + guestTmp}, nil)
+		_, _, err := f.run("", "fs", "sync", "9054", src, "app")
+		typed := requireSyncError(t, err, "SW_FS_SYNC_FAILED")
+		if typed.Status != guestSyncPartialExitCode {
+			t.Fatalf("status = %d, want %d: %q", typed.Status, guestSyncPartialExitCode, typed.Message)
+		}
+		assertNoSyncLeftovers(t, guestHome, guestTmp)
+	})
+}
+
+// The single-call path decodes the archive into the guest's temp directory. It
+// holds every synced file, private ones included, so nobody else may read it.
+func TestFSSyncTempArchiveIsPrivate(t *testing.T) {
+	realGzip, err := exec.LookPath("gzip")
+	if err != nil {
+		t.Skip("gzip not available")
+	}
+	guestHome, guestTmp := t.TempDir(), t.TempDir()
+	modeFile := filepath.Join(t.TempDir(), "mode")
+	binDir := syncToolDir(t, map[string]string{
+		"gzip": `stat -c %a "$TMPDIR"/.sw-sync-*.tar.gz > "` + modeFile + `"; exec "` + realGzip + `" "$@"`,
+	})
+	src := t.TempDir()
+	writeSyncTree(t, src, map[string]syncTestFile{".env": {data: "TOKEN=secret", mode: 0o600}})
+
+	f := runGuestShellFake(t, guestHome, []string{"PATH=" + binDir, "TMPDIR=" + guestTmp}, nil)
+	if _, stderr, err := f.run("", "fs", "sync", "9054", src, "app"); err != nil {
+		t.Fatalf("sync failed: %v stderr=%q", err, stderr)
+	}
+	mode, err := os.ReadFile(modeFile)
+	if err != nil {
+		t.Fatalf("the archive's mode was not recorded: %v", err)
+	}
+	if got := strings.TrimSpace(string(mode)); got != "600" {
+		t.Fatalf("the temp archive was mode %s while it was being read, want 600", got)
+	}
+	assertNoSyncLeftovers(t, guestHome, guestTmp)
+}
+
+// A guest shell that is killed never runs its EXIT trap, so the archive and the
+// staging it left are removed by one more call from the host.
+func TestFSSyncCleansUpAfterAGuestShellThatWasKilled(t *testing.T) {
+	// tar is the guest script's own child: killing its parent kills the script.
+	killer := `kill -9 "$PPID"; exit 1`
+	t.Run("single call", func(t *testing.T) {
+		guestHome, guestTmp := t.TempDir(), t.TempDir()
+		binDir := syncToolDir(t, map[string]string{"tar": killer})
+		src := t.TempDir()
+		writeSyncTree(t, src, map[string]syncTestFile{"a.txt": {data: "new"}})
+		writeSyncTree(t, filepath.Join(guestHome, "app"), map[string]syncTestFile{"a.txt": {data: "old"}})
+
+		f := runGuestShellFake(t, guestHome, []string{"PATH=" + binDir, "TMPDIR=" + guestTmp}, nil)
+		_, _, err := f.run("", "fs", "sync", "9054", src, "app")
+		requireSyncError(t, err, "SW_FS_SYNC_FAILED")
+		if len(f.sent) != 2 {
+			t.Fatalf("guest calls = %d, want the sync and one cleanup", len(f.sent))
+		}
+		if got, _ := os.ReadFile(filepath.Join(guestHome, "app", "a.txt")); string(got) != "old" {
+			t.Fatalf("the target changed: %q", got)
+		}
+		assertNoSyncLeftovers(t, guestHome, guestTmp)
+	})
+
+	t.Run("chunked", func(t *testing.T) {
+		guestHome, guestTmp := t.TempDir(), t.TempDir()
+		binDir := syncToolDir(t, map[string]string{"tar": killer})
+		shrinkSyncChunks(t, 4096)
+		src := t.TempDir()
+		largeSyncTree(t, src)
+
+		f := runGuestShellFake(t, guestHome, []string{"PATH=" + binDir, "TMPDIR=" + guestTmp}, nil)
+		_, _, err := f.run("", "fs", "sync", "9054", src, "app")
+		requireSyncError(t, err, "SW_FS_SYNC_FAILED")
+		if _, statErr := os.Stat(filepath.Join(guestHome, "app")); !os.IsNotExist(statErr) {
+			t.Fatalf("a killed sync created the target: %v", statErr)
+		}
+		assertNoSyncLeftovers(t, guestHome, guestTmp, fsSyncGuestTempDir)
+	})
+}
+
+// A symlink and a directory whose names differ only by case are one name on a
+// guest filesystem that folds case, where tar would write through the symlink.
+func TestFSSyncRefusesAPathUnderACaseVariantOfASymlink(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	if err := os.Symlink("/outside", filepath.Join(a, "Sub")); err != nil {
+		t.Fatal(err)
+	}
+	writeSyncTree(t, b, map[string]syncTestFile{"sub/deep/file.txt": {data: "x"}})
+	f := startExecFakeDaemon(t)
+	_, _, err := f.run("", "fs", "sync", "9054", a, b, "app")
+	typed := requireSyncError(t, err, "SW_FS_SYNC_INVALID")
+	if !strings.Contains(typed.Message, `"Sub"`) || len(f.sent) != 0 {
+		t.Fatalf("message=%q calls=%d", typed.Message, len(f.sent))
+	}
+	// Names that differ only by case are fine when neither is a symlink.
+	c, d := t.TempDir(), t.TempDir()
+	writeSyncTree(t, c, map[string]syncTestFile{"Sub/a.txt": {data: "a"}})
+	writeSyncTree(t, d, map[string]syncTestFile{"sub/b.txt": {data: "b"}})
+	guestHome := t.TempDir()
+	ok := runGuestShellFake(t, guestHome, nil, nil)
+	if _, stderr, err := ok.run("", "fs", "sync", "9054", c, d, "app"); err != nil {
+		t.Fatalf("case variants without a symlink were refused: %v stderr=%q", err, stderr)
+	}
+}
+
 func TestFSSyncBusyboxGuest(t *testing.T) {
 	busybox, err := exec.LookPath("busybox")
 	if err != nil {

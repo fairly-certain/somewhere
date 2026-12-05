@@ -56,7 +56,10 @@ const (
 // points). The tree as a whole is NOT replaced atomically: readers can see a
 // mix of old and new files while the overlay runs, and a failure part way
 // leaves that mix behind. A staged directory whose guest counterpart is missing
-// is renamed into place whole. Existing guest directories keep their own mode.
+// is renamed into place whole. Existing guest directories keep their own mode,
+// so a staged directory that merges into one is only a carrier: it is made
+// writable first, since moving its entries out needs that and a read-only
+// source directory (0555, as a Go module cache has) would otherwise stop here.
 // A real guest directory in the place of a staged file or symlink is an error;
 // a guest file or symlink in the place of a staged directory is replaced.
 // mv onto a symlink that resolves to a directory would move into that
@@ -67,6 +70,7 @@ const fsSyncOverlayScript = `sw_overlay() {
     sw_d="$2/${sw_e##*/}"
     if [ -d "$sw_e" ] && [ ! -L "$sw_e" ]; then
       if [ -d "$sw_d" ] && [ ! -L "$sw_d" ]; then
+        chmod u+w "$sw_e" || return 1
         sw_overlay "$sw_e" "$sw_d" || return 1
       else
         if [ -e "$sw_d" ] || [ -L "$sw_d" ]; then rm -f "$sw_d" || return 1; fi
@@ -108,7 +112,10 @@ if [ "$3" = - ]; then archive="${TMPDIR:-/tmp}/.sw-sync-$nonce.tar.gz"; else arc
 stage=""
 sw_cleanup() {
   rm -f "$archive" "$archive.ok" || :
-  if [ -n "$stage" ]; then rm -rf "$stage" || echo "sw fs sync: warning: could not remove staging $stage" >&2; fi
+  if [ -n "$stage" ]; then
+    chmod -R u+w "$stage" 2>/dev/null || :
+    rm -rf "$stage" || echo "sw fs sync: warning: could not remove staging $stage" >&2
+  fi
 }
 trap sw_cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -120,7 +127,7 @@ for sw_tool in tar gzip; do
   fi
 done
 if [ "$3" = - ]; then
-  if ! base64 -d > "$archive"; then echo "sw fs sync: archive mismatch: base64 decode failed; $target was not modified" >&2; exit 65; fi
+  if ! (umask 077 && base64 -d > "$archive"); then echo "sw fs sync: archive mismatch: base64 decode failed; $target was not modified" >&2; exit 65; fi
   got_bytes=$(wc -c < "$archive" | tr -d '[:space:]')
   if [ "$got_bytes" != "$4" ]; then echo "sw fs sync: archive byte count mismatch: got $got_bytes want $4; $target was not modified" >&2; exit 65; fi
   tmp="$archive"
@@ -155,12 +162,25 @@ exit 0
 `
 }
 
-// fsSyncCleanupScript removes the uploaded archive and any staging directory
-// left by an interrupted sync. $1 guest dir, $2 archive path, $3 nonce.
+// fsSyncCleanupScript removes the archive and any staging directory left by a
+// sync whose guest script did not get to run its own EXIT trap. $1 guest dir,
+// $2 archive path, or "-" for the single-call path's own temp file, $3 nonce.
+// Staging may hold read-only directories, which are made writable to remove.
 func fsSyncCleanupScript() string {
 	return guestTargetPrefix(false) +
 		`case "$target" in -*) target="./$target" ;; esac; ` +
-		`rm -f "$2" "$2.ok"; rm -rf "$target/.sw-sync.$3" "$target.sw-sync.$3"`
+		`if [ "$2" = - ]; then archive="${TMPDIR:-/tmp}/.sw-sync-$3.tar.gz"; else archive="$2"; fi; ` +
+		`rm -f "$archive" "$archive.ok"; ` +
+		`for sw_s in "$target/.sw-sync.$3" "$target.sw-sync.$3"; do ` +
+		`if [ -d "$sw_s" ]; then chmod -R u+w "$sw_s" 2>/dev/null || :; rm -rf "$sw_s"; fi; done`
+}
+
+// fsSyncGuestShellDied reports whether a guest exit status says the sync script
+// never ran its EXIT trap: the shell was killed by a signal (128+n, as an OOM
+// kill is, or a negative status where the provider reports the signal that
+// way), or could not be started (126, 127). The host then cleans up.
+func fsSyncGuestShellDied(status int) bool {
+	return status < 0 || status > 128 || status == 126 || status == 127
 }
 
 type fsSyncEntry struct {
@@ -450,8 +470,24 @@ func collectFSSyncEntries(sources, excludes []string) ([]fsSyncEntry, error) {
 			return nil, walkErr
 		}
 	}
+	// A guest filesystem that folds case (APFS, a macOS bind mount) would resolve
+	// "sub/file" through a symlink named "Sub", and tar would then write outside
+	// the guest dir. The exact-name collision above cannot see that pair.
+	symlinks := map[string]string{}
+	for rel, e := range byRel {
+		if e.Mode&fs.ModeSymlink != 0 {
+			symlinks[strings.ToLower(rel)] = rel
+		}
+	}
 	entries := make([]fsSyncEntry, 0, len(byRel))
-	for _, e := range byRel {
+	for rel, e := range byRel {
+		for dir := path.Dir(rel); len(symlinks) > 0 && dir != "."; dir = path.Dir(dir) {
+			if link, ok := symlinks[strings.ToLower(dir)]; ok {
+				return nil, clierror.New("SW_FS_SYNC_INVALID",
+					fmt.Sprintf("%q lies under %q, which differs only by case from the symlink %q", rel, dir, link)).
+					WithHint("A guest filesystem that ignores case would write through the symlink. Rename one, or exclude it with --exclude.")
+			}
+		}
 		entries = append(entries, e)
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Rel < entries[j].Rel })
@@ -555,6 +591,18 @@ func sendFSSyncArchive(ctx context.Context, access daemonAccess, req fsSyncSend)
 		chunkSize = 512 * 1024
 	}
 
+	cleanup := func(machine, guestArchive string) {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _ = runDaemonExec(cleanCtx, access, daemonExecRequest{
+			Machine:        machine,
+			Argv:           []string{"sh", "-c", fsSyncCleanupScript(), fsSyncArg0, req.GuestDir, guestArchive, nonce},
+			Dir:            req.Dir,
+			TimeoutSeconds: 10,
+			LocalHost:      req.LocalHost,
+		})
+	}
+
 	if len(req.Archive) <= chunkSize {
 		encoded := base64.StdEncoding.EncodeToString(req.Archive)
 		execReq := daemonExecRequest{
@@ -575,23 +623,15 @@ func sendFSSyncArchive(ctx context.Context, access daemonAccess, req fsSyncSend)
 			return fsSyncSendResult{}, err
 		}
 		if res.Status != 0 {
+			if fsSyncGuestShellDied(res.Status) {
+				cleanup(cmpOr(res.Machine, req.Machine), "-")
+			}
 			return fsSyncSendResult{}, classifyFSSyncError(req.GuestDir, res.Status, res.Stderr)
 		}
 		return fsSyncSendResult{Machine: res.Machine, Chunks: 1, GuestCalls: 1}, nil
 	}
 
 	guestArchive := path.Join(fsSyncGuestTempDir, ".sw-sync-"+nonce+".tar.gz")
-	cleanup := func(machine string) {
-		cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_, _ = runDaemonExec(cleanCtx, access, daemonExecRequest{
-			Machine:        machine,
-			Argv:           []string{"sh", "-c", fsSyncCleanupScript(), fsSyncArg0, req.GuestDir, guestArchive, nonce},
-			Dir:            req.Dir,
-			TimeoutSeconds: 10,
-			LocalHost:      req.LocalHost,
-		})
-	}
 	up, err := uploadVerifiedFileViaDaemonExec(ctx, access, verifiedUploadRequest{
 		Machine:        req.Machine,
 		Dir:            req.Dir,
@@ -605,7 +645,7 @@ func sendFSSyncArchive(ctx context.Context, access daemonAccess, req fsSyncSend)
 		MismatchCode:   "SW_FS_SYNC_MISMATCH",
 	})
 	if err != nil {
-		cleanup(req.Machine)
+		cleanup(req.Machine, guestArchive)
 		return fsSyncSendResult{}, err
 	}
 	machine := cmpOr(up.Machine, req.Machine)
@@ -621,11 +661,15 @@ func sendFSSyncArchive(ctx context.Context, access daemonAccess, req fsSyncSend)
 		LocalHost:      req.LocalHost,
 	})
 	if err != nil {
-		cleanup(machine)
+		cleanup(machine, guestArchive)
 		return fsSyncSendResult{}, err
 	}
 	if res.Status != 0 {
-		// The guest script's EXIT trap already removed the archive and staging.
+		// The guest script's EXIT trap removed the archive and staging, unless the shell
+		// died before it could run.
+		if fsSyncGuestShellDied(res.Status) {
+			cleanup(cmpOr(res.Machine, machine), guestArchive)
+		}
 		return fsSyncSendResult{}, classifyFSSyncError(req.GuestDir, res.Status, res.Stderr)
 	}
 	return fsSyncSendResult{Machine: cmpOr(res.Machine, machine), Chunks: up.Chunks, GuestCalls: uploadCalls + 1}, nil
