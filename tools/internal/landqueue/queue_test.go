@@ -42,6 +42,8 @@ func TestMain(m *testing.M) {
 	// make pre-push runs these tests with FORGE_HARNESS_PROFILE=dist. A test that means
 	// a profile sets it with t.Setenv.
 	_ = os.Unsetenv(HarnessProfileEnv)
+	// And from lanes that build at once, whatever a host with little memory exports.
+	_ = os.Unsetenv(HarnessSerialEnv)
 	code := m.Run()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)

@@ -1,6 +1,7 @@
 package landqueue
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -14,6 +15,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
@@ -23,13 +25,19 @@ import (
 
 // HarnessOutcome is what a land's harness build did, in its record: Key and Result are the
 // binary key's and whether its binaries were built, Tests and TestsResult the tests key's and
-// whether forged's harness tests ran.
+// whether forged's harness tests ran. MS is the whole of it; WaitMS, BuildMS and TestsMS are
+// its parts, so a slow one says where its time went: the wait for another land's build to
+// give up the cache's checkout, the binaries' build with the tests built ahead beside it, and
+// the tests' run.
 type HarnessOutcome struct {
 	Key         string `json:"key,omitempty"`
 	Result      string `json:"result"`
 	Tests       string `json:"tests,omitempty"`
 	TestsResult string `json:"tests_result,omitempty"`
 	MS          int64  `json:"ms"`
+	WaitMS      int64  `json:"wait_ms,omitempty"`
+	BuildMS     int64  `json:"build_ms,omitempty"`
+	TestsMS     int64  `json:"tests_ms,omitempty"`
 }
 
 // The results of a harness build after a land.
@@ -65,10 +73,15 @@ func profileDir(profile string) string {
 
 // cargo runs cargo in the checkout with the stamp's variables unset, then set from env.
 func (b harnessBuilder) cargo(ctx context.Context, env map[string]string, args ...string) error {
-	_, _ = fmt.Fprintf(b.out, "harness: cargo %s\n", strings.Join(args, " "))
+	return b.cargoTo(ctx, b.out, env, args...)
+}
+
+// cargoTo is cargo with its output written to out.
+func (b harnessBuilder) cargoTo(ctx context.Context, out io.Writer, env map[string]string, args ...string) error {
+	_, _ = fmt.Fprintf(out, "harness: cargo %s\n", strings.Join(args, " "))
 	unset := slices.DeleteFunc(slices.Clone(cargoEnvUnset), func(v string) bool { _, set := env[v]; return set })
 	_, err := b.run.Run(ctx, runner.Command{
-		Name: "cargo", Args: args, Dir: b.root, Env: env, UnsetEnv: unset, Stdout: b.out, Stderr: b.out,
+		Name: "cargo", Args: args, Dir: b.root, Env: env, UnsetEnv: unset, Stdout: out, Stderr: out,
 	})
 	if err != nil {
 		return fmt.Errorf("cargo %s: %w", strings.Join(args, " "), err)
@@ -82,7 +95,8 @@ func (b harnessBuilder) built(bin harnessBinary) string {
 }
 
 // build compiles the binaries and stores them into dir: a HarnessBuild. It runs no test: the
-// tests' pass is recorded under the tests key apart.
+// tests' pass is recorded under the tests key apart. Beside the optimised swd it builds the
+// tests ahead of their run (buildLanes).
 func (b harnessBuilder) build(ctx context.Context, dir string) (string, map[string]string, error) {
 	if err := b.compile(ctx); err != nil {
 		return "", nil, err
@@ -91,8 +105,9 @@ func (b harnessBuilder) build(ctx context.Context, dir string) (string, map[stri
 	return b.from, files, err
 }
 
-// compile builds every binary in the checkout, checks that each binary's sources lie inside
-// the binary key's inputs, and checks the stamped forged's --version.
+// compile builds every binary in the checkout, the profiles at once (buildLanes), checks that
+// each binary's sources lie inside the binary key's inputs, and checks the stamped forged's
+// --version.
 func (b harnessBuilder) compile(ctx context.Context) error {
 	// A host without the linker the Cargo configuration names is told so before the first build.
 	if err := checktier.LinkerPreflight(b.root, runtime.GOOS, runtime.GOARCH, exec.LookPath); err != nil {
@@ -105,21 +120,8 @@ func (b harnessBuilder) compile(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
-	for _, bin := range b.key.binaries() {
-		args := bin.cargoArgs()
-		env := map[string]string{}
-		if bin.Stamped {
-			env = harnessStamp(b.key)
-		}
-		// Every dist build compiles each crate itself, with no rustc wrapper: no cache can
-		// serve a binary built with the shipped profile (docs/contributing/README.md,
-		// "sccache for every build").
-		if bin.Profile == DistProfile {
-			env["RUSTC_WRAPPER"] = ""
-		}
-		if err := b.cargo(ctx, env, args...); err != nil {
-			return err
-		}
+	if err := b.buildLanes(ctx); err != nil {
+		return err
 	}
 	allowed, err := b.sourceRoots(ctx)
 	if err != nil {
@@ -140,6 +142,196 @@ func (b harnessBuilder) compile(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// buildEnv is what a binary's cargo build adds to the environment.
+func (b harnessBuilder) buildEnv(bin harnessBinary) map[string]string {
+	env := map[string]string{}
+	if bin.Stamped {
+		env = harnessStamp(b.key)
+	}
+	// Every dist build compiles each crate itself, with no rustc wrapper: no cache can
+	// serve a binary built with the shipped profile (docs/contributing/README.md,
+	// "sccache for every build").
+	if bin.Profile == DistProfile {
+		env["RUSTC_WRAPPER"] = ""
+	}
+	return env
+}
+
+// buildLane is the binaries cargo builds into one profile's folder of the target folder, in
+// the order it builds them.
+type buildLane struct {
+	dir  string
+	bins []harnessBinary
+}
+
+// lanesOf groups the binaries by the folder their profile builds into, each lane and its
+// binaries in the binaries' order. Cargo holds a lock on a profile's folder for the whole of
+// a build, so two builds of one profile run one after the other whoever starts them, and
+// builds of different profiles write nothing the other reads.
+func lanesOf(bins []harnessBinary) []buildLane {
+	var lanes []buildLane
+	for _, bin := range bins {
+		dir := profileDir(bin.Profile)
+		at := slices.IndexFunc(lanes, func(l buildLane) bool { return l.dir == dir })
+		if at < 0 {
+			lanes = append(lanes, buildLane{dir: dir})
+			at = len(lanes) - 1
+		}
+		lanes[at].bins = append(lanes[at].bins, bin)
+	}
+	return lanes
+}
+
+// testsDir is the folder of the target folder cargo test builds into: the test profile
+// inherits dev.
+var testsDir = profileDir(DevProfile)
+
+// HarnessSerialEnv, set to anything but empty or 0, builds the lanes one after the other
+// with no test built ahead, as every build did before 5 December 2026: for a host with too
+// little memory or too few cores for two builds of swd at once. It changes the order of the
+// builds, not what they make, so no key reads it.
+const HarnessSerialEnv = "SOMEWHERE_HARNESS_SERIAL"
+
+func harnessSerial() bool {
+	v := os.Getenv(HarnessSerialEnv)
+	return v != "" && v != "0"
+}
+
+// buildLanes runs every binary's cargo build, the same commands in the same order as one
+// after the other, with the lanes of different profiles at once: the optimised swd beside the
+// three debug binaries. The debug lane first builds forged's harness tests ahead of their run
+// (testsAhead): every build here is followed by that run, which then finds them built.
+//
+// What it saves is wall time, not work, and only where cores stand idle. One after the
+// other, a land's build spent 70 s on the optimised swd, 21 s on the debug binaries and 38 s
+// building the tests (5 December 2026, CARGO_BUILD_JOBS=4), and for most of each a single
+// rustc ran. At once, the 130 s end in about the longer lane's time on a quiet host, and in
+// about the same 130 s on one whose cores other builds already fill. Each lane's cargo takes
+// the whole job count, so for as long as both run this build may ask for twice the cores and
+// the memory of one cargo: SOMEWHERE_HARNESS_SERIAL turns the lanes off.
+//
+// With one lane, a harness whose swd is the debug one, or with SOMEWHERE_HARNESS_SERIAL set,
+// the lanes run one after the other, no test is built ahead, and the output goes to out as
+// it comes: the build every build was before.
+//
+// The tests are built before the lane's binaries, never after. cargo test builds swd's own
+// binaries beside the tests, with the features the tests' development dependencies add, and
+// leaves them at target/debug/swd and target/debug/swd-harness, where the binaries' builds
+// leave theirs. The last build to end is the one whose binary is there: it must be the
+// binary's own cargo build, the one the binary key names, since that file is what is checked
+// and stored. So the lane ends as a build with no tests ahead ends.
+//
+// A lane that fails does not stop the other: a killed cargo leaves its rustc processes
+// writing to the target folder, which the next build there would race. Every lane ends
+// before this answers, with every lane's failure.
+func (b harnessBuilder) buildLanes(ctx context.Context) error {
+	lanes := lanesOf(b.key.binaries())
+	atOnce := len(lanes) > 1 && !harnessSerial()
+	began := time.Now()
+	took := make([]time.Duration, len(lanes))
+	run := func(i int, out io.Writer) error {
+		defer func() { took[i] = time.Since(began) }()
+		if atOnce && lanes[i].dir == testsDir {
+			if err := b.testsAhead(ctx, out); err != nil {
+				return err
+			}
+		}
+		for _, bin := range lanes[i].bins {
+			if err := b.cargoTo(ctx, out, b.buildEnv(bin), bin.cargoArgs()...); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if !atOnce {
+		for i := range lanes {
+			if err := run(i, b.out); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var mu sync.Mutex
+	errs := make([]error, len(lanes))
+	var wg sync.WaitGroup
+	for i, lane := range lanes {
+		wg.Go(func() {
+			out := &laneWriter{mu: &mu, out: b.out, prefix: "[" + lane.dir + "] "}
+			errs[i] = run(i, out)
+			out.flush()
+		})
+	}
+	wg.Wait()
+	parts := make([]string, len(lanes))
+	for i, lane := range lanes {
+		parts[i] = fmt.Sprintf("%s %s", lane.dir, took[i].Round(100*time.Millisecond))
+	}
+	_, _ = fmt.Fprintf(b.out, "harness: the builds ran at once, one lane for each profile, in %s: %s\n", time.Since(began).Round(100*time.Millisecond), strings.Join(parts, ", "))
+	return errors.Join(errs...)
+}
+
+// testsAhead builds forged's harness tests without running them, with the environment and the
+// arguments of their run (test) and --no-run, so the run that follows builds nothing. It
+// decides nothing: a failure is said and left to the run, which fails the same way and is
+// what the record and the tests key's pass go by. Only a build that was stopped is an error:
+// its lane builds nothing more.
+func (b harnessBuilder) testsAhead(ctx context.Context, out io.Writer) error {
+	args := append(slices.Clone(b.key.spec.normalized().testArgs()), "--no-run")
+	err := b.cargoTo(ctx, out, nil, args...)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		_, _ = fmt.Fprintf(out, "harness: the harness's tests did not build ahead of their run, which will say why: %v\n", err)
+	}
+	return nil
+}
+
+// laneWriter writes a lane's output to out a whole line at a time, each with the lane's
+// prefix, under the mutex the lanes share: two cargo processes' lines never mix within a
+// line, and a runner that copies a command's two streams from two goroutines may write to
+// one laneWriter from both.
+type laneWriter struct {
+	mu     *sync.Mutex
+	out    io.Writer
+	prefix string
+	rest   []byte
+}
+
+func (w *laneWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.rest = append(w.rest, p...)
+	end := bytes.LastIndexByte(w.rest, '\n')
+	if end < 0 {
+		return len(p), nil
+	}
+	lines := w.rest[:end+1]
+	var text bytes.Buffer
+	for len(lines) > 0 {
+		at := bytes.IndexByte(lines, '\n')
+		text.WriteString(w.prefix)
+		text.Write(lines[:at+1])
+		lines = lines[at+1:]
+	}
+	w.rest = append(w.rest[:0], w.rest[end+1:]...)
+	if _, err := w.out.Write(text.Bytes()); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// flush writes a last line that has no newline.
+func (w *laneWriter) flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.rest) == 0 {
+		return
+	}
+	_, _ = fmt.Fprintf(w.out, "%s%s\n", w.prefix, w.rest)
+	w.rest = nil
 }
 
 // test runs forged's harness tests in the checkout. They start the forged and forged-harness
@@ -532,6 +724,7 @@ func (c *HarnessCache) populate(ctx context.Context, t toolchain, dir, commit st
 		return finish(err)
 	}
 	defer func() { _ = l.release() }()
+	outcome.WaitMS = c.now().Sub(began).Milliseconds()
 	if commit, err = git(dir, "rev-parse", "--verify", commit+"^{commit}"); err != nil {
 		return finish(err)
 	}
@@ -552,9 +745,11 @@ func (c *HarnessCache) populate(ctx context.Context, t toolchain, dir, commit st
 		c.say("key %s of %.12s is in the cache, at %s: no binary to build", key.Short(), commit, found)
 	} else {
 		c.say("building key %s of %.12s in %s, forged with the %s profile", key.Short(), commit, src, key.Profile)
+		buildBegan := c.now()
 		found, built, err := c.Ensure(ctx, key, b.build, func() {
 			c.say("waiting for another build of key %s", key.Short())
 		})
+		outcome.BuildMS = c.now().Sub(buildBegan).Milliseconds()
 		if err != nil {
 			outcome.Result = HarnessFailed
 			return finish(err)
@@ -579,7 +774,10 @@ func (c *HarnessCache) populate(ctx context.Context, t toolchain, dir, commit st
 		return finish(nil)
 	}
 	c.say("running forged's harness tests, tests key %s of %.12s", keys.Tests.Short(), commit)
-	if err := b.test(ctx); err != nil {
+	testsBegan := c.now()
+	err = b.test(ctx)
+	outcome.TestsMS = c.now().Sub(testsBegan).Milliseconds()
+	if err != nil {
 		outcome.TestsResult = HarnessFailed
 		return finish(err)
 	}
@@ -661,7 +859,11 @@ func (q *Queue) harnessAfterLand(ctx context.Context, s state, landed Record) {
 		rec.Detail = "the harness build after the land failed: " + err.Error()
 		q.say("%s", rec.Detail)
 	} else {
-		q.say("harness %s: key %.12s, tests %s: tests key %.12s, in %s", outcome.Result, outcome.Key, outcome.TestsResult, outcome.Tests, time.Duration(outcome.MS)*time.Millisecond)
+		ms := func(n int64) time.Duration {
+			return (time.Duration(n) * time.Millisecond).Round(100 * time.Millisecond)
+		}
+		q.say("harness %s: key %.12s, tests %s: tests key %.12s, in %s (waited %s, build %s, tests %s)", outcome.Result, outcome.Key, outcome.TestsResult, outcome.Tests,
+			time.Duration(outcome.MS)*time.Millisecond, ms(outcome.WaitMS), ms(outcome.BuildMS), ms(outcome.TestsMS))
 	}
 	if aerr := s.appendJSON(landsFile, rec); aerr != nil {
 		q.say("record the harness build: %v", aerr)

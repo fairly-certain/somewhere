@@ -4,22 +4,56 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 )
 
-// cargoRuns counts the fake toolchain's cargo builds and cargo tests.
+// cargoRuns counts the fake toolchain's cargo builds and the runs of cargo test. A cargo test
+// --no-run, which builds the tests ahead of their run and runs none, is neither: aheadRuns
+// counts those.
 func (f *fakeToolchain) cargoRuns() (builds, tests int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, c := range f.builds {
-		if len(c.Args) > 0 && c.Args[0] == "test" {
+		switch {
+		case len(c.Args) > 0 && c.Args[0] == "test" && slices.Contains(c.Args, "--no-run"):
+		case len(c.Args) > 0 && c.Args[0] == "test":
 			tests++
-		} else {
+		default:
 			builds++
 		}
 	}
 	return builds, tests
+}
+
+// aheadRuns counts the fake toolchain's cargo test --no-run.
+func (f *fakeToolchain) aheadRuns() (n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, c := range f.builds {
+		if len(c.Args) > 0 && c.Args[0] == "test" && slices.Contains(c.Args, "--no-run") {
+			n++
+		}
+	}
+	return n
+}
+
+// cargoSince answers the first cargo command at or after index from whose arguments, joined,
+// contain want: the lanes of a build run at once, so its commands are in no fixed order.
+func (f *fakeToolchain) cargoSince(t *testing.T, from int, want string) runner.Command {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, c := range f.builds[from:] {
+		if strings.Contains(strings.Join(c.Args, " "), want) {
+			return c
+		}
+	}
+	t.Fatalf("no cargo command with %q among %d", want, len(f.builds)-from)
+	return runner.Command{}
 }
 
 // gatesRun is a forged-rust whose gates record the binaries they were given.

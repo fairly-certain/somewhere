@@ -434,9 +434,10 @@ func TestPopulateBuildsOnlyWhenTheKeyChanges(t *testing.T) {
 	if err != nil || first.Result != HarnessBuilt {
 		t.Fatalf("first: %+v, %v\n%s", first, err, f.out)
 	}
+	// The four builds, the tests built ahead, and their run.
 	builds := tc.buildCount()
-	if builds != len(harnessBinaries(GatesProfile))+1 {
-		t.Fatalf("%d cargo runs, want %d", builds, len(harnessBinaries(GatesProfile))+1)
+	if builds != len(harnessBinaries(GatesProfile))+2 || tc.aheadRuns() != 1 {
+		t.Fatalf("%d cargo runs, %d of them the tests built ahead, want %d and 1", builds, tc.aheadRuns(), len(harnessBinaries(GatesProfile))+2)
 	}
 	for _, b := range tc.builds {
 		// --target-dir, not CARGO_TARGET_DIR, which sccache would key every compilation by.
@@ -461,7 +462,7 @@ func TestPopulateBuildsOnlyWhenTheKeyChanges(t *testing.T) {
 	if err != nil || third.Result != HarnessBuilt || third.Key == first.Key {
 		t.Fatalf("after a kernel change: %+v, %v", third, err)
 	}
-	stamped := tc.builds[builds]
+	stamped := tc.cargoSince(t, builds, "--bin swd --profile gates")
 	if stamped.Env["SOMEWHERE_VERSION"] != "harness-"+third.Key[:12] || !slices.Contains(stamped.UnsetEnv, "SOMEWHERE_BUILD_DATE") {
 		t.Fatalf("the dist forged's stamp: %+v", stamped)
 	}

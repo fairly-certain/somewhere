@@ -506,16 +506,18 @@ func TestTheProfileIsInTheKey(t *testing.T) {
 	if err := h.harness(t.Context(), root); err != nil {
 		t.Fatalf("dist: %v\n%s", err, f.out)
 	}
-	if tc.buildCount() != builds+len(harnessBinaries(DistProfile))+1 || !c.complete(dist.Hex) || ran[1]["SOMEWHERE_SWD_BINARY"] != filepath.Join(c.Dir(dist.Hex), "dist", "swd") || ran[1][HarnessProfileEnv] != DistProfile {
+	// The four builds, the tests built ahead, and their run.
+	if tc.buildCount() != builds+len(harnessBinaries(DistProfile))+2 || !c.complete(dist.Hex) || ran[1]["SOMEWHERE_SWD_BINARY"] != filepath.Join(c.Dir(dist.Hex), "dist", "swd") || ran[1][HarnessProfileEnv] != DistProfile {
 		t.Fatalf("dist: the gates key served it or it was not built: %d builds, runs %v", tc.buildCount()-builds, ran)
 	}
-	if args := strings.Join(tc.builds[builds].Args, " "); args != "build -p swd --locked --bin swd --profile dist --config .cargo/dist.toml" {
+	distBuild := tc.cargoSince(t, builds, "--bin swd --profile")
+	if args := strings.Join(distBuild.Args, " "); args != "build -p swd --locked --bin swd --profile dist --config .cargo/dist.toml" {
 		t.Errorf("the dist forged's build: cargo %s", args)
 	}
-	if wrapper, set := tc.builds[builds].Env["RUSTC_WRAPPER"]; !set || wrapper != "" {
+	if wrapper, set := distBuild.Env["RUSTC_WRAPPER"]; !set || wrapper != "" {
 		t.Errorf("the dist forged's build may use a rustc wrapper: %q %t", wrapper, set)
 	}
-	if _, set := tc.builds[0].Env["RUSTC_WRAPPER"]; set {
+	if _, set := tc.cargoSince(t, 0, "--bin swd --profile gates").Env["RUSTC_WRAPPER"]; set {
 		t.Error("the gates forged's build turns the wrapper off")
 	}
 	for _, k := range []HarnessKey{gates, dist} {
