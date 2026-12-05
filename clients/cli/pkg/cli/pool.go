@@ -129,6 +129,10 @@ func renderPoolFill(out io.Writer, result map[string]any) error {
 	return nil
 }
 
+// callAndFollowPoll is how long callAndFollow waits between reads of a task still working.
+// Tests may shorten it and restore it via t.Cleanup.
+var callAndFollowPoll = 250 * time.Millisecond
+
 // callAndFollow sends one tools/call through forged's MCP export and follows its task until
 // it ends, or until lent reports the task as far as the caller needs it.
 func callAndFollow(cmd *cobra.Command, daemon daemonPaths, delegation, capability string, arguments map[string]any, key string, wait time.Duration, lent func(map[string]any) bool) (map[string]any, error) {
@@ -144,7 +148,7 @@ func callAndFollow(cmd *cobra.Command, daemon daemonPaths, delegation, capabilit
 		case <-ctx.Done():
 			return nil, clierror.New("SW_MCP_TASK_RUNNING", fmt.Sprintf("task %v is still %v after %s", result["taskId"], result["status"], wait)).
 				WithHint("Run the same command with the same --key to read it again.")
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(callAndFollowPoll):
 		}
 		result, err = callMCP(ctx, client, delegation, "tasks/get", map[string]any{"taskId": result["taskId"]}, "")
 		if err == nil && result["status"] == "completed" {

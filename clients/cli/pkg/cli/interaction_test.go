@@ -75,6 +75,11 @@ func TestFollowWithApprovalFailsFastHeadlessAndNonInteractive(t *testing.T) {
 
 func TestClientForCmdForwardsActiveContextHeader(t *testing.T) {
 	f := newFakeMCP(t)
+	// The fake's task works through one read before it completes; follow it without
+	// sitting out the production poll twice.
+	poll := callAndFollowPoll
+	callAndFollowPoll = time.Millisecond
+	t.Cleanup(func() { callAndFollowPoll = poll })
 
 	// Non-default context must be forwarded via X-Sw-Context on pool/MCP calls.
 	root := &cobra.Command{Use: "sw"}
