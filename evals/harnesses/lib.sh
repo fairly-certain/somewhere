@@ -80,6 +80,13 @@ task_timeout_seconds() {
   fi
 }
 
+# json_lines <stream>: the stream's lines that parse as JSON, one per line. A timeout kills an
+# agent in the middle of a line, and an agent can print an error that is not JSON; neither
+# may stop the metrics of the lines that did arrive.
+json_lines() {
+  jq -cR 'fromjson? // empty' "$1"
+}
+
 # claude_stream_metrics <stream.jsonl> <metrics.json> <answer.md>: derives WorkspaceMetrics
 # (tools/internal/eval/workspace.go) and the final answer from a `claude -p --output-format
 # stream-json` transcript. Counts are best-effort readings of the transcript:
@@ -94,8 +101,8 @@ task_timeout_seconds() {
 #   tokens_in             input_tokens + cache_creation_input_tokens
 claude_stream_metrics() {
   local stream=$1 metrics=$2 answer=$3
-  jq -rs '[.[] | select(.type == "result")] | last | .result // ""' "$stream" >"$answer"
-  jq -s '
+  json_lines "$stream" | jq -rs '[.[] | select(.type == "result")] | last | .result // ""' >"$answer"
+  json_lines "$stream" | jq -s '
     def uses: [.[] | select(.type == "assistant") | .message.content[]? | select(.type == "tool_use")];
     def results: [.[] | select(.type == "user") | .message.content[]? | select(.type == "tool_result")];
     def text: if (.content | type) == "string" then .content else ([.content[]? | .text? // ""] | join("\n")) end;
@@ -156,7 +163,7 @@ claude_stream_metrics() {
       estimated_usd: ($r.total_cost_usd // null),
       items: (($uses | length) + ([.[] | select(.type == "assistant")] | length))
     } | with_entries(select(.value != null))
-  ' "$stream" >"$metrics"
+  ' >"$metrics"
 }
 
 # opencode_stream_metrics <stream.jsonl> <metrics.json> <answer.md>: derives WorkspaceMetrics
@@ -191,12 +198,12 @@ claude_stream_metrics() {
 #   items                 tool calls + model steps
 opencode_stream_metrics() {
   local stream=$1 metrics=$2 answer=$3
-  jq -rs '
+  json_lines "$stream" | jq -rs '
     [.[] | select(.type == "text" and ((.part.text // "") != ""))] as $t |
     if ($t | length) == 0 then ""
     else ($t[-1].part.messageID) as $mid | [$t[] | select(.part.messageID == $mid) | .part.text] | join("\n")
-    end' "$stream" >"$answer"
-  jq -s '
+    end' >"$answer"
+  json_lines "$stream" | jq -s '
     def text: (.state.output // .state.error // "") | if type == "string" then . else tostring end;
     def extract_first_ms($re):
       ([scan($re) | .[-1] | tonumber] | first) // 0;
@@ -271,5 +278,5 @@ opencode_stream_metrics() {
       estimated_usd: (if ($costs | length) > 0 then (($costs | add) * 1000000 | round / 1000000) else null end),
       items: (($tools | length) + ($finishes | length))
     } | with_entries(select(.value != null))
-  ' "$stream" >"$metrics"
+  ' >"$metrics"
 }

@@ -140,4 +140,40 @@ jq -e '
 oc_plain=$(OPENCODE_VARIANT='' OPENCODE="$tmp/fake-opencode" "$here/opencode-mcp.sh" --task "$task_dir" --machine firecracker/test --root forge-eval/t --out "$tmp/oc-dry2" --model mistral/deepseek-v4-1-flash-1017 --dry-run)
 [[ "$oc_plain" == *"-m mistral/deepseek-v4-1-flash-1017 "* ]] || { echo "FAIL: opencode-mcp appended a variant when OPENCODE_VARIANT is empty: $oc_plain" >&2; exit 1; }
 
+# 8. A transcript cut in the middle of a line, as a timeout leaves it, and a line that is not
+#    JSON do not stop the metrics of the lines that arrived: both parsers read the same numbers.
+cp "$tmp/opencode.jsonl" "$tmp/opencode-cut.jsonl"
+printf 'Error: provider returned 529\n{"type":"tool_use","timestamp":9000,"part":{"id":"c9","messageID":"m5","type":"to' >>"$tmp/opencode-cut.jsonl"
+opencode_stream_metrics "$tmp/opencode-cut.jsonl" "$tmp/opencode-cut.metrics.json" "$tmp/opencode-cut.answer.md"
+if ! cmp -s "$tmp/opencode.metrics.json" "$tmp/opencode-cut.metrics.json" || ! cmp -s "$tmp/opencode.answer.md" "$tmp/opencode-cut.answer.md"; then
+  echo "FAIL: opencode_stream_metrics changed on a cut transcript" >&2; cat "$tmp/opencode-cut.metrics.json" >&2; exit 1
+fi
+printf '{"type":"result","result":"done","usage":{"input_tokens":5,"output_tokens":7}}\n{"type":"assist' >"$tmp/claude-cut.jsonl"
+claude_stream_metrics "$tmp/claude-cut.jsonl" "$tmp/claude-cut.metrics.json" "$tmp/claude-cut.answer.md"
+if [[ "$(cat "$tmp/claude-cut.answer.md")" != "done" ]] || ! jq -e '.tokens_out == 7' "$tmp/claude-cut.metrics.json" >/dev/null; then
+  echo "FAIL: claude_stream_metrics failed on a cut transcript" >&2; exit 1
+fi
+
+# 9. A real run of opencode-mcp.sh against a fake opencode whose output ends in a cut line:
+#    meta.json and metrics.json are still written, the exit status is the agent's, and a
+#    --model that carries its own #variant is what meta.json records, not OPENCODE_VARIANT.
+cat >"$tmp/fake-opencode-run" <<'FAKE'
+#!/bin/sh
+printf '%s\n' '{"type":"step_start","timestamp":1000,"part":{"messageID":"m1"}}'
+printf '%s\n' '{"type":"text","timestamp":1100,"part":{"messageID":"m1","text":"All done."}}'
+printf '%s\n' '{"type":"step_finish","timestamp":1200,"part":{"messageID":"m1","cost":0.001,"tokens":{"input":10,"output":5,"reasoning":0,"cache":{"read":3,"write":0}}}}'
+printf '{"type":"tool_use","timestamp":1300,"part":{"messa'
+exit 3
+FAKE
+chmod +x "$tmp/fake-opencode-run"
+oc_status=0
+OPENCODE="$tmp/fake-opencode-run" "$here/opencode-mcp.sh" --task "$task_dir" --machine firecracker/test --root forge-eval/t \
+  --out "$tmp/oc-run" --model some/model#medium >/dev/null 2>&1 || oc_status=$?
+[[ $oc_status -eq 3 ]] || { echo "FAIL: opencode-mcp exit status $oc_status is not the agent's 3" >&2; exit 1; }
+jq -e '.model == "some/model" and .variant == "medium" and .exit_status == 3 and .harness == "opencode-mcp"' "$tmp/oc-run/meta.json" >/dev/null \
+  || { echo "FAIL: opencode-mcp meta.json does not record what ran:" >&2; cat "$tmp/oc-run/meta.json" >&2; exit 1; }
+jq -e '.tokens_in == 10 and .tokens_out == 5 and .tokens_cached == 3 and .items == 1' "$tmp/oc-run/metrics.json" >/dev/null \
+  || { echo "FAIL: opencode-mcp metrics.json from a cut transcript:" >&2; cat "$tmp/oc-run/metrics.json" >&2; exit 1; }
+[[ "$(cat "$tmp/oc-run/answer.md")" == "All done." ]] || { echo "FAIL: opencode-mcp answer.md from a cut transcript" >&2; exit 1; }
+
 echo "harnesses/lib_test.sh: OK"

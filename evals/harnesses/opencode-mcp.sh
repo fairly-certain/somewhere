@@ -62,6 +62,11 @@ jq -n --arg sw "$SOMEWHERE_BIN" --arg profile "$MCP_PROFILE" --argjson exec_ms "
 
 model_arg=$model
 [[ -n "$OPENCODE_VARIANT" && "$model" != *"#"* ]] && model_arg="$model#$OPENCODE_VARIANT"
+# What meta.json records is what ran: a --model that carries its own #variant wins over
+# OPENCODE_VARIANT.
+run_model=${model_arg%%#*}
+run_variant=""
+[[ "$model_arg" == *"#"* ]] && run_variant=${model_arg#*#}
 cmd=(env -u OPENCODE_CONFIG -u OPENCODE_CONFIG_CONTENT -u OPENCODE_CLI_CONFIG_CONTENT
   "OPENCODE_CONFIG_DIR=$out/opencode-config" OPENCODE_DISABLE_PROJECT_CONFIG=1
   OPENCODE_DISABLE_CLAUDE_CODE=1 OPENCODE_DISABLE_AUTOUPDATE=1
@@ -79,7 +84,7 @@ status=0
   </dev/null >"$out/transcript.jsonl" 2>"$out/stderr.log" || status=$?
 wall=$(( $(now_ms) - started ))
 opencode_stream_metrics "$out/transcript.jsonl" "$out/metrics.json" "$out/answer.md"
-jq -n --arg model "$model" --arg variant "$OPENCODE_VARIANT" --arg profile "$MCP_PROFILE" \
+jq -n --arg model "$run_model" --arg variant "$run_variant" --arg profile "$MCP_PROFILE" \
   --argjson wall "$wall" --argjson trial "$trial" --argjson status "$status" \
   '{harness: "opencode-mcp", surface: "mcp", mcp_profile: $profile, model: $model,
     variant: (if $variant != "" then $variant else null end), wall_ms: $wall, trial: $trial,
