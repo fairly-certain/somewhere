@@ -320,6 +320,10 @@ describe("provider-modal manifest, bridge lifecycle, and economics", () => {
         if (req.method === "POST" && req.path === "/v1/sandboxes/sb-m-1/stop") {
           return rawResp(500, '{"detail":"snapshot_filesystem failed before stop"}');
         }
+        if (req.method === "POST" && req.path === "/v1/sandboxes/sb-m-1/exec") {
+          // start() now waits for the guest exec readiness probe before reporting running.
+          return rawResp(200, JSON.stringify({ exitCode: 0, stdout_b64: "", stderr_b64: "" }));
+        }
         if (req.method === "POST" && req.path === "/v1/sandboxes/sb-m-1/start") {
           startPayloadSeen = req.json;
           if (mode === "start-truncated") return rawResp(200, '{"sandbox":');

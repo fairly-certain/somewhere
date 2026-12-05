@@ -12,8 +12,15 @@ import {
   admitRestoreInto,
   admitVerb,
   buildForgeMetadata,
+  DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
+  DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS,
+  DEFAULT_GUEST_EXEC_READY_POLL_MS,
+  DEFAULT_GUEST_EXEC_READY_TIMEOUT_MS,
+  DEFAULT_MAX_CONCURRENT_EXEC_GLOBAL,
+  DEFAULT_MAX_CONCURRENT_EXEC_PER_SANDBOX,
   defaultLookupByAttempt,
   defineComputeProvider,
+  ExecConcurrencyGuard,
   fetchOperationState,
   fetchWithEtag,
   cleanMetadata,
@@ -37,7 +44,9 @@ import {
   State,
   unscopeCaptureOrRefuse,
   verbStartsFrom,
+  waitForExecReady,
   type AccountIdentity,
+  type Action,
   type AllocateContext,
   type AllocateRequest,
   type AllocationReceipt,
@@ -49,6 +58,7 @@ import {
   type DeleteRequest,
   type EffectContext,
   type Found,
+  type GuestExec,
   type HttpResponse,
   type InventoryPage,
   type InventoryQuery,
@@ -113,6 +123,22 @@ export interface ModalConfig {
   expose_ports?: number[];
   max_memory_mib?: number;
   benchmark_history_path?: string;
+}
+
+export interface ModalProviderOptions {
+  base?: string;
+  /** In-flight guest execs allowed across the whole bridge instance. */
+  maxConcurrentExecGlobal?: number;
+  /** In-flight guest execs allowed against one sandbox. */
+  maxConcurrentExecPerSandbox?: number;
+  /** Longest time one exec queues for a permit before `SW_PROVIDER_RATE_LIMITED`. */
+  execSemaphoreWaitMs?: number;
+  /** Total budget for the guest exec readiness probe loop. */
+  guestExecReadyTimeoutMs?: number;
+  /** Delay between failed exec readiness probes. */
+  guestExecReadyPollMs?: number;
+  /** Guest-side timeout of one readiness probe. */
+  guestExecProbeTimeoutSeconds?: number;
 }
 
 interface ModalSandboxRecord {
@@ -186,16 +212,32 @@ class ModalInstance implements ComputeInstance {
   private readonly defaultSize: ModalSize;
   private readonly defaultMemMiB: number;
   private readonly runningCache = new Map<string, string>();
+  private readonly execGuard: ExecConcurrencyGuard;
+  private readonly guestExecReadyTimeoutMs: number;
+  private readonly guestExecReadyPollMs: number;
+  private readonly guestExecProbeTimeoutSeconds: number;
 
   constructor(
     private readonly instanceId: string,
     private readonly config: ModalConfig,
     private readonly net: Net,
     private readonly baseUrl: string,
+    runtimeOptions?: Omit<ModalProviderOptions, "base">,
   ) {
     this.defaultSize = config.size ?? "small";
     this.defaultMemMiB = config.memory_mib ?? MODAL_TIERS[this.defaultSize].memory_mib;
     this.defaultTtlSeconds = config.timeout_seconds ?? DEFAULT_TTL_SECONDS;
+    this.execGuard = new ExecConcurrencyGuard({
+      provider: "Modal",
+      instanceId,
+      maxGlobal: runtimeOptions?.maxConcurrentExecGlobal ?? DEFAULT_MAX_CONCURRENT_EXEC_GLOBAL,
+      maxPerSandbox: runtimeOptions?.maxConcurrentExecPerSandbox ?? DEFAULT_MAX_CONCURRENT_EXEC_PER_SANDBOX,
+      waitMs: runtimeOptions?.execSemaphoreWaitMs ?? DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
+    });
+    this.guestExecReadyTimeoutMs = runtimeOptions?.guestExecReadyTimeoutMs ?? DEFAULT_GUEST_EXEC_READY_TIMEOUT_MS;
+    this.guestExecReadyPollMs = runtimeOptions?.guestExecReadyPollMs ?? DEFAULT_GUEST_EXEC_READY_POLL_MS;
+    this.guestExecProbeTimeoutSeconds =
+      runtimeOptions?.guestExecProbeTimeoutSeconds ?? DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS;
   }
 
   async accountIdentity(_cx?: ReadContext): Promise<AccountIdentity | undefined> {
@@ -387,10 +429,17 @@ class ModalInstance implements ComputeInstance {
         });
       }
       sb.labels = { ...labels, ...(sb.labels ?? {}) };
+      const resource = sandboxToResource(sb, this.defaultMemMiB, this.config.expose_ports);
+      const repeated = res.header("idempotent-replayed") === "true";
+      // Probe on an `Idempotent-Replayed` answer too: the retry of a create whose first
+      // attempt failed its probe must not report running unproven.
+      if (resource.state.kind === "running") {
+        await this.awaitExecReady(sb.id, resource.name, "create", cx.signal);
+      }
       return {
         action: "create",
-        resource: sandboxToResource(sb, this.defaultMemMiB, this.config.expose_ports),
-        repeated: res.header("idempotent-replayed") === "true",
+        resource,
+        repeated,
         native: sb as unknown as JsonValue,
       };
     }
@@ -526,11 +575,16 @@ class ModalInstance implements ComputeInstance {
         });
       }
       if (action === "stop") this.runningCache.delete(found!.name);
+      const resource = sandboxToResource(payload.sandbox, this.defaultMemMiB, this.config.expose_ports);
+      const repeated = res.header("idempotent-replayed") === "true";
+      if (action === "start" && resource.state.kind === "running") {
+        await this.awaitExecReady(payload.sandbox.id, resource.name, action, cx.signal);
+      }
       return {
         action,
-        resource: sandboxToResource(payload.sandbox, this.defaultMemMiB, this.config.expose_ports),
+        resource,
         changed: Boolean(payload.changed),
-        repeated: res.header("idempotent-replayed") === "true",
+        repeated,
         native: payload as unknown as JsonValue,
       };
     }
@@ -549,6 +603,99 @@ class ModalInstance implements ComputeInstance {
 
   stop(cx: EffectContext, target: Target): Promise<TransitionReceipt> {
     return this.transition("stop", cx, target);
+  }
+
+  /**
+   * The leaf `POST /v1/sandboxes/{id}/exec` call, wrapped by the instance exec guard.
+   * It takes the per-sandbox permit before the global one and never holds a permit
+   * while acquiring another for the same sandbox.
+   */
+  private async postExec(
+    sandboxId: string,
+    body: { argv: string[]; stdin_b64?: string },
+    opts: { timeoutMs: number; signal?: AbortSignal; resource: string; action: Action },
+  ): Promise<HttpResponse> {
+    let release: () => void;
+    try {
+      release = await this.execGuard.acquire(sandboxId, {
+        resource: opts.resource,
+        action: opts.action,
+        signal: opts.signal,
+      });
+    } catch (err) {
+      // Saturation is a refusal; an abort while queued maps like any other transport error.
+      if (err instanceof Refusal) throw err;
+      throw new OutcomeUnknown(opts.action, err instanceof Error ? err.message : String(err));
+    }
+    try {
+      return await this.net.http(DESTINATION, {
+        method: "POST",
+        path: `/v1/sandboxes/${encodeURIComponent(sandboxId)}/exec`,
+        json: body,
+        timeoutMs: opts.timeoutMs,
+        signal: opts.signal,
+      });
+    } catch (err) {
+      if (err instanceof NetError && err.kind === "timeout") {
+        throw new Refusal(Reason.SW_PROVIDER_TIMEOUT, `command on ${opts.resource} timed out`)
+          .withAction(opts.action)
+          .withResource(opts.resource);
+      }
+      throw new OutcomeUnknown(opts.action, err instanceof Error ? err.message : String(err));
+    } finally {
+      release();
+    }
+  }
+
+  /** Runs one `/bin/sh` command in the guest, for the guest exec readiness probe. */
+  private guestExecFor(sandboxId: string, resource: string, action: Action): GuestExec {
+    return async (command, options) => {
+      const res = await this.postExec(
+        sandboxId,
+        { argv: ["sh", "-c", command] },
+        {
+          timeoutMs: options.httpTimeoutMs ?? Math.max(30_000, options.timeoutSeconds * 1000 + 15_000),
+          signal: options.signal,
+          resource,
+          action,
+        },
+      );
+      if (res.status === 409) return { kind: "not_running", state: State.stopped() };
+      if (res.status === 401 || res.status === 403 || res.status === 429) {
+        throw mapUpstreamHttpError(res, { provider: "modal", action, resource, isWrite: true });
+      }
+      if (res.status !== 200) {
+        throw new OutcomeUnknown(action, `Modal exec readiness probe failed with HTTP ${res.status}`);
+      }
+      const ran = parseUpstreamJson<{ exitCode?: unknown; signal?: unknown; stdout_b64?: string; stderr_b64?: string }>(
+        res,
+        { provider: "modal", action, resource, isWrite: true },
+      );
+      return {
+        kind: "ran",
+        exitCode: requireExitStatus(ran.exitCode, "modal /exec", { signal: ran.signal }),
+        stdout: ran.stdout_b64 ? Buffer.from(ran.stdout_b64, "base64").toString("utf8") : "",
+        stderr: ran.stderr_b64 ? Buffer.from(ran.stderr_b64, "base64").toString("utf8") : "",
+      };
+    };
+  }
+
+  /** Probes the guest exec channel before a verb reports `state=running`. */
+  private async awaitExecReady(
+    sandboxId: string,
+    resource: string,
+    action: Action,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    await waitForExecReady({
+      exec: this.guestExecFor(sandboxId, resource, action),
+      resource,
+      action,
+      signal,
+      timeoutMs: this.guestExecReadyTimeoutMs,
+      pollMs: this.guestExecReadyPollMs,
+      probeTimeoutSeconds: this.guestExecProbeTimeoutSeconds,
+    });
   }
 
   async run(cx: EffectContext, request: RunRequest, output: RunOutputWriter): Promise<RanResult> {
@@ -588,29 +735,22 @@ class ModalInstance implements ComputeInstance {
         ? `cd "\${HOME:-.}" && ${joined}`
         : `cd "\${HOME:-.}/"${shellQuote(request.dir.under_home)} && ${joined}`;
 
-    const doExec = async (id: string): Promise<HttpResponse> => {
-      try {
-        return await this.net.http(DESTINATION, {
-          method: "POST",
-          path: `/v1/sandboxes/${encodeURIComponent(id)}/exec`,
-          json: {
-            argv: ["sh", "-c", cmd],
-            ...(request.stdin && request.stdin.byteLength > 0
-              ? { stdin_b64: Buffer.from(request.stdin).toString("base64") }
-              : {}),
-          },
+    const doExec = async (id: string): Promise<HttpResponse> =>
+      this.postExec(
+        id,
+        {
+          argv: ["sh", "-c", cmd],
+          ...(request.stdin && request.stdin.byteLength > 0
+            ? { stdin_b64: Buffer.from(request.stdin).toString("base64") }
+            : {}),
+        },
+        {
           timeoutMs: Math.max(30_000, request.timeoutMs + 15_000),
           signal: cx.signal,
-        });
-      } catch (err) {
-        if (err instanceof NetError && err.kind === "timeout") {
-          throw new Refusal(Reason.SW_PROVIDER_TIMEOUT, `command on ${request.machine} timed out`)
-            .withAction("exec")
-            .withResource(request.machine);
-        }
-        throw new OutcomeUnknown("exec", err instanceof Error ? err.message : String(err));
-      }
-    };
+          resource: request.machine,
+          action: "exec",
+        },
+      );
 
     let res = await doExec(sandboxId);
     if (res.status !== 200 && res.status !== 401 && fromCache) {
@@ -797,11 +937,16 @@ class ModalInstance implements ComputeInstance {
         });
       }
       sb.labels = { ...labels, ...(sb.labels ?? {}) };
+      const resource = sandboxToResource(sb, this.defaultMemMiB, this.config.expose_ports);
+      const repeated = res.header("idempotent-replayed") === "true";
+      if (resource.state.kind === "running") {
+        await this.awaitExecReady(sb.id, resource.name, "restore", cx.signal);
+      }
       return {
         action: "restore",
         capture: request.capture,
-        resource: sandboxToResource(sb, this.defaultMemMiB, this.config.expose_ports),
-        repeated: res.header("idempotent-replayed") === "true",
+        resource,
+        repeated,
         native: sb as unknown as JsonValue,
       };
     }
@@ -969,8 +1114,9 @@ class ModalInstance implements ComputeInstance {
   }
 }
 
-export function createModalProvider(options?: { base?: string }): ComputeProviderApp<ModalConfig, ModalInstance> {
+export function createModalProvider(options?: ModalProviderOptions): ComputeProviderApp<ModalConfig, ModalInstance> {
   const base = (options?.base ?? DEFAULT_MODAL_BRIDGE_BASE).replace(/\/+$/, "");
+  const { base: _base, ...runtimeOptions } = options ?? {};
   return defineComputeProvider<ModalConfig, ModalInstance>({
     kind: "modal",
     package: { bundle: "sw-kind-modal", version: "0.1.0", publisher: "forge" },
@@ -1002,7 +1148,7 @@ export function createModalProvider(options?: { base?: string }): ComputeProvide
       inFlight: 4,
     },
     configure(config, setup) {
-      return new ModalInstance(setup.instance, config ?? {}, setup.net, base);
+      return new ModalInstance(setup.instance, config ?? {}, setup.net, base, runtimeOptions);
     },
   });
 }
