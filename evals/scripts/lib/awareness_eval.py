@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -473,8 +474,12 @@ def run_harness(
             cmd.extend(["-m", codex_model])
         cmd.append(prompt)
     elif harness == "opencode":
+        # --standalone gives the run a private opencode server. Without it `opencode run`
+        # attaches to the shared background service, so a timeout kills only the client and
+        # the session goes on acting after its cell is graded.
         cmd = [
             "opencode",
+            "--standalone",
             "run",
             "--format",
             "json",
@@ -492,26 +497,45 @@ def run_harness(
         raise ValueError(f"unsupported harness: {harness}")
 
     t0 = time.monotonic()
+    # The agent gets its own session, and so its own process group: a timeout must stop the
+    # agent and everything it started (a hanging `sw machine create`, a private server), not
+    # only the process this function waits on.
+    proc = subprocess.Popen(
+        cmd,
+        cwd=work,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        start_new_session=True,
+    )
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=work,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
-        raw = proc.stdout + ("\n" + proc.stderr if proc.stderr else "")
+        out_s, err_s = proc.communicate(timeout=timeout_s)
+        raw = out_s + ("\n" + err_s if err_s else "")
         code = proc.returncode
-    except subprocess.TimeoutExpired as exc:
-        out_s = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+    except subprocess.TimeoutExpired:
+        out_s, err_s = stop_process_group(proc)
         raw = out_s + "\n" + err_s + "\n[TIMEOUT]"
         code = 124
     wall_ms = round((time.monotonic() - t0) * 1000.0)
     return code, raw, wall_ms
+
+
+def stop_process_group(proc: subprocess.Popen[str], grace_s: float = 5.0) -> tuple[str, str]:
+    """Stop a timed-out agent's whole process group and return what it had printed."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            break
+        try:
+            return proc.communicate(timeout=grace_s)
+        except subprocess.TimeoutExpired:
+            continue
+    out_s, err_s = proc.communicate()
+    return out_s or "", err_s or ""
 
 
 def grade_run(

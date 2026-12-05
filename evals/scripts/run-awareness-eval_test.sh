@@ -121,3 +121,45 @@ assert g_ro["passed"], g_ro
 
 print("awareness_eval parser & grader self-tests: OK")
 PY
+
+# 3. A timeout stops the agent's whole process group, and opencode runs --standalone so that
+# the session is a child of the run and not of the shared background service.
+tmp_root=$(mktemp -d "${TMPDIR:-/tmp}/awareness-eval-test.XXXXXX")
+trap 'rm -rf "$tmp_root"' EXIT
+mkdir -p "$tmp_root/bin" "$tmp_root/work"
+cat >"$tmp_root/bin/opencode" <<'FAKE'
+#!/usr/bin/env bash
+# A fake agent that starts a child, as a hanging `sw machine create` would be, and never ends.
+printf '%s\n' "$*" >"$FAKE_AGENT_DIR/argv"
+sleep 300 &
+echo $! >"$FAKE_AGENT_DIR/child.pid"
+echo '{"type":"text","part":{"text":"still working"}}'
+wait
+FAKE
+chmod +x "$tmp_root/bin/opencode"
+FAKE_AGENT_DIR="$tmp_root" PATH="$tmp_root/bin:$PATH" python3 - "$script_dir/lib/awareness_eval.py" "$tmp_root" <<'PY'
+import importlib.util, os, sys, time
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("awareness_eval", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+root = Path(sys.argv[2])
+
+code, raw, wall_ms = mod.run_harness("opencode", root / "work", "prompt", 1, 12, "", "some/model", "")
+assert code == 124 and "[TIMEOUT]" in raw and "still working" in raw, (code, raw)
+assert wall_ms < 8000, wall_ms
+argv = (root / "argv").read_text().split()
+assert argv[:2] == ["--standalone", "run"], argv
+child = int((root / "child.pid").read_text())
+deadline = time.monotonic() + 5
+alive = True
+while alive and time.monotonic() < deadline:
+    try:
+        os.kill(child, 0)
+        time.sleep(0.1)
+    except ProcessLookupError:
+        alive = False
+assert not alive, f"the agent's child {child} outlived the timeout"
+print("awareness_eval timeout stops the agent's process group: OK")
+PY
