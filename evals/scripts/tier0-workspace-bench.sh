@@ -4,12 +4,19 @@
 #
 #   evals/scripts/tier0-workspace-bench.sh --machine <machine> [--root <dir under ~> | --repo <repo>]
 #       [--out <scorecard.jsonl>] [--warmup <N>] [--repeat <M>] [--environment <label>]
-#       [--probe-file <path>] [--probe-pattern <pattern>] [--keep] [--dry-run]
+#       [--probe-file <path>] [--probe-pattern <pattern>]
+#       [--transfer-mode <auto|bulk|per-file>] [--keep] [--dry-run]
 #
 # With --root (the default, forge-eval/tier0-<timestamp>), it seeds the public ts-desk-app
 # fixture into that directory under the machine's home, runs every probe, and removes the
 # directory again unless --keep is given. With --repo it runs only the read-only probes
 # against an existing checkout and never writes to it.
+#
+# The seed is one gzipped tar sent as the argv of a single `sw fs run` call
+# (lib/bulk-transfer.sh). With --transfer-mode auto (the default, or EVAL_TRANSFER_MODE) a
+# machine without tar, or any other bulk failure, falls back to one `sw fs write` call per
+# file; bulk fails the bench instead, and per-file never tries the tar. The row's `transfer`
+# member records the path taken and its calls, and sandbox_setup_ms times whichever ran.
 #
 # Probes, each timed across --warmup N (default 1) discarded runs and --repeat M (default 3)
 # measured samples (recording step_ms=p50_ms alongside p50_ms, p95_ms, min_ms and max_ms):
@@ -42,9 +49,10 @@ keep=0
 dry_run=0
 probe_file="README.md"
 probe_pattern="import"
+transfer_mode=${EVAL_TRANSFER_MODE:-auto}
 
 usage() {
-  sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,33p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   exit "${1:-2}"
 }
 
@@ -59,6 +67,7 @@ while [[ $# -gt 0 ]]; do
     --environment) environment=$2; shift 2 ;;
     --probe-file) probe_file=$2; shift 2 ;;
     --probe-pattern) probe_pattern=$2; shift 2 ;;
+    --transfer-mode) transfer_mode=$2; shift 2 ;;
     --keep) keep=1; shift ;;
     --dry-run) dry_run=1; shift ;;
     -h|--help) usage 0 ;;
@@ -78,10 +87,16 @@ if [[ -n "$root" ]]; then
     /*|~*|.|./|*..*|"") echo "--root must be a relative directory under the home, without '..'" >&2; exit 2 ;;
   esac
 fi
+case "$transfer_mode" in
+  auto|bulk|per-file) ;;
+  *) echo "--transfer-mode is auto, bulk or per-file, got: $transfer_mode" >&2; exit 2 ;;
+esac
 [[ -n "$environment" ]] || environment=${machine%%/*}
 [[ "$environment" != "$machine" ]] || environment="default"
 command -v jq >/dev/null || { echo "tier0 needs jq" >&2; exit 2; }
 [[ $dry_run -eq 1 ]] || command -v "$SOMEWHERE_BIN" >/dev/null || { echo "no $SOMEWHERE_BIN on PATH" >&2; exit 2; }
+# shellcheck source=SCRIPTDIR/lib/bulk-transfer.sh
+source "$script_dir/lib/bulk-transfer.sh"
 
 if [[ -n "$repo" ]]; then
   scope=(--repo "$repo")
@@ -261,15 +276,39 @@ suite_green() { grep -Eq '(# |ℹ )fail 0' "$1"; }
 echo "tier0: $machine (${repo:+repo $repo}${root:+root ~/$root}), environment $environment, warmup=$warmup repeat=$repeat"
 started_all=$(now_ms)
 
-# Setup: seed the fixture under the root.
-setup_ms=0
-if [[ -n "$root" ]]; then
-  setup_started=$(now_ms)
+# seed_per_file: one mkdir call, then one `sw fs write` call per fixture file.
+seed_per_file() {
+  seed_strategy="per-file" seed_calls=1
   probe_once "seed:mkdir" always -- "$SOMEWHERE_BIN" fs run "$machine" -- mkdir -p -- "$root"
+  local file rel
   while IFS= read -r -d '' file; do
     rel=${file#"$fixture"/}
+    seed_calls=$((seed_calls + 1))
     probe_once "seed:$rel" always -- "$SOMEWHERE_BIN" fs write "$machine" "$rel" "${scope[@]}" --from "$file"
   done < <(find "$fixture" -type f -not -path '*/node_modules/*' -print0 | sort -z)
+}
+
+# Setup: seed the fixture under the root.
+setup_ms=0
+seed_strategy="" seed_calls=0
+if [[ -n "$root" ]]; then
+  setup_started=$(now_ms)
+  if [[ $transfer_mode == per-file ]]; then
+    seed_per_file
+  else
+    failures_before=${#failures[@]}
+    probe_once "seed:bulk" always -- bulk_seed "$machine" "$root" "$fixture" node_modules
+    seed_strategy=${bulk_strategy:-bulk} seed_calls=$bulk_calls
+    if [[ ${#failures[@]} -gt $failures_before && $transfer_mode == auto ]]; then
+      # The bulk seed failed (no tar on the machine, or the call itself): forget that failure
+      # and seed file by file, which overwrites anything a partial unpack left.
+      unset 'failures[-1]'
+      echo "note seed:bulk failed; seeding file by file (--transfer-mode auto)"
+      bulk_seed_calls=$seed_calls
+      seed_per_file
+      seed_strategy="per-file-fallback" seed_calls=$((seed_calls + bulk_seed_calls))
+    fi
+  fi
   setup_ms=$(( $(now_ms) - setup_started ))
   for k in "${!step_ms[@]}"; do
     if [[ $k == seed:* ]]; then
@@ -376,6 +415,7 @@ row=$(jq -cn \
   --argjson p50 "$p50_json" --argjson p95 "$p95_json" \
   --argjson min "$min_json" --argjson max "$max_json" \
   --argjson failed "$fail_list" --argjson skipped "$skip_list" \
+  --arg seed_strategy "$seed_strategy" --argjson seed_calls "$seed_calls" \
   '{schema: "forge-eval.live.v1", suite: "pr-fast", task: "tier0-workspace-bench", environment: $env,
     model: "none", surface: "cli", commit: $commit, date: $date, passed: $passed, wall_ms: $wall,
     items: $items, warmup: $warmup, repeat: $repeat,
@@ -383,7 +423,9 @@ row=$(jq -cn \
     notes: ("machine " + $machine + (if ($failed | length) > 0 then "; failed " + ($failed | join(",")) else "" end)
             + (if ($skipped | length) > 0 then "; skipped " + ($skipped | join(",")) else "" end)),
     workspace: {sandbox_setup_ms: $setup, tool_exec_ms: $exec, verify_wall_ms: $verify,
-                tool_error_count: $errors, spill_to_disk_count: 0}}')
+                tool_error_count: $errors, spill_to_disk_count: 0},
+    transfer: (if $seed_strategy == "" then null else {seed: $seed_strategy, seed_calls: $seed_calls} end)}
+    | with_entries(select(.value != null))')
 
 if [[ $dry_run -eq 1 ]]; then
   echo "[dry-run] would append to $out:"

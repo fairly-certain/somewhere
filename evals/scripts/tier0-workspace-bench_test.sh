@@ -119,6 +119,9 @@ case "$sub1 $sub2" in
     exit 0
     ;;
   "fs run")
+    if [[ "$*" == *"sw-bulk-seed"* && "${FAKE_SW_NO_TAR:-0}" == "1" ]]; then
+      exit 67
+    fi
     if [[ " $* " == *" --parallel "* ]]; then
       echo "tier0-alpha"
       echo "tier0-beta"
@@ -269,6 +272,90 @@ if [[ "$status" -ne 0 ]] && jq -e '.passed == false and (.notes | contains("mcp_
 else
   cat "$case6/stdout.log" >&2
   fail "case6 expected failure on leaked SSE framing (status=$status)"
+fi
+
+# The fixture's files, as the per-file seed counts them.
+fixture_files=$(find "$script_dir/../fixtures/ts-desk-app" -type f -not -path '*/node_modules/*' | wc -l | tr -d ' ')
+bulk_seed_calls() { grep -c 'sw-bulk-seed' "$1" || true; }
+fs_write_calls() { grep -c '^fs write ' "$1" || true; }
+
+# Case 7: The default seed is one bulk `fs run` call and no `fs write` call, recorded in the row.
+case7="$tmp_root/case7"
+mkdir -p "$case7"
+if SOMEWHERE_BIN="$fake_sw" FAKE_SW_LOG="$case7/calls.log" \
+  "$bench" --machine fake/m7 --warmup 0 --repeat 1 --out "$case7/out.jsonl" >"$case7/stdout.log" 2>&1; then
+  if [[ $(bulk_seed_calls "$case7/calls.log") -eq 1 && $(fs_write_calls "$case7/calls.log") -eq 0 ]] \
+    && jq -e '.passed == true and .transfer.seed == "bulk-argv" and .transfer.seed_calls == 1
+      and (.workspace.sandbox_setup_ms >= 0) and ([.step_ms | keys[] | select(startswith("seed:"))] | length == 0)' \
+      "$case7/out.jsonl" >/dev/null; then
+    pass "default seed is one bulk fs run call and no fs write"
+  else
+    cat "$case7/out.jsonl" >&2
+    fail "case7 expected one bulk seed call, got bulk=$(bulk_seed_calls "$case7/calls.log") write=$(fs_write_calls "$case7/calls.log")"
+  fi
+else
+  cat "$case7/stdout.log" >&2
+  fail "case7 exited non-zero"
+fi
+
+# Case 8: A machine without tar (the bulk call exits 67) falls back to one fs write per file and passes.
+case8="$tmp_root/case8"
+mkdir -p "$case8"
+if SOMEWHERE_BIN="$fake_sw" FAKE_SW_LOG="$case8/calls.log" FAKE_SW_NO_TAR=1 \
+  "$bench" --machine fake/m8 --warmup 0 --repeat 1 --out "$case8/out.jsonl" >"$case8/stdout.log" 2>&1; then
+  if [[ $(bulk_seed_calls "$case8/calls.log") -eq 1 && $(fs_write_calls "$case8/calls.log") -eq $fixture_files ]] \
+    && jq -e --argjson n "$fixture_files" '.passed == true and .transfer.seed == "per-file-fallback"
+      and .transfer.seed_calls == ($n + 2) and (.notes | contains("seed:bulk") | not)' "$case8/out.jsonl" >/dev/null \
+    && grep -q 'seeding file by file' "$case8/stdout.log"; then
+    pass "a machine without tar falls back to per-file seeding and still passes"
+  else
+    cat "$case8/out.jsonl" >&2
+    fail "case8 expected the per-file fallback, got bulk=$(bulk_seed_calls "$case8/calls.log") write=$(fs_write_calls "$case8/calls.log")"
+  fi
+else
+  cat "$case8/stdout.log" >&2
+  fail "case8 exited non-zero"
+fi
+
+# Case 9: --transfer-mode per-file never tries the tar.
+case9="$tmp_root/case9"
+mkdir -p "$case9"
+if SOMEWHERE_BIN="$fake_sw" FAKE_SW_LOG="$case9/calls.log" \
+  "$bench" --machine fake/m9 --warmup 0 --repeat 1 --transfer-mode per-file --out "$case9/out.jsonl" >"$case9/stdout.log" 2>&1; then
+  if [[ $(bulk_seed_calls "$case9/calls.log") -eq 0 && $(fs_write_calls "$case9/calls.log") -eq $fixture_files ]] \
+    && jq -e --argjson n "$fixture_files" '.passed == true and .transfer.seed == "per-file" and .transfer.seed_calls == ($n + 1)' \
+      "$case9/out.jsonl" >/dev/null; then
+    pass "--transfer-mode per-file seeds one fs write per file"
+  else
+    cat "$case9/out.jsonl" >&2
+    fail "case9 expected per-file seeding only"
+  fi
+else
+  cat "$case9/stdout.log" >&2
+  fail "case9 exited non-zero"
+fi
+
+# Case 10: --transfer-mode bulk fails the bench on a machine without tar instead of falling back.
+case10="$tmp_root/case10"
+mkdir -p "$case10"
+status=0
+SOMEWHERE_BIN="$fake_sw" FAKE_SW_LOG="$case10/calls.log" FAKE_SW_NO_TAR=1 \
+  "$bench" --machine fake/m10 --warmup 0 --repeat 1 --transfer-mode bulk --out "$case10/out.jsonl" >"$case10/stdout.log" 2>&1 || status=$?
+if [[ "$status" -ne 0 && $(fs_write_calls "$case10/calls.log") -eq 0 ]] \
+  && jq -e '.passed == false and (.notes | contains("seed:bulk"))' "$case10/out.jsonl" >/dev/null; then
+  pass "--transfer-mode bulk fails on a machine without tar and does not fall back"
+else
+  cat "$case10/stdout.log" >&2
+  fail "case10 expected a recorded seed:bulk failure (status=$status)"
+fi
+
+# Case 11: an unknown --transfer-mode is refused before anything runs.
+status=0
+SOMEWHERE_BIN="$fake_sw" FAKE_SW_LOG="$tmp_root/case11.log" "$bench" --machine fake/m11 --transfer-mode zip >/dev/null 2>&1 || status=$?
+if [[ "$status" -eq 2 && ! -s "$tmp_root/case11.log" ]]; then
+  pass "an unknown --transfer-mode exits 2 without calling the machine"
+else
+  fail "case11 expected exit 2 (status=$status)"
 fi
 
 echo "tier0-workspace-bench_test: $passed passed, $failed failed"
