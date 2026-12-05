@@ -8,7 +8,8 @@
 #
 # Isolation: HOME points at a per-run directory (<run-dir>/agy-home) with 0700 permissions whose
 # .gemini/config/mcp_config.json defines only the `sw` stdio MCP server (`sw mcp serve --profile
-# $MCP_PROFILE`) with an explicit env block preserving the real HOME, PATH, TMPDIR, XDG_* and
+# $MCP_PROFILE --tool-names safe`) with an explicit env block preserving the real HOME, PATH,
+# TMPDIR, XDG_* and
 # SOMEWHERE_* variables so `sw` reaches the real swd. If $HOME/.gemini/antigravity-cli exists,
 # it is symlinked into <run-dir>/agy-home/.gemini/antigravity-cli so cached OAuth credentials
 # remain available without copying or reading tokens. `--settings <run-dir>/settings.json` sets
@@ -68,7 +69,7 @@ mcp_env=$(jq -n --arg home "${HOME:-}" --arg path "${PATH:-}" '
     ))
 ')
 jq -n --arg sw "$SOMEWHERE_BIN" --arg profile "$MCP_PROFILE" --argjson env "$mcp_env" \
-  '{mcpServers: {sw: {command: $sw, args: ["mcp", "serve", "--profile", $profile], env: $env}}}' \
+  '{mcpServers: {sw: {command: $sw, args: ["mcp", "serve", "--profile", $profile, "--tool-names", "safe"], env: $env}}}' \
   >"$agy_home/.gemini/config/mcp_config.json"
 
 jq -n '{

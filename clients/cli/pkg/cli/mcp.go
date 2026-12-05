@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
@@ -61,8 +62,153 @@ func mcpProfile(name string) (string, error) {
 		WithHint("Name one of " + strings.Join(mcpProfiles, ", ") + ".")
 }
 
+// mcpToolNameModes are the MCP tool-name encodings sw mcp serve supports.
+var mcpToolNameModes = []string{"auto", "dots", "safe"}
+
+func mcpToolNameMode(mode string) (string, error) {
+	for _, m := range mcpToolNameModes {
+		if mode == m {
+			return mode, nil
+		}
+	}
+	return "", clierror.New("SW_MCP_TOOL_NAMES", fmt.Sprintf("--tool-names %q is not a tool-name mode", mode)).
+		WithHint("Name one of " + strings.Join(mcpToolNameModes, ", ") + ".")
+}
+
+// encodeSafeMCPToolName bijectively maps canonical dotted capability names to
+// ^[a-zA-Z0-9_-]{1,64}$ names for MCP clients that reject dots (no Somewhere
+// capability name contains "__").
+func encodeSafeMCPToolName(name string) string {
+	return strings.ReplaceAll(name, ".", "__")
+}
+
+// decodeSafeMCPToolName reverses encodeSafeMCPToolName back to the canonical
+// dotted capability name.
+func decodeSafeMCPToolName(name string) string {
+	return strings.ReplaceAll(name, "__", ".")
+}
+
+func needsSafeMCPToolNames(clientName string) bool {
+	lower := strings.ToLower(clientName)
+	return strings.Contains(lower, "antigravity") || strings.Contains(lower, "gemini")
+}
+
+func marshalCompactJSON(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
+}
+
+func rewriteMCPToolCallName(body []byte, decode func(string) string) []byte {
+	var msg map[string]json.RawMessage
+	if err := json.Unmarshal(body, &msg); err != nil {
+		return body
+	}
+	rawParams, ok := msg["params"]
+	if !ok {
+		return body
+	}
+	var params map[string]json.RawMessage
+	if err := json.Unmarshal(rawParams, &params); err != nil {
+		return body
+	}
+	rawName, ok := params["name"]
+	if !ok {
+		return body
+	}
+	var name string
+	if err := json.Unmarshal(rawName, &name); err != nil {
+		return body
+	}
+	rewritten := decode(name)
+	if rewritten == name {
+		return body
+	}
+	encodedName, err := marshalCompactJSON(rewritten)
+	if err != nil {
+		return body
+	}
+	params["name"] = encodedName
+	encodedParams, err := marshalCompactJSON(params)
+	if err != nil {
+		return body
+	}
+	msg["params"] = encodedParams
+	encodedMsg, err := marshalCompactJSON(msg)
+	if err != nil {
+		return body
+	}
+	return encodedMsg
+}
+
+func rewriteMCPToolsListResponse(msg []byte, encode func(string) string) []byte {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(msg, &envelope); err != nil {
+		return msg
+	}
+	rawResult, ok := envelope["result"]
+	if !ok {
+		return msg
+	}
+	var result map[string]json.RawMessage
+	if err := json.Unmarshal(rawResult, &result); err != nil {
+		return msg
+	}
+	rawTools, ok := result["tools"]
+	if !ok {
+		return msg
+	}
+	var tools []map[string]json.RawMessage
+	if err := json.Unmarshal(rawTools, &tools); err != nil {
+		return msg
+	}
+	changed := false
+	for i := range tools {
+		rawName, ok := tools[i]["name"]
+		if !ok {
+			continue
+		}
+		var name string
+		if err := json.Unmarshal(rawName, &name); err != nil {
+			continue
+		}
+		rewritten := encode(name)
+		if rewritten == name {
+			continue
+		}
+		encodedName, err := marshalCompactJSON(rewritten)
+		if err != nil {
+			continue
+		}
+		tools[i]["name"] = encodedName
+		changed = true
+	}
+	if !changed {
+		return msg
+	}
+	encodedTools, err := marshalCompactJSON(tools)
+	if err != nil {
+		return msg
+	}
+	result["tools"] = encodedTools
+	encodedResult, err := marshalCompactJSON(result)
+	if err != nil {
+		return msg
+	}
+	envelope["result"] = encodedResult
+	encodedEnvelope, err := marshalCompactJSON(envelope)
+	if err != nil {
+		return msg
+	}
+	return encodedEnvelope
+}
+
 func newMCPServe(daemon daemonPaths) *cobra.Command {
-	var delegation, profile string
+	var delegation, profile, toolNames string
 	command := &cobra.Command{
 		Use: "serve", Short: "Relay MCP on stdin and stdout to swd, as you or as a delegated agent run", Args: cobra.NoArgs,
 		Long: `Reads one JSON-RPC message per line on stdin, sends each to swd's MCP export on its socket,
@@ -83,26 +229,37 @@ coding lists the workspace verbs and the View tool alone, with coding instructio
 reading the compute-brief View for host pressure and active compute pools), and returns
 workspace results as plain text: file contents verbatim and one match or symbol per line. ops
 lists every tool but the workspace's authoring verbs. A profile grants nothing: every tool stays
-callable as your policy allows.`,
+callable as your policy allows.
+
+--tool-names controls how capability names are encoded on the wire: dots keeps canonical dotted
+names (workspace.read.v1), safe replaces "." with "__" (workspace__read__v1) for clients that
+require ^[a-zA-Z0-9_-]{1,64}$, and auto (the default) enables safe encoding for Antigravity and
+Gemini clients while keeping dotted names for all others.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			checked, err := mcpProfile(profile)
 			if err != nil {
 				return err
 			}
+			checkedToolNames, err := mcpToolNameMode(toolNames)
+			if err != nil {
+				return err
+			}
 			client := daemon.mcpClient(cmd)
-			return relayMCP(cmd.Context(), cmd.InOrStdin(), cmd.OutOrStdout(), client, mcpRelay{delegation: delegation, profile: checked})
+			return relayMCP(cmd.Context(), cmd.InOrStdin(), cmd.OutOrStdout(), client, mcpRelay{delegation: delegation, profile: checked, toolNames: checkedToolNames})
 		},
 	}
 	command.Flags().StringVar(&delegation, "delegation", "", "Act as the agent run this grant (granted_by) delegated to")
 	command.Flags().StringVar(&profile, "profile", "all", "The tools to list: all, coding (workspace verbs, plain-text results) or ops")
+	command.Flags().StringVar(&toolNames, "tool-names", "auto", "Tool name encoding: auto, dots, or safe (replace '.' with '__')")
 	return command
 }
 
-// mcpRelay is who a request is relayed as and the profile it asks for; the zero value is
-// you, with every tool.
+// mcpRelay is who a request is relayed as, the profile it asks for, and its tool-name
+// encoding; the zero value is you, with every tool and auto tool-name encoding.
 type mcpRelay struct {
 	delegation string
 	profile    string
+	toolNames  string
 }
 
 // mcpPost sends one JSON-RPC message to the MCP endpoint with the Streamable HTTP headers
@@ -414,10 +571,12 @@ func readBoundedMCPLine(reader *bufio.Reader, maxBytes int) ([]byte, bool, error
 // long call does not hold the others, and waits for those in flight.
 func relayMCP(ctx context.Context, in io.Reader, out io.Writer, client daemonClient, relay mcpRelay) error {
 	var (
-		mu       sync.Mutex
-		inflight = map[string]context.CancelFunc{}
-		wg       sync.WaitGroup
+		mu        sync.Mutex
+		inflight  = map[string]context.CancelFunc{}
+		wg        sync.WaitGroup
+		safeNames atomic.Bool
 	)
+	safeNames.Store(relay.toolNames == "safe")
 	write := func(line []byte) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -459,7 +618,16 @@ func relayMCP(ctx context.Context, in io.Reader, out io.Writer, client daemonCli
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
 			Params struct {
-				RequestID json.RawMessage `json:"requestId"`
+				RequestID  json.RawMessage `json:"requestId"`
+				Name       string          `json:"name"`
+				ClientInfo struct {
+					Name string `json:"name"`
+				} `json:"clientInfo"`
+				Meta struct {
+					ClientInfo struct {
+						Name string `json:"name"`
+					} `json:"io.modelcontextprotocol/clientInfo"`
+				} `json:"_meta"`
 			} `json:"params"`
 		}
 		_ = json.Unmarshal(body, &m)
@@ -473,6 +641,18 @@ func relayMCP(ctx context.Context, in io.Reader, out io.Writer, client daemonCli
 				break
 			}
 			continue
+		}
+		if (relay.toolNames == "" || relay.toolNames == "auto") && (m.Method == "initialize" || m.Method == "server/discover") {
+			clientName := m.Params.ClientInfo.Name
+			if clientName == "" {
+				clientName = m.Params.Meta.ClientInfo.Name
+			}
+			if needsSafeMCPToolNames(clientName) {
+				safeNames.Store(true)
+			}
+		}
+		if m.Method == "tools/call" && (safeNames.Load() || (relay.toolNames != "dots" && strings.Contains(m.Params.Name, "__"))) {
+			body = rewriteMCPToolCallName(body, decodeSafeMCPToolName)
 		}
 		requestCtx, cancel := context.WithCancel(ctx)
 		id := string(m.ID)
@@ -494,6 +674,9 @@ func relayMCP(ctx context.Context, in io.Reader, out io.Writer, client daemonCli
 				if id == "" {
 					// A JSON-RPC notification is never answered.
 					return
+				}
+				if m.Method == "tools/list" && safeNames.Load() {
+					msg = rewriteMCPToolsListResponse(msg, encodeSafeMCPToolName)
 				}
 				write(msg)
 			})

@@ -178,17 +178,18 @@ jq -e '.tokens_in == 10 and .tokens_out == 5 and .tokens_cached == 3 and .items 
 
 # 10. antigravity_stream_metrics on a real-schema agy stream-json transcript (`init`, `step_update`,
 #     `result`): server timings, patch first-try rate, tool error (both DONE+error and ERROR states),
-#     spill detection, token counts, LLM thinking ms, and answer extraction.
+#     spill detection, token counts, LLM thinking ms, answer extraction, and normalization of
+#     `mcp_sw_` / `sw:` / `sw_` safe (`__`) tool names (e.g. `mcp_sw_workspace__patch__v1` -> `workspace.patch.v1`).
 cat >"$tmp/agy.jsonl" <<'JSONL'
-{"event":"init","conversation_id":"conv-1","init":{"model":"gemini-4-hydrogen-high","cwd":"/tmp/agy-work","tools":["run_command","mcp_sw_workspace_eval_v1","mcp_sw_workspace_patch_v1","mcp_sw_workspace_run_v1"],"permission_mode":"request-review"}}
+{"event":"init","conversation_id":"conv-1","init":{"model":"gemini-4-hydrogen-high","cwd":"/tmp/agy-work","tools":["run_command","mcp_sw_workspace__eval__v1","mcp_sw_workspace__patch__v1","mcp_sw_workspace__run__v1"],"permission_mode":"request-review"}}
 {"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":0,"state":"DONE","step_type":"user_input"}}
 {"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":1,"state":"DONE","step_type":"agent_response","duration_seconds":1.5,"usage":{"input_tokens":400,"output_tokens":60,"thinking_tokens":20,"cache_read_tokens":0,"total_tokens":460}}}
-{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"mcp_sw_workspace_eval_v1","tool_info":{"name":"mcp_sw_workspace_eval_v1","parameters":{"code":"return 1"}}}}
-{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"mcp_sw_workspace_eval_v1","duration_seconds":0.06,"tool_info":{"name":"mcp_sw_workspace_eval_v1","parameters":{"code":"return 1"},"output":"op_1 succeeded\n[ok, 40 ms]\n--- result ---\n1"}}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"mcp_sw_workspace__eval__v1","tool_info":{"name":"mcp_sw_workspace__eval__v1","parameters":{"code":"return 1"}}}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"mcp_sw_workspace__eval__v1","duration_seconds":0.06,"tool_info":{"name":"mcp_sw_workspace__eval__v1","parameters":{"code":"return 1"},"output":"op_1 succeeded\n[ok, 40 ms]\n--- result ---\n1"}}}
 {"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":3,"state":"DONE","step_type":"agent_response","duration_seconds":1.2,"usage":{"input_tokens":220,"output_tokens":90,"thinking_tokens":40,"cache_read_tokens":1000,"total_tokens":310}}}
-{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":4,"state":"ERROR","step_type":"tool","tool_name":"mcp_sw_workspace_patch_v1","duration_seconds":0.05,"tool_info":{"name":"mcp_sw_workspace_patch_v1","parameters":{"edits":[]},"error":{"type":"TOOL_ERROR","message":"stale_digest"}}}}
-{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":5,"state":"DONE","step_type":"tool","tool_name":"mcp_sw_workspace_patch_v1","duration_seconds":0.14,"tool_info":{"name":"mcp_sw_workspace_patch_v1","parameters":{"edits":[]},"output":"op_3 succeeded\n[applied]\n[verify ok, 110 ms]"}}}
-{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":6,"state":"DONE","step_type":"tool","tool_name":"mcp_sw_workspace_run_v1","duration_seconds":0.12,"tool_info":{"name":"mcp_sw_workspace_run_v1","parameters":{"command":["node","--test","test/*.test.mjs"]},"output":"op_4 succeeded\n[ok, 90 ms]\nOutput too large; saved to /tmp/tool-results/out.txt"}}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":4,"state":"ERROR","step_type":"tool","tool_name":"mcp_sw_workspace__patch__v1","duration_seconds":0.05,"tool_info":{"name":"mcp_sw_workspace__patch__v1","parameters":{"edits":[]},"error":{"type":"TOOL_ERROR","message":"stale_digest"}}}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":5,"state":"DONE","step_type":"tool","tool_name":"call_mcp_tool","duration_seconds":0.14,"tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"sw","ToolName":"workspace__patch__v1","Arguments":{"edits":[]}},"output":"op_3 succeeded\n[applied]\n[verify ok, 110 ms]"}}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":6,"state":"DONE","step_type":"tool","tool_name":"sw:workspace__run__v1","duration_seconds":0.12,"tool_info":{"name":"sw:workspace__run__v1","parameters":{"command":["node","--test","test/*.test.mjs"]},"output":"op_4 succeeded\n[ok, 90 ms]\nOutput too large; saved to /tmp/tool-results/out.txt"}}}
 {"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":7,"state":"ACTIVE","step_type":"agent_response","text_delta":"hydrogen "}}
 {"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":7,"state":"DONE","step_type":"agent_response","text_delta":"done\n","duration_seconds":1.5,"usage":{"input_tokens":200,"output_tokens":100,"thinking_tokens":30,"cache_read_tokens":2000,"total_tokens":300}}}
 {"event":"result","result":{"conversation_id":"conv-1","status":"SUCCESS","response":"hydrogen done","duration_seconds":5.0,"num_turns":1,"usage":{"input_tokens":820,"output_tokens":250,"thinking_tokens":90,"cache_read_tokens":3000,"total_tokens":1070}}}
@@ -240,7 +241,7 @@ done
   || { echo "FAIL: antigravity-cli symlink target mismatch" >&2; exit 1; }
 jq -e --arg home "$tmp/real-home" '
   (.mcpServers | keys) == ["sw"]
-  and .mcpServers.sw.args == ["mcp", "serve", "--profile", "coding"]
+  and .mcpServers.sw.args == ["mcp", "serve", "--profile", "coding", "--tool-names", "safe"]
   and .mcpServers.sw.env.HOME == $home
   and .mcpServers.sw.env.XDG_RUNTIME_DIR == "/run/user/9999"
   and .mcpServers.sw.env.SOMEWHERE_TEST_ENV == "yes"

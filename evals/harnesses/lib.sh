@@ -311,10 +311,12 @@ antigravity_stream_metrics() {
   json_lines "$stream" | jq -s '
     def tools:
       [.[] | select(.event == "step_update" and .step_update.step_type == "tool" and (.step_update.state == "DONE" or .step_update.state == "ERROR")) | .step_update];
+    def normalize_tool_name:
+      sub("^(?:mcp__sw__|mcp_sw_|sw:|sw_)"; "") | gsub("__"; ".");
     def eff_name:
       (.tool_info.name // .tool_name // "") as $n |
-      if $n == "call_mcp_tool" then (.tool_info.parameters.Name // .tool_info.parameters.name // $n)
-      else $n end;
+      (if $n == "call_mcp_tool" then (.tool_info.parameters.ToolName // .tool_info.parameters.tool_name // .tool_info.parameters.Name // .tool_info.parameters.name // $n)
+       else $n end) | normalize_tool_name;
     def eff_params:
       (.tool_info.name // .tool_name // "") as $n |
       if $n == "call_mcp_tool" then (.tool_info.parameters.Arguments // .tool_info.parameters.arguments // {})

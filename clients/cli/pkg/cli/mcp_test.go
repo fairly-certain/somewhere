@@ -55,6 +55,14 @@ func newFakeMCP(t *testing.T) *fakeMCP {
 		case "slow":
 			<-r.Context().Done()
 			return
+		case "tools/list":
+			result = map[string]any{
+				"resultType": "complete",
+				"tools": []any{
+					map[string]any{"name": "workspace.read.v1", "description": "Read a file (<path>)."},
+					map[string]any{"name": "view.read", "description": "Read a View."},
+				},
+			}
 		case "tools/call":
 			result = map[string]any{"resultType": "task", "taskId": "op_1", "status": "working", "statusMessage": "op_1 is accepted.", "pollIntervalMs": 1}
 		case "tasks/get":
@@ -468,5 +476,170 @@ func TestRelayMCPUnwrapsSSEProgressAndFinalResponse(t *testing.T) {
 	}
 	if finalMsg["id"] != float64(2) || finalMsg["result"] == nil {
 		t.Fatalf("expected second line to be final id=2 result, got %v", finalMsg)
+	}
+}
+
+func TestMCPServeToolNamesSafeRewritesListAndCall(t *testing.T) {
+	f := newFakeMCP(t)
+	input := rpcLine(1, "tools/list", map[string]any{}) +
+		rpcLine(2, "tools/call", map[string]any{"name": "workspace__read__v1", "arguments": map[string]any{"path": "README.md"}})
+	var stdout, stderr bytes.Buffer
+	command := NewRootCommand(Dependencies{
+		In: strings.NewReader(input), Out: &stdout, ErrOut: &stderr, DaemonSocket: f.socket, IntentDir: t.TempDir(),
+	})
+	command.SetArgs([]string{"mcp", "serve", "--profile", "coding", "--tool-names", "safe"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("mcp serve --tool-names safe failed: %v\n%s", err, stderr.String())
+	}
+
+	var listNames []string
+	var listDesc string
+	for _, rawLine := range strings.Split(strings.TrimSpace(stdout.String()), "\n") {
+		var resp map[string]any
+		if err := json.Unmarshal([]byte(rawLine), &resp); err != nil {
+			t.Fatalf("invalid JSON-RPC line %q: %v", rawLine, err)
+		}
+		if resp["id"] == float64(1) {
+			res := resp["result"].(map[string]any)
+			for _, item := range res["tools"].([]any) {
+				tool := item.(map[string]any)
+				listNames = append(listNames, tool["name"].(string))
+				if tool["name"] == "workspace__read__v1" {
+					listDesc = tool["description"].(string)
+				}
+			}
+		}
+	}
+	if strings.Join(listNames, ",") != "workspace__read__v1,view__read" {
+		t.Fatalf("tools/list names = %v, want [workspace__read__v1 view__read]", listNames)
+	}
+	if listDesc != "Read a file (<path>)." {
+		t.Fatalf("tools/list description altered: %q", listDesc)
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var callHeader, callBodyName string
+	for i, body := range f.bodies {
+		if body["method"] == "tools/call" {
+			callHeader = f.headers[i].Get(contract.MCPHeaderName)
+			callBodyName = body["params"].(map[string]any)["name"].(string)
+		}
+	}
+	if callHeader != "workspace.read.v1" || callBodyName != "workspace.read.v1" {
+		t.Fatalf("tools/call relayed header=%q body.params.name=%q, want workspace.read.v1 for both", callHeader, callBodyName)
+	}
+
+	// Invalid --tool-names mode is refused with SW_MCP_TOOL_NAMES before any request is relayed.
+	f.headers, f.bodies = nil, nil
+	stdout.Reset()
+	command = NewRootCommand(Dependencies{
+		In: strings.NewReader(input), Out: &stdout, ErrOut: &stderr, DaemonSocket: f.socket, IntentDir: t.TempDir(),
+	})
+	command.SetArgs([]string{"mcp", "serve", "--tool-names", "camel"})
+	err := command.Execute()
+	if errorCode(err) != "SW_MCP_TOOL_NAMES" {
+		t.Fatalf("invalid --tool-names returned %v (code %q), want SW_MCP_TOOL_NAMES", err, errorCode(err))
+	}
+	if len(f.headers) != 0 || stdout.Len() != 0 {
+		t.Fatalf("invalid --tool-names relayed %d requests: %s", len(f.headers), stdout.String())
+	}
+}
+
+func TestMCPServeToolNamesAutoDetectsClient(t *testing.T) {
+	cases := []struct {
+		name       string
+		initLine   string
+		mode       string
+		wantNames  string
+		callIn     string
+		wantCalled string
+	}{
+		{
+			name:       "antigravity initialize switches to safe",
+			initLine:   rpcLine(1, "initialize", map[string]any{"clientInfo": map[string]any{"name": "antigravity-cli", "version": "1.0"}}),
+			mode:       "auto",
+			wantNames:  "workspace__read__v1,view__read",
+			callIn:     "workspace__read__v1",
+			wantCalled: "workspace.read.v1",
+		},
+		{
+			name:       "gemini server/discover meta switches to safe",
+			initLine:   `{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"` + contract.MCPRevision + `","io.modelcontextprotocol/clientInfo":{"name":"Gemini-CLI"}}}}` + "\n",
+			mode:       "auto",
+			wantNames:  "workspace__read__v1,view__read",
+			callIn:     "view__read",
+			wantCalled: "view.read",
+		},
+		{
+			name:       "forge keeps dotted names",
+			initLine:   rpcLine(1, "initialize", map[string]any{"clientInfo": map[string]any{"name": "forge"}}),
+			mode:       "auto",
+			wantNames:  "workspace.read.v1,view.read",
+			callIn:     "workspace.read.v1",
+			wantCalled: "workspace.read.v1",
+		},
+		{
+			name:       "opencode keeps dotted names",
+			initLine:   rpcLine(1, "initialize", map[string]any{"clientInfo": map[string]any{"name": "opencode"}}),
+			mode:       "auto",
+			wantNames:  "workspace.read.v1,view.read",
+			callIn:     "workspace.read.v1",
+			wantCalled: "workspace.read.v1",
+		},
+		{
+			name:       "dots mode ignores antigravity clientInfo and never decodes __",
+			initLine:   rpcLine(1, "initialize", map[string]any{"clientInfo": map[string]any{"name": "antigravity-cli"}}),
+			mode:       "dots",
+			wantNames:  "workspace.read.v1,view.read",
+			callIn:     "workspace__read__v1",
+			wantCalled: "workspace__read__v1",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeMCP(t)
+			input := tc.initLine +
+				rpcLine(2, "tools/list", map[string]any{}) +
+				rpcLine(3, "tools/call", map[string]any{"name": tc.callIn, "arguments": map[string]any{}})
+			var stdout, stderr bytes.Buffer
+			command := NewRootCommand(Dependencies{
+				In: strings.NewReader(input), Out: &stdout, ErrOut: &stderr, DaemonSocket: f.socket, IntentDir: t.TempDir(),
+			})
+			command.SetArgs([]string{"mcp", "serve", "--tool-names", tc.mode})
+			if err := command.Execute(); err != nil {
+				t.Fatalf("mcp serve failed: %v\n%s", err, stderr.String())
+			}
+
+			var gotNames []string
+			for _, rawLine := range strings.Split(strings.TrimSpace(stdout.String()), "\n") {
+				var resp map[string]any
+				if err := json.Unmarshal([]byte(rawLine), &resp); err != nil {
+					t.Fatalf("invalid JSON-RPC line %q: %v", rawLine, err)
+				}
+				if resp["id"] == float64(2) {
+					for _, item := range resp["result"].(map[string]any)["tools"].([]any) {
+						gotNames = append(gotNames, item.(map[string]any)["name"].(string))
+					}
+				}
+			}
+			if got := strings.Join(gotNames, ","); got != tc.wantNames {
+				t.Fatalf("tools/list names = %q, want %q", got, tc.wantNames)
+			}
+
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			var gotHeader, gotBody string
+			for i, body := range f.bodies {
+				if body["method"] == "tools/call" {
+					gotHeader = f.headers[i].Get(contract.MCPHeaderName)
+					gotBody = body["params"].(map[string]any)["name"].(string)
+				}
+			}
+			if gotHeader != tc.wantCalled || gotBody != tc.wantCalled {
+				t.Fatalf("tools/call header=%q body=%q, want %q", gotHeader, gotBody, tc.wantCalled)
+			}
+		})
 	}
 }
