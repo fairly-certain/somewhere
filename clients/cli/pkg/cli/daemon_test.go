@@ -61,12 +61,18 @@ func newDaemonHome(t *testing.T, offeredVersion string) *daemonHome {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockets) })
 	keyed := &runner.Keyed{Replies: map[string]runner.KeyedReply{}}
+	// The waits run on a launchdClock: every state the fake daemon and runners answer
+	// changes synchronously inside a request or a command, never with time, so a wait
+	// that runs out (nothing answers as the next build) does so at once instead of
+	// sitting out the real wait.
+	clock := &launchdClock{now: time.Date(2026, 11, 3, 6, 0, 0, 0, time.UTC)}
 	h := &daemonHome{t: t, runner: keyed, offered: offered, setup: daemonSetup{
 		home: home, goos: "linux", uid: 501, run: keyed,
 		self:      func() (string, error) { return filepath.Join(versions, "somewhere"), nil },
 		principal: func() (string, error) { return "owner@host", nil },
 		socket:    filepath.Join(sockets, "sw-api.sock"),
 		poll:      10 * time.Millisecond, wait: 2 * time.Second,
+		now: clock.Now, after: clock.After,
 	}}
 	h.build(offered, offeredVersion)
 	keyed.Replies["systemctl --user is-active swd.socket"] = runner.KeyedReply{Result: runner.Result{Stdout: []byte("inactive\n"), ExitCode: 3}, Err: errors.New("exit status 3")}
@@ -802,7 +808,8 @@ func TestDaemonInstallOnMacOSReplacesTheAgentInOrderAndRetriesABootstrap(t *test
 	if err := os.WriteFile(plist, []byte(older), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h.setup.wait = 50 * time.Millisecond
+	// This wait runs on the real clock, as production's does (nil now and after).
+	h.setup.wait, h.setup.now, h.setup.after = 50*time.Millisecond, nil, nil
 	_, err = h.setup.install(t.Context(), "")
 	if reason(err) != "SW_DAEMON_INSTALL_FAILED" || !strings.Contains(err.Error(), "still holds") {
 		t.Fatalf("a job that never goes: %v", err)

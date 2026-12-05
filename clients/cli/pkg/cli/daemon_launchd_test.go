@@ -55,7 +55,9 @@ func newClockedLaunchd(t *testing.T) (*daemonHome, *fakeLaunchctl, *launchdClock
 	launchctl := &fakeLaunchctl{Keyed: h.runner, plist: plist}
 	clock := &launchdClock{now: time.Date(2026, 11, 25, 21, 0, 0, 0, time.UTC)}
 	h.setup.run, h.setup.now, h.setup.after = launchctl, clock.Now, clock.After
-	h.setup.wait = time.Minute
+	// The production poll: the clock is fake, so a minute's wait at the harness's 10ms
+	// poll would only spin 6,000 times through the same answers.
+	h.setup.wait, h.setup.poll = time.Minute, 250*time.Millisecond
 	if _, err := h.setup.install(t.Context(), ""); err != nil {
 		t.Fatal(err)
 	}
