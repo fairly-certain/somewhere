@@ -95,9 +95,14 @@ func initGitRepoWithRemote(t *testing.T, repoDir string) {
 	runGit(repoDir, "push", "-q", "-u", "origin", "main")
 }
 
+// Each root builds its own guest home, repository and fake daemon, and mutates no package
+// state or environment, so the two run in parallel with each other and with the package's
+// other parallel tests.
 func TestMachineDestroyRefusesDirtyWorkspaceOrStackWithoutForgeEvenWithYes(t *testing.T) {
+	t.Parallel()
 	for _, rootName := range []string{"workspace", "stack"} {
 		t.Run(rootName, func(t *testing.T) {
+			t.Parallel()
 			guestHome := t.TempDir()
 			repoDir := filepath.Join(guestHome, rootName, "app")
 			initGitRepoWithRemote(t, repoDir)
@@ -266,8 +271,13 @@ func runGitInDir(t *testing.T, dir string, args ...string) {
 	}
 }
 
+// Each case builds its own guest home, git repositories and fake daemon, and mutates no
+// package state or environment, so the cases run in parallel with each other and with the
+// package's other parallel tests.
 func TestMachineDestroyFailClosedEdgeCases(t *testing.T) {
+	t.Parallel()
 	t.Run("unpushed commit on non-HEAD branch", func(t *testing.T) {
+		t.Parallel()
 		guestHome := t.TempDir()
 		repoDir := filepath.Join(guestHome, "workspace", "app")
 		initGitRepoWithRemote(t, repoDir)
@@ -293,6 +303,7 @@ func TestMachineDestroyFailClosedEdgeCases(t *testing.T) {
 	})
 
 	t.Run("detached HEAD unpushed commit", func(t *testing.T) {
+		t.Parallel()
 		guestHome := t.TempDir()
 		repoDir := filepath.Join(guestHome, "workspace", "detached")
 		initGitRepoWithRemote(t, repoDir)
@@ -316,6 +327,7 @@ func TestMachineDestroyFailClosedEdgeCases(t *testing.T) {
 	})
 
 	t.Run("local-only repo without remotes", func(t *testing.T) {
+		t.Parallel()
 		guestHome := t.TempDir()
 		repoDir := filepath.Join(guestHome, "workspace", "local-only")
 		if err := os.MkdirAll(repoDir, 0o755); err != nil {
@@ -341,6 +353,7 @@ func TestMachineDestroyFailClosedEdgeCases(t *testing.T) {
 	})
 
 	t.Run("stashed changes on clean repo", func(t *testing.T) {
+		t.Parallel()
 		guestHome := t.TempDir()
 		repoDir := filepath.Join(guestHome, "workspace", "stashed-app")
 		initGitRepoWithRemote(t, repoDir)
@@ -362,6 +375,7 @@ func TestMachineDestroyFailClosedEdgeCases(t *testing.T) {
 	})
 
 	t.Run("loose file beside clean repo", func(t *testing.T) {
+		t.Parallel()
 		guestHome := t.TempDir()
 		initGitRepoWithRemote(t, filepath.Join(guestHome, "workspace", "clean-app"))
 		if err := os.WriteFile(filepath.Join(guestHome, "workspace", "scratch-notes.txt"), []byte("important notes\n"), 0o644); err != nil {
@@ -381,6 +395,7 @@ func TestMachineDestroyFailClosedEdgeCases(t *testing.T) {
 	})
 
 	t.Run("dirty repo 6 directories deep", func(t *testing.T) {
+		t.Parallel()
 		guestHome := t.TempDir()
 		deepRepo := filepath.Join(guestHome, "workspace", "a", "b", "c", "d", "e", "deep-repo")
 		initGitRepoWithRemote(t, deepRepo)
@@ -401,6 +416,7 @@ func TestMachineDestroyFailClosedEdgeCases(t *testing.T) {
 	})
 
 	t.Run("untracked file with status.showUntrackedFiles=no", func(t *testing.T) {
+		t.Parallel()
 		guestHome := t.TempDir()
 		repoDir := filepath.Join(guestHome, "workspace", "hidden-untracked")
 		initGitRepoWithRemote(t, repoDir)
@@ -422,6 +438,7 @@ func TestMachineDestroyFailClosedEdgeCases(t *testing.T) {
 	})
 
 	t.Run("unreadable chmod 000 workspace root fails closed", func(t *testing.T) {
+		t.Parallel()
 		if os.Geteuid() == 0 {
 			t.Skip("root bypasses chmod 000 permission checks")
 		}
@@ -451,6 +468,7 @@ func TestMachineDestroyFailClosedEdgeCases(t *testing.T) {
 	})
 
 	t.Run("unreadable chmod 000 subdirectory inside workspace fails closed", func(t *testing.T) {
+		t.Parallel()
 		if os.Geteuid() == 0 {
 			t.Skip("root bypasses chmod 000 permission checks")
 		}
@@ -481,6 +499,7 @@ func TestMachineDestroyFailClosedEdgeCases(t *testing.T) {
 	})
 
 	t.Run("dirty repo in sibling code root fails closed while dotfiles remain safe", func(t *testing.T) {
+		t.Parallel()
 		guestHome := t.TempDir()
 		// Standard dotfiles alone must still allow empty-guest deletion.
 		if err := os.MkdirAll(filepath.Join(guestHome, ".config", "somewhere"), 0o755); err != nil {
@@ -513,6 +532,7 @@ func TestMachineDestroyFailClosedEdgeCases(t *testing.T) {
 	})
 
 	t.Run("default /workspace/<slug> unsynced files and dirty git repo fail closed", func(t *testing.T) {
+		t.Parallel()
 		guestHome := t.TempDir()
 		slashWorkspace := filepath.Join(t.TempDir(), "workspace-root")
 		slugDir := filepath.Join(slashWorkspace, "my-app")
@@ -556,6 +576,7 @@ func TestMachineDestroyFailClosedEdgeCases(t *testing.T) {
 	})
 
 	t.Run("custom absolute workspace.checkout claim workdir fails closed when dirty or missing", func(t *testing.T) {
+		t.Parallel()
 		guestHome := t.TempDir()
 		slashWorkspace := filepath.Join(t.TempDir(), "empty-workspace")
 		customWorkdir := filepath.Join(t.TempDir(), "srv", "custom-app")
@@ -604,6 +625,7 @@ func TestMachineDestroyFailClosedEdgeCases(t *testing.T) {
 	})
 
 	t.Run("dirty git repo directly at ~/myproj fails closed", func(t *testing.T) {
+		t.Parallel()
 		guestHome := t.TempDir()
 		directRepo := filepath.Join(guestHome, "myproj")
 		initGitRepoWithRemote(t, directRepo)
