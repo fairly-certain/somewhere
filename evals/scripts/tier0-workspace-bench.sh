@@ -121,7 +121,14 @@ now_ms() {
 work=$(mktemp -d "${TMPDIR:-/tmp}/forge-eval-tier0.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
-declare -A step_ms=() p50_ms=() p95_ms=() min_ms=() max_ms=()
+# Per-probe stats are recorded as NDJSON in $stats_file (portable to macOS stock bash 3.2,
+# which lacks associative arrays and mapfile).
+stats_file="$work/probe-stats.jsonl"
+: >"$stats_file"
+record_stat() {
+  jq -cn --arg k "$1" --argjson p50 "$2" --argjson p95 "$3" --argjson min "$4" --argjson max "$5" \
+    '{k: $k, p50: $p50, p95: $p95, min: $min, max: $max}' >>"$stats_file"
+}
 declare -a failures=() skipped=()
 tool_exec_ms=0
 stat_min=0
@@ -132,7 +139,10 @@ stat_max=0
 # Compute nearest-rank min/p50/p95/max from integer millisecond samples.
 compute_stats() {
   local -a sorted=()
-  mapfile -t sorted < <(printf '%s\n' "$@" | sort -n)
+  local _sample
+  while IFS= read -r _sample; do
+    [[ -n "$_sample" ]] && sorted+=("$_sample")
+  done < <(printf '%s\n' "$@" | sort -n)
   local n=${#sorted[@]}
   local idx50=$(( (50 * n + 99) / 100 - 1 ))
   local idx95=$(( (95 * n + 99) / 100 - 1 ))
@@ -158,11 +168,7 @@ run_probe() {
     printf '[dry-run] %s (warmup=%d repeat=%d):' "$name" "$warmups" "$repeats"
     printf ' %q' "$@"
     printf '\n'
-    step_ms[$name]=0
-    p50_ms[$name]=0
-    p95_ms[$name]=0
-    min_ms[$name]=0
-    max_ms[$name]=0
+    record_stat "$name" 0 0 0 0
     return 0
   fi
 
@@ -183,11 +189,7 @@ run_probe() {
     elapsed=$((ended - started))
     if { [[ $expect_fail -eq 0 && $status -ne 0 ]] || [[ $expect_fail -eq 1 && $status -eq 0 ]]; } || ! "$assertion" "$log"; then
       failures+=("$name")
-      step_ms[$name]=$elapsed
-      p50_ms[$name]=$elapsed
-      p95_ms[$name]=$elapsed
-      min_ms[$name]=$elapsed
-      max_ms[$name]=$elapsed
+      record_stat "$name" "$elapsed" "$elapsed" "$elapsed" "$elapsed"
       printf 'FAIL %-22s %6d ms (exit %d, iter %d/%d)\n' "$name" "$elapsed" "$status" "$i" "$total"
       sed -n '1,20p' "$log" | sed 's/^/    /' || true
       return 0
@@ -198,11 +200,7 @@ run_probe() {
   done
 
   compute_stats "${samples[@]}"
-  step_ms[$name]=$stat_p50
-  p50_ms[$name]=$stat_p50
-  p95_ms[$name]=$stat_p95
-  min_ms[$name]=$stat_min
-  max_ms[$name]=$stat_max
+  record_stat "$name" "$stat_p50" "$stat_p95" "$stat_min" "$stat_max"
   tool_exec_ms=$((tool_exec_ms + stat_p50))
   if (( repeats > 1 )); then
     printf 'ok   %-22s p50 %5d ms  p95 %5d ms  (min %d / max %d, n=%d)\n' \
@@ -352,7 +350,10 @@ if [[ -n "$root" ]]; then
     if [[ ${#failures[@]} -gt $failures_before && $transfer_mode == auto ]]; then
       # The bulk seed failed (no tar on the machine, or the call itself): forget that failure
       # and seed file by file, which overwrites anything a partial unpack left.
-      unset 'failures[-1]'
+      if [[ ${#failures[@]} -gt 0 ]]; then
+        unset "failures[$(( ${#failures[@]} - 1 ))]"
+        failures=(${failures[@]+"${failures[@]}"})
+      fi
       echo "note seed:bulk failed; seeding file by file (--transfer-mode auto)"
       bulk_seed_calls=$seed_calls
       seed_per_file
@@ -360,11 +361,8 @@ if [[ -n "$root" ]]; then
     fi
   fi
   setup_ms=$(( $(now_ms) - setup_started ))
-  for k in "${!step_ms[@]}"; do
-    if [[ $k == seed:* ]]; then
-      unset "step_ms[$k]" "p50_ms[$k]" "p95_ms[$k]" "min_ms[$k]" "max_ms[$k]"
-    fi
-  done
+  jq -c 'select(.k | startswith("seed:") | not)' "$stats_file" >"$stats_file.tmp"
+  mv "$stats_file.tmp" "$stats_file"
   tool_exec_ms=0
   read_path="src/shared/cue.ts"
   read_check=has_cue_player
@@ -433,7 +431,7 @@ if [[ -n "$root" ]]; then
   probe_once patch_verify_ok verified_ok -- "$SOMEWHERE_BIN" mcp call workspace.patch.v1 "$good_patch"
   probe verify_suite suite_green -- "$SOMEWHERE_BIN" fs run "$machine" "${scope[@]}" --tail 15 -- \
     node --test --test-reporter=tap test/desks.test.mjs test/shared.test.mjs test/noisy.test.mjs
-  verify_ms=${p50_ms[verify_suite]:-0}
+  verify_ms=$(jq -rs '[.[] | select(.k == "verify_suite") | .p50] | last // 0' "$stats_file")
 else
   skip patch "--repo runs read-only probes"
   verify_ms=0
@@ -448,25 +446,20 @@ wall_ms=$(( $(now_ms) - started_all ))
 passed=true
 [[ ${#failures[@]} -eq 0 ]] || passed=false
 
-steps_json='{}'
-p50_json='{}'
-p95_json='{}'
-min_json='{}'
-max_json='{}'
-for k in "${!step_ms[@]}"; do
-  steps_json=$(jq -c --arg k "$k" --argjson v "${step_ms[$k]}" '. + {($k): $v}' <<<"$steps_json")
-  p50_json=$(jq -c --arg k "$k" --argjson v "${p50_ms[$k]}" '. + {($k): $v}' <<<"$p50_json")
-  p95_json=$(jq -c --arg k "$k" --argjson v "${p95_ms[$k]}" '. + {($k): $v}' <<<"$p95_json")
-  min_json=$(jq -c --arg k "$k" --argjson v "${min_ms[$k]}" '. + {($k): $v}' <<<"$min_json")
-  max_json=$(jq -c --arg k "$k" --argjson v "${max_ms[$k]}" '. + {($k): $v}' <<<"$max_json")
-done
-fail_list=$(printf '%s\n' "${failures[@]:-}" | jq -R . | jq -sc 'map(select(. != ""))')
-skip_list=$(printf '%s\n' "${skipped[@]:-}" | jq -R . | jq -sc 'map(select(. != ""))')
+stats_dedup=$(jq -cs 'reduce .[] as $r ({}; .[$r.k] = $r)' "$stats_file")
+item_count=$(jq -r 'length' <<<"$stats_dedup")
+steps_json=$(jq -c 'map_values(.p50)' <<<"$stats_dedup")
+p50_json=$(jq -c 'map_values(.p50)' <<<"$stats_dedup")
+p95_json=$(jq -c 'map_values(.p95)' <<<"$stats_dedup")
+min_json=$(jq -c 'map_values(.min)' <<<"$stats_dedup")
+max_json=$(jq -c 'map_values(.max)' <<<"$stats_dedup")
+fail_list=$(if [[ ${#failures[@]} -gt 0 ]]; then printf '%s\n' "${failures[@]}" | jq -R . | jq -sc .; else echo '[]'; fi)
+skip_list=$(if [[ ${#skipped[@]} -gt 0 ]]; then printf '%s\n' "${skipped[@]}" | jq -R . | jq -sc .; else echo '[]'; fi)
 
 row=$(jq -cn \
   --arg env "$environment" --arg machine "$machine" --arg date "$(date -u +%Y-%m-%d)" \
   --arg commit "$(git -C "$evals_dir" rev-parse --short HEAD 2>/dev/null || echo unknown)" \
-  --argjson passed "$passed" --argjson wall "$wall_ms" --argjson items "${#step_ms[@]}" \
+  --argjson passed "$passed" --argjson wall "$wall_ms" --argjson items "$item_count" \
   --argjson warmup "$warmup" --argjson repeat "$repeat" \
   --argjson setup "$setup_ms" --argjson exec "$tool_exec_ms" --argjson verify "$verify_ms" \
   --argjson errors "${#failures[@]}" --argjson steps "$steps_json" \

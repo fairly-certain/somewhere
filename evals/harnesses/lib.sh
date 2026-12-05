@@ -280,3 +280,97 @@ opencode_stream_metrics() {
     } | with_entries(select(.value != null))
   ' >"$metrics"
 }
+
+# antigravity_stream_metrics <stream.jsonl> <metrics.json> <answer.md>: derives WorkspaceMetrics
+# (tools/internal/eval/workspace.go) and the final answer from an `agy -p --output-format
+# stream-json` NDJSON transcript. Handles both nested assistant/user message content blocks and
+# top-level tool_use/tool_result events, and falls back to the last assistant text message when
+# a cut/timed-out transcript has no final result event.
+antigravity_stream_metrics() {
+  local stream=$1 metrics=$2 answer=$3
+  json_lines "$stream" | jq -rs '
+    ([.[] | select(.type == "result")] | last | .result // "") as $res |
+    if $res != "" then $res
+    else
+      ([.[] | select(.type == "assistant") |
+        [(.message.content // .content // [])[]? | select(.type == "text") | .text // ""] |
+        join("\n") | select(. != "")] | last) // ""
+    end' >"$answer"
+  json_lines "$stream" | jq -s '
+    def uses:
+      [.[] |
+        if .type == "assistant" then (.message.content // .content // [])[]? | select(.type == "tool_use")
+        elif .type == "tool_use" then .
+        else empty end];
+    def results:
+      [.[] |
+        if .type == "user" then (.message.content // .content // [])[]? | select(.type == "tool_result")
+        elif .type == "tool_result" then .
+        else empty end];
+    def text:
+      (.content // .output // .error // "") |
+      if type == "string" then .
+      elif type == "array" then ([.[]? | .text? // ""] | join("\n"))
+      else tostring end;
+    def extract_first_ms($re):
+      ([scan($re) | .[-1] | tonumber] | first) // 0;
+    def run_or_eval_ms($txt):
+      ($txt | extract_first_ms("\\[(?:ok|failed(?:, exit -?[0-9]+)?), ([0-9]+) ms(?:,|\\])")) as $plain |
+      if $plain > 0 then $plain
+      else ($txt | extract_first_ms("\"duration_ms\":\\s*([0-9]+)"))
+      end;
+    def patch_verify_ms($txt):
+      ($txt | extract_first_ms("\\[verify (?:ok|failed(?:, exit -?[0-9]+)?), ([0-9]+) ms\\]")) as $plain |
+      if $plain > 0 then $plain
+      else ($txt | extract_first_ms("\"verify\":\\{\"duration_ms\":\\s*([0-9]+)"))
+      end;
+    def is_verify_cmd($input):
+      (($input.command // [] | if type == "array" then join(" ") else tostring end) + " " +
+       ($input.steps // [] | map(.command // [] | join(" ")) | join(" ")))
+      | test("--test|\\btest\\b|\\bvitest\\b|\\bjest\\b|\\bpytest\\b|\\bunittest\\b|\\bverify\\b"; "i");
+    (uses) as $uses | (results) as $results |
+    (reduce $uses[] as $u ({}; .[$u.id] = $u)) as $use_by_id |
+    ([$uses[] | select((.name // "") | test("workspace_patch|workspace\\.patch|edit_file|multi_edit|Edit|MultiEdit"))]) as $patches |
+    ([$patches[].id]) as $pids |
+    ([$results[] | select(.is_error == true) | .tool_use_id]) as $errids |
+    ([.[] | select(.type == "result")] | last) as $r |
+    ([
+      $results[] |
+      ($use_by_id[.tool_use_id] // {}) as $u |
+      (text) as $txt |
+      if ($u.name // "" | test("workspace_patch|workspace\\.patch")) then
+        (patch_verify_ms($txt)) as $ms | {tool: $ms, verify: $ms}
+      elif ($u.name // "" | test("workspace_run|workspace\\.run")) then
+        (run_or_eval_ms($txt)) as $ms |
+        {tool: $ms, verify: (if is_verify_cmd($u.input // {}) then $ms else 0 end)}
+      elif ($u.name // "" | test("workspace_eval|workspace\\.eval")) then
+        (run_or_eval_ms($txt)) as $ms | {tool: $ms, verify: 0}
+      else
+        {tool: 0, verify: 0}
+      end
+    ]) as $timings |
+    ([$timings[].tool] | add // 0) as $tool_ms |
+    ([$timings[].verify] | add // 0) as $verify_ms |
+    ($patches | length) as $pa |
+    ([$pids[] | select(. as $id | $errids | index($id) | not)] | length) as $pft |
+    (if (($r.duration_api_ms // 0) > 0) then ($r.duration_api_ms | round)
+     elif (($r.duration_ms // 0) > 0) then ([($r.duration_ms - $tool_ms), 0] | max | round)
+     else null end) as $llm_ms |
+    {
+      tool_exec_ms: (if $tool_ms > 0 then $tool_ms else null end),
+      verify_wall_ms: (if $verify_ms > 0 then $verify_ms else null end),
+      llm_thinking_ms: $llm_ms,
+      tool_error_count: ($errids | length),
+      spill_to_disk_count: ([$results[] | select(text | test("(saved|written|spilled) to .*(tool-results|\\.txt|\\.json)|Output too large"; "i"))] | length),
+      jq_unpack_count: ([$uses[] | select(((.name // "") | test("^(run_command|Bash|bash|shell)$")) and (((.input.command // .input.CommandLine // "") | tostring) | test("\\bjq\\b")))] | length),
+      patch_attempts: $pa,
+      patch_first_try_count: $pft,
+      patch_first_try_rate: (if $pa > 0 then (($pft / $pa) * 1000 | round / 1000) else null end),
+      tokens_in: (if $r.usage != null then (($r.usage.input_tokens // 0) + ($r.usage.cache_creation_input_tokens // 0)) else null end),
+      tokens_cached: ($r.usage.cache_read_input_tokens // null),
+      tokens_out: (if $r.usage != null and (($r.usage.output_tokens != null) or ($r.usage.reasoning_tokens != null)) then (($r.usage.output_tokens // 0) + ($r.usage.reasoning_tokens // 0)) else null end),
+      estimated_usd: ($r.total_cost_usd // null),
+      items: (($uses | length) + ([.[] | select(.type == "assistant")] | length))
+    } | with_entries(select(.value != null))
+  ' >"$metrics"
+}

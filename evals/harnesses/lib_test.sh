@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Hermetic self-tests for evals/harnesses/{lib,claude-mcp,opencode-mcp,host-baseline}.sh.
+# Hermetic self-tests for evals/harnesses/{lib,claude-mcp,opencode-mcp,antigravity-mcp,host-baseline}.sh.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -175,5 +175,84 @@ jq -e '.model == "some/model" and .variant == "medium" and .exit_status == 3 and
 jq -e '.tokens_in == 10 and .tokens_out == 5 and .tokens_cached == 3 and .items == 1' "$tmp/oc-run/metrics.json" >/dev/null \
   || { echo "FAIL: opencode-mcp metrics.json from a cut transcript:" >&2; cat "$tmp/oc-run/metrics.json" >&2; exit 1; }
 [[ "$(cat "$tmp/oc-run/answer.md")" == "All done." ]] || { echo "FAIL: opencode-mcp answer.md from a cut transcript" >&2; exit 1; }
+
+# 10. antigravity_stream_metrics on an agy stream-json transcript: server timings, patch first-try
+#     rate, spill detection, token counts, cost, and answer extraction (including cut fallback).
+cat >"$tmp/agy.jsonl" <<'JSONL'
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a1","name":"mcp_sw_workspace_eval_v1","input":{"code":"return 1"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a1","is_error":false,"content":"op_1 succeeded\n[ok, 40 ms]\n--- result ---\n1"}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a2","name":"mcp_sw_workspace_patch_v1","input":{"edits":[]}},{"type":"tool_use","id":"a3","name":"mcp_sw_workspace_patch_v1","input":{"edits":[]}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a2","is_error":true,"content":"stale_digest"},{"type":"tool_result","tool_use_id":"a3","is_error":false,"content":"op_3 succeeded\n[applied]\n[verify ok, 110 ms]"}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a4","name":"mcp_sw_workspace_run_v1","input":{"command":["node","--test","test/*.test.mjs"]}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a4","is_error":false,"content":"op_4 succeeded\n[ok, 90 ms]\nOutput too large; saved to /tmp/tool-results/out.txt"}]}}
+{"type":"result","duration_ms":5000,"duration_api_ms":4200,"total_cost_usd":0.18,"usage":{"input_tokens":20,"cache_creation_input_tokens":800,"cache_read_input_tokens":3000,"output_tokens":250},"result":"hydrogen done"}
+JSONL
+
+antigravity_stream_metrics "$tmp/agy.jsonl" "$tmp/agy.metrics.json" "$tmp/agy.answer.md"
+jq -e '
+  .tool_exec_ms == 240
+  and .verify_wall_ms == 200
+  and .llm_thinking_ms == 4200
+  and .patch_attempts == 2
+  and .patch_first_try_count == 1
+  and .patch_first_try_rate == 0.5
+  and .tool_error_count == 1
+  and .spill_to_disk_count == 1
+  and .jq_unpack_count == 0
+  and .tokens_in == 820
+  and .tokens_cached == 3000
+  and .tokens_out == 250
+  and .estimated_usd == 0.18
+  and .items == 7
+' "$tmp/agy.metrics.json" >/dev/null || { echo "FAIL: antigravity metrics mismatch:" >&2; cat "$tmp/agy.metrics.json" >&2; exit 1; }
+[[ "$(cat "$tmp/agy.answer.md")" == "hydrogen done" ]] || { echo "FAIL: antigravity answer mismatch" >&2; exit 1; }
+
+# 11. antigravity-mcp.sh --smoke checks its programs and runs nothing.
+AGY=true SOMEWHERE_BIN=true "$here/antigravity-mcp.sh" --smoke >/dev/null || { echo "FAIL: antigravity-mcp --smoke with programs present" >&2; exit 1; }
+if AGY="$tmp/no-such-agy" "$here/antigravity-mcp.sh" --smoke 2>/dev/null; then
+  echo "FAIL: antigravity-mcp --smoke passed without agy" >&2; exit 1
+fi
+
+# 12. antigravity-mcp.sh --dry-run isolates GEMINI_HOME, writes mcp_config.json + settings.json,
+#     defaults to gemini-4-hydrogen-high, and runs nothing.
+printf '#!/bin/sh\ntouch "%s/agy-ran"\n' "$tmp" >"$tmp/fake-agy"
+chmod +x "$tmp/fake-agy"
+agy_dry=$(AGY="$tmp/fake-agy" "$here/antigravity-mcp.sh" --task "$task_dir" --machine firecracker/test --root forge-eval/t --out "$tmp/agy-dry" --dry-run)
+[[ ! -e "$tmp/agy-ran" && ! -e "$tmp/agy-dry/transcript.jsonl" ]] || { echo "FAIL: antigravity-mcp --dry-run ran the agent" >&2; exit 1; }
+for want in "[dry-run]" "GEMINI_HOME=$tmp/agy-dry/gemini-home" "--model gemini-4-hydrogen-high" \
+  "--output-format stream-json" "--mode auto" "--dangerously-skip-permissions" "--disable-slash-commands" \
+  "--settings $tmp/agy-dry/settings.json" "cd $tmp/agy-dry/agy-work"; do
+  [[ "$agy_dry" == *"$want"* ]] || { echo "FAIL: antigravity-mcp --dry-run is missing '$want': $agy_dry" >&2; exit 1; }
+done
+jq -e '
+  (.mcpServers | keys) == ["sw"]
+  and .mcpServers.sw.args == ["mcp", "serve", "--profile", "coding"]
+' "$tmp/agy-dry/gemini-home/config/mcp_config.json" >/dev/null || { echo "FAIL: antigravity-mcp mcp_config.json mismatch:" >&2; cat "$tmp/agy-dry/gemini-home/config/mcp_config.json" >&2; exit 1; }
+jq -e '
+  (.disabledTools | index("run_command")) != null
+  and (.disabledTools | index("read_file")) != null
+  and (.disabledTools | index("edit_file")) != null
+' "$tmp/agy-dry/settings.json" >/dev/null || { echo "FAIL: antigravity-mcp settings.json missing disabledTools:" >&2; cat "$tmp/agy-dry/settings.json" >&2; exit 1; }
+[[ -z "$(ls -A "$tmp/agy-dry/agy-work")" ]] || { echo "FAIL: antigravity-mcp working directory is not empty" >&2; exit 1; }
+
+# 13. A real run of antigravity-mcp.sh against a fake agy whose transcript ends in a cut line:
+#     falls back to last assistant text for answer.md, writes meta.json/metrics.json, and exits
+#     with the agent's status.
+cat >"$tmp/fake-agy-run" <<'FAKE'
+#!/bin/sh
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Partial hydrogen answer."}]}}'
+printf '{"type":"result","duration_ms":2000'
+exit 4
+FAKE
+chmod +x "$tmp/fake-agy-run"
+agy_status=0
+AGY="$tmp/fake-agy-run" "$here/antigravity-mcp.sh" --task "$task_dir" --machine firecracker/test --root forge-eval/t \
+  --out "$tmp/agy-run" --model gemini-4-hydrogen-medium >/dev/null 2>&1 || agy_status=$?
+[[ $agy_status -eq 4 ]] || { echo "FAIL: antigravity-mcp exit status $agy_status is not the agent's 4" >&2; exit 1; }
+jq -e '.model == "gemini-4-hydrogen-medium" and .exit_status == 4 and .harness == "antigravity-mcp" and .surface == "mcp"' "$tmp/agy-run/meta.json" >/dev/null \
+  || { echo "FAIL: antigravity-mcp meta.json mismatch:" >&2; cat "$tmp/agy-run/meta.json" >&2; exit 1; }
+jq -e '.items == 1 and .tool_error_count == 0' "$tmp/agy-run/metrics.json" >/dev/null \
+  || { echo "FAIL: antigravity-mcp metrics.json mismatch:" >&2; cat "$tmp/agy-run/metrics.json" >&2; exit 1; }
+[[ "$(cat "$tmp/agy-run/answer.md")" == "Partial hydrogen answer." ]] || { echo "FAIL: antigravity-mcp answer.md fallback mismatch:" >&2; cat "$tmp/agy-run/answer.md" >&2; exit 1; }
 
 echo "harnesses/lib_test.sh: OK"

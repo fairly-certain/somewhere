@@ -118,7 +118,10 @@ bulk_seed() {
   [[ -d "$src" ]] || { echo "bulk_seed: no directory $src" >&2; return 2; }
 
   local -a excludes=()
-  mapfile -t excludes < <(_bulk_exclude_args "$@")
+  local _exclude
+  while IFS= read -r _exclude; do
+    [[ -n "$_exclude" ]] && excludes+=("$_exclude")
+  done < <(_bulk_exclude_args "$@")
   local tmp status=0
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/sw-bulk-seed.XXXXXX") || return 1
   # COPYFILE_DISABLE keeps macOS tar from adding ._ resource-fork members.
@@ -147,7 +150,7 @@ bulk_seed() {
         "$src" "$machine" "$root" "${#payload}" "${#chunks[@]}" "${SOMEWHERE_BIN:-sw}"
     else
       bulk_calls=1
-      _bulk_sw fs run "$machine" -- sh -c "$_bulk_seed_argv_script" sw-bulk-seed "$root" "${chunks[@]}" >/dev/null || status=$?
+      _bulk_sw fs run "$machine" -- sh -c "$_bulk_seed_argv_script" sw-bulk-seed "$root" ${chunks[@]+"${chunks[@]}"} >/dev/null || status=$?
       if [[ $status -ne 0 && $status -ne $BULK_UNSUPPORTED ]]; then
         # A provider with a smaller command limit than EVAL_BULK_ARGV_MAX_BYTES fails here.
         echo "bulk_seed: the one-call seed of ${#payload} base64 bytes failed (status $status); sending the archive as a file" >&2
@@ -218,9 +221,12 @@ bulk_readback() {
   _bulk_host_ready || return "$BULK_UNSUPPORTED"
 
   local -a excludes=()
+  local _exclude
   # ./.sw-bulk-* names this library's own transfer files at the top of the root only, as
   # the per-file listing in run-task.sh does.
-  mapfile -t excludes < <(_bulk_exclude_args './.sw-bulk-*' "$@")
+  while IFS= read -r _exclude; do
+    [[ -n "$_exclude" ]] && excludes+=("$_exclude")
+  done < <(_bulk_exclude_args './.sw-bulk-*' "$@")
   if [[ ${BULK_DRY_RUN:-0} -eq 1 ]]; then
     bulk_strategy="bulk"
     printf '[dry-run] bulk read-back %s:~/%s -> %s: one %s fs run to pack, one fs read of the archive\n' \
@@ -232,7 +238,7 @@ bulk_readback() {
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/sw-bulk-readback.XXXXXX") || return 1
   bulk_strategy="bulk"
   bulk_calls=1
-  _bulk_sw fs run "$machine" --root "$root" -- sh -c "$_bulk_readback_script" sw-bulk-readback "${excludes[@]}" >/dev/null || status=$?
+  _bulk_sw fs run "$machine" --root "$root" -- sh -c "$_bulk_readback_script" sw-bulk-readback ${excludes[@]+"${excludes[@]}"} >/dev/null || status=$?
   if [[ $status -eq 0 ]]; then
     bulk_calls=2
     _bulk_sw fs read "$machine" .sw-bulk-readback.b64 --root "$root" >"$tmp/readback.b64" || status=$?

@@ -8,6 +8,7 @@ it. An adapter never grades and never writes a scorecard row.
 | --- | --- | --- | --- |
 | `claude-mcp.sh` | Claude Code (`claude -p`), `claude-opus-5-5` by default | `mcp` | `sw mcp serve`, with only the `mcp__sw__workspace_*` tools allowed |
 | `opencode-mcp.sh` | OpenCode (`opencode run`), `opencode-go/deepseek-v4.1-flash` at variant `high` by default | `mcp` | `sw mcp serve`, with every tool denied but `sw_*` and the global OpenCode config replaced |
+| `antigravity-mcp.sh` | Antigravity CLI (`agy -p`), `gemini-4-hydrogen-high` by default | `mcp` | `sw mcp serve`, with `GEMINI_HOME` isolated to the run directory and built-in host tools disabled via `--settings` |
 | `antigravity-cli.sh` | Antigravity, `gemini-4-neon` by default | `cli` | `sw fs <verb> <machine> --root <dir>` |
 | `host-baseline.sh` | Claude Code on a local copy | `host` | native Read, Edit, Grep and Bash: the Direct Host ceiling |
 
@@ -51,6 +52,8 @@ starts in an empty `opencode-work/`. Provider auth stays in OpenCode's data dire
 `OPENCODE_VARIANT` to change the reasoning variant, or to empty for the model's default.
 `opencode_stream_metrics` reads the same `metrics.json` keys from its JSONL stream; its comment
 says how tokens, cost and `llm_thinking_ms` are counted.
+
+`antigravity-mcp.sh` runs `agy -p --model <model> --output-format stream-json --mode auto --dangerously-skip-permissions --disable-slash-commands --settings <run-dir>/settings.json` inside an empty `<run-dir>/agy-work` directory with `GEMINI_HOME=<run-dir>/gemini-home`. Its per-run `gemini-home/config/mcp_config.json` registers only the `sw` stdio MCP server (`sw mcp serve --profile $MCP_PROFILE`), and `settings.json` disables built-in host filesystem, shell, web, and subagent tools. `antigravity_stream_metrics` derives `metrics.json` and `answer.md` from `transcript.jsonl`.
 
 The Antigravity CLI's flags change between builds, and some builds open the desktop app on
 any flag, so `antigravity-cli.sh` never probes it. Its invocation is the template in
