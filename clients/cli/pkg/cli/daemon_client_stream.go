@@ -140,6 +140,10 @@ func (c daemonClient) follow(ctx context.Context, id, authority string, entry fu
 	return c.followFrom(ctx, id, authority, &after, entry)
 }
 
+// followReconnectWait is how long followFrom waits before it opens a stream again after the
+// daemon stopped answering. Tests may shorten it and restore it via t.Cleanup.
+var followReconnectWait = 200 * time.Millisecond
+
 // followFrom keeps the last delivered cursor when a caller suspends the stream to answer an ask.
 func (c daemonClient) followFrom(ctx context.Context, id, authority string, after *string, entry func(kind string, data json.RawMessage) error) (contract.Operation, error) {
 	lost := time.Time{}
@@ -189,7 +193,7 @@ func (c daemonClient) followFrom(ctx context.Context, id, authority string, afte
 		select {
 		case <-ctx.Done():
 			return contract.Operation{}, ctx.Err()
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(followReconnectWait):
 		}
 		if now, authErr := c.freshAuthority(ctx); authErr == nil && now != authority {
 			return contract.Operation{}, errReconciliationRequired(id, authority, now).WithOperation(id)

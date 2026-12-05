@@ -847,6 +847,10 @@ func TestTheTerminalPromptOffersAlwaysWithTheApprovalItSaves(t *testing.T) {
 // once the daemon answers; the restarted daemon's resnapshot sends the client to the
 // Operation record, which has settled.
 func TestAFollowSurvivesTheDaemonClosingTheStream(t *testing.T) {
+	// The fake answers again at once; reopen the stream without the production 200ms wait.
+	wait := followReconnectWait
+	followReconnectWait = 5 * time.Millisecond
+	t.Cleanup(func() { followReconnectWait = wait })
 	f := newFakeForged(t)
 	f.dropStream = true
 	stdout, _, err := f.run(t, "fleet", "wake", "int-9313", "--no-color")
