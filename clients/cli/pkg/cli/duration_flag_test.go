@@ -29,7 +29,7 @@ func TestParseDurationSeconds(t *testing.T) {
 		{" 45s ", 45},
 	}
 	for _, tc := range valid {
-		got, err := parseDurationSeconds(tc.in)
+		got, err := parseDurationSeconds(tc.in, false)
 		if err != nil {
 			t.Fatalf("parseDurationSeconds(%q) unexpected error: %v", tc.in, err)
 		}
@@ -45,8 +45,33 @@ func TestParseDurationSeconds(t *testing.T) {
 		"9999999999999999999999999999s",
 	}
 	for _, raw := range invalid {
-		if _, err := parseDurationSeconds(raw); err == nil {
+		if _, err := parseDurationSeconds(raw, false); err == nil {
 			t.Fatalf("parseDurationSeconds(%q) expected error, got nil", raw)
+		}
+	}
+}
+
+// TestDurationSecondsFlagKeepsAnIntVarsReadingOfNegatives pins that converting a flag
+// changed its syntax and nothing else: where an IntVar parsed a negative and left the
+// command's range check to refuse it under its own code, the duration flag does too.
+func TestDurationSecondsFlagKeepsAnIntVarsReadingOfNegatives(t *testing.T) {
+	for raw, want := range map[string]int{
+		"-5": -5, "-5s": -5, "-500ms": -1, "-1500ms": -2, "-1m": -60,
+		// The most negative duration has no positive counterpart to round through.
+		"-9223372036854775808ns": -9223372037,
+	} {
+		got, err := parseDurationSeconds(raw, true)
+		if err != nil || got != want {
+			t.Fatalf("parseDurationSeconds(%q, allowNegative) = %d, %v; want %d", raw, got, err, want)
+		}
+		lenient := newDurationSecondsFlag(0, "")
+		if err := lenient.Set(raw); err != nil || lenient.seconds() != want {
+			t.Fatalf("lenient Set(%q) = %d, %v; want %d", raw, lenient.seconds(), err, want)
+		}
+		strict := newDurationSecondsFlag(7, "SW_FS_RUN_INVALID")
+		var typed *clierror.Error
+		if err := strict.Set(raw); !errors.As(err, &typed) || typed.Code != "SW_FS_RUN_INVALID" || strict.seconds() != 7 {
+			t.Fatalf("strict Set(%q) = %d, %v; want SW_FS_RUN_INVALID and the default kept", raw, strict.seconds(), err)
 		}
 	}
 }
@@ -216,16 +241,49 @@ func TestFSEvalTimeoutAcceptsDurationAndSeconds(t *testing.T) {
 	}
 }
 
-func TestMachineCPRejectsNegativeDuration(t *testing.T) {
+func TestBoundedTimeoutFlagsKeepTheirRangeErrorCodes(t *testing.T) {
 	src := t.TempDir() + "/small.txt"
 	if err := os.WriteFile(src, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	f := startExecFakeDaemon(t)
-	if _, _, err := f.run("", "machine", "cp", "--timeout", "-5s", src, "9054:/tmp/small.txt"); err == nil {
-		t.Fatal("machine cp --timeout -5s: expected an error")
+	for _, tc := range []struct {
+		code string
+		args []string
+	}{
+		{"SW_CP_TIMEOUT_INVALID", []string{"machine", "cp", src, "9054:/tmp/small.txt"}},
+		{"SW_MACHINE_WAIT_TIMEOUT_INVALID", []string{"machine", "wait", "9054"}},
+		{"SW_FS_SYNC_INVALID", []string{"fs", "sync", "9054", src, "/tmp/dest"}},
+	} {
+		// Out of range as an integer and as a duration, below and above, and zero when
+		// it is set: each is the command's own typed refusal, as it was with an IntVar.
+		for _, value := range []string{"-5", "-5s", "0", "0s", "86401", "24h1s", "100000h"} {
+			f := startExecFakeDaemon(t)
+			args := append(append([]string{}, tc.args...), "--timeout", value)
+			_, _, err := f.run("", args...)
+			if errorCode(err) != tc.code {
+				t.Fatalf("%s --timeout %s: error = %v, want %s", strings.Join(tc.args[:2], " "), value, err, tc.code)
+			}
+			if len(f.sent) != 0 {
+				t.Fatalf("%s --timeout %s reached the daemon %d times before it was refused", strings.Join(tc.args[:2], " "), value, len(f.sent))
+			}
+		}
 	}
-	if len(f.sent) != 0 {
-		t.Fatalf("machine cp --timeout -5s must fail before contacting daemon, got %d calls", len(f.sent))
+}
+
+// TestUnboundedTimeoutFlagsIgnoreANegativeAsBefore pins the other half: a flag whose
+// command never range-checked it sends no timeout for a negative, as its IntVar did.
+func TestUnboundedTimeoutFlagsIgnoreANegativeAsBefore(t *testing.T) {
+	for _, value := range []string{"-5", "-5s"} {
+		f := startExecFakeDaemon(t)
+		f.execHandler = func(map[string]any) (int, string, string, *contract.ErrorDetail) { return 0, "", "", nil }
+		if _, _, err := f.run("", "exec", "9054", "--timeout", value, "--", "echo", "ok"); err != nil {
+			t.Fatalf("exec --timeout %s: %v", value, err)
+		}
+		if len(f.sent) != 1 {
+			t.Fatalf("exec --timeout %s: %d intents, want 1", value, len(f.sent))
+		}
+		if got, sent := f.sent[0].Arguments["timeout_seconds"]; sent {
+			t.Fatalf("exec --timeout %s sent timeout_seconds=%v", value, got)
+		}
 	}
 }

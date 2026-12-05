@@ -210,7 +210,7 @@ type fsSyncRecord struct {
 func newFSSyncCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	var repoName, rootDir string
 	var excludes []string
-	var timeoutSeconds int
+	timeoutFlag := newDurationSecondsFlag(0, "")
 	var dryRun bool
 	command := &cobra.Command{
 		Use:   "sync <machine> <local-path>... <guest-dir>",
@@ -233,6 +233,7 @@ func newFSSyncCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 		Args: cobra.MinimumNArgs(3),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			start := time.Now()
+			timeoutSeconds := timeoutFlag.seconds()
 			if cmd.Flags().Changed("timeout") && (timeoutSeconds < 1 || timeoutSeconds > maxMachineCPTimeoutSeconds) {
 				return clierror.New("SW_FS_SYNC_INVALID",
 					fmt.Sprintf("--timeout %d must be between 1 and %d seconds", timeoutSeconds, maxMachineCPTimeoutSeconds))
@@ -314,7 +315,7 @@ func newFSSyncCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 	command.Flags().StringVar(&repoName, "repo", "", "Resolve a relative <guest-dir> inside a manifest repository or a relative path under ~/stack")
 	command.Flags().StringVar(&rootDir, "root", "", "Resolve a relative <guest-dir> inside a directory under ~ (e.g. ~/work or eval-bench/turn8)")
 	command.Flags().StringArrayVar(&excludes, "exclude", nil, "Skip entries whose relative path or basename matches this glob (repeatable)")
-	command.Flags().IntVar(&timeoutSeconds, "timeout", 0, fmt.Sprintf("Per-call guest timeout in seconds (default %d)", defaultMachineCPTimeoutSeconds))
+	command.Flags().Var(timeoutFlag, "timeout", fmt.Sprintf("Per-call guest timeout in seconds or a Go duration (e.g. 10m; 1..=%d; defaults to %d)", maxMachineCPTimeoutSeconds, defaultMachineCPTimeoutSeconds))
 	command.Flags().BoolVar(&dryRun, "dry-run", false, "Print the files and sizes that would be sent without contacting the machine")
 	return command
 }

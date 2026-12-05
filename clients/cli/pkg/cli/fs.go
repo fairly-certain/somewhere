@@ -1074,7 +1074,7 @@ func parseRunStepSpec(spec string) ([]string, error) {
 // returning SW_FS_RUN_INVALID for a malformed value. The parsing and rounding
 // logic is shared with durationSecondsFlag via parseDurationSeconds.
 func parseFSRunTimeoutSeconds(raw string) (int, error) {
-	secs, err := parseDurationSeconds(raw)
+	secs, err := parseDurationSeconds(raw, false)
 	if err != nil {
 		return 0, clierror.New("SW_FS_RUN_INVALID", err.Error())
 	}
