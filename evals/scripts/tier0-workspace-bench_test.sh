@@ -77,6 +77,23 @@ case "$sub1 $sub2" in
         echo '{"ecosystems":["node"]}'
         exit 0
         ;;
+      workspace.read.v1)
+        # One item per requested path, with the sha256 of the fixture file of that name.
+        # FAKE_SW_CROSSWIRE=1 answers every path with the first path's bytes, as a provider
+        # whose batched reads cross over does.
+        fixture_dir="${FAKE_SW_FIXTURE:?}"
+        first=""
+        items="[]"
+        while IFS= read -r path; do
+          [[ -n "$first" ]] || first=$path
+          source_path=$path
+          [[ "${FAKE_SW_CROSSWIRE:-0}" == "1" ]] && source_path=$first
+          sha=$(sha256sum "$fixture_dir/$source_path" | cut -d' ' -f1)
+          items=$(jq -c --arg p "$path" --arg s "sha256:$sha" '. + [{path: $p, sha256: $s}]' <<<"$items")
+        done < <(jq -r '.items[].path' <<<"$payload")
+        jq -cn --argjson items "$items" '{content: [{type: "text", text: "Read files"}], structuredContent: {items: $items}}'
+        exit 0
+        ;;
       workspace.patch.v1)
         if [[ "$payload" == *"Math.round"* ]]; then
           echo '{"applied":false,"reverted":true}'
@@ -156,6 +173,7 @@ fail() {
 
 fake_sw="$tmp_root/sw"
 make_fake_sw "$fake_sw"
+export FAKE_SW_FIXTURE="$script_dir/../fixtures/ts-desk-app"
 
 # Case 1: Default --out writes outside repo under XDG_STATE_HOME, runs warmup=1 + repeat=3,
 # records step_ms/p50_ms/p95_ms/min_ms/max_ms, and includes mcp_discover.
@@ -170,7 +188,7 @@ if XDG_STATE_HOME="$case1/state" SOMEWHERE_BIN="$fake_sw" FAKE_SW_LOG="$case1/ca
       and .passed == true
       and .warmup == 1
       and .repeat == 3
-      and (.step_ms | has("mcp_discover") and has("mcp_sse_progress") and has("read") and has("patch_verify_ok"))
+      and (.step_ms | has("mcp_discover") and has("mcp_sse_progress") and has("read") and has("read_many") and has("patch_verify_ok"))
       and (.p50_ms | has("mcp_discover") and has("mcp_sse_progress") and has("read"))
       and (.p95_ms | has("mcp_discover") and has("mcp_sse_progress") and has("read"))
       and (.min_ms | has("mcp_discover") and has("mcp_sse_progress") and has("read"))
@@ -356,6 +374,20 @@ if [[ "$status" -eq 2 && ! -s "$tmp_root/case11.log" ]]; then
   pass "an unknown --transfer-mode exits 2 without calling the machine"
 else
   fail "case11 expected exit 2 (status=$status)"
+fi
+
+# Case 12: a batched read that answers with another file's bytes fails read_many and the bench.
+case12="$tmp_root/case12"
+mkdir -p "$case12"
+status=0
+SOMEWHERE_BIN="$fake_sw" FAKE_SW_LOG="$case12/calls.log" FAKE_SW_CROSSWIRE=1 \
+  "$bench" --machine fake/m12 --warmup 0 --repeat 1 --out "$case12/out.jsonl" >"$case12/stdout.log" 2>&1 || status=$?
+if [[ "$status" -ne 0 ]] && jq -e '.passed == false and (.notes | contains("failed read_many"))
+    and (.notes | contains("outline") | not)' "$case12/out.jsonl" >/dev/null; then
+  pass "a batched read that returns another file's bytes fails read_many"
+else
+  cat "$case12/stdout.log" >&2
+  fail "case12 expected a recorded read_many failure (status=$status)"
 fi
 
 echo "tier0-workspace-bench_test: $passed passed, $failed failed"

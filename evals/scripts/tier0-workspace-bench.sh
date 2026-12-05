@@ -23,7 +23,10 @@
 # mcp_discover (server/discover + tools/list --profile coding), mcp_sse_progress (server/discover
 # + tools/call view.read with progressToken ensuring clean NDJSON without raw SSE framing),
 # capsule (workspace.capsule.v1
-# when the daemon has it), outline, read, search, eval in JavaScript and Python, eval rollback
+# when the daemon has it), outline, read, read_many (one workspace.read.v1 call for the six
+# desk files, each returned sha256 checked against the fixture's own bytes, which catches a
+# provider that answers a batched read with another file's content), search, eval in
+# JavaScript and Python, eval rollback
 # of a throwing --write script, run --parallel with three distinct step outputs, patch with a
 # failing verify and revert_on_verify_failure, patch with a passing verify (single-shot), and
 # the fixture's whole suite.
@@ -52,7 +55,7 @@ probe_pattern="import"
 transfer_mode=${EVAL_TRANSFER_MODE:-auto}
 
 usage() {
-  sed -n '2,33p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,35p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   exit "${1:-2}"
 }
 
@@ -257,6 +260,26 @@ has_mcp_sse_progress() {
   ' "$1" >/dev/null 2>&1
 }
 has_desks() { grep -q 'createReturnsDesk' "$1"; }
+# The six desk files a single workspace.read.v1 call asks for in the read_many probe.
+read_many_paths=(src/desks/identify.ts src/desks/issues.ts src/desks/removal.ts
+  src/desks/returns.ts src/desks/staff.ts src/desks/stock.ts)
+host_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 "$1" | cut -d' ' -f1
+  fi
+}
+# read_many_consistent <log>: every requested path came back with the sha256 of the fixture
+# file of that name. A batched read that returns another file's bytes fails here.
+read_many_consistent() {
+  local path want got
+  for path in "${read_many_paths[@]}"; do
+    want=$(host_sha256 "$fixture/$path")
+    got=$(jq -r --arg p "$path" '[.structuredContent.items[]? | select(.path == $p) | .sha256][0] // ""' "$1" 2>/dev/null) || return 1
+    [[ "${got#sha256:}" == "$want" ]] || return 1
+  done
+}
 has_cue_player() { grep -q 'createCuePlayer' "$1"; }
 has_six_desk_hits() { [[ $(grep -c 'src/desks/' "$1") -ge 6 ]]; }
 has_six() { grep -Eq '(^|[^0-9])6([^0-9]|$)' "$1"; }
@@ -342,6 +365,8 @@ fi
 if [[ -n "$root" ]]; then
   probe outline has_desks -- "$SOMEWHERE_BIN" fs outline "$machine" src "${scope[@]}" --exclude-tests
   probe read "$read_check" -- "$SOMEWHERE_BIN" fs read "$machine" "$read_path" "${scope[@]}"
+  read_many_json=$(jq -cn --argjson s "$scope_json" '$s + {items: [$ARGS.positional[] | {path: .}]}' --args "${read_many_paths[@]}")
+  probe read_many read_many_consistent -- "$SOMEWHERE_BIN" mcp call workspace.read.v1 "$read_many_json"
   probe search has_six_desk_hits -- "$SOMEWHERE_BIN" fs search "$machine" createSession "${scope[@]}" -F --path src/desks
   probe eval_js has_six -- "$SOMEWHERE_BIN" fs eval "$machine" "${scope[@]}" \
     --code "return ws.list('src/desks', { ext: ['ts'] }).length;"
