@@ -994,12 +994,22 @@ fn every_crate_root_allows_the_bans_in_tests() -> Result<()> {
 /// The packages, each with its enabled features, in a composition root's normal graph with
 /// its default features, as `cargo tree` resolves it for that package alone.
 fn root_graph(ws: &Workspace, root: &str, features: &[&str]) -> Result<Vec<(String, Vec<String>)>> {
+    graph(ws, root, features, "normal")
+}
+
+/// The packages, each with its enabled features, that `root`'s `edges` reach with
+/// `features`, as `cargo tree` resolves them for that package alone.
+fn graph(
+    ws: &Workspace,
+    root: &str,
+    features: &[&str],
+    edges: &str,
+) -> Result<Vec<(String, Vec<String>)>> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut command = Command::new(cargo);
     command
         .args([
-            "tree", "-p", root, "-e", "normal", "--prefix", "none", "--format", "{p}|{f}",
-            "--locked",
+            "tree", "-p", root, "-e", edges, "--prefix", "none", "--format", "{p}|{f}", "--locked",
         ])
         .arg("--manifest-path")
         .arg(ws.root.join("Cargo.toml"));
@@ -1052,6 +1062,11 @@ fn fault_injection_never_ships() -> Result<()> {
             if package == "sw-power-loss" {
                 findings.push(format!("{root}'s default graph links the power-loss VFS"));
             }
+            if package == "tokio" && features.iter().any(|f| f == "test-util") {
+                findings.push(format!(
+                    "{root}'s default graph enables tokio's test-util, the paused clock of tests"
+                ));
+            }
             if matches!(
                 package.as_str(),
                 "sw-extensions" | "sw-family-access" | "sw-family-pools" | "sw-broker"
@@ -1089,6 +1104,44 @@ fn fault_injection_never_ships() -> Result<()> {
         "forged's harness feature should reach the fake kind's faults, or this check proves nothing"
     );
     report("rule 7, fault injection never ships", findings)
+}
+
+/// forged's harness tests reuse the harness binary's build. `cargo test -p swd --features
+/// harness` resolves the features of swd's development dependencies with its own, and
+/// `cargo build -p swd --features harness --bin swd-harness` resolves them without. A feature
+/// only the development dependencies enable on a package both graphs hold gives that package
+/// two builds, and every crate above it two as well: `tokio/test-util` did, and each land
+/// compiled every crate over tokio twice in debug. The `harness` feature now enables it, and
+/// this holds the two graphs to the same features: a package of the binary's graph has the
+/// features it has in the tests' graph.
+#[test]
+fn the_harness_tests_build_the_harness_binarys_packages_once() -> Result<()> {
+    let ws = Workspace::load()?;
+    let binary = graph(&ws, "swd", &["harness"], "normal,build")?;
+    let tests: std::collections::BTreeSet<(String, Vec<String>)> =
+        graph(&ws, "swd", &["harness"], "normal,build,dev")?
+            .into_iter()
+            .collect();
+    ensure!(
+        tests.iter().any(|(p, _)| p == "sw-harness"),
+        "the tests' graph should hold swd's development dependencies, or this check proves nothing"
+    );
+    let findings: Vec<String> = binary
+        .into_iter()
+        .filter(|unit| !tests.contains(unit))
+        .map(|(package, features)| {
+            format!(
+                "{package} has the features [{}] in the harness binary's graph and others in the harness tests': add the tests' to swd's harness feature, or both builds compile it and every crate over it",
+                features.join(",")
+            )
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    report(
+        "the harness tests reuse the harness binary's build",
+        findings,
+    )
 }
 
 /// Rule 11's words: the 25 items whose meaning is a managed product, as provider-kinds.md lists

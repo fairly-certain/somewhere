@@ -28,7 +28,14 @@ required-features = ["harness"]
 # forged-harness: the fake kind with its fault points, a manual clock and the private
 # control socket. No dist build enables it, and rule 7 keeps faults out of forged's
 # default graph.
-harness = ["dep:sw-provider-fake", "sw-provider-fake/faults", "sw-kernel/faults"]
+#
+# tokio/test-util is here for the build, not for forged-harness, which never pauses tokio's
+# clock: the tests below need it, and a feature only they enabled gave tokio, and every
+# crate over it, one build for `cargo test -p swd --features harness` and another for
+# `cargo build --bin swd-harness`. With it here both resolve the same features and share
+# one. Rule 7 keeps it out of forged's default graph, and sw-boundary holds the two graphs
+# equal (the_harness_tests_build_the_harness_binarys_packages_once).
+harness = ["dep:sw-provider-fake", "sw-provider-fake/faults", "sw-kernel/faults", "tokio/test-util"]
 
 [dependencies]
 # The provider bundles' sessions and the daemon's own paths no deps.http request reaches (K2).
@@ -104,7 +111,9 @@ required-features = ["harness"]
 sw-harness = { path = "../../testing/harness" }
 # The Docker kind's bundle the registry tests install records its executable's SHA-256 (K2).
 sha2.workspace = true
-# The web proxy's timeout tests run on tokio's paused clock.
+# The web proxy's timeout tests run on tokio's paused clock. The harness feature enables
+# test-util too, so the tests and the harness binary share one build of tokio; this line
+# keeps it for a test run without that feature.
 tokio = { workspace = true, features = ["test-util"] }
 
 # The workspace's lints with unsafe code denied rather than forbidden: socket activation
