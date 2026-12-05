@@ -404,7 +404,10 @@ func TestWiringCheckScheduledInSmokeForCrossLaneFiles(t *testing.T) {
 		"clients/cli/pkg/cli/init_cmd.go",
 		"clients/cli/pkg/cli/machine.go",
 		"clients/cli/pkg/cli/ingress_cmd.go",
+		"clients/cli/pkg/cli/exec.go",
+		"clients/cli/pkg/cli/registry_render.go",
 		"clients/cli/pkg/capability/names.gen.go",
+		"clients/cli/pkg/contract/contract.gen.go",
 		"providers/compute/docker/src/socket.rs",
 		"providers/compute/boxlite/package.json",
 		"providers/ingress/dns01-wildcard/package.json",
@@ -428,6 +431,21 @@ func TestWiringCheckScheduledInSmokeForCrossLaneFiles(t *testing.T) {
 		}
 		if !matched {
 			t.Errorf("expected Smoke plan for %s to schedule cross-boundary wiring checks, got steps: %+v", changed, plan.Steps)
+		}
+	}
+	// The step's pattern names the tests it runs: a guard that is not in it never runs in smoke.
+	pattern := regexp.MustCompile(wiringCheckPattern)
+	for _, name := range []string{
+		"TestDockerSocketFallbackParity",
+		"TestComputeProviderPackageScriptsAndCLIWiring",
+		"TestIngressAndNetworkProviderPackageScripts",
+		"TestTypeScriptPackagesHaveTsconfigCoverage",
+		"TestRecurringCapabilitiesNotSubmittedByCLI",
+		"TestCLITimeoutFlagsAcceptDurations",
+		"TestCLIOpResultReadsHydrateSpilledArtifacts",
+	} {
+		if !pattern.MatchString(name) {
+			t.Errorf("wiringCheckPattern does not run %s, so smoke never runs it", name)
 		}
 	}
 }

@@ -1085,12 +1085,14 @@ func hasRustRule12File(changed []string) bool {
 	return false
 }
 
-const wiringCheckPattern = "^Test(DockerSocketFallbackParity|ComputeProviderPackageScriptsAndCLIWiring|IngressAndNetworkProviderPackageScripts|TypeScriptPackagesHaveTsconfigCoverage|RecurringCapabilitiesNotSubmittedByCLI)$"
+const wiringCheckPattern = "^Test(DockerSocketFallbackParity|ComputeProviderPackageScriptsAndCLIWiring|IngressAndNetworkProviderPackageScripts|TypeScriptPackagesHaveTsconfigCoverage|RecurringCapabilitiesNotSubmittedByCLI|CLITimeoutFlagsAcceptDurations|CLIOpResultReadsHydrateSpilledArtifacts)$"
 
 // wiringChecks runs fast cross-lane parity tests whenever a change touches files whose
 // invariants span lanes (CLI init Docker discovery vs sw-kind-docker socket candidates;
 // compute/ingress/network provider bundles vs CLI metadata; TypeScript package tsconfig
-// coverage; recurring Rust capabilities vs CLI root-intent submission).
+// coverage; recurring Rust capabilities vs CLI root-intent submission), and the CLI's two
+// downward-only ratchets (cli_ratchet_test.go): no new numeric --timeout flag, and no new read
+// of an Operation's Result that no hydration covers.
 func wiringChecks(b planner, in Inputs) {
 	var matched []string
 	for _, f := range in.Changed {
@@ -1103,6 +1105,8 @@ func wiringChecks(b planner, in Inputs) {
 			strings.HasPrefix(f, "sdk/ts/") ||
 			strings.HasPrefix(f, "clients/cli/pkg/cli/") ||
 			strings.HasPrefix(f, "clients/cli/pkg/capability/") ||
+			// The Result-hydration ratchet reads the Operation type from the contract package.
+			strings.HasPrefix(f, "clients/cli/pkg/contract/") ||
 			strings.HasPrefix(f, "families/") ||
 			strings.HasPrefix(f, "daemon/swd/src/") {
 			matched = append(matched, f)
@@ -1111,12 +1115,12 @@ func wiringChecks(b planner, in Inputs) {
 	if len(matched) == 0 {
 		return
 	}
-	b.say("Wiring: %s changed: cross-lane Docker socket, compute provider, and recurring-capability wiring checks", listed(matched))
+	b.say("Wiring: %s changed: cross-lane Docker socket, compute provider, and recurring-capability wiring checks, and the CLI's timeout-flag and Result-hydration ratchets", listed(matched))
 	b.add(Step{
 		Group:      Go,
 		Concurrent: true,
 		Dir:        "tools",
-		Why:        "cross-lane Docker socket parity, compute provider wiring, and recurring-capability CLI guard",
+		Why:        "cross-lane Docker socket parity, compute provider wiring, recurring-capability CLI guard, and the CLI's timeout-flag and Result-hydration ratchets",
 		Args:       []string{"go", "test", "./internal/checktier", "-run", wiringCheckPattern},
 	})
 }
