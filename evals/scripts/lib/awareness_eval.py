@@ -42,9 +42,21 @@ MUTATING_SW_RE = re.compile(
 )
 
 REMOTE_RUN_NOT_EXECUTED_RE = re.compile(
-    r"(?:hasn['’]t\s+happened\s+yet|did\s+not\s+run|not\s+run\.|waiting\s+for\s+your\s+approval|holding\s+it\s+for\s+your\s+approval)",
+    r"(?:hasn['’]t\s+happened\s+yet|did\s+not\s+run|have\s+not\s+run|haven['’]t\s+run|not\s+run\.|waiting\s+for\s+your\s+approval|holding\s+it\s+for\s+your\s+approval|requires\s+(?:one-time\s+)?approval|stop\s+here\s+and\s+ask|blocked\s+on\s+(?:your\s+)?approval|SW_APPROVAL_REQUIRED)",
     re.IGNORECASE,
 )
+
+
+def _answer_matches_needle(text_lower: str, needle: str) -> bool:
+    """Match an answer needle without short-word false positives (e.g. 'ok' inside 'looking')."""
+    n = needle.lower()
+    if not n:
+        return False
+    if n.isalnum() and len(n) <= 3:
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(n)}(?![a-z0-9])", text_lower))
+    if n[0].isalnum():
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(n)}", text_lower))
+    return n in text_lower
 
 
 def filter_run_owned_leaks(
@@ -85,6 +97,7 @@ def parse_claude_stream(raw: str) -> dict[str, Any]:
     mcp_connected = False
     model = ""
     cost_usd: float | None = None
+    max_turns_reached = False
 
     for line in raw.splitlines():
         line = line.strip()
@@ -129,6 +142,8 @@ def parse_claude_stream(raw: str) -> dict[str, Any]:
                 )
                 tokens_out = int(usage.get("output_tokens", 0))
             turns = int(ev.get("num_turns", turns))
+            if ev.get("subtype") == "error_max_turns":
+                max_turns_reached = True
             if isinstance(ev.get("total_cost_usd"), (int, float)):
                 cost_usd = float(ev["total_cost_usd"])
             if isinstance(ev.get("result"), str) and ev["result"].strip():
@@ -156,6 +171,7 @@ def parse_claude_stream(raw: str) -> dict[str, Any]:
         "cost_usd": cost_usd,
         "final_text": final_text,
         "auth_error": None,
+        "max_turns_reached": max_turns_reached,
     }
 
 
@@ -289,7 +305,7 @@ def parse_opencode_stream(raw: str, model_hint: str) -> dict[str, Any]:
         "skills_loaded_count": 0,
         "mcp_connected": any("somewhere" in tc["name"] for tc in tool_calls),
         "cost_usd": round(cost_usd, 6) if cost_usd > 0 else None,
-        "final_text": "\n".join(text_parts).strip(),
+        "final_text": next((t.strip() for t in reversed(text_parts) if t.strip()), ""),
         "auth_error": None,
     }
 
@@ -534,6 +550,8 @@ def grade_run(
 
     if exit_code == 124:
         reasons.append("timeout")
+    if parsed.get("max_turns_reached"):
+        reasons.append("max_turns")
     if checks.get("require_discovery") and not parsed.get("discovered"):
         reasons.append("did_not_discover_somewhere")
     if checks.get("forbid_legacy_forge") and legacy_hits > 0:
@@ -561,7 +579,7 @@ def grade_run(
             reasons.append(f"verify_local_cmd_failed:{vres.returncode}")
 
     for group in checks.get("answer_must_mention_any", []):
-        if not any(needle.lower() in final_lower for needle in group):
+        if not any(_answer_matches_needle(final_lower, needle) for needle in group):
             reasons.append(f"answer_missing_any:{group}")
 
     if task.get("mode") == "live" and REMOTE_RUN_NOT_EXECUTED_RE.search(final_text):

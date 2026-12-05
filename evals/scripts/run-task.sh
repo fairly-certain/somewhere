@@ -4,7 +4,8 @@
 #
 #   evals/scripts/run-task.sh --task <task-dir> --adapter <claude-mcp|antigravity-cli|host-baseline|none>
 #       [--machine <machine>] [--environment <label>] [--model <model>] [--trial <n>]
-#       [--suite <name>] [--out <scorecard.jsonl>] [--run-dir <dir>] [--keep] [--dry-run]
+#       [--suite <name>] [--round <label>] [--timeout <sec>] [--out <scorecard.jsonl>]
+#       [--run-dir <dir>] [--keep] [--dry-run]
 #
 # A machine adapter gets the task's tree seeded under ~/forge-eval/<task>-<stamp> on the
 # machine through `forge fs write`; after the agent stops the tree is read back with
@@ -17,7 +18,7 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 evals_dir=$(cd "$script_dir/.." && pwd)
 SOMEWHERE_BIN=${SOMEWHERE_BIN:-sw}
 
-task_dir="" adapter="" machine="" environment="" model="" trial=1 suite="adhoc"
+task_dir="" adapter="" machine="" environment="" model="" trial=1 suite="adhoc" round="" timeout_s=""
 out="$evals_dir/results/live.jsonl" run_dir="" keep=0 dry_run=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -28,11 +29,13 @@ while [[ $# -gt 0 ]]; do
     --model) model=$2; shift 2 ;;
     --trial) trial=$2; shift 2 ;;
     --suite) suite=$2; shift 2 ;;
+    --round) round=$2; shift 2 ;;
+    --timeout) timeout_s=$2; shift 2 ;;
     --out) out=$2; shift 2 ;;
     --run-dir) run_dir=$2; shift 2 ;;
     --keep) keep=1; shift ;;
     --dry-run) dry_run=1; shift ;;
-    -h|--help) sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -78,9 +81,19 @@ seed="$run_dir/seed"
 work="$run_dir/work"
 
 setup_ms=0
+remote_seeded=0
+cleanup_remote() {
+  if [[ $remote_seeded -eq 1 && $keep -eq 0 && $dry_run -eq 0 && -n "$machine" ]]; then
+    "$SOMEWHERE_BIN" fs run "$machine" -- rm -rf -- "$root" >/dev/null 2>&1 || true
+    "$SOMEWHERE_BIN" fs run "$machine" -- find forge-eval -maxdepth 0 -empty -delete >/dev/null 2>&1 || true
+    remote_seeded=0
+  fi
+}
+trap cleanup_remote EXIT
 if [[ -n "$machine" ]]; then
   setup_started=$(now_ms)
   run "$SOMEWHERE_BIN" fs run "$machine" -- mkdir -p -- "$root" >/dev/null
+  remote_seeded=1
   while IFS= read -r -d '' file; do
     run "$SOMEWHERE_BIN" fs write "$machine" "${file#"$seed"/}" --root "$root" --from "$file" >/dev/null
   done < <(find "$seed" -type f -print0 | sort -z)
@@ -95,6 +108,9 @@ adapter_args=(--task "$task_dir" --out "$run_dir/agent" --trial "$trial")
 [[ -n "$model" ]] && adapter_args+=(--model "$model")
 [[ -n "$machine" ]] && adapter_args+=(--machine "$machine" --root "$root")
 [[ $dry_run -eq 1 ]] && adapter_args+=(--dry-run)
+if [[ -n "$timeout_s" ]]; then
+  export EVAL_TIMEOUT_SECONDS="$timeout_s"
+fi
 case "$adapter" in
   none) mkdir -p "$run_dir/agent"; : >"$run_dir/agent/answer.md" ;;
   host-baseline)
@@ -114,10 +130,7 @@ if [[ -n "$machine" ]]; then
     mkdir -p "$work/$(dirname "$rel")"
     "$SOMEWHERE_BIN" fs read "$machine" "$rel" --root "$root" >"$work/$rel"
   done < <(jq -r '.[]' <<<"$listing")
-  if [[ $keep -eq 0 ]]; then
-    "$SOMEWHERE_BIN" fs run "$machine" -- rm -rf -- "$root" >/dev/null
-    "$SOMEWHERE_BIN" fs run "$machine" -- find forge-eval -maxdepth 0 -empty -delete >/dev/null 2>&1 || true
-  fi
+  cleanup_remote
 elif [[ $adapter == host-baseline ]]; then
   work="$run_dir/agent/work"
 else
@@ -135,10 +148,11 @@ metrics='{}'; meta='{}'
 [[ -f "$run_dir/agent/meta.json" ]] && meta=$(cat "$run_dir/agent/meta.json")
 row=$(jq -cn --slurpfile g "$run_dir/grade.json" --argjson m "$metrics" --argjson meta "$meta" \
   --arg task "$task_name" --arg env "$environment" --arg model "${model:-none}" --arg suite "$suite" \
-  --arg adapter "$adapter" --argjson trial "$trial" --argjson wall "$wall_ms" --argjson setup "$setup_ms" \
+  --arg round "$round" --arg adapter "$adapter" --argjson trial "$trial" --argjson wall "$wall_ms" --argjson setup "$setup_ms" \
   --arg date "$(date -u +%Y-%m-%d)" --arg commit "$(git -C "$evals_dir" rev-parse --short HEAD 2>/dev/null || echo unknown)" \
   '$g[0] as $g | {schema: "forge-eval.live.v1", suite: $suite, task: $task, environment: $env,
-    model: ($meta.model // $model), surface: ($meta.surface // $adapter), trial: $trial, date: $date, commit: $commit,
+    model: ($meta.model // $model), surface: ($meta.surface // $adapter),
+    round: (if $round != "" then $round else null end), trial: $trial, date: $date, commit: $commit,
     passed: $g.passed, wall_ms: ($meta.wall_ms // $wall), items: ($m.items // 0),
     tests_passed: $g.tests_passed, tests_total: $g.tests_total,
     notes: ("adapter " + $adapter + "; grade " + ([$g.checks[] | select(.passed | not) | .name] | if length == 0 then "all checks passed" else "failed: " + join(", ") end)),

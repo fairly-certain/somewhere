@@ -29,16 +29,20 @@ if [[ $dry_run -eq 0 && ! -d "$work" ]]; then
   "$here/../scripts/lib/prepare-task.sh" "$task_dir" "$work"
 fi
 cp "$task_dir/$(task_field prompt)" "$out/prompt.md"
+# Isolate from user-global MCP servers (e.g. `somewhere`) so the Direct Host ceiling has zero MCP overhead.
+printf '{"mcpServers":{}}\n' >"$out/mcp.json"
 cmd=("$CLAUDE" -p --model "$model" --output-format stream-json --verbose
+  --mcp-config "$out/mcp.json" --strict-mcp-config
   --allowedTools "Read,Edit,MultiEdit,Write,Grep,Glob,Bash"
   --disallowedTools "WebFetch,WebSearch")
 if [[ $dry_run -eq 1 ]]; then
   printf '[dry-run] (cd %q &&' "$work"; printf ' %q' "${cmd[@]}"; printf ' < %q)\n' "$out/prompt.md"
   exit 0
 fi
+timeout_s=$(task_timeout_seconds)
 started=$(now_ms)
 status=0
-(cd "$work" && "${cmd[@]}" <"$out/prompt.md" >"$out/transcript.jsonl" 2>"$out/stderr.log") || status=$?
+(cd "$work" && run_with_timeout "$timeout_s" "${cmd[@]}" <"$out/prompt.md" >"$out/transcript.jsonl" 2>"$out/stderr.log") || status=$?
 wall=$(( $(now_ms) - started ))
 claude_stream_metrics "$out/transcript.jsonl" "$out/metrics.json" "$out/answer.md"
 jq -n --arg model "$model" --argjson wall "$wall" --argjson trial "$trial" --argjson status "$status" \

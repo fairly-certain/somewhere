@@ -16,6 +16,7 @@ parse_adapter_args "$@"
 model=${model:-claude-opus-5-5}
 CLAUDE=${CLAUDE:-claude}
 SOMEWHERE_BIN=${SOMEWHERE_BIN:-sw}
+MCP_PROFILE=${MCP_PROFILE:-coding}
 
 if [[ $smoke -eq 1 ]]; then
   for bin in "$CLAUDE" "$SOMEWHERE_BIN" jq; do
@@ -28,11 +29,12 @@ fi
 
 mkdir -p "$out"
 {
-  printf "You are working in the repository at ~/%s on the Forge machine \`%s\`.\n" "$root" "$machine"
+  printf "You are working in the repository at ~/%s on the Somewhere machine \`%s\`.\n" "$root" "$machine"
   printf 'Use only the sw workspace tools, passing machine "%s" and root "%s" on every call.\n\n' "$machine" "$root"
   cat "$task_dir/$(task_field prompt)"
 } >"$out/prompt.md"
-jq -n --arg forge "$SOMEWHERE_BIN" '{mcpServers: {sw: {command: $forge, args: ["mcp", "serve"]}}}' >"$out/mcp.json"
+jq -n --arg sw "$SOMEWHERE_BIN" --arg profile "$MCP_PROFILE" \
+  '{mcpServers: {sw: {command: $sw, args: ["mcp", "serve", "--profile", $profile]}}}' >"$out/mcp.json"
 
 cmd=("$CLAUDE" -p --model "$model" --output-format stream-json --verbose
   --mcp-config "$out/mcp.json" --strict-mcp-config
@@ -43,11 +45,12 @@ if [[ $dry_run -eq 1 ]]; then
   exit 0
 fi
 
+timeout_s=$(task_timeout_seconds)
 started=$(now_ms)
 status=0
-"${cmd[@]}" <"$out/prompt.md" >"$out/transcript.jsonl" 2>"$out/stderr.log" || status=$?
+run_with_timeout "$timeout_s" "${cmd[@]}" <"$out/prompt.md" >"$out/transcript.jsonl" 2>"$out/stderr.log" || status=$?
 wall=$(( $(now_ms) - started ))
 claude_stream_metrics "$out/transcript.jsonl" "$out/metrics.json" "$out/answer.md"
-jq -n --arg model "$model" --argjson wall "$wall" --argjson trial "$trial" --argjson status "$status" \
-  '{harness: "claude-mcp", surface: "mcp", model: $model, wall_ms: $wall, trial: $trial, exit_status: $status}' >"$out/meta.json"
+jq -n --arg model "$model" --arg profile "$MCP_PROFILE" --argjson wall "$wall" --argjson trial "$trial" --argjson status "$status" \
+  '{harness: "claude-mcp", surface: "mcp", mcp_profile: $profile, model: $model, wall_ms: $wall, trial: $trial, exit_status: $status}' >"$out/meta.json"
 exit "$status"
