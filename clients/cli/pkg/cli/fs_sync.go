@@ -60,6 +60,13 @@ const (
 // so a staged directory that merges into one is only a carrier: it is made
 // writable first, since moving its entries out needs that and a read-only
 // source directory (0555, as a Go module cache has) would otherwise stop here.
+// A read-only directory is written through all the same, as its owner may: a
+// guest directory the owner cannot write is opened for the merge and closed
+// again after it, and a staged one is opened for its own rename (which rewrites
+// its "..") and closed again in place, so a tree that was synced once can be
+// synced again and a read-only directory arrives read-only. That merge runs in
+// a subshell: sh has no local variables, and the directory to close again must
+// still be named by $sw_d once the nested calls have reused it.
 // A real guest directory in the place of a staged file or symlink is an error;
 // a guest file or symlink in the place of a staged directory is replaced.
 // mv onto a symlink that resolves to a directory would move into that
@@ -71,10 +78,23 @@ const fsSyncOverlayScript = `sw_overlay() {
     if [ -d "$sw_e" ] && [ ! -L "$sw_e" ]; then
       if [ -d "$sw_d" ] && [ ! -L "$sw_d" ]; then
         chmod u+w "$sw_e" || return 1
-        sw_overlay "$sw_e" "$sw_d" || return 1
+        if [ -w "$sw_d" ]; then
+          sw_overlay "$sw_e" "$sw_d" || return 1
+        elif chmod u+w "$sw_d" && (sw_overlay "$sw_e" "$sw_d"); then
+          chmod u-w "$sw_d" || return 1
+        else
+          chmod u-w "$sw_d" 2>/dev/null || :
+          return 1
+        fi
       else
         if [ -e "$sw_d" ] || [ -L "$sw_d" ]; then rm -f "$sw_d" || return 1; fi
-        mv "$sw_e" "$sw_d" || return 1
+        if [ -w "$sw_e" ]; then
+          mv "$sw_e" "$sw_d" || return 1
+        else
+          chmod u+w "$sw_e" || return 1
+          mv "$sw_e" "$sw_d" || return 1
+          chmod u-w "$sw_d" || return 1
+        fi
       fi
     elif [ -d "$sw_d" ] && [ ! -L "$sw_d" ]; then
       echo "sw fs sync: cannot replace directory $sw_d with a non-directory" >&2
@@ -620,6 +640,9 @@ func sendFSSyncArchive(ctx context.Context, access daemonAccess, req fsSyncSend)
 		}
 		res, err := runDaemonExec(ctx, access, execReq)
 		if err != nil {
+			// A call that was cut off (a timeout, Ctrl-C, a dropped connection) may have
+			// left the guest script's files behind, as on the chunked path.
+			cleanup(req.Machine, "-")
 			return fsSyncSendResult{}, err
 		}
 		if res.Status != 0 {

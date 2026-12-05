@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
@@ -106,22 +107,45 @@ func isFlightRecorderObject(obj map[string]any) bool {
 }
 
 // isReceiptObject reports whether an evidence document is a provider receipt the kernel
-// retained beside a Result (pipeline_settle.rs, bounded_receipt_entry), which is never a
-// verb's output.
+// retained beside a Result, which is never a verb's output. It matches the exact document
+// bounded_receipt_entry writes (pipeline_settle.rs): `provider`, `native`, `disposition`
+// and `observation`, and nothing else, so a verb whose own output names a provider is
+// still read.
 func isReceiptObject(obj map[string]any) bool {
-	_, provider := obj["provider"]
-	_, native := obj["native"]
-	return provider && native
+	if _, named := obj["provider"].(string); !named {
+		return false
+	}
+	if _, has := obj["native"]; !has {
+		return false
+	}
+	return hasOnlyKeys(obj, "provider", "native", "disposition", "observation")
 }
 
 // isTruncatedResultObject reports whether an evidence document is the kernel's diagnostic
-// copy of a whole Result, which nests the output under `output` beside the envelope.
+// copy of a whole Result, which nests the output under `output` beside the envelope. It
+// matches the exact document bounded_result_entry writes (pipeline_settle.rs): `state`,
+// `summary`, `output`, `error` and `artifacts`, with at most a `kind` beside them.
 func isTruncatedResultObject(obj map[string]any) bool {
 	if _, nested := obj["output"].(map[string]any); !nested {
 		return false
 	}
-	for _, key := range []string{"state", "summary", "error", "artifacts"} {
+	if _, listed := obj["artifacts"].([]any); !listed {
+		return false
+	}
+	for _, key := range []string{"state", "summary", "error"} {
 		if _, has := obj[key]; !has {
+			return false
+		}
+	}
+	if kind, has := obj["kind"]; has && kind != "truncated_result" {
+		return false
+	}
+	return hasOnlyKeys(obj, "state", "summary", "output", "error", "artifacts", "kind")
+}
+
+func hasOnlyKeys(obj map[string]any, keys ...string) bool {
+	for key := range obj {
+		if !slices.Contains(keys, key) {
 			return false
 		}
 	}

@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 )
 
 type syncTestFile struct {
@@ -903,6 +904,59 @@ func TestFSSyncReadOnlySourceDirectories(t *testing.T) {
 		assertNoSyncLeftovers(t, guestHome, guestTmp)
 	})
 
+	t.Run("a new read-only directory joins an existing guest directory", func(t *testing.T) {
+		guestHome, guestTmp := t.TempDir(), t.TempDir()
+		target := filepath.Join(guestHome, "app")
+		writeSyncTree(t, target, map[string]syncTestFile{"keep.txt": {data: "keep"}})
+		src := newSource(t, map[string]syncTestFile{"ro/a.txt": {data: "a"}})
+
+		f := runGuestShellFake(t, guestHome, []string{"TMPDIR=" + guestTmp}, nil)
+		if _, stderr, err := f.run("", "fs", "sync", "9054", src, "app"); err != nil {
+			t.Fatalf("sync failed: %v stderr=%q", err, stderr)
+		}
+		ro := filepath.Join(target, "ro")
+		t.Cleanup(func() { _ = os.Chmod(ro, 0o755) }) // #nosec G302 -- restore test dir for cleanup
+		got := snapshotSyncTree(t, target)
+		if got["ro"].Mode != 0o555 || got["ro/a.txt"].Data != "a" || got["keep.txt"].Data != "keep" {
+			t.Fatalf("the read-only directory did not arrive as it was: %+v", got)
+		}
+		assertNoSyncLeftovers(t, guestHome, guestTmp)
+	})
+
+	t.Run("a tree with a read-only directory can be synced again", func(t *testing.T) {
+		guestHome, guestTmp := t.TempDir(), t.TempDir()
+		src := newSource(t, map[string]syncTestFile{"ro/a.txt": {data: "first"}, "ro/deep/b.txt": {data: "b"}})
+		f := runGuestShellFake(t, guestHome, []string{"TMPDIR=" + guestTmp}, nil)
+		if _, stderr, err := f.run("", "fs", "sync", "9054", src, "app"); err != nil {
+			t.Fatalf("first sync failed: %v stderr=%q", err, stderr)
+		}
+		ro := filepath.Join(guestHome, "app", "ro")
+		t.Cleanup(func() { _ = os.Chmod(ro, 0o755) }) // #nosec G302 -- restore test dir for cleanup
+		// The file changes locally; the guest's copy of its directory is read-only now.
+		if err := os.Chmod(filepath.Join(src, "ro"), 0o755); err != nil { // #nosec G302 -- test dir
+			t.Fatal(err)
+		}
+		writeSyncTree(t, src, map[string]syncTestFile{"ro/a.txt": {data: "second"}, "ro/c.txt": {data: "c"}})
+		if err := os.Chmod(filepath.Join(src, "ro"), 0o555); err != nil {
+			t.Fatal(err)
+		}
+		if _, stderr, err := f.run("", "fs", "sync", "9054", src, "app"); err != nil {
+			t.Fatalf("second sync failed: %v stderr=%q", err, stderr)
+		}
+		got := snapshotSyncTree(t, filepath.Join(guestHome, "app"))
+		if got["ro/a.txt"].Data != "second" || got["ro/c.txt"].Data != "c" || got["ro/deep/b.txt"].Data != "b" {
+			t.Fatalf("the second sync did not land: %+v", got)
+		}
+		if got["ro"].Mode != 0o555 {
+			t.Fatalf("the guest's read-only directory was left mode %v", got["ro"].Mode)
+		}
+		// Closing it again touched that directory and nothing beneath it.
+		if got["ro/deep"].Mode != 0o755 || got["ro/a.txt"].Mode != 0o644 || got["ro/deep/b.txt"].Mode != 0o644 {
+			t.Fatalf("modes beneath the read-only directory changed: %+v", got)
+		}
+		assertNoSyncLeftovers(t, guestHome, guestTmp)
+	})
+
 	t.Run("staging is removed when the overlay fails", func(t *testing.T) {
 		guestHome, guestTmp := t.TempDir(), t.TempDir()
 		target := filepath.Join(guestHome, "app")
@@ -989,6 +1043,31 @@ func TestFSSyncCleansUpAfterAGuestShellThatWasKilled(t *testing.T) {
 		}
 		assertNoSyncLeftovers(t, guestHome, guestTmp, fsSyncGuestTempDir)
 	})
+}
+
+// A single call that is cut off may have left its files in the guest, so the host
+// asks for them to be removed, as it does on the chunked path.
+func TestFSSyncCleansUpAfterASingleCallThatFailed(t *testing.T) {
+	src := t.TempDir()
+	writeSyncTree(t, src, map[string]syncTestFile{"a.txt": {data: "a"}})
+	f := startExecFakeDaemon(t)
+	f.execHandler = func(map[string]any) (int, string, string, *contract.ErrorDetail) {
+		// f.mu is held by the intent handler that calls this.
+		if len(f.sent) == 1 {
+			return 0, "", "", &contract.ErrorDetail{Code: "failed", Message: "the guest call was cut off"}
+		}
+		return 0, "", "", nil
+	}
+	if _, _, err := f.run("", "fs", "sync", "9054", src, "app"); err == nil {
+		t.Fatal("a failed guest call was reported as a sync")
+	}
+	if len(f.sent) != 2 {
+		t.Fatalf("guest calls = %d, want the sync and one cleanup", len(f.sent))
+	}
+	argv, _ := f.sent[1].Arguments["argv"].([]any)
+	if len(argv) < 7 || argv[2] != fsSyncCleanupScript() || argv[4] != "app" || argv[5] != "-" {
+		t.Fatalf("the second call is not the cleanup of the single call's files: %v", argv)
+	}
 }
 
 // A symlink and a directory whose names differ only by case are one name on a

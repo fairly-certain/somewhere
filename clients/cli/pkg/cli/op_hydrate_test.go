@@ -94,7 +94,7 @@ func TestSettledNeverGraftsUnnamedEvidenceIntoAResult(t *testing.T) {
 		spilledModuleUpgrade(t, f, map[string]any{
 			"artifacts": []any{map[string]any{"reference": "ev_receipt"}, map[string]any{"reference": "ev_other"}},
 		})
-		f.evidenceObjects["ev_receipt"] = map[string]any{"provider": "boat", "native": map[string]any{"bundle": "from-a-receipt"}}
+		f.evidenceObjects["ev_receipt"] = map[string]any{"provider": "boat", "native": map[string]any{"bundle": "from-a-receipt"}, "disposition": "applied", "observation": nil}
 		f.evidenceObjects["ev_other"] = map[string]any{"bundle": "from-unrelated-evidence", "version": "9.9.9"}
 		access := newDaemonAccess(f.socket, f.intentsDir, io.Discard)
 
@@ -140,7 +140,7 @@ func TestSecretsReadTheKeptDocumentOfAPointerlessResult(t *testing.T) {
 	f.evidenceObjects["ev_whole"] = map[string]any{
 		"ok": true, "exit_code": 0, "stdout": largeStdout, "stderr": "", "bindings_used": []any{"repro-secret"},
 	}
-	f.evidenceObjects["ev_receipt"] = map[string]any{"provider": "host", "native": map[string]any{"ok": false, "stdout": "from a receipt"}}
+	f.evidenceObjects["ev_receipt"] = map[string]any{"provider": "host", "native": map[string]any{"ok": false, "stdout": "from a receipt"}, "disposition": "applied", "observation": nil}
 	f.evidenceObjects["ev_flight"] = map[string]any{"kind": "flight_recorder", "stdout": "from the flight recorder"}
 	f.evidenceObjects["ev_diag"] = map[string]any{
 		"state": "succeeded", "summary": "", "error": nil, "artifacts": []any{},
@@ -358,7 +358,7 @@ func TestHydrateOperationReadsARequiredMemberFromTheRetainedDocument(t *testing.
 	f.evidenceObjects["ev_flight"] = map[string]any{"flight_recorder": map[string]any{"decision": "wrong"}}
 	// Retained after the kept document, and so listed after it: a provider receipt, and a
 	// document that does not carry the member the reader is missing.
-	f.evidenceObjects["ev_receipt"] = map[string]any{"provider": "boat", "native": map[string]any{"decision": "wrong"}, "decision": "wrong"}
+	f.evidenceObjects["ev_receipt"] = map[string]any{"provider": "boat", "native": map[string]any{"decision": "wrong"}, "disposition": "applied", "observation": nil}
 	f.evidenceObjects["ev_other"] = map[string]any{"instance": "wrong"}
 	artifacts := []any{
 		map[string]any{"reference": "ev_whole"}, map[string]any{"reference": "ev_other"},
@@ -451,39 +451,66 @@ func TestOperationRecordCommandsFollowWithRawResults(t *testing.T) {
 // TestHydrateOperationSkipsWhatIsNeverAnOutput covers a kept document that is not first:
 // older daemons listed it anywhere, so the rest of the list is read newest first, and a
 // receipt, a flight recorder, the diagnostic copy or a document without the missing
-// member is passed over on the way.
+// member is passed over on the way. The receipt and the diagnostic copy are the exact
+// documents the kernel writes (pipeline_settle.rs).
 func TestHydrateOperationSkipsWhatIsNeverAnOutput(t *testing.T) {
 	f := startTwelveVerbFakeDaemon(t)
-	f.evidenceObjects["ev_receipt"] = map[string]any{"provider": "boat", "native": map[string]any{}, "decision": "wrong"}
-	f.evidenceObjects["ev_whole"] = map[string]any{"decision": "remote", "instance": "boat"}
+	f.evidenceObjects["ev_receipt"] = map[string]any{
+		"provider": "boat", "native": map[string]any{"bundle": "from-a-receipt"}, "disposition": "applied", "observation": nil,
+	}
+	f.evidenceObjects["ev_whole"] = map[string]any{"decision": "remote", "instance": "boat", "bundle": "acme-pack"}
 	f.evidenceObjects["ev_nokey"] = map[string]any{"instance": "wrong"}
-	f.evidenceObjects["ev_legacy"] = map[string]any{
+	f.evidenceObjects["ev_diag"] = map[string]any{
 		"state": "succeeded", "summary": "", "error": nil, "artifacts": []any{},
-		"output": map[string]any{"decision": "wrong"}, "decision": "wrong",
+		"output": map[string]any{"bundle": "from-the-diagnostic-copy"},
 	}
-	result := map[string]any{
-		"instance": "boat",
-		"artifacts": []any{
-			map[string]any{"reference": "ev_receipt"}, map[string]any{"reference": "ev_whole"},
-			map[string]any{"reference": "ev_nokey"}, map[string]any{"reference": "ev_legacy"},
-		},
-	}
-	op := contract.Operation{ID: "op_run", Capability: capability.OffloadRunV1, State: contract.OperationStateSucceeded, Result: &result}
+	f.evidenceObjects["ev_flight"] = map[string]any{"kind": "flight_recorder", "bundle": "from-the-flight-recorder"}
+	client := newDaemonClient(f.socket)
 
-	got, err := newDaemonClient(f.socket).hydrateOperation(t.Context(), op, "decision")
-	if err != nil {
-		t.Fatalf("hydrateOperation: %v", err)
+	// A Result that carries nothing but its evidence, the kept document neither first
+	// nor last.
+	pointerless := map[string]any{"artifacts": []any{
+		map[string]any{"reference": "ev_receipt"}, map[string]any{"reference": "ev_whole"},
+		map[string]any{"reference": "ev_diag"}, map[string]any{"reference": "ev_flight"},
+	}}
+	got, err := client.hydrateOperation(t.Context(), contract.Operation{ID: "op_1", State: contract.OperationStateSucceeded, Result: &pointerless})
+	if err != nil || (*got.Result)["bundle"] != "acme-pack" {
+		t.Fatalf("the output was read from the wrong document: %v, %v", *got.Result, err)
 	}
-	if (*got.Result)["decision"] != "remote" {
-		t.Fatalf("the output was read from the wrong document: %v", *got.Result)
+
+	// A brief Result that lacks a member: a document without it is not the output.
+	brief := map[string]any{
+		"instance":  "boat",
+		"artifacts": []any{map[string]any{"reference": "ev_nokey"}, map[string]any{"reference": "ev_whole"}},
+	}
+	op := contract.Operation{ID: "op_run", Capability: capability.OffloadRunV1, State: contract.OperationStateSucceeded, Result: &brief}
+	got, err = client.hydrateOperation(t.Context(), op, "decision")
+	if err != nil || (*got.Result)["decision"] != "remote" {
+		t.Fatalf("the member was read from the wrong document: %v, %v", *got.Result, err)
 	}
 
 	// Nothing in the list carries the member: the Result is left as it came.
-	delete(f.evidenceObjects, "ev_whole")
 	f.evidenceObjects["ev_whole"] = map[string]any{"instance": "boat"}
-	got, err = newDaemonClient(f.socket).hydrateOperation(t.Context(), op, "decision")
-	if err != nil || !reflect.DeepEqual(*got.Result, result) {
+	got, err = client.hydrateOperation(t.Context(), op, "decision")
+	if err != nil || !reflect.DeepEqual(*got.Result, brief) {
 		t.Fatalf("a list without the output changed the Result: %v, %v", *got.Result, err)
+	}
+
+	// A verb's own output may name a provider, or an output: only the kernel's exact
+	// documents are passed over.
+	for name, output := range map[string]map[string]any{
+		"names a provider": {"provider": "boat", "native": map[string]any{"id": "sbx_1"}, "machine": "boat/probe"},
+		"nests an output": {
+			"state": "ready", "summary": "s", "error": nil, "artifacts": []any{},
+			"output": map[string]any{"lines": float64(3)}, "machine": "boat/probe",
+		},
+	} {
+		f.evidenceObjects["ev_verb"] = output
+		only := map[string]any{"artifacts": []any{map[string]any{"reference": "ev_verb"}}}
+		got, err := client.hydrateOperation(t.Context(), contract.Operation{ID: "op_2", State: contract.OperationStateSucceeded, Result: &only})
+		if err != nil || (*got.Result)["machine"] != "boat/probe" {
+			t.Fatalf("a verb output that %s was passed over: %v, %v", name, *got.Result, err)
+		}
 	}
 }
 
