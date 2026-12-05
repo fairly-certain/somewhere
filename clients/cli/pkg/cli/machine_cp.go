@@ -211,7 +211,7 @@ func pushFileBytesViaDaemonExec(ctx context.Context, access daemonAccess, localH
 }
 
 func pullFileViaDaemonExec(ctx context.Context, access daemonAccess, localHost, target, remotePath, localPath string, timeoutSeconds int) (int64, string, error) {
-	script := `set -e; target="$1"; case "$target" in /*) ;; *) target="$HOME/$target" ;; esac; if [ ! -f "$target" ]; then echo "file not found: $target" >&2; exit 2; fi; sha256sum "$target" | awk '{print $1}'; base64 "$target"`
+	script := `set -e; ` + guestTargetPrefix(true) + `if [ ! -f "$target" ]; then echo "file not found: $target" >&2; exit 2; fi; sha256sum "$target" | awk '{print $1}'; base64 "$target"`
 	var outBuf, errBuf bytes.Buffer
 	res, execErr := runDaemonExec(ctx, access, daemonExecRequest{
 		Machine:        target,

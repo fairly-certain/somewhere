@@ -106,13 +106,23 @@ func randomUploadNonce() string {
 	return strconv.FormatInt(time.Now().UnixNano(), 16)
 }
 
-// guestTargetPrefix expands a leading "~" or "~/" to "$HOME" inside the guest
-// shell (and optionally anchors relative paths under "$HOME" for machine cp).
+// guestTargetPrefix is the single shared "~" expansion prelude for guest paths.
+// It expands a leading "~" or "~/" to "$HOME" inside the guest shell, and when
+// expandRelativeHome is set also anchors any other relative path under "$HOME"
+// (machine cp's relative remote paths resolve under the guest home). The path is
+// read from positional "$1", never string-interpolated, so paths containing
+// spaces, quotes, "$", backticks, newlines, or a leading "-" stay safe.
 func guestTargetPrefix(expandRelativeHome bool) string {
 	if expandRelativeHome {
 		return `target="$1"; case "$target" in "~") target="$HOME" ;; "~/"*) target="$HOME/${target#"~/"}" ;; /*) ;; *) target="$HOME/$target" ;; esac; `
 	}
 	return `target="$1"; case "$target" in "~") target="$HOME" ;; "~/"*) target="$HOME/${target#"~/"}" ;; esac; `
+}
+
+// isGuestTildePath reports whether path is exactly "~" or begins with "~/".
+// Only those two forms expand; "~user/..." stays literal.
+func isGuestTildePath(path string) bool {
+	return path == "~" || strings.HasPrefix(path, "~/")
 }
 
 func classifyUploadError(req verifiedUploadRequest, status int, stderr string) error {

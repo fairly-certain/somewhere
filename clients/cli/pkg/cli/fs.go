@@ -218,17 +218,31 @@ func newFSReadCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 				}
 			}
 			var argv []string
-			base64Whole := false
-			switch {
-			case startLine == 0 && endLine == 0:
-				// Encode whole-file fallback reads with base64 so binary bytes survive
-				// machine.exec.v1's UTF-8 stdout framing without U+FFFD corruption.
-				argv = []string{"base64", "--", targetPath}
-				base64Whole = true
-			case endLine == 0:
-				argv = []string{"sed", "-n", fmt.Sprintf("%d,$p", startLine), "--", targetPath}
-			default:
-				argv = []string{"sed", "-n", fmt.Sprintf("%d,%dp", startLine, endLine), "--", targetPath}
+			// Encode whole-file fallback reads with base64 so binary bytes survive
+			// machine.exec.v1's UTF-8 stdout framing without U+FFFD corruption.
+			base64Whole := startLine == 0 && endLine == 0
+			if isGuestTildePath(targetPath) {
+				// Expand a leading "~" or "~/" to the guest $HOME; the path stays a
+				// positional "$1", never interpolated, so hostile paths stay safe.
+				var command string
+				switch {
+				case base64Whole:
+					command = `base64 -- "$target"`
+				case endLine == 0:
+					command = fmt.Sprintf(`sed -n '%d,$p' -- "$target"`, startLine)
+				default:
+					command = fmt.Sprintf(`sed -n '%d,%dp' -- "$target"`, startLine, endLine)
+				}
+				argv = []string{"sh", "-c", guestTargetPrefix(false) + command, "forge-fs-read", targetPath}
+			} else {
+				switch {
+				case base64Whole:
+					argv = []string{"base64", "--", targetPath}
+				case endLine == 0:
+					argv = []string{"sed", "-n", fmt.Sprintf("%d,$p", startLine), "--", targetPath}
+				default:
+					argv = []string{"sed", "-n", fmt.Sprintf("%d,%dp", startLine, endLine), "--", targetPath}
+				}
 			}
 			res, err := runDaemonExec(cmd.Context(), access, daemonExecRequest{
 				Machine:   args[0],
@@ -393,6 +407,10 @@ func writeFSWrite(cmd *cobra.Command, options *globalOptions, rec fsWriteRecord)
 const guestExactPatchPy = `import json, os, sys
 req = json.load(sys.stdin)
 path, old, new, replace_all = req["path"], req["old"], req["new"], req.get("all", False)
+if path == "~":
+    path = os.path.expanduser("~")
+elif path.startswith("~/"):
+    path = os.path.expanduser("~") + path[1:]
 with open(path, "r", encoding="utf-8") as fh:
     data = fh.read()
 count = data.count(old)
@@ -500,7 +518,11 @@ func newFSPatchCommand(options *globalOptions, daemon daemonPaths) *cobra.Comman
 				if err != nil {
 					return clierror.New("SW_FS_DIFF_UNREADABLE", "cannot read unified diff input").WithCause(err)
 				}
-				argv = []string{"patch", "--batch", "--forward", "-u", "--", targetPath}
+				if isGuestTildePath(targetPath) {
+					argv = []string{"sh", "-c", guestTargetPrefix(false) + `patch --batch --forward -u -- "$target"`, "forge-fs-patch", targetPath}
+				} else {
+					argv = []string{"patch", "--batch", "--forward", "-u", "--", targetPath}
+				}
 			}
 
 			req := daemonExecRequest{
@@ -646,9 +668,15 @@ func newFSLSCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			if showAll {
 				allFlag = "1"
 			}
+			argv := []string{"python3", "-c", guestListDirPy, targetPath, allFlag}
+			if isGuestTildePath(targetPath) {
+				// Expand a leading "~" or "~/" to the guest $HOME; the path stays a
+				// positional "$1" (the Python source and show-all flag ride in "$2"/"$3").
+				argv = []string{"sh", "-c", guestTargetPrefix(false) + `python3 -c "$2" "$target" "$3"`, "forge-fs-ls", targetPath, guestListDirPy, allFlag}
+			}
 			res, err := runDaemonExec(cmd.Context(), access, daemonExecRequest{
 				Machine:   args[0],
-				Argv:      []string{"python3", "-c", guestListDirPy, targetPath, allFlag},
+				Argv:      argv,
 				Dir:       dir,
 				LocalHost: localHostName(options.config),
 			})
