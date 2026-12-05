@@ -176,6 +176,19 @@ func decodeWorkspaceResult(ctx context.Context, client daemonClient, result *map
 		return fmt.Errorf("swd answered %s without a result", capName)
 	}
 	fields := *result
+	if ref, _ := fields["output_artifact"].(string); ref != "" {
+		// The client boundary hydrates a pointer (daemonClient.settled) and leaves it in
+		// place only when the document could not be read whole. Decoding the envelope
+		// alone would report an output with nothing in it, so the read is made again here
+		// and its failure is the answer.
+		obj, err := client.readEvidenceObject(ctx, ref)
+		if err != nil {
+			return fmt.Errorf("read spilled %s result %s: %w", capName, ref, err)
+		}
+		if len(obj) > 0 {
+			fields = mergeSpilledOutput(fields, obj)
+		}
+	}
 	if nested, ok := fields["machine"].(map[string]any); ok {
 		data, err := json.Marshal(nested)
 		if err != nil {
@@ -211,7 +224,10 @@ func decodeWorkspaceResult(ctx context.Context, client daemonClient, result *map
 			}
 		}
 	}
-	data, err := json.Marshal(fields)
+	// The kernel carries an output member named like one of the Result envelope's own
+	// (workspace.eval.v1's and workspace.patch.v1's `error`) under `_output`. The decode
+	// reads the output as the verb wrote it, or that member is dropped from what sw answers.
+	data, err := json.Marshal(verbOutput(fields))
 	if err != nil {
 		return err
 	}
@@ -420,15 +436,34 @@ func fastSearchWorkspace(cmd *cobra.Command, access daemonAccess, args map[strin
 	return reply, nil
 }
 
-// fsRunStepResult is one step result returned by workspace.run.v1.
+// fsRunStepResult is one step result returned by workspace.run.v1. The verb says per
+// stream whether it kept less than the step wrote (stdout_truncated, stderr_truncated);
+// Truncated is true when either stream was cut, by the verb or by the machine.exec.v1
+// fallback, and is what a reader checks before trusting Stdout and Stderr as the whole
+// output.
 type fsRunStepResult struct {
-	Name       string `json:"name,omitempty" yaml:"name,omitempty"`
-	ExitCode   int    `json:"exit_code" yaml:"exit_code"`
-	Stdout     string `json:"stdout" yaml:"stdout"`
-	Stderr     string `json:"stderr" yaml:"stderr"`
-	Truncated  bool   `json:"truncated" yaml:"truncated"`
-	TimedOut   bool   `json:"timed_out" yaml:"timed_out"`
-	DurationMs uint64 `json:"duration_ms" yaml:"duration_ms"`
+	Name            string `json:"name,omitempty" yaml:"name,omitempty"`
+	ExitCode        int    `json:"exit_code" yaml:"exit_code"`
+	Stdout          string `json:"stdout" yaml:"stdout"`
+	Stderr          string `json:"stderr" yaml:"stderr"`
+	Truncated       bool   `json:"truncated" yaml:"truncated"`
+	StdoutTruncated bool   `json:"stdout_truncated" yaml:"stdout_truncated"`
+	StderrTruncated bool   `json:"stderr_truncated" yaml:"stderr_truncated"`
+	TimedOut        bool   `json:"timed_out" yaml:"timed_out"`
+	DurationMs      uint64 `json:"duration_ms" yaml:"duration_ms"`
+}
+
+// UnmarshalJSON decodes a step and sets Truncated when either stream says it was cut, so
+// no decoder of a workspace.run.v1 output can report a cut stream as whole.
+func (s *fsRunStepResult) UnmarshalJSON(data []byte) error {
+	type plain fsRunStepResult
+	var step plain
+	if err := json.Unmarshal(data, &step); err != nil {
+		return err
+	}
+	step.Truncated = step.Truncated || step.StdoutTruncated || step.StderrTruncated
+	*s = fsRunStepResult(step)
+	return nil
 }
 
 // fsRunOutput is what workspace.run.v1 answers.

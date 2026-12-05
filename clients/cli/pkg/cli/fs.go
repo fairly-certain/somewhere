@@ -1085,7 +1085,7 @@ func newFSRunCommand(options *globalOptions, daemon daemonPaths) *cobra.Command 
 	var repoName, rootDir, grepPattern string
 	var stepSpecs []string
 	var exclusiveWrite, parallel, rawANSI, keepStderr bool
-	var tailLines, stdoutTail, stderrTail, contextLines int
+	var tailLines, stdoutTail, stderrTail, contextLines, maxOutputBytes int
 	timeoutFlag := newDurationSecondsFlag(0, "SW_FS_RUN_INVALID")
 	command := &cobra.Command{
 		Use:   "run <machine> [-- <argv...>]",
@@ -1154,6 +1154,9 @@ func newFSRunCommand(options *globalOptions, daemon daemonPaths) *cobra.Command 
 			if timeoutSec > 0 {
 				req["timeout_seconds"] = timeoutSec
 			}
+			if maxOutputBytes > 0 {
+				req["max_output_bytes"] = maxOutputBytes
+			}
 			out, err := workspaceRun(cmd, access, req)
 			if errors.Is(err, errFSFallback) && hasCmd {
 				res, execErr := runDaemonExec(cmd.Context(), access, daemonExecRequest{
@@ -1172,11 +1175,13 @@ func newFSRunCommand(options *globalOptions, daemon daemonPaths) *cobra.Command 
 						exitCode = 1
 					}
 				}
+				// machine.exec.v1 says that it cut the output, not which stream it cut.
 				step := fsRunStepResult{
-					ExitCode: exitCode,
-					Stdout:   res.Stdout,
-					Stderr:   res.Stderr,
-					TimedOut: timedOut,
+					ExitCode:  exitCode,
+					Stdout:    res.Stdout,
+					Stderr:    res.Stderr,
+					Truncated: res.Truncated,
+					TimedOut:  timedOut,
 				}
 				if stdoutTail > 0 {
 					step.Stdout, _ = tailString(step.Stdout, stdoutTail)
@@ -1255,6 +1260,7 @@ func newFSRunCommand(options *globalOptions, daemon daemonPaths) *cobra.Command 
 	command.Flags().IntVar(&contextLines, "context-lines", 2, "Lines of context kept around each --grep match (0..20)")
 	command.Flags().BoolVar(&exclusiveWrite, "exclusive-write", false, "Acquire the workspace exclusive writer lease while running")
 	command.Flags().Var(timeoutFlag, "timeout", "Optional command timeout (integer seconds or Go duration, e.g. 30, 3s, 1m30s, 500ms)")
+	command.Flags().IntVar(&maxOutputBytes, "max-output", 0, "Bytes of output kept per stream and step (default 32768, max 1048576); a step that wrote more reports truncated")
 	return command
 }
 
@@ -1289,8 +1295,28 @@ func writeFSRunOutput(cmd *cobra.Command, options *globalOptions, out fsRunOutpu
 				return err
 			}
 		}
+		if warning := truncatedStepWarning(step); warning != "" {
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "sw: warning: step %d %s\n", i+1, warning)
+		}
 	}
 	return nil
+}
+
+// truncatedStepWarning says which streams of a step were cut, and how to keep more when
+// workspace.run.v1 cut them: its budget is --max-output. It is empty for a whole step.
+func truncatedStepWarning(step fsRunStepResult) string {
+	const raise = "; raise --max-output to keep more"
+	switch {
+	case step.StdoutTruncated && step.StderrTruncated:
+		return "wrote more stdout and stderr than was kept" + raise
+	case step.StdoutTruncated:
+		return "wrote more stdout than was kept" + raise
+	case step.StderrTruncated:
+		return "wrote more stderr than was kept" + raise
+	case step.Truncated:
+		return "wrote more output than was kept"
+	}
+	return ""
 }
 
 func isTimeoutError(err error) bool {

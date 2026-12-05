@@ -71,6 +71,8 @@ type execFakeDaemon struct {
 	// workspacePatch settles a workspace.patch.v1 Intent; with it the registry lists the
 	// capability.
 	workspacePatch func(args map[string]any) (output map[string]any, failErr *contract.ErrorDetail)
+	// execTruncated is what a settled machine.exec.v1 says of its output: cut or whole.
+	execTruncated bool
 }
 
 func startExecFakeDaemon(t *testing.T) *execFakeDaemon {
@@ -536,7 +538,7 @@ func startExecFakeDaemon(t *testing.T) *execFakeDaemon {
 							errField = map[string]any{"artifact": evRef, "selector": "/stderr", "bytes": len(stderr), "head": stderr[:64], "tail": stderr[len(stderr)-64:], "omitted_bytes": len(stderr) - 128}
 							artifacts = append(artifacts, map[string]any{"reference": evRef, "bytes": len(stderr)})
 						}
-						res := map[string]any{"machine": m, "status": status, "stdout": outField, "stderr": errField, "truncated": false, "interactive": false}
+						res := map[string]any{"machine": m, "status": status, "stdout": outField, "stderr": errField, "truncated": f.execTruncated, "interactive": false}
 						if len(artifacts) > 0 {
 							res["artifacts"] = artifacts
 						}
