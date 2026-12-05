@@ -93,6 +93,15 @@ evals/scripts/run-task.sh --task evals/tasks/coding/patch-verify-loop \
 Each trial appends one `forge-eval.live.v1` row to `evals/results/live.jsonl` and keeps its
 prompt, transcript, answer, metrics and grade under `evals/results/runs/`.
 
+`run-task.sh` and Tier 0 move the task's tree as one gzipped tar
+(`scripts/lib/bulk-transfer.sh`): one `sw fs run` call seeds it and two calls read it back,
+where one call per file took 6 to 7 s per direction on a remote sandbox. `--transfer-mode
+auto` (the default) falls back to one call per file when the machine has no `tar` or the bulk
+call fails, `bulk` fails instead, and `per-file` never sends a tar. The row's `transfer`
+member records the path each direction took, its calls and the read-back time. A tree whose
+base64 archive is over `EVAL_BULK_ARGV_MAX_BYTES` (40,960 by default, under Boat's command
+limit) goes up through `sw fs write` and is unpacked with one more call.
+
 ## Compare
 
 `sw-eval compare` reads two JSONL scorecards. Both kinds of row work: the metric lines
