@@ -264,6 +264,44 @@ describe("provider-boat command size", () => {
     expect(() => createBoatProvider({ commandInlineMaxBytes: 100 }).spec.configure({}, { instance: INSTANCE, clock, net: {} as Net })).toThrow(RangeError);
   });
 
+  test("when stdin staging fails after the script was staged, the script is removed and the command never runs", async () => {
+    const intercept = (req: Req) =>
+      req.headers?.["Idempotency-Key"] === "k-leak-stdin-0" ? mkResp(500, { error: "internal", message: "chunk upload failed" }) : undefined;
+    await withRig({ intercept }, async ({ mock, inst, commands }) => {
+      mock.seedSandbox({ name: "leak", state: "running", labels: owned });
+      const err = await caught(
+        inst.run!(
+          fx("k-leak"),
+          { machine: "leak", argv: bigArgv, dir: "home", timeoutMs: 20_000, timeoutRaw: "PT20S", stdin: new Uint8Array(100 * 1024) },
+          collect().output,
+        ),
+      );
+      expect(err).toBeInstanceOf(OutcomeUnknown);
+      const staged = stagedPaths(commands);
+      expect(staged).toHaveLength(2);
+      for (const p of staged) expect(existsSync(p)).toBe(false);
+      expect(commands[commands.length - 1]).toMatch(/^rm -f '\/tmp\/forge-stdin-[0-9a-f]{16}'$/);
+      expect(commands.some((c) => c.includes("eval "))).toBe(false);
+    });
+  });
+
+  // Neon review finding 5.
+  test("when boat.dev refuses the command itself before running it, what was staged for it is removed", async () => {
+    const intercept = (req: Req) =>
+      req.headers?.["Idempotency-Key"] === "k-refused" ? mkResp(429, { error: "rate_limited", message: "slow down" }) : undefined;
+    await withRig({ intercept }, async ({ mock, inst, commands }) => {
+      mock.seedSandbox({ name: "refused", state: "running", labels: owned });
+      const err = await caught(
+        inst.run!(fx("k-refused"), { machine: "refused", argv: bigArgv, dir: "home", timeoutMs: 20_000, timeoutRaw: "PT20S" }, collect().output),
+      );
+      expect(err).toBeInstanceOf(Refusal);
+      expect((err as Refusal).reason).toBe("SW_PROVIDER_RATE_LIMITED");
+      expect(stagedPaths(commands)).toHaveLength(1);
+      for (const p of stagedPaths(commands)) expect(existsSync(p)).toBe(false);
+      expect(commands[commands.length - 1]).toMatch(/^rm -f '\/tmp\/forge-stdin-[0-9a-f]{16}'$/);
+    });
+  });
+
   test("a size refusal from boat.dev itself is typed; any other 4xx stays an unknown outcome", async () => {
     const answers: Array<[number, unknown, "refused" | "unknown"]> = [
       [413, { error: "payload_too_large" }, "refused"],
@@ -271,6 +309,10 @@ describe("provider-boat command size", () => {
       [422, { code: "command_too_long" }, "refused"],
       [400, { error: "bad_request", message: "command/argv is empty" }, "unknown"],
       [422, { error: "unprocessable" }, "unknown"],
+      // Neon review finding 7: other refusals that happen to say "exceed" are not about the command's size.
+      [400, { error: "bad_request", message: "timeoutSeconds exceeds maximum of 600" }, "unknown"],
+      [422, { error: "quota", message: "quota exceeded" }, "unknown"],
+      [400, { error: "bad_request", message: "command timeout exceeds the maximum" }, "unknown"],
     ];
     for (const [status, bodyJson, want] of answers) {
       const net = {
@@ -458,5 +500,122 @@ describe("provider-boat delete of a sandbox that is still archiving", () => {
       expect(sent).toBe(1);
       expect(mock.getSandbox("bx_moved")).toBeDefined();
     });
+  });
+
+  // Neon review finding 2: a read that failed used to answer with the state it was handed, so
+  // a retry could be sent against a state and generation nobody had read.
+  test("a retry is never sent on a state that was not read: a failed or shapeless read ends it", async () => {
+    for (const answer of [mkResp(503, { error: "unavailable" }), mkResp(200, { ok: true }), mkResp(200, { sandbox: { id: "bx_blind" } })]) {
+      let sent = 0;
+      const intercept = (req: Req) => {
+        if (req.method === "DELETE") return sent++ === 0 ? mkResp(409, { error: "sandbox_busy", message: "blind is busy" }) : undefined;
+        return req.method === "GET" && req.path === "/sandboxes/bx_blind" ? answer : undefined;
+      };
+      await withRig({ intercept }, async ({ mock, inst }) => {
+        mock.seedSandbox({ id: "bx_blind", name: "blind", state: "stopped", labels: owned });
+        const err = await caught(inst.delete!(fx("k-blind"), { id: "bx_blind", generation: mock.getSandbox("bx_blind")!.generation }));
+        expect((err as Refusal).reason).toBe(Reason.SW_PROVIDER_FAILED);
+        expect((err as Refusal).message).toBe("blind is busy");
+        expect(sent).toBe(1);
+        expect(mock.getSandbox("bx_blind")).toBeDefined();
+      });
+    }
+  });
+
+  test("a rejected token ends the wait at once, before and after the first DELETE", async () => {
+    let reads = 0;
+    const unauthorized = (req: Req) =>
+      req.method === "GET" && req.path.startsWith("/sandboxes/bx_") ? (reads++, mkResp(401, { error: "unauthorized" })) : undefined;
+    await withRig({ intercept: unauthorized }, async ({ mock, inst }) => {
+      mock.seedSandbox({ id: "bx_auth", name: "auth", state: "archiving", labels: owned });
+      const err = await caught(inst.delete!(fx("k-auth"), { id: "bx_auth", generation: mock.getSandbox("bx_auth")!.generation }));
+      expect((err as Refusal).reason).toBe(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED);
+      expect(reads).toBe(1);
+      expect(deletes(mock)).toEqual([]);
+    });
+    reads = 0;
+    const afterConflict = (req: Req) =>
+      req.method === "DELETE" ? mkResp(409, { error: "sandbox_busy", message: "auth2 is busy" }) : unauthorized(req);
+    await withRig({ intercept: afterConflict }, async ({ mock, inst }) => {
+      mock.seedSandbox({ id: "bx_auth2", name: "auth2", state: "stopped", labels: owned });
+      const err = await caught(inst.delete!(fx("k-auth2"), { id: "bx_auth2", generation: mock.getSandbox("bx_auth2")!.generation }));
+      expect((err as Refusal).reason).toBe(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED);
+      expect(reads).toBe(1);
+    });
+  });
+
+  // Neon review finding 3.
+  test("an abort while waiting to send the delete again is an unknown outcome, not the earlier refusal", async () => {
+    let sent = 0;
+    const intercept = (req: Req) => (req.method === "DELETE" ? (sent++, mkResp(409, { error: "sandbox_busy", message: "slow is busy" })) : undefined);
+    await withRig({ intercept, provider: { deleteSettlePollMs: 200 } }, async ({ mock, inst }) => {
+      mock.seedSandbox({ id: "bx_slow", name: "slow", state: "stopped", labels: owned });
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(new Error("operation cancelled")), 30);
+      const err = await caught(inst.delete!(fx("k-slow", ac.signal), { id: "bx_slow", generation: mock.getSandbox("bx_slow")!.generation }));
+      expect(err).toBeInstanceOf(OutcomeUnknown);
+      expect((err as Error).message).toContain("operation cancelled");
+      expect(sent).toBe(1);
+    });
+  });
+
+  // Neon review finding 4: only a sandbox DELETE refused with a conflict that is sent again has
+  // retry records. Anything else under `<key>-retry-1` is some other write.
+  test("replay and lookup follow a retry key only from a retried delete, and only to that delete", async () => {
+    const gone = { id: "bx_x", name: "x", state: "stopped", generation: 1, labels: owned };
+    const cases: Array<{ name: string; first: unknown; retry: unknown; adopts: boolean }> = [
+      {
+        name: "a retried delete",
+        first: { key: "k", method: "DELETE", path: "/sandboxes/bx_x", status: 409, response: { error: "sandbox_busy" } },
+        retry: { key: "k-retry-1", method: "DELETE", path: "/sandboxes/bx_x", status: 200, response: gone },
+        adopts: true,
+      },
+      {
+        name: "a named conflict, never retried",
+        first: { key: "k", method: "DELETE", path: "/sandboxes/bx_x", status: 409, response: { error: "sandbox_running" } },
+        retry: { key: "k-retry-1", method: "DELETE", path: "/sandboxes/bx_x", status: 200, response: gone },
+        adopts: false,
+      },
+      {
+        name: "a conflict from another verb",
+        first: { key: "k", method: "POST", path: "/sandboxes", status: 409, response: { error: "name_taken" } },
+        retry: { key: "k-retry-1", method: "DELETE", path: "/sandboxes/bx_x", status: 200, response: gone },
+        adopts: false,
+      },
+      {
+        name: "a retry key that holds another sandbox's delete",
+        first: { key: "k", method: "DELETE", path: "/sandboxes/bx_x", status: 409, response: { error: "sandbox_busy" } },
+        retry: { key: "k-retry-1", method: "DELETE", path: "/sandboxes/bx_other", status: 200, response: { ...gone, id: "bx_other" } },
+        adopts: false,
+      },
+      {
+        name: "a retry key that holds another verb",
+        first: { key: "k", method: "DELETE", path: "/sandboxes/bx_x", status: 409, response: { error: "sandbox_busy" } },
+        retry: { key: "k-retry-1", method: "POST", path: "/sandboxes/bx_x/stop", status: 200, response: { sandbox: gone, changed: true } },
+        adopts: false,
+      },
+    ];
+    for (const c of cases) {
+      const reads: string[] = [];
+      const net = {
+        async http(_dest: string, req: Req): Promise<HttpResponse> {
+          if (req.method === "GET" && req.path.startsWith("/operations/")) {
+            reads.push(req.path);
+            if (req.path === "/operations/k") return mkResp(200, c.first);
+            if (req.path === "/operations/k-retry-1") return mkResp(200, c.retry);
+            return mkResp(404, { error: "operation_absent", revision: 7 });
+          }
+          return mkResp(200, { sandboxes: [] });
+        },
+      } as unknown as Net;
+      const inst = await createBoatProvider().spec.configure({}, { instance: INSTANCE, clock, net });
+      const found = await inst.lookup!(fx("k"), { verb: "delete", request: { id: "bx_x", generation: 1 } });
+      expect([c.name, found.kind]).toEqual([c.name, c.adopts ? "completed" : "absent"]);
+      if (!c.adopts && (c.first as { method: string }).method !== "DELETE") expect(reads).toEqual(["/operations/k"]);
+      // delete() replays the retry's record only in the same case; otherwise it goes on to the list.
+      const replay = await caught(inst.delete!(fx("k"), { id: "bx_x", generation: 1 }).then((r) => Promise.reject(r)));
+      if (c.adopts) expect((replay as { repeated?: boolean }).repeated).toBe(true);
+      else expect((replay as Refusal).reason).toBe(Reason.SW_PROVIDER_TARGET_ABSENT);
+    }
   });
 });

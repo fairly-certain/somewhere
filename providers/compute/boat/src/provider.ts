@@ -122,8 +122,19 @@ const DELETE_CONFLICT_RETRIES = 2;
 function deleteRetryKey(key: string, retry: number): string {
   return `${key}-retry-${retry}`;
 }
-/** A boat.dev 4xx body that says the command was refused for its size. */
-const COMMAND_TOO_LARGE = /too[ _-]?(?:large|long|big)|exceed|max(?:imum)?[ _-]?(?:length|size|bytes)/i;
+/** Conflicts boat.dev names on a delete; neither is ever sent again. */
+const NAMED_DELETE_CONFLICTS: readonly string[] = ["generation_changed", "sandbox_running"];
+
+/**
+ * Whether a boat.dev 400 or 422 body says the command was refused for its size. It must name
+ * the command and its size both: `timeoutSeconds exceeds maximum of 600` and `quota exceeded`
+ * are other refusals.
+ */
+function saysCommandTooLarge(said: string): boolean {
+  if (!/command|payload|body|argv|argument/i.test(said)) return false;
+  if (/too[ _-]?(?:large|long|big)/i.test(said)) return true;
+  return /exceed|max(?:imum)?|limit/i.test(said) && /bytes|size|length|characters|\bkib\b|\bkb\b/i.test(said);
+}
 const SAVED_SNAPSHOT_POLL_MS = 2_000;
 const SAVED_SNAPSHOT_WAIT_MS = 300_000;
 
@@ -597,9 +608,16 @@ class BoatInstance implements ComputeInstance {
   private async fetchDeleteOperation(key: string, signal?: AbortSignal) {
     let result = await this.fetchOperation(key, signal);
     for (let retry = 1; retry <= DELETE_CONFLICT_RETRIES; retry++) {
-      if (!result.found || result.source !== "endpoint" || result.operation.status !== 409) break;
+      // A retry follows only a sandbox DELETE refused with a conflict delete() sends again.
+      if (!result.found || result.source !== "endpoint") break;
+      const op = result.operation;
+      if (op.status !== 409 || op.method !== "DELETE" || !op.path.startsWith("/sandboxes/")) break;
+      const refusedAs = (op.response as BoatErrorBody | null | undefined)?.error;
+      if (typeof refusedAs === "string" && NAMED_DELETE_CONFLICTS.includes(refusedAs)) break;
       const next = await this.fetchOperation(deleteRetryKey(key, retry), signal);
+      // Anything else under that key is another write's record, not this delete's retry.
       if (!next.found || next.source !== "endpoint") break;
+      if (next.operation.method !== "DELETE" || next.operation.path !== op.path) break;
       result = next;
     }
     return result;
@@ -922,7 +940,7 @@ class BoatInstance implements ComputeInstance {
     let res = await sendDelete(cx.key);
     for (let retry = 1; retry <= DELETE_CONFLICT_RETRIES && res.status === 409; retry++) {
       const conflict = parseError(res);
-      if (conflict.error === "generation_changed" || conflict.error === "sandbox_running") break;
+      if (typeof conflict.error === "string" && NAMED_DELETE_CONFLICTS.includes(conflict.error)) break;
       const settled = await this.settleForDeleteRetry(target, request.generation, settleDeadline, cx.signal);
       if (!settled) break;
       target = settled;
@@ -961,7 +979,12 @@ class BoatInstance implements ComputeInstance {
       .withResource(target.name);
   }
 
-  /** Reads one sandbox ahead of a delete. A sandbox that is gone refuses with `SW_PROVIDER_TARGET_ABSENT`. */
+  /**
+   * Reads one sandbox ahead of a delete, and never answers with the state it was handed: a
+   * caller acts on the state and generation this returns. A sandbox that is gone refuses with
+   * `SW_PROVIDER_TARGET_ABSENT`, a rejected token with `SW_PROVIDER_CREDENTIALS_EXPIRED`, and
+   * any other answer that is not a sandbox is `OutcomeUnknown`.
+   */
   private async readSandboxForDelete(sb: BoatSandbox, signal?: AbortSignal): Promise<BoatSandbox> {
     const res = await orUnknown("delete", () =>
       this.net.http(DESTINATION, { method: "GET", path: `/sandboxes/${encodeURIComponent(sb.id)}`, signal }),
@@ -971,9 +994,19 @@ class BoatInstance implements ComputeInstance {
         .withAction("delete")
         .withResource(sb.name);
     }
-    if (res.status !== 200) return sb;
+    if (res.status === 401) {
+      throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "boat.dev rejected the bearer token (401 unauthorized)")
+        .withAction("delete")
+        .withResource(sb.name);
+    }
+    if (res.status !== 200) {
+      throw new OutcomeUnknown("delete", `could not read ${sb.name} before deleting it: boat.dev answered HTTP ${res.status}`);
+    }
     const got = unwrapSandbox(parseUpstreamJson<unknown>(res, { provider: "boat", action: "delete", resource: sb.name, isWrite: true }));
-    return got && typeof got.state === "string" ? got : sb;
+    if (!got || typeof got.state !== "string") {
+      throw new OutcomeUnknown("delete", `could not read ${sb.name} before deleting it: boat.dev answered without a sandbox`);
+    }
+    return got;
   }
 
   /**
@@ -989,7 +1022,8 @@ class BoatInstance implements ComputeInstance {
       try {
         current = await this.readSandboxForDelete(current, signal);
       } catch (err) {
-        // An absent sandbox ends the wait; a read that failed is tried again until the deadline.
+        // A refusal (the sandbox is gone, the token was rejected) or an abort ends the wait;
+        // any other failed read is tried again until the deadline.
         if (err instanceof Refusal || signal?.aborted) throw err;
       }
     }
@@ -1003,7 +1037,8 @@ class BoatInstance implements ComputeInstance {
    * state, and returns the sandbox when a delete of the same generation may start from it.
    * It returns undefined when the delete should not be sent again: the budget is spent, the
    * sandbox did not settle or changed, or it could not be read. The refusal already in hand
-   * is then reported as it came. A sandbox that is gone refuses with `SW_PROVIDER_TARGET_ABSENT`.
+   * is then reported as it came. A refusal of the read itself (the sandbox is gone, the token
+   * was rejected) is thrown, and an abort is `OutcomeUnknown`, as it is before the first send.
    */
   private async settleForDeleteRetry(
     sb: BoatSandbox,
@@ -1019,7 +1054,11 @@ class BoatInstance implements ComputeInstance {
       if (kind !== "stopped" && kind !== "broken") return undefined;
       return (settled.generation ?? 1) === generation ? settled : undefined;
     } catch (err) {
-      if (err instanceof Refusal && err.reason === Reason.SW_PROVIDER_TARGET_ABSENT) throw err;
+      if (err instanceof Refusal) throw err;
+      if (signal?.aborted) {
+        if (err instanceof OutcomeUnknown) throw err;
+        throw new OutcomeUnknown("delete", err instanceof Error ? err.message : String(err));
+      }
       return undefined;
     }
   }
@@ -1177,7 +1216,7 @@ class BoatInstance implements ComputeInstance {
           // boat.dev refused the request before running anything; say so when it was for size.
           const errBody = parseError(res);
           const said = [errBody.error, errBody.code, errBody.message].filter((part) => typeof part === "string").join(" ");
-          if (res.status === 413 || COMMAND_TOO_LARGE.test(said)) {
+          if (res.status === 413 || saysCommandTooLarge(said)) {
             throw this.commandTooLarge(
               resourceLabel,
               `boat.dev refused the ${Buffer.byteLength(command)}-byte command on ${resourceLabel} as too large (HTTP ${res.status}${errBody.message ? `: ${errBody.message}` : ""})`,
@@ -1254,45 +1293,48 @@ class BoatInstance implements ComputeInstance {
         concurrency: Math.min(STAGE_STDIN_CONCURRENCY, this.execGuard.maxParallelPerSandbox),
       });
 
-    // A command boat.dev cannot be sent as it stands is staged as a script and run by a short launcher.
-    if (wireBytes(command) > maxBytes - COMMAND_WRAPPER_RESERVE_BYTES) {
-      const staged = await stage(Buffer.from(command, "utf8"), "script-");
-      if (staged.kind === "not_running") return Ran.notRunning(staged.state);
-      stagedPaths.push(staged.remotePath);
-      command = buildStagedScriptRunCommand({ remotePath: staged.remotePath, sha256: staged.digest, label: "forge-boat" });
-    }
-
-    if (request.stdin && request.stdin.byteLength > 0) {
-      const inline =
-        request.stdin.byteLength <= INLINE_STDIN_MAX_BYTES
-          ? `printf '%s' '${Buffer.from(request.stdin).toString("base64")}' | base64 -d | { ${command}; }`
-          : undefined;
-      if (inline !== undefined && wireBytes(inline) <= maxBytes) {
-        command = inline;
-      } else {
-        const staged = await stage(request.stdin, "");
-        if (staged.kind === "not_running") {
-          await this.removeStaged(exec, stagedPaths);
-          return Ran.notRunning(staged.state);
-        }
+    try {
+      // A command boat.dev cannot be sent as it stands is staged as a script and run by a short launcher.
+      if (wireBytes(command) > maxBytes - COMMAND_WRAPPER_RESERVE_BYTES) {
+        const staged = await stage(Buffer.from(command, "utf8"), "script-");
+        if (staged.kind === "not_running") return Ran.notRunning(staged.state);
         stagedPaths.push(staged.remotePath);
-        command = buildStagedStdinRunCommand({
-          remotePath: staged.remotePath,
-          sha256: staged.digest,
-          command,
-          label: "forge-boat",
-        });
+        command = buildStagedScriptRunCommand({ remotePath: staged.remotePath, sha256: staged.digest, label: "forge-boat" });
       }
-    }
 
-    // Staging keeps every command under the ceiling; this refuses, before anything runs, one that still is not.
-    const bytes = wireBytes(command);
-    if (bytes > maxBytes) {
+      if (request.stdin && request.stdin.byteLength > 0) {
+        const inline =
+          request.stdin.byteLength <= INLINE_STDIN_MAX_BYTES
+            ? `printf '%s' '${Buffer.from(request.stdin).toString("base64")}' | base64 -d | { ${command}; }`
+            : undefined;
+        if (inline !== undefined && wireBytes(inline) <= maxBytes) {
+          command = inline;
+        } else {
+          const staged = await stage(request.stdin, "");
+          // Nothing can be removed from a sandbox that is not running.
+          if (staged.kind === "not_running") return Ran.notRunning(staged.state);
+          stagedPaths.push(staged.remotePath);
+          command = buildStagedStdinRunCommand({
+            remotePath: staged.remotePath,
+            sha256: staged.digest,
+            command,
+            label: "forge-boat",
+          });
+        }
+      }
+
+      // Staging keeps every command under the ceiling; this refuses, before anything runs, one that still is not.
+      const bytes = wireBytes(command);
+      if (bytes > maxBytes) {
+        throw this.commandTooLarge(
+          request.machine,
+          `the command for ${request.machine} is ${bytes} bytes once wrapped, and boat.dev runs at most ${maxBytes} bytes as one command; pass large inputs on stdin or write them to a file first`,
+        );
+      }
+    } catch (err) {
+      // The command was never sent, so nothing will remove what was staged for it.
       await this.removeStaged(exec, stagedPaths);
-      throw this.commandTooLarge(
-        request.machine,
-        `the command for ${request.machine} is ${bytes} bytes once wrapped, and boat.dev runs at most ${maxBytes} bytes as one command; pass large inputs on stdin or write them to a file first`,
-      );
+      throw err;
     }
 
     if (detached) {
@@ -1311,7 +1353,15 @@ class BoatInstance implements ComputeInstance {
       });
     }
 
-    const ran = await this.execSingleCommand(found.id, cx.key, command, Math.min(600, Math.max(1, Math.ceil(request.timeoutMs / 1000))), cx.signal, request.machine);
+    let ran: GuestExecResult;
+    try {
+      ran = await this.execSingleCommand(found.id, cx.key, command, Math.min(600, Math.max(1, Math.ceil(request.timeoutMs / 1000))), cx.signal, request.machine);
+    } catch (err) {
+      // A refusal means boat.dev ran nothing, so the command's own cleanup never happens. After
+      // an unknown outcome the command may still be running and reading what was staged.
+      if (err instanceof Refusal) await this.removeStaged(exec, stagedPaths);
+      throw err;
+    }
     if (ran.kind === "not_running") return Ran.notRunning(ran.state);
     if (ran.stdout) await output.stdout(ran.stdout);
     if (ran.stderr) await output.stderr(ran.stderr);

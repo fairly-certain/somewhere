@@ -67,6 +67,39 @@ function shExec(calls?: ExecCall[], env?: Record<string, string>): GuestExec {
 
 const scratch = mkdtempSync(join(tmpdir(), "sw-exec-hardening-"));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+
+/**
+ * The shells a guest's `sh` may be, each as a directory holding it under the name `sh`. dash
+ * is `/bin/sh` on Debian and Ubuntu, bash on Fedora and RHEL, busybox ash on Alpine. They
+ * differ where it matters here: bash reads `((` as arithmetic, dash does not.
+ */
+const guestShells: Array<{ name: string; binDir: string }> = ["dash", "bash", "busybox"].flatMap((name) => {
+  const found = Bun.which(name);
+  if (!found) return [];
+  const binDir = join(scratch, `sh-${name}`);
+  mkdirSync(binDir, { recursive: true });
+  symlinkSync(found, join(binDir, "sh"));
+  return [{ name, binDir }];
+});
+
+/** A GuestExec whose `sh`, for the command and for every `sh` it starts in turn, is the one in `binDir`. */
+function shellExec(binDir: string, calls?: ExecCall[]): GuestExec {
+  return async (command, options) => {
+    calls?.push({ command, ...options });
+    const proc = Bun.spawn([join(binDir, "sh"), "-c", command], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return { kind: "ran", exitCode, stdout, stderr };
+  };
+}
 let scratchSeq = 0;
 function scratchDir(): string {
   const dir = join(scratch, `d${scratchSeq++}`);
@@ -1057,6 +1090,88 @@ describe("staged command script", () => {
     expect(() => buildStagedScriptRunCommand({ remotePath: script, sha256: "nothex", label: "forge-boat" })).toThrow(RangeError);
     expect(() => buildStagedScriptRunCommand({ remotePath: script, sha256: sha256Hex(Buffer.from("x")), label: "bad label'" })).toThrow(RangeError);
   });
+});
+
+describe("generated commands under dash, bash and busybox ash", () => {
+  test("bash and at least one other shell are here to test against", () => {
+    expect(guestShells.map((s) => s.name)).toContain("bash");
+    expect(guestShells.length).toBeGreaterThanOrEqual(2);
+  });
+
+  for (const shell of guestShells) {
+    // Neon review finding 1: the launcher starts with `(`, and the detached runner wrapped it
+    // as `(launcher)`. bash read the `((` as arithmetic and never ran the staged command.
+    test(`${shell.name}: a staged command runs detached`, async () => {
+      const tmpDir = scratchDir();
+      const script = join(scratchDir(), "script");
+      const text = `echo "from the script"; echo "to stderr" >&2; exit 7`;
+      writeFileSync(script, text);
+      const io = collector();
+      const result = await runDetachedWithDrain({
+        instanceId: "inst",
+        resource: "m1",
+        pollIntervalMs: 20,
+        exec: shellExec(shell.binDir),
+        key: `k-staged-${shell.name}`,
+        tmpDir,
+        timeoutMs: 20_000,
+        output: io.writer,
+        command: buildStagedScriptRunCommand({ remotePath: script, sha256: sha256Hex(Buffer.from(text)), label: "forge-boat" }),
+      });
+      expect(result).toEqual({ kind: "exited", status: 7 });
+      expect(io.out()).toBe("from the script\n");
+      expect(io.err()).toBe("to stderr\n");
+      expect(existsSync(script)).toBe(false);
+      expect(readdirSync(tmpDir)).toEqual([]);
+    });
+
+    test(`${shell.name}: a detached command may start with a subshell and end in a comment`, async () => {
+      for (const [command, out, status] of [
+        ["(echo sub; exit 3)", "sub\n", 3],
+        ["((1 + 1)) && echo the-arithmetic-command-still-works", "the-arithmetic-command-still-works\n", 0],
+        ["echo hi # a comment that must not swallow the closing parenthesis", "hi\n", 0],
+      ] as const) {
+        // busybox ash and dash have no `((` arithmetic command of their own to run.
+        if (command.startsWith("((") && shell.name !== "bash") continue;
+        const tmpDir = scratchDir();
+        const io = collector();
+        const result = await runDetachedWithDrain({
+          instanceId: "inst",
+          resource: "m1",
+          pollIntervalMs: 20,
+          exec: shellExec(shell.binDir),
+          key: `k-shape-${shell.name}`,
+          tmpDir,
+          timeoutMs: 20_000,
+          output: io.writer,
+          command,
+        });
+        expect(result).toEqual({ kind: "exited", status });
+        expect(io.out()).toBe(out);
+      }
+    });
+
+    // Neon review finding 8.
+    test(`${shell.name}: the launcher runs the staged text byte for byte`, async () => {
+      const run = async (text: string) => {
+        const script = join(scratchDir(), "script");
+        writeFileSync(script, text);
+        return shellExec(shell.binDir)(
+          buildStagedScriptRunCommand({ remotePath: script, sha256: sha256Hex(Buffer.from(text)), label: "forge-boat" }),
+          { tag: "run", timeoutSeconds: 10 },
+        );
+      };
+      // A trailing backslash-newline is a line continuation; stripped of its newline it would print a backslash.
+      expect(await run("echo hi \\\n")).toEqual({ kind: "ran", exitCode: 0, stdout: "hi\n", stderr: "" });
+      // Trailing newlines are kept, so a here-document's last line still ends.
+      expect(await run("cat <<EOF\nline\nEOF\n\n\n")).toEqual({ kind: "ran", exitCode: 0, stdout: "line\n", stderr: "" });
+      // A text that starts with `-` is a command to look up, not an option of eval.
+      const dashed = await run("-n");
+      if (dashed.kind !== "ran") throw new Error("expected ran");
+      expect(dashed.exitCode).toBe(127);
+      expect(dashed.stdout).toBe("");
+    });
+  }
 });
 
 describe("runDetachedWithDrain", () => {

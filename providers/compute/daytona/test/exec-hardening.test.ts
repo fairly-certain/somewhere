@@ -614,6 +614,24 @@ describe("provider-daytona concurrent exec isolation", () => {
     }
   });
 
+  // Neon review finding 1: `(command)` around a command that starts with `(` made `((`, which
+  // bash reads as arithmetic. /bin/sh is bash on Fedora and RHEL images.
+  test("a command that starts with a subshell or ends in a comment runs under dash, bash and busybox ash", () => {
+    const shells = [["dash"], ["bash"], ["busybox", "sh"]].filter((argv) => Bun.which(argv[0]!) !== null);
+    expect(shells.map((argv) => argv[0])).toContain("bash");
+    for (const argv of shells) {
+      for (const [command, out, err, status] of [
+        ["(echo sub; echo warn >&2; exit 3)", "sub\n", "warn\n", 3],
+        ["echo hi # a comment that must not swallow the closing parenthesis", "hi\n", "", 0],
+      ] as const) {
+        const proc = Bun.spawnSync([...argv, "-c", buildSplitStreamCommand(command)]);
+        const merged = proc.stdout.toString();
+        const decode = (marker: string) => Buffer.from(merged.match(new RegExp(`${marker}=([A-Za-z0-9+/=]*)`))![1]!, "base64").toString("utf8");
+        expect([argv[0], proc.exitCode, decode("__SW_OUT__"), decode("__SW_ERR__"), proc.stderr.toString()]).toEqual([argv[0], status, out, err, ""]);
+      }
+    }
+  });
+
   test("an existing capture directory is refused with exit 125 on stderr, and its contents are left alone", async () => {
     const nonce = `${Date.now().toString(16).padStart(12, "0")}${"ab".repeat(6)}`;
     const taken = `${SPLIT_STREAM_DIR_PREFIX}${nonce}`;
@@ -629,20 +647,6 @@ describe("provider-daytona concurrent exec isolation", () => {
       expect(readFileSync(join(taken, "out"), "utf8")).toBe("someone else's bytes");
     } finally {
       rmSync(taken, { recursive: true, force: true });
-    }
-  });
-
-  test("a shell ended by SIGTERM mid-command still removes its capture directory", async () => {
-    const nonce = `${Date.now().toString(16).padStart(12, "0")}${"cd".repeat(6)}`;
-    const captureDir = `${SPLIT_STREAM_DIR_PREFIX}${nonce}`;
-    const proc = Bun.spawn(["sh", "-c", buildSplitStreamCommand("echo started; sleep 0.3", nonce)], { stdout: "pipe", stderr: "pipe" });
-    try {
-      await waitFor(() => existsSync(join(captureDir, "out")) && readFileSync(join(captureDir, "out"), "utf8") === "started\n", "the command to start");
-      proc.kill("SIGTERM");
-      expect(await proc.exited).toBe(143);
-      expect(existsSync(captureDir)).toBe(false);
-    } finally {
-      rmSync(captureDir, { recursive: true, force: true });
     }
   });
 });

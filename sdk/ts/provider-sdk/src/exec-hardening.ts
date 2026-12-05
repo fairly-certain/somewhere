@@ -839,6 +839,11 @@ export interface StagedScriptRunCommandOptions {
  * ends. It runs in a subshell of the shell that would have run the command inline: the
  * command behaves the same, and neither its `exit` nor the launcher's ends a wrapper around
  * it (such as {@link buildStagedStdinRunCommand}) before that wrapper's own cleanup.
+ *
+ * The text is run byte for byte: a sentinel keeps the trailing newlines `$(...)` would strip,
+ * and a leading space keeps a text that starts with `-` from being read as an `eval` option.
+ * The launcher starts with `(`. A caller that puts it in a subshell of its own must write
+ * `( launcher )`, with the space: bash reads `((` as the start of an arithmetic command.
  */
 export function buildStagedScriptRunCommand(options: StagedScriptRunCommandOptions): string {
   assertSha256Hex(options.sha256);
@@ -848,8 +853,8 @@ export function buildStagedScriptRunCommand(options: StagedScriptRunCommandOptio
     `if command -v sha256sum >/dev/null 2>&1; then __sw_got=$(sha256sum "$__sw_t" | awk '{print $1}'); ` +
     `else __sw_got=$(shasum -a 256 "$__sw_t" | awk '{print $1}'); fi; ` +
     `if [ "$__sw_got" != '${options.sha256}' ]; then rm -f "$__sw_t"; echo "${options.label}: staged command checksum mismatch" >&2; exit 125; fi; ` +
-    `__sw_c=$(cat "$__sw_t") || { rm -f "$__sw_t"; echo "${options.label}: staged command unreadable" >&2; exit 125; }; ` +
-    `rm -f "$__sw_t"; eval "$__sw_c")`
+    `__sw_c=$(cat "$__sw_t" && printf x) || { rm -f "$__sw_t"; echo "${options.label}: staged command unreadable" >&2; exit 125; }; ` +
+    `rm -f "$__sw_t"; eval " \${__sw_c%x}")`
   );
 }
 
@@ -895,7 +900,9 @@ function buildDetachedLaunchCommand(qDir: string, command: string): string {
   // The runner records its own pid with an atomic rename. A plain `>pid` redirect truncates
   // the file first, and a poll that read it in that window saw an empty pid, failed
   // `kill -0 ""` and reported a live job as dead.
-  const runnerScript = `printf '%s' "$$" >${qDir}/pid.tmp && mv ${qDir}/pid.tmp ${qDir}/pid; set +e; (${command}) >${qDir}/out 2>${qDir}/err; rc=$?; printf '%s' "$rc" >${qDir}/rc.tmp && mv ${qDir}/rc.tmp ${qDir}/rc`;
+  // `( command` and a newline before `)`: a command that itself starts with `(` must not make
+  // `((`, which bash reads as arithmetic, and one that ends in a comment must not swallow `)`.
+  const runnerScript = `printf '%s' "$$" >${qDir}/pid.tmp && mv ${qDir}/pid.tmp ${qDir}/pid; set +e; ( ${command}\n) >${qDir}/out 2>${qDir}/err; rc=$?; printf '%s' "$rc" >${qDir}/rc.tmp && mv ${qDir}/rc.tmp ${qDir}/rc`;
   // The runner is written to a file once, by the `printf` builtin, and run from there. It was
   // once passed as a `sh -c` argument in both setsid branches, so the launch carried the
   // command twice: a command over about 64 KiB then overflowed the 128 KiB Linux allows one

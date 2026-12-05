@@ -128,11 +128,13 @@ export function buildSplitStreamCommand(command: string, nonce: string = randomB
   const refused = Buffer.from(`${STDIN_STAGE_LABEL}: cannot create the private capture directory ${dir}\n`).toString("base64");
   return (
     `if ! mkdir -m 700 ${dir} 2>/dev/null; then printf '__SW_OUT__=\\n__SW_ERR__=%s\\n' '${refused}'; exit 125; fi; ` +
-    // The trap removes the directory when the shell is ended early, not only on the normal path.
-    `trap 'rm -rf ${dir}' EXIT; trap 'exit 143' HUP INT TERM; ` +
-    `(${command}) >${dir}/out 2>${dir}/err; __sw_rc=$?; ` +
+    // No trap: one would change how the shell answers the signal that ends a timed-out
+    // command. A shell killed mid-command leaves its directory, as it always left its files.
+    // `( command` and a newline before `)`: a command that starts with `(` must not make `((`,
+    // which bash reads as arithmetic, and one that ends in a comment must not swallow `)`.
+    `( ${command}\n) >${dir}/out 2>${dir}/err; __sw_rc=$?; ` +
     `printf '__SW_OUT__=%s\\n__SW_ERR__=%s\\n' "$(base64 < ${dir}/out | tr -d '\\n')" "$(base64 < ${dir}/err | tr -d '\\n')"; ` +
-    `exit $__sw_rc`
+    `rm -rf ${dir}; exit $__sw_rc`
   );
 }
 
