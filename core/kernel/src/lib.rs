@@ -67,6 +67,7 @@ pub mod invariant;
 mod kernel;
 mod lease;
 pub mod ledger;
+mod lend;
 mod lifetime;
 mod log;
 pub mod notify;

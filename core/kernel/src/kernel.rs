@@ -2096,7 +2096,15 @@ impl Kernel {
                     }),
                 )?],
             )?;
-            let id = submit(core, tx, intent, false, now)?.operation();
+            let lender = crate::lend::lender_of(core, tx, record)?;
+            let how = crate::observability::ChildDispatch {
+                lender: lender.as_ref(),
+                ..Default::default()
+            };
+            let id = crate::observability::submit_with_cause_opts(
+                core, tx, intent, false, None, how, now,
+            )?
+            .operation();
             child.id = Some(id);
             core.append(
                 tx,

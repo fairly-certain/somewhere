@@ -14,6 +14,7 @@ use crate::generation::Generations;
 use crate::id::{DecisionId, OperationId};
 use crate::intent::{Intent, Scope};
 use crate::kernel::{Abort, Core, Submitted};
+use crate::observability::{ChildDispatch, OnRefusal};
 use crate::operation::{Operation, fold};
 use crate::pipeline::{self, Conclusion};
 use crate::principal::IntentKey;
@@ -126,6 +127,7 @@ pub(super) fn dispatch_planned(
 ) -> Result<bool, Abort> {
     let parent = record.id;
     let arguments = pipeline::hydrate_arguments(tx, &record.arguments)?;
+    let lender = crate::lend::lender(core, record, &arguments);
     let dispatched_children = dispatched(core, tx, record)?;
     let planned = (composite.plan)(&arguments, &dispatched_children);
     let plan = planned.children;
@@ -176,13 +178,23 @@ pub(super) fn dispatch_planned(
         )?;
         core.append(tx, vec![recorded])?;
         let is_waited = planned.wait_for.contains(&key);
+        let how = ChildDispatch {
+            on_refusal: if is_waited {
+                OnRefusal::Settle
+            } else {
+                OnRefusal::Refuse
+            },
+            // A child another daemon decides is lent nothing here: this log records only the
+            // proxy that carries it.
+            lender: lender.as_ref().filter(|_| remote.is_none()),
+        };
         let (id, new, live) = match crate::observability::submit_with_cause_opts(
             core,
             tx,
             intent.clone(),
             spec.background,
             None,
-            is_waited,
+            how,
             now,
         ) {
             Ok(Submitted::Accepted { operation, .. }) => {

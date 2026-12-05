@@ -16,6 +16,7 @@ mod driver;
 mod generations;
 #[cfg(feature = "faults")]
 mod invariant;
+mod lent_approval;
 mod model;
 mod operations_view;
 #[cfg(feature = "faults")]

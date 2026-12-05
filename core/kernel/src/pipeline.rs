@@ -50,7 +50,7 @@ use crate::intent::{Intent, Scope};
 use crate::kernel::{Abort, Core};
 use crate::lease::{Held, LeaseRequest, Mode, Presented, ResourceRef};
 use crate::operation::Operation;
-use crate::policy::{self, Ask, Decision, Effect, IntentRef, Question};
+use crate::policy::{self, Ask, Decision, Effect, IntentRef, Lender, Question};
 use crate::principal::IntentKey;
 use crate::reason;
 use crate::registry::CapabilityDecl;
@@ -352,8 +352,9 @@ pub(crate) fn resources_in(
 }
 
 impl Admitted {
-    /// Stage 2, Decide: the Decision over the question, with the modules' facts.
-    pub(crate) fn decide(self, core: &mut Core, now: Timestamp) -> Decide {
+    /// Stage 2, Decide: the Decision over the question, with the modules' facts and, for a
+    /// child the kernel dispatched from an approved composite's plan, its `lender`.
+    pub(crate) fn decide(self, core: &mut Core, lender: Option<&Lender>, now: Timestamp) -> Decide {
         let id: DecisionId = core.new_id(now);
         let question = Question {
             principal: self.intent.principal.clone(),
@@ -380,7 +381,7 @@ impl Admitted {
             &self.intent.arguments,
             &question,
         );
-        let decision = policy::evaluate(&question, &modules, &core.policy, id, now);
+        let decision = policy::evaluate_lent(&question, &modules, &core.policy, lender, id, now);
         match decision.outcome {
             Effect::Allow => Decide::Allow(Box::new(Decided {
                 admitted: self,
@@ -399,9 +400,7 @@ impl Admitted {
             Effect::Deny | Effect::None => Decide::Deny(Box::new(denied(&decision, &core.policy))),
         }
     }
-}
 
-impl Admitted {
     /// Stage 2 for an Intent the kernel submits in consequence of one a person sent, such
     /// as the save an always reply asks for: the question names no effect class, the
     /// kernel's own statement is read before the policy's layers with the kernel's facts,

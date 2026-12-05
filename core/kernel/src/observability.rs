@@ -45,25 +45,57 @@ pub(crate) fn submit_with_cause(
     cause: Option<crate::CausalLineage>,
     now: Timestamp,
 ) -> Result<Submitted, Abort> {
-    submit_with_cause_opts(core, tx, intent, background, cause, false, now)
+    submit_with_cause_opts(
+        core,
+        tx,
+        intent,
+        background,
+        cause,
+        ChildDispatch::default(),
+        now,
+    )
 }
 
-/// Stages 1 to 5 for one Intent with optional causal lineage and optional synchronous settlement
-/// when a waited child composite's own child dispatch is refused after the child was recorded.
+/// What the kernel's own dispatch of a composite's child adds to its submission. The default
+/// is every other Intent's: nothing settles in its place and nothing is lent to it.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ChildDispatch<'a> {
+    pub(crate) on_refusal: OnRefusal,
+    /// The approved Operation whose plan dispatched the Intent, which may lend its approval
+    /// to it (`crate::lend`). None for every Intent a client submits.
+    pub(crate) lender: Option<&'a crate::policy::Lender>,
+}
+
+/// What happens when a recorded child's own child dispatch is refused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum OnRefusal {
+    /// The refusal refuses the whole submission.
+    #[default]
+    Refuse,
+    /// The child settles failed at once, as one its parent's plan waits on does, so the plan's
+    /// next turn sees the failure.
+    Settle,
+}
+
+/// Stages 1 to 5 for one Intent with optional causal lineage. A child the kernel dispatches
+/// from a composite's plan is submitted as `how` says: with optional synchronous
+/// settlement when its own child dispatch is refused after it was recorded, and with its
+/// lender.
 pub(crate) fn submit_with_cause_opts(
     core: &mut Core,
     tx: &mut Txn<'_, Full>,
     intent: Intent,
     background: bool,
     cause: Option<crate::CausalLineage>,
-    settle_on_child_refusal: bool,
+    how: ChildDispatch<'_>,
     now: Timestamp,
 ) -> Result<Submitted, Abort> {
+    let ChildDispatch { on_refusal, lender } = how;
     let admitted = match pipeline::admit_with_cause(core, tx, intent, background, cause, now)? {
         Admission::Existing(operation) => return Ok(Submitted::Existing { operation }),
         Admission::New(admitted) => *admitted,
     };
-    let decided = match admitted.decide(core, now) {
+    let decided = match admitted.decide(core, lender, now) {
         Decide::Allow(decided) => *decided,
         Decide::Ask(asked) => {
             let (recorded, ask) = asked.record_waiting(core, tx, now)?;
@@ -79,7 +111,7 @@ pub(crate) fn submit_with_cause_opts(
         .acquire(core, tx, now)?
         .record(core, tx, now)?;
     let operation = recorded.operation;
-    if !settle_on_child_refusal {
+    if on_refusal == OnRefusal::Refuse {
         dispatch_children(core, tx, operation, now)?;
         return Ok(Submitted::Accepted {
             operation,
