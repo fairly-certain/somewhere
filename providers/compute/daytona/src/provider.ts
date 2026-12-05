@@ -655,9 +655,17 @@ class DaytonaInstance implements ComputeInstance {
 
   async allocate(cx: AllocateContext, request: AllocateRequest): Promise<AllocationReceipt> {
     const name = request.name ?? `daytona-${cx.key.slice(0, 12)}`;
+    // Only a failed pre-create list read is tolerated (the create below is idempotent by key).
+    // Everything after the read runs outside this catch: a sandbox this key already created must
+    // never fall through to a second POST /sandbox because settling or probing it failed.
+    let listed: DaytonaSandbox[] | undefined;
     try {
-      const { sandboxes } = await this.listSandboxes(cx.signal);
-      const byKey = sandboxes.find((sb) => readAttempt(sb.labels) === cx.key);
+      listed = (await this.listSandboxes(cx.signal)).sandboxes;
+    } catch (err) {
+      if (err instanceof Refusal) throw err;
+    }
+    if (listed) {
+      const byKey = listed.find((sb) => readAttempt(sb.labels) === cx.key);
       if (byKey) {
         const existingName = sandboxForgeName(byKey);
         if (existingName !== name) {
@@ -671,10 +679,8 @@ class DaytonaInstance implements ComputeInstance {
         const { resource, native } = this.enrich(settled, await this.exposeConfiguredPorts(settled, cx.signal));
         return { action: "create", resource, repeated: true, native };
       }
-      const existing = sandboxes.find((sb) => sandboxForgeName(sb) === name);
+      const existing = listed.find((sb) => sandboxForgeName(sb) === name);
       if (existing) admitVerb("allocate", name, { kind: "listed", state: mapDaytonaState(existing.state) });
-    } catch (err) {
-      if (err instanceof Refusal) throw err;
     }
 
     const requestedMemoryMiB =
@@ -1125,7 +1131,7 @@ class DaytonaInstance implements ComputeInstance {
           label: STDIN_STAGE_LABEL,
           signal: cx.signal,
           chunkBytes: STAGE_STDIN_CHUNK_BYTES,
-          concurrency: Math.min(DEFAULT_STAGE_STDIN_CONCURRENCY, this.execGuard.maxPerSandbox),
+          concurrency: Math.min(DEFAULT_STAGE_STDIN_CONCURRENCY, this.execGuard.maxParallelPerSandbox),
         });
         if (staged.kind === "not_running") return Ran.notRunning(staged.state);
         cmd = buildStagedStdinRunCommand({

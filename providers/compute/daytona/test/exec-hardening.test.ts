@@ -457,4 +457,43 @@ describe("provider-daytona exec hardening", () => {
     });
     expect(directGets).toBe(2);
   });
+
+  test("a retried allocate whose sandbox exists but never becomes exec-ready is OutcomeUnknown, never a second POST /sandbox", async () => {
+    let posts = 0;
+    let probes = 0;
+    const existing = { ...sandbox("sb-existing", "box-1", "started"), labels: { "sw.instance": INSTANCE, "sw.name": "box-1", "sw.attempt": "k-alloc-1" } };
+    const inst = await configure(
+      async (dest, req) => {
+        if (dest === "daytona-api") {
+          if (req.method === "GET" && req.path.startsWith("/operations/")) return mkResp(404, {});
+          if (req.method === "GET" && req.path === "/sandbox") return mkResp(200, { items: [existing] });
+          if (req.method === "GET" && req.path === "/sandbox/sb-existing") return mkResp(200, existing);
+          if (req.method === "POST" && req.path === "/sandbox") {
+            posts++;
+            return mkResp(409, { message: "sandbox box-1 already exists" });
+          }
+          return mkResp(404, {});
+        }
+        if (req.method === "POST" && TOOLBOX.test(req.path)) {
+          probes++;
+          return mkResp(200, { exitCode: 1, result: "toolbox agent not listening" });
+        }
+        return mkResp(404, {});
+      },
+      { guestExecReadyTimeoutMs: 60 },
+    );
+
+    let failed: unknown;
+    try {
+      await inst.allocate!(fx("k-alloc-1"), { name: "box-1", spec: {} });
+    } catch (err) {
+      failed = err;
+    }
+    // The sandbox this key created exists: its readiness is unproven, so the outcome is
+    // unknown. Falling through to another create would duplicate it or misreport a 409.
+    expect(failed).toBeInstanceOf(OutcomeUnknown);
+    expect((failed as Error).message).toContain("guest exec channel on box-1 did not become ready");
+    expect(posts).toBe(0);
+    expect(probes).toBeGreaterThan(0);
+  });
 });
