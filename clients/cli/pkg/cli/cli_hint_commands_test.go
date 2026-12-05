@@ -179,6 +179,11 @@ func TestHintCommandValidatorRejectsPhantomCommands(t *testing.T) {
 		"sw operation get op_123",
 		"sw boguscmd",
 		"sw provider add --bogus-flag docker",
+		"sw provider",
+		"sw daemon",
+		"sw doctor bogus",
+		"sw daemon install bogus",
+		"sw provider add docker bogus",
 	} {
 		if err := verifyHintCommandResolves(root, bogus); err == nil {
 			t.Errorf("verifyHintCommandResolves(%q) succeeded, want error", bogus)
@@ -312,15 +317,20 @@ func verifyHintCommandResolves(root *cobra.Command, cmdLine string) error {
 		}
 		nonFlag = append(nonFlag, tok)
 	}
-	found, _, err := root.Find(nonFlag)
+	found, remaining, err := root.Find(nonFlag)
 	if err != nil {
 		return err
 	}
 	if found == nil || found == root {
 		return &hintResolveError{cmdLine: cmdLine, reason: "fell back to root command (unknown subcommand)"}
 	}
-	if !found.Runnable() {
+	if !found.Runnable() || found.Annotations[helpGroupAnnotation] == "true" {
 		return &hintResolveError{cmdLine: cmdLine, reason: "resolved to non-runnable group command " + strconv.Quote(found.CommandPath())}
+	}
+	if len(remaining) > 0 && found.Args != nil {
+		if argsErr := found.Args(found, remaining); argsErr != nil {
+			return &hintResolveError{cmdLine: cmdLine, reason: argsErr.Error()}
+		}
 	}
 	resolve := CobraResolver(root)
 	if err := resolve(tokens); err != nil {

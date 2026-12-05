@@ -873,7 +873,10 @@ type providerAddResult struct {
 }
 
 func newProviderAddCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
-	var instance string
+	var (
+		instance string
+		image    string
+	)
 	cmd := &cobra.Command{
 		Use:   "add <kind>",
 		Short: "Register a compute provider instance in ~/.config/somewhere/config.toml",
@@ -883,10 +886,11 @@ func newProviderAddCommand(options *globalOptions, daemon daemonPaths) *cobra.Co
 		Args:        cobra.ExactArgs(1),
 		Annotations: map[string]string{skipConfigAnnotation: "true"},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return providerAdd(cmd.Context(), cmd.OutOrStdout(), options, daemon.socket, args[0], instance)
+			return providerAdd(cmd.Context(), cmd.OutOrStdout(), options, daemon.socket, args[0], instance, image)
 		},
 	}
 	cmd.Flags().StringVar(&instance, "instance", "", "Instance ID to register in config (defaults to local for host runtimes, or <kind>)")
+	cmd.Flags().StringVar(&image, "image", "", "Workspace base image (for docker, must be digest-pinned name@sha256:<64 hex>; defaults to pinned Ubuntu 24.04)")
 	return cmd
 }
 
@@ -975,7 +979,20 @@ func notifyDaemonConfigReload(ctx context.Context, socket string) bool {
 	return setup.giveWay(probeCtx, running.Daemon) == nil
 }
 
-func providerAdd(ctx context.Context, out io.Writer, options *globalOptions, socket, rawKind, instance string) error {
+func isValidDigestPinnedImage(image string) bool {
+	name, digest, ok := strings.Cut(image, "@sha256:")
+	if !ok || strings.TrimSpace(name) == "" || len(digest) != 64 {
+		return false
+	}
+	for _, r := range digest {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func providerAdd(ctx context.Context, out io.Writer, options *globalOptions, socket, rawKind, instance, rawImage string) error {
 	kind := strings.TrimSpace(rawKind)
 	cfgPath, err := resolveProviderConfigPath(options)
 	if err != nil {
@@ -989,6 +1006,18 @@ func providerAdd(ctx context.Context, out io.Writer, options *globalOptions, soc
 		).WithHint("Install a provider bundle first with `sw provider install <bundle-dir> --instance <id>`, or discover available providers with `sw provider search`.")
 	}
 
+	var explicitCfg map[string]string
+	trimmedImage := strings.TrimSpace(rawImage)
+	if trimmedImage != "" {
+		if kind == "docker" && !isValidDigestPinnedImage(trimmedImage) {
+			return clierror.New(
+				"SW_CONFIG_VALIDATION_FAILED",
+				fmt.Sprintf("--image %q must be pinned by SHA-256 digest (name@sha256:<64 lowercase hex>)", trimmedImage),
+			)
+		}
+		explicitCfg = map[string]string{"image": trimmedImage}
+	}
+
 	instanceID := strings.TrimSpace(instance)
 	if instanceID == "" {
 		instanceID = defaultProviderInstanceID(cfgPath, kind)
@@ -1000,9 +1029,9 @@ func providerAdd(ctx context.Context, out io.Writer, options *globalOptions, soc
 		)
 	}
 
-	added, err := upsertConfigInstance(cfgPath, instanceID, kind)
+	added, err := config.UpsertInstanceWithConfig(cfgPath, instanceID, kind, explicitCfg)
 	if err != nil {
-		if strings.Contains(err.Error(), "already defines instance") {
+		if errors.Is(err, config.ErrInstanceConflict) || strings.Contains(err.Error(), "already defines instance") {
 			return clierror.New("SW_PROVIDER_INSTANCE_CONFLICT", err.Error()).
 				WithHint(fmt.Sprintf("Pass `--instance <id>` to register %s under a distinct instance ID.", kind))
 		}

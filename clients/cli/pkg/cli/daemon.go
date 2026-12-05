@@ -1045,14 +1045,17 @@ func writePrivateFile(path, content string) error {
 }
 
 // hasExistingProviderConfig reports whether ~/.config/somewhere/config.{toml,yaml}
-// already defines any provider instance or host backend section (or cannot be parsed,
-// in which case auto-bootstrap refuses to modify it).
+// already defines any provider instance or host backend section (or cannot be read/parsed,
+// in which case auto-bootstrap fails closed and refuses to modify it).
 func hasExistingProviderConfig(home string) bool {
 	configDir := filepath.Join(home, ".config", "somewhere")
 	for _, name := range []string{"config.toml", "config.yaml"} {
 		path := filepath.Join(configDir, name)
 		if _, err := os.Stat(path); err != nil {
-			continue
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return true
 		}
 		configured, err := config.HasConfiguredProvider(path)
 		if err != nil || configured {
@@ -1065,7 +1068,9 @@ func hasExistingProviderConfig(home string) bool {
 // bootstrapLocalProvider seeds a zero-privilege local compute provider instance
 // ("local", kind "apple" or "docker") in the host's global config when neither
 // config.toml nor config.yaml defines any instances or host backend section
-// (backend, firecracker, apple). Existing provider configs are never modified.
+// (backend, firecracker, apple). Existing provider configs are never modified,
+// and the target file's empty-provider precondition is re-checked atomically
+// under config.Edit's advisory lock.
 func (s daemonSetup) bootstrapLocalProvider() (string, string, error) {
 	if s.detectRuntime == nil || s.home == "" {
 		return "", "", nil
@@ -1078,7 +1083,7 @@ func (s daemonSetup) bootstrapLocalProvider() (string, string, error) {
 		return "", "", nil
 	}
 	cfgPath := config.GlobalPath(s.home)
-	added, err := config.UpsertInstance(cfgPath, "local", rt.Kind)
+	added, err := config.BootstrapInstanceIfUnconfigured(cfgPath, "local", rt.Kind)
 	if err != nil {
 		return "", "", err
 	}

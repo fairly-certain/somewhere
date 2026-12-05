@@ -14,7 +14,11 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-var errNoOpEdit = errors.New("config edit no-op")
+var (
+	errNoOpEdit = errors.New("config edit no-op")
+	// ErrInstanceConflict reports that an instance ID is already registered under a different kind.
+	ErrInstanceConflict = errors.New("instance kind conflict")
+)
 
 // GlobalPath is the host configuration file Load merges over the embedded defaults
 // and the only file Somewhere itself writes. It checks ~/.config/somewhere/config.toml,
@@ -166,98 +170,186 @@ func cloneYAMLNode(n *yaml.Node) *yaml.Node {
 	return &cp
 }
 
+// DefaultDockerWorkspaceImage is the multi-architecture Ubuntu 24.04 digest from
+// clients/cli/pkg/assets/runtime/image/pins.json, seeded when adding or bootstrapping
+// a local "docker" instance without an explicit image so sw-kind-docker's required
+// digest-pinned image schema passes out of the box.
+const DefaultDockerWorkspaceImage = "ubuntu:24.04@sha256:68ee22004a9109b44973313b02ff7b1de250f1de0f5ecb628d73f579aaff33ac"
+
+func defaultInstanceConfigForKind(kind string) map[string]string {
+	if kind == "docker" {
+		return map[string]string{"image": DefaultDockerWorkspaceImage}
+	}
+	return nil
+}
+
+func buildConfigMappingNode(kv map[string]string) *yaml.Node {
+	if len(kv) == 0 {
+		return &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Style: yaml.FlowStyle}
+	}
+	keys := make([]string, 0, len(kv))
+	for k := range kv {
+		keys = append(keys, k)
+	}
+	// Deterministic key order for reproducible TOML/YAML encoding.
+	for i := 0; i < len(keys); i++ {
+		for j := i + 1; j < len(keys); j++ {
+			if keys[j] < keys[i] {
+				keys[i], keys[j] = keys[j], keys[i]
+			}
+		}
+	}
+	node := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	for _, k := range keys {
+		node.Content = append(
+			node.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: k},
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: kv[k]},
+		)
+	}
+	return node
+}
+
+func hasConfiguredProviderNode(root *yaml.Node) bool {
+	if root == nil || root.Kind != yaml.MappingNode {
+		return false
+	}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		key := root.Content[i].Value
+		val := root.Content[i+1]
+		switch key {
+		case "instances":
+			if val.Kind == yaml.SequenceNode && len(val.Content) > 0 {
+				return true
+			}
+		case "backend":
+			if val.Kind == yaml.ScalarNode && strings.TrimSpace(val.Value) != "" && val.Tag != "!!null" {
+				return true
+			}
+		case "firecracker", "apple":
+			if val.Kind == yaml.MappingNode {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // UpsertInstance adds an instance entry to config.toml or config.yaml under the shared
-// configuration lock, change-detection, and writer-sidecar machinery. It returns true when
-// a new entry was added, false when an identical (id, kind) already exists, and an error
-// if instanceID is already registered with a different kind. When materializing an explicit
-// instances list on a file that previously relied on an implicit host backend (backend =
-// "firecracker"|"apple" or [firecracker]/[apple]), the implicit "local" host instance is
-// preserved in instances so swd does not drop it.
+// configuration lock, change-detection, and writer-sidecar machinery, seeding kind-required
+// default configuration keys (such as Docker's digest-pinned image) when creating a new entry.
 func UpsertInstance(path, instanceID, kind string) (bool, error) {
+	return UpsertInstanceWithConfig(path, instanceID, kind, nil)
+}
+
+// UpsertInstanceWithConfig behaves like UpsertInstance and seeds explicitConfig (falling back
+// to defaultInstanceConfigForKind(kind) when explicitConfig is empty) on newly inserted entries.
+func UpsertInstanceWithConfig(path, instanceID, kind string, explicitConfig map[string]string) (bool, error) {
+	cfg := explicitConfig
+	if len(cfg) == 0 {
+		cfg = defaultInstanceConfigForKind(kind)
+	}
 	added := false
 	err := Edit(path, func(root *yaml.Node) error {
-		var instances *yaml.Node
-		hadInstancesKey := false
-		for i := 0; i+1 < len(root.Content); i += 2 {
-			if root.Content[i].Value == "instances" && root.Content[i+1].Tag != "!!null" {
-				instances = root.Content[i+1]
-				hadInstancesKey = true
-				break
-			}
-		}
-		if instances == nil {
-			instances = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
-			root.Content = append(
-				root.Content,
-				&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "instances"},
-				instances,
-			)
-		} else if instances.Kind != yaml.SequenceNode {
-			return fmt.Errorf("%s: instances must be a sequence", path)
-		}
-		if !hadInstancesKey {
-			if implicitKind, implicitCfg, ok := implicitHostBackendInstance(root); ok {
-				if instanceID == "local" && kind != implicitKind {
-					return fmt.Errorf("%s already defines implicit host instance \"local\" with kind %q (cannot overwrite with %q)", path, implicitKind, kind)
-				}
-				instances.Content = append(instances.Content, &yaml.Node{
-					Kind: yaml.MappingNode,
-					Tag:  "!!map",
-					Content: []*yaml.Node{
-						{Kind: yaml.ScalarNode, Tag: "!!str", Value: "id"},
-						{Kind: yaml.ScalarNode, Tag: "!!str", Value: "local"},
-						{Kind: yaml.ScalarNode, Tag: "!!str", Value: "kind"},
-						{Kind: yaml.ScalarNode, Tag: "!!str", Value: implicitKind},
-						{Kind: yaml.ScalarNode, Tag: "!!str", Value: "configuration"},
-						implicitCfg,
-					},
-				})
-				if instanceID == "local" && kind == implicitKind {
-					added = true
-					return nil
-				}
-			}
-		}
-		for _, item := range instances.Content {
-			if item.Kind != yaml.MappingNode {
-				continue
-			}
-			var existingID, existingKind string
-			for i := 0; i+1 < len(item.Content); i += 2 {
-				switch item.Content[i].Value {
-				case "id":
-					existingID = item.Content[i+1].Value
-				case "kind":
-					existingKind = item.Content[i+1].Value
-				}
-			}
-			if existingID == instanceID {
-				if existingKind != "" && existingKind != kind {
-					return fmt.Errorf("%s already defines instance %q with kind %q (cannot overwrite with %q)", path, instanceID, existingKind, kind)
-				}
-				return errNoOpEdit
-			}
-		}
-		entry := &yaml.Node{
-			Kind: yaml.MappingNode,
-			Tag:  "!!map",
-			Content: []*yaml.Node{
-				{Kind: yaml.ScalarNode, Tag: "!!str", Value: "id"},
-				{Kind: yaml.ScalarNode, Tag: "!!str", Value: instanceID},
-				{Kind: yaml.ScalarNode, Tag: "!!str", Value: "kind"},
-				{Kind: yaml.ScalarNode, Tag: "!!str", Value: kind},
-				{Kind: yaml.ScalarNode, Tag: "!!str", Value: "configuration"},
-				{Kind: yaml.MappingNode, Tag: "!!map", Style: yaml.FlowStyle},
-			},
-		}
-		instances.Content = append(instances.Content, entry)
-		added = true
-		return nil
+		return upsertInstanceInRoot(path, root, instanceID, kind, cfg, &added)
 	})
 	if errors.Is(err, errNoOpEdit) {
 		return false, nil
 	}
 	return added, err
+}
+
+// BootstrapInstanceIfUnconfigured atomically checks under Edit's advisory lock that root
+// defines no instances and no host backend section before seeding (instanceID, kind),
+// eliminating TOCTOU races during concurrent daemon setup.
+func BootstrapInstanceIfUnconfigured(path, instanceID, kind string) (bool, error) {
+	added := false
+	err := Edit(path, func(root *yaml.Node) error {
+		if hasConfiguredProviderNode(root) {
+			return errNoOpEdit
+		}
+		return upsertInstanceInRoot(path, root, instanceID, kind, defaultInstanceConfigForKind(kind), &added)
+	})
+	if errors.Is(err, errNoOpEdit) {
+		return false, nil
+	}
+	return added, err
+}
+
+func upsertInstanceInRoot(path string, root *yaml.Node, instanceID, kind string, cfg map[string]string, added *bool) error {
+	var instances *yaml.Node
+	hadInstancesKey := false
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value == "instances" && root.Content[i+1].Tag != "!!null" {
+			instances = root.Content[i+1]
+			hadInstancesKey = true
+			break
+		}
+	}
+	if instances == nil {
+		instances = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+		setMappingValue(root, "instances", instances)
+	} else if instances.Kind != yaml.SequenceNode {
+		return fmt.Errorf("%s: instances must be a sequence", path)
+	}
+	if !hadInstancesKey {
+		if implicitKind, implicitCfg, ok := implicitHostBackendInstance(root); ok {
+			if instanceID == "local" && kind != implicitKind {
+				return fmt.Errorf("%w: %s already defines instance \"local\" (implicit host backend) with kind %q (cannot overwrite with %q)", ErrInstanceConflict, path, implicitKind, kind)
+			}
+			instances.Content = append(instances.Content, &yaml.Node{
+				Kind: yaml.MappingNode,
+				Tag:  "!!map",
+				Content: []*yaml.Node{
+					{Kind: yaml.ScalarNode, Tag: "!!str", Value: "id"},
+					{Kind: yaml.ScalarNode, Tag: "!!str", Value: "local"},
+					{Kind: yaml.ScalarNode, Tag: "!!str", Value: "kind"},
+					{Kind: yaml.ScalarNode, Tag: "!!str", Value: implicitKind},
+					{Kind: yaml.ScalarNode, Tag: "!!str", Value: "configuration"},
+					implicitCfg,
+				},
+			})
+			if instanceID == "local" && kind == implicitKind {
+				*added = true
+				return nil
+			}
+		}
+	}
+	for _, item := range instances.Content {
+		if item.Kind != yaml.MappingNode {
+			continue
+		}
+		var existingID, existingKind string
+		for i := 0; i+1 < len(item.Content); i += 2 {
+			switch item.Content[i].Value {
+			case "id":
+				existingID = item.Content[i+1].Value
+			case "kind":
+				existingKind = item.Content[i+1].Value
+			}
+		}
+		if existingID == instanceID {
+			if existingKind != "" && existingKind != kind {
+				return fmt.Errorf("%w: %s already defines instance %q with kind %q (cannot overwrite with %q)", ErrInstanceConflict, path, instanceID, existingKind, kind)
+			}
+			return errNoOpEdit
+		}
+	}
+	entry := &yaml.Node{
+		Kind: yaml.MappingNode,
+		Tag:  "!!map",
+		Content: []*yaml.Node{
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "id"},
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: instanceID},
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "kind"},
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: kind},
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "configuration"},
+			buildConfigMappingNode(cfg),
+		},
+	}
+	instances.Content = append(instances.Content, entry)
+	*added = true
+	return nil
 }
 
 // HasConfiguredProvider reports whether the configuration file at path defines
@@ -271,26 +363,7 @@ func HasConfiguredProvider(path string) (bool, error) {
 	if doc == nil || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
 		return false, nil
 	}
-	root := doc.Content[0]
-	for i := 0; i+1 < len(root.Content); i += 2 {
-		key := root.Content[i].Value
-		val := root.Content[i+1]
-		switch key {
-		case "instances":
-			if val.Kind == yaml.SequenceNode && len(val.Content) > 0 {
-				return true, nil
-			}
-		case "backend":
-			if val.Kind == yaml.ScalarNode && strings.TrimSpace(val.Value) != "" && val.Tag != "!!null" {
-				return true, nil
-			}
-		case "firecracker", "apple":
-			if val.Kind == yaml.MappingNode {
-				return true, nil
-			}
-		}
-	}
-	return false, nil
+	return hasConfiguredProviderNode(doc.Content[0]), nil
 }
 
 // InstanceKind returns the configured kind for instanceID in path's instances list (or

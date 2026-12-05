@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -181,8 +182,31 @@ func TestHasConfiguredProviderAndInstanceKind(t *testing.T) {
 	if gotKind, ok, kErr := InstanceKind(fcImplicitPath, "local"); kErr != nil || !ok || gotKind != "firecracker" {
 		t.Fatalf("InstanceKind(implicit firecracker, local) = (%q, %v, %v), want (firecracker, true, nil)", gotKind, ok, kErr)
 	}
-	if _, conflictErr := UpsertInstance(fcImplicitPath, "local", "docker"); conflictErr == nil {
-		t.Fatalf("expected conflict overwriting implicit firecracker local with docker")
+	if _, conflictErr := UpsertInstance(fcImplicitPath, "local", "docker"); !errors.Is(conflictErr, ErrInstanceConflict) {
+		t.Fatalf("expected ErrInstanceConflict overwriting implicit firecracker local with docker, got %v", conflictErr)
+	}
+	// Docker instances must receive the default digest-pinned image out of the box.
+	dockerDefaultPath := filepath.Join(dir, "docker-default.toml")
+	if dAdded, dErr := BootstrapInstanceIfUnconfigured(dockerDefaultPath, "local", "docker"); dErr != nil || !dAdded {
+		t.Fatalf("BootstrapInstanceIfUnconfigured(docker): added=%v err=%v", dAdded, dErr)
+	}
+	rawDocker, err := os.ReadFile(dockerDefaultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawDocker), DefaultDockerWorkspaceImage) {
+		t.Fatalf("expected DefaultDockerWorkspaceImage in bootstrapped docker config:\n%s", string(rawDocker))
+	}
+	// YAML config with `instances: null` must replace in place without duplicate `instances` keys.
+	yamlNullPath := filepath.Join(dir, "null-instances.yaml")
+	if err := os.WriteFile(yamlNullPath, []byte("editor: zed\ninstances: null\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if yAdded, yErr := UpsertInstance(yamlNullPath, "local", "apple"); yErr != nil || !yAdded {
+		t.Fatalf("UpsertInstance on YAML instances: null failed: added=%v err=%v", yAdded, yErr)
+	}
+	if yKind, yOk, yErr := InstanceKind(yamlNullPath, "local"); yErr != nil || !yOk || yKind != "apple" {
+		t.Fatalf("InstanceKind after YAML instances: null upsert = (%q, %v, %v)", yKind, yOk, yErr)
 	}
 	added, err := UpsertInstance(fcImplicitPath, "boat", "boat")
 	if err != nil || !added {
