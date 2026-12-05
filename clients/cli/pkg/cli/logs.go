@@ -383,7 +383,8 @@ func followOperationLogs(ctx context.Context, cmd *cobra.Command, options *globa
 	if err != nil {
 		return refusedAt(err)
 	}
-	_, err = client.follow(ctx, opID, authority, func(kind string, data json.RawMessage) error {
+	// Only the journal's entries are printed, so the settled Result is left unread.
+	_, err = client.withRawResults().follow(ctx, opID, authority, func(kind string, data json.RawMessage) error {
 		if structured(options.format) || options.format == output.JSONL {
 			_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s\n", data)
 			return err

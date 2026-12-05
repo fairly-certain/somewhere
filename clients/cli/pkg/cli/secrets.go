@@ -111,7 +111,8 @@ func submitSecretOp(cmd *cobra.Command, daemon daemonPaths, capName string, args
 	if err != nil {
 		return contract.Operation{}, err
 	}
-	return hydrated, nil
+	// The secrets commands decode and print the verb's own document.
+	return withVerbOutput(hydrated), nil
 }
 
 func decodeOpResult(op contract.Operation, dst any) error {

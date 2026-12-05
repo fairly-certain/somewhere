@@ -202,7 +202,7 @@ func verifyRemoteWorkspaceClean(cmd *cobra.Command, options *globalOptions, acce
 			fmt.Sprintf("refusing to destroy remote workspace %s because workspace.git.observe.v1 output hydration failed (%v); sync your work or re-run with --force", row.Machine, err),
 		).WithHint("Sync or commit/push remote edits, or pass `--force` to destroy anyway.")
 	}
-	return inspectStrictGitObserveResult(op.Result, row, expectedRoots)
+	return inspectStrictGitObserveResult(withVerbOutput(op).Result, row, expectedRoots)
 }
 
 func stoppedWorkspaceDestroyError(machine, state string) error {

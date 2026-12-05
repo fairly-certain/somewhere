@@ -139,11 +139,13 @@ func submitSimpleOperation[T any](cmd *cobra.Command, daemon daemonPaths, capNam
 	if op.Result == nil {
 		return zero, nil
 	}
-	op, err = access.client.hydrateOperation(cmd.Context(), op)
+	op, _, err = access.client.hydrateOutputPointer(cmd.Context(), op)
 	if err != nil {
 		return zero, err
 	}
-	raw, err := json.Marshal(*op.Result)
+	// T is the verb's own document: a member it names like the envelope (the pins'
+	// `artifacts`, a row's `state`) is read from the output, not from the envelope.
+	raw, err := json.Marshal(verbOutput(*op.Result))
 	if err != nil {
 		return zero, err
 	}
