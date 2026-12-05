@@ -1090,7 +1090,7 @@ class BoatInstance implements ComputeInstance {
           label: "forge-boat",
           signal: cx.signal,
           chunkBytes: STAGE_STDIN_CHUNK_BYTES,
-          concurrency: STAGE_STDIN_CONCURRENCY,
+          concurrency: Math.min(STAGE_STDIN_CONCURRENCY, this.execGuard.maxParallelPerSandbox),
         });
         if (staged.kind === "not_running") return Ran.notRunning(staged.state);
         stagedStdinPath = staged.remotePath;
