@@ -537,6 +537,105 @@ describe("provider-e2b exec hardening", () => {
     expect(Date.now() - started).toBeLessThan(2_000);
   });
 
+  test("control-plane credential failures during the probe are final and are read once", async () => {
+    // Shared scaffold: `control` answers GET /sandboxes/{id}; `envd` answers the probe.
+    const scenario = async (opts: {
+      createToken?: string;
+      control: (read: number) => HttpResponse;
+      envd: (token: string | undefined) => HttpResponse;
+    }) => {
+      let tokenReads = 0;
+      let envdCalls = 0;
+      const fakeNet = {
+        async http(_dest: string, req: { method: string; path: string; headers?: Record<string, string> }): Promise<HttpResponse> {
+          if (req.method === "GET" && req.path.startsWith("/operations/")) return jsonResp(404, { message: "not found" });
+          if (req.method === "GET" && (req.path.startsWith("/v2/sandboxes") || req.path === "/sandboxes")) return jsonResp(200, []);
+          if (req.method === "POST" && req.path === "/sandboxes") {
+            return jsonResp(201, { sandboxID: "sb-c", state: "running", generation: 1, ...(opts.createToken ? { envdAccessToken: opts.createToken } : {}) });
+          }
+          if (req.method === "GET" && req.path === "/sandboxes/sb-c") return opts.control(++tokenReads);
+          if (req.method === "POST" && req.path === "/process.Process/Start") {
+            envdCalls++;
+            return opts.envd(req.headers?.["X-Access-Token"]);
+          }
+          return jsonResp(404, { message: "unhandled" });
+        },
+      } as unknown as Net;
+      const app = createE2bProvider({ guestExecReadyPollMs: 5, guestExecReadyTimeoutMs: 5_000 });
+      const inst = await app.spec.configure({}, { instance: INSTANCE, clock, net: fakeNet });
+      const started = Date.now();
+      let failed: unknown;
+      try {
+        await inst.allocate!(allocCx("k-cred"), { name: "m-cred", spec: {} });
+      } catch (err) {
+        failed = err;
+      }
+      return { failed, tokenReads, envdCalls, elapsedMs: Date.now() - started };
+    };
+
+    // A stale envd token, then a control plane that answers 403: final, not a 5 s retry loop.
+    const forbidden = await scenario({
+      createToken: "stale",
+      control: () => jsonResp(403, { message: "forbidden" }),
+      envd: () => jsonResp(401, { message: "unauthorized" }),
+    });
+    expect((forbidden.failed as Refusal).reason).toBe(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED);
+    expect([forbidden.envdCalls, forbidden.tokenReads]).toEqual([1, 1]);
+    expect(forbidden.elapsedMs).toBeLessThan(2_000);
+
+    // No token in the create answer and an expired API key: one control-plane read, no probe sent.
+    const expired = await scenario({
+      control: () => jsonResp(401, { message: "unauthorized" }),
+      envd: () => envdResp(0),
+    });
+    expect((expired.failed as Refusal).reason).toBe(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED);
+    expect([expired.envdCalls, expired.tokenReads]).toEqual([0, 1]);
+  });
+
+  test("an unsecured sandbox costs one token read, not one per probe, and a failed read does not block the probe", async () => {
+    const scenario = async (control: (read: number) => HttpResponse | Error) => {
+      let tokenReads = 0;
+      const probeTokens: Array<string | undefined> = [];
+      const fakeNet = {
+        async http(_dest: string, req: { method: string; path: string; headers?: Record<string, string> }): Promise<HttpResponse> {
+          if (req.method === "GET" && req.path.startsWith("/operations/")) return jsonResp(404, { message: "not found" });
+          if (req.method === "GET" && (req.path.startsWith("/v2/sandboxes") || req.path === "/sandboxes")) return jsonResp(200, []);
+          if (req.method === "POST" && req.path === "/sandboxes") return jsonResp(201, { sandboxID: "sb-open", state: "running", generation: 1 });
+          if (req.method === "GET" && req.path === "/sandboxes/sb-open") {
+            const answer = control(++tokenReads);
+            if (answer instanceof Error) throw answer;
+            return answer;
+          }
+          if (req.method === "POST" && req.path === "/process.Process/Start") {
+            probeTokens.push(req.headers?.["X-Access-Token"]);
+            // envd needs five probes to come up.
+            return probeTokens.length < 5 ? envdResp(1, "", "envd starting") : envdResp(0);
+          }
+          return jsonResp(404, { message: "unhandled" });
+        },
+      } as unknown as Net;
+      const app = createE2bProvider({ guestExecReadyPollMs: 2 });
+      const inst = await app.spec.configure({}, { instance: INSTANCE, clock, net: fakeNet });
+      const alloc = await inst.allocate!(allocCx("k-open"), { name: "m-open", spec: {} });
+      return { alloc, tokenReads, probeTokens };
+    };
+
+    // The control plane answers: the sandbox simply has no token.
+    const answered = await scenario(() => jsonResp(200, { sandboxID: "sb-open", state: "running", generation: 1 }));
+    expect(answered.alloc.resource.state).toEqual({ kind: "running" });
+    expect(answered.probeTokens).toEqual([undefined, undefined, undefined, undefined, undefined]);
+    expect(answered.tokenReads).toBe(1);
+
+    // A transport error on the token read: the probe still goes out without a token.
+    const unreachable = await scenario((read) =>
+      read === 1 ? new NetError("timeout", "broker", "control plane timed out") : jsonResp(200, { sandboxID: "sb-open", state: "running", generation: 1 }),
+    );
+    expect(unreachable.alloc.resource.state).toEqual({ kind: "running" });
+    expect(unreachable.probeTokens).toHaveLength(5);
+    // Read again after the failure, then never again once the control plane has answered.
+    expect(unreachable.tokenReads).toBe(2);
+  });
+
   test("replay paths that re-read a running sandbox probe it: allocate by key, start when already running, in-place restore", async () => {
     const probed: string[] = [];
     let creates = 0;

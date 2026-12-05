@@ -890,37 +890,46 @@ class E2bInstance implements ComputeInstance {
 
   /**
    * Re-reads a sandbox's envd access token from the control plane, bypassing the cache.
-   * A control-plane 401 is a real credential failure and is thrown as such. Any other
-   * failed read yields no token, or with `strict` is thrown as retryable.
+   * A control-plane 401 or 403 is a real credential failure and is thrown as such. Any
+   * other failed read (a transport error included) reports `answered: false`, or with
+   * `strict` is thrown as retryable. An answered read with no token is an unsecured sandbox.
    */
   private async refreshEnvdToken(
     sandboxID: string,
     action: Action,
     signal: AbortSignal | undefined,
     strict: boolean,
-  ): Promise<string | undefined> {
+  ): Promise<{ answered: boolean; token: string | undefined }> {
     this.envdTokens.delete(sandboxID);
-    const res = await this.net.http(DEST_API, { method: "GET", path: `/sandboxes/${encodeURIComponent(sandboxID)}`, signal });
-    if (res.status === 401) {
+    let res: HttpResponse;
+    try {
+      res = await this.net.http(DEST_API, { method: "GET", path: `/sandboxes/${encodeURIComponent(sandboxID)}`, signal });
+    } catch (err) {
+      if (!strict) return { answered: false, token: undefined };
+      throw new OutcomeUnknown(action, err instanceof Error ? err.message : String(err));
+    }
+    if (res.status === 401 || res.status === 403) {
       throw mapUpstreamHttpError(res, { provider: "e2b", action, resource: sandboxID, isWrite: false });
     }
     if (res.status !== 200) {
-      if (!strict) return undefined;
+      if (!strict) return { answered: false, token: undefined };
       throw new OutcomeUnknown(action, `E2B GET /sandboxes/${sandboxID} returned HTTP ${res.status} while reading the envd access token`);
     }
     const sb = parseUpstreamJson<E2bSandbox>(res, { provider: "e2b", action, resource: sandboxID, isWrite: false });
     this.rememberToken(sb);
-    return sb.envdAccessToken;
+    return { answered: true, token: sb.envdAccessToken };
   }
 
   /**
    * Bounded `/bin/true` readiness probe before a verb reports `state=running`; a no-op for
    * any other state.
    *
-   * The envd token is resolved per probe, not once up front. A write answer can omit it and
-   * a resume can rotate it, so an envd 401 first triggers one control-plane re-read: a new
-   * token is retried, while an unchanged one (or a control-plane 401) is a real credential
-   * failure and ends the wait at once.
+   * A write answer can omit the envd token and a resume can rotate it, so the token is not
+   * fixed up front. A missing token is read from the control plane before a probe, until the
+   * control plane has answered once (an unsecured sandbox has none, and must not cost a read
+   * per probe). An envd 401 then triggers one strict re-read: a new token is retried, while
+   * an unchanged one, or a control-plane 401/403, is a real credential failure and ends the
+   * wait at once.
    */
   private async probeIfRunning(
     sb: E2bSandbox,
@@ -931,18 +940,23 @@ class E2bInstance implements ComputeInstance {
     if (mapE2bState(sb.state).kind !== "running") return;
     const sandboxID = sb.sandboxID;
     let token = sb.envdAccessToken ?? this.envdTokens.get(sandboxID);
-    const exec = this.guestExec(sandboxID, machineName, async (probeSignal) => {
-      // An unsecured sandbox has no token: a failed read here just sends the probe without one.
-      if (!token) token = await this.refreshEnvdToken(sandboxID, action, probeSignal, false);
-      return token;
-    });
+    let tokenRead = token !== undefined;
+    const exec = this.guestExec(sandboxID, machineName, async () => token);
     await waitForExecReady({
       exec: async (command, opts) => {
+        // Outside the envd-401 handling below: a credential refusal from this control-plane
+        // read is final, and must not be mistaken for an envd 401 and read a second time.
+        if (!tokenRead) {
+          const read = await this.refreshEnvdToken(sandboxID, action, opts.signal, false);
+          tokenRead = read.answered;
+          token = read.token;
+        }
         try {
           return await exec(command, opts);
         } catch (err) {
           if (!(err instanceof Refusal) || err.reason !== Reason.SW_PROVIDER_CREDENTIALS_EXPIRED) throw err;
-          const fresh = await this.refreshEnvdToken(sandboxID, action, opts.signal, true);
+          const fresh = (await this.refreshEnvdToken(sandboxID, action, opts.signal, true)).token;
+          tokenRead = true;
           if (!fresh || fresh === token) throw err;
           token = fresh;
           throw new OutcomeUnknown(action, `envd access token for ${machineName} was refreshed; retrying the readiness probe`);
