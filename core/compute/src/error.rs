@@ -24,6 +24,10 @@ pub mod reason {
     pub const SW_PROVIDER_RESOURCE_EXISTS: Reason = Reason::new("SW_PROVIDER_RESOURCE_EXISTS");
     /// An action whose deadline passed before it began.
     pub const SW_PROVIDER_TIMEOUT: Reason = Reason::new("SW_PROVIDER_TIMEOUT");
+    /// A call the instance refused at its rate or concurrency limit: an upstream HTTP 429, or
+    /// more guest commands in flight than the instance or one machine admits. Nothing ran,
+    /// and the same call may pass once the limit refills.
+    pub const SW_PROVIDER_RATE_LIMITED: Reason = Reason::new("SW_PROVIDER_RATE_LIMITED");
     /// An instance's configuration its kind refuses.
     pub const SW_PROVIDER_CONFIGURATION: Reason = Reason::new("SW_PROVIDER_CONFIGURATION");
     /// The instance's credentials expired; nothing ran.
@@ -65,6 +69,10 @@ pub mod reason {
             "Read the machines View for the state it reached, then retry the same call with the same key.",
         ),
         sw_kernel_types::next::hint(
+            "SW_PROVIDER_RATE_LIMITED",
+            "Nothing ran. Read the providers View for the instance's quota, wait for its calls in flight to finish, then retry the same call with the same key.",
+        ),
+        sw_kernel_types::next::hint(
             "SW_PROVIDER_CONFIGURATION",
             "Read the providers View for the instance's configuration; the person fixes config.toml and checks it with sw config validate.",
         ),
@@ -98,6 +106,7 @@ pub mod reason {
         SW_PROVIDER_KEY_CONFLICT,
         SW_PROVIDER_RESOURCE_EXISTS,
         SW_PROVIDER_TIMEOUT,
+        SW_PROVIDER_RATE_LIMITED,
         SW_PROVIDER_CONFIGURATION,
         SW_PROVIDER_CREDENTIALS_EXPIRED,
         SW_PROVIDER_READ_FAILED,
@@ -211,6 +220,16 @@ impl ProviderError {
             ProviderError::Failed { .. } => Code::Failed,
         }
     }
+
+    /// Whether the same call may pass on its own later: the instance refused it at a limit
+    /// that refills, so nothing ran and nothing about the call need change. An outcome
+    /// unknown is never retryable here: its reconcile read resolves it.
+    pub fn retryable(&self) -> bool {
+        matches!(
+            self,
+            ProviderError::Refused(refusal) if refusal.reason == reason::SW_PROVIDER_RATE_LIMITED
+        )
+    }
 }
 
 impl From<ProviderRefusal> for ProviderError {
@@ -226,7 +245,7 @@ impl From<ProviderError> for EffectError {
             reason: error.reason(),
             message: error.to_string(),
             chain: Vec::new(),
-            retryable: false,
+            retryable: error.retryable(),
         }
     }
 }
@@ -262,5 +281,63 @@ mod tests {
         .into();
         assert_eq!(unknown.code, Code::OutcomeUnknown);
         assert_eq!(unknown.reason, sw_kernel_types::reason::SW_OUTCOME_UNKNOWN);
+        assert!(!unsupported.retryable && !unknown.retryable);
+    }
+
+    /// A rate-limited call ran nothing and may pass later: it is the one provider refusal
+    /// marked retryable, it keeps its own reason under the code `failed`, and no crate
+    /// classes it permanent, so a recurring read it refuses reads again.
+    #[test]
+    fn a_rate_limited_refusal_is_retryable_transient_and_keeps_its_reason() {
+        let limited = ProviderError::from(
+            ProviderRefusal::new(
+                reason::SW_PROVIDER_RATE_LIMITED,
+                "boat is at its limit of 8 commands in flight",
+            )
+            .action(Action::named("exec"))
+            .resource("boat/int-9"),
+        );
+        assert!(limited.retryable());
+        let error: EffectError = limited.into();
+        assert_eq!(error.code, Code::Failed);
+        assert_eq!(error.reason, reason::SW_PROVIDER_RATE_LIMITED);
+        assert!(error.retryable);
+        assert!(
+            error
+                .message
+                .starts_with("SW_PROVIDER_RATE_LIMITED (exec): "),
+            "{}",
+            error.message
+        );
+        assert!(
+            sw_kernel_types::reason::Classes::default()
+                .of(&reason::SW_PROVIDER_RATE_LIMITED)
+                .is_transient()
+        );
+        for other in reason::ALL {
+            if *other == reason::SW_PROVIDER_RATE_LIMITED {
+                continue;
+            }
+            let refused = ProviderError::refused(other.clone(), Action::CREATE, "refused");
+            assert!(!refused.retryable(), "{other}");
+        }
+        let failed = ProviderError::Failed {
+            reason: reason::SW_PROVIDER_RATE_LIMITED,
+            message: "the provider's own failure".into(),
+        };
+        assert!(
+            !failed.retryable(),
+            "only a refusal states that nothing ran"
+        );
+    }
+
+    #[test]
+    fn every_provider_reason_has_one_hint() {
+        let hinted: Vec<&str> = reason::HINTS.iter().map(|h| h.reason).collect();
+        let listed: Vec<&str> = reason::ALL.iter().map(Reason::as_str).collect();
+        assert_eq!(
+            hinted, listed,
+            "HINTS and ALL list the same reasons in order"
+        );
     }
 }

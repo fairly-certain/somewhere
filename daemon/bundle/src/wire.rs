@@ -776,6 +776,34 @@ mod tests {
         assert!(refusal.message.len() <= MESSAGE_LIMIT + 3);
     }
 
+    /// A process's rate-limit refusal reaches the daemon as itself, with what it concerns,
+    /// so an agent reads that nothing ran and that the call may be retried.
+    #[test]
+    fn a_rate_limited_refusal_is_read_as_itself_and_is_retryable() {
+        let error = RpcError {
+            code: FAILED,
+            message: "x".into(),
+            data: Some(Box::new(Detail {
+                code: "refused".into(),
+                reason: "SW_PROVIDER_RATE_LIMITED".into(),
+                message: "boat is at its limit of 8 commands in flight".into(),
+                action: Some("exec".into()),
+                resource: Some("boat/int-9".into()),
+                ..Detail::default()
+            })),
+        };
+        let read = read_failure(&error, None, &Action::CREATE);
+        let refusal = read.refusal().expect("a refusal");
+        assert_eq!(refusal.reason, reason::SW_PROVIDER_RATE_LIMITED);
+        assert_eq!(refusal.action.as_ref().map(Action::as_str), Some("exec"));
+        assert_eq!(refusal.resource.as_deref(), Some("boat/int-9"));
+        assert!(read.retryable());
+        // It answers back out the same way, for a daemon that relays it.
+        let relayed = failure(&read).data.expect("a detail");
+        assert_eq!(relayed.code, "refused");
+        assert_eq!(relayed.reason, "SW_PROVIDER_RATE_LIMITED");
+    }
+
     #[test]
     fn bytes_travel_as_base64() {
         let text = serde_json::to_string(&Bytes(b"forge".to_vec())).expect("text");
