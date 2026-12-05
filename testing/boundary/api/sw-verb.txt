@@ -109,6 +109,7 @@ sw_verb::Options.reads_snapshots: bool
 sw_verb::Options.recovery_budget: SignedDuration
 sw_verb::Options.redact: Option<ArgumentsRedact>
 sw_verb::Options.redact_journal: Option<ArgumentsRedact>
+sw_verb::Options.redact_result_journal: Option<ArgumentsRedact>
 sw_verb::Options.releases: bool
 sw_verb::Options.resource: Option<ResourceAt>
 sw_verb::Options.restart_limit: RestartLimit

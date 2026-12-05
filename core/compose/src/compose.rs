@@ -165,6 +165,24 @@ impl FamilyRegistrar {
         self
     }
 
+    /// Attaches a journal-only result redactor to an already-registered capability, so
+    /// sensitive fields returned to the live caller are scrubbed before SQLite journal or
+    /// artifact persistence.
+    pub fn redact_result_journal(
+        &mut self,
+        capability: &str,
+        f: impl Fn(&mut Value) + Send + Sync + 'static,
+    ) -> &mut Self {
+        if let Some(decl) = self
+            .capabilities
+            .iter_mut()
+            .find(|d| d.name.as_str() == capability)
+        {
+            decl.redact_result_journal = Some(sw_kernel_types::ArgumentsRedact(Arc::new(f)));
+        }
+        self
+    }
+
     /// A keyed-latest View the kernel folds from a capability's results.
     pub fn fold(&mut self, view: ViewDecl) -> &mut Self {
         if self.duplicate.is_none() && self.views.iter().any(|v| v.fold.view == view.fold.view) {

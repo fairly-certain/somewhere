@@ -623,9 +623,8 @@ impl GrantManager {
         let cookie = format!(
             "{GRANT_COOKIE_NAME}={session_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}"
         );
-        let next = extract_query_param(uri.query(), "next")
-            .filter(|n| n.starts_with('/') && !n.starts_with("//"))
-            .unwrap_or_else(|| "/".into());
+        let next =
+            super::persona_auth::sanitize_next_redirect(extract_query_param(uri.query(), "next"));
         let wants_json = headers
             .get(header::ACCEPT)
             .and_then(|v| v.to_str().ok())

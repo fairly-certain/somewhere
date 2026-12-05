@@ -328,7 +328,7 @@ async fn proxy_http_request(
             .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))));
     }
     let mut resp_bytes = resp.bytes().await.unwrap_or_default();
-    if let Some(hint) = hint {
+    if !has_hint_header && let Some(hint) = hint {
         let is_plain_text = content_type
             .as_deref()
             .is_none_or(|ct| ct.to_ascii_lowercase().starts_with("text/plain"));
@@ -1007,7 +1007,7 @@ mod tests {
             drop(probe);
 
             let upstream_server = async move {
-                for _ in 0..2 {
+                for _ in 0..3 {
                     let (stream, _) = upstream_listener.accept().await.unwrap();
                     let io = TokioIo::new(stream);
                     let svc = service_fn(|req: Request<Incoming>| async move {
@@ -1019,6 +1019,15 @@ mod tests {
                                     .body(Full::new(Bytes::from_static(b"upstream bad gateway")))
                                     .unwrap(),
                             )
+                        } else if req.uri().path() == "/chained-502" {
+                            Ok(Response::builder()
+                                .status(StatusCode::BAD_GATEWAY)
+                                .header("Content-Type", "text/plain")
+                                .header(FORWARD_HINT_HEADER, expected_hint)
+                                .body(Full::new(Bytes::from(format!(
+                                    "upstream bad gateway\nhint: {expected_hint}\n"
+                                ))))
+                                .unwrap())
                         } else {
                             Ok(Response::builder()
                                 .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -1102,10 +1111,33 @@ mod tests {
                     "{\"error\":\"unavailable\"}",
                     "structured JSON body must not be corrupted"
                 );
+
+                let resp_chained = http
+                    .get(format!("http://127.0.0.1:{listen_port}/chained-502"))
+                    .header("Connection", "close")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp_chained.status(), 502);
+                assert_eq!(
+                    resp_chained
+                        .headers()
+                        .get_all(FORWARD_HINT_HEADER)
+                        .iter()
+                        .count(),
+                    1,
+                    "chained forwarder must not duplicate hint header"
+                );
+                let chained_body = resp_chained.text().await.unwrap();
+                assert_eq!(
+                    chained_body.matches("hint: ").count(),
+                    1,
+                    "chained forwarder must not duplicate hint in plain-text body: {chained_body}"
+                );
             };
 
             let (report, (), ()) = tokio::join!(forward, upstream_server, client);
-            assert_eq!(report.expect("forward report").connections, 2);
+            assert_eq!(report.expect("forward report").connections, 3);
         }
 
         // 2. Upstream connection failure emits 502 with header + body hint.

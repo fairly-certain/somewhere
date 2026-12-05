@@ -27,6 +27,39 @@ pub(crate) fn firecracker_factory()
 
 /// Injects Firecracker's durable metadata sidecar path after `configured` digest computation so
 /// capture-restore metadata survives provider reopens without altering placement digests.
+/// Injects default host user, seed paths, reserved `base`, and fallback OCI image on shipped
+/// Apple provider instances when not explicitly configured.
+pub(crate) fn inject_apple_defaults(
+    apple: bool,
+    spec: &sw_config::InstanceSpec,
+    home: &Path,
+    configuration: &mut Value,
+) {
+    if apple
+        && spec.kind == sw_provider_apple::KIND
+        && let Some(members) = configuration.as_object_mut()
+    {
+        if let Ok(user) = std::env::var("USER").or_else(|_| std::env::var("LOGNAME")) {
+            members
+                .entry("user")
+                .or_insert_with(|| serde_json::json!(user));
+        }
+        let seeds = home.join(".local/share/somewhere/apple-seeds");
+        members
+            .entry("home")
+            .or_insert_with(|| serde_json::json!(home));
+        members
+            .entry("seeds_dir")
+            .or_insert_with(|| serde_json::json!(seeds));
+        members
+            .entry("reserved")
+            .or_insert_with(|| serde_json::json!(["base"]));
+        members
+            .entry("image")
+            .or_insert_with(|| serde_json::json!("ubuntu:24.04"));
+    }
+}
+
 pub(crate) fn inject_fc_meta(
     firecracker: bool,
     spec: &sw_config::InstanceSpec,

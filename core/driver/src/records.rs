@@ -12,7 +12,30 @@ use sw_kernel::{
 };
 
 use crate::Daemon;
+use crate::daemon::OperationRead;
 use crate::error::CoreError;
+
+/// One Operation as the log holds it now, with any live ephemeral result output merged in RAM
+/// for capabilities that redact sensitive fields from the SQLite journal.
+pub(crate) fn read_operation(
+    kernel: &sw_kernel::Kernel,
+    id: OperationId,
+) -> Option<Box<OperationRead>> {
+    let (mut record, journal) = match kernel.operation(id) {
+        Some(record) => (record.clone(), kernel.journal(id).to_vec()),
+        None => kernel.operation_from_store(id)?,
+    };
+    if let Some(output) = kernel.ephemeral_result(id)
+        && let Some(result) = record.result.as_mut()
+    {
+        result.output = output.clone();
+    }
+    Some(Box::new(OperationRead {
+        record,
+        journal,
+        decisions: kernel.decisions(id).unwrap_or_default(),
+    }))
+}
 
 fn summarize(op: &Operation, sealed: Option<sw_kernel::checkpoint::Seal>) -> OperationSummary {
     OperationSummary {

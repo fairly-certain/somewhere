@@ -26,9 +26,25 @@ impl Kernel {
         Some((fold(&entries).ok()?, entries))
     }
 
+    /// Every Operation's record the kernel holds.
+    pub fn operations(&self) -> impl Iterator<Item = &Operation> {
+        self.core.records.values()
+    }
+
+    /// One Operation's record.
+    pub fn operation(&self, id: OperationId) -> Option<&Operation> {
+        self.core.operation_of(id)
+    }
+
     /// One Operation's journal as the kernel holds it.
     pub fn journal(&self, id: OperationId) -> &[Entry] {
         self.core.journal_of(id)
+    }
+
+    /// Live unredacted result output for a capability that declared `redact_result_journal`,
+    /// held strictly in RAM for the current process.
+    pub fn ephemeral_result(&self, id: OperationId) -> Option<&serde_json::Map<String, Value>> {
+        self.core.ephemeral_results.get(&id)
     }
 
     /// The Lease table, read-only.

@@ -2106,3 +2106,169 @@ fn capability_policy_facts_flow_into_decide_and_preview() {
         decisions_view.rows[0]
     );
 }
+
+#[test]
+fn redact_result_journal_keeps_live_output_bounded_in_ram_and_scrubs_sqlite_and_artifacts() {
+    use std::sync::Arc;
+    use sw_kernel::{
+        ArgumentsRedact, CapabilityDecl, Effect, EffectCall, EffectError, EffectFuture, Execute,
+        Kernel, KernelConfig, Receipt, RegistryBuilder, RngIds, SchemaDoc,
+    };
+
+    #[derive(Debug)]
+    struct TokenIssuer;
+    impl Execute for TokenIssuer {
+        fn execute<'a>(
+            &'a self,
+            call: EffectCall<'a>,
+        ) -> EffectFuture<'a, Result<Receipt, EffectError>> {
+            let tag = call
+                .arguments
+                .get("tag")
+                .and_then(Value::as_str)
+                .unwrap_or("0")
+                .to_owned();
+            let large = call
+                .arguments
+                .get("large")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Box::pin(async move {
+                let mut output = serde_json::Map::new();
+                output.insert("token".into(), json!(format!("swg_secret_{tag}")));
+                output.insert("tag".into(), json!(tag));
+                if large {
+                    output.insert("padding".into(), json!("p".repeat(3200)));
+                }
+                Ok(Receipt {
+                    provider: "issuer".into(),
+                    native: json!({"tag": output["tag"]}),
+                    output,
+                    summary: "issued".into(),
+                    resource_generation: None,
+                })
+            })
+        }
+    }
+
+    let mut decl = CapabilityDecl::new(
+        name("token.issue.v1"),
+        SchemaDoc::parse(r#"{"type":"object"}"#).expect("in"),
+        SchemaDoc::parse(r#"{"type":"object"}"#).expect("out"),
+        Effect::IdempotentWrite(Arc::new(TokenIssuer)),
+        "issuer",
+    );
+    decl.redact_result_journal = Some(ArgumentsRedact(Arc::new(|val| {
+        if let Some(obj) = val.as_object_mut()
+            && let Some(tok) = obj.get_mut("token")
+            && tok.as_str().is_some_and(|s| !s.is_empty())
+        {
+            *tok = json!("[REDACTED]");
+        }
+    })));
+    let mut builder = RegistryBuilder::new(1);
+    builder.register(decl).expect("register");
+    let registry = builder.build().expect("registry");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("swd.db");
+    let mut now: jiff::Timestamp = "2026-11-03T16:00:00Z".parse().expect("timestamp");
+    let (mut kernel, _) = Kernel::open(
+        &path,
+        registry,
+        policy(),
+        KernelConfig::default(),
+        Box::new(RngIds::seeded(17)),
+        now,
+    )
+    .expect("open kernel");
+
+    // Submit 66 operations (including a large one that spills to `artifacts`) to verify both
+    // spilled-artifact scrubbing and the 64-entry RAM cap on `ephemeral_results`.
+    let mut ops = Vec::new();
+    for i in 0..66usize {
+        now = now
+            .checked_add(jiff::SignedDuration::from_millis(10))
+            .expect("tick");
+        let op = operation_of(
+            &kernel
+                .submit(
+                    person(
+                        "token.issue.v1",
+                        &format!("issue-{i}"),
+                        json!({"tag": format!("{i}"), "large": i == 65}),
+                    ),
+                    now,
+                )
+                .expect("submit"),
+        );
+        for _ in 0..8 {
+            let step = checked_step(&mut kernel, now);
+            if step.effects.is_empty() && step.published.is_empty() {
+                break;
+            }
+            for req in step.effects {
+                let done = block_on(req.run());
+                kernel.effect_done(done, now).expect("effect done");
+            }
+        }
+        ops.push(op);
+    }
+
+    // Oldest two (0, 1) were evicted by the 64-entry cap; newest 64 (2..66) remain in RAM.
+    assert!(kernel.ephemeral_result(ops[0]).is_none());
+    assert!(kernel.ephemeral_result(ops[1]).is_none());
+    assert_eq!(
+        kernel
+            .ephemeral_result(ops[2])
+            .and_then(|m| m.get("token"))
+            .and_then(Value::as_str),
+        Some("swg_secret_2")
+    );
+    assert_eq!(
+        kernel
+            .ephemeral_result(ops[65])
+            .and_then(|m| m.get("token"))
+            .and_then(Value::as_str),
+        Some("swg_secret_65")
+    );
+
+    // SQLite `entries` and `artifacts` must contain ZERO occurrences of `swg_secret_`.
+    let conn = rusqlite::Connection::open(&path).expect("sqlite");
+    let mut entry_stmt = conn.prepare("SELECT body FROM entries").expect("entries");
+    for body in entry_stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("query")
+    {
+        let body = body.expect("row");
+        assert!(
+            !body.contains("swg_secret_"),
+            "entries row leaked secret: {body}"
+        );
+    }
+    let mut art_stmt = conn
+        .prepare("SELECT operation, body FROM artifacts")
+        .expect("artifacts");
+    let arts: Vec<(String, Vec<u8>)> = art_stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("collect");
+    assert!(
+        arts.iter().any(|(op, _)| op == &ops[65].to_string()),
+        "large output must have spilled to artifacts"
+    );
+    for (op, body) in arts {
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            !text.contains("swg_secret_"),
+            "artifact for {op} leaked secret"
+        );
+        if op == ops[65].to_string() {
+            assert!(
+                text.contains("[REDACTED]"),
+                "spilled artifact must contain [REDACTED]: {text}"
+            );
+        }
+    }
+}

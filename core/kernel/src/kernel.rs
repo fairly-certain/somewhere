@@ -338,6 +338,13 @@ pub(crate) struct Core {
     /// in RAM until `begin_effect` hands them over (or until the Operation settles). Never
     /// journaled: a process loss drops them cleanly.
     pub(crate) ephemeral_arguments: BTreeMap<OperationId, Value>,
+    /// Live unredacted result outputs for capabilities that declare `redact_result_journal`,
+    /// bounded to [`EPHEMERAL_RESULTS_CAP`] recent entries and held strictly in RAM for live
+    /// `operation()` and View reads. Never journaled: a process loss drops them cleanly.
+    pub(crate) ephemeral_results: BTreeMap<OperationId, serde_json::Map<String, Value>>,
+    /// Unredacted result outputs staged in the active transaction and committed to
+    /// `ephemeral_results` only once SQLite commits.
+    pub(crate) pending_ephemeral_results: Vec<(OperationId, serde_json::Map<String, Value>)>,
     pub(crate) views: Views,
     /// The one notification router, when the composition declares rules.
     pub(crate) router: Option<crate::notify::Router>,
@@ -1258,6 +1265,8 @@ impl Kernel {
             approvals: crate::approval::layer()?,
             answers: BTreeMap::new(),
             ephemeral_arguments: BTreeMap::new(),
+            ephemeral_results: BTreeMap::new(),
+            pending_ephemeral_results: Vec::new(),
             views,
             router,
             bundle_notifications,
@@ -1473,6 +1482,7 @@ impl Kernel {
                 let committed = std::mem::take(&mut core.pending);
                 let verified = std::mem::take(&mut core.pending_verified);
                 let decisions = std::mem::take(&mut core.pending_decisions);
+                let ephemeral_results = std::mem::take(&mut core.pending_ephemeral_results);
                 #[cfg(feature = "faults")]
                 let seqs = crate::faults::committed(&committed);
                 #[cfg(debug_assertions)]
@@ -1497,6 +1507,7 @@ impl Kernel {
                         record.decisions.push(dec_id);
                     }
                 }
+                crate::pipeline_settle::commit_ephemeral_results(core, ephemeral_results);
                 crate::views::apply_verified(core, verified);
                 #[cfg(debug_assertions)]
                 self.commit_checked(steps);
@@ -1513,6 +1524,7 @@ impl Kernel {
                 core.pending.clear();
                 core.pending_verified.clear();
                 core.pending_decisions.clear();
+                core.pending_ephemeral_results.clear();
                 let reader = store.reader()?;
                 core.leases = LeaseTable::load(&reader)?;
                 core.buckets = Buckets::load(&reader)?;
@@ -2459,16 +2471,6 @@ impl Kernel {
             }
             Ok(())
         })
-    }
-
-    /// Every Operation's record the kernel holds.
-    pub fn operations(&self) -> impl Iterator<Item = &Operation> {
-        self.core.records.values()
-    }
-
-    /// One Operation's record.
-    pub fn operation(&self, id: OperationId) -> Option<&Operation> {
-        self.core.operation_of(id)
     }
 
     /// The keyed-latest Views this kernel folds that differ from the same Views rebuilt
@@ -3644,7 +3646,7 @@ pub(crate) fn operation_row(core: &Core, record: &Operation) -> Value {
         "leases": record.leases,
         "compensation": record.compensation.map(|c| c.to_string()),
         "owner": record.owner.map(|o| o.to_string()),
-        "result": record.result,
+        "result": crate::pipeline_settle::result_with_ephemeral(core, record),
     });
     if !record.context.is_default()
         && let Some(map) = row.as_object_mut()

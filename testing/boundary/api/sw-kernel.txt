@@ -341,6 +341,7 @@ sw_kernel::Kernel: impl Kernel :: fn delivered_evidence(&self, reference: Eviden
 sw_kernel::Kernel: impl Kernel :: fn describe(&self, principal: &Principal, capability: &str) -> Option<crate::describe::Describe>
 sw_kernel::Kernel: impl Kernel :: fn effect_done(&mut self, done: EffectDone, now: Timestamp) -> Result<(), KernelError>
 sw_kernel::Kernel: impl Kernel :: fn effect_lost(&mut self, attempt: Attempt) -> Result<(), KernelError>
+sw_kernel::Kernel: impl Kernel :: fn ephemeral_result(&self, id: OperationId) -> Option<&serde_json::Map<String, Value>>
 sw_kernel::Kernel: impl Kernel :: fn exhaust_budget(&mut self, key: &crate::bucket::BucketKey, now: Timestamp) -> Result<(), KernelError>  #[cfg(feature = "faults")]
 sw_kernel::Kernel: impl Kernel :: fn export(&self, operation: OperationId) -> Result<crate::export::Tree, Refusal>
 sw_kernel::Kernel: impl Kernel :: fn grant(&self, operation: OperationId, now: Timestamp) -> Option<crate::delegation::Grant>
@@ -430,6 +431,7 @@ sw_kernel::KernelConfig: impl std::fmt::Debug for KernelConfig
 sw_kernel::KernelConfig: struct KernelConfig {}
 sw_kernel::KernelError: enum KernelError  #[derive(Debug, thiserror::Error)]
 sw_kernel::KernelError: impl From<rusqlite::Error> for KernelError
+sw_kernel::KernelError: impl KernelError :: fn into_refusal(self) -> Result<Refusal, Self>
 sw_kernel::KernelError: impl KernelError :: fn reason(&self) -> &str
 sw_kernel::KernelError::Corrupt: Corrupt(String)
 sw_kernel::KernelError::Killed: Killed(Box<crate::faults::Boundary>)  #[cfg(feature = "faults")]

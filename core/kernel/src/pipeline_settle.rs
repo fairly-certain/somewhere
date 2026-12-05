@@ -379,3 +379,55 @@ impl Published {
         Ok(())
     }
 }
+
+/// Maximum number of live unredacted `redact_result_journal` outputs kept in RAM per process.
+const EPHEMERAL_RESULTS_CAP: usize = 64;
+
+/// When `decl` declares `redact_result_journal`, stages the unredacted `output` for RAM-only
+/// live reads and scrubs `output` in place before any SQLite entry or artifact is written.
+pub(crate) fn redact_result_for_journal(
+    core: &mut Core,
+    operation: OperationId,
+    decl: Option<&crate::registry::CapabilityDecl>,
+    output: &mut serde_json::Map<String, Value>,
+) {
+    let Some(redact) = decl.and_then(|d| d.redact_result_journal.as_ref()) else {
+        return;
+    };
+    if output.is_empty() {
+        return;
+    }
+    core.pending_ephemeral_results
+        .push((operation, output.clone()));
+    let mut scrubbed = Value::Object(std::mem::take(output));
+    (redact.0)(&mut scrubbed);
+    if let Value::Object(map) = scrubbed {
+        *output = map;
+    }
+}
+
+/// Commits staged ephemeral results into `core.ephemeral_results`, bounded to
+/// [`EPHEMERAL_RESULTS_CAP`] recent entries.
+pub(crate) fn commit_ephemeral_results(
+    core: &mut Core,
+    staged: Vec<(OperationId, serde_json::Map<String, Value>)>,
+) {
+    for (op_id, output) in staged {
+        core.ephemeral_results.insert(op_id, output);
+        while core.ephemeral_results.len() > EPHEMERAL_RESULTS_CAP {
+            let _ = core.ephemeral_results.pop_first();
+        }
+    }
+}
+
+/// Returns `record.result` with any live ephemeral result output merged in for in-memory Views.
+pub(crate) fn result_with_ephemeral(
+    core: &Core,
+    record: &crate::operation::Operation,
+) -> Option<ResultRecorded> {
+    let mut result = record.result.clone()?;
+    if let Some(ephemeral) = core.ephemeral_results.get(&record.id) {
+        result.output = ephemeral.clone();
+    }
+    Some(result)
+}

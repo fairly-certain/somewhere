@@ -1359,6 +1359,7 @@ pub(crate) fn publish(
         output = checked.output;
         summary = checked.summary;
     }
+    redact_result_for_journal(core, operation, decl.as_deref(), &mut output);
     let mut spilled = false;
     for member in &bulk {
         spilled |= spill(
@@ -1463,7 +1464,7 @@ pub(crate) fn publish(
     })
 }
 
-use crate::pipeline_settle::retained;
+use crate::pipeline_settle::{redact_result_for_journal, retained};
 
 /// Recovery's constructor: a recorded Operation rebuilt from its journal.
 pub(crate) mod recovery {

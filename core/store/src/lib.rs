@@ -229,16 +229,28 @@ impl Store {
         catalogue: &Catalogue,
     ) -> Result<(Self, CacheOpening), StoreError> {
         let lock = lock(path)?;
-        roll_back_hot_journal(path)?;
-        let opening = match contents(path, catalogue)? {
-            Contents::Ours => CacheOpening::Existing,
-            Contents::Kept => CacheOpening::Kept,
-            Contents::Converted => CacheOpening::Converted,
-            Contents::Empty => CacheOpening::Created,
-            Contents::Unreadable | Contents::Newer => {
-                remove_with_sidecars(path)?;
+        let opening = match roll_back_hot_journal(path) {
+            Ok(()) => match contents(path, catalogue)? {
+                Contents::Ours => CacheOpening::Existing,
+                Contents::Kept => CacheOpening::Kept,
+                Contents::Converted => CacheOpening::Converted,
+                Contents::Empty => CacheOpening::Created,
+                Contents::Unreadable | Contents::Newer => {
+                    durable::remove_with_sidecars(path)?;
+                    CacheOpening::Rebuilt
+                }
+            },
+            Err(err) if err.is_sqlite() => {
+                if let Some(application_id) = durable::foreign_sqlite_header(path, APPLICATION_ID) {
+                    return Err(StoreError::Foreign {
+                        path: path.to_path_buf(),
+                        application_id,
+                    });
+                }
+                durable::remove_with_sidecars(path)?;
                 CacheOpening::Rebuilt
             }
+            Err(err) => return Err(err),
         };
         let mut store = Self::open_writer(path, lock)?;
         match opening {
@@ -383,17 +395,15 @@ impl Store {
     /// below its floor. Work already accepted writes without asking, so it settles into
     /// the room the floor kept.
     pub fn admit(&self) -> Result<Headroom, StoreError> {
-        #[expect(
-            clippy::wildcard_enum_match_arm,
-            reason = "debt(wildcard): any headroom but low is fine"
-        )]
         match self.headroom() {
             Headroom::Low { free, floor } => Err(StoreError::Headroom {
                 path: self.path.clone(),
                 free,
                 floor,
             }),
-            headroom => Ok(headroom),
+            headroom @ (Headroom::Unwatched | Headroom::Clear { .. } | Headroom::Unread { .. }) => {
+                Ok(headroom)
+            }
         }
     }
 }
@@ -781,13 +791,4 @@ fn rename_aside(path: &Path) -> Result<PathBuf, StoreError> {
     durable::remove(&sibling(path, "-journal"))?;
     durable::rename(path, &aside)?;
     Ok(aside)
-}
-
-/// Removes a rebuildable cache database along with its `-wal`, `-shm` and `-journal` sidecars.
-fn remove_with_sidecars(path: &Path) -> Result<(), StoreError> {
-    for extra in ["-wal", "-shm", "-journal"] {
-        durable::remove(&sibling(path, extra))?;
-    }
-    durable::remove(path)?;
-    Ok(())
 }

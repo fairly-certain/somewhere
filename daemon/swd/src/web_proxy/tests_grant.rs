@@ -307,3 +307,306 @@ fn strip_grant_query_removes_grant_tokens_only_on_redeem_path() {
     strip_grant_query_from_uri(&mut only_token);
     assert_eq!(only_token.to_string(), REDEEM_PATH);
 }
+
+#[tokio::test]
+async fn grant_redeem_blocks_backslash_and_protocol_relative_open_redirects() {
+    use super::persona_auth::sanitize_next_redirect;
+
+    // Direct helper checks (including raw `\` which RFC 3986 URIs cannot parse verbatim).
+    assert_eq!(sanitize_next_redirect(Some("/\\evil.com".into())), "/");
+    assert_eq!(sanitize_next_redirect(Some("//evil.com".into())), "/");
+    assert_eq!(sanitize_next_redirect(Some("/%5cevil.com".into())), "/");
+    assert_eq!(sanitize_next_redirect(Some("/%5Cevil.com".into())), "/");
+    assert_eq!(sanitize_next_redirect(Some("/%2fevil.com".into())), "/");
+    assert_eq!(sanitize_next_redirect(Some("https://evil.com".into())), "/");
+    assert_eq!(
+        sanitize_next_redirect(Some("/app/dashboard?tab=1".into())),
+        "/app/dashboard?tab=1"
+    );
+
+    // End-to-end redemption checks through GrantManager::intercept.
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _machines, clock) = world(
+        vec![machine_with_gen("int-4a", LOCAL, true, "gen-1")],
+        false,
+    );
+    let proxy = Arc::new(base.with_loopback_guests());
+    let reader = files(&[("int-4a", Ok("frontend 30000".into()))]);
+    let _ = proxy.refresh(&reader, true).await;
+    let mgr = Arc::new(GrantManager::new(
+        proxy.clone(),
+        clock.clone(),
+        dir.path().join("ingress-grants.json"),
+        "workstation".into(),
+    ));
+
+    for (idx, bad_next) in ["//evil.com", "/%5cevil.com", "/%5Cevil.com", "/%2fevil.com"]
+        .into_iter()
+        .enumerate()
+    {
+        let issued = mgr
+            .grant(
+                Some(&reader),
+                GrantRequest {
+                    attempt_key: format!("op_redir_{idx}:0"),
+                    machine: "int-4a".into(),
+                    service: Some("frontend".into()),
+                    port: None,
+                    agent_principal: "agent:claude/session-redir".into(),
+                    methods: vec!["GET".into()],
+                    path_prefixes: vec!["/".into()],
+                    ttl_seconds: 900,
+                    persona: None,
+                },
+            )
+            .await
+            .expect("issue grant");
+        let redeem_uri: Uri = format!("{REDEEM_PATH}?token={}&next={bad_next}", issued.token)
+            .parse()
+            .unwrap();
+        let GrantIntercept::Answered(resp) = mgr
+            .intercept(
+                "int-4a",
+                30000,
+                &Method::GET,
+                &redeem_uri,
+                &HeaderMap::new(),
+            )
+            .await
+        else {
+            panic!("expected redirect response for {bad_next}");
+        };
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        assert_eq!(
+            resp.headers().get(header::LOCATION).unwrap(),
+            "/",
+            "bad next={bad_next} must fall back to /"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ingress_grant_returns_live_token_while_redacting_sqlite_journal_and_export() {
+    use std::collections::BTreeMap;
+
+    use sw_core::driver::{self, Open};
+    use sw_core::{Composer, DriverConfig};
+    use sw_kernel::policy::{Layer, Policy, Saved};
+    use sw_kernel::{
+        Body, CapabilityName, Intent, IntentKey, KernelConfig, Principal, RngIds, ViewRequest,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("swd.db");
+    let grants_path = dir.path().join("ingress-grants.json");
+
+    let (base, _machines, clock) = world(
+        vec![machine_with_gen("int-4a", LOCAL, true, "gen-1")],
+        false,
+    );
+    let proxy = Arc::new(base.with_loopback_guests());
+    let reader = Arc::new(files(&[("int-4a", Ok("frontend 30000".into()))]));
+    let _ = proxy.refresh(reader.as_ref(), true).await;
+
+    let grant_manager = Arc::new(GrantManager::new(
+        proxy.clone(),
+        clock.clone(),
+        grants_path,
+        "workstation".into(),
+    ));
+    proxy.set_grants(grant_manager.clone());
+    let ingress_runtime = Arc::new(
+        super::WebProxyIngress::new(proxy.clone(), "workstation".into())
+            .with_grants(grant_manager.clone()),
+    );
+
+    let mut composer = Composer::new();
+    sw_family_ingress::register_with_personas(
+        &mut composer,
+        sw_family_ingress::Settings { follow: false },
+        ingress_runtime,
+    )
+    .expect("register ingress family");
+    crate::host_services::redact_ingress_grant_result(&mut composer);
+
+    let composition = composer.compose(1).expect("compose");
+    let yaml = "layer: user\nversion: 1\nstatements:\n  - {id: allow-all, when: {action: ['*']}, effect: allow}\n";
+    let policy = Policy {
+        layers: vec![Layer::parse("test", yaml).expect("policy")],
+        ceilings: BTreeMap::new(),
+        saved: Saved::new("test", Vec::new()).expect("saved"),
+        evaluator: sw_digest::digest(r#"{"evaluator":"test"}"#).expect("digest"),
+    };
+    let started = driver::open(
+        &composition,
+        Open {
+            path: &db_path,
+            policy,
+            kernel: KernelConfig::default(),
+            driver: DriverConfig::default(),
+            ids: Box::new(RngIds::seeded(42)),
+            clock: clock.clone(),
+            runtime: tokio::runtime::Handle::current(),
+        },
+    )
+    .expect("open driver");
+    let daemon = started.daemon.clone();
+
+    let intent = Intent {
+        capability: CapabilityName::new(sw_names::INGRESS_GRANT_V1).expect("cap"),
+        key: IntentKey::new("grant-redaction-1").expect("key"),
+        principal: Principal::Person("micheal@workstation".into()),
+        arguments: serde_json::json!({
+            "machine": "int-4a",
+            "service": "frontend",
+            "agent_principal": "agent:claude/session-redact",
+            "methods": ["GET", "HEAD"],
+            "path_prefixes": ["/"],
+            "ttl_seconds": 900,
+        }),
+        parent: None,
+        delegation: None,
+        context: Default::default(),
+        expires: None,
+        preconditions: Vec::new(),
+    };
+    let answered = daemon
+        .submit(intent)
+        .await
+        .expect("submit ingress.grant.v1");
+    let op_id = answered.operation();
+
+    let mut changes = daemon.feed().changes();
+    let settled = loop {
+        if let Some(read) = daemon.operation(op_id).await.expect("read op")
+            && read.record.settled()
+        {
+            break read;
+        }
+        let _ = changes.changed().await;
+    };
+
+    // 1. Live caller (`daemon.operation`) receives the real one-time `swg_*` token.
+    let live_result = settled.record.result.as_ref().expect("settled result");
+    let live_token = live_result
+        .output
+        .get("token")
+        .and_then(serde_json::Value::as_str)
+        .expect("live token string")
+        .to_owned();
+    assert!(
+        live_token.starts_with("swg_"),
+        "live caller must receive unredacted swg_ token, got: {live_token:?}"
+    );
+
+    // 2. Live `operation` View also carries the unredacted one-time token in RAM.
+    let op_view = daemon
+        .view(ViewRequest {
+            view: "operation".into(),
+            operation: Some(op_id),
+            arguments: Default::default(),
+            budget: Default::default(),
+            offset: 0,
+            principal: None,
+            delegation: None,
+            context: Default::default(),
+        })
+        .await
+        .expect("operation view");
+    assert_eq!(
+        op_view.rows[0]["result"]["token"].as_str(),
+        Some(live_token.as_str())
+    );
+
+    // 3. Journal entry in `OperationRead.journal` is redacted.
+    let journal_result = settled
+        .journal
+        .iter()
+        .find_map(|e| match &e.body {
+            Body::Result(r) => Some(r),
+            _ => None,
+        })
+        .expect("journal result entry");
+    assert_eq!(
+        journal_result
+            .output
+            .get("token")
+            .and_then(serde_json::Value::as_str),
+        Some("[REDACTED]")
+    );
+
+    // 4. `sw operation export` (`daemon.export`) contains "[REDACTED]" and zero `swg_`.
+    let tree = daemon.export(op_id).await.expect("export tree");
+    let exported_json = serde_json::to_string(&tree.entries).expect("serialize entries");
+    assert!(
+        exported_json.contains("[REDACTED]"),
+        "export must contain [REDACTED]: {exported_json}"
+    );
+    assert!(
+        !exported_json.contains("swg_"),
+        "export must never contain raw swg_ token: {exported_json}"
+    );
+
+    // 5. SQLite `entries` and `artifacts` in `swd.db` contain `"token":"[REDACTED]"` and zero `swg_`.
+    let conn = sw_store::Reader::inspect(&db_path).expect("open swd.db");
+    let mut stmt = conn
+        .prepare("SELECT kind, body FROM entries WHERE operation = ?1")
+        .expect("prepare entries");
+    let rows: Vec<(String, String)> = stmt
+        .query_map([op_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("query entries")
+        .collect::<Result<_, _>>()
+        .expect("collect entries");
+    let mut saw_redacted_result = false;
+    for (kind, body) in &rows {
+        assert!(
+            !body.contains("swg_"),
+            "SQLite entry ({kind}) leaked raw swg_ token: {body}"
+        );
+        if kind == "result" {
+            assert!(
+                body.contains("\"token\":\"[REDACTED]\""),
+                "SQLite result entry must hold redacted token: {body}"
+            );
+            saw_redacted_result = true;
+        }
+    }
+    assert!(saw_redacted_result, "expected result row in entries table");
+
+    let mut art_stmt = conn
+        .prepare("SELECT body FROM artifacts WHERE operation = ?1")
+        .expect("prepare artifacts");
+    let art_rows: Vec<Vec<u8>> = art_stmt
+        .query_map([op_id.to_string()], |row| row.get(0))
+        .expect("query artifacts")
+        .collect::<Result<_, _>>()
+        .expect("collect artifacts");
+    for body in &art_rows {
+        let text = String::from_utf8_lossy(body);
+        assert!(
+            !text.contains("swg_"),
+            "SQLite artifact leaked raw swg_ token: {text}"
+        );
+    }
+
+    // 6. The live token returned to the caller is valid and redeems cleanly.
+    let redeem_uri: Uri = format!("{REDEEM_PATH}?token={live_token}&next=/app")
+        .parse()
+        .unwrap();
+    let GrantIntercept::Answered(redeem_resp) = grant_manager
+        .intercept(
+            "int-4a",
+            30000,
+            &Method::GET,
+            &redeem_uri,
+            &HeaderMap::new(),
+        )
+        .await
+    else {
+        panic!("expected redeem response");
+    };
+    assert_eq!(redeem_resp.status(), StatusCode::FOUND);
+
+    started.daemon.stop();
+    let _ = started.thread.join();
+}

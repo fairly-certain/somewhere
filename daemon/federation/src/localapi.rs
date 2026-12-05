@@ -303,13 +303,12 @@ impl Status {
             .is_some_and(|d| d.iter().any(|d| d.eq_ignore_ascii_case(name)))
     }
 
-    /// Active non-empty health warnings reported by `tailscaled`.
+    /// Active non-empty health warnings reported by `tailscaled`, normalized to single lines.
     pub fn health_warnings(&self) -> Vec<String> {
         self.health
             .iter()
-            .map(|w| w.trim())
+            .map(|w| w.split_whitespace().collect::<Vec<_>>().join(" "))
             .filter(|w| !w.is_empty())
-            .map(str::to_owned)
             .collect()
     }
 
@@ -690,5 +689,25 @@ mod tests {
             gone.status(false).await,
             Err(LocalApiError::Unreachable { .. })
         ));
+    }
+
+    #[test]
+    fn health_warnings_normalizes_multiline_and_blank_entries() {
+        let status: Status = serde_json::from_value(serde_json::json!({
+            "BackendState": "Running",
+            "Health": [
+                "  Tailscale failed to fetch\n  the DNS configuration:\r\n\tcheck network  ",
+                "   \n\t  ",
+                "DERP relay unreachable"
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            status.health_warnings(),
+            vec![
+                "Tailscale failed to fetch the DNS configuration: check network",
+                "DERP relay unreachable",
+            ]
+        );
     }
 }

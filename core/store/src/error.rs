@@ -80,4 +80,19 @@ impl StoreError {
             Self::Newer { .. } => "SW_STORE_NEWER",
         }
     }
+
+    pub(crate) fn is_sqlite(&self) -> bool {
+        match self {
+            Self::Sqlite { .. } => true,
+            Self::Locked { .. }
+            | Self::Foreign { .. }
+            | Self::Catalogue { .. }
+            | Self::Duplicate { .. }
+            | Self::Reserved { .. }
+            | Self::Statement(_)
+            | Self::Io { .. }
+            | Self::Newer { .. }
+            | Self::Headroom { .. } => false,
+        }
+    }
 }

@@ -115,6 +115,7 @@ pub(crate) fn register(
         ingress_runtime,
     )
     .map_err(|e| SwdError::Failed(format!("the ingress family: {e}")))?;
+    redact_ingress_grant_result(composer);
     crate::bases::register(composer, runner.clone())?;
     crate::host_setup::register(composer, runner.clone())?;
     crate::vpn_web::register(composer, runner.clone())?;
@@ -156,4 +157,18 @@ pub(crate) fn register(
         ticket_snapshots,
         allowed_contexts,
     })
+}
+
+/// Scrubs one-time `swg_*` bootstrap tokens from `ingress.grant.v1` results before `Body::Result`
+/// or retained artifacts touch `swd.db`, while keeping the unredacted output in RAM for the live
+/// caller.
+pub(crate) fn redact_ingress_grant_result(composer: &mut Composer) {
+    composer.redact_result_journal(sw_names::INGRESS_GRANT_V1, |val| {
+        if let Some(obj) = val.as_object_mut()
+            && let Some(token) = obj.get_mut("token")
+            && token.as_str().is_some_and(|s| !s.is_empty())
+        {
+            *token = serde_json::Value::String("[REDACTED]".into());
+        }
+    });
 }

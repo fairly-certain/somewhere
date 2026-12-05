@@ -199,3 +199,18 @@ pub(super) async fn apply_proxy_auth(
     }
     None
 }
+
+/// Validates a `next=` redirect target for `/__sw_grant`, allowing only single-slash relative
+/// paths without backslashes, encoded slashes/backslashes, or ASCII control characters.
+pub(crate) fn sanitize_next_redirect(next: Option<String>) -> String {
+    next.filter(|n| {
+        let lower = n.to_ascii_lowercase();
+        n.starts_with('/')
+            && !n.starts_with("//")
+            && !n.contains('\\')
+            && !lower.contains("%5c")
+            && !lower.starts_with("/%2f")
+            && !n.bytes().any(|b| b.is_ascii_control())
+    })
+    .unwrap_or_else(|| "/".into())
+}

@@ -334,20 +334,9 @@ fn compose(
                 .or_insert_with(|| json!(config_path.display().to_string()));
             idle_probe.insert(InstanceId::new(spec.id.clone()).map_err(composition_error)?);
         }
-        // The Apple kind's guests run commands as the host's user, as the CLI creates them,
-        // unless the instance names its own.
-        if apple
-            && spec.kind == sw_provider_apple::KIND
-            && let Some(members) = configuration.as_object_mut()
-        {
-            if let Ok(user) = std::env::var("USER").or_else(|_| std::env::var("LOGNAME")) {
-                members.entry("user").or_insert_with(|| json!(user));
-            }
-            let seeds = paths.home.join(".local/share/somewhere/apple-seeds");
-            members.entry("home").or_insert_with(|| json!(paths.home));
-            members.entry("seeds_dir").or_insert_with(|| json!(seeds));
-            members.entry("reserved").or_insert_with(|| json!(["base"]));
-        }
+        // The Apple kind's guests run commands as the host's user and default to ubuntu:24.04
+        // when no explicit image is configured.
+        crate::machine_host::inject_apple_defaults(apple, spec, &paths.home, &mut configuration);
         if guest_kinds.contains(&spec.kind) {
             managed_guests.insert(InstanceId::new(spec.id.clone()).map_err(composition_error)?);
         }

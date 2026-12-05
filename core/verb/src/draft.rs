@@ -66,6 +66,7 @@ pub struct Options {
     pub admits: Option<ArgumentsCheck>,
     pub redact: Option<ArgumentsRedact>,
     pub redact_journal: Option<ArgumentsRedact>,
+    pub redact_result_journal: Option<ArgumentsRedact>,
     pub policy_facts: Option<ArgumentsFacts>,
     pub child_of: Option<ChildOnly>,
 }
@@ -103,6 +104,7 @@ impl Default for Options {
             admits: None,
             redact: None,
             redact_journal: None,
+            redact_result_journal: None,
             policy_facts: None,
             child_of: None,
         }
@@ -173,6 +175,7 @@ fn declaration(fixed: Fixed, options: Options) -> CapabilityDecl {
         admits,
         redact,
         redact_journal,
+        redact_result_journal,
         policy_facts,
         child_of,
     } = options;
@@ -217,6 +220,7 @@ fn declaration(fixed: Fixed, options: Options) -> CapabilityDecl {
         admits,
         redact,
         redact_journal,
+        redact_result_journal,
         policy_facts,
         child_of,
     }

@@ -36,6 +36,16 @@ impl KernelError {
             KernelError::Killed(_) => "SW_KILLED",
         }
     }
+
+    /// Extracts a caller [`Refusal`], returning `Err(self)` for any daemon-own failure.
+    pub fn into_refusal(self) -> Result<Refusal, Self> {
+        match self {
+            Self::Refused(refusal) => Ok(refusal),
+            other @ (Self::Store(_) | Self::Corrupt(_)) => Err(other),
+            #[cfg(feature = "faults")]
+            other @ Self::Killed(_) => Err(other),
+        }
+    }
 }
 
 impl From<rusqlite::Error> for KernelError {

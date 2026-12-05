@@ -587,6 +587,10 @@ pub struct CapabilityDecl {
     /// retained artifacts, while keeping the live unredacted arguments in RAM only until the
     /// effect begins (lost across process restarts, never written to `swd.db` or ATIF exports).
     pub redact_journal: Option<ArgumentsRedact>,
+    /// Redacts sensitive members from its result output before writing `Body::Result` or any
+    /// retained output/diagnostic artifacts to SQLite, while keeping a bounded in-memory copy
+    /// for live callers (`operation()` and View reads) in the current daemon process.
+    pub redact_result_journal: Option<ArgumentsRedact>,
     /// Derives policy facts from validated arguments before Decide and preview evaluation.
     pub policy_facts: Option<ArgumentsFacts>,
     /// Restricts admission to child Intents whose live parent has the named capability.
@@ -671,6 +675,7 @@ impl CapabilityDecl {
             admits: None,
             redact: None,
             redact_journal: None,
+            redact_result_journal: None,
             policy_facts: None,
             child_of: None,
         }

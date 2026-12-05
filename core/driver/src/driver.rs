@@ -578,21 +578,9 @@ impl Driver {
         }
     }
 
-    /// One Operation as the log holds it now.
+    /// One Operation as the log holds it now, with any live ephemeral result output merged in RAM.
     fn read(&self, id: OperationId) -> Option<Box<OperationRead>> {
-        if let Some(record) = self.kernel.operation(id).cloned() {
-            return Some(Box::new(OperationRead {
-                record,
-                journal: self.kernel.journal(id).to_vec(),
-                decisions: self.kernel.decisions(id).unwrap_or_default(),
-            }));
-        }
-        let (record, journal) = self.kernel.operation_from_store(id)?;
-        Some(Box::new(OperationRead {
-            record,
-            journal,
-            decisions: self.kernel.decisions(id).unwrap_or_default(),
-        }))
+        crate::records::read_operation(&self.kernel, id)
     }
 
     /// An answer with the Operation it names, read before the next step.

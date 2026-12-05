@@ -89,6 +89,30 @@ pub fn remove(path: &Path) -> Result<(), StoreError> {
     }
 }
 
+/// Removes a rebuildable cache database along with its `-wal`, `-shm` and `-journal` sidecars.
+pub(crate) fn remove_with_sidecars(path: &Path) -> Result<(), StoreError> {
+    for extra in ["-wal", "-shm", "-journal"] {
+        remove(&crate::sibling(path, extra))?;
+    }
+    remove(path)
+}
+
+/// Reads the SQLite header's `application_id` (offset 68..72, big-endian) directly from disk
+/// so `open_rebuildable` still refuses a foreign SQLite database even when a corrupt hot
+/// journal prevents SQLite from opening it.
+pub(crate) fn foreign_sqlite_header(path: &Path, expected_id: i32) -> Option<i32> {
+    use std::io::Read as _;
+    let mut file = File::open(path).ok()?;
+    let mut header = [0u8; 72];
+    file.read_exact(&mut header).ok()?;
+    if header.get(..16)? != b"SQLite format 3\0" {
+        return None;
+    }
+    let id_bytes: [u8; 4] = header.get(68..72)?.try_into().ok()?;
+    let app_id = i32::from_be_bytes(id_bytes);
+    (app_id != 0 && app_id != expected_id).then_some(app_id)
+}
+
 /// Syncs `folder`, so the names it holds now survive a power loss.
 pub fn sync_folder(folder: &Path) -> Result<(), StoreError> {
     if report::skips_syncs(folder) {

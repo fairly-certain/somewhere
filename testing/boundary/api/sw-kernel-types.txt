@@ -129,6 +129,7 @@ sw_kernel_types::CapabilityDecl.recovery: crate::revision::RecoveryDecl
 sw_kernel_types::CapabilityDecl.recovery_budget: SignedDuration
 sw_kernel_types::CapabilityDecl.redact: Option<ArgumentsRedact>
 sw_kernel_types::CapabilityDecl.redact_journal: Option<ArgumentsRedact>
+sw_kernel_types::CapabilityDecl.redact_result_journal: Option<ArgumentsRedact>
 sw_kernel_types::CapabilityDecl.releases: bool
 sw_kernel_types::CapabilityDecl.resource: Option<ResourceAt>
 sw_kernel_types::CapabilityDecl.restart_limit: RestartLimit

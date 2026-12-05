@@ -115,7 +115,8 @@ Before heavy runs or personal repos, read view.read {\"view\": \"compute-brief\"
 Offload/remote: sw offload advise --mode remote -- <cmd> (or sw offload run); sw dev up --provider <instance>, sw dev run -- <cmd>, sw dev down. \
 Preview/HTTPS share: sw open --port <p>; sw admin ingress share <target> --port <p> --provider tailscale-serve|cloudflare-tunnel --scope tailnet|public --ttl 30m (public shares require explicit human approval). \
 Secrets/OTP: never ask for raw secrets; read view.read {\"view\": \"secrets_bindings\"} and pass binding names in workspace.run.v1 secrets (host-resolved, scrubbed). \
-Results are plain text: verbatim files, one match/symbol per line, step headers.";
+Results are plain text: verbatim files, one match/symbol per line, step headers. \
+For noisy output, workspace.run.v1 takes strip_ansi, tail_lines, grep and omit_stderr_on_success.";
 
 /// The profile the request's header names, `all` when it names none.
 pub(super) fn profile_of(headers: &HeaderMap) -> Result<Profile, RpcError> {

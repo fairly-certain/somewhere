@@ -99,7 +99,22 @@ fn type_only_branch(value: &Value) -> Option<Vec<&str>> {
     }
 }
 
+const COMBINATOR_OR_REF_KEYS: &[&str] = &[
+    "oneOf",
+    "allOf",
+    "anyOf",
+    "not",
+    "$ref",
+    "$dynamicRef",
+    "if",
+    "then",
+    "else",
+];
+
 fn collapse_const_one_of(members: &mut serde_json::Map<String, Value>) {
+    if members.contains_key("enum") {
+        return;
+    }
     let Some(items) = members.get("oneOf").and_then(Value::as_array) else {
         return;
     };
@@ -131,6 +146,12 @@ fn collapse_const_one_of(members: &mut serde_json::Map<String, Value>) {
         values.push(constant.clone());
     }
     let shared_type = shared_type.flatten().map(str::to_owned);
+    if let Some(outer_type) = members.get("type") {
+        match (outer_type.as_str(), shared_type.as_deref()) {
+            (Some(outer), Some(shared)) if outer == shared => {}
+            _ => return,
+        }
+    }
     members.remove("oneOf");
     if let Some(t) = shared_type {
         members.entry("type").or_insert(Value::String(t));
@@ -153,7 +174,10 @@ fn collapse_any_of(members: &mut serde_json::Map<String, Value>) {
             flat.push(item);
         }
     }
-    if !flat.is_empty() && flat.iter().all(|v| type_only_branch(v).is_some()) {
+    if !flat.is_empty()
+        && !members.contains_key("type")
+        && flat.iter().all(|v| type_only_branch(v).is_some())
+    {
         let mut types: Vec<Value> = Vec::new();
         for branch in flat {
             for t in type_only_branch(branch).into_iter().flatten() {
@@ -183,6 +207,22 @@ fn collapse_any_of(members: &mut serde_json::Map<String, Value>) {
         };
         if other_obj
             .keys()
+            .any(|k| COMBINATOR_OR_REF_KEYS.contains(&k.as_str()))
+        {
+            return;
+        }
+        if other_obj.get("enum").is_some_and(|e| !e.is_array()) {
+            return;
+        }
+        if let Some(const_val) = other_obj.get("const")
+            && (const_val.is_null()
+                || other_obj.contains_key("enum")
+                || members.contains_key("enum"))
+        {
+            return;
+        }
+        if other_obj
+            .keys()
             .any(|k| k != "anyOf" && members.contains_key(k))
         {
             return;
@@ -192,13 +232,15 @@ fn collapse_any_of(members: &mut serde_json::Map<String, Value>) {
         members.remove("anyOf");
         for (key, value) in cloned {
             if key == "type" {
-                members.insert(
-                    "type".into(),
+                let merged_type = if base_type == "null" {
+                    Value::String("null".into())
+                } else {
                     Value::Array(vec![
                         Value::String(base_type.clone()),
                         Value::String("null".into()),
-                    ]),
-                );
+                    ])
+                };
+                members.insert("type".into(), merged_type);
             } else if key == "enum"
                 && let Value::Array(mut variants) = value
             {
@@ -206,6 +248,8 @@ fn collapse_any_of(members: &mut serde_json::Map<String, Value>) {
                     variants.push(Value::Null);
                 }
                 members.insert("enum".into(), Value::Array(variants));
+            } else if key == "const" {
+                members.insert("enum".into(), Value::Array(vec![value, Value::Null]));
             } else {
                 members.insert(key, value);
             }
@@ -400,6 +444,141 @@ mod tests {
         assert_eq!(
             compacted["oneOf"],
             json!([{"required": ["mtu"]}, {"required": ["enabled"]}])
+        );
+    }
+
+    #[test]
+    fn nullable_const_and_combinator_or_ref_preserve_null_validity() {
+        let input = json!({
+            "type": "object",
+            "properties": {
+                "nullable_const": {
+                    "anyOf": [
+                        {"type": "string", "const": "v1"},
+                        {"type": "null"}
+                    ]
+                },
+                "nullable_one_of": {
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "oneOf": [
+                                {"required": ["a"]},
+                                {"required": ["b"]}
+                            ]
+                        },
+                        {"type": "null"}
+                    ]
+                },
+                "nullable_ref": {
+                    "anyOf": [
+                        {"type": "object", "$ref": "#/$defs/Target"},
+                        {"type": "null"}
+                    ]
+                },
+                "nullable_not": {
+                    "anyOf": [
+                        {"type": "string", "not": {"const": "forbidden"}},
+                        {"type": "null"}
+                    ]
+                },
+                "nullable_if": {
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "if": {"required": ["x"]},
+                            "then": {"required": ["y"]}
+                        },
+                        {"type": "null"}
+                    ]
+                }
+            }
+        });
+
+        let compacted = bare(input);
+        assert_eq!(
+            compacted["properties"]["nullable_const"],
+            json!({"type": ["string", "null"], "enum": ["v1", null]}),
+            "nullable const must allow null via enum instead of rejecting null with bare const"
+        );
+        assert!(
+            compacted["properties"]["nullable_one_of"]
+                .get("anyOf")
+                .is_some(),
+            "nullable oneOf must keep anyOf so null remains valid"
+        );
+        assert!(
+            compacted["properties"]["nullable_ref"]
+                .get("anyOf")
+                .is_some(),
+            "nullable $ref must keep anyOf so null remains valid"
+        );
+        assert!(
+            compacted["properties"]["nullable_not"]
+                .get("anyOf")
+                .is_some(),
+            "nullable not must keep anyOf so null remains valid"
+        );
+        assert!(
+            compacted["properties"]["nullable_if"]
+                .get("anyOf")
+                .is_some(),
+            "nullable if/then must keep anyOf so null remains valid"
+        );
+    }
+
+    #[test]
+    fn collapse_guards_do_not_clobber_outer_type_or_enum_siblings() {
+        let input = json!({
+            "type": "object",
+            "properties": {
+                "outer_type_any_of": {
+                    "type": "string",
+                    "anyOf": [{"type": "string"}, {"type": "null"}]
+                },
+                "outer_enum_one_of": {
+                    "enum": ["a", "b"],
+                    "oneOf": [{"const": "a", "type": "string"}]
+                },
+                "mismatched_type_one_of": {
+                    "type": "integer",
+                    "oneOf": [
+                        {"const": "a", "type": "string"},
+                        {"const": "b", "type": "string"}
+                    ]
+                },
+                "matching_type_one_of": {
+                    "type": "string",
+                    "oneOf": [
+                        {"const": "a", "type": "string"},
+                        {"const": "b", "type": "string"}
+                    ]
+                }
+            }
+        });
+
+        let compacted = bare(input);
+        assert_eq!(
+            compacted["properties"]["outer_type_any_of"],
+            json!({"type": "string", "anyOf": [{"type": "string"}, {"type": "null"}]})
+        );
+        assert_eq!(
+            compacted["properties"]["outer_enum_one_of"],
+            json!({"enum": ["a", "b"], "oneOf": [{"const": "a", "type": "string"}]})
+        );
+        assert_eq!(
+            compacted["properties"]["mismatched_type_one_of"],
+            json!({
+                "type": "integer",
+                "oneOf": [
+                    {"const": "a", "type": "string"},
+                    {"const": "b", "type": "string"}
+                ]
+            })
+        );
+        assert_eq!(
+            compacted["properties"]["matching_type_one_of"],
+            json!({"type": "string", "enum": ["a", "b"]})
         );
     }
 }

@@ -520,3 +520,55 @@ fn open_rebuildable_replaces_stale_cache_without_unreadable_or_sidecar_debris() 
     ));
     assert_eq!(std::fs::read(&foreign_path).unwrap(), before);
 }
+
+#[test]
+fn open_rebuildable_rebuilds_when_hot_journal_rollback_fails_and_preserves_foreign_db() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Corrupt database + non-empty corrupt rollback journal causes roll_back_hot_journal to
+    // fail with StoreError::Sqlite; open_rebuildable must cleanly rebuild rather than fail.
+    let corrupt = dir.path().join("corrupt.replicas.db");
+    std::fs::write(&corrupt, b"not a valid sqlite database at all").unwrap();
+    std::fs::write(
+        dir.path().join("corrupt.replicas.db-journal"),
+        b"corrupt-hot-journal",
+    )
+    .unwrap();
+
+    let (store, opening) = Store::open_rebuildable(&corrupt, &CATALOGUE).unwrap();
+    assert_eq!(opening, sw_store::CacheOpening::Rebuilt);
+    assert_eq!(count(&store), 0);
+    assert!(
+        !dir.path().join("corrupt.replicas.db-journal").exists(),
+        "stale hot journal must be removed during rebuild"
+    );
+    drop(store);
+
+    // A foreign SQLite database accompanied by a corrupt hot journal must still be refused
+    // untouched with StoreError::Foreign.
+    let foreign = dir.path().join("foreign-hot.db");
+    {
+        let conn = Connection::open(&foreign).unwrap();
+        conn.execute_batch("PRAGMA application_id = 99; CREATE TABLE theirs (x INTEGER);")
+            .unwrap();
+    }
+    let before = std::fs::read(&foreign).unwrap();
+    // Write garbage > 512 bytes with SQLite journal magic header so SQLite attempts rollback
+    // and fails with SQLITE_CORRUPT / SQLITE_NOTADB.
+    let mut bad_journal = vec![0xd9u8, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+    bad_journal.resize(1024, 0xff);
+    std::fs::write(dir.path().join("foreign-hot.db-journal"), &bad_journal).unwrap();
+
+    let err = Store::open_rebuildable(&foreign, &CATALOGUE).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::Foreign {
+                application_id: 99,
+                ..
+            }
+        ),
+        "expected Foreign(99), got {err:?}"
+    );
+    assert_eq!(std::fs::read(&foreign).unwrap(), before);
+}
