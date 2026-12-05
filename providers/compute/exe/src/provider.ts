@@ -29,6 +29,7 @@ import {
   DEFAULT_MAX_CONCURRENT_EXEC_GLOBAL,
   DEFAULT_MAX_CONCURRENT_EXEC_PER_SANDBOX,
   ExecConcurrencyGuard,
+  isFatalExecProbeError,
   sha256Hex,
   verifyStagedFile,
   waitForExecReady,
@@ -352,6 +353,13 @@ export function parseFramedExeOutput(
   return { exitCode: undefined, stdout: Buffer.from(raw, "utf8"), stderr: Buffer.alloc(0), framed: false };
 }
 
+/**
+ * exe.dev answered 403: the API token lacks permission for the command. Same wire error as
+ * before (a `SW_PROVIDER_FAILED` refusal); the subclass only lets the readiness probe tell a
+ * permanent denial from a VM that is still coming up.
+ */
+class ExePermissionDenied extends Refusal {}
+
 class ExeInstance implements ComputeInstance {
   private readonly defaultCpu: number;
   private readonly defaultMemGiB: number;
@@ -455,7 +463,7 @@ class ExeInstance implements ComputeInstance {
         throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "exe.dev rejected the API token (401 unauthorized)").withAction(action);
       }
       if (res.status === 403) {
-        throw new Refusal(
+        throw new ExePermissionDenied(
           Reason.SW_PROVIDER_FAILED,
           `exe.dev denied command (${parseExeError(res)}); ensure EXE_DEV_API_KEY permits new,ls,ssh,rm,pause,resume,cp,share,whoami`,
         ).withAction(action);
@@ -635,6 +643,9 @@ class ExeInstance implements ComputeInstance {
           .withAction("create")
           .withResource(logicalName);
       }
+      // A fresh list read says this key's VM exists. Prove its exec channel before reporting
+      // running: the first attempt may have failed exactly on this probe.
+      await this.probeIfRunning(byAttempt.vm_name, byAttempt.status, "create", cx.signal, logicalName);
       return { action: "create", resource: this.toResource(byAttempt), repeated: true, native: byAttempt as unknown as JsonValue };
     }
 
@@ -836,6 +847,9 @@ class ExeInstance implements ComputeInstance {
 
     const wantState = action === "start" ? "running" : "stopped";
     if (currentState!.kind === wantState) {
+      if (action === "start") {
+        await this.probeIfRunning(found!.vm_name, found!.status, action, cx.signal, target.resource);
+      }
       return { action, resource: this.toResource(found!), changed: false, repeated: false, native: found! as unknown as JsonValue };
     }
 
@@ -868,7 +882,11 @@ class ExeInstance implements ComputeInstance {
       } catch {
         // Keep optimistic transitioned VM state.
       }
-      await this.probeIfRunning(finalVm.vm_name, finalVm.status, action, cx.signal, target.resource);
+      // Only start proves the exec channel. A pause that still answers `running` while it
+      // settles must not be probed: the probe would run out its budget against a stopping VM.
+      if (action === "start") {
+        await this.probeIfRunning(finalVm.vm_name, finalVm.status, action, cx.signal, target.resource);
+      }
       return { action, resource: this.toResource(finalVm), changed: true, repeated: res.header("idempotent-replayed") === "true", native: finalVm as unknown as JsonValue };
     }
     throw new Refusal(Reason.SW_PROVIDER_FAILED, `${action} ${target.resource} failed (${res.status}): ${parseExeError(res)}`)
@@ -1003,6 +1021,9 @@ class ExeInstance implements ComputeInstance {
       resource,
       action,
       signal,
+      // A token without `ssh` permission never becomes ready: refuse at once with the
+      // actionable message rather than polling out the budget into an unknown outcome.
+      isFatal: (err) => isFatalExecProbeError(err) || err instanceof ExePermissionDenied,
       timeoutMs: this.guestExecReadyTimeoutMs,
       pollMs: this.guestExecReadyPollMs,
       probeTimeoutSeconds: this.guestExecProbeTimeoutSeconds,
@@ -1089,12 +1110,12 @@ class ExeInstance implements ComputeInstance {
       }
 
       // Stage large binary stdin in parallel single-encoded 45 KiB chunks, then
-      // assemble and verify the joined file. Chunk concurrency is capped at the
-      // per-sandbox exec bound so staging can never self-refuse or deadlock.
+      // assemble and verify the joined file. Chunk concurrency is capped at what the
+      // exec guard lets one caller run against one VM, so staging cannot refuse itself.
       const safeKey = cx.key.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 16) || "stdin";
       stagedPath = `/tmp/fgexe-in-${safeKey}.bin`;
       const stagedDir = `/tmp/fgexe-in-${safeKey}.d`;
-      const stageConcurrency = Math.min(STAGE_STDIN_CONCURRENCY, this.execGuard.maxPerSandbox);
+      const stageConcurrency = Math.min(STAGE_STDIN_CONCURRENCY, this.execGuard.maxParallelPerSandbox);
       const chunks: Array<{ partPath: string; b64: string }> = [];
       for (let off = 0, idx = 0; off < request.stdin.byteLength; off += STAGE_STDIN_CHUNK_BYTES, idx++) {
         chunks.push({
@@ -1105,8 +1126,11 @@ class ExeInstance implements ComputeInstance {
       await this.sshExecRaw(vmName, `rm -rf ${shellQuote(stagedDir)} ${shellQuote(stagedPath)} && mkdir -p ${shellQuote(stagedDir)}`, 30_000, cx.signal);
       try {
         let next = 0;
-        const workers = Array.from({ length: Math.min(stageConcurrency, chunks.length) }, async () => {
+        // The first failure stops every worker from taking another chunk.
+        let failure: { error: unknown } | undefined;
+        const uploadChunks = async (): Promise<void> => {
           while (true) {
+            if (failure) return;
             if (cx.signal?.aborted) throw new OutcomeUnknown("run", "stdin staging aborted");
             const cur = next++;
             if (cur >= chunks.length) return;
@@ -1124,8 +1148,17 @@ class ExeInstance implements ComputeInstance {
                 .withResource(vmName);
             }
           }
-        });
-        await Promise.all(workers);
+        };
+        // Wait for every worker to settle, not just the first to fail: cleanup must not run
+        // while a sibling still has an upload in flight.
+        await Promise.all(
+          Array.from({ length: Math.min(stageConcurrency, chunks.length) }, () =>
+            uploadChunks().catch((error: unknown) => {
+              failure ??= { error };
+            }),
+          ),
+        );
+        if (failure) throw failure.error;
         const verdict = await verifyStagedFile({
           exec: this.guestExec(vmName),
           resource: vmName,

@@ -472,3 +472,148 @@ function makeNet(baseUrl: string, token: string): Net {
     },
   } as unknown as Net;
 }
+
+/** A scripted exe.dev `Net`: `ls` lists `vms`, the operations ledger is empty, the rest goes to `on`. */
+function scriptedNet(
+  vms: Array<Record<string, unknown>>,
+  on: (cmd: string, body: string) => HttpResponse | undefined | Promise<HttpResponse | undefined>,
+): { net: Net; commands: string[] } {
+  const commands: string[] = [];
+  const net = {
+    async http(_dest: string, req: { path?: string; body?: string | Uint8Array }): Promise<HttpResponse> {
+      if ((req.path ?? "").startsWith("/v1/operations/")) return makeFakeHttpResponse(404, JSON.stringify({ revision: 1 }));
+      const body = typeof req.body === "string" ? req.body.trim() : "";
+      commands.push(body);
+      const cmd = body.split(/\s+/)[0] ?? "";
+      if (cmd === "ls") return makeFakeHttpResponse(200, JSON.stringify({ vms }));
+      return (await on(cmd, body)) ?? makeFakeHttpResponse(200, "{}");
+    },
+  } as unknown as Net;
+  return { net, commands };
+}
+
+/** Decoded guest scripts of the `/bin/true` readiness probes among the sent commands. */
+function probesIn(commands: string[]): string[] {
+  return commands.map((c) => decodeSshScript(c)).filter((s): s is string => s !== null && s.includes("/bin/true"));
+}
+
+/** Answers any framed guest script with exit 0. */
+function sshOk(body: string): HttpResponse {
+  return makeFakeHttpResponse(200, framedResponse(decodeSshScript(body) ?? "", 0));
+}
+
+describe("exe exec hardening: review regressions", () => {
+  test("stop never probes, even when pause still answers running while it settles", async () => {
+    const fake = scriptedNet([{ ...RUNNING_VM }], (cmd, body) => {
+      if (cmd === "pause") return makeFakeHttpResponse(200, JSON.stringify({ status: "running", generation: 2 }));
+      if (cmd === "ssh") return sshOk(body);
+      return undefined;
+    });
+    const app = createExeProvider({ guestExecReadyTimeoutMs: 5_000, guestExecReadyPollMs: 5 });
+    const inst = await app.spec.configure({ region: "fra" }, makeSetupCtx("exe", fake.net));
+    const started = Date.now();
+    const stopped = await inst.stop!(makeEffectCtx("stop-settling"), { resource: "box-a", generation: 1 });
+    expect(stopped.action).toBe("stop");
+    expect(probesIn(fake.commands)).toEqual([]);
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  test("a 403 on the readiness probe refuses at once with the actionable message", async () => {
+    const fake = scriptedNet([{ ...PAUSED_VM }], (cmd) => {
+      if (cmd === "resume") return makeFakeHttpResponse(200, JSON.stringify({ status: "running", generation: 2 }));
+      if (cmd === "ssh") return makeFakeHttpResponse(403, JSON.stringify({ error: "token lacks ssh" }));
+      return undefined;
+    });
+    const app = createExeProvider({ guestExecReadyTimeoutMs: 5_000, guestExecReadyPollMs: 5 });
+    const inst = await app.spec.configure({ region: "fra" }, makeSetupCtx("exe", fake.net));
+    const started = Date.now();
+    let failed: unknown;
+    try {
+      await inst.start!(makeEffectCtx("start-403"), { resource: "box-a", generation: 1 });
+    } catch (err) {
+      failed = err;
+    }
+    expect(failed).toMatchObject({ reason: Reason.SW_PROVIDER_FAILED });
+    expect((failed as Error).message).toContain("exe.dev denied command");
+    expect((failed as Error).message).toContain("ensure EXE_DEV_API_KEY permits");
+    // One probe, not a budget's worth of them.
+    expect(fake.commands.filter((c) => c.startsWith("ssh "))).toHaveLength(1);
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  test("replay paths that re-read a running VM probe it: allocate by attempt key and start when already running", async () => {
+    let ready = true;
+    const fake = scriptedNet([{ ...RUNNING_VM }], (cmd, body) => {
+      if (cmd === "ssh") return ready ? sshOk(body) : makeFakeHttpResponse(200, framedResponse(decodeSshScript(body) ?? "", 255, "", "ssh: connection refused"));
+      return undefined;
+    });
+    const app = createExeProvider({ guestExecReadyTimeoutMs: 60, guestExecReadyPollMs: 5 });
+    const inst = await app.spec.configure({ region: "fra" }, makeSetupCtx("exe", fake.net));
+
+    // RUNNING_VM's comment carries attempt key `att-1`.
+    const again = await inst.allocate!(makeEffectCtx("att-1"), { name: "box-a", spec: {} });
+    expect(again.repeated).toBe(true);
+    expect(probesIn(fake.commands)).toHaveLength(1);
+    expect(fake.commands.some((c) => c.startsWith("new "))).toBe(false);
+
+    fake.commands.length = 0;
+    const started = await inst.start!(makeEffectCtx("start-running"), { resource: "box-a", generation: 1 });
+    expect(started.changed).toBe(false);
+    expect(probesIn(fake.commands)).toHaveLength(1);
+    expect(fake.commands.some((c) => c.startsWith("resume "))).toBe(false);
+
+    // With the exec channel down, the retried allocate is an unknown outcome, never a second create.
+    ready = false;
+    fake.commands.length = 0;
+    let failed: unknown;
+    try {
+      await inst.allocate!(makeEffectCtx("att-1"), { name: "box-a", spec: {} });
+    } catch (err) {
+      failed = err;
+    }
+    expect(failed).toBeInstanceOf(OutcomeUnknown);
+    expect(fake.commands.some((c) => c.startsWith("new "))).toBe(false);
+  });
+
+  test("after one stdin chunk fails, no worker uploads another chunk and cleanup runs once they settle", async () => {
+    let inFlight = 0;
+    let inFlightAtCleanup = -1;
+    const chunkParts: string[] = [];
+    const fake = scriptedNet([{ ...RUNNING_VM }], async (cmd, body) => {
+      if (cmd !== "ssh") return undefined;
+      const part = /\.d\/(p\d+)'$/.exec(body)?.[1];
+      if (part) {
+        chunkParts.push(part);
+        inFlight++;
+        // The first chunk fails fast while its siblings are still uploading.
+        await tick(part === "p000000" ? 1 : 25);
+        inFlight--;
+        return part === "p000000" ? makeFakeHttpResponse(400, JSON.stringify({ error: "disk full" })) : makeFakeHttpResponse(200, "");
+      }
+      const script = decodeSshScript(body) ?? "";
+      if (script.startsWith("rm -rf") && !script.includes("mkdir")) inFlightAtCleanup = inFlight;
+      return makeFakeHttpResponse(200, "");
+    });
+    const app = createExeProvider();
+    const inst = await app.spec.configure({ region: "fra" }, makeSetupCtx("exe", fake.net));
+
+    // 20 chunks of 45 KiB against 8 staging workers: 12 chunks are still unclaimed when chunk 0 fails.
+    const payload = Buffer.alloc(45 * 1024 * 20, 7);
+    let failed: unknown;
+    try {
+      await inst.run!(
+        makeEffectCtx("stage-fail"),
+        { machine: "box-a", argv: ["cat"], dir: "home", env: {}, stdin: payload, timeoutMs: 30_000, timeoutRaw: "PT30S" },
+        sink,
+      );
+    } catch (err) {
+      failed = err;
+    }
+    expect(failed).toMatchObject({ reason: Reason.SW_PROVIDER_FAILED });
+    expect((failed as Error).message).toContain("stdin chunk 0 failed (400)");
+    // Give a runaway worker time to show itself.
+    await tick(80);
+    expect(chunkParts.sort()).toEqual(Array.from({ length: 8 }, (_, i) => `p${String(i).padStart(6, "0")}`));
+    expect(inFlightAtCleanup).toBe(0);
+  });
+});
