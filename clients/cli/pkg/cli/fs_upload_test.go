@@ -607,7 +607,7 @@ func TestFSWriteTruncatedOrCorruptedGuestFailsNonZeroAndCleansStaging(t *testing
 				}
 			}
 		}
-		hooks.beforeExec = func(callIdx int, _ []string) {
+		hooks.beforeExec = func(callIdx int, argv []string) {
 			switch {
 			case callIdx == 1:
 				// Stage only once the first chunk has failed, and then only once a
@@ -620,7 +620,9 @@ func TestFSWriteTruncatedOrCorruptedGuestFailsNonZeroAndCleansStaging(t *testing
 					idle()
 				case <-time.After(100 * time.Millisecond):
 				}
-			case callIdx > 1:
+			case len(argv) > 2 && strings.Contains(argv[2], `.sw-up-$2".p*`):
+				// The cleanup call, by what its script removes, however many chunks the
+				// upload stages at once.
 				cleanOnce.Do(func() { close(cleaning) })
 			}
 		}

@@ -354,7 +354,9 @@ func uploadVerifiedPayloadViaDaemonExec(
 	// stageCtx stops the workers taking further chunks once one has failed. A chunk already
 	// in flight runs to its end under ctx: cutting it off would leave its guest script
 	// writing a stage file after the cleanup below has removed the others, and that file
-	// would stay behind.
+	// would stay behind. The cost is that a failure is reported only once the chunks in
+	// flight have ended, which a guest that hangs bounds by the exec timeout and Ctrl-C
+	// by cancelling ctx.
 	stageCtx, cancelStage := context.WithCancel(ctx)
 	defer cancelStage()
 

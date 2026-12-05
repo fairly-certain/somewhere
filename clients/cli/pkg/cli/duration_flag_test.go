@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -73,6 +74,30 @@ func TestDurationSecondsFlagKeepsAnIntVarsReadingOfNegatives(t *testing.T) {
 		if err := strict.Set(raw); !errors.As(err, &typed) || typed.Code != "SW_FS_RUN_INVALID" || strict.seconds() != 7 {
 			t.Fatalf("strict Set(%q) = %d, %v; want SW_FS_RUN_INVALID and the default kept", raw, strict.seconds(), err)
 		}
+	}
+}
+
+// TestDurationSecondsFlagReadsIntegersAsItsIntVarDid pins that no integer a converted
+// flag took before means something else now. A pflag IntVar parsed with base 0.
+func TestDurationSecondsFlagReadsIntegersAsItsIntVarDid(t *testing.T) {
+	for raw, want := range map[string]int{"90": 90, "0x10": 16, "010": 8, "0b101": 5, "0o17": 15, "1_000": 1000, "+5": 5, "-0x10": -16} {
+		viaIntVar, err := strconv.ParseInt(raw, 0, 64)
+		if err != nil || int(viaIntVar) != want {
+			t.Fatalf("the test's own expectation for %q is wrong: IntVar read %d, %v", raw, viaIntVar, err)
+		}
+		flag := newDurationSecondsFlag(0, "")
+		if err := flag.Set(raw); err != nil || flag.seconds() != want {
+			t.Fatalf("Set(%q) = %d, %v; an IntVar read %d", raw, flag.seconds(), err, want)
+		}
+	}
+	// fs run never was an IntVar: it read decimal integers and Go durations, and still does.
+	for raw, want := range map[string]int{"010": 10, "90": 90} {
+		if got, err := parseDurationSeconds(raw, false); err != nil || got != want {
+			t.Fatalf("parseDurationSeconds(%q) = %d, %v; want %d", raw, got, err, want)
+		}
+	}
+	if _, err := parseDurationSeconds("0x10", false); err == nil {
+		t.Fatal("fs run's reading took a hexadecimal integer")
 	}
 }
 

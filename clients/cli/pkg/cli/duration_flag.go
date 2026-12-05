@@ -25,9 +25,9 @@ type durationSecondsFlag struct {
 //
 // With an empty errCode the flag reads as the IntVar it replaces: a malformed
 // value fails in Set with a plain error, which the CLI's flag-error handling
-// reports as SW_USAGE, and a negative value parses, so the command's own range
-// check refuses it under the code it always used (or its `> 0` guard ignores
-// it, as before).
+// reports as SW_USAGE, an integer is read in the bases an IntVar took, and a
+// negative value parses, so the command's own range check refuses it under the
+// code it always used (or its `> 0` guard ignores it, as before).
 //
 // With an errCode the flag is strict, as `sw fs run --timeout` has always been:
 // a malformed or negative value fails in Set with that clierror code.
@@ -60,17 +60,23 @@ func (f *durationSecondsFlag) seconds() int { return f.value }
 // parseDurationSeconds parses integer seconds or a Go duration string into whole
 // seconds, applying the rounding fs run has always used: a fractional duration
 // rounds away from zero to the next whole second, so a positive sub-second
-// duration is 1 second and never silently disables a timeout. A negative value
-// is refused unless allowNegative, in which case it is returned for the caller's
-// own range check. It returns a plain error so a caller can attach the
-// command-appropriate clierror code.
-func parseDurationSeconds(raw string, allowNegative bool) (int, error) {
+// duration is 1 second and never silently disables a timeout.
+//
+// asIntVar reads an integer exactly as the pflag IntVar a flag replaces did, so
+// no value that flag took before means something else now: the base prefixes of
+// strconv.ParseInt's base 0 (0x10 is 16, 010 is 8), and a negative, which is
+// returned for the caller's own range check. Without it the reading is fs run's:
+// decimal only, and a negative refused.
+//
+// It returns a plain error so a caller can attach the command-appropriate
+// clierror code.
+func parseDurationSeconds(raw string, asIntVar bool) (int, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return 0, invalidTimeoutError(raw)
 	}
-	if sec, err := strconv.Atoi(trimmed); err == nil {
-		if sec < 0 && !allowNegative {
+	if sec, ok := parseIntegerSeconds(trimmed, asIntVar); ok {
+		if sec < 0 && !asIntVar {
 			return 0, negativeTimeoutError(raw)
 		}
 		return sec, nil
@@ -79,22 +85,39 @@ func parseDurationSeconds(raw string, allowNegative bool) (int, error) {
 	if err != nil {
 		return 0, invalidTimeoutError(raw)
 	}
-	if d < 0 && !allowNegative {
+	if d < 0 && !asIntVar {
 		return 0, negativeTimeoutError(raw)
 	}
-	return wholeSeconds(d), nil
+	whole := wholeSeconds(d)
+	if int64(int(whole)) != whole {
+		return 0, invalidTimeoutError(raw)
+	}
+	return int(whole), nil
+}
+
+// parseIntegerSeconds reads text as a whole number of seconds that fits an int.
+func parseIntegerSeconds(text string, asIntVar bool) (int, bool) {
+	if !asIntVar {
+		sec, err := strconv.Atoi(text)
+		return sec, err == nil
+	}
+	sec, err := strconv.ParseInt(text, 0, 64)
+	if err != nil || int64(int(sec)) != sec {
+		return 0, false
+	}
+	return int(sec), true
 }
 
 // wholeSeconds is d in whole seconds, a fraction rounded away from zero.
-func wholeSeconds(d time.Duration) int {
-	whole := d / time.Second
+func wholeSeconds(d time.Duration) int64 {
+	whole := int64(d / time.Second)
 	switch rem := d % time.Second; {
 	case rem > 0:
 		whole++
 	case rem < 0:
 		whole--
 	}
-	return int(whole)
+	return whole
 }
 
 // invalidTimeoutError is the user-facing error for a malformed --timeout that is
