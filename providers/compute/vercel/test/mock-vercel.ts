@@ -3,7 +3,7 @@
  */
 import { randomBytes } from "node:crypto";
 import https from "node:https";
-import { generateSelfSignedCert } from "../../../../sdk/ts/provider-sdk/src/index.ts";
+import { generateSelfSignedCert } from "../../../../sdk/ts/provider-sdk/src/test-tls.ts";
 
 export interface MockVercelSandbox {
   name: string;

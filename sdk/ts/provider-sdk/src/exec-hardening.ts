@@ -917,10 +917,11 @@ function buildDetachedLaunchCommand(qDir: string, command: string): string {
   return (
     `set -e; rm -rf ${qDir}; mkdir -p ${qDir}; : >${qDir}/out; : >${qDir}/err; ` +
     `printf '%s' ${shellQuote(runnerScript)} >${qDir}/run; ` +
-    `if command -v setsid >/dev/null 2>&1; then nohup setsid sh ${qDir}/run </dev/null >/dev/null 2>&1 & ` +
-    `elif command -v perl >/dev/null 2>&1 && perl -MPOSIX -e 1 >/dev/null 2>&1; then nohup perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' -- sh ${qDir}/run </dev/null >/dev/null 2>&1 & ` +
-    `elif command -v python3 >/dev/null 2>&1 && python3 -c 'import os' >/dev/null 2>&1; then nohup python3 -c 'import os,sys; (os.setsid() if os.getpgrp()!=os.getpid() else None); os.execvp(sys.argv[1], sys.argv[1:])' sh ${qDir}/run </dev/null >/dev/null 2>&1 & ` +
-    `else set -m 2>/dev/null || true; nohup sh ${qDir}/run </dev/null >/dev/null 2>&1 & fi; echo $! >${qDir}/pid`
+    `if command -v setsid >/dev/null 2>&1; then nohup setsid sh ${qDir}/run </dev/null >/dev/null 2>&1 & echo $! >${qDir}/pid; ` +
+    `elif command -v perl >/dev/null 2>&1 && perl -MPOSIX -e 1 >/dev/null 2>&1; then nohup perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' -- sh ${qDir}/run </dev/null >/dev/null 2>&1 & echo $! >${qDir}/pid; ` +
+    `elif command -v python3 >/dev/null 2>&1 && python3 -c 'import os' >/dev/null 2>&1; then nohup python3 -c 'import os,sys; (os.setsid() if os.getpgrp()!=os.getpid() else None); os.execvp(sys.argv[1], sys.argv[1:])' sh ${qDir}/run </dev/null >/dev/null 2>&1 & echo $! >${qDir}/pid; ` +
+    `elif command -v bash >/dev/null 2>&1; then bash -c 'set -m; nohup sh "$1" </dev/null >/dev/null 2>&1 & printf "%s\\n" "$!" >"$2"' _ ${qDir}/run ${qDir}/pid; ` +
+    `else set -m 2>/dev/null || true; nohup sh ${qDir}/run </dev/null >/dev/null 2>&1 & echo $! >${qDir}/pid; fi`
   );
 }
 
@@ -987,7 +988,14 @@ export async function runDetachedWithDrain(options: RunDetachedWithDrainOptions)
   // all accept; dash rejects `kill -SIG -- -"$p"` ("Illegal number: -"), which would leave
   // only the runner shell signalled and orphan the command's process tree.
   const signalGroup = (sig: "TERM" | "KILL"): string =>
-    `kill -${sig} -"$p" 2>/dev/null || kill -${sig} -- -"$p" 2>/dev/null || kill -${sig} "$p" 2>/dev/null || true`;
+    `case "$p" in ''|*[!0-9]*) ;; *) if [ "$p" -gt 1 ]; then ` +
+    `if ! kill -${sig} -"$p" 2>/dev/null && ! kill -${sig} -- -"$p" 2>/dev/null; then ` +
+    `for c1 in $(pgrep -P "$p" 2>/dev/null || true); do ` +
+    `for c2 in $(pgrep -P "$c1" 2>/dev/null || true); do kill -${sig} "$c2" 2>/dev/null || true; done; ` +
+    `kill -${sig} "$c1" 2>/dev/null || true; done; ` +
+    `pkill -${sig} -P "$p" 2>/dev/null || true; ` +
+    `kill -${sig} "$p" 2>/dev/null || true; ` +
+    `fi; fi ;; esac`;
   const stopScript =
     `if [ -s ${qDir}/pid ]; then p=$(cat ${qDir}/pid); ${signalGroup("TERM")}; ` +
     `sleep 0.5; ${signalGroup("KILL")}; fi`;

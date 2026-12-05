@@ -7,7 +7,8 @@
   "private": true,
   "exports": {
     ".": "./src/index.ts",
-    "./effect": "./src/effect-http.ts"
+    "./effect": "./src/effect-http.ts",
+    "./test-tls": "./src/test-tls.ts"
   },
   "scripts": {
     "test": "bun test",

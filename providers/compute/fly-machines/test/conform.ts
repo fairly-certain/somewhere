@@ -1,6 +1,6 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { generateSelfSignedCert } from "../../../../sdk/ts/provider-sdk/src/index.ts";
+import { generateSelfSignedCert } from "../../../../sdk/ts/provider-sdk/src/test-tls.ts";
 import { APP, IDS, mockFly, TOKEN, VERSION } from "./mock-fly.ts";
 
 const dir = mkdtempSync("/tmp/sw-fly-test-");

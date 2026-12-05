@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } 
 import https from "node:https";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { generateSelfSignedCert } from "../src/index.ts";
+import { generateSelfSignedCert } from "../src/test-tls.ts";
 
 const tempDirs: string[] = [];
 

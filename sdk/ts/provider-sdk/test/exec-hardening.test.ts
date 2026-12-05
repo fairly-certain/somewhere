@@ -1322,8 +1322,8 @@ describe("runDetachedWithDrain", () => {
   // macOS and some minimal environments lack setsid(1). Without a process-group fallback,
   // `kill -TERM -"$p"` failed with ESRCH and fell back to `kill -TERM "$p"`, killing only
   // the outer runner shell and leaving child processes running without ever seeing SIGTERM.
-  test("a timeout still signals the child process group when setsid is absent (perl, python3, and bash set -m fallbacks)", async () => {
-    const baseTools = ["sh", "bash", "nohup", "rm", "mkdir", "mv", "cat", "sleep", "tail", "head", "base64", "tr"];
+  test("a timeout still signals the child process group when setsid is absent (perl, python3, bash set -m under sh, and pure dash fallbacks)", async () => {
+    const baseTools = ["sh", "nohup", "rm", "mkdir", "mv", "cat", "sleep", "tail", "head", "base64", "tr"];
     const makeRestrictedBin = (extraTools: string[]): string => {
       const binDir = scratchDir();
       for (const tool of [...baseTools, ...extraTools]) {
@@ -1336,7 +1336,8 @@ describe("runDetachedWithDrain", () => {
     const cases: Array<{ label: string; shell: string; extra: string[]; requiredTool?: string }> = [
       { label: "perl-fallback", shell: "sh", extra: ["perl"], requiredTool: "perl" },
       { label: "python3-fallback", shell: "sh", extra: ["python3"], requiredTool: "python3" },
-      { label: "bash-set-m-fallback", shell: "bash", extra: [], requiredTool: "bash" },
+      { label: "bash-set-m-under-sh", shell: "sh", extra: ["bash"], requiredTool: "bash" },
+      { label: "pure-sh-pgrep-fallback", shell: "sh", extra: ["pgrep", "pkill"], requiredTool: "pgrep" },
     ];
 
     for (const c of cases) {

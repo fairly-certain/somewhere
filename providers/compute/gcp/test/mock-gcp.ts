@@ -7,7 +7,7 @@ import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import https from "node:https";
 import { join } from "node:path";
-import { generateSelfSignedCert } from "../../../../sdk/ts/provider-sdk/src/index.ts";
+import { generateSelfSignedCert } from "../../../../sdk/ts/provider-sdk/src/test-tls.ts";
 
 interface GceVm {
   id: string;
