@@ -369,6 +369,9 @@ pub(crate) struct Fakes {
     pub(crate) notify: Arc<Fake>,
     pub(crate) provision: Arc<Fake>,
     pub(crate) approvals: Arc<Approvals>,
+    /// The restart limit `machine.start.v1` declares in the next registry built, lowered
+    /// from the default as a stage's is.
+    pub(crate) start_limit: Arc<Mutex<Option<std::num::NonZeroU8>>>,
 }
 
 /// The saved approvals a test daemon keeps, in memory and shared across its restarts.
@@ -406,6 +409,7 @@ impl Fakes {
             notify: Fake::new("mailer"),
             provision: Fake::new("provisioner"),
             approvals: Arc::new(Approvals::default()),
+            start_limit: Arc::default(),
         }
     }
 
@@ -438,6 +442,9 @@ impl Fakes {
         start.resource = Some("/machine".into());
         start.publishes = vec!["machines".into(), "operation".into()];
         start.recovery_budget = SignedDuration::from_mins(2);
+        if let Some(limit) = *self.start_limit.lock().expect("limit") {
+            start.restart_limit = sw_kernel::RestartLimit::lowered(limit);
+        }
         let mut start = interrupted(start);
         if let NextBuild::Bumped { resumes } = build {
             // A change of meaning under the same shapes: the semantic revision moves, and

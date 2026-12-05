@@ -2635,7 +2635,9 @@ fn ran_at(core: &Core, operation: OperationId, restart: RestartCount) -> bool {
 
 /// The restart count a reconcilable write's effect runs again at once its lookup found it
 /// absent: the `resume` before the lookup already counted the loss, and a lost answer, which
-/// lost no process, counts at the rerun.
+/// lost no process, counts at the rerun. No recovery checked the limit for that second
+/// count, so the rerun's caller does: a write whose every answer is lost and proved absent
+/// would otherwise run again without end.
 fn rerun_after_absence(core: &Core, record: &Operation) -> RestartCount {
     match LastLoss::of(core, record.id) {
         LastLoss::Lookup => record.restarts,
@@ -3564,7 +3566,11 @@ fn step(core: &mut Core, tx: &mut Txn<'_, Full>, now: Timestamp) -> Result<Stepp
             },
             (true, Some(DispositionKind::Absent)) if !record.effect_open => {
                 let restart = rerun_after_absence(core, &record);
-                if ran_at(core, op, restart) {
+                // A rerun after a lost answer counts a restart no recovery checked, since
+                // no process was lost: at the limit it would be a run past it.
+                let past_limit =
+                    restart > record.restarts && crate::schedule::restart_limit_reached(&record);
+                if past_limit || ran_at(core, op, restart) {
                     // The lookup at the restart limit proved the last run absent: no run is
                     // left, and nothing the provider holds is the write's.
                     let mut faulted = Conclusion::failed(

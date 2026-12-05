@@ -810,6 +810,127 @@ fn a_write_lost_in_its_last_run_at_the_restart_limit_is_looked_up_before_it_faul
     );
 }
 
+/// A reconcilable write whose every run loses its answer, and whose every lookup proves that
+/// run absent, loses no process, so no recovery checks its restart limit. Each rerun counts a
+/// restart, and the rerun itself stops at the limit: the write faults there and never runs
+/// past it. A live `machine.stage.machine.v1` reached restart 882 against a limit of 2 before
+/// this was checked.
+#[test]
+fn a_write_whose_every_answer_is_lost_and_proved_absent_faults_at_the_restart_limit() {
+    let mut w = World::new();
+    w.fakes.apple.lose_answers();
+    for _ in 0..40 {
+        let observation = w.fakes.apple.observation();
+        w.fakes.apple.answer(Disposition::Absent {
+            observation,
+            proof: ProviderRevision::new("journal@41").unwrap(),
+            basis: sw_kernel::AbsenceBasis::AttemptRecord,
+        });
+    }
+    let op = operation_of(
+        &w.submit(person("machine.start.v1", "k", start("apple/int-9")))
+            .expect("admitted"),
+    );
+    w.drive();
+    let record = w.operation(op);
+    assert_eq!(record.state.as_str(), "faulted");
+    assert_eq!(record.restarts, RestartCount::new(5));
+    assert_eq!(
+        restarts(w.kernel(), op),
+        [0, 1, 2, 3, 4, 5],
+        "the first run and five reruns, none past the limit"
+    );
+    assert_eq!(w.fakes.apple.runs().len(), 6, "no run past the limit");
+    assert_eq!(
+        w.fakes.apple.reconciles().len(),
+        6,
+        "each lost answer is looked up once"
+    );
+    let result = record.result.expect("a result");
+    let error = result.error.expect("an error");
+    assert_eq!(error.code, Code::RestartLimit);
+    assert_eq!(error.reason, reason::SW_RESTART_LIMIT);
+    assert!(
+        error.message.contains("proved its last run absent"),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        result.last_entry.expect("its last entry").kind,
+        EntryKind::EffectBegun
+    );
+    assert_eq!(
+        dispositions(w.kernel(), op).last(),
+        Some(&Some(DispositionKind::Absent)),
+        "the proof of the last run's absence is the journal's last receipt"
+    );
+    assert!(
+        w.kernel().leases().all().all(|l| l.holder != op),
+        "a write proved absent holds nothing"
+    );
+}
+
+/// The live case's shape: a staged composite's child write declares a restart limit of two,
+/// each of its runs loses its answer and each lookup proves that run absent. The child stops
+/// at its own limit, after the first run and two reruns, its composite ends with it, and the
+/// kernel goes idle with answers still queued: nothing asks or runs again.
+#[test]
+fn a_stage_whose_every_answer_is_lost_and_proved_absent_stops_at_its_lowered_restart_limit() {
+    let mut w = World::new();
+    *w.fakes.start_limit.lock().expect("limit") = std::num::NonZeroU8::new(2);
+    w.crash();
+    w.open();
+    w.fakes.apple.lose_answers();
+    for _ in 0..40 {
+        let observation = w.fakes.apple.observation();
+        w.fakes.apple.answer(Disposition::Absent {
+            observation,
+            proof: ProviderRevision::new("journal@41").unwrap(),
+            basis: sw_kernel::AbsenceBasis::AttemptRecord,
+        });
+    }
+    let parent = operation_of(
+        &w.submit(person("machine.stage.v1", "k", start("apple/int-9")))
+            .expect("admitted"),
+    );
+    w.drive();
+    let composite = w.operation(parent);
+    let child = composite
+        .children
+        .iter()
+        .find(|c| c.key.as_str() == "start")
+        .and_then(|c| c.id)
+        .expect("the start stage was dispatched");
+    let stage = w.operation(child);
+    assert_eq!(stage.restart_limit.get(), 2, "the stage's lowered limit");
+    assert_eq!(stage.state.as_str(), "faulted");
+    assert_eq!(stage.restarts, RestartCount::new(2));
+    assert_eq!(
+        restarts(w.kernel(), child),
+        [0, 1, 2],
+        "the first run and two reruns, none past the limit of two"
+    );
+    assert_eq!(w.fakes.apple.runs().len(), 3, "no run past the limit");
+    assert_eq!(w.fakes.apple.reconciles().len(), 3);
+    let error = stage.result.expect("a result").error.expect("an error");
+    assert_eq!(error.code, Code::RestartLimit);
+    assert_eq!(error.reason, reason::SW_RESTART_LIMIT);
+    assert_eq!(
+        composite.state.as_str(),
+        "failed",
+        "the composite ends with its stage"
+    );
+    assert!(
+        w.kernel().leases().all().next().is_none(),
+        "neither the stage nor its composite holds anything"
+    );
+    // Nothing is left to run: more steps hand out no effect.
+    w.advance(600);
+    w.drive();
+    assert_eq!(w.fakes.apple.runs().len(), 3, "idle, not looping");
+    assert_eq!(restarts(w.kernel(), child), [0, 1, 2]);
+}
+
 /// What the reference model does not observe of a non-replayable effect lost to a crash
 /// (model.rs): its result's reason. The model checks that it fails unknown, never run again.
 #[test]
