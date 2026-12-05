@@ -1324,10 +1324,16 @@ describe("runDetachedWithDrain", () => {
   // the outer runner shell and leaving child processes running without ever seeing SIGTERM.
   test("a timeout still signals the child process group when setsid is absent (perl, python3, bash set -m under sh, and pure dash fallbacks)", async () => {
     const baseTools = ["sh", "nohup", "rm", "mkdir", "mv", "cat", "sleep", "tail", "head", "base64", "tr"];
+    const resolveNativeTool = (tool: string): string | null => {
+      for (const candidate of [`/usr/bin/${tool}`, `/bin/${tool}`]) {
+        if (existsSync(candidate)) return candidate;
+      }
+      return Bun.which(tool);
+    };
     const makeRestrictedBin = (extraTools: string[]): string => {
       const binDir = scratchDir();
       for (const tool of [...baseTools, ...extraTools]) {
-        const found = Bun.which(tool);
+        const found = resolveNativeTool(tool);
         if (found) symlinkSync(found, join(binDir, tool));
       }
       return binDir;
@@ -1341,7 +1347,7 @@ describe("runDetachedWithDrain", () => {
     ];
 
     for (const c of cases) {
-      if (c.requiredTool && !Bun.which(c.requiredTool)) continue;
+      if (c.requiredTool && !resolveNativeTool(c.requiredTool)) continue;
       const binDir = makeRestrictedBin(c.extra);
       const tmpDir = scratchDir();
       const marker = `sw-nosetsid-${c.label}-${randomBytes(4).toString("hex")}`;

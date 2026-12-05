@@ -921,7 +921,10 @@ function buildDetachedLaunchCommand(qDir: string, command: string): string {
     `elif command -v perl >/dev/null 2>&1 && perl -MPOSIX -e 1 >/dev/null 2>&1; then nohup perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' -- sh ${qDir}/run </dev/null >/dev/null 2>&1 & echo $! >${qDir}/pid; ` +
     `elif command -v python3 >/dev/null 2>&1 && python3 -c 'import os' >/dev/null 2>&1; then nohup python3 -c 'import os,sys; (os.setsid() if os.getpgrp()!=os.getpid() else None); os.execvp(sys.argv[1], sys.argv[1:])' sh ${qDir}/run </dev/null >/dev/null 2>&1 & echo $! >${qDir}/pid; ` +
     `elif command -v bash >/dev/null 2>&1; then bash -c 'set -m; nohup sh "$1" </dev/null >/dev/null 2>&1 & printf "%s\\n" "$!" >"$2"' _ ${qDir}/run ${qDir}/pid; ` +
-    `else set -m 2>/dev/null || true; nohup sh ${qDir}/run </dev/null >/dev/null 2>&1 & echo $! >${qDir}/pid; fi`
+    // Never call `set -m` directly in POSIX `sh`: under dash in a non-foreground process group
+    // with a controlling tty, `set -m` calls `tcsetpgrp` and stops the shell with SIGTTOU.
+    // `signalGroup` walks `pgrep -P` / `pkill -P` when `kill -SIG -"$p"` fails with ESRCH.
+    `else nohup sh ${qDir}/run </dev/null >/dev/null 2>&1 & echo $! >${qDir}/pid; fi`
   );
 }
 
