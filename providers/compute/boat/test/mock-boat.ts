@@ -11,7 +11,8 @@ import { join } from "node:path";
 export interface Sandbox {
   id: string;
   name: string;
-  state: "stopped" | "running";
+  /** `archiving` is boat.dev's moving state between a stop and `stopped`. */
+  state: "stopped" | "running" | "archiving";
   generation: number;
   type: string;
   memory_mib: number;
@@ -47,14 +48,26 @@ export interface MockBoatOptions {
   accountId?: string;
   ignoreLabelFilter?: boolean;
   token?: string;
+  /**
+   * Reads by id an `archiving` sandbox answers before it reads `stopped`. With it set, a
+   * stop leaves the sandbox `archiving`. Unset, an `archiving` sandbox never settles.
+   */
+  archivingReads?: number;
+  /**
+   * DELETE requests for a stopped sandbox refused with 409 `sandbox_busy` before one is accepted;
+   * each refusal puts the sandbox back to `archiving`.
+   */
+  deleteConflicts?: number;
 }
 
 export interface RunningMockBoat {
   baseUrl: string;
   token: string;
   caPath: string;
-  seedSandbox(seed: { id?: string; name: string; state?: "stopped" | "running"; labels?: Record<string, string> }): void;
+  seedSandbox(seed: { id?: string; name: string; state?: Sandbox["state"]; labels?: Record<string, string> }): void;
   getSandbox(nameOrId: string): Sandbox | undefined;
+  /** Every request received, as `METHOD /path`, with its idempotency key when it sent one. */
+  requests(): Array<{ method: string; path: string; key?: string }>;
   close(): Promise<void>;
 }
 
@@ -158,6 +171,14 @@ export async function startMockBoat(dir: string, port = 0, options?: MockBoatOpt
   const savedSnapshots = new Map<string, SavedSnapshot>(); // keyed by name
   const ops = new Map<string, OpRecord>();
 
+  const archivingReadsLeft = new Map<string, number>();
+  let deleteConflictsLeft = options?.deleteConflicts ?? 0;
+  const seen: Array<{ method: string; path: string; key?: string }> = [];
+  const beginArchiving = (sb: Sandbox) => {
+    sb.state = "archiving";
+    if (options?.archivingReads !== undefined) archivingReadsLeft.set(sb.id, options.archivingReads);
+  };
+
   const findByName = (name: string): Sandbox | undefined => {
     for (const sb of sandboxes.values()) {
       if (sb.name === name) return sb;
@@ -212,6 +233,30 @@ export async function startMockBoat(dir: string, port = 0, options?: MockBoatOpt
     req.on("end", () => {
       const rawBody = Buffer.concat(chunks).toString("utf8");
       const parsedBody = rawBody.length > 0 ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+
+      const sentKey = req.headers["idempotency-key"];
+      seen.push({ method, path: path.replace(/^\/api\/v1/, ""), ...(typeof sentKey === "string" ? { key: sentKey } : {}) });
+
+      // GET /api/v1/sandboxes/:id
+      const getSbMatch = /^\/api\/v1\/sandboxes\/([^/]+)$/.exec(path);
+      if (method === "GET" && getSbMatch) {
+        const sb = sandboxes.get(decodeURIComponent(getSbMatch[1]!));
+        if (!sb) {
+          send(404, { error: "sandbox_absent", message: "sandbox not found" });
+          return;
+        }
+        if (sb.state === "archiving" && archivingReadsLeft.has(sb.id)) {
+          const left = archivingReadsLeft.get(sb.id)! - 1;
+          if (left <= 0) {
+            archivingReadsLeft.delete(sb.id);
+            sb.state = "stopped";
+          } else {
+            archivingReadsLeft.set(sb.id, left);
+          }
+        }
+        send(200, { sandbox: publicSandbox(sb) });
+        return;
+      }
 
       // GET /api/v1/sandboxes
       if (method === "GET" && path === "/api/v1/sandboxes") {
@@ -391,6 +436,14 @@ export async function startMockBoat(dir: string, port = 0, options?: MockBoatOpt
           recordAndSend(409, { error: "sandbox_running", message: `${sb.name} is running` });
           return;
         }
+        if (sb.state === "stopped" && deleteConflictsLeft > 0) {
+          deleteConflictsLeft--;
+          beginArchiving(sb);
+        }
+        if (sb.state === "archiving") {
+          recordAndSend(409, { error: "sandbox_busy", message: `${sb.name} is archiving` });
+          return;
+        }
         const genParam = url.searchParams.get("generation");
         if (genParam !== null && Number(genParam) !== sb.generation) {
           recordAndSend(409, { error: "generation_changed", message: "generation mismatch" });
@@ -416,7 +469,8 @@ export async function startMockBoat(dir: string, port = 0, options?: MockBoatOpt
         const want = act === "resume" ? "running" : "stopped";
         const changed = sb.state !== want;
         if (changed) {
-          sb.state = want;
+          if (want === "stopped" && options?.archivingReads !== undefined) beginArchiving(sb);
+          else sb.state = want;
           revision++;
           sb.generation = revision;
         }
@@ -469,6 +523,13 @@ export async function startMockBoat(dir: string, port = 0, options?: MockBoatOpt
             input: stdin,
             timeout: timeoutMs,
           });
+        }
+        if ((proc.error as NodeJS.ErrnoException | undefined)?.code === "E2BIG") {
+          // What boat.dev answered live (5 December 2026) for a command of 128 KiB or more:
+          // it runs the command as one `bash -c` argument, and the kernel refuses the exec.
+          const stderr = "ascii-exec-spare: line 1: /usr/bin/bash: Argument list too long\n";
+          recordAndSend(200, { exitCode: 126, exit_code: 126, stdout: "", stderr });
+          return;
         }
         recordAndSend(200, {
           exitCode: proc.status ?? 1,
@@ -601,6 +662,7 @@ export async function startMockBoat(dir: string, port = 0, options?: MockBoatOpt
     seedSandbox(seed) {
       revision++;
       const id = seed.id ?? `bx_seed_${(nextSandboxNum++).toString(36).padStart(4, "0")}`;
+      if (seed.state === "archiving" && options?.archivingReads !== undefined) archivingReadsLeft.set(id, options.archivingReads);
       sandboxes.set(id, {
         id,
         name: seed.name,
@@ -616,6 +678,7 @@ export async function startMockBoat(dir: string, port = 0, options?: MockBoatOpt
     getSandbox(nameOrId) {
       return sandboxes.get(nameOrId) ?? findByName(nameOrId);
     },
+    requests: () => seen.slice(),
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }
