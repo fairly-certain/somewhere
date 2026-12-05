@@ -17,7 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 )
@@ -1011,5 +1013,231 @@ func TestDaemonUninstallSucceedsCleanlyOnHeadlessHostWithoutSystemdUserBus(t *te
 	_, err = sErr.uninstall(t.Context())
 	if reason(err) != "SW_DAEMON_UNINSTALL_FAILED" || !strings.Contains(err.Error(), "Access denied by policy") {
 		t.Fatalf("expected SW_DAEMON_UNINSTALL_FAILED with stderr, got: %v", err)
+	}
+}
+
+func TestDaemonInstallAutoBootstrapsLocalProviderOnFreshHost(t *testing.T) {
+	t.Run("fresh darwin host with Apple container CLI seeds local apple provider", func(t *testing.T) {
+		h := newLaunchdHome(t, "v1.4.0")
+		h.setup.detectRuntime = func(goos, home string) detectedRuntime {
+			return detectZeroPrivRuntime(initPlatformHooks{
+				goos:      func() string { return goos },
+				lookupEnv: func(string) (string, bool) { return "", false },
+				lookPath: func(name string) (string, error) {
+					if name == "container" {
+						return "/usr/local/bin/container", nil
+					}
+					return "", os.ErrNotExist
+				},
+			}, home, "auto")
+		}
+
+		res, err := h.setup.install(t.Context(), "")
+		if err != nil {
+			t.Fatalf("darwin install: %v", err)
+		}
+		if res.BootstrappedProvider != "local (apple)" {
+			t.Fatalf("BootstrappedProvider = %q, want %q", res.BootstrappedProvider, "local (apple)")
+		}
+		cfgPath := filepath.Join(h.setup.home, ".config", "somewhere", "config.toml")
+		raw, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatalf("expected %s to be written: %v", cfgPath, err)
+		}
+		var parsed struct {
+			Instances []struct {
+				ID   string `toml:"id"`
+				Kind string `toml:"kind"`
+			} `toml:"instances"`
+		}
+		if _, err := toml.Decode(string(raw), &parsed); err != nil {
+			t.Fatalf("invalid config.toml: %v\n%s", err, raw)
+		}
+		if len(parsed.Instances) != 1 || parsed.Instances[0].ID != "local" || parsed.Instances[0].Kind != "apple" {
+			t.Fatalf("unexpected instances in config.toml: %+v\n%s", parsed.Instances, raw)
+		}
+	})
+
+	t.Run("fresh linux host with valid Docker socket seeds local docker provider and preserves other keys", func(t *testing.T) {
+		h := newDaemonHome(t, "v1.4.0")
+		cfgPath := filepath.Join(h.setup.home, ".config", "somewhere", "config.toml")
+		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfgPath, []byte("editor = \"zed\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sockDir, err := os.MkdirTemp("", "swdk")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		dockerSock := filepath.Join(sockDir, "docker.sock")
+		ln, err := net.Listen("unix", dockerSock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+
+		h.setup.detectRuntime = func(goos, home string) detectedRuntime {
+			return detectZeroPrivRuntime(initPlatformHooks{
+				goos: func() string { return goos },
+				lookupEnv: func(k string) (string, bool) {
+					if k == "DOCKER_HOST" {
+						return "unix://" + dockerSock, true
+					}
+					return "", false
+				},
+				statPath:  os.Stat,
+				lstatPath: os.Lstat,
+				dialUnix:  dialUnixSocket,
+				lookPath:  func(string) (string, error) { return "", os.ErrNotExist },
+			}, home, "auto")
+		}
+
+		res, err := h.setup.install(t.Context(), "")
+		if err != nil {
+			t.Fatalf("linux install: %v", err)
+		}
+		if res.BootstrappedProvider != "local (docker)" {
+			t.Fatalf("BootstrappedProvider = %q, want %q", res.BootstrappedProvider, "local (docker)")
+		}
+		raw, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `editor = "zed"`) {
+			t.Fatalf("existing non-provider key was lost:\n%s", raw)
+		}
+		kind, found, err := config.InstanceKind(cfgPath, "local")
+		if err != nil || !found || kind != "docker" {
+			t.Fatalf("InstanceKind(local) = (%q, %v, %v), want (docker, true, nil)", kind, found, err)
+		}
+	})
+
+	t.Run("fresh host with no available runtime does not write config.toml", func(t *testing.T) {
+		h := newDaemonHome(t, "v1.4.0")
+		h.setup.detectRuntime = func(string, string) detectedRuntime {
+			return detectedRuntime{Kind: "docker", Available: false, Detail: "none"}
+		}
+		res, err := h.setup.install(t.Context(), "")
+		if err != nil {
+			t.Fatalf("install: %v", err)
+		}
+		if res.BootstrappedProvider != "" {
+			t.Fatalf("expected no bootstrapped provider, got %q", res.BootstrappedProvider)
+		}
+		cfgPath := filepath.Join(h.setup.home, ".config", "somewhere", "config.toml")
+		if _, statErr := os.Stat(cfgPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("config.toml should not be created when no runtime is available, stat err=%v", statErr)
+		}
+	})
+
+	t.Run("running same-build daemon gives way when local provider is bootstrapped", func(t *testing.T) {
+		h := newDaemonHome(t, "v1.4.0")
+		h.runner.Replies["systemctl --user is-active swd.socket"] = runner.Stdout("active\n")
+		before := kernel.DaemonRow{Daemon: "dmn_boot", Build: "swd v1.4.0 c0ffee", Epoch: 1, API: speaks}
+		after := kernel.DaemonRow{Daemon: "dmn_boot", Build: "swd v1.4.0 c0ffee", Epoch: 2, API: speaks}
+		d := h.serve(before, after)
+
+		// First install the same binary so replaced == false.
+		if _, err := h.setup.keep(t.Context(), h.offered, "v1.4.0"); err != nil {
+			t.Fatal(err)
+		}
+		installed, err := h.setup.keep(t.Context(), h.offered, "v1.4.0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.setup.repoint(installed); err != nil {
+			t.Fatal(err)
+		}
+
+		h.setup.detectRuntime = func(string, string) detectedRuntime {
+			return detectedRuntime{Kind: "docker", Available: true, Detail: "Docker socket"}
+		}
+
+		res, err := h.setup.install(t.Context(), "")
+		if err != nil {
+			t.Fatalf("install: %v", err)
+		}
+		if res.BootstrappedProvider != "local (docker)" || !res.GaveWay {
+			t.Fatalf("expected BootstrappedProvider=local (docker) and GaveWay=true, got %+v", res)
+		}
+		d.mu.Lock()
+		gaveWay := append([]string(nil), d.gaveWay...)
+		d.mu.Unlock()
+		if len(gaveWay) != 1 {
+			t.Fatalf("expected daemon give-way so swd reloads bootstrapped provider, got %v", gaveWay)
+		}
+	})
+}
+
+func TestDaemonInstallLeavesExistingProviderConfigUntouched(t *testing.T) {
+	cases := []struct {
+		name     string
+		filename string
+		content  string
+	}{
+		{
+			name:     "existing instances in config.toml",
+			filename: "config.toml",
+			content:  "[[instances]]\nid = \"boat\"\nkind = \"boat\"\n",
+		},
+		{
+			name:     "existing backend key in config.toml",
+			filename: "config.toml",
+			content:  "backend = \"firecracker\"\n",
+		},
+		{
+			name:     "existing firecracker section in config.toml",
+			filename: "config.toml",
+			content:  "[firecracker]\narch = \"amd64\"\n",
+		},
+		{
+			name:     "existing apple section in config.toml",
+			filename: "config.toml",
+			content:  "[apple]\nimage = \"local/base\"\n",
+		},
+		{
+			name:     "existing instances in config.yaml",
+			filename: "config.yaml",
+			content:  "instances:\n  - id: gcp\n    kind: gcp\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDaemonHome(t, "v1.4.0")
+			cfgPath := filepath.Join(h.setup.home, ".config", "somewhere", tc.filename)
+			if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cfgPath, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			probed := false
+			h.setup.detectRuntime = func(string, string) detectedRuntime {
+				probed = true
+				return detectedRuntime{Kind: "docker", Available: true, Detail: "Docker socket"}
+			}
+
+			res, err := h.setup.install(t.Context(), "")
+			if err != nil {
+				t.Fatalf("install: %v", err)
+			}
+			if probed {
+				t.Fatal("detectRuntime should not be called when a provider or host backend is already configured")
+			}
+			if res.BootstrappedProvider != "" {
+				t.Fatalf("BootstrappedProvider = %q, want empty", res.BootstrappedProvider)
+			}
+			got, err := os.ReadFile(cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.content {
+				t.Fatalf("existing %s was modified:\ngot:\n%s\nwant:\n%s", tc.filename, got, tc.content)
+			}
+		})
 	}
 }

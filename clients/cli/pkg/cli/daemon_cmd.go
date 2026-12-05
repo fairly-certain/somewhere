@@ -121,6 +121,9 @@ func writeDaemonInstall(out io.Writer, r DaemonInstall) error {
 	if r.Approvals != "" {
 		lines = append(lines, "Wrote the saved approvals "+r.Approvals+": you wake and sleep machines without being asked. Edit it to change that.")
 	}
+	if r.BootstrappedProvider != "" {
+		lines = append(lines, "Configured local compute provider "+r.BootstrappedProvider+".")
+	}
 	if r.GaveWay {
 		lines = append(lines, "The running daemon was asked to give way.")
 	}

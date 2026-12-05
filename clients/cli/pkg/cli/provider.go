@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/spf13/cobra"
@@ -22,6 +23,7 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 )
 
@@ -124,6 +126,7 @@ func newProviderCommand(options *globalOptions, daemon daemonPaths) *cobra.Comma
 	installCommand.Flags().StringVar(&instance, "instance", "", "An instance ID to register in ~/.config/somewhere/config.toml's instances list")
 	installCommand.Flags().BoolVar(&untrusted, "untrusted", false, "Install a third party's prebuilt, signed bundle from the directory with trust untrusted; Somewhere never builds it")
 	command.AddCommand(
+		newProviderAddCommand(options, daemon),
 		newProviderListCommand(options, daemon),
 		newProviderBenchCommand(options),
 		newCommand,
@@ -859,4 +862,186 @@ func upsertConfigInstance(configPath, instanceID, kind string) (bool, error) {
 		return false, fmt.Errorf("--instance %q is not a valid instance ID: a-z first, then a-z, 0-9 and -", instanceID)
 	}
 	return config.UpsertInstance(configPath, instanceID, kind)
+}
+
+type providerAddResult struct {
+	Instance       string `json:"instance" yaml:"instance"`
+	Kind           string `json:"kind" yaml:"kind"`
+	ConfigPath     string `json:"config_path" yaml:"config_path"`
+	Added          bool   `json:"added" yaml:"added"`
+	DaemonReloaded bool   `json:"daemon_reloaded" yaml:"daemon_reloaded"`
+}
+
+func newProviderAddCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	var instance string
+	cmd := &cobra.Command{
+		Use:   "add <kind>",
+		Short: "Register a compute provider instance in ~/.config/somewhere/config.toml",
+		Long: "Registers a built-in host compute kind (apple, docker, firecracker) or an installed bundle kind\n" +
+			"(present under ~/.config/somewhere/bundles/) in ~/.config/somewhere/config.toml. When swd is running,\n" +
+			"signals a clean give-way so socket-activated swd reloads and immediately serves the new provider.",
+		Args:        cobra.ExactArgs(1),
+		Annotations: map[string]string{skipConfigAnnotation: "true"},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return providerAdd(cmd.Context(), cmd.OutOrStdout(), options, daemon.socket, args[0], instance)
+		},
+	}
+	cmd.Flags().StringVar(&instance, "instance", "", "Instance ID to register in config (defaults to local for host runtimes, or <kind>)")
+	return cmd
+}
+
+func isBuiltinHostComputeKind(kind string) bool {
+	switch kind {
+	case "apple", "docker", "firecracker":
+		return true
+	default:
+		return false
+	}
+}
+
+// hasInstalledProviderBundle reports whether configDir/bundles/ holds an installed
+// provider bundle matching kind via manifest.json (provider.kind or bundle name)
+// or bundle directory name (sw-kind-<kind> or <kind>).
+func hasInstalledProviderBundle(configDir, kind string) bool {
+	bundlesDir := filepath.Join(configDir, "bundles")
+	entries, err := os.ReadDir(bundlesDir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		dirName := entry.Name()
+		manifestPath := filepath.Join(bundlesDir, dirName, "manifest.json")
+		if data, readErr := os.ReadFile(manifestPath); readErr == nil { // #nosec G304 -- installed bundle manifest under configDir/bundles.
+			var manifest struct {
+				Bundle   string `json:"bundle"`
+				Provider struct {
+					Kind string `json:"kind"`
+				} `json:"provider"`
+			}
+			if json.Unmarshal(data, &manifest) == nil {
+				if manifest.Provider.Kind == kind {
+					return true
+				}
+				if manifest.Provider.Kind != "" {
+					continue
+				}
+				if manifest.Bundle == "sw-kind-"+kind || manifest.Bundle == kind {
+					return true
+				}
+			}
+		}
+		if dirName == "sw-kind-"+kind || dirName == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func defaultProviderInstanceID(cfgPath, kind string) string {
+	switch kind {
+	case "apple", "firecracker":
+		return "local"
+	case "docker":
+		if existingKind, found, err := config.InstanceKind(cfgPath, "local"); err == nil && found && existingKind != "docker" {
+			return "docker"
+		}
+		return "local"
+	default:
+		return kind
+	}
+}
+
+// notifyDaemonConfigReload sends a best-effort kernel.operation.give-way.v1 to a
+// running swd on socket so socket-activated supervisors restart it cleanly on the
+// next connection with the updated config. Offline or unreachable daemons return false.
+func notifyDaemonConfigReload(ctx context.Context, socket string) bool {
+	socket = strings.TrimSpace(socket)
+	if socket == "" {
+		return false
+	}
+	if _, err := os.Stat(socket); err != nil {
+		return false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	setup := daemonSetup{socket: socket}
+	running, err := setup.runningNoRetry(probeCtx)
+	if err != nil || running == nil || !running.speaks() {
+		return false
+	}
+	return setup.giveWay(probeCtx, running.Daemon) == nil
+}
+
+func providerAdd(ctx context.Context, out io.Writer, options *globalOptions, socket, rawKind, instance string) error {
+	kind := strings.TrimSpace(rawKind)
+	cfgPath, err := resolveProviderConfigPath(options)
+	if err != nil {
+		return err
+	}
+	configDir := filepath.Dir(cfgPath)
+	if !kindName.MatchString(kind) || (!isBuiltinHostComputeKind(kind) && !hasInstalledProviderBundle(configDir, kind)) {
+		return clierror.New(
+			"SW_PROVIDER_KIND_UNKNOWN",
+			fmt.Sprintf("provider kind %q is not a built-in host runtime (apple, docker, firecracker) and no installed bundle was found in %s", kind, filepath.Join(configDir, "bundles")),
+		).WithHint("Install a provider bundle first with `sw provider install <bundle-dir> --instance <id>`, or discover available providers with `sw provider search`.")
+	}
+
+	instanceID := strings.TrimSpace(instance)
+	if instanceID == "" {
+		instanceID = defaultProviderInstanceID(cfgPath, kind)
+	}
+	if !kindName.MatchString(instanceID) {
+		return clierror.New(
+			"SW_PROVIDER_INSTANCE_INVALID",
+			fmt.Sprintf("--instance %q is not a valid instance ID: a-z first, then a-z, 0-9 and -", instanceID),
+		)
+	}
+
+	added, err := upsertConfigInstance(cfgPath, instanceID, kind)
+	if err != nil {
+		if strings.Contains(err.Error(), "already defines instance") {
+			return clierror.New("SW_PROVIDER_INSTANCE_CONFLICT", err.Error()).
+				WithHint(fmt.Sprintf("Pass `--instance <id>` to register %s under a distinct instance ID.", kind))
+		}
+		return err
+	}
+
+	reloaded := false
+	if added {
+		reloaded = notifyDaemonConfigReload(ctx, socket)
+	}
+
+	res := providerAddResult{
+		Instance:       instanceID,
+		Kind:           kind,
+		ConfigPath:     cfgPath,
+		Added:          added,
+		DaemonReloaded: reloaded,
+	}
+
+	format := output.Table
+	if options != nil && options.format != "" {
+		format = options.format
+	}
+	switch format {
+	case output.Quiet:
+		_, err = fmt.Fprintln(out, res.Instance)
+		return err
+	case output.JSON, output.YAML:
+		return encodeOutput(out, format, res)
+	default:
+		if res.Added {
+			if res.DaemonReloaded {
+				_, err = fmt.Fprintf(out, "Registered instance %s (kind %s) in %s and signaled swd to reload.\n", res.Instance, res.Kind, res.ConfigPath)
+				return err
+			}
+			_, err = fmt.Fprintf(out, "Registered instance %s (kind %s) in %s; swd will serve it on next start.\n", res.Instance, res.Kind, res.ConfigPath)
+			return err
+		}
+		_, err = fmt.Fprintf(out, "Instance %s (kind %s) is already registered in %s; kept its existing configuration.\n", res.Instance, res.Kind, res.ConfigPath)
+		return err
+	}
 }

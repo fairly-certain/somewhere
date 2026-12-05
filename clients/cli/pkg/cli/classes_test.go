@@ -229,6 +229,7 @@ var commandClasses = map[string]commandClass{
 	"pool fill":                           classDaemon,
 	"pool list":                           classDaemon,
 	"pool return":                         classDaemon,
+	"provider add":                        classLocal,
 	"provider allowance":                  classDaemon,
 	"provider bench":                      classLocal,
 	"provider bench history":              classLocal,

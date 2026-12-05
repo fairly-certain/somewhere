@@ -2,6 +2,8 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,7 +14,10 @@ import (
 	"testing"
 
 	"github.com/BurntSushi/toml"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
+	"gopkg.in/yaml.v3"
 )
 
 // fakeCheckout is a directory shaped like a Forge checkout at one commit: sdk/rust, its
@@ -305,5 +310,224 @@ func TestUpsertConfigInstanceConcurrentPreservesAllInstancesAndWritesSidecar(t *
 				t.Fatalf("expected writer sidecar %s.writer.json: %v", cfgPath, err)
 			}
 		})
+	}
+}
+
+func runProviderAddCLI(t *testing.T, socket string, args ...string) (string, string, error) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	root := NewRootCommand(Dependencies{
+		Out:          &stdout,
+		ErrOut:       &stderr,
+		DaemonSocket: socket,
+	})
+	root.SetArgs(append([]string{"provider", "add"}, args...))
+	err := root.Execute()
+	return stdout.String(), stderr.String(), err
+}
+
+func TestProviderAddBuiltinKindsAndDefaultInstances(t *testing.T) {
+	t.Run("apple defaults to local and docker falls back to docker when local is taken", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		absentSocket := filepath.Join(t.TempDir(), "absent.sock")
+
+		stdout, _, err := runProviderAddCLI(t, absentSocket, "apple", "-o", "json")
+		if err != nil {
+			t.Fatalf("sw provider add apple: %v", err)
+		}
+		var res providerAddResult
+		if err := json.Unmarshal([]byte(stdout), &res); err != nil {
+			t.Fatalf("decode json: %v\n%s", err, stdout)
+		}
+		if res.Instance != "local" || res.Kind != "apple" || !res.Added || res.DaemonReloaded {
+			t.Fatalf("unexpected apple result: %+v", res)
+		}
+
+		// Second add of docker when local=apple chooses default instance "docker".
+		stdout, _, err = runProviderAddCLI(t, absentSocket, "docker", "-o", "yaml")
+		if err != nil {
+			t.Fatalf("sw provider add docker: %v", err)
+		}
+		var yamlRes providerAddResult
+		if err := yaml.Unmarshal([]byte(stdout), &yamlRes); err != nil {
+			t.Fatalf("decode yaml: %v\n%s", err, stdout)
+		}
+		if yamlRes.Instance != "docker" || yamlRes.Kind != "docker" || !yamlRes.Added {
+			t.Fatalf("unexpected docker result: %+v", yamlRes)
+		}
+
+		// Repeat add of docker is idempotent (added=false).
+		stdout, _, err = runProviderAddCLI(t, absentSocket, "docker", "-o", "json")
+		if err != nil {
+			t.Fatalf("repeat sw provider add docker: %v", err)
+		}
+		var repeatRes providerAddResult
+		if err := json.Unmarshal([]byte(stdout), &repeatRes); err != nil {
+			t.Fatal(err)
+		}
+		if repeatRes.Instance != "docker" || repeatRes.Added {
+			t.Fatalf("repeat docker add should be idempotent, got %+v", repeatRes)
+		}
+
+		// Explicit --instance conflict against existing local=apple is refused.
+		_, _, err = runProviderAddCLI(t, absentSocket, "docker", "--instance", "local")
+		var typed *clierror.Error
+		if !errors.As(err, &typed) || typed.Code != "SW_PROVIDER_INSTANCE_CONFLICT" {
+			t.Fatalf("expected SW_PROVIDER_INSTANCE_CONFLICT, got %v", err)
+		}
+
+		// Invalid instance ID is refused.
+		_, _, err = runProviderAddCLI(t, absentSocket, "docker", "--instance", "Bad_ID")
+		if !errors.As(err, &typed) || typed.Code != "SW_PROVIDER_INSTANCE_INVALID" {
+			t.Fatalf("expected SW_PROVIDER_INSTANCE_INVALID, got %v", err)
+		}
+	})
+
+	t.Run("docker defaults to local on unconfigured host and is idempotent", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		absentSocket := filepath.Join(t.TempDir(), "absent.sock")
+
+		stdout, _, err := runProviderAddCLI(t, absentSocket, "docker", "-o", "json")
+		if err != nil {
+			t.Fatalf("sw provider add docker: %v", err)
+		}
+		var res providerAddResult
+		if err := json.Unmarshal([]byte(stdout), &res); err != nil {
+			t.Fatal(err)
+		}
+		if res.Instance != "local" || res.Kind != "docker" || !res.Added {
+			t.Fatalf("expected local/docker added=true, got %+v", res)
+		}
+
+		// Repeat call resolves to local again and is idempotent.
+		stdout, _, err = runProviderAddCLI(t, absentSocket, "docker", "-o", "json")
+		if err != nil {
+			t.Fatalf("repeat sw provider add docker: %v", err)
+		}
+		var res2 providerAddResult
+		if err := json.Unmarshal([]byte(stdout), &res2); err != nil {
+			t.Fatal(err)
+		}
+		if res2.Instance != "local" || res2.Added {
+			t.Fatalf("expected local/docker added=false on repeat, got %+v", res2)
+		}
+	})
+
+	t.Run("firecracker defaults to local and supports explicit --config", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "custom", "config.toml")
+		absentSocket := filepath.Join(t.TempDir(), "absent.sock")
+
+		var stdout, stderr bytes.Buffer
+		root := NewRootCommand(Dependencies{Out: &stdout, ErrOut: &stderr, DaemonSocket: absentSocket})
+		root.SetArgs([]string{"--config", cfgPath, "provider", "add", "firecracker", "-o", "quiet"})
+		if err := root.Execute(); err != nil {
+			t.Fatalf("sw --config ... provider add firecracker: %v", err)
+		}
+		if strings.TrimSpace(stdout.String()) != "local" {
+			t.Fatalf("quiet output = %q, want %q", stdout.String(), "local")
+		}
+		kind, found, err := config.InstanceKind(cfgPath, "local")
+		if err != nil || !found || kind != "firecracker" {
+			t.Fatalf("InstanceKind(local) = (%q, %v, %v), want (firecracker, true, nil)", kind, found, err)
+		}
+	})
+}
+
+func TestProviderAddInstalledBundleAndUnknownKindRefusal(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	absentSocket := filepath.Join(t.TempDir(), "absent.sock")
+
+	// Unknown kind without an installed bundle fails with SW_PROVIDER_KIND_UNKNOWN.
+	_, _, err := runProviderAddCLI(t, absentSocket, "boat")
+	var typed *clierror.Error
+	if !errors.As(err, &typed) || typed.Code != "SW_PROVIDER_KIND_UNKNOWN" {
+		t.Fatalf("expected SW_PROVIDER_KIND_UNKNOWN, got %v", err)
+	}
+	if !strings.Contains(typed.Hint, "sw provider install") || !strings.Contains(typed.Hint, "sw provider search") {
+		t.Fatalf("expected install/search hint, got %q", typed.Hint)
+	}
+
+	// Install a bundle with manifest.json naming provider.kind = "boat".
+	bundleDir := filepath.Join(home, ".config", "somewhere", "bundles", "sw-kind-boat")
+	if err := os.MkdirAll(bundleDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "manifest.json"), []byte(`{"bundle":"sw-kind-boat","provider":{"kind":"boat"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout, _, err := runProviderAddCLI(t, absentSocket, "boat", "-o", "json")
+	if err != nil {
+		t.Fatalf("sw provider add boat with installed bundle: %v", err)
+	}
+	var res providerAddResult
+	if err := json.Unmarshal([]byte(stdout), &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.Instance != "boat" || res.Kind != "boat" || !res.Added {
+		t.Fatalf("unexpected boat result: %+v", res)
+	}
+
+	// Also supports a bundle matched by directory name (<kind>) and explicit --instance.
+	exeDir := filepath.Join(home, ".config", "somewhere", "bundles", "exe")
+	if err := os.MkdirAll(exeDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	stdout, _, err = runProviderAddCLI(t, absentSocket, "exe", "--instance", "exe-dev", "-o", "json")
+	if err != nil {
+		t.Fatalf("sw provider add exe --instance exe-dev: %v", err)
+	}
+	var exeRes providerAddResult
+	if err := json.Unmarshal([]byte(stdout), &exeRes); err != nil {
+		t.Fatal(err)
+	}
+	if exeRes.Instance != "exe-dev" || exeRes.Kind != "exe" || !exeRes.Added {
+		t.Fatalf("unexpected exe result: %+v", exeRes)
+	}
+}
+
+func TestProviderAddSignalsRunningDaemonGiveWay(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	h := newDaemonHome(t, "v1.4.0")
+	running := kernel.DaemonRow{Daemon: "dmn_add", Build: "swd v1.4.0 c0ffee", Epoch: 1, API: speaks}
+	next := kernel.DaemonRow{Daemon: "dmn_add", Build: "swd v1.4.0 c0ffee", Epoch: 2, API: speaks}
+	d := h.serve(running, next)
+
+	stdout, _, err := runProviderAddCLI(t, h.setup.socket, "docker", "-o", "json")
+	if err != nil {
+		t.Fatalf("sw provider add docker with live daemon: %v", err)
+	}
+	var res providerAddResult
+	if err := json.Unmarshal([]byte(stdout), &res); err != nil {
+		t.Fatal(err)
+	}
+	if !res.Added || !res.DaemonReloaded || res.Instance != "local" {
+		t.Fatalf("expected added=true daemon_reloaded=true, got %+v", res)
+	}
+	d.mu.Lock()
+	gaveWay := append([]string(nil), d.gaveWay...)
+	d.mu.Unlock()
+	if len(gaveWay) != 1 || gaveWay[0] != "dmn_add "+kernel.CapabilityGiveWay {
+		t.Fatalf("expected one give-way intent on live daemon, got %v", gaveWay)
+	}
+
+	// Idempotent repeat does NOT change config and does NOT trigger another give-way.
+	stdout, _, err = runProviderAddCLI(t, h.setup.socket, "docker")
+	if err != nil {
+		t.Fatalf("repeat sw provider add docker: %v", err)
+	}
+	if !strings.Contains(stdout, "already registered") {
+		t.Fatalf("expected idempotent human message, got %q", stdout)
+	}
+	d.mu.Lock()
+	gaveWayCount := len(d.gaveWay)
+	d.mu.Unlock()
+	if gaveWayCount != 1 {
+		t.Fatalf("idempotent repeat must not send give-way again, got %d", gaveWayCount)
 	}
 }

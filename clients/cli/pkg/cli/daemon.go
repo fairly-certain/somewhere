@@ -102,6 +102,16 @@ type daemonSetup struct {
 	now   func() time.Time
 	after func(time.Duration) <-chan time.Time
 	warn  io.Writer
+	// detectRuntime probes for a zero-privilege local compute runtime on unconfigured
+	// fresh hosts. Nil disables auto-bootstrapping in hermetic unit tests unless wired;
+	// newDaemonSetup and reconcileDaemonSupervisor set defaultDaemonRuntimeDetector.
+	detectRuntime func(goos, home string) detectedRuntime
+}
+
+func defaultDaemonRuntimeDetector(goos, home string) detectedRuntime {
+	hooks := defaultInitHooks
+	hooks.goos = func() string { return goos }
+	return detectZeroPrivRuntime(hooks, home, "auto")
 }
 
 func (s daemonSetup) timeNow() time.Time {
@@ -128,6 +138,7 @@ func newDaemonSetup() (daemonSetup, error) {
 		principal: func() (string, error) { return userPrincipal(strconv.Itoa(os.Getuid())) },
 		socket:    filepath.Join(home, ".local", "state", "somewhere", "sw-api.sock"),
 		poll:      250 * time.Millisecond, wait: daemonAnswerWait,
+		detectRuntime: defaultDaemonRuntimeDetector,
 	}, nil
 }
 
@@ -147,6 +158,7 @@ func reconcileDaemonSupervisor(home, socket string) func(context.Context, bool) 
 			principal: func() (string, error) { return userPrincipal(strconv.Itoa(os.Getuid())) },
 			socket:    socket,
 			poll:      250 * time.Millisecond, wait: daemonAnswerWait,
+			detectRuntime: defaultDaemonRuntimeDetector,
 		}
 		agent, err := s.agent()
 		if err != nil {
@@ -157,6 +169,9 @@ func reconcileDaemonSupervisor(home, socket string) func(context.Context, bool) 
 		}
 		if !applyDaemon && !agent.managed(ctx) {
 			return false, nil
+		}
+		if _, _, err := s.bootstrapLocalProvider(); err != nil {
+			return false, err
 		}
 		_, stopped, err := agent.load(ctx)
 		if err != nil {
@@ -202,16 +217,17 @@ type DaemonInstall struct {
 	// Opening is how the offered build opens the store at its next start: existing, kept
 	// or converted when it keeps the store and its identity, created, or replaced when it
 	// cannot read the store and starts a new daemon.
-	Opening   storeOpening   `json:"opening,omitempty" yaml:"opening,omitempty"`
-	Installed string         `json:"installed,omitempty" yaml:"installed,omitempty"`
-	Link      string         `json:"link" yaml:"link"`
-	Units     []string       `json:"units,omitempty" yaml:"units,omitempty"`
-	Approvals string         `json:"approvals,omitempty" yaml:"approvals,omitempty"`
-	Before    *DaemonRunning `json:"before,omitempty" yaml:"before,omitempty"`
-	After     *DaemonRunning `json:"after,omitempty" yaml:"after,omitempty"`
-	GaveWay   bool           `json:"gave_way" yaml:"gave_way"`
-	Kept      bool           `json:"kept" yaml:"kept"`
-	Notes     []string       `json:"notes" yaml:"notes"`
+	Opening              storeOpening   `json:"opening,omitempty" yaml:"opening,omitempty"`
+	Installed            string         `json:"installed,omitempty" yaml:"installed,omitempty"`
+	Link                 string         `json:"link" yaml:"link"`
+	Units                []string       `json:"units,omitempty" yaml:"units,omitempty"`
+	Approvals            string         `json:"approvals,omitempty" yaml:"approvals,omitempty"`
+	BootstrappedProvider string         `json:"bootstrapped_provider,omitempty" yaml:"bootstrapped_provider,omitempty"`
+	Before               *DaemonRunning `json:"before,omitempty" yaml:"before,omitempty"`
+	After                *DaemonRunning `json:"after,omitempty" yaml:"after,omitempty"`
+	GaveWay              bool           `json:"gave_way" yaml:"gave_way"`
+	Kept                 bool           `json:"kept" yaml:"kept"`
+	Notes                []string       `json:"notes" yaml:"notes"`
 }
 
 // DaemonStatus is what forge daemon status read.
@@ -466,12 +482,25 @@ func checkedOpening(printed []byte, build string) (storeOpening, error) {
 func (s daemonSetup) running(ctx context.Context) (*DaemonRunning, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	return s.runningWithClient(ctx, newDaemonClient(s.socket))
+}
+
+// runningNoRetry probes /v1/daemon once without retry backoff, for best-effort config reload
+// notifications when swd may not be running.
+func (s daemonSetup) runningNoRetry(ctx context.Context) (*DaemonRunning, error) {
+	client := newDaemonClient(s.socket)
+	client.retry = 0
+	client.requestTimeout = 2 * time.Second
+	return s.runningWithClient(ctx, client)
+}
+
+func (s daemonSetup) runningWithClient(ctx context.Context, client daemonClient) (*DaemonRunning, error) {
 	var view struct {
 		Cursor    string             `json:"cursor"`
 		Arguments map[string]string  `json:"arguments"`
 		Rows      []kernel.LatestRow `json:"rows"`
 	}
-	if _, err := newDaemonClient(s.socket).do(ctx, http.MethodGet, "/v1/daemon", nil, &view); err != nil {
+	if _, err := client.do(ctx, http.MethodGet, "/v1/daemon", nil, &view); err != nil {
 		return nil, err
 	}
 	out := &DaemonRunning{Daemon: view.Arguments["daemon"], Serving: cursorEpoch(view.Cursor)}
@@ -750,6 +779,14 @@ func (s daemonSetup) install(ctx context.Context, build string) (DaemonInstall, 
 			return result, err
 		}
 	}
+	bootstrappedKind, bootstrappedCfg, err := s.bootstrapLocalProvider()
+	if err != nil {
+		return result, err
+	}
+	if bootstrappedKind != "" {
+		result.BootstrappedProvider = "local (" + bootstrappedKind + ")"
+		result.Notes = append(result.Notes, fmt.Sprintf("bootstrapped local provider instance %q (kind %s) in %s", "local", bootstrappedKind, bootstrappedCfg))
+	}
 	units, stopped, err := agent.load(ctx)
 	if result.Units = units; err != nil {
 		return result, err
@@ -757,17 +794,18 @@ func (s daemonSetup) install(ctx context.Context, build string) (DaemonInstall, 
 	if result.Approvals, err = s.writeApprovals(); err != nil {
 		return result, err
 	}
+	needsReload := replaced || bootstrappedKind != "" || (result.Before != nil && result.Before.Build != result.Build)
 	if result.Before != nil && managed && stopped {
 		result.GaveWay = true
 		result.Notes = append(result.Notes, "replacing the agent stopped the running daemon with SIGTERM, on which it gives way")
-	} else if result.Before != nil && managed && (replaced || result.Before.Build != result.Build) && !result.Before.speaks() {
+	} else if result.Before != nil && managed && needsReload && !result.Before.speaks() {
 		if err := agent.stop(ctx); err != nil {
 			return result, err
 		}
 		result.GaveWay = true
 		result.Notes = append(result.Notes, fmt.Sprintf("the running daemon speaks contract %d..%d, not %d, so %s stopped it with SIGTERM, on which it gives way",
 			result.Before.API.Min, result.Before.API.Max, contract.ContractVersionV9, agent.initSystem()))
-	} else if result.Before != nil && managed && (replaced || result.Before.Build != result.Build) {
+	} else if result.Before != nil && managed && needsReload {
 		if err := s.giveWay(ctx, result.Before.Daemon); err != nil {
 			return result, err
 		}
@@ -1004,6 +1042,50 @@ func writePrivateFile(path, content string) error {
 		return err
 	}
 	return os.WriteFile(path, []byte(content), 0o600) //nolint:forbidigo // debt(files): writes a private daemon file
+}
+
+// hasExistingProviderConfig reports whether ~/.config/somewhere/config.{toml,yaml}
+// already defines any provider instance or host backend section (or cannot be parsed,
+// in which case auto-bootstrap refuses to modify it).
+func hasExistingProviderConfig(home string) bool {
+	configDir := filepath.Join(home, ".config", "somewhere")
+	for _, name := range []string{"config.toml", "config.yaml"} {
+		path := filepath.Join(configDir, name)
+		if _, err := os.Stat(path); err != nil {
+			continue
+		}
+		configured, err := config.HasConfiguredProvider(path)
+		if err != nil || configured {
+			return true
+		}
+	}
+	return false
+}
+
+// bootstrapLocalProvider seeds a zero-privilege local compute provider instance
+// ("local", kind "apple" or "docker") in the host's global config when neither
+// config.toml nor config.yaml defines any instances or host backend section
+// (backend, firecracker, apple). Existing provider configs are never modified.
+func (s daemonSetup) bootstrapLocalProvider() (string, string, error) {
+	if s.detectRuntime == nil || s.home == "" {
+		return "", "", nil
+	}
+	if hasExistingProviderConfig(s.home) {
+		return "", "", nil
+	}
+	rt := s.detectRuntime(s.goos, s.home)
+	if !rt.Available || rt.Kind == "" {
+		return "", "", nil
+	}
+	cfgPath := config.GlobalPath(s.home)
+	added, err := config.UpsertInstance(cfgPath, "local", rt.Kind)
+	if err != nil {
+		return "", "", err
+	}
+	if !added {
+		return "", "", nil
+	}
+	return rt.Kind, cfgPath, nil
 }
 
 // writeApprovals writes the owner's initial saved approval for machine.* when the file

@@ -114,3 +114,59 @@ func TestARetiredKeyIsSkippedAndNamed(t *testing.T) {
 		t.Fatalf("report %v", err)
 	}
 }
+
+func TestHasConfiguredProviderAndInstanceKind(t *testing.T) {
+	dir := t.TempDir()
+
+	// Missing file -> unconfigured.
+	missing := filepath.Join(dir, "missing.toml")
+	has, err := HasConfiguredProvider(missing)
+	if err != nil || has {
+		t.Fatalf("missing file: has=%v err=%v", has, err)
+	}
+	if kind, found, err := InstanceKind(missing, "local"); err != nil || found || kind != "" {
+		t.Fatalf("missing InstanceKind: (%q, %v, %v)", kind, found, err)
+	}
+
+	cases := []struct {
+		name    string
+		file    string
+		content string
+		want    bool
+	}{
+		{name: "empty toml", file: "empty.toml", content: "", want: false},
+		{name: "non-provider keys toml", file: "editor.toml", content: "editor = \"zed\"\n", want: false},
+		{name: "empty instances toml", file: "empty-inst.toml", content: "instances = []\n", want: false},
+		{name: "populated instances toml", file: "inst.toml", content: "[[instances]]\nid = \"local\"\nkind = \"apple\"\n", want: true},
+		{name: "backend key toml", file: "backend.toml", content: "backend = \"firecracker\"\n", want: true},
+		{name: "firecracker section toml", file: "fc.toml", content: "[firecracker]\narch = \"amd64\"\n", want: true},
+		{name: "apple section toml", file: "apple.toml", content: "[apple]\n", want: true},
+		{name: "yaml instances", file: "inst.yaml", content: "instances:\n  - id: boat\n    kind: boat\n", want: true},
+		{name: "yaml non-provider", file: "plain.yaml", content: "editor: zed\n", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(dir, tc.file)
+			if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := HasConfiguredProvider(path)
+			if err != nil {
+				t.Fatalf("HasConfiguredProvider(%s): %v", tc.file, err)
+			}
+			if got != tc.want {
+				t.Fatalf("HasConfiguredProvider(%s) = %v, want %v", tc.file, got, tc.want)
+			}
+		})
+	}
+
+	instPath := filepath.Join(dir, "inst.toml")
+	kind, found, err := InstanceKind(instPath, "local")
+	if err != nil || !found || kind != "apple" {
+		t.Fatalf("InstanceKind(local) = (%q, %v, %v), want (apple, true, nil)", kind, found, err)
+	}
+	kind, found, err = InstanceKind(instPath, "docker")
+	if err != nil || found || kind != "" {
+		t.Fatalf("InstanceKind(docker) = (%q, %v, %v), want ('', false, nil)", kind, found, err)
+	}
+}

@@ -147,6 +147,79 @@ func UpsertInstance(path, instanceID, kind string) (bool, error) {
 	return added, err
 }
 
+// HasConfiguredProvider reports whether the configuration file at path defines
+// at least one provider instance or a host backend section (backend, firecracker,
+// or apple). A missing or empty file returns (false, nil).
+func HasConfiguredProvider(path string) (bool, error) {
+	_, doc, err := readDocument(path)
+	if err != nil {
+		return false, err
+	}
+	if doc == nil || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return false, nil
+	}
+	root := doc.Content[0]
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		key := root.Content[i].Value
+		val := root.Content[i+1]
+		switch key {
+		case "instances":
+			if val.Kind == yaml.SequenceNode && len(val.Content) > 0 {
+				return true, nil
+			}
+		case "backend":
+			if val.Kind == yaml.ScalarNode && strings.TrimSpace(val.Value) != "" && val.Tag != "!!null" {
+				return true, nil
+			}
+		case "firecracker", "apple":
+			if val.Kind == yaml.MappingNode {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// InstanceKind returns the configured kind for instanceID in path's instances list,
+// or ("", false, nil) when the file or instance does not exist.
+func InstanceKind(path, instanceID string) (string, bool, error) {
+	_, doc, err := readDocument(path)
+	if err != nil {
+		return "", false, err
+	}
+	if doc == nil || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return "", false, nil
+	}
+	root := doc.Content[0]
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value != "instances" {
+			continue
+		}
+		instances := root.Content[i+1]
+		if instances.Kind != yaml.SequenceNode {
+			return "", false, nil
+		}
+		for _, item := range instances.Content {
+			if item.Kind != yaml.MappingNode {
+				continue
+			}
+			var id, kind string
+			for j := 0; j+1 < len(item.Content); j += 2 {
+				switch item.Content[j].Value {
+				case "id":
+					id = item.Content[j+1].Value
+				case "kind":
+					kind = item.Content[j+1].Value
+				}
+			}
+			if id == instanceID {
+				return kind, true, nil
+			}
+		}
+	}
+	return "", false, nil
+}
+
 // Edit applies mutate to the document at path and replaces the file
 // atomically. Somewhere-owned edits are serialized through an exclusive lock on
 // <path>.lock, and the document is read only once the lock is held, so two

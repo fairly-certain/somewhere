@@ -157,7 +157,7 @@ func (c daemonClient) streamTerminal(ctx context.Context, opID string, onOpen fu
 				fmt.Sprintf("no active terminal session for %s after waiting %s (operation state: %s): %s",
 					opID, budget.Round(time.Millisecond), stateNote, cmpOr(strings.TrimSpace(refused.Error.Message), "terminal stream unavailable")),
 			).WithOperation(opID).WithHint(
-				fmt.Sprintf("Inspect the operation with `sw operation get %s` or machine health with `sw machine list`. For bulk file transfers on remote sandboxes, use `sw fs write --from` or `sw machine cp`.", opID),
+				fmt.Sprintf("Inspect the operation with `sw operation follow %s` or machine health with `sw machine list`. For bulk file transfers on remote sandboxes, use `sw fs write --from` or `sw machine cp`.", opID),
 			)
 		}
 		if refused.Error.Message != "" {
@@ -425,7 +425,7 @@ func (c daemonClient) attachTerminal(ctx context.Context, opID string, stdin io.
 				"failed to deliver streamed stdin to the running command",
 			).WithOperation(opID).WithCause(stdinErr)
 			if isTerminalNotFound(stdinErr) {
-				ce = ce.WithHint(fmt.Sprintf("The remote terminal session closed before stdin finished streaming. Inspect the operation with `sw operation get %s` or use `sw fs write --from` / `sw machine cp` for large uploads.", opID))
+				ce = ce.WithHint(fmt.Sprintf("The remote terminal session closed before stdin finished streaming. Inspect the operation with `sw operation follow %s` or use `sw fs write --from` / `sw machine cp` for large uploads.", opID))
 			}
 			return exitCode, true, ce
 		}
@@ -435,7 +435,7 @@ func (c daemonClient) attachTerminal(ctx context.Context, opID string, stdin io.
 				"streamed stdin was rejected by the daemon before completion; refusing to report exit 0",
 			).WithOperation(opID).WithCause(stdinErr)
 			if isTerminalNotFound(stdinErr) {
-				ce = ce.WithHint(fmt.Sprintf("The remote command exited before stdin finished streaming. Inspect the operation with `sw operation get %s` or retry with chunked `sw fs write --from`.", opID))
+				ce = ce.WithHint(fmt.Sprintf("The remote command exited before stdin finished streaming. Inspect the operation with `sw operation follow %s` or retry with chunked `sw fs write --from`.", opID))
 			}
 			return exitCode, true, ce
 		}
