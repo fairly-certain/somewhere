@@ -32,19 +32,27 @@ safe_git() {
     git -C "$primary" -c core.attributesFile=/dev/null -c core.fsmonitor=false "$@"
 }
 # The commit refs/heads/main names, the one the merge queue fast-forwards, whatever the primary
-# checkout has checked out.
-main="$(safe_git rev-parse --verify --quiet 'refs/heads/main^{commit}')" || {
-  echo "check-tool: the repository $primary has no branch main" >&2
-  exit 1
-}
-if ! safe_git cat-file -e "$main:tools/cmd/$tool/main.go" 2>/dev/null; then
-  echo "check-tool: main ($main) has no tools/cmd/$tool/main.go" >&2
-  exit 1
+# checkout has checked out. Resolve commit, tools tree and tool entrypoint in one rev-parse
+# on the common happy path, falling back to specific diagnostics on any missing ref/path.
+if resolved="$(safe_git rev-parse --verify --quiet 'refs/heads/main^{commit}' 'refs/heads/main:tools' "refs/heads/main:tools/cmd/$tool/main.go" 2>/dev/null)"; then
+  {
+    IFS= read -r main
+    IFS= read -r tree
+  } <<<"$resolved"
+else
+  main="$(safe_git rev-parse --verify --quiet 'refs/heads/main^{commit}')" || {
+    echo "check-tool: the repository $primary has no branch main" >&2
+    exit 1
+  }
+  if ! safe_git cat-file -e "$main:tools/cmd/$tool/main.go" 2>/dev/null; then
+    echo "check-tool: main ($main) has no tools/cmd/$tool/main.go" >&2
+    exit 1
+  fi
+  tree="$(safe_git rev-parse --verify --quiet "$main:tools")" || {
+    echo "check-tool: main ($main) has no tools/" >&2
+    exit 1
+  }
 fi
-tree="$(safe_git rev-parse --verify --quiet "$main:tools")" || {
-  echo "check-tool: main ($main) has no tools/" >&2
-  exit 1
-}
 cli_tree="$(safe_git rev-parse --verify --quiet "$main:clients/cli" 2>/dev/null || true)"
 key="$tree"
 if [[ -n "$cli_tree" ]]; then

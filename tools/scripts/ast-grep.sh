@@ -39,11 +39,12 @@ install="cargo install --locked ast-grep --version $want, or npm install --globa
 # The scan's arguments, the ones passed and the ones in the cache's key.
 scan_args=(scan --error=unused-suppression)
 
-if ! command -v "$tool" >/dev/null 2>&1; then
+if ! tool_path="$(command -v "$tool" 2>/dev/null)"; then
   echo "ast-grep: $tool is not on PATH; install ast-grep $want with: $install" >&2
   exit 1
 fi
-have="$("$tool" --version 2>/dev/null | awk '{print $2}')"
+have_line="$("$tool" --version 2>/dev/null || true)"
+have="$(awk '{print $2}' <<<"$have_line")"
 # older A B: A is an earlier version than B, compared number by number.
 older() {
   awk -v a="$1" -v b="$2" 'BEGIN {
@@ -83,8 +84,8 @@ cache_key() {
   local dirs d
   dirs="$(rule_dirs)" || return 0
   {
-    command -v "$tool"
-    "$tool" --version
+    printf '%s\n' "$tool_path"
+    printf '%s\n' "$have_line"
     printf '%s\n' "${scan_args[@]}"
     git_ hash-object --no-filters -- "$self"
     git_ hash-object --no-filters -- sgconfig.yml
@@ -98,32 +99,67 @@ cache_key() {
   } | git_ hash-object --stdin
 }
 
+run_rule_tests() {
+  if grep -q '^testConfigs:' sgconfig.yml 2>/dev/null; then
+    "$tool" test --skip-snapshot-tests >/dev/null || {
+      "$tool" test --skip-snapshot-tests >&2
+      exit 1
+    }
+  fi
+}
+
+key=""
 if git_ rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   work="$(mktemp -d)"
   trap 'rm -rf "$work"' EXIT
-  git_ ls-files -z --cached --others --exclude-standard --deduplicate -- "${languages[@]}" |
+  git_ ls-files -z --cached --others --exclude-standard --deduplicate -- "${languages[@]}" >"$work/raw"
+  # The cache works line by line and hands the paths to tar: a path with a newline or a tab
+  # in it, or one that starts with a dash, turns it off.
+  if [[ -n "$cache" ]] && ! tr '\0\n\t' '\n\001\001' <"$work/raw" | grep -q -e $'\001' -e '^-'; then
+    key="$(cache_key)"
+  fi
+  if [[ -z "$key" ]]; then
     while IFS= read -r -d '' f; do
       if [[ -f "$f" ]]; then
         printf '%s\0' "$f"
       fi
-    done >"$work/files"
-  key=""
-  # The cache works line by line and hands the paths to tar: a path with a newline or a tab
-  # in it, or one that starts with a dash, turns it off.
-  if [[ -n "$cache" ]] && ! tr '\0\n\t' '\n\001\001' <"$work/files" | grep -q -e $'\001' -e '^-'; then
-    key="$(cache_key)"
-  fi
-  if [[ -z "$key" ]]; then
+    done <"$work/raw" >"$work/files"
     # xargs with no input would scan the whole folder once, ignore files and all.
     if [[ -s "$work/files" ]]; then
       xargs -0 "$tool" "${scan_args[@]}" <"$work/files"
     fi
   else
     passed="$cache/passed-$key"
-    # Each file by the hash of its bytes on disk now.
-    tr '\0' '\n' <"$work/files" >"$work/list"
-    git_ hash-object --no-filters --stdin-paths <"$work/list" >"$work/hashes"
-    paste "$work/hashes" "$work/list" >"$work/now"
+    key_was_cached=0
+    if [[ -f "$passed" ]]; then
+      key_was_cached=1
+    fi
+    # Each existing regular file (or symlink to one) hashed as it sits on disk now,
+    # parallelised in bounded chunks into per-worker files to avoid stdout interleaving.
+    : >"$work/now"
+    if [[ -s "$work/raw" ]]; then
+      mkdir -p "$work/chunks"
+      cat >"$work/hash-chunk.sh" <<'EOF'
+set -euo pipefail
+chunks="$1"; shift
+f=()
+for p in "$@"; do
+  if [[ -f "$p" ]]; then
+    f+=("$p")
+  fi
+done
+[[ ${#f[@]} -gt 0 ]] || exit 0
+out="$(mktemp "$chunks/c.XXXXXX")"
+list="$out.list"
+printf '%s\n' "${f[@]}" >"$list"
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.fsmonitor=false hash-object --no-filters --stdin-paths <"$list" | paste - "$list" >"$out"
+rm -f "$list"
+EOF
+      xargs -0 -P 8 -n 256 bash "$work/hash-chunk.sh" "$work/chunks" <"$work/raw"
+      for chunk in "$work/chunks"/c.*; do
+        [[ -f "$chunk" ]] && cat "$chunk"
+      done >"$work/now"
+    fi
     : >"$work/kept"
     awk -v passed="$passed" -v kept="$work/kept" '
       BEGIN { while ((getline line < passed) > 0) ok[line] = 1 }
@@ -140,6 +176,12 @@ if git_ rev-parse --is-inside-work-tree >/dev/null 2>&1; then
       (cd "$mirror" && git_ hash-object --no-filters --stdin-paths <"$work/todo") >"$work/copies"
       paste "$work/copies" "$work/todo" >"$work/scanned"
     fi
+    # On a new cache key (first run, or any rule/test/config/script/tool change), verify all
+    # rule tests before recording the key as passed. An existing passed-$key already proved
+    # these exact rule tests passed.
+    if [[ "$key_was_cached" -eq 0 ]]; then
+      run_rule_tests
+    fi
     # Every file scanned passed: record the bytes scanned and the hits, and drop the lists of
     # other keys.
     tmp="$(mktemp "$cache/.passed.XXXXXX")"
@@ -150,10 +192,7 @@ if git_ rev-parse --is-inside-work-tree >/dev/null 2>&1; then
 else
   "$tool" "${scan_args[@]}"
 fi
-# Each rule's planted cases under lint/ast-grep-tests: what it must find and what it must not.
-if grep -q '^testConfigs:' sgconfig.yml 2>/dev/null; then
-  "$tool" test --skip-snapshot-tests >/dev/null || {
-    "$tool" test --skip-snapshot-tests >&2
-    exit 1
-  }
+# Without the cache (make ast-grep, git hooks, targeted, pre-push), always run the rule tests.
+if [[ -z "$key" ]]; then
+  run_rule_tests
 fi

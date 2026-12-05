@@ -122,12 +122,12 @@ MAYBE_REMOTE_EXEC = \
 # packages, skipping ast-grep, lint, spelling and reverse dependants.
 check:
 	@$(MAYBE_REMOTE_EXEC); \
-	mkdir -p tools/bin && $(GO) -C tools build -o "$(CURDIR)/tools/bin/sw-checks" ./cmd/sw-checks || exit $$?; \
+	mkdir -p tools/bin && $(GO) -C tools build -buildvcs=false -o "$(CURDIR)/tools/bin/sw-checks" ./cmd/sw-checks || exit $$?; \
 	exec tools/bin/sw-checks check $(CHECKS_FLAGS)
 
 smoke targeted:
 	@$(MAYBE_REMOTE_EXEC); \
-	mkdir -p tools/bin && $(GO) -C tools build -o "$(CURDIR)/tools/bin/sw-checks" ./cmd/sw-checks || exit $$?; \
+	mkdir -p tools/bin && $(GO) -C tools build -buildvcs=false -o "$(CURDIR)/tools/bin/sw-checks" ./cmd/sw-checks || exit $$?; \
 	exec tools/bin/sw-checks $@ $(CHECKS_FLAGS)
 
 # pre-push is the full local gate, a superset of CI's deterministic Linux checks. Beyond its

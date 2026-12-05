@@ -160,7 +160,7 @@ func TestEveryWorkspaceCrateMovesTheBinaryKeyExactlyWhenTheBinariesBuildFromIt(t
 	tc := toolchain{run: realMetadata{from: repo, data: noDeps}}
 	keyOfTree := func(tree string) HarnessKeys {
 		t.Helper()
-		k, _, _, err := harnessKey(t.Context(), tc, clone, tree)
+		k, _, err := harnessKey(t.Context(), tc, clone, tree)
 		if err != nil {
 			t.Fatal(err)
 		}

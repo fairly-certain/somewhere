@@ -220,7 +220,7 @@ func TestHarnessSupportsSwdWorkspace(t *testing.T) {
 	t.Setenv("SOMEWHERE_BUILD_DATE", "2026-11-29")
 
 	tc := &fakeToolchain{rustc: "rustc 1.89.0\n", cc: "cc 14", crates: swCrates}
-	base, closure, _, err := harnessKey(t.Context(), toolchain{run: tc}, root, "HEAD")
+	base, closure, err := harnessKey(t.Context(), toolchain{run: tc}, root, "HEAD")
 	if err != nil {
 		t.Fatalf("harnessKey(swd): %v", err)
 	}

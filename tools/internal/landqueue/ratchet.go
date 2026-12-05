@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/fairly-certain/somewhere/tools/internal/scorecard"
 )
@@ -165,9 +166,25 @@ func gitDiffRaw(dir, base, head string) ([]diffEntry, error) {
 }
 
 func gitDiffWorkingTree(root *os.Root, dir, base string) ([]diffEntry, error) {
-	entries, err := gitDiffRaw(dir, base, "")
-	if err != nil {
-		return nil, err
+	var entries []diffEntry
+	var untracked []string
+	var diffErr, lsErr error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		entries, diffErr = gitDiffRaw(dir, base, "")
+	}()
+	go func() {
+		defer wg.Done()
+		untracked, lsErr = gitPaths(dir, "ls-files", "--others", "--exclude-standard", "-z", "--full-name")
+	}()
+	wg.Wait()
+	if diffErr != nil {
+		return nil, diffErr
+	}
+	if lsErr != nil {
+		return nil, lsErr
 	}
 	seen := make(map[string]struct{}, len(entries))
 	for i := range entries {
@@ -180,10 +197,6 @@ func gitDiffWorkingTree(root *os.Root, dir, base string) ([]diffEntry, error) {
 				return nil, fmt.Errorf("stat %s: %w", entries[i].path, err)
 			}
 		}
-	}
-	untracked, err := gitPaths(dir, "ls-files", "--others", "--exclude-standard", "-z", "--full-name")
-	if err != nil {
-		return nil, err
 	}
 	for _, p := range untracked {
 		if _, ok := seen[p]; ok {

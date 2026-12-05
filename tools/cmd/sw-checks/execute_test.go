@@ -285,3 +285,117 @@ func TestWriteOutputs(t *testing.T) {
 		t.Errorf("--outputs without --plan: %v", err)
 	}
 }
+
+func concurrentStep(group checktier.Group, name string, critical bool, chain string) checktier.Step {
+	return checktier.Step{Group: group, Why: "the " + name + " step", Args: []string{name}, Critical: critical, Chain: chain, Concurrent: true}
+}
+
+// Concurrent steps in a batch run in parallel with non-interleaved output, while steps
+// sharing a non-empty Chain stay strictly sequential and skip later chain steps on failure.
+func TestConcurrentBatchRunsInParallelAndRespectsChains(t *testing.T) {
+	t.Parallel()
+	// Two unchained steps wait on a barrier to prove true concurrent execution.
+	var arrived sync.WaitGroup
+	arrived.Add(2)
+	var chainOrder []string
+	var orderMu sync.Mutex
+	record := func(name string) {
+		orderMu.Lock()
+		chainOrder = append(chainOrder, name)
+		orderMu.Unlock()
+	}
+	f := &fakeSteps{does: map[string]func(context.Context, io.Writer) error{
+		"go-vet": func(_ context.Context, out io.Writer) error {
+			arrived.Done()
+			arrived.Wait()
+			for i := range 50 {
+				_, _ = fmt.Fprintf(out, "V %d\n", i)
+			}
+			return nil
+		},
+		"go-test": func(_ context.Context, out io.Writer) error {
+			arrived.Done()
+			arrived.Wait()
+			for i := range 50 {
+				_, _ = fmt.Fprintf(out, "T %d\n", i)
+			}
+			return nil
+		},
+		"lint-1": func(context.Context, io.Writer) error {
+			record("lint-1")
+			return errFailed
+		},
+		"lint-2": func(context.Context, io.Writer) error {
+			record("lint-2")
+			return nil
+		},
+	}}
+	steps := []checktier.Step{
+		concurrentStep(checktier.Go, "go-vet", false, ""),
+		concurrentStep(checktier.Go, "go-test", false, ""),
+		concurrentStep(checktier.Go, "lint-1", false, "lint"),
+		concurrentStep(checktier.Go, "lint-2", false, "lint"),
+	}
+	var out bytes.Buffer
+	if execute(t.Context(), checktier.Smoke, steps, &out, f.run) {
+		t.Fatal("failed lint-1 should fail execution")
+	}
+	if f.hasRun("lint-2") {
+		t.Error("lint-2 ran after earlier chain step lint-1 failed")
+	}
+	if len(chainOrder) != 1 || chainOrder[0] != "lint-1" {
+		t.Errorf("chainOrder = %v, want [lint-1]", chainOrder)
+	}
+	// Verify V and T output blocks did not interleave.
+	var tags []string
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.HasPrefix(line, "V ") || strings.HasPrefix(line, "T ") {
+			if len(tags) == 0 || tags[len(tags)-1] != line[:1] {
+				tags = append(tags, line[:1])
+			}
+		}
+	}
+	if len(tags) != 2 {
+		t.Errorf("concurrent step output interleaved: runs of %v", tags)
+	}
+}
+
+// In Go, critical concurrent steps (go build) form a barriered batch before non-critical
+// steps (go vet / go test / lint): a critical build failure stops its sibling build and
+// prevents any non-critical step from starting.
+func TestConcurrentCriticalBatchBarriersNonCriticalBatch(t *testing.T) {
+	t.Parallel()
+	siblingStarted := make(chan struct{})
+	f := &fakeSteps{does: map[string]func(context.Context, io.Writer) error{
+		"build-cli": func(context.Context, io.Writer) error {
+			<-siblingStarted
+			return errFailed
+		},
+		"build-runtime": func(ctx context.Context, _ io.Writer) error {
+			close(siblingStarted)
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	}}
+	steps := []checktier.Step{
+		concurrentStep(checktier.Go, "build-cli", true, ""),
+		concurrentStep(checktier.Go, "build-runtime", true, ""),
+		concurrentStep(checktier.Go, "go-vet", false, ""),
+		concurrentStep(checktier.Go, "go-test", false, ""),
+	}
+	var out bytes.Buffer
+	if execute(t.Context(), checktier.Smoke, steps, &out, f.run) {
+		t.Fatal("critical build failure passed")
+	}
+	for _, name := range []string{"go-vet", "go-test"} {
+		if f.hasRun(name) {
+			t.Errorf("%s ran despite critical build batch failing", name)
+		}
+	}
+	text := out.String()
+	for _, want := range []string{"failed, critical", "[2/4 go] stopped", "[3/4 go] not run", "[4/4 go] not run"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("output missing %q:\n%s", want, text)
+		}
+	}
+}

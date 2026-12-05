@@ -23,7 +23,7 @@ test:
 # smoke's importer budget reads (tools/internal/checktier/gotimes.json, ImporterBudgetSeconds).
 LOADAVG = $$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | xargs)
 go-test-times:
-	@mkdir -p tools/bin && $(GO) -C tools build -o "$(CURDIR)/tools/bin/sw-checks" ./cmd/sw-checks || exit $$?; \
+	@mkdir -p tools/bin && $(GO) -C tools build -buildvcs=false -o "$(CURDIR)/tools/bin/sw-checks" ./cmd/sw-checks || exit $$?; \
 	start="$(LOADAVG)"; status=0; \
 	: >tools/bin/go-test-times.jsonl; \
 	for mod in $(GO_MODULES); do \

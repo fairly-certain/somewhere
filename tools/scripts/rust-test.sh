@@ -177,8 +177,28 @@ binaries=""
 harness_less=()
 if [[ -n "$has_integration" ]]; then
   listing=(${base[@]+"${base[@]}"} ${target_args[@]+"${target_args[@]}"})
-  binaries="$(list "${listing[@]}" --list-type binaries-only)"
-  with_tests="$(list "${listing[@]}" --run-ignored all | awk '{print $1}' | sort -u)"
+  list_out=""
+  if command -v python3 >/dev/null 2>&1; then
+    list_out="$(cargo nextest list --color never "${listing[@]}" --run-ignored all --message-format json)"
+  fi
+  if [[ "$list_out" == "{"* ]]; then
+    parsed="$(python3 -c '
+import json, sys
+suites = json.load(sys.stdin).get("rust-suites", {})
+for name in sorted(suites):
+    has = "1" if suites[name].get("testcases") else "0"
+    print(f"{has}\t{name}")
+' <<<"$list_out")"
+    binaries="$(awk -F'\t' '{print $2}' <<<"$parsed")"
+    with_tests="$(awk -F'\t' '$1 == "1" {print $2}' <<<"$parsed")"
+  else
+    binaries="$(list "${listing[@]}" --list-type binaries-only)"
+    if [[ -n "$list_out" ]]; then
+      with_tests="$(awk '{print $1}' <<<"$list_out" | sort -u)"
+    else
+      with_tests="$(list "${listing[@]}" --run-ignored all | awk '{print $1}' | sort -u)"
+    fi
+  fi
   for binary in $binaries; do
     # A test binary is package::name; a library is package, a binary package::bin/name.
     [[ "$binary" == *::* && "$binary" != *::*/* ]] || continue

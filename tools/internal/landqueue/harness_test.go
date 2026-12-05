@@ -196,7 +196,7 @@ func TestTheHarnessKeyChangesOnlyWithTheDaemonsInputs(t *testing.T) {
 	f, root := harnessRepo(t)
 	tc := &fakeToolchain{rustc: "rustc 1.89.0\nhost: x86_64-unknown-linux-gnu\n"}
 	base := keysOf(t, tc, root, "")
-	committed, closure, _, err := harnessKey(t.Context(), toolchain{run: tc}, root, "HEAD")
+	committed, closure, err := harnessKey(t.Context(), toolchain{run: tc}, root, "HEAD")
 	if err != nil {
 		t.Fatal(err)
 	}

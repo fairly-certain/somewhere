@@ -36,7 +36,7 @@ func newGuardFixture(t *testing.T, files map[string]string, links map[string]str
 	f.git(root, "add", "--all")
 	f.git(root, "commit", "-q", "--allow-empty", "-m", "the guard's files")
 	tc := &fakeToolchain{rustc: "rustc 1.89.0\n"}
-	keys, closure, _, err := harnessKey(t.Context(), toolchain{run: tc}, root, "HEAD")
+	keys, closure, err := harnessKey(t.Context(), toolchain{run: tc}, root, "HEAD")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +216,7 @@ func TestTheKeyAsksTheRustcCargoRuns(t *testing.T) {
 	_, root := harnessRepo(t)
 	tc := &fakeToolchain{rustc: "rustc 1.89.0\n"}
 	t.Setenv("RUSTC", "/opt/other/rustc")
-	if _, _, _, err := harnessKey(t.Context(), toolchain{run: tc}, root, ""); err == nil || !strings.Contains(err.Error(), "/opt/other/rustc -vV") {
+	if _, _, err := harnessKey(t.Context(), toolchain{run: tc}, root, ""); err == nil || !strings.Contains(err.Error(), "/opt/other/rustc -vV") {
 		t.Fatalf("the key ran another rustc: %v", err)
 	}
 }

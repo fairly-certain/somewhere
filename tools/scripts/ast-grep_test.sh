@@ -250,4 +250,34 @@ async fn bounded(ready: &std::sync::atomic::AtomicBool) {
 EOF
 scan || fail "bounded loop and timeout-wrapped yield should pass no-unbounded-while-yield-in-tests: $(cat "$work/out")"
 
+# With --cache, failing rule tests under testConfigs must fail without writing passed-$key,
+# and modifying a test file must invalidate the key and re-run rule tests.
+mkdir -p "$repo/lint/ast-grep-tests"
+printf 'ruleDirs:\n  - lint/ast-grep\ntestConfigs:\n  - testDir: lint/ast-grep-tests\n' >"$repo/sgconfig.yml"
+cat >"$repo/lint/ast-grep-tests/shell-sed-in-place-test.yml" <<'EOF'
+id: shell-sed-in-place
+valid:
+  - sed -i "s/a/b/" file
+EOF
+rm -rf "$cache"
+status=0
+scan "$cache" || status=$?
+if [[ $status -eq 0 ]]; then fail "a failing rule test passed under --cache"; fi
+if [[ -n "$(find "$cache" -name 'passed-*' 2>/dev/null)" ]]; then fail "a failing rule test wrote a cache entry"; fi
+cat >"$repo/lint/ast-grep-tests/shell-sed-in-place-test.yml" <<'EOF'
+id: shell-sed-in-place
+invalid:
+  - sed -i "s/a/b/" file
+EOF
+scan "$cache" || fail "a valid rule test failed under --cache: $(cat "$work/out")"
+[[ "$(find "$cache" -name 'passed-*' | wc -l)" -eq 1 ]] || fail "valid rule test did not write cache entry"
+cat >"$repo/lint/ast-grep-tests/shell-sed-in-place-test.yml" <<'EOF'
+id: shell-sed-in-place
+valid:
+  - sed -i "s/a/b/" file
+EOF
+status=0
+scan "$cache" || status=$?
+if [[ $status -eq 0 ]]; then fail "breaking a cached rule test did not invalidate cache and re-run tests"; fi
+
 echo "ast-grep_test: ok"

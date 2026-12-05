@@ -10,7 +10,10 @@ package checktier
 
 import (
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -134,6 +137,10 @@ type Step struct {
 	// Chain names the dependent steps it belongs to, such as the scorecard's: when one fails
 	// or is skipped, the later steps of its chain are skipped.
 	Chain string
+	// Concurrent says this step may run concurrently with other Concurrent steps of the same
+	// group and criticality (bounded by the executor's concurrency limit), while steps sharing
+	// a non-empty Chain still run serially in order.
+	Concurrent bool
 }
 
 // Kind is critical or collect, as the plan prints it.
@@ -271,6 +278,134 @@ func NeedsPackages(changed []string) bool {
 	return slices.ContainsFunc(changed, func(file string) bool {
 		return goModuleDir(file) != ""
 	})
+}
+
+// AffectedGoModules returns the subset of GoModules whose packages can be changed by or
+// import any changed file, in GoModules order. When no file under a Go module changed it
+// returns nil.
+func AffectedGoModules(changed []string) []GoModule {
+	hit := map[string]bool{}
+	for _, file := range changed {
+		if modDir := goModuleDir(file); modDir != "" {
+			for _, dep := range goModuleDependants[modDir] {
+				hit[dep] = true
+			}
+		}
+	}
+	return filterGoModules(hit)
+}
+
+// DirectGoModules returns the subset of GoModules that directly contain at least one
+// changed file, in GoModules order. Used by the inner-loop check tier, which never tests
+// importers across modules.
+func DirectGoModules(changed []string) []GoModule {
+	hit := map[string]bool{}
+	for _, file := range changed {
+		if modDir := goModuleDir(file); modDir != "" {
+			hit[modDir] = true
+		}
+	}
+	return filterGoModules(hit)
+}
+
+func filterGoModules(hit map[string]bool) []GoModule {
+	if len(hit) == 0 {
+		return nil
+	}
+	var out []GoModule
+	for _, mod := range GoModules {
+		if hit[mod.Dir] {
+			out = append(out, mod)
+		}
+	}
+	return out
+}
+
+var (
+	cargoMembersBlock = regexp.MustCompile(`(?s)members\s*=\s*\[(.*?)\]`)
+	cargoQuotedString = regexp.MustCompile(`"([^"]+)"`)
+)
+
+// workspaceMemberDirs reads the workspace member directories directly from root/Cargo.toml
+// without spawning cargo metadata. Returns false if Cargo.toml cannot be parsed.
+func workspaceMemberDirs(root string) ([]string, bool) {
+	if root == "" {
+		return nil, false
+	}
+	data, err := os.ReadFile(filepath.Join(root, "Cargo.toml")) // #nosec G304 -- the checkout's own workspace manifest.
+	if err != nil {
+		return nil, false
+	}
+	block := cargoMembersBlock.FindSubmatch(data)
+	if block == nil {
+		return nil, false
+	}
+	matches := cargoQuotedString.FindAllSubmatch(block[1], -1)
+	if len(matches) == 0 {
+		return nil, false
+	}
+	dirs := make([]string, 0, len(matches))
+	for _, m := range matches {
+		dirs = append(dirs, strings.TrimSuffix(string(m[1]), "/"))
+	}
+	return dirs, true
+}
+
+// NeedsCrates reports whether Choose or ChooseCI needs cargo metadata for changed. When no
+// changed path lies under a workspace member directory (read directly from root/Cargo.toml)
+// and no workspace-wide file changed, crate metadata cannot alter any tier's plan or CI
+// scope, so sw-checks can skip spawning cargo metadata.
+func NeedsCrates(root string, changed []string) bool {
+	if len(changed) == 0 {
+		return false
+	}
+	dirs, ok := workspaceMemberDirs(root)
+	if !ok {
+		return true
+	}
+	for _, file := range changed {
+		if slices.Contains(workspaceFiles, file) {
+			return true
+		}
+		for _, dir := range dirs {
+			if file == dir || strings.HasPrefix(file, dir+"/") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// nonRustMakeTargets are make targets invoked by checktier plans that never invoke cargo or
+// rustc, so a plan containing only them does not need the Rust linker/wrapper preflights.
+var nonRustMakeTargets = map[string]bool{
+	"doc-links":      true,
+	"go-boundary":    true,
+	"image-lint":     true,
+	"registers-lint": true,
+	"spellcheck":     true,
+	"statecharts":    true,
+	"workflow-audit": true,
+	"workflow-lint":  true,
+}
+
+// PlanNeedsRustPreflight reports whether any step in steps invokes Cargo/Rust and therefore
+// requires the mold linker and rustc-wrapper preflight checks.
+func PlanNeedsRustPreflight(steps []Step) bool {
+	for _, s := range steps {
+		if len(s.Args) == 0 {
+			continue
+		}
+		switch s.Args[0] {
+		case "cargo", "tools/scripts/rust-test.sh":
+			return true
+		case "make":
+			if len(s.Args) < 2 || !nonRustMakeTargets[s.Args[1]] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // classify sorts each changed path by the first rule that places it.
@@ -422,6 +557,47 @@ func goBuildNeeded(c change) bool {
 		hasAnyRule(c, "the app contract", "the kernel's fixtures", "the gates", "the gates' kill driver", "the evaluation's harness tests", "the generated capability names")
 }
 
+// affectedGoBuildModules returns the Go modules whose build a change can affect, in
+// GoModules order. Modules that cannot import the changed module(s) are skipped (verified
+// against the real go.mod files by TestGoModuleDependantsMatchesGoMod).
+func affectedGoBuildModules(c change) []GoModule {
+	if len(c.unplaced) > 0 || hasAnyRule(c, "the app contract", "the kernel's fixtures", "the generated capability names") {
+		return GoModules
+	}
+	hit := map[string]bool{}
+	mark := func(modDir string) {
+		for _, dep := range goModuleDependants[modDir] {
+			hit[dep] = true
+		}
+	}
+	markPkg := func(pkg string) {
+		for _, mod := range GoModules {
+			if pkg == mod.Path || strings.HasPrefix(pkg, mod.Path+"/") {
+				mark(mod.Dir)
+				return
+			}
+		}
+	}
+	for pkg := range c.packages {
+		markPkg(pkg)
+	}
+	for _, f := range c.goAll {
+		if modDir := goModuleDir(f); modDir != "" {
+			mark(modDir)
+		}
+	}
+	for pkg := range c.readers {
+		markPkg(pkg)
+	}
+	if hasAnyRule(c, "the gates", "the gates' kill driver", "the evaluation's harness tests") {
+		mark("tools")
+	}
+	if mods := filterGoModules(hit); len(mods) > 0 {
+		return mods
+	}
+	return GoModules
+}
+
 // Choose is the tier's plan for the change. Its steps are in the order they run: the groups
 // in the order of Phases, each group's steps in the order they were chosen.
 func Choose(tier Tier, in Inputs) Plan {
@@ -486,8 +662,8 @@ func Choose(tier Tier, in Inputs) Plan {
 		}
 	}
 	if goBuildNeeded(c) {
-		for _, mod := range GoModules {
-			b.add(Step{Group: Go, Critical: true, Dir: mod.Dir, Why: "compile every Go package and link every command in " + mod.Dir, Args: []string{"go", "build", "-buildvcs=false", "-o", GoCompileDir, "./..."}})
+		for _, mod := range affectedGoBuildModules(c) {
+			b.add(Step{Group: Go, Critical: true, Concurrent: true, Dir: mod.Dir, Why: "compile every Go package and link every command in " + mod.Dir, Args: []string{"go", "build", "-buildvcs=false", "-o", GoCompileDir, "./..."}})
 		}
 	}
 
@@ -501,11 +677,11 @@ func Choose(tier Tier, in Inputs) Plan {
 	switch {
 	case len(c.workspace) > 0:
 		b.say("Rust: workspace files changed (%s): format and lint every crate; tests of changed crates only (%s)", listed(c.workspace), listed(changed))
-		format = Step{Group: First, Why: "format of every crate", Args: []string{"cargo", "fmt", "--all", "--check"}}
+		format = Step{Group: First, Concurrent: true, Why: "format of every crate", Args: []string{"cargo", "fmt", "--all", "--check"}}
 		b.add(Step{Group: Rust, Why: "lint every crate", Args: clippy(in.GOOS, nil)})
 	case len(changed) > 0:
 		b.say("Rust: crates changed: %s; their direct dependants, unit tests only: %s", listed(changed), listed(dependants))
-		format = Step{Group: First, Why: "format of the changed crates", Args: append([]string{"cargo", "fmt", "--check"}, packageFlags(changed)...)}
+		format = Step{Group: First, Concurrent: true, Why: "format of the changed crates", Args: append([]string{"cargo", "fmt", "--check"}, packageFlags(changed)...)}
 		b.add(Step{Group: Rust, Why: "lint the changed crates", Args: clippy(in.GOOS, changed)})
 	default:
 		b.say("Rust: no crate changed")
@@ -554,9 +730,9 @@ func Choose(tier Tier, in Inputs) Plan {
 	case goModule:
 		b.say("Go: go.mod or go.sum changed: vet, test and lint every package in %s", listed(goModDirs))
 		for _, modDir := range goModDirs {
-			b.add(Step{Group: Go, Dir: modDir, Why: "vet every package in " + modDir, Args: []string{"go", "vet", "./..."}})
-			b.add(Step{Group: Go, Dir: modDir, Why: "every package's tests in " + modDir, Args: []string{"go", "test", "./..."}})
-			b.add(Step{Group: Go, Dir: modDir, Why: "lint every package in " + modDir, Args: lintCmd(modDir, []string{"./..."})})
+			b.add(Step{Group: Go, Concurrent: true, Dir: modDir, Why: "vet every package in " + modDir, Args: []string{"go", "vet", "./..."}})
+			b.add(Step{Group: Go, Concurrent: true, Dir: modDir, Why: "every package's tests in " + modDir, Args: []string{"go", "test", "./..."}})
+			b.add(Step{Group: Go, Concurrent: true, Chain: golangciLintChain, Dir: modDir, Why: "lint every package in " + modDir, Args: lintCmd(modDir, []string{"./..."})})
 		}
 	case len(pkgs) > 0:
 		b.say("Go: packages changed: %s; their direct importers: %s", listed(shortPaths(pkgs)), listed(shortPaths(importers)))
@@ -571,21 +747,21 @@ func Choose(tier Tier, in Inputs) Plan {
 			}
 		}
 		for _, g := range groupByModule(pkgs) {
-			b.add(Step{Group: Go, Dir: g.Mod.Dir, Why: "vet the changed packages", Args: append([]string{"go", "vet"}, g.Rels...)})
+			b.add(Step{Group: Go, Concurrent: true, Dir: g.Mod.Dir, Why: "vet the changed packages", Args: append([]string{"go", "vet"}, g.Rels...)})
 		}
 		if tier == Smoke {
 			for _, g := range groupByModule(append(slices.Clone(pkgs), importers...)) {
-				b.add(Step{Group: Go, Dir: g.Mod.Dir, Why: "the changed packages' and their importers' tests", Args: append([]string{"go", "test"}, g.Rels...)})
+				b.add(Step{Group: Go, Concurrent: true, Dir: g.Mod.Dir, Why: "the changed packages' and their importers' tests", Args: append([]string{"go", "test"}, g.Rels...)})
 			}
 		} else {
 			trans := transitiveImportersOf(in.Packages, c.packages)
 			b.say("Go: targeted tests the changed packages and their transitive importers: %s", listed(shortPaths(trans)))
 			for _, g := range groupByModule(append(slices.Clone(pkgs), trans...)) {
-				b.add(Step{Group: Go, Dir: g.Mod.Dir, Why: "the changed packages' and their transitive importers' tests", Args: append([]string{"go", "test"}, g.Rels...)})
+				b.add(Step{Group: Go, Concurrent: true, Dir: g.Mod.Dir, Why: "the changed packages' and their transitive importers' tests", Args: append([]string{"go", "test"}, g.Rels...)})
 			}
 		}
 		for _, g := range groupByModule(pkgs) {
-			b.add(Step{Group: Go, Dir: g.Mod.Dir, Why: "lint the changed packages", Args: lintCmd(g.Mod.Dir, g.Rels)})
+			b.add(Step{Group: Go, Concurrent: true, Chain: golangciLintChain, Dir: g.Mod.Dir, Why: "lint the changed packages", Args: lintCmd(g.Mod.Dir, g.Rels)})
 		}
 	default:
 		b.say("Go: no package changed")
@@ -595,7 +771,7 @@ func Choose(tier Tier, in Inputs) Plan {
 	}); len(c.read) > 0 && !goModule {
 		b.say("Go: data files whose readers' tests run (%s): %s", listed(c.read), listed(shortPaths(sortedKeys(c.readers))))
 		for _, g := range groupByModule(readers) {
-			b.add(Step{Group: Go, Dir: g.Mod.Dir, Why: "the tests that read the changed data files", Args: append([]string{"go", "test"}, g.Rels...)})
+			b.add(Step{Group: Go, Concurrent: true, Dir: g.Mod.Dir, Why: "the tests that read the changed data files", Args: append([]string{"go", "test"}, g.Rels...)})
 		}
 	}
 	if unread := slices.DeleteFunc(slices.Clone(c.goAll), func(f string) bool { return slices.Contains(c.read, f) }); len(unread) > 0 && !goModule {
@@ -607,15 +783,15 @@ func Choose(tier Tier, in Inputs) Plan {
 	shell := existing(in, c.shell)
 	if len(shell) > 0 {
 		for _, f := range shell {
-			b.add(Step{Group: First, Why: "shell syntax", Args: []string{"bash", "-n", f}})
+			b.add(Step{Group: First, Concurrent: true, Why: "shell syntax", Args: []string{"bash", "-n", f}})
 		}
 		if in.Tools.Shellcheck {
-			b.add(Step{Group: First, Why: "shellcheck the changed scripts", Args: append([]string{"shellcheck", "-x", "-e", "SC1091"}, shell...)})
+			b.add(Step{Group: First, Concurrent: true, Why: "shellcheck the changed scripts", Args: append([]string{"shellcheck", "-x", "-e", "SC1091"}, shell...)})
 		} else {
 			b.say("Shell: shellcheck is not on PATH; make shellcheck runs it in Docker")
 		}
 	}
-	astGrep := Step{Group: First, Critical: true, Why: "the structural rules under lint/ast-grep",
+	astGrep := Step{Group: First, Critical: true, Concurrent: true, Why: "the structural rules under lint/ast-grep",
 		Env: []string{"AST_GREP_VERSION=" + in.Tools.AstGrep}, Args: []string{"tools/scripts/ast-grep.sh", "."}}
 	if tier == Smoke {
 		b.say("ast-grep: the rules under lint/ast-grep over the whole tree, on every change; a tracked file that passed the same rules unchanged is not scanned again (%s)", AstGrepCache)
@@ -626,25 +802,25 @@ func Choose(tier Tier, in Inputs) Plan {
 	b.add(astGrep)
 	if slices.ContainsFunc(in.Changed, astGrepInput) {
 		b.say("ast-grep: the script, its test or the rules changed: %s, about 1 s", astGrepTest)
-		b.add(Step{Group: First, Why: "the structural rules' script: its file list and its cache", Args: []string{astGrepTest}})
+		b.add(Step{Group: First, Concurrent: true, Why: "the structural rules' script: its file list and its cache", Args: []string{astGrepTest}})
 	}
 	if slices.ContainsFunc(in.Changed, runtimeInstallInput) {
 		b.say("Runtime install: the script or its test changed: %s, about 20 s", runtimeInstallTest)
-		b.add(Step{Group: First, Why: "the runtime install script's refusals and its check after the restart", Args: []string{runtimeInstallTest}})
+		b.add(Step{Group: First, Concurrent: true, Why: "the runtime install script's refusals and its check after the restart", Args: []string{runtimeInstallTest}})
 	}
 	for _, testPath := range pairedShellTests(in) {
 		b.say("Shell test: %s", testPath)
-		b.add(Step{Group: First, Why: "shell script test " + testPath, Args: []string{testPath}})
+		b.add(Step{Group: First, Concurrent: true, Why: "shell script test " + testPath, Args: []string{testPath}})
 	}
 	if files := existing(in, in.Changed); len(files) > 0 {
-		b.add(Step{Group: First, Why: "spelling of the changed files", Args: append([]string{"uvx", "typos@" + in.Tools.Typos, "--format", "brief", "--force-exclude"}, files...)})
+		b.add(Step{Group: First, Concurrent: true, Why: "spelling of the changed files", Args: append([]string{"uvx", "typos@" + in.Tools.Typos, "--format", "brief", "--force-exclude"}, files...)})
 	}
 	if format.Args != nil {
 		b.add(format)
 	}
 	if n := len(slices.DeleteFunc(slices.Clone(in.Changed), func(p string) bool { return !registerFile(p) })); n > 0 {
 		b.say("Registers: %d files of the findings or the implementation log changed: make registers-lint", n)
-		b.add(Step{Group: First, Why: "the register entries the change touches, and no hand edit of an index", Args: []string{"make", "registers-lint"}})
+		b.add(Step{Group: First, Concurrent: true, Why: "the register entries the change touches, and no hand edit of an index", Args: []string{"make", "registers-lint"}})
 	}
 	models(b, c)
 	typescript(b, in, c)
@@ -695,12 +871,12 @@ func chooseCheck(b planner, in Inputs, c change, changed, pkgs, goModDirs []stri
 	case len(goModDirs) > 0:
 		b.say("Go: go.mod or go.sum changed: build every package in %s", listed(goModDirs))
 		for _, modDir := range goModDirs {
-			b.add(Step{Group: Go, Critical: true, Dir: modDir, Why: "compile every Go package and link every command in " + modDir, Args: []string{"go", "build", "-buildvcs=false", "-o", GoCompileDir, "./..."}})
+			b.add(Step{Group: Go, Critical: true, Concurrent: true, Dir: modDir, Why: "compile every Go package and link every command in " + modDir, Args: []string{"go", "build", "-buildvcs=false", "-o", GoCompileDir, "./..."}})
 		}
 	case len(pkgs) > 0:
 		b.say("Go: inner-loop tests for %s only (no importers or lint)", listed(shortPaths(pkgs)))
 		for _, g := range groupByModule(pkgs) {
-			b.add(Step{Group: Go, Dir: g.Mod.Dir, Why: "the changed packages' tests", Args: append([]string{"go", "test"}, g.Rels...)})
+			b.add(Step{Group: Go, Concurrent: true, Dir: g.Mod.Dir, Why: "the changed packages' tests", Args: append([]string{"go", "test"}, g.Rels...)})
 		}
 	default:
 		b.say("Go: no package changed")
@@ -754,28 +930,31 @@ func typescript(b planner, in Inputs, c change) {
 		chain = typescriptChain
 		b.say("TypeScript: bun.lock present: bun install --frozen-lockfile --offline before bun test")
 		b.add(Step{
-			Group: First,
-			Chain: chain,
-			Why:   "populate TypeScript dependencies offline before bun test",
-			Args:  []string{in.Tools.Bun, "install", "--frozen-lockfile", "--offline"},
+			Group:      First,
+			Chain:      chain,
+			Concurrent: true,
+			Why:        "populate TypeScript dependencies offline before bun test",
+			Args:       []string{in.Tools.Bun, "install", "--frozen-lockfile", "--offline"},
 		})
 	}
 	if len(testDirs) > 0 {
 		b.say("TypeScript: %s changed: bun test over %s, about 1 s", listed(files), listed(testDirs))
 		b.add(Step{
-			Group: First,
-			Chain: chain,
-			Why:   "TypeScript tests for the changed SDKs, providers and blueprints",
-			Args:  append([]string{in.Tools.Bun, "test"}, testDirs...),
+			Group:      First,
+			Chain:      chain,
+			Concurrent: true,
+			Why:        "TypeScript tests for the changed SDKs, providers and blueprints",
+			Args:       append([]string{in.Tools.Bun, "test"}, testDirs...),
 		})
 	}
 	for _, pkgDir := range typecheckDirs {
 		b.add(Step{
-			Group: First,
-			Chain: chain,
-			Dir:   pkgDir,
-			Why:   "TypeScript typecheck (tsc --noEmit) for " + pkgDir,
-			Args:  []string{in.Tools.Bun, "x", "tsc", "--noEmit"},
+			Group:      First,
+			Chain:      chain,
+			Concurrent: true,
+			Dir:        pkgDir,
+			Why:        "TypeScript typecheck (tsc --noEmit) for " + pkgDir,
+			Args:       []string{in.Tools.Bun, "x", "tsc", "--noEmit"},
 		})
 	}
 }
@@ -934,10 +1113,11 @@ func wiringChecks(b planner, in Inputs) {
 	}
 	b.say("Wiring: %s changed: cross-lane Docker socket, compute provider, and recurring-capability wiring checks", listed(matched))
 	b.add(Step{
-		Group: Go,
-		Dir:   "tools",
-		Why:   "cross-lane Docker socket parity, compute provider wiring, and recurring-capability CLI guard",
-		Args:  []string{"go", "test", "./internal/checktier", "-run", wiringCheckPattern},
+		Group:      Go,
+		Concurrent: true,
+		Dir:        "tools",
+		Why:        "cross-lane Docker socket parity, compute provider wiring, and recurring-capability CLI guard",
+		Args:       []string{"go", "test", "./internal/checktier", "-run", wiringCheckPattern},
 	})
 }
 
@@ -1011,9 +1191,9 @@ func targeted(b planner, in Inputs, c change, changed []string) {
 			other = "linux"
 		}
 		b.say("Go: go vet ./... for GOOS=%s too, whose files this host never compiles; go-boundary, which stops the rest on a failure", other)
-		b.add(Step{Group: Go, Critical: true, Why: "every Go package is classified and imports only what its class allows", Args: []string{"make", "go-boundary"}})
+		b.add(Step{Group: Go, Critical: true, Concurrent: true, Why: "every Go package is classified and imports only what its class allows", Args: []string{"make", "go-boundary"}})
 		for _, mod := range GoModules {
-			b.add(Step{Group: Go, Dir: mod.Dir, Why: "vet every package in " + mod.Dir + " for " + other, Env: []string{"GOOS=" + other}, Args: []string{"go", "vet", "./..."}})
+			b.add(Step{Group: Go, Concurrent: true, Dir: mod.Dir, Why: "vet every package in " + mod.Dir + " for " + other, Env: []string{"GOOS=" + other}, Args: []string{"go", "vet", "./..."}})
 		}
 	}
 	var sweep, kill, live, makes, gatesRun []string
@@ -1148,7 +1328,7 @@ func targeted(b planner, in Inputs, c change, changed []string) {
 	}
 	if len(c.goAll) > 0 {
 		for _, mod := range GoModules {
-			b.add(Step{Group: Go, Dir: mod.Dir, Why: "every Go package's tests in " + mod.Dir + ", the unchanged ones from the cache", Args: []string{"go", "test", "./..."}})
+			b.add(Step{Group: Go, Concurrent: true, Dir: mod.Dir, Why: "every Go package's tests in " + mod.Dir + ", the unchanged ones from the cache", Args: []string{"go", "test", "./..."}})
 		}
 	}
 	if len(c.docs) > 0 {
@@ -1503,11 +1683,24 @@ const (
 	toolsModule   = "github.com/fairly-certain/somewhere/tools"
 )
 
+// golangciLintChain serializes multiple golangci-lint steps with each other (avoiding
+// lint-cache contention and memory spikes) while allowing them to run concurrently with
+// go vet and go test steps.
+const golangciLintChain = "golangci-lint"
+
 // GoModules lists all Go modules in deterministic order.
 var GoModules = []GoModule{
 	{Dir: "clients/cli", Path: cliModule},
 	{Dir: "runtime", Path: runtimeModule},
 	{Dir: "tools", Path: toolsModule},
+}
+
+// goModuleDependants maps each Go module directory to itself and every other Go module that
+// depends on it (verified against go.mod replace/require edges by TestGoModuleDependantsMatchesGoMod).
+var goModuleDependants = map[string][]string{
+	"clients/cli": {"clients/cli", "runtime", "tools"},
+	"runtime":     {"runtime"},
+	"tools":       {"tools"},
 }
 
 func goModuleDir(file string) string {

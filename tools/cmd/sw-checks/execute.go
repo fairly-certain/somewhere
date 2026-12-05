@@ -34,10 +34,15 @@ const (
 	stopped
 )
 
-// execution runs a plan's steps by group: first serially, then rust and go at once, each
-// serially within itself, then last serially. A critical failure ends the steps running and
-// leaves the rest not run; any other failure is collected, and only the later steps of its
-// chain are skipped.
+// maxStepConcurrency bounds concurrent steps within a single concurrent batch so parallel
+// checks speed up wall time without saturating a shared host.
+const maxStepConcurrency = 4
+
+// execution runs a plan's steps by group: first, then rust and go at once, then last. Steps
+// marked Concurrent within a group run concurrently (bounded by maxStepConcurrency), while
+// steps sharing a non-empty Chain run serially in order. A critical failure ends the steps
+// running and leaves the rest not run; any other failure is collected, and only the later
+// steps of its chain are skipped.
 type execution struct {
 	tier  checktier.Tier
 	steps []checktier.Step
@@ -78,83 +83,164 @@ func execute(ctx context.Context, tier checktier.Tier, steps []checktier.Step, o
 	return e.summary(ctx, time.Since(start))
 }
 
-// group runs the steps of one group in order.
+// group runs the steps of one group in order, executing contiguous Concurrent batches in
+// parallel (bounded by maxStepConcurrency) while keeping steps in the same Chain serial.
 func (e *execution) group(ctx context.Context, group checktier.Group) {
 	defer func() {
 		e.mu.Lock()
 		e.active--
 		e.mu.Unlock()
 	}()
+	var indices []int
 	for i, step := range e.steps {
-		if step.Group != group {
-			continue
+		if step.Group == group {
+			indices = append(indices, i)
 		}
-		e.mu.Lock()
-		switch {
-		case ctx.Err() != nil:
-			e.mu.Unlock()
-			continue
-		case step.Chain != "" && e.broken[step.Chain]:
-			e.status[i] = skipped
-			e.mu.Unlock()
-			continue
-		}
-		// A step streams when no other group runs: nothing else can print meanwhile.
-		live := e.active == 1
-		if live {
-			_, _ = fmt.Fprintf(e.out, "%s: %s %s\n", e.tier, e.label(i), step.Command())
-		}
-		e.mu.Unlock()
-
-		var buffer bytes.Buffer
-		stream := &lockedWriter{e: e}
-		var w io.Writer = &buffer
-		if live {
-			w = stream
-		}
-		began := time.Now()
-		err := e.run(ctx, step, w)
-		took := time.Since(began)
-
-		e.mu.Lock()
-		e.took[i] = took
-		note := ""
-		switch {
-		case err == nil:
-			e.status[i] = passed
-		case errors.Is(err, errOutputHeld):
-			e.status[i] = passed
-			note = " (" + err.Error() + ")"
-		case ctx.Err() != nil:
-			e.status[i] = stopped
-		default:
-			e.status[i] = failed
-			e.errs[i] = err.Error()
-			note = " (" + err.Error() + ")"
-		}
-		if e.status[i] != passed && step.Chain != "" {
-			e.broken[step.Chain] = true
-		}
-		word := map[status]string{passed: "passed", failed: "failed", stopped: "stopped"}[e.status[i]]
-		if live {
-			// The next line starts on a line of its own, whatever the step printed last.
-			if stream.last != 0 && stream.last != '\n' {
-				_, _ = e.out.Write([]byte{'\n'})
-			}
-			_, _ = fmt.Fprintf(e.out, "%s: %s %s in %s%s\n", e.tier, e.label(i), word, round(took), note)
-		} else {
-			_, _ = fmt.Fprintf(e.out, "%s: %s %s in %s%s: %s\n", e.tier, e.label(i), word, round(took), note, step.Command())
-			_, _ = e.out.Write(buffer.Bytes())
-			if b := buffer.Bytes(); len(b) > 0 && b[len(b)-1] != '\n' {
-				_, _ = e.out.Write([]byte{'\n'})
-			}
-		}
-		if e.status[i] == failed && step.Critical && e.critical < 0 {
-			e.critical = i
-			e.cancel()
-		}
-		e.mu.Unlock()
 	}
+	for pos := 0; pos < len(indices); {
+		idx := indices[pos]
+		if !e.steps[idx].Concurrent {
+			e.runStep(ctx, idx, true)
+			pos++
+			continue
+		}
+		// Collect contiguous Concurrent steps into one batch. In First, critical and
+		// collect steps overlap (a critical ast-grep failure cancels running siblings and
+		// stops later phases). In other groups (such as Go), critical steps (compile/build)
+		// form a barriered batch before non-critical steps (vet/test/lint).
+		crit := e.steps[idx].Critical
+		end := pos + 1
+		for end < len(indices) {
+			next := e.steps[indices[end]]
+			if !next.Concurrent {
+				break
+			}
+			if group != checktier.First && next.Critical != crit {
+				break
+			}
+			end++
+		}
+		e.runBatch(ctx, indices[pos:end])
+		pos = end
+	}
+}
+
+// runBatch executes a batch of Concurrent step indices with bounded parallelism. Steps
+// sharing a non-empty Chain form one sequential work unit; unchained steps are each their
+// own unit.
+func (e *execution) runBatch(ctx context.Context, batch []int) {
+	var units [][]int
+	chainUnit := map[string]int{}
+	for _, idx := range batch {
+		chain := e.steps[idx].Chain
+		if chain == "" {
+			units = append(units, []int{idx})
+			continue
+		}
+		if pos, ok := chainUnit[chain]; ok {
+			units[pos] = append(units[pos], idx)
+		} else {
+			chainUnit[chain] = len(units)
+			units = append(units, []int{idx})
+		}
+	}
+	if len(units) == 1 {
+		for _, idx := range units[0] {
+			e.runStep(ctx, idx, true)
+		}
+		return
+	}
+	sem := make(chan struct{}, maxStepConcurrency)
+	var wg sync.WaitGroup
+	for _, unit := range units {
+		wg.Add(1)
+		go func(u []int) {
+			defer wg.Done()
+			for _, idx := range u {
+				if ctx.Err() != nil {
+					return
+				}
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+				e.runStep(ctx, idx, false)
+				<-sem
+			}
+		}(unit)
+	}
+	wg.Wait()
+}
+
+// runStep runs step i, streaming live only when allowLive is true and no other group is active.
+func (e *execution) runStep(ctx context.Context, i int, allowLive bool) {
+	step := e.steps[i]
+	e.mu.Lock()
+	switch {
+	case ctx.Err() != nil:
+		e.mu.Unlock()
+		return
+	case step.Chain != "" && e.broken[step.Chain]:
+		e.status[i] = skipped
+		e.mu.Unlock()
+		return
+	}
+	// A step streams when no other group or concurrent sibling runs: nothing else can print meanwhile.
+	live := allowLive && e.active == 1
+	if live {
+		_, _ = fmt.Fprintf(e.out, "%s: %s %s\n", e.tier, e.label(i), step.Command())
+	}
+	e.mu.Unlock()
+
+	var buffer bytes.Buffer
+	stream := &lockedWriter{e: e}
+	var w io.Writer = &buffer
+	if live {
+		w = stream
+	}
+	began := time.Now()
+	err := e.run(ctx, step, w)
+	took := time.Since(began)
+
+	e.mu.Lock()
+	e.took[i] = took
+	note := ""
+	switch {
+	case err == nil:
+		e.status[i] = passed
+	case errors.Is(err, errOutputHeld):
+		e.status[i] = passed
+		note = " (" + err.Error() + ")"
+	case ctx.Err() != nil:
+		e.status[i] = stopped
+	default:
+		e.status[i] = failed
+		e.errs[i] = err.Error()
+		note = " (" + err.Error() + ")"
+	}
+	if e.status[i] != passed && step.Chain != "" {
+		e.broken[step.Chain] = true
+	}
+	word := map[status]string{passed: "passed", failed: "failed", stopped: "stopped"}[e.status[i]]
+	if live {
+		// The next line starts on a line of its own, whatever the step printed last.
+		if stream.last != 0 && stream.last != '\n' {
+			_, _ = e.out.Write([]byte{'\n'})
+		}
+		_, _ = fmt.Fprintf(e.out, "%s: %s %s in %s%s\n", e.tier, e.label(i), word, round(took), note)
+	} else {
+		_, _ = fmt.Fprintf(e.out, "%s: %s %s in %s%s: %s\n", e.tier, e.label(i), word, round(took), note, step.Command())
+		_, _ = e.out.Write(buffer.Bytes())
+		if b := buffer.Bytes(); len(b) > 0 && b[len(b)-1] != '\n' {
+			_, _ = e.out.Write([]byte{'\n'})
+		}
+	}
+	if e.status[i] == failed && step.Critical && e.critical < 0 {
+		e.critical = i
+		e.cancel()
+	}
+	e.mu.Unlock()
 }
 
 // label is a step's place, such as [3/9 rust].
@@ -234,8 +320,9 @@ const stepWaitDelay = 10 * time.Second
 // that holds the output after the step exits.
 func execStep(root string, waitDelay time.Duration) stepFunc {
 	return func(ctx context.Context, step checktier.Step, out io.Writer) error {
+		args := resolveCachedToolArgs(ctx, root, step.Dir, step.Args)
 		//nolint:forbidigo // debt(process): runs a check plan step in make's process group, ended by its process tree; runner.Runner gives it a group of its own
-		cmd := exec.CommandContext(ctx, step.Args[0], step.Args[1:]...) // #nosec G204 G702 -- the plan's own commands.
+		cmd := exec.CommandContext(ctx, args[0], args[1:]...) // #nosec G204 G702 -- the plan's own commands.
 		cmd.Dir = filepath.Join(root, step.Dir)
 		cmd.Env = append(os.Environ(), step.Env...)
 		cmd.Stdout, cmd.Stderr = out, out

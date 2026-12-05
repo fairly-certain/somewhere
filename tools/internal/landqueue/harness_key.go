@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
@@ -660,57 +661,118 @@ func (t toolchain) metadata(ctx context.Context, root string) ([]checktier.Crate
 }
 
 // versions is rustc -vV, cargo -V, the C compiler's --version, the compiler CC names or cc,
-// and mold --version, or none when no mold runs.
+// and mold --version, or none when no mold runs. All four probes run concurrently.
 func (t toolchain) versions(ctx context.Context, root string) (string, error) {
-	rustc, err := t.output(ctx, root, rustcCommand(), "-vV")
-	if err != nil {
-		return "", err
-	}
-	cargo, err := t.output(ctx, root, "cargo", "-V")
-	if err != nil {
-		return "", err
-	}
 	cc := os.Getenv("CC")
 	if cc == "" {
 		cc = "cc"
 	}
-	ccVersion, err := t.output(ctx, root, cc, "--version")
-	if err != nil {
-		ccVersion = []byte("cc: none: " + err.Error())
+	var rustc, cargo, ccVersion, mold []byte
+	var rustcErr, cargoErr, ccErr, moldErr error
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		rustc, rustcErr = t.output(ctx, root, rustcCommand(), "-vV")
+	}()
+	go func() {
+		defer wg.Done()
+		cargo, cargoErr = t.output(ctx, root, "cargo", "-V")
+	}()
+	go func() {
+		defer wg.Done()
+		ccVersion, ccErr = t.output(ctx, root, cc, "--version")
+	}()
+	go func() {
+		defer wg.Done()
+		// The Cargo configuration links Linux builds with mold: another mold, or none, links
+		// other binaries.
+		mold, moldErr = t.output(ctx, root, "mold", "--version")
+	}()
+	wg.Wait()
+	if rustcErr != nil {
+		return "", rustcErr
 	}
-	// The Cargo configuration links Linux builds with mold: another mold, or none, links
-	// other binaries.
-	mold, err := t.output(ctx, root, "mold", "--version")
-	if err != nil {
+	if cargoErr != nil {
+		return "", cargoErr
+	}
+	if ccErr != nil {
+		ccVersion = []byte("cc: none: " + ccErr.Error())
+	}
+	if moldErr != nil {
 		mold = []byte("none")
 	}
 	return string(rustc) + string(cargo) + "cc " + string(ccVersion) + "\nmold " + string(mold), nil
 }
 
+// harnessHostSnapshot holds the revision-independent workspace metadata and toolchain
+// versions shared when computing both working-tree and HEAD harness keys.
+type harnessHostSnapshot struct {
+	profile   string
+	config    []string
+	crates    []checktier.Crate
+	target    string
+	toolchain string
+	env       []string
+}
+
+func loadHarnessHostSnapshot(ctx context.Context, t toolchain, root string) (harnessHostSnapshot, error) {
+	if os.Getenv("CARGO_BUILD_TARGET") != "" {
+		return harnessHostSnapshot{}, errCrossBuild
+	}
+	var snap harnessHostSnapshot
+	var err error
+	if snap.profile, err = harnessProfile(); err != nil {
+		return harnessHostSnapshot{}, err
+	}
+	if snap.config, err = cargoConfig(cargoConfigFiles(root)); err != nil {
+		return harnessHostSnapshot{}, err
+	}
+	var metaErr, verErr error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		snap.crates, snap.target, metaErr = t.metadata(ctx, root)
+	}()
+	go func() {
+		defer wg.Done()
+		snap.toolchain, verErr = t.versions(ctx, root)
+	}()
+	wg.Wait()
+	if metaErr != nil {
+		return harnessHostSnapshot{}, metaErr
+	}
+	if verErr != nil {
+		return harnessHostSnapshot{}, verErr
+	}
+	snap.env = keyEnv(os.Environ())
+	return snap, nil
+}
+
 // harnessKey computes the keys of the checkout at root: of commit rev's tree, or of the working
 // tree, untracked files included, when rev is empty. It answers the binary closure's crates
-// and the target folder too, which the build reads. A build target in the environment or the
-// Cargo configuration is errCrossBuild.
-func harnessKey(ctx context.Context, t toolchain, root, rev string) (HarnessKeys, []checktier.Crate, string, error) {
-	if os.Getenv("CARGO_BUILD_TARGET") != "" {
-		return HarnessKeys{}, nil, "", errCrossBuild
-	}
-	var in keyInputs
-	var err error
-	if in.Profile, err = harnessProfile(); err != nil {
-		return HarnessKeys{}, nil, "", err
-	}
-	if in.Config, err = cargoConfig(cargoConfigFiles(root)); err != nil {
-		return HarnessKeys{}, nil, "", err
-	}
-	crates, target, err := t.metadata(ctx, root)
+// too, which the build reads. A build target in the environment or the Cargo configuration
+// is errCrossBuild.
+func harnessKey(ctx context.Context, t toolchain, root, rev string) (HarnessKeys, []checktier.Crate, error) {
+	snap, err := loadHarnessHostSnapshot(ctx, t, root)
 	if err != nil {
-		return HarnessKeys{}, nil, "", err
+		return HarnessKeys{}, nil, err
+	}
+	return harnessKeyWithSnapshot(ctx, root, rev, snap)
+}
+
+func harnessKeyWithSnapshot(ctx context.Context, root, rev string, snap harnessHostSnapshot) (HarnessKeys, []checktier.Crate, error) {
+	in := keyInputs{
+		Profile:   snap.profile,
+		Config:    snap.config,
+		Toolchain: snap.toolchain,
+		Env:       snap.env,
 	}
 	spec := defaultHarnessSpec()
 	in.Spec = spec
-	closure := harnessClosure(crates, spec)
-	binaries := binaryClosure(crates, spec)
+	closure := harnessClosure(snap.crates, spec)
+	binaries := binaryClosure(snap.crates, spec)
 	groups := groupsOf(closure)
 	var paths []string
 	for _, c := range closure {
@@ -719,17 +781,17 @@ func harnessKey(ctx context.Context, t toolchain, root, rev string) (HarnessKeys
 	paths = append(append(append(paths, groups...), harnessFiles...), harnessFolders...)
 	tree, err := treeOf(ctx, root, rev, paths)
 	if err != nil {
-		return HarnessKeys{}, nil, "", err
+		return HarnessKeys{}, nil, err
 	}
 	// Apart, since ls-tree shows a folder's children, not the folder, when a path names one
 	// inside it.
 	ids, err := treeIDs(root, tree, paths[:len(closure)])
 	if err != nil {
-		return HarnessKeys{}, nil, "", err
+		return HarnessKeys{}, nil, err
 	}
 	top, err := treeIDs(root, tree, paths[len(closure):])
 	if err != nil {
-		return HarnessKeys{}, nil, "", err
+		return HarnessKeys{}, nil, err
 	}
 	for p, id := range top {
 		ids[p] = id
@@ -742,11 +804,11 @@ func harnessKey(ctx context.Context, t toolchain, root, rev string) (HarnessKeys
 	}
 	entries, err := treeIDs(root, tree, folders)
 	if err != nil {
-		return HarnessKeys{}, nil, "", err
+		return HarnessKeys{}, nil, err
 	}
 	for _, c := range binaries {
 		if _, ok := ids[c.Dir]; !ok {
-			return HarnessKeys{}, nil, "", fmt.Errorf("%s's folder %s is not in the tree", c.Name, c.Dir)
+			return HarnessKeys{}, nil, fmt.Errorf("%s's folder %s is not in the tree", c.Name, c.Dir)
 		}
 		var mine []string
 		for p := range entries {
@@ -768,16 +830,12 @@ func harnessKey(ctx context.Context, t toolchain, root, rev string) (HarnessKeys
 		}
 		in.Files = append(in.Files, f+" "+id)
 	}
-	if in.Toolchain, err = t.versions(ctx, root); err != nil {
-		return HarnessKeys{}, nil, "", err
-	}
-	in.Env = keyEnv(os.Environ())
 	keys := HarnessKeys{Binary: in.key()}
 	tests := testsInputs{Binary: keys.Binary.Hex, Spec: spec}
 	for _, c := range closure {
 		id, ok := ids[c.Dir]
 		if !ok {
-			return HarnessKeys{}, nil, "", fmt.Errorf("%s's folder %s is not in the tree", c.Name, c.Dir)
+			return HarnessKeys{}, nil, fmt.Errorf("%s's folder %s is not in the tree", c.Name, c.Dir)
 		}
 		tests.Crates = append(tests.Crates, fmt.Sprintf("%s %s %s", c.Name, c.Dir, id))
 	}
@@ -786,7 +844,7 @@ func harnessKey(ctx context.Context, t toolchain, root, rev string) (HarnessKeys
 	}
 	keys.Tests = tests.key()
 	keys.tree = tree
-	return keys, binaries, target, nil
+	return keys, binaries, nil
 }
 
 // treeOf is rev's tree, or a tree of the working tree's paths written through a temporary

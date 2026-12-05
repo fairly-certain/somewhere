@@ -71,7 +71,7 @@ DEV_LOOP_SUITE_RUNS ?= 2
 DEV_LOOP_LANDS ?= $(shell git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/forge/lands.jsonl
 dev-loop-measures:
 	@mkdir -p "$(dir $(DEV_LOOP_SCORECARD))" "$(dir $(DEV_LOOP_HISTORY))"; rm -f "$(DEV_LOOP_SCORECARD)"; \
-	$(GO) -C tools build -o "$(CURDIR)/tools/bin/sw-dev-loop" ./cmd/sw-dev-loop || exit $$?; \
+	$(GO) -C tools build -buildvcs=false -o "$(CURDIR)/tools/bin/sw-dev-loop" ./cmd/sw-dev-loop || exit $$?; \
 	tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; suites=; \
 	if [ "$(DEV_LOOP_SUITES)" != 0 ]; then \
 		NEXTEST_VERSION="$(NEXTEST_VERSION)" tools/scripts/nextest.sh --quiet || { echo "dev-loop-measures: the suite times need cargo-nextest; install it, or set DEV_LOOP_SUITES=0" >&2; exit 2; }; \
@@ -116,7 +116,7 @@ mutants-kernel:
 		{ echo "mutants-kernel: the copies link with mold, as .cargo/config.toml does, and no ld.mold is on PATH: install it with \`sudo apt install mold\`" >&2; exit 2; }
 	@mkdir -p tools/bin; rm -f "$(MUTANTS_SCORECARD)" "$(MUTANTS_MISSED)"; \
 	rm -rf "$(MUTANTS_DIR)/mutants.out" "$(MUTANTS_DIR)/mutants.out.old" "$(MUTANTS_DIR)/tmp"; mkdir -p "$(MUTANTS_DIR)/tmp" || exit 1; \
-	$(GO) -C tools build -o "$(CURDIR)/tools/bin/sw-dev-loop" ./cmd/sw-dev-loop || exit $$?; \
+	$(GO) -C tools build -buildvcs=false -o "$(CURDIR)/tools/bin/sw-dev-loop" ./cmd/sw-dev-loop || exit $$?; \
 	echo "mutants-kernel: cargo-mutants $(MUTANTS_VERSION), $(MUTANTS_JOBS) jobs, into $(MUTANTS_DIR)$(if $(MUTANTS_ARGS), with $(MUTANTS_ARGS): a trial)"; \
 	($(if $(MUTANTS_RUSTFLAGS),RUSTFLAGS="$${RUSTFLAGS:+$$RUSTFLAGS }$(MUTANTS_RUSTFLAGS)") TMPDIR="$(MUTANTS_DIR)/tmp" nice -n 10 cargo mutants --config .config/mutants.toml -p sw-kernel \
 		--jobs $(MUTANTS_JOBS) --jobserver-tasks $(MUTANTS_JOBSERVER_TASKS) --output "$(MUTANTS_DIR)" --colors never $(MUTANTS_ARGS)); status=$$?; \

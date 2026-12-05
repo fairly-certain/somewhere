@@ -24,7 +24,7 @@ func keyOf(t *testing.T, tc *fakeToolchain, root, rev string) HarnessKey {
 // keysOf is both keys of the checkout at root, or of rev.
 func keysOf(t *testing.T, tc *fakeToolchain, root, rev string) HarnessKeys {
 	t.Helper()
-	k, _, _, err := harnessKey(t.Context(), toolchain{run: tc}, root, rev)
+	k, _, err := harnessKey(t.Context(), toolchain{run: tc}, root, rev)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +34,7 @@ func keysOf(t *testing.T, tc *fakeToolchain, root, rev string) HarnessKeys {
 // binaryKeyOf is the working tree's binary key with the binary closure and the tree it was
 // computed from.
 func binaryKeyOf(ctx context.Context, tc *fakeToolchain, root string) (HarnessKey, []checktier.Crate, string, error) {
-	k, closure, _, err := harnessKey(ctx, toolchain{run: tc}, root, "")
+	k, closure, err := harnessKey(ctx, toolchain{run: tc}, root, "")
 	return k.Binary, closure, k.tree, err
 }
 
@@ -210,12 +210,12 @@ func TestTheKeyReadsCargoConfigurationButNotTheWrapper(t *testing.T) {
 		t.Error("a [profile] setting kept the key")
 	}
 	write("[build]\ntarget = \"x86_64-unknown-linux-musl\"\n")
-	if _, _, _, err := harnessKey(t.Context(), toolchain{run: tc}, root, ""); !errors.Is(err, errCrossBuild) {
+	if _, _, err := harnessKey(t.Context(), toolchain{run: tc}, root, ""); !errors.Is(err, errCrossBuild) {
 		t.Errorf("a build target: %v", err)
 	}
 	write("")
 	t.Setenv("CARGO_BUILD_TARGET", "x86_64-unknown-linux-musl")
-	if _, _, _, err := harnessKey(t.Context(), toolchain{run: tc}, root, ""); !errors.Is(err, errCrossBuild) {
+	if _, _, err := harnessKey(t.Context(), toolchain{run: tc}, root, ""); !errors.Is(err, errCrossBuild) {
 		t.Errorf("CARGO_BUILD_TARGET: %v", err)
 	}
 }
@@ -483,7 +483,7 @@ func TestTheProfileIsInTheKey(t *testing.T) {
 		}
 	}
 	t.Setenv(HarnessProfileEnv, "release")
-	if _, _, _, err := harnessKey(t.Context(), toolchain{run: tc}, root, ""); err == nil || !strings.Contains(err.Error(), "SOMEWHERE_HARNESS_PROFILE=release") {
+	if _, _, err := harnessKey(t.Context(), toolchain{run: tc}, root, ""); err == nil || !strings.Contains(err.Error(), "SOMEWHERE_HARNESS_PROFILE=release") {
 		t.Errorf("an unknown profile: %v", err)
 	}
 

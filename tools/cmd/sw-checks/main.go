@@ -30,6 +30,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -80,8 +81,11 @@ func run(ctx context.Context, args []string, stdin io.Reader, out io.Writer) err
 		return err
 	}
 	phase := time.Now()
-	in, mergeBase, err := collect(ctx, root, *base, tier)
+	in, mergeBase, waitRatchet, err := collect(ctx, root, *base, tier, *planOnly)
 	if err != nil {
+		if waitRatchet != nil {
+			_ = waitRatchet(io.Discard)
+		}
 		return err
 	}
 	trace.since("plan: read the change, the crates and the packages", phase)
@@ -92,6 +96,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, out io.Writer) err
 	}{{golangci, "GOLANGCI_LINT_VERSION"}, {typos, "TYPOS_VERSION"}, {astGrep, "AST_GREP_VERSION"}} {
 		if *pin.into == "" {
 			if *pin.into, err = makeVariable(root, pin.variable); err != nil {
+				if waitRatchet != nil {
+					_ = waitRatchet(io.Discard)
+				}
 				return err
 			}
 		}
@@ -108,6 +115,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, out io.Writer) err
 	}
 	in.Tools = checktier.Tools{GolangciLint: *golangci, Typos: *typos, AstGrep: *astGrep, Shellcheck: shellcheck == nil, Bun: bunPath}
 	if in.GoTimes, err = checktier.GoTimes(); err != nil {
+		if waitRatchet != nil {
+			_ = waitRatchet(io.Discard)
+		}
 		return err
 	}
 	in.FullImporters = os.Getenv(checktier.FullImportersEnv) == "1"
@@ -120,25 +130,31 @@ func run(ctx context.Context, args []string, stdin io.Reader, out io.Writer) err
 		}
 		return nil
 	}
-	if err := ratchetPreflight(ctx, tier, *planOnly, root, mergeBase, out); err != nil {
+	if waitRatchet != nil {
+		if err := waitRatchet(out); err != nil {
+			return err
+		}
+	} else if err := ratchetPreflight(ctx, tier, *planOnly, root, mergeBase, out); err != nil {
 		return err
 	}
-	// Before any build: a Linux host without the linker the Cargo configuration names would
-	// otherwise fail at the first link, deep in the compile step.
-	phase = time.Now()
-	if err := checktier.LinkerPreflight(root, runtime.GOOS, runtime.GOARCH, exec.LookPath); err != nil {
-		return err
+	if checktier.PlanNeedsRustPreflight(plan.Steps) {
+		// Before any build: a Linux host without the linker the Cargo configuration names would
+		// otherwise fail at the first link, deep in the compile step.
+		phase = time.Now()
+		if err := checktier.LinkerPreflight(root, runtime.GOOS, runtime.GOARCH, exec.LookPath); err != nil {
+			return err
+		}
+		trace.since("preflight: the linker", phase)
+		phase = time.Now()
+		// And a user-wide rustc wrapper that no longer runs would fail every Cargo step.
+		if err := checktier.WrapperPreflight(ctx, checktier.CargoHome(os.LookupEnv), os.LookupEnv, func(ctx context.Context, name string, args ...string) error {
+			_, err := output(ctx, root, name, args...)
+			return err
+		}); err != nil {
+			return err
+		}
+		trace.since("preflight: the rustc wrapper", phase)
 	}
-	trace.since("preflight: the linker", phase)
-	phase = time.Now()
-	// And a user-wide rustc wrapper that no longer runs would fail every Cargo step.
-	if err := checktier.WrapperPreflight(ctx, checktier.CargoHome(os.LookupEnv), os.LookupEnv, func(ctx context.Context, name string, args ...string) error {
-		_, err := output(ctx, root, name, args...)
-		return err
-	}); err != nil {
-		return err
-	}
-	trace.since("preflight: the rustc wrapper", phase)
 	phase = time.Now()
 	ok := execute(ctx, tier, plan.Steps, out, trace.step(execStep(root, stepWaitDelay)))
 	trace.since("steps, in all", phase)
@@ -252,12 +268,13 @@ const emptyTreeSHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 // collect reads the change, the workspace and the Go packages, and for targeted what its
 // narrowings read: the dep-info when a crate's tests/ changed, the lock and the resolve when
-// Cargo.lock changed. It also returns the resolved merge-base SHA.
-func collect(ctx context.Context, root, base string, tier checktier.Tier) (checktier.Inputs, string, error) {
+// Cargo.lock changed. It also returns the resolved merge-base SHA and an optional waiter for
+// the static-debt ratchet preflight started concurrently with metadata collection.
+func collect(ctx context.Context, root, base string, tier checktier.Tier, planOnly bool) (checktier.Inputs, string, func(io.Writer) error, error) {
 	var in checktier.Inputs
 	ref, why, err := baseRef(ctx, root, base)
 	if err != nil {
-		return in, "", err
+		return in, "", nil, err
 	}
 	var mergeBase string
 	if ref == emptyTreeSHA {
@@ -266,37 +283,70 @@ func collect(ctx context.Context, root, base string, tier checktier.Tier) (check
 	} else {
 		mergeBase, err = output(ctx, root, "git", "merge-base", "HEAD", ref)
 		if err != nil {
-			return in, "", fmt.Errorf("the merge base with %s: %w", ref, err)
+			return in, "", nil, fmt.Errorf("the merge base with %s: %w", ref, err)
 		}
 		in.Base = fmt.Sprintf("%.8s, the merge base with %s, in commits and in the working tree", mergeBase, why)
 	}
 	if in.Changed, err = changedFiles(ctx, root, mergeBase); err != nil {
-		return in, "", err
+		return in, "", nil, err
 	}
 	in.Exists = func(path string) bool {
 		info, err := os.Stat(filepath.Join(root, path))
 		return err == nil && info.Mode().IsRegular()
 	}
 	in.GOOS = runtime.GOOS
-	// cargo metadata and go list run at once. go list, the slowest command the plan reads,
-	// runs only when a changed path is under cli/: no other path can place a Go package
-	// (checktier.NeedsPackages).
-	var pkgErr error
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		if checktier.NeedsPackages(in.Changed) {
-			in.Packages, pkgErr = packages(ctx, root)
+
+	// Overlap the static-debt ratchet preflight with cargo metadata and go list so it
+	// finishes off the critical path; its output is flushed after printPlan.
+	var waitRatchet func(io.Writer) error
+	if !planOnly && mergeBase != "" && (tier == checktier.Smoke || tier == checktier.Targeted) && os.Getenv(landqueue.SkipRatchetEnv) != "1" {
+		var ratchetBuf bytes.Buffer
+		var ratchetErr error
+		ratchetDone := make(chan struct{})
+		go func() {
+			defer close(ratchetDone)
+			ratchetErr = ratchetPreflight(ctx, tier, false, root, mergeBase, &ratchetBuf)
+		}()
+		waitRatchet = func(w io.Writer) error {
+			<-ratchetDone
+			if ratchetBuf.Len() > 0 && w != nil {
+				_, _ = w.Write(ratchetBuf.Bytes())
+			}
+			return ratchetErr
 		}
-	}()
+	}
+
+	// cargo metadata (only when Rust crates or workspace files changed) and go list (only for
+	// affected Go modules, in parallel) run at once.
+	var pkgErr, crateErr error
 	var target string
-	in.Crates, target, err = crates(ctx, root)
-	<-done
-	if err != nil {
-		return in, "", err
+	var wg sync.WaitGroup
+	var mods []checktier.GoModule
+	if tier == checktier.Check {
+		mods = checktier.DirectGoModules(in.Changed)
+	} else {
+		mods = checktier.AffectedGoModules(in.Changed)
+	}
+	if len(mods) > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			in.Packages, pkgErr = packages(ctx, root, mods)
+		}()
+	}
+	if checktier.NeedsCrates(root, in.Changed) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			in.Crates, target, crateErr = crates(ctx, root)
+		}()
+	}
+	wg.Wait()
+	if crateErr != nil {
+		return in, "", waitRatchet, crateErr
 	}
 	if pkgErr != nil || tier != checktier.Targeted {
-		return in, mergeBase, pkgErr
+		return in, mergeBase, waitRatchet, pkgErr
 	}
 	if checktier.TestsChanged(in.Crates, in.Changed) {
 		in.DepInfo = depInfo(root, target, in.Crates)
@@ -304,7 +354,7 @@ func collect(ctx context.Context, root, base string, tier checktier.Tier) (check
 	if slices.Contains(in.Changed, "Cargo.lock") {
 		in.Lock, in.LockWhy = lockChange(ctx, root, mergeBase)
 	}
-	return in, mergeBase, nil
+	return in, mergeBase, waitRatchet, nil
 }
 
 // depInfo reads every dep-info file of the debug build units under target, by package and
@@ -379,13 +429,24 @@ func lockChange(ctx context.Context, root, mergeBase string) (*checktier.LockCha
 // working tree, untracked files included, sorted. A rename is its two paths, the old and the
 // new (--no-renames): a document moved out of the embedded assets changes the assets.
 func changedFiles(ctx context.Context, root, mergeBase string) ([]string, error) {
-	diff, err := output(ctx, root, "git", "diff", "--no-renames", "--name-only", mergeBase)
-	if err != nil {
-		return nil, err
+	var diff, untracked string
+	var diffErr, untrackedErr error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		diff, diffErr = output(ctx, root, "git", "diff", "--no-renames", "--name-only", mergeBase)
+	}()
+	go func() {
+		defer wg.Done()
+		untracked, untrackedErr = output(ctx, root, "git", "ls-files", "--others", "--exclude-standard")
+	}()
+	wg.Wait()
+	if diffErr != nil {
+		return nil, diffErr
 	}
-	untracked, err := output(ctx, root, "git", "ls-files", "--others", "--exclude-standard")
-	if err != nil {
-		return nil, err
+	if untrackedErr != nil {
+		return nil, untrackedErr
 	}
 	var changed []string
 	seen := map[string]bool{}
@@ -445,37 +506,59 @@ func crates(ctx context.Context, root string) ([]checktier.Crate, string, error)
 	return crates, meta.TargetDirectory, err
 }
 
-// packages reads every Go module's packages from go list.
-func packages(ctx context.Context, root string) ([]checktier.Package, error) {
-	var out []checktier.Package
-	for _, mod := range checktier.GoModules {
-		text, err := output(ctx, filepath.Join(root, filepath.FromSlash(mod.Dir)), "go", "list", "-e", "-json=ImportPath,Dir,Imports,TestImports,XTestImports,Deps", "./...")
+// packages reads the given Go modules' packages concurrently from go list, returning them in
+// deterministic module order.
+func packages(ctx context.Context, root string, mods []checktier.GoModule) ([]checktier.Package, error) {
+	results := make([][]checktier.Package, len(mods))
+	errs := make([]error, len(mods))
+	var wg sync.WaitGroup
+	for i, mod := range mods {
+		wg.Add(1)
+		go func(idx int, m checktier.GoModule) {
+			defer wg.Done()
+			text, err := output(ctx, filepath.Join(root, filepath.FromSlash(m.Dir)), "go", "list", "-e", "-json=ImportPath,Dir,Imports,TestImports,XTestImports,Deps", "./...")
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			var modPkgs []checktier.Package
+			decoder := json.NewDecoder(strings.NewReader(text))
+			for decoder.More() {
+				var p struct {
+					ImportPath   string   `json:"ImportPath"`
+					Dir          string   `json:"Dir"`
+					Imports      []string `json:"Imports"`
+					TestImports  []string `json:"TestImports"`
+					XTestImports []string `json:"XTestImports"`
+					Deps         []string `json:"Deps"`
+				}
+				if err := decoder.Decode(&p); err != nil {
+					errs[idx] = fmt.Errorf("go list (%s): %w", m.Dir, err)
+					return
+				}
+				dir, err := filepath.Rel(root, p.Dir)
+				if err != nil {
+					errs[idx] = err
+					return
+				}
+				modPkgs = append(modPkgs, checktier.Package{
+					Path: p.ImportPath, Dir: filepath.ToSlash(dir),
+					Imports: append(append(p.Imports, p.TestImports...), p.XTestImports...),
+					Deps:    p.Deps,
+				})
+			}
+			results[idx] = modPkgs
+		}(i, mod)
+	}
+	wg.Wait()
+	for _, err := range errs {
 		if err != nil {
 			return nil, err
 		}
-		decoder := json.NewDecoder(strings.NewReader(text))
-		for decoder.More() {
-			var p struct {
-				ImportPath   string   `json:"ImportPath"`
-				Dir          string   `json:"Dir"`
-				Imports      []string `json:"Imports"`
-				TestImports  []string `json:"TestImports"`
-				XTestImports []string `json:"XTestImports"`
-				Deps         []string `json:"Deps"`
-			}
-			if err := decoder.Decode(&p); err != nil {
-				return nil, fmt.Errorf("go list (%s): %w", mod.Dir, err)
-			}
-			dir, err := filepath.Rel(root, p.Dir)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, checktier.Package{
-				Path: p.ImportPath, Dir: filepath.ToSlash(dir),
-				Imports: append(append(p.Imports, p.TestImports...), p.XTestImports...),
-				Deps:    p.Deps,
-			})
-		}
+	}
+	var out []checktier.Package
+	for _, modPkgs := range results {
+		out = append(out, modPkgs...)
 	}
 	return out, nil
 }

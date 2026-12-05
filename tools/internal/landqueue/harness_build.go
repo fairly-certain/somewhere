@@ -378,17 +378,21 @@ func (h harnessRun) harness(ctx context.Context, dir string) error {
 	if err != nil {
 		return err
 	}
-	keys, closure, target, err := harnessKey(ctx, h.t, root, "")
+	snap, err := loadHarnessHostSnapshot(ctx, h.t, root)
 	if err != nil {
 		return err
 	}
-	head, _, _, err := harnessKey(ctx, h.t, root, "HEAD")
+	keys, closure, err := harnessKeyWithSnapshot(ctx, root, "", snap)
+	if err != nil {
+		return err
+	}
+	head, _, err := harnessKeyWithSnapshot(ctx, root, "HEAD", snap)
 	if err != nil {
 		return err
 	}
 	key := keys.Binary
 	clean := head.Binary.Hex == key.Hex
-	b := harnessBuilder{run: h.t.run, root: root, target: target, key: key, tree: keys.tree, closure: closure, out: h.out, from: "the checkout " + root}
+	b := harnessBuilder{run: h.t.run, root: root, target: snap.target, key: key, tree: keys.tree, closure: closure, out: h.out, from: "the checkout " + root}
 	for range 2 {
 		found, release, ok, err := h.cache.use(ctx, key.Hex)
 		if err != nil {
@@ -420,7 +424,7 @@ func (h harnessRun) harness(ctx context.Context, dir string) error {
 			}
 			// A checkout edited during the build may have built from the edit: store only
 			// when it still has HEAD's key.
-			again, _, _, err := harnessKey(ctx, h.t, root, "")
+			again, _, err := harnessKey(ctx, h.t, root, "")
 			if err != nil {
 				return "", nil, err
 			}
@@ -457,7 +461,7 @@ func (h harnessRun) tests(ctx context.Context, b harnessBuilder, root string, ke
 		h.cache.say("the checkout has changes the harness's tests read: their pass is not recorded")
 		return nil
 	}
-	again, _, _, err := harnessKey(ctx, h.t, root, "")
+	again, _, err := harnessKey(ctx, h.t, root, "")
 	if err != nil {
 		return err
 	}
@@ -476,10 +480,14 @@ func CheckoutKeys(ctx context.Context, dir string) (working, head HarnessKeys, e
 		return working, head, err
 	}
 	t := toolchain{run: runner.ExecRunner{}}
-	if working, _, _, err = harnessKey(ctx, t, root, ""); err != nil {
+	snap, err := loadHarnessHostSnapshot(ctx, t, root)
+	if err != nil {
 		return working, head, err
 	}
-	head, _, _, err = harnessKey(ctx, t, root, "HEAD")
+	if working, _, err = harnessKeyWithSnapshot(ctx, root, "", snap); err != nil {
+		return working, head, err
+	}
+	head, _, err = harnessKeyWithSnapshot(ctx, root, "HEAD", snap)
 	return working, head, err
 }
 
@@ -531,7 +539,7 @@ func (c *HarnessCache) populate(ctx context.Context, t toolchain, dir, commit st
 	if err != nil {
 		return finish(err)
 	}
-	keys, closure, _, err := harnessKey(ctx, t, src, commit)
+	keys, closure, err := harnessKey(ctx, t, src, commit)
 	if err != nil {
 		return finish(err)
 	}
