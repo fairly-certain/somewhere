@@ -57,7 +57,7 @@ func appleSSHProxy(ctx context.Context, access daemonAccess, name string, input 
 		return operationFailureError(op)
 	}
 
-	address := addressFromOperation(op)
+	address := addressFromOperation(ctx, access.client, op)
 	if net.ParseIP(address) == nil {
 		view, viewErr := access.machines(ctx)
 		if viewErr != nil {
@@ -76,7 +76,8 @@ func appleSSHProxy(ctx context.Context, access daemonAccess, name string, input 
 	return proxyTCP(ctx, net.JoinHostPort(address, "22"), name, input, output)
 }
 
-func addressFromOperation(op contract.Operation) string {
+func addressFromOperation(ctx context.Context, client daemonClient, op contract.Operation) string {
+	op, _, _ = client.hydrateOutputPointer(ctx, op)
 	if op.Result == nil {
 		return ""
 	}

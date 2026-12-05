@@ -16,7 +16,7 @@ func TestCheckpointResultsRenderAndRefusalsCarryTheirReason(t *testing.T) {
 			"copies": []any{map[string]any{"machine": "a", "state": "running", "identity": map[string]any{"machine_id": "1f"}}}},
 	}
 	op := contract.Operation{State: contract.OperationStateSucceeded, Result: &result}
-	fork, err := checkpointResult(op, "fork")
+	fork, err := checkpointResult(t.Context(), daemonClient{}, op, "fork")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +31,7 @@ func TestCheckpointResultsRenderAndRefusalsCarryTheirReason(t *testing.T) {
 	}
 	refused := map[string]any{"error": map[string]any{"code": "failed", "reason": "SW_CHECKPOINT_PINNED", "message": "nothing was removed"}}
 	failed := contract.Operation{ID: "op_2", State: contract.OperationStateFailed, Result: &refused}
-	if _, err := checkpointResult(failed, "retire"); err == nil || !strings.Contains(err.Error(), "SW_CHECKPOINT_PINNED") || !strings.Contains(err.Error(), "op_2") {
+	if _, err := checkpointResult(t.Context(), daemonClient{}, failed, "retire"); err == nil || !strings.Contains(err.Error(), "SW_CHECKPOINT_PINNED") || !strings.Contains(err.Error(), "op_2") {
 		t.Fatalf("want the pinned refusal naming op_2, got %v", err)
 	}
 }

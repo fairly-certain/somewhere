@@ -360,6 +360,7 @@ func followOperationLogs(ctx context.Context, cmd *cobra.Command, options *globa
 		return refusedAt(err)
 	}
 	if !follow {
+		op, _, _ = client.hydrateOutputPointer(ctx, op)
 		lines := []string{fmt.Sprintf("%s | %s (%s)", op.ID, op.Capability, op.State)}
 		if op.Result != nil {
 			if encoded, err := json.Marshal(*op.Result); err == nil {

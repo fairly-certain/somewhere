@@ -148,12 +148,12 @@ func newIngressShareCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 				if len(cleanedDest) > 0 {
 					arguments["revoke_destinations"] = cleanedDest
 				}
-				settled, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressForkShare, key, noWait, arguments)
+				settled, client, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressForkShare, key, noWait, arguments)
 				if err != nil || done {
 					return err
 				}
 				var res ingressForkShareResult
-				if err := decodeIngressResult(settled, &res); err != nil {
+				if err := decodeIngressResult(cmd.Context(), client, settled, &res); err != nil {
 					return err
 				}
 				if structured(options.format) {
@@ -162,12 +162,12 @@ func newIngressShareCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 				return renderIngressForkShare(cmd.OutOrStdout(), res)
 			}
 
-			settled, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressShare, key, noWait, arguments)
+			settled, client, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressShare, key, noWait, arguments)
 			if err != nil || done {
 				return err
 			}
 			var res ingressShareResult
-			if err := decodeIngressResult(settled, &res); err != nil {
+			if err := decodeIngressResult(cmd.Context(), client, settled, &res); err != nil {
 				return err
 			}
 			if structured(options.format) {
@@ -210,14 +210,14 @@ func newIngressRevokeCommand(options *globalOptions, daemon daemonPaths) *cobra.
 			if shareID == "" {
 				return printRefusal(cmd, options.format, clierror.New("SW_INTENT_ARGUMENTS", "share_id must not be empty"))
 			}
-			settled, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressRevoke, key, noWait, map[string]any{
+			settled, client, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressRevoke, key, noWait, map[string]any{
 				"share_id": shareID,
 			})
 			if err != nil || done {
 				return err
 			}
 			var res ingressRevokeResult
-			if err := decodeIngressResult(settled, &res); err != nil {
+			if err := decodeIngressResult(cmd.Context(), client, settled, &res); err != nil {
 				return err
 			}
 			if structured(options.format) {

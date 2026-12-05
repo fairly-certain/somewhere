@@ -99,7 +99,7 @@ func newIngressPersonaCommand(options *globalOptions, daemon daemonPaths) *cobra
 			if err != nil {
 				return printRefusal(cmd, options.format, err)
 			}
-			settled, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressPersonaSet, key, noWait, map[string]any{
+			settled, client, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressPersonaSet, key, noWait, map[string]any{
 				"machine":     machine,
 				"persona":     persona,
 				"ttl_seconds": ttlSeconds,
@@ -108,7 +108,7 @@ func newIngressPersonaCommand(options *globalOptions, daemon daemonPaths) *cobra
 				return err
 			}
 			var res ingressPersonaSetResult
-			if err := decodeIngressResult(settled, &res); err != nil {
+			if err := decodeIngressResult(cmd.Context(), client, settled, &res); err != nil {
 				return err
 			}
 			if structured(options.format) {
@@ -142,14 +142,14 @@ func newIngressPersonaClearCommand(options *globalOptions, daemon daemonPaths) *
 			if machine == "" {
 				return printRefusal(cmd, options.format, clierror.New("SW_INTENT_ARGUMENTS", "machine name must not be empty"))
 			}
-			settled, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressPersonaClear, key, noWait, map[string]any{
+			settled, client, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressPersonaClear, key, noWait, map[string]any{
 				"machine": machine,
 			})
 			if err != nil || done {
 				return err
 			}
 			var res ingressPersonaClearResult
-			if err := decodeIngressResult(settled, &res); err != nil {
+			if err := decodeIngressResult(cmd.Context(), client, settled, &res); err != nil {
 				return err
 			}
 			if structured(options.format) {
@@ -184,12 +184,12 @@ func newIngressPersonasCommand(options *globalOptions, daemon daemonPaths) *cobr
 			streamsAnnotation:        "true",
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			settled, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressPersonasObserve, key, noWait, map[string]any{})
+			settled, client, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressPersonasObserve, key, noWait, map[string]any{})
 			if err != nil || done {
 				return err
 			}
 			var res ingressPersonasObserved
-			if err := decodeIngressResult(settled, &res); err != nil {
+			if err := decodeIngressResult(cmd.Context(), client, settled, &res); err != nil {
 				return err
 			}
 			if structured(options.format) {

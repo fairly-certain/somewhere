@@ -553,7 +553,7 @@ func dispatchDurableOffloadRun(
 		return printRefusal(cmd, options.format, refusedAt(err))
 	}
 	if terminal(op.State) && op.State != contract.OperationStateSucceeded {
-		return printRefusal(cmd, options.format, operationFailureErrorWithExitCode(op))
+		return printRefusal(cmd, options.format, operationFailureErrorWithExitCode(cmd.Context(), access.client, op))
 	}
 
 	if flags.detach {
@@ -585,7 +585,7 @@ func dispatchDurableOffloadRun(
 		}
 	}
 	if settled.State != contract.OperationStateSucceeded {
-		return printRefusal(cmd, options.format, operationFailureErrorWithExitCode(settled))
+		return printRefusal(cmd, options.format, operationFailureErrorWithExitCode(cmd.Context(), access.client, settled))
 	}
 
 	// A retained run output that lost `decision` inline is read back from its evidence;
@@ -593,7 +593,7 @@ func dispatchDurableOffloadRun(
 	settled, _ = access.client.hydrateOperation(cmd.Context(), settled, "decision")
 
 	var out offloadRunResult
-	_ = settledFlatResult(settled, &out)
+	_ = settledFlatResult(cmd.Context(), access.client, settled, &out)
 
 	scope := "isolated (only declared artifacts returned)"
 	localInplace := false

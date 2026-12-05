@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -85,7 +86,7 @@ func (v *vpnOptions) connectThroughDaemon(cmd *cobra.Command, daemon daemonPaths
 	if err != nil {
 		return contract.VPNStatus{}, err
 	}
-	return vpnSettled(settled)
+	return vpnSettled(ctx, client, settled)
 }
 
 // connectProfileThroughDaemon connects one named multi-VPN profile via swd's
@@ -169,7 +170,8 @@ func (v *vpnOptions) answerAsk(cmd *cobra.Command, client daemonClient, op contr
 
 // vpnSettled is a settled vpn.connect.v1 Operation's VPN status, or the failure it ended
 // with, carrying the contract code apps act on.
-func vpnSettled(op contract.Operation) (contract.VPNStatus, error) {
+func vpnSettled(ctx context.Context, client daemonClient, op contract.Operation) (contract.VPNStatus, error) {
+	op, _, _ = client.hydrateOutputPointer(ctx, op)
 	var result struct {
 		Machine json.RawMessage       `json:"machine"`
 		Error   *contract.ErrorDetail `json:"error"`

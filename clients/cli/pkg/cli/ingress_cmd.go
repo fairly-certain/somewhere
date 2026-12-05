@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -505,7 +506,7 @@ func newIngressPinCommand(options *globalOptions, daemon daemonPaths) *cobra.Com
 			if port < 1024 || port > 65535 {
 				return printRefusal(cmd, options.format, clierror.New("SW_INGRESS_PORT_INVALID", fmt.Sprintf("port %d must be between 1024 and 65535", port)))
 			}
-			settled, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressPin, key, noWait, map[string]any{
+			settled, client, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressPin, key, noWait, map[string]any{
 				"machine": strings.TrimSpace(args[0]),
 				"port":    port,
 				"force":   force,
@@ -514,7 +515,7 @@ func newIngressPinCommand(options *globalOptions, daemon daemonPaths) *cobra.Com
 				return err
 			}
 			var res ingressPinResult
-			if err := decodeIngressResult(settled, &res); err != nil {
+			if err := decodeIngressResult(cmd.Context(), client, settled, &res); err != nil {
 				return err
 			}
 			if structured(options.format) {
@@ -561,14 +562,14 @@ func newIngressUnpinCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 			if resolvedPort < 1024 || resolvedPort > 65535 {
 				return printRefusal(cmd, options.format, clierror.New("SW_INGRESS_PORT_INVALID", fmt.Sprintf("port %d must be between 1024 and 65535", resolvedPort)))
 			}
-			settled, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressUnpin, key, noWait, map[string]any{
+			settled, client, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressUnpin, key, noWait, map[string]any{
 				"port": resolvedPort,
 			})
 			if err != nil || done {
 				return err
 			}
 			var res ingressUnpinResult
-			if err := decodeIngressResult(settled, &res); err != nil {
+			if err := decodeIngressResult(cmd.Context(), client, settled, &res); err != nil {
 				return err
 			}
 			if structured(options.format) {
@@ -584,14 +585,14 @@ func newIngressUnpinCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 }
 
 func runIngressStatus(cmd *cobra.Command, options *globalOptions, daemon daemonPaths, reread bool, key string, noWait bool) error {
-	settled, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressObserve, key, noWait, map[string]any{
+	settled, client, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressObserve, key, noWait, map[string]any{
 		"reread": reread,
 	})
 	if err != nil || done {
 		return err
 	}
 	var res ingressObserved
-	if err := decodeIngressResult(settled, &res); err != nil {
+	if err := decodeIngressResult(cmd.Context(), client, settled, &res); err != nil {
 		return err
 	}
 	if structured(options.format) {
@@ -609,27 +610,27 @@ func submitAndFollowIngress(
 	capName, key string,
 	noWait bool,
 	arguments map[string]any,
-) (contract.Operation, bool, error) {
+) (contract.Operation, daemonClient, bool, error) {
 	explicit := key != ""
 	if explicit && !intentKeyPattern.MatchString(key) {
-		return contract.Operation{}, false, printRefusal(cmd, options.format, clierror.New("SW_INTENT_KEY", "--key takes 1 to 128 letters, digits, dots, dashes and underscores, starting with a letter or digit"))
+		return contract.Operation{}, daemonClient{}, false, printRefusal(cmd, options.format, clierror.New("SW_INTENT_KEY", "--key takes 1 to 128 letters, digits, dots, dashes and underscores, starting with a letter or digit"))
 	}
 	if !explicit {
 		var err error
 		if key, err = newIntentKey(); err != nil {
-			return contract.Operation{}, false, err
+			return contract.Operation{}, daemonClient{}, false, err
 		}
 	}
 	access, err := daemon.open(cmd)
 	if err != nil {
-		return contract.Operation{}, false, printRefusal(cmd, options.format, err)
+		return contract.Operation{}, daemonClient{}, false, printRefusal(cmd, options.format, err)
 	}
 	if capName != capabilityIngressObserve && capName != capabilityIngressPersonasObserve {
 		access = access.withWriteIntent()
 	}
 	op, accepted, authority, err := access.submitRoot(cmd.Context(), capName, key, explicit, arguments)
 	if err != nil {
-		return contract.Operation{}, false, printRefusal(cmd, options.format, refusedAt(err))
+		return contract.Operation{}, daemonClient{}, false, printRefusal(cmd, options.format, refusedAt(err))
 	}
 	if options.format != output.Quiet {
 		verb := "Accepted"
@@ -640,9 +641,9 @@ func submitAndFollowIngress(
 	}
 	if noWait {
 		if options.format == output.Quiet {
-			return op, true, nil
+			return op, access.client, true, nil
 		}
-		return op, true, renderOperation(cmd, options, op)
+		return op, access.client, true, renderOperation(cmd, options, op)
 	}
 	settled, err := followWithTwoStageInterrupt(
 		cmd.Context(),
@@ -659,18 +660,19 @@ func submitAndFollowIngress(
 		},
 	)
 	if err != nil {
-		return contract.Operation{}, false, printRefusal(cmd, options.format, refusedAt(err))
+		return contract.Operation{}, daemonClient{}, false, printRefusal(cmd, options.format, refusedAt(err))
 	}
 	if settled.State != contract.OperationStateSucceeded {
-		return contract.Operation{}, false, printRefusal(cmd, options.format, operationFailureError(settled))
+		return contract.Operation{}, daemonClient{}, false, printRefusal(cmd, options.format, operationFailureError(settled))
 	}
 	if options.format == output.Quiet || options.format == output.JSONL {
-		return settled, true, nil
+		return settled, access.client, true, nil
 	}
-	return settled, false, nil
+	return settled, access.client, false, nil
 }
 
-func decodeIngressResult(op contract.Operation, out any) error {
+func decodeIngressResult(ctx context.Context, client daemonClient, op contract.Operation, out any) error {
+	op, _, _ = client.hydrateOutputPointer(ctx, op)
 	if op.Result == nil {
 		return clierror.New("SW_INGRESS_FAILED", fmt.Sprintf("operation %s settled without a result payload", op.ID)).WithOperation(op.ID)
 	}

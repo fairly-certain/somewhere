@@ -115,11 +115,11 @@ func submitSecretOp(cmd *cobra.Command, daemon daemonPaths, capName string, args
 	return withVerbOutput(hydrated), nil
 }
 
-func decodeOpResult(op contract.Operation, dst any) error {
-	if op.Result == nil {
+func decodeOpResult(result *map[string]any, dst any) error {
+	if result == nil {
 		return nil
 	}
-	raw, err := json.Marshal(*op.Result)
+	raw, err := json.Marshal(*result)
 	if err != nil {
 		return err
 	}
@@ -154,7 +154,7 @@ func newSecretsProvidersCommand(options *globalOptions, daemon daemonPaths) *cob
 				return err
 			}
 			var res secretProvidersResult
-			if err := decodeOpResult(op, &res); err != nil {
+			if err := decodeOpResult(op.Result, &res); err != nil {
 				return err
 			}
 			if options.format == output.Quiet {
@@ -284,7 +284,7 @@ func newSecretsProviderItemsCommand(options *globalOptions, daemon daemonPaths) 
 				return err
 			}
 			var res secretProviderItemsResult
-			if err := decodeOpResult(op, &res); err != nil {
+			if err := decodeOpResult(op.Result, &res); err != nil {
 				return err
 			}
 			if structured(options.format) {
@@ -327,7 +327,7 @@ func newSecretsBindingsCommand(options *globalOptions, daemon daemonPaths) *cobr
 				return err
 			}
 			var res secretBindingsResult
-			if err := decodeOpResult(op, &res); err != nil {
+			if err := decodeOpResult(op.Result, &res); err != nil {
 				return err
 			}
 			if options.format == output.Quiet {
@@ -443,7 +443,7 @@ func newSecretsUnbindCommand(options *globalOptions, daemon daemonPaths) *cobra.
 			var res struct {
 				Removed bool `json:"removed"`
 			}
-			if decodeOpResult(op, &res) == nil && !res.Removed {
+			if decodeOpResult(op.Result, &res) == nil && !res.Removed {
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Secret binding %s was not configured\n", positional[0])
 				return nil
 			}
@@ -468,7 +468,7 @@ func newSecretsTestCommand(options *globalOptions, daemon daemonPaths) *cobra.Co
 				return err
 			}
 			var res secretTestResult
-			if err := decodeOpResult(op, &res); err != nil {
+			if err := decodeOpResult(op.Result, &res); err != nil {
 				return err
 			}
 			if options.format == output.Quiet {
@@ -528,7 +528,7 @@ func newSecretsRunCommand(options *globalOptions, daemon daemonPaths) *cobra.Com
 				return err
 			}
 			var res secretRunResult
-			if err := decodeOpResult(op, &res); err != nil {
+			if err := decodeOpResult(op.Result, &res); err != nil {
 				return err
 			}
 			if structured(options.format) {
@@ -560,7 +560,7 @@ func newSecretsOperation(options *globalOptions, daemon daemonPaths, use, short,
 			return err
 		}
 		var status secretsStatus
-		if err := decodeOpResult(op, &status); err != nil {
+		if err := decodeOpResult(op.Result, &status); err != nil {
 			return err
 		}
 		var operationErr error

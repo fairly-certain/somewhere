@@ -251,7 +251,7 @@ func executeOffloadRun(cmd *cobra.Command, daemon daemonPaths, r runner.Runner, 
 		}
 		settled, _ = access.client.hydrateOperation(cmd.Context(), settled, "decision")
 		var out offloadRunResult
-		if err := settledFlatResult(settled, &out); err != nil {
+		if err := settledFlatResult(cmd.Context(), access.client, settled, &out); err != nil {
 			return offloadRunResult{}, err
 		}
 		if out.Decision != "local" {

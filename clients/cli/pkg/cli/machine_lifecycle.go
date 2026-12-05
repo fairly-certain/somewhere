@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -274,7 +275,7 @@ func runLifecycle(cmd *cobra.Command, options *globalOptions, daemon daemonPaths
 		}
 		return refusedAt(err)
 	}
-	result, err := lifecycleResult(settled)
+	result, err := lifecycleResult(ctx, access.client, settled)
 	if err != nil {
 		if options.format != output.JSONL {
 			return printRefusal(cmd, options.format, err)
@@ -298,7 +299,11 @@ func runLifecycle(cmd *cobra.Command, options *globalOptions, daemon daemonPaths
 	return nil
 }
 
-func lifecycleResult(op contract.Operation) (cliLifecycleResult, error) {
+func lifecycleResult(ctx context.Context, client daemonClient, op contract.Operation) (cliLifecycleResult, error) {
+	op, err := client.hydrateOperation(ctx, op, "machine")
+	if err != nil {
+		return cliLifecycleResult{}, err
+	}
 	var settled struct {
 		Machine struct {
 			Result cliLifecycleResult `json:"result"`

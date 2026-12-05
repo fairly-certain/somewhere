@@ -169,32 +169,11 @@ func stringValues(expr ast.Expr, consts map[string][]string) []string {
 // Operation first (see TestCLIOpResultReadsHydrateSpilledArtifacts). Lower or delete an entry
 // when its function hydrates before it reads.
 var knownUnhydratedOpResultReads = map[string]int{
-	"apple_ssh.go:addressFromOperation":                  2,
-	"daemon_terminal.go:ensureDaemonMachine":             2,
-	"dashboard_workbench.go:daemonWorkbench.Setup":       2,
-	"fleet.go:actionResult":                              2,
-	"fs_workspace.go:patchProblemCode":                   2,
-	"host_mirror.go:submitSimpleOperation":               1,
-	"ingress_cmd.go:decodeIngressResult":                 2,
-	"logs.go:followOperationLogs":                        2,
-	"machine_checkpoint.go:checkpointResult":             2,
-	"machine_checkpoint.go:runCheckpointCreate":          2,
-	"machine_destroy.go:submitDaemonDelete":              2,
-	"machine_facts.go:runCapability":                     2,
-	"machine_idle.go:newMachineResize":                   2,
-	"machine_lifecycle.go:lifecycleResult":               2,
-	"observed.go:settledResult":                          2,
-	"offload.go:settledFlatResult":                       2,
-	"provider_registry.go:invokeModuleUpgrade":           2,
-	"registry_render.go:operationFailureError":           2,
-	"registry_render.go:renderDynamicResult":             3,
-	"run_artifacts.go:operationFailureErrorWithExitCode": 2,
-	"run_artifacts.go:verifyRunArtifactsWithOptions":     2,
-	"secrets.go:decodeOpResult":                          2,
-	"vpn_daemon.go:vpnSettled":                           2,
-	"vpn_rules.go:vpnOptions.changeRule":                 1,
-	"vpn_setup_daemon.go:printSetup":                     2,
-	"vpn_switch.go:vpnOptions.turnSwitch":                1,
+	"fleet.go:actionResult":                          2,
+	"machine_destroy.go:submitDaemonDelete":          2,
+	"observed.go:settledResult":                      2,
+	"registry_render.go:operationFailureError":       2,
+	"run_artifacts.go:verifyRunArtifactsWithOptions": 2,
 }
 
 // The functions of clients/cli/pkg/cli that make a spilled Result whole, each by its name,
@@ -205,10 +184,10 @@ var (
 	hydratingHelpers = []string{"daemonClient.hydrateOperation", "daemonClient.hydrateOutputPointer", "daemonClient.settled", "withVerbOutput", "hydrateExecResult"}
 	// hydratedOpProducers answer an Operation whose Result is whole: a read of a variable
 	// whose last write before it is from one of them is a hydrated read (resultFlow.covered).
-	hydratedOpProducers = []string{"daemonClient.hydrateOperation", "daemonClient.hydrateOutputPointer", "daemonClient.settled", "withVerbOutput", "submitSecretOp", "submitAndFollowUp", "daemonClient.followAnsweringPlan", "followWithTwoStageInterrupt", "daemonAccess.submitRoot", "daemonClient.follow"}
+	hydratedOpProducers = []string{"daemonClient.hydrateOperation", "daemonClient.hydrateOutputPointer", "daemonClient.settled", "withVerbOutput", "submitSecretOp", "submitAndFollowUp", "daemonClient.followAnsweringPlan", "followWithApproval", "followWrite", "followWithTwoStageInterrupt", "daemonAccess.submitRoot", "daemonClient.follow"}
 	// hydratingConsumers take a raw Result and hydrate it themselves, each with the index of
 	// the argument that is the Result: passing Result straight there is a hydrated read.
-	hydratingConsumers = map[string]int{"decodeWorkspaceResult": 2, "decodePartialRunOutput": 2}
+	hydratingConsumers = map[string]int{"decodeWorkspaceResult": 2, "decodePartialRunOutput": 2, "decodeOpResult": 0}
 )
 
 // TestCLIOpResultReadsHydrateSpilledArtifacts refuses a new read of a contract.Operation's
@@ -259,7 +238,7 @@ func TestCLIOpResultReadsHydrateSpilledArtifacts(t *testing.T) {
 	}
 	for _, problem := range ratchetProblems("knownUnhydratedOpResultReads", knownUnhydratedOpResultReads, found, where,
 		"swd spills an output past its inline budget into an evidence artifact, so a raw Result may hold none of the verb's fields (F205): "+
-			"hydrate first with `op, err = access.client.hydrateOperation(ctx, capName, op)` (or withVerbOutput), "+
+			"hydrate first with `op, err = access.client.hydrateOperation(ctx, op)` (or withVerbOutput), "+
 			"or decode through decodeWorkspaceResult") {
 		t.Error(problem)
 	}

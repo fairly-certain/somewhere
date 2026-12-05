@@ -132,12 +132,12 @@ func newIngressGrantCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 				arguments["persona"] = trimmedPersona
 			}
 
-			settled, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressGrant, key, noWait, arguments)
+			settled, client, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressGrant, key, noWait, arguments)
 			if err != nil || done {
 				return err
 			}
 			var res ingressGrantResult
-			if err := decodeIngressResult(settled, &res); err != nil {
+			if err := decodeIngressResult(cmd.Context(), client, settled, &res); err != nil {
 				return err
 			}
 			res.RedeemURL = buildIngressGrantRedeemURL(res.Grant, res.RedeemPath, res.Token)
@@ -207,14 +207,14 @@ func newIngressGrantRevokeCommand(options *globalOptions, daemon daemonPaths) *c
 			if grantID == "" {
 				return printRefusal(cmd, options.format, clierror.New("SW_INTENT_ARGUMENTS", "grant_id must not be empty"))
 			}
-			settled, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressGrantRevoke, key, noWait, map[string]any{
+			settled, client, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressGrantRevoke, key, noWait, map[string]any{
 				"grant_id": grantID,
 			})
 			if err != nil || done {
 				return err
 			}
 			var res ingressGrantRevokeResult
-			if err := decodeIngressResult(settled, &res); err != nil {
+			if err := decodeIngressResult(cmd.Context(), client, settled, &res); err != nil {
 				return err
 			}
 			if structured(options.format) {

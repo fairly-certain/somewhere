@@ -94,7 +94,7 @@ func runDynamicCapability(cmd *cobra.Command, options *globalOptions, daemon dae
 			return err
 		}
 	}
-	return renderDynamicResult(cmd.OutOrStdout(), options.noColor, settled, columns)
+	return renderDynamicResult(cmd.Context(), access.client, cmd.OutOrStdout(), options.noColor, settled, columns)
 }
 
 func sendDynamicCancel(client daemonClient, opID string, errOut io.Writer) {
@@ -229,7 +229,8 @@ func operationFailureError(op contract.Operation) error {
 		WithOperation(op.ID)
 }
 
-func renderDynamicResult(w io.Writer, noColor bool, op contract.Operation, columns []string) error {
+func renderDynamicResult(ctx context.Context, client daemonClient, w io.Writer, noColor bool, op contract.Operation, columns []string) error {
+	op, _, _ = client.hydrateOutputPointer(ctx, op)
 	if op.Result == nil || len(*op.Result) == 0 {
 		_, err := fmt.Fprintf(w, "%s\t%s\t%s\n", op.ID, op.Capability, op.State)
 		return err

@@ -687,7 +687,7 @@ func workspacePatch(cmd *cobra.Command, access daemonAccess, args map[string]any
 		return fsPatchOutput{}, refusedAt(err)
 	}
 	if settled.State != contract.OperationStateSucceeded {
-		return fsPatchOutput{}, patchFailure(settled, operationFailureError(settled))
+		return fsPatchOutput{}, patchFailure(ctx, access.client, settled, operationFailureError(settled))
 	}
 	var out fsPatchOutput
 	if err := decodeWorkspaceResult(ctx, access.client, settled.Result, capability.WorkspacePatchV1, &out); err != nil {
@@ -726,12 +726,12 @@ func patchNotAppliedError(out fsPatchOutput) error {
 // patchFailure keeps the exit codes forge fs patch always had: 2 for target_not_found
 // and 3 for ambiguous_match, derived strictly from structured/typed patch problem codes
 // rather than substring scans over filenames or arbitrary error text.
-func patchFailure(settled contract.Operation, err error) error {
+func patchFailure(ctx context.Context, client daemonClient, settled contract.Operation, err error) error {
 	var typed *clierror.Error
 	if !errors.As(err, &typed) {
 		return err
 	}
-	if exitCode := patchProblemExitCode(patchProblemCode(settled, typed)); exitCode != 0 {
+	if exitCode := patchProblemExitCode(patchProblemCode(ctx, client, settled, typed)); exitCode != 0 {
 		return typed.WithExitCode(exitCode)
 	}
 	return typed
@@ -748,7 +748,8 @@ func patchProblemExitCode(code string) int {
 	}
 }
 
-func patchProblemCode(settled contract.Operation, typed *clierror.Error) string {
+func patchProblemCode(ctx context.Context, client daemonClient, settled contract.Operation, typed *clierror.Error) string {
+	settled, _, _ = client.hydrateOutputPointer(ctx, settled)
 	if settled.Result != nil {
 		res := *settled.Result
 		if prob, ok := res["problem"].(map[string]any); ok {

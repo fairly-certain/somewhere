@@ -172,7 +172,7 @@ func callComputeAdvise(cmd *cobra.Command, daemon daemonPaths, req offloadAdvise
 		return offloadAdvice{}, refusedAt(err)
 	}
 	var advice offloadAdvice
-	if err := settledFlatResult(settled, &advice); err != nil {
+	if err := settledFlatResult(cmd.Context(), access.client, settled, &advice); err != nil {
 		return offloadAdvice{}, err
 	}
 	return advice, nil
@@ -180,7 +180,8 @@ func callComputeAdvise(cmd *cobra.Command, daemon daemonPaths, req offloadAdvise
 
 // settledFlatResult decodes a settled Operation whose receipt output is flattened
 // directly at the top level of op.Result.
-func settledFlatResult(op contract.Operation, into any) error {
+func settledFlatResult(ctx context.Context, client daemonClient, op contract.Operation, into any) error {
+	op, _, _ = client.hydrateOutputPointer(ctx, op)
 	var data []byte
 	var result struct {
 		Error *contract.ErrorDetail `json:"error"`

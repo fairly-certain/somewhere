@@ -487,7 +487,7 @@ func TestSettledFlatResultAndComputeBriefRowDecoding(t *testing.T) {
 		},
 	}
 	var advice offloadAdvice
-	if err := settledFlatResult(flatOp, &advice); err != nil || advice.Decision != "refused" || advice.NextAction != "placement.plan.v1" {
+	if err := settledFlatResult(t.Context(), daemonClient{}, flatOp, &advice); err != nil || advice.Decision != "refused" || advice.NextAction != "placement.plan.v1" {
 		t.Fatalf("settledFlatResult(flat): %+v err=%v", advice, err)
 	}
 
@@ -498,11 +498,11 @@ func TestSettledFlatResultAndComputeBriefRowDecoding(t *testing.T) {
 			"error": map[string]any{"code": "failed", "reason": "SW_DENIED", "message": "denied by policy"},
 		},
 	}
-	if err := settledFlatResult(failedWithDetail, &advice); err == nil || !strings.Contains(err.Error(), "denied by policy") {
+	if err := settledFlatResult(t.Context(), daemonClient{}, failedWithDetail, &advice); err == nil || !strings.Contains(err.Error(), "denied by policy") {
 		t.Fatalf("expected daemon refusal error, got %v", err)
 	}
 	failedNoDetail := contract.Operation{ID: "op_fail_plain", State: contract.OperationStateFailed}
-	if err := settledFlatResult(failedNoDetail, &advice); errorCode(err) != "SW_OPERATION_FAILED" {
+	if err := settledFlatResult(t.Context(), daemonClient{}, failedNoDetail, &advice); errorCode(err) != "SW_OPERATION_FAILED" {
 		t.Fatalf("expected SW_OPERATION_FAILED, got %v", err)
 	}
 

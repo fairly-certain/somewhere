@@ -31,14 +31,14 @@ func (v *vpnOptions) setupCommand() *cobra.Command {
 		if parsed == vpnPlacementLocal {
 			return vpnPlacementUnavailable(parsed)
 		}
-		op, err := v.setupThroughDaemon(cmd, privileged)
+		op, client, err := v.setupThroughDaemonWithClient(cmd, privileged)
 		if err != nil {
 			if structured(v.options.format) {
 				_ = encodeStructuredError(cmd.OutOrStdout(), v.options.format, structuredError(err))
 			}
 			return err
 		}
-		return printSetup(cmd, v.options.format, op)
+		return printSetup(cmd.Context(), client, cmd, v.options.format, op)
 	}}
 	command.Flags().StringVar(&name, "placement", "", "remote, local or native (default vpn.placement; swd sets up only that one)")
 	command.Flags().BoolVar(&check, "check", false, "Show the vpn readiness checklist from swd; change nothing")

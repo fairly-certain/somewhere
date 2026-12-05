@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -173,7 +174,7 @@ func runCheckpointCreate(cmd *cobra.Command, options *globalOptions, daemon daem
 	if err != nil {
 		return printRefusal(cmd, options.format, err)
 	}
-	machineRes, err := checkpointResult(settled, "machine")
+	machineRes, err := checkpointResult(cmd.Context(), access.client, settled, "machine")
 	if err != nil {
 		return printRefusal(cmd, options.format, err)
 	}
@@ -262,7 +263,7 @@ func runFollowedIntent(cmd *cobra.Command, options *globalOptions, daemon daemon
 	if err != nil {
 		return printRefusal(cmd, options.format, err)
 	}
-	result, err := checkpointResult(settled, member)
+	result, err := checkpointResult(cmd.Context(), access.client, settled, member)
 	if err != nil {
 		return printRefusal(cmd, options.format, err)
 	}
@@ -272,7 +273,11 @@ func runFollowedIntent(cmd *cobra.Command, options *globalOptions, daemon daemon
 	return render(out, result)
 }
 
-func checkpointResult(op contract.Operation, member string) (map[string]any, error) {
+func checkpointResult(ctx context.Context, client daemonClient, op contract.Operation, member string) (map[string]any, error) {
+	op, err := client.hydrateOperation(ctx, op, member)
+	if err != nil {
+		return nil, err
+	}
 	var result map[string]any
 	if op.Result != nil {
 		result = *op.Result

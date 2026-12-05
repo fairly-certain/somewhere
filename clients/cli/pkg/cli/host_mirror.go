@@ -136,12 +136,12 @@ func submitSimpleOperation[T any](cmd *cobra.Command, daemon daemonPaths, capNam
 	if op.State != contract.OperationStateSucceeded {
 		return zero, operationFailureError(op)
 	}
-	if op.Result == nil {
-		return zero, nil
-	}
 	op, _, err = access.client.hydrateOutputPointer(cmd.Context(), op)
 	if err != nil {
 		return zero, err
+	}
+	if op.Result == nil {
+		return zero, nil
 	}
 	// T is the verb's own document: a member it names like the envelope (the pins'
 	// `artifacts`, a row's `state`) is read from the output, not from the envelope.

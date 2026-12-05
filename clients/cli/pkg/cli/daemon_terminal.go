@@ -508,6 +508,7 @@ func ensureDaemonMachine(ctx context.Context, access daemonAccess, localHost, ho
 	if op.State != contract.OperationStateSucceeded {
 		return row, operationFailureError(op)
 	}
+	op, _, _ = access.client.hydrateOutputPointer(ctx, op)
 	row.Observed = "running"
 	row.Fleet.State = "running"
 	if op.Result != nil {

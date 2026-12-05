@@ -313,7 +313,8 @@ func extractNonZeroExitStatus(out offloadRunResult, raw *map[string]any) (int, b
 // operationFailureErrorWithExitCode preserves exact remote command exit codes
 // from settled failed operations (either numeric `exit_status`/`status` in
 // `op.Result` or `"exited with status <N>"` in the error message).
-func operationFailureErrorWithExitCode(op contract.Operation) error {
+func operationFailureErrorWithExitCode(ctx context.Context, client daemonClient, op contract.Operation) error {
+	op, _, _ = client.hydrateOutputPointer(ctx, op)
 	baseErr := operationFailureError(op)
 	if op.Result != nil {
 		for _, k := range []string{"exit_status", "status"} {

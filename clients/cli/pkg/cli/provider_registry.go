@@ -935,6 +935,7 @@ func invokeModuleUpgrade(ctx context.Context, access daemonAccess, args map[stri
 	if op.State != contract.OperationStateSucceeded {
 		return moduleUpgradeResult{}, operationFailureError(op)
 	}
+	op, _, _ = access.client.hydrateOutputPointer(ctx, op)
 	if op.Result == nil {
 		return moduleUpgradeResult{}, nil
 	}

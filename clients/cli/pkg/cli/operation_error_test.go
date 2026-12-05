@@ -144,16 +144,28 @@ func TestOperationFailureBuildersAlwaysIncludeOperationID(t *testing.T) {
 		{"operationFailureError/fallback", "op_fail_2", operationFailureError(withoutDetail("op_fail_2"))},
 		{"settledResult/typed", "op_settled_1", settledResult(withDetail("op_settled_1"), &map[string]any{})},
 		{"settledResult/fallback", "op_settled_2", settledResult(withoutDetail("op_settled_2"), &map[string]any{})},
-		{"lifecycleResult/typed", "op_life_1", func() error { _, err := lifecycleResult(withDetail("op_life_1")); return err }()},
-		{"lifecycleResult/fallback", "op_life_2", func() error { _, err := lifecycleResult(withoutDetail("op_life_2")); return err }()},
-		{"checkpointResult/typed", "op_chk_1", func() error { _, err := checkpointResult(withDetail("op_chk_1"), "revert"); return err }()},
-		{"checkpointResult/fallback", "op_chk_2", func() error { _, err := checkpointResult(withoutDetail("op_chk_2"), "revert"); return err }()},
+		{"lifecycleResult/typed", "op_life_1", func() error {
+			_, err := lifecycleResult(t.Context(), daemonClient{}, withDetail("op_life_1"))
+			return err
+		}()},
+		{"lifecycleResult/fallback", "op_life_2", func() error {
+			_, err := lifecycleResult(t.Context(), daemonClient{}, withoutDetail("op_life_2"))
+			return err
+		}()},
+		{"checkpointResult/typed", "op_chk_1", func() error {
+			_, err := checkpointResult(t.Context(), daemonClient{}, withDetail("op_chk_1"), "revert")
+			return err
+		}()},
+		{"checkpointResult/fallback", "op_chk_2", func() error {
+			_, err := checkpointResult(t.Context(), daemonClient{}, withoutDetail("op_chk_2"), "revert")
+			return err
+		}()},
 		{"actionResult/typed", "op_act_1", func() error { _, err := actionResult(withDetail("op_act_1"), viewMachine{}, "wake"); return err }()},
 		{"actionResult/fallback", "op_act_2", func() error { _, err := actionResult(withoutDetail("op_act_2"), viewMachine{}, "wake"); return err }()},
-		{"vpnSettled/typed", "op_vpn_1", func() error { _, err := vpnSettled(withDetail("op_vpn_1")); return err }()},
-		{"vpnSettled/fallback", "op_vpn_2", func() error { _, err := vpnSettled(withoutDetail("op_vpn_2")); return err }()},
-		{"printSetup/typed", "op_setup_1", printSetup(&cobra.Command{}, output.Table, withDetail("op_setup_1"))},
-		{"printSetup/fallback", "op_setup_2", printSetup(&cobra.Command{}, output.Table, withoutDetail("op_setup_2"))},
+		{"vpnSettled/typed", "op_vpn_1", func() error { _, err := vpnSettled(t.Context(), daemonClient{}, withDetail("op_vpn_1")); return err }()},
+		{"vpnSettled/fallback", "op_vpn_2", func() error { _, err := vpnSettled(t.Context(), daemonClient{}, withoutDetail("op_vpn_2")); return err }()},
+		{"printSetup/typed", "op_setup_1", printSetup(t.Context(), daemonClient{}, &cobra.Command{}, output.Table, withDetail("op_setup_1"))},
+		{"printSetup/fallback", "op_setup_2", printSetup(t.Context(), daemonClient{}, &cobra.Command{}, output.Table, withoutDetail("op_setup_2"))},
 	}
 
 	for _, tc := range cases {

@@ -106,6 +106,7 @@ workers and companion services typically need 8192 MiB; 4096 may not be enough.`
 			if op.State != contract.OperationStateSucceeded {
 				return operationFailureError(op)
 			}
+			op, _, _ = access.client.hydrateOutputPointer(cmd.Context(), op)
 			result := cliResizeResult{Machine: row.Fleet.Name, MemoryMiB: memoryMiB}
 			if op.Result != nil {
 				if raw, err := json.Marshal(*op.Result); err == nil {
