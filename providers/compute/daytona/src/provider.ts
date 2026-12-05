@@ -7,7 +7,7 @@
  * (`proxy.app.daytona.io/toolbox`) toolbox data planes automatically based on
  * the sandbox's `toolboxProxyUrl` / `target` region.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   admitRestoreInto,
   admitVerb,
@@ -104,6 +104,37 @@ const DEFAULT_DELETE_RETRY_AFTER_POLLS = 10;
 export const INLINE_STDIN_MAX_BYTES = 32 * 1024;
 export const STAGE_STDIN_CHUNK_BYTES = 32 * 1024;
 const STDIN_STAGE_LABEL = "forge-daytona";
+
+/** Guest path prefix of one exec's private stdout/stderr capture directory. */
+export const SPLIT_STREAM_DIR_PREFIX = "/tmp/sw-run-";
+const SPLIT_STREAM_NONCE = /^[0-9a-f]{8,64}$/;
+
+/**
+ * Wraps `command` so the toolbox's merged `result` carries stdout and stderr apart, as
+ * base64 behind the `__SW_OUT__=` and `__SW_ERR__=` markers.
+ *
+ * Every call captures into a directory of its own: `nonce` names it, and a plain `mkdir`
+ * makes it, so a path that already exists is refused (exit 125) and never shared. The
+ * capture files were once named from the attempt key alone. Every exec of one Operation
+ * carries that same key, so concurrent execs (a batched read, an outline) redirected into
+ * one pair of files and each answered with whichever bytes were written last. Build a new
+ * command for every send, a retry included: a nonce is never reused.
+ */
+export function buildSplitStreamCommand(command: string, nonce: string = randomBytes(12).toString("hex")): string {
+  if (!SPLIT_STREAM_NONCE.test(nonce)) {
+    throw new RangeError(`nonce must match ${SPLIT_STREAM_NONCE.source}, got ${JSON.stringify(nonce)}`);
+  }
+  const dir = `${SPLIT_STREAM_DIR_PREFIX}${nonce}`;
+  const refused = Buffer.from(`${STDIN_STAGE_LABEL}: cannot create the private capture directory ${dir}\n`).toString("base64");
+  return (
+    `if ! mkdir -m 700 ${dir} 2>/dev/null; then printf '__SW_OUT__=\\n__SW_ERR__=%s\\n' '${refused}'; exit 125; fi; ` +
+    // The trap removes the directory when the shell is ended early, not only on the normal path.
+    `trap 'rm -rf ${dir}' EXIT; trap 'exit 143' HUP INT TERM; ` +
+    `(${command}) >${dir}/out 2>${dir}/err; __sw_rc=$?; ` +
+    `printf '__SW_OUT__=%s\\n__SW_ERR__=%s\\n' "$(base64 < ${dir}/out | tr -d '\\n')" "$(base64 < ${dir}/err | tr -d '\\n')"; ` +
+    `exit $__sw_rc`
+  );
+}
 
 export type DaytonaSize = "small" | "medium" | "large";
 
@@ -1144,18 +1175,10 @@ class DaytonaInstance implements ComputeInstance {
       }
     }
 
-    const marker = createHash("sha256").update(`${cx.key}\0split`).digest("hex").slice(0, 12);
-    const outFile = `/tmp/sw-out-${marker}`;
-    const errFile = `/tmp/sw-err-${marker}`;
-    const wrapped =
-      `(${cmd}) >${outFile} 2>${errFile}; __rc=$?; ` +
-      `printf '__SW_OUT__=%s\\n__SW_ERR__=%s\\n' "$(base64 < ${outFile} | tr -d '\\n')" "$(base64 < ${errFile} | tr -d '\\n')"; ` +
-      `rm -f ${outFile} ${errFile}; exit $__rc`;
-
     const timeoutSec = Math.max(1, Math.ceil(request.timeoutMs / 1000));
     let ran: ToolboxExecResult;
     try {
-      ran = await this.execToolbox(dest, sandboxId, wrapped, timeoutSec, cx.signal, request.machine);
+      ran = await this.execToolbox(dest, sandboxId, buildSplitStreamCommand(cmd), timeoutSec, cx.signal, request.machine);
     } catch (err) {
       if (fromCache && !(err instanceof Refusal)) {
         this.runningCache.delete(request.machine);
@@ -1163,7 +1186,7 @@ class DaytonaInstance implements ComputeInstance {
         if ("kind" in refreshed) return refreshed;
         sandboxId = refreshed.id;
         dest = refreshed.dest;
-        ran = await this.execToolbox(dest, sandboxId, wrapped, timeoutSec, cx.signal, request.machine);
+        ran = await this.execToolbox(dest, sandboxId, buildSplitStreamCommand(cmd), timeoutSec, cx.signal, request.machine);
       } else {
         throw err;
       }

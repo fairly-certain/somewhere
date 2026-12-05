@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -12,7 +12,7 @@ import {
   type Net,
   type RunOutputWriter,
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
-import { createDaytonaProvider, INLINE_STDIN_MAX_BYTES } from "../src/provider.ts";
+import { buildSplitStreamCommand, createDaytonaProvider, INLINE_STDIN_MAX_BYTES, SPLIT_STREAM_DIR_PREFIX } from "../src/provider.ts";
 import { startMockDaytona } from "./mock-daytona.ts";
 
 type Req = { method: string; path: string; json?: { command?: string; timeout?: number }; headers?: Record<string, string> };
@@ -495,5 +495,154 @@ describe("provider-daytona exec hardening", () => {
     expect((failed as Error).message).toContain("guest exec channel on box-1 did not become ready");
     expect(posts).toBe(0);
     expect(probes).toBeGreaterThan(0);
+  });
+});
+
+describe("provider-daytona concurrent exec isolation", () => {
+  const EXECS = 6;
+
+  function fetchNet(mock: Awaited<ReturnType<typeof startMockDaytona>>, seen?: string[]) {
+    return async (dest: string, req: Req): Promise<HttpResponse> => {
+      if (seen && req.json?.command !== undefined) seen.push(req.json.command);
+      const base = dest === "daytona-api" ? mock.apiBase : mock.toolboxBase;
+      const resp = await fetch(`${base}${req.path}`, {
+        method: req.method,
+        headers: {
+          Authorization: `Bearer ${mock.token}`,
+          ...(req.json !== undefined ? { "Content-Type": "application/json" } : {}),
+          ...(req.headers ?? {}),
+        },
+        body: req.json !== undefined ? JSON.stringify(req.json) : undefined,
+        tls: { rejectUnauthorized: false },
+      } as RequestInit);
+      const buf = new Uint8Array(await resp.arrayBuffer());
+      return {
+        status: resp.status,
+        headers: [],
+        body: buf,
+        text: () => Buffer.from(buf).toString("utf8"),
+        json: <T>() => JSON.parse(Buffer.from(buf).toString("utf8")) as T,
+        header: (name: string) => resp.headers.get(name) ?? undefined,
+      };
+    };
+  }
+
+  async function waitFor(done: () => boolean, what: string): Promise<void> {
+    const deadline = Date.now() + 20_000;
+    while (!done()) {
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  }
+
+  // Fable-6 finding 1: one workspace.read.v1 call for six files answered with other files'
+  // bytes in 20 of 20 calls. Every exec of one Operation carries the same attempt key, and
+  // the capture files were named from that key alone.
+  test("six simultaneous execs under ONE attempt key each return their own stdout, stderr and status", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "daytona-concurrent-"));
+    const mock = await startMockDaytona(dir, 0, { initialState: "started" });
+    try {
+      const seen: string[] = [];
+      const app = createDaytonaProvider({
+        apiBase: mock.apiBase,
+        toolboxEuBase: mock.toolboxBase,
+        toolboxUsBase: mock.toolboxBase,
+        pollIntervalMs: 5,
+        // All six must be in flight at once for the gate below to open.
+        maxConcurrentExecPerSandbox: EXECS,
+        maxConcurrentExecGlobal: EXECS,
+      });
+      const inst = await app.spec.configure({ size: "small" }, { instance: INSTANCE, clock, net: { http: fetchNet(mock, seen) } as unknown as Net });
+      await inst.allocate!(fx("k-conc-alloc"), { name: "conc", spec: {} });
+
+      for (let round = 0; round < 5; round++) {
+        // Each command writes its own bytes, then holds its capture open until all six have
+        // written: the overlap is forced, not left to timing.
+        const gate = join(dir, `gate-${round}`);
+        const ready = (i: number) => join(dir, `ready-${round}-${i}`);
+        seen.length = 0;
+        const sinks = Array.from({ length: EXECS }, () => collect());
+        const runs = sinks.map((sink, i) =>
+          inst.run!(
+            // One Operation: the same key for every exec, as a batched read sends them.
+            fx(`k-conc-run-${round}`),
+            {
+              machine: "conc",
+              argv: [
+                "sh",
+                "-c",
+                `printf 'out-${round}-${i}-%s\\n' "$(printf '%0${200 + i}d' 0)"; printf 'err-${round}-${i}\\n' >&2; ` +
+                  `: > '${ready(i)}'; while [ ! -e '${gate}' ]; do sleep 0.01; done; printf 'tail-${i}\\n'; exit ${10 + i}`,
+              ],
+              dir: "home",
+              timeoutMs: 30_000,
+              timeoutRaw: "PT30S",
+            },
+            sink.output,
+          ),
+        );
+        await waitFor(() => Array.from({ length: EXECS }, (_, i) => existsSync(ready(i))).every(Boolean), "six execs in flight");
+        writeFileSync(gate, "");
+        const results = await Promise.all(runs);
+
+        for (let i = 0; i < EXECS; i++) {
+          expect(results[i]).toEqual({ kind: "exited", status: 10 + i });
+          expect(sinks[i]!.out.join("")).toBe(`out-${round}-${i}-${"0".repeat(200 + i)}\ntail-${i}\n`);
+          expect(sinks[i]!.err.join("")).toBe(`err-${round}-${i}\n`);
+        }
+        // No two execs were given the same capture directory, and none is left behind.
+        const dirs = seen.flatMap((c) => c.match(/\/tmp\/sw-run-[0-9a-f]{24}/)?.[0] ?? []);
+        expect(dirs).toHaveLength(EXECS);
+        expect(new Set(dirs).size).toBe(EXECS);
+        for (const d of dirs) expect(existsSync(d)).toBe(false);
+      }
+    } finally {
+      await mock.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("the capture directory comes from a fresh nonce, never from the attempt key", () => {
+    const a = buildSplitStreamCommand("true");
+    const b = buildSplitStreamCommand("true");
+    const dirOf = (c: string) => c.match(/mkdir -m 700 (\S+)/)?.[1];
+    expect(dirOf(a)).toMatch(/^\/tmp\/sw-run-[0-9a-f]{24}$/);
+    expect(dirOf(a)).not.toBe(dirOf(b));
+    expect(buildSplitStreamCommand("echo hi", "0123456789abcdef")).toContain(`${SPLIT_STREAM_DIR_PREFIX}0123456789abcdef/out`);
+    for (const bad of ["", "abc", "../etc", "0123456789abcdeg", "0123 4567", "$(id)aaaaaaaa"]) {
+      expect(() => buildSplitStreamCommand("true", bad)).toThrow(RangeError);
+    }
+  });
+
+  test("an existing capture directory is refused with exit 125 on stderr, and its contents are left alone", async () => {
+    const nonce = `${Date.now().toString(16).padStart(12, "0")}${"ab".repeat(6)}`;
+    const taken = `${SPLIT_STREAM_DIR_PREFIX}${nonce}`;
+    mkdirSync(taken);
+    try {
+      writeFileSync(join(taken, "out"), "someone else's bytes");
+      const proc = Bun.spawnSync(["sh", "-c", buildSplitStreamCommand("echo must-not-run", nonce)]);
+      expect(proc.exitCode).toBe(125);
+      const merged = proc.stdout.toString();
+      expect(merged).toContain("__SW_OUT__=\n");
+      const err = Buffer.from(merged.match(/__SW_ERR__=([A-Za-z0-9+/=]*)/)![1]!, "base64").toString("utf8");
+      expect(err).toBe(`forge-daytona: cannot create the private capture directory ${taken}\n`);
+      expect(readFileSync(join(taken, "out"), "utf8")).toBe("someone else's bytes");
+    } finally {
+      rmSync(taken, { recursive: true, force: true });
+    }
+  });
+
+  test("a shell ended by SIGTERM mid-command still removes its capture directory", async () => {
+    const nonce = `${Date.now().toString(16).padStart(12, "0")}${"cd".repeat(6)}`;
+    const captureDir = `${SPLIT_STREAM_DIR_PREFIX}${nonce}`;
+    const proc = Bun.spawn(["sh", "-c", buildSplitStreamCommand("echo started; sleep 0.3", nonce)], { stdout: "pipe", stderr: "pipe" });
+    try {
+      await waitFor(() => existsSync(join(captureDir, "out")) && readFileSync(join(captureDir, "out"), "utf8") === "started\n", "the command to start");
+      proc.kill("SIGTERM");
+      expect(await proc.exited).toBe(143);
+      expect(existsSync(captureDir)).toBe(false);
+    } finally {
+      rmSync(captureDir, { recursive: true, force: true });
+    }
   });
 });
