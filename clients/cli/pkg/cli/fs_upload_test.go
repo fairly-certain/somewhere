@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -572,6 +573,77 @@ func TestFSWriteTruncatedOrCorruptedGuestFailsNonZeroAndCleansStaging(t *testing
 		// Never reaches full 5 chunks + finalize (6 calls); cancels remaining chunks after failure + runs cleanup.
 		if len(f.sent) >= 6 {
 			t.Fatalf("expected early abort before uploading all 5 chunks + finalize, got %d calls", len(f.sent))
+		}
+		if _, statErr := os.Stat(guestTarget); !os.IsNotExist(statErr) {
+			t.Fatalf("truncated upload must not commit destination; stat err=%v", statErr)
+		}
+		assertNoStagingFiles(t, guestHome, guestTmp)
+	})
+
+	// The chunk beside the one that fails is still staging when the failure is seen. It
+	// must be left to finish before the cleanup runs: cut off, its guest script goes on to
+	// write its stage file after the cleanup has removed the others, and that file stays.
+	t.Run("a chunk still staging when its sibling fails is cleaned up too", func(t *testing.T) {
+		guestHome := t.TempDir()
+		guestTmp := t.TempDir()
+		payload := makeIncompressiblePayload(fsWriteChunkBytes*2 + 64*1024) // 3 chunks + finalize
+		localFile := filepath.Join(t.TempDir(), "slow-sibling.bin")
+		if err := os.WriteFile(localFile, payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		guestTarget := filepath.Join(guestHome, "slow-sibling.bin")
+
+		failed, cleaning := make(chan struct{}), make(chan struct{})
+		var failOnce, cleanOnce sync.Once
+		hooks := &guestShellFakeHooks{}
+		// idle waits until this call is the only one the guest is running.
+		idle := func() {
+			for deadline := time.After(5 * time.Second); hooks.inFlight.Load() > 1; {
+				select {
+				case <-deadline:
+					t.Error("the guest was still running another call after 5s")
+					return
+				case <-time.After(time.Millisecond):
+				}
+			}
+		}
+		hooks.beforeExec = func(callIdx int, _ []string) {
+			switch {
+			case callIdx == 1:
+				// Stage only once the first chunk has failed, and then only once a
+				// cleanup that did not wait for this chunk has come and gone. A cleanup
+				// that does wait never starts while this chunk is held, which the
+				// timeout stands for.
+				<-failed
+				select {
+				case <-cleaning:
+					idle()
+				case <-time.After(100 * time.Millisecond):
+				}
+			case callIdx > 1:
+				cleanOnce.Do(func() { close(cleaning) })
+			}
+		}
+		hooks.mutateStdin = func(callIdx int, raw []byte) []byte {
+			if callIdx == 0 {
+				failOnce.Do(func() { close(failed) })
+				return raw[:len(raw)-8]
+			}
+			return raw
+		}
+		f, _ := runGuestShellFakeWithHooks(t, guestHome, []string{"TMPDIR=" + guestTmp}, hooks)
+		_, _, err := f.run("", "fs", "write", "9054", guestTarget, "--from", localFile)
+		if errorCode(err) != "SW_FS_WRITE_CHECKSUM_MISMATCH" {
+			t.Fatalf("expected SW_FS_WRITE_CHECKSUM_MISMATCH on chunk truncation, got %v", err)
+		}
+		// Whatever the guest was still running when the command returned has ended before
+		// the guest is inspected, so a stage file written late is seen.
+		for deadline := time.After(5 * time.Second); hooks.inFlight.Load() != 0; {
+			select {
+			case <-deadline:
+				t.Fatal("a guest call was still running 5s after the upload failed")
+			case <-time.After(5 * time.Millisecond):
+			}
 		}
 		if _, statErr := os.Stat(guestTarget); !os.IsNotExist(statErr) {
 			t.Fatalf("truncated upload must not commit destination; stat err=%v", statErr)

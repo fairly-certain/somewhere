@@ -351,6 +351,10 @@ func uploadVerifiedPayloadViaDaemonExec(
 		`if [ "$got_bytes" != "$3" ]; then echo "chunk $2 byte count mismatch: got $got_bytes want $3" >&2; exit 65; fi; ` +
 		`trap - EXIT`
 
+	// stageCtx stops the workers taking further chunks once one has failed. A chunk already
+	// in flight runs to its end under ctx: cutting it off would leave its guest script
+	// writing a stage file after the cleanup below has removed the others, and that file
+	// would stay behind.
 	stageCtx, cancelStage := context.WithCancel(ctx)
 	defer cancelStage()
 
@@ -403,7 +407,7 @@ func uploadVerifiedPayloadViaDaemonExec(
 					execReq.Stdin = encodedChunk
 				}
 
-				res, err := runDaemonExec(stageCtx, access, execReq)
+				res, err := runDaemonExec(ctx, access, execReq)
 				if err != nil {
 					recordErr(err)
 					return
