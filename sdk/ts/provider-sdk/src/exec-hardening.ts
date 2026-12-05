@@ -252,6 +252,15 @@ export class ExecConcurrencyGuard {
     return this.perSandbox.get(sandboxId)?.active ?? 0;
   }
 
+  /**
+   * Most execs one caller can have in flight against one sandbox: the smaller of the two
+   * bounds. Cap fan-out (stdin chunk uploads) at this, or the surplus workers only queue on
+   * the guard and can time out into `SW_PROVIDER_RATE_LIMITED` with nothing else running.
+   */
+  get maxParallelPerSandbox(): number {
+    return Math.min(this.maxPerSandbox, this.maxGlobal);
+  }
+
   /** Sandboxes with a live per-sandbox semaphore; idle ones are dropped. */
   get trackedSandboxes(): number {
     return this.perSandbox.size;
@@ -395,7 +404,11 @@ export interface ExecReadyReport {
   elapsedMs: number;
 }
 
-function isFatalProbeError(err: unknown): boolean {
+/**
+ * The default {@link WaitForExecReadyOptions.isFatal}: refusals a retry cannot cure. Exported
+ * so a provider can add its own permanent failures, e.g. `(e) => isFatalExecProbeError(e) || ...`.
+ */
+export function isFatalExecProbeError(err: unknown): boolean {
   return (
     err instanceof Refusal &&
     (err.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED ||
@@ -423,7 +436,7 @@ export async function waitForExecReady(options: WaitForExecReadyOptions): Promis
   const maxPollMs = Math.max(basePollMs, options.maxPollMs ?? basePollMs * 8);
   const probeSeconds = Math.max(1, options.probeTimeoutSeconds ?? DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS);
   const command = options.command ?? EXEC_READY_PROBE_COMMAND;
-  const isFatal = options.isFatal ?? isFatalProbeError;
+  const isFatal = options.isFatal ?? isFatalExecProbeError;
 
   const startedAt = Date.now();
   const deadline = startedAt + timeoutMs;
@@ -503,6 +516,16 @@ export function stagedStdinPaths(
   const keyHash = createHash("sha256").update(`${instanceId}\0${key}\0${salt}`).digest("hex").slice(0, 16);
   const remotePath = `${guestTmpDir(tmpDir)}/forge-stdin-${keyHash}`;
   return { remotePath, stagedDir: `${remotePath}.d` };
+}
+
+/**
+ * File name of one staged chunk. Names are zero-padded to one width (at least six digits):
+ * the guest assembles parts in `LC_ALL=C` glob order, which is numeric order only while
+ * every name has the same length.
+ */
+export function stagedPartName(part: number, partCount: number): string {
+  const digits = Math.max(6, String(Math.max(0, partCount - 1)).length);
+  return `p${String(part).padStart(digits, "0")}`;
 }
 
 export interface StagedFileExpectation {
@@ -675,12 +698,15 @@ export async function stageStdinVerified(options: StageStdinVerifiedOptions): Pr
   const { remotePath, stagedDir } = stagedStdinPaths(options.instanceId, options.key, options.nonce, options.tmpDir);
   const digest = sha256Hex(stdin);
 
+  // Empty stdin still stages one (empty) part, so the assembly glob always matches a file.
+  const partCount = Math.max(1, Math.ceil(stdin.byteLength / chunkBytes));
   const chunks: Array<{ part: number; partPath: string; b64: string }> = [];
-  for (let offset = 0, part = 0; offset < stdin.byteLength; offset += chunkBytes, part++) {
+  for (let part = 0; part < partCount; part++) {
+    const offset = part * chunkBytes;
     const slice = stdin.subarray(offset, Math.min(stdin.byteLength, offset + chunkBytes));
     chunks.push({
       part,
-      partPath: `${stagedDir}/p${String(part).padStart(6, "0")}`,
+      partPath: `${stagedDir}/${stagedPartName(part, partCount)}`,
       b64: Buffer.from(slice).toString("base64"),
     });
   }
@@ -700,9 +726,11 @@ export async function stageStdinVerified(options: StageStdinVerifiedOptions): Pr
   try {
     let next = 0;
     let notRunning: { kind: "not_running"; state: MachineState } | undefined;
-    const workers = Array.from({ length: Math.min(concurrency, chunks.length) }, async () => {
+    // The first failure stops every worker from taking another chunk.
+    let failure: { error: unknown } | undefined;
+    const uploadChunks = async (): Promise<void> => {
       while (true) {
-        if (notRunning) return;
+        if (notRunning || failure) return;
         if (signal?.aborted) {
           throw new OutcomeUnknown("exec", `stdin staging aborted on ${resource}`);
         }
@@ -725,8 +753,17 @@ export async function stageStdinVerified(options: StageStdinVerifiedOptions): Pr
           );
         }
       }
-    });
-    await Promise.all(workers);
+    };
+    // Wait for every worker to settle, not just the first to fail: cleanup must not run while a
+    // sibling still has an upload in flight, or it would write into the removed directory.
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, chunks.length) }, () =>
+        uploadChunks().catch((error: unknown) => {
+          failure ??= { error };
+        }),
+      ),
+    );
+    if (failure) throw failure.error;
     if (notRunning) return notRunning;
 
     const verdict = await verifyStagedFile({
@@ -934,10 +971,8 @@ export async function runDetachedWithDrain(options: RunDetachedWithDrainOptions)
 
   try {
     while (true) {
-      if (signal?.aborted) {
-        await killAndCleanup("abort");
-        throw new OutcomeUnknown("exec", `command cancelled on ${resource}`);
-      }
+      // The catch below owns the abort path: it kills and cleans up exactly once.
+      if (signal?.aborted) throw new OutcomeUnknown("exec", `command cancelled on ${resource}`);
       const snap = await pollOnce();
       await forward(snap);
       if (snap.died) {
@@ -977,8 +1012,13 @@ export async function runDetachedWithDrain(options: RunDetachedWithDrainOptions)
       }
     }
   } catch (err) {
-    if (signal?.aborted) await killAndCleanup("abort");
-    throw err;
+    if (!signal?.aborted) throw err;
+    await killAndCleanup("abort");
+    // An abort surfaces from wherever it lands (a poll, the sleep between polls) as the raw
+    // signal reason. The job was started, so the caller must see an unknown outcome, not a
+    // generic failure.
+    if (err instanceof OutcomeUnknown || err instanceof Refusal) throw err;
+    throw new OutcomeUnknown("exec", `command cancelled on ${resource}`);
   }
 }
 
@@ -1111,10 +1151,7 @@ export class EventualConsistencyCache<T, C = void> {
 
   /** Drops a name, an id (with every name that points at it), or both. */
   forget(name?: string, id?: string): void {
-    if (name !== undefined) {
-      this.idByName.delete(name);
-      this.rememberedAt.delete(name);
-    }
+    if (name !== undefined) this.dropName(name);
     if (id !== undefined) {
       this.labelsById.delete(id);
       for (const [cachedName, cachedId] of this.idByName) {

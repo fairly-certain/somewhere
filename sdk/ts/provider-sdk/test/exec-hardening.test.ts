@@ -16,6 +16,7 @@ import {
   Refusal,
   runDetachedWithDrain,
   sha256Hex,
+  stagedPartName,
   stagedStdinPaths,
   stageStdinVerified,
   State,
@@ -288,15 +289,37 @@ describe("ExecConcurrencyGuard", () => {
   });
 
   test("both permits share one deadline", async () => {
-    const guard = new ExecConcurrencyGuard({ provider: "p", maxGlobal: 1, maxPerSandbox: 1, waitMs: 60 });
-    const holdGlobal = await guard.acquire("other");
-    const holdBox = await guard.acquire("box").catch(() => undefined);
-    expect(holdBox).toBeUndefined();
+    const waitMs = 400;
+    const guard = new ExecConcurrencyGuard({ provider: "p", instanceId: "i", maxGlobal: 2, maxPerSandbox: 1, waitMs });
+    const holdBox = await guard.acquire("box");
+    const holdOther1 = await guard.acquire("other1");
     const started = Date.now();
-    const err = await caught(guard.acquire("box"));
+    // Queues on the per-sandbox permit; the global bound is full as well.
+    const pending = caught(guard.acquire("box"));
+    // Queues on the global permit, ahead of `pending` in its FIFO.
+    const other2 = guard.acquire("other2");
+    // Halfway through the budget the sandbox permit frees. The global permit that comes back
+    // with it is handed straight to `other2`, so `pending` now has to wait for a global one.
+    await tick(waitMs / 2);
+    holdBox();
+    const holdOther2 = await other2;
+    const err = await pending;
+    const elapsed = Date.now() - started;
     expect((err as Refusal).reason).toBe(SW_PROVIDER_RATE_LIMITED);
-    expect(Date.now() - started).toBeLessThan(60 * 2 - 10);
-    holdGlobal();
+    expect((err as Error).message).toContain("global exec concurrency limit reached");
+    // One shared deadline refuses at ~waitMs. A fresh full wait for the global permit would
+    // refuse at ~1.5 x waitMs; the bound sits between the two with slack on both sides.
+    expect(elapsed).toBeGreaterThanOrEqual(waitMs - 20);
+    expect(elapsed).toBeLessThan(waitMs * 1.3);
+    holdOther1();
+    holdOther2();
+    expect(guard.globalActive).toBe(0);
+    expect(guard.trackedSandboxes).toBe(0);
+  });
+
+  test("maxParallelPerSandbox is the smaller of the two bounds", () => {
+    expect(new ExecConcurrencyGuard({ provider: "p", maxGlobal: 2, maxPerSandbox: 8 }).maxParallelPerSandbox).toBe(2);
+    expect(new ExecConcurrencyGuard({ provider: "p", maxGlobal: 12, maxPerSandbox: 3 }).maxParallelPerSandbox).toBe(3);
   });
 
   test("an abort while queued rejects with the signal reason and leaks nothing", async () => {
@@ -505,21 +528,23 @@ describe("waitForExecReady", () => {
     await waitForExecReady({
       resource: "m1",
       pollMs: 10,
-      backoffFactor: 2,
+      backoffFactor: 8,
       maxPollMs: 40,
-      timeoutMs: 5_000,
+      timeoutMs: 20_000,
       exec: async () => {
         at.push(Date.now());
         return ran(at.length >= 5 ? 0 : 1);
       },
     });
     const gaps = at.slice(1).map((t, i) => t - at[i]!);
-    // Expected delays 10, 20, 40, 40; timers never fire early by more than a tick.
+    // Clamped delays are 10, 40, 40, 40. Unclamped they would be 10, 80, 640, 5120, so the
+    // upper bounds below have hundreds of milliseconds of slack for a loaded machine.
     expect(gaps[0]!).toBeGreaterThanOrEqual(8);
-    expect(gaps[1]!).toBeGreaterThanOrEqual(18);
+    expect(gaps[1]!).toBeGreaterThanOrEqual(38);
     expect(gaps[2]!).toBeGreaterThanOrEqual(38);
     expect(gaps[3]!).toBeGreaterThanOrEqual(38);
-    expect(gaps[3]!).toBeLessThan(75);
+    expect(gaps[2]!).toBeLessThan(500);
+    expect(gaps[3]!).toBeLessThan(2_000);
   });
 
   test("shrinks the probe timeouts to the remaining budget and honours a custom command", async () => {
@@ -668,6 +693,71 @@ describe("verified stdin staging", () => {
     expect((err as Error).message).toContain("failed to stage stdin chunk 0 on m1 (exit 28): disk full");
     expect(calls.map((c) => c.tag)).toEqual(["stdin-prep", "stdin-0", "stdin-clean"]);
     expect(readdirSync(tmpDir)).toEqual([]);
+  });
+
+  test("after one chunk fails, no sibling starts another chunk and cleanup runs last", async () => {
+    const tags: string[] = [];
+    let inFlight = 0;
+    let inFlightAtClean = -1;
+    const err = await caught(
+      stageStdinVerified({
+        exec: async (_command, options) => {
+          tags.push(options.tag);
+          if (options.tag === "stdin-clean") {
+            inFlightAtClean = inFlight;
+            return { kind: "ran", exitCode: 0, stdout: "", stderr: "" };
+          }
+          if (!options.tag.startsWith("stdin-") || options.tag === "stdin-prep") {
+            return { kind: "ran", exitCode: 0, stdout: "", stderr: "" };
+          }
+          inFlight++;
+          // Chunk 0 fails fast while chunk 1 is still uploading.
+          await tick(options.tag === "stdin-0" ? 1 : 25);
+          inFlight--;
+          return { kind: "ran", exitCode: options.tag === "stdin-0" ? 28 : 0, stdout: "", stderr: "disk full" };
+        },
+        stdin: randomBytes(60),
+        instanceId: "inst",
+        key: "k",
+        resource: "m1",
+        label: "forge-test",
+        chunkBytes: 10,
+        concurrency: 2,
+      }),
+    );
+    expect((err as Error).message).toContain("failed to stage stdin chunk 0 on m1 (exit 28)");
+    // Give a runaway sibling time to show itself.
+    await tick(60);
+    expect(tags).toEqual(["stdin-prep", "stdin-0", "stdin-1", "stdin-clean"]);
+    expect(inFlightAtClean).toBe(0);
+  });
+
+  test("empty stdin stages an empty verified file", async () => {
+    const tmpDir = scratchDir();
+    const staged = await stageStdinVerified({
+      exec: shExec(),
+      stdin: new Uint8Array(0),
+      instanceId: "inst",
+      key: "k-empty",
+      resource: "m1",
+      label: "forge-test",
+      tmpDir,
+    });
+    if (staged.kind !== "staged") throw new Error("expected staged");
+    expect(staged.bytes).toBe(0);
+    expect(staged.digest).toBe(sha256Hex(new Uint8Array(0)));
+    expect(readFileSync(staged.remotePath).byteLength).toBe(0);
+    expect(readdirSync(tmpDir)).toHaveLength(1);
+  });
+
+  test("part names keep one width, so glob order stays numeric past 999999 parts", () => {
+    expect(stagedPartName(0, 1)).toBe("p000000");
+    expect(stagedPartName(41, 1_000_000)).toBe("p000041");
+    expect(stagedPartName(999_999, 1_000_000)).toBe("p999999");
+    const names = [0, 99_999, 100_000, 100_001, 999_999, 1_000_000].map((part) => stagedPartName(part, 1_000_001));
+    expect(names[0]).toBe("p0000000");
+    expect(new Set(names.map((name) => name.length)).size).toBe(1);
+    expect([...names].sort()).toEqual(names);
   });
 
   test("a failed prep is OutcomeUnknown before anything is staged", async () => {
@@ -977,12 +1067,58 @@ describe("runDetachedWithDrain", () => {
         command: "echo begun; sleep 30",
       }),
     );
-    expect(err).toBeInstanceOf(Error);
+    expect(err).toBeInstanceOf(OutcomeUnknown);
+    expect((err as Error).message).toContain("command cancelled on m1");
     const abortCalls = calls.filter((c) => c.tag === "abort");
-    expect(abortCalls.length).toBeGreaterThanOrEqual(1);
-    expect(abortCalls.every((c) => c.signal === undefined)).toBe(true);
+    expect(abortCalls).toHaveLength(1);
+    expect(abortCalls[0]!.signal).toBeUndefined();
+    expect(calls[calls.length - 1]!.tag).toBe("abort");
     expect(readdirSync(tmpDir)).toEqual([]);
     expect(Bun.spawnSync(["pgrep", "-f", tmpDir]).stdout.toString().trim()).toBe("");
+  });
+
+  test("an abort is OutcomeUnknown with exactly one kill-and-cleanup, wherever it lands", async () => {
+    const ok = (stdout = ""): GuestExecResult => ({ kind: "ran", exitCode: 0, stdout, stderr: "" });
+    const scenario = async (abortOn: (tag: string, ac: AbortController) => void, pollIntervalMs: number) => {
+      const ac = new AbortController();
+      const tags: string[] = [];
+      const err = await caught(
+        runDetachedWithDrain({
+          ...base,
+          pollIntervalMs,
+          exec: async (_command, options) => {
+            tags.push(options.tag);
+            abortOn(options.tag, ac);
+            return options.tag.startsWith("poll-") ? ok("RC=\nOUT=\nERR=\n") : ok();
+          },
+          key: "k",
+          timeoutMs: 20_000,
+          output: collector().writer,
+          signal: ac.signal,
+          command: "true",
+        }),
+      );
+      return { err, tags };
+    };
+
+    // During the launch step, before the first poll.
+    const duringStart = await scenario((tag, ac) => tag === "start" && ac.abort(), 20);
+    expect(duringStart.err).toBeInstanceOf(OutcomeUnknown);
+    expect(duringStart.tags).toEqual(["start", "abort"]);
+
+    // During the sleep between polls: the raw signal reason must not escape.
+    const duringSleep = await scenario((tag, ac) => {
+      if (tag === "poll-0") setTimeout(() => ac.abort(), 20);
+    }, 5_000);
+    expect(duringSleep.err).toBeInstanceOf(OutcomeUnknown);
+    expect((duringSleep.err as Error).message).toContain("command cancelled on m1");
+    expect(duringSleep.tags).toEqual(["start", "poll-0", "abort"]);
+
+    // During a poll.
+    const duringPoll = await scenario((tag, ac) => tag === "poll-1" && ac.abort(), 1);
+    expect(duringPoll.err).toBeInstanceOf(OutcomeUnknown);
+    expect(duringPoll.tags.filter((t) => t === "abort")).toHaveLength(1);
+    expect(duringPoll.tags[duringPoll.tags.length - 1]).toBe("abort");
   });
 
   test("a sandbox that is not running at launch is reported, and a failed launch is OutcomeUnknown", async () => {
@@ -1227,6 +1363,16 @@ describe("EventualConsistencyCache", () => {
     expect([cache.idForName("alias-a"), cache.idForName("alias-b"), cache.idForName("other")]).toEqual([undefined, undefined, "sb-3"]);
     cache.forget("other");
     expect(cache.size).toBe(0);
+    // Forgetting by name alone must not strand the id's labels for the life of the process.
+    cache.remember({ id: "sb-5", name: "m5", state: "started", labels: { a: "1" } });
+    cache.forget("m5");
+    expect(cache.labelsForId("sb-5")).toBeUndefined();
+    cache.remember({ id: "sb-6", name: "alias-a", state: "started", labels: { a: "1" } });
+    cache.remember({ id: "sb-6", name: "alias-b", state: "started" });
+    cache.forget("alias-a");
+    expect(cache.labelsForId("sb-6")).toEqual({ a: "1" });
+    cache.forget("alias-b");
+    expect([cache.size, cache.labelsForId("sb-6")]).toEqual([0, undefined]);
     cache.remember({ id: "sb-4", name: "m4", state: "started", labels: { a: "1" } });
     cache.clear();
     expect([cache.size, cache.labelsForId("sb-4")]).toEqual([0, undefined]);
