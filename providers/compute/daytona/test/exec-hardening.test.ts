@@ -617,14 +617,15 @@ describe("provider-daytona concurrent exec isolation", () => {
   // Neon review finding 1: `(command)` around a command that starts with `(` made `((`, which
   // bash reads as arithmetic. /bin/sh is bash on Fedora and RHEL images.
   test("a command that starts with a subshell or ends in a comment runs under dash, bash and busybox ash", () => {
-    const shells = [["dash"], ["bash"], ["busybox", "sh"]].filter((argv) => Bun.which(argv[0]!) !== null);
+    const shells = [["dash"], ["bash", "--norc", "--noprofile"], ["busybox", "sh"]].filter((argv) => Bun.which(argv[0]!) !== null);
     expect(shells.map((argv) => argv[0])).toContain("bash");
+    const { BASH_ENV: _bashEnv, ENV: _shEnv, SSH_CLIENT: _sc, SSH_CONNECTION: _sconn, ...cleanEnv } = process.env;
     for (const argv of shells) {
       for (const [command, out, err, status] of [
         ["(echo sub; echo warn >&2; exit 3)", "sub\n", "warn\n", 3],
         ["echo hi # a comment that must not swallow the closing parenthesis", "hi\n", "", 0],
       ] as const) {
-        const proc = Bun.spawnSync([...argv, "-c", buildSplitStreamCommand(command)]);
+        const proc = Bun.spawnSync([...argv, "-c", buildSplitStreamCommand(command)], { env: cleanEnv });
         const merged = proc.stdout.toString();
         const decode = (marker: string) => Buffer.from(merged.match(new RegExp(`${marker}=([A-Za-z0-9+/=]*)`))![1]!, "base64").toString("utf8");
         expect([argv[0], proc.exitCode, decode("__SW_OUT__"), decode("__SW_ERR__"), proc.stderr.toString()]).toEqual([argv[0], status, out, err, ""]);

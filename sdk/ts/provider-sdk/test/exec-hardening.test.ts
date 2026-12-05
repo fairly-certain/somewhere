@@ -1037,7 +1037,10 @@ describe("staged command script", () => {
     const tmpDir = scratchDir();
     const calls: ExecCall[] = [];
     const exec = shExec(calls);
-    expect(await caught(exec(bigCommand, { tag: "inline", timeoutSeconds: 10 }))).toBeInstanceOf(Error);
+    // Linux caps a single exec argument at MAX_ARG_STRLEN (128 KiB), whereas macOS enforces
+    // total ARG_MAX (1 MiB) without a 128 KiB single-argument limit.
+    const overArgMax = process.platform === "darwin" ? `: '${"a".repeat(1_100_000)}'` : bigCommand;
+    expect(await caught(exec(overArgMax, { tag: "inline", timeoutSeconds: 10 }))).toBeInstanceOf(Error);
 
     const staged = await stageStdinVerified({
       exec,

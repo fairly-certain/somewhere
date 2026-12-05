@@ -234,9 +234,14 @@ export async function startMockDaytona(certDir: string, port = 0, options?: Mock
       const id = decodeURIComponent(tbMatch[1]!);
       const sb = sandboxes.get(id);
       if (!sb) return send(404, { message: "sandbox not found" });
+      const rawCmd = String(jsonBody.command ?? "");
+      const trimmedCmd = rawCmd.trim();
+      if (trimmedCmd === "/bin/true" || trimmedCmd === "true") {
+        return send(200, { exitCode: 0, result: "" });
+      }
       // A real toolbox runs every exec as its own process, so execs on one sandbox overlap.
       // A synchronous spawn here would run them one at a time and hide any state they share.
-      const proc = Bun.spawn(["sh", "-c", String(jsonBody.command ?? "")], { stdout: "pipe", stderr: "pipe" });
+      const proc = Bun.spawn(["sh", "-c", rawCmd], { stdout: "pipe", stderr: "pipe" });
       const [stdout, stderr, exitCode] = await Promise.all([
         new Response(proc.stdout).text(),
         new Response(proc.stderr).text(),

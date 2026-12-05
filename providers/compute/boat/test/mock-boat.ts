@@ -412,11 +412,23 @@ export async function startMockBoat(dir: string, port = 0, options?: MockBoatOpt
           1000,
           Number(parsedBody.timeoutSeconds ?? parsedBody.timeout_seconds ?? 30) * 1000,
         );
+        const LINUX_MAX_ARG_STRLEN = 131_072;
+        const e2bigReply = () => {
+          // What boat.dev answered live (5 December 2026) for a command of 128 KiB or more:
+          // it runs the command as one `bash -c` argument on Linux (`MAX_ARG_STRLEN = 131072`),
+          // and the guest kernel refuses the exec even when this mock runs on macOS.
+          const stderr = "ascii-exec-spare: line 1: /usr/bin/bash: Argument list too long\n";
+          recordAndSend(200, { exitCode: 126, exit_code: 126, stdout: "", stderr });
+        };
         let proc: ReturnType<typeof spawnSync>;
         if (typeof parsedBody.command === "string" && parsedBody.command.trim().length > 0) {
           const trimmedCmd = parsedBody.command.trim();
           if (trimmedCmd === "/bin/true" || trimmedCmd === "true") {
             recordAndSend(200, { exitCode: 0, exit_code: 0, stdout: "", stderr: "" });
+            return;
+          }
+          if (Buffer.byteLength(parsedBody.command, "utf8") >= LINUX_MAX_ARG_STRLEN) {
+            e2bigReply();
             return;
           }
           proc = spawnSync("sh", ["-c", parsedBody.command], {
@@ -427,6 +439,10 @@ export async function startMockBoat(dir: string, port = 0, options?: MockBoatOpt
           const argv = Array.isArray(parsedBody.argv) ? (parsedBody.argv as string[]) : [];
           if (argv.length === 0) {
             recordAndSend(400, { error: "bad_request", message: "command/argv is empty" });
+            return;
+          }
+          if (argv.some((arg) => Buffer.byteLength(arg, "utf8") >= LINUX_MAX_ARG_STRLEN)) {
+            e2bigReply();
             return;
           }
           const stdin =
@@ -440,10 +456,7 @@ export async function startMockBoat(dir: string, port = 0, options?: MockBoatOpt
           });
         }
         if ((proc.error as NodeJS.ErrnoException | undefined)?.code === "E2BIG") {
-          // What boat.dev answered live (5 December 2026) for a command of 128 KiB or more:
-          // it runs the command as one `bash -c` argument, and the kernel refuses the exec.
-          const stderr = "ascii-exec-spare: line 1: /usr/bin/bash: Argument list too long\n";
-          recordAndSend(200, { exitCode: 126, exit_code: 126, stdout: "", stderr });
+          e2bigReply();
           return;
         }
         recordAndSend(200, {
