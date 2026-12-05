@@ -56,6 +56,13 @@ async fn join_all<T>(mut futs: Vec<BoxedFuture<'_, T>>) -> Vec<T> {
     results.into_iter().map(Option::unwrap).collect()
 }
 
+/// Per-step output filter overrides; `None` inherits the call-level `StepExecution` default.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct StepFilterOverride {
+    pub(super) strip_ansi: Option<bool>,
+    pub(super) omit_stderr_on_success: Option<bool>,
+}
+
 /// Parameters shared by `workspace.run.v1` and `workspace.patch.v1`'s post-patch `verify`.
 pub(super) struct StepExecution {
     pub(super) root: RunDir,
@@ -69,6 +76,8 @@ pub(super) struct StepExecution {
     pub(super) stderr_tail_lines: Option<usize>,
     /// Clear the stderr of a step that exited 0 and did not time out.
     pub(super) omit_stderr_on_success: bool,
+    /// Optional per-step overrides aligned by index with `steps`.
+    pub(super) step_filters: Vec<StepFilterOverride>,
     /// Optional `|`-separated case-insensitive substring filter applied to stdout/stderr.
     pub(super) grep: Option<String>,
     /// Neighbouring lines kept around each `grep` match.
@@ -167,12 +176,17 @@ pub(super) async fn execute_steps(
         (reply.steps, reply.ok, reply.duration_ms)
     };
 
-    for step in &mut steps {
-        if exec.strip_ansi {
+    for (idx, step) in steps.iter_mut().enumerate() {
+        let overrides = exec.step_filters.get(idx).copied().unwrap_or_default();
+        let do_strip_ansi = overrides.strip_ansi.unwrap_or(exec.strip_ansi);
+        let do_omit_stderr = overrides
+            .omit_stderr_on_success
+            .unwrap_or(exec.omit_stderr_on_success);
+        if do_strip_ansi {
             step.stdout = strip_ansi(&step.stdout);
             step.stderr = strip_ansi(&step.stderr);
         }
-        if exec.omit_stderr_on_success && step.exit_code == 0 && !step.timed_out {
+        if do_omit_stderr && step.exit_code == 0 && !step.timed_out {
             step.stderr.clear();
             step.stderr_truncated = false;
         }
@@ -288,21 +302,34 @@ impl Verb for Run {
         if arguments.exclusive_write {
             writer(&call)?;
         }
-        let steps = match (arguments.command.is_empty(), arguments.steps.is_empty()) {
-            (false, true) => vec![
-                RunStepArgument {
-                    command: arguments.command,
-                    env: BTreeMap::new(),
-                    timeout_seconds: None,
-                    directory: None,
+        let (steps, step_filters) = match (arguments.command.is_empty(), arguments.steps.is_empty())
+        {
+            (false, true) => (
+                vec![
+                    RunStepArgument {
+                        command: arguments.command,
+                        env: BTreeMap::new(),
+                        timeout_seconds: None,
+                        directory: None,
+                        strip_ansi: None,
+                        omit_stderr_on_success: None,
+                    }
+                    .step(COMMAND_TIMEOUT)?,
+                ],
+                Vec::new(),
+            ),
+            (true, false) => {
+                let mut filters = Vec::with_capacity(arguments.steps.len());
+                let mut steps = Vec::with_capacity(arguments.steps.len());
+                for s in arguments.steps {
+                    filters.push(StepFilterOverride {
+                        strip_ansi: s.strip_ansi,
+                        omit_stderr_on_success: s.omit_stderr_on_success,
+                    });
+                    steps.push(s.step(COMMAND_TIMEOUT)?);
                 }
-                .step(COMMAND_TIMEOUT)?,
-            ],
-            (true, false) => arguments
-                .steps
-                .into_iter()
-                .map(|s| s.step(COMMAND_TIMEOUT))
-                .collect::<Result<Vec<_>, _>>()?,
+                (steps, filters)
+            }
             (true, true) => return Err(WorkspaceFailure::NoCommand),
             (false, false) => {
                 return Err(WorkspaceFailure::Arguments(
@@ -367,6 +394,7 @@ impl Verb for Run {
                 stdout_tail_lines,
                 stderr_tail_lines,
                 omit_stderr_on_success: arguments.omit_stderr_on_success,
+                step_filters,
                 grep,
                 context_lines,
                 env,

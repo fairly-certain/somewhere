@@ -1,10 +1,10 @@
 # offload.run.v1
 
-Run a workload locally or on a remote sandbox with atomic spend reservation and guaranteed teardown.
+Run a self-contained or declared .somewhere/workloads.yaml workload locally or on a remote sandbox with atomic spend reservation and guaranteed teardown.
 
 - Effect: idempotent_write; undone by placement.release.v1.
-- Use when: Run a build, test, or sharded workload with zero leaked sandboxes.
-- Avoid when: You only want routing advice; call compute.advise.v1.
+- Use when: Run a self-contained command, sharded workload, or declared .somewhere/workloads.yaml task with zero leaked sandboxes.
+- Avoid when: You only want routing advice (call compute.advise.v1), or you need to sync a local git checkout to a remote sandbox (use `sw dev up --provider <instance> && sw dev run -- <cmd> && sw dev down`).
 - Prerequisite, providers observed: Check `sw mcp read compute-brief` or compute.advise.v1.
 - Arguments:
   - `allow_payg`: Allow PAYG spend (default false).

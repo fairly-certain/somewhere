@@ -3000,3 +3000,233 @@ async fn compute_advise_lightweight_go_command_fits_daytona_small_tier_under_bud
     rig.daemon.stop();
     let _ = rig.thread.join();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn advise_distinguishes_local_git_checkout_from_declared_workload_and_preserves_guards() {
+    let local = make_instance(
+        "local",
+        Some(32768),
+        None,
+        vec!["local"],
+        false,
+        Some(DataLocality {
+            residency: Some(DataResidency::Local),
+            region: Some("local".into()),
+            jurisdiction: Some(DataJurisdiction::Local),
+        }),
+        None,
+        Some(ScriptedPressure::new(PressureBand::Saturated, 1.4, 4096, 2)),
+    );
+    let boat = make_instance(
+        "boat-dev",
+        Some(32768),
+        None,
+        vec!["rust", "python"],
+        false,
+        Some(DataLocality {
+            residency: Some(DataResidency::Us),
+            region: Some("us-east-1".into()),
+            jurisdiction: Some(DataJurisdiction::UsEntity),
+        }),
+        Some(ScriptedEconomics::ok(ProviderEconomics {
+            currency: "USD".into(),
+            billing_model: BillingModel::IncludedPool,
+            source: EconomicsSource::Api,
+            as_of: None,
+            observed_at: Some("2026-11-27T10:00:00Z".into()),
+            tiers: vec![PriceTier {
+                size: "default".into(),
+                vcpu: 8,
+                memory_mib: 32768,
+                running_usd_per_hour: 0.036,
+                stopped_usd_per_day: Some(0.0),
+                available: Some(true),
+                unavailable_reason: None,
+            }],
+            allowance: Some(Allowance {
+                included_remaining_usd: Some(18.0),
+                included_total_usd: Some(20.0),
+                wallet_usd: None,
+                renews_at: None,
+            }),
+            quotas: Some(Quotas {
+                active_sandboxes: Some(QuotaWindow {
+                    used: 0,
+                    limit: 100,
+                    remaining: Some(100),
+                    overage_usd_per_unit: None,
+                }),
+                starts_day: Some(QuotaWindow {
+                    used: 10,
+                    limit: 200,
+                    remaining: Some(190),
+                    overage_usd_per_unit: None,
+                }),
+                can_start: Some(true),
+                ..Quotas::default()
+            }),
+            account_scope: Some("boat-acct".into()),
+            server_ttl_exempt: false,
+            data_locality: None,
+            notes: None,
+        })),
+        None,
+    );
+    let daytona = make_instance(
+        "daytona",
+        Some(32768),
+        Some(Cost {
+            per_hour: 0.07,
+            currency: "USD".into(),
+        }),
+        vec!["eu-only"],
+        false,
+        Some(DataLocality {
+            residency: Some(DataResidency::Eu),
+            region: Some("fra".into()),
+            jurisdiction: Some(DataJurisdiction::EuSovereign),
+        }),
+        Some(ScriptedEconomics::ok(ProviderEconomics {
+            currency: "USD".into(),
+            billing_model: BillingModel::Payg,
+            source: EconomicsSource::Api,
+            as_of: None,
+            observed_at: Some("2026-11-27T10:00:00Z".into()),
+            tiers: vec![PriceTier {
+                size: "std".into(),
+                vcpu: 4,
+                memory_mib: 16384,
+                running_usd_per_hour: 0.07,
+                stopped_usd_per_day: None,
+                available: Some(true),
+                unavailable_reason: None,
+            }],
+            allowance: None,
+            quotas: None,
+            account_scope: None,
+            server_ttl_exempt: false,
+            data_locality: None,
+            notes: None,
+        })),
+        None,
+    );
+    let rig = open_compute_rig(vec![local, boat, daytona], BTreeSet::new(), "local");
+    observe_all_inventory_and_providers(&rig.daemon, &["local", "boat-dev", "daytona"], 3).await;
+    let d = &rig.daemon;
+
+    // 1. Ad-hoc remote command (no declared workload): prefers included_pool over payg and
+    //    recommends `sw dev up/run/down` so local git checkouts do not run in an empty sandbox.
+    let op_adhoc = accepted(
+        d,
+        intent(
+            "adv-adhoc-remote",
+            "compute.advise.v1",
+            json!({"command": "python3 -m unittest -v", "mode": "remote"}),
+        ),
+    )
+    .await;
+    let res_adhoc = settled(d, op_adhoc).await.result.expect("adhoc advise");
+    assert_eq!(res_adhoc.output["decision"], "remote");
+    assert_eq!(res_adhoc.output["instance"], "boat-dev");
+    assert_eq!(res_adhoc.output["billing_model"], "included_pool");
+    assert_eq!(
+        res_adhoc.output["next_action"],
+        "sw dev up --provider boat-dev && sw dev run -- <cmd> && sw dev down"
+    );
+    let adhoc_reason = res_adhoc.output["reason"].as_str().expect("reason");
+    assert!(
+        adhoc_reason.contains("sw dev up --provider boat-dev")
+            && adhoc_reason.contains("workloads.yaml")
+            && adhoc_reason.contains("write approval"),
+        "remote advise reason must clearly distinguish local checkout sync and write approval: {adhoc_reason}"
+    );
+    let adhoc_actions: Vec<&str> = res_adhoc.output["next_actions"]
+        .as_array()
+        .expect("next_actions")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(adhoc_actions.contains(&"sw offload run --mode remote --instance boat-dev"));
+
+    // 2. Declared workload: next_action stays `sw offload run --mode remote --instance boat-dev`
+    //    while keeping `sw dev up/run/down` in `next_actions`.
+    let op_wl = accepted(
+        d,
+        intent(
+            "adv-declared-workload",
+            "compute.advise.v1",
+            json!({"workload": "rust-check", "command": "cargo test", "mode": "remote"}),
+        ),
+    )
+    .await;
+    let res_wl = settled(d, op_wl).await.result.expect("workload advise");
+    assert_eq!(res_wl.output["decision"], "remote");
+    assert_eq!(res_wl.output["instance"], "boat-dev");
+    assert_eq!(
+        res_wl.output["next_action"],
+        "sw offload run --mode remote --instance boat-dev"
+    );
+    let wl_actions: Vec<&str> = res_wl.output["next_actions"]
+        .as_array()
+        .expect("next_actions")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        wl_actions.contains(&"sw dev up --provider boat-dev && sw dev run -- <cmd> && sw dev down")
+    );
+
+    // 3. Bound sandbox reuse without declared workload recommends `sw dev run -- <cmd>` (no invalid `--target`).
+    let op_bound = accepted(
+        d,
+        intent(
+            "adv-bound-adhoc",
+            "compute.advise.v1",
+            json!({"command": "pytest", "bound_target": "boat-dev/rdev-1"}),
+        ),
+    )
+    .await;
+    let res_bound = settled(d, op_bound).await.result.expect("bound advise");
+    assert_eq!(res_bound.output["decision"], "reuse_bound");
+    assert_eq!(res_bound.output["next_action"], "sw dev run -- <cmd>");
+    assert!(
+        !res_bound.output["next_action"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("--target"),
+        "bound next_action must not emit non-existent --target flag"
+    );
+
+    // 4. EU residency requiring PAYG still triggers explicit ask_approval (zero silent spend)
+    //    and notes both sw dev up/run/down and sw offload run --allow-payg.
+    let op_payg = accepted(
+        d,
+        intent(
+            "adv-payg-eu",
+            "compute.advise.v1",
+            json!({"command": "pytest", "mode": "remote", "residency": "eu"}),
+        ),
+    )
+    .await;
+    let res_payg = settled(d, op_payg).await.result.expect("payg advise");
+    assert_eq!(res_payg.output["decision"], "ask_approval");
+    assert_eq!(res_payg.output["needs_approval"], true);
+    assert_eq!(res_payg.output["instance"], "daytona");
+    assert_eq!(
+        res_payg.output["next_action"],
+        "sw offload run --instance daytona --allow-payg"
+    );
+    let payg_actions: Vec<&str> = res_payg.output["next_actions"]
+        .as_array()
+        .expect("next_actions")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        payg_actions
+            .contains(&"sw dev up --provider daytona && sw dev run -- <cmd> && sw dev down")
+    );
+
+    rig.daemon.stop();
+    let _ = rig.thread.join();
+}

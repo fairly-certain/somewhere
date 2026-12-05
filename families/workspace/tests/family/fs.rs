@@ -197,6 +197,44 @@ impl Rig {
         record.result.expect("a result").output
     }
 
+    /// Returns the settled output map, hydrating from the retained kernel artifact if the
+    /// result exceeded `MAX_PAYLOAD`, alongside a flag indicating whether it spilled.
+    pub(crate) async fn succeeded_hydrated(
+        &self,
+        id: OperationId,
+    ) -> (serde_json::Map<String, Value>, bool) {
+        let record = self.settled(id).await;
+        assert_eq!(
+            record.state,
+            OperationState::Settled(Terminal::Succeeded),
+            "{:?}",
+            record.result
+        );
+        let result = record.result.expect("a result");
+        if result.output.contains_key("verify") || result.artifacts.is_empty() {
+            return (result.output, false);
+        }
+        let reader = self.daemon.log_reader().await.expect("log reader");
+        for artifact in result.artifacts.iter().rev() {
+            if let Some(body) = reader.artifact(artifact.reference).expect("artifact read") {
+                if let Some(map) = body.get("output").and_then(Value::as_object)
+                    && map.contains_key("verify")
+                {
+                    return (map.clone(), true);
+                }
+                if let Some(map) = body.as_object()
+                    && map.contains_key("verify")
+                {
+                    return (map.clone(), true);
+                }
+            }
+        }
+        panic!(
+            "no artifact contained verify output; output={:?} artifacts={:?}",
+            result.output, result.artifacts
+        );
+    }
+
     pub(crate) async fn refused(&self, id: OperationId) -> (String, String) {
         let record = self.settled(id).await;
         let error = record
@@ -1251,5 +1289,139 @@ async fn revert_restores_patch_in_default_home_scope_without_repository_or_root(
     assert!(
         !rig.fs.lock().files.contains_key("scratch.txt"),
         "reverted home-scope file must be removed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_patch_verify_omits_passing_ansi_stderr_by_default_and_preserves_failing_stderr() {
+    let rig = rig().await;
+
+    // (a) Passing verify with 200 lines of noisy ANSI stderr omits stderr and strips ANSI by default.
+    let pass_default = rig
+        .submit(
+            "patch-verify-noisy-default",
+            PATCH,
+            scoped(json!({
+                "edits": [{"path": "src/a.txt", "op": "replace_exact", "target": "beta", "replacement": "beta-1"}],
+                "verify": [{"command": ["noisy-ansi-pass"]}]
+            })),
+        )
+        .await;
+    let out_default = rig.succeeded(pass_default).await;
+    assert_eq!(out_default["applied"], json!(true));
+    assert_eq!(out_default["verify"]["ok"], json!(true));
+    let default_step = &out_default["verify"]["steps"][0];
+    assert_eq!(
+        default_step["stdout"],
+        json!("ok 16/16 tests passed\n"),
+        "ANSI escapes must be stripped from passing verify stdout by default"
+    );
+    assert_eq!(
+        default_step["stderr"],
+        json!(""),
+        "passing verify stderr must be omitted by default"
+    );
+    let after_bytes = serde_json::to_vec(&out_default["verify"])
+        .expect("verify json")
+        .len();
+    assert!(
+        after_bytes <= 1024,
+        "default passing verify payload must stay crisp <= 1 KiB, got {after_bytes} B"
+    );
+
+    // (b) Failing verify (exit_code != 0) preserves stderr with ANSI stripped by default.
+    let fail_default = rig
+        .submit(
+            "patch-verify-noisy-fail",
+            PATCH,
+            scoped(json!({
+                "edits": [{"path": "src/a.txt", "op": "replace_exact", "target": "beta-1", "replacement": "beta-2"}],
+                "verify": [{"command": ["noisy-ansi-fail"]}]
+            })),
+        )
+        .await;
+    let out_fail = rig.succeeded(fail_default).await;
+    assert_eq!(out_fail["verify"]["ok"], json!(false));
+    assert_eq!(out_fail["verify"]["exit_code"], json!(1));
+    let fail_stderr = out_fail["verify"]["steps"][0]["stderr"]
+        .as_str()
+        .expect("failing stderr");
+    assert!(
+        fail_stderr.contains("AssertionError: expected 2 to equal 3")
+            && fail_stderr.contains("test/noisy.test.mjs:42")
+            && !fail_stderr.contains('\u{001b}'),
+        "failing verify must preserve diagnostic stderr with ANSI stripped by default: {fail_stderr:?}"
+    );
+
+    // (c1) Explicit top-level omit_stderr_on_success: false returns noisy stderr on success
+    // (proving the before/after byte reduction: > 5 KiB unfiltered vs <= 1 KiB default).
+    let pass_keep_top = rig
+        .submit(
+            "patch-verify-noisy-keep-top",
+            PATCH,
+            scoped(json!({
+                "edits": [{"path": "src/a.txt", "op": "replace_exact", "target": "beta-2", "replacement": "beta-3"}],
+                "verify": [{"command": ["noisy-ansi-pass"]}],
+                "omit_stderr_on_success": false
+            })),
+        )
+        .await;
+    let (out_keep_top, spilled_top) = rig.succeeded_hydrated(pass_keep_top).await;
+    assert_eq!(out_keep_top["verify"]["ok"], json!(true));
+    assert!(
+        spilled_top,
+        "unfiltered 200-line noisy verify stderr exceeds inline payload budget and spills"
+    );
+    let kept_stderr = out_keep_top["verify"]["steps"][0]["stderr"]
+        .as_str()
+        .expect("kept stderr");
+    assert!(
+        kept_stderr.contains("warn[200]: verbose passing fixture diagnostic line")
+            && !kept_stderr.contains('\u{001b}'),
+        "explicit omit_stderr_on_success: false must preserve stderr (with ANSI still stripped by default): {kept_stderr:?}"
+    );
+    let before_bytes = serde_json::to_vec(&out_keep_top["verify"])
+        .expect("verify json")
+        .len();
+    assert!(
+        before_bytes > 5000 && after_bytes * 10 < before_bytes,
+        "expected >10x verify payload reduction (before={before_bytes} B, after={after_bytes} B)"
+    );
+
+    // (c2) Explicit per-step omit_stderr_on_success: false & strip_ansi: false override defaults.
+    let pass_keep_step = rig
+        .submit(
+            "patch-verify-noisy-keep-step",
+            PATCH,
+            scoped(json!({
+                "edits": [{"path": "src/a.txt", "op": "replace_exact", "target": "beta-3", "replacement": "beta-4"}],
+                "verify": [
+                    {"command": ["noisy-ansi-pass"], "omit_stderr_on_success": false, "strip_ansi": false},
+                    {"command": ["noisy-ansi-pass"]}
+                ]
+            })),
+        )
+        .await;
+    let (out_keep_step, _) = rig.succeeded_hydrated(pass_keep_step).await;
+    assert_eq!(out_keep_step["verify"]["ok"], json!(true));
+    let step0_stderr = out_keep_step["verify"]["steps"][0]["stderr"]
+        .as_str()
+        .expect("step0 stderr");
+    let step0_stdout = out_keep_step["verify"]["steps"][0]["stdout"]
+        .as_str()
+        .expect("step0 stdout");
+    assert!(
+        step0_stderr.contains("\u{001b}[33mwarn[200]:") && step0_stdout.contains("\u{001b}[32m"),
+        "per-step overrides must preserve raw ANSI stderr/stdout on step 0"
+    );
+    assert_eq!(
+        out_keep_step["verify"]["steps"][1]["stderr"],
+        json!(""),
+        "sibling step 1 without override still omits passing stderr"
+    );
+    assert_eq!(
+        out_keep_step["verify"]["steps"][1]["stdout"],
+        json!("ok 16/16 tests passed\n"),
+        "sibling step 1 without override still strips ANSI"
     );
 }

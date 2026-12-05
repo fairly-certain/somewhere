@@ -16,7 +16,7 @@ use sw_verb::{Answer, Asks, Described, Interactive, NonReplayable, Ran, Verb};
 use super::args::PatchArguments;
 use super::out::{PatchOut, VerifyOut};
 use super::read::{RUNNING, SCOPE};
-use super::run::{OUTPUT_BYTES, StepExecution, execute_steps};
+use super::run::{OUTPUT_BYTES, StepExecution, StepFilterOverride, execute_steps};
 use super::{PATCH_TIMEOUT, running};
 use crate::failure::WorkspaceFailure;
 use crate::{COMMAND_TIMEOUT, Instances, writer};
@@ -67,7 +67,15 @@ impl Verb for Patch {
                     ("step", "A name for the step; the Intent key when absent."),
                     (
                         "verify",
-                        "Optional commands run concurrently right after the patch under the same writer Lease (any \"{touched}\" argv item expands to the patched file paths).",
+                        "Optional commands run concurrently right after the patch under the same writer Lease (any \"{touched}\" argv item expands to the patched file paths); each step accepts optional strip_ansi and omit_stderr_on_success overrides.",
+                    ),
+                    (
+                        "strip_ansi",
+                        "True by default: strip ANSI escape codes and carriage-return progress redraws from verify stdout and stderr.",
+                    ),
+                    (
+                        "omit_stderr_on_success",
+                        "True by default: drop the stderr of a verify step that exits 0, keeping its stdout, while preserving stderr when verify fails.",
                     ),
                     (
                         "revert_on_verify_failure",
@@ -138,11 +146,15 @@ impl Interactive for Patch {
             }
             edited_paths.insert(edit.path.clone());
         }
-        let verify_steps = arguments
-            .verify
-            .into_iter()
-            .map(|s| s.step(COMMAND_TIMEOUT))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut step_filters = Vec::with_capacity(arguments.verify.len());
+        let mut verify_steps = Vec::with_capacity(arguments.verify.len());
+        for s in arguments.verify {
+            step_filters.push(StepFilterOverride {
+                strip_ansi: s.strip_ansi,
+                omit_stderr_on_success: s.omit_stderr_on_success,
+            });
+            verify_steps.push(s.step(COMMAND_TIMEOUT)?);
+        }
         let per_file = arguments.best_effort && edited_paths.len() > 1;
         let (workspace, bound) = writer(&call)?;
         let reached = self.instances.fs(&scope)?;
@@ -209,10 +221,11 @@ impl Interactive for Patch {
                     steps: expanded_steps,
                     stop_on_error: Some(false),
                     parallel,
-                    strip_ansi: true,
+                    strip_ansi: arguments.strip_ansi,
                     stdout_tail_lines: Some(VERIFY_TAIL_LINES),
                     stderr_tail_lines: Some(VERIFY_TAIL_LINES),
-                    omit_stderr_on_success: false,
+                    omit_stderr_on_success: arguments.omit_stderr_on_success,
+                    step_filters,
                     grep: None,
                     context_lines: 0,
                     env: BTreeMap::new(),

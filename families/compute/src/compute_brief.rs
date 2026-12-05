@@ -44,7 +44,7 @@ impl ComputeBriefPacket {
         local_pressure: Option<Arc<dyn HostPressureSource>>,
     ) -> Result<Self, sw_digest::CanonicalError> {
         let fold = sw_digest::digest::<Fold>(
-            &json!({"view": COMPUTE_BRIEF_VIEW, "fold": "forge-family-compute.brief.v3"})
+            &json!({"view": COMPUTE_BRIEF_VIEW, "fold": "forge-family-compute.brief.v4"})
                 .to_string(),
         )?;
         Ok(Self {
@@ -518,11 +518,18 @@ fn build_payload(
         note: "User approval required before PAYG spend; inspect placement.plan.v1.".into(),
     });
 
+    let auto_offload_tiers = if has_eligible_included_pool(&active_pools, &alerts) {
+        vec!["included_pool"]
+    } else {
+        Vec::new()
+    };
+
     ComputeBriefPayload {
         host,
         policy: BriefPolicy {
-            auto_offload_tiers: ["included_pool"],
+            auto_offload_tiers,
             payg_requires_approval: true,
+            write_approval: Some("daemon_policy"),
         },
         active_pools,
         alerts,
@@ -535,14 +542,73 @@ fn build_payload(
             },
             BriefAction {
                 capability: crate::PLAN,
-                when: "Compare providers, PAYG, or residency",
+                when: "Compare PAYG or residency",
+            },
+            BriefAction {
+                capability: "sw dev up --provider <instance> && sw dev run -- <cmd> && sw dev down",
+                when: "Sync local git checkout remotely",
             },
             BriefAction {
                 capability: "sw offload run",
-                when: "Run workload locally or remotely",
+                when: "Self-contained or workloads.yaml (policy-gated)",
             },
         ],
     }
+}
+
+fn quota_window_full(window: &str) -> bool {
+    let Some((used, limit)) = window.split_once('/') else {
+        return false;
+    };
+    match (used.trim().parse::<u64>(), limit.trim().parse::<u64>()) {
+        (Ok(u), Ok(l)) => l > 0 && u >= l,
+        _ => false,
+    }
+}
+
+fn alert_blocks_target(alert: &str, target: &str) -> bool {
+    let Some(rest) = alert
+        .strip_prefix("SW_BILLING_UNMANAGEABLE:")
+        .or_else(|| alert.strip_prefix("quota_blocked:"))
+        .or_else(|| alert.strip_prefix("starts_24h_exhausted:"))
+    else {
+        return false;
+    };
+    let subject = rest.trim().split_ascii_whitespace().next().unwrap_or("");
+    !subject.is_empty() && subject == target
+}
+
+fn has_eligible_included_pool(pools: &[BriefPool], alerts: &[String]) -> bool {
+    pools.iter().any(|pool| {
+        if pool.billing_model != BillingModel::IncludedPool.as_str() {
+            return false;
+        }
+        if pool.allowance_remaining_usd.is_some_and(|rem| rem <= 0.0) {
+            return false;
+        }
+        if pool.running.as_deref().is_some_and(quota_window_full) {
+            return false;
+        }
+        if pool.starts_24h.as_deref().is_some_and(quota_window_full) {
+            return false;
+        }
+        let pool_blocked = alerts.iter().any(|a| {
+            alert_blocks_target(a, &pool.pool)
+                || pool
+                    .account_scope
+                    .as_deref()
+                    .is_some_and(|scope| alert_blocks_target(a, scope))
+        });
+        if pool_blocked {
+            return false;
+        }
+        if pool.profiles.is_empty() {
+            return true;
+        }
+        pool.profiles
+            .iter()
+            .any(|profile| !alerts.iter().any(|a| alert_blocks_target(a, &profile.id)))
+    })
 }
 
 #[cfg(test)]
@@ -1256,14 +1322,14 @@ mod tests {
         let packet = ComputeBriefPacket::new(Arc::new(ProviderFreshnessTracker::new()), None)
             .expect("packet");
         let expected_fold = sw_digest::digest::<Fold>(
-            &json!({"view": COMPUTE_BRIEF_VIEW, "fold": "forge-family-compute.brief.v3"})
+            &json!({"view": COMPUTE_BRIEF_VIEW, "fold": "forge-family-compute.brief.v4"})
                 .to_string(),
         )
         .expect("fold");
         assert_eq!(packet.fold(), expected_fold);
         assert_eq!(
             packet.fold().to_string(),
-            "sha256:17825abc0b12e22b549d7a2c213c113620b493c3880186da3587f5340925f6d0",
+            "sha256:fa1f0cf2140d680caa29c847c4d541be1a21614af75de547f87d00ccbdee2a45",
             "fold digest changed; update pinned digest when bumping brief.vN"
         );
 
@@ -1285,7 +1351,7 @@ mod tests {
         let rendered = serde_json::to_string(&payload).expect("json");
         assert_eq!(
             rendered,
-            r#"{"host":{"band":"quiet","cpu_load_ratio":0.18,"mem_available_mib":41200,"mem_total_mib":57344,"active_heavy_jobs":0},"policy":{"auto_offload_tiers":["included_pool"],"payg_requires_approval":true},"active_pools":[{"pool":"local","owner":"local","kind":"firecracker","billing_model":"local_free","residency":"local","available_mib":41200,"profiles":[{"id":"local","mem_mib":57344,"tags":["local","firecracker"]}]},{"pool":"boat","account_scope":"boat-acct","owner":"local","kind":"boat","billing_model":"included_pool","residency":"us","allowance_remaining_usd":18.8,"allowance_limit_usd":20.0,"running":"0/100","starts_24h":"38/200","profiles":[{"id":"boat-dev","mem_mib":32768,"usd_h":0.036,"tags":["rust"]}]}],"alerts":["SW_BILLING_UNMANAGEABLE: scaleway"],"payg_summary":{"count":1,"instances":["scaleway (EUR 0.25/h, eu)"],"note":"User approval required before PAYG spend; inspect placement.plan.v1."},"next_actions":[{"capability":"compute.advise.v1","when":"Decide local vs remote"},{"capability":"placement.plan.v1","when":"Compare providers, PAYG, or residency"},{"capability":"sw offload run","when":"Run workload locally or remotely"}]}"#,
+            r#"{"host":{"band":"quiet","cpu_load_ratio":0.18,"mem_available_mib":41200,"mem_total_mib":57344,"active_heavy_jobs":0},"policy":{"auto_offload_tiers":["included_pool"],"payg_requires_approval":true,"write_approval":"daemon_policy"},"active_pools":[{"pool":"local","owner":"local","kind":"firecracker","billing_model":"local_free","residency":"local","available_mib":41200,"profiles":[{"id":"local","mem_mib":57344,"tags":["local","firecracker"]}]},{"pool":"boat","account_scope":"boat-acct","owner":"local","kind":"boat","billing_model":"included_pool","residency":"us","allowance_remaining_usd":18.8,"allowance_limit_usd":20.0,"running":"0/100","starts_24h":"38/200","profiles":[{"id":"boat-dev","mem_mib":32768,"usd_h":0.036,"tags":["rust"]}]}],"alerts":["SW_BILLING_UNMANAGEABLE: scaleway"],"payg_summary":{"count":1,"instances":["scaleway (EUR 0.25/h, eu)"],"note":"User approval required before PAYG spend; inspect placement.plan.v1."},"next_actions":[{"capability":"compute.advise.v1","when":"Decide local vs remote"},{"capability":"placement.plan.v1","when":"Compare PAYG or residency"},{"capability":"sw dev up --provider <instance> && sw dev run -- <cmd> && sw dev down","when":"Sync local git checkout remotely"},{"capability":"sw offload run","when":"Self-contained or workloads.yaml (policy-gated)"}]}"#,
             "compute-brief canonical output changed; bump forge-family-compute.brief.vN and update this pinned fixture"
         );
     }
@@ -1441,6 +1507,112 @@ mod tests {
             payg.note.contains("approval required"),
             "PAYG approval warning must be preserved: {}",
             payg.note
+        );
+    }
+
+    #[test]
+    fn policy_auto_offload_tiers_reflects_live_included_pool_eligibility_and_sync_guidance() {
+        // 1. Healthy included_pool -> auto_offload_tiers=["included_pool"], write_approval="daemon_policy",
+        //    and next_actions explicitly separates `sw dev up/run/down` from `sw offload run`.
+        let rows = vec![
+            local_row(),
+            boat_row("boat-dev", "boat-acct", &["rust"]),
+            payg_row("daytona", 0.067, Some(DataResidency::Eu)),
+        ];
+        let payload = build_payload(quiet_host(), &rows, &BTreeMap::new(), Vec::new());
+        assert_eq!(payload.policy.auto_offload_tiers, vec!["included_pool"]);
+        assert!(payload.policy.payg_requires_approval);
+        assert_eq!(payload.policy.write_approval, Some("daemon_policy"));
+        let caps: Vec<&str> = payload.next_actions.iter().map(|a| a.capability).collect();
+        assert!(
+            caps.iter()
+                .any(|c| c.contains("sw dev up --provider <instance>") && c.contains("sw dev down")),
+            "next_actions must surface sw dev up/run/down for local checkouts: {caps:?}"
+        );
+        assert!(caps.contains(&"sw offload run"));
+
+        // 2. Local + PAYG only (no included_pool) -> auto_offload_tiers is empty.
+        let payg_only = vec![
+            local_row(),
+            payg_row("daytona", 0.067, Some(DataResidency::Eu)),
+        ];
+        let p_payg = build_payload(quiet_host(), &payg_only, &BTreeMap::new(), Vec::new());
+        assert!(
+            p_payg.policy.auto_offload_tiers.is_empty(),
+            "no included_pool configured must not claim auto_offload_tiers=[included_pool]"
+        );
+
+        // 3. F_pool_empty: boat allowance $0.00 remaining AND exe 25/25 running -> empty auto_offload_tiers.
+        let mut boat_empty = boat_row("boat-dev", "boat-acct", &["rust"]);
+        boat_empty
+            .1
+            .economics
+            .as_mut()
+            .expect("econ")
+            .allowance
+            .as_mut()
+            .expect("allowance")
+            .included_remaining_usd = Some(0.0);
+        let mut exe_full = exe_row("exe-dev", "exe-acct", &["rust"]);
+        exe_full
+            .1
+            .economics
+            .as_mut()
+            .expect("econ")
+            .quotas
+            .as_mut()
+            .expect("quotas")
+            .active_sandboxes
+            .as_mut()
+            .expect("active")
+            .used = 25;
+        let p_empty = build_payload(
+            quiet_host(),
+            &[local_row(), boat_empty, exe_full.clone()],
+            &BTreeMap::new(),
+            Vec::new(),
+        );
+        assert!(
+            p_empty.policy.auto_offload_tiers.is_empty(),
+            "exhausted included pools must not claim auto_offload_tiers=[included_pool]"
+        );
+
+        // 4. F_quota_out: boat starts_24h exhausted (200/200) while exe is healthy -> still has eligible included_pool.
+        let mut boat_quota = boat_row("boat-dev", "boat-acct", &["rust"]);
+        boat_quota
+            .1
+            .economics
+            .as_mut()
+            .expect("econ")
+            .quotas
+            .as_mut()
+            .expect("quotas")
+            .starts_day
+            .as_mut()
+            .expect("starts_day")
+            .used = 200;
+        let p_failover = build_payload(
+            quiet_host(),
+            &[
+                local_row(),
+                boat_quota.clone(),
+                exe_row("exe-dev", "exe-acct", &["rust"]),
+            ],
+            &BTreeMap::new(),
+            vec!["starts_24h_exhausted: boat-dev".into()],
+        );
+        assert_eq!(p_failover.policy.auto_offload_tiers, vec!["included_pool"]);
+
+        // 5. Only included_pool has active SW_BILLING_UNMANAGEABLE alert -> empty auto_offload_tiers.
+        let p_alert = build_payload(
+            quiet_host(),
+            &[local_row(), boat_row("boat-dev", "boat-acct", &["rust"])],
+            &BTreeMap::new(),
+            vec!["SW_BILLING_UNMANAGEABLE: boat-dev (0 running)".into()],
+        );
+        assert!(
+            p_alert.policy.auto_offload_tiers.is_empty(),
+            "billing-alerted included pool must not claim auto_offload_tiers=[included_pool]"
         );
     }
 

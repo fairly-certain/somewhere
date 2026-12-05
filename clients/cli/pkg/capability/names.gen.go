@@ -241,7 +241,7 @@ const (
 	NetworkVerifyV1 = "network.verify.v1"
 	// OffloadCleanupV1 is offload.cleanup.v1: Delete ephemeral offload sandboxes and release the associated placement reservation.
 	OffloadCleanupV1 = "offload.cleanup.v1"
-	// OffloadRunV1 is offload.run.v1: Run a workload locally or on a remote sandbox with atomic spend reservation and guaranteed teardown.
+	// OffloadRunV1 is offload.run.v1: Run a self-contained or declared .somewhere/workloads.yaml workload locally or on a remote sandbox with atomic spend reservation and guaranteed teardown.
 	OffloadRunV1 = "offload.run.v1"
 	// PipelinesObserveV1 is pipelines.observe.v1: Read tracked repository pipelines from the Context's CodeRole extension into the pipelines View.
 	PipelinesObserveV1 = "pipelines.observe.v1"

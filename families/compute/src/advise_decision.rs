@@ -142,6 +142,29 @@ impl<'a> DecisionCtx<'a> {
             .as_ref()
             .and_then(|e| e.account_scope.clone());
         let hourly = cand.cost.as_ref().map(|c| c.per_hour);
+        let has_declared_workload = self
+            .args
+            .workload
+            .as_deref()
+            .is_some_and(|w| !w.trim().is_empty());
+        let next_action = if has_declared_workload {
+            "sw offload run".into()
+        } else {
+            "sw dev run -- <cmd>".into()
+        };
+        let next_actions = if has_declared_workload {
+            vec![
+                "sw offload run".into(),
+                "sw dev run -- <cmd>".into(),
+                crate::PLAN.into(),
+            ]
+        } else {
+            vec![
+                "sw dev run -- <cmd>".into(),
+                "sw offload run".into(),
+                crate::PLAN.into(),
+            ]
+        };
         Some(AdviceMade {
             decision: "reuse_bound".into(),
             instance: Some(fp.row.instance.clone()),
@@ -151,12 +174,14 @@ impl<'a> DecisionCtx<'a> {
             estimated_hourly_usd: hourly,
             estimated_cost_usd: hourly,
             host_pressure: self.hp_summary.clone(),
-            reason: format!("Bound sandbox {bound} is healthy and matches workload constraints."),
+            reason: format!(
+                "Bound sandbox {bound} is healthy and matches workload constraints. Use `sw dev run -- <cmd>` to delta-sync and run a local git checkout, or `sw offload run` for a declared .somewhere/workloads.yaml or self-contained workload."
+            ),
             needs_approval: false,
             plan_digest: None,
             fallback: None,
-            next_action: format!("sw offload run --target {bound}"),
-            next_actions: vec!["sw offload run".into(), crate::PLAN.into()],
+            next_action,
+            next_actions,
         })
     }
 
@@ -272,6 +297,11 @@ impl<'a> DecisionCtx<'a> {
         }
         let hourly = cand.cost.as_ref().map(|c| c.per_hour);
         let scope = row.and_then(|r| r.economics.as_ref().and_then(|e| e.account_scope.clone()));
+        let dev_cmd = format!(
+            "sw dev up --provider {} && sw dev run -- <cmd> && sw dev down",
+            sel.instance
+        );
+        let offload_cmd = format!("sw offload run --instance {} --allow-payg", sel.instance);
         Some(AdviceMade {
             decision: "ask_approval".into(),
             instance: Some(sel.instance.clone()),
@@ -285,15 +315,15 @@ impl<'a> DecisionCtx<'a> {
             estimated_cost_usd: hourly,
             host_pressure: self.hp_summary.clone(),
             reason: format!(
-                "No local or included_pool provider fits; PAYG instance {} fits at ${:.4}/h and requires explicit approval.",
+                "No local or included_pool provider fits; PAYG instance {} fits at ${:.4}/h and requires explicit approval before spend. After approval, use `{dev_cmd}` to sync a local git checkout or `{offload_cmd}` for a self-contained/declared workload.",
                 sel.instance,
                 hourly.unwrap_or(0.0)
             ),
             needs_approval: true,
             plan_digest: Some(payg_plan.plan_digest),
             fallback: None,
-            next_action: format!("sw offload run --instance {} --allow-payg", sel.instance),
-            next_actions: vec!["sw offload run".into(), crate::PLAN.into()],
+            next_action: offload_cmd,
+            next_actions: vec![dev_cmd, "sw offload run".into(), crate::PLAN.into()],
         })
     }
 
@@ -322,6 +352,16 @@ impl<'a> DecisionCtx<'a> {
         } else {
             ""
         };
+        let dev_cmd = format!(
+            "sw dev up --provider {} && sw dev run -- <cmd> && sw dev down",
+            cand.instance
+        );
+        let offload_cmd = format!("sw offload run --mode remote --instance {}", cand.instance);
+        let has_declared_workload = self
+            .args
+            .workload
+            .as_deref()
+            .is_some_and(|w| !w.trim().is_empty());
         let reason = if is_local {
             format!(
                 "Host pressure is {band_str}; running locally on {} at $0.00/h.{vpn_note}",
@@ -329,7 +369,7 @@ impl<'a> DecisionCtx<'a> {
             )
         } else {
             format!(
-                "Host pressure is {band_str}; selected {} ({}) at ${:.4}/h.{vpn_note}",
+                "Host pressure is {band_str}; selected {} ({}) at ${:.4}/h.{vpn_note} Use `{dev_cmd}` to sync and run a local git checkout; `sw offload run` is for self-contained or declared .somewhere/workloads.yaml workloads and requires daemon write approval unless pre-approved.",
                 cand.instance,
                 billing.map_or("remote", BillingModel::as_str),
                 hourly.unwrap_or(0.0)
@@ -370,10 +410,25 @@ impl<'a> DecisionCtx<'a> {
                     })
             })
         };
-        let next_action = if is_local {
-            "sw offload run --mode local".into()
+        let (next_action, next_actions) = if is_local {
+            (
+                "sw offload run --mode local".into(),
+                vec![
+                    "sw offload run".into(),
+                    crate::PLAN.into(),
+                    crate::APPLY.into(),
+                ],
+            )
+        } else if has_declared_workload {
+            (
+                offload_cmd.clone(),
+                vec![offload_cmd, dev_cmd, crate::PLAN.into()],
+            )
         } else {
-            format!("sw offload run --mode remote --instance {}", cand.instance)
+            (
+                dev_cmd.clone(),
+                vec![dev_cmd, offload_cmd, crate::PLAN.into()],
+            )
         };
         AdviceMade {
             decision: decision.into(),
@@ -389,11 +444,7 @@ impl<'a> DecisionCtx<'a> {
             plan_digest: Some(plan.plan_digest.clone()),
             fallback,
             next_action,
-            next_actions: vec![
-                "sw offload run".into(),
-                crate::PLAN.into(),
-                crate::APPLY.into(),
-            ],
+            next_actions,
         }
     }
 }

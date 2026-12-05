@@ -38,8 +38,10 @@ pub(crate) struct BriefHost {
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct BriefPolicy {
-    pub(crate) auto_offload_tiers: [&'static str; 1],
+    pub(crate) auto_offload_tiers: Vec<&'static str>,
     pub(crate) payg_requires_approval: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) write_approval: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -94,6 +96,7 @@ pub(crate) struct BriefPaygSummary {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct BriefAction {
     pub(crate) capability: &'static str,
+    #[serde(skip_serializing_if = "str::is_empty")]
     pub(crate) when: &'static str,
 }
 
@@ -196,6 +199,15 @@ pub(crate) fn shrink_to_budget(payload: &mut ComputeBriefPayload, limit: usize) 
         return;
     }
 
+    // 2b. Drop explanatory next_actions `when` text before clearing PAYG warnings or trimming
+    //     pool profiles, keeping every capability/command hint intact.
+    for action in &mut payload.next_actions {
+        action.when = "";
+    }
+    if encoded_len(payload) <= limit {
+        return;
+    }
+
     // 3. Clear PAYG note and truncate PAYG instances (6 -> 4 -> 3).
     if let Some(payg) = &mut payload.payg_summary {
         payg.note.clear();
@@ -252,7 +264,11 @@ pub(crate) fn shrink_to_budget(payload: &mut ComputeBriefPayload, limit: usize) 
     if encoded_len(payload) <= limit {
         return;
     }
-    for max_actions in [2usize, 1, 0] {
+    payload.policy.write_approval = None;
+    if encoded_len(payload) <= limit {
+        return;
+    }
+    for max_actions in [3usize, 2, 1, 0] {
         payload.next_actions.truncate(max_actions);
         if encoded_len(payload) <= limit {
             return;

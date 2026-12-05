@@ -188,6 +188,10 @@ scoped! {
         step: Option<String>,
         #[serde(default)]
         verify: Vec<RunStepArgument>,
+        #[serde(default = "default_true")]
+        strip_ansi: bool,
+        #[serde(default = "default_true")]
+        omit_stderr_on_success: bool,
         #[serde(default)]
         revert_on_verify_failure: bool,
         #[serde(default)]
@@ -453,6 +457,12 @@ pub(crate) struct RunStepArgument {
     #[serde(default)]
     #[schemars(with = "String")]
     pub(crate) directory: Option<String>,
+    #[serde(default)]
+    #[schemars(with = "bool")]
+    pub(crate) strip_ansi: Option<bool>,
+    #[serde(default)]
+    #[schemars(with = "bool")]
+    pub(crate) omit_stderr_on_success: Option<bool>,
 }
 
 /// A timeout of `seconds`, at least one second and at most `cap`; `default` when unnamed.

@@ -178,10 +178,10 @@ impl Verb for OffloadRun {
 
     fn describe() -> Described {
         Described::new(
-            "Run a workload locally or on a remote sandbox with atomic spend reservation and guaranteed teardown.",
-            "Run a build, test, or sharded workload with zero leaked sandboxes.",
+            "Run a self-contained or declared .somewhere/workloads.yaml workload locally or on a remote sandbox with atomic spend reservation and guaranteed teardown.",
+            "Run a self-contained command, sharded workload, or declared .somewhere/workloads.yaml task with zero leaked sandboxes.",
         )
-        .avoid_when("You only want routing advice; call compute.advise.v1.")
+        .avoid_when("You only want routing advice (call compute.advise.v1), or you need to sync a local git checkout to a remote sandbox (use `sw dev up --provider <instance> && sw dev run -- <cmd> && sw dev down`).")
         .prerequisite(
             "providers observed",
             Some("Check sw://views/compute-brief or compute.advise.v1."),
@@ -333,8 +333,13 @@ impl Verb for OffloadRun {
             } else {
                 ""
             };
+            let sync_hint = if decision == "remote" && args.machine.is_none() {
+                "; ephemeral offload sandboxes do not sync local git checkouts (use `sw dev up --provider <instance> && sw dev run -- <cmd> && sw dev down` for local repositories)"
+            } else {
+                ""
+            };
             return Err(ComputeFailure::Effect(format!(
-                "offload command exited with status {code}{released_note}"
+                "offload command exited with status {code}{released_note}{sync_hint}"
             )));
         }
         let output_artifacts = if decision != "local" && !args.artifacts.is_empty() {

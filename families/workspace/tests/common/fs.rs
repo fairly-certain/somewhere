@@ -548,6 +548,24 @@ impl WorkspaceFs for MemoryFs {
                         stdout = "out 1\nout 2\nout 3\n".into();
                         (2, "err 1\nerr 2\nerr 3\n".into())
                     }
+                    [first, ..] if first == "noisy-ansi-pass" => {
+                        stdout = "\u{001b}[32mok 16/16 tests passed\u{001b}[0m\n".into();
+                        let mut err = String::new();
+                        for i in 1..=200 {
+                            err.push_str(&format!(
+                                "\u{001b}[33mwarn[{i:03}]: verbose passing fixture diagnostic line\u{001b}[0m\n"
+                            ));
+                        }
+                        (0, err)
+                    }
+                    [first, ..] if first == "noisy-ansi-fail" => {
+                        stdout = "\u{001b}[31mnot ok 1 - desk state failed\u{001b}[0m\n".into();
+                        (
+                            1,
+                            "\u{001b}[31mAssertionError: expected 2 to equal 3\u{001b}[0m\n\u{001b}[2m  at test/noisy.test.mjs:42\u{001b}[0m\n"
+                                .into(),
+                        )
+                    }
                     [first, paths @ ..] if first == "fmt" => {
                         let mut state = self.lock();
                         for path in paths {

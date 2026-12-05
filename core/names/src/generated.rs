@@ -235,7 +235,7 @@ pub const MIRROR_SERVE_V1: &str = "mirror.serve.v1";
 pub const NETWORK_VERIFY_V1: &str = "network.verify.v1";
 /// Delete ephemeral offload sandboxes and release the associated placement reservation.
 pub const OFFLOAD_CLEANUP_V1: &str = "offload.cleanup.v1";
-/// Run a workload locally or on a remote sandbox with atomic spend reservation and guaranteed teardown.
+/// Run a self-contained or declared .somewhere/workloads.yaml workload locally or on a remote sandbox with atomic spend reservation and guaranteed teardown.
 pub const OFFLOAD_RUN_V1: &str = "offload.run.v1";
 /// Read tracked repository pipelines from the Context's CodeRole extension into the pipelines View.
 pub const PIPELINES_OBSERVE_V1: &str = "pipelines.observe.v1";
