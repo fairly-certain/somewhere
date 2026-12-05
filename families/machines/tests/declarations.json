@@ -1210,7 +1210,7 @@
     "follow_up": false,
     "input": "sha256:5a40f0638384e6fab4a14acb80a3616c7adf46dfdfe5652354129897e5c52cdd",
     "instance": null,
-    "interruptible": false,
+    "interruptible": true,
     "leases": [],
     "name": "machine.forward.v1",
     "origin": "None",

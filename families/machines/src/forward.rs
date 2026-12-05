@@ -325,6 +325,7 @@ pub(crate) fn register(
             o.resource = Some(crate::handlers::machine_resource(instances));
             o.publishes = vec!["operation".into()];
             o.timeout = MAX_TIMEOUT;
+            o.interruptible = true;
         },
     ))?);
     Ok(())

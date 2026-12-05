@@ -12,8 +12,9 @@ use crate::advise_types::{
 };
 use crate::allowance::enforce_compute_allowance;
 use crate::failure::ComputeFailure;
+use crate::fleet_dedup::{account_scope, aggregate_scope_owned, effective_scope_ledger};
 use crate::placement::{
-    Candidate, FleetProvider, Ledger, Owned, Plan, compose_fleet_with_alerts,
+    Candidate, FleetProvider, Ledger, Owned, Plan, compose_fleet_with_scope_context,
     deduplicate_fleet_rows, evaluate_with_alerts,
 };
 use crate::providers::ProviderRow;
@@ -82,7 +83,7 @@ impl<'a> DecisionCtx<'a> {
             .map(str::trim)
             .filter(|s| !s.is_empty())?;
         let bound_inst = bound.split('/').next().unwrap_or(bound);
-        let deduped = deduplicate_fleet_rows(self.fleet_rows, self.me, None);
+        let deduped = deduplicate_fleet_rows(self.fleet_rows, self.me, None, &[]);
         let fp = deduped
             .iter()
             .find(|r| r.owner == self.me && r.row.instance == bound_inst)
@@ -99,23 +100,23 @@ impl<'a> DecisionCtx<'a> {
             })
             .or_else(|| deduped.iter().find(|r| r.row.kind == bound_inst))?;
         let req = self.base_req(self.args.allow_payg, None, None);
-        let ledger = self
-            .fleet_ledgers
-            .get(&(fp.owner.clone(), fp.row.instance.clone()))
-            .cloned()
-            .unwrap_or_else(|| Ledger::empty(&fp.row.instance));
-        let held = self
-            .fleet_owned
-            .get(&(fp.owner.clone(), fp.row.instance.clone()))
-            .cloned()
-            .unwrap_or_default();
+        let ledger = effective_scope_ledger(fp, self.fleet_rows, self.fleet_ledgers);
+        let scope_owned = aggregate_scope_owned(self.fleet_rows, self.fleet_owned);
+        let empty_owned = Owned::default();
+        let held = account_scope(&fp.row)
+            .and_then(|scope| scope_owned.get(scope))
+            .or_else(|| {
+                self.fleet_owned
+                    .get(&(fp.owner.clone(), fp.row.instance.clone()))
+            })
+            .unwrap_or(&empty_owned);
         let cand = evaluate_with_alerts(
             &req,
             &fp.row,
             &fp.owner,
             fp.owner == self.me,
             &ledger,
-            &held,
+            held,
             self.alerts,
         );
         let only_cap_unknown = is_local_row(&fp.row)
@@ -211,9 +212,10 @@ impl<'a> DecisionCtx<'a> {
             return None;
         }
         let req = self.base_req(Some(false), Some(Locality::Local), Some(false));
-        let plan = compose_fleet_with_alerts(
+        let plan = compose_fleet_with_scope_context(
             req,
             &local_rows,
+            self.fleet_rows,
             self.me,
             self.fleet_ledgers,
             self.fleet_owned,
@@ -263,9 +265,10 @@ impl<'a> DecisionCtx<'a> {
             return None;
         }
         let payg_req = self.base_req(None, locality, prefer_remote);
-        let payg_plan = compose_fleet_with_alerts(
+        let payg_plan = compose_fleet_with_scope_context(
             payg_req,
             scoped_rows,
+            self.fleet_rows,
             self.me,
             self.fleet_ledgers,
             self.fleet_owned,

@@ -18,7 +18,7 @@ use crate::advise_types::{
 };
 use crate::allowance::{active_billing_alerts, active_sandbox_count, enforce_compute_allowance};
 use crate::failure::{ComputeFailure, reason as compute_reason};
-use crate::placement::{FleetProvider, Owned, compose_fleet_with_alerts};
+use crate::placement::{FleetProvider, Owned, compose_fleet_with_scope_context};
 use crate::plan::{fleet_ledgers, fleet_provider_rows, owned};
 use crate::requirements::Locality;
 
@@ -248,9 +248,10 @@ pub(crate) fn decide(
         Some(false)
     };
     let req = ctx.base_req(initial_allow_payg, locality.clone(), prefer_remote);
-    let plan = compose_fleet_with_alerts(
+    let plan = compose_fleet_with_scope_context(
         req,
         &scoped_rows,
+        ctx.fleet_rows,
         ctx.me,
         ctx.fleet_ledgers,
         ctx.fleet_owned,
@@ -483,5 +484,192 @@ mod tests {
         assert_eq!(local_advice.decision, "local");
         assert_eq!(local_advice.instance.as_deref(), Some("firecracker"));
         assert_eq!(local_advice.owner.as_deref(), Some(LINUX));
+    }
+
+    #[test]
+    fn advise_accounts_for_shared_scope_owned_and_ledgers_when_instance_pinned() {
+        use crate::placement::Reservation;
+
+        let family = Family {
+            slot: sw_compose::FamilyDaemonSlot::default(),
+            instances: Vec::new(),
+            primary: None,
+            contract_version: 1,
+            freshness: std::sync::Arc::new(crate::providers::ProviderFreshnessTracker::default()),
+            default_allowance: None,
+            daily_spend: std::sync::Arc::new(sw_compute::DailySpendTracker::default()),
+        };
+
+        let fleet_rows = vec![
+            FleetProvider {
+                owner: LINUX.into(),
+                row: boat_row("boat"),
+            },
+            FleetProvider {
+                owner: LINUX.into(),
+                row: boat_row("boat-warm"),
+            },
+            FleetProvider {
+                owner: MAC.into(),
+                row: boat_row("boat"),
+            },
+        ];
+
+        // Sibling rows on the shared `boat:shared` scope hold 8192 MiB owned + 4096 MiB reserved,
+        // leaving only 4096 MiB free out of 16384 MiB.
+        let mut owned = BTreeMap::new();
+        owned.insert(
+            (LINUX.to_owned(), "boat".to_owned()),
+            Owned {
+                memory_mib: 8192,
+                machines: vec!["boat/m-1".into()],
+                unsized_machines: Vec::new(),
+            },
+        );
+        let mut ledgers = BTreeMap::new();
+        ledgers.insert(
+            (MAC.to_owned(), "boat".to_owned()),
+            Ledger {
+                instance: "boat".into(),
+                generation: 2,
+                reserved_mib: 4096,
+                placements: vec![Reservation::new("op_mac_res", 4096)],
+                daily_spend_micro_usd: BTreeMap::new(),
+            },
+        );
+        let alerts = BTreeSet::new();
+        let now: Timestamp = "2026-11-08T12:00:00Z".parse().expect("ts");
+
+        // Pinning `boat-warm` filters candidate rows to `[boat-warm]`, yet shared-scope capacity
+        // accounting must still read `(LINUX, boat)` and `(MAC, boat)` from full `ctx.fleet_rows`.
+        // Exact boundary: 4097 MiB is refused for capacity, while 4096 MiB fits.
+        let args_4097 = AdviseArguments {
+            instance: Some("boat-warm".into()),
+            memory_mib: Some(4097),
+            ..AdviseArguments::default()
+        };
+        let ctx_4097 = DecisionCtx {
+            family: &family,
+            args: &args_4097,
+            cmd_head: "cargo test",
+            memory_mib: 4097,
+            shape: None,
+            live_pressure: None,
+            hp_summary: None,
+            fleet_rows: &fleet_rows,
+            me: LINUX,
+            fleet_ledgers: &ledgers,
+            fleet_owned: &owned,
+            alerts: &alerts,
+            active_sandboxes: 0,
+            now,
+            delegation: None,
+        };
+        let refused = decide(&ctx_4097, AdviseMode::Auto).expect("advise 4097");
+        assert_eq!(
+            refused.decision, "refused",
+            "pinned boat-warm must see sibling owned + reserved memory across boat:shared: {refused:?}"
+        );
+        assert!(
+            refused.reason.contains("boat-warm (capacity)"),
+            "expected capacity refusal on boat-warm, got {:?}",
+            refused.reason
+        );
+
+        let args_4096 = AdviseArguments {
+            instance: Some("boat-warm".into()),
+            memory_mib: Some(4096),
+            ..AdviseArguments::default()
+        };
+        let ctx_4096 = DecisionCtx {
+            args: &args_4096,
+            memory_mib: 4096,
+            ..ctx_4097
+        };
+        let accepted = decide(&ctx_4096, AdviseMode::Auto).expect("advise 4096");
+        assert_eq!(accepted.decision, "remote");
+        assert_eq!(accepted.instance.as_deref(), Some("boat-warm"));
+    }
+
+    #[test]
+    fn advise_auto_prefers_local_firecracker_over_earlier_peer_apple_without_economics() {
+        let family = Family {
+            slot: sw_compose::FamilyDaemonSlot::default(),
+            instances: Vec::new(),
+            primary: None,
+            contract_version: 1,
+            freshness: std::sync::Arc::new(crate::providers::ProviderFreshnessTracker::default()),
+            default_allowance: None,
+            daily_spend: std::sync::Arc::new(sw_compute::DailySpendTracker::default()),
+        };
+
+        let mut peer_apple = base_row("apple", "apple", "arm64", 18432);
+        peer_apple.primary = true;
+        // Explicitly leave `economics: None` on both rows.
+        let mut local_fc = base_row("firecracker", "firecracker", "amd64", 8192);
+        local_fc.primary = true;
+
+        // Peer `apple` listed BEFORE local `firecracker`.
+        let fleet_rows = vec![
+            FleetProvider {
+                owner: MAC.into(),
+                row: peer_apple,
+            },
+            FleetProvider {
+                owner: LINUX.into(),
+                row: local_fc,
+            },
+        ];
+
+        let ledgers = BTreeMap::new();
+        let owned = BTreeMap::new();
+        let alerts = BTreeSet::new();
+        let now: Timestamp = "2026-11-08T12:00:00Z".parse().expect("ts");
+        let args = AdviseArguments {
+            memory_mib: Some(4096),
+            ..AdviseArguments::default()
+        };
+        let ctx = DecisionCtx {
+            family: &family,
+            args: &args,
+            cmd_head: "cargo test",
+            memory_mib: 4096,
+            shape: None,
+            live_pressure: None,
+            hp_summary: None,
+            fleet_rows: &fleet_rows,
+            me: LINUX,
+            fleet_ledgers: &ledgers,
+            fleet_owned: &owned,
+            alerts: &alerts,
+            active_sandboxes: 0,
+            now,
+            delegation: None,
+        };
+
+        let advice = decide(&ctx, AdviseMode::Auto).expect("advise auto");
+        assert_eq!(advice.decision, "local");
+        assert_eq!(advice.instance.as_deref(), Some("firecracker"));
+        assert_eq!(advice.owner.as_deref(), Some(LINUX));
+
+        // Even with `primary: false` and `economics: None` on both rows, local still beats peer.
+        let non_primary_rows = vec![
+            FleetProvider {
+                owner: MAC.into(),
+                row: base_row("apple", "apple", "arm64", 18432),
+            },
+            FleetProvider {
+                owner: LINUX.into(),
+                row: base_row("firecracker", "firecracker", "amd64", 8192),
+            },
+        ];
+        let ctx_non_primary = DecisionCtx {
+            fleet_rows: &non_primary_rows,
+            ..ctx
+        };
+        let advice_non_primary =
+            decide(&ctx_non_primary, AdviseMode::Auto).expect("advise auto non-primary");
+        assert_eq!(advice_non_primary.instance.as_deref(), Some("firecracker"));
+        assert_eq!(advice_non_primary.owner.as_deref(), Some(LINUX));
     }
 }

@@ -104,7 +104,7 @@ impl Verb for Eval {
 
     fn describe() -> Described {
         Described::new(
-            "Run a short JavaScript (Node.js) or Python Code-Mode script inside a running machine with a pre-loaded typed `ws` SDK (list, search, read, readMany, outline, json, run, and transactional write/replace when write: true).",
+            "Run a short JavaScript (Node.js) or Python Code-Mode script inside a running machine with a pre-loaded typed `ws` SDK (list, search, read, readMany, readMeta, outline, json, run, fs, path, and transactional write/replace when write: true).",
             "Compressing multi-file exploration, structural analysis, or repetitive mechanical refactors into one fast call instead of 5-15 sequential read/search/patch round-trips.",
         )
         .avoid_when("Simple single-file reads (workspace.read.v1) or targeted hand-written edits where revertable workspace.patch.v1 steps are preferred.")
@@ -122,7 +122,7 @@ impl Verb for Eval {
                     ("repositories", "Further repositories the workspace spans."),
                     (
                         "code",
-                        "Script body: async JS with only `ws` in scope and `return value;` (require what else it needs, such as require('node:fs')), or Python with `ws` and `ws.emit(value)`. Return shapes: ws.list(dir?, {depth?, ext?, hidden?, maxEntries?}) -> {path, kind, size?}[] (files only when ext is set); ws.search(pattern, {path?, literal?, ignoreCase?, globs?, maxMatches?}) -> {path, line, column, text}[]; ws.read(path, {startLine?, endLine?, includeLineNumbers?}) -> string; ws.readMany(paths, {includeLineNumbers?}) -> Record<path, string>; ws.readMeta(path) -> {path, content, sha256, lines, size}; ws.outline(fileOrDirOrPaths) -> {path, lines, sha256, symbols: {kind, name, line, exported, signature}[]} for a file, an array of them for a directory or array; ws.json(path) -> any; ws.run(argv, {cwd?, timeoutMs?, tailLines?, grep?, contextLines?}) -> {exitCode, stdout, stderr}; ws.fs and ws.path are Node's fs and path modules. With write: true: ws.write(path, content) -> {path, bytes} and ws.replace(path, target, replacement, {all?}) -> {path, replacements}, rolled back if the script throws. Keep returned data under 24 KB.",
+                        "Script body: async JS with only `ws` in scope (`return value;`; `require(...)` other modules) or Python with `ws` (`ws.emit(value)`). With write: true, ws.write/ws.replace roll back on throw. Keep returned data under 24 KB.",
                     ),
                     ("language", "Runtime language: \"js\" (default, Node.js) or \"python\"."),
                     (

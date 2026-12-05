@@ -61,7 +61,7 @@ impl Verb for Patch {
                     ("repositories", "Further repositories the workspace spans."),
                     (
                         "edits",
-                        "Each names path and op: replace_exact (target, replacement, expected_matches or replace_all), replace_range (start_line, end_line, replacement, and optional expected_first_line and expected_last_line, the trimmed text of start_line and end_line, refused with anchor_mismatch when they differ), write_file (content or content_base64, create_parents, overwrite) or delete_file; expected_sha256 refuses a file that changed since it was read.",
+                        "Structured edits (replace_exact, replace_range, write_file, delete_file; see item fields). Pass expected_sha256 to guard against stale reads, and optional expected_first_line/expected_last_line to anchor replace_range.",
                     ),
                     ("fsync", "Sync each file before it replaces the old one."),
                     ("step", "A name for the step; the Intent key when absent."),

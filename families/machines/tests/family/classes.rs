@@ -1076,3 +1076,18 @@ async fn the_build_stage_is_an_idempotent_write_and_keeps_its_law() {
         "{verdict:?}"
     );
 }
+
+#[test]
+fn machine_forward_declares_interruptible_so_cancel_closes_listener() {
+    let worlds = Worlds::new();
+    let record = Arc::new(Record::default());
+    let composition = compose(&worlds, &record);
+    let decl = composition
+        .registry
+        .get(&CapabilityName::new("machine.forward.v1").expect("a name"))
+        .expect("machine.forward.v1 is registered");
+    assert!(
+        decl.interruptible,
+        "machine.forward.v1 must be interruptible so cancel immediately drops Forward::run"
+    );
+}

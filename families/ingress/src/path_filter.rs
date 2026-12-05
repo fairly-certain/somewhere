@@ -14,6 +14,13 @@ pub const BLOCKED_SENSITIVE_PREFIXES: &[&str] = &[
     "/.git",
     "/.svn",
     "/.hg",
+    "/.npmrc",
+    "/.aws",
+    "/.ssh",
+    "/.netrc",
+    "/.pgpass",
+    "/docker-compose",
+    "/compose.y",
     "/@fs",
     "/__open-in-editor",
     "/__debug",
@@ -129,6 +136,8 @@ fn matches_prefixes(path: &str, prefixes: &[&str]) -> bool {
         path == *prefix
             || path.starts_with(&format!("{prefix}/"))
             || (*prefix == "/.env" && path.starts_with("/.env."))
+            || (*prefix == "/docker-compose" && path.starts_with("/docker-compose."))
+            || (*prefix == "/compose.y" && path.starts_with("/compose.y"))
     })
 }
 
@@ -234,5 +243,61 @@ mod tests {
         assert!(!contains_path_traversal("/app/dashboard"));
         assert!(!contains_path_traversal("/v1.2/status"));
         assert!(!contains_path_traversal("/"));
+    }
+
+    #[test]
+    fn public_and_sensitive_filter_blocks_credential_dotfiles_and_compose_manifests() {
+        for blocked in [
+            "/.npmrc",
+            "/.aws",
+            "/.aws/credentials",
+            "/.aws/config",
+            "/.ssh",
+            "/.ssh/id_ed25519",
+            "/.ssh/id_rsa",
+            "/.netrc",
+            "/.pgpass",
+            "/docker-compose",
+            "/docker-compose.yml",
+            "/docker-compose.yaml",
+            "/docker-compose.override.yml",
+            "/compose.yml",
+            "/compose.yaml",
+            "/app/../.npmrc",
+            "/%2e%2e/.aws/credentials",
+            "/app/../docker-compose.yml",
+            "/app/../compose.yaml",
+        ] {
+            assert!(
+                is_blocked_dev_path_for_scope(blocked, ShareScope::Public),
+                "public share must block sensitive path {blocked:?}"
+            );
+            assert!(
+                is_blocked_dev_path_for_scope(blocked, ShareScope::Tailnet),
+                "tailnet share must block sensitive path {blocked:?}"
+            );
+        }
+
+        // Tailnet keeps Vite HMR runtime shims allowed while public blocks them.
+        assert!(!is_blocked_dev_path_for_scope(
+            "/@vite/client",
+            ShareScope::Tailnet
+        ));
+        assert!(is_blocked_dev_path_for_scope(
+            "/@vite/client",
+            ShareScope::Public
+        ));
+
+        // Ordinary app routes (including `/compose`) remain unblocked.
+        for allowed in ["/app/dashboard", "/compose", "/compose/new", "/api/status"] {
+            assert!(
+                !is_blocked_dev_path_for_scope(allowed, ShareScope::Public),
+                "public share must allow ordinary path {allowed:?}"
+            );
+            assert!(
+                !is_blocked_dev_path_for_scope(allowed, ShareScope::Tailnet),
+                "tailnet share must allow ordinary path {allowed:?}"
+            );
+        }
     }
 }

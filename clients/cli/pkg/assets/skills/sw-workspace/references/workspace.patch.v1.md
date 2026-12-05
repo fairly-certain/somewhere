@@ -7,7 +7,7 @@ Apply several structured edits to files in a running machine all or not at all, 
 - Avoid when: Running a formatter or codemod, which is workspace.run.v1 or workspace.edit.v1.
 - Prerequisite, the machine is running.
 - Arguments:
-  - `edits` array, required: Each names path and op: replace_exact (target, replacement, expected_matches or replace_all), replace_range (start_line, end_line, replacement, and optional expected_first_line and expected_last_line, the trimmed text of start_line and end_line, refused with anchor_mismatch when they differ), write_file (content or content_base64, create_parents, overwrite) or delete_file; expected_sha256 refuses a file that changed since it was read.
+  - `edits` array, required: Structured edits (replace_exact, replace_range, write_file, delete_file; see item fields). Pass expected_sha256 to guard against stale reads, and optional expected_first_line/expected_last_line to anchor replace_range.
   - `machine` string, required
   - `best_effort` boolean: False by default: when true and the edits touch more than one file, apply each file's edits all or not at all on their own, answer the refused files in failed_edits, and commit one step of the files that changed.
   - `fsync` boolean: Sync each file before it replaces the old one.

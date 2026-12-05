@@ -105,7 +105,8 @@ fn tier_rank(
             Some(BillingModel::LocalFree) => 1,
             Some(BillingModel::IncludedPool) => 2,
             Some(BillingModel::Payg) => 3,
-            None => 4,
+            None if !own => 4,
+            None => 5,
         }
     } else {
         match billing {
@@ -113,7 +114,8 @@ fn tier_rank(
             Some(BillingModel::LocalFree) => 1,
             Some(BillingModel::IncludedPool) => 2,
             Some(BillingModel::Payg) => 3,
-            None => 4,
+            None if own => 4,
+            None => 5,
         }
     };
     (tier, headroom_penalty)
@@ -166,7 +168,9 @@ pub(crate) fn select_candidate<'a>(
         || r.workload_shape == Some(WorkloadShape::Fanout)
         || r.prefer_remote == Some(true);
     let any_economics = candidates.iter().enumerate().any(|(i, c)| {
-        c.billing_model.is_some() || rows.get(i).is_some_and(|fp| fp.row.cost.is_some())
+        c.billing_model.is_some()
+            || c.owner != me
+            || rows.get(i).is_some_and(|fp| fp.row.cost.is_some())
     }) || tip_remote
         || r.workload_shape.is_some()
         || !r.tags.is_empty();

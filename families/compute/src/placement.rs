@@ -504,14 +504,42 @@ pub fn compose_fleet_with_alerts(
     now: Timestamp,
     contract_version: u32,
 ) -> Result<Plan, Refusal> {
+    compose_fleet_with_scope_context(
+        r,
+        rows,
+        rows,
+        me,
+        ledgers,
+        owned,
+        billing_alerts,
+        now,
+        contract_version,
+    )
+}
+
+/// Like [`compose_fleet_with_alerts`], but evaluates `candidate_rows` while computing shared
+/// `account_scope` owned memory and active reservations across the full `scope_rows` fleet view.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compose_fleet_with_scope_context(
+    r: Requirements,
+    candidate_rows: &[FleetProvider],
+    scope_rows: &[FleetProvider],
+    me: &str,
+    ledgers: &BTreeMap<(String, String), Ledger>,
+    owned: &BTreeMap<(String, String), Owned>,
+    billing_alerts: &BTreeSet<String>,
+    now: Timestamp,
+    contract_version: u32,
+) -> Result<Plan, Refusal> {
     let empty_owned = Owned::default();
-    let scope_owned = aggregate_scope_owned(rows, owned);
-    let deduped_rows = deduplicate_fleet_rows(rows, me, r.locality.as_ref());
+    let scope_owned = aggregate_scope_owned(scope_rows, owned);
+    let deduped_rows =
+        deduplicate_fleet_rows(candidate_rows, me, r.locality.as_ref(), &r.providers);
     let candidates: Vec<Candidate> = deduped_rows
         .iter()
         .map(|entry| {
             let key = (entry.owner.clone(), entry.row.instance.clone());
-            let ledger = effective_scope_ledger(entry, rows, ledgers);
+            let ledger = effective_scope_ledger(entry, scope_rows, ledgers);
             let held = account_scope(&entry.row)
                 .and_then(|scope| scope_owned.get(scope))
                 .or_else(|| owned.get(&key))
@@ -2208,5 +2236,78 @@ mod tests {
         assert_eq!(peer_boat.owned_mib, 4096);
         assert_eq!(peer_boat.available_mib, 10240);
         assert_eq!(peer_boat.generation, 9);
+    }
+
+    #[test]
+    fn compose_fleet_preserves_peer_explicitly_targeted_by_requirements_providers() {
+        use sw_compute::{BillingModel, EconomicsSource, PriceTier, ProviderEconomics};
+
+        const PEER: &str = "dmn_01M8AEV7GJ75BND1FYCVPB6HEZ";
+
+        let make_boat = || {
+            let mut r = row("boat", Some(16384));
+            r.kind = "boat".into();
+            r.economics = Some(ProviderEconomics {
+                currency: "USD".into(),
+                billing_model: BillingModel::IncludedPool,
+                source: EconomicsSource::Api,
+                as_of: None,
+                observed_at: None,
+                tiers: vec![PriceTier {
+                    size: "default".into(),
+                    vcpu: 4,
+                    memory_mib: 8192,
+                    running_usd_per_hour: 0.036,
+                    stopped_usd_per_day: None,
+                    available: Some(true),
+                    unavailable_reason: None,
+                }],
+                allowance: None,
+                quotas: None,
+                data_locality: None,
+                notes: None,
+                account_scope: Some("boat:acct-shared".into()),
+                server_ttl_exempt: false,
+            });
+            r
+        };
+
+        let fleet_rows = vec![
+            FleetProvider {
+                owner: HERE.into(),
+                row: make_boat(),
+            },
+            FleetProvider {
+                owner: PEER.into(),
+                row: make_boat(),
+            },
+        ];
+
+        let req = Requirements::read(json!({
+            "memory_mib": 4096,
+            "providers": [format!("{PEER}/boat")]
+        }))
+        .expect("requirements");
+
+        let plan = compose_fleet(
+            req,
+            &fleet_rows,
+            HERE,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            now(),
+            1,
+        )
+        .expect("plan");
+
+        let selected = plan
+            .selected
+            .as_ref()
+            .expect("explicitly targeted peer row must remain selectable");
+        assert_eq!(selected.owner, PEER);
+        assert_eq!(selected.instance, "boat");
+        assert_eq!(plan.candidates.len(), 1);
+        assert_eq!(plan.candidates[0].owner, PEER);
+        assert!(plan.candidates[0].accepted);
     }
 }

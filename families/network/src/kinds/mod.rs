@@ -53,9 +53,19 @@ pub(super) fn reach_clauses(protocols: &[&str], dns: &str) -> Vec<ConditionClaus
         .collect()
 }
 
+/// Strips a single enclosing `[...]` pair from a bracketed IPv6 literal (e.g. `"[::1]"` -> `"::1"`).
+fn normalize_probe_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 /// Portable POSIX `sh` connectivity probe.
 ///
 /// Receives `host` as `$1` and `port` as `$2` so hostnames are never interpolated into shell syntax.
+/// Prefers `python3` (`socket.create_connection`) for uniform IPv4/IPv6 support and distinct DNS
+/// vs TCP diagnostics across distros, falling back to `nc` and subshell `bash` (`/dev/tcp`) when
+/// `python3` is absent (and allowing `nc` to fall through to `bash` if `nc` lacks `-z` or IPv6).
 /// Avoids top-level `exec 3<>/dev/tcp/...` (which aborts POSIX `dash` with exit 2 before any
 /// fallback runs) and never swallows failures with `|| true`.
 const GUEST_PROBE_SCRIPT: &str = r#"case "$1" in
@@ -64,17 +74,6 @@ const GUEST_PROBE_SCRIPT: &str = r#"case "$1" in
     exit 1
     ;;
 esac
-if command -v nc >/dev/null 2>&1; then
-  if nc -z -w 3 "$1" "$2" >/dev/null 2>&1; then
-    exit 0
-  fi
-  if command -v getent >/dev/null 2>&1 && ! getent hosts "$1" >/dev/null 2>&1; then
-    printf 'dns lookup failed for %s\n' "$1" >&2
-  else
-    printf 'tcp connect failed for %s:%s\n' "$1" "$2" >&2
-  fi
-  exit 1
-fi
 if command -v python3 >/dev/null 2>&1; then
   python3 -c 'import socket,sys
 h,p=sys.argv[1],int(sys.argv[2])
@@ -86,12 +85,22 @@ except OSError as e:
  sys.stderr.write(f"tcp connect failed for {h}:{p}: {e}\n"); sys.exit(1)' "$1" "$2"
   exit $?
 fi
+tried=0
+if command -v nc >/dev/null 2>&1; then
+  tried=1
+  if nc -z -w 3 "$1" "$2" >/dev/null 2>&1; then
+    exit 0
+  fi
+fi
 if command -v bash >/dev/null 2>&1; then
+  tried=1
   if command -v timeout >/dev/null 2>&1; then
     (timeout 3 bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "$1" "$2") >/dev/null 2>&1 && exit 0
   else
     (bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "$1" "$2") >/dev/null 2>&1 && exit 0
   fi
+fi
+if [ "$tried" -eq 1 ]; then
   if command -v getent >/dev/null 2>&1 && ! getent hosts "$1" >/dev/null 2>&1; then
     printf 'dns lookup failed for %s\n' "$1" >&2
   else
@@ -99,7 +108,7 @@ if command -v bash >/dev/null 2>&1; then
   fi
   exit 1
 fi
-printf 'no supported tcp probe tool (nc, python3, bash) available in guest\n' >&2
+printf 'no supported tcp probe tool (python3, nc, bash) available in guest\n' >&2
 exit 127"#;
 
 /// Runs a guest-side connectivity check for each requested service via [`GuestRunner`].
@@ -110,6 +119,7 @@ pub(super) async fn verify_from_guest(
 ) -> Result<Vec<VerifyRow>, ProviderError> {
     let mut rows = Vec::with_capacity(services.len());
     for svc in services {
+        let probe_host = normalize_probe_host(&svc.host);
         let out = runner
             .run_in_guest(
                 guest,
@@ -118,7 +128,7 @@ pub(super) async fn verify_from_guest(
                     "-c".into(),
                     GUEST_PROBE_SCRIPT.into(),
                     "sw-net-probe".into(),
-                    svc.host.clone(),
+                    probe_host.to_owned(),
                     svc.port.to_string(),
                 ],
             )
@@ -217,14 +227,68 @@ impl OwnedLedger {
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
-    use std::path::Path;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use sw_bundle::network_role::{GuestRunner, ServiceTarget};
     use sw_compute::{ProviderError, RunOutput};
     use sw_kernel_types::EffectFuture;
 
-    use super::{GUEST_PROBE_SCRIPT, verify_from_guest};
+    use super::{GUEST_PROBE_SCRIPT, normalize_probe_host, verify_from_guest};
+
+    static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct ScopedTempDir(PathBuf);
+
+    impl ScopedTempDir {
+        fn new(label: &str) -> Self {
+            let n = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("sw-net-probe-{label}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp bin dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScopedTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn find_system_bin(bin: &str) -> Option<PathBuf> {
+        for dir in ["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"] {
+            let candidate = Path::new(dir).join(bin);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        let paths = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(bin);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn link_tools(dir: &Path, bins: &[&str]) -> bool {
+        for bin in bins {
+            let Some(src) = find_system_bin(bin) else {
+                return false;
+            };
+            symlink(src, dir.join(bin)).expect("symlink tool");
+        }
+        true
+    }
 
     #[derive(Debug)]
     struct LocalShellRunner {
@@ -244,6 +308,13 @@ mod tests {
             Self {
                 shell: Some(shell.into()),
                 path_override: None,
+            }
+        }
+
+        fn with_path(path: impl Into<String>) -> Self {
+            Self {
+                shell: Some("/bin/sh".into()),
+                path_override: Some(path.into()),
             }
         }
     }
@@ -466,5 +537,211 @@ mod tests {
         assert!(!m1.exists(), "semicolon command injection executed!");
         assert!(!m2.exists(), "command substitution injection executed!");
         assert!(!m3.exists(), "leading-dash injection executed!");
+    }
+
+    #[tokio::test]
+    async fn verify_from_guest_strips_ipv6_brackets_and_probes_ipv6_loopback() {
+        assert_eq!(normalize_probe_host("::1"), "::1");
+        assert_eq!(normalize_probe_host("[::1]"), "::1");
+        assert_eq!(normalize_probe_host("[2001:db8::1]"), "2001:db8::1");
+        assert_eq!(normalize_probe_host("[[::1]]"), "[::1]");
+        assert_eq!(normalize_probe_host("[::1"), "[::1");
+        assert_eq!(normalize_probe_host("example.com"), "example.com");
+
+        let capturing = CapturingRunner::default();
+        verify_from_guest(
+            "res_v6_cap",
+            &[svc("::1", 8443), svc("[::1]", 8443)],
+            &capturing,
+        )
+        .await
+        .expect("capture ipv6");
+        {
+            let calls = capturing.captured.lock().expect("lock");
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0][4], "::1");
+            assert_eq!(calls[1][4], "::1");
+        }
+
+        let Ok(listener) = TcpListener::bind("[::1]:0") else {
+            return;
+        };
+        let open_port = listener.local_addr().expect("v6 open addr").port();
+        let closed_listener = TcpListener::bind("[::1]:0").expect("bind v6 closed");
+        let closed_port = closed_listener.local_addr().expect("v6 closed addr").port();
+        drop(closed_listener);
+
+        let runner = LocalShellRunner::default_sh();
+        let rows = verify_from_guest(
+            "res_v6_live",
+            &[
+                svc("::1", open_port),
+                svc("[::1]", open_port),
+                svc("::1", closed_port),
+                svc("[::1]", closed_port),
+            ],
+            &runner,
+        )
+        .await
+        .expect("verify ipv6");
+
+        assert!(rows[0].holds, "bare ::1 open port must hold: {:?}", rows[0]);
+        assert!(
+            rows[1].holds,
+            "bracketed [::1] open port must hold: {:?}",
+            rows[1]
+        );
+        assert!(
+            !rows[2].holds && rows[2].evidence.contains("tcp connect failed"),
+            "bare ::1 closed port must fail cleanly: {:?}",
+            rows[2]
+        );
+        assert!(
+            !rows[3].holds && rows[3].evidence.contains("tcp connect failed"),
+            "bracketed [::1] closed port must fail cleanly: {:?}",
+            rows[3]
+        );
+
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn verify_from_guest_exercises_python3_nc_bash_and_missing_tool_fallbacks() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let open_port = listener.local_addr().expect("addr").port();
+        let closed_listener = TcpListener::bind("127.0.0.1:0").expect("bind closed port");
+        let closed_port = closed_listener.local_addr().expect("addr").port();
+        drop(closed_listener);
+
+        let targets = [
+            svc("127.0.0.1", open_port),
+            svc("127.0.0.1", closed_port),
+            svc("nonexistent.invalid", 443),
+        ];
+
+        // 1. python3-only PATH (primary branch).
+        let py_dir = ScopedTempDir::new("python3");
+        if link_tools(py_dir.path(), &["python3"]) {
+            let runner = LocalShellRunner::with_path(py_dir.path().to_string_lossy());
+            let rows = verify_from_guest("res_py", &targets, &runner)
+                .await
+                .expect("python3 probe");
+            assert!(rows[0].holds, "python3 open: {:?}", rows[0]);
+            assert!(
+                !rows[1].holds && rows[1].evidence.contains("tcp connect failed"),
+                "python3 closed: {:?}",
+                rows[1]
+            );
+            assert!(
+                !rows[2].holds && rows[2].evidence.contains("dns lookup failed"),
+                "python3 dns: {:?}",
+                rows[2]
+            );
+        }
+
+        // 2. nc-only PATH (no python3, no bash).
+        let nc_dir = ScopedTempDir::new("nc");
+        if link_tools(nc_dir.path(), &["nc"]) {
+            let has_getent = link_tools(nc_dir.path(), &["getent"]);
+            let runner = LocalShellRunner::with_path(nc_dir.path().to_string_lossy());
+            let rows = verify_from_guest("res_nc", &targets, &runner)
+                .await
+                .expect("nc probe");
+            assert!(rows[0].holds, "nc open: {:?}", rows[0]);
+            assert!(
+                !rows[1].holds && rows[1].evidence.contains("tcp connect failed"),
+                "nc closed: {:?}",
+                rows[1]
+            );
+            assert!(!rows[2].holds, "nc dns must fail: {:?}", rows[2]);
+            if has_getent {
+                assert!(
+                    rows[2].evidence.contains("dns lookup failed"),
+                    "nc dns diagnostic: {:?}",
+                    rows[2]
+                );
+            }
+        }
+
+        // 3. bash /dev/tcp-only PATH (no python3, no nc).
+        let bash_dir = ScopedTempDir::new("bash");
+        if link_tools(bash_dir.path(), &["bash"]) {
+            let _ = link_tools(bash_dir.path(), &["timeout"]);
+            let has_getent = link_tools(bash_dir.path(), &["getent"]);
+            let runner = LocalShellRunner::with_path(bash_dir.path().to_string_lossy());
+            let rows = verify_from_guest("res_bash", &targets, &runner)
+                .await
+                .expect("bash probe");
+            assert!(rows[0].holds, "bash open: {:?}", rows[0]);
+            assert!(
+                !rows[1].holds && rows[1].evidence.contains("tcp connect failed"),
+                "bash closed: {:?}",
+                rows[1]
+            );
+            assert!(!rows[2].holds, "bash dns must fail: {:?}", rows[2]);
+            if has_getent {
+                assert!(
+                    rows[2].evidence.contains("dns lookup failed"),
+                    "bash dns diagnostic: {:?}",
+                    rows[2]
+                );
+            }
+        }
+
+        // 4. Broken nc (e.g. lacks -z or IPv6) falls through to bash /dev/tcp when bash is present.
+        let nc_fallback_dir = ScopedTempDir::new("nc-fallback");
+        if link_tools(nc_fallback_dir.path(), &["bash"]) {
+            let stub_nc = nc_fallback_dir.path().join("nc");
+            std::fs::write(
+                &stub_nc,
+                "#!/bin/sh\necho 'nc: invalid option -- z' >&2\nexit 2\n",
+            )
+            .expect("write stub nc");
+            std::fs::set_permissions(&stub_nc, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub nc");
+            let runner = LocalShellRunner::with_path(nc_fallback_dir.path().to_string_lossy());
+            let rows = verify_from_guest("res_nc_fb", &[svc("127.0.0.1", open_port)], &runner)
+                .await
+                .expect("nc->bash fallback probe");
+            assert!(
+                rows[0].holds,
+                "broken nc must fall back to bash /dev/tcp: {:?}",
+                rows[0]
+            );
+        }
+
+        // 5. All probe tools missing -> exit 127 and explicit diagnostic.
+        let empty_dir = ScopedTempDir::new("empty");
+        let empty_runner = LocalShellRunner::with_path(empty_dir.path().to_string_lossy());
+        let raw_out = empty_runner
+            .run_in_guest(
+                "res_none",
+                &[
+                    "sh".into(),
+                    "-c".into(),
+                    GUEST_PROBE_SCRIPT.into(),
+                    "sw-net-probe".into(),
+                    "127.0.0.1".into(),
+                    open_port.to_string(),
+                ],
+            )
+            .await
+            .expect("raw empty probe");
+        assert_eq!(raw_out.status, 127, "missing probe tools must exit 127");
+        let rows = verify_from_guest("res_none", &[svc("127.0.0.1", open_port)], &empty_runner)
+            .await
+            .expect("empty probe");
+        assert!(
+            !rows[0].holds,
+            "missing tools must never hold: {:?}",
+            rows[0]
+        );
+        assert!(
+            rows[0].evidence.contains("no supported tcp probe tool"),
+            "missing tools diagnostic: {:?}",
+            rows[0].evidence
+        );
+
+        drop(listener);
     }
 }
