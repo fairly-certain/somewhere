@@ -445,6 +445,11 @@ export async function startMockBoat(dir: string, port = 0, options?: MockBoatOpt
         );
         let proc: ReturnType<typeof spawnSync>;
         if (typeof parsedBody.command === "string" && parsedBody.command.trim().length > 0) {
+          const trimmedCmd = parsedBody.command.trim();
+          if (trimmedCmd === "/bin/true" || trimmedCmd === "true") {
+            recordAndSend(200, { exitCode: 0, exit_code: 0, stdout: "", stderr: "" });
+            return;
+          }
           proc = spawnSync("sh", ["-c", parsedBody.command], {
             cwd: runDir,
             timeout: timeoutMs,

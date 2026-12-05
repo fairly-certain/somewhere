@@ -80,12 +80,129 @@ const DEFAULT_TTL_SECONDS = 7200;
 
 export const INLINE_STDIN_MAX_BYTES = 48 * 1024;
 export const STAGE_STDIN_CHUNK_BYTES = 48 * 1024;
-export const STAGE_STDIN_CONCURRENCY = 8;
+export const STAGE_STDIN_CONCURRENCY = 2;
 export const LONG_EXEC_THRESHOLD_MS = 540_000;
+export const SW_PROVIDER_RATE_LIMITED = "SW_PROVIDER_RATE_LIMITED";
+export const DEFAULT_MAX_CONCURRENT_EXEC_GLOBAL = 12;
+export const DEFAULT_MAX_CONCURRENT_EXEC_PER_SANDBOX = 3;
+export const DEFAULT_EXEC_SEMAPHORE_WAIT_MS = 30_000;
+export const DEFAULT_GUEST_EXEC_READY_TIMEOUT_MS = 15_000;
+export const DEFAULT_GUEST_EXEC_READY_POLL_MS = 500;
+export const DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS = 5;
 const DETACHED_POLL_INTERVAL_MS = 1500;
 const DETACHED_READ_SLICE_BYTES = 64 * 1024;
+const DETACHED_MAX_DRAIN_POLLS = 256;
 const SAVED_SNAPSHOT_POLL_MS = 2_000;
 const SAVED_SNAPSHOT_WAIT_MS = 300_000;
+
+export interface BoatProviderOptions {
+  base?: string;
+  maxConcurrentExecGlobal?: number;
+  maxConcurrentExecPerSandbox?: number;
+  execSemaphoreWaitMs?: number;
+  guestExecReadyTimeoutMs?: number;
+  guestExecReadyPollMs?: number;
+  guestExecProbeTimeoutSeconds?: number;
+  longExecThresholdMs?: number;
+  detachedPollIntervalMs?: number;
+}
+
+/**
+ * Lightweight FIFO async semaphore with bounded wait timeout and AbortSignal support.
+ * Returns a one-shot idempotent releaser so permits are always returned cleanly in `finally`.
+ */
+export class AsyncSemaphore {
+  private inFlight = 0;
+  private readonly waiters: Array<{
+    resolve: () => void;
+    reject: (err: Error) => void;
+    cleanup: () => void;
+  }> = [];
+
+  constructor(private readonly limit: number) {
+    if (!Number.isInteger(limit) || limit < 1) {
+      throw new RangeError(`AsyncSemaphore limit must be a positive integer, got ${limit}`);
+    }
+  }
+
+  get active(): number {
+    return this.inFlight;
+  }
+
+  get queued(): number {
+    return this.waiters.length;
+  }
+
+  isIdle(): boolean {
+    return this.inFlight === 0 && this.waiters.length === 0;
+  }
+
+  async acquire(options?: {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    onTimeout?: () => Error;
+  }): Promise<() => void> {
+    if (options?.signal?.aborted) {
+      throw options.signal.reason instanceof Error ? options.signal.reason : new Error("aborted");
+    }
+    if (this.inFlight < this.limit) {
+      this.inFlight++;
+      return this.makeReleaser();
+    }
+    const timeoutMs = options?.timeoutMs;
+    if (timeoutMs !== undefined && timeoutMs <= 0) {
+      throw options?.onTimeout?.() ?? new Error("semaphore acquire timed out");
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const onAbort = () => {
+        removeWaiter();
+        cleanup();
+        reject(options?.signal?.reason instanceof Error ? options.signal.reason : new Error("aborted"));
+      };
+      const cleanup = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        options?.signal?.removeEventListener("abort", onAbort);
+      };
+      const waiter = { resolve, reject, cleanup };
+      const removeWaiter = () => {
+        const idx = this.waiters.indexOf(waiter);
+        if (idx >= 0) this.waiters.splice(idx, 1);
+      };
+
+      if (timeoutMs !== undefined) {
+        timer = setTimeout(() => {
+          removeWaiter();
+          cleanup();
+          reject(options?.onTimeout?.() ?? new Error(`semaphore acquire timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }
+      options?.signal?.addEventListener("abort", onAbort, { once: true });
+      this.waiters.push(waiter);
+    });
+
+    return this.makeReleaser();
+  }
+
+  private makeReleaser(): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = this.waiters.shift();
+      if (next) {
+        next.cleanup();
+        next.resolve();
+      } else {
+        this.inFlight = Math.max(0, this.inFlight - 1);
+      }
+    };
+  }
+}
 
 export interface BoatConfig {
   size?: "small" | "default" | "large" | "xlarge";
@@ -306,6 +423,16 @@ function isReplayed(res: HttpResponse): boolean {
 class BoatInstance implements ComputeInstance {
   readonly defaultTtlSeconds: number;
   private readonly defaultMemMiB: number;
+  private readonly maxConcurrentExecGlobal: number;
+  private readonly maxConcurrentExecPerSandbox: number;
+  private readonly execSemaphoreWaitMs: number;
+  private readonly guestExecReadyTimeoutMs: number;
+  private readonly guestExecReadyPollMs: number;
+  private readonly guestExecProbeTimeoutSeconds: number;
+  private readonly longExecThresholdMs: number;
+  private readonly detachedPollIntervalMs: number;
+  private readonly globalExecSemaphore: AsyncSemaphore;
+  private readonly perSandboxSemaphores = new Map<string, AsyncSemaphore>();
 
   constructor(
     private readonly instanceId: string,
@@ -313,9 +440,28 @@ class BoatInstance implements ComputeInstance {
     private readonly net: Net,
     private readonly baseUrl: string,
     private readonly clock?: Clock,
+    runtimeOptions?: Omit<BoatProviderOptions, "base">,
   ) {
     this.defaultMemMiB = sizeToMemoryMiB(config.size);
     this.defaultTtlSeconds = config.ttl_seconds ?? DEFAULT_TTL_SECONDS;
+    this.maxConcurrentExecGlobal = runtimeOptions?.maxConcurrentExecGlobal ?? DEFAULT_MAX_CONCURRENT_EXEC_GLOBAL;
+    this.maxConcurrentExecPerSandbox = runtimeOptions?.maxConcurrentExecPerSandbox ?? DEFAULT_MAX_CONCURRENT_EXEC_PER_SANDBOX;
+    this.execSemaphoreWaitMs = runtimeOptions?.execSemaphoreWaitMs ?? DEFAULT_EXEC_SEMAPHORE_WAIT_MS;
+    this.guestExecReadyTimeoutMs = runtimeOptions?.guestExecReadyTimeoutMs ?? DEFAULT_GUEST_EXEC_READY_TIMEOUT_MS;
+    this.guestExecReadyPollMs = runtimeOptions?.guestExecReadyPollMs ?? DEFAULT_GUEST_EXEC_READY_POLL_MS;
+    this.guestExecProbeTimeoutSeconds = runtimeOptions?.guestExecProbeTimeoutSeconds ?? DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS;
+    this.longExecThresholdMs = runtimeOptions?.longExecThresholdMs ?? LONG_EXEC_THRESHOLD_MS;
+    this.detachedPollIntervalMs = runtimeOptions?.detachedPollIntervalMs ?? DETACHED_POLL_INTERVAL_MS;
+    this.globalExecSemaphore = new AsyncSemaphore(this.maxConcurrentExecGlobal);
+  }
+
+  private getSandboxSemaphore(sandboxId: string): AsyncSemaphore {
+    let sem = this.perSandboxSemaphores.get(sandboxId);
+    if (!sem) {
+      sem = new AsyncSemaphore(this.maxConcurrentExecPerSandbox);
+      this.perSandboxSemaphores.set(sandboxId, sem);
+    }
+    return sem;
   }
 
   async accountIdentity(cx: ReadContext): Promise<AccountIdentity | undefined> {
@@ -627,16 +773,82 @@ class BoatInstance implements ComputeInstance {
     return { hosted, errors };
   }
 
+  private async waitForGuestExecReady(
+    sandboxId: string,
+    key: string,
+    signal?: AbortSignal,
+    machineName?: string,
+    action: Action = "start",
+  ): Promise<void> {
+    const deadline = Date.now() + this.guestExecReadyTimeoutMs;
+    let attempt = 0;
+    let lastError = "guest exec channel did not answer";
+
+    while (true) {
+      if (signal?.aborted) {
+        throw new OutcomeUnknown(action, `guest exec readiness probe aborted on ${machineName ?? sandboxId}`);
+      }
+      const remainingMs = deadline - Date.now();
+      const probeTimeoutSeconds = Math.max(1, Math.min(this.guestExecProbeTimeoutSeconds, Math.ceil(Math.max(1_000, remainingMs) / 1000)));
+      const probeHttpTimeoutMs = Math.max(1_000, Math.min(probeTimeoutSeconds * 1000 + 2_000, Math.max(1_000, remainingMs)));
+      try {
+        const res = await this.execSingleCommand(
+          sandboxId,
+          `${key}-exec-ready-${attempt++}`,
+          "/bin/true",
+          probeTimeoutSeconds,
+          signal,
+          machineName,
+          probeHttpTimeoutMs,
+        );
+        if (res.kind === "ran" && res.exitCode === 0) {
+          return;
+        }
+        if (res.kind === "not_running") {
+          lastError = `sandbox exec not ready yet (state=${res.state.kind})`;
+        } else {
+          lastError = `/bin/true exited ${res.exitCode}${res.stderr.trim() ? `: ${res.stderr.trim()}` : ""}`;
+        }
+      } catch (err) {
+        if (signal?.aborted) {
+          throw new OutcomeUnknown(action, `guest exec readiness probe aborted on ${machineName ?? sandboxId}`);
+        }
+        if (
+          err instanceof Refusal &&
+          (err.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED ||
+            err.reason === Reason.SW_PROVIDER_TARGET_ABSENT ||
+            err.reason === Reason.SW_PROVIDER_KEY_CONFLICT)
+        ) {
+          throw err;
+        }
+        lastError = err instanceof Error ? err.message : String(err);
+      }
+
+      const leftMs = deadline - Date.now();
+      if (leftMs <= 0) {
+        throw new OutcomeUnknown(
+          action,
+          `guest exec channel on ${machineName ?? sandboxId} did not become ready within ${Math.ceil(this.guestExecReadyTimeoutMs / 1000)}s after ${attempt} probe(s): ${lastError}`,
+        );
+      }
+      await sleepAbortable(Math.min(this.guestExecReadyPollMs, leftMs), signal).catch(() => {});
+    }
+  }
+
   private async settleAndEnrich(
     rawSb: BoatSandbox,
     labels: Record<string, string> | undefined,
     signal?: AbortSignal,
     expectedKind?: "running" | "stopped",
     idempotencyPrefix?: string,
+    action: Action = "create",
   ): Promise<{ resource: Resource; native: JsonValue }> {
     if (labels) rawSb.labels = { ...labels, ...(rawSb.labels ?? {}) };
     const sb = await this.waitForSandboxSettled(rawSb, signal, expectedKind);
     if (labels) sb.labels = { ...labels, ...(sb.labels ?? {}) };
+    if (mapBoatState(sb.state).kind === "running") {
+      await this.waitForGuestExecReady(sb.id, idempotencyPrefix ?? sb.id, signal, sb.name, action);
+    }
     const { hosted, errors } = await this.exposeConfiguredPorts(sb, signal, idempotencyPrefix);
     const resource = sandboxToResource(sb, this.defaultMemMiB);
     const nativeObj = sanitizeSandboxForReceipt(sb) as Record<string, JsonValue>;
@@ -843,6 +1055,9 @@ class BoatInstance implements ComputeInstance {
         }
       }
       sb = await this.waitForSandboxSettled(sb ?? { ...found!, state: action === "start" ? "running" : "archived" }, cx.signal, wantKind);
+      if (action === "start" && mapBoatState(sb.state).kind === "running") {
+        await this.waitForGuestExecReady(sb.id, cx.key, cx.signal, sb.name, action);
+      }
       return {
         action,
         resource: sandboxToResource(sb, this.defaultMemMiB),
@@ -864,6 +1079,9 @@ class BoatInstance implements ComputeInstance {
       }
       latest = await this.waitForSandboxSettled(latest, cx.signal, wantKind);
       if (mapBoatState(latest.state).kind === wantKind) {
+        if (action === "start") {
+          await this.waitForGuestExecReady(latest.id, cx.key, cx.signal, latest.name, action);
+        }
         return {
           action,
           resource: sandboxToResource(latest, this.defaultMemMiB),
@@ -898,40 +1116,86 @@ class BoatInstance implements ComputeInstance {
     timeoutSeconds: number,
     signal?: AbortSignal,
     machineName?: string,
+    httpTimeoutMs?: number,
   ): Promise<{ kind: "not_running"; state: MachineState } | { kind: "ran"; exitCode: number; stdout: string; stderr: string }> {
-    const res = await this.sendWrite(
-      "exec",
-      key,
-      "POST",
-      `/sandboxes/${encodeURIComponent(sandboxId)}/commands`,
-      { command, timeoutSeconds },
-      signal,
-      undefined,
-      Math.max(30_000, timeoutSeconds * 1000 + 15_000),
-    );
-    if (res.status === 409) {
-      const errBody = parseError(res);
-      if (errBody.error === "not_running" || errBody.code === "machine_not_running" || errBody.code === "sandbox_not_ready") {
-        return { kind: "not_running", state: mapBoatState(errBody.state ?? "stopped") };
+    const resourceLabel = machineName ?? sandboxId;
+    const waitDeadline = Date.now() + this.execSemaphoreWaitMs;
+    const sandboxSem = this.getSandboxSemaphore(sandboxId);
+    let releaseSandbox: (() => void) | undefined;
+    let releaseGlobal: (() => void) | undefined;
+    try {
+      releaseSandbox = await sandboxSem.acquire({
+        timeoutMs: Math.max(0, waitDeadline - Date.now()),
+        signal,
+        onTimeout: () =>
+          new Refusal(
+            SW_PROVIDER_RATE_LIMITED,
+            `boat.dev exec concurrency limit reached for ${resourceLabel} (${this.maxConcurrentExecPerSandbox} in-flight per sandbox) after waiting ${this.execSemaphoreWaitMs}ms; retry once active commands finish or reduce parallel execs`,
+          )
+            .withAction("exec")
+            .withResource(resourceLabel),
+      });
+      releaseGlobal = await this.globalExecSemaphore.acquire({
+        timeoutMs: Math.max(0, waitDeadline - Date.now()),
+        signal,
+        onTimeout: () =>
+          new Refusal(
+            SW_PROVIDER_RATE_LIMITED,
+            `boat.dev global exec concurrency limit reached (${this.maxConcurrentExecGlobal} in-flight across instance ${this.instanceId}) after waiting ${this.execSemaphoreWaitMs}ms; retry once active commands finish or reduce parallel execs`,
+          )
+            .withAction("exec")
+            .withResource(resourceLabel),
+      });
+
+      const res = await this.sendWrite(
+        "exec",
+        key,
+        "POST",
+        `/sandboxes/${encodeURIComponent(sandboxId)}/commands`,
+        { command, timeoutSeconds },
+        signal,
+        undefined,
+        httpTimeoutMs ?? Math.max(30_000, timeoutSeconds * 1000 + 15_000),
+      );
+      if (res.status === 409) {
+        const errBody = parseError(res);
+        if (errBody.error === "not_running" || errBody.code === "machine_not_running" || errBody.code === "sandbox_not_ready") {
+          return { kind: "not_running", state: mapBoatState(errBody.state ?? "stopped") };
+        }
+      }
+      if (res.status === 404) {
+        throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no sandbox ${resourceLabel}`)
+          .withAction("exec")
+          .withResource(resourceLabel);
+      }
+      if (res.status === 429) {
+        const errBody = parseError(res);
+        throw new Refusal(
+          SW_PROVIDER_RATE_LIMITED,
+          errBody.message ?? `boat.dev exec rate limit reached (HTTP 429) on ${resourceLabel}; retry after backing off`,
+        )
+          .withAction("exec")
+          .withResource(resourceLabel);
+      }
+      if (res.status !== 200) {
+        throw new OutcomeUnknown("exec", parseError(res).message ?? `command failed with HTTP ${res.status}`);
+      }
+      const ran = parseUpstreamJson<{ exitCode?: unknown; exit_code?: unknown; status?: unknown; signal?: unknown; stdout?: string; stderr?: string }>(res, {
+        provider: "boat",
+        action: "exec",
+        resource: resourceLabel,
+        isWrite: true,
+      });
+      const rawExit = ran.exitCode !== undefined ? ran.exitCode : ran.exit_code !== undefined ? ran.exit_code : ran.status;
+      const exitCode = requireExitStatus(rawExit, "boat /commands", { signal: ran.signal });
+      return { kind: "ran", exitCode, stdout: ran.stdout ?? "", stderr: ran.stderr ?? "" };
+    } finally {
+      releaseGlobal?.();
+      releaseSandbox?.();
+      if (sandboxSem.isIdle() && this.perSandboxSemaphores.get(sandboxId) === sandboxSem) {
+        this.perSandboxSemaphores.delete(sandboxId);
       }
     }
-    if (res.status === 404) {
-      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no sandbox ${machineName ?? sandboxId}`)
-        .withAction("exec")
-        .withResource(machineName ?? sandboxId);
-    }
-    if (res.status !== 200) {
-      throw new OutcomeUnknown("exec", parseError(res).message ?? `command failed with HTTP ${res.status}`);
-    }
-    const ran = parseUpstreamJson<{ exitCode?: unknown; exit_code?: unknown; status?: unknown; signal?: unknown; stdout?: string; stderr?: string }>(res, {
-      provider: "boat",
-      action: "exec",
-      resource: machineName ?? sandboxId,
-      isWrite: true,
-    });
-    const rawExit = ran.exitCode !== undefined ? ran.exitCode : ran.exit_code !== undefined ? ran.exit_code : ran.status;
-    const exitCode = requireExitStatus(rawExit, "boat /commands", { signal: ran.signal });
-    return { kind: "ran", exitCode, stdout: ran.stdout ?? "", stderr: ran.stderr ?? "" };
   }
 
   private async stageLargeStdin(
@@ -1008,20 +1272,56 @@ class BoatInstance implements ComputeInstance {
       await Promise.all(workers);
       if (notRunning) return notRunning;
 
+      const verifyCmd =
+        `t=${shellQuote(remotePath)}; ` +
+        `LC_ALL=C cat ${shellQuote(stagedDir)}/p* > "$t" || exit $?; ` +
+        `sz=$(wc -c < "$t" | tr -d ' \\t\\r\\n'); ` +
+        `if command -v sha256sum >/dev/null 2>&1; then sha=$(sha256sum "$t" | awk '{print $1}'); ` +
+        `elif command -v shasum >/dev/null 2>&1; then sha=$(shasum -a 256 "$t" | awk '{print $1}'); ` +
+        `else rm -rf ${shellQuote(stagedDir)} "$t"; echo "forge-boat: neither sha256sum nor shasum available" >&2; exit 127; fi; ` +
+        `if [ "$sz" != '${stdin.byteLength}' ] || [ "$sha" != '${digest}' ]; then ` +
+        `rm -rf ${shellQuote(stagedDir)} "$t"; ` +
+        `echo "forge-boat: staged stdin integrity mismatch: bytes=$sz (expected ${stdin.byteLength}), sha256=$sha (expected ${digest})" >&2; ` +
+        `exit 125; fi; ` +
+        `rm -rf ${shellQuote(stagedDir)}; ` +
+        `printf 'BYTES=%s\\nSHA=%s\\n' "$sz" "$sha"`;
+
       const joined = await this.execSingleCommand(
         sandboxId,
         `${key}-stdin-cat`,
-        `LC_ALL=C cat ${shellQuote(stagedDir)}/p* > ${shellQuote(remotePath)} && rm -rf ${shellQuote(stagedDir)}`,
+        verifyCmd,
         60,
         signal,
         machineName,
       );
       if (joined.kind === "not_running") return joined;
       if (joined.exitCode !== 0) {
-        throw new OutcomeUnknown(
-          "exec",
-          `failed to assemble staged stdin on ${machineName ?? sandboxId} (exit ${joined.exitCode}): ${joined.stderr.trim()}`,
-        );
+        throw new Refusal(
+          Reason.SW_PROVIDER_FAILED,
+          `failed to assemble and verify staged stdin on ${machineName ?? sandboxId} (exit ${joined.exitCode}): ${joined.stderr.trim() || "unknown error"}`,
+        )
+          .withAction("exec")
+          .withResource(machineName ?? sandboxId);
+      }
+
+      let gotBytes: number | undefined;
+      let gotSha: string | undefined;
+      for (const line of joined.stdout.split("\n")) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith("BYTES=")) {
+          const parsed = Number.parseInt(trimmed.slice(6).trim(), 10);
+          if (Number.isFinite(parsed)) gotBytes = parsed;
+        } else if (trimmed.startsWith("SHA=")) {
+          gotSha = trimmed.slice(4).trim().toLowerCase();
+        }
+      }
+      if (gotBytes !== stdin.byteLength || gotSha !== digest) {
+        throw new Refusal(
+          Reason.SW_PROVIDER_FAILED,
+          `staged stdin verification mismatch on ${machineName ?? sandboxId}: got ${gotBytes ?? "missing"} bytes / sha256=${gotSha ?? "missing"}, expected ${stdin.byteLength} bytes / sha256=${digest}`,
+        )
+          .withAction("exec")
+          .withResource(machineName ?? sandboxId);
       }
     } catch (err) {
       await this.execSingleCommand(
@@ -1067,6 +1367,17 @@ class BoatInstance implements ComputeInstance {
     let pollIdx = 0;
     const deadline = Date.now() + timeoutMs;
 
+    const killDetached = async (tag: string): Promise<void> => {
+      const stopCmd =
+        `if [ -f ${qDir}/pid ]; then p=$(cat ${qDir}/pid); kill -TERM -- -"$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true; ` +
+        `sleep 0.5; kill -KILL -- -"$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true; fi`;
+      await this.execSingleCommand(sandboxId, `${cx.key}-${tag}`, stopCmd, 15, undefined, machineName).catch(() => {});
+    };
+
+    const cleanupDetached = async (tag: string): Promise<void> => {
+      await this.execSingleCommand(sandboxId, `${cx.key}-${tag}`, `rm -rf ${qDir};${cleanupExtra}`, 15, undefined, machineName).catch(() => {});
+    };
+
     const killAndCleanup = async (tag: string): Promise<void> => {
       const stopCmd =
         `if [ -f ${qDir}/pid ]; then p=$(cat ${qDir}/pid); kill -TERM -- -"$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true; ` +
@@ -1074,7 +1385,7 @@ class BoatInstance implements ComputeInstance {
       await this.execSingleCommand(sandboxId, `${cx.key}-${tag}`, stopCmd, 15, undefined, machineName).catch(() => {});
     };
 
-    const pollOnce = async () => {
+    const pollOnce = async (opts?: { signal?: AbortSignal; tag?: string; timeoutSeconds?: number }) => {
       const pollCmd =
         `if [ -f ${qDir}/rc ]; then r=$(cat ${qDir}/rc); ` +
         `elif [ -f ${qDir}/pid ]; then p=$(cat ${qDir}/pid); if ! kill -0 "$p" 2>/dev/null; then if [ -f ${qDir}/rc ]; then r=$(cat ${qDir}/rc); else r="DIED"; fi; else r=""; fi; ` +
@@ -1082,7 +1393,9 @@ class BoatInstance implements ComputeInstance {
         `o=$(tail -c +${outOffset + 1} ${qDir}/out 2>/dev/null | head -c ${DETACHED_READ_SLICE_BYTES} | base64 2>/dev/null | tr -d '\\n' || true); ` +
         `e=$(tail -c +${errOffset + 1} ${qDir}/err 2>/dev/null | head -c ${DETACHED_READ_SLICE_BYTES} | base64 2>/dev/null | tr -d '\\n' || true); ` +
         `printf 'RC=%s\\nOUT=%s\\nERR=%s\\n' "$r" "$o" "$e"`;
-      const res = await this.execSingleCommand(sandboxId, `${cx.key}-poll-${pollIdx++}`, pollCmd, 30, cx.signal, machineName);
+      const pollKey = opts?.tag ? `${cx.key}-${opts.tag}` : `${cx.key}-poll-${pollIdx++}`;
+      const pollSignal = opts && "signal" in opts ? opts.signal : cx.signal;
+      const res = await this.execSingleCommand(sandboxId, pollKey, pollCmd, opts?.timeoutSeconds ?? 30, pollSignal, machineName);
       if (res.kind === "not_running") throw new OutcomeUnknown("exec", `${machineName} stopped while detached command was running`);
       if (res.exitCode !== 0) throw new OutcomeUnknown("exec", `detached command poll failed (exit ${res.exitCode}): ${res.stderr.trim()}`);
       let rcRaw = "";
@@ -1117,12 +1430,11 @@ class BoatInstance implements ComputeInstance {
           await output.stderr(snap.errBytes);
         }
         if (snap.died) {
-          await this.execSingleCommand(sandboxId, `${cx.key}-clean-died`, `rm -rf ${qDir};${cleanupExtra}`, 15, undefined, machineName).catch(() => {});
+          await cleanupDetached("clean-died");
           throw new OutcomeUnknown("exec", `detached command on ${machineName} terminated unexpectedly without recording an exit status`);
         }
         if (snap.done) {
-          let more = snap.outBytes.byteLength >= DETACHED_READ_SLICE_BYTES || snap.errBytes.byteLength >= DETACHED_READ_SLICE_BYTES;
-          while (more) {
+          for (let drain = 0; drain < DETACHED_MAX_DRAIN_POLLS; drain++) {
             const tail = await pollOnce();
             if (tail.outBytes.byteLength > 0) {
               outOffset += tail.outBytes.byteLength;
@@ -1132,18 +1444,37 @@ class BoatInstance implements ComputeInstance {
               errOffset += tail.errBytes.byteLength;
               await output.stderr(tail.errBytes);
             }
-            more = tail.outBytes.byteLength >= DETACHED_READ_SLICE_BYTES || tail.errBytes.byteLength >= DETACHED_READ_SLICE_BYTES;
+            if (tail.outBytes.byteLength === 0 && tail.errBytes.byteLength === 0) {
+              break;
+            }
           }
-          await this.execSingleCommand(sandboxId, `${cx.key}-clean`, `rm -rf ${qDir};${cleanupExtra}`, 15, undefined, machineName).catch(() => {});
+          await cleanupDetached("clean");
           return Ran.exited(requireExitStatus(snap.rc, "boat detached exec"));
         }
         if (Date.now() >= deadline) {
-          await killAndCleanup("timeout");
+          await killDetached("timeout-kill");
+          try {
+            const finalTail = await pollOnce({ signal: undefined, tag: "timeout-drain", timeoutSeconds: 15 });
+            if (finalTail.outBytes.byteLength > 0) {
+              outOffset += finalTail.outBytes.byteLength;
+              await output.stdout(finalTail.outBytes);
+            }
+            if (finalTail.errBytes.byteLength > 0) {
+              errOffset += finalTail.errBytes.byteLength;
+              await output.stderr(finalTail.errBytes);
+            }
+          } catch {
+            // Best-effort final drain before surfacing SW_PROVIDER_TIMEOUT.
+          }
+          await cleanupDetached("timeout-clean");
           throw new Refusal(Reason.SW_PROVIDER_TIMEOUT, `command on ${machineName} exceeded timeout of ${Math.ceil(timeoutMs / 1000)}s`)
             .withAction("exec")
             .withResource(machineName);
         }
-        await sleepAbortable(Math.min(DETACHED_POLL_INTERVAL_MS, Math.max(100, deadline - Date.now())), cx.signal);
+        const remainingMs = deadline - Date.now();
+        if (remainingMs > 0) {
+          await sleepAbortable(Math.min(this.detachedPollIntervalMs, remainingMs), cx.signal);
+        }
       }
     } catch (err) {
       if (cx.signal?.aborted) await killAndCleanup("abort");
@@ -1178,13 +1509,15 @@ class BoatInstance implements ComputeInstance {
         if (staged.kind === "not_running") return Ran.notRunning(staged.state);
         stagedStdinPath = staged.remotePath;
         command =
-          `t=${shellQuote(staged.remotePath)}; got=$(sha256sum "$t" | awk '{print $1}'); ` +
+          `t=${shellQuote(staged.remotePath)}; ` +
+          `if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum "$t" | awk '{print $1}'); ` +
+          `else got=$(shasum -a 256 "$t" | awk '{print $1}'); fi; ` +
           `if [ "$got" != '${staged.digest}' ]; then rm -f "$t"; echo "forge-boat: staged stdin checksum mismatch" >&2; exit 125; fi; ` +
           `{ ${command}; } < "$t"; rc=$?; rm -f "$t"; exit $rc`;
       }
     }
 
-    if (request.timeoutMs > LONG_EXEC_THRESHOLD_MS) {
+    if (request.timeoutMs > this.longExecThresholdMs) {
       return await this.runDetachedWithStreaming(found.id, cx, command, request.timeoutMs, output, request.machine, stagedStdinPath);
     }
 
@@ -1356,7 +1689,7 @@ class BoatInstance implements ComputeInstance {
             isWrite: true,
           });
         }
-        const { resource, native } = await this.settleAndEnrich(rawSb, labels, cx.signal, undefined, cx.key);
+        const { resource, native } = await this.settleAndEnrich(rawSb, labels, cx.signal, undefined, cx.key, "restore");
         return { action: "restore", capture: request.capture, resource, repeated: isReplayed(res), native };
       }
       const errBody = parseError(res);
@@ -1743,8 +2076,9 @@ class BoatInstance implements ComputeInstance {
   }
 }
 
-export function createBoatProvider(options?: { base?: string }): ComputeProviderApp<BoatConfig, BoatInstance> {
+export function createBoatProvider(options?: BoatProviderOptions): ComputeProviderApp<BoatConfig, BoatInstance> {
   const base = (options?.base ?? DEFAULT_BOAT_BASE).replace(/\/+$/, "");
+  const { base: _base, ...runtimeOptions } = options ?? {};
   return defineComputeProvider<BoatConfig, BoatInstance>({
     kind: "boat",
     package: { bundle: "sw-kind-boat", version: "0.1.0", publisher: "forge" },
@@ -1773,7 +2107,7 @@ export function createBoatProvider(options?: { base?: string }): ComputeProvider
       inFlight: 4,
     },
     configure(config, setup) {
-      return new BoatInstance(setup.instance, config ?? {}, setup.net, base, setup.clock);
+      return new BoatInstance(setup.instance, config ?? {}, setup.net, base, setup.clock, runtimeOptions);
     },
   });
 }

@@ -14,11 +14,14 @@ import {
   SW_META_REAP_ACTION,
   formatEconomicsSummary,
   OutcomeUnknown,
+  Reason,
+  Refusal,
   selectPriceTier,
   type HttpResponse,
   type Net,
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 import {
+  AsyncSemaphore,
   createBoatProvider,
   DEFAULT_BOAT_BASE,
   formatBenchmarkPerfNote,
@@ -30,6 +33,7 @@ import {
   STAGE_STDIN_CHUNK_BYTES,
   STAGE_STDIN_CONCURRENCY,
   stripHostedUrlToken,
+  SW_PROVIDER_RATE_LIMITED,
 } from "../src/provider.ts";
 import { startMockBoat } from "./mock-boat.ts";
 
@@ -180,6 +184,9 @@ describe("provider-boat manifest and configuration", () => {
         if (req.method === "POST" && req.path === "/sandboxes/bx_abc123/resume") {
           return mk(409, { error: "already_running", message: "sandbox is already running" });
         }
+        if (req.method === "POST" && req.path === "/sandboxes/bx_abc123/commands") {
+          return mk(200, { exitCode: 0, stdout: "", stderr: "" });
+        }
         return mk(404, { error: "not_found" });
       },
     } as unknown as Net;
@@ -247,6 +254,9 @@ describe("provider-boat manifest and configuration", () => {
             ok: true,
             url: "https://box-node-abc-30000.on.boat.dev?_token=super_secret_should_not_leak",
           });
+        }
+        if (req.method === "POST" && req.path === "/sandboxes/bx_h2test/commands") {
+          return mk(200, { exitCode: 0, stdout: "", stderr: "" });
         }
         return mk(404, { error: "not_found" });
       },
@@ -388,6 +398,9 @@ describe("provider-boat manifest and configuration", () => {
 
   test("run() stages large stdin in safe chunks with SHA-256 verification", async () => {
     const commands: string[] = [];
+    const payload = new Uint8Array(INLINE_STDIN_MAX_BYTES * 2 + 123);
+    payload.fill(65);
+    const expectedSha = new Bun.CryptoHasher("sha256").update(payload).digest("hex");
     const app = createBoatProvider();
     const fakeNet = {
       async http(_dest: string, req: { method: string; path: string; json?: { command?: string } }): Promise<HttpResponse> {
@@ -405,7 +418,11 @@ describe("provider-boat manifest and configuration", () => {
         if (req.method === "GET" && req.path.startsWith("/sandboxes")) {
           return mk({ sandboxes: [{ id: "bx_big", name: "m1", state: "running", labels: { "sw.instance": "boat" } }] });
         }
-        commands.push(req.json?.command ?? "");
+        const cmd = req.json?.command ?? "";
+        commands.push(cmd);
+        if (cmd.includes("LC_ALL=C cat")) {
+          return mk({ exitCode: 0, stdout: `BYTES=${payload.byteLength}\nSHA=${expectedSha}\n`, stderr: "" });
+        }
         return mk({ exitCode: 0, stdout: "staged-ok\n", stderr: "" });
       },
     } as unknown as Net;
@@ -413,8 +430,6 @@ describe("provider-boat manifest and configuration", () => {
       {},
       { instance: "boat", clock: { now: () => new Date("2026-11-24T00:00:00Z"), isManual: () => true }, net: fakeNet },
     );
-    const payload = new Uint8Array(INLINE_STDIN_MAX_BYTES * 2 + 123);
-    payload.fill(65);
     const outChunks: string[] = [];
     const ran = await inst.run!(
       { attempt: { operation: "op-big-stdin", restart: 0, fence: 1 }, key: "k-big-stdin", daemon: {}, capability: "exec", signal: new AbortController().signal },
@@ -428,12 +443,15 @@ describe("provider-boat manifest and configuration", () => {
       },
     );
     expect(ran).toEqual({ kind: "exited", status: 0 });
-    // 1 prep mkdir + 3 parallel per-part chunk writes + 1 cat/cleanup + 1 verified execution = 6 commands.
+    // 1 prep mkdir + 3 parallel per-part chunk writes + 1 cat/verify/cleanup + 1 verified execution = 6 commands.
     expect(commands.length).toBe(6);
     expect(commands[0]).toContain("mkdir -p");
     const partWrites = commands.slice(1, 4);
     expect(partWrites.every((c) => c.includes("base64 -d >") && c.includes("/p00000"))).toBe(true);
     expect(commands[4]).toContain("LC_ALL=C cat");
+    expect(commands[4]).toContain("wc -c");
+    expect(commands[4]).toContain("sha256sum");
+    expect(commands[4]).toContain("shasum -a 256");
     expect(commands[4]).toContain("rm -rf");
     expect(commands[5]).toContain("sha256sum");
     expect(commands[5]).toContain("rm -f \"$t\"");
@@ -490,7 +508,7 @@ describe("provider-boat manifest and configuration", () => {
       {},
       { instance: "boat", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
     );
-    // 10 chunks (10 * 48 KiB + 77 bytes) exercises concurrency up to STAGE_STDIN_CONCURRENCY (8).
+    // 10 chunks (10 * 48 KiB + 77 bytes) exercises concurrency up to STAGE_STDIN_CONCURRENCY (2).
     const payload = new Uint8Array(STAGE_STDIN_CHUNK_BYTES * 10 + 77);
     for (let i = 0; i < payload.length; i++) payload[i] = i % 251;
     const expectedSha = new Bun.CryptoHasher("sha256").update(payload).digest("hex");
@@ -550,6 +568,9 @@ describe("provider-boat manifest and configuration", () => {
             return mk(500, { error: "internal" });
           }
           return mk(200, { ok: true, url: `https://box-${port}.on.boat.dev?_token=tok_${port}` });
+        }
+        if (req.method === "POST" && req.path === "/sandboxes/bx_multi/commands") {
+          return mk(200, { exitCode: 0, stdout: "", stderr: "" });
         }
         return mk(404, { error: "not_found" });
       },
@@ -613,9 +634,16 @@ describe("provider-boat manifest and configuration", () => {
               stderr: "",
             });
           }
+          if (pollCount === 2) {
+            return mk({
+              exitCode: 0,
+              stdout: `RC=0\nOUT=${Buffer.from("step 2\n").toString("base64")}\nERR=${Buffer.from("warn\n").toString("base64")}\n`,
+              stderr: "",
+            });
+          }
           return mk({
             exitCode: 0,
-            stdout: `RC=0\nOUT=${Buffer.from("step 2\n").toString("base64")}\nERR=${Buffer.from("warn\n").toString("base64")}\n`,
+            stdout: "RC=0\nOUT=\nERR=\n",
             stderr: "",
           });
         }
@@ -813,6 +841,9 @@ describe("provider-boat manifest and configuration", () => {
         if (req.method === "GET" && req.path.startsWith("/operations/")) {
           // Simulate live boat.dev (404 without a revision ledger).
           return mk(404, { error: "not_found" });
+        }
+        if (req.method === "POST" && req.path === "/sandboxes/bx_idem1/commands") {
+          return mk(200, { exitCode: 0, stdout: "", stderr: "" });
         }
         return mk(404, { error: "not_found" });
       },
@@ -1021,6 +1052,9 @@ describe("provider-boat manifest and configuration", () => {
             return mk(500, { error: "edge_down", message: `port ${port} failed` });
           }
           return mk(200, { ok: true, url: `https://bx-${port}.on.boat.dev?_token=host_secret` });
+        }
+        if (req.method === "POST" && req.path.endsWith("/commands")) {
+          return mk(200, { exitCode: 0, stdout: "", stderr: "" });
         }
         return mk(404, { error: "not_found" });
       },
