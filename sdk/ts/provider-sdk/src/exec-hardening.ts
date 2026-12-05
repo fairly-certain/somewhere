@@ -844,7 +844,10 @@ export async function runDetachedWithDrain(options: RunDetachedWithDrainOptions)
     .slice(0, 16);
   const qDir = shellQuote(`${guestTmpDir(options.tmpDir ?? DEFAULT_GUEST_TMP_DIR)}/forge-job-${keyHash}`);
   const cleanupExtra = (options.cleanupPaths ?? []).map((p) => ` rm -f ${shellQuote(p)};`).join("");
-  const runnerScript = `printf '%s' "$$" >${qDir}/pid; set +e; (${command}) >${qDir}/out 2>${qDir}/err; rc=$?; printf '%s' "$rc" >${qDir}/rc.tmp && mv ${qDir}/rc.tmp ${qDir}/rc`;
+  // The runner records its own pid with an atomic rename. A plain `>pid` redirect truncates
+  // the file first, and a poll that read it in that window saw an empty pid, failed
+  // `kill -0 ""` and reported a live job as dead.
+  const runnerScript = `printf '%s' "$$" >${qDir}/pid.tmp && mv ${qDir}/pid.tmp ${qDir}/pid; set +e; (${command}) >${qDir}/out 2>${qDir}/err; rc=$?; printf '%s' "$rc" >${qDir}/rc.tmp && mv ${qDir}/rc.tmp ${qDir}/rc`;
   const startCmd =
     `set -e; rm -rf ${qDir}; mkdir -p ${qDir}; : >${qDir}/out; : >${qDir}/err; ` +
     `if command -v setsid >/dev/null 2>&1; then nohup setsid sh -c ${shellQuote(runnerScript)} </dev/null >/dev/null 2>&1 & ` +
@@ -869,7 +872,7 @@ export async function runDetachedWithDrain(options: RunDetachedWithDrainOptions)
   const signalGroup = (sig: "TERM" | "KILL"): string =>
     `kill -${sig} -"$p" 2>/dev/null || kill -${sig} -- -"$p" 2>/dev/null || kill -${sig} "$p" 2>/dev/null || true`;
   const stopScript =
-    `if [ -f ${qDir}/pid ]; then p=$(cat ${qDir}/pid); ${signalGroup("TERM")}; ` +
+    `if [ -s ${qDir}/pid ]; then p=$(cat ${qDir}/pid); ${signalGroup("TERM")}; ` +
     `sleep 0.5; ${signalGroup("KILL")}; fi`;
 
   // Kill and cleanup steps run without the caller's signal: they must land after an abort.
@@ -886,7 +889,7 @@ export async function runDetachedWithDrain(options: RunDetachedWithDrainOptions)
   const pollOnce = async (opts?: { signal?: AbortSignal; tag?: string; timeoutSeconds?: number }) => {
     const pollCmd =
       `if [ -f ${qDir}/rc ]; then r=$(cat ${qDir}/rc); ` +
-      `elif [ -f ${qDir}/pid ]; then p=$(cat ${qDir}/pid); if ! kill -0 "$p" 2>/dev/null; then if [ -f ${qDir}/rc ]; then r=$(cat ${qDir}/rc); else r="DIED"; fi; else r=""; fi; ` +
+      `elif [ -f ${qDir}/pid ]; then p=$(cat ${qDir}/pid); if [ -z "$p" ]; then r=""; elif ! kill -0 "$p" 2>/dev/null; then if [ -f ${qDir}/rc ]; then r=$(cat ${qDir}/rc); else r="DIED"; fi; else r=""; fi; ` +
       `else r=""; fi; ` +
       `o=$(tail -c +${outOffset + 1} ${qDir}/out 2>/dev/null | head -c ${readSliceBytes} | base64 2>/dev/null | tr -d '\\n' || true); ` +
       `e=$(tail -c +${errOffset + 1} ${qDir}/err 2>/dev/null | head -c ${readSliceBytes} | base64 2>/dev/null | tr -d '\\n' || true); ` +

@@ -1044,6 +1044,33 @@ describe("runDetachedWithDrain", () => {
     expect(garbage).toBeInstanceOf(OutcomeUnknown);
   });
 
+  test("a poll that reads an empty pid file treats the job as still starting, not dead", async () => {
+    const tmpDir = scratchDir();
+    const io = collector();
+    const real = shExec();
+    let emptied = 0;
+    const result = await runDetachedWithDrain({
+      ...base,
+      // Empty the pid file under the first two polls, as a truncating rewrite racing the poll would.
+      exec: (command, options) => {
+        const jobDir = command.match(/'([^']*\/forge-job-[0-9a-f]+)'/)?.[1];
+        if (jobDir && options.tag.startsWith("poll-") && emptied < 2) {
+          emptied++;
+          return real(`cp '${jobDir}/pid' '${jobDir}/pid.bak'; : > '${jobDir}/pid'; ( ${command} ); mv '${jobDir}/pid.bak' '${jobDir}/pid'`, options);
+        }
+        return real(command, options);
+      },
+      key: "k-empty-pid",
+      tmpDir,
+      timeoutMs: 20_000,
+      output: io.writer,
+      command: "sleep 0.2; echo survived; exit 4",
+    });
+    expect(emptied).toBe(2);
+    expect(result).toEqual({ kind: "exited", status: 4 });
+    expect(io.out()).toBe("survived\n");
+  });
+
   test("the post-exit drain is bounded by maxDrainPolls", async () => {
     const tags: string[] = [];
     const chunk = Buffer.from("x").toString("base64");
