@@ -579,14 +579,24 @@ describe("exe exec hardening: review regressions", () => {
     let inFlight = 0;
     let inFlightAtCleanup = -1;
     const chunkParts: string[] = [];
+    let releaseSiblings!: () => void;
+    const siblingGate = new Promise<void>((resolve) => {
+      releaseSiblings = resolve;
+    });
     const fake = scriptedNet([{ ...RUNNING_VM }], async (cmd, body) => {
       if (cmd !== "ssh") return undefined;
       const part = /\.d\/(p\d+)'$/.exec(body)?.[1];
       if (part) {
         chunkParts.push(part);
         inFlight++;
-        // The first chunk fails fast while its siblings are still uploading.
-        await tick(part === "p000000" ? 1 : 25);
+        if (part === "p000000") {
+          // The first chunk fails while its siblings are still uploading. They are released
+          // by a timer, which cannot run before the failure has propagated through the
+          // pending microtasks: the ordering does not depend on how long anything takes.
+          setTimeout(releaseSiblings, 0);
+        } else {
+          await siblingGate;
+        }
         inFlight--;
         return part === "p000000" ? makeFakeHttpResponse(400, JSON.stringify({ error: "disk full" })) : makeFakeHttpResponse(200, "");
       }
