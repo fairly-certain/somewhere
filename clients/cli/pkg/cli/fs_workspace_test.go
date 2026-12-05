@@ -376,6 +376,8 @@ type workspaceIntentFakeDaemon struct {
 	fastCalls []string
 	fastFunc  func(verb string, args map[string]any) (int, map[string]any)
 	intentFn  func(in contract.Intent) (contract.OperationState, map[string]any)
+	// evidence answers GET /v1/views/evidence as swd's kernel does, previews included.
+	evidence *kernelEvidenceView
 }
 
 func startWorkspaceIntentFakeDaemon(t *testing.T) *workspaceIntentFakeDaemon {
@@ -407,6 +409,7 @@ func startWorkspaceIntentFakeDaemon(t *testing.T) *workspaceIntentFakeDaemon {
 			"tail_lines":             map[string]any{"type": "integer"},
 			"exclusive_write":        map[string]any{"type": "boolean"},
 			"timeout_seconds":        map[string]any{"type": "integer"},
+			"max_output_bytes":       map[string]any{"type": "integer"},
 			"code":                   map[string]any{"type": "string"},
 			"language":               map[string]any{"type": "string"},
 			"write":                  map[string]any{"type": "boolean"},
@@ -430,6 +433,7 @@ func startWorkspaceIntentFakeDaemon(t *testing.T) *workspaceIntentFakeDaemon {
 		socket:    filepath.Join(dir, "sw-api.sock"),
 		intents:   filepath.Join(dir, "intents"),
 		authority: "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+		evidence:  newKernelEvidenceView(),
 	}
 
 	var r viewMachine
@@ -479,6 +483,7 @@ func startWorkspaceIntentFakeDaemon(t *testing.T) *workspaceIntentFakeDaemon {
 			"dialect": "https://json-schema.org/draft/2020-12/schema", "schema": openSchema,
 		})
 	})
+	mux.Handle("GET /v1/views/evidence", f.evidence)
 	mux.HandleFunc("POST /v1/workspace/{verb}", func(w http.ResponseWriter, req *http.Request) {
 		var args map[string]any
 		_ = json.NewDecoder(req.Body).Decode(&args)

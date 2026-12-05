@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"sort"
 	"strings"
 	"time"
 
@@ -29,86 +28,68 @@ func unescapeJSONPointerToken(token string) string {
 }
 
 // readEvidenceString fetches the complete string stored in evidence artifact ref at selector
-// by paging through forged's evidence View until no continuation remains.
+// by paging through swd's evidence View until no continuation remains. A long string comes
+// as lossless chunks. A shorter one comes in one row, which swd replaces by a preview when
+// its JSON escapes push the row over the View's budget: that row is read again at a smaller
+// budget, where it is cut into chunks, and never returned as the string.
 func (c daemonClient) readEvidenceString(ctx context.Context, ref, selector string) (string, error) {
 	if selector == "" {
 		selector = "/"
 	}
-	read, err := c.viewWithArgs(ctx, "evidence", map[string]string{
-		"ref":      ref,
-		"selector": selector,
-	})
-	if err != nil {
-		return "", err
-	}
-	type chunk struct {
-		offset int
-		text   string
-	}
-	var chunks []chunk
-	var scalar string
-	hasScalar := false
-	for _, raw := range read.Rows {
-		var row evidenceRow
-		if err := json.Unmarshal(raw, &row); err != nil {
-			return "", fmt.Errorf("decode evidence row for %s%s: %w", ref, selector, err)
+	for _, budget := range evidenceReadBudgets {
+		parts, err := c.evidenceParts(ctx, ref, selector, budget)
+		if err != nil {
+			return "", err
 		}
-		if row.Text != nil {
-			off := len(chunks)
-			if row.Offset != nil {
-				off = *row.Offset
+		chunked, preview := false, false
+		var scalar string
+		for _, part := range parts {
+			if part.Text != nil {
+				chunked = true
+				continue
 			}
-			chunks = append(chunks, chunk{offset: off, text: *row.Text})
-			continue
-		}
-		if len(row.Value) > 0 {
 			var s string
-			if err := json.Unmarshal(row.Value, &s); err == nil {
-				scalar = s
-				hasScalar = true
+			if len(part.Value) == 0 || json.Unmarshal(part.Value, &s) != nil {
+				continue
 			}
+			scalar = s
+			preview = preview || (part.partial && part.Selector == selector)
+		}
+		if chunked {
+			return evidenceChunks(ref, selector, parts)
+		}
+		if !preview {
+			return scalar, nil
 		}
 	}
-	if len(chunks) > 0 {
-		sort.SliceStable(chunks, func(i, j int) bool { return chunks[i].offset < chunks[j].offset })
-		var b strings.Builder
-		for _, ch := range chunks {
-			b.WriteString(ch.text)
-		}
-		return b.String(), nil
-	}
-	if hasScalar {
-		return scalar, nil
-	}
-	return "", nil
+	return "", evidenceTruncated(ref, selector, "swd answered a preview at every budget")
 }
 
-// readEvidenceObject reads top-level object members from evidence artifact ref.
+// readEvidenceObject reads the top-level object members of evidence artifact ref, whole:
+// a member swd showed as a preview is read again from its own selector (evidence_read.go).
 func (c daemonClient) readEvidenceObject(ctx context.Context, ref string) (map[string]any, error) {
-	read, err := c.viewWithArgs(ctx, "evidence", map[string]string{
-		"ref":      ref,
-		"selector": "/",
-	})
+	parts, err := c.evidenceParts(ctx, ref, "/", evidenceReadBudgets[0])
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]any, len(read.Rows))
-	for _, raw := range read.Rows {
-		var row evidenceRow
-		if err := json.Unmarshal(raw, &row); err != nil {
-			return nil, fmt.Errorf("decode evidence object row for %s: %w", ref, err)
-		}
-		key := strings.TrimPrefix(row.Selector, "/")
-		if key == "" || strings.Contains(key, "/") {
+	out := make(map[string]any, len(parts))
+	for _, part := range parts {
+		token := strings.TrimPrefix(part.Selector, "/")
+		if token == "" || strings.Contains(token, "/") || len(part.Value) == 0 {
 			continue
 		}
-		key = unescapeJSONPointerToken(key)
-		if len(row.Value) > 0 {
-			var decoded any
-			if err := json.Unmarshal(row.Value, &decoded); err == nil {
-				out[key] = decoded
-			}
+		var decoded any
+		if err := json.Unmarshal(part.Value, &decoded); err != nil {
+			return nil, fmt.Errorf("decode evidence object row %s of %s: %w", part.Selector, ref, err)
 		}
+		if part.partial && evidenceNarrowable(decoded) {
+			whole, err := c.evidenceValue(ctx, ref, part.Selector, decoded, 1)
+			if err != nil {
+				return nil, err
+			}
+			decoded = whole
+		}
+		out[unescapeJSONPointerToken(token)] = decoded
 	}
 	return out, nil
 }
