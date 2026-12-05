@@ -2,11 +2,9 @@
  * Realistic local HTTPS stand-in for Daytona's REST API + Toolbox proxy
  * used by unit tests and full 54-part `forge-conform` runs.
  */
-import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import https from "node:https";
-import { join } from "node:path";
+import { generateSelfSignedCert } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 
 export interface MockSandbox {
   id: string;
@@ -57,33 +55,8 @@ export interface RunningMockDaytona {
   close(): Promise<void>;
 }
 
-function generateCert(dir: string): { key: string; cert: string; caPath: string } {
-  mkdirSync(dir, { recursive: true });
-  const caKey = join(dir, "ca-key.pem");
-  const caPath = join(dir, "ca.pem");
-  const leafKey = join(dir, "server-key.pem");
-  const csr = join(dir, "server.csr");
-  const leafCert = join(dir, "server.pem");
-  const ext = join(dir, "leaf.ext");
-  execFileSync("openssl", [
-    "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-    "-nodes", "-keyout", caKey, "-out", caPath, "-days", "1", "-subj", "/CN=Forge Mock Daytona CA",
-    "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
-  ], { stdio: "ignore" });
-  execFileSync("openssl", [
-    "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-    "-nodes", "-keyout", leafKey, "-out", csr, "-subj", "/CN=127.0.0.1",
-  ], { stdio: "ignore" });
-  writeFileSync(ext, "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n");
-  execFileSync("openssl", [
-    "x509", "-req", "-in", csr, "-CA", caPath, "-CAkey", caKey, "-CAcreateserial",
-    "-out", leafCert, "-days", "1", "-extfile", ext,
-  ], { stdio: "ignore" });
-  return { key: readFileSync(leafKey, "utf8"), cert: readFileSync(leafCert, "utf8"), caPath };
-}
-
 export async function startMockDaytona(certDir: string, port = 0, options?: MockDaytonaOptions): Promise<RunningMockDaytona> {
-  const { key, cert, caPath } = generateCert(certDir);
+  const { key, cert, caPath } = generateSelfSignedCert(certDir, { caCommonName: "Forge Mock Daytona CA" });
   const token = `daytona_mock_${randomBytes(12).toString("hex")}`;
   const sandboxes = new Map<string, MockSandbox>();
   const snapshots = new Map<string, MockSnapshot>();

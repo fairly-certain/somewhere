@@ -491,7 +491,11 @@ describe("provider-exe manifest, framing, and lifecycle", () => {
         makeEffectCtx("k-run-large-stdin"),
         {
           machine: "large-box",
-          argv: ["sh", "-c", "cat > uploaded.bin && wc -c < uploaded.bin && sha256sum uploaded.bin | awk '{print $1}'"],
+          argv: [
+            "sh",
+            "-c",
+            "cat > uploaded.bin && wc -c < uploaded.bin && (sha256sum uploaded.bin 2>/dev/null || shasum -a 256 uploaded.bin) | awk '{print $1}'",
+          ],
           dir: "home",
           env: {},
           stdin: payload,

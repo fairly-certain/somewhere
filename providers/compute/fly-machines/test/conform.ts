@@ -1,13 +1,9 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { generateSelfSignedCert } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 import { APP, IDS, mockFly, TOKEN, VERSION } from "./mock-fly.ts";
 
 const dir = mkdtempSync("/tmp/sw-fly-test-");
-const ca = join(dir, "ca.pem");
-const key = join(dir, "server-key.pem");
-const cert = join(dir, "server.pem");
-const csr = join(dir, "server.csr");
-const extension = join(dir, "server.ext");
 const executable = join(dir, "sw-kind-fly-machines");
 const bundle = join(dir, "bundle");
 const report = join(dir, "report.json");
@@ -21,19 +17,13 @@ function run(argv: string[]) {
 
 let server: ReturnType<typeof Bun.serve> | undefined;
 try {
-  const caKey = join(dir, "ca-key.pem");
-  run(["openssl", "req", "-quiet", "-x509", "-newkey", "ed25519", "-nodes", "-days", "1",
-    "-keyout", caKey, "-out", ca, "-subj", "/CN=Fly Machines Fixture CA",
-    "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign"]);
-  run(["openssl", "req", "-quiet", "-newkey", "ed25519", "-nodes", "-keyout", key,
-    "-out", csr, "-subj", "/CN=127.0.0.1"]);
-  await Bun.write(extension, "basicConstraints=critical,CA:FALSE\nsubjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n");
-  run(["openssl", "x509", "-req", "-in", csr, "-CA", ca, "-CAkey", caKey,
-    "-CAcreateserial", "-out", cert, "-days", "1", "-extfile", extension]);
+  const { key, cert, caPath: ca } = generateSelfSignedCert(dir, {
+    caCommonName: "Fly Machines Fixture CA",
+  });
   server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    tls: { key: Bun.file(key), cert: Bun.file(cert) },
+    tls: { key, cert },
     fetch: api.fetch,
   });
   run([process.execPath, "build", "--compile", "--outfile", executable, "--define",

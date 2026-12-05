@@ -131,6 +131,12 @@ export {
 } from "./ownership.ts";
 
 export {
+  generateSelfSignedCert,
+  type SelfSignedCert,
+  type SelfSignedCertOptions,
+} from "./test-tls.ts";
+
+export {
   fetchOperationState,
   formatBenchmarkNote,
   pollOperation,

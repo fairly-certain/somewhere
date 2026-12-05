@@ -1319,6 +1319,70 @@ describe("runDetachedWithDrain", () => {
     expect(survivors.stdout.toString().trim()).toBe("");
   });
 
+  // macOS and some minimal environments lack setsid(1). Without a process-group fallback,
+  // `kill -TERM -"$p"` failed with ESRCH and fell back to `kill -TERM "$p"`, killing only
+  // the outer runner shell and leaving child processes running without ever seeing SIGTERM.
+  test("a timeout still signals the child process group when setsid is absent (perl, python3, and bash set -m fallbacks)", async () => {
+    const baseTools = ["sh", "bash", "nohup", "rm", "mkdir", "mv", "cat", "sleep", "tail", "head", "base64", "tr"];
+    const makeRestrictedBin = (extraTools: string[]): string => {
+      const binDir = scratchDir();
+      for (const tool of [...baseTools, ...extraTools]) {
+        const found = Bun.which(tool);
+        if (found) symlinkSync(found, join(binDir, tool));
+      }
+      return binDir;
+    };
+
+    const cases: Array<{ label: string; shell: string; extra: string[]; requiredTool?: string }> = [
+      { label: "perl-fallback", shell: "sh", extra: ["perl"], requiredTool: "perl" },
+      { label: "python3-fallback", shell: "sh", extra: ["python3"], requiredTool: "python3" },
+      { label: "bash-set-m-fallback", shell: "bash", extra: [], requiredTool: "bash" },
+    ];
+
+    for (const c of cases) {
+      if (c.requiredTool && !Bun.which(c.requiredTool)) continue;
+      const binDir = makeRestrictedBin(c.extra);
+      const tmpDir = scratchDir();
+      const marker = `sw-nosetsid-${c.label}-${randomBytes(4).toString("hex")}`;
+      const io = collector();
+      const restrictedExec: GuestExec = async (command) => {
+        const proc = Bun.spawn([join(binDir, c.shell), "-c", command], {
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+          env: { ...process.env, PATH: binDir },
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ]);
+        return { kind: "ran", exitCode, stdout, stderr };
+      };
+
+      const err = await caught(
+        runDetachedWithDrain({
+          ...base,
+          exec: restrictedExec,
+          key: `k-${c.label}`,
+          tmpDir,
+          timeoutMs: 400,
+          output: io.writer,
+          // Spawn a nested `sh -c` child (as boat does for `argv: ["sh", "-c", ...]`) so killing
+          // only the outer runner shell would fail to deliver SIGTERM and leave the child alive.
+          command: `sh -c "trap 'echo flushed-on-term; echo err-on-term >&2; exit 0' TERM; echo started-ok-${marker}; while true; do sleep 0.05; done"`,
+        }),
+      );
+      expect(err).toBeInstanceOf(Refusal);
+      expect((err as Refusal).reason).toBe(Reason.SW_PROVIDER_TIMEOUT);
+      expect(io.out()).toContain(`started-ok-${marker}\n`);
+      expect(io.out()).toContain("flushed-on-term\n");
+      expect(io.err()).toContain("err-on-term\n");
+      expect(readdirSync(tmpDir)).toEqual([]);
+      expect(Bun.spawnSync(["pgrep", "-f", marker]).stdout.toString().trim()).toBe("");
+    }
+  });
+
   test("an abort kills and cleans up, and surfaces as OutcomeUnknown", async () => {
     const tmpDir = scratchDir();
     const io = collector();

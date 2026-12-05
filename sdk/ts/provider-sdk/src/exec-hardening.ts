@@ -907,11 +907,20 @@ function buildDetachedLaunchCommand(qDir: string, command: string): string {
   // once passed as a `sh -c` argument in both setsid branches, so the launch carried the
   // command twice: a command over about 64 KiB then overflowed the 128 KiB Linux allows one
   // exec argument, on a provider that runs the launch itself as a single `sh -c` argument.
+  //
+  // The runner must start in its own process group (`PGID == PID`) so `kill -SIG -"$p"` on
+  // timeout, abort or death reaches the entire command tree rather than killing only the outer
+  // runner shell and leaving its children running without SIGTERM. macOS and some minimal
+  // environments lack `setsid(1)`, so fall back through `perl -MPOSIX` (always present on
+  // macOS without Xcode CLT), `python3`, and shell job control (`set -m`, which puts `&` in
+  // its own process group under bash even without a controlling tty).
   return (
     `set -e; rm -rf ${qDir}; mkdir -p ${qDir}; : >${qDir}/out; : >${qDir}/err; ` +
     `printf '%s' ${shellQuote(runnerScript)} >${qDir}/run; ` +
     `if command -v setsid >/dev/null 2>&1; then nohup setsid sh ${qDir}/run </dev/null >/dev/null 2>&1 & ` +
-    `else nohup sh ${qDir}/run </dev/null >/dev/null 2>&1 & fi; echo $! >${qDir}/pid`
+    `elif command -v perl >/dev/null 2>&1 && perl -MPOSIX -e 1 >/dev/null 2>&1; then nohup perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' -- sh ${qDir}/run </dev/null >/dev/null 2>&1 & ` +
+    `elif command -v python3 >/dev/null 2>&1 && python3 -c 'import os' >/dev/null 2>&1; then nohup python3 -c 'import os,sys; (os.setsid() if os.getpgrp()!=os.getpid() else None); os.execvp(sys.argv[1], sys.argv[1:])' sh ${qDir}/run </dev/null >/dev/null 2>&1 & ` +
+    `else set -m 2>/dev/null || true; nohup sh ${qDir}/run </dev/null >/dev/null 2>&1 & fi; echo $! >${qDir}/pid`
   );
 }
 

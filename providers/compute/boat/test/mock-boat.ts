@@ -2,11 +2,14 @@
  * Realistic local HTTPS stand-in for the `boat.dev` REST API used by unit tests
  * and live `forge provider conform` runs under `bwrap` + `forge-broker`.
  */
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import https from "node:https";
 import { join } from "node:path";
+import { generateSelfSignedCert } from "../../../../sdk/ts/provider-sdk/src/index.ts";
+
+export { generateSelfSignedCert };
 
 export interface Sandbox {
   id: string;
@@ -69,94 +72,6 @@ export interface RunningMockBoat {
   /** Every request received, as `METHOD /path`, with its idempotency key when it sent one. */
   requests(): Array<{ method: string; path: string; key?: string }>;
   close(): Promise<void>;
-}
-
-export function generateSelfSignedCert(dir: string): { key: string; cert: string; caPath: string } {
-  mkdirSync(dir, { recursive: true });
-  const caKeyPath = join(dir, "ca-key.pem");
-  const caPath = join(dir, "ca.pem");
-  const leafKeyPath = join(dir, "server-key.pem");
-  const csrPath = join(dir, "server.csr");
-  const leafCertPath = join(dir, "server.pem");
-  const extPath = join(dir, "leaf.ext");
-
-  execFileSync(
-    "openssl",
-    [
-      "req",
-      "-x509",
-      "-newkey",
-      "ec",
-      "-pkeyopt",
-      "ec_paramgen_curve:prime256v1",
-      "-nodes",
-      "-keyout",
-      caKeyPath,
-      "-out",
-      caPath,
-      "-days",
-      "1",
-      "-subj",
-      "/CN=Forge Mock CA",
-      "-addext",
-      "basicConstraints=critical,CA:TRUE",
-      "-addext",
-      "keyUsage=critical,keyCertSign,cRLSign",
-    ],
-    { stdio: "ignore" },
-  );
-
-  execFileSync(
-    "openssl",
-    [
-      "req",
-      "-newkey",
-      "ec",
-      "-pkeyopt",
-      "ec_paramgen_curve:prime256v1",
-      "-nodes",
-      "-keyout",
-      leafKeyPath,
-      "-out",
-      csrPath,
-      "-subj",
-      "/CN=127.0.0.1",
-    ],
-    { stdio: "ignore" },
-  );
-
-  writeFileSync(
-    extPath,
-    "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n",
-  );
-
-  execFileSync(
-    "openssl",
-    [
-      "x509",
-      "-req",
-      "-in",
-      csrPath,
-      "-CA",
-      caPath,
-      "-CAkey",
-      caKeyPath,
-      "-CAcreateserial",
-      "-out",
-      leafCertPath,
-      "-days",
-      "1",
-      "-extfile",
-      extPath,
-    ],
-    { stdio: "ignore" },
-  );
-
-  return {
-    key: readFileSync(leafKeyPath, "utf8"),
-    cert: readFileSync(leafCertPath, "utf8"),
-    caPath,
-  };
 }
 
 export async function startMockBoat(dir: string, port = 0, options?: MockBoatOptions): Promise<RunningMockBoat> {

@@ -516,7 +516,14 @@ describe("provider-boat manifest and configuration", () => {
     const outChunks: string[] = [];
     const ran = await inst.run!(
       { attempt: { operation: "op-parallel-stdin", restart: 0, fence: 1 }, key: "k-parallel-stdin", daemon: {}, capability: "exec", signal: new AbortController().signal },
-      { machine: "m1", argv: ["sha256sum"], dir: "home", stdin: payload, timeoutMs: 60_000, timeoutRaw: "PT60S" },
+      {
+        machine: "m1",
+        argv: ["sh", "-c", "if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi"],
+        dir: "home",
+        stdin: payload,
+        timeoutMs: 60_000,
+        timeoutRaw: "PT60S",
+      },
       {
         stdout: async (c) => {
           outChunks.push(typeof c === "string" ? c : Buffer.from(c).toString("utf8"));
