@@ -22,3 +22,22 @@ sw provider conform .
 ```bash
 sw provider install . --instance my-cloud
 ```
+
+## Exec hardening
+
+A cloud provider that serves `run` should build on the shared primitives in `src/exec-hardening.ts` rather than writing its own. Each one takes a `GuestExec` callback, which runs one `/bin/sh` command in the guest over the provider's own upstream call, so adopting them does not change the wire contract.
+
+| Primitive | Use it to |
+| --- | --- |
+| `ExecConcurrencyGuard` (built on `AsyncSemaphore`) | Bound in-flight guest execs per sandbox and per instance. A saturated exec is refused with `SW_PROVIDER_RATE_LIMITED` after a bounded wait; it never queues without limit. |
+| `waitForExecReady` | Probe the guest exec channel with `/bin/true` before `allocate`, `start` or `restore` reports `state=running`. |
+| `stageStdinVerified`, `verifyStagedFile`, `buildStagedStdinRunCommand` | Stage large stdin as chunks, check its size (`wc -c`) and SHA-256 (`sha256sum`, else `shasum -a 256`), and remove it on a mismatch. |
+| `runDetachedWithDrain` | Run a command that outlives one upstream request, drain its output after it exits, and kill its process group on a timeout. |
+| `EventualConsistencyCache` | Read a just-written sandbox directly by its cached id when the list endpoint has not caught up, and re-apply its cached labels. |
+
+Rules that keep them safe:
+
+- Wrap only the leaf upstream exec call in the guard. Never hold a permit while acquiring another for the same sandbox: staging and readiness probes take their own permits.
+- Derive each step's idempotency key from `GuestExecOptions.tag` (for example `${cx.key}-${tag}`). Cleanup and kill steps arrive without a signal so that they still run after the caller aborts.
+- Keep staging concurrency at or below the per-sandbox exec bound.
+- The cache is an in-process optimisation. `lookup` must still query the upstream, because the process is restarted between calls in conformance tests.
