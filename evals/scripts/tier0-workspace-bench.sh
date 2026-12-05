@@ -13,7 +13,9 @@
 #
 # Probes, each timed across --warmup N (default 1) discarded runs and --repeat M (default 3)
 # measured samples (recording step_ms=p50_ms alongside p50_ms, p95_ms, min_ms and max_ms):
-# mcp_discover (server/discover + tools/list --profile coding), capsule (workspace.capsule.v1
+# mcp_discover (server/discover + tools/list --profile coding), mcp_sse_progress (server/discover
+# + tools/call view.read with progressToken ensuring clean NDJSON without raw SSE framing),
+# capsule (workspace.capsule.v1
 # when the daemon has it), outline, read, search, eval in JavaScript and Python, eval rollback
 # of a throwing --write script, run --parallel with three distinct step outputs, patch with a
 # failing verify and revert_on_verify_failure, patch with a passing verify (single-shot), and
@@ -215,6 +217,14 @@ mcp_discover_probe() {
     | "$SOMEWHERE_BIN" mcp serve --profile coding
 }
 
+# Sends server/discover + tools/call(view.read compute-brief) with progressToken to catch raw SSE framing leaks.
+mcp_sse_progress_probe() {
+  printf '%s\n%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"view.read","arguments":{"view":"compute-brief"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","progressToken":7}}}' \
+    | "$SOMEWHERE_BIN" mcp serve --profile coding
+}
+
 # Assertions over a probe's captured output.
 any_output() { [[ -s "$1" ]]; }
 has_mcp_discovery() {
@@ -222,6 +232,13 @@ has_mcp_discovery() {
     length >= 2
     and (([.[] | select(.id == 1)] | first) as $d | ($d != null and ($d.result | type == "object") and ($d.error == null)))
     and (([.[] | select(.id == 2)] | first) as $t | ($t != null and ($t.result.tools | type == "array") and (($t.result.tools | length) > 0) and ($t.error == null)))
+  ' "$1" >/dev/null 2>&1
+}
+has_mcp_sse_progress() {
+  ! grep -Eq '^(event:|data:)' "$1" && jq -se '
+    length >= 2
+    and (([.[] | select(.id == 1)] | first) as $d | ($d != null and ($d.result | type == "object") and ($d.error == null)))
+    and (([.[] | select(.id == 2)] | first) as $r | ($r != null and ($r.result | type == "object") and ($r.error == null) and ($r.result.isError != true)))
   ' "$1" >/dev/null 2>&1
 }
 has_desks() { grep -q 'createReturnsDesk' "$1"; }
@@ -267,11 +284,13 @@ else
   read_check=any_output
 fi
 
-# MCP discovery probe: server/discover + tools/list --profile coding.
+# MCP discovery + SSE/progressToken regression probes (`sw mcp serve --profile coding`).
 if [[ $dry_run -eq 1 ]] || "$SOMEWHERE_BIN" mcp serve --help >/dev/null 2>&1; then
   probe mcp_discover has_mcp_discovery -- mcp_discover_probe
+  probe mcp_sse_progress has_mcp_sse_progress -- mcp_sse_progress_probe
 else
   skip mcp_discover "$SOMEWHERE_BIN has no mcp serve subcommand"
+  skip mcp_sse_progress "$SOMEWHERE_BIN has no mcp serve subcommand"
 fi
 
 # capsule: only when the daemon has workspace.capsule.v1.

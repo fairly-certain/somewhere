@@ -46,6 +46,12 @@ case "$sub1 $sub2" in
         responses+=('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2026-07-28","capabilities":{"tools":{}}}}')
       elif [[ "$line" == *'"tools/list"'* ]]; then
         responses+=('{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"workspace.read.v1"},{"name":"workspace.patch.v1"}]}}')
+      elif [[ "$line" == *'"tools/call"'* ]]; then
+        if [[ "${FAKE_SW_LEAK_SSE:-0}" == "1" ]]; then
+          responses+=($'event: message\ndata: {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"brief"}]}}')
+        else
+          responses+=('{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"brief"}],"isError":false}}')
+        fi
       fi
     done
     if [[ "${FAKE_SW_REVERSE_MCP:-0}" == "1" ]]; then
@@ -161,24 +167,24 @@ if XDG_STATE_HOME="$case1/state" SOMEWHERE_BIN="$fake_sw" FAKE_SW_LOG="$case1/ca
       and .passed == true
       and .warmup == 1
       and .repeat == 3
-      and (.step_ms | has("mcp_discover") and has("read") and has("patch_verify_ok"))
-      and (.p50_ms | has("mcp_discover") and has("read"))
-      and (.p95_ms | has("mcp_discover") and has("read"))
-      and (.min_ms | has("mcp_discover") and has("read"))
-      and (.max_ms | has("mcp_discover") and has("read"))
+      and (.step_ms | has("mcp_discover") and has("mcp_sse_progress") and has("read") and has("patch_verify_ok"))
+      and (.p50_ms | has("mcp_discover") and has("mcp_sse_progress") and has("read"))
+      and (.p95_ms | has("mcp_discover") and has("mcp_sse_progress") and has("read"))
+      and (.min_ms | has("mcp_discover") and has("mcp_sse_progress") and has("read"))
+      and (.max_ms | has("mcp_discover") and has("mcp_sse_progress") and has("read"))
       and (.step_ms.mcp_discover == .p50_ms.mcp_discover)
       and (.min_ms.mcp_discover <= .p50_ms.mcp_discover)
       and (.p50_ms.mcp_discover <= .p95_ms.mcp_discover)
       and (.p95_ms.mcp_discover <= .max_ms.mcp_discover)
     ' "$out_file" >/dev/null; then
-    # Repeatable probe `mcp serve --profile coding` runs warmup (1) + repeat (3) = 4 times.
+    # Repeatable probes `mcp_discover` + `mcp_sse_progress` each run warmup (1) + repeat (3) = 4 times (8 total).
     mcp_count=$(grep -c '^mcp serve --profile coding$' "$case1/calls.log")
     # Single-shot `patch_verify_ok` runs exactly once.
     good_patch_count=$(grep -c 'Formatting helpers (tier0)' "$case1/calls.log")
-    if [[ "$mcp_count" -eq 4 && "$good_patch_count" -eq 1 ]]; then
-      pass "default out outside repo + warmup/repeat + percentiles + mcp_discover"
+    if [[ "$mcp_count" -eq 8 && "$good_patch_count" -eq 1 ]]; then
+      pass "default out outside repo + warmup/repeat + percentiles + mcp_discover + mcp_sse_progress"
     else
-      fail "expected mcp_count=4 good_patch_count=1, got mcp=$mcp_count good_patch=$good_patch_count"
+      fail "expected mcp_count=8 good_patch_count=1, got mcp=$mcp_count good_patch=$good_patch_count"
     fi
   else
     cat "$out_file" 2>/dev/null || true
@@ -195,7 +201,7 @@ mkdir -p "$case2"
 if SOMEWHERE_BIN="$fake_sw" FAKE_SW_LOG="$case2/calls.log" \
   "$bench" --machine fake/m2 --repo app --warmup 0 --repeat 1 --out "$case2/out.jsonl" >"$case2/stdout.log" 2>&1; then
   mcp_count=$(grep -c '^mcp serve --profile coding$' "$case2/calls.log")
-  if [[ "$mcp_count" -eq 1 ]] && jq -e '.passed == true and .warmup == 0 and .repeat == 1 and (.min_ms.mcp_discover == .max_ms.mcp_discover)' "$case2/out.jsonl" >/dev/null; then
+  if [[ "$mcp_count" -eq 2 ]] && jq -e '.passed == true and .warmup == 0 and .repeat == 1 and (.min_ms.mcp_discover == .max_ms.mcp_discover)' "$case2/out.jsonl" >/dev/null; then
     pass "--warmup 0 --repeat 1 fast single-sample mode"
   else
     fail "case2 assertions failed (mcp_count=$mcp_count)"
@@ -210,9 +216,10 @@ case3="$tmp_root/case3"
 mkdir -p "$case3"
 if XDG_STATE_HOME="$case3/state" "$bench" --machine fake/m3 --dry-run >"$case3/stdout.log" 2>&1; then
   if grep -q '\[dry-run\] mcp_discover' "$case3/stdout.log" \
+    && grep -q '\[dry-run\] mcp_sse_progress' "$case3/stdout.log" \
     && grep -q "$case3/state/somewhere/eval/tier0.jsonl" "$case3/stdout.log" \
     && [[ ! -e "$case3/state/somewhere/eval/tier0.jsonl" ]]; then
-    pass "--dry-run prints mcp_discover and default out path without writing"
+    pass "--dry-run prints mcp_discover, mcp_sse_progress, and default out path without writing"
   else
     cat "$case3/stdout.log" >&2
     fail "case3 dry-run output check failed"
@@ -249,6 +256,19 @@ if SOMEWHERE_BIN="$fake_sw" FAKE_SW_LOG="$case5/calls.log" FAKE_SW_REVERSE_MCP=1
 else
   cat "$case5/stdout.log" >&2
   fail "case5 exited non-zero on out-of-order MCP responses"
+fi
+
+# Case 6: Raw SSE framing leak (event:/data:) on progressToken tools/call fails mcp_sse_progress.
+case6="$tmp_root/case6"
+mkdir -p "$case6"
+status=0
+SOMEWHERE_BIN="$fake_sw" FAKE_SW_LOG="$case6/calls.log" FAKE_SW_LEAK_SSE=1 \
+  "$bench" --machine fake/m6 --repo app --warmup 0 --repeat 1 --out "$case6/out.jsonl" >"$case6/stdout.log" 2>&1 || status=$?
+if [[ "$status" -ne 0 ]] && jq -e '.passed == false and (.notes | contains("mcp_sse_progress"))' "$case6/out.jsonl" >/dev/null; then
+  pass "raw SSE framing leak on progressToken fails mcp_sse_progress"
+else
+  cat "$case6/stdout.log" >&2
+  fail "case6 expected failure on leaked SSE framing (status=$status)"
 fi
 
 echo "tier0-workspace-bench_test: $passed passed, $failed failed"
