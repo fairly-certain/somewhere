@@ -238,7 +238,7 @@
     "checkpoint": false,
     "compensation": "None",
     "composite": "None",
-    "describe": "Describe { summary: \"Observe Git clones, worktrees, branches, dirty counts, and upstream state on running machines once and publish into the claims View.\", use_when: Some(\"Use to verify live Git cleanliness (dirty count, checked-out branch, ahead/behind) on a running machine before teardown or after edits without starting a background schedule.\"), avoid_when: None, prerequisites: [], example: Some(Object {}), arguments: {\"machine\": \"Optional machine name (`provider/name`) or resource ID; observes every running machine when omitted.\", \"roots\": \"Optional list of guest workspace root directories to scan (defaults to $HOME/workspace, $HOME/stack, and $HOME/projects).\"} }",
+    "describe": "Describe { summary: \"Observe Git clones, worktrees, branches, dirty counts, and upstream state on running machines once and publish into the claims View.\", use_when: Some(\"Use to verify live Git cleanliness (dirty count, checked-out branch, ahead/behind) on a running machine before teardown or after edits without starting a background schedule.\"), avoid_when: None, prerequisites: [Prerequisite { name: \"running machine\", detail: None }], example: Some(Object {}), arguments: {\"machine\": \"Optional machine name (`provider/name`) or resource ID; observes every running machine when omitted.\", \"roots\": \"Optional list of guest workspace root directories to scan (defaults to $HOME/workspace, $HOME/stack, and $HOME/projects).\"} }",
     "effect": "repeatable_read",
     "evidence": false,
     "fixed_resources": [],

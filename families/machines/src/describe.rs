@@ -129,6 +129,10 @@ pub(crate) fn of(capability: &str) -> Describe {
             d.summary = "Read one provider instance's machines into the machines View.".into();
             d.use_when =
                 Some("The machines View is stale, or a machine changed outside Somewhere.".into());
+            d.prerequisites = vec![Prerequisite {
+                name: "provider instance configured".into(),
+                detail: Some("Read sw://views/providers.".into()),
+            }];
             d.example = Some(json!({"instance": "local"}));
             d.arguments = arguments(&[(
                 "instance",
@@ -427,6 +431,10 @@ pub(crate) fn of(capability: &str) -> Describe {
                 "A machine write fails for a host reason, or before first use of an instance."
                     .into(),
             );
+            d.prerequisites = vec![Prerequisite {
+                name: "provider instance configured".into(),
+                detail: Some("Read sw://views/providers.".into()),
+            }];
             d.example = Some(json!({"instance": "local"}));
             d.arguments = arguments(&[(
                 "instance",
@@ -486,6 +494,10 @@ pub(crate) fn of(capability: &str) -> Describe {
                 "Changing routes, DNS or the VPN while diagnosing; its recoveries are the person's to run."
                     .into(),
             );
+            d.prerequisites = vec![Prerequisite {
+                name: "daemon views available".into(),
+                detail: None,
+            }];
             d.example = Some(json!({}));
             d.arguments = arguments(&[
                 (

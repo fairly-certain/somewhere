@@ -13,7 +13,8 @@ use crate::advise_types::{
 use crate::allowance::enforce_compute_allowance;
 use crate::failure::ComputeFailure;
 use crate::placement::{
-    Candidate, FleetProvider, Ledger, Owned, Plan, compose_fleet_with_alerts, evaluate_with_alerts,
+    Candidate, FleetProvider, Ledger, Owned, Plan, compose_fleet_with_alerts,
+    deduplicate_fleet_rows, evaluate_with_alerts,
 };
 use crate::providers::ProviderRow;
 use crate::requirements::{Locality, Requirements, WorkloadShape};
@@ -81,16 +82,22 @@ impl<'a> DecisionCtx<'a> {
             .map(str::trim)
             .filter(|s| !s.is_empty())?;
         let bound_inst = bound.split('/').next().unwrap_or(bound);
-        let fp = self
-            .fleet_rows
+        let deduped = deduplicate_fleet_rows(self.fleet_rows, self.me, None);
+        let fp = deduped
             .iter()
-            .find(|r| r.row.instance == bound_inst)
+            .find(|r| r.owner == self.me && r.row.instance == bound_inst)
+            .or_else(|| deduped.iter().find(|r| r.row.instance == bound_inst))
             .or_else(|| {
-                self.fleet_rows
+                deduped
+                    .iter()
+                    .find(|r| r.owner == self.me && r.row.kind == bound_inst && r.row.primary)
+            })
+            .or_else(|| {
+                deduped
                     .iter()
                     .find(|r| r.row.kind == bound_inst && r.row.primary)
             })
-            .or_else(|| self.fleet_rows.iter().find(|r| r.row.kind == bound_inst))?;
+            .or_else(|| deduped.iter().find(|r| r.row.kind == bound_inst))?;
         let req = self.base_req(self.args.allow_payg, None, None);
         let ledger = self
             .fleet_ledgers
@@ -122,7 +129,9 @@ impl<'a> DecisionCtx<'a> {
                 self.delegation,
                 self.family.default_allowance.as_ref(),
                 Some(&fp.row),
-                self.family.instance(&fp.row.instance),
+                (fp.owner == self.me)
+                    .then(|| self.family.instance(&fp.row.instance))
+                    .flatten(),
                 Some(self.memory_mib),
                 self.args.shards,
                 None,
@@ -195,7 +204,7 @@ impl<'a> DecisionCtx<'a> {
         let local_rows: Vec<FleetProvider> = self
             .fleet_rows
             .iter()
-            .filter(|r| is_local_row(&r.row))
+            .filter(|r| r.owner == self.me && is_local_row(&r.row))
             .cloned()
             .collect();
         if local_rows.is_empty() {
@@ -272,13 +281,16 @@ impl<'a> DecisionCtx<'a> {
             .find(|c| c.owner == sel.owner && c.instance == sel.instance)?;
         let row = scoped_rows
             .iter()
-            .find(|r| r.row.instance == sel.instance)
+            .find(|r| r.owner == sel.owner && r.row.instance == sel.instance)
             .map(|r| &r.row);
+        let local_inst = (sel.owner == self.me)
+            .then(|| self.family.instance(&sel.instance))
+            .flatten();
         if let Err(ComputeFailure::Allowance(msg)) = enforce_compute_allowance(
             self.delegation,
             self.family.default_allowance.as_ref(),
             row,
-            self.family.instance(&sel.instance),
+            local_inst,
             Some(self.memory_mib),
             self.args.shards,
             None,
@@ -337,17 +349,18 @@ impl<'a> DecisionCtx<'a> {
         let billing = cand
             .billing_model
             .or_else(|| row.and_then(RowBillingExt::billing_model));
-        let is_local = billing == Some(BillingModel::LocalFree)
+        let is_local_billing = billing == Some(BillingModel::LocalFree)
             || (billing.is_none() && row.is_some_and(|r| r.primary));
-        let decision = if is_local { "local" } else { "remote" };
+        let is_local_host = cand.owner == self.me && is_local_billing;
+        let decision = if is_local_host { "local" } else { "remote" };
         let hourly = cand
             .cost
             .as_ref()
             .map(|c| c.per_hour)
-            .or(is_local.then_some(0.0));
+            .or(is_local_billing.then_some(0.0));
         let scope = row.and_then(|r| r.economics.as_ref().and_then(|e| e.account_scope.clone()));
         let band_str = self.live_pressure.map_or("quiet", |hp| hp.band.as_str());
-        let vpn_note = if self.args.needs_vpn == Some(true) && !is_local {
+        let vpn_note = if self.args.needs_vpn == Some(true) && !is_local_host {
             " Verify corporate VPN reachability for remote execution."
         } else {
             ""
@@ -362,10 +375,15 @@ impl<'a> DecisionCtx<'a> {
             .workload
             .as_deref()
             .is_some_and(|w| !w.trim().is_empty());
-        let reason = if is_local {
+        let reason = if is_local_host {
             format!(
                 "Host pressure is {band_str}; running locally on {} at $0.00/h.{vpn_note}",
                 cand.instance
+            )
+        } else if is_local_billing {
+            format!(
+                "Host pressure is {band_str}; selected federated peer {} on {} (local_free) at $0.00/h.{vpn_note}",
+                cand.instance, cand.owner
             )
         } else {
             format!(
@@ -375,16 +393,19 @@ impl<'a> DecisionCtx<'a> {
                 hourly.unwrap_or(0.0)
             )
         };
-        let fallback = if !is_local {
+        let fallback = if !is_local_host {
             plan.candidates
                 .iter()
                 .find(|c| {
                     c.accepted
+                        && c.owner == self.me
                         && (c.billing_model == Some(BillingModel::LocalFree)
                             || (c.billing_model.is_none()
-                                && scoped_rows
-                                    .iter()
-                                    .any(|r| r.row.instance == c.instance && is_local_row(&r.row))))
+                                && scoped_rows.iter().any(|r| {
+                                    r.owner == self.me
+                                        && r.row.instance == c.instance
+                                        && is_local_row(&r.row)
+                                })))
                 })
                 .map(|loc| AdviceFallback {
                     decision: "local".into(),
@@ -397,20 +418,32 @@ impl<'a> DecisionCtx<'a> {
                     .iter()
                     .find(|c| {
                         c.accepted
+                            && c.owner == r.owner
                             && c.instance == r.row.instance
-                            && c.billing_model == Some(BillingModel::IncludedPool)
+                            && (c.billing_model == Some(BillingModel::IncludedPool)
+                                || (c.owner != self.me
+                                    && c.billing_model == Some(BillingModel::LocalFree)))
                     })
                     .map(|rem| AdviceFallback {
                         decision: "remote".into(),
                         instance: Some(rem.instance.clone()),
-                        reason: format!(
-                            "Included-pool instance {} is available if local load rises.",
-                            rem.instance
-                        ),
+                        reason: if rem.owner != self.me
+                            && rem.billing_model == Some(BillingModel::LocalFree)
+                        {
+                            format!(
+                                "Federated peer {} on {} is available if local load rises.",
+                                rem.instance, rem.owner
+                            )
+                        } else {
+                            format!(
+                                "Included-pool instance {} is available if local load rises.",
+                                rem.instance
+                            )
+                        },
                     })
             })
         };
-        let (next_action, next_actions) = if is_local {
+        let (next_action, next_actions) = if is_local_host {
             (
                 "sw offload run --mode local".into(),
                 vec![

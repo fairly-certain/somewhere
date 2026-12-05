@@ -57,6 +57,8 @@ use serde_json::json;
 use sw_kernel_types::Refusal;
 
 pub use crate::admission::{Admitted, Check, Held, Planned, Refused, Released, SpendReservation};
+pub use crate::fleet_dedup::deduplicate_fleet_rows;
+use crate::fleet_dedup::{account_scope, aggregate_scope_owned, effective_scope_ledger};
 pub use crate::placement_types::{
     Apply, Candidate, FleetProvider, Ledger, Owned, Plan, PoolMember, Read, ReasonCode, Rejection,
     Reservation, Standing, Target, holding,
@@ -503,15 +505,17 @@ pub fn compose_fleet_with_alerts(
     contract_version: u32,
 ) -> Result<Plan, Refusal> {
     let empty_owned = Owned::default();
-    let candidates: Vec<Candidate> = rows
+    let scope_owned = aggregate_scope_owned(rows, owned);
+    let deduped_rows = deduplicate_fleet_rows(rows, me, r.locality.as_ref());
+    let candidates: Vec<Candidate> = deduped_rows
         .iter()
         .map(|entry| {
             let key = (entry.owner.clone(), entry.row.instance.clone());
-            let ledger = ledgers
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(|| Ledger::empty(&entry.row.instance));
-            let held = owned.get(&key).unwrap_or(&empty_owned);
+            let ledger = effective_scope_ledger(entry, rows, ledgers);
+            let held = account_scope(&entry.row)
+                .and_then(|scope| scope_owned.get(scope))
+                .or_else(|| owned.get(&key))
+                .unwrap_or(&empty_owned);
             evaluate_with_alerts(
                 &r,
                 &entry.row,
@@ -532,7 +536,7 @@ pub fn compose_fleet_with_alerts(
             configuration: c.configuration.clone(),
         })
         .collect();
-    let chosen = crate::ranking::select_candidate(&r, &candidates, rows, me);
+    let chosen = crate::ranking::select_candidate(&r, &candidates, &deduped_rows, me);
     let selected = chosen.map(|c| Target {
         owner: c.owner.clone(),
         instance: c.instance.clone(),
@@ -2045,5 +2049,164 @@ mod tests {
             preferred.selected.as_ref().map(|s| s.owner.as_str()),
             Some(PEER)
         );
+    }
+
+    #[test]
+    fn federated_shared_account_deduplicates_across_peers_without_collapsing_local_profiles() {
+        use sw_compute::{BillingModel, EconomicsSource, PriceTier, ProviderEconomics};
+
+        const PEER: &str = "dmn_01M8AEV7GJ75BND1FYCVPB6HEZ";
+
+        let boat_row = |instance: &str, mem_mib: u64, per_hour: f64| {
+            let mut r = row(instance, Some(16384));
+            r.kind = "boat".into();
+            r.constraints.as_mut().unwrap().max_memory_mib = Some(mem_mib as u32);
+            r.economics = Some(ProviderEconomics {
+                currency: "USD".into(),
+                billing_model: BillingModel::IncludedPool,
+                source: EconomicsSource::Api,
+                as_of: None,
+                observed_at: None,
+                tiers: vec![PriceTier {
+                    size: instance.into(),
+                    vcpu: 4,
+                    memory_mib: mem_mib,
+                    running_usd_per_hour: per_hour,
+                    stopped_usd_per_day: None,
+                    available: Some(true),
+                    unavailable_reason: None,
+                }],
+                allowance: None,
+                quotas: None,
+                data_locality: None,
+                notes: None,
+                account_scope: Some("boat:acct-shared".into()),
+                server_ttl_exempt: false,
+            });
+            r
+        };
+
+        let fleet_rows = vec![
+            FleetProvider {
+                owner: HERE.into(),
+                row: boat_row("boat", 8192, 0.036),
+            },
+            FleetProvider {
+                owner: PEER.into(),
+                row: boat_row("boat", 8192, 0.036),
+            },
+            FleetProvider {
+                owner: HERE.into(),
+                row: boat_row("boat-small", 4096, 0.020),
+            },
+            FleetProvider {
+                owner: HERE.into(),
+                row: boat_row("boat-large", 16384, 0.072),
+            },
+        ];
+
+        // Local owns 4096 MiB on (HERE, boat); peer holds an active 2048 MiB reservation on (PEER, boat).
+        let mut owned_map = BTreeMap::new();
+        owned_map.insert(
+            (HERE.to_owned(), "boat".to_owned()),
+            Owned {
+                memory_mib: 4096,
+                machines: vec!["boat/m-local".into()],
+                unsized_machines: Vec::new(),
+            },
+        );
+        let mut ledgers = BTreeMap::new();
+        ledgers.insert(
+            (HERE.to_owned(), "boat".to_owned()),
+            Ledger {
+                instance: "boat".into(),
+                generation: 3,
+                reserved_mib: 0,
+                placements: Vec::new(),
+                daily_spend_micro_usd: BTreeMap::new(),
+            },
+        );
+        ledgers.insert(
+            (PEER.to_owned(), "boat".to_owned()),
+            Ledger {
+                instance: "boat".into(),
+                generation: 9,
+                reserved_mib: 2048,
+                placements: vec![Reservation::new("op_peer_res", 2048)],
+                daily_spend_micro_usd: BTreeMap::new(),
+            },
+        );
+
+        let plan = compose_fleet(
+            requirements(4096),
+            &fleet_rows,
+            HERE,
+            &ledgers,
+            &owned_map,
+            now(),
+            1,
+        )
+        .expect("plan");
+
+        // 1. Cross-daemon duplicate (PEER, boat) is collapsed; (HERE, boat) wins and both local
+        //    named profiles boat-small and boat-large remain selectable.
+        let instances: Vec<(&str, &str)> = plan
+            .candidates
+            .iter()
+            .map(|c| (c.owner.as_str(), c.instance.as_str()))
+            .collect();
+        assert_eq!(
+            instances,
+            vec![(HERE, "boat"), (HERE, "boat-small"), (HERE, "boat-large")],
+            "peer mirror of boat must be deduplicated while distinct local profiles remain"
+        );
+
+        // 2. Shared account_scope aggregates both local owned (4096 MiB) and peer reservation (2048 MiB),
+        //    leaving 16384 - 4096 - 2048 = 10240 MiB while keeping (HERE, boat)'s own generation (3).
+        let boat_cand = plan
+            .candidates
+            .iter()
+            .find(|c| c.instance == "boat")
+            .expect("boat candidate");
+        assert_eq!(boat_cand.owner, HERE);
+        assert_eq!(boat_cand.owned_mib, 4096);
+        assert_eq!(boat_cand.available_mib, 10240);
+        assert_eq!(boat_cand.generation, 3);
+
+        // Both boat-small and boat-large remain accepted and see the shared-account capacity.
+        for name in ["boat-small", "boat-large"] {
+            let c = plan
+                .candidates
+                .iter()
+                .find(|c| c.instance == name)
+                .unwrap_or_else(|| panic!("{name} must remain present"));
+            assert!(c.accepted, "{name} should be selectable: {:?}", c.reasons);
+            assert_eq!(c.owned_mib, 4096);
+            assert_eq!(c.available_mib, 10240);
+        }
+
+        // 3. When local (HERE, boat) is Unavailable, healthy (PEER, boat) wins deduplication AND
+        //    still reflects the shared account_scope's local owned_mib (4096 MiB).
+        let mut unhealthy_rows = fleet_rows.clone();
+        unhealthy_rows[0].row.health = Health::Unavailable;
+        let failover_plan = compose_fleet(
+            requirements(8192),
+            &unhealthy_rows,
+            HERE,
+            &ledgers,
+            &owned_map,
+            now(),
+            1,
+        )
+        .expect("failover plan");
+        let peer_boat = failover_plan
+            .candidates
+            .iter()
+            .find(|c| c.instance == "boat")
+            .expect("peer boat candidate");
+        assert_eq!(peer_boat.owner, PEER);
+        assert_eq!(peer_boat.owned_mib, 4096);
+        assert_eq!(peer_boat.available_mib, 10240);
+        assert_eq!(peer_boat.generation, 9);
     }
 }

@@ -268,6 +268,7 @@ impl Verb for AccountsSet {
         .avoid_when(
             "You would pass the secret itself: name the secret field and the person enters it.",
         )
+        .prerequisite("account listed", Some("Read sw://views/accounts."))
         .example(
             json!({"account": "gitlab", "values": {"url": "https://gitlab.example.com"}, "secret": "token"}),
         )

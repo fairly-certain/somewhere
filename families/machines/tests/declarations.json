@@ -221,7 +221,7 @@
       "as_written": null,
       "viewed": null
     },
-    "describe": "Describe { summary: \"Diagnose why private services are unreachable: accounts, VPN tunnel, routes and DNS.\", use_when: Some(\"A private service is unreachable from this host or a machine; then read sw://views/diagnosis?subject=network.\"), avoid_when: Some(\"Changing routes, DNS or the VPN while diagnosing; its recoveries are the person's to run.\"), prerequisites: [], example: Some(Object {}), arguments: {\"instance\": \"The provider instance ID; the host's own when absent.\", \"machine\": \"The machine the symptom shows in, as the machines View names it; the host when absent.\"} }",
+    "describe": "Describe { summary: \"Diagnose why private services are unreachable: accounts, VPN tunnel, routes and DNS.\", use_when: Some(\"A private service is unreachable from this host or a machine; then read sw://views/diagnosis?subject=network.\"), avoid_when: Some(\"Changing routes, DNS or the VPN while diagnosing; its recoveries are the person's to run.\"), prerequisites: [Prerequisite { name: \"daemon views available\", detail: None }], example: Some(Object {}), arguments: {\"instance\": \"The provider instance ID; the host's own when absent.\", \"machine\": \"The machine the symptom shows in, as the machines View names it; the host when absent.\"} }",
     "effect": "repeatable_read",
     "evidence": true,
     "fixed_resources": [],
@@ -309,7 +309,7 @@
       "as_written": null,
       "viewed": null
     },
-    "describe": "Describe { summary: \"Read one provider instance's machines into the machines View.\", use_when: Some(\"The machines View is stale, or a machine changed outside Somewhere.\"), avoid_when: None, prerequisites: [], example: Some(Object {\"instance\": String(\"local\")}), arguments: {\"instance\": \"The provider instance to read, by ID; the host's own when absent.\"} }",
+    "describe": "Describe { summary: \"Read one provider instance's machines into the machines View.\", use_when: Some(\"The machines View is stale, or a machine changed outside Somewhere.\"), avoid_when: None, prerequisites: [Prerequisite { name: \"provider instance configured\", detail: Some(\"Read sw://views/providers.\") }], example: Some(Object {\"instance\": String(\"local\")}), arguments: {\"instance\": \"The provider instance to read, by ID; the host's own when absent.\"} }",
     "effect": "repeatable_read",
     "evidence": false,
     "fixed_resources": [],
@@ -485,7 +485,7 @@
       "as_written": null,
       "viewed": null
     },
-    "describe": "Describe { summary: \"Write a sealed checkpoint to a local directory: a store snapshot, the capture's bytes and a sealed manifest.\", use_when: Some(\"A checkpoint must leave the host, for a backup tool to carry off or a restore into another home. Read the ownership View for the machine's last sealed checkpoint first.\"), avoid_when: Some(\"Reverting a machine on this host: its capture is already here.\"), prerequisites: [], example: Some(Object {\"checkpoint\": String(\"op_01JBQB3C4D5E6F7G8H9J0K1M2N\"), \"directory\": String(\"/home/me/somewhere-checkpoints\")}), arguments: {\"checkpoint\": \"The sealed machine.checkpoint.v1 Operation, as the ownership View's checkpoint column names it.\", \"directory\": \"An absolute local directory: the export is written in a directory named for the checkpoint inside it.\"} }",
+    "describe": "Describe { summary: \"Write a sealed checkpoint to a local directory: a store snapshot, the capture's bytes and a sealed manifest.\", use_when: Some(\"A checkpoint must leave the host, for a backup tool to carry off or a restore into another home. Read the ownership View for the machine's last sealed checkpoint first.\"), avoid_when: Some(\"Reverting a machine on this host: its capture is already here.\"), prerequisites: [Prerequisite { name: \"sealed checkpoint\", detail: Some(\"Read sw://views/ownership.\") }], example: Some(Object {\"checkpoint\": String(\"op_01JBQB3C4D5E6F7G8H9J0K1M2N\"), \"directory\": String(\"/home/me/somewhere-checkpoints\")}), arguments: {\"checkpoint\": \"The sealed machine.checkpoint.v1 Operation, as the ownership View's checkpoint column names it.\", \"directory\": \"An absolute local directory: the export is written in a directory named for the checkpoint inside it.\"} }",
     "effect": "idempotent_write",
     "evidence": false,
     "fixed_resources": [],
@@ -528,7 +528,7 @@
       "as_written": null,
       "viewed": null
     },
-    "describe": "Describe { summary: \"Verify a checkpoint export and load its capture into an instance, answering the from a create names.\", use_when: Some(\"Restoring a machine from an export on another home, once that daemon's ownership is established.\"), avoid_when: Some(\"An export that does not verify: restore an earlier one instead.\"), prerequisites: [], example: Some(Object {\"export\": String(\"/home/me/somewhere-checkpoints/op_01JBQB3C4D5E6F7G8H9J0K1M2N\"), \"instance\": String(\"docker\")}), arguments: {\"export\": \"The export's own directory, named for its checkpoint.\", \"instance\": \"The provider instance to load the capture into; the host's own when absent.\"} }",
+    "describe": "Describe { summary: \"Verify a checkpoint export and load its capture into an instance, answering the from a create names.\", use_when: Some(\"Restoring a machine from an export on another home, once that daemon's ownership is established.\"), avoid_when: Some(\"An export that does not verify: restore an earlier one instead.\"), prerequisites: [Prerequisite { name: \"verified export directory\", detail: Some(\"Created by machine.checkpoint.export.v1.\") }], example: Some(Object {\"export\": String(\"/home/me/somewhere-checkpoints/op_01JBQB3C4D5E6F7G8H9J0K1M2N\"), \"instance\": String(\"docker\")}), arguments: {\"export\": \"The export's own directory, named for its checkpoint.\", \"instance\": \"The provider instance to load the capture into; the host's own when absent.\"} }",
     "effect": "idempotent_write",
     "evidence": false,
     "fixed_resources": [],
@@ -3559,7 +3559,7 @@
       "as_written": null,
       "viewed": null
     },
-    "describe": "Describe { summary: \"Check whether a provider instance's readiness steps hold, changing nothing.\", use_when: Some(\"A machine write fails for a host reason, or before first use of an instance.\"), avoid_when: None, prerequisites: [], example: Some(Object {\"instance\": String(\"local\")}), arguments: {\"instance\": \"The provider instance whose checklist to read, by its ID as sw://views/providers lists it, such as local; never a machine's provider/name.\"} }",
+    "describe": "Describe { summary: \"Check whether a provider instance's readiness steps hold, changing nothing.\", use_when: Some(\"A machine write fails for a host reason, or before first use of an instance.\"), avoid_when: None, prerequisites: [Prerequisite { name: \"provider instance configured\", detail: Some(\"Read sw://views/providers.\") }], example: Some(Object {\"instance\": String(\"local\")}), arguments: {\"instance\": \"The provider instance whose checklist to read, by its ID as sw://views/providers lists it, such as local; never a machine's provider/name.\"} }",
     "effect": "repeatable_read",
     "evidence": false,
     "fixed_resources": [],

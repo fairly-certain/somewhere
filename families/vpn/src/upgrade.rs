@@ -73,6 +73,10 @@ impl Verb for Upgrade {
         .avoid_when(
             "The person has not approved it; a build that is not newer is kept as it is.",
         )
+        .prerequisite(
+            "cloud gateway configured",
+            Some("Read sw://views/vpn; requires remote placement."),
+        )
         .example(json!({"binary": "/Users/m/sw-vpnd-linux-amd64"}))
         .arguments(&[(
             "binary",

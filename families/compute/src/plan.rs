@@ -98,7 +98,9 @@ pub(crate) async fn provider_rows(daemon: &Daemon) -> Result<Vec<ProviderRow>, C
 /// Every row of the fleet's `providers` View (this daemon's own instances plus every
 /// enrolled peer's replicated instances), preserving each row's owner and reflecting peer
 /// reachability/freshness in its health so a partitioned or stale peer is never selected.
-async fn fleet_provider_rows(daemon: &Daemon) -> Result<Vec<FleetProvider>, ComputeFailure> {
+pub(crate) async fn fleet_provider_rows(
+    daemon: &Daemon,
+) -> Result<Vec<FleetProvider>, ComputeFailure> {
     let me = daemon.info().id.to_string();
     let page = daemon
         .catalogue_view(view(crate::PROVIDERS_VIEW))
@@ -139,7 +141,7 @@ async fn fleet_provider_rows(daemon: &Daemon) -> Result<Vec<FleetProvider>, Comp
 
 /// Every instance's ledger across the fleet's `placements` View, keyed by `(owner, instance)`,
 /// with expired reservations pruned at `daemon.now()`.
-async fn fleet_ledgers(
+pub(crate) async fn fleet_ledgers(
     daemon: &Daemon,
 ) -> Result<BTreeMap<(String, String), Ledger>, ComputeFailure> {
     let me = daemon.info().id.to_string();

@@ -198,6 +198,7 @@ sw_verb::variants! {
         "The person asked to turn a VPN off (optionally pass vpn).",
     )
     .avoid_when("Never to fix a down VPN: read readiness?subject=vpn.")
+    .prerequisite("vpn configured", Some("Read sw://views/vpn."))
     .arguments(&[("vpn", "VPN profile ID; defaults to primary.")])
     .example(json!({}));
     /// `vpn.on.v1`.

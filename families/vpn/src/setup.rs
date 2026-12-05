@@ -398,7 +398,7 @@ sw_verb::variants! {
         step_described("Check that the cloud gateway's machine runs; only the person starts it.");
     /// `vpn.setup.gateway.v1`.
     GatewayStep = "vpn.setup.gateway.v1", IdempotentWrite,
-        step_described("Check that the configured gateway answers, fixing what Forge can.");
+        step_described("Check that the configured gateway answers, fixing what Somewhere can.");
     /// `vpn.setup.placement.v1`.
     PlacementStep = "vpn.setup.placement.v1", IdempotentWrite,
         step_described("Make vpn.placement name the gateway this computer uses.");

@@ -35,6 +35,7 @@ mod compute_brief;
 mod compute_brief_budget;
 mod failure;
 pub use failure::reason::{self, HINTS};
+mod fleet_dedup;
 mod offload;
 mod offload_artifacts;
 mod offload_cleanup;

@@ -93,12 +93,14 @@ pub(crate) fn has_billing_alert(row: &ProviderRow, alerts: &BTreeSet<String>) ->
 fn tier_rank(
     billing: Option<BillingModel>,
     econ: Option<&ProviderEconomics>,
+    own: bool,
     tip_remote: bool,
 ) -> (u8, u8) {
     let healthy_headroom = econ.is_none_or(pool_has_headroom);
     let headroom_penalty = u8::from(!healthy_headroom);
     let tier = if tip_remote {
         match billing {
+            Some(BillingModel::LocalFree) if !own => 0,
             Some(BillingModel::IncludedPool) if healthy_headroom => 0,
             Some(BillingModel::LocalFree) => 1,
             Some(BillingModel::IncludedPool) => 2,
@@ -107,10 +109,11 @@ fn tier_rank(
         }
     } else {
         match billing {
-            Some(BillingModel::LocalFree) => 0,
-            Some(BillingModel::IncludedPool) => 1,
-            Some(BillingModel::Payg) => 2,
-            None => 3,
+            Some(BillingModel::LocalFree) if own => 0,
+            Some(BillingModel::LocalFree) => 1,
+            Some(BillingModel::IncludedPool) => 2,
+            Some(BillingModel::Payg) => 3,
+            None => 4,
         }
     };
     (tier, headroom_penalty)
@@ -183,11 +186,13 @@ pub(crate) fn select_candidate<'a>(
             let ta = tier_rank(
                 effective_billing(a.billing_model, row_a),
                 econ_a,
+                a.owner == me,
                 tip_remote,
             );
             let tb = tier_rank(
                 effective_billing(b.billing_model, row_b),
                 econ_b,
+                b.owner == me,
                 tip_remote,
             );
             let cat_a = u8::from(row_a.is_some_and(|row| row.catalog_only));

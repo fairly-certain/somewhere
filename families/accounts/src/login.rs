@@ -100,6 +100,10 @@ impl Verb for AwsLogin {
             "Ask the person to log in to the AWS session profile, then check the session.",
             "The aws View shows the session expired or missing.",
         )
+        .prerequisite(
+            "aws.profile configured",
+            Some("Set aws.profile in config.toml."),
+        )
         .example(json!({}))
     }
 
@@ -199,6 +203,7 @@ impl Verb for GcloudLogin {
             "Ask the person to log in to Google Cloud with gcloud, then check the login.",
             "The accounts View shows the Google login missing or expired.",
         )
+        .prerequisite("gcloud installed", Some("gcloud must be on PATH."))
         .example(json!({}))
     }
 

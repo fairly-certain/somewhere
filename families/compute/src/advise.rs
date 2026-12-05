@@ -18,9 +18,8 @@ use crate::advise_types::{
 };
 use crate::allowance::{active_billing_alerts, active_sandbox_count, enforce_compute_allowance};
 use crate::failure::{ComputeFailure, reason as compute_reason};
-use crate::placement::{FleetProvider, Ledger, Owned, compose_fleet_with_alerts};
-use crate::plan::{ledgers, owned, provider_rows};
-use crate::providers::ProviderRow;
+use crate::placement::{FleetProvider, Owned, compose_fleet_with_alerts};
+use crate::plan::{fleet_ledgers, fleet_provider_rows, owned};
 use crate::requirements::Locality;
 
 /// `compute.advise.v1`.
@@ -93,25 +92,13 @@ impl Verb for AdviseRead {
         let mode = args.mode.unwrap_or(AdviseMode::Auto);
 
         let me = daemon.info().id.to_string();
-        let mut rows = provider_rows(daemon).await?;
-        let live_pressure = self.inject_live_host_pressure(&mut rows);
-        let ledgers_map = ledgers(daemon).await?;
+        let mut fleet_rows = fleet_provider_rows(daemon).await?;
+        let live_pressure = self.inject_live_host_pressure(&mut fleet_rows, &me);
+        let fleet_ledgers = fleet_ledgers(daemon).await?;
         let owned_map = owned(daemon).await?;
         let alerts = active_billing_alerts(&self.family, daemon).await;
         let active_sandboxes = active_sandbox_count(daemon).await;
 
-        let fleet_rows: Vec<FleetProvider> = rows
-            .iter()
-            .cloned()
-            .map(|row| FleetProvider {
-                owner: me.clone(),
-                row,
-            })
-            .collect();
-        let fleet_ledgers: BTreeMap<(String, String), Ledger> = ledgers_map
-            .into_iter()
-            .map(|(inst, l)| ((me.clone(), inst), l.active_at(daemon.now())))
-            .collect();
         let fleet_owned: BTreeMap<(String, String), Owned> = owned_map
             .into_iter()
             .map(|(inst, o)| ((me.clone(), inst), o))
@@ -156,24 +143,35 @@ impl Verb for AdviseRead {
 }
 
 impl AdviseRead {
-    fn inject_live_host_pressure(&self, rows: &mut [ProviderRow]) -> Option<HostPressure> {
+    fn inject_live_host_pressure(
+        &self,
+        rows: &mut [FleetProvider],
+        me: &str,
+    ) -> Option<HostPressure> {
         let mut live = None;
-        for row in rows.iter_mut() {
-            if let Some(inst) = self.family.instance(&row.instance)
+        for entry in rows.iter_mut().filter(|entry| entry.owner == me) {
+            if let Some(inst) = self.family.instance(&entry.row.instance)
                 && let Some(src) = &inst.host_pressure
             {
                 let hp = src.pressure();
-                row.host_pressure = Some(hp.clone());
-                if live.is_none() || row.primary {
+                entry.row.host_pressure = Some(hp.clone());
+                if live.is_none() || entry.row.primary {
                     live = Some(hp);
                 }
             }
         }
-        live.or_else(|| rows.iter().find_map(|r| r.host_pressure.clone()))
+        live.or_else(|| {
+            rows.iter()
+                .filter(|entry| entry.owner == me)
+                .find_map(|entry| entry.row.host_pressure.clone())
+        })
     }
 }
 
-fn decide(ctx: &DecisionCtx<'_>, mode: AdviseMode) -> Result<AdviceMade, ComputeFailure> {
+pub(crate) fn decide(
+    ctx: &DecisionCtx<'_>,
+    mode: AdviseMode,
+) -> Result<AdviceMade, ComputeFailure> {
     let pinned = ctx
         .args
         .instance
@@ -200,11 +198,15 @@ fn decide(ctx: &DecisionCtx<'_>, mode: AdviseMode) -> Result<AdviceMade, Compute
         .fleet_rows
         .iter()
         .filter(|r| match mode {
-            AdviseMode::Local => is_local_row(&r.row),
-            AdviseMode::Remote => !is_local_row(&r.row),
+            AdviseMode::Local => r.owner == ctx.me && is_local_row(&r.row),
+            AdviseMode::Remote => r.owner != ctx.me || !is_local_row(&r.row),
             AdviseMode::Auto => true,
         })
-        .filter(|r| pinned.is_none_or(|inst| r.row.instance == inst))
+        .filter(|r| {
+            pinned.is_none_or(|inst| {
+                r.row.instance == inst || format!("{}/{}", r.owner, r.row.instance) == inst
+            })
+        })
         .cloned()
         .collect();
     if let Some(inst) = pinned
@@ -266,13 +268,16 @@ fn decide(ctx: &DecisionCtx<'_>, mode: AdviseMode) -> Result<AdviceMade, Compute
     {
         let row = scoped_rows
             .iter()
-            .find(|r| r.row.instance == sel.instance)
+            .find(|r| r.owner == sel.owner && r.row.instance == sel.instance)
             .map(|r| &r.row);
+        let local_inst = (sel.owner == ctx.me)
+            .then(|| ctx.family.instance(&sel.instance))
+            .flatten();
         if let Err(ComputeFailure::Allowance(msg)) = enforce_compute_allowance(
             ctx.delegation,
             ctx.family.default_allowance.as_ref(),
             row,
-            ctx.family.instance(&sel.instance),
+            local_inst,
             Some(ctx.memory_mib),
             ctx.args.shards,
             None,
@@ -298,4 +303,185 @@ fn decide(ctx: &DecisionCtx<'_>, mode: AdviseMode) -> Result<AdviceMade, Compute
     }
 
     Ok(refused_no_fit(ctx.hp_summary.clone(), &plan))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use jiff::Timestamp;
+    use sw_compute::{
+        Allocation, BillingModel, Constraints, EconomicsSource, Isolation, Persistence, PriceTier,
+        ProviderEconomics,
+    };
+
+    use super::{DecisionCtx, decide};
+    use crate::Family;
+    use crate::advise_types::{AdviseArguments, AdviseMode};
+    use crate::placement::{FleetProvider, Ledger, Owned};
+    use crate::providers::{Health, ProviderCapacity, ProviderRow};
+
+    const LINUX: &str = "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9";
+    const MAC: &str = "dmn_01M8AEV7GJ75BND1FYCVPB6HEZ";
+
+    fn base_row(instance: &str, kind: &str, arch: &str, mem_mib: u64) -> ProviderRow {
+        ProviderRow {
+            instance: instance.into(),
+            kind: kind.into(),
+            primary: false,
+            configuration: Some("sha256:00".into()),
+            capabilities: vec!["machine.start.v1".into()],
+            constraints: Some(Constraints {
+                architectures: vec![arch.into()],
+                isolation: Isolation::Vm,
+                persistence: Persistence::Persistent,
+                max_memory_mib: Some(mem_mib as u32),
+                allocation: Allocation::Allocate,
+                hosts: Vec::new(),
+                channel: false,
+            }),
+            health: Health::Ok,
+            detail: None,
+            resources: 0,
+            capacity: ProviderCapacity {
+                memory_mib: mem_mib,
+                known: true,
+                reserved_mib: 0,
+                generation: 0,
+            },
+            cost: None,
+            economics: None,
+            data_locality: None,
+            host_pressure: None,
+            tags: Vec::new(),
+            catalog_only: false,
+            active: true,
+        }
+    }
+
+    fn boat_row(instance: &str) -> ProviderRow {
+        let mut r = base_row(instance, "boat", "amd64", 16384);
+        r.economics = Some(ProviderEconomics {
+            currency: "USD".into(),
+            billing_model: BillingModel::IncludedPool,
+            source: EconomicsSource::Api,
+            as_of: None,
+            observed_at: None,
+            tiers: vec![PriceTier {
+                size: "default".into(),
+                vcpu: 4,
+                memory_mib: 16384,
+                running_usd_per_hour: 0.036,
+                stopped_usd_per_day: None,
+                available: Some(true),
+                unavailable_reason: None,
+            }],
+            allowance: None,
+            quotas: None,
+            data_locality: None,
+            notes: None,
+            account_scope: Some("boat:shared".into()),
+            server_ttl_exempt: false,
+        });
+        r
+    }
+
+    #[test]
+    fn advise_considers_healthy_federated_peer_apple_local_free_provider() {
+        let family = Family {
+            slot: sw_compose::FamilyDaemonSlot::default(),
+            instances: Vec::new(),
+            primary: None,
+            contract_version: 1,
+            freshness: std::sync::Arc::new(crate::providers::ProviderFreshnessTracker::default()),
+            default_allowance: None,
+            daily_spend: std::sync::Arc::new(sw_compute::DailySpendTracker::default()),
+        };
+
+        let mut mac_apple = base_row("apple", "apple", "arm64", 18432);
+        mac_apple.primary = true;
+        mac_apple.economics = Some(ProviderEconomics::local_free(None));
+
+        let mut linux_fc = base_row("firecracker", "firecracker", "amd64", 8192);
+        linux_fc.primary = true;
+        linux_fc.economics = Some(ProviderEconomics::local_free(None));
+
+        let fleet_rows = vec![
+            FleetProvider {
+                owner: LINUX.into(),
+                row: linux_fc,
+            },
+            FleetProvider {
+                owner: MAC.into(),
+                row: mac_apple,
+            },
+            FleetProvider {
+                owner: LINUX.into(),
+                row: boat_row("boat"),
+            },
+            FleetProvider {
+                owner: MAC.into(),
+                row: boat_row("boat"),
+            },
+        ];
+
+        let ledgers = BTreeMap::<(String, String), Ledger>::new();
+        let owned = BTreeMap::<(String, String), Owned>::new();
+        let alerts = BTreeSet::new();
+        let now: Timestamp = "2026-11-08T12:00:00Z".parse().expect("ts");
+
+        // 1. Auto mode asking for 12 GiB: local firecracker only has 8 GiB, so compute.advise.v1
+        //    sees Mac's healthy federated `apple` (`local_free`, 18 GiB, $0/h) and picks it ahead
+        //    of included_pool `boat`!
+        let args_12g = AdviseArguments {
+            memory_mib: Some(12288),
+            ..AdviseArguments::default()
+        };
+        let ctx = DecisionCtx {
+            family: &family,
+            args: &args_12g,
+            cmd_head: "cargo test",
+            memory_mib: 12288,
+            shape: None,
+            live_pressure: None,
+            hp_summary: None,
+            fleet_rows: &fleet_rows,
+            me: LINUX,
+            fleet_ledgers: &ledgers,
+            fleet_owned: &owned,
+            alerts: &alerts,
+            active_sandboxes: 0,
+            now,
+            delegation: None,
+        };
+        let advice = decide(&ctx, AdviseMode::Auto).expect("advise auto");
+        assert_eq!(advice.decision, "remote");
+        assert_eq!(advice.instance.as_deref(), Some("apple"));
+        assert_eq!(advice.owner.as_deref(), Some(MAC));
+        assert_eq!(advice.billing_model.as_deref(), Some("local_free"));
+        assert_eq!(advice.estimated_hourly_usd, Some(0.0));
+        assert!(!advice.needs_approval);
+
+        // 2. Remote mode asking for 4 GiB: skips local firecracker and picks Mac's federated
+        //    `apple` ($0/h) ahead of `boat` ($0.036/h).
+        let args_4g = AdviseArguments {
+            memory_mib: Some(4096),
+            ..AdviseArguments::default()
+        };
+        let ctx_remote = DecisionCtx {
+            args: &args_4g,
+            memory_mib: 4096,
+            ..ctx
+        };
+        let remote_advice = decide(&ctx_remote, AdviseMode::Remote).expect("advise remote");
+        assert_eq!(remote_advice.decision, "remote");
+        assert_eq!(remote_advice.instance.as_deref(), Some("apple"));
+        assert_eq!(remote_advice.owner.as_deref(), Some(MAC));
+
+        // 3. Local mode asking for 4 GiB stays strictly on Linux's firecracker.
+        let local_advice = decide(&ctx_remote, AdviseMode::Local).expect("advise local");
+        assert_eq!(local_advice.decision, "local");
+        assert_eq!(local_advice.instance.as_deref(), Some("firecracker"));
+        assert_eq!(local_advice.owner.as_deref(), Some(LINUX));
+    }
 }

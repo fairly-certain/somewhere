@@ -8,7 +8,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sw_compose::{FamilyDaemon, FamilyDaemonSlot as DaemonSlot, FamilyRegistrar as Composer};
 use sw_compute::OperationContext;
-use sw_kernel_types::{EffectCall, EffectError, OperationId, Receipt, describe::Describe};
+use sw_kernel_types::{
+    EffectCall, EffectError, OperationId, Receipt,
+    describe::{Describe, Prerequisite},
+};
 use sw_verb::schemars::JsonSchema;
 use sw_verb::{Described, IdempotentWrite, Plain, Ran, Verb};
 
@@ -234,7 +237,10 @@ fn export_describe() -> Describe {
         summary: "Write a sealed checkpoint to a local directory: a store snapshot, the capture's bytes and a sealed manifest.".into(),
         use_when: Some("A checkpoint must leave the host, for a backup tool to carry off or a restore into another home. Read the ownership View for the machine's last sealed checkpoint first.".into()),
         avoid_when: Some("Reverting a machine on this host: its capture is already here.".into()),
-        prerequisites: Vec::new(),
+        prerequisites: vec![Prerequisite {
+            name: "sealed checkpoint".into(),
+            detail: Some("Read sw://views/ownership.".into()),
+        }],
         example: Some(json!({"checkpoint": "op_01JBQB3C4D5E6F7G8H9J0K1M2N", "directory": "/home/me/somewhere-checkpoints"})),
         arguments: sw_kernel_types::describe::arguments(&[
             ("checkpoint", "The sealed machine.checkpoint.v1 Operation, as the ownership View's checkpoint column names it."),
@@ -249,7 +255,10 @@ fn import_describe() -> Describe {
         summary: "Verify a checkpoint export and load its capture into an instance, answering the from a create names.".into(),
         use_when: Some("Restoring a machine from an export on another home, once that daemon's ownership is established.".into()),
         avoid_when: Some("An export that does not verify: restore an earlier one instead.".into()),
-        prerequisites: Vec::new(),
+        prerequisites: vec![Prerequisite {
+            name: "verified export directory".into(),
+            detail: Some("Created by machine.checkpoint.export.v1.".into()),
+        }],
         example: Some(json!({"export": "/home/me/somewhere-checkpoints/op_01JBQB3C4D5E6F7G8H9J0K1M2N", "instance": "docker"})),
         arguments: sw_kernel_types::describe::arguments(&[
             ("export", "The export's own directory, named for its checkpoint."),

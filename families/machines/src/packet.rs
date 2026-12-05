@@ -117,20 +117,13 @@ impl ReadPacket {
             .iter()
             .find(|r| text(&r.latest.current, "machine") == Some(machine))?;
         let current = &now.latest.current;
-        match (
+        stale_reason(
+            machine,
             external_id,
             text(current, "external_id"),
             state,
             text(current, "observed"),
-        ) {
-            (Some(read), Some(listed), _, _) if read != listed => Some(format!(
-                "{machine} was recreated since this read (instance {listed}, read from {read}); read again."
-            )),
-            (_, _, Some(read), Some(listed)) if read != listed => Some(format!(
-                "{machine} is {listed} now and was {read} when read; read again."
-            )),
-            _ => None,
-        }
+        )
     }
 
     /// The newest read's rows of the subject asked, refusing a bare name two machines share.
@@ -325,6 +318,35 @@ impl Packet for ReadPacket {
     }
 }
 
+fn stale_reason(
+    machine: &str,
+    external_id: Option<&str>,
+    listed_external_id: Option<&str>,
+    state: Option<&str>,
+    listed_observed: Option<&str>,
+) -> Option<String> {
+    match (
+        external_id.map(str::trim).filter(|s| !s.is_empty()),
+        listed_external_id.map(str::trim).filter(|s| !s.is_empty()),
+        state.map(str::trim),
+        listed_observed.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(read), Some(listed), _, _) if read != listed => Some(format!(
+            "{machine} was recreated since this read (instance {listed}, read from {read}); read again."
+        )),
+        (_, _, Some(read), Some(listed)) if read != listed => {
+            if read.is_empty() {
+                Some(format!("{machine} is {listed} now; read again."))
+            } else {
+                Some(format!(
+                    "{machine} is {listed} now and was {read} when read; read again."
+                ))
+            }
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,5 +360,38 @@ mod tests {
         );
         assert_eq!(unqualified("network"), "network");
         assert_eq!(unqualified("int-7961"), "int-7961");
+    }
+
+    #[test]
+    fn stale_reason_formats_empty_prior_state_cleanly() {
+        assert_eq!(
+            stale_reason("docker/dev-1", None, None, Some(""), Some("running")),
+            Some("docker/dev-1 is running now; read again.".into()),
+        );
+        assert_eq!(
+            stale_reason("docker/dev-1", None, None, Some("   "), Some("running")),
+            Some("docker/dev-1 is running now; read again.".into()),
+        );
+        assert_eq!(
+            stale_reason("docker/dev-1", None, None, Some("stopped"), Some("running")),
+            Some("docker/dev-1 is running now and was stopped when read; read again.".into()),
+        );
+        assert_eq!(
+            stale_reason("docker/dev-1", None, None, Some("running"), Some("running")),
+            None,
+        );
+        assert_eq!(
+            stale_reason(
+                "docker/dev-1",
+                Some("ext-1"),
+                Some("ext-2"),
+                Some("running"),
+                Some("running"),
+            ),
+            Some(
+                "docker/dev-1 was recreated since this read (instance ext-2, read from ext-1); read again."
+                    .into()
+            ),
+        );
     }
 }

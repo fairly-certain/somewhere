@@ -467,6 +467,7 @@ impl Verb for GitObserve {
             "Observe Git clones, worktrees, branches, dirty counts, and upstream state on running machines once and publish into the claims View.",
             "Use to verify live Git cleanliness (dirty count, checked-out branch, ahead/behind) on a running machine before teardown or after edits without starting a background schedule.",
         )
+        .prerequisite("running machine", None)
         .arguments(GIT_OBSERVE_ARGUMENTS)
         .example(json!({}))
     }
