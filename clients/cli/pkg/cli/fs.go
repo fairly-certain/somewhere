@@ -1296,6 +1296,10 @@ func writeFSRunOutput(cmd *cobra.Command, options *globalOptions, out fsRunOutpu
 			}
 		}
 		if warning := truncatedStepWarning(step); warning != "" {
+			// A stream cut at its budget seldom ends at a line's end.
+			if step.Stderr != "" && !strings.HasSuffix(step.Stderr, "\n") {
+				_, _ = io.WriteString(cmd.ErrOrStderr(), "\n")
+			}
 			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "sw: warning: step %d %s\n", i+1, warning)
 		}
 	}

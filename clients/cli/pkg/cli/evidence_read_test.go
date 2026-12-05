@@ -2,12 +2,15 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 )
 
 // The tests of reading a retained evidence document whole (evidence_read.go), against a
@@ -129,5 +132,84 @@ func TestReadEvidenceReadsASmallDocumentOnce(t *testing.T) {
 		if err != nil || text != want {
 			t.Fatalf("readEvidenceString /%s: %d bytes, err=%v", member, len(text), err)
 		}
+	}
+}
+
+// TestReadEvidencePagesWithoutRereadingWholeRows pins the cost of a long list or a wide
+// object whose members are all small: swd cuts it into pages and shortens nothing, so the
+// read is one request a page and never one a member.
+func TestReadEvidencePagesWithoutRereadingWholeRows(t *testing.T) {
+	matches := make([]any, 0, 500)
+	for i := range 500 {
+		matches = append(matches, map[string]any{"path": fmt.Sprintf("src/module-%03d/index.ts", i), "line": float64(i), "text": "export const answer = 42;"})
+	}
+	scripts := map[string]any{}
+	for i := range 400 {
+		scripts[fmt.Sprintf("task-%03d", i)] = fmt.Sprintf("pnpm run task-%03d", i)
+	}
+	doc := map[string]any{"machine": "firecracker/int-9054", "ok": true, "result": matches, "scripts": scripts}
+	f := startWorkspaceIntentFakeDaemon(t)
+	f.evidence.retain(t, "ev_paged", doc)
+	access := newDaemonAccess(f.socket, f.intents, io.Discard)
+
+	got, err := access.client.readEvidenceObject(t.Context(), "ev_paged")
+	if err != nil || !reflect.DeepEqual(got, doc) {
+		t.Fatalf("readEvidenceObject did not answer the document: err=%v", err)
+	}
+	// The root, its one string, and some 50 KiB of matches and 18 KiB of scripts at 8 KiB a
+	// page: 13 reads. One a member would be over 900.
+	if reads := f.evidence.readCount("ev_paged", ""); reads > 16 {
+		t.Fatalf("a document of 900 small members took %d reads, want one a page", reads)
+	}
+	for _, member := range []string{"/result/0", "/scripts/task-000"} {
+		if reads := f.evidence.readCount("ev_paged", member); reads != 0 {
+			t.Fatalf("%s is whole on its page and was read again %d times", member, reads)
+		}
+	}
+}
+
+// TestReadEvidenceStringNeverAnswersAPreview covers the string read's own row: the stub
+// object swd shows for a row no preview fits is not an empty string, and a document that
+// is itself a string is read whole under either name of its root.
+func TestReadEvidenceStringNeverAnswersAPreview(t *testing.T) {
+	t.Run("a stub object is an error, not an empty string", func(t *testing.T) {
+		f := startWorkspaceIntentFakeDaemon(t)
+		f.evidence.neverChunk = true
+		f.evidence.retain(t, "ev_stub", map[string]any{"stdout": strings.Repeat("\x00", 3000)})
+		access := newDaemonAccess(f.socket, f.intents, io.Discard)
+		text, err := access.client.readEvidenceString(t.Context(), "ev_stub", "/stdout")
+		var typed *clierror.Error
+		if !errors.As(err, &typed) || typed.Code != "SW_EVIDENCE_TRUNCATED" || text != "" {
+			t.Fatalf("want SW_EVIDENCE_TRUNCATED, got %d bytes and %v", len(text), err)
+		}
+	})
+	t.Run("a document that is a string", func(t *testing.T) {
+		f := startWorkspaceIntentFakeDaemon(t)
+		whole := strings.Repeat("\x00", 2000)
+		f.evidence.retain(t, "ev_root", whole)
+		access := newDaemonAccess(f.socket, f.intents, io.Discard)
+		for _, selector := range []string{"", "/"} {
+			text, err := access.client.readEvidenceString(t.Context(), "ev_root", selector)
+			if err != nil || text != whole {
+				t.Fatalf("selector %q: read %d bytes of %d, err=%v", selector, len(text), len(whole), err)
+			}
+		}
+	})
+}
+
+// TestReadEvidenceStopsAtARepeatedContinuation pins that a daemon answering the same
+// continuation again ends the read at once, not after every page the reader allows.
+func TestReadEvidenceStopsAtARepeatedContinuation(t *testing.T) {
+	f := startWorkspaceIntentFakeDaemon(t)
+	f.evidence.stuck = true
+	f.evidence.retain(t, "ev_stuck", map[string]any{"stdout": base64Lines(40 << 10)})
+	access := newDaemonAccess(f.socket, f.intents, io.Discard)
+	_, err := access.client.readEvidenceString(t.Context(), "ev_stuck", "/stdout")
+	var typed *clierror.Error
+	if !errors.As(err, &typed) || typed.Code != "SW_EVIDENCE_TRUNCATED" {
+		t.Fatalf("want SW_EVIDENCE_TRUNCATED, got %v", err)
+	}
+	if reads := f.evidence.readCount("ev_stuck", ""); reads > 3 {
+		t.Fatalf("the read went on for %d pages", reads)
 	}
 }

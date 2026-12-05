@@ -185,9 +185,12 @@ func decodeWorkspaceResult(ctx context.Context, client daemonClient, result *map
 		if err != nil {
 			return fmt.Errorf("read spilled %s result %s: %w", capName, ref, err)
 		}
-		if len(obj) > 0 {
-			fields = mergeSpilledOutput(fields, obj)
+		if len(obj) == 0 {
+			// The pointer names the output exactly. An empty document there is not replaced
+			// by whatever else the Result lists as evidence.
+			return fmt.Errorf("swd retained an empty document %s as the output of %s", ref, capName)
 		}
+		fields = mergeSpilledOutput(fields, obj)
 	}
 	if nested, ok := fields["machine"].(map[string]any); ok {
 		data, err := json.Marshal(nested)

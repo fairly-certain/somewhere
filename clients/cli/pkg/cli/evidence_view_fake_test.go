@@ -28,6 +28,8 @@ type kernelEvidenceView struct {
 	neverChunk bool
 	// dropChunk leaves the chunk at this index out of a chunked string (0 is no drop).
 	dropChunk int
+	// stuck answers every page with the continuation it was asked for, as no swd does.
+	stuck bool
 }
 
 // kernelEvidenceBudget is Budget::PACKET, the most an evidence read is granted.
@@ -275,6 +277,7 @@ func (v *kernelEvidenceView) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if known {
 		rows, selected = v.rows(doc, selector, budget)
 	}
+	seq, stuck := len(v.reads), v.stuck
 	v.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	if !known || !selected {
@@ -319,6 +322,9 @@ func (v *kernelEvidenceView) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		detail = append(detail, fmt.Sprintf("Inline evidence exceeded the %d-byte budget (%d bytes omitted); read sw://evidence/%s with a narrower selector for chunked output.", budget, keptOmitted, ref))
 	}
 	omissions["rows"], omissions["bytes"] = cutRows, cutBytes+keptOmitted
+	if stuck && continued {
+		omissions["continuation"] = "1"
+	}
 	if len(detail) > 0 {
 		omissions["detail"] = strings.Join(detail, " ")
 	}
@@ -326,7 +332,7 @@ func (v *kernelEvidenceView) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		kept = []map[string]any{}
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"contract_version": 9, "view": "evidence", "cursor": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9:1:" + strconv.Itoa(len(v.reads)),
+		"contract_version": 9, "view": "evidence", "cursor": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9:1:" + strconv.Itoa(seq),
 		"budget": map[string]any{"bytes": budget}, "rows": kept, "omissions": omissions,
 		"coverage": []any{map[string]any{
 			"source": "op_01JBQB3C4D5E6F7G8H9J0K1M01", "status": "checked", "freshness": "current",

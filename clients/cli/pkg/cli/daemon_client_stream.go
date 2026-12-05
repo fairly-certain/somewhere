@@ -48,12 +48,22 @@ func (c daemonClient) readEvidenceString(ctx context.Context, ref, selector stri
 				chunked = true
 				continue
 			}
-			var s string
-			if len(part.Value) == 0 || json.Unmarshal(part.Value, &s) != nil {
+			if len(part.Value) == 0 {
 				continue
 			}
-			scalar = s
-			preview = preview || (part.partial && part.Selector == selector)
+			var value any
+			if err := json.Unmarshal(part.Value, &value); err != nil {
+				return "", fmt.Errorf("decode evidence %s at %s: %w", ref, selector, err)
+			}
+			if evidenceOwnRow(part.Selector, selector) && evidenceIsPreview(part.partial, value) {
+				// The string's own row from a page that shortened it: a head and a tail around a
+				// notice, or the stub object swd shows for a row no preview fits.
+				preview = true
+				continue
+			}
+			if s, isString := value.(string); isString {
+				scalar = s
+			}
 		}
 		if chunked {
 			return evidenceChunks(ref, selector, parts)

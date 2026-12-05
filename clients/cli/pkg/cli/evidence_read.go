@@ -25,10 +25,16 @@ import (
 // page as a whole: omitted bytes, a detail line and an incomplete coverage.
 //
 // A reader that wants the document must therefore never take the value of a row from a
-// page that left bytes out. It reads that row's own selector instead, where an object or an
-// array answers its members and a long string answers lossless chunks, and goes on down
-// until every page it has taken a value from is whole. The readers below do that, and fail
-// with SW_EVIDENCE_TRUNCATED rather than hand back a preview as the value.
+// page that left bytes out of its rows. It reads that row's own selector instead, where an
+// object or an array answers its members and a long string answers lossless chunks, and
+// goes on down until every page it has taken a value from is whole. The readers below do
+// that, and fail with SW_EVIDENCE_TRUNCATED rather than hand back a preview as the value.
+//
+// A page that is only cut, with whole rows and the rest on the next page, reports omitted
+// bytes and an incomplete coverage too: the rows after it. Its one difference is the detail
+// line, which is then exactly evidencePagedOnly's sentence and nothing more. Only that
+// exact line clears a cut page. Any other wording, or none, leaves its rows suspect, which
+// costs reads and never a byte.
 
 // evidenceReadBudgets are the byte budgets a read asks for, in order. The first is more
 // than swd grants, so swd's own cap applies. A string is cut into lossless chunks only when
@@ -42,8 +48,24 @@ const evidenceDepthLimit = 128
 // evidencePageLimit bounds the pages of one selector's read: 256 MiB of chunks at swd's cap.
 const evidencePageLimit = 1 << 16
 
+// evidencePagedOnly is the detail line swd writes for a page it cut between whole rows
+// (record_omissions in core/kernel/src/evidence_bound.rs). A page that also shortened a
+// row appends a second sentence to it.
+func evidencePagedOnly(ref string) string {
+	return "Parts of " + ref + " past the budget; read on from the continuation."
+}
+
+// evidenceOwnRow reports whether a row is the selected value itself, in one row, and not
+// one of its members. swd names the document's root "", which a reader may write "/".
+func evidenceOwnRow(rowSelector, selector string) bool {
+	if selector == "/" {
+		selector = ""
+	}
+	return rowSelector == selector
+}
+
 // evidencePart is one row of an evidence read, and whether the page it came on left bytes
-// out, which makes its value a possible preview.
+// out of its rows, which makes its value a possible preview.
 type evidencePart struct {
 	evidenceRow
 	partial bool
@@ -81,10 +103,13 @@ func (c daemonClient) evidenceParts(ctx context.Context, ref, selector string, b
 		}
 		// swd reports what a page left out for the page, never for a row. A page that is cut
 		// counts the rows after it in the same figures as the bytes taken out of the rows it
-		// kept, so every row of such a page is a possible preview too.
-		partial := page.Omissions.Continuation != "" || page.Omissions.Bytes > 0 || page.Omissions.Detail != ""
-		for _, coverage := range page.Coverage {
-			partial = partial || !coverage.Complete
+		// kept, so those figures say nothing there and only the exact detail line clears it.
+		partial := page.Omissions.Detail != evidencePagedOnly(ref)
+		if page.Omissions.Continuation == "" {
+			partial = page.Omissions.Bytes > 0 || page.Omissions.Detail != ""
+			for _, coverage := range page.Coverage {
+				partial = partial || !coverage.Complete
+			}
 		}
 		for _, raw := range page.Rows {
 			var row evidenceRow
@@ -98,6 +123,9 @@ func (c daemonClient) evidenceParts(ctx context.Context, ref, selector string, b
 		}
 		if len(page.Rows) == 0 {
 			return nil, evidenceTruncated(ref, selector, "swd answered a page with a continuation and no rows")
+		}
+		if page.Omissions.Continuation == continuation {
+			return nil, evidenceTruncated(ref, selector, "swd answered the same continuation twice")
 		}
 		continuation = page.Omissions.Continuation
 	}
@@ -151,6 +179,18 @@ func evidenceNarrowable(value any) bool {
 	return false
 }
 
+// evidenceIsPreview reports whether the value of a selector's own row may be a preview:
+// it came on a page that left bytes out of its rows, or it is an object or an array, which
+// swd answers as member rows and never in the selector's own row, so that there it can only
+// be the stub swd shows for a value no preview fits.
+func evidenceIsPreview(partial bool, value any) bool {
+	switch value.(type) {
+	case map[string]any, []any:
+		return true
+	}
+	return partial && evidenceNarrowable(value)
+}
+
 // evidenceValue reads the value at selector in ref whole. preview is what the row of the
 // selector's parent showed for it, which tells an object from an array.
 func (c daemonClient) evidenceValue(ctx context.Context, ref, selector string, preview any, depth int) (any, error) {
@@ -167,20 +207,20 @@ func (c daemonClient) evidenceValue(ctx context.Context, ref, selector string, p
 		}
 		if parts[0].Text != nil {
 			for _, part := range parts {
-				if part.Text == nil || part.Selector != selector {
+				if part.Text == nil || !evidenceOwnRow(part.Selector, selector) {
 					return nil, evidenceTruncated(ref, selector, "swd mixed string chunks with other rows")
 				}
 			}
 			return evidenceChunks(ref, selector, parts)
 		}
-		if len(parts) == 1 && parts[0].Selector == selector {
+		if len(parts) == 1 && evidenceOwnRow(parts[0].Selector, selector) {
 			// The value itself, in one row: a scalar, or a string short enough not to be cut
 			// into chunks at this budget.
 			var value any
 			if err := json.Unmarshal(parts[0].Value, &value); err != nil {
 				return nil, fmt.Errorf("decode evidence %s at %s: %w", ref, selector, err)
 			}
-			if !parts[0].partial || !evidenceNarrowable(value) {
+			if !evidenceIsPreview(parts[0].partial, value) {
 				return value, nil
 			}
 			continue

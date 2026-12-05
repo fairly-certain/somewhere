@@ -217,6 +217,24 @@ func TestFSRunReportsTruncatedWhenTheVerbCutAStream(t *testing.T) {
 	}
 }
 
+// TestFSRunTruncationWarningStartsItsOwnLine covers a stderr cut in the middle of a line:
+// the warning does not run on from it.
+func TestFSRunTruncationWarningStartsItsOwnLine(t *testing.T) {
+	for _, tc := range []struct{ stderr, want string }{
+		{"cut in the middle of a li", "cut in the middle of a li\nsw: warning: step 1 wrote more stderr than was kept; raise --max-output to keep more\n"},
+		{"cut at a line's end\n", "cut at a line's end\nsw: warning: step 1 wrote more stderr than was kept; raise --max-output to keep more\n"},
+	} {
+		f := startWorkspaceIntentFakeDaemon(t)
+		f.intentFn = func(contract.Intent) (contract.OperationState, map[string]any) {
+			return contract.OperationStateSucceeded, verbRunOutput(verbStep("out\n", tc.stderr, false, true))
+		}
+		_, stderr, err := f.run("", "run", "9054", "--keep-stderr", "--", "sh", "-c", "produce")
+		if err != nil || stderr != tc.want {
+			t.Fatalf("stderr=%q err=%v, want %q", stderr, err, tc.want)
+		}
+	}
+}
+
 // TestFSRunMaxOutputReachesTheVerb pins the budget a caller raises to keep more.
 func TestFSRunMaxOutputReachesTheVerb(t *testing.T) {
 	f := startWorkspaceIntentFakeDaemon(t)
@@ -265,6 +283,25 @@ func TestFSRunFailsRatherThanAnswerAPreview(t *testing.T) {
 		var typed *clierror.Error
 		if !errors.As(err, &typed) || typed.Code != "SW_EVIDENCE_TRUNCATED" || raw != "" {
 			t.Fatalf("want SW_EVIDENCE_TRUNCATED and no output, got %v (stdout %q)", err, raw[:min(len(raw), 200)])
+		}
+	})
+	t.Run("an empty document where the output is named", func(t *testing.T) {
+		// The pointer names the output. An empty document there is never replaced by the
+		// first thing the Result lists as evidence, here a run that says ok.
+		f := startWorkspaceIntentFakeDaemon(t)
+		f.evidence.retain(t, "ev_other", verbRunOutput(verbStep("from other evidence\n", "", false, false)))
+		f.evidence.retain(t, "ev_empty", map[string]any{})
+		result := map[string]any{
+			"summary":         "ran",
+			"artifacts":       []any{map[string]any{"reference": "ev_other"}, map[string]any{"reference": "ev_empty"}},
+			"output_artifact": "ev_empty",
+		}
+		_, raw, _, err := runJSON(t, f, result)
+		if err == nil || !strings.Contains(err.Error(), "ev_empty") || raw != "" {
+			t.Fatalf("want the empty output named and no output, got %v (stdout %q)", err, raw)
+		}
+		if reads := f.evidence.readCount("ev_other", ""); reads != 0 {
+			t.Fatalf("evidence the Result did not name as its output was read %d times", reads)
 		}
 	})
 	t.Run("evidence that is gone", func(t *testing.T) {
