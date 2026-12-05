@@ -155,6 +155,22 @@ pub enum Opening {
     Converted,
 }
 
+/// What opening a rebuildable cache store found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheOpening {
+    /// The cache held this build's catalogue.
+    Existing,
+    /// No cache was there, or it was empty: every table was created.
+    Created,
+    /// The cache held an incompatible schema or unreadable bytes and was removed along
+    /// with its `-wal`, `-shm` and `-journal` sidecars; a fresh empty cache took its place.
+    Rebuilt,
+    /// The cache held this build's shapes with an earlier list of its optional additions.
+    Kept,
+    /// The cache held a shape this build retired.
+    Converted,
+}
+
 /// One store: its writer connection and the advisory lock it holds.
 #[derive(Debug)]
 pub struct Store {
@@ -189,6 +205,52 @@ impl Store {
                 });
             }
         };
+        let mut store = Self::open_writer(path, lock)?;
+        match opening {
+            Opening::Existing => {}
+            Opening::Kept | Opening::Converted => store.record_history(catalogue)?,
+            Opening::Created | Opening::Replaced { .. } => store.create(catalogue)?,
+        }
+        // The store's names in its folder, a new database and its WAL or a store renamed aside,
+        // are on the disk before the first commit anyone is answered for. The bundled SQLite's
+        // unix VFS syncs the folder on its first sync of the WAL it opens, which already covers
+        // this; the store does not rely on a VFS detail it does not own.
+        durable::sync_folder(durable::folder_of(path))?;
+        Ok((store, opening))
+    }
+
+    /// Opens a rebuildable cache store (such as `swd.replicas.db`) at `path` with `catalogue`.
+    /// Unlike [`Store::open`], an incompatible schema or unreadable cache is cleanly removed
+    /// along with its `-wal`, `-shm` and `-journal` sidecars and recreated empty rather than
+    /// leaving `.unreadable-*` debris behind. A SQLite database with a foreign application ID
+    /// is still refused untouched.
+    pub fn open_rebuildable(
+        path: &Path,
+        catalogue: &Catalogue,
+    ) -> Result<(Self, CacheOpening), StoreError> {
+        let lock = lock(path)?;
+        roll_back_hot_journal(path)?;
+        let opening = match contents(path, catalogue)? {
+            Contents::Ours => CacheOpening::Existing,
+            Contents::Kept => CacheOpening::Kept,
+            Contents::Converted => CacheOpening::Converted,
+            Contents::Empty => CacheOpening::Created,
+            Contents::Unreadable | Contents::Newer => {
+                remove_with_sidecars(path)?;
+                CacheOpening::Rebuilt
+            }
+        };
+        let mut store = Self::open_writer(path, lock)?;
+        match opening {
+            CacheOpening::Existing => {}
+            CacheOpening::Kept | CacheOpening::Converted => store.record_history(catalogue)?,
+            CacheOpening::Created | CacheOpening::Rebuilt => store.create(catalogue)?,
+        }
+        durable::sync_folder(durable::folder_of(path))?;
+        Ok((store, opening))
+    }
+
+    fn open_writer(path: &Path, lock: File) -> Result<Self, StoreError> {
         #[expect(
             clippy::disallowed_methods,
             reason = "home(files): the store opens its writer connection"
@@ -209,24 +271,13 @@ impl Store {
         writer
             .pragma_update(None, "fullfsync", true)
             .map_err(|e| StoreError::sqlite(path, e))?;
-        let mut store = Self {
+        Ok(Self {
             path: path.to_path_buf(),
             writer,
             synchronous: "",
             gauge: None,
             _lock: lock,
-        };
-        match opening {
-            Opening::Existing => {}
-            Opening::Kept | Opening::Converted => store.record_history(catalogue)?,
-            Opening::Created | Opening::Replaced { .. } => store.create(catalogue)?,
-        }
-        // The store's names in its folder, a new database and its WAL or a store renamed aside,
-        // are on the disk before the first commit anyone is answered for. The bundled SQLite's
-        // unix VFS syncs the folder on its first sync of the WAL it opens, which already covers
-        // this; the store does not rely on a VFS detail it does not own.
-        durable::sync_folder(durable::folder_of(path))?;
-        Ok((store, opening))
+        })
     }
 
     /// The rows of `record` a retired shape wrote: each retired digest with the last row ID
@@ -696,8 +747,9 @@ pub fn contents(path: &Path, catalogue: &Catalogue) -> Result<Contents, StoreErr
     })
 }
 
-/// Renames the database and its WAL files to `<name>.unreadable-<UTC time>`, never over an
-/// earlier one, and returns the database's new path.
+/// Renames the database (and any non-empty WAL) to `<name>.unreadable-<UTC time>`, never over
+/// an earlier one, removes transient `-shm` / empty `-wal` / `-journal` sidecars so no
+/// orphaned sidecar debris remains, and returns the database's new path.
 fn rename_aside(path: &Path) -> Result<PathBuf, StoreError> {
     #[expect(
         clippy::disallowed_methods,
@@ -715,12 +767,27 @@ fn rename_aside(path: &Path) -> Result<PathBuf, StoreError> {
     let aside = sibling(path, &suffix);
     // Each rename is synced into the folder before the next, so a power loss never leaves a
     // new store's name over a store that was not yet aside.
-    for extra in ["-wal", "-shm"] {
-        let from = sibling(path, extra);
-        if from.exists() {
-            durable::rename(&from, &sibling(&aside, extra))?;
+    let wal = sibling(path, "-wal");
+    if wal.exists() {
+        if std::fs::metadata(&wal).is_ok_and(|meta| meta.len() > 0) {
+            durable::rename(&wal, &sibling(&aside, "-wal"))?;
+        } else {
+            durable::remove(&wal)?;
         }
     }
+    // `-shm` is a transient SQLite WAL index regenerated from `-wal` on open; removing it
+    // avoids leaving an orphaned `<aside>-shm` or stale `<path>-shm` behind.
+    durable::remove(&sibling(path, "-shm"))?;
+    durable::remove(&sibling(path, "-journal"))?;
     durable::rename(path, &aside)?;
     Ok(aside)
+}
+
+/// Removes a rebuildable cache database along with its `-wal`, `-shm` and `-journal` sidecars.
+fn remove_with_sidecars(path: &Path) -> Result<(), StoreError> {
+    for extra in ["-wal", "-shm", "-journal"] {
+        durable::remove(&sibling(path, extra))?;
+    }
+    durable::remove(path)?;
+    Ok(())
 }

@@ -229,6 +229,14 @@ pub struct UserProfile {
     pub login_name: String,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// `GET /localapi/v0/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -244,6 +252,12 @@ pub struct Status {
     pub cert_domains: Option<Vec<String>>,
     #[serde(rename = "MagicDNSSuffix", default)]
     pub magic_dns_suffix: String,
+    #[serde(
+        rename = "Health",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub health: Vec<String>,
     #[serde(default)]
     pub user: Option<BTreeMap<String, UserProfile>>,
     #[serde(default)]
@@ -287,6 +301,16 @@ impl Status {
         self.cert_domains
             .as_ref()
             .is_some_and(|d| d.iter().any(|d| d.eq_ignore_ascii_case(name)))
+    }
+
+    /// Active non-empty health warnings reported by `tailscaled`.
+    pub fn health_warnings(&self) -> Vec<String> {
+        self.health
+            .iter()
+            .map(|w| w.trim())
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect()
     }
 
     /// The tailnet addresses of the node named `name`, this one or a peer: how a peer's
@@ -504,12 +528,49 @@ mod tests {
         assert!(id.tags.is_empty());
         assert_eq!(linux.addresses().len(), 2);
         assert!(linux.issues_certificates());
+        assert_eq!(
+            linux.health_warnings(),
+            vec![
+                "Subnet routing is enabled, but IP forwarding is disabled. Check that IP forwarding is enabled on your machine."
+            ]
+        );
         let mac: Status = decode("status", &fixture("macos-status.json")).unwrap();
         let id = mac.identity().unwrap();
         assert_eq!(id.node, "nMacosHost02CNTRL");
         assert_eq!(id.host, "host-mac.example.ts.net");
         assert!(mac.issues_certificates());
         assert_eq!(mac.magic_dns_suffix, "example.ts.net");
+        assert!(mac.health_warnings().is_empty());
+    }
+
+    #[test]
+    fn health_warnings_handle_null_missing_and_blank_entries() {
+        let null_health: Status = serde_json::from_value(serde_json::json!({
+            "BackendState": "Running",
+            "Health": null
+        }))
+        .unwrap();
+        assert!(null_health.health.is_empty());
+        assert!(null_health.health_warnings().is_empty());
+
+        let missing_health: Status = serde_json::from_value(serde_json::json!({
+            "BackendState": "Running"
+        }))
+        .unwrap();
+        assert!(missing_health.health_warnings().is_empty());
+
+        let mixed: Status = serde_json::from_value(serde_json::json!({
+            "BackendState": "Running",
+            "Health": ["  ", "DNS unreachable", "", "Subnet routing enabled, IP forwarding disabled\n"]
+        }))
+        .unwrap();
+        assert_eq!(
+            mixed.health_warnings(),
+            vec![
+                "DNS unreachable",
+                "Subnet routing enabled, IP forwarding disabled",
+            ]
+        );
     }
 
     #[test]

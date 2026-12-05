@@ -8,6 +8,7 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
@@ -27,6 +28,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 const FORWARD_FAILED: Reason = Reason::new("SW_FORWARD_FAILED");
+const FORWARD_HINT_HEADER: &str = "x-somewhere-forward-hint";
 
 const HOP_BY_HOP: &[&str] = &[
     "connection",
@@ -98,24 +100,84 @@ struct HttpForwardState {
     client: reqwest::Client,
     upgrade_client: reqwest::Client,
     upstream: Arc<UpstreamHttp>,
+    target_port: u16,
+    warned_upstream: Arc<AtomicBool>,
     cookie_header: Option<Arc<String>>,
     pool: mpsc::UnboundedSender<BoxFuture<'static, ()>>,
+}
+
+fn build_target_url(upstream_url: &str, uri: &hyper::Uri) -> String {
+    let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+    let Ok(mut url) = reqwest::Url::parse(upstream_url) else {
+        return format!("{}{}", upstream_url.trim_end_matches('/'), path_and_query);
+    };
+    url.set_fragment(None);
+    let base_path = url.path().trim_end_matches('/');
+    let req_path = uri.path();
+    let joined_path = if req_path.is_empty() {
+        if base_path.is_empty() {
+            "/".to_owned()
+        } else {
+            base_path.to_owned()
+        }
+    } else if req_path.starts_with('/') {
+        format!("{base_path}{req_path}")
+    } else {
+        format!("{base_path}/{req_path}")
+    };
+    url.set_path(&joined_path);
+
+    let upstream_query = url.query().filter(|q| !q.is_empty()).map(str::to_owned);
+    let req_query = uri.query().filter(|q| !q.is_empty());
+    let merged_query = match (upstream_query.as_deref(), req_query) {
+        (Some(uq), Some(rq)) => {
+            let upstream_has_generation = uq
+                .split('&')
+                .any(|pair| pair.split('=').next() == Some("_generation"));
+            let filtered_rq: Vec<&str> = rq
+                .split('&')
+                .filter(|pair| {
+                    !pair.is_empty()
+                        && !(upstream_has_generation
+                            && pair.split('=').next() == Some("_generation"))
+                })
+                .collect();
+            if filtered_rq.is_empty() {
+                Some(uq.to_owned())
+            } else {
+                Some(format!("{uq}&{}", filtered_rq.join("&")))
+            }
+        }
+        (Some(uq), None) => Some(uq.to_owned()),
+        (None, Some(rq)) => Some(rq.to_owned()),
+        (None, None) => None,
+    };
+    url.set_query(merged_query.as_deref());
+    url.into()
+}
+
+fn forward_bind_hint(guest_port: u16) -> String {
+    format!("Ensure the guest service listens on 0.0.0.0:{guest_port} (not 127.0.0.1)")
+}
+
+fn warn_upstream_bind_hint(state: &HttpForwardState, status: StatusCode) {
+    if !state.warned_upstream.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            status = status.as_u16(),
+            guest_port = state.target_port,
+            "machine.forward: upstream returned HTTP {} for guest port {} — ensure the service inside the machine listens on 0.0.0.0:{} (not 127.0.0.1)",
+            status.as_u16(),
+            state.target_port,
+            state.target_port,
+        );
+    }
 }
 
 async fn proxy_http_request(
     mut req: Request<Incoming>,
     state: HttpForwardState,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
-    let path_and_query = req
-        .uri()
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
-    let target_url = format!(
-        "{}{}",
-        state.upstream.url.trim_end_matches('/'),
-        path_and_query
-    );
+    let target_url = build_target_url(&state.upstream.url, req.uri());
     let method = match reqwest::Method::from_bytes(req.method().as_str().as_bytes()) {
         Ok(m) => m,
         Err(_) => {
@@ -194,9 +256,12 @@ async fn proxy_http_request(
     let resp = match builder.send().await {
         Ok(r) => r,
         Err(err) => {
-            let msg = format!("upstream preview error: {err}");
+            warn_upstream_bind_hint(&state, StatusCode::BAD_GATEWAY);
+            let hint = forward_bind_hint(state.target_port);
+            let msg = format!("upstream preview error: {err}\nhint: {hint}");
             return Ok(Response::builder()
                 .status(StatusCode::BAD_GATEWAY)
+                .header(FORWARD_HINT_HEADER, hint)
                 .body(Full::new(Bytes::from(msg)))
                 .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))));
         }
@@ -205,6 +270,11 @@ async fn proxy_http_request(
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut out = Response::builder().status(status);
     let upgraded = upgrade && status == StatusCode::SWITCHING_PROTOCOLS;
+    let is_gateway_unavailable =
+        status == StatusCode::BAD_GATEWAY || status == StatusCode::SERVICE_UNAVAILABLE;
+    let mut has_hint_header = false;
+    let mut has_content_encoding = false;
+    let mut content_type: Option<String> = None;
     for (name, value) in resp.headers() {
         let key = name.as_str();
         if upgraded
@@ -221,10 +291,29 @@ async fn proxy_http_request(
         {
             continue;
         }
+        if key.eq_ignore_ascii_case(FORWARD_HINT_HEADER) {
+            has_hint_header = true;
+        } else if key.eq_ignore_ascii_case("content-encoding") {
+            has_content_encoding = true;
+        } else if key.eq_ignore_ascii_case("content-type")
+            && let Ok(v) = value.to_str()
+        {
+            content_type = Some(v.to_owned());
+        }
         if let Ok(v) = value.to_str() {
             out = out.header(key, v);
         }
     }
+    let hint = if is_gateway_unavailable {
+        warn_upstream_bind_hint(&state, status);
+        let hint = forward_bind_hint(state.target_port);
+        if !has_hint_header {
+            out = out.header(FORWARD_HINT_HEADER, hint.as_str());
+        }
+        Some(hint)
+    } else {
+        None
+    };
     if upgraded && let Some(client_upgrade) = client_upgrade {
         let _ = state.pool.send(Box::pin(async move {
             if let (Ok(client_io), Ok(mut upstream_io)) =
@@ -238,7 +327,25 @@ async fn proxy_http_request(
             .body(Full::new(Bytes::new()))
             .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))));
     }
-    let resp_bytes = resp.bytes().await.unwrap_or_default();
+    let mut resp_bytes = resp.bytes().await.unwrap_or_default();
+    if let Some(hint) = hint {
+        let is_plain_text = content_type
+            .as_deref()
+            .is_none_or(|ct| ct.to_ascii_lowercase().starts_with("text/plain"));
+        if !has_content_encoding
+            && is_plain_text
+            && let Ok(text) = std::str::from_utf8(&resp_bytes)
+        {
+            let mut body = text.to_owned();
+            if !body.is_empty() && !body.ends_with('\n') {
+                body.push('\n');
+            }
+            body.push_str("hint: ");
+            body.push_str(&hint);
+            body.push('\n');
+            resp_bytes = Bytes::from(body);
+        }
+    }
     Ok(out
         .body(Full::new(resp_bytes))
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))))
@@ -301,6 +408,8 @@ impl PortForwarder for TcpForwarder {
                     client,
                     upgrade_client,
                     upstream: Arc::new(upstream),
+                    target_port: spec.target_port,
+                    warned_upstream: Arc::new(AtomicBool::new(false)),
                     cookie_header: cookie,
                     pool: pool_tx,
                 })
@@ -646,5 +755,416 @@ mod tests {
         let report = report.expect("forward report");
         assert_eq!(report.connections, 2);
         assert!(!report.target_host.contains("ws-test-value"));
+    }
+
+    #[test]
+    fn build_target_url_preserves_subpaths_base_prefix_and_merges_queries() {
+        let uri = |s: &str| s.parse::<hyper::Uri>().unwrap();
+        assert_eq!(
+            build_target_url("http://127.0.0.1:30000?_generation=1", &uri("/api/health")),
+            "http://127.0.0.1:30000/api/health?_generation=1"
+        );
+        assert_eq!(
+            build_target_url(
+                "http://127.0.0.1:30000/base/?_generation=1",
+                &uri("/echo?foo=bar")
+            ),
+            "http://127.0.0.1:30000/base/echo?_generation=1&foo=bar"
+        );
+        assert_eq!(
+            build_target_url(
+                "http://127.0.0.1:30000/base?_generation=1",
+                &uri("/echo?_generation=2&foo=bar")
+            ),
+            "http://127.0.0.1:30000/base/echo?_generation=1&foo=bar"
+        );
+        assert_eq!(
+            build_target_url(
+                "http://127.0.0.1:30000?_generation=1",
+                &uri("/a%20b/c?x=1&x=2")
+            ),
+            "http://127.0.0.1:30000/a%20b/c?_generation=1&x=1&x=2"
+        );
+        assert_eq!(
+            build_target_url("http://127.0.0.1:30000/base/", &uri("/")),
+            "http://127.0.0.1:30000/base/"
+        );
+    }
+
+    #[tokio::test]
+    async fn forwards_http_subpaths_queries_and_websocket_with_upstream_query_params() {
+        let clock: Arc<dyn Clock> = Arc::new(sw_compute::SystemClock);
+        let forwarder = TcpForwarder::new(clock.clone());
+
+        // Case 1: upstream with query only (`?_generation=1`) + incoming `GET /api/health`.
+        {
+            let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream_port = upstream_listener.local_addr().unwrap().port();
+            let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listen_port = probe.local_addr().unwrap().port();
+            drop(probe);
+
+            let upstream_server = async move {
+                let (stream, _) = upstream_listener.accept().await.unwrap();
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let body = format!(
+                        "path={} query={}",
+                        req.uri().path(),
+                        req.uri().query().unwrap_or("")
+                    );
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::from(body)))
+                            .unwrap(),
+                    )
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            };
+
+            let upstream_url = format!("http://127.0.0.1:{upstream_port}?_generation=1");
+            let forward = forwarder.forward(
+                "op_01J00000000000000000000004".parse().unwrap(),
+                ForwardSpec {
+                    listen_host: "127.0.0.1".into(),
+                    listen_port,
+                    target_host: upstream_url.clone(),
+                    target_port: 30000,
+                    duration: Some(jiff::SignedDuration::from_millis(500)),
+                    upstream_http: Some(UpstreamHttp {
+                        url: upstream_url,
+                        headers: BTreeMap::new(),
+                        cookie_exchange_url: None,
+                    }),
+                },
+            );
+
+            let client_clock = clock.clone();
+            let client = async move {
+                let http = reqwest::Client::new();
+                let resp = loop {
+                    match http
+                        .get(format!("http://127.0.0.1:{listen_port}/api/health"))
+                        .send()
+                        .await
+                    {
+                        Ok(r) => break r,
+                        Err(_) => {
+                            client_clock
+                                .sleep(jiff::SignedDuration::from_millis(15))
+                                .await
+                        }
+                    }
+                };
+                assert_eq!(resp.status(), 200);
+                assert_eq!(
+                    resp.text().await.unwrap(),
+                    "path=/api/health query=_generation=1"
+                );
+            };
+
+            let (report, (), ()) = tokio::join!(forward, upstream_server, client);
+            assert_eq!(report.expect("forward report").connections, 1);
+        }
+
+        // Case 2: upstream with base path + query (`/base/?_generation=1`) + HTTP `/echo?foo=bar`
+        // and WebSocket upgrade `/ws?token=abc`.
+        {
+            let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream_port = upstream_listener.local_addr().unwrap().port();
+            let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listen_port = probe.local_addr().unwrap().port();
+            drop(probe);
+
+            let upstream_server = async move {
+                // Connection 1: HTTP GET /echo?foo=bar
+                {
+                    let (stream, _) = upstream_listener.accept().await.unwrap();
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(|req: Request<Incoming>| async move {
+                        let body = format!(
+                            "path={} query={}",
+                            req.uri().path(),
+                            req.uri().query().unwrap_or("")
+                        );
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(io, svc)
+                        .await;
+                }
+                // Connection 2: WebSocket GET /ws?token=abc
+                {
+                    let (mut stream, _) = upstream_listener.accept().await.unwrap();
+                    let mut req_buf = vec![0u8; 4096];
+                    let n = stream.read(&mut req_buf).await.unwrap();
+                    let req_text = String::from_utf8_lossy(&req_buf[..n]);
+                    let first_line = req_text.lines().next().unwrap_or("");
+                    assert_eq!(
+                        first_line, "GET /base/ws?_generation=1&token=abc HTTP/1.1",
+                        "unexpected websocket upstream request line: {first_line}"
+                    );
+                    let reply = concat!(
+                        "HTTP/1.1 101 Switching Protocols\r\n",
+                        "Upgrade: websocket\r\n",
+                        "Connection: Upgrade\r\n",
+                        "Sec-WebSocket-Accept: test-accept-value\r\n",
+                        "\r\n"
+                    );
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                    let mut ping = [0u8; 4];
+                    stream.read_exact(&mut ping).await.unwrap();
+                    assert_eq!(&ping, b"PING");
+                    stream.write_all(b"PONG").await.unwrap();
+                }
+            };
+
+            let upstream_url = format!("http://127.0.0.1:{upstream_port}/base/?_generation=1");
+            let forward = forwarder.forward(
+                "op_01J00000000000000000000005".parse().unwrap(),
+                ForwardSpec {
+                    listen_host: "127.0.0.1".into(),
+                    listen_port,
+                    target_host: upstream_url.clone(),
+                    target_port: 30000,
+                    duration: Some(jiff::SignedDuration::from_millis(800)),
+                    upstream_http: Some(UpstreamHttp {
+                        url: upstream_url,
+                        headers: BTreeMap::new(),
+                        cookie_exchange_url: None,
+                    }),
+                },
+            );
+
+            let client_clock = clock.clone();
+            let client = async move {
+                let http = reqwest::Client::new();
+                let resp = loop {
+                    match http
+                        .get(format!("http://127.0.0.1:{listen_port}/echo?foo=bar"))
+                        .header("Connection", "close")
+                        .send()
+                        .await
+                    {
+                        Ok(r) => break r,
+                        Err(_) => {
+                            client_clock
+                                .sleep(jiff::SignedDuration::from_millis(15))
+                                .await
+                        }
+                    }
+                };
+                assert_eq!(resp.status(), 200);
+                assert_eq!(
+                    resp.text().await.unwrap(),
+                    "path=/base/echo query=_generation=1&foo=bar"
+                );
+
+                let mut ws = TcpStream::connect(("127.0.0.1", listen_port))
+                    .await
+                    .unwrap();
+                let handshake = format!(
+                    "GET /ws?token=abc HTTP/1.1\r\nHost: 127.0.0.1:{listen_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                );
+                ws.write_all(handshake.as_bytes()).await.unwrap();
+                let mut hdr_buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while !hdr_buf.ends_with(b"\r\n\r\n") {
+                    ws.read_exact(&mut byte).await.unwrap();
+                    hdr_buf.push(byte[0]);
+                }
+                assert!(String::from_utf8_lossy(&hdr_buf).starts_with("HTTP/1.1 101"));
+                ws.write_all(b"PING").await.unwrap();
+                let mut pong = [0u8; 4];
+                ws.read_exact(&mut pong).await.unwrap();
+                assert_eq!(&pong, b"PONG");
+            };
+
+            let (report, (), ()) = tokio::join!(forward, upstream_server, client);
+            assert_eq!(report.expect("forward report").connections, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn emits_bind_hint_header_and_safe_body_on_upstream_502_503_and_connect_error() {
+        let clock: Arc<dyn Clock> = Arc::new(sw_compute::SystemClock);
+        let forwarder = TcpForwarder::new(clock.clone());
+        let expected_hint = "Ensure the guest service listens on 0.0.0.0:30000 (not 127.0.0.1)";
+
+        // 1. Upstream returns 502 plain text and 503 JSON.
+        {
+            let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream_port = upstream_listener.local_addr().unwrap().port();
+            let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listen_port = probe.local_addr().unwrap().port();
+            drop(probe);
+
+            let upstream_server = async move {
+                for _ in 0..2 {
+                    let (stream, _) = upstream_listener.accept().await.unwrap();
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(|req: Request<Incoming>| async move {
+                        if req.uri().path() == "/plain-502" {
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::BAD_GATEWAY)
+                                    .header("Content-Type", "text/plain")
+                                    .body(Full::new(Bytes::from_static(b"upstream bad gateway")))
+                                    .unwrap(),
+                            )
+                        } else {
+                            Ok(Response::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                .header("Content-Type", "application/json")
+                                .body(Full::new(Bytes::from_static(
+                                    b"{\"error\":\"unavailable\"}",
+                                )))
+                                .unwrap())
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(io, svc)
+                        .await;
+                }
+            };
+
+            let upstream_url = format!("http://127.0.0.1:{upstream_port}");
+            let forward = forwarder.forward(
+                "op_01J00000000000000000000006".parse().unwrap(),
+                ForwardSpec {
+                    listen_host: "127.0.0.1".into(),
+                    listen_port,
+                    target_host: upstream_url.clone(),
+                    target_port: 30000,
+                    duration: Some(jiff::SignedDuration::from_millis(800)),
+                    upstream_http: Some(UpstreamHttp {
+                        url: upstream_url,
+                        headers: BTreeMap::new(),
+                        cookie_exchange_url: None,
+                    }),
+                },
+            );
+
+            let client_clock = clock.clone();
+            let client = async move {
+                let http = reqwest::Client::new();
+                let resp_502 = loop {
+                    match http
+                        .get(format!("http://127.0.0.1:{listen_port}/plain-502"))
+                        .header("Connection", "close")
+                        .send()
+                        .await
+                    {
+                        Ok(r) => break r,
+                        Err(_) => {
+                            client_clock
+                                .sleep(jiff::SignedDuration::from_millis(15))
+                                .await
+                        }
+                    }
+                };
+                assert_eq!(resp_502.status(), 502);
+                assert_eq!(
+                    resp_502
+                        .headers()
+                        .get(FORWARD_HINT_HEADER)
+                        .and_then(|v| v.to_str().ok()),
+                    Some(expected_hint)
+                );
+                let body_502 = resp_502.text().await.unwrap();
+                assert!(body_502.contains("upstream bad gateway"), "{body_502}");
+                assert!(body_502.contains(expected_hint), "{body_502}");
+
+                let resp_503 = http
+                    .get(format!("http://127.0.0.1:{listen_port}/json-503"))
+                    .header("Connection", "close")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp_503.status(), 503);
+                assert_eq!(
+                    resp_503
+                        .headers()
+                        .get(FORWARD_HINT_HEADER)
+                        .and_then(|v| v.to_str().ok()),
+                    Some(expected_hint)
+                );
+                assert_eq!(
+                    resp_503.text().await.unwrap(),
+                    "{\"error\":\"unavailable\"}",
+                    "structured JSON body must not be corrupted"
+                );
+            };
+
+            let (report, (), ()) = tokio::join!(forward, upstream_server, client);
+            assert_eq!(report.expect("forward report").connections, 2);
+        }
+
+        // 2. Upstream connection failure emits 502 with header + body hint.
+        {
+            let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let closed_port = closed.local_addr().unwrap().port();
+            drop(closed);
+            let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listen_port = probe.local_addr().unwrap().port();
+            drop(probe);
+
+            let upstream_url = format!("http://127.0.0.1:{closed_port}");
+            let forward = forwarder.forward(
+                "op_01J00000000000000000000007".parse().unwrap(),
+                ForwardSpec {
+                    listen_host: "127.0.0.1".into(),
+                    listen_port,
+                    target_host: upstream_url.clone(),
+                    target_port: 30000,
+                    duration: Some(jiff::SignedDuration::from_millis(600)),
+                    upstream_http: Some(UpstreamHttp {
+                        url: upstream_url,
+                        headers: BTreeMap::new(),
+                        cookie_exchange_url: None,
+                    }),
+                },
+            );
+
+            let client_clock = clock.clone();
+            let client = async move {
+                let http = reqwest::Client::new();
+                let resp = loop {
+                    match http
+                        .get(format!("http://127.0.0.1:{listen_port}/"))
+                        .send()
+                        .await
+                    {
+                        Ok(r) => break r,
+                        Err(_) => {
+                            client_clock
+                                .sleep(jiff::SignedDuration::from_millis(15))
+                                .await
+                        }
+                    }
+                };
+                assert_eq!(resp.status(), 502);
+                assert_eq!(
+                    resp.headers()
+                        .get(FORWARD_HINT_HEADER)
+                        .and_then(|v| v.to_str().ok()),
+                    Some(expected_hint)
+                );
+                let body = resp.text().await.unwrap();
+                assert!(body.contains("upstream preview error:"), "{body}");
+                assert!(body.contains(expected_hint), "{body}");
+            };
+
+            let (report, ()) = tokio::join!(forward, client);
+            assert_eq!(report.expect("forward report").connections, 1);
+        }
     }
 }

@@ -3,8 +3,8 @@
 //! It is its own SQLite file beside the daemon's store, `swd.replicas.db`, written only by
 //! the sync task in `synchronous=NORMAL` transactions: a replica is rebuilt from its
 //! authority when lost, it never shares a transaction with the log, and keeping its writes
-//! off the kernel's one writer keeps the step loop free of them. A store this build cannot
-//! read is renamed aside and the catalogue starts again from its authorities' snapshots.
+//! off the kernel's one writer keeps the step loop free of them. A cache from another schema
+//! is cleanly removed with its SQLite sidecars and rebuilt from its authorities' snapshots.
 //!
 //! Each authority is one `origins` row with its position, epoch, Generations and newest
 //! heartbeat, one `views` row per catalogue View it holds, and one `journals` row per open
@@ -131,11 +131,15 @@ pub struct Replicas {
 }
 
 impl Replicas {
-    /// Opens the store at `path`, creating it, or replacing one this build cannot read.
+    /// Opens the store at `path`, creating it, or cleanly rebuilding a stale cache from
+    /// another schema without leaving `.unreadable-*` or `-shm`/`-wal` debris.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        let (store, opening) = Store::open(path, &CATALOGUE)?;
-        if let sw_store::Opening::Replaced { aside } = &opening {
-            tracing::warn!(aside = %aside.display(), "federation.replicas: a store of another build was renamed aside; each authority is snapshotted again");
+        let (store, opening) = Store::open_rebuildable(path, &CATALOGUE)?;
+        if opening == sw_store::CacheOpening::Rebuilt {
+            tracing::info!(
+                path = %path.display(),
+                "federation.replicas: rebuilt stale replica cache for current schema; each authority will be snapshotted again"
+            );
         }
         Ok(Self { store })
     }
@@ -626,4 +630,43 @@ fn write(tx: &mut Txn<'_, Normal>, replica: &Replica) -> Result<(), StoreError> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_stale_schema_replica_cache_rebuilds_cleanly_without_unreadable_debris() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swd.replicas.db");
+
+        // Simulate a pre-F28 swd.replicas.db with only the original 4 tables and leftover sidecars.
+        const OLD_RECORDS: &[RecordType] = &[ORIGINS, VIEWS, JOURNALS, PROXIED];
+        const OLD_CATALOGUE: Catalogue = Catalogue::new(OLD_RECORDS);
+        {
+            let (_old, opening) = Store::open(&path, &OLD_CATALOGUE).unwrap();
+            assert_eq!(opening, sw_store::Opening::Created);
+        }
+        std::fs::write(dir.path().join("swd.replicas.db-wal"), b"old-wal").unwrap();
+        std::fs::write(dir.path().join("swd.replicas.db-shm"), b"old-shm").unwrap();
+
+        let mut replicas = Replicas::open(&path).expect("rebuilt replica cache opens");
+        let stats = replicas
+            .artifact_stats()
+            .expect("new artifact tables exist after rebuild");
+        assert_eq!(stats.blobs, 0);
+        assert_eq!(stats.refs, 0);
+        drop(replicas);
+
+        let files: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !files.iter().any(|name| name.contains(".unreadable-")),
+            "expected no .unreadable-* debris when rebuilding swd.replicas.db, found: {files:?}"
+        );
+    }
 }

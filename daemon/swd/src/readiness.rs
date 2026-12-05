@@ -520,46 +520,7 @@ impl Check {
 
     /// The tailnet listener's state: serving the peer routes on the host's node, or why not.
     fn tailnet(&self) -> Reading {
-        use sw_federation::ListenerState;
-        let login = || {
-            Some(
-                json!({"kind": "settings", "title": "Log in to Tailscale", "account": "daemon", "args": ["tailscale up"]}),
-            )
-        };
-        let (holds, detail, fix) = match self.listener.state() {
-            ListenerState::Off => (
-                false,
-                "swd runs without --tailnet: it serves no peer route, so it enrolls no peer."
-                    .into(),
-                Some(
-                    json!({"kind": "settings", "title": "Join the tailnet", "account": "daemon", "args": ["swd --tailnet"]}),
-                ),
-            ),
-            ListenerState::Serving { url, .. } => (
-                true,
-                format!("The host's tailscaled runs; the peer routes are served at {url}."),
-                None,
-            ),
-            ListenerState::Waiting(why) => {
-                (false, format!("The peer routes wait: {why}."), login())
-            }
-            ListenerState::Failed(why) => (
-                false,
-                format!("The peer routes failed and are tried again: {why}."),
-                None,
-            ),
-            ListenerState::Stopped => (
-                false,
-                "The peer routes stopped with the daemon.".into(),
-                None,
-            ),
-        };
-        Reading {
-            step: "tailnet",
-            holds,
-            detail,
-            fix,
-        }
+        tailnet_reading(&self.listener.state())
     }
 
     /// The ownership ledger (durability design, section 6): holds while nothing the daemon
@@ -761,6 +722,56 @@ pub fn register(
         arguments: json!({"subject": SUBJECT}),
     });
     Ok(())
+}
+
+/// The tailnet listener step from its current [`sw_federation::ListenerState`]: holds while
+/// serving peer routes, surfacing any active Tailscale `Health` advisories in `detail`.
+fn tailnet_reading(state: &sw_federation::ListenerState) -> Reading {
+    use sw_federation::ListenerState;
+    let settings = |title, arg| {
+        Some(json!({"kind": "settings", "title": title, "account": "daemon", "args": [arg]}))
+    };
+    let (holds, detail, fix) = match state {
+        ListenerState::Off => (
+            false,
+            "swd runs without --tailnet: it serves no peer route, so it enrolls no peer.".into(),
+            settings("Join the tailnet", "swd --tailnet"),
+        ),
+        ListenerState::Serving {
+            url,
+            health_warnings,
+            ..
+        } => {
+            let mut detail =
+                format!("The host's tailscaled runs; the peer routes are served at {url}.");
+            if !health_warnings.is_empty() {
+                detail.push_str(" Tailscale health warnings: ");
+                detail.push_str(&health_warnings.join("; "));
+            }
+            (true, detail, None)
+        }
+        ListenerState::Waiting(why) => (
+            false,
+            format!("The peer routes wait: {why}."),
+            settings("Log in to Tailscale", "tailscale up"),
+        ),
+        ListenerState::Failed(why) => (
+            false,
+            format!("The peer routes failed and are tried again: {why}."),
+            None,
+        ),
+        ListenerState::Stopped => (
+            false,
+            "The peer routes stopped with the daemon.".into(),
+            None,
+        ),
+    };
+    Reading {
+        step: "tailnet",
+        holds,
+        detail,
+        fix,
+    }
 }
 
 /// Where the ownership step stands, read from the ownership View's page at `now`.
@@ -1184,5 +1195,40 @@ mod tests {
             now,
         );
         assert!(clear.holds, "{}", clear.detail);
+    }
+
+    #[test]
+    fn tailnet_reading_surfaces_tailscale_health_warnings_while_serving() {
+        let clean = tailnet_reading(&sw_federation::ListenerState::Serving {
+            url: "https://host-linux.example.ts.net:7443/".into(),
+            name: "host-linux.example.ts.net".into(),
+            addresses: vec!["100.64.0.2:7443".parse().unwrap()],
+            health_warnings: Vec::new(),
+        });
+        assert!(clean.holds);
+        assert_eq!(
+            clean.detail,
+            "The host's tailscaled runs; the peer routes are served at https://host-linux.example.ts.net:7443/."
+        );
+        assert!(clean.fix.is_none());
+
+        let warned = tailnet_reading(&sw_federation::ListenerState::Serving {
+            url: "https://host-linux.example.ts.net:7443/".into(),
+            name: "host-linux.example.ts.net".into(),
+            addresses: vec!["100.64.0.2:7443".parse().unwrap()],
+            health_warnings: vec![
+                "DNS unreachable".into(),
+                "Subnet routing enabled, IP forwarding disabled".into(),
+            ],
+        });
+        assert!(
+            warned.holds,
+            "non-fatal Tailscale advisories should not block peer enrollment while routes serve"
+        );
+        assert_eq!(
+            warned.detail,
+            "The host's tailscaled runs; the peer routes are served at https://host-linux.example.ts.net:7443/. Tailscale health warnings: DNS unreachable; Subnet routing enabled, IP forwarding disabled"
+        );
+        assert!(warned.fix.is_none());
     }
 }

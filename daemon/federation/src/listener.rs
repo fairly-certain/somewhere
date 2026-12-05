@@ -81,6 +81,7 @@ pub enum ListenerState {
         url: String,
         name: String,
         addresses: Vec<SocketAddr>,
+        health_warnings: Vec<String>,
     },
     /// A bind or the certificate failed; tried again after a while.
     Failed(String),
@@ -103,12 +104,15 @@ impl ListenerState {
 enum Next {
     /// Nothing changes.
     Keep,
+    /// Keep the existing listeners, updating active Tailscale health warnings.
+    UpdateHealth(Vec<String>),
     /// Stop serving, if it serves, and wait.
     Wait(Waiting),
     /// Serve `name` on `addresses`, binding again if it serves elsewhere.
     Bind {
         name: String,
         addresses: Vec<SocketAddr>,
+        health_warnings: Vec<String>,
     },
 }
 
@@ -136,15 +140,24 @@ fn next(state: &ListenerState, observed: &Result<Status, LocalApiError>, port: u
     if !status.issues_certificates() {
         return Next::Wait(Waiting::NoCertificate(identity.host));
     }
+    let health_warnings = status.health_warnings();
     match state {
         ListenerState::Serving {
             name,
             addresses: bound,
+            health_warnings: bound_health,
             ..
-        } if *name == identity.host && *bound == addresses => Next::Keep,
+        } if *name == identity.host && *bound == addresses => {
+            if *bound_health == health_warnings {
+                Next::Keep
+            } else {
+                Next::UpdateHealth(health_warnings)
+            }
+        }
         _ => Next::Bind {
             name: identity.host,
             addresses,
+            health_warnings,
         },
     }
 }
@@ -277,6 +290,33 @@ async fn lifecycle(
                     }
                 }
             }
+            Next::UpdateHealth(health_warnings) => {
+                if let ListenerState::Serving {
+                    url,
+                    name,
+                    addresses,
+                    ..
+                } = current
+                {
+                    state.send_replace(ListenerState::Serving {
+                        url,
+                        name,
+                        addresses,
+                        health_warnings,
+                    });
+                }
+                if let Some(b) = bound.as_mut() {
+                    b.since_refresh = b.since_refresh.saturating_add(last_pause);
+                    if b.since_refresh >= CERTIFICATE_REFRESH {
+                        match fetch(&api, &b.name, &certificates).await {
+                            Ok(()) => b.since_refresh = Duration::ZERO,
+                            Err(error) => {
+                                tracing::warn!(%error, "the tailnet certificate was not read again; the listener serves the one it holds");
+                            }
+                        }
+                    }
+                }
+            }
             Next::Wait(reason) => {
                 if let Some(b) = bound.take() {
                     b.close();
@@ -286,7 +326,11 @@ async fn lifecycle(
                     state.send_replace(ListenerState::Waiting(reason));
                 }
             }
-            Next::Bind { name, addresses } => {
+            Next::Bind {
+                name,
+                addresses,
+                health_warnings,
+            } => {
                 if let Some(b) = bound.take() {
                     b.close();
                 }
@@ -303,6 +347,7 @@ async fn lifecycle(
                             url,
                             name,
                             addresses,
+                            health_warnings,
                         });
                     }
                     Err(reason) => {
@@ -437,18 +482,32 @@ mod tests {
             &Ok(running.clone()),
             7443,
         );
-        let Next::Bind { name, addresses } = bind.clone() else {
+        let Next::Bind {
+            name,
+            addresses,
+            health_warnings,
+        } = bind.clone()
+        else {
             panic!("{bind:?}");
         };
         assert_eq!(name, "host-linux.example.ts.net");
         assert_eq!(addresses[0].to_string(), "100.64.0.2:7443");
         assert_eq!(addresses.len(), 2);
+        assert_eq!(health_warnings.len(), 1);
         let serving = ListenerState::Serving {
             url: format!("https://{name}:7443/"),
             name,
             addresses,
+            health_warnings,
         };
         assert_eq!(next(&serving, &Ok(running.clone()), 7443), Next::Keep);
+        // Changing Tailscale health warnings updates them without rebinding.
+        let mut with_dns_warning = running.clone();
+        with_dns_warning.health = vec!["DNS unreachable".into()];
+        assert_eq!(
+            next(&serving, &Ok(with_dns_warning), 7443),
+            Next::UpdateHealth(vec!["DNS unreachable".into()])
+        );
         // Another port is another binding.
         assert!(matches!(
             next(&serving, &Ok(running.clone()), 7444),

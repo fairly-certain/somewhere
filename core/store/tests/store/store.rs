@@ -424,3 +424,99 @@ fn an_unregistered_extra_table_is_still_unreadable() {
     }
     assert_eq!(contents(&path, &CATALOGUE).unwrap(), Contents::Unreadable);
 }
+
+#[test]
+fn rename_aside_preserves_non_empty_wal_and_cleans_up_shm_debris() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("swd.db");
+    {
+        let (mut store, _) = Store::open(&path, &CATALOGUE).unwrap();
+        note(&mut store, "in-wal");
+    }
+    // Simulate a crash leaving both a non-empty -wal (by copying a WAL or writing bytes) and a
+    // stale -shm sidecar beside the database before an incompatible open.
+    let wal_path = dir.path().join("swd.db-wal");
+    let shm_path = dir.path().join("swd.db-shm");
+    std::fs::write(&wal_path, b"wal-bytes").unwrap();
+    std::fs::write(&shm_path, b"shm-index").unwrap();
+
+    let (store, opening) = Store::open(&path, &CHANGED).unwrap();
+    let Opening::Replaced { aside } = opening else {
+        panic!("expected Replaced, got {opening:?}");
+    };
+    let aside_wal = {
+        let mut s = aside.as_os_str().to_os_string();
+        s.push("-wal");
+        std::path::PathBuf::from(s)
+    };
+    let aside_shm = {
+        let mut s = aside.as_os_str().to_os_string();
+        s.push("-shm");
+        std::path::PathBuf::from(s)
+    };
+    assert!(aside.exists(), "authoritative store must be preserved");
+    assert_eq!(
+        std::fs::read(&aside_wal).unwrap(),
+        b"wal-bytes",
+        "non-empty -wal must move beside the archived store"
+    );
+    assert!(
+        !aside_shm.exists(),
+        "transient -shm must not be left orphaned beside the archived store"
+    );
+    drop(store);
+    assert!(
+        !aside_shm.exists(),
+        "transient -shm must stay absent after closing new store"
+    );
+}
+
+#[test]
+fn open_rebuildable_replaces_stale_cache_without_unreadable_or_sidecar_debris() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("swd.replicas.db");
+    {
+        let (mut store, _) = Store::open(&path, &CATALOGUE).unwrap();
+        note(&mut store, "cached");
+    }
+    // Simulate leftover -wal and -shm sidecars from an older cache schema.
+    std::fs::write(dir.path().join("swd.replicas.db-wal"), b"stale-wal").unwrap();
+    std::fs::write(dir.path().join("swd.replicas.db-shm"), b"stale-shm").unwrap();
+
+    let (store, opening) = Store::open_rebuildable(&path, &CHANGED).unwrap();
+    assert_eq!(opening, sw_store::CacheOpening::Rebuilt);
+    assert_eq!(count(&store), 0, "rebuilt cache starts empty");
+    assert!(
+        asides(dir.path()).is_empty(),
+        "rebuildable cache must not leave .unreadable-* debris: {:?}",
+        asides(dir.path())
+    );
+    drop(store);
+    let remaining: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !remaining.iter().any(|n| n.contains(".unreadable-")),
+        "no .unreadable-* files: {remaining:?}"
+    );
+
+    // Foreign SQLite databases are still refused and left untouched.
+    let foreign_path = dir.path().join("foreign.db");
+    {
+        let conn = Connection::open(&foreign_path).unwrap();
+        conn.execute_batch("PRAGMA application_id = 42; CREATE TABLE theirs (x INTEGER);")
+            .unwrap();
+    }
+    let before = std::fs::read(&foreign_path).unwrap();
+    let err = Store::open_rebuildable(&foreign_path, &CATALOGUE).unwrap_err();
+    assert!(matches!(
+        err,
+        StoreError::Foreign {
+            application_id: 42,
+            ..
+        }
+    ));
+    assert_eq!(std::fs::read(&foreign_path).unwrap(), before);
+}
