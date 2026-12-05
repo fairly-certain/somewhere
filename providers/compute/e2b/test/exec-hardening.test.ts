@@ -464,4 +464,142 @@ describe("provider-e2b exec hardening", () => {
       inst.run!(runCx("k-401"), { machine: "m1", argv: ["true"], dir: "home", timeoutMs: 30_000, timeoutRaw: "PT30S" }, noop),
     ).rejects.toMatchObject({ reason: Reason.SW_PROVIDER_CREDENTIALS_EXPIRED });
   });
+
+  test("the probe reads a missing envd token per attempt and recovers from an envd 401 with one re-read", async () => {
+    let tokenReads = 0;
+    const probeTokens: Array<string | undefined> = [];
+    const fakeNet = {
+      async http(
+        _dest: string,
+        req: { method: string; path: string; headers?: Record<string, string>; body?: Uint8Array },
+      ): Promise<HttpResponse> {
+        if (req.method === "GET" && req.path.startsWith("/operations/")) return jsonResp(404, { message: "not found" });
+        if (req.method === "GET" && (req.path.startsWith("/v2/sandboxes") || req.path === "/sandboxes")) return jsonResp(200, []);
+        // The create answer omits the envd token.
+        if (req.method === "POST" && req.path === "/sandboxes") return jsonResp(201, { sandboxID: "sb-tok", state: "running", generation: 1 });
+        if (req.method === "GET" && req.path === "/sandboxes/sb-tok") {
+          tokenReads++;
+          // The first read fails transiently; later reads return the token.
+          if (tokenReads === 1) return jsonResp(503, { message: "try again" });
+          return jsonResp(200, { sandboxID: "sb-tok", state: "running", generation: 1, envdAccessToken: "real-tok" });
+        }
+        if (req.method === "POST" && req.path === "/process.Process/Start") {
+          const token = req.headers?.["X-Access-Token"];
+          probeTokens.push(token);
+          return token === "real-tok" ? envdResp(0) : jsonResp(401, { message: "missing access token" });
+        }
+        return jsonResp(404, { message: "unhandled" });
+      },
+    } as unknown as Net;
+
+    const app = createE2bProvider({ guestExecReadyPollMs: 5 });
+    const inst = await app.spec.configure({}, { instance: INSTANCE, clock, net: fakeNet });
+    const alloc = await inst.allocate!(allocCx("k-tok"), { name: "m-tok", spec: {} });
+    expect(alloc.resource.state).toEqual({ kind: "running" });
+    // Probe 0 went out without a token (the read failed), got a 401, re-read the token, retried.
+    expect(probeTokens).toEqual([undefined, "real-tok"]);
+    expect(tokenReads).toBe(2);
+  });
+
+  test("an envd 401 with an unchanged token is a real credential failure and ends the probe at once", async () => {
+    let probes = 0;
+    let tokenReads = 0;
+    const fakeNet = {
+      async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+        if (req.method === "GET" && req.path.startsWith("/operations/")) return jsonResp(404, { message: "not found" });
+        if (req.method === "GET" && (req.path.startsWith("/v2/sandboxes") || req.path === "/sandboxes")) return jsonResp(200, []);
+        if (req.method === "POST" && req.path === "/sandboxes") {
+          return jsonResp(201, { sandboxID: "sb-bad", state: "running", generation: 1, envdAccessToken: "tok" });
+        }
+        if (req.method === "GET" && req.path === "/sandboxes/sb-bad") {
+          tokenReads++;
+          return jsonResp(200, { sandboxID: "sb-bad", state: "running", generation: 1, envdAccessToken: "tok" });
+        }
+        if (req.method === "POST" && req.path === "/process.Process/Start") {
+          probes++;
+          return jsonResp(401, { message: "unauthorized" });
+        }
+        return jsonResp(404, { message: "unhandled" });
+      },
+    } as unknown as Net;
+
+    const app = createE2bProvider({ guestExecReadyPollMs: 5, guestExecReadyTimeoutMs: 5_000 });
+    const inst = await app.spec.configure({}, { instance: INSTANCE, clock, net: fakeNet });
+    const started = Date.now();
+    let failed: unknown;
+    try {
+      await inst.allocate!(allocCx("k-bad"), { name: "m-bad", spec: {} });
+    } catch (err) {
+      failed = err;
+    }
+    expect((failed as Refusal).reason).toBe(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED);
+    expect([probes, tokenReads]).toEqual([1, 1]);
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  test("replay paths that re-read a running sandbox probe it: allocate by key, start when already running, in-place restore", async () => {
+    const probed: string[] = [];
+    let creates = 0;
+    let ready = true;
+    const listed = [
+      { sandboxID: "sb-key", state: "running", generation: 1, metadata: { "sw.instance": INSTANCE, "sw.name": "m-key", "sw.attempt": "k-key" }, envdAccessToken: "tok" },
+      { sandboxID: "sb-run", state: "running", generation: 1, metadata: { "sw.instance": INSTANCE, "sw.name": "m-run" }, envdAccessToken: "tok" },
+      { sandboxID: "sb-old", state: "paused", generation: 1, metadata: { "sw.instance": INSTANCE, "sw.name": "m-inplace" }, envdAccessToken: "tok" },
+    ];
+    const fakeNet = {
+      async http(
+        _dest: string,
+        req: { method: string; path: string; headers?: Record<string, string>; body?: Uint8Array },
+      ): Promise<HttpResponse> {
+        if (req.method === "GET" && req.path.startsWith("/operations/")) return jsonResp(404, { message: "not found" });
+        if (req.method === "GET" && (req.path.startsWith("/v2/sandboxes") || req.path === "/sandboxes")) return jsonResp(200, listed);
+        if (req.method === "DELETE" && req.path === "/sandboxes/sb-old") return jsonResp(204, {});
+        if (req.method === "POST" && req.path === "/sandboxes") {
+          creates++;
+          return jsonResp(201, { sandboxID: "sb-restored", state: "running", generation: 2, envdAccessToken: "tok" });
+        }
+        if (req.method === "POST" && req.path === "/process.Process/Start") {
+          probed.push(req.headers?.["E2b-Sandbox-Id"] ?? "unknown");
+          return ready ? envdResp(0) : envdResp(1, "", "envd not up");
+        }
+        return jsonResp(404, { message: "unhandled" });
+      },
+    } as unknown as Net;
+
+    const app = createE2bProvider({ guestExecReadyPollMs: 5, guestExecReadyTimeoutMs: 60 });
+    const inst = await app.spec.configure({}, { instance: INSTANCE, clock, net: fakeNet });
+
+    // allocate retried with a key whose sandbox the list already shows.
+    const again = await inst.allocate!(allocCx("k-key"), { name: "m-key", spec: {} });
+    expect(again.repeated).toBe(true);
+    expect(probed).toEqual(["sb-key"]);
+    expect(creates).toBe(0);
+
+    // The same retry while the exec channel is down is an unknown outcome, and never a second create.
+    ready = false;
+    let failed: unknown;
+    try {
+      await inst.allocate!(allocCx("k-key"), { name: "m-key", spec: {} });
+    } catch (err) {
+      failed = err;
+    }
+    expect(failed).toBeInstanceOf(OutcomeUnknown);
+    expect(creates).toBe(0);
+    ready = true;
+
+    // start on a sandbox that is already running.
+    probed.length = 0;
+    const started = await inst.start!(startCx("k-run"), { resource: "m-run", generation: 1 });
+    expect(started.changed).toBe(false);
+    expect(probed).toEqual(["sb-run"]);
+
+    // In-place restore reports running too.
+    probed.length = 0;
+    const restored = await inst.restore!(
+      { ...startCx("k-inplace"), capability: "machine.restore.v1" },
+      { capture: `${INSTANCE}::snap-1`, into: { in_place: { resource: "m-inplace", generation: 1 } } },
+    );
+    expect(restored.resource.state).toEqual({ kind: "running" });
+    expect(probed).toEqual(["sb-restored"]);
+  });
 });

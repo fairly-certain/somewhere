@@ -534,9 +534,17 @@ class E2bInstance implements ComputeInstance {
         .withConstraint(broken);
     }
 
+    // Only a failed pre-create list read is tolerated. Everything after the read runs outside
+    // this catch: a sandbox this key already created must never fall through to a second
+    // POST /sandboxes because probing it failed.
+    let listed: E2bSandbox[] | undefined;
     try {
-      const { owned } = await this.listSandboxes(cx.signal);
-      const byKey = owned.find((sb) => readAttempt(sb.metadata) === cx.key);
+      listed = (await this.listSandboxes(cx.signal)).owned;
+    } catch (err) {
+      if (err instanceof Refusal) throw err;
+    }
+    if (listed) {
+      const byKey = listed.find((sb) => readAttempt(sb.metadata) === cx.key);
       if (byKey) {
         const existingName = sandboxForgeName(byKey);
         if (existingName !== name) {
@@ -544,12 +552,11 @@ class E2bInstance implements ComputeInstance {
             .withAction("create")
             .withResource(name);
         }
+        await this.probeIfRunning(byKey, name, cx.signal, "create");
         return { action: "create", resource: sandboxToResource(byKey, this.config.expose_ports, this.defaultMemoryMiB()), repeated: true, native: sanitizeSandboxForReceipt(byKey) };
       }
-      const existing = owned.find((sb) => sandboxForgeName(sb) === name);
+      const existing = listed.find((sb) => sandboxForgeName(sb) === name);
       if (existing) admitVerb("allocate", name, { kind: "listed", state: mapE2bState(existing.state) });
-    } catch (err) {
-      if (err instanceof Refusal) throw err;
     }
 
     const metadata = this.resolveMetadata(cx, name, request);
@@ -586,9 +593,7 @@ class E2bInstance implements ComputeInstance {
       sb.state = sb.state ?? "running";
       this.rememberToken(sb);
       this.rememberAllocation(sb);
-      if (mapE2bState(sb.state).kind === "running") {
-        await this.probeGuestExecReady(sb, name, cx.signal, "create");
-      }
+      await this.probeIfRunning(sb, name, cx.signal, "create");
       return {
         action: "create",
         resource: sandboxToResource(sb, this.config.expose_ports, this.defaultMemoryMiB()),
@@ -663,7 +668,7 @@ class E2bInstance implements ComputeInstance {
     });
     if (res.status === 200 || res.status === 202 || res.status === 204) {
       this.envdTokens.delete(target.sandboxID);
-      this.recentAllocations.forget(targetName);
+      this.recentAllocations.forget(targetName, target.sandboxID);
       this.runningCache.delete(targetName);
       return { action: "delete", resource: sandboxToResource(target, this.config.expose_ports, this.defaultMemoryMiB()), repeated: res.header("idempotent-replayed") === "true", native: sanitizeSandboxForReceipt(target) };
     }
@@ -703,6 +708,7 @@ class E2bInstance implements ComputeInstance {
 
     const desired: "running" | "stopped" = action === "start" ? "running" : "stopped";
     if (curState.kind === desired) {
+      if (action === "start") await this.probeIfRunning(found!, target.resource, cx.signal, "start");
       return { action, resource: sandboxToResource(found!, this.config.expose_ports), changed: false, repeated: false, native: sanitizeSandboxForReceipt(found!) };
     }
 
@@ -747,9 +753,7 @@ class E2bInstance implements ComputeInstance {
         await sleepAbortable(300, cx.signal);
       }
       this.rememberToken(updated);
-      if (action === "start" && mapE2bState(updated.state).kind === "running") {
-        await this.probeGuestExecReady(updated, target.resource, cx.signal, "start");
-      }
+      if (action === "start") await this.probeIfRunning(updated, target.resource, cx.signal, "start");
       return {
         action,
         resource: sandboxToResource(updated, this.config.expose_ports, this.defaultMemoryMiB()),
@@ -866,11 +870,15 @@ class E2bInstance implements ComputeInstance {
   }
 
   /** `GuestExec` over the envd ConnectRPC data plane: runs one `/bin/sh -c` command. */
-  private guestExec(sandboxID: string, accessToken: string | undefined, machineName: string): GuestExec {
+  private guestExec(
+    sandboxID: string,
+    machineName: string,
+    resolveToken: (signal?: AbortSignal) => Promise<string | undefined>,
+  ): GuestExec {
     return async (command, opts) => {
       const ran = await this.execEnvdTransport(
         sandboxID,
-        accessToken,
+        await resolveToken(opts.signal),
         command,
         opts.httpTimeoutMs ?? Math.max(30_000, opts.timeoutSeconds * 1000 + 15_000),
         opts.signal,
@@ -880,18 +888,66 @@ class E2bInstance implements ComputeInstance {
     };
   }
 
-  /** Bounded `/bin/true` readiness probe before reporting `state=running`. */
-  private async probeGuestExecReady(
+  /**
+   * Re-reads a sandbox's envd access token from the control plane, bypassing the cache.
+   * A control-plane 401 is a real credential failure and is thrown as such. Any other
+   * failed read yields no token, or with `strict` is thrown as retryable.
+   */
+  private async refreshEnvdToken(
+    sandboxID: string,
+    action: Action,
+    signal: AbortSignal | undefined,
+    strict: boolean,
+  ): Promise<string | undefined> {
+    this.envdTokens.delete(sandboxID);
+    const res = await this.net.http(DEST_API, { method: "GET", path: `/sandboxes/${encodeURIComponent(sandboxID)}`, signal });
+    if (res.status === 401) {
+      throw mapUpstreamHttpError(res, { provider: "e2b", action, resource: sandboxID, isWrite: false });
+    }
+    if (res.status !== 200) {
+      if (!strict) return undefined;
+      throw new OutcomeUnknown(action, `E2B GET /sandboxes/${sandboxID} returned HTTP ${res.status} while reading the envd access token`);
+    }
+    const sb = parseUpstreamJson<E2bSandbox>(res, { provider: "e2b", action, resource: sandboxID, isWrite: false });
+    this.rememberToken(sb);
+    return sb.envdAccessToken;
+  }
+
+  /**
+   * Bounded `/bin/true` readiness probe before a verb reports `state=running`; a no-op for
+   * any other state.
+   *
+   * The envd token is resolved per probe, not once up front. A write answer can omit it and
+   * a resume can rotate it, so an envd 401 first triggers one control-plane re-read: a new
+   * token is retried, while an unchanged one (or a control-plane 401) is a real credential
+   * failure and ends the wait at once.
+   */
+  private async probeIfRunning(
     sb: E2bSandbox,
     machineName: string,
     signal: AbortSignal | undefined,
     action: Action,
   ): Promise<void> {
-    // Resolve the envd token the way run() does; a failed token read leaves it to the probe.
-    const accessToken =
-      sb.envdAccessToken ?? (await this.getEnvdToken(sb.sandboxID, signal).catch(() => undefined));
+    if (mapE2bState(sb.state).kind !== "running") return;
+    const sandboxID = sb.sandboxID;
+    let token = sb.envdAccessToken ?? this.envdTokens.get(sandboxID);
+    const exec = this.guestExec(sandboxID, machineName, async (probeSignal) => {
+      // An unsecured sandbox has no token: a failed read here just sends the probe without one.
+      if (!token) token = await this.refreshEnvdToken(sandboxID, action, probeSignal, false);
+      return token;
+    });
     await waitForExecReady({
-      exec: this.guestExec(sb.sandboxID, accessToken, machineName),
+      exec: async (command, opts) => {
+        try {
+          return await exec(command, opts);
+        } catch (err) {
+          if (!(err instanceof Refusal) || err.reason !== Reason.SW_PROVIDER_CREDENTIALS_EXPIRED) throw err;
+          const fresh = await this.refreshEnvdToken(sandboxID, action, opts.signal, true);
+          if (!fresh || fresh === token) throw err;
+          token = fresh;
+          throw new OutcomeUnknown(action, `envd access token for ${machineName} was refreshed; retrying the readiness probe`);
+        }
+      },
       resource: machineName,
       action,
       signal,
@@ -945,7 +1001,7 @@ class E2bInstance implements ComputeInstance {
         cmd = `printf '%s' '${b64}' | base64 -d | { ${cmd}; }`;
       } else {
         const staged = await stageStdinVerified({
-          exec: this.guestExec(sandboxID, token, request.machine),
+          exec: this.guestExec(sandboxID, request.machine, async () => token),
           stdin: request.stdin,
           instanceId: this.instanceId,
           key: cx.key,
@@ -953,7 +1009,7 @@ class E2bInstance implements ComputeInstance {
           label: "forge-e2b",
           signal: cx.signal,
           chunkBytes: STAGE_STDIN_CHUNK_BYTES,
-          concurrency: Math.min(DEFAULT_STAGE_STDIN_CONCURRENCY, this.execGuard.maxPerSandbox),
+          concurrency: Math.min(DEFAULT_STAGE_STDIN_CONCURRENCY, this.execGuard.maxParallelPerSandbox),
         });
         if (staged.kind === "not_running") return Ran.notRunning(staged.state);
         cmd = buildStagedStdinRunCommand({
@@ -1076,6 +1132,7 @@ class E2bInstance implements ComputeInstance {
       const byKey = owned.find((sb) => readAttempt(sb.metadata) === cx.key);
       if (byKey) {
         this.inPlaceRestoreDeletes.delete(cx.key);
+        await this.probeIfRunning(byKey, targetName, cx.signal, "restore");
         return {
           action: "restore",
           capture: request.capture,
@@ -1149,6 +1206,7 @@ class E2bInstance implements ComputeInstance {
       targetName = request.into.new.name;
       const byKey = owned.find((sb) => readAttempt(sb.metadata) === cx.key);
       if (byKey) {
+        await this.probeIfRunning(byKey, targetName, cx.signal, "restore");
         return { action: "restore", capture: request.capture, resource: sandboxToResource(byKey, this.config.expose_ports, this.defaultMemoryMiB()), repeated: true, native: sanitizeSandboxForReceipt(byKey) };
       }
       const existing = owned.find((sb) => sandboxForgeName(sb) === targetName);
@@ -1188,12 +1246,9 @@ class E2bInstance implements ComputeInstance {
       if (!preserveId) sb.state = sb.state ?? "running";
       this.rememberToken(sb);
       this.inPlaceRestoreDeletes.delete(cx.key);
-      if (!preserveId) {
-        this.rememberAllocation(sb);
-        if (mapE2bState(sb.state).kind === "running") {
-          await this.probeGuestExecReady(sb, targetName, cx.signal, "restore");
-        }
-      }
+      if (!preserveId) this.rememberAllocation(sb);
+      // An in-place restore reports running too, so it is probed like a restore into a new name.
+      await this.probeIfRunning(sb, targetName, cx.signal, "restore");
       return {
         action: "restore",
         capture: request.capture,
