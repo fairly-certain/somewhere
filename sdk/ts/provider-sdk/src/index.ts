@@ -153,6 +153,7 @@ export {
 export {
   AsyncSemaphore,
   buildStagedFileVerifyCommand,
+  buildStagedScriptRunCommand,
   buildStagedStdinRunCommand,
   DEFAULT_DETACHED_MAX_DRAIN_POLLS,
   DEFAULT_DETACHED_POLL_INTERVAL_MS,
@@ -167,6 +168,7 @@ export {
   DEFAULT_MAX_CONCURRENT_EXEC_PER_SANDBOX,
   DEFAULT_STAGE_STDIN_CHUNK_BYTES,
   DEFAULT_STAGE_STDIN_CONCURRENCY,
+  detachedLaunchCommandBytes,
   EventualConsistencyCache,
   EXEC_READY_PROBE_COMMAND,
   ExecConcurrencyGuard,
@@ -194,6 +196,7 @@ export {
   type StagedFileVerdict,
   type StagedStdin,
   type StagedStdinPaths,
+  type StagedScriptRunCommandOptions,
   type StagedStdinRunCommandOptions,
   type StageStdinVerifiedOptions,
   type VerifyStagedFileOptions,

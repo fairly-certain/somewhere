@@ -6,7 +6,9 @@ import { join } from "node:path";
 import {
   AsyncSemaphore,
   buildStagedFileVerifyCommand,
+  buildStagedScriptRunCommand,
   buildStagedStdinRunCommand,
+  detachedLaunchCommandBytes,
   EventualConsistencyCache,
   ExecConcurrencyGuard,
   OutcomeUnknown,
@@ -992,6 +994,71 @@ describe("verified stdin staging", () => {
   });
 });
 
+describe("staged command script", () => {
+  // 150 000 bytes: more than Linux lets one exec argument carry (128 KiB), so this command
+  // cannot be sent to a guest as a single `sh -c` argument.
+  const big = "a".repeat(150_000);
+  const bigCommand = `printf '%s' '${big}' | wc -c | tr -d ' '; echo "it's stderr" >&2; exit 7`;
+
+  test("a command too large for one exec argument is staged, run by the launcher and removed", async () => {
+    const tmpDir = scratchDir();
+    const calls: ExecCall[] = [];
+    const exec = shExec(calls);
+    expect(await caught(exec(bigCommand, { tag: "inline", timeoutSeconds: 10 }))).toBeInstanceOf(Error);
+
+    const staged = await stageStdinVerified({
+      exec,
+      stdin: Buffer.from(bigCommand),
+      instanceId: "inst",
+      key: "k-script",
+      resource: "m1",
+      label: "forge-boat",
+      tmpDir,
+    });
+    if (staged.kind !== "staged") throw new Error("expected staged");
+    const launcher = buildStagedScriptRunCommand({ remotePath: staged.remotePath, sha256: staged.digest, label: "forge-boat" });
+    expect(Buffer.byteLength(launcher)).toBeLessThan(1024);
+    const ran = await exec(launcher, { tag: "run", timeoutSeconds: 10 });
+    expect(ran).toEqual({ kind: "ran", exitCode: 7, stdout: "150000\n", stderr: "it's stderr\n" });
+    expect(readdirSync(tmpDir)).toEqual([]);
+    // No single command sent to the guest came near the 128 KiB ceiling.
+    for (const call of calls.slice(1)) expect(Buffer.byteLength(call.command)).toBeLessThan(70 * 1024);
+  });
+
+  test("the launcher runs in a subshell, so a wrapper around it still cleans up and keeps the status", async () => {
+    const dir = scratchDir();
+    const script = join(dir, "script");
+    const stdinFile = join(dir, "stdin");
+    writeFileSync(script, "tr a-z A-Z; exit 9");
+    writeFileSync(stdinFile, "fed on stdin\n");
+    const ran = await shExec()(
+      buildStagedStdinRunCommand({
+        remotePath: stdinFile,
+        sha256: sha256Hex(Buffer.from("fed on stdin\n")),
+        command: buildStagedScriptRunCommand({ remotePath: script, sha256: sha256Hex(Buffer.from("tr a-z A-Z; exit 9")), label: "forge-boat" }),
+        label: "forge-boat",
+      }),
+      { tag: "run", timeoutSeconds: 10 },
+    );
+    expect(ran).toEqual({ kind: "ran", exitCode: 9, stdout: "FED ON STDIN\n", stderr: "" });
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
+  test("the launcher refuses a script tampered with after staging, and refuses unsafe inputs", async () => {
+    const dir = scratchDir();
+    const script = join(dir, "script");
+    writeFileSync(script, "echo tampered");
+    const ran = await shExec()(
+      buildStagedScriptRunCommand({ remotePath: script, sha256: sha256Hex(Buffer.from("echo original")), label: "forge-boat" }),
+      { tag: "run", timeoutSeconds: 10 },
+    );
+    expect(ran).toEqual({ kind: "ran", exitCode: 125, stdout: "", stderr: "forge-boat: staged command checksum mismatch\n" });
+    expect(existsSync(script)).toBe(false);
+    expect(() => buildStagedScriptRunCommand({ remotePath: script, sha256: "nothex", label: "forge-boat" })).toThrow(RangeError);
+    expect(() => buildStagedScriptRunCommand({ remotePath: script, sha256: sha256Hex(Buffer.from("x")), label: "bad label'" })).toThrow(RangeError);
+  });
+});
+
 describe("runDetachedWithDrain", () => {
   const base = { instanceId: "inst", resource: "m1", pollIntervalMs: 20 };
 
@@ -1019,6 +1086,32 @@ describe("runDetachedWithDrain", () => {
     expect(calls[0]!.tag).toBe("start");
     expect(calls[calls.length - 1]!.tag).toBe("clean");
     expect(calls.filter((c) => c.tag.startsWith("poll-")).length).toBeGreaterThanOrEqual(8);
+    expect(readdirSync(tmpDir)).toEqual([]);
+  });
+
+  // Fable-6 finding 5: the launch once carried the command twice, so a command over about
+  // 64 KiB overflowed the 128 KiB one exec argument may hold and never started.
+  test("a 100 KiB command launches as one sh -c argument, because the launch carries it once", async () => {
+    const tmpDir = scratchDir();
+    const io = collector();
+    const calls: ExecCall[] = [];
+    const filler = "b".repeat(100_000);
+    const command = `printf '%s' '${filler}' | wc -c | tr -d ' '; exit 4`;
+    const result = await runDetachedWithDrain({
+      ...base,
+      exec: shExec(calls),
+      key: "k-big-launch",
+      tmpDir,
+      timeoutMs: 20_000,
+      output: io.writer,
+      command,
+    });
+    expect(result).toEqual({ kind: "exited", status: 4 });
+    expect(io.out()).toBe("100000\n");
+    const launch = calls[0]!.command;
+    expect(launch.split(filler).length - 1).toBe(1);
+    expect(Buffer.byteLength(launch)).toBe(detachedLaunchCommandBytes(command, tmpDir));
+    expect(Buffer.byteLength(launch)).toBeLessThan(128 * 1024);
     expect(readdirSync(tmpDir)).toEqual([]);
   });
 

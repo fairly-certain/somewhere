@@ -821,6 +821,38 @@ export function buildStagedStdinRunCommand(options: StagedStdinRunCommandOptions
   );
 }
 
+export interface StagedScriptRunCommandOptions {
+  /** Guest path of the verified staged script. */
+  remotePath: string;
+  /** Lowercase hex SHA-256 the script had when staged. */
+  sha256: string;
+  /** Prefix of guest-side diagnostics, e.g. `forge-boat`. */
+  label: string;
+}
+
+/**
+ * Builds the short command that runs a shell command staged as a file, for a command too
+ * large to send in one request. Stage the command text with {@link stageStdinVerified}.
+ *
+ * The launcher re-checks the digest (exit 125 and removal on a mismatch), reads the script,
+ * removes the file and then `eval`s the text, so no file is left behind however the command
+ * ends. It runs in a subshell of the shell that would have run the command inline: the
+ * command behaves the same, and neither its `exit` nor the launcher's ends a wrapper around
+ * it (such as {@link buildStagedStdinRunCommand}) before that wrapper's own cleanup.
+ */
+export function buildStagedScriptRunCommand(options: StagedScriptRunCommandOptions): string {
+  assertSha256Hex(options.sha256);
+  assertShellSafeLabel(options.label);
+  return (
+    `(__sw_t=${shellQuote(options.remotePath)}; ` +
+    `if command -v sha256sum >/dev/null 2>&1; then __sw_got=$(sha256sum "$__sw_t" | awk '{print $1}'); ` +
+    `else __sw_got=$(shasum -a 256 "$__sw_t" | awk '{print $1}'); fi; ` +
+    `if [ "$__sw_got" != '${options.sha256}' ]; then rm -f "$__sw_t"; echo "${options.label}: staged command checksum mismatch" >&2; exit 125; fi; ` +
+    `__sw_c=$(cat "$__sw_t") || { rm -f "$__sw_t"; echo "${options.label}: staged command unreadable" >&2; exit 125; }; ` +
+    `rm -f "$__sw_t"; eval "$__sw_c")`
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Detached exec with output draining
 // ---------------------------------------------------------------------------
@@ -854,6 +886,37 @@ export interface RunDetachedWithDrainOptions {
   tmpDir?: string;
 }
 
+function detachedJobDir(keyHash: string, tmpDir: string = DEFAULT_GUEST_TMP_DIR): string {
+  return `${guestTmpDir(tmpDir)}/forge-job-${keyHash}`;
+}
+
+/** The launch step of {@link runDetachedWithDrain}; `qDir` is the shell-quoted job directory. */
+function buildDetachedLaunchCommand(qDir: string, command: string): string {
+  // The runner records its own pid with an atomic rename. A plain `>pid` redirect truncates
+  // the file first, and a poll that read it in that window saw an empty pid, failed
+  // `kill -0 ""` and reported a live job as dead.
+  const runnerScript = `printf '%s' "$$" >${qDir}/pid.tmp && mv ${qDir}/pid.tmp ${qDir}/pid; set +e; (${command}) >${qDir}/out 2>${qDir}/err; rc=$?; printf '%s' "$rc" >${qDir}/rc.tmp && mv ${qDir}/rc.tmp ${qDir}/rc`;
+  // The runner is written to a file once, by the `printf` builtin, and run from there. It was
+  // once passed as a `sh -c` argument in both setsid branches, so the launch carried the
+  // command twice: a command over about 64 KiB then overflowed the 128 KiB Linux allows one
+  // exec argument, on a provider that runs the launch itself as a single `sh -c` argument.
+  return (
+    `set -e; rm -rf ${qDir}; mkdir -p ${qDir}; : >${qDir}/out; : >${qDir}/err; ` +
+    `printf '%s' ${shellQuote(runnerScript)} >${qDir}/run; ` +
+    `if command -v setsid >/dev/null 2>&1; then nohup setsid sh ${qDir}/run </dev/null >/dev/null 2>&1 & ` +
+    `else nohup sh ${qDir}/run </dev/null >/dev/null 2>&1 & fi; echo $! >${qDir}/pid`
+  );
+}
+
+/**
+ * UTF-8 bytes of the launch command {@link runDetachedWithDrain} sends for `command`: the
+ * largest single command of a detached run. A provider with a ceiling on one command
+ * compares this with it before choosing the detached path.
+ */
+export function detachedLaunchCommandBytes(command: string, tmpDir?: string): number {
+  return Buffer.byteLength(buildDetachedLaunchCommand(shellQuote(detachedJobDir("0".repeat(16), tmpDir)), command));
+}
+
 /**
  * Runs a command detached in the guest (`nohup` + `setsid`) and streams its output
  * by polling, for execs that outlive one upstream request.
@@ -879,16 +942,9 @@ export async function runDetachedWithDrain(options: RunDetachedWithDrainOptions)
     .update(`${options.instanceId}\0${options.key}\0${nonce}`)
     .digest("hex")
     .slice(0, 16);
-  const qDir = shellQuote(`${guestTmpDir(options.tmpDir ?? DEFAULT_GUEST_TMP_DIR)}/forge-job-${keyHash}`);
+  const qDir = shellQuote(detachedJobDir(keyHash, options.tmpDir));
   const cleanupExtra = (options.cleanupPaths ?? []).map((p) => ` rm -f ${shellQuote(p)};`).join("");
-  // The runner records its own pid with an atomic rename. A plain `>pid` redirect truncates
-  // the file first, and a poll that read it in that window saw an empty pid, failed
-  // `kill -0 ""` and reported a live job as dead.
-  const runnerScript = `printf '%s' "$$" >${qDir}/pid.tmp && mv ${qDir}/pid.tmp ${qDir}/pid; set +e; (${command}) >${qDir}/out 2>${qDir}/err; rc=$?; printf '%s' "$rc" >${qDir}/rc.tmp && mv ${qDir}/rc.tmp ${qDir}/rc`;
-  const startCmd =
-    `set -e; rm -rf ${qDir}; mkdir -p ${qDir}; : >${qDir}/out; : >${qDir}/err; ` +
-    `if command -v setsid >/dev/null 2>&1; then nohup setsid sh -c ${shellQuote(runnerScript)} </dev/null >/dev/null 2>&1 & ` +
-    `else nohup sh -c ${shellQuote(runnerScript)} </dev/null >/dev/null 2>&1 & fi; echo $! >${qDir}/pid`;
+  const startCmd = buildDetachedLaunchCommand(qDir, command);
 
   // Already cancelled: launch nothing, so there is nothing to clean up.
   if (signal?.aborted) throw new OutcomeUnknown("exec", `command cancelled on ${resource} before it was launched`);

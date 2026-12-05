@@ -32,7 +32,8 @@ A cloud provider that serves `run` should build on the shared primitives in `src
 | `ExecConcurrencyGuard` (built on `AsyncSemaphore`) | Bound in-flight guest execs per sandbox and per instance. A saturated exec is refused with `SW_PROVIDER_RATE_LIMITED` after a bounded wait; it never queues without limit. |
 | `waitForExecReady` | Probe the guest exec channel with `/bin/true` before `allocate`, `start` or `restore` reports `state=running`. |
 | `stageStdinVerified`, `verifyStagedFile`, `buildStagedStdinRunCommand` | Stage large stdin as chunks, check its size (`wc -c`) and SHA-256 (`sha256sum`, else `shasum -a 256`), and remove it on a mismatch. |
-| `runDetachedWithDrain` | Run a command that outlives one upstream request, drain its output after it exits, and kill its process group on a timeout. |
+| `buildStagedScriptRunCommand` | Run a command too large to send in one request: stage its text with `stageStdinVerified`, then send this short launcher, which checks the digest, removes the file and `eval`s the text in a subshell. |
+| `runDetachedWithDrain`, `detachedLaunchCommandBytes` | Run a command that outlives one upstream request, drain its output after it exits, and kill its process group on a timeout. The launch carries the command once; `detachedLaunchCommandBytes` gives its size, for a provider with a ceiling on one command. |
 | `EventualConsistencyCache` | Read a just-written sandbox directly by its cached id when the list endpoint has not caught up, and re-apply its cached labels. |
 
 Rules that keep them safe:
