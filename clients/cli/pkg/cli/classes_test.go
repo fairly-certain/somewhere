@@ -121,6 +121,7 @@ var commandClasses = map[string]commandClass{
 	"fs read":                             classDaemon,
 	"fs run":                              classDaemon,
 	"fs search":                           classDaemon,
+	"fs sync":                             classDaemon,
 	"fs write":                            classDaemon,
 	"gateway start":                       classDaemon,
 	"gateway status":                      classDaemon,

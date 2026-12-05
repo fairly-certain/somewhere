@@ -1,0 +1,687 @@
+package cli
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/base64"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
+	"github.com/spf13/cobra"
+)
+
+// fsSyncMaxRawBytes caps the summed size of the regular files one `sw fs sync`
+// call reads and the size of the .tar.gz it holds in memory. A tree above the
+// cap fails with SW_FS_SYNC_TOO_LARGE before anything is sent. It is a var
+// only so tests can lower it.
+var fsSyncMaxRawBytes int64 = 256 << 20
+
+// fsSyncGuestTempDir is the guest directory that holds the uploaded archive on
+// the large (chunked) path. The path is passed to the guest literally, so it
+// must be absolute. It is a var only so tests can point it at a temp dir.
+var fsSyncGuestTempDir = "/tmp"
+
+const (
+	// guestSyncToolMissingExitCode is returned by the guest sync script when
+	// `tar` or `gzip` is missing from the guest PATH.
+	guestSyncToolMissingExitCode = 68
+
+	// guestSyncPartialExitCode is returned when installing the staged tree
+	// over an existing guest directory failed part way, so the target may be
+	// partially updated.
+	guestSyncPartialExitCode = 69
+
+	fsSyncArg0 = "forge-fs-sync"
+)
+
+// fsSyncOverlayScript defines sw_overlay SRC DST, which moves every entry of
+// the staged tree SRC into the existing directory DST.
+//
+// Guarantee: every regular file and symlink is installed with one rename(2)
+// from a staging directory inside DST, so a reader sees either the old or the
+// new version of a file, never a half-written one, as long as DST and its
+// subdirectories are one filesystem (mv falls back to a copy across mount
+// points). The tree as a whole is NOT replaced atomically: readers can see a
+// mix of old and new files while the overlay runs, and a failure part way
+// leaves that mix behind. A staged directory whose guest counterpart is missing
+// is renamed into place whole. Existing guest directories keep their own mode.
+// A real guest directory in the place of a staged file or symlink is an error;
+// a guest file or symlink in the place of a staged directory is replaced.
+// mv onto a symlink that resolves to a directory would move into that
+// directory, so such a symlink is removed first.
+const fsSyncOverlayScript = `sw_overlay() {
+  for sw_e in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    if [ ! -e "$sw_e" ] && [ ! -L "$sw_e" ]; then continue; fi
+    sw_d="$2/${sw_e##*/}"
+    if [ -d "$sw_e" ] && [ ! -L "$sw_e" ]; then
+      if [ -d "$sw_d" ] && [ ! -L "$sw_d" ]; then
+        sw_overlay "$sw_e" "$sw_d" || return 1
+      else
+        if [ -e "$sw_d" ] || [ -L "$sw_d" ]; then rm -f "$sw_d" || return 1; fi
+        mv "$sw_e" "$sw_d" || return 1
+      fi
+    elif [ -d "$sw_d" ] && [ ! -L "$sw_d" ]; then
+      echo "sw fs sync: cannot replace directory $sw_d with a non-directory" >&2
+      return 1
+    else
+      if [ -L "$sw_d" ] && [ -d "$sw_d" ]; then rm -f "$sw_d" || return 1; fi
+      mv -f "$sw_e" "$sw_d" || return 1
+    fi
+  done
+}
+`
+
+// fsSyncGuestScript returns the POSIX sh script that verifies, extracts and
+// installs a sync archive. Every host value arrives as a positional argument:
+//
+//	$1 guest dir as given (~ and ~/ expand to $HOME; relative paths resolve
+//	   against the exec dir)
+//	$2 nonce
+//	$3 "-" to read the base64 archive from stdin and verify it, or the path of
+//	   an archive already uploaded and verified by uploadVerifiedFileViaDaemonExec
+//	$4 expected archive byte count (stdin mode)
+//	$5 expected archive SHA-256 (stdin mode)
+//
+// Nothing that exists under the target changes until the archive is verified
+// and fully extracted into staging. The script works with GNU tar, busybox tar
+// and bsdtar: gzip runs as a separate process, `-o` skips restoring ownership
+// in all three, and extraction runs under umask 0 so GNU tar and bsdtar keep
+// the archived permission bits without `-p`, which busybox does not accept.
+func fsSyncGuestScript() string {
+	return "set -e\n" +
+		guestTargetPrefix(false) + "\n" +
+		`nonce="$2"
+case "$target" in -*) target="./$target" ;; esac
+if [ "$3" = - ]; then archive="${TMPDIR:-/tmp}/.sw-sync-$nonce.tar.gz"; else archive="$3"; fi
+stage=""
+sw_cleanup() {
+  rm -f "$archive" "$archive.ok" || :
+  if [ -n "$stage" ]; then rm -rf "$stage" || echo "sw fs sync: warning: could not remove staging $stage" >&2; fi
+}
+trap sw_cleanup EXIT
+trap 'exit 1' HUP INT TERM
+for sw_tool in tar gzip; do
+  if ! command -v "$sw_tool" >/dev/null 2>&1; then
+    if [ "$3" = - ]; then cat >/dev/null; fi
+    echo "sw fs sync: $sw_tool is not installed in the guest; $target was not modified" >&2
+    exit 68
+  fi
+done
+if [ "$3" = - ]; then
+  if ! base64 -d > "$archive"; then echo "sw fs sync: archive mismatch: base64 decode failed; $target was not modified" >&2; exit 65; fi
+  got_bytes=$(wc -c < "$archive" | tr -d '[:space:]')
+  if [ "$got_bytes" != "$4" ]; then echo "sw fs sync: archive byte count mismatch: got $got_bytes want $4; $target was not modified" >&2; exit 65; fi
+  tmp="$archive"
+  ` + guestSHA256Snippet + `
+  if [ "$got_sha" != "$5" ]; then echo "sw fs sync: archive sha256 mismatch: got $got_sha want $5; $target was not modified" >&2; exit 65; fi
+fi
+` + fsSyncOverlayScript + `if [ -d "$target" ]; then
+  merge=1
+  sw_s="$target/.sw-sync.$nonce"
+else
+  if [ -e "$target" ] || [ -L "$target" ]; then echo "sw fs sync: $target exists and is not a directory; it was not modified" >&2; exit 1; fi
+  merge=0
+  mkdir -p "$(dirname "$target")"
+  sw_s="$target.sw-sync.$nonce"
+fi
+mkdir "$sw_s"
+stage="$sw_s"
+if ! { gzip -dc < "$archive" && : > "$archive.ok"; } | (umask 0 && exec tar -x -o -f - -C "$stage"); then
+  echo "sw fs sync: extracting into staging failed; existing files under $target were not modified" >&2
+  exit 1
+fi
+if [ ! -f "$archive.ok" ]; then echo "sw fs sync: gzip decompression failed; existing files under $target were not modified" >&2; exit 1; fi
+if [ "$merge" = 0 ]; then
+  if [ -e "$target" ] || [ -L "$target" ]; then echo "sw fs sync: $target appeared during the sync; it was not modified" >&2; exit 1; fi
+  mv "$stage" "$target"
+  stage=""
+elif ! sw_overlay "$stage" "$target"; then
+  echo "sw fs sync: overlay into $target failed; the target may be partially updated" >&2
+  exit 69
+fi
+exit 0
+`
+}
+
+// fsSyncCleanupScript removes the uploaded archive and any staging directory
+// left by an interrupted sync. $1 guest dir, $2 archive path, $3 nonce.
+func fsSyncCleanupScript() string {
+	return guestTargetPrefix(false) +
+		`case "$target" in -*) target="./$target" ;; esac; ` +
+		`rm -f "$2" "$2.ok"; rm -rf "$target/.sw-sync.$3" "$target.sw-sync.$3"`
+}
+
+type fsSyncEntry struct {
+	Rel     string // slash-separated path inside the guest dir
+	Source  string // host path
+	Origin  string // CLI source argument that contributed the entry
+	Mode    fs.FileMode
+	Size    int64
+	ModTime time.Time
+	Link    string
+}
+
+func (e fsSyncEntry) kind() string {
+	switch {
+	case e.Mode.IsDir():
+		return "dir"
+	case e.Mode&fs.ModeSymlink != 0:
+		return "symlink"
+	default:
+		return "file"
+	}
+}
+
+type fsSyncDryRunEntry struct {
+	Path string `json:"path" yaml:"path"`
+	Type string `json:"type" yaml:"type"`
+	Size int64  `json:"size" yaml:"size"`
+}
+
+type fsSyncRecord struct {
+	Machine      string              `json:"machine" yaml:"machine"`
+	Path         string              `json:"path" yaml:"path"`
+	Repo         string              `json:"repo,omitempty" yaml:"repo,omitempty"`
+	Files        int                 `json:"files" yaml:"files"`
+	Dirs         int                 `json:"dirs" yaml:"dirs"`
+	Symlinks     int                 `json:"symlinks,omitempty" yaml:"symlinks,omitempty"`
+	Bytes        int64               `json:"bytes" yaml:"bytes"`
+	ArchiveBytes int                 `json:"archive_bytes" yaml:"archive_bytes"`
+	SHA256       string              `json:"sha256" yaml:"sha256"`
+	Chunks       int                 `json:"chunks" yaml:"chunks"`
+	GuestCalls   int                 `json:"guest_calls" yaml:"guest_calls"`
+	ElapsedMS    int64               `json:"elapsed_ms" yaml:"elapsed_ms"`
+	DryRun       bool                `json:"dry_run,omitempty" yaml:"dry_run,omitempty"`
+	Entries      []fsSyncDryRunEntry `json:"entries,omitempty" yaml:"entries,omitempty"`
+}
+
+func newFSSyncCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	var repoName, rootDir string
+	var excludes []string
+	var timeoutSeconds int
+	var dryRun bool
+	command := &cobra.Command{
+		Use:   "sync <machine> <local-path>... <guest-dir>",
+		Short: "Upload local files and directories into a guest directory in one call; adds and replaces files, never deletes",
+		Long: "Packs the local sources into one verified tar.gz and installs it into <guest-dir> on a running machine, " +
+			"usually in a single machine.exec.v1 call instead of one sw fs write per file.\n\n" +
+			"A directory source contributes its contents (like rsync dir/ guest-dir/); a file source lands at " +
+			"<guest-dir>/<basename>. Two sources that produce the same file path are refused; directories they share merge. " +
+			"Symlinks are copied as symlinks, empty directories are kept, permission bits and modification times are " +
+			"preserved, ownership is not. Sockets, devices and FIFOs are refused.\n\n" +
+			"Files are added or replaced; guest files that are absent locally are NOT deleted.\n\n" +
+			"Each file is replaced by a rename, so readers never see a half-written file, but the directory as a whole " +
+			"is not updated atomically and a failure part way can leave it partially updated (a guest dir that did not " +
+			"exist appears in one rename).\n\n" +
+			"<guest-dir> may be absolute, ~ or ~/..., or relative to --repo/--root (as with sw fs write); it is " +
+			"created if missing. Archives over 512 KiB are uploaded in verified chunks first.",
+		Example: "  sw fs sync my-vm ./src ./package.json ~/app\n" +
+			"  sw fs sync my-vm ./fixtures tests/fixtures --repo api --exclude '*.log'\n" +
+			"  sw fs sync my-vm ./dist /srv/www --dry-run",
+		Args: cobra.MinimumNArgs(3),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			start := time.Now()
+			if cmd.Flags().Changed("timeout") && (timeoutSeconds < 1 || timeoutSeconds > maxMachineCPTimeoutSeconds) {
+				return clierror.New("SW_FS_SYNC_INVALID",
+					fmt.Sprintf("--timeout %d must be between 1 and %d seconds", timeoutSeconds, maxMachineCPTimeoutSeconds))
+			}
+			dir, resolvedRepo, _, err := resolveFSScope(repoName, rootDir)
+			if err != nil {
+				return err
+			}
+			machineArg := args[0]
+			sources := args[1 : len(args)-1]
+			guestDir, err := normalizeFSSyncGuestDir(args[len(args)-1])
+			if err != nil {
+				return err
+			}
+			for _, pattern := range excludes {
+				if _, matchErr := path.Match(pattern, "x"); matchErr != nil {
+					return clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("invalid --exclude pattern %q", pattern)).WithCause(matchErr)
+				}
+			}
+			entries, err := collectFSSyncEntries(sources, excludes)
+			if err != nil {
+				return err
+			}
+			archive, err := buildFSSyncArchive(entries)
+			if err != nil {
+				return err
+			}
+			rec := fsSyncRecord{
+				Machine:      machineArg,
+				Path:         args[len(args)-1],
+				Repo:         resolvedRepo,
+				ArchiveBytes: len(archive),
+				SHA256:       sha256HexBytes(archive),
+			}
+			for _, e := range entries {
+				switch e.kind() {
+				case "dir":
+					rec.Dirs++
+				case "symlink":
+					rec.Symlinks++
+				default:
+					rec.Files++
+					rec.Bytes += e.Size
+				}
+			}
+			if dryRun {
+				rec.DryRun = true
+				rec.Entries = make([]fsSyncDryRunEntry, 0, len(entries))
+				for _, e := range entries {
+					rec.Entries = append(rec.Entries, fsSyncDryRunEntry{Path: e.Rel, Type: e.kind(), Size: e.Size})
+				}
+				rec.ElapsedMS = time.Since(start).Milliseconds()
+				return writeFSSync(cmd, options, rec)
+			}
+
+			access, err := daemon.open(cmd)
+			if err != nil {
+				return err
+			}
+			res, err := sendFSSyncArchive(cmd.Context(), access, fsSyncSend{
+				Machine:        machineArg,
+				Dir:            dir,
+				LocalHost:      localHostName(options.config),
+				GuestDir:       guestDir,
+				Archive:        archive,
+				SHA256:         rec.SHA256,
+				TimeoutSeconds: resolveMachineCPTimeout(timeoutSeconds),
+			})
+			if err != nil {
+				return err
+			}
+			rec.Machine = cmpOr(res.Machine, machineArg)
+			rec.Chunks = res.Chunks
+			rec.GuestCalls = res.GuestCalls
+			rec.ElapsedMS = time.Since(start).Milliseconds()
+			return writeFSSync(cmd, options, rec)
+		},
+	}
+	command.Flags().StringVar(&repoName, "repo", "", "Resolve a relative <guest-dir> inside a manifest repository or a relative path under ~/stack")
+	command.Flags().StringVar(&rootDir, "root", "", "Resolve a relative <guest-dir> inside a directory under ~ (e.g. ~/work or eval-bench/turn8)")
+	command.Flags().StringArrayVar(&excludes, "exclude", nil, "Skip entries whose relative path or basename matches this glob (repeatable)")
+	command.Flags().IntVar(&timeoutSeconds, "timeout", 0, fmt.Sprintf("Per-call guest timeout in seconds (default %d)", defaultMachineCPTimeoutSeconds))
+	command.Flags().BoolVar(&dryRun, "dry-run", false, "Print the files and sizes that would be sent without contacting the machine")
+	return command
+}
+
+// normalizeFSSyncGuestDir rejects empty or control-character guest dirs and
+// strips trailing slashes (keeping "/"), so the staging sibling
+// "<dir>.sw-sync.<nonce>" never lands inside the target by accident.
+func normalizeFSSyncGuestDir(raw string) (string, error) {
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return "", clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("invalid <guest-dir> %q: control characters are not allowed", raw))
+		}
+	}
+	if strings.TrimSpace(raw) == "" {
+		return "", clierror.New("SW_FS_SYNC_INVALID", "<guest-dir> must not be empty")
+	}
+	trimmed := strings.TrimRight(raw, "/")
+	if trimmed == "" {
+		return "/", nil
+	}
+	return trimmed, nil
+}
+
+func fsSyncExcluded(rel string, excludes []string) bool {
+	base := path.Base(rel)
+	for _, pattern := range excludes {
+		if ok, _ := path.Match(pattern, rel); ok {
+			return true
+		}
+		if ok, _ := path.Match(pattern, base); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func validFSSyncRel(rel string) bool {
+	if rel == "" || strings.HasPrefix(rel, "/") || strings.ContainsRune(rel, 0) {
+		return false
+	}
+	for part := range strings.SplitSeq(rel, "/") {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// collectFSSyncEntries walks the sources without following symlinks and returns
+// the entries sorted by relative path. A directory source contributes its
+// contents; a file or symlink source contributes its basename.
+func collectFSSyncEntries(sources, excludes []string) ([]fsSyncEntry, error) {
+	byRel := map[string]fsSyncEntry{}
+	var total int64
+	add := func(origin, source, rel string, info fs.FileInfo) error {
+		if !validFSSyncRel(rel) {
+			return clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("cannot sync %q: invalid relative path %q", source, rel))
+		}
+		mode := info.Mode()
+		entry := fsSyncEntry{Rel: rel, Source: source, Origin: origin, Mode: mode, ModTime: info.ModTime()}
+		switch {
+		case mode.IsDir():
+		case mode.IsRegular():
+			entry.Size = info.Size()
+		case mode&fs.ModeSymlink != 0:
+			link, err := os.Readlink(source)
+			if err != nil {
+				return clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("cannot read symlink %q", source)).WithCause(err)
+			}
+			entry.Link = link
+		default:
+			return clierror.New("SW_FS_SYNC_INVALID",
+				fmt.Sprintf("cannot sync %q: unsupported file type %s (only files, directories and symlinks)", source, mode.Type()))
+		}
+		if prev, ok := byRel[rel]; ok {
+			if prev.Mode.IsDir() && mode.IsDir() {
+				return nil
+			}
+			return clierror.New("SW_FS_SYNC_INVALID",
+				fmt.Sprintf("sources %q and %q both produce %q in the guest dir", prev.Origin, origin, rel)).
+				WithHint("Sync them to different guest dirs or exclude one with --exclude.")
+		}
+		total += entry.Size
+		if total > fsSyncMaxRawBytes {
+			return clierror.New("SW_FS_SYNC_TOO_LARGE",
+				fmt.Sprintf("sources exceed the %d-byte sync limit", fsSyncMaxRawBytes)).
+				WithHint("Exclude large files with --exclude, or copy them with sw machine cp.")
+		}
+		byRel[rel] = entry
+		return nil
+	}
+	for _, src := range sources {
+		info, err := os.Lstat(src)
+		if err != nil {
+			return nil, clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("cannot read source %q", src)).WithCause(err)
+		}
+		if !info.IsDir() {
+			rel := filepath.Base(src)
+			if fsSyncExcluded(rel, excludes) {
+				continue
+			}
+			if err := add(src, src, rel, info); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		walkErr := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("cannot read %q", p)).WithCause(err)
+			}
+			if p == src {
+				return nil
+			}
+			rel, relErr := filepath.Rel(src, p)
+			if relErr != nil {
+				return clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("cannot sync %q", p)).WithCause(relErr)
+			}
+			rel = filepath.ToSlash(rel)
+			if fsSyncExcluded(rel, excludes) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			entryInfo, infoErr := d.Info()
+			if infoErr != nil {
+				return clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("cannot read %q", p)).WithCause(infoErr)
+			}
+			return add(src, p, rel, entryInfo)
+		})
+		if walkErr != nil {
+			return nil, walkErr
+		}
+	}
+	entries := make([]fsSyncEntry, 0, len(byRel))
+	for _, e := range byRel {
+		entries = append(entries, e)
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Rel < entries[j].Rel })
+	return entries, nil
+}
+
+// buildFSSyncArchive writes a deterministic tar.gz: entries in the given
+// (sorted) order, permission bits and whole-second mtimes kept, ownership
+// zeroed, no gzip name or timestamp.
+func buildFSSyncArchive(entries []fsSyncEntry) ([]byte, error) {
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, gzip.DefaultCompression)
+	if err != nil {
+		return nil, err
+	}
+	tw := tar.NewWriter(zw)
+	for _, e := range entries {
+		hdr := &tar.Header{
+			Name:    e.Rel,
+			Mode:    int64(e.Mode.Perm()),
+			ModTime: e.ModTime.Truncate(time.Second),
+		}
+		switch e.kind() {
+		case "dir":
+			hdr.Typeflag = tar.TypeDir
+			hdr.Name += "/"
+		case "symlink":
+			hdr.Typeflag = tar.TypeSymlink
+			hdr.Linkname = e.Link
+		default:
+			hdr.Typeflag = tar.TypeReg
+			hdr.Size = e.Size
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return nil, clierror.New("SW_FS_SYNC_FAILED", fmt.Sprintf("cannot archive %q", e.Source)).WithCause(err)
+		}
+		if hdr.Typeflag == tar.TypeReg {
+			if err := copyFSSyncFile(tw, e); err != nil {
+				return nil, err
+			}
+		}
+		if int64(buf.Len()) > fsSyncMaxRawBytes {
+			return nil, clierror.New("SW_FS_SYNC_TOO_LARGE", fmt.Sprintf("archive exceeds the %d-byte sync limit", fsSyncMaxRawBytes))
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return nil, clierror.New("SW_FS_SYNC_FAILED", "cannot finish archive").WithCause(err)
+	}
+	if err := zw.Close(); err != nil {
+		return nil, clierror.New("SW_FS_SYNC_FAILED", "cannot finish archive").WithCause(err)
+	}
+	if int64(buf.Len()) > fsSyncMaxRawBytes {
+		return nil, clierror.New("SW_FS_SYNC_TOO_LARGE", fmt.Sprintf("archive exceeds the %d-byte sync limit", fsSyncMaxRawBytes))
+	}
+	return buf.Bytes(), nil
+}
+
+func copyFSSyncFile(w io.Writer, e fsSyncEntry) error {
+	f, err := os.Open(e.Source) // #nosec G304 -- user-selected local sync source
+	if err != nil {
+		return clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("cannot read %q", e.Source)).WithCause(err)
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("cannot read %q", e.Source)).WithCause(err)
+	}
+	if !info.Mode().IsRegular() || info.Size() != e.Size {
+		return clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("%q changed while it was being read; run sw fs sync again", e.Source))
+	}
+	if _, err := io.CopyN(w, f, e.Size); err != nil {
+		return clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("cannot read %q", e.Source)).WithCause(err)
+	}
+	return nil
+}
+
+type fsSyncSend struct {
+	Machine        string
+	Dir            string
+	LocalHost      string
+	GuestDir       string
+	Archive        []byte
+	SHA256         string
+	TimeoutSeconds int
+}
+
+type fsSyncSendResult struct {
+	Machine    string
+	Chunks     int
+	GuestCalls int
+}
+
+// sendFSSyncArchive installs the archive in one guest call when it fits a
+// single exec payload, or uploads it with uploadVerifiedFileViaDaemonExec and
+// then extracts it in one more call.
+func sendFSSyncArchive(ctx context.Context, access daemonAccess, req fsSyncSend) (fsSyncSendResult, error) {
+	nonce := randomUploadNonce()
+	script := fsSyncGuestScript()
+	chunkSize := fsWriteChunkBytes
+	if chunkSize <= 0 {
+		chunkSize = 512 * 1024
+	}
+
+	if len(req.Archive) <= chunkSize {
+		encoded := base64.StdEncoding.EncodeToString(req.Archive)
+		execReq := daemonExecRequest{
+			Machine:        req.Machine,
+			Argv:           []string{"sh", "-c", script, fsSyncArg0, req.GuestDir, nonce, "-", strconv.Itoa(len(req.Archive)), req.SHA256},
+			Dir:            req.Dir,
+			TimeoutSeconds: req.TimeoutSeconds,
+			LocalHost:      req.LocalHost,
+		}
+		if len(encoded) > maxInlineIntentPayload {
+			execReq.Stream = true
+			execReq.StdinReader = strings.NewReader(encoded)
+		} else {
+			execReq.Stdin = encoded
+		}
+		res, err := runDaemonExec(ctx, access, execReq)
+		if err != nil {
+			return fsSyncSendResult{}, err
+		}
+		if res.Status != 0 {
+			return fsSyncSendResult{}, classifyFSSyncError(req.GuestDir, res.Status, res.Stderr)
+		}
+		return fsSyncSendResult{Machine: res.Machine, Chunks: 1, GuestCalls: 1}, nil
+	}
+
+	guestArchive := path.Join(fsSyncGuestTempDir, ".sw-sync-"+nonce+".tar.gz")
+	cleanup := func(machine string) {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _ = runDaemonExec(cleanCtx, access, daemonExecRequest{
+			Machine:        machine,
+			Argv:           []string{"sh", "-c", fsSyncCleanupScript(), fsSyncArg0, req.GuestDir, guestArchive, nonce},
+			Dir:            req.Dir,
+			TimeoutSeconds: 10,
+			LocalHost:      req.LocalHost,
+		})
+	}
+	up, err := uploadVerifiedFileViaDaemonExec(ctx, access, verifiedUploadRequest{
+		Machine:        req.Machine,
+		Dir:            req.Dir,
+		LocalHost:      req.LocalHost,
+		TargetPath:     guestArchive,
+		Mode:           "0600",
+		Data:           req.Archive,
+		TimeoutSeconds: req.TimeoutSeconds,
+		Arg0:           fsSyncArg0,
+		FailCode:       "SW_FS_SYNC_FAILED",
+		MismatchCode:   "SW_FS_SYNC_MISMATCH",
+	})
+	if err != nil {
+		cleanup(req.Machine)
+		return fsSyncSendResult{}, err
+	}
+	machine := cmpOr(up.Machine, req.Machine)
+	uploadCalls := up.Chunks
+	if up.Chunks > 1 {
+		uploadCalls++ // finalize
+	}
+	res, err := runDaemonExec(ctx, access, daemonExecRequest{
+		Machine:        machine,
+		Argv:           []string{"sh", "-c", script, fsSyncArg0, req.GuestDir, nonce, guestArchive, "", ""},
+		Dir:            req.Dir,
+		TimeoutSeconds: req.TimeoutSeconds,
+		LocalHost:      req.LocalHost,
+	})
+	if err != nil {
+		cleanup(machine)
+		return fsSyncSendResult{}, err
+	}
+	if res.Status != 0 {
+		// The guest script's EXIT trap already removed the archive and staging.
+		return fsSyncSendResult{}, classifyFSSyncError(req.GuestDir, res.Status, res.Stderr)
+	}
+	return fsSyncSendResult{Machine: cmpOr(res.Machine, machine), Chunks: up.Chunks, GuestCalls: uploadCalls + 1}, nil
+}
+
+func classifyFSSyncError(guestDir string, status int, stderr string) error {
+	exitCode := status
+	if exitCode <= 0 {
+		exitCode = 1
+	}
+	msg := strings.TrimSpace(stderr)
+	if msg == "" {
+		msg = fmt.Sprintf("cannot sync into %q (exit %d)", guestDir, exitCode)
+	}
+	switch status {
+	case guestUploadMismatchExitCode:
+		return clierror.New("SW_FS_SYNC_MISMATCH", msg).WithExitCode(exitCode).
+			WithHint("The archive was corrupted in transit; nothing under the guest dir changed. Run sw fs sync again.")
+	case guestSyncToolMissingExitCode:
+		return clierror.New("SW_FS_SYNC_FAILED", msg).WithExitCode(exitCode).
+			WithHint("Install tar and gzip in the machine, or copy files one at a time with sw fs write.")
+	case guestSyncPartialExitCode:
+		return clierror.New("SW_FS_SYNC_FAILED", msg).WithExitCode(exitCode).
+			WithHint("The guest dir may be partially updated. Fix the conflict and run sw fs sync again to converge.")
+	}
+	return clierror.New("SW_FS_SYNC_FAILED", msg).WithExitCode(exitCode)
+}
+
+func writeFSSync(cmd *cobra.Command, options *globalOptions, rec fsSyncRecord) error {
+	if structured(options.format) {
+		return encodeOutput(cmd.OutOrStdout(), options.format, rec)
+	}
+	if options.quiet || options.format == output.Quiet {
+		return nil
+	}
+	out := cmd.OutOrStdout()
+	summary := fmt.Sprintf("%d files, %d dirs", rec.Files, rec.Dirs)
+	if rec.Symlinks > 0 {
+		summary += fmt.Sprintf(", %d symlinks", rec.Symlinks)
+	}
+	if rec.DryRun {
+		for _, e := range rec.Entries {
+			size := "-"
+			if e.Type == "file" {
+				size = strconv.FormatInt(e.Size, 10)
+			}
+			_, _ = fmt.Fprintf(out, "%12s  %-7s  %s\n", size, e.Type, e.Path)
+		}
+		_, _ = fmt.Fprintf(out, "dry run: would sync %s (%d bytes, archive %d bytes) to %s:%s; nothing sent\n",
+			summary, rec.Bytes, rec.ArchiveBytes, rec.Machine, rec.Path)
+		return nil
+	}
+	calls := "guest calls"
+	if rec.GuestCalls == 1 {
+		calls = "guest call"
+	}
+	_, _ = fmt.Fprintf(out, "synced %s (%d bytes, archive %d bytes) to %s:%s in %d %s, %dms\n",
+		summary, rec.Bytes, rec.ArchiveBytes, rec.Machine, rec.Path, rec.GuestCalls, calls, rec.ElapsedMS)
+	return nil
+}

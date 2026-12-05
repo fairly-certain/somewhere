@@ -27,7 +27,8 @@ func newFSCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 		Long: "First-class guest filesystem primitives backed by swd's workspace verbs: read, search and ls are answered by " +
 			"workspace.{read,search,list}.v1 outside any Operation (falling back to the matching workspace Intent " +
 			"when policy declines fast reads), write and exact patches are workspace.patch.v1 steps that " +
-			"workspace.revert.v1 can undo, and run executes commands via workspace.run.v1 without a login shell. " +
+			"workspace.revert.v1 can undo, sync uploads many files in one verified archive, " +
+			"and run executes commands via workspace.run.v1 without a login shell. " +
 			"Absolute paths, binary files, --mode, --diff, payloads over 4 MiB and older daemons use machine.exec.v1. " +
 			"Supports --repo for manifest repositories under ~/stack, --root for arbitrary relative paths under ~, and -o json.",
 		Args: cobra.NoArgs,
@@ -35,6 +36,7 @@ func newFSCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	command.AddCommand(
 		newFSReadCommand(options, daemon),
 		newFSWriteCommand(options, daemon),
+		newFSSyncCommand(options, daemon),
 		newFSPatchCommand(options, daemon),
 		newFSLSCommand(options, daemon),
 		newFSSearchCommand(options, daemon),
