@@ -14,10 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use sw_kernel::replica::{ReplicaFold, ViewState};
-use sw_kernel::{Entry, OperationId};
+use sw_kernel::{Entry, OperationId, Seq};
 use sw_store::{Catalogue, Normal, RecordType, Store, StoreError, Txn};
 
-use crate::replica::{Replica, Stored};
+use crate::replica::{Replica, ReplicaArtifacts, Stored};
 
 const ORIGINS: RecordType = RecordType {
     name: "origins",
@@ -66,7 +66,47 @@ const PROXIED: RecordType = RecordType {
     ),
 };
 
-const RECORDS: &[RecordType] = &[ORIGINS, VIEWS, JOURNALS, PROXIED];
+const ARTIFACT_BLOBS: RecordType = RecordType {
+    name: "artifact_blobs",
+    ddl: "CREATE TABLE artifact_blobs (
+    digest TEXT PRIMARY KEY,
+    body BLOB NOT NULL
+) STRICT;",
+    body_schema: None,
+};
+
+const ARTIFACT_REFS: RecordType = RecordType {
+    name: "artifact_refs",
+    ddl: "CREATE TABLE artifact_refs (
+    origin TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    ref TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    PRIMARY KEY (origin, operation, seq, ref)
+) STRICT;
+CREATE INDEX artifact_refs_digest ON artifact_refs (digest);",
+    body_schema: None,
+};
+
+const RECORDS: &[RecordType] = &[
+    ORIGINS,
+    VIEWS,
+    JOURNALS,
+    PROXIED,
+    ARTIFACT_BLOBS,
+    ARTIFACT_REFS,
+];
+
+/// On-disk storage statistics for content-addressed replica artifacts (F28).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreArtifactStats {
+    pub blobs: usize,
+    pub refs: usize,
+    pub blob_bytes: usize,
+    pub page_count: u64,
+    pub freelist_count: u64,
+}
 
 /// The replicas' store catalogue.
 pub const CATALOGUE: Catalogue = Catalogue::new(RECORDS);
@@ -166,7 +206,43 @@ impl Replicas {
                         }
                     }
                 }
-                let mut replica = Replica::restored(&origin, stored, fold, proxied);
+                let mut artifacts = ReplicaArtifacts::default();
+                {
+                    let mut blobs: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+                    let mut refs: Vec<(OperationId, Seq, String, String)> = Vec::new();
+                    let mut statement = tx.prepare(
+                        "SELECT r.operation, r.seq, r.ref, r.digest, b.body
+                         FROM artifact_refs r
+                         LEFT JOIN artifact_blobs b ON b.digest = r.digest
+                         WHERE r.origin = ?1",
+                    )?;
+                    let rows = statement.query_map([&origin], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, Option<Vec<u8>>>(4)?,
+                        ))
+                    })?;
+                    for row in rows {
+                        let (op_str, seq_i64, ref_str, digest, body) = row?;
+                        if let (Ok(op), Ok(seq_u64)) =
+                            (op_str.parse::<OperationId>(), u64::try_from(seq_i64))
+                        {
+                            if let Some(bytes) = body
+                                && !blobs.contains_key(&digest)
+                                && let Ok(value) = serde_json::from_slice(&bytes)
+                            {
+                                blobs.insert(digest.clone(), value);
+                            }
+                            refs.push((op, Seq::new(seq_u64), ref_str, digest));
+                        }
+                    }
+                    artifacts.restore(blobs, refs);
+                }
+                let mut replica =
+                    Replica::restored_with_artifacts(&origin, stored, fold, proxied, artifacts);
                 // If this build replicates additional catalogue Views that the persisted store
                 // did not carry yet (e.g. providers/placements after an upgrade), keep showing
                 // the restored rows and take a fresh snapshot on the next exchange.
@@ -190,15 +266,79 @@ impl Replicas {
         self.store.normal(|tx| write_delta(tx, delta))
     }
 
-    /// Forgets everything replicated from `origin`.
+    /// Forgets everything replicated from `origin`, garbage-collecting unreferenced artifact blobs.
     pub fn drop_origin(&mut self, origin: &str) -> Result<(), StoreError> {
         self.store.normal(|tx| {
-            for table in ["origins", "views", "journals", "proxied"] {
+            for table in ["origins", "views", "journals", "proxied", "artifact_refs"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE origin = ?1"), [origin])?;
             }
+            gc_orphan_blobs(tx)?;
             Ok(())
         })
     }
+
+    /// Reads content-addressed artifact and SQLite page statistics from `swd.replicas.db` (F28).
+    pub fn artifact_stats(&mut self) -> Result<StoreArtifactStats, StoreError> {
+        self.store.normal(|tx| {
+            let (blobs, blob_bytes): (i64, i64) = tx.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(body)), 0) FROM artifact_blobs",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let refs: i64 = tx.query_row("SELECT COUNT(*) FROM artifact_refs", [], |r| r.get(0))?;
+            let page_count: i64 = tx.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+            let freelist_count: i64 = tx.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+            Ok(StoreArtifactStats {
+                blobs: usize::try_from(blobs).unwrap_or_default(),
+                refs: usize::try_from(refs).unwrap_or_default(),
+                blob_bytes: usize::try_from(blob_bytes).unwrap_or_default(),
+                page_count: u64::try_from(page_count).unwrap_or_default(),
+                freelist_count: u64::try_from(freelist_count).unwrap_or_default(),
+            })
+        })
+    }
+}
+
+fn gc_orphan_blobs(tx: &mut Txn<'_, Normal>) -> Result<(), StoreError> {
+    tx.execute(
+        "DELETE FROM artifact_blobs WHERE digest NOT IN (SELECT DISTINCT digest FROM artifact_refs)",
+        [],
+    )?;
+    Ok(())
+}
+
+fn delete_tombstoned_artifact_refs(
+    tx: &mut Txn<'_, Normal>,
+    origin: &str,
+    operation: OperationId,
+    tombstone: &crate::wire::Tombstone,
+) -> Result<bool, StoreError> {
+    let op_str = operation.to_string();
+    let from = i64::try_from(tombstone.from).unwrap_or(i64::MAX);
+    let through = i64::try_from(tombstone.through).unwrap_or(i64::MAX);
+    let mut seqs = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT seq FROM artifact_refs
+             WHERE origin = ?1 AND operation = ?2 AND seq >= ?3 AND seq <= ?4",
+        )?;
+        let rows = stmt.query_map((origin, &op_str, from, through), |r| r.get::<_, i64>(0))?;
+        for row in rows {
+            let seq = row?;
+            if u64::try_from(seq).is_ok_and(|s| tombstone.deleted(Seq::new(s))) {
+                seqs.push(seq);
+            }
+        }
+    }
+    let mut removed = false;
+    for seq in seqs {
+        let count = tx.execute(
+            "DELETE FROM artifact_refs WHERE origin = ?1 AND operation = ?2 AND seq = ?3",
+            (origin, &op_str, seq),
+        )?;
+        removed |= count > 0;
+    }
+    Ok(removed)
 }
 
 fn write_delta(
@@ -210,6 +350,7 @@ fn write_delta(
         tx.execute("DELETE FROM views WHERE origin = ?1", [origin])?;
         tx.execute("DELETE FROM journals WHERE origin = ?1", [origin])?;
         tx.execute("DELETE FROM proxied WHERE origin = ?1", [origin])?;
+        tx.execute("DELETE FROM artifact_refs WHERE origin = ?1", [origin])?;
     }
     for (operation, entries) in &delta.proxied {
         match entries {
@@ -285,6 +426,41 @@ fn write_delta(
             ),
         )?;
     }
+    for (digest, body) in &delta.artifact_blobs {
+        let bytes = serde_json::to_vec(body).map_err(encode)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO artifact_blobs (digest, body) VALUES (?1, ?2)",
+            (digest.as_str(), bytes.as_slice()),
+        )?;
+    }
+    for (operation, seq, reference, digest) in &delta.artifact_refs {
+        let seq_i64 = i64::try_from(seq.get()).unwrap_or(i64::MAX);
+        tx.execute(
+            "INSERT OR REPLACE INTO artifact_refs (origin, operation, seq, ref, digest)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            (
+                origin,
+                operation.to_string(),
+                seq_i64,
+                reference.as_str(),
+                digest.as_str(),
+            ),
+        )?;
+    }
+    let mut needs_gc = delta.reset;
+    for (operation, tombstone) in &delta.artifact_tombstones {
+        needs_gc |= delete_tombstoned_artifact_refs(tx, origin, *operation, tombstone)?;
+    }
+    for operation in &delta.dropped_artifact_ops {
+        let count = tx.execute(
+            "DELETE FROM artifact_refs WHERE origin = ?1 AND operation = ?2",
+            (origin, operation.to_string()),
+        )?;
+        needs_gc |= count > 0;
+    }
+    if needs_gc {
+        gc_orphan_blobs(tx)?;
+    }
     Ok(())
 }
 
@@ -295,6 +471,7 @@ fn write(tx: &mut Txn<'_, Normal>, replica: &Replica) -> Result<(), StoreError> 
         tx.execute("DELETE FROM views WHERE origin = ?1", [origin])?;
         tx.execute("DELETE FROM journals WHERE origin = ?1", [origin])?;
         tx.execute("DELETE FROM proxied WHERE origin = ?1", [origin])?;
+        tx.execute("DELETE FROM artifact_refs WHERE origin = ?1", [origin])?;
     }
     let proxied: Vec<(OperationId, Option<&[Entry]>)> = if dirty.reset {
         replica
@@ -391,6 +568,62 @@ fn write(tx: &mut Txn<'_, Normal>, replica: &Replica) -> Result<(), StoreError> 
                 .map_err(encode)?,
             ),
         )?;
+    }
+    if dirty.reset {
+        for (digest, body) in replica.artifacts().blobs() {
+            let bytes = serde_json::to_vec(body).map_err(encode)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO artifact_blobs (digest, body) VALUES (?1, ?2)",
+                (digest, bytes.as_slice()),
+            )?;
+        }
+        for (operation, seq, reference, digest) in replica.artifacts().refs() {
+            let seq_i64 = i64::try_from(seq.get()).unwrap_or(i64::MAX);
+            tx.execute(
+                "INSERT OR REPLACE INTO artifact_refs (origin, operation, seq, ref, digest)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                (origin, operation.to_string(), seq_i64, reference, digest),
+            )?;
+        }
+        gc_orphan_blobs(tx)?;
+    } else {
+        for digest in &dirty.artifact_blobs {
+            if let Some(body) = replica.artifacts().blob(digest) {
+                let bytes = serde_json::to_vec(body).map_err(encode)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO artifact_blobs (digest, body) VALUES (?1, ?2)",
+                    (digest.as_str(), bytes.as_slice()),
+                )?;
+            }
+        }
+        for (operation, seq, reference, digest) in &dirty.artifact_refs {
+            let seq_i64 = i64::try_from(seq.get()).unwrap_or(i64::MAX);
+            tx.execute(
+                "INSERT OR REPLACE INTO artifact_refs (origin, operation, seq, ref, digest)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                (
+                    origin,
+                    operation.to_string(),
+                    seq_i64,
+                    reference.as_str(),
+                    digest.as_str(),
+                ),
+            )?;
+        }
+        let mut needs_gc = false;
+        for (operation, tombstone) in &dirty.artifact_tombstones {
+            needs_gc |= delete_tombstoned_artifact_refs(tx, origin, *operation, tombstone)?;
+        }
+        for operation in &dirty.dropped_artifact_ops {
+            let count = tx.execute(
+                "DELETE FROM artifact_refs WHERE origin = ?1 AND operation = ?2",
+                (origin, operation.to_string()),
+            )?;
+            needs_gc |= count > 0;
+        }
+        if needs_gc {
+            gc_orphan_blobs(tx)?;
+        }
     }
     Ok(())
 }

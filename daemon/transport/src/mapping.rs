@@ -1008,6 +1008,7 @@ mod tests {
                 pid: None,
             },
             context: sw_kernel::ContextId::default(),
+            socket: None,
         };
         let sent = Sent {
             members: json!({

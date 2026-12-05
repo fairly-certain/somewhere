@@ -140,7 +140,7 @@ impl Frames {
     }
 
     /// The frame of `entry` at `at`, encoded once.
-    fn frame(&self, at: Cursor, entry: &Entry) -> Result<Bytes, serde_json::Error> {
+    pub(crate) fn frame(&self, at: Cursor, entry: &Entry) -> Result<Bytes, serde_json::Error> {
         let slot = usize::try_from(at.seq.get() % RING as u64).unwrap_or(0);
         if let Some((held, frame)) = self.slots().get(slot).and_then(Option::as_ref)
             && *held == at
@@ -191,6 +191,14 @@ struct Follower {
     position: Seq,
     ready: VecDeque<(Seq, Bytes)>,
     ready_bytes: usize,
+    /// Historical replay frames from `start_operation` still in `ready` (never charged to lag).
+    replay_remaining: usize,
+    pending_resnapshot: bool,
+    /// Incremental lag scan cursor and running tallies for entries in `Feed` ahead of `position`
+    /// while `ready` is draining, avoiding O(BATCH * bucket) rescans (F27).
+    lag_scanned_seq: Seq,
+    lag_pending_bytes: usize,
+    lag_pending_frames: usize,
     changes: tokio::sync::watch::Receiver<Option<Cursor>>,
     op_contexts: HashMap<OperationId, (ContextId, bool)>,
     guard: StreamGuard,
@@ -200,6 +208,7 @@ struct Follower {
 pub(crate) struct Start {
     pub(crate) position: Seq,
     pub(crate) first: Vec<(Seq, Bytes)>,
+    pub(crate) is_resnapshot: bool,
 }
 
 impl Follower {
@@ -238,17 +247,99 @@ impl Follower {
         visible
     }
 
+    /// Incrementally extends the subscriber's unread-lag tally from `lag_scanned_seq` to the
+    /// feed's newest entries and reports whether `ready` plus pending feed backlog now exceeds
+    /// the frame bucket or `max_lag_bytes` cap (F27).
+    async fn exceeds_lag_cap(&mut self) -> bool {
+        self.changes.borrow_and_update();
+        let subject = self.subject;
+        let keep = |c: &Committed| match subject {
+            Subject::All => true,
+            Subject::Operation(id) => c.entry.operation == id,
+        };
+        let scan_from = self.lag_scanned_seq.max(self.position);
+        let limit = if self.config.max_lag_bytes > 0 {
+            self.config.bucket
+        } else {
+            1
+        };
+        match self.daemon.feed().after(scan_from, limit, keep) {
+            Follow::Behind => true,
+            Follow::Entries { entries, pending } => {
+                if self
+                    .ready
+                    .len()
+                    .saturating_add(self.lag_pending_frames)
+                    .saturating_add(pending)
+                    > self.config.bucket
+                {
+                    return true;
+                }
+                if self.config.max_lag_bytes == 0 {
+                    return false;
+                }
+                for committed in entries {
+                    self.lag_scanned_seq = committed.cursor.seq;
+                    self.lag_pending_frames = self.lag_pending_frames.saturating_add(1);
+                    if matches!(subject, Subject::All)
+                        && !self.visible_in_context(&committed.entry).await
+                    {
+                        continue;
+                    }
+                    if let Ok(frame) = self.frames.frame(committed.cursor, &committed.entry) {
+                        self.lag_pending_bytes = self.lag_pending_bytes.saturating_add(frame.len());
+                        if self.ready_bytes.saturating_add(self.lag_pending_bytes)
+                            > self.config.max_lag_bytes
+                        {
+                            return true;
+                        }
+                    }
+                }
+                self.ready_bytes.saturating_add(self.lag_pending_bytes) > self.config.max_lag_bytes
+            }
+        }
+    }
+
+    fn reset_lag_scan(&mut self) {
+        self.lag_scanned_seq = self.position;
+        self.lag_pending_bytes = 0;
+        self.lag_pending_frames = 0;
+    }
+
     /// The next frame for the connection, or none once the daemon has stopped.
     async fn next(&mut self) -> Option<Bytes> {
         loop {
-            if let Some((seq, frame)) = self.ready.pop_front() {
+            if self.pending_resnapshot
+                && let Some((seq, frame)) = self.ready.pop_front()
+            {
+                self.pending_resnapshot = false;
                 self.ready_bytes = self.ready_bytes.saturating_sub(frame.len());
                 self.guard.acknowledge(seq.get());
                 return Some(frame);
             }
+            if self.replay_remaining > 0
+                && let Some((seq, frame)) = self.ready.pop_front()
+            {
+                self.replay_remaining -= 1;
+                self.ready_bytes = self.ready_bytes.saturating_sub(frame.len());
+                self.guard.acknowledge(seq.get());
+                return Some(frame);
+            }
+            if !self.ready.is_empty() {
+                if self.changes.has_changed().unwrap_or(false) && self.exceeds_lag_cap().await {
+                    self.resnapshot().await;
+                    continue;
+                }
+                if let Some((seq, frame)) = self.ready.pop_front() {
+                    self.ready_bytes = self.ready_bytes.saturating_sub(frame.len());
+                    self.guard.acknowledge(seq.get());
+                    return Some(frame);
+                }
+            }
             if self.daemon.feed().is_closed() {
                 return None;
             }
+            self.reset_lag_scan();
             // Seen before the read, so a step that publishes after it wakes the wait below.
             self.changes.borrow_and_update();
             let subject = self.subject;
@@ -256,49 +347,80 @@ impl Follower {
                 Subject::All => true,
                 Subject::Operation(id) => c.entry.operation == id,
             };
-            match self.daemon.feed().after(self.position, BATCH, keep) {
+            let limit = if self.config.max_lag_bytes > 0 {
+                self.config.bucket
+            } else {
+                BATCH
+            };
+            match self.daemon.feed().after(self.position, limit, keep) {
                 Follow::Entries { pending, .. } if pending > self.config.bucket => {
                     self.resnapshot().await;
                 }
                 Follow::Behind => self.resnapshot().await,
                 Follow::Entries { entries, .. } if !entries.is_empty() => {
                     let mut over_bytes = false;
+                    let mut pending_bytes = self.ready_bytes;
+                    let mut batch: Vec<(Seq, Bytes)> = Vec::new();
+                    let mut batch_position = self.position;
+                    let mut tail_seq = self.position;
+                    let mut tail_bytes = 0usize;
+                    let mut tail_frames = 0usize;
                     for committed in entries {
-                        self.position = committed.cursor.seq;
+                        let in_batch = batch.len() < BATCH;
                         if matches!(subject, Subject::All)
                             && !self.visible_in_context(&committed.entry).await
                         {
-                            self.guard.acknowledge(committed.cursor.seq.get());
+                            if in_batch {
+                                batch_position = committed.cursor.seq;
+                                self.guard.acknowledge(committed.cursor.seq.get());
+                            } else {
+                                tail_seq = committed.cursor.seq;
+                                tail_frames = tail_frames.saturating_add(1);
+                            }
                             continue;
                         }
                         match self.frames.frame(committed.cursor, &committed.entry) {
                             Ok(frame) => {
+                                pending_bytes = pending_bytes.saturating_add(frame.len());
                                 if self.config.max_lag_bytes > 0
-                                    && self.ready_bytes.saturating_add(frame.len())
-                                        > self.config.max_lag_bytes
+                                    && pending_bytes > self.config.max_lag_bytes
                                 {
                                     over_bytes = true;
                                     break;
                                 }
-                                self.ready_bytes = self.ready_bytes.saturating_add(frame.len());
-                                self.ready.push_back((committed.cursor.seq, frame));
+                                if in_batch {
+                                    batch_position = committed.cursor.seq;
+                                    batch.push((committed.cursor.seq, frame));
+                                } else {
+                                    tail_seq = committed.cursor.seq;
+                                    tail_bytes = tail_bytes.saturating_add(frame.len());
+                                    tail_frames = tail_frames.saturating_add(1);
+                                }
                             }
                             Err(error) => {
-                                let frame = Bytes::from(comment_frame(&format!(
-                                    "the entry at {} did not encode: {error}",
-                                    committed.cursor
-                                )));
-                                self.ready_bytes = self.ready_bytes.saturating_add(frame.len());
-                                self.ready.push_back((committed.cursor.seq, frame));
-                                let (seq, frame) = self.ready.pop_front()?;
-                                self.ready_bytes = self.ready_bytes.saturating_sub(frame.len());
-                                self.guard.acknowledge(seq.get());
-                                return Some(frame);
+                                if in_batch {
+                                    let frame = Bytes::from(comment_frame(&format!(
+                                        "the entry at {} did not encode: {error}",
+                                        committed.cursor
+                                    )));
+                                    batch_position = committed.cursor.seq;
+                                    batch.push((committed.cursor.seq, frame));
+                                    break;
+                                }
                             }
                         }
                     }
                     if over_bytes {
                         self.resnapshot().await;
+                    } else {
+                        self.position = batch_position;
+                        self.lag_scanned_seq = tail_seq.max(batch_position);
+                        self.lag_pending_bytes = tail_bytes;
+                        self.lag_pending_frames = tail_frames;
+                        for (seq, frame) in batch {
+                            self.ready_bytes = self.ready_bytes.saturating_add(frame.len());
+                            self.ready.push_back((seq, frame));
+                        }
                     }
                 }
                 Follow::Entries { .. } => {
@@ -323,6 +445,9 @@ impl Follower {
             .unwrap_or_else(|e| Bytes::from(comment_frame(&e.to_string())));
         self.ready.clear();
         self.ready_bytes = frame.len();
+        self.replay_remaining = 0;
+        self.pending_resnapshot = true;
+        self.reset_lag_scan();
         self.ready.push_back((at.seq, frame));
     }
 }
@@ -383,6 +508,7 @@ pub(crate) async fn start(daemon: &Daemon, after: Option<Cursor>, view: &str) ->
         (Some(c), Some(true)) => Start {
             position: c.seq,
             first: Vec::new(),
+            is_resnapshot: false,
         },
         (_, Some(false)) => {
             let at = now(daemon).await;
@@ -392,11 +518,13 @@ pub(crate) async fn start(daemon: &Daemon, after: Option<Cursor>, view: &str) ->
             Start {
                 position: at.seq,
                 first: vec![(at.seq, frame)],
+                is_resnapshot: true,
             }
         }
         _ => Start {
             position: daemon.feed().newest().map_or(Seq::ZERO, |n| n.seq),
             first: Vec::new(),
+            is_resnapshot: false,
         },
     }
 }
@@ -452,6 +580,7 @@ pub(crate) async fn start_operation(
     Ok(Start {
         position: last.max(published).max(from),
         first,
+        is_resnapshot: false,
     })
 }
 
@@ -474,6 +603,11 @@ pub(crate) fn body(
     };
     let guard = registry.register(operation, daemon.now(), start.position.get(), false);
     let ready_bytes = start.first.iter().map(|(_, b)| b.len()).sum();
+    let replay_remaining = if start.is_resnapshot {
+        0
+    } else {
+        start.first.len()
+    };
     let follower = Follower {
         daemon,
         frames,
@@ -484,6 +618,11 @@ pub(crate) fn body(
         position: start.position,
         ready: start.first.into(),
         ready_bytes,
+        replay_remaining,
+        pending_resnapshot: start.is_resnapshot,
+        lag_scanned_seq: start.position,
+        lag_pending_bytes: 0,
+        lag_pending_frames: 0,
         changes,
         op_contexts: HashMap::new(),
         guard,
@@ -497,153 +636,7 @@ pub(crate) fn body(
     ))
 }
 
-/// How often a remote Operation's stream reads its replica again.
-const REMOTE_POLL: Duration = Duration::from_millis(250);
-
-/// The stream of an Operation another daemon owns and this daemon carried there: its
-/// replicated journal after `after`, each entry framed at its owner's cursor, read again from
-/// the replica as the owner's entries arrive, until the client goes or the daemon stops.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn remote_body(
-    daemon: Daemon,
-    frames: Arc<Frames>,
-    registry: Arc<StreamRegistry>,
-    config: StreamConfig,
-    id: OperationId,
-    owner: sw_kernel::DaemonId,
-    context: ContextId,
-    after: Option<Cursor>,
-) -> Body {
-    let from = after
-        .filter(|c| c.authority == owner)
-        .map_or(Seq::ZERO, |c| c.seq);
-    let idle_since = daemon.now();
-    let guard = registry.register(Some(id), idle_since, from.get(), true);
-    let mut changes = daemon.feed().changes();
-    changes.borrow_and_update();
-    let remote_changes = daemon.remote_changes();
-    let state = (
-        daemon,
-        frames,
-        from,
-        VecDeque::<(Seq, Bytes)>::new(),
-        idle_since,
-        Duration::ZERO,
-        changes,
-        remote_changes,
-        guard,
-        context,
-    );
-    Body::from_stream(futures_util::stream::unfold(
-        state,
-        move |(
-            daemon,
-            frames,
-            mut from,
-            mut ready,
-            mut idle_since,
-            mut waited,
-            mut changes,
-            mut remote_changes,
-            guard,
-            context,
-        )| async move {
-            loop {
-                if let Some((seq, frame)) = ready.pop_front() {
-                    guard.acknowledge(seq.get());
-                    return Some((
-                        Ok::<_, Infallible>(frame),
-                        (
-                            daemon,
-                            frames,
-                            from,
-                            ready,
-                            idle_since,
-                            waited,
-                            changes,
-                            remote_changes,
-                            guard,
-                            context,
-                        ),
-                    ));
-                }
-                if daemon.feed().is_closed() {
-                    return None;
-                }
-                if let Some(sw_core::Remote::Replicated {
-                    authority,
-                    epoch,
-                    read,
-                }) = daemon.remote(id).await
-                {
-                    let visible = (matches!(read.record.principal, Principal::Daemon(_))
-                        && read.record.context.is_default())
-                        || read.record.context == context;
-                    if !visible {
-                        return None;
-                    }
-                    let after = from;
-                    for entry in read.journal.iter().filter(|e| e.seq > after) {
-                        let at = Cursor {
-                            authority,
-                            epoch,
-                            seq: entry.seq,
-                        };
-                        let frame = frames
-                            .frame(at, entry)
-                            .unwrap_or_else(|e| Bytes::from(comment_frame(&e.to_string())));
-                        ready.push_back((entry.seq, frame));
-                        from = entry.seq;
-                    }
-                }
-                if !ready.is_empty() {
-                    idle_since = daemon.now();
-                    waited = Duration::ZERO;
-                    continue;
-                }
-                let idle = Duration::try_from(daemon.now().duration_since(idle_since))
-                    .unwrap_or_default()
-                    .max(waited);
-                if idle >= config.keep_alive {
-                    idle_since = daemon.now();
-                    waited = Duration::ZERO;
-                    return Some((
-                        Ok(Bytes::from_static(b": keep-alive\n\n")),
-                        (
-                            daemon,
-                            frames,
-                            from,
-                            ready,
-                            idle_since,
-                            waited,
-                            changes,
-                            remote_changes,
-                            guard,
-                            context,
-                        ),
-                    ));
-                }
-                let closed = async { while changes.changed().await.is_ok() {} };
-                let wake = async {
-                    tokio::select! {
-                        () = closed => false,
-                        Ok(()) = async {
-                            match &mut remote_changes {
-                                Some(updates) => updates.changed().await,
-                                None => std::future::pending().await,
-                            }
-                        } => true,
-                    }
-                };
-                match tokio::time::timeout(REMOTE_POLL, wake).await {
-                    Ok(false) => return None,
-                    Ok(true) => {}
-                    Err(_) => waited = waited.saturating_add(REMOTE_POLL),
-                }
-            }
-        },
-    ))
-}
+pub(crate) use crate::stream_remote::remote_body;
 
 #[cfg(test)]
 mod tests {
@@ -704,6 +697,11 @@ mod tests {
             position: Seq::ZERO,
             ready: VecDeque::new(),
             ready_bytes: 0,
+            replay_remaining: 0,
+            pending_resnapshot: false,
+            lag_scanned_seq: Seq::ZERO,
+            lag_pending_bytes: 0,
+            lag_pending_frames: 0,
             changes,
             op_contexts: HashMap::new(),
             guard,

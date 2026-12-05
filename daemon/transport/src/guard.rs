@@ -5,15 +5,20 @@
 //! from a peer of another user. The principal of a local request is the person the socket's
 //! owner is; a caller-supplied header never names a principal.
 
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 
 use axum::extract::connect_info::Connected;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::serve::IncomingStream;
+use axum::serve::{IncomingStream, Listener};
 use sw_kernel::{Code, ContextId, Principal, Reason, Refusal};
-use tokio::net::UnixListener;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{UnixListener, UnixStream};
 
 use crate::errors;
 
@@ -40,23 +45,167 @@ pub struct Peer {
     pub pid: Option<i32>,
 }
 
+/// Zero-FD control cell allowing SSE handlers to request a bounded `SO_SNDBUF` on their
+/// underlying [`BoundUnixStream`] without duplicating file descriptors (F27).
+#[derive(Debug, Clone)]
+pub(crate) struct SocketBuf(Arc<AtomicUsize>);
+
+impl PartialEq for SocketBuf {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SocketBuf {}
+
+/// Minimum and maximum `SO_SNDBUF` target applied to SSE event streams (F27).
+/// On Linux the kernel doubles this value (so 4 KiB..16 KiB becomes 8 KiB..32 KiB of kernel
+/// accounting); on macOS it is applied directly.
+const MIN_STREAM_SNDBUF: usize = 4 << 10;
+const MAX_STREAM_SNDBUF: usize = 16 << 10;
+
+impl SocketBuf {
+    fn new() -> Self {
+        Self(Arc::new(AtomicUsize::new(0)))
+    }
+
+    /// Requests a bounded kernel send buffer for a server-sent events stream so a stalled or
+    /// slow subscriber triggers write backpressure well before filling multi-MB socket buffers.
+    pub(crate) fn bound_send_buffer(&self, max_lag_bytes: usize) {
+        if max_lag_bytes == 0 {
+            return;
+        }
+        let target = (max_lag_bytes / 4).clamp(MIN_STREAM_SNDBUF, MAX_STREAM_SNDBUF);
+        self.0.store(target, Ordering::Release);
+    }
+
+    fn requested(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// `UnixStream` wrapper that applies a lazily requested `SO_SNDBUF` cap on the next write
+/// using the stream's own descriptor (zero extra FDs).
+#[derive(Debug)]
+pub(crate) struct BoundUnixStream {
+    inner: UnixStream,
+    sndbuf: SocketBuf,
+    applied: usize,
+}
+
+impl BoundUnixStream {
+    fn apply_if_requested(&mut self) {
+        let req = self.sndbuf.requested();
+        if req != 0 && req != self.applied {
+            let _ = rustix::net::sockopt::set_socket_send_buffer_size(&self.inner, req);
+            self.applied = req;
+        }
+    }
+}
+
+impl AsyncRead for BoundUnixStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for BoundUnixStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.apply_if_requested();
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.apply_if_requested();
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.apply_if_requested();
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+/// `UnixListener` adapter for `axum::serve` that wraps each accepted stream in
+/// [`BoundUnixStream`] without duplicating file descriptors.
+#[derive(Debug)]
+pub(crate) struct BoundUnixListener(pub(crate) UnixListener);
+
+impl Listener for BoundUnixListener {
+    type Io = BoundUnixStream;
+    type Addr = tokio::net::unix::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (inner, addr) = Listener::accept(&mut self.0).await;
+        (
+            BoundUnixStream {
+                inner,
+                sndbuf: SocketBuf::new(),
+                applied: 0,
+            },
+            addr,
+        )
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
 /// What one connection's peer credentials read, or why they could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Connection(pub Result<Peer, String>);
+pub struct Connection {
+    pub peer: Result<Peer, String>,
+    pub(crate) socket: Option<SocketBuf>,
+}
+
+fn read_peer(stream: &UnixStream) -> Result<Peer, String> {
+    stream
+        .peer_cred()
+        .map(|cred| Peer {
+            uid: cred.uid(),
+            gid: cred.gid(),
+            pid: cred.pid(),
+        })
+        .map_err(|e| e.to_string())
+}
 
 impl Connected<IncomingStream<'_, UnixListener>> for Connection {
     fn connect_info(stream: IncomingStream<'_, UnixListener>) -> Self {
-        Connection(
-            stream
-                .io()
-                .peer_cred()
-                .map(|cred| Peer {
-                    uid: cred.uid(),
-                    gid: cred.gid(),
-                    pid: cred.pid(),
-                })
-                .map_err(|e| e.to_string()),
-        )
+        Connection {
+            peer: read_peer(stream.io()),
+            socket: None,
+        }
+    }
+}
+
+impl Connected<IncomingStream<'_, BoundUnixListener>> for Connection {
+    fn connect_info(stream: IncomingStream<'_, BoundUnixListener>) -> Self {
+        let io = stream.io();
+        Connection {
+            peer: read_peer(&io.inner),
+            socket: Some(io.sndbuf.clone()),
+        }
     }
 }
 
@@ -74,6 +223,16 @@ pub struct Caller {
     pub principal: Principal,
     pub peer: Peer,
     pub context: ContextId,
+    pub(crate) socket: Option<SocketBuf>,
+}
+
+impl Caller {
+    /// Bounds the underlying connection's send buffer for an SSE stream (F27).
+    pub(crate) fn bound_stream_buffer(&self, max_lag_bytes: usize) {
+        if let Some(socket) = &self.socket {
+            socket.bound_send_buffer(max_lag_bytes);
+        }
+    }
 }
 
 fn refused(reason: Reason, code: Code, message: impl Into<String>) -> Response {
@@ -101,7 +260,7 @@ pub async fn guard(
             "local Somewhere API requests need the X-Sw-API header and no Origin",
         );
     }
-    let peer = match connection.0 {
+    let peer = match connection.peer {
         Ok(peer) => peer,
         Err(why) => {
             return refused(
@@ -125,6 +284,7 @@ pub async fn guard(
         principal: owner.principal.clone(),
         peer,
         context: ContextId::default(),
+        socket: connection.socket,
     });
     next.run(request).await.into_response()
 }

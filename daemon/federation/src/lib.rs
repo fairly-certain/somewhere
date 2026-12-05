@@ -23,6 +23,7 @@
 )]
 
 pub mod authority;
+mod authority_dedupe;
 pub mod blobs;
 pub mod capabilities;
 pub mod catalogue;
@@ -98,7 +99,10 @@ pub const ADAPTER: &str = "federation";
 
 /// The peer protocol's name and dated revision, which a hello names.
 pub const PROTOCOL: &str = "peers";
-pub const PROTOCOL_REVISION: &str = "2026-11-08.1";
+pub const PROTOCOL_REVISION: &str = "2026-11-08.2";
+
+/// Minimum peer protocol revision that supports content-addressed artifact deduplication (F28).
+pub const ARTIFACT_DEDUPE_PROTOCOL_REVISION: &str = "2026-11-08.2";
 
 /// The port the listener serves on the host node's addresses unless `fleet.port` says
 /// otherwise: the host node's 443 and 80 are `tailscaled`'s and the host's, and an

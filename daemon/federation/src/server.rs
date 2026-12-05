@@ -506,7 +506,7 @@ impl PeerApi for PeerRoutes {
         let permit = federation.served.permit_for(daemon, &peer.daemon);
         let page = federation
             .served
-            .page(daemon, &permit, count(query.after, 0), bytes)
+            .page_for_peer(daemon, &peer, &permit, count(query.after, 0), bytes)
             .await
             .and_then(fits::<wire::ReplicationPage>);
         match page {

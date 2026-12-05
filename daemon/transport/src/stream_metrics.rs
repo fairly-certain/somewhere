@@ -10,8 +10,11 @@ use serde_json::{Map, Value, json};
 use sw_core::{Daemon, Load};
 use sw_kernel::{Budget, Cursor, OperationId, ViewRequest};
 
-/// Default per-subscriber byte lag cap before a slow stream is cut with a `resnapshot` frame.
-pub const MAX_LAG_BYTES: usize = 256 << 10;
+/// Default per-subscriber byte lag cap before a slow stream is cut with a `resnapshot` frame
+/// (F27). Paired with bounded SSE socket `SO_SNDBUF` (<= 16 KiB), a stalled or slow subscriber
+/// hits resnapshot well below ~128 KiB instead of filling multi-MB loopback socket buffers,
+/// while preserving ~250+ frames of burst headroom for fast subscribers.
+pub const MAX_LAG_BYTES: usize = 96 << 10;
 
 /// One active event stream as reported in `DaemonLoad.streams`.
 #[derive(Debug, Clone, PartialEq, Eq)]

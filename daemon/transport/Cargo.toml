@@ -24,6 +24,7 @@ form_urlencoded.workspace = true
 futures-util.workspace = true
 jiff.workspace = true
 percent-encoding.workspace = true
+rustix = { workspace = true, features = ["net"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

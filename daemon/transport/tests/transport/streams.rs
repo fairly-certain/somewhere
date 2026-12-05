@@ -767,6 +767,194 @@ async fn a_stalled_follower_is_told_to_resnapshot_and_one_keeping_up_is_not() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn f27_byte_lag_cap_cuts_stalled_subscriber_well_below_frame_bucket_and_socket_buffer() {
+    let rig = serve_rig(StreamConfig {
+        bucket: 512,
+        max_lag_bytes: 32 << 10,
+        ..StreamConfig::default()
+    })
+    .await;
+    let mut stalled = Streamed::open(&rig.socket, "/v1/events", &[]).await;
+    let mut keeping = Streamed::open(&rig.socket, "/v1/events", &[]).await;
+    let intents = 50usize;
+    let reader = tokio::spawn(async move {
+        let (mut frames, mut resnapshots, mut settled_count) = (0usize, 0usize, 0usize);
+        while let Some(event) = keeping.event(PATIENCE).await {
+            frames += 1;
+            match event.event.as_str() {
+                "resnapshot" => resnapshots += 1,
+                "settled" => settled_count += 1,
+                _ => {}
+            }
+            if settled_count == intents {
+                break;
+            }
+        }
+        (frames, resnapshots)
+    });
+    // 50 Intents (~350 frames < 512 bucket, ~130+ KiB > 32 KiB max_lag_bytes).
+    for i in 0..intents {
+        let id = start(&rig, &format!("f27-byte-cap-{i}"), MACHINE).await;
+        settled(&rig, &id).await;
+    }
+    let (frames, resnapshots) = reader.await.expect("fast follower");
+    assert_eq!(resnapshots, 0, "fast subscriber must never resnapshot");
+    assert!(
+        frames < 512,
+        "test must stay below the 512-frame bucket so the byte cap is what triggers ({frames} frames)"
+    );
+
+    let newest = rig.daemon.feed().newest().expect("published");
+    let mut read_before_resnapshot = 0usize;
+    let mut bytes_before_resnapshot = 0usize;
+    let told = loop {
+        let event = stalled.event(PATIENCE).await.expect("a frame");
+        if event.event == "resnapshot" {
+            break event;
+        }
+        read_before_resnapshot += 1;
+        bytes_before_resnapshot += event.data.to_string().len() + event.id.len() + 32;
+    };
+    eprintln!(
+        "F27 byte-cap (32 KiB): stalled follower buffered {read_before_resnapshot} frames (~{bytes_before_resnapshot} B) before resnapshot out of {frames} total frames"
+    );
+    assert!(
+        read_before_resnapshot < 100 && bytes_before_resnapshot < (48 << 10),
+        "stalled follower buffered too much before resnapshot: {read_before_resnapshot} frames (~{bytes_before_resnapshot} B)"
+    );
+    assert_eq!(told.data["cursor"], told.id.as_str());
+    assert!(seq(&told.id) >= newest.seq.get() - 1);
+
+    // Confirm clean resumption after resnapshot.
+    let next_id = start(&rig, "f27-after-resnapshot", MACHINE).await;
+    settled(&rig, &next_id).await;
+    let resumed = stalled.event(PATIENCE).await.expect("resumed frame");
+    assert_ne!(resumed.event, "resnapshot");
+    assert!(seq(&resumed.id) > seq(&told.id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn f27_slow_subscriber_resnapshots_under_default_cap_while_fast_keeps_up() {
+    let rig = serve_rig(StreamConfig::default()).await;
+    let mut slow = Streamed::open(&rig.socket, "/v1/events", &[]).await;
+    let mut fast = Streamed::open(&rig.socket, "/v1/events", &[]).await;
+    let intents = 70usize;
+    let (pace_tx, mut pace_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+
+    let fast_task = tokio::spawn(async move {
+        let (mut frames, mut resnapshots, mut settled_count) = (0usize, 0usize, 0usize);
+        while let Some(event) = fast.event(PATIENCE).await {
+            frames += 1;
+            match event.event.as_str() {
+                "resnapshot" => resnapshots += 1,
+                "settled" => settled_count += 1,
+                _ => {}
+            }
+            if settled_count == intents {
+                break;
+            }
+        }
+        (frames, resnapshots)
+    });
+
+    // Slow subscriber drains only 1 frame per 10 settled Intents during the burst, then drains
+    // until it sees `event: resnapshot`.
+    let slow_task = tokio::spawn(async move {
+        let mut read_before = 0usize;
+        let mut bytes_before = 0usize;
+        let mut saw_resnapshot = None;
+        while pace_rx.recv().await.is_some() {
+            let event = slow.event(PATIENCE).await.expect("slow paced frame");
+            if event.event == "resnapshot" {
+                saw_resnapshot = Some(event);
+                break;
+            }
+            read_before += 1;
+            bytes_before += event.data.to_string().len() + event.id.len() + 32;
+        }
+        while saw_resnapshot.is_none() {
+            let event = slow.event(PATIENCE).await.expect("slow drain frame");
+            if event.event == "resnapshot" {
+                saw_resnapshot = Some(event);
+                break;
+            }
+            read_before += 1;
+            bytes_before += event.data.to_string().len() + event.id.len() + 32;
+        }
+        (
+            read_before,
+            bytes_before,
+            saw_resnapshot.expect("resnapshot"),
+        )
+    });
+
+    // 70 Intents (~490 frames < 512 bucket, ~165+ KiB > 96 KiB default MAX_LAG_BYTES).
+    for i in 0..intents {
+        let id = start(&rig, &format!("f27-slow-{i}"), MACHINE).await;
+        settled(&rig, &id).await;
+        if i % 10 == 9 {
+            let _ = pace_tx.send(());
+        }
+    }
+    drop(pace_tx);
+
+    let (fast_frames, fast_resnapshots) = fast_task.await.expect("fast task");
+    assert_eq!(fast_resnapshots, 0, "fast subscriber must never resnapshot");
+    assert!(
+        fast_frames < 512,
+        "burst must stay below the 512-frame bucket ({fast_frames} frames)"
+    );
+
+    let (slow_frames, slow_bytes, told) = slow_task.await.expect("slow task");
+    eprintln!(
+        "F27 default 96 KiB cap: slow subscriber buffered {slow_frames} frames (~{slow_bytes} B) before resnapshot out of {fast_frames} total frames"
+    );
+    assert!(
+        slow_frames < 200 && slow_bytes < (64 << 10),
+        "slow subscriber exceeded bounded buffer before resnapshot: {slow_frames} frames (~{slow_bytes} B)"
+    );
+    assert_eq!(told.data["cursor"], told.id.as_str());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn f27_operation_journal_replay_is_never_cut_by_byte_lag_cap() {
+    let rig = serve_rig(StreamConfig {
+        bucket: 64,
+        max_lag_bytes: 256,
+        ..StreamConfig::default()
+    })
+    .await;
+    let op = start(&rig, "f27-replay-op", MACHINE).await;
+    settled(&rig, &op).await;
+
+    // Open operation journal stream (replays all ~7 historical entries > 256 B cap) while
+    // concurrently publishing another Intent so Feed::changes fires during replay.
+    let mut stream = Streamed::open(&rig.socket, &format!("/v1/operations/{op}/events"), &[]).await;
+    let other = start(&rig, "f27-replay-concurrent", MACHINE).await;
+    settled(&rig, &other).await;
+
+    let mut kinds = Vec::new();
+    loop {
+        let ev = stream.event(PATIENCE).await.expect("replayed frame");
+        assert_ne!(
+            ev.event, "resnapshot",
+            "historical operation replay must never be cut short by max_lag_bytes"
+        );
+        let done = ev.event == "settled";
+        kinds.push(ev.event);
+        if done {
+            break;
+        }
+    }
+    assert!(kinds.contains(&"accepted".to_owned()));
+    assert!(kinds.contains(&"settled".to_owned()));
+    assert!(
+        kinds.len() >= 5,
+        "expected full journal replay, got {kinds:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_machines_log_follows_on_its_own_channel() {
     let rig = serve_rig(StreamConfig {
         output_poll: Duration::from_millis(20),

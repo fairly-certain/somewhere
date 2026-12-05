@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use sw_kernel::replica::{ReplicaFold, Restored};
 use sw_kernel::{Body, Code, ContextId, EffectError, OperationId, Reason, Registry, Seq};
 
-use crate::wire::{Frame, Page, SnapshotPage, artifact_of};
+use crate::wire::{Frame, Page, SnapshotPage, Tombstone};
 
 pub mod reason {
     use sw_kernel::Reason;
@@ -67,9 +67,12 @@ pub struct Staged {
     generations: BTreeMap<String, u64>,
     heartbeat_at: Option<Timestamp>,
     proxied: Proxied,
+    artifacts: ReplicaArtifacts,
     contexts: BTreeSet<ContextId>,
 }
 
+mod artifacts;
+pub use artifacts::{ArtifactStats, ReplicaArtifacts};
 mod proxied;
 pub use proxied::Proxied;
 
@@ -101,6 +104,14 @@ pub struct Dirty {
     pub journals: BTreeSet<OperationId>,
     /// The proxied journals that changed.
     pub proxied: BTreeSet<OperationId>,
+    /// Content digests newly inserted into `artifacts` since the last save.
+    pub artifact_blobs: BTreeSet<String>,
+    /// `(operation, seq, ref, digest)` ownership links newly recorded since the last save.
+    pub artifact_refs: Vec<(OperationId, Seq, String, String)>,
+    /// Compaction tombstones applied to `artifacts` since the last save.
+    pub artifact_tombstones: Vec<(OperationId, Tombstone)>,
+    /// Settled non-recurring Operations whose artifact links were dropped since the last save.
+    pub dropped_artifact_ops: BTreeSet<OperationId>,
 }
 
 impl Dirty {
@@ -110,6 +121,10 @@ impl Dirty {
             || self.views
             || !self.journals.is_empty()
             || !self.proxied.is_empty()
+            || !self.artifact_blobs.is_empty()
+            || !self.artifact_refs.is_empty()
+            || !self.artifact_tombstones.is_empty()
+            || !self.dropped_artifact_ops.is_empty()
     }
 }
 
@@ -150,6 +165,7 @@ pub struct Replica {
     /// needs a store write; idle heartbeat-only advances leave this false.
     pub(super) durable_meta_dirty: bool,
     pub(super) proxied: Proxied,
+    pub(super) artifacts: ReplicaArtifacts,
     /// Distinct [`ContextId`]s observed from replicated `Accepted` entries for `(origin, context_id)`.
     contexts: BTreeSet<ContextId>,
     /// `(origin, operation)` pairs already logged at `WARN` for unreadable entries so repeated
@@ -184,6 +200,7 @@ impl Replica {
             moved: false,
             durable_meta_dirty: false,
             proxied: Proxied::default(),
+            artifacts: ReplicaArtifacts::default(),
             contexts: BTreeSet::new(),
             unreadable_warned: BTreeSet::new(),
         }
@@ -191,6 +208,17 @@ impl Replica {
 
     /// The replica as its store kept it.
     pub fn restored(origin: &str, stored: Stored, fold: ReplicaFold, proxied: Proxied) -> Self {
+        Self::restored_with_artifacts(origin, stored, fold, proxied, ReplicaArtifacts::default())
+    }
+
+    /// The replica as its store kept it, including its content-addressed artifact cache (F28).
+    pub fn restored_with_artifacts(
+        origin: &str,
+        stored: Stored,
+        fold: ReplicaFold,
+        proxied: Proxied,
+        artifacts: ReplicaArtifacts,
+    ) -> Self {
         let mut contexts = BTreeSet::new();
         for (_, journal) in proxied.all() {
             for entry in journal {
@@ -215,9 +243,15 @@ impl Replica {
             moved: false,
             durable_meta_dirty: false,
             proxied,
+            artifacts,
             contexts,
             unreadable_warned: BTreeSet::new(),
         }
+    }
+
+    /// Content-addressed replica artifact cache held for this authority (F28).
+    pub fn artifacts(&self) -> &ReplicaArtifacts {
+        &self.artifacts
     }
 
     /// Distinct [`ContextId`]s observed from replicated entries on this `(origin, context_id)` replica.
@@ -444,9 +478,9 @@ impl Replica {
             return Err(self.stale("a page", self.epoch, page.epoch));
         }
         let (frames, duplicates) = self.admit(&page.frames, seq, me)?;
-        let artifact = artifact_of(&page.artifacts);
+        let page_artifacts = artifacts::PageArtifactIndex::build(&frames, &page.artifacts);
         for frame in &frames {
-            self.fold_frame(frame, registry, heartbeat, &artifact, me);
+            self.fold_frame(frame, registry, heartbeat, &page_artifacts, me)?;
         }
         if page.epoch > self.epoch {
             self.epoch = page.epoch;
@@ -475,9 +509,9 @@ impl Replica {
         frame: &Frame,
         registry: &Registry,
         heartbeat: &str,
-        artifact: &dyn Fn(sw_kernel::EvidenceId) -> Option<serde_json::Value>,
+        page_artifacts: &artifacts::PageArtifactIndex<'_>,
         me: &str,
-    ) {
+    ) -> Result<(), EffectError> {
         if let Body::Accepted(accepted) = &frame.entry.body {
             self.contexts.insert(accepted.context.clone());
         }
@@ -506,11 +540,30 @@ impl Replica {
                 self.heartbeat_at = Some(frame.entry.at);
                 self.moved = true;
             }
-            return;
+            return Ok(());
         }
         let operation = frame.operation;
         let result = matches!(frame.entry.body, Body::Result(_));
-        if let Err(unreadable) = self.fold.apply(registry, frame.entry.clone(), artifact) {
+        let ingested =
+            artifacts::ingest_frame_artifacts(&mut self.artifacts, frame, page_artifacts);
+        if let Some(missing) = ingested.missing_required {
+            self.resnapshot();
+            return Err(refused(
+                Code::Failed,
+                reason::SW_REPLICA_RESNAPSHOT,
+                format!(
+                    "{} omitted required artifact {missing} at seq {} not in replica cache; resnapshotting",
+                    self.origin, frame.seq
+                ),
+            ));
+        }
+        self.dirty.artifact_blobs.extend(ingested.new_blobs);
+        self.dirty.artifact_refs.extend(ingested.new_refs);
+        let artifacts_ref = &self.artifacts;
+        let lookup = |reference| {
+            artifacts::resolve_artifact(artifacts_ref, frame, page_artifacts, reference)
+        };
+        if let Err(unreadable) = self.fold.apply(registry, frame.entry.clone(), &lookup) {
             if self.unreadable_warned.len() >= 4096 {
                 self.unreadable_warned.clear();
             }
@@ -528,10 +581,20 @@ impl Replica {
             self.fold_revision = self.fold_revision.wrapping_add(1);
         }
         self.dirty.journals.insert(operation);
+        if matches!(frame.entry.body, Body::Settled(_)) && self.fold.journal(operation).is_empty() {
+            self.artifacts.drop_operation(operation);
+            self.dirty.dropped_artifact_ops.insert(operation);
+        }
         if let Some(tombstone) = &frame.tombstone {
             self.fold
                 .tombstone(operation, |seq: Seq| tombstone.deleted(seq));
+            self.artifacts
+                .tombstone(operation, |seq: Seq| tombstone.deleted(seq));
+            self.dirty
+                .artifact_tombstones
+                .push((operation, tombstone.clone()));
         }
+        Ok(())
     }
 
     /// Folds one page of a bounded snapshot, and answers whether the snapshot is whole and
@@ -557,6 +620,7 @@ impl Replica {
                 generations: BTreeMap::new(),
                 heartbeat_at: None,
                 proxied: Proxied::default(),
+                artifacts: ReplicaArtifacts::default(),
                 contexts: BTreeSet::new(),
             }),
             Position::Snapshotting(staged)
@@ -587,6 +651,8 @@ impl Replica {
                 tracing::warn!(origin = %self.origin, view = %state.view, "federation.replica: a View this build folds with another fold starts from the entries after the snapshot");
             }
         }
+        let page_artifacts =
+            artifacts::PageArtifactIndex::build_owned(&page.frames, &page.artifacts);
         for frame in page.frames {
             self.check(&frame.origin, me)?;
             if frame.capability.as_str() == heartbeat {
@@ -598,6 +664,8 @@ impl Replica {
             if let Body::Accepted(accepted) = &frame.entry.body {
                 staged.contexts.insert(accepted.context.clone());
             }
+            let _ =
+                artifacts::ingest_frame_artifacts(&mut staged.artifacts, &frame, &page_artifacts);
             staged.proxied.take(&frame.entry, me);
             staged.fold.hold(frame.entry);
         }
@@ -613,12 +681,14 @@ impl Replica {
             generations,
             heartbeat_at,
             proxied,
+            artifacts,
             contexts,
             ..
         } = *staged;
         self.fold = fold;
         self.fold_revision = self.fold_revision.wrapping_add(1);
         self.proxied = proxied;
+        self.artifacts = artifacts;
         self.contexts = contexts;
         self.generations = generations;
         self.heartbeat_at = heartbeat_at.or(self.heartbeat_at);

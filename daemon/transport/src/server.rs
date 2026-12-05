@@ -181,7 +181,7 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     axum::serve(
-        listener,
+        guard::BoundUnixListener(listener),
         app.into_make_service_with_connect_info::<Connection>(),
     )
     .with_graceful_shutdown(shutdown)
@@ -757,6 +757,7 @@ impl Api for Transport {
         let view = query.view.unwrap_or_else(|| "machines".into());
         let start = stream::start(&self.daemon, after, &view).await;
         let s = &self.streams;
+        caller.bound_stream_buffer(s.config.max_lag_bytes);
         StreamEventsResponse::Status200(stream::body(
             self.daemon.clone(),
             s.frames.clone(),
@@ -784,6 +785,7 @@ impl Api for Transport {
             Err(refusal) => return refuse!(StreamOperationJournalResponse, refusal),
         };
         let s = &self.streams;
+        caller.bound_stream_buffer(s.config.max_lag_bytes);
         if matches!(self.daemon.operation(id).await, Ok(None))
             && let Some(remote) = self.daemon.remote(id).await
         {

@@ -120,19 +120,6 @@ pub struct SnapshotPage {
     pub artifacts: Vec<Artifact>,
 }
 
-/// The artifacts a page shipped, by reference, as a replica's fold reads them.
-pub(crate) fn artifact_of(
-    artifacts: &[Artifact],
-) -> impl Fn(sw_kernel::EvidenceId) -> Option<Value> + '_ {
-    move |reference| {
-        let reference = reference.to_string();
-        artifacts
-            .iter()
-            .find(|a| a.reference == reference)
-            .map(|a| a.body.clone())
-    }
-}
-
 /// Additive HRW/HLC metadata carried on peer hello and heartbeat wire payloads.
 ///
 /// Older peers omit every field; defaults preserve 100% backward compatibility.

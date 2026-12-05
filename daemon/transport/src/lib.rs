@@ -43,6 +43,7 @@ pub mod routes;
 mod server;
 pub mod stream;
 pub mod stream_metrics;
+mod stream_remote;
 pub mod terminal;
 pub mod ui;
 pub mod views;

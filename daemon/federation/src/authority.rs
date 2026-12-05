@@ -21,10 +21,14 @@ use sw_kernel::replica::ViewState;
 use sw_kernel::{Body, CapabilityName, Code, EffectError, Entry, LogReader, OperationId, Seq};
 use tokio::task::JoinSet;
 
+use crate::authority_dedupe::{
+    apply_invalidation, artifacts_by_digest, artifacts_by_ref, snapshot_page,
+    supports_artifact_dedupe, tombstone_and_invalidation,
+};
 use crate::catalogue;
 use crate::peers::failed;
 use crate::replica::reason;
-use crate::wire::{Artifact, Frame, Page, ResourceGeneration, SnapshotPage, Tombstone};
+use crate::wire::{Frame, Page, ResourceGeneration, SnapshotPage};
 
 /// A page's byte budget when the catalogue names none.
 pub const DEFAULT_BYTES: usize = 256 << 10;
@@ -36,19 +40,19 @@ const HELD_FOR: SignedDuration = SignedDuration::from_secs(120);
 
 /// One part of a snapshot: a View's state, or an entry of an Operation open at its position.
 #[derive(Debug, Clone)]
-enum Part {
+pub(crate) enum Part {
     View(Box<ViewState>),
     Frame(Box<Frame>),
 }
 
 /// A snapshot held for one catalogue while it takes its pages.
 #[derive(Debug, Clone)]
-struct Held {
-    seq: u64,
-    epoch: u64,
-    generations: Vec<ResourceGeneration>,
-    parts: Vec<Part>,
-    taken: Timestamp,
+pub(crate) struct Held {
+    pub(crate) seq: u64,
+    pub(crate) epoch: u64,
+    pub(crate) generations: Vec<ResourceGeneration>,
+    pub(crate) parts: Vec<Part>,
+    pub(crate) taken: Timestamp,
 }
 
 /// What this daemon serves its catalogues: a reader of its log, and the snapshot each is
@@ -59,6 +63,9 @@ pub struct Served {
     held: Mutex<BTreeMap<String, Held>>,
     /// Base replication permit derived once from the immutable registry and View folds.
     permit_base: OnceLock<Permit>,
+    /// Per-catalogue confirmed artifact content digests to avoid re-shipping identical bodies
+    /// across repeated inventory reads (F28).
+    dedupe: Mutex<crate::authority_dedupe::DedupeTracker>,
 }
 
 /// The capabilities whose Operations a catalogue replicates, and the pointer in each one's
@@ -171,21 +178,86 @@ impl Served {
         after: u64,
         bytes: usize,
     ) -> Result<Page, EffectError> {
+        self.page_inner(daemon, None, permit, after, bytes).await
+    }
+
+    /// The page of the entries after `after` within `bytes` for `catalogue`, skipping artifact
+    /// bodies whose content digest `catalogue` has already durably confirmed (F28).
+    pub async fn page_for_catalogue(
+        &self,
+        daemon: &Daemon,
+        catalogue: &str,
+        permit: &Permit,
+        after: u64,
+        bytes: usize,
+    ) -> Result<Page, EffectError> {
+        self.page_inner(daemon, Some(catalogue), permit, after, bytes)
+            .await
+    }
+
+    /// Serves a replication page for an enrolled `peer`, enabling F28 content-digest dedupe
+    /// only when the peer's advertised protocol revision supports it.
+    pub async fn page_for_peer(
+        &self,
+        daemon: &Daemon,
+        peer: &crate::peers::Peer,
+        permit: &Permit,
+        after: u64,
+        bytes: usize,
+    ) -> Result<Page, EffectError> {
+        let dedupe = peer
+            .protocols
+            .as_ref()
+            .and_then(|p| p.peers.as_deref())
+            .is_some_and(supports_artifact_dedupe);
+        let cat = dedupe.then_some(peer.daemon.as_str());
+        self.page_inner(daemon, cat, permit, after, bytes).await
+    }
+
+    async fn page_inner(
+        &self,
+        daemon: &Daemon,
+        catalogue: Option<&str>,
+        permit: &Permit,
+        after: u64,
+        bytes: usize,
+    ) -> Result<Page, EffectError> {
         let reader = self.reader(daemon).await?;
+        let dedupe_state = match catalogue {
+            Some(cat) => Some(self.dedupe.lock().map_err(store)?.advance(cat, after)),
+            None => None,
+        };
         let info = daemon.info();
         let origin = info.id.to_string();
         let epoch = info.epoch.get();
         let build = info.build.clone();
         let permit = permit.clone();
+        let (generation, confirmed) = match dedupe_state {
+            Some((generation, confirmed)) => (Some(generation), Some(confirmed)),
+            None => (None, None),
+        };
         let mut work = JoinSet::new();
         work.spawn_blocking(move || {
             let reader = reader.lock().map_err(store)?;
-            read_page(&reader, &permit, origin, epoch, build, after, bytes)
+            read_page(
+                &reader, &permit, origin, epoch, build, after, bytes, confirmed,
+            )
         });
-        work.join_next()
+        let (page, net_shipped, invalidated) = work
+            .join_next()
             .await
             .ok_or_else(|| store("the page read ended without an answer"))?
-            .map_err(store)?
+            .map_err(store)??;
+        if let (Some(cat), Some(generation)) = (catalogue, generation) {
+            self.dedupe.lock().map_err(store)?.record_page(
+                cat,
+                generation,
+                page.through,
+                net_shipped,
+                &invalidated,
+            );
+        }
+        Ok(page)
     }
 
     /// One page of the snapshot `catalogue` is taking: a new one at offset 0, else the page
@@ -200,6 +272,7 @@ impl Served {
         bytes: usize,
     ) -> Result<SnapshotPage, EffectError> {
         if offset == 0 {
+            self.dedupe.lock().map_err(store)?.reset(catalogue);
             let snapshot = daemon
                 .replication_snapshot(
                     catalogue::VIEWS.iter().map(|v| (*v).to_owned()).collect(),
@@ -293,24 +366,7 @@ impl Served {
     }
 }
 
-/// The artifacts a result entry retained its output in, with their bodies.
-fn artifacts(reader: &LogReader, entry: &Entry) -> Result<Vec<Artifact>, EffectError> {
-    let Body::Result(result) = &entry.body else {
-        return Ok(Vec::new());
-    };
-    let mut out = Vec::new();
-    for reference in &result.artifacts {
-        if let Some(body) = reader.artifact(reference.reference).map_err(store)? {
-            out.push(Artifact {
-                reference: reference.reference.to_string(),
-                body,
-            });
-        }
-    }
-    Ok(out)
-}
-
-fn size<T: serde::Serialize>(value: &T) -> usize {
+pub(crate) fn size<T: serde::Serialize>(value: &T) -> usize {
     serde_json::to_string(value).map_or(usize::MAX / 2, |t| t.len())
 }
 
@@ -396,6 +452,13 @@ fn known(
     }))
 }
 
+type PageResult = (
+    Page,
+    BTreeMap<OperationId, BTreeSet<String>>,
+    Vec<(OperationId, BTreeSet<String>)>,
+);
+
+#[allow(clippy::too_many_arguments)]
 fn read_page(
     reader: &LogReader,
     permit: &Permit,
@@ -404,7 +467,8 @@ fn read_page(
     build: String,
     after: u64,
     budget: usize,
-) -> Result<Page, EffectError> {
+    confirmed: Option<BTreeMap<OperationId, BTreeSet<String>>>,
+) -> Result<PageResult, EffectError> {
     let first = reader.first().map_err(store)?.map_or(0, Seq::get);
     let last = reader.last().map_err(store)?.map_or(0, |c| c.seq.get());
     if after > last {
@@ -428,10 +492,15 @@ fn read_page(
         artifacts: Vec::new(),
     };
     if after == last {
-        return Ok(page);
+        return Ok((page, BTreeMap::new(), Vec::new()));
     }
     let mut seen: BTreeMap<OperationId, Known> = BTreeMap::new();
     let mut backfilled: BTreeSet<OperationId> = BTreeSet::new();
+    let dedupe_enabled = confirmed.is_some();
+    let mut live_confirmed = confirmed.unwrap_or_default();
+    let mut page_live_ops: BTreeMap<OperationId, BTreeSet<String>> = BTreeMap::new();
+    let mut page_refs: BTreeSet<String> = BTreeSet::new();
+    let mut invalidated: Vec<(OperationId, BTreeSet<String>)> = Vec::new();
     let mut heartbeat_frame_index: Option<usize> = None;
     let (mut read, mut used) = (0, 0);
     while read < MAX_ROWS {
@@ -477,27 +546,8 @@ fn read_page(
                     .map(|generation| ResourceGeneration { id, generation }),
                 _ => None,
             };
-            let tombstone = match &entry.body {
-                Body::Resnapshot(r) => match &r.replaced {
-                    Some(replaced) => {
-                        let (from, through) = (replaced.from.get(), replaced.through.get());
-                        let kept = reader
-                            .operation(operation)
-                            .map_err(store)?
-                            .iter()
-                            .map(|l| l.cursor.seq.get())
-                            .filter(|s| *s >= from && *s <= through)
-                            .collect();
-                        Some(Tombstone {
-                            from,
-                            through,
-                            kept,
-                        })
-                    }
-                    None => None,
-                },
-                _ => None,
-            };
+            let (tombstone, op_invalidation) =
+                tombstone_and_invalidation(reader, operation, &entry)?;
             // A dynamic-feed Operation may have had its opening Accepted/Intent skipped on an
             // earlier page (before its first matching Result existed) or omitted from an older
             // snapshot; ship them ahead of its first forward frame in this page so the replica
@@ -519,7 +569,11 @@ fn read_page(
                     }
                 }
             }
-            let shipped = artifacts(reader, &entry)?;
+            let (shipped, referenced_digests) = if dedupe_enabled {
+                artifacts_by_digest(reader, &entry, &live_confirmed, &page_live_ops)?
+            } else {
+                (artifacts_by_ref(reader, &entry, &page_refs)?, Vec::new())
+            };
             let frame = Frame {
                 origin: origin.clone(),
                 epoch: logged.cursor.epoch.get(),
@@ -542,7 +596,7 @@ fn read_page(
                 continue;
             }
             if !page.frames.is_empty() && used + n > budget {
-                return Ok(page);
+                return Ok((page, page_live_ops, invalidated));
             }
             used += n;
             if !prefix_frames.is_empty() {
@@ -554,75 +608,24 @@ fn read_page(
             }
             page.frames.push(frame);
             for artifact in shipped {
-                if !page
-                    .artifacts
-                    .iter()
-                    .any(|a| a.reference == artifact.reference)
-                {
+                if page_refs.insert(artifact.reference.clone()) {
                     page.artifacts.push(artifact);
+                }
+            }
+            if dedupe_enabled {
+                if !referenced_digests.is_empty() {
+                    page_live_ops
+                        .entry(operation)
+                        .or_default()
+                        .extend(referenced_digests);
+                }
+                if let Some((inv_op, surviving)) = op_invalidation {
+                    apply_invalidation(&mut live_confirmed, &mut page_live_ops, inv_op, &surviving);
+                    invalidated.push((inv_op, surviving));
                 }
             }
             page.through = seq;
         }
     }
-    Ok(page)
-}
-
-fn snapshot_page(
-    reader: &LogReader,
-    held: &Held,
-    origin: String,
-    build: String,
-    offset: u64,
-    budget: usize,
-) -> Result<SnapshotPage, EffectError> {
-    let mut page = SnapshotPage {
-        origin,
-        epoch: held.epoch,
-        build,
-        seq: held.seq,
-        offset,
-        next: 0,
-        total: held.parts.len() as u64,
-        generations: if offset == 0 {
-            held.generations.clone()
-        } else {
-            Vec::new()
-        },
-        views: Vec::new(),
-        frames: Vec::new(),
-        artifacts: Vec::new(),
-    };
-    let mut used = 0;
-    for (index, part) in held.parts.iter().enumerate().skip(offset as usize) {
-        let (n, shipped) = match part {
-            Part::View(state) => (size(state), Vec::new()),
-            Part::Frame(frame) => {
-                let shipped = artifacts(reader, &frame.entry)?;
-                (
-                    size(frame) + shipped.iter().map(size).sum::<usize>(),
-                    shipped,
-                )
-            }
-        };
-        if index as u64 > offset && used + n > budget {
-            page.next = index as u64;
-            break;
-        }
-        used += n;
-        match part {
-            Part::View(state) => page.views.push((**state).clone()),
-            Part::Frame(frame) => page.frames.push((**frame).clone()),
-        }
-        for artifact in shipped {
-            if !page
-                .artifacts
-                .iter()
-                .any(|a| a.reference == artifact.reference)
-            {
-                page.artifacts.push(artifact);
-            }
-        }
-    }
-    Ok(page)
+    Ok((page, page_live_ops, invalidated))
 }
