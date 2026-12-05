@@ -8,6 +8,7 @@ use sw_compute::{OperationContext, RunDir, WorkspaceFsReply};
 
 use crate::failure::WorkspaceFailure;
 use crate::fs::args::{EditArgument, EditKind};
+use crate::fs::prefetch::Wanted;
 use crate::fs::{PATCH_TIMEOUT, READ_TIMEOUT, Reached, at_rest, running};
 use crate::step::{Gap, Origin, Snapshot, SnapshotAt, SnapshotFile};
 
@@ -173,7 +174,11 @@ pub(super) async fn check_anchors(
         include_line_numbers: false,
         timeout: READ_TIMEOUT,
     };
-    let reply = running(&reached.machine, reached.fs.read(op, request).await?)?;
+    // A read only: the pre-read may be answered from one guest command, never the patch.
+    let fs = reached
+        .prefetched(op, &[Wanted::Read(request.clone())], None)
+        .await?;
+    let reply = running(&reached.machine, fs.read(op, request).await?)?;
     let mut problems: Vec<PatchProblem> = Vec::new();
     for (i, (anchor, line, expected)) in wanted.iter().enumerate() {
         let item = reply.items.get(i);

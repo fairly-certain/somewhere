@@ -8,15 +8,16 @@ use std::pin::Pin;
 use std::task::Poll;
 
 use serde_json::json;
-use sw_compute::OperationContext;
 use sw_compute::workspace_fs::{
     ListRequest, READ_HARD_CAP_BYTES, ReadItem, ReadReply, ReadRequest,
 };
+use sw_compute::{OperationContext, RunDir};
 use sw_kernel_types::EffectCall;
 use sw_verb::{Described, Plain, Ran, RepeatableRead, Verb};
 
 use super::args::OutlineArguments;
 use super::out::{FileOutline, OutlineOut};
+use super::prefetch::{Find, Speculate, Wanted};
 use super::read::{RUNNING, SCOPE};
 use super::{READ_TIMEOUT, running};
 use crate::Instances;
@@ -120,20 +121,26 @@ pub(crate) async fn outline(
     )
     .unwrap_or(DEFAULT_MAX_FILES);
 
-    let (mut target_paths, mut truncated) = if !arguments.paths.is_empty() {
+    let (mut target_paths, mut truncated, fs) = if !arguments.paths.is_empty() {
         let trunc = arguments.paths.len() > max_files;
         let paths: Vec<String> = arguments.paths.into_iter().take(max_files).collect();
-        (paths, trunc)
+        let wanted: Vec<Wanted> = read_requests(&reached.name, &root, &paths)
+            .into_iter()
+            .map(Wanted::Read)
+            .collect();
+        let fs = reached.prefetched(op, &wanted, None).await?;
+        (paths, trunc, fs)
     } else {
         let dir_path = match arguments.path.as_deref().map(|p| p.trim_matches('/')) {
             Some("." | "") | None => String::new(),
             Some(other) => other.to_owned(),
         };
+        let depth = arguments.depth.unwrap_or(DEFAULT_DEPTH).min(8);
         let list_req = ListRequest {
             machine: reached.name.clone(),
             root: root.clone(),
-            path: dir_path,
-            depth: Some(arguments.depth.unwrap_or(DEFAULT_DEPTH).min(8)),
+            path: dir_path.clone(),
+            depth: Some(depth),
             max_entries: Some(500),
             include_hidden: Some(false),
             skip: Some(
@@ -144,7 +151,11 @@ pub(crate) async fn outline(
             ),
             timeout: READ_TIMEOUT,
         };
-        let listed = running(&reached.machine, reached.fs.list(op, list_req).await?)?;
+        let speculate = speculation(&root, dir_path, depth, arguments.exclude_tests, max_files);
+        let fs = reached
+            .prefetched(op, &[Wanted::List(list_req.clone())], Some(&speculate))
+            .await?;
+        let listed = running(&reached.machine, fs.list(op, list_req).await?)?;
         if let Some(err) = listed.error {
             return Err(WorkspaceFailure::Arguments(format!(
                 "{}: {}",
@@ -164,33 +175,19 @@ pub(crate) async fn outline(
         sources.sort();
         let trunc = listed.truncated || sources.len() > max_files;
         sources.truncate(max_files);
-        (sources, trunc)
+        (sources, trunc, fs)
     };
 
-    let chunk_futures: Vec<BoxFuture<'_, Result<ReadReply, WorkspaceFailure>>> = target_paths
-        .chunks(READ_BATCH_FILES)
-        .map(|chunk| {
-            let items: Vec<ReadItem> = chunk
-                .iter()
-                .map(|path| ReadItem {
-                    path: path.clone(),
-                    ..ReadItem::default()
-                })
-                .collect();
-            let read_req = ReadRequest {
-                machine: reached.name.clone(),
-                root: root.clone(),
-                items,
-                max_total_bytes: Some(READ_HARD_CAP_BYTES),
-                include_line_numbers: false,
-                timeout: READ_TIMEOUT,
-            };
-            let machine = reached.machine.clone();
-            let fs = &reached.fs;
-            Box::pin(async move { running(&machine, fs.read(op, read_req).await?) })
-                as BoxFuture<'_, Result<ReadReply, WorkspaceFailure>>
-        })
-        .collect();
+    let chunk_futures: Vec<BoxFuture<'_, Result<ReadReply, WorkspaceFailure>>> =
+        read_requests(&reached.name, &root, &target_paths)
+            .into_iter()
+            .map(|read_req| {
+                let machine = reached.machine.clone();
+                let fs = &fs;
+                Box::pin(async move { running(&machine, fs.read(op, read_req).await?) })
+                    as BoxFuture<'_, Result<ReadReply, WorkspaceFailure>>
+            })
+            .collect();
     let replies = join_all(chunk_futures).await;
 
     let mut files = Vec::with_capacity(target_paths.len());
@@ -250,6 +247,74 @@ pub(crate) async fn outline(
     ))
 }
 
+/// The read batches that load `paths`, [`READ_BATCH_FILES`] at a time.
+fn read_requests(machine: &str, root: &RunDir, paths: &[String]) -> Vec<ReadRequest> {
+    paths
+        .chunks(READ_BATCH_FILES)
+        .map(|chunk| ReadRequest {
+            machine: machine.to_owned(),
+            root: root.clone(),
+            items: chunk
+                .iter()
+                .map(|path| ReadItem {
+                    path: path.clone(),
+                    ..ReadItem::default()
+                })
+                .collect(),
+            max_total_bytes: Some(READ_HARD_CAP_BYTES),
+            include_line_numbers: false,
+            timeout: READ_TIMEOUT,
+        })
+        .collect()
+}
+
+/// The extensions [`is_source_file`] takes, as `find -iname` patterns.
+const SOURCE_PATTERNS: [&str; 14] = [
+    "*.ts", "*.tsx", "*.js", "*.jsx", "*.mjs", "*.cjs", "*.rs", "*.go", "*.py", "*.java", "*.kt",
+    "*.kts", "*.vue", "*.svelte",
+];
+/// The paths [`is_test_file`] takes, as `find -ipath` patterns.
+const TEST_PATTERNS: [&str; 5] = [
+    "*.test.*",
+    "*.spec.*",
+    "*/__tests__/*",
+    "*_test.go",
+    "*_test.rs",
+];
+
+/// The files the guest picks to load after listing `dir`, as the listing above selects them:
+/// non-hidden source files outside the skipped names, sorted, the first `max_files`.
+fn speculation(
+    root: &RunDir,
+    dir: String,
+    depth: u64,
+    exclude_tests: bool,
+    max_files: usize,
+) -> Speculate {
+    let prune = std::iter::once(".*")
+        .chain(super::capsule::SKIP)
+        .map(str::to_owned)
+        .collect();
+    Speculate {
+        root: root.clone(),
+        exact: Vec::new(),
+        finds: vec![Find {
+            dir,
+            max_depth: depth.clamp(1, 16),
+            only_deepest: false,
+            prune,
+            names: SOURCE_PATTERNS.iter().map(|p| (*p).to_owned()).collect(),
+            fold_case: true,
+            exclude: if exclude_tests {
+                TEST_PATTERNS.iter().map(|p| (*p).to_owned()).collect()
+            } else {
+                Vec::new()
+            },
+        }],
+        max_files,
+    }
+}
+
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 async fn join_all<T>(mut futures: Vec<BoxFuture<'_, T>>) -> Vec<T> {
@@ -276,7 +341,7 @@ async fn join_all<T>(mut futures: Vec<BoxFuture<'_, T>>) -> Vec<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -322,6 +387,97 @@ export class DeskSession {
         );
         assert_eq!(symbols[2].line, 6);
         assert_eq!(symbols[2].end_line, 9);
+    }
+
+    /// The files a `find` the guest runs picks in `dir`, without the leading `./`, sorted.
+    pub(in crate::fs) fn found(dir: &std::path::Path, argv: &[String]) -> Vec<String> {
+        let out = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut paths: Vec<String> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|p| p.trim_start_matches("./").to_owned())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn the_guest_picks_the_sources_the_listing_would() {
+        let home = tempfile::tempdir().unwrap();
+        let names = [
+            "a.ts",
+            "B.TSX",
+            "c.Js",
+            "d.jsx",
+            "e.mjs",
+            "f.cjs",
+            "g.rs",
+            "h.go",
+            "i.py",
+            "j.java",
+            "k.kt",
+            "l.kts",
+            "m.vue",
+            "n.svelte",
+            "o.md",
+            "p.json",
+            "q",
+            "r.ts.bak",
+            "s.c",
+            "t.test.ts",
+            "u.SPEC.js",
+            "v_test.go",
+            "w_test.rs",
+            "x_TEST.GO",
+            "y.tests.ts",
+            "__tests__/z.ts",
+            "__TESTS__/zz.ts",
+            "a.test.d/inner.ts",
+            "sub/__tests__x/k.ts",
+            "sub/deep/er/most/far.ts",
+            "node_modules/n.ts",
+            "target/t.rs",
+            ".hidden/h.ts",
+            ".dot.ts",
+            "sub/.git/g.ts",
+        ];
+        for name in names {
+            let path = home.path().join("src").join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        // What the outline keeps from a listing of `src`: files at depth 4 or less, outside
+        // hidden and skipped names.
+        let listed: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|n| n.split('/').count() <= 4)
+            .filter(|n| {
+                !n.split('/').any(|part| {
+                    part.starts_with('.') || super::super::capsule::SKIP.contains(&part)
+                })
+            })
+            .collect();
+        for exclude_tests in [false, true] {
+            let speculate = speculation(&RunDir::Home, "src".into(), 4, exclude_tests, 60);
+            let picked = found(home.path(), &speculate.finds[0].argv());
+            let mut expected: Vec<String> = listed
+                .iter()
+                .map(|n| format!("src/{n}"))
+                .filter(|p| is_source_file(p) && (!exclude_tests || !is_test_file(p)))
+                .collect();
+            expected.sort();
+            assert_eq!(picked, expected, "exclude_tests: {exclude_tests}");
+        }
     }
 
     #[tokio::test]
@@ -450,6 +606,7 @@ export class DeskSession {
                 kind: ProviderKind::new("fake").unwrap(),
                 checkouts: None,
                 fs: Some(fs.clone()),
+                prefetch: None,
             }],
             host: Some(id),
         };

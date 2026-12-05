@@ -23,6 +23,7 @@ pub(crate) mod fast;
 mod out;
 mod outline;
 mod patch;
+pub(crate) mod prefetch;
 mod read;
 pub(crate) mod revert;
 mod run;
@@ -216,6 +217,8 @@ fn writer_lease(always: bool) -> LeaseDecl {
 /// A machine reached through its instance's workspace calls.
 pub(crate) struct Reached {
     pub(crate) fs: Arc<dyn WorkspaceFs>,
+    /// Batches of reads in one guest command, when `fs` is the executor fallback.
+    pub(crate) prefetch: Option<prefetch::Prefetch>,
     /// The machine as its instance lists it.
     pub(crate) name: String,
     /// The machine as the call named it.
@@ -235,9 +238,33 @@ impl Instances {
             })?;
         Ok(Reached {
             fs,
+            prefetch: reach.prefetch.clone(),
             name: name.to_owned(),
             machine: scope.machine.clone(),
         })
+    }
+}
+
+impl Reached {
+    /// The workspace calls to serve `wanted`, and the loads `speculate` picks, through: one
+    /// guest command answering them all over the executor fallback, else the calls as they are.
+    /// Only reads, listings, stats and searches are ever answered so; patches and warm
+    /// commands go through [`Reached::fs`].
+    pub(crate) async fn prefetched(
+        &self,
+        op: &sw_compute::OperationContext,
+        wanted: &[prefetch::Wanted],
+        speculate: Option<&prefetch::Speculate>,
+    ) -> Result<Arc<dyn WorkspaceFs>, WorkspaceFailure> {
+        match &self.prefetch {
+            None => Ok(self.fs.clone()),
+            Some(prefetch) => running(
+                &self.machine,
+                prefetch
+                    .fetch(op, &self.name, READ_TIMEOUT, wanted, speculate)
+                    .await?,
+            ),
+        }
     }
 }
 

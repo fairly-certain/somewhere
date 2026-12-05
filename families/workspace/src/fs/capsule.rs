@@ -9,13 +9,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
-use sw_compute::OperationContext;
 use sw_compute::workspace_fs::{ListRequest, ReadItem, ReadRequest};
+use sw_compute::{OperationContext, RunDir};
 use sw_kernel_types::EffectCall;
 use sw_verb::{Described, Plain, Ran, RepeatableRead, Verb};
 
 use super::args::CapsuleArguments;
 use super::out::{CapsuleCommand, CapsuleOut};
+use super::prefetch::{Find, Speculate, Wanted};
 use super::read::{RUNNING, SCOPE};
 use super::{READ_TIMEOUT, running};
 use crate::Instances;
@@ -133,7 +134,11 @@ pub(crate) async fn capsule(
         skip: Some(SKIP.iter().map(|s| (*s).to_owned()).collect()),
         timeout: READ_TIMEOUT,
     };
-    let listed = running(&reached.machine, reached.fs.list(op, listing).await?)?;
+    let speculate = speculation(&root, depth);
+    let fs = reached
+        .prefetched(op, &[Wanted::List(listing.clone())], Some(&speculate))
+        .await?;
+    let listed = running(&reached.machine, fs.list(op, listing).await?)?;
     let paths: BTreeSet<String> = listed
         .entries
         .iter()
@@ -163,7 +168,7 @@ pub(crate) async fn capsule(
             include_line_numbers: false,
             timeout: READ_TIMEOUT,
         };
-        let reply = running(&reached.machine, reached.fs.read(op, request).await?)?;
+        let reply = running(&reached.machine, fs.read(op, request).await?)?;
         for read in reply.items {
             if read.exists && read.error.is_none() {
                 texts.insert(read.path, read.content);
@@ -236,6 +241,44 @@ pub(crate) async fn capsule(
         sub_manifests,
     };
     Ok(Ran::new(output, native, summary))
+}
+
+/// The sub-package manifests [`monorepo::read_items`] reads.
+const SUB_MANIFEST_READS: [&str; 4] = ["package.json", "Cargo.toml", "go.mod", "pyproject.toml"];
+/// The most of them it reads.
+const MAX_SUB_MANIFEST_READS: usize = 8;
+
+/// The files the guest picks to load after the listing, as the capsule picks them from it: the
+/// root's manifests and hint files, then the sub-package manifests it reads, those two levels
+/// deep before those three deep, outside hidden and skipped directories.
+fn speculation(root: &RunDir, depth: u64) -> Speculate {
+    let exact = MANIFESTS
+        .iter()
+        .map(|(name, _)| *name)
+        .chain(HINT_FILES)
+        .map(str::to_owned)
+        .collect();
+    let prune: Vec<String> = std::iter::once(".*")
+        .chain(SKIP)
+        .map(str::to_owned)
+        .collect();
+    let finds = (2..=depth)
+        .map(|level| Find {
+            dir: String::new(),
+            max_depth: level,
+            only_deepest: true,
+            prune: prune.clone(),
+            names: SUB_MANIFEST_READS.iter().map(|n| (*n).to_owned()).collect(),
+            fold_case: false,
+            exclude: Vec::new(),
+        })
+        .collect();
+    Speculate {
+        root: root.clone(),
+        exact,
+        finds,
+        max_files: MAX_SUB_MANIFEST_READS,
+    }
 }
 
 fn item(path: &str, max_bytes: u64) -> ReadItem {
@@ -613,6 +656,59 @@ mod tests {
             hint_lines("# Hints\n\n- use vp fmt\n* run make check\n"),
             vec!["# Hints", "use vp fmt", "run make check"]
         );
+    }
+
+    #[test]
+    fn the_guest_picks_the_sub_manifests_the_capsule_reads() {
+        let home = tempfile::tempdir().unwrap();
+        let names = [
+            "package.json",
+            "web/package.json",
+            "web/Cargo.toml",
+            "a/go.mod",
+            "b/pyproject.toml",
+            "c/setup.py",
+            "d/pom.xml",
+            "apps/admin/package.json",
+            "apps/zed/go.mod",
+            "crates/core/Cargo.toml",
+            "x/y/z/package.json",
+            ".hidden/package.json",
+            "apps/.cache/package.json",
+            "node_modules/n/package.json",
+            "vendor/package.json",
+            "e/PACKAGE.JSON",
+        ];
+        for name in names {
+            let path = home.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "{}").unwrap();
+        }
+        for depth in 1..=DEPTH_CAP {
+            // What the capsule reads from a listing this deep, outside the skipped names.
+            let paths: BTreeSet<String> = names
+                .iter()
+                .filter(|n| n.split('/').count() as u64 <= depth)
+                .filter(|n| !n.split('/').any(|part| SKIP.contains(&part)))
+                .map(|n| (*n).to_owned())
+                .collect();
+            let reads: Vec<String> =
+                monorepo::read_items(&monorepo::discover_sub_manifests(&paths))
+                    .into_iter()
+                    .map(|i| i.path)
+                    .collect();
+            let speculate = speculation(&RunDir::Home, depth);
+            let mut picked = Vec::new();
+            for find in &speculate.finds {
+                picked.extend(super::super::outline::tests::found(
+                    home.path(),
+                    &find.argv(),
+                ));
+            }
+            picked.truncate(speculate.max_files);
+            assert_eq!(picked, reads, "depth {depth}");
+            assert_eq!(speculate.exact.len(), MANIFESTS.len() + HINT_FILES.len());
+        }
     }
 
     #[test]

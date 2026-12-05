@@ -12,6 +12,7 @@ use sw_verb::{Described, Plain, Ran, RepeatableRead, Verb};
 
 use super::args::{ListArguments, ReadArguments, SearchArguments};
 use super::out::{ListOut, ReadOut, SearchOut};
+use super::prefetch::Wanted;
 use super::{READ_TIMEOUT, running};
 use crate::Instances;
 use crate::failure::WorkspaceFailure;
@@ -86,7 +87,10 @@ pub(crate) async fn read(
         include_line_numbers: arguments.include_line_numbers,
         timeout: READ_TIMEOUT,
     };
-    let reply = running(&reached.machine, reached.fs.read(op, request).await?)?;
+    let fs = reached
+        .prefetched(op, &[Wanted::Read(request.clone())], None)
+        .await?;
+    let reply = running(&reached.machine, fs.read(op, request).await?)?;
     let found = reply.items.iter().filter(|i| i.exists).count();
     let summary = format!(
         "Read {found} of {} files ({} bytes) in {} on {}.",

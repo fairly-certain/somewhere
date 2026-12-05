@@ -139,6 +139,8 @@ struct Reach {
     kind: ProviderKind,
     checkouts: Option<Checkouts>,
     fs: Option<Arc<dyn WorkspaceFs>>,
+    /// Batches of reads in one guest command, when `fs` is the executor fallback.
+    prefetch: Option<fs::prefetch::Prefetch>,
 }
 
 /// The instances the family reaches, and the host's own.
@@ -374,16 +376,24 @@ pub fn register_with_fast_reads(
                 (None, Some(executor)) if guest => Some(Checkouts::Git(executor.clone())),
                 (None, _) => None,
             };
-            let fs = settings
+            let given = settings
                 .workspace_fs
                 .get(&i.id)
                 .cloned()
-                .or_else(|| i.workspace_fs());
+                .or_else(|| i.workspace_fs.clone());
+            // Only the executor fallback runs a command per file: a kind's own channel and
+            // the root's calls are left as they are.
+            let prefetch = match (&given, &i.executor) {
+                (None, Some(executor)) => Some(fs::prefetch::Prefetch::new(executor.clone())),
+                _ => None,
+            };
+            let fs = given.or_else(|| i.workspace_fs());
             (checkouts.is_some() || fs.is_some()).then(|| Reach {
                 id: i.id.clone(),
                 kind: i.kind.clone(),
                 checkouts,
                 fs,
+                prefetch,
             })
         })
         .collect();
