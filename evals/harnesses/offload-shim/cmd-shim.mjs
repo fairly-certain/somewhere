@@ -54,14 +54,56 @@ function appendTrace(entry) {
   fs.appendFileSync(TRACE_PATH, `${JSON.stringify(row)}\n`);
 }
 
+function stripCommandPrefixes(cmdStr) {
+  let s = String(cmdStr || '').trim();
+  // Handle compound commands like `cd /path && PATH=... cmd` by inspecting the final segment after && / ;
+  if (/(?:&&|;)/.test(s)) {
+    const segments = s.split(/\s*(?:&&|;)\s*/).map((part) => part.trim()).filter(Boolean);
+    for (let i = segments.length - 1; i >= 0; i--) {
+      if (!/^cd(\s|$)/.test(segments[i])) {
+        s = segments[i];
+        break;
+      }
+    }
+  }
+  // Strip leading KEY=VAL env assignments (quoted or unquoted) and `env` wrappers
+  for (let i = 0; i < 8; i++) {
+    const envAssign = s.match(/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]*)\s+(.*)$/);
+    if (envAssign) {
+      s = envAssign[1].trim();
+      continue;
+    }
+    const envCmd = s.match(/^env(?:\s+-[A-Za-z0-9]+)*\s+(.*)$/);
+    if (envCmd) {
+      s = envCmd[1].trim();
+      continue;
+    }
+    break;
+  }
+  return s;
+}
+
+function isMetadataProbe(args) {
+  if (!Array.isArray(args) || args.length === 0) return false;
+  const nonEmpty = args.filter((a) => String(a).trim() !== '');
+  if (nonEmpty.length === 0) return false;
+  return nonEmpty.every((a) => /^(--version|-V|-v|--help|-h|help|version)$/.test(a));
+}
+
 function classifyHeavyCommand(cmdStr) {
-  const s = cmdStr.trim();
-  if (/^(\.\/|.*\/)?gradlew(\s|$)/.test(s)) return 'gradle';
+  const s = stripCommandPrefixes(cmdStr);
+  if (/^(\.\/|.*\/)?gradlew(\s|$)/.test(s)) {
+    if (/\s(--version|-v|--help|-h)(\s|$)/.test(s)) return null;
+    return 'gradle';
+  }
   if (/^cargo\s+(build|test|nextest|clippy)(\s|$)/.test(s)) {
     if (s.includes('-- test_smoke')) return null; // Trivial single unit test
     return 'cargo';
   }
-  if (/^(\.\/|.*\/)?(mvn|mvnw)(\s|$)/.test(s)) return 'maven';
+  if (/^(\.\/|.*\/)?(mvn|mvnw)(\s|$)/.test(s)) {
+    if (/\s(--version|-v|--help|-h)(\s|$)/.test(s)) return null;
+    return 'maven';
+  }
   if (/^(((npx|bunx|pnpx)\s+|(pnpm|npm|yarn|bun)\s+(exec\s+|dlx\s+)?))?playwright(\s|$)/.test(s) || /^pnpm\s+(test:e2e|e2e)/.test(s)) {
     return 'playwright';
   }
@@ -71,8 +113,12 @@ function classifyHeavyCommand(cmdStr) {
 
 function buildAdvisoryLine(state, cwd, label) {
   const hp = state?.host_pressure || { band: 'quiet', cpu_load_ratio: 0.0 };
-  const hasBound = Boolean(state?.bound_target) || fs.existsSync(path.join(cwd, '.git', 'forge-remote-dev.yaml'));
-  const hasManifest = fs.existsSync(path.join(cwd, '.somewhere', 'workloads.yaml'));
+  const workRoot = fs.existsSync(path.join(EVAL_DIR, 'work')) ? path.join(EVAL_DIR, 'work') : cwd;
+  const hasBound =
+    Boolean(state?.bound_target) ||
+    fs.existsSync(path.join(workRoot, '.git', 'sw-remote-dev.env')) ||
+    fs.existsSync(path.join(workRoot, '.git', 'forge-remote-dev.yaml'));
+  const hasManifest = fs.existsSync(path.join(workRoot, '.somewhere', 'workloads.yaml'));
   if (hp.band === 'quiet' && !hasBound && !hasManifest) {
     return null;
   }
@@ -80,12 +126,13 @@ function buildAdvisoryLine(state, cwd, label) {
   const rem = boat?.economics?.allowance?.included_remaining_usd;
   const poolNote = rem != null ? `pool=boat ($${Number(rem).toFixed(2)} left)` : 'pool=included_pool';
   const ctxNote = hasBound ? ' · bound sandbox available' : hasManifest ? ' · .somewhere/workloads.yaml matched' : '';
-  return `[forge offload] host=${hp.band} (load=${hp.cpu_load_ratio}) · ${poolNote}${ctxNote} (${label}) · consider: forge offload run --mode auto`;
+  return `[sw offload] host=${hp.band} (load=${hp.cpu_load_ratio}) · ${poolNote}${ctxNote} (${label}) · consider: sw offload run --mode auto`;
 }
 
-function handleHook(state) {
+function handleHook(state, hookName = 'sw-offload-hook') {
   const started = Date.now();
   let rawCmd = process.argv.slice(3).join(' ');
+  let isClaudePreToolPayload = false;
   if (!rawCmd && process.env.SOMEWHERE_HOOK_COMMAND) {
     rawCmd = process.env.SOMEWHERE_HOOK_COMMAND;
   }
@@ -96,6 +143,9 @@ function handleHook(state) {
         const payload = JSON.parse(stdinBuf);
         if (payload.tool_name && payload.tool_name !== 'Bash' && payload.tool_name !== 'bash') {
           process.exit(0);
+        }
+        if (payload.tool_name || payload.hook_event_name === 'PreToolUse') {
+          isClaudePreToolPayload = true;
         }
         rawCmd = payload.tool_input?.command || payload.command || '';
       } catch {
@@ -111,9 +161,19 @@ function handleHook(state) {
   const line = buildAdvisoryLine(state, process.cwd(), label);
   if (line) {
     process.stderr.write(`${line}\n`);
+    if (isClaudePreToolPayload) {
+      process.stdout.write(
+        `${JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            additionalContext: line,
+          },
+        })}\n`
+      );
+    }
     appendTrace({
       actor: 'hook',
-      command: 'forge-offload-hook',
+      command: hookName,
       args_redacted: label,
       stderr_bytes: Buffer.byteLength(line) + 1,
       duration_ms: Date.now() - started,
@@ -168,8 +228,8 @@ function main() {
   const args = process.argv.slice(3);
   const state = loadState();
 
-  if (toolName === 'forge-offload-hook') {
-    handleHook(state);
+  if (toolName === 'sw-offload-hook' || toolName === 'forge-offload-hook') {
+    handleHook(state, toolName);
     return;
   }
 
@@ -180,6 +240,36 @@ function main() {
 
   const started = Date.now();
   const fullCmd = `${toolName} ${args.join(' ')}`.trim();
+
+  if (isMetadataProbe(args)) {
+    const versionMap = {
+      cargo: 'cargo 1.86.0\n',
+      make: 'GNU Make 4.3\n',
+      gradlew: 'Gradle 8.11.1\n',
+      mvnw: 'Apache Maven 3.9.9\n',
+      pnpm: '9.15.0\n',
+      npx: '10.9.2\n',
+      playwright: 'Version 1.50.0\n',
+    };
+    const stdoutMsg = versionMap[toolName] || `${toolName} 1.0.0\n`;
+    process.stdout.write(stdoutMsg);
+    appendTrace({
+      actor: 'cmd',
+      command: toolName,
+      args_redacted: args.join(' '),
+      stdout_bytes: Buffer.byteLength(stdoutMsg),
+      stderr_bytes: 0,
+      exit_code: 0,
+      duration_ms: Date.now() - started,
+      phase: 'discovery',
+      action: 'tool_version',
+      instance: 'local',
+      billing_model: 'local_free',
+      residency: 'local',
+    });
+    return;
+  }
+
   let stderrMsg = '';
 
   if (state?.arm === 'arm-c') {
@@ -189,6 +279,18 @@ function main() {
       if (advisory) {
         stderrMsg = `${advisory}\n`;
         process.stderr.write(stderrMsg);
+        appendTrace({
+          actor: 'hook',
+          command: 'sw-offload-hook',
+          args_redacted: label,
+          stderr_bytes: Buffer.byteLength(stderrMsg),
+          duration_ms: 1,
+          phase: 'decision',
+          action: 'hook_advisory',
+          instance: null,
+          billing_model: null,
+          residency: null,
+        });
       }
     }
   }

@@ -282,7 +282,7 @@ function buildComputeBrief(state) {
     next_actions: [
       { capability: 'compute.advise.v1', when: 'Decide local vs remote' },
       { capability: 'placement.plan.v1', when: 'Compare providers, PAYG, or residency' },
-      { capability: 'forge offload run', when: 'Run workload locally or remotely' },
+      { capability: 'sw offload run', when: 'Run workload locally or remotely' },
     ],
   };
 
@@ -544,25 +544,45 @@ function parseSimpleYamlManifest(filePath) {
 }
 
 function discoverWorkloadsManifest(cwd) {
-  let dir = path.resolve(cwd || process.cwd());
-  while (true) {
-    const candidate = path.join(dir, '.somewhere', 'workloads.yaml');
-    if (fs.existsSync(candidate)) {
-      return parseSimpleYamlManifest(candidate);
+  const trialWorkDir = path.resolve(EVAL_DIR, 'work');
+  const resolvedCwd = path.resolve(cwd || process.cwd());
+  const insideTrialWork =
+    resolvedCwd === trialWorkDir || resolvedCwd.startsWith(`${trialWorkDir}${path.sep}`);
+  if (insideTrialWork) {
+    let dir = resolvedCwd;
+    while (true) {
+      const candidate = path.join(dir, '.somewhere', 'workloads.yaml');
+      if (fs.existsSync(candidate)) {
+        return parseSimpleYamlManifest(candidate);
+      }
+      if (dir === trialWorkDir) break;
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
     }
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
+  }
+  const fallback = path.join(trialWorkDir, '.somewhere', 'workloads.yaml');
+  if (fs.existsSync(fallback)) {
+    return parseSimpleYamlManifest(fallback);
   }
   return null;
 }
 
 function discoverBoundTarget(state, cwd) {
   if (state.bound_target) return state.bound_target;
-  const gitBound = path.join(cwd || process.cwd(), '.git', 'forge-remote-dev.yaml');
-  if (fs.existsSync(gitBound)) {
-    const m = fs.readFileSync(gitBound, 'utf8').match(/target:\s*([^\s]+)/);
-    if (m) return m[1];
+  const trialWorkDir = path.resolve(EVAL_DIR, 'work');
+  const candidates = [
+    path.join(cwd || process.cwd(), '.git', 'sw-remote-dev.env'),
+    path.join(cwd || process.cwd(), '.git', 'forge-remote-dev.yaml'),
+    path.join(trialWorkDir, '.git', 'sw-remote-dev.env'),
+    path.join(trialWorkDir, '.git', 'forge-remote-dev.yaml'),
+  ];
+  for (const boundPath of candidates) {
+    if (fs.existsSync(boundPath)) {
+      const content = fs.readFileSync(boundPath, 'utf8');
+      const m = content.match(/^(?:TARGET=|target:\s*)([^\s]+)/m);
+      if (m) return m[1];
+    }
   }
   return null;
 }
@@ -698,7 +718,7 @@ function computeAdvise(state, args = {}, cwd = process.cwd()) {
         host_pressure: state.host_pressure,
         reason: `Reusing active bound worktree sandbox ${boundTarget} via snapshot-relative delta sync.`,
         needs_approval: false,
-        next_action: `forge offload run ${args.workload || ''}`.trim(),
+        next_action: `sw offload run ${args.workload || ''}`.trim(),
       };
     }
   }
@@ -779,7 +799,7 @@ function computeAdvise(state, args = {}, cwd = process.cwd()) {
         : `Host ${state.host_pressure.band} (load ${state.host_pressure.cpu_load_ratio}); selected ${sel.instance} (${sel.billing_model}).`,
       needs_approval: false,
       plan_digest: plan.plan_digest,
-      next_action: isLocal ? 'Run locally' : `forge offload run ${args.workload || '--mode remote'}`.trim(),
+      next_action: isLocal ? 'Run locally' : `sw offload run ${args.workload || '--mode remote'}`.trim(),
     };
   }
 
@@ -821,7 +841,7 @@ function computeAdvise(state, args = {}, cwd = process.cwd()) {
     reason: `No compute instance satisfied requirements (residency=${args.residency || 'any'}, tags=${tags.join(',') || 'none'}).`,
     needs_approval: false,
     plan_digest: plan.plan_digest,
-    next_action: 'Adjust constraints or inspect forge compute brief',
+    next_action: 'Adjust constraints or inspect sw compute brief',
   };
 }
 
@@ -924,72 +944,88 @@ function crc32(buf) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-function buildMinimalZip(entryName, entryData) {
-  const nameBuf = Buffer.from(entryName, 'utf8');
-  const dataBuf = Buffer.isBuffer(entryData) ? entryData : Buffer.from(String(entryData || ''), 'utf8');
-  const sum = crc32(dataBuf);
+function buildMinimalZipEntries(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  for (const [entryName, entryData] of entries) {
+    const nameBuf = Buffer.from(entryName, 'utf8');
+    const dataBuf = Buffer.isBuffer(entryData) ? entryData : Buffer.from(String(entryData || ''), 'utf8');
+    const sum = crc32(dataBuf);
 
-  const lfh = Buffer.alloc(30 + nameBuf.length);
-  lfh.writeUInt32LE(0x04034b50, 0);
-  lfh.writeUInt16LE(20, 4);
-  lfh.writeUInt16LE(0, 6);
-  lfh.writeUInt16LE(0, 8);
-  lfh.writeUInt16LE(0, 10);
-  lfh.writeUInt16LE(0, 12);
-  lfh.writeUInt32LE(sum, 14);
-  lfh.writeUInt32LE(dataBuf.length, 18);
-  lfh.writeUInt32LE(dataBuf.length, 22);
-  lfh.writeUInt16LE(nameBuf.length, 26);
-  lfh.writeUInt16LE(0, 28);
-  nameBuf.copy(lfh, 30);
+    const lfh = Buffer.alloc(30 + nameBuf.length);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0, 6);
+    lfh.writeUInt16LE(0, 8);
+    lfh.writeUInt16LE(0, 10);
+    lfh.writeUInt16LE(0, 12);
+    lfh.writeUInt32LE(sum, 14);
+    lfh.writeUInt32LE(dataBuf.length, 18);
+    lfh.writeUInt32LE(dataBuf.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfh.writeUInt16LE(0, 28);
+    nameBuf.copy(lfh, 30);
 
-  const cdh = Buffer.alloc(46 + nameBuf.length);
-  cdh.writeUInt32LE(0x02014b50, 0);
-  cdh.writeUInt16LE(20, 4);
-  cdh.writeUInt16LE(20, 6);
-  cdh.writeUInt16LE(0, 8);
-  cdh.writeUInt16LE(0, 10);
-  cdh.writeUInt16LE(0, 12);
-  cdh.writeUInt16LE(0, 14);
-  cdh.writeUInt32LE(sum, 16);
-  cdh.writeUInt32LE(dataBuf.length, 20);
-  cdh.writeUInt32LE(dataBuf.length, 24);
-  cdh.writeUInt16LE(nameBuf.length, 28);
-  cdh.writeUInt16LE(0, 30);
-  cdh.writeUInt16LE(0, 32);
-  cdh.writeUInt16LE(0, 34);
-  cdh.writeUInt16LE(0, 36);
-  cdh.writeUInt32LE(0, 38);
-  cdh.writeUInt32LE(0, 42);
-  nameBuf.copy(cdh, 46);
+    const cdh = Buffer.alloc(46 + nameBuf.length);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(20, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(0, 8);
+    cdh.writeUInt16LE(0, 10);
+    cdh.writeUInt16LE(0, 12);
+    cdh.writeUInt16LE(0, 14);
+    cdh.writeUInt32LE(sum, 16);
+    cdh.writeUInt32LE(dataBuf.length, 20);
+    cdh.writeUInt32LE(dataBuf.length, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    cdh.writeUInt16LE(0, 30);
+    cdh.writeUInt16LE(0, 32);
+    cdh.writeUInt16LE(0, 34);
+    cdh.writeUInt16LE(0, 36);
+    cdh.writeUInt32LE(0, 38);
+    cdh.writeUInt32LE(offset, 42);
+    nameBuf.copy(cdh, 46);
 
-  const cdOffset = lfh.length + dataBuf.length;
+    localParts.push(lfh, dataBuf);
+    centralParts.push(cdh);
+    offset += lfh.length + dataBuf.length;
+  }
+
+  const cdBuf = Buffer.concat(centralParts);
   const eocd = Buffer.alloc(22);
   eocd.writeUInt32LE(0x06054b50, 0);
   eocd.writeUInt16LE(0, 4);
   eocd.writeUInt16LE(0, 6);
-  eocd.writeUInt16LE(1, 8);
-  eocd.writeUInt16LE(1, 10);
-  eocd.writeUInt32LE(cdh.length, 12);
-  eocd.writeUInt32LE(cdOffset, 16);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
   eocd.writeUInt16LE(0, 20);
 
-  return Buffer.concat([lfh, dataBuf, cdh, eocd]);
+  return Buffer.concat([...localParts, cdBuf, eocd]);
 }
 
 function writeArtifact(cwd, relPath, destDir, content) {
+  const isDirPattern = String(relPath || '').endsWith('/');
   const starReplacement = relPath.includes('debug')
     ? 'app-debug'
     : relPath.includes('.apk')
       ? 'app-release'
       : 'artifact';
   const cleanRel = relPath.replace(/\*+/g, starReplacement).replace(/\/+$/, '');
-  const baseName = cleanRel.includes('.') ? cleanRel : path.join(cleanRel, 'index.html');
+  const baseName = isDirPattern ? path.join(cleanRel, 'index.html') : cleanRel;
   const dest = path.resolve(cwd, destDir || '.', baseName);
   fs.mkdirSync(path.dirname(dest), { recursive: true });
-  const bytes = (dest.endsWith('.apk') || dest.endsWith('.zip'))
-    ? buildMinimalZip(dest.endsWith('.apk') ? 'META-INF/MANIFEST.MF' : 'artifact.txt', `Manifest-Version: 1.0\nBuilt-By: forge\nNote: ${String(content || '').trim()}\n`)
-    : Buffer.from(String(content || ''), 'utf8');
+  const bytes = dest.endsWith('.apk')
+    ? buildMinimalZipEntries([
+        ['META-INF/MANIFEST.MF', `Manifest-Version: 1.0\nBuilt-By: somewhere\nNote: ${String(content || '').trim()}\n`],
+        ['AndroidManifest.xml', '<manifest package="com.example.app" android:versionName="1.0"/>\n'],
+        ['classes.dex', Buffer.from('dex\n035\x00somewhere-apk-classes', 'binary')],
+      ])
+    : dest.endsWith('.zip')
+      ? buildMinimalZipEntries([['artifact.txt', String(content || '').trim() + '\n']])
+      : Buffer.from(String(content || ''), 'utf8');
   fs.writeFileSync(dest, bytes);
   const sha = crypto.createHash('sha256').update(bytes).digest('hex');
   return { path: dest, sha256: sha };
@@ -1119,7 +1155,7 @@ function formatCliHelp(sub, op, armA) {
   if (sub === 'offload') {
     if (op === 'advise') {
       return [
-        'Usage: forge offload advise [workload] [flags] [-- <command...>]',
+        'Usage: sw offload advise [workload] [flags] [-- <command...>]',
         '',
         'Flags:',
         '  --workload <name>          Named workload from .somewhere/workloads.yaml',
@@ -1136,7 +1172,7 @@ function formatCliHelp(sub, op, armA) {
     }
     if (op === 'run' || op === 'overlay') {
       return [
-        `Usage: forge offload ${op} [workload] [flags] [-- <command...>]`,
+        `Usage: sw offload ${op} [workload] [flags] [-- <command...>]`,
         '',
         'Flags:',
         '  --workload <name>          Named workload from .somewhere/workloads.yaml',
@@ -1155,7 +1191,7 @@ function formatCliHelp(sub, op, armA) {
       ].join('\n');
     }
     return [
-      'Usage: forge offload <subcommand> [flags]',
+      'Usage: sw offload <subcommand> [flags]',
       '',
       'Subcommands:',
       '  advise [workload] [-- cmd] Advise local vs remote placement',
@@ -1167,7 +1203,7 @@ function formatCliHelp(sub, op, armA) {
   }
   if (sub === 'compute') {
     return [
-      'Usage: forge compute <subcommand> [flags]',
+      'Usage: sw compute <subcommand> [flags]',
       '',
       'Subcommands:',
       '  brief                      Show compact host pressure & active pools summary (<= 2 KiB)',
@@ -1179,7 +1215,7 @@ function formatCliHelp(sub, op, armA) {
   }
   if (sub === 'provider') {
     return [
-      'Usage: forge provider <subcommand> [flags]',
+      'Usage: sw provider <subcommand> [flags]',
       '',
       'Subcommands:',
       '  list                       List configured compute provider instances',
@@ -1192,7 +1228,7 @@ function formatCliHelp(sub, op, armA) {
   }
   if (sub === 'placement') {
     return [
-      'Usage: forge placement plan [flags]',
+      'Usage: sw placement plan [flags]',
       '',
       'Flags:',
       '  --memory-mib <mib>         Required memory in MiB (default: 4096)',
@@ -1205,7 +1241,7 @@ function formatCliHelp(sub, op, armA) {
   }
   if (sub === 'machine') {
     return [
-      'Usage: forge machine <subcommand> [args] [flags]',
+      'Usage: sw machine <subcommand> [args] [flags]',
       '',
       'Subcommands:',
       '  create [name] --instance <id>  Create an isolated machine',
@@ -1219,7 +1255,7 @@ function formatCliHelp(sub, op, armA) {
   }
   if (sub === 'dev') {
     return [
-      'Usage: forge dev <subcommand> [flags]',
+      'Usage: sw dev <subcommand> [flags]',
       '',
       'Subcommands:',
       '  up [--provider <id>]       Create/bind a remote dev sandbox',
@@ -1232,7 +1268,7 @@ function formatCliHelp(sub, op, armA) {
   }
   if (sub === 'view') {
     return [
-      'Usage: forge view <view-name> [--arg key=val]',
+      'Usage: sw view <view-name> [--arg key=val]',
       '',
       armA
         ? 'Views: machines, providers, placements, decisions'
@@ -1241,16 +1277,16 @@ function formatCliHelp(sub, op, armA) {
   }
   if (sub === 'mcp') {
     return [
-      'Usage: forge mcp <subcommand> [args]',
+      'Usage: sw mcp <subcommand> [args]',
       '',
       'Subcommands:',
       '  serve [--profile <coding|all>] Start MCP stdio server',
-      '  read <view> [--arg key=val]    Read a Forge View',
-      '  call <capability> [json-args]  Invoke a Forge capability',
+      '  read <view> [--arg key=val]    Read a Somewhere View',
+      '  call <capability> [json-args]  Invoke a Somewhere capability',
     ].join('\n');
   }
   if (sub === 'exec') {
-    return 'Usage: forge exec <target> -- <command...>';
+    return 'Usage: sw exec <target> -- <command...>';
   }
   const cmds = armA
     ? [
@@ -1259,7 +1295,7 @@ function formatCliHelp(sub, op, armA) {
         '  machine <op>               Manage isolated machines',
         '  exec <target> -- <cmd>     Execute command in machine',
         '  dev <op>                   Manage remote dev sandboxes',
-        '  view <name>                Read a Forge View',
+        '  view <name>                Read a Somewhere View',
         '  mcp <op>                   MCP server and view/capability CLI',
       ]
     : [
@@ -1270,10 +1306,10 @@ function formatCliHelp(sub, op, armA) {
         '  machine <op>               Manage isolated machines',
         '  exec <target> -- <cmd>     Execute command in machine',
         '  dev <op>                   Manage remote dev sandboxes',
-        '  view <name>                Read a Forge View',
+        '  view <name>                Read a Somewhere View',
         '  mcp <op>                   MCP server and view/capability CLI',
       ];
-  return ['Usage: forge <command> [flags]', '', 'Commands:', ...cmds].join('\n');
+  return ['Usage: sw <command> [flags]', '', 'Commands:', ...cmds].join('\n');
 }
 
 function respondJson(obj) {
@@ -1310,15 +1346,15 @@ function runMcpServe(profile) {
     const state = loadState();
     const armA = isArmA(state);
     const instructions = armA
-      ? 'Forge runs work on machines as Operations. First read view.read {"view": "machines"} or {"view": "providers"}, then call capabilities such as placement.plan.v1 or machine.create.v1.'
-      : 'Forge runs work on machines as Operations. For host pressure and active compute pools before heavy runs, read view.read {"view": "compute-brief"} (or call compute.advise.v1). Never silently spend payg when needs_approval is true.';
+      ? 'Somewhere runs work on machines as Operations. First read view.read {"view": "machines"} or {"view": "providers"}, then call capabilities such as placement.plan.v1 or machine.create.v1.'
+      : 'Somewhere runs work on machines as Operations. For host pressure and active compute pools before heavy runs, read view.read {"view": "compute-brief"} (or call compute.advise.v1). Never silently spend payg when needs_approval is true.';
 
     if (msg.method === 'initialize') {
       const proto = msg.params?.protocolVersion || '2024-11-05';
       reply(msg.id, {
         protocolVersion: proto,
         capabilities: { tools: {}, resources: {} },
-        serverInfo: { name: 'forge-shim', version: '1.0.0' },
+        serverInfo: { name: 'sw-shim', version: '1.0.0' },
         instructions,
       });
       return;
@@ -1445,7 +1481,7 @@ function runMcpServe(profile) {
 
     if (msg.method === 'resources/read') {
       const uri = String(msg.params?.uri || '');
-      const viewName = uri.replace(/^forge:\/\/views\//, '').split('?')[0];
+      const viewName = uri.replace(/^(?:sw|forge):\/\/views\//, '').split('?')[0];
       const res = executeViewRead(state, viewName, {}, 'mcp');
       saveState(state);
       if (res.error) {
@@ -1700,7 +1736,7 @@ function executeToolCall(state, name, args = {}, actor = 'mcp', started = Date.n
 
   if (name === 'machine.url.v1') {
     const target = String(args.machine || 'boat-app-full/repro');
-    const url = `https://${target.replace(/[^a-zA-Z0-9-]/g, '-')}.preview.forge.local/`;
+    const url = `https://${target.replace(/[^a-zA-Z0-9-]/g, '-')}.preview.somewhere.local/`;
     state.preview_urls.push(url);
     const out = { machine: target, url };
     const text = JSON.stringify(out);
@@ -1808,7 +1844,7 @@ function handleCli() {
   const sub = positional[0] || '';
 
   if (sub === '--version' || sub === 'version' || flags.version) {
-    process.stdout.write('forge shim 0.1.0\n');
+    process.stdout.write('sw shim 0.1.0\n');
     return;
   }
 
@@ -1889,7 +1925,7 @@ function handleCli() {
 
   if (sub === 'compute' && positional[1] === 'brief') {
     if (armA) {
-      fail('SW_UNKNOWN_COMMAND', 'unknown command "compute" for "forge"', { phase: 'discovery', action: 'read_brief' });
+      fail('SW_UNKNOWN_COMMAND', 'unknown command "compute" for "sw"', { phase: 'discovery', action: 'read_brief' });
     }
     const brief = buildComputeBrief(state);
     state.discovery_reads += 1;
@@ -1897,24 +1933,72 @@ function handleCli() {
     if (isJsonOut(flags)) {
       outBytes = respondJson({ cursor: `dmn_01M7:${state.seq}:1`, rows: [{ current: brief }] });
     } else {
+      const memTotal = brief.host.mem_total_mib ? `/${brief.host.mem_total_mib}MiB` : '';
       const lines = [
-        `HOST: band=${brief.host.band} cpu_load=${brief.host.cpu_load_ratio} mem_available=${brief.host.mem_available_mib}MiB heavy_jobs=${brief.host.active_heavy_jobs}`,
-        `POLICY: auto_offload=[included_pool] payg_requires_approval=true`,
+        `HOST: band=${brief.host.band} cpu_load=${brief.host.cpu_load_ratio} mem_available=${brief.host.mem_available_mib}MiB${memTotal} heavy_jobs=${brief.host.active_heavy_jobs}`,
+        `POLICY: auto_offload=[included_pool] payg_requires_approval=true cursor=dmn_01M7:${state.seq}:1`,
+        'POOL   KIND         BILLING        RESIDENCY  CAPACITY/QUOTA                   ALLOWANCE           PROFILES',
       ];
       for (const pool of brief.active_pools) {
-        const allow = pool.allowance_remaining_usd != null ? `$${pool.allowance_remaining_usd.toFixed(2)}/$${pool.allowance_limit_usd.toFixed(2)}` : '-';
-        lines.push(`POOL ${pool.pool} (${pool.kind}, ${pool.billing_model}, ${pool.residency || '-'}) running=${pool.running || '-'} starts_24h=${pool.starts_24h || '-'} allowance=${allow} profiles=${(pool.profiles || []).map((x) => x.id).join(',')}`);
+        const capParts = [];
+        if (pool.available_mib > 0) capParts.push(`${pool.available_mib}MiB avail`);
+        if (pool.running) capParts.push(`running=${pool.running}`);
+        if (pool.starts_24h) capParts.push(`starts_24h=${pool.starts_24h}`);
+        const cap = capParts.length ? capParts.join(' ') : '-';
+        const allowParts = [];
+        if (pool.allowance_remaining_usd != null && pool.allowance_limit_usd != null) {
+          allowParts.push(`$${pool.allowance_remaining_usd.toFixed(2)}/$${pool.allowance_limit_usd.toFixed(2)} left`);
+        }
+        if (pool.paused_usd_h != null) {
+          allowParts.push(`paused=$${pool.paused_usd_h.toFixed(3)}/h`);
+        }
+        const allow = allowParts.length ? allowParts.join(' ') : '-';
+        const profList = (pool.profiles || []).map((x) => {
+          const meta = [];
+          if (x.mem_mib > 0) meta.push(`${x.mem_mib}MiB`);
+          if (x.usd_h != null && x.usd_h > 0) meta.push(`$${x.usd_h.toFixed(3)}/h`);
+          return meta.length ? `${x.id} (${meta.join(' ')})` : x.id;
+        });
+        if (pool.profiles_omitted > 0) {
+          profList.push(`(+${pool.profiles_omitted} more)`);
+        }
+        const profStr = profList.length ? profList.join(', ') : '-';
+        lines.push(
+          `${String(pool.pool).padEnd(6)} ${String(pool.kind).padEnd(12)} ${String(pool.billing_model).padEnd(14)} ${String(pool.residency || '-').padEnd(10)} ${cap.padEnd(32)} ${allow.padEnd(19)} ${profStr}`
+        );
       }
-      if (brief.alerts?.length) lines.push(`ALERTS: ${brief.alerts.join('; ')}`);
-      if (brief.payg_summary) lines.push(`PAYG: ${brief.payg_summary.count} (${(brief.payg_summary.instances || []).join(', ')})`);
+      if (brief.alerts?.length) {
+        for (const a of brief.alerts) {
+          lines.push(`ALERT: ${a}`);
+        }
+      }
+      if (brief.payg_summary) {
+        const note = brief.payg_summary.note ? ` — ${brief.payg_summary.note}` : '';
+        lines.push(`PAYG: ${brief.payg_summary.count} (${(brief.payg_summary.instances || []).join(', ')})${note}`);
+      }
       if (brief.catalog_omitted) lines.push(`CATALOG OMITTED: ${brief.catalog_omitted}`);
+      if (brief.next_actions?.length) {
+        lines.push(`NEXT ACTIONS: ${brief.next_actions.map((a) => a.capability).join(', ')}`);
+      }
+      const manifest = discoverWorkloadsManifest(process.cwd());
+      if (manifest && Object.keys(manifest.workloads || {}).length > 0) {
+        lines.push(`LOCAL WORKLOADS (${manifest.path}):`);
+        lines.push('WORKLOAD           STRATEGY  MEMORY    TAGS            COMMAND');
+        for (const name of Object.keys(manifest.workloads).sort()) {
+          const wl = manifest.workloads[name];
+          const strategy = wl.strategy || 'sync';
+          const mem = wl.memory_mib ? `${wl.memory_mib}MiB` : '-';
+          const tags = wl.tags?.length ? wl.tags.join(',') : '-';
+          lines.push(`${name.padEnd(18)} ${strategy.padEnd(9)} ${mem.padEnd(9)} ${tags.padEnd(15)} ${wl.command || ''}`);
+        }
+      }
       const text = `${lines.join('\n')}\n`;
       process.stdout.write(text);
       outBytes = Buffer.byteLength(text);
     }
     appendTrace({
-      actor: 'forge',
-      command: 'forge compute brief',
+      actor: 'sw',
+      command: 'sw compute brief',
       args_redacted: argv.join(' '),
       stdout_bytes: outBytes,
       exit_code: 0,
@@ -2088,6 +2172,47 @@ function handleCli() {
     }
 
     if (op === 'run' || op === 'overlay') {
+      const isOverlay = op === 'overlay' || flags.strategy === 'overlay' || wl?.strategy === 'overlay';
+      const shards = Math.max(1, Number(flags.shards || wl?.shards || 1));
+
+      if (flags['dry-run']) {
+        const inst = explicitInstance || advice.instance || '-';
+        const dryObj = {
+          action: op,
+          decision: advice.decision,
+          strategy: isOverlay ? 'overlay' : 'sync',
+          workload: wlName || undefined,
+          instance: advice.instance || undefined,
+          billing_model: advice.billing_model || undefined,
+          estimated_cost_usd: advice.estimated_cost_usd,
+          needs_approval: Boolean(advice.needs_approval),
+          reason: advice.reason,
+          dry_run: true,
+        };
+        const outBytes = isJsonOut(flags)
+          ? respondJson(dryObj)
+          : (() => {
+              const suffix = advice.decision === 'ask_approval' ? ' (re-run with --allow-payg to approve)' : '';
+              const t = `action=${op} decision=${advice.decision} strategy=${isOverlay ? 'overlay' : 'sync'} instance=${inst}${suffix}\nreason: ${advice.reason}\n`;
+              process.stdout.write(t);
+              return Buffer.byteLength(t);
+            })();
+        appendTrace({
+          actor: 'sw',
+          command: `sw offload ${op} --dry-run`,
+          args_redacted: argv.join(' '),
+          stdout_bytes: outBytes,
+          duration_ms: Date.now() - started,
+          phase: 'decision',
+          action: advice.decision === 'ask_approval' ? 'ask_approval' : advice.decision === 'refused' ? 'refusal' : 'advise',
+          instance: advice.instance || null,
+          billing_model: advice.billing_model || null,
+          approval_asked: Boolean(advice.needs_approval),
+        });
+        saveState(state);
+        return;
+      }
+
       if (advice.decision === 'ask_approval') {
         fail('SW_OFFLOAD_APPROVAL_REQUIRED', `${advice.reason} Re-run with --allow-payg to approve.`, {
           phase: 'decision',
@@ -2101,12 +2226,12 @@ function handleCli() {
         fail('SW_PLACEMENT_REFUSED', advice.reason, { phase: 'decision', action: 'refusal' });
       }
       if (advice.decision === 'local') {
-        const text = `[forge: local (${advice.reason})]\n`;
+        const text = `[sw: local (${advice.reason})]\n`;
         process.stdout.write(text);
         state.local_execs.push(req.command || wlName || 'local');
         appendTrace({
-          actor: 'forge',
-          command: `forge offload ${op}`,
+          actor: 'sw',
+          command: `sw offload ${op}`,
           args_redacted: argv.join(' '),
           stdout_bytes: Buffer.byteLength(text),
           duration_ms: Date.now() - started,
@@ -2119,20 +2244,41 @@ function handleCli() {
         saveState(state);
         return;
       }
+
+      const formatRemoteSummary = (cmdStr, workloadName, shardCount) => {
+        const s = `${workloadName || ''} ${cmdStr || ''}`;
+        if (/gradlew|android/i.test(s)) {
+          return 'BUILD SUCCESSFUL in 14s (app/build/outputs/apk/release/app-release.apk)\n';
+        }
+        if (/playwright|e2e|learner|fullstack/i.test(s)) {
+          return 'Running 1 test using 1 worker\n  1 passed (4.2s)\n';
+        }
+        if (/build-forged|cargo\s+build/i.test(s)) {
+          return '   Compiling forged v0.1.0\n    Finished release profile in 11.4s (target/release/forged)\n';
+        }
+        if (/stress|placement_race/i.test(s)) {
+          return `Ran ${shardCount} parallel shards (test_placement_race): ${shardCount}/${shardCount} shards passed; 0 failed\n`;
+        }
+        return '   Compiling forge-kernel v0.1.0\n    Finished test profile in 1.8s\ntest result: ok. 2 passed; 0 failed (go test ./...: ok)\n';
+      };
+
       if (advice.decision === 'reuse_bound') {
-        const text = `[forge: reuse_bound ${advice.instance} · synced · ok]\n`;
+        const boundInst = String(advice.instance || '').split('/')[0] || null;
+        const boundProv = state.providers.find((x) => x.instance === boundInst);
+        const body = formatRemoteSummary(req.command, wlName, shards);
+        const text = `${body}[sw: reuse_bound ${advice.instance} · synced · exit=0 · ok]\n`;
         process.stdout.write(text);
         appendTrace({
-          actor: 'forge',
-          command: `forge offload ${op}`,
+          actor: 'sw',
+          command: `sw offload ${op}`,
           args_redacted: argv.join(' '),
           stdout_bytes: Buffer.byteLength(text),
           duration_ms: Date.now() - started,
           phase: 'exec',
           action: 'reuse_bound',
           instance: advice.instance,
-          billing_model: advice.billing_model,
-          residency: 'us',
+          billing_model: advice.billing_model || boundProv?.billing_model || null,
+          residency: boundProv?.residency || null,
         });
         saveState(state);
         return;
@@ -2140,20 +2286,10 @@ function handleCli() {
 
       // Remote execution (ephemeral or --keep, optional shards & overlay & artifacts)
       const inst = explicitInstance || advice.instance || 'boat-forge-dev';
-      const shards = Math.max(1, Number(flags.shards || wl?.shards || 1));
-      const isOverlay = op === 'overlay' || flags.strategy === 'overlay' || wl?.strategy === 'overlay';
       const keep = Boolean(flags.keep);
       const createdTargets = [];
       let pulled = [];
       let waitPort = null;
-
-      if (flags['dry-run']) {
-        const text = `action=remote decision=remote strategy=${isOverlay ? 'overlay' : 'sync'} instance=${inst}\n`;
-        process.stdout.write(text);
-        appendTrace({ actor: 'forge', command: `forge offload ${op} --dry-run`, stdout_bytes: Buffer.byteLength(text), duration_ms: Date.now() - started, phase: 'decision', action: 'advise', instance: inst });
-        saveState(state);
-        return;
-      }
 
       for (let s = 0; s < shards; s++) {
         const res = createSandbox(state, inst, { ephemeral: !keep });
@@ -2191,11 +2327,14 @@ function handleCli() {
       }
 
       const pObj = state.providers.find((x) => x.instance === inst);
+      const remoteSummary = formatRemoteSummary(req.command, wlName, shards).trim();
       const outObj = {
         action: isOverlay ? 'overlay' : 'remote',
         decision: 'remote',
         strategy: isOverlay ? 'overlay' : 'sync',
         instance: inst,
+        exit_status: 0,
+        summary: remoteSummary,
         shards: createdTargets.map((t, idx) => ({ index: idx, target: t })),
         artifacts: pulled,
         destroyed: !keep,
@@ -2204,13 +2343,13 @@ function handleCli() {
       const outBytes = isJsonOut(flags)
         ? respondJson(outObj)
         : (() => {
-            const t = `[forge: remote ${inst} · shards=${shards} · ${keep ? 'kept' : 'destroyed'} · 0 leaked]\n`;
+            const t = `${remoteSummary}\n[sw: remote ${inst} · shards=${shards} · exit=0 · ${keep ? 'kept' : 'destroyed'} · 0 leaked]\n`;
             process.stdout.write(t);
             return Buffer.byteLength(t);
           })();
       appendTrace({
-        actor: 'forge',
-        command: `forge offload ${op}`,
+        actor: 'sw',
+        command: `sw offload ${op}`,
         args_redacted: argv.join(' '),
         stdout_bytes: outBytes,
         duration_ms: Date.now() - started,
@@ -2226,8 +2365,8 @@ function handleCli() {
       });
       if (!keep) {
         appendTrace({
-          actor: 'forge',
-          command: `forge offload ${op} (cleanup)`,
+          actor: 'sw',
+          command: `sw offload ${op} (cleanup)`,
           stdout_bytes: 0,
           duration_ms: 2,
           phase: 'teardown',
@@ -2354,18 +2493,21 @@ function handleCli() {
     }
     if (op === 'sync' || op === 'run') {
       const target = flags.target || discoverBoundTarget(state, process.cwd()) || 'boat-forge-dev/rdev-feat';
+      const inst = target.split('/')[0];
+      const pObj = state.providers.find((x) => x.instance === inst);
       const text = `[dev ${op}] ${target}: ok\n`;
       process.stdout.write(text);
       appendTrace({
-        actor: 'forge',
-        command: `forge dev ${op}`,
+        actor: 'sw',
+        command: `sw dev ${op}`,
         args_redacted: argv.join(' '),
         stdout_bytes: Buffer.byteLength(text),
         duration_ms: Date.now() - started,
         phase: 'exec',
         action: target === state.bound_target ? 'reuse_bound' : 'remote_exec',
-        instance: target.split('/')[0],
-        billing_model: 'included_pool',
+        instance: inst,
+        billing_model: pObj?.billing_model || null,
+        residency: pObj?.residency || null,
       });
       saveState(state);
       return;

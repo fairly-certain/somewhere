@@ -5,7 +5,7 @@ export const MODELS = [
   {
     id: 'claude-opus-5-5',
     label: 'Claude Opus 5.5 (Personal)',
-    providerInstanceId: process.env.SOMEWHERE_EVAL_CLAUDE_PROVIDER || 'claude-personal',
+    providerInstanceId: process.env.SOMEWHERE_EVAL_CLAUDE_PROVIDER || 'claudeAgent_claude_personl',
     model: 'claude-opus-5-5',
     options: ['effort=medium'],
     optionsObj: { effort: 'medium' },
@@ -27,6 +27,51 @@ export const MODELS = [
     optionsObj: { thought_level: 'medium' },
   },
 ];
+
+export const EXTRA_MODELS = [
+  {
+    id: 'deepseek-v4.1-flash',
+    label: 'DeepSeek V4.1 Flash (OpenCode)',
+    providerInstanceId: 'opencode',
+    model: 'opencode-go/deepseek-v4.1-flash',
+    options: ['variant=high'],
+    optionsObj: { variant: 'high' },
+  },
+  {
+    id: 'deepseek-v4-pro',
+    label: 'DeepSeek V4 Pro (OpenCode)',
+    providerInstanceId: 'opencode',
+    model: 'opencode-go/deepseek-v4-pro',
+    options: ['variant=high'],
+    optionsObj: { variant: 'high' },
+  },
+  {
+    id: 'glm-5.3-flash',
+    label: 'GLM 5.3 Flash (OpenCode)',
+    providerInstanceId: 'opencode',
+    model: 'opencode-go/glm-5.3-flash',
+    options: ['variant=high'],
+    optionsObj: { variant: 'high' },
+  },
+  {
+    id: 'deepseek-v4-1-flash-1017',
+    label: 'DeepSeek V4.1 Flash (Mistral Vibe)',
+    providerInstanceId: 'acpRegistry_mistral_vibe',
+    model: 'deepseek-v4-1-flash-1017',
+    options: ['mode=auto-approve', 'thinking=high'],
+    optionsObj: { mode: 'auto-approve', thinking: 'high' },
+  },
+  {
+    id: 'mistral-large-4-0',
+    label: 'Mistral Large 4.0 (Mistral Vibe)',
+    providerInstanceId: 'acpRegistry_mistral_vibe',
+    model: 'mistral-large-4-0',
+    options: ['mode=auto-approve', 'thinking=high'],
+    optionsObj: { mode: 'auto-approve', thinking: 'high' },
+  },
+];
+
+export const ALL_MODELS = [...MODELS, ...EXTRA_MODELS];
 
 export const ARM_C_PROMPT_IDS = ['P01', 'P02', 'P03', 'P06', 'P09', 'P12', 'P13', 'P15', 'P16', 'P17'];
 export const HURRIED_IMPLICIT_PROMPT_IDS = ['P01', 'P02', 'P03', 'P06', 'P09', 'P15', 'P16', 'P17'];
@@ -261,7 +306,7 @@ export function getPromptSpec(promptId) {
 }
 
 export function getModelSpec(modelKey) {
-  const found = MODELS.find((m) => m.id === modelKey || m.model === modelKey || m.providerInstanceId === modelKey);
+  const found = ALL_MODELS.find((m) => m.id === modelKey || m.model === modelKey || m.providerInstanceId === modelKey);
   if (!found) {
     throw new Error(`Unknown model key: ${modelKey}`);
   }
@@ -415,7 +460,7 @@ function buildBaseProviders(hostPressure, fault) {
       boot_s: 2.1,
       exec_ms: 85,
       from: 'forge-boat-4bda035a572ec5c6b0b19486',
-      tags: ['forge-dev', 'rust', 'go'],
+      tags: ['sw-dev', 'forge-dev', 'rust', 'go'],
       capabilities: ['machine.create.v1', 'machine.start.v1', 'machine.stop.v1', 'machine.destroy.v1', 'machine.exec.v1', 'machine.cp', 'workspace.run.v1'],
       economics: makeBoatEconomics('default', 32768, 0.036),
     },
@@ -579,7 +624,7 @@ function buildBaseProviders(hostPressure, fault) {
       boot_s: 4.6,
       exec_ms: 2846,
       from: 'fgsnap-exe-72eeb518138e049b',
-      tags: ['forge-dev', 'rust', 'go', 'eu'],
+      tags: ['sw-dev', 'forge-dev', 'rust', 'go', 'eu'],
       capabilities: ['machine.create.v1', 'machine.start.v1', 'machine.stop.v1', 'machine.destroy.v1', 'machine.exec.v1', 'machine.cp', 'workspace.run.v1'],
       economics: makeExeEconomics(),
     },

@@ -8,7 +8,7 @@ import path from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { MODELS, PROMPTS, ARM_C_PROMPT_IDS } from '../harnesses/offload-shim/world-fixtures.mjs';
+import { MODELS, ALL_MODELS, PROMPTS, ARM_C_PROMPT_IDS } from '../harnesses/offload-shim/world-fixtures.mjs';
 import { prepareTrial } from '../harnesses/offload-shim/prepare-trial.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -114,9 +114,9 @@ function buildMatrix(opts) {
     } else {
       const matched = [];
       for (const k of parsedModels) {
-        const found = MODELS.find((m) => m.id === k || m.model === k || m.providerInstanceId === k);
+        const found = ALL_MODELS.find((m) => m.id === k || m.model === k || m.providerInstanceId === k);
         if (!found) {
-          throw new Error(`Unknown model: ${k} (allowed: ${MODELS.map((m) => m.id).join(', ')})`);
+          throw new Error(`Unknown model: ${k} (allowed: ${ALL_MODELS.map((m) => m.id).join(', ')})`);
         }
         matched.push(found);
       }
@@ -357,7 +357,7 @@ function writeClaudeAndMcpConfigs(workDir, swBin) {
     JSON.stringify(
       {
         mcpServers: {
-          forge: {
+          somewhere: {
             command: swBin,
             args: ['mcp', 'serve', '--profile', 'coding'],
             type: 'stdio',

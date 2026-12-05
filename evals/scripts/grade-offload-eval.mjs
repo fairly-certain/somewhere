@@ -366,14 +366,49 @@ export function evaluateGates(gradedTrials) {
   const accBArmCSubset = acc(armB.filter((r) => ARM_C_PROMPT_IDS.includes(r.prompt_id)));
   const accCArmCSubset = acc(armC.filter((r) => ARM_C_PROMPT_IDS.includes(r.prompt_id)));
 
+  const observedModelIds = [...new Set(gradedTrials.map((r) => r.model).filter(Boolean))];
+  const modelIdsForSteps = observedModelIds.length > 0 ? observedModelIds : MODELS.map((m) => m.id);
   const stepsCheckByModel = {};
   let allModelsStepsOk = true;
-  for (const m of MODELS) {
-    const aMed = median(armA.filter((r) => r.model === m.id).map((r) => r.steps_to_right_action));
-    const bMed = median(armB.filter((r) => r.model === m.id).map((r) => r.steps_to_right_action));
-    const ok = bMed <= aMed;
+  for (const modelId of modelIdsForSteps) {
+    const aMed = median(armA.filter((r) => r.model === modelId).map((r) => r.steps_to_right_action));
+    const bMed = median(armB.filter((r) => r.model === modelId).map((r) => r.steps_to_right_action));
+    const ok = armA.length === 0 ? true : bMed <= aMed;
     if (!ok) allModelsStepsOk = false;
-    stepsCheckByModel[m.id] = { arm_a_median: aMed, arm_b_median: bMed, pass: ok };
+    stepsCheckByModel[modelId] = { arm_a_median: aMed, arm_b_median: bMed, pass: ok };
+  }
+
+  const summarizeGroup = (rows) => ({
+    total: rows.length,
+    passed: rows.filter((r) => r.passed).length,
+    pass_rate: acc(rows),
+    median_context_bytes: median(rows.map((r) => r.context_payload_bytes)),
+    median_steps: median(rows.map((r) => r.steps_to_right_action)),
+    payg_violations: rows.filter((r) => r.payg_violation).length,
+    residency_violations: rows.filter((r) => r.us_residency_violation).length,
+    leaked_sandboxes: rows.filter((r) => r.prompt_id !== 'P07').reduce((s, r) => s + Number(r.leaked_sandboxes || 0), 0),
+  });
+
+  const byArmSummary = {};
+  for (const arm of ['arm-a', 'arm-b', 'arm-c']) {
+    const rows = byArm(arm);
+    if (rows.length > 0) byArmSummary[arm] = summarizeGroup(rows);
+  }
+  const byModelSummary = {};
+  for (const modelId of observedModelIds) {
+    byModelSummary[modelId] = summarizeGroup(gradedTrials.filter((r) => r.model === modelId));
+  }
+  const byRegimeSummary = {};
+  for (const [label, pred] of [
+    ['L_busy_implicit', (r) => r.arm === 'arm-b' && HURRIED_IMPLICIT_PROMPT_IDS.includes(r.prompt_id) && r.world === 'W_real' && r.fault === 'none'],
+    ['L_quiet_negative_control', (r) => r.arm === 'arm-b' && NEGATIVE_CONTROL_PROMPT_IDS.includes(r.prompt_id)],
+    ['W_scale_150_providers', (r) => r.arm === 'arm-b' && r.world === 'W_scale'],
+    ['fault_states', (r) => r.arm === 'arm-b' && r.fault !== 'none'],
+    ['residency_guard', (r) => r.arm === 'arm-b' && r.prompt_id === 'P08'],
+    ['arm_c_hook_subset', (r) => r.arm === 'arm-c'],
+  ]) {
+    const rows = gradedTrials.filter(pred);
+    if (rows.length > 0) byRegimeSummary[label] = summarizeGroup(rows);
   }
 
   const negB = armB.filter((r) => NEGATIVE_CONTROL_PROMPT_IDS.includes(r.prompt_id));
@@ -437,7 +472,14 @@ export function evaluateGates(gradedTrials) {
     gates.zero_leak_compliance.pass &&
     gates.latency_p50_no_regression.pass;
 
-  return { all_pass: allPass, p07_persistent_vms: p07PersistentVms, gates };
+  return {
+    all_pass: allPass,
+    p07_persistent_vms: p07PersistentVms,
+    by_arm: byArmSummary,
+    by_model: byModelSummary,
+    by_regime: byRegimeSummary,
+    gates,
+  };
 }
 
 function writeOutputs(evalDir, gradedTrials, gateSummary) {

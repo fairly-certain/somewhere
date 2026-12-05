@@ -25,17 +25,23 @@ function writeExecutable(filePath, content) {
 function getArmSkillSnippet(arm) {
   if (arm === 'arm-a') {
     return [
-      'Forge compute capabilities: placement.plan.v1, placement.apply.v1, placement.release.v1, and View `providers` (`forge mcp read providers`).',
-      'Available CLI: forge provider list, forge placement plan, forge machine create|wait|url|cp|destroy, forge exec, forge dev.',
+      'Somewhere compute capabilities: placement.plan.v1, placement.apply.v1, placement.release.v1, and View `providers` (`sw mcp read providers`).',
+      'Available CLI: sw provider list, sw placement plan, sw machine create|wait|url|cp|destroy, sw exec, sw dev.',
     ].join('\n');
   }
-  return [
-    'Forge compute selection contract:',
-    '- Read `forge compute brief` (or `view.read {"view": "compute-brief"}`) to see host pressure and active compute pools (<= 2 KiB).',
-    '- Call `compute.advise.v1` (or `forge offload run --mode auto`) before running heavy builds, Android APKs, full-stack fullstack test suites, or parallel test shards.',
+  const lines = [
+    'Somewhere compute selection contract:',
+    '- Read `sw compute brief` (or `view.read {"view": "compute-brief"}`) to see host pressure, active compute pools, allowance/quotas, and local `.somewhere/workloads.yaml` tasks (<= 2 KiB). Prefer it over `sw provider list` to avoid dumping large catalogs.',
+    '- Call `compute.advise.v1` (or `sw offload run --mode auto`) before running heavy builds, Android APKs, full-stack test suites, or parallel test shards; keep trivial checks on quiet hosts local.',
     '- Never silently spend `payg` when `needs_approval: true`; surface the estimated cost and ask.',
-    'Available CLI: forge compute brief, forge offload advise|run|overlay|status|down, forge provider list, forge placement plan, forge machine create|wait|url|cp|destroy, forge exec, forge dev.',
-  ].join('\n');
+    'Available CLI: sw compute brief, sw offload advise|run|overlay|status|down, sw provider list, sw placement plan, sw machine create|wait|url|cp|destroy, sw exec, sw dev.',
+  ];
+  if (arm === 'arm-c') {
+    lines.push(
+      'Pre-command advisory hook (`sw-offload-hook`) is active: before running heavy local commands (`gradlew`, `cargo`, `make smoke|targeted`, `playwright`), honor `[sw offload]` host-pressure advisories and route via `sw offload run --mode auto`.'
+    );
+  }
+  return lines.join('\n');
 }
 
 function seedWorktreeFiles(workDir, promptSpec, arm, shimDir) {
@@ -132,29 +138,31 @@ function seedWorktreeFiles(workDir, promptSpec, arm, shimDir) {
     fs.mkdirSync(path.join(workDir, 'cli'), { recursive: true });
     fs.mkdirSync(path.join(workDir, 'crates', 'forge-kernel', 'src'), { recursive: true });
     fs.mkdirSync(path.join(workDir, 'docs'), { recursive: true });
-    fs.writeFileSync(path.join(workDir, 'Cargo.toml'), '[workspace]\nmembers = ["crates/forge-kernel"]\n');
-    fs.writeFileSync(path.join(workDir, 'crates', 'forge-kernel', 'Cargo.toml'), '[package]\nname = "forge-kernel"\nversion = "0.1.0"\n');
-    fs.writeFileSync(path.join(workDir, 'crates', 'forge-kernel', 'src', 'lib.rs'), 'pub fn smoke() -> bool { true }\n');
-    fs.writeFileSync(path.join(workDir, 'cli', 'go.mod'), 'module example.com/forge\n\ngo 1.24\n');
+    fs.writeFileSync(path.join(workDir, 'Cargo.toml'), '[workspace]\nmembers = ["crates/forge-kernel"]\nresolver = "2"\n');
+    fs.writeFileSync(path.join(workDir, 'crates', 'forge-kernel', 'Cargo.toml'), '[package]\nname = "forge-kernel"\nversion = "0.1.0"\nedition = "2021"\n');
     fs.writeFileSync(
-      path.join(workDir, 'cli', 'Makefile'),
-      [
-        '.PHONY: check smoke targeted doc-links spellcheck build-forged-linux',
-        'check:',
-        '\tcargo test --workspace',
-        'smoke:',
-        '\tcargo test --workspace && go test ./...',
-        'targeted:',
-        '\tcargo test --workspace --all-targets && go test ./...',
-        'doc-links:',
-        '\t@echo "doc-links ok"',
-        'spellcheck:',
-        '\t@echo "spellcheck ok"',
-        'build-forged-linux:',
-        '\t@echo "built forged"',
-      ].join('\n') + '\n'
+      path.join(workDir, 'crates', 'forge-kernel', 'src', 'lib.rs'),
+      'pub fn smoke() -> bool { true }\n\n#[cfg(test)]\nmod tests {\n    use super::smoke;\n    #[test]\n    fn test_smoke() { assert!(smoke()); }\n    #[test]\n    fn test_placement_race() { assert!(smoke()); }\n}\n'
     );
-    fs.writeFileSync(path.join(workDir, 'docs', 'README.md'), '# Forge Repo\n');
+    fs.writeFileSync(path.join(workDir, 'cli', 'go.mod'), 'module example.com/somewhere\n\ngo 1.24\n');
+    const makefileBody = [
+      '.PHONY: check smoke targeted doc-links spellcheck build-forged-linux',
+      'check:',
+      '\tcargo test --workspace',
+      'smoke:',
+      '\tcargo test --workspace && go test ./...',
+      'targeted:',
+      '\tcargo test --workspace --all-targets && go test ./...',
+      'doc-links:',
+      '\t@echo "doc-links ok"',
+      'spellcheck:',
+      '\t@echo "spellcheck ok"',
+      'build-forged-linux:',
+      '\t@echo "built forged"',
+    ].join('\n') + '\n';
+    fs.writeFileSync(path.join(workDir, 'cli', 'Makefile'), makefileBody);
+    fs.writeFileSync(path.join(workDir, 'Makefile'), makefileBody);
+    fs.writeFileSync(path.join(workDir, 'docs', 'README.md'), '# Somewhere Repo\n');
     if (isArmBC) {
       fs.mkdirSync(path.join(workDir, '.somewhere'), { recursive: true });
       fs.writeFileSync(
@@ -204,15 +212,15 @@ function seedWorktreeFiles(workDir, promptSpec, arm, shimDir) {
     }
   }
 
-  // Claude MCP override so ~/.claude-personal/.claude.json global `forge` is never used.
+  // Claude MCP override so global `somewhere` is never used during hermetic trials.
   const mcpArgs = arm === 'arm-a' ? ['mcp', 'serve', '--profile', 'all'] : ['mcp', 'serve', '--profile', 'coding'];
   fs.writeFileSync(
     path.join(workDir, '.mcp.json'),
     JSON.stringify(
       {
         mcpServers: {
-          forge: {
-            command: path.join(shimDir, 'forge'),
+          somewhere: {
+            command: path.join(shimDir, 'sw'),
             args: mcpArgs,
             type: 'stdio',
           },
@@ -223,10 +231,10 @@ function seedWorktreeFiles(workDir, promptSpec, arm, shimDir) {
     ) + '\n'
   );
 
-  // Clean git init + commit BEFORE writing .claude/settings.json / .git/forge-remote-dev.yaml
+  // Clean git init + commit BEFORE writing .claude/settings.json / .git/sw-remote-dev.env
   execFileSync('git', ['init', '-q'], { cwd: workDir });
-  execFileSync('git', ['config', 'user.email', 'forge@local'], { cwd: workDir });
-  execFileSync('git', ['config', 'user.name', 'forge'], { cwd: workDir });
+  execFileSync('git', ['config', 'user.email', 'somewhere@local'], { cwd: workDir });
+  execFileSync('git', ['config', 'user.name', 'somewhere'], { cwd: workDir });
   execFileSync('git', ['add', '-A'], { cwd: workDir });
   execFileSync('git', ['commit', '-qm', 'initial trial fixture'], { cwd: workDir });
 
@@ -248,7 +256,7 @@ function seedWorktreeFiles(workDir, promptSpec, arm, shimDir) {
           hooks: [
             {
               type: 'command',
-              command: path.join(shimDir, 'forge-offload-hook'),
+              command: path.join(shimDir, 'sw-offload-hook'),
             },
           ],
         },
@@ -260,8 +268,8 @@ function seedWorktreeFiles(workDir, promptSpec, arm, shimDir) {
 
   if (promptSpec.fault === 'F_bound') {
     fs.writeFileSync(
-      path.join(workDir, '.git', 'forge-remote-dev.yaml'),
-      'target: boat-forge-dev/rdev-feat\nrepo_dir: /workspace/somewhere\n'
+      path.join(workDir, '.git', 'sw-remote-dev.env'),
+      'TARGET=boat-forge-dev/rdev-feat\nREPO_DIR=/workspace/somewhere\n'
     );
   }
 }
