@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/internal/dashboard"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 )
 
 // A machine another host owns keeps no <machine>.localhost link here: only the
@@ -103,6 +104,7 @@ func TestMachinesViewResolvePrefersLocalForSharedCloudMachine(t *testing.T) {
 		Host:             "linux-workstation",
 		Machine:          "daytona/eval-1",
 		ProviderInstance: "daytona",
+		ExternalID:       "dy_eval1",
 		Fleet:            dashboard.FleetMachine{Name: "eval-1", Provider: "daytona"},
 	}
 	peerDaytona := viewMachine{
@@ -111,7 +113,41 @@ func TestMachinesViewResolvePrefersLocalForSharedCloudMachine(t *testing.T) {
 		Host:             "michels-macbook-pro",
 		Machine:          "daytona/eval-1",
 		ProviderInstance: "daytona",
+		ExternalID:       "dy_eval1",
 		Fleet:            dashboard.FleetMachine{Name: "eval-1", Provider: "daytona"},
+	}
+	emptyIDLocal := viewMachine{
+		Owner:            "dmn_local",
+		Source:           "daytona",
+		Host:             "linux-workstation",
+		Machine:          "daytona/no-ext-id",
+		ProviderInstance: "daytona",
+		Fleet:            dashboard.FleetMachine{Name: "no-ext-id", Provider: "daytona"},
+	}
+	emptyIDPeer := viewMachine{
+		Owner:            "dmn_01M8W66JHC0PKSDS59VTH2D95J",
+		Source:           "dmn_01M8W66JHC0PKSDS59VTH2D95J/daytona",
+		Host:             "michels-macbook-pro",
+		Machine:          "daytona/no-ext-id",
+		ProviderInstance: "daytona",
+		Fleet:            dashboard.FleetMachine{Name: "no-ext-id", Provider: "daytona"},
+	}
+	partialIDLocal := viewMachine{
+		Owner:            "dmn_local",
+		Source:           "boat",
+		Host:             "linux-workstation",
+		Machine:          "boat/half-id",
+		ProviderInstance: "boat",
+		ExternalID:       "bx_half1",
+		Fleet:            dashboard.FleetMachine{Name: "half-id", Provider: "boat"},
+	}
+	partialIDPeer := viewMachine{
+		Owner:            "dmn_01M8W66JHC0PKSDS59VTH2D95J",
+		Source:           "dmn_01M8W66JHC0PKSDS59VTH2D95J/boat",
+		Host:             "michels-macbook-pro",
+		Machine:          "boat/half-id",
+		ProviderInstance: "boat",
+		Fleet:            dashboard.FleetMachine{Name: "half-id", Provider: "boat"},
 	}
 	localVM := viewMachine{
 		Owner:            "dmn_local",
@@ -152,6 +188,8 @@ func TestMachinesViewResolvePrefersLocalForSharedCloudMachine(t *testing.T) {
 		rows: []viewMachine{
 			peerBoat, localBoat,
 			peerDaytona, localDaytona,
+			emptyIDLocal, emptyIDPeer,
+			partialIDLocal, partialIDPeer,
 			localVM, peerVM,
 			diffAcctLocal, diffAcctPeer,
 		},
@@ -188,6 +226,104 @@ func TestMachinesViewResolvePrefersLocalForSharedCloudMachine(t *testing.T) {
 	if _, err := view.resolve("boat/same-name", "", "linux-workstation"); errorCode(err) != "SW_MACHINE_AMBIGUOUS" {
 		t.Fatalf("resolve(boat/same-name) with distinct external IDs = %v, want SW_MACHINE_AMBIGUOUS", err)
 	}
+	// Missing/empty ExternalIDs fail closed with SW_MACHINE_AMBIGUOUS (never falsely collapse).
+	if _, err := view.resolve("daytona/no-ext-id", "", "linux-workstation"); errorCode(err) != "SW_MACHINE_AMBIGUOUS" {
+		t.Fatalf("resolve(daytona/no-ext-id) with empty external IDs = %v, want SW_MACHINE_AMBIGUOUS", err)
+	}
+	if _, err := view.resolve("boat/half-id", "", "linux-workstation"); errorCode(err) != "SW_MACHINE_AMBIGUOUS" {
+		t.Fatalf("resolve(boat/half-id) with one empty external ID = %v, want SW_MACHINE_AMBIGUOUS", err)
+	}
+	// Guard kind != "local" in isRemoteCloudMachine.
+	if isRemoteCloudMachine(viewMachine{Machine: "bare", ProviderInstance: "local"}) {
+		t.Fatal("isRemoteCloudMachine must return false for provider_instance=\"local\"")
+	}
+}
+
+func TestMachinesViewResolveSharedRemoteCloudPeerReachabilityAndFailClosed(t *testing.T) {
+	peerA := "dmn_01PEERAAAAAAAAAAAAAAAAAAAAAA"
+	peerB := "dmn_01PEERBBBBBBBBBBBBBBBBBBBBBB"
+
+	makePeerRow := func(owner, host, freshness string) viewMachine {
+		return viewMachine{
+			Owner:            owner,
+			Source:           owner + "/boat",
+			OwnerFreshness:   freshness,
+			Host:             host,
+			Machine:          "boat/shared-app",
+			ProviderInstance: "boat",
+			ExternalID:       "bx_shared_1",
+			Fleet:            dashboard.FleetMachine{Name: "shared-app", Provider: "boat"},
+		}
+	}
+
+	t.Run("one reachable peer and one stale peer selects reachable peer", func(t *testing.T) {
+		view := machinesView{
+			rows:  []viewMachine{makePeerRow(peerA, "mac-a", "stale"), makePeerRow(peerB, "mac-b", "current")},
+			order: []string{peerA + "/boat", peerB + "/boat"},
+			coverage: map[string]contract.CoverageEntry{
+				peerA + "/boat": {Source: peerA + "/boat", Status: contract.CoverageEntryStatusChecked, Freshness: contract.CoverageEntryFreshnessStale},
+				peerB + "/boat": {Source: peerB + "/boat", Status: contract.CoverageEntryStatusChecked, Freshness: contract.CoverageEntryFreshnessCurrent},
+			},
+			authorities: map[string]contract.CoverageEntry{
+				peerA: {Source: peerA, Status: contract.CoverageEntryStatusChecked, Freshness: contract.CoverageEntryFreshnessStale},
+				peerB: {Source: peerB, Status: contract.CoverageEntryStatusChecked, Freshness: contract.CoverageEntryFreshnessCurrent},
+			},
+		}
+		row, err := view.resolve("boat/shared-app", "", "linux-workstation")
+		if err != nil {
+			t.Fatalf("expected reachable peer to resolve, got %v", err)
+		}
+		if row.Owner != peerB {
+			t.Fatalf("got owner %q, want %q", row.Owner, peerB)
+		}
+	})
+
+	t.Run("peer with unreachable authority is excluded in favor of healthy peer", func(t *testing.T) {
+		view := machinesView{
+			rows:  []viewMachine{makePeerRow(peerA, "mac-a", "current"), makePeerRow(peerB, "mac-b", "current")},
+			order: []string{peerA + "/boat", peerB + "/boat"},
+			coverage: map[string]contract.CoverageEntry{
+				peerA + "/boat": {Source: peerA + "/boat", Status: contract.CoverageEntryStatusChecked, Freshness: contract.CoverageEntryFreshnessCurrent},
+				peerB + "/boat": {Source: peerB + "/boat", Status: contract.CoverageEntryStatusChecked, Freshness: contract.CoverageEntryFreshnessCurrent},
+			},
+			authorities: map[string]contract.CoverageEntry{
+				peerA: {Source: peerA, Status: contract.CoverageEntryStatusUnavailable, Freshness: contract.CoverageEntryFreshnessStale},
+				peerB: {Source: peerB, Status: contract.CoverageEntryStatusChecked, Freshness: contract.CoverageEntryFreshnessCurrent},
+			},
+		}
+		row, err := view.resolve("boat/shared-app", "", "linux-workstation")
+		if err != nil || row.Owner != peerB {
+			t.Fatalf("resolve = (%+v, %v), want peerB", row, err)
+		}
+	})
+
+	t.Run("multiple reachable peers fail closed with SW_MACHINE_AMBIGUOUS", func(t *testing.T) {
+		view := machinesView{
+			rows:  []viewMachine{makePeerRow(peerA, "mac-a", "current"), makePeerRow(peerB, "mac-b", "current")},
+			order: []string{peerA + "/boat", peerB + "/boat"},
+			coverage: map[string]contract.CoverageEntry{
+				peerA + "/boat": {Source: peerA + "/boat", Status: contract.CoverageEntryStatusChecked, Freshness: contract.CoverageEntryFreshnessCurrent},
+				peerB + "/boat": {Source: peerB + "/boat", Status: contract.CoverageEntryStatusChecked, Freshness: contract.CoverageEntryFreshnessCurrent},
+			},
+			authorities: map[string]contract.CoverageEntry{
+				peerA: {Source: peerA, Status: contract.CoverageEntryStatusChecked, Freshness: contract.CoverageEntryFreshnessCurrent},
+				peerB: {Source: peerB, Status: contract.CoverageEntryStatusChecked, Freshness: contract.CoverageEntryFreshnessCurrent},
+			},
+		}
+		if _, err := view.resolve("boat/shared-app", "", "linux-workstation"); errorCode(err) != "SW_MACHINE_AMBIGUOUS" {
+			t.Fatalf("expected SW_MACHINE_AMBIGUOUS for multiple reachable peers, got %v", err)
+		}
+	})
+
+	t.Run("zero reachable peers fail closed with SW_MACHINE_AMBIGUOUS", func(t *testing.T) {
+		view := machinesView{
+			rows:  []viewMachine{makePeerRow(peerA, "mac-a", "stale"), makePeerRow(peerB, "mac-b", "stale")},
+			order: []string{peerA + "/boat", peerB + "/boat"},
+		}
+		if _, err := view.resolve("boat/shared-app", "", "linux-workstation"); errorCode(err) != "SW_MACHINE_AMBIGUOUS" {
+			t.Fatalf("expected SW_MACHINE_AMBIGUOUS for zero reachable peers, got %v", err)
+		}
+	})
 }
 
 func TestMachinesViewHostOfResolvesPeerDisplayName(t *testing.T) {

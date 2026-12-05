@@ -885,7 +885,14 @@ tokens) and proxies HTTP and WebSocket traffic on loopback; ensure the guest ser
 				return printRefusal(cmd, options.format, err)
 			}
 			localHost := localHostName(options.config)
-			var qualified string
+			var qualified, instance string
+			refusePeerForward := func(view machinesView, row viewMachine) error {
+				ownerHost := cmpOr(view.hostOf(row.Source, localHost), row.Host)
+				return clierror.New(
+					"SW_FORWARD_REMOTE_PEER",
+					fmt.Sprintf("machine %s is owned by peer host %s; `sw machine forward` only binds loopback ports on the local daemon", row.Machine, ownerHost),
+				).WithHint("Use `sw machine url` for remote preview links, or run `sw machine forward` on " + ownerHost + ".")
+			}
 			if host != "" {
 				view, viewErr := access.machines(cmd.Context())
 				if viewErr != nil {
@@ -895,16 +902,38 @@ tokens) and proxies HTTP and WebSocket traffic on loopback; ensure the guest ser
 				if resErr != nil {
 					return printRefusal(cmd, options.format, resErr)
 				}
+				if !isLocalMachineRow(row) {
+					return printRefusal(cmd, options.format, refusePeerForward(view, row))
+				}
 				qualified = execTargetForRow(row)
+				instance = row.ProviderInstance
 			} else {
-				qualified, _, err = resolveDaemonMachine(cmd.Context(), access, localHost, args[0])
-				if err != nil {
-					return printRefusal(cmd, options.format, err)
+				view, viewErr := access.machines(cmd.Context())
+				if viewErr == nil {
+					row, resErr := view.resolve(args[0], "", localHost)
+					if resErr == nil {
+						if !isLocalMachineRow(row) {
+							return printRefusal(cmd, options.format, refusePeerForward(view, row))
+						}
+						qualified = execTargetForRow(row)
+						instance = row.ProviderInstance
+					} else if cliErrorCode(resErr) == "SW_MACHINE_AMBIGUOUS" {
+						return printRefusal(cmd, options.format, resErr)
+					}
+				}
+				if qualified == "" {
+					qualified, _, err = resolveDaemonMachine(cmd.Context(), access, localHost, args[0])
+					if err != nil {
+						return printRefusal(cmd, options.format, err)
+					}
 				}
 			}
 			payload := map[string]any{
 				"machine":    qualified,
 				"guest_port": guestPort,
+			}
+			if instance != "" {
+				payload["instance"] = instance
 			}
 			if listenHost != "" {
 				payload["listen_host"] = listenHost

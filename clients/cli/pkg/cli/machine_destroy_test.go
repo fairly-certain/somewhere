@@ -718,7 +718,7 @@ func TestMachineDestroyInspectAndForwardSupportHostFlag(t *testing.T) {
 		t.Fatalf("machine destroy dev --host macbook --dry-run: %v\n%s", err, destroyOut)
 	}
 
-	// With --host macbook, forward submits machine.forward.v1 for apple/dev.
+	// With --host linux-host (local), forward submits machine.forward.v1 with instance in payload.
 	f.enableCapability(capability.MachineForwardV1)
 	f.intentHook = func(in contract.Intent) (contract.OperationState, map[string]any) {
 		if in.Capability == capability.MachineForwardV1 {
@@ -726,13 +726,95 @@ func TestMachineDestroyInspectAndForwardSupportHostFlag(t *testing.T) {
 		}
 		return contract.OperationStateSucceeded, map[string]any{}
 	}
-	if _, _, err := f.run(nil, "machine", "forward", "dev", "8080", "--host", "macbook", "--no-wait", "-o", "json"); err != nil {
-		t.Fatalf("machine forward dev --host macbook: %v", err)
+	if _, _, err := f.run(nil, "machine", "forward", "dev", "8080", "--host", "linux-host", "--no-wait", "-o", "json"); err != nil {
+		t.Fatalf("machine forward dev --host linux-host: %v", err)
 	}
-	if len(f.submitted) != 1 || f.submitted[0].Capability != capability.MachineForwardV1 || f.submitted[0].Arguments["machine"] != "apple/dev" {
-		t.Fatalf("expected machine.forward.v1 for apple/dev, got submitted=%+v", f.submitted)
+	if len(f.submitted) != 1 ||
+		f.submitted[0].Capability != capability.MachineForwardV1 ||
+		f.submitted[0].Arguments["machine"] != "firecracker/dev" ||
+		f.submitted[0].Arguments["instance"] != "local" {
+		t.Fatalf("expected machine.forward.v1 for firecracker/dev with instance=local, got submitted=%+v", f.submitted)
+	}
+	// With --host macbook (peer), forward refuses cleanly because swd binds loopback locally.
+	if _, _, err := f.run(nil, "machine", "forward", "dev", "8080", "--host", "macbook", "--no-wait", "-o", "json"); errorCode(err) != "SW_FORWARD_REMOTE_PEER" {
+		t.Fatalf("machine forward dev --host macbook = %v, want SW_FORWARD_REMOTE_PEER", err)
+	}
+	if len(f.submitted) != 1 {
+		t.Fatalf("peer forward refusal must not submit an operation, got submitted=%+v", f.submitted)
 	}
 	if _, _, err := f.run(nil, "machine", "forward", "dev", "8080", "--host", "unknown-host"); errorCode(err) != "SW_FLEET_HOST_INVALID" {
 		t.Fatalf("machine forward with unknown --host = %v, want SW_FLEET_HOST_INVALID", err)
+	}
+}
+
+func TestMachineDestroyCrossHostCollisionRefusesPeerTarget(t *testing.T) {
+	f := startTwelveVerbFakeDaemon(t)
+	f.enableCapability(capability.MachineDeleteV1)
+	f.enableCapability(capability.MachineStopV1)
+	f.views["machines"] = []map[string]any{
+		{
+			"key": "docker/dev", "source": "local", "owner": "dmn_local",
+			"current": map[string]any{
+				"host": "linux-host", "machine": "docker/dev", "provider_instance": "local",
+				"external_id": "ctr_local", "platform": "linux-amd64", "observed": "stopped",
+				"fleet": map[string]any{"name": "dev", "provider": "docker", "state": "stopped"},
+			},
+		},
+		{
+			"key": "docker/dev", "source": "dmn_peer/local", "owner": "dmn_peer",
+			"current": map[string]any{
+				"host": "macbook", "machine": "docker/dev", "provider_instance": "local",
+				"external_id": "ctr_peer", "platform": "linux-arm64", "observed": "stopped",
+				"fleet": map[string]any{"name": "dev", "provider": "docker", "state": "stopped"},
+			},
+		},
+		{
+			"key": "boat/same", "source": "boat", "owner": "dmn_local",
+			"current": map[string]any{
+				"host": "linux-host", "machine": "boat/same", "provider_instance": "boat",
+				"external_id": "bx_acct1", "platform": "linux-amd64", "observed": "stopped",
+				"fleet": map[string]any{"name": "same", "provider": "boat", "state": "stopped"},
+			},
+		},
+		{
+			"key": "boat/same", "source": "dmn_peer/boat", "owner": "dmn_peer",
+			"current": map[string]any{
+				"host": "macbook", "machine": "boat/same", "provider_instance": "boat",
+				"external_id": "bx_acct2", "platform": "linux-amd64", "observed": "stopped",
+				"fleet": map[string]any{"name": "same", "provider": "boat", "state": "stopped"},
+			},
+		},
+		{
+			"key": "boat/shared", "source": "boat", "owner": "dmn_local",
+			"current": map[string]any{
+				"host": "linux-host", "machine": "boat/shared", "provider_instance": "boat",
+				"external_id": "bx_shared", "platform": "linux-amd64", "observed": "stopped",
+				"fleet": map[string]any{"name": "shared", "provider": "boat", "state": "stopped"},
+			},
+		},
+		{
+			"key": "boat/shared", "source": "dmn_peer/boat", "owner": "dmn_peer",
+			"current": map[string]any{
+				"host": "macbook", "machine": "boat/shared", "provider_instance": "boat",
+				"external_id": "bx_shared", "platform": "linux-amd64", "observed": "stopped",
+				"fleet": map[string]any{"name": "shared", "provider": "boat", "state": "stopped"},
+			},
+		},
+	}
+
+	// Colliding local and peer docker/dev must refuse rather than silently deleting local docker/dev.
+	if _, _, err := f.run(nil, "machine", "destroy", "dev", "--host", "macbook", "--yes", "--force"); errorCode(err) != "SW_MACHINE_AMBIGUOUS" {
+		t.Fatalf("destroy colliding peer docker/dev = %v, want SW_MACHINE_AMBIGUOUS", err)
+	}
+	// Colliding cloud machines with different ExternalIDs must also refuse.
+	if _, _, err := f.run(nil, "machine", "destroy", "boat/same", "--host", "macbook", "--yes", "--force"); errorCode(err) != "SW_MACHINE_AMBIGUOUS" {
+		t.Fatalf("destroy colliding peer boat/same = %v, want SW_MACHINE_AMBIGUOUS", err)
+	}
+	if len(f.submitted) != 0 {
+		t.Fatalf("collision refusals must submit zero daemon ops, got %+v", f.submitted)
+	}
+	// Identical shared cloud sandbox (matching non-empty ExternalID) is not a collision.
+	if _, _, err := f.run(nil, "machine", "destroy", "boat/shared", "--host", "macbook", "--dry-run", "--yes", "--force"); err != nil {
+		t.Fatalf("destroy shared cloud sandbox with matching ExternalID failed: %v", err)
 	}
 }

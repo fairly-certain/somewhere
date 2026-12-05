@@ -3,10 +3,14 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 )
@@ -183,5 +187,34 @@ func TestVPNStatusFallsBackToVPNViewWhenGCPGatewayRecordMissing(t *testing.T) {
 	}
 	if withProf.Gateway != "unconfigured" || withProf.State != "connected" || len(withProf.Profiles) != 1 || withProf.Profiles[0].ID != "corp" {
 		t.Fatalf("unexpected profile json status: %+v", withProf)
+	}
+}
+
+func TestVPNStatusMissingDaemonSocketDoesNotReportUnconfigured(t *testing.T) {
+	if isMissingVPNGatewayRecordErr(fmt.Errorf("dial unix /tmp/swd.sock: %w", os.ErrNotExist)) {
+		t.Fatal("bare ENOENT must not be treated as a missing VPN gateway record")
+	}
+	if isMissingVPNGatewayRecordErr(clierror.New("SW_DAEMON_NOT_INSTALLED", "load gateway record: gcp.json: no such file or directory").WithCause(os.ErrNotExist)) {
+		t.Fatal("SW_DAEMON_NOT_INSTALLED must never be treated as a missing VPN gateway record")
+	}
+	if isMissingVPNGatewayRecordErr(clierror.New("SW_DAEMON_UNAVAILABLE", "load gateway record: gcp.json: no such file or directory")) {
+		t.Fatal("SW_DAEMON_UNAVAILABLE must never be treated as a missing VPN gateway record")
+	}
+
+	missingSocket := filepath.Join(t.TempDir(), "missing-swd.sock")
+	var stdout, stderr bytes.Buffer
+	cmd := NewRootCommand(Dependencies{
+		Out: &stdout, ErrOut: &stderr,
+		DaemonSocket: missingSocket,
+		IntentDir:    t.TempDir(),
+	})
+	cmd.SetArgs([]string{"vpn", "status"})
+	err := cmd.Execute()
+	code := errorCode(err)
+	if code != "SW_DAEMON_NOT_INSTALLED" && code != "SW_DAEMON_UNAVAILABLE" {
+		t.Fatalf("vpn status with missing daemon socket returned %v (code=%q), want SW_DAEMON_NOT_INSTALLED or SW_DAEMON_UNAVAILABLE", err, code)
+	}
+	if strings.Contains(stdout.String(), "unconfigured") {
+		t.Fatalf("vpn status with missing daemon socket must not report unconfigured:\n%s", stdout.String())
 	}
 }

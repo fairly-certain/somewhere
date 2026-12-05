@@ -136,11 +136,11 @@ func TestStatusDeduplicatesFederatedSharedCloudMachinesAndBurnRate(t *testing.T)
 			"fleet": map[string]any{"name": "app", "provider": "boat", "state": "running"},
 		}},
 		{"source": "daytona", "owner": "dmn_local", "owner_freshness": "current", "current": map[string]any{
-			"host": "linux", "machine": "daytona/worker", "provider_instance": "daytona", "observed": "running",
+			"host": "linux", "machine": "daytona/worker", "provider_instance": "daytona", "external_id": "dy_worker1", "observed": "running",
 			"fleet": map[string]any{"name": "worker", "provider": "daytona", "state": "running"},
 		}},
 		{"source": "dmn_peer/daytona", "owner": "dmn_peer", "owner_freshness": "current", "current": map[string]any{
-			"host": "macbook", "machine": "daytona/worker", "provider_instance": "daytona", "observed": "running",
+			"host": "macbook", "machine": "daytona/worker", "provider_instance": "daytona", "external_id": "dy_worker1", "observed": "running",
 			"fleet": map[string]any{"name": "worker", "provider": "daytona", "state": "running"},
 		}},
 		{"source": "local", "owner": "dmn_local", "current": map[string]any{
@@ -187,6 +187,46 @@ func TestStatusDeduplicatesFederatedSharedCloudMachinesAndBurnRate(t *testing.T)
 		if p.Running != 1 {
 			t.Fatalf("expected deduplicated running count 1 for provider %s, got %+v", p.Provider, p)
 		}
+	}
+}
+
+func TestStatusDoesNotDeduplicateEmptyExternalIDAndTieBreaksDeterministically(t *testing.T) {
+	f := startTwelveVerbFakeDaemon(t)
+	f.views["machines"] = []map[string]any{
+		{"source": "daytona", "owner": "dmn_local", "owner_freshness": "current", "current": map[string]any{
+			"host": "linux", "machine": "daytona/no-id", "provider_instance": "daytona", "observed": "running",
+			"fleet": map[string]any{"name": "no-id", "provider": "daytona", "state": "running"},
+		}},
+		{"source": "dmn_peer/daytona", "owner": "dmn_peer", "owner_freshness": "current", "current": map[string]any{
+			"host": "macbook", "machine": "daytona/no-id", "provider_instance": "daytona", "observed": "running",
+			"fleet": map[string]any{"name": "no-id", "provider": "daytona", "state": "running"},
+		}},
+	}
+	jsonOut, _, err := f.run(nil, "status", "-o", "json")
+	if err != nil {
+		t.Fatalf("status -o json failed: %v", err)
+	}
+	var report statusReport
+	if err := json.Unmarshal([]byte(jsonOut), &report); err != nil {
+		t.Fatalf("invalid status json: %v\n%s", err, jsonOut)
+	}
+	if len(report.Workspaces) != 2 {
+		t.Fatalf("empty ExternalID cloud rows must NOT be deduplicated; got %d workspaces: %+v", len(report.Workspaces), report.Workspaces)
+	}
+
+	// Peer-only rows with matching non-empty ExternalID tie-break deterministically by Owner/Source regardless of order.
+	rowA := viewMachine{
+		Owner: "dmn_peer_a", Source: "dmn_peer_a/boat", OwnerFreshness: "current",
+		Machine: "boat/shared", ProviderInstance: "boat", ExternalID: "bx_same",
+	}
+	rowB := viewMachine{
+		Owner: "dmn_peer_b", Source: "dmn_peer_b/boat", OwnerFreshness: "current",
+		Machine: "boat/shared", ProviderInstance: "boat", ExternalID: "bx_same",
+	}
+	firstOrder := dedupeStatusMachineRows(machinesView{rows: []viewMachine{rowA, rowB}})
+	secondOrder := dedupeStatusMachineRows(machinesView{rows: []viewMachine{rowB, rowA}})
+	if len(firstOrder) != 1 || len(secondOrder) != 1 || firstOrder[0].Owner != "dmn_peer_a" || secondOrder[0].Owner != "dmn_peer_a" {
+		t.Fatalf("expected deterministic peer tie-break to pick dmn_peer_a in both orders, got first=%+v second=%+v", firstOrder, secondOrder)
 	}
 }
 

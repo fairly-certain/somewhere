@@ -120,8 +120,9 @@ func isMissingVPNGatewayRecordErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, os.ErrNotExist) {
-		return true
+	switch cliErrorCode(err) {
+	case "SW_DAEMON_NOT_INSTALLED", "SW_DAEMON_UNAVAILABLE":
+		return false
 	}
 	msg := strings.ToLower(err.Error())
 	hasNotExist := strings.Contains(msg, "no such file or directory") ||

@@ -546,6 +546,9 @@ func analyzeDaemonDestruction(ctx context.Context, access daemonAccess, localHos
 		}
 		return cliDestructionAnalysis{}, viewMachine{}, err
 	}
+	if err := checkCrossHostDestroyCollision(view, row, localHost); err != nil {
+		return cliDestructionAnalysis{}, viewMachine{}, err
+	}
 	name := row.Fleet.Name
 	analysis := cliDestructionAnalysis{
 		Machine: name,
@@ -677,6 +680,54 @@ func analyzeDaemonDestruction(ctx context.Context, access daemonAccess, localHos
 	}
 	analysis.Safe = len(analysis.Issues) == 0
 	return analysis, row, nil
+}
+
+func machineOwnerID(row viewMachine) string {
+	if owner := strings.TrimSpace(row.Owner); owner != "" {
+		return owner
+	}
+	if origin, _, ok := strings.Cut(row.Source, "/"); ok {
+		return strings.TrimSpace(origin)
+	}
+	return ""
+}
+
+func sameMachineOwner(a, b viewMachine) bool {
+	if isLocalMachineRow(a) != isLocalMachineRow(b) {
+		return false
+	}
+	if isLocalMachineRow(a) {
+		return true
+	}
+	oa, ob := machineOwnerID(a), machineOwnerID(b)
+	if oa != "" && ob != "" {
+		return oa == ob
+	}
+	return a.Source == b.Source
+}
+
+func checkCrossHostDestroyCollision(view machinesView, row viewMachine, localHost string) error {
+	if isLocalMachineRow(row) {
+		return nil
+	}
+	targetHost := cmpOr(view.hostOf(row.Source, localHost), row.Host)
+	for _, other := range view.rows {
+		if sameMachineOwner(row, other) {
+			continue
+		}
+		if other.Machine == "" || other.Machine != row.Machine {
+			continue
+		}
+		if sameRemoteCloudMachine(row, other) {
+			continue
+		}
+		otherHost := cmpOr(view.hostOf(other.Source, localHost), other.Host)
+		return clierror.New(
+			"SW_MACHINE_AMBIGUOUS",
+			fmt.Sprintf("refusing to destroy peer machine %s on %s because %s also has %s; swd routes machine.delete.v1 by machine name and would target the colliding machine", row.Machine, targetHost, otherHost, other.Machine),
+		).WithHint("Run `sw machine destroy` directly on " + targetHost + " to delete its machine safely.")
+	}
+	return nil
 }
 
 func deleteDaemonMachine(ctx context.Context, access daemonAccess, row viewMachine, force bool) (bool, error) {

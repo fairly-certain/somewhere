@@ -508,7 +508,7 @@ func (v machinesView) resolve(name, host, localName string) (viewMachine, error)
 		return viewMachine{}, ce
 	}
 	if host == "" {
-		if resolved, ok := resolveSharedRemoteCloudMachine(found); ok {
+		if resolved, ok := v.resolveSharedRemoteCloudMachine(found); ok {
 			return resolved, nil
 		}
 	}
@@ -532,7 +532,7 @@ func isRemoteCloudMachine(row viewMachine) bool {
 	if kind == "" {
 		kind = strings.TrimSpace(row.ProviderInstance)
 	}
-	return kind != "" && !isLocalComputeProvider(kind)
+	return kind != "" && !strings.EqualFold(kind, "local") && !isLocalComputeProvider(kind)
 }
 
 // remoteCloudMachineKey returns the canonical cloud machine identity (provider/name)
@@ -560,16 +560,16 @@ func remoteCloudMachineKey(row viewMachine) string {
 }
 
 // sameRemoteCloudMachine reports whether two rows represent the same shared-account
-// remote cloud machine replicated across federated daemons.
+// remote cloud machine replicated across federated daemons. Both rows must carry a
+// matching non-empty ExternalID so missing IDs never falsely collapse distinct sandboxes
+// or break transitivity.
 func sameRemoteCloudMachine(a, b viewMachine) bool {
 	ka, kb := remoteCloudMachineKey(a), remoteCloudMachineKey(b)
 	if ka == "" || ka != kb {
 		return false
 	}
-	if a.ExternalID != "" && b.ExternalID != "" && a.ExternalID != b.ExternalID {
-		return false
-	}
-	return true
+	aExt, bExt := strings.TrimSpace(a.ExternalID), strings.TrimSpace(b.ExternalID)
+	return aExt != "" && aExt == bExt
 }
 
 // isLocalMachineRow reports whether a machines View row belongs to this daemon rather
@@ -581,10 +581,36 @@ func isLocalMachineRow(row viewMachine) bool {
 	return row.Owner == "" || row.Owner == "local"
 }
 
+// isPeerRowReachable reports whether a federated peer's machines View row comes from a
+// currently heard, checked peer source and authority.
+func (v machinesView) isPeerRowReachable(row viewMachine) bool {
+	if row.OwnerFreshness != "current" {
+		return false
+	}
+	if entry, ok := v.coverage[row.Source]; ok {
+		if entry.Status != contract.CoverageEntryStatusChecked || entry.Freshness != contract.CoverageEntryFreshnessCurrent {
+			return false
+		}
+	}
+	origin := strings.TrimSpace(row.Owner)
+	if o, _, ok := strings.Cut(row.Source, "/"); ok && strings.TrimSpace(o) != "" {
+		origin = strings.TrimSpace(o)
+	}
+	if origin != "" {
+		if auth, ok := v.authorities[origin]; ok {
+			if auth.Status != contract.CoverageEntryStatusChecked || auth.Freshness != contract.CoverageEntryFreshnessCurrent {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // resolveSharedRemoteCloudMachine collapses duplicate matches when multiple federated
 // daemons observe the same shared-account remote cloud machine (for example boat/foo
-// configured on both Linux and macOS peers). Local host VMs never collapse.
-func resolveSharedRemoteCloudMachine(found []viewMachine) (viewMachine, bool) {
+// configured on both Linux and macOS peers). Local host VMs never collapse; when no local
+// match exists, only a single reachable/current peer resolves without --host.
+func (v machinesView) resolveSharedRemoteCloudMachine(found []viewMachine) (viewMachine, bool) {
 	if len(found) < 2 {
 		return viewMachine{}, false
 	}
@@ -609,13 +635,14 @@ func resolveSharedRemoteCloudMachine(found []viewMachine) (viewMachine, bool) {
 	if len(localMatches) > 1 {
 		return viewMachine{}, false
 	}
+	var reachable []viewMachine
 	for _, row := range peerMatches {
-		if row.OwnerFreshness == "current" {
-			return row, true
+		if v.isPeerRowReachable(row) {
+			reachable = append(reachable, row)
 		}
 	}
-	if len(peerMatches) > 0 {
-		return peerMatches[0], true
+	if len(reachable) == 1 {
+		return reachable[0], true
 	}
 	return viewMachine{}, false
 }

@@ -161,7 +161,7 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh bool)
 		report.Warnings = append(report.Warnings, fmt.Sprintf("peers view unavailable: %v", refusedAt(peersErr)))
 	}
 
-	statusRows := dedupeStatusMachineRows(machines.rows)
+	statusRows := dedupeStatusMachineRows(machines)
 
 	claimsView, claimsErr := readStatusServiceClaims(ctx, access.client, statusRows)
 	if claimsErr != nil && !isViewUnknownErr(claimsErr) {
@@ -225,9 +225,11 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh bool)
 
 // dedupeStatusMachineRows removes duplicate federated peer copies of the same
 // shared-account remote cloud machine (e.g. boat/foo or daytona/foo observed by
-// both local and peer daemons), preferring the local daemon's row so status does
+// both local and peer daemons), preferring the local daemon's row, then a
+// reachable/current peer, then deterministic Owner/Source order so status does
 // not list a cloud machine twice or double-count its hourly burn rate.
-func dedupeStatusMachineRows(rows []viewMachine) []viewMachine {
+func dedupeStatusMachineRows(view machinesView) []viewMachine {
+	rows := view.rows
 	if len(rows) <= 1 {
 		return rows
 	}
@@ -248,15 +250,35 @@ func dedupeStatusMachineRows(rows []viewMachine) []viewMachine {
 			out = append(out, candidate)
 			continue
 		}
-		existing := out[matchedIdx]
-		switch {
-		case isLocalMachineRow(candidate) && !isLocalMachineRow(existing):
-			out[matchedIdx] = candidate
-		case !isLocalMachineRow(existing) && candidate.OwnerFreshness == "current" && existing.OwnerFreshness != "current":
+		if preferStatusMachineRow(view, candidate, out[matchedIdx]) {
 			out[matchedIdx] = candidate
 		}
 	}
 	return out
+}
+
+func preferStatusMachineRow(view machinesView, candidate, existing viewMachine) bool {
+	candLocal, existLocal := isLocalMachineRow(candidate), isLocalMachineRow(existing)
+	if candLocal != existLocal {
+		return candLocal
+	}
+	if !candLocal {
+		candReachable, existReachable := view.isPeerRowReachable(candidate), view.isPeerRowReachable(existing)
+		if candReachable != existReachable {
+			return candReachable
+		}
+		candCurrent, existCurrent := candidate.OwnerFreshness == "current", existing.OwnerFreshness == "current"
+		if candCurrent != existCurrent {
+			return candCurrent
+		}
+	}
+	if candidate.Owner != existing.Owner {
+		return candidate.Owner < existing.Owner
+	}
+	if candidate.Source != existing.Source {
+		return candidate.Source < existing.Source
+	}
+	return candidate.ProviderInstance < existing.ProviderInstance
 }
 
 const (
