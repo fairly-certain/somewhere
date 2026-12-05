@@ -29,6 +29,7 @@ use super::host::{
     strip_hop_by_hop, upgrading,
 };
 use super::ingress_runtime::PinResolution;
+use super::persona_auth::strip_grant_query_from_uri;
 use super::persona_auth::{apply_proxy_auth, strip_trusted_headers};
 use super::proxy::{Change, MuxTarget, Refusal, WebProxy};
 use super::routes::HostRewrite;
@@ -598,6 +599,7 @@ where
     let upgrade = upgrading(request.headers());
     let browser = upgrade.then(|| hyper::upgrade::on(&mut request));
     origin_form(&mut request);
+    strip_grant_query_from_uri(request.uri_mut());
     let headers = request.headers_mut();
     strip_hop_by_hop(headers, upgrade);
     // No guest, local or a peer's, ever sees a grant credential, presented or authorised.

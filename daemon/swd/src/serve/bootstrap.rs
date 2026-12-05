@@ -23,6 +23,15 @@ pub(crate) const WORKER_THREADS: usize = 2;
 /// Explicit upper bound on Tokio's blocking thread pool (`serve/bootstrap.rs`, Phase 0).
 pub(crate) const MAX_BLOCKING_THREADS: usize = 64;
 
+/// Loads the host config, validating it unless `validate` is false (e.g. `--print-registry`).
+pub(super) fn load_config(path: &Path, validate: bool) -> Result<Config, SwdError> {
+    let cfg = config::load(path)?;
+    if validate {
+        cfg.validate()?;
+    }
+    Ok(cfg)
+}
+
 /// Builds `forged`'s Tokio multi-thread runtime with explicit worker and blocking-pool bounds.
 pub(crate) fn build_runtime() -> Result<tokio::runtime::Runtime, SwdError> {
     tokio::runtime::Builder::new_multi_thread()
@@ -465,5 +474,14 @@ mod tests {
         let rt = build_runtime().expect("runtime should build cleanly");
         let answer = rt.block_on(async { tokio::task::spawn_blocking(|| 42usize).await.unwrap() });
         assert_eq!(answer, 42);
+    }
+
+    #[test]
+    fn load_config_skips_validation_only_when_requested() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "[vpn.pool]\neviction = \"error\"\n").expect("write");
+        assert!(load_config(&cfg_path, false).is_ok());
+        assert!(load_config(&cfg_path, true).is_err());
     }
 }

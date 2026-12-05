@@ -689,7 +689,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
     if let Some(export) = &flags.restore_from {
         place_export(export, &paths.store)?;
     }
-    let config: Config = config::load(&paths.config).and_then(|c| c.validate().map(|()| c))?;
+    let config: Config = bootstrap::load_config(&paths.config, !flags.print_registry)?;
     let running = crate::readiness::Running {
         activated: false,
         schedules: !flags.no_schedules,

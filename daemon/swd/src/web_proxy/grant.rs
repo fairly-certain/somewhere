@@ -129,7 +129,7 @@ fn path_matches_prefix(raw_path: &str, prefix: &str) -> bool {
     path == trimmed || path.starts_with(&format!("{trimmed}/"))
 }
 
-fn is_grant_token(s: &str) -> bool {
+pub(crate) fn is_grant_token(s: &str) -> bool {
     s.starts_with("swg_") || s.starts_with("sws_")
 }
 

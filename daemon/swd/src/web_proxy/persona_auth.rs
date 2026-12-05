@@ -4,10 +4,12 @@
 use axum::body::Body;
 use hyper::body::Incoming;
 use hyper::header::{self, HeaderMap, HeaderValue};
-use hyper::{Request, Response, StatusCode};
+use hyper::{Request, Response, StatusCode, Uri};
 use serde_json::{Value, json};
 
-use super::grant::{GRANT_HEADER_NAME, GrantIntercept, sanitize_upstream_grant_headers};
+use super::grant::{
+    GRANT_HEADER_NAME, GrantIntercept, REDEEM_PATH, is_grant_token, sanitize_upstream_grant_headers,
+};
 use super::persona::{OIDC_DISCOVERY_PATH, OIDC_JWKS_PATH, OIDC_USERINFO_PATH};
 use super::proxy::WebProxy;
 
@@ -45,6 +47,34 @@ fn json_response(status: StatusCode, body: Value) -> Response<Body> {
 pub(crate) fn strip_trusted_headers(headers: &mut HeaderMap) {
     for name in TRUSTED_INBOUND_HEADERS {
         headers.remove(*name);
+    }
+}
+
+/// Strips any grant token query parameter (`token=swg_…` / `token=sws_…`) when forwarding a
+/// `/__sw_grant` request upstream so no peer, share, or cloud upstream ever sees a grant token.
+pub(crate) fn strip_grant_query(path: &str, query: Option<&str>) -> Option<String> {
+    let query = query?;
+    if path != REDEEM_PATH {
+        return Some(query.to_owned());
+    }
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| !matches!(pair.split_once('='), Some(("token", v)) if is_grant_token(v)))
+        .collect();
+    (!kept.is_empty()).then(|| kept.join("&"))
+}
+
+/// Removes grant token query parameters from `uri` in place before forwarding upstream.
+pub(crate) fn strip_grant_query_from_uri(uri: &mut Uri) {
+    if uri.path() != REDEEM_PATH || uri.query().is_none() {
+        return;
+    }
+    let new_pq = match strip_grant_query(uri.path(), uri.query()) {
+        Some(q) => format!("{}?{q}", uri.path()),
+        None => uri.path().to_owned(),
+    };
+    if let Ok(parsed) = new_pq.parse::<Uri>() {
+        *uri = parsed;
     }
 }
 

@@ -282,3 +282,28 @@ async fn redemption_reads_the_token_past_a_valueless_query_pair() {
     // 401: the token was read and is unknown. 400 would mean it was never found.
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[test]
+fn strip_grant_query_removes_grant_tokens_only_on_redeem_path() {
+    use super::persona_auth::{strip_grant_query, strip_grant_query_from_uri};
+
+    assert_eq!(
+        strip_grant_query(REDEEM_PATH, Some("token=swg_abc&next=/app")),
+        Some("next=/app".into())
+    );
+    assert_eq!(strip_grant_query(REDEEM_PATH, Some("token=sws_xyz")), None);
+    assert_eq!(
+        strip_grant_query("/app", Some("token=swg_abc&next=/app")),
+        Some("token=swg_abc&next=/app".into())
+    );
+
+    let mut uri: Uri = format!("{REDEEM_PATH}?token=swg_secret&next=/dash")
+        .parse()
+        .unwrap();
+    strip_grant_query_from_uri(&mut uri);
+    assert_eq!(uri.to_string(), format!("{REDEEM_PATH}?next=/dash"));
+
+    let mut only_token: Uri = format!("{REDEEM_PATH}?token=sws_secret").parse().unwrap();
+    strip_grant_query_from_uri(&mut only_token);
+    assert_eq!(only_token.to_string(), REDEEM_PATH);
+}

@@ -248,7 +248,9 @@ pub(crate) async fn forward_cloud_http(
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
     upstream_url.set_path(request.uri().path());
-    upstream_url.set_query(request.uri().query());
+    let sanitized_query =
+        super::persona_auth::strip_grant_query(request.uri().path(), request.uri().query());
+    upstream_url.set_query(sanitized_query.as_deref());
     if !extra_query.is_empty() {
         let mut pairs = upstream_url.query_pairs_mut();
         for (k, v) in &extra_query {
