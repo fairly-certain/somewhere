@@ -5,14 +5,23 @@
  * All outbound traffic travels through `forge-broker` over two static HTTPS
  * destinations (`X-API-Key: <E2B_API_KEY>` added by the broker).
  */
-import { createHash } from "node:crypto";
 import {
   admitRestoreInto,
   admitVerb,
   buildForgeMetadata,
+  buildStagedStdinRunCommand,
   constraintsRefuse,
+  DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
+  DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS,
+  DEFAULT_GUEST_EXEC_READY_POLL_MS,
+  DEFAULT_GUEST_EXEC_READY_TIMEOUT_MS,
+  DEFAULT_MAX_CONCURRENT_EXEC_GLOBAL,
+  DEFAULT_MAX_CONCURRENT_EXEC_PER_SANDBOX,
+  DEFAULT_STAGE_STDIN_CONCURRENCY,
   defaultLookupByAttempt,
   defineComputeProvider,
+  EventualConsistencyCache,
+  ExecConcurrencyGuard,
   fetchOperationState,
   fetchWithEtag,
   cleanMetadata,
@@ -36,10 +45,13 @@ import {
   scopeCapture,
   shellQuote,
   sleepAbortable,
+  stageStdinVerified,
   State,
   unscopeCaptureOrRefuse,
   verbStartsFrom,
+  waitForExecReady,
   type AccountIdentity,
+  type Action,
   type AllocateContext,
   type AllocateRequest,
   type AllocationReceipt,
@@ -51,6 +63,7 @@ import {
   type DeleteRequest,
   type EffectContext,
   type Found,
+  type GuestExec,
   type HttpResponse,
   type InventoryPage,
   type InventoryQuery,
@@ -94,6 +107,23 @@ export interface E2bConfig {
   max_memory_mib?: number;
   max_concurrent_sandboxes?: number;
   benchmark_history_path?: string;
+}
+
+export interface E2bProviderOptions {
+  apiBase?: string;
+  envdBase?: string;
+  /** In-flight guest execs allowed across the whole instance. */
+  maxConcurrentExecGlobal?: number;
+  /** In-flight guest execs allowed against one sandbox. */
+  maxConcurrentExecPerSandbox?: number;
+  /** Longest time one exec queues for a permit before `SW_PROVIDER_RATE_LIMITED`. */
+  execSemaphoreWaitMs?: number;
+  /** Budget for the guest exec readiness probe loop. */
+  guestExecReadyTimeoutMs?: number;
+  /** Delay before the second readiness probe. */
+  guestExecReadyPollMs?: number;
+  /** Guest-side timeout of a single readiness probe. */
+  guestExecProbeTimeoutSeconds?: number;
 }
 
 interface E2bSandbox {
@@ -244,17 +274,65 @@ class E2bInstance implements ComputeInstance {
   readonly defaultTtlSeconds: number;
   private readonly envdTokens = new Map<string, string>();
   private readonly trafficTokens = new Map<string, string>();
-  private readonly recentAllocations = new Map<string, { sandboxID: string; at: number }>();
+  private readonly recentAllocations: EventualConsistencyCache<E2bSandbox, AbortSignal | undefined>;
   private readonly runningCache = new Map<string, string>();
   private readonly inPlaceRestoreDeletes = new Map<string, { targetName: string; sandboxID: string }>();
+  private readonly execGuard: ExecConcurrencyGuard;
+  private readonly guestExecReadyTimeoutMs: number;
+  private readonly guestExecReadyPollMs: number;
+  private readonly guestExecProbeTimeoutSeconds: number;
 
   constructor(
     private readonly instanceId: string,
     private readonly config: E2bConfig,
     private readonly net: Net,
     private readonly apiBase: string,
+    runtimeOptions?: Omit<E2bProviderOptions, "apiBase" | "envdBase">,
   ) {
     this.defaultTtlSeconds = config.timeout_seconds ?? DEFAULT_TTL_SECONDS;
+    this.execGuard = new ExecConcurrencyGuard({
+      provider: "E2B",
+      instanceId: this.instanceId,
+      maxGlobal: runtimeOptions?.maxConcurrentExecGlobal ?? DEFAULT_MAX_CONCURRENT_EXEC_GLOBAL,
+      maxPerSandbox: runtimeOptions?.maxConcurrentExecPerSandbox ?? DEFAULT_MAX_CONCURRENT_EXEC_PER_SANDBOX,
+      waitMs: runtimeOptions?.execSemaphoreWaitMs ?? DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
+    });
+    this.guestExecReadyTimeoutMs = runtimeOptions?.guestExecReadyTimeoutMs ?? DEFAULT_GUEST_EXEC_READY_TIMEOUT_MS;
+    this.guestExecReadyPollMs = runtimeOptions?.guestExecReadyPollMs ?? DEFAULT_GUEST_EXEC_READY_POLL_MS;
+    this.guestExecProbeTimeoutSeconds =
+      runtimeOptions?.guestExecProbeTimeoutSeconds ?? DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS;
+    this.recentAllocations = new EventualConsistencyCache<E2bSandbox, AbortSignal | undefined>({
+      idOf: (sb) => sb.sandboxID,
+      nameOf: (sb) => sandboxForgeName(sb),
+      labelsOf: (sb) => sb.metadata,
+      withLabels: (sb, labels) => {
+        sb.metadata = labels;
+        return sb;
+      },
+      nameLabel: NAME_META,
+      ttlMs: 30_000,
+      accept: (sb) => {
+        const metaInst = readForgeMeta(sb.metadata, SW_META_INSTANCE);
+        return !(metaInst && metaInst !== this.instanceId);
+      },
+      fetchById: async (id, signal) => {
+        const res = await this.net.http(DEST_API, { method: "GET", path: `/sandboxes/${encodeURIComponent(id)}`, signal });
+        if (res.status === 404) return undefined;
+        if (res.status !== 200) {
+          // Only a 404 proves the sandbox is gone. Any other answer is a failed read: surface it
+          // rather than report a just-created sandbox as absent and drop it from the cache.
+          throw mapUpstreamHttpError(res, { provider: "e2b", action: "inventory", resource: id, isWrite: false });
+        }
+        const sb = parseUpstreamJson<E2bSandbox>(res, {
+          provider: "e2b",
+          action: "inventory",
+          resource: id,
+          isWrite: false,
+        });
+        this.rememberToken(sb);
+        return sb;
+      },
+    });
   }
 
   async accountIdentity(cx: ReadContext): Promise<AccountIdentity | undefined> {
@@ -320,26 +398,16 @@ class E2bInstance implements ComputeInstance {
     if (sb.sandboxID && sb.trafficAccessToken) this.trafficTokens.set(sb.sandboxID, sb.trafficAccessToken);
   }
 
-  private async lookupRecentByName(name: string, signal?: AbortSignal): Promise<E2bSandbox | undefined> {
-    const rec = this.recentAllocations.get(name);
-    if (!rec) return undefined;
-    if (Date.now() - rec.at > 30_000) {
-      this.recentAllocations.delete(name);
-      return undefined;
-    }
-    const res = await this.net.http(DEST_API, { method: "GET", path: `/sandboxes/${encodeURIComponent(rec.sandboxID)}`, signal });
-    if (res.status !== 200) return undefined;
-    const sb = parseUpstreamJson<E2bSandbox>(res, {
-      provider: "e2b",
-      action: "inventory",
-      resource: name,
-      isWrite: false,
+  /**
+   * Remembers a sandbox this instance just wrote, so a list that has not caught up can be
+   * bridged by a direct read. The cached labels always carry this instance's id, which the
+   * direct read re-applies when the upstream answers without metadata.
+   */
+  private rememberAllocation(sb: E2bSandbox): void {
+    this.recentAllocations.remember({
+      ...sb,
+      metadata: { [SW_META_INSTANCE]: this.instanceId, ...(sb.metadata ?? {}) },
     });
-    const metaInst = readForgeMeta(sb.metadata, SW_META_INSTANCE);
-    if (metaInst && metaInst !== this.instanceId) return undefined;
-    sb.metadata = { [SW_META_INSTANCE]: this.instanceId, [NAME_META]: name, ...(sb.metadata ?? {}) };
-    this.rememberToken(sb);
-    return sb;
   }
 
   private apiHttp(
@@ -517,7 +585,10 @@ class E2bInstance implements ComputeInstance {
       sb.metadata = { ...metadata, ...(sb.metadata ?? {}) };
       sb.state = sb.state ?? "running";
       this.rememberToken(sb);
-      this.recentAllocations.set(name, { sandboxID: sb.sandboxID, at: Date.now() });
+      this.rememberAllocation(sb);
+      if (mapE2bState(sb.state).kind === "running") {
+        await this.probeGuestExecReady(sb, name, cx.signal, "create");
+      }
       return {
         action: "create",
         resource: sandboxToResource(sb, this.config.expose_ports, this.defaultMemoryMiB()),
@@ -592,7 +663,7 @@ class E2bInstance implements ComputeInstance {
     });
     if (res.status === 200 || res.status === 202 || res.status === 204) {
       this.envdTokens.delete(target.sandboxID);
-      this.recentAllocations.delete(targetName);
+      this.recentAllocations.forget(targetName);
       this.runningCache.delete(targetName);
       return { action: "delete", resource: sandboxToResource(target, this.config.expose_ports, this.defaultMemoryMiB()), repeated: res.header("idempotent-replayed") === "true", native: sanitizeSandboxForReceipt(target) };
     }
@@ -620,7 +691,7 @@ class E2bInstance implements ComputeInstance {
     }
 
     const owned = await orUnknown(action, async () => (await this.listSandboxes(cx.signal)).owned);
-    let found = owned.find((sb) => sandboxForgeName(sb) === target.resource) ?? (await this.lookupRecentByName(target.resource, cx.signal));
+    const found = await this.recentAllocations.findByName(owned, target.resource, cx.signal);
     if (!found) admitVerb(action, target.resource, { kind: "unlisted" });
     const curState = mapE2bState(found!.state);
     admitVerb(action, target.resource, { kind: "listed", state: curState });
@@ -676,6 +747,9 @@ class E2bInstance implements ComputeInstance {
         await sleepAbortable(300, cx.signal);
       }
       this.rememberToken(updated);
+      if (action === "start" && mapE2bState(updated.state).kind === "running") {
+        await this.probeGuestExecReady(updated, target.resource, cx.signal, "start");
+      }
       return {
         action,
         resource: sandboxToResource(updated, this.config.expose_ports, this.defaultMemoryMiB()),
@@ -709,6 +783,17 @@ class E2bInstance implements ComputeInstance {
     signal?: AbortSignal,
     machineName?: string,
   ): Promise<{ exitCode: number; stdout: Buffer; stderr: Buffer }> {
+    return this.execEnvdTransport(sandboxID, accessToken, shellCmd, Math.max(30_000, timeoutMs + 15_000), signal, machineName);
+  }
+
+  private async execEnvdTransport(
+    sandboxID: string,
+    accessToken: string | undefined,
+    shellCmd: string,
+    transportTimeoutMs: number,
+    signal?: AbortSignal,
+    machineName?: string,
+  ): Promise<{ exitCode: number; stdout: Buffer; stderr: Buffer }> {
     const framed = encodeConnectFrame({ process: { cmd: "/bin/sh", args: ["-c", shellCmd], envs: {} }, stdin: false });
     const headers: Record<string, string> = {
       "Content-Type": "application/connect+json",
@@ -717,6 +802,16 @@ class E2bInstance implements ComputeInstance {
       "E2b-Sandbox-Port": ENVD_PORT,
       ...(accessToken ? { "X-Access-Token": accessToken } : {}),
     };
+    const resource = machineName ?? sandboxID;
+    let release: () => void;
+    try {
+      // The permit covers only the leaf envd call; callers never hold one across another exec.
+      release = await this.execGuard.acquire(sandboxID, { signal, resource, action: "exec" });
+    } catch (err) {
+      // Saturation is a refusal; an abort while queued maps like any other transport error.
+      if (err instanceof Refusal) throw err;
+      throw new OutcomeUnknown("exec", err instanceof Error ? err.message : String(err));
+    }
     let res: HttpResponse;
     try {
       res = await this.net.http(DEST_ENVD, {
@@ -724,22 +819,24 @@ class E2bInstance implements ComputeInstance {
         path: "/process.Process/Start",
         headers,
         body: framed,
-        timeoutMs: Math.max(30_000, timeoutMs + 15_000),
+        timeoutMs: transportTimeoutMs,
         signal,
       });
     } catch (err) {
       if (err instanceof NetError && err.kind === "timeout") {
-        throw new Refusal(Reason.SW_PROVIDER_TIMEOUT, `command on ${machineName ?? sandboxID} timed out`)
+        throw new Refusal(Reason.SW_PROVIDER_TIMEOUT, `command on ${resource} timed out`)
           .withAction("exec")
-          .withResource(machineName ?? sandboxID);
+          .withResource(resource);
       }
       throw new OutcomeUnknown("exec", err instanceof Error ? err.message : String(err));
+    } finally {
+      release();
     }
     if (res.status === 401 || res.status === 403 || res.status === 429) {
       throw mapUpstreamHttpError(res, {
         provider: "e2b",
         action: "exec",
-        resource: machineName ?? sandboxID,
+        resource,
         isWrite: true,
       });
     }
@@ -747,7 +844,7 @@ class E2bInstance implements ComputeInstance {
       const mapped = mapUpstreamHttpError(res, {
         provider: "e2b",
         action: "exec",
-        resource: machineName ?? sandboxID,
+        resource,
         isWrite: true,
         bytesSent: true,
       });
@@ -768,6 +865,42 @@ class E2bInstance implements ComputeInstance {
     return { exitCode, stdout: parsed.stdout, stderr: parsed.stderr };
   }
 
+  /** `GuestExec` over the envd ConnectRPC data plane: runs one `/bin/sh -c` command. */
+  private guestExec(sandboxID: string, accessToken: string | undefined, machineName: string): GuestExec {
+    return async (command, opts) => {
+      const ran = await this.execEnvdTransport(
+        sandboxID,
+        accessToken,
+        command,
+        opts.httpTimeoutMs ?? Math.max(30_000, opts.timeoutSeconds * 1000 + 15_000),
+        opts.signal,
+        machineName,
+      );
+      return { kind: "ran", exitCode: ran.exitCode, stdout: ran.stdout.toString("utf8"), stderr: ran.stderr.toString("utf8") };
+    };
+  }
+
+  /** Bounded `/bin/true` readiness probe before reporting `state=running`. */
+  private async probeGuestExecReady(
+    sb: E2bSandbox,
+    machineName: string,
+    signal: AbortSignal | undefined,
+    action: Action,
+  ): Promise<void> {
+    // Resolve the envd token the way run() does; a failed token read leaves it to the probe.
+    const accessToken =
+      sb.envdAccessToken ?? (await this.getEnvdToken(sb.sandboxID, signal).catch(() => undefined));
+    await waitForExecReady({
+      exec: this.guestExec(sb.sandboxID, accessToken, machineName),
+      resource: machineName,
+      action,
+      signal,
+      timeoutMs: this.guestExecReadyTimeoutMs,
+      pollMs: this.guestExecReadyPollMs,
+      probeTimeoutSeconds: this.guestExecProbeTimeoutSeconds,
+    });
+  }
+
   async run(cx: EffectContext, request: RunRequest, output: RunOutputWriter): Promise<RanResult> {
     const resolveTarget = async (allowCache: boolean): Promise<{ sandboxID: string; fromCache: boolean } | RanResult> => {
       if (allowCache) {
@@ -775,7 +908,7 @@ class E2bInstance implements ComputeInstance {
         if (cachedId) return { sandboxID: cachedId, fromCache: true };
       }
       const owned = await orUnknown("exec", async () => (await this.listSandboxes(cx.signal)).owned);
-      const found = owned.find((sb) => sandboxForgeName(sb) === request.machine) ?? (await this.lookupRecentByName(request.machine, cx.signal));
+      const found = await this.recentAllocations.findByName(owned, request.machine, cx.signal);
       if (!found) {
         this.runningCache.delete(request.machine);
         throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no sandbox ${request.machine}`)
@@ -811,23 +944,25 @@ class E2bInstance implements ComputeInstance {
         const b64 = Buffer.from(request.stdin).toString("base64");
         cmd = `printf '%s' '${b64}' | base64 -d | { ${cmd}; }`;
       } else {
-        const keyHash = createHash("sha256").update(`${this.instanceId}\0${cx.key}`).digest("hex").slice(0, 16);
-        const tmpPath = `/tmp/forge-stdin-${keyHash}`;
-        const wantSha = createHash("sha256").update(request.stdin).digest("hex");
-        for (let off = 0, part = 0; off < request.stdin.byteLength; off += STAGE_STDIN_CHUNK_BYTES, part++) {
-          const slice = request.stdin.subarray(off, Math.min(request.stdin.byteLength, off + STAGE_STDIN_CHUNK_BYTES));
-          const b64 = Buffer.from(slice).toString("base64");
-          const stRes = await this.execEnvd(
-            sandboxID,
-            token,
-            `printf '%s' '${b64}' | base64 -d ${part === 0 ? ">" : ">>"} ${shellQuote(tmpPath)}`,
-            60_000,
-            cx.signal,
-            request.machine,
-          );
-          if (stRes.exitCode !== 0) throw new OutcomeUnknown("exec", `stdin chunk ${part} failed (exit ${stRes.exitCode})`);
-        }
-        cmd = `t=${shellQuote(tmpPath)}; got=$(sha256sum "$t" | awk '{print $1}'); if [ "$got" != '${wantSha}' ]; then rm -f "$t"; echo "forge-e2b: stdin checksum mismatch" >&2; exit 125; fi; { ${cmd}; } < "$t"; rc=$?; rm -f "$t"; exit $rc`;
+        const staged = await stageStdinVerified({
+          exec: this.guestExec(sandboxID, token, request.machine),
+          stdin: request.stdin,
+          instanceId: this.instanceId,
+          key: cx.key,
+          resource: request.machine,
+          label: "forge-e2b",
+          signal: cx.signal,
+          chunkBytes: STAGE_STDIN_CHUNK_BYTES,
+          concurrency: Math.min(DEFAULT_STAGE_STDIN_CONCURRENCY, this.execGuard.maxPerSandbox),
+        });
+        if (staged.kind === "not_running") return Ran.notRunning(staged.state);
+        cmd = buildStagedStdinRunCommand({
+          remotePath: staged.remotePath,
+          sha256: staged.digest,
+          command: cmd,
+          label: "forge-e2b",
+          mismatchText: "stdin checksum mismatch",
+        });
       }
     }
 
@@ -1053,7 +1188,12 @@ class E2bInstance implements ComputeInstance {
       if (!preserveId) sb.state = sb.state ?? "running";
       this.rememberToken(sb);
       this.inPlaceRestoreDeletes.delete(cx.key);
-      if (!preserveId) this.recentAllocations.set(targetName, { sandboxID: sb.sandboxID, at: Date.now() });
+      if (!preserveId) {
+        this.rememberAllocation(sb);
+        if (mapE2bState(sb.state).kind === "running") {
+          await this.probeGuestExecReady(sb, targetName, cx.signal, "restore");
+        }
+      }
       return {
         action: "restore",
         capture: request.capture,
@@ -1198,7 +1338,7 @@ class E2bInstance implements ComputeInstance {
 
   async preview(cx: ReadContext, machine: string, port: number): Promise<PreviewAccess> {
     const { owned } = await this.listSandboxes(cx.signal);
-    const found = owned.find((sb) => sandboxForgeName(sb) === machine) ?? (await this.lookupRecentByName(machine, cx.signal));
+    const found = await this.recentAllocations.findByName(owned, machine, cx.signal);
     if (!found) {
       throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no sandbox ${machine}`)
         .withAction("preview")
@@ -1229,12 +1369,10 @@ class E2bInstance implements ComputeInstance {
   }
 }
 
-export function createE2bProvider(options?: {
-  apiBase?: string;
-  envdBase?: string;
-}): ComputeProviderApp<E2bConfig, E2bInstance> {
+export function createE2bProvider(options?: E2bProviderOptions): ComputeProviderApp<E2bConfig, E2bInstance> {
   const apiBase = (options?.apiBase ?? DEFAULT_E2B_API_BASE).replace(/\/+$/, "");
   const envdBase = (options?.envdBase ?? DEFAULT_E2B_ENVD_BASE).replace(/\/+$/, "");
+  const { apiBase: _apiBase, envdBase: _envdBase, ...runtimeOptions } = options ?? {};
 
   return defineComputeProvider<E2bConfig, E2bInstance>({
     kind: "e2b",
@@ -1268,7 +1406,7 @@ export function createE2bProvider(options?: {
       inFlight: 4,
     },
     configure(config, setup) {
-      return new E2bInstance(setup.instance, config ?? {}, setup.net, apiBase);
+      return new E2bInstance(setup.instance, config ?? {}, setup.net, apiBase, runtimeOptions);
     },
   });
 }
