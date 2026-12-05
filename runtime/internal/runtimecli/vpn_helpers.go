@@ -44,7 +44,7 @@ func shortCommit(value string) string {
 func readVPNTTY(cmd *cobra.Command, prompt string, hidden bool) (string, error) {
 	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
 	if err != nil {
-		return "", errors.New("run this command in your own terminal") //nolint:gocritic // debt(cause): drops /dev/tty open error
+		return "", fmt.Errorf("run this command in your own terminal: %w", err)
 	}
 	defer func() { _ = tty.Close() }()
 	_, _ = fmt.Fprint(cmd.ErrOrStderr(), prompt)
@@ -298,7 +298,7 @@ func writeGuards(ctx context.Context, out, errOut io.Writer, files map[string]st
 		return nil
 	}
 	if tty, err := os.Open("/dev/tty"); err != nil {
-		return errors.New("sudo needs a terminal for its password; run this command in a terminal window, not through a non-interactive shell") //nolint:gocritic // debt(cause): drops /dev/tty open error
+		return fmt.Errorf("sudo needs a terminal for its password; run this command in a terminal window, not through a non-interactive shell: %w", err)
 	} else {
 		_ = tty.Close()
 	}

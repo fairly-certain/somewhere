@@ -74,7 +74,7 @@ WantedBy=default.target
 func Admit(network string, args []string) error {
 	_, allowed, err := net.ParseCIDR(network)
 	if err != nil {
-		return fmt.Errorf("invalid Forge network %q", network) //nolint:gocritic // debt(cause): drops the ParseCIDR error of the Forge network
+		return fmt.Errorf("invalid Forge network %q: %w", network, err)
 	}
 	if len(args) < 5 {
 		return errors.New("the access hook needs git daemon's service, path, host names and client address")

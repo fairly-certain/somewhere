@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -34,7 +35,7 @@ func dockerNetworkPrefixes(ctx context.Context, socket string) ([]NetworkBlocker
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, errors.New("cannot inspect local Docker address ranges") //nolint:gocritic // debt(cause): drops the Docker API request error
+		return nil, fmt.Errorf("cannot inspect local Docker address ranges: %w", err)
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
@@ -52,7 +53,7 @@ func dockerNetworkPrefixes(ctx context.Context, socket string) ([]NetworkBlocker
 		} `json:"IPAM"`
 	}
 	if err := json.Unmarshal(data, &networks); err != nil {
-		return nil, errors.New("invalid Docker network inventory") //nolint:gocritic // debt(cause): drops the Docker network inventory decode error
+		return nil, fmt.Errorf("invalid Docker network inventory: %w", err)
 	}
 	if networks == nil {
 		return nil, errors.New("invalid Docker network inventory")
@@ -65,7 +66,7 @@ func dockerNetworkPrefixes(ctx context.Context, socket string) ([]NetworkBlocker
 			}
 			prefix, err := netip.ParsePrefix(config.Subnet)
 			if err != nil {
-				return nil, errors.New("invalid Docker subnet") //nolint:gocritic // debt(cause): drops the Docker subnet parse error
+				return nil, fmt.Errorf("invalid Docker subnet: %w", err)
 			}
 			if prefix.Addr().Is4() {
 				result = append(result, NetworkBlocker{Prefix: prefix.Masked().String(), Source: "docker"})

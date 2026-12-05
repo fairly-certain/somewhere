@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"syscall"
 	"time"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 )
 
 var namePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
@@ -76,19 +78,7 @@ func (s Store) Write(state State) error {
 	if err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(s.Dir, ".stage-")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.Remove(file.Name()) }()
-	if _, err = file.Write(data); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err = file.Close(); err != nil {
-		return err
-	}
-	return os.Rename(file.Name(), filepath.Join(s.Dir, state.Machine+".json")) //nolint:forbidigo // debt(files): hand-rolled temp-and-rename of a machine's progress, no fsync
+	return atomicfile.Write(filepath.Join(s.Dir, state.Machine+".json"), data, 0o600, 0o700)
 }
 
 // Remove forgets a machine's record, as a deletion of the machine does. A record that is

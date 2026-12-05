@@ -327,7 +327,7 @@ func (s Store) fetch(ctx context.Context, entry repository.Entry, record *Record
 	ref := "refs/heads/" + branch
 	head, err := git(ctx, commandTimeout, directory, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
 	if err != nil {
-		return fmt.Errorf("default branch %s is missing after the fetch", branch) //nolint:gocritic // debt(cause): drops the git rev-parse error of the default branch
+		return fmt.Errorf("default branch %s is missing after the fetch: %w", branch, err)
 	}
 	if _, err := git(ctx, commandTimeout, directory, "symbolic-ref", "HEAD", ref); err != nil {
 		return err
@@ -360,7 +360,7 @@ func defaultBranch(ctx context.Context, directory string) (string, error) {
 		target, ok := strings.CutPrefix(line, "ref: refs/heads/")
 		if branch, found := strings.CutSuffix(target, "\tHEAD"); ok && found && branch != "" {
 			if _, err := git(ctx, commandTimeout, directory, "check-ref-format", "refs/heads/"+branch); err != nil {
-				return "", fmt.Errorf("GitLab advertised an invalid default branch") //nolint:gocritic // debt(cause): drops the git check-ref-format error
+				return "", fmt.Errorf("GitLab advertised an invalid default branch: %w", err)
 			}
 			return branch, nil
 		}

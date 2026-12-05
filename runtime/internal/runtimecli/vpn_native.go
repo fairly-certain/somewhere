@@ -293,7 +293,7 @@ func (v *vpnOptions) installNativeAgent(ctx context.Context) (string, error) {
 func (v *vpnOptions) startNativeAgent(ctx context.Context) error {
 	domain := fmt.Sprintf("gui/%d/%s", os.Getuid(), nativeAgentLabel)
 	if _, err := (runner.ExecRunner{}).Run(ctx, runner.Command{Name: "launchctl", Args: []string{"kickstart", domain}, DiscardOutput: true}); err != nil {
-		return errors.New("the native gateway is not installed; run forge vpn setup") //nolint:gocritic // debt(cause): drops the launchctl kickstart error
+		return fmt.Errorf("the native gateway is not installed; run forge vpn setup: %w", err)
 	}
 	return nil
 }

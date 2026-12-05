@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
 )
 
@@ -65,7 +66,7 @@ func Collect(ctx context.Context, d Daemon, roots []string, dir string) error {
 			if err := json.Unmarshal(view.Rows[0], &row); err != nil {
 				return err
 			}
-			if err := os.WriteFile(filepath.Join(dir, ExportsDir, exportName(i, root, format)), row.Document, 0o600); err != nil { //nolint:forbidigo // debt(files): writes an eval export document
+			if err := atomicfile.Write(filepath.Join(dir, ExportsDir, exportName(i, root, format)), row.Document, 0o600, 0o700); err != nil {
 				return err
 			}
 			if format == kernel.FormatATIF {
@@ -86,7 +87,7 @@ func Collect(ctx context.Context, d Daemon, roots []string, dir string) error {
 		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(filepath.Join(dir, EvidenceDir, ref+".json"), document, 0o600); err != nil { //nolint:forbidigo // debt(files): writes an eval evidence document
+		if err := atomicfile.Write(filepath.Join(dir, EvidenceDir, ref+".json"), document, 0o600, 0o700); err != nil {
 			return err
 		}
 	}
@@ -120,7 +121,7 @@ func CollectEarlier(earlier []string, dir string) error {
 					name = fmt.Sprintf("%d-%s", i+1, name)
 				}
 				// #nosec G703 -- the base name of a file the earlier run's Collect wrote, under this run's directory.
-				if err := os.WriteFile(filepath.Join(to, name), data, 0o600); err != nil { //nolint:forbidigo // debt(files): copies an earlier run's eval export
+				if err := atomicfile.Write(filepath.Join(to, name), data, 0o600, 0o700); err != nil {
 					return err
 				}
 			}

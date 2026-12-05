@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 )
 
 // AwayFor is how long the person must stay away so the drill's due wait falls due while
@@ -116,9 +118,9 @@ func (p Paths) WriteEvidence(o Observation, rows []Row) (string, error) {
 	path := filepath.Join(p.Drill, fmt.Sprintf("service-boundary-%s-%s.md", o.Before.Case, o.After.Taken.UTC().Format("20060102T150405Z")))
 	// The observation itself, so a verdict can be judged again without the run.
 	if raw, err := json.MarshalIndent(o, "", "  "); err == nil {
-		if err := os.WriteFile(strings.TrimSuffix(path, ".md")+".json", raw, 0o600); err != nil { //nolint:forbidigo // debt(files): writes the drill evidence JSON
+		if err := atomicfile.Write(strings.TrimSuffix(path, ".md")+".json", raw, 0o600, 0o700); err != nil {
 			return "", err
 		}
 	}
-	return path, os.WriteFile(path, []byte(Evidence(o, rows)), 0o600) //nolint:forbidigo // debt(files): writes the drill evidence document
+	return path, atomicfile.Write(path, []byte(Evidence(o, rows)), 0o600, 0o700)
 }

@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/BurntSushi/toml"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"gopkg.in/yaml.v3"
 )
@@ -558,28 +559,8 @@ func setMappingValue(node *yaml.Node, key string, value *yaml.Node) {
 // writeFile replaces path atomically so an interrupted write cannot leave a
 // half-written configuration behind.
 func writeFile(path string, data []byte) error {
-	directory := filepath.Dir(path)
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return clierror.New("SW_CONFIG_WRITE_FAILED", fmt.Sprintf("cannot create %s", directory)).WithCause(err)
-	}
-	temporary, err := os.CreateTemp(directory, "."+strings.TrimPrefix(filepath.Base(path), ".")+".*")
-	if err != nil {
+	if err := atomicfile.Write(path, data, 0o600, 0o700); err != nil {
 		return clierror.New("SW_CONFIG_WRITE_FAILED", fmt.Sprintf("cannot write configuration %s", path)).WithCause(err)
-	}
-	name := temporary.Name()
-	defer func() { _ = os.Remove(name) }()
-	if _, err := temporary.Write(data); err != nil {
-		_ = temporary.Close()
-		return clierror.New("SW_CONFIG_WRITE_FAILED", fmt.Sprintf("cannot write configuration %s", path)).WithCause(err)
-	}
-	if err := temporary.Close(); err != nil {
-		return clierror.New("SW_CONFIG_WRITE_FAILED", fmt.Sprintf("cannot write configuration %s", path)).WithCause(err)
-	}
-	if err := os.Chmod(name, 0o600); err != nil {
-		return clierror.New("SW_CONFIG_WRITE_FAILED", fmt.Sprintf("cannot set permissions on %s", path)).WithCause(err)
-	}
-	if err := os.Rename(name, path); err != nil { //nolint:forbidigo // debt(files): hand-rolled temp-and-rename of the configuration, no fsync
-		return clierror.New("SW_CONFIG_WRITE_FAILED", fmt.Sprintf("cannot replace configuration %s", path)).WithCause(err)
 	}
 	return nil
 }

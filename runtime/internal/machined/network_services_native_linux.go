@@ -271,11 +271,11 @@ func (n nativeNetworkServiceHost) Ensure(ctx context.Context, plan NetworkServic
 		return NetworkServiceObservation{}, ErrNetworkConflict
 	}
 	if err := n.systemctl(ctx, "is-active", "--quiet", "systemd-resolved.service"); err != nil {
-		return NetworkServiceObservation{}, errors.New("network DNS requires an active host systemd-resolved service") //nolint:gocritic // debt(cause): drops the systemd-resolved is-active error
+		return NetworkServiceObservation{}, fmt.Errorf("network DNS requires an active host systemd-resolved service: %w", err)
 	}
 	upstream, err := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "tcp", "127.0.0.53:53")
 	if err != nil {
-		return NetworkServiceObservation{}, errors.New("network DNS requires the host resolver's TCP stub at 127.0.0.53:53") //nolint:gocritic // debt(cause): drops the resolver TCP stub dial error
+		return NetworkServiceObservation{}, fmt.Errorf("network DNS requires the host resolver's TCP stub at 127.0.0.53:53: %w", err)
 	}
 	_ = upstream.Close()
 	unit, err := n.unit(ctx, plan)
@@ -376,7 +376,7 @@ func (n nativeNetworkServiceHost) prepareConfig(ctx context.Context, plan Networ
 	// Validate from stdin before replacing the active cache. A rejected update
 	// must leave the last valid file available to an independent daemon restart.
 	if _, err := n.runner.Run(ctx, runner.Command{Name: "/usr/sbin/dnsmasq", Args: []string{"--test", "--conf-file=-"}, Stdin: strings.NewReader(plan.Config), Env: map[string]string{"LC_ALL": "C"}}); err != nil {
-		return errors.New("network service config failed dnsmasq syntax validation") //nolint:gocritic // debt(cause): drops the dnsmasq --test error
+		return fmt.Errorf("network service config failed dnsmasq syntax validation: %w", err)
 	}
 	root, err := openNetworkServiceDirectory(n.directory, plan.NetworkID, true)
 	if err != nil {

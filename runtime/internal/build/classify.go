@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 )
 
@@ -154,7 +155,7 @@ func (r Record) save(spec Spec) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(directory, stamp+".json"), append(data, '\n'), 0o600); err != nil { //nolint:forbidigo // debt(files): writes a build classification record
+	if err := atomicfile.Write(filepath.Join(directory, stamp+".json"), append(data, '\n'), 0o600, 0o700); err != nil {
 		return err
 	}
 	prune(directory, 10)
@@ -194,7 +195,7 @@ func writeLatest(stateDir string, record Record) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(LatestPath(stateDir), append(data, '\n'), 0o600) //nolint:forbidigo // debt(files): writes the latest build classification
+	return atomicfile.Write(LatestPath(stateDir), append(data, '\n'), 0o600, 0o700)
 }
 
 // ReadLatest returns the newest record per build name; nil when none exist.

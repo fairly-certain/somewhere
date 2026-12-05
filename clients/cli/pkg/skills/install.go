@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 )
 
 // Layout describes where skills live in a home directory.
@@ -144,7 +146,7 @@ func replaceDirectory(dir string, skill Skill) error {
 		if strings.HasPrefix(name, "scripts/") {
 			mode = 0o755
 		}
-		if err := os.WriteFile(target, data, mode); err != nil { //nolint:forbidigo // debt(files): writes a skill file with no fsync before the directory swap
+		if err := atomicfile.Write(target, data, mode, 0o755); err != nil {
 			cleanup()
 			return err
 		}
@@ -191,4 +193,4 @@ func replaceDirectory(dir string, skill Skill) error {
 }
 
 // rename is os.Rename; tests replace it to fail the final swap.
-var rename = os.Rename //nolint:forbidigo // debt(files): the directory swap seam renames unsynced skill files into place
+var rename = os.Rename //nolint:forbidigo // ok(files): injectable directory-swap seam over atomicfile-synced skill files

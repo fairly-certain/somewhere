@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 )
 
@@ -200,7 +201,7 @@ func (p Paths) Save(s Snapshot) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(p.SnapshotFile(s.Case), data, 0o600) //nolint:forbidigo // debt(files): writes a drill snapshot
+	return atomicfile.Write(p.SnapshotFile(s.Case), data, 0o600, 0o700)
 }
 
 // Load reads the before half's snapshot for case c.

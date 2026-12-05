@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/spf13/cobra"
 )
@@ -39,7 +40,7 @@ func newDesktopCommand() *cobra.Command {
 			return err
 		}
 		path := filepath.Join(dir, "somewhere-dashboard.desktop")
-		if err = os.WriteFile(path, []byte(content), 0o600); err != nil { //nolint:forbidigo // debt(files): writes the dashboard desktop entry
+		if err = atomicfile.Write(path, []byte(content), 0o600, 0o700); err != nil {
 			return err
 		}
 		_, err = fmt.Fprintln(cmd.OutOrStdout(), path)

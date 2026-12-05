@@ -17,6 +17,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/skills"
 )
 
@@ -184,7 +185,7 @@ func (r Rescored) Write(dir string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, RescoredFile), append(text, '\n'), 0o600) //nolint:forbidigo // debt(files): writes the rescored eval record
+	return atomicfile.Write(filepath.Join(dir, RescoredFile), append(text, '\n'), 0o600, 0o700)
 }
 
 // AwaitingPerson counts the run's Operations left waiting on the person.
@@ -352,7 +353,7 @@ func (r Record) Write(dir string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, RecordFile), append(text, '\n'), 0o600) //nolint:forbidigo // debt(files): writes the eval run record
+	return atomicfile.Write(filepath.Join(dir, RecordFile), append(text, '\n'), 0o600, 0o700)
 }
 
 // ReadRecords reads every record under dir, each with the directory it is in.

@@ -65,6 +65,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/skills"
 )
@@ -1014,7 +1015,7 @@ func Write(dir string, files map[string][]byte) error {
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
 		}
-		if err := os.WriteFile(target, data, 0o644); err != nil { /* #nosec G306 -- skills are installed world-readable */ //nolint:forbidigo // debt(files): writes a generated skill file
+		if err := atomicfile.Write(target, data, 0o644, 0o755); err != nil { /* #nosec G306 -- skills are installed world-readable */
 			return err
 		}
 	}
