@@ -176,12 +176,12 @@
         }
       }
     },
-    "describe": "Describe { summary: \"Build a component in a running machine and bind what was built and whether its inputs held.\", use_when: Some(\"A component must be built in a machine and the result reported.\"), avoid_when: Some(\"To learn why an earlier build failed: read build.records.observe.v1.\"), prerequisites: [Prerequisite { name: \"the machine is running\", detail: Some(\"A stopped machine is reported stopped and left stopped; start it first if the person allows.\") }], example: Some(Object {\"component\": String(\"api\"), \"machine\": String(\"apple/int-9313\"), \"repository\": String(\"services/api\")}), arguments: {\"component\": \"The component the guest's stack builds, such as api, web, a service or a library.\", \"instance\": \"The provider instance ID; the host's own when absent.\", \"machine\": \"Its provider/name, as the machines View names it.\", \"offline\": \"Fail instead of downloading anything.\", \"only\": \"Build only the named component, not its missing prerequisites.\", \"repository\": \"The repository whose inputs to capture before and after, its path under ~/stack.\"} }",
+    "describe": "Describe { summary: \"Build a component in a running machine and bind what was built and whether its inputs held.\", use_when: Some(\"A component must be built in a machine and the result reported.\"), avoid_when: Some(\"To learn why an earlier build failed: read build.records.observe.v1.\"), prerequisites: [Prerequisite { name: \"the machine is running\", detail: Some(\"A stopped machine is reported stopped and left stopped; start it first if the person allows.\") }], example: Some(Object {\"component\": String(\"api\"), \"machine\": String(\"apple/int-9313\"), \"repository\": String(\"services/api\")}), arguments: {\"component\": \"The component the guest's stack builds, such as api, web, a service or a library.\", \"instance\": \"The provider instance ID; the host's own when absent.\", \"machine\": \"Its provider/name, as the machines View names it.\", \"offline\": \"Fail instead of downloading anything.\", \"omit_stderr_on_success\": \"True by default: drop the stderr of a run that exits 0, keeping its stdout, so warnings from a passing run do not crowd the answer.\", \"only\": \"Build only the named component, not its missing prerequisites.\", \"repository\": \"The repository whose inputs to capture before and after, its path under ~/stack.\", \"strip_ansi\": \"True by default: strip ANSI escape codes and carriage-return progress redraws from stdout and stderr.\"} }",
     "effect": "idempotent_write",
     "evidence": true,
     "fixed_resources": [],
     "follow_up": false,
-    "input": "sha256:7d3fb6002ea0ea220a76d20e1693e240a40b3862bcda92fdfc2d953fc3d315db",
+    "input": "sha256:75ba6f90215db82a8f19e0b06b6612ec6caf3400c37bcf41885b64dbd8f547c3",
     "instance": null,
     "interruptible": true,
     "leases": [
@@ -3684,12 +3684,12 @@
         }
       }
     },
-    "describe": "Describe { summary: \"Run one package.json script in a machine's repository and bind the inputs it tested.\", use_when: Some(\"A repository's tests or another script must run in a running machine.\"), avoid_when: Some(\"Editing files or installing dependencies, which is workspace.edit.v1.\"), prerequisites: [Prerequisite { name: \"the machine is running\", detail: Some(\"A stopped machine is reported stopped and left stopped; start it first if the person allows.\") }], example: Some(Object {\"machine\": String(\"apple/int-9313\"), \"repository\": String(\"frontend\"), \"script\": String(\"test\")}), arguments: {\"args\": \"Arguments passed to the script, such as [\\\"--run\\\"].\", \"instance\": \"The provider instance ID; the host's own when absent.\", \"machine\": \"Its provider/name, as the machines View names it.\", \"repository\": \"The repository's path under the guest's ~/stack, such as services/api or frontend.\", \"script\": \"The package.json script to run through the package manager its lock file names.\"} }",
+    "describe": "Describe { summary: \"Run one package.json script in a machine's repository and bind the inputs it tested.\", use_when: Some(\"A repository's tests or another script must run in a running machine.\"), avoid_when: Some(\"Editing files or installing dependencies, which is workspace.edit.v1.\"), prerequisites: [Prerequisite { name: \"the machine is running\", detail: Some(\"A stopped machine is reported stopped and left stopped; start it first if the person allows.\") }], example: Some(Object {\"machine\": String(\"apple/int-9313\"), \"repository\": String(\"frontend\"), \"script\": String(\"test\")}), arguments: {\"args\": \"Arguments passed to the script, such as [\\\"--run\\\"].\", \"instance\": \"The provider instance ID; the host's own when absent.\", \"machine\": \"Its provider/name, as the machines View names it.\", \"omit_stderr_on_success\": \"True by default: drop the stderr of a run that exits 0, keeping its stdout, so warnings from a passing run do not crowd the answer.\", \"repository\": \"The repository's path under the guest's ~/stack, such as services/api or frontend.\", \"script\": \"The package.json script to run through the package manager its lock file names.\", \"strip_ansi\": \"True by default: strip ANSI escape codes and carriage-return progress redraws from stdout and stderr.\"} }",
     "effect": "idempotent_write",
     "evidence": true,
     "fixed_resources": [],
     "follow_up": false,
-    "input": "sha256:91ab037973c777a4541e81fb883d670bf9313ea79f1cf1c98fc336b64bab82df",
+    "input": "sha256:02ec14cc0d588c57292b8d8d6c516ebf4f6ccc15c565c2e939364e47178fa4ef",
     "instance": null,
     "interruptible": true,
     "leases": [

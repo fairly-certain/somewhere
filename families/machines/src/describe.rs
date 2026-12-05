@@ -89,6 +89,8 @@ const COMPONENT: &str =
     "The component the guest's stack builds, such as api, web, a service or a library.";
 const OFFLINE: &str = "Fail instead of downloading anything.";
 const ONLY: &str = "Build only the named component, not its missing prerequisites.";
+const STRIP_ANSI: &str = "True by default: strip ANSI escape codes and carriage-return progress redraws from stdout and stderr.";
+const OMIT_STDERR_ON_SUCCESS: &str = "True by default: drop the stderr of a run that exits 0, keeping its stdout, so warnings from a passing run do not crowd the answer.";
 
 fn running() -> Prerequisite {
     Prerequisite {
@@ -549,6 +551,8 @@ pub(crate) fn of(capability: &str) -> Describe {
                 ("component", COMPONENT),
                 ("offline", OFFLINE),
                 ("only", ONLY),
+                ("strip_ansi", STRIP_ANSI),
+                ("omit_stderr_on_success", OMIT_STDERR_ON_SUCCESS),
             ]);
         }
         crate::build::TEST => {
@@ -579,6 +583,8 @@ pub(crate) fn of(capability: &str) -> Describe {
                     "args",
                     "Arguments passed to the script, such as [\"--run\"].",
                 ),
+                ("strip_ansi", STRIP_ANSI),
+                ("omit_stderr_on_success", OMIT_STDERR_ON_SUCCESS),
             ]);
         }
         other => {

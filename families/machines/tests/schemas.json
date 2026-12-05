@@ -17,8 +17,8 @@
   },
   {
     "class": "idempotent_write",
-    "input": "{\"additionalProperties\":false,\"properties\":{\"component\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"offline\":{\"type\":\"boolean\"},\"only\":{\"type\":\"boolean\"},\"repository\":{\"type\":\"string\"}},\"required\":[\"machine\",\"component\"],\"type\":\"object\"}",
-    "input_digest": "sha256:7d3fb6002ea0ea220a76d20e1693e240a40b3862bcda92fdfc2d953fc3d315db",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"component\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"offline\":{\"type\":\"boolean\"},\"omit_stderr_on_success\":{\"type\":\"boolean\"},\"only\":{\"type\":\"boolean\"},\"repository\":{\"type\":\"string\"},\"strip_ansi\":{\"type\":\"boolean\"}},\"required\":[\"machine\",\"component\"],\"type\":\"object\"}",
+    "input_digest": "sha256:75ba6f90215db82a8f19e0b06b6612ec6caf3400c37bcf41885b64dbd8f547c3",
     "name": "build.run.v1",
     "output": "{\"properties\":{\"exit_code\":{\"type\":\"integer\"},\"findings\":{\"type\":\"array\"},\"input_stability\":{\"type\":\"object\"},\"inputs\":{\"type\":\"object\"},\"machine\":{\"type\":\"string\"},\"passed\":{\"type\":\"boolean\"}},\"type\":\"object\"}",
     "output_digest": "sha256:82fce428f648cb609e139555de9312bddcfc6dcac854f5d61259d01255f46686"
@@ -361,8 +361,8 @@
   },
   {
     "class": "idempotent_write",
-    "input": "{\"additionalProperties\":false,\"properties\":{\"args\":{\"type\":\"array\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"script\":{\"type\":\"string\"}},\"required\":[\"machine\",\"repository\",\"script\"],\"type\":\"object\"}",
-    "input_digest": "sha256:91ab037973c777a4541e81fb883d670bf9313ea79f1cf1c98fc336b64bab82df",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"args\":{\"type\":\"array\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"omit_stderr_on_success\":{\"type\":\"boolean\"},\"repository\":{\"type\":\"string\"},\"script\":{\"type\":\"string\"},\"strip_ansi\":{\"type\":\"boolean\"}},\"required\":[\"machine\",\"repository\",\"script\"],\"type\":\"object\"}",
+    "input_digest": "sha256:02ec14cc0d588c57292b8d8d6c516ebf4f6ccc15c565c2e939364e47178fa4ef",
     "name": "test.run.v1",
     "output": "{\"properties\":{\"exit_code\":{\"type\":\"integer\"},\"findings\":{\"type\":\"array\"},\"input_stability\":{\"type\":\"object\"},\"inputs\":{\"type\":\"object\"},\"machine\":{\"type\":\"string\"},\"passed\":{\"type\":\"boolean\"}},\"type\":\"object\"}",
     "output_digest": "sha256:82fce428f648cb609e139555de9312bddcfc6dcac854f5d61259d01255f46686"

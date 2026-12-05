@@ -11,6 +11,7 @@ use sw_verb::schemars::JsonSchema;
 use sw_verb::{Described, IdempotentWrite, Plain, Verb};
 
 use super::scripts::BUILD_RUN_SCRIPT;
+use super::shape::{output_json, shape, told};
 use super::{
     BUILD_RECORDS_SCRIPT, RUN_TIMEOUT, SW_MACHINE_NOT_RUNNING, TAIL_LINES, TEST_SCRIPT,
     TEST_TIMEOUT, component, records_of,
@@ -65,7 +66,7 @@ impl Stability {
         }
     }
 
-    fn summary(&self) -> String {
+    pub(super) fn summary(&self) -> String {
         match self {
             Stability::Unchanged => "inputs unchanged".into(),
             Stability::Changed { what } => format!("inputs changed during the run ({what})"),
@@ -325,27 +326,10 @@ impl Run<Ran> {
     }
 }
 
-/// The most of each output stream a run's result keeps, from its end. A result small
-/// enough for its entry stays inline, where a client reads whether it passed; the build
-/// records keep each build's log, and `build.records.observe.v1` reads them.
-const OUTPUT_TAIL: usize = 768;
-
-/// The most builds a run's findings name.
-const FINDINGS: usize = 8;
-
-fn tail(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    let mut start = text.len().saturating_sub(OUTPUT_TAIL);
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    text[start..].to_owned()
-}
-
 impl Run<Recorded> {
     /// The run's receipt: what ran, how it ended, its inputs and their stability, and the
     /// records it left as findings.
-    fn receipt(self) -> Receipt {
+    fn receipt(self, strip_ansi: bool, omit_stderr_on_success: bool) -> Receipt {
         let Recorded {
             before,
             stability,
@@ -353,32 +337,16 @@ impl Run<Recorded> {
             records,
         } = self.state;
         let passed = output.succeeded();
+        let shaped = shape(&output, strip_ansi, omit_stderr_on_success);
         let what = self.job.name();
-        let mut findings: Vec<Value> = records
-            .iter()
-            .take(FINDINGS)
-            .map(|r| json!({"kind": "build", "name": r.get("name"), "class": r.get("class"), "exit_code": r.get("exit_code"), "failure": r.get("failure"), "reason": r.get("reason")}))
-            .collect();
-        if findings.is_empty() {
-            findings.push(json!({"kind": "run", "name": what, "exit_code": output.status, "passed": passed, "reason": (!passed).then(|| output.last_error_line())}));
-        }
-        let summary = if passed {
-            format!(
-                "{} passed in {}; {}.",
-                capitalised(&what),
-                self.target.qualified,
-                stability.summary()
-            )
-        } else {
-            format!(
-                "{} in {} exited {}: {}; {}. Read the records with build.records.observe.v1 and the output in this run's evidence.",
-                capitalised(&what),
-                self.target.qualified,
-                output.status,
-                output.last_error_line(),
-                stability.summary()
-            )
-        };
+        let (findings, summary) = told(
+            &what,
+            &self.target.qualified,
+            &output,
+            &shaped,
+            &records,
+            &stability,
+        );
         let mut out = Map::new();
         out.insert("machine".into(), json!(self.target.qualified));
         out.insert("instance".into(), json!(self.target.instance));
@@ -391,7 +359,7 @@ impl Run<Recorded> {
         out.insert("inputs".into(), json!(before.ok()));
         out.insert("input_stability".into(), json!(stability));
         out.insert("findings".into(), json!(findings));
-        out.insert("output".into(), json!({"stdout": tail(&output.stdout), "stderr": tail(&output.stderr), "truncated": output.truncated}));
+        out.insert("output".into(), output_json(&output, &shaped));
         Receipt {
             provider: format!("guest:{}", self.target.qualified),
             native: json!({"exit_code": output.status}),
@@ -402,12 +370,10 @@ impl Run<Recorded> {
     }
 }
 
-fn capitalised(text: &str) -> String {
-    let mut chars = text.chars();
-    chars
-        .next()
-        .map(|c| c.to_uppercase().chain(chars).collect())
-        .unwrap_or_default()
+/// The default of `strip_ansi` and `omit_stderr_on_success`: on unless an explicit `false`
+/// turns it off.
+fn default_true() -> bool {
+    true
 }
 
 /// The runs' arguments, which both decode.
@@ -429,6 +395,10 @@ pub(crate) struct RunArguments {
     script: Option<String>,
     #[serde(default)]
     args: Vec<String>,
+    #[serde(default = "default_true")]
+    strip_ansi: bool,
+    #[serde(default = "default_true")]
+    omit_stderr_on_success: bool,
 }
 
 /// `build.run.v1`'s input: the runs' arguments, with the members its schema names.
@@ -460,11 +430,15 @@ pub(crate) struct BuildShape {
     pub(crate) offline: bool,
     #[serde(default)]
     pub(crate) only: bool,
+    #[serde(default = "default_true")]
+    pub(crate) strip_ansi: bool,
+    #[serde(default = "default_true")]
+    pub(crate) omit_stderr_on_success: bool,
 }
 
 /// The members `test.run.v1`'s schema names.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[schemars(crate = "sw_verb::schemars")]
+#[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::undefaulted)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TestShape {
     pub(crate) machine: String,
@@ -476,6 +450,10 @@ pub(crate) struct TestShape {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(schema_with = "sw_verb::schema::array")]
     pub(crate) args: Vec<String>,
+    #[serde(default = "default_true")]
+    pub(crate) strip_ansi: bool,
+    #[serde(default = "default_true")]
+    pub(crate) omit_stderr_on_success: bool,
 }
 
 /// A run's output: the machine, how it exited, whether it passed, its inputs, whether they
@@ -544,12 +522,17 @@ impl Runs {
             asked.instance.as_deref(),
         )
         .await?;
+        let strip_ansi = asked.strip_ansi;
+        let omit_stderr_on_success = asked.omit_stderr_on_success;
         let run = Run::new(target, job, asked.repository)
             .capture()
             .await
             .run()
             .await?;
-        Ok(run.record().await.receipt())
+        Ok(run
+            .record()
+            .await
+            .receipt(strip_ansi, omit_stderr_on_success))
     }
 }
 
@@ -616,19 +599,52 @@ mod tests {
             component: "web".into(),
             offline: true,
             only: true,
+            strip_ansi: false,
+            omit_stderr_on_success: true,
         };
         let value = serde_json::to_value(&build).expect("a value");
         let run: BuildArguments = serde_json::from_value(value).expect("decodes");
         assert_eq!(run.0.component.as_deref(), Some("web"));
+        assert!(!run.0.strip_ansi && run.0.omit_stderr_on_success);
         let test = TestShape {
             machine: "fc/int-1".into(),
             instance: Some("fc".into()),
             repository: "frontend".into(),
             script: "test".into(),
             args: vec!["--run".into()],
+            strip_ansi: false,
+            omit_stderr_on_success: true,
         };
         let value = serde_json::to_value(&test).expect("a value");
         let run: TestArguments = serde_json::from_value(value).expect("decodes");
         assert_eq!(run.0.args, ["--run"]);
+        assert!(!run.0.strip_ansi && run.0.omit_stderr_on_success);
+    }
+
+    /// An absent argument behaves exactly like the explicit default, and an explicit `false`
+    /// turns each flag off.
+    #[test]
+    fn strip_ansi_and_omit_stderr_default_true() {
+        let absent: RunArguments = serde_json::from_value(json!({
+            "machine": "fc/int-1", "component": "api"
+        }))
+        .expect("absent decodes");
+        let explicit: RunArguments = serde_json::from_value(json!({
+            "machine": "fc/int-1", "component": "api",
+            "strip_ansi": true, "omit_stderr_on_success": true
+        }))
+        .expect("explicit decodes");
+        assert!(absent.strip_ansi && absent.omit_stderr_on_success);
+        assert_eq!(absent.strip_ansi, explicit.strip_ansi);
+        assert_eq!(
+            absent.omit_stderr_on_success,
+            explicit.omit_stderr_on_success
+        );
+        let off: RunArguments = serde_json::from_value(json!({
+            "machine": "fc/int-1", "component": "api",
+            "strip_ansi": false, "omit_stderr_on_success": false
+        }))
+        .expect("off decodes");
+        assert!(!off.strip_ansi && !off.omit_stderr_on_success);
     }
 }

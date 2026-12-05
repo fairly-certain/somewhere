@@ -39,8 +39,10 @@ use crate::handlers::{Instances, refused};
 use crate::target::Target;
 use crate::verb::{Failure, Out, described, of_receipt};
 
+mod ansi;
 mod run;
 mod scripts;
+mod shape;
 
 pub(crate) use run::{Build, Runs, Test};
 pub use run::{Inputs, Stability};
