@@ -162,4 +162,43 @@ while alive and time.monotonic() < deadline:
         alive = False
 assert not alive, f"the agent's child {child} outlived the timeout"
 print("awareness_eval timeout stops the agent's process group: OK")
+
+# A descendant that left the group keeps the output pipes open. The stop must not wait for
+# it: it returns what was printed within the two grace periods.
+import subprocess
+mod.STOP_GRACE_S = 0.3
+holder = subprocess.Popen(
+    ["bash", "-c", "echo before; setsid sleep 30 & echo $! >\"$1\"; wait", "bash", str(root / "detached.pid")],
+    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+)
+time.sleep(0.5)
+t0 = time.monotonic()
+out_s, err_s = mod.stop_process_group(holder)
+elapsed = time.monotonic() - t0
+detached = int((root / "detached.pid").read_text())
+os.kill(detached, 9)
+assert elapsed < 3.0, f"stop_process_group waited {elapsed:.1f}s on a detached pipe holder"
+assert "before" in out_s, out_s
+print("awareness_eval stop does not wait on a detached pipe holder: OK")
+
+# An interrupt while the agent runs stops its group before it propagates.
+import signal, threading
+(root / "child.pid").unlink()
+threading.Timer(1.0, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+try:
+    mod.run_harness("opencode", root / "work", "prompt", 60, 12, "", "some/model", "")
+    raise AssertionError("the interrupt did not propagate")
+except KeyboardInterrupt:
+    pass
+child = int((root / "child.pid").read_text())
+deadline = time.monotonic() + 5
+alive = True
+while alive and time.monotonic() < deadline:
+    try:
+        os.kill(child, 0)
+        time.sleep(0.1)
+    except ProcessLookupError:
+        alive = False
+assert not alive, f"the agent's child {child} outlived the interrupt"
+print("awareness_eval interrupt stops the agent's process group: OK")
 PY

@@ -499,7 +499,9 @@ def run_harness(
     t0 = time.monotonic()
     # The agent gets its own session, and so its own process group: a timeout must stop the
     # agent and everything it started (a hanging `sw machine create`, a private server), not
-    # only the process this function waits on.
+    # only the process this function waits on. A new session also takes the agent out of the
+    # terminal's group, so Ctrl-C no longer reaches it: every way out of this function that
+    # leaves it running stops the group first.
     proc = subprocess.Popen(
         cmd,
         cwd=work,
@@ -519,23 +521,54 @@ def run_harness(
         out_s, err_s = stop_process_group(proc)
         raw = out_s + "\n" + err_s + "\n[TIMEOUT]"
         code = 124
+    except BaseException:
+        stop_process_group(proc)
+        raise
     wall_ms = round((time.monotonic() - t0) * 1000.0)
     return code, raw, wall_ms
 
 
-def stop_process_group(proc: subprocess.Popen[str], grace_s: float = 5.0) -> tuple[str, str]:
-    """Stop a timed-out agent's whole process group and return what it had printed."""
+# How long a stopped agent gets after SIGTERM, and again after SIGKILL, to end.
+STOP_GRACE_S = 5.0
+
+
+def _captured(value: Any) -> str:
+    """Text of a TimeoutExpired's partial output, which is bytes even in text mode."""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value or ""
+
+
+def stop_process_group(proc: subprocess.Popen[str], grace_s: float | None = None) -> tuple[str, str]:
+    """Stop a timed-out agent's whole process group and return what it had printed.
+
+    Never waits without a bound: a descendant that left the group (its own session) can keep
+    the output pipes open long after the group is dead, so after SIGKILL's grace the pipes
+    are closed and what was read so far is returned.
+    """
+    grace = STOP_GRACE_S if grace_s is None else grace_s
+    out_s, err_s = "", ""
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(proc.pid, sig)
         except ProcessLookupError:
-            break
+            pass
         try:
-            return proc.communicate(timeout=grace_s)
-        except subprocess.TimeoutExpired:
-            continue
-    out_s, err_s = proc.communicate()
-    return out_s or "", err_s or ""
+            done_out, done_err = proc.communicate(timeout=grace)
+            return done_out or "", done_err or ""
+        except subprocess.TimeoutExpired as exc:
+            out_s, err_s = _captured(exc.stdout), _captured(exc.stderr)
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        pass
+    return out_s, err_s
 
 
 def grade_run(
