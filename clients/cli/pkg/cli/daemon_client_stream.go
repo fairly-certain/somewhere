@@ -157,7 +157,7 @@ func (c daemonClient) followFrom(ctx context.Context, id, authority string, afte
 			lost = time.Time{}
 			op, opErr := c.operation(ctx, id)
 			if opErr == nil && terminal(op.State) {
-				return op, nil
+				return c.settled(ctx, op), nil
 			}
 			if opErr == nil || c.retryable(opErr) {
 				if ctxErr := ctx.Err(); ctxErr != nil {

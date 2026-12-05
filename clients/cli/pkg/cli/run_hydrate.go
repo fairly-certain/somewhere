@@ -1,70 +1,18 @@
 package cli
 
 import (
-	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 )
-
-// hydrateOperationResult rehydrates a retained parent Operation Result (> 2 KiB)
-// from forged's evidence View when the kernel spilled the full output JSON object
-// into `op.Result["artifacts"]` and omitted inline fields such as `decision` and
-// `output_artifacts`.
-func hydrateOperationResult(ctx context.Context, client daemonClient, op contract.Operation) contract.Operation {
-	if op.Result == nil {
-		return op
-	}
-	fields := *op.Result
-	if _, hasDecision := fields["decision"]; hasDecision {
-		return op
-	}
-	rawArtifacts, ok := fields["artifacts"].([]any)
-	if !ok || len(rawArtifacts) == 0 {
-		return op
-	}
-	for i := len(rawArtifacts) - 1; i >= 0; i-- {
-		ref, _, _, found := extractArtifactPointer(rawArtifacts[i])
-		if !found {
-			continue
-		}
-		obj, err := client.readEvidenceObject(ctx, ref)
-		if err != nil || len(obj) == 0 {
-			continue
-		}
-		if isFlightRecorderObject(obj) {
-			continue
-		}
-		merged := make(map[string]any, len(obj)+1)
-		maps.Copy(merged, obj)
-		if _, hasArts := merged["artifacts"]; !hasArts {
-			merged["artifacts"] = rawArtifacts
-		}
-		op.Result = &merged
-		return op
-	}
-	return op
-}
-
-func isFlightRecorderObject(obj map[string]any) bool {
-	if _, has := obj["flight_recorder"]; has {
-		return true
-	}
-	if kind, ok := obj["kind"].(string); ok && strings.EqualFold(strings.TrimSpace(kind), "flight_recorder") {
-		return true
-	}
-	return false
-}
 
 // checkArtifactPathComponentsNoSymlinks walks every existing component of rel
 // under absBase with os.Lstat and fails closed on any symlinked parent or target,

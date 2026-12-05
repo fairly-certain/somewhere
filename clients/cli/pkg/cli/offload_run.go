@@ -248,7 +248,7 @@ func executeOffloadRun(cmd *cobra.Command, daemon daemonPaths, r runner.Runner, 
 		if err != nil {
 			return offloadRunResult{}, refusedAt(err)
 		}
-		settled = hydrateOperationResult(cmd.Context(), access.client, settled)
+		settled, _ = access.client.hydrateOperation(cmd.Context(), settled, "decision")
 		var out offloadRunResult
 		if err := settledFlatResult(settled, &out); err != nil {
 			return offloadRunResult{}, err

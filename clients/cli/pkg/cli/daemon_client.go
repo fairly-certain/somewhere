@@ -70,6 +70,8 @@ type daemonClient struct {
 	errOut         io.Writer
 	skew           *daemonSkewState
 	contextName    string
+	// rawResults leaves a settled Result as the journal records it; see withRawResults.
+	rawResults bool
 }
 
 type registryRows struct {

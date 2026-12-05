@@ -308,7 +308,7 @@ func (d daemonAccess) submitRoot(ctx context.Context, capability, key string, ex
 			if op.Capability != capability || !intentArgumentsMatch(op.Arguments, arguments) {
 				return contract.Operation{}, false, "", errIntentKeyUsed(key, op)
 			}
-			return op, false, authority, nil
+			return d.client.settled(ctx, op), false, authority, nil
 		}
 	}
 	raw, err := json.Marshal(arguments)
@@ -339,6 +339,9 @@ func (d daemonAccess) submitRoot(ctx context.Context, capability, key string, ex
 	if err == nil || !d.client.retryable(err) {
 		// The daemon answered: the file has done its work.
 		d.forget(key)
+	}
+	if err == nil {
+		op = d.client.settled(ctx, op)
 	}
 	return op, accepted, authority, err
 }

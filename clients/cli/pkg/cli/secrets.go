@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -106,50 +105,13 @@ func submitSecretOp(cmd *cobra.Command, daemon daemonPaths, capName string, args
 	if op.State != contract.OperationStateSucceeded {
 		return op, operationFailureError(op)
 	}
-	return access.client.hydrateSpilledOpResult(cmd.Context(), capName, op)
-}
-
-// hydrateSpilledOpResult rehydrates op.Result when swd spilled the verb output past the
-// inline budget into `output_artifact` (or a spilled evidence entry in `artifacts`).
-func (c daemonClient) hydrateSpilledOpResult(ctx context.Context, capName string, op contract.Operation) (contract.Operation, error) {
-	if op.Result == nil {
-		return op, nil
+	// The submit and the follow hydrate a spilled output already; asking again reads
+	// nothing then, and names the failure when the evidence could not be read.
+	hydrated, err := access.client.hydrateOperation(cmd.Context(), op)
+	if err != nil {
+		return contract.Operation{}, err
 	}
-	fields := *op.Result
-	if ref, _ := fields["output_artifact"].(string); ref != "" {
-		obj, err := c.readEvidenceObject(ctx, ref)
-		if err != nil {
-			return contract.Operation{}, fmt.Errorf("read output of %s: %w", capName, err)
-		}
-		op.Result = &obj
-		return op, nil
-	}
-	if rawArtifacts, ok := fields["artifacts"].([]any); ok && len(rawArtifacts) > 0 {
-		nonMeta := 0
-		for k := range fields {
-			if k != "artifacts" && k != "truncated" && k != "diagnostic_artifact" {
-				nonMeta++
-			}
-		}
-		if nonMeta == 0 {
-			for i := len(rawArtifacts) - 1; i >= 0; i-- {
-				ref, _, _, found := extractArtifactPointer(rawArtifacts[i])
-				if !found {
-					continue
-				}
-				obj, err := c.readEvidenceObject(ctx, ref)
-				if err != nil {
-					return contract.Operation{}, fmt.Errorf("read output of %s: %w", capName, err)
-				}
-				if len(obj) == 0 || isFlightRecorderObject(obj) {
-					continue
-				}
-				op.Result = &obj
-				return op, nil
-			}
-		}
-	}
-	return op, nil
+	return hydrated, nil
 }
 
 func decodeOpResult(op contract.Operation, dst any) error {

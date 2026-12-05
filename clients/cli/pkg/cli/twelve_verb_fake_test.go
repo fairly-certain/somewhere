@@ -51,6 +51,7 @@ type twelveVerbFakeDaemon struct {
 	inputSchemasByCap      map[string]map[string]any
 	loadedSchemasByCap     map[string]checkedInSchemaEntry
 	evidenceObjects        map[string]map[string]any
+	evidenceReads          map[string]int
 	opResult               map[string]any
 	returnTerminalOnSubmit bool
 	intentHook             func(in contract.Intent) (contract.OperationState, map[string]any)
@@ -80,6 +81,7 @@ func startTwelveVerbFakeDaemon(t *testing.T) *twelveVerbFakeDaemon {
 		schemas:           map[string]map[string]any{},
 		inputSchemasByCap: map[string]map[string]any{},
 		evidenceObjects:   map[string]map[string]any{},
+		evidenceReads:     map[string]int{},
 		views: map[string][]map[string]any{
 			"machines":   {},
 			"hosts":      {},
@@ -149,6 +151,7 @@ func startTwelveVerbFakeDaemon(t *testing.T) *twelveVerbFakeDaemon {
 			ref := r.URL.Query().Get("ref")
 			f.mu.Lock()
 			obj, ok := f.evidenceObjects[ref]
+			f.evidenceReads[ref]++
 			f.mu.Unlock()
 			if !ok {
 				f.writeJSON(w, http.StatusNotFound, map[string]any{

@@ -42,7 +42,7 @@ func newOperationFollow(options *globalOptions, daemon daemonPaths) *cobra.Comma
 		Long: `Streams journal entries for an in-flight Operation until it settles, surfacing any approval asks
 or interaction requests from the Operation or its descendants. Press Ctrl-C once to detach again, or twice within 2s to cancel.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			access, err := daemon.open(cmd)
+			access, err := openOperationRecords(cmd, daemon)
 			if err != nil {
 				return err
 			}
@@ -269,7 +269,7 @@ Operation (and any descendant asks) until it settles, and with -o jsonl prints i
 			if reply == "" {
 				return clierror.New("SW_INTENT_ARGUMENTS", "give one of --once, --always and --reject")
 			}
-			access, err := daemon.open(cmd)
+			access, err := openOperationRecords(cmd, daemon)
 			if err != nil {
 				return err
 			}
@@ -343,7 +343,7 @@ are cancelled first. An Operation another daemon owns, such as a wake carried th
 which relays the cancel to its authority. Prints the Operation; --wait follows it until it settles, and with -o jsonl
 prints its journal entries as they arrive.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			access, err := daemon.open(cmd)
+			access, err := openOperationRecords(cmd, daemon)
 			if err != nil {
 				return err
 			}
@@ -384,7 +384,7 @@ The consequence says what remains for a person to deal with. Prints the Operatio
 state is the one the abandon left.`,
 		Annotations: map[string]string{streamsAnnotation: "true"},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			access, err := daemon.open(cmd)
+			access, err := openOperationRecords(cmd, daemon)
 			if err != nil {
 				return err
 			}
@@ -525,7 +525,7 @@ effect that remains. Prints the reverse Operation; --wait follows it until it se
 journal entries as they arrive. Under -o json, yaml or jsonl a refusal prints the contract's error document.`,
 		Annotations: map[string]string{streamsAnnotation: "true"},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			access, err := daemon.open(cmd)
+			access, err := openOperationRecords(cmd, daemon)
 			if err != nil {
 				return err
 			}
@@ -584,6 +584,18 @@ func (c daemonClient) operationIntent(ctx context.Context, id, capability, key s
 	var op contract.Operation
 	_, err = c.do(ctx, http.MethodPost, "/v1/operations/"+url.PathEscape(id)+"/intents", body, &op)
 	return op, withRefusalOperation(err, id)
+}
+
+// openOperationRecords opens the daemon for a command that renders an Operation's own
+// record: its follows keep the settled Result as the journal holds it, so a spilled output
+// stays the evidence pointer `sw operation show` prints rather than its whole document.
+func openOperationRecords(cmd *cobra.Command, daemon daemonPaths) (daemonAccess, error) {
+	access, err := daemon.open(cmd)
+	if err != nil {
+		return daemonAccess{}, err
+	}
+	access.client = access.client.withRawResults()
+	return access, nil
 }
 
 // renderOperationRecord prints an Operation without translating a failed/cancelled state

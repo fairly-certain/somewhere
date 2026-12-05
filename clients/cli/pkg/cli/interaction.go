@@ -255,7 +255,7 @@ func (c daemonClient) followAnsweringPlan(ctx context.Context, id, authority str
 			return contract.Operation{}, err
 		}
 		if op.ID == id && terminal(op.State) {
-			return op, nil
+			return c.settled(ctx, op), nil
 		}
 		if op.State != contract.OperationStateWaiting {
 			continue
@@ -263,7 +263,7 @@ func (c daemonClient) followAnsweringPlan(ctx context.Context, id, authority str
 		if err := ask(op, awaiting.key, interaction); err != nil {
 			if isApprovalRequiredError(err) && c.waitAndCheckAskResolved(ctx, awaiting, interaction) {
 				if freshRoot, rErr := c.operation(ctx, id); rErr == nil && terminal(freshRoot.State) {
-					return freshRoot, nil
+					return c.settled(ctx, freshRoot), nil
 				}
 				continue
 			}

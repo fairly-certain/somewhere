@@ -588,7 +588,9 @@ func dispatchDurableOffloadRun(
 		return printRefusal(cmd, options.format, operationFailureErrorWithExitCode(settled))
 	}
 
-	settled = hydrateOperationResult(cmd.Context(), access.client, settled)
+	// A retained run output that lost `decision` inline is read back from its evidence;
+	// a read that fails leaves the brief Result, which the checks below judge as it is.
+	settled, _ = access.client.hydrateOperation(cmd.Context(), settled, "decision")
 
 	var out offloadRunResult
 	_ = settledFlatResult(settled, &out)
