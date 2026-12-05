@@ -584,6 +584,14 @@ func copyFSSyncFile(w io.Writer, e fsSyncEntry) error {
 	return nil
 }
 
+// fsSyncFailureNeedsCleanup reports whether a guest call that returned an error should
+// be followed by a cleanup call. A call that swd holds for an approval has not failed:
+// its Operation waits for the person's answer, and a cleanup would raise a second ask
+// beside it and, on the chunked path, remove the archive the waiting extract will read.
+func fsSyncFailureNeedsCleanup(err error) bool {
+	return err != nil && !isApprovalRequiredError(err)
+}
+
 type fsSyncSend struct {
 	Machine        string
 	Dir            string
@@ -642,7 +650,9 @@ func sendFSSyncArchive(ctx context.Context, access daemonAccess, req fsSyncSend)
 		if err != nil {
 			// A call that was cut off (a timeout, Ctrl-C, a dropped connection) may have
 			// left the guest script's files behind, as on the chunked path.
-			cleanup(req.Machine, "-")
+			if fsSyncFailureNeedsCleanup(err) {
+				cleanup(req.Machine, "-")
+			}
 			return fsSyncSendResult{}, err
 		}
 		if res.Status != 0 {
@@ -668,7 +678,9 @@ func sendFSSyncArchive(ctx context.Context, access daemonAccess, req fsSyncSend)
 		MismatchCode:   "SW_FS_SYNC_MISMATCH",
 	})
 	if err != nil {
-		cleanup(req.Machine, guestArchive)
+		if fsSyncFailureNeedsCleanup(err) {
+			cleanup(req.Machine, guestArchive)
+		}
 		return fsSyncSendResult{}, err
 	}
 	machine := cmpOr(up.Machine, req.Machine)
@@ -684,7 +696,9 @@ func sendFSSyncArchive(ctx context.Context, access daemonAccess, req fsSyncSend)
 		LocalHost:      req.LocalHost,
 	})
 	if err != nil {
-		cleanup(machine, guestArchive)
+		if fsSyncFailureNeedsCleanup(err) {
+			cleanup(machine, guestArchive)
+		}
 		return fsSyncSendResult{}, err
 	}
 	if res.Status != 0 {

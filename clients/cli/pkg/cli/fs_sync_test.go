@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net"
 	"os"
@@ -1067,6 +1068,26 @@ func TestFSSyncCleansUpAfterASingleCallThatFailed(t *testing.T) {
 	argv, _ := f.sent[1].Arguments["argv"].([]any)
 	if len(argv) < 7 || argv[2] != fsSyncCleanupScript() || argv[4] != "app" || argv[5] != "-" {
 		t.Fatalf("the second call is not the cleanup of the single call's files: %v", argv)
+	}
+}
+
+// A sync that swd holds for an approval is not cleaned up after: the cleanup would be a
+// second ask, and would remove what the held call still needs.
+func TestFSSyncLeavesACallHeldForApprovalAlone(t *testing.T) {
+	held := clierror.New("SW_APPROVAL_REQUIRED", "swd requires approval before running machine.exec.v1")
+	for name, tc := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"held for approval":          {held, false},
+		"held for approval, wrapped": {fmt.Errorf("sync: %w", held), false},
+		"cut off":                    {clierror.New("SW_EXEC_CANCELLED", "exec cancelled"), true},
+		"daemon gone":                {errors.New("EOF"), true},
+		"no failure":                 {nil, false},
+	} {
+		if got := fsSyncFailureNeedsCleanup(tc.err); got != tc.want {
+			t.Errorf("%s: cleanup = %v, want %v", name, got, tc.want)
+		}
 	}
 }
 
