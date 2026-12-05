@@ -371,7 +371,7 @@ pub const VPN_RULE_CHANGE_V1: &str = "vpn.rule.change.v1";
 pub const VPN_RULES_OBSERVE_V1: &str = "vpn.rules.observe.v1";
 /// Check that the cloud gateway's machine runs; only the person starts it.
 pub const VPN_SETUP_CLOUD_MACHINE_V1: &str = "vpn.setup.cloud-machine.v1";
-/// Check that the configured gateway answers, fixing what Forge can.
+/// Check that the configured gateway answers, fixing what Somewhere can.
 pub const VPN_SETUP_GATEWAY_V1: &str = "vpn.setup.gateway.v1";
 /// Make vpn.placement name the gateway this computer uses.
 pub const VPN_SETUP_PLACEMENT_V1: &str = "vpn.setup.placement.v1";
@@ -409,7 +409,7 @@ pub const WORKSPACE_CAPSULE_V1: &str = "workspace.capsule.v1";
 pub const WORKSPACE_COMBINE_V1: &str = "workspace.combine.v1";
 /// Run one edit command in a checkout as its one writer; the touched files are snapshotted for a revert.
 pub const WORKSPACE_EDIT_V1: &str = "workspace.edit.v1";
-/// Run a short JavaScript (Node.js) or Python Code-Mode script inside a running machine with a pre-loaded typed `ws` SDK (list, search, read, readMany, outline, json, run, and transactional write/replace when write: true).
+/// Run a short JavaScript (Node.js) or Python Code-Mode script inside a running machine with a pre-loaded typed `ws` SDK (list, search, read, readMany, readMeta, outline, json, run, fs, path, and transactional write/replace when write: true).
 pub const WORKSPACE_EVAL_V1: &str = "workspace.eval.v1";
 /// Observe Git clones, worktrees, branches, dirty counts, and upstream state on running machines once and publish into the claims View.
 pub const WORKSPACE_GIT_OBSERVE_V1: &str = "workspace.git.observe.v1";

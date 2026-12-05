@@ -377,7 +377,7 @@ const (
 	VpnRulesObserveV1 = "vpn.rules.observe.v1"
 	// VpnSetupCloudMachineV1 is vpn.setup.cloud-machine.v1: Check that the cloud gateway's machine runs; only the person starts it.
 	VpnSetupCloudMachineV1 = "vpn.setup.cloud-machine.v1"
-	// VpnSetupGatewayV1 is vpn.setup.gateway.v1: Check that the configured gateway answers, fixing what Forge can.
+	// VpnSetupGatewayV1 is vpn.setup.gateway.v1: Check that the configured gateway answers, fixing what Somewhere can.
 	VpnSetupGatewayV1 = "vpn.setup.gateway.v1"
 	// VpnSetupPlacementV1 is vpn.setup.placement.v1: Make vpn.placement name the gateway this computer uses.
 	VpnSetupPlacementV1 = "vpn.setup.placement.v1"
@@ -415,7 +415,7 @@ const (
 	WorkspaceCombineV1 = "workspace.combine.v1"
 	// WorkspaceEditV1 is workspace.edit.v1: Run one edit command in a checkout as its one writer; the touched files are snapshotted for a revert.
 	WorkspaceEditV1 = "workspace.edit.v1"
-	// WorkspaceEvalV1 is workspace.eval.v1: Run a short JavaScript (Node.js) or Python Code-Mode script inside a running machine with a pre-loaded typed `ws` SDK (list, search, read, readMany, outline, json, run, and transactional write/replace when write: true).
+	// WorkspaceEvalV1 is workspace.eval.v1: Run a short JavaScript (Node.js) or Python Code-Mode script inside a running machine with a pre-loaded typed `ws` SDK (list, search, read, readMany, readMeta, outline, json, run, fs, path, and transactional write/replace when write: true).
 	WorkspaceEvalV1 = "workspace.eval.v1"
 	// WorkspaceGitObserveV1 is workspace.git.observe.v1: Observe Git clones, worktrees, branches, dirty counts, and upstream state on running machines once and publish into the claims View.
 	WorkspaceGitObserveV1 = "workspace.git.observe.v1"
