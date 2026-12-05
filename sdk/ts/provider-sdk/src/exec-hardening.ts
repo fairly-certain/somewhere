@@ -1003,6 +1003,14 @@ export interface EventualConsistencyCacheOptions<T, C = void> {
   nameLabel?: string;
   /** Names kept before the oldest is evicted. */
   maxEntries?: number;
+  /**
+   * How long after it was last remembered a name may still be read directly. Past
+   * it the list is trusted and the entry is dropped without an upstream call.
+   * Unset means entries live until a direct read reports them gone.
+   */
+  ttlMs?: number;
+  /** Clock for `ttlMs`; defaults to `Date.now`. */
+  now?: () => number;
 }
 
 /**
@@ -1017,14 +1025,22 @@ export interface EventualConsistencyCacheOptions<T, C = void> {
  */
 export class EventualConsistencyCache<T, C = void> {
   private readonly idByName = new Map<string, string>();
+  private readonly rememberedAt = new Map<string, number>();
   private readonly labelsById = new Map<string, Record<string, string>>();
   private readonly maxEntries: number;
+  private readonly ttlMs: number | undefined;
+  private readonly now: () => number;
 
   constructor(private readonly options: EventualConsistencyCacheOptions<T, C>) {
     this.maxEntries = requirePositiveInteger(
       options.maxEntries ?? DEFAULT_EVENTUAL_CONSISTENCY_CACHE_MAX_ENTRIES,
       "maxEntries",
     );
+    if (options.ttlMs !== undefined && (!Number.isFinite(options.ttlMs) || options.ttlMs <= 0)) {
+      throw new RangeError(`ttlMs must be a positive number, got ${options.ttlMs}`);
+    }
+    this.ttlMs = options.ttlMs;
+    this.now = options.now ?? Date.now;
   }
 
   /** Names currently cached. */
@@ -1055,10 +1071,9 @@ export class EventualConsistencyCache<T, C = void> {
     const previousId = this.idByName.get(name);
     this.idByName.delete(name);
     this.idByName.set(name, id);
-    if (previousId !== undefined && previousId !== id && !this.hasNameFor(previousId)) {
-      // The name moved to a new upstream id (delete + recreate): drop the orphaned labels.
-      this.labelsById.delete(previousId);
-    }
+    this.rememberedAt.set(name, this.now());
+    // The name moved to a new upstream id (delete + recreate): drop the orphaned labels.
+    if (previousId !== undefined && previousId !== id) this.dropOrphanLabels(previousId);
     const labels = this.options.labelsOf(resource);
     if (labels && Object.keys(labels).length > 0) {
       this.labelsById.set(id, { ...labels });
@@ -1066,10 +1081,20 @@ export class EventualConsistencyCache<T, C = void> {
     while (this.idByName.size > this.maxEntries) {
       const oldest = this.idByName.keys().next();
       if (oldest.done) break;
-      const evictedId = this.idByName.get(oldest.value);
-      this.idByName.delete(oldest.value);
-      if (evictedId !== undefined && !this.hasNameFor(evictedId)) this.labelsById.delete(evictedId);
+      this.dropName(oldest.value);
     }
+  }
+
+  /** Drops one name, and its id's labels once no other name points at that id. */
+  private dropName(name: string): void {
+    const id = this.idByName.get(name);
+    this.idByName.delete(name);
+    this.rememberedAt.delete(name);
+    if (id !== undefined) this.dropOrphanLabels(id);
+  }
+
+  private dropOrphanLabels(id: string): void {
+    if (!this.hasNameFor(id)) this.labelsById.delete(id);
   }
 
   private hasNameFor(id: string): boolean {
@@ -1081,17 +1106,24 @@ export class EventualConsistencyCache<T, C = void> {
 
   /** Drops a name, an id (with every name that points at it), or both. */
   forget(name?: string, id?: string): void {
-    if (name !== undefined) this.idByName.delete(name);
+    if (name !== undefined) {
+      this.idByName.delete(name);
+      this.rememberedAt.delete(name);
+    }
     if (id !== undefined) {
       this.labelsById.delete(id);
       for (const [cachedName, cachedId] of this.idByName) {
-        if (cachedId === id) this.idByName.delete(cachedName);
+        if (cachedId === id) {
+          this.idByName.delete(cachedName);
+          this.rememberedAt.delete(cachedName);
+        }
       }
     }
   }
 
   clear(): void {
     this.idByName.clear();
+    this.rememberedAt.clear();
     this.labelsById.clear();
   }
 
@@ -1123,6 +1155,10 @@ export class EventualConsistencyCache<T, C = void> {
   async resolveByName(name: string, context: C): Promise<T | undefined> {
     const cachedId = this.idByName.get(name);
     if (cachedId === undefined) return undefined;
+    if (this.ttlMs !== undefined && this.now() - (this.rememberedAt.get(name) ?? 0) > this.ttlMs) {
+      this.dropName(name);
+      return undefined;
+    }
     const direct = await this.options.fetchById(cachedId, context);
     if (direct === undefined || this.options.isGone?.(direct)) {
       this.forget(name, cachedId);
@@ -1135,6 +1171,7 @@ export class EventualConsistencyCache<T, C = void> {
     }
     if (this.options.nameOf(hydrated) !== name) {
       this.idByName.delete(name);
+      this.rememberedAt.delete(name);
       return undefined;
     }
     return hydrated;

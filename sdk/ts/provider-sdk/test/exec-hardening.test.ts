@@ -1077,7 +1077,10 @@ interface Box {
 describe("EventualConsistencyCache", () => {
   const NAME_LABEL = "forge.name";
 
-  function setup(upstream: Map<string, Box>, extra?: { accept?: (box: Box) => boolean; maxEntries?: number }) {
+  function setup(
+    upstream: Map<string, Box>,
+    extra?: { accept?: (box: Box) => boolean; maxEntries?: number; ttlMs?: number; now?: () => number },
+  ) {
     const fetches: Array<{ id: string; context: string }> = [];
     const cache = new EventualConsistencyCache<Box, string>({
       idOf: (box) => box.id,
@@ -1222,5 +1225,21 @@ describe("EventualConsistencyCache", () => {
     expect(cache.labelsForId("sb-1")).toBeUndefined();
     expect(cache.labelsForId("sb-1b")).toEqual({ n: "1b" });
     expect(() => setup(new Map(), { maxEntries: 0 })).toThrow(RangeError);
+  });
+
+  test("an entry past its ttl is dropped without an upstream read; remembering again renews it", async () => {
+    let clock = 1_000;
+    const upstream = new Map<string, Box>([["sb-1", { id: "sb-1", name: "m1", state: "started" }]]);
+    const { cache, fetches } = setup(upstream, { ttlMs: 30_000, now: () => clock });
+    const box: Box = { id: "sb-1", name: "m1", state: "started", labels: { a: "1" } };
+    cache.remember(box);
+    clock += 30_000;
+    expect((await cache.resolveByName("m1", "x"))?.id).toBe("sb-1");
+    cache.remember(box);
+    clock += 30_001;
+    expect(await cache.resolveByName("m1", "x")).toBeUndefined();
+    expect(fetches).toHaveLength(1);
+    expect([cache.size, cache.labelsForId("sb-1")]).toEqual([0, undefined]);
+    expect(() => setup(new Map(), { ttlMs: 0 })).toThrow(RangeError);
   });
 });
