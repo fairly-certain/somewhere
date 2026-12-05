@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -535,8 +534,11 @@ func startWorkspaceIntentFakeDaemon(t *testing.T) *workspaceIntentFakeDaemon {
 	}
 	srv := &http.Server{Handler: mux} // #nosec G112 -- local test fake
 	go func() { _ = srv.Serve(ln) }()
+	// Close, not Shutdown: the client's transport can dial a spare connection that never
+	// carries a request, and Shutdown waits five seconds before it treats such a
+	// connection as idle.
 	t.Cleanup(func() {
-		_ = srv.Shutdown(context.Background())
+		_ = srv.Close()
 		_ = ln.Close()
 	})
 	return f
