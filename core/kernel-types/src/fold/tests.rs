@@ -351,6 +351,13 @@ proptest! {
             prop_assert_eq!(row.alerts(|_, _| true), previous.is_some());
         }
     }
+
+    /// `IndexedRows::slice` and continuation walks match `fold::cut` across arbitrary row
+    /// sizes, pin flags, cursors, row limits, byte budgets, and offsets.
+    #[test]
+    fn indexed_rows_cut_matches_fold_cut_identically((specs, budget, id, epoch, seq, offset) in super::indexed::test_helpers::cut_case_strategy()) {
+        super::indexed::test_helpers::assert_cut_and_walk_parity(&specs, budget, id, epoch, seq, offset);
+    }
 }
 
 #[test]

@@ -20,8 +20,10 @@ use crate::cursor::Seq;
 use crate::evidence::{EvidenceRef, ReadEvidence};
 
 mod index;
+mod indexed;
 mod page;
 use index::SubjectIndexCache;
+pub use indexed::{IndexedRows, RowPin, SizedRow, cut_prefix, row_is_unknown};
 use page::CachedSize;
 pub use page::{
     Budget, Continuation, Cut, LatestRow, Omissions, ParseContinuationError, ViewPage,

@@ -144,6 +144,7 @@ pub use operation::{Acquisition, Operation, Pending, Progress, SubjectState, Wai
 pub use owed::Restless;
 pub use own::{HEARTBEAT, HEARTBEAT_INPUT, Health, OwnSchedules};
 pub use owner::{OWN, OWN_INPUT, RESOLVE, Resolution};
+pub use pipeline::hydrate::{HydratedOutput, MAX_HYDRATE_BYTES};
 pub use registry::{COMPOSED, Registry, RegistryBuilder};
 pub use schedule::{FAILING_SCHEDULE_THRESHOLD, FailingSchedule, ScheduleState};
 pub use sw_kernel_types::{
@@ -158,8 +159,8 @@ pub use sw_kernel_types::{
     EffectOutcome, EffectRequest, EmptyChain, EmptyRevision, Epoch, EvidenceId, EvidenceRef,
     Execute, Exhausted, ExternalSubject, Fence, Fenced, FlightEvent, FlightRecorder,
     FlightRecorderSource, FoldSpec, FollowUp, FollowUpDecl, Freshness, GenerationMismatch,
-    GenerationValue, Generations, Held, HeldRow, HeldView, HistoryOf, Id, IdSource, IntentKey,
-    Interacted, Interaction, InteractionKind, InteractionReply, InteractionRequest,
+    GenerationValue, Generations, Held, HeldRow, HeldView, HistoryOf, Id, IdSource, IndexedRows,
+    IntentKey, Interacted, Interaction, InteractionKind, InteractionReply, InteractionRequest,
     InteractionState, InteractionStatus, InterruptedHistory, Interruption, InvalidCapability,
     InvalidKey, InvalidPrincipal, KeyedLatest, Latest, LatestRow, Lease, LeaseAt, LeaseBinding,
     LeaseDecl, LeaseError, LeaseId, LeaseOn, LeaseRequest, LeaseScope, Live, MAX_CAUSAL_HOPS,
@@ -170,11 +171,12 @@ pub use sw_kernel_types::{
     ProxyScope, QualifiedBulkhead, Rate, ReadAsPending, ReadCause, ReadEvidence, Reason, Receipt,
     Reconcilable, RecordedClockGap, RecoveryDecl, Recurrence, Refusal, RefusalDetail,
     RegistryError, Reply, RequestKind, ResourceAt, ResourceKind, ResourceRecord, ResourceRef,
-    ResourceRows, RestartCount, RestartLimit, Retention, Reverse, ReverseFn, RngIds, Said,
-    Schedule, SchemaDoc, Secret, SecretPath, Seq, SourceBudget, SourceRead, SourceRefused, Spec,
-    Subject, Terminal, TerminalKind, Under, UndoRefused, Undone, ViewArgument, ViewPage,
-    ViewPartition, WaitKind, WaitPolicy, WaitSubject, WhenBusy, WhenBusyRefused, WhileFailing, cut,
-    fault_signature, redact_sensitive,
+    ResourceRows, RestartCount, RestartLimit, Retention, Reverse, ReverseFn, RngIds, RowPin, Said,
+    Schedule, SchemaDoc, Secret, SecretPath, Seq, SizedRow, SourceBudget, SourceRead,
+    SourceRefused, Spec, Subject, Terminal, TerminalKind, Under, UndoRefused, Undone, ViewArgument,
+    ViewPage, ViewPartition, WaitKind, WaitPolicy, WaitSubject, WhenBusy, WhenBusyRefused,
+    WhileFailing, canonical_value_len, cut, cut_prefix, fault_signature, redact_sensitive,
+    row_is_unknown,
 };
 pub use sw_store::{Gauge, Headroom, Volume};
 pub use undo::Reversal;

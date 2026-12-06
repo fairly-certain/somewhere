@@ -194,67 +194,53 @@ impl Mcp {
     /// below client inline-result caps.
     const INLINE_HYDRATE_LIMIT: u64 = 40 << 10;
 
-    /// Hydrates a spilled whole-output artifact when `result.output` was cleared by the
-    /// kernel's 4 KiB entry limit. Returns `(Some(data), None)` when hydrated, or
+    /// Hydrates a settled Operation's output (both top-level `output_artifact`/evidence and
+    /// any bulk-spilled members) through [`sw_core::Daemon::hydrate_result_bounded`] within
+    /// `INLINE_HYDRATE_LIMIT`. Returns `(Some(data), None)` when hydrated or inline, or
     /// `(None, Some(OversizedArtifact))` (with a bounded head+tail preview when readable)
-    /// when the artifact exceeds `INLINE_HYDRATE_LIMIT`.
+    /// when the artifact exceeds `INLINE_HYDRATE_LIMIT` and no inline output is present.
     async fn hydrate_spilled_output(
         &self,
         read: &OperationRead,
         result: &sw_kernel::ResultRecorded,
     ) -> (Option<Value>, Option<OversizedArtifact>) {
-        if result.artifacts.is_empty() {
-            return (None, None);
-        }
-        let keeps_evidence = self
+        match self
             .daemon
-            .registry()
-            .get(&read.record.capability)
-            .is_some_and(|d| d.evidence);
-        // `pipeline::publish` inserts full evidence at index 0 when `keeps_evidence`, and
-        // appends the spilled whole-output artifact at the end otherwise (after any step
-        // snapshot).
-        let candidate = if keeps_evidence {
-            result.artifacts.first()
-        } else {
-            result.artifacts.last()
-        };
-        let Some(artifact) = candidate else {
-            return (None, None);
-        };
-        let retained = match self.daemon.log_reader().await {
-            Ok(log) => log.retained(artifact.reference).ok().flatten(),
-            Err(_) => None,
-        };
-        if artifact.bytes > Self::INLINE_HYDRATE_LIMIT {
-            let preview = retained.map(|retained| {
-                let value = match &retained.body {
-                    Value::Object(map) => {
-                        machine_data(map).unwrap_or_else(|| retained.body.clone())
-                    }
-                    other => other.clone(),
+            .hydrate_result_bounded(&read.record, Self::INLINE_HYDRATE_LIMIT as usize)
+            .await
+        {
+            sw_kernel::HydratedOutput::Hydrated { output, .. } => (machine_data(&output), None),
+            sw_kernel::HydratedOutput::Oversized { reference, bytes } => {
+                if let Some(inline) = machine_data(&result.output) {
+                    return (Some(inline), None);
+                }
+                let retained = match self.daemon.log_reader().await {
+                    Ok(log) => log.retained(reference).ok().flatten(),
+                    Err(_) => None,
                 };
-                let capability = read.record.capability.as_str();
-                let rendered = workspace_text::render_unbounded(capability, "", &value)
-                    .unwrap_or_else(|| value.to_string());
-                head_tail_preview(&rendered, PREVIEW_HEAD_BYTES, PREVIEW_TAIL_BYTES)
-            });
-            return (
-                None,
-                Some(OversizedArtifact {
-                    reference: artifact.reference.to_string(),
-                    bytes: artifact.bytes,
-                    preview,
-                }),
-            );
+                let preview = retained.map(|retained| {
+                    let value = match &retained.body {
+                        Value::Object(map) => {
+                            machine_data(map).unwrap_or_else(|| retained.body.clone())
+                        }
+                        other => other.clone(),
+                    };
+                    let capability = read.record.capability.as_str();
+                    let rendered = workspace_text::render_unbounded(capability, "", &value)
+                        .unwrap_or_else(|| value.to_string());
+                    head_tail_preview(&rendered, PREVIEW_HEAD_BYTES, PREVIEW_TAIL_BYTES)
+                });
+                (
+                    None,
+                    Some(OversizedArtifact {
+                        reference: reference.to_string(),
+                        bytes,
+                        preview,
+                    }),
+                )
+            }
+            sw_kernel::HydratedOutput::Unavailable => (machine_data(&result.output), None),
         }
-        let Some(retained) = retained else {
-            return (None, None);
-        };
-        let Value::Object(map) = retained.body else {
-            return (None, None);
-        };
-        (machine_data(&map), None)
     }
 
     /// A settled Operation as a tool result. Whatever its state, the result names the
@@ -315,10 +301,7 @@ impl Mcp {
             text.push_str(" It reads again on its own schedule; nothing waits on it.");
         }
         let mut out = json!({"resultType": "complete", "isError": false});
-        let (data, oversized) = match machine_data(&result.output) {
-            Some(data) => (Some(data), None),
-            None => self.hydrate_spilled_output(read, result).await,
-        };
+        let (data, oversized) = self.hydrate_spilled_output(read, result).await;
         let capability = record.capability.as_str();
         let is_workspace = capability.starts_with("workspace.");
         let renders_workspace = workspace_text::renders(capability);

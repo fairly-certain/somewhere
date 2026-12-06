@@ -23,7 +23,7 @@ use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 use sw_core::{
     Catalogue, Daemon, OutputBatch, OutputCursor, OutputFuture, OutputLine, OutputReader,
-    OutputRequest, Part, PartFuture,
+    OutputRequest, Part, PartFuture, SizedPart, SizedPartFuture,
 };
 use sw_kernel::{Code, Coverage, CoverageStatus, Freshness, Health, Refusal};
 
@@ -168,6 +168,30 @@ impl Federation {
         )
     }
 
+    /// Pre-sized counterpart to [`Self::catalogue_part`] carrying already-measured
+    /// [`sw_kernel::SizedRow`]s from `view_cache` without double-serialization.
+    async fn catalogue_sized_part(
+        &self,
+        daemon: &Daemon,
+        view: &str,
+        now: Timestamp,
+    ) -> Option<SizedPart> {
+        if view == DECISIONS {
+            return Some(SizedPart::from(self.remote_asks(daemon)));
+        }
+        if !VIEWS.contains(&view) {
+            return None;
+        }
+        let me = daemon.info().id.to_string();
+        let own = self.own_heartbeat_at(daemon).await;
+        let own_labels = owner_labels(&me, own, Health::of(own, now).freshness(), true, false);
+        self.replicas.load();
+        Some(
+            self.view_cache
+                .sized_part(&self.replicas, &self.links, view, own_labels, now),
+        )
+    }
+
     /// Looks up the replicated `machine_generation` for `(owner, machine, port)` from `owner`'s
     /// folded `endpoints` View so peer tunnel dials can fence against stale recreated VMs.
     pub fn peer_endpoint_generation(
@@ -295,6 +319,15 @@ impl Federation {
 impl Catalogue for Federation {
     fn part<'a>(&'a self, daemon: &'a Daemon, view: &'a str, now: Timestamp) -> PartFuture<'a> {
         Box::pin(self.catalogue_part(daemon, view, now))
+    }
+
+    fn sized_part<'a>(
+        &'a self,
+        daemon: &'a Daemon,
+        view: &'a str,
+        now: Timestamp,
+    ) -> SizedPartFuture<'a> {
+        Box::pin(self.catalogue_sized_part(daemon, view, now))
     }
 
     fn has_remote_rows(&self, view: &str) -> bool {

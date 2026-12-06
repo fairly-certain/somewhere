@@ -295,6 +295,21 @@ pub(crate) fn parse_operation(id: &str) -> Result<sw_kernel::OperationId, Refusa
     })
 }
 
+pub(crate) fn parse_hydrate_max_bytes(raw: Option<i64>) -> Result<Option<usize>, Refusal> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let max = sw_kernel::MAX_HYDRATE_BYTES as i64;
+    if !(0..=max).contains(&value) {
+        return Err(Refusal::new(
+            Code::Failed,
+            sw_kernel::Reason::new("SW_REQUEST_QUERY"),
+            format!("hydrate_max_bytes must be between 0 and {max}"),
+        ));
+    }
+    Ok(usize::try_from(value).ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

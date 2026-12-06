@@ -359,6 +359,25 @@ impl LogReader {
         }))
     }
 
+    /// Hydrates a settled Operation's output (both top-level `output_artifact`/evidence and
+    /// any bulk-spilled members) when total artifact bytes fit within `max_bytes` (clamped to
+    /// [`crate::MAX_HYDRATE_BYTES`]).
+    pub fn hydrate_result_output_bounded(
+        &self,
+        result: &crate::entry::ResultRecorded,
+        keeps_evidence: bool,
+        native_artifact: Option<&str>,
+        max_bytes: usize,
+    ) -> crate::HydratedOutput {
+        crate::pipeline::hydrate::hydrate_result_output_bounded(
+            &self.reader,
+            result,
+            keeps_evidence,
+            native_artifact,
+            max_bytes,
+        )
+    }
+
     /// Finds every retained artifact whose F33 `derived_from` lineage names `(instance, object)`.
     pub fn artifacts_derived_from(
         &self,

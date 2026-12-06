@@ -2915,6 +2915,7 @@ name = "sw-compute"
 version = "0.1.0"
 dependencies = [
  "jiff",
+ "proptest",
  "serde",
  "serde_json",
  "sha2 0.11.1",

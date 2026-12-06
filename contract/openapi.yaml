@@ -82,6 +82,15 @@ paths:
       operationId: submitIntent
       tags: [kernel]
       summary: Submit an Intent. Returns the Operation it names, new or existing.
+      parameters:
+        - name: hydrate_max_bytes
+          in: query
+          required: false
+          description: Optional byte ceiling (0 to 16777216) for server-side hydration of a settled Operation's output_artifact and spilled bulk members into inline result.output. When omitted, raw output_artifact is preserved; when artifact bytes exceed this limit, output_artifact is left intact.
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 16777216
       requestBody:
         required: true
         content:
@@ -135,6 +144,14 @@ paths:
           in: path
           required: true
           schema: { type: string, maxLength: 128 }
+        - name: hydrate_max_bytes
+          in: query
+          required: false
+          description: Optional byte ceiling (0 to 16777216) for server-side hydration of a settled Operation's output_artifact and spilled bulk members into inline result.output. When omitted, raw output_artifact is preserved; when artifact bytes exceed this limit, output_artifact is left intact.
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 16777216
       responses:
         "200":
           description: The Operation it named.
@@ -153,6 +170,14 @@ paths:
           in: path
           required: true
           schema: { $ref: "#/components/schemas/OperationID" }
+        - name: hydrate_max_bytes
+          in: query
+          required: false
+          description: Optional byte ceiling (0 to 16777216) for server-side hydration of a settled Operation's output_artifact and spilled bulk members into inline result.output. When omitted, raw output_artifact is preserved; when artifact bytes exceed this limit, output_artifact is left intact.
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 16777216
       responses:
         "200":
           description: The Operation.

@@ -5,18 +5,19 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use serde_json::{Map, Value, json};
 use sw_contract as wire;
 use sw_core::{Answered, Daemon, OperationRead};
 use sw_kernel::delegation::Acting;
 use sw_kernel::{
-    Budget, Code, Intent, OperationId, Principal, Refusal, Scope, Submitted,
-    reason as kernel_reason,
+    Budget, Code, OperationId, Principal, Refusal, Scope, Submitted, reason as kernel_reason,
 };
 use tokio::net::UnixListener;
 
-use crate::errors::{self, parse_after, parse_operation, unknown_route, unmapped};
+use crate::errors::{
+    self, parse_after, parse_hydrate_max_bytes, parse_operation, unknown_route, unmapped,
+};
 use crate::guard::{self, Caller, Connection, Owner};
 use crate::output::{self, Slots};
 use crate::routes::Api;
@@ -216,8 +217,9 @@ impl Transport {
         &self,
         id: OperationId,
         context: &sw_kernel::ContextId,
+        hydrate_max_bytes: Option<usize>,
     ) -> Result<wire::Operation, Result<Refusal, Box<Response>>> {
-        let read = match self.daemon.operation(id).await {
+        let mut read = match self.daemon.operation(id).await {
             Ok(Some(read))
                 if matches!(read.record.principal, Principal::Daemon(_))
                     || &read.record.context == context =>
@@ -233,6 +235,7 @@ impl Transport {
             }
             Err(error) => return Err(Ok(errors::refusal_of(&error))),
         };
+        self.hydrate_if(&mut read, hydrate_max_bytes).await;
         self.wire(&read).map_err(|e| Err(Box::new(unmapped(e))))
     }
 
@@ -271,53 +274,6 @@ impl Transport {
         mapping::operation(read, daemon.info(), &|name| {
             daemon.schema(name).map(|s| s.class)
         })
-    }
-
-    /// The answer to a retry the authority cannot settle by key, because its receipt expired
-    /// or it was accepted at an earlier epoch: 200 with the Operation and the dedupe outcome
-    /// `reconciliation_required` in `Sw-Intent-Outcome`, as the Go daemon answers. The
-    /// contract does not declare the header, so this answer is written here.
-    fn reconcile(&self, read: &OperationRead) -> SubmitIntentResponse {
-        match self.wire(read) {
-            Ok(wire) => SubmitIntentResponse::Raw(Box::new(
-                (
-                    StatusCode::OK,
-                    [("Sw-Intent-Outcome", "reconciliation_required")],
-                    axum::Json(wire),
-                )
-                    .into_response(),
-            )),
-            Err(error) => SubmitIntentResponse::Raw(Box::new(unmapped(error))),
-        }
-    }
-
-    /// The detail of an intent conflict: the key, the Operation it names and both digests.
-    async fn conflict(&self, intent: &Intent) -> Map<String, Value> {
-        let mut extra = Map::new();
-        let Ok(Some(existing)) = self
-            .daemon
-            .by_key(Scope::of(intent), intent.key.clone())
-            .await
-        else {
-            return extra;
-        };
-        let Ok(Some(read)) = self.daemon.operation(existing).await else {
-            return extra;
-        };
-        let received = intent
-            .payload_digest()
-            .map(|d| d.to_string())
-            .unwrap_or_default();
-        extra.insert(
-            "intent".into(),
-            json!({
-                "key": intent.key,
-                "existing_operation": existing.to_string(),
-                "existing_digest": read.record.payload_digest.to_string(),
-                "received_digest": received,
-            }),
-        );
-        extra
     }
 }
 
@@ -389,7 +345,16 @@ impl Api for Transport {
         self.own_daemon_view().await
     }
 
-    async fn submit_intent(&self, caller: Caller, body: wire::Intent) -> SubmitIntentResponse {
+    async fn submit_intent(
+        &self,
+        caller: Caller,
+        query: SubmitIntentQuery,
+        body: wire::Intent,
+    ) -> SubmitIntentResponse {
+        let hydrate_max_bytes = match parse_hydrate_max_bytes(query.hydrate_max_bytes) {
+            Ok(limit) => limit,
+            Err(refusal) => return refuse!(SubmitIntentResponse, refusal),
+        };
         let capability = serde_json::to_value(&body.capability).ok().and_then(|v| {
             v.as_str()
                 .and_then(|c| sw_kernel::CapabilityName::new(c).ok())
@@ -423,7 +388,7 @@ impl Api for Transport {
             };
         }
         let answer = self.daemon.submit_read(intent.clone()).await;
-        let (read, existing) = match answer {
+        let (mut read, existing) = match answer {
             Ok(Answered {
                 submitted,
                 read: Some(read),
@@ -436,9 +401,9 @@ impl Api for Transport {
                 // earlier attempt may have happened, so the client reconciles.
                 let epoch = read.record.pinned.daemon_epoch;
                 if existing && epoch.is_some_and(|e| e != self.daemon.info().epoch) {
-                    return self.reconcile(&read);
+                    return self.reconcile(*read, hydrate_max_bytes).await;
                 }
-                (read, existing)
+                (*read, existing)
             }
             Ok(Answered {
                 submitted,
@@ -462,16 +427,17 @@ impl Api for Transport {
                         .await
                     && let Ok(Some(read)) = self.daemon.operation(existing).await
                 {
-                    return self.reconcile(&read);
+                    return self.reconcile(read, hydrate_max_bytes).await;
                 }
                 let extra = if refusal.code == Code::IntentConflict {
-                    self.conflict(&intent).await
+                    crate::server_ops::intent_conflict(&self.daemon, &intent).await
                 } else {
                     Map::new()
                 };
                 return refuse!(SubmitIntentResponse, refusal, extra);
             }
         };
+        self.hydrate_if(&mut read, hydrate_max_bytes).await;
         match self.wire(&read) {
             Ok(wire) if existing => SubmitIntentResponse::Status200(Box::new(wire)),
             Ok(wire) => SubmitIntentResponse::Status202(Box::new(wire)),
@@ -479,7 +445,16 @@ impl Api for Transport {
         }
     }
 
-    async fn get_intent(&self, caller: Caller, key: String) -> GetIntentResponse {
+    async fn get_intent(
+        &self,
+        caller: Caller,
+        key: String,
+        query: GetIntentQuery,
+    ) -> GetIntentResponse {
+        let hydrate_max_bytes = match parse_hydrate_max_bytes(query.hydrate_max_bytes) {
+            Ok(limit) => limit,
+            Err(refusal) => return refuse!(GetIntentResponse, refusal),
+        };
         let key = match sw_kernel::IntentKey::new(key) {
             Ok(key) => key,
             Err(e) => {
@@ -513,19 +488,31 @@ impl Api for Transport {
                 .with_hint("Not proof that nothing ran when the Intent's receipt expired: read the target's View, such as the machines View, before you send the call again.")
             );
         };
-        match self.read(operation, &caller.context).await {
+        match self
+            .read(operation, &caller.context, hydrate_max_bytes)
+            .await
+        {
             Ok(wire) => GetIntentResponse::Status200(Box::new(wire)),
             Err(Ok(refusal)) => refuse!(GetIntentResponse, refusal),
             Err(Err(raw)) => GetIntentResponse::Raw(raw),
         }
     }
 
-    async fn get_operation(&self, caller: Caller, id: String) -> GetOperationResponse {
+    async fn get_operation(
+        &self,
+        caller: Caller,
+        id: String,
+        query: GetOperationQuery,
+    ) -> GetOperationResponse {
+        let hydrate_max_bytes = match parse_hydrate_max_bytes(query.hydrate_max_bytes) {
+            Ok(limit) => limit,
+            Err(refusal) => return refuse!(GetOperationResponse, refusal),
+        };
         let id = match parse_operation(&id) {
             Ok(id) => id,
             Err(refusal) => return refuse!(GetOperationResponse, refusal),
         };
-        match self.read(id, &caller.context).await {
+        match self.read(id, &caller.context, hydrate_max_bytes).await {
             Ok(wire) => GetOperationResponse::Status200(Box::new(wire)),
             Err(Ok(refusal)) if refusal.reason == kernel_reason::SW_OPERATION_UNKNOWN => {
                 match self.remote(id, &caller.context).await {

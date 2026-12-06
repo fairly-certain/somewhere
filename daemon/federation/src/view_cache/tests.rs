@@ -5,14 +5,14 @@ use serde_json::{Map, Value, json};
 use sw_kernel::replica::ReplicaFold;
 use sw_kernel::{
     Budget, CapabilityName, Cursor, DaemonId, Entry, Epoch, FoldSpec, RegistryBuilder, Seq,
-    ViewDecl, ViewPage,
+    ViewDecl, ViewPage, canonical_value_len, row_is_unknown,
 };
 
 use crate::links::{Answer, Links};
 use crate::peers::{Peer, Role};
 use crate::replica::Replica;
 use crate::sync::Replicas;
-use crate::view_cache::{CatalogueCache, row_bytes, row_unknown};
+use crate::view_cache::CatalogueCache;
 use crate::wire::{Frame, Page, SnapshotPage};
 
 pub(super) const ME: &str = "dmn_01M6FYH37WM416B4G08RYAJBBG";
@@ -384,8 +384,8 @@ fn paged_machines_scan_100_replicas_x_100_rows_serves_all_pages_from_one_merge()
     let raw_rows: Vec<Value> = merged.iter_rows().map(|r| r.value.clone()).collect();
     let expected = sw_kernel::cut(
         &raw_rows,
-        row_bytes,
-        row_unknown,
+        canonical_value_len,
+        row_is_unknown,
         budget,
         empty_own_page(now).cursor,
         0,

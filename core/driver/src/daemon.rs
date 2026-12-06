@@ -344,7 +344,7 @@ impl Daemon {
         {
             return Ok(page);
         }
-        let Some(part) = catalogue.part(self, &request.view, now).await else {
+        let Some(part) = catalogue.sized_part(self, &request.view, now).await else {
             return self.view(request).await;
         };
         let unbounded = Budget {

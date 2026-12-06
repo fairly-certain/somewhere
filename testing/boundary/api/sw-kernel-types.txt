@@ -559,6 +559,16 @@ sw_kernel_types::Id: impl<P: Prefix> fmt::Display for Id<P>
 sw_kernel_types::Id: struct Id<P: Prefix> {..}
 sw_kernel_types::IdSource: trait IdSource: Send + fmt::Debug
 sw_kernel_types::IdSource: trait item fn random(&mut self) -> u128
+sw_kernel_types::IndexedRows: impl IndexedRows :: fn cut_range(&self, budget: Budget, at: Cursor, offset: usize) -> (Range<usize>, Omissions)
+sw_kernel_types::IndexedRows: impl IndexedRows :: fn from_sized(rows: impl IntoIterator<Item = SizedRow>) -> Self
+sw_kernel_types::IndexedRows: impl IndexedRows :: fn from_values(rows: impl IntoIterator<Item = Value>) -> Self
+sw_kernel_types::IndexedRows: impl IndexedRows :: fn is_empty(&self) -> bool
+sw_kernel_types::IndexedRows: impl IndexedRows :: fn len(&self) -> usize
+sw_kernel_types::IndexedRows: impl IndexedRows :: fn pinned_count(&self) -> usize
+sw_kernel_types::IndexedRows: impl IndexedRows :: fn prefix_bytes(&self) -> &[usize]
+sw_kernel_types::IndexedRows: impl IndexedRows :: fn rows(&self) -> &[SizedRow]
+sw_kernel_types::IndexedRows: impl IndexedRows :: fn slice(&self, budget: Budget, at: Cursor, offset: usize) -> (Vec<Value>, Omissions)
+sw_kernel_types::IndexedRows: struct IndexedRows {..}  #[derive(Clone, Debug, Default, PartialEq)]
 sw_kernel_types::Intent.arguments: Value
 sw_kernel_types::Intent.capability: CapabilityName
 sw_kernel_types::Intent.context: ContextId
@@ -1084,6 +1094,11 @@ sw_kernel_types::RngIds: impl IdSource for RngIds
 sw_kernel_types::RngIds: impl RngIds :: fn from_system() -> Self
 sw_kernel_types::RngIds: impl RngIds :: fn seeded(seed: u64) -> Self
 sw_kernel_types::RngIds: struct RngIds(..)  #[derive(Debug)]
+sw_kernel_types::RowPin: enum RowPin  #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+sw_kernel_types::RowPin: impl RowPin :: const fn from_unknown(unknown: bool) -> Self
+sw_kernel_types::RowPin: impl RowPin :: const fn is_pinned(self) -> bool
+sw_kernel_types::RowPin::Pinned: Pinned
+sw_kernel_types::RowPin::Regular: Regular
 sw_kernel_types::RuleSource: enum RuleSource  #[derive(Clone, Debug, Eq, PartialEq)]
 sw_kernel_types::RuleSource::Capability: Capability(CapabilityName)
 sw_kernel_types::RuleSource::Operations: Operations
@@ -1131,6 +1146,14 @@ sw_kernel_types::Seq: struct Seq(..)  #[derive(Clone, Copy, Debug, Deserialize, 
 sw_kernel_types::Side: enum Side  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 sw_kernel_types::Side::Current: Current
 sw_kernel_types::Side::Previous: Previous
+sw_kernel_types::SizedRow.bytes: usize
+sw_kernel_types::SizedRow.pin: RowPin
+sw_kernel_types::SizedRow.value: Value
+sw_kernel_types::SizedRow: impl SizedRow :: const fn is_pinned(&self) -> bool
+sw_kernel_types::SizedRow: impl SizedRow :: fn from_value(value: Value) -> Self
+sw_kernel_types::SizedRow: impl SizedRow :: fn from_value_with_pin(value: Value, pin: RowPin) -> Self
+sw_kernel_types::SizedRow: impl SizedRow :: fn new(value: Value, bytes: usize, pin: RowPin) -> Self
+sw_kernel_types::SizedRow: struct SizedRow {}  #[derive(Clone, Debug, PartialEq)]
 sw_kernel_types::SourceBudget.capacity: u32
 sw_kernel_types::SourceBudget.refill: Rate
 sw_kernel_types::SourceBudget: struct SourceBudget {}  #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1334,6 +1357,7 @@ sw_kernel_types::cursor::Epoch: pub use sw_kernel_types::Epoch
 sw_kernel_types::cursor::ParseCursorError: pub use sw_kernel_types::ParseCursorError
 sw_kernel_types::cursor::Seq: pub use sw_kernel_types::Seq
 sw_kernel_types::cut: fn cut<T>(rows: &[T], size: impl Fn(&T) -> usize, pinned: impl Fn(&T) -> bool, budget: Budget, at: Cursor, offset: usize) -> Cut
+sw_kernel_types::cut_prefix: fn cut_prefix(total: usize, pinned_count: usize, prefix_bytes: &[usize], budget: Budget, at: Cursor, offset: usize) -> (Range<usize>, Omissions)
 sw_kernel_types::describe: mod
 sw_kernel_types::describe::CALLABLE: const CALLABLE: &str = "callable"
 sw_kernel_types::describe::CliHint.columns: Vec<String>
@@ -1453,17 +1477,22 @@ sw_kernel_types::fold::CoverageStatus: pub use sw_kernel_types::CoverageStatus
 sw_kernel_types::fold::Cut: pub use sw_kernel_types::Cut
 sw_kernel_types::fold::FoldSpec: pub use sw_kernel_types::FoldSpec
 sw_kernel_types::fold::Freshness: pub use sw_kernel_types::Freshness
+sw_kernel_types::fold::IndexedRows: pub use sw_kernel_types::IndexedRows
 sw_kernel_types::fold::KeyedLatest: pub use sw_kernel_types::KeyedLatest
 sw_kernel_types::fold::Latest: pub use sw_kernel_types::Latest
 sw_kernel_types::fold::LatestRow: pub use sw_kernel_types::LatestRow
 sw_kernel_types::fold::NoKey: pub use sw_kernel_types::NoKey
 sw_kernel_types::fold::Omissions: pub use sw_kernel_types::Omissions
 sw_kernel_types::fold::ParseContinuationError: pub use sw_kernel_types::ParseContinuationError
+sw_kernel_types::fold::RowPin: pub use sw_kernel_types::RowPin
+sw_kernel_types::fold::SizedRow: pub use sw_kernel_types::SizedRow
 sw_kernel_types::fold::SourceRead: pub use sw_kernel_types::SourceRead
 sw_kernel_types::fold::Spec: pub use sw_kernel_types::Spec
 sw_kernel_types::fold::ViewPage: pub use sw_kernel_types::ViewPage
 sw_kernel_types::fold::canonical_value_len: pub use sw_kernel_types::canonical_value_len
 sw_kernel_types::fold::cut: pub use sw_kernel_types::cut
+sw_kernel_types::fold::cut_prefix: pub use sw_kernel_types::cut_prefix
+sw_kernel_types::fold::row_is_unknown: pub use sw_kernel_types::row_is_unknown
 sw_kernel_types::fuzz: mod  #[cfg(any(test, feature = "fuzz"))]
 sw_kernel_types::fuzz::view_cut_reads_every_row_once: fn view_cut_reads_every_row_once(data: &[u8])  #[cfg(any(test, feature = "fuzz"))]
 sw_kernel_types::generation: mod
@@ -1768,6 +1797,7 @@ sw_kernel_types::revision::history_problem: fn history_problem(decl: &Capability
 sw_kernel_types::revision::prove: fn prove(decl: &CapabilityDecl, history: &InterruptedHistory) -> EffectFuture<'static, Result<(), ReplayError>>
 sw_kernel_types::revision::replay: fn replay(decl: &CapabilityDecl, history: &InterruptedHistory) -> EffectFuture<'static, Result<DispositionKind, ReplayError>>
 sw_kernel_types::revision::revision: fn revision(decl: &CapabilityDecl, arguments: &Value) -> Result<Digest<Recovery>, CanonicalError>
+sw_kernel_types::row_is_unknown: fn row_is_unknown(row: &Value) -> bool
 sw_kernel_types::schedule: mod
 sw_kernel_types::schedule::AdaptiveDelay: pub use sw_kernel_types::AdaptiveDelay
 sw_kernel_types::schedule::Holds: type Holds = Arc<dyn Fn(&Map<String, Value>) -> bool + Send + Sync>

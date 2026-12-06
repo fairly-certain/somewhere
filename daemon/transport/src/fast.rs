@@ -41,6 +41,7 @@ use sw_kernel::{
 };
 
 use crate::errors;
+use crate::extract::Query;
 use crate::guard::Caller;
 use crate::server::Transport;
 use crate::views::{self, Reader};
@@ -201,14 +202,51 @@ struct Routes {
     fast: Arc<dyn FastReads>,
 }
 
+/// Optional query parameters for fast-read routes (`POST /v1/workspace/{verb}` and
+/// `POST /v1/fast/{capability}`).
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FastReadQuery {
+    hydrate_max_bytes: Option<i64>,
+}
+
 /// `POST /v1/workspace/{verb}`: `workspace.<verb>.v1` with the body as its arguments.
 async fn post_read(
     State(routes): State<Arc<Routes>>,
     Extension(caller): Extension<Caller>,
     Path(verb): Path<String>,
+    Query(query): Query<FastReadQuery>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let capability = format!("workspace.{verb}.v1");
+    post_capability(routes, caller, capability, query, headers, body).await
+}
+
+/// `POST /v1/fast/{capability}`: serves any fast-read capability with optional
+/// `?hydrate_max_bytes=<N>` query validation.
+async fn post_fast(
+    State(routes): State<Arc<Routes>>,
+    Extension(caller): Extension<Caller>,
+    Path(capability): Path<String>,
+    Query(query): Query<FastReadQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    post_capability(routes, caller, capability, query, headers, body).await
+}
+
+async fn post_capability(
+    routes: Arc<Routes>,
+    caller: Caller,
+    capability: String,
+    query: FastReadQuery,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(refusal) = errors::parse_hydrate_max_bytes(query.hydrate_max_bytes) {
+        return errors::raw(errors::status_of(&refusal), &refusal);
+    }
     let arguments: Value = match serde_json::from_slice(&body) {
         Ok(value @ Value::Object(_)) => value,
         _ => {
@@ -227,7 +265,6 @@ async fn post_read(
         Ok(reader) => reader,
         Err(refusal) => return errors::raw(errors::status_of(&refusal), &refusal),
     };
-    let capability = format!("workspace.{verb}.v1");
     match serve(
         &routes.daemon,
         routes.fast.as_ref(),
@@ -261,12 +298,13 @@ async fn post_read(
     }
 }
 
-/// The fast route, when the composition serves fast reads.
+/// The fast routes, when the composition serves fast reads.
 pub(crate) fn router(daemon: Daemon, fast: Option<Arc<dyn FastReads>>) -> Router {
     let Some(fast) = fast else {
         return Router::new();
     };
     Router::new()
         .route("/v1/workspace/{verb}", post(post_read))
+        .route("/v1/fast/{capability}", post(post_fast))
         .with_state(Arc::new(Routes { daemon, fast }))
 }

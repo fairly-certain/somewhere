@@ -55,7 +55,10 @@ mod singleflight;
 mod steps;
 mod target;
 
-pub use catalogue::{Carried, CarryFuture, Catalogue, Part, PartFuture, Remote, RemoteFuture};
+pub use catalogue::{
+    Carried, CarryFuture, Catalogue, Part, PartFuture, Remote, RemoteFuture, SizedPart,
+    SizedPartFuture,
+};
 pub use compose::{
     ActivityPhase, ActivitySink, ComposeError, Composer, Composition, DAEMON_PROVIDER, DaemonSlot,
     FamilyDaemonSlot, FamilyRegistrar, OperationActivity, ReadinessStep, StartRead,

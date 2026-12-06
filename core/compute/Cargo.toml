@@ -18,6 +18,7 @@ thiserror.workspace = true
 [dev-dependencies]
 # The tests build attempt identities, which only the kernel's `faults` feature presents.
 sw-kernel-types = { path = "../../core/kernel-types", features = ["faults"] }
+proptest.workspace = true
 
 [lints]
 workspace = true

@@ -13,9 +13,10 @@
 mod arguments;
 mod borrow;
 mod borrow_settle;
+pub(crate) mod hydrate;
 
 use arguments::{brief, compact_journal_arguments, spill, take_live_arguments};
-pub(crate) use arguments::{compact_arguments, hydrate_arguments, hydrate_result_output, merge};
+pub(crate) use arguments::{compact_arguments, hydrate_arguments, merge};
 pub(crate) use borrow::{
     LeasePlan, OwnerPlan, Planned, WaitTarget, check_host_invoke_lease, is_fenced_for_completion,
 };
@@ -25,6 +26,7 @@ pub(crate) use borrow_settle::{
     live_children_of, retried_write, scoped_borrowed_advances, step_crashed_waiting_on_children,
     step_pending_conclusion, upgrade_if_unknown_descendant,
 };
+pub(crate) use hydrate::hydrate_result_output;
 
 use std::sync::Arc;
 

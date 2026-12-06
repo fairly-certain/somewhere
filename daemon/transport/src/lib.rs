@@ -41,6 +41,7 @@ pub mod peer_routes;
 mod preview;
 pub mod routes;
 mod server;
+mod server_ops;
 pub mod stream;
 pub mod stream_metrics;
 mod stream_remote;

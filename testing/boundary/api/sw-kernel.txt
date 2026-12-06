@@ -294,8 +294,13 @@ sw_kernel::Host: impl Host :: fn as_str(self) -> &'static str
 sw_kernel::Host::Compiled: Compiled
 sw_kernel::Host::Component: Component
 sw_kernel::Host::Subprocess: Subprocess
+sw_kernel::HydratedOutput: enum HydratedOutput  #[derive(Clone, Debug, PartialEq)]
+sw_kernel::HydratedOutput::Hydrated: Hydrated { output: serde_json::Map<String, Value>, hydrated_bytes: usize }
+sw_kernel::HydratedOutput::Oversized: Oversized { reference: EvidenceId, bytes: u64 }
+sw_kernel::HydratedOutput::Unavailable: Unavailable
 sw_kernel::Id: pub use sw_kernel_types::Id
 sw_kernel::IdSource: pub use sw_kernel_types::IdSource
+sw_kernel::IndexedRows: pub use sw_kernel_types::IndexedRows
 sw_kernel::Intent: pub use sw_kernel_types::Intent
 sw_kernel::IntentKey: pub use sw_kernel_types::IntentKey
 sw_kernel::IntentRecorded.arguments: Value
@@ -478,6 +483,7 @@ sw_kernel::LogReader: impl LogReader :: fn after(&self, after: Seq, limit: usize
 sw_kernel::LogReader: impl LogReader :: fn artifact(&self, reference: EvidenceId) -> Result<Option<Value>, KernelError>
 sw_kernel::LogReader: impl LogReader :: fn artifacts_derived_from(&self, instance: &str, object: &str) -> Result<Vec<EvidenceId>, KernelError>
 sw_kernel::LogReader: impl LogReader :: fn first(&self) -> Result<Option<Seq>, KernelError>
+sw_kernel::LogReader: impl LogReader :: fn hydrate_result_output_bounded(&self, result: &crate::entry::ResultRecorded, keeps_evidence: bool, native_artifact: Option<&str>, max_bytes: usize) -> crate::HydratedOutput
 sw_kernel::LogReader: impl LogReader :: fn last(&self) -> Result<Option<Cursor>, KernelError>
 sw_kernel::LogReader: impl LogReader :: fn new(reader: Reader, authority: DaemonId) -> Self
 sw_kernel::LogReader: impl LogReader :: fn operation(&self, id: OperationId) -> Result<Vec<Logged>, KernelError>
@@ -490,6 +496,7 @@ sw_kernel::Logged.entry: Result<Entry, Unreadable>
 sw_kernel::Logged: struct Logged {}  #[derive(Clone, Debug, PartialEq)]
 sw_kernel::MAX_CAUSAL_HOPS: pub use sw_kernel_types::MAX_CAUSAL_HOPS
 sw_kernel::MAX_FLIGHT_EVIDENCE_BYTES: pub use sw_kernel_types::MAX_FLIGHT_EVIDENCE_BYTES
+sw_kernel::MAX_HYDRATE_BYTES: const MAX_HYDRATE_BYTES: usize = 16 * 1024 * 1024
 sw_kernel::MAX_NOTIFICATION_ROWS: const MAX_NOTIFICATION_ROWS: usize = 1_024
 sw_kernel::MAX_PAYLOAD: const MAX_PAYLOAD: usize = 4 <<10
 sw_kernel::MachineNames: pub use sw_kernel_types::MachineNames
@@ -758,6 +765,7 @@ sw_kernel::Reversal::Reversing: Reversing
 sw_kernel::Reverse: pub use sw_kernel_types::Reverse
 sw_kernel::ReverseFn: pub use sw_kernel_types::ReverseFn
 sw_kernel::RngIds: pub use sw_kernel_types::RngIds
+sw_kernel::RowPin: pub use sw_kernel_types::RowPin
 sw_kernel::RuleSource: pub use sw_kernel_types::notify::RuleSource
 sw_kernel::Said: pub use sw_kernel_types::Said
 sw_kernel::Schedule: pub use sw_kernel_types::Schedule
@@ -778,6 +786,7 @@ sw_kernel::Settled.leases_released: Vec<LeaseId>
 sw_kernel::Settled.resource_generation: Option<u64>
 sw_kernel::Settled: struct Settled {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 sw_kernel::Side: pub use sw_kernel_types::notify::Side
+sw_kernel::SizedRow: pub use sw_kernel_types::SizedRow
 sw_kernel::SourceBudget: pub use sw_kernel_types::SourceBudget
 sw_kernel::SourceRead: pub use sw_kernel_types::SourceRead
 sw_kernel::SourceRefused: pub use sw_kernel_types::SourceRefused
@@ -895,6 +904,7 @@ sw_kernel::bundle::UNINSTALL: const UNINSTALL: &str = "kernel.module.uninstall.v
 sw_kernel::bundle::UPGRADE: const UPGRADE: &str = "kernel.module.upgrade.v1"
 sw_kernel::bundle::VIEW: const VIEW: &str = "modules"
 sw_kernel::bundle::ready_subject: pub use sw_kernel::ready_subject
+sw_kernel::canonical_value_len: pub use sw_kernel_types::canonical_value_len
 sw_kernel::catalogue_json: fn catalogue_json() -> Result<String, sw_store::StoreError>
 sw_kernel::checkpoint: mod
 sw_kernel::checkpoint::Phase: enum Phase  #[derive(Clone, Debug, Eq, PartialEq)]
@@ -920,6 +930,7 @@ sw_kernel::checkpoint::Unestablished::NotPaused: NotPaused
 sw_kernel::checkpoint::Unestablished::Unknown: Unknown(OperationId)
 sw_kernel::context: pub use sw_kernel_types::context
 sw_kernel::cut: pub use sw_kernel_types::cut
+sw_kernel::cut_prefix: pub use sw_kernel_types::cut_prefix
 sw_kernel::delegation: mod
 sw_kernel::delegation::Acting: enum Acting  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 sw_kernel::delegation::Acting::Reading: Reading
@@ -1275,6 +1286,7 @@ sw_kernel::resume::Step.state: String
 sw_kernel::resume::Step: struct Step {}  #[derive(Clone, Debug, PartialEq, Serialize)]
 sw_kernel::resume::VIEW: const VIEW: &str = "resume"
 sw_kernel::revision: pub use sw_kernel_types::revision
+sw_kernel::row_is_unknown: pub use sw_kernel_types::row_is_unknown
 sw_kernel::schedule: mod
 sw_kernel::schedule::AdaptiveDelay: pub use sw_kernel_types::schedule::AdaptiveDelay
 sw_kernel::schedule::FAILING_SCHEDULE_THRESHOLD: pub use sw_kernel::FAILING_SCHEDULE_THRESHOLD

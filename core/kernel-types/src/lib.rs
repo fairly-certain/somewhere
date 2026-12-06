@@ -90,9 +90,9 @@ pub use flight::{
     redact_sensitive,
 };
 pub use fold::{
-    Budget, Continuation, Coverage, CoverageStatus, Cut, FoldSpec, Freshness, KeyedLatest, Latest,
-    LatestRow, NoKey, Omissions, ParseContinuationError, SourceRead, Spec, ViewPage,
-    canonical_value_len, cut,
+    Budget, Continuation, Coverage, CoverageStatus, Cut, FoldSpec, Freshness, IndexedRows,
+    KeyedLatest, Latest, LatestRow, NoKey, Omissions, ParseContinuationError, RowPin, SizedRow,
+    SourceRead, Spec, ViewPage, canonical_value_len, cut, cut_prefix, row_is_unknown,
 };
 pub use generation::{GenerationMismatch, GenerationValue, Generations, Precondition, Subject};
 pub use id::{

@@ -35,6 +35,7 @@
     )
 )]
 
+mod ansi;
 mod daily_spend;
 mod deps;
 mod economics;
@@ -51,6 +52,7 @@ mod traits;
 pub mod workspace_fs;
 mod workspace_fs_fallback;
 
+pub use ansi::strip_ansi;
 pub use daily_spend::DailySpendTracker;
 pub use deps::{
     Clock, Deps, HttpRequest, HttpResponse, HttpStream, HttpUpgrade, ManualClock, ProcessError,

@@ -60,6 +60,13 @@ impl IntoResponse for GetDaemonResponse {
     }
 }
 
+/// `getIntent`'s query.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetIntentQuery {
+    pub hydrate_max_bytes: Option<i64>,
+}
+
 /// What `getIntent` answers: a declared response, or an error the guard or the daemon gives.
 #[derive(Debug)]
 pub enum GetIntentResponse {
@@ -79,6 +86,13 @@ impl IntoResponse for GetIntentResponse {
             Self::Raw(response) => *response,
         }
     }
+}
+
+/// `getOperation`'s query.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetOperationQuery {
+    pub hydrate_max_bytes: Option<i64>,
 }
 
 /// What `getOperation` answers: a declared response, or an error the guard or the daemon gives.
@@ -313,6 +327,13 @@ impl IntoResponse for StreamTerminalResponse {
     }
 }
 
+/// `submitIntent`'s query.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitIntentQuery {
+    pub hydrate_max_bytes: Option<i64>,
+}
+
 /// What `submitIntent` answers: a declared response, or an error the guard or the daemon gives.
 #[derive(Debug)]
 pub enum SubmitIntentResponse {
@@ -386,6 +407,7 @@ pub trait Api: Clone + Send + Sync + 'static {
         &self,
         caller: Caller,
         key: String,
+        query: GetIntentQuery,
     ) -> impl Future<Output = GetIntentResponse> + Send;
 
     /// `getOperation`: GET /v1/operations/{id}. Read one Operation record.
@@ -393,6 +415,7 @@ pub trait Api: Clone + Send + Sync + 'static {
         &self,
         caller: Caller,
         id: String,
+        query: GetOperationQuery,
     ) -> impl Future<Output = GetOperationResponse> + Send;
 
     /// `getSchema`: GET /v1/schemas/{digest}. Fetch a capability's input or output schema by digest, with the validation limits.
@@ -454,6 +477,7 @@ pub trait Api: Clone + Send + Sync + 'static {
     fn submit_intent(
         &self,
         caller: Caller,
+        query: SubmitIntentQuery,
         body: wire::Intent,
     ) -> impl Future<Output = SubmitIntentResponse> + Send;
 
@@ -513,16 +537,18 @@ async fn get_intent<A: Api>(
     State(api): State<A>,
     Extension(caller): Extension<Caller>,
     Path(key): Path<String>,
+    Query(query): Query<GetIntentQuery>,
 ) -> GetIntentResponse {
-    api.get_intent(caller, key).await
+    api.get_intent(caller, key, query).await
 }
 
 async fn get_operation<A: Api>(
     State(api): State<A>,
     Extension(caller): Extension<Caller>,
     Path(id): Path<String>,
+    Query(query): Query<GetOperationQuery>,
 ) -> GetOperationResponse {
-    api.get_operation(caller, id).await
+    api.get_operation(caller, id, query).await
 }
 
 async fn get_schema<A: Api>(
@@ -603,9 +629,10 @@ async fn stream_terminal<A: Api>(
 async fn submit_intent<A: Api>(
     State(api): State<A>,
     Extension(caller): Extension<Caller>,
+    Query(query): Query<SubmitIntentQuery>,
     Json(body): Json<wire::Intent>,
 ) -> SubmitIntentResponse {
-    api.submit_intent(caller, body).await
+    api.submit_intent(caller, query, body).await
 }
 
 async fn submit_operation_intent<A: Api>(

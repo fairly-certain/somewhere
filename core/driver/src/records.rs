@@ -55,6 +55,50 @@ fn summarize(op: &Operation, sealed: Option<sw_kernel::checkpoint::Seal>) -> Ope
 }
 
 impl Daemon {
+    /// Hydrates a settled Operation's output (top-level `output_artifact`/evidence and any
+    /// spilled bulk members) when total artifact bytes fit within `max_bytes` (clamped to
+    /// [`sw_kernel::MAX_HYDRATE_BYTES`]).
+    pub async fn hydrate_result_bounded(
+        &self,
+        record: &Operation,
+        max_bytes: usize,
+    ) -> sw_kernel::HydratedOutput {
+        let Some(result) = record.result.as_ref() else {
+            return sw_kernel::HydratedOutput::Unavailable;
+        };
+        let keeps_evidence = self
+            .registry()
+            .get(&record.capability)
+            .is_some_and(|d| d.evidence);
+        let native_ref = record
+            .receipts
+            .last()
+            .and_then(|r| r.native.get("artifact"))
+            .and_then(serde_json::Value::as_str);
+        let Ok(log) = self.log_reader().await else {
+            return sw_kernel::HydratedOutput::Unavailable;
+        };
+        log.hydrate_result_output_bounded(result, keeps_evidence, native_ref, max_bytes)
+    }
+
+    /// Hydrates a settled Operation's `result` in place when total artifact bytes fit within
+    /// `max_bytes` (clamped to [`sw_kernel::MAX_HYDRATE_BYTES`]). Clears `output_artifact` on
+    /// hydration and leaves `result` untouched when oversized or unavailable.
+    pub async fn hydrate_operation_result(
+        &self,
+        read: &mut OperationRead,
+        max_bytes: usize,
+    ) -> sw_kernel::HydratedOutput {
+        let outcome = self.hydrate_result_bounded(&read.record, max_bytes).await;
+        if let sw_kernel::HydratedOutput::Hydrated { ref output, .. } = outcome
+            && let Some(result) = read.record.result.as_mut()
+        {
+            result.output = output.clone();
+            result.output_artifact = None;
+        }
+        outcome
+    }
+
     /// The family-facing read handle backed by this daemon.
     pub fn family_handle(&self) -> FamilyDaemon {
         FamilyDaemon::new(Arc::new(self.clone()))

@@ -27,7 +27,8 @@ use std::sync::Arc;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Map, Value};
 use sw_kernel::{
-    Budget, Continuation, Coverage, Intent, Omissions, OperationId, Refusal, ViewPage,
+    Budget, Coverage, IndexedRows, Intent, Omissions, OperationId, Refusal, SizedRow, ViewPage,
+    row_is_unknown,
 };
 
 use crate::Daemon;
@@ -47,6 +48,33 @@ pub struct Part {
 
 /// A part in flight.
 pub type PartFuture<'a> = Pin<Box<dyn Future<Output = Option<Part>> + Send + 'a>>;
+
+/// Like [`Part`], with each replicated row already measured as a [`SizedRow`] so
+/// [`Daemon::catalogue_view`](crate::Daemon::catalogue_view) never double-serializes
+/// federated rows when slicing paged Views.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SizedPart {
+    pub own: Map<String, Value>,
+    pub rows: Vec<SizedRow>,
+    pub coverage: Vec<Coverage>,
+    /// The View's fold as the catalogue folds it, which answers for a daemon that folds no
+    /// such View of its own.
+    pub fold: Option<sw_kernel::FoldSpec>,
+}
+
+impl From<Part> for SizedPart {
+    fn from(part: Part) -> Self {
+        Self {
+            own: part.own,
+            rows: part.rows.into_iter().map(SizedRow::from_value).collect(),
+            coverage: part.coverage,
+            fold: part.fold,
+        }
+    }
+}
+
+/// A pre-sized part in flight.
+pub type SizedPartFuture<'a> = Pin<Box<dyn Future<Output = Option<SizedPart>> + Send + 'a>>;
 
 /// What the owner answered an Intent this daemon carried to it: its Operation as the
 /// contract writes it, with the owner as its authority, and whether the key already named it.
@@ -93,6 +121,17 @@ pub type RemoteFuture<'a> = Pin<Box<dyn Future<Output = Option<Remote>> + Send +
 pub trait Catalogue: Send + Sync + fmt::Debug {
     /// What the catalogue adds to `view` at `now`, none for a View it does not serve.
     fn part<'a>(&'a self, daemon: &'a Daemon, view: &'a str, now: Timestamp) -> PartFuture<'a>;
+
+    /// Like [`Catalogue::part`], carrying pre-sized rows when the catalogue already measured
+    /// them so [`PagedCache`] never re-measures federated rows. Defaults to sizing `part`.
+    fn sized_part<'a>(
+        &'a self,
+        daemon: &'a Daemon,
+        view: &'a str,
+        now: Timestamp,
+    ) -> SizedPartFuture<'a> {
+        Box::pin(async move { self.part(daemon, view, now).await.map(SizedPart::from) })
+    }
 
     /// Fast O(1) hint of whether any other authority currently has replicated rows for `view`.
     /// When `false`, callers such as [`Daemon::owner_of_call`] can skip building the full merged
@@ -146,47 +185,25 @@ type PagedKey = (String, BTreeMap<String, String>);
 #[derive(Debug)]
 struct CachedMerged {
     template: ViewPage,
-    rows: Vec<Value>,
-    pinned_count: usize,
-    prefix_bytes: Vec<usize>,
+    indexed: IndexedRows,
     cached_at: Timestamp,
 }
 
 impl CachedMerged {
-    fn from_merged(mut page: ViewPage, part: Part, now: Timestamp) -> Self {
-        let mut own_rows = std::mem::take(&mut page.rows);
-        for row in &mut own_rows {
+    fn from_merged(mut page: ViewPage, part: SizedPart, now: Timestamp) -> Self {
+        let own_rows = std::mem::take(&mut page.rows).into_iter().map(|mut row| {
             if let Some(members) = row.as_object_mut() {
                 for (name, value) in &part.own {
                     members.entry(name.clone()).or_insert_with(|| value.clone());
                 }
             }
-        }
+            SizedRow::from_value(row)
+        });
         page.coverage.extend(part.coverage);
-        let mut pinned = Vec::new();
-        let mut unpinned = Vec::new();
-        for row in own_rows.into_iter().chain(part.rows) {
-            if is_unknown(&row) {
-                pinned.push(row);
-            } else {
-                unpinned.push(row);
-            }
-        }
-        let pinned_count = pinned.len();
-        pinned.extend(unpinned);
-        let rows = pinned;
-        let mut prefix_bytes = Vec::with_capacity(rows.len().saturating_add(1));
-        prefix_bytes.push(0);
-        let mut acc = 0usize;
-        for row in &rows {
-            acc = acc.saturating_add(row_size(row));
-            prefix_bytes.push(acc);
-        }
+        let indexed = IndexedRows::from_sized(own_rows.chain(part.rows));
         Self {
             template: page,
-            rows,
-            pinned_count,
-            prefix_bytes,
+            indexed,
             cached_at: now,
         }
     }
@@ -194,61 +211,11 @@ impl CachedMerged {
     /// Slices one page starting at `offset` under `budget` in O(page_size) with O(1)
     /// omission accounting, matching [`sw_kernel::cut`].
     fn slice(&self, budget: Budget, offset: usize) -> ViewPage {
-        let total = self.rows.len();
         let mut out = self.template.clone();
+        let (rows, omissions) = self.indexed.slice(budget, out.cursor, offset);
         out.budget = budget;
-        if offset >= total {
-            out.rows = Vec::new();
-            out.omissions = Omissions::default();
-            return out;
-        }
-        let base_bytes = self.prefix_bytes.get(offset).copied().unwrap_or(0);
-        let mut end = offset;
-        while end < total {
-            let count = end.saturating_sub(offset);
-            let is_pinned = end < self.pinned_count;
-            if is_pinned || count == 0 {
-                end = end.saturating_add(1);
-                continue;
-            }
-            if budget.rows.is_some_and(|max| count >= max) {
-                break;
-            }
-            if let Some(max_bytes) = budget.bytes {
-                let next_bytes = self
-                    .prefix_bytes
-                    .get(end.saturating_add(1))
-                    .copied()
-                    .unwrap_or(usize::MAX)
-                    .saturating_sub(base_bytes);
-                if next_bytes > max_bytes {
-                    break;
-                }
-            }
-            end = end.saturating_add(1);
-        }
-        out.rows = self
-            .rows
-            .iter()
-            .skip(offset)
-            .take(end.saturating_sub(offset))
-            .cloned()
-            .collect();
-        out.omissions = if end < total {
-            let total_bytes = self.prefix_bytes.get(total).copied().unwrap_or(0);
-            let end_bytes = self.prefix_bytes.get(end).copied().unwrap_or(0);
-            Omissions {
-                rows: total.saturating_sub(end),
-                bytes: total_bytes.saturating_sub(end_bytes),
-                continuation: Some(Continuation {
-                    at: out.cursor,
-                    offset: end,
-                }),
-                detail: None,
-            }
-        } else {
-            Omissions::default()
-        };
+        out.rows = rows;
+        out.omissions = omissions;
         out
     }
 }
@@ -284,7 +251,7 @@ impl PagedCache {
         &mut self,
         key: PagedKey,
         whole: ViewPage,
-        part: Part,
+        part: SizedPart,
         budget: Budget,
         offset: usize,
         now: Timestamp,
@@ -328,36 +295,30 @@ impl PagedCache {
     }
 }
 
-fn is_unknown(row: &Value) -> bool {
-    row.get("current").is_none_or(Value::is_null)
-        || row.get("freshness").and_then(Value::as_str) == Some("unknown")
-}
-
-// serde_json writes a row with sorted members and no space, so its length is the
-// canonical length the kernel's own cut counts. It is counted as written, never kept.
-fn row_size(row: &Value) -> usize {
-    let mut counted = Counted(0);
-    serde_json::to_writer(&mut counted, row).map_or(usize::MAX / 2, |()| counted.0)
-}
-
-fn merge_unbounded(mut page: ViewPage, part: Part, budget: Budget, offset: usize) -> ViewPage {
-    let mut rows = std::mem::take(&mut page.rows);
-    for row in &mut rows {
+fn merge_unbounded(mut page: ViewPage, part: SizedPart, budget: Budget, offset: usize) -> ViewPage {
+    let mut own_rows = std::mem::take(&mut page.rows);
+    for row in &mut own_rows {
         if let Some(members) = row.as_object_mut() {
             for (name, value) in &part.own {
                 members.entry(name.clone()).or_insert_with(|| value.clone());
             }
         }
     }
-    rows.extend(part.rows);
     page.coverage.extend(part.coverage);
     let mut pinned = Vec::new();
     let mut unpinned = Vec::new();
-    for row in rows {
-        if is_unknown(&row) {
+    for row in own_rows {
+        if row_is_unknown(&row) {
             pinned.push(row);
         } else {
             unpinned.push(row);
+        }
+    }
+    for row in part.rows {
+        if row.is_pinned() {
+            pinned.push(row.value);
+        } else {
+            unpinned.push(row.value);
         }
     }
     pinned.extend(unpinned);
@@ -370,24 +331,11 @@ fn merge_unbounded(mut page: ViewPage, part: Part, budget: Budget, offset: usize
 /// `page`, read whole, with `part` merged in and cut to `budget` from `offset`.
 #[cfg(test)]
 pub(crate) fn merge(page: ViewPage, part: Part, budget: Budget, offset: usize) -> ViewPage {
+    let sized = SizedPart::from(part);
     if budget.rows.is_none() && budget.bytes.is_none() {
-        return merge_unbounded(page, part, budget, offset);
+        return merge_unbounded(page, sized, budget, offset);
     }
-    CachedMerged::from_merged(page, part, Timestamp::UNIX_EPOCH).slice(budget, offset)
-}
-
-/// A writer that counts the bytes written to it and keeps none.
-struct Counted(usize);
-
-impl std::io::Write for Counted {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 += buf.len();
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    CachedMerged::from_merged(page, sized, Timestamp::UNIX_EPOCH).slice(budget, offset)
 }
 
 #[cfg(test)]
@@ -490,7 +438,14 @@ mod tests {
         };
         let mut cache = PagedCache::default();
         let key = ("machines".to_owned(), BTreeMap::new());
-        let p1 = cache.merge_and_cache(key.clone(), own.clone(), part.clone(), budget, 0, now);
+        let p1 = cache.merge_and_cache(
+            key.clone(),
+            own.clone(),
+            SizedPart::from(part.clone()),
+            budget,
+            0,
+            now,
+        );
         assert!(p1.omissions.continuation.is_some());
         assert_eq!(cache.entries.len(), 1);
 
@@ -511,6 +466,48 @@ mod tests {
         assert!(
             cache.entries.is_empty(),
             "entry is dropped once the last page is served"
+        );
+    }
+
+    #[test]
+    fn sized_part_preserves_precomputed_row_bytes_without_reserializing() {
+        let now = Timestamp::from_second(1_794_000_000).unwrap();
+        let own = page(Vec::new());
+        let part = SizedPart {
+            own: Map::new(),
+            rows: vec![
+                SizedRow::new(
+                    json!({"key": "a", "current": {}}),
+                    100,
+                    sw_kernel::RowPin::Regular,
+                ),
+                SizedRow::new(
+                    json!({"key": "b", "current": {}}),
+                    777,
+                    sw_kernel::RowPin::Regular,
+                ),
+            ],
+            coverage: Vec::new(),
+            fold: None,
+        };
+        let mut cache = PagedCache::default();
+        let budget = Budget {
+            rows: Some(1),
+            bytes: None,
+        };
+        let p1 = cache.merge_and_cache(
+            ("machines".to_owned(), BTreeMap::new()),
+            own,
+            part,
+            budget,
+            0,
+            now,
+        );
+        assert_eq!(p1.rows.len(), 1);
+        assert_eq!(p1.omissions.rows, 1);
+        assert_eq!(
+            p1.omissions.bytes, 777,
+            "omission bytes must use precomputed SizedRow.bytes instead of re-serializing"
         );
     }
 }

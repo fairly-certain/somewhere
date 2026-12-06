@@ -15,10 +15,10 @@ use std::sync::{Arc, Mutex};
 
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Map, Value, json};
-use sw_core::Part;
+use sw_core::{Part, SizedPart};
 use sw_kernel::{
-    Budget, Continuation, Coverage, Cursor, FoldSpec, Freshness, Health, KeyedLatest, Omissions,
-    ViewPage,
+    Budget, Coverage, Cursor, FoldSpec, Freshness, Health, KeyedLatest, Omissions, RowPin,
+    SizedRow, ViewPage, cut_prefix,
 };
 
 use crate::catalogue::{Heard, owner_labels};
@@ -28,41 +28,6 @@ use crate::sync::Replicas;
 
 /// How long an unread View cache entry stays resident before idle eviction drops it.
 const IDLE_TTL: SignedDuration = SignedDuration::from_secs(60);
-
-/// One projected, owner-labelled row with its precomputed canonical JSON byte length and
-/// pinned (`unknown`) status.
-#[derive(Debug, Clone)]
-pub(crate) struct SizedRow {
-    pub(crate) value: Value,
-    pub(crate) bytes: usize,
-    pub(crate) unknown: bool,
-}
-
-/// A writer that counts the bytes written to it without allocating a buffer.
-struct Counted(usize);
-
-impl std::io::Write for Counted {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 += buf.len();
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Canonical JSON byte length of `row`, matching `core/driver/src/catalogue.rs`.
-pub(crate) fn row_bytes(row: &Value) -> usize {
-    let mut counted = Counted(0);
-    serde_json::to_writer(&mut counted, row).map_or(usize::MAX / 2, |()| counted.0)
-}
-
-/// Whether `row` is pinned first by [`sw_kernel::cut`].
-pub(crate) fn row_unknown(row: &Value) -> bool {
-    row.get("current").is_none_or(Value::is_null)
-        || row.get("freshness").and_then(Value::as_str) == Some("unknown")
-}
 
 /// Inputs that uniquely determine one replica's projected, labelled rows and source coverage.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,73 +100,21 @@ impl CachedMerged {
         budget: Budget,
         offset: usize,
     ) -> (Vec<Value>, Omissions) {
-        let total = self.order.len();
-        if offset >= total {
-            return (Vec::new(), Omissions::default());
-        }
-        let end = cut_end(total, self.pinned_count, &self.prefix_bytes, budget, offset);
-        let mut kept = Vec::with_capacity(end.saturating_sub(offset));
-        for pos in offset..end {
+        let (range, omissions) = cut_prefix(
+            self.order.len(),
+            self.pinned_count,
+            &self.prefix_bytes,
+            budget,
+            cursor,
+            offset,
+        );
+        let mut kept = Vec::with_capacity(range.len());
+        for pos in range {
             if let Some(row) = self.row_at(pos) {
                 kept.push(row.value.clone());
             }
         }
-        let omissions = omissions_after(total, &self.prefix_bytes, cursor, end);
         (kept, omissions)
-    }
-}
-
-/// Computes the exclusive end index of a page starting at `offset`, matching
-/// [`sw_kernel::cut`] (pinned rows never cut, always at least one row).
-fn cut_end(
-    total: usize,
-    pinned_count: usize,
-    prefix_bytes: &[usize],
-    budget: Budget,
-    offset: usize,
-) -> usize {
-    let base_bytes = prefix_bytes.get(offset).copied().unwrap_or(0);
-    let mut end = offset;
-    while end < total {
-        let count = end - offset;
-        let is_pinned = end < pinned_count;
-        if is_pinned || count == 0 {
-            end += 1;
-            continue;
-        }
-        if budget.rows.is_some_and(|max| count >= max) {
-            break;
-        }
-        if let Some(max_bytes) = budget.bytes {
-            let next_bytes = prefix_bytes
-                .get(end + 1)
-                .copied()
-                .unwrap_or(usize::MAX)
-                .saturating_sub(base_bytes);
-            if next_bytes > max_bytes {
-                break;
-            }
-        }
-        end += 1;
-    }
-    end
-}
-
-/// Computes O(1) omissions from `end` through `total` using `prefix_bytes`.
-fn omissions_after(total: usize, prefix_bytes: &[usize], cursor: Cursor, end: usize) -> Omissions {
-    if end >= total {
-        return Omissions::default();
-    }
-    let total_bytes = prefix_bytes.get(total).copied().unwrap_or(0);
-    let end_bytes = prefix_bytes.get(end).copied().unwrap_or(0);
-    Omissions {
-        rows: total - end,
-        bytes: total_bytes.saturating_sub(end_bytes),
-        continuation: Some(Continuation {
-            at: cursor,
-            offset: end,
-        }),
-        detail: None,
     }
 }
 
@@ -336,12 +249,10 @@ fn build_replica_view(
                 members.insert(k.clone(), v.clone());
             }
             let value = Value::Object(members);
-            let bytes = row_bytes(&value);
-            rows.push(SizedRow {
+            rows.push(SizedRow::from_value_with_pin(
                 value,
-                bytes,
-                unknown,
-            });
+                RowPin::from_unknown(unknown),
+            ));
         }
         let covs = latest.coverage(now);
         coverage.reserve(covs.len());
@@ -465,7 +376,7 @@ impl CatalogueCache {
             valid_until = min_time(valid_until, entry_until);
             let chunk_id = chunks.len() as u32;
             for (row_idx, row) in rows.iter().enumerate() {
-                if row.unknown {
+                if row.is_pinned() {
                     pinned_idx.push((chunk_id, row_idx as u32));
                 } else {
                     unpinned_idx.push((chunk_id, row_idx as u32));
@@ -533,6 +444,25 @@ impl CatalogueCache {
         }
     }
 
+    /// Builds a pre-sized [`SizedPart`] for `view` from the cached merged view so
+    /// `sw-core` never re-measures federated rows.
+    pub(crate) fn sized_part(
+        &self,
+        replicas: &Replicas,
+        links: &Links,
+        view: &str,
+        own: Map<String, Value>,
+        now: Timestamp,
+    ) -> SizedPart {
+        let merged = self.merged(replicas, links, view, now);
+        SizedPart {
+            own,
+            rows: merged.iter_rows().cloned().collect(),
+            coverage: merged.coverage.clone(),
+            fold: replicas.fold_spec(view),
+        }
+    }
+
     /// Slices a single paged [`ViewPage`] from `own` + the cached replicated view in
     /// O(page_size) when `own.rows` is empty, avoiding re-merging or re-sizing all replicas.
     #[allow(clippy::too_many_arguments)]
@@ -564,14 +494,8 @@ impl CatalogueCache {
                     members.entry(name.clone()).or_insert_with(|| value.clone());
                 }
             }
-            let bytes = row_bytes(&row);
-            let unknown = row_unknown(&row);
-            let sized = SizedRow {
-                value: row,
-                bytes,
-                unknown,
-            };
-            if unknown {
+            let sized = SizedRow::from_value(row);
+            if sized.is_pinned() {
                 own_pinned.push(sized);
             } else {
                 own_unpinned.push(sized);
@@ -607,12 +531,19 @@ impl CatalogueCache {
             acc = acc.saturating_add(b);
             prefix_bytes.push(acc);
         }
-        let end = cut_end(total, total_pinned, &prefix_bytes, budget, offset);
+        let (range, omissions) = cut_prefix(
+            total,
+            total_pinned,
+            &prefix_bytes,
+            budget,
+            own.cursor,
+            offset,
+        );
         let own_p_end = own_pinned.len();
         let rep_p_end = own_p_end + merged.pinned_count;
         let own_u_end = rep_p_end + own_unpinned.len();
-        let mut rows = Vec::with_capacity(end.saturating_sub(offset));
-        for pos in offset..end {
+        let mut rows = Vec::with_capacity(range.len());
+        for pos in range {
             let value = if pos < own_p_end {
                 own_pinned.get(pos).map(|r| r.value.clone())
             } else if pos < rep_p_end {
@@ -629,7 +560,7 @@ impl CatalogueCache {
             }
         }
         own.rows = rows;
-        own.omissions = omissions_after(total, &prefix_bytes, own.cursor, end);
+        own.omissions = omissions;
         own.budget = budget;
         own
     }
