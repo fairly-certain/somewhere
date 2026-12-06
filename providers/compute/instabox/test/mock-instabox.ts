@@ -155,7 +155,9 @@ export function startMockInstabox(options: MockOptions = {}): RunningMock {
       if (req.method === "POST" && sub === "exec") {
         if (m.state !== "running") return err(409, "machine_not_running", "machine is not running");
         execs.push({ id: m.id, cmd: body.cmd, stdin: body.stdin, timeoutSeconds: body.timeoutSeconds });
-        const proc = Bun.spawnSync(["bash", "-c", body.cmd], {
+        // `--norc --noprofile` and the curated env keep ~/.bashrc (sourced under SSH by bash built
+        // with SSH_SOURCE_BASHRC), BASH_ENV and SSH detection out of the guest command.
+        const proc = Bun.spawnSync(["bash", "--norc", "--noprofile", "-c", body.cmd], {
           stdin: body.stdin !== undefined ? Buffer.from(body.stdin, "utf8") : undefined,
           env: { HOME: process.env.TMPDIR ?? "/tmp", PATH: process.env.PATH ?? "/usr/bin:/bin" },
           stdout: "pipe",

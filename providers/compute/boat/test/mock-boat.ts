@@ -74,6 +74,17 @@ export interface RunningMockBoat {
   close(): Promise<void>;
 }
 
+/**
+ * Runs `cmd` with host `bash -c` isolated from the developer's shell setup: `--norc --noprofile`
+ * skips ~/.bashrc, which bash built with SSH_SOURCE_BASHRC (Debian, Ubuntu) sources for
+ * non-interactive shells under SSH, and dropping BASH_ENV, SSH_CLIENT and SSH_CONNECTION stops
+ * the startup file and SSH detection that would otherwise run.
+ */
+export function spawnIsolatedBash(cmd: string): ReturnType<typeof Bun.spawnSync> {
+  const { BASH_ENV: _bashEnv, SSH_CLIENT: _sshClient, SSH_CONNECTION: _sshConnection, ...env } = process.env;
+  return Bun.spawnSync(["bash", "--norc", "--noprofile", "-c", cmd], { env, stdout: "pipe", stderr: "pipe" });
+}
+
 export async function startMockBoat(dir: string, port = 0, options?: MockBoatOptions): Promise<RunningMockBoat> {
   const { key, cert, caPath } = generateSelfSignedCert(dir);
   const token = options?.token ?? ("boat_test_" + randomBytes(16).toString("hex"));

@@ -17,7 +17,7 @@ import {
   STAGE_STDIN_CONCURRENCY,
   SW_PROVIDER_RATE_LIMITED,
 } from "../src/provider.ts";
-import { startMockBoat } from "./mock-boat.ts";
+import { spawnIsolatedBash, startMockBoat } from "./mock-boat.ts";
 
 function mkResp(status: number, body: unknown): HttpResponse {
   const text = JSON.stringify(body);
@@ -260,7 +260,7 @@ describe("provider-boat bulk exec hardening", () => {
             }
           }
 
-          const proc = Bun.spawnSync(["bash", "-c", effectiveCmd], { stdout: "pipe", stderr: "pipe" });
+          const proc = spawnIsolatedBash(effectiveCmd);
           return mkResp(200, {
             exitCode: proc.exitCode,
             stdout: proc.stdout.toString(),
@@ -653,7 +653,7 @@ describe("provider-boat bulk exec hardening", () => {
         const cmd = req.json?.command ?? "";
         const m = cmd.match(/\/tmp\/forge-job-[0-9a-f]+/);
         if (m) jobDirSeen = m[0];
-        const proc = Bun.spawnSync(["bash", "-c", cmd], { stdout: "pipe", stderr: "pipe" });
+        const proc = spawnIsolatedBash(cmd);
         return mkResp(200, {
           exitCode: proc.exitCode,
           stdout: proc.stdout.toString(),

@@ -11,6 +11,15 @@ import { cpSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+/**
+ * macOS hosts have `/usr/bin/true` and no `/bin/true`, so a guest `waitForExecReady` probe run
+ * on the host shell would exit 127. Rewrite each `/bin/true` word to the PATH `true`.
+ */
+function portableBinTrue(cmd: string): string {
+  if (cmd.trim() === "/bin/true") return "true";
+  return cmd.replace(/(^|[\s;&|('"])\/bin\/true(?=$|[\s;&|)'"])/g, "$1true");
+}
+
 interface MockVm {
   vm_name: string;
   status: "running" | "paused";
@@ -362,7 +371,7 @@ export function startMockExeServer(options?: MockExeOptions) {
           if (vm.status !== "running") return jsonResp(409, { error: `VM ${name} is paused` });
           // Emulate real exe.dev `ssh <vm> '<shell command>'` (lobby unquotes args,
           // then joins and passes the command to the guest shell via `sh -c`).
-          const remoteShellCmd = tokens.slice(2).join(" ");
+          const remoteShellCmd = portableBinTrue(tokens.slice(2).join(" "));
           const proc = spawnSync("sh", ["-c", remoteShellCmd], {
             cwd: vm.homeDir,
             env: { ...process.env, HOME: vm.homeDir },

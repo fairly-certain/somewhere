@@ -5,6 +5,15 @@ import { randomBytes } from "node:crypto";
 import https from "node:https";
 import { generateSelfSignedCert } from "../../../../sdk/ts/provider-sdk/src/test-tls.ts";
 
+/**
+ * macOS hosts have `/usr/bin/true` and no `/bin/true`, so a guest `waitForExecReady` probe run
+ * on the host shell would exit 127. Rewrite each `/bin/true` word to the PATH `true`.
+ */
+function portableBinTrue(cmd: string): string {
+  if (cmd.trim() === "/bin/true") return "true";
+  return cmd.replace(/(^|[\s;&|('"])\/bin\/true(?=$|[\s;&|)'"])/g, "$1true");
+}
+
 export interface MockVercelSandbox {
   name: string;
   status: "running" | "stopped";
@@ -187,7 +196,8 @@ export async function startMockVercel(certDir: string, port = 0, options?: MockV
       if (method === "POST" && sub === "cmd") {
         if (!sb) return send(404, { error: { message: "session not found" } });
         const args: string[] = Array.isArray(jsonBody.args) ? jsonBody.args : [];
-        const proc = Bun.spawnSync([String(jsonBody.command ?? "sh"), ...args], { stdout: "pipe", stderr: "pipe" });
+        const argv = [String(jsonBody.command ?? "sh"), ...args].map(portableBinTrue);
+        const proc = Bun.spawnSync(argv, { stdout: "pipe", stderr: "pipe" });
         const cid = `cmd_${seq++}`;
         cmds.set(cid, {
           id: cid,

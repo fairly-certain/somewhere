@@ -5,6 +5,15 @@ import { randomBytes } from "node:crypto";
 import https from "node:https";
 import { generateSelfSignedCert } from "../../../../sdk/ts/provider-sdk/src/test-tls.ts";
 
+/**
+ * macOS hosts have `/usr/bin/true` and no `/bin/true`, so a guest `waitForExecReady` probe run
+ * on the host shell would exit 127. Rewrite each `/bin/true` word to the PATH `true`.
+ */
+function portableBinTrue(cmd: string): string {
+  if (cmd.trim() === "/bin/true") return "true";
+  return cmd.replace(/(^|[\s;&|('"])\/bin\/true(?=$|[\s;&|)'"])/g, "$1true");
+}
+
 export interface MockModalSandbox {
   id: string;
   modal_id: string;
@@ -163,7 +172,9 @@ export async function startMockModal(certDir: string, port = 0, options?: MockMo
       }
       if (method === "POST" && sub === "exec") {
         if (!sb || sb.state !== "running") return send(409, { detail: "not running" });
-        const argv: string[] = Array.isArray(jsonBody.argv) ? jsonBody.argv : ["sh", "-c", "true"];
+        const argv: string[] = (Array.isArray(jsonBody.argv) ? (jsonBody.argv as string[]) : ["sh", "-c", "true"]).map(
+          portableBinTrue,
+        );
         const stdin = jsonBody.stdin_b64 ? Buffer.from(String(jsonBody.stdin_b64), "base64") : undefined;
         const proc = Bun.spawnSync(argv, { stdin, stdout: "pipe", stderr: "pipe" });
         return send(200, {

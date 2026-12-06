@@ -35,7 +35,7 @@ import {
   stripHostedUrlToken,
   SW_PROVIDER_RATE_LIMITED,
 } from "../src/provider.ts";
-import { startMockBoat } from "./mock-boat.ts";
+import { spawnIsolatedBash, startMockBoat } from "./mock-boat.ts";
 
 describe("provider-boat manifest and configuration", () => {
   test("declares boat.dev HTTPS destination with bearer credential and all 8 compute verbs", () => {
@@ -492,7 +492,7 @@ describe("provider-boat manifest and configuration", () => {
           await new Promise((r) => setTimeout(r, 15));
         }
         try {
-          const proc = Bun.spawnSync(["bash", "-c", cmd], { stdout: "pipe", stderr: "pipe" });
+          const proc = spawnIsolatedBash(cmd);
           return mk({
             exitCode: proc.exitCode,
             stdout: proc.stdout.toString(),
@@ -758,7 +758,7 @@ describe("provider-boat manifest and configuration", () => {
         const cmd = req.json?.command ?? "";
         const m = cmd.match(/\/tmp\/forge-job-[0-9a-f]+/);
         if (m) jobDirSeen = m[0];
-        const proc = Bun.spawnSync(["bash", "-c", cmd], { stdout: "pipe", stderr: "pipe" });
+        const proc = spawnIsolatedBash(cmd);
         return mk({
           exitCode: proc.exitCode,
           stdout: proc.stdout.toString(),

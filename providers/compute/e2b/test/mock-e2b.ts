@@ -7,6 +7,15 @@ import https from "node:https";
 import { generateSelfSignedCert } from "../../../../sdk/ts/provider-sdk/src/test-tls.ts";
 import { encodeConnectFrame } from "../src/provider.ts";
 
+/**
+ * macOS hosts have `/usr/bin/true` and no `/bin/true`, so a guest `waitForExecReady` probe run
+ * on the host shell would exit 127. Rewrite each `/bin/true` word to the PATH `true`.
+ */
+function portableBinTrue(cmd: string): string {
+  if (cmd.trim() === "/bin/true") return "true";
+  return cmd.replace(/(^|[\s;&|('"])\/bin\/true(?=$|[\s;&|)'"])/g, "$1true");
+}
+
 export interface MockE2bSandbox {
   sandboxID: string;
   templateID: string;
@@ -82,7 +91,8 @@ export async function startMockE2b(certDir: string, port = 0, options?: MockE2bO
       const body = JSON.parse(rawBuf.subarray(5, 5 + msgLen).toString("utf8")) as {
         process: { cmd: string; args?: string[] };
       };
-      const proc = Bun.spawnSync([body.process.cmd, ...(body.process.args ?? [])], { stdout: "pipe", stderr: "pipe" });
+      const argv = [body.process.cmd, ...(body.process.args ?? [])].map(portableBinTrue);
+      const proc = Bun.spawnSync(argv, { stdout: "pipe", stderr: "pipe" });
       const frames: Uint8Array[] = [];
       if (proc.stdout.byteLength > 0) {
         frames.push(encodeConnectFrame({ event: { data: { stdout: Buffer.from(proc.stdout).toString("base64") } } }));
