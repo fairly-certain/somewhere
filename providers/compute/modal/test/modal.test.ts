@@ -19,7 +19,7 @@ import {
   type HttpResponse,
   type Net,
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
-import { createModalProvider, MODAL_TIERS } from "../src/provider.ts";
+import { createModalProvider, estimateModalGpuHourlyRate, MODAL_GPU_RATES_USD_PER_HOUR, MODAL_TIERS } from "../src/provider.ts";
 import { startMockModal } from "./mock-modal.ts";
 
 describe("provider-modal manifest, bridge lifecycle, and economics", () => {
@@ -436,5 +436,70 @@ describe("provider-modal manifest, bridge lifecycle, and economics", () => {
         ),
       ).rejects.toBeInstanceOf(OutcomeUnknown);
     }
+  });
+
+  test("economics includes GPU hourly meter, handles multi-GPU/fallbacks, and fails closed on unpriced GPU specs", async () => {
+    const emptyNet = {
+      async http(): Promise<HttpResponse> {
+        const text = JSON.stringify({ sandboxes: [] });
+        return {
+          status: 200,
+          headers: [],
+          body: new TextEncoder().encode(text),
+          text: () => text,
+          json: <T>() => JSON.parse(text) as T,
+          header: () => undefined,
+        };
+      },
+    } as unknown as Net;
+    const app = createModalProvider();
+    const readCx = {
+      instance: "modal-gpu",
+      clock: { now: () => new Date("2026-12-06T00:00:00Z"), isManual: () => true },
+      signal: new AbortController().signal,
+    };
+
+    expect(estimateModalGpuHourlyRate("t4")?.rate).toBe(MODAL_GPU_RATES_USD_PER_HOUR.T4);
+    expect(estimateModalGpuHourlyRate("H100!")?.rate).toBe(MODAL_GPU_RATES_USD_PER_HOUR.H100);
+    expect(estimateModalGpuHourlyRate("H100:2")?.rate).toBe(Number((MODAL_GPU_RATES_USD_PER_HOUR.H100! * 2).toFixed(4)));
+    expect(estimateModalGpuHourlyRate("A100-80GB,H100")?.rate).toBe(MODAL_GPU_RATES_USD_PER_HOUR.H100);
+    expect(estimateModalGpuHourlyRate("UNKNOWN-GPU")).toBeUndefined();
+    expect(estimateModalGpuHourlyRate("H100:0")).toBeUndefined();
+    expect(estimateModalGpuHourlyRate("A100-80GB,UNKNOWN")).toBeUndefined();
+
+    // Known GPU adds GPU rate on top of CPU+memory tier rate.
+    const h100Inst = await app.spec.configure(
+      { size: "default", gpu: "H100" },
+      { instance: "modal-h100", clock: readCx.clock, net: emptyNet },
+    );
+    const h100Econ = await h100Inst.economics!(readCx);
+    const h100Tier = selectPriceTier(h100Econ, 4096);
+    expect(h100Tier?.available).toBe(true);
+    expect(h100Tier?.running_usd_per_hour).toBe(
+      Number((MODAL_TIERS.default.rate + MODAL_GPU_RATES_USD_PER_HOUR.H100!).toFixed(4)),
+    );
+    expect(h100Econ.quotas?.can_start).toBe(true);
+    expect(h100Econ.notes).toContain("gpu H100 (+$4.29/h)");
+
+    // Multi-GPU + custom CPU/memory overrides quote accurately.
+    const multiInst = await app.spec.configure(
+      { size: "small", cpu: 4, memory_mib: 8192, gpu: "A100-80GB:2" },
+      { instance: "modal-2xa100", clock: readCx.clock, net: emptyNet },
+    );
+    const multiEcon = await multiInst.economics!(readCx);
+    const expectedCpuMem = Number((4 * 0.1419 + 8 * 0.024).toFixed(4));
+    expect(selectPriceTier(multiEcon, 8192)?.running_usd_per_hour).toBe(
+      Number((expectedCpuMem + MODAL_GPU_RATES_USD_PER_HOUR["A100-80GB"]! * 2).toFixed(4)),
+    );
+
+    // Unrecognized GPU fails closed instead of approving against CPU-only pricing.
+    const badGpuInst = await app.spec.configure(
+      { size: "small", gpu: "B999" },
+      { instance: "modal-bad-gpu", clock: readCx.clock, net: emptyNet },
+    );
+    const badEcon = await badGpuInst.economics!(readCx);
+    expect(badEcon.tiers.every((t) => !t.available)).toBe(true);
+    expect(badEcon.quotas?.can_start).toBe(false);
+    expect(badEcon.notes).toContain("unpriced gpu B999");
   });
 });

@@ -170,6 +170,53 @@ export const MODAL_TIERS: Record<ModalSize, { cpu: number; vcpu: number; memory_
   builder: { cpu: 8.0, vcpu: 16, memory_mib: 16384, rate: Number((8.0 * 0.1419 + 16 * 0.024).toFixed(4)) },
 };
 
+/**
+ * Official Modal per-GPU hourly rates (per-second price * 3600 from modal.com/pricing).
+ * Billed in addition to container CPU and memory meters.
+ */
+export const MODAL_GPU_RATES_USD_PER_HOUR: Record<string, number> = {
+  T4: 0.54,
+  L4: 0.7416,
+  A10: 0.99,
+  A10G: 0.99,
+  L40S: 1.9908,
+  A100: 2.1888,
+  "A100-40GB": 2.1888,
+  "A100-80GB": 2.6892,
+  H100: 4.2912,
+  H200: 4.9896,
+  B200: 7.4916,
+};
+
+/**
+ * Estimates the worst-case hourly GPU cost for a Modal `gpu` config string
+ * (e.g. `"T4"`, `"H100!"`, `"A100-80GB:2"`, or comma-separated fallbacks `"A100-80GB,H100"`).
+ * Returns `undefined` if any entry is malformed or unrecognized so callers can fail closed.
+ */
+export function estimateModalGpuHourlyRate(gpuSpec: string): { rate: number; normalized: string } | undefined {
+  const trimmed = gpuSpec.trim();
+  if (!trimmed) return undefined;
+  const parts = trimmed.split(",").map((p) => p.trim());
+  if (parts.some((p) => p.length === 0)) return undefined;
+
+  let maxRate = 0;
+  const normalizedParts: string[] = [];
+  for (const part of parts) {
+    const match = /^([A-Za-z0-9-]+)(!?)(?::([1-9]\d*))?$/.exec(part);
+    if (!match) return undefined;
+    const modelKey = match[1]!.toUpperCase();
+    const pin = match[2] ?? "";
+    const count = match[3] ? Number.parseInt(match[3], 10) : 1;
+    if (!Number.isInteger(count) || count < 1 || count > 8) return undefined;
+    const unitRate = MODAL_GPU_RATES_USD_PER_HOUR[modelKey];
+    if (unitRate === undefined) return undefined;
+    const partRate = Number((unitRate * count).toFixed(4));
+    if (partRate > maxRate) maxRate = partRate;
+    normalizedParts.push(count > 1 ? `${modelKey}${pin}:${count}` : `${modelKey}${pin}`);
+  }
+  return { rate: maxRate, normalized: normalizedParts.join(",") };
+}
+
 function mapModalState(raw: string): MachineState {
   const s = (raw ?? "").toLowerCase();
   if (s === "running") return State.running();
@@ -1044,27 +1091,52 @@ class ModalInstance implements ComputeInstance {
     } catch {
       // Static rate card fallback.
     }
+    const gpuSpec = this.config.gpu?.trim();
+    const gpuEstimate = gpuSpec ? estimateModalGpuHourlyRate(gpuSpec) : undefined;
+    const unpricedGpu = Boolean(gpuSpec && !gpuEstimate);
+    const gpuHourlyAdd = gpuEstimate?.rate ?? 0;
+
     const allTiers: PriceTier[] = (Object.entries(MODAL_TIERS) as Array<[ModalSize, (typeof MODAL_TIERS)[ModalSize]]>).map(
-      ([size, spec]) => ({ size, vcpu: spec.vcpu, memory_mib: spec.memory_mib, running_usd_per_hour: spec.rate, stopped_usd_per_day: 0, available: true }),
+      ([size, spec]) => {
+        const effectiveCpu = this.config.cpu ?? spec.cpu;
+        const effectiveMemMiB = this.config.memory_mib ?? spec.memory_mib;
+        const baseRate =
+          this.config.cpu !== undefined || this.config.memory_mib !== undefined
+            ? Number((effectiveCpu * 0.1419 + (effectiveMemMiB / 1024) * 0.024).toFixed(4))
+            : spec.rate;
+        return {
+          size,
+          vcpu: this.config.cpu !== undefined ? Math.max(1, Math.round(effectiveCpu * 2)) : spec.vcpu,
+          memory_mib: effectiveMemMiB,
+          running_usd_per_hour: Number((baseRate + gpuHourlyAdd).toFixed(4)),
+          stopped_usd_per_day: 0,
+          available: !unpricedGpu,
+        };
+      },
     );
     const pinned = this.config.size ? allTiers.filter((t) => t.size === this.config.size) : allTiers;
     const notesParts: string[] = [];
+    if (gpuEstimate) {
+      notesParts.push(`gpu ${gpuEstimate.normalized} (+$${gpuEstimate.rate.toFixed(2)}/h)`);
+    } else if (unpricedGpu) {
+      notesParts.push(`unpriced gpu ${gpuSpec} (refusing CPU-only cost estimate)`);
+    }
     if (this.config.image) notesParts.push(`from ${this.config.image}`);
     if (this.config.timeout_seconds) notesParts.push(`ttl ${Math.round(this.config.timeout_seconds / 60)}m`);
     const bench = readBenchmarkNote(this.instanceId, { overridePath: this.config.benchmark_history_path, kind: "modal" });
     if (bench) notesParts.push(bench);
-    notesParts.push("Modal PAYG ($0.1419/core-h + $0.024/GiB-h; $30/mo Starter credit; $0 idle bridge)");
+    notesParts.push("Modal PAYG ($0.1419/core-h + $0.024/GiB-h + GPU meter; $30/mo Starter credit; $0 idle bridge)");
 
     const region = this.config.region?.trim() || undefined;
     return {
       currency: "USD",
       billing_model: "payg",
       source: "provider_default",
-      as_of: "2026-11-25",
+      as_of: "2026-12-06",
       observed_at: cx.clock.now().toISOString(),
       tiers: pinned.length > 0 ? pinned : allTiers,
       data_locality: { ...(region ? { region } : {}), residency: inferResidencyFromRegion(region) ?? "us", jurisdiction: "us_entity" },
-      quotas: { active_sandboxes: { used: running, limit: 100, remaining: Math.max(0, 100 - running) }, can_start: true },
+      quotas: { active_sandboxes: { used: running, limit: 100, remaining: Math.max(0, 100 - running) }, can_start: !unpricedGpu },
       notes: notesParts.join(" · "),
     };
   }

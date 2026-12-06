@@ -1460,7 +1460,7 @@ class GcpComputeInstance implements ComputeInstance {
       return {
         holds: false,
         detail: err instanceof NetError || err instanceof Error ? err.message : String(err),
-        fix: "Ensure forged's broker has gcp-compute granted and gcloud is authenticated on the host.",
+        fix: "Ensure swd's broker has gcp-compute granted and gcloud is authenticated on the host.",
       };
     }
   }
