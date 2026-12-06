@@ -173,8 +173,8 @@ func findOpenVPNBinary(override string) (string, error) {
 	return "", errors.New("sw-openvpn / openvpn binary not found on PATH or standard system paths")
 }
 
-func buildOpenVPNLaunchArgs(launchCfg, mgmtSock string) []string {
-	return []string{
+func buildOpenVPNLaunchArgs(launchCfg, mgmtSock, routingMode string) []string {
+	args := []string{
 		"--config", launchCfg,
 		"--management", mgmtSock, "unix",
 		"--management-query-passwords",
@@ -184,6 +184,14 @@ func buildOpenVPNLaunchArgs(launchCfg, mgmtSock string) []string {
 		"--script-security", "1",
 		"--verb", "3",
 	}
+	if routingMode != RoutingFullTunnel {
+		// OpenVPN 2.7+ enables built-in `dns-updown` by default, which overrides macOS
+		// SCDynamicStore (SearchOrder 5000) and Linux resolvconf/systemd-resolved with pushed
+		// DNS servers, defeating Tailscale Split DNS (order 101800). Disable it in split/proxy
+		// modes while remaining compatible with OpenVPN 2.6 via `ignore-unknown-option`.
+		args = append(args, "--ignore-unknown-option", "dns-updown", "--dns-updown", "disable")
+	}
+	return args
 }
 
 func resolveManagedOpenVPNBinary(profile ProfileConfig) (string, error) {
@@ -277,7 +285,7 @@ func startManagedOpenVPN(ctx context.Context, profile ProfileConfig) (Tunnel, er
 	_ = os.Remove(mgmtSock)
 
 	runCtx, cancel := context.WithCancel(context.Background())
-	args := buildOpenVPNLaunchArgs(launchCfg, mgmtSock)
+	args := buildOpenVPNLaunchArgs(launchCfg, mgmtSock, routingMode)
 	var errBuf strings.Builder
 	outCapture := &cappedWriter{b: &errBuf, limit: 32768}
 	procDone := make(chan error, 1)

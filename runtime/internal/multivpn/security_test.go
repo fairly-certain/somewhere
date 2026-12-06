@@ -275,10 +275,11 @@ func TestPinnedOpenVPNHashMismatchRefusesSpawn(t *testing.T) {
 func TestLaunchArgsEndWithScriptSecurity1(t *testing.T) {
 	t.Parallel()
 
-	args := buildOpenVPNLaunchArgs("/var/db/somewhere/vpnd/runtime.ovpn", "/var/db/somewhere/vpnd/m-1234.sock")
+	args := buildOpenVPNLaunchArgs("/var/db/somewhere/vpnd/runtime.ovpn", "/var/db/somewhere/vpnd/m-1234.sock", RoutingSplitGateway)
 	cfgIdx := -1
 	ssIdx := -1
 	verbIdx := -1
+	dnsDisableIdx := -1
 	for i := 0; i < len(args)-1; i++ {
 		if args[i] == "--config" {
 			cfgIdx = i
@@ -289,12 +290,21 @@ func TestLaunchArgsEndWithScriptSecurity1(t *testing.T) {
 		if args[i] == "--verb" && args[i+1] == "3" {
 			verbIdx = i
 		}
+		if args[i] == "--dns-updown" && args[i+1] == "disable" {
+			dnsDisableIdx = i
+		}
 	}
-	if cfgIdx < 0 || ssIdx < 0 || verbIdx < 0 {
+	if cfgIdx < 0 || ssIdx < 0 || verbIdx < 0 || dnsDisableIdx < 0 {
 		t.Fatalf("missing required flags in %v", args)
 	}
-	if ssIdx <= cfgIdx || verbIdx <= cfgIdx {
-		t.Fatalf("--script-security 1 and --verb 3 must appear AFTER --config: %v", args)
+	if ssIdx <= cfgIdx || verbIdx <= cfgIdx || dnsDisableIdx <= cfgIdx {
+		t.Fatalf("--script-security 1, --verb 3, and --dns-updown disable must appear AFTER --config: %v", args)
+	}
+	fullArgs := buildOpenVPNLaunchArgs("/var/db/somewhere/vpnd/runtime.ovpn", "/var/db/somewhere/vpnd/m-1234.sock", RoutingFullTunnel)
+	for _, a := range fullArgs {
+		if a == "--dns-updown" {
+			t.Fatalf("full_tunnel mode should not disable dns-updown: %v", fullArgs)
+		}
 	}
 }
 
