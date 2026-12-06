@@ -5,12 +5,12 @@
  * All outbound traffic travels through `forge-broker` over a single declared
  * HTTPS destination (`Authorization: Bearer <VERCEL_TOKEN>` added by the broker).
  */
-import { createHash } from "node:crypto";
 import {
   admitRestoreInto,
   admitVerb,
   buildForgeMetadata,
   buildGuestRunCommand,
+  buildStagedStdinRunCommand,
   defaultLookupByAttempt,
   defineComputeProvider,
   fetchOperationState,
@@ -25,6 +25,7 @@ import {
   NetError,
   orUnknown,
   OutcomeUnknown,
+  parseCloudError,
   parseUpstreamJson,
   Ran,
   readBenchmarkNote,
@@ -33,8 +34,8 @@ import {
   Refusal,
   requireExitStatus,
   scopeCapture,
-  shellQuote,
   sleepAbortable,
+  stageStdinVerified,
   State,
   unscopeCaptureOrRefuse,
   verbStartsFrom,
@@ -50,6 +51,7 @@ import {
   type DeleteRequest,
   type EffectContext,
   type Found,
+  type GuestExec,
   type HttpResponse,
   type InventoryPage,
   type InventoryQuery,
@@ -176,15 +178,6 @@ function sandboxToResource(sb: VercelSandboxRecord, defaultMemMiB: number, addre
   };
 }
 
-function parseError(res: HttpResponse): { code?: string; message: string } {
-  try {
-    const b = JSON.parse(res.text()) as { error?: { code?: string; message?: string }; message?: string };
-    return { code: b.error?.code, message: b.error?.message ?? b.message ?? `HTTP ${res.status}` };
-  } catch {
-    return { message: res.text() || `HTTP ${res.status}` };
-  }
-}
-
 class VercelInstance implements ComputeInstance {
   readonly defaultTtlSeconds: number;
   private readonly defaultVcpus: number;
@@ -264,7 +257,7 @@ class VercelInstance implements ComputeInstance {
     return await orUnknown(action, async () => {
       const res = await this.net.http(DESTINATION, opts);
       if (res.status === 401 || res.status === 403) {
-        const err = parseError(res);
+        const err = parseCloudError(res);
         if (res.status === 401 || /token|unauthorized|invalid_token/i.test(err.message)) {
           throw new Refusal(
             Reason.SW_PROVIDER_CREDENTIALS_EXPIRED,
@@ -741,6 +734,14 @@ class VercelInstance implements ComputeInstance {
     return this.transition("stop", cx, target);
   }
 
+  /** Adapts {@link execShell} to the SDK's {@link GuestExec} for the shared staging primitives. */
+  private guestExec(sessionId: string, machine: string): GuestExec {
+    return async (command, options) => ({
+      kind: "ran",
+      ...(await this.execShell(sessionId, command, options.timeoutSeconds * 1000, options.signal, machine)),
+    });
+  }
+
   private async execShell(
     sessionId: string,
     shellCmd: string,
@@ -767,7 +768,7 @@ class VercelInstance implements ComputeInstance {
       throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "Vercel rejected VERCEL_TOKEN (401)").withAction("exec");
     }
     if (startRes.status !== 200 && startRes.status !== 201) {
-      throw new OutcomeUnknown("exec", `POST /cmd failed (${startRes.status}): ${parseError(startRes).message}`);
+      throw new OutcomeUnknown("exec", `POST /cmd failed (${startRes.status}): ${parseCloudError(startRes).message}`);
     }
     const startPayload = parseUpstreamJson<{ command?: { id?: string } }>(startRes, {
       provider: "vercel",
@@ -885,22 +886,26 @@ class VercelInstance implements ComputeInstance {
         const b64 = Buffer.from(request.stdin).toString("base64");
         cmd = `printf '%s' '${b64}' | base64 -d | { ${cmd}; }`;
       } else {
-        const keyHash = createHash("sha256").update(`${this.instanceId}\0${cx.key}`).digest("hex").slice(0, 16);
-        const tmpPath = `/tmp/forge-stdin-${keyHash}`;
-        const wantSha = createHash("sha256").update(request.stdin).digest("hex");
-        for (let off = 0, part = 0; off < request.stdin.byteLength; off += STAGE_STDIN_CHUNK_BYTES, part++) {
-          const slice = request.stdin.subarray(off, Math.min(request.stdin.byteLength, off + STAGE_STDIN_CHUNK_BYTES));
-          const b64 = Buffer.from(slice).toString("base64");
-          const stRes = await this.execShell(
-            sessionId,
-            `printf '%s' '${b64}' | base64 -d ${part === 0 ? ">" : ">>"} ${shellQuote(tmpPath)}`,
-            60_000,
-            cx.signal,
-            request.machine,
-          );
-          if (stRes.exitCode !== 0) throw new OutcomeUnknown("exec", `stdin chunk ${part} failed (exit ${stRes.exitCode})`);
-        }
-        cmd = `t=${shellQuote(tmpPath)}; got=$(sha256sum "$t" | awk '{print $1}'); if [ "$got" != '${wantSha}' ]; then rm -f "$t"; echo "forge-vercel: stdin checksum mismatch" >&2; exit 125; fi; { ${cmd}; } < "$t"; rc=$?; rm -f "$t"; exit $rc`;
+        // Staged in verified chunks, one at a time, then re-checked when the command runs.
+        const staged = await stageStdinVerified({
+          exec: this.guestExec(sessionId, request.machine),
+          stdin: request.stdin,
+          instanceId: this.instanceId,
+          key: cx.key,
+          resource: request.machine,
+          label: "forge-vercel",
+          signal: cx.signal,
+          chunkBytes: STAGE_STDIN_CHUNK_BYTES,
+          concurrency: 1,
+        });
+        if (staged.kind === "not_running") return Ran.notRunning(staged.state);
+        cmd = buildStagedStdinRunCommand({
+          remotePath: staged.remotePath,
+          sha256: staged.digest,
+          command: cmd,
+          label: "forge-vercel",
+          mismatchText: "stdin checksum mismatch",
+        });
       }
     }
 

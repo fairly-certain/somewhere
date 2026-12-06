@@ -20,6 +20,7 @@ import {
   admitVerb,
   buildForgeMetadata,
   buildGuestRunCommand,
+  buildStagedStdinRunCommand,
   defaultLookupByAttempt,
   defineComputeProvider,
   SW_META_ATTEMPT,
@@ -38,6 +39,7 @@ import {
   Refusal,
   requireExitStatus,
   scopeCapture,
+  sha256Hex,
   shellQuote,
   sleepAbortable,
   State,
@@ -753,7 +755,7 @@ class InstaboxInstance implements ComputeInstance {
       } else {
         const keyHash = createHash("sha256").update(`${this.instanceId}\0${cx.key}`).digest("hex").slice(0, 16);
         const tmpPath = `/data/tmp/forge-stdin-${keyHash}`;
-        const wantSha = createHash("sha256").update(raw).digest("hex");
+        const wantSha = sha256Hex(raw);
         for (let off = 0, part = 0; off < raw.byteLength; off += STAGE_STDIN_CHUNK_BYTES, part++) {
           const slice = raw.subarray(off, Math.min(raw.byteLength, off + STAGE_STDIN_CHUNK_BYTES));
           const staged = await this.exec(
@@ -769,7 +771,7 @@ class InstaboxInstance implements ComputeInstance {
           if ("notRunning" in staged) return Ran.notRunning(staged.notRunning);
           if (staged.exitCode !== 0) throw new OutcomeUnknown("exec", `staging stdin chunk ${part} failed (exit ${staged.exitCode}): ${staged.stderr}`);
         }
-        cmd = `t=${shellQuote(tmpPath)}; got=$(sha256sum "$t" | awk '{print $1}'); if [ "$got" != '${wantSha}' ]; then rm -f "$t"; echo "forge-instabox: stdin checksum mismatch" >&2; exit 125; fi; { ${cmd}; } < "$t"; rc=$?; rm -f "$t"; exit $rc`;
+        cmd = buildStagedStdinRunCommand({ remotePath: tmpPath, sha256: wantSha, command: cmd, label: "forge-instabox", mismatchText: "stdin checksum mismatch" });
       }
     }
 

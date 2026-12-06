@@ -137,6 +137,17 @@ describe("provider-vercel manifest, lifecycle, and economics", () => {
       expect(outs.join("")).toBe("VOUT\n");
       expect(errs.join("")).toBe("VERR\n");
 
+      // Stdin past the inline limit is staged in verified chunks, then fed to the command.
+      const big = new Uint8Array(100 * 1024).map((_, i) => (i * 7) % 251);
+      const bigOut: string[] = [];
+      const bigRan = await inst.run!(
+        cx("k-run-big-stdin"),
+        { machine: "vm-1", argv: ["wc", "-c"], dir: "home", stdin: big, timeoutMs: 15_000, timeoutRaw: "PT15S" },
+        { stdout: async (c) => { bigOut.push(String(c)); }, stderr: async () => {}, truncated: () => {} },
+      );
+      expect(bigRan).toEqual({ kind: "exited", status: 0 });
+      expect(bigOut.join("").trim()).toBe(String(big.byteLength));
+
       const stopped = await inst.stop!(cx("k-stop"), { resource: "vm-1" });
       expect(stopped.resource.state).toEqual({ kind: "stopped" });
       const cap = await inst.capture!(cx("k-cap"), { resource: "vm-1" });
