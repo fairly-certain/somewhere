@@ -121,6 +121,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, out io.Writer) err
 		return err
 	}
 	in.FullImporters = os.Getenv(checktier.FullImportersEnv) == "1"
+	in.CargoTargetDir = strings.TrimSpace(os.Getenv("CARGO_TARGET_DIR"))
 	plan := checktier.Choose(tier, in)
 	printPlan(out, plan)
 	trace.since("plan: the pins, the Go times, the choice and its lines", phase)
@@ -293,6 +294,17 @@ func collect(ctx context.Context, root, base string, tier checktier.Tier, planOn
 	in.Exists = func(path string) bool {
 		info, err := os.Stat(filepath.Join(root, path))
 		return err == nil && info.Mode().IsRegular()
+	}
+	in.ReadDir = func(dir string) ([]string, error) {
+		entries, err := os.ReadDir(filepath.Join(root, dir))
+		if err != nil {
+			return nil, err
+		}
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		return names, nil
 	}
 	in.GOOS = runtime.GOOS
 

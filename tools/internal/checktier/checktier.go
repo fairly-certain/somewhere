@@ -66,9 +66,15 @@ type Inputs struct {
 	// Changed are the repository-relative paths the change touches, deleted ones included.
 	Changed []string
 	// Exists says whether a changed path is still a file, for the tools that read files.
-	Exists   func(path string) bool
-	Crates   []Crate
-	Packages []Package
+	Exists func(path string) bool
+	// ReadDir lists entry names in a repository-relative directory, when available.
+	ReadDir func(dir string) ([]string, error)
+	// CargoTargetDir is Cargo's target directory (CARGO_TARGET_DIR), defaulting to "target"
+	// when empty, so steps invoking built Cargo binaries (e.g. sw-conform, sw-broker) honor
+	// custom Cargo target directories.
+	CargoTargetDir string
+	Crates         []Crate
+	Packages       []Package
 	// GOOS is the host's operating system: sw-guestd builds on Linux only.
 	GOOS  string
 	Tools Tools
@@ -907,6 +913,45 @@ func models(b planner, c change) {
 // typescriptChain chains offline bun install before bun test so a failed install skips bun test.
 const typescriptChain = "typescript"
 
+// providerConformChain serializes building sw-conform and sw-broker before running
+// self-contained TypeScript compute provider test/conform.ts harnesses in targeted.
+const providerConformChain = "provider-conform"
+
+// liveConformProviders are compute providers whose test/conform.ts drives a live local host
+// runtime (BoxLite VM / rootless Podman) rather than a self-contained mock + sw-conform;
+// targeted runs no live gates.
+var liveConformProviders = map[string]bool{
+	"boxlite": true,
+	"podman":  true,
+}
+
+// alternateMockConformFiles maps provider kinds whose mock server filename does not match
+// the default `mock-<kind>.ts` naming convention.
+var alternateMockConformFiles = map[string]string{
+	"fly-machines": "mock-fly.ts",
+}
+
+// knownMockConformProviders are the non-live TypeScript compute provider kinds checked when
+// sdk/ts/provider-sdk/ changes so every mock conform harness present runs in targeted.
+// Changes under providers/compute/<kind>/ also discover any new <kind> directly.
+var knownMockConformProviders = []string{
+	"blaxel",
+	"boat",
+	"browser-unkernel",
+	"daytona",
+	"e2b",
+	"exe",
+	"fly-machines",
+	"fly-sprites",
+	"freestyle",
+	"gcp",
+	"instabox",
+	"lima",
+	"modal",
+	"unikraft-cloud",
+	"vercel",
+}
+
 // typescript adds, in both smoke and targeted, a fast `bun test` run covering the TypeScript
 // packages and blueprints touched by the change. When bun.lock exists, it runs
 // `bun install --frozen-lockfile --offline` first in First so fresh checkouts without
@@ -1073,6 +1118,116 @@ func tsTestTargets(files []string) []string {
 	return out
 }
 
+func hasMockConformFixture(kind string, exists func(string) bool, readDir func(string) ([]string, error)) bool {
+	if exists == nil {
+		return false
+	}
+	testDir := "providers/compute/" + kind + "/test"
+	if exists(testDir + "/mock-" + kind + ".ts") {
+		return true
+	}
+	if alt, ok := alternateMockConformFiles[kind]; ok && exists(testDir+"/"+alt) {
+		return true
+	}
+	if readDir != nil {
+		if names, err := readDir(testDir); err == nil {
+			for _, name := range names {
+				if strings.HasPrefix(name, "mock-") && strings.HasSuffix(name, ".ts") && exists(testDir+"/"+name) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func tsConformTargets(files []string, exists func(string) bool, readDir func(string) ([]string, error)) []string {
+	if exists == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	add := func(kind string) {
+		if kind == "" || liveConformProviders[kind] {
+			return
+		}
+		if exists("providers/compute/"+kind+"/test/conform.ts") && hasMockConformFixture(kind, exists, readDir) {
+			seen[kind] = true
+		}
+	}
+	for _, f := range files {
+		switch {
+		case strings.HasPrefix(f, "providers/compute/"):
+			rest := strings.TrimPrefix(f, "providers/compute/")
+			if kind, _, ok := strings.Cut(rest, "/"); ok {
+				add(kind)
+			}
+		case strings.HasPrefix(f, "sdk/ts/provider-sdk/"):
+			for _, kind := range knownMockConformProviders {
+				add(kind)
+			}
+			if readDir != nil {
+				if names, err := readDir("providers/compute"); err == nil {
+					for _, name := range names {
+						add(name)
+					}
+				}
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for kind := range seen {
+		out = append(out, kind)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// tsProviderConform adds targeted-only mock conformance runs for changed TypeScript compute
+// providers (or all mock-conform compute providers when sdk/ts/provider-sdk/ changes).
+// Steps run in Last under providerConformChain so bun install (First) and Rust builds finish
+// first and sw-conform/sw-broker are built before executing each test/conform.ts harness.
+func tsProviderConform(b planner, in Inputs, c change) {
+	files := c.rules[typescriptRule]
+	if len(files) == 0 {
+		return
+	}
+	kinds := tsConformTargets(files, in.Exists, in.ReadDir)
+	if len(kinds) == 0 {
+		return
+	}
+	if in.Tools.Bun == "" {
+		b.say("Provider conform: %s changed, but bun is not installed; skipping test/conform.ts", listed(kinds))
+		return
+	}
+	targetDir := strings.TrimSpace(in.CargoTargetDir)
+	if targetDir == "" {
+		targetDir = "target"
+	}
+	conformBin := path.Join(filepath.ToSlash(targetDir), "debug", "sw-conform")
+	brokerBin := path.Join(filepath.ToSlash(targetDir), "debug", "sw-broker")
+	b.say("Provider conform: build sw-conform and sw-broker, then run test/conform.ts for %s", listed(kinds))
+	b.add(Step{
+		Group: Last,
+		Chain: providerConformChain,
+		Why:   "build sw-conform and sw-broker for TypeScript compute provider conformance",
+		Args:  []string{"cargo", "build", "--locked", "-p", "sw-conform", "-p", "sw-broker", "--bins"},
+	})
+	for _, kind := range kinds {
+		conformPath := "providers/compute/" + kind + "/test/conform.ts"
+		b.add(Step{
+			Group: Last,
+			Chain: providerConformChain,
+			Env: []string{
+				"TMPDIR=/tmp",
+				"SOMEWHERE_CONFORM=" + conformBin,
+				"SOMEWHERE_BROKER=" + brokerBin,
+			},
+			Why:  "TypeScript compute provider conformance harness for " + kind,
+			Args: []string{in.Tools.Bun, conformPath},
+		})
+	}
+}
+
 func hasRustRule12File(changed []string) bool {
 	for _, f := range changed {
 		if !strings.HasSuffix(f, ".rs") {
@@ -1085,7 +1240,7 @@ func hasRustRule12File(changed []string) bool {
 	return false
 }
 
-const wiringCheckPattern = "^Test(DockerSocketFallbackParity|ComputeProviderPackageScriptsAndCLIWiring|ComputeProviderSDKAndMockPortability|IngressAndNetworkProviderPackageScripts|TypeScriptPackagesHaveTsconfigCoverage|RecurringCapabilitiesNotSubmittedByCLI|CLITimeoutFlagsAcceptDurations|CLIOpResultReadsHydrateSpilledArtifacts|VPNGatewayPrefixAndSocketParity)$"
+const wiringCheckPattern = "^Test(DockerSocketFallbackParity|ComputeProviderPackageScriptsAndCLIWiring|ComputeProviderAllocatableLifecycleVerbCoupling|ComputeProviderSDKAndMockPortability|ComputeProviderUpstreamContractManifests|IngressAndNetworkProviderPackageScripts|TypeScriptPackagesHaveTsconfigCoverage|RecurringCapabilitiesNotSubmittedByCLI|CLITimeoutFlagsAcceptDurations|CLIOpResultReadsHydrateSpilledArtifacts|VPNGatewayPrefixAndSocketParity)$"
 
 // wiringChecks runs fast cross-lane parity tests whenever a change touches files whose
 // invariants span lanes (CLI init Docker discovery vs sw-kind-docker socket candidates;
@@ -1365,6 +1520,7 @@ func targeted(b planner, in Inputs, c change, changed []string) {
 		}
 		b.add(Step{Group: Last, Why: "make " + target, Args: []string{"make", target}})
 	}
+	tsProviderConform(b, in, c)
 	scorecardLines(b, in, c, changed, closure)
 	p := b.p
 	switch {

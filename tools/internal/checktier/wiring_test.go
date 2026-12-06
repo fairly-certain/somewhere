@@ -692,7 +692,9 @@ func TestWiringCheckScheduledInSmokeForCrossLaneFiles(t *testing.T) {
 	for _, name := range []string{
 		"TestDockerSocketFallbackParity",
 		"TestComputeProviderPackageScriptsAndCLIWiring",
+		"TestComputeProviderAllocatableLifecycleVerbCoupling",
 		"TestComputeProviderSDKAndMockPortability",
+		"TestComputeProviderUpstreamContractManifests",
 		"TestIngressAndNetworkProviderPackageScripts",
 		"TestTypeScriptPackagesHaveTsconfigCoverage",
 		"TestRecurringCapabilitiesNotSubmittedByCLI",

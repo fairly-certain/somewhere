@@ -1008,3 +1008,135 @@ func TestSmokeAndTargetedRunPairedShellTests(t *testing.T) {
 		}
 	}
 }
+
+// Targeted schedules mock conformance (test/conform.ts) for changed TypeScript compute providers
+// that have a mock server fixture (test/mock-*.ts) — and all such providers when
+// sdk/ts/provider-sdk/ changes — after building sw-conform and sw-broker, while smoke never runs
+// test/conform.ts, live-runtime conform harnesses (boxlite, podman) are excluded, and any future
+// provider with test/conform.ts but NO test/mock-*.ts is skipped in targeted.
+func TestTargetedRunsTSComputeProviderConformNotSmoke(t *testing.T) {
+	existingFiles := map[string]bool{
+		"bun.lock": true,
+		"providers/compute/freestyle/tsconfig.json":              true,
+		"providers/compute/freestyle/test/conform.ts":            true,
+		"providers/compute/freestyle/test/mock-freestyle.ts":     true,
+		"providers/compute/blaxel/test/conform.ts":               true,
+		"providers/compute/blaxel/test/mock-blaxel.ts":           true,
+		"providers/compute/fly-machines/test/conform.ts":         true,
+		"providers/compute/fly-machines/test/mock-fly.ts":        true,
+		"providers/compute/fly-sprites/test/conform.ts":          true,
+		"providers/compute/fly-sprites/test/mock-fly-sprites.ts": true,
+		"providers/compute/acme/test/conform.ts":                 true,
+		"providers/compute/acme/test/mock-server.ts":             true,
+		"providers/compute/future-live/test/conform.ts":          true,
+		"providers/compute/boxlite/test/conform.ts":              true,
+		"providers/compute/podman/test/conform.ts":               true,
+		"providers/compute/browser-unkernel/tsconfig.json":       true,
+		"sdk/ts/provider-sdk/tsconfig.json":                      true,
+	}
+	dirEntries := map[string][]string{
+		"providers/compute": {
+			"acme", "blaxel", "boxlite", "browser-unkernel", "fly-machines", "fly-sprites", "freestyle", "future-live", "podman",
+		},
+		"providers/compute/acme/test":        {"conform.ts", "mock-server.ts"},
+		"providers/compute/future-live/test": {"conform.ts", "provider.test.ts"},
+	}
+	readDir := func(dir string) ([]string, error) {
+		names, ok := dirEntries[dir]
+		if !ok {
+			return nil, os.ErrNotExist
+		}
+		return names, nil
+	}
+	planFor := func(tier Tier, bun, cargoTargetDir string, changed ...string) Plan {
+		return Choose(tier, Inputs{
+			Base:           "origin/main",
+			Changed:        changed,
+			Exists:         func(p string) bool { return existingFiles[p] },
+			ReadDir:        readDir,
+			CargoTargetDir: cargoTargetDir,
+			GOOS:           "linux",
+			Tools:          Tools{GolangciLint: "v2", Typos: "1", AstGrep: "0.51.1", Shellcheck: true, Bun: bun},
+		})
+	}
+
+	// Changing providers/compute/freestyle/src/provider.ts schedules conform.ts in targeted, not smoke.
+	smoke := planFor(Smoke, "bun", "", "providers/compute/freestyle/src/provider.ts")
+	hasNot(t, smoke, "providers/compute/freestyle/test/conform.ts", "sw-conform")
+
+	targeted := planFor(Targeted, "bun", "", "providers/compute/freestyle/src/provider.ts")
+	has(t, targeted,
+		"cargo build --locked -p sw-conform -p sw-broker --bins",
+		"TMPDIR=/tmp SOMEWHERE_CONFORM=target/debug/sw-conform SOMEWHERE_BROKER=target/debug/sw-broker bun providers/compute/freestyle/test/conform.ts",
+	)
+	hasNot(t, targeted, "providers/compute/blaxel/test/conform.ts", "providers/compute/boxlite/test/conform.ts")
+	if !PlanNeedsRustPreflight(targeted.Steps) {
+		t.Errorf("targeted plan building sw-conform must require Rust preflight")
+	}
+
+	buildIdx, conformIdx := -1, -1
+	for i, s := range targeted.Steps {
+		cmd := s.Command()
+		if strings.Contains(cmd, "cargo build --locked -p sw-conform -p sw-broker --bins") {
+			buildIdx = i
+			if s.Group != Last || s.Chain != providerConformChain {
+				t.Errorf("sw-conform build step has group=%s chain=%q, want Last/%q", s.Group, s.Chain, providerConformChain)
+			}
+		}
+		if strings.Contains(cmd, "providers/compute/freestyle/test/conform.ts") {
+			conformIdx = i
+			if s.Group != Last || s.Chain != providerConformChain {
+				t.Errorf("freestyle conform step has group=%s chain=%q, want Last/%q", s.Group, s.Chain, providerConformChain)
+			}
+		}
+	}
+	if buildIdx < 0 || conformIdx < 0 || buildIdx >= conformIdx {
+		t.Fatalf("expected sw-conform build before freestyle/test/conform.ts (build=%d, conform=%d): %v", buildIdx, conformIdx, commands(targeted))
+	}
+
+	// Custom CargoTargetDir sets both SOMEWHERE_CONFORM and SOMEWHERE_BROKER under that target dir.
+	customTarget := planFor(Targeted, "bun", "/var/cache/cargo-target/", "providers/compute/fly-machines/src/provider.ts")
+	has(t, customTarget,
+		"cargo build --locked -p sw-conform -p sw-broker --bins",
+		"TMPDIR=/tmp SOMEWHERE_CONFORM=/var/cache/cargo-target/debug/sw-conform SOMEWHERE_BROKER=/var/cache/cargo-target/debug/sw-broker bun providers/compute/fly-machines/test/conform.ts",
+	)
+
+	// Changing sdk/ts/provider-sdk/ fans out to every non-live mock conform provider (including
+	// providers discovered via test/mock-*.ts) in targeted, not smoke, and skips any provider
+	// with test/conform.ts but no test/mock-*.ts.
+	sdkSmoke := planFor(Smoke, "bun", "", "sdk/ts/provider-sdk/src/index.ts")
+	hasNot(t, sdkSmoke, "test/conform.ts", "sw-conform")
+
+	sdkTargeted := planFor(Targeted, "bun", "", "sdk/ts/provider-sdk/src/index.ts")
+	has(t, sdkTargeted,
+		"cargo build --locked -p sw-conform -p sw-broker --bins",
+		"TMPDIR=/tmp SOMEWHERE_CONFORM=target/debug/sw-conform SOMEWHERE_BROKER=target/debug/sw-broker bun providers/compute/acme/test/conform.ts",
+		"TMPDIR=/tmp SOMEWHERE_CONFORM=target/debug/sw-conform SOMEWHERE_BROKER=target/debug/sw-broker bun providers/compute/blaxel/test/conform.ts",
+		"TMPDIR=/tmp SOMEWHERE_CONFORM=target/debug/sw-conform SOMEWHERE_BROKER=target/debug/sw-broker bun providers/compute/fly-machines/test/conform.ts",
+		"TMPDIR=/tmp SOMEWHERE_CONFORM=target/debug/sw-conform SOMEWHERE_BROKER=target/debug/sw-broker bun providers/compute/fly-sprites/test/conform.ts",
+		"TMPDIR=/tmp SOMEWHERE_CONFORM=target/debug/sw-conform SOMEWHERE_BROKER=target/debug/sw-broker bun providers/compute/freestyle/test/conform.ts",
+	)
+	hasNot(t, sdkTargeted,
+		"providers/compute/boxlite/test/conform.ts",
+		"providers/compute/podman/test/conform.ts",
+		"providers/compute/future-live/test/conform.ts",
+		"providers/compute/browser-unkernel/test/conform.ts",
+	)
+
+	// Live-runtime providers (boxlite, podman), any future provider with test/conform.ts but
+	// no test/mock-*.ts (future-live), and providers without test/conform.ts do not schedule sw-conform.
+	for _, changed := range []string{
+		"providers/compute/boxlite/src/provider.ts",
+		"providers/compute/podman/src/provider.ts",
+		"providers/compute/future-live/src/provider.ts",
+		"providers/compute/browser-unkernel/src/provider.ts",
+	} {
+		p := planFor(Targeted, "bun", "", changed)
+		hasNot(t, p, "test/conform.ts", "sw-conform")
+	}
+
+	// Without bun installed, targeted skips conform.ts and reports why.
+	noBun := planFor(Targeted, "", "", "providers/compute/freestyle/src/provider.ts")
+	hasNot(t, noBun, "test/conform.ts", "sw-conform")
+	said(t, noBun, "Provider conform: freestyle changed, but bun is not installed; skipping test/conform.ts")
+}
