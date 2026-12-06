@@ -367,8 +367,18 @@ struct Model {
     next_op_seq: u128,
 }
 
+fn check_eq<T: PartialEq + std::fmt::Debug>(
+    actual: T,
+    expected: T,
+    ctx: &str,
+) -> Result<(), String> {
+    if actual != expected {
+        return Err(format!("{ctx}: {actual:?} != {expected:?}"));
+    }
+    Ok(())
+}
+
 fn check_step(modules: &Modules, model: &Model, work_dir: &Path) -> Result<(), String> {
-    // 1. Live running processes match model exactly (context isolation).
     let actual_running: BTreeMap<(String, ContextId), (Digest<BundleKind>, OperationId)> = {
         let offered = modules.offered_read();
         let running = modules
@@ -383,11 +393,10 @@ fn check_step(modules: &Modules, model: &Model, work_dir: &Path) -> Result<(), S
                     .map(|o| o.manifest.id().to_owned())
                     .expect("running digest must be offered");
                 let ctx = k.context.clone().expect("context-isolated key");
-                let start = match r {
-                    Running::Process(p) => p.start,
-                    Running::Compiled { .. } => panic!("unexpected compiled entry"),
+                let Running::Process(p) = r else {
+                    panic!("unexpected compiled entry");
                 };
-                ((bundle, ctx), (k.digest, start))
+                ((bundle, ctx), (k.digest, p.start))
             })
             .collect()
     };
@@ -396,50 +405,29 @@ fn check_step(modules: &Modules, model: &Model, work_dir: &Path) -> Result<(), S
         .iter()
         .map(|((b, c), v)| ((b.id().to_owned(), c.context_id()), *v))
         .collect();
-    if actual_running != expected_running {
-        return Err(format!(
-            "running mismatch:\n  actual={actual_running:?}\n  expected={expected_running:?}"
-        ));
-    }
+    check_eq(actual_running, expected_running, "running")?;
+    check_eq(
+        &load_context_generations(work_dir),
+        &model.generations,
+        "disk snapshot",
+    )?;
 
-    // 2. Live context_generations and on-disk snapshot match model.generations.
-    let disk_snapshot = load_context_generations(work_dir);
-    if disk_snapshot != model.generations {
-        return Err(format!(
-            "disk snapshot mismatch:\n  disk={disk_snapshot:?}\n  expected={:?}",
-            model.generations
-        ));
-    }
     for bundle in BundleChoice::ALL {
         for ctx in CtxChoice::ALL {
             let cid = ctx.context_id();
             let live = modules.context_generation(bundle.id(), &cid);
             let expected = model
                 .generations
-                .get(&(bundle.id().to_owned(), cid.clone()))
+                .get(&(bundle.id().to_owned(), cid))
                 .copied();
-            if live != expected {
-                return Err(format!(
-                    "live context_generation({}, {}) mismatch: {live:?} != {expected:?}",
-                    bundle.id(),
-                    cid
-                ));
-            }
+            check_eq(live, expected, "live context_generation")?;
         }
+        check_eq(
+            modules.is_upgrading_bundle(bundle.id()),
+            model.upgrading.contains_key(&bundle),
+            "is_upgrading_bundle",
+        )?;
     }
-
-    // 3. Upgrade guard state matches model.upgrading.
-    for bundle in BundleChoice::ALL {
-        let actual_upgrading = modules.is_upgrading_bundle(bundle.id());
-        let expected_upgrading = model.upgrading.contains_key(&bundle);
-        if actual_upgrading != expected_upgrading {
-            return Err(format!(
-                "is_upgrading_bundle({}) mismatch: {actual_upgrading} != {expected_upgrading}",
-                bundle.id()
-            ));
-        }
-    }
-
     Ok(())
 }
 
@@ -487,29 +475,17 @@ async fn run_trace(cmds: &[Cmd], shared: &SharedBundles) -> Result<(), String> {
                         .modules
                         .start_with_reload(inst.generation, offer, op, &cid, None, false)
                         .await
-                        .map_err(|e| {
-                            format!(
-                                "already-running ProcessKey must return idempotent success: {e:?}"
-                            )
-                        })?;
-                    if started_digest != inst.generation {
-                        return Err(format!(
-                            "started_digest {started_digest} != {}",
-                            inst.generation
-                        ));
-                    }
+                        .map_err(|e| format!("idempotent start_with_reload failed: {e:?}"))?;
+                    check_eq(started_digest, inst.generation, "started_digest")?;
                 } else {
                     let guard_res = fixture.modules.guard_provider_start(&inst, &cid);
 
                     if model.upgrading.contains_key(&bundle) {
                         let err = guard_res
                             .err()
-                            .ok_or_else(|| "start while UpgradeGuard held must fail".to_owned())?;
-                        if err.reason != reason::SW_MODULE_STATE {
-                            return Err(format!("expected SW_MODULE_STATE, got {}", err.reason));
-                        }
+                            .ok_or("start while UpgradeGuard held must fail")?;
+                        check_eq(err.reason, reason::SW_MODULE_STATE, "start upgrade guard")?;
 
-                        // Even direct `commit_installed` must refuse while UpgradeGuard is held.
                         model.next_op_seq += 1;
                         let op = OperationId::from_parts(SystemClock.now(), model.next_op_seq);
                         let proc_stub = Process::test_stub(op, fixture.work_dir.join("noop"));
@@ -524,15 +500,12 @@ async fn run_trace(cmds: &[Cmd], shared: &SharedBundles) -> Result<(), String> {
                             .modules
                             .commit_installed(key, &offer, proc_stub, None)
                             .err()
-                            .ok_or_else(|| {
-                                "commit_installed while UpgradeGuard held must fail".to_owned()
-                            })?;
-                        if commit_err.reason != reason::SW_MODULE_STATE {
-                            return Err(format!(
-                                "expected SW_MODULE_STATE on commit_installed, got {}",
-                                commit_err.reason
-                            ));
-                        }
+                            .ok_or("commit_installed while UpgradeGuard held must fail")?;
+                        check_eq(
+                            commit_err.reason,
+                            reason::SW_MODULE_STATE,
+                            "commit_installed guard",
+                        )?;
                     } else {
                         guard_res.map_err(|e| format!("unexpected start refusal: {e:?}"))?;
                         if !model.running.contains_key(&(bundle, ctx)) {
@@ -551,11 +524,7 @@ async fn run_trace(cmds: &[Cmd], shared: &SharedBundles) -> Result<(), String> {
                                 .modules
                                 .commit_installed(key, &offer, proc_stub, None)
                                 .map_err(|e| format!("commit_installed failed: {e:?}"))?;
-                            if !committed {
-                                return Err(
-                                    "expected commit_installed to insert new process".into()
-                                );
-                            }
+                            check_eq(committed, true, "commit_installed inserted")?;
                             model.running.insert((bundle, ctx), (inst.generation, op));
                             model
                                 .generations
@@ -571,11 +540,12 @@ async fn run_trace(cmds: &[Cmd], shared: &SharedBundles) -> Result<(), String> {
                 model.generations.remove(&(bundle.id().to_owned(), cid));
                 let any_sibling = CtxChoice::ALL
                     .iter()
-                    .any(|other| model.running.contains_key(&(bundle, *other)));
-                let expected_state = if any_sibling { "ready" } else { "stopped" };
-                if state != expected_state {
-                    return Err(format!("stop_in_context state {state} != {expected_state}"));
-                }
+                    .any(|c| model.running.contains_key(&(bundle, *c)));
+                check_eq(
+                    state,
+                    if any_sibling { "ready" } else { "stopped" },
+                    "stop_in_context",
+                )?;
             }
             Cmd::ReleaseStartInContext {
                 bundle,
