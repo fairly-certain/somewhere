@@ -124,11 +124,25 @@ pub(crate) fn cleanup_offload(cancelled: &Cancelled<'_>) -> Cleanup {
     };
     let reserve_op = reserve.operation.to_string();
     let Some(done) = outcome_of(cancelled.children, CLEANUP_KEY) else {
-        // If normal-path placement release (`KEY_CLEANUP`) already succeeded before cancellation,
-        // the placement is already released; otherwise (including when normal-path `KEY_CLEANUP`
-        // failed or was cancelled) dispatch teardown under `CLEANUP_KEY`.
-        if let Some(normal_rel) = outcome_of(cancelled.children, KEY_CLEANUP)
-            .filter(|c| c.state == TerminalKind::Succeeded)
+        let expected =
+            ephemeral_machines_from_outcomes(&args, cancelled.children, &instance, &reserve_op);
+        let del_keys = cleanup_machine_keys(expected.len());
+        let eph_machines: Vec<String> = del_keys
+            .iter()
+            .zip(expected)
+            .filter(|(k, _)| {
+                !outcome_of(cancelled.children, k)
+                    .is_some_and(|c| c.state == TerminalKind::Succeeded)
+            })
+            .map(|(_, m)| m)
+            .collect();
+        // If normal-path placement release (`KEY_CLEANUP`) already succeeded AND every shard
+        // sandbox delete succeeded, nothing remains to tear down; if any shard delete failed
+        // or never ran before release settled, still dispatch `offload.cleanup.v1` so no
+        // billable sandbox is left running.
+        if eph_machines.is_empty()
+            && let Some(normal_rel) = outcome_of(cancelled.children, KEY_CLEANUP)
+                .filter(|c| c.state == TerminalKind::Succeeded)
         {
             let mut output = Map::new();
             output.insert("decision".into(), json!("cancelled"));
@@ -146,18 +160,6 @@ pub(crate) fn cleanup_offload(cancelled: &Cancelled<'_>) -> Cleanup {
                 ),
             };
         }
-        let expected =
-            ephemeral_machines_from_outcomes(&args, cancelled.children, &instance, &reserve_op);
-        let del_keys = cleanup_machine_keys(expected.len());
-        let eph_machines: Vec<String> = del_keys
-            .iter()
-            .zip(expected)
-            .filter(|(k, _)| {
-                !outcome_of(cancelled.children, k)
-                    .is_some_and(|c| c.state == TerminalKind::Succeeded)
-            })
-            .map(|(_, m)| m)
-            .collect();
         // `offload.cleanup.v1` admits only this reservation's sandboxes. Arguments it would
         // refuse must not strand the reservation, so they fall through to the release alone.
         let teardown = json!(OffloadCleanupArguments {
