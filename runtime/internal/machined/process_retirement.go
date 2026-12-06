@@ -114,12 +114,6 @@ func (r *Registry) reserveProcessRetirement(ctx context.Context, reservation, re
 	if err != nil || held.Stage != "held" || !importIDPattern.MatchString(request) {
 		return item, held, errors.Join(ErrMachineDestruction, err)
 	}
-	if err := r.cancelledDestructionStage(ctx, held, request, actor); err != nil {
-		return item, held, err
-	}
-	if cancellation, err := r.machineRestoreCancellation(ctx, held.Machine.ID); err != nil || cancellation != nil && cancellation.Force != force {
-		return item, held, ErrRestoreCancellation
-	}
 	transferred, err := r.stateRetirement(ctx, held.Machine.ID)
 	if err != nil {
 		return item, held, err

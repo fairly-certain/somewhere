@@ -602,23 +602,6 @@ func (h *diskHostDouble) InspectStorageLayout(_ context.Context, _ StoragePool, 
 	return h.storageInspectionError
 }
 
-func (*diskHostDouble) PrepareExportSource(context.Context, StoragePool, PortableExport, int) (checkpointReaderState, error) {
-	return checkpointReaderState{}, errors.New("use the file-backed export host for export tests")
-}
-func (*diskHostDouble) CopyExportVolume(context.Context, StoragePool, PortableExport, int, *os.File) (RootCopyEvidence, error) {
-	return RootCopyEvidence{}, errors.New("use the file-backed export host for export tests")
-}
-func (*diskHostDouble) CleanupExportSource(context.Context, StoragePool, PortableExport, int) error {
-	return errors.New("use the file-backed export host for export tests")
-}
-
-func (h *diskHostDouble) CopyPortableRoot(context.Context, StoragePool, diskOrigin, RootDisk, *os.File, string) (RootCopyEvidence, error) {
-	return RootCopyEvidence{}, errors.New("portable root source not configured")
-}
-func (h *diskHostDouble) PortableRootAllocated(context.Context, StoragePool, diskOrigin, RootDisk) (uint64, error) {
-	return 0, nil
-}
-
 func (h *diskHostDouble) ReviewStorageCleanup(_ context.Context, p StorageCleanupPlan) ([]StorageCleanupObject, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -738,13 +721,6 @@ func (h *diskHostDouble) VerifyStorageGeneration(_ context.Context, _ StoragePoo
 		}
 	}
 	return h.interrupt("saved-disks")
-}
-
-func (h *diskHostDouble) CopyPortableData(_ context.Context, _ StoragePool, _ DataVolume, _ *os.File, _ string) (RootCopyEvidence, error) {
-	return RootCopyEvidence{}, errors.New("portable data copying is not configured in this fixture")
-}
-func (h *diskHostDouble) PortableDataAllocated(_ context.Context, _ StoragePool, _ DataVolume) (uint64, error) {
-	return 0, nil
 }
 
 func (h *diskHostDouble) InspectCleanData(_ context.Context, _ StoragePool, v DataVolume) (CleanRoot, error) {

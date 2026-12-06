@@ -197,9 +197,6 @@ func (r *Registry) reserveFileCleanup(ctx context.Context, retirement, request s
 	if err != nil || held.Stage != "held" || held.Machine.ID != processes.MachineID {
 		return item, nil, errors.Join(ErrMachineDestruction, err)
 	}
-	if err := r.cancelledDestructionStage(ctx, held, request, actor); err != nil {
-		return item, nil, err
-	}
 	proofIDs := []string{}
 	for _, proof := range processes.Proofs {
 		proofIDs = append(proofIDs, proof.AttemptID)

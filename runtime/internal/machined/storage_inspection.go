@@ -12,17 +12,6 @@ type storageInspection struct {
 
 func (r *Registry) inspectStorageLayout(ctx context.Context, store StoragePool, storage PersistentStorage) error {
 	inspection := storageInspection{Storage: storage}
-	exports, err := r.PortableExports(ctx)
-	if err != nil {
-		return err
-	}
-	for _, item := range exports {
-		if item.sourceMachine().ID == storage.MachineID {
-			for i := range item.Storage.Volumes {
-				inspection.Readers = append(inspection.Readers, exportReader(item, i))
-			}
-		}
-	}
 	restores, err := r.RootRestores(ctx)
 	if err != nil {
 		return err

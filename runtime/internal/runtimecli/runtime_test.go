@@ -26,8 +26,8 @@ func TestRuntimeRootMountsMachinedAndRuntimeCommands(t *testing.T) {
 		}
 	}
 	walk(root, "")
-	if len(paths) < 190 {
-		t.Fatalf("expected >=190 runtime commands in sw-machined, got %d", len(paths))
+	if len(paths) < 170 {
+		t.Fatalf("expected >=170 runtime commands in sw-machined, got %d", len(paths))
 	}
 	set := make(map[string]bool, len(paths))
 	for _, p := range paths {
@@ -44,8 +44,6 @@ func TestRuntimeRootMountsMachinedAndRuntimeCommands(t *testing.T) {
 		"host runtime status",
 		"host runtime release-info",
 		"host runtime install",
-		"machine conversion ledger",
-		"machine conversion copy-backup",
 	} {
 		if !set[required] {
 			t.Errorf("sw-machined is missing required command %q", required)

@@ -44,7 +44,6 @@ func TestThinCLIImportBoundary(t *testing.T) {
 		"internal/onboarding":            "Host onboarding execution goes through forged (Phase 2A)",
 		"internal/providers/apple":       "Compute providers belong in forged/sw-machined (Phase 2A)",
 		"internal/providers/firecracker": "Compute providers belong in forged/sw-machined (Phase 2A)",
-		"internal/runtimebackup":         "Runtime backup belongs in sw-machined (P5)",
 		"internal/runtimecli":            "Standalone host runtime CLI belongs in sw-machined (Phase 2A)",
 		"internal/runtimeimage":          "Runtime images belong in sw-machined (P5)",
 		"internal/runtimevmm":            "Runtime VMM belongs in sw-machined (P5)",

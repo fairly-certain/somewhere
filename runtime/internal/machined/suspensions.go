@@ -452,9 +452,6 @@ func (r *Registry) preparationBusy(ctx context.Context, machine string) error {
 	if err := r.captureRestoreBusy(ctx, machine); err != nil {
 		return err
 	}
-	if err := r.restoreMachineCancellationBusy(ctx, machine); err != nil {
-		return err
-	}
 	if err := r.destructionBusy(ctx, machine); err != nil {
 		return err
 	}

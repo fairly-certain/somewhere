@@ -135,9 +135,6 @@ func (r *Registry) requireErasedMachineResources(ctx context.Context, storage Ma
 	return r.diskHost.InspectStorageCleanupAbsent(ctx, storage.Plan)
 }
 func (r *Registry) reserveAccountCleanup(ctx context.Context, storageID, request string, actor uint32, held MachineDestructionReservation) (MachineAccountCleanup, error) {
-	if err := r.cancelledDestructionStage(ctx, held, request, actor); err != nil {
-		return MachineAccountCleanup{}, err
-	}
 	var item MachineAccountCleanup
 	if !importIDPattern.MatchString(request) {
 		return item, ErrMachineDestruction

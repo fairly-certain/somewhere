@@ -242,14 +242,11 @@ func TestCompleteBuilderCaptureUnixRetainsEverySnapshotAndCertificateAcrossRecov
 	if _, err := client.CloneDiskGeneration(t.Context(), GenerationCloneRequest{RequestID: strings.Repeat("d", 32), GenerationID: original.ID, Name: "unreviewed-builder-clone", CPUs: 3, MemoryMiB: 768}); err == nil {
 		t.Fatal("standalone clone consumed sealed application data")
 	}
-	if _, err := client.ExportDiskGeneration(t.Context(), original.ID, strings.Repeat("e", 32)); err == nil {
-		t.Fatal("standalone export consumed sealed application data")
-	}
 	if _, err := r.PrepareBaseGeneration(t.Context(), BaseGenerationRequest{RequestID: strings.Repeat("f", 32), CaptureID: seal.ID}, uint32(os.Geteuid())); err == nil {
 		t.Fatal("complete capture became a root-only base candidate")
 	}
 	var created int
-	if err := r.db.QueryRowContext(t.Context(), "SELECT (SELECT count(*) FROM root_checkpoints)+(SELECT count(*) FROM generation_clones)+(SELECT count(*) FROM portable_exports)+(SELECT count(*) FROM base_generations)").Scan(&created); err != nil || created != 0 {
+	if err := r.db.QueryRowContext(t.Context(), "SELECT (SELECT count(*) FROM root_checkpoints)+(SELECT count(*) FROM generation_clones)+(SELECT count(*) FROM base_generations)").Scan(&created); err != nil || created != 0 {
 		t.Fatal("refused standalone use left partial resources", created, err)
 	}
 	// Passive evidence checks must not touch native storage.

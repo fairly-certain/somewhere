@@ -156,10 +156,6 @@ LISTS = {
     "machine-memory-cleanups": {"ready"},
     "generation-retirements": {"ready", "cancelled"},
     "artifacts/imports": {"complete", "failed"},
-    "portable-exports": {"ready"},
-    "portable-imports": {"ready"},
-    "portable-restores": {"ready"},
-    "portable-restore-cancellations": {"ready"},
     "captures": {"ready", "retired"},
     "capture-restores": {"ready"},
 }
@@ -326,8 +322,8 @@ check_in_flight() { # READ: first or second
   api /v1/generation-clones >"$work/generation-clones.json" || { echo 'refused: the generation clones do not answer' >&2; return 3; }
   for name in root-checkpoints root-restores machine-suspensions machine-resumes machine-process-retirements \
     machine-file-cleanups machine-network-cleanups machine-storage-cleanups machine-account-cleanups \
-    machine-memory-cleanups generation-retirements artifacts/imports portable-exports portable-imports \
-    portable-restores portable-restore-cancellations captures capture-restores; do
+    machine-memory-cleanups generation-retirements artifacts/imports \
+    captures capture-restores; do
     api "/v1/$name" >"$work/${name//\//-}.json" || { echo "refused: /v1/$name does not answer" >&2; return 3; }
   done
   python3 -I "$work/check.py" in-flight "$work" "$1" "$($apply && echo apply || echo review)" "${accepts[@]}" || return 3

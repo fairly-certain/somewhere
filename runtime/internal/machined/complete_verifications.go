@@ -155,7 +155,7 @@ func (r *Registry) verificationCloneAdmission(ctx context.Context, p BaseVerific
 	if err := r.builderStorageBusy(ctx, c.Machine.ID); err != nil {
 		return err
 	}
-	return r.machineWorkBusyWithCancellation(ctx, c.Machine.ID, "", nil)
+	return r.machineSealAndDestructionBusy(ctx, c.Machine.ID, "")
 }
 
 func (r *Registry) verificationBootStorage(ctx context.Context, p BaseVerificationPlan, c BaseVerificationClone) (*baseverify.Storage, error) {

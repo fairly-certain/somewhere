@@ -157,10 +157,6 @@ func (r *Registry) ReserveMachineDestruction(ctx context.Context, machine, reque
 	if err := r.baseBackingRefusal(ctx, machine); err != nil {
 		return previous, err
 	}
-	cancel, err := r.restorationDestructionPermit(ctx, machine, request, actor)
-	if err != nil {
-		return previous, err
-	}
 	transferred, err := r.retiringState(ctx, machine)
 	if err != nil {
 		return previous, err
@@ -169,7 +165,7 @@ func (r *Registry) ReserveMachineDestruction(ctx context.Context, machine, reque
 		if _, err := r.memoryCleanupResources(ctx, machine); err != nil {
 			return previous, err
 		}
-		if err := r.machineWorkBusyWithCancellation(ctx, machine, "", cancel); err != nil {
+		if err := r.machineSealAndDestructionBusy(ctx, machine, ""); err != nil {
 			return previous, err
 		}
 		// Complete disk-generation intents are frozen below, including partial
@@ -181,10 +177,6 @@ func (r *Registry) ReserveMachineDestruction(ctx context.Context, machine, reque
 	}
 	if r.guestStreams[machine] != 0 {
 		return previous, ErrMachineDestruction
-	}
-	var pending int
-	if err := r.db.QueryRowContext(ctx, "SELECT count(*) FROM portable_exports WHERE machine_id=? AND stage<>'ready'", machine).Scan(&pending); err != nil || pending != 0 {
-		return previous, errors.Join(ErrMachineDestruction, err)
 	}
 	item, err := r.destructionSnapshot(ctx, machine, transferred)
 	if err != nil {
@@ -225,10 +217,10 @@ func (r *Registry) ReserveMachineDestruction(ctx context.Context, machine, reque
 			return item, err
 		}
 	}
-	if err := bindCancellationDestruction(ctx, tx, cancel, item); err != nil {
+	if err := tx.Commit(); err != nil {
 		return item, err
 	}
-	return item, tx.Commit()
+	return item, nil
 }
 
 func (r *Registry) destructionSnapshot(ctx context.Context, machine string, transferred *machineStateRetirement) (MachineDestructionReservation, error) {
@@ -274,7 +266,7 @@ func (r *Registry) destructionSnapshot(ctx context.Context, machine string, tran
 		if r.preparations[attempt.ID] != nil {
 			return item, ErrMachineDestruction
 		}
-		if !launchTerminal(attempt.Stage) && (attempt.Stage != "running" || attempt.Desired != "running") && !r.cancelledRestoreStartingAttempt(ctx, attempt) && !r.generationCloneStartingAttempt(ctx, attempt) && !r.completeVerificationStartingAttempt(ctx, attempt) && !r.builderStorageStartingAttempt(ctx, attempt) {
+		if !launchTerminal(attempt.Stage) && (attempt.Stage != "running" || attempt.Desired != "running") && !r.generationCloneStartingAttempt(ctx, attempt) && !r.completeVerificationStartingAttempt(ctx, attempt) && !r.builderStorageStartingAttempt(ctx, attempt) {
 			if transferred == nil || attempt.ResumeGenerationID != transferred.SuspensionID || attempt.Mode != machineMode {
 				return item, ErrMachineDestruction
 			}
@@ -299,7 +291,7 @@ func (r *Registry) AbandonMachineDestruction(ctx context.Context, id string, act
 		return item, err
 	}
 	var started int
-	if err := r.db.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM machine_process_retirements WHERE reservation_id=?)+(SELECT count(*) FROM machine_state_retirements WHERE reservation_id=?)+(SELECT count(*) FROM portable_restore_cancellations WHERE reservation_id=?)", id, id, id).Scan(&started); err != nil || started != 0 {
+	if err := r.db.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM machine_process_retirements WHERE reservation_id=?)+(SELECT count(*) FROM machine_state_retirements WHERE reservation_id=?)", id, id).Scan(&started); err != nil || started != 0 {
 		return item, errors.Join(ErrMachineDestruction, err)
 	}
 	machine, err := r.Machine(ctx, item.Machine.ID)

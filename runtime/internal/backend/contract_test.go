@@ -34,7 +34,7 @@ func contractCases(t *testing.T) map[string]contractCase {
 	t.Helper()
 	empty := runner.FakeResult{Result: runner.Result{Stdout: []byte(`[]`)}}
 	return map[string]contractCase{
-		backend.Firecracker: {backend: firecracker.New(firecracker.Options{HostAddress: "172.31.240.1"}), emptyInventory: []runner.FakeResult{{Result: runner.Result{Stdout: []byte(`{"machines":[]}`)}}, empty, empty, {Result: runner.Result{Stdout: []byte(`{}`)}}}, reserved: []string{"base"}},
+		backend.Firecracker: {backend: firecracker.New(firecracker.Options{HostAddress: "172.31.240.1"}), emptyInventory: []runner.FakeResult{{Result: runner.Result{Stdout: []byte(`{"machines":[]}`)}}, empty, {Result: runner.Result{Stdout: []byte(`{}`)}}}, reserved: []string{"base"}},
 	}
 }
 

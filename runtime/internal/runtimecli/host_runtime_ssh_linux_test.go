@@ -62,7 +62,7 @@ func TestSSHFixtureProcess(t *testing.T) {
 		}
 		return runner.FakeResult{Result: runner.Result{Stdout: data}}
 	}
-	fake := &runner.Fake{Responses: []runner.FakeResult{encode(f.Observation), encode([]machined.GenerationClone{f.Clone}), encode([]machined.PortableRestore{}), {Result: runner.Result{Stdout: f.Public}}}}
+	fake := &runner.Fake{Responses: []runner.FakeResult{encode(f.Observation), encode([]machined.GenerationClone{f.Clone}), {Result: runner.Result{Stdout: f.Public}}}}
 	root := &cobra.Command{Use: "forge", SilenceErrors: true, SilenceUsage: true}
 	host := &cobra.Command{Use: "host"}
 	runtime := &cobra.Command{Use: "runtime"}

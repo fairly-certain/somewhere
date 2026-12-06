@@ -62,50 +62,6 @@ func inspectCleanupFile(ctx context.Context, root *os.Root, name string, mount u
 	return inspectCleanupFileLimit(ctx, root, name, mount, 256<<20+1)
 }
 
-func inspectCleanupFileLimit(ctx context.Context, root *os.Root, name string, mount uint64, maximum int64) (CleanupFileIdentity, error) {
-	return inspectCleanupFileCached(ctx, root, name, mount, maximum, nil)
-}
-
-type cleanupContentNode struct{ mount, device, inode uint64 }
-type cleanupContentHash struct {
-	stamp  unix.Stat_t
-	sha256 string
-	file   *os.File
-}
-type cleanupContentCache map[cleanupContentNode]cleanupContentHash
-
-func newCleanupContentCache() cleanupContentCache { return make(cleanupContentCache) }
-
-func (c cleanupContentCache) close() {
-	for key, entry := range c {
-		_ = entry.file.Close()
-		delete(c, key)
-	}
-}
-
-func (c cleanupContentCache) check() error {
-	for _, entry := range c {
-		lease, err := unix.FcntlInt(entry.file.Fd(), unix.F_GETLEASE, 0)
-		if err != nil || lease != unix.F_RDLCK {
-			return ErrMachineDestruction
-		}
-	}
-	return nil
-}
-
-func retainCleanupReadLease(file *os.File) bool {
-	if _, err := unix.FcntlInt(file.Fd(), unix.F_SETLEASE, unix.F_RDLCK); err != nil {
-		return false
-	}
-	// Poll the kernel lease before each reuse and deletion. Clearing this
-	// descriptor's signal owner avoids process-wide SIGIO handling.
-	if _, err := unix.FcntlInt(file.Fd(), unix.F_SETOWN, 0); err != nil {
-		_, _ = unix.FcntlInt(file.Fd(), unix.F_SETLEASE, unix.F_UNLCK)
-		return false
-	}
-	return true
-}
-
 func cleanupContentStamp(stat unix.Stat_t) unix.Stat_t {
 	// Reading content can change atime. Ownership, links, size, mtime and
 	// ctime must still match, including writes that restore the old mtime.
@@ -113,7 +69,7 @@ func cleanupContentStamp(stat unix.Stat_t) unix.Stat_t {
 	return stat
 }
 
-func inspectCleanupFileCached(ctx context.Context, root *os.Root, name string, mount uint64, maximum int64, cache cleanupContentCache) (CleanupFileIdentity, error) {
+func inspectCleanupFileLimit(ctx context.Context, root *os.Root, name string, mount uint64, maximum int64) (CleanupFileIdentity, error) {
 	var item CleanupFileIdentity
 	file, err := root.OpenFile(name, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -143,12 +99,7 @@ func inspectCleanupFileCached(ctx context.Context, root *os.Root, name string, m
 		if err != nil {
 			return item, err
 		}
-		retainedFD := false
-		defer func() {
-			if !retainedFD {
-				_ = content.Close()
-			}
-		}()
+		defer func() { _ = content.Close() }()
 		var opened unix.Stat_t
 		if err := unix.Fstat(int(content.Fd()), &opened); err != nil {
 			return item, err
@@ -157,20 +108,7 @@ func inspectCleanupFileCached(ctx context.Context, root *os.Root, name string, m
 		if err != nil || openedMount != mount || opened != stat {
 			return item, errors.Join(ErrMachineDestruction, err)
 		}
-		key := cleanupContentNode{mount: mount, device: stat.Dev, inode: stat.Ino}
 		stamp := cleanupContentStamp(stat)
-		retained, cached := cache[key]
-		if cached {
-			lease, err := unix.FcntlInt(retained.file.Fd(), unix.F_GETLEASE, 0)
-			if err != nil || lease != unix.F_RDLCK {
-				return item, ErrMachineDestruction
-			}
-			if retained.stamp == stamp {
-				item.SHA256 = retained.sha256
-				return item, validateCleanupFile(item)
-			}
-		}
-		leased := cache != nil && !cached && len(cache) < 64 && retainCleanupReadLease(content)
 		hash := sha256.New()
 		size, err := io.Copy(hash, launchReader{ctx, content})
 		if err != nil || size != stat.Size {
@@ -181,13 +119,6 @@ func inspectCleanupFileCached(ctx context.Context, root *os.Root, name string, m
 			return item, errors.Join(ErrMachineDestruction, err)
 		}
 		item.SHA256 = hex.EncodeToString(hash.Sum(nil))
-		if cached {
-			retained.stamp, retained.sha256 = stamp, item.SHA256
-			cache[key] = retained
-		} else if leased {
-			cache[key] = cleanupContentHash{stamp: stamp, sha256: item.SHA256, file: content}
-			retainedFD = true
-		}
 	}
 	return item, validateCleanupFile(item)
 }
@@ -441,10 +372,6 @@ func removeCleanupFile(ctx context.Context, root *os.Root, mount uint64, entry C
 }
 
 func removeCleanupFileLimit(ctx context.Context, root *os.Root, mount uint64, entry CleanupFileIdentity, maximum int64) error {
-	return removeCleanupFileCached(ctx, root, mount, entry, maximum, nil)
-}
-
-func removeCleanupFileCached(ctx context.Context, root *os.Root, mount uint64, entry CleanupFileIdentity, maximum int64, cache cleanupContentCache) error {
 	current, err := inspectCleanupFileLimit(ctx, root, entry.Path, mount, maximum)
 	if errors.Is(err, os.ErrNotExist) {
 		return syncCleanupParent(ctx, root, mount, entry.Path)
@@ -455,16 +382,8 @@ func removeCleanupFileCached(ctx context.Context, root *os.Root, mount uint64, e
 	if !sameCleanupFile(current, entry) {
 		return ErrMachineDestruction
 	}
-	if err := cache.check(); err != nil {
-		return err
-	}
 	if err := root.Remove(entry.Path); err != nil {
 		return err
-	}
-	key := cleanupContentNode{mount: mount, device: entry.Device, inode: entry.Inode}
-	if retained, ok := cache[key]; ok {
-		_ = retained.file.Close()
-		delete(cache, key)
 	}
 	return syncCleanupParent(ctx, root, mount, entry.Path)
 }

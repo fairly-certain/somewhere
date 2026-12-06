@@ -12,8 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/fairly-certain/somewhere/runtime/internal/conversion"
 )
 
 const (
@@ -38,7 +36,7 @@ type Status struct {
 // ReleaseStatus describes this executable, without opening a registry or host resources.
 // It declares available source capabilities, not native qualification.
 func ReleaseStatus() Status {
-	return Status{Protocol: ProtocolVersion, RegistrySchema: registryVersion, Capabilities: []string{"conversion-ledger", "volume-snapshot-inventory", artifactCapability, vmmCapability, machineCapability, baseBuilderCapability, builderStorageCapability, completeBuilderPreparationCapability, destructionReservationCapability, processRetirementCapability, fileCleanupCapability, networkCleanupCapability, storageCleanupCapability, accountCleanupCapability, machineRetirementCapability, machineDestructionCapability, suspensionCapability, resumeCapability, resumeClockCapability, resumeNetworkCapability, memoryCleanupCapability, stateRetirementCapability, launchHistoryCapability, machineLaunchHistoryCapability, builderSealCapability, builderPreparationCapability, applicationPreparationCapability, baseVerificationCapability, baseInspectionCapability, baseProbeCapability, builderCaptureCapability, completeBuilderCaptureCapability, BaseDataWriterFenceCapability, baseGenerationCapability, completeCandidateCapability, completeVerificationCapability, baseCampaignCapability, LocalGateCapability, basePublicationCapability, publishedCloneCapability, publicBuildCapability, ExternalBasePackCapability, publicDataCapability, publicSealingCapability, reusableImageCapability, guestIdentityCapability, storageCapability, diskCapability, dataVolumeCapability, storageLayoutCapability, singleRootLayoutCapability, storageDeviceIdentityCapability, storageLayoutReviewCapability, diskGenerationCapability, generationLivenessCapability, generationRetirementCapability, generationCloneCapability, multiDiskLifecycleCapability, rootCheckpointCapability, rootRestoreCapability, portableExportCapability, portableGenerationExportCapability, portableImportCapability, portableStorageCapability, portableRestoreCapability, portableCompleteRestoreCapability, applicationRestoreCapability, restoreCancellationCapability, identityCapability, launchReviewCapability, lifecycleCapability, guestExecutionCapability, networkCapability, networkCarrierCapability, networkServicesCapability, networkFirewallCapability, networkedCanaryCapability, networkResolverCapability, coldMachineCapability, machineObservationCapability, machineObservationFilterCapability, bootLogCapability, exitStatusCapability, captureCapability, brokerChannelCapability}}
+	return Status{Protocol: ProtocolVersion, RegistrySchema: registryVersion, Capabilities: []string{artifactCapability, vmmCapability, machineCapability, baseBuilderCapability, builderStorageCapability, completeBuilderPreparationCapability, destructionReservationCapability, processRetirementCapability, fileCleanupCapability, networkCleanupCapability, storageCleanupCapability, accountCleanupCapability, machineRetirementCapability, machineDestructionCapability, suspensionCapability, resumeCapability, resumeClockCapability, resumeNetworkCapability, memoryCleanupCapability, stateRetirementCapability, launchHistoryCapability, machineLaunchHistoryCapability, builderSealCapability, builderPreparationCapability, applicationPreparationCapability, baseVerificationCapability, baseInspectionCapability, baseProbeCapability, builderCaptureCapability, completeBuilderCaptureCapability, BaseDataWriterFenceCapability, baseGenerationCapability, completeCandidateCapability, completeVerificationCapability, baseCampaignCapability, LocalGateCapability, basePublicationCapability, publishedCloneCapability, publicBuildCapability, ExternalBasePackCapability, publicDataCapability, publicSealingCapability, reusableImageCapability, guestIdentityCapability, storageCapability, diskCapability, dataVolumeCapability, storageLayoutCapability, singleRootLayoutCapability, storageDeviceIdentityCapability, storageLayoutReviewCapability, diskGenerationCapability, generationLivenessCapability, generationRetirementCapability, generationCloneCapability, multiDiskLifecycleCapability, rootCheckpointCapability, rootRestoreCapability, identityCapability, launchReviewCapability, lifecycleCapability, guestExecutionCapability, networkCapability, networkCarrierCapability, networkServicesCapability, networkFirewallCapability, networkedCanaryCapability, networkResolverCapability, coldMachineCapability, machineObservationCapability, machineObservationFilterCapability, bootLogCapability, exitStatusCapability, captureCapability, brokerChannelCapability}}
 }
 
 type Options struct {
@@ -161,18 +159,6 @@ func (c *Client) Close() { c.http.CloseIdleConnections() }
 func (c *Client) Status(ctx context.Context) (Status, error) {
 	var result Status
 	err := c.request(ctx, http.MethodGet, "/v1/status", nil, &result)
-	return result, err
-}
-
-func (c *Client) RecordInventory(ctx context.Context, inventory conversion.Inventory) (InventoryReceipt, error) {
-	var receipt InventoryReceipt
-	err := c.request(ctx, http.MethodPost, "/v1/conversion/inventories", inventory, &receipt)
-	return receipt, err
-}
-
-func (c *Client) Migrations(ctx context.Context) ([]Migration, error) {
-	var result []Migration
-	err := c.request(ctx, http.MethodGet, "/v1/conversion/migrations", nil, &result)
 	return result, err
 }
 

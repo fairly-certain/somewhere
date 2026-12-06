@@ -82,9 +82,6 @@ func (r *Registry) reserveNetworkCleanup(ctx context.Context, filesID, request s
 	if err != nil || held.Stage != "held" || held.Machine.ID != files.MachineID {
 		return item, files, nil, errors.Join(ErrMachineDestruction, err)
 	}
-	if err := r.cancelledDestructionStage(ctx, held, request, actor); err != nil {
-		return item, files, nil, err
-	}
 
 	attempts, err := r.retirementAttempts(ctx, held)
 	if err != nil {

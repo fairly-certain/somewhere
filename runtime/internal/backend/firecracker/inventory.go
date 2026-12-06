@@ -14,7 +14,6 @@ type applicationTarget struct {
 	Instance    backend.Instance
 	Observation machined.MachineObservation
 	Clone       machined.GenerationClone
-	Restore     *machined.PortableRestore
 	Imported    bool
 }
 type applicationInventory struct {
@@ -70,9 +69,6 @@ func (b Backend) inventory(ctx context.Context, r runner.Runner) (applicationInv
 	if err := b.addImportedMachines(observed, &result); err != nil {
 		return applicationInventory{}, err
 	}
-	if err := b.addRestoredMachines(ctx, r, observed, &result); err != nil {
-		return applicationInventory{}, err
-	}
 	sort.Slice(result.Instances, func(i, j int) bool { return result.Instances[i].Name < result.Instances[j].Name })
 	return result, nil
 }
@@ -107,4 +103,11 @@ func (b Backend) List(ctx context.Context, r runner.Runner) ([]backend.Instance,
 		sort.Slice(inventory.Instances, func(i, j int) bool { return inventory.Instances[i].Name < inventory.Instances[j].Name })
 	}
 	return inventory.Instances, nil
+}
+
+func (t applicationTarget) guestIdentity() (string, *machined.RootDisk, *machined.GuestInstanceIdentity) {
+	if t.Imported {
+		return "ready", t.Observation.RootDisk, nil
+	}
+	return t.Clone.Stage, t.Clone.Root, t.Clone.Identity
 }

@@ -13,7 +13,7 @@ import (
 
 func TestArtifactAndDefinitionCommandsDoNotRequireProviderConfiguration(t *testing.T) {
 	t.Parallel()
-	for _, subcommand := range []string{"verify-image", "verify-kernel", "verify-vmm", "persistent-storage", "portable-exports", "review-checkpoint-export", "export-checkpoint", "download-portable-export", "pack-portable-backup", "verify-portable-backup", "unpack-portable-backup", "import-image", "import-kernel", "import-vmm", "artifacts", "imports", "vmm-status", "prepare-vmm", "machines", "define", "storage status", "storage init", "network status", "network init", "network services", "network firewall", "network resolver", "prepare-network", "prepare-disk", "disks", "push-file", "push-directory", "create", "start", "stop", "boot-log"} {
+	for _, subcommand := range []string{"verify-image", "verify-kernel", "verify-vmm", "persistent-storage", "import-image", "import-kernel", "import-vmm", "artifacts", "imports", "vmm-status", "prepare-vmm", "machines", "define", "storage status", "storage init", "network status", "network init", "network services", "network firewall", "network resolver", "prepare-network", "prepare-disk", "disks", "push-file", "push-directory", "create", "start", "stop", "boot-log"} {
 		t.Run(subcommand, func(t *testing.T) {
 			t.Parallel()
 			var stdout, stderr bytes.Buffer
@@ -43,20 +43,8 @@ func TestArtifactAndDefinitionCommandsDoNotRequireProviderConfiguration(t *testi
 				args = append(args, strings.Repeat("a", 32), "--socket", missing)
 			case "define", "create":
 				args = append(args, "canary", "--socket", missing, "--request-id", strings.Repeat("a", 32), "--cpus", "8", "--memory-mib", "12288", "--disk-gib", "50", "--image-sha256", strings.Repeat("b", 64), "--kernel-sha256", strings.Repeat("c", 64), "--vmm-sha256", strings.Repeat("d", 64))
-			case "portable-exports":
-				args = append(args, "--socket", missing)
-			case "persistent-storage", "review-checkpoint-export":
+			case "persistent-storage":
 				args = append(args, strings.Repeat("a", 32), "--socket", missing)
-			case "export-checkpoint":
-				args = append(args, strings.Repeat("a", 32), "--request-id", strings.Repeat("b", 32), "--socket", missing)
-			case "download-portable-export":
-				args = append(args, strings.Repeat("a", 32), filepath.Join(t.TempDir(), "download.forge"), "--socket", missing)
-			case "pack-portable-backup":
-				args = append(args, missing, filepath.Join(t.TempDir(), "backup.forge"))
-			case "verify-portable-backup":
-				args = append(args, missing, "--sha256", strings.Repeat("a", 64))
-			case "unpack-portable-backup":
-				args = append(args, missing, filepath.Join(t.TempDir(), "restore"), "--sha256", strings.Repeat("a", 64))
 			case "prepare-vmm":
 				args = append(args, "--archive", missing, "--directory", filepath.Join(t.TempDir(), "prepared"))
 			default:

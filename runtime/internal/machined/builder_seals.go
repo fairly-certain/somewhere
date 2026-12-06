@@ -108,25 +108,15 @@ func (r *Registry) machineBootBusy(ctx context.Context, id, suspension string) e
 	if err := r.generationCloneBusy(ctx, id); err != nil {
 		return err
 	}
-	return r.machineWorkBusyWithCancellation(ctx, id, suspension, nil)
+	return r.machineSealAndDestructionBusy(ctx, id, suspension)
 }
 
-func (r *Registry) machineWorkBusyWithCancellation(ctx context.Context, id, suspension string, cancel *PortableRestoreCancellation) error {
+func (r *Registry) machineSealAndDestructionBusy(ctx context.Context, id, suspension string) error {
 	if err := r.suspensionBusy(ctx, id, suspension); err != nil {
 		return err
 	}
 	if err := r.destructionBusy(ctx, id); err != nil {
 		return err
-	}
-	if cancel == nil {
-		if err := r.portableRestoreBusy(ctx, id); err != nil {
-			return err
-		}
-	} else {
-		checked, err := r.restorationDestructionPermit(ctx, id, cancel.RequestID, cancel.ActorUID)
-		if err != nil || checked == nil || checked.ID != cancel.ID {
-			return ErrRestoreCancellation
-		}
 	}
 	if err := r.baseVerificationBusy(ctx, id); err != nil {
 		return err

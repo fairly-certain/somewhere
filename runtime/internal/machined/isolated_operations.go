@@ -6,14 +6,15 @@ type portableRestoreKey struct {
 	actor   uint32
 	request string
 }
+
 type portableRestoreOperation struct {
 	done       chan struct{}
 	cancel     context.CancelFunc
 	cancelling bool
 }
 
-// A cancellation interrupts its own active restore, then waits for the owner
-// to retain its last acknowledgement. Other restores retain independent locks.
+// beginPortableRestoreOperation serializes operations sharing an actor/request
+// key and signals active work when a cancellation arrives.
 func (r *Registry) beginPortableRestoreOperation(ctx context.Context, key portableRestoreKey, cancelling bool, cancel context.CancelFunc) (func(), error) {
 	for {
 		if err := ctx.Err(); err != nil {

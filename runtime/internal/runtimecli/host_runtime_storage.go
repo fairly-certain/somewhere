@@ -66,3 +66,30 @@ func newRuntimeStorage(options *globalOptions) *cobra.Command {
 	command.AddCommand(status, initialise)
 	return command
 }
+
+func newRuntimePersistentStorage(options *globalOptions) *cobra.Command {
+	var socket string
+	command := &cobra.Command{
+		Use:         "persistent-storage MACHINE",
+		Short:       "Account for the machine's runtime-managed persistent block devices",
+		Args:        cobra.ExactArgs(1),
+		Annotations: map[string]string{skipConfigAnnotation: "true"},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client := machined.NewClient(socket)
+			defer client.Close()
+			value, err := client.PersistentStorage(cmd.Context(), args[0])
+			if err != nil {
+				return err
+			}
+			if structured(options.format) {
+				return output.Encode(cmd.OutOrStdout(), options.format, value)
+			}
+			if options.format == output.Quiet {
+				return nil
+			}
+			return output.Encode(cmd.OutOrStdout(), output.JSON, value)
+		},
+	}
+	command.Flags().StringVar(&socket, "socket", machined.DefaultSocket, "Local runtime Unix socket")
+	return command
+}

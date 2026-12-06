@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"time"
 
@@ -88,13 +87,6 @@ type diskHost interface {
 	ReviewStorageCleanup(context.Context, StorageCleanupPlan) ([]StorageCleanupObject, error)
 	RemoveStorageCleanup(context.Context, StorageCleanupPlan, []StorageCleanupObject) error
 	InspectStorageCleanupAbsent(context.Context, StorageCleanupPlan) error
-	CopyPortableRoot(context.Context, StoragePool, diskOrigin, RootDisk, *os.File, string) (RootCopyEvidence, error)
-	PortableRootAllocated(context.Context, StoragePool, diskOrigin, RootDisk) (uint64, error)
-	CopyPortableData(context.Context, StoragePool, DataVolume, *os.File, string) (RootCopyEvidence, error)
-	PortableDataAllocated(context.Context, StoragePool, DataVolume) (uint64, error)
-	PrepareExportSource(context.Context, StoragePool, PortableExport, int) (checkpointReaderState, error)
-	CopyExportVolume(context.Context, StoragePool, PortableExport, int, *os.File) (RootCopyEvidence, error)
-	CleanupExportSource(context.Context, StoragePool, PortableExport, int) error
 	InspectStorageLayout(context.Context, StoragePool, storageInspection) error
 	InspectCleanRoot(context.Context, StoragePool, diskOrigin, RootDisk) (CleanRoot, error)
 	CreateTemplate(context.Context, StoragePool, ImageTemplate) (diskVolume, error)
@@ -128,9 +120,6 @@ func (r *Registry) PrepareRootDisk(ctx context.Context, machineID string, actor 
 		return RootDisk{}, err
 	}
 	if err := r.generationCloneBusy(ctx, machineID); err != nil {
-		return RootDisk{}, err
-	}
-	if err := r.portableRestoreBusy(ctx, machineID); err != nil {
 		return RootDisk{}, err
 	}
 	return r.prepareRootDiskLocked(ctx, machineID, actor)
@@ -540,10 +529,6 @@ func (r *Registry) RecoverDiskPreparations(ctx context.Context) error {
 		return err
 	}
 	_, err = r.db.ExecContext(ctx, "UPDATE root_restores SET record=json_set(record,'$.error_code','root-restore-interrupted','$.updated_at',?) WHERE stage NOT IN ('ready','abandoned')", time.Now().UTC().Format(time.RFC3339Nano))
-	if err != nil {
-		return err
-	}
-	_, err = r.db.ExecContext(ctx, "UPDATE portable_exports SET record=json_set(record,'$.error_code','portable-export-interrupted','$.updated_at',?) WHERE stage<>'ready'", time.Now().UTC().Format(time.RFC3339Nano))
 	return err
 }
 

@@ -195,18 +195,12 @@ func (r *Registry) storageCleanupRetention(ctx context.Context, p StorageCleanup
 	if err := r.generationCloneRetention(ctx, p.Machine.ID); err != nil {
 		return err
 	}
-	cancellation, err := r.cancelledRestoreStorageOwner(ctx, p.Machine)
-	if err != nil {
-		return err
-	}
 	var count int
-	err = r.db.QueryRowContext(ctx, `SELECT
+	err := r.db.QueryRowContext(ctx, `SELECT
  (SELECT count(*) FROM builder_seal_reservations s JOIN builder_seal_captures c ON c.reservation_id=s.id WHERE s.machine_id=?) +
  (SELECT count(*) FROM base_generations g JOIN root_checkpoints c ON c.id=g.checkpoint_id WHERE c.machine_id=?) +
  (SELECT count(*) FROM root_restores x WHERE x.machine_id=? OR x.source_checkpoint_id IN (SELECT id FROM root_checkpoints WHERE machine_id=?)) +
- (SELECT count(*) FROM base_verifications WHERE stage<>'abandoned' AND (first_machine_id=? OR second_machine_id=?)) +
- (SELECT count(*) FROM portable_exports WHERE machine_id=? AND stage<>'ready') +
- (SELECT count(*) FROM portable_restores WHERE machine_id=? AND stage<>'ready' AND id<>?)`, p.Machine.ID, p.Machine.ID, p.Machine.ID, p.Machine.ID, p.Machine.ID, p.Machine.ID, p.Machine.ID, p.Machine.ID, cancellation).Scan(&count)
+ (SELECT count(*) FROM base_verifications WHERE stage<>'abandoned' AND (first_machine_id=? OR second_machine_id=?))`, p.Machine.ID, p.Machine.ID, p.Machine.ID, p.Machine.ID, p.Machine.ID, p.Machine.ID).Scan(&count)
 	if err != nil || count != 0 {
 		return errors.Join(ErrMachineDestruction, err)
 	}
@@ -236,9 +230,6 @@ func (r *Registry) storageCleanupParent(ctx context.Context, networkID string) (
 	return network, files, held, attempts, err
 }
 func (r *Registry) reserveStorageCleanup(ctx context.Context, networkID, request string, actor uint32, held MachineDestructionReservation) (MachineStorageCleanup, error) {
-	if err := r.cancelledDestructionStage(ctx, held, request, actor); err != nil {
-		return MachineStorageCleanup{}, err
-	}
 	var item MachineStorageCleanup
 	if !importIDPattern.MatchString(request) {
 		return item, ErrMachineDestruction

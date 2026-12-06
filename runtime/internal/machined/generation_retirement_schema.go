@@ -91,14 +91,12 @@ func (r *Registry) generationRetirementReferences(ctx context.Context, id string
 	if err != nil {
 		return err
 	}
-	exports, clones := map[string]bool{}, map[string]bool{}
+	clones := map[string]bool{}
 	for _, c := range items {
 		idColumn := ""
 		switch c.table + "." + c.column {
-		case "portable_exports.disk_generation_id", "generation_clones.generation_id":
+		case "generation_clones.generation_id":
 			idColumn = "id"
-		case "portable_export_volumes.generation_id", "portable_export_volumes.checkpoint_id":
-			idColumn = "export_id"
 		case "generation_clone_members.source_snapshot_id":
 			idColumn = "clone_id"
 		}
@@ -133,34 +131,18 @@ func (r *Registry) generationRetirementReferences(ctx context.Context, id string
 			return err
 		}
 		for _, owner := range ids {
-			if c.table == "portable_exports" || c.table == "portable_export_volumes" {
-				if exports[owner] {
-					continue
-				}
-				p, err := r.portableExport(ctx, owner)
-				if err != nil || p.Disks == nil || p.Disks.ID != id || p.Stage != "ready" {
-					return ErrGenerationRetirement
-				}
-				for _, v := range p.VolumeCopies {
-					if !v.Cleaned {
-						return ErrGenerationRetirement
-					}
-				}
-				exports[owner] = true
-			} else {
-				if clones[owner] {
-					continue
-				}
-				p, err := r.generationClone(ctx, owner)
-				if err != nil || p.Source.ID != id {
-					return ErrGenerationRetirement
-				}
-				retired, err := r.machineRetired(ctx, p.Machine.ID)
-				if err != nil || !retired {
-					return ErrGenerationRetirement
-				}
-				clones[owner] = true
+			if clones[owner] {
+				continue
 			}
+			p, err := r.generationClone(ctx, owner)
+			if err != nil || p.Source.ID != id {
+				return ErrGenerationRetirement
+			}
+			retired, err := r.machineRetired(ctx, p.Machine.ID)
+			if err != nil || !retired {
+				return ErrGenerationRetirement
+			}
+			clones[owner] = true
 		}
 	}
 	return nil

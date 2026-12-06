@@ -17,7 +17,7 @@ import (
 	"github.com/fairly-certain/somewhere/runtime/internal/guestcontrol"
 )
 
-//go:embed portable_storage_check.py
+//go:embed isolated_storage_check.py
 var portableStorageCheckProgram string
 
 const storageDeviceIdentityCapability = "guest-storage-device-identities"
@@ -29,6 +29,7 @@ type PortableStorageDevice struct {
 	Bytes  int64  `json:"bytes" yaml:"bytes"`
 	Serial string `json:"serial,omitempty" yaml:"serial,omitempty"`
 }
+
 type PortableStorageCheck struct {
 	Schema        int                     `json:"schema,omitempty" yaml:"schema,omitempty"`
 	Binding       GuestActivationBinding  `json:"binding" yaml:"binding"`
@@ -45,24 +46,6 @@ func copiedStorageCheckInput(layout *StorageLayout, attempt LaunchAttempt) Porta
 	return input
 }
 
-func validatePortableStorageCheck(p PortableRestore) error {
-	if p.Archive.Manifest.Schema == 1 {
-		if p.StorageCheck != nil {
-			return ErrPortableRestore
-		}
-		return nil
-	}
-	if p.StorageCheck == nil {
-		if p.Stage == "stopping" || p.Stage == "ready" {
-			return ErrPortableRestore
-		}
-		return nil
-	}
-	if p.Layout == nil || p.Identity == nil || p.SecondAttemptID == "" {
-		return ErrPortableRestore
-	}
-	return validateCopiedStorageCheck(p.Layout, *p.Identity, p.SecondAttemptID, *p.StorageCheck)
-}
 func validateCopiedStorageCheck(layout *StorageLayout, identity GuestInstanceIdentity, attemptID string, receipt PortableStorageCheck) error {
 	c := &receipt
 	b := c.Binding
@@ -80,9 +63,6 @@ func validateCopiedStorageCheck(layout *StorageLayout, identity GuestInstanceIde
 	return nil
 }
 
-func (r *Registry) checkPortableGuestStorage(ctx context.Context, p PortableRestore, attempt LaunchAttempt) (PortableStorageCheck, error) {
-	return r.checkCopiedGuestStorage(ctx, p.Layout, *p.Identity, attempt)
-}
 func (r *Registry) checkCopiedGuestStorage(ctx context.Context, layout *StorageLayout, identity GuestInstanceIdentity, attempt LaunchAttempt) (PortableStorageCheck, error) {
 	input := copiedStorageCheckInput(layout, attempt)
 	input.Schema = 2

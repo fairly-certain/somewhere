@@ -3,7 +3,6 @@ package machined
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -12,13 +11,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/fairly-certain/somewhere/runtime/internal/conversion"
 )
 
 // The child exercises the actual daemon owner, Unix transport and SQLite WAL.
@@ -79,102 +75,23 @@ func startRuntimeProcess(t *testing.T, directory string) (*Client, func()) {
 	}
 }
 
-func sourceInventory() conversion.Inventory {
-	return conversion.Inventory{Schema: 1, Source: "incus-local", CapturedAt: time.Date(2026, 10, 26, 0, 0, 0, 0, time.UTC),
-		Server: conversion.Server{Name: "local-host"}, Projects: []conversion.Project{
-			{Name: "default", Machines: []conversion.Machine{{Name: "int-1000", UUID: "uuid-ticket", State: "stopped", CPU: "8", Memory: "12GiB"}}},
-			{Name: "other", Machines: []conversion.Machine{{Name: "unrelated", UUID: "uuid-other", State: "running"}}},
-		}}
-}
-
-func TestRuntimeLedgerSurvivesCrashAndConcurrentRetries(t *testing.T) {
-	t.Parallel()
-	directory := t.TempDir()
-	client, kill := startRuntimeProcess(t, directory)
-	if duplicate, err := OpenRegistry(t.Context(), filepath.Join(directory, "state")); err == nil {
-		_ = duplicate.Close()
-		t.Fatal("a second registry writer acquired live runtime state")
-	}
-	inventory := sourceInventory()
-	inventory.Schema = conversion.InventorySchema
-	inventory.Projects[0].Volumes = []conversion.Volume{{Pool: "data", Name: "extra", Type: "custom", ContentType: "filesystem", Snapshots: []conversion.VolumeSnapshot{{Name: "extra/keep", Size: "5GiB", CreatedAt: inventory.CapturedAt}}}}
-	receipt, err := client.RecordInventory(t.Context(), inventory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var callers sync.WaitGroup
-	for range 8 {
-		callers.Go(func() {
-			retry, err := client.RecordInventory(t.Context(), inventory)
-			if err != nil || !reflect.DeepEqual(retry, receipt) {
-				t.Errorf("concurrent retry changed receipt: %+v, %v", retry, err)
-			}
-		})
-	}
-	callers.Wait()
-	items, err := client.Migrations(t.Context())
-	if err != nil || len(items) != 2 || items[0].Stage != "discovered" || items[0].Source.Memory != "12GiB" || items[1].Project != "other" {
-		t.Fatalf("source ledger lost identity, resources or unrelated project: %+v, %v", items, err)
-	}
-	kill()
-	client.Close()
-	restarted, stop := startRuntimeProcess(t, directory)
-	after, err := restarted.Migrations(t.Context())
-	if err != nil || !reflect.DeepEqual(items, after) {
-		t.Fatalf("committed ledger did not survive process death: %+v, %v", after, err)
-	}
-	retry, err := restarted.RecordInventory(t.Context(), inventory)
-	if err != nil || !reflect.DeepEqual(retry, receipt) {
-		t.Fatalf("retry after crash changed identity: %+v, %v", retry, err)
-	}
-	stop()
-	registry, err := OpenRegistry(t.Context(), filepath.Join(directory, "state"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = registry.Close() }()
-	var count int
-	if err := registry.db.QueryRowContext(t.Context(), "SELECT count(*) FROM migration_events").Scan(&count); err != nil || count != 2 {
-		t.Fatalf("retries duplicated audit events: %d, %v", count, err)
-	}
-	var payload []byte
-	if err := registry.db.QueryRowContext(t.Context(), "SELECT payload FROM inventories WHERE id=?", receipt.InventoryID).Scan(&payload); err != nil {
-		t.Fatal(err)
-	}
-	var retained conversion.Inventory
-	if err := json.Unmarshal(payload, &retained); err != nil || !reflect.DeepEqual(inventory, retained) {
-		t.Fatalf("Unix registration or crash recovery lost volume snapshot evidence: %+v, %v", retained, err)
-	}
-	var actor int
-	if err := registry.db.QueryRowContext(t.Context(), "SELECT actor_uid FROM inventories").Scan(&actor); err != nil || actor != os.Getuid() {
-		t.Fatalf("audit did not use Unix peer credentials: %d, %v", actor, err)
-	}
-	for _, filename := range []string{"runtime.db", "runtime.lock"} {
-		info, err := os.Stat(filepath.Join(directory, "state", filename))
-		if err != nil || info.Mode().Perm() != 0o600 {
-			t.Fatalf("private runtime file %s: %v, %v", filename, info, err)
-		}
-	}
-}
-
-func TestRuntimeRejectsBadRequestsWithoutPartialDiscovery(t *testing.T) {
+func TestRuntimeRejectsBadRequests(t *testing.T) {
 	t.Parallel()
 	client, _ := startRuntimeProcess(t, t.TempDir())
-	inventory := sourceInventory()
-	inventory.Projects[1].Machines[0].UUID = ""
-	if _, err := client.RecordInventory(t.Context(), inventory); err == nil {
-		t.Fatal("invalid source identity was accepted")
-	}
 	for _, test := range []struct {
-		name, protocol, origin, body string
-		status                       int
+		name, method, path, protocol, origin, body string
+		status                                     int
 	}{
-		{name: "protocol", protocol: "999", body: `{}`, status: http.StatusUpgradeRequired},
-		{name: "browser-origin", protocol: "1", origin: "https://example.org", body: `{}`, status: http.StatusForbidden},
-		{name: "unknown-fields", protocol: "1", body: `{"stage":"retired"}`, status: http.StatusBadRequest},
-		{name: "oversized", protocol: "1", body: `{"source":"` + strings.Repeat("x", maxMessageSize) + `"}`, status: http.StatusBadRequest},
+		{name: "protocol", method: http.MethodGet, path: "/v1/status", protocol: "999", status: http.StatusUpgradeRequired},
+		{name: "browser-origin", method: http.MethodGet, path: "/v1/status", protocol: "1", origin: "https://example.org", status: http.StatusForbidden},
+		{name: "unknown-fields", method: http.MethodPost, path: "/v1/machines/create", protocol: "1", body: `{"stage":"retired"}`, status: http.StatusBadRequest},
+		{name: "oversized", method: http.MethodPost, path: "/v1/machines/create", protocol: "1", body: `{"request_id":"` + strings.Repeat("x", maxMessageSize) + `"}`, status: http.StatusBadRequest},
 	} {
-		request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://forge/v1/conversion/inventories", strings.NewReader(test.body))
+		var bodyReader io.Reader
+		if test.body != "" {
+			bodyReader = strings.NewReader(test.body)
+		}
+		request, err := http.NewRequestWithContext(t.Context(), test.method, "http://forge"+test.path, bodyReader)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -189,10 +106,6 @@ func TestRuntimeRejectsBadRequestsWithoutPartialDiscovery(t *testing.T) {
 		if response.StatusCode != test.status {
 			t.Fatalf("%s got %d, want %d: %s", test.name, response.StatusCode, test.status, data)
 		}
-	}
-	items, err := client.Migrations(t.Context())
-	if err != nil || len(items) != 0 {
-		t.Fatalf("rejected inventory partially updated the ledger: %+v, %v", items, err)
 	}
 	// A future accidental TCP listener must not authenticate a request merely
 	// because the caller knows the protocol header.
@@ -245,70 +158,6 @@ func TestRegistryRefusesUnsafePathsAndNewerSchemas(t *testing.T) {
 				t.Fatal("runtime accepted unsafe or incompatible state")
 			}
 		})
-	}
-}
-
-func TestRegistryKeepsPriorSourceCaptures(t *testing.T) {
-	t.Parallel()
-	registry, err := OpenRegistry(t.Context(), filepath.Join(t.TempDir(), "state"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = registry.Close() }()
-	before := sourceInventory()
-	before.Projects[0].Volumes = []conversion.Volume{{Pool: "data", Name: "extra", Type: "custom", ContentType: "filesystem"}}
-	first, err := registry.RecordInventory(t.Context(), before, 123)
-	if err != nil {
-		t.Fatal(err)
-	}
-	after := sourceInventory()
-	after.Schema = conversion.InventorySchema
-	after.Projects[0].Volumes = []conversion.Volume{{Pool: "data", Name: "extra", Type: "custom", ContentType: "filesystem", Snapshots: []conversion.VolumeSnapshot{{Name: "extra/keep", Size: "5GiB", CreatedAt: before.CapturedAt}}}}
-	after.CapturedAt = after.CapturedAt.Add(time.Hour)
-	after.Projects[0].Machines[0].Memory = "16GiB"
-	second, err := registry.RecordInventory(t.Context(), after, 456)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if first.InventoryID == second.InventoryID || !reflect.DeepEqual(first.MigrationIDs, second.MigrationIDs) {
-		t.Fatalf("recapture lost immutable evidence or source identity: %+v, %+v", first, second)
-	}
-	var raw []byte
-	if err := registry.db.QueryRowContext(t.Context(), "SELECT payload FROM inventories WHERE id=?", first.InventoryID).Scan(&raw); err != nil {
-		t.Fatal(err)
-	}
-	var retained conversion.Inventory
-	if err := json.Unmarshal(raw, &retained); err != nil || !reflect.DeepEqual(before, retained) {
-		t.Fatalf("source recapture overwrote previous evidence: %+v, %v", retained, err)
-	}
-	var legacy struct {
-		Projects []struct {
-			Volumes []map[string]json.RawMessage `json:"volumes"`
-		} `json:"projects"`
-	}
-	if err := json.Unmarshal(raw, &legacy); err != nil {
-		t.Fatal(err)
-	}
-	if _, added := legacy.Projects[0].Volumes[0]["snapshots"]; added {
-		t.Fatalf("legacy capture gained a new volume snapshot field: %s", raw)
-	}
-	replay, err := registry.RecordInventory(t.Context(), before, 789)
-	if err != nil || !reflect.DeepEqual(first, replay) {
-		t.Fatalf("legacy replay after richer capture changed its receipt: %+v, %v", replay, err)
-	}
-	mislabeled := after
-	mislabeled.Schema = 1
-	if _, err := registry.RecordInventory(t.Context(), mislabeled, 789); err == nil {
-		t.Fatal("snapshot history accepted under an inventory format that cannot promise it")
-	}
-	unsupported := after
-	unsupported.Schema = conversion.InventorySchema + 1
-	if _, err := registry.RecordInventory(t.Context(), unsupported, 789); err == nil {
-		t.Fatal("unsupported inventory format accepted")
-	}
-	var count int
-	if err := registry.db.QueryRowContext(t.Context(), "SELECT count(*) FROM inventories").Scan(&count); err != nil || count != 2 {
-		t.Fatalf("rejected or replayed capture added an inventory: %d, %v", count, err)
 	}
 }
 

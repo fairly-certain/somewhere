@@ -97,7 +97,7 @@ func TestDoctorSessionHoldsWithAnUnnamedGroupPresent(t *testing.T) {
 
 func TestDoctorBlocksUnsupportedInventoryEndpoints(t *testing.T) {
 	t.Parallel()
-	for _, capability := range []string{"published-application-clones", "complete-generation-clones", "machine-observations", "application-base-publication", "application-restore-admission"} {
+	for _, capability := range []string{"published-application-clones", "complete-generation-clones", "machine-observations", "application-base-publication"} {
 		t.Run(capability, func(t *testing.T) {
 			t.Parallel()
 			status := machined.ReleaseStatus()

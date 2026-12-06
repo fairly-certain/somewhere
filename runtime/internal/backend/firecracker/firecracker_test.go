@@ -32,9 +32,6 @@ func (r *adapterRunner) Run(_ context.Context, q runner.Command) (runner.Result,
 	var err error
 	var found bool
 	value, found = r.replies[q.Args[2]]
-	if !found && q.Args[2] == "application-restores" {
-		value, found = []machined.PortableRestore{}, true
-	}
 	if !found {
 		if r.mutation == nil {
 			return runner.Result{}, fmt.Errorf("unexpected operation %s", q.Args[2])
@@ -109,7 +106,7 @@ func TestApplicationInventoryDoesNotAdoptTechnicalOrRetiredGuests(t *testing.T) 
 	if err != nil || len(result) != 2 || result[0].Name != Base || result[0].State != "snapshot" || result[1].Name != c.Request.Name || result[1].State != "creating" {
 		t.Fatal(result, err)
 	}
-	if len(r.calls) != 4 {
+	if len(r.calls) != 3 {
 		t.Fatal("passive inventory performed extra work", r.calls)
 	}
 }

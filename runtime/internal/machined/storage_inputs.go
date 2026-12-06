@@ -20,10 +20,6 @@ func (r *Registry) stoppedStorageInputs(ctx context.Context, machineID, generati
 	if r.guestStreams[machineID] != 0 {
 		return Machine{}, StoragePool{}, RootDisk{}, ErrDataVolume
 	}
-	var pendingExports int
-	if err := r.db.QueryRowContext(ctx, "SELECT count(*) FROM portable_exports WHERE machine_id=? AND stage<>'ready'", machineID).Scan(&pendingExports); err != nil || pendingExports != 0 {
-		return Machine{}, StoragePool{}, RootDisk{}, errors.Join(ErrDataVolume, err)
-	}
 	machine, err := r.Machine(ctx, machineID)
 	if err != nil || !storagePurposeEligible(machine.Spec) {
 		return Machine{}, StoragePool{}, RootDisk{}, errors.Join(ErrDataVolume, err)

@@ -8,19 +8,15 @@ import (
 	"database/sql"
 	_ "embed"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
-	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
-	"github.com/fairly-certain/somewhere/runtime/internal/conversion"
 	_ "modernc.org/sqlite" // Register the pure-Go SQLite driver for all release architectures.
 )
 
@@ -45,7 +41,6 @@ type registryState struct {
 	directory           string
 	portableRestoreMu   sync.Mutex
 	portableRestoreWork map[portableRestoreKey]*portableRestoreOperation
-	exportFiles         exportStorage
 	storageMu           sync.Mutex
 	captureMu           sync.Mutex
 	relays              brokerRelays
@@ -71,24 +66,6 @@ type registryState struct {
 	resolver            networkResolverHost
 	firewall            networkFirewallHost
 	logger              *slog.Logger
-}
-
-// Migration is source discovery until a converter supplies the later evidence.
-// Source metadata must never be interpreted as a bootable destination.
-type Migration struct {
-	ID          string             `json:"id"`
-	SourceHost  string             `json:"source_host"`
-	Project     string             `json:"project"`
-	Stage       string             `json:"stage"`
-	InventoryID string             `json:"inventory_id"`
-	FirstSeen   time.Time          `json:"first_seen"`
-	LastSeen    time.Time          `json:"last_seen"`
-	Source      conversion.Machine `json:"source"`
-}
-
-type InventoryReceipt struct {
-	InventoryID  string   `json:"inventory_id"`
-	MigrationIDs []string `json:"migration_ids"`
 }
 
 // OpenRegistry opens private runtime state and refuses a second process owner
@@ -160,7 +137,6 @@ func OpenRegistry(ctx context.Context, requestedDirectory string) (*Registry, er
 	storage := nativeStorage{directory: directory, runner: runner.ExecRunner{}, pool: pool}
 	r.storage = storage
 	r.diskHost = nativeDisks{storage: storage}
-	r.exportFiles = nativeExportStorage{directory: directory}
 	r.identities = nativeIdentities{runner: runner.ExecRunner{}, directory: directory}
 	r.launcher = nativeLaunchHost(directory)
 	r.snapshots = newSnapshotHost(directory)
@@ -223,116 +199,7 @@ func (r *Registry) Close() error {
 	return errors.Join(r.db.Close(), closeRegistryLock(r.lock))
 }
 
-// RecordInventory records an immutable capture and updates discovery entries
-// atomically. Replaying the same capture is harmless. It cannot advance stages.
-func (r *Registry) RecordInventory(ctx context.Context, inventory conversion.Inventory, actorUID uint32) (InventoryReceipt, error) {
-	if err := validateInventory(inventory); err != nil {
-		return InventoryReceipt{}, err
-	}
-	payload, err := json.Marshal(inventory)
-	if err != nil {
-		return InventoryReceipt{}, err
-	}
-	receipt := InventoryReceipt{InventoryID: digest(payload), MigrationIDs: []string{}}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return InventoryReceipt{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO inventories(id,captured_at,registered_at,actor_uid,payload)
-VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING`, receipt.InventoryID, inventory.CapturedAt.Format(time.RFC3339Nano), now, actorUID, payload); err != nil {
-		return InventoryReceipt{}, err
-	}
-	for _, project := range inventory.Projects {
-		for _, machine := range project.Machines {
-			id := digest([]byte(strings.Join([]string{inventory.Source, inventory.Server.Name, project.Name, machine.UUID}, "\x00")))
-			source, err := json.Marshal(machine)
-			if err != nil {
-				return InventoryReceipt{}, err
-			}
-			// Later converter stages retain their own evidence. A new discovery
-			// must not replace that evidence or move the stage backwards.
-			if _, err := tx.ExecContext(ctx, `INSERT INTO migrations
-(id,source_host,project,source_uuid,stage,inventory_id,first_seen,last_seen,source)
-VALUES(?,?,?,?,'discovered',?,?,?,?) ON CONFLICT(id) DO UPDATE SET
-inventory_id=excluded.inventory_id,last_seen=excluded.last_seen,source=excluded.source
-WHERE migrations.stage='discovered'`, id, inventory.Server.Name, project.Name, machine.UUID, receipt.InventoryID, now, now, source); err != nil {
-				return InventoryReceipt{}, err
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO migration_events(migration_id,occurred_at,stage,inventory_id,actor_uid)
-VALUES(?,?,'discovered',?,?) ON CONFLICT(migration_id,inventory_id) DO NOTHING`, id, now, receipt.InventoryID, actorUID); err != nil {
-				return InventoryReceipt{}, err
-			}
-			receipt.MigrationIDs = append(receipt.MigrationIDs, id)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return InventoryReceipt{}, err
-	}
-	return receipt, nil
-}
-
-func validateInventory(inventory conversion.Inventory) error {
-	if (inventory.Schema != 1 && inventory.Schema != conversion.InventorySchema) || inventory.Source != "incus-local" || inventory.Server.Name == "" || inventory.CapturedAt.IsZero() {
-		return errors.New("inventory requires a supported schema, local source, host identity and capture time")
-	}
-	if strings.ContainsRune(inventory.Server.Name, '\x00') {
-		return errors.New("inventory host identity contains a null byte")
-	}
-	seen := make(map[string]bool)
-	projects := make(map[string]bool)
-	for _, project := range inventory.Projects {
-		if project.Name == "" || strings.ContainsRune(project.Name, '\x00') || projects[project.Name] {
-			return errors.New("inventory contains an empty or duplicate project")
-		}
-		projects[project.Name] = true
-		for _, volume := range project.Volumes {
-			if inventory.Schema == 1 && len(volume.Snapshots) != 0 {
-				return errors.New("custom-volume snapshots require inventory schema 2")
-			}
-		}
-		for _, machine := range project.Machines {
-			key := project.Name + "\x00" + machine.UUID
-			if machine.Name == "" || machine.UUID == "" || strings.ContainsRune(machine.UUID, '\x00') || seen[key] {
-				return errors.New("inventory contains an unnamed machine or a missing or duplicate source UUID")
-			}
-			seen[key] = true
-		}
-	}
-	return nil
-}
-
 func digest(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
-}
-
-func (r *Registry) Migrations(ctx context.Context) ([]Migration, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT id,source_host,project,stage,inventory_id,first_seen,last_seen,source
-FROM migrations ORDER BY source_host,project,json_extract(source,'$.name'),id`)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	result := []Migration{}
-	for rows.Next() {
-		var item Migration
-		var first, last string
-		var source []byte
-		if err := rows.Scan(&item.ID, &item.SourceHost, &item.Project, &item.Stage, &item.InventoryID, &first, &last, &source); err != nil {
-			return nil, err
-		}
-		if item.FirstSeen, err = time.Parse(time.RFC3339Nano, first); err != nil {
-			return nil, err
-		}
-		if item.LastSeen, err = time.Parse(time.RFC3339Nano, last); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(source, &item.Source); err != nil {
-			return nil, err
-		}
-		result = append(result, item)
-	}
-	return result, rows.Err()
 }

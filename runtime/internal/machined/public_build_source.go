@@ -47,7 +47,7 @@ func (r *Registry) reusableBuilderSource(ctx context.Context, machine, layout st
 // guest-control route never obtains this admission for a reusable profile.
 func (r *Registry) openPublicBuildGuest(ctx context.Context, b BuilderStorage) (net.Conn, LaunchAttempt, error) {
 	r.launchMu.Lock()
-	if err := r.machineWorkBusyWithCancellation(ctx, b.Machine.ID, "", nil); err != nil {
+	if err := r.machineSealAndDestructionBusy(ctx, b.Machine.ID, ""); err != nil {
 		r.launchMu.Unlock()
 		return nil, LaunchAttempt{}, err
 	}

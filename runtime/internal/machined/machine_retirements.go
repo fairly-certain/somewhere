@@ -94,9 +94,6 @@ func (r *Registry) retireMachineLocked(ctx context.Context, accountID, request s
 	if err != nil || held.Machine.ID != account.MachineID {
 		return item, errors.Join(ErrMachineDestruction, err)
 	}
-	if err := r.cancelledDestructionStage(ctx, held, request, actor); err != nil {
-		return item, err
-	}
 	if err := r.requireErasedMachineResources(ctx, storage, network, files, attempts); err != nil {
 		return item, err
 	}

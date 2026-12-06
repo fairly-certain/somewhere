@@ -69,16 +69,7 @@ func newHostRuntime(options *globalOptions) *cobra.Command {
 	command.AddCommand(newRuntimeObservations(options), newRuntimeBootLog(options), newRuntimeExitStatus(options), newRuntimeInspectBuilder(options))
 	command.AddCommand(newRuntimeRootCheckpoints(options, false), newRuntimeRootCheckpoints(options, true))
 	command.AddCommand(newRuntimeRestoreRoot(options), newRuntimeRootRestores(options, false), newRuntimeRootRestores(options, true))
-	for _, operation := range []string{"persistent-storage", "portable-exports", "review-checkpoint-export", "export-checkpoint", "review-storage-export", "export-storage", "download-portable-export"} {
-		command.AddCommand(newRuntimeCheckpointExport(options, operation))
-	}
-	command.AddCommand(newRuntimePortableImport(options, false), newRuntimePortableImport(options, true))
-	for _, operation := range []string{"application-restores", "admit-application-restore", "portable-restores", "review-portable-restore", "restore-portable-backup", "stop-portable-restore", "portable-restore-cancellations", "cancel-portable-restore"} {
-		command.AddCommand(newRuntimePortableRestore(options, operation))
-	}
-	for _, operation := range []string{"pack-portable-backup", "verify-portable-backup", "unpack-portable-backup"} {
-		command.AddCommand(newRuntimePortableBackup(options, operation))
-	}
+	command.AddCommand(newRuntimePersistentStorage(options))
 	command.AddCommand(newRuntimeBuildImage(options), newRuntimeVerifyImage(options))
 	command.AddCommand(newRuntimeBuildKernel(options), newRuntimeVerifyKernel(options))
 	command.AddCommand(newRuntimeImport(options, runtimeimage.ImageKind), newRuntimeImport(options, runtimeimage.KernelKind), newRuntimeArtifacts(options), newRuntimeArtifactImports(options))

@@ -126,10 +126,6 @@
       "seconds": 3.3,
       "commit": "b6c00537"
     },
-    "runtime/internal/conversion": {
-      "seconds": 0.4,
-      "commit": "b6c00537"
-    },
     "runtime/internal/credentials": {
       "seconds": 0,
       "commit": "b6c00537"
@@ -168,10 +164,6 @@
     },
     "runtime/internal/repository": {
       "seconds": 0,
-      "commit": "b6c00537"
-    },
-    "runtime/internal/runtimebackup": {
-      "seconds": 0.8,
       "commit": "b6c00537"
     },
     "runtime/internal/runtimeimage": {

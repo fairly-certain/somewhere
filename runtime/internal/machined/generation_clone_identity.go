@@ -5,14 +5,12 @@ import (
 	"errors"
 	"log/slog"
 	"time"
-
-	"github.com/fairly-certain/somewhere/runtime/internal/runtimebackup"
 )
 
-func cloneIdentitySource(c GenerationClone) (runtimebackup.Machine, runtimebackup.Volume) {
+func cloneIdentitySource(c GenerationClone) (CopiedSourceMachine, CopiedSourceVolume) {
 	m := c.Source.Machine
 	v := c.Source.Layout.Storage.Volumes[0]
-	return runtimebackup.Machine{SourceID: m.ID, Name: m.Spec.Name, Architecture: m.Architecture, CPUs: m.Spec.CPUs, MemoryMiB: m.Spec.MemoryMiB, GuestUser: m.GuestUser, GuestProtocol: m.GuestProtocol, KernelRelease: m.KernelRelease}, runtimebackup.Volume{ID: v.ID, Role: "root", SourceGUID: v.GUID, Bytes: v.Bytes}
+	return CopiedSourceMachine{SourceID: m.ID, Name: m.Spec.Name, Architecture: m.Architecture, CPUs: m.Spec.CPUs, MemoryMiB: m.Spec.MemoryMiB, GuestUser: m.GuestUser, GuestProtocol: m.GuestProtocol, KernelRelease: m.KernelRelease}, CopiedSourceVolume{ID: v.ID, Role: "root", SourceGUID: v.GUID, Bytes: v.Bytes}
 }
 func validateCloneIdentity(c GenerationClone) error {
 	source := c.Source.Machine

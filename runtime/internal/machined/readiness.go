@@ -10,7 +10,7 @@ import (
 // independently of registry version. A newer compatible service may add fields.
 func (s Status) MissingApplicationCapabilities() []string {
 	var missing []string
-	for _, capability := range []string{publishedCloneCapability, applicationRestoreCapability, basePublicationCapability, publicBuildCapability, publicDataCapability, reusableImageCapability, completeVerificationCapability, generationCloneCapability, coldMachineCapability, suspensionCapability, resumeCapability, machineDestructionCapability, guestExecutionCapability, guestIdentityCapability, machineObservationCapability, storageCapability, networkCapability, networkServicesCapability, networkFirewallCapability, networkResolverCapability} {
+	for _, capability := range []string{publishedCloneCapability, basePublicationCapability, publicBuildCapability, publicDataCapability, reusableImageCapability, completeVerificationCapability, generationCloneCapability, coldMachineCapability, suspensionCapability, resumeCapability, machineDestructionCapability, guestExecutionCapability, guestIdentityCapability, machineObservationCapability, storageCapability, networkCapability, networkServicesCapability, networkFirewallCapability, networkResolverCapability} {
 		if !slices.Contains(s.Capabilities, capability) {
 			missing = append(missing, capability)
 		}
@@ -21,7 +21,7 @@ func (s Status) MissingApplicationCapabilities() []string {
 // SupportsApplicationInventory covers every endpoint used to distinguish real
 // application machines from technical guests and unpublished verification clones.
 func (s Status) SupportsApplicationInventory() bool {
-	return s.Protocol == ProtocolVersion && slices.Contains(s.Capabilities, publishedCloneCapability) && slices.Contains(s.Capabilities, generationCloneCapability) && slices.Contains(s.Capabilities, machineObservationCapability) && slices.Contains(s.Capabilities, basePublicationCapability) && slices.Contains(s.Capabilities, applicationRestoreCapability)
+	return s.Protocol == ProtocolVersion && slices.Contains(s.Capabilities, publishedCloneCapability) && slices.Contains(s.Capabilities, generationCloneCapability) && slices.Contains(s.Capabilities, machineObservationCapability) && slices.Contains(s.Capabilities, basePublicationCapability)
 }
 
 // ArtifactSelection is explicit configuration, not an inferred first artifact.

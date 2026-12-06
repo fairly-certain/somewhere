@@ -78,10 +78,6 @@ func (r *Registry) claimReleasableMachine(ctx context.Context, machine string, a
 	if finish == nil {
 		return nil, fmt.Errorf("%w: a runtime operation owns machine %s and its %s launch %s; cancel or finish that operation instead", ErrLaunchConflict, machine, attempt.Mode, attempt.ID)
 	}
-	if err := r.portableRestoreBusy(ctx, machine); err != nil {
-		finish()
-		return nil, fmt.Errorf("%w: launch %s belongs to an unfinished portable restore; stop that restore instead: %w", ErrLaunchConflict, attempt.ID, err)
-	}
 	if err := r.generationCloneBusy(ctx, machine); err != nil {
 		finish()
 		return nil, fmt.Errorf("%w: launch %s belongs to an unfinished generation clone: %w", ErrLaunchConflict, attempt.ID, err)
