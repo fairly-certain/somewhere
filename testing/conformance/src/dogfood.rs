@@ -248,7 +248,10 @@ fn validate_headers(access: &PreviewAccess) -> Result<(), String> {
 
 impl Suite {
     pub(crate) fn large_binary_stdin_parts(&mut self) -> Vec<(&'static str, Outcome)> {
-        vec![("round_trip", outcome(self.large_binary_stdin_round_trip()))]
+        vec![
+            ("round_trip", outcome(self.large_binary_stdin_round_trip())),
+            ("binary_output", outcome(self.binary_output_preserved())),
+        ]
     }
 
     pub(crate) fn post_delete_visibility_parts(&mut self) -> Vec<(&'static str, Outcome)> {

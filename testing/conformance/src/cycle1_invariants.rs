@@ -11,7 +11,7 @@ use sw_compute::{
     RestoreInto,
 };
 
-use crate::{CaptureVerbs, Line, Maker, Outcome, Part, Ran, Suite, fail, name};
+use crate::{Line, Outcome, Part, Ran, Suite, fail, name, undeclared};
 
 /// Portable POSIX shell command emitting non-UTF-8 and NUL/control bytes to stdout and stderr.
 pub(crate) const BINARY_OUTPUT_SCRIPT: &str =
@@ -159,31 +159,57 @@ impl Suite {
         Ok(())
     }
 
-    /// After an `in_place` restore on machine A (`n`), captures A and restores with `mode: "new"`
-    /// into machine B, asserting B has a distinct ID and `sw.resource_id`, and survives deleting A.
-    pub(crate) fn post_in_place_fork_isolated(&mut self, verbs: &CaptureVerbs, n: &str) -> Part {
-        let fork_name = name(Line::CaptureAndRestore, "in-place-fork");
+    /// Allocates a fresh machine `A`, performs an ordinary non-faulted `capture -> restore(in_place)
+    /// -> capture -> restore(new)` into a uniquely named fork `B`, asserts `B` has a distinct ID
+    /// and `sw.resource_id`, and verifies deleting `A` leaves `B` intact.
+    pub(crate) fn post_in_place_fork_isolated(&mut self) -> Part {
+        let a = self.allocator()?;
+        let Some(c) = self.instance.captures.clone() else {
+            return Err(undeclared(format!(
+                "{} serves no capture or restore",
+                self.instance.id
+            )));
+        };
+        let n = name(Line::CaptureAndRestore, "in-place-fork-src");
+        let mut suffix = self.next + 1;
+        let fork_name = loop {
+            let candidate = name(Line::CaptureAndRestore, &format!("in-place-fork-{suffix}"));
+            if self.read()?.find(&candidate).is_none() {
+                break candidate;
+            }
+            suffix += 1;
+        };
+        self.create(&a, "in-place-fork-create", &n)?;
+        let mut fork_attempted = false;
         let fork_checked = (|| -> Part {
+            let initial_cap = self
+                .capture(&c, "in-place-fork-cap1", Self::capture_request(&n))?
+                .map_err(|e| fail(format!("initial capture {n}: {e}")))?;
+            let before_in_place = self
+                .read()?
+                .find(&n)
+                .cloned()
+                .ok_or_else(|| fail(format!("source machine {n} missing from inventory")))?;
+            let in_place_req = Self::in_place_request(&initial_cap, &n, &before_in_place);
+            self.capture(&c, "in-place-fork-restore", in_place_req)?
+                .map_err(|e| fail(format!("restore in_place {n}: {e}")))?;
             let a_before =
-                self.read()?.find(n).cloned().ok_or_else(|| {
+                self.read()?.find(&n).cloned().ok_or_else(|| {
                     fail(format!("post-in-place machine {n} missing from inventory"))
                 })?;
             let post_cap = self
-                .capture(
-                    &verbs.captures,
-                    "post-in-place-capture",
-                    Self::capture_request(n),
-                )?
+                .capture(&c, "in-place-fork-cap2", Self::capture_request(&n))?
                 .map_err(|e| fail(format!("capture {n} after in_place restore: {e}")))?;
 
-            self.made(&verbs.allocator, &fork_name);
+            fork_attempted = true;
+            self.track(&fork_name);
             let fork_req = CaptureRequest::Restore {
                 capture: post_cap.capture.clone(),
                 into: RestoreInto::new_machine(fork_name.clone(), self.h.spec.clone()),
             };
-            let fork_answer = self.capture(&verbs.captures, "post-in-place-fork", fork_req)?;
+            let fork_answer = self.capture(&c, "in-place-fork-new", fork_req)?;
             let inv = self.read()?;
-            let a_listed = inv.find(n).cloned();
+            let a_listed = inv.find(&n).cloned();
             let b_listed = inv.find(&fork_name).cloned();
 
             match (&fork_answer, &a_listed, &b_listed) {
@@ -215,11 +241,8 @@ impl Suite {
             }
         })();
 
-        let delete_a = self.unmake(&verbs.allocator, "in-place-delete", n);
-        let survival_check = if fork_checked.is_ok()
-            && delete_a.is_ok()
-            && matches!(verbs.allocator, Maker::Allocator(_))
-        {
+        let delete_a = self.remove(&a, "in-place-fork-delete-src", &n);
+        let survival_check = if fork_checked.is_ok() && delete_a.is_ok() {
             match self.read() {
                 Ok(inv) if inv.find(&fork_name).is_none() => Err(fail(format!(
                     "deleting source {n} after in_place+fork also removed forked machine {fork_name}"
@@ -230,7 +253,11 @@ impl Suite {
         } else {
             Ok(())
         };
-        let delete_b = self.unmake(&verbs.allocator, "in-place-fork-delete", &fork_name);
+        let delete_b = if fork_attempted && self.read()?.find(&fork_name).is_some() {
+            self.remove(&a, "in-place-fork-delete-dst", &fork_name)
+        } else {
+            Ok(())
+        };
         fork_checked.and(delete_a).and(survival_check).and(delete_b)
     }
 }

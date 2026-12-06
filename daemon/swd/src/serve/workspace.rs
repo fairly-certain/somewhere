@@ -59,6 +59,7 @@ impl sw_transport::FastReads for Fast {
             None,
             true,
             true,
+            false,
             None,
             self.default_host.as_deref(),
         ) {

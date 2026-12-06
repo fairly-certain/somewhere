@@ -467,6 +467,10 @@ pub fn run(factory: Factory, harness: Harness) -> Result<Report, SetupError> {
                 ("new_machine", outcome(suite.restore_new())),
                 ("foreign_refused", outcome(suite.restore_foreign())),
                 ("restore_in_place", outcome(suite.restore_in_place())),
+                (
+                    "post_in_place_fork_isolated",
+                    outcome(suite.post_in_place_fork_isolated()),
+                ),
                 ("retire", outcome(suite.retire())),
             ],
             Line::RunCommand => suite.run_command_parts(),
@@ -2316,9 +2320,6 @@ impl Suite {
             .name(name(Line::CaptureAndRestore, "in-place"));
         let made = self.captured(&verbs.allocator, &verbs.captures, "in-place-capture", &n)?;
         let checked = self.in_place(&verbs.captures, &n, &made);
-        if checked.is_ok() {
-            return self.post_in_place_fork_isolated(&verbs, &n);
-        }
         self.unmake(&verbs.allocator, "in-place-delete", &n)?;
         checked
     }

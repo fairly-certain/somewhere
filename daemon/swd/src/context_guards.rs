@@ -7,13 +7,17 @@
 //! - Dispatch-time `access.grant.v1` / `access.revoke.v1` wrappers preventing delegated
 //!   `default`-context runs or sibling contexts from mutating another context's bundle grants.
 
+mod observe;
+mod placement;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use sw_compute::InstanceId;
 use sw_config::{Config, ContextBoundary};
 use sw_core::Composer;
+use sw_family_pools::Pools;
 use sw_kernel::{
     CapabilityDecl, Code, ContextId, Disposition, Effect, EffectCall, EffectError, EffectFuture,
     Execute, Interacted, InteractionReply, ProviderClass, QualifiedBulkhead, Reason, Receipt,
@@ -24,7 +28,7 @@ use crate::SwdError;
 
 const BOUNDARY_REASON: Reason = Reason::new("SW_CONTEXT_BOUNDARY_VIOLATION");
 
-fn boundary_error(message: String) -> EffectError {
+pub(super) fn boundary_error(message: String) -> EffectError {
     EffectError::new(Code::Failed, BOUNDARY_REASON, message)
 }
 
@@ -78,16 +82,25 @@ pub(crate) fn validate_provider_ownership_with_kinds(
 }
 
 /// Reusable provider context-boundary policy shared by capability dispatch guards,
-/// `FastReads`, and `providers.observe.v1` filtering.
+/// `FastReads`, `placement.plan.v1`, `compute.advise.v1`, and `providers.observe.v1` filtering.
 #[derive(Debug, Clone)]
 pub(crate) struct ProviderBoundaryPolicy {
     config: Arc<Config>,
     known_instances: Arc<BTreeSet<String>>,
     kind_instances: Arc<BTreeMap<String, Vec<String>>>,
+    pool_instances: Arc<BTreeMap<String, String>>,
 }
 
 impl ProviderBoundaryPolicy {
     pub(crate) fn from_composer(composer: &Composer, config: &Config) -> Self {
+        Self::from_composer_and_pools(composer, config, &Pools::default())
+    }
+
+    pub(crate) fn from_composer_and_pools(
+        composer: &Composer,
+        config: &Config,
+        pools: &Pools,
+    ) -> Self {
         let mut known = BTreeSet::new();
         let mut by_kind: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut add_kind = |kind: &str, id: &str| {
@@ -110,10 +123,15 @@ impl ProviderBoundaryPolicy {
                 known.insert(provider_id.clone());
             }
         }
+        let pool_instances: BTreeMap<String, String> = pools
+            .iter()
+            .map(|pool| (pool.name.clone(), pool.instance.clone()))
+            .collect();
         Self {
             config: Arc::new(config.clone()),
             known_instances: Arc::new(known),
             kind_instances: Arc::new(by_kind),
+            pool_instances: Arc::new(pool_instances),
         }
     }
 
@@ -126,6 +144,26 @@ impl ProviderBoundaryPolicy {
 
     pub(crate) fn contains_instance(&self, id: &str) -> bool {
         self.known_instances.contains(id)
+    }
+
+    pub(crate) fn kind_instances(&self, kind: &str) -> Option<&[String]> {
+        self.kind_instances.get(kind).map(Vec::as_slice)
+    }
+
+    pub(crate) fn pool_instance(&self, pool: &str) -> Option<&str> {
+        self.pool_instances.get(pool).map(String::as_str)
+    }
+
+    pub(crate) fn allowed_known_instances(
+        &self,
+        context: &ContextId,
+        delegated: bool,
+    ) -> Vec<String> {
+        self.known_instances
+            .iter()
+            .filter(|id| self.allows_instance(context, delegated, id))
+            .cloned()
+            .collect()
     }
 
     /// Checks whether `(context, delegated)` may access `instance_id`.
@@ -170,13 +208,16 @@ impl ProviderBoundaryPolicy {
     }
 
     /// Checks provider context boundaries for a capability or fast-read call's arguments:
-    /// 1. If an explicit `instance_pointer` or `/instance` argument is non-empty, checks ONLY
-    ///    those explicit instance ID(s).
-    /// 2. Otherwise inspects `<qualifier>/<name>` prefixes at `bulkhead.pointer` and `/machine`:
+    /// 1. If `has_pool_arg` and `/pool` resolves to a configured pool, checks that pool's backing
+    ///    provider instance against `(context, delegated)`.
+    /// 2. If an explicit `instance_pointer` or `/instance` argument is non-empty, checks ONLY
+    ///    those explicit instance ID(s) (including `<owner>/<instance>` suffixes matching a known
+    ///    instance ID).
+    /// 3. Otherwise inspects `<qualifier>/<name>` prefixes at `bulkhead.pointer` and `/machine`:
     ///    checks `known_instances.contains(qualifier)` FIRST (explicit `instance_id`), and ONLY
     ///    when `qualifier` is not a known instance ID treats it as a provider `kind` (requiring
     ///    at least one configured instance of that `kind` to be accessible in `(context, delegated)`).
-    /// 3. Otherwise falls back to `default_provider` when present and known.
+    /// 4. Otherwise falls back to `default_provider` when present and known.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn check_call_arguments<'a>(
         &self,
@@ -186,11 +227,20 @@ impl ProviderBoundaryPolicy {
         instance_pointer: Option<&str>,
         has_instance_arg: bool,
         has_machine_arg: bool,
+        has_pool_arg: bool,
         bulkhead: Option<&QualifiedBulkhead>,
         default_provider: Option<&str>,
     ) -> Result<(), EffectError> {
         if !self.has_provider_bindings() {
             return Ok(());
+        }
+        let mut checked_pool = false;
+        if has_pool_arg && let Some(pool) = arguments.pointer("/pool").and_then(Value::as_str) {
+            let pool = pool.trim();
+            if let Some(instance_id) = self.pool_instances.get(pool) {
+                self.check_instance(context, delegated, instance_id)?;
+                checked_pool = true;
+            }
         }
         let mut explicit: Vec<&'a str> = Vec::new();
         let mut push_explicit = |id: &'a str| {
@@ -211,6 +261,14 @@ impl ProviderBoundaryPolicy {
         if !explicit.is_empty() {
             for instance_id in explicit {
                 self.check_instance(context, delegated, instance_id)?;
+                if !self.known_instances.contains(instance_id)
+                    && let Some((_, suffix)) = instance_id.split_once('/')
+                {
+                    let suffix = suffix.trim();
+                    if self.known_instances.contains(suffix) {
+                        self.check_instance(context, delegated, suffix)?;
+                    }
+                }
             }
             return Ok(());
         }
@@ -267,6 +325,7 @@ impl ProviderBoundaryPolicy {
         }
 
         if !saw_qualifier
+            && !checked_pool
             && let Some(provider) = default_provider
             && !provider.is_empty()
             && self.known_instances.contains(provider)
@@ -282,11 +341,17 @@ impl ProviderBoundaryPolicy {
 ///   mutations of `#ctx:<other>` bundle principals.
 /// - `providers.observe.v1`: scopes live `economics.observe` probes and filters output rows to
 ///   provider instances permitted in the caller's Context.
-/// - Provider-instance and workspace `/machine` capabilities: when `config.contexts` declares
-///   provider bindings, checks both exclusive owner isolation and the calling context's
-///   `providers` allowlist before the inner effect handler runs.
-pub(crate) fn enforce_capability_context_boundaries(composer: &mut Composer, config: &Config) {
-    let policy = ProviderBoundaryPolicy::from_composer(composer, config);
+/// - `placement.plan.v1` / `compute.advise.v1`: checks explicit provider instance arguments and
+///   scopes candidate/selected instances to the caller's Context.
+/// - Provider-instance, pool (`/pool`), and workspace `/machine` capabilities: when
+///   `config.contexts` declares provider bindings, checks both exclusive owner isolation and the
+///   calling context's `providers` allowlist before the inner effect handler runs.
+pub(crate) fn enforce_capability_context_boundaries(
+    composer: &mut Composer,
+    config: &Config,
+    pools: &Pools,
+) {
+    let policy = ProviderBoundaryPolicy::from_composer_and_pools(composer, config, pools);
     let has_provider_bindings = policy.has_provider_bindings();
 
     composer.wrap_capabilities(|decl| {
@@ -298,22 +363,33 @@ pub(crate) fn enforce_capability_context_boundaries(composer: &mut Composer, con
         }
         if has_provider_bindings {
             if decl.name.as_str() == sw_names::PROVIDERS_OBSERVE_V1 {
-                wrap_providers_observe(decl, policy.clone());
+                observe::wrap_providers_observe(decl, policy.clone());
+                return;
+            }
+            if decl.name.as_str() == sw_names::PLACEMENT_PLAN_V1 {
+                placement::wrap_placement_plan(decl, policy.clone());
+                return;
+            }
+            if decl.name.as_str() == sw_names::COMPUTE_ADVISE_V1 {
+                placement::wrap_compute_advise(decl, policy.clone());
                 return;
             }
             let has_instance_arg = decl.input.value().pointer("/properties/instance").is_some();
             let has_machine_arg = decl.input.value().pointer("/properties/machine").is_some();
+            let has_pool_arg = decl.input.value().pointer("/properties/pool").is_some();
             if decl.instance.is_some()
                 || decl.bulkhead.is_some()
                 || policy.contains_instance(&decl.provider)
                 || has_instance_arg
                 || has_machine_arg
+                || has_pool_arg
             {
                 let guard = Arc::new(ProviderBoundaryGuard {
                     policy: policy.clone(),
                     instance_pointer: decl.instance.clone(),
                     has_instance_arg,
                     has_machine_arg,
+                    has_pool_arg,
                     bulkhead: decl.bulkhead.clone(),
                 });
                 wrap_decl(decl, guard);
@@ -361,6 +437,7 @@ struct ProviderBoundaryGuard {
     instance_pointer: Option<String>,
     has_instance_arg: bool,
     has_machine_arg: bool,
+    has_pool_arg: bool,
     bulkhead: Option<QualifiedBulkhead>,
 }
 
@@ -373,137 +450,11 @@ impl CallGuard for ProviderBoundaryGuard {
             self.instance_pointer.as_deref(),
             self.has_instance_arg,
             self.has_machine_arg,
+            self.has_pool_arg,
             self.bulkhead.as_ref(),
             Some(call.provider),
         )
     }
-}
-
-struct ProvidersObserveGuard {
-    inner: Arc<dyn Execute>,
-    policy: ProviderBoundaryPolicy,
-}
-
-fn filter_providers_output(
-    output: &mut serde_json::Map<String, Value>,
-    allow: &(dyn Fn(&str) -> bool + Send + Sync),
-) -> (usize, usize) {
-    let mut healthy = 0usize;
-    let mut total = 0usize;
-    if let Some(Value::Array(rows)) = output.get_mut("providers") {
-        rows.retain(|row| {
-            row.get("instance")
-                .and_then(Value::as_str)
-                .is_some_and(allow)
-        });
-        total = rows.len();
-        healthy = rows
-            .iter()
-            .filter(|row| row.get("health").and_then(Value::as_str) == Some("ok"))
-            .count();
-    }
-    for key in ["alerts", "alert_states", "quota_mismatches"] {
-        if let Some(Value::Array(rows)) = output.get_mut(key) {
-            rows.retain(|row| {
-                row.get("instance")
-                    .and_then(Value::as_str)
-                    .is_some_and(allow)
-            });
-        }
-    }
-    (healthy, total)
-}
-
-fn filter_providers_receipt(receipt: &mut Receipt, allow: &(dyn Fn(&str) -> bool + Send + Sync)) {
-    let (healthy, total) = filter_providers_output(&mut receipt.output, allow);
-    receipt.summary = format!("{healthy} of {total} provider instances are healthy.");
-    if let Some(native) = receipt.native.as_object_mut() {
-        native.insert("instances".into(), json!(total));
-    }
-}
-
-impl Execute for ProvidersObserveGuard {
-    fn execute<'a>(
-        &'a self,
-        call: EffectCall<'a>,
-    ) -> EffectFuture<'a, Result<Receipt, EffectError>> {
-        if call.context.is_default() && call.delegation.is_none() {
-            return self.inner.execute(call);
-        }
-        let policy = self.policy.clone();
-        let ctx = call.context.clone();
-        let delegated = call.delegation.is_some();
-        let filter: sw_extensions::provider::ObserveFilter =
-            Arc::new(move |id: &str| policy.allows_instance(&ctx, delegated, id));
-        let inner = self.inner.clone();
-        Box::pin(async move {
-            let mut receipt = sw_extensions::provider::scope_provider_observe(
-                filter.clone(),
-                inner.execute(call),
-            )
-            .await?;
-            filter_providers_receipt(&mut receipt, filter.as_ref());
-            Ok(receipt)
-        })
-    }
-
-    fn interact<'a>(
-        &'a self,
-        call: EffectCall<'a>,
-        latest: Option<&'a InteractionReply>,
-    ) -> EffectFuture<'a, Result<Interacted, EffectError>> {
-        if call.context.is_default() && call.delegation.is_none() {
-            return self.inner.interact(call, latest);
-        }
-        let policy = self.policy.clone();
-        let ctx = call.context.clone();
-        let delegated = call.delegation.is_some();
-        let filter: sw_extensions::provider::ObserveFilter =
-            Arc::new(move |id: &str| policy.allows_instance(&ctx, delegated, id));
-        let inner = self.inner.clone();
-        Box::pin(async move {
-            let mut interacted = sw_extensions::provider::scope_provider_observe(
-                filter.clone(),
-                inner.interact(call, latest),
-            )
-            .await?;
-            match &mut interacted {
-                Interacted::Done(receipt) => filter_providers_receipt(receipt, filter.as_ref()),
-                Interacted::Stepped(stepped) => {
-                    filter_providers_receipt(&mut stepped.0, filter.as_ref());
-                }
-                Interacted::Checked(checked) => {
-                    let (healthy, total) =
-                        filter_providers_output(&mut checked.output, filter.as_ref());
-                    checked.summary =
-                        format!("{healthy} of {total} provider instances are healthy.");
-                }
-                Interacted::Ask(_) | Interacted::Await(_) => {}
-            }
-            Ok(interacted)
-        })
-    }
-}
-
-fn wrap_providers_observe(decl: &mut CapabilityDecl, policy: ProviderBoundaryPolicy) {
-    let wrapped = match &decl.effect {
-        Effect::RepeatableRead(inner) => Effect::RepeatableRead(Arc::new(ProvidersObserveGuard {
-            inner: inner.clone(),
-            policy,
-        })),
-        Effect::IdempotentWrite(inner) => {
-            Effect::IdempotentWrite(Arc::new(ProvidersObserveGuard {
-                inner: inner.clone(),
-                policy,
-            }))
-        }
-        Effect::NonReplayable(inner) => Effect::NonReplayable(Arc::new(ProvidersObserveGuard {
-            inner: inner.clone(),
-            policy,
-        })),
-        Effect::ReconcilableWrite(_) => return,
-    };
-    decl.effect = wrapped;
 }
 
 struct GuardedExecute {
@@ -605,6 +556,7 @@ fn wrap_decl(decl: &mut CapabilityDecl, guard: Arc<dyn CallGuard>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use sw_config::{ContextConfig, InstanceSpec};
 
     #[test]
@@ -747,6 +699,7 @@ mod tests {
                 Some("/instance"),
                 true,
                 true,
+                false,
                 Some(&qb),
                 Some("local"),
             )
@@ -761,6 +714,7 @@ mod tests {
                 Some("/instance"),
                 true,
                 true,
+                false,
                 Some(&qb),
                 Some("local"),
             )
@@ -775,6 +729,7 @@ mod tests {
                 Some("/instance"),
                 true,
                 true,
+                false,
                 Some(&qb),
                 Some("local"),
             )
@@ -790,6 +745,7 @@ mod tests {
                 None,
                 true,
                 true,
+                false,
                 None,
                 Some("mockcloud-personal"),
             )
@@ -805,6 +761,7 @@ mod tests {
                 None,
                 true,
                 true,
+                false,
                 None,
                 Some("local"),
             )

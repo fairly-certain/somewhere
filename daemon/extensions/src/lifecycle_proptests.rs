@@ -408,36 +408,61 @@ proptest! {
                     Cmd::Start { bundle, ctx, gen_idx } => {
                         let inst = fixture.installed.get(&(bundle, gen_idx)).expect("installed").clone();
                         let cid = ctx.context_id();
-                        let guard_res = fixture.modules.guard_provider_start(&inst, &cid);
+                        let already_running_same_digest = model
+                            .running
+                            .get(&(bundle, ctx))
+                            .is_some_and(|(d, _)| *d == inst.generation);
 
-                        if model.upgrading.contains_key(&bundle) {
-                            let err = guard_res.expect_err("start while UpgradeGuard held must fail");
-                            prop_assert_eq!(err.reason, reason::SW_MODULE_STATE);
-
-                            // Even direct `commit_installed` must refuse while UpgradeGuard is held.
+                        if already_running_same_digest {
+                            // Matches `start_with_reload` (`startup.rs:150`): starting an already-running
+                            // `(bundle, ctx, digest)` returns idempotently before `guard_provider_start`,
+                            // even while `UpgradeGuard` is held for `bundle`.
                             model.next_op_seq += 1;
                             let op = OperationId::from_parts(SystemClock.now(), model.next_op_seq);
-                            let proc_stub = Process::test_stub(op, fixture.work_dir.join("noop"));
-                            let key = ProcessKey::scoped(inst.generation, cid.clone(), None);
-                            let offer = fixture.modules.offered_read().get(&inst.generation).expect("offer").clone();
-                            let commit_err = fixture.modules
-                                .commit_installed(key, &offer, proc_stub, None)
-                                .expect_err("commit_installed while UpgradeGuard held must fail");
-                            prop_assert_eq!(commit_err.reason, reason::SW_MODULE_STATE);
+                            let offer = fixture
+                                .modules
+                                .offered_read()
+                                .get(&inst.generation)
+                                .expect("offer")
+                                .clone();
+                            let (started_digest, _, _) = fixture
+                                .modules
+                                .start_with_reload(inst.generation, offer, op, &cid, None, false)
+                                .await
+                                .expect("already-running ProcessKey must return idempotent success");
+                            prop_assert_eq!(started_digest, inst.generation);
                         } else {
-                            prop_assert!(guard_res.is_ok(), "unexpected start refusal: {guard_res:?}");
-                            if !model.running.contains_key(&(bundle, ctx)) {
+                            let guard_res = fixture.modules.guard_provider_start(&inst, &cid);
+
+                            if model.upgrading.contains_key(&bundle) {
+                                let err = guard_res.expect_err("start while UpgradeGuard held must fail");
+                                prop_assert_eq!(err.reason, reason::SW_MODULE_STATE);
+
+                                // Even direct `commit_installed` must refuse while UpgradeGuard is held.
                                 model.next_op_seq += 1;
                                 let op = OperationId::from_parts(SystemClock.now(), model.next_op_seq);
-                                let proc_stub = Process::test_stub(op, fixture.work_dir.join(format!("op-{op}")));
+                                let proc_stub = Process::test_stub(op, fixture.work_dir.join("noop"));
                                 let key = ProcessKey::scoped(inst.generation, cid.clone(), None);
                                 let offer = fixture.modules.offered_read().get(&inst.generation).expect("offer").clone();
-                                let committed = fixture.modules
+                                let commit_err = fixture.modules
                                     .commit_installed(key, &offer, proc_stub, None)
-                                    .expect("commit_installed succeeds");
-                                prop_assert!(committed);
-                                model.running.insert((bundle, ctx), (inst.generation, op));
-                                model.generations.insert((bundle.id().to_owned(), cid), inst.generation);
+                                    .expect_err("commit_installed while UpgradeGuard held must fail");
+                                prop_assert_eq!(commit_err.reason, reason::SW_MODULE_STATE);
+                            } else {
+                                prop_assert!(guard_res.is_ok(), "unexpected start refusal: {guard_res:?}");
+                                if !model.running.contains_key(&(bundle, ctx)) {
+                                    model.next_op_seq += 1;
+                                    let op = OperationId::from_parts(SystemClock.now(), model.next_op_seq);
+                                    let proc_stub = Process::test_stub(op, fixture.work_dir.join(format!("op-{op}")));
+                                    let key = ProcessKey::scoped(inst.generation, cid.clone(), None);
+                                    let offer = fixture.modules.offered_read().get(&inst.generation).expect("offer").clone();
+                                    let committed = fixture.modules
+                                        .commit_installed(key, &offer, proc_stub, None)
+                                        .expect("commit_installed succeeds");
+                                    prop_assert!(committed);
+                                    model.running.insert((bundle, ctx), (inst.generation, op));
+                                    model.generations.insert((bundle.id().to_owned(), cid), inst.generation);
+                                }
                             }
                         }
                     }

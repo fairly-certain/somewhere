@@ -19,7 +19,6 @@ impl Suite {
             ),
             ("lookup_is_honest", outcome(self.lookup_is_honest())),
             ("terminal_window", outcome(self.terminal_window())),
-            ("binary_output", outcome(self.binary_output_preserved())),
         ]
     }
 

@@ -37,8 +37,8 @@ use sw_extensions::installed;
 use sw_kernel::policy::{Layer, LayerName, Policy, Saved, SavedPattern};
 use sw_kernel::{
     Attempt, CapabilityDecl, CapabilityName, ContextId, DaemonIdentity, Delegation, Effect,
-    EffectCall, Fence, FoldSpec, Intent, IntentKey, KernelConfig, OperationId, Principal,
-    ProviderClass, RestartCount, RngIds, SchemaDoc, Submitted, ViewRequest,
+    EffectCall, Fence, FoldSpec, Intent, IntentKey, Interacted, KernelConfig, OperationId,
+    Principal, ProviderClass, RestartCount, RngIds, SchemaDoc, Submitted, ViewRequest,
 };
 use sw_names as names;
 use sw_transport::FastCall;
@@ -101,11 +101,7 @@ const CONTEXT_NEUTRAL_CAPABILITIES: &[&str] = &[
     names::MIRROR_SERVE_V1,
     names::NETWORK_VERIFY_V1,
     names::PIPELINES_OBSERVE_V1,
-    names::PLACEMENT_PLAN_V1,
     names::PLAN_APPLY_V1,
-    names::POOL_BORROW_V1,
-    names::POOL_FILL_READ_V1,
-    names::POOL_FILL_V1,
     names::POOL_OBSERVE_V1,
     names::POOL_RETURN_V1,
     names::READINESS_CHECK_DAEMON_V1,
@@ -180,7 +176,17 @@ fn mockcloud_factory() -> Factory {
             r#"{"type":"object","properties":{"tag":{"type":"string"}},"additionalProperties":false}"#,
         )
         .expect("schema"),
-        verbs: [Verb::Inventory, Verb::Run].into(),
+        verbs: [
+            Verb::Inventory,
+            Verb::Allocate,
+            Verb::Delete,
+            Verb::Start,
+            Verb::Stop,
+            Verb::Run,
+            Verb::Capture,
+            Verb::Restore,
+        ]
+        .into(),
         constraints: Constraints {
             architectures: vec!["amd64".into(), "arm64".into()],
             isolation: Isolation::Container,
@@ -430,6 +436,7 @@ fn cross_context_arguments_for(
     decl: &CapabilityDecl,
     target_instance: &str,
     target_ctx: &str,
+    target_pool: &str,
 ) -> Value {
     let mut args = json!({});
     let schema = decl.input.value();
@@ -447,11 +454,20 @@ fn cross_context_arguments_for(
         );
         return args;
     }
+    if decl.name.as_str() == names::PLACEMENT_PLAN_V1 {
+        return json!({
+            "memory_mib": 1024,
+            "providers": [target_instance],
+        });
+    }
     if let Some(ptr) = &decl.instance {
         set_json_pointer(&mut args, ptr, json!(target_instance));
     }
     if schema.pointer("/properties/instance").is_some() {
         set_json_pointer(&mut args, "/instance", json!(target_instance));
+    }
+    if schema.pointer("/properties/pool").is_some() {
+        set_json_pointer(&mut args, "/pool", json!(target_pool));
     }
     if let Some(qb) = &decl.bulkhead {
         let val = if qb.pointer == "/instance" {
@@ -493,7 +509,7 @@ async fn assert_boundary_refused(
         fence,
     };
     let key = IntentKey::new("exhaustiveness-check").expect("intent key");
-    let call = EffectCall {
+    let make_call = || EffectCall {
         attempt: &attempt,
         daemon: daemon_id,
         capability: &decl.name,
@@ -510,27 +526,92 @@ async fn assert_boundary_refused(
         context,
     };
 
-    let err = match &decl.effect {
+    match &decl.effect {
         Effect::RepeatableRead(exec)
         | Effect::IdempotentWrite(exec)
-        | Effect::NonReplayable(exec) => exec.execute(call).await.expect_err(label),
-        Effect::ReconcilableWrite(rec) => {
-            let exec_err = rec.execute(call).await.expect_err(label);
+        | Effect::NonReplayable(exec) => {
+            let exec_err = exec.execute(make_call()).await.expect_err(label);
             assert_eq!(
                 exec_err.reason.as_str(),
                 BOUNDARY_REASON,
-                "{} execute ({label}): got {exec_err:?}",
+                "{} execute ({label}): expected {BOUNDARY_REASON}, got {exec_err:?}",
                 decl.name
             );
-            rec.reconcile(call).await.expect_err(label)
+            let interact_err = exec.interact(make_call(), None).await.expect_err(label);
+            assert_eq!(
+                interact_err.reason.as_str(),
+                BOUNDARY_REASON,
+                "{} interact ({label}): expected {BOUNDARY_REASON}, got {interact_err:?}",
+                decl.name
+            );
+        }
+        Effect::ReconcilableWrite(rec) => {
+            let exec_err = rec.execute(make_call()).await.expect_err(label);
+            assert_eq!(
+                exec_err.reason.as_str(),
+                BOUNDARY_REASON,
+                "{} execute ({label}): expected {BOUNDARY_REASON}, got {exec_err:?}",
+                decl.name
+            );
+            let interact_err = rec.interact(make_call(), None).await.expect_err(label);
+            assert_eq!(
+                interact_err.reason.as_str(),
+                BOUNDARY_REASON,
+                "{} interact ({label}): expected {BOUNDARY_REASON}, got {interact_err:?}",
+                decl.name
+            );
+            let rec_err = rec.reconcile(make_call()).await.expect_err(label);
+            assert_eq!(
+                rec_err.reason.as_str(),
+                BOUNDARY_REASON,
+                "{} reconcile ({label}): expected {BOUNDARY_REASON}, got {rec_err:?}",
+                decl.name
+            );
         }
     };
-    assert_eq!(
-        err.reason.as_str(),
-        BOUNDARY_REASON,
-        "{} ({label}): expected {BOUNDARY_REASON}, got {err:?}",
-        decl.name
-    );
+}
+
+fn assert_plan_output_scoped(
+    output: &serde_json::Map<String, Value>,
+    forbidden: &[&str],
+    label: &str,
+) {
+    let is_forbidden = |v: &Value| {
+        v.get("instance")
+            .and_then(Value::as_str)
+            .is_some_and(|inst| forbidden.contains(&inst))
+    };
+    if let Some(sel) = output.get("selected") {
+        assert!(!is_forbidden(sel), "{label}: selected leaked {sel:?}");
+    }
+    if let Some(apply) = output.get("apply") {
+        assert!(!is_forbidden(apply), "{label}: apply leaked {apply:?}");
+    }
+    if let Some(Value::Array(judged)) = output.get("judged") {
+        assert!(
+            !judged.iter().any(is_forbidden),
+            "{label}: judged leaked {judged:?}"
+        );
+    }
+    if let Some(Value::Object(plan)) = output.get("plan") {
+        if let Some(sel) = plan.get("selected") {
+            assert!(!is_forbidden(sel), "{label}: plan.selected leaked {sel:?}");
+        }
+        if let Some(apply) = plan.get("apply") {
+            assert!(!is_forbidden(apply), "{label}: plan.apply leaked {apply:?}");
+        }
+        if let Some(pm) = plan.get("pool_member") {
+            assert!(!is_forbidden(pm), "{label}: plan.pool_member leaked {pm:?}");
+        }
+        for key in ["candidates", "read"] {
+            if let Some(Value::Array(rows)) = plan.get(key) {
+                assert!(
+                    !rows.iter().any(is_forbidden),
+                    "{label}: plan.{key} leaked {rows:?}"
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -545,6 +626,11 @@ async fn every_registered_capability_and_fast_read_enforces_context_boundary_or_
     let bundles_dir = config_dir.join("bundles");
     std::fs::create_dir_all(&bundles_dir).expect("bundles dir");
     install_mockcloud_bundle(&bundles_dir);
+    std::fs::write(
+        config_dir.join(swd::pools::FILE),
+        "pools:\n  - {name: personal-pool, instance: mockcloud-personal, source: mockcloud-personal/seed, size: 1}\n  - {name: work-pool, instance: mockcloud-work, source: mockcloud-work/seed, size: 1}\n",
+    )
+    .expect("write pools.yaml");
 
     let mut config = Config::default();
     config.instances.push(InstanceSpec {
@@ -664,21 +750,25 @@ async fn every_registered_capability_and_fast_read_enforces_context_boundary_or_
         let schema = decl.input.value();
         let has_instance_arg = schema.pointer("/properties/instance").is_some();
         let has_machine_arg = schema.pointer("/properties/machine").is_some();
+        let has_pool_arg = schema.pointer("/properties/pool").is_some();
         let has_provider_binding = configured_instances.contains(decl.provider.as_str());
         let is_grant_verb = matches!(name, names::ACCESS_GRANT_V1 | names::ACCESS_REVOKE_V1);
         let is_providers_observe = name == names::PROVIDERS_OBSERVE_V1;
+        let is_placement_plan = name == names::PLACEMENT_PLAN_V1;
         let requires_guard = has_instance_arg
             || has_machine_arg
+            || has_pool_arg
             || decl.instance.is_some()
             || decl.bulkhead.is_some()
             || has_provider_binding
             || is_grant_verb
-            || is_providers_observe;
+            || is_providers_observe
+            || is_placement_plan;
 
         if requires_guard {
             if neutral_set.contains(name) {
                 audit_errors.push(format!(
-                    "guarded capability {name} (instance_arg={has_instance_arg}, machine_arg={has_machine_arg}, instance={:?}, bulkhead={:?}, provider={:?}) MUST NOT appear in CONTEXT_NEUTRAL_CAPABILITIES",
+                    "guarded capability {name} (instance_arg={has_instance_arg}, machine_arg={has_machine_arg}, pool_arg={has_pool_arg}, instance={:?}, bulkhead={:?}, provider={:?}) MUST NOT appear in CONTEXT_NEUTRAL_CAPABILITIES",
                     decl.instance,
                     decl.bulkhead.as_ref().map(|b| &b.pointer),
                     decl.provider
@@ -697,7 +787,7 @@ async fn every_registered_capability_and_fast_read_enforces_context_boundary_or_
                 };
                 let key = IntentKey::new("exhaust-providers-work").expect("key");
                 let args = json!({});
-                let call = EffectCall {
+                let make_call = || EffectCall {
                     attempt: &attempt,
                     daemon: &daemon_id,
                     capability: &decl.name,
@@ -713,28 +803,53 @@ async fn every_registered_capability_and_fast_read_enforces_context_boundary_or_
                     delegation: None,
                     context: &work,
                 };
-                let receipt = match &decl.effect {
-                    Effect::RepeatableRead(exec) => {
-                        exec.execute(call).await.expect("providers.observe execute")
-                    }
-                    other => panic!("unexpected effect class for providers.observe.v1: {other:?}"),
+                let Effect::RepeatableRead(exec) = &decl.effect else {
+                    panic!(
+                        "unexpected effect class for providers.observe.v1: {:?}",
+                        decl.effect
+                    );
                 };
-                let rows = receipt
-                    .output
-                    .get("providers")
-                    .and_then(Value::as_array)
-                    .expect("providers array");
-                assert!(
-                    rows.iter().all(|row| {
-                        row.get("instance").and_then(Value::as_str) == Some("mockcloud-work")
-                    }),
-                    "providers.observe.v1 in work leaked non-work instances: {rows:?}"
-                );
+                for (mode, receipt) in [
+                    (
+                        "execute",
+                        exec.execute(make_call())
+                            .await
+                            .expect("providers.observe execute"),
+                    ),
+                    (
+                        "interact",
+                        match exec
+                            .interact(make_call(), None)
+                            .await
+                            .expect("providers.observe interact")
+                        {
+                            Interacted::Done(r) => r,
+                            other => panic!("unexpected interact outcome: {other:?}"),
+                        },
+                    ),
+                ] {
+                    let rows = receipt
+                        .output
+                        .get("providers")
+                        .and_then(Value::as_array)
+                        .expect("providers array");
+                    assert!(
+                        rows.iter().all(|row| {
+                            row.get("instance").and_then(Value::as_str) == Some("mockcloud-work")
+                        }),
+                        "providers.observe.v1 {mode} in work leaked non-work instances: {rows:?}"
+                    );
+                }
                 guarded_checked.push(name.to_owned());
                 continue;
             }
 
-            let work_args = cross_context_arguments_for(decl, "mockcloud-personal", "personal");
+            let work_args = cross_context_arguments_for(
+                decl,
+                "mockcloud-personal",
+                "personal",
+                "personal-pool",
+            );
             assert_boundary_refused(
                 decl,
                 &work,
@@ -745,7 +860,8 @@ async fn every_registered_capability_and_fast_read_enforces_context_boundary_or_
             )
             .await;
 
-            let deleg_args = cross_context_arguments_for(decl, "mockcloud-work", "work");
+            let deleg_args =
+                cross_context_arguments_for(decl, "mockcloud-work", "work", "work-pool");
             assert_boundary_refused(
                 decl,
                 &default_ctx,
@@ -755,6 +871,72 @@ async fn every_registered_capability_and_fast_read_enforces_context_boundary_or_
                 "delegated default caller targeting work instance",
             )
             .await;
+
+            if is_placement_plan {
+                let now = SystemClock.now();
+                let op_id = OperationId::from_parts(now, 9003);
+                let fence: Fence = serde_json::from_value(json!(1)).expect("fence");
+                let attempt = Attempt {
+                    operation: op_id,
+                    restart: RestartCount::default(),
+                    fence,
+                };
+                let key = IntentKey::new("exhaust-plan-scope").expect("key");
+                let Effect::RepeatableRead(exec) = &decl.effect else {
+                    panic!(
+                        "unexpected effect class for placement.plan.v1: {:?}",
+                        decl.effect
+                    );
+                };
+                for (caller_ctx, caller_deleg, req_args, forbidden, label) in [
+                    (
+                        &work,
+                        None,
+                        json!({"memory_mib": 1024}),
+                        vec!["mockcloud-personal"],
+                        "work unconstrained placement.plan.v1",
+                    ),
+                    (
+                        &work,
+                        None,
+                        json!({"memory_mib": 1024, "providers": ["mockcloud"]}),
+                        vec!["mockcloud-personal"],
+                        "work kind-filtered placement.plan.v1",
+                    ),
+                    (
+                        &default_ctx,
+                        Some(&delegation),
+                        json!({"memory_mib": 1024}),
+                        vec!["mockcloud-personal", "mockcloud-work"],
+                        "delegated default unconstrained placement.plan.v1",
+                    ),
+                ] {
+                    let make_call = || EffectCall {
+                        attempt: &attempt,
+                        daemon: &daemon_id,
+                        capability: &decl.name,
+                        arguments: &req_args,
+                        provider: &decl.provider,
+                        fences: &[],
+                        children: &[],
+                        key: &key,
+                        accepted: now,
+                        leases: &[],
+                        steps: &[],
+                        missing: &[],
+                        delegation: caller_deleg,
+                        context: caller_ctx,
+                    };
+                    let exec_receipt = exec.execute(make_call()).await.expect(label);
+                    assert_plan_output_scoped(&exec_receipt.output, &forbidden, label);
+                    let interact_receipt =
+                        match exec.interact(make_call(), None).await.expect(label) {
+                            Interacted::Done(r) => r,
+                            other => panic!("{label}: unexpected interact outcome: {other:?}"),
+                        };
+                    assert_plan_output_scoped(&interact_receipt.output, &forbidden, label);
+                }
+            }
             guarded_checked.push(name.to_owned());
         } else {
             if !neutral_set.contains(name) {
@@ -772,21 +954,32 @@ async fn every_registered_capability_and_fast_read_enforces_context_boundary_or_
         audit_errors.join("\n")
     );
 
-    assert!(
-        guarded_checked.len() >= 15,
-        "expected many guarded compute/machine/workspace/access capabilities, found {}: {guarded_checked:?}",
-        guarded_checked.len()
-    );
+    for required in [
+        names::MACHINE_CREATE_V1,
+        names::MACHINE_START_V1,
+        names::MACHINE_STOP_V1,
+        names::MACHINE_DELETE_V1,
+        names::MACHINE_FORK_V1,
+        names::MACHINE_CHECKPOINT_V1,
+        names::MACHINE_REVERT_V1,
+        names::POOL_BORROW_V1,
+        names::PLACEMENT_PLAN_V1,
+    ] {
+        assert!(
+            guarded_checked.iter().any(|c| c == required),
+            "expected conditional/guarded capability {required} to be registered and verified; checked={guarded_checked:?}"
+        );
+    }
 
-    // 3. Exhaustively test ALL FastReads routes (`workspace.read.v1`, `workspace.search.v1`,
-    //    `workspace.list.v1`, plus any future capability served by FastReads).
+    // 3. Exhaustively test ALL FastReads routes (`sw_family_workspace::FAST_READS`:
+    //    `read`, `search`, `list`, `outline`, `capsule`).
     let fast = composed.fast.as_ref().expect("fast reads registered");
     let mut fast_checked = BTreeSet::new();
-    for cap in registered_names.iter().map(String::as_str).chain([
-        sw_family_workspace::READ,
-        sw_family_workspace::SEARCH,
-        sw_family_workspace::LIST,
-    ]) {
+    for cap in registered_names
+        .iter()
+        .map(String::as_str)
+        .chain(sw_family_workspace::FAST_READS.iter().copied())
+    {
         if !fast.serves(cap) || !fast_checked.insert(cap.to_owned()) {
             continue;
         }
@@ -820,9 +1013,13 @@ async fn every_registered_capability_and_fast_read_enforces_context_boundary_or_
             .expect_err("delegated default fast-read targeting work must fail");
         assert_eq!(deleg_err.reason.as_str(), BOUNDARY_REASON, "{deleg_err:?}");
     }
-    assert!(
-        fast_checked.len() >= 3,
-        "expected >= 3 FastReads routes, got {fast_checked:?}"
+    let expected_fast: BTreeSet<String> = sw_family_workspace::FAST_READS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    assert_eq!(
+        fast_checked, expected_fast,
+        "expected full sw_family_workspace::FAST_READS ({expected_fast:?}), got {fast_checked:?}"
     );
 
     daemon.stop();

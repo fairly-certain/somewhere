@@ -511,7 +511,7 @@ fn compose(
         &mut composer,
         sw_family_pools::Settings {
             follow: !pools.is_empty(),
-            pools,
+            pools: pools.clone(),
         },
     )
     .map_err(composition_error)?;
@@ -651,7 +651,7 @@ fn compose(
     composer.classes(sw_family_ingress::CLASSES);
     composer.classes(sw_family_pools::CLASSES);
     extras.register(&mut composer)?;
-    crate::context_guards::enforce_capability_context_boundaries(&mut composer, config);
+    crate::context_guards::enforce_capability_context_boundaries(&mut composer, config, &pools);
     composer.approvals(Arc::new(crate::approvals::FileApprovals::new(
         crate::approvals::path(config_path),
     )));
