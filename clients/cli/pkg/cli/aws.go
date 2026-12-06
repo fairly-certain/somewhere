@@ -686,10 +686,10 @@ func buildAWSCLIInstallPlan(env awsLoginEnv) *awsCLIInstallPlan {
 				},
 			}
 		}
-		const macCmd = `tmp="$(mktemp -d)" && trap 'rm -rf "$tmp"' EXIT && curl -fsSL https://awscli.amazonaws.com/AWSCLIV2.pkg -o "$tmp/AWSCLIV2.pkg" && sig="$(pkgutil --check-signature "$tmp/AWSCLIV2.pkg")" && printf '%s\n' "$sig" | grep -Fq "Status: signed by a developer certificate issued by Apple for distribution" && printf '%s\n' "$sig" | grep -Fq "Developer ID Installer: AMZN Mobile LLC" && sudo installer -pkg "$tmp/AWSCLIV2.pkg" -target /`
+		const macCmd = `tmp="$(mktemp -d)" && trap 'rm -rf "$tmp"' EXIT && curl -fsSL https://awscli.amazonaws.com/AWSCLIV2.pkg -o "$tmp/AWSCLIV2.pkg" && sig="$(pkgutil --check-signature "$tmp/AWSCLIV2.pkg")" && printf '%s\n' "$sig" | grep -Fq "Status: signed by a developer certificate issued by Apple for distribution" && printf '%s\n' "$sig" | grep -Fq "1. Developer ID Installer: AMZN Mobile LLC (94KV3E626L)" && sudo installer -pkg "$tmp/AWSCLIV2.pkg" -target /`
 		return &awsCLIInstallPlan{
 			label:       "the official AWS CLI v2 macOS package installer (AWSCLIV2.pkg, signature-verified)",
-			commandHint: "curl -fsSL https://awscli.amazonaws.com/AWSCLIV2.pkg -o /tmp/AWSCLIV2.pkg && pkgutil --check-signature /tmp/AWSCLIV2.pkg && sudo installer -pkg /tmp/AWSCLIV2.pkg -target /",
+			commandHint: macCmd,
 			cmd: func(stdin io.Reader, stdout, stderr io.Writer) (runner.Command, error) {
 				for _, tool := range []string{"curl", "pkgutil"} {
 					if _, err := env.lookPath(tool); err != nil {
@@ -727,7 +727,7 @@ func buildAWSCLIInstallPlan(env awsLoginEnv) *awsCLIInstallPlan {
 		)
 		return &awsCLIInstallPlan{
 			label:       "the official AWS CLI v2 Linux installer into ~/.local/bin (GPG-verified, no sudo required)",
-			commandHint: fmt.Sprintf(`curl -fsSL %s -o /tmp/awscliv2.zip && curl -fsSL %s -o /tmp/awscliv2.zip.sig && gpg --verify /tmp/awscliv2.zip.sig /tmp/awscliv2.zip && unzip -q /tmp/awscliv2.zip -d /tmp/awscli-install && /tmp/awscli-install/aws/install --install-dir "$HOME/.local/aws-cli" --bin-dir "$HOME/.local/bin" --update`, url, sigURL),
+			commandHint: fmt.Sprintf(`Follow %s to download %s + %s, verify against AWS CLI Team key fingerprint %s, and run aws/install --install-dir "$HOME/.local/aws-cli" --bin-dir "$HOME/.local/bin" --update`, awsCLIInstallDocsURL, url, sigURL, awsCLITeamPGPFingerprint),
 			cmd: func(stdin io.Reader, stdout, stderr io.Writer) (runner.Command, error) {
 				for _, tool := range []string{"curl", "unzip", "gpg"} {
 					if _, err := env.lookPath(tool); err != nil {

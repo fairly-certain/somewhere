@@ -226,7 +226,7 @@ func TestBuildAWSCLIInstallPlanSignatureVerification(t *testing.T) {
 		script := strings.Join(cmd.Args, " ")
 		for _, want := range []string{
 			"pkgutil --check-signature",
-			"Developer ID Installer: AMZN Mobile LLC",
+			"1. Developer ID Installer: AMZN Mobile LLC (94KV3E626L)",
 			"Status: signed by a developer certificate issued by Apple for distribution",
 		} {
 			if !strings.Contains(script, want) {
