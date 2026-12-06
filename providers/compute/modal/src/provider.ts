@@ -171,7 +171,8 @@ export const MODAL_TIERS: Record<ModalSize, { cpu: number; vcpu: number; memory_
 };
 
 /**
- * Official Modal per-GPU hourly rates (per-second price * 3600 from modal.com/pricing).
+ * Official Modal per-GPU hourly rates (per-second price * 3600 from modal.com/pricing)
+ * and documented per-container max GPU counts (modal.com/docs/guide/gpu).
  * Billed in addition to container CPU and memory meters.
  */
 export const MODAL_GPU_RATES_USD_PER_HOUR: Record<string, number> = {
@@ -188,33 +189,40 @@ export const MODAL_GPU_RATES_USD_PER_HOUR: Record<string, number> = {
   B200: 7.4916,
 };
 
+const MODAL_GPU_MAX_COUNT: Record<string, number> = {
+  T4: 8,
+  L4: 8,
+  A10: 4,
+  A10G: 4,
+  L40S: 8,
+  A100: 8,
+  "A100-40GB": 8,
+  "A100-80GB": 8,
+  H100: 8,
+  H200: 8,
+  B200: 8,
+};
+
 /**
- * Estimates the worst-case hourly GPU cost for a Modal `gpu` config string
- * (e.g. `"T4"`, `"H100!"`, `"A100-80GB:2"`, or comma-separated fallbacks `"A100-80GB,H100"`).
- * Returns `undefined` if any entry is malformed or unrecognized so callers can fail closed.
+ * Validates and prices a single Modal `gpu` config string supported by the Modal bridge
+ * (e.g. `"T4"`, `"H100!"`, `"A100-80GB:2"`). Rejects comma fallback lists, counts above Modal's
+ * documented per-GPU limits, and unrecognized models so callers fail closed.
  */
 export function estimateModalGpuHourlyRate(gpuSpec: string): { rate: number; normalized: string } | undefined {
   const trimmed = gpuSpec.trim();
-  if (!trimmed) return undefined;
-  const parts = trimmed.split(",").map((p) => p.trim());
-  if (parts.some((p) => p.length === 0)) return undefined;
-
-  let maxRate = 0;
-  const normalizedParts: string[] = [];
-  for (const part of parts) {
-    const match = /^([A-Za-z0-9-]+)(!?)(?::([1-9]\d*))?$/.exec(part);
-    if (!match) return undefined;
-    const modelKey = match[1]!.toUpperCase();
-    const pin = match[2] ?? "";
-    const count = match[3] ? Number.parseInt(match[3], 10) : 1;
-    if (!Number.isInteger(count) || count < 1 || count > 8) return undefined;
-    const unitRate = MODAL_GPU_RATES_USD_PER_HOUR[modelKey];
-    if (unitRate === undefined) return undefined;
-    const partRate = Number((unitRate * count).toFixed(4));
-    if (partRate > maxRate) maxRate = partRate;
-    normalizedParts.push(count > 1 ? `${modelKey}${pin}:${count}` : `${modelKey}${pin}`);
-  }
-  return { rate: maxRate, normalized: normalizedParts.join(",") };
+  if (!trimmed || trimmed.includes(",")) return undefined;
+  const match = /^([A-Za-z0-9-]+)(!?)(?::([1-9]\d*))?$/.exec(trimmed);
+  if (!match) return undefined;
+  const modelKey = match[1]!.toUpperCase();
+  const pin = match[2] ?? "";
+  const count = match[3] ? Number.parseInt(match[3], 10) : 1;
+  const unitRate = MODAL_GPU_RATES_USD_PER_HOUR[modelKey];
+  const maxCount = MODAL_GPU_MAX_COUNT[modelKey];
+  if (unitRate === undefined || maxCount === undefined) return undefined;
+  if (!Number.isInteger(count) || count < 1 || count > maxCount) return undefined;
+  const rate = Number((unitRate * count).toFixed(4));
+  const normalized = count > 1 ? `${modelKey}${pin}:${count}` : `${modelKey}${pin}`;
+  return { rate, normalized };
 }
 
 function mapModalState(raw: string): MachineState {
@@ -290,6 +298,21 @@ class ModalInstance implements ComputeInstance {
   async accountIdentity(_cx?: ReadContext): Promise<AccountIdentity | undefined> {
     const workspace = extractModalWorkspaceId(this.baseUrl);
     return workspace ? { kind: "modal", accountId: workspace } : undefined;
+  }
+
+  private validatedGpu(action: Action, resource: string): string | undefined {
+    const raw = this.config.gpu?.trim();
+    if (!raw) return undefined;
+    const est = estimateModalGpuHourlyRate(raw);
+    if (!est) {
+      throw new Refusal(
+        Reason.SW_PROVIDER_FAILED,
+        `unsupported or unpriced Modal gpu specification ${JSON.stringify(raw)} (supported: A10/A10G up to :4; T4/L4/L40S/A100/A100-40GB/A100-80GB/H100/H200/B200 up to :8; comma fallback lists are not supported by the bridge)`,
+      )
+        .withAction(action)
+        .withResource(resource);
+    }
+    return est.normalized;
   }
 
   private fallbackResource(name: string): Resource {
@@ -447,6 +470,7 @@ class ModalInstance implements ComputeInstance {
     if (existing) admitVerb("allocate", name, { kind: "listed", state: mapModalState(existing.state) });
 
     const tier = MODAL_TIERS[this.defaultSize];
+    const resolvedGpu = this.validatedGpu("create", name);
     const labels = this.resolveLabels(cx, request);
     const res = await this.apiHttp("create", {
       method: "POST",
@@ -459,7 +483,7 @@ class ModalInstance implements ComputeInstance {
         timeout_seconds: Math.max(30, Math.round(cx.ttlSeconds ?? this.defaultTtlSeconds)),
         encrypted_ports: this.config.expose_ports ?? [],
         ...(this.config.region ? { region: this.config.region } : {}),
-        ...(this.config.gpu ? { gpu: this.config.gpu } : {}),
+        ...(resolvedGpu ? { gpu: resolvedGpu } : {}),
         labels,
       },
       headers: { "Idempotency-Key": cx.key },
@@ -908,6 +932,9 @@ class ModalInstance implements ComputeInstance {
     }
 
     const rawSnapId = unscopeCaptureOrRefuse(this.instanceId, request.capture, "restore");
+    const targetNameHint = "in_place" in request.into ? request.into.in_place.resource : request.into.new.name;
+    // Validate GPU before any destructive DELETE on in-place restore.
+    const resolvedGpu = this.validatedGpu("restore", targetNameHint);
     const sandboxes = await orUnknown("restore", async () => (await this.listSandboxes(cx.signal)).sandboxes);
     const tier = MODAL_TIERS[this.defaultSize];
     const labels = this.resolveLabels(cx);
@@ -960,6 +987,8 @@ class ModalInstance implements ComputeInstance {
         memory_mib: memoryMib,
         timeout_seconds: Math.max(60, Math.round(cx.ttlSeconds ?? this.defaultTtlSeconds)),
         encrypted_ports: this.config.expose_ports ?? [],
+        ...(this.config.region ? { region: this.config.region } : {}),
+        ...(resolvedGpu ? { gpu: resolvedGpu } : {}),
         labels,
       },
       headers: { "Idempotency-Key": cx.key },

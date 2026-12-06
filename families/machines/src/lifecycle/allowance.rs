@@ -380,11 +380,35 @@ pub(super) async fn enforce(
         }
 
         let econ_cost = if let Some(econ) = &served.economics {
-            econ.observe()
-                .await
-                .ok()
-                .and_then(|e| e.effective_hourly_cost(memory_mib))
-                .map(|c| c.per_hour)
+            match econ.observe().await {
+                Ok(observed) => {
+                    if observed
+                        .quotas
+                        .as_ref()
+                        .is_some_and(|q| q.can_start == Some(false))
+                    {
+                        return Err(refused(
+                            reason::SW_MACHINE_ALLOWANCE,
+                            format!(
+                                "provider {instance_id} economics reports can_start=false (refusing PAYG create without a valid price estimate)"
+                            ),
+                        ));
+                    }
+                    match observed.effective_hourly_cost(memory_mib) {
+                        Some(cost) => Some(cost.per_hour),
+                        None if !observed.tiers.is_empty() => {
+                            return Err(refused(
+                                reason::SW_MACHINE_ALLOWANCE,
+                                format!(
+                                    "provider {instance_id} has no available priced tier (memory_mib={memory_mib:?}); refusing PAYG create fallback"
+                                ),
+                            ));
+                        }
+                        None => None,
+                    }
+                }
+                Err(_) => None,
+            }
         } else {
             None
         };

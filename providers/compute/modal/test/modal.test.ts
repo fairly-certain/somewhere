@@ -460,12 +460,14 @@ describe("provider-modal manifest, bridge lifecycle, and economics", () => {
     };
 
     expect(estimateModalGpuHourlyRate("t4")?.rate).toBe(MODAL_GPU_RATES_USD_PER_HOUR.T4);
+    expect(estimateModalGpuHourlyRate("L4:8")?.rate).toBe(Number((MODAL_GPU_RATES_USD_PER_HOUR.L4! * 8).toFixed(4)));
+    expect(estimateModalGpuHourlyRate("A10:4")?.rate).toBe(Number((MODAL_GPU_RATES_USD_PER_HOUR.A10! * 4).toFixed(4)));
+    expect(estimateModalGpuHourlyRate("A10:8")).toBeUndefined();
     expect(estimateModalGpuHourlyRate("H100!")?.rate).toBe(MODAL_GPU_RATES_USD_PER_HOUR.H100);
     expect(estimateModalGpuHourlyRate("H100:2")?.rate).toBe(Number((MODAL_GPU_RATES_USD_PER_HOUR.H100! * 2).toFixed(4)));
-    expect(estimateModalGpuHourlyRate("A100-80GB,H100")?.rate).toBe(MODAL_GPU_RATES_USD_PER_HOUR.H100);
+    expect(estimateModalGpuHourlyRate("A100-80GB,H100")).toBeUndefined();
     expect(estimateModalGpuHourlyRate("UNKNOWN-GPU")).toBeUndefined();
     expect(estimateModalGpuHourlyRate("H100:0")).toBeUndefined();
-    expect(estimateModalGpuHourlyRate("A100-80GB,UNKNOWN")).toBeUndefined();
 
     // Known GPU adds GPU rate on top of CPU+memory tier rate.
     const h100Inst = await app.spec.configure(
@@ -492,7 +494,7 @@ describe("provider-modal manifest, bridge lifecycle, and economics", () => {
       Number((expectedCpuMem + MODAL_GPU_RATES_USD_PER_HOUR["A100-80GB"]! * 2).toFixed(4)),
     );
 
-    // Unrecognized GPU fails closed instead of approving against CPU-only pricing.
+    // Unrecognized GPU fails closed on both economics and direct allocate().
     const badGpuInst = await app.spec.configure(
       { size: "small", gpu: "B999" },
       { instance: "modal-bad-gpu", clock: readCx.clock, net: emptyNet },
@@ -501,5 +503,49 @@ describe("provider-modal manifest, bridge lifecycle, and economics", () => {
     expect(badEcon.tiers.every((t) => !t.available)).toBe(true);
     expect(badEcon.quotas?.can_start).toBe(false);
     expect(badEcon.notes).toContain("unpriced gpu B999");
+    await expect(
+      badGpuInst.allocate!(
+        { attempt: { operation: "op-bad", restart: 0, fence: 1 }, key: "k-bad-gpu", daemon: {}, capability: "machine.create.v1", signal: readCx.signal, metadata: {} },
+        { name: "m-bad", spec: {} },
+      ),
+    ).rejects.toThrow("unsupported or unpriced Modal gpu specification");
+
+    // restore() forwards configured gpu and region so restored GPU sandboxes do not silently downgrade to CPU.
+    let restoreBody: Record<string, unknown> | undefined;
+    const captureNet = {
+      async http(_dest: string, req: { method: string; path: string; json?: unknown }): Promise<HttpResponse> {
+        if (req.method === "POST" && req.path === "/v1/sandboxes") {
+          restoreBody = req.json as Record<string, unknown>;
+          const text = JSON.stringify({ id: "sb-gpu-2", name: "m-restored", state: "stopped", memory_mib: 4096 });
+          return {
+            status: 201,
+            headers: [],
+            body: new TextEncoder().encode(text),
+            text: () => text,
+            json: <T>() => JSON.parse(text) as T,
+            header: () => undefined,
+          };
+        }
+        const text = JSON.stringify({ sandboxes: [] });
+        return {
+          status: 200,
+          headers: [],
+          body: new TextEncoder().encode(text),
+          text: () => text,
+          json: <T>() => JSON.parse(text) as T,
+          header: () => undefined,
+        };
+      },
+    } as unknown as Net;
+    const restoreInst = await app.spec.configure(
+      { size: "default", gpu: "l4", region: "us-east" },
+      { instance: "modal-l4", clock: readCx.clock, net: captureNet },
+    );
+    await restoreInst.restore!(
+      { attempt: { operation: "op-res", restart: 0, fence: 1 }, key: "k-res-gpu", daemon: {}, capability: "machine.restore.v1", signal: readCx.signal },
+      { capture: "modal-l4::im-snap-1", into: { new: { name: "m-restored", spec: {} } } },
+    );
+    expect(restoreBody?.gpu).toBe("L4");
+    expect(restoreBody?.region).toBe("us-east");
   });
 });
