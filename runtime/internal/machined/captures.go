@@ -623,5 +623,5 @@ func (r *Registry) withCaptureRestores(ctx context.Context, result MachineObserv
 			result.Machines[i].BrokerChannel = c.Directory
 		}
 	}
-	return result, nil
+	return r.withAdmittedRestores(ctx, result)
 }

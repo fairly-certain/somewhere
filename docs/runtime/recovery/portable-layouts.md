@@ -49,8 +49,8 @@ A valid mapping alone certifies neither source discovery nor usable guest mounts
 
 ## Compatibility and import
 
-The existing pack, verify and unpack commands consume schema 2 through the
-[portable archive contract](../../../runtime/internal/runtimebackup/README.md).
+The historical pack, verify and unpack commands consumed schema 2 through the
+retired portable archive contract.
 The archive framing remains version 1. Older readers refuse the newer manifest before output publication.
 Schema-1 archive fields, limits and encoded bytes remain unchanged, without inferred attachments.
 

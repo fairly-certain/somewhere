@@ -200,7 +200,10 @@ func (r *Registry) storageCleanupRetention(ctx context.Context, p StorageCleanup
  (SELECT count(*) FROM builder_seal_reservations s JOIN builder_seal_captures c ON c.reservation_id=s.id WHERE s.machine_id=?) +
  (SELECT count(*) FROM base_generations g JOIN root_checkpoints c ON c.id=g.checkpoint_id WHERE c.machine_id=?) +
  (SELECT count(*) FROM root_restores x WHERE x.machine_id=? OR x.source_checkpoint_id IN (SELECT id FROM root_checkpoints WHERE machine_id=?)) +
- (SELECT count(*) FROM base_verifications WHERE stage<>'abandoned' AND (first_machine_id=? OR second_machine_id=?))`, p.Machine.ID, p.Machine.ID, p.Machine.ID, p.Machine.ID, p.Machine.ID, p.Machine.ID).Scan(&count)
+ (SELECT count(*) FROM base_verifications WHERE stage<>'abandoned' AND (first_machine_id=? OR second_machine_id=?)) +
+ (SELECT count(*) FROM portable_exports WHERE (machine_id=? OR checkpoint_id IN (SELECT id FROM root_checkpoints WHERE machine_id=?)) AND stage<>'ready') +
+ (SELECT count(*) FROM portable_restores WHERE machine_id=? AND stage<>'ready')`,
+		p.Machine.ID, p.Machine.ID, p.Machine.ID, p.Machine.ID, p.Machine.ID, p.Machine.ID, p.Machine.ID, p.Machine.ID, p.Machine.ID).Scan(&count)
 	if err != nil || count != 0 {
 		return errors.Join(ErrMachineDestruction, err)
 	}

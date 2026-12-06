@@ -26,7 +26,3 @@ Read the guide matching your task. Return to the [documentation index](../README
 - [Linux base refresh, freshness and rollback](base-refresh.md)
 - [Host Git mirrors](git-mirror.md)
 - [Host artefact cache](artifact-cache.md)
-
-## Preparing a migration from Incus
-
-- [Independent backup copies (`sw-machined machine conversion copy-backup`)](somewhere-conversion-backup-copies.md)

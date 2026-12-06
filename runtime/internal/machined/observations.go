@@ -59,6 +59,15 @@ type MachineObservation struct {
 	RootCheckpoint           *RootCheckpointOperation         `json:"root_checkpoint,omitempty" yaml:"root_checkpoint,omitempty"`
 	CaptureRestore           *CaptureRestoreOperation         `json:"capture_restore,omitempty" yaml:"capture_restore,omitempty"`
 	BrokerChannel            string                           `json:"broker_channel,omitempty" yaml:"broker_channel,omitempty"`
+	AdmittedRestore          *AdmittedRestore                 `json:"admitted_restore,omitempty" yaml:"admitted_restore,omitempty"`
+}
+
+// AdmittedRestore preserves read-only inventory and SSH identity visibility for
+// completed portable restores admitted in existing schema-72 registries.
+type AdmittedRestore struct {
+	RestoreID string                 `json:"restore_id" yaml:"restore_id"`
+	Root      *RootDisk              `json:"root,omitempty" yaml:"root,omitempty"`
+	Identity  *GuestInstanceIdentity `json:"identity,omitempty" yaml:"identity,omitempty"`
 }
 
 type ResumeOperation struct {
@@ -669,9 +678,80 @@ func cloneObservations(result MachineObservations) MachineObservations {
 			value := *items[i].JournalUpdatedAt
 			items[i].JournalUpdatedAt = &value
 		}
+		if items[i].AdmittedRestore != nil {
+			value := *items[i].AdmittedRestore
+			if value.Root != nil {
+				root := *value.Root
+				value.Root = &root
+			}
+			if value.Identity != nil {
+				id := *value.Identity
+				if id.PublicKeys != nil {
+					keys := make(map[string]string, len(id.PublicKeys))
+					for k, v := range id.PublicKeys {
+						keys[k] = v
+					}
+					id.PublicKeys = keys
+				}
+				value.Identity = &id
+			}
+			items[i].AdmittedRestore = &value
+		}
 	}
 	result.Machines = items
 	return result
+}
+
+// withAdmittedRestores attaches read-only metadata for completed portable
+// restores already admitted in schema-72 registries, without exposing restore
+// creation or admission endpoints.
+func (r *Registry) withAdmittedRestores(ctx context.Context, result MachineObservations) (MachineObservations, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT a.restore_id, a.machine_id, p.name, p.record
+ FROM application_restores a
+ JOIN portable_restores p ON p.id=a.restore_id AND p.machine_id=a.machine_id AND p.actor_uid=a.actor_uid
+ WHERE p.stage='ready' ORDER BY a.restore_id`)
+	if err != nil {
+		return result, err
+	}
+	defer func() { _ = rows.Close() }()
+	type admittedRow struct {
+		restore *AdmittedRestore
+		machine Machine
+	}
+	admitted := map[string]admittedRow{}
+	for rows.Next() {
+		var restoreID, machineID, name string
+		var raw []byte
+		if err := rows.Scan(&restoreID, &machineID, &name, &raw); err != nil {
+			return result, err
+		}
+		var rec struct {
+			Stage    string                 `json:"stage"`
+			Name     string                 `json:"name"`
+			Machine  *Machine               `json:"machine"`
+			Root     *RootDisk              `json:"root"`
+			Identity *GuestInstanceIdentity `json:"identity"`
+		}
+		if err := json.Unmarshal(raw, &rec); err != nil || !importIDPattern.MatchString(restoreID) || rec.Stage != "ready" || rec.Name != name || rec.Machine == nil || rec.Machine.ID != machineID || rec.Machine.Spec.Purpose != PortableRestorePurpose || rec.Machine.Spec.Name != name || rec.Root == nil || rec.Root.MachineID != machineID || rec.Root.Stage != "ready" || rec.Identity == nil || rec.Identity.Binding != (GuestInstanceBinding{MachineID: machineID, RootID: rec.Root.ID, RootGUID: rec.Root.GUID, Name: name}) {
+			return result, errors.New("inconsistent admitted restore record")
+		}
+		admitted[machineID] = admittedRow{
+			restore: &AdmittedRestore{RestoreID: restoreID, Root: rec.Root, Identity: rec.Identity},
+			machine: *rec.Machine,
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return result, err
+	}
+	for i := range result.Machines {
+		if a, ok := admitted[result.Machines[i].Machine.ID]; ok {
+			if result.Machines[i].Machine != a.machine {
+				return result, errors.New("inconsistent admitted restore machine observation")
+			}
+			result.Machines[i].AdmittedRestore = a.restore
+		}
+	}
+	return result, nil
 }
 
 // ObserveMachine observes the machine id alone, as ObserveMachines observes

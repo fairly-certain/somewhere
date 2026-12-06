@@ -1,8 +1,12 @@
 package machined
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -85,5 +89,42 @@ func TestNativePersistentStorageIncludesAllMachineTaggedVolumes(t *testing.T) {
 				t.Fatalf("ignored %s device", change)
 			}
 		})
+	}
+}
+
+func TestPersistentStorageProtocolReturnsConflictOnErrPersistentStorage(t *testing.T) {
+	t.Parallel()
+	r, machine, _, _, _ := canaryRegistry(t)
+	defer func() { _ = r.Close() }()
+	if _, err := r.StartBootstrapCanary(t.Context(), machine.ID, strings.Repeat("b", 32), 123, false); err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := r.Launches(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempt := attempts[0]
+	attempt.Plan.Root.GUID = "999999"
+	raw, err := json.Marshal(attempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.db.ExecContext(t.Context(), "UPDATE launch_attempts SET record=? WHERE id=?", raw, attempt.ID); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/v1/machines/"+machine.ID+"/persistent-storage", nil)
+	req.Header.Set(protocolHeader, strconv.Itoa(ProtocolVersion))
+	req = req.WithContext(context.WithValue(req.Context(), peerKey{}, uint32(123)))
+	rec := httptest.NewRecorder()
+	runtimeHandler(r).ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want %d (%s)", rec.Code, http.StatusConflict, rec.Body.String())
+	}
+	var apiErr apiError
+	if err := json.Unmarshal(rec.Body.Bytes(), &apiErr); err != nil {
+		t.Fatal(err)
+	}
+	if apiErr.Code != "portable-export-incomplete" {
+		t.Fatalf("code = %q, want %q", apiErr.Code, "portable-export-incomplete")
 	}
 }

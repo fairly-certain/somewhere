@@ -141,6 +141,5 @@ idle machines with ordinary `machine.stop.v1` Operations; see
 [idle machines](operations.md#idle-machines). Restart swd after changing the
 timeout.
 
-Incus is retired from current Linux provisioning and machine workflows. Historical
-conversion records and [backup-copy recovery](somewhere-conversion-backup-copies.md)
-remain readable without an installed Incus provider.
+Incus and its conversion backup-copy tooling are retired from current Linux
+provisioning and machine workflows.

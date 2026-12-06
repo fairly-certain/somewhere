@@ -14,6 +14,7 @@ type applicationTarget struct {
 	Instance    backend.Instance
 	Observation machined.MachineObservation
 	Clone       machined.GenerationClone
+	Restored    *machined.AdmittedRestore
 	Imported    bool
 }
 type applicationInventory struct {
@@ -69,8 +70,37 @@ func (b Backend) inventory(ctx context.Context, r runner.Runner) (applicationInv
 	if err := b.addImportedMachines(observed, &result); err != nil {
 		return applicationInventory{}, err
 	}
+	if err := b.addRestoredMachines(observed, &result); err != nil {
+		return applicationInventory{}, err
+	}
 	sort.Slice(result.Instances, func(i, j int) bool { return result.Instances[i].Name < result.Instances[j].Name })
 	return result, nil
+}
+
+// Previously admitted completed portable restores remain visible read-only
+// without inventing a clone origin or requiring restore-creation endpoints.
+func (b Backend) addRestoredMachines(observed machined.MachineObservations, result *applicationInventory) error {
+	for _, o := range observed.Machines {
+		restored := o.AdmittedRestore
+		if restored == nil || o.Retirement != nil {
+			continue
+		}
+		m := o.Machine
+		if !validID(restored.RestoreID) || !validID(m.ID) || m.Spec.Purpose != machined.PortableRestorePurpose || restored.Root == nil || restored.Identity == nil || restored.Root.MachineID != m.ID || restored.Root.Stage != "ready" || restored.Identity.Binding != (machined.GuestInstanceBinding{MachineID: m.ID, RootID: restored.Root.ID, RootGUID: restored.Root.GUID, Name: m.Spec.Name}) {
+			return fmt.Errorf("inconsistent restored application machine %s", restored.RestoreID)
+		}
+		if _, exists := result.Targets[m.Spec.Name]; exists {
+			return fmt.Errorf("duplicate application machine name %s", m.Spec.Name)
+		}
+		state := o.State
+		if state == "" {
+			state = "unknown"
+		}
+		instance := backend.Instance{ID: m.ID, Name: m.Spec.Name, State: state, Distro: "ubuntu", Arch: m.Architecture, Username: m.GuestUser, Address: o.Address, Resources: machineResources(o, observed.CompletedAt)}
+		result.Instances = append(result.Instances, instance)
+		result.Targets[instance.Name] = applicationTarget{Instance: instance, Observation: o, Restored: restored}
+	}
+	return nil
 }
 func (b Backend) List(ctx context.Context, r runner.Runner) ([]backend.Instance, error) {
 	inventory, err := b.inventory(ctx, r)
@@ -108,6 +138,9 @@ func (b Backend) List(ctx context.Context, r runner.Runner) ([]backend.Instance,
 func (t applicationTarget) guestIdentity() (string, *machined.RootDisk, *machined.GuestInstanceIdentity) {
 	if t.Imported {
 		return "ready", t.Observation.RootDisk, nil
+	}
+	if t.Restored != nil {
+		return "ready", t.Restored.Root, t.Restored.Identity
 	}
 	return t.Clone.Stage, t.Clone.Root, t.Clone.Identity
 }

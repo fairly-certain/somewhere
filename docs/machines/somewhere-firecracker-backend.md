@@ -8,8 +8,7 @@ network before creating or importing machines.
 
 The backend invokes the current host Somewhere executable through the normal runner.
 Lifecycle, files and guest commands reuse the checked runtime CLI and SDK. It
-requires a runtime supporting published application clones and explicit restore
-admission. An older service refuses before allocation.
+requires a runtime supporting published application clones. An older service refuses before allocation.
 See [application publication](../runtime/bases/application-publication.md)
 for the admitted construction and complete captured storage required first.
 
@@ -30,21 +29,16 @@ The solver profile selects sixteen CPUs and 24576 MiB. Reprovisioning and recove
 preserve existing concrete limits. These settings do not resize an existing VM.
 
 `base` is a protected publication alias, not a guest. Normal inventory includes
-publication-bound application clone journals and explicitly admitted completed portable restores,
-with their observed states. Restored machines retain their own disk and activated
-guest identity. Their backup is provenance, so they do not acquire a clone origin. It
-excludes builders, protected verification machines, raw bootstrap guests and
+publication-bound application clone journals and any previously admitted completed
+portable restores, with their observed states. Restored machines retain their own disk
+and activated guest identity. Their backup is provenance, so they do not acquire a clone
+origin. It excludes builders, protected verification machines, raw bootstrap guests and
 retired destinations. Technical qualification fixtures cannot enter normal bulk
 sleep, provision or destroy flows merely because the runtime knows about them.
 
-A completed portable restore enters normal application workflows only after:
-
-```sh
-sw-machined host runtime admit-application-restore RESTORE_ID
-```
-
-Schema 70 retains this admission. Completing a recovery experiment alone does not
-expose it to bulk actions. The same restore ID safely repeats the admission.
+Portable backup export, import, restore and admission commands have been retired;
+previously admitted restored machines recorded in schema 72 remain visible read-only in
+inventory and SSH host-key lookups.
 
 ## Imported development machines
 
@@ -458,8 +452,8 @@ tests replace native application, SSH/editor, clean-host and recovery qualificat
 Existing-VM resizing and discarding a held saved generation for a cold restart need
 their own checked runtime operations.
 
-Firecracker is the Linux default. Incus provisioning and provider selection have
-been retired; historical backup readers and conversion provenance remain available.
+Firecracker is the Linux default. Incus provisioning, provider selection and
+conversion backup-copy tooling have been retired.
 Apple container is the supported Mac runtime. Consult the
 replacement plan for
 the original design and the review records for qualification limits.

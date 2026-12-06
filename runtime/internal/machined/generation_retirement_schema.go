@@ -91,12 +91,14 @@ func (r *Registry) generationRetirementReferences(ctx context.Context, id string
 	if err != nil {
 		return err
 	}
-	clones := map[string]bool{}
+	exports, clones := map[string]bool{}, map[string]bool{}
 	for _, c := range items {
 		idColumn := ""
 		switch c.table + "." + c.column {
-		case "generation_clones.generation_id":
+		case "portable_exports.disk_generation_id", "generation_clones.generation_id":
 			idColumn = "id"
+		case "portable_export_volumes.generation_id", "portable_export_volumes.checkpoint_id":
+			idColumn = "export_id"
 		case "generation_clone_members.source_snapshot_id":
 			idColumn = "clone_id"
 		}
@@ -131,18 +133,33 @@ func (r *Registry) generationRetirementReferences(ctx context.Context, id string
 			return err
 		}
 		for _, owner := range ids {
-			if clones[owner] {
-				continue
+			if c.table == "portable_exports" || c.table == "portable_export_volumes" {
+				if exports[owner] {
+					continue
+				}
+				var stage string
+				var gen sql.NullString
+				var uncleaned int
+				if err := r.db.QueryRowContext(ctx, `SELECT e.stage, e.disk_generation_id,
+ (SELECT count(*) FROM portable_export_volumes v WHERE v.export_id=e.id AND (v.cleaned<>1 OR v.generation_id<>e.disk_generation_id))
+ FROM portable_exports e WHERE e.id=?`, owner).Scan(&stage, &gen, &uncleaned); err != nil || !gen.Valid || gen.String != id || stage != "ready" || uncleaned != 0 {
+					return ErrGenerationRetirement
+				}
+				exports[owner] = true
+			} else {
+				if clones[owner] {
+					continue
+				}
+				p, err := r.generationClone(ctx, owner)
+				if err != nil || p.Source.ID != id {
+					return ErrGenerationRetirement
+				}
+				retired, err := r.machineRetired(ctx, p.Machine.ID)
+				if err != nil || !retired {
+					return ErrGenerationRetirement
+				}
+				clones[owner] = true
 			}
-			p, err := r.generationClone(ctx, owner)
-			if err != nil || p.Source.ID != id {
-				return ErrGenerationRetirement
-			}
-			retired, err := r.machineRetired(ctx, p.Machine.ID)
-			if err != nil || !retired {
-				return ErrGenerationRetirement
-			}
-			clones[owner] = true
 		}
 	}
 	return nil

@@ -156,9 +156,30 @@ LISTS = {
     "machine-memory-cleanups": {"ready"},
     "generation-retirements": {"ready", "cancelled"},
     "artifacts/imports": {"complete", "failed"},
+    "portable-exports": {"ready"},
+    "portable-imports": {"ready"},
+    "portable-restores": {"ready"},
+    "portable-restore-cancellations": {"ready"},
     "captures": {"ready", "retired"},
     "capture-restores": {"ready"},
 }
+
+# Legacy endpoints retired from newer daemons: only queried and checked when the running
+# daemon's /v1/status advertises the corresponding capability, so rolling upgrades from older
+# daemons still drain in-flight portable work while upgrades between new daemons skip them.
+CAPABILITY_LISTS = {
+    "portable-exports": "portable-checkpoint-exports",
+    "portable-imports": "portable-backup-imports",
+    "portable-restores": "portable-backup-restores",
+    "portable-restore-cancellations": "portable-restore-cancellation",
+}
+
+def optional_lists(status_path):
+    _, _, caps = status_fields(load(status_path, "the runtime status"), "the runtime status")
+    cap_set = set(caps)
+    for name, cap in CAPABILITY_LISTS.items():
+        if cap in cap_set:
+            print(name)
 
 def status_before(path, release):
     status = load(path, "the runtime status")
@@ -228,7 +249,12 @@ def in_flight(work, read, mode, *accepts):
     # A record of a machine that is retired, or that the observations no longer hold, is closed
     # like such a clone: no step can follow on a machine that is gone.
     live = {m["machine"]["id"] for m in observed if not m.get("retirement")}
+    _, _, caps = status_fields(load(f"{work}/status-before.json", "the runtime status"), "the runtime status")
+    cap_set = set(caps)
     for name, rest in LISTS.items():
+        need = CAPABILITY_LISTS.get(name)
+        if need and need not in cap_set:
+            continue
         for item in records(f"{work}/{name.replace('/', '-')}.json", name):
             if item.get("stage") in rest:
                 continue
@@ -312,18 +338,24 @@ def after(work):
         print("not yet:\n  " + "\n  ".join(lost))
         sys.exit(5)
 
-{"status-before": status_before, "in-flight": in_flight, "after": after}[sys.argv[1]](*sys.argv[2:])
+{"status-before": status_before, "optional-lists": optional_lists, "in-flight": in_flight, "after": after}[sys.argv[1]](*sys.argv[2:])
 PY
 
 # check_in_flight reads every record an unprivileged GET can see and refuses work in flight.
 check_in_flight() { # READ: first or second
   local name
+  local -a lists=(
+    root-checkpoints root-restores machine-suspensions machine-resumes machine-process-retirements
+    machine-file-cleanups machine-network-cleanups machine-storage-cleanups machine-account-cleanups
+    machine-memory-cleanups generation-retirements artifacts/imports
+    captures capture-restores
+  )
   api /v1/observations >"$work/observations.json" || { echo 'refused: the runtime observations do not answer' >&2; return 3; }
   api /v1/generation-clones >"$work/generation-clones.json" || { echo 'refused: the generation clones do not answer' >&2; return 3; }
-  for name in root-checkpoints root-restores machine-suspensions machine-resumes machine-process-retirements \
-    machine-file-cleanups machine-network-cleanups machine-storage-cleanups machine-account-cleanups \
-    machine-memory-cleanups generation-retirements artifacts/imports \
-    captures capture-restores; do
+  while IFS= read -r name; do
+    [[ -n "$name" ]] && lists+=("$name")
+  done < <(python3 -I "$work/check.py" optional-lists "$work/status-before.json")
+  for name in "${lists[@]}"; do
     api "/v1/$name" >"$work/${name//\//-}.json" || { echo "refused: /v1/$name does not answer" >&2; return 3; }
   done
   python3 -I "$work/check.py" in-flight "$work" "$1" "$($apply && echo apply || echo review)" "${accepts[@]}" || return 3

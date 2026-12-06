@@ -71,7 +71,7 @@ pool or original artifact files. It also permits download while native cleanup
 remains pending. The checked archive therefore remains accessible when the
 source pool is unavailable. Retain its journal and independent local copy.
 
-The [archive tooling](../../../runtime/internal/runtimebackup/README.md) can extract its
+The retired archive tooling extracted its
 files into a new private directory. Extraction does not register or boot a VM.
 The separate restore owner applies the existing artifact catalog and compatibility
 checks before creating a destination or executing a VMM.

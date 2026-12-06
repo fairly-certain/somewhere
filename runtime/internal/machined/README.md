@@ -59,8 +59,8 @@ Storage and launch preparation check actual capacity. `defined` means the
 manager has recorded the intent. Use the [root disk procedure](../../../docs/runtime/storage/disks.md)
 and [launch review](../../../docs/runtime/execution/launch.md) before starting a
 [bootstrap canary](../../../docs/runtime/canary.md). Reads leave guests asleep.
-For Incus exports, see the [independent backup-copy stage](../../../docs/machines/somewhere-conversion-backup-copies.md)
-and the [Firecracker conversion and recovery guide](../../../docs/machines/somewhere-firecracker-backend.md).
+See the [Firecracker machine backend guide](../../../docs/machines/somewhere-firecracker-backend.md)
+for normal application machine workflows.
 
 ## Protocol and recovery
 
@@ -83,7 +83,7 @@ for installed manager rollback and private backups.
 | Create, start or diagnose a guest | [Cold lifecycle](../../../docs/runtime/execution/cold-machines.md), [runtime doctor](../../../docs/runtime/doctor.md) and [observations](../../../docs/runtime/execution/observations.md) |
 | Execute commands or deliver files | [Guest execution](../../../docs/runtime/execution/execution.md) and [file delivery](../../../docs/runtime/execution/files.md) |
 | Build, verify or publish an application base | [Base publication](../../../docs/runtime/bases/application-publication.md) |
-| Capture, export or restore disks | [Machine captures](../../../docs/runtime/recovery/machine-captures.md), [portable exports](../../../docs/runtime/recovery/portable-exports.md) and [portable restoration](../../../docs/runtime/recovery/portable-restores.md) |
+| Capture or restore disks | [Machine captures](../../../docs/runtime/recovery/machine-captures.md) and [root disk checkpoints](../../../docs/runtime/recovery/checkpoints.md) |
 | Retire unused disk generations | [Generation retirement](../../../docs/runtime/recovery/generation-retirement.md) |
 
 Before operating a host, check the installed capabilities and the live

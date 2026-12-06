@@ -178,6 +178,12 @@ func (r *Registry) ReserveMachineDestruction(ctx context.Context, machine, reque
 	if r.guestStreams[machine] != 0 {
 		return previous, ErrMachineDestruction
 	}
+	var pending int
+	if err := r.db.QueryRowContext(ctx, `SELECT
+ (SELECT count(*) FROM portable_exports WHERE (machine_id=? OR checkpoint_id IN (SELECT id FROM root_checkpoints WHERE machine_id=?)) AND stage<>'ready') +
+ (SELECT count(*) FROM portable_restores WHERE machine_id=? AND stage<>'ready')`, machine, machine, machine).Scan(&pending); err != nil || pending != 0 {
+		return previous, errors.Join(ErrMachineDestruction, err)
+	}
 	item, err := r.destructionSnapshot(ctx, machine, transferred)
 	if err != nil {
 		return previous, err
@@ -291,7 +297,7 @@ func (r *Registry) AbandonMachineDestruction(ctx context.Context, id string, act
 		return item, err
 	}
 	var started int
-	if err := r.db.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM machine_process_retirements WHERE reservation_id=?)+(SELECT count(*) FROM machine_state_retirements WHERE reservation_id=?)", id, id).Scan(&started); err != nil || started != 0 {
+	if err := r.db.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM machine_process_retirements WHERE reservation_id=?)+(SELECT count(*) FROM machine_state_retirements WHERE reservation_id=?)+(SELECT count(*) FROM portable_restore_cancellations WHERE reservation_id=?)", id, id, id).Scan(&started); err != nil || started != 0 {
 		return item, errors.Join(ErrMachineDestruction, err)
 	}
 	machine, err := r.Machine(ctx, item.Machine.ID)

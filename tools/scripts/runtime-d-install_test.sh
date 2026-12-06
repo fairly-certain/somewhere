@@ -206,6 +206,23 @@ run --apply
 expect 3 "root-checkpoints c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1 of machine m1 is planned" "a checkpoint in flight"
 changed_nothing "a checkpoint in flight"
 
+# A new daemon without portable capabilities skips removed portable endpoints cleanly.
+setup 72
+for legacy in portable-exports portable-imports portable-restores portable-restore-cancellations; do
+  touch "$work/api/$legacy.fail"
+done
+run
+expect 0 "Review complete." "new daemon skips removed portable endpoints"
+changed_nothing "new daemon skips removed portable endpoints"
+
+# Rolling upgrade from an older daemon advertising portable capabilities still refuses in-flight portable work.
+setup 72
+printf '{"protocol": 1, "registry_schema": 72, "registry_id": "r1", "capabilities": ["machine-captures", "broker-channels", "portable-checkpoint-exports", "portable-backup-imports", "portable-backup-restores", "portable-restore-cancellation"]}\n' >"$work/api/status.json"
+echo '[{"id": "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1", "machine_id": "m1", "stage": "copying"}]' >"$work/api/portable-exports.json"
+run --apply
+expect 3 "portable-exports e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1 of machine m1 is copying" "old daemon portable export in flight"
+changed_nothing "old daemon portable export in flight"
+
 # A record of a machine that is gone is closed, not in flight.
 setup 72
 echo '[{"id": "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2", "machine_id": "gone", "stage": "planned"}]' >"$work/api/root-checkpoints.json"
