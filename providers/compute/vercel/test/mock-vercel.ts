@@ -196,8 +196,10 @@ export async function startMockVercel(certDir: string, port = 0, options?: MockV
       if (method === "POST" && sub === "cmd") {
         if (!sb) return send(404, { error: { message: "session not found" } });
         const args: string[] = Array.isArray(jsonBody.args) ? jsonBody.args : [];
-        const argv = [String(jsonBody.command ?? "sh"), ...args].map(portableBinTrue);
-        const proc = Bun.spawnSync(argv, { stdout: "pipe", stderr: "pipe" });
+        const proc = Bun.spawnSync([String(jsonBody.command ?? "sh"), ...args].map(portableBinTrue), {
+          stdout: "pipe",
+          stderr: "pipe",
+        });
         const cid = `cmd_${seq++}`;
         cmds.set(cid, {
           id: cid,
