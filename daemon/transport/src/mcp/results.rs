@@ -210,13 +210,25 @@ impl Mcp {
             .await
         {
             sw_kernel::HydratedOutput::Hydrated { output, .. } => (machine_data(&output), None),
-            sw_kernel::HydratedOutput::Oversized { reference, bytes } => {
+            sw_kernel::HydratedOutput::Oversized {
+                reference,
+                bytes,
+                partial_output,
+            } => {
+                if let Some(partial) = partial_output.as_ref().and_then(machine_data) {
+                    return (Some(partial), None);
+                }
                 if let Some(inline) = machine_data(&result.output) {
                     return (Some(inline), None);
                 }
-                let retained = match self.daemon.log_reader().await {
-                    Ok(log) => log.retained(reference).ok().flatten(),
-                    Err(_) => None,
+                const MAX_PREVIEW_PARSE_BYTES: u64 = 256 << 10;
+                let retained = if bytes <= MAX_PREVIEW_PARSE_BYTES {
+                    match self.daemon.log_reader().await {
+                        Ok(log) => log.retained(reference).ok().flatten(),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
                 };
                 let preview = retained.map(|retained| {
                     let value = match &retained.body {

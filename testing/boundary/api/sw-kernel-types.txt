@@ -565,7 +565,7 @@ sw_kernel_types::IndexedRows: impl IndexedRows :: fn from_values(rows: impl Into
 sw_kernel_types::IndexedRows: impl IndexedRows :: fn is_empty(&self) -> bool
 sw_kernel_types::IndexedRows: impl IndexedRows :: fn len(&self) -> usize
 sw_kernel_types::IndexedRows: impl IndexedRows :: fn pinned_count(&self) -> usize
-sw_kernel_types::IndexedRows: impl IndexedRows :: fn prefix_bytes(&self) -> &[usize]
+sw_kernel_types::IndexedRows: impl IndexedRows :: fn prefix_bytes(&self) -> &[u128]
 sw_kernel_types::IndexedRows: impl IndexedRows :: fn rows(&self) -> &[SizedRow]
 sw_kernel_types::IndexedRows: impl IndexedRows :: fn slice(&self, budget: Budget, at: Cursor, offset: usize) -> (Vec<Value>, Omissions)
 sw_kernel_types::IndexedRows: struct IndexedRows {..}  #[derive(Clone, Debug, Default, PartialEq)]
@@ -1357,7 +1357,7 @@ sw_kernel_types::cursor::Epoch: pub use sw_kernel_types::Epoch
 sw_kernel_types::cursor::ParseCursorError: pub use sw_kernel_types::ParseCursorError
 sw_kernel_types::cursor::Seq: pub use sw_kernel_types::Seq
 sw_kernel_types::cut: fn cut<T>(rows: &[T], size: impl Fn(&T) -> usize, pinned: impl Fn(&T) -> bool, budget: Budget, at: Cursor, offset: usize) -> Cut
-sw_kernel_types::cut_prefix: fn cut_prefix(total: usize, pinned_count: usize, prefix_bytes: &[usize], budget: Budget, at: Cursor, offset: usize) -> (Range<usize>, Omissions)
+sw_kernel_types::cut_prefix: fn cut_prefix(total: usize, pinned_count: usize, prefix_bytes: &[u128], budget: Budget, at: Cursor, offset: usize) -> (Range<usize>, Omissions)
 sw_kernel_types::describe: mod
 sw_kernel_types::describe::CALLABLE: const CALLABLE: &str = "callable"
 sw_kernel_types::describe::CliHint.columns: Vec<String>

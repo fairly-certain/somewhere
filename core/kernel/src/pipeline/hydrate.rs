@@ -24,8 +24,14 @@ pub enum HydratedOutput {
         output: serde_json::Map<String, Value>,
         hydrated_bytes: usize,
     },
-    /// A required artifact exceeded the caller's remaining byte budget; nothing was replaced.
-    Oversized { reference: EvidenceId, bytes: u64 },
+    /// A required artifact exceeded the caller's remaining byte budget; `partial_output`
+    /// carries the already-hydrated top-level map (with compact bulk stubs intact) when only a
+    /// nested bulk member exceeded budget.
+    Oversized {
+        reference: EvidenceId,
+        bytes: u64,
+        partial_output: Option<serde_json::Map<String, Value>>,
+    },
     /// A required artifact was missing or unreadable; caller should leave `output_artifact`
     /// intact.
     Unavailable,
@@ -247,19 +253,25 @@ fn read_bounded_artifact(
     budget: usize,
 ) -> Result<Vec<u8>, HydratedOutput> {
     let ref_str = reference.to_string();
-    let raw_len: i64 = conn
+    let (raw_len, derived_from): (i64, Option<String>) = conn
         .query_row(
-            "SELECT LENGTH(CAST(body AS BLOB)) FROM artifacts WHERE ref = ?1",
+            "SELECT LENGTH(body), derived_from FROM artifacts WHERE ref = ?1",
             [&ref_str],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(|_| HydratedOutput::Unavailable)?;
+    // Artifacts carrying F33 `derived_from` lineage must be read through `sw://views/evidence`
+    // so source-access revocation and non-recallable delivery receipts are enforced.
+    if derived_from.is_some() {
+        return Err(HydratedOutput::Unavailable);
+    }
     let byte_len_u64 = u64::try_from(raw_len).unwrap_or(u64::MAX);
     let byte_len = usize::try_from(raw_len).unwrap_or(usize::MAX);
     if used.saturating_add(byte_len) > budget {
         return Err(HydratedOutput::Oversized {
             reference,
             bytes: byte_len_u64,
+            partial_output: None,
         });
     }
     let body: Vec<u8> = conn
@@ -273,6 +285,7 @@ fn read_bounded_artifact(
         return Err(HydratedOutput::Oversized {
             reference,
             bytes: body.len() as u64,
+            partial_output: None,
         });
     }
     *used = used.saturating_add(body.len());
@@ -327,22 +340,33 @@ pub(crate) fn hydrate_result_output_bounded(
     let budget = max_bytes.min(MAX_HYDRATE_BYTES);
     let mut used = 0usize;
 
-    let finalize = |mut map: serde_json::Map<String, Value>, mut used: usize| -> HydratedOutput {
+    let finalize = |map: serde_json::Map<String, Value>, mut used: usize| -> HydratedOutput {
+        let mut expanded = map.clone();
         match hydrate_spilled_bulk_members_bounded(
             conn,
             &result.artifacts,
-            &mut map,
+            &mut expanded,
             &mut used,
             budget,
         ) {
             Ok(()) => HydratedOutput::Hydrated {
-                output: map,
+                output: expanded,
                 hydrated_bytes: used,
+            },
+            Err(HydratedOutput::Oversized {
+                reference, bytes, ..
+            }) => HydratedOutput::Oversized {
+                reference,
+                bytes,
+                partial_output: Some(map),
             },
             Err(outcome) => outcome,
         }
     };
 
+    if !result.output.is_empty() {
+        return finalize(result.output.clone(), used);
+    }
     if keeps_evidence
         && result.state == TerminalKind::Succeeded
         && let Some(first) = result.artifacts.first()
@@ -356,9 +380,6 @@ pub(crate) fn hydrate_result_output_bounded(
             Ok(Value::Object(map)) => finalize(map, used),
             _ => HydratedOutput::Unavailable,
         };
-    }
-    if !result.output.is_empty() {
-        return finalize(result.output.clone(), used);
     }
     if let Some(out_ev) = result.output_artifact {
         let body = match read_bounded_artifact(conn, out_ev, &mut used, budget) {
@@ -483,7 +504,7 @@ mod tests {
     fn test_conn() -> Connection {
         let conn = Connection::open_in_memory().expect("in-memory sqlite");
         conn.execute(
-            "CREATE TABLE artifacts (ref TEXT PRIMARY KEY, body BLOB NOT NULL)",
+            "CREATE TABLE artifacts (ref TEXT PRIMARY KEY, body BLOB NOT NULL, derived_from TEXT)",
             [],
         )
         .expect("create artifacts table");
@@ -634,9 +655,14 @@ mod tests {
         // One byte below total reports Oversized without mutating anything (BTreeMap visits
         // "stderr" before "stdout", so "stdout" is the second bulk member that crosses budget).
         match hydrate_result_output_bounded(&conn, &fx.whole_result, false, None, total - 1) {
-            HydratedOutput::Oversized { reference, bytes } => {
+            HydratedOutput::Oversized {
+                reference,
+                bytes,
+                partial_output,
+            } => {
                 assert_eq!(reference, fx.art_stdout.reference);
                 assert_eq!(bytes, fx.art_stdout.bytes);
+                assert!(partial_output.is_some());
             }
             other => panic!("expected Oversized on second bulk member, got {other:?}"),
         }
@@ -649,9 +675,14 @@ mod tests {
             None,
             (fx.art_whole.bytes - 1) as usize,
         ) {
-            HydratedOutput::Oversized { reference, bytes } => {
+            HydratedOutput::Oversized {
+                reference,
+                bytes,
+                partial_output,
+            } => {
                 assert_eq!(reference, fx.art_whole.reference);
                 assert_eq!(bytes, fx.art_whole.bytes);
+                assert!(partial_output.is_none());
             }
             other => panic!("expected Oversized on whole artifact, got {other:?}"),
         }
@@ -680,6 +711,26 @@ mod tests {
             HydratedOutput::Hydrated { hydrated_bytes, .. } if hydrated_bytes == total
         ));
         assert_eq!(MAX_HYDRATE_BYTES, 16 * 1024 * 1024);
+
+        // Artifact carrying F33 `derived_from` lineage is refused (`Unavailable`) so callers
+        // must go through `sw://views/evidence` (enforcing source revocation & delivery logs).
+        conn.execute(
+            "UPDATE artifacts SET derived_from = ?1 WHERE ref = ?2",
+            (
+                r#"{"instance":"gdocs","object":"doc-1"}"#,
+                fx.art_whole.reference.to_string(),
+            ),
+        )
+        .expect("set derived_from");
+        assert_eq!(
+            hydrate_result_output_bounded(&conn, &fx.whole_result, false, None, total),
+            HydratedOutput::Unavailable
+        );
+        conn.execute(
+            "UPDATE artifacts SET derived_from = NULL WHERE ref = ?1",
+            [fx.art_whole.reference.to_string()],
+        )
+        .expect("clear derived_from");
 
         // Missing artifact returns Unavailable.
         conn.execute(

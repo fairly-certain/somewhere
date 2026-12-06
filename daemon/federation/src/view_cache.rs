@@ -68,7 +68,7 @@ pub(crate) struct CachedMerged {
     chunks: Vec<Arc<Vec<SizedRow>>>,
     order: Vec<(u32, u32)>,
     pub(crate) pinned_count: usize,
-    pub(crate) prefix_bytes: Vec<usize>,
+    pub(crate) prefix_bytes: Vec<u128>,
     pub(crate) coverage: Vec<Coverage>,
     last_read: Timestamp,
 }
@@ -397,13 +397,13 @@ impl CatalogueCache {
         let order = pinned_idx;
         let mut prefix_bytes = Vec::with_capacity(order.len() + 1);
         prefix_bytes.push(0);
-        let mut acc = 0usize;
+        let mut acc = 0u128;
         for &(chunk, idx) in &order {
             let bytes = chunks
                 .get(chunk as usize)
                 .and_then(|c| c.get(idx as usize))
                 .map_or(0, |r| r.bytes);
-            acc = acc.saturating_add(bytes);
+            acc = acc.saturating_add(bytes as u128);
             prefix_bytes.push(acc);
         }
 
@@ -512,23 +512,23 @@ impl CatalogueCache {
         }
         let mut prefix_bytes = Vec::with_capacity(total + 1);
         prefix_bytes.push(0);
-        let mut acc = 0usize;
+        let mut acc = 0u128;
         for r in &own_pinned {
-            acc = acc.saturating_add(r.bytes);
+            acc = acc.saturating_add(r.bytes as u128);
             prefix_bytes.push(acc);
         }
         for pos in 0..merged.pinned_count {
             let b = merged.row_at(pos).map_or(0, |r| r.bytes);
-            acc = acc.saturating_add(b);
+            acc = acc.saturating_add(b as u128);
             prefix_bytes.push(acc);
         }
         for r in &own_unpinned {
-            acc = acc.saturating_add(r.bytes);
+            acc = acc.saturating_add(r.bytes as u128);
             prefix_bytes.push(acc);
         }
         for pos in merged.pinned_count..rep_total {
             let b = merged.row_at(pos).map_or(0, |r| r.bytes);
-            acc = acc.saturating_add(b);
+            acc = acc.saturating_add(b as u128);
             prefix_bytes.push(acc);
         }
         let (range, omissions) = cut_prefix(

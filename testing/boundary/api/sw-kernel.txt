@@ -296,7 +296,7 @@ sw_kernel::Host::Component: Component
 sw_kernel::Host::Subprocess: Subprocess
 sw_kernel::HydratedOutput: enum HydratedOutput  #[derive(Clone, Debug, PartialEq)]
 sw_kernel::HydratedOutput::Hydrated: Hydrated { output: serde_json::Map<String, Value>, hydrated_bytes: usize }
-sw_kernel::HydratedOutput::Oversized: Oversized { reference: EvidenceId, bytes: u64 }
+sw_kernel::HydratedOutput::Oversized: Oversized { reference: EvidenceId, bytes: u64, partial_output: Option<serde_json::Map<String, Value>> }
 sw_kernel::HydratedOutput::Unavailable: Unavailable
 sw_kernel::Id: pub use sw_kernel_types::Id
 sw_kernel::IdSource: pub use sw_kernel_types::IdSource

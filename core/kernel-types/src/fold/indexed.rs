@@ -83,7 +83,7 @@ impl SizedRow {
 pub fn cut_prefix(
     total: usize,
     pinned_count: usize,
-    prefix_bytes: &[usize],
+    prefix_bytes: &[u128],
     budget: Budget,
     at: Cursor,
     offset: usize,
@@ -107,9 +107,9 @@ pub fn cut_prefix(
             let next_bytes = prefix_bytes
                 .get(end.saturating_add(1))
                 .copied()
-                .unwrap_or(usize::MAX)
+                .unwrap_or(u128::MAX)
                 .saturating_sub(base_bytes);
-            if next_bytes > max_bytes {
+            if next_bytes > max_bytes as u128 {
                 break;
             }
         }
@@ -118,9 +118,10 @@ pub fn cut_prefix(
     let omissions = if end < total {
         let total_bytes = prefix_bytes.get(total).copied().unwrap_or(0);
         let end_bytes = prefix_bytes.get(end).copied().unwrap_or(0);
+        let rem_bytes = total_bytes.saturating_sub(end_bytes);
         Omissions {
             rows: total.saturating_sub(end),
-            bytes: total_bytes.saturating_sub(end_bytes),
+            bytes: usize::try_from(rem_bytes).unwrap_or(usize::MAX),
             continuation: Some(Continuation { at, offset: end }),
             detail: None,
         }
@@ -136,7 +137,7 @@ pub fn cut_prefix(
 pub struct IndexedRows {
     rows: Vec<SizedRow>,
     pinned_count: usize,
-    prefix_bytes: Vec<usize>,
+    prefix_bytes: Vec<u128>,
 }
 
 impl IndexedRows {
@@ -159,9 +160,9 @@ impl IndexedRows {
         let rows = pinned;
         let mut prefix_bytes = Vec::with_capacity(rows.len().saturating_add(1));
         prefix_bytes.push(0);
-        let mut acc = 0usize;
+        let mut acc = 0u128;
         for row in &rows {
-            acc = acc.saturating_add(row.bytes);
+            acc = acc.saturating_add(row.bytes as u128);
             prefix_bytes.push(acc);
         }
         Self {
@@ -192,7 +193,7 @@ impl IndexedRows {
         &self.rows
     }
 
-    pub fn prefix_bytes(&self) -> &[usize] {
+    pub fn prefix_bytes(&self) -> &[u128] {
         &self.prefix_bytes
     }
 
