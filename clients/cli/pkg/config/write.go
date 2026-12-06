@@ -245,6 +245,8 @@ func UpsertInstance(path, instanceID, kind string) (bool, error) {
 
 // UpsertInstanceWithConfig behaves like UpsertInstance and seeds explicitConfig (falling back
 // to defaultInstanceConfigForKind(kind) when explicitConfig is empty) on newly inserted entries.
+// When instanceID is already registered under the same kind and explicitConfig is non-empty,
+// explicitConfig keys are merged into its configuration mapping if any value differs.
 func UpsertInstanceWithConfig(path, instanceID, kind string, explicitConfig map[string]string) (bool, error) {
 	cfg := explicitConfig
 	if len(cfg) == 0 {
@@ -252,7 +254,7 @@ func UpsertInstanceWithConfig(path, instanceID, kind string, explicitConfig map[
 	}
 	added := false
 	err := Edit(path, func(root *yaml.Node) error {
-		return upsertInstanceInRoot(path, root, instanceID, kind, cfg, &added)
+		return upsertInstanceInRoot(path, root, instanceID, kind, cfg, explicitConfig, &added)
 	})
 	if errors.Is(err, errNoOpEdit) {
 		return false, nil
@@ -269,7 +271,7 @@ func BootstrapInstanceIfUnconfigured(path, instanceID, kind string) (bool, error
 		if hasConfiguredProviderNode(root) {
 			return errNoOpEdit
 		}
-		return upsertInstanceInRoot(path, root, instanceID, kind, defaultInstanceConfigForKind(kind), &added)
+		return upsertInstanceInRoot(path, root, instanceID, kind, defaultInstanceConfigForKind(kind), nil, &added)
 	})
 	if errors.Is(err, errNoOpEdit) {
 		return false, nil
@@ -277,7 +279,42 @@ func BootstrapInstanceIfUnconfigured(path, instanceID, kind string) (bool, error
 	return added, err
 }
 
-func upsertInstanceInRoot(path string, root *yaml.Node, instanceID, kind string, cfg map[string]string, added *bool) error {
+func mergeConfigKeysIntoItem(item *yaml.Node, kv map[string]string) bool {
+	if len(kv) == 0 {
+		return false
+	}
+	keys := make([]string, 0, len(kv))
+	for k := range kv {
+		keys = append(keys, k)
+	}
+	for i := 0; i < len(keys); i++ {
+		for j := i + 1; j < len(keys); j++ {
+			if keys[j] < keys[i] {
+				keys[i], keys[j] = keys[j], keys[i]
+			}
+		}
+	}
+	cfgNode := mappingValue(item, "configuration")
+	changed := false
+	for _, k := range keys {
+		want := kv[k]
+		matched := false
+		for i := 0; i+1 < len(cfgNode.Content); i += 2 {
+			if cfgNode.Content[i].Value == k && cfgNode.Content[i+1].Kind == yaml.ScalarNode && cfgNode.Content[i+1].Value == want {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			cfgNode.Style = 0
+			setMappingValue(cfgNode, k, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: want})
+			changed = true
+		}
+	}
+	return changed
+}
+
+func upsertInstanceInRoot(path string, root *yaml.Node, instanceID, kind string, cfg, explicitCfg map[string]string, added *bool) error {
 	var instances *yaml.Node
 	hadInstancesKey := false
 	for i := 0; i+1 < len(root.Content); i += 2 {
@@ -298,7 +335,7 @@ func upsertInstanceInRoot(path string, root *yaml.Node, instanceID, kind string,
 			if instanceID == "local" && kind != implicitKind {
 				return fmt.Errorf("%w: %s already defines instance \"local\" (implicit host backend) with kind %q (cannot overwrite with %q)", ErrInstanceConflict, path, implicitKind, kind)
 			}
-			instances.Content = append(instances.Content, &yaml.Node{
+			implicitEntry := &yaml.Node{
 				Kind: yaml.MappingNode,
 				Tag:  "!!map",
 				Content: []*yaml.Node{
@@ -309,8 +346,10 @@ func upsertInstanceInRoot(path string, root *yaml.Node, instanceID, kind string,
 					{Kind: yaml.ScalarNode, Tag: "!!str", Value: "configuration"},
 					implicitCfg,
 				},
-			})
+			}
+			instances.Content = append(instances.Content, implicitEntry)
 			if instanceID == "local" && kind == implicitKind {
+				_ = mergeConfigKeysIntoItem(implicitEntry, explicitCfg)
 				*added = true
 				return nil
 			}
@@ -332,6 +371,10 @@ func upsertInstanceInRoot(path string, root *yaml.Node, instanceID, kind string,
 		if existingID == instanceID {
 			if existingKind != "" && existingKind != kind {
 				return fmt.Errorf("%w: %s already defines instance %q with kind %q (cannot overwrite with %q)", ErrInstanceConflict, path, instanceID, existingKind, kind)
+			}
+			if mergeConfigKeysIntoItem(item, explicitCfg) {
+				*added = true
+				return nil
 			}
 			return errNoOpEdit
 		}

@@ -6,6 +6,28 @@ and the [machine/image commands](https://github.com/apple/container/blob/main/do
 [Orchard](https://orchard.andon.dev/machines.html) is the installed GUI for machine state and
 resource graphs.
 
+## Quick OOTB Base Image (`sw provider add apple --build-base`)
+
+Apple `container machine` (`1.4.1`) boots a persistent VM into the image's init system rather than
+an interactive shell. Upstream `docker.io/library/ubuntu:24.04` sets `CMD ["/bin/bash"]` and ships
+no `/sbin/init`, so creating a machine directly from bare `ubuntu:24.04` immediately exits `127` on
+boot. Conversely, the full multi-service toolchain recipe in
+[`guest/images/apple-base/Containerfile`](../../guest/images/apple-base/Containerfile) installs five
+JDKs, SDKMAN, PostgreSQL, and memcached (~20 minutes).
+
+To bootstrap a clean, org-neutral macOS setup in one command (~25 seconds):
+
+```sh
+sw provider add apple --build-base
+```
+
+`--build-base` writes a minimal Ubuntu 24.04 `Containerfile` (`systemd` + `CMD ["/sbin/init"]`,
+SHA-256-verified `mise` `v2026.11.9` with `node@26.8.1`, `python3`, `git`, `ripgrep`, `jq`, and
+macOS `gid 20` `staff` group alignment), runs Apple's `container build -t local/sw-apple-base:24.04`
+(override the tag with `--image <name:tag>`), registers `image = "local/sw-apple-base:24.04"` in
+`~/.config/somewhere/config.toml`, and signals `swd` to reload. The resulting image passes all
+Tier 0 workspace checks (`make eval-tier0`), including native Node 26 `.ts` type-stripping.
+
 ## Current base machine
 
 - Machine: `dev-base`, created from `local/sw-dev-base:2026-09-24`, Ubuntu 24.04

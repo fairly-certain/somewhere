@@ -867,6 +867,8 @@ func upsertConfigInstance(configPath, instanceID, kind string) (bool, error) {
 type providerAddResult struct {
 	Instance       string `json:"instance" yaml:"instance"`
 	Kind           string `json:"kind" yaml:"kind"`
+	Image          string `json:"image,omitempty" yaml:"image,omitempty"`
+	ImageBuilt     bool   `json:"image_built,omitempty" yaml:"image_built,omitempty"`
 	ConfigPath     string `json:"config_path" yaml:"config_path"`
 	Added          bool   `json:"added" yaml:"added"`
 	DaemonReloaded bool   `json:"daemon_reloaded" yaml:"daemon_reloaded"`
@@ -874,8 +876,9 @@ type providerAddResult struct {
 
 func newProviderAddCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	var (
-		instance string
-		image    string
+		instance  string
+		image     string
+		buildBase bool
 	)
 	cmd := &cobra.Command{
 		Use:   "add <kind>",
@@ -886,11 +889,12 @@ func newProviderAddCommand(options *globalOptions, daemon daemonPaths) *cobra.Co
 		Args:        cobra.ExactArgs(1),
 		Annotations: map[string]string{skipConfigAnnotation: "true"},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return providerAdd(cmd.Context(), cmd.OutOrStdout(), options, daemon.socket, args[0], instance, image)
+			return providerAdd(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), options, daemon.socket, args[0], instance, image, buildBase)
 		},
 	}
 	cmd.Flags().StringVar(&instance, "instance", "", "Instance ID to register in config (defaults to local for host runtimes, or <kind>)")
-	cmd.Flags().StringVar(&image, "image", "", "Workspace base image (for docker, must be digest-pinned name@sha256:<64 hex>; defaults to pinned Ubuntu 24.04)")
+	cmd.Flags().StringVar(&image, "image", "", "Workspace base image (for docker, must be digest-pinned name@sha256:<64 hex>; for apple --build-base, defaults to "+DefaultAppleBaseImageTag+")")
+	cmd.Flags().BoolVar(&buildBase, "build-base", false, "Build a minimal systemd-bootable Ubuntu 24.04 + Node 26 base image with Apple container build before registering (apple only)")
 	return cmd
 }
 
@@ -992,8 +996,14 @@ func isValidDigestPinnedImage(image string) bool {
 	return true
 }
 
-func providerAdd(ctx context.Context, out io.Writer, options *globalOptions, socket, rawKind, instance, rawImage string) error {
+func providerAdd(ctx context.Context, out, errOut io.Writer, options *globalOptions, socket, rawKind, instance, rawImage string, buildBase bool) error {
 	kind := strings.TrimSpace(rawKind)
+	if buildBase && kind != "apple" {
+		return clierror.New(
+			"SW_ARGUMENTS_INVALID",
+			fmt.Sprintf("--build-base is only supported for the \"apple\" provider kind (got %q)", kind),
+		).WithHint("Omit --build-base, or run `sw provider add apple --build-base` on macOS.")
+	}
 	cfgPath, err := resolveProviderConfigPath(options)
 	if err != nil {
 		return err
@@ -1006,18 +1016,6 @@ func providerAdd(ctx context.Context, out io.Writer, options *globalOptions, soc
 		).WithHint("Install a provider bundle first with `sw provider install <bundle-dir> --instance <id>`, or discover available providers with `sw provider search`.")
 	}
 
-	var explicitCfg map[string]string
-	trimmedImage := strings.TrimSpace(rawImage)
-	if trimmedImage != "" {
-		if kind == "docker" && !isValidDigestPinnedImage(trimmedImage) {
-			return clierror.New(
-				"SW_CONFIG_VALIDATION_FAILED",
-				fmt.Sprintf("--image %q must be pinned by SHA-256 digest (name@sha256:<64 lowercase hex>)", trimmedImage),
-			)
-		}
-		explicitCfg = map[string]string{"image": trimmedImage}
-	}
-
 	instanceID := strings.TrimSpace(instance)
 	if instanceID == "" {
 		instanceID = defaultProviderInstanceID(cfgPath, kind)
@@ -1027,6 +1025,32 @@ func providerAdd(ctx context.Context, out io.Writer, options *globalOptions, soc
 			"SW_PROVIDER_INSTANCE_INVALID",
 			fmt.Sprintf("--instance %q is not a valid instance ID: a-z first, then a-z, 0-9 and -", instanceID),
 		)
+	}
+	if existingKind, found, kindErr := config.InstanceKind(cfgPath, instanceID); kindErr == nil && found && existingKind != "" && existingKind != kind {
+		return clierror.New(
+			"SW_PROVIDER_INSTANCE_CONFLICT",
+			fmt.Sprintf("%s already defines instance %q with kind %q (cannot overwrite with %q)", cfgPath, instanceID, existingKind, kind),
+		).WithHint(fmt.Sprintf("Pass `--instance <id>` to register %s under a distinct instance ID.", kind))
+	}
+
+	var explicitCfg map[string]string
+	trimmedImage := strings.TrimSpace(rawImage)
+	if buildBase {
+		if trimmedImage == "" {
+			trimmedImage = DefaultAppleBaseImageTag
+		}
+		if err := buildAppleBaseImage(ctx, errOut, trimmedImage); err != nil {
+			return err
+		}
+		explicitCfg = map[string]string{"image": trimmedImage}
+	} else if trimmedImage != "" {
+		if kind == "docker" && !isValidDigestPinnedImage(trimmedImage) {
+			return clierror.New(
+				"SW_CONFIG_VALIDATION_FAILED",
+				fmt.Sprintf("--image %q must be pinned by SHA-256 digest (name@sha256:<64 lowercase hex>)", trimmedImage),
+			)
+		}
+		explicitCfg = map[string]string{"image": trimmedImage}
 	}
 
 	added, err := config.UpsertInstanceWithConfig(cfgPath, instanceID, kind, explicitCfg)
@@ -1046,6 +1070,8 @@ func providerAdd(ctx context.Context, out io.Writer, options *globalOptions, soc
 	res := providerAddResult{
 		Instance:       instanceID,
 		Kind:           kind,
+		Image:          trimmedImage,
+		ImageBuilt:     buildBase,
 		ConfigPath:     cfgPath,
 		Added:          added,
 		DaemonReloaded: reloaded,
@@ -1062,15 +1088,6 @@ func providerAdd(ctx context.Context, out io.Writer, options *globalOptions, soc
 	case output.JSON, output.YAML:
 		return encodeOutput(out, format, res)
 	default:
-		if res.Added {
-			if res.DaemonReloaded {
-				_, err = fmt.Fprintf(out, "Registered instance %s (kind %s) in %s and signaled swd to reload.\n", res.Instance, res.Kind, res.ConfigPath)
-				return err
-			}
-			_, err = fmt.Fprintf(out, "Registered instance %s (kind %s) in %s; swd will serve it on next start.\n", res.Instance, res.Kind, res.ConfigPath)
-			return err
-		}
-		_, err = fmt.Fprintf(out, "Instance %s (kind %s) is already registered in %s; kept its existing configuration.\n", res.Instance, res.Kind, res.ConfigPath)
-		return err
+		return renderProviderAddHuman(out, res, kind == "apple" && trimmedImage == "" && !buildBase)
 	}
 }

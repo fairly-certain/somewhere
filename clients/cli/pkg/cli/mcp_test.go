@@ -4,18 +4,23 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"math/rand"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
+	"testing/quick"
 	"time"
+	"unicode/utf8"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
-
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 )
 
 // fakeMCP answers POST /v1/mcp on a Unix socket: tools/call starts a task that tasks/get
@@ -642,4 +647,207 @@ func TestMCPServeToolNamesAutoDetectsClient(t *testing.T) {
 			}
 		})
 	}
+}
+
+var safeMCPToolNameRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+// validMCPCapabilitySample generates valid dotted capability / MCP tool names
+// over [a-zA-Z0-9-] segments (no "__") for deterministic testing/quick checks.
+type validMCPCapabilitySample string
+
+func (validMCPCapabilitySample) Generate(r *rand.Rand, _ int) reflect.Value {
+	const (
+		letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+		alnum   = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
+	)
+	segments := 1 + r.Intn(5)
+	parts := make([]string, segments)
+	for i := range segments {
+		segLen := 1 + r.Intn(14)
+		var b strings.Builder
+		b.WriteByte(letters[r.Intn(len(letters))])
+		for range segLen - 1 {
+			b.WriteByte(alnum[r.Intn(len(alnum))])
+		}
+		parts[i] = b.String()
+	}
+	if r.Intn(2) == 0 {
+		parts = append(parts, "v"+string(rune('1'+r.Intn(9))))
+	}
+	return reflect.ValueOf(validMCPCapabilitySample(strings.Join(parts, ".")))
+}
+
+func isASCIIAllowedToolChars(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isBijectiveSafeToolDomain(s string) bool {
+	return !strings.Contains(s, "__") && !strings.Contains(s, "_.") && !strings.Contains(s, "._")
+}
+
+func TestSafeToolNameBijectionProperty(t *testing.T) {
+	// 1. Exhaustively check every built-in capability in the generated registry plus view.read.
+	seenRegistry := make(map[string]string, len(capability.All)+1)
+	allBuiltins := append(append([]string(nil), capability.All...), "view.read")
+	for _, name := range allBuiltins {
+		if strings.Contains(name, "__") {
+			t.Fatalf("registered capability %q unexpectedly contains '__'", name)
+		}
+		enc := encodeSafeMCPToolName(name)
+		if !safeMCPToolNameRe.MatchString(enc) {
+			t.Fatalf("encodeSafeMCPToolName(%q) = %q (len %d), does not match ^[a-zA-Z0-9_-]{1,64}$", name, enc, len(enc))
+		}
+		if dec := decodeSafeMCPToolName(enc); dec != name {
+			t.Fatalf("round-trip failed for %q: encoded=%q decoded=%q", name, enc, dec)
+		}
+		if prev, exists := seenRegistry[enc]; exists && prev != name {
+			t.Fatalf("collision on encoded name %q between %q and %q", enc, prev, name)
+		}
+		seenRegistry[enc] = name
+	}
+
+	// 2. Deterministic testing/quick property over generated valid capability names:
+	// round-trip bijection, collision freedom across all generated values, and regex conformance.
+	seenQuick := map[string]string{}
+	cfg := &quick.Config{
+		MaxCount: 500,
+		Rand:     rand.New(rand.NewSource(20261206)),
+	}
+	err := quick.Check(func(sample validMCPCapabilitySample) bool {
+		x := string(sample)
+		if strings.Contains(x, "__") {
+			return false
+		}
+		enc := encodeSafeMCPToolName(x)
+		if strings.Contains(enc, ".") {
+			return false
+		}
+		if decodeSafeMCPToolName(enc) != x {
+			return false
+		}
+		if prev, exists := seenQuick[enc]; exists && prev != x {
+			return false
+		}
+		seenQuick[enc] = x
+		if len(enc) >= 1 && len(enc) <= 64 && !safeMCPToolNameRe.MatchString(enc) {
+			return false
+		}
+		if len(enc) > 64 && safeMCPToolNameRe.MatchString(enc) {
+			return false
+		}
+		return true
+	}, cfg)
+	if err != nil {
+		t.Fatalf("bijection property failed: %v", err)
+	}
+
+	// 3. Pairwise injectivity check: encode(a) == encode(b) iff a == b.
+	pairCfg := &quick.Config{
+		MaxCount: 500,
+		Rand:     rand.New(rand.NewSource(20261207)),
+	}
+	if err := quick.Check(func(a, b validMCPCapabilitySample) bool {
+		return (a == b) == (encodeSafeMCPToolName(string(a)) == encodeSafeMCPToolName(string(b)))
+	}, pairCfg); err != nil {
+		t.Fatalf("collision-freedom property failed: %v", err)
+	}
+}
+
+func FuzzSafeToolNameRoundTrip(f *testing.F) {
+	// Rich seed corpus covering real capabilities, double-underscore / dot edge cases,
+	// empty string, and exact 64-character / 65-character post-encoding boundaries.
+	exact64Raw := "workspace." + strings.Repeat("a", 49) + ".v1" // 9 + 2 + 49 + 2 + 2 = 64 encoded bytes
+	over64Raw := "workspace." + strings.Repeat("a", 50) + ".v1"  // 65 encoded bytes
+	for _, seed := range []string{
+		"workspace.capsule.v1",
+		"kernel.operation.give-way.v1",
+		"view.read",
+		"a__b",
+		"..",
+		".",
+		"",
+		"a_.b",
+		"a._b",
+		exact64Raw,
+		over64Raw,
+		strings.Repeat("x", 64),
+		strings.Repeat("x", 65),
+	} {
+		f.Add(seed)
+	}
+
+	f.Fuzz(func(t *testing.T, in string) {
+		enc := encodeSafeMCPToolName(in)
+		dec := decodeSafeMCPToolName(enc)
+
+		if strings.Contains(enc, ".") {
+			t.Fatalf("encodeSafeMCPToolName(%q) left a dot in %q", in, enc)
+		}
+		if strings.Contains(dec, "__") {
+			t.Fatalf("decodeSafeMCPToolName(%q) left '__' in %q", enc, dec)
+		}
+
+		// Whenever no underscore is adjacent to another underscore or a dot (which holds
+		// for all Somewhere capability names, since segments use [a-z0-9-]), encode/decode
+		// is an exact bijection.
+		if isBijectiveSafeToolDomain(in) && dec != in {
+			t.Fatalf("bijection broken for %q: encoded=%q decoded=%q", in, enc, dec)
+		}
+
+		if isASCIIAllowedToolChars(in) {
+			fits64 := len(enc) >= 1 && len(enc) <= 64
+			if got := safeMCPToolNameRe.MatchString(enc); got != fits64 {
+				t.Fatalf("regex match for encode(%q)=%q (len %d) = %v, want %v", in, enc, len(enc), got, fits64)
+			}
+		}
+
+		// Also verify JSON-RPC envelope rewriters preserve valid UTF-8 names without corrupting JSON.
+		if utf8.ValidString(in) && isBijectiveSafeToolDomain(in) {
+			nameJSON, err := json.Marshal(in)
+			if err != nil {
+				t.Fatalf("marshal %q: %v", in, err)
+			}
+			listResp := []byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":` + string(nameJSON) + `}]}}`)
+			rewrittenList := rewriteMCPToolsListResponse(listResp, encodeSafeMCPToolName)
+			var parsedList struct {
+				Result struct {
+					Tools []struct {
+						Name string `json:"name"`
+					} `json:"tools"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal(rewrittenList, &parsedList); err != nil {
+				t.Fatalf("unmarshal rewritten tools/list for %q: %v (%s)", in, err, rewrittenList)
+			}
+			if len(parsedList.Result.Tools) != 1 || parsedList.Result.Tools[0].Name != enc {
+				t.Fatalf("tools/list tool name = %+v, want %q", parsedList.Result.Tools, enc)
+			}
+
+			encJSON, _ := json.Marshal(enc)
+			callReq := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":` + string(encJSON) + `,"arguments":{}}}`)
+			rewrittenCall := rewriteMCPToolCallName(callReq, decodeSafeMCPToolName)
+			var parsedCall struct {
+				Params struct {
+					Name string `json:"name"`
+				} `json:"params"`
+			}
+			if err := json.Unmarshal(rewrittenCall, &parsedCall); err != nil {
+				t.Fatalf("unmarshal rewritten tools/call for %q: %v (%s)", in, err, rewrittenCall)
+			}
+			if parsedCall.Params.Name != in {
+				t.Fatalf("tools/call decoded name = %q, want %q", parsedCall.Params.Name, in)
+			}
+		}
+	})
 }

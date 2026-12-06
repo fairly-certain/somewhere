@@ -237,4 +237,24 @@ func TestHasConfiguredProviderAndInstanceKind(t *testing.T) {
 	if _, _, bErr := InstanceKind(brokenPath, "local"); bErr == nil {
 		t.Fatalf("expected InstanceKind error on malformed TOML")
 	}
+
+	// UpsertInstanceWithConfig merges explicit keys onto an existing same-kind instance
+	// (such as adding apple image after daemon bootstrap) and is idempotent on repeat.
+	appleUpgradePath := filepath.Join(dir, "apple-upgrade.toml")
+	if added, err := BootstrapInstanceIfUnconfigured(appleUpgradePath, "local", "apple"); err != nil || !added {
+		t.Fatalf("BootstrapInstanceIfUnconfigured(apple): added=%v err=%v", added, err)
+	}
+	if added, err := UpsertInstanceWithConfig(appleUpgradePath, "local", "apple", map[string]string{"image": "local/sw-apple-base:24.04"}); err != nil || !added {
+		t.Fatalf("UpsertInstanceWithConfig(image): added=%v err=%v", added, err)
+	}
+	if added, err := UpsertInstanceWithConfig(appleUpgradePath, "local", "apple", map[string]string{"image": "local/sw-apple-base:24.04"}); err != nil || added {
+		t.Fatalf("repeat UpsertInstanceWithConfig(same image): added=%v err=%v, want added=false", added, err)
+	}
+	rawAppleUpgrade, err := os.ReadFile(appleUpgradePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawAppleUpgrade), "local/sw-apple-base:24.04") {
+		t.Fatalf("expected upgraded image in %s:\n%s", appleUpgradePath, rawAppleUpgrade)
+	}
 }

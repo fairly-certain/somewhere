@@ -216,3 +216,30 @@ sw provider bench instabox --mode generic
 sw provider bench modal --mode generic
 sw provider bench history daytona
 ```
+
+## 8. Authoring & Conforming a New Compute Provider
+
+Use this end-to-end checklist when building an external Bundle Protocol 2 compute provider or adding a new bundle under `providers/compute/<kind>/`:
+
+1. **Scaffold the package** with `sw provider new`:
+   ```bash
+   sw provider new /path/to/sw-kind-acme --kind acme --lang ts
+   ```
+   Pass `--lang ts` for TypeScript/Bun on [`@somewhere/provider-sdk`](../../sdk/ts/provider-sdk/GUIDE.md) (compiled to a standalone binary with `bun build --compile`) or `--lang rust` (the default) on [`sw-sdk`](../../sdk/rust/GUIDE.md). Every in-tree TypeScript package under `providers/compute/<kind>/` must declare `bin`, `scripts.build`, and `scripts.test` in `package.json` alongside a `tsconfig.json`.
+2. **Implement `@somewhere/provider-sdk` verbs, economics, and exec hardening**:
+   - Define the provider via `defineComputeProvider` (`verbs`, inline draft 2019-09 `configSchema` without `$ref`, `describe.constraints`, every outbound HTTPS or Unix target in `describe.destinations`, and `economics(cx)` reporting `billing_model`, `hourly_rate_usd`, and live quotas).
+   - Send all outbound traffic through `setup.net.http(...)` or `setup.net.createBrokerFetch(...)` (bundles run in a network-isolated sandbox without ambient environment secrets), forward `cx.key` as the upstream idempotency key on every write, and resolve `lookup(cx, attempted)` from upstream state rather than in-process memory.
+   - Reuse `@somewhere/provider-sdk`'s exec-hardening primitives (`ExecConcurrencyGuard`, `waitForExecReady`, `stageStdinVerified`, `buildStagedScriptRunCommand`, `runDetachedWithDrain`, and `EventualConsistencyCache`) so `allocate`/`start`/`restore` verify `/bin/true` readiness before reporting `running` and large or long-running `run` commands do not truncate or stall.
+3. **Configure `conform.yaml` and pass `sw provider conform`**:
+   - Declare `configuration` (plus optional `spec`, `seeded`, `no_partial`, brokered `credentials` environment-variable mappings, and test `roots`) in `conform.yaml`.
+   - Run `sw provider conform <dir>`: builds the bundle executable, writes `manifest.json` and `schemas.json`, and runs `sw-conform` with pipe/broker fault injection and process restarts, recording `target/sw-conform/report.json`.
+4. **Wire cross-lane CLI registration** (required for in-tree providers under `providers/compute/<kind>/` and enforced in `make smoke` by [`wiring_test.go`](../../tools/internal/checktier/wiring_test.go)):
+   - Add `<kind>` to `defaultMachineUsername` in [`clients/cli/pkg/cli/machine.go`](../../clients/cli/pkg/cli/machine.go) (and to `isLocalComputeProvider` when `residency: "local"` and allocatable).
+5. **Install the bundle and register instances**:
+   ```bash
+   sw provider install <dir> --instance acme-eu
+   # Register additional instances of an installed bundle at any time:
+   sw provider add acme --instance acme-us
+   sw provider list --refresh
+   ```
+   `sw provider install --instance <id>` copies the executable, `manifest.json`, `schemas.json`, and matching conformance report digest into `~/.config/somewhere/bundles/<bundle>/`, registers the instance in `~/.config/somewhere/config.toml`, and serves the provider from `swd` on reload.
