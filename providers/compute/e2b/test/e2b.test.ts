@@ -540,7 +540,7 @@ describe("provider-e2b manifest, ConnectRPC framing, and lifecycle", () => {
       },
     } as unknown as Net;
 
-    const app = createE2bProvider();
+    const app = createE2bProvider({ enableOperationsLedger: true });
     const clock = { now: () => new Date("2026-12-04T00:00:00Z"), isManual: () => true };
     const cx = {
       attempt: { operation: "op-r", restart: 0, fence: 1 },
@@ -565,5 +565,185 @@ describe("provider-e2b manifest, ConnectRPC framing, and lifecycle", () => {
     expect(seenPreserveId).toBe("e2b-old");
     expect(createPosts).toBe(2);
     expect(sandboxes.has("e2b-old")).toBe(true);
+  });
+
+  test("supports Novita Sandbox custom domains, SW_E2B_* env overrides, envd routing, and zero /operations/ probes", async () => {
+    const prevApi = process.env.SW_E2B_API_BASE;
+    const prevEnvd = process.env.SW_E2B_ENVD_BASE;
+    process.env.SW_E2B_API_BASE = "https://api.novita.ai/v1/";
+    process.env.SW_E2B_ENVD_BASE = "https://sandbox.novita.ai/";
+    try {
+      const envApp = createE2bProvider();
+      const { manifest } = envApp.manifest();
+      const dests = manifest.destinations as Array<{ name: string; base: string }>;
+      expect(dests.find((d) => d.name === "e2b-api")?.base).toBe("https://api.novita.ai/v1");
+      expect(dests.find((d) => d.name === "e2b-envd")?.base).toBe("https://sandbox.novita.ai");
+
+      const seenApiPaths: string[] = [];
+      const seenEnvdCalls: Array<{ path: string; headers?: Record<string, string> }> = [];
+      const seenCreatePayloads: Array<Record<string, unknown>> = [];
+      const mkJson = (status: number, body: unknown): HttpResponse => {
+        const text = JSON.stringify(body);
+        return {
+          status,
+          headers: [],
+          body: new TextEncoder().encode(text),
+          text: () => text,
+          json: <T>() => JSON.parse(text) as T,
+          header: () => undefined,
+        };
+      };
+      const mkEnvd = (stdout: string): HttpResponse => {
+        const buf = Buffer.concat([
+          Buffer.from(encodeConnectFrame({ event: { data: { stdout: Buffer.from(stdout).toString("base64") } } })),
+          Buffer.from(encodeConnectFrame({ event: { end: { exitCode: 0 } } })),
+          Buffer.from(encodeConnectFrame({}, 0x02)),
+        ]);
+        return {
+          status: 200,
+          headers: [["content-type", "application/connect+json"]],
+          body: new Uint8Array(buf),
+          text: () => "",
+          json: <T>() => ({}) as T,
+          header: () => undefined,
+        };
+      };
+
+      const sb = {
+        sandboxID: "nv_sbx_1",
+        templateID: "base",
+        state: "running",
+        generation: 1,
+        envdAccessToken: "nv_tok_1",
+        trafficAccessToken: "nv_pub_1",
+        metadata: { "sw.instance": "novita-1", "sw.name": "novita-vm" },
+      };
+      let created = false;
+      const net = {
+        async http(
+          dest: string,
+          req: { method: string; path: string; headers?: Record<string, string>; json?: Record<string, unknown> },
+        ): Promise<HttpResponse> {
+          if (dest === "e2b-envd") {
+            seenEnvdCalls.push({ path: req.path, headers: req.headers });
+            return mkEnvd("novita-ok\n");
+          }
+          seenApiPaths.push(`${req.method} ${req.path}`);
+          if (req.path.includes("/operations/")) {
+            throw new Error(`unexpected speculative operations probe: ${req.path}`);
+          }
+          if (req.method === "GET" && req.path === "/teams") return mkJson(404, { message: "not found" });
+          if (req.method === "GET" && (req.path.startsWith("/v2/sandboxes") || req.path === "/sandboxes")) {
+            return mkJson(200, created ? [sb] : []);
+          }
+          if (req.method === "POST" && req.path === "/sandboxes") {
+            seenCreatePayloads.push(req.json ?? {});
+            created = true;
+            return mkJson(201, sb);
+          }
+          if (req.method === "GET" && req.path === "/sandboxes/nv_sbx_1") {
+            return created ? mkJson(200, sb) : mkJson(404, { message: "not found" });
+          }
+          if (req.method === "POST" && req.path === "/sandboxes/nv_sbx_1/pause") {
+            sb.state = "paused";
+            sb.generation = 2;
+            return mkJson(204, {});
+          }
+          if (req.method === "DELETE" && req.path === "/sandboxes/nv_sbx_1") {
+            created = false;
+            return mkJson(204, {});
+          }
+          return mkJson(404, {});
+        },
+      } as unknown as Net;
+
+      const clock = { now: () => new Date("2026-12-06T00:00:00Z"), isManual: () => true };
+      const inst = await envApp.spec.configure(
+        {
+          template: "base",
+          api_base: "https://api.novita.ai/v1",
+          envd_domain: "sandbox.novita.ai",
+          expose_ports: [8080],
+        },
+        { instance: "novita-1", clock, net },
+      );
+
+      const acct = await inst.accountIdentity!({ instance: "novita-1", clock, signal: new AbortController().signal });
+      expect(acct).toEqual({ kind: "e2b", accountId: "api.novita.ai" });
+
+      const fx = (key: string) => ({
+        attempt: { operation: key, restart: 0, fence: 1 },
+        key,
+        daemon: {},
+        capability: "machine",
+        signal: new AbortController().signal,
+        metadata: {},
+      });
+
+      const alloc = await inst.allocate!(fx("k-nv-alloc"), { name: "novita-vm", spec: {} });
+      expect(alloc.resource.address).toBe("https://8080-nv_sbx_1.sandbox.novita.ai");
+
+      const preview = await inst.preview!({ instance: "novita-1", clock, signal: new AbortController().signal }, "novita-vm", 3000);
+      expect(preview.url).toBe("https://3000-nv_sbx_1.sandbox.novita.ai");
+      expect(preview.token_protected).toBe(true);
+
+      let out = "";
+      const ran = await inst.run!(
+        fx("k-nv-run"),
+        { machine: "novita-vm", argv: ["echo", "novita-ok"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" },
+        {
+          stdout: async (chunk) => {
+            out += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+          },
+          stderr: async () => {},
+          truncated: () => {},
+        },
+      );
+      expect(ran).toEqual({ kind: "exited", status: 0 });
+      expect(out).toBe("novita-ok\n");
+      expect(seenEnvdCalls.some((c) => c.path === "/process.Process/Start" && c.headers?.["E2b-Sandbox-Id"] === "nv_sbx_1")).toBe(true);
+
+      // Stop then delete: confirms zero /operations/ probes across allocate, run, stop, and delete
+      const stopped = await inst.stop!(fx("k-nv-stop"), { resource: "novita-vm", generation: 1 });
+      expect(stopped.resource.generation).toBe(2);
+      await inst.delete!(fx("k-nv-del"), { id: "nv_sbx_1", generation: 2 });
+      expect(seenApiPaths.filter((p) => p.includes("/operations/"))).toEqual([]);
+      expect(seenApiPaths.some((p) => p.includes("/v1/v1"))).toBe(false);
+      expect("preserveId" in seenCreatePayloads[0]!).toBe(false);
+    } finally {
+      if (prevApi === undefined) delete process.env.SW_E2B_API_BASE;
+      else process.env.SW_E2B_API_BASE = prevApi;
+      if (prevEnvd === undefined) delete process.env.SW_E2B_ENVD_BASE;
+      else process.env.SW_E2B_ENVD_BASE = prevEnvd;
+    }
+
+    // Same-origin api_base sub-path prefix (/v1) when manifest apiBase is root origin (https://api.novita.ai)
+    const seenPrefixed: string[] = [];
+    const rootApp = createE2bProvider({ apiBase: "https://api.novita.ai", envdBase: "https://sandbox.novita.ai" });
+    const rootInst = await rootApp.spec.configure(
+      { api_base: "https://api.novita.ai/v1", domain: "sandbox.novita.ai" },
+      {
+        instance: "novita-2",
+        clock: { now: () => new Date(), isManual: () => false },
+        net: {
+          async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+            seenPrefixed.push(req.path);
+            const text = JSON.stringify([]);
+            return {
+              status: 200,
+              headers: [],
+              body: new TextEncoder().encode(text),
+              text: () => text,
+              json: <T>() => JSON.parse(text) as T,
+              header: () => undefined,
+            };
+          },
+        } as unknown as Net,
+      },
+    );
+    const ready = await rootInst.checkReady!("api");
+    expect(ready.holds).toBe(true);
+    expect(ready.detail).toContain("api.novita.ai");
+    expect(seenPrefixed[0]).toBe("/v1/v2/sandboxes?state=running,paused");
   });
 });

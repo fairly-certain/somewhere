@@ -25,6 +25,8 @@ import {
   ExecConcurrencyGuard,
   fetchOperationState,
   fetchWithEtag,
+  shouldUseOperationsLedger,
+  type OperationsLedgerOptions,
   cleanMetadata,
   SW_META_INSTANCE,
   FoundResult,
@@ -98,6 +100,33 @@ const NAME_META = "sw.name";
 export const INLINE_STDIN_MAX_BYTES = 32 * 1024;
 export const STAGE_STDIN_CHUNK_BYTES = 32 * 1024;
 
+/** Normalizes a bare domain or URL (e.g. `"https://sandbox.novita.ai/"`) to its lowercase hostname. */
+export function normalizeE2bDomain(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed.includes("://") ? trimmed : `https://${trimmed}`);
+    return parsed.hostname.toLowerCase() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Resolves E2B-compatible API and `envd` base URLs from explicit options, `SW_E2B_API_BASE` /
+ * `SW_E2B_ENVD_BASE` environment overrides (e.g. Novita Sandbox), or E2B defaults.
+ */
+export function resolveE2bEndpoints(
+  options?: { apiBase?: string; envdBase?: string },
+  env: Record<string, string | undefined> = process.env,
+): { apiBase: string; envdBase: string; defaultDomain: string } {
+  const apiBase = (options?.apiBase?.trim() || env.SW_E2B_API_BASE?.trim() || DEFAULT_E2B_API_BASE).replace(/\/+$/, "");
+  const envdBase = (options?.envdBase?.trim() || env.SW_E2B_ENVD_BASE?.trim() || DEFAULT_E2B_ENVD_BASE).replace(/\/+$/, "");
+  const defaultDomain =
+    envdBase === DEFAULT_E2B_ENVD_BASE ? "e2b.app" : (normalizeE2bDomain(envdBase) ?? "e2b.app");
+  return { apiBase, envdBase, defaultDomain };
+}
+
 export interface E2bConfig {
   template?: string;
   region?: string;
@@ -107,9 +136,15 @@ export interface E2bConfig {
   max_memory_mib?: number;
   max_concurrent_sandboxes?: number;
   benchmark_history_path?: string;
+  /** Optional custom E2B-compatible control-plane base URL (e.g. `https://api.novita.ai/v1`). */
+  api_base?: string;
+  /** Optional custom `envd` / preview domain (e.g. `sandbox.novita.ai`). */
+  envd_domain?: string;
+  /** Optional shorthand base domain for E2B-compatible sandboxes (e.g. `novita.ai` or `sandbox.novita.ai`). */
+  domain?: string;
 }
 
-export interface E2bProviderOptions {
+export interface E2bProviderOptions extends OperationsLedgerOptions {
   apiBase?: string;
   envdBase?: string;
   /** In-flight guest execs allowed across the whole instance. */
@@ -251,7 +286,12 @@ function sandboxForgeName(sb: E2bSandbox): string {
   return sb.metadata?.[NAME_META] ?? sb.alias ?? sb.sandboxID;
 }
 
-function sandboxToResource(sb: E2bSandbox, exposePorts?: number[], defaultMemMiB = 512): Resource {
+function sandboxToResource(
+  sb: E2bSandbox,
+  exposePorts?: number[],
+  defaultMemMiB = 512,
+  defaultDomain = "e2b.app",
+): Resource {
   const state = mapE2bState(sb.state);
   const meta = cleanMetadata(sb.metadata);
   return {
@@ -264,7 +304,7 @@ function sandboxToResource(sb: E2bSandbox, exposePorts?: number[], defaultMemMiB
     memory_mib: sb.memoryMB ?? defaultMemMiB,
     actions: ["start", "stop"],
     ...(exposePorts?.length && state.kind === "running"
-      ? { address: `https://${exposePorts[0]}-${sb.sandboxID}.${sb.domain || "e2b.app"}` }
+      ? { address: `https://${exposePorts[0]}-${sb.sandboxID}.${sb.domain || defaultDomain}` }
       : {}),
     ...(meta ? { metadata: meta } : {}),
   };
@@ -281,6 +321,10 @@ class E2bInstance implements ComputeInstance {
   private readonly guestExecReadyTimeoutMs: number;
   private readonly guestExecReadyPollMs: number;
   private readonly guestExecProbeTimeoutSeconds: number;
+  private readonly operationsLedgerEnabled: boolean;
+  private readonly effectiveApiBase: string;
+  private readonly effectiveDomain: string;
+  private readonly apiPathPrefix: string;
 
   constructor(
     private readonly instanceId: string,
@@ -288,7 +332,30 @@ class E2bInstance implements ComputeInstance {
     private readonly net: Net,
     private readonly apiBase: string,
     runtimeOptions?: Omit<E2bProviderOptions, "apiBase" | "envdBase">,
+    envdBase: string = DEFAULT_E2B_ENVD_BASE,
   ) {
+    this.operationsLedgerEnabled = shouldUseOperationsLedger(apiBase, runtimeOptions);
+    this.effectiveApiBase = (config.api_base?.trim() || apiBase).replace(/\/+$/, "");
+    this.effectiveDomain =
+      normalizeE2bDomain(config.envd_domain) ??
+      normalizeE2bDomain(config.domain) ??
+      (envdBase !== DEFAULT_E2B_ENVD_BASE ? normalizeE2bDomain(envdBase) : undefined) ??
+      "e2b.app";
+    let prefix = "";
+    if (config.api_base?.trim()) {
+      try {
+        const manifestUrl = new URL(apiBase);
+        const cfgUrl = new URL(config.api_base.trim());
+        const manifestPath = manifestUrl.pathname.replace(/\/+$/, "");
+        const cfgPath = cfgUrl.pathname.replace(/\/+$/, "");
+        if (manifestUrl.origin === cfgUrl.origin && manifestPath === "" && cfgPath.length > 0) {
+          prefix = cfgPath;
+        }
+      } catch {
+        // Ignore malformed URLs; validation surfaces on request.
+      }
+    }
+    this.apiPathPrefix = prefix;
     this.defaultTtlSeconds = config.timeout_seconds ?? DEFAULT_TTL_SECONDS;
     this.execGuard = new ExecConcurrencyGuard({
       provider: "E2B",
@@ -316,7 +383,7 @@ class E2bInstance implements ComputeInstance {
         return !(metaInst && metaInst !== this.instanceId);
       },
       fetchById: async (id, signal) => {
-        const res = await this.net.http(DEST_API, { method: "GET", path: `/sandboxes/${encodeURIComponent(id)}`, signal });
+        const res = await this.net.http(DEST_API, { method: "GET", path: this.apiPath(`/sandboxes/${encodeURIComponent(id)}`), signal });
         if (res.status === 404) return undefined;
         if (res.status !== 200) {
           // Only a 404 proves the sandbox is gone. Any other answer is a failed read: surface it
@@ -335,9 +402,17 @@ class E2bInstance implements ComputeInstance {
     });
   }
 
+  private apiPath(path: string): string {
+    return this.apiPathPrefix ? `${this.apiPathPrefix}${path}` : path;
+  }
+
+  private toResource(sb: E2bSandbox, memMiB = this.defaultMemoryMiB()): Resource {
+    return sandboxToResource(sb, this.config.expose_ports, memMiB, this.effectiveDomain);
+  }
+
   async accountIdentity(cx: ReadContext): Promise<AccountIdentity | undefined> {
     try {
-      const res = await this.net.http(DEST_API, { method: "GET", path: "/teams", timeoutMs: 10_000, signal: cx.signal });
+      const res = await this.net.http(DEST_API, { method: "GET", path: this.apiPath("/teams"), timeoutMs: 10_000, signal: cx.signal });
       if (res.status === 200) {
         const raw = res.json<Array<{ teamID?: string; id?: string }> | { teamID?: string; id?: string; teams?: Array<{ teamID?: string; id?: string }> }>();
         const first = Array.isArray(raw) ? raw[0] : Array.isArray(raw.teams) ? raw.teams[0] : raw;
@@ -348,7 +423,7 @@ class E2bInstance implements ComputeInstance {
       // Fall back to non-secret endpoint/region scope.
     }
     try {
-      const host = new URL(this.apiBase).host;
+      const host = new URL(this.effectiveApiBase).host;
       if (host) return { kind: "e2b", accountId: `${host}${this.config.region?.trim() ? `:${this.config.region.trim()}` : ""}` };
     } catch {
       // Ignore malformed URL.
@@ -416,7 +491,7 @@ class E2bInstance implements ComputeInstance {
   ): Promise<HttpResponse> {
     const isWrite = opts.method.toUpperCase() !== "GET" && opts.method.toUpperCase() !== "HEAD";
     return orUnknown(action, async () => {
-      const res = await this.net.http(DEST_API, opts);
+      const res = await this.net.http(DEST_API, { ...opts, path: this.apiPath(opts.path) });
       if (res.status === 401) {
         throw mapUpstreamHttpError(res, { provider: "e2b", action, isWrite });
       }
@@ -429,7 +504,8 @@ class E2bInstance implements ComputeInstance {
       http: {
         net: this.net,
         destination: DEST_API,
-        path: `/operations/${encodeURIComponent(key)}`,
+        path: this.apiPath(`/operations/${encodeURIComponent(key)}`),
+        enabled: this.operationsLedgerEnabled,
         unauthorizedMessage: "E2B rejected E2B_API_KEY (HTTP 401)",
         signal,
       },
@@ -440,13 +516,13 @@ class E2bInstance implements ComputeInstance {
     signal?: AbortSignal,
     ifNoneMatch?: string,
   ): Promise<{ owned: E2bSandbox[]; total: number; runningCount: number; etag?: string; notModified?: boolean }> {
-    let res = await fetchWithEtag(this.net, DEST_API, { method: "GET", path: "/v2/sandboxes?state=running,paused", ifNoneMatch, signal });
+    let res = await fetchWithEtag(this.net, DEST_API, { method: "GET", path: this.apiPath("/v2/sandboxes?state=running,paused"), ifNoneMatch, signal });
     if (res.notModified) return { owned: [], total: 0, runningCount: 0, etag: res.etag, notModified: true };
     if (res.status === 401 || res.status === 403) {
       throw mapUpstreamHttpError(res.response, { provider: "e2b", action: "inventory", isWrite: false });
     }
     if (res.status !== 200) {
-      res = await fetchWithEtag(this.net, DEST_API, { method: "GET", path: "/sandboxes", ifNoneMatch, signal });
+      res = await fetchWithEtag(this.net, DEST_API, { method: "GET", path: this.apiPath("/sandboxes"), ifNoneMatch, signal });
       if (res.notModified) return { owned: [], total: 0, runningCount: 0, etag: res.etag, notModified: true };
       if (res.status !== 200) {
         throw mapUpstreamHttpError(res.response, { provider: "e2b", action: "inventory", isWrite: false });
@@ -479,7 +555,7 @@ class E2bInstance implements ComputeInstance {
   private async getEnvdToken(sandboxID: string, signal?: AbortSignal): Promise<string | undefined> {
     const cached = this.envdTokens.get(sandboxID);
     if (cached) return cached;
-    const res = await this.net.http(DEST_API, { method: "GET", path: `/sandboxes/${encodeURIComponent(sandboxID)}`, signal });
+    const res = await this.net.http(DEST_API, { method: "GET", path: this.apiPath(`/sandboxes/${encodeURIComponent(sandboxID)}`), signal });
     if (res.status === 200) {
       const sb = parseUpstreamJson<E2bSandbox>(res, {
         provider: "e2b",
@@ -502,7 +578,7 @@ class E2bInstance implements ComputeInstance {
       const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
       const filtered = wanted ? owned.filter((sb) => wanted.has(sandboxForgeName(sb))) : owned;
       return {
-        resources: filtered.map((sb) => sandboxToResource(sb, this.config.expose_ports, this.defaultMemoryMiB())),
+        resources: filtered.map((sb) => this.toResource(sb)),
         coverage: [{ scope: "inventory", status: "checked", complete: true }],
         ...(etag ? { etag } : {}),
       };
@@ -553,7 +629,7 @@ class E2bInstance implements ComputeInstance {
             .withResource(name);
         }
         await this.probeIfRunning(byKey, name, cx.signal, "create");
-        return { action: "create", resource: sandboxToResource(byKey, this.config.expose_ports, this.defaultMemoryMiB()), repeated: true, native: sanitizeSandboxForReceipt(byKey) };
+        return { action: "create", resource: this.toResource(byKey), repeated: true, native: sanitizeSandboxForReceipt(byKey) };
       }
       const existing = listed.find((sb) => sandboxForgeName(sb) === name);
       if (existing) admitVerb("allocate", name, { kind: "listed", state: mapE2bState(existing.state) });
@@ -596,7 +672,7 @@ class E2bInstance implements ComputeInstance {
       await this.probeIfRunning(sb, name, cx.signal, "create");
       return {
         action: "create",
-        resource: sandboxToResource(sb, this.config.expose_ports, this.defaultMemoryMiB()),
+        resource: this.toResource(sb),
         repeated: res.header("idempotent-replayed") === "true",
         native: sanitizeSandboxForReceipt(sb),
       };
@@ -629,7 +705,7 @@ class E2bInstance implements ComputeInstance {
           .withAction("delete")
           .withResource(request.id);
       }
-      return { action: "delete", resource: sandboxToResource(sb, this.config.expose_ports), repeated: true, native: sanitizeSandboxForReceipt(sb) };
+      return { action: "delete", resource: this.toResource(sb), repeated: true, native: sanitizeSandboxForReceipt(sb) };
     }
 
     const owned = await orUnknown("delete", async () => (await this.listSandboxes(cx.signal)).owned);
@@ -640,7 +716,7 @@ class E2bInstance implements ComputeInstance {
         .withResource(request.id);
     }
     if (mapE2bState(target.state).kind === "running") {
-      const fresh = await this.net.http(DEST_API, { method: "GET", path: `/sandboxes/${encodeURIComponent(target.sandboxID)}`, signal: cx.signal });
+      const fresh = await this.net.http(DEST_API, { method: "GET", path: this.apiPath(`/sandboxes/${encodeURIComponent(target.sandboxID)}`), signal: cx.signal });
       if (fresh.status === 200) {
         const live = parseUpstreamJson<E2bSandbox>(fresh, {
           provider: "e2b",
@@ -670,7 +746,7 @@ class E2bInstance implements ComputeInstance {
       this.envdTokens.delete(target.sandboxID);
       this.recentAllocations.forget(targetName, target.sandboxID);
       this.runningCache.delete(targetName);
-      return { action: "delete", resource: sandboxToResource(target, this.config.expose_ports, this.defaultMemoryMiB()), repeated: res.header("idempotent-replayed") === "true", native: sanitizeSandboxForReceipt(target) };
+      return { action: "delete", resource: this.toResource(target), repeated: res.header("idempotent-replayed") === "true", native: sanitizeSandboxForReceipt(target) };
     }
     throw mapUpstreamHttpError(res, {
       provider: "e2b",
@@ -692,7 +768,7 @@ class E2bInstance implements ComputeInstance {
           .withResource(target.resource);
       }
       const payload = prev.operation.response as { sandbox: E2bSandbox; changed: boolean };
-      return { action, resource: sandboxToResource(payload.sandbox, this.config.expose_ports), changed: payload.changed, repeated: true, native: sanitizeSandboxForReceipt(payload.sandbox) };
+      return { action, resource: this.toResource(payload.sandbox), changed: payload.changed, repeated: true, native: sanitizeSandboxForReceipt(payload.sandbox) };
     }
 
     const owned = await orUnknown(action, async () => (await this.listSandboxes(cx.signal)).owned);
@@ -709,7 +785,7 @@ class E2bInstance implements ComputeInstance {
     const desired: "running" | "stopped" = action === "start" ? "running" : "stopped";
     if (curState.kind === desired) {
       if (action === "start") await this.probeIfRunning(found!, target.resource, cx.signal, "start");
-      return { action, resource: sandboxToResource(found!, this.config.expose_ports), changed: false, repeated: false, native: sanitizeSandboxForReceipt(found!) };
+      return { action, resource: this.toResource(found!), changed: false, repeated: false, native: sanitizeSandboxForReceipt(found!) };
     }
 
     const res = await this.apiHttp(action, {
@@ -737,7 +813,7 @@ class E2bInstance implements ComputeInstance {
             }
           : { ...found!, state: wantState, generation: (found!.generation ?? 1) + 1 };
       for (let attempt = 0; attempt < 15; attempt++) {
-        const chk = await this.net.http(DEST_API, { method: "GET", path: `/sandboxes/${encodeURIComponent(found!.sandboxID)}`, signal: cx.signal });
+        const chk = await this.net.http(DEST_API, { method: "GET", path: this.apiPath(`/sandboxes/${encodeURIComponent(found!.sandboxID)}`), signal: cx.signal });
         if (chk.status === 200) {
           const live = parseUpstreamJson<E2bSandbox>(chk, {
             provider: "e2b",
@@ -756,7 +832,7 @@ class E2bInstance implements ComputeInstance {
       if (action === "start") await this.probeIfRunning(updated, target.resource, cx.signal, "start");
       return {
         action,
-        resource: sandboxToResource(updated, this.config.expose_ports, this.defaultMemoryMiB()),
+        resource: this.toResource(updated),
         changed: true,
         repeated: res.header("idempotent-replayed") === "true",
         native: sanitizeSandboxForReceipt(updated),
@@ -903,7 +979,7 @@ class E2bInstance implements ComputeInstance {
     this.envdTokens.delete(sandboxID);
     let res: HttpResponse;
     try {
-      res = await this.net.http(DEST_API, { method: "GET", path: `/sandboxes/${encodeURIComponent(sandboxID)}`, signal });
+      res = await this.net.http(DEST_API, { method: "GET", path: this.apiPath(`/sandboxes/${encodeURIComponent(sandboxID)}`), signal });
     } catch (err) {
       if (!strict) return { answered: false, token: undefined };
       throw new OutcomeUnknown(action, err instanceof Error ? err.message : String(err));
@@ -1056,7 +1132,7 @@ class E2bInstance implements ComputeInstance {
       return {
         action: "checkpoint",
         capture: scoped,
-        resource: sandboxToResource(data.sandbox, this.config.expose_ports),
+        resource: this.toResource(data.sandbox),
         repeated: true,
         native: { capture: scoped, sandbox: sanitizeSandboxForReceipt(data.sandbox) } as unknown as JsonValue,
       };
@@ -1106,7 +1182,7 @@ class E2bInstance implements ComputeInstance {
       return {
         action: "checkpoint",
         capture: scoped,
-        resource: sandboxToResource(found!, this.config.expose_ports, this.defaultMemoryMiB()),
+        resource: this.toResource(found!),
         repeated: res.header("idempotent-replayed") === "true",
         native: { capture: scoped, snapshotID: snapId } as unknown as JsonValue,
       };
@@ -1124,7 +1200,7 @@ class E2bInstance implements ComputeInstance {
     const prev = await orUnknown("restore", () => this.fetchOperation(cx.key, cx.signal));
     if (prev.found && prev.source === "endpoint" && prev.operation.status >= 200 && prev.operation.status < 300) {
       const sb = prev.operation.response as E2bSandbox;
-      return { action: "restore", capture: request.capture, resource: sandboxToResource(sb, this.config.expose_ports, this.defaultMemoryMiB()), repeated: true, native: sanitizeSandboxForReceipt(sb) };
+      return { action: "restore", capture: request.capture, resource: this.toResource(sb), repeated: true, native: sanitizeSandboxForReceipt(sb) };
     }
 
     const rawSnapId = unscopeCaptureOrRefuse(this.instanceId, request.capture, "restore");
@@ -1142,7 +1218,7 @@ class E2bInstance implements ComputeInstance {
         return {
           action: "restore",
           capture: request.capture,
-          resource: sandboxToResource(byKey, this.config.expose_ports, this.defaultMemoryMiB()),
+          resource: this.toResource(byKey),
           repeated: true,
           native: sanitizeSandboxForReceipt(byKey),
         };
@@ -1213,7 +1289,7 @@ class E2bInstance implements ComputeInstance {
       const byKey = owned.find((sb) => readAttempt(sb.metadata) === cx.key);
       if (byKey) {
         await this.probeIfRunning(byKey, targetName, cx.signal, "restore");
-        return { action: "restore", capture: request.capture, resource: sandboxToResource(byKey, this.config.expose_ports, this.defaultMemoryMiB()), repeated: true, native: sanitizeSandboxForReceipt(byKey) };
+        return { action: "restore", capture: request.capture, resource: this.toResource(byKey), repeated: true, native: sanitizeSandboxForReceipt(byKey) };
       }
       const existing = owned.find((sb) => sandboxForgeName(sb) === targetName);
       admitRestoreInto(request.into, existing ? { kind: "listed", state: mapE2bState(existing.state) } : { kind: "unlisted" });
@@ -1225,7 +1301,7 @@ class E2bInstance implements ComputeInstance {
       path: "/sandboxes",
       json: {
         templateID: rawSnapId,
-        ...(preserveId ? { preserveId } : {}),
+        ...(preserveId && this.operationsLedgerEnabled ? { preserveId } : {}),
         timeout: Math.max(60, Math.round(cx.ttlSeconds ?? this.defaultTtlSeconds)),
         metadata,
       },
@@ -1258,7 +1334,7 @@ class E2bInstance implements ComputeInstance {
       return {
         action: "restore",
         capture: request.capture,
-        resource: sandboxToResource(sb, this.config.expose_ports, this.defaultMemoryMiB()),
+        resource: this.toResource(sb),
         repeated: res.header("idempotent-replayed") === "true",
         native: sanitizeSandboxForReceipt(sb),
       };
@@ -1324,26 +1400,26 @@ class E2bInstance implements ComputeInstance {
       case "allocate":
       case "delete": {
         const sb = op.response as E2bSandbox;
-        return FoundResult.completedAllocated({ action: attempted.verb === "allocate" ? "create" : "delete", resource: sandboxToResource(sb, this.config.expose_ports), repeated: true, native: sanitizeSandboxForReceipt(sb) });
+        return FoundResult.completedAllocated({ action: attempted.verb === "allocate" ? "create" : "delete", resource: this.toResource(sb), repeated: true, native: sanitizeSandboxForReceipt(sb) });
       }
       case "start":
       case "stop": {
         const d = op.response as { sandbox: E2bSandbox; changed: boolean };
-        return FoundResult.completedMoved({ action: attempted.verb, resource: sandboxToResource(d.sandbox, this.config.expose_ports), changed: d.changed, repeated: true, native: sanitizeSandboxForReceipt(d.sandbox) });
+        return FoundResult.completedMoved({ action: attempted.verb, resource: this.toResource(d.sandbox), changed: d.changed, repeated: true, native: sanitizeSandboxForReceipt(d.sandbox) });
       }
       case "capture": {
         const d = op.response as { capture: string; sandbox: E2bSandbox };
         return FoundResult.completedCaptured({
           action: "checkpoint",
           capture: d.capture.includes("::") ? d.capture : scopeCapture(this.instanceId, d.capture),
-          resource: sandboxToResource(d.sandbox, this.config.expose_ports),
+          resource: this.toResource(d.sandbox),
           repeated: true,
           native: sanitizeSandboxForReceipt(d.sandbox),
         });
       }
       case "restore": {
         const sb = op.response as E2bSandbox;
-        return FoundResult.completedCaptured({ action: "restore", capture: attempted.request.capture, resource: sandboxToResource(sb, this.config.expose_ports), repeated: true, native: sanitizeSandboxForReceipt(sb) });
+        return FoundResult.completedCaptured({ action: "restore", capture: attempted.request.capture, resource: this.toResource(sb), repeated: true, native: sanitizeSandboxForReceipt(sb) });
       }
       case "retire":
         return FoundResult.completedCaptured({ action: "retire", capture: attempted.request.capture, resource: this.fallbackResource(attempted.request.resource), repeated: true, native: op.response as JsonValue });
@@ -1407,7 +1483,7 @@ class E2bInstance implements ComputeInstance {
     }
     const tok = found.trafficAccessToken ?? this.trafficTokens.get(found.sandboxID);
     return {
-      url: `https://${port}-${found.sandboxID}.${found.domain || "e2b.app"}`,
+      url: `https://${port}-${found.sandboxID}.${found.domain || this.effectiveDomain}`,
       token_protected: Boolean(tok),
       headers: tok ? { "e2b-traffic-access-token": tok } : {},
     };
@@ -1417,22 +1493,32 @@ class E2bInstance implements ComputeInstance {
     if (step !== "api") {
       throw new Refusal(Reason.SW_PROVIDER_ACTION_UNSUPPORTED, `e2b has no readiness step ${step}`);
     }
+    const apiHost = (() => {
+      try {
+        return new URL(this.effectiveApiBase).host;
+      } catch {
+        return this.effectiveApiBase;
+      }
+    })();
     try {
       const { total } = await this.listSandboxes();
-      return { holds: true, detail: `E2B API reachable (${total} sandboxes visible)` };
+      return { holds: true, detail: `E2B API (${apiHost}) reachable (${total} sandboxes visible)` };
     } catch (err) {
+      const customHint =
+        this.config.api_base?.trim() && this.effectiveApiBase !== this.apiBase
+          ? ` Also ensure SW_E2B_API_BASE=${this.effectiveApiBase} is set for sw-broker.`
+          : "";
       return {
         holds: false,
         detail: err instanceof Error ? err.message : String(err),
-        fix: "Set E2B_API_KEY in ~/.config/somewhere/secrets.env and verify api.e2b.app reachability.",
+        fix: `Set E2B_API_KEY in ~/.config/somewhere/secrets.env and verify ${apiHost} reachability.${customHint}`,
       };
     }
   }
 }
 
 export function createE2bProvider(options?: E2bProviderOptions): ComputeProviderApp<E2bConfig, E2bInstance> {
-  const apiBase = (options?.apiBase ?? DEFAULT_E2B_API_BASE).replace(/\/+$/, "");
-  const envdBase = (options?.envdBase ?? DEFAULT_E2B_ENVD_BASE).replace(/\/+$/, "");
+  const { apiBase, envdBase } = resolveE2bEndpoints(options);
   const { apiBase: _apiBase, envdBase: _envdBase, ...runtimeOptions } = options ?? {};
 
   return defineComputeProvider<E2bConfig, E2bInstance>({
@@ -1452,6 +1538,9 @@ export function createE2bProvider(options?: E2bProviderOptions): ComputeProvider
         max_memory_mib: { type: "integer", minimum: 512, maximum: 8192 },
         max_concurrent_sandboxes: { type: "integer", minimum: 1, maximum: 10000 },
         benchmark_history_path: { type: "string", minLength: 1 },
+        api_base: { type: "string", minLength: 1 },
+        envd_domain: { type: "string", minLength: 1 },
+        domain: { type: "string", minLength: 1 },
       },
     },
     describe: {
@@ -1467,7 +1556,7 @@ export function createE2bProvider(options?: E2bProviderOptions): ComputeProvider
       inFlight: 4,
     },
     configure(config, setup) {
-      return new E2bInstance(setup.instance, config ?? {}, setup.net, apiBase, runtimeOptions);
+      return new E2bInstance(setup.instance, config ?? {}, setup.net, apiBase, runtimeOptions, envdBase);
     },
   });
 }
