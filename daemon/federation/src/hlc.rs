@@ -94,8 +94,8 @@ impl Hlc {
             self.logical = 0;
         } else if let Some(next) = self.logical.checked_add(1) {
             self.logical = next;
-        } else {
-            self.wall_ms = self.wall_ms.saturating_add(1);
+        } else if let Some(next_wall) = self.wall_ms.checked_add(1) {
+            self.wall_ms = next_wall;
             self.logical = 0;
         }
         self.clone()

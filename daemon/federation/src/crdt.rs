@@ -581,6 +581,111 @@ pub async fn fetch_heartbeat_over_http(
     serde_json::from_slice(&body).map_err(|e| e.to_string())
 }
 
+fn apply_sync_response(
+    local: &crate::Federation,
+    stats: &mut crate::wire::CrdtExchangeStats,
+    resp: &crate::wire::CrdtSyncResponse,
+) {
+    if let Some(hlc) = &resp.hlc {
+        let _ = local.receive_hlc(hlc);
+    }
+    if !resp.deltas.is_empty() {
+        stats.deltas_received += resp.deltas.len();
+        stats.payload_wire_bytes += serde_json::to_vec(&resp.deltas).map_or(0, |v| v.len());
+        local.crdt_merge_all(&resp.deltas);
+    }
+}
+
+fn build_push_request(
+    local: &crate::Federation,
+    local_digest: SyncDigest,
+    remote_digest: &SyncDigest,
+    force_reconcile: bool,
+    stats: &mut crate::wire::CrdtExchangeStats,
+) -> (crate::wire::CrdtSyncRequest, bool) {
+    let mut reconcile_scopes = if force_reconcile {
+        local_digest.differing_scopes(remote_digest)
+    } else {
+        Vec::new()
+    };
+    let mut deltas = local.crdt_deltas_for(remote_digest, &reconcile_scopes);
+    let mut reconciled = force_reconcile;
+    if !reconciled && deltas.is_empty() {
+        reconcile_scopes = local_digest.differing_scopes(remote_digest);
+        deltas = local.crdt_deltas_for(remote_digest, &reconcile_scopes);
+        reconciled = true;
+    }
+    stats.deltas_sent += deltas.len();
+    if !deltas.is_empty() {
+        stats.payload_wire_bytes += serde_json::to_vec(&deltas).map_or(0, |v| v.len());
+    }
+    let req = crate::wire::CrdtSyncRequest {
+        digest: local_digest,
+        hlc: local.hlc_now(),
+        deltas,
+        reconcile_scopes,
+    };
+    (req, reconciled)
+}
+
+async fn post_crdt_sync(
+    client: &reqwest::Client,
+    url: &str,
+    req: &crate::wire::CrdtSyncRequest,
+) -> Result<crate::wire::CrdtSyncResponse, String> {
+    let body = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+    let resp_bytes = client
+        .post(url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .bytes()
+        .await
+        .map_err(|e| e.to_string())?;
+    serde_json::from_slice(&resp_bytes).map_err(|e| e.to_string())
+}
+
+/// Runs a complete two-way compact digest + delta-only CRDT sync in-memory against `remote`,
+/// using the exact same round protocol and scope-reconciliation fallback as
+/// [`exchange_crdt_over_http`].
+pub fn exchange_crdt_in_memory(
+    local: &crate::Federation,
+    remote: &crate::Federation,
+) -> crate::wire::CrdtExchangeStats {
+    let probe = crate::wire::CrdtSyncRequest {
+        digest: local.crdt_digest(),
+        hlc: local.hlc_now(),
+        deltas: Vec::new(),
+        reconcile_scopes: Vec::new(),
+    };
+    let mut stats = crate::wire::CrdtExchangeStats {
+        digest_wire_bytes: probe.digest.serialized_bytes(),
+        ..crate::wire::CrdtExchangeStats::default()
+    };
+    let resp = handle_crdt_sync(remote, probe);
+    apply_sync_response(local, &mut stats, &resp);
+    let after_pull = local.crdt_digest();
+    if resp.matched || after_pull.matches(&resp.digest) {
+        stats.converged = true;
+        return stats;
+    }
+    let (push, reconciled) = build_push_request(local, after_pull, &resp.digest, false, &mut stats);
+    let second = handle_crdt_sync(remote, push);
+    apply_sync_response(local, &mut stats, &second);
+    let after_second = local.crdt_digest();
+    if after_second.matches(&second.digest) || reconciled {
+        stats.converged = after_second.matches(&second.digest);
+        return stats;
+    }
+    let (reconcile, _) = build_push_request(local, after_second, &second.digest, true, &mut stats);
+    let third = handle_crdt_sync(remote, reconcile);
+    apply_sync_response(local, &mut stats, &third);
+    stats.converged = local.crdt_digest().matches(&third.digest);
+    stats
+}
+
 /// Runs a complete two-way compact digest + delta-only CRDT sync over HTTP (`base_url`
 /// such as `http://127.0.0.1:PORT`), returning exact wire-byte measurements.
 pub async fn exchange_crdt_over_http(
@@ -595,81 +700,29 @@ pub async fn exchange_crdt_over_http(
         deltas: Vec::new(),
         reconcile_scopes: Vec::new(),
     };
-    let digest_wire_bytes = probe.digest.serialized_bytes();
-    let probe_bytes = serde_json::to_vec(&probe).map_err(|e| e.to_string())?;
-    let resp_bytes = client
-        .post(&url)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(probe_bytes)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .bytes()
-        .await
-        .map_err(|e| e.to_string())?;
-    let resp: crate::wire::CrdtSyncResponse =
-        serde_json::from_slice(&resp_bytes).map_err(|e| e.to_string())?;
     let mut stats = crate::wire::CrdtExchangeStats {
-        digest_wire_bytes,
-        deltas_sent: 0,
-        deltas_received: resp.deltas.len(),
-        payload_wire_bytes: if resp.deltas.is_empty() {
-            0
-        } else {
-            serde_json::to_vec(&resp.deltas).map_or(0, |v| v.len())
-        },
-        converged: resp.matched,
+        digest_wire_bytes: probe.digest.serialized_bytes(),
+        ..crate::wire::CrdtExchangeStats::default()
     };
-    if let Some(hlc) = &resp.hlc {
-        let _ = local.receive_hlc(hlc);
-    }
-    if resp.matched {
-        return Ok(stats);
-    }
-    local.crdt_merge_all(&resp.deltas);
+    let resp = post_crdt_sync(client, &url, &probe).await?;
+    apply_sync_response(local, &mut stats, &resp);
     let after_pull = local.crdt_digest();
-    if after_pull.matches(&resp.digest) {
+    if resp.matched || after_pull.matches(&resp.digest) {
         stats.converged = true;
         return Ok(stats);
     }
-    let push_deltas = local.crdt_deltas_for(&resp.digest, &[]);
-    let reconcile_scopes = if push_deltas.is_empty() && resp.deltas.is_empty() {
-        after_pull.differing_scopes(&resp.digest)
-    } else {
-        Vec::new()
-    };
-    stats.deltas_sent = push_deltas.len();
-    if !push_deltas.is_empty() {
-        stats.payload_wire_bytes += serde_json::to_vec(&push_deltas).map_or(0, |v| v.len());
+    let (push, reconciled) = build_push_request(local, after_pull, &resp.digest, false, &mut stats);
+    let second = post_crdt_sync(client, &url, &push).await?;
+    apply_sync_response(local, &mut stats, &second);
+    let after_second = local.crdt_digest();
+    if after_second.matches(&second.digest) || reconciled {
+        stats.converged = after_second.matches(&second.digest);
+        return Ok(stats);
     }
-    let push = crate::wire::CrdtSyncRequest {
-        digest: after_pull,
-        hlc: local.hlc_now(),
-        deltas: push_deltas,
-        reconcile_scopes,
-    };
-    let push_bytes = serde_json::to_vec(&push).map_err(|e| e.to_string())?;
-    let second_bytes = client
-        .post(&url)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(push_bytes)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .bytes()
-        .await
-        .map_err(|e| e.to_string())?;
-    let second: crate::wire::CrdtSyncResponse =
-        serde_json::from_slice(&second_bytes).map_err(|e| e.to_string())?;
-    if let Some(hlc) = &second.hlc {
-        let _ = local.receive_hlc(hlc);
-    }
-    if !second.deltas.is_empty() {
-        stats.deltas_received += second.deltas.len();
-        stats.payload_wire_bytes += serde_json::to_vec(&second.deltas).map_or(0, |v| v.len());
-        local.crdt_merge_all(&second.deltas);
-    }
-    stats.converged = local.crdt_digest().matches(&second.digest);
+    let (reconcile, _) = build_push_request(local, after_second, &second.digest, true, &mut stats);
+    let third = post_crdt_sync(client, &url, &reconcile).await?;
+    apply_sync_response(local, &mut stats, &third);
+    stats.converged = local.crdt_digest().matches(&third.digest);
     Ok(stats)
 }
 

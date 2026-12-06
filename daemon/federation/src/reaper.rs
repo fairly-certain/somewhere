@@ -402,9 +402,10 @@ impl CrossDaemonReaper {
         reaped_by: &str,
         at: Timestamp,
     ) -> RemoteResourceDelta {
+        let existing_hlc = self.federation.crdt_state(&target.key).map(|s| s.hlc);
         let hlc = self
             .federation
-            .tick_hlc()
+            .tick_hlc_after(at, existing_hlc.as_ref())
             .unwrap_or_else(|| Hlc::from_timestamp(at, reaped_by.to_owned()));
         let mut next_meta = metadata.clone();
         next_meta.insert(META_REAPED_BY.into(), reaped_by.to_owned());

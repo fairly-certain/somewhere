@@ -333,6 +333,21 @@ impl Federation {
         Some(hlc.tick(now_ms))
     }
 
+    /// Advances this daemon's local [`Hlc`] at `at.max(self.now())`, causally after
+    /// `causal_dep` whenever `causal_dep` is within [`DEFAULT_MAX_DRIFT_MS`].
+    pub fn tick_hlc_after(&self, at: Timestamp, causal_dep: Option<&Hlc>) -> Option<Hlc> {
+        let own = self.own_daemon_id()?;
+        let now_ms = hlc::timestamp_to_ms(at.max(self.now()));
+        let mut state = self.sync_state.lock().ok()?;
+        let hlc = state.hlc.get_or_insert_with(|| Hlc::zero(own.to_string()));
+        if let Some(dep) = causal_dep
+            && let Ok(merged) = hlc.receive(now_ms, dep)
+        {
+            return Some(merged);
+        }
+        Some(hlc.tick(now_ms))
+    }
+
     /// Merges a remote peer's [`Hlc`] into this daemon's clock with bounded drift safety.
     pub fn receive_hlc(&self, remote: &Hlc) -> Result<Option<Hlc>, HlcError> {
         let Some(own) = self.own_daemon_id() else {
