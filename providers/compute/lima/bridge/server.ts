@@ -6,9 +6,18 @@
  * injectable `LimaRunner` so tests can run deterministically on both Linux and macOS
  * without `limactl` installed.
  */
-import { createHash } from "node:crypto";
-import { chmodSync, lstatSync, unlinkSync } from "node:fs";
-import { posix } from "node:path";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, posix } from "node:path";
 import type { Server } from "bun";
 import {
   Reason,
@@ -20,20 +29,30 @@ import {
   type TransitionReceipt,
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 
-export const DEFAULT_LIMA_SOCKET = "/tmp/sw-lima-bridge.sock";
-export const DEFAULT_LIMA_GUEST_HOME = "/root";
+export function defaultLimaSocket(env: Record<string, string | undefined> = process.env): string {
+  const runtimeDir = env.XDG_RUNTIME_DIR?.trim();
+  const candidate = join(runtimeDir || "/tmp", "somewhere-lima", "bridge.sock");
+  // Keep Unix socket path <= 100 bytes for Linux/macOS sun_path limits.
+  return candidate.length <= 100 ? candidate : "/tmp/somewhere-lima/bridge.sock";
+}
+
+export const DEFAULT_LIMA_SOCKET = defaultLimaSocket();
+export const DEFAULT_LIMA_GUEST_HOME = "/tmp";
 export const LIMA_INSTANCE_HEADER = "x-sw-lima-instance";
 
 const SW_NAME_META = "sw.name";
 const SW_RESOURCE_ID_META = "sw.resource_id";
 const SW_GENERATION_META = "sw.generation";
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z_0-9]*$/;
+const TEMPLATE_RE = /^(?:template:)?[a-z0-9][a-z0-9._-]*$/i;
+const ALLOWED_VM_TYPES = new Set(["qemu", "vz"]);
 const CAPTURE_VM_PREFIX = "sw-cap-";
 
 export interface LimaExecResult {
   exitCode: number;
   stdout: Uint8Array;
   stderr: Uint8Array;
+  timedOut?: boolean;
 }
 
 export interface LimaExecOptions {
@@ -48,6 +67,8 @@ export interface LimaRunner {
 
 /**
  * Default `LimaRunner` that invokes `limactl` directly via `Bun.spawn` with no shell.
+ * Arms the timeout before writing stdin and pumps stdin/stdout/stderr concurrently
+ * so large payloads cannot deadlock on full OS pipe buffers.
  */
 export function createLimactlRunner(limactlBin = "limactl"): LimaRunner {
   return {
@@ -58,44 +79,70 @@ export function createLimactlRunner(limactlBin = "limactl"): LimaRunner {
         stderr: "pipe",
       });
 
-      if (options?.stdin !== undefined && proc.stdin && typeof proc.stdin !== "number") {
-        proc.stdin.write(options.stdin);
-        await proc.stdin.end();
-      }
-
+      let timedOut = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let onAbort: (() => void) | undefined;
+
+      const terminate = (sig: "SIGKILL" | "SIGTERM") => {
+        try {
+          proc.kill(sig);
+        } catch {
+          // Process already exited.
+        }
+        try {
+          if (proc.stdin && typeof proc.stdin !== "number") {
+            void proc.stdin.end();
+          }
+        } catch {
+          // Ignore already-closed stdin.
+        }
+      };
+
+      // Arm timeout and abort handlers BEFORE writing stdin so a blocked pipe is still bounded.
       if (options?.timeoutMs && options.timeoutMs > 0) {
         timer = setTimeout(() => {
-          try {
-            proc.kill("SIGKILL");
-          } catch {
-            // Process already exited.
-          }
+          timedOut = true;
+          terminate("SIGKILL");
         }, options.timeoutMs);
       }
       if (options?.signal) {
-        onAbort = () => {
-          try {
-            proc.kill("SIGTERM");
-          } catch {
-            // Process already exited.
-          }
-        };
+        onAbort = () => terminate("SIGTERM");
         if (options.signal.aborted) onAbort();
         else options.signal.addEventListener("abort", onAbort, { once: true });
       }
 
+      const writeStdin = async (): Promise<void> => {
+        if (options?.stdin !== undefined && proc.stdin && typeof proc.stdin !== "number") {
+          try {
+            proc.stdin.write(options.stdin);
+            await proc.stdin.end();
+          } catch {
+            // Process may exit or be killed while stdin is still draining.
+          }
+        }
+      };
+
+      const readStream = async (stream: ReadableStream<Uint8Array> | number | undefined): Promise<Uint8Array> => {
+        if (!stream || typeof stream === "number") return new Uint8Array();
+        try {
+          return new Uint8Array(await new Response(stream).arrayBuffer());
+        } catch {
+          return new Uint8Array();
+        }
+      };
+
       try {
-        const [stdoutBuf, stderrBuf, exitCode] = await Promise.all([
-          new Response(proc.stdout).arrayBuffer(),
-          new Response(proc.stderr).arrayBuffer(),
+        const [, stdout, stderr, exitCode] = await Promise.all([
+          writeStdin(),
+          readStream(proc.stdout),
+          readStream(proc.stderr),
           proc.exited,
         ]);
         return {
           exitCode,
-          stdout: new Uint8Array(stdoutBuf),
-          stderr: new Uint8Array(stderrBuf),
+          stdout,
+          stderr,
+          ...(timedOut ? { timedOut: true } : {}),
         };
       } finally {
         if (timer) clearTimeout(timer);
@@ -109,16 +156,18 @@ export function createLimactlRunner(limactlBin = "limactl"): LimaRunner {
 
 export interface LimaBridgeOptions {
   unixSocket?: string;
+  stateFile?: string;
   limactlBin?: string;
   runner?: LimaRunner;
   /** Optional single-instance restriction enforced via `X-Sw-Lima-Instance`. */
   instanceId?: string;
-  /** Guest home root enforced by normalized `cwd` containment checks (default `"/root"`). */
+  /** Guest home root enforced by normalized `cwd` containment checks (default `"/tmp"`). */
   guestHome?: string;
 }
 
 export interface RunningLimaBridge {
   readonly unixSocket: string;
+  readonly stateFile: string;
   readonly guestHome: string;
   close(): Promise<void>;
 }
@@ -156,11 +205,20 @@ interface CaptureRecord {
 }
 
 interface RecordedOp {
+  instanceId: string;
   key: string;
   verb: string;
   target: string;
   status: number;
   receipt: AllocationReceipt | TransitionReceipt | CaptureReceipt;
+}
+
+interface PersistedBridgeState {
+  version: 1;
+  vms: VmRecord[];
+  captures: CaptureRecord[];
+  ops: Array<[string, RecordedOp]>;
+  nameGenerations: Array<[string, number]>;
 }
 
 class BridgeRejection extends Error {
@@ -212,6 +270,23 @@ export function parseLimaListJson(rawBytes: Uint8Array): LimaListEntry[] {
   return out;
 }
 
+/**
+ * Unambiguously hashes `(instanceId, forgeName)` into a collision-free Lima VM name
+ * (`sw-<hash12>-<slug>`), preventing `a-b`+`c` vs `a`+`b-c` and case-folding collisions.
+ */
+export function limaVmNameFor(instanceId: string, forgeName: string): string {
+  const hash12 = createHash("sha256").update(`${instanceId}\0${forgeName}`).digest("hex").slice(0, 12);
+  const slug =
+    forgeName
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/-{2,}/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 24)
+      .replace(/-+$/, "") || "vm";
+  return `sw-${hash12}-${slug}`;
+}
+
 export function sanitizeLimaVmName(raw: string): string {
   const cleaned = raw
     .toLowerCase()
@@ -221,6 +296,37 @@ export function sanitizeLimaVmName(raw: string): string {
   if (base.length <= 48) return base;
   const suffix = createHash("sha256").update(raw).digest("hex").slice(0, 8);
   return `${base.slice(0, 39)}-${suffix}`;
+}
+
+export function validateLimaTemplate(template: string): string {
+  const trimmed = template.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith("-") ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("..") ||
+    !TEMPLATE_RE.test(trimmed)
+  ) {
+    throw new BridgeRejection(
+      400,
+      Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
+      `invalid Lima template ${JSON.stringify(template)}: must match template:<slug> or [a-z0-9][a-z0-9._-]*`,
+    );
+  }
+  return trimmed;
+}
+
+export function validateLimaVmType(vmType: string): "qemu" | "vz" {
+  const trimmed = vmType.trim().toLowerCase();
+  if (!ALLOWED_VM_TYPES.has(trimmed)) {
+    throw new BridgeRejection(
+      400,
+      Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
+      `unsupported Lima vm_type ${JSON.stringify(vmType)}: allowed values are "qemu" and "vz"`,
+    );
+  }
+  return trimmed as "qemu" | "vz";
 }
 
 export function validateNormalizedGuestCwd(cwd: unknown, guestHome: string): string {
@@ -235,7 +341,7 @@ export function validateNormalizedGuestCwd(cwd: unknown, guestHome: string): str
       `unnormalized guest working directory: ${cwd}`,
     );
   }
-  const isInside = cwd === root || cwd.startsWith(`${root}/`);
+  const isInside = root === "/" ? cwd.startsWith("/") : cwd === root || cwd.startsWith(`${root}/`);
   if (!isInside) {
     throw new BridgeRejection(
       400,
@@ -261,6 +367,9 @@ function textErr(res: LimaExecResult): string {
 
 export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<RunningLimaBridge> {
   const unixSocket = options.unixSocket ?? DEFAULT_LIMA_SOCKET;
+  const socketDir = dirname(unixSocket);
+  mkdirSync(socketDir, { recursive: true, mode: 0o700 });
+  const stateFile = options.stateFile ?? join(socketDir, "lima-bridge-state.json");
   const guestHome = (options.guestHome ?? DEFAULT_LIMA_GUEST_HOME).replace(/\/+$/, "") || "/";
   const runner = options.runner ?? createLimactlRunner(options.limactlBin ?? "limactl");
   const pinnedInstance = options.instanceId;
@@ -270,13 +379,117 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
     if (!existing.isSocket()) {
       throw new Error(`refusing to replace non-socket path ${unixSocket}`);
     }
+    // Probe existing socket before unlinking so we never hijack a live bridge.
+    const liveProbe = await fetch("http://localhost/v1/ready", {
+      unix: unixSocket,
+      signal: AbortSignal.timeout(500),
+    } as RequestInit)
+      .then((res) => res.status > 0)
+      .catch(() => false);
+    if (liveProbe) {
+      throw new Error(`refusing to hijack live Lima bridge already listening at ${unixSocket}`);
+    }
     unlinkSync(unixSocket);
   }
 
   const vms = new Map<string, VmRecord>(); // keyed by vmName
   const captures = new Map<string, CaptureRecord>(); // keyed by captureId
-  const ops = new Map<string, RecordedOp>(); // keyed by opKey
-  let seq = 1;
+  const ops = new Map<string, RecordedOp>(); // keyed by `${instanceId}\0${opKey}`
+  const nameGenerations = new Map<string, number>(); // keyed by `${instanceId}\0${forgeName}`
+
+  // Load durable bridge state across restarts if present.
+  if (existsSync(stateFile)) {
+    try {
+      const raw = readFileSync(stateFile, "utf8");
+      const parsed = JSON.parse(raw) as Partial<PersistedBridgeState>;
+      if (parsed && parsed.version === 1) {
+        if (Array.isArray(parsed.vms)) {
+          for (const rec of parsed.vms) {
+            if (rec && typeof rec.vmName === "string") vms.set(rec.vmName, rec);
+          }
+        }
+        if (Array.isArray(parsed.captures)) {
+          for (const cap of parsed.captures) {
+            if (cap && typeof cap.captureId === "string") captures.set(cap.captureId, cap);
+          }
+        }
+        if (Array.isArray(parsed.ops)) {
+          for (const [k, op] of parsed.ops) {
+            if (typeof k === "string" && op) ops.set(k, op);
+          }
+        }
+        if (Array.isArray(parsed.nameGenerations)) {
+          for (const [k, gen] of parsed.nameGenerations) {
+            if (typeof k === "string" && typeof gen === "number") nameGenerations.set(k, gen);
+          }
+        }
+      }
+    } catch {
+      // Corrupt or unreadable state file: start empty rather than crashing recovery.
+    }
+  }
+
+  const persistState = () => {
+    const dir = dirname(stateFile);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const snapshot: PersistedBridgeState = {
+      version: 1,
+      vms: [...vms.values()],
+      captures: [...captures.values()],
+      ops: [...ops.entries()],
+      nameGenerations: [...nameGenerations.entries()],
+    };
+    const tmpPath = `${stateFile}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    writeFileSync(tmpPath, JSON.stringify(snapshot), { mode: 0o600 });
+    renameSync(tmpPath, stateFile);
+  };
+
+  const opMapKey = (instanceId: string, key: string): string => `${instanceId}\0${key}`;
+  const nameGenKey = (instanceId: string, forgeName: string): string => `${instanceId}\0${forgeName}`;
+
+  const nextNameGeneration = (instanceId: string, forgeName: string, floor = 0): number => {
+    const k = nameGenKey(instanceId, forgeName);
+    const next = Math.max(nameGenerations.get(k) ?? 0, floor) + 1;
+    nameGenerations.set(k, next);
+    return next;
+  };
+
+  const checkReplay = (
+    instanceId: string,
+    key: string,
+    expectedVerb: string,
+    expectedTarget: string,
+    altTargets?: readonly string[],
+  ): Response | undefined => {
+    if (!key) return undefined;
+    const prev = ops.get(opMapKey(instanceId, key));
+    if (!prev) return undefined;
+    const targetMatches =
+      prev.target === expectedTarget ||
+      Boolean(altTargets?.some((t) => t === prev.target));
+    if (prev.instanceId !== instanceId || prev.verb !== expectedVerb || !targetMatches) {
+      throw new BridgeRejection(
+        409,
+        Reason.SW_PROVIDER_KEY_CONFLICT,
+        `idempotency key ${key} already used for ${prev.verb} ${prev.target}`,
+      );
+    }
+    return jsonRes({ ...prev.receipt, repeated: true }, 200, {
+      "idempotent-replayed": "true",
+    });
+  };
+
+  const recordOp = (
+    instanceId: string,
+    key: string,
+    verb: string,
+    target: string,
+    status: number,
+    receipt: AllocationReceipt | TransitionReceipt | CaptureReceipt,
+  ) => {
+    if (!key) return;
+    ops.set(opMapKey(instanceId, key), { instanceId, key, verb, target, status, receipt });
+  };
 
   const listLimaEntries = async (): Promise<Map<string, LimaListEntry>> => {
     const res = await runner.exec(["list", "--json"]);
@@ -323,10 +536,11 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
     return undefined;
   };
 
-  const server: Server<unknown> = Bun.serve({
+  const serveOptions = {
     unix: unixSocket,
-    maxRequestBodySize: 8 * 1024 * 1024,
-    async fetch(req) {
+    idleTimeout: 0,
+    maxRequestBodySize: 32 * 1024 * 1024,
+    async fetch(req: Request) {
       try {
         const instanceId = req.headers.get(LIMA_INSTANCE_HEADER)?.trim() || "default";
         if (pinnedInstance && instanceId !== pinnedInstance) {
@@ -375,7 +589,7 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
         // ---- Lookup ----
         if (method === "POST" && pathname === "/v1/lookup") {
           const key = typeof body.key === "string" ? body.key : "";
-          const found = key ? ops.get(key) : undefined;
+          const found = key ? ops.get(opMapKey(instanceId, key)) : undefined;
           if (!found) return jsonRes({ kind: "absent" });
           return jsonRes({ kind: "completed", receipt: found.receipt });
         }
@@ -383,20 +597,13 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
         // ---- Allocate ----
         if (method === "POST" && pathname === "/v1/instances") {
           const key = typeof body.key === "string" ? body.key : "";
-          const forgeName = typeof body.name === "string" ? body.name : `lima-${seq++}`;
-          if (key && ops.has(key)) {
-            const prev = ops.get(key)!;
-            if (prev.verb !== "allocate" || prev.target !== forgeName) {
-              throw new BridgeRejection(
-                409,
-                Reason.SW_PROVIDER_KEY_CONFLICT,
-                `idempotency key ${key} already used for ${prev.verb} ${prev.target}`,
-              );
-            }
-            return jsonRes({ ...prev.receipt, repeated: true }, 200, {
-              "idempotent-replayed": "true",
-            });
-          }
+          const forgeName =
+            typeof body.name === "string" && body.name.trim()
+              ? body.name.trim()
+              : `lima-${randomBytes(4).toString("hex")}`;
+
+          const replayed = checkReplay(instanceId, key, "allocate", forgeName);
+          if (replayed) return replayed;
 
           if (findOwnedVm(instanceId, forgeName)) {
             throw new BridgeRejection(
@@ -413,20 +620,29 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
               : 2048;
           const memoryGib = Math.max(1, Math.ceil(memoryMib / 1024));
           const arch = normalizeLimaArch(typeof body.arch === "string" ? body.arch : undefined);
-          const vmType = typeof body.vm_type === "string" && body.vm_type.trim() ? body.vm_type.trim() : undefined;
-          const template = typeof body.template === "string" && body.template.trim() ? body.template.trim() : undefined;
+          const vmType =
+            typeof body.vm_type === "string" && body.vm_type.trim()
+              ? validateLimaVmType(body.vm_type)
+              : undefined;
+          const template =
+            typeof body.template === "string" && body.template.trim()
+              ? validateLimaTemplate(body.template)
+              : undefined;
+          const autostart = body.autostart === true;
           const metadata =
             body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata)
               ? { ...(body.metadata as Record<string, string>) }
               : {};
 
-          const vmName = sanitizeLimaVmName(`sw-${instanceId}-${forgeName}`);
+          const vmName = limaVmNameFor(instanceId, forgeName);
           const createArgs = [
             "create",
             `--name=${vmName}`,
             `--cpus=${cpus}`,
             `--memory=${memoryGib}`,
             `--arch=${toLimactlArch(arch)}`,
+            "--mount=none",
+            "--set=.mounts=[]",
             "--tty=false",
             ...(vmType ? [`--vm-type=${vmType}`] : []),
             ...(template ? [template] : []),
@@ -435,36 +651,46 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
           if (created.exitCode !== 0) {
             throw new Error(`limactl create failed: ${textErr(created)}`);
           }
-          const started = await runner.exec(["start", vmName]);
-          if (started.exitCode !== 0) {
-            throw new Error(`limactl start failed: ${textErr(started)}`);
-          }
 
-          const resourceId = `res_lima_${seq++}_${vmName}`;
-          const rec: VmRecord = {
-            resourceId,
-            forgeName,
-            vmName,
-            instanceId,
-            generation: 1,
-            arch,
-            cpus,
-            memoryMib,
-            metadata,
-          };
-          vms.set(vmName, rec);
-          const live = await listLimaEntries();
-          const resource = toResource(rec, live.get(vmName));
-          const receipt: AllocationReceipt = {
-            action: "create",
-            resource,
-            repeated: false,
-            native: { vmName, arch, cpus, memory_mib: memoryMib },
-          };
-          if (key) {
-            ops.set(key, { key, verb: "allocate", target: forgeName, status: 200, receipt });
+          try {
+            if (autostart) {
+              const started = await runner.exec(["start", vmName]);
+              if (started.exitCode !== 0) {
+                throw new Error(`limactl start failed: ${textErr(started)}`);
+              }
+            }
+
+            const resourceId = `res_lima_${randomUUID()}`;
+            const generation = nextNameGeneration(instanceId, forgeName);
+            const rec: VmRecord = {
+              resourceId,
+              forgeName,
+              vmName,
+              instanceId,
+              generation,
+              arch,
+              cpus,
+              memoryMib,
+              metadata,
+            };
+            const live = await listLimaEntries();
+            vms.set(vmName, rec);
+            const resource = toResource(rec, live.get(vmName));
+            const receipt: AllocationReceipt = {
+              action: "create",
+              resource,
+              repeated: false,
+              native: { vmName, arch, cpus, memory_mib: memoryMib },
+            };
+            recordOp(instanceId, key, "allocate", forgeName, 200, receipt);
+            persistState();
+            return jsonRes(receipt, 200);
+          } catch (err) {
+            // Roll back unrecorded orphan VM so retries are never blocked.
+            vms.delete(vmName);
+            await runner.exec(["delete", "--force", vmName]).catch(() => {});
+            throw err;
           }
-          return jsonRes(receipt, 200);
         }
 
         // ---- Restore capture ----
@@ -475,12 +701,15 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
           const mode = body.mode === "in_place" ? "in_place" : "new";
           const targetName = typeof body.target_name === "string" ? body.target_name : "";
 
-          if (key && ops.has(key)) {
-            const prev = ops.get(key)!;
-            return jsonRes({ ...prev.receipt, repeated: true }, 200, {
-              "idempotent-replayed": "true",
-            });
-          }
+          const existingForReplay = targetName ? findOwnedVm(instanceId, targetName) : undefined;
+          const replayed = checkReplay(
+            instanceId,
+            key,
+            "restore",
+            targetName,
+            existingForReplay ? [existingForReplay.forgeName, existingForReplay.resourceId] : undefined,
+          );
+          if (replayed) return replayed;
 
           const cap = captures.get(captureId);
           if (!cap || cap.instanceId !== instanceId) {
@@ -495,10 +724,6 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
             body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata)
               ? { ...(body.metadata as Record<string, string>) }
               : {};
-
-          let resourceId: string;
-          let vmName: string;
-          let generation: number;
 
           if (mode === "in_place") {
             const existing = findOwnedVm(instanceId, targetName);
@@ -515,41 +740,70 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
               throw new BridgeRejection(
                 409,
                 Reason.SW_PROVIDER_TARGET_CHANGED,
-                `${targetName} is at generation ${existing.generation}, not ${expectedGen}`,
+                `${existing.forgeName} is at generation ${existing.generation}, not ${expectedGen}`,
               );
             }
-            const del = await runner.exec(["delete", "--force", existing.vmName]);
-            if (del.exitCode !== 0) {
-              throw new Error(`limactl delete failed during restore: ${textErr(del)}`);
+
+            // Crash-safe in_place restore: clone to staging VM FIRST so original VM is untouched if clone fails.
+            const stagedVmName = `sw-restore-${randomBytes(8).toString("hex")}`;
+            const cloned = await runner.exec(["clone", cap.cloneVmName, stagedVmName]);
+            if (cloned.exitCode !== 0) {
+              throw new Error(`limactl clone failed during restore: ${textErr(cloned)}`);
             }
-            resourceId = existing.resourceId;
-            vmName = existing.vmName;
-            generation = existing.generation + 1;
-          } else {
-            if (!targetName) {
-              throw new BridgeRejection(400, Reason.SW_PROVIDER_ACTION_UNSUPPORTED, "missing target_name");
-            }
-            if (findOwnedVm(instanceId, targetName)) {
-              throw new BridgeRejection(
-                409,
-                Reason.SW_PROVIDER_RESOURCE_EXISTS,
-                `Lima VM ${targetName} already exists`,
-              );
-            }
-            vmName = sanitizeLimaVmName(`sw-${instanceId}-${targetName}`);
-            resourceId = `res_lima_${seq++}_${vmName}`;
-            generation = 1;
+
+            const preservedForgeName = existing.forgeName;
+            const generation = nextNameGeneration(instanceId, preservedForgeName, existing.generation);
+            const rec: VmRecord = {
+              resourceId: existing.resourceId,
+              forgeName: preservedForgeName,
+              vmName: stagedVmName,
+              instanceId,
+              generation,
+              arch: cap.arch,
+              cpus: cap.cpus,
+              memoryMib: cap.memoryMib,
+              metadata: { ...existing.metadata, ...metadata },
+            };
+
+            const oldVmName = existing.vmName;
+            vms.delete(oldVmName);
+            vms.set(stagedVmName, rec);
+            const live = await listLimaEntries();
+            const receipt: CaptureReceipt = {
+              action: "restore",
+              capture: scopedCapture,
+              resource: toResource(rec, live.get(stagedVmName)),
+              repeated: false,
+              native: { capture: scopedCapture, vmName: stagedVmName, captureId, mode },
+            };
+            recordOp(instanceId, key, "restore", preservedForgeName, 200, receipt);
+            persistState();
+
+            // Delete old VM only AFTER replacement clone succeeded and state is durably persisted.
+            await runner.exec(["delete", "--force", oldVmName]).catch(() => {});
+            return jsonRes(receipt, 200);
           }
 
+          // Restore into new VM (leaves restored VM stopped per Captures::restore contract).
+          if (!targetName) {
+            throw new BridgeRejection(400, Reason.SW_PROVIDER_ACTION_UNSUPPORTED, "missing target_name");
+          }
+          if (findOwnedVm(instanceId, targetName)) {
+            throw new BridgeRejection(
+              409,
+              Reason.SW_PROVIDER_RESOURCE_EXISTS,
+              `Lima VM ${targetName} already exists`,
+            );
+          }
+
+          const vmName = limaVmNameFor(instanceId, targetName);
           const cloned = await runner.exec(["clone", cap.cloneVmName, vmName]);
           if (cloned.exitCode !== 0) {
             throw new Error(`limactl clone failed during restore: ${textErr(cloned)}`);
           }
-          const started = await runner.exec(["start", vmName]);
-          if (started.exitCode !== 0) {
-            throw new Error(`limactl start failed during restore: ${textErr(started)}`);
-          }
 
+          const resourceId = `res_lima_${randomUUID()}`;
+          const generation = nextNameGeneration(instanceId, targetName);
           const rec: VmRecord = {
             resourceId,
             forgeName: targetName,
@@ -568,11 +822,10 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
             capture: scopedCapture,
             resource: toResource(rec, live.get(vmName)),
             repeated: false,
-            native: { vmName, captureId, mode },
+            native: { capture: scopedCapture, vmName, captureId, mode },
           };
-          if (key) {
-            ops.set(key, { key, verb: "restore", target: targetName, status: 200, receipt });
-          }
+          recordOp(instanceId, key, "restore", targetName, 200, receipt);
+          persistState();
           return jsonRes(receipt, 200);
         }
 
@@ -580,6 +833,13 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
         const capDelMatch = pathname.match(/^\/v1\/captures\/([^/]+)$/);
         if (capDelMatch && method === "DELETE") {
           const captureId = decodeURIComponent(capDelMatch[1]!);
+          const key = url.searchParams.get("key") ?? "";
+          const resourceName = url.searchParams.get("resource") ?? captureId;
+          const scopedCapture = url.searchParams.get("scoped_capture") ?? `${instanceId}::${captureId}`;
+
+          const replayed = checkReplay(instanceId, key, "retire", captureId);
+          if (replayed) return replayed;
+
           const cap = captures.get(captureId);
           if (!cap || cap.instanceId !== instanceId) {
             throw new BridgeRejection(
@@ -593,7 +853,23 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
             throw new Error(`limactl delete capture failed: ${textErr(del)}`);
           }
           captures.delete(captureId);
-          return jsonRes({ deleted: true, capture_id: captureId }, 200);
+          const receipt: CaptureReceipt = {
+            action: "retire",
+            capture: scopedCapture,
+            resource: {
+              id: cap.sourceResourceId || resourceName,
+              name: resourceName,
+              generation: 1,
+              state: State.stopped(),
+              platform: { os: "linux", arch: cap.arch },
+              actions: ["start", "stop"],
+            },
+            repeated: false,
+            native: { capture: scopedCapture, captureId },
+          };
+          recordOp(instanceId, key, "retire", captureId, 200, receipt);
+          persistState();
+          return jsonRes(receipt, 200);
         }
 
         // ---- Per-instance routes ----
@@ -607,12 +883,16 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
         // ---- Delete ----
         if (method === "DELETE" && sub === "") {
           const key = url.searchParams.get("key") ?? "";
-          if (key && ops.has(key)) {
-            const prev = ops.get(key)!;
-            return jsonRes({ ...prev.receipt, repeated: true }, 200, {
-              "idempotent-replayed": "true",
-            });
-          }
+          const recForReplay = findOwnedVm(instanceId, identifier);
+          const replayed = checkReplay(
+            instanceId,
+            key,
+            "delete",
+            identifier,
+            recForReplay ? [recForReplay.resourceId, recForReplay.forgeName] : undefined,
+          );
+          if (replayed) return replayed;
+
           const rec = findOwnedVm(instanceId, identifier);
           if (!rec) {
             throw new BridgeRejection(404, Reason.SW_PROVIDER_TARGET_ABSENT, `no Lima VM ${identifier}`);
@@ -641,9 +921,8 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
             repeated: false,
             native: { vmName: rec.vmName },
           };
-          if (key) {
-            ops.set(key, { key, verb: "delete", target: rec.resourceId, status: 200, receipt });
-          }
+          recordOp(instanceId, key, "delete", rec.resourceId, 200, receipt);
+          persistState();
           return jsonRes(receipt, 200);
         }
 
@@ -651,12 +930,16 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
         if (method === "POST" && (sub === "start" || sub === "stop")) {
           const key = typeof body.key === "string" ? body.key : "";
           const opKey = key ? `${key}:${sub}` : "";
-          if (opKey && ops.has(opKey)) {
-            const prev = ops.get(opKey)!;
-            return jsonRes({ ...prev.receipt, repeated: true }, 200, {
-              "idempotent-replayed": "true",
-            });
-          }
+          const recForReplay = findOwnedVm(instanceId, identifier);
+          const replayed = checkReplay(
+            instanceId,
+            opKey,
+            sub,
+            identifier,
+            recForReplay ? [recForReplay.forgeName, recForReplay.resourceId] : undefined,
+          );
+          if (replayed) return replayed;
+
           const rec = findOwnedVm(instanceId, identifier);
           if (!rec) {
             throw new BridgeRejection(404, Reason.SW_PROVIDER_TARGET_ABSENT, `no Lima VM ${identifier}`);
@@ -681,14 +964,15 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
               repeated: false,
               native: { vmName: rec.vmName },
             };
-            if (opKey) ops.set(opKey, { key: opKey, verb: sub, target: rec.forgeName, status: 200, receipt });
+            recordOp(instanceId, opKey, sub, rec.forgeName, 200, receipt);
+            persistState();
             return jsonRes(receipt, 200);
           }
           const moved = await runner.exec([sub, rec.vmName]);
           if (moved.exitCode !== 0) {
             throw new Error(`limactl ${sub} failed: ${textErr(moved)}`);
           }
-          rec.generation += 1;
+          // Do NOT bump rec.generation on start/stop (generation increments on in_place restore & recreate).
           const after = await listLimaEntries();
           const receipt: TransitionReceipt = {
             action: sub,
@@ -697,7 +981,8 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
             repeated: false,
             native: { vmName: rec.vmName },
           };
-          if (opKey) ops.set(opKey, { key: opKey, verb: sub, target: rec.forgeName, status: 200, receipt });
+          recordOp(instanceId, opKey, sub, rec.forgeName, 200, receipt);
+          persistState();
           return jsonRes(receipt, 200);
         }
 
@@ -738,6 +1023,8 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
           const timeoutMs =
             typeof body.timeout_ms === "number" && body.timeout_ms > 0 ? body.timeout_ms : 60_000;
 
+          // Use `sh -c 'exec "$@"' sh <argv...>` so `env` never misinterprets argv[0] starting with `-`
+          // or containing `=`, and argv elements pass verbatim without shell word-splitting.
           const shellArgs = [
             "shell",
             "--workdir",
@@ -745,9 +1032,16 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
             rec.vmName,
             "--",
             ...(envPairs.length > 0 ? ["env", ...envPairs] : []),
+            "sh",
+            "-c",
+            'exec "$@"',
+            "sh",
             ...(argv as string[]),
           ];
           const ran = await runner.exec(shellArgs, { stdin, timeoutMs });
+          if (ran.timedOut) {
+            return jsonRes({ kind: "timed_out" }, 200);
+          }
           return jsonRes(
             {
               kind: "exited",
@@ -763,12 +1057,16 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
         // ---- Capture (via `limactl clone`) ----
         if (method === "POST" && sub === "captures") {
           const key = typeof body.key === "string" ? body.key : "";
-          if (key && ops.has(key)) {
-            const prev = ops.get(key)!;
-            return jsonRes({ ...prev.receipt, repeated: true }, 200, {
-              "idempotent-replayed": "true",
-            });
-          }
+          const recForReplay = findOwnedVm(instanceId, identifier);
+          const replayed = checkReplay(
+            instanceId,
+            key,
+            "capture",
+            identifier,
+            recForReplay ? [recForReplay.forgeName, recForReplay.resourceId] : undefined,
+          );
+          if (replayed) return replayed;
+
           const rec = findOwnedVm(instanceId, identifier);
           if (!rec) {
             throw new BridgeRejection(404, Reason.SW_PROVIDER_TARGET_ABSENT, `no Lima VM ${identifier}`);
@@ -792,7 +1090,7 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
             }
           }
 
-          const captureId = `limacap_${seq++}`;
+          const captureId = `limacap_${randomBytes(8).toString("hex")}`;
           const cloneVmName = sanitizeLimaVmName(`${CAPTURE_VM_PREFIX}${captureId}`);
           try {
             const cloned = await runner.exec(["clone", rec.vmName, cloneVmName]);
@@ -822,11 +1120,10 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
             capture: scopedCapture,
             resource: toResource(rec, liveAfter.get(rec.vmName)),
             repeated: false,
-            native: { captureId, cloneVmName },
+            native: { capture: scopedCapture, captureId, cloneVmName },
           };
-          if (key) {
-            ops.set(key, { key, verb: "capture", target: rec.forgeName, status: 200, receipt });
-          }
+          recordOp(instanceId, key, "capture", rec.forgeName, 200, receipt);
+          persistState();
           return jsonRes(receipt, 200);
         }
 
@@ -844,18 +1141,25 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
         );
       }
     },
-  });
+  };
+  const server: Server<unknown> = Bun.serve(
+    serveOptions as unknown as Parameters<typeof Bun.serve>[0],
+  );
 
   chmodSync(unixSocket, 0o600);
+  const boundIno = lstatSync(unixSocket).ino;
 
   return {
     unixSocket,
+    stateFile,
     guestHome,
     async close() {
       await server.stop(true);
       try {
         const st = lstatSync(unixSocket, { throwIfNoEntry: false });
-        if (st?.isSocket()) unlinkSync(unixSocket);
+        if (st?.isSocket() && st.ino === boundIno) {
+          unlinkSync(unixSocket);
+        }
       } catch {
         // Ignore cleanup races.
       }

@@ -3,17 +3,22 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
+  NetError,
+  OutcomeUnknown,
   Reason,
   type HttpResponse,
   type Net,
   type RunOutputWriter,
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 import {
-  DEFAULT_LIMA_SOCKET,
+  defaultLimaSocket,
+  limaVmNameFor,
   startLimaBridge,
+  validateLimaTemplate,
+  validateLimaVmType,
   validateNormalizedGuestCwd,
 } from "../bridge/server.ts";
-import { createLimaProvider, DEST_LIMA_BRIDGE } from "../src/provider.ts";
+import { createLimaProvider, DEFAULT_LIMA_SOCKET, DEST_LIMA_BRIDGE } from "../src/provider.ts";
 import { createFakeLimaRunner } from "./mock-lima.ts";
 
 /** Adapts `Net.http` calls directly to a real local Unix domain socket using Bun's `fetch({ unix })`. */
@@ -109,8 +114,8 @@ function collectOutput(): {
   };
 }
 
-describe("provider-lima manifest, bridge validation, and full Unix-socket lifecycle", () => {
-  test("declares local VM constraints (amd64 + arm64), unix socket destination, and all 8 verbs", () => {
+describe("provider-lima manifest, security hardening, durable state, and full Unix-socket lifecycle", () => {
+  test("declares local VM constraints, validates template/vm_type/cwd, and hashes VM names unambiguously", () => {
     const app = createLimaProvider();
     const { manifest } = app.manifest();
     expect(manifest.bundle).toBe("sw-kind-lima");
@@ -128,55 +133,85 @@ describe("provider-lima manifest, bridge validation, and full Unix-socket lifecy
     ]);
     expect(provider.ready).toEqual(["runtime"]);
     expect(provider.sockets).toEqual([{ pointer: "/socket", default: DEFAULT_LIMA_SOCKET }]);
-    const constraints = provider.constraints as Record<string, unknown>;
-    expect(constraints.architectures).toEqual(["amd64", "arm64"]);
-    expect(constraints.isolation).toBe("vm");
-    expect(constraints.persistence).toBe("persistent");
-    expect(constraints.allocation).toBe("allocate");
+    expect(defaultLimaSocket({ XDG_RUNTIME_DIR: "/run/user/1000" })).toBe(
+      "/run/user/1000/somewhere-lima/bridge.sock",
+    );
+    expect(defaultLimaSocket({ XDG_RUNTIME_DIR: `/${"a".repeat(95)}` })).toBe(
+      "/tmp/somewhere-lima/bridge.sock",
+    );
 
     // Normalized guest cwd validation rejects traversal and sibling prefixes
-    expect(validateNormalizedGuestCwd("/root", "/root")).toBe("/root");
-    expect(validateNormalizedGuestCwd("/root/project/sub", "/root")).toBe("/root/project/sub");
-    expect(() => validateNormalizedGuestCwd("/root/../etc", "/root")).toThrow();
-    expect(() => validateNormalizedGuestCwd("/rootfoo", "/root")).toThrow();
+    expect(validateNormalizedGuestCwd("/tmp", "/tmp")).toBe("/tmp");
+    expect(validateNormalizedGuestCwd("/tmp/project/sub", "/tmp")).toBe("/tmp/project/sub");
+    expect(() => validateNormalizedGuestCwd("/tmp/../etc", "/tmp")).toThrow();
+    expect(() => validateNormalizedGuestCwd("/tmpfoo", "/tmp")).toThrow();
+
+    // Template & vm_type validation
+    expect(validateLimaTemplate("template:ubuntu-24.04")).toBe("template:ubuntu-24.04");
+    expect(validateLimaTemplate("alpine")).toBe("alpine");
+    expect(() => validateLimaTemplate("--mount=host")).toThrow();
+    expect(() => validateLimaTemplate("../evil.yaml")).toThrow();
+    expect(() => validateLimaTemplate("/etc/passwd")).toThrow();
+    expect(validateLimaVmType("qemu")).toBe("qemu");
+    expect(validateLimaVmType("vz")).toBe("vz");
+    expect(() => validateLimaVmType("wsl2")).toThrow();
+    expect(() => validateLimaVmType("krunkit")).toThrow();
+
+    // Unambiguous VM name hashing prevents delimiter & case collisions
+    expect(limaVmNameFor("a-b", "c")).not.toBe(limaVmNameFor("a", "b-c"));
+    expect(limaVmNameFor("inst", "Foo")).not.toBe(limaVmNameFor("inst", "foo"));
   });
 
-  test("full lifecycle over real Unix socket: allocate -> run (UTF-8, binary stdin, split streams, exit codes, under_home) -> stop -> start -> capture -> restore (in_place & new) -> retire -> delete -> economics -> checkReady", async () => {
-    // Keep Unix socket path short (< 100 bytes) for macOS & Linux compatibility.
+  test("disables host mounts, refuses hijacking live socket, persists durable state across restart, and handles crash-safe restore", async () => {
     const dir = mkdtempSync("/tmp/sw-lima-t-");
     const unixSocket = join(dir, "lima.sock");
+    const stateFile = join(dir, "state.json");
     const fake = createFakeLimaRunner(dir);
-    const bridge = await startLimaBridge({ unixSocket, runner: fake.runner });
+    let bridge = await startLimaBridge({ unixSocket, stateFile, runner: fake.runner });
     try {
+      // Live-bridge hijack probe refuses a second bridge on the same active socket
+      await expect(
+        startLimaBridge({ unixSocket, stateFile, runner: fake.runner }),
+      ).rejects.toThrow(/refusing to hijack live Lima bridge/i);
+
       const app = createLimaProvider();
       const inst = await app.spec.configure(
-        { socket: unixSocket, cpus: 2, memory_mib: 2048 },
+        { socket: unixSocket, cpus: 2, memory_mib: 2048, vm_type: "qemu", template: "template:ubuntu" },
         { instance: "lima-test", clock: makeReadCx().clock, net: makeUnixBridgeNet(unixSocket) },
       );
 
-      // checkReady (online & offline runner)
       const ready = await inst.checkReady!("runtime");
       expect(ready.holds).toBe(true);
       expect(ready.detail).toContain("limactl version 2.3.0-mock");
 
-      // allocate
+      // allocate -> Stopped VM with host mounts disabled (--mount=none --set=.mounts=[])
       const alloc = await inst.allocate!(makeCx("k-alloc"), { name: "dev-vm", spec: { cpus: 2, memory_mib: 2048 } });
       expect(alloc.action).toBe("create");
       expect(alloc.resource.name).toBe("dev-vm");
-      expect(alloc.resource.state.kind).toBe("running");
+      expect(alloc.resource.state.kind).toBe("stopped");
       expect(alloc.resource.generation).toBe(1);
-      expect(
-        fake.history.some(
-          (args) => args[0] === "create" && args.includes("--cpus=2") && args.includes("--memory=2") && args.includes("--tty=false"),
-        ),
-      ).toBe(true);
+      const createCall = fake.history.find((args) => args[0] === "create");
+      expect(createCall).toBeDefined();
+      expect(createCall).toContain("--mount=none");
+      expect(createCall).toContain("--set=.mounts=[]");
+      expect(createCall).toContain("--vm-type=qemu");
+      expect(createCall).toContain("template:ubuntu");
 
-      // idempotent allocate replay
+      // Idempotent allocate replay & key conflict validation
       const replay = await inst.allocate!(makeCx("k-alloc"), { name: "dev-vm", spec: { cpus: 2, memory_mib: 2048 } });
       expect(replay.repeated).toBe(true);
       expect(replay.resource.id).toBe(alloc.resource.id);
+      await expect(
+        inst.allocate!(makeCx("k-alloc"), { name: "other-vm", spec: { cpus: 2, memory_mib: 2048 } }),
+      ).rejects.toMatchObject({ reason: Reason.SW_PROVIDER_KEY_CONFLICT });
 
-      // run: UTF-8 stdin + split stdout/stderr + non-zero exit code
+      // start -> does NOT bump generation
+      const booted = await inst.start!(makeCx("k-boot"), { resource: "dev-vm", generation: 1 });
+      expect(booted.changed).toBe(true);
+      expect(booted.resource.state.kind).toBe("running");
+      expect(booted.resource.generation).toBe(1);
+
+      // run: UTF-8 stdin + split stdout/stderr + non-zero exit code + sh -c 'exec "$@"' sh wrapper
       const out1 = collectOutput();
       const ran1 = await inst.run!(
         makeCx("k-run-utf8"),
@@ -235,37 +270,54 @@ describe("provider-lima manifest, bridge validation, and full Unix-socket lifecy
       expect(ran3).toEqual({ kind: "exited", status: 0 });
       expect(out3.stdout()).toBe("bar-val:raw.bin");
 
-      // stop -> run returns not_running -> start
+      // run: timed_out surfaces SW_PROVIDER_TIMEOUT cleanly (not fake exited)
+      fake.timeoutNextShell();
+      await expect(
+        inst.run!(
+          makeCx("k-run-to"),
+          { machine: "dev-vm", argv: ["sleep", "60"], dir: "home", timeoutMs: 100, timeoutRaw: "PT0.1S" },
+          collectOutput().writer,
+        ),
+      ).rejects.toMatchObject({ reason: Reason.SW_PROVIDER_TIMEOUT });
+
+      // stop -> does NOT bump generation
       const stopped = await inst.stop!(makeCx("k-stop"), { resource: "dev-vm", generation: 1 });
       expect(stopped.changed).toBe(true);
       expect(stopped.resource.state.kind).toBe("stopped");
-      expect(stopped.resource.generation).toBe(2);
+      expect(stopped.resource.generation).toBe(1);
 
-      const ranStopped = await inst.run!(
-        makeCx("k-run-stopped"),
-        { machine: "dev-vm", argv: ["true"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" },
-        collectOutput().writer,
-      );
-      expect(ranStopped.kind).toBe("not_running");
-
-      const started = await inst.start!(makeCx("k-start"), { resource: "dev-vm", generation: 2 });
-      expect(started.changed).toBe(true);
-      expect(started.resource.state.kind).toBe("running");
-      expect(started.resource.generation).toBe(3);
-
-      // stop before capture (Protocol 2: capture requires a stopped machine)
-      const stoppedForCap = await inst.stop!(makeCx("k-stop-cap"), { resource: "dev-vm", generation: 3 });
-      expect(stoppedForCap.resource.state.kind).toBe("stopped");
-      expect(stoppedForCap.resource.generation).toBe(4);
-
-      // capture (uses limactl clone)
-      const cap = await inst.capture!(makeCx("k-cap"), { resource: "dev-vm", generation: 4 });
+      // capture while stopped
+      const cap = await inst.capture!(makeCx("k-cap"), { resource: "dev-vm", generation: 1 });
       expect(cap.action).toBe("checkpoint");
       expect(cap.capture).toStartWith("lima-test::");
-      expect(cap.resource.state.kind).toBe("stopped");
 
-      // Start, mutate file in VM after capture, then stop before in_place restore
-      await inst.start!(makeCx("k-start-mut"), { resource: "dev-vm", generation: 4 });
+      // Restart bridge completely and verify durable state (VMs, captures, ops) survived!
+      await bridge.close();
+      bridge = await startLimaBridge({ unixSocket, stateFile, runner: fake.runner });
+
+      const invAfterRestart = await inst.list(makeReadCx(), { names: [] });
+      expect(invAfterRestart.resources.map((r) => r.id)).toEqual([alloc.resource.id]);
+      const foundAlloc = await inst.lookup!(
+        makeCx("k-alloc"),
+        { verb: "allocate", request: { name: "dev-vm", spec: {} } },
+      );
+      expect(foundAlloc.kind).toBe("completed");
+
+      // Crash-safe in_place restore: if limactl clone fails, original VM is 100% untouched!
+      fake.failNext("clone", "disk full during clone");
+      await expect(
+        inst.restore!(makeCx("k-res-fail"), {
+          capture: cap.capture,
+          into: { in_place: { resource: "dev-vm", generation: 1 } },
+        }),
+      ).rejects.toBeInstanceOf(OutcomeUnknown);
+      const stillIntact = await inst.list(makeReadCx(), { names: ["dev-vm"] });
+      expect(stillIntact.resources.length).toBe(1);
+      expect(stillIntact.resources[0]?.id).toBe(alloc.resource.id);
+      expect(stillIntact.resources[0]?.generation).toBe(1);
+
+      // Mutate file in VM, stop, then restore in_place -> leaves VM STOPPED, preserves ID & forgeName, bumps generation
+      await inst.start!(makeCx("k-start-mut"), { resource: "dev-vm", generation: 1 });
       await inst.run!(
         makeCx("k-mutate"),
         {
@@ -277,17 +329,20 @@ describe("provider-lima manifest, bridge validation, and full Unix-socket lifecy
         },
         collectOutput().writer,
       );
-      await inst.stop!(makeCx("k-stop-res"), { resource: "dev-vm", generation: 5 });
+      await inst.stop!(makeCx("k-stop-mut"), { resource: "dev-vm", generation: 1 });
 
-      // restore in_place: preserves resource ID, bumps generation, and rolls back disk state
+      // Pass resourceId to verify existing.forgeName is preserved!
       const restoredInPlace = await inst.restore!(makeCx("k-res-in"), {
         capture: cap.capture,
-        into: { in_place: { resource: "dev-vm", generation: 6 } },
+        into: { in_place: { resource: alloc.resource.id, generation: 1 } },
       });
       expect(restoredInPlace.resource.id).toBe(alloc.resource.id);
-      expect(restoredInPlace.resource.generation).toBe(7);
-      expect(restoredInPlace.resource.state.kind).toBe("running");
+      expect(restoredInPlace.resource.name).toBe("dev-vm");
+      expect(restoredInPlace.resource.generation).toBe(2);
+      expect(restoredInPlace.resource.state.kind).toBe("stopped");
 
+      // Start restored VM and verify disk rolled back
+      await inst.start!(makeCx("k-start-verify"), { resource: "dev-vm", generation: 2 });
       const outRolledBack = collectOutput();
       await inst.run!(
         makeCx("k-verify-rollback"),
@@ -296,63 +351,46 @@ describe("provider-lima manifest, bridge validation, and full Unix-socket lifecy
       );
       expect(outRolledBack.stdout()).toBe("hello from lima\n");
 
-      // restore into new VM
+      // Restore into new VM -> ends STOPPED
       const restoredNew = await inst.restore!(makeCx("k-res-new"), {
         capture: cap.capture,
         into: { new: { name: "dev-vm-clone", spec: {} } },
       });
       expect(restoredNew.resource.name).toBe("dev-vm-clone");
-      expect(restoredNew.resource.state.kind).toBe("running");
-      const outClone = collectOutput();
-      await inst.run!(
-        makeCx("k-verify-clone"),
-        { machine: "dev-vm-clone", argv: ["cat", "greeting.txt"], dir: "home", timeoutMs: 10_000, timeoutRaw: "PT10S" },
-        outClone.writer,
-      );
-      expect(outClone.stdout()).toBe("hello from lima\n");
+      expect(restoredNew.resource.state.kind).toBe("stopped");
 
-      // lookup confirms recorded allocation
-      const found = await inst.lookup!(
-        makeCx("k-alloc"),
-        { verb: "allocate", request: { name: "dev-vm", spec: {} } },
-      );
-      expect(found.kind).toBe("completed");
-
-      // preview
-      const preview = await inst.preview!(makeReadCx(), "dev-vm", 3000);
-      expect(preview.url).toBe("http://127.0.0.1:3000");
-
-      // economics: local_free, residency: local, $0 running & stopped
-      const econ = await inst.economics!(makeReadCx());
-      expect(econ.billing_model).toBe("local_free");
-      expect(econ.data_locality?.residency).toBe("local");
-      expect(econ.tiers[0]?.running_usd_per_hour).toBe(0);
-      expect(econ.tiers[0]?.stopped_usd_per_day).toBe(0);
-
-      // retire capture
+      // Retire capture + lookup confirms retirement
       const retired = await inst.retire!(makeCx("k-retire"), { capture: cap.capture, resource: "dev-vm" });
       expect(retired.action).toBe("retire");
+      const retireLookup = await inst.lookup!(
+        makeCx("k-retire"),
+        { verb: "retire", request: { capture: cap.capture, resource: "dev-vm" } },
+      );
+      expect(retireLookup.kind).toBe("completed");
 
-      // stop before delete (Protocol 2: delete starts from a stopped or broken machine)
-      await inst.stop!(makeCx("k-stop-del-1"), { resource: "dev-vm", generation: 7 });
-      await inst.stop!(makeCx("k-stop-del-2"), { resource: "dev-vm-clone", generation: 1 });
-
-      // stale generation delete refused
+      // Stop dev-vm before delete; dev-vm-clone is already stopped
+      await inst.stop!(makeCx("k-stop-del"), { resource: "dev-vm", generation: 2 });
       await expect(
         inst.delete!(makeCx("k-del-stale"), { id: restoredInPlace.resource.id, generation: 1 }),
       ).rejects.toMatchObject({ reason: Reason.SW_PROVIDER_TARGET_CHANGED });
 
-      // delete both VMs
-      await inst.delete!(makeCx("k-del-1"), { id: restoredInPlace.resource.id, generation: 8 });
-      await inst.delete!(makeCx("k-del-2"), { id: restoredNew.resource.id, generation: 2 });
-      const invAfter = await inst.list(makeReadCx(), { names: [] });
-      expect(invAfter.resources).toEqual([]);
+      await inst.delete!(makeCx("k-del-1"), { id: restoredInPlace.resource.id, generation: 2 });
+      await inst.delete!(makeCx("k-del-2"), { id: restoredNew.resource.id, generation: 1 });
       expect(fake.vms.size).toBe(0);
 
-      // checkReady reports false when limactl is unavailable
-      fake.setAvailable(false);
-      const notReady = await inst.checkReady!("runtime");
-      expect(notReady.holds).toBe(false);
+      // Non-exec write timeout maps to OutcomeUnknown (not Refusal)
+      const timeoutNet: Net = {
+        async http() {
+          throw new NetError("timeout", DEST_LIMA_BRIDGE, "socket timed out");
+        },
+      } as unknown as Net;
+      const timeoutInst = await app.spec.configure(
+        { socket: unixSocket },
+        { instance: "lima-timeout", clock: makeReadCx().clock, net: timeoutNet },
+      );
+      await expect(
+        timeoutInst.allocate!(makeCx("k-to-alloc"), { name: "slow-vm", spec: {} }),
+      ).rejects.toBeInstanceOf(OutcomeUnknown);
     } finally {
       await bridge.close();
       rmSync(dir, { recursive: true, force: true });

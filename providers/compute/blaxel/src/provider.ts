@@ -1,11 +1,13 @@
 /**
  * Somewhere compute provider for Blaxel Sandboxes (`api.blaxel.ai/v0` control plane +
- * `run.blaxel.ai` data plane) with `<25ms` standby pause/resume preserving memory.
+ * `run.blaxel.ai` data plane), matching `@blaxel/core@0.3.42` wire routes and headers.
  *
  * All outbound traffic travels through `sw-broker` over two fixed HTTPS destinations
- * (`blaxel-api` and `blaxel-run`), both authenticated with `Authorization: Bearer <BL_API_KEY>`.
+ * (`blaxel-api` and `blaxel-run`), both authenticated with `Authorization: Bearer <BL_API_KEY>`
+ * and scoped consistently with `X-Blaxel-Workspace: <workspace>`.
  */
 import { createHash } from "node:crypto";
+import { posix } from "node:path";
 import {
   admitRestoreInto,
   admitVerb,
@@ -30,6 +32,7 @@ import {
   FoundResult,
   inferResidencyFromRegion,
   invalidUpstreamEnvelope,
+  isLoopbackUrl,
   isOwnedMachine,
   mapUpstreamHttpError,
   NetError,
@@ -96,14 +99,21 @@ export const DEFAULT_BLAXEL_RUN_BASE = "https://run.blaxel.ai";
 export const DEST_BLAXEL_API = "blaxel-api";
 export const DEST_BLAXEL_RUN = "blaxel-run";
 
+export const BLAXEL_WORKSPACE_HEADER = "X-Blaxel-Workspace";
+export const BLAXEL_PREVIEW_TOKEN_HEADER = "X-Blaxel-Preview-Token";
+
 const NAME_META = "sw.name";
 const SW_RESOURCE_ID_META = "sw.resource_id";
 const SW_GENERATION_META = "sw.generation";
-const DEFAULT_WORKSPACE = "default";
+const SW_RESTORE_ATTEMPT_META = "sw.restore_attempt";
 const DEFAULT_IMAGE = "blaxel/base-image:latest";
 const DEFAULT_MEMORY_MIB = 4096;
 const MAX_MEMORY_MIB = 32768;
 const GUEST_HOME = "/blaxel";
+const POSIX_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SANDBOX_NAME_MAX_LENGTH = 49;
+const PREVIEW_TOKEN_MIN_VALIDITY_MS = 15 * 60_000;
+const PREVIEW_TOKEN_TTL_MS = 24 * 60 * 60_000;
 
 export const INLINE_STDIN_MAX_BYTES = 32 * 1024;
 export const STAGE_STDIN_CHUNK_BYTES = 32 * 1024;
@@ -113,6 +123,7 @@ export interface BlaxelConfig {
   image?: string;
   memory_mib?: number;
   region?: string;
+  plan?: "payg" | "free" | "included_pool";
   expose_ports?: number[];
   max_memory_mib?: number;
   max_sandboxes?: number;
@@ -128,6 +139,8 @@ export interface BlaxelProviderOptions extends OperationsLedgerOptions {
   guestExecReadyTimeoutMs?: number;
   guestExecReadyPollMs?: number;
   guestExecProbeTimeoutSeconds?: number;
+  lifecycleSettleTimeoutMs?: number;
+  lifecyclePollMs?: number;
 }
 
 export interface BlaxelSandbox {
@@ -145,21 +158,54 @@ export interface BlaxelSandbox {
     runtime?: {
       image?: string;
       memory?: number;
-      snapshotId?: string;
-      ports?: Array<{ target: number; protocol?: string }>;
+      ports?: Array<{ name?: string; target: number; protocol?: string }>;
       envs?: Array<{ name: string; value: string }>;
+      generation?: string;
     };
   };
   status?: string;
-  generation?: number;
+  state?: "RUNNING" | "STANDBY";
 }
 
 export interface BlaxelSnapshot {
   id: string;
   name?: string;
   sandboxName?: string;
+  source?: {
+    name?: string;
+    kind?: string;
+    deleted?: boolean;
+  };
   status?: string;
+  workspace?: string;
   createdAt?: string;
+}
+
+export interface BlaxelPreview {
+  metadata: {
+    name: string;
+    resourceName?: string;
+    workspace?: string;
+  };
+  spec?: {
+    port?: number;
+    public?: boolean;
+    url?: string;
+  };
+  status?: string;
+}
+
+export interface BlaxelPreviewToken {
+  metadata?: {
+    name?: string;
+    previewName?: string;
+    resourceName?: string;
+  };
+  spec?: {
+    token?: string;
+    expiresAt?: string;
+    expired?: boolean;
+  };
 }
 
 interface BlaxelOperation {
@@ -171,10 +217,13 @@ interface BlaxelOperation {
 }
 
 export interface BlaxelProcessResponse {
+  pid?: string;
+  name?: string;
   status?: string;
   exitCode?: unknown;
   stdout?: string;
   stderr?: string;
+  logs?: string;
   error?: string;
   signal?: unknown;
 }
@@ -186,52 +235,139 @@ export const BLAXEL_TIERS: Array<{ size: string; vcpu: number; memory_mib: numbe
   { size: "8vcpu-16gb", vcpu: 8, memory_mib: 16384, rate: 0.4 },
 ];
 
+export function validateBlaxelBaseUrl(raw: string, label: string): string {
+  const trimmed = raw.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Refusal(Reason.SW_PROVIDER_CONFIGURATION, `invalid Blaxel ${label} URL: ${trimmed}`);
+  }
+  const isHttps = parsed.protocol === "https:";
+  const isLoopbackHttp = parsed.protocol === "http:" && isLoopbackUrl(trimmed);
+  if (!isHttps && !isLoopbackHttp) {
+    throw new Refusal(
+      Reason.SW_PROVIDER_CONFIGURATION,
+      `Blaxel ${label} must use https:// (http:// is permitted only for loopback): ${trimmed}`,
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new Refusal(
+      Reason.SW_PROVIDER_CONFIGURATION,
+      `Blaxel ${label} URL must not include embedded credentials`,
+    );
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Refusal(
+      Reason.SW_PROVIDER_CONFIGURATION,
+      `Blaxel ${label} URL must not include a query string or fragment`,
+    );
+  }
+  return trimmed.replace(/\/+$/, "");
+}
+
 export function resolveBlaxelEndpoints(
   options?: { apiBase?: string; runBase?: string },
   env: Record<string, string | undefined> = process.env,
 ): { apiBase: string; runBase: string } {
-  const apiBase = (
-    options?.apiBase?.trim() ||
-    env.SW_BLAXEL_API_BASE?.trim() ||
-    DEFAULT_BLAXEL_API_BASE
-  ).replace(/\/+$/, "");
-  const runBase = (
-    options?.runBase?.trim() ||
-    env.SW_BLAXEL_RUN_BASE?.trim() ||
-    DEFAULT_BLAXEL_RUN_BASE
-  ).replace(/\/+$/, "");
+  const apiBase = validateBlaxelBaseUrl(
+    options?.apiBase?.trim() || env.SW_BLAXEL_API_BASE?.trim() || DEFAULT_BLAXEL_API_BASE,
+    "apiBase",
+  );
+  const runBase = validateBlaxelBaseUrl(
+    options?.runBase?.trim() || env.SW_BLAXEL_RUN_BASE?.trim() || DEFAULT_BLAXEL_RUN_BASE,
+    "runBase",
+  );
   return { apiBase, runBase };
 }
 
 export function mapBlaxelState(raw?: string): MachineState {
-  const s = (raw ?? "running").toLowerCase();
-  if (s === "running" || s === "deployed" || s === "ready" || s === "active") {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    return State.moving("unknown");
+  }
+  const upper = trimmed.toUpperCase();
+  if (upper === "DEPLOYED") {
     return State.running();
   }
-  if (s === "paused" || s === "standby" || s === "stopped" || s === "hibernated") {
+  if (upper === "ARCHIVED") {
     return State.stopped();
   }
-  if (s === "failed" || s === "error" || s === "terminated") {
-    return State.broken(raw ?? "failed");
+  if (
+    upper === "DEPLOYING" ||
+    upper === "BUILDING" ||
+    upper === "UPLOADING" ||
+    upper === "ARCHIVING" ||
+    upper === "UNARCHIVING" ||
+    upper === "BUILT" ||
+    upper === "DEACTIVATING"
+  ) {
+    return State.moving(trimmed);
   }
-  return State.moving(raw ?? "creating");
+  if (upper === "FAILED" || upper === "TERMINATED" || upper === "DELETING" || upper === "DEACTIVATED") {
+    return State.broken(trimmed);
+  }
+  return State.moving(trimmed);
 }
 
-/** Formats a valid Blaxel sandbox name (lowercase alphanumeric + hyphens, 1-63 chars). */
+/** Formats a valid Blaxel sandbox name (lowercase alphanumeric + single hyphens, 1-49 chars). */
 export function blaxelSandboxName(raw: string): string {
   const cleaned = raw
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/-{2,}/g, "-")
     .replace(/^-+|-+$/g, "");
   const base = cleaned.length > 0 ? cleaned : "sbx";
-  if (base.length <= 63) return base;
+  if (base.length <= SANDBOX_NAME_MAX_LENGTH) return base;
   const suffix = createHash("sha256").update(raw).digest("hex").slice(0, 8);
-  return `${base.slice(0, 54).replace(/-+$/, "")}-${suffix}`;
+  const prefixMax = SANDBOX_NAME_MAX_LENGTH - 9;
+  return `${base.slice(0, prefixMax).replace(/-+$/, "")}-${suffix}`;
 }
 
 export function blaxelSnapshotNameFor(instanceId: string, key: string): string {
   const digest = createHash("sha256").update(`${instanceId}\0${key}`).digest("hex").slice(0, 24);
   return `sw-blaxel-${digest}`;
+}
+
+function validateGuestEnv(
+  env: Record<string, string> | undefined,
+  resource: string,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!env) return out;
+  for (const [key, value] of Object.entries(env)) {
+    if (!POSIX_ENV_KEY_RE.test(key) || typeof value !== "string" || value.includes("\0")) {
+      throw new Refusal(
+        Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
+        `invalid environment variable name or value: ${JSON.stringify(key)}`,
+      )
+        .withAction("exec")
+        .withResource(resource);
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
+function validateNormalizedAbsoluteDir(dir: string, resource: string): string {
+  if (!dir.startsWith("/") || dir.includes("\0") || posix.normalize(dir) !== dir) {
+    throw new Refusal(
+      Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
+      `invalid normalized working directory: ${JSON.stringify(dir)}`,
+    )
+      .withAction("exec")
+      .withResource(resource);
+  }
+  const root = GUEST_HOME;
+  if (dir !== root && !dir.startsWith(`${root}/`)) {
+    throw new Refusal(
+      Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
+      `working directory ${dir} escapes ${root}`,
+    )
+      .withAction("exec")
+      .withResource(resource);
+  }
+  return dir;
 }
 
 function sandboxForgeName(sb: BlaxelSandbox): string {
@@ -243,26 +379,17 @@ function sandboxResourceId(sb: BlaxelSandbox): string {
 }
 
 function sandboxGeneration(sb: BlaxelSandbox): number {
-  return Math.max(sb.generation ?? 1, Number(sb.metadata.labels?.[SW_GENERATION_META] ?? 0) || 1);
-}
-
-function sandboxPreviewUrl(sb: BlaxelSandbox, workspace: string, port?: number): string {
-  if (sb.metadata.url) {
-    const trimmed = sb.metadata.url.replace(/\/+$/, "");
-    return port ? `${trimmed}:${port}` : trimmed;
-  }
-  const host = `${sb.metadata.name}-${workspace}.blaxel.run`;
-  return port ? `https://${port}-${host}` : `https://${host}`;
+  const parsed = Number(sb.metadata.labels?.[SW_GENERATION_META] ?? 0);
+  return Number.isInteger(parsed) && parsed >= 1 ? parsed : 1;
 }
 
 function sandboxToResource(
   sb: BlaxelSandbox,
-  workspace: string,
-  exposePorts?: number[],
   defaultMemMiB = DEFAULT_MEMORY_MIB,
 ): Resource {
   const state = mapBlaxelState(sb.status);
   const meta = cleanMetadata(sb.metadata.labels);
+  const cleanUrl = sb.metadata.url?.trim().replace(/\/+$/, "");
   return {
     id: sandboxResourceId(sb),
     name: sandboxForgeName(sb),
@@ -272,9 +399,7 @@ function sandboxToResource(
     platform: { os: "linux", arch: "amd64" },
     memory_mib: sb.spec?.runtime?.memory ?? defaultMemMiB,
     actions: ["start", "stop"],
-    ...(exposePorts?.length && state.kind === "running"
-      ? { address: sandboxPreviewUrl(sb, workspace, exposePorts[0]) }
-      : {}),
+    ...(cleanUrl && state.kind === "running" ? { address: cleanUrl } : {}),
     ...(meta ? { metadata: meta } : {}),
   };
 }
@@ -291,6 +416,19 @@ function nativeSandbox(sb: BlaxelSandbox): JsonValue {
   };
 }
 
+function extractListItems<T>(payload: unknown, keys: string[]): T[] | undefined {
+  if (Array.isArray(payload)) return payload as T[];
+  if (payload && typeof payload === "object") {
+    const obj = payload as Record<string, unknown>;
+    for (const key of keys) {
+      if (Array.isArray(obj[key])) {
+        return obj[key] as T[];
+      }
+    }
+  }
+  return undefined;
+}
+
 class BlaxelInstance implements ComputeInstance {
   private readonly workspace: string;
   private readonly operationsLedgerEnabled: boolean;
@@ -298,9 +436,11 @@ class BlaxelInstance implements ComputeInstance {
   private readonly guestExecReadyTimeoutMs: number;
   private readonly guestExecReadyPollMs: number;
   private readonly guestExecProbeTimeoutSeconds: number;
+  private readonly lifecycleSettleTimeoutMs: number;
+  private readonly lifecyclePollMs: number;
   private readonly recentAllocations: EventualConsistencyCache<BlaxelSandbox, AbortSignal | undefined>;
   private readonly runningCache = new Map<string, string>();
-  private readonly inPlaceRestoreDeletes = new Map<string, { targetName: string; resourceId: string }>();
+  private lastGeneration = 0;
 
   constructor(
     private readonly instanceId: string,
@@ -308,8 +448,16 @@ class BlaxelInstance implements ComputeInstance {
     private readonly net: Net,
     private readonly apiBase: string,
     runtimeOptions?: Omit<BlaxelProviderOptions, "apiBase" | "runBase">,
+    env: Record<string, string | undefined> = process.env,
   ) {
-    this.workspace = config.workspace?.trim() || DEFAULT_WORKSPACE;
+    const resolvedWorkspace = config.workspace?.trim() || env.BL_WORKSPACE?.trim() || "";
+    if (!resolvedWorkspace) {
+      throw new Refusal(
+        Reason.SW_PROVIDER_CONFIGURATION,
+        "Blaxel workspace is required; set `workspace` in provider configuration or `BL_WORKSPACE` in environment",
+      );
+    }
+    this.workspace = resolvedWorkspace;
     this.operationsLedgerEnabled = shouldUseOperationsLedger(apiBase, runtimeOptions);
     this.execGuard = new ExecConcurrencyGuard({
       provider: "Blaxel",
@@ -324,6 +472,8 @@ class BlaxelInstance implements ComputeInstance {
       runtimeOptions?.guestExecReadyPollMs ?? DEFAULT_GUEST_EXEC_READY_POLL_MS;
     this.guestExecProbeTimeoutSeconds =
       runtimeOptions?.guestExecProbeTimeoutSeconds ?? DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS;
+    this.lifecycleSettleTimeoutMs = runtimeOptions?.lifecycleSettleTimeoutMs ?? 60_000;
+    this.lifecyclePollMs = runtimeOptions?.lifecyclePollMs ?? 250;
 
     this.recentAllocations = new EventualConsistencyCache<BlaxelSandbox, AbortSignal | undefined>({
       idOf: (sb) => sb.metadata.name,
@@ -343,6 +493,7 @@ class BlaxelInstance implements ComputeInstance {
         const res = await this.net.http(DEST_BLAXEL_API, {
           method: "GET",
           path: `/sandboxes/${encodeURIComponent(sandboxName)}`,
+          headers: this.workspaceHeaders(),
           signal,
         });
         if (res.status === 404) return undefined;
@@ -359,6 +510,13 @@ class BlaxelInstance implements ComputeInstance {
     });
   }
 
+  private workspaceHeaders(extra?: Record<string, string>): Record<string, string> {
+    return {
+      [BLAXEL_WORKSPACE_HEADER]: this.workspace,
+      ...(extra ?? {}),
+    };
+  }
+
   private effectiveMaxMemoryMiB(): number {
     if (this.config.max_memory_mib !== undefined) {
       return Math.min(MAX_MEMORY_MIB, this.config.max_memory_mib);
@@ -370,8 +528,14 @@ class BlaxelInstance implements ComputeInstance {
     return Math.min(this.config.memory_mib ?? DEFAULT_MEMORY_MIB, this.effectiveMaxMemoryMiB());
   }
 
+  private nextGeneration(minFloor = 0): number {
+    const candidate = Math.max(this.lastGeneration + 1, minFloor + 1, Date.now());
+    this.lastGeneration = candidate;
+    return candidate;
+  }
+
   private toResource(sb: BlaxelSandbox): Resource {
-    return sandboxToResource(sb, this.workspace, this.config.expose_ports, this.defaultMemoryMiB());
+    return sandboxToResource(sb, this.defaultMemoryMiB());
   }
 
   private rememberAllocation(sb: BlaxelSandbox): void {
@@ -420,7 +584,11 @@ class BlaxelInstance implements ComputeInstance {
   ): Promise<HttpResponse> {
     const isWrite = opts.method.toUpperCase() !== "GET" && opts.method.toUpperCase() !== "HEAD";
     return orUnknown(action, async () => {
-      const res = await this.net.http(DEST_BLAXEL_API, { timeoutMs: 30_000, ...opts });
+      const res = await this.net.http(DEST_BLAXEL_API, {
+        timeoutMs: 30_000,
+        ...opts,
+        headers: this.workspaceHeaders(opts.headers),
+      });
       if (res.status === 401) {
         throw mapUpstreamHttpError(res, { provider: "blaxel", action, isWrite });
       }
@@ -462,11 +630,180 @@ class BlaxelInstance implements ComputeInstance {
         net: this.net,
         destination: DEST_BLAXEL_API,
         path: `/operations/${encodeURIComponent(key)}`,
+        headers: this.workspaceHeaders(),
         enabled: this.operationsLedgerEnabled,
         unauthorizedMessage: "Blaxel rejected BL_API_KEY (HTTP 401)",
         signal,
       },
     });
+  }
+
+  private async getSandbox(
+    sandboxName: string,
+    action: string,
+    resource: string,
+    isWrite: boolean,
+    signal?: AbortSignal,
+  ): Promise<BlaxelSandbox | undefined> {
+    const res = await this.apiHttp(action, {
+      method: "GET",
+      path: `/sandboxes/${encodeURIComponent(sandboxName)}`,
+      signal,
+    });
+    if (res.status === 404) return undefined;
+    if (res.status !== 200) {
+      throw mapUpstreamHttpError(res, {
+        provider: "blaxel",
+        action,
+        resource,
+        isWrite,
+      });
+    }
+    return this.parseSandbox(res, action, resource, isWrite);
+  }
+
+  private async waitSettled(
+    sandboxName: string,
+    desired: "running" | "stopped",
+    action: Action,
+    resource: string,
+    initial: BlaxelSandbox | undefined,
+    signal?: AbortSignal,
+  ): Promise<BlaxelSandbox> {
+    let latest = initial;
+    if (latest && mapBlaxelState(latest.status).kind === desired) {
+      return latest;
+    }
+    const deadline = Date.now() + this.lifecycleSettleTimeoutMs;
+    while (true) {
+      const live = await this.getSandbox(sandboxName, action, resource, true, signal);
+      if (live) {
+        latest = {
+          ...latest,
+          ...live,
+          metadata: {
+            ...(latest?.metadata ?? { name: sandboxName }),
+            ...live.metadata,
+            labels: { ...(latest?.metadata?.labels ?? {}), ...(live.metadata.labels ?? {}) },
+          },
+        };
+        const st = mapBlaxelState(latest.status);
+        if (st.kind === desired) {
+          return latest;
+        }
+        if (st.kind === "broken") {
+          throw new OutcomeUnknown(
+            action,
+            `Blaxel sandbox ${resource} entered ${latest.status ?? "broken"} while waiting to become ${desired}`,
+          );
+        }
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new OutcomeUnknown(
+          action,
+          `Blaxel sandbox ${resource} did not reach ${desired} (last status=${latest?.status ?? "unknown"}) within ${this.lifecycleSettleTimeoutMs}ms`,
+        );
+      }
+      try {
+        await sleepAbortable(Math.min(this.lifecyclePollMs, remaining), signal);
+      } catch {
+        throw new OutcomeUnknown(action, `aborted while waiting for Blaxel sandbox ${resource} to become ${desired}`);
+      }
+    }
+  }
+
+  private async updateSandboxLabels(
+    sb: BlaxelSandbox,
+    labels: Record<string, string>,
+    action: Action,
+    resource: string,
+    signal?: AbortSignal,
+  ): Promise<BlaxelSandbox> {
+    const body: BlaxelSandbox = {
+      metadata: {
+        ...sb.metadata,
+        name: sb.metadata.name,
+        labels: { ...(sb.metadata.labels ?? {}), ...labels },
+      },
+      spec: sb.spec ?? {
+        ...(this.config.region ? { region: this.config.region } : {}),
+        runtime: {
+          image: this.config.image ?? DEFAULT_IMAGE,
+          memory: this.defaultMemoryMiB(),
+        },
+      },
+    };
+    const res = await this.apiHttp(action, {
+      method: "PUT",
+      path: `/sandboxes/${encodeURIComponent(sb.metadata.name)}`,
+      json: body,
+      timeoutMs: 60_000,
+      signal,
+    });
+    if (res.status !== 200 && res.status !== 201) {
+      throw mapUpstreamHttpError(res, {
+        provider: "blaxel",
+        action,
+        resource,
+        isWrite: true,
+        bytesSent: true,
+      });
+    }
+    const updated = this.parseSandbox(res, action, resource, true);
+    updated.metadata = {
+      ...updated.metadata,
+      labels: { ...body.metadata.labels, ...(updated.metadata.labels ?? {}) },
+    };
+    return updated;
+  }
+
+  private async archiveSandboxToStopped(
+    sb: BlaxelSandbox,
+    action: Action,
+    resource: string,
+    idempotencyKey?: string,
+    signal?: AbortSignal,
+  ): Promise<{ sandbox: BlaxelSandbox; repeated: boolean }> {
+    if (mapBlaxelState(sb.status).kind === "stopped") {
+      return { sandbox: sb, repeated: false };
+    }
+    const res = await this.apiHttp(action, {
+      method: "POST",
+      path: `/sandboxes/${encodeURIComponent(sb.metadata.name)}/archive`,
+      headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
+      timeoutMs: 60_000,
+      signal,
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw mapUpstreamHttpError(res, {
+        provider: "blaxel",
+        action,
+        resource,
+        isWrite: true,
+        bytesSent: true,
+      });
+    }
+    let initial: BlaxelSandbox = sb;
+    if (res.body.byteLength > 0) {
+      const parsed = parseUpstreamJson<Partial<BlaxelSandbox>>(res, {
+        provider: "blaxel",
+        action,
+        resource,
+        isWrite: true,
+      });
+      initial = {
+        ...sb,
+        ...parsed,
+        metadata: {
+          ...sb.metadata,
+          ...(parsed.metadata ?? {}),
+          labels: { ...(sb.metadata.labels ?? {}), ...(parsed.metadata?.labels ?? {}) },
+        },
+      };
+    }
+    const settled = await this.waitSettled(sb.metadata.name, "stopped", action, resource, initial, signal);
+    return { sandbox: settled, repeated: res.header("idempotent-replayed") === "true" };
   }
 
   private async listSandboxes(
@@ -481,6 +818,7 @@ class BlaxelInstance implements ComputeInstance {
     const res = await fetchWithEtag(this.net, DEST_BLAXEL_API, {
       method: "GET",
       path: "/sandboxes",
+      headers: this.workspaceHeaders(),
       ifNoneMatch,
       signal,
     });
@@ -499,23 +837,9 @@ class BlaxelInstance implements ComputeInstance {
       action: "inventory",
       isWrite: false,
     });
-    let list: BlaxelSandbox[];
-    if (Array.isArray(payload)) {
-      list = payload as BlaxelSandbox[];
-    } else if (
-      payload &&
-      typeof payload === "object" &&
-      Array.isArray((payload as { sandboxes?: unknown }).sandboxes)
-    ) {
-      list = (payload as { sandboxes: BlaxelSandbox[] }).sandboxes;
-    } else if (
-      payload &&
-      typeof payload === "object" &&
-      Array.isArray((payload as { items?: unknown }).items)
-    ) {
-      list = (payload as { items: BlaxelSandbox[] }).items;
-    } else {
-      throw invalidUpstreamEnvelope(res.response, "JSON array of sandboxes or { sandboxes: [...] }", {
+    const list = extractListItems<BlaxelSandbox>(payload, ["data", "sandboxes", "items"]);
+    if (!list) {
+      throw invalidUpstreamEnvelope(res.response, "JSON array of sandboxes or { data: [...] }", {
         provider: "blaxel",
         action: "inventory",
         isWrite: false,
@@ -552,53 +876,113 @@ class BlaxelInstance implements ComputeInstance {
       action: "checkpoint",
       isWrite: false,
     });
-    if (Array.isArray(payload)) return payload as BlaxelSnapshot[];
-    if (
-      payload &&
-      typeof payload === "object" &&
-      Array.isArray((payload as { snapshots?: unknown }).snapshots)
-    ) {
-      return (payload as { snapshots: BlaxelSnapshot[] }).snapshots;
+    const list = extractListItems<BlaxelSnapshot>(payload, ["data", "snapshots", "items"]);
+    if (!list) {
+      throw invalidUpstreamEnvelope(res, "JSON array of snapshots or { data: [...] }", {
+        provider: "blaxel",
+        action: "checkpoint",
+        isWrite: false,
+      });
     }
-    throw invalidUpstreamEnvelope(res, "JSON array of snapshots or { snapshots: [...] }", {
-      provider: "blaxel",
-      action: "checkpoint",
-      isWrite: false,
+    return list;
+  }
+
+  private async getSnapshot(
+    snapshotId: string,
+    action: Action,
+    resource: string,
+    isWrite: boolean,
+    signal?: AbortSignal,
+  ): Promise<BlaxelSnapshot | undefined> {
+    const res = await this.apiHttp(action, {
+      method: "GET",
+      path: `/snapshots/${encodeURIComponent(snapshotId)}`,
+      signal,
     });
+    if (res.status === 404) return undefined;
+    if (res.status !== 200) {
+      throw mapUpstreamHttpError(res, {
+        provider: "blaxel",
+        action,
+        resource,
+        isWrite,
+      });
+    }
+    const parsed = parseUpstreamJson<Partial<BlaxelSnapshot>>(res, {
+      provider: "blaxel",
+      action,
+      resource,
+      isWrite,
+    });
+    if (!parsed || typeof parsed !== "object" || typeof parsed.id !== "string") {
+      throw invalidUpstreamEnvelope(res, "snapshot object with id", {
+        provider: "blaxel",
+        action,
+        resource,
+        isWrite,
+      });
+    }
+    return parsed as BlaxelSnapshot;
+  }
+
+  private async waitSnapshotReady(
+    initial: BlaxelSnapshot,
+    resource: string,
+    signal?: AbortSignal,
+  ): Promise<BlaxelSnapshot> {
+    let latest = initial;
+    const isReady = (s?: string) => {
+      const lower = (s ?? "").toLowerCase();
+      return lower === "ready" || lower === "completed" || lower === "available" || lower === "deployed";
+    };
+    const isFailed = (s?: string) => {
+      const lower = (s ?? "").toLowerCase();
+      return lower === "failed" || lower === "error" || lower === "deleted";
+    };
+    if (isReady(latest.status)) return latest;
+    if (isFailed(latest.status)) {
+      throw new Refusal(
+        Reason.SW_PROVIDER_FAILED,
+        `Blaxel snapshot ${latest.id} entered ${latest.status}`,
+      )
+        .withAction("checkpoint")
+        .withResource(resource);
+    }
+
+    const deadline = Date.now() + this.lifecycleSettleTimeoutMs;
+    while (true) {
+      const polled = await this.getSnapshot(latest.id, "checkpoint", resource, true, signal);
+      if (polled) {
+        latest = polled;
+        if (isReady(latest.status)) return latest;
+        if (isFailed(latest.status)) {
+          throw new Refusal(
+            Reason.SW_PROVIDER_FAILED,
+            `Blaxel snapshot ${latest.id} entered ${latest.status}`,
+          )
+            .withAction("checkpoint")
+            .withResource(resource);
+        }
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new OutcomeUnknown(
+          "checkpoint",
+          `Blaxel snapshot ${latest.id} did not become ready (status=${latest.status ?? "unknown"}) within ${this.lifecycleSettleTimeoutMs}ms`,
+        );
+      }
+      try {
+        await sleepAbortable(Math.min(this.lifecyclePollMs, remaining), signal);
+      } catch {
+        throw new OutcomeUnknown("checkpoint", `aborted while waiting for Blaxel snapshot ${latest.id}`);
+      }
+    }
   }
 
   // ---- Identity & inventory ------------------------------------------------
 
-  async accountIdentity(cx: ReadContext): Promise<AccountIdentity | undefined> {
-    if (this.workspace && this.workspace !== DEFAULT_WORKSPACE) {
-      return { kind: "blaxel", accountId: this.workspace };
-    }
-    try {
-      const res = await this.net.http(DEST_BLAXEL_API, {
-        method: "GET",
-        path: "/workspaces",
-        timeoutMs: 10_000,
-        signal: cx.signal,
-      });
-      if (res.status === 200) {
-        const parsed = parseUpstreamJson<unknown>(res, {
-          provider: "blaxel",
-          action: "inventory",
-          isWrite: false,
-        });
-        const list = Array.isArray(parsed)
-          ? parsed
-          : parsed && typeof parsed === "object" && Array.isArray((parsed as { workspaces?: unknown }).workspaces)
-            ? (parsed as { workspaces: unknown[] }).workspaces
-            : [];
-        const first = list[0] as { name?: string; id?: string } | undefined;
-        const id = first?.name?.trim() || first?.id?.trim();
-        if (id) return { kind: "blaxel", accountId: id };
-      }
-    } catch {
-      // Fall back to workspace config if provided.
-    }
-    return undefined;
+  async accountIdentity(_cx: ReadContext): Promise<AccountIdentity | undefined> {
+    return { kind: "blaxel", accountId: this.workspace };
   }
 
   async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
@@ -676,12 +1060,19 @@ class BlaxelInstance implements ComputeInstance {
             .withAction("create")
             .withResource(name);
         }
-        await this.probeIfRunning(byKey, name, cx.signal, "create");
+        const archived = await this.archiveSandboxToStopped(
+          byKey,
+          "create",
+          name,
+          `${cx.key}-archive`,
+          cx.signal,
+        );
+        this.rememberAllocation(archived.sandbox);
         return {
           action: "create",
-          resource: this.toResource(byKey),
+          resource: this.toResource(archived.sandbox),
           repeated: true,
-          native: nativeSandbox(byKey),
+          native: nativeSandbox(archived.sandbox),
         };
       }
       const existing = listed.find((sb) => sandboxForgeName(sb) === name);
@@ -689,6 +1080,7 @@ class BlaxelInstance implements ComputeInstance {
     }
 
     const labels = this.resolveLabels(cx, name, request);
+    labels[SW_GENERATION_META] = String(this.nextGeneration());
     const memory = request.spec?.memory_mib ?? this.defaultMemoryMiB();
     const sandboxName = blaxelSandboxName(name);
     const payload = {
@@ -701,6 +1093,7 @@ class BlaxelInstance implements ComputeInstance {
         runtime: {
           memory,
           image: this.config.image ?? DEFAULT_IMAGE,
+          generation: "mk3",
           ...(this.config.expose_ports?.length
             ? { ports: this.config.expose_ports.map((target) => ({ target, protocol: "HTTP" })) }
             : {}),
@@ -717,19 +1110,27 @@ class BlaxelInstance implements ComputeInstance {
       signal: cx.signal,
     });
     if (res.status === 200 || res.status === 201) {
-      const sb = this.parseSandbox(res, "create", name, true);
+      let sb = this.parseSandbox(res, "create", name, true);
       sb.metadata = {
         ...sb.metadata,
         labels: { ...labels, ...(sb.metadata.labels ?? {}) },
       };
-      sb.status = sb.status ?? "running";
-      this.rememberAllocation(sb);
-      await this.probeIfRunning(sb, name, cx.signal, "create");
+      if (mapBlaxelState(sb.status).kind === "moving") {
+        sb = await this.waitSettled(sb.metadata.name, "running", "create", name, sb, cx.signal);
+      }
+      const archived = await this.archiveSandboxToStopped(
+        sb,
+        "create",
+        name,
+        `${cx.key}-archive`,
+        cx.signal,
+      );
+      this.rememberAllocation(archived.sandbox);
       return {
         action: "create",
-        resource: this.toResource(sb),
+        resource: this.toResource(archived.sandbox),
         repeated: res.header("idempotent-replayed") === "true",
-        native: nativeSandbox(sb),
+        native: nativeSandbox(archived.sandbox),
       };
     }
     const mapped = mapUpstreamHttpError(res, {
@@ -824,14 +1225,14 @@ class BlaxelInstance implements ComputeInstance {
     });
   }
 
-  // ---- Start / stop (resume / pause) ---------------------------------------
+  // ---- Start / stop (unarchive / archive) ----------------------------------
 
   private async transition(
     action: LifecycleAction,
     cx: EffectContext,
     target: Target,
   ): Promise<TransitionReceipt> {
-    const endpoint = action === "stop" ? "pause" : "resume";
+    const endpoint = action === "stop" ? "archive" : "unarchive";
     const opKey = `${cx.key}:${action}`;
     const prev = await orUnknown(action, () => this.fetchOperation(opKey, cx.signal));
     if (prev.found && prev.source === "endpoint" && prev.operation.status >= 200 && prev.operation.status < 300) {
@@ -882,65 +1283,46 @@ class BlaxelInstance implements ComputeInstance {
     const res = await this.apiHttp(action, {
       method: "POST",
       path: `/sandboxes/${encodeURIComponent(found!.metadata.name)}/${endpoint}`,
-      json: {},
       headers: { "Idempotency-Key": opKey },
       timeoutMs: 60_000,
       signal: cx.signal,
     });
     if (res.status >= 200 && res.status < 300) {
       if (action === "stop") this.runningCache.delete(target.resource);
-      const wantStatus = action === "stop" ? "paused" : "running";
-      let updated: BlaxelSandbox =
-        res.body.byteLength > 0
-          ? {
-              ...found!,
-              ...parseUpstreamJson<Partial<BlaxelSandbox>>(res, {
-                provider: "blaxel",
-                action,
-                resource: target.resource,
-                isWrite: true,
-              }),
-            }
-          : { ...found!, status: wantStatus, generation: sandboxGeneration(found!) + 1 };
-      updated.metadata = {
-        ...found!.metadata,
-        ...(updated.metadata ?? {}),
-        labels: { ...(found!.metadata.labels ?? {}), ...(updated.metadata?.labels ?? {}) },
-      };
-      if (!updated.status || mapBlaxelState(updated.status).kind !== desired) {
-        for (let attempt = 0; attempt < 15; attempt++) {
-          const chk = await this.net.http(DEST_BLAXEL_API, {
-            method: "GET",
-            path: `/sandboxes/${encodeURIComponent(found!.metadata.name)}`,
-            signal: cx.signal,
-          });
-          if (chk.status === 200) {
-            const live = this.parseSandbox(chk, action, target.resource, true);
-            if (mapBlaxelState(live.status).kind === desired) {
-              updated = {
-                ...updated,
-                ...live,
-                metadata: {
-                  ...updated.metadata,
-                  ...live.metadata,
-                  labels: { ...(updated.metadata.labels ?? {}), ...(live.metadata.labels ?? {}) },
-                },
-              };
-              break;
-            }
-          }
-          await sleepAbortable(250, cx.signal);
-        }
+      let initial: BlaxelSandbox = found!;
+      if (res.body.byteLength > 0) {
+        const parsed = parseUpstreamJson<Partial<BlaxelSandbox>>(res, {
+          provider: "blaxel",
+          action,
+          resource: target.resource,
+          isWrite: true,
+        });
+        initial = {
+          ...found!,
+          ...parsed,
+          metadata: {
+            ...found!.metadata,
+            ...(parsed.metadata ?? {}),
+            labels: { ...(found!.metadata.labels ?? {}), ...(parsed.metadata?.labels ?? {}) },
+          },
+        };
       }
-      if (!updated.status) updated.status = wantStatus;
-      this.rememberAllocation(updated);
-      if (action === "start") await this.probeIfRunning(updated, target.resource, cx.signal, "start");
+      const settled = await this.waitSettled(
+        found!.metadata.name,
+        desired,
+        action,
+        target.resource,
+        initial,
+        cx.signal,
+      );
+      this.rememberAllocation(settled);
+      if (action === "start") await this.probeIfRunning(settled, target.resource, cx.signal, "start");
       return {
         action,
-        resource: this.toResource(updated),
+        resource: this.toResource(settled),
         changed: true,
         repeated: res.header("idempotent-replayed") === "true",
-        native: nativeSandbox(updated),
+        native: nativeSandbox(settled),
       };
     }
     throw mapUpstreamHttpError(res, {
@@ -975,6 +1357,10 @@ class BlaxelInstance implements ComputeInstance {
     },
   ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
     const resource = opts.machineName ?? sandboxName;
+    if (opts.workingDir !== undefined) {
+      validateNormalizedAbsoluteDir(opts.workingDir, resource);
+    }
+    const validatedEnv = validateGuestEnv(opts.env, resource);
     let release: () => void;
     try {
       release = await this.execGuard.acquire(sandboxName, {
@@ -992,10 +1378,11 @@ class BlaxelInstance implements ComputeInstance {
       res = await this.net.http(DEST_BLAXEL_RUN, {
         method: "POST",
         path: `/${encodeURIComponent(this.workspace)}/sandboxes/${encodeURIComponent(sandboxName)}/process`,
+        headers: this.workspaceHeaders(),
         json: {
           command,
           ...(opts.workingDir ? { workingDir: opts.workingDir } : {}),
-          env: opts.env ?? {},
+          env: validatedEnv,
           waitForCompletion: true,
           timeout: opts.timeoutSeconds,
         },
@@ -1102,11 +1489,20 @@ class BlaxelInstance implements ComputeInstance {
   }
 
   async run(cx: EffectContext, request: RunRequest, output: RunOutputWriter): Promise<RanResult> {
-    const workingDir = resolveGuestWorkdir(request.dir, GUEST_HOME, {
+    // Validate working directory and POSIX env keys before contacting upstream.
+    const validatedDir = resolveGuestWorkdir(request.dir, GUEST_HOME, {
       action: "exec",
       resource: request.machine,
     });
-    let cmd = buildGuestRunCommand(request);
+    validateNormalizedAbsoluteDir(validatedDir, request.machine);
+    const validatedEnv = validateGuestEnv(request.env, request.machine);
+
+    // Let buildGuestRunCommand handle `under_home` cd ONCE (using guest $HOME, falling back to /blaxel),
+    // and pass validated env variables via Blaxel's `env` map while omitting `workingDir` to avoid double-prefixing.
+    let cmd = buildGuestRunCommand(
+      { ...request, env: {} },
+      { home: "${HOME:-/blaxel}", cdHome: false },
+    );
 
     const resolveTarget = async (
       allowCache: boolean,
@@ -1170,21 +1566,23 @@ class BlaxelInstance implements ComputeInstance {
     let ran: { exitCode: number; stdout: string; stderr: string };
     try {
       ran = await this.execProcess(sandboxName, cmd, {
-        workingDir,
-        env: {},
+        env: validatedEnv,
         timeoutSeconds,
         signal: cx.signal,
         machineName: request.machine,
       });
     } catch (err) {
-      if (fromCache && !(err instanceof Refusal)) {
+      // Never re-execute on OutcomeUnknown or transport errors; only invalidate stale cache on definite 404.
+      if (fromCache && err instanceof Refusal && err.reason === Reason.SW_PROVIDER_TARGET_ABSENT) {
         this.runningCache.delete(request.machine);
         const refreshed = await resolveTarget(false);
         if ("kind" in refreshed) return refreshed;
+        if (refreshed.sandboxName === sandboxName) {
+          throw err;
+        }
         sandboxName = refreshed.sandboxName;
         ran = await this.execProcess(sandboxName, cmd, {
-          workingDir,
-          env: {},
+          env: validatedEnv,
           timeoutSeconds,
           signal: cx.signal,
           machineName: request.machine,
@@ -1231,8 +1629,11 @@ class BlaxelInstance implements ComputeInstance {
     const snapName = blaxelSnapshotNameFor(this.instanceId, cx.key);
     const res = await this.apiHttp("checkpoint", {
       method: "POST",
-      path: `/sandboxes/${encodeURIComponent(found!.metadata.name)}/snapshots`,
-      json: { name: snapName },
+      path: "/snapshots",
+      json: {
+        name: snapName,
+        source: { name: found!.metadata.name, kind: "sandbox" },
+      },
       headers: { "Idempotency-Key": cx.key },
       timeoutMs: 120_000,
       signal: cx.signal,
@@ -1246,13 +1647,18 @@ class BlaxelInstance implements ComputeInstance {
       });
       const snapId = snap.id || snap.name;
       if (!snapId) throw new OutcomeUnknown("checkpoint", "Blaxel returned no snapshot id");
-      const scoped = scopeCapture(this.instanceId, snapId);
+      const settledSnap = await this.waitSnapshotReady(
+        { ...(snap as BlaxelSnapshot), id: snapId },
+        target.resource,
+        cx.signal,
+      );
+      const scoped = scopeCapture(this.instanceId, settledSnap.id);
       return {
         action: "checkpoint",
         capture: scoped,
         resource: this.toResource(found!),
         repeated: res.header("idempotent-replayed") === "true",
-        native: { capture: scoped, snapshotId: snapId, name: snap.name ?? snapName },
+        native: { capture: scoped, snapshotId: settledSnap.id, name: settledSnap.name ?? snapName },
       };
     }
     throw mapUpstreamHttpError(res, {
@@ -1267,172 +1673,218 @@ class BlaxelInstance implements ComputeInstance {
   async restore(cx: EffectContext, request: RestoreRequest): Promise<CaptureReceipt> {
     const prev = await orUnknown("restore", () => this.fetchOperation(cx.key, cx.signal));
     if (prev.found && prev.source === "endpoint" && prev.operation.status >= 200 && prev.operation.status < 300) {
-      const sb = prev.operation.response as BlaxelSandbox;
-      return {
-        action: "restore",
-        capture: request.capture,
-        resource: this.toResource(sb),
-        repeated: true,
-        native: nativeSandbox(sb),
-      };
+      const resp = prev.operation.response as Partial<BlaxelSandbox> | undefined;
+      if (resp && typeof resp === "object" && resp.metadata?.name) {
+        return {
+          action: "restore",
+          capture: request.capture,
+          resource: this.toResource(resp as BlaxelSandbox),
+          repeated: true,
+          native: nativeSandbox(resp as BlaxelSandbox),
+        };
+      }
     }
 
     const rawSnapId = unscopeCaptureOrRefuse(this.instanceId, request.capture, "restore");
     const owned = await orUnknown("restore", async () => (await this.listSandboxes(cx.signal)).owned);
 
-    let targetName: string;
-    let preserveId: string | undefined;
-    let memoryMib = this.defaultMemoryMiB();
-
     if ("in_place" in request.into) {
-      targetName = request.into.in_place.resource;
-      const byKey = owned.find((sb) => readAttempt(sb.metadata.labels) === cx.key);
-      if (byKey) {
-        this.inPlaceRestoreDeletes.delete(cx.key);
-        await this.probeIfRunning(byKey, targetName, cx.signal, "restore");
-        return {
-          action: "restore",
-          capture: request.capture,
-          resource: this.toResource(byKey),
-          repeated: true,
-          native: nativeSandbox(byKey),
-        };
-      }
-      const existing = owned.find((sb) => sandboxForgeName(sb) === targetName);
-      if (!existing) {
-        let priorDeletedId: string | undefined;
-        const delOp = await orUnknown("restore", () => this.fetchOperation(`${cx.key}-del`, cx.signal));
-        if (
-          delOp.found &&
-          delOp.source === "endpoint" &&
-          delOp.operation.method === "DELETE" &&
-          delOp.operation.status >= 200 &&
-          delOp.operation.status < 300
-        ) {
-          const delSb =
-            delOp.operation.response && typeof delOp.operation.response === "object"
-              ? (delOp.operation.response as Partial<BlaxelSandbox>)
-              : undefined;
-          const candidateId = delSb?.metadata
-            ? sandboxResourceId(delSb as BlaxelSandbox)
-            : undefined;
-          if (candidateId && (!delSb?.metadata || sandboxForgeName(delSb as BlaxelSandbox) === targetName)) {
-            priorDeletedId = candidateId;
-          }
-        }
-        if (!priorDeletedId) {
-          const memDel = this.inPlaceRestoreDeletes.get(cx.key);
-          if (memDel && memDel.targetName === targetName) {
-            priorDeletedId = memDel.resourceId;
-          }
-        }
-        if (!priorDeletedId) {
-          admitRestoreInto(request.into, { kind: "unlisted" });
-        }
-        preserveId = priorDeletedId;
-      } else {
-        admitRestoreInto(request.into, { kind: "listed", state: mapBlaxelState(existing.status) });
-        if (sandboxGeneration(existing) !== request.into.in_place.generation) {
-          throw new Refusal(
-            Reason.SW_PROVIDER_TARGET_CHANGED,
-            `${targetName} is at generation ${sandboxGeneration(existing)}, not ${request.into.in_place.generation}`,
-          )
-            .withAction("restore")
-            .withResource(targetName);
-        }
-        memoryMib = existing.spec?.runtime?.memory ?? memoryMib;
-        const delRes = await this.apiHttp("restore", {
-          method: "DELETE",
-          path: `/sandboxes/${encodeURIComponent(existing.metadata.name)}`,
-          headers: { "Idempotency-Key": `${cx.key}-del` },
-          timeoutMs: 60_000,
-          signal: cx.signal,
-        });
-        if (delRes.status !== 200 && delRes.status !== 202 && delRes.status !== 204 && delRes.status !== 404) {
-          throw mapUpstreamHttpError(delRes, {
-            provider: "blaxel",
-            action: "restore",
-            resource: targetName,
-            isWrite: true,
-            bytesSent: true,
-          });
-        }
-        const logicalId = sandboxResourceId(existing);
-        this.recentAllocations.forget(targetName, existing.metadata.name);
+      const targetName = request.into.in_place.resource;
+      const byRestoreAttempt = owned.find(
+        (sb) =>
+          (sandboxForgeName(sb) === targetName || sandboxResourceId(sb) === targetName) &&
+          sb.metadata.labels?.[SW_RESTORE_ATTEMPT_META] === cx.key,
+      );
+      if (byRestoreAttempt) {
+        const archived = await this.archiveSandboxToStopped(
+          byRestoreAttempt,
+          "restore",
+          targetName,
+          `${cx.key}-archive`,
+          cx.signal,
+        );
         this.runningCache.delete(targetName);
-        this.inPlaceRestoreDeletes.set(cx.key, { targetName, resourceId: logicalId });
-        preserveId = logicalId;
-      }
-    } else {
-      targetName = request.into.new.name;
-      const byKey = owned.find((sb) => readAttempt(sb.metadata.labels) === cx.key);
-      if (byKey) {
-        await this.probeIfRunning(byKey, targetName, cx.signal, "restore");
+        this.rememberAllocation(archived.sandbox);
         return {
           action: "restore",
           capture: request.capture,
-          resource: this.toResource(byKey),
+          resource: this.toResource(archived.sandbox),
           repeated: true,
-          native: nativeSandbox(byKey),
+          native: nativeSandbox(archived.sandbox),
         };
       }
-      const existing = owned.find((sb) => sandboxForgeName(sb) === targetName);
+
+      const existing = owned.find(
+        (sb) => sandboxForgeName(sb) === targetName || sandboxResourceId(sb) === targetName,
+      );
       admitRestoreInto(
         request.into,
         existing ? { kind: "listed", state: mapBlaxelState(existing.status) } : { kind: "unlisted" },
       );
-    }
+      const current = existing!;
+      if (sandboxGeneration(current) !== request.into.in_place.generation) {
+        throw new Refusal(
+          Reason.SW_PROVIDER_TARGET_CHANGED,
+          `${targetName} is at generation ${sandboxGeneration(current)}, not ${request.into.in_place.generation}`,
+        )
+          .withAction("restore")
+          .withResource(targetName);
+      }
 
-    const labels = this.resolveLabels(cx, targetName);
-    if (preserveId && "in_place" in request.into) {
-      labels[SW_RESOURCE_ID_META] = preserveId;
-      labels[SW_GENERATION_META] = String(request.into.in_place.generation + 1);
-    }
+      // Verify snapshot exists before touching the sandbox.
+      const snap = await this.getSnapshot(rawSnapId, "restore", targetName, false, cx.signal);
+      if (!snap) {
+        throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `Blaxel lists no snapshot ${rawSnapId}`)
+          .withAction("restore")
+          .withResource(request.capture);
+      }
 
-    const sandboxName = blaxelSandboxName(targetName);
-    const res = await this.apiHttp("restore", {
-      method: "POST",
-      path: "/sandboxes",
-      json: {
-        metadata: { name: sandboxName, labels },
-        spec: {
-          ...(this.config.region ? { region: this.config.region } : {}),
-          runtime: {
-            memory: memoryMib,
-            image: this.config.image ?? DEFAULT_IMAGE,
-            snapshotId: rawSnapId,
-          },
-        },
-      },
-      headers: { "Idempotency-Key": cx.key },
-      timeoutMs: 60_000,
-      signal: cx.signal,
-    });
-    if (res.status === 200 || res.status === 201) {
-      const sb = this.parseSandbox(res, "restore", targetName, true);
-      sb.metadata = {
-        ...sb.metadata,
-        labels: { ...labels, ...(sb.metadata.labels ?? {}) },
+      // Native Blaxel in-place snapshot restore (keeps sandbox name, URLs, and previews).
+      const restoreRes = await this.apiHttp("restore", {
+        method: "POST",
+        path: `/sandboxes/${encodeURIComponent(current.metadata.name)}/snapshots/${encodeURIComponent(rawSnapId)}/restore`,
+        headers: { "Idempotency-Key": `${cx.key}-restore` },
+        timeoutMs: 120_000,
+        signal: cx.signal,
+      });
+      if (restoreRes.status < 200 || restoreRes.status >= 300) {
+        throw mapUpstreamHttpError(restoreRes, {
+          provider: "blaxel",
+          action: "restore",
+          resource: targetName,
+          isWrite: true,
+          bytesSent: true,
+        });
+      }
+
+      // Fetch current sandbox record after restore, update labels with preserved logical ID + bumped generation.
+      const fetched =
+        (await this.getSandbox(current.metadata.name, "restore", targetName, true, cx.signal)) ?? current;
+      const logicalId = sandboxResourceId(current);
+      const nextGeneration = request.into.in_place.generation + 1;
+      this.lastGeneration = Math.max(this.lastGeneration, nextGeneration);
+      const updatedLabels: Record<string, string> = {
+        ...this.resolveLabels(cx, sandboxForgeName(current)),
+        [SW_RESOURCE_ID_META]: logicalId,
+        [SW_GENERATION_META]: String(nextGeneration),
+        [SW_RESTORE_ATTEMPT_META]: cx.key,
       };
-      sb.status = sb.status ?? "running";
-      this.inPlaceRestoreDeletes.delete(cx.key);
-      this.rememberAllocation(sb);
-      await this.probeIfRunning(sb, targetName, cx.signal, "restore");
+      const labeled = await this.updateSandboxLabels(
+        fetched,
+        updatedLabels,
+        "restore",
+        targetName,
+        cx.signal,
+      );
+
+      // Archive so restored sandbox ends in stopped (ARCHIVED) state per Captures::restore contract.
+      const archived = await this.archiveSandboxToStopped(
+        labeled,
+        "restore",
+        targetName,
+        `${cx.key}-archive`,
+        cx.signal,
+      );
+      this.runningCache.delete(targetName);
+      this.rememberAllocation(archived.sandbox);
       return {
         action: "restore",
         capture: request.capture,
-        resource: this.toResource(sb),
-        repeated: res.header("idempotent-replayed") === "true",
-        native: nativeSandbox(sb),
+        resource: this.toResource(archived.sandbox),
+        repeated: restoreRes.header("idempotent-replayed") === "true",
+        native: nativeSandbox(archived.sandbox),
       };
     }
-    throw mapUpstreamHttpError(res, {
-      provider: "blaxel",
-      action: "restore",
-      resource: targetName,
-      isWrite: true,
-      bytesSent: true,
+
+    // Restore into new sandbox via POST /snapshots/{snapshotId}/fork
+    const targetName = request.into.new.name;
+    const byKey = owned.find((sb) => readAttempt(sb.metadata.labels) === cx.key);
+    if (byKey) {
+      const archived = await this.archiveSandboxToStopped(
+        byKey,
+        "restore",
+        targetName,
+        `${cx.key}-archive`,
+        cx.signal,
+      );
+      this.rememberAllocation(archived.sandbox);
+      return {
+        action: "restore",
+        capture: request.capture,
+        resource: this.toResource(archived.sandbox),
+        repeated: true,
+        native: nativeSandbox(archived.sandbox),
+      };
+    }
+
+    const existing = owned.find((sb) => sandboxForgeName(sb) === targetName);
+    admitRestoreInto(
+      request.into,
+      existing ? { kind: "listed", state: mapBlaxelState(existing.status) } : { kind: "unlisted" },
+    );
+
+    const snap = await this.getSnapshot(rawSnapId, "restore", targetName, false, cx.signal);
+    if (!snap) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `Blaxel lists no snapshot ${rawSnapId}`)
+        .withAction("restore")
+        .withResource(request.capture);
+    }
+
+    const sandboxName = blaxelSandboxName(targetName);
+    const forkRes = await this.apiHttp("restore", {
+      method: "POST",
+      path: `/snapshots/${encodeURIComponent(rawSnapId)}/fork`,
+      json: {
+        targetName: sandboxName,
+        targetType: "sandbox",
+      },
+      headers: { "Idempotency-Key": `${cx.key}-fork` },
+      timeoutMs: 120_000,
+      signal: cx.signal,
     });
+    if (forkRes.status < 200 || forkRes.status >= 300) {
+      throw mapUpstreamHttpError(forkRes, {
+        provider: "blaxel",
+        action: "restore",
+        resource: targetName,
+        conflictKind: "resource",
+        isWrite: true,
+        bytesSent: true,
+      });
+    }
+    const forkedMeta = parseUpstreamJson<{ name?: string; snapshotId?: string; type?: string }>(
+      forkRes,
+      {
+        provider: "blaxel",
+        action: "restore",
+        resource: targetName,
+        isWrite: true,
+      },
+    );
+    const createdName = forkedMeta.name?.trim() || sandboxName;
+    const fetched = await this.getSandbox(createdName, "restore", targetName, true, cx.signal);
+    if (!fetched) {
+      throw new OutcomeUnknown("restore", `Blaxel forked snapshot ${rawSnapId} into ${createdName} but GET returned 404`);
+    }
+
+    const labels = this.resolveLabels(cx, targetName);
+    labels[SW_GENERATION_META] = String(this.nextGeneration());
+    const labeled = await this.updateSandboxLabels(fetched, labels, "restore", targetName, cx.signal);
+    const archived = await this.archiveSandboxToStopped(
+      labeled,
+      "restore",
+      targetName,
+      `${cx.key}-archive`,
+      cx.signal,
+    );
+    this.rememberAllocation(archived.sandbox);
+    return {
+      action: "restore",
+      capture: request.capture,
+      resource: this.toResource(archived.sandbox),
+      repeated: forkRes.header("idempotent-replayed") === "true",
+      native: nativeSandbox(archived.sandbox),
+    };
   }
 
   async retire(cx: EffectContext, ref: CaptureRef): Promise<CaptureReceipt> {
@@ -1446,6 +1898,18 @@ class BlaxelInstance implements ComputeInstance {
       memory_mib: this.defaultMemoryMiB(),
       actions: ["start", "stop"],
     };
+
+    const prev = await orUnknown("retire", () => this.fetchOperation(cx.key, cx.signal));
+    if (prev.found && prev.source === "endpoint" && prev.operation.status >= 200 && prev.operation.status < 300) {
+      return {
+        action: "retire",
+        capture: ref.capture,
+        resource,
+        repeated: true,
+        native: { snapshotId: rawSnapId },
+      };
+    }
+
     const res = await this.apiHttp("retire", {
       method: "DELETE",
       path: `/snapshots/${encodeURIComponent(rawSnapId)}`,
@@ -1507,10 +1971,10 @@ class BlaxelInstance implements ComputeInstance {
           action: "checkpoint",
           capture: scoped,
           resource: {
-            id: snap.sandboxName ?? attempted.request.resource,
+            id: snap.source?.name ?? snap.sandboxName ?? attempted.request.resource,
             name: attempted.request.resource,
             generation: 1,
-            state: State.running(),
+            state: State.stopped(),
             platform: { os: "linux", arch: "amd64" },
             memory_mib: this.defaultMemoryMiB(),
             actions: ["start", "stop"],
@@ -1552,6 +2016,63 @@ class BlaxelInstance implements ComputeInstance {
           native: { snapshotId: rawSnapId },
         });
       }
+      case "restore": {
+        const op = await this.fetchOperation(cx.key, cx.signal).catch(() => undefined);
+        if (op?.found && op.source === "endpoint" && op.operation.status >= 200 && op.operation.status < 300) {
+          const resp = op.operation.response as Partial<BlaxelSandbox>;
+          if (resp.metadata?.name) {
+            return FoundResult.completedCaptured({
+              action: "restore",
+              capture: attempted.request.capture,
+              resource: this.toResource(resp as BlaxelSandbox),
+              repeated: true,
+              native: nativeSandbox(resp as BlaxelSandbox),
+            });
+          }
+        }
+        let owned: BlaxelSandbox[];
+        try {
+          owned = (await this.listSandboxes(cx.signal)).owned;
+        } catch (err) {
+          return FoundResult.unknown(
+            `could not list Blaxel sandboxes during restore lookup: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        if ("in_place" in attempted.request.into) {
+          const targetName = attempted.request.into.in_place.resource;
+          const matched = owned.find(
+            (sb) =>
+              (sandboxForgeName(sb) === targetName || sandboxResourceId(sb) === targetName) &&
+              sb.metadata.labels?.[SW_RESTORE_ATTEMPT_META] === cx.key,
+          );
+          if (!matched) {
+            return FoundResult.absent(`Blaxel sandbox ${targetName} does not carry restore attempt ${cx.key}`);
+          }
+          const st = mapBlaxelState(matched.status);
+          if (st.kind === "moving") return FoundResult.pending(1000);
+          return FoundResult.completedCaptured({
+            action: "restore",
+            capture: attempted.request.capture,
+            resource: this.toResource(matched),
+            repeated: true,
+            native: nativeSandbox(matched),
+          });
+        }
+        const targetName = attempted.request.into.new.name;
+        const matched = owned.find((sb) => readAttempt(sb.metadata.labels) === cx.key);
+        if (!matched) {
+          return FoundResult.absent(`Blaxel lists no forked sandbox ${targetName} for attempt ${cx.key}`);
+        }
+        const st = mapBlaxelState(matched.status);
+        if (st.kind === "moving") return FoundResult.pending(1000);
+        return FoundResult.completedCaptured({
+          action: "restore",
+          capture: attempted.request.capture,
+          resource: this.toResource(matched),
+          repeated: true,
+          native: nativeSandbox(matched),
+        });
+      }
       default: {
         const opKey =
           attempted.verb === "start" || attempted.verb === "stop"
@@ -1578,16 +2099,6 @@ class BlaxelInstance implements ComputeInstance {
               native: nativeSandbox(sb),
             });
           }
-          if (attempted.verb === "restore") {
-            const sb = op.operation.response as BlaxelSandbox;
-            return FoundResult.completedCaptured({
-              action: "restore",
-              capture: attempted.request.capture,
-              resource: this.toResource(sb),
-              repeated: true,
-              native: nativeSandbox(sb),
-            });
-          }
         }
         return defaultLookupByAttempt(this, cx, attempted, {
           instanceId: this.instanceId,
@@ -1598,6 +2109,154 @@ class BlaxelInstance implements ComputeInstance {
   }
 
   // ---- Preview, economics, readiness ---------------------------------------
+
+  private async ensurePreview(
+    sandboxName: string,
+    machine: string,
+    port: number,
+    signal?: AbortSignal,
+  ): Promise<BlaxelPreview> {
+    const previewName = `preview-${port}`;
+    const listRes = await this.apiHttp("preview", {
+      method: "GET",
+      path: `/sandboxes/${encodeURIComponent(sandboxName)}/previews`,
+      signal,
+    });
+    if (listRes.status === 200) {
+      const payload = parseUpstreamJson<unknown>(listRes, {
+        provider: "blaxel",
+        action: "preview",
+        resource: machine,
+        isWrite: false,
+      });
+      const previews = extractListItems<BlaxelPreview>(payload, ["data", "previews", "items"]) ?? [];
+      const existing = previews.find(
+        (p) => p.metadata?.name === previewName || p.spec?.port === port,
+      );
+      if (existing && existing.spec?.url) {
+        return existing;
+      }
+    } else if (listRes.status !== 404) {
+      throw mapUpstreamHttpError(listRes, {
+        provider: "blaxel",
+        action: "preview",
+        resource: machine,
+        isWrite: false,
+      });
+    }
+
+    const createRes = await this.apiHttp("preview", {
+      method: "POST",
+      path: `/sandboxes/${encodeURIComponent(sandboxName)}/previews`,
+      json: {
+        metadata: { name: previewName },
+        spec: { port, public: false },
+      },
+      signal,
+    });
+    if (createRes.status === 200 || createRes.status === 201) {
+      return parseUpstreamJson<BlaxelPreview>(createRes, {
+        provider: "blaxel",
+        action: "preview",
+        resource: machine,
+        isWrite: true,
+      });
+    }
+    if (createRes.status === 409) {
+      const getRes = await this.apiHttp("preview", {
+        method: "GET",
+        path: `/sandboxes/${encodeURIComponent(sandboxName)}/previews/${encodeURIComponent(previewName)}`,
+        signal,
+      });
+      if (getRes.status === 200) {
+        return parseUpstreamJson<BlaxelPreview>(getRes, {
+          provider: "blaxel",
+          action: "preview",
+          resource: machine,
+          isWrite: false,
+        });
+      }
+    }
+    throw mapUpstreamHttpError(createRes, {
+      provider: "blaxel",
+      action: "preview",
+      resource: machine,
+      isWrite: true,
+      bytesSent: true,
+    });
+  }
+
+  private async ensurePreviewToken(
+    sandboxName: string,
+    previewName: string,
+    machine: string,
+    nowMs: number,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const listRes = await this.apiHttp("preview", {
+      method: "GET",
+      path: `/sandboxes/${encodeURIComponent(sandboxName)}/previews/${encodeURIComponent(previewName)}/tokens`,
+      signal,
+    });
+    if (listRes.status === 200) {
+      const payload = parseUpstreamJson<unknown>(listRes, {
+        provider: "blaxel",
+        action: "preview",
+        resource: machine,
+        isWrite: false,
+      });
+      const tokens = extractListItems<BlaxelPreviewToken>(payload, ["data", "tokens", "items"]) ?? [];
+      let bestToken: string | undefined;
+      let bestExpiry = -Infinity;
+      for (const tok of tokens) {
+        const val = tok.spec?.token;
+        if (!val || tok.spec?.expired === true) continue;
+        const exp = tok.spec?.expiresAt ? Date.parse(tok.spec.expiresAt) : Infinity;
+        if (!Number.isFinite(exp) || exp <= nowMs + PREVIEW_TOKEN_MIN_VALIDITY_MS) continue;
+        if (exp > bestExpiry) {
+          bestExpiry = exp;
+          bestToken = val;
+        }
+      }
+      if (bestToken) return bestToken;
+    }
+
+    const expiresAt = new Date(nowMs + PREVIEW_TOKEN_TTL_MS).toISOString();
+    const createRes = await this.apiHttp("preview", {
+      method: "POST",
+      path: `/sandboxes/${encodeURIComponent(sandboxName)}/previews/${encodeURIComponent(previewName)}/tokens`,
+      json: {
+        metadata: { name: `token-${nowMs}` },
+        spec: { expiresAt },
+      },
+      signal,
+    });
+    if (createRes.status !== 200 && createRes.status !== 201) {
+      throw mapUpstreamHttpError(createRes, {
+        provider: "blaxel",
+        action: "preview",
+        resource: machine,
+        isWrite: true,
+        bytesSent: true,
+      });
+    }
+    const created = parseUpstreamJson<BlaxelPreviewToken>(createRes, {
+      provider: "blaxel",
+      action: "preview",
+      resource: machine,
+      isWrite: true,
+    });
+    const tokenVal = created.spec?.token?.trim();
+    if (!tokenVal) {
+      throw invalidUpstreamEnvelope(createRes, "preview token with spec.token", {
+        provider: "blaxel",
+        action: "preview",
+        resource: machine,
+        isWrite: true,
+      });
+    }
+    return tokenVal;
+  }
 
   async preview(cx: ReadContext, machine: string, port: number): Promise<PreviewAccess> {
     const { owned } = await this.listSandboxes(cx.signal);
@@ -1612,9 +2271,33 @@ class BlaxelInstance implements ComputeInstance {
         .withAction("preview")
         .withResource(machine);
     }
+
+    const preview = await this.ensurePreview(found.metadata.name, machine, port, cx.signal);
+    const url = preview.spec?.url?.trim().replace(/\/+$/, "");
+    if (!url || (!url.startsWith("https://") && !url.startsWith("http://"))) {
+      throw new Refusal(
+        Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
+        `Blaxel preview for ${machine}:${port} returned no valid URL`,
+      )
+        .withAction("preview")
+        .withResource(machine);
+    }
+
+    if (preview.spec?.public === true) {
+      return { url, token_protected: false };
+    }
+
+    const tokenValue = await this.ensurePreviewToken(
+      found.metadata.name,
+      preview.metadata.name,
+      machine,
+      cx.clock.now().getTime(),
+      cx.signal,
+    );
     return {
-      url: sandboxPreviewUrl(found, this.workspace, port),
-      token_protected: false,
+      url,
+      token_protected: true,
+      headers: { [BLAXEL_PREVIEW_TOKEN_HEADER]: tokenValue },
     };
   }
 
@@ -1636,8 +2319,12 @@ class BlaxelInstance implements ComputeInstance {
       available: true,
     }));
     const cap = this.config.max_sandboxes ?? 50;
+    const billingModel =
+      this.config.plan === "free" || this.config.plan === "included_pool"
+        ? "included_pool"
+        : "payg";
     const notes: string[] = [
-      "Blaxel Sandbox ($200 free sign-up credit with no card; <25ms standby resume)",
+      "Blaxel Sandboxes (pay-as-you-go unless plan=free/included_pool; archive/unarchive stop/start)",
     ];
     const bench = readBenchmarkNote(this.instanceId, {
       overridePath: this.config.benchmark_history_path,
@@ -1648,7 +2335,7 @@ class BlaxelInstance implements ComputeInstance {
     const inferred = this.config.region ? inferResidencyFromRegion(this.config.region) : undefined;
     return {
       currency: "USD",
-      billing_model: "included_pool",
+      billing_model: billingModel,
       source: "provider_default",
       as_of: "2026-12-06",
       observed_at: cx.clock.now().toISOString(),
@@ -1693,7 +2380,7 @@ class BlaxelInstance implements ComputeInstance {
       return {
         holds: false,
         detail: err instanceof Error ? err.message : String(err),
-        fix: "Set BL_API_KEY in ~/.config/somewhere/secrets.env and verify https://api.blaxel.ai/v0 reachability.",
+        fix: "Set BL_API_KEY in ~/.config/somewhere/secrets.env, configure `workspace` (or BL_WORKSPACE), and verify https://api.blaxel.ai/v0 reachability.",
       };
     }
   }
@@ -1715,6 +2402,7 @@ export function createBlaxelProvider(
         image: { type: "string", minLength: 1 },
         memory_mib: { type: "integer", minimum: 512, maximum: MAX_MEMORY_MIB },
         region: { type: "string", minLength: 1 },
+        plan: { type: "string", enum: ["payg", "free", "included_pool"] },
         expose_ports: { type: "array", items: { type: "integer", minimum: 1, maximum: 65535 } },
         max_memory_mib: { type: "integer", minimum: 512, maximum: MAX_MEMORY_MIB },
         max_sandboxes: { type: "integer", minimum: 1, maximum: 1000 },

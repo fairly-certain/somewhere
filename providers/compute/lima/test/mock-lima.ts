@@ -8,7 +8,13 @@
 import { cpSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { portableShellExec } from "../../../../sdk/ts/provider-sdk/src/index.ts";
-import type { LimaExecOptions, LimaExecResult, LimaListEntry, LimaRunner } from "../bridge/server.ts";
+import {
+  DEFAULT_LIMA_GUEST_HOME,
+  type LimaExecOptions,
+  type LimaExecResult,
+  type LimaListEntry,
+  type LimaRunner,
+} from "../bridge/server.ts";
 
 export interface FakeLimaVm {
   name: string;
@@ -24,17 +30,21 @@ export interface FakeLimaController {
   vms: Map<string, FakeLimaVm>;
   history: string[][];
   setAvailable(available: boolean): void;
+  failNext(cmd: string, message?: string): void;
+  timeoutNextShell(): void;
 }
 
 const enc = (text: string): Uint8Array => new Uint8Array(Buffer.from(text, "utf8"));
 
 export function createFakeLimaRunner(
   workDir: string,
-  guestHome = "/root",
+  guestHome = DEFAULT_LIMA_GUEST_HOME,
 ): FakeLimaController {
   const vms = new Map<string, FakeLimaVm>();
   const history: string[][] = [];
   let available = true;
+  const pendingFailures = new Map<string, string>();
+  let forceNextShellTimeout = false;
   const normalizedHome = guestHome.replace(/\/+$/, "") || "/";
 
   const homePathFor = (vmName: string): string =>
@@ -56,7 +66,13 @@ export function createFakeLimaRunner(
         return { exitCode: 127, stdout: new Uint8Array(), stderr: enc("limactl: command not found\n") };
       }
 
-      const cmd = args[0];
+      const cmd = args[0] ?? "";
+      if (pendingFailures.has(cmd)) {
+        const msg = pendingFailures.get(cmd)!;
+        pendingFailures.delete(cmd);
+        return { exitCode: 1, stdout: new Uint8Array(), stderr: enc(`${msg}\n`) };
+      }
+
       if (cmd === "--version") {
         return { exitCode: 0, stdout: enc("limactl version 2.3.0-mock\n"), stderr: new Uint8Array() };
       }
@@ -162,7 +178,11 @@ export function createFakeLimaRunner(
       }
 
       if (cmd === "shell") {
-        // Expected shape: shell --workdir <cwd> <vmName> -- [env K=V ...] <argv...>
+        if (forceNextShellTimeout) {
+          forceNextShellTimeout = false;
+          return { exitCode: 137, stdout: new Uint8Array(), stderr: new Uint8Array(), timedOut: true };
+        }
+        // Expected shape: shell --workdir <cwd> <vmName> -- [env K=V ...] sh -c 'exec "$@"' sh <argv...>
         let workdir = normalizedHome;
         let idx = 1;
         while (idx < args.length && args[idx] !== "--") {
@@ -193,6 +213,15 @@ export function createFakeLimaRunner(
             extraEnv[pair.slice(0, eq)] = pair.slice(eq + 1);
             cmdIdx++;
           }
+        }
+        // Unwrap `sh -c 'exec "$@"' sh <argv...>` wrapper cleanly
+        if (
+          tail[cmdIdx] === "sh" &&
+          tail[cmdIdx + 1] === "-c" &&
+          tail[cmdIdx + 2] === 'exec "$@"' &&
+          tail[cmdIdx + 3] === "sh"
+        ) {
+          cmdIdx += 4;
         }
         const execArgv = tail.slice(cmdIdx);
         if (execArgv.length === 0) {
@@ -229,6 +258,12 @@ export function createFakeLimaRunner(
     history,
     setAvailable(flag: boolean) {
       available = flag;
+    },
+    failNext(cmd: string, message = `injected ${cmd} failure`) {
+      pendingFailures.set(cmd, message);
+    },
+    timeoutNextShell() {
+      forceNextShellTimeout = true;
     },
   };
 }

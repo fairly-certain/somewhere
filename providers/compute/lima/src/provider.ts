@@ -1,10 +1,11 @@
 /**
  * Somewhere compute provider for local cross-platform Lima VMs
- * (macOS `vz`/`krunkit`, Linux `qemu`, Windows `wsl2` via Lima v2.3).
+ * (macOS `vz`, Linux `qemu` via Lima v2.3).
  *
  * Talks to the local `bridge/server.ts` daemon over a declared Unix domain socket
  * (`lima-bridge`), keeping the provider process strictly inside `swd`'s confinement box.
  */
+import { join } from "node:path";
 import {
   admitRestoreInto,
   admitVerb,
@@ -25,7 +26,6 @@ import {
   requireExitStatus,
   resolveGuestWorkdir,
   unscopeCaptureOrRefuse,
-  State,
   type AllocateContext,
   type AllocateRequest,
   type AllocationReceipt,
@@ -56,10 +56,21 @@ import {
   type TransitionReceipt,
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 
+export function defaultLimaSocket(env: Record<string, string | undefined> = process.env): string {
+  const runtimeDir = env.XDG_RUNTIME_DIR?.trim();
+  const candidate = join(runtimeDir || "/tmp", "somewhere-lima", "bridge.sock");
+  return candidate.length <= 100 ? candidate : "/tmp/somewhere-lima/bridge.sock";
+}
+
 export const DEST_LIMA_BRIDGE = "lima-bridge";
-export const DEFAULT_LIMA_SOCKET = "/tmp/sw-lima-bridge.sock";
+/**
+ * Deterministic fallback socket path declared in the static provider manifest
+ * (must not depend on caller env vars like `XDG_RUNTIME_DIR` so the manifest
+ * digest is identical when `swd` spawns the provider in a sanitized environment).
+ */
+export const DEFAULT_LIMA_SOCKET = "/tmp/somewhere-lima/bridge.sock";
 const LIMA_INSTANCE_HEADER = "X-Sw-Lima-Instance";
-const DEFAULT_GUEST_HOME = "/root";
+const DEFAULT_GUEST_HOME = "/tmp";
 const MAX_MEMORY_MIB = 65536;
 
 export interface LimaConfig {
@@ -67,7 +78,7 @@ export interface LimaConfig {
   cpus?: number;
   memory_mib?: number;
   arch?: "amd64" | "arm64";
-  vm_type?: "vz" | "krunkit" | "qemu" | "wsl2";
+  vm_type?: "vz" | "qemu";
   template?: string;
   guest_home?: string;
   max_memory_mib?: number;
@@ -140,9 +151,13 @@ class LimaInstance implements ComputeInstance {
     } catch (err) {
       if (err instanceof Refusal) throw err;
       if (err instanceof NetError && err.kind === "timeout" && effect) {
-        throw new Refusal(Reason.SW_PROVIDER_TIMEOUT, `Lima ${effect.action} on ${effect.resource} timed out`)
-          .withAction(effect.action)
-          .withResource(effect.resource);
+        // Non-exec write timeouts may have committed remotely; surface OutcomeUnknown so lookup reconciles.
+        if (effect.action === "exec") {
+          throw new Refusal(Reason.SW_PROVIDER_TIMEOUT, `Lima exec on ${effect.resource} timed out`)
+            .withAction(effect.action)
+            .withResource(effect.resource);
+        }
+        throw new OutcomeUnknown(effect.action, `Lima ${effect.action} on ${effect.resource} timed out`);
       }
       const msg = err instanceof Error ? err.message : String(err);
       if (effect) throw new OutcomeUnknown(effect.action, msg);
@@ -308,6 +323,7 @@ class LimaInstance implements ComputeInstance {
     });
     const res = await this.bridgeRequest<
       | { kind: "not_running"; state: MachineState }
+      | { kind: "timed_out" }
       | {
           kind: "exited";
           exit_code?: unknown;
@@ -337,6 +353,11 @@ class LimaInstance implements ComputeInstance {
     );
     if (res.kind === "not_running") {
       return Ran.notRunning(res.state);
+    }
+    if (res.kind === "timed_out") {
+      throw new Refusal(Reason.SW_PROVIDER_TIMEOUT, `Lima exec on ${request.machine} timed out`)
+        .withAction("exec")
+        .withResource(request.machine);
     }
     if (res.stdout_b64) await output.stdout(Buffer.from(res.stdout_b64, "base64"));
     if (res.stderr_b64) await output.stderr(Buffer.from(res.stderr_b64, "base64"));
@@ -415,32 +436,23 @@ class LimaInstance implements ComputeInstance {
 
   async retire(cx: EffectContext, ref: CaptureRef): Promise<CaptureReceipt> {
     const rawCaptureId = unscopeCaptureOrRefuse(this.instanceId, ref.capture, "retire");
-    await this.bridgeRequest<{ deleted: boolean }>(
-      `/v1/captures/${encodeURIComponent(rawCaptureId)}`,
+    const query = new URLSearchParams({
+      key: cx.key,
+      resource: ref.resource,
+      scoped_capture: ref.capture,
+    });
+    return this.bridgeRequest<CaptureReceipt>(
+      `/v1/captures/${encodeURIComponent(rawCaptureId)}?${query.toString()}`,
       { method: "DELETE", signal: cx.signal },
       { action: "retire", resource: ref.capture },
     );
-    return {
-      action: "retire",
-      capture: ref.capture,
-      resource: {
-        id: ref.resource,
-        name: ref.resource,
-        generation: 1,
-        state: State.stopped(),
-        platform: { os: "linux", arch: this.config.arch ?? (process.arch === "arm64" ? "arm64" : "amd64") },
-        actions: ["start", "stop"],
-      },
-      repeated: false,
-      native: { captureId: rawCaptureId },
-    };
   }
 
   // ---- Lookup --------------------------------------------------------------
 
   async lookup(cx: LookupContext, attempted: Attempted): Promise<Found> {
-    if (attempted.verb === "run" || attempted.verb === "retire") {
-      return FoundResult.unknown(`Lima does not reconcile ${attempted.verb} under key ${cx.key}`);
+    if (attempted.verb === "run") {
+      return FoundResult.unknown(`Lima does not reconcile run under key ${cx.key}`);
     }
     const opKey =
       attempted.verb === "start" || attempted.verb === "stop"
@@ -496,7 +508,7 @@ class LimaInstance implements ComputeInstance {
     }
     const maxVms = this.config.max_vms ?? 16;
     const notes = [
-      "Local Lima v2.3 VM runtime (macOS vz/krunkit, Linux qemu, Windows wsl2)",
+      "Local Lima v2.3 VM runtime (macOS vz, Linux qemu; host home mounts disabled)",
       `${running} VM(s) running`,
     ];
     const bench = readBenchmarkNote(this.instanceId, {
@@ -571,7 +583,7 @@ class LimaInstance implements ComputeInstance {
       return {
         holds: false,
         detail: err instanceof Error ? err.message : String(err),
-        fix: "Start the Lima bridge: `bun providers/compute/lima/bridge/server.ts /tmp/sw-lima-bridge.sock`.",
+        fix: `Start the Lima bridge: \`bun providers/compute/lima/bridge/server.ts ${DEFAULT_LIMA_SOCKET}\`.`,
       };
     }
   }
@@ -590,8 +602,8 @@ export function createLimaProvider(): ComputeProviderApp<LimaConfig, LimaInstanc
         cpus: { type: "integer", minimum: 1, maximum: 64 },
         memory_mib: { type: "integer", minimum: 256, maximum: MAX_MEMORY_MIB },
         arch: { type: "string", enum: ["amd64", "arm64"] },
-        vm_type: { type: "string", enum: ["vz", "krunkit", "qemu", "wsl2"] },
-        template: { type: "string", minLength: 1 },
+        vm_type: { type: "string", enum: ["vz", "qemu"] },
+        template: { type: "string", pattern: "^(?:template:)?[a-zA-Z0-9][a-zA-Z0-9._-]*$" },
         guest_home: { type: "string", pattern: "^/" },
         max_memory_mib: { type: "integer", minimum: 256, maximum: MAX_MEMORY_MIB },
         max_vms: { type: "integer", minimum: 1, maximum: 256 },
