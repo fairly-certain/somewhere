@@ -127,12 +127,15 @@ rust-boundary:
 
 RUST_FUZZTIME ?= 30
 rust-fuzz:
-	cd fuzz && for target in $$(cargo +nightly fuzz list); do \
+	@set -e; cd fuzz; targets="$$(cargo +nightly fuzz list)"; \
+	test -n "$$targets" || { echo "cargo-fuzz listed no targets" >&2; exit 1; }; \
+	status=0; \
+	for target in $$targets; do \
 		mkdir -p "corpus/$$target"; \
-		seeds="$$(../tools/scripts/lib/rust-fuzz-seeds.sh --root .. "$$target")" || exit 1; \
+		seeds="$$(../tools/scripts/lib/rust-fuzz-seeds.sh --root .. "$$target")"; \
 		cargo +nightly fuzz run "$$target" "corpus/$$target" "../$$seeds" \
-			-- -max_total_time=$(RUST_FUZZTIME) || exit 1; \
-	done
+			-- -max_total_time=$(RUST_FUZZTIME) || status=1; \
+	done; exit $$status
 
 client-core:
 	cargo fmt --check -p sw-client-core && \

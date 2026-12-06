@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       fuzztime:
-        description: "Time per fuzz target (Go duration)"
+        description: "Time per Go fuzz target (Go duration)"
         default: "2m"
       mutants:
         description: "Run the mutants report of sw-kernel instead of the fuzz targets (hours)"
@@ -23,7 +23,7 @@ permissions:
   contents: read
 
 jobs:
-  fuzz:
+  go-fuzz:
     if: github.event_name == 'schedule' || !inputs.mutants
     runs-on: [self-hosted, Linux, X64, somewhere-linux]
     steps:
@@ -55,6 +55,29 @@ jobs:
             clients/cli/**/testdata/fuzz/**
             runtime/**/testdata/fuzz/**
             tools/**/testdata/fuzz/**
+          if-no-files-found: ignore
+
+  rust-fuzz:
+    if: github.event_name == 'schedule' || !inputs.mutants
+    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+      - name: Install nightly and cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo +nightly install --locked cargo-fuzz@0.13.2
+      - name: Fuzz every Rust target with its regression seeds
+        run: make rust-fuzz RUST_FUZZTIME=120
+      - name: Keep Rust crash inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-fuzz-failures
+          path: fuzz/artifacts/
           if-no-files-found: ignore
 
   mutants:

@@ -1,7 +1,7 @@
 # The cut gates against the Rust swd, the Docker kind's bundle, and the K3 provider
 # evaluation. Included by root Makefile; recipes run at the repository root.
 
-.PHONY: docker-bundle provider-eval swd-rust swd-rust-gates
+.PHONY: docker-bundle conform-mock provider-eval swd-rust swd-rust-gates
 
 GATES_STORES := target/gates-stores
 
@@ -29,6 +29,15 @@ docker-bundle:
 	"$(DOCKER_BUNDLE_DIR)/sw-kind-docker" manifest "$(DOCKER_BUNDLE_DIR)"
 	sum="$$( (sha256sum "$(DOCKER_BUNDLE_DIR)/sw-kind-docker" 2>/dev/null || shasum -a 256 "$(DOCKER_BUNDLE_DIR)/sw-kind-docker") | cut -d' ' -f1)"; \
 		printf '{"executable": "sw-kind-docker", "executable_sha256": "%s", "trust": "trusted"}\n' "$$sum" >"$(DOCKER_BUNDLE_DIR)/install.json"
+
+# The fake kind is an in-process library. The Fly fixture runs sw-conform and its
+# broker against a loopback HTTPS API, including provider process restarts.
+conform-mock:
+	cargo test --locked -p sw-provider-fake --features faults --test conformance
+	cargo build --locked -p sw-conform -p sw-broker --bins
+	SOMEWHERE_CONFORM="$(abspath $(or $(CARGO_TARGET_DIR),target))/debug/sw-conform" \
+		SOMEWHERE_BROKER="$(abspath $(or $(CARGO_TARGET_DIR),target))/debug/sw-broker" \
+		bun providers/compute/fly-machines/test/conform.ts
 
 RUNS ?= 3
 PROVIDER_EVAL_BIN := target/provider-eval/bin

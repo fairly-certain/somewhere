@@ -29,7 +29,7 @@ jobs:
         with:
           persist-credentials: false
           set-safe-directory: false
-          ref: ${{ github.ref }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
       - uses: actions/setup-go@v7
         with:
@@ -40,7 +40,9 @@ jobs:
             tools/go.sum
           cache: false
       - name: Validate stable release tag
-        run: '[[ "${TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]'
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+        run: '[[ "${REF_TYPE}" == tag && "${TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]'
       - name: Install blueprint workspace dependencies
         run: |
           export PATH="$HOME/.bun/bin:$PATH"
@@ -49,6 +51,9 @@ jobs:
       - run: make fmt tidy-check test-race vet lint workflow-lint workflow-audit shell-syntax shellcheck secret-scan vulncheck
         env:
           TMPDIR: /var/tmp
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+      - name: Verify the daemon and workspace boundaries before drafting
+        run: cargo test --locked -p swd -p sw-boundary
 
   # Builds hand their archives over through a draft release, not workflow
   # artifacts: Actions artifact storage is out of quota, release assets are not.
@@ -103,7 +108,7 @@ jobs:
         with:
           persist-credentials: false
           set-safe-directory: false
-          ref: ${{ github.ref }}
+          ref: ${{ github.sha }}
       - uses: actions/setup-go@v7
         with:
           go-version-file: clients/cli/go.mod
@@ -343,7 +348,7 @@ jobs:
         with:
           persist-credentials: false
           set-safe-directory: false
-          ref: ${{ github.ref }}
+          ref: ${{ github.sha }}
       - uses: actions/setup-go@v7
         with:
           go-version-file: clients/cli/go.mod
