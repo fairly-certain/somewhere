@@ -35,7 +35,9 @@ rule:
                     nthChild: 1
                     any:
                       - kind: identifier
+                        regex: '(?i)(sh|bash|shell)'
                       - kind: member_expression
+                        regex: '(?i)(sh|bash|shell)$'
                 - has:
                     nthChild: 2
                     kind: string

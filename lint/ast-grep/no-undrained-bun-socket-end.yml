@@ -44,6 +44,10 @@ rule:
           regex: '\bimport\(["'']bun["'']\)\.Socket\b|\bBun\.Socket\b'
   precedes:
     stopBy: end
-    kind: expression_statement
-    has:
-      pattern: $SOCK.end($$$)
+    any:
+      - kind: expression_statement
+        has:
+          pattern: $SOCK.end($$$)
+      - kind: return_statement
+        has:
+          pattern: $SOCK.end($$$)

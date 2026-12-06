@@ -10,6 +10,9 @@ note: Use checked_add(1) (`if let Some(next_wall) = self.wall_ms.checked_add(1) 
 files:
   - "core/**/*.rs"
   - "daemon/**/*.rs"
+constraints:
+  WALL:
+    regex: '(wall|physical|ms|ts|clock)'
 rule:
   pattern: $WALL.saturating_add(1)
   any:
