@@ -106,8 +106,8 @@ export async function startMockBlaxel(
         });
       }
 
-      // ---- Data plane: /run/{workspace}/sandboxes/{name}/process ----
-      const procMatch = path.match(/^\/run\/([^/]+)\/sandboxes\/([^/]+)\/process$/);
+      // ---- Data plane: /{workspace}/sandboxes/{name}/process (also accept /run/{workspace}/... alias) ----
+      const procMatch = path.match(/^(?:\/run)?\/([^/]+)\/sandboxes\/([^/]+)\/process$/);
       if (procMatch && method === "POST") {
         const workspace = decodeURIComponent(procMatch[1]!);
         const name = decodeURIComponent(procMatch[2]!);
@@ -519,7 +519,7 @@ export async function startMockBlaxel(
 
   return {
     apiBase: `${srv.baseUrl}/v0`,
-    runBase: `${srv.baseUrl}/run`,
+    runBase: srv.baseUrl,
     token: srv.token,
     caPath: srv.caPath!,
     server: srv,

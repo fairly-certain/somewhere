@@ -587,4 +587,40 @@ describe("provider-vercel manifest, lifecycle, and economics", () => {
     await inst.lookup!(fx("k-vc-1"), { verb: "allocate", request: { name: "vc-prod", spec: {} } });
     expect(seenPaths.filter((p) => p.includes("/operations/"))).toEqual([]);
   });
+
+  test("refuses invalid POSIX env keys in run() before making any upstream HTTP calls", async () => {
+    let httpCalls = 0;
+    const countingNet = {
+      async http(): Promise<HttpResponse> {
+        httpCalls++;
+        throw new Error("should not call upstream");
+      },
+    } as unknown as Net;
+    const app = createVercelProvider();
+    const inst = await app.spec.configure(
+      { team_id: "team_1", project_id: "prj_1" },
+      { instance: "vercel-env-precheck", clock: { now: () => new Date(), isManual: () => false }, net: countingNet },
+    );
+    await expect(
+      inst.run!(
+        {
+          attempt: { operation: "op-bad-env", restart: 0, fence: 1 },
+          key: "k-bad-env",
+          daemon: {},
+          capability: "exec",
+          signal: new AbortController().signal,
+        },
+        {
+          machine: "missing-box",
+          argv: ["true"],
+          dir: "home",
+          env: { "BAD-KEY": "1" },
+          timeoutMs: 5_000,
+          timeoutRaw: "PT5S",
+        },
+        { stdout: async () => {}, stderr: async () => {}, truncated: () => {} },
+      ),
+    ).rejects.toMatchObject({ reason: Reason.SW_PROVIDER_ACTION_UNSUPPORTED });
+    expect(httpCalls).toBe(0);
+  });
 });

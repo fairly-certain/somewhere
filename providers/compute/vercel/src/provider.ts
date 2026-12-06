@@ -846,6 +846,8 @@ class VercelInstance implements ComputeInstance {
   }
 
   async run(cx: EffectContext, request: RunRequest, output: RunOutputWriter): Promise<RanResult> {
+    let cmd = buildGuestRunCommand(request);
+
     const resolveTarget = async (allowCache: boolean): Promise<{ sessionId: string; fromCache: boolean } | RanResult> => {
       if (allowCache) {
         const cached = this.runningCache.get(request.machine);
@@ -871,8 +873,6 @@ class VercelInstance implements ComputeInstance {
     const resolved = await resolveTarget(true);
     if ("kind" in resolved) return resolved;
     let { sessionId, fromCache } = resolved;
-
-    let cmd = buildGuestRunCommand(request);
 
     const wrapped = await wrapCommandWithStdin({
       command: cmd,

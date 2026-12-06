@@ -1061,6 +1061,8 @@ class E2bInstance implements ComputeInstance {
   }
 
   async run(cx: EffectContext, request: RunRequest, output: RunOutputWriter): Promise<RanResult> {
+    let cmd = buildGuestRunCommand(request);
+
     const resolveTarget = async (allowCache: boolean): Promise<{ sandboxID: string; fromCache: boolean } | RanResult> => {
       if (allowCache) {
         const cachedId = this.runningCache.get(request.machine);
@@ -1087,8 +1089,6 @@ class E2bInstance implements ComputeInstance {
     if ("kind" in resolved) return resolved;
     let { sandboxID, fromCache } = resolved;
     let token = await this.getEnvdToken(sandboxID, cx.signal);
-
-    let cmd = buildGuestRunCommand(request);
 
     const wrapped = await wrapCommandWithStdin({
       command: cmd,

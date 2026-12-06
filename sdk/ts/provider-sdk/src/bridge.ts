@@ -14,8 +14,8 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 
 /** Safe Unix domain socket path ceiling across Linux (`108`) and macOS (`104`). */
 export const MAX_UNIX_SOCKET_PATH_BYTES = 100;
@@ -24,36 +24,49 @@ export const MAX_UNIX_SOCKET_PATH_BYTES = 100;
  * Ensures a bridge socket or state directory exists, is a real directory (not a symlink),
  * is owned by the current UID, and enforces private `0o700` permissions.
  *
- * When `socketPath` is supplied, also refuses paths longer than {@link MAX_UNIX_SOCKET_PATH_BYTES}
- * bytes so `bind(2)` never fails or truncates silently.
+ * When `socketPath` is supplied, also refuses relative paths and paths longer than
+ * {@link MAX_UNIX_SOCKET_PATH_BYTES} bytes so `bind(2)` never fails or truncates silently.
+ * Refuses to modify permissions on shared system root or temp directories (`/`, `/tmp`,
+ * `/private/tmp`, `/var/tmp`, `os.tmpdir()`).
  */
 export function ensurePrivateSocketDir(dir: string, socketPath?: string): void {
-  if (
-    socketPath !== undefined &&
-    (socketPath.length > MAX_UNIX_SOCKET_PATH_BYTES ||
-      Buffer.byteLength(socketPath, "utf8") > MAX_UNIX_SOCKET_PATH_BYTES)
-  ) {
+  if (socketPath !== undefined) {
+    if (!isAbsolute(socketPath)) {
+      throw new Error(`refusing to use relative Unix socket path: ${socketPath}`);
+    }
+    if (
+      socketPath.length > MAX_UNIX_SOCKET_PATH_BYTES ||
+      Buffer.byteLength(socketPath, "utf8") > MAX_UNIX_SOCKET_PATH_BYTES
+    ) {
+      throw new Error(
+        `refusing to use Unix socket path longer than ${MAX_UNIX_SOCKET_PATH_BYTES} bytes: ${socketPath}`,
+      );
+    }
+  }
+  const resolved = resolve(dir);
+  const sharedSystemDirs = new Set(["/", "/tmp", "/private/tmp", "/var/tmp", resolve(tmpdir())]);
+  if (sharedSystemDirs.has(resolved)) {
     throw new Error(
-      `refusing to use Unix socket path longer than ${MAX_UNIX_SOCKET_PATH_BYTES} bytes: ${socketPath}`,
+      `refusing to enforce private socket permissions on shared system directory ${resolved}; use a dedicated subdirectory`,
     );
   }
-  if (!lstatSync(dir, { throwIfNoEntry: false })) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!lstatSync(resolved, { throwIfNoEntry: false })) {
+    mkdirSync(resolved, { recursive: true, mode: 0o700 });
   }
-  let st = lstatSync(dir);
+  let st = lstatSync(resolved);
   if (st.isSymbolicLink() || !st.isDirectory()) {
-    throw new Error(`refusing to use insecure directory ${dir}: not a real directory`);
+    throw new Error(`refusing to use insecure directory ${resolved}: not a real directory`);
   }
   if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
     throw new Error(
-      `refusing to use directory ${dir} owned by uid ${st.uid} (expected ${process.getuid()})`,
+      `refusing to use directory ${resolved} owned by uid ${st.uid} (expected ${process.getuid()})`,
     );
   }
-  if ((st.mode & 0o077) !== 0) {
-    chmodSync(dir, 0o700);
-    st = lstatSync(dir);
-    if (st.isSymbolicLink() || !st.isDirectory() || (st.mode & 0o077) !== 0) {
-      throw new Error(`refusing to use directory ${dir}: unable to enforce 0700 permissions`);
+  if ((st.mode & 0o777) !== 0o700) {
+    chmodSync(resolved, 0o700);
+    st = lstatSync(resolved);
+    if (st.isSymbolicLink() || !st.isDirectory() || (st.mode & 0o777) !== 0o700) {
+      throw new Error(`refusing to use directory ${resolved}: unable to enforce 0700 permissions`);
     }
   }
 }

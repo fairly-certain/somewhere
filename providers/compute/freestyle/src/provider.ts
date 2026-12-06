@@ -21,6 +21,7 @@ import {
   DEFAULT_MAX_CONCURRENT_EXEC_GLOBAL,
   DEFAULT_MAX_CONCURRENT_EXEC_PER_SANDBOX,
   DEFAULT_STAGE_STDIN_CONCURRENCY,
+  decodeBinaryOutputEnvelope,
   defaultLookupByAttempt,
   defineComputeProvider,
   EventualConsistencyCache,
@@ -58,6 +59,7 @@ import {
   validatePosixEnv,
   verbStartsFrom,
   waitForExecReady,
+  wrapBinaryOutputCommand,
   type AccountIdentity,
   type Action,
   type AllocateContext,
@@ -1675,9 +1677,10 @@ class FreestyleInstance implements ComputeInstance {
       }
     }
 
+    const wrappedCmd = wrapBinaryOutputCommand(cmd);
     let execRes: Awaited<ReturnType<FreestyleInstance["execVm"]>>;
     try {
-      execRes = await this.execVm(vmId, cmd, {
+      execRes = await this.execVm(vmId, wrappedCmd, {
         env,
         stdinBase64,
         timeoutMs: request.timeoutMs,
@@ -1692,7 +1695,7 @@ class FreestyleInstance implements ComputeInstance {
         if ("kind" in refreshed) return refreshed;
         if (refreshed.id === vmId) throw err;
         vmId = refreshed.id;
-        execRes = await this.execVm(vmId, cmd, {
+        execRes = await this.execVm(vmId, wrappedCmd, {
           env,
           stdinBase64,
           timeoutMs: request.timeoutMs,
@@ -1708,9 +1711,10 @@ class FreestyleInstance implements ComputeInstance {
       this.runningCache.delete(request.machine);
       return Ran.notRunning(execRes.state);
     }
-    if (execRes.stdout) await output.stdout(execRes.stdout);
-    if (execRes.stderr) await output.stderr(execRes.stderr);
-    return Ran.exited(execRes.exitCode);
+    const decoded = decodeBinaryOutputEnvelope(execRes.stdout, execRes.stderr, execRes.exitCode);
+    if (decoded.stdoutBytes.byteLength > 0) await output.stdout(decoded.stdoutBytes);
+    if (decoded.stderrBytes.byteLength > 0) await output.stderr(decoded.stderrBytes);
+    return Ran.exited(decoded.exitCode);
   }
 
   // ---- capture / restore / retire -----------------------------------------
@@ -2041,7 +2045,7 @@ class FreestyleInstance implements ComputeInstance {
       });
 
       const existingTlsRules = await orUnknown("restore", () =>
-        this.listTlsRulesForVm(existing!.id, cx.signal, "restore"),
+        this.listTlsRulesForVm(existing!.id, cx.signal, "restore", { requireComplete: true }),
       );
       const preservedTlsRules = toCreateTlsRulesForReplacement(existingTlsRules, existing!.id);
 
@@ -2528,10 +2532,15 @@ class FreestyleInstance implements ComputeInstance {
     };
   }
 
-  private async listTlsRulesForVm(vmId: string, signal?: AbortSignal, action: Action = "preview"): Promise<FreestyleTlsRule[]> {
+  private async listTlsRulesForVm(
+    vmId: string,
+    signal?: AbortSignal,
+    action: Action = "preview",
+    opts?: { requireComplete?: boolean },
+  ): Promise<FreestyleTlsRule[]> {
     const collected = await collectCursorPages<FreestyleTlsRule>({
       maxPages: MAX_PAGES,
-      fetchPage: async (cursor) => {
+      fetchPage: async (cursor, pageIndex) => {
         const offset = cursor ? Number(cursor) : 0;
         const res = await this.net.http(DEST_API, {
           method: "GET",
@@ -2541,7 +2550,15 @@ class FreestyleInstance implements ComputeInstance {
         if (res.status === 401 || res.status === 403) {
           throw mapUpstreamHttpError(res, { provider: "freestyle", action, resource: vmId, isWrite: false });
         }
-        if (res.status === 404) return { items: [], hasMore: false };
+        if (res.status === 404) {
+          if (pageIndex > 0) {
+            throw new OutcomeUnknown(
+              action,
+              `Freestyle /v5/tls returned HTTP 404 on page ${pageIndex} for VM ${vmId}; refusing truncated TLS rules`,
+            );
+          }
+          return { items: [], hasMore: false };
+        }
         if (res.status !== 200) {
           throw mapUpstreamHttpError(res, { provider: "freestyle", action, resource: vmId, isWrite: false });
         }
@@ -2561,10 +2578,19 @@ class FreestyleInstance implements ComputeInstance {
         }
         const nextOffset = offset + payload.rules.length;
         const total = typeof payload.totalCount === "number" ? payload.totalCount : nextOffset;
-        const hasMore = payload.rules.length > 0 && nextOffset < total && payload.rules.length >= PAGE_LIMIT;
+        if (payload.rules.length === 0 && nextOffset < total) {
+          return { items: [], nextCursor: undefined, hasMore: true };
+        }
+        const hasMore = payload.rules.length > 0 && nextOffset < total;
         return { items: payload.rules, nextCursor: hasMore ? String(nextOffset) : undefined, hasMore };
       },
     });
+    if (opts?.requireComplete && !collected.complete) {
+      throw new OutcomeUnknown(
+        action,
+        `Freestyle /v5/tls listing for VM ${vmId} was truncated after ${collected.pagesFetched} page(s); refusing incomplete TLS rules during ${action}`,
+      );
+    }
     return collected.items;
   }
 

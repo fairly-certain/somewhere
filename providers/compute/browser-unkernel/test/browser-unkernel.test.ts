@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import {
@@ -625,5 +626,22 @@ describe("browser-unkernel mobile/tablet bridge", () => {
     expect(html).toContain("visibilitychange");
     expect(html).toContain("pagehide");
     expect(html).toContain("navigator.sendBeacon");
+  });
+
+  test("validates Unix socket path before starting TCP listener and refuses relative or non-socket paths", () => {
+    const dir = mkdtempSync(join(tmpdir(), "browser-bridge-sock-"));
+    try {
+      expect(() =>
+        startBrowserBridge({ host: "127.0.0.1", port: 0, unixSocket: "relative.sock" }),
+      ).toThrow(/relative Unix socket path/i);
+
+      const regularFile = join(dir, "not-a-socket");
+      writeFileSync(regularFile, "occupied");
+      expect(() =>
+        startBrowserBridge({ host: "127.0.0.1", port: 0, unixSocket: regularFile }),
+      ).toThrow(/non-socket path/i);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

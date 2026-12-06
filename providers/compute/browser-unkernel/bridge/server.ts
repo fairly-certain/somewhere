@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, lstatSync, statSync, unlinkSync } from "node:fs";
-import { dirname, join, normalize } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, normalize, resolve } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import {
   ensurePrivateSocketDir,
@@ -995,6 +996,36 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
     return new Response("Not found\n", { status: 404 });
   }
 
+  let resolvedUnixSocket: string | null = null;
+  if (unixSocket) {
+    if (!isAbsolute(unixSocket)) {
+      throw new Error(`refusing to use relative Unix socket path: ${unixSocket}`);
+    }
+    resolvedUnixSocket = resolve(unixSocket);
+    if (
+      resolvedUnixSocket.length > MAX_UNIX_SOCKET_PATH_BYTES ||
+      Buffer.byteLength(resolvedUnixSocket, "utf8") > MAX_UNIX_SOCKET_PATH_BYTES
+    ) {
+      throw new Error(
+        `refusing to use Unix socket path longer than ${MAX_UNIX_SOCKET_PATH_BYTES} bytes: ${resolvedUnixSocket}`,
+      );
+    }
+    const sockDir = dirname(resolvedUnixSocket);
+    const sharedTempDirs = new Set(["/tmp", "/private/tmp", "/var/tmp", resolve(tmpdir())]);
+    if (sharedTempDirs.has(sockDir)) {
+      const st = statSync(sockDir);
+      if (!st.isDirectory()) {
+        throw new Error(`refusing to use insecure directory ${sockDir}: not a real directory`);
+      }
+    } else {
+      ensurePrivateSocketDir(sockDir, resolvedUnixSocket);
+    }
+    const existing = lstatSync(resolvedUnixSocket, { throwIfNoEntry: false });
+    if (existing && !existing.isSocket()) {
+      throw new Error(`refusing to replace non-socket path ${resolvedUnixSocket}`);
+    }
+  }
+
   server = Bun.serve<WsData>({
     hostname: host,
     port,
@@ -1093,37 +1124,37 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
     },
   });
 
-  if (unixSocket) {
-    if (
-      unixSocket.length > MAX_UNIX_SOCKET_PATH_BYTES ||
-      Buffer.byteLength(unixSocket, "utf8") > MAX_UNIX_SOCKET_PATH_BYTES
-    ) {
-      throw new Error(
-        `refusing to use Unix socket path longer than ${MAX_UNIX_SOCKET_PATH_BYTES} bytes: ${unixSocket}`,
-      );
-    }
-    const sockDir = dirname(unixSocket);
-    if (sockDir !== "/tmp" && sockDir !== "/var/tmp") {
-      ensurePrivateSocketDir(sockDir, unixSocket);
-    }
-    const existing = lstatSync(unixSocket, { throwIfNoEntry: false });
-    if (existing) {
-      if (!existing.isSocket()) {
-        throw new Error(`refusing to replace non-socket path ${unixSocket}`);
+  if (resolvedUnixSocket) {
+    try {
+      const existing = lstatSync(resolvedUnixSocket, { throwIfNoEntry: false });
+      if (existing) {
+        if (!existing.isSocket()) {
+          throw new Error(`refusing to replace non-socket path ${resolvedUnixSocket}`);
+        }
+        try {
+          unlinkSync(resolvedUnixSocket);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
       }
-      try {
-        unlinkSync(unixSocket);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      unixServer = Bun.serve({
+        unix: resolvedUnixSocket,
+        async fetch(req) {
+          return (await handleFetch(req, server, true)) ?? new Response("Bad request\n", { status: 400 });
+        },
+      });
+      chmodSync(resolvedUnixSocket, 0o600);
+    } catch (err) {
+      if (unixServer) {
+        try {
+          unixServer.stop(true);
+        } catch {
+          // Ignore cleanup errors.
+        }
       }
+      server.stop(true);
+      throw err;
     }
-    unixServer = Bun.serve({
-      unix: unixSocket,
-      async fetch(req) {
-        return (await handleFetch(req, server, true)) ?? new Response("Bad request\n", { status: 400 });
-      },
-    });
-    chmodSync(unixSocket, 0o600);
   }
 
   const advertisedHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : formatUrlHost(host);
@@ -1133,7 +1164,7 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
     host,
     port: server.port ?? port,
     httpBase,
-    unixSocket: unixSocket ?? null,
+    unixSocket: resolvedUnixSocket,
     enrollToken,
     authRequired,
     leaseTtlMs,
@@ -1149,9 +1180,9 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
       server.stop(true);
       if (unixServer) {
         unixServer.stop(true);
-        if (unixSocket) {
+        if (resolvedUnixSocket) {
           try {
-            unlinkSync(unixSocket);
+            unlinkSync(resolvedUnixSocket);
           } catch {
             // Ignore cleanup errors.
           }

@@ -616,7 +616,7 @@ export function validateCloudBaseUrl(raw: string, opts: ValidateCloudBaseUrlOpti
   } catch {
     throw new Refusal(
       Reason.SW_PROVIDER_CONFIGURATION,
-      `invalid ${opts.provider} ${label} ${JSON.stringify(raw)}`,
+      `${opts.provider} ${label} is empty or malformed`,
     );
   }
   const allowLoopbackHttp = opts.allowLoopbackHttp !== false;
@@ -627,19 +627,19 @@ export function validateCloudBaseUrl(raw: string, opts: ValidateCloudBaseUrlOpti
     const schemeHint = allowLoopbackHttp ? "https:// (or http:// on loopback)" : "https://";
     throw new Refusal(
       Reason.SW_PROVIDER_CONFIGURATION,
-      `${opts.provider} ${label} must use ${schemeHint}, got ${JSON.stringify(raw)}`,
+      `${opts.provider} ${label} must use ${schemeHint}`,
     );
   }
   if (parsed.username || parsed.password) {
     throw new Refusal(
       Reason.SW_PROVIDER_CONFIGURATION,
-      `${opts.provider} ${label} must not contain credentials: ${JSON.stringify(raw)}`,
+      `${opts.provider} ${label} must not contain embedded credentials`,
     );
   }
-  if (parsed.search || parsed.hash) {
+  if (parsed.search || parsed.hash || trimmed.includes("?") || trimmed.includes("#")) {
     throw new Refusal(
       Reason.SW_PROVIDER_CONFIGURATION,
-      `${opts.provider} ${label} must not contain query parameters or fragments: ${JSON.stringify(raw)}`,
+      `${opts.provider} ${label} must not contain query parameters or fragments`,
     );
   }
   let normalized = trimmed.replace(/\/+$/, "");
@@ -707,8 +707,8 @@ export interface CollectedCursorPages<T> {
 
 /**
  * Bounded cursor-pagination collector with cycle detection (`seenCursors`) and `maxPages`
- * guard. Sets `complete: false` whenever pagination stops early due to a repeated cursor or
- * reaching `maxPages` with more data remaining.
+ * guard. Sets `complete: false` whenever pagination stops early due to a repeated cursor,
+ * `hasMore: true` without a usable `nextCursor`, or reaching `maxPages` with more data remaining.
  */
 export async function collectCursorPages<T>(
   opts: CollectCursorPagesOptions<T>,
@@ -740,7 +740,10 @@ export async function collectCursorPages<T>(
       typeof page.nextCursor === "string" && page.nextCursor.trim().length > 0
         ? page.nextCursor.trim()
         : undefined;
-    if (!next) break;
+    if (!next) {
+      if (page.hasMore === true) complete = false;
+      break;
+    }
     if (pagesFetched >= maxPages || seenCursors.has(next)) {
       complete = false;
       break;

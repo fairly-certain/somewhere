@@ -1408,3 +1408,67 @@ export async function wrapCommandWithStdin(
     }),
   };
 }
+
+// ---------------------------------------------------------------------------
+// Lossless binary stdout/stderr framing for JSON-string exec transports
+// ---------------------------------------------------------------------------
+
+const BINARY_OUTPUT_ENVELOPE_RE =
+  /(?:^|\r?\n)SWBIN1:(\d+):([A-Za-z0-9+/=]*):([A-Za-z0-9+/=]*):END\r?\n?$/;
+
+export interface DecodedBinaryOutput {
+  readonly exitCode: number;
+  readonly stdoutBytes: Uint8Array;
+  readonly stderrBytes: Uint8Array;
+}
+
+/**
+ * Wraps a POSIX shell command so raw binary `stdout` and `stderr` bytes survive JSON-string
+ * exec transports losslessly. Captures both streams to a temporary directory, emits a single
+ * pure-ASCII `SWBIN1:<rc>:<base64_stdout>:<base64_stderr>:END` line on stdout, cleans up the
+ * temporary directory, and exits with the inner command's exit status.
+ */
+export function wrapBinaryOutputCommand(shellCommand: string): string {
+  return (
+    `__sw_bd=$(mktemp -d 2>/dev/null || mktemp -d /tmp/swbin.XXXXXX) || exit 1; ` +
+    `set +e; ( ${shellCommand}\n) >"$__sw_bd/o" 2>"$__sw_bd/e"; __sw_rc=$?; ` +
+    `printf 'SWBIN1:%s:' "$__sw_rc"; ` +
+    `base64 < "$__sw_bd/o" | tr -d '\\r\\n'; ` +
+    `printf ':'; ` +
+    `base64 < "$__sw_bd/e" | tr -d '\\r\\n'; ` +
+    `printf ':END\\n'; ` +
+    `rm -rf "$__sw_bd"; exit "$__sw_rc"`
+  );
+}
+
+/**
+ * Decodes the `SWBIN1:<rc>:<base64_stdout>:<base64_stderr>:END` envelope emitted by
+ * {@link wrapBinaryOutputCommand} back into exact `Uint8Array` byte buffers and exit code.
+ *
+ * When the marker is absent (for example, plain mock responses or a command killed before
+ * writing the envelope), falls back cleanly to UTF-8 encoding of `rawStdout`/`rawStderr`
+ * and `fallbackExitCode`.
+ */
+export function decodeBinaryOutputEnvelope(
+  rawStdout: string,
+  rawStderr: string,
+  fallbackExitCode: number,
+): DecodedBinaryOutput {
+  const match = BINARY_OUTPUT_ENVELOPE_RE.exec(rawStdout);
+  if (!match) {
+    return {
+      exitCode: fallbackExitCode,
+      stdoutBytes: rawStdout.length > 0 ? new Uint8Array(Buffer.from(rawStdout, "utf8")) : new Uint8Array(0),
+      stderrBytes: rawStderr.length > 0 ? new Uint8Array(Buffer.from(rawStderr, "utf8")) : new Uint8Array(0),
+    };
+  }
+  const parsedExit = Number.parseInt(match[1]!, 10);
+  const exitCode = Number.isInteger(parsedExit) ? parsedExit : fallbackExitCode;
+  const b64Out = match[2] ?? "";
+  const b64Err = match[3] ?? "";
+  return {
+    exitCode,
+    stdoutBytes: b64Out.length > 0 ? new Uint8Array(Buffer.from(b64Out, "base64")) : new Uint8Array(0),
+    stderrBytes: b64Err.length > 0 ? new Uint8Array(Buffer.from(b64Err, "base64")) : new Uint8Array(0),
+  };
+}

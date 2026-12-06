@@ -761,4 +761,40 @@ describe("provider-e2b manifest, ConnectRPC framing, and lifecycle", () => {
       ),
     ).toThrow(/SW_E2B_ENVD_BASE/);
   });
+
+  test("refuses invalid POSIX env keys in run() before making any upstream HTTP calls", async () => {
+    let httpCalls = 0;
+    const countingNet = {
+      async http(): Promise<HttpResponse> {
+        httpCalls++;
+        throw new Error("should not call upstream");
+      },
+    } as unknown as Net;
+    const app = createE2bProvider();
+    const inst = await app.spec.configure(
+      {},
+      { instance: "e2b-env-precheck", clock: { now: () => new Date(), isManual: () => false }, net: countingNet },
+    );
+    await expect(
+      inst.run!(
+        {
+          attempt: { operation: "op-bad-env", restart: 0, fence: 1 },
+          key: "k-bad-env",
+          daemon: {},
+          capability: "exec",
+          signal: new AbortController().signal,
+        },
+        {
+          machine: "missing-box",
+          argv: ["true"],
+          dir: "home",
+          env: { "BAD-KEY": "1" },
+          timeoutMs: 5_000,
+          timeoutRaw: "PT5S",
+        },
+        { stdout: async () => {}, stderr: async () => {}, truncated: () => {} },
+      ),
+    ).rejects.toMatchObject({ reason: Reason.SW_PROVIDER_ACTION_UNSUPPORTED });
+    expect(httpCalls).toBe(0);
+  });
 });

@@ -37,6 +37,6 @@
     "GET /v0/snapshots/{id}",
     "DELETE /v0/snapshots/{id}",
     "POST /v0/snapshots/{id}/fork",
-    "POST /run/{workspace}/sandboxes/{name}/process"
+    "POST /{workspace}/sandboxes/{name}/process"
   ]
 }

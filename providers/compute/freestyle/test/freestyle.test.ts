@@ -956,4 +956,99 @@ describe("provider-freestyle", () => {
       token_protected: true,
     });
   });
+
+  test("preserves non-UTF-8 binary stdout/stderr bytes losslessly across JSON exec-await", async () => {
+    tempDir = mkdtempSync(join(tmpdir(), "fs-bin-"));
+    mock = await startMockFreestyle(tempDir, 0, { disableOperationsLedger: true });
+    const app = createFreestyleProvider({
+      base: mock.baseUrl,
+      disableOperationsLedger: true,
+      pollIntervalMs: 5,
+      guestExecReadyPollMs: 5,
+    });
+    const inst = await app.spec.configure({ plan: "free" }, { instance: INSTANCE, clock, net: netFor(mock) });
+    await inst.allocate!(fx("k-bin-alloc") as never, { name: "box-bin", spec: {} });
+    await inst.start!(fx("k-bin-start"), { resource: "box-bin" });
+
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    const res = await inst.run!(
+      fx("k-bin-run"),
+      {
+        machine: "box-bin",
+        argv: ["sh", "-c", "printf '\\377\\000\\001\\002ok'; printf '\\376\\000err' >&2; exit 3"],
+        dir: "home",
+        timeoutMs: 10_000,
+        timeoutRaw: "PT10S",
+      },
+      {
+        stdout: async (chunk) => {
+          outChunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : Buffer.from(chunk));
+        },
+        stderr: async (chunk) => {
+          errChunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : Buffer.from(chunk));
+        },
+        truncated: () => {},
+      },
+    );
+    expect(res).toEqual({ kind: "exited", status: 3 });
+    expect([...Buffer.concat(outChunks)]).toEqual([0xff, 0x00, 0x01, 0x02, 0x6f, 0x6b]);
+    expect([...Buffer.concat(errChunks)]).toEqual([0xfe, 0x00, 0x65, 0x72, 0x72]);
+  });
+
+  test("refuses in_place restore with OutcomeUnknown when /v5/tls pagination is truncated or returns 404 on a subsequent page", async () => {
+    tempDir = mkdtempSync(join(tmpdir(), "fs-tls-trunc-"));
+    mock = await startMockFreestyle(tempDir, 0, { disableOperationsLedger: true });
+    const app = createFreestyleProvider({
+      base: mock.baseUrl,
+      disableOperationsLedger: true,
+      pollIntervalMs: 5,
+      guestExecReadyPollMs: 5,
+    });
+    const inst = await app.spec.configure({ plan: "payg" }, { instance: INSTANCE, clock, net: netFor(mock) });
+
+    const alloc = await inst.allocate!(fx("k-tls-alloc") as never, { name: "box-tls", spec: {} });
+    const oldVmId = alloc.resource.external_id!;
+    const cap = await inst.capture!(fx("k-tls-cap"), { resource: "box-tls" });
+
+    // Case 1: /v5/tls claims totalCount=5 but returns 0 rules -> incomplete listing -> OutcomeUnknown
+    mock.injectStatus(200, { rules: [], totalCount: 5 }, { method: "GET", pathPrefix: "/v5/tls", count: 1 });
+    await expect(
+      inst.restore!(fx("k-tls-res-1"), {
+        capture: cap.capture,
+        into: { in_place: { resource: "box-tls", generation: alloc.resource.generation } },
+      }),
+    ).rejects.toBeInstanceOf(OutcomeUnknown);
+    // Original VM must still exist untouched and no replacement was created
+    expect(mock.getVm(oldVmId)).toBeDefined();
+    expect(mock.listVms().length).toBe(1);
+
+    // Case 2: Page 0 returns 1 rule with totalCount=2, page 1 returns 404 -> OutcomeUnknown
+    mock.injectStatus(
+      200,
+      {
+        rules: [
+          {
+            id: "tls-p0",
+            action: "allow",
+            domain: "p0.example.com",
+            protocol: "http",
+            source: { public: true },
+            destination: { vmId: oldVmId, port: 3000 },
+          },
+        ],
+        totalCount: 2,
+      },
+      { method: "GET", pathPrefix: "/v5/tls", count: 1 },
+    );
+    mock.injectStatus(404, { code: "NOT_FOUND", message: "page gone" }, { method: "GET", pathPrefix: "/v5/tls", count: 1 });
+    await expect(
+      inst.restore!(fx("k-tls-res-2"), {
+        capture: cap.capture,
+        into: { in_place: { resource: "box-tls", generation: alloc.resource.generation } },
+      }),
+    ).rejects.toBeInstanceOf(OutcomeUnknown);
+    expect(mock.getVm(oldVmId)).toBeDefined();
+    expect(mock.listVms().length).toBe(1);
+  });
 });

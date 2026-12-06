@@ -425,7 +425,7 @@ describe("provider-blaxel manifest, validation, and full @blaxel/core@0.3.42 lif
         collectOutput().writer,
       );
       const countBefore = mock.server.requests.filter((r) => r.path.endsWith("/process")).length;
-      mock.server.injectStatus(500, { error: "boom" }, { method: "POST", pathPrefix: "/run/" });
+      mock.server.injectStatus(500, { error: "boom" }, { method: "POST", pathPrefix: "/default/sandboxes/" });
       await expect(
         inst.run!(
           makeCx("k-500"),
@@ -437,7 +437,7 @@ describe("provider-blaxel manifest, validation, and full @blaxel/core@0.3.42 lif
       expect(countAfter - countBefore).toBe(1);
 
       // Missing exitCode fails closed
-      mock.server.injectStatus(200, { status: "completed", stdout: "hi" }, { method: "POST", pathPrefix: "/run/" });
+      mock.server.injectStatus(200, { status: "completed", stdout: "hi" }, { method: "POST", pathPrefix: "/default/sandboxes/" });
       await expect(
         inst.run!(
           makeCx("k-no-exit"),
@@ -643,7 +643,7 @@ describe("provider-blaxel manifest, validation, and full @blaxel/core@0.3.42 lif
       mock.server.injectStatus(
         200,
         { status: "running", stdout: "partial" },
-        { method: "POST", pathPrefix: "/run/" },
+        { method: "POST", pathPrefix: "/acme/sandboxes/" },
       );
       await expect(
         inst.run!(
@@ -656,7 +656,7 @@ describe("provider-blaxel manifest, validation, and full @blaxel/core@0.3.42 lif
       mock.server.injectStatus(
         200,
         { status: "killed", stdout: "", stderr: "Killed\n" },
-        { method: "POST", pathPrefix: "/run/" },
+        { method: "POST", pathPrefix: "/acme/sandboxes/" },
       );
       const killedRes = await inst.run!(
         makeCx("k-exec-killed"),
@@ -681,6 +681,53 @@ describe("provider-blaxel manifest, validation, and full @blaxel/core@0.3.42 lif
       const p2 = await inst.preview!(makeReadCx("blx-hard"), "pg-1", 8080);
       expect(p2.headers?.[BLAXEL_PREVIEW_TOKEN_HEADER]).not.toBe("blpt_too_long_lived");
       expect(p2.headers?.[BLAXEL_PREVIEW_TOKEN_HEADER]).not.toBe(p1.headers?.[BLAXEL_PREVIEW_TOKEN_HEADER]);
+    } finally {
+      await mock.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("preserves non-UTF-8 binary stdout/stderr bytes losslessly across JSON /process exec", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "blaxel-bin-"));
+    const mock = await startMockBlaxel(dir, 0, { workspace: "acme", disableOperationsLedger: true });
+    try {
+      const app = createBlaxelProvider({
+        apiBase: mock.apiBase,
+        runBase: mock.runBase,
+        guestExecReadyPollMs: 10,
+      });
+      const inst = await app.spec.configure(
+        { workspace: "acme", memory_mib: 4096 },
+        { instance: "blx-bin", clock: makeReadCx().clock, net: makeBlaxelNet(mock) },
+      );
+      await inst.allocate!(makeCx("k-bin-a"), { name: "bin-box", spec: {} });
+      await inst.start!(makeCx("k-bin-s"), { resource: "bin-box" });
+
+      const outChunks: Buffer[] = [];
+      const errChunks: Buffer[] = [];
+      const res = await inst.run!(
+        makeCx("k-bin-r"),
+        {
+          machine: "bin-box",
+          argv: ["sh", "-c", "printf '\\377\\000\\001\\002ok'; printf '\\376\\000err' >&2; exit 5"],
+          dir: "home",
+          timeoutMs: 10_000,
+          timeoutRaw: "PT10S",
+        },
+        {
+          stdout: async (chunk) => {
+            outChunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : Buffer.from(chunk));
+          },
+          stderr: async (chunk) => {
+            errChunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : Buffer.from(chunk));
+          },
+          truncated: () => {},
+        },
+      );
+      expect(res).toEqual({ kind: "exited", status: 5 });
+      expect([...Buffer.concat(outChunks)]).toEqual([0xff, 0x00, 0x01, 0x02, 0x6f, 0x6b]);
+      expect([...Buffer.concat(errChunks)]).toEqual([0xfe, 0x00, 0x65, 0x72, 0x72]);
+      expect(mock.server.requests.some((r) => r.path === "/acme/sandboxes/bin-box/process")).toBe(true);
     } finally {
       await mock.close();
       rmSync(dir, { recursive: true, force: true });

@@ -10,15 +10,18 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildGuestRunCommand,
   checkApiReadiness,
   collectCursorPages,
+  decodeBinaryOutputEnvelope,
   decodeKeyValueLabels,
   encodeKeyValueLabels,
   ensurePrivateSocketDir,
   MAX_UNIX_SOCKET_PATH_BYTES,
+  portableShellExec,
   Reason,
   Refusal,
   resolveBridgeStatePath,
@@ -27,6 +30,7 @@ import {
   validateCloudBaseUrl,
   validateNormalizedGuestDir,
   validatePosixEnv,
+  wrapBinaryOutputCommand,
   wrapCommandWithStdin,
   writeAtomicStateFile,
   type GuestExec,
@@ -60,17 +64,23 @@ describe("validateCloudBaseUrl", () => {
     ).toBe("https://api.fra.unikraft.cloud");
   });
 
-  test("rejects missing, malformed, non-loopback http, credentials, query, fragment, and disallowed loopback", () => {
+  test("rejects missing, malformed, non-loopback http, credentials, query, fragment, trailing delimiters, and disallowed loopback without leaking secrets", () => {
     const cases = [
       "",
       "   ",
       "not-a-url",
+      "https://user:secret-pass@not a valid url",
       "http://api.example.com",
+      "http://user:secret-pass@api.example.com",
       "ftp://api.example.com",
-      "https://user:pass@api.example.com",
+      "https://user:secret-pass@api.example.com",
       "https://user@api.example.com",
-      "https://api.example.com?foo=bar",
-      "https://api.example.com#frag",
+      "https://api.example.com?api_key=secret-token",
+      "https://api.example.com#secret-token",
+      "https://api.example.com?",
+      "https://api.example.com#",
+      "https://api.example.com/?",
+      "https://api.example.com/#",
     ];
     for (const raw of cases) {
       let caught: unknown;
@@ -80,7 +90,10 @@ describe("validateCloudBaseUrl", () => {
         caught = err;
       }
       expect(caught).toBeInstanceOf(Refusal);
-      expect((caught as Refusal).reason).toBe(Reason.SW_PROVIDER_CONFIGURATION);
+      const refusal = caught as Refusal;
+      expect(refusal.reason).toBe(Reason.SW_PROVIDER_CONFIGURATION);
+      expect(refusal.message).not.toContain("secret-pass");
+      expect(refusal.message).not.toContain("secret-token");
     }
 
     expect(() =>
@@ -234,6 +247,20 @@ describe("collectCursorPages", () => {
     expect(capped.complete).toBe(false);
     expect(capped.pagesFetched).toBe(2);
     expect(capped.items).toEqual(["p0", "p1"]);
+
+    // hasMore: true with missing/empty/whitespace nextCursor must return complete: false
+    for (const missingCursor of [undefined, null, "", "   "] as const) {
+      const truncated = await collectCursorPages({
+        fetchPage: async () => ({
+          items: ["partial"],
+          hasMore: true,
+          nextCursor: missingCursor,
+        }),
+      });
+      expect(truncated.complete).toBe(false);
+      expect(truncated.pagesFetched).toBe(1);
+      expect(truncated.items).toEqual(["partial"]);
+    }
   });
 });
 
@@ -359,7 +386,7 @@ describe("serveInventoryPage, checkApiReadiness, and wrapCommandWithStdin", () =
 });
 
 describe("bridge socket dir, state path, and atomic state file helpers", () => {
-  test("ensurePrivateSocketDir creates/tightens 0700 dirs, refuses symlinks/files and >100 byte socket paths", () => {
+  test("ensurePrivateSocketDir creates/tightens 0700 dirs, repairs 0500, refuses symlinks/files, relative sockets, shared system dirs, and >100 byte socket paths", () => {
     const dir = mkdtempSync("/tmp/sw-sdk-bridge-");
     try {
       const sub = join(dir, "private-sub");
@@ -367,6 +394,22 @@ describe("bridge socket dir, state path, and atomic state file helpers", () => {
       chmodSync(sub, 0o755);
       ensurePrivateSocketDir(sub, join(sub, "bridge.sock"));
       expect(lstatSync(sub).mode & 0o777).toBe(0o700);
+
+      // Owner-readonly 0500 directory is repaired to 0700
+      const roSub = join(dir, "readonly-sub");
+      mkdirSync(roSub, { mode: 0o700 });
+      chmodSync(roSub, 0o500);
+      ensurePrivateSocketDir(roSub, join(roSub, "bridge.sock"));
+      expect(lstatSync(roSub).mode & 0o777).toBe(0o700);
+
+      // Relative socket paths are refused
+      expect(() => ensurePrivateSocketDir(sub, "bridge.sock")).toThrow(/relative Unix socket path/i);
+      expect(() => ensurePrivateSocketDir(".", "./bridge.sock")).toThrow(/relative Unix socket path/i);
+
+      // Shared system root/temp directories are refused
+      for (const sysDir of ["/", "/tmp", "/private/tmp", "/var/tmp", tmpdir()]) {
+        expect(() => ensurePrivateSocketDir(sysDir)).toThrow(/shared system directory/i);
+      }
 
       const sym = join(dir, "sym-dir");
       symlinkSync(sub, sym);
@@ -413,5 +456,36 @@ describe("bridge socket dir, state path, and atomic state file helpers", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("wrapBinaryOutputCommand and decodeBinaryOutputEnvelope", () => {
+  test("round-trips non-UTF-8 binary stdout/stderr bytes and non-zero exit code losslessly through shell", async () => {
+    const wrapped = wrapBinaryOutputCommand(
+      "printf '\\377\\000\\001\\002ok'; printf '\\376\\000err' >&2; exit 42",
+    );
+    const ran = await portableShellExec(wrapped);
+    // Outer stdout is pure ASCII JSON-safe framing
+    expect(ran.stdout).toMatch(/^SWBIN1:42:[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+:END\n$/);
+    const decoded = decodeBinaryOutputEnvelope(ran.stdout, ran.stderr, ran.exitCode);
+    expect(decoded.exitCode).toBe(42);
+    expect([...decoded.stdoutBytes]).toEqual([0xff, 0x00, 0x01, 0x02, 0x6f, 0x6b]);
+    expect([...decoded.stderrBytes]).toEqual([0xfe, 0x00, 0x65, 0x72, 0x72]);
+  });
+
+  test("handles subshell-leading commands, trailing comments, and spoofed marker text safely", async () => {
+    const wrapped = wrapBinaryOutputCommand("( printf 'SWBIN1:0:Zm9v::END\\n'; exit 7 ) # trailing comment");
+    const ran = await portableShellExec(wrapped);
+    const decoded = decodeBinaryOutputEnvelope(ran.stdout, ran.stderr, ran.exitCode);
+    expect(decoded.exitCode).toBe(7);
+    expect(Buffer.from(decoded.stdoutBytes).toString("utf8")).toBe("SWBIN1:0:Zm9v::END\n");
+    expect(decoded.stderrBytes.byteLength).toBe(0);
+  });
+
+  test("falls back cleanly to UTF-8 stdout/stderr and fallbackExitCode when marker is absent", () => {
+    const decoded = decodeBinaryOutputEnvelope("plain stdout\n", "plain stderr\n", 137);
+    expect(decoded.exitCode).toBe(137);
+    expect(Buffer.from(decoded.stdoutBytes).toString("utf8")).toBe("plain stdout\n");
+    expect(Buffer.from(decoded.stderrBytes).toString("utf8")).toBe("plain stderr\n");
   });
 });

@@ -23,6 +23,7 @@ import {
   DEFAULT_MAX_CONCURRENT_EXEC_GLOBAL,
   DEFAULT_MAX_CONCURRENT_EXEC_PER_SANDBOX,
   DEFAULT_STAGE_STDIN_CONCURRENCY,
+  decodeBinaryOutputEnvelope,
   defaultLookupByAttempt,
   defineComputeProvider,
   EventualConsistencyCache,
@@ -58,6 +59,7 @@ import {
   validatePosixEnv,
   verbStartsFrom,
   waitForExecReady,
+  wrapBinaryOutputCommand,
   wrapCommandWithStdin,
   type AccountIdentity,
   type Action,
@@ -1610,10 +1612,11 @@ class BlaxelInstance implements ComputeInstance {
     if (wrapped.kind === "not_running") return Ran.notRunning(wrapped.state);
     cmd = wrapped.command;
 
+    const wrappedCmd = wrapBinaryOutputCommand(cmd);
     const timeoutSeconds = Math.max(1, Math.ceil(request.timeoutMs / 1000));
     let ran: { exitCode: number; stdout: string; stderr: string };
     try {
-      ran = await this.execProcess(sandboxName, cmd, {
+      ran = await this.execProcess(sandboxName, wrappedCmd, {
         env: validatedEnv,
         timeoutSeconds,
         signal: cx.signal,
@@ -1629,7 +1632,7 @@ class BlaxelInstance implements ComputeInstance {
           throw err;
         }
         sandboxName = refreshed.sandboxName;
-        ran = await this.execProcess(sandboxName, cmd, {
+        ran = await this.execProcess(sandboxName, wrappedCmd, {
           env: validatedEnv,
           timeoutSeconds,
           signal: cx.signal,
@@ -1640,9 +1643,10 @@ class BlaxelInstance implements ComputeInstance {
       }
     }
 
-    if (ran.stdout) await output.stdout(ran.stdout);
-    if (ran.stderr) await output.stderr(ran.stderr);
-    return Ran.exited(ran.exitCode);
+    const decoded = decodeBinaryOutputEnvelope(ran.stdout, ran.stderr, ran.exitCode);
+    if (decoded.stdoutBytes.byteLength > 0) await output.stdout(decoded.stdoutBytes);
+    if (decoded.stderrBytes.byteLength > 0) await output.stderr(decoded.stderrBytes);
+    return Ran.exited(decoded.exitCode);
   }
 
   // ---- Capture / restore / retire ------------------------------------------
