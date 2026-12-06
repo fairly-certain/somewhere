@@ -1,0 +1,19 @@
+{
+  "name": "sw-kind-lima",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "description": "TypeScript Somewhere compute provider for local cross-platform Lima VMs (vz/krunkit, qemu, wsl2).",
+  "type": "module",
+  "private": true,
+  "main": "src/index.ts",
+  "bin": {
+    "sw-kind-lima": "src/index.ts"
+  },
+  "dependencies": {
+    "@somewhere/provider-sdk": "file:../../../sdk/ts/provider-sdk"
+  },
+  "scripts": {
+    "build": "bun build --compile --outfile target/release/sw-kind-lima src/index.ts",
+    "test": "bun test"
+  }
+}

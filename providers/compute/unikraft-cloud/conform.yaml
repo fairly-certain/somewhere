@@ -1,0 +1,10 @@
+# Conformance configuration for the Unikraft Cloud TypeScript compute provider.
+# Set UKC_TOKEN in the environment; swd passes it to sw-broker so the provider
+# process never holds the raw API token.
+# For non-default metros, set SW_UNIKRAFT_API_BASE=https://api.<metro>.unikraft.cloud/v1.
+configuration:
+  metro: fra0
+  memory_mib: 512
+
+credentials:
+  unikraft-api: UKC_TOKEN
