@@ -98,6 +98,8 @@ struct State {
     helpers: BTreeMap<u32, String>,
     /// Machines whose helper outlives a stop, as an orphan.
     lingering: Vec<String>,
+    /// Machines whose `boot` command always exits 1 with the configured diagnostic stderr.
+    boot_failures: BTreeMap<String, String>,
     faults: Vec<Fault>,
     effects: BTreeMap<String, usize>,
     commands: Vec<Vec<String>>,
@@ -178,6 +180,13 @@ impl FakeTools {
         Self::helper(&mut self.lock(), name)
     }
 
+    /// Forces every `boot` of `name` to exit 1 with `stderr` while leaving `name` stopped.
+    pub(crate) fn fail_boot(&self, name: &str, stderr: &str) {
+        self.lock()
+            .boot_failures
+            .insert(name.to_owned(), stderr.to_owned());
+    }
+
     pub(crate) fn helpers_of(&self, name: &str) -> Vec<u32> {
         self.lock()
             .helpers
@@ -242,6 +251,10 @@ impl FakeTools {
         };
         if machine["status"] == "running" {
             return output(0, "", "");
+        }
+        if let Some(stderr) = state.boot_failures.get(name).cloned() {
+            *state.effects.entry(effect.into()).or_default() += 1;
+            return output(1, "", &stderr);
         }
         if state.helpers.values().any(|n| n == name) {
             return output(

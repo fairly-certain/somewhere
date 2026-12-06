@@ -835,18 +835,18 @@ const POSIX_SIGNALS: Readonly<Record<string, number>> = {
 };
 
 function parseSignalNumber(signal: unknown): number | undefined {
-  if (typeof signal === "number" && Number.isInteger(signal) && signal > 0) {
+  if (typeof signal === "number" && Number.isSafeInteger(signal) && signal > 0) {
     return signal;
   }
   if (typeof signal === "string") {
     const trimmed = signal.trim().toUpperCase();
     if (!trimmed) return undefined;
     const stripped = trimmed.startsWith("SIG") ? trimmed.slice(3) : trimmed;
-    const named = POSIX_SIGNALS[stripped];
+    const named = Object.hasOwn(POSIX_SIGNALS, stripped) ? POSIX_SIGNALS[stripped] : undefined;
     if (named !== undefined) return named;
     if (/^\d+$/.test(stripped)) {
       const n = Number(stripped);
-      if (Number.isInteger(n) && n > 0) return n;
+      if (Number.isSafeInteger(n) && n > 0) return n;
     }
   }
   return undefined;
@@ -887,17 +887,27 @@ export function requireExitStatus(
     if (sigNum !== undefined) {
       return 128 + sigNum;
     }
-    if (typeof opts.signal === "string" && opts.signal.trim().length > 0) {
-      const err = new OutcomeUnknown(action, `${context}: terminated by unrecognized signal ${JSON.stringify(opts.signal)}`);
-      throw opts.upstream ? err.withUpstream(opts.upstream) : err;
-    }
-    if (typeof opts.signal === "number" && opts.signal !== 0) {
-      const err = new OutcomeUnknown(action, `${context}: terminated by invalid signal ${String(opts.signal)}`);
+    if (typeof opts.signal === "string") {
+      if (opts.signal.trim().length > 0) {
+        const err = new OutcomeUnknown(action, `${context}: terminated by unrecognized signal ${JSON.stringify(opts.signal)}`);
+        throw opts.upstream ? err.withUpstream(opts.upstream) : err;
+      }
+    } else if (opts.signal !== 0) {
+      let sigRendered: string;
+      try {
+        sigRendered =
+          typeof opts.signal === "number"
+            ? String(opts.signal)
+            : (JSON.stringify(opts.signal) ?? String(opts.signal));
+      } catch {
+        sigRendered = String(opts.signal);
+      }
+      const err = new OutcomeUnknown(action, `${context}: terminated by invalid signal ${sigRendered}`);
       throw opts.upstream ? err.withUpstream(opts.upstream) : err;
     }
   }
-  if (typeof raw === "number" && Number.isInteger(raw)) {
-    return raw;
+  if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0) {
+    return raw === 0 ? 0 : raw;
   }
   const rendered =
     raw === undefined

@@ -817,7 +817,10 @@ export function buildStagedStdinRunCommand(options: StagedStdinRunCommandOptions
     `if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum "$t" | awk '{print $1}'); ` +
     `else got=$(shasum -a 256 "$t" | awk '{print $1}'); fi; ` +
     `if [ "$got" != '${options.sha256}' ]; then rm -f "$t"; echo "${options.label}: ${text}" >&2; exit 125; fi; ` +
-    `{ ${options.command}; } < "$t"; rc=$?; rm -f "$t"; exit $rc`
+    // `( command` and a newline before `)`: a command starting with `(` (such as
+    // `buildStagedScriptRunCommand`) must not make `((` in bash, one ending in a `#` comment
+    // must not swallow `)`, and an inline `exit` must not skip `rm -f "$t"`.
+    `( ${options.command}\n) < "$t"; rc=$?; rm -f "$t"; exit $rc`
   );
 }
 

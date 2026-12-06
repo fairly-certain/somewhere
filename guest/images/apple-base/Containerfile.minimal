@@ -1,0 +1,82 @@
+FROM ubuntu:24.04
+
+ENV container=container \
+    DEBIAN_FRONTEND=noninteractive \
+    MISE_DATA_DIR=/opt/somewhere/mise \
+    PATH=/opt/somewhere/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# Minimal, org-neutral Apple container machine base image (~25s build): systemd PID 1 + essential
+# developer tools without language-ecosystem heavyweights, database servers, or org-specific stacks.
+RUN apt-get update && apt-get upgrade -y && \
+    apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      dbus \
+      git \
+      iproute2 \
+      jq \
+      openssh-server \
+      procps \
+      python-is-python3 \
+      python3 \
+      python3-venv \
+      ripgrep \
+      sudo \
+      systemd \
+      systemd-sysv \
+      xz-utils && \
+    rm -rf /var/lib/apt/lists/*
+
+# Pin and verify mise for both Apple-container architectures, then install Node.js.
+RUN case "$(dpkg --print-architecture)" in \
+      amd64) mise_arch=x64; mise_sha=23ba592fcbc61f057e2b82c1eafd085832712ba0c759b714ca16cd06babca378 ;; \
+      arm64) mise_arch=arm64; mise_sha=cf2900bfb4279f8d8f8a19d5c27bf1bde826b3e742182f3f67511c588498c786 ;; \
+      *) exit 1 ;; \
+    esac && \
+    curl --fail --location --silent --show-error \
+      "https://github.com/jdx/mise/releases/download/v2026.11.9/mise-v2026.11.9-linux-${mise_arch}.tar.gz" -o /tmp/mise.tar.gz && \
+    echo "$mise_sha  /tmp/mise.tar.gz" | sha256sum --check - && \
+    tar -xzf /tmp/mise.tar.gz -C /tmp && \
+    install -m 755 /tmp/mise/bin/mise /usr/local/bin/mise && \
+    rm -rf /tmp/mise /tmp/mise.tar.gz && \
+    MISE_GLOBAL_CONFIG_FILE=/etc/mise/config.toml mise use --global node@26.8.1 && \
+    MISE_GLOBAL_CONFIG_FILE=/etc/mise/config.toml mise settings add idiomatic_version_file_enable_tools node && \
+    mise reshim && \
+    for tool in node npm npx corepack; do \
+      if [ -e "/opt/somewhere/mise/shims/$tool" ]; then \
+        ln -s "/opt/somewhere/mise/shims/$tool" "/usr/local/bin/$tool"; \
+      fi; \
+    done && \
+    printf '%s\n' \
+      '# shellcheck shell=sh' \
+      'export MISE_DATA_DIR=/opt/somewhere/mise' \
+      'export PATH="/opt/somewhere/mise/shims:$PATH"' \
+      >/etc/profile.d/somewhere-toolchain.sh
+
+# Apple creates the Mac user with gid 20, which Ubuntu calls dialout. Match macOS, where 20 is
+# staff: move dialout (udev assigns it by name) and renumber staff, whose only file is /var/local.
+RUN groupmod -g 997 dialout && \
+    groupmod -g 20 staff && \
+    chgrp staff /var/local
+
+# Apple container machines boot PID 1 /sbin/init (systemd) and create the matching Mac user.
+RUN : >/etc/machine-id && : >/var/lib/dbus/machine-id && \
+    systemctl set-default multi-user.target && \
+    systemctl mask \
+      dev-hugepages.mount sys-fs-fuse-connections.mount \
+      systemd-update-utmp.service systemd-tmpfiles-setup.service \
+      console-getty.service && \
+    systemctl disable ssh.service && \
+    printf '%s\n' \
+      'PasswordAuthentication no' \
+      'KbdInteractiveAuthentication no' \
+      'PermitRootLogin no' \
+      'PubkeyAuthentication yes' \
+      'AllowTcpForwarding local' \
+      'AllowAgentForwarding no' \
+      'X11Forwarding no' \
+      >/etc/ssh/sshd_config.d/99-somewhere-local.conf
+
+CMD ["/sbin/init"]

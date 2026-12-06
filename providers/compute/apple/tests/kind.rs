@@ -507,6 +507,64 @@ fn a_start_boots_under_script_and_probes_before_it_answers() {
 }
 
 #[test]
+fn a_bare_non_init_image_surfaces_actionable_sbin_init_guidance_on_boot_and_host_checks() {
+    let clock = clock();
+    let fake = FakeTools::new(&[("swr-mac-w3", "stopped")]);
+    fake.fail_boot("swr-mac-w3", "");
+    let apple = instance(
+        fake.clone(),
+        clock.clone(),
+        json!({"image": "ubuntu:24.04"}),
+    );
+
+    let checks = settle(&clock, apple.host.as_ref().expect("a host").checks());
+    assert_eq!(checks[1].name, "apple-image");
+    assert_eq!(checks[1].level, CheckLevel::Warn);
+    assert!(checks[1].holds());
+    assert!(
+        checks[1].message.contains("/sbin/init")
+            && checks[1]
+                .message
+                .contains("sw provider add apple --build-base")
+            && checks[1]
+                .message
+                .contains("guest/images/apple-base/Containerfile.minimal"),
+        "{:?}",
+        checks[1]
+    );
+
+    let failed = settle(
+        &clock,
+        apple.lifecycle.as_ref().expect("a lifecycle").transition(
+            &context(&clock, 99),
+            transition("swr-mac-w3", LifecycleAction::Start),
+        ),
+    );
+    assert_eq!(refusal(&failed), Some(reason::SW_PROVIDER_FAILED));
+    assert_eq!(fake.performed("start"), 3);
+    let err_msg = failed
+        .expect_err("boot of bare ubuntu:24.04 fails")
+        .refusal()
+        .expect("a provider refusal")
+        .message
+        .clone();
+    assert!(
+        err_msg.contains("swr-mac-w3 did not start after 3 boots"),
+        "{err_msg}"
+    );
+    assert!(err_msg.contains("ubuntu:24.04"), "{err_msg}");
+    assert!(err_msg.contains("/sbin/init"), "{err_msg}");
+    assert!(
+        err_msg.contains("sw provider add apple --build-base"),
+        "{err_msg}"
+    );
+    assert!(
+        err_msg.contains("guest/images/apple-base/Containerfile.minimal"),
+        "{err_msg}"
+    );
+}
+
+#[test]
 fn a_held_hostname_is_cleared_once_and_a_stop_ends_an_orphaned_helper() {
     let clock = clock();
     let fake = FakeTools::new(&[("int-0004", "stopped"), ("int-0003-mac", "running")]);

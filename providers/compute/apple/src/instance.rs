@@ -472,14 +472,19 @@ impl Apple {
         // one at rest was not changed, so nothing ran to any effect.
         match self.find(name, deadline).await {
             Ok(Some(m)) if m.state() == MachineState::Running => Ok(done(boots, orphans)),
-            Ok(_) => Err(refuse(
-                &action,
-                reason::SW_PROVIDER_FAILED,
-                name,
-                format!(
-                    "{name} did not start after {boots} boots: {last}; inspect `container system logs --last 5m` and host memory pressure"
-                ),
-            )),
+            Ok(_) => {
+                let recorded_image = self
+                    .home
+                    .as_deref()
+                    .and_then(|home| crate::seeds::machine_image(home, name));
+                let image = recorded_image.as_deref().or(self.image.as_deref());
+                Err(refuse(
+                    &action,
+                    reason::SW_PROVIDER_FAILED,
+                    name,
+                    crate::host::boot_failure_message(name, boots, &last, image),
+                ))
+            }
             Err(e) => Err(Self::unknown(op, &action, e)),
         }
     }

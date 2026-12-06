@@ -62,6 +62,15 @@ fn seed_directory(seeds_dir: &Path, seed: &str) -> Result<PathBuf, String> {
     Ok(seeds_dir.join(seed))
 }
 
+/// Reads the OCI image reference recorded in this machine's `config.json`, when present.
+pub(crate) fn machine_image(home: &Path, name: &str) -> Option<String> {
+    let dir = machine_directory(home, name).ok()?;
+    let config: ConfigFile =
+        serde_json::from_slice(&std::fs::read(dir.join("config.json")).ok()?).ok()?;
+    (config.configuration.id == name && !config.configuration.image.reference.is_empty())
+        .then_some(config.configuration.image.reference)
+}
+
 /// Reads the seed copied into this machine's bundle, independent of the current publication.
 pub(crate) fn copied_seed(home: &Path, name: &str) -> Option<DiskSeed> {
     let dir = machine_directory(home, name).ok()?;
