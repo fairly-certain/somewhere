@@ -33,7 +33,7 @@ const (
 	multiVPNHelperPlist        = "/Library/LaunchDaemons/" + multiVPNHelperLabel + ".plist"
 	multiVPNHelperSystemdUnit  = "/etc/systemd/system/sw-vpnd-multi.service"
 	multiVPNHelperDirDarwin    = "/Library/PrivilegedHelperTools/somewhere"
-	multiVPNHelperDirLinux     = "/usr/local/libexec/sw-vpn"
+	multiVPNHelperDirLinux     = "/usr/libexec/somewhere"
 	multiVPNHelperLog          = "/Library/Logs/sw-multi-vpn.log"
 	multiVPNHelperLockedPATH   = "/usr/bin:/bin:/usr/sbin:/sbin"
 	multiVPNRootSocketDarwin   = "/var/run/somewhere/vpnd/control.sock"
@@ -207,6 +207,7 @@ func installPinnedOpenVPN(ctx context.Context, run runner.Runner, acceptUserWrit
 		return "", "", "", err
 	}
 	_ = os.Chown(helperDir, 0, 0)
+	_ = os.Chmod(helperDir, 0o755)
 	if err := verifyRootOwnedDir(helperDir); err != nil {
 		return "", "", "", fmt.Errorf("helper binary dir %s is not safely root-owned: %w", helperDir, err)
 	}
