@@ -222,9 +222,6 @@ describe("@somewhere/client Context-aware dual transport (Unix socket + Bundle P
       context: "work-ctx",
       bundleRpc: async (method, params) => {
         rpcCalls.push({ method, params });
-        if (method === "host.view" && params.view === "daemon") {
-          return { arguments: { daemon: "dmn_bundle_1" } };
-        }
         if (method === "host.view" && params.view === "registry") {
           return {
             cursor: "dmn_bundle_1:2:50",
@@ -271,6 +268,7 @@ describe("@somewhere/client Context-aware dual transport (Unix socket + Bundle P
     expect(events[0]?.kind).toBe("entry");
     expect(events[0]?.cursor).toBe("dmn_bundle_1:2:51");
 
+    expect(rpcCalls.some((c) => c.method === "host.view" && c.params.view === "daemon")).toBe(false);
     expect(rpcCalls.some((c) => c.method === "host.view" && c.params.context === "work-ctx")).toBe(true);
     expect(rpcCalls.some((c) => c.method === "host.invoke" && c.params.context === "work-ctx")).toBe(true);
     expect(rpcCalls.some((c) => c.method === "host.events" && c.params.context === "work-ctx")).toBe(true);
@@ -321,19 +319,20 @@ describe("@somewhere/client Law 5: tear-free Cursor-aligned multi-View reads", (
 
   test("multi-page view() retries SW_VIEW_CURSOR_SKEW from page 0 when cursor is unpinned, and throws when pinned or exhausted", async () => {
     // 1. Concurrent commit lands between page 1 and page 2 on attempt 1 -> attempt 2 restarts from page 0 and succeeds.
-    const seenCursors: Array<string | undefined> = [];
+    const seenOffsets: Array<number | undefined> = [];
     let attempt1PageCalls = 0;
     const client = new SomewhereClient({
       bundleRpc: async (_method, params) => {
-        const cursorParam = typeof params.cursor === "string" ? params.cursor : undefined;
-        seenCursors.push(cursorParam);
+        expect("cursor" in params).toBe(false);
+        const offsetParam = typeof params.offset === "number" ? params.offset : undefined;
+        seenOffsets.push(offsetParam);
         attempt1PageCalls += 1;
         // Attempt 1, page 1: cursor seq 10 with continuation token
         if (attempt1PageCalls === 1) {
           return {
             cursor: "dmn_1:1:10",
             rows: [{ id: "old-1" }],
-            omissions: { continuation: "page-2-token" },
+            omissions: { continuation: "dmn_1:1:10+1" },
           };
         }
         // Attempt 1, page 2: commit landed -> cursor moved to seq 11 -> skew!
@@ -348,7 +347,7 @@ describe("@somewhere/client Law 5: tear-free Cursor-aligned multi-View reads", (
           return {
             cursor: "dmn_1:1:11",
             rows: [{ id: "new-1" }],
-            omissions: { continuation: "fresh-page-2" },
+            omissions: { continuation: "dmn_1:1:11+1" },
           };
         }
         // Attempt 2, page 2: consistent seq 11
@@ -361,7 +360,7 @@ describe("@somewhere/client Law 5: tear-free Cursor-aligned multi-View reads", (
 
     const rows = await client.view<{ id: string }>("machines");
     expect(rows).toEqual([{ id: "new-1" }, { id: "new-2" }]);
-    expect(seenCursors).toEqual([undefined, "page-2-token", undefined, "fresh-page-2"]);
+    expect(seenOffsets).toEqual([undefined, 1, undefined, 1]);
 
     // 2. When the caller explicitly pins a cursor, SW_VIEW_CURSOR_SKEW propagates immediately with 0 retries.
     let pinnedCalls = 0;
@@ -1418,9 +1417,6 @@ describe("@somewhere/client perceived latency, coyote time, and graceful degrada
     const client = new SomewhereClient({
       bundleRpc: async (method, params) => {
         if (method === "host.view") {
-          if (params.view === "daemon") {
-            return { arguments: { daemon: "dmn_live_1" } };
-          }
           if (params.view === "registry") {
             return {
               rows: [

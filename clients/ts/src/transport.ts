@@ -393,6 +393,38 @@ export interface BundleProtocol2TransportOptions {
   readonly endpoint?: string;
 }
 
+export function setOwnField(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+function parseCursorOffset(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const plusIdx = trimmed.lastIndexOf("+");
+  if (plusIdx !== -1) {
+    const suffix = trimmed.slice(plusIdx + 1);
+    if (NON_NEG_INT.test(suffix)) {
+      const parsed = Number(suffix);
+      if (Number.isSafeInteger(parsed)) return parsed;
+    }
+    return undefined;
+  }
+  if (NON_NEG_INT.test(trimmed)) {
+    const parsed = Number(trimmed);
+    if (Number.isSafeInteger(parsed)) return parsed;
+  }
+  return undefined;
+}
+
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -429,11 +461,11 @@ export function mergeSpilledOutput(
     : undefined;
   for (const [key, value] of Object.entries(output)) {
     if (!RESULT_ENVELOPE_KEYS.has(key)) {
-      merged[key] = value;
+      setOwnField(merged, key, value);
       continue;
     }
     if (!relocated) relocated = {};
-    relocated[key] = value;
+    setOwnField(relocated, key, value);
   }
   if (relocated && Object.keys(relocated).length > 0) {
     merged[RESULT_OUTPUT_KEY] = relocated;
@@ -532,19 +564,6 @@ export class BundleProtocol2Transport implements SomewhereTransport {
         : undefined;
 
     try {
-      if (req.method === "GET" && pathname === "/v1/daemon") {
-        const res = await this.rpc(
-          "host.view",
-          { view: "daemon", arguments: {}, ...(ctx ? { context: ctx } : {}) },
-          req.signal,
-        );
-        return {
-          status: 200,
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(res ?? {}),
-        };
-      }
-
       if (req.method === "GET" && pathname.startsWith("/v1/views/")) {
         const view = decodeURIComponent(pathname.slice("/v1/views/".length));
         const viewArgs: Record<string, string> = {};
@@ -561,11 +580,13 @@ export class BundleProtocol2Transport implements SomewhereTransport {
           else if (k === "offset") offset = Number(v);
           else if (k !== "context") viewArgs[k] = v;
         }
+        if (offset === undefined && cursor !== undefined) {
+          offset = parseCursorOffset(cursor);
+        }
         const rpcParams: Record<string, unknown> = {
           view,
           arguments: viewArgs,
           ...(operation ? { operation } : {}),
-          ...(cursor ? { cursor } : {}),
           ...(rows !== undefined && Number.isFinite(rows) ? { rows } : {}),
           ...(bytes !== undefined && Number.isFinite(bytes) ? { bytes } : {}),
           ...(offset !== undefined && Number.isFinite(offset) ? { offset } : {}),
@@ -595,12 +616,48 @@ export class BundleProtocol2Transport implements SomewhereTransport {
           ...(parsedBody?.principal !== undefined ? { principal: parsedBody.principal } : {}),
         };
         const res = await this.rpc("host.invoke", invokeParams, req.signal);
-        const unwrapped = unwrapInvokeResponse(res, parsedBody?.capability);
+        const obj = asRecord(res);
+        let unwrapped: unknown;
+        if (obj && obj.id === undefined && typeof obj.operation === "string") {
+          const viewRes = await this.rpc(
+            "host.view",
+            {
+              view: "operation",
+              operation: obj.operation,
+              ...(ctx ? { context: ctx } : {}),
+            },
+            req.signal,
+          );
+          const viewObj = asRecord(viewRes);
+          if (viewObj && Array.isArray(viewObj.rows)) {
+            unwrapped =
+              viewObj.rows.length > 0
+                ? unwrapOperationViewResponse(viewRes, obj.operation)
+                : unwrapInvokeResponse(res, parsedBody?.capability);
+          } else if (viewObj && typeof viewObj.id === "string") {
+            unwrapped = unwrapOperationViewResponse(viewRes, obj.operation);
+          } else {
+            unwrapped = unwrapInvokeResponse(res, parsedBody?.capability);
+          }
+        } else {
+          unwrapped = unwrapInvokeResponse(res, parsedBody?.capability);
+        }
         return {
           status: 200,
           headers: { "content-type": "application/json" },
           body: JSON.stringify(unwrapped),
         };
+      }
+
+      if (
+        req.method === "POST" &&
+        pathname.startsWith("/v1/operations/") &&
+        pathname.endsWith("/intents")
+      ) {
+        throw new SomewhereClientError(
+          "SW_TRANSPORT_UNSUPPORTED",
+          `bundle-protocol-2 transport does not support ${req.method} ${pathname}; child intents bind parent authority via call_token`,
+        );
       }
 
       if (req.method === "GET" && pathname.startsWith("/v1/operations/")) {
@@ -615,28 +672,6 @@ export class BundleProtocol2Transport implements SomewhereTransport {
           req.signal,
         );
         const unwrapped = unwrapOperationViewResponse(res, opId);
-        return {
-          status: 200,
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(unwrapped),
-        };
-      }
-
-      if (
-        req.method === "POST" &&
-        pathname.startsWith("/v1/operations/") &&
-        pathname.endsWith("/intents")
-      ) {
-        const opId = decodeURIComponent(
-          pathname.slice("/v1/operations/".length, -"/intents".length),
-        );
-        const invokeParams: Record<string, unknown> = {
-          operation: opId,
-          ...(parsedBody ?? {}),
-          ...(ctx ? { context: ctx } : {}),
-        };
-        const res = await this.rpc("host.invoke", invokeParams, req.signal);
-        const unwrapped = unwrapInvokeResponse(res, parsedBody?.capability);
         return {
           status: 200,
           headers: { "content-type": "application/json" },

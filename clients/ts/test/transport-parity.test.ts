@@ -11,6 +11,7 @@ import {
   type SomewhereOperation,
   type SomewhereTransport,
 } from "../src/index.ts";
+import { setOwnField } from "../src/transport.ts";
 
 function escapeJsonPointerToken(token: string): string {
   return token.replaceAll("~", "~0").replaceAll("/", "~1");
@@ -88,6 +89,7 @@ interface ParityScenarioState {
   waitPollsBeforeSucceed: number;
   evidenceFailMode: "none" | "stuck_continuation" | "error_500";
   evidenceDelayMs: number;
+  submitSpilled?: boolean;
 }
 
 const HOST_VIEW_ALLOWED_KEYS = new Set([
@@ -100,7 +102,6 @@ const HOST_VIEW_ALLOWED_KEYS = new Set([
   "arguments",
   "context",
   "principal",
-  "cursor",
 ]);
 
 const HOST_INVOKE_ALLOWED_KEYS = new Set([
@@ -135,9 +136,9 @@ function relocateEnvelopeOutput(
   const relocated: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(doc)) {
     if (RESERVED_ENVELOPE_KEYS.has(k)) {
-      relocated[k] = v;
+      setOwnField(relocated, k, v);
     } else {
-      out[k] = v;
+      setOwnField(out, k, v);
     }
   }
   if (Object.keys(relocated).length > 0) {
@@ -232,10 +233,10 @@ function makeContractHandlers(state: ParityScenarioState, telemetry: ParityTelem
   async function buildEvidence(
     ref: string,
     selector: string,
-    cursor: string,
+    offset: number,
   ): Promise<{ status: number; body: unknown }> {
     telemetry.evidenceCalls += 1;
-    telemetry.evidenceSelectors.push(`${selector}${cursor ? `@${cursor}` : ""}`);
+    telemetry.evidenceSelectors.push(`${selector}${offset > 0 ? `+${offset}` : ""}`);
     if (state.evidenceDelayMs > 0) {
       await new Promise((r) => setTimeout(r, state.evidenceDelayMs));
     }
@@ -282,7 +283,9 @@ function makeContractHandlers(state: ParityScenarioState, telemetry: ParityTelem
       if (Array.isArray(targetVal)) {
         targetVal = targetVal[Number(key)];
       } else if (targetVal && typeof targetVal === "object") {
-        targetVal = (targetVal as Record<string, unknown>)[key];
+        targetVal = Object.hasOwn(targetVal, key)
+          ? Object.getOwnPropertyDescriptor(targetVal, key)?.value
+          : undefined;
       } else {
         targetVal = undefined;
       }
@@ -296,25 +299,46 @@ function makeContractHandlers(state: ParityScenarioState, telemetry: ParityTelem
       return { status: 200, body: { cursor: "dmn_parity:1:23", rows } };
     }
     if (targetVal && typeof targetVal === "object") {
-      const rows = Object.entries(targetVal as Record<string, unknown>).map(([k, v]) => ({
-        selector: `${selector === "/" ? "" : selector}/${escapeJsonPointerToken(k)}`,
-        value: v,
-      }));
-      return { status: 200, body: { cursor: "dmn_parity:1:23", rows } };
+      let anyTruncated = false;
+      const rows = Object.entries(targetVal as Record<string, unknown>).map(([k, v]) => {
+        const encoded = `${selector === "/" ? "" : selector}/${escapeJsonPointerToken(k)}`;
+        if (typeof v === "string" && Buffer.byteLength(v, "utf8") > 8192) {
+          anyTruncated = true;
+          const preview = `${v.slice(0, 200)}\n... [truncated; ${v.length - 400} bytes omitted — read selector ${encoded} for chunked output] ...\n${v.slice(-200)}`;
+          return { selector: encoded, value: preview };
+        }
+        return { selector: encoded, value: v };
+      });
+      return {
+        status: 200,
+        body: {
+          cursor: "dmn_parity:1:23",
+          ...(anyTruncated
+            ? {
+                coverage: [{ source: "evidence", complete: false }],
+                omissions: {
+                  bytes: 8192,
+                  detail: `Inline evidence exceeded the 8192-byte budget; read sw://evidence/${ref} with narrower selectors.`,
+                },
+              }
+            : {}),
+          rows,
+        },
+      };
     }
 
-    const token = ptrParts[ptrParts.length - 1] ?? "";
     if (typeof targetVal === "string" && Buffer.byteLength(targetVal, "utf8") > 8192) {
       const mid = Math.floor(targetVal.length / 2);
+      const continuation = "dmn_parity:1:21+1";
       if (state.evidenceFailMode === "stuck_continuation") {
-        if (!cursor) {
+        if (offset === 0) {
           return {
             status: 200,
             body: {
               cursor: "dmn_parity:1:21",
               rows: [{ selector, offset: 0, text: targetVal.slice(0, mid) }],
               omissions: {
-                continuation: `${token}-p2`,
+                continuation,
                 detail: `Parts of ${ref} past the budget; read on from the continuation.`,
               },
             },
@@ -326,31 +350,31 @@ function makeContractHandlers(state: ParityScenarioState, telemetry: ParityTelem
             cursor: "dmn_parity:1:22",
             rows: [],
             omissions: {
-              continuation: `${token}-p2`,
+              continuation,
               detail: `Parts of ${ref} past the budget; read on from the continuation.`,
             },
           },
         };
       }
-      if (!cursor) {
+      if (offset === 0) {
         return {
           status: 200,
           body: {
             cursor: "dmn_parity:1:21",
             rows: [{ selector, offset: 0, text: targetVal.slice(0, mid) }],
             omissions: {
-              continuation: `${token}-p2`,
+              continuation,
               detail: `Parts of ${ref} past the budget; read on from the continuation.`,
             },
           },
         };
       }
-      const offset = Buffer.byteLength(targetVal.slice(0, mid), "utf8");
+      const byteOffset = Buffer.byteLength(targetVal.slice(0, mid), "utf8");
       return {
         status: 200,
         body: {
           cursor: "dmn_parity:1:22",
-          rows: [{ selector, offset, text: targetVal.slice(mid) }],
+          rows: [{ selector, offset: byteOffset, text: targetVal.slice(mid) }],
         },
       };
     }
@@ -407,7 +431,7 @@ async function createHttpHarness(
         const body = (await req.json()) as Record<string, unknown>;
         const hyd = url.searchParams.get("hydrate_max_bytes");
         telemetry.intentRequests.push({ hydrateMaxBytes: hyd, params: body });
-        if (hyd === null) {
+        if (hyd === null || state.submitSpilled) {
           return json(200, {
             id: "op_spilled",
             state: "succeeded",
@@ -433,7 +457,14 @@ async function createHttpHarness(
         const ref = url.searchParams.get("ref") ?? "";
         const selector = url.searchParams.get("selector") ?? "/";
         const cursor = url.searchParams.get("cursor") ?? "";
-        const out = await handlers.buildEvidence(ref, selector, cursor);
+        const plusIdx = cursor.lastIndexOf("+");
+        const parsedOffset =
+          plusIdx !== -1 && /^\d+$/.test(cursor.slice(plusIdx + 1))
+            ? Number(cursor.slice(plusIdx + 1))
+            : /^\d+$/.test(cursor)
+              ? Number(cursor)
+              : Number(url.searchParams.get("offset") ?? "0");
+        const out = await handlers.buildEvidence(ref, selector, Number.isFinite(parsedOffset) ? parsedOffset : 0);
         return json(out.status, out.body);
       }
       return json(404, { error: { code: "not_found", message: `unexpected ${req.method} ${path}` } });
@@ -509,10 +540,6 @@ async function createProtocol2Harness(
         }
       }
       const view = String(params.view ?? "");
-      if (view === "daemon") {
-        sendResponse(id, { result: { arguments: { daemon: "dmn_parity_1" } } });
-        return;
-      }
       if (view === "registry") {
         sendResponse(id, {
           result: {
@@ -538,9 +565,16 @@ async function createProtocol2Harness(
         telemetry.operationRequests.push({ id: opId, topLevelOperation: opId });
         const out = handlers.buildOperation(opId, "p2");
         if (out.status === 404) {
-          // Exercise ViewPage `{ rows: [] }` unwrapping -> SW_OPERATION_UNKNOWN.
           sendResponse(id, {
-            result: { view: "operation", cursor: "dmn_parity_1:1:3", rows: [] },
+            error: {
+              code: -32000,
+              message: "unknown operation",
+              data: {
+                code: "failed",
+                reason: "SW_OPERATION_UNKNOWN",
+                message: `no Operation ${opId}`,
+              },
+            },
           });
           return;
         }
@@ -553,8 +587,8 @@ async function createProtocol2Harness(
         const args = (params.arguments as Record<string, string> | undefined) ?? {};
         const ref = args.ref ?? "";
         const selector = args.selector ?? "/";
-        const cursor = typeof params.cursor === "string" ? params.cursor : "";
-        const out = await handlers.buildEvidence(ref, selector, cursor);
+        const offset = typeof params.offset === "number" ? params.offset : 0;
+        const out = await handlers.buildEvidence(ref, selector, offset);
         if (out.status !== 200) {
           const errObj = (out.body as { error?: Record<string, unknown> }).error ?? {};
           sendResponse(id, {
@@ -594,6 +628,18 @@ async function createProtocol2Harness(
       }
       telemetry.intentRequests.push({ params });
       // Speak `daemon/extensions/src/host_callbacks.rs` HostInvokeResponse wire shape.
+      if (state.submitSpilled) {
+        sendResponse(id, {
+          result: {
+            operation: "op_spilled",
+            state: "succeeded",
+            existing: false,
+            summary: state.spilledEnvelope.summary,
+            output: {},
+          },
+        });
+        return;
+      }
       sendResponse(id, {
         result: {
           operation: "op_inline",
@@ -655,6 +701,7 @@ describe.each(TRANSPORTS)("@somewhere/client transport parity: $label", ({ facto
           summary: "envelope-summary",
           artifacts: [{ reference: "ev_spilled_1" }],
           output_artifact: "ev_spilled_1",
+          diagnostic_artifact: "ev_diag_1",
         },
         spilledDoc: {
           status: 0,
@@ -662,6 +709,12 @@ describe.each(TRANSPORTS)("@somewhere/client transport parity: $label", ({ facto
           stderr: "",
           "dir/file~1": bigSlashTilde,
           "~1tilde": bigTildeOne,
+          outer: {
+            "": "N".repeat(5000) + "M".repeat(5000),
+            inner: 1,
+          },
+          nullable: null,
+          ["__proto__"]: { tag: "proto-val", polluted: false },
           state: "spilled-verb-state",
           summary: "spilled-verb-summary",
           artifacts: ["spilled-user-art"],
@@ -731,8 +784,17 @@ describe.each(TRANSPORTS)("@somewhere/client transport parity: $label", ({ facto
       expect(op.result?.stderr).toBe("");
       expect(op.result?.["dir/file~1"]).toBe(state.spilledDoc["dir/file~1"]);
       expect(op.result?.["~1tilde"]).toBe(state.spilledDoc["~1tilde"]);
+      expect(op.result?.outer).toEqual(state.spilledDoc.outer);
+      expect(op.result?.nullable).toBeNull();
+      expect(Object.hasOwn(op.result!, "__proto__")).toBe(true);
+      expect(Object.getOwnPropertyDescriptor(op.result!, "__proto__")?.value).toEqual({
+        tag: "proto-val",
+        polluted: false,
+      });
+      expect(({} as Record<string, unknown>).polluted).toBeUndefined();
       expect(op.result?.summary).toBe("envelope-summary");
       expect(op.result?.artifacts).toEqual([{ reference: "ev_spilled_1" }]);
+      expect(op.result?.diagnostic_artifact).toBe("ev_diag_1");
       expect(op.result?._output).toEqual({
         state: "spilled-verb-state",
         summary: "spilled-verb-summary",
@@ -746,11 +808,14 @@ describe.each(TRANSPORTS)("@somewhere/client transport parity: $label", ({ facto
       });
       expect(telemetry.evidenceSelectors).toContain("/");
       expect(telemetry.evidenceSelectors).toContain("/stdout");
-      expect(telemetry.evidenceSelectors).toContain("/stdout@stdout-p2");
+      expect(telemetry.evidenceSelectors).toContain("/stdout+1");
       expect(telemetry.evidenceSelectors).toContain("/dir~1file~01");
-      expect(telemetry.evidenceSelectors).toContain("/dir~1file~01@dir~1file~01-p2");
+      expect(telemetry.evidenceSelectors).toContain("/dir~1file~01+1");
       expect(telemetry.evidenceSelectors).toContain("/~01tilde");
-      expect(telemetry.evidenceSelectors).toContain("/~01tilde@~01tilde-p2");
+      expect(telemetry.evidenceSelectors).toContain("/~01tilde+1");
+      expect(telemetry.evidenceSelectors).toContain("/outer");
+      expect(telemetry.evidenceSelectors).toContain("/outer/");
+      expect(telemetry.evidenceSelectors).toContain("/outer/+1");
     } finally {
       await harness.close();
     }
@@ -781,22 +846,44 @@ describe.each(TRANSPORTS)("@somewhere/client transport parity: $label", ({ facto
     try {
       const rawSpilled = await harness.client.getOperation("op_spilled", { rawResults: true });
       expect(rawSpilled.result?.output_artifact).toBe("ev_spilled_1");
+      expect(rawSpilled.result?.diagnostic_artifact).toBe("ev_diag_1");
+      expect(rawSpilled.result?.artifacts).toEqual([{ reference: "ev_spilled_1" }]);
       expect(rawSpilled.result?.stdout).toBeUndefined();
       expect(telemetry.evidenceCalls).toBe(0);
+
       if (harness.kind === "unix-socket") {
         expect(telemetry.operationRequests[0]?.hydrateMaxBytes).toBeNull();
         const rawInline = await harness.client.getOperation("op_inline", { rawResults: true });
         expect(rawInline.result?.output_artifact).toBe("ev_inline_src");
         expect(telemetry.operationRequests[1]?.hydrateMaxBytes).toBeNull();
-        const rawSubmit = await harness.client.submitIntent(
-          "machine.exec.v1",
-          { machine: "m1", argv: ["true"] },
-          { rawResults: true },
-        );
-        expect(rawSubmit.result?.output_artifact).toBe("ev_spilled_1");
-        expect(telemetry.intentRequests[0]?.hydrateMaxBytes).toBeNull();
-        expect(telemetry.evidenceCalls).toBe(0);
       }
+
+      state.submitSpilled = true;
+      const rawSubmit = await harness.client.submitIntent(
+        "machine.exec.v1",
+        { machine: "m1", argv: ["true"] },
+        { rawResults: true },
+      );
+      expect(rawSubmit.result?.output_artifact).toBe("ev_spilled_1");
+      expect(rawSubmit.result?.diagnostic_artifact).toBe("ev_diag_1");
+      expect(rawSubmit.result?.artifacts).toEqual([{ reference: "ev_spilled_1" }]);
+      expect(rawSubmit.result?.stdout).toBeUndefined();
+      if (harness.kind === "unix-socket") {
+        expect(telemetry.intentRequests[0]?.hydrateMaxBytes).toBeNull();
+      }
+      expect(telemetry.evidenceCalls).toBe(0);
+
+      // Default submitIntent (rawResults: false) also preserves and hydrates spilled output_artifact
+      // after host.invoke via host.view("operation") + evidence fallback.
+      const hydratedSubmit = await harness.client.submitIntent("machine.exec.v1", {
+        machine: "m1",
+        argv: ["true"],
+      });
+      expect(hydratedSubmit.result?.output_artifact).toBeUndefined();
+      expect(hydratedSubmit.result?.stdout).toBe(state.spilledDoc.stdout);
+      expect(hydratedSubmit.result?.diagnostic_artifact).toBe("ev_diag_1");
+      expect(hydratedSubmit.result?.artifacts).toEqual([{ reference: "ev_spilled_1" }]);
+      expect(telemetry.evidenceCalls).toBeGreaterThan(0);
     } finally {
       await harness.close();
     }
@@ -842,5 +929,75 @@ describe.each(TRANSPORTS)("@somewhere/client transport parity: $label", ({ facto
     } finally {
       await harness.close();
     }
+  });
+});
+
+describe("BundleProtocol2Transport wire constraints", () => {
+  test("rejects HTTP-only routes (GET /v1/daemon and POST /v1/operations/{id}/intents) with SW_TRANSPORT_UNSUPPORTED", async () => {
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const transport = new BundleProtocol2Transport({
+      rpc: async (method, params) => {
+        rpcCalls.push({ method, params });
+        return {};
+      },
+    });
+    const client = new SomewhereClient({ transport });
+
+    await expect(client.authority()).rejects.toMatchObject({ code: "SW_TRANSPORT_UNSUPPORTED" });
+    await expect(
+      transport.request({
+        method: "POST",
+        path: "/v1/operations/op_parent_1/intents",
+        body: JSON.stringify({ capability: "machine.exec.v1", arguments: {} }),
+      }),
+    ).rejects.toMatchObject({ code: "SW_TRANSPORT_UNSUPPORTED" });
+    expect(rpcCalls).toEqual([]);
+  });
+
+  test("decodes cursor+offset continuations and bare integer cursors into numeric offset without sending cursor", async () => {
+    const seenParams: Array<Record<string, unknown>> = [];
+    const transport = new BundleProtocol2Transport({
+      rpc: async (_method, params) => {
+        seenParams.push(params);
+        return { cursor: "dmn_1:1:1", rows: [] };
+      },
+    });
+
+    await transport.request({ method: "GET", path: "/v1/views/evidence?ref=ev_1&cursor=cur_1%2B2" });
+    await transport.request({ method: "GET", path: "/v1/views/evidence?ref=ev_1&cursor=5" });
+    await transport.request({ method: "GET", path: "/v1/views/evidence?ref=ev_1&cursor=dmn_1%3A1%3A2" });
+
+    expect(seenParams.every((p) => !("cursor" in p))).toBe(true);
+    expect(seenParams[0]?.offset).toBe(2);
+    expect(seenParams[1]?.offset).toBe(5);
+    expect(seenParams[2]?.offset).toBeUndefined();
+  });
+
+  test("POST /v1/intents falls back to unwrapInvokeResponse only when host.view(operation) returns empty rows", async () => {
+    const transport = new BundleProtocol2Transport({
+      rpc: async (method) => {
+        if (method === "host.invoke") {
+          return {
+            operation: "op_fallback_1",
+            state: "succeeded",
+            existing: false,
+            summary: "ok-summary",
+            output: { stdout: "from-invoke" },
+          };
+        }
+        return { view: "operation", cursor: "dmn_1:1:9", rows: [] };
+      },
+    });
+
+    const raw = await transport.request({
+      method: "POST",
+      path: "/v1/intents",
+      body: JSON.stringify({ capability: "machine.exec.v1", arguments: {} }),
+    });
+    const op = JSON.parse(raw.body) as SomewhereOperation;
+    expect(op.id).toBe("op_fallback_1");
+    expect(op.state).toBe("succeeded");
+    expect(op.result?.summary).toBe("ok-summary");
+    expect(op.result?.stdout).toBe("from-invoke");
   });
 });

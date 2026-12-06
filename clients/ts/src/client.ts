@@ -33,6 +33,7 @@ import {
   DEFAULT_CONTEXT,
   defaultDaemonSocket,
   mergeSpilledOutput,
+  setOwnField,
   SomewhereClientError,
   parseCursor,
   UnixSocketTransport,
@@ -826,7 +827,7 @@ export class SomewhereClient {
       if (!sel.startsWith(prefix)) return { ok: false };
       const token = sel.slice(prefix.length);
       if (
-        token.length === 0 ||
+        (selector === prefix && token.length === 0) ||
         token.includes("/") ||
         typeof part.row.text === "string" ||
         part.row.value === undefined
@@ -847,7 +848,7 @@ export class SomewhereClient {
     }
     const obj: Record<string, unknown> = {};
     for (let i = 0; i < tokens.length; i++) {
-      obj[unescapeJsonPointerToken(tokens[i]!)] = values[i];
+      setOwnField(obj, unescapeJsonPointerToken(tokens[i]!), values[i]);
     }
     return { ok: true, value: obj };
   }
@@ -1058,10 +1059,10 @@ export class SomewhereClient {
       onProgress?: (op: SomewhereOperation) => void;
     },
   ): Promise<SomewhereOperation> {
-    const [authority, schema] = await Promise.all([
-      this.authority(opts),
-      this.schemaIn(capability, opts),
-    ]);
+    const [authority, schema] =
+      this.transport.kind === "bundle-protocol-2"
+        ? [undefined, await this.schemaIn(capability, opts)]
+        : await Promise.all([this.authority(opts), this.schemaIn(capability, opts)]);
     const key = opts?.key ?? makeIntentKey(capability);
     const payloadDigest = canonicalDigest(args);
     const ctx = this.resolveContext(opts?.context);
@@ -1069,7 +1070,7 @@ export class SomewhereClient {
       contract_version: CONTRACT_VERSION,
       key,
       capability,
-      authority,
+      ...(authority !== undefined ? { authority } : {}),
       schema,
       arguments: args,
       payload_digest: payloadDigest,
