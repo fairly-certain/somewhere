@@ -276,13 +276,15 @@ func operationLabel(op contract.Operation) string {
 // settled is the client boundary's step for an Operation the daemon just answered: once
 // it has ended, an output swd still left behind an `output_artifact` pointer (for payloads
 // exceeding defaultHydrateMaxBytes, F33 derived_from lineage outputs, or older daemons) is
-// hydrated via the evidence View, so every reader of op.Result downstream of a submit or a
-// follow sees the verb's members inline whatever their size. When swd already hydrated the
-// output inline on GET /v1/operations/{id}?hydrate_max_bytes=..., output_artifact is absent
-// and this costs zero extra requests. It never turns a settled Operation into an error:
-// an unreadable evidence document leaves the pointer-only Result in place, and a reader
-// that must have the output asks hydrateOperation again and gets the error. A client
-// made with withRawResults is left the journal's own record.
+// hydrated via the evidence View, so every reader of op.Result downstream of a submit,
+// lookup, or follow sees the verb's members inline whatever their size. When swd already
+// hydrated the output inline via server-side `?hydrate_max_bytes=4194304` on
+// POST /v1/intents, GET /v1/intents/{key}, or GET /v1/operations/{id}, output_artifact is
+// absent and this fallback costs zero extra requests. It never turns a settled Operation
+// into an error: an unreadable evidence document leaves the pointer-only Result in place,
+// and a reader that must have the output asks hydrateOperation again and gets the error.
+// A client made with withRawResults omits `?hydrate_max_bytes` and skips fallback
+// hydration, leaving the journal's own record intact.
 //
 // It follows the pointer and nothing else. A Result without one lists evidence that may
 // be the verb's kept document, a provider receipt or anything else the verb retained,

@@ -65,7 +65,10 @@ impl Inner {
         };
         let (response, _) = self.session.json("GET", &target, None)?;
         self.answered();
-        let op = operation_record(String::from_utf8_lossy(&response.body).into_owned())?;
+        let mut op = operation_record(String::from_utf8_lossy(&response.body).into_owned())?;
+        if hydrate_max_bytes.is_some() && op.terminal {
+            self.hydrate_output_artifact(&mut op);
+        }
         self.note_operation(&op);
         Ok(op)
     }
@@ -286,7 +289,7 @@ mod tests {
         let sample_clone = sample.clone();
 
         let server = std::thread::spawn(move || {
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
@@ -300,6 +303,19 @@ mod tests {
                     }
                 }
                 seen_clone.lock().unwrap().push(target.clone());
+
+                if target.starts_with("/v1/views/evidence") {
+                    let body =
+                        r#"{"code":"failed","reason":"SW_EVIDENCE_UNKNOWN","message":"not found"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                    continue;
+                }
 
                 let mut body_val = sample_clone.clone();
                 if target.contains("hydrate_max_bytes=4194304") {
@@ -351,13 +367,137 @@ mod tests {
         server.join().unwrap();
 
         let targets = seen_targets.lock().unwrap();
+        assert_eq!(targets.len(), 4);
         assert_eq!(
-            *targets,
-            vec![
+            targets[..3],
+            [
                 format!("/v1/operations/{op_id}?hydrate_max_bytes=4194304"),
                 format!("/v1/operations/{op_id}"),
                 format!("/v1/operations/{op_id}?hydrate_max_bytes=65536"),
             ]
         );
+        assert!(targets[3].starts_with("/v1/views/evidence?"));
+    }
+
+    #[test]
+    fn operation_falls_back_to_evidence_and_relocates_envelope_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("sw.sock");
+        let store = dir.path().join("store.db");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let sample_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contract/samples/kernel-operation-start-settled.json"
+        );
+        let sample_raw = std::fs::read_to_string(sample_path).unwrap();
+        let sample: serde_json::Value = serde_json::from_str(&sample_raw).unwrap();
+        let op_id = sample["id"].as_str().unwrap().to_string();
+
+        let full_stdout = format!("{}{}", "X".repeat(5000), "Y".repeat(5000));
+        let full_stdout_srv = full_stdout.clone();
+        let sample_clone = sample.clone();
+
+        // Sequence of 6 requests:
+        // 1. GET /v1/operations/{id}?hydrate_max_bytes=4194304 -> spilled output_artifact
+        // 2. GET /v1/views/evidence?...&selector=%2F -> partial preview of /stdout + colliding /state
+        // 3. GET /v1/views/evidence?...&selector=%2Fstdout -> chunk 1 + continuation
+        // 4. GET /v1/views/evidence?...&selector=%2Fstdout&cursor=p2 -> chunk 2
+        // 5. GET /v1/views/evidence?...&selector=%2Fstate -> full /state string
+        // 6. GET /v1/operations/{id} (operation_raw) -> leaves output_artifact untouched with 0 evidence reads
+        let server = std::thread::spawn(move || {
+            for _ in 0..6 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let target = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                loop {
+                    let mut hdr = String::new();
+                    reader.read_line(&mut hdr).unwrap();
+                    if hdr == "\r\n" || hdr == "\n" || hdr.is_empty() {
+                        break;
+                    }
+                }
+
+                let body_val = if target.starts_with("/v1/operations/") {
+                    let mut b = sample_clone.clone();
+                    b["result"] = serde_json::json!({
+                        "summary": "spilled >4MiB",
+                        "output_artifact": "ev_big_rust_1",
+                        "artifacts": [{"reference": "ev_big_rust_1"}]
+                    });
+                    b
+                } else if target.contains("selector=%2Fstdout") && target.contains("cursor=p2") {
+                    serde_json::json!({
+                        "contract_version": sw_contract::CONTRACT_VERSION,
+                        "cursor": "dmn_r:1:13",
+                        "rows": [{"selector": "/stdout", "offset": 5000, "text": &full_stdout_srv[5000..]}]
+                    })
+                } else if target.contains("selector=%2Fstdout") {
+                    serde_json::json!({
+                        "contract_version": sw_contract::CONTRACT_VERSION,
+                        "cursor": "dmn_r:1:12",
+                        "rows": [{"selector": "/stdout", "offset": 0, "text": &full_stdout_srv[..5000]}],
+                        "omissions": {
+                            "continuation": "p2",
+                            "detail": "Parts of ev_big_rust_1 past the budget; read on from the continuation."
+                        }
+                    })
+                } else if target.contains("selector=%2Fstate") {
+                    serde_json::json!({
+                        "contract_version": sw_contract::CONTRACT_VERSION,
+                        "cursor": "dmn_r:1:14",
+                        "rows": [{"selector": "/state", "value": "running"}]
+                    })
+                } else {
+                    serde_json::json!({
+                        "contract_version": sw_contract::CONTRACT_VERSION,
+                        "cursor": "dmn_r:1:11",
+                        "coverage": [{"source": "evidence", "complete": false}],
+                        "omissions": {
+                            "bytes": 2000,
+                            "detail": "Inline evidence exceeded the 8192-byte budget (2000 bytes omitted)"
+                        },
+                        "rows": [
+                            {"selector": "/status", "value": 0},
+                            {"selector": "/stdout", "value": "X...[truncated]...Y"},
+                            {"selector": "/state", "value": "running"}
+                        ]
+                    })
+                };
+
+                let body = body_val.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let cfg = default_config(
+            sock.to_string_lossy().into_owned(),
+            store.to_string_lossy().into_owned(),
+            "test-client".into(),
+        );
+        let core = crate::Core::new(cfg).unwrap();
+
+        let hydrated = core.operation(op_id.clone()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&hydrated.body).unwrap();
+        assert_eq!(json["result"]["status"], 0);
+        assert_eq!(json["result"]["stdout"], full_stdout);
+        assert_eq!(json["result"]["summary"], "spilled >4MiB");
+        assert!(json["result"].get("output_artifact").is_none());
+        assert_eq!(json["result"]["_output"]["state"], "running");
+
+        let raw = core.operation_raw(op_id).unwrap();
+        let raw_json: serde_json::Value = serde_json::from_str(&raw.body).unwrap();
+        assert_eq!(raw_json["result"]["output_artifact"], "ev_big_rust_1");
+        assert!(raw_json["result"].get("stdout").is_none());
+
+        server.join().unwrap();
     }
 }

@@ -357,7 +357,7 @@ func TestDefaultMachineUsernameDoesNotGuessForOutOfTreeKinds(t *testing.T) {
 		"fly-sprites":    "sprite",
 		"blaxel":         "root",
 		"unikraft-cloud": "root",
-		"lima":           "dev",
+		"lima":           unknownMachineUsername,
 		"acme-cloud":     unknownMachineUsername,
 		"sw-kind-third":  unknownMachineUsername,
 	} {

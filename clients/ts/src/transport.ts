@@ -394,6 +394,32 @@ export interface BundleProtocol2TransportOptions {
 }
 
 /**
+ * Normalizes a Bundle Protocol 2 `host.view(view: "operation", operation: id)` response.
+ *
+ * `swd`'s `handle_view` returns a `ViewPage` (`{ view: "operation", rows: [operationRow] }`),
+ * whereas some unit-test mocks return the `SomewhereOperation` object directly. Unwrapping
+ * `rows[0]` ensures `getOperation` and `waitOperation` see identical shapes across HTTP and
+ * Bundle Protocol 2 stdio transports.
+ */
+function unwrapOperationViewResponse(res: unknown, opId: string): unknown {
+  if (res && typeof res === "object" && !Array.isArray(res)) {
+    const obj = res as Record<string, unknown>;
+    if (Array.isArray(obj.rows)) {
+      if (obj.rows.length === 0) {
+        throw new SomewhereClientError(
+          "SW_OPERATION_UNKNOWN",
+          `operation ${opId} was not returned by the operation View`,
+          { status: 404 },
+        );
+      }
+      return obj.rows[0] ?? {};
+    }
+    return obj;
+  }
+  return res ?? {};
+}
+
+/**
  * Confined Plane-2 transport speaking Bundle Protocol 2 `host.view` / `host.invoke` /
  * `host.events` over stdio JSON-RPC so bundles running under `bwrap --unshare-net`
  * never open sockets yet use the exact same `SomewhereClient` API.
@@ -435,10 +461,12 @@ export class BundleProtocol2Transport implements SomewhereTransport {
         const view = decodeURIComponent(pathname.slice("/v1/views/".length));
         const viewArgs: Record<string, string> = {};
         let cursor: string | undefined;
+        let operation: string | undefined;
         let rows: number | undefined;
         let bytes: number | undefined;
         for (const [k, v] of params.entries()) {
           if (k === "cursor") cursor = v;
+          else if (k === "operation") operation = v;
           else if (k === "rows") rows = Number(v);
           else if (k === "bytes") bytes = Number(v);
           else if (k !== "context") viewArgs[k] = v;
@@ -446,6 +474,7 @@ export class BundleProtocol2Transport implements SomewhereTransport {
         const rpcParams: Record<string, unknown> = {
           view,
           arguments: viewArgs,
+          ...(operation ? { operation } : {}),
           ...(cursor ? { cursor } : {}),
           ...(rows !== undefined && Number.isFinite(rows) ? { rows } : {}),
           ...(bytes !== undefined && Number.isFinite(bytes) ? { bytes } : {}),
@@ -478,15 +507,16 @@ export class BundleProtocol2Transport implements SomewhereTransport {
           "host.view",
           {
             view: "operation",
-            arguments: { operation: opId },
+            operation: opId,
             ...(ctx ? { context: ctx } : {}),
           },
           req.signal,
         );
+        const unwrapped = unwrapOperationViewResponse(res, opId);
         return {
           status: 200,
           headers: { "content-type": "application/json" },
-          body: JSON.stringify(res ?? {}),
+          body: JSON.stringify(unwrapped),
         };
       }
 

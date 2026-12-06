@@ -200,6 +200,127 @@ const RESULT_ENVELOPE_KEYS = new Set([
   RESULT_OUTPUT_KEY,
 ]);
 
+const EVIDENCE_READ_BUDGETS = [1 << 20, 2 << 10, 512] as const;
+const EVIDENCE_DEPTH_LIMIT = 128;
+const EVIDENCE_PAGE_LIMIT = 1 << 16;
+
+interface EvidenceRow {
+  selector?: string;
+  value?: unknown;
+  offset?: number;
+  text?: string;
+}
+
+interface EvidencePart {
+  row: EvidenceRow;
+  partial: boolean;
+}
+
+interface RawEvidencePage {
+  cursor?: string;
+  coverage?: Array<{ complete?: boolean; [key: string]: unknown }>;
+  rows?: EvidenceRow[];
+  omissions?: {
+    bytes?: number;
+    rows?: number;
+    continuation?: string;
+    detail?: string;
+    truncated?: boolean;
+    [key: string]: unknown;
+  };
+}
+
+function evidencePagedOnly(ref: string): string {
+  return `Parts of ${ref} past the budget; read on from the continuation.`;
+}
+
+function evidenceOwnRow(rowSelector: string, selector: string): boolean {
+  const normalized = selector === "/" ? "" : selector;
+  return rowSelector === normalized;
+}
+
+function evidenceNarrowable(value: unknown): boolean {
+  return typeof value === "string" || (typeof value === "object" && value !== null);
+}
+
+function evidenceIsPreview(partial: boolean, value: unknown): boolean {
+  if (typeof value === "object" && value !== null) {
+    return true;
+  }
+  return partial && typeof value === "string";
+}
+
+function evidenceIsArray(preview: unknown, tokens: string[]): boolean {
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i] !== String(i)) return false;
+  }
+  if (Array.isArray(preview)) return true;
+  const obj = asRecord(preview);
+  if (obj) {
+    for (const token of tokens) {
+      if (!(token in obj)) return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+function evidencePageIsPartial(ref: string, page: RawEvidencePage): boolean {
+  const omissions = page.omissions;
+  const continuation = typeof omissions?.continuation === "string" ? omissions.continuation : "";
+  const detail = typeof omissions?.detail === "string" ? omissions.detail : "";
+  if (continuation !== "") {
+    return detail !== evidencePagedOnly(ref);
+  }
+  const omittedBytes = typeof omissions?.bytes === "number" ? omissions.bytes : 0;
+  const omittedRows = typeof omissions?.rows === "number" ? omissions.rows : 0;
+  if (omittedBytes > 0 || omittedRows > 0 || detail !== "" || omissions?.truncated === true) {
+    return true;
+  }
+  if (Array.isArray(page.coverage)) {
+    for (const entry of page.coverage) {
+      if (entry && entry.complete === false) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function assembleEvidenceChunks(
+  parts: EvidencePart[],
+): { ok: true; text: string } | { ok: false } {
+  const chunks: Array<{ offset: number; text: string }> = [];
+  let numbered = 0;
+  for (const part of parts) {
+    if (typeof part.row.text !== "string") return { ok: false };
+    const hasOffset = typeof part.row.offset === "number" && Number.isFinite(part.row.offset);
+    if (hasOffset) numbered += 1;
+    chunks.push({
+      offset: hasOffset ? part.row.offset! : chunks.length,
+      text: part.row.text,
+    });
+  }
+  chunks.sort((a, b) => a.offset - b.offset);
+  let byteOffset = 0;
+  let out = "";
+  for (const ch of chunks) {
+    if (numbered === chunks.length && ch.offset !== byteOffset) {
+      return { ok: false };
+    }
+    out += ch.text;
+    byteOffset += Buffer.byteLength(ch.text, "utf8");
+  }
+  return { ok: true, text: out };
+}
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (err instanceof SomewhereClientError && err.code === "SW_REQUEST_ABORTED") return true;
+  if (err instanceof Error && err.name === "AbortError") return true;
+  return false;
+}
+
 function unescapeJsonPointerToken(token: string): string {
   return token.replaceAll("~1", "/").replaceAll("~0", "~");
 }
@@ -658,65 +779,212 @@ export class SomewhereClient {
     return digest;
   }
 
-  private operationPath(id: string, opts?: GetOperationOptions): string {
-    const base = `/v1/operations/${encodeURIComponent(id)}`;
+  private withHydrateQuery(basePath: string, opts?: GetOperationOptions): string {
     if (opts?.rawResults) {
-      return base;
+      return basePath;
     }
     const maxBytes = opts?.hydrateMaxBytes ?? DEFAULT_HYDRATE_MAX_BYTES;
     if (Number.isFinite(maxBytes) && maxBytes >= 0) {
-      return `${base}?hydrate_max_bytes=${Math.floor(maxBytes)}`;
+      const sep = basePath.includes("?") ? "&" : "?";
+      return `${basePath}${sep}hydrate_max_bytes=${Math.floor(maxBytes)}`;
     }
-    return base;
+    return basePath;
+  }
+
+  private operationPath(id: string, opts?: GetOperationOptions): string {
+    return this.withHydrateQuery(`/v1/operations/${encodeURIComponent(id)}`, opts);
+  }
+
+  private async readEvidenceParts(
+    ref: string,
+    selector: string,
+    budget: number,
+    opts?: CallOptions,
+  ): Promise<{ parts: EvidencePart[]; truncated: boolean }> {
+    const normalizedSelector = selector || "/";
+    const ctx = this.resolveContext(opts?.context);
+    const parts: EvidencePart[] = [];
+    let continuation = "";
+
+    for (let pageIdx = 0; pageIdx < EVIDENCE_PAGE_LIMIT; pageIdx++) {
+      if (opts?.signal?.aborted) {
+        throw new SomewhereClientError(
+          "SW_REQUEST_ABORTED",
+          `reading evidence ${ref} at ${normalizedSelector} was cancelled`,
+        );
+      }
+      const qs = new URLSearchParams({
+        rows: "1000",
+        bytes: String(budget),
+        ref,
+        selector: normalizedSelector,
+      });
+      if (ctx !== DEFAULT_CONTEXT) {
+        qs.set("context", ctx);
+      }
+      if (continuation) {
+        qs.set("cursor", continuation);
+      }
+
+      const page = await this.jsonRequest<RawEvidencePage>(
+        "GET",
+        `/v1/views/evidence?${qs.toString()}`,
+        undefined,
+        opts,
+      );
+      const partial = evidencePageIsPartial(ref, page);
+      const batch = page.rows ?? [];
+      for (const row of batch) {
+        parts.push({ row, partial });
+      }
+      const next = typeof page.omissions?.continuation === "string" ? page.omissions.continuation : "";
+      if (!next) {
+        return { parts, truncated: false };
+      }
+      if (batch.length === 0 || next === continuation) {
+        return { parts, truncated: true };
+      }
+      continuation = next;
+    }
+
+    return { parts, truncated: true };
+  }
+
+  private async readEvidenceValue(
+    ref: string,
+    selector: string,
+    preview: unknown,
+    depth: number,
+    opts?: CallOptions,
+  ): Promise<{ ok: true; value: unknown } | { ok: false }> {
+    if (depth > EVIDENCE_DEPTH_LIMIT) {
+      return { ok: false };
+    }
+    for (const budget of EVIDENCE_READ_BUDGETS) {
+      const { parts, truncated } = await this.readEvidenceParts(ref, selector, budget, opts);
+      if (truncated) {
+        return { ok: false };
+      }
+      if (parts.length === 0) {
+        if (Array.isArray(preview) && preview.length === 0) {
+          return { ok: true, value: [] };
+        }
+        const rec = asRecord(preview);
+        if (rec && Object.keys(rec).length === 0) {
+          return { ok: true, value: {} };
+        }
+        return { ok: false };
+      }
+      if (typeof parts[0]!.row.text === "string") {
+        for (const part of parts) {
+          if (
+            typeof part.row.text !== "string" ||
+            (part.row.selector !== undefined && !evidenceOwnRow(part.row.selector, selector))
+          ) {
+            return { ok: false };
+          }
+        }
+        const assembled = assembleEvidenceChunks(parts);
+        if (!assembled.ok) return { ok: false };
+        return { ok: true, value: assembled.text };
+      }
+      if (
+        parts.length === 1 &&
+        evidenceOwnRow(typeof parts[0]!.row.selector === "string" ? parts[0]!.row.selector : "", selector)
+      ) {
+        const val = parts[0]!.row.value;
+        if (val === undefined) return { ok: false };
+        if (!evidenceIsPreview(parts[0]!.partial, val)) {
+          return { ok: true, value: val };
+        }
+        continue;
+      }
+
+      const prefix = selector === "/" ? "/" : `${selector}/`;
+      const tokens: string[] = [];
+      const values: unknown[] = [];
+      for (const part of parts) {
+        const sel = typeof part.row.selector === "string" ? part.row.selector : "";
+        if (!sel.startsWith(prefix)) return { ok: false };
+        const token = sel.slice(prefix.length);
+        if (token.includes("/") || typeof part.row.text === "string" || part.row.value === undefined) {
+          return { ok: false };
+        }
+        let val: unknown = part.row.value;
+        if (part.partial && evidenceNarrowable(val)) {
+          const whole = await this.readEvidenceValue(ref, sel, val, depth + 1, opts);
+          if (!whole.ok) return { ok: false };
+          val = whole.value;
+        }
+        tokens.push(token);
+        values.push(val);
+      }
+      if (evidenceIsArray(preview, tokens)) {
+        return { ok: true, value: values };
+      }
+      const obj: Record<string, unknown> = {};
+      for (let i = 0; i < tokens.length; i++) {
+        obj[unescapeJsonPointerToken(tokens[i]!)] = values[i];
+      }
+      return { ok: true, value: obj };
+    }
+    return { ok: false };
   }
 
   private async readEvidenceObject(
     ref: string,
     opts?: CallOptions,
   ): Promise<Record<string, unknown> | undefined> {
-    const page = await this.viewPage<{
-      selector?: string;
-      value?: unknown;
-      offset?: number;
-      text?: string;
-    }>("evidence", { ref, selector: "/" }, opts);
-
-    const out: Record<string, unknown> = {};
-    let hasMember = false;
-    let rootValue: Record<string, unknown> | undefined;
-    const chunks: Array<{ offset: number; text: string }> = [];
-
-    for (const row of page.rows) {
-      if (typeof row.text === "string") {
-        chunks.push({ offset: row.offset ?? 0, text: row.text });
-        continue;
-      }
-      const sel = typeof row.selector === "string" ? row.selector : "";
-      if ((sel === "" || sel === "/") && row.value !== undefined) {
-        const rec = asRecord(row.value);
-        if (rec) rootValue = rec;
-        continue;
-      }
-      if (sel.startsWith("/")) {
-        const token = sel.slice(1);
-        if (token.length > 0 && !token.includes("/") && row.value !== undefined) {
-          out[unescapeJsonPointerToken(token)] = row.value;
-          hasMember = true;
-        }
-      }
+    const { parts, truncated } = await this.readEvidenceParts(
+      ref,
+      "/",
+      EVIDENCE_READ_BUDGETS[0],
+      opts,
+    );
+    if (truncated || parts.length === 0) {
+      return undefined;
     }
 
-    if (hasMember) return out;
-    if (rootValue) return rootValue;
-    if (chunks.length > 0) {
-      chunks.sort((a, b) => a.offset - b.offset);
+    if (parts.every((p) => typeof p.row.text === "string")) {
+      const assembled = assembleEvidenceChunks(parts);
+      if (!assembled.ok) return undefined;
       try {
-        return asRecord(JSON.parse(chunks.map((c) => c.text).join("")));
+        return asRecord(JSON.parse(assembled.text));
       } catch {
         return undefined;
       }
     }
-    return undefined;
+
+    if (parts.length === 1) {
+      const sel = typeof parts[0]!.row.selector === "string" ? parts[0]!.row.selector : "";
+      if ((sel === "" || sel === "/") && parts[0]!.row.value !== undefined) {
+        if (parts[0]!.partial) {
+          return undefined;
+        }
+        return asRecord(parts[0]!.row.value);
+      }
+    }
+
+    const out: Record<string, unknown> = {};
+    let hasMember = false;
+    for (const part of parts) {
+      const sel = typeof part.row.selector === "string" ? part.row.selector : "";
+      if (!sel.startsWith("/")) continue;
+      const token = sel.slice(1);
+      if (token.length === 0 || token.includes("/") || part.row.value === undefined) continue;
+      let val: unknown = part.row.value;
+      if (part.partial && evidenceNarrowable(val)) {
+        const whole = await this.readEvidenceValue(ref, sel, val, 1, opts);
+        if (!whole.ok) {
+          return undefined;
+        }
+        val = whole.value;
+      }
+      out[unescapeJsonPointerToken(token)] = val;
+      hasMember = true;
+    }
+
+    return hasMember ? out : undefined;
   }
 
   private async hydrateOperationOutput(
@@ -742,7 +1010,10 @@ export class SomewhereClient {
         ...op,
         result: mergeSpilledOutput(op.result, output),
       };
-    } catch {
+    } catch (err) {
+      if (isAbortError(err, opts?.signal)) {
+        throw err;
+      }
       return op;
     }
   }
@@ -847,7 +1118,12 @@ export class SomewhereClient {
       intent.context = ctx;
     }
 
-    let op = await this.jsonRequest<SomewhereOperation>("POST", "/v1/intents", intent, opts);
+    let op = await this.jsonRequest<SomewhereOperation>(
+      "POST",
+      this.withHydrateQuery("/v1/intents", opts),
+      intent,
+      opts,
+    );
     opts?.onProgress?.(op);
     op = await this.waitOperation(op, { ...opts, capability });
 

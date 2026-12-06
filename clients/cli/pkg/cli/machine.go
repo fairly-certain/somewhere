@@ -438,8 +438,11 @@ const unknownMachineUsername = "-"
 // other kind answers unknownMachineUsername.
 func defaultMachineUsername(provider string) string {
 	switch provider {
-	case "", "firecracker", "apple", "exe", "gcp", "lima":
+	case "", "firecracker", "apple", "exe", "gcp":
 		return "dev"
+	case "lima":
+		// Lima VMs use the host user or template-defined user rather than "dev".
+		return unknownMachineUsername
 	case "boat", "e2b", "instabox":
 		return "user"
 	case "daytona":

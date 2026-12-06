@@ -23,6 +23,7 @@ mod fleet_convergence_types;
 pub mod http;
 mod intent_support;
 pub mod intents;
+mod operation_hydrate;
 pub mod operations;
 pub mod output;
 pub mod preview;

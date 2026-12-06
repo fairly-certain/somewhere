@@ -262,9 +262,44 @@ func UpsertInstanceWithConfig(path, instanceID, kind string, explicitConfig map[
 	return added, err
 }
 
+// findProviderOwnerContext returns the name of any context other than excludeCtx whose
+// contexts.<ctx>.providers sequence already lists instanceID, or "" if none does.
+func findProviderOwnerContext(root *yaml.Node, instanceID, excludeCtx string) string {
+	if root == nil || root.Kind != yaml.MappingNode || instanceID == "" {
+		return ""
+	}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value != "contexts" || root.Content[i+1].Kind != yaml.MappingNode {
+			continue
+		}
+		contexts := root.Content[i+1]
+		for j := 0; j+1 < len(contexts.Content); j += 2 {
+			otherCtx := contexts.Content[j].Value
+			if otherCtx == excludeCtx || contexts.Content[j+1].Kind != yaml.MappingNode {
+				continue
+			}
+			ctxMap := contexts.Content[j+1]
+			for k := 0; k+1 < len(ctxMap.Content); k += 2 {
+				if ctxMap.Content[k].Value != "providers" || ctxMap.Content[k+1].Kind != yaml.SequenceNode {
+					continue
+				}
+				for _, item := range ctxMap.Content[k+1].Content {
+					if item.Kind == yaml.ScalarNode && strings.TrimSpace(item.Value) == instanceID {
+						return otherCtx
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
 // UpsertGCPProviderSetup atomically updates both the optional gcp compute instance and
 // contexts.<contextName>.integrations.{gcp_account,gcp_config_dir} inside a single locked
 // config.Edit transaction so an interrupted setup never pairs a new project with an old pin.
+// Non-default contexts always bind the registered instance in contexts.<contextName>.providers
+// so swd routes the instance to that context's isolated bundle session; cross-context instance
+// collisions are refused with SW_PROVIDER_INSTANCE_CONFLICT.
 func UpsertGCPProviderSetup(path, contextName, gcpAccount, gcpConfigDir, instanceID, project, zone string) error {
 	ctxName := strings.TrimSpace(contextName)
 	if !ValidContextName(ctxName) {
@@ -281,18 +316,26 @@ func UpsertGCPProviderSetup(path, contextName, gcpAccount, gcpConfigDir, instanc
 	err := Edit(path, func(root *yaml.Node) error {
 		changed := false
 		registeredInstance := ""
-		if strings.TrimSpace(project) != "" && strings.TrimSpace(instanceID) != "" {
+		trimmedInst := strings.TrimSpace(instanceID)
+		trimmedProj := strings.TrimSpace(project)
+		if trimmedProj != "" && trimmedInst != "" {
+			if otherCtx := findProviderOwnerContext(root, trimmedInst, ctxName); otherCtx != "" {
+				return clierror.New(
+					"SW_PROVIDER_INSTANCE_CONFLICT",
+					fmt.Sprintf("instance %q is already owned by context %q", trimmedInst, otherCtx),
+				).WithHint("Pass --instance <id> to register GCP under a distinct instance ID.")
+			}
 			instCfg := map[string]string{
-				"project": strings.TrimSpace(project),
+				"project": trimmedProj,
 				"zone":    strings.TrimSpace(zone),
 			}
 			added := false
-			if err := upsertInstanceInRoot(path, root, strings.TrimSpace(instanceID), "gcp", instCfg, instCfg, &added); err != nil && !errors.Is(err, errNoOpEdit) {
+			if err := upsertInstanceInRoot(path, root, trimmedInst, "gcp", instCfg, instCfg, &added); err != nil && !errors.Is(err, errNoOpEdit) {
 				return err
 			} else if err == nil {
 				changed = true
 			}
-			registeredInstance = strings.TrimSpace(instanceID)
+			registeredInstance = trimmedInst
 		}
 		contextsNode := mappingValue(root, "contexts")
 		ctxNode := mappingValue(contextsNode, ctxName)
@@ -304,22 +347,50 @@ func UpsertGCPProviderSetup(path, contextName, gcpAccount, gcpConfigDir, instanc
 			changed = true
 		}
 		if registeredInstance != "" {
+			var providersSeq *yaml.Node
 			for i := 0; i+1 < len(ctxNode.Content); i += 2 {
-				if ctxNode.Content[i].Value == "providers" && ctxNode.Content[i+1].Kind == yaml.SequenceNode && len(ctxNode.Content[i+1].Content) > 0 {
-					seq := ctxNode.Content[i+1]
+				if ctxNode.Content[i].Value == "providers" && ctxNode.Content[i+1].Kind == yaml.SequenceNode {
+					providersSeq = ctxNode.Content[i+1]
+					break
+				}
+			}
+			if ctxName != "default" {
+				if providersSeq == nil {
+					providersSeq = &yaml.Node{
+						Kind: yaml.SequenceNode,
+						Tag:  "!!seq",
+						Content: []*yaml.Node{
+							{Kind: yaml.ScalarNode, Tag: "!!str", Value: registeredInstance},
+						},
+					}
+					setMappingValue(ctxNode, "providers", providersSeq)
+					changed = true
+				} else {
 					found := false
-					for _, item := range seq.Content {
-						if item.Kind == yaml.ScalarNode && item.Value == registeredInstance {
+					for _, item := range providersSeq.Content {
+						if item.Kind == yaml.ScalarNode && strings.TrimSpace(item.Value) == registeredInstance {
 							found = true
 							break
 						}
 					}
 					if !found {
-						seq.Style = 0
-						seq.Content = append(seq.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: registeredInstance})
+						providersSeq.Style = 0
+						providersSeq.Content = append(providersSeq.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: registeredInstance})
 						changed = true
 					}
-					break
+				}
+			} else if providersSeq != nil && len(providersSeq.Content) > 0 {
+				found := false
+				for _, item := range providersSeq.Content {
+					if item.Kind == yaml.ScalarNode && strings.TrimSpace(item.Value) == registeredInstance {
+						found = true
+						break
+					}
+				}
+				if !found {
+					providersSeq.Style = 0
+					providersSeq.Content = append(providersSeq.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: registeredInstance})
+					changed = true
 				}
 			}
 		}

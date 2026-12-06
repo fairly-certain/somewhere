@@ -123,11 +123,14 @@ func TestProviderSetupGCPFullFlowAndIsolation(t *testing.T) {
 	if personalCtx.Integrations.GCPConfigDir != "~/.local/state/somewhere/contexts/personal/cli/gcloud" {
 		t.Fatalf("gcp_config_dir = %q", personalCtx.Integrations.GCPConfigDir)
 	}
-	// Non-default contexts register their isolated gcp-<context> instance directly now that
-	// swd isolates provider bundles per (bundle_id, ContextId).
+	// Non-default contexts register their isolated gcp-<context> instance directly AND bind it
+	// under contexts.<ctx>.providers so swd routes it to that context's bundle session.
 	personalInstKind, found, err := config.InstanceKind(cfgPath, "gcp-personal")
 	if err != nil || !found || personalInstKind != "gcp" {
 		t.Fatalf("expected gcp-personal instance of kind gcp, got found=%v kind=%q err=%v", found, personalInstKind, err)
+	}
+	if !slices.Equal(personalCtx.Providers, []string{"gcp-personal"}) {
+		t.Fatalf("expected fresh non-default context providers=[gcp-personal], got %v", personalCtx.Providers)
 	}
 
 	// Non-default `work` context with an explicit providers allowlist registers `gcp-work`
@@ -440,5 +443,115 @@ func TestProviderSetupCatalogIncludesNewProvidersAndNovitaNote(t *testing.T) {
 	}
 	if !strings.Contains(e2b.Summary, "Novita") || !strings.Contains(e2b.Summary, "SW_E2B_API_BASE") {
 		t.Errorf("e2b summary should mention Novita Sandbox and SW_E2B_API_BASE, got %q", e2b.Summary)
+	}
+}
+
+func TestProviderSetupGCPBindsFreshContextProvidersAndRejectsCollisions(t *testing.T) {
+	home := t.TempDir()
+	cfgPath := filepath.Join(home, ".config", "somewhere", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	env := providerSetupEnv{
+		homeDir: func() (string, error) { return home, nil },
+		lookPath: func(name string) (string, error) {
+			if name == "gcloud" {
+				return "/usr/bin/gcloud", nil
+			}
+			return "", errors.New("missing")
+		},
+		stat:      os.Stat,
+		mkdirAll:  os.MkdirAll,
+		getenv:    func(string) string { return "" },
+		canPrompt: func() bool { return true },
+		run: func(_ context.Context, cmd runner.Command) (runner.Result, error) {
+			joined := strings.Join(cmd.Args, " ")
+			switch {
+			case strings.HasPrefix(joined, "auth list"):
+				return runner.Result{Stdout: []byte("dev@example.com\n")}, nil
+			case strings.HasPrefix(joined, "auth print-access-token"):
+				return runner.Result{Stdout: []byte("ya29.tok\n")}, nil
+			case strings.HasPrefix(joined, "projects describe"):
+				return runner.Result{Stdout: []byte("ok\n")}, nil
+			case strings.HasPrefix(joined, "services list"):
+				return runner.Result{Stdout: []byte("compute.googleapis.com\n")}, nil
+			default:
+				return runner.Result{}, nil
+			}
+		},
+	}
+
+	// (a) Fresh `work` context with NO pre-existing contexts.work section writes contexts.work.providers = ["gcp-work"].
+	freshWorkPath := filepath.Join(home, ".config", "somewhere", "fresh-work.toml")
+	workRes, err := runProviderSetupGCP(context.Background(), providerSetupGCPRequest{
+		contextName: "work",
+		project:     "work-proj-1",
+		zone:        "europe-west1-b",
+		account:     "dev@example.com",
+		headless:    true,
+		configPath:  freshWorkPath,
+	}, env, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("fresh work setup failed: %v", err)
+	}
+	if workRes.Instance != "gcp-work" {
+		t.Fatalf("expected gcp-work, got %q", workRes.Instance)
+	}
+	workLoaded, err := config.Load(config.Options{ExplicitPath: freshWorkPath, HomeDir: home})
+	if err != nil {
+		t.Fatalf("load fresh-work.toml: %v", err)
+	}
+	if !slices.Equal(workLoaded.Contexts["work"].Providers, []string{"gcp-work"}) {
+		t.Fatalf("expected contexts.work.providers=[gcp-work], got %v", workLoaded.Contexts["work"].Providers)
+	}
+
+	// Empty providers = [] on a non-default context is also populated with the registered instance.
+	emptyProvPath := filepath.Join(home, ".config", "somewhere", "empty-prov.toml")
+	if err := os.WriteFile(emptyProvPath, []byte("[contexts.staging]\nproviders = []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.UpsertGCPProviderSetup(emptyProvPath, "staging", "dev@example.com", "~/.local/state/somewhere/contexts/staging/cli/gcloud", "gcp-staging", "staging-proj", "us-central1-a"); err != nil {
+		t.Fatalf("empty providers upsert failed: %v", err)
+	}
+	emptyLoaded, err := config.Load(config.Options{ExplicitPath: emptyProvPath, HomeDir: home})
+	if err != nil {
+		t.Fatalf("load empty-prov.toml: %v", err)
+	}
+	if !slices.Equal(emptyLoaded.Contexts["staging"].Providers, []string{"gcp-staging"}) {
+		t.Fatalf("expected contexts.staging.providers=[gcp-staging], got %v", emptyLoaded.Contexts["staging"].Providers)
+	}
+
+	// (b) Cross-context instance collision: `personal` owns `gcp-personal`; setting up `work`
+	// with `--instance gcp-personal` refuses with SW_PROVIDER_INSTANCE_CONFLICT without modifying
+	// `gcp-personal`'s project.
+	if err := config.UpsertGCPProviderSetup(cfgPath, "personal", "personal@example.com", "~/.local/state/somewhere/contexts/personal/cli/gcloud", "gcp-personal", "personal-proj-keep", "europe-west1-b"); err != nil {
+		t.Fatalf("seed personal context: %v", err)
+	}
+	_, err = runProviderSetupGCP(context.Background(), providerSetupGCPRequest{
+		contextName: "work",
+		instanceID:  "gcp-personal",
+		project:     "work-proj-overwrite",
+		zone:        "us-east1-b",
+		account:     "dev@example.com",
+		headless:    true,
+		configPath:  cfgPath,
+	}, env, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
+	var ce *clierror.Error
+	if !errors.As(err, &ce) || ce.Code != "SW_PROVIDER_INSTANCE_CONFLICT" {
+		t.Fatalf("expected SW_PROVIDER_INSTANCE_CONFLICT from runProviderSetupGCP, got: %v", err)
+	}
+	// Also verify the atomic config.UpsertGCPProviderSetup guard directly.
+	err = config.UpsertGCPProviderSetup(cfgPath, "work", "dev@example.com", "~/.local/state/somewhere/contexts/work/cli/gcloud", "gcp-personal", "work-proj-overwrite", "us-east1-b")
+	if !errors.As(err, &ce) || ce.Code != "SW_PROVIDER_INSTANCE_CONFLICT" {
+		t.Fatalf("expected SW_PROVIDER_INSTANCE_CONFLICT from UpsertGCPProviderSetup, got: %v", err)
+	}
+	// Confirm gcp-personal's project was NOT modified.
+	kind, vals, found, instErr := config.InstanceConfigValues(cfgPath, "gcp-personal")
+	if instErr != nil || !found || kind != "gcp" {
+		t.Fatalf("expected gcp-personal to remain intact, got found=%v kind=%q err=%v", found, kind, instErr)
+	}
+	if vals["project"] != "personal-proj-keep" {
+		t.Fatalf("gcp-personal project was mutated to %q, want personal-proj-keep", vals["project"])
 	}
 }

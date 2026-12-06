@@ -678,7 +678,7 @@ func (c daemonClient) submit(ctx context.Context, in contract.Intent) (contract.
 		return contract.Operation{}, false, err
 	}
 	var op contract.Operation
-	status, err := c.do(ctx, http.MethodPost, "/v1/intents", body, &op)
+	status, err := c.do(ctx, http.MethodPost, c.withHydrateQuery("/v1/intents"), body, &op)
 	if err != nil {
 		return contract.Operation{}, false, err
 	}
@@ -689,7 +689,7 @@ func (c daemonClient) submit(ctx context.Context, in contract.Intent) (contract.
 // daemon, and false when the daemon knows no such key.
 func (c daemonClient) lookup(ctx context.Context, key string) (contract.Operation, bool, error) {
 	var op contract.Operation
-	_, err := c.do(ctx, http.MethodGet, "/v1/intents/"+url.PathEscape(key), nil, &op)
+	_, err := c.do(ctx, http.MethodGet, c.withHydrateQuery("/v1/intents/"+url.PathEscape(key)), nil, &op)
 	var refused *daemonRefusal
 	if errors.As(err, &refused) && refused.status == http.StatusNotFound {
 		return contract.Operation{}, false, nil

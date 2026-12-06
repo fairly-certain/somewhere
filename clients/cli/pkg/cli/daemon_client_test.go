@@ -1056,12 +1056,36 @@ func TestOperationHydrateMaxBytesAndFallback(t *testing.T) {
 	var (
 		mu             sync.Mutex
 		opQueries      []string
+		submitQueries  []string
+		lookupQueries  []string
 		evidenceReads  int
 		oversizeOutput bool
 	)
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/intents":
+			mu.Lock()
+			submitQueries = append(submitQueries, r.URL.RawQuery)
+			mu.Unlock()
+			result := map[string]any{"summary": "done", "stdout": "from-submit"}
+			_ = json.NewEncoder(w).Encode(contract.Operation{
+				ID:         "op_hyd_1",
+				Capability: "machine.exec.v1",
+				State:      contract.OperationStateSucceeded,
+				Result:     &result,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/intents/key_hyd_1":
+			mu.Lock()
+			lookupQueries = append(lookupQueries, r.URL.RawQuery)
+			mu.Unlock()
+			result := map[string]any{"summary": "done", "stdout": "from-lookup"}
+			_ = json.NewEncoder(w).Encode(contract.Operation{
+				ID:         "op_hyd_1",
+				Capability: "machine.exec.v1",
+				State:      contract.OperationStateSucceeded,
+				Result:     &result,
+			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/operations/op_hyd_1":
 			mu.Lock()
 			opQueries = append(opQueries, r.URL.RawQuery)
@@ -1171,6 +1195,28 @@ func TestOperationHydrateMaxBytesAndFallback(t *testing.T) {
 	}
 	if evidenceReads != 1 {
 		t.Fatalf("expected 1 evidence read on >4MiB fallback, got %d", evidenceReads)
+	}
+	mu.Unlock()
+
+	// (d) POST /v1/intents and GET /v1/intents/{key} also pass hydrate_max_bytes=4194304 when !rawResults and omit it when rawResults.
+	if _, _, err := client.submit(context.Background(), contract.Intent{Key: "key_hyd_1", Capability: "machine.exec.v1"}); err != nil {
+		t.Fatalf("submit() failed: %v", err)
+	}
+	if _, _, err := client.withRawResults().submit(context.Background(), contract.Intent{Key: "key_hyd_1", Capability: "machine.exec.v1"}); err != nil {
+		t.Fatalf("withRawResults().submit() failed: %v", err)
+	}
+	if _, ok, err := client.lookup(context.Background(), "key_hyd_1"); err != nil || !ok {
+		t.Fatalf("lookup() failed: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := client.withRawResults().lookup(context.Background(), "key_hyd_1"); err != nil || !ok {
+		t.Fatalf("withRawResults().lookup() failed: ok=%v err=%v", ok, err)
+	}
+	mu.Lock()
+	if len(submitQueries) != 2 || submitQueries[0] != "hydrate_max_bytes=4194304" || submitQueries[1] != "" {
+		t.Fatalf("submit queries = %v, want [hydrate_max_bytes=4194304 \"\"]", submitQueries)
+	}
+	if len(lookupQueries) != 2 || lookupQueries[0] != "hydrate_max_bytes=4194304" || lookupQueries[1] != "" {
+		t.Fatalf("lookup queries = %v, want [hydrate_max_bytes=4194304 \"\"]", lookupQueries)
 	}
 	mu.Unlock()
 }

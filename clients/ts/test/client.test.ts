@@ -202,7 +202,7 @@ describe("@somewhere/client Context-aware dual transport (Unix socket + Bundle P
       const op = await ctxClient.answerOperation("op_wait_1", { approved: true }, { ask: "confirm-deploy" });
       expect(op.state).toBe("succeeded");
 
-      const intentReq = recorded.find((r) => r.url === "/v1/intents");
+      const intentReq = recorded.find((r) => r.url === "/v1/intents?hydrate_max_bytes=4194304");
       expect(intentReq?.ctxHeader).toBe("acme");
       expect(intentReq?.body?.context).toBe("acme");
       expect(intentReq?.body?.contract_version).toBe(CONTRACT_VERSION);
@@ -1578,6 +1578,276 @@ describe("@somewhere/client perceived latency, coyote time, and graceful degrada
         "/v1/operations/op_wait_hyd?hydrate_max_bytes=4194304",
       ]);
       expect(evidenceReads).toBe(1);
+    } finally {
+      await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("readEvidenceObject re-reads shortened >8KiB members cleanly, leaves output_artifact intact on unresolved truncation, and propagates AbortSignal", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "forge-client-ev-preview-"));
+    const fullStdout = "A".repeat(6000) + "B".repeat(6000); // 12 KiB (> 8 KiB preview cap)
+    const previewStdout = `${"A".repeat(4000)}[truncated; 4000 bytes omitted]${"B".repeat(4000)}`;
+    let failContinuation = false;
+    let abortOnEvidence: AbortController | undefined;
+    const seenSelectors: string[] = [];
+
+    const srv = await startTestUnixServer(dir, (req, res) => {
+      const fullUrl = req.url ?? "";
+      const [path, rawQuery = ""] = fullUrl.split("?", 2);
+      const params = new URLSearchParams(rawQuery);
+      res.writeHead(200, { "content-type": "application/json" });
+
+      if (path === "/v1/operations/op_big_ev") {
+        res.end(
+          JSON.stringify({
+            id: "op_big_ev",
+            state: "succeeded",
+            capability: "machine.exec.v1",
+            result: {
+              summary: "spilled >4MiB",
+              output_artifact: "ev_large_1",
+              artifacts: [{ reference: "ev_large_1" }],
+            },
+          }),
+        );
+        return;
+      }
+
+      if (path === "/v1/views/evidence") {
+        const selector = params.get("selector") ?? "/";
+        const cursor = params.get("cursor") ?? "";
+        seenSelectors.push(`${selector}${cursor ? `@${cursor}` : ""}`);
+
+        if (abortOnEvidence) {
+          abortOnEvidence.abort();
+          // Delay response slightly so client abort fires before server finishes.
+          setTimeout(() => {
+            if (!res.writableEnded) res.end(JSON.stringify({ rows: [] }));
+          }, 50);
+          return;
+        }
+
+        if (selector === "/") {
+          res.end(
+            JSON.stringify({
+              cursor: "dmn_ev:1:20",
+              coverage: [{ source: "evidence", complete: false }],
+              omissions: {
+                bytes: 4000,
+                detail:
+                  "Inline evidence exceeded the 8192-byte budget (4000 bytes omitted); read sw://evidence/ev_large_1?selector=/stdout for chunked output.",
+              },
+              rows: [
+                { selector: "/status", value: 0 },
+                { selector: "/stdout", value: previewStdout },
+                { selector: "/stderr", value: "" },
+              ],
+            }),
+          );
+          return;
+        }
+
+        if (selector === "/stdout") {
+          if (failContinuation) {
+            // Return an unresolved continuation with empty rows on page 2.
+            if (!cursor) {
+              res.end(
+                JSON.stringify({
+                  cursor: "dmn_ev:1:21",
+                  rows: [{ selector: "/stdout", offset: 0, text: fullStdout.slice(0, 6000) }],
+                  omissions: {
+                    continuation: "page-2",
+                    detail: "Parts of ev_large_1 past the budget; read on from the continuation.",
+                  },
+                }),
+              );
+              return;
+            }
+            res.end(
+              JSON.stringify({
+                cursor: "dmn_ev:1:22",
+                rows: [],
+                omissions: {
+                  continuation: "page-2",
+                  detail: "Parts of ev_large_1 past the budget; read on from the continuation.",
+                },
+              }),
+            );
+            return;
+          }
+
+          if (!cursor) {
+            res.end(
+              JSON.stringify({
+                cursor: "dmn_ev:1:21",
+                rows: [{ selector: "/stdout", offset: 0, text: fullStdout.slice(0, 6000) }],
+                omissions: {
+                  continuation: "stdout-p2",
+                  detail: "Parts of ev_large_1 past the budget; read on from the continuation.",
+                },
+              }),
+            );
+            return;
+          }
+          res.end(
+            JSON.stringify({
+              cursor: "dmn_ev:1:22",
+              rows: [{ selector: "/stdout", offset: 6000, text: fullStdout.slice(6000) }],
+            }),
+          );
+          return;
+        }
+
+        if (selector === "/stderr") {
+          res.end(
+            JSON.stringify({
+              cursor: "dmn_ev:1:23",
+              rows: [{ selector: "/stderr", value: "" }],
+            }),
+          );
+          return;
+        }
+      }
+
+      res.end("{}");
+    });
+
+    try {
+      const client = new SomewhereClient({ socketPath: srv.socketPath });
+
+      // (a) Shortened >8KiB preview at "/" re-reads "/stdout" across continuation pages -> full 12 KiB output!
+      const hydrated = await client.getOperation("op_big_ev");
+      expect(hydrated.result?.stdout).toBe(fullStdout);
+      expect(hydrated.result?.status).toBe(0);
+      expect(hydrated.result?.output_artifact).toBeUndefined();
+      expect(seenSelectors).toContain("/stdout");
+      expect(seenSelectors).toContain("/stdout@stdout-p2");
+
+      // (b) When continuation remains truncated, output_artifact stays intact and preview is NOT merged.
+      failContinuation = true;
+      const intact = await client.getOperation("op_big_ev");
+      expect(intact.result?.output_artifact).toBe("ev_large_1");
+      expect(intact.result?.stdout).toBeUndefined();
+
+      // (c) AbortSignal cancellation during evidence hydration re-throws instead of swallowing.
+      failContinuation = false;
+      const ac = new AbortController();
+      abortOnEvidence = ac;
+      await expect(client.getOperation("op_big_ev", { signal: ac.signal })).rejects.toMatchObject({
+        code: "SW_REQUEST_ABORTED",
+      });
+    } finally {
+      await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("getOperation and waitOperation work over Bundle Protocol 2 with top-level operation field and ViewPage unwrapping", async () => {
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let opPollCount = 0;
+
+    const client = new SomewhereClient({
+      context: "work-ctx",
+      bundleRpc: async (method, params) => {
+        rpcCalls.push({ method, params });
+        if (method === "host.view" && params.view === "operation") {
+          // Protocol 2 host.view MUST pass top-level `operation` (NOT `arguments.operation`).
+          expect(params.operation).toBe("op_p2_1");
+          expect(params.arguments).toBeUndefined();
+          opPollCount += 1;
+          return {
+            view: "operation",
+            cursor: `dmn_p2:1:${10 + opPollCount}`,
+            rows: [
+              {
+                id: "op_p2_1",
+                capability: "machine.exec.v1",
+                state: opPollCount < 2 ? "running" : "succeeded",
+                result:
+                  opPollCount < 2
+                    ? undefined
+                    : {
+                        summary: "spilled over p2",
+                        output_artifact: "ev_p2_out",
+                        artifacts: [{ reference: "ev_p2_out" }],
+                      },
+              },
+            ],
+          };
+        }
+        if (method === "host.view" && params.view === "evidence") {
+          return {
+            view: "evidence",
+            cursor: "dmn_p2:1:20",
+            rows: [
+              { selector: "/status", value: 0 },
+              { selector: "/stdout", value: "p2-hydrated-stdout" },
+            ],
+          };
+        }
+        return {};
+      },
+    });
+
+    const waited = await client.waitOperation("op_p2_1", { pollMs: 5, maxPollMs: 10 });
+    expect(waited.id).toBe("op_p2_1");
+    expect(waited.state).toBe("succeeded");
+    expect(waited.result?.stdout).toBe("p2-hydrated-stdout");
+    expect(waited.result?.output_artifact).toBeUndefined();
+    expect(opPollCount).toBe(2);
+
+    const direct = await client.getOperation("op_p2_1", { rawResults: true });
+    expect(direct.id).toBe("op_p2_1");
+    expect(direct.result?.output_artifact).toBe("ev_p2_out");
+    expect(rpcCalls.every((c) => c.params.context === "work-ctx")).toBe(true);
+  });
+
+  test("submitIntent sends hydrate_max_bytes=4194304 by default and omits it when rawResults is true", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "forge-client-intent-hyd-"));
+    const intentUrls: string[] = [];
+    const srv = await startTestUnixServer(dir, (req, res) => {
+      const fullUrl = req.url ?? "";
+      const [path] = fullUrl.split("?", 2);
+      res.writeHead(200, { "content-type": "application/json" });
+      if (path === "/v1/daemon") {
+        res.end(JSON.stringify({ arguments: { daemon: "dmn_i_1" } }));
+        return;
+      }
+      if (path === "/v1/views/registry") {
+        res.end(
+          JSON.stringify({
+            cursor: "dmn_i_1:1:1",
+            rows: [{ capability: "machine.exec.v1", schema_in: "sha256:exec" }],
+          }),
+        );
+        return;
+      }
+      if (path === "/v1/intents") {
+        intentUrls.push(fullUrl);
+        res.end(
+          JSON.stringify({
+            id: "op_int_1",
+            state: "succeeded",
+            capability: "machine.exec.v1",
+            result: { summary: "ok", status: 0, stdout: "inline-from-submit" },
+          }),
+        );
+        return;
+      }
+      res.end("{}");
+    });
+
+    try {
+      const client = new SomewhereClient({ socketPath: srv.socketPath });
+      const op1 = await client.submitIntent("machine.exec.v1", { machine: "m1", argv: ["true"] });
+      expect(op1.result?.stdout).toBe("inline-from-submit");
+      await client.submitIntent(
+        "machine.exec.v1",
+        { machine: "m1", argv: ["true"] },
+        { rawResults: true },
+      );
+      expect(intentUrls).toEqual(["/v1/intents?hydrate_max_bytes=4194304", "/v1/intents"]);
     } finally {
       await srv.close();
       rmSync(dir, { recursive: true, force: true });

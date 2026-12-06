@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -496,6 +497,7 @@ func runProviderSetupGCP(
 
 	// Load existing host config strictly when the file already exists so invalid config
 	// is never silently discarded and omitted flags preserve prior instance/context pins.
+	var loadedCfg *config.Config
 	var existingCtx *config.ContextConfig
 	if req.configPath != "" {
 		if _, stErr := env.stat(req.configPath); stErr == nil {
@@ -503,6 +505,8 @@ func runProviderSetupGCP(
 			if loadErr != nil {
 				return providerSetupGCPResult{Kind: "gcp", Tier: string(providerSetupTierLogin), Context: ctxName, CheckOnly: req.checkOnly}, loadErr
 			}
+			loadedCopy := loaded
+			loadedCfg = &loadedCopy
 			if c, ok := loaded.Contexts[ctxName]; ok {
 				copyCfg := c
 				existingCtx = &copyCfg
@@ -555,6 +559,26 @@ func runProviderSetupGCP(
 	if !kindName.MatchString(instanceID) {
 		return providerSetupGCPResult{Kind: "gcp", Tier: string(providerSetupTierLogin), Context: ctxName, ConfigDir: rawConfigDir, CheckOnly: req.checkOnly},
 			clierror.New("SW_PROVIDER_INSTANCE_INVALID", fmt.Sprintf("--instance %q is not a valid instance ID", instanceID))
+	}
+
+	// Refuse cross-context instance collisions up front before reading or mutating another context's instance.
+	if loadedCfg != nil {
+		otherNames := make([]string, 0, len(loadedCfg.Contexts))
+		for other := range loadedCfg.Contexts {
+			if other != ctxName {
+				otherNames = append(otherNames, other)
+			}
+		}
+		slices.Sort(otherNames)
+		for _, other := range otherNames {
+			if slices.Contains(loadedCfg.Contexts[other].Providers, instanceID) {
+				return providerSetupGCPResult{Kind: "gcp", Tier: string(providerSetupTierLogin), Context: ctxName, Instance: instanceID, ConfigDir: rawConfigDir, CheckOnly: req.checkOnly},
+					clierror.New(
+						"SW_PROVIDER_INSTANCE_CONFLICT",
+						fmt.Sprintf("instance %q is already owned by context %q", instanceID, other),
+					).WithHint("Pass --instance <id> to register GCP under a distinct instance ID.")
+			}
+		}
 	}
 
 	// Preserve existing registered instance project/zone when omitted on re-run or --check.
