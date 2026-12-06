@@ -19,6 +19,8 @@ import type {
 export interface MockBlaxelOptions {
   disableOperationsLedger?: boolean;
   workspace?: string;
+  pageSize?: number;
+  restoreStartsDeploying?: boolean;
 }
 
 export interface RunningMockBlaxel {
@@ -30,6 +32,8 @@ export interface RunningMockBlaxel {
   sandboxes: Map<string, BlaxelSandbox>;
   snapshots: Map<string, BlaxelSnapshot>;
   previews: Map<string, Map<string, BlaxelPreview>>;
+  previewTokens: Map<string, BlaxelPreviewToken[]>;
+  forkPayloads: Array<Record<string, unknown>>;
   execLog: Array<{
     workspace: string;
     headerWorkspace: string;
@@ -53,8 +57,11 @@ export async function startMockBlaxel(
   const snapshotDirs = new Map<string, string>();
   const previews = new Map<string, Map<string, BlaxelPreview>>();
   const previewTokens = new Map<string, BlaxelPreviewToken[]>();
+  const forkPayloads: Array<Record<string, unknown>> = [];
+  const deployingPolls = new Map<string, number>();
   const execLog: RunningMockBlaxel["execLog"] = [];
   const defaultWorkspace = options?.workspace ?? "default";
+  const pageSize = options?.pageSize;
 
   const homeFor = (name: string): string => {
     let dir = sandboxHomes.get(name);
@@ -162,7 +169,18 @@ export async function startMockBlaxel(
 
       // ---- Snapshots: /snapshots, /snapshots/{id}, /snapshots/{id}/fork ----
       if (method === "GET" && apiPath === "/snapshots") {
-        return ctx.send(200, [...snapshots.values()]);
+        const all = [...snapshots.values()];
+        if (pageSize && pageSize > 0) {
+          const offset = Number(ctx.url.searchParams.get("cursor") ?? "0") || 0;
+          const slice = all.slice(offset, offset + pageSize);
+          const nextOffset = offset + slice.length;
+          const nextCursor = nextOffset < all.length ? String(nextOffset) : undefined;
+          return ctx.send(200, {
+            data: slice,
+            meta: nextCursor ? { nextCursor, hasMore: true } : { hasMore: false },
+          });
+        }
+        return ctx.send(200, all);
       }
       if (method === "POST" && apiPath === "/snapshots") {
         if (ctx.replayOp()) return;
@@ -203,6 +221,7 @@ export async function startMockBlaxel(
       const snapForkMatch = apiPath.match(/^\/snapshots\/([^/]+)\/fork$/);
       if (snapForkMatch && method === "POST") {
         if (ctx.replayOp()) return;
+        forkPayloads.push({ ...jsonBody });
         const sid = decodeURIComponent(snapForkMatch[1]!);
         const snap = snapshots.get(sid);
         if (!snap) return ctx.send(404, { error: "not_found", message: `snapshot ${sid} not found` });
@@ -220,11 +239,20 @@ export async function startMockBlaxel(
         if (sDir && existsSync(sDir)) {
           cpSync(sDir, dstHome, { recursive: true });
         }
+        const incomingLabels =
+          jsonBody.metadata &&
+          typeof jsonBody.metadata === "object" &&
+          (jsonBody.metadata as { labels?: Record<string, string> }).labels &&
+          typeof (jsonBody.metadata as { labels?: Record<string, string> }).labels === "object"
+            ? { ...(jsonBody.metadata as { labels: Record<string, string> }).labels }
+            : {};
+        const initialStatus = options?.restoreStartsDeploying ? "DEPLOYING" : "DEPLOYED";
+        if (options?.restoreStartsDeploying) deployingPolls.set(targetName, 1);
         const sb: BlaxelSandbox = {
           metadata: {
             name: targetName,
             workspace: headerWorkspace,
-            labels: {},
+            labels: incomingLabels,
             url: `https://${targetName}-${headerWorkspace}.blaxel.run`,
             createdAt: new Date().toISOString(),
           },
@@ -235,7 +263,7 @@ export async function startMockBlaxel(
               generation: "mk3",
             },
           },
-          status: "DEPLOYED",
+          status: initialStatus,
         };
         sandboxes.set(targetName, sb);
         ctx.bumpRevision();
@@ -267,6 +295,20 @@ export async function startMockBlaxel(
       // ---- Sandboxes ----
       if (method === "GET" && apiPath === "/sandboxes") {
         const list = ctx.omitFromList ? [] : [...sandboxes.values()];
+        if (pageSize && pageSize > 0) {
+          const offset = Number(ctx.url.searchParams.get("cursor") ?? "0") || 0;
+          const slice = list.slice(offset, offset + pageSize);
+          const nextOffset = offset + slice.length;
+          const nextCursor = nextOffset < list.length ? String(nextOffset) : undefined;
+          return ctx.send(
+            200,
+            {
+              data: slice,
+              meta: nextCursor ? { nextCursor, hasMore: true } : { hasMore: false },
+            },
+            { ETag: `"rev-${ctx.revision}"` },
+          );
+        }
         return ctx.send(200, list, { ETag: `"rev-${ctx.revision}"` });
       }
 
@@ -318,6 +360,15 @@ export async function startMockBlaxel(
 
       if (method === "GET" && sub === "") {
         if (!sb) return ctx.send(404, { error: "not_found", message: `sandbox ${name} not found` });
+        const rem = deployingPolls.get(name);
+        if (rem !== undefined) {
+          if (rem <= 0) {
+            deployingPolls.delete(name);
+            sb.status = "DEPLOYED";
+          } else {
+            deployingPolls.set(name, rem - 1);
+          }
+        }
         return ctx.send(200, sb);
       }
 
@@ -349,6 +400,12 @@ export async function startMockBlaxel(
       if (method === "POST" && (sub === "archive" || sub === "unarchive")) {
         if (ctx.replayOp()) return;
         if (!sb) return ctx.send(404, { error: "not_found", message: `sandbox ${name} not found` });
+        if (sub === "archive" && (sb.status ?? "").toUpperCase() !== "DEPLOYED") {
+          return ctx.send(409, {
+            error: "conflict",
+            message: `cannot archive sandbox ${name} while status is ${sb.status}`,
+          });
+        }
         const wantStatus = sub === "archive" ? "ARCHIVED" : "DEPLOYED";
         const changed = (sb.status ?? "").toUpperCase() !== wantStatus;
         sb.status = wantStatus;
@@ -373,7 +430,8 @@ export async function startMockBlaxel(
         if (sDir && existsSync(sDir)) {
           cpSync(sDir, dstHome, { recursive: true });
         }
-        sb.status = "DEPLOYED";
+        sb.status = options?.restoreStartsDeploying ? "DEPLOYING" : "DEPLOYED";
+        if (options?.restoreStartsDeploying) deployingPolls.set(name, 1);
         ctx.bumpRevision();
         const resp = { name, snapshotId: sid };
         ctx.recordOp({ method: "POST", path: apiPath, status: 200, response: resp });
@@ -468,6 +526,8 @@ export async function startMockBlaxel(
     sandboxes,
     snapshots,
     previews,
+    previewTokens,
+    forkPayloads,
     execLog,
     seedSandbox(sb: BlaxelSandbox) {
       sandboxes.set(sb.metadata.name, sb);

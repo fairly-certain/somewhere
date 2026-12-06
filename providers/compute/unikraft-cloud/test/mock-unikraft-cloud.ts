@@ -18,6 +18,7 @@ import type {
 export interface MockUnikraftOptions {
   metro?: string;
   disableOperationsLedger?: boolean;
+  inlineLogCapBytes?: number;
 }
 
 interface MockCommandSession {
@@ -43,6 +44,8 @@ export interface RunningMockUnikraft {
   checkpoints: Map<string, UnikraftCheckpointRecord>;
   createPayloads: Array<Record<string, unknown>>;
   execLog: Array<{ uuid: string; plugin: string; cmd: string; env?: Record<string, string> }>;
+  signaledCommands: Array<{ instanceUuid: string; cmdUuid: string; signal?: unknown }>;
+  deletedCommands: Array<{ instanceUuid: string; cmdUuid: string }>;
   seedInstance(inst: UnikraftInstanceRecord): void;
   close(): Promise<void>;
 }
@@ -57,10 +60,22 @@ export async function startMockUnikraftCloud(
   const homes = new Map<string, string>();
   const checkpoints = new Map<string, UnikraftCheckpointRecord>();
   const checkpointDirs = new Map<string, string>();
-  const checkpointMeta = new Map<string, { memory_mb: number; vcpus: number; image: string; plugins?: UnikraftInstanceRecord["plugins"] }>();
+  const checkpointMeta = new Map<
+    string,
+    {
+      memory_mb: number;
+      vcpus: number;
+      image: string;
+      plugins?: UnikraftInstanceRecord["plugins"];
+      annotations?: Record<string, string>;
+      env?: Record<string, string>;
+    }
+  >();
   const commands = new Map<string, MockCommandSession>();
   const createPayloads: Array<Record<string, unknown>> = [];
   const execLog: RunningMockUnikraft["execLog"] = [];
+  const signaledCommands: RunningMockUnikraft["signaledCommands"] = [];
+  const deletedCommands: RunningMockUnikraft["deletedCommands"] = [];
 
   const homeFor = (uuid: string): string => {
     let dir = homes.get(uuid);
@@ -156,6 +171,8 @@ export async function startMockUnikraftCloud(
           vcpus: src.vcpus ?? 1,
           image: src.image ?? "debian-slim:latest",
           plugins: src.plugins ? [...src.plugins] : [{ name: "sandbox", image: "plugins/sandbox:latest" }],
+          annotations: src.annotations ? { ...src.annotations } : undefined,
+          env: src.env ? { ...src.env } : undefined,
         });
         ctx.bumpRevision();
         ctx.recordOp({
@@ -217,7 +234,14 @@ export async function startMockUnikraftCloud(
 
         const checkpointRef = jsonBody.checkpoint as { uuid?: string; name?: string } | undefined;
         let inheritedMeta:
-          | { memory_mb: number; vcpus: number; image: string; plugins?: UnikraftInstanceRecord["plugins"] }
+          | {
+              memory_mb: number;
+              vcpus: number;
+              image: string;
+              plugins?: UnikraftInstanceRecord["plugins"];
+              annotations?: Record<string, string>;
+              env?: Record<string, string>;
+            }
           | undefined;
         let checkpointUuid: string | undefined;
         if (checkpointRef) {
@@ -244,14 +268,19 @@ export async function startMockUnikraftCloud(
         }
 
         const uuid = `ukc-${ctx.nextSeq()}-${Math.random().toString(16).slice(2, 8)}`;
-        const envObj =
+        const reqEnvObj =
           jsonBody.env && typeof jsonBody.env === "object" && !Array.isArray(jsonBody.env)
             ? { ...(jsonBody.env as Record<string, string>) }
             : {};
-        const annotationsObj =
+        const reqAnnotationsObj =
           jsonBody.annotations && typeof jsonBody.annotations === "object" && !Array.isArray(jsonBody.annotations)
             ? { ...(jsonBody.annotations as Record<string, string>) }
             : undefined;
+        // Real Unikraft Cloud merges checkpoint annotations & env with request overrides.
+        const envObj = checkpointRef ? { ...(inheritedMeta?.env ?? {}), ...reqEnvObj } : reqEnvObj;
+        const annotationsObj = checkpointRef
+          ? { ...(inheritedMeta?.annotations ?? {}), ...(reqAnnotationsObj ?? {}) }
+          : reqAnnotationsObj;
         const plugins = checkpointRef
           ? inheritedMeta?.plugins
           : Array.isArray(jsonBody.plugins)
@@ -365,8 +394,17 @@ export async function startMockUnikraftCloud(
           if (stdinEof) {
             const timeoutMs = reqTimeoutS ? Math.ceil(reqTimeoutS * 1000) : 30_000;
             const ran = await portableShellExec(cmdStr, { cwd: home, env, timeoutMs });
-            const stdoutB64 = Buffer.from(ran.stdoutBytes).toString("base64");
-            const stderrB64 = Buffer.from(ran.stderrBytes).toString("base64");
+            const inlineCap = options?.inlineLogCapBytes;
+            const inlineOut =
+              inlineCap !== undefined && ran.stdoutBytes.byteLength > inlineCap
+                ? ran.stdoutBytes.subarray(0, inlineCap)
+                : ran.stdoutBytes;
+            const inlineErr =
+              inlineCap !== undefined && ran.stderrBytes.byteLength > inlineCap
+                ? ran.stderrBytes.subarray(0, inlineCap)
+                : ran.stderrBytes;
+            const stdoutB64 = Buffer.from(inlineOut).toString("base64");
+            const stderrB64 = Buffer.from(inlineErr).toString("base64");
             if (!forget) {
               const sess: MockCommandSession = {
                 uuid: id,
@@ -398,6 +436,8 @@ export async function startMockUnikraftCloud(
                       logs: {
                         stdout: stdoutB64,
                         stderr: stderrB64,
+                        stdout_avail: ran.stdoutBytes.byteLength,
+                        stderr_avail: ran.stderrBytes.byteLength,
                         stdout_available: ran.stdoutBytes.byteLength,
                         stderr_available: ran.stderrBytes.byteLength,
                         stdout_first: 0,
@@ -516,7 +556,13 @@ export async function startMockUnikraftCloud(
           });
         }
 
+        if (cmdSub === "signal" && method === "POST") {
+          signaledCommands.push({ instanceUuid: instUuid, cmdUuid: sess.uuid, signal: jsonBody.signal });
+          return ctx.send(200, { status: "success", data: null, op_time_us: 50 });
+        }
+
         if (cmdSub === "" && method === "DELETE") {
+          deletedCommands.push({ instanceUuid: instUuid, cmdUuid: sess.uuid });
           commands.delete(sess.uuid);
           return ctx.send(200, { status: "success", data: null, op_time_us: 50 });
         }
@@ -590,6 +636,8 @@ export async function startMockUnikraftCloud(
     checkpoints,
     createPayloads,
     execLog,
+    signaledCommands,
+    deletedCommands,
     seedInstance(inst: UnikraftInstanceRecord) {
       instances.set(inst.uuid, inst);
       homeFor(inst.uuid);

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   NetError,
@@ -12,13 +12,20 @@ import {
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 import {
   defaultLimaSocket,
+  defaultLimaStateFile,
+  ensureSocketDir,
   limaVmNameFor,
   startLimaBridge,
   validateLimaTemplate,
   validateLimaVmType,
   validateNormalizedGuestCwd,
 } from "../bridge/server.ts";
-import { createLimaProvider, DEFAULT_LIMA_SOCKET, DEST_LIMA_BRIDGE } from "../src/provider.ts";
+import {
+  createLimaProvider,
+  DEFAULT_LIMA_SOCKET,
+  defaultLimaSocket as providerDefaultLimaSocket,
+  DEST_LIMA_BRIDGE,
+} from "../src/provider.ts";
 import { createFakeLimaRunner } from "./mock-lima.ts";
 
 /** Adapts `Net.http` calls directly to a real local Unix domain socket using Bun's `fetch({ unix })`. */
@@ -133,11 +140,19 @@ describe("provider-lima manifest, security hardening, durable state, and full Un
     ]);
     expect(provider.ready).toEqual(["runtime"]);
     expect(provider.sockets).toEqual([{ pointer: "/socket", default: DEFAULT_LIMA_SOCKET }]);
-    expect(defaultLimaSocket({ XDG_RUNTIME_DIR: "/run/user/1000" })).toBe(
-      "/run/user/1000/somewhere-lima/bridge.sock",
+    // Unified per-UID default socket path between provider.ts and bridge/server.ts
+    const expectedUid = typeof process.getuid === "function" ? process.getuid() : 0;
+    expect(defaultLimaSocket()).toBe(`/tmp/sw-lima-${expectedUid}/bridge.sock`);
+    expect(providerDefaultLimaSocket()).toBe(defaultLimaSocket());
+    expect(DEFAULT_LIMA_SOCKET).toBe(defaultLimaSocket());
+    expect(DEFAULT_LIMA_SOCKET.length).toBeLessThanOrEqual(100);
+
+    // Durable default state path under XDG_STATE_HOME (isolated hash for custom sockets)
+    expect(defaultLimaStateFile(defaultLimaSocket(), { XDG_STATE_HOME: "/var/state" })).toBe(
+      "/var/state/somewhere/lima/state.json",
     );
-    expect(defaultLimaSocket({ XDG_RUNTIME_DIR: `/${"a".repeat(95)}` })).toBe(
-      "/tmp/somewhere-lima/bridge.sock",
+    expect(defaultLimaStateFile("/tmp/custom-test/bridge.sock", { XDG_STATE_HOME: "/var/state" })).toMatch(
+      /^\/var\/state\/somewhere\/lima\/state-[0-9a-f]{12}\.json$/,
     );
 
     // Normalized guest cwd validation rejects traversal and sibling prefixes
@@ -146,9 +161,14 @@ describe("provider-lima manifest, security hardening, durable state, and full Un
     expect(() => validateNormalizedGuestCwd("/tmp/../etc", "/tmp")).toThrow();
     expect(() => validateNormalizedGuestCwd("/tmpfoo", "/tmp")).toThrow();
 
-    // Template & vm_type validation
+    // Template canonicalization & rejection of local YAML / paths / URLs
     expect(validateLimaTemplate("template:ubuntu-24.04")).toBe("template:ubuntu-24.04");
-    expect(validateLimaTemplate("alpine")).toBe("alpine");
+    expect(validateLimaTemplate("alpine")).toBe("template:alpine");
+    expect(validateLimaTemplate("ubuntu-lts")).toBe("template:ubuntu-lts");
+    expect(() => validateLimaTemplate("local.yaml")).toThrow();
+    expect(() => validateLimaTemplate("custom.YML")).toThrow();
+    expect(() => validateLimaTemplate("template:local.yaml")).toThrow();
+    expect(() => validateLimaTemplate("https://evil.example/a.yaml")).toThrow();
     expect(() => validateLimaTemplate("--mount=host")).toThrow();
     expect(() => validateLimaTemplate("../evil.yaml")).toThrow();
     expect(() => validateLimaTemplate("/etc/passwd")).toThrow();
@@ -184,7 +204,7 @@ describe("provider-lima manifest, security hardening, durable state, and full Un
       expect(ready.holds).toBe(true);
       expect(ready.detail).toContain("limactl version 2.3.0-mock");
 
-      // allocate -> Stopped VM with host mounts disabled (--mount=none --set=.mounts=[])
+      // allocate -> Stopped VM with host mounts disabled (--mount-none --set=.mounts=[])
       const alloc = await inst.allocate!(makeCx("k-alloc"), { name: "dev-vm", spec: { cpus: 2, memory_mib: 2048 } });
       expect(alloc.action).toBe("create");
       expect(alloc.resource.name).toBe("dev-vm");
@@ -192,7 +212,8 @@ describe("provider-lima manifest, security hardening, durable state, and full Un
       expect(alloc.resource.generation).toBe(1);
       const createCall = fake.history.find((args) => args[0] === "create");
       expect(createCall).toBeDefined();
-      expect(createCall).toContain("--mount=none");
+      expect(createCall).toContain("--mount-none");
+      expect(createCall).not.toContain("--mount=none");
       expect(createCall).toContain("--set=.mounts=[]");
       expect(createCall).toContain("--vm-type=qemu");
       expect(createCall).toContain("template:ubuntu");
@@ -391,6 +412,137 @@ describe("provider-lima manifest, security hardening, durable state, and full Un
       await expect(
         timeoutInst.allocate!(makeCx("k-to-alloc"), { name: "slow-vm", spec: {} }),
       ).rejects.toBeInstanceOf(OutcomeUnknown);
+    } finally {
+      await bridge.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("hardens socket dir, serves /v1/ping without limactl, fails closed on corrupt state, reports in-flight lookup pending, and recovers crashed allocate/restore", async () => {
+    const dir = mkdtempSync("/tmp/sw-lima-hard-");
+    const unixSocket = join(dir, "lima.sock");
+    const stateFile = join(dir, "state.json");
+    const fake = createFakeLimaRunner(dir);
+
+    // 1. ensureSocketDir refuses symlinks and tightens loose permissions to 0700
+    const realSub = join(dir, "real-sub");
+    mkdirSync(realSub, { mode: 0o755 });
+    chmodSync(realSub, 0o755);
+    ensureSocketDir(realSub);
+    expect(lstatSync(realSub).mode & 0o777).toBe(0o700);
+    const linkPath = join(dir, "sym-dir");
+    symlinkSync(realSub, linkPath);
+    expect(() => ensureSocketDir(linkPath)).toThrow(/not a real directory/i);
+
+    // 2. Corrupt state file fails closed instead of silently overwriting with empty state
+    writeFileSync(stateFile, "{not valid json", { mode: 0o600 });
+    await expect(startLimaBridge({ unixSocket, stateFile, runner: fake.runner })).rejects.toThrow(
+      /corrupt Lima bridge state file/i,
+    );
+    expect(readFileSync(stateFile, "utf8")).toBe("{not valid json");
+    rmSync(stateFile);
+
+    let bridge = await startLimaBridge({ unixSocket, stateFile, runner: fake.runner });
+    try {
+      // 3. Lightweight /v1/ping responds without spawning limactl
+      fake.setAvailable(false);
+      const historyBeforePing = fake.history.length;
+      const pingResp = await fetch("http://localhost/v1/ping", { unix: unixSocket } as RequestInit);
+      expect(pingResp.status).toBe(200);
+      expect(await pingResp.json()).toEqual({ ok: true, pid: process.pid });
+      expect(fake.history.length).toBe(historyBeforePing);
+      fake.setAvailable(true);
+
+      const app = createLimaProvider();
+      const inst = await app.spec.configure(
+        { socket: unixSocket, template: "ubuntu-lts" },
+        { instance: "lima-hard", clock: makeReadCx().clock, net: makeUnixBridgeNet(unixSocket) },
+      );
+
+      // 4. In-flight allocate returns { kind: "pending" } on /v1/lookup instead of "absent"
+      fake.delayNext("create", 120);
+      const allocPromise = inst.allocate!(makeCx("k-inflight"), { name: "slow-vm", spec: {} });
+      await Bun.sleep(25);
+      const midLookup = await inst.lookup!(
+        makeCx("k-inflight"),
+        { verb: "allocate", request: { name: "slow-vm", spec: {} } },
+      );
+      expect(midLookup.kind).toBe("pending");
+      const allocRes = await allocPromise;
+      expect(allocRes.resource.name).toBe("slow-vm");
+      // Verify bare template "ubuntu-lts" was canonicalized to "template:ubuntu-lts"
+      const createCall = fake.history.find((args) => args[0] === "create");
+      expect(createCall).toContain("template:ubuntu-lts");
+      expect(createCall).toContain("--mount-none");
+
+      // 5. Crash-safe allocate replay: simulate a crash AFTER limactl create succeeded, BEFORE state commit
+      const crashedVmName = limaVmNameFor("lima-hard", "crashed-vm");
+      const crashedHome = join(dir, `lima-vm-${crashedVmName}`);
+      mkdirSync(crashedHome, { recursive: true });
+      fake.vms.set(crashedVmName, {
+        name: crashedVmName,
+        status: "Stopped",
+        arch: "x86_64",
+        cpus: 2,
+        memory: 2 * 1024 * 1024 * 1024,
+        homeDir: crashedHome,
+      });
+      await bridge.close();
+      const persisted = JSON.parse(readFileSync(stateFile, "utf8")) as Record<string, unknown>;
+      persisted.pendingAllocations = [
+        [
+          "lima-hard\0k-crash-alloc",
+          {
+            instanceId: "lima-hard",
+            key: "k-crash-alloc",
+            forgeName: "crashed-vm",
+            vmName: crashedVmName,
+            resourceId: "res_lima_recovered",
+            arch: "amd64",
+            cpus: 2,
+            memoryMib: 2048,
+            autostart: false,
+            metadata: { "sw.attempt": "k-crash-alloc" },
+          },
+        ],
+      ];
+      writeFileSync(stateFile, JSON.stringify(persisted), { mode: 0o600 });
+      bridge = await startLimaBridge({ unixSocket, stateFile, runner: fake.runner });
+      // Lookup reports pending while pendingAllocation exists
+      const pendingCrashLookup = await inst.lookup!(
+        makeCx("k-crash-alloc"),
+        { verb: "allocate", request: { name: "crashed-vm", spec: {} } },
+      );
+      expect(pendingCrashLookup.kind).toBe("pending");
+      // Replay adopts the already-created VM cleanly instead of failing on duplicate limactl create!
+      const adopted = await inst.allocate!(makeCx("k-crash-alloc"), { name: "crashed-vm", spec: {} });
+      expect(adopted.resource.id).toBe("res_lima_recovered");
+      expect(adopted.resource.name).toBe("crashed-vm");
+      expect(adopted.repeated).toBe(true);
+
+      // 6. Crash-safe in_place restore retirement: if old VM delete fails initially, pendingRestore persists
+      // and is retried & completed cleanly on bridge restart / replay!
+      const cap = await inst.capture!(makeCx("k-cap-ret"), { resource: "slow-vm", generation: 1 });
+      const oldVmName = allocRes.resource.external_id!;
+      fake.failNext("delete", "temporary busy lock");
+      await expect(
+        inst.restore!(makeCx("k-res-ret"), {
+          capture: cap.capture,
+          into: { in_place: { resource: "slow-vm", generation: 1 } },
+        }),
+      ).rejects.toBeInstanceOf(OutcomeUnknown);
+      // Old VM still exists because delete failed; state recorded pendingRestore with retireLimaName
+      expect(fake.vms.has(oldVmName)).toBe(true);
+
+      // Restarting bridge retries the unfinished retireLimaName delete automatically!
+      await bridge.close();
+      bridge = await startLimaBridge({ unixSocket, stateFile, runner: fake.runner });
+      expect(fake.vms.has(oldVmName)).toBe(false);
+      const afterRestartLookup = await inst.lookup!(
+        makeCx("k-res-ret"),
+        { verb: "restore", request: { capture: cap.capture, into: { in_place: { resource: "slow-vm", generation: 1 } } } },
+      );
+      expect(afterRestartLookup.kind).toBe("completed");
     } finally {
       await bridge.close();
       rmSync(dir, { recursive: true, force: true });

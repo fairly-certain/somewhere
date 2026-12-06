@@ -114,6 +114,8 @@ const POSIX_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SANDBOX_NAME_MAX_LENGTH = 49;
 const PREVIEW_TOKEN_MIN_VALIDITY_MS = 15 * 60_000;
 const PREVIEW_TOKEN_TTL_MS = 24 * 60 * 60_000;
+const PREVIEW_TOKEN_MAX_TTL_MS = PREVIEW_TOKEN_TTL_MS + 60_000;
+const DEFAULT_MAX_LIST_PAGES = 50;
 
 export const INLINE_STDIN_MAX_BYTES = 32 * 1024;
 export const STAGE_STDIN_CHUNK_BYTES = 32 * 1024;
@@ -141,6 +143,7 @@ export interface BlaxelProviderOptions extends OperationsLedgerOptions {
   guestExecProbeTimeoutSeconds?: number;
   lifecycleSettleTimeoutMs?: number;
   lifecyclePollMs?: number;
+  maxListPages?: number;
 }
 
 export interface BlaxelSandbox {
@@ -429,6 +432,39 @@ function extractListItems<T>(payload: unknown, keys: string[]): T[] | undefined 
   return undefined;
 }
 
+function extractNextCursor(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+  const obj = payload as Record<string, unknown>;
+  const meta = obj.meta && typeof obj.meta === "object" ? (obj.meta as Record<string, unknown>) : undefined;
+  const pagination =
+    obj.pagination && typeof obj.pagination === "object"
+      ? (obj.pagination as Record<string, unknown>)
+      : undefined;
+  const candidates: unknown[] = [
+    meta?.nextCursor,
+    meta?.next_cursor,
+    pagination?.nextCursor,
+    pagination?.next_cursor,
+    obj.nextCursor,
+    obj.next_cursor,
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim().length > 0) return c.trim();
+  }
+  return undefined;
+}
+
+function classifyBlaxelSnapshotStatus(raw?: string): "ready" | "pending" | "failed" {
+  const lower = (raw ?? "").trim().toLowerCase();
+  if (lower === "ready" || lower === "completed" || lower === "available" || lower === "deployed") {
+    return "ready";
+  }
+  if (lower === "failed" || lower === "error" || lower === "errored" || lower === "deleted") {
+    return "failed";
+  }
+  return "pending";
+}
+
 class BlaxelInstance implements ComputeInstance {
   private readonly workspace: string;
   private readonly operationsLedgerEnabled: boolean;
@@ -438,6 +474,7 @@ class BlaxelInstance implements ComputeInstance {
   private readonly guestExecProbeTimeoutSeconds: number;
   private readonly lifecycleSettleTimeoutMs: number;
   private readonly lifecyclePollMs: number;
+  private readonly maxListPages: number;
   private readonly recentAllocations: EventualConsistencyCache<BlaxelSandbox, AbortSignal | undefined>;
   private readonly runningCache = new Map<string, string>();
   private lastGeneration = 0;
@@ -474,6 +511,7 @@ class BlaxelInstance implements ComputeInstance {
       runtimeOptions?.guestExecProbeTimeoutSeconds ?? DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS;
     this.lifecycleSettleTimeoutMs = runtimeOptions?.lifecycleSettleTimeoutMs ?? 60_000;
     this.lifecyclePollMs = runtimeOptions?.lifecyclePollMs ?? 250;
+    this.maxListPages = Math.max(1, runtimeOptions?.maxListPages ?? DEFAULT_MAX_LIST_PAGES);
 
     this.recentAllocations = new EventualConsistencyCache<BlaxelSandbox, AbortSignal | undefined>({
       idOf: (sb) => sb.metadata.name,
@@ -765,12 +803,30 @@ class BlaxelInstance implements ComputeInstance {
     idempotencyKey?: string,
     signal?: AbortSignal,
   ): Promise<{ sandbox: BlaxelSandbox; repeated: boolean }> {
-    if (mapBlaxelState(sb.status).kind === "stopped") {
-      return { sandbox: sb, repeated: false };
+    let current = sb;
+    const initialState = mapBlaxelState(current.status);
+    if (initialState.kind === "stopped") {
+      return { sandbox: current, repeated: false };
+    }
+    if (initialState.kind === "broken") {
+      throw new Refusal(
+        Reason.SW_PROVIDER_FAILED,
+        `Blaxel sandbox ${resource} is broken (status=${current.status ?? "broken"})`,
+      )
+        .withAction(action)
+        .withResource(resource);
+    }
+    if ((current.status ?? "").trim().toUpperCase() === "ARCHIVING") {
+      const settled = await this.waitSettled(current.metadata.name, "stopped", action, resource, current, signal);
+      return { sandbox: settled, repeated: false };
+    }
+    // Blaxel returns 409 on POST /archive unless the sandbox is DEPLOYED (running).
+    if (initialState.kind !== "running") {
+      current = await this.waitSettled(current.metadata.name, "running", action, resource, current, signal);
     }
     const res = await this.apiHttp(action, {
       method: "POST",
-      path: `/sandboxes/${encodeURIComponent(sb.metadata.name)}/archive`,
+      path: `/sandboxes/${encodeURIComponent(current.metadata.name)}/archive`,
       headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
       timeoutMs: 60_000,
       signal,
@@ -784,7 +840,7 @@ class BlaxelInstance implements ComputeInstance {
         bytesSent: true,
       });
     }
-    let initial: BlaxelSandbox = sb;
+    let initial: BlaxelSandbox = current;
     if (res.body.byteLength > 0) {
       const parsed = parseUpstreamJson<Partial<BlaxelSandbox>>(res, {
         provider: "blaxel",
@@ -793,16 +849,16 @@ class BlaxelInstance implements ComputeInstance {
         isWrite: true,
       });
       initial = {
-        ...sb,
+        ...current,
         ...parsed,
         metadata: {
-          ...sb.metadata,
+          ...current.metadata,
           ...(parsed.metadata ?? {}),
-          labels: { ...(sb.metadata.labels ?? {}), ...(parsed.metadata?.labels ?? {}) },
+          labels: { ...(current.metadata.labels ?? {}), ...(parsed.metadata?.labels ?? {}) },
         },
       };
     }
-    const settled = await this.waitSettled(sb.metadata.name, "stopped", action, resource, initial, signal);
+    const settled = await this.waitSettled(current.metadata.name, "stopped", action, resource, initial, signal);
     return { sandbox: settled, repeated: res.header("idempotent-replayed") === "true" };
   }
 
@@ -814,6 +870,7 @@ class BlaxelInstance implements ComputeInstance {
     all: BlaxelSandbox[];
     etag?: string;
     notModified?: boolean;
+    complete: boolean;
   }> {
     const res = await fetchWithEtag(this.net, DEST_BLAXEL_API, {
       method: "GET",
@@ -823,7 +880,7 @@ class BlaxelInstance implements ComputeInstance {
       signal,
     });
     if (res.notModified) {
-      return { owned: [], all: [], etag: res.etag, notModified: true };
+      return { owned: [], all: [], etag: res.etag, notModified: true, complete: true };
     }
     if (res.status === 401 || res.status === 403 || res.status !== 200) {
       throw mapUpstreamHttpError(res.response, {
@@ -837,15 +894,59 @@ class BlaxelInstance implements ComputeInstance {
       action: "inventory",
       isWrite: false,
     });
-    const list = extractListItems<BlaxelSandbox>(payload, ["data", "sandboxes", "items"]);
-    if (!list) {
+    const firstPage = extractListItems<BlaxelSandbox>(payload, ["data", "sandboxes", "items"]);
+    if (!firstPage) {
       throw invalidUpstreamEnvelope(res.response, "JSON array of sandboxes or { data: [...] }", {
         provider: "blaxel",
         action: "inventory",
         isWrite: false,
       });
     }
-    const owned = list.filter((sb) =>
+    const byName = new Map<string, BlaxelSandbox>();
+    for (const sb of firstPage) byName.set(sb.metadata.name, sb);
+
+    let cursor = extractNextCursor(payload);
+    const seenCursors = new Set<string>();
+    let pages = 1;
+    let complete = true;
+    while (cursor) {
+      if (pages >= this.maxListPages || seenCursors.has(cursor)) {
+        complete = false;
+        break;
+      }
+      seenCursors.add(cursor);
+      pages += 1;
+      const pageRes = await this.apiHttp("inventory", {
+        method: "GET",
+        path: `/sandboxes?cursor=${encodeURIComponent(cursor)}`,
+        signal,
+      });
+      if (pageRes.status === 401 || pageRes.status === 403 || pageRes.status !== 200) {
+        throw mapUpstreamHttpError(pageRes, {
+          provider: "blaxel",
+          action: "inventory",
+          isWrite: false,
+        });
+      }
+      const pagePayload = parseUpstreamJson<unknown>(pageRes, {
+        provider: "blaxel",
+        action: "inventory",
+        isWrite: false,
+      });
+      const pageItems = extractListItems<BlaxelSandbox>(pagePayload, ["data", "sandboxes", "items"]);
+      if (!pageItems) {
+        throw invalidUpstreamEnvelope(pageRes, "JSON array of sandboxes or { data: [...] }", {
+          provider: "blaxel",
+          action: "inventory",
+          isWrite: false,
+        });
+      }
+      for (const sb of pageItems) byName.set(sb.metadata.name, sb);
+      cursor = extractNextCursor(pagePayload);
+    }
+
+    const all = [...byName.values()];
+    const owned = all.filter((sb) =>
       isOwnedMachine(
         {
           name: sandboxForgeName(sb),
@@ -855,36 +956,58 @@ class BlaxelInstance implements ComputeInstance {
         { instanceId: this.instanceId, requireManagedLabel: false },
       ),
     );
-    return { owned, all: list, etag: res.etag };
+    return { owned, all, etag: pages === 1 ? res.etag : undefined, complete };
   }
 
-  private async listSnapshots(signal?: AbortSignal): Promise<BlaxelSnapshot[]> {
-    const res = await this.apiHttp("checkpoint", {
-      method: "GET",
-      path: "/snapshots",
-      signal,
-    });
-    if (res.status !== 200) {
-      throw mapUpstreamHttpError(res, {
+  private async listSnapshots(
+    signal?: AbortSignal,
+  ): Promise<{ snapshots: BlaxelSnapshot[]; complete: boolean }> {
+    const byId = new Map<string, BlaxelSnapshot>();
+    let cursor: string | undefined;
+    const seenCursors = new Set<string>();
+    let pages = 0;
+    let complete = true;
+
+    while (true) {
+      pages += 1;
+      const path = cursor ? `/snapshots?cursor=${encodeURIComponent(cursor)}` : "/snapshots";
+      const res = await this.apiHttp("checkpoint", {
+        method: "GET",
+        path,
+        signal,
+      });
+      if (res.status !== 200) {
+        throw mapUpstreamHttpError(res, {
+          provider: "blaxel",
+          action: "checkpoint",
+          isWrite: false,
+        });
+      }
+      const payload = parseUpstreamJson<unknown>(res, {
         provider: "blaxel",
         action: "checkpoint",
         isWrite: false,
       });
+      const list = extractListItems<BlaxelSnapshot>(payload, ["data", "snapshots", "items"]);
+      if (!list) {
+        throw invalidUpstreamEnvelope(res, "JSON array of snapshots or { data: [...] }", {
+          provider: "blaxel",
+          action: "checkpoint",
+          isWrite: false,
+        });
+      }
+      for (const snap of list) byId.set(snap.id, snap);
+      const next = extractNextCursor(payload);
+      if (!next) break;
+      if (pages >= this.maxListPages || seenCursors.has(next)) {
+        complete = false;
+        break;
+      }
+      seenCursors.add(next);
+      cursor = next;
     }
-    const payload = parseUpstreamJson<unknown>(res, {
-      provider: "blaxel",
-      action: "checkpoint",
-      isWrite: false,
-    });
-    const list = extractListItems<BlaxelSnapshot>(payload, ["data", "snapshots", "items"]);
-    if (!list) {
-      throw invalidUpstreamEnvelope(res, "JSON array of snapshots or { data: [...] }", {
-        provider: "blaxel",
-        action: "checkpoint",
-        isWrite: false,
-      });
-    }
-    return list;
+
+    return { snapshots: [...byId.values()], complete };
   }
 
   private async getSnapshot(
@@ -931,16 +1054,9 @@ class BlaxelInstance implements ComputeInstance {
     signal?: AbortSignal,
   ): Promise<BlaxelSnapshot> {
     let latest = initial;
-    const isReady = (s?: string) => {
-      const lower = (s ?? "").toLowerCase();
-      return lower === "ready" || lower === "completed" || lower === "available" || lower === "deployed";
-    };
-    const isFailed = (s?: string) => {
-      const lower = (s ?? "").toLowerCase();
-      return lower === "failed" || lower === "error" || lower === "deleted";
-    };
-    if (isReady(latest.status)) return latest;
-    if (isFailed(latest.status)) {
+    const initState = classifyBlaxelSnapshotStatus(latest.status);
+    if (initState === "ready") return latest;
+    if (initState === "failed") {
       throw new Refusal(
         Reason.SW_PROVIDER_FAILED,
         `Blaxel snapshot ${latest.id} entered ${latest.status}`,
@@ -954,8 +1070,9 @@ class BlaxelInstance implements ComputeInstance {
       const polled = await this.getSnapshot(latest.id, "checkpoint", resource, true, signal);
       if (polled) {
         latest = polled;
-        if (isReady(latest.status)) return latest;
-        if (isFailed(latest.status)) {
+        const polledState = classifyBlaxelSnapshotStatus(latest.status);
+        if (polledState === "ready") return latest;
+        if (polledState === "failed") {
           throw new Refusal(
             Reason.SW_PROVIDER_FAILED,
             `Blaxel snapshot ${latest.id} entered ${latest.status}`,
@@ -987,7 +1104,10 @@ class BlaxelInstance implements ComputeInstance {
 
   async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
     try {
-      const { owned, etag, notModified } = await this.listSandboxes(cx.signal, query.if_none_match);
+      const { owned, etag, notModified, complete } = await this.listSandboxes(
+        cx.signal,
+        query.if_none_match,
+      );
       if (notModified) {
         return {
           resources: [],
@@ -1002,7 +1122,7 @@ class BlaxelInstance implements ComputeInstance {
         : owned;
       return {
         resources: filtered.map((sb) => this.toResource(sb)),
-        coverage: [{ scope: "inventory", status: "checked", complete: true }],
+        coverage: [{ scope: "inventory", status: "checked", complete }],
         ...(etag ? { etag } : {}),
       };
     } catch (err) {
@@ -1439,13 +1559,49 @@ class BlaxelInstance implements ComputeInstance {
         isWrite: true,
       });
     }
-    if (parsed.status === "timeout" || parsed.status === "timed_out") {
+    const procStatus = typeof parsed.status === "string" ? parsed.status.trim().toLowerCase() : "";
+    if (procStatus === "timeout" || procStatus === "timed_out") {
       throw new Refusal(
         Reason.SW_PROVIDER_TIMEOUT,
         `command on ${resource} ran past ${opts.timeoutSeconds}s`,
       )
         .withAction("exec")
         .withResource(resource);
+    }
+    if (procStatus === "running" || procStatus === "pending" || procStatus === "starting") {
+      throw new OutcomeUnknown(
+        "exec",
+        `Blaxel /process on ${resource} returned status=${parsed.status} without completing`,
+      );
+    }
+    if (procStatus === "killed" || procStatus === "stopped") {
+      if (typeof parsed.exitCode === "number" && Number.isInteger(parsed.exitCode)) {
+        return {
+          exitCode: parsed.exitCode,
+          stdout: typeof parsed.stdout === "string" ? parsed.stdout : "",
+          stderr: typeof parsed.stderr === "string" ? parsed.stderr : "",
+        };
+      }
+      const exitCode =
+        parsed.signal !== undefined && parsed.signal !== null
+          ? requireExitStatus(undefined, "blaxel /process", {
+              signal: parsed.signal,
+              error: parsed.error,
+            })
+          : procStatus === "killed"
+            ? 137
+            : 143;
+      return {
+        exitCode,
+        stdout: typeof parsed.stdout === "string" ? parsed.stdout : "",
+        stderr: typeof parsed.stderr === "string" ? parsed.stderr : "",
+      };
+    }
+    if (procStatus && procStatus !== "completed" && procStatus !== "failed") {
+      throw new OutcomeUnknown(
+        "exec",
+        `Blaxel /process on ${resource} returned unexpected status=${parsed.status}`,
+      );
     }
     const exitCode = requireExitStatus(parsed.exitCode, "blaxel /process", {
       signal: parsed.signal,
@@ -1757,9 +1913,15 @@ class BlaxelInstance implements ComputeInstance {
         });
       }
 
-      // Fetch current sandbox record after restore, update labels with preserved logical ID + bumped generation.
-      const fetched =
-        (await this.getSandbox(current.metadata.name, "restore", targetName, true, cx.signal)) ?? current;
+      // Wait for restored sandbox to reach DEPLOYED before updating labels and calling /archive.
+      const deployed = await this.waitSettled(
+        current.metadata.name,
+        "running",
+        "restore",
+        targetName,
+        undefined,
+        cx.signal,
+      );
       const logicalId = sandboxResourceId(current);
       const nextGeneration = request.into.in_place.generation + 1;
       this.lastGeneration = Math.max(this.lastGeneration, nextGeneration);
@@ -1770,7 +1932,7 @@ class BlaxelInstance implements ComputeInstance {
         [SW_RESTORE_ATTEMPT_META]: cx.key,
       };
       const labeled = await this.updateSandboxLabels(
-        fetched,
+        deployed,
         updatedLabels,
         "restore",
         targetName,
@@ -1798,7 +1960,11 @@ class BlaxelInstance implements ComputeInstance {
 
     // Restore into new sandbox via POST /snapshots/{snapshotId}/fork
     const targetName = request.into.new.name;
-    const byKey = owned.find((sb) => readAttempt(sb.metadata.labels) === cx.key);
+    const byKey = owned.find(
+      (sb) =>
+        readAttempt(sb.metadata.labels) === cx.key ||
+        sb.metadata.labels?.[SW_RESTORE_ATTEMPT_META] === cx.key,
+    );
     if (byKey) {
       const archived = await this.archiveSandboxToStopped(
         byKey,
@@ -1831,12 +1997,22 @@ class BlaxelInstance implements ComputeInstance {
     }
 
     const sandboxName = blaxelSandboxName(targetName);
+    const labels = this.resolveLabels(cx, targetName);
+    labels[SW_META_INSTANCE] = this.instanceId;
+    labels[SW_RESOURCE_ID_META] = sandboxName;
+    labels[SW_GENERATION_META] = String(this.nextGeneration());
+    labels[SW_RESTORE_ATTEMPT_META] = cx.key;
+
     const forkRes = await this.apiHttp("restore", {
       method: "POST",
       path: `/snapshots/${encodeURIComponent(rawSnapId)}/fork`,
       json: {
         targetName: sandboxName,
         targetType: "sandbox",
+        metadata: {
+          name: sandboxName,
+          labels,
+        },
       },
       headers: { "Idempotency-Key": `${cx.key}-fork` },
       timeoutMs: 120_000,
@@ -1862,14 +2038,21 @@ class BlaxelInstance implements ComputeInstance {
       },
     );
     const createdName = forkedMeta.name?.trim() || sandboxName;
-    const fetched = await this.getSandbox(createdName, "restore", targetName, true, cx.signal);
-    if (!fetched) {
-      throw new OutcomeUnknown("restore", `Blaxel forked snapshot ${rawSnapId} into ${createdName} but GET returned 404`);
-    }
-
-    const labels = this.resolveLabels(cx, targetName);
-    labels[SW_GENERATION_META] = String(this.nextGeneration());
-    const labeled = await this.updateSandboxLabels(fetched, labels, "restore", targetName, cx.signal);
+    // Wait until DEPLOYED before PUT fallback (if fork ignored metadata.labels) and /archive.
+    const deployed = await this.waitSettled(
+      createdName,
+      "running",
+      "restore",
+      targetName,
+      undefined,
+      cx.signal,
+    );
+    const hasAllLabels = Object.entries(labels).every(
+      ([k, v]) => deployed.metadata.labels?.[k] === v,
+    );
+    const labeled = hasAllLabels
+      ? deployed
+      : await this.updateSandboxLabels(deployed, labels, "restore", targetName, cx.signal);
     const archived = await this.archiveSandboxToStopped(
       labeled,
       "restore",
@@ -1955,17 +2138,39 @@ class BlaxelInstance implements ComputeInstance {
             native: { capture: scoped, sandbox: nativeSandbox(data.sandbox) },
           });
         }
-        let snaps: BlaxelSnapshot[];
+        let listedSnaps: { snapshots: BlaxelSnapshot[]; complete: boolean };
         try {
-          snaps = await this.listSnapshots(cx.signal);
+          listedSnaps = await this.listSnapshots(cx.signal);
         } catch (err) {
           return FoundResult.unknown(
             `could not list Blaxel snapshots: ${err instanceof Error ? err.message : String(err)}`,
           );
         }
         const expectedName = blaxelSnapshotNameFor(this.instanceId, cx.key);
-        const snap = snaps.find((s) => s.name === expectedName);
-        if (!snap) return FoundResult.absent(`Blaxel lists no snapshot for capture key ${cx.key}`);
+        const foundSnap = listedSnaps.snapshots.find((s) => s.name === expectedName);
+        if (!foundSnap) {
+          if (!listedSnaps.complete) {
+            return FoundResult.unknown(
+              `Blaxel snapshot listing was capped before locating capture key ${cx.key}`,
+            );
+          }
+          return FoundResult.absent(`Blaxel lists no snapshot for capture key ${cx.key}`);
+        }
+        const detail = await this.getSnapshot(
+          foundSnap.id,
+          "checkpoint",
+          attempted.request.resource,
+          false,
+          cx.signal,
+        ).catch(() => undefined);
+        const snap = detail ?? foundSnap;
+        const snapState = classifyBlaxelSnapshotStatus(snap.status);
+        if (snapState === "pending") return FoundResult.pending(1000);
+        if (snapState === "failed") {
+          return FoundResult.unknown(
+            `Blaxel snapshot ${snap.id} failed (status=${snap.status ?? "failed"})`,
+          );
+        }
         const scoped = scopeCapture(this.instanceId, snap.id);
         return FoundResult.completedCaptured({
           action: "checkpoint",
@@ -1990,16 +2195,34 @@ class BlaxelInstance implements ComputeInstance {
         } catch (err) {
           return FoundResult.unknown(err instanceof Error ? err.message : String(err));
         }
-        let snaps: BlaxelSnapshot[];
+        let listedSnaps: { snapshots: BlaxelSnapshot[]; complete: boolean };
         try {
-          snaps = await this.listSnapshots(cx.signal);
+          listedSnaps = await this.listSnapshots(cx.signal);
         } catch (err) {
           return FoundResult.unknown(
             `could not list Blaxel snapshots: ${err instanceof Error ? err.message : String(err)}`,
           );
         }
-        if (snaps.some((s) => s.id === rawSnapId)) {
+        if (listedSnaps.snapshots.some((s) => s.id === rawSnapId)) {
           return FoundResult.absent(`Blaxel snapshot ${rawSnapId} still exists`);
+        }
+        if (!listedSnaps.complete) {
+          try {
+            const direct = await this.getSnapshot(
+              rawSnapId,
+              "retire",
+              attempted.request.capture,
+              false,
+              cx.signal,
+            );
+            if (direct) {
+              return FoundResult.absent(`Blaxel snapshot ${rawSnapId} still exists`);
+            }
+          } catch (err) {
+            return FoundResult.unknown(
+              `could not confirm Blaxel snapshot ${rawSnapId} retirement: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
         }
         return FoundResult.completedCaptured({
           action: "retire",
@@ -2030,14 +2253,15 @@ class BlaxelInstance implements ComputeInstance {
             });
           }
         }
-        let owned: BlaxelSandbox[];
+        let listed: { owned: BlaxelSandbox[]; complete: boolean };
         try {
-          owned = (await this.listSandboxes(cx.signal)).owned;
+          listed = await this.listSandboxes(cx.signal);
         } catch (err) {
           return FoundResult.unknown(
             `could not list Blaxel sandboxes during restore lookup: ${err instanceof Error ? err.message : String(err)}`,
           );
         }
+        const { owned, complete } = listed;
         if ("in_place" in attempted.request.into) {
           const targetName = attempted.request.into.in_place.resource;
           const matched = owned.find(
@@ -2046,10 +2270,25 @@ class BlaxelInstance implements ComputeInstance {
               sb.metadata.labels?.[SW_RESTORE_ATTEMPT_META] === cx.key,
           );
           if (!matched) {
+            if (!complete) {
+              return FoundResult.unknown(
+                `Blaxel sandbox listing was capped while looking up restore ${cx.key}`,
+              );
+            }
             return FoundResult.absent(`Blaxel sandbox ${targetName} does not carry restore attempt ${cx.key}`);
           }
           const st = mapBlaxelState(matched.status);
+          if (st.kind === "broken") {
+            return FoundResult.unknown(
+              `Blaxel sandbox ${matched.metadata.name} failed during restore (status=${matched.status ?? "broken"})`,
+            );
+          }
           if (st.kind === "moving") return FoundResult.pending(1000);
+          if (st.kind !== "stopped") {
+            return FoundResult.absentFromState(
+              `Blaxel sandbox ${matched.metadata.name} is ${matched.status ?? st.kind}, not yet ARCHIVED`,
+            );
+          }
           return FoundResult.completedCaptured({
             action: "restore",
             capture: attempted.request.capture,
@@ -2059,12 +2298,31 @@ class BlaxelInstance implements ComputeInstance {
           });
         }
         const targetName = attempted.request.into.new.name;
-        const matched = owned.find((sb) => readAttempt(sb.metadata.labels) === cx.key);
+        const matched = owned.find(
+          (sb) =>
+            readAttempt(sb.metadata.labels) === cx.key ||
+            sb.metadata.labels?.[SW_RESTORE_ATTEMPT_META] === cx.key,
+        );
         if (!matched) {
+          if (!complete) {
+            return FoundResult.unknown(
+              `Blaxel sandbox listing was capped while looking up forked sandbox ${targetName}`,
+            );
+          }
           return FoundResult.absent(`Blaxel lists no forked sandbox ${targetName} for attempt ${cx.key}`);
         }
         const st = mapBlaxelState(matched.status);
+        if (st.kind === "broken") {
+          return FoundResult.unknown(
+            `Blaxel forked sandbox ${matched.metadata.name} failed during restore (status=${matched.status ?? "broken"})`,
+          );
+        }
         if (st.kind === "moving") return FoundResult.pending(1000);
+        if (st.kind !== "stopped") {
+          return FoundResult.absentFromState(
+            `Blaxel forked sandbox ${matched.metadata.name} is ${matched.status ?? st.kind}, not yet ARCHIVED`,
+          );
+        }
         return FoundResult.completedCaptured({
           action: "restore",
           capture: attempted.request.capture,
@@ -2211,8 +2469,15 @@ class BlaxelInstance implements ComputeInstance {
       for (const tok of tokens) {
         const val = tok.spec?.token;
         if (!val || tok.spec?.expired === true) continue;
-        const exp = tok.spec?.expiresAt ? Date.parse(tok.spec.expiresAt) : Infinity;
-        if (!Number.isFinite(exp) || exp <= nowMs + PREVIEW_TOKEN_MIN_VALIDITY_MS) continue;
+        if (!tok.spec?.expiresAt) continue;
+        const exp = Date.parse(tok.spec.expiresAt);
+        if (
+          !Number.isFinite(exp) ||
+          exp <= nowMs + PREVIEW_TOKEN_MIN_VALIDITY_MS ||
+          exp > nowMs + PREVIEW_TOKEN_MAX_TTL_MS
+        ) {
+          continue;
+        }
         if (exp > bestExpiry) {
           bestExpiry = exp;
           bestToken = val;

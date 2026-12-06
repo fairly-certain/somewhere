@@ -9,14 +9,19 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
   existsSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createConnection } from "node:net";
+import { homedir } from "node:os";
 import { dirname, join, posix } from "node:path";
 import type { Server } from "bun";
 import {
@@ -29,11 +34,22 @@ import {
   type TransitionReceipt,
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 
-export function defaultLimaSocket(env: Record<string, string | undefined> = process.env): string {
-  const runtimeDir = env.XDG_RUNTIME_DIR?.trim();
-  const candidate = join(runtimeDir || "/tmp", "somewhere-lima", "bridge.sock");
-  // Keep Unix socket path <= 100 bytes for Linux/macOS sun_path limits.
-  return candidate.length <= 100 ? candidate : "/tmp/somewhere-lima/bridge.sock";
+export function defaultLimaSocket(): string {
+  const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+  return `/tmp/sw-lima-${uid}/bridge.sock`;
+}
+
+export function defaultLimaStateFile(
+  unixSocket: string,
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const stateBase = env.XDG_STATE_HOME?.trim() || join(homedir(), ".local", "state");
+  const stateDir = join(stateBase, "somewhere", "lima");
+  if (unixSocket === defaultLimaSocket()) {
+    return join(stateDir, "state.json");
+  }
+  const digest = createHash("sha256").update(unixSocket).digest("hex").slice(0, 12);
+  return join(stateDir, `state-${digest}.json`);
 }
 
 export const DEFAULT_LIMA_SOCKET = defaultLimaSocket();
@@ -44,7 +60,7 @@ const SW_NAME_META = "sw.name";
 const SW_RESOURCE_ID_META = "sw.resource_id";
 const SW_GENERATION_META = "sw.generation";
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z_0-9]*$/;
-const TEMPLATE_RE = /^(?:template:)?[a-z0-9][a-z0-9._-]*$/i;
+const TEMPLATE_SLUG_RE = /^[a-z0-9][a-z0-9._-]*$/i;
 const ALLOWED_VM_TYPES = new Set(["qemu", "vz"]);
 const CAPTURE_VM_PREFIX = "sw-cap-";
 
@@ -157,6 +173,7 @@ export function createLimactlRunner(limactlBin = "limactl"): LimaRunner {
 export interface LimaBridgeOptions {
   unixSocket?: string;
   stateFile?: string;
+  statePath?: string;
   limactlBin?: string;
   runner?: LimaRunner;
   /** Optional single-instance restriction enforced via `X-Sw-Lima-Instance`. */
@@ -213,12 +230,38 @@ interface RecordedOp {
   receipt: AllocationReceipt | TransitionReceipt | CaptureReceipt;
 }
 
+interface PendingAllocation {
+  instanceId: string;
+  key: string;
+  forgeName: string;
+  vmName: string;
+  resourceId: string;
+  arch: "amd64" | "arm64";
+  cpus: number;
+  memoryMib: number;
+  autostart: boolean;
+  metadata: Record<string, string>;
+}
+
+interface PendingRestore {
+  instanceId: string;
+  key: string;
+  mode: "in_place" | "new";
+  targetName: string;
+  captureId: string;
+  scopedCapture: string;
+  stagingLimaName: string;
+  retireLimaName?: string;
+}
+
 interface PersistedBridgeState {
   version: 1;
   vms: VmRecord[];
   captures: CaptureRecord[];
   ops: Array<[string, RecordedOp]>;
   nameGenerations: Array<[string, number]>;
+  pendingAllocations?: Array<[string, PendingAllocation]>;
+  pendingRestores?: Array<[string, PendingRestore]>;
 }
 
 class BridgeRejection extends Error {
@@ -300,21 +343,102 @@ export function sanitizeLimaVmName(raw: string): string {
 
 export function validateLimaTemplate(template: string): string {
   const trimmed = template.trim();
+  const slug = trimmed.startsWith("template:") ? trimmed.slice("template:".length) : trimmed;
   if (
-    !trimmed ||
-    trimmed.startsWith("-") ||
-    trimmed.includes("/") ||
-    trimmed.includes("\\") ||
-    trimmed.includes("..") ||
-    !TEMPLATE_RE.test(trimmed)
+    !slug ||
+    slug.startsWith("-") ||
+    slug.includes("/") ||
+    slug.includes("\\") ||
+    slug.includes("..") ||
+    slug.includes(":") ||
+    /\.ya?ml$/i.test(slug) ||
+    !TEMPLATE_SLUG_RE.test(slug)
   ) {
     throw new BridgeRejection(
       400,
       Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
-      `invalid Lima template ${JSON.stringify(template)}: must match template:<slug> or [a-z0-9][a-z0-9._-]*`,
+      `invalid Lima template ${JSON.stringify(template)}: must be a template slug (canonicalized to template:<slug>) without paths, URLs, or .yaml/.yml extensions`,
     );
   }
-  return trimmed;
+  return `template:${slug}`;
+}
+
+/**
+ * Ensures a socket or state directory exists, is a real directory (not a symlink),
+ * is owned by the current UID, and has permissions `0o700`.
+ */
+export function ensureSocketDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  let st = lstatSync(dir);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`refusing to use insecure directory ${dir}: not a real directory`);
+  }
+  if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+    throw new Error(
+      `refusing to use directory ${dir} owned by uid ${st.uid} (expected ${process.getuid()})`,
+    );
+  }
+  if ((st.mode & 0o077) !== 0) {
+    chmodSync(dir, 0o700);
+    st = lstatSync(dir);
+    if (st.isSymbolicLink() || !st.isDirectory() || (st.mode & 0o077) !== 0) {
+      throw new Error(`refusing to use directory ${dir}: unable to enforce 0700 permissions`);
+    }
+  }
+}
+
+/**
+ * Probes an existing Unix socket using lightweight `GET /v1/ping` (2s timeout).
+ * Resolves `true` ONLY when `connect()` fails with `ECONNREFUSED` or `ENOENT` (definitely stale).
+ * Rejects if a live bridge accepts the connection, if the probe times out, or on any other error.
+ */
+async function verifySocketStaleOrThrow(unixSocket: string): Promise<boolean> {
+  return new Promise<boolean>((resolve, reject) => {
+    const sock = createConnection({ path: unixSocket });
+    let settled = false;
+    const finish = (cb: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.destroy();
+      cb();
+    };
+    const timer = setTimeout(() => {
+      finish(() =>
+        reject(
+          new Error(
+            `refusing to hijack live Lima bridge already listening at ${unixSocket} (ping timed out)`,
+          ),
+        ),
+      );
+    }, 2_000);
+    sock.once("connect", () => {
+      sock.write("GET /v1/ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    });
+    sock.once("data", () => {
+      finish(() =>
+        reject(new Error(`refusing to hijack live Lima bridge already listening at ${unixSocket}`)),
+      );
+    });
+    sock.once("end", () => {
+      finish(() =>
+        reject(new Error(`refusing to hijack live Lima bridge already listening at ${unixSocket}`)),
+      );
+    });
+    sock.once("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "ECONNREFUSED" || err.code === "ENOENT") {
+        finish(() => resolve(true));
+        return;
+      }
+      finish(() =>
+        reject(
+          new Error(
+            `refusing to unlink Lima bridge socket ${unixSocket}: ${err.code ?? err.message}`,
+          ),
+        ),
+      );
+    });
+  });
 }
 
 export function validateLimaVmType(vmType: string): "qemu" | "vz" {
@@ -368,8 +492,9 @@ function textErr(res: LimaExecResult): string {
 export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<RunningLimaBridge> {
   const unixSocket = options.unixSocket ?? DEFAULT_LIMA_SOCKET;
   const socketDir = dirname(unixSocket);
-  mkdirSync(socketDir, { recursive: true, mode: 0o700 });
-  const stateFile = options.stateFile ?? join(socketDir, "lima-bridge-state.json");
+  ensureSocketDir(socketDir);
+  const stateFile = options.stateFile ?? options.statePath ?? defaultLimaStateFile(unixSocket);
+  ensureSocketDir(dirname(stateFile));
   const guestHome = (options.guestHome ?? DEFAULT_LIMA_GUEST_HOME).replace(/\/+$/, "") || "/";
   const runner = options.runner ?? createLimactlRunner(options.limactlBin ?? "limactl");
   const pinnedInstance = options.instanceId;
@@ -379,73 +504,144 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
     if (!existing.isSocket()) {
       throw new Error(`refusing to replace non-socket path ${unixSocket}`);
     }
-    // Probe existing socket before unlinking so we never hijack a live bridge.
-    const liveProbe = await fetch("http://localhost/v1/ready", {
-      unix: unixSocket,
-      signal: AbortSignal.timeout(500),
-    } as RequestInit)
-      .then((res) => res.status > 0)
-      .catch(() => false);
-    if (liveProbe) {
-      throw new Error(`refusing to hijack live Lima bridge already listening at ${unixSocket}`);
+    // Only unlink if connect() definitely fails with ECONNREFUSED/ENOENT; never on timeout or live bridge.
+    await verifySocketStaleOrThrow(unixSocket);
+    try {
+      unlinkSync(unixSocket);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
-    unlinkSync(unixSocket);
   }
 
   const vms = new Map<string, VmRecord>(); // keyed by vmName
   const captures = new Map<string, CaptureRecord>(); // keyed by captureId
   const ops = new Map<string, RecordedOp>(); // keyed by `${instanceId}\0${opKey}`
   const nameGenerations = new Map<string, number>(); // keyed by `${instanceId}\0${forgeName}`
+  const pendingAllocations = new Map<string, PendingAllocation>(); // keyed by `${instanceId}\0${opKey}`
+  const pendingRestores = new Map<string, PendingRestore>(); // keyed by `${instanceId}\0${opKey}`
+  const inFlightOps = new Set<string>(); // keyed by `${instanceId}\0${opKey}`
+  const vmLocks = new Map<string, Promise<void>>();
 
-  // Load durable bridge state across restarts if present.
+  // Load durable bridge state across restarts; FAIL CLOSED if existing state file is corrupt/unreadable.
   if (existsSync(stateFile)) {
+    const raw = readFileSync(stateFile, "utf8");
+    let parsed: unknown;
     try {
-      const raw = readFileSync(stateFile, "utf8");
-      const parsed = JSON.parse(raw) as Partial<PersistedBridgeState>;
-      if (parsed && parsed.version === 1) {
-        if (Array.isArray(parsed.vms)) {
-          for (const rec of parsed.vms) {
-            if (rec && typeof rec.vmName === "string") vms.set(rec.vmName, rec);
-          }
-        }
-        if (Array.isArray(parsed.captures)) {
-          for (const cap of parsed.captures) {
-            if (cap && typeof cap.captureId === "string") captures.set(cap.captureId, cap);
-          }
-        }
-        if (Array.isArray(parsed.ops)) {
-          for (const [k, op] of parsed.ops) {
-            if (typeof k === "string" && op) ops.set(k, op);
-          }
-        }
-        if (Array.isArray(parsed.nameGenerations)) {
-          for (const [k, gen] of parsed.nameGenerations) {
-            if (typeof k === "string" && typeof gen === "number") nameGenerations.set(k, gen);
-          }
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw new Error(
+        `corrupt Lima bridge state file ${stateFile}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || (parsed as Partial<PersistedBridgeState>).version !== 1) {
+      throw new Error(`invalid or unsupported Lima bridge state file ${stateFile}`);
+    }
+    const state = parsed as Partial<PersistedBridgeState>;
+    if (Array.isArray(state.vms)) {
+      for (const rec of state.vms) {
+        if (rec && typeof rec.vmName === "string") vms.set(rec.vmName, rec);
+      }
+    }
+    if (Array.isArray(state.captures)) {
+      for (const cap of state.captures) {
+        if (cap && typeof cap.captureId === "string") captures.set(cap.captureId, cap);
+      }
+    }
+    if (Array.isArray(state.ops)) {
+      for (const [k, op] of state.ops) {
+        if (typeof k === "string" && op) ops.set(k, op);
+      }
+    }
+    if (Array.isArray(state.nameGenerations)) {
+      for (const [k, gen] of state.nameGenerations) {
+        if (typeof k === "string" && typeof gen === "number") nameGenerations.set(k, gen);
+      }
+    }
+    if (Array.isArray(state.pendingAllocations)) {
+      for (const [k, pa] of state.pendingAllocations) {
+        if (typeof k === "string" && pa && typeof pa.vmName === "string") {
+          pendingAllocations.set(k, pa);
         }
       }
-    } catch {
-      // Corrupt or unreadable state file: start empty rather than crashing recovery.
+    }
+    if (Array.isArray(state.pendingRestores)) {
+      for (const [k, pr] of state.pendingRestores) {
+        if (typeof k === "string" && pr && typeof pr.stagingLimaName === "string") {
+          pendingRestores.set(k, pr);
+        }
+      }
     }
   }
 
   const persistState = () => {
     const dir = dirname(stateFile);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    ensureSocketDir(dir);
     const snapshot: PersistedBridgeState = {
       version: 1,
       vms: [...vms.values()],
       captures: [...captures.values()],
       ops: [...ops.entries()],
       nameGenerations: [...nameGenerations.entries()],
+      pendingAllocations: [...pendingAllocations.entries()],
+      pendingRestores: [...pendingRestores.entries()],
     };
     const tmpPath = `${stateFile}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-    writeFileSync(tmpPath, JSON.stringify(snapshot), { mode: 0o600 });
+    const payload = Buffer.from(JSON.stringify(snapshot), "utf8");
+    const fd = openSync(tmpPath, "w", 0o600);
+    try {
+      writeFileSync(fd, payload);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
     renameSync(tmpPath, stateFile);
+    try {
+      const dirFd = openSync(dir, "r");
+      try {
+        fsyncSync(dirFd);
+      } finally {
+        closeSync(dirFd);
+      }
+    } catch {
+      // Best-effort directory fsync.
+    }
   };
 
   const opMapKey = (instanceId: string, key: string): string => `${instanceId}\0${key}`;
   const nameGenKey = (instanceId: string, forgeName: string): string => `${instanceId}\0${forgeName}`;
+
+  const withVmLock = async <T>(lockKey: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = vmLocks.get(lockKey) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => next);
+    vmLocks.set(lockKey, chained);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (vmLocks.get(lockKey) === chained) {
+        vmLocks.delete(lockKey);
+      }
+    }
+  };
+
+  const trackInFlight = async <T>(
+    instanceId: string,
+    key: string,
+    fn: () => Promise<T>,
+  ): Promise<T> => {
+    const mapKey = key ? opMapKey(instanceId, key) : "";
+    if (mapKey) inFlightOps.add(mapKey);
+    try {
+      return await fn();
+    } finally {
+      if (mapKey) inFlightOps.delete(mapKey);
+    }
+  };
 
   const nextNameGeneration = (instanceId: string, forgeName: string, floor = 0): number => {
     const k = nameGenKey(instanceId, forgeName);
@@ -536,12 +732,43 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
     return undefined;
   };
 
+  const deleteLimaVmStrict = async (vmName: string): Promise<void> => {
+    const del = await runner.exec(["delete", "--force", vmName]);
+    if (del.exitCode === 0) return;
+    // Check whether the VM is already gone before failing.
+    const live = await listLimaEntries();
+    if (!live.has(vmName)) return;
+    throw new Error(`limactl delete --force ${vmName} failed: ${textErr(del)}`);
+  };
+
+  // On startup, retry deleting any superseded old VM left behind by an interrupted in_place restore.
+  for (const [prKey, pr] of [...pendingRestores.entries()]) {
+    if (pr.retireLimaName && ops.has(prKey)) {
+      try {
+        await deleteLimaVmStrict(pr.retireLimaName);
+        pendingRestores.delete(prKey);
+        persistState();
+      } catch {
+        // Leave in pendingRestores so next replay/lookup retries retirement.
+      }
+    }
+  }
+
   const serveOptions = {
     unix: unixSocket,
     idleTimeout: 0,
     maxRequestBodySize: 32 * 1024 * 1024,
     async fetch(req: Request) {
       try {
+        const url = new URL(req.url);
+        const pathname = url.pathname;
+        const method = req.method.toUpperCase();
+
+        // ---- Lightweight liveness ping (never spawns limactl) ----
+        if (method === "GET" && pathname === "/v1/ping") {
+          return jsonRes({ ok: true, pid: process.pid });
+        }
+
         const instanceId = req.headers.get(LIMA_INSTANCE_HEADER)?.trim() || "default";
         if (pinnedInstance && instanceId !== pinnedInstance) {
           return jsonRes(
@@ -549,9 +776,6 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
             403,
           );
         }
-        const url = new URL(req.url);
-        const pathname = url.pathname;
-        const method = req.method.toUpperCase();
 
         // ---- Readiness ----
         if (method === "GET" && pathname === "/v1/ready") {
@@ -589,7 +813,29 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
         // ---- Lookup ----
         if (method === "POST" && pathname === "/v1/lookup") {
           const key = typeof body.key === "string" ? body.key : "";
-          const found = key ? ops.get(opMapKey(instanceId, key)) : undefined;
+          const mapKey = key ? opMapKey(instanceId, key) : "";
+          if (mapKey && inFlightOps.has(mapKey)) {
+            return jsonRes({ kind: "pending", status: "pending", retry_ms: 500 });
+          }
+          if (mapKey && pendingRestores.has(mapKey)) {
+            const pr = pendingRestores.get(mapKey)!;
+            // If replacement already committed and only old VM retirement remained, attempt cleanup now.
+            if (pr.retireLimaName && ops.has(mapKey)) {
+              try {
+                await deleteLimaVmStrict(pr.retireLimaName);
+                pendingRestores.delete(mapKey);
+                persistState();
+              } catch {
+                return jsonRes({ kind: "pending", status: "pending", retry_ms: 500 });
+              }
+            } else {
+              return jsonRes({ kind: "pending", status: "pending", retry_ms: 500 });
+            }
+          }
+          if (mapKey && pendingAllocations.has(mapKey)) {
+            return jsonRes({ kind: "pending", status: "pending", retry_ms: 500 });
+          }
+          const found = mapKey ? ops.get(mapKey) : undefined;
           if (!found) return jsonRes({ kind: "absent" });
           return jsonRes({ kind: "completed", receipt: found.receipt });
         }
@@ -601,96 +847,153 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
             typeof body.name === "string" && body.name.trim()
               ? body.name.trim()
               : `lima-${randomBytes(4).toString("hex")}`;
-
-          const replayed = checkReplay(instanceId, key, "allocate", forgeName);
-          if (replayed) return replayed;
-
-          if (findOwnedVm(instanceId, forgeName)) {
-            throw new BridgeRejection(
-              409,
-              Reason.SW_PROVIDER_RESOURCE_EXISTS,
-              `Lima VM ${forgeName} already exists`,
-            );
-          }
-
-          const cpus = typeof body.cpus === "number" && body.cpus > 0 ? Math.round(body.cpus) : 2;
-          const memoryMib =
-            typeof body.memory_mib === "number" && body.memory_mib > 0
-              ? Math.round(body.memory_mib)
-              : 2048;
-          const memoryGib = Math.max(1, Math.ceil(memoryMib / 1024));
-          const arch = normalizeLimaArch(typeof body.arch === "string" ? body.arch : undefined);
-          const vmType =
-            typeof body.vm_type === "string" && body.vm_type.trim()
-              ? validateLimaVmType(body.vm_type)
-              : undefined;
-          const template =
-            typeof body.template === "string" && body.template.trim()
-              ? validateLimaTemplate(body.template)
-              : undefined;
-          const autostart = body.autostart === true;
-          const metadata =
-            body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata)
-              ? { ...(body.metadata as Record<string, string>) }
-              : {};
-
           const vmName = limaVmNameFor(instanceId, forgeName);
-          const createArgs = [
-            "create",
-            `--name=${vmName}`,
-            `--cpus=${cpus}`,
-            `--memory=${memoryGib}`,
-            `--arch=${toLimactlArch(arch)}`,
-            "--mount=none",
-            "--set=.mounts=[]",
-            "--tty=false",
-            ...(vmType ? [`--vm-type=${vmType}`] : []),
-            ...(template ? [template] : []),
-          ];
-          const created = await runner.exec(createArgs);
-          if (created.exitCode !== 0) {
-            throw new Error(`limactl create failed: ${textErr(created)}`);
-          }
 
-          try {
-            if (autostart) {
-              const started = await runner.exec(["start", vmName]);
-              if (started.exitCode !== 0) {
-                throw new Error(`limactl start failed: ${textErr(started)}`);
+          return await withVmLock(`${instanceId}\0${vmName}`, () =>
+            trackInFlight(instanceId, key, async () => {
+              const replayed = checkReplay(instanceId, key, "allocate", forgeName);
+              if (replayed) return replayed;
+
+              const cpus = typeof body.cpus === "number" && body.cpus > 0 ? Math.round(body.cpus) : 2;
+              const memoryMib =
+                typeof body.memory_mib === "number" && body.memory_mib > 0
+                  ? Math.round(body.memory_mib)
+                  : 2048;
+              const memoryGib = Math.max(1, Math.ceil(memoryMib / 1024));
+              const arch = normalizeLimaArch(typeof body.arch === "string" ? body.arch : undefined);
+              const vmType =
+                typeof body.vm_type === "string" && body.vm_type.trim()
+                  ? validateLimaVmType(body.vm_type)
+                  : undefined;
+              const template =
+                typeof body.template === "string" && body.template.trim()
+                  ? validateLimaTemplate(body.template)
+                  : undefined;
+              const autostart = body.autostart === true;
+              const metadata =
+                body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata)
+                  ? { ...(body.metadata as Record<string, string>) }
+                  : {};
+
+              const mapKey = key ? opMapKey(instanceId, key) : "";
+              const existingPending = mapKey ? pendingAllocations.get(mapKey) : undefined;
+              if (existingPending) {
+                if (existingPending.forgeName !== forgeName) {
+                  throw new BridgeRejection(
+                    409,
+                    Reason.SW_PROVIDER_KEY_CONFLICT,
+                    `idempotency key ${key} already pending for allocate ${existingPending.forgeName}`,
+                  );
+                }
+              } else if (findOwnedVm(instanceId, forgeName)) {
+                throw new BridgeRejection(
+                  409,
+                  Reason.SW_PROVIDER_RESOURCE_EXISTS,
+                  `Lima VM ${forgeName} already exists`,
+                );
               }
-            }
 
-            const resourceId = `res_lima_${randomUUID()}`;
-            const generation = nextNameGeneration(instanceId, forgeName);
-            const rec: VmRecord = {
-              resourceId,
-              forgeName,
-              vmName,
-              instanceId,
-              generation,
-              arch,
-              cpus,
-              memoryMib,
-              metadata,
-            };
-            const live = await listLimaEntries();
-            vms.set(vmName, rec);
-            const resource = toResource(rec, live.get(vmName));
-            const receipt: AllocationReceipt = {
-              action: "create",
-              resource,
-              repeated: false,
-              native: { vmName, arch, cpus, memory_mib: memoryMib },
-            };
-            recordOp(instanceId, key, "allocate", forgeName, 200, receipt);
-            persistState();
-            return jsonRes(receipt, 200);
-          } catch (err) {
-            // Roll back unrecorded orphan VM so retries are never blocked.
-            vms.delete(vmName);
-            await runner.exec(["delete", "--force", vmName]).catch(() => {});
-            throw err;
-          }
+              const resourceId = existingPending?.resourceId ?? `res_lima_${randomUUID()}`;
+              const pendingRec: PendingAllocation = existingPending ?? {
+                instanceId,
+                key,
+                forgeName,
+                vmName,
+                resourceId,
+                arch,
+                cpus,
+                memoryMib,
+                autostart,
+                metadata,
+              };
+
+              // Persist pending allocation BEFORE invoking limactl create so crash replay can adopt cleanly.
+              if (mapKey && !existingPending) {
+                pendingAllocations.set(mapKey, pendingRec);
+                persistState();
+              }
+
+              // Check if a crashed prior attempt already created this Lima VM.
+              let alreadyCreated = false;
+              if (existingPending) {
+                const liveBefore = await listLimaEntries();
+                alreadyCreated = liveBefore.has(vmName);
+              }
+
+              if (!alreadyCreated) {
+                const createArgs = [
+                  "create",
+                  `--name=${vmName}`,
+                  `--cpus=${cpus}`,
+                  `--memory=${memoryGib}`,
+                  `--arch=${toLimactlArch(arch)}`,
+                  "--mount-none",
+                  "--set=.mounts=[]",
+                  "--tty=false",
+                  ...(vmType ? [`--vm-type=${vmType}`] : []),
+                  ...(template ? [template] : []),
+                ];
+                const created = await runner.exec(createArgs);
+                if (created.exitCode !== 0) {
+                  // Only clear pending record if the VM wasn't actually created.
+                  const liveErr = await listLimaEntries().catch(() => undefined);
+                  if (mapKey && liveErr && !liveErr.has(vmName)) {
+                    pendingAllocations.delete(mapKey);
+                    persistState();
+                  }
+                  throw new Error(`limactl create failed: ${textErr(created)}`);
+                }
+              }
+
+              try {
+                if (autostart) {
+                  const liveStart = await listLimaEntries();
+                  if (mapLimaStatus(liveStart.get(vmName)?.status).kind !== "running") {
+                    const started = await runner.exec(["start", vmName]);
+                    if (started.exitCode !== 0) {
+                      throw new Error(`limactl start failed: ${textErr(started)}`);
+                    }
+                  }
+                }
+
+                // Fetch live entries BEFORE mutating vms or recording completion.
+                const live = await listLimaEntries();
+                const generation = nextNameGeneration(instanceId, forgeName);
+                const rec: VmRecord = {
+                  resourceId,
+                  forgeName,
+                  vmName,
+                  instanceId,
+                  generation,
+                  arch,
+                  cpus,
+                  memoryMib,
+                  metadata,
+                };
+                const resource = toResource(rec, live.get(vmName));
+                const receipt: AllocationReceipt = {
+                  action: "create",
+                  resource,
+                  repeated: alreadyCreated,
+                  native: { vmName, arch, cpus, memory_mib: memoryMib },
+                };
+                vms.set(vmName, rec);
+                recordOp(instanceId, key, "allocate", forgeName, 200, receipt);
+                if (mapKey) pendingAllocations.delete(mapKey);
+                persistState();
+                return jsonRes(receipt, 200);
+              } catch (err) {
+                // Roll back unrecorded orphan VM so retries are never blocked.
+                vms.delete(vmName);
+                await runner.exec(["delete", "--force", vmName]).catch(() => {});
+                if (mapKey) {
+                  pendingAllocations.delete(mapKey);
+                  persistState();
+                }
+                throw err;
+              }
+            }),
+          );
         }
 
         // ---- Restore capture ----
@@ -701,132 +1004,212 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
           const mode = body.mode === "in_place" ? "in_place" : "new";
           const targetName = typeof body.target_name === "string" ? body.target_name : "";
 
-          const existingForReplay = targetName ? findOwnedVm(instanceId, targetName) : undefined;
-          const replayed = checkReplay(
-            instanceId,
-            key,
-            "restore",
-            targetName,
-            existingForReplay ? [existingForReplay.forgeName, existingForReplay.resourceId] : undefined,
+          const initialTarget = targetName ? findOwnedVm(instanceId, targetName) : undefined;
+          const lockKey =
+            mode === "in_place"
+              ? `${instanceId}\0${initialTarget?.resourceId ?? targetName}`
+              : `${instanceId}\0${limaVmNameFor(instanceId, targetName || key)}`;
+
+          return await withVmLock(lockKey, () =>
+            trackInFlight(instanceId, key, async () => {
+              const mapKey = key ? opMapKey(instanceId, key) : "";
+              const pending = mapKey ? pendingRestores.get(mapKey) : undefined;
+
+              // If an interrupted in_place restore already committed the replacement and only old-VM deletion remained,
+              // complete retirement BEFORE returning the saved receipt.
+              if (pending?.retireLimaName && mapKey && ops.has(mapKey)) {
+                await deleteLimaVmStrict(pending.retireLimaName);
+                pendingRestores.delete(mapKey);
+                persistState();
+              }
+
+              const existingForReplay = targetName ? findOwnedVm(instanceId, targetName) : undefined;
+              const replayed = checkReplay(
+                instanceId,
+                key,
+                "restore",
+                targetName,
+                existingForReplay ? [existingForReplay.forgeName, existingForReplay.resourceId] : undefined,
+              );
+              if (replayed) return replayed;
+
+              const cap = captures.get(captureId);
+              if (!cap || cap.instanceId !== instanceId) {
+                throw new BridgeRejection(
+                  404,
+                  Reason.SW_PROVIDER_TARGET_ABSENT,
+                  `Lima bridge holds no capture ${captureId}`,
+                );
+              }
+
+              const metadata =
+                body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata)
+                  ? { ...(body.metadata as Record<string, string>) }
+                  : {};
+
+              if (mode === "in_place") {
+                const existing = findOwnedVm(instanceId, targetName);
+                if (!existing) {
+                  throw new BridgeRejection(
+                    404,
+                    Reason.SW_PROVIDER_TARGET_ABSENT,
+                    `no Lima VM ${targetName}`,
+                  );
+                }
+                const expectedGen =
+                  typeof body.expected_generation === "number" ? body.expected_generation : undefined;
+                if (expectedGen !== undefined && existing.generation !== expectedGen) {
+                  throw new BridgeRejection(
+                    409,
+                    Reason.SW_PROVIDER_TARGET_CHANGED,
+                    `${existing.forgeName} is at generation ${existing.generation}, not ${expectedGen}`,
+                  );
+                }
+
+                // Crash-safe in_place restore: record pending staging & retirement in persisted state BEFORE cloning.
+                const stagedVmName =
+                  pending?.stagingLimaName ?? `sw-restore-${randomBytes(8).toString("hex")}`;
+                const oldVmName = existing.vmName;
+                if (mapKey && !pending) {
+                  pendingRestores.set(mapKey, {
+                    instanceId,
+                    key,
+                    mode: "in_place",
+                    targetName: existing.forgeName,
+                    captureId,
+                    scopedCapture,
+                    stagingLimaName: stagedVmName,
+                    retireLimaName: oldVmName,
+                  });
+                  persistState();
+                }
+
+                let adoptedStage = false;
+                if (pending) {
+                  const liveBefore = await listLimaEntries();
+                  adoptedStage = liveBefore.has(stagedVmName);
+                }
+                if (!adoptedStage) {
+                  const cloned = await runner.exec(["clone", cap.cloneVmName, stagedVmName]);
+                  if (cloned.exitCode !== 0) {
+                    const liveErr = await listLimaEntries().catch(() => undefined);
+                    if (mapKey && liveErr && !liveErr.has(stagedVmName)) {
+                      pendingRestores.delete(mapKey);
+                      persistState();
+                    }
+                    throw new Error(`limactl clone failed during restore: ${textErr(cloned)}`);
+                  }
+                }
+
+                // Fetch live entries and build replacement record & receipt BEFORE mutating vms!
+                const live = await listLimaEntries();
+                const preservedForgeName = existing.forgeName;
+                const generation = nextNameGeneration(instanceId, preservedForgeName, existing.generation);
+                const rec: VmRecord = {
+                  resourceId: existing.resourceId,
+                  forgeName: preservedForgeName,
+                  vmName: stagedVmName,
+                  instanceId,
+                  generation,
+                  arch: cap.arch,
+                  cpus: cap.cpus,
+                  memoryMib: cap.memoryMib,
+                  metadata: { ...existing.metadata, ...metadata },
+                };
+                const receipt: CaptureReceipt = {
+                  action: "restore",
+                  capture: scopedCapture,
+                  resource: toResource(rec, live.get(stagedVmName)),
+                  repeated: adoptedStage,
+                  native: { capture: scopedCapture, vmName: stagedVmName, captureId, mode },
+                };
+
+                vms.delete(oldVmName);
+                vms.set(stagedVmName, rec);
+                recordOp(instanceId, key, "restore", preservedForgeName, 200, receipt);
+                // Keep pendingRestores[mapKey] (with retireLimaName: oldVmName) persisted until delete succeeds!
+                persistState();
+
+                // Delete old VM only AFTER replacement clone succeeded and state is durably persisted.
+                await deleteLimaVmStrict(oldVmName);
+                if (mapKey) {
+                  pendingRestores.delete(mapKey);
+                  persistState();
+                }
+                return jsonRes(receipt, 200);
+              }
+
+              // Restore into new VM (leaves restored VM stopped per Captures::restore contract).
+              if (!targetName) {
+                throw new BridgeRejection(400, Reason.SW_PROVIDER_ACTION_UNSUPPORTED, "missing target_name");
+              }
+              if (!pending && findOwnedVm(instanceId, targetName)) {
+                throw new BridgeRejection(
+                  409,
+                  Reason.SW_PROVIDER_RESOURCE_EXISTS,
+                  `Lima VM ${targetName} already exists`,
+                );
+              }
+
+              const vmName = pending?.stagingLimaName ?? limaVmNameFor(instanceId, targetName);
+              if (mapKey && !pending) {
+                pendingRestores.set(mapKey, {
+                  instanceId,
+                  key,
+                  mode: "new",
+                  targetName,
+                  captureId,
+                  scopedCapture,
+                  stagingLimaName: vmName,
+                });
+                persistState();
+              }
+
+              let adoptedClone = false;
+              if (pending) {
+                const liveBefore = await listLimaEntries();
+                adoptedClone = liveBefore.has(vmName);
+              }
+              if (!adoptedClone) {
+                const cloned = await runner.exec(["clone", cap.cloneVmName, vmName]);
+                if (cloned.exitCode !== 0) {
+                  const liveErr = await listLimaEntries().catch(() => undefined);
+                  if (mapKey && liveErr && !liveErr.has(vmName)) {
+                    pendingRestores.delete(mapKey);
+                    persistState();
+                  }
+                  throw new Error(`limactl clone failed during restore: ${textErr(cloned)}`);
+                }
+              }
+
+              const live = await listLimaEntries();
+              const resourceId = `res_lima_${randomUUID()}`;
+              const generation = nextNameGeneration(instanceId, targetName);
+              const rec: VmRecord = {
+                resourceId,
+                forgeName: targetName,
+                vmName,
+                instanceId,
+                generation,
+                arch: cap.arch,
+                cpus: cap.cpus,
+                memoryMib: cap.memoryMib,
+                metadata,
+              };
+              const receipt: CaptureReceipt = {
+                action: "restore",
+                capture: scopedCapture,
+                resource: toResource(rec, live.get(vmName)),
+                repeated: adoptedClone,
+                native: { capture: scopedCapture, vmName, captureId, mode },
+              };
+              vms.set(vmName, rec);
+              recordOp(instanceId, key, "restore", targetName, 200, receipt);
+              if (mapKey) pendingRestores.delete(mapKey);
+              persistState();
+              return jsonRes(receipt, 200);
+            }),
           );
-          if (replayed) return replayed;
-
-          const cap = captures.get(captureId);
-          if (!cap || cap.instanceId !== instanceId) {
-            throw new BridgeRejection(
-              404,
-              Reason.SW_PROVIDER_TARGET_ABSENT,
-              `Lima bridge holds no capture ${captureId}`,
-            );
-          }
-
-          const metadata =
-            body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata)
-              ? { ...(body.metadata as Record<string, string>) }
-              : {};
-
-          if (mode === "in_place") {
-            const existing = findOwnedVm(instanceId, targetName);
-            if (!existing) {
-              throw new BridgeRejection(
-                404,
-                Reason.SW_PROVIDER_TARGET_ABSENT,
-                `no Lima VM ${targetName}`,
-              );
-            }
-            const expectedGen =
-              typeof body.expected_generation === "number" ? body.expected_generation : undefined;
-            if (expectedGen !== undefined && existing.generation !== expectedGen) {
-              throw new BridgeRejection(
-                409,
-                Reason.SW_PROVIDER_TARGET_CHANGED,
-                `${existing.forgeName} is at generation ${existing.generation}, not ${expectedGen}`,
-              );
-            }
-
-            // Crash-safe in_place restore: clone to staging VM FIRST so original VM is untouched if clone fails.
-            const stagedVmName = `sw-restore-${randomBytes(8).toString("hex")}`;
-            const cloned = await runner.exec(["clone", cap.cloneVmName, stagedVmName]);
-            if (cloned.exitCode !== 0) {
-              throw new Error(`limactl clone failed during restore: ${textErr(cloned)}`);
-            }
-
-            const preservedForgeName = existing.forgeName;
-            const generation = nextNameGeneration(instanceId, preservedForgeName, existing.generation);
-            const rec: VmRecord = {
-              resourceId: existing.resourceId,
-              forgeName: preservedForgeName,
-              vmName: stagedVmName,
-              instanceId,
-              generation,
-              arch: cap.arch,
-              cpus: cap.cpus,
-              memoryMib: cap.memoryMib,
-              metadata: { ...existing.metadata, ...metadata },
-            };
-
-            const oldVmName = existing.vmName;
-            vms.delete(oldVmName);
-            vms.set(stagedVmName, rec);
-            const live = await listLimaEntries();
-            const receipt: CaptureReceipt = {
-              action: "restore",
-              capture: scopedCapture,
-              resource: toResource(rec, live.get(stagedVmName)),
-              repeated: false,
-              native: { capture: scopedCapture, vmName: stagedVmName, captureId, mode },
-            };
-            recordOp(instanceId, key, "restore", preservedForgeName, 200, receipt);
-            persistState();
-
-            // Delete old VM only AFTER replacement clone succeeded and state is durably persisted.
-            await runner.exec(["delete", "--force", oldVmName]).catch(() => {});
-            return jsonRes(receipt, 200);
-          }
-
-          // Restore into new VM (leaves restored VM stopped per Captures::restore contract).
-          if (!targetName) {
-            throw new BridgeRejection(400, Reason.SW_PROVIDER_ACTION_UNSUPPORTED, "missing target_name");
-          }
-          if (findOwnedVm(instanceId, targetName)) {
-            throw new BridgeRejection(
-              409,
-              Reason.SW_PROVIDER_RESOURCE_EXISTS,
-              `Lima VM ${targetName} already exists`,
-            );
-          }
-
-          const vmName = limaVmNameFor(instanceId, targetName);
-          const cloned = await runner.exec(["clone", cap.cloneVmName, vmName]);
-          if (cloned.exitCode !== 0) {
-            throw new Error(`limactl clone failed during restore: ${textErr(cloned)}`);
-          }
-
-          const resourceId = `res_lima_${randomUUID()}`;
-          const generation = nextNameGeneration(instanceId, targetName);
-          const rec: VmRecord = {
-            resourceId,
-            forgeName: targetName,
-            vmName,
-            instanceId,
-            generation,
-            arch: cap.arch,
-            cpus: cap.cpus,
-            memoryMib: cap.memoryMib,
-            metadata,
-          };
-          vms.set(vmName, rec);
-          const live = await listLimaEntries();
-          const receipt: CaptureReceipt = {
-            action: "restore",
-            capture: scopedCapture,
-            resource: toResource(rec, live.get(vmName)),
-            repeated: false,
-            native: { capture: scopedCapture, vmName, captureId, mode },
-          };
-          recordOp(instanceId, key, "restore", targetName, 200, receipt);
-          persistState();
-          return jsonRes(receipt, 200);
         }
 
         // ---- Retire capture ----
@@ -883,107 +1266,116 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
         // ---- Delete ----
         if (method === "DELETE" && sub === "") {
           const key = url.searchParams.get("key") ?? "";
-          const recForReplay = findOwnedVm(instanceId, identifier);
-          const replayed = checkReplay(
-            instanceId,
-            key,
-            "delete",
-            identifier,
-            recForReplay ? [recForReplay.resourceId, recForReplay.forgeName] : undefined,
-          );
-          if (replayed) return replayed;
-
-          const rec = findOwnedVm(instanceId, identifier);
-          if (!rec) {
-            throw new BridgeRejection(404, Reason.SW_PROVIDER_TARGET_ABSENT, `no Lima VM ${identifier}`);
-          }
-          const expectedGenRaw = url.searchParams.get("generation");
-          if (expectedGenRaw !== null) {
-            const expectedGen = Number(expectedGenRaw);
-            if (Number.isFinite(expectedGen) && rec.generation !== expectedGen) {
-              throw new BridgeRejection(
-                409,
-                Reason.SW_PROVIDER_TARGET_CHANGED,
-                `${rec.forgeName} is at generation ${rec.generation}, not ${expectedGen}`,
+          const lockTarget = findOwnedVm(instanceId, identifier);
+          const lockKey = `${instanceId}\0${lockTarget?.resourceId ?? identifier}`;
+          return await withVmLock(lockKey, () =>
+            trackInFlight(instanceId, key, async () => {
+              const recForReplay = findOwnedVm(instanceId, identifier);
+              const replayed = checkReplay(
+                instanceId,
+                key,
+                "delete",
+                identifier,
+                recForReplay ? [recForReplay.resourceId, recForReplay.forgeName] : undefined,
               );
-            }
-          }
-          const live = await listLimaEntries();
-          const beforeResource = toResource(rec, live.get(rec.vmName));
-          const del = await runner.exec(["delete", "--force", rec.vmName]);
-          if (del.exitCode !== 0) {
-            throw new Error(`limactl delete failed: ${textErr(del)}`);
-          }
-          vms.delete(rec.vmName);
-          const receipt: AllocationReceipt = {
-            action: "delete",
-            resource: beforeResource,
-            repeated: false,
-            native: { vmName: rec.vmName },
-          };
-          recordOp(instanceId, key, "delete", rec.resourceId, 200, receipt);
-          persistState();
-          return jsonRes(receipt, 200);
+              if (replayed) return replayed;
+
+              const rec = findOwnedVm(instanceId, identifier);
+              if (!rec) {
+                throw new BridgeRejection(404, Reason.SW_PROVIDER_TARGET_ABSENT, `no Lima VM ${identifier}`);
+              }
+              const expectedGenRaw = url.searchParams.get("generation");
+              if (expectedGenRaw !== null) {
+                const expectedGen = Number(expectedGenRaw);
+                if (Number.isFinite(expectedGen) && rec.generation !== expectedGen) {
+                  throw new BridgeRejection(
+                    409,
+                    Reason.SW_PROVIDER_TARGET_CHANGED,
+                    `${rec.forgeName} is at generation ${rec.generation}, not ${expectedGen}`,
+                  );
+                }
+              }
+              const live = await listLimaEntries();
+              const beforeResource = toResource(rec, live.get(rec.vmName));
+              await deleteLimaVmStrict(rec.vmName);
+              vms.delete(rec.vmName);
+              const receipt: AllocationReceipt = {
+                action: "delete",
+                resource: beforeResource,
+                repeated: false,
+                native: { vmName: rec.vmName },
+              };
+              recordOp(instanceId, key, "delete", rec.resourceId, 200, receipt);
+              persistState();
+              return jsonRes(receipt, 200);
+            }),
+          );
         }
 
         // ---- Start / Stop ----
         if (method === "POST" && (sub === "start" || sub === "stop")) {
           const key = typeof body.key === "string" ? body.key : "";
           const opKey = key ? `${key}:${sub}` : "";
-          const recForReplay = findOwnedVm(instanceId, identifier);
-          const replayed = checkReplay(
-            instanceId,
-            opKey,
-            sub,
-            identifier,
-            recForReplay ? [recForReplay.forgeName, recForReplay.resourceId] : undefined,
-          );
-          if (replayed) return replayed;
+          const lockTarget = findOwnedVm(instanceId, identifier);
+          const lockKey = `${instanceId}\0${lockTarget?.resourceId ?? identifier}`;
+          return await withVmLock(lockKey, () =>
+            trackInFlight(instanceId, opKey, async () => {
+              const recForReplay = findOwnedVm(instanceId, identifier);
+              const replayed = checkReplay(
+                instanceId,
+                opKey,
+                sub,
+                identifier,
+                recForReplay ? [recForReplay.forgeName, recForReplay.resourceId] : undefined,
+              );
+              if (replayed) return replayed;
 
-          const rec = findOwnedVm(instanceId, identifier);
-          if (!rec) {
-            throw new BridgeRejection(404, Reason.SW_PROVIDER_TARGET_ABSENT, `no Lima VM ${identifier}`);
-          }
-          const expectedGen =
-            typeof body.expected_generation === "number" ? body.expected_generation : undefined;
-          if (expectedGen !== undefined && rec.generation !== expectedGen) {
-            throw new BridgeRejection(
-              409,
-              Reason.SW_PROVIDER_TARGET_CHANGED,
-              `${rec.forgeName} is at generation ${rec.generation}, not ${expectedGen}`,
-            );
-          }
-          const live = await listLimaEntries();
-          const curState = mapLimaStatus(live.get(rec.vmName)?.status);
-          const desired = sub === "start" ? "running" : "stopped";
-          if (curState.kind === desired) {
-            const receipt: TransitionReceipt = {
-              action: sub,
-              resource: toResource(rec, live.get(rec.vmName)),
-              changed: false,
-              repeated: false,
-              native: { vmName: rec.vmName },
-            };
-            recordOp(instanceId, opKey, sub, rec.forgeName, 200, receipt);
-            persistState();
-            return jsonRes(receipt, 200);
-          }
-          const moved = await runner.exec([sub, rec.vmName]);
-          if (moved.exitCode !== 0) {
-            throw new Error(`limactl ${sub} failed: ${textErr(moved)}`);
-          }
-          // Do NOT bump rec.generation on start/stop (generation increments on in_place restore & recreate).
-          const after = await listLimaEntries();
-          const receipt: TransitionReceipt = {
-            action: sub,
-            resource: toResource(rec, after.get(rec.vmName)),
-            changed: true,
-            repeated: false,
-            native: { vmName: rec.vmName },
-          };
-          recordOp(instanceId, opKey, sub, rec.forgeName, 200, receipt);
-          persistState();
-          return jsonRes(receipt, 200);
+              const rec = findOwnedVm(instanceId, identifier);
+              if (!rec) {
+                throw new BridgeRejection(404, Reason.SW_PROVIDER_TARGET_ABSENT, `no Lima VM ${identifier}`);
+              }
+              const expectedGen =
+                typeof body.expected_generation === "number" ? body.expected_generation : undefined;
+              if (expectedGen !== undefined && rec.generation !== expectedGen) {
+                throw new BridgeRejection(
+                  409,
+                  Reason.SW_PROVIDER_TARGET_CHANGED,
+                  `${rec.forgeName} is at generation ${rec.generation}, not ${expectedGen}`,
+                );
+              }
+              const live = await listLimaEntries();
+              const curState = mapLimaStatus(live.get(rec.vmName)?.status);
+              const desired = sub === "start" ? "running" : "stopped";
+              if (curState.kind === desired) {
+                const receipt: TransitionReceipt = {
+                  action: sub,
+                  resource: toResource(rec, live.get(rec.vmName)),
+                  changed: false,
+                  repeated: false,
+                  native: { vmName: rec.vmName },
+                };
+                recordOp(instanceId, opKey, sub, rec.forgeName, 200, receipt);
+                persistState();
+                return jsonRes(receipt, 200);
+              }
+              const moved = await runner.exec([sub, rec.vmName]);
+              if (moved.exitCode !== 0) {
+                throw new Error(`limactl ${sub} failed: ${textErr(moved)}`);
+              }
+              // Do NOT bump rec.generation on start/stop (generation increments on in_place restore & recreate).
+              const after = await listLimaEntries();
+              const receipt: TransitionReceipt = {
+                action: sub,
+                resource: toResource(rec, after.get(rec.vmName)),
+                changed: true,
+                repeated: false,
+                native: { vmName: rec.vmName },
+              };
+              recordOp(instanceId, opKey, sub, rec.forgeName, 200, receipt);
+              persistState();
+              return jsonRes(receipt, 200);
+            }),
+          );
         }
 
         // ---- Exec ----
@@ -1057,74 +1449,80 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
         // ---- Capture (via `limactl clone`) ----
         if (method === "POST" && sub === "captures") {
           const key = typeof body.key === "string" ? body.key : "";
-          const recForReplay = findOwnedVm(instanceId, identifier);
-          const replayed = checkReplay(
-            instanceId,
-            key,
-            "capture",
-            identifier,
-            recForReplay ? [recForReplay.forgeName, recForReplay.resourceId] : undefined,
+          const lockTarget = findOwnedVm(instanceId, identifier);
+          const lockKey = `${instanceId}\0${lockTarget?.resourceId ?? identifier}`;
+          return await withVmLock(lockKey, () =>
+            trackInFlight(instanceId, key, async () => {
+              const recForReplay = findOwnedVm(instanceId, identifier);
+              const replayed = checkReplay(
+                instanceId,
+                key,
+                "capture",
+                identifier,
+                recForReplay ? [recForReplay.forgeName, recForReplay.resourceId] : undefined,
+              );
+              if (replayed) return replayed;
+
+              const rec = findOwnedVm(instanceId, identifier);
+              if (!rec) {
+                throw new BridgeRejection(404, Reason.SW_PROVIDER_TARGET_ABSENT, `no Lima VM ${identifier}`);
+              }
+              const expectedGen =
+                typeof body.expected_generation === "number" ? body.expected_generation : undefined;
+              if (expectedGen !== undefined && rec.generation !== expectedGen) {
+                throw new BridgeRejection(
+                  409,
+                  Reason.SW_PROVIDER_TARGET_CHANGED,
+                  `${rec.forgeName} is at generation ${rec.generation}, not ${expectedGen}`,
+                );
+              }
+
+              const liveBefore = await listLimaEntries();
+              const wasRunning = mapLimaStatus(liveBefore.get(rec.vmName)?.status).kind === "running";
+              if (wasRunning) {
+                const stopped = await runner.exec(["stop", rec.vmName]);
+                if (stopped.exitCode !== 0) {
+                  throw new Error(`limactl stop before clone failed: ${textErr(stopped)}`);
+                }
+              }
+
+              const captureId = `limacap_${randomBytes(8).toString("hex")}`;
+              const cloneVmName = sanitizeLimaVmName(`${CAPTURE_VM_PREFIX}${captureId}`);
+              try {
+                const cloned = await runner.exec(["clone", rec.vmName, cloneVmName]);
+                if (cloned.exitCode !== 0) {
+                  throw new Error(`limactl clone failed: ${textErr(cloned)}`);
+                }
+              } finally {
+                if (wasRunning) {
+                  await runner.exec(["start", rec.vmName]).catch(() => {});
+                }
+              }
+
+              const liveAfter = await listLimaEntries();
+              captures.set(captureId, {
+                captureId,
+                cloneVmName,
+                sourceVmName: rec.vmName,
+                sourceResourceId: rec.resourceId,
+                instanceId,
+                arch: rec.arch,
+                cpus: rec.cpus,
+                memoryMib: rec.memoryMib,
+              });
+              const scopedCapture = `${instanceId}::${captureId}`;
+              const receipt: CaptureReceipt = {
+                action: "checkpoint",
+                capture: scopedCapture,
+                resource: toResource(rec, liveAfter.get(rec.vmName)),
+                repeated: false,
+                native: { capture: scopedCapture, captureId, cloneVmName },
+              };
+              recordOp(instanceId, key, "capture", rec.forgeName, 200, receipt);
+              persistState();
+              return jsonRes(receipt, 200);
+            }),
           );
-          if (replayed) return replayed;
-
-          const rec = findOwnedVm(instanceId, identifier);
-          if (!rec) {
-            throw new BridgeRejection(404, Reason.SW_PROVIDER_TARGET_ABSENT, `no Lima VM ${identifier}`);
-          }
-          const expectedGen =
-            typeof body.expected_generation === "number" ? body.expected_generation : undefined;
-          if (expectedGen !== undefined && rec.generation !== expectedGen) {
-            throw new BridgeRejection(
-              409,
-              Reason.SW_PROVIDER_TARGET_CHANGED,
-              `${rec.forgeName} is at generation ${rec.generation}, not ${expectedGen}`,
-            );
-          }
-
-          const liveBefore = await listLimaEntries();
-          const wasRunning = mapLimaStatus(liveBefore.get(rec.vmName)?.status).kind === "running";
-          if (wasRunning) {
-            const stopped = await runner.exec(["stop", rec.vmName]);
-            if (stopped.exitCode !== 0) {
-              throw new Error(`limactl stop before clone failed: ${textErr(stopped)}`);
-            }
-          }
-
-          const captureId = `limacap_${randomBytes(8).toString("hex")}`;
-          const cloneVmName = sanitizeLimaVmName(`${CAPTURE_VM_PREFIX}${captureId}`);
-          try {
-            const cloned = await runner.exec(["clone", rec.vmName, cloneVmName]);
-            if (cloned.exitCode !== 0) {
-              throw new Error(`limactl clone failed: ${textErr(cloned)}`);
-            }
-          } finally {
-            if (wasRunning) {
-              await runner.exec(["start", rec.vmName]).catch(() => {});
-            }
-          }
-
-          captures.set(captureId, {
-            captureId,
-            cloneVmName,
-            sourceVmName: rec.vmName,
-            sourceResourceId: rec.resourceId,
-            instanceId,
-            arch: rec.arch,
-            cpus: rec.cpus,
-            memoryMib: rec.memoryMib,
-          });
-          const liveAfter = await listLimaEntries();
-          const scopedCapture = `${instanceId}::${captureId}`;
-          const receipt: CaptureReceipt = {
-            action: "checkpoint",
-            capture: scopedCapture,
-            resource: toResource(rec, liveAfter.get(rec.vmName)),
-            repeated: false,
-            native: { capture: scopedCapture, captureId, cloneVmName },
-          };
-          recordOp(instanceId, key, "capture", rec.forgeName, 200, receipt);
-          persistState();
-          return jsonRes(receipt, 200);
         }
 
         return jsonRes({ reason: Reason.SW_PROVIDER_ACTION_UNSUPPORTED, message: "unknown Lima bridge route" }, 404);

@@ -202,6 +202,8 @@ interface UnikraftOperation {
 export interface UnikraftPluginCommandLogsData {
   stdout: string;
   stderr: string;
+  stdout_avail?: number;
+  stderr_avail?: number;
   stdout_available?: number;
   stderr_available?: number;
   stdout_first?: number;
@@ -474,9 +476,31 @@ function nativeInstance(inst: UnikraftInstanceRecord): JsonValue {
   };
 }
 
-function decodeBase64Utf8(b64: unknown): string {
-  if (typeof b64 !== "string" || b64.length === 0) return "";
-  return Buffer.from(b64, "base64").toString("utf8");
+function decodeBase64Bytes(b64: unknown): Uint8Array {
+  if (typeof b64 !== "string" || b64.length === 0) return new Uint8Array(0);
+  return new Uint8Array(Buffer.from(b64, "base64"));
+}
+
+function classifyCheckpointState(raw?: string): "ready" | "pending" | "failed" {
+  const lower = (raw ?? "").trim().toLowerCase();
+  if (lower === "checkpoint" || lower === "ready" || lower === "stopped" || lower === "available") {
+    return "ready";
+  }
+  if (
+    lower === "error" ||
+    lower === "errored" ||
+    lower === "failed" ||
+    lower === "broken" ||
+    lower === "deleted"
+  ) {
+    return "failed";
+  }
+  return "pending";
+}
+
+function unikraftForkResourceId(instanceId: string, key: string): string {
+  const digest = createHash("sha256").update(`${instanceId}\0fork\0${key}`).digest("hex").slice(0, 24);
+  return `ukc-res-${digest}`;
 }
 
 function firstEntryFailure(data: unknown): { message?: string; error?: number } | undefined {
@@ -938,16 +962,9 @@ class UnikraftCloudInstance implements ComputeInstance {
     signal?: AbortSignal,
   ): Promise<UnikraftCheckpointRecord> {
     let latest = initial;
-    const isReady = (s?: string) => {
-      const lower = (s ?? "").toLowerCase();
-      return lower === "checkpoint" || lower === "ready" || lower === "stopped";
-    };
-    const isFailed = (s?: string) => {
-      const lower = (s ?? "").toLowerCase();
-      return lower === "error" || lower === "failed" || lower === "deleted";
-    };
-    if (isReady(latest.state)) return latest;
-    if (isFailed(latest.state)) {
+    const initialStatus = classifyCheckpointState(latest.state);
+    if (initialStatus === "ready") return latest;
+    if (initialStatus === "failed") {
       throw new Refusal(
         Reason.SW_PROVIDER_FAILED,
         `Unikraft Cloud checkpoint ${latest.uuid} entered ${latest.state}`,
@@ -961,8 +978,9 @@ class UnikraftCloudInstance implements ComputeInstance {
       const live = await this.getCheckpoint(latest.uuid, "checkpoint", resource, true, signal);
       if (live) {
         latest = live;
-        if (isReady(latest.state)) return latest;
-        if (isFailed(latest.state)) {
+        const liveStatus = classifyCheckpointState(latest.state);
+        if (liveStatus === "ready") return latest;
+        if (liveStatus === "failed") {
           throw new Refusal(
             Reason.SW_PROVIDER_FAILED,
             `Unikraft Cloud checkpoint ${latest.uuid} entered ${latest.state}`,
@@ -1160,7 +1178,7 @@ class UnikraftCloudInstance implements ComputeInstance {
           isWrite: true,
         });
       }
-      const mergedMeta = { ...metadata, ...extractUnikraftMetadata(inst) };
+      const mergedMeta = { ...extractUnikraftMetadata(inst), ...metadata };
       inst.annotations = mergedMeta;
       inst.env = { ...(inst.env ?? {}), ...buildMetaEnv(mergedMeta) };
       const settled = await this.waitInstanceState(inst.uuid, "stopped", "create", name, inst, cx.signal);
@@ -1495,6 +1513,31 @@ class UnikraftCloudInstance implements ComputeInstance {
     });
   }
 
+  private async bestEffortCleanupCommand(
+    uuid: string,
+    cmdUuid: string,
+    killFirst: boolean,
+  ): Promise<void> {
+    const encodedCmd = encodeURIComponent(cmdUuid);
+    if (killFirst) {
+      await this.net
+        .http(DEST_UNIKRAFT_API, {
+          method: "POST",
+          path: this.pluginPath(uuid, `/commands/${encodedCmd}/signal`),
+          json: { signal: 9 },
+          timeoutMs: 5_000,
+        })
+        .catch(() => {});
+    }
+    await this.net
+      .http(DEST_UNIKRAFT_API, {
+        method: "DELETE",
+        path: this.pluginPath(uuid, `/commands/${encodedCmd}`),
+        timeoutMs: 10_000,
+      })
+      .catch(() => {});
+  }
+
   private async execViaPlugin(
     uuid: string,
     command: string,
@@ -1505,7 +1548,7 @@ class UnikraftCloudInstance implements ComputeInstance {
       signal?: AbortSignal;
       machineName: string;
     },
-  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  ): Promise<{ exitCode: number; stdout: Uint8Array; stderr: Uint8Array }> {
     const resource = opts.machineName;
     let release: () => void;
     try {
@@ -1531,7 +1574,6 @@ class UnikraftCloudInstance implements ComputeInstance {
         ...(!hasStdin
           ? {
               req_timeout_s: Math.min(MAX_WAIT_SLICE_S, totalTimeoutS),
-              forget: true,
             }
           : {}),
       };
@@ -1595,17 +1637,43 @@ class UnikraftCloudInstance implements ComputeInstance {
         });
       }
 
+      const cmdUuid = started.uuid;
+
       // One-request fast path when command exited within `req_timeout_s` and returned inline logs.
       if (!hasStdin && started.logs !== undefined && started.exitcode !== null && started.exitcode !== undefined) {
         const exitCode = requireExitStatus(started.exitcode, "unikraft-cloud plugin /commands");
-        return {
-          exitCode,
-          stdout: decodeBase64Utf8(started.logs.stdout),
-          stderr: decodeBase64Utf8(started.logs.stderr),
-        };
+        let stdout = decodeBase64Bytes(started.logs.stdout);
+        let stderr = decodeBase64Bytes(started.logs.stderr);
+        const stdoutAvail =
+          started.logs.stdout_avail ?? started.logs.stdout_available ?? stdout.byteLength;
+        const stderrAvail =
+          started.logs.stderr_avail ?? started.logs.stderr_available ?? stderr.byteLength;
+        if (stdoutAvail > stdout.byteLength || stderrAvail > stderr.byteLength) {
+          const logsRes = await this.apiHttp("exec", {
+            method: "GET",
+            path: this.pluginPath(uuid, `/commands/${encodeURIComponent(cmdUuid)}/logs`),
+            signal: opts.signal,
+          });
+          if (logsRes.status !== 200) {
+            throw mapUpstreamHttpError(logsRes, {
+              provider: "unikraft-cloud",
+              action: "exec",
+              resource,
+              isWrite: false,
+            });
+          }
+          const logsEnv = this.parseEnvelope<UnikraftPluginCommandLogsData>(
+            logsRes,
+            "exec",
+            resource,
+            false,
+          );
+          stdout = decodeBase64Bytes(logsEnv.data?.stdout);
+          stderr = decodeBase64Bytes(logsEnv.data?.stderr);
+        }
+        await this.bestEffortCleanupCommand(uuid, cmdUuid, false);
+        return { exitCode, stdout, stderr };
       }
-
-      const cmdUuid = started.uuid;
 
       // Feed stdin chunks via POST .../commands/{cmdUuid}/stdin with eof: true on final chunk.
       if (hasStdin && opts.stdin) {
@@ -1641,6 +1709,7 @@ class UnikraftCloudInstance implements ComputeInstance {
       while (true) {
         const remainingMs = deadline - Date.now();
         if (remainingMs <= 0) {
+          await this.bestEffortCleanupCommand(uuid, cmdUuid, true);
           throw new Refusal(
             Reason.SW_PROVIDER_TIMEOUT,
             `command on ${resource} exceeded ${totalTimeoutS}s`,
@@ -1697,20 +1766,13 @@ class UnikraftCloudInstance implements ComputeInstance {
         false,
       );
 
-      // Best-effort delete of finished command record.
-      await this.net
-        .http(DEST_UNIKRAFT_API, {
-          method: "DELETE",
-          path: this.pluginPath(uuid, `/commands/${encodeURIComponent(cmdUuid)}`),
-          timeoutMs: 10_000,
-        })
-        .catch(() => {});
+      await this.bestEffortCleanupCommand(uuid, cmdUuid, false);
 
       const exitCode = requireExitStatus(inspectEnv.data?.exitcode, "unikraft-cloud plugin /commands/{uuid}");
       return {
         exitCode,
-        stdout: decodeBase64Utf8(logsEnv.data?.stdout),
-        stderr: decodeBase64Utf8(logsEnv.data?.stderr),
+        stdout: decodeBase64Bytes(logsEnv.data?.stdout),
+        stderr: decodeBase64Bytes(logsEnv.data?.stderr),
       };
     } finally {
       release();
@@ -1761,7 +1823,7 @@ class UnikraftCloudInstance implements ComputeInstance {
     if ("kind" in resolved) return resolved;
     let { uuid, fromCache } = resolved;
 
-    let ran: { exitCode: number; stdout: string; stderr: string };
+    let ran: { exitCode: number; stdout: Uint8Array; stderr: Uint8Array };
     try {
       ran = await this.execViaPlugin(uuid, cmd, {
         env: validatedEnv,
@@ -1792,8 +1854,8 @@ class UnikraftCloudInstance implements ComputeInstance {
       }
     }
 
-    if (ran.stdout) await output.stdout(ran.stdout);
-    if (ran.stderr) await output.stderr(ran.stderr);
+    if (ran.stdout.byteLength > 0) await output.stdout(ran.stdout);
+    if (ran.stderr.byteLength > 0) await output.stderr(ran.stderr);
     return Ran.exited(ran.exitCode);
   }
 
@@ -1865,6 +1927,43 @@ class UnikraftCloudInstance implements ComputeInstance {
     });
   }
 
+  private async deleteInstanceStrict(
+    uuid: string,
+    action: Action,
+    resource: string,
+    idempotencyKey: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const delRes = await this.apiHttp(action, {
+      method: "DELETE",
+      path: `/v1/instances/${encodeURIComponent(uuid)}`,
+      headers: { "Idempotency-Key": idempotencyKey },
+      timeoutMs: 60_000,
+      signal,
+    });
+    if (delRes.status === 404) return;
+    if (delRes.status !== 200 && delRes.status !== 202 && delRes.status !== 204) {
+      throw mapUpstreamHttpError(delRes, {
+        provider: "unikraft-cloud",
+        action,
+        resource,
+        isWrite: true,
+        bytesSent: true,
+      });
+    }
+    if (delRes.body.byteLength > 0) {
+      try {
+        this.parseEnvelope(delRes, action, resource, true);
+      } catch (err) {
+        // Per-item error code 8 ("no such resource") means the old instance is already gone.
+        if (err instanceof Refusal && err.reason === Reason.SW_PROVIDER_TARGET_ABSENT) {
+          return;
+        }
+        throw err;
+      }
+    }
+  }
+
   async restore(cx: EffectContext, request: RestoreRequest): Promise<CaptureReceipt> {
     const prev = await orUnknown("restore", () => this.fetchOperation(cx.key, cx.signal));
     if (prev.found && prev.source === "endpoint" && prev.operation.status >= 200 && prev.operation.status < 300) {
@@ -1889,27 +1988,69 @@ class UnikraftCloudInstance implements ComputeInstance {
         (inst) => extractUnikraftMetadata(inst)[SW_RESTORE_ATTEMPT_META] === cx.key,
       );
       if (byRestoreAttempt) {
-        // Clean up any leftover older instance if a crash occurred between create and delete.
-        const logicalId = instanceResourceId(byRestoreAttempt);
+        // Verify replacement is settled (never delete original VM or succeed if broken!).
+        const initialState = mapUnikraftState(byRestoreAttempt.state);
+        if (initialState.kind === "broken") {
+          throw new Refusal(
+            Reason.SW_PROVIDER_FAILED,
+            `Unikraft Cloud replacement instance ${byRestoreAttempt.uuid} for ${targetName} is broken (state=${byRestoreAttempt.state ?? "broken"})`,
+          )
+            .withAction("restore")
+            .withResource(targetName);
+        }
+        if (initialState.kind === "running") {
+          const stopRes = await this.apiHttp("restore", {
+            method: "PUT",
+            path: `/v1/instances/${encodeURIComponent(byRestoreAttempt.uuid)}/stop`,
+            json: {},
+            headers: { "Idempotency-Key": `${cx.key}-stop-new` },
+            signal: cx.signal,
+          });
+          if (stopRes.status >= 200 && stopRes.status < 300 && stopRes.body.byteLength > 0) {
+            this.parseEnvelope(stopRes, "restore", targetName, true);
+          } else if (stopRes.status < 200 || stopRes.status >= 300) {
+            throw mapUpstreamHttpError(stopRes, {
+              provider: "unikraft-cloud",
+              action: "restore",
+              resource: targetName,
+              isWrite: true,
+              bytesSent: true,
+            });
+          }
+        }
+        const settledReplacement = await this.waitInstanceState(
+          byRestoreAttempt.uuid,
+          "stopped",
+          "restore",
+          targetName,
+          byRestoreAttempt,
+          cx.signal,
+        );
+        // Clean up all superseded older instances only after replacement is verified stopped.
+        const logicalId = instanceResourceId(settledReplacement);
         const staleOld = owned.filter(
           (inst) =>
-            inst.uuid !== byRestoreAttempt.uuid &&
+            inst.uuid !== settledReplacement.uuid &&
             (instanceResourceId(inst) === logicalId || instanceForgeName(inst) === targetName),
         );
         for (const old of staleOld) {
-          await this.apiHttp("restore", {
-            method: "DELETE",
-            path: `/v1/instances/${encodeURIComponent(old.uuid)}`,
-            headers: { "Idempotency-Key": `${cx.key}-del-${old.uuid}` },
-            signal: cx.signal,
-          }).catch(() => {});
+          await this.deleteInstanceStrict(
+            old.uuid,
+            "restore",
+            targetName,
+            `${cx.key}-del-${old.uuid}`,
+            cx.signal,
+          );
+          this.recentAllocations.forget(targetName, old.uuid);
         }
+        this.runningCache.delete(targetName);
+        this.rememberAllocation(settledReplacement);
         return {
           action: "restore",
           capture: request.capture,
-          resource: this.toResource(byRestoreAttempt),
+          resource: this.toResource(settledReplacement),
           repeated: true,
-          native: nativeInstance(byRestoreAttempt),
+          native: nativeInstance(settledReplacement),
         };
       }
 
@@ -2008,12 +2149,20 @@ class UnikraftCloudInstance implements ComputeInstance {
           isWrite: true,
         });
       }
-      const mergedMeta = { ...metadata, ...extractUnikraftMetadata(replacement) };
+      const mergedMeta = { ...extractUnikraftMetadata(replacement), ...metadata };
       replacement.annotations = mergedMeta;
       replacement.env = { ...(replacement.env ?? {}), ...buildMetaEnv(mergedMeta) };
 
       // Ensure replacement is verified stopped BEFORE deleting the old instance.
       let settledReplacement = replacement;
+      if (mapUnikraftState(settledReplacement.state).kind === "broken") {
+        throw new Refusal(
+          Reason.SW_PROVIDER_FAILED,
+          `Unikraft Cloud replacement instance ${replacement.uuid} for ${targetName} is broken (state=${settledReplacement.state ?? "broken"})`,
+        )
+          .withAction("restore")
+          .withResource(targetName);
+      }
       if (mapUnikraftState(settledReplacement.state).kind === "running") {
         const stopRes = await this.apiHttp("restore", {
           method: "PUT",
@@ -2024,6 +2173,14 @@ class UnikraftCloudInstance implements ComputeInstance {
         });
         if (stopRes.status >= 200 && stopRes.status < 300 && stopRes.body.byteLength > 0) {
           this.parseEnvelope(stopRes, "restore", targetName, true);
+        } else if (stopRes.status < 200 || stopRes.status >= 300) {
+          throw mapUpstreamHttpError(stopRes, {
+            provider: "unikraft-cloud",
+            action: "restore",
+            resource: targetName,
+            isWrite: true,
+            bytesSent: true,
+          });
         }
       }
       settledReplacement = await this.waitInstanceState(
@@ -2036,25 +2193,13 @@ class UnikraftCloudInstance implements ComputeInstance {
       );
 
       // Now delete the old instance only after replacement is created and verified stopped.
-      const delRes = await this.apiHttp("restore", {
-        method: "DELETE",
-        path: `/v1/instances/${encodeURIComponent(current.uuid)}`,
-        headers: { "Idempotency-Key": `${cx.key}-del-old` },
-        timeoutMs: 60_000,
-        signal: cx.signal,
-      });
-      if (delRes.status !== 200 && delRes.status !== 202 && delRes.status !== 204 && delRes.status !== 404) {
-        throw mapUpstreamHttpError(delRes, {
-          provider: "unikraft-cloud",
-          action: "restore",
-          resource: targetName,
-          isWrite: true,
-          bytesSent: true,
-        });
-      }
-      if (delRes.status >= 200 && delRes.status < 300 && delRes.body.byteLength > 0) {
-        this.parseEnvelope(delRes, "restore", targetName, true);
-      }
+      await this.deleteInstanceStrict(
+        current.uuid,
+        "restore",
+        targetName,
+        `${cx.key}-del-old`,
+        cx.signal,
+      );
 
       this.recentAllocations.forget(targetName, current.uuid);
       this.runningCache.delete(targetName);
@@ -2103,8 +2248,13 @@ class UnikraftCloudInstance implements ComputeInstance {
         .withResource(request.capture);
     }
 
+    // Unikraft merges checkpoint annotations into the restored instance; always explicitly override
+    // logical identity, generation, and restore attempt so forks never inherit the source's ID.
     const metadata = this.resolveMetadata(cx, targetName);
-    metadata[SW_GENERATION_META] = String(this.nextGeneration());
+    metadata[SW_META_INSTANCE] = this.instanceId;
+    metadata[SW_RESOURCE_ID_META] = unikraftForkResourceId(this.instanceId, cx.key);
+    metadata[SW_GENERATION_META] = "1";
+    metadata[SW_RESTORE_ATTEMPT_META] = cx.key;
     const createPayload: Record<string, unknown> = {
       name: unikraftInstanceName(targetName),
       checkpoint: { uuid: rawCheckpointUuid },
@@ -2146,7 +2296,7 @@ class UnikraftCloudInstance implements ComputeInstance {
           isWrite: true,
         });
       }
-      const mergedMeta = { ...metadata, ...extractUnikraftMetadata(inst) };
+      const mergedMeta = { ...extractUnikraftMetadata(inst), ...metadata };
       inst.annotations = mergedMeta;
       inst.env = { ...(inst.env ?? {}), ...buildMetaEnv(mergedMeta) };
       const settled = await this.waitInstanceState(inst.uuid, "stopped", "restore", targetName, inst, cx.signal);
@@ -2248,8 +2398,25 @@ class UnikraftCloudInstance implements ComputeInstance {
           );
         }
         const expected = unikraftCheckpointNameFor(this.instanceId, cx.key);
-        const cp = checkpoints.find((c) => c.name === expected);
+        let cp = checkpoints.find((c) => c.name === expected);
         if (!cp) return FoundResult.absent(`Unikraft Cloud lists no checkpoint for key ${cx.key}`);
+        if (!cp.state) {
+          const detail = await this.getCheckpoint(
+            cp.uuid,
+            "checkpoint",
+            attempted.request.resource,
+            false,
+            cx.signal,
+          ).catch(() => undefined);
+          if (detail) cp = detail;
+        }
+        const cpStatus = classifyCheckpointState(cp.state);
+        if (cpStatus === "pending") return FoundResult.pending(1000);
+        if (cpStatus === "failed") {
+          return FoundResult.unknown(
+            `Unikraft Cloud checkpoint ${cp.uuid} failed (state=${cp.state ?? "failed"})`,
+          );
+        }
         const scoped = scopeCapture(this.instanceId, cp.uuid);
         return FoundResult.completedCaptured({
           action: "checkpoint",
@@ -2331,7 +2498,19 @@ class UnikraftCloudInstance implements ComputeInstance {
             return FoundResult.absent(`Unikraft Cloud lists no in-place restore for ${targetName} under ${cx.key}`);
           }
           const st = mapUnikraftState(matched.state);
-          if (st.kind === "moving") return FoundResult.pending(1000);
+          if (st.kind === "broken") {
+            return FoundResult.unknown(
+              `Unikraft Cloud in-place restore replacement ${matched.uuid} failed (state=${matched.state ?? "broken"})`,
+            );
+          }
+          if (st.kind !== "stopped") return FoundResult.pending(1000);
+          const logicalId = instanceResourceId(matched);
+          const staleOld = owned.filter(
+            (inst) =>
+              inst.uuid !== matched.uuid &&
+              (instanceResourceId(inst) === logicalId || instanceForgeName(inst) === targetName),
+          );
+          if (staleOld.length > 0) return FoundResult.pending(1000);
           return FoundResult.completedCaptured({
             action: "restore",
             capture: attempted.request.capture,
@@ -2345,7 +2524,12 @@ class UnikraftCloudInstance implements ComputeInstance {
           return FoundResult.absent(`Unikraft Cloud lists no restored instance for attempt ${cx.key}`);
         }
         const st = mapUnikraftState(matched.state);
-        if (st.kind === "moving") return FoundResult.pending(1000);
+        if (st.kind === "broken") {
+          return FoundResult.unknown(
+            `Unikraft Cloud restored instance ${matched.uuid} failed (state=${matched.state ?? "broken"})`,
+          );
+        }
+        if (st.kind !== "stopped") return FoundResult.pending(1000);
         return FoundResult.completedCaptured({
           action: "restore",
           capture: attempted.request.capture,

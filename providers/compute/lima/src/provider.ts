@@ -5,7 +5,6 @@
  * Talks to the local `bridge/server.ts` daemon over a declared Unix domain socket
  * (`lima-bridge`), keeping the provider process strictly inside `swd`'s confinement box.
  */
-import { join } from "node:path";
 import {
   admitRestoreInto,
   admitVerb,
@@ -56,19 +55,18 @@ import {
   type TransitionReceipt,
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 
-export function defaultLimaSocket(env: Record<string, string | undefined> = process.env): string {
-  const runtimeDir = env.XDG_RUNTIME_DIR?.trim();
-  const candidate = join(runtimeDir || "/tmp", "somewhere-lima", "bridge.sock");
-  return candidate.length <= 100 ? candidate : "/tmp/somewhere-lima/bridge.sock";
+export function defaultLimaSocket(): string {
+  const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+  return `/tmp/sw-lima-${uid}/bridge.sock`;
 }
 
 export const DEST_LIMA_BRIDGE = "lima-bridge";
 /**
- * Deterministic fallback socket path declared in the static provider manifest
- * (must not depend on caller env vars like `XDG_RUNTIME_DIR` so the manifest
- * digest is identical when `swd` spawns the provider in a sanitized environment).
+ * Deterministic per-UID Unix socket path declared in the static provider manifest
+ * and matched verbatim by `bridge/server.ts` (independent of caller env vars like
+ * `XDG_RUNTIME_DIR` and always <= 100 bytes for `sun_path`).
  */
-export const DEFAULT_LIMA_SOCKET = "/tmp/somewhere-lima/bridge.sock";
+export const DEFAULT_LIMA_SOCKET = defaultLimaSocket();
 const LIMA_INSTANCE_HEADER = "X-Sw-Lima-Instance";
 const DEFAULT_GUEST_HOME = "/tmp";
 const MAX_MEMORY_MIB = 65536;
@@ -461,12 +459,16 @@ class LimaInstance implements ComputeInstance {
     try {
       const found = await this.bridgeRequest<
         | { kind: "absent" }
+        | { kind: "pending"; retry_ms?: number }
         | { kind: "completed"; receipt: AllocationReceipt | TransitionReceipt | CaptureReceipt }
       >("/v1/lookup", {
         method: "POST",
         json: { key: opKey },
         signal: cx.signal,
       });
+      if (found.kind === "pending") {
+        return FoundResult.pending(found.retry_ms ?? 500);
+      }
       if (found.kind === "absent") {
         return FoundResult.absent(`Lima bridge has no recorded operation for key ${opKey}`);
       }

@@ -31,6 +31,7 @@ export interface FakeLimaController {
   history: string[][];
   setAvailable(available: boolean): void;
   failNext(cmd: string, message?: string): void;
+  delayNext(cmd: string, ms: number): void;
   timeoutNextShell(): void;
 }
 
@@ -44,6 +45,7 @@ export function createFakeLimaRunner(
   const history: string[][] = [];
   let available = true;
   const pendingFailures = new Map<string, string>();
+  const pendingDelays = new Map<string, number>();
   let forceNextShellTimeout = false;
   const normalizedHome = guestHome.replace(/\/+$/, "") || "/";
 
@@ -67,6 +69,11 @@ export function createFakeLimaRunner(
       }
 
       const cmd = args[0] ?? "";
+      if (pendingDelays.has(cmd)) {
+        const ms = pendingDelays.get(cmd)!;
+        pendingDelays.delete(cmd);
+        await Bun.sleep(ms);
+      }
       if (pendingFailures.has(cmd)) {
         const msg = pendingFailures.get(cmd)!;
         pendingFailures.delete(cmd);
@@ -102,6 +109,13 @@ export function createFakeLimaRunner(
         let memoryGib = 2;
         let arch = process.arch === "arm64" ? "aarch64" : "x86_64";
         for (const arg of args.slice(1)) {
+          if (arg === "--mount=none") {
+            return {
+              exitCode: 1,
+              stdout: new Uint8Array(),
+              stderr: enc("unknown flag syntax --mount=none (use boolean --mount-none)\n"),
+            };
+          }
           if (arg.startsWith("--name=")) name = arg.slice("--name=".length);
           else if (arg.startsWith("--cpus=")) cpus = Number(arg.slice("--cpus=".length)) || 2;
           else if (arg.startsWith("--memory=")) memoryGib = Number(arg.slice("--memory=".length)) || 2;
@@ -261,6 +275,9 @@ export function createFakeLimaRunner(
     },
     failNext(cmd: string, message = `injected ${cmd} failure`) {
       pendingFailures.set(cmd, message);
+    },
+    delayNext(cmd: string, ms: number) {
+      pendingDelays.set(cmd, ms);
     },
     timeoutNextShell() {
       forceNextShellTimeout = true;

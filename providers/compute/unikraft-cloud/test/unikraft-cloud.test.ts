@@ -84,7 +84,13 @@ function makeReadCx(instance = "ukc-test") {
   };
 }
 
-function collectOutput(): { writer: RunOutputWriter; stdout: () => string; stderr: () => string } {
+function collectOutput(): {
+  writer: RunOutputWriter;
+  stdout: () => string;
+  stderr: () => string;
+  stdoutBytes: () => Uint8Array;
+  stderrBytes: () => Uint8Array;
+} {
   const outChunks: Buffer[] = [];
   const errChunks: Buffer[] = [];
   return {
@@ -99,6 +105,8 @@ function collectOutput(): { writer: RunOutputWriter; stdout: () => string; stder
     },
     stdout: () => Buffer.concat(outChunks).toString("utf8"),
     stderr: () => Buffer.concat(errChunks).toString("utf8"),
+    stdoutBytes: () => new Uint8Array(Buffer.concat(outChunks)),
+    stderrBytes: () => new Uint8Array(Buffer.concat(errChunks)),
   };
 }
 
@@ -401,6 +409,201 @@ describe("provider-unikraft-cloud manifest, metro/URL validation, and @unikraft/
         }),
       ).rejects.toMatchObject({ reason: Reason.SW_PROVIDER_TARGET_ABSENT });
       expect(mock.instances.size).toBe(1);
+    } finally {
+      await mock.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("fork restore overrides sw.resource_id/generation/restore_attempt; binary exec & truncated inline logs; timeout kills command; safe in_place replay & capture/restore lookup", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ukc-hardening-"));
+    const mock = await startMockUnikraftCloud(dir, 0, {
+      metro: "fra",
+      disableOperationsLedger: true,
+      inlineLogCapBytes: 4,
+    });
+    try {
+      const app = createUnikraftCloudProvider({
+        base: mock.baseUrl,
+        guestExecReadyPollMs: 10,
+        lifecyclePollMs: 10,
+        lifecycleSettleTimeoutMs: 500,
+      });
+      const inst = await app.spec.configure(
+        { metro: "fra", memory_mib: 2048 },
+        { instance: "ukc-hard", clock: makeReadCx().clock, net: makeUkcNet(mock) },
+      );
+
+      // 1. Allocate -> capture -> in_place restore -> capture again -> fork (new) restore
+      // Verifies that checkpoint-inherited sw.resource_id & sw.restore_attempt from in_place are overridden!
+      const src = await inst.allocate!(makeCx("k-src"), { name: "src-vm", spec: {} });
+      const cap1 = await inst.capture!(makeCx("k-cap-1"), { resource: "src-vm", generation: src.resource.generation });
+      const inPlace = await inst.restore!(makeCx("k-inplace-1"), {
+        capture: cap1.capture,
+        into: { in_place: { resource: "src-vm", generation: src.resource.generation } },
+      });
+      expect(inPlace.resource.id).toBe(src.resource.id);
+      const cap2 = await inst.capture!(makeCx("k-cap-2"), {
+        resource: "src-vm",
+        generation: inPlace.resource.generation,
+      });
+      const forked = await inst.restore!(makeCx("k-fork-1"), {
+        capture: cap2.capture,
+        into: { new: { name: "fork-vm", spec: {} } },
+      });
+      expect(forked.resource.name).toBe("fork-vm");
+      expect(forked.resource.id).not.toBe(src.resource.id);
+      expect(forked.resource.generation).toBe(1);
+      expect(forked.resource.metadata?.["sw.resource_id"]).toBe(forked.resource.id);
+      expect(forked.resource.metadata?.["sw.generation"]).toBe("1");
+      expect(forked.resource.metadata?.["sw.restore_attempt"]).toBe("k-fork-1");
+
+      // 2. Binary-safe exec output (inline truncated -> full /logs fetch preserves non-UTF8 bytes verbatim)
+      await inst.start!(makeCx("k-start-fork"), { resource: "fork-vm", generation: forked.resource.generation });
+      const binOut = collectOutput();
+      const binRes = await inst.run!(
+        makeCx("k-bin-out"),
+        {
+          machine: "fork-vm",
+          argv: ["sh", "-c", "printf '\\377\\000\\001\\376\\252\\273' ; printf '\\376\\000\\377' >&2"],
+          dir: "home",
+          timeoutMs: 10_000,
+          timeoutRaw: "PT10S",
+        },
+        binOut.writer,
+      );
+      expect(binRes).toEqual({ kind: "exited", status: 0 });
+      expect([...binOut.stdoutBytes()]).toEqual([0xff, 0x00, 0x01, 0xfe, 0xaa, 0xbb]);
+      expect([...binOut.stderrBytes()]).toEqual([0xfe, 0x00, 0xff]);
+      // Verify /logs was fetched because inlineLogCapBytes=4 < 6 bytes
+      expect(mock.server.requests.some((r) => r.method === "GET" && r.path.endsWith("/logs"))).toBe(true);
+
+      // 3. Timeout on wait_timeout kills & deletes command before throwing SW_PROVIDER_TIMEOUT
+      const sigCountBefore = mock.signaledCommands.length;
+      const delCountBefore = mock.deletedCommands.length;
+      await expect(
+        inst.run!(
+          makeCx("k-timeout"),
+          {
+            machine: "fork-vm",
+            argv: ["sh", "-c", "sleep 5"],
+            dir: "home",
+            stdin: new Uint8Array([0x0a]),
+            timeoutMs: 120,
+            timeoutRaw: "PT0.12S",
+          },
+          collectOutput().writer,
+        ),
+      ).rejects.toMatchObject({ reason: Reason.SW_PROVIDER_TIMEOUT });
+      expect(mock.signaledCommands.length).toBeGreaterThan(sigCountBefore);
+      expect(mock.deletedCommands.length).toBeGreaterThan(delCountBefore);
+
+      // 4. capture lookup respects upstream checkpoint state (creating -> pending, failed -> unknown, ready -> completed)
+      const expectedPendingName = [...mock.checkpoints.values()][0]!;
+      const cpPendingUuid = "ukccp-state-test";
+      const pendingKey = "k-cap-state-check";
+      const expectedName = `sw-ukc-${createHash("sha256").update(`ukc-hard\0${pendingKey}`).digest("hex").slice(0, 24)}`;
+      mock.checkpoints.set(cpPendingUuid, {
+        ...expectedPendingName,
+        uuid: cpPendingUuid,
+        name: expectedName,
+        state: "creating",
+      });
+      const pendingFound = await inst.lookup!(
+        makeCx(pendingKey),
+        { verb: "capture", request: { resource: "src-vm" } },
+      );
+      expect(pendingFound.kind).toBe("pending");
+
+      mock.checkpoints.get(cpPendingUuid)!.state = "failed";
+      const failedFound = await inst.lookup!(
+        makeCx(pendingKey),
+        { verb: "capture", request: { resource: "src-vm" } },
+      );
+      expect(failedFound.kind).toBe("unknown");
+
+      mock.checkpoints.get(cpPendingUuid)!.state = "ready";
+      const readyFound = await inst.lookup!(
+        makeCx(pendingKey),
+        { verb: "capture", request: { resource: "src-vm" } },
+      );
+      expect(readyFound.kind).toBe("completed");
+
+      // 5. Safe in_place restore replay & lookup:
+      // Seed an interrupted in_place restore where both original and replacement exist
+      const brokenReplUuid = "ukc-broken-repl";
+      const oldUuid = "ukc-old-orig";
+      mock.seedInstance({
+        status: "success",
+        uuid: oldUuid,
+        name: "victim-vm",
+        state: "stopped",
+        annotations: {
+          "sw.managed": "true",
+          "sw.instance": "ukc-hard",
+          "sw.name": "victim-vm",
+          "sw.resource_id": "res-victim",
+          "sw.generation": "1",
+        },
+      });
+      mock.seedInstance({
+        status: "success",
+        uuid: brokenReplUuid,
+        name: "victim-vm-r-broken",
+        state: "error",
+        annotations: {
+          "sw.managed": "true",
+          "sw.instance": "ukc-hard",
+          "sw.name": "victim-vm",
+          "sw.resource_id": "res-victim",
+          "sw.generation": "2",
+          "sw.restore_attempt": "k-res-broken",
+        },
+      });
+      const lookupBroken = await inst.lookup!(
+        makeCx("k-res-broken"),
+        { verb: "restore", request: { capture: cap1.capture, into: { in_place: { resource: "victim-vm", generation: 1 } } } },
+      );
+      expect(lookupBroken.kind).toBe("unknown");
+      await expect(
+        inst.restore!(makeCx("k-res-broken"), {
+          capture: cap1.capture,
+          into: { in_place: { resource: "victim-vm", generation: 1 } },
+        }),
+      ).rejects.toMatchObject({ reason: Reason.SW_PROVIDER_FAILED });
+      // Original VM MUST still exist!
+      expect(mock.instances.has(oldUuid)).toBe(true);
+
+      // Now mark replacement stopped while old duplicate still exists -> lookup returns pending
+      mock.instances.get(brokenReplUuid)!.state = "stopped";
+      const lookupDup = await inst.lookup!(
+        makeCx("k-res-broken"),
+        { verb: "restore", request: { capture: cap1.capture, into: { in_place: { resource: "victim-vm", generation: 1 } } } },
+      );
+      expect(lookupDup.kind).toBe("pending");
+
+      // Inject 500 on DELETE of old VM -> replay MUST fail (not swallow delete error!)
+      mock.server.injectStatus(500, { status: "error", message: "delete failed" }, { method: "DELETE", pathPrefix: `/v1/instances/${oldUuid}` });
+      await expect(
+        inst.restore!(makeCx("k-res-broken"), {
+          capture: cap1.capture,
+          into: { in_place: { resource: "victim-vm", generation: 1 } },
+        }),
+      ).rejects.toBeInstanceOf(OutcomeUnknown);
+      expect(mock.instances.has(oldUuid)).toBe(true);
+
+      // Next replay succeeds in deleting old VM -> lookup now returns completed
+      const replayOk = await inst.restore!(makeCx("k-res-broken"), {
+        capture: cap1.capture,
+        into: { in_place: { resource: "victim-vm", generation: 1 } },
+      });
+      expect(replayOk.repeated).toBe(true);
+      expect(mock.instances.has(oldUuid)).toBe(false);
+      const lookupDone = await inst.lookup!(
+        makeCx("k-res-broken"),
+        { verb: "restore", request: { capture: cap1.capture, into: { in_place: { resource: "victim-vm", generation: 1 } } } },
+      );
+      expect(lookupDone.kind).toBe("completed");
     } finally {
       await mock.close();
       rmSync(dir, { recursive: true, force: true });

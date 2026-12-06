@@ -471,4 +471,219 @@ describe("provider-blaxel manifest, validation, and full @blaxel/core@0.3.42 lif
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("waits for DEPLOYED before /archive on restore, passes labels on /fork, gates lookup on ARCHIVED & snapshot status, paginates cursors, checks exec status enum, and caps preview token TTL", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "blaxel-hardening-"));
+    const mock = await startMockBlaxel(dir, 0, {
+      workspace: "acme",
+      disableOperationsLedger: true,
+      pageSize: 2,
+      restoreStartsDeploying: true,
+    });
+    try {
+      const app = createBlaxelProvider({
+        apiBase: mock.apiBase,
+        runBase: mock.runBase,
+        guestExecReadyPollMs: 10,
+        lifecyclePollMs: 10,
+        lifecycleSettleTimeoutMs: 2_000,
+      });
+      const inst = await app.spec.configure(
+        { workspace: "acme", memory_mib: 4096 },
+        { instance: "blx-hard", clock: makeReadCx().clock, net: makeBlaxelNet(mock) },
+      );
+
+      // 1. Paginated listSandboxes & listSnapshots across multiple cursor pages
+      const names = ["pg-1", "pg-2", "pg-3", "pg-4", "pg-5"];
+      const allocated: Array<{ id: string; generation: number }> = [];
+      for (let i = 0; i < names.length; i++) {
+        const res = await inst.allocate!(makeCx(`k-pg-a-${i}`), { name: names[i]!, spec: {} });
+        allocated.push({ id: res.resource.id, generation: res.resource.generation });
+      }
+      const fullPage = await inst.list(makeReadCx("blx-hard"), { names: [] });
+      expect(fullPage.resources.map((r) => r.name).sort()).toEqual([...names].sort());
+      expect(fullPage.coverage[0]?.complete).toBe(true);
+
+      // Capped pagination sets complete: false
+      const cappedApp = createBlaxelProvider({
+        apiBase: mock.apiBase,
+        runBase: mock.runBase,
+        maxListPages: 1,
+      });
+      const cappedInst = await cappedApp.spec.configure(
+        { workspace: "acme" },
+        { instance: "blx-hard", clock: makeReadCx().clock, net: makeBlaxelNet(mock) },
+      );
+      const cappedPage = await cappedInst.list(makeReadCx("blx-hard"), { names: [] });
+      expect(cappedPage.resources.length).toBe(2);
+      expect(cappedPage.coverage[0]?.complete).toBe(false);
+
+      // Create 3 snapshots (spanning 2 cursor pages with pageSize=2)
+      const cap1 = await inst.capture!(makeCx("k-cap-1"), { resource: "pg-1", generation: allocated[0]!.generation });
+      const cap2 = await inst.capture!(makeCx("k-cap-2"), { resource: "pg-2", generation: allocated[1]!.generation });
+      const cap3 = await inst.capture!(makeCx("k-cap-3"), { resource: "pg-3", generation: allocated[2]!.generation });
+      // Retire lookup sees snapshot on page 2 (not false-positive completed!)
+      const retireStillPresent = await inst.lookup!(
+        makeCx("k-ret-check"),
+        { verb: "retire", request: { capture: cap3.capture, resource: "pg-3" } },
+      );
+      expect(retireStillPresent.kind).toBe("absent");
+
+      // 2. Restore waits for DEPLOYED before /archive (mock returns 409 if /archive called while DEPLOYING!)
+      const inPlace = await inst.restore!(makeCx("k-res-ip"), {
+        capture: cap1.capture,
+        into: { in_place: { resource: "pg-1", generation: allocated[0]!.generation } },
+      });
+      expect(inPlace.resource.state.kind).toBe("stopped");
+      expect(inPlace.resource.generation).toBe(allocated[0]!.generation + 1);
+
+      // Fork passes metadata.labels directly in POST /snapshots/{id}/fork and waits DEPLOYED -> ARCHIVED
+      const forked = await inst.restore!(makeCx("k-res-fork"), {
+        capture: cap2.capture,
+        into: { new: { name: "pg-fork", spec: {} } },
+      });
+      expect(forked.resource.state.kind).toBe("stopped");
+      const forkBody = mock.forkPayloads.at(-1) as { metadata?: { labels?: Record<string, string> } };
+      expect(forkBody?.metadata?.labels?.["sw.instance"]).toBe("blx-hard");
+      expect(forkBody?.metadata?.labels?.["sw.resource_id"]).toBe("pg-fork");
+      expect(forkBody?.metadata?.labels?.["sw.restore_attempt"]).toBe("k-res-fork");
+
+      // 3. restore lookup gates on ARCHIVED: DEPLOYING -> pending, DEPLOYED -> absent (converging_state, triggers replay to archive), FAILED -> unknown, ARCHIVED -> completed
+      // Simulate a crash immediately after /fork (sandbox carries attempt labels, /archive not yet called)
+      mock.seedSandbox({
+        metadata: {
+          name: "pg-fork-crashed",
+          workspace: "acme",
+          labels: {
+            "sw.managed": "true",
+            "sw.instance": "blx-hard",
+            "sw.name": "pg-fork-crashed",
+            "sw.resource_id": "pg-fork-crashed",
+            "sw.generation": "1",
+            "sw.attempt": "k-res-fork-crash",
+            "sw.restore_attempt": "k-res-fork-crash",
+          },
+        },
+        spec: { runtime: { memory: 4096, image: "blaxel/base-image:latest", generation: "mk3" } },
+        status: "DEPLOYING",
+      });
+      const lookupMoving = await inst.lookup!(
+        makeCx("k-res-fork-crash"),
+        { verb: "restore", request: { capture: cap2.capture, into: { new: { name: "pg-fork-crashed", spec: {} } } } },
+      );
+      expect(lookupMoving.kind).toBe("pending");
+
+      mock.sandboxes.get("pg-fork-crashed")!.status = "DEPLOYED";
+      const lookupDeployed = await inst.lookup!(
+        makeCx("k-res-fork-crash"),
+        { verb: "restore", request: { capture: cap2.capture, into: { new: { name: "pg-fork-crashed", spec: {} } } } },
+      );
+      expect(lookupDeployed.kind).toBe("absent");
+
+      // Replay while DEPLOYED completes the /archive step!
+      const replayFork = await inst.restore!(makeCx("k-res-fork-crash"), {
+        capture: cap2.capture,
+        into: { new: { name: "pg-fork-crashed", spec: {} } },
+      });
+      expect(replayFork.repeated).toBe(true);
+      expect(replayFork.resource.state.kind).toBe("stopped");
+      expect(mock.sandboxes.get("pg-fork-crashed")!.status).toBe("ARCHIVED");
+
+      const lookupArchived = await inst.lookup!(
+        makeCx("k-res-fork-crash"),
+        { verb: "restore", request: { capture: cap2.capture, into: { new: { name: "pg-fork-crashed", spec: {} } } } },
+      );
+      expect(lookupArchived.kind).toBe("completed");
+
+      mock.sandboxes.get("pg-fork-crashed")!.status = "FAILED";
+      const lookupFailed = await inst.lookup!(
+        makeCx("k-res-fork-crash"),
+        { verb: "restore", request: { capture: cap2.capture, into: { new: { name: "pg-fork-crashed", spec: {} } } } },
+      );
+      expect(lookupFailed.kind).toBe("unknown");
+
+      // 4. capture lookup checks snapshot status (building -> pending, failed -> unknown, ready -> completed)
+      const capLookupKey = "k-cap-status";
+      const expectedSnapName = `sw-blaxel-${createHash("sha256").update(`blx-hard\0${capLookupKey}`).digest("hex").slice(0, 24)}`;
+      mock.snapshots.set("blsnap-status", {
+        id: "blsnap-status",
+        name: expectedSnapName,
+        sandboxName: "pg-1",
+        status: "building",
+      });
+      expect(
+        (
+          await inst.lookup!(
+            makeCx(capLookupKey),
+            { verb: "capture", request: { resource: "pg-1" } },
+          )
+        ).kind,
+      ).toBe("pending");
+      mock.snapshots.get("blsnap-status")!.status = "failed";
+      expect(
+        (
+          await inst.lookup!(
+            makeCx(capLookupKey),
+            { verb: "capture", request: { resource: "pg-1" } },
+          )
+        ).kind,
+      ).toBe("unknown");
+      mock.snapshots.get("blsnap-status")!.status = "completed";
+      expect(
+        (
+          await inst.lookup!(
+            makeCx(capLookupKey),
+            { verb: "capture", request: { resource: "pg-1" } },
+          )
+        ).kind,
+      ).toBe("completed");
+
+      // 5. exec status enum: running -> OutcomeUnknown; killed without exitCode -> 137 (NOT 0!)
+      await inst.start!(makeCx("k-start-pg1"), { resource: "pg-1", generation: inPlace.resource.generation });
+      mock.server.injectStatus(
+        200,
+        { status: "running", stdout: "partial" },
+        { method: "POST", pathPrefix: "/run/" },
+      );
+      await expect(
+        inst.run!(
+          makeCx("k-exec-running"),
+          { machine: "pg-1", argv: ["sleep", "1"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" },
+          collectOutput().writer,
+        ),
+      ).rejects.toBeInstanceOf(OutcomeUnknown);
+
+      mock.server.injectStatus(
+        200,
+        { status: "killed", stdout: "", stderr: "Killed\n" },
+        { method: "POST", pathPrefix: "/run/" },
+      );
+      const killedRes = await inst.run!(
+        makeCx("k-exec-killed"),
+        { machine: "pg-1", argv: ["true"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" },
+        collectOutput().writer,
+      );
+      expect(killedRes).toEqual({ kind: "exited", status: 137 });
+
+      // 6. Preview token upper bound: overly long-lived token (7 days) is NOT reused; fresh bounded token minted
+      const p1 = await inst.preview!(makeReadCx("blx-hard"), "pg-1", 8080);
+      const tokKey = "pg-1/preview-8080";
+      mock.previewTokens.set(tokKey, [
+        {
+          metadata: { name: "too-long" },
+          spec: {
+            token: "blpt_too_long_lived",
+            expiresAt: new Date(Date.parse("2026-12-06T00:00:00Z") + 7 * 24 * 60 * 60_000).toISOString(),
+            expired: false,
+          },
+        },
+      ]);
+      const p2 = await inst.preview!(makeReadCx("blx-hard"), "pg-1", 8080);
+      expect(p2.headers?.[BLAXEL_PREVIEW_TOKEN_HEADER]).not.toBe("blpt_too_long_lived");
+      expect(p2.headers?.[BLAXEL_PREVIEW_TOKEN_HEADER]).not.toBe(p1.headers?.[BLAXEL_PREVIEW_TOKEN_HEADER]);
+    } finally {
+      await mock.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

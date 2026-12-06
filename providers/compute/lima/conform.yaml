@@ -1,7 +1,6 @@
 # Conformance configuration for the Lima local cross-platform VM compute provider.
-# Start the local bridge (`bun providers/compute/lima/bridge/server.ts`)
+# Start the local bridge (`bun providers/compute/lima/bridge/server.ts`, listening on /tmp/sw-lima-<uid>/bridge.sock)
 # or run the self-contained mock-runner conformance harness (`TMPDIR=/tmp bun providers/compute/lima/test/conform.ts`).
 configuration:
-  socket: /tmp/somewhere-lima/bridge.sock
   cpus: 2
   memory_mib: 2048
