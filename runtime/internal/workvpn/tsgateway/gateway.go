@@ -219,7 +219,10 @@ func (b *Bridge) effectiveDomains() []string {
 	var out []string
 	add := func(raw string) {
 		d := strings.ToLower(strings.Trim(strings.TrimSpace(raw), "."))
-		if d != "" && !seen[d] {
+		if d == "" || d == "ts.net" || strings.HasSuffix(d, ".ts.net") || !workvpn.ValidSuffix(d) {
+			return
+		}
+		if !seen[d] {
 			seen[d] = true
 			out = append(out, d)
 		}

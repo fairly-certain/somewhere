@@ -223,7 +223,11 @@ impl Verb for ReconcileGateway {
             let bridge_domains: Vec<String> = if !args.domains.is_empty() {
                 args.domains.clone()
             } else {
-                split_dns.keys().cloned().collect()
+                split_dns
+                    .keys()
+                    .filter(|d| *d != "ts.net" && !d.ends_with(".ts.net"))
+                    .cloned()
+                    .collect()
             };
             match controller
                 .sync_bridge(desired_placement, bridge_domains)

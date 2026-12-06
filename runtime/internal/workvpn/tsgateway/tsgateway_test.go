@@ -112,8 +112,8 @@ func TestBridgeDialsThroughMultiVPNManagerAndBuildsWorkVPNConfig(t *testing.T) {
 		t.Fatalf("unexpected LocalPlacementForOS: %q", got)
 	}
 
-	// Hostname-only bridge with default options and zero explicit CIDR routes must validate cleanly.
-	minimal, err := NewBridge(mgr, Options{Domains: []string{"corp.example"}})
+	// Hostname-only bridge with default options, ts.net noise, and zero explicit CIDR routes must validate cleanly.
+	minimal, err := NewBridge(mgr, Options{Domains: []string{"ts.net", "foo.ts.net", "corp.example"}})
 	if err != nil {
 		t.Fatalf("NewBridge minimal: %v", err)
 	}
