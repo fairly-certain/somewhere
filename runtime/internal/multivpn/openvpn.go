@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
+	"github.com/fairly-certain/somewhere/runtime/internal/netenv"
 )
 
 var defaultBridgeDialer atomic.Pointer[BridgeDialFunc]
@@ -56,6 +57,7 @@ type OpenVPNTunnel struct {
 	pendingChallenge string
 	pendingKind      string // "auth_otp", "crv1", or "private_key"
 	runtimeCfgPath   string
+	tunnelIface      string
 	cancel           context.CancelFunc
 }
 
@@ -488,7 +490,7 @@ func (o *OpenVPNTunnel) handleStateLine(line string) {
 		return
 	}
 	o.mu.Lock()
-	defer o.mu.Unlock()
+	var connectedIP string
 	switch parts[1] {
 	case "CONNECTED":
 		o.status.State = StateConnected
@@ -496,7 +498,8 @@ func (o *OpenVPNTunnel) handleStateLine(line string) {
 		o.status.ChallengePrompt = ""
 		o.status.Problem = ""
 		if len(parts) >= 4 && strings.TrimSpace(parts[3]) != "" {
-			o.status.Addresses = []string{strings.TrimSpace(parts[3])}
+			connectedIP = strings.TrimSpace(parts[3])
+			o.status.Addresses = []string{connectedIP}
 		}
 		if len(parts) >= 5 && strings.TrimSpace(parts[4]) != "" && o.status.Endpoint == "" {
 			o.status.Endpoint = strings.TrimSpace(parts[4])
@@ -513,6 +516,10 @@ func (o *OpenVPNTunnel) handleStateLine(line string) {
 		}
 	}
 	o.status.UpdatedAt = time.Now().UTC()
+	o.mu.Unlock()
+	if connectedIP != "" {
+		o.configureTunnelInterface(connectedIP)
+	}
 }
 
 func (o *OpenVPNTunnel) handleAuthPrompt(line string) {
@@ -783,9 +790,15 @@ func probeOpenVPNSocket(ctx context.Context, socketPath string) (bool, string) {
 func (o *OpenVPNTunnel) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	o.mu.RLock()
 	closed := o.closed
+	state := o.status.State
 	bridgeSock := strings.TrimSpace(o.profile.DialBridgeSocket)
 	socksAddr := o.profile.SocksListen
 	hasConfig := strings.TrimSpace(o.profile.ConfigFile) != ""
+	iface := o.tunnelIface
+	var firstAddr string
+	if len(o.status.Addresses) > 0 {
+		firstAddr = o.status.Addresses[0]
+	}
 	o.mu.RUnlock()
 	if closed {
 		return nil, fmt.Errorf("vpn %q is closed", o.profile.ID)
@@ -809,10 +822,70 @@ func (o *OpenVPNTunnel) DialContext(ctx context.Context, network, address string
 		return dialViaSOCKS5(ctx, socksAddr, address)
 	}
 	if hasConfig {
+		if state != StateConnected {
+			return nil, fmt.Errorf("vpn %q is not connected (state=%s)", o.profile.ID, state)
+		}
+		if iface == "" && firstAddr != "" {
+			iface = o.configureTunnelInterface(firstAddr)
+		}
+		if iface != "" {
+			return netenv.BoundDialer(iface)(ctx, network, address)
+		}
 		var d net.Dialer
 		return d.DialContext(ctx, network, address)
 	}
 	return nil, fmt.Errorf("vpn %q: openvpn profile has no local socks_listen forwarder configured", o.profile.ID)
+}
+
+func (o *OpenVPNTunnel) configureTunnelInterface(assignedIP string) string {
+	iface := findInterfaceForAddress(assignedIP)
+	if iface == "" {
+		return ""
+	}
+	o.mu.Lock()
+	prev := o.tunnelIface
+	o.tunnelIface = iface
+	o.mu.Unlock()
+	if runtime.GOOS == "darwin" && os.Geteuid() == 0 && iface != prev {
+		// Install a macOS interface-scoped default route so sockets bound to this utun
+		// via IP_BOUND_IF reach work destinations at any IP without altering host routes.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		r := runner.ExecRunner{}
+		_, _ = r.Run(ctx, runner.Command{Name: "/sbin/route", Args: []string{"-n", "delete", "-net", "0.0.0.0/0", "-interface", iface, "-ifscope", iface}})
+		_, _ = r.Run(ctx, runner.Command{Name: "/sbin/route", Args: []string{"-n", "add", "-net", "0.0.0.0/0", "-interface", iface, "-ifscope", iface}})
+	}
+	return iface
+}
+
+func findInterfaceForAddress(targetIP string) string {
+	target := net.ParseIP(strings.TrimSpace(targetIP))
+	if target == nil {
+		return ""
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, iface := range ifaces {
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			var ip net.IP
+			switch v := addr.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip != nil && ip.Equal(target) {
+				return iface.Name
+			}
+		}
+	}
+	return ""
 }
 
 // LookupHost returns the host string for remote resolution.
@@ -839,7 +912,15 @@ func (o *OpenVPNTunnel) Close() error {
 	conn := o.mgmtConn
 	sock := o.mgmtSock
 	rtCfg := o.runtimeCfgPath
+	iface := o.tunnelIface
+	o.tunnelIface = ""
 	o.mu.Unlock()
+
+	if runtime.GOOS == "darwin" && os.Geteuid() == 0 && iface != "" {
+		ctx, c := context.WithTimeout(context.Background(), 3*time.Second)
+		_, _ = (runner.ExecRunner{}).Run(ctx, runner.Command{Name: "/sbin/route", Args: []string{"-n", "delete", "-net", "0.0.0.0/0", "-interface", iface, "-ifscope", iface}})
+		c()
+	}
 
 	if conn != nil {
 		_ = o.sendMgmtLine("signal SIGTERM")

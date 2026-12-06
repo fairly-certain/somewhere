@@ -111,6 +111,15 @@ func TestBridgeDialsThroughMultiVPNManagerAndBuildsWorkVPNConfig(t *testing.T) {
 	if got := LocalPlacementForOS(); got != PlacementLocalLinux && got != PlacementLocalMacOS && got != PlacementOff {
 		t.Fatalf("unexpected LocalPlacementForOS: %q", got)
 	}
+
+	// Hostname-only bridge with default options and zero explicit CIDR routes must validate cleanly.
+	minimal, err := NewBridge(mgr, Options{Domains: []string{"corp.example"}})
+	if err != nil {
+		t.Fatalf("NewBridge minimal: %v", err)
+	}
+	if err := minimal.WorkVPNConfig().Validate(); err != nil {
+		t.Fatalf("minimal WorkVPNConfig.Validate failed: %v", err)
+	}
 }
 
 func TestAuditSplitDNSDetectsStaleUnapprovedAndFullTunnelConflicts(t *testing.T) {

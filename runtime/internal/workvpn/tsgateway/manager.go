@@ -141,14 +141,14 @@ func (m *Manager) Start(parentCtx context.Context, req StartRequest) (Status, er
 		m.mu.Unlock()
 	}()
 
-	// Wait briefly for either a Tailscale IP or an AuthURL so callers get immediate feedback.
+	// Wait briefly for either a Tailscale IP, an AuthURL, or early exit so callers get immediate feedback.
 	waitCtx, stopWait := context.WithTimeout(parentCtx, 8*time.Second)
 	defer stopWait()
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		st := m.Status()
-		if st.TailnetIP != "" || st.AuthURL != "" || st.LastError != "" || !st.Enabled {
+		if st.TailnetIP != "" || st.AuthURL != "" || st.LastError != "" {
 			return st, nil
 		}
 		select {

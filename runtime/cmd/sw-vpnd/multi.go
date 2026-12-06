@@ -34,17 +34,28 @@ func runNetnsBridge(ctx context.Context, args []string) error {
 	return netns.ServeBridge(ctx, *socketPath, *clientUID, nil)
 }
 
-func resolveMultiHome() (string, int, error) {
+func resolveMultiHome(clientUID int) (string, int, error) {
+	if clientUID >= 0 {
+		if u, err := user.LookupId(strconv.Itoa(clientUID)); err == nil && u.HomeDir != "" {
+			return u.HomeDir, clientUID, nil
+		}
+	}
 	if os.Geteuid() == 0 {
 		if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" && sudoUser != "root" {
-			if u, err := user.Lookup(sudoUser); err == nil {
+			if u, err := user.Lookup(sudoUser); err == nil && u.HomeDir != "" {
 				uid, _ := strconv.Atoi(u.Uid)
 				return u.HomeDir, uid, nil
 			}
 		}
 	}
-	home, err := os.UserHomeDir()
-	return home, -1, err
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return home, -1, nil
+	}
+	if u, err := user.Current(); err == nil && u.HomeDir != "" {
+		uid, _ := strconv.Atoi(u.Uid)
+		return u.HomeDir, uid, nil
+	}
+	return "", -1, errors.New("unable to determine user home directory")
 }
 
 // runMulti runs the simultaneous userspace multi-VPN daemon (`sw-vpnd multi`).
@@ -65,7 +76,7 @@ func runMulti(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	defaultHome, sudoUID, homeErr := resolveMultiHome()
+	defaultHome, sudoUID, homeErr := resolveMultiHome(*clientUID)
 	if *clientUID < 0 && sudoUID >= 0 {
 		*clientUID = sudoUID
 	}
@@ -141,8 +152,12 @@ func runMulti(ctx context.Context, args []string) error {
 		go func() { errCh <- multivpn.ServeSOCKS5(ctx, ln, mgr.DialContext) }()
 	}
 	stateDir := *tsStateDir
-	if stateDir == "" && defaultHome != "" {
-		stateDir = filepath.Join(defaultHome, ".local", "state", "somewhere", "vpns", "tsgateway")
+	if stateDir == "" {
+		if defaultHome != "" {
+			stateDir = filepath.Join(defaultHome, ".local", "state", "somewhere", "vpns", "tsgateway")
+		} else if cfg.ControlSock != "" {
+			stateDir = filepath.Join(filepath.Dir(cfg.ControlSock), "tsgateway")
+		}
 	}
 	gwMgr := tsgateway.NewManager(mgr, tsgateway.Options{
 		Hostname:        *tsHostname,

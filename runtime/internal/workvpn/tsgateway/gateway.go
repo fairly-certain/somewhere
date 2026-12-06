@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -117,7 +118,7 @@ func NewBridge(manager *multivpn.Manager, opts Options) (*Bridge, error) {
 		return nil, fmt.Errorf("tsgateway: invalid synthetic prefix %q: %w", opts.SyntheticPrefix, err)
 	}
 	if strings.TrimSpace(opts.DNSUpstream) == "" {
-		opts.DNSUpstream = "1.1.1.1"
+		opts.DNSUpstream = "9.9.9.9"
 	}
 	if _, err := netip.ParseAddr(opts.DNSUpstream); err != nil {
 		return nil, fmt.Errorf("tsgateway: invalid dns upstream %q: %w", opts.DNSUpstream, err)
@@ -150,7 +151,8 @@ func (b *Bridge) Dial(ctx context.Context, network, address string) (net.Conn, e
 func (b *Bridge) WorkVPNConfig() workvpn.Config {
 	domains := b.effectiveDomains()
 	routes := b.effectiveRoutes()
-	if dnsIP, err := netip.ParseAddr(b.opts.DNSUpstream); err == nil && dnsIP.Is4() {
+	dnsIP, dnsErr := netip.ParseAddr(b.opts.DNSUpstream)
+	if dnsErr == nil && dnsIP.Is4() {
 		covered := false
 		for _, r := range routes {
 			if p, pErr := netip.ParsePrefix(r); pErr == nil && p.Contains(dnsIP) {
@@ -162,12 +164,33 @@ func (b *Bridge) WorkVPNConfig() workvpn.Config {
 			routes = append(routes, dnsIP.String()+"/32")
 		}
 	}
+	// Hostname-only split-tunnel profiles may not declare explicit CIDR routes; ensure
+	// AdvertisedRoutes() is non-empty by including the synthetic prefix when only the DNS
+	// host route is present.
+	hasNonDNSRoute := false
+	for _, r := range routes {
+		if dnsErr != nil || r != dnsIP.String()+"/32" {
+			hasNonDNSRoute = true
+			break
+		}
+	}
+	if !hasNonDNSRoute {
+		routes = append(routes, b.opts.SyntheticPrefix)
+	}
+	dnsDomains := domains
+	if len(dnsDomains) == 0 {
+		dnsDomains = []string{"work.invalid"}
+	}
+	directDNS := workvpn.DefaultDirectDNSServer
+	if directDNS == b.opts.DNSUpstream {
+		directDNS = "8.8.8.8"
+	}
 	return workvpn.Config{
 		Username:        "sw-vpnd",
 		Routes:          routes,
 		DNSServer:       b.opts.DNSUpstream,
-		DNSDomains:      domains,
-		DirectDNSServer: workvpn.DefaultDirectDNSServer,
+		DNSDomains:      dnsDomains,
+		DirectDNSServer: directDNS,
 		SyntheticPrefix: b.opts.SyntheticPrefix,
 		ProxyDomains:    domains,
 	}
@@ -250,8 +273,12 @@ func (b *Bridge) Run(ctx context.Context, ready func(netip.Addr)) error {
 	stateDir := strings.TrimSpace(b.opts.StateDir)
 	if stateDir == "" {
 		home, err := os.UserHomeDir()
-		if err != nil {
-			return err
+		if err != nil || strings.TrimSpace(home) == "" {
+			if u, uErr := user.Current(); uErr == nil && strings.TrimSpace(u.HomeDir) != "" {
+				home = u.HomeDir
+			} else {
+				return err
+			}
 		}
 		stateDir = filepath.Join(home, ".local", "state", "somewhere", "vpns", "tsgateway")
 	}
@@ -262,10 +289,17 @@ func (b *Bridge) Run(ctx context.Context, ready func(netip.Addr)) error {
 	if err != nil {
 		return err
 	}
+	cfg := b.WorkVPNConfig()
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
 	node := &tsnet.Server{
 		Hostname: b.opts.Hostname,
 		Dir:      filepath.Join(stateDir, "tsnet"),
 		AuthKey:  strings.TrimSpace(b.opts.AuthKey),
+	}
+	if err := node.Start(); err != nil {
+		return err
 	}
 	pollCtx, stopPoll := context.WithCancel(ctx)
 	defer func() {
@@ -279,7 +313,7 @@ func (b *Bridge) Run(ctx context.Context, ready func(netip.Addr)) error {
 	}()
 
 	gw := &native.Gateway{
-		Config:    b.WorkVPNConfig(),
+		Config:    cfg,
 		Node:      node,
 		Advertise: []netip.Prefix{synthetic},
 		Dial:      b.Dial,
