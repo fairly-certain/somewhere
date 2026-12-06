@@ -11,7 +11,9 @@ import {
   SW_META_ACCOUNT_SCOPE,
   SW_META_ATTEMPT,
   SW_META_INSTANCE,
+  SW_META_LEASE_UNTIL,
   SW_META_MANAGED,
+  SW_META_REAP_ACTION,
   SW_PROVIDER_RATE_LIMITED,
   type HttpResponse,
   type Net,
@@ -19,6 +21,7 @@ import {
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 import {
   buildFreestyleFirewall,
+  buildFreestyleVmTimeouts,
   createFreestyleProvider,
   decodeFreestyleMetadata,
   DEFAULT_FREESTYLE_BASE,
@@ -734,5 +737,223 @@ describe("provider-freestyle", () => {
     }
 
     expect(INLINE_STDIN_MAX_BYTES).toBe(1024 * 1024);
+  });
+
+  test("sends ttlSeconds for reap_action=delete and PAYG lease/safety ceiling, and idleTimeoutSeconds for reap_action=stop", async () => {
+    const nowMs = Date.parse("2026-12-06T00:00:00Z");
+    expect(
+      buildFreestyleVmTimeouts({
+        plan: "payg",
+        reapAction: "delete",
+        ttlSeconds: 600,
+        defaultTtlSeconds: 300,
+        nowMs,
+      }),
+    ).toEqual({ ttlSeconds: 600 });
+
+    expect(
+      buildFreestyleVmTimeouts({
+        plan: "payg",
+        reapAction: "stop",
+        ttlSeconds: 600,
+        defaultTtlSeconds: 300,
+        nowMs,
+      }),
+    ).toEqual({ idleTimeoutSeconds: 600 });
+
+    expect(
+      buildFreestyleVmTimeouts({
+        plan: "payg",
+        leaseUntil: "2026-12-06T00:30:00Z",
+        defaultTtlSeconds: 300,
+        nowMs,
+      }),
+    ).toEqual({ ttlSeconds: 1800 });
+
+    expect(
+      buildFreestyleVmTimeouts({
+        plan: "payg",
+        defaultTtlSeconds: 300,
+        nowMs,
+      }),
+    ).toEqual({ ttlSeconds: 300 });
+
+    tempDir = mkdtempSync(join(tmpdir(), "fs-ttl-"));
+    mock = await startMockFreestyle(tempDir);
+    const app = createFreestyleProvider({ base: mock.baseUrl, pollIntervalMs: 5, guestExecReadyPollMs: 5 });
+    const inst = await app.spec.configure({ plan: "payg" }, { instance: INSTANCE, clock, net: netFor(mock) });
+
+    // reap_action: "delete" -> ttlSeconds set, idleTimeoutSeconds null
+    const delAlloc = await inst.allocate!(fx("k-ttl-del") as never, {
+      name: "box-del",
+      spec: {},
+      reap_action: "delete",
+      ttl_seconds: 900,
+    });
+    const delVm = mock.getVm(delAlloc.resource.external_id!)!;
+    expect(delVm.ttlSeconds).toBe(900);
+    expect(delVm.idleTimeoutSeconds).toBeNull();
+
+    // reap_action: "stop" -> idleTimeoutSeconds set, ttlSeconds null
+    const stopAlloc = await inst.allocate!(fx("k-ttl-stop") as never, {
+      name: "box-stop",
+      spec: {},
+      reap_action: "stop",
+      ttl_seconds: 720,
+    });
+    const stopVm = mock.getVm(stopAlloc.resource.external_id!)!;
+    expect(stopVm.idleTimeoutSeconds).toBe(720);
+    expect(stopVm.ttlSeconds).toBeNull();
+
+    // Default PAYG safety ceiling with lease_until (reap_action omitted) -> ttlSeconds set
+    const paygLeaseAlloc = await inst.allocate!(fx("k-ttl-payg") as never, {
+      name: "box-payg",
+      spec: {},
+      lease_until: "2026-12-06T00:20:00Z",
+    });
+    const paygVm = mock.getVm(paygLeaseAlloc.resource.external_id!)!;
+    expect(paygVm.ttlSeconds).toBe(1200);
+  });
+
+  test("completes interrupted /resize on allocate and restore replay (both in_place and into.new)", async () => {
+    tempDir = mkdtempSync(join(tmpdir(), "fs-resize-replay-"));
+    mock = await startMockFreestyle(tempDir, 0, {
+      disableOperationsLedger: true,
+      defaultCpu: 1,
+      defaultMemoryMiB: 2048,
+    });
+    const app = createFreestyleProvider({
+      base: mock.baseUrl,
+      disableOperationsLedger: true,
+      pollIntervalMs: 5,
+      guestExecReadyPollMs: 5,
+    });
+    const inst = await app.spec.configure(
+      { plan: "free", vcpus: 4, memory_mib: 8192 },
+      { instance: INSTANCE, clock, net: netFor(mock) },
+    );
+
+    // Fail the first /resize during allocate -> OutcomeUnknown, then replay completes /resize!
+    mock.injectStatus(502, { code: "INTERNAL_ERROR", message: "resize blip" }, { method: "POST", pathPrefix: "/v5/vms/vm-", count: 1 });
+    await expect(
+      inst.allocate!(fx("k-alloc-rz") as never, { name: "box-rz", spec: { cpus: 4, memory_mib: 8192 } }),
+    ).rejects.toBeInstanceOf(OutcomeUnknown);
+    // VM was created at default 1vCPU / 2048 MiB before /resize failed
+    const unresized = mock.listVms().find((v) => v.displayName === "box-rz")!;
+    expect(unresized.resources.cpu).toBe(1);
+    expect(unresized.resources.memory).toBe(2048);
+
+    // Replay allocate with same attempt key finishes /resize to 4vCPU / 8192 MiB!
+    const allocReplay = await inst.allocate!(fx("k-alloc-rz") as never, {
+      name: "box-rz",
+      spec: { cpus: 4, memory_mib: 8192 },
+    });
+    expect(allocReplay.repeated).toBe(true);
+    expect(allocReplay.resource.memory_mib).toBe(8192);
+    expect(mock.getVm(unresized.id)?.resources).toMatchObject({ cpu: 4, memory: 8192 });
+
+    // Capture and test interrupted /resize during restore into.new
+    const cap = await inst.capture!(fx("k-cap-rz"), { resource: "box-rz" });
+    mock.injectStatus(502, { code: "INTERNAL_ERROR", message: "resize blip" }, { method: "POST", pathPrefix: "/v5/vms/vm-", count: 1 });
+    await expect(
+      inst.restore!(fx("k-res-new-rz"), { capture: cap.capture, into: { new: { name: "box-rz-clone", spec: { cpus: 2, memory_mib: 4096 } } } }),
+    ).rejects.toBeInstanceOf(OutcomeUnknown);
+
+    const newReplay = await inst.restore!(fx("k-res-new-rz"), {
+      capture: cap.capture,
+      into: { new: { name: "box-rz-clone", spec: { cpus: 2, memory_mib: 4096 } } },
+    });
+    expect(newReplay.repeated).toBe(true);
+    expect(newReplay.resource.memory_mib).toBe(4096);
+    expect(mock.getVm(newReplay.resource.external_id!)?.resources).toMatchObject({ cpu: 2, memory: 4096 });
+
+    // Test interrupted /resize during in_place restore (replacement inherits old VM's 4vCPU / 8192 MiB)
+    mock.injectStatus(502, { code: "INTERNAL_ERROR", message: "resize blip" }, { method: "POST", pathPrefix: "/v5/vms/vm-", count: 1 });
+    await expect(
+      inst.restore!(fx("k-res-ip-rz"), {
+        capture: cap.capture,
+        into: { in_place: { resource: "box-rz", generation: allocReplay.resource.generation } },
+      }),
+    ).rejects.toBeInstanceOf(OutcomeUnknown);
+
+    const ipReplay = await inst.restore!(fx("k-res-ip-rz"), {
+      capture: cap.capture,
+      into: { in_place: { resource: "box-rz", generation: allocReplay.resource.generation } },
+    });
+    expect(ipReplay.repeated).toBe(true);
+    expect(ipReplay.resource.memory_mib).toBe(8192);
+    expect(mock.getVm(ipReplay.resource.external_id!)?.resources).toMatchObject({ cpu: 4, memory: 8192 });
+    // Old VM deleted after replay completed
+    expect(mock.getVm(unresized.id)).toBeUndefined();
+  });
+
+  test("preserves lease metadata (sw.lease_until, sw.reap_action, ttlSeconds) and /v5/tls rules across in_place restore", async () => {
+    tempDir = mkdtempSync(join(tmpdir(), "fs-restore-preserve-"));
+    mock = await startMockFreestyle(tempDir, 0, { disableOperationsLedger: true });
+    const app = createFreestyleProvider({
+      base: mock.baseUrl,
+      disableOperationsLedger: true,
+      pollIntervalMs: 5,
+      guestExecReadyPollMs: 5,
+    });
+    const inst = await app.spec.configure({ plan: "payg" }, { instance: INSTANCE, clock, net: netFor(mock) });
+
+    const leaseUntil = "2026-12-06T01:00:00Z";
+    const alloc = await inst.allocate!(fx("k-alloc-pres") as never, {
+      name: "box-pres",
+      spec: {},
+      reap_action: "delete",
+      lease_until: leaseUntil,
+    });
+    const oldVmId = alloc.resource.external_id!;
+    expect(mock.getVm(oldVmId)?.ttlSeconds).toBe(3600);
+
+    // Attach two TLS rules to the existing VM (one public, one forwardAuth)
+    mock.seedTlsRule({
+      id: "tls-old-1",
+      action: "allow",
+      domain: "web.example.com",
+      protocol: "http",
+      source: { public: true },
+      destination: { vmId: oldVmId, port: 3000 },
+      forwardAuth: null,
+      freestyleAuth: null,
+    });
+    mock.seedTlsRule({
+      id: "tls-old-2",
+      action: "allow",
+      domain: "secure.example.com",
+      protocol: "http",
+      source: { public: true },
+      destination: { vmId: oldVmId, port: 8443 },
+      forwardAuth: { id: "fa-keep" },
+      freestyleAuth: null,
+    });
+
+    const cap = await inst.capture!(fx("k-cap-pres"), { resource: "box-pres" });
+    const restored = await inst.restore!(fx("k-res-pres"), {
+      capture: cap.capture,
+      into: { in_place: { resource: "box-pres", generation: alloc.resource.generation } },
+    });
+    const newVmId = restored.resource.external_id!;
+    expect(newVmId).not.toBe(oldVmId);
+    expect(mock.getVm(oldVmId)).toBeUndefined();
+
+    // Lease metadata & ttlSeconds propagated to replacement VM
+    expect(restored.resource.metadata?.[SW_META_LEASE_UNTIL]).toBe(leaseUntil);
+    expect(restored.resource.metadata?.[SW_META_REAP_ACTION]).toBe("delete");
+    expect(mock.getVm(newVmId)?.ttlSeconds).toBe(3600);
+
+    // TLS rules re-created on replacement VM and preview() keeps working seamlessly!
+    expect(mock.listTlsRules(oldVmId)).toEqual([]);
+    expect(mock.listTlsRules(newVmId).length).toBe(2);
+    expect(await inst.preview!(readCx(), "box-pres", 3000)).toEqual({
+      url: "https://web.example.com",
+      token_protected: false,
+    });
+    expect(await inst.preview!(readCx(), "box-pres", 8443)).toEqual({
+      url: "https://secure.example.com",
+      token_protected: true,
+    });
   });
 });

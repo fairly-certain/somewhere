@@ -38,23 +38,83 @@ export interface RunningMockFreestyle {
     state?: "starting" | "running" | "pausing" | "paused" | "stopped";
     createdAt?: string;
     resources?: { cpu: number; memory: number; storage: number };
+    idleTimeoutSeconds?: number | null;
+    ttlSeconds?: number | null;
     metadata?: Record<string, string>;
   }): FreestyleVm;
   seedTlsRule(rule: FreestyleTlsRule): void;
+  listTlsRules(vmId?: string): FreestyleTlsRule[];
   getVm(idOrSlug: string): FreestyleVm | undefined;
   listVms(): FreestyleVm[];
   listSnapshots(): FreestyleSnapshot[];
   setOmitFromList(omit: boolean): void;
   deleteVmExternally(id: string): void;
+  injectStatus(status: number, body?: unknown, match?: { method?: string; pathPrefix?: string; count?: number }): void;
   close(): Promise<void>;
 }
 
 const SLUG_RE = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,62}$/;
 const ALLOWED_FIREWALL_ENDPOINT_KEYS = new Set(["cidr", "port", "protocol", "public", "tunnelId", "vmId", "vpcId"]);
 const ALLOWED_FIREWALL_RULE_KEYS = new Set(["action", "source", "destination", "description"]);
+const ALLOWED_TLS_RULE_KEYS = new Set([
+  "action",
+  "description",
+  "destination",
+  "domain",
+  "forwardAuth",
+  "freestyleAuth",
+  "match",
+  "protocol",
+  "source",
+  "transform",
+]);
+const ALLOWED_TLS_ENDPOINT_KEYS = new Set(["host", "port", "public", "vmId", "vpcId"]);
 const ALLOWED_EXEC_KEYS = new Set(["command", "env", "linuxUser", "stdin", "timeoutMs"]);
 const ALLOWED_SNAPSHOT_CREATE_KEYS = new Set(["autoDeleteSeconds", "displayName", "slug", "ttlSeconds"]);
 const ALLOWED_PROTOCOLS = new Set(["tcp", "udp", "icmp"]);
+
+function validateTlsSpec(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) return "tls must be an object";
+  const obj = raw as Record<string, unknown>;
+  for (const k of Object.keys(obj)) {
+    if (k !== "rules") return `tls has unknown field ${k}`;
+  }
+  if (obj.rules !== undefined && !Array.isArray(obj.rules)) return "tls.rules must be an array";
+  for (const rule of (obj.rules as unknown[]) ?? []) {
+    if (!rule || typeof rule !== "object" || Array.isArray(rule)) return "tls rule must be an object";
+    const r = rule as Record<string, unknown>;
+    for (const k of Object.keys(r)) {
+      if (!ALLOWED_TLS_RULE_KEYS.has(k)) return `tls rule has unknown field ${k}`;
+    }
+    if (r.action !== "allow") return "tls rule action must be 'allow'";
+    if (typeof r.domain !== "string" || !r.domain.trim()) return "tls rule domain is required";
+    for (const sideName of ["source", "destination"] as const) {
+      if (r[sideName] !== undefined && r[sideName] !== null) {
+        if (typeof r[sideName] !== "object" || Array.isArray(r[sideName])) {
+          return `tls ${sideName} must be an object`;
+        }
+        for (const k of Object.keys(r[sideName] as Record<string, unknown>)) {
+          if (!ALLOWED_TLS_ENDPOINT_KEYS.has(k)) return `tls ${sideName} has unknown field ${k}`;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+function bindTlsEndpointToVm(raw: Record<string, unknown> | undefined, vmId: string): FreestyleTlsRule["source"] {
+  const ep = raw ? { ...raw } : {};
+  const hasIdentity =
+    ep.vmId !== undefined ||
+    ep.vpcId !== undefined ||
+    ep.public === true ||
+    typeof ep.host === "string";
+  if (!hasIdentity) {
+    ep.vmId = vmId;
+  }
+  return ep as FreestyleTlsRule["source"];
+}
 
 function validateMetadata(raw: unknown): string | undefined {
   if (raw === undefined || raw === null) return undefined;
@@ -155,6 +215,10 @@ export async function startMockFreestyle(
         if (fwErr) {
           return ctx.send(400, { code: "BAD_REQUEST", message: fwErr });
         }
+        const tlsErr = validateTlsSpec(jsonBody.tls);
+        if (tlsErr) {
+          return ctx.send(400, { code: "BAD_REQUEST", message: tlsErr });
+        }
         const metaErr = validateMetadata(jsonBody.metadata);
         if (metaErr) {
           return ctx.send(400, { code: "BAD_REQUEST", message: metaErr });
@@ -194,13 +258,35 @@ export async function startMockFreestyle(
           },
           snapshotId: snapshotId ?? null,
           idleTimeoutSeconds: typeof jsonBody.idleTimeoutSeconds === "number" ? jsonBody.idleTimeoutSeconds : null,
+          ttlSeconds: typeof jsonBody.ttlSeconds === "number" ? jsonBody.ttlSeconds : null,
           metadata: { ...rawMeta },
           createdAt: ts,
           updatedAt: ts,
         };
         vms.set(id, vm);
-        ctx.recordOp({ method: "POST", path: "/v5/vms", status: 201, response: { ...vm } });
-        return ctx.send(201, vm);
+        const createdTlsRules: FreestyleTlsRule[] = [];
+        if (jsonBody.tls && Array.isArray(jsonBody.tls.rules)) {
+          for (const rawRule of jsonBody.tls.rules as Array<Record<string, unknown>>) {
+            const rule: FreestyleTlsRule = {
+              id: `tls-${ctx.nextSeq()}`,
+              action: String(rawRule.action ?? "allow"),
+              domain: String(rawRule.domain ?? ""),
+              protocol: typeof rawRule.protocol === "string" ? rawRule.protocol : "tcp",
+              ...(typeof rawRule.description === "string" ? { description: rawRule.description } : {}),
+              source: bindTlsEndpointToVm(rawRule.source as Record<string, unknown> | undefined, id),
+              destination: bindTlsEndpointToVm(rawRule.destination as Record<string, unknown> | undefined, id),
+              forwardAuth: (rawRule.forwardAuth as FreestyleTlsRule["forwardAuth"]) ?? null,
+              freestyleAuth: (rawRule.freestyleAuth as FreestyleTlsRule["freestyleAuth"]) ?? null,
+              ...(rawRule.match ? { match: rawRule.match as Record<string, unknown> } : {}),
+              ...(Array.isArray(rawRule.transform) ? { transform: rawRule.transform } : {}),
+            };
+            tlsRules.push(rule);
+            createdTlsRules.push(rule);
+          }
+        }
+        const responseVm = createdTlsRules.length > 0 ? { ...vm, tlsRules: createdTlsRules } : vm;
+        ctx.recordOp({ method: "POST", path: "/v5/vms", status: 201, response: { ...responseVm } });
+        return ctx.send(201, responseVm);
       }
 
       if (method === "GET" && path === "/v5/snapshots") {
@@ -265,6 +351,12 @@ export async function startMockFreestyle(
           if (ctx.replayOp()) return;
           if (!vm) return ctx.send(404, { code: "NOT_FOUND", message: `vm ${idOrSlug} not found` });
           vms.delete(vm.id);
+          for (let i = tlsRules.length - 1; i >= 0; i--) {
+            const r = tlsRules[i]!;
+            if (r.destination.vmId === vm.id || r.source.vmId === vm.id) {
+              tlsRules.splice(i, 1);
+            }
+          }
           ctx.bumpRevision();
           ctx.recordOp({ method: "DELETE", path: `/v5/vms/${vm.id}`, status: 204, response: { ...vm } });
           return ctx.sendRaw(204, new Uint8Array(0), "application/octet-stream");
@@ -434,6 +526,8 @@ export async function startMockFreestyle(
         displayName: seed.name,
         state: seed.state ?? "paused",
         resources: seed.resources ?? { cpu: 2, memory: 4096, storage: 20 * 1024 },
+        idleTimeoutSeconds: seed.idleTimeoutSeconds ?? null,
+        ttlSeconds: seed.ttlSeconds ?? null,
         metadata: { ...(seed.metadata ?? {}) },
         createdAt: ts,
         updatedAt: ts,
@@ -444,6 +538,8 @@ export async function startMockFreestyle(
     seedTlsRule(rule) {
       tlsRules.push(rule);
     },
+    listTlsRules: (vmId) =>
+      vmId ? tlsRules.filter((r) => r.destination.vmId === vmId || r.source.vmId === vmId) : [...tlsRules],
     getVm: (idOrSlug) => resolveVm(idOrSlug),
     listVms: () => [...vms.values()],
     listSnapshots: () => [...snapshots.values()],
@@ -451,6 +547,7 @@ export async function startMockFreestyle(
     deleteVmExternally: (id) => {
       vms.delete(id);
     },
+    injectStatus: (status, body, match) => srv.injectStatus(status, body, match),
     close: () => srv.close(),
   };
 }

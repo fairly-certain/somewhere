@@ -28,7 +28,6 @@ import {
   isLoopbackUrl,
   isOwnedMachine,
   mapUpstreamHttpError,
-  NetError,
   orUnknown,
   OutcomeUnknown,
   parseCloudError,
@@ -64,6 +63,7 @@ import {
   type InventoryPage,
   type InventoryQuery,
   type JsonValue,
+  type LifecycleAction,
   type LookupContext,
   type MachineState,
   type Net,
@@ -79,6 +79,7 @@ import {
   type RunOutputWriter,
   type RunRequest,
   type Target,
+  type TransitionReceipt,
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 
 export const DEFAULT_SPRITES_BASE = "https://api.sprites.dev";
@@ -88,6 +89,9 @@ const NAME_META = "sw.name";
 const SW_RESOURCE_ID_META = "sw.resource_id";
 const SW_GENERATION_META = "sw.generation";
 const SW_RESTORE_ATTEMPT_META = "sw.restore_attempt";
+const SW_DESIRED_STATE_META = "sw.desired_state";
+const SW_START_OP_META = "sw.start_op";
+const SW_STOP_OP_META = "sw.stop_op";
 
 const DEFAULT_MEMORY_MB = 2048;
 const DEFAULT_TTL_SECONDS = 300;
@@ -156,7 +160,8 @@ export interface SpriteRecord {
   organization: string;
   url: string | null;
   url_settings: SpriteUrlSettings;
-  status: "cold" | "warm" | "running" | "suspended" | string;
+  status: "cold" | "warm" | "running" | "suspended" | "error" | string;
+  error?: string | null;
   labels?: string[];
   created_at: string;
   updated_at: string;
@@ -268,9 +273,32 @@ export function validateFlySpritesBaseUrl(raw: string): string {
   return trimmed.replace(/\/+$/, "");
 }
 
-/** Maps exact Fly Sprites `/v1` `SpriteRunningStatus` values to Somewhere `MachineState`. */
-export function mapSpriteState(raw?: string): MachineState {
+/**
+ * Maps exact Fly Sprites `/v1` `SpriteRunningStatus` values (plus persisted
+ * `sw.desired_state` labels) to Somewhere `MachineState`.
+ */
+export function mapSpriteState(
+  spriteOrStatus?: string | Pick<SpriteRecord, "status" | "labels" | "error">,
+  labels?: readonly string[],
+  errorMessage?: string | null,
+): MachineState {
+  const raw = typeof spriteOrStatus === "object" && spriteOrStatus !== null ? spriteOrStatus.status : spriteOrStatus;
+  const effectiveLabels =
+    typeof spriteOrStatus === "object" && spriteOrStatus !== null ? spriteOrStatus.labels : labels;
+  const effectiveError =
+    typeof spriteOrStatus === "object" && spriteOrStatus !== null ? spriteOrStatus.error : errorMessage;
+
   const s = (raw ?? "").toLowerCase();
+  if (s === "error") {
+    const detail = typeof effectiveError === "string" && effectiveError.trim().length > 0
+      ? effectiveError.trim()
+      : "sprite error";
+    return State.broken(detail);
+  }
+  const meta = decodeMetaFromLabels(effectiveLabels);
+  if (meta?.[SW_DESIRED_STATE_META] === "stopped") {
+    return State.stopped();
+  }
   if (s === "running" || s === "warm") return State.running();
   if (s === "cold" || s === "suspended") return State.stopped();
   return State.moving(raw || "warming");
@@ -348,10 +376,10 @@ function spriteToResource(s: SpriteRecord, defaultMemMiB: number): Resource {
     name: spriteForgeName(s),
     external_id: s.id ?? s.name,
     generation: spriteGeneration(s),
-    state: mapSpriteState(s.status),
+    state: mapSpriteState(s),
     platform: { os: "linux", arch: "amd64" },
     memory_mib: defaultMemMiB,
-    actions: [],
+    actions: ["start", "stop"],
     ...(address ? { address } : {}),
     ...(meta ? { metadata: meta } : {}),
   };
@@ -381,21 +409,82 @@ export function decodeSpriteCapture(
   return { checkpointId: inner };
 }
 
+export interface DecodedSpritesExecOutput {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  stdoutBytes: Uint8Array;
+  stderrBytes: Uint8Array;
+}
+
+/**
+ * Builds the POSIX `/bin/sh` wrapper executed via `POST /v1/sprites/{name}/exec`.
+ *
+ * Enforces `timeoutMs` inside the guest and emits a pure-ASCII base64 envelope
+ * (`SWEXEC:<timed_out>:<rc>:<b64_stdout>:<b64_stderr>:SWEND`) so coalesced
+ * `0x01`/`0x02` HTTP chunks and arbitrary binary output bytes never collide
+ * with Fly Sprites' unframed binary stream prefixes.
+ */
+export function buildSpritesExecWrapper(timeoutMs: number): string {
+  const sec = Math.max(1, Math.ceil(timeoutMs / 1000));
+  return [
+    'd=$(mktemp -d) || exit 1',
+    'trap \'rm -rf "$d"\' EXIT',
+    'to=0',
+    'if command -v timeout >/dev/null 2>&1; then',
+    `  timeout -k 1 ${sec} "$@" >"$d/o" 2>"$d/e"`,
+    '  rc=$?',
+    '  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then to=1; fi',
+    'else',
+    '  exec 3<&0',
+    '  "$@" <&3 >"$d/o" 2>"$d/e" &',
+    '  pid=$!',
+    `  ( sleep ${sec} && : >"$d/t" && kill -TERM "$pid" 2>/dev/null && sleep 1 && kill -KILL "$pid" 2>/dev/null ) >/dev/null 2>&1 &`,
+    '  w=$!',
+    '  wait "$pid"',
+    '  rc=$?',
+    '  kill "$w" 2>/dev/null || true',
+    '  if [ -f "$d/t" ]; then to=1; fi',
+    'fi',
+    'printf \'SWEXEC:%d:%d:\' "$to" "$rc"',
+    'base64 <"$d/o" | tr -d \'\\r\\n\'',
+    'printf \':\'',
+    'base64 <"$d/e" | tr -d \'\\r\\n\'',
+    'printf \':SWEND\\n\'',
+    'exit 0',
+  ].join("\n");
+}
+
+const SWEXEC_ENVELOPE_RE = /SWEXEC:([01]):(-?\d+):([A-Za-z0-9+/=]*):([A-Za-z0-9+/=]*):SWEND/;
+
 /**
  * Decodes Fly Sprites' binary-multiplexed HTTP `POST /v1/sprites/{name}/exec` response body
  * (`StreamID.Stdout = 1`, `StreamID.Stderr = 2`, trailing `StreamID.Exit = 3` + 1-byte exit code).
+ *
+ * When the stdout stream carries the pure-ASCII `SWEXEC:...:SWEND` wrapper envelope,
+ * coalesced `0x01`/`0x02` chunk headers are stripped cleanly before base64-decoding
+ * arbitrary binary stdout/stderr (including `0x00..0x03` and non-UTF8 bytes).
+ * Falls back to direct binary frame decoding when `SWEXEC:` is absent.
  */
-export function decodeSpritesExecOutput(body: Uint8Array, resource: string): { exitCode: number; stdout: string; stderr: string } {
+export function decodeSpritesExecOutput(body: Uint8Array, resource: string): DecodedSpritesExecOutput {
   if (body.byteLength < 2 || body[body.byteLength - 2] !== SpriteStreamID.Exit) {
     throw new OutcomeUnknown(
       "exec",
       `Fly Sprites HTTP /exec response for ${resource} did not end with a binary exit frame`,
     );
   }
-  const exitCode = body[body.byteLength - 1]!;
+  const wireExitCode = body[body.byteLength - 1]!;
   const payload = body.subarray(0, body.byteLength - 2);
   if (payload.byteLength === 0) {
-    return { exitCode, stdout: "", stderr: "" };
+    return {
+      exitCode: wireExitCode,
+      stdout: "",
+      stderr: "",
+      timedOut: false,
+      stdoutBytes: new Uint8Array(0),
+      stderrBytes: new Uint8Array(0),
+    };
   }
   const firstType = payload[0];
   if (firstType !== SpriteStreamID.Stdout && firstType !== SpriteStreamID.Stderr) {
@@ -428,10 +517,32 @@ export function decodeSpritesExecOutput(body: Uint8Array, resource: string): { e
     else stderrChunks.push(slice);
   }
 
+  const rawStdout = Buffer.concat(stdoutChunks);
+  const rawStderr = Buffer.concat(stderrChunks);
+  const rawStdoutText = rawStdout.toString("utf8");
+  const envMatch = rawStdoutText.match(SWEXEC_ENVELOPE_RE);
+  if (envMatch) {
+    const timedOut = envMatch[1] === "1";
+    const exitCode = Number(envMatch[2]);
+    const stdoutBuf = Buffer.from(envMatch[3]!, "base64");
+    const stderrBuf = Buffer.from(envMatch[4]!, "base64");
+    return {
+      exitCode,
+      stdout: stdoutBuf.toString("utf8"),
+      stderr: stderrBuf.toString("utf8"),
+      timedOut,
+      stdoutBytes: new Uint8Array(stdoutBuf),
+      stderrBytes: new Uint8Array(stderrBuf),
+    };
+  }
+
   return {
-    exitCode,
-    stdout: Buffer.concat(stdoutChunks).toString("utf8"),
-    stderr: Buffer.concat(stderrChunks).toString("utf8"),
+    exitCode: wireExitCode,
+    stdout: rawStdoutText,
+    stderr: rawStderr.toString("utf8"),
+    timedOut: false,
+    stdoutBytes: new Uint8Array(rawStdout),
+    stderrBytes: new Uint8Array(rawStderr),
   };
 }
 
@@ -578,8 +689,8 @@ class FlySpritesInstance implements ComputeInstance {
   private cacheSprite(s: SpriteRecord): void {
     const forgeName = spriteForgeName(s);
     this.spriteCache.remember(s);
-    const st = mapSpriteState(s.status);
-    if (st.kind === "running" || st.kind === "stopped") {
+    const st = mapSpriteState(s);
+    if (st.kind === "running") {
       this.runningCache.set(forgeName, s.name);
     } else {
       this.runningCache.delete(forgeName);
@@ -792,19 +903,176 @@ class FlySpritesInstance implements ComputeInstance {
   private async waitSettled(sprite: SpriteRecord, signal?: AbortSignal, action: Action = "create"): Promise<SpriteRecord> {
     let cur = sprite;
     const deadline = Date.now() + this.stateWaitTimeoutMs;
-    while (mapSpriteState(cur.status).kind === "moving" && Date.now() < deadline) {
+    while (mapSpriteState(cur).kind === "moving" && Date.now() < deadline) {
       await sleepAbortable(this.pollIntervalMs, signal);
       const fresh = await this.getSprite(cur.name, signal, { isWrite: true, action });
       if (fresh) cur = this.hydrateSprite(fresh, spriteForgeName(cur));
     }
-    if (mapSpriteState(cur.status).kind === "moving") {
+    if (mapSpriteState(cur).kind === "moving") {
       throw new OutcomeUnknown(action, `Fly Sprite ${cur.name} remained in moving status ${cur.status} after deadline`);
     }
     return cur;
   }
 
+  private matchesTargetSprite(s: SpriteRecord, target: string): boolean {
+    return (
+      spriteForgeName(s) === target ||
+      spriteResourceId(s) === target ||
+      s.name === target ||
+      s.id === target
+    );
+  }
+
   private findOwned(owned: SpriteRecord[], target: string): SpriteRecord | undefined {
-    return owned.find((s) => spriteForgeName(s) === target || spriteResourceId(s) === target || s.name === target || s.id === target);
+    return owned.find((s) => this.matchesTargetSprite(s, target));
+  }
+
+  /**
+   * Resolves a Sprite directly from upstream and verifies live ownership and identity
+   * (never blindly trusting a stale name-only cache).
+   */
+  private async resolveOwnedSprite(
+    target: string,
+    action: Action,
+    signal?: AbortSignal,
+    isWrite = true,
+  ): Promise<SpriteRecord | undefined> {
+    const cachedNative = this.spriteCache.idForName(target);
+    const directCandidate = cachedNative ?? (SPRITE_NAME_RE.test(target) ? target : undefined);
+    if (directCandidate) {
+      const direct = await orUnknown(action, () =>
+        this.getSprite(directCandidate, signal, { isWrite, action }),
+      );
+      if (direct) {
+        if (this.isOwnedSprite(direct) && this.matchesTargetSprite(direct, target)) {
+          return direct;
+        }
+        if (cachedNative) {
+          this.forgetSprite(target, cachedNative);
+        }
+      } else if (cachedNative) {
+        this.forgetSprite(target, cachedNative);
+      }
+    }
+    const owned = await orUnknown(action, async () => (await this.listSprites(signal)).owned);
+    const found = this.findOwned(owned, target);
+    if (found) return found;
+    const resolved = await this.spriteCache.resolveByName(target, { signal, isWrite, action });
+    if (resolved && this.isOwnedSprite(resolved) && this.matchesTargetSprite(resolved, target)) {
+      return resolved;
+    }
+    return undefined;
+  }
+
+  private async updateSpriteLabels(
+    sprite: SpriteRecord,
+    nextLabels: string[],
+    action: Action,
+    resource: string,
+    idempotencyKey: string,
+    signal?: AbortSignal,
+  ): Promise<SpriteRecord> {
+    const res = await this.apiHttp(action, {
+      method: "PUT",
+      path: `/v1/sprites/${encodeURIComponent(sprite.name)}`,
+      json: { labels: nextLabels },
+      headers: { "Idempotency-Key": idempotencyKey },
+      timeoutMs: 30_000,
+      signal,
+    });
+    if (res.status !== 200) {
+      throw mapUpstreamHttpError(res, {
+        provider: "fly-sprites",
+        action,
+        resource,
+        isWrite: true,
+        bytesSent: true,
+      });
+    }
+    const updated = parseUpstreamJson<unknown>(res, {
+      provider: "fly-sprites",
+      action,
+      resource,
+      isWrite: true,
+    });
+    if (!isValidSpriteObject(updated)) {
+      throw invalidUpstreamEnvelope(res, "SpriteResponse from PUT /v1/sprites/{name}", {
+        provider: "fly-sprites",
+        action,
+        resource,
+        isWrite: true,
+      });
+    }
+    if (!updated.labels || updated.labels.length === 0) {
+      updated.labels = nextLabels;
+    }
+    return updated;
+  }
+
+  private async wakeSprite(
+    sprite: SpriteRecord,
+    machineName: string,
+    action: Action,
+    signal?: AbortSignal,
+  ): Promise<SpriteRecord> {
+    const wakeDeadline = Date.now() + this.guestExecReadyTimeoutMs;
+    const wakePath = `/v1/sprites/${encodeURIComponent(sprite.name)}/exec?cmd=%2Fbin%2Ftrue&path=%2Fbin%2Ftrue`;
+
+    for (;;) {
+      let res: HttpResponse;
+      try {
+        res = await this.net.http(DEST_API, {
+          method: "POST",
+          path: wakePath,
+          timeoutMs: Math.min(30_000, Math.max(5_000, this.guestExecProbeTimeoutSeconds * 1000 + 5_000)),
+          signal,
+        });
+      } catch (err) {
+        if (Date.now() >= wakeDeadline) {
+          throw new OutcomeUnknown(action, err instanceof Error ? err.message : String(err));
+        }
+        await sleepAbortable(this.guestExecReadyPollMs, signal);
+        continue;
+      }
+
+      if (res.status === 401 || res.status === 403) {
+        throw mapUpstreamHttpError(res, { provider: "fly-sprites", action, resource: machineName, isWrite: true });
+      }
+      if (res.status === 404) {
+        throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `Fly Sprite ${machineName} not found`)
+          .withAction(action)
+          .withResource(machineName);
+      }
+      if (res.status === 200) {
+        const decoded = decodeSpritesExecOutput(res.body, machineName);
+        if (decoded.exitCode === 0) break;
+      }
+      if ((res.status === 502 || res.status === 503 || res.status === 504) && Date.now() < wakeDeadline) {
+        await sleepAbortable(this.guestExecReadyPollMs, signal);
+        continue;
+      }
+      const parsed = parseCloudError(res);
+      throw new OutcomeUnknown(action, parsed.message || `Fly Sprites wake /exec returned HTTP ${res.status}`);
+    }
+
+    const stateDeadline = Date.now() + this.stateWaitTimeoutMs;
+    let cur = sprite;
+    for (;;) {
+      const fresh = await orUnknown(action, () => this.getSprite(cur.name, signal, { isWrite: true, action }));
+      if (fresh) {
+        cur = fresh;
+        if (!cur.labels || cur.labels.length === 0) cur.labels = sprite.labels;
+      }
+      const st = mapSpriteState(cur);
+      if (st.kind === "running") return cur;
+      if (st.kind === "broken") {
+        throw new OutcomeUnknown(action, `Fly Sprite ${cur.name} entered error state (${st.native}) during ${action}`);
+      }
+      if (Date.now() >= stateDeadline) {
+        throw new OutcomeUnknown(action, `Fly Sprite ${cur.name} did not reach running state after wake (status=${cur.status})`);
+      }
+      await sleepAbortable(this.pollIntervalMs, signal);
+    }
   }
 
   // ---- accountIdentity & inventory ----------------------------------------
@@ -908,11 +1176,12 @@ class FlySpritesInstance implements ComputeInstance {
         return { action: "create", resource: this.toResource(settled), repeated: true, native: settled as unknown as JsonValue };
       }
       const existing = this.findOwned(listed, forgeName);
-      if (existing) admitVerb("allocate", forgeName, { kind: "listed", state: mapSpriteState(existing.status) });
+      if (existing) admitVerb("allocate", forgeName, { kind: "listed", state: mapSpriteState(existing) });
     }
 
     const nativeName = toNativeSpriteName(forgeName, cx.key);
     const metadata = this.resolveMetadata(cx, forgeName, request);
+    metadata[SW_DESIRED_STATE_META] = "running";
     const labels = encodeLabelsFromMeta(metadata);
 
     // Exact CreateSpriteRequest schema (`/v1/sprites`): { name, labels, start }.
@@ -1013,10 +1282,8 @@ class FlySpritesInstance implements ComputeInstance {
         .withResource(request.id);
     }
     const targetName = spriteForgeName(target);
-    const curState = mapSpriteState(target.status);
-    if (curState.kind === "moving") {
-      admitVerb("delete", targetName, { kind: "listed", state: curState });
-    }
+    const curState = mapSpriteState(target);
+    admitVerb("delete", targetName, { kind: "listed", state: curState });
     const curGen = spriteGeneration(target);
     if (curGen !== request.generation) {
       throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${targetName} is at generation ${curGen}, not ${request.generation}`)
@@ -1059,6 +1326,122 @@ class FlySpritesInstance implements ComputeInstance {
     });
   }
 
+  // ---- start / stop lifecycle ---------------------------------------------
+
+  async start(cx: EffectContext, target: Target): Promise<TransitionReceipt> {
+    const opKey = `${cx.key}:start`;
+    let found = await this.resolveOwnedSprite(target.resource, "start", cx.signal, true);
+    if (!found) admitVerb("start", target.resource, { kind: "unlisted" });
+    if (mapSpriteState(found!).kind === "moving") {
+      found = this.hydrateSprite(await this.waitSettled(found!, cx.signal, "start"), target.resource);
+    }
+    const curState = mapSpriteState(found!);
+    admitVerb("start", target.resource, { kind: "listed", state: curState });
+    if (target.generation !== undefined && spriteGeneration(found!) !== target.generation) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${target.resource} is at generation ${spriteGeneration(found!)}, not ${target.generation}`)
+        .withAction("start")
+        .withResource(target.resource);
+    }
+
+    if (readForgeMeta(spriteMeta(found!), SW_START_OP_META) === opKey && curState.kind === "running") {
+      this.cacheSprite(found!);
+      return {
+        action: "start",
+        resource: this.toResource(found!),
+        changed: true,
+        repeated: true,
+        native: found as unknown as JsonValue,
+      };
+    }
+
+    const alreadyRunning = curState.kind === "running";
+    const mergedMeta: Record<string, string> = {
+      ...(spriteMeta(found!) ?? {}),
+      [NAME_META]: spriteForgeName(found!),
+      [SW_RESOURCE_ID_META]: spriteResourceId(found!),
+      [SW_DESIRED_STATE_META]: "running",
+      [SW_START_OP_META]: opKey,
+    };
+    const nextLabels = encodeLabelsFromMeta(mergedMeta);
+    let updated = await this.updateSpriteLabels(found!, nextLabels, "start", target.resource, opKey, cx.signal);
+    updated = await this.wakeSprite(updated, target.resource, "start", cx.signal);
+    if (!updated.labels || updated.labels.length === 0) {
+      updated.labels = nextLabels;
+    }
+    this.cacheSprite(updated);
+    return {
+      action: "start",
+      resource: this.toResource(updated),
+      changed: !alreadyRunning,
+      repeated: false,
+      native: updated as unknown as JsonValue,
+    };
+  }
+
+  async stop(cx: EffectContext, target: Target): Promise<TransitionReceipt> {
+    const opKey = `${cx.key}:stop`;
+    let found = await this.resolveOwnedSprite(target.resource, "stop", cx.signal, true);
+    if (!found) admitVerb("stop", target.resource, { kind: "unlisted" });
+    if (mapSpriteState(found!).kind === "moving") {
+      found = this.hydrateSprite(await this.waitSettled(found!, cx.signal, "stop"), target.resource);
+    }
+    const curState = mapSpriteState(found!);
+    admitVerb("stop", target.resource, { kind: "listed", state: curState });
+    if (target.generation !== undefined && spriteGeneration(found!) !== target.generation) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${target.resource} is at generation ${spriteGeneration(found!)}, not ${target.generation}`)
+        .withAction("stop")
+        .withResource(target.resource);
+    }
+
+    if (readForgeMeta(spriteMeta(found!), SW_STOP_OP_META) === opKey && curState.kind === "stopped") {
+      this.runningCache.delete(target.resource);
+      this.runningCache.delete(spriteForgeName(found!));
+      this.cacheSprite(found!);
+      return {
+        action: "stop",
+        resource: this.toResource(found!),
+        changed: true,
+        repeated: true,
+        native: found as unknown as JsonValue,
+      };
+    }
+
+    const alreadyStopped = curState.kind === "stopped";
+    if (!alreadyStopped && (found!.status === "running" || found!.status === "warm")) {
+      // Best-effort filesystem sync before marking desired state stopped.
+      try {
+        await this.net.http(DEST_API, {
+          method: "POST",
+          path: `/v1/sprites/${encodeURIComponent(found!.name)}/exec?cmd=sync&path=sync`,
+          timeoutMs: 5_000,
+          signal: cx.signal,
+        });
+      } catch {
+        // Ignore sync failures during stop.
+      }
+    }
+
+    const mergedMeta: Record<string, string> = {
+      ...(spriteMeta(found!) ?? {}),
+      [NAME_META]: spriteForgeName(found!),
+      [SW_RESOURCE_ID_META]: spriteResourceId(found!),
+      [SW_DESIRED_STATE_META]: "stopped",
+      [SW_STOP_OP_META]: opKey,
+    };
+    const nextLabels = encodeLabelsFromMeta(mergedMeta);
+    const updated = await this.updateSpriteLabels(found!, nextLabels, "stop", target.resource, opKey, cx.signal);
+    this.runningCache.delete(target.resource);
+    this.runningCache.delete(spriteForgeName(updated));
+    this.cacheSprite(updated);
+    return {
+      action: "stop",
+      resource: this.toResource(updated),
+      changed: !alreadyStopped,
+      repeated: false,
+      native: updated as unknown as JsonValue,
+    };
+  }
+
   // ---- run & binary-multiplexed HTTP /exec --------------------------------
 
   private async execSprite(
@@ -1073,7 +1456,7 @@ class FlySpritesInstance implements ComputeInstance {
       machineName?: string;
       httpTimeoutMs?: number;
     },
-  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  ): Promise<DecodedSpritesExecOutput> {
     const resource = opts.machineName ?? spriteName;
     let release: () => void;
     try {
@@ -1083,7 +1466,12 @@ class FlySpritesInstance implements ComputeInstance {
       throw new OutcomeUnknown("exec", err instanceof Error ? err.message : String(err));
     }
 
+    const wrapper = buildSpritesExecWrapper(opts.timeoutMs);
     const params = new URLSearchParams();
+    params.append("cmd", "/bin/sh");
+    params.append("cmd", "-c");
+    params.append("cmd", wrapper);
+    params.append("cmd", "--");
     params.append("cmd", "/bin/sh");
     params.append("cmd", "-c");
     params.append("cmd", command);
@@ -1102,15 +1490,11 @@ class FlySpritesInstance implements ComputeInstance {
         path: `/v1/sprites/${encodeURIComponent(spriteName)}/exec?${params.toString()}`,
         headers: hasStdin ? { "Content-Type": "application/octet-stream" } : undefined,
         body: hasStdin ? opts.stdin : undefined,
-        timeoutMs: opts.httpTimeoutMs ?? Math.max(30_000, opts.timeoutMs + 15_000),
+        timeoutMs: opts.httpTimeoutMs ?? Math.min(300_000, Math.max(5_000, opts.timeoutMs + 5_000)),
         signal: opts.signal,
       });
     } catch (err) {
-      if (err instanceof NetError && err.kind === "timeout") {
-        throw new Refusal(Reason.SW_PROVIDER_TIMEOUT, `command on ${resource} timed out`)
-          .withAction("exec")
-          .withResource(resource);
-      }
+      // Post-dispatch HTTP transport timeout/drop on POST /exec means outcome is unknown.
       throw new OutcomeUnknown("exec", err instanceof Error ? err.message : String(err));
     } finally {
       release();
@@ -1140,7 +1524,13 @@ class FlySpritesInstance implements ComputeInstance {
       throw new OutcomeUnknown("exec", parsed.message || `Fly Sprites /exec returned HTTP ${res.status}`);
     }
 
-    return decodeSpritesExecOutput(res.body, resource);
+    const decoded = decodeSpritesExecOutput(res.body, resource);
+    if (decoded.timedOut) {
+      throw new Refusal(Reason.SW_PROVIDER_TIMEOUT, `command on ${resource} timed out`)
+        .withAction("exec")
+        .withResource(resource);
+    }
+    return decoded;
   }
 
   private guestExec(spriteName: string, machineName: string): GuestExec {
@@ -1156,7 +1546,7 @@ class FlySpritesInstance implements ComputeInstance {
   }
 
   private async ensureExecReady(sprite: SpriteRecord, action: Action, signal?: AbortSignal): Promise<void> {
-    if (mapSpriteState(sprite.status).kind !== "running") return;
+    if (mapSpriteState(sprite).kind !== "running") return;
     const name = spriteForgeName(sprite);
     await waitForExecReady({
       exec: this.guestExec(sprite.name, name),
@@ -1173,64 +1563,31 @@ class FlySpritesInstance implements ComputeInstance {
     const env = validatePosixEnv(request.env, request.machine);
     const cmd = buildGuestRunCommand({ ...request, env: undefined });
 
-    const resolveTarget = async (allowCache: boolean): Promise<{ spriteName: string; fromCache: boolean } | RanResult> => {
-      if (allowCache) {
-        const cached = this.runningCache.get(request.machine);
-        if (cached) return { spriteName: cached, fromCache: true };
-      }
-      const owned = await orUnknown("exec", async () => (await this.listSprites(cx.signal)).owned);
-      let found = this.findOwned(owned, request.machine);
-      if (!found) {
-        found = await this.spriteCache.resolveByName(request.machine, { signal: cx.signal, isWrite: true, action: "exec" });
-      }
-      if (!found) {
-        this.runningCache.delete(request.machine);
-        throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no Fly Sprite ${request.machine}`)
-          .withAction("exec")
-          .withResource(request.machine);
-      }
-      this.cacheSprite(found);
-      const state = mapSpriteState(found.status);
-      // Fly Sprites auto-wake transparently from cold/suspended on POST /exec; only refuse moving/broken.
-      if (state.kind === "moving" || state.kind === "broken") return Ran.notRunning(state);
-      return { spriteName: found.name, fromCache: false };
-    };
-
-    const resolved = await resolveTarget(true);
-    if ("kind" in resolved) return resolved;
-    let { spriteName, fromCache } = resolved;
-
-    let ran: { exitCode: number; stdout: string; stderr: string };
-    try {
-      ran = await this.execSprite(spriteName, cmd, {
-        env,
-        stdin: request.stdin,
-        timeoutMs: request.timeoutMs,
-        signal: cx.signal,
-        machineName: request.machine,
-      });
-    } catch (err) {
-      // NEVER re-run exec after OutcomeUnknown; only re-resolve on definite 404 (target absent) from stale cache.
-      if (fromCache && err instanceof Refusal && err.reason === Reason.SW_PROVIDER_TARGET_ABSENT) {
-        this.runningCache.delete(request.machine);
-        const refreshed = await resolveTarget(false);
-        if ("kind" in refreshed) return refreshed;
-        if (refreshed.spriteName === spriteName) throw err;
-        spriteName = refreshed.spriteName;
-        ran = await this.execSprite(spriteName, cmd, {
-          env,
-          stdin: request.stdin,
-          timeoutMs: request.timeoutMs,
-          signal: cx.signal,
-          machineName: request.machine,
-        });
-      } else {
-        throw err;
-      }
+    // Always verify live Sprite existence, ownership (sw.instance / sw.resource_id), and state before running.
+    const found = await this.resolveOwnedSprite(request.machine, "exec", cx.signal, true);
+    if (!found) {
+      this.runningCache.delete(request.machine);
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no Fly Sprite ${request.machine}`)
+        .withAction("exec")
+        .withResource(request.machine);
+    }
+    this.cacheSprite(found);
+    const state = mapSpriteState(found);
+    if (state.kind !== "running") {
+      this.runningCache.delete(request.machine);
+      return Ran.notRunning(state);
     }
 
-    if (ran.stdout) await output.stdout(ran.stdout);
-    if (ran.stderr) await output.stderr(ran.stderr);
+    const ran = await this.execSprite(found.name, cmd, {
+      env,
+      stdin: request.stdin,
+      timeoutMs: request.timeoutMs,
+      signal: cx.signal,
+      machineName: request.machine,
+    });
+
+    if (ran.stdoutBytes.byteLength > 0) await output.stdout(ran.stdoutBytes);
+    if (ran.stderrBytes.byteLength > 0) await output.stderr(ran.stderrBytes);
     return Ran.exited(ran.exitCode);
   }
 
@@ -1441,7 +1798,10 @@ class FlySpritesInstance implements ComputeInstance {
     }
     parseCheckpointNdjson(res.text(), "restore", targetName);
 
-    // Persist bumped generation and restore attempt in labels via PUT /v1/sprites/{name} so it survives restart.
+    // Persist bumped generation, desired_state, and restore attempt in labels via PUT /v1/sprites/{name}.
+    const wasExplicitlyStopped =
+      mapSpriteState(existing).kind === "stopped" &&
+      readForgeMeta(spriteMeta(existing), SW_DESIRED_STATE_META) === "stopped";
     const nextGen = curGen + 1;
     const mergedMeta: Record<string, string> = {
       ...(spriteMeta(existing) ?? {}),
@@ -1449,6 +1809,7 @@ class FlySpritesInstance implements ComputeInstance {
       [SW_RESOURCE_ID_META]: spriteResourceId(existing),
       [SW_GENERATION_META]: String(nextGen),
       [SW_RESTORE_ATTEMPT_META]: cx.key,
+      [SW_DESIRED_STATE_META]: wasExplicitlyStopped ? "stopped" : "running",
     };
     const nextLabels = encodeLabelsFromMeta(mergedMeta);
     const updateRes = await this.apiHttp("restore", {
@@ -1464,13 +1825,13 @@ class FlySpritesInstance implements ComputeInstance {
         `Fly Sprite ${existing.name} checkpoint restored, but updating labels via PUT returned HTTP ${updateRes.status}`,
       );
     }
-    const updated = parseUpstreamJson<unknown>(updateRes, {
+    const parsedUpdated = parseUpstreamJson<unknown>(updateRes, {
       provider: "fly-sprites",
       action: "restore",
       resource: targetName,
       isWrite: true,
     });
-    if (!isValidSpriteObject(updated)) {
+    if (!isValidSpriteObject(parsedUpdated)) {
       throw invalidUpstreamEnvelope(updateRes, "SpriteResponse from PUT /v1/sprites/{name}", {
         provider: "fly-sprites",
         action: "restore",
@@ -1478,8 +1839,15 @@ class FlySpritesInstance implements ComputeInstance {
         isWrite: true,
       });
     }
+    let updated: SpriteRecord = parsedUpdated;
     if (!updated.labels || updated.labels.length === 0) {
       updated.labels = nextLabels;
+    }
+    if (!wasExplicitlyStopped && mapSpriteState(updated).kind === "stopped") {
+      updated = await this.wakeSprite(updated, targetName, "restore", cx.signal);
+      if (!updated.labels || updated.labels.length === 0) {
+        updated.labels = nextLabels;
+      }
     }
     this.cacheSprite(updated);
     return {
@@ -1503,6 +1871,52 @@ class FlySpritesInstance implements ComputeInstance {
   // ---- crash-recovery lookup ----------------------------------------------
 
   async lookup(cx: LookupContext, attempted: Attempted): Promise<Found> {
+    if (attempted.verb === "start" || attempted.verb === "stop") {
+      const target = attempted.request.resource;
+      const opKey = `${cx.key}:${attempted.verb}`;
+      const opLabel = attempted.verb === "start" ? SW_START_OP_META : SW_STOP_OP_META;
+      const desired = attempted.verb === "start" ? "running" : "stopped";
+      try {
+        const found = await this.resolveOwnedSprite(target, attempted.verb, cx.signal, false);
+        if (!found) {
+          return FoundResult.unknown(`Fly Sprite ${target} is unlisted in inventory`);
+        }
+        const state = mapSpriteState(found);
+        const recordedOp = readForgeMeta(spriteMeta(found), opLabel);
+        if (recordedOp === opKey) {
+          if (state.kind === desired) {
+            this.cacheSprite(found);
+            return FoundResult.completedMoved({
+              action: attempted.verb,
+              resource: this.toResource(found),
+              changed: true,
+              repeated: true,
+              native: found as unknown as JsonValue,
+            });
+          }
+          if (state.kind === "moving") {
+            return FoundResult.pending(1000);
+          }
+          if (state.kind === "stopped" || state.kind === "running") {
+            return FoundResult.absentFromState(
+              `Fly Sprite ${target} is currently ${state.kind}, not ${desired}`,
+            );
+          }
+          return FoundResult.unknown(
+            `Fly Sprite ${target} recorded ${opLabel}=${opKey} but currently reads ${state.kind}`,
+          );
+        }
+        if (state.kind === "moving") {
+          return FoundResult.pending(1000);
+        }
+        return FoundResult.absent(`Fly Sprite ${target} does not carry ${opLabel}=${opKey}`);
+      } catch (err) {
+        return FoundResult.unknown(
+          `could not inspect Fly Sprite ${target} for ${attempted.verb} lookup: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
     let opRes: Awaited<ReturnType<FlySpritesInstance["fetchOperation"]>>;
     try {
       opRes = await this.fetchOperation(cx.key, cx.signal);
@@ -1604,8 +2018,6 @@ class FlySpritesInstance implements ComputeInstance {
         });
       }
       case "run":
-      case "start":
-      case "stop":
       case "capture":
       case "restore":
       case "retire":
@@ -1623,7 +2035,7 @@ class FlySpritesInstance implements ComputeInstance {
     try {
       const listed = await this.listSprites(cx.signal);
       totalCount = listed.all.length;
-      runningCount = listed.all.filter((s) => mapSpriteState(s.status).kind === "running").length;
+      runningCount = listed.all.filter((s) => mapSpriteState(s).kind === "running").length;
       if (listed.runningLimit !== undefined) runningLimit = listed.runningLimit;
       warmLimit = listed.warmLimit;
     } catch {
@@ -1737,9 +2149,9 @@ export function createFlySpritesProvider(options?: FlySpritesProviderOptions): C
   return defineComputeProvider<FlySpritesConfig, FlySpritesInstance>({
     kind: "fly-sprites",
     package: { bundle: "sw-kind-fly-sprites", version: "0.1.0", publisher: "forge" },
-    // Fly Sprites auto-wakes on demand (no /start or /stop) and checkpoints are single-sprite
-    // with no DELETE or cross-sprite restore, so declare only the verbs supported end-to-end.
-    verbs: ["inventory", "allocate", "delete", "run"],
+    // Fly Sprites checkpoints are single-sprite with no DELETE or cross-sprite restore,
+    // so declare inventory, allocate, delete, start, stop, and run end-to-end.
+    verbs: ["inventory", "allocate", "delete", "start", "stop", "run"],
     defaultTtlSeconds: DEFAULT_TTL_SECONDS,
     configSchema: {
       type: "object",

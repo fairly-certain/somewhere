@@ -39,6 +39,7 @@ import {
   Ran,
   readAttempt,
   readBenchmarkNote,
+  readForgeMeta,
   Reason,
   Refusal,
   requireExitStatus,
@@ -48,6 +49,8 @@ import {
   stageStdinVerified,
   State,
   SW_META_ATTEMPT,
+  SW_META_LEASE_UNTIL,
+  SW_META_REAP_ACTION,
   unscopeCaptureOrRefuse,
   verbStartsFrom,
   waitForExecReady,
@@ -59,6 +62,7 @@ import {
   type Attempted,
   type CaptureReceipt,
   type CaptureRef,
+  type Clock,
   type ComputeInstance,
   type ComputeProviderApp,
   type DeleteRequest,
@@ -80,6 +84,7 @@ import {
   type RanResult,
   type ReadContext,
   type ReadinessReading,
+  type ReapAction,
   type Resource,
   type RestoreRequest,
   type RunOutputWriter,
@@ -95,6 +100,8 @@ const NAME_META = "sw.name";
 const SW_RESOURCE_ID_META = "sw.resource_id";
 const SW_GENERATION_META = "sw.generation";
 const SW_REPLACES_VM_META = "sw.replaces_vm";
+const SW_ALLOC_OP_META = "sw.alloc_op";
+const SW_RESTORE_OP_META = "sw.restore_op";
 
 const DEFAULT_MAX_CONCURRENT_VMS = 10;
 const DEFAULT_VCPUS = 2;
@@ -274,10 +281,28 @@ export interface FreestyleTlsRule {
   action: string;
   domain: string;
   protocol: string;
+  description?: string | null;
   source: FreestyleTlsEndpoint;
   destination: FreestyleTlsEndpoint;
   forwardAuth?: { id: string } | null;
   freestyleAuth?: Record<string, unknown> | null;
+  match?: Record<string, unknown> | null;
+  redacted?: boolean;
+  transform?: unknown[];
+}
+
+/** Exact Freestyle `/v5` `CreateTlsRuleRequest` schema (`additionalProperties: false`). */
+export interface FreestyleCreateTlsRuleRequest {
+  action: "allow";
+  domain: string;
+  protocol?: string | null;
+  description?: string | null;
+  source?: FreestyleTlsEndpoint;
+  destination?: FreestyleTlsEndpoint;
+  forwardAuth?: { id: string } | null;
+  freestyleAuth?: Record<string, unknown> | null;
+  match?: Record<string, unknown> | null;
+  transform?: unknown[];
 }
 
 export interface ListTlsRulesResponse {
@@ -524,6 +549,142 @@ export function buildFreestyleFirewall(exposePorts?: readonly number[]): { rules
   return { rules };
 }
 
+export interface FreestyleVmTimeoutInputs {
+  plan: "free" | "payg";
+  reapAction?: ReapAction;
+  ttlSeconds?: number;
+  leaseUntil?: string;
+  configIdleTimeoutSeconds?: number;
+  defaultTtlSeconds: number;
+  nowMs: number;
+  fallbackTtlSeconds?: number | null;
+  fallbackIdleTimeoutSeconds?: number | null;
+}
+
+/**
+ * Computes `ttlSeconds` vs `idleTimeoutSeconds` for Freestyle `POST /v5/vms`:
+ * - `reap_action === "delete"` -> `ttlSeconds` (hard delete deadline)
+ * - `reap_action === "stop"` -> `idleTimeoutSeconds` (pause on idle)
+ * - Unspecified `reap_action` on PAYG -> `ttlSeconds` safety ceiling from `lease_until`/TTL/default
+ * - Unspecified `reap_action` on Free pool -> `idleTimeoutSeconds` when configured/specified
+ */
+export function buildFreestyleVmTimeouts(
+  opts: FreestyleVmTimeoutInputs,
+): { ttlSeconds?: number; idleTimeoutSeconds?: number } {
+  const leaseRemaining =
+    opts.leaseUntil !== undefined
+      ? (() => {
+          const parsed = Date.parse(opts.leaseUntil);
+          if (!Number.isFinite(parsed)) return undefined;
+          return Math.max(60, Math.ceil((parsed - opts.nowMs) / 1000));
+        })()
+      : undefined;
+
+  const explicitSeconds =
+    opts.ttlSeconds !== undefined
+      ? Math.max(60, Math.round(opts.ttlSeconds))
+      : leaseRemaining;
+
+  if (opts.reapAction === "delete") {
+    const ttl =
+      explicitSeconds ??
+      (typeof opts.fallbackTtlSeconds === "number" && opts.fallbackTtlSeconds > 0
+        ? Math.max(60, Math.round(opts.fallbackTtlSeconds))
+        : Math.max(60, Math.round(opts.defaultTtlSeconds)));
+    return { ttlSeconds: ttl };
+  }
+
+  if (opts.reapAction === "stop") {
+    const idle =
+      explicitSeconds ??
+      (opts.configIdleTimeoutSeconds !== undefined
+        ? Math.max(60, Math.round(opts.configIdleTimeoutSeconds))
+        : typeof opts.fallbackIdleTimeoutSeconds === "number" && opts.fallbackIdleTimeoutSeconds > 0
+          ? Math.max(60, Math.round(opts.fallbackIdleTimeoutSeconds))
+          : undefined);
+    const out: { ttlSeconds?: number; idleTimeoutSeconds?: number } = {};
+    if (idle !== undefined) out.idleTimeoutSeconds = idle;
+    // Preserve an existing PAYG hard TTL ceiling if the replaced VM had one set.
+    if (
+      opts.plan !== "free" &&
+      typeof opts.fallbackTtlSeconds === "number" &&
+      opts.fallbackTtlSeconds > 0
+    ) {
+      out.ttlSeconds = leaseRemaining ?? Math.max(60, Math.round(opts.fallbackTtlSeconds));
+    }
+    return out;
+  }
+
+  if (opts.plan !== "free") {
+    const ttl =
+      explicitSeconds ??
+      (typeof opts.fallbackTtlSeconds === "number" && opts.fallbackTtlSeconds > 0
+        ? Math.max(60, Math.round(opts.fallbackTtlSeconds))
+        : Math.max(60, Math.round(opts.defaultTtlSeconds)));
+    return {
+      ttlSeconds: ttl,
+      ...(opts.configIdleTimeoutSeconds !== undefined
+        ? { idleTimeoutSeconds: Math.max(60, Math.round(opts.configIdleTimeoutSeconds)) }
+        : {}),
+    };
+  }
+
+  const idle =
+    explicitSeconds ??
+    (opts.configIdleTimeoutSeconds !== undefined
+      ? Math.max(60, Math.round(opts.configIdleTimeoutSeconds))
+      : typeof opts.fallbackIdleTimeoutSeconds === "number" && opts.fallbackIdleTimeoutSeconds > 0
+        ? Math.max(60, Math.round(opts.fallbackIdleTimeoutSeconds))
+        : undefined);
+  return idle !== undefined ? { idleTimeoutSeconds: idle } : {};
+}
+
+function stripReplacedVmId(ep: FreestyleTlsEndpoint | undefined, replacedVmId: string): FreestyleTlsEndpoint {
+  if (!ep) return {};
+  const out: FreestyleTlsEndpoint = {};
+  if (ep.host !== undefined && ep.host !== null) out.host = ep.host;
+  if (ep.port !== undefined && ep.port !== null) out.port = ep.port;
+  if (ep.public !== undefined && ep.public !== null) out.public = ep.public;
+  if (ep.vpcId !== undefined && ep.vpcId !== null) out.vpcId = ep.vpcId;
+  if (ep.vmId !== undefined && ep.vmId !== null && ep.vmId !== replacedVmId) {
+    out.vmId = ep.vmId;
+  }
+  return out;
+}
+
+/**
+ * Converts existing `GET /v5/tls?vmId={replacedVmId}` rules into `CreateTlsRuleRequest`
+ * entries suitable for `POST /v5/vms` `tls.rules` (stripping read-only fields and clearing
+ * `vmId === replacedVmId` so endpoints bind to the newly created replacement VM).
+ */
+export function toCreateTlsRulesForReplacement(
+  rules: readonly FreestyleTlsRule[],
+  replacedVmId: string,
+): FreestyleCreateTlsRuleRequest[] {
+  const out: FreestyleCreateTlsRuleRequest[] = [];
+  for (const rule of rules) {
+    if (rule.action !== "allow" || typeof rule.domain !== "string" || !rule.domain.trim()) {
+      continue;
+    }
+    const req: FreestyleCreateTlsRuleRequest = {
+      action: "allow",
+      domain: rule.domain,
+      source: stripReplacedVmId(rule.source, replacedVmId),
+      destination: stripReplacedVmId(rule.destination, replacedVmId),
+    };
+    if (rule.protocol) req.protocol = rule.protocol;
+    if (rule.description) req.description = rule.description;
+    if (rule.forwardAuth) req.forwardAuth = { id: rule.forwardAuth.id };
+    else if (rule.freestyleAuth) req.freestyleAuth = rule.freestyleAuth;
+    if (rule.match) req.match = rule.match;
+    if (!rule.redacted && Array.isArray(rule.transform) && rule.transform.length > 0) {
+      req.transform = rule.transform;
+    }
+    out.push(req);
+  }
+  return out;
+}
+
 function validatePosixEnv(env: Record<string, string> | undefined, resource: string): Record<string, string> | undefined {
   if (!env) return undefined;
   const entries = Object.entries(env);
@@ -588,6 +749,7 @@ class FreestyleInstance implements ComputeInstance {
   constructor(
     private readonly instanceId: string,
     private readonly config: FreestyleConfig,
+    private readonly clock: Clock,
     private readonly net: Net,
     apiBase: string,
     runtime?: FreestyleRuntimeOptions,
@@ -1051,18 +1213,31 @@ class FreestyleInstance implements ComputeInstance {
 
   async allocate(cx: AllocateContext, request: AllocateRequest): Promise<AllocationReceipt> {
     const name = request.name ?? `fs-${cx.key.replace(/[^a-z0-9]/gi, "").toLowerCase().slice(0, 12)}`;
+    const desiredCpu = request.spec.cpus ?? this.config.vcpus;
+    const desiredMemMiB = request.spec.memory_mib ?? this.config.memory_mib;
+    const desiredStorageMiB = this.config.disk_gib !== undefined ? this.config.disk_gib * 1024 : undefined;
+    const desiredResources = { cpu: desiredCpu, memory: desiredMemMiB, storage: desiredStorageMiB };
+
     try {
       const prev = await this.fetchOperation(cx.key, cx.signal);
       if (prev.found && prev.source === "endpoint" && prev.operation.status >= 200 && prev.operation.status < 300) {
-        const vm = prev.operation.response as FreestyleVm;
+        let vm = prev.operation.response as FreestyleVm;
         if (vmForgeName(vm) !== name) {
           throw new Refusal(Reason.SW_PROVIDER_KEY_CONFLICT, `idempotency key ${cx.key} already allocated ${vmForgeName(vm)}, not ${name}`)
             .withAction("create")
             .withResource(name);
         }
-        this.cacheVm(vm);
-        await this.ensureExecReady(vm, "create", cx.signal);
-        return { action: "create", resource: vmToResource(vm, this.defaultMemMiB), repeated: true, native: vm as unknown as JsonValue };
+        const fresh = await this.getVm(vm.id, cx.signal, { isWrite: true, action: "create" }).catch(() => undefined);
+        if (fresh) {
+          fresh.metadata = { ...(vm.metadata ?? {}), ...(fresh.metadata ?? {}) };
+          vm = fresh;
+        }
+        let settled = await this.waitSettled(vm, cx.signal, "create");
+        settled = await this.resizeVmIfNeeded(settled, desiredResources, "create", name, cx.signal);
+        settled.metadata = { ...(vm.metadata ?? {}), ...(settled.metadata ?? {}) };
+        this.cacheVm(settled);
+        await this.ensureExecReady(settled, "create", cx.signal);
+        return { action: "create", resource: vmToResource(settled, this.defaultMemMiB), repeated: true, native: settled as unknown as JsonValue };
       }
     } catch (err) {
       if (err instanceof Refusal) throw err;
@@ -1075,7 +1250,9 @@ class FreestyleInstance implements ComputeInstance {
       if (err instanceof Refusal) throw err;
     }
     if (listed) {
-      const byKey = listed.owned.find((vm) => readAttempt(vmMeta(vm)) === cx.key);
+      const byKey = listed.owned.find(
+        (vm) => readAttempt(vmMeta(vm)) === cx.key || readForgeMeta(vmMeta(vm), SW_ALLOC_OP_META) === cx.key,
+      );
       if (byKey) {
         const existingName = vmForgeName(byKey);
         if (existingName !== name) {
@@ -1083,7 +1260,9 @@ class FreestyleInstance implements ComputeInstance {
             .withAction("create")
             .withResource(name);
         }
-        const settled = await this.waitSettled(byKey, cx.signal, "create");
+        let settled = await this.waitSettled(byKey, cx.signal, "create");
+        settled = await this.resizeVmIfNeeded(settled, desiredResources, "create", name, cx.signal);
+        settled.metadata = { ...(byKey.metadata ?? {}), ...(settled.metadata ?? {}) };
         this.cacheVm(settled);
         await this.ensureExecReady(settled, "create", cx.signal);
         return { action: "create", resource: vmToResource(settled, this.defaultMemMiB), repeated: true, native: settled as unknown as JsonValue };
@@ -1093,21 +1272,26 @@ class FreestyleInstance implements ComputeInstance {
       this.admitCapacity("create", name, listed.counts.runningCount + listed.counts.startingCount);
     }
 
-    const desiredCpu = request.spec.cpus ?? this.config.vcpus;
-    const desiredMemMiB = request.spec.memory_mib ?? this.config.memory_mib;
-    const desiredStorageMiB = this.config.disk_gib !== undefined ? this.config.disk_gib * 1024 : undefined;
     const metadata = this.resolveMetadata(cx, name, request);
     const wireMeta = encodeFreestyleMetadata(metadata);
     const snapshotId = request.spec.source ?? this.config.from;
-    const idleTimeoutSeconds =
-      cx.ttlSeconds !== undefined ? Math.max(60, Math.round(cx.ttlSeconds)) : this.config.idle_timeout_seconds;
+    const timeouts = buildFreestyleVmTimeouts({
+      plan: this.config.plan === "free" ? "free" : "payg",
+      reapAction: request.reap_action,
+      ttlSeconds: request.ttl_seconds ?? cx.ttlSeconds,
+      leaseUntil: request.lease_until ?? readForgeMeta(metadata, SW_META_LEASE_UNTIL),
+      configIdleTimeoutSeconds: this.config.idle_timeout_seconds,
+      defaultTtlSeconds: this.defaultTtlSeconds,
+      nowMs: this.clock.now().getTime(),
+    });
 
     const payload: Record<string, unknown> = {
       displayName: name,
       slug: toFreestyleSlug(this.instanceId, name),
       firewall: buildFreestyleFirewall(this.config.expose_ports),
       ...(snapshotId ? { snapshotId } : {}),
-      ...(idleTimeoutSeconds !== undefined ? { idleTimeoutSeconds } : {}),
+      ...(timeouts.ttlSeconds !== undefined ? { ttlSeconds: timeouts.ttlSeconds } : {}),
+      ...(timeouts.idleTimeoutSeconds !== undefined ? { idleTimeoutSeconds: timeouts.idleTimeoutSeconds } : {}),
       metadata: wireMeta,
     };
 
@@ -1771,16 +1955,52 @@ class FreestyleInstance implements ComputeInstance {
   }
 
   async restore(cx: EffectContext, request: RestoreRequest): Promise<CaptureReceipt> {
+    const matchesRestoreKey = (vm: FreestyleVm): boolean =>
+      readAttempt(vmMeta(vm)) === cx.key || readForgeMeta(vmMeta(vm), SW_RESTORE_OP_META) === cx.key;
+
     const prev = await orUnknown("restore", () => this.fetchOperation(cx.key, cx.signal));
     if (prev.found && prev.source === "endpoint" && prev.operation.status >= 200 && prev.operation.status < 300) {
-      const vm = prev.operation.response as FreestyleVm;
-      this.cacheVm(vm);
+      let vm = prev.operation.response as FreestyleVm;
+      const fresh = await this.getVm(vm.id, cx.signal, { isWrite: true, action: "restore" }).catch(() => undefined);
+      if (fresh) {
+        fresh.metadata = { ...(vm.metadata ?? {}), ...(fresh.metadata ?? {}) };
+        vm = fresh;
+      }
+      const targetName = "in_place" in request.into ? request.into.in_place.resource : request.into.new.name;
+      const replacedId = "in_place" in request.into ? vmMeta(vm)?.[SW_REPLACES_VM_META] : undefined;
+      const oldVm =
+        replacedId && replacedId !== vm.id
+          ? await this.getVm(replacedId, cx.signal, { isWrite: true, action: "restore" }).catch(() => undefined)
+          : undefined;
+      const desired =
+        "in_place" in request.into
+          ? {
+              cpu: oldVm?.resources?.cpu ?? this.config.vcpus,
+              memory: oldVm?.resources?.memory ?? this.config.memory_mib,
+              storage:
+                oldVm?.resources?.storage ??
+                (this.config.disk_gib !== undefined ? this.config.disk_gib * 1024 : undefined),
+            }
+          : {
+              cpu: request.into.new.spec.cpus ?? this.config.vcpus,
+              memory: request.into.new.spec.memory_mib ?? this.config.memory_mib,
+              storage: this.config.disk_gib !== undefined ? this.config.disk_gib * 1024 : undefined,
+            };
+      let settled = await this.waitSettled(vm, cx.signal, "restore");
+      settled = await this.resizeVmIfNeeded(settled, desired, "restore", targetName, cx.signal);
+      settled.metadata = { ...(vm.metadata ?? {}), ...(settled.metadata ?? {}) };
+      settled = await this.pauseVmAndWait(settled, cx.key, "restore", targetName, cx.signal);
+      settled.metadata = { ...(vm.metadata ?? {}), ...(settled.metadata ?? {}) };
+      if (replacedId && replacedId !== settled.id) {
+        await this.deleteOldReplacedVm(replacedId, cx.key, targetName, cx.signal);
+      }
+      this.cacheVm(settled);
       return {
         action: "restore",
         capture: request.capture,
-        resource: vmToResource(vm, this.defaultMemMiB),
+        resource: vmToResource(settled, this.defaultMemMiB),
         repeated: true,
-        native: vm as unknown as JsonValue,
+        native: settled as unknown as JsonValue,
       };
     }
 
@@ -1790,11 +2010,32 @@ class FreestyleInstance implements ComputeInstance {
     if ("in_place" in request.into) {
       const targetName = request.into.in_place.resource;
       // Idempotent / crash-recovery retry: if replacement VM for cx.key already exists,
-      // finish pausing it and deleting the replaced VM before returning.
-      const replacement = owned.find((vm) => readAttempt(vmMeta(vm)) === cx.key && vmForgeName(vm) === targetName);
+      // finish any interrupted resize, pause it, and delete the replaced VM before returning.
+      const replacement = owned.find((vm) => matchesRestoreKey(vm) && vmForgeName(vm) === targetName);
       if (replacement) {
-        const paused = await this.pauseVmAndWait(replacement, cx.key, "restore", targetName, cx.signal);
-        const replacedId = vmMeta(paused)?.[SW_REPLACES_VM_META];
+        const replacedId = vmMeta(replacement)?.[SW_REPLACES_VM_META];
+        const oldVm =
+          replacedId && replacedId !== replacement.id
+            ? (owned.find((v) => v.id === replacedId) ??
+              (await this.getVm(replacedId, cx.signal, { isWrite: true, action: "restore" }).catch(() => undefined)))
+            : undefined;
+        let settled = await this.waitSettled(replacement, cx.signal, "restore");
+        settled = await this.resizeVmIfNeeded(
+          settled,
+          {
+            cpu: oldVm?.resources?.cpu ?? this.config.vcpus,
+            memory: oldVm?.resources?.memory ?? this.config.memory_mib,
+            storage:
+              oldVm?.resources?.storage ??
+              (this.config.disk_gib !== undefined ? this.config.disk_gib * 1024 : undefined),
+          },
+          "restore",
+          targetName,
+          cx.signal,
+        );
+        settled.metadata = { ...(replacement.metadata ?? {}), ...(settled.metadata ?? {}) };
+        const paused = await this.pauseVmAndWait(settled, cx.key, "restore", targetName, cx.signal);
+        paused.metadata = { ...(replacement.metadata ?? {}), ...(paused.metadata ?? {}) };
         if (replacedId && replacedId !== paused.id) {
           await this.deleteOldReplacedVm(replacedId, cx.key, targetName, cx.signal);
         }
@@ -1827,13 +2068,39 @@ class FreestyleInstance implements ComputeInstance {
           .withResource(request.capture);
       }
 
+      const existingMeta = vmMeta(existing!);
+      const existingLeaseUntil = readForgeMeta(existingMeta, SW_META_LEASE_UNTIL);
+      const existingReapActionRaw = readForgeMeta(existingMeta, SW_META_REAP_ACTION);
+      const existingReapAction: ReapAction | undefined =
+        existingReapActionRaw === "delete" || existingReapActionRaw === "stop"
+          ? existingReapActionRaw
+          : undefined;
+
       const preservedResourceId = vmResourceId(existing!);
       const nextGen = vmGeneration(existing!) + 1;
       const metadata = this.resolveMetadata(cx, targetName);
       metadata[SW_RESOURCE_ID_META] = preservedResourceId;
       metadata[SW_GENERATION_META] = String(nextGen);
       metadata[SW_REPLACES_VM_META] = existing!.id;
+      if (existingLeaseUntil) metadata[SW_META_LEASE_UNTIL] = existingLeaseUntil;
+      if (existingReapAction) metadata[SW_META_REAP_ACTION] = existingReapAction;
       const wireMeta = encodeFreestyleMetadata(metadata);
+
+      const timeouts = buildFreestyleVmTimeouts({
+        plan: this.config.plan === "free" ? "free" : "payg",
+        reapAction: existingReapAction,
+        leaseUntil: existingLeaseUntil,
+        configIdleTimeoutSeconds: this.config.idle_timeout_seconds,
+        defaultTtlSeconds: this.defaultTtlSeconds,
+        nowMs: this.clock.now().getTime(),
+        fallbackTtlSeconds: existing!.ttlSeconds,
+        fallbackIdleTimeoutSeconds: existing!.idleTimeoutSeconds,
+      });
+
+      const existingTlsRules = await orUnknown("restore", () =>
+        this.listTlsRulesForVm(existing!.id, cx.signal, "restore"),
+      );
+      const preservedTlsRules = toCreateTlsRulesForReplacement(existingTlsRules, existing!.id);
 
       // Step 1: Create the replacement VM FIRST (never delete existing VM before replacement succeeds!).
       const createRes = await this.apiHttp("restore", {
@@ -1843,7 +2110,9 @@ class FreestyleInstance implements ComputeInstance {
           displayName: targetName,
           snapshotId: snap.id,
           firewall: buildFreestyleFirewall(this.config.expose_ports),
-          ...(this.config.idle_timeout_seconds !== undefined ? { idleTimeoutSeconds: this.config.idle_timeout_seconds } : {}),
+          ...(preservedTlsRules.length > 0 ? { tls: { rules: preservedTlsRules } } : {}),
+          ...(timeouts.ttlSeconds !== undefined ? { ttlSeconds: timeouts.ttlSeconds } : {}),
+          ...(timeouts.idleTimeoutSeconds !== undefined ? { idleTimeoutSeconds: timeouts.idleTimeoutSeconds } : {}),
           metadata: wireMeta,
         },
         headers: { "Idempotency-Key": cx.key },
@@ -1910,9 +2179,22 @@ class FreestyleInstance implements ComputeInstance {
 
     // restore into.new
     const targetName = request.into.new.name;
-    const byKey = owned.find((vm) => readAttempt(vmMeta(vm)) === cx.key);
+    const desiredCpu = request.into.new.spec.cpus ?? this.config.vcpus;
+    const desiredMemMiB = request.into.new.spec.memory_mib ?? this.config.memory_mib;
+    const desiredStorageMiB = this.config.disk_gib !== undefined ? this.config.disk_gib * 1024 : undefined;
+    const byKey = owned.find((vm) => matchesRestoreKey(vm));
     if (byKey) {
-      const paused = await this.pauseVmAndWait(byKey, cx.key, "restore", targetName, cx.signal);
+      let settled = await this.waitSettled(byKey, cx.signal, "restore");
+      settled = await this.resizeVmIfNeeded(
+        settled,
+        { cpu: desiredCpu, memory: desiredMemMiB, storage: desiredStorageMiB },
+        "restore",
+        targetName,
+        cx.signal,
+      );
+      settled.metadata = { ...(byKey.metadata ?? {}), ...(settled.metadata ?? {}) };
+      const paused = await this.pauseVmAndWait(settled, cx.key, "restore", targetName, cx.signal);
+      paused.metadata = { ...(byKey.metadata ?? {}), ...(paused.metadata ?? {}) };
       this.cacheVm(paused);
       return {
         action: "restore",
@@ -1934,12 +2216,18 @@ class FreestyleInstance implements ComputeInstance {
         .withResource(request.capture);
     }
 
-    const desiredCpu = request.into.new.spec.cpus ?? this.config.vcpus;
-    const desiredMemMiB = request.into.new.spec.memory_mib ?? this.config.memory_mib;
-    const desiredStorageMiB = this.config.disk_gib !== undefined ? this.config.disk_gib * 1024 : undefined;
     const metadata = this.resolveMetadata(cx, targetName);
     metadata[SW_GENERATION_META] = "1";
     const wireMeta = encodeFreestyleMetadata(metadata);
+    const timeouts = buildFreestyleVmTimeouts({
+      plan: this.config.plan === "free" ? "free" : "payg",
+      reapAction: request.into.new.reap_action,
+      ttlSeconds: cx.ttlSeconds,
+      leaseUntil: request.into.new.lease_until ?? readForgeMeta(metadata, SW_META_LEASE_UNTIL),
+      configIdleTimeoutSeconds: this.config.idle_timeout_seconds,
+      defaultTtlSeconds: this.defaultTtlSeconds,
+      nowMs: this.clock.now().getTime(),
+    });
 
     const createRes = await this.apiHttp("restore", {
       method: "POST",
@@ -1949,7 +2237,8 @@ class FreestyleInstance implements ComputeInstance {
         slug: toFreestyleSlug(this.instanceId, targetName),
         snapshotId: snap.id,
         firewall: buildFreestyleFirewall(this.config.expose_ports),
-        ...(this.config.idle_timeout_seconds !== undefined ? { idleTimeoutSeconds: this.config.idle_timeout_seconds } : {}),
+        ...(timeouts.ttlSeconds !== undefined ? { ttlSeconds: timeouts.ttlSeconds } : {}),
+        ...(timeouts.idleTimeoutSeconds !== undefined ? { idleTimeoutSeconds: timeouts.idleTimeoutSeconds } : {}),
         metadata: wireMeta,
       },
       headers: { "Idempotency-Key": cx.key },
@@ -2296,7 +2585,7 @@ class FreestyleInstance implements ComputeInstance {
     };
   }
 
-  private async listTlsRulesForVm(vmId: string, signal?: AbortSignal): Promise<FreestyleTlsRule[]> {
+  private async listTlsRulesForVm(vmId: string, signal?: AbortSignal, action: Action = "preview"): Promise<FreestyleTlsRule[]> {
     const rules: FreestyleTlsRule[] = [];
     let offset = 0;
     for (let pageIdx = 0; pageIdx < MAX_PAGES; pageIdx++) {
@@ -2306,22 +2595,22 @@ class FreestyleInstance implements ComputeInstance {
         signal,
       });
       if (res.status === 401 || res.status === 403) {
-        throw mapUpstreamHttpError(res, { provider: "freestyle", action: "preview", resource: vmId, isWrite: false });
+        throw mapUpstreamHttpError(res, { provider: "freestyle", action, resource: vmId, isWrite: false });
       }
       if (res.status === 404) return [];
       if (res.status !== 200) {
-        throw mapUpstreamHttpError(res, { provider: "freestyle", action: "preview", resource: vmId, isWrite: false });
+        throw mapUpstreamHttpError(res, { provider: "freestyle", action, resource: vmId, isWrite: false });
       }
       const payload = parseUpstreamJson<Partial<ListTlsRulesResponse>>(res, {
         provider: "freestyle",
-        action: "preview",
+        action,
         resource: vmId,
         isWrite: false,
       });
       if (!payload || !Array.isArray(payload.rules)) {
         throw invalidUpstreamEnvelope(res, "ListTlsRulesResponse { rules: [...], totalCount }", {
           provider: "freestyle",
-          action: "preview",
+          action,
           resource: vmId,
           isWrite: false,
         });
@@ -2443,7 +2732,7 @@ export function createFreestyleProvider(options?: FreestyleProviderOptions): Com
       inFlight: 4,
     },
     configure(config, setup) {
-      return new FreestyleInstance(setup.instance, config ?? {}, setup.net, base, runtime);
+      return new FreestyleInstance(setup.instance, config ?? {}, setup.clock, setup.net, base, runtime);
     },
   });
 }

@@ -6,6 +6,7 @@ import {
   buildForgeMetadata,
   deriveAccountScope,
   formatEconomicsSummary,
+  NetError,
   OutcomeUnknown,
   Reason,
   SW_META_ACCOUNT_SCOPE,
@@ -26,6 +27,7 @@ import {
   mapSpriteState,
   parseCheckpointNdjson,
   SPRITES_NOTES,
+  SpriteStreamID,
   validateFlySpritesBaseUrl,
 } from "../src/provider.ts";
 import { encodeSpritesExecOutput, startMockFlySprites, type RunningMockFlySprites } from "./mock-fly-sprites.ts";
@@ -75,16 +77,33 @@ function netFor(mock: RunningMockFlySprites): Net {
   } as unknown as Net;
 }
 
-function collect(): { output: RunOutputWriter; out: string[]; err: string[] } {
+function collect(): {
+  output: RunOutputWriter;
+  out: string[];
+  err: string[];
+  outBytes: Uint8Array[];
+  errBytes: Uint8Array[];
+} {
   const out: string[] = [];
   const err: string[] = [];
+  const outBytes: Uint8Array[] = [];
+  const errBytes: Uint8Array[] = [];
   const text = (c: string | Uint8Array) => (typeof c === "string" ? c : Buffer.from(c).toString("utf8"));
+  const bytes = (c: string | Uint8Array) => (typeof c === "string" ? new Uint8Array(Buffer.from(c, "utf8")) : new Uint8Array(c));
   return {
     out,
     err,
+    outBytes,
+    errBytes,
     output: {
-      stdout: async (c) => { out.push(text(c)); },
-      stderr: async (c) => { err.push(text(c)); },
+      stdout: async (c) => {
+        out.push(text(c));
+        outBytes.push(bytes(c));
+      },
+      stderr: async (c) => {
+        err.push(text(c));
+        errBytes.push(bytes(c));
+      },
       truncated: () => {},
     },
   };
@@ -108,10 +127,12 @@ describe("provider-fly-sprites", () => {
     const { manifest } = app.manifest();
     expect(manifest.bundle).toBe("sw-kind-fly-sprites");
     expect((manifest.provider as Record<string, unknown>).kind).toBe("fly-sprites");
-    // Fly Sprites has no /start or /stop, no DELETE checkpoint, and no cross-sprite restore.
+    // Fly Sprites declares inventory, allocate, start, stop, run, and delete end-to-end.
     expect((manifest.provider as Record<string, unknown>).verbs).toEqual([
       "inventory",
       "allocate",
+      "start",
+      "stop",
       "run",
       "delete",
     ]);
@@ -150,24 +171,56 @@ describe("provider-fly-sprites", () => {
     expect(mapSpriteState("cold")).toEqual({ kind: "stopped" });
     expect(mapSpriteState("suspended")).toEqual({ kind: "stopped" });
     expect(mapSpriteState("warming")).toEqual({ kind: "moving", native: "warming" });
+    expect(mapSpriteState("error")).toEqual({ kind: "broken", native: "sprite error" });
+    expect(mapSpriteState("error", ["sw.desired_state=stopped"], "kernel panic")).toEqual({
+      kind: "broken",
+      native: "kernel panic",
+    });
+    expect(mapSpriteState("running", ["sw.desired_state=stopped"])).toEqual({ kind: "stopped" });
+    expect(mapSpriteState("warm", ["sw.desired_state=stopped"])).toEqual({ kind: "stopped" });
 
     const meta = { "sw.managed": "true", "sw.instance": "sp-1", "sw.name": "box", "sw.extra": "a=b=c" };
     const labels = encodeLabelsFromMeta(meta);
     expect(Array.isArray(labels)).toBe(true);
     expect(decodeMetaFromLabels(labels)).toEqual(meta);
 
-    // Binary exec output framing
+    // Binary exec output framing (fallback without SWEXEC envelope)
     const framed = encodeSpritesExecOutput(
       new TextEncoder().encode("hello out\n"),
       new TextEncoder().encode("hello err\n"),
       7,
     );
-    expect(decodeSpritesExecOutput(framed, "sp")).toEqual({
+    expect(decodeSpritesExecOutput(framed, "sp")).toMatchObject({
       exitCode: 7,
       stdout: "hello out\n",
       stderr: "hello err\n",
+      timedOut: false,
     });
     expect(() => decodeSpritesExecOutput(new Uint8Array([1, 65, 66]), "sp")).toThrow(OutcomeUnknown);
+
+    // Multi-chunk coalesced [0x01, part1, 0x01, part2, 0x03, 0] with SWEXEC envelope carrying raw \x01\x02\x03\xff\xfe
+    const rawBinOut = new Uint8Array([0x00, 0x01, 0x02, 0x03, 0xff, 0xfe, 0x41]);
+    const rawBinErr = new Uint8Array([0x01, 0x02, 0x03, 0xff, 0x42]);
+    const envStr = `SWEXEC:0:5:${Buffer.from(rawBinOut).toString("base64")}:${Buffer.from(rawBinErr).toString("base64")}:SWEND\n`;
+    const envBytes = new TextEncoder().encode(envStr);
+    const coalesced = new Uint8Array(
+      Buffer.concat([
+        new Uint8Array([SpriteStreamID.Stdout]),
+        envBytes.subarray(0, 11),
+        new Uint8Array([SpriteStreamID.Stdout]),
+        envBytes.subarray(11, 23),
+        new Uint8Array([SpriteStreamID.Stdout]),
+        envBytes.subarray(23),
+        new Uint8Array([SpriteStreamID.Exit, 0]),
+      ]),
+    );
+    const decodedCoalesced = decodeSpritesExecOutput(coalesced, "sp");
+    expect(decodedCoalesced.exitCode).toBe(5);
+    expect(decodedCoalesced.timedOut).toBe(false);
+    expect(decodedCoalesced.stdoutBytes).toEqual(rawBinOut);
+    expect(decodedCoalesced.stderrBytes).toEqual(rawBinErr);
+    expect(decodedCoalesced.stdout).toBe(Buffer.from(rawBinOut).toString("utf8"));
+    expect(decodedCoalesced.stderr).toBe(Buffer.from(rawBinErr).toString("utf8"));
 
     // NDJSON checkpoint stream parsing
     const okStream = [
@@ -202,7 +255,8 @@ describe("provider-fly-sprites", () => {
     const meta = buildForgeMetadata({ attemptKey: "k-alloc", instanceId: INSTANCE, daemon: { id: "dmn_sp" }, accountScope: scope });
     const alloc = await inst.allocate!(fx("k-alloc", { ...meta }) as never, { name: "my-sprite", spec: {} });
     expect(alloc.resource.name).toBe("my-sprite");
-    expect(alloc.resource.actions).toEqual([]);
+    expect(alloc.resource.state).toEqual({ kind: "stopped" });
+    expect(alloc.resource.actions).toEqual(["start", "stop"]);
     expect(alloc.resource.address).toBe("https://my-sprite-mock.sprites.app");
     expect(alloc.resource.metadata).toMatchObject({
       [SW_META_MANAGED]: "true",
@@ -215,7 +269,27 @@ describe("provider-fly-sprites", () => {
     const inv = await inst.list(readCx(), { names: [] });
     expect(inv.resources.map((r) => r.name)).toEqual(["my-sprite"]);
 
-    // Run auto-wakes cold sprite and uses binary-framed HTTP POST /v1/sprites/{name}/exec with env query params
+    // Run on stopped (cold) sprite refuses without waking it
+    const notRun = await inst.run!(
+      fx("k-run-stopped"),
+      { machine: "my-sprite", argv: ["true"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" },
+      collect().output,
+    );
+    expect(notRun).toEqual({ kind: "not_running", state: { kind: "stopped" } });
+    expect(mock.getSprite("my-sprite")?.status).toBe("cold");
+
+    // Start wakes the sprite via PUT labels + POST /exec /bin/true and settles in running
+    const started = await inst.start!(fx("k-start-1"), { resource: "my-sprite" });
+    expect(started.changed).toBe(true);
+    expect(started.repeated).toBe(false);
+    expect(started.resource.state).toEqual({ kind: "running" });
+
+    // Delete while running is refused
+    await expect(
+      inst.delete!(fx("k-del-running"), { id: alloc.resource.id, generation: alloc.resource.generation }),
+    ).rejects.toMatchObject({ reason: Reason.SW_PROVIDER_ACTION_UNSUPPORTED });
+
+    // Run on running sprite uses wrapped binary-safe HTTP POST /v1/sprites/{name}/exec with env query params
     const c1 = collect();
     const ran = await inst.run!(
       fx("k-run"),
@@ -326,7 +400,13 @@ describe("provider-fly-sprites", () => {
       reason: Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
     });
 
-    // Delete cleans up sprite
+    // Stop before delete; stop marks sw.desired_state=stopped even while upstream status stays "running"
+    const stopped = await inst.stop!(fx("k-stop-1"), { resource: "my-sprite" });
+    expect(stopped.changed).toBe(true);
+    expect(stopped.resource.state).toEqual({ kind: "stopped" });
+    expect(mock.getSprite("my-sprite")?.status).toBe("running");
+
+    // Delete cleans up stopped sprite
     await inst.delete!(fx("k-del-1"), { id: restoredInPlace.resource.id, generation: restoredInPlace.resource.generation });
     expect((await inst.list(readCx(), { names: ["my-sprite"] })).resources).toEqual([]);
   });
@@ -569,6 +649,14 @@ describe("provider-fly-sprites", () => {
       last_running_at: null,
       last_warming_at: null,
     };
+    const runSp = {
+      ...coldSp,
+      id: "sp-r",
+      name: "m-run",
+      url: "https://m-run.sprites.app",
+      status: "running",
+      labels: encodeLabelsFromMeta({ [SW_META_INSTANCE]: INSTANCE, "sw.name": "m-run", "sw.generation": "1" }),
+    };
 
     let listMode: "ok" | "500" | "truncated" | "bad-env" | "throw" = "500";
     let writeMode: "502" | "truncated" | "bad-exit" = "502";
@@ -583,10 +671,10 @@ describe("provider-fly-sprites", () => {
           return rawResp(
             200,
             JSON.stringify({
-              sprites: [coldSp],
+              sprites: [coldSp, runSp],
               has_more: false,
               next_continuation_token: null,
-              running: 0,
+              running: 1,
               warm: 0,
               suspended: 0,
               cold: 1,
@@ -595,6 +683,12 @@ describe("provider-fly-sprites", () => {
               name: "org",
             }),
           );
+        }
+        if (req.method === "GET" && req.path === "/v1/sprites/m-cold") {
+          return rawResp(200, JSON.stringify(coldSp));
+        }
+        if (req.method === "GET" && req.path === "/v1/sprites/m-run") {
+          return rawResp(200, JSON.stringify(runSp));
         }
         if (req.method === "GET" && req.path.endsWith("/checkpoints")) {
           return rawResp(200, JSON.stringify([]));
@@ -626,18 +720,231 @@ describe("provider-fly-sprites", () => {
       writeMode = m;
       await expect(inst.allocate!(fx(`k-a-${m}`) as never, { name: "m-new", spec: {} })).rejects.toBeInstanceOf(OutcomeUnknown);
       await expect(inst.delete!(fx(`k-d-${m}`), { id: "sp-s", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
+      await expect(inst.start!(fx(`k-s-${m}`), { resource: "m-cold", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
+      await expect(inst.stop!(fx(`k-p-${m}`), { resource: "m-run", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
       await expect(inst.capture!(fx(`k-c-${m}`), { resource: "m-cold", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
       await expect(
         inst.restore!(fx(`k-r-${m}`), { capture: `${INSTANCE}::m-cold:v1`, into: { in_place: { resource: "m-cold", generation: 1 } } }),
       ).rejects.toBeInstanceOf(OutcomeUnknown);
       await expect(
-        inst.run!(fx(`k-e-${m}`), { machine: "m-cold", argv: ["true"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" }, collect().output),
+        inst.run!(fx(`k-e-${m}`), { machine: "m-run", argv: ["true"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" }, collect().output),
       ).rejects.toBeInstanceOf(OutcomeUnknown);
     }
 
     writeMode = "bad-exit";
     await expect(
-      inst.run!(fx("k-e-no-exit"), { machine: "m-cold", argv: ["true"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" }, collect().output),
+      inst.run!(fx("k-e-no-exit"), { machine: "m-run", argv: ["true"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" }, collect().output),
     ).rejects.toBeInstanceOf(OutcomeUnknown);
+  });
+
+  test("start/stop reconcile via labels across restarts, broken status maps to State.broken and allows delete, and run verifies live state/ownership", async () => {
+    tempDir = mkdtempSync(join(tmpdir(), "sp-life-"));
+    mock = await startMockFlySprites(tempDir, 0, { disableOperationsLedger: true });
+    mock.seedSprite({
+      id: "sp-foreign",
+      name: "foreign-box",
+      status: "running",
+      labels: ["sw.instance=other-instance", "sw.name=foreign-box"],
+    });
+    mock.seedSprite({
+      id: "sp-err",
+      name: "err-box",
+      status: "error",
+      error: "ext4 mount failed",
+      labels: encodeLabelsFromMeta({ [SW_META_INSTANCE]: INSTANCE, "sw.name": "err-box", "sw.generation": "1" }),
+    });
+
+    const app = createFlySpritesProvider({
+      base: mock.baseUrl,
+      disableOperationsLedger: true,
+      pollIntervalMs: 5,
+      guestExecReadyPollMs: 5,
+    });
+    const inst = await app.spec.configure({ plan: "payg" }, { instance: INSTANCE, clock, net: netFor(mock) });
+
+    // Unowned / missing sprites refused with SW_PROVIDER_TARGET_ABSENT on start and stop
+    await expect(inst.start!(fx("k-foreign-start"), { resource: "foreign-box" })).rejects.toMatchObject({
+      reason: Reason.SW_PROVIDER_TARGET_ABSENT,
+    });
+    await expect(inst.stop!(fx("k-foreign-stop"), { resource: "foreign-box" })).rejects.toMatchObject({
+      reason: Reason.SW_PROVIDER_TARGET_ABSENT,
+    });
+
+    // Broken ("error") sprite maps to State.broken, refuses start/stop, returns not_running on run, and allows delete immediately
+    const errInv = await inst.list(readCx(), { names: ["err-box"] });
+    expect(errInv.resources[0]?.state).toEqual({ kind: "broken", native: "ext4 mount failed" });
+    await expect(inst.start!(fx("k-err-start"), { resource: "err-box" })).rejects.toMatchObject({
+      reason: Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
+    });
+    await expect(inst.stop!(fx("k-err-stop"), { resource: "err-box" })).rejects.toMatchObject({
+      reason: Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
+    });
+    const errRun = await inst.run!(
+      fx("k-err-run"),
+      { machine: "err-box", argv: ["true"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" },
+      collect().output,
+    );
+    expect(errRun).toEqual({ kind: "not_running", state: { kind: "broken", native: "ext4 mount failed" } });
+    await inst.delete!(fx("k-err-del"), { id: "sp-err", generation: 1 });
+    expect(mock.getSprite("err-box")).toBeUndefined();
+
+    // Allocate -> start -> lookup across restart -> stop -> lookup across restart
+    const alloc = await inst.allocate!(fx("k-alloc") as never, { name: "life-box", spec: {} });
+    const restarted = await app.spec.configure({ plan: "payg" }, { instance: INSTANCE, clock, net: netFor(mock) });
+
+    const beforeStart = await restarted.lookup!(fx("k-start-op"), { verb: "start", request: { resource: "life-box" } });
+    expect(beforeStart.kind).toBe("absent");
+
+    const started = await inst.start!(fx("k-start-op"), { resource: "life-box" });
+    expect(started.changed).toBe(true);
+    expect(started.resource.state).toEqual({ kind: "running" });
+
+    // Idempotent replay of start returns repeated: true without extra wake
+    const startedAgain = await inst.start!(fx("k-start-op"), { resource: "life-box" });
+    expect(startedAgain.repeated).toBe(true);
+    expect(startedAgain.resource.state).toEqual({ kind: "running" });
+
+    const afterStart = await restarted.lookup!(fx("k-start-op"), { verb: "start", request: { resource: "life-box" } });
+    expect(afterStart.kind).toBe("completed");
+
+    const beforeStop = await restarted.lookup!(fx("k-stop-op"), { verb: "stop", request: { resource: "life-box" } });
+    expect(beforeStop.kind).toBe("absent");
+
+    const stopped = await inst.stop!(fx("k-stop-op"), { resource: "life-box" });
+    expect(stopped.changed).toBe(true);
+    expect(stopped.resource.state).toEqual({ kind: "stopped" });
+
+    const afterStop = await restarted.lookup!(fx("k-stop-op"), { verb: "stop", request: { resource: "life-box" } });
+    expect(afterStop.kind).toBe("completed");
+
+    // Start again, verify run works, then externally transition to error and then replace with foreign sprite:
+    // run() MUST NOT bypass ownership/state checks via stale cache!
+    await inst.start!(fx("k-start-2"), { resource: "life-box" });
+    const okRun = await inst.run!(
+      fx("k-run-ok"),
+      { machine: "life-box", argv: ["echo", "hi"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" },
+      collect().output,
+    );
+    expect(okRun).toEqual({ kind: "exited", status: 0 });
+
+    // External failure to "error" -> run returns not_running(broken) without executing
+    mock.setSpriteStatus("life-box", "error", "vm crashed");
+    const crashedRun = await inst.run!(
+      fx("k-run-err"),
+      { machine: "life-box", argv: ["echo", "nope"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" },
+      collect().output,
+    );
+    expect(crashedRun).toEqual({ kind: "not_running", state: { kind: "broken", native: "vm crashed" } });
+
+    // External replacement with an unowned sprite of the same name -> run refuses TARGET_ABSENT
+    mock.deleteSpriteExternally("life-box");
+    mock.seedSprite({
+      id: "sp-hijack",
+      name: "life-box",
+      status: "running",
+      labels: ["sw.instance=other-instance", "sw.name=life-box"],
+    });
+    await expect(
+      inst.run!(
+        fx("k-run-hijack"),
+        { machine: "life-box", argv: ["echo", "nope"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" },
+        collect().output,
+      ),
+    ).rejects.toMatchObject({ reason: Reason.SW_PROVIDER_TARGET_ABSENT });
+    expect(alloc.resource.name).toBe("life-box");
+  });
+
+  test("exec preserves binary bytes (0x00..0x03, 0xff/0xfe) across multi-chunk coalescing, enforces 1s guest timeout, and maps post-dispatch HTTP timeout to OutcomeUnknown", async () => {
+    tempDir = mkdtempSync(join(tmpdir(), "sp-exec-"));
+    // Force tiny 12-byte HTTP chunks so every SWEXEC envelope splits across dozens of [0x01, ...] frames!
+    mock = await startMockFlySprites(tempDir, 0, { execChunkBytes: 12 });
+    const app = createFlySpritesProvider({ base: mock.baseUrl, pollIntervalMs: 5, guestExecReadyPollMs: 5 });
+    const inst = await app.spec.configure({ plan: "payg" }, { instance: INSTANCE, clock, net: netFor(mock) });
+
+    await inst.allocate!(fx("k-alloc") as never, { name: "bin-box", spec: {} });
+    await inst.start!(fx("k-start"), { resource: "bin-box" });
+
+    // Binary stdout & stderr containing NUL, 0x01, 0x02, 0x03, and invalid UTF-8 0xff 0xfe
+    const cBin = collect();
+    const binRes = await inst.run!(
+      fx("k-bin"),
+      {
+        machine: "bin-box",
+        argv: ["sh", "-c", "printf '\\000\\001\\002\\003\\377\\376OK'; printf '\\001\\002\\003\\377ERR' >&2"],
+        dir: "home",
+        timeoutMs: 10_000,
+        timeoutRaw: "PT10S",
+      },
+      cBin.output,
+    );
+    expect(binRes).toEqual({ kind: "exited", status: 0 });
+    expect(new Uint8Array(Buffer.concat(cBin.outBytes))).toEqual(
+      new Uint8Array([0x00, 0x01, 0x02, 0x03, 0xff, 0xfe, 0x4f, 0x4b]),
+    );
+    expect(new Uint8Array(Buffer.concat(cBin.errBytes))).toEqual(
+      new Uint8Array([0x01, 0x02, 0x03, 0xff, 0x45, 0x52, 0x52]),
+    );
+
+    // Short 1s command timeout returns SW_PROVIDER_TIMEOUT within ~1-3s
+    const t0 = Date.now();
+    await expect(
+      inst.run!(
+        fx("k-short-to"),
+        { machine: "bin-box", argv: ["sleep", "10"], dir: "home", timeoutMs: 1_000, timeoutRaw: "PT1S" },
+        collect().output,
+      ),
+    ).rejects.toMatchObject({ reason: Reason.SW_PROVIDER_TIMEOUT });
+    expect(Date.now() - t0).toBeLessThan(4_000);
+
+    // Post-dispatch HTTP transport timeout on POST /v1/sprites/{name}/exec returns OutcomeUnknown
+    // and passes timeoutMs = Math.min(300_000, Math.max(5_000, reqTimeoutMs + 5_000))
+    let observedExecTimeoutMs: number | undefined;
+    const rawResp = (status: number, body: unknown): HttpResponse => {
+      const text = JSON.stringify(body);
+      return {
+        status,
+        headers: [],
+        body: new TextEncoder().encode(text),
+        text: () => text,
+        json: <T>() => JSON.parse(text) as T,
+        header: () => undefined,
+      };
+    };
+    const timeoutNet = {
+      async http(_dest: string, req: { method: string; path: string; timeoutMs?: number }): Promise<HttpResponse> {
+        if (req.method === "GET" && req.path === "/v1/sprites/to-box") {
+          return rawResp(200, {
+            id: "sp-to",
+            name: "to-box",
+            organization: "org",
+            url: "https://to-box.sprites.app",
+            url_settings: { auth: "sprite" },
+            status: "running",
+            labels: encodeLabelsFromMeta({ [SW_META_INSTANCE]: INSTANCE, "sw.name": "to-box" }),
+            created_at: "2026-12-06T00:00:01Z",
+            updated_at: "2026-12-06T00:00:01Z",
+            version: "v1",
+            environment_version: "v1",
+            last_running_at: null,
+            last_warming_at: null,
+          });
+        }
+        if (req.method === "POST" && req.path.startsWith("/v1/sprites/to-box/exec?")) {
+          observedExecTimeoutMs = req.timeoutMs;
+          throw new NetError("timeout", "sw-broker", "HTTP exec timed out after dispatch", req.timeoutMs, true);
+        }
+        return rawResp(404, { error: "not found" });
+      },
+    } as unknown as Net;
+
+    const toInst = await app.spec.configure({ plan: "payg" }, { instance: INSTANCE, clock, net: timeoutNet });
+    await expect(
+      toInst.run!(
+        fx("k-http-to"),
+        { machine: "to-box", argv: ["echo", "hi"], dir: "home", timeoutMs: 2_000, timeoutRaw: "PT2S" },
+        collect().output,
+      ),
+    ).rejects.toBeInstanceOf(OutcomeUnknown);
+    expect(observedExecTimeoutMs).toBe(7_000);
   });
 });

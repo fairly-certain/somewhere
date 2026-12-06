@@ -26,9 +26,10 @@ export interface MockFlySpritesOptions {
   runningLimit?: number | null;
   warmLimit?: number | null;
   omitFromList?: boolean;
-  initialState?: "cold" | "warm" | "running" | "suspended";
+  initialState?: "cold" | "warm" | "running" | "suspended" | "error";
   defaultPageSize?: number;
   execReadyFailures?: number;
+  execChunkBytes?: number;
   urlAuth?: "sprite" | "public";
   omitUrl?: boolean;
 }
@@ -41,12 +42,14 @@ export interface RunningMockFlySprites {
   seedSprite(seed: {
     id?: string;
     name: string;
-    status?: "cold" | "warm" | "running" | "suspended";
+    status?: "cold" | "warm" | "running" | "suspended" | "error";
+    error?: string | null;
     url?: string | null;
     url_settings?: { auth: "sprite" | "public" };
     labels?: string[];
     created_at?: string;
   }): SpriteRecord;
+  setSpriteStatus(name: string, status: "cold" | "warm" | "running" | "suspended" | "error", error?: string | null): void;
   getSprite(name: string): SpriteRecord | undefined;
   listSprites(): SpriteRecord[];
   listCheckpoints(spriteName: string): SpriteCheckpoint[];
@@ -58,19 +61,31 @@ export interface RunningMockFlySprites {
 const ALLOWED_CREATE_KEYS = new Set(["name", "labels", "start", "url_settings", "wait_for_capacity", "runtime"]);
 const ALLOWED_UPDATE_KEYS = new Set(["labels", "url_settings"]);
 
-/** Encodes stdout, stderr, and exitCode in Fly Sprites' binary HTTP `/exec` frame format. */
-export function encodeSpritesExecOutput(stdout: Uint8Array, stderr: Uint8Array, exitCode: number): Uint8Array {
+/**
+ * Encodes stdout, stderr, and exitCode in Fly Sprites' binary HTTP `/exec` frame format.
+ * Splits stdout/stderr into multiple `[0x01/0x02, ...chunk...]` segments when output
+ * exceeds `maxChunkBytes` (default 4096), matching real chunked `api.sprites.dev` responses.
+ */
+export function encodeSpritesExecOutput(
+  stdout: Uint8Array,
+  stderr: Uint8Array,
+  exitCode: number,
+  maxChunkBytes = 4096,
+): Uint8Array {
+  const chunkSize = Math.max(1, maxChunkBytes);
   const parts: Uint8Array[] = [];
-  if (stdout.byteLength > 0) {
-    const frame = new Uint8Array(1 + stdout.byteLength);
+  for (let off = 0; off < stdout.byteLength; off += chunkSize) {
+    const slice = stdout.subarray(off, Math.min(off + chunkSize, stdout.byteLength));
+    const frame = new Uint8Array(1 + slice.byteLength);
     frame[0] = SpriteStreamID.Stdout;
-    frame.set(stdout, 1);
+    frame.set(slice, 1);
     parts.push(frame);
   }
-  if (stderr.byteLength > 0) {
-    const frame = new Uint8Array(1 + stderr.byteLength);
+  for (let off = 0; off < stderr.byteLength; off += chunkSize) {
+    const slice = stderr.subarray(off, Math.min(off + chunkSize, stderr.byteLength));
+    const frame = new Uint8Array(1 + slice.byteLength);
     frame[0] = SpriteStreamID.Stderr;
-    frame.set(stderr, 1);
+    frame.set(slice, 1);
     parts.push(frame);
   }
   parts.push(new Uint8Array([SpriteStreamID.Exit, exitCode & 0xff]));
@@ -209,6 +224,7 @@ export async function startMockFlySprites(
           return sprite ? ctx.send(200, sprite) : ctx.send(404, { error: "sprite not found" });
         }
         if (method === "PUT" && sub === "") {
+          if (ctx.replayOp()) return;
           if (!sprite) return ctx.send(404, { error: "sprite not found" });
           for (const k of Object.keys(jsonBody)) {
             if (!ALLOWED_UPDATE_KEYS.has(k)) {
@@ -226,6 +242,7 @@ export async function startMockFlySprites(
           }
           const rev = ctx.bumpRevision();
           sprite.updated_at = new Date(baseEpochMs + rev * 1000).toISOString();
+          ctx.recordOp({ method: "PUT", path: `/v1/sprites/${name}`, status: 200, response: { ...sprite } });
           return ctx.send(200, sprite);
         }
         if (method === "DELETE" && sub === "") {
@@ -251,21 +268,32 @@ export async function startMockFlySprites(
           }
           const stdinEnabled = query.get("stdin") === "true";
           const stdinBytes = stdinEnabled ? new Uint8Array(ctx.rawBody) : undefined;
-          const shellScript = argv.length >= 3 && argv[1] === "-c" ? (argv[2] ?? "") : argv.join(" ");
-          if ((shellScript.trim() === "/bin/true" || shellScript.trim() === "true") && execReadyFailuresLeft > 0) {
+          const tailArg = (argv[argv.length - 1] ?? "").trim();
+          const isReadyProbe =
+            argv[0] === "/bin/true" ||
+            argv[0] === "true" ||
+            tailArg === "/bin/true" ||
+            tailArg === "true";
+          if (isReadyProbe && execReadyFailuresLeft > 0) {
             execReadyFailuresLeft--;
             return ctx.send(503, { error: "sprite is waking up, not ready yet" });
           }
           // Auto-wake cold sprite on exec (real Fly Sprites behavior).
           if (sprite.status === "cold" || sprite.status === "suspended") {
             sprite.status = "running";
+            sprite.last_running_at = new Date(baseEpochMs + ctx.bumpRevision() * 1000).toISOString();
+          }
+          // Fast no-op for best-effort `sync` during stop so host disk I/O is not flushed in unit tests.
+          if (argv.length === 1 && (argv[0] === "sync" || argv[0] === "/bin/sync")) {
+            const framed = encodeSpritesExecOutput(new Uint8Array(0), new Uint8Array(0), 0, options?.execChunkBytes);
+            return ctx.sendRaw(200, framed, "application/octet-stream");
           }
           const res = await portableShellExec(argv, {
             stdin: stdinBytes,
             cwd: dir,
             env: Object.keys(env).length > 0 ? env : undefined,
           });
-          const framed = encodeSpritesExecOutput(res.stdoutBytes, res.stderrBytes, res.exitCode);
+          const framed = encodeSpritesExecOutput(res.stdoutBytes, res.stderrBytes, res.exitCode, options?.execChunkBytes);
           return ctx.sendRaw(200, framed, "application/octet-stream");
         }
         if (method === "POST" && sub === "checkpoint") {
@@ -338,6 +366,7 @@ export async function startMockFlySprites(
         url: seed.url !== undefined ? seed.url : `https://${seed.name}-mock.sprites.app`,
         url_settings: seed.url_settings ?? { auth: options?.urlAuth ?? "sprite" },
         status: seed.status ?? "cold",
+        ...(seed.error !== undefined ? { error: seed.error } : {}),
         ...(seed.labels && seed.labels.length > 0 ? { labels: [...seed.labels] } : {}),
         created_at: ts,
         updated_at: ts,
@@ -349,6 +378,12 @@ export async function startMockFlySprites(
       };
       sprites.set(seed.name, sprite);
       return sprite;
+    },
+    setSpriteStatus(name, status, error) {
+      const sp = sprites.get(name);
+      if (!sp) return;
+      sp.status = status;
+      if (error !== undefined) sp.error = error;
     },
     getSprite: (name) => sprites.get(name),
     listSprites: () => [...sprites.values()],
