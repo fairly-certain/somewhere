@@ -2,6 +2,7 @@ package checktier
 
 import (
 	"encoding/json"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -242,6 +243,9 @@ var (
 //     `spawnSync`, `Bun.spawn`, `Bun.spawnSync`) handles `"/bin/true"` portably so macOS hosts
 //     (which have `/usr/bin/true` and no `/bin/true`) do not fail `waitForExecReady` probes
 //     (caught in daytona's mock on macOS and fixed in 4a9d35e).
+//  3. Every TypeScript compute provider directory (`providers/compute/<kind>/` with a
+//     `package.json`) also ships a non-empty `providers/compute/<kind>/conform.yaml` manifest
+//     (all 12 current TS compute providers satisfy this with zero exceptions).
 func TestComputeProviderSDKAndMockPortability(t *testing.T) {
 	root := wiringRepoRoot(t)
 	computeDir := filepath.Join(root, "providers", "compute")
@@ -277,6 +281,16 @@ func TestComputeProviderSDKAndMockPortability(t *testing.T) {
 			}
 		} else if hasPkg == nil && hasCargo != nil {
 			t.Errorf("TypeScript compute provider providers/compute/%s is missing src/provider.ts", kind)
+		}
+		if hasPkg == nil {
+			conformPath := filepath.Join(dir, "conform.yaml")
+			if err := checkNonEmptyFile(conformPath); err != nil {
+				t.Errorf(
+					"TypeScript compute provider providers/compute/%s (has package.json) must ship a non-empty conform.yaml (%v)",
+					kind,
+					err,
+				)
+			}
 		}
 
 		mocks, err := filepath.Glob(filepath.Join(dir, "test", "mock*.ts"))
@@ -322,6 +336,20 @@ func TestComputeProviderSDKAndMockPortability(t *testing.T) {
 	if !sawPortableShMock {
 		t.Fatal("expected at least one portable sh-spawning compute mock (e.g. mock-boat.ts, mock-daytona.ts)")
 	}
+}
+
+func checkNonEmptyFile(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return fmt.Errorf("%s is a directory, want file", path)
+	}
+	if info.Size() == 0 {
+		return fmt.Errorf("%s is empty", path)
+	}
+	return nil
 }
 
 func providerImportsSDK(src string) bool {
@@ -424,6 +452,25 @@ func TestComputeProviderSDKAndMockPortabilityHelpers(t *testing.T) {
 	spawns, _ = checkMockShPortability(`export function mockFly() { return {}; }`)
 	if spawns {
 		t.Fatal("non-spawning mock must report spawns=false")
+	}
+
+	tmp := t.TempDir()
+	if err := checkNonEmptyFile(filepath.Join(tmp, "conform.yaml")); err == nil {
+		t.Fatal("missing conform.yaml must fail checkNonEmptyFile")
+	}
+	emptyFile := filepath.Join(tmp, "empty.yaml")
+	if err := os.WriteFile(emptyFile, nil, 0o600); err != nil {
+		t.Fatalf("write empty file: %v", err)
+	}
+	if err := checkNonEmptyFile(emptyFile); err == nil {
+		t.Fatal("empty conform.yaml must fail checkNonEmptyFile")
+	}
+	validFile := filepath.Join(tmp, "conform.yaml")
+	if err := os.WriteFile(validFile, []byte("kind: test\n"), 0o600); err != nil {
+		t.Fatalf("write valid file: %v", err)
+	}
+	if err := checkNonEmptyFile(validFile); err != nil {
+		t.Fatalf("non-empty conform.yaml must pass checkNonEmptyFile: %v", err)
 	}
 }
 

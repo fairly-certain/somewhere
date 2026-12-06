@@ -1,0 +1,42 @@
+# On HLC logical-counter overflow (`logical == u32::MAX`), incrementing `wall_ms` with
+# `.saturating_add(1)` and unconditionally resetting `logical = 0` regresses `(u64::MAX, u32::MAX)`
+# backwards to `(u64::MAX, 0)`, violating strict HLC monotonicity (fixed in
+# daemon/federation/src/hlc.rs in 15dc2b8).
+id: no-hlc-saturating-rollover
+language: rust
+severity: error
+message: saturating_add(1) on HLC wall clock with unconditional logical = 0 regresses (u64::MAX, u32::MAX) to (u64::MAX, 0)
+note: Use checked_add(1) (`if let Some(next_wall) = self.wall_ms.checked_add(1) { ... }`) so an already-saturated HLC preserves monotonicity instead of resetting logical to 0.
+files:
+  - "core/**/*.rs"
+  - "daemon/**/*.rs"
+rule:
+  pattern: $WALL.saturating_add(1)
+  any:
+    - inside:
+        stopBy:
+          kind: block
+        all:
+          - any:
+              - kind: expression_statement
+              - kind: let_declaration
+          - any:
+              - precedes:
+                  stopBy: end
+                  any:
+                    - pattern: $SELF.logical = 0;
+                    - pattern: logical = 0;
+              - follows:
+                  stopBy: end
+                  any:
+                    - pattern: $SELF.logical = 0;
+                    - pattern: logical = 0;
+    - inside:
+        stopBy: end
+        kind: struct_expression
+        has:
+          field: body
+          kind: field_initializer_list
+          has:
+            kind: field_initializer
+            regex: '^logical:\s*0$'

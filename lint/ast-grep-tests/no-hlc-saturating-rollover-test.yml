@@ -1,0 +1,58 @@
+id: no-hlc-saturating-rollover
+valid:
+  - |
+    fn tick(hlc: &mut Hlc, now_ms: u64) {
+        if now_ms > hlc.wall_ms {
+            hlc.wall_ms = now_ms;
+            hlc.logical = 0;
+        } else if let Some(next) = hlc.logical.checked_add(1) {
+            hlc.logical = next;
+        } else if let Some(next_wall) = hlc.wall_ms.checked_add(1) {
+            hlc.wall_ms = next_wall;
+            hlc.logical = 0;
+        }
+    }
+  - |
+    fn separate_branches(hlc: &mut Hlc, reset: bool) {
+        if reset {
+            hlc.logical = 0;
+        } else {
+            hlc.wall_ms = hlc.wall_ms.saturating_add(1);
+        }
+    }
+  - |
+    fn counter_only(lag: &mut u64) {
+        *lag = lag.saturating_add(1);
+    }
+invalid:
+  - |
+    fn tick_bad(hlc: &mut Hlc, now_ms: u64) {
+        if now_ms > hlc.wall_ms {
+            hlc.wall_ms = now_ms;
+            hlc.logical = 0;
+        } else if let Some(next) = hlc.logical.checked_add(1) {
+            hlc.logical = next;
+        } else {
+            hlc.wall_ms = hlc.wall_ms.saturating_add(1);
+            hlc.logical = 0;
+        }
+    }
+  - |
+    fn tick_bad_reordered(hlc: &mut Hlc) {
+        hlc.logical = 0;
+        hlc.wall_ms = hlc.wall_ms.saturating_add(1);
+    }
+  - |
+    fn tick_bad_let(wall_ms: &mut u64, logical: &mut u32) {
+        let next_wall = wall_ms.saturating_add(1);
+        *wall_ms = next_wall;
+        logical = 0;
+    }
+  - |
+    fn tick_bad_struct(hlc: &Hlc) -> Hlc {
+        Hlc {
+            wall_ms: hlc.wall_ms.saturating_add(1),
+            logical: 0,
+            daemon_id: hlc.daemon_id.clone(),
+        }
+    }

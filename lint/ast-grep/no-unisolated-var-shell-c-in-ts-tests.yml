@@ -1,0 +1,61 @@
+# Spawning a shell variable with `-c` in TypeScript tests (`Bun.spawn([$SH, "-c", script], { env: { ...process.env, ... } })`)
+# leaks `SSH_CLIENT` / `SSH_CONNECTION` / `BASH_ENV` when `$SH` resolves to `bash` over SSH,
+# causing GNU Bash (`SSH_SOURCE_BASHRC`) to source `~/.bashrc` and pollute `stderr` (fixed in
+# sdk/ts/provider-sdk/test/properties.test.ts in e87a280).
+id: no-unisolated-var-shell-c-in-ts-tests
+language: typescript
+severity: error
+message: "Bun.spawn([shell, \"-c\", ...]) with inline ...process.env spread leaks SSH_CLIENT/BASH_ENV when shell resolves to bash"
+note: "Pass \"--norc\" and \"--noprofile\" when the shell is bash, and build a sanitized env object (deleting BASH_ENV, ENV, SSH_CLIENT, SSH_CONNECTION, SSH_TTY) before passing `env: childEnv` instead of spreading `...process.env` inline."
+files:
+  - "**/*.test.ts"
+rule:
+  kind: call_expression
+  all:
+    - has:
+        field: function
+        kind: member_expression
+        all:
+          - has:
+              field: object
+              kind: identifier
+              regex: '^Bun$'
+          - has:
+              field: property
+              kind: property_identifier
+              regex: '^spawn(Sync)?$'
+    - has:
+        field: arguments
+        all:
+          - has:
+              nthChild: 1
+              kind: array
+              all:
+                - has:
+                    nthChild: 1
+                    any:
+                      - kind: identifier
+                      - kind: member_expression
+                - has:
+                    nthChild: 2
+                    kind: string
+                    regex: '^["'']-c["'']$'
+                - has:
+                    nthChild: 3
+                    pattern: $SCRIPT
+          - has:
+              nthChild: 2
+              kind: object
+              has:
+                stopBy: end
+                kind: pair
+                all:
+                  - has:
+                      field: key
+                      regex: '^env$'
+                  - has:
+                      field: value
+                      stopBy: end
+                      kind: spread_element
+                      has:
+                        pattern: process.env

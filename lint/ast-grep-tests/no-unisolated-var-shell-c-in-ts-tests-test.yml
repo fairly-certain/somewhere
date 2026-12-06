@@ -1,0 +1,38 @@
+id: no-unisolated-var-shell-c-in-ts-tests
+valid:
+  - |
+    const childEnv: Record<string, string | undefined> = { ...process.env };
+    delete childEnv.BASH_ENV;
+    delete childEnv.SSH_CLIENT;
+    const proc = Bun.spawn([shellBin, "-c", script], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: childEnv,
+    });
+  - |
+    const proc = Bun.spawn([shellBin, "--norc", "--noprofile", "-c", script], {
+      env: { ...process.env },
+    });
+  - |
+    const proc = Bun.spawn([join(binDir, "sh"), "-c", command], {
+      stdin: "ignore",
+      env: { ...process.env, PATH: binDir },
+    });
+  - |
+    const proc = Bun.spawn([shellBin, "-c", script], {
+      stdin: "ignore",
+      stdout: "pipe",
+    });
+invalid:
+  - |
+    const proc = Bun.spawn([shellBin, "-c", script], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, SW_INJECT_CANARY: "PWNED_FROM_ENV", ...(env ?? {}) },
+    });
+  - |
+    const proc = Bun.spawnSync([opts.shell, '-c', cmd], {
+      env: { ...process.env },
+    });

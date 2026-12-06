@@ -1,0 +1,77 @@
+id: no-undrained-bun-socket-end
+valid:
+  - |
+    Bun.listen({
+      unix: path,
+      socket: {
+        data(socket, _chunk) {
+          const written = socket.write(payload);
+          if (written < payload.length) {
+            socket.data.pending = payload.subarray(written);
+          } else {
+            socket.end();
+          }
+        },
+      },
+    });
+  - |
+    Bun.connect({
+      unix: path,
+      socket: {
+        open(socket) {
+          socket.write(header);
+        },
+        close(socket) {
+          socket.end();
+        },
+      },
+    });
+  - |
+    function handleHttp(res: ServerResponse) {
+      res.write("data: ok\n\n");
+      res.end();
+    }
+  - |
+    Bun.listen({
+      unix: path,
+      socket: {
+        data(socket) {
+          socket.write(payload);
+          otherSocket.end();
+        },
+      },
+    });
+invalid:
+  - |
+    Bun.listen({
+      unix: path,
+      socket: {
+        data(socket, _chunk) {
+          socket.write("HTTP/1.1 101 Switching Protocols\r\n\r\n");
+          socket.write(payload);
+          socket.end();
+        },
+      },
+    });
+  - |
+    Bun.connect<ConnState>({
+      unix: path,
+      socket: {
+        open(sock) {
+          sock.write(buf)
+          sock.end()
+        },
+      },
+    });
+  - |
+    function sendAllAndEnd(socket: import("bun").Socket<unknown>, data: Buffer) {
+      socket.write(data);
+      socket.end();
+    }
+  - |
+    const handler: Bun.SocketHandler<unknown> = {
+      data(socket) {
+        socket.write(payload);
+        socket.end();
+      },
+    };

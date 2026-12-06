@@ -250,6 +250,120 @@ async fn bounded(ready: &std::sync::atomic::AtomicBool) {
 EOF
 scan || fail "bounded loop and timeout-wrapped yield should pass no-unbounded-while-yield-in-tests: $(cat "$work/out")"
 
+# no-undrained-bun-socket-end catches discarded socket.write() before socket.end() inside
+# Bun.listen/Bun.connect while allowing return-value-checked writes and Node HTTP responses.
+cp "$root/lint/ast-grep/no-undrained-bun-socket-end.yml" "$repo/lint/ast-grep/"
+mkdir -p "$repo/providers/compute/podman/test"
+cat >"$repo/providers/compute/podman/test/socket_bad.test.ts" <<'EOF'
+Bun.listen({
+  unix: "/tmp/podman.sock",
+  socket: {
+    data(socket, _chunk) {
+      socket.write("HTTP/1.1 101 Switching Protocols\r\n\r\n");
+      socket.end();
+    },
+  },
+});
+EOF
+git_ add providers/compute/podman/test/socket_bad.test.ts
+status=0
+scan || status=$?
+if [[ $status -eq 0 ]] || ! grep -q 'no-undrained-bun-socket-end' "$work/out"; then
+  fail "no-undrained-bun-socket-end did not catch undrained socket.write before socket.end: $(cat "$work/out")"
+fi
+cat >"$repo/providers/compute/podman/test/socket_bad.test.ts" <<'EOF'
+Bun.listen({
+  unix: "/tmp/podman.sock",
+  socket: {
+    data(socket, _chunk) {
+      const written = socket.write(payload);
+      if (written < payload.length) {
+        socket.data.pending = payload.subarray(written);
+      } else {
+        socket.end();
+      }
+    },
+  },
+});
+function httpOk(res: { write(s: string): void; end(): void }) {
+  res.write("ok");
+  res.end();
+}
+EOF
+scan || fail "checked socket.write and http res.write should pass no-undrained-bun-socket-end: $(cat "$work/out")"
+
+# no-hlc-saturating-rollover catches .saturating_add(1) paired with logical = 0 in core/daemon
+# while allowing checked_add(1) and separate non-rollover branches.
+cp "$root/lint/ast-grep/no-hlc-saturating-rollover.yml" "$repo/lint/ast-grep/"
+mkdir -p "$repo/daemon/federation/src"
+cat >"$repo/daemon/federation/src/hlc.rs" <<'EOF'
+fn tick(hlc: &mut Hlc, now_ms: u64) {
+    if now_ms > hlc.wall_ms {
+        hlc.wall_ms = now_ms;
+        hlc.logical = 0;
+    } else if let Some(next) = hlc.logical.checked_add(1) {
+        hlc.logical = next;
+    } else {
+        hlc.wall_ms = hlc.wall_ms.saturating_add(1);
+        hlc.logical = 0;
+    }
+}
+EOF
+git_ add daemon/federation/src/hlc.rs
+status=0
+scan || status=$?
+if [[ $status -eq 0 ]] || ! grep -q 'no-hlc-saturating-rollover' "$work/out"; then
+  fail "no-hlc-saturating-rollover did not catch saturating_add(1) with logical = 0: $(cat "$work/out")"
+fi
+cat >"$repo/daemon/federation/src/hlc.rs" <<'EOF'
+fn tick(hlc: &mut Hlc, now_ms: u64) {
+    if now_ms > hlc.wall_ms {
+        hlc.wall_ms = now_ms;
+        hlc.logical = 0;
+    } else if let Some(next) = hlc.logical.checked_add(1) {
+        hlc.logical = next;
+    } else if let Some(next_wall) = hlc.wall_ms.checked_add(1) {
+        hlc.wall_ms = next_wall;
+        hlc.logical = 0;
+    }
+}
+EOF
+scan || fail "checked_add(1) rollover should pass no-hlc-saturating-rollover: $(cat "$work/out")"
+
+# no-unisolated-var-shell-c-in-ts-tests catches Bun.spawn([$SH, "-c", ...], { env: { ...process.env } })
+# in **/*.test.ts while allowing sanitized childEnv variables and join(..., "sh") helpers.
+cp "$root/lint/ast-grep/no-unisolated-var-shell-c-in-ts-tests.yml" "$repo/lint/ast-grep/"
+mkdir -p "$repo/sdk/ts/provider-sdk/test"
+cat >"$repo/sdk/ts/provider-sdk/test/properties.test.ts" <<'EOF'
+const proc = Bun.spawn([shellBin, "-c", script], {
+  stdin: "ignore",
+  stdout: "pipe",
+  stderr: "pipe",
+  env: { ...process.env, SW_INJECT_CANARY: "PWNED_FROM_ENV" },
+});
+EOF
+git_ add sdk/ts/provider-sdk/test/properties.test.ts
+status=0
+scan || status=$?
+if [[ $status -eq 0 ]] || ! grep -q 'no-unisolated-var-shell-c-in-ts-tests' "$work/out"; then
+  fail "no-unisolated-var-shell-c-in-ts-tests did not catch Bun.spawn([shellBin, -c], { env: { ...process.env } }): $(cat "$work/out")"
+fi
+cat >"$repo/sdk/ts/provider-sdk/test/properties.test.ts" <<'EOF'
+const childEnv: Record<string, string | undefined> = { ...process.env };
+delete childEnv.BASH_ENV;
+delete childEnv.SSH_CLIENT;
+const proc = Bun.spawn([shellBin, "-c", script], {
+  stdin: "ignore",
+  stdout: "pipe",
+  stderr: "pipe",
+  env: childEnv,
+});
+const shProc = Bun.spawn([join(binDir, "sh"), "-c", script], {
+  env: { ...process.env, PATH: binDir },
+});
+EOF
+scan || fail "sanitized childEnv and join(..., sh) should pass no-unisolated-var-shell-c-in-ts-tests: $(cat "$work/out")"
+
 # With --cache, failing rule tests under testConfigs must fail without writing passed-$key,
 # and modifying a test file must invalidate the key and re-run rule tests.
 mkdir -p "$repo/lint/ast-grep-tests"

@@ -1,0 +1,49 @@
+# In Bun's raw `SocketHandler` (`Bun.listen` / `Bun.connect`), `socket.write(payload)` is a
+# non-blocking `write(2)` call that returns the number of bytes actually accepted by the kernel.
+# On macOS `AF_UNIX` (`SO_SNDBUF = 8 KiB`), writing more than 8 KiB returns a partial byte count
+# and drops the unwritten tail if followed directly by `socket.end()` without checking the return
+# value and queuing the remainder for `drain(socket)` (fixed in libpod.test.ts in e87a280).
+id: no-undrained-bun-socket-end
+language: typescript
+severity: error
+message: discarding Bun socket.write() return value before socket.end() truncates writes exceeding AF_UNIX SO_SNDBUF on macOS
+note: Capture the return value (`const written = socket.write(payload)`) and only call `socket.end()` once `written >= payload.length` or after draining the unwritten tail in `drain(socket)`.
+files:
+  - "**/*.ts"
+rule:
+  kind: expression_statement
+  has:
+    pattern: $SOCK.write($$$)
+  inside:
+    stopBy: end
+    any:
+      - kind: call_expression
+        has:
+          field: function
+          kind: member_expression
+          all:
+            - has:
+                field: object
+                kind: identifier
+                regex: '^Bun$'
+            - has:
+                field: property
+                kind: property_identifier
+                regex: '^(listen|connect)$'
+      - kind: variable_declarator
+        has:
+          field: type
+          regex: '\bSocketHandler\b'
+      - any:
+          - kind: function_declaration
+          - kind: function_expression
+          - kind: arrow_function
+          - kind: method_definition
+        has:
+          field: parameters
+          regex: '\bimport\(["'']bun["'']\)\.Socket\b|\bBun\.Socket\b'
+  precedes:
+    stopBy: end
+    kind: expression_statement
+    has:
+      pattern: $SOCK.end($$$)
