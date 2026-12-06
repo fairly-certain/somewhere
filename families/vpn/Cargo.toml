@@ -26,6 +26,7 @@ tracing.workspace = true
 [dev-dependencies]
 sw-core = { path = "../../core/driver" }
 sw-kernel = { path = "../../core/kernel" }
+proptest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "macros", "time"] }
 

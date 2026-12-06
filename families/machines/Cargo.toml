@@ -36,6 +36,7 @@ sw-kernel = { path = "../../core/kernel", features = ["faults"] }
 sw-kernel-types = { path = "../../core/kernel-types", features = ["faults"] }
 # The observer of the durable writes, which the export's test reads its syncs from.
 sw-store = { path = "../../core/store", features = ["faults"] }
+proptest.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "sync", "macros", "time"] }

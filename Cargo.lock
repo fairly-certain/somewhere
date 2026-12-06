@@ -3175,6 +3175,7 @@ name = "sw-family-machines"
 version = "0.1.0"
 dependencies = [
  "jiff",
+ "proptest",
  "rusqlite",
  "serde",
  "serde_json",
@@ -3261,6 +3262,7 @@ name = "sw-family-vpn"
 version = "0.1.0"
 dependencies = [
  "jiff",
+ "proptest",
  "reqwest",
  "serde",
  "serde_json",

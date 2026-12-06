@@ -414,3 +414,6 @@ fn split_options(text: &str) -> Option<(Vec<String>, &str)> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests;
