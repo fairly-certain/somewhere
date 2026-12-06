@@ -514,6 +514,11 @@ impl Kind for Ledger {
                 state: MachineState::Stopped,
             });
         }
+        if let Some((out, err)) = sw_conformance::binary_output_reply(&request.argv) {
+            output.stdout(out.to_vec()).await;
+            output.stderr(err.to_vec()).await;
+            return Ok(Ran::Exited(0));
+        }
         if let Some(reply) =
             sw_conformance::stdin_digest_reply(&request.argv, request.stdin.as_deref())
         {

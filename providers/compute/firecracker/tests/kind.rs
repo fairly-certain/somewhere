@@ -966,7 +966,7 @@ fn the_conformance_suite_passes_over_a_fake_runtime_socket() {
     let captures = report
         .line(Line::CaptureAndRestore)
         .expect("the capture-and-restore line");
-    assert_eq!(captures.parts.len(), 7);
+    assert_eq!(captures.parts.len(), 8);
     for (part, outcome) in &captures.parts {
         assert_eq!(
             *outcome,
@@ -1020,7 +1020,9 @@ impl GuestServer {
         use sw_guest_protocol::client::{
             ChunkedReader, ChunkedWriter, GUEST_STREAM_TYPE, RUNTIME_PROTOCOL_HEADER,
         };
-        use sw_guest_protocol::frame::{self, EXIT, INPUT, INPUT_END, OUTPUT, READY, REQUEST};
+        use sw_guest_protocol::frame::{
+            self, ERROR_OUTPUT, EXIT, INPUT, INPUT_END, OUTPUT, READY, REQUEST,
+        };
         use sw_guest_protocol::request::{Decoded, decode_request};
 
         static NEXT: AtomicUsize = AtomicUsize::new(1);
@@ -1105,18 +1107,24 @@ impl GuestServer {
                         .and_then(|n| n.trim().parse::<i32>().ok()),
                     _ => None,
                 };
-                let (status, stdout): (i32, Vec<u8>) = if is_probe {
-                    (0, probe.as_bytes().to_vec())
+                let (status, stdout, stderr): (i32, Vec<u8>, Vec<u8>) = if is_probe {
+                    (0, probe.as_bytes().to_vec(), Vec::new())
                 } else if let Some(code) = exit {
-                    (code, Vec::new())
+                    (code, Vec::new(), Vec::new())
+                } else if let Some((out, err)) = sw_conformance::binary_output_reply(&req.argv) {
+                    (0, out.to_vec(), err.to_vec())
                 } else if let Some(reply) =
                     sw_conformance::stdin_digest_reply(&req.argv, Some(&stdin))
                 {
-                    (0, reply.into_bytes())
+                    (0, reply.into_bytes(), Vec::new())
                 } else if req.argv.first().map(String::as_str) == Some("cat") {
-                    (0, stdin.clone())
+                    (0, stdin.clone(), Vec::new())
                 } else {
-                    (0, br#"{"schema":"sw.session-facts/1"}"#.to_vec())
+                    (
+                        0,
+                        br#"{"schema":"sw.session-facts/1"}"#.to_vec(),
+                        Vec::new(),
+                    )
                 };
 
                 thread_calls
@@ -1130,6 +1138,9 @@ impl GuestServer {
 
                 if !stdout.is_empty() {
                     let _ = frame::stream_frames(&mut chunk_writer, OUTPUT, &stdout);
+                }
+                if !stderr.is_empty() {
+                    let _ = frame::stream_frames(&mut chunk_writer, ERROR_OUTPUT, &stderr);
                 }
                 let _ = frame::write_frame(&mut chunk_writer, EXIT, status.to_string().as_bytes());
                 let _ = chunk_writer.finish();

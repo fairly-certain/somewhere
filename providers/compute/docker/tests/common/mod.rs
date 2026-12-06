@@ -868,6 +868,9 @@ fn run(
     staged: &mut BTreeMap<String, Vec<u8>>,
 ) -> (i64, Vec<u8>, Vec<u8>) {
     let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    if let Some((out, err)) = sw_conformance::binary_output_reply(argv) {
+        return (0, out.to_vec(), err.to_vec());
+    }
     if let ["sh", "-c", _, "forge-stdin", path, inner @ ..] = words.as_slice() {
         let Some(stdin) = staged.remove(*path) else {
             return (

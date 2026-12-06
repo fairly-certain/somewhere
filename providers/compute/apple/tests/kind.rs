@@ -748,7 +748,7 @@ fn the_conformance_suite_passes_over_command_fakes() {
     let captures = report
         .line(Line::CaptureAndRestore)
         .expect("the capture-and-restore line");
-    assert_eq!(captures.parts.len(), 7);
+    assert_eq!(captures.parts.len(), 8);
     for (part, outcome) in &captures.parts {
         assert!(
             matches!(outcome, Outcome::Skipped(why) | Outcome::NotDeclared(why) if why.contains("serves no capture")),

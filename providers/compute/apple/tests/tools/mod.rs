@@ -25,10 +25,18 @@ pub(crate) fn recorded(name: &str) -> Value {
 }
 
 fn output(status: i32, stdout: &str, stderr: &str) -> ProcessOutput {
+    output_bytes(
+        status,
+        stdout.as_bytes().to_vec(),
+        stderr.as_bytes().to_vec(),
+    )
+}
+
+fn output_bytes(status: i32, stdout: Vec<u8>, stderr: Vec<u8>) -> ProcessOutput {
     ProcessOutput {
         status,
-        stdout: stdout.as_bytes().to_vec(),
-        stderr: stderr.as_bytes().to_vec(),
+        stdout,
+        stderr,
         truncated: 0,
     }
 }
@@ -466,6 +474,9 @@ impl FakeTools {
                     return Answer::Now(output(status, "", ""));
                 }
                 let cmd_owned: Vec<String> = command.iter().map(|s| (*s).to_owned()).collect();
+                if let Some((out, err)) = sw_conformance::binary_output_reply(&cmd_owned) {
+                    return Answer::Now(output_bytes(0, out.to_vec(), err.to_vec()));
+                }
                 if let Some(reply) =
                     sw_conformance::stdin_digest_reply(&cmd_owned, request.stdin.as_deref())
                 {
