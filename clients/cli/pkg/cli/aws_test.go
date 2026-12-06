@@ -131,7 +131,7 @@ func TestAWSLoginPromptsToInstallOfficialCLIAndContinues(t *testing.T) {
 		homeDir: func() (string, error) { return "/home/dev", nil },
 		lookPath: func(name string) (string, error) {
 			switch name {
-			case "curl", "unzip":
+			case "curl", "unzip", "gpg":
 				return "/usr/bin/" + name, nil
 			default:
 				return "", errors.New("missing")
@@ -171,9 +171,69 @@ func TestAWSLoginPromptsToInstallOfficialCLIAndContinues(t *testing.T) {
 	if ran[0].Name != "/bin/sh" || !strings.Contains(strings.Join(ran[0].Args, " "), "awscli-exe-linux-x86_64.zip") {
 		t.Fatalf("unexpected install cmd: %+v", ran[0])
 	}
+	installScript := strings.Join(ran[0].Args, " ")
+	for _, want := range []string{"awscli-exe-linux-x86_64.zip.sig", "gpg --batch --verify", awsCLITeamPGPFingerprint} {
+		if !strings.Contains(installScript, want) {
+			t.Fatalf("expected Linux AWS CLI install script to contain %q, got: %s", want, installScript)
+		}
+	}
 	if ran[1].Name != "/home/dev/.local/bin/aws" || !slices.Equal(ran[1].Args, []string{"login"}) {
 		t.Fatalf("unexpected login cmd after install: %+v", ran[1])
 	}
+}
+
+func TestBuildAWSCLIInstallPlanSignatureVerification(t *testing.T) {
+	t.Run("linux fails closed when gpg is missing", func(t *testing.T) {
+		env := awsLoginEnv{
+			goos:   "linux",
+			goarch: "amd64",
+			lookPath: func(name string) (string, error) {
+				if name == "curl" || name == "unzip" {
+					return "/usr/bin/" + name, nil
+				}
+				return "", errors.New("missing")
+			},
+		}
+		plan := buildAWSCLIInstallPlan(env)
+		if plan == nil {
+			t.Fatal("expected linux install plan")
+		}
+		if _, err := plan.cmd(strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "gpg") {
+			t.Fatalf("expected missing gpg error, got: %v", err)
+		}
+	})
+
+	t.Run("macos pkg verifies Apple and Amazon developer signature before installer", func(t *testing.T) {
+		env := awsLoginEnv{
+			goos:   "darwin",
+			goarch: "arm64",
+			lookPath: func(name string) (string, error) {
+				if name == "curl" || name == "pkgutil" {
+					return "/usr/bin/" + name, nil
+				}
+				return "", errors.New("missing")
+			},
+			stat: func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
+		}
+		plan := buildAWSCLIInstallPlan(env)
+		if plan == nil {
+			t.Fatal("expected darwin pkg install plan")
+		}
+		cmd, err := plan.cmd(strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		script := strings.Join(cmd.Args, " ")
+		for _, want := range []string{
+			"pkgutil --check-signature",
+			"Developer ID Installer: AMZN Mobile LLC",
+			"Status: signed by a developer certificate issued by Apple for distribution",
+		} {
+			if !strings.Contains(script, want) {
+				t.Fatalf("expected macOS pkg install script to contain %q, got: %s", want, script)
+			}
+		}
+	})
 }
 
 func TestAWSLoginMissingCLINonInteractiveAndDeclined(t *testing.T) {

@@ -34,7 +34,40 @@ type awsStatus struct {
 	Expiration string `json:"expiration,omitempty" yaml:"expiration,omitempty"`
 }
 
-const awsCLIInstallDocsURL = "https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"
+const (
+	awsCLIInstallDocsURL = "https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"
+	// Official AWS CLI Team PGP public key and fingerprint published at awsCLIInstallDocsURL.
+	awsCLITeamPGPFingerprint = "FB5DB77FD5C118B80511ADA8A6310ACC4672475C"
+	awsCLITeamPGPPublicKey   = `-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mQINBF2Cr7UBEADJZHcgusOJl7ENSyumXh85z0TRV0xJorM2B/JL0kHOyigQluUG
+ZMLhENaG0bYatdrKP+3H91lvK050pXwnO/R7fB/FSTouki4ciIx5OuLlnJZIxSzx
+PqGl0mkxImLNbGWoi6Lto0LYxqHN2iQtzlwTVmq9733zd3XfcXrZ3+LblHAgEt5G
+TfNxEKJ8soPLyWmwDH6HWCnjZ/aIQRBTIQ05uVeEoYxSh6wOai7ss/KveoSNBbYz
+gbdzoqI2Y8cgH2nbfgp3DSasaLZEdCSsIsK1u05CinE7k2qZ7KgKAUIcT/cR/grk
+C6VwsnDU0OUCideXcQ8WeHutqvgZH1JgKDbznoIzeQHJD238GEu+eKhRHcz8/jeG
+94zkcgJOz3KbZGYMiTh277Fvj9zzvZsbMBCedV1BTg3TqgvdX4bdkhf5cH+7NtWO
+lrFj6UwAsGukBTAOxC0l/dnSmZhJ7Z1KmEWilro/gOrjtOxqRQutlIqG22TaqoPG
+fYVN+en3Zwbt97kcgZDwqbuykNt64oZWc4XKCa3mprEGC3IbJTBFqglXmZ7l9ywG
+EEUJYOlb2XrSuPWml39beWdKM8kzr1OjnlOm6+lpTRCBfo0wa9F8YZRhHPAkwKkX
+XDeOGpWRj4ohOx0d2GWkyV5xyN14p2tQOCdOODmz80yUTgRpPVQUtOEhXQARAQAB
+tCFBV1MgQ0xJIFRlYW0gPGF3cy1jbGlAYW1hem9uLmNvbT6JAlQEEwEIAD4CGwMF
+CwkIBwIGFQoJCAsCBBYCAwECHgECF4AWIQT7Xbd/1cEYuAURraimMQrMRnJHXAUC
+akV0ygUJDqP4lQAKCRCmMQrMRnJHXFHjD/9eyZLYcKuQOlLvtqSDtUBiEZf6ZZjM
+i3ygYH8rJNtuToUH+HvSpe819urJCquXhDrlK6N+aqW0hCLtNABJG/vsafIgvIYJ
+hSGgpgtNnQyMV1jViRWqPjbouw8OkYKBThUfT1i2Y+wn58ifs6ODBCmTexWtXspA
+Si+Gt49xDOW0APmbOPnI+a4HJW6tVEo6MWS0WjzpiBayR3d1A4pt4YrPfSdDgpLo
+h2SLQqlRqvvVZJaWBjhkErNFpfsBA06sDcPEOb0G8LBUbR4WOcdvhe5LubJbZuxC
+AG9kNPCVeQP1ixwjgjXKysaxeQ6rv0VzIQgRp6tLVLWhy6AKDNvLjFSsmXZ1Wl08
+Y/RlOHXlzLuQMRE6sR1wOdRxc9TsrNWTGiBK65cvSWOy03JeBkQQ8pesqltiyxI9
+U21kkgiXtTSKNGfKK8pO27D81YANhRqPK7iTp6kuFiY2WtOg90KTMNlIT+Ff85Y2
+b1rHj6Z0SrCkJujhWk3IBPic/wJgz01LEc/OAdUPlby90RJZcIBhSlWhT7mXnXIO
+c0HWlNQrns2s3CTyYwZSiSlYe9ApeLwhjDo8NhbFuCAy61l6O5UsR4AfZxx/rGKv
+2wFb1/RN/P4gNe6vmxZAPjR0AQcwD3tc2McimOLr/22kmPz8IH3I0X7WoSFr0Biz
+E91G7bb0hOb/cA==
+=knv7
+-----END PGP PUBLIC KEY BLOCK-----`
+)
 
 type awsLoginEnv struct {
 	goos         string
@@ -653,13 +686,15 @@ func buildAWSCLIInstallPlan(env awsLoginEnv) *awsCLIInstallPlan {
 				},
 			}
 		}
-		const macCmd = `tmp="$(mktemp -d)" && trap 'rm -rf "$tmp"' EXIT && curl -fsSL https://awscli.amazonaws.com/AWSCLIV2.pkg -o "$tmp/AWSCLIV2.pkg" && sudo installer -pkg "$tmp/AWSCLIV2.pkg" -target /`
+		const macCmd = `tmp="$(mktemp -d)" && trap 'rm -rf "$tmp"' EXIT && curl -fsSL https://awscli.amazonaws.com/AWSCLIV2.pkg -o "$tmp/AWSCLIV2.pkg" && sig="$(pkgutil --check-signature "$tmp/AWSCLIV2.pkg")" && printf '%s\n' "$sig" | grep -Fq "Status: signed by a developer certificate issued by Apple for distribution" && printf '%s\n' "$sig" | grep -Fq "Developer ID Installer: AMZN Mobile LLC" && sudo installer -pkg "$tmp/AWSCLIV2.pkg" -target /`
 		return &awsCLIInstallPlan{
-			label:       "the official AWS CLI v2 macOS package installer (AWSCLIV2.pkg)",
-			commandHint: "curl -fsSL https://awscli.amazonaws.com/AWSCLIV2.pkg -o /tmp/AWSCLIV2.pkg && sudo installer -pkg /tmp/AWSCLIV2.pkg -target /",
+			label:       "the official AWS CLI v2 macOS package installer (AWSCLIV2.pkg, signature-verified)",
+			commandHint: "curl -fsSL https://awscli.amazonaws.com/AWSCLIV2.pkg -o /tmp/AWSCLIV2.pkg && pkgutil --check-signature /tmp/AWSCLIV2.pkg && sudo installer -pkg /tmp/AWSCLIV2.pkg -target /",
 			cmd: func(stdin io.Reader, stdout, stderr io.Writer) (runner.Command, error) {
-				if _, err := env.lookPath("curl"); err != nil {
-					return runner.Command{}, fmt.Errorf("curl is required to download AWSCLIV2.pkg: %w", err)
+				for _, tool := range []string{"curl", "pkgutil"} {
+					if _, err := env.lookPath(tool); err != nil {
+						return runner.Command{}, fmt.Errorf("%s is required to download and verify AWSCLIV2.pkg: %w", tool, err)
+					}
 				}
 				return runner.Command{
 					Name:        "/bin/sh",
@@ -682,17 +717,21 @@ func buildAWSCLIInstallPlan(env awsLoginEnv) *awsCLIInstallPlan {
 			return nil
 		}
 		url := fmt.Sprintf("https://awscli.amazonaws.com/awscli-exe-linux-%s.zip", arch)
+		sigURL := url + ".sig"
 		linuxScript := fmt.Sprintf(
-			`tmp="$(mktemp -d)" && trap 'rm -rf "$tmp"' EXIT && mkdir -p "$HOME/.local/bin" && curl -fsSL %s -o "$tmp/awscliv2.zip" && unzip -q "$tmp/awscliv2.zip" -d "$tmp" && "$tmp/aws/install" --install-dir "$HOME/.local/aws-cli" --bin-dir "$HOME/.local/bin" --update`,
+			`tmp="$(mktemp -d)" && trap 'rm -rf "$tmp"' EXIT && mkdir -p "$HOME/.local/bin" && mkdir -m 700 "$tmp/gnupg" && export GNUPGHOME="$tmp/gnupg" && printf '%%s\n' %s > "$tmp/aws-cli-team.asc" && gpg --batch --quiet --import "$tmp/aws-cli-team.asc" && gpg --batch --with-colons --fingerprint | grep -Fq ":%s:" && curl -fsSL %s -o "$tmp/awscliv2.zip" && curl -fsSL %s -o "$tmp/awscliv2.zip.sig" && gpg --batch --verify "$tmp/awscliv2.zip.sig" "$tmp/awscliv2.zip" && unzip -q "$tmp/awscliv2.zip" -d "$tmp" && "$tmp/aws/install" --install-dir "$HOME/.local/aws-cli" --bin-dir "$HOME/.local/bin" --update`,
+			runner.ShellQuote(awsCLITeamPGPPublicKey),
+			awsCLITeamPGPFingerprint,
 			runner.ShellQuote(url),
+			runner.ShellQuote(sigURL),
 		)
 		return &awsCLIInstallPlan{
-			label:       "the official AWS CLI v2 Linux installer into ~/.local/bin (no sudo required)",
-			commandHint: fmt.Sprintf(`curl -fsSL %s -o /tmp/awscliv2.zip && unzip -q /tmp/awscliv2.zip -d /tmp/awscli-install && /tmp/awscli-install/aws/install --install-dir "$HOME/.local/aws-cli" --bin-dir "$HOME/.local/bin" --update`, url),
+			label:       "the official AWS CLI v2 Linux installer into ~/.local/bin (GPG-verified, no sudo required)",
+			commandHint: fmt.Sprintf(`curl -fsSL %s -o /tmp/awscliv2.zip && curl -fsSL %s -o /tmp/awscliv2.zip.sig && gpg --verify /tmp/awscliv2.zip.sig /tmp/awscliv2.zip && unzip -q /tmp/awscliv2.zip -d /tmp/awscli-install && /tmp/awscli-install/aws/install --install-dir "$HOME/.local/aws-cli" --bin-dir "$HOME/.local/bin" --update`, url, sigURL),
 			cmd: func(stdin io.Reader, stdout, stderr io.Writer) (runner.Command, error) {
-				for _, tool := range []string{"curl", "unzip"} {
+				for _, tool := range []string{"curl", "unzip", "gpg"} {
 					if _, err := env.lookPath(tool); err != nil {
-						return runner.Command{}, fmt.Errorf("%s is required to install AWS CLI v2: %w", tool, err)
+						return runner.Command{}, fmt.Errorf("%s is required to verify and install AWS CLI v2: %w", tool, err)
 					}
 				}
 				return runner.Command{
