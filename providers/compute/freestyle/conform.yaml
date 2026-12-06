@@ -1,0 +1,11 @@
+# Conformance configuration for the Freestyle TypeScript compute provider.
+# Set FREESTYLE_API_KEY in the environment; Somewhere passes it to sw-broker
+# so the provider process never holds the raw API key.
+configuration:
+  plan: free
+  vcpus: 2
+  memory_mib: 4096
+  max_concurrent_vms: 10
+
+credentials:
+  freestyle-api: FREESTYLE_API_KEY

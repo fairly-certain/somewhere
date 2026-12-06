@@ -1,0 +1,19 @@
+{
+  "name": "sw-kind-fly-sprites",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "description": "TypeScript Forge compute provider for Fly.io Stateful Sprites.",
+  "type": "module",
+  "private": true,
+  "main": "src/index.ts",
+  "bin": {
+    "sw-kind-fly-sprites": "src/index.ts"
+  },
+  "dependencies": {
+    "@somewhere/provider-sdk": "file:../../../sdk/ts/provider-sdk"
+  },
+  "scripts": {
+    "build": "bun build --compile --outfile target/release/sw-kind-fly-sprites src/index.ts",
+    "test": "bun test"
+  }
+}
