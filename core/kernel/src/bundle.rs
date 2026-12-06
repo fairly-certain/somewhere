@@ -613,6 +613,12 @@ impl Modules {
                     module.reason = Some(failure.reason.clone());
                     module.detail = Some(failure.detail.clone());
                 }
+                None if result
+                    .output
+                    .get("module")
+                    .and_then(|m| m.get("state"))
+                    .and_then(Value::as_str)
+                    == Some("ready") => {}
                 None => at_now = at_now.stopped(),
             },
             (Change::Uninstall, true) => {

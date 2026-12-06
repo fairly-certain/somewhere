@@ -110,7 +110,7 @@ pub(crate) struct Shared {
     pub(crate) forbidden: Forbidden,
     /// Whether the bundle is a third party's the operator does not trust: every answer and
     /// failure of its process passes the text rule (K4, [`crate::text`]).
-    third_party: bool,
+    pub(crate) third_party: bool,
     pub(crate) link: watch::Sender<Option<Link>>,
     pub(crate) instances: Mutex<BTreeMap<InstanceId, Arc<Configured>>>,
     pub(crate) flights: Mutex<HashMap<(u64, i64), Flight>>,

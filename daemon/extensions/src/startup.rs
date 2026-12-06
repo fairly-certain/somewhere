@@ -15,6 +15,7 @@ use sw_kernel::{ContextId, EffectError, OperationId, Reason, reason};
 
 use crate::ExtensionError;
 use crate::host::{self, Process};
+use crate::lifecycle_ext::scoped_start_key;
 use crate::manifest::Manifest;
 use crate::modules::{self, Behind, Modules, Offer, ProcessKey, Running};
 use crate::modules_decl;
@@ -249,30 +250,35 @@ impl Modules {
         process: Arc<Process>,
         replaced: Option<Digest<BundleKind>>,
     ) -> bool {
+        let ctx_for_record = key.context.clone().unwrap_or_default();
         if let Some(old_digest) = replaced {
             let mut offered = self.offered.write().unwrap_or_else(PoisonError::into_inner);
-            let keep_old = old_digest != key.digest
-                && offered.get(&old_digest).is_some_and(|old_offer| {
-                    match (&old_offer.code, &offer.code) {
-                        (Behind::Installed(old_inst), Behind::Installed(new_inst)) => {
-                            old_inst.dir != new_inst.dir
-                                && old_inst.dir.join(crate::installed::MANIFEST).is_file()
-                        }
-                        _ => false,
-                    }
-                });
-            offered.insert(key.digest, offer.clone());
-            if old_digest != key.digest && !keep_old {
-                offered.remove(&old_digest);
-            }
-            drop(offered);
-            self.set_active_generation(offer.manifest.id().to_owned(), key.digest);
             let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
             if running.contains_key(&key) {
                 return false;
             }
+            let old_still_running =
+                old_digest != key.digest && running.keys().any(|k| k.digest == old_digest);
+            let keep_old = old_still_running
+                || (old_digest != key.digest
+                    && offered.get(&old_digest).is_some_and(|old_offer| {
+                        match (&old_offer.code, &offer.code) {
+                            (Behind::Installed(old_inst), Behind::Installed(new_inst)) => {
+                                old_inst.dir != new_inst.dir
+                                    && old_inst.dir.join(crate::installed::MANIFEST).is_file()
+                            }
+                            _ => false,
+                        }
+                    }));
+            offered.insert(key.digest, offer.clone());
+            if old_digest != key.digest && !keep_old {
+                offered.remove(&old_digest);
+            }
             running.insert(key.clone(), Running::Process(process));
             drop(running);
+            drop(offered);
+            self.set_active_generation(offer.manifest.id().to_owned(), key.digest);
+            self.record_context_generation(offer.manifest.id(), &ctx_for_record, key.digest);
             if let Behind::Installed(inst) = &offer.code {
                 let forbidden = sw_bundle::Forbidden {
                     socket: Some(self.settings.confine.socket.clone()),
@@ -294,7 +300,10 @@ impl Modules {
             if running.contains_key(&key) {
                 return false;
             }
+            let digest = key.digest;
             running.insert(key, Running::Process(process));
+            drop(running);
+            self.record_context_generation(offer.manifest.id(), &ctx_for_record, digest);
             true
         }
     }
@@ -475,15 +484,13 @@ impl Modules {
                 continue;
             }
             let key = scoped_start_key("provider", &id, &ctx, epoch);
-            self.register_idle_wake(&session, daemon, &id, &key, &ctx);
+            self.register_idle_wake(&session, daemon, &id, epoch, &ctx);
             pending.push((id, key, None, ctx));
         }
         self.spawn_bounded_starts(daemon.clone(), pending, "module.provider.start");
     }
 
-    /// Appends restore start entries for `id`: for provider bundles with configured Context
-    /// sessions, restores each configured Context without spuriously starting `default`; for all
-    /// other bundles, restores in `ContextId::default()`.
+    /// Appends restore start entries for `id`, preserving each Context's recorded Generation.
     pub(crate) fn push_restore_targets(
         &self,
         id: &str,
@@ -492,6 +499,11 @@ impl Modules {
         epoch: u64,
         pending: &mut Vec<(String, String, Option<String>, ContextId)>,
     ) {
+        let resolve_for = |ctx: &ContextId| -> String {
+            self.context_generation(id, ctx)
+                .filter(|d| self.offered_read().contains_key(d))
+                .map_or_else(|| digest.to_owned(), |d| d.to_string())
+        };
         if offer.manifest.provider().is_some() {
             let configured: Vec<ContextId> = self
                 .settings
@@ -504,24 +516,44 @@ impl Modules {
             if !configured.is_empty() {
                 for ctx in configured {
                     let key = scoped_start_key("restore", id, &ctx, epoch);
-                    pending.push((id.to_owned(), key, Some(digest.to_owned()), ctx));
+                    pending.push((id.to_owned(), key, Some(resolve_for(&ctx)), ctx));
+                }
+                return;
+            }
+        }
+        if offer.manifest.is_context_isolated() {
+            let recorded = self.recorded_contexts_for(id);
+            if !recorded.is_empty() {
+                let offered = self.offered_read();
+                for (ctx, gen_digest) in recorded {
+                    let chosen = if offered.contains_key(&gen_digest) {
+                        gen_digest.to_string()
+                    } else {
+                        digest.to_owned()
+                    };
+                    let key = scoped_start_key("restore", id, &ctx, epoch);
+                    pending.push((id.to_owned(), key, Some(chosen), ctx));
                 }
                 return;
             }
         }
         let default_ctx = ContextId::default();
         let key = scoped_start_key("restore", id, &default_ctx, epoch);
-        pending.push((id.to_owned(), key, Some(digest.to_owned()), default_ctx));
+        pending.push((
+            id.to_owned(),
+            key,
+            Some(resolve_for(&default_ctx)),
+            default_ctx,
+        ));
     }
 
-    /// Registers `session`'s idle wake callback to submit `bundle::START` in `context` using the
-    /// bundle's currently offered Generation.
+    /// Registers `session`'s idle wake callback with a fresh Intent key sequence per wake.
     pub(crate) fn register_idle_wake(
         &self,
         session: &sw_bundle::Session,
         daemon: &Daemon,
         id: &str,
-        key: &str,
+        epoch: u64,
         context: &ContextId,
     ) {
         let (again, runtime, me) = (
@@ -529,25 +561,25 @@ impl Modules {
             tokio::runtime::Handle::current(),
             self.me.clone(),
         );
-        let (bundle_id, start_key, ctx) = (id.to_owned(), key.to_owned(), context.clone());
+        let (bundle_id, ctx) = (id.to_owned(), context.clone());
+        let wake_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let refuser = session.refuser();
         session.on_idle(Arc::new(move || {
             let Some(modules) = me.upgrade() else {
                 return;
             };
+            let seq = wake_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let key = scoped_start_key(&format!("wake-{seq}"), &bundle_id, &ctx, epoch);
             let digest = modules
-                .active_digest(&bundle_id)
+                .context_generation(&bundle_id, &ctx)
+                .filter(|d| modules.offered_read().contains_key(d))
+                .or_else(|| modules.active_digest(&bundle_id))
                 .map(|d| d.to_string());
             let arguments = match digest {
                 Some(digest) => json!({"bundle": bundle_id, "digest": digest}),
                 None => json!({"bundle": bundle_id}),
             };
-            let (daemon, bundle_id, key, ctx) = (
-                again.clone(),
-                bundle_id.clone(),
-                start_key.clone(),
-                ctx.clone(),
-            );
+            let (daemon, bundle_id, ctx) = (again.clone(), bundle_id.clone(), ctx.clone());
             let refuser = refuser.clone();
             modules.spawn_task_on(&runtime, async move {
                 match crate::modules_submit::submit_unless_giving_way_in_context(
@@ -637,16 +669,6 @@ impl Modules {
             }
             while in_flight.join_next().await.is_some() {}
         });
-    }
-}
-
-/// Formats a daemon-owned start key for `(prefix, id, ctx, epoch)`, preserving `<prefix>-<id>-<epoch>`
-/// for `ContextId::default()` and adding `-<ctx>` for non-default Contexts.
-pub(crate) fn scoped_start_key(prefix: &str, id: &str, ctx: &ContextId, epoch: u64) -> String {
-    if ctx.is_default() {
-        format!("{prefix}-{id}-{epoch}")
-    } else {
-        format!("{prefix}-{id}-{ctx}-{epoch}")
     }
 }
 

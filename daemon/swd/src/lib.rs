@@ -26,6 +26,7 @@ pub mod artifacts;
 pub mod bases;
 pub mod bundle_registry;
 pub mod config;
+mod context_guards;
 pub mod contexts;
 pub mod convergence;
 #[cfg(feature = "harness")]

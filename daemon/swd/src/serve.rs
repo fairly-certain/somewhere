@@ -258,13 +258,12 @@ fn compose(
     tailnet: Tailnet,
 ) -> Result<Composed, SwdError> {
     let config_path = paths.config.as_path();
-    crate::contexts::validate_provider_ownership(&config.contexts)?;
     let bundle_setup = bundles::prepare(paths, config);
-    bundles::bind_provider_contexts(&bundle_setup, config)?;
     let mut registry = InstanceRegistry::new();
     // A kind the binary adds under a shipped kind's name stands in for it, as the harness's
     // fake answers as `apple` in an evaluation's world.
     let added = extras.kinds()?;
+    bundles::validate_and_bind_provider_contexts(&bundle_setup, config, &added)?;
     let replaced = |kind: &str| added.iter().any(|a| a.kind.as_str() == kind);
     // Two kinds are compiled in. Every other kind is an installed provider bundle's, which
     // runs as a process (K2).
@@ -652,6 +651,7 @@ fn compose(
     composer.classes(sw_family_ingress::CLASSES);
     composer.classes(sw_family_pools::CLASSES);
     extras.register(&mut composer)?;
+    crate::context_guards::enforce_capability_context_boundaries(&mut composer, config);
     composer.approvals(Arc::new(crate::approvals::FileApprovals::new(
         crate::approvals::path(config_path),
     )));

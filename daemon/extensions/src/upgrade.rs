@@ -298,6 +298,15 @@ async fn run_upgrade(
             err.to_string(),
         ));
     }
+    if let Some(modules) = &modules {
+        modules.guard_provider_upgrade(&args.bundle, &staged_installed, context)?;
+    } else {
+        crate::lifecycle_ext::check_provider_upgrade_compat(
+            &settings.providers,
+            &staged_installed,
+            context,
+        )?;
+    }
 
     let to_generation = staged_installed.generation.to_string();
     let version = staged_installed.manifest.manifest.version.clone();
@@ -467,6 +476,10 @@ async fn run_upgrade(
                 .offered
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
+            let mut running = modules
+                .running
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             offered.insert(
                 new_digest,
                 Offer {
@@ -474,12 +487,18 @@ async fn run_upgrade(
                     code: Behind::Installed(final_installed.clone()),
                 },
             );
-            // Keep any old generation whose content-addressed directory still exists on disk
-            // so a second Context pinning that digest can still run it; remove only flat
-            // generations whose directory was migrated away.
+            running.insert(new_key.clone(), Running::Process(candidate_proc.clone()));
+            if let Some((old_key, _)) = &old_running
+                && old_key != &new_key
+            {
+                running.remove(old_key);
+            }
+            // Keep any old generation that still has a running sibling Context process OR whose
+            // content-addressed directory still exists on disk so sibling Contexts keep serving.
             if let Some((old_key, _)) = &old_running
                 && old_key.digest != new_digest
             {
+                let old_still_running = running.keys().any(|k| k.digest == old_key.digest);
                 if let Some(surviving) =
                     installed::find_generation_installed(&bundle_dir, &old_key.digest)
                 {
@@ -490,33 +509,24 @@ async fn run_upgrade(
                             code: Behind::Installed(surviving),
                         },
                     );
-                } else if !offered.get(&old_key.digest).is_some_and(|offer| {
-                    matches!(
-                        &offer.code,
-                        Behind::Installed(prev)
-                            if prev.dir != bundle_dir
-                                && std::fs::symlink_metadata(&prev.dir)
-                                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-                                && prev.executable.is_file()
-                    )
-                }) {
+                } else if !old_still_running
+                    && !offered.get(&old_key.digest).is_some_and(|offer| {
+                        matches!(
+                            &offer.code,
+                            Behind::Installed(prev)
+                                if prev.dir != bundle_dir
+                                    && std::fs::symlink_metadata(&prev.dir)
+                                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                                    && prev.executable.is_file()
+                        )
+                    })
+                {
                     offered.remove(&old_key.digest);
                 }
             }
         }
-        {
-            let mut running = modules
-                .running
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            running.insert(new_key.clone(), Running::Process(candidate_proc.clone()));
-            if let Some((old_key, _)) = &old_running
-                && old_key != &new_key
-            {
-                running.remove(old_key);
-            }
-        }
         modules.set_active_generation(args.bundle.clone(), new_digest);
+        modules.record_context_generation(&args.bundle, context, new_digest);
         let forbidden = sw_bundle::Forbidden {
             socket: Some(settings.confine.socket.clone()),
             state: Some(settings.confine.state.clone()),

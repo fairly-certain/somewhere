@@ -1077,17 +1077,33 @@ async fn test_context_isolation_and_durable_cursors_across_restart() {
         "expected 2 isolated Context processes: {keys:?}"
     );
 
-    // Stop and restart the bundle -> new PIDs, cursors must persist durably in swd!
-    let stop_op = submit_and_settle_as(
+    // Stop and restart each context's bundle -> stopping `personal` leaves `acme` untouched,
+    // and stopping `acme` too gives both fresh PIDs while cursors persist durably in swd!
+    let stop_personal = submit_and_settle_as(
         daemon,
         Principal::Daemon(daemon.info().id),
-        "stop-cb-all",
+        "stop-cb-personal",
         sw_kernel::bundle::STOP,
         json!({"bundle": CB_BUNDLE}),
         personal.clone(),
     )
     .await;
-    assert_eq!(stop_op.record.state.as_str(), "succeeded");
+    assert_eq!(stop_personal.record.state.as_str(), "succeeded");
+    assert_eq!(
+        ext.modules().process_keys().len(),
+        1,
+        "stopping personal must leave acme's process running"
+    );
+    let stop_acme = submit_and_settle_as(
+        daemon,
+        Principal::Daemon(daemon.info().id),
+        "stop-cb-acme",
+        sw_kernel::bundle::STOP,
+        json!({"bundle": CB_BUNDLE}),
+        acme.clone(),
+    )
+    .await;
+    assert_eq!(stop_acme.record.state.as_str(), "succeeded");
     let restart_op = submit_and_settle_as(
         daemon,
         Principal::Daemon(daemon.info().id),

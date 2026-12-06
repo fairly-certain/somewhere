@@ -203,6 +203,14 @@ impl FamilyRegistrar {
         Ok(())
     }
 
+    /// Transforms every registered capability declaration in place before composition freezes.
+    pub fn wrap_capabilities(&mut self, mut f: impl FnMut(&mut CapabilityDecl)) -> &mut Self {
+        for decl in &mut self.capabilities {
+            f(decl);
+        }
+        self
+    }
+
     /// A keyed-latest View the kernel folds from a capability's results.
     pub fn fold(&mut self, view: ViewDecl) -> &mut Self {
         if self.duplicate.is_none() && self.views.iter().any(|v| v.fold.view == view.fold.view) {

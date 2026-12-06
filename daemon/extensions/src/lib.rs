@@ -43,6 +43,7 @@ pub mod host;
 mod host_callbacks;
 mod host_callbacks_cursor;
 pub mod installed;
+mod lifecycle_ext;
 pub mod manifest;
 pub mod manifest_ext;
 mod manifest_notify;

@@ -167,6 +167,58 @@ impl Providers {
         );
     }
 
+    /// Whether `bundle` is registered as an installed provider bundle.
+    pub fn has_bundle(&self, bundle: &str) -> bool {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .templates
+            .contains_key(bundle)
+    }
+
+    /// Verifies that `installed` is compatible with any existing live [`Session`] for
+    /// `(installed.manifest.id(), context)` so trust tier, provider kind, socket rules, or
+    /// constraint narrowing cannot change silently on hot-reload or hot-upgrade.
+    pub fn check_session_compat(
+        &self,
+        installed: &Installed,
+        context: &ContextId,
+    ) -> Result<(), String> {
+        let id = installed.manifest.id();
+        let Some(session) = self.session_in(id, context) else {
+            return Ok(());
+        };
+        let Some(next_provider) = installed.manifest.provider() else {
+            return Err(format!(
+                "bundle {id} dropped its provider role while a live provider session exists; restart swd"
+            ));
+        };
+        let next_third_party = installed.trust == Trust::Untrusted;
+        if next_third_party != session.is_third_party() {
+            return Err(format!(
+                "provider bundle {id} changed trust tier across generations; restart swd to apply trust change"
+            ));
+        }
+        let cur = session.provider();
+        if next_provider.kind != cur.kind {
+            return Err(format!(
+                "provider bundle {id} changed kind from {} to {}; restart swd",
+                cur.kind, next_provider.kind
+            ));
+        }
+        if next_provider.sockets != cur.sockets {
+            return Err(format!(
+                "provider bundle {id} changed declared socket rules; restart swd to update confinement"
+            ));
+        }
+        if next_provider.narrowing != cur.narrowing {
+            return Err(format!(
+                "provider bundle {id} changed constraint narrowing; restart swd"
+            ));
+        }
+        Ok(())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.defaults.is_empty()
     }

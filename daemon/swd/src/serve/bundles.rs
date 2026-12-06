@@ -69,13 +69,29 @@ pub(super) fn prepare(paths: &Paths, config: &Config) -> BundleSetup {
     }
 }
 
-pub(super) fn bind_provider_contexts(setup: &BundleSetup, config: &Config) -> Result<(), SwdError> {
+pub(super) fn validate_and_bind_provider_contexts(
+    setup: &BundleSetup,
+    config: &Config,
+    added: &[sw_compute::Factory],
+) -> Result<(), SwdError> {
+    let compiled_kinds: std::collections::BTreeSet<&str> =
+        [sw_provider_firecracker::KIND, sw_provider_apple::KIND]
+            .into_iter()
+            .chain(added.iter().map(|a| a.kind.as_str()))
+            .collect();
+    let bundle_kinds: std::collections::BTreeSet<&str> = setup
+        .providers
+        .sessions()
+        .map(|s| s.provider().kind.as_str())
+        .collect();
+    crate::context_guards::validate_provider_ownership_with_kinds(
+        config,
+        &compiled_kinds,
+        &bundle_kinds,
+    )?;
     for spec in &config.instances {
         if let Some(ctx) = crate::contexts::context_for_provider(&config.contexts, &spec.id)
-            && setup
-                .providers
-                .sessions()
-                .any(|s| s.provider().kind.as_str() == spec.kind)
+            && bundle_kinds.contains(spec.kind.as_str())
         {
             let id = sw_compute::InstanceId::new(spec.id.clone()).map_err(composition_error)?;
             setup.providers.bind_instance_context(id, ctx);

@@ -50,6 +50,11 @@ impl PreparedSwap {
 }
 
 impl Session {
+    /// Whether this session applies third-party (untrusted) text and capability restrictions.
+    pub fn is_third_party(&self) -> bool {
+        self.shared.third_party
+    }
+
     /// Returns the currently active link's epoch, if a process is serving.
     pub fn active_epoch(&self) -> Option<u64> {
         self.shared.link.borrow().as_ref().map(|l| l.epoch)

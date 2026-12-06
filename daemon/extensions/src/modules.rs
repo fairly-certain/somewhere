@@ -180,6 +180,8 @@ pub struct Modules {
     /// Active `.current` Generation per bundle ID across roots, updated on boot, reload, and
     /// hot-upgrade so multi-generation stores select `.current` deterministically.
     pub(crate) active_generations: RwLock<BTreeMap<String, Digest<BundleKind>>>,
+    /// Last started Generation per `(bundle_id, ContextId)`, persisted for exact restore.
+    pub(crate) context_generations: RwLock<BTreeMap<(String, ContextId), Digest<BundleKind>>>,
     /// Global `[bundles.<id>].settings` from `forge.yaml`.
     pub(crate) bundle_settings: BTreeMap<String, Value>,
     /// Per-Context `[contexts.<ctx>.bundles.<id>].settings` overrides from `forge.yaml`.
@@ -255,11 +257,13 @@ impl Modules {
                 return Err(ExtensionError::Duplicate(reference));
             }
         }
+        let context_generations = crate::lifecycle_ext::load_context_generations(&settings.work);
         Ok(Arc::new_cyclic(|me| Modules {
             me: me.clone(),
             settings,
             offered: RwLock::new(offered),
             active_generations: RwLock::new(active_generations),
+            context_generations: RwLock::new(context_generations),
             bundle_settings,
             context_bundle_settings,
             roles,
@@ -301,7 +305,9 @@ impl Modules {
                 return;
             };
             for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy() == own {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name == own || name.starts_with(crate::lifecycle_ext::CONTEXT_GENERATIONS_FILE) {
                     continue;
                 }
                 if let Err(error) = std::fs::remove_dir_all(entry.path()) {
@@ -519,6 +525,7 @@ impl Modules {
                 }
                 let default_ctx = ContextId::default();
                 let ctx_for_settings = key.context.as_ref().unwrap_or(&default_ctx);
+                self.guard_provider_start(installed, ctx_for_settings)?;
                 let resolved_settings =
                     self.settings_for(installed.manifest.id(), ctx_for_settings);
                 if resolved_settings.is_some() || installed.manifest.config_schema().is_some() {
@@ -847,12 +854,12 @@ impl Execute for Lifecycle {
                         row.insert("detail".into(), json!(failure.detail));
                         "failed"
                     } else {
-                        modules.release(&arguments.bundle).await;
-                        "stopped"
+                        modules.stop_in_context(&arguments.bundle, &context).await
                     }
                 }
                 Change::Uninstall => {
                     modules.release(&arguments.bundle).await;
+                    modules.forget_bundle_generations(&arguments.bundle);
                     "declared"
                 }
             };

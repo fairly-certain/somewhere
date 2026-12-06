@@ -37,7 +37,11 @@ use sw_core::driver::{self, Open, Started};
 use sw_extensions::{Extensions, ProcessKey, installed};
 use sw_family_access::{Answer, Ask, SW_CONTEXT_BOUNDARY_VIOLATION};
 use sw_kernel::policy::{Layer, LayerName, Policy, Saved, SavedPattern};
-use sw_kernel::{ContextId, FoldSpec, KernelConfig, ProviderClass, RngIds, SchemaDoc};
+use sw_kernel::{
+    CapabilityName, ContextId, Delegation, FoldSpec, Intent, IntentKey, KernelConfig, Principal,
+    ProviderClass, RngIds, SchemaDoc, Submitted,
+};
+use sw_names as names;
 use swd::SwdError;
 use swd::readiness::Running;
 use swd::serve::{Extras, Paths, compose_offline};
@@ -103,6 +107,7 @@ import sys
 BUNDLE_DIGEST = "{manifest_digest}"
 BROKER_SOCKET = ""
 CONFIGURED = []
+OBSERVE_COUNT = 0
 
 def send(obj):
     sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
@@ -155,6 +160,7 @@ for line in sys.stdin:
             CONFIGURED.append(inst)
         send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
     elif method == "inventory.observe":
+        OBSERVE_COUNT += 1
         inst = params.get("instance", "")
         reply = fetch_broker()
         send({{
@@ -176,6 +182,7 @@ for line in sys.stdin:
                         "broker_socket": BROKER_SOCKET,
                         "broker_principal": reply.get("principal", ""),
                         "authorization": reply.get("header_value", ""),
+                        "observe_count": str(OBSERVE_COUNT),
                     }},
                 }}],
                 "coverage": [{{
@@ -431,21 +438,43 @@ fn policy() -> Policy {
             Layer::shipped("test").expect("shipped layer"),
             Layer::parse(
                 "policy.yaml",
-                "layer: user\nversion: 1\nstatements:\n  - {id: daemon-grants-bundles, when: {principal: 'dmn_*', action: 'access.grant.v1'}, effect: allow}\n",
+                r#"layer: user
+version: 1
+statements:
+  - {id: daemon-grants-bundles, when: {principal: 'dmn_*', action: 'access.grant.v1'}, effect: allow}
+  - {id: test-allow-reads-and-grants, when: {action: ['inventory.observe.v1', 'access.grant.v1', 'access.revoke.v1', 'kernel.delegation.grant.v1']}, effect: allow}
+"#,
             )
             .expect("user layer"),
         ],
-        ceilings: BTreeMap::new(),
+        ceilings: BTreeMap::from([(
+            "all".into(),
+            Layer::parse(
+                "ceiling.yaml",
+                "layer: ceiling\nversion: 1\nstatements:\n  - {id: allow-all, when: {action: ['*']}, effect: allow}\n",
+            )
+            .expect("ceiling layer"),
+        )]),
         saved: Saved::new(
             "approvals",
-            ["kernel.module.*", "access.*", "machine.*"]
+            ["*@*", "agent:test/*"]
                 .into_iter()
-                .map(|action| SavedPattern {
-                    scope: LayerName::User,
-                    principal: "*@*".into(),
-                    action: action.into(),
-                    resources: vec!["*".into()],
-                    context: Default::default(),
+                .flat_map(|principal| {
+                    [
+                        "kernel.module.*",
+                        "kernel.delegation.*",
+                        "access.*",
+                        "machine.*",
+                        "inventory.*",
+                    ]
+                    .into_iter()
+                    .map(move |action| SavedPattern {
+                        scope: LayerName::User,
+                        principal: principal.into(),
+                        action: action.into(),
+                        resources: vec!["*".into()],
+                        context: Default::default(),
+                    })
                 })
                 .collect(),
         )
@@ -459,6 +488,105 @@ fn policy() -> Policy {
         }
         .digest()
         .expect("digest"),
+    }
+}
+
+async fn submit_and_settle(
+    daemon: &sw_core::Daemon,
+    principal: Principal,
+    delegation: Option<Delegation>,
+    context: ContextId,
+    key: &str,
+    capability: &str,
+    arguments: serde_json::Value,
+) -> sw_kernel::Operation {
+    let intent = Intent {
+        principal,
+        delegation,
+        parent: None,
+        key: IntentKey::new(key.to_owned()).expect("key"),
+        capability: CapabilityName::new(capability).expect("capability"),
+        arguments,
+        expires: None,
+        preconditions: Vec::new(),
+        context,
+    };
+    let op_id = match daemon.submit(intent).await.expect("submit") {
+        Submitted::Accepted { operation, .. } | Submitted::Existing { operation } => operation,
+        other => panic!("intent {key} ({capability}) was not accepted: {other:?}"),
+    };
+    let mut changes = daemon.feed().changes();
+    loop {
+        changes.borrow_and_update();
+        if let Some(read) = daemon.operation(op_id).await.expect("operation read")
+            && read.record.settled()
+        {
+            return read.record;
+        }
+        assert!(
+            changes.changed().await.is_ok(),
+            "daemon feed closed before {op_id} ({key}) settled"
+        );
+    }
+}
+
+async fn grant_test_delegation(daemon: &sw_core::Daemon, key: &str) -> Delegation {
+    let person: Principal = "alice@workstation".parse().expect("person");
+    let expires = "2099-01-01T00:00:00Z"
+        .parse::<jiff::Timestamp>()
+        .expect("ts");
+    let intent = Intent {
+        principal: person.clone(),
+        delegation: None,
+        parent: None,
+        key: IntentKey::new(key.to_owned()).expect("key"),
+        capability: CapabilityName::new(sw_kernel::delegation::GRANT).expect("capability"),
+        arguments: json!({
+            "run": "agent:test/run-1",
+            "ceiling": "all",
+            "expires": expires.to_string(),
+        }),
+        expires: None,
+        preconditions: Vec::new(),
+        context: ContextId::default(),
+    };
+    let submitted = daemon
+        .submit(intent)
+        .await
+        .expect("submit delegation grant");
+    let op_id = match submitted {
+        Submitted::Accepted { operation, .. } | Submitted::Existing { operation } => operation,
+        Submitted::Asked { operation, .. } => {
+            daemon
+                .deliver(
+                    operation,
+                    sw_kernel::OperationIntent::Answer {
+                        key: IntentKey::new(format!("ans-{key}")).expect("answer key"),
+                        reply: Some(sw_kernel::Reply::Once),
+                        code: None,
+                    },
+                    person.clone(),
+                )
+                .await
+                .expect("answer delegation ask");
+            operation
+        }
+        other => panic!("delegation grant {key} was not accepted: {other:?}"),
+    };
+    let mut changes = daemon.feed().changes();
+    loop {
+        changes.borrow_and_update();
+        if let Some(read) = daemon.operation(op_id).await.expect("operation read")
+            && let Some(&granted_by) = read.record.decisions.first()
+            && let Ok(grant) = daemon.grant(granted_by).await
+            && grant.at.holds()
+        {
+            return grant.delegation;
+        }
+        assert!(
+            changes.changed().await.is_ok(),
+            "daemon feed closed before delegation grant {op_id} held"
+        );
     }
 }
 
@@ -534,6 +662,43 @@ fn shared_provider_instance_across_contexts_fails_closed() {
             assert!(message.contains("shared-cloud"), "{message}");
             assert!(message.contains("personal"), "{message}");
             assert!(message.contains("work"), "{message}");
+        }
+        other => panic!("expected SwdError::Config, got {other:?}"),
+    }
+}
+
+#[test]
+fn whitespace_padded_provider_id_in_context_fails_closed() {
+    let home = tempfile::Builder::new()
+        .prefix("sw-ctx-ws-")
+        .tempdir_in("/tmp")
+        .expect("tempdir");
+    let paths = make_paths(home.path());
+    let mut config = Config::default();
+    config.contexts.insert(
+        "work".into(),
+        ContextConfig {
+            providers: vec![" mockcloud-work ".into()],
+            ..ContextConfig::default()
+        },
+    );
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let extras = CaptureExtras::default();
+    let err = compose_offline(
+        &extras,
+        &clock,
+        &config,
+        &paths,
+        Running {
+            activated: false,
+            schedules: false,
+        },
+    )
+    .expect_err("whitespace-padded provider ID must fail closed");
+    match err {
+        SwdError::Config { reason, message } => {
+            assert_eq!(reason, "SW_CONFIG_VALIDATION_FAILED");
+            assert!(message.contains("mockcloud-work"), "{message}");
         }
         other => panic!("expected SwdError::Config, got {other:?}"),
     }
@@ -797,6 +962,224 @@ item = "CLOUD_TOKEN"
         }
         other => panic!("expected SW_CONTEXT_BOUNDARY_VIOLATION from default, got {other:?}"),
     }
+
+    // 3b. End-to-end capability dispatch context boundary enforcement:
+    //     - `inventory.observe.v1` targeting `mockcloud-work` from `personal` MUST be refused
+    //       with SW_CONTEXT_BOUNDARY_VIOLATION with 0 calls reaching `work`'s bundle process.
+    //     - Delegated `default`-context calls targeting `mockcloud-work` or `#ctx:work` grants
+    //       MUST also be refused with SW_CONTEXT_BOUNDARY_VIOLATION.
+    //     - `work`-context and non-delegated daemon `default`-context `inventory.observe.v1`
+    //       MUST succeed.
+    let before_work_calls: u64 = meta_work
+        .get("observe_count")
+        .and_then(|s| s.parse().ok())
+        .expect("work observe_count");
+    let person: Principal = "alice@workstation".parse().expect("person");
+    let cross_inv = submit_and_settle(
+        &daemon,
+        person.clone(),
+        None,
+        personal.clone(),
+        "cross-inv-personal-to-work",
+        names::INVENTORY_OBSERVE_V1,
+        json!({"instance": "mockcloud-work"}),
+    )
+    .await;
+    assert_eq!(cross_inv.state.as_str(), "failed", "{cross_inv:?}");
+    assert_eq!(
+        cross_inv
+            .result
+            .as_ref()
+            .and_then(|r| r.error.as_ref())
+            .map(|e| e.reason.as_str()),
+        Some("SW_CONTEXT_BOUNDARY_VIOLATION"),
+        "cross-context inventory.observe.v1 must fail with SW_CONTEXT_BOUNDARY_VIOLATION: {cross_inv:?}"
+    );
+
+    let delegation = grant_test_delegation(&daemon, "deleg-test-1").await;
+    let agent: Principal = "agent:test/run-1".parse().expect("agent");
+    let deleg_inv = submit_and_settle(
+        &daemon,
+        agent.clone(),
+        Some(delegation.clone()),
+        ContextId::default(),
+        "deleg-default-inv-work",
+        names::INVENTORY_OBSERVE_V1,
+        json!({"instance": "mockcloud-work"}),
+    )
+    .await;
+    assert_eq!(deleg_inv.state.as_str(), "failed", "{deleg_inv:?}");
+    assert_eq!(
+        deleg_inv
+            .result
+            .as_ref()
+            .and_then(|r| r.error.as_ref())
+            .map(|e| e.reason.as_str()),
+        Some("SW_CONTEXT_BOUNDARY_VIOLATION"),
+        "delegated default-context inventory.observe.v1 must fail with SW_CONTEXT_BOUNDARY_VIOLATION: {deleg_inv:?}"
+    );
+
+    let deleg_grant = submit_and_settle(
+        &daemon,
+        agent,
+        Some(delegation),
+        ContextId::default(),
+        "deleg-default-grant-work",
+        names::ACCESS_GRANT_V1,
+        json!({"principal": expected_work_principal, "destination": "cloud"}),
+    )
+    .await;
+    assert_eq!(deleg_grant.state.as_str(), "failed", "{deleg_grant:?}");
+    assert_eq!(
+        deleg_grant
+            .result
+            .as_ref()
+            .and_then(|r| r.error.as_ref())
+            .map(|e| e.reason.as_str()),
+        Some("SW_CONTEXT_BOUNDARY_VIOLATION"),
+        "delegated default-context access.grant.v1 for #ctx:work principal must fail: {deleg_grant:?}"
+    );
+
+    // Same-context (`work`) inventory.observe.v1 succeeds AND proves exactly +1 call reached
+    // work's process (0 from the two refused calls above!).
+    let work_inv = submit_and_settle(
+        &daemon,
+        person,
+        None,
+        work.clone(),
+        "same-ctx-inv-work",
+        names::INVENTORY_OBSERVE_V1,
+        json!({"instance": "mockcloud-work"}),
+    )
+    .await;
+    assert_eq!(work_inv.state.as_str(), "succeeded", "{work_inv:?}");
+    let after_work_page = inv_work
+        .observe(InventoryQuery::default())
+        .await
+        .expect("work observe after");
+    let after_work_calls: u64 = after_work_page.resources[0]
+        .metadata
+        .get("observe_count")
+        .and_then(|s| s.parse().ok())
+        .expect("work observe_count after");
+    assert_eq!(
+        after_work_calls,
+        before_work_calls + 2,
+        "expected only work_inv (+1) and direct probe (+1) to reach work's process; refused cross-context calls must hit 0 times"
+    );
+
+    // Non-delegated daemon call in `default` context succeeds (supports start reads / polls).
+    let daemon_principal = Principal::Daemon(daemon.info().id);
+    let daemon_inv = submit_and_settle(
+        &daemon,
+        daemon_principal.clone(),
+        None,
+        ContextId::default(),
+        "daemon-default-inv-work",
+        names::INVENTORY_OBSERVE_V1,
+        json!({"instance": "mockcloud-work"}),
+    )
+    .await;
+    assert_eq!(daemon_inv.state.as_str(), "succeeded", "{daemon_inv:?}");
+
+    // 3c. Starting a pure provider bundle in an unconfigured context (`default`) MUST fail
+    //     closed with SW_PROVIDER_CONFIGURATION and spawn 0 default processes.
+    let unconfigured_start = submit_and_settle(
+        &daemon,
+        daemon_principal.clone(),
+        None,
+        ContextId::default(),
+        "start-unconfigured-default",
+        sw_kernel::bundle::START,
+        json!({"bundle": BUNDLE_ID}),
+    )
+    .await;
+    assert_eq!(
+        unconfigured_start.state.as_str(),
+        "failed",
+        "{unconfigured_start:?}"
+    );
+    assert_eq!(
+        unconfigured_start
+            .result
+            .as_ref()
+            .and_then(|r| r.error.as_ref())
+            .map(|e| e.reason.as_str()),
+        Some("SW_PROVIDER_CONFIGURATION"),
+        "{unconfigured_start:?}"
+    );
+    assert!(
+        !extensions.modules().process_keys().iter().any(|k| {
+            k.digest == bundle_gen && k.context.as_ref().is_none_or(ContextId::is_default)
+        }),
+        "unconfigured default start must not spawn any default process"
+    );
+
+    // 3d. Stopping `sw-kind-mockcloud` in `personal` MUST stop ONLY `personal`'s process,
+    //     leaving `work`'s process running and the `modules` View row `ready`.
+    let stop_personal = submit_and_settle(
+        &daemon,
+        daemon_principal.clone(),
+        None,
+        personal.clone(),
+        "stop-personal-only",
+        sw_kernel::bundle::STOP,
+        json!({"bundle": BUNDLE_ID}),
+    )
+    .await;
+    assert_eq!(
+        stop_personal.state.as_str(),
+        "succeeded",
+        "{stop_personal:?}"
+    );
+    let keys_after_stop = extensions.modules().process_keys();
+    assert!(
+        !keys_after_stop.contains(&key_personal),
+        "personal process should be stopped: {keys_after_stop:?}"
+    );
+    assert!(
+        keys_after_stop.contains(&key_work),
+        "work process must remain live after personal stop: {keys_after_stop:?}"
+    );
+    let modules_view = daemon
+        .view(sw_kernel::ViewRequest {
+            view: "modules".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("modules view");
+    let mod_row = modules_view
+        .rows
+        .iter()
+        .find(|r| r["bundle"].as_str() == Some(BUNDLE_ID))
+        .expect("bundle row");
+    assert_eq!(
+        mod_row["state"].as_str(),
+        Some("ready"),
+        "bundle row must stay ready while work context still serves: {mod_row}"
+    );
+    inv_work
+        .observe(InventoryQuery::default())
+        .await
+        .expect("work instance must still serve after personal stop");
+
+    // Re-start personal before shutdown so the restart/restore test below verifies both contexts.
+    let restart_personal = submit_and_settle(
+        &daemon,
+        daemon_principal,
+        None,
+        personal.clone(),
+        "restart-personal",
+        sw_kernel::bundle::START,
+        json!({"bundle": BUNDLE_ID}),
+    )
+    .await;
+    assert_eq!(
+        restart_personal.state.as_str(),
+        "succeeded",
+        "{restart_personal:?}"
+    );
+    assert!(extensions.modules().process_keys().contains(&key_personal));
 
     broker_task.abort();
     daemon.stop();
